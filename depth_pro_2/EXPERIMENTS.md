@@ -15,6 +15,9 @@
 - 产物（样例目录，仿其他算法格式）：点云统一放 `depth_pro_2_pointcloud/`（`depth_pro_2.ply` 推荐交付，见下条 + `depth_pro_2_baseline_concat.ply` / `depth_pro_2_scaled_concat.ply` / `depth_pro_2_tsdf.ply`）+ `depth_pro_2/`（manifest、逐帧深度、scales.json、consistency.json、summary.json、fused_preview/）。样例根目录只留各算法主 PLY，DP2 的四个模型不散在外面。预览图自视角近满覆盖不证明几何正确（splat 半径 2.5px 触顶）。
 - **交付物改版（峰哥复核「TSDF 视觉不如 scaled concat」）**：TSDF 在本数据上有方法层缺陷——实测 TSDF 表面点与各帧自身深度的偏差中位约 0.10～0.16 m（含遮挡混淆），严格容差（5 mm+0.5%）下仅 2%～10% 的点能在任一帧找到对应深度；而 TSDF 截断默认 5×voxel=30 mm，**远小于帧间实际分歧（scaled 后仍有 ~5～10 cm）**，符号场在表面附近翻转 → 零交叉抽出碎点；体素颜色又是多帧多射线平均（帧间曝光均值 146.8～173.9），读数发暗斑驳。因此 TSDF 降为几何对照 `depth_pro_2_tsdf.ply`（三波段：近 6 mm / 中 24 mm / 背景自适应 80.6 mm，169.5 万点）。
 - **主交付改为多视图支持滤波的稠密点云**：在 scaled concat 上，仅保留"另一视角在同位置重观测到"的点（容差 1 cm + 2%·z，逐点排除自身来源帧），72.2% 保留（357.9 万点），颜色沿用原始像素不平均。视觉上既无重影也无 TSDF 的碎点/暗斑，稠密度接近 concat。命名对照：`depth_pro_2_baseline_concat.ply` = **对照组**（原始深度，重现重影），`depth_pro_2_scaled_concat.ply` = 最小修复臂（只做逐帧尺度），`depth_pro_2.ply` = 推荐交付。
+- **自视角渲染会骗人（峰哥复核「第 9 页看着 A 最好」）**：四臂同投 frame00 时观感排序是 A > B > B2 > C，与几何排序完全相反。量化三条：①**渲染深度中位** A **0.44 m**、B 2.02 m、B2 1.96 m、C 1.92 m（物体真实距离 ~2 m）——A 的十层点云各自贴在相机前 0.44 m，投回自己相机时逐像素与原图重合，本质是"十张照片的壳"，不是 2 m 处的同一物体；②**新机位证伪**（frame05 位姿绕世界竖直轴 +25°，十帧都不覆盖该视角）：覆盖 A **34%** / B 69% / B2 54% / C 35%，A 在图上裂成多个错位副本，B 仍是同一个玩偶；③**斑驳归因**：把颜色统一从 frame00 取样后，A/B 的高频斑驳 14.7/22.5 都掉到 **3.2/3.3**，说明 B 身上的明暗斑是十层不同曝光（帧均 146.8～173.9）抢同一像素的**取色竞争**，不是几何坏。
+- **B2 白色空洞的落点**：未见覆盖像素的"自身缩放深度"中位 **12.6 m**，已覆盖像素仅 1.97 m —— 空洞集中在 DP2 远景幻觉区（无第二视角可互认），不是近景被误删。代价应如实标注：B2 的价值在近景单层，远景只是背景覆盖。
+- 结论：**任何单视角渲染（含各帧自视角）都不能给四臂排序**；唯一判据仍是跨帧相对 Z（90 对中位 A 64.5% / B 4.5%）。诊断脚本 `D:/ppt/figures/depth_pro_2_posefusion/_build/make_selfview_matrix.py`、`make_novel_view.py`、`make_colour_source_test.py`，产物 `f13_self_vs_cross.png` / `f15_novel_view.png` / `f14_colour_source_test.png`。
 
 ## 2026-11-28 — 路线判断与竞品动态调研页（PPT 54 页）
 

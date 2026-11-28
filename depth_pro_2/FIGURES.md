@@ -2,12 +2,13 @@
 
 记录 `D:/ppt/figures/depth_pro_2/` 中汇报素材的来源与再生成方式。实验结果以 `D:/output/results/depth_pro_2_results/` 为准；本目录仅改变展示，不改变深度、相机或 PLY。本页另含无需 PPT 的几何诊断图。
 
-## 2026-11-28 — 多图融合复盘 deck（`20261128-DepthPro2多图融合复盘.pptx`，14 页）
+## 2026-11-28 — 多图融合复盘 deck（`20261128-DepthPro2多图融合复盘.pptx`，15 页）
 
-- 新配图工程 `D:/ppt/figures/depth_pro_2_posefusion/`，出图脚本 `_build/make_figs.py`（图表，matplotlib + msyh）与 `_build/make_tsdf_zoom.py`（2×2 放大裁剪）。成品 12 张，全部由 `case1_nopose_recentered/depth_pro_2/` 的导出深度、manifest 位姿与 PLY 渲染，无调色/修补。
+- 新配图工程 `D:/ppt/figures/depth_pro_2_posefusion/`，出图脚本 `_build/make_figs.py`（图表，matplotlib + msyh）、`_build/make_tsdf_zoom.py`（2×2 放大裁剪）、`_build/make_selfview_matrix.py`（四臂 × 自视角/跨视角 2×4 矩阵）、`_build/make_novel_view.py`（十帧之外的新机位）、`_build/make_colour_source_test.py`（原色 vs 统一取色）。成品 15 张，全部由 `case1_nopose_recentered/depth_pro_2/` 的导出深度、manifest 位姿与 `depth_pro_2_pointcloud/` 的 PLY 渲染，无调色/修补。
+- **自视角陷阱三图（本轮新增，应「第 9 页看着 A 最好」复核）**：`f13_self_vs_cross.png` 2×4 矩阵，同格给渲染深度中位与高频斑驳；`f15_novel_view.png` 用 frame05 位姿绕世界竖直轴 +25° 合成十帧都不覆盖的新机位，A 覆盖 34% 且裂成多个副本、B 69% 仍是同一玩偶；`f14_colour_source_test.png` 把颜色统一从 frame00 取样后 A/B 斑驳 14.7/22.5 → 3.2/3.3，证明斑来自十层曝光差而非几何。数值落在 `numbers_selfview.json` / `numbers_colour_test.json`。
 - 关键图口径：`f10_cover.png` 同一份 frame 00 深度投回自己（覆盖 100%）与投到 frame 05（21%）；`f2_crossview.png` 加逐帧尺度列（68%）；`f5/f6/f11` 为 `scales.json`、`consistency.json`（90 有序对）与新增 `scales_t1.json` 的读数；`f3_arms.png` 四臂同 frame 00 视角；`f4/f12` 为 TSDF 与滤波在腹部、桌边的同区域放大。
-- 页序：封面、自视角判据、实验设置、两个根因、联合 vs 独立反证、逐帧 λ 修复、prior vs SfM、四臂、TSDF 机理、五轮调试、远景幻觉、交付口径、结论。deck 的 `DESIGN.md` 与 `slides/` 在 `D:/ppt/_src/20261128-DepthPro2多图融合复盘/`。
-- 新增数据：`depth_t1/`（10 次 T=1 独立前向）与 `inference_t1.json`、`scales_t1.json`（T=1 λ 离散 28.8%，T=10 9.9%）。提交 `902ad2c`。
+- 页序（15 页）：封面、自视角判据、实验设置、两个根因、联合 vs 独立反证、逐帧 λ 修复、prior vs SfM、四臂、**自视角陷阱（新机位证伪）**、TSDF 机理、五轮调试、远景幻觉、交付口径、结论。deck 的 `DESIGN.md` 与 `slides/` 在 `D:/ppt/_src/20261128-DepthPro2多图融合复盘/`。
+- 新增数据：`depth_t1/`（10 次 T=1 独立前向）与 `inference_t1.json`、`scales_t1.json`（T=1 λ 离散 28.8%，T=10 9.9%）。提交 `902ad2c`；15 页改版见 `bdbd4d4` 之后的自视角陷阱提交。
 
 ## 2026-11-28 — 路线判断 / 竞品动态两页与 54 页 PPT
 
