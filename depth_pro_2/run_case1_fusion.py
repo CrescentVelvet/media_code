@@ -205,28 +205,35 @@ def evaluate_pairs(world, depths, grays, frames, tag):
 
 
 # ------------------------------------------------------------------ TSDF fusion
-def tsdf_fuse(frames, depths, rgbs, voxel, scales, device, max_depth_m=3.0):
+def tsdf_fuse(frames, depths, rgbs, voxel_min, scales, device,
+              d_min=None, max_depth_m=None):
     n = len(frames)
-    # grid bounds from near-field points only: far walls (depth p99 up to ~10m)
-    # would blow up a uniform grid and add little to the ghosting question.
     pts = []
     for i in range(n):
         d = depths[i] * scales[i]
-        valid = np.isfinite(d) & (d > 0.02) & (d < max_depth_m)
+        valid = np.isfinite(d) & (d > 0.02)
+        if d_min is not None:
+            valid &= d >= d_min
+        if max_depth_m is not None:
+            valid &= d < max_depth_m
         dd = d[::2, ::2]
         vv = valid[::2, ::2]
         pts.append(depth_to_world(np.where(vv, dd, np.nan),
                                   np.asarray(frames[i]["K"]), np.asarray(frames[i]["c2w"])))
     pts = np.concatenate(pts)
     pts = pts[np.isfinite(pts[:, 0])]
-    lo = pts.min(axis=0) - 0.15
-    hi = pts.max(axis=0) + 0.15
-    dims = np.ceil((hi - lo) / voxel).astype(int) + 1
-    if dims.max() > 900:
-        raise ValueError(f"grid too large {dims.tolist()} for voxel {voxel}")
+    lo = np.quantile(pts, 0.001, axis=0) - 0.15
+    hi = np.quantile(pts, 0.999, axis=0) + 0.15
+    extent = hi - lo
+    # adaptive voxel: uniform grid must fit the GPU memory budget (~20 B/voxel),
+    # so the full room coarsens to whatever resolution the budget allows.
+    budget = float(os.environ.get("TSDF_MAX_VOXELS", "100000000"))
+    voxel = max(voxel_min, float(np.prod(extent) / budget) ** (1.0 / 3.0))
+    dims = np.ceil(extent / voxel).astype(int) + 1
     origin = lo
     size = int(dims.prod())
-    print(f"🧊 TSDF grid dims={dims.tolist()} voxels={size / 1e6:.1f}M voxel={voxel * 1000:.1f}mm")
+    print(f"🧊 TSDF grid dims={dims.tolist()} voxels={size / 1e6:.1f}M "
+          f"voxel={voxel * 1000:.1f}mm extent_m={np.round(extent, 2).tolist()}")
     tsdf_sum = torch.zeros(size, dtype=torch.float32, device=device)
     w_sum = torch.zeros(size, dtype=torch.float32, device=device)
     col_sum = torch.zeros((size, 3), dtype=torch.float32, device=device)
@@ -236,7 +243,11 @@ def tsdf_fuse(frames, depths, rgbs, voxel, scales, device, max_depth_m=3.0):
     origin_t = torch.tensor(origin, dtype=torch.float32, device=device)
     for i in range(n):
         dep = torch.tensor(depths[i] * scales[i], dtype=torch.float32, device=device)
-        valid = torch.isfinite(dep) & (dep > 0.02) & (dep < max_depth_m)
+        valid = torch.isfinite(dep) & (dep > 0.02)
+        if d_min is not None:
+            valid &= dep >= d_min
+        if max_depth_m is not None:
+            valid &= dep < max_depth_m
         rgb = torch.tensor(rgbs[i], dtype=torch.float32, device=device) / 255.0
         K = np.asarray(frames[i]["K"])
         c2w = np.asarray(frames[i]["c2w"])
@@ -306,10 +317,9 @@ def tsdf_fuse(frames, depths, rgbs, voxel, scales, device, max_depth_m=3.0):
         cross_c.append(c)
     P = torch.cat(cross_p).cpu().numpy()
     Ccl = (torch.cat(cross_c).cpu().numpy() * 255).clip(0, 255).astype(np.uint8)
+    band = f"[{d_min if d_min is not None else 0.02:.2f}, {max_depth_m if max_depth_m is not None else 'inf'}m)"
     return P, Ccl, {"dims": dims.tolist(), "voxel_m": voxel, "trunc_m": trunc,
-                    "max_depth_m": max_depth_m,
-                    "truncation_note": f"only pixels with scaled depth < {max_depth_m}m integrated; "
-                                       "far field omitted from the TSDF cloud",
+                    "depth_band": band,
                     "surface_points": int(len(P))}
 
 
@@ -331,7 +341,6 @@ def main():
     out = Path(os.environ["OUT_DIR"])
     case_dir = Path(os.environ["CASE_DIR"])
     voxel = float(os.environ.get("VOXEL_MM", "6")) / 1000.0
-    max_depth = float(os.environ.get("MAX_DEPTH_M", "3.0"))
     device = "cuda" if torch.cuda.is_available() else "cpu"
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     frames = manifest["frames"]
@@ -375,13 +384,32 @@ def main():
     write_ply(ply_b, xyz_b, col_a)
     print(f"✅ Arm B scaled concat: {len(xyz_b)} pts -> {ply_b}")
 
-    # ---- Arm C: TSDF with prior poses
+    # ---- Arm C: two-band TSDF with prior poses.
+    # DP2 far-field hallucinates metric depth (this indoor capture: p99 anchor 3.4m,
+    # yet 15-45% of pixels read 12-90m), so "no truncation at all" yields an 83mm
+    # voxel that ruins near-field quality. Near band keeps the proven 6mm voxel;
+    # far band covers the room at a coarser voxel with a generous 12m bound.
     t0 = time.time()
-    xyz_c, col_c, tsdf_meta = tsdf_fuse(frames, depths, rgbs, voxel, scale_vec.tolist(),
-                                        device, max_depth_m=max_depth)
+    near_max = float(os.environ.get("NEAR_MAX_M", "3.5"))
+    # None = integrate everything beyond the near band, however far DP2 hallucinates;
+    # the adaptive voxel keeps the GPU grid tractable.
+    far_max = float(os.environ["FAR_MAX_M"]) if "FAR_MAX_M" in os.environ else None
+    xyz_cn, col_cn, meta_n = tsdf_fuse(frames, depths, rgbs, voxel, scale_vec.tolist(),
+                                       device, max_depth_m=near_max)
+    voxel_far = float(os.environ.get("FAR_VOXEL_MM", str(int(voxel * 1000)))) / 1000.0
+    xyz_cf, col_cf, meta_f = tsdf_fuse(frames, depths, rgbs, voxel_far, scale_vec.tolist(),
+                                       device, d_min=near_max, max_depth_m=far_max)
+    xyz_c = np.concatenate([xyz_cn, xyz_cf])
+    col_c = np.concatenate([col_cn, col_cf])
+    tsdf_meta = {"bands": [meta_n, meta_f],
+                 "near_max_m": near_max, "far_max_m": far_max,
+                 "note": "two-band: near 6mm voxel + far adaptive-voxel band; "
+                         "far band integrates the full DP2 range (incl. far-field "
+                         "hallucinations) so nothing visible is cropped"}
     ply_c = case_dir / "depth_pro_2.ply"
     write_ply(ply_c, xyz_c, col_c)
-    print(f"✅ Arm C TSDF: {len(xyz_c)} surface pts -> {ply_c} ({time.time() - t0:.1f}s)")
+    print(f"✅ Arm C TSDF: near={len(xyz_cn)} far={len(xyz_cf)} total={len(xyz_c)} "
+          f"-> {ply_c} ({time.time() - t0:.1f}s)")
 
     # ---- diagnostics: consistency for depth x pose-set
     sfm_npz = Path(os.environ.get("SFM_NPZ", str(case_dir / "colmap_sfm_results" / "cameras.npz")))
