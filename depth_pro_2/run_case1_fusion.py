@@ -317,7 +317,8 @@ def tsdf_fuse(frames, depths, rgbs, voxel_min, scales, device,
         cross_c.append(c)
     P = torch.cat(cross_p).cpu().numpy()
     Ccl = (torch.cat(cross_c).cpu().numpy() * 255).clip(0, 255).astype(np.uint8)
-    band = f"[{d_min if d_min is not None else 0.02:.2f}, {max_depth_m if max_depth_m is not None else 'inf'}m)"
+    band = (f"[{(d_min if d_min is not None else 0.02):.2f}m, "
+            f"{f'{max_depth_m:.2f}m' if max_depth_m is not None else 'inf'})")
     return P, Ccl, {"dims": dims.tolist(), "voxel_m": voxel, "trunc_m": trunc,
                     "depth_band": band,
                     "surface_points": int(len(P))}
@@ -402,6 +403,7 @@ def main():
     xyz_c = np.concatenate([xyz_cn, xyz_cf])
     col_c = np.concatenate([col_cn, col_cf])
     tsdf_meta = {"bands": [meta_n, meta_f],
+                 "surface_points": int(len(xyz_c)),
                  "near_max_m": near_max, "far_max_m": far_max,
                  "note": "two-band: near 6mm voxel + far adaptive-voxel band; "
                          "far band integrates the full DP2 range (incl. far-field "
