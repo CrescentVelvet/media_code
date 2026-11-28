@@ -25,6 +25,8 @@ Env:
   NEIGHBOR_CHECK 1=与对应模式的正式高斯 PLY 做最近邻核对（默认 1）
   VERIFY_SCALE   1=pose 模式复核深度缩放（默认 1）
   OVERWRITE      1=允许覆盖本模式目录内已有同名 PLY（默认 0 拒绝）
+  SAVE_IMAGES    1=把 processed_images 一并存进 npz（默认 0）。59 号回投渲染需要
+                 与 depth 逐像素对齐的 GT，批量时靠它复用同一次推理，避免重跑三模式。
 """
 import json
 import os
@@ -79,9 +81,20 @@ def as44_batch(ext):
     return h
 
 
+def to_uint8(imgs):
+    """processed_images 可能是 uint8 或 float[0,1]；直接 astype(uint8) 会把 float 全归零。"""
+    a = np.asarray(imgs)
+    if a.dtype == np.uint8:
+        return a
+    if a.max() <= 1.0 + 1e-3:
+        return np.clip(a * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    return np.clip(a, 0, 255).astype(np.uint8)
+
+
 def unproject(depth, K, w2c, colors, conf, conf_thr, max_dist=0.0):
     """官方口径反投影：ray = K^-1 @ (u,v,1)，Xc = ray * depth[z]，Xw = c2w @ Xc。"""
     n, h, w = depth.shape
+    colors = to_uint8(colors)  # float[0,1] 直接 astype(uint8) 会全归零，颜色就没了
     us, vs = np.meshgrid(np.arange(w), np.arange(h))
     pix = np.stack([us, vs, np.ones_like(us)], axis=-1).reshape(-1, 3)  # (H*W,3)
     pts_all, col_all, view_all = [], [], []
@@ -207,7 +220,7 @@ def load_pose_inputs(mode, case, work_dir):
 
 
 def run_mode(model, mode, case, out_dir, process_res, conf_pcts, max_dist,
-             neighbor_check, verify_scale, overwrite):
+             neighbor_check, verify_scale, overwrite, save_images=False):
     print(f"\n{'=' * 70}\n🚀 模式 {mode}", flush=True)
     work_dir = out_dir.parent / f"{mode}_input"
     files, ext_in, ixt_in, ext_target, prov = load_pose_inputs(mode, case, work_dir)
@@ -306,6 +319,8 @@ def run_mode(model, mode, case, out_dir, process_res, conf_pcts, max_dist,
         intrinsics=K, extrinsics=w2c,
         image_shape=np.asarray(depth.shape[-2:]),
         image_names=np.asarray([Path(p).name for p in files]),
+        # SAVE_IMAGES=0 时留空占位：59 号据此判断能否直接复用，缺失就要求重跑
+        images=to_uint8(imgs) if save_images else np.zeros((0,), np.uint8),
         camera_input_extrinsics=np.zeros((0, 4, 4)) if ext_in is None else ext_in,
         camera_input_intrinsics=np.zeros((0, 3, 3)) if ixt_in is None else np.asarray(ixt_in),
         camera_target_extrinsics=np.zeros((0, 4, 4)) if ext_target is None else ext_target,
@@ -416,6 +431,7 @@ def main():
     neighbor_check = os.environ.get("NEIGHBOR_CHECK", "1") == "1"
     verify_scale = os.environ.get("VERIFY_SCALE", "1") == "1"
     overwrite = os.environ.get("OVERWRITE", "0") == "1"
+    save_images = os.environ.get("SAVE_IMAGES", "0") == "1"
     if not case.is_dir():
         sys.exit(f"❌ 案例目录不存在: {case}")
     if not (Path(model_dir) / "model.safetensors").is_file():
@@ -430,7 +446,8 @@ def main():
         out_dir = out_root / mode
         out_dir.mkdir(parents=True, exist_ok=True)
         summaries[mode] = run_mode(model, mode, case, out_dir, process_res, conf_pcts,
-                                   max_dist, neighbor_check, verify_scale, overwrite)
+                                   max_dist, neighbor_check, verify_scale, overwrite,
+                                   save_images)
 
     dump_json(out_root / "modes_summary.json", {
         "case": case.name, "modes": modes, "process_res": process_res,

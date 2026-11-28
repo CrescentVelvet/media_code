@@ -17,6 +17,7 @@ Env:
   VIEWS=0,4,5（渲染的目标视角）, CONF_PCT=40, SUB=1（点云像素步长）
   FILL_PX=2.5（空洞最近邻填充上限，像素）, PROCESS_RES=704
   MAX_DIST=0（>0 时剔除离渲染相机中心超过该米数的点，压飞点）
+  USE_NPZ=1（复读 55 号 npz，不重跑推理；要求 55 号带 SAVE_IMAGES=1）
 """
 import json
 import os
@@ -141,6 +142,11 @@ def psnr(a, b, mask):
     return 99.0 if mse <= 1e-10 else float(10.0 * np.log10(255.0 ** 2 / mse))
 
 
+def fmt_db(v, nd=2):
+    """PSNR 可能是 None（该视角一个点都没覆盖），直接 :.2f 会 TypeError 中断整批。"""
+    return "n/a" if v is None else f"{v:.{nd}f}"
+
+
 def main():
     case = Path(os.environ.get("CASE", DEFAULT_CASE))
     out_root = Path(os.environ.get("OUT_DIR", str(case / "depthanything3_pointcloud")))
@@ -161,36 +167,62 @@ def main():
 
     work_root = out_root / "modes"
     export55 = _load_export_module()
-    import torch
-    from depth_anything_3.api import DepthAnything3
     from depth_anything_3.utils.pose_align import align_poses_umeyama
+    use_npz = os.environ.get("USE_NPZ", "0") == "1"
 
-    model = DepthAnything3.from_pretrained(MODEL_DIR).to("cuda").eval()
+    # USE_NPZ=1：直接复用 55 号的 npz（含 SAVE_IMAGES=1 存下的 processed_images），
+    # 不再重跑三模式推理。批量场景每案例省 3 次前向（约 35s/案例）。
+    model = None
+    if not use_npz:
+        import torch
+        from depth_anything_3.api import DepthAnything3
+        model = DepthAnything3.from_pretrained(MODEL_DIR).to("cuda").eval()
 
     data = {}
     for mode in modes:
-        print(f"\n{'=' * 70}\n🚀 推理 {mode}", flush=True)
-        files, ext_in, ixt_in, ext_target, prov = export55.load_pose_inputs(
-            mode, case, work_root / f"{mode}_input")
-        torch.manual_seed(42)
-        np.random.seed(42)
-        pred = model.inference(
-            [str(p) for p in files], extrinsics=ext_in, intrinsics=ixt_in,
-            process_res=process_res, infer_gs=True,
-            ref_view_strategy="saddle_balanced", export_dir=None, export_format="")
-        depth = np.asarray(pred.depth, dtype=np.float32)
-        conf = np.asarray(pred.conf, dtype=np.float32)
-        K = np.asarray(pred.intrinsics, dtype=np.float64)
-        w2c = as44_batch(pred.extrinsics)
-        imgs = to_uint8(pred.processed_images)
-        names = [Path(p).name for p in files]
+        npz_path = work_root / mode / "da3_depth.npz"
+        if use_npz:
+            print(f"\n{'=' * 70}\n📂 复用 {npz_path}（不重跑推理）", flush=True)
+            if not npz_path.is_file():
+                sys.exit(f"❌ 缺 {npz_path}；先跑 55 号 MODES={mode} SAVE_IMAGES=1")
+            z = np.load(npz_path)
+            if z["images"].size == 0:
+                sys.exit(f"❌ {npz_path} 未存 images（55 号需 SAVE_IMAGES=1）；"
+                         f"回投渲染缺与 depth 严格对齐的 GT")
+            depth = z["depth"].astype(np.float32)
+            conf = z["conf"].astype(np.float32)
+            K = z["intrinsics"].astype(np.float64)
+            w2c = as44_batch(z["extrinsics"])
+            imgs = z["images"].astype(np.uint8)
+            names = [str(x) for x in z["image_names"]]
+            ext_in = (as44_batch(z["camera_input_extrinsics"])
+                      if z["camera_input_extrinsics"].size else None)
+            ext_target = (as44_batch(z["camera_target_extrinsics"])
+                          if z["camera_target_extrinsics"].size else None)
+            prov = {"source": f"55 号 npz 复用: {npz_path}", "mode": mode}
+        else:
+            print(f"\n{'=' * 70}\n🚀 推理 {mode}", flush=True)
+            files, ext_in, ixt_in, ext_target, prov = export55.load_pose_inputs(
+                mode, case, work_root / f"{mode}_input")
+            torch.manual_seed(42)
+            np.random.seed(42)
+            pred = model.inference(
+                [str(p) for p in files], extrinsics=ext_in, intrinsics=ixt_in,
+                process_res=process_res, infer_gs=True,
+                ref_view_strategy="saddle_balanced", export_dir=None, export_format="")
+            depth = np.asarray(pred.depth, dtype=np.float32)
+            conf = np.asarray(pred.conf, dtype=np.float32)
+            K = np.asarray(pred.intrinsics, dtype=np.float64)
+            w2c = as44_batch(pred.extrinsics)
+            imgs = to_uint8(pred.processed_images)
+            names = [Path(p).name for p in files]
+            del pred
         thr = np.array([np.percentile(conf[i], conf_pct) for i in range(len(conf))])
         data[mode] = {"depth": depth, "conf": conf, "K": K, "w2c": w2c, "imgs": imgs,
                       "names": names, "thr": thr, "ext_in": ext_in, "ext_target": ext_target,
                       "prov": prov}
         print(f"   depth {depth.shape} imgs {imgs.shape}/{imgs.dtype} "
               f"K0={np.round(K[0, 0, 0], 2)} 视角 {len(names)}", flush=True)
-        del pred
 
     ref = data["capture"]
     ref_ext = ref["ext_target"] if ref["ext_target"] is not None else ref["ext_in"]
@@ -261,9 +293,9 @@ def main():
             img_s, mask_s = render(P[keep_self], C[keep_self], ref["K"][j], ref_ext[j],
                                    H, W, fill_px)
             view["psnr_self_only"] = psnr(img_s, gt, mask_s)
-            print(f"   视角 {j}: PSNR={view['psnr_own']:.2f} dB 覆盖={view['coverage']:.1%} "
-                  f"中心={view['psnr_center']:.2f} dB | 自检(仅自身视角)="
-                  f"{view['psnr_self_only']:.2f} dB", flush=True)
+            print(f"   视角 {j}: PSNR={fmt_db(view['psnr_own'])} dB 覆盖={view['coverage']:.1%} "
+                  f"中心={fmt_db(view['psnr_center'])} dB | 自检(仅自身视角)="
+                  f"{fmt_db(view['psnr_self_only'])} dB", flush=True)
         results[mode] = per_view
 
     # ---------- 共同覆盖区（同一批像素上比较，避免"覆盖多反而吃亏"） ----------
@@ -275,7 +307,7 @@ def main():
             q["psnr_common"] = psnr(cache[(mode, j)][0], ref["imgs"][j], m_common)
             q["coverage_common"] = round(float(m_common.mean()), 4)
         common[f"view_{j:02d}"] = round(float(m_common.mean()), 4)
-        line = " | ".join(f"{MODE_LABEL.get(m, m)} {results[m]['view_%02d' % j]['psnr_common']:.2f}"
+        line = " | ".join(f"{MODE_LABEL.get(m, m)} {fmt_db(results[m]['view_%02d' % j]['psnr_common'])}"
                           for m in modes)
         print(f"🤝 视角 {j}: 共同覆盖 {m_common.mean():.1%} | {line} dB", flush=True)
 
@@ -355,7 +387,7 @@ def _figures(modes, results, views, render_dir, fig_dir, summary, H, W, ref, dat
                 ax.set_ylabel(label, fontsize=15, labelpad=10)
             if mode is not None:
                 q = results[mode][f"view_{j:02d}"]
-                ax.text(0.02, 0.02, f"{q['psnr_own']:.1f} dB", transform=ax.transAxes,
+                ax.text(0.02, 0.02, f"{fmt_db(q['psnr_own'], 1)} dB", transform=ax.transAxes,
                         fontsize=12, color="white",
                         bbox=dict(facecolor="black", alpha=0.55, pad=2.5, lw=0))
     fig.suptitle("点云回投渲染（leave-one-out）· 与原始视图逐像素对比 · 角标为 PSNR\n"
@@ -389,7 +421,7 @@ def _figures(modes, results, views, render_dir, fig_dir, summary, H, W, ref, dat
                 ax.set_ylabel(f"视角 {j}", fontsize=15, labelpad=10)
             if mode is not None:
                 q = results[mode][f"view_{j:02d}"]
-                ax.text(0.025, 0.025, f"{q['psnr_own']:.1f} dB", transform=ax.transAxes,
+                ax.text(0.025, 0.025, f"{fmt_db(q['psnr_own'], 1)} dB", transform=ax.transAxes,
                         fontsize=12.5, color="white",
                         bbox=dict(facecolor="black", alpha=0.55, pad=2.5, lw=0))
     fig.tight_layout(rect=[0.012, 0, 0.998, 0.985])
