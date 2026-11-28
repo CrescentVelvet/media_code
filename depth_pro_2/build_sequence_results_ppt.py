@@ -150,6 +150,21 @@ def main():
     text(slide, "同 buffered 深度，仅改变融合成员；不是旧 T=3 推理复刻。",
          62, 515, 780, 12, 8.5, "C9CCCE")
 
+    slide = base("连续机位 / CloudCompare 实测复核", "82 份逐帧 PLY 直接叠加：静态场景同样错层",
+                 "峰哥将 pcd/ 全部 82 份全点 PLY 载入 CloudCompare · 未做配准或深度融合")
+    fused_shot = assets / "cloudcompare_all82_fused.jpg"
+    with Image.open(fused_shot) as image:
+        assert image.size == (1920, 852)
+    card(slide, 45, 126, 870, 326)
+    picture = slide.shapes.add_picture(
+        str(fused_shot), Pt((960 - 320 * 1920 / 852) / 2), Pt(132),
+        Pt(320 * 1920 / 852), Pt(320))
+    card(slide, 45, 462, 870, 56)
+    text(slide, "与 P44 结论一致：重影不止人物区域——墙面、柜体、桌面均见多重表面，逐帧外参/深度存在系统性不一致。",
+         62, 470, 836, 14, 10, "E7E8E9")
+    text(slide, "错误来源 = 人物微动 + 逐帧相机位姿/深度不一致；需要运动分区与可见性筛选，而不是继续堆机位。",
+         62, 493, 836, 13, 9, "C9CCCE")
+
     near_medians = [r["all_projected"]["median"] for r in render["near_pairs"]]
     slide = base("连续机位 / 实测判断", "视角变密有帮助，但不能单独解决动态几何",
                  "旧三帧：64.6°～163.7°；相邻：中位 3.35°；相邻 Z 中位误差 "
@@ -174,25 +189,25 @@ def main():
         prs.slides._sldIdLst.remove(slide_id)
     for offset, slide_id in enumerate(new_ids):
         prs.slides._sldIdLst.insert(41 + offset, slide_id)
-    assert len(prs.slides) == 51
+    assert len(prs.slides) == 52
     for page, slide in enumerate(prs.slides, 1):
         for shape in slide.shapes:
             if shape.shape_type == MSO_SHAPE_TYPE.MEDIA or not shape.has_text_frame:
                 continue
             for paragraph in shape.text_frame.paragraphs:
                 for run in paragraph.runs:
-                    if re.fullmatch(r"\d{2} / (?:12|18|24|42|44|46)", run.text.strip()):
-                        run.text = f"{page:02d} / 51"
-        if 1 < page < 51:
-            footer = f"{page:02d} / 51"
+                    if re.fullmatch(r"\d{2} / (?:12|18|24|42|44|46|51)", run.text.strip()):
+                        run.text = f"{page:02d} / 52"
+        if 1 < page < 52:
+            footer = f"{page:02d} / 52"
             if not any(s.has_text_frame and s.text.strip() == footer for s in slide.shapes):
                 text(slide, footer, 884, 513, 50, 15, 10.5, "C9CCCE", align=PP_ALIGN.RIGHT)
     if os.environ.get("RESTORE_LEGACY_MEDIA", "1") == "1":
         legacy = [
             (9, "human", "rgb_depth_pcd_comparison.mp4", "human_rgb_depth_pcd_comparison_poster.jpg"),
             (25, "router", "rgb_depth_pcd_comparison.mp4", "router_rgb_depth_pcd_comparison_poster.jpg"),
-            (46, "video_7ef19637", "rgb_depth_comparison.mp4", "video_7ef19637_rgb_depth_poster.png"),
-            (47, "video_a964d156", "rgb_depth_comparison.mp4", "video_a964d156_rgb_depth_poster.png"),
+            (47, "video_7ef19637", "rgb_depth_comparison.mp4", "video_7ef19637_rgb_depth_poster.png"),
+            (48, "video_a964d156", "rgb_depth_comparison.mp4", "video_a964d156_rgb_depth_poster.png"),
         ]
         for page, group, filename, poster_name in legacy:
             slide = prs.slides[page - 1]
@@ -221,12 +236,12 @@ def main():
         for item, data in items:
             package.writestr(item, data)
     write_json(results / "human_sequence_82/ppt_build_audit.json", {
-        "input": str(source), "output": str(output), "old_pages": 47, "new_pages": [42, 43, 44, 45],
-        "slides": 51,
+        "input": str(source), "output": str(output), "old_pages": 47, "new_pages": [42, 43, 44, 45, 46],
+        "slides": 52,
         "unresolved_media": {"page": 41, "action": "Retained original screenshot as a static image; original malformed package preserved separately",
                              "note": "Original CloudCompare recording unavailable; no replacement fabricated."},
         "notes": "Preserve the pre-existing CloudCompare page; its unavailable original recording is not replaced with a new result."})
-    print(json.dumps({"pptx": str(output), "slides": 51, "new_pages": [42, 43, 44, 45]}, ensure_ascii=False))
+    print(json.dumps({"pptx": str(output), "slides": 52, "new_pages": [42, 43, 44, 45, 46]}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

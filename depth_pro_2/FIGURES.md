@@ -2,6 +2,12 @@
 
 记录 `D:/ppt/figures/depth_pro_2/` 中汇报素材的来源与再生成方式。实验结果以 `D:/output/results/depth_pro_2_results/` 为准；本目录仅改变展示，不改变深度、相机或 PLY。本页另含无需 PPT 的几何诊断图。
 
+## 2026-11-28 — CloudCompare 复核页与 52 页 PPT
+
+- **P45 新增**：峰哥实测截图 `assets/cloudcompare_all82_fused.jpg`（1920×852，来自 `human_sequence_82/pcd/` 82 份全点 PLY 直接叠加），等比按高度适配居中。结论：静态场景同样错层，错误来源 = 人物微动 + 逐帧外参/深度系统性不一致。
+- 页序：P41 CloudCompare，P42–44 不变，P45 新增，P46 判断，P47 猴子、P48 鸵鸟，P49–52 SA；共 **52 页**，页脚 `NN / 52`。构建/验收命令与 11-25 相同（见下），脚本已同步页数与新页断言。PowerPoint 只读导出 `_build/final_render_sequence_52/`。
+- 下述 11-25 各条目中的「51 页」「P45 判断」「P46–47 猴鸵」「P48–51 SA」均被本页页序取代，其余内容（视频、对照、验收口径）不变。
+
 ## 2026-11-25 — 连续机位四页与 51 页 PPT
 
 - **P42 RGB／全场景深度、P43 局部邻域 PCD Splat／PCD Depth**：视频来自 `human_sequence_82/`，各 82 帧、12fps、2304×1574；海报是真实中间帧。每页说明模型不接收外参、点圆盘不是训练 3DGS、预览抽样与全点 PLY 的区别。无采集时间戳，12fps 只作浏览。

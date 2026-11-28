@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate continuous-sequence experiment and current 51-page PPT delivery.
+"""Validate continuous-sequence experiment and current 52-page PPT delivery.
 
 Env vars: RESULTS_DIR, ASSET_DIR, PPTX_PATH, EXPECT_MEDIA_REPAIRED (0/1).
 Set FFMPEG_PATH for full null-sink decoding, or FFPROBE_PATH for ffprobe.
@@ -81,19 +81,20 @@ def main():
             if name.endswith((".xml", ".rels")):
                 etree.fromstring(package.read(name))
         parts = slide_parts(package)
-        assert len(parts) == 51
+        assert len(parts) == 52
         titles = {}
         media = [name for name in package.namelist() if name.startswith("ppt/media/") and name.endswith(".mp4")]
         for page, part in parts.items():
             root = etree.fromstring(package.read(part))
             texts = ["".join(node.itertext()).strip() for node in xml_findall(root, "shape_texts")]
             titles[page] = [t for t in texts if len(t) > 10 and not re.fullmatch(r"\d{2} / \d{2}", t)]
-            footers = [t for t in texts if re.fullmatch(r"\d{2} / (?:12|18|24|42|44|46|51)", t)]
-            if 1 < page < 51:
-                assert footers == [f"{page:02d} / 51"], (page, footers)
+            footers = [t for t in texts if re.fullmatch(r"\d{2} / (?:12|18|24|42|44|46|51|52)", t)]
+            if 1 < page < 52:
+                assert footers == [f"{page:02d} / 52"], (page, footers)
         for page, expected in {
             41: "CloudCompare", 42: "RGB / 全场景深度", 43: "PCD Splat / PCD Depth",
-            44: "增加机位不等于改善几何", 45: "视角变密有帮助", 46: "猴子", 47: "鸵鸟",
+            44: "增加机位不等于改善几何", 45: "静态场景同样错层", 46: "视角变密有帮助",
+            47: "猴子", 48: "鸵鸟",
         }.items():
             assert any(expected in text for text in titles[page]), (page, titles[page])
         cloud = etree.fromstring(package.read(parts[41]))
@@ -116,6 +117,27 @@ def main():
         assert abs(width / height - 2560 / 1372) < .001
         assert not any(rel.get("Type", "").endswith("/video") for rel in rels)
         assert "2560 × 1372 · 原图比例" in titles[41]
+        # P45: the user's CloudCompare evidence screenshot must be embedded
+        # byte-identically to the asset, sized inside the canvas, ratio kept.
+        fused = etree.fromstring(package.read(parts[45]))
+        fused_picture = xml_findall(fused, "pictures")[0]
+        fused_rid = xml_findall(fused_picture, "blips")[0].get(R + "embed")
+        fused_rels = etree.fromstring(package.read(slide_rel_path(parts[45])))
+        fused_target = next(rel.get("Target") for rel in fused_rels if rel.get("Id") == fused_rid)
+        fused_part = posixpath.normpath(posixpath.join("ppt/slides", fused_target))
+        assert (Path(os.environ["ASSET_DIR"]) / "cloudcompare_all82_fused.jpg").read_bytes() == \
+            package.read(fused_part)
+        assert not any(rel.get("Type", "").endswith("/video") for rel in fused_rels)
+        fused_transform = fused_picture.find(
+            "./p:spPr/a:xfrm",
+            {"p": "http://schemas.openxmlformats.org/presentationml/2006/main",
+             "a": "http://schemas.openxmlformats.org/drawingml/2006/main"})
+        fused_offset = fused_transform.find("./{http://schemas.openxmlformats.org/drawingml/2006/main}off")
+        fused_extent = fused_transform.find("./{http://schemas.openxmlformats.org/drawingml/2006/main}ext")
+        fx, fy = (int(fused_offset.get(k)) / 12700 for k in ("x", "y"))
+        fwidth, fheight = (int(fused_extent.get(k)) / 12700 for k in ("cx", "cy"))
+        assert fx >= 0 and fy >= 0 and fx + fwidth <= 960 and fy + fheight <= 540
+        assert abs(fwidth / fheight - 1920 / 852) < .001
         checked = []
         for page, filename in ((42, "rgb_depth_comparison.mp4"), (43, "pcd_splat_depth_comparison.mp4")):
             part = parts[page]
@@ -131,7 +153,7 @@ def main():
             assert xml_findall(root, "timing_videos")
             checked.append({"page": page, "file": filename, "embedded": True,
                             "sha256": sha256(scene / filename), "frames": 82, "fps": 12})
-        report = {"pptx": str(deck), "slides": 51, "new_video_checks": checked,
+        report = {"pptx": str(deck), "slides": 52, "new_video_checks": checked,
                   "embedded_mp4_count": len(media), "sequence_frames": 82,
                   "full_ply_points": audit["fused_ply"]["points"],
                   "near_pair_z_median_range": [float(min(near)), float(max(near))],
@@ -139,14 +161,14 @@ def main():
                   "warnings": []}
         if os.environ.get("EXPECT_MEDIA_REPAIRED", "0") == "1":
             assert len(media) == 6, media
-            for page, scene_name in ((9, "human"), (25, "router"), (46, "video_7ef19637"), (47, "video_a964d156")):
+            for page, scene_name in ((9, "human"), (25, "router"), (47, "video_7ef19637"), (48, "video_a964d156")):
                 rels = etree.fromstring(package.read(slide_rel_path(parts[page])))
                 videos = [rel for rel in rels if rel.get("Type", "").endswith("/video")]
                 assert len(videos) == 1
                 name = "ppt/media/" + PurePosixPath(videos[0].get("Target")).name
                 filename = "rgb_depth_pcd_comparison.mp4" if page in (9, 25) else "rgb_depth_comparison.mp4"
                 assert package.read(name) == (results / scene_name / filename).read_bytes()
-            report["legacy_video_repairs"] = [9, 25, 46, 47]
+            report["legacy_video_repairs"] = [9, 25, 47, 48]
             report["unresolved_legacy_media"] = [{"page": 41, "reason": "Original CloudCompare recording not found in project output or PPT backups; no substitute fabricated."}]
             report["warnings"].append("Pre-existing CloudCompare recording on P41 remains unavailable; its page is preserved, not passed as playable.")
     write_json(scene / "ppt_validation.json", report)
