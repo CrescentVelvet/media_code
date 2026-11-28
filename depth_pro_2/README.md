@@ -90,6 +90,10 @@ SCENE_DIR=../depth_pro_2_results/router bash depth_pro_2/03_render_geometry.sh
 
 实测密机位没有自动消除人物重影：同一 buffered 深度、固定目标相机下，全 82 帧直接叠加比三帧保留更多时刻的姿态。详见 [EXPERIMENTS.md](EXPERIMENTS.md)；WSL 显式路径命令见 [README_wsl.md](README_wsl.md)，PPT 重建和验收见 [FIGURES.md](FIGURES.md)。
 
+## case1 十帧：位姿条件融合实验（消多图重影）
+
+`07_prepare_case1.sh` → `09_run_case1_inference.sh` → `10_run_case1_fusion.sh` 处理海思 case1（10 张静态帧 + 米制 prior 位姿 + SfM 位姿）。结论：**网络仍不吃外参，但位姿在融合段可用**——SIFT 对 prior 位姿三角化求逐帧尺度（DP2 米制深度差 ~4.7×、逐帧漂移 ~9.9%），校正后 90 有序对相对 Z 中位从 64.5% 降到 4.5%；TSDF 融合输出单一表面。SfM 位姿远不如输入 prior 位姿（scaled+SfM 76.9%）。产物直接落样例目录：`depth_pro_2.ply`（TSDF）+ 两个 concat 对照 + `depth_pro_2/` 包。详见 EXPERIMENTS.md 2026-11-28。
+
 ## 视频输入：官方 buffered 滑窗
 
 `05_run_video_inference.sh` 用官方 `infer_video(window=16, overlap=4, mode="buffered")` 逐帧处理整段视频，默认使用第一窗口估计的全视频共享焦距；`VIDEO_ONLY=1 bash depth_pro_2/06_render_video_results.sh` 只输出原 RGB／全场景深度并排 MP4，不生成 PCD 或额外表格。省略 `VIDEO_ONLY` 时，旧模式另输出代表帧局部相机 PLY、PCD splat/depth 与来源审计。视频没有标定 K / 相机位姿时，**不得把逐帧局部 PCD 拼成已注册世界坐标点云**。官方天空逆深度可为 0、深度为 `inf`，只从有限深度导点；展示时以共同色阶保留无有限点区域，不伪造深度。
