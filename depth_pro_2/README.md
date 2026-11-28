@@ -92,7 +92,7 @@ SCENE_DIR=../depth_pro_2_results/router bash depth_pro_2/03_render_geometry.sh
 
 ## case1 十帧：位姿条件融合实验（消多图重影）
 
-`07_prepare_case1.sh` → `09_run_case1_inference.sh` → `10_run_case1_fusion.sh` 处理海思 case1（10 张静态帧 + 米制 prior 位姿 + SfM 位姿）。结论：**网络仍不吃外参，但位姿在融合段可用**——SIFT 对 prior 位姿三角化求逐帧尺度（DP2 米制深度差 ~4.7×、逐帧漂移 ~9.9%），校正后 90 有序对相对 Z 中位从 64.5% 降到 4.5%；TSDF 融合输出单一表面。SfM 位姿远不如输入 prior 位姿（scaled+SfM 76.9%）。产物直接落样例目录：`depth_pro_2.ply`（TSDF）+ 两个 concat 对照 + `depth_pro_2/` 包。详见 EXPERIMENTS.md 2026-11-28。
+`07_prepare_case1.sh` → `09_run_case1_inference.sh` → `10_run_case1_fusion.sh` 处理海思 case1（10 张静态帧 + 米制 prior 位姿 + SfM 位姿）。结论：**网络仍不吃外参，但位姿在融合段可用**——SIFT 对 prior 位姿三角化求逐帧尺度（DP2 米制深度差 ~4.7×、逐帧漂移 ~9.9%），校正后 90 有序对相对 Z 中位从 64.5% 降到 4.5%；SfM 位姿远不如输入 prior 位姿（scaled+SfM 76.9%）。产物落样例目录：`depth_pro_2.ply`（推荐：多视图支持滤波的稠密点云，保留 72.2% 像素级点、颜色不平均）+ `depth_pro_2_baseline_concat.ply`（对照组）+ `depth_pro_2_scaled_concat.ply`（只做逐帧尺度）+ `depth_pro_2_tsdf.ply`（三波段 TSDF 单层表面，几何对照）+ `depth_pro_2/` 包。TSDF 截断带宽（30mm）远小于帧间分歧（5～10cm），会抽出碎点，不作主交付。详见 EXPERIMENTS.md 2026-11-28。
 
 ## 视频输入：官方 buffered 滑窗
 

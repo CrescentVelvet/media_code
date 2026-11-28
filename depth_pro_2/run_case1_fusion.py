@@ -238,7 +238,10 @@ def tsdf_fuse(frames, depths, rgbs, voxel_min, scales, device,
     w_sum = torch.zeros(size, dtype=torch.float32, device=device)
     col_sum = torch.zeros((size, 3), dtype=torch.float32, device=device)
     col_w = torch.zeros(size, dtype=torch.float32, device=device)
-    trunc = 5.0 * voxel
+    # trunc default 5*voxel assumes KinectFusion-grade depth agreement; here the
+    # inter-frame mismatch is ~9cm at 2m, so a fixed larger trunc is needed to keep
+    # the sign field from flipping near the surface (TRUNC_MM overrides).
+    trunc = float(os.environ.get("TRUNC_MM", "0")) / 1000.0 or 5.0 * voxel
     step = 0.5 * voxel
     dims_t = torch.tensor(dims, dtype=torch.int64, device=device)
     origin_t = torch.tensor(origin, dtype=torch.float32, device=device)
@@ -340,6 +343,77 @@ def tsdf_fuse(frames, depths, rgbs, voxel_min, scales, device,
                     "surface_points": int(len(P))}
 
 
+def recolor_from_views(P, frames, depths, rgbs, scales, fallback,
+                       tol_abs=0.01, tol_rel=0.02):
+    """Median colour over the frames whose own depth agrees with the fused point.
+
+    TSDF voxel colour is a mean over rays/frames (incl. samples at the truncation
+    edge), and a single "best frame" pick still lands on neighbouring objects at
+    depth discontinuities. Requiring |z - depth| below tolerance (an implicit
+    visibility test) and taking the per-channel median over all such frames votes
+    out the wrong-object samples.
+    """
+    n = len(P)
+    cols = np.full((len(frames), n, 3), np.nan, dtype=np.float32)
+    for i, fr in enumerate(frames):
+        K = np.asarray(fr["K"])
+        w2c = np.asarray(fr["w2c"])
+        cam = P @ w2c[:3, :3].T + w2c[:3, 3]
+        z = cam[:, 2]
+        ok = z > 0.01
+        u = K[0, 0] * cam[:, 0] / np.maximum(z, 1e-6) + K[0, 2]
+        v = K[1, 1] * cam[:, 1] / np.maximum(z, 1e-6) + K[1, 2]
+        h, w = depths[i].shape
+        ui = np.round(u).astype(np.int64)
+        vi = np.round(v).astype(np.int64)
+        ok &= (ui >= 0) & (ui < w) & (vi >= 0) & (vi < h)
+        idx = np.flatnonzero(ok)
+        d_obs = depths[i][vi[idx], ui[idx]] * scales[i]
+        good = np.isfinite(d_obs) & (np.abs(z[idx] - d_obs) < tol_abs + tol_rel * z[idx])
+        idx = idx[good]
+        cols[i, idx] = rgbs[i][vi[idx], ui[idx]]
+    with np.errstate(all="ignore"):
+        med = np.nanmedian(cols, axis=0)
+    got = np.isfinite(med[:, 0])
+    col = fallback.copy()
+    col[got] = np.clip(med[got], 0, 255).astype(np.uint8)
+    print(f"🎨 recolour: {got.mean():.3f} of points matched >=1 frame, "
+          f"median matched frames={np.median(np.isfinite(cols[:, :, 0]).sum(0)):.0f}")
+    return col
+
+
+def support_filter(P, frames, depths, scales, owner, tol_abs=0.01, tol_rel=0.02, chunk=400_000):
+    """Keep only points whose depth another view confirms (dense alternative to TSDF).
+
+    TSDF needs frame depths to agree to well below its truncation; here they differ
+    by ~5-10cm, so a 6mm/30mm TSDF turns that disagreement into speckle. Instead we
+    keep the per-pixel dense cloud untouched and drop points that no other frame
+    re-observes at the same 3D location. Colour stays per-pixel (no averaging).
+    """
+    keep = np.zeros(len(P), dtype=bool)
+    best = 0
+    for j, fr in enumerate(frames):
+        K = np.asarray(fr["K"])
+        w2c = np.asarray(fr["w2c"])
+        h, w = depths[j].shape
+        d_j = depths[j] * scales[j]
+        for s in range(0, len(P), chunk):
+            Q = P[s:s + chunk]
+            cam = Q @ w2c[:3, :3].T + w2c[:3, 3]
+            z = cam[:, 2]
+            ok = z > 0.02
+            u = np.round(K[0, 0] * cam[:, 0] / np.maximum(z, 1e-6) + K[0, 2]).astype(np.int64)
+            v = np.round(K[1, 1] * cam[:, 1] / np.maximum(z, 1e-6) + K[1, 2]).astype(np.int64)
+            ok &= (u >= 0) & (u < w) & (v >= 0) & (v < h)
+            idx = np.flatnonzero(ok)
+            idx = idx[owner[s:s + chunk][idx] != j]  # another view must confirm it
+            zz = z[idx]
+            d_obs = d_j[v[idx], u[idx]]
+            keep[s + idx[np.abs(zz - d_obs) < tol_abs + tol_rel * zz]] = True
+        best = max(best, int(keep.sum()))
+    return keep
+
+
 def umeyama(src, dst):
     """dst ~= s * R @ src + t (row vectors: apply as src @ R.T * s + t)."""
     cs, cd = src.mean(0), dst.mean(0)
@@ -397,9 +471,19 @@ def main():
     # ---- Arm B: scaled concat
     world_scaled = [depth_to_world(d * scale_vec[i], Ks[i], c2ws[i]) for i, d in enumerate(depths)]
     xyz_b = np.concatenate([w[v] for w, v in zip(world_scaled, valid)])
+    owner = np.concatenate([np.full(int(v.sum()), i, np.uint8) for i, v in enumerate(valid)])
     ply_b = case_dir / "depth_pro_2_scaled_concat.ply"
     write_ply(ply_b, xyz_b, col_a)
     print(f"✅ Arm B scaled concat: {len(xyz_b)} pts -> {ply_b}")
+
+    # ---- Arm B2: support-filtered dense cloud (keeps pixel colours, drops floaters)
+    t0 = time.time()
+    keep = support_filter(xyz_b, frames, depths, scale_vec, owner)
+    xyz_b2, col_b2 = xyz_b[keep], col_a[keep]
+    ply_b2 = case_dir / "depth_pro_2.ply"
+    write_ply(ply_b2, xyz_b2, col_b2)
+    print(f"✅ Arm B2 filtered: {len(xyz_b2)}/{len(xyz_b)} pts kept "
+          f"({keep.mean() * 100:.1f}%) -> {ply_b2} ({time.time() - t0:.1f}s)")
 
     # ---- Arm C: two-band TSDF with prior poses.
     # DP2 far-field hallucinates metric depth (this indoor capture: p99 anchor 3.4m,
@@ -428,9 +512,10 @@ def main():
         xyz_parts.append(xyz_band)
         col_parts.append(col_band)
         band_meta.append(meta_b)
-        print(f"  🧱 band {name}: {len(xyz_b)} pts (voxel {meta_b['voxel_m'] * 1000:.1f}mm)")
+        print(f"  🧱 band {name}: {len(xyz_band)} pts (voxel {meta_b['voxel_m'] * 1000:.1f}mm)")
     xyz_c = np.concatenate(xyz_parts)
-    col_c = np.concatenate(col_parts)
+    col_c = recolor_from_views(xyz_c, frames, depths, rgbs, scale_vec,
+                               fallback=np.concatenate(col_parts))
     tsdf_meta = {"bands": band_meta,
                  "surface_points": int(len(xyz_c)),
                  "near_max_m": near_max, "mid_max_m": mid_max, "far_max_m": far_max,
@@ -438,7 +523,7 @@ def main():
                  "note": "three-band: near 6mm / mid 24mm / backdrop adaptive voxel; "
                          "backdrop integrates the full DP2 range (far-field "
                          "hallucinations) for coverage only, nothing is cropped"}
-    ply_c = case_dir / "depth_pro_2.ply"
+    ply_c = case_dir / "depth_pro_2_tsdf.ply"
     write_ply(ply_c, xyz_c, col_c)
     per_band = ", ".join(
         "{}={}".format(m["name"], m["surface_points"]) for m in band_meta)
@@ -512,7 +597,7 @@ def main():
     prev_dir.mkdir(exist_ok=True)
     fr0 = frames[0]
     for tag, xyz, col in (("A_baseline", xyz_a, col_a), ("B_scaled", xyz_b, col_a),
-                          ("C_tsdf", xyz_c, col_c)):
+                          ("B2_filtered", xyz_b2, col_b2), ("C_tsdf", xyz_c, col_c)):
         img, _, cov = render_splat(xyz, col, fr0, (frames[0]["height"], frames[0]["width"]))
         Image.fromarray(img).save(prev_dir / f"{tag}_in_frame00.png")
         print(f"🖼️ preview {tag}: coverage={cov:.3f}")
@@ -529,10 +614,17 @@ def main():
         "image_names": [fr["name"] for fr in frames],
         "input_sha256": [fr["source_sha256"] for fr in frames],
         "poses": "prior_camera.json recentered metric (PINHOLE K)",
+        "deliverable": "depth_pro_2.ply (support-filtered dense cloud)",
         "arms": {
-            "A_baseline_concat": {**ply_info(ply_a), "note": "raw DP2 depth + prior pose, direct concat"},
+            "deliverable_filtered": {**ply_info(ply_b2),
+                                     "note": "RECOMMENDED. scaled concat kept only where another "
+                                             "view re-observes the same 3D point (tol 1cm+2%); "
+                                             "pixel colours untouched, no voxel quantisation",
+                                     "kept_fraction": float(keep.mean())},
+            "A_baseline_concat": {**ply_info(ply_a), "note": "CONTROL. raw DP2 depth + prior pose, direct concat"},
             "B_scaled_concat": {**ply_info(ply_b), "note": "per-frame SIFT-triangulation scale, concat"},
-            "C_tsdf": {**ply_info(ply_c), "note": "scaled depth TSDF fusion, prior poses",
+            "C_tsdf": {**ply_info(ply_c), "note": "scaled depth TSDF, prior poses; single-layer "
+                                                  "geometry but 6mm grid + voxel colour averaging",
                        **tsdf_meta}},
         "key_findings": {
             "sift_scale_spread": spread,

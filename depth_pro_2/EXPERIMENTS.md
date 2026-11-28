@@ -11,7 +11,9 @@
 - **位姿集对照**：SfM 位姿 similarity 对齐后相机中心残差中位仅 0.0124 m，但与 DP2 深度配合远差于 prior 位姿（raw+SfM 中位 209%，scaled+SfM 76.9% vs scaled+prior 4.5%）。即**输入 prior 位姿比 SfM 位姿有用得多**——SfM K/畸变模型与 DP2 深度生成口径不一致，且 604 稀疏点 SfM 相对旋转不可靠。结论：用输入位姿，不用 SfM 位姿。
 - **TSDF 全范围双波段（应「不要截断」反馈改版）**：DP2 远景米制深度是幻觉——scaled 后 p90 达 11.9 m、p99 44 m、单帧 max 67～89 m，而 SfM 604 特征点 p99 离最近相机仅 3.4 m；可视化确认 >12 m 像素成片落在室内地板/墙面（真实距离应 <8 m），仿射拟合（s=3.99, b=0.27，锚点 0.2～9 m）外推也吸收不了。统一网格全范围会被 40 m 包围盒拖成 83 mm 体素、近景全毁；改为**双波段**：近景 [0, 3.5 m) 保 6 mm 体素，远景 [3.5 m, +∞) 自适应体素（≈85 mm），输出 154 万表面点（近 108 万 + 远 46 万），全场景无裁剪、无双墙。审查边界：远景点位置是幻觉深度的 TSDF 平均，不是真实墙面距离。
 - 局限：①4.74× 只证相对一致（scaled 深度 ~2.1 m 与采集轨道 1.27～1.94 m 相容，raw 则相机陷入物体内，故采信 scaled≈米制）；②畸变未去（k1≈0.10，位姿与深度同源图像，系统偏差残留）；③剩余 4.5% 误差含非刚性深度畸变，逐帧单尺度无法完全吸收；④远景（>3.5 m）体素 85 mm，只保证覆盖不保证精度。
-- 产物（样例目录，仿其他算法格式）：`depth_pro_2.ply`（TSDF 推荐）+ `depth_pro_2_baseline_concat.ply` / `depth_pro_2_scaled_concat.ply` + `depth_pro_2/`（manifest、逐帧深度、scales.json、consistency.json、summary.json、fused_preview/）。预览图自视角近满覆盖不证明几何正确（splat 半径 2.5px 触顶）。
+- 产物（样例目录，仿其他算法格式）：`depth_pro_2.ply`（推荐交付，见下条）+ `depth_pro_2_baseline_concat.ply` / `depth_pro_2_scaled_concat.ply` + `depth_pro_2/`（manifest、逐帧深度、scales.json、consistency.json、summary.json、fused_preview/）。预览图自视角近满覆盖不证明几何正确（splat 半径 2.5px 触顶）。
+- **交付物改版（峰哥复核「TSDF 视觉不如 scaled concat」）**：TSDF 在本数据上有方法层缺陷——实测 TSDF 表面点与各帧自身深度的偏差中位约 0.10～0.16 m（含遮挡混淆），严格容差（5 mm+0.5%）下仅 2%～10% 的点能在任一帧找到对应深度；而 TSDF 截断默认 5×voxel=30 mm，**远小于帧间实际分歧（scaled 后仍有 ~5～10 cm）**，符号场在表面附近翻转 → 零交叉抽出碎点；体素颜色又是多帧多射线平均（帧间曝光均值 146.8～173.9），读数发暗斑驳。因此 TSDF 降为几何对照 `depth_pro_2_tsdf.ply`（三波段：近 6 mm / 中 24 mm / 背景自适应 80.6 mm，169.5 万点）。
+- **主交付改为多视图支持滤波的稠密点云**：在 scaled concat 上，仅保留"另一视角在同位置重观测到"的点（容差 1 cm + 2%·z，逐点排除自身来源帧），72.2% 保留（357.9 万点），颜色沿用原始像素不平均。视觉上既无重影也无 TSDF 的碎点/暗斑，稠密度接近 concat。命名对照：`depth_pro_2_baseline_concat.ply` = **对照组**（原始深度，重现重影），`depth_pro_2_scaled_concat.ply` = 最小修复臂（只做逐帧尺度），`depth_pro_2.ply` = 推荐交付。
 
 ## 2026-11-28 — 路线判断与竞品动态调研页（PPT 54 页）
 
