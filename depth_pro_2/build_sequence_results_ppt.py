@@ -22,6 +22,121 @@ from pptx.util import Pt
 from build_full_view_splat_depth_ppt import card, text
 from io_utils import write_json
 
+# Deck palette (see DESIGN.md); figures must match the dark slides.
+_FIG_BG = (35, 44, 55)
+_FIG_PANEL = (24, 31, 41)
+_FIG_TEXT = (231, 232, 233)
+_FIG_SUB = (201, 204, 206)
+_FIG_ACCENT = (99, 167, 212)
+_FIG_CORAL = (240, 153, 123)
+
+
+def _cjk_font(size, bold=False):
+    from PIL import ImageFont
+    name = "msyhbd.ttc" if bold else "msyh.ttc"
+    path = Path("C:/Windows/Fonts") / name
+    return ImageFont.truetype(str(path), size)
+
+
+def _person(image, x, y, color, alpha=255, scale=1.0):
+    """Head + torso glyph drawn as an alpha overlay so ghosts stay faint."""
+    from PIL import Image, ImageDraw
+    radius = int(20 * scale)
+    overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    fill = color + (alpha,)
+    draw.ellipse([x - radius, y, x + radius, y + 2 * radius], fill=fill)
+    draw.rounded_rectangle([x - int(34 * scale), y + 2 * radius + 8,
+                            x + int(34 * scale), y + int(150 * scale)],
+                           radius=int(18 * scale), fill=fill)
+    image.paste(overlay, (0, 0), overlay)
+
+
+def draw_routes_figure(target):
+    """Route A (fuse-then-feedforward) vs route B (per-image init + joint opt)."""
+    from PIL import Image, ImageDraw
+    width, height = 1740, 700
+    image = Image.new("RGB", (width, height), _FIG_BG)
+    draw = ImageDraw.Draw(image)
+    lane_font = _cjk_font(34, True)
+    title_font = _cjk_font(36, True)
+    sub_font = _cjk_font(27)
+    lanes = [
+        ("路线 A · 先融合再前馈（不推荐）", _FIG_CORAL, [
+            ("多图 DP2 深度", "单图各自准确"),
+            ("融合成单一点云", "动态主体本质不可融 · 静态区也有系统性错层"),
+            ("前馈高斯训练", "拟合融合结果"),
+            ("误差烘焙进参数", "继承全部融合错误 ×"),
+        ]),
+        ("路线 B · 单图 init + 联合优化（推荐）", _FIG_ACCENT, [
+            ("每图 DP2 深度 / 点云", "单图质量高 · 已实测"),
+            ("init 多视图高斯", "不做显式融合 · 不做 ICP"),
+            ("3DGS 联合优化", "光度损失跨视图求解一致性"),
+            ("吸收逐帧不一致", "静态区收敛好 √"),
+        ]),
+    ]
+    box_w, box_h, box_x, top, gap = 720, 108, 70, 100, 46
+    for lane_index, (lane, color, boxes) in enumerate(lanes):
+        x0 = lane_index * 880
+        draw.text((x0 + box_x, 42), lane, font=lane_font, fill=color)
+        y = top
+        for index, (title, sub) in enumerate(boxes):
+            draw.rounded_rectangle([x0 + box_x, y, x0 + box_x + box_w, y + box_h],
+                                   radius=16, fill=_FIG_PANEL, outline=color, width=3)
+            draw.text((x0 + box_x + 36, y + 20), title, font=title_font, fill=_FIG_TEXT)
+            draw.text((x0 + box_x + 36, y + 64), sub, font=sub_font, fill=_FIG_SUB)
+            if index < 3:
+                ax = x0 + box_x + box_w // 2
+                draw.line([ax, y + box_h + 6, ax, y + box_h + gap - 8], fill=color, width=4)
+                draw.polygon([(ax - 10, y + box_h + gap - 18), (ax + 10, y + box_h + gap - 18),
+                              (ax, y + box_h + gap - 2)], fill=color)
+            y += box_h + gap
+    image.save(target)
+
+
+def draw_covis_opacity_figure(target):
+    """Co-visibility accumulation: per-image partial alpha sums to opaque only
+    for static structure; a moving subject sits at a different 3D spot in each
+    image and stays a faint ghost."""
+    from PIL import Image, ImageDraw
+    width, height = 1740, 640
+    image = Image.new("RGB", (width, height), _FIG_BG)
+    draw = ImageDraw.Draw(image)
+    head_font = _cjk_font(32, True)
+    body_font = _cjk_font(27)
+    note_font = _cjk_font(25)
+    # Left panel: mechanism.
+    draw.text((60, 30), "机制：逐图部分透明度，同 3D 位置才累积", font=head_font, fill=_FIG_TEXT)
+    for i in range(10):
+        cx = 90 + i * 84
+        draw.ellipse([cx - 12, 110, cx + 12, 134], fill=_FIG_ACCENT)
+        draw.line([cx, 134, 330, 380], fill=(70, 90, 110), width=2)
+    draw.text((60, 70), "10 张输入图（各贡献 α ≈ 1/10）", font=note_font, fill=_FIG_SUB)
+    _person(image, 330, 330, _FIG_ACCENT)
+    draw.text((170, 512), "静止人物：10/10 图共视 → α≈1 不透明", font=body_font, fill=_FIG_ACCENT)
+    _person(image, 620, 300, _FIG_CORAL, alpha=70)
+    _person(image, 760, 360, _FIG_CORAL, alpha=70)
+    draw.line([120, 134, 620, 330], fill=_FIG_CORAL, width=2)
+    draw.line([810, 134, 760, 380], fill=_FIG_CORAL, width=2)
+    draw.text((500, 545), "运动人物：每图不同 3D 位置", font=body_font, fill=_FIG_CORAL)
+    draw.text((500, 582), "→ 同一位置仅 ≈1/10 贡献", font=body_font, fill=_FIG_CORAL)
+    # Right panel: accumulated opacity bars.
+    draw.text((940, 30), "透明度累积结果", font=head_font, fill=_FIG_TEXT)
+    bar_x0, bar_w = 990, 500
+    for row, (label, ratio, color, tag) in enumerate((
+            ("静止人物", 1.0, _FIG_ACCENT, "α≈1.0 不透明"),
+            ("运动人物", 0.12, _FIG_CORAL, "α≈0.1 虚影"))):
+        y0 = 150 + row * 190
+        draw.text((bar_x0, y0 - 44), label, font=body_font, fill=_FIG_TEXT)
+        draw.rounded_rectangle([bar_x0, y0, bar_x0 + bar_w, y0 + 64], radius=14,
+                               fill=_FIG_PANEL, outline=(96, 103, 111), width=2)
+        draw.rounded_rectangle([bar_x0, y0, bar_x0 + int(bar_w * ratio), y0 + 64],
+                               radius=14, fill=color)
+        draw.text((bar_x0 + bar_w + 24, y0 + 14), tag, font=note_font, fill=color)
+    draw.text((940, 560), "α_有效 = Σ 同一 3D 位置的逐图贡献 ≈ 共视图数 / N",
+              font=note_font, fill=_FIG_SUB)
+    image.save(target)
+
 def video_poster(source, target, width):
     import subprocess
     import tempfile
@@ -184,30 +299,65 @@ def main():
     text(slide, f"82 份逐帧全点 PLY；融合 {render['fused_ply']['points']:,} 点。无体素合并，未拟合 target。",
          45, 508, 780, 13, 8.5, "C9CCCE")
 
+    routes_figure = assets / "sequence_routes_ab.png"
+    covis_figure = assets / "sequence_covis_opacity.png"
+    draw_routes_figure(routes_figure)
+    draw_covis_opacity_figure(covis_figure)
+
+    slide = base("DP2 定位判断 / 多图前馈高斯的路线选择", "DP2 是单图几何先验，不是多视图重建器",
+                 "单图深度准、多图融合失败 ≠ 没用；一致性应交给高斯联合优化求解")
+    card(slide, 45, 126, 870, 348)
+    with Image.open(routes_figure) as figure:
+        assert figure.size == (1740, 700)
+    slide.shapes.add_picture(str(routes_figure), Pt(91), Pt(132), Pt(778), Pt(313))
+    card(slide, 45, 482, 870, 36)
+    text(slide, "关键认识：3DGS 联合优化本身就是多视图一致性求解器；前馈网络只负责逐视图先验。DP2 价值场景全部是逐帧消费：几何教师 / init / 深度正则 / 诊断。",
+         62, 490, 836, 15, 9.5, "E7E8E9")
+
+    slide = base("动态干扰 / 竞品做法调研", "动静分解：让干扰物自动变虚影",
+                 "按输入图拆分高斯 · 透明度随共视累积 · 静态不透明、运动半透明")
+    card(slide, 45, 126, 550, 244)
+    with Image.open(covis_figure) as figure:
+        assert figure.size == (1740, 640)
+    slide.shapes.add_picture(str(covis_figure), Pt(51), Pt(132), Pt(538), Pt(198))
+    card(slide, 45, 382, 550, 112)
+    text(slide, "机制：每张输入图贡献一组带部分透明度（≈1/N）的高斯；只有跨图对齐的静态结构能在同一 3D 位置累积到不透明；运动物体每图处于不同 3D 位置，各点只得到单图贡献 → 淡虚影。",
+         62, 392, 516, 44, 9.5, "E7E8E9")
+    text(slide, "依据：3D 点投影共视关系赋透明度——静态多图共视累积，运动不可累积。",
+         62, 458, 516, 15, 9, "C9CCCE")
+    card(slide, 615, 126, 300, 186)
+    text(slide, "同族已发表做法", 633, 138, 264, 16, 11, "63A7D4", True)
+    text(slide, "DeSplat（CVPR 2025）：逐视图干扰物高斯集，新视角只渲静态集\nWildGaussians（ECCV 2024）：瞬态预测器压低动态高斯 α\nSpotLessSplats / DeGauss / HybridGS：动静两组分解\n【待核实】所见演示与哪一家的具体对应",
+         633, 162, 268, 138, 9, "E7E8E9")
+    card(slide, 615, 326, 300, 168)
+    text(slide, "对 SA 三图的借鉴与边界", 633, 338, 264, 16, 11, "63A7D4", True)
+    text(slide, "人物是主体不是干扰，虚影化即失败 → 只可用于 scene_gs 背景层\nN=3 视角少，微动人物仍被三图共视，分不开\n82 帧密弧下人物被多数帧共视，同样失效\n人物层仍走运动分区 + 固定表情 + 时序建模",
+         633, 362, 268, 120, 9, "E7E8E9")
+
     # Insert as a block before the existing monkey page (old P42, index 41).
     for slide_id in new_ids:
         prs.slides._sldIdLst.remove(slide_id)
     for offset, slide_id in enumerate(new_ids):
         prs.slides._sldIdLst.insert(41 + offset, slide_id)
-    assert len(prs.slides) == 52
+    assert len(prs.slides) == 54
     for page, slide in enumerate(prs.slides, 1):
         for shape in slide.shapes:
             if shape.shape_type == MSO_SHAPE_TYPE.MEDIA or not shape.has_text_frame:
                 continue
             for paragraph in shape.text_frame.paragraphs:
                 for run in paragraph.runs:
-                    if re.fullmatch(r"\d{2} / (?:12|18|24|42|44|46|51)", run.text.strip()):
-                        run.text = f"{page:02d} / 52"
-        if 1 < page < 52:
-            footer = f"{page:02d} / 52"
+                    if re.fullmatch(r"\d{2} / (?:12|18|24|42|44|46|51|52|54)", run.text.strip()):
+                        run.text = f"{page:02d} / 54"
+        if 1 < page < 54:
+            footer = f"{page:02d} / 54"
             if not any(s.has_text_frame and s.text.strip() == footer for s in slide.shapes):
                 text(slide, footer, 884, 513, 50, 15, 10.5, "C9CCCE", align=PP_ALIGN.RIGHT)
     if os.environ.get("RESTORE_LEGACY_MEDIA", "1") == "1":
         legacy = [
             (9, "human", "rgb_depth_pcd_comparison.mp4", "human_rgb_depth_pcd_comparison_poster.jpg"),
             (25, "router", "rgb_depth_pcd_comparison.mp4", "router_rgb_depth_pcd_comparison_poster.jpg"),
-            (47, "video_7ef19637", "rgb_depth_comparison.mp4", "video_7ef19637_rgb_depth_poster.png"),
-            (48, "video_a964d156", "rgb_depth_comparison.mp4", "video_a964d156_rgb_depth_poster.png"),
+            (49, "video_7ef19637", "rgb_depth_comparison.mp4", "video_7ef19637_rgb_depth_poster.png"),
+            (50, "video_a964d156", "rgb_depth_comparison.mp4", "video_a964d156_rgb_depth_poster.png"),
         ]
         for page, group, filename, poster_name in legacy:
             slide = prs.slides[page - 1]
@@ -236,12 +386,12 @@ def main():
         for item, data in items:
             package.writestr(item, data)
     write_json(results / "human_sequence_82/ppt_build_audit.json", {
-        "input": str(source), "output": str(output), "old_pages": 47, "new_pages": [42, 43, 44, 45, 46],
-        "slides": 52,
+        "input": str(source), "output": str(output), "old_pages": 47, "new_pages": [42, 43, 44, 45, 46, 47, 48],
+        "slides": 54,
         "unresolved_media": {"page": 41, "action": "Retained original screenshot as a static image; original malformed package preserved separately",
                              "note": "Original CloudCompare recording unavailable; no replacement fabricated."},
         "notes": "Preserve the pre-existing CloudCompare page; its unavailable original recording is not replaced with a new result."})
-    print(json.dumps({"pptx": str(output), "slides": 52, "new_pages": [42, 43, 44, 45, 46]}, ensure_ascii=False))
+    print(json.dumps({"pptx": str(output), "slides": 54, "new_pages": [42, 43, 44, 45, 46, 47, 48]}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

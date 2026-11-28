@@ -2,6 +2,13 @@
 
 记录 `D:/ppt/figures/depth_pro_2/` 中汇报素材的来源与再生成方式。实验结果以 `D:/output/results/depth_pro_2_results/` 为准；本目录仅改变展示，不改变深度、相机或 PLY。本页另含无需 PPT 的几何诊断图。
 
+## 2026-11-28 — 路线判断 / 竞品动态两页与 54 页 PPT
+
+- **P47 路线对照图**：`assets/sequence_routes_ab.png`（1740×700，PIL 自绘，deck 暗色板，msyh 字体；✓/✗ 在 msyh 中缺字形，用 √/×）。路线 A 不推荐 / 路线 B 推荐的四步流程。
+- **P48 共视透明度机制图**：`assets/sequence_covis_opacity.png`（1740×640，同法自绘）。左：10 相机共视示意（静止人物全共视、运动人物两个虚影位姿）；右：透明度累积条（α≈1 不透明 / α≈0.1 虚影）。注意 PIL 文字均为绝对坐标排版，改文案后需重新目检是否重叠/出画布（本轮修过一次标签碰撞与条末端数值被裁）。
+- 页序：P45 CloudCompare 复核，P46 判断，P47 路线，P48 竞品动态，P49 猴子、P50 鸵鸟，P51–54 SA；共 **54 页**。构建/验收命令不变（见下），脚本页数与新页断言已同步。PowerPoint 只读导出 `_build/final_render_sequence_54/`。
+- 下述 11-28（CloudCompare 复核）与 11-25 各条目中的页数与页序均被本页取代，其余内容不变。
+
 ## 2026-11-28 — CloudCompare 复核页与 52 页 PPT
 
 - **P45 新增**：峰哥实测截图 `assets/cloudcompare_all82_fused.jpg`（1920×852，来自 `human_sequence_82/pcd/` 82 份全点 PLY 直接叠加），等比按高度适配居中。结论：静态场景同样错层，错误来源 = 人物微动 + 逐帧外参/深度系统性不一致。
