@@ -3,6 +3,15 @@
 > 按日期倒序追加。实验计划/决策依据见 `EXPERIMENT_PLAN.md`，机制解释见 `NOTES.md`（阶段E补）。
 > 三视角实验的规划与评审见 `PLAN_REVIEW_3VIEW.md`（D1~D5 主表）。
 
+## 2026-11-28 三模式深度点云对照（rgb / 采集位姿 / SfM 位姿）
+
+- 目的：点云是 `depth → 反投影` 的裸读数（无 densify/SH/逐高斯优化），用来把「DA3 深度本身」与「GS adapter 的尺度链」解耦。case1_nopose_recentered，10 图 704²，逐视角 conf p40，像素步长 2，各约 73.4 万点。
+- **官方在输入位姿时已归一深度**：`_align_to_input_extrinsics_intrinsics(align_to_input_ext_scale=True)` 里 `prediction.extrinsics = 输入相机`、`prediction.depth /= scale`，K 随 resize/crop 同步缩放。实测官方 scale：采集位姿 0.365245（深度 ×2.7379）、SfM 0.083877（×11.9223）；用 `align_to_input_ext_scale=False` 重跑对拍，depth 比值与 umeyama scale 相对误差 7.9e-8 / 2.6e-8。故**位姿模式禁止再套事后 Sim(3)**；无位姿仍需事后 Sim(3)（scale 2.6732，相机残差 max 1.67 cm）。55 号已把两条链路分开并加失败即停断言。
+- 跨视角一致性（|Δz|/z，90 有序对、约 550 万样本）：采集位姿中位 0.63%（<1% 占 64.0%）> 无位姿 0.79%（57.1%）> SfM 1.36%（39.1%）。
+- 统一到 stage1 米制后：飞点（离相机中心 >5 m，全量点）15.3% / 16.2% / 3.3%，p99 距相机 9.3 / 9.9 / 5.4 m；包围盒 p2–p98 差 <6%（1.71–1.85 m）；相机基线 0.632 / 0.631 / 0.625 m；两两互最近邻 p50 0.74–1.75 cm。**形状与尺度三档一致，分歧全在一致性**；SfM 飞点低但一致性最差，不能读成更准（SfM 仅 604 稀疏点、k1≈0.10、任意尺度）。
+- 口径提醒：飞点率/包围盒必须先统一米制再统计，SfM 1 单位≈0.084 m，按米直算会把单位差当缺陷；跨视角一致性在本模式坐标下算，与尺度无关。
+- 产物：`depthanything3_pointcloud/modes/<mode>/`（da3_depth.npz、pointcloud_conf00/40/80.ply、summary.json）、`consistency_summary.json`、`figures_three_modes/f01~f03`；PPT `D:/ppt/20261128-DA3三模式点云对照.pptx`（工程 `_src/20261128-DA3三模式点云对照/`，配图 `figures/da3_pointcloud_modes/`）。脚本 55（三模式导出+归一复核）、58（一致性/飞点/统一坐标出图）。
+
 ## 2026-11-27 海思 v2：34 例输入总览与真实高斯视频对比
 
 - 数据 `D:/dataset/测试数据/海思端侧重建拍摄数据v2`：34 例，每例 10 张 704² 原始 RGB；PPT `D:/ppt/20261127-海思端侧重建效果视频对比v2.pptx` 固定每例“输入总览→方法对比”，不覆盖旧 19 例成品。
