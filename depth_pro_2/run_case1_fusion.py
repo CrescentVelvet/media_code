@@ -206,7 +206,7 @@ def evaluate_pairs(world, depths, grays, frames, tag):
 
 # ------------------------------------------------------------------ TSDF fusion
 def tsdf_fuse(frames, depths, rgbs, voxel_min, scales, device,
-              d_min=None, max_depth_m=None):
+              d_min=None, max_depth_m=None, w_min=1):
     n = len(frames)
     pts = []
     for i in range(n):
@@ -237,6 +237,7 @@ def tsdf_fuse(frames, depths, rgbs, voxel_min, scales, device,
     tsdf_sum = torch.zeros(size, dtype=torch.float32, device=device)
     w_sum = torch.zeros(size, dtype=torch.float32, device=device)
     col_sum = torch.zeros((size, 3), dtype=torch.float32, device=device)
+    col_w = torch.zeros(size, dtype=torch.float32, device=device)
     trunc = 5.0 * voxel
     step = 0.5 * voxel
     dims_t = torch.tensor(dims, dtype=torch.int64, device=device)
@@ -278,21 +279,26 @@ def tsdf_fuse(frames, depths, rgbs, voxel_min, scales, device,
             inb = (ok[:, None] & (g >= 0).all(-1) & (g < dims_t[None, None, :]).all(-1))
             idx = ((g[..., 0] * dims_t[1] + g[..., 1]) * dims_t[2] + g[..., 2])
             idx, val = idx[inb], val[inb]
-            # color per sample: pixel color of its ray
+            # color per sample: pixel color of its ray, weighted by surface proximity
+            # so far-off samples along the ray (and frames with different exposure)
+            # don't muddy the voxel colour.
             pi = torch.nonzero(inb)  # (M, 2): pixel_lin_idx, sample_idx
             cols = rgb[r0:r1, :].reshape(-1, 3)[pi[:, 0]]
+            wcol = (1.0 - val.abs()).clamp(min=0) ** 2
             tsdf_sum.index_add_(0, idx, val)
             w_sum.index_add_(0, idx, torch.ones_like(val))
-            col_sum.index_add_(0, idx, cols)
+            col_sum.index_add_(0, idx, cols * wcol[:, None])
+            col_w.index_add_(0, idx, wcol)
         torch.cuda.synchronize() if device == "cuda" else None
         print(f"  ⏱️ frame {i} integrated in {time.time() - t0:.1f}s")
     tsdf = tsdf_sum / w_sum.clamp(min=1e-6)
-    col = col_sum / w_sum.clamp(min=1e-6)[:, None]
+    col = col_sum / col_w.clamp(min=1e-6)[:, None]
     T = tsdf.reshape(*dims)
     Wm = (w_sum > 0).reshape(*dims)
+    Wn = w_sum.reshape(*dims)
     C = col.reshape(*dims, 3)
     # zero crossings along each axis between neighbor voxels
-    cross_p, cross_c = [], []
+    cross_p, cross_c, cross_w = [], [], []
     for ax in range(3):
         sl_a = [slice(None)] * 3
         sl_b = [slice(None)] * 3
@@ -303,24 +309,34 @@ def tsdf_fuse(frames, depths, rgbs, voxel_min, scales, device,
         m = wa & wb & (ta * tb < 0)
         if not m.any():
             continue
-        ia = torch.nonzero(m)  # (M,3) voxel coords of lower neighbor
-        w_a = ta[m].abs()
-        w_b = tb[m].abs()
+        # multi-view support = min #rays that touched the two voxels; single-view
+        # crossings are the salt-and-pepper speckle seen in CloudCompare.
+        wc = torch.minimum(Wn[tuple(sl_a)][m], Wn[tuple(sl_b)][m])
+        keep = wc >= w_min
+        if not keep.any():
+            continue
+        ia = torch.nonzero(m)[keep]
+        w_a = ta[m][keep].abs()
+        w_b = tb[m][keep].abs()
         wsum = w_a + w_b
         pa = (ia.float() * voxel) + origin_t
         pb = ((ia.float() + torch.eye(3, device=device)[ax]) * voxel) + origin_t
         p = (pa * w_b[:, None] + pb * w_a[:, None]) / wsum[:, None]
-        ca = C[tuple(sl_a)][m]
-        cb = C[tuple(sl_b)][m]
+        ca = C[tuple(sl_a)][m][keep]
+        cb = C[tuple(sl_b)][m][keep]
         c = (ca * w_b[:, None] + cb * w_a[:, None]) / wsum[:, None]
         cross_p.append(p)
         cross_c.append(c)
+        cross_w.append(wc[keep])
     P = torch.cat(cross_p).cpu().numpy()
     Ccl = (torch.cat(cross_c).cpu().numpy() * 255).clip(0, 255).astype(np.uint8)
+    W = torch.cat(cross_w).cpu().numpy()
     band = (f"[{(d_min if d_min is not None else 0.02):.2f}m, "
             f"{f'{max_depth_m:.2f}m' if max_depth_m is not None else 'inf'})")
     return P, Ccl, {"dims": dims.tolist(), "voxel_m": voxel, "trunc_m": trunc,
-                    "depth_band": band,
+                    "depth_band": band, "w_min": w_min,
+                    "point_fraction_by_support": {
+                        f">={k}": float((W >= k).mean()) for k in (1, 2, 3, 5)},
                     "surface_points": int(len(P))}
 
 
@@ -391,26 +407,42 @@ def main():
     # voxel that ruins near-field quality. Near band keeps the proven 6mm voxel;
     # far band covers the room at a coarser voxel with a generous 12m bound.
     t0 = time.time()
+    w_min = int(os.environ.get("W_MIN", "1"))
+    # Three bands: the subject keeps 6mm; the real room (3.5-12m, where the
+    # cardboard/floor actually sits) gets 24mm; beyond 12m DP2 metric depth is
+    # hallucinated, so it is only a coarse backdrop for coverage, never a measured
+    # surface. Uniform full-range fusion would need an 85mm voxel everywhere.
     near_max = float(os.environ.get("NEAR_MAX_M", "3.5"))
-    # None = integrate everything beyond the near band, however far DP2 hallucinates;
-    # the adaptive voxel keeps the GPU grid tractable.
+    mid_max = float(os.environ.get("MID_MAX_M", "12"))
     far_max = float(os.environ["FAR_MAX_M"]) if "FAR_MAX_M" in os.environ else None
-    xyz_cn, col_cn, meta_n = tsdf_fuse(frames, depths, rgbs, voxel, scale_vec.tolist(),
-                                       device, max_depth_m=near_max)
-    voxel_far = float(os.environ.get("FAR_VOXEL_MM", str(int(voxel * 1000)))) / 1000.0
-    xyz_cf, col_cf, meta_f = tsdf_fuse(frames, depths, rgbs, voxel_far, scale_vec.tolist(),
-                                       device, d_min=near_max, max_depth_m=far_max)
-    xyz_c = np.concatenate([xyz_cn, xyz_cf])
-    col_c = np.concatenate([col_cn, col_cf])
-    tsdf_meta = {"bands": [meta_n, meta_f],
+    mid_voxel = float(os.environ.get("MID_VOXEL_MM", "24")) / 1000.0
+    far_voxel = float(os.environ.get("FAR_VOXEL_MM", str(int(voxel * 1000)))) / 1000.0
+    bands = [("near", None, near_max, voxel),
+             ("mid", near_max, mid_max, mid_voxel),
+             ("backdrop", mid_max, far_max, far_voxel)]
+    xyz_parts, col_parts, band_meta = [], [], []
+    for name, lo, hi, v in bands:
+        xyz_band, col_band, meta_b = tsdf_fuse(frames, depths, rgbs, v, scale_vec.tolist(),
+                                               device, d_min=lo, max_depth_m=hi, w_min=w_min)
+        meta_b["name"] = name
+        xyz_parts.append(xyz_band)
+        col_parts.append(col_band)
+        band_meta.append(meta_b)
+        print(f"  🧱 band {name}: {len(xyz_b)} pts (voxel {meta_b['voxel_m'] * 1000:.1f}mm)")
+    xyz_c = np.concatenate(xyz_parts)
+    col_c = np.concatenate(col_parts)
+    tsdf_meta = {"bands": band_meta,
                  "surface_points": int(len(xyz_c)),
-                 "near_max_m": near_max, "far_max_m": far_max,
-                 "note": "two-band: near 6mm voxel + far adaptive-voxel band; "
-                         "far band integrates the full DP2 range (incl. far-field "
-                         "hallucinations) so nothing visible is cropped"}
+                 "near_max_m": near_max, "mid_max_m": mid_max, "far_max_m": far_max,
+                 "w_min": w_min,
+                 "note": "three-band: near 6mm / mid 24mm / backdrop adaptive voxel; "
+                         "backdrop integrates the full DP2 range (far-field "
+                         "hallucinations) for coverage only, nothing is cropped"}
     ply_c = case_dir / "depth_pro_2.ply"
     write_ply(ply_c, xyz_c, col_c)
-    print(f"✅ Arm C TSDF: near={len(xyz_cn)} far={len(xyz_cf)} total={len(xyz_c)} "
+    per_band = ", ".join(
+        "{}={}".format(m["name"], m["surface_points"]) for m in band_meta)
+    print(f"✅ Arm C TSDF: {len(xyz_c)} pts total ({per_band}) "
           f"-> {ply_c} ({time.time() - t0:.1f}s)")
 
     # ---- diagnostics: consistency for depth x pose-set

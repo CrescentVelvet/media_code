@@ -4,7 +4,7 @@
 >
 > 以下命令默认在 **WSL Ubuntu、仓库根目录 `/mnt/c/code/media_code`** 执行。示例数据路径 `my_scene` 是需要替换的占位名，不表示该数据已经存在。
 >
-> **只想快速定位：先看 [入口页](README.md)**（一页说明四份文档各管什么、你想做的事对应哪一节）。需要核对论文原始数字时查 [官方训练明细](OFFICIAL_TRAINING_DETAILS.md)；自己造数据训 ZipSplat（要多少数据 / 数据形态 / shard 结构 / 代码坑 / 参数表）查 [自训手册](ZIPSPLAT_DATA_PREP.md)。
+> **只想快速定位：先看 [入口页](README.md)**（一页说明四份文档各管什么、你想做的事对应哪一节）。需要核对论文原始数字时查 [官方训练明细](OFFICIAL_TRAINING_DETAILS.md)；要自己重训 ZipSplat（环境与 backbone 权重 / 启动命令 / 数据量与 shard 结构 / 参数表 / 产物与续训 / 评测入口）查 [重训准备手册](ZIPSPLAT_DATA_PREP.md)。
 
 ## 1. 先看结论：这里的“训练”不是同一件事
 
@@ -260,16 +260,20 @@ torchrun --nproc_per_node=4 -m splatfactory.train \
 ~/repos/ZipSplat/outputs/training/<experiment>/
   cli_config.yaml / raw_config.yaml / config.yaml
   log.log                         # rank 0 stdout/stderr
-  checkpoint_best.tar             # 默认按 loss/total 选 best
-  checkpoint_last.tar
-  checkpoint_<epoch>_<iter>.tar    # 默认每 5000 iter 周期保存
+  checkpoint_best.tar             # 轻量档：model+conf+epoch+eval（无 optimizer）
+  checkpoint_last.tar             # 轻量档，每次都写；不参与续训
+  checkpoint_<epoch>_0.tar        # 完整档：每个 epoch 末存一次，iter 恒为 0
   test_<epoch>/<benchmark>/       # benchmark 渲染/指标
   events.out.tfevents.*           # train.writer=tensorboard 时
 
 ~/repos/ZipSplat/outputs/results/ # 独立评测输出
 ```
 
-checkpoint 包含 model、optimizer、lr_scheduler、配置、epoch 和 eval 信息；`best/last` 是轻量模型+配置版本。恢复训练用 `--restore`，不要只拿 PLY 当网络 checkpoint。日志会包含 loss、速度、ETA 和设备显存；查看 TensorBoard：
+**保存频率的更正**：`train.save_every_iter: 5000` 在全仓只有声明（`trainer.py:219`）、没有任何读取点，`train_step` 里也没有中途存档调用。实际是**每个 epoch 末存一次**、文件名里的 `iter` 恒为 `0`。另外 `train.keep_last_checkpoints` 默认 **1**，旧的完整档会被自动删除——想留中间档必须显式调大。详见[重训准备手册](ZIPSPLAT_DATA_PREP.md) §8.3、§8.4。
+
+checkpoint 分三档且字段不同：只有 `checkpoint_<epoch>_0.tar`（完整档）含 model + optimizer + lr_scheduler，**只有它能真正续训**；`best/last` 是 model + conf + epoch + eval 的轻量档，缺 optimizer 状态。恢复训练用 `--restore`（它会读旧 `config.yaml` 并恢复 optimizer/scheduler/epoch），不要只拿 PLY 当网络 checkpoint。
+
+**Ctrl-C 会直接丢进度**：`train.stop_immediately` 代码默认 `True`，第一次 Ctrl-C 立即抛 `KeyboardInterrupt`，不会写 `_interrupted` 档。长训务必加 `train.stop_immediately=false`。日志会包含 loss、速度、ETA 和设备显存；查看 TensorBoard：
 
 ```bash
 tensorboard --logdir ~/repos/ZipSplat/outputs/training/zipsplat
