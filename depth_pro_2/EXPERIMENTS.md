@@ -1,6 +1,20 @@
 # Depth Pro 2 实验记录
 
-按日期倒序。实验数据与渲染在仓外，不将诊断性或失败结果包装为精度真值。
+按日期倒序。实验数据与渲染在仓外，不将诊断性失败结果包装为精度真值。
+
+## 2026-11-28 — 批量 34 个样例：λ 校正普遍有效，但一致性与 λ 大小强负相关
+
+- 新增 `13_batch_cases.sh`（遍历 `case*_nopose_recentered` 跑 07→09→10 + 12，日志落 `<root>/_logs/depth_pro_2_batch/`）与 `summarize_batch.py`（汇总 CSV/JSON/PNG）。`CASE_ROOT=D:/dataset/测试数据/海思端侧重建拍摄数据v2`，34 个样例全部跑完：26 个一次通过、5 个（case28–32，户外天空）修复天空约定后重跑通过、3 个（case1/2/5）复用已有包。单例约 45 s（模型加载 13 s + 推理 2 s + 融合/诊断 ~25 s），全量 22 分 50 秒。
+- **天空约定（新增修复）**：官方 `inverse_depth == 0` 表示无表面（depth = `inf`），原脚本把 `inv <= 0` 当错误、直接 `raise`，导致 5 个户外样例全挂在 09。现改为只拒绝非有限值与负值，`sky_fraction` 写进 `inference.json`；融合段本来就按 `isfinite` 过滤，无需改。
+- 逐帧尺度 λ（中位）：全 34 例 **1.68 / 3.28 / 7.39**（p10/p50/p90），范围 **0.046 – 276**；逐帧离散中位 **8.7%**（p90 28.3%）。即"DP2 米制读数比 prior 三角化小 3 倍左右"是常态，不是 case1 的 4.7× 特例，也不是 case2 的 2.5× 特例。
+- 一致性（90 有序对相对 Z，外观稳定子集中位）：raw **22.2%**（p90 79.2%）→ scaled **1.72%**（p90 10.3%）；**32/34 改善**，20 个样例 scaled < 2%。B2 保留率中位 81%（p90 92%）。
+- 位姿集：31 个有完整 SfM 的样例里，**prior 位姿 31/31 全部优于 SfM 对齐位姿**（SfM scaled 中位 27.7% vs prior 1.72%）。至此"用输入 prior、不用 SfM"从两例扩展为 31 例一致结论。case5/6 无 `cameras.npz`、case14 只注册 9/10，SfM 对照按缺失跳过并写 `pose_set_comparison.skipped`。
+- **关键陷阱：一致性和 λ 强负相关（corr(log λ, log 一致性) = −0.61）**。λ 越大，点云被推得越远，跨帧视差越小，一致性自动变好，极端时退化成"正投影"。最刺眼的是 case6（包装袋特写）：λ=276，离散仅 1.9%，scaled 一致性 **0.4%**（全批最低），但该样例 `bounds.initDistance = 112.49 m`——画面是 0.3–0.5 m 的袋子，端侧尺度错约 **两个数量级**。所以**一致性不能单独用来选 λ / 判优劣**，必须配独立尺度证据（端侧 bounds 与画面常识、已知尺寸物）。
+- 失效样例（如实列出，不并入统计结论）：case31 λ=0.046、离散 **3047%**（锚点错配，scaled 19.3% 反而比 raw 5.4% 差，新机位点云压缩到 0.18 m，相机贴到 8 cm）；case14 离散 242%（SfM 仅注册 9/10，某帧锚点异常）；case32 离散 59%。这 3 例说明 λ 求解需要最小锚点数与离散门限。
+- **prior 米制尺度本身在部分样例上不可信**：case6 112 m、case5 10.5 m（实测 0.5 m 特写）、case31 0.12 m。λ 校正只保证"所有帧落到同一个尺度"，这个尺度继承 prior 的误差——**跨帧重影能消，绝对米制不能信**。要拿米制，需先用画面内容或已知尺寸物做 sanity check。
+- TSDF 批量默认不跑（`SKIP_TSDF=1`）：30 mm 截断 vs 5–10 cm 帧间分歧在 case1/2 已定性不适配；且 λ 远离 1 时固定 3.5 m/12 m 波段会出现空波段（case5 直接崩在 `np.quantile` 空数组）。`tsdf_fuse` 已加空点/无零交叉返回，`SKIP_TSDF=0` 可复现单例对照。
+- 产物：每个样例 `<case>/depth_pro_2_pointcloud/{depth_pro_2, *_baseline_concat, *_scaled_concat}.ply`（批量不产 TSDF）+ `<case>/depth_pro_2/{scales,consistency,summary}.json`、`fused_preview/`、`novel_view/{arms_novel_view.png,novel_view.json}`；汇总在 `<root>/_logs/depth_pro_2_batch/{batch_summary.csv,batch_summary.json,batch_scale_consistency.png}`。
+- 代表图（新机位 +25°）：case19（日历盒，A 出现 6 份错位副本、B/B2 单份）、case28（户外人像，A 3–4 个人形、B/B2 单人干净）、case2（室内人像）、case31（λ 失效，点云碎裂）。
 
 ## 2026-11-28 — case2 十帧（真人办公室）：尺度校正可迁移，几何结论不变
 

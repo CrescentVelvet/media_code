@@ -84,30 +84,41 @@ def main():
         "inference_seconds": time.time() - t0, "frames": [],
     }
     for i, (fr, inv) in enumerate(zip(frames, inverse_depth)):
-        if not np.all(np.isfinite(inv)) or np.any(inv <= 0):
-            raise ValueError(f"invalid normalized inverse depth at frame {i}")
+        if not np.all(np.isfinite(inv)):
+            raise ValueError(f"non-finite normalized inverse depth at frame {i}")
+        if np.any(inv < 0):
+            raise ValueError(f"negative normalized inverse depth at frame {i}")
         w = fr["width"]
         frame_fx = float(fr["K"][0][0])
-        expected_depth = inv ** -1 * frame_fx / w
+        # Official sky convention: inverse_depth == 0 means "no surface" (depth inf).
+        # Outdoor samples (sky above the roofs) hit this, so it must not be an error.
+        with np.errstate(divide="ignore", invalid="ignore"):
+            expected_depth = inv ** -1 * frame_fx / w
+            depth = frame_fx / (w * inv)
         finite = np.isfinite(expected_depth)
         depth_error = np.max(np.abs(model_depth[i][finite] - expected_depth[finite])
                              / expected_depth[finite])
         if depth_error > 1e-5:
             raise ValueError(f"unexpected official depth normalization: relative error {depth_error}")
-        depth = frame_fx / (w * inv)
         np.savez_compressed(depth_dir / f"{i:02d}.npz", depth=depth.astype(np.float32),
                             K=np.asarray(fr["K"]), w2c=np.asarray(fr["w2c"]),
                             c2w=np.asarray(fr["c2w"]))
         if not independent:
             np.save(out / "normalized_inverse_depth" / f"{i:02d}.npy", inv.astype(np.float32))
         finite_depth = depth[np.isfinite(depth) & (depth > 0)]
+        quant = ({str(q): float(np.quantile(finite_depth, q)) for q in (0.01, 0.5, 0.99)}
+                 if len(finite_depth) else None)
         metadata["frames"].append({
             "index": i, "fx_for_metric_depth": frame_fx,
-            "depth_quantiles_m": {str(q): float(np.quantile(finite_depth, q))
-                                  for q in (0.01, 0.5, 0.99)},
+            "sky_fraction": float((inv <= 0).mean()),
+            "depth_quantiles_m": quant,
         })
-        print(f"✅ frame {i}: depth p01/p50/p99="
-              f"{np.quantile(finite_depth, .01):.3f}/{np.quantile(finite_depth, .5):.3f}/{np.quantile(finite_depth, .99):.3f} m")
+        if quant:
+            print(f"✅ frame {i}: depth p01/p50/p99="
+                  f"{quant['0.01']:.3f}/{quant['0.5']:.3f}/{quant['0.99']:.3f} m "
+                  f"sky={float((inv <= 0).mean()) * 100:.1f}%")
+        else:
+            print(f"⚠️ frame {i}: no finite depth (all sky)")
     write_json(out / ("inference_t1.json" if independent else "inference.json"), metadata)
     print(f"🎉 native-resolution depth: {depth_dir}")
 

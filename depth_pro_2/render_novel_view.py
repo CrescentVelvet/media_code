@@ -65,19 +65,33 @@ def main():
     h, w = frames[0]["height"], frames[0]["width"]
     K = np.asarray(frames[0]["K"])
 
-    # recentered samples define the world origin at the subject (stage1 bounds
-    # centerX/Y/Z = 0), so the origin is the rotation centre. The metric cloud is
-    # only used to gather the subject points that must fit in frame.
-    centre = np.zeros(3, dtype=np.float64)
+    # Where is the subject? The capture convention is "subject in the middle of
+    # the frame", so take frame-0's central window and keep its nearest 60%:
+    # this works whether or not the sample actually recentred the subject on the
+    # world origin (case6 does not: its prior scale is off by two orders).
+    c0 = np.asarray(frames[0]["c2w"])
+    w2c0 = np.asarray(frames[0]["w2c"])
     world_b, _ = load(ply_dir / "depth_pro_2_scaled_concat.ply")
-    pw = world_b[np.linalg.norm(world_b, axis=1) < radius * 1.5]
-    if len(pw) < 1000:  # fall back to whatever sits in front of frame 0
-        c0 = np.asarray(frames[0]["c2w"])
-        cam0 = (world_b - c0[:3, 3]) @ c0[:3, :3]
-        near = cam0[(cam0[:, 2] > 0.5) & (cam0[:, 2] < 6.0)]
-        pw = near[:200_000] + c0[:3, 3]
+    cam0 = (world_b - c0[:3, 3]) @ c0[:3, :3]
+    z0 = cam0[:, 2]
+    ok0 = z0 > 0.05
+    u0 = K[0, 0] * cam0[:, 0] / np.where(ok0, z0, 1.0) + K[0, 2]
+    v0 = K[1, 1] * cam0[:, 1] / np.where(ok0, z0, 1.0) + K[1, 2]
+    centre_win = ok0 & (np.abs(u0 - w / 2) < 0.18 * w) & (np.abs(v0 - h / 2) < 0.22 * h)
+    pw = world_b[centre_win]
+    if len(pw) < 1000:  # fall back to the whole cloud's nearest half
+        pw = world_b[np.argsort(np.where(ok0, z0, np.inf))[:200_000]]
+        print("⚠️ central window empty; using nearest points in frame 0")
+    zc = cam0[centre_win, 2] if len(world_b[centre_win]) >= 1000 else z0[centre_win]
+    keep_near = zc <= np.quantile(zc, 0.6) if len(zc) else np.zeros(len(pw), bool)
+    if keep_near.sum() >= 1000:
+        pw = pw[keep_near]
+    centre = pw.mean(axis=0)
     subject = pw
-    print(f"🎯 subject points within {radius * 1.5:.1f} m of origin: {len(subject)}")
+    if len(subject) == 0:
+        raise SystemExit("❌ no subject points to frame; check the point clouds")
+    print(f"🎯 subject {len(subject)} pts, centre {np.round(centre, 2)} m "
+          f"(frame0 central window, nearest 60%)")
 
     ups = np.stack([np.asarray(f["c2w"])[:3, 1] for f in frames])
     up = ups.mean(0)
@@ -114,13 +128,30 @@ def main():
 
     S = 300
     cells = []
+    records = []
     for title, fn in ARMS:
+        if not (ply_dir / fn).is_file():
+            print(f"  ⏭️ skip {title} (no {fn}; TSDF arm may be disabled by SKIP_TSDF=1)")
+            continue
         xyz, col = load(ply_dir / fn)
         img, dep, cov = render_splat(xyz, col, fr_novel, (h, w))
         Image.fromarray(img).save(novel_dir / f"novel_{fn.replace('.ply', '')}.png")
         zmed = float(np.median(dep[np.isfinite(dep)])) if np.isfinite(dep).any() else float("nan")
         cells.append((title, img, zmed, cov, len(xyz)))
+        records.append({"arm": title, "ply": fn, "points": int(len(xyz)),
+                        "coverage": float(cov), "z_median_m": zmed})
         print(f"  {title:14s} pts={len(xyz):>9d} cov={cov:.3f} z_med={zmed:.2f}m")
+
+    (novel_dir / "novel_view.json").write_text(json.dumps({
+        "case": manifest.get("scene", case_dir.name),
+        "rotation_deg": deg, "source_frame": src,
+        "rotation_axis_world": up.tolist(),
+        "camera_centre_m": C_new.tolist(),
+        "distance_to_subject_m": float(np.linalg.norm(C_new - centre)),
+        "subject_fill": float(fill),
+        "arms": records,
+        "note": "self-view rendering is an identity trap; this camera is occupied by no input frame",
+    }, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
 
     cw = 12 + 4 * (S + 10)
     canvas = Image.new("RGB", (cw, S + 78), (245, 245, 245))

@@ -223,6 +223,16 @@ def tsdf_fuse(frames, depths, rgbs, voxel_min, scales, device,
                                   np.asarray(frames[i]["K"]), np.asarray(frames[i]["c2w"])))
     pts = np.concatenate(pts)
     pts = pts[np.isfinite(pts[:, 0])]
+    band_label = (f"[{(d_min if d_min is not None else 0.02):.2f}m, "
+                  f"{f'{max_depth_m:.2f}m' if max_depth_m is not None else 'inf'})")
+    if len(pts) == 0:
+        # a band can be empty when the per-frame scale pushes every depth out of
+        # range (e.g. a sample whose lambda is far from 1); report, don't crash.
+        print(f"  ⚠️ band {band_label}: no valid depth, skipped")
+        return (np.zeros((0, 3), np.float32), np.zeros((0, 3), np.uint8),
+                {"dims": [0, 0, 0], "voxel_m": voxel_min, "trunc_m": 0.0,
+                 "depth_band": band_label, "w_min": w_min, "empty": True,
+                 "point_fraction_by_support": {}, "surface_points": 0})
     lo = np.quantile(pts, 0.001, axis=0) - 0.15
     hi = np.quantile(pts, 0.999, axis=0) + 0.15
     extent = hi - lo
@@ -332,6 +342,12 @@ def tsdf_fuse(frames, depths, rgbs, voxel_min, scales, device,
         cross_p.append(p)
         cross_c.append(c)
         cross_w.append(wc[keep])
+    if not cross_p:
+        print(f"  ⚠️ band {band_label}: no zero crossing survived, skipped")
+        return (np.zeros((0, 3), np.float32), np.zeros((0, 3), np.uint8),
+                {"dims": dims.tolist(), "voxel_m": voxel, "trunc_m": trunc,
+                 "depth_band": band_label, "w_min": w_min, "empty": True,
+                 "point_fraction_by_support": {}, "surface_points": 0})
     P = torch.cat(cross_p).cpu().numpy()
     Ccl = (torch.cat(cross_c).cpu().numpy() * 255).clip(0, 255).astype(np.uint8)
     W = torch.cat(cross_w).cpu().numpy()
@@ -355,6 +371,8 @@ def recolor_from_views(P, frames, depths, rgbs, scales, fallback,
     out the wrong-object samples.
     """
     n = len(P)
+    if n == 0:
+        return fallback
     cols = np.full((len(frames), n, 3), np.nan, dtype=np.float32)
     for i, fr in enumerate(frames):
         K = np.asarray(fr["K"])
@@ -496,44 +514,55 @@ def main():
     # voxel that ruins near-field quality. Near band keeps the proven 6mm voxel;
     # far band covers the room at a coarser voxel with a generous 12m bound.
     t0 = time.time()
+    # SKIP_TSDF=1: batch runs drop this arm. It is a known non-fit (30mm truncation
+    # vs 5-10cm inter-frame disagreement), and on samples whose per-frame lambda is
+    # far from 1 the fixed 3.5m/12m band split can leave a band with zero points.
+    skip_tsdf = os.environ.get("SKIP_TSDF", "0") == "1"
     w_min = int(os.environ.get("W_MIN", "1"))
-    # Three bands: the subject keeps 6mm; the real room (3.5-12m, where the
-    # cardboard/floor actually sits) gets 24mm; beyond 12m DP2 metric depth is
-    # hallucinated, so it is only a coarse backdrop for coverage, never a measured
-    # surface. Uniform full-range fusion would need an 85mm voxel everywhere.
-    near_max = float(os.environ.get("NEAR_MAX_M", "3.5"))
-    mid_max = float(os.environ.get("MID_MAX_M", "12"))
-    far_max = float(os.environ["FAR_MAX_M"]) if "FAR_MAX_M" in os.environ else None
-    mid_voxel = float(os.environ.get("MID_VOXEL_MM", "24")) / 1000.0
-    far_voxel = float(os.environ.get("FAR_VOXEL_MM", str(int(voxel * 1000)))) / 1000.0
-    bands = [("near", None, near_max, voxel),
-             ("mid", near_max, mid_max, mid_voxel),
-             ("backdrop", mid_max, far_max, far_voxel)]
-    xyz_parts, col_parts, band_meta = [], [], []
-    for name, lo, hi, v in bands:
-        xyz_band, col_band, meta_b = tsdf_fuse(frames, depths, rgbs, v, scale_vec.tolist(),
-                                               device, d_min=lo, max_depth_m=hi, w_min=w_min)
-        meta_b["name"] = name
-        xyz_parts.append(xyz_band)
-        col_parts.append(col_band)
-        band_meta.append(meta_b)
-        print(f"  🧱 band {name}: {len(xyz_band)} pts (voxel {meta_b['voxel_m'] * 1000:.1f}mm)")
-    xyz_c = np.concatenate(xyz_parts)
-    col_c = recolor_from_views(xyz_c, frames, depths, rgbs, scale_vec,
-                               fallback=np.concatenate(col_parts))
-    tsdf_meta = {"bands": band_meta,
-                 "surface_points": int(len(xyz_c)),
-                 "near_max_m": near_max, "mid_max_m": mid_max, "far_max_m": far_max,
-                 "w_min": w_min,
-                 "note": "three-band: near 6mm / mid 24mm / backdrop adaptive voxel; "
-                         "backdrop integrates the full DP2 range (far-field "
-                         "hallucinations) for coverage only, nothing is cropped"}
-    ply_c = ply_dir / "depth_pro_2_tsdf.ply"
-    write_ply(ply_c, xyz_c, col_c)
-    per_band = ", ".join(
-        "{}={}".format(m["name"], m["surface_points"]) for m in band_meta)
-    print(f"✅ Arm C TSDF: {len(xyz_c)} pts total ({per_band}) "
-          f"-> {ply_c} ({time.time() - t0:.1f}s)")
+    if skip_tsdf:
+        xyz_c = np.zeros((0, 3), np.float32)
+        col_c = np.zeros((0, 3), np.uint8)
+        ply_c = None
+        tsdf_meta = {"skipped": True, "reason": "SKIP_TSDF=1"}
+        print("⏭️ Arm C skipped (SKIP_TSDF=1)")
+    else:
+        # Three bands: the subject keeps 6mm; the real room (3.5-12m, where the
+        # cardboard/floor actually sits) gets 24mm; beyond 12m DP2 metric depth is
+        # hallucinated, so it is only a coarse backdrop for coverage, never a measured
+        # surface. Uniform full-range fusion would need an 85mm voxel everywhere.
+        near_max = float(os.environ.get("NEAR_MAX_M", "3.5"))
+        mid_max = float(os.environ.get("MID_MAX_M", "12"))
+        far_max = float(os.environ["FAR_MAX_M"]) if "FAR_MAX_M" in os.environ else None
+        mid_voxel = float(os.environ.get("MID_VOXEL_MM", "24")) / 1000.0
+        far_voxel = float(os.environ.get("FAR_VOXEL_MM", str(int(voxel * 1000)))) / 1000.0
+        bands = [("near", None, near_max, voxel),
+                 ("mid", near_max, mid_max, mid_voxel),
+                 ("backdrop", mid_max, far_max, far_voxel)]
+        xyz_parts, col_parts, band_meta = [], [], []
+        for name, lo, hi, v in bands:
+            xyz_band, col_band, meta_b = tsdf_fuse(frames, depths, rgbs, v, scale_vec.tolist(),
+                                                   device, d_min=lo, max_depth_m=hi, w_min=w_min)
+            meta_b["name"] = name
+            xyz_parts.append(xyz_band)
+            col_parts.append(col_band)
+            band_meta.append(meta_b)
+            print(f"  🧱 band {name}: {len(xyz_band)} pts (voxel {meta_b['voxel_m'] * 1000:.1f}mm)")
+        xyz_c = np.concatenate(xyz_parts)
+        col_c = recolor_from_views(xyz_c, frames, depths, rgbs, scale_vec,
+                                   fallback=np.concatenate(col_parts))
+        tsdf_meta = {"bands": band_meta,
+                     "surface_points": int(len(xyz_c)),
+                     "near_max_m": near_max, "mid_max_m": mid_max, "far_max_m": far_max,
+                     "w_min": w_min,
+                     "note": "three-band: near 6mm / mid 24mm / backdrop adaptive voxel; "
+                             "backdrop integrates the full DP2 range (far-field "
+                             "hallucinations) for coverage only, nothing is cropped"}
+        ply_c = ply_dir / "depth_pro_2_tsdf.ply"
+        write_ply(ply_c, xyz_c, col_c)
+        per_band = ", ".join(
+            "{}={}".format(m["name"], m["surface_points"]) for m in band_meta)
+        print(f"✅ Arm C TSDF: {len(xyz_c)} pts total ({per_band}) "
+              f"-> {ply_c} ({time.time() - t0:.1f}s)")
 
     # ---- diagnostics: consistency for depth x pose-set
     sfm_npz = Path(os.environ.get("SFM_NPZ", str(case_dir / "colmap_sfm_results" / "cameras.npz")))
@@ -545,64 +574,84 @@ def main():
     if sfm_npz.is_file():
         d = np.load(sfm_npz)
         names = [fr["name"] for fr in frames]
-        order = [list(d["names"]).index(nm) for nm in names]
-        sfm_c2w = d["c2w"][order].astype(np.float64)
-        sfm_K = d["intrinsics"][order].astype(np.float64)
-        prior_C = np.array([c[:3, 3] for c in c2ws])
-        sfm_C = sfm_c2w[:, :3, 3]
-        s, R, t = umeyama(sfm_C, prior_C)
-        aligned_C = s * (sfm_C @ R.T) + t
-        center_resid = np.linalg.norm(aligned_C - prior_C, axis=1)
-        # aligned c2w in metric frame
-        M = np.eye(4)
-        M[:3, :3] = s * R.T
-        M[:3, 3] = t
-        c2w_al = M @ sfm_c2w
-        fr_sfm = []
-        for i, fr in enumerate(frames):
-            f = dict(fr)
-            f["K"] = sfm_K[i].tolist()
-            f["c2w"] = c2w_al[i].tolist()
-            f["w2c"] = np.linalg.inv(c2w_al[i]).tolist()
-            fr_sfm.append(f)
-        # relative pose discrepancy prior vs aligned-sfm
-        pair_diff = []
-        for i in range(n):
-            for j in range(i + 1, n):
-                Rp = c2ws[i][:3, :3].T @ c2ws[j][:3, :3]
-                Rs = c2w_al[i][:3, :3].T @ c2w_al[j][:3, :3]
-                ang = np.degrees(np.arccos(np.clip((np.trace(Rp.T @ Rs) - 1) / 2, -1, 1)))
-                bp = np.linalg.norm(c2ws[j][:3, 3] - c2ws[i][:3, 3])
-                bs = np.linalg.norm(c2w_al[j][:3, 3] - c2w_al[i][:3, 3])
-                pair_diff.append({"pair": [i, j], "rel_rot_diff_deg": float(ang),
-                                  "baseline_prior_m": float(bp), "baseline_sfm_m": float(bs)})
-        diag["pose_set_comparison"] = {
-            "umeyama_scale": float(s),
-            "center_residual_after_align_m": {str(i): float(center_resid[i]) for i in range(n)},
-            "median_center_residual_m": float(np.median(center_resid)),
-            "relative_pose_diff": pair_diff,
-            "note": "SfM scale arbitrary; aligned to prior centers by similarity. "
-                    "Reprojection error 0.52px does not equal absolute pose accuracy."}
-        world_sfm = [depth_to_world(d, sfm_K[i], c2w_al[i]) for i, d in enumerate(depths)]
-        diag["consistency"].append(evaluate_pairs(world_sfm, depths, grays, fr_sfm,
-                                                  "raw_depth+sfm_aligned_pose"))
-        world_sfm_s = [depth_to_world(d * scale_vec[i], sfm_K[i], c2w_al[i])
-                       for i, d in enumerate(depths)]
-        diag["consistency"].append(evaluate_pairs(world_sfm_s,
-                                                  [d * scale_vec[i] for i, d in enumerate(depths)],
-                                                  grays, fr_sfm, "scaled_depth+sfm_aligned_pose"))
-        print(f"🔍 SfM aligned: scale={s:.4f} median center residual={np.median(center_resid):.4f}m")
+        sfm_names = [str(x) for x in d["names"]]
+        missing = [nm for nm in names if nm not in sfm_names]
+        if missing:
+            # the pose-set comparison aligns whole camera sets, so a partial SfM
+            # registration cannot be scored without dropping frames (which would
+            # change the pair set); skip and record it instead.
+            diag["pose_set_comparison"] = {
+                "skipped": True,
+                "reason": f"SfM registered {len(sfm_names)}/{n} frames; missing {missing}",
+                "note": "pose-set comparison needs every frame; skipped rather than dropping frames"}
+            print(f"⚠️ SfM incomplete ({len(sfm_names)}/{n} frames), "
+                  f"pose-set comparison skipped: {missing}")
+        else:
+            order = [sfm_names.index(nm) for nm in names]
+            sfm_c2w = d["c2w"][order].astype(np.float64)
+            sfm_K = d["intrinsics"][order].astype(np.float64)
+            prior_C = np.array([c[:3, 3] for c in c2ws])
+            sfm_C = sfm_c2w[:, :3, 3]
+            s, R, t = umeyama(sfm_C, prior_C)
+            aligned_C = s * (sfm_C @ R.T) + t
+            center_resid = np.linalg.norm(aligned_C - prior_C, axis=1)
+            # aligned c2w in metric frame
+            M = np.eye(4)
+            M[:3, :3] = s * R.T
+            M[:3, 3] = t
+            c2w_al = M @ sfm_c2w
+            fr_sfm = []
+            for i, fr in enumerate(frames):
+                f = dict(fr)
+                f["K"] = sfm_K[i].tolist()
+                f["c2w"] = c2w_al[i].tolist()
+                f["w2c"] = np.linalg.inv(c2w_al[i]).tolist()
+                fr_sfm.append(f)
+            # relative pose discrepancy prior vs aligned-sfm
+            pair_diff = []
+            for i in range(n):
+                for j in range(i + 1, n):
+                    Rp = c2ws[i][:3, :3].T @ c2ws[j][:3, :3]
+                    Rs = c2w_al[i][:3, :3].T @ c2w_al[j][:3, :3]
+                    ang = np.degrees(np.arccos(np.clip((np.trace(Rp.T @ Rs) - 1) / 2, -1, 1)))
+                    bp = np.linalg.norm(c2ws[j][:3, 3] - c2ws[i][:3, 3])
+                    bs = np.linalg.norm(c2w_al[j][:3, 3] - c2w_al[i][:3, 3])
+                    pair_diff.append({"pair": [i, j], "rel_rot_diff_deg": float(ang),
+                                      "baseline_prior_m": float(bp), "baseline_sfm_m": float(bs)})
+            diag["pose_set_comparison"] = {
+                "umeyama_scale": float(s),
+                "center_residual_after_align_m": {str(i): float(center_resid[i]) for i in range(n)},
+                "median_center_residual_m": float(np.median(center_resid)),
+                "relative_pose_diff": pair_diff,
+                "note": "SfM scale arbitrary; aligned to prior centers by similarity. "
+                        "Reprojection error 0.52px does not equal absolute pose accuracy."}
+            world_sfm = [depth_to_world(d, sfm_K[i], c2w_al[i]) for i, d in enumerate(depths)]
+            diag["consistency"].append(evaluate_pairs(world_sfm, depths, grays, fr_sfm,
+                                                      "raw_depth+sfm_aligned_pose"))
+            world_sfm_s = [depth_to_world(d * scale_vec[i], sfm_K[i], c2w_al[i])
+                           for i, d in enumerate(depths)]
+            diag["consistency"].append(evaluate_pairs(world_sfm_s,
+                                                      [d * scale_vec[i] for i, d in enumerate(depths)],
+                                                      grays, fr_sfm, "scaled_depth+sfm_aligned_pose"))
+            print(f"🔍 SfM aligned: scale={s:.4f} "
+                  f"median center residual={np.median(center_resid):.4f}m")
     write_json(out / "consistency.json", diag)
     for c in diag["consistency"]:
-        print(f"🔍 {c['tag']}: pair-median(all)={c['median_of_pair_medians_all']:.4f} "
-              f"pair-median(appearance)={c['median_of_pair_medians_appearance']:.4f}")
+        all_med = c["median_of_pair_medians_all"]
+        app_med = c["median_of_pair_medians_appearance"]
+        fmt = lambda v: "n/a" if v is None else f"{v:.4f}"  # noqa: E731
+        print(f"🔍 {c['tag']}: pair-median(all)={fmt(all_med)} "
+              f"pair-median(appearance)={fmt(app_med)}")
 
     # ---- previews into frame-0 camera
     prev_dir = out / "fused_preview"
     prev_dir.mkdir(exist_ok=True)
     fr0 = frames[0]
-    for tag, xyz, col in (("A_baseline", xyz_a, col_a), ("B_scaled", xyz_b, col_a),
-                          ("B2_filtered", xyz_b2, col_b2), ("C_tsdf", xyz_c, col_c)):
+    previews = [("A_baseline", xyz_a, col_a), ("B_scaled", xyz_b, col_a),
+                ("B2_filtered", xyz_b2, col_b2)]
+    if not skip_tsdf:
+        previews.append(("C_tsdf", xyz_c, col_c))
+    for tag, xyz, col in previews:
         img, _, cov = render_splat(xyz, col, fr0, (frames[0]["height"], frames[0]["width"]))
         Image.fromarray(img).save(prev_dir / f"{tag}_in_frame00.png")
         print(f"🖼️ preview {tag}: coverage={cov:.3f}")
@@ -610,6 +659,22 @@ def main():
     # ---- summary (mirrors depthanything3 sample-package style)
     def ply_info(p):
         return {"path": str(p), "bytes": p.stat().st_size, "sha256": sha256(p)}
+
+    arms_summary = {
+        "deliverable_filtered": {**ply_info(ply_b2),
+                                 "note": "RECOMMENDED. scaled concat kept only where another "
+                                         "view re-observes the same 3D point (tol 1cm+2%); "
+                                         "pixel colours untouched, no voxel quantisation",
+                                 "kept_fraction": float(keep.mean())},
+        "A_baseline_concat": {**ply_info(ply_a),
+                              "note": "CONTROL. raw DP2 depth + prior pose, direct concat"},
+        "B_scaled_concat": {**ply_info(ply_b), "note": "per-frame SIFT-triangulation scale, concat"},
+    }
+    if not skip_tsdf:
+        arms_summary["C_tsdf"] = {**ply_info(ply_c),
+                                  "note": "scaled depth TSDF, prior poses; single-layer "
+                                          "geometry but 6mm grid + voxel colour averaging",
+                                  **tsdf_meta}
     write_json(out / "summary.json", {
         "case": manifest.get("scene", case_dir.name), "status": "completed",
         "algorithm": "depth_pro_2 (ml-depth-pro-2 H+, joint T=10)",
@@ -620,17 +685,7 @@ def main():
         "input_sha256": [fr["source_sha256"] for fr in frames],
         "poses": "prior_camera.json recentered metric (PINHOLE K)",
         "deliverable": "depth_pro_2_pointcloud/depth_pro_2.ply (support-filtered dense cloud)",
-        "arms": {
-            "deliverable_filtered": {**ply_info(ply_b2),
-                                     "note": "RECOMMENDED. scaled concat kept only where another "
-                                             "view re-observes the same 3D point (tol 1cm+2%); "
-                                             "pixel colours untouched, no voxel quantisation",
-                                     "kept_fraction": float(keep.mean())},
-            "A_baseline_concat": {**ply_info(ply_a), "note": "CONTROL. raw DP2 depth + prior pose, direct concat"},
-            "B_scaled_concat": {**ply_info(ply_b), "note": "per-frame SIFT-triangulation scale, concat"},
-            "C_tsdf": {**ply_info(ply_c), "note": "scaled depth TSDF, prior poses; single-layer "
-                                                  "geometry but 6mm grid + voxel colour averaging",
-                       **tsdf_meta}},
+        "arms": arms_summary,
         "key_findings": {
             "sift_scale_spread": spread,
             "consistency_median_of_pair_medians": {

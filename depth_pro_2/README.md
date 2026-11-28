@@ -100,7 +100,12 @@ CASE_DIR=/mnt/d/dataset/测试数据/海思端侧重建拍摄数据v2/case2_nopo
 bash depth_pro_2/11_run_case.sh
 CASE_DIR=/mnt/d/dataset/测试数据/海思端侧重建拍摄数据v2/case2_nopose_recentered \
 bash depth_pro_2/12_render_novel_view.sh
+
+# 批量：遍历 case*_nopose_recentered 全跑 + 汇总（默认跳过已完成、跳过 TSDF）
+CASE_ROOT=/mnt/d/dataset/测试数据/海思端侧重建拍摄数据v2 bash depth_pro_2/13_batch_cases.sh
 ```
+
+批量结论（34 例）：逐帧 λ 中位 3.28（p10/p90 1.68/7.39，范围 0.046–276），逐帧离散中位 8.7%；相对 Z 误差中位 raw 22.2% → scaled 1.72%，32/34 改善；prior 位姿 31/31 优于 SfM 对齐位姿。**但一致性与 λ 强负相关（corr −0.61）**：λ 越大点云推得越远、视差越小，一致性能"刷"好看；case6（λ=276、一致性 0.4%）的 prior 尺度其实错两个数量级（bounds 112 m vs 画面 0.4 m 特写）。故一致性不能单独当判据。失效样例 case31（λ=0.046、离散 3047%）、case14（242%）、case32（59%）单列。详见 EXPERIMENTS.md。
 
 ## 视频输入：官方 buffered 滑窗
 
