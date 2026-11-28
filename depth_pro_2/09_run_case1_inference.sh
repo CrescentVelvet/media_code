@@ -15,6 +15,11 @@ if [ ! -f "${FOV_CKPT_PATH:-}" ]; then
     export FOV_CKPT_PATH="$HOME/model/depth_pro_2/depthpro2-fov-ew55zg4kq7.pt"
 fi
 export OFFICIAL_REVISION="${OFFICIAL_REVISION:-aa389cbb0b74341664ed663a0966c859905cd6c0}"
+# INDEPENDENT=1 → 十次 T=1 独立前向（写到 depth_t1/），用于区分联合推理与尺度漂移
+export INFER_MODE="${INFER_MODE:-joint}"
+if [ "${INDEPENDENT:-0}" = "1" ]; then
+    export INFER_MODE=independent
+fi
 
 if [ ! -f "$OUT_DIR/manifest.json" ]; then
     echo "❌ ERROR: run 07_prepare_case1.sh first" >&2
@@ -27,7 +32,7 @@ for f in "$CKPT_PATH" "$FOV_CKPT_PATH"; do
     fi
 done
 
-echo "🚀 [09] case1 joint T=10 inference"
+echo "🚀 [09] case1 ${INFER_MODE} inference"
 echo "  🤖 H+: $CKPT_PATH"
 echo "  🎮 GPU: ${GPU:-default}"
 python "$SCRIPT_DIR/run_case1_inference.py"

@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Run official Depth Pro 2 H+ jointly on the case1 ten-frame clip (T=10).
+"""Run official Depth Pro 2 H+ on the case1 ten-frame clip.
+
+Two modes, same weights and focal convention:
+  joint       T=10 batch, one forward (default; official clip path)
+  independent ten separate T=1 forwards, written to depth_t1/
 
 The official forward takes only RGB + focal length; extrinsics are applied after
 depth output, identical in spirit to run_inference.py but generalized to N frames.
 
 Env vars: DEPTH_PRO_2_DIR, CKPT_PATH, FOV_CKPT_PATH, OUT_DIR (case1 depth_pro_2
-package), GPU.
+package), GPU, INFER_MODE (joint|independent).
 """
 import dataclasses
 import json
@@ -45,25 +49,35 @@ def main():
     t0 = time.time()
     model, transform = create_model_and_transforms(config, device="cuda")
     print(f"✅ H+ loaded in {time.time() - t0:.1f}s; fov={os.environ['FOV_CKPT_PATH']}")
+    independent = os.environ.get("INFER_MODE", "joint") == "independent"
     torch.cuda.reset_peak_memory_stats()
     with torch.inference_mode():
         batch = torch.stack([transform(rgb) for rgb in rgbs])
         t0 = time.time()
-        prediction = model.infer(batch, f_px=fx[0])
+        if independent:
+            # One frame per forward: no cross-frame attention context at all.
+            prediction = [model.infer(batch[i:i + 1], f_px=fx[i]) for i in range(n)]
+            inverse_depth = np.concatenate(
+                [p["inverse_depth"].float().cpu().numpy() for p in prediction])
+            model_depth = np.concatenate([p["depth"].float().cpu().numpy() for p in prediction])
+        else:
+            prediction = model.infer(batch, f_px=fx[0])
+            inverse_depth = prediction["inverse_depth"].float().cpu().numpy()
+            model_depth = prediction["depth"].float().cpu().numpy()
         torch.cuda.synchronize()
-    inverse_depth = prediction["inverse_depth"].float().cpu().numpy()
-    model_depth = prediction["depth"].float().cpu().numpy()
-    if inverse_depth.shape != (n, *rgbs[0].shape[:2]):
-        raise ValueError(f"unexpected output shape: {inverse_depth.shape}")
-    print(f"⏱️ joint {n}-frame inference: {time.time() - t0:.2f}s; "
+    label = "independent T=1×%d" % n if independent else f"joint {n}-frame"
+    print(f"⏱️ {label} inference: {time.time() - t0:.2f}s; "
           f"peak VRAM={torch.cuda.max_memory_allocated() / 2**30:.2f}GiB")
-    (out / "depth").mkdir(exist_ok=True)
-    (out / "normalized_inverse_depth").mkdir(exist_ok=True)
+    depth_dir = out / ("depth_t1" if independent else "depth")
+    depth_dir.mkdir(exist_ok=True)
+    if not independent:
+        (out / "normalized_inverse_depth").mkdir(exist_ok=True)
     metadata = {
         "model": "depthpro2-h", "official_repo": str(repo),
         "official_revision": os.environ.get("OFFICIAL_REVISION", "unrecorded"),
-        "checkpoint": os.environ["CKPT_PATH"], "joint_frames": True,
-        "joint_T": n,
+        "checkpoint": os.environ["CKPT_PATH"], "joint_frames": not independent,
+        "joint_T": 1 if independent else n,
+        "infer_mode": "independent" if independent else "joint",
         "focal_source": "explicit manifest K fx passed to official infer",
         "precision": "bfloat16 autocast",
         "peak_vram_gib": torch.cuda.max_memory_allocated() / 2**30,
@@ -80,11 +94,12 @@ def main():
                              / expected_depth[finite])
         if depth_error > 1e-5:
             raise ValueError(f"unexpected official depth normalization: relative error {depth_error}")
-        depth = fx[0] / (w * inv)
-        np.savez_compressed(out / "depth" / f"{i:02d}.npz", depth=depth.astype(np.float32),
+        depth = frame_fx / (w * inv)
+        np.savez_compressed(depth_dir / f"{i:02d}.npz", depth=depth.astype(np.float32),
                             K=np.asarray(fr["K"]), w2c=np.asarray(fr["w2c"]),
                             c2w=np.asarray(fr["c2w"]))
-        np.save(out / "normalized_inverse_depth" / f"{i:02d}.npy", inv.astype(np.float32))
+        if not independent:
+            np.save(out / "normalized_inverse_depth" / f"{i:02d}.npy", inv.astype(np.float32))
         finite_depth = depth[np.isfinite(depth) & (depth > 0)]
         metadata["frames"].append({
             "index": i, "fx_for_metric_depth": frame_fx,
@@ -93,8 +108,8 @@ def main():
         })
         print(f"✅ frame {i}: depth p01/p50/p99="
               f"{np.quantile(finite_depth, .01):.3f}/{np.quantile(finite_depth, .5):.3f}/{np.quantile(finite_depth, .99):.3f} m")
-    write_json(out / "inference.json", metadata)
-    print(f"🎉 native-resolution depth: {out / 'depth'}")
+    write_json(out / ("inference_t1.json" if independent else "inference.json"), metadata)
+    print(f"🎉 native-resolution depth: {depth_dir}")
 
 
 if __name__ == "__main__":
