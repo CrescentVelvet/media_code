@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Build the Depth Pro 2 input package for case1_nopose_recentered (10 views).
+"""Build the Depth Pro 2 input package for a nopose_recentered sample (N views).
 
 Uses the recentered metric prior poses (prior_camera.json, OpenCV c2w) and the
 stage1 intrinsics (PINHOLE, no distortion params). Images are copied byte-wise.
 The SfM OPENCV distortion (k1~0.10) is NOT removed: prior poses and DP2 depths
 come from the same raw images, so fusion stays self-consistent.
+
+The stage1 camera file is discovered by glob (*_stage1_cameras.json) so the same
+script serves case1 / case2 / ... without a hard-coded case name.
 
 Env vars: CASE_DIR (sample dir), OUT_DIR (<CASE_DIR>/depth_pro_2), GPU unused.
 """
@@ -37,7 +40,11 @@ def main():
     (out / "rgb").mkdir(exist_ok=True)
 
     prior = json.loads((case_dir / "prior_camera.json").read_text(encoding="utf-8"))
-    intr = json.loads((case_dir / "case1_nopose_stage1_cameras.json").read_text(encoding="utf-8"))
+    stage1_files = sorted(case_dir.glob("*_stage1_cameras.json"))
+    if len(stage1_files) != 1:
+        raise ValueError(f"expected exactly one *_stage1_cameras.json in {case_dir}, "
+                         f"got {[p.name for p in stage1_files]}")
+    intr = json.loads(stage1_files[0].read_text(encoding="utf-8"))
     extrinsics = {e["camera_id"]: np.asarray(e["matrix"], dtype=np.float64)
                   for e in prior["extrinsics"]}
     views = sorted(intr["views"], key=lambda v: v["sourceIndex"])
@@ -45,7 +52,7 @@ def main():
         raise ValueError(f"view count mismatch: {len(views)} intr vs {len(extrinsics)} extr")
 
     manifest = {
-        "scene": "case1_nopose_recentered", "source_dir": str(case_dir),
+        "scene": case_dir.name, "source_dir": str(case_dir),
         "source_size": [int(intr["imageWidth"]), int(intr["imageHeight"])],
         "coordinate_convention": "OpenCV: x right, y down, z forward",
         "metric_scale": True,
@@ -84,7 +91,8 @@ def main():
     if not np.allclose(fx, fx[0], rtol=1e-4):
         raise ValueError("joint inference requires one shared focal length")
     write_json(out / "manifest.json", manifest)
-    print(f"🎉 case1 manifest: {out / 'manifest.json'} ({len(manifest['frames'])} frames, metric prior poses)")
+    print(f"🎉 {case_dir.name} manifest: {out / 'manifest.json'} "
+          f"({len(manifest['frames'])} frames, metric prior poses)")
 
 
 if __name__ == "__main__":

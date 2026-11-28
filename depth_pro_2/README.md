@@ -90,9 +90,17 @@ SCENE_DIR=../depth_pro_2_results/router bash depth_pro_2/03_render_geometry.sh
 
 实测密机位没有自动消除人物重影：同一 buffered 深度、固定目标相机下，全 82 帧直接叠加比三帧保留更多时刻的姿态。详见 [EXPERIMENTS.md](EXPERIMENTS.md)；WSL 显式路径命令见 [README_wsl.md](README_wsl.md)，PPT 重建和验收见 [FIGURES.md](FIGURES.md)。
 
-## case1 十帧：位姿条件融合实验（消多图重影）
+## case1/case2 十帧：位姿条件融合实验（消多图重影）
 
-`07_prepare_case1.sh` → `09_run_case1_inference.sh` → `10_run_case1_fusion.sh` 处理海思 case1（10 张静态帧 + 米制 prior 位姿 + SfM 位姿）。结论：**网络仍不吃外参，但位姿在融合段可用**——SIFT 对 prior 位姿三角化求逐帧尺度（DP2 米制深度差 ~4.7×、逐帧漂移 ~9.9%），校正后 90 有序对相对 Z 中位从 64.5% 降到 4.5%；SfM 位姿远不如输入 prior 位姿（scaled+SfM 76.9%）。产物落样例目录的 `depth_pro_2_pointcloud/` 子目录（根目录只留各算法主 PLY，不堆模型）：`depth_pro_2.ply`（推荐：多视图支持滤波的稠密点云，保留 72.2% 像素级点、颜色不平均）+ `depth_pro_2_baseline_concat.ply`（对照组）+ `depth_pro_2_scaled_concat.ply`（只做逐帧尺度）+ `depth_pro_2_tsdf.ply`（三波段 TSDF 单层表面，几何对照）+ `depth_pro_2/` 包。TSDF 截断带宽（30mm）远小于帧间分歧（5～10cm），会抽出碎点，不作主交付。详见 EXPERIMENTS.md 2026-11-28。
+`07_prepare_case1.sh` → `09_run_case1_inference.sh` → `10_run_case1_fusion.sh` 处理海思 `*_nopose_recentered` 样例（10 张静态帧 + 米制 prior 位姿 + SfM 位姿）。`11_run_case.sh` 是通用薄壳，只换 `CASE_DIR` 即可跑另一个 case（`prepare_case1.py` 用 glob 找 `*_stage1_cameras.json`，`scene` 取目录名）。结论：**网络仍不吃外参，但位姿在融合段可用**——SIFT 对 prior 位姿三角化求逐帧尺度（case1 差 ~4.7×、漂移 ~9.9% → 90 有序对相对 Z 中位 64.5% 降到 4.5%；case2 真人办公室差 ~2.5×、漂移 10.25% → 29.8% 降到 4.4%）。**倍数随场景变，不可当常数**，必须逐场景重解 λ。SfM 位姿远不如输入 prior 位姿（scaled+SfM case1 76.9% / case2 40.8%）。产物落样例目录的 `depth_pro_2_pointcloud/` 子目录（根目录只留各算法主 PLY，不堆模型）：`depth_pro_2.ply`（推荐：多视图支持滤波的稠密点云，保留 72.2%/83.4% 像素级点、颜色不平均）+ `depth_pro_2_baseline_concat.ply`（对照组）+ `depth_pro_2_scaled_concat.ply`（只做逐帧尺度）+ `depth_pro_2_tsdf.ply`（三波段 TSDF 单层表面，几何对照）+ `depth_pro_2/` 包。TSDF 截断带宽（30mm）远小于帧间分歧（5～10cm），会抽出碎点，不作主交付。`12_render_novel_view.sh` 渲染新机位四臂（自视角会骗人），`diag_support_provenance.py` 统计 B2 保留点来自哪几帧。详见 EXPERIMENTS.md 2026-11-28。
+
+```bash
+# 通用：换 CASE_DIR 即可跑另一个 nopose_recentered 样例
+CASE_DIR=/mnt/d/dataset/测试数据/海思端侧重建拍摄数据v2/case2_nopose_recentered \
+bash depth_pro_2/11_run_case.sh
+CASE_DIR=/mnt/d/dataset/测试数据/海思端侧重建拍摄数据v2/case2_nopose_recentered \
+bash depth_pro_2/12_render_novel_view.sh
+```
 
 ## 视频输入：官方 buffered 滑窗
 

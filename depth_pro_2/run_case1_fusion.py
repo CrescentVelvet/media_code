@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""case1 ten-frame fusion: does pose information fix DP2 multi-view ghosting?
+"""DP2 multi-view fusion on a nopose_recentered sample: does pose fix ghosting?
 
 Arms (all outputs metric, world = prior recentered frame):
   A baseline_concat  raw DP2 depth + prior poses, direct concat (legacy fusion)
@@ -14,8 +14,9 @@ Diagnostics:
 The network itself never sees poses (audited 2026-11-25); poses act only on the
 fusion stage. No ICP, no per-frame 6-DoF pose adjustment.
 
-Env vars: OUT_DIR (case1 depth_pro_2 package), CASE_DIR, SFM_NPZ (optional),
-VOXEL_MM (default 6), GPU.
+Env vars: OUT_DIR (<CASE_DIR>/depth_pro_2), CASE_DIR, PLY_DIR, SFM_NPZ (optional),
+VOXEL_MM (default 6), MID_VOXEL_MM, FAR_VOXEL_MM, NEAR_MAX_M, MID_MAX_M, FAR_MAX_M,
+W_MIN, GPU.
 """
 import json
 import os
@@ -444,7 +445,8 @@ def main():
     depths = [np.load(out / "depth" / f"{i:02d}.npz")["depth"].astype(np.float64) for i in range(n)]
     Ks = [np.asarray(fr["K"]) for fr in frames]
     c2ws = [np.asarray(fr["c2w"]) for fr in frames]
-    print(f"🚀 [case1 fusion] {n} frames, {frames[0]['width']}x{frames[0]['height']}, device={device}")
+    print(f"🚀 [DP2 fusion] {manifest.get('scene', case_dir.name)}: {n} frames, "
+          f"{frames[0]['width']}x{frames[0]['height']}, device={device}")
 
     # ---- Arm A: baseline concat
     world_raw = [depth_to_world(d, Ks[i], c2ws[i]) for i, d in enumerate(depths)]
@@ -609,7 +611,7 @@ def main():
     def ply_info(p):
         return {"path": str(p), "bytes": p.stat().st_size, "sha256": sha256(p)}
     write_json(out / "summary.json", {
-        "case": "case1_nopose_recentered", "status": "completed",
+        "case": manifest.get("scene", case_dir.name), "status": "completed",
         "algorithm": "depth_pro_2 (ml-depth-pro-2 H+, joint T=10)",
         "branch": "pose_conditioned_fusion",
         "n_views": n,
