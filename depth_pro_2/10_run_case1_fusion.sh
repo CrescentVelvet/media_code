@@ -7,6 +7,8 @@ source "$SCRIPT_DIR/_env.sh"
 export CASE_DIR="${CASE_DIR:-/mnt/d/dataset/测试数据/海思端侧重建拍摄数据v2/case1_nopose_recentered}"
 export OUT_DIR="${OUT_DIR:-$CASE_DIR/depth_pro_2}"
 export SFM_NPZ="${SFM_NPZ:-$CASE_DIR/colmap_sfm_results/cameras.npz}"
+# 点云统一进子目录，样例根目录只留各算法的主 PLY
+export PLY_DIR="${PLY_DIR:-$CASE_DIR/depth_pro_2_pointcloud}"
 export VOXEL_MM="${VOXEL_MM:-6}"
 
 if [ ! -f "$OUT_DIR/depth/09.npz" ]; then

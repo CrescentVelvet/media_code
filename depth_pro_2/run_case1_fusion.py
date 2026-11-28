@@ -431,6 +431,9 @@ def umeyama(src, dst):
 def main():
     out = Path(os.environ["OUT_DIR"])
     case_dir = Path(os.environ["CASE_DIR"])
+    # all point clouds live in one subfolder so the sample root stays readable
+    ply_dir = Path(os.environ.get("PLY_DIR", str(case_dir / "depth_pro_2_pointcloud")))
+    ply_dir.mkdir(parents=True, exist_ok=True)
     voxel = float(os.environ.get("VOXEL_MM", "6")) / 1000.0
     device = "cuda" if torch.cuda.is_available() else "cpu"
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
@@ -449,7 +452,7 @@ def main():
     valid = [np.isfinite(d).ravel() & (d.ravel() > 0.02) for d in depths]
     xyz_a = np.concatenate([w[v] for w, v in zip(world_raw, valid)])
     col_a = np.concatenate([c[v] for c, v in zip(colors, valid)])
-    ply_a = case_dir / "depth_pro_2_baseline_concat.ply"
+    ply_a = ply_dir / "depth_pro_2_baseline_concat.ply"
     write_ply(ply_a, xyz_a, col_a)
     print(f"✅ Arm A baseline concat: {len(xyz_a)} pts -> {ply_a}")
 
@@ -472,7 +475,7 @@ def main():
     world_scaled = [depth_to_world(d * scale_vec[i], Ks[i], c2ws[i]) for i, d in enumerate(depths)]
     xyz_b = np.concatenate([w[v] for w, v in zip(world_scaled, valid)])
     owner = np.concatenate([np.full(int(v.sum()), i, np.uint8) for i, v in enumerate(valid)])
-    ply_b = case_dir / "depth_pro_2_scaled_concat.ply"
+    ply_b = ply_dir / "depth_pro_2_scaled_concat.ply"
     write_ply(ply_b, xyz_b, col_a)
     print(f"✅ Arm B scaled concat: {len(xyz_b)} pts -> {ply_b}")
 
@@ -480,7 +483,7 @@ def main():
     t0 = time.time()
     keep = support_filter(xyz_b, frames, depths, scale_vec, owner)
     xyz_b2, col_b2 = xyz_b[keep], col_a[keep]
-    ply_b2 = case_dir / "depth_pro_2.ply"
+    ply_b2 = ply_dir / "depth_pro_2.ply"
     write_ply(ply_b2, xyz_b2, col_b2)
     print(f"✅ Arm B2 filtered: {len(xyz_b2)}/{len(xyz_b)} pts kept "
           f"({keep.mean() * 100:.1f}%) -> {ply_b2} ({time.time() - t0:.1f}s)")
@@ -523,7 +526,7 @@ def main():
                  "note": "three-band: near 6mm / mid 24mm / backdrop adaptive voxel; "
                          "backdrop integrates the full DP2 range (far-field "
                          "hallucinations) for coverage only, nothing is cropped"}
-    ply_c = case_dir / "depth_pro_2_tsdf.ply"
+    ply_c = ply_dir / "depth_pro_2_tsdf.ply"
     write_ply(ply_c, xyz_c, col_c)
     per_band = ", ".join(
         "{}={}".format(m["name"], m["surface_points"]) for m in band_meta)
@@ -614,7 +617,7 @@ def main():
         "image_names": [fr["name"] for fr in frames],
         "input_sha256": [fr["source_sha256"] for fr in frames],
         "poses": "prior_camera.json recentered metric (PINHOLE K)",
-        "deliverable": "depth_pro_2.ply (support-filtered dense cloud)",
+        "deliverable": "depth_pro_2_pointcloud/depth_pro_2.ply (support-filtered dense cloud)",
         "arms": {
             "deliverable_filtered": {**ply_info(ply_b2),
                                      "note": "RECOMMENDED. scaled concat kept only where another "
