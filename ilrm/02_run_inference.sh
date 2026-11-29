@@ -15,13 +15,16 @@ export CKPT="${CKPT:-$CKPT_DL3DV_16V}"
 export OUT="${OUT:-$RESULTS_DIR/$SCENE_NAME}"
 export RESIZE_H="${RESIZE_H:-544}"
 export RESIZE_W="${RESIZE_W:-960}"
-export CROP_MODE="${CROP_MODE:-center}"
+export CROP_MODE="${CROP_MODE:-anchor}"
+export CROP_ANCHOR_Y="${CROP_ANCHOR_Y:-0.5}"
+export FACE_BOX_JSON="${FACE_BOX_JSON:-$CAP_DIR/face_boxes.json}"
 export SAVE_PLY="${SAVE_PLY:-1}"
 
 echo "🚀 [02] iLRM 前向: $SCENE_NAME"
 echo "  🖼️  capture : $CAP_DIR"
 echo "  🏋️  ckpt    : $CKPT"
 echo "  🎯 views    : input=$N_INPUT"
+echo "  📐 crop     : $CROP_MODE anchor_y=$CROP_ANCHOR_Y  ${RESIZE_H}x${RESIZE_W}"
 echo "  💾 output   : $OUT"
 
 if [ ! -f "$CKPT" ]; then

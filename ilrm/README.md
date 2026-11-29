@@ -27,9 +27,20 @@ bash ilrm/01_download_models.sh
 # 2) 自有 capture（cameras.npz + images/）前向 → PLY / 渲染 / PSNR
 CAP_DIR=~/output/zipsplat_results/_captures/jiajia_baozhen \
   SCENE_NAME=jiajia_12v N_INPUT=12 bash ilrm/02_run_inference.sh
+
+# 3) 人物场景：先测人脸框，再按"保头"裁切，否则竖图裁成 16:9 会把脸整段切掉
+CAP_DIR=~/output/zipsplat_results/_captures/jiajia_baozhen \
+  VIS_DIR=/mnt/d/output/results/ilrm_results/_facevis python ilrm/06_face_roi.py
+
+CAP_DIR=~/output/zipsplat_results/_captures/jiajia_baozhen \
+  SCENE_NAME=jiajia_15v_top N_INPUT=15 \
+  CROP_MODE=anchor CROP_ANCHOR_Y=0 bash ilrm/02_run_inference.sh
 ```
 
-输出：`$RESULTS_DIR/<scene>/{gaussians.ply, gt_top_pred_bottom.png, input_view_recon.png, metrics.json}`
+输出：`$RESULTS_DIR/<scene>/{gaussians.ply, gt_top_pred_bottom.png, input_view_recon.png, face_roi_recon.png, metrics.json}`
+
+人物场景必看 `face_roi_recon.png`（上 GT / 下 渲染，人脸裁切放大）与 `metrics.json` 里的
+`face_roi_psnr_input_views`；**全图 PSNR 在裁剪方式改变时不可跨配置比较**。
 
 ## 官方评测（需 RE10K / DL3DV 数据，本机未跑）
 
@@ -53,6 +64,10 @@ CUDA_VISIBLE_DEVICES=0 python -m src.main +experiment=re10k \
 4. **wide 分支 `dataset.py` 硬依赖 `data/dl3dv_fold_8_kmeans_input_idx.json`**（连 uniform 采样也会读），
    且路径相对 cwd。本目录因此不走官方 dataset，直接用 `02_run_inference.py` 复刻其输入约定。
 5. `mini-batch cross-attention`（论文 §3.2 Table 6）**两个分支都没开源**，MC 行无法复现。
+6. **竖图必须显式选裁切锚点**：1439×1919 转 960×544 时中心裁切只保留原图 y ∈ [28.7%, 71.2%]，
+   人物头部（y≈22%）会被整段切掉，渲染图"没有脸"完全是预处理造成的（`CROP_ANCHOR_Y=0` 修正）。
+7. **人脸检测别用 Haar**：本数据上 `haarcascade` 把地板上的鞋、货架玩偶框成大脸。
+   `06_face_roi.py` 用 YuNet + 纵向/面积一致性过滤，16 帧可稳出 10 帧。
 
 ## 结论档
 

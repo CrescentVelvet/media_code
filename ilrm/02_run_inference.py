@@ -12,10 +12,12 @@ Env vars:
   N_INPUT        输入视图数（默认 12；16 视图权重训练时见 16）
   TARGET_IDX     目标帧索引，逗号分隔；空则用剩余帧
   RESIZE_H/W     输出分辨率（默认 544/960，需能被 16 整除；官方 540 会 round 到 544）
-  CROP_MODE      center = 等比缩放后中心裁切（默认，保持不畸变）；stretch = 直接拉伸
+  CROP_MODE      anchor = 等比缩放后按 CROP_ANCHOR_Y 裁切（默认 0.5 等价 center）；
+                 center = 同上（anchor 固定 0.5）；stretch = 直接拉伸
   OUT            输出目录
   SAVE_PLY       1/0
   SAVE_AMP       1/0（bf16 autocast）
+  FACE_BOX_JSON  人脸框 json（06_face_roi.py 产出）；存在则额外报人脸 ROI 指标
 """
 import json
 import os
@@ -36,11 +38,14 @@ N_INPUT = int(os.environ.get("N_INPUT", "12"))
 TARGET_IDX = os.environ.get("TARGET_IDX", "")
 RESIZE_H = int(os.environ.get("RESIZE_H", "544"))
 RESIZE_W = int(os.environ.get("RESIZE_W", "960"))
-CROP_MODE = os.environ.get("CROP_MODE", "center")
+CROP_MODE = os.environ.get("CROP_MODE", "anchor")
+# 纵向锚点：0=保留画面顶部（人物场景保脸），0.5=中心，1=底部
+CROP_ANCHOR_Y = float(os.environ.get("CROP_ANCHOR_Y", "0.5"))
 OUT = os.environ.get("OUT", str(Path.home() / "output/ilrm_results" / SCENE_NAME))
 SAVE_PLY = os.environ.get("SAVE_PLY", "1") == "1"
 SAVE_AMP = os.environ.get("SAVE_AMP", "1") == "1"
 RENDER_CHUNK = int(os.environ.get("RENDER_CHUNK", "4"))
+FACE_BOX_JSON = os.environ.get("FACE_BOX_JSON", os.path.join(CAP_DIR, "face_boxes.json"))
 
 sys.path.insert(0, ILRM_WIDE_REPO)
 import cv2  # noqa: E402
@@ -62,13 +67,17 @@ def load_capture(cap_dir):
     return c2w, K, names
 
 
-def resize_center_crop(img, K, out_h, out_w):
-    """等比缩放 + 中心裁切，同步更新 K（保持像素几何，不拉伸）。"""
+def resize_anchor_crop(img, K, out_h, out_w, anchor_y=0.5):
+    """等比缩放 + 按 anchor_y 纵向裁切（0=顶 / 0.5=中 / 1=底），同步更新 K。
+
+    竖图转 16:9 时中心裁切会砍掉画面 58% 的纵向内容（头顶、脸、脚），
+    人物场景必须用 anchor_y=0 才能保住头部。
+    """
     h, w = img.shape[:2]
     s = max(out_h / h, out_w / w)
     nh, nw = int(round(h * s)), int(round(w * s))
     img = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA)
-    y0 = max(0, (nh - out_h) // 2)
+    y0 = int(round((nh - out_h) * float(np.clip(anchor_y, 0.0, 1.0))))
     x0 = max(0, (nw - out_w) // 2)
     img = img[y0:y0 + out_h, x0:x0 + out_w]
     if img.shape[0] != out_h or img.shape[1] != out_w:  # 极端比例兜底
@@ -161,13 +170,22 @@ def main():
     print(f"  🎯 input={input_idx} target={target_idx}")
     print(f"  📐 {RESIZE_H}x{RESIZE_W} crop={CROP_MODE}  ckpt={Path(CKPT).name}")
 
-    imgs, intrs = [], []
+    imgs, intrs, xforms = [], [], []
     for i in range(n_all):
         img = cv2.cvtColor(cv2.imread(os.path.join(CAP_DIR, "images", names[i])), cv2.COLOR_BGR2RGB)
-        if CROP_MODE == "center":
-            img, K = resize_center_crop(img, K_np[i], RESIZE_H, RESIZE_W)
-        else:
+        h0, w0 = img.shape[:2]
+        if CROP_MODE == "stretch":
             img, K = resize_stretch(img, K_np[i], RESIZE_H, RESIZE_W)
+            xforms.append((RESIZE_W / w0, RESIZE_H / h0, 0.0, 0.0))
+        else:
+            anchor = 0.5 if CROP_MODE == "center" else CROP_ANCHOR_Y
+            img, K = resize_anchor_crop(img, K_np[i], RESIZE_H, RESIZE_W, anchor)
+            # 与 resize_anchor_crop 内部保持同一组几何量，供人脸框换算
+            s = max(RESIZE_H / h0, RESIZE_W / w0)
+            nh, nw = int(round(h0 * s)), int(round(w0 * s))
+            y0 = int(round((nh - RESIZE_H) * float(np.clip(anchor, 0.0, 1.0))))
+            x0 = max(0, (nw - RESIZE_W) // 2)
+            xforms.append((s, s, float(x0), float(y0)))
         imgs.append(torch.from_numpy(img / 255.0).permute(2, 0, 1).float())
         intrs.append(to_fxfycxcy(K))
 
@@ -233,6 +251,44 @@ def main():
     print(f"  ✅ PSNR={psnr:.2f} dB (target {len(target_idx)} 视图, input {len(input_idx)})")
     print(f"  🔎 输入视角自洽 PSNR={psnr_in:.2f} dB（表示能力上限，非外推）")
 
+    # ---- 人脸 ROI：全图 PSNR 被大面积静态背景稀释（本例背景约占 85% 面积），
+    #      人脸是人物场景唯一不可替代的判据，必须单独报。
+    face_boxes = {}
+    face_src = ""
+    if os.path.exists(FACE_BOX_JSON):
+        with open(FACE_BOX_JSON, encoding="utf-8") as f:
+            raw = json.load(f).get("boxes", {})
+        for i, n in enumerate(names):
+            b = raw.get(n)
+            if not b:
+                continue
+            sx, sy, x0, y0 = xforms[i]
+            bx0 = max(0, int(round(b[0] * sx - x0)))
+            by0 = max(0, int(round(b[1] * sy - y0)))
+            bx1 = min(RESIZE_W, int(round((b[0] + b[2]) * sx - x0)))
+            by1 = min(RESIZE_H, int(round((b[1] + b[3]) * sy - y0)))
+            if bx1 - bx0 >= 16 and by1 - by0 >= 16:  # 被裁切吃掉的脸不计入
+                face_boxes[i] = [bx0, by0, bx1 - bx0, by1 - by0]
+        face_src = Path(FACE_BOX_JSON).name
+
+    def roi_psnr(pred, gt_t, idxs, label):
+        vals = []
+        for k, i in enumerate(idxs):
+            b = face_boxes.get(i)
+            if b is None:
+                continue
+            x, y, w, h = b
+            m = F.mse_loss(pred[0, k, :, y:y + h, x:x + w], gt_t[0, k, :, y:y + h, x:x + w]).item()
+            vals.append(-10 * np.log10(max(m, 1e-12)))
+        if not vals:
+            print(f"  ⚠️ 人脸 ROI（{label}）：窗口内无有效人脸框")
+            return None, 0
+        print(f"  🙂 人脸 ROI PSNR（{label}）={np.mean(vals):.2f} dB  见 {len(vals)}/{len(idxs)} 帧")
+        return float(np.mean(vals)), len(vals)
+
+    face_in, n_face_in = roi_psnr(render_in, gt_in, input_idx, "输入视角")
+    face_tgt, n_face_tgt = roi_psnr(render, gt, target_idx, "留出视角")
+
     metrics = {
         "scene": SCENE_NAME,
         "ckpt": Path(CKPT).name,
@@ -247,6 +303,12 @@ def main():
         "mse": mse,
         "psnr_input_views": float(psnr_in),
         "mse_input_views": mse_in,
+        "face_box_source": face_src,
+        "n_face_boxes": len(face_boxes),
+        "face_roi_psnr_input_views": face_in,
+        "face_roi_psnr_target_views": face_tgt,
+        "n_face_input": n_face_in,
+        "n_face_target": n_face_tgt,
         "params_m": n_param,
         "peak_mem_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2),
         "torch": torch.__version__,
@@ -289,6 +351,27 @@ def main():
         axis=0,
     )
     cv2.imwrite(os.path.join(OUT, "input_view_recon.png"), cv2.cvtColor(in_grid, cv2.COLOR_RGB2BGR))
+
+    # 人脸 ROI 逐帧对照（上 GT / 下 渲染，脸部裁切等比放大）：脸被画成人形色块还是完全消失，这里一眼可见
+    if face_boxes:
+        tiles = []
+        for k, i in enumerate(input_idx):
+            b = face_boxes.get(i)
+            if b is None:
+                continue
+            x, y, w, h = b
+            g = to_u8(gt_in[0, k, :, y:y + h, x:x + w])
+            p = to_u8(render_in[0, k, :, y:y + h, x:x + w])
+            hc = 240
+            gw = max(1, int(round(g.shape[1] * hc / g.shape[0])))
+            tiles.append(np.concatenate([
+                cv2.resize(g, (gw, hc), interpolation=cv2.INTER_CUBIC),
+                cv2.resize(p, (gw, hc), interpolation=cv2.INTER_CUBIC),
+            ], axis=0))
+        if tiles:
+            cv2.imwrite(os.path.join(OUT, "face_roi_recon.png"),
+                        cv2.cvtColor(np.concatenate(tiles, axis=1), cv2.COLOR_RGB2BGR))
+            print(f"  💾 人脸逐帧对照: face_roi_recon.png ({len(tiles)} 帧)")
 
     if SAVE_PLY:
         n = save_ply(os.path.join(OUT, "gaussians.ply"), gauss)
