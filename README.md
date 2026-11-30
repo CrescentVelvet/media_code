@@ -18,7 +18,7 @@ Code used for work in the blue zone.
 ## Algorithms
 - [`depth_pro_2/`](depth_pro_2/) — Apple Depth Pro 2 H+ 三帧联合深度、已知相机 PCD/splat/PCD depth 视频、SfM 单位标定及未截断跨帧一致性评估。⚠️ 权重限非商业科研。See its [README](depth_pro_2/README.md).
 - [`zipsplat/`](zipsplat/) — ZipSplat 无位姿多图前馈 3DGS + TokenBA：504px 真实图像权重、PLY/预测相机导出、佳佳抱枕输入与独立留出评测。⚠️ 权重 CC BY-NC 4.0 非商用。See its [README](zipsplat/README.md).
-- [`finesplat/`](finesplat/) — FineSplat (arXiv 2610.25011) 4×4 细 patch + 双分组局部性前馈 3DGS：官方 EMA 权重的位姿-free 推理（PLY/相机/渲染/指标）、贡献度剪枝评测、**论文数字 ↔ 代码配置逐条静态审计**（30 项，含「每高斯 23 维而非笔记写的 27 维」这处纠错）。代码 MIT。See its [README](finesplat/README.md)、[NOTES](finesplat/NOTES.md)。
+- [`finesplat/`](finesplat/) — FineSplat (arXiv 2610.25011) 4×4 细 patch + 双分组局部性前馈 3DGS：官方 EMA 权重的位姿-free 推理（PLY/相机/渲染/指标）、留出视角评测、贡献度剪枝、**论文数字 ↔ 代码配置逐条静态审计**（30 项，含「每高斯 23 维而非笔记写的 27 维」这处纠错）。本机实测 224²/6v：自一致 26.79 dB、剪枝后 26.72、未参与训练的 8 视角 22.00、再开 EPA 23.83。代码 MIT。See its [README](finesplat/README.md)、[NOTES](finesplat/NOTES.md)。
 - [`triposplat/`](triposplat/) — one-click TripoSplat image→3D-Gaussian inference. See its [README](triposplat/README.md).
 - [`trellis-2/`](trellis-2/) — one-click TRELLIS.2 image→3D (4B) inference: GLB + PBR turntable video. See its [README](trellis-2/README.md).
 - [`hunyuan3d_2_1/`](hunyuan3d_2_1/) — one-click Hunyuan3D-2.1 图生 3D：单图（shape-v2-1 3.3B）或**多视图**（2mv，front/back/left/right 任意子集）→ PBR 纹理 GLB。shape/paint 两段顺序加载，峰值 ~21 GB，单卡 24 GB 可跑。⚠️ 腾讯混元**非商用**协议。See its [README](hunyuan3d_2_1/README.md).
