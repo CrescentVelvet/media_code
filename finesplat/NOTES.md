@@ -198,7 +198,7 @@ context images V×3×224×224
   相机到场景中心距离 `|C|` 若波动数倍、相邻帧朝向差又很大，就该怀疑 DA3 的基线/尺度，
   而不是继续调渲染参数。
 
-## 7. 训练链路审计（2026-12-01，file:line 级；编排 = 18/19/20/21/22 + build_train_config.py）
+## 7. 训练链路审计（2026-11-30 晚，file:line 级；编排 = 18/19/20/21/22 + build_train_config.py）
 
 > 前提事实：本地 WSL 官方仓 `~/repos/FineSplat` 与 GitHub `886513c` tarball 逐文件 md5
 > 一致（100 个 src 文件零差异），以下行号对该 commit 有效。

@@ -189,7 +189,12 @@ def s7_assets(cfg, require: bool) -> None:
     pth = cfg.train.get("photometric", "mse")
     pw = float(cfg.train.get("perceptual_weight", 0.2))
     if pw > 0:
-        paths.append(os.path.join(_REPO, "pretrained_weights/imagenet-vgg-verydeep-19.mat"))
+        mat = os.path.join(_REPO, "pretrained_weights/imagenet-vgg-verydeep-19.mat")
+        # 按大小判就绪（官方 .mat ≈548 MB）：wget -c 半截文件也存在，只判 isfile 会漏
+        ok = os.path.isfile(mat) and os.path.getsize(mat) > 500_000_000
+        if require or not ok:
+            check("VGG19 .mat 完整（>500MB）", ok,
+                  f"{os.path.getsize(mat) / 1e6:.1f} MB" if os.path.isfile(mat) else "缺失")
     for p in paths:
         if not p:
             continue
