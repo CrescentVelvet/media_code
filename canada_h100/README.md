@@ -23,7 +23,7 @@ chmod +x *.sh *.py    # 首次在新 clone 里必做，否则 ./12_sa_train.sh �
 | **停止训练** | `./12_sa_train.sh stop` → **再跑 `./12_sa_train.sh ls` 复查** |
 | 关掉某一个作业 | `scancel <JOBID>`；按名批量 `scancel --name=sa_train` |
 | **传数据上来** | 本机 WSL：`13_rsync_dataset.sh --dry-run` 看清单，去掉 `--dry-run` 正式传（见 6.5 节） |
-| **下 DL3DV 数据集** | 服务器上 `./14_download_dl3dv.py --jobs 8` — 755 GiB，落 `/data/sata`，约 1.9h（见 6.6 节） |
+| **下 DL3DV 数据集** | 服务器上 `./14_download_dl3dv.py --jobs 8` — 480P 755 GiB / 960P 2.7 TiB，落 `/data/sata`，约 1.9h / 7h（见 6.6 节） |
 
 **最省心的用法：监控开一个终端常驻，另一个终端随便折腾。**
 
@@ -521,7 +521,7 @@ wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/canada_h100/13_rsync_dataset.sh
 
 **退出码**：0 成功｜2 参数/环境错｜3 远端空间不足｜4 重试耗尽或连不上｜5 对拍仍有未同步条目。
 
-## 6.6 下载 DL3DV-ALL-480P：`14_download_dl3dv.py`
+## 6.6 下载 DL3DV-ALL 数据集（480P / 960P）：`14_download_dl3dv.py`
 
 **在服务器上下，不要在本机下。** 2026-11-30 实测同一 HF 公开文件：
 
@@ -531,27 +531,40 @@ wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/canada_h100/13_rsync_dataset.sh
 | HF 下载（4 并发） | — | **~120 MB/s** |
 | 本机 → H100 上传 | **1.0 MB/s**（200 MB 传 103 s） | — |
 
-811 GB 在 H100 4 并发约 **1.9 小时**（单流 7.5 h）；本机要 7–19 天，而且下完再传上来还要 9.4 天——
-"本机下完再传"这条路不成立。
+两套分辨率都是 11 个分卷 `1K…11K`、10,581 个 zip：
 
-数据集是 **gated(auto)**：先到 [数据集页](https://huggingface.co/datasets/DL3DV/DL3DV-ALL-480P)
-点 **Agree and access repository**，再给 token。没有现成 token 的话：
+| 数据集 | 总量 | H100 @120 MB/s | 落点 |
+|---|---|---|---|
+| `DL3DV-ALL-480P` | 810.8 GB（755.1 GiB） | 约 1.9 h（单流 7.5 h） | `/data/sata/…/DL3DV-ALL-480P` |
+| `DL3DV-ALL-960P` | 3,015.0 GB（2,807.9 GiB） | 约 7 h（单流 28 h） | `/data/sata/…/DL3DV-ALL-960P` |
+
+本机要 7–19 天，而且下完再传上来还要 9.4 天——"本机下完再传"这条路不成立。
+
+> ⚠️ **两套数据的 zip 文件名完全相同**（场景 hash，如 `1K/001dccbc….zip`），只有内容不同
+> （同一场景 56.5 MB vs 210.5 MB）。**绝不能放同一目录**。脚本已把输出目录按 repo 名自动推导，
+> 且目标目录 `_manifest.json` 记录的 repo 不一致时直接拒跑。
+
+数据集是 **gated(auto)**，两个 repo 要**分别**点 Agree。token 配一次就通用：
 
 ```bash
 export HF_TOKEN=hf_xxxxxx          # 或 echo -n hf_xxx > ~/.cache/huggingface/token
 cd /data/00950754/code/media_code/canada_h100
 chmod +x 14_download_dl3dv.py      # 新 clone 里必做
 
-./14_download_dl3dv.py --list      # 11 个分卷 1K…11K，10581 个 zip / 755.1 GiB
-./14_download_dl3dv.py --limit 3   # 冒烟：先 3 个文件确认 token 和链路
-./14_download_dl3dv.py --jobs 8    # 全量
+./14_download_dl3dv.py --list                # 480P（默认）
+./14_download_dl3dv.py --repo 960P --list    # 960P
+
+./14_download_dl3dv.py --repo 960P --limit 3   # 冒烟：先 3 个文件确认 token 和链路
+./14_download_dl3dv.py --repo 960P --jobs 8    # 960P 全量
 ```
 
-- **默认落点 `/data/sata/00950754/dl3dv/DL3DV-ALL-480P`**（HDD，107 T）。`/data` 只剩 733 GiB，
-  **装不下 755.1 GiB**，别放那儿。HDD 写 179 MB/s 不是瓶颈，下载才是。
+`--repo` 接受分辨率短名（`480P` / `960P`）或完整 repo id（`DL3DV/DL3DV-ALL-960P`），省略即 480P。
+
+- **默认落点 `/data/sata/00950754/dl3dv/<repo名>`**（HDD，107 T）。`/data` 只剩 733 GiB，
+  连 480P 都装不下，更别说 960P 的 2.7 TiB。HDD 写 179 MB/s 不是瓶颈，下载才是。
 - 断点：`<name>.zip.part` + `Range` 续传，Ctrl-C / 断网 / 关机后重跑同一条命令即可；
-  清单缓存 `_manifest.json`，上游更新才需要 `--refresh`。
-- 收尾核对：`./14_download_dl3dv.py --dry-run` 打印「已完成 X，还需 Y」，X + Y = 755.1 GiB 就是齐了，
+  清单缓存 `_manifest.json`（按 repo 隔离），上游更新才需要 `--refresh`。
+- 收尾核对：`--dry-run` 打印「已完成 X，还需 Y」，X + Y 等于该数据集总量就是齐了，
   且不会多下一个字节。
 - `--jobs` 从 8 起；进度条速率掉到 30 MB/s 以下说明被上游限流，调回 4 再观察。
 
@@ -582,6 +595,6 @@ HF **下载**实测（2026-11-30）：单流 29.9 MB/s、4 并发合计 ~120 MB/
 | `12_sa_train.sbatch` | 训练的提交脚本（由 `12_sa_train.sh` 调用，torchrun 起 N 进程） |
 | `12_sa_train.sh` | 训练的登录节点入口（start / scene / ls / stat / metrics / stop / tail） |
 | `13_rsync_dataset.sh` | **本机→H100 数据集上传**（WSL 里跑，进度条、断点续传、自动重试） |
-| `14_download_dl3dv.py` | **H100 上直接下 DL3DV-ALL-480P**（HF gated，755.1 GiB，断点续传 + 进度条，见 6.6） |
+| `14_download_dl3dv.py` | **H100 上直接下 DL3DV-ALL 数据集**（480P/960P，HF gated，断点续传 + 进度条，见 6.6） |
 | `STORAGE.md` | 存储策略详解 |
 | `README.md` | 本文件 |

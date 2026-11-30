@@ -21,7 +21,8 @@
 
 | 数据集 | 大小 | 落点 | 说明 |
 |---|---|---|---|
-| DL3DV-ALL-480P | 755.1 GiB / 10581 个 zip | `/data/sata/00950754/dl3dv/` | `/data` 只剩 **733 GiB**，**装不下**（差 22 GiB）。下载 30–120 MB/s，HDD 写 179 MB/s 不拖后腿 |
+| DL3DV-ALL-480P | 755.1 GiB / 10581 个 zip | `/data/sata/00950754/dl3dv/DL3DV-ALL-480P` | `/data` 只剩 **733 GiB**，**装不下**（差 22 GiB）。下载 30–120 MB/s，HDD 写 179 MB/s 不拖后腿 |
+| DL3DV-ALL-960P | 2807.9 GiB / 10581 个 zip | `/data/sata/00950754/dl3dv/DL3DV-ALL-960P` | 2.7 TiB，`/data` 差 4 倍，只能 SATA（现剩 106 T）。**文件名与 480P 完全相同，绝不能共用目录** |
 
 DL3DV 现在是原始 zip（一个 zip 一个场景），**真要训的时候再解压单个场景到 SSD**，别整包搬 `/data`。
 

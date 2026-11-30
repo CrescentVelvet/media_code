@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
-"""DL3DV-ALL-480P 下载器：断点续传 + 多线程并发 + 实时进度条。
+"""DL3DV-ALL 下载器（480P / 960P）：断点续传 + 多线程并发 + 实时进度条。
 
 数据集: https://huggingface.co/datasets/DL3DV/DL3DV-ALL-480P
+        https://huggingface.co/datasets/DL3DV/DL3DV-ALL-960P
         gated(auto) —— 必须先在网页点 "Agree and access repository"，再带 HF token 下。
-        全量 10,581 个 zip / 11 个分卷目录 / 810.8 GB (= 755.1 GiB)。
+        两个 repo 都是 10,581 个 zip / 11 个分卷目录（1K…11K）：
+          480P =  810.8 GB ( 755.1 GiB)     960P = 3015.0 GB (2807.9 GiB)
+
+⚠️ 两套数据的文件名完全相同（场景 hash，如 1K/001dccbc….zip），只是内容不同
+   （同一场景 56.5 MB vs 210.5 MB）。指向同一目录会静默覆盖对方，因此：
+     1) 输出目录按 repo 名自动推导，不让人手写错
+     2) 目标目录 _manifest.json 记录的 repo 不一致时直接拒跑（见 check_out_repo）
 
 为什么放 canada_h100/ 而不是算法目录：实测只有蓝区 H100 下得动。
     2026-11-30 同一 HF 文件实测：H100 单流 29.9 MB/s、4 并发 ~120 MB/s；
@@ -12,19 +19,23 @@
 
 用法（服务器上）:
   export HF_TOKEN=hf_xxxxxx
-  ./14_download_dl3dv.py --list                       # 先看分卷
+  ./14_download_dl3dv.py --list                       # 看 480P 分卷（默认）
+  ./14_download_dl3dv.py --repo 960P --list           # 看 960P 分卷
   ./14_download_dl3dv.py --limit 3                    # 冒烟 3 个文件
-  ./14_download_dl3dv.py --jobs 8                     # 全量（默认落 /data/sata）
-  ./14_download_dl3dv.py --volumes 1K 2K              # 只下两个分卷
+  ./14_download_dl3dv.py --repo 960P --jobs 8         # 全量 960P（默认落 /data/sata）
+  ./14_download_dl3dv.py --repo 960P --volumes 1K 2K  # 只下两个分卷
   ./14_download_dl3dv.py --endpoint https://hf-mirror.com
   ./14_download_dl3dv.py --dry-run                    # 只统计不下
+
+  --repo 接受分辨率短名（480P / 960P）或完整 repo id（DL3DV/DL3DV-ALL-960P）。
 
 设计要点:
   - 每个文件先写 <name>.part，中断后按 HTTP Range 续传；下完 atomically rename 成正式名
   - 服务端若返回 200（不支持 Range）则自动回退整文件重下，保证正确性优先
   - 401/403 立即整体中止并给出「同意协议 / 配 token」的指引，不做无谓重试
   - 断点信息全在磁盘（.part + _manifest.json），换进程、断电、关机都能续
-  - 校验默认只比 size（811GB 全量 sha256 太慢），--verify 才逐文件算 sha256
+  - 校验默认只比 size（全量 sha256 太慢），--verify 才逐文件算 sha256
+  - 清单缓存按 repo 隔离：_manifest.json 记 repo 字段，不匹配即属于另一分辨率
 """
 import argparse
 import ctypes
@@ -46,17 +57,69 @@ from urllib.request import (
     build_opener,
 )
 
-REPO = "DL3DV/DL3DV-ALL-480P"
-# 服务器默认落 SATA：/data 只剩 733 GiB，装不下 755.1 GiB（差 22 GiB）。
-# 这块盘是 HDD（179 MB/s 写），811 GB 全量写盘不是瓶颈——下载才 30～120 MB/s。
-DEFAULT_OUT = (
-    "D:\\dataset\\训练数据\\DL3DV-ALL-480P"
-    if os.name == "nt"
-    else "/data/sata/00950754/dl3dv/DL3DV-ALL-480P"
-)
+DEFAULT_REPO = "DL3DV/DL3DV-ALL-480P"
+# 已核实存在的两套分辨率。--repo 也可直接给完整 repo id，走任何 DL3DV-ALL-* 变体。
+KNOWN_RES = {
+    "480p": "DL3DV/DL3DV-ALL-480P",
+    "960p": "DL3DV/DL3DV-ALL-960P",
+}
+REPO = DEFAULT_REPO  # 运行时由 --repo 覆盖（单进程 CLI，下载前设定，无需线程同步）
 MANIFEST = "_manifest.json"
 CHUNK = 1 << 20  # 1 MiB
 REDIRECT_CODES = (301, 302, 303, 307, 308)
+
+
+def resolve_repo(s):
+    """把 '960P' / 'dl3dv/deliver-960p' 之类的写法归一到完整 repo id。"""
+    if not s:
+        return DEFAULT_REPO
+    t = s.strip().strip("/")
+    if "/" in t:
+        return t
+    return KNOWN_RES.get(t.lower(), f"DL3DV/DL3DV-ALL-{t.upper()}")
+
+
+def default_out_for(repo):
+    """输出目录从 repo 名推导，绝不与另一分辨率共用。
+
+    两套 zip 文件名完全相同（场景 hash），共用目录会互相覆盖，所以这里不接受手写。
+    服务器落 SATA：/data 只剩 733 GiB，连 480P 的 755 GiB 都装不下，更别说 960P 的 2.7 TiB。
+    这块盘是 HDD（~179 MB/s 写），全量写盘不是瓶颈——下载才 30～120 MB/s。
+    """
+    name = repo.rsplit("/", 1)[-1]
+    return f"D:\\dataset\\训练数据\\{name}" if os.name == "nt" else f"/data/sata/00950754/dl3dv/{name}"
+
+
+def check_out_repo(out, repo):
+    """目标目录若已属于另一数据集，立刻停手。
+
+    文件名在 480P/960P 之间完全撞车，混放 = 静默覆盖已下好的数据，且事后无法分辨。
+    _manifest.json 是唯一可靠的归属凭据，所以它不一致就直接拒跑，不做"自动迁移"。
+    """
+    path = os.path.join(out, MANIFEST)
+    if not os.path.isfile(path):
+        # 没有清单却有 zip：可能是别的工具/旧副本，提醒但不拦（正常流程一定会写清单）
+        try:
+            n = sum(1 for _ in os.scandir(out)) if os.path.isdir(out) else 0
+        except OSError:
+            n = 0
+        if n:
+            print(f"⚠️ 目录非空（{n} 项）但没有 {MANIFEST}，无法确认属于哪个分辨率；按 size 逐文件核对，不匹配的会重下。")
+        return
+    try:
+        with open(path, encoding="utf-8") as f:
+            have = json.load(f).get("repo")
+    except (OSError, ValueError):
+        print(f"⚠️ {path} 读不出来，当作无清单处理（会重新拉取并覆盖它）。")
+        return
+    if have and have != repo:
+        sys.exit(
+            f"❌ 目录归属冲突：{out}\n"
+            f"   该目录的清单记录 repo = {have}\n"
+            f"   本次要下     repo = {repo}\n"
+            f"   两套数据文件名完全相同，混放会覆盖已下好的文件。\n"
+            f"   请换 --out，或先备份并删掉该目录。"
+        )
 
 
 # ---------------------------------------------------------------- 终端 / 格式化
@@ -605,9 +668,18 @@ def print_volumes(files):
 
 
 def main():
+    global REPO  # --repo 解析后覆盖，供 HF/清单/下载全链路使用
     setup_stdout()
-    p = argparse.ArgumentParser(description="DL3DV-ALL-480P 断点续传下载器", formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--out", default=DEFAULT_OUT, help=f"输出目录（默认 {DEFAULT_OUT}）")
+    p = argparse.ArgumentParser(
+        description="DL3DV-ALL 断点续传下载器（480P / 960P）",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument(
+        "--repo",
+        default=DEFAULT_REPO,
+        help=f"数据集：分辨率短名（480P/960P）或完整 repo id（默认 {DEFAULT_REPO}）",
+    )
+    p.add_argument("--out", help="输出目录（默认按 repo 名推导，两套分辨率必须分开）")
     p.add_argument("--volumes", nargs="*", help="只下这些分卷，如: 1K 2K 3K")
     p.add_argument("--limit", type=int, help="最多下这么多文件（冒烟用）")
     p.add_argument("--jobs", type=int, default=4, help="并发文件数（默认 4）")
@@ -624,7 +696,10 @@ def main():
     p.add_argument("--plain", action="store_true", help="关闭 ANSI 多行刷新（老终端）")
     args = p.parse_args()
 
-    out = os.path.abspath(args.out)
+    REPO = resolve_repo(args.repo)
+    out = os.path.abspath(args.out or default_out_for(REPO))
+    check_out_repo(out, REPO)
+
     token = find_token(args.token)
     client = HF(args.endpoint, token, args.proxy, args.timeout, args.insecure)
 
@@ -706,7 +781,7 @@ def main():
         except AuthError as e:
             sys.exit(
                 f"❌ 无权下载（{e}）\n"
-                "   1) 打开 https://huggingface.co/datasets/DL3DV/DL3DV-ALL-480P 点 Agree and access repository\n"
+                f"   1) 打开 https://huggingface.co/datasets/{REPO} 点 Agree and access repository\n"
                 "   2) 确认 HF_TOKEN 是该账号的 read token（https://huggingface.co/settings/tokens）"
             )
         except HTTPError as e:
