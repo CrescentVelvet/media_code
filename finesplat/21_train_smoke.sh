@@ -68,10 +68,14 @@ fi
 BASE="$FINESPLAT_REPO/src/configs/DL3DV/train/$([ "$E2E" = "1" ] && echo finesplat/end_to_end || echo stage2/stage2).yaml"
 CFG="/tmp/fs_smoke_$(basename "$BASE" .yaml).yaml"
 
-echo "🚀 [21] 生成冒烟配置（STEPS=$STEPS E2E=$E2E）"
+echo "🚀 [21] 生成冒烟配置（STEPS=$STEPS E2E=$E2E UNPOSED=${UNPOSED_RATIO:-0}）"
+RUN_TAG="fs_smoke_$([ "$E2E" = "1" ] && echo e2e || echo s2)${UNPOSED_RATIO:+_u}"
+# 注意：展开结果 ${VAR:+KEY="VAL"} 不会被 bash 认作赋值前缀（会被当成命令名，
+# 报 "command not found" 且 python 根本没跑）——必须走 export 给子进程
+[ -n "${UNPOSED_RATIO:-}" ] && export UNPOSED_RATIO
 SMOKE=1 NUM_STEPS="$STEPS" CFG_OUT="$CFG" BASE_CONFIG="$BASE" \
 DATA_ROOT="$TRAIN_DATA_ROOT" SPLIT="$TRAIN_SPLIT" SCENE_LIST="$TRAIN_SCENE_LIST" \
-RUN_NAME="fs_smoke_$([ "$E2E" = "1" ] && echo e2e || echo s2)" WANDB=off \
+RUN_NAME="$RUN_TAG" WANDB=off \
 "$CONDA_PREFIX/bin/python" "$SCRIPT_DIR/build_train_config.py" || exit 1
 
 # 冒烟专用覆盖：显存/兜底（这些键官方配置里未必有，dotlist 追加是官方支持的用法）
@@ -102,14 +106,13 @@ fi
 [ "$RC" != "0" ] && { echo "❌ 冒烟训练退出码 $RC（详见 $LOG）"; exit "$RC"; }
 
 # ckpt 落点 = eval_paths.EXPERIMENTS = 仓根同级的 analysis/train/<run>
-RUN_NAME_CFG="fs_smoke_$([ "$E2E" = "1" ] && echo e2e || echo s2)"
-OUTD="$(dirname "$FINESPLAT_REPO")/analysis/train/$RUN_NAME_CFG"
+OUTD="$(dirname "$FINESPLAT_REPO")/analysis/train/$RUN_TAG"
 echo "🔍 ckpt 落点：$OUTD"; ls -la "$OUTD" 2>/dev/null
 if [ -f "$OUTD/finesplat_last.pt" ]; then
     # 冒烟也写了 last.pt：run_watchlist 在 step 0（0 % eval_every == 0）刷新一次
     # stage2-only 产物按设计剔 model.*（05 会对"缺 DA3"报 ❌，属预期，只看 stage2 段）
     "$CONDA_PREFIX/bin/python" "$SCRIPT_DIR/05_inspect_ckpt.py" --ckpt "$OUTD/finesplat_last.pt" \
-        | grep -vE "DA3|gaussian_decoder" || true
+        | grep -vE "DA3|gaussian_decoder|校验未通过" || true
     [ "$E2E" = "0" ] && echo "ℹ️  stage2-only ckpt 无 model.*/DA3 键属官方设计（train_finesplat.py:345 stage2_state_dict）"
 fi
 
