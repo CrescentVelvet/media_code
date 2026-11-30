@@ -37,7 +37,7 @@ context images V×3×224×224
 | `src/utils/dataset_utils.py` | 读图/内参缩放/位姿归一化 | `_normalize_poses_to_input_frame` L163-192 |
 | `src/utils/eval_paths.py` | 输出目录规则 | `resolve_out_dir` L93 |
 
-## 3. 六个坑（每个都能白跑半天）
+## 3. 七个坑（每个都能白跑半天）
 
 1. **`stage2.py` 默认窗口是 1024，不是 8。** `default_conf` 里 `"patch_size": 1024`（L33，
    注释 `window = min(points per scene, patch_size)`），所有 yaml 覆盖成 8。只读源码会得出
@@ -54,6 +54,11 @@ context images V×3×224×224
    否则 `stage1.py` 的两条 assert 直接崩（论文没提）。
 6. **剪枝是评测时后处理。** 只跑 `inference_finesplat` 拿到 12,544/视角；要对齐论文表 1 的
    `Ours_prune` 行必须再跑 `eval_prune`（10,368/视角）。顺序也有讲究：先剪枝、再 EPA。
+7. **PLY 与 cameras.json 同一坐标系，可以直接重渲。** `src/utils/ply_io.py` 头注释写明两者都在
+   归一化场景帧里，所以 `gaussians_from_ply` 读回的场 + `cameras.json` 的 c2w 不需要任何 Sim(3)
+   换算（`07_render_path.py` 就是靠这点只做插值、不做配准）。但两处细节必须照官方写法：
+   opacity 要 `(N, D, 1)` 且先过 `_spherical_harmonics(0, ...)` 再进 `render`；内参别用 numpy 标量
+   直接 `torch.tensor`（会变 float64，gsplat 只收 float32）。
 
 ## 4. 与调研笔记的关系
 

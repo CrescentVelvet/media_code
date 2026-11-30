@@ -133,6 +133,29 @@ B 的 8 个 target。列标题是 `metrics.json` 里的 `view` 序号，括号�
   不是模型容量问题。**没有 GT 位姿，此处不定论**，要判必须换 GT 位姿数据重跑。
 - 耗时近似随视角线性（19.5 / 20.9 / 24.6 s），峰值 RSS 不变（6.24 GiB，权重主导）。
 
+#### 相机轨迹内插重渲（`07_render_path.py`）
+
+把 6 个 context 相机串成闭环（位置 Catmull-Rom + 朝向逐段 SLERP + smoothstep 缓动），
+在段间插出 144 帧、按 448² 重渲，得到一段 6 秒环视视频。
+
+| 项 | 值 |
+|---|---|
+| 输出 | `~/output/finesplat_results/portrait6v/orbit/orbit.mp4`（144 帧 / 24 fps / 448² / 6.0 MB）+ `frames/*.png` |
+| 每段帧数 | 24（`--frames-per-seg`），段内第 0 帧正好落在 context 机位上 |
+| 耗时 | 渲染 144 帧 + 编码，单卡 3090 约 1 分钟量级 |
+| 复用 | 官方 `ply_io.gaussians_from_ply` + `GaussianRenderer.render`，**没有第二套光栅化** |
+
+- 之所以不需要任何 Sim(3) 换算：`src/utils/ply_io.py` 头注释写明 PLY 与 `cameras.json`
+  **同处归一化场景坐标系**，读回的 GaussianField 与 c2w 天然同帧。
+- 踩到两处必须按官方写法走的地方（都写在脚本注释里）：
+  1. `GaussianRenderer.render` 的 opacity 要 `(N, D, 1)`，且官方**先过一次 SH 求值**
+     （`_spherical_harmonics(0, dir, opacity)`，把 PLY 里 `C0·coeff` 还原成 `C0·coeff` 再 sigmoid）
+     才会 `squeeze(-1)` 成 `(N,)`；直接传 `(N,1,1)` 会撞 gsplat 的 `opacities.shape` 断言。
+  2. `torch.tensor([np.float64, ...])` 会得到 **float64** 张量 → gsplat 报
+     `expected scalar type Float but found Double`；内参必须先 `float()`。
+- 口径：这是**已有高斯换机位重渲**，不是新视角生成；448² 只是更高采样（模型拟合在 224²），
+  帧数多不代表信息多。抽查各段中点无破洞，侧后视角背景略有涂抹（与 224² 评测量级一致）。
+
 #### 目检（224²）
 
 - 近 context 的视角（如 view 6）：人体轮廓、衣物褶皱、书架/灯/地上线缆都重建出来了，
@@ -142,9 +165,7 @@ B 的 8 个 target。列标题是 `metrics.json` 里的 `view` 序号，括号�
   再叠加 SH degree 1 与「无逐场景优化」，本来就没有高频。**不作为复现失败的证据**；
   要评人脸得换分辨率或接后处理，那是另一条线。
 
-#### 本组实验的边界
-
-- 单场景、单次采集、单卡 3090；未改 252²、未与论文表 1 对表
+#### 本组实验的边界- 单场景、单次采集、单卡 3090；未改 252²、未与论文表 1 对表
   （版本、数据、分辨率都不同，对表没有意义）。
 - 12/24 视角只跑了**自一致**，没重切留出集；留出视角只有 6v→8v 一组。
 - 没有 GT 位姿/GT 点云：位姿误差只能用 EPA 的增益**间接**推断，给不出绝对角误差或平移误差。

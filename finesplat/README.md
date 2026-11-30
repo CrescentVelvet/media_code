@@ -33,6 +33,12 @@ IMAGES_DIR=.../ctx  TARGET_DIR=.../holdout  NUM_VIEWS=6 NUM_TARGET=8 \
 # 3) 贡献度剪枝重渲染（官方预算 10,368/视角）
 OUT_DIR=~/output/finesplat_results/portrait6v/unposed bash finesplat/03_eval_prune.sh
 
+# 3b) 沿输入相机轨迹内插重渲（PLY + cameras.json → 144 帧环视 mp4）
+python finesplat/07_render_path.py \
+  --ply   ~/output/finesplat_results/portrait6v/unposed/000001_portrait6v/point_cloud.ply \
+  --cameras ~/output/finesplat_results/portrait6v/unposed/000001_portrait6v/cameras.json \
+  --out   ~/output/finesplat_results/portrait6v/orbit --frames-per-seg 24 --size 448
+
 # 4) 静态审计：论文数字 ↔ 代码配置逐条对表（不占 GPU，不起模型）
 bash -c 'source finesplat/_env.sh && python finesplat/04_audit_repro.py'
 
