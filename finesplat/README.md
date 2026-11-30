@@ -51,11 +51,18 @@ python finesplat/11_convert_hisilicon_cameras.py \
   --images "<case>/images" \
   --out   ~/output/fs_case1/case1_cameras.json
 #     之后按 2c × 2d 组合即四模式：STAGE1_ONLY=1/0 × POSES_JSON=有/无
+#     ⚠️ 给定位姿的规范系由 PosedDataset 调用官方 _shared_scene_normalization 补齐
+#        （2026-11-30 修：之前漏掉这一步，给定位姿凭空低 4～6 dB，见 EXPERIMENTS.md）
 
 # 2g) 外部样例四模式一把跑完（转换 → s1/s2 × 有位姿/无位姿 → 汇总），产物落样例自己的目录
 CASE_DIR="<样例目录>" bash finesplat/13_case_quad.sh
 #     → <case>/finesplat/{s1_np,s2_np,s1_p,s2_p}/ + logs/ + quad_summary.{md,csv}
 #     已存在 metrics.json 的会跳过，FORCE=1 可重跑；OUT_ROOT 可改落点
+
+# 2h) 整集批量：逐例跑 2g，再把 4 份 PLY 定名导出 + 渲 4 段轨迹视频
+bash finesplat/16_batch_quad_cases.sh              # 全部 case*；ONLY=3,7 只跑指定编号
+#     → <case>/finesplat/ply/<case>_<mode>.ply、orbit_<mode>/orbit.mp4
+#     环境变量：RENDER_SIZE(352) BITRATE(2M) FPS(12) FRAMES_PER_SEG(8) FORCE
 
 # 3) 贡献度剪枝重渲染（官方预算 10,368/视角）
 OUT_DIR=~/output/finesplat_results/portrait6v/unposed bash finesplat/03_eval_prune.sh
