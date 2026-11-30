@@ -1,0 +1,92 @@
+# FineSplat — 4×4 细 patch + 双分组局部性的前馈 3DGS
+
+官方仓：<https://github.com/hyebinny/FineSplat>（MIT，commit `886513c`，2026-11-02）·
+论文：<https://arxiv.org/abs/2610.25011> · 权重：`hf.co/HyebinKim/FineSplat`。
+本目录只放编排、自有数据适配、静态审计与评测脚本，**不复制官方代码**；官方仓 clone 到
+sibling（服务器 `../FineSplat`，WSL `~/repos/FineSplat`）。
+
+一句话：把 patch 从 14×14 缩到 4×4、每 patch 出 4 个有界子像素高斯，再用「Stage 1 视角分组 +
+Stage 2 三维空间序列化分组」两级局部性把注意力成本压回来，并靠渲染误差图迭代 4 步。
+224² / 6 视角下每视角 12,544 个高斯（`56×56×4`），剪枝到 10,368/视角时与 ZipSplat 同预算（62K）。
+
+## 常用命令
+
+```bash
+# 0) 环境（WSL；服务器用 00_setup_env.sh）
+bash finesplat/00a_setup_env.sh
+
+# 1) 权重（只下 finesplat_224res.pt，里面已含 DA3 位姿分支；5.63 GB）
+HF_ENDPOINT=https://hf-mirror.com bash finesplat/01_download_models.sh
+#    直连/镜像太慢时改用分块并发（可断点续传）：
+#    python finesplat/01a_hf_chunk_download.py \
+#      https://hf-mirror.com/HyebinKim/FineSplat/resolve/main/finesplat_224res.pt \
+#      ~/model/finesplat/finesplat_224res.pt --workers 8
+
+# 2) 自有图片 → 高斯（位姿-free，target 缺省用 context 自身做自一致检查）
+IMAGES_DIR=~/output/da3_portrait_batch_v2/<scene>/images  NUM_VIEWS=6 \
+  SCENE_NAME=portrait6v  bash finesplat/02_run_inference.sh
+
+# 2b) 留出视角：另给 TARGET_DIR（DA3 会预测 target 位姿并按 Sim(3) 对齐到 context 基准）
+IMAGES_DIR=.../ctx  TARGET_DIR=.../holdout  NUM_VIEWS=6 NUM_TARGET=8 \
+  bash finesplat/02_run_inference.sh
+
+# 3) 贡献度剪枝重渲染（官方预算 10,368/视角）
+OUT_DIR=~/output/finesplat_results/portrait6v/unposed bash finesplat/03_eval_prune.sh
+
+# 4) 静态审计：论文数字 ↔ 代码配置逐条对表（不占 GPU，不起模型）
+bash -c 'source finesplat/_env.sh && python finesplat/04_audit_repro.py'
+
+# 5) checkpoint 结构自检（EMA/full_state、Stage-2 参数、高斯头维度）
+python finesplat/05_inspect_ckpt.py --ckpt "$WEIGHT_PATH"
+```
+
+官方数据集评测（DL3DV / RE10K / ScanNet++ / Mip-NeRF 360，需自备转换好的数据）直接走官方命令，
+本目录不重写：
+
+```bash
+cd ~/repos/FineSplat
+python -m src.commands.inference_finesplat --config src/configs/DL3DV/eval/6v/posed.yaml
+python -m src.commands.eval_prune src/configs/DL3DV/eval/6v/posed.yaml
+```
+
+## 配置
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `CONDA_ENV` | `finesplat` | 独立 env；WSL 从 `BASE_ENV=zipsplat` clone |
+| `FINESPLAT_REPO` | `~/repos/FineSplat` | 官方代码（`00_setup_env.sh` 用 sibling `../FineSplat`） |
+| `WEIGHT_PATH` | `~/model/finesplat/finesplat_224res.pt` | 官方端到端权重，软链到 `pretrained_weights/` |
+| `RESULTS_DIR` | `~/output/finesplat_results` | Linux fs 输出 |
+| `NUM_VIEWS` | `6` | context 视角数；图更多时按等间隔取 |
+| `NUM_TARGET` | `0` | 留出视角数，0 = 全取 |
+| `TARGET_DIR` | 空 | 空 = 用 context 图自身（自一致，不是 NVS） |
+| `POSE_OPT` | `0` | 1 = 评测时 EPA（200 步 Adam 只优化 target 位姿） |
+| `RESIZE` | `224` | 官方评测分辨率；改成 252 需与论文表 5 口径对齐 |
+| `KEEP_PER_VIEW` | `10368` | 剪枝预算；官方值对齐 ZipSplat 62K@6v |
+
+## 输出（`02` 之后）
+
+```
+$OUT_DIR/run_config.yaml                 本次实际配置（含权重路径、视角数、EPA 开关）
+$OUT_DIR/000001_<scene>/point_cloud.ply  高斯（参考布局，可直接进 3DGS 查看器）
+$OUT_DIR/000001_<scene>/cameras.json     归一化坐标下的 context/target 相机
+$OUT_DIR/000001_<scene>/{target,rendering}/*.png   真值 vs 渲染
+$OUT_DIR/000001_<scene>/metrics.json     PSNR / SSIM / LPIPS
+$OUT_DIR/prune/step4_prune/...           03 的剪枝结果与 gs_count.json
+```
+
+## 复现边界（先说清，避免过度解读）
+
+- 本目录验证的是**官方发布权重在本机数据上的推理链路**，不是从随机初始化重训论文模型。
+  训练要跨三个仓库（MVP 仓 → 2Xplat 仓 → 本仓），本目录不提供训练编排。
+- `TARGET_DIR` 缺省时得到的是**重渲染自一致**指标（同一批图既是 context 又是 target，
+  位姿由 DA3 预测），不能当新视角泛化数字用。
+- 位姿-free 的数值依赖 DA3 预测质量；论文 `posed` 与 `unposed` 两栏不可混报。
+- 许可：官方仓 MIT；HuggingFace 模型卡 `cardData.license` 同为 **mit**。单个 ckpt
+  `finesplat_224res.pt` 为 5.63 GB（`full_state`，含 DA3-Giant 位姿分支 + Stage 1 + Stage 2）。
+
+## 实验记录
+
+- [`EXPERIMENTS.md`](EXPERIMENTS.md) — 本机实测（环境版本差、单场景数字、耗时）
+- [`NOTES.md`](NOTES.md) — 数据流、关键 `file:line`、排错手册
+- [`README_wsl.md`](README_wsl.md) — WSL / 3090 落地细节

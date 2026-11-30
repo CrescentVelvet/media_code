@@ -1,0 +1,77 @@
+# FineSplat 原理与排错
+
+调研笔记在 `media_paper/3D-20261018-FineSplat.html`（18 节）。这里只留「复现时手要碰到的部分」：
+数据流、代码落点、会让人白跑几小时的坑。行号对应官方仓 commit `886513c`。
+
+## 1. 数据流（一次前向）
+
+```
+context images V×3×224×224
+   ├─ DA3-Giant（predict 位姿/内参）→ c_n, R_n, f_n  ──┐
+   └─ Plücker raymap: [ray_o, ray_d, o×d, rgb] = 12ch ─┤
+                                                       ▼
+        Stage 1（MVP 骨架，patch 4 / stride 4）
+          L1: 2×(frame-wise attn, dim256, head64)
+          L2: 2×(frame-wise + view-group[G=2], dim512)
+          L3: 4×(frame-wise + global, dim1024)
+          DPT head 融合三层 → 56×56×1024
+          gaussian_decoder: LayerNorm(1024) → Linear(1024 → 4×23)
+        → K = V·56·56·4 = 12,544/视角
+                                                       ▼
+        误差反馈（每个 step 都做，共 4 步）
+          无梯度渲染 RGB+ED → E=Î−I；ResNet-18(conv1/l1/l2) 特征差 256ch
+          + Stage 1 最细特征 F¹ → 误差图 V×3136×256
+          token→点云（voxel 384³，4 条空间填充曲线）→ 4×序列化注意力（窗口 8, 16 heads）
+          → 残差加回 token → 重新解码高斯（数量不变）→ 可微渲染 → RGB 监督
+```
+
+## 2. 代码地图
+
+| 文件 | 作用 | 关键位置 |
+|---|---|---|
+| `src/model/stage1.py` | DA3 位姿 + MVP 外观骨干 + 高斯解码 + EPA | `GeometryBackbone.predict_cameras` L120；`_select_cameras` L297；`Stage1Model.__init__` L691；高斯头 L806-813；`_expand_gaussian_head` L1094；`pose_optimization` L1040 |
+| `src/model/stage2.py` | 误差图 + 点云序列化注意力 + 4 步迭代 | `default_conf` L28-55；双渲染 `_render_views(..., with_grad=False, render_mode="RGB+ED")` 与 "separate differentiable render" L753-766 |
+| `src/model/ptv3/` | Point Transformer V3 的序列化实现 | `serialization/{z_order,hilbert}.py` |
+| `src/commands/inference_finesplat.py` | 评测主入口；`inference.save_gaussians` 导出 PLY + cameras | `save_gaussians` 分支 L145-152 |
+| `src/commands/eval_prune.py` | 贡献度剪枝（一次 backward） | `contribution_scores` L43-62；预算 tag L88 |
+| `src/utils/dataset_utils.py` | 读图/内参缩放/位姿归一化 | `_normalize_poses_to_input_frame` L163-192 |
+| `src/utils/eval_paths.py` | 输出目录规则 | `resolve_out_dir` L93 |
+
+## 3. 六个坑（每个都能白跑半天）
+
+1. **`stage2.py` 默认窗口是 1024，不是 8。** `default_conf` 里 `"patch_size": 1024`（L33，
+   注释 `window = min(points per scene, patch_size)`），所有 yaml 覆盖成 8。只读源码会得出
+   「本文用全局注意力」的错误结论。
+2. **位姿归一化会除零。** 官方数据集用 `1/(max|t|)` 归一化（`dataset_utils.py:188`）。位姿-free
+   自有数据只能给占位单位矩阵，`max|t|=0` → `inf` → 载入即 `ValueError: NaN or Inf in poses`。
+   本仓的 `ext_dataset.py` 正是为了绕过这一步（`camera_mode=pred_pose_pred_intr` 下占位值不被使用，
+   `stage1.py:313`）。
+3. **误差图渲染必须 `with_grad=False`。** 若让它带梯度，网络会去优化误差图本身：loss 掉得很漂亮，
+   图像不变好（`stage2.py:753-766` 注释明写 "the error-map render above must stay detached"）。
+4. **`scale_bias` 训练/推理必须一致。** `-5.5137 = -6.9 + ln 4`（每 token 4 个高斯，面积 1/4，
+   log 尺度补 `ln4`）。改一个数，高斯整体大/小 2 倍，画面直接糊。
+5. **每 patch 高斯数必须是完全平方且能整除 patch。** `gaussians_per_patch ∈ {1,4,9,16}`，
+   否则 `stage1.py` 的两条 assert 直接崩（论文没提）。
+6. **剪枝是评测时后处理。** 只跑 `inference_finesplat` 拿到 12,544/视角；要对齐论文表 1 的
+   `Ours_prune` 行必须再跑 `eval_prune`（10,368/视角）。顺序也有讲究：先剪枝、再 EPA。
+
+## 4. 与调研笔记的关系
+
+- 本目录的架构参数（patch 4 / 4 高斯 / dims / head 64 / nlayer 2-4-8 / G=2 / SH1 / opacity0 /
+  scale_bias / 窗口 8 / ε=0.15 / 10368）全部由 `04_audit_repro.py` **从官方 yaml 与源码里读出来再断言**，
+  不靠笔记转述。
+- 笔记里「Stage 2 head dim 是 16 不是 64」「双渲染」「`_image_offset_version` 让 MVP 权重可复用」
+  这几条，本仓在审计脚本里只固化了前两条（可从 yaml/源码字符串判定），第三条是加载时的行为，
+  靠 `05_inspect_ckpt.py` 打印 `_image_offset_version` 观察。
+- 笔记给的训练三/四阶段（MVP 仓 → 2Xplat 仓 → 本仓 stage2 → end_to_end）本目录**未编排**：
+  跨仓训练不在本次范围，且需要 4~8 卡。
+
+## 5. 排错顺序
+
+1. `04_audit_repro.py` 先跑一遍 —— 配置/源码漂移会在这里暴露，而不是在 GPU 上跑 10 分钟后。
+2. `05_inspect_ckpt.py` 看三类键是否齐：`model.pose_regressor.*`（DA3）、`stage1*`、`stage2*`。
+   缺 DA3 就只能在 `gt_pose_gt_intr` 下跑，位姿-free 会静默用随机初始化的位姿分支。
+3. 显存：224²/6v 未剪枝 75K 高斯 + 4 步双渲染，24 GB 够用；视角数上到 24 时先把
+   `NUM_VIEWS` 降回来定位是不是 OOM。
+4. 图像质量差时先看 `rendering/` 与 `target/` 是否错位：错位 = 位姿问题（DA3 或归一化），
+   糊但不偏 = 高斯尺度/数量问题（`scale_bias`、剪枝预算）。
