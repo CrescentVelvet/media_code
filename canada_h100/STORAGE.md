@@ -17,6 +17,14 @@
 - **正在训的数据集 → 必须放 `/data`（SSD）**
 - **训练完就搬走 → `/data/sata`**
 
+**已定案的大件落点**（2026-11-30 实测）：
+
+| 数据集 | 大小 | 落点 | 说明 |
+|---|---|---|---|
+| DL3DV-ALL-480P | 755.1 GiB / 10581 个 zip | `/data/sata/00950754/dl3dv/` | `/data` 只剩 **733 GiB**，**装不下**（差 22 GiB）。下载 30–120 MB/s，HDD 写 179 MB/s 不拖后腿 |
+
+DL3DV 现在是原始 zip（一个 zip 一个场景），**真要训的时候再解压单个场景到 SSD**，别整包搬 `/data`。
+
 ## 二、为什么不能用 `/data` 顶层或共享目录
 
 | 目录 | 状态 | 说明 |
@@ -30,7 +38,7 @@
 | `/data/sata/team-shared/` | ❌ 无权限 | `drwx--x--x root root` |
 | `~`（家目录） | ⚠️ 只有 51 G | 和系统盘一体，**千万别放数据**，塞满会连 ssh 都登不上 |
 
-**没有配额系统**（`mount` 显示 `noquota`），但 `/data` 已经 75% 满（2.7T/3.5T），所以：
+**没有配额系统**（`mount` 显示 `noquota`），但 `/data` 已经 80% 满（2.8T/3.5T，**只剩 733 GiB**，2026-11-30 实查），所以：
 - 在 `/data` 上要自觉，别囤不用的 checkpoint
 - `/data/sata` 有 107 T，可以放心用
 
@@ -101,6 +109,11 @@ rm -rf /data/00950754/datasets/<id>       # ⚠️ 确认 SATA 上有副本再�
 - **不要**抄 `splatanything/_env.sh` 里那套代理 + `aifasthub` 镜像配置，那是给国内 WSL 用的
 - HF 直连就够快，下权重直接用 `huggingface-cli download`
 - 装包一律 `-i https://pypi.org/simple`，torch 用 `--index-url https://download.pytorch.org/whl/cu126`
+
+**HF 大文件下载实测**（2026-11-30，`clip-vit-large` 1.7 GB）：单流 **29.9 MB/s**、4 并发合计 **~120 MB/s**；
+`hf-mirror.com` 26.6 MB/s 单流，跟直连同水平、没有优势 → **下数据集也走官方源**。
+对照：同一时刻本机（深圳）经代理只有 0.49 MB/s，本机→H100 上行 1 MB/s，所以大件永远在服务器上下
+（见 README 6.6 与 `14_download_dl3dv.py`）。
 
 ## 六、磁盘写满的后果（务必避免）
 

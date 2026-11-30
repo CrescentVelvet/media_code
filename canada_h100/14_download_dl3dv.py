@@ -3,19 +3,21 @@
 
 数据集: https://huggingface.co/datasets/DL3DV/DL3DV-ALL-480P
         gated(auto) —— 必须先在网页点 "Agree and access repository"，再带 HF token 下。
-        全量 10,594 个 zip / 11 个分卷目录 / 约 811 GB。
+        全量 10,581 个 zip / 11 个分卷目录 / 810.8 GB (= 755.1 GiB)。
 
-用法:
-  set HF_TOKEN=hf_xxxxxx            # Windows CMD
-  $env:HF_TOKEN="hf_xxxxxx"         # PowerShell
-  export HF_TOKEN=hf_xxxxxx         # bash / WSL
+为什么放 canada_h100/ 而不是算法目录：实测只有蓝区 H100 下得动。
+    2026-11-30 同一 HF 文件实测：H100 单流 29.9 MB/s、4 并发 ~120 MB/s；
+    本机经 10808 只有 0.49 MB/s、直连不通，且本机→H100 上行仅 1 MB/s
+    （811 GB 要传 9.4 天），所以"本机下完再传"这条路不成立。
 
-  python 01_download_dataset.py                                  # 全量 -> D:\\dataset\\训练数据\\DL3DV-ALL-480P
-  python 01_download_dataset.py --list                           # 只看分卷统计
-  python 01_download_dataset.py --volumes 1K 2K                  # 只下两个分卷
-  python 01_download_dataset.py --limit 3 --dry-run              # 冒烟：不多下
-  python 01_download_dataset.py --endpoint https://hf-mirror.com # 走镜像
-  python 01_download_dataset.py --proxy http://127.0.0.1:10808   # 显式走本地代理
+用法（服务器上）:
+  export HF_TOKEN=hf_xxxxxx
+  ./14_download_dl3dv.py --list                       # 先看分卷
+  ./14_download_dl3dv.py --limit 3                    # 冒烟 3 个文件
+  ./14_download_dl3dv.py --jobs 8                     # 全量（默认落 /data/sata）
+  ./14_download_dl3dv.py --volumes 1K 2K              # 只下两个分卷
+  ./14_download_dl3dv.py --endpoint https://hf-mirror.com
+  ./14_download_dl3dv.py --dry-run                    # 只统计不下
 
 设计要点:
   - 每个文件先写 <name>.part，中断后按 HTTP Range 续传；下完 atomically rename 成正式名
@@ -45,7 +47,13 @@ from urllib.request import (
 )
 
 REPO = "DL3DV/DL3DV-ALL-480P"
-DEFAULT_OUT = "D:\\dataset\\训练数据\\DL3DV-ALL-480P"
+# 服务器默认落 SATA：/data 只剩 733 GiB，装不下 755.1 GiB（差 22 GiB）。
+# 这块盘是 HDD（179 MB/s 写），811 GB 全量写盘不是瓶颈——下载才 30～120 MB/s。
+DEFAULT_OUT = (
+    "D:\\dataset\\训练数据\\DL3DV-ALL-480P"
+    if os.name == "nt"
+    else "/data/sata/00950754/dl3dv/DL3DV-ALL-480P"
+)
 MANIFEST = "_manifest.json"
 CHUNK = 1 << 20  # 1 MiB
 REDIRECT_CODES = (301, 302, 303, 307, 308)
