@@ -198,3 +198,66 @@ context images V×3×224×224
   相机到场景中心距离 `|C|` 若波动数倍、相邻帧朝向差又很大，就该怀疑 DA3 的基线/尺度，
   而不是继续调渲染参数。
 
+## 7. 训练链路审计（2026-12-01，file:line 级；编排 = 18/19/20/21/22 + build_train_config.py）
+
+> 前提事实：本地 WSL 官方仓 `~/repos/FineSplat` 与 GitHub `886513c` tarball 逐文件 md5
+> 一致（100 个 src 文件零差异），以下行号对该 commit 有效。
+
+1. **两套归一化实现是同一件事，已数值钉死。** 训练数据集走
+   `dataset_utils.py:163 _normalize_poses_to_input_frame`（平移到均值相机系 → 转平均朝向 →
+   除 max|t|，只缩放平移列）；推理 PosedDataset/Stage1 走 `stage1.py:227
+   _shared_scene_normalization`。`06b_audit_train_norm.py` 200 组随机相机对拍最大逐元素差
+   = **0.000e+00**。这正是上次 `gt_pose_*` 掉 4～6 dB 教训的反向保险：给定位姿补的那步
+   == 训练时数据集做的那步。
+2. **训练配置必须带 `inference:` 段**（train/stage2.yaml、end_to_end.yaml 都有）。
+   `stage1.py:728-731`：`inference_mode = hasattr(config,"inference")` 为真 `camera_mode` 才生效；
+   同时 `inference.ckpt_path` 是 `load_model`（inference_finesplat.py:58-61）加载冻结
+   Stage-1 底座的唯一入口，且 `load_ckpt` 只读 checkpoint 的 **`"ema"` 键**（stage1.py:1182）。
+   我们的 `09_make_stage1_ckpt.py` 产物正是 `{"ema": ...}`，可直接兜底冒烟。
+3. **stage2 训练吃数据集位姿、DA3 全程不跑**：`camera_mode=gt_pose_gt_intr` 在
+   `stage1.py:131` 早退。e2e 训练（`pred_pose_pred_intr`）时 DA3 走**训练分支**——
+   input+target **单次联合 pass**（`_forward_and_normalize`），不是推理的 context-only +
+   Sim(3) 两次 pass。混用两者会得到不同尺度，评测复现不能用训练前向代替。
+4. **`LossComputer` 在训练链根本不构建**：`Stage1Model.__init__` 只在
+   `not inference_mode` 时建它。train_finesplat 的两份配置都带 `inference:` 段 →
+   训练 loss 全在 `train_finesplat.py:425-465` 主循环里手算（mse/l1 + PerceptualLoss +
+   可选 lpips），每步渲染都监督、按步数平均；`training.*_loss_weight`（2Xplat stage1.yaml
+   那套）与本仓训练无关。
+5. **`.mat` 权重是相对路径硬编码**：`loss.py:107 Path("pretrained_weights/imagenet-vgg-verydeep-19.mat")`
+   ——**以 cwd 为基准**，训练必须 `cd` 到仓根跑（22_train.sh 已保证）。VGG19 是 MatConvNet
+   版（max→avg pooling、缩放 2.6/4.8/3.7/5.6、/255），与 torchvision VGG 权重不通用。
+6. **视角桶有隐性帧数门槛**（`dynamic_dataset.py:24-40,105-112`）：
+   `_FRAME_DIST_BY_NUM_INPUTS = {2:(30,50),6:(30,50),12:(50,100),24:(100,150),32:(150,200)}`，
+   其它视角数直接 `NotImplementedError`；且 `min_dist=min(dist_lo, n_frames-1)` 必须
+   ≥ `nv+tv-1`（target_has_input=false）。**自有 DA3 场景 32 帧 → 32 桶不可用**（32+1-1=32>31），
+   只能用 [6,12,24]。`build_train_config.py` 按 scene_list 最短帧数自动裁桶，
+   `20_selftest_train.py` S3 全场景交叉复核。
+7. **训练数据契约 ≠ 推理数据契约**：训练 json 存 **w2c**（`_w2c_stack_to_c2w` 求逆）+
+   **磁盘原图分辨率**内参 + `file_path` 相对场景目录（`scene_lists.py` 拼
+   `<root>/<split>/<id>/<scene_file>`）；推理 `ext_dataset` 存 c2w + `image_size` 基准内参。
+   `19_convert_train_data.py` 按 08 号的取图口径（glob 三类整体 sorted + `view_indices`）
+   对齐相机↔图片，并把 504p 内参还原回原图（`scale_factor` 是世界尺度、与内参无关）。
+8. **`np.random` 没播种**：`train.seed` 只喂 `torch.manual_seed`（train_finesplat.py:223）。
+   帧窗口/`reverse_input_prob`/`shuffle` 全走 `np.random` → batch 组成**不可跨进程复现**。
+   这是官方行为，别"顺手修"——修了就和官方基线不同分布了。
+9. **EMA 只 rank0、只遍历 `named_parameters`**（train_finesplat.py:242-250、
+   training_utils.py:251-256）：buffer（BN running_mean 等）不更新。S6 已钉死该行为。
+   ckpt 里 `ema` 段与 `state` 并存；`checkpoint_state(use_ema=True)` 优先 ema，
+   legacy `refiner.*` 键自动映射 `stage2.*`（checkpoints.py）。
+10. **ckpt 落点 = 仓根同级的 `analysis/train/<train.run>/`**（eval_paths.py:
+    `EXPERIMENTS = REPO_ROOT.parent / "analysis"`），除非显式 `train.out_dir`。
+    stage2 训练只存 `stage2_state_dict`（剔 `model.*`）；e2e 存全量。续训靠
+    `train.resume=true` 拾 `finesplat_last.pt`（含 step/epoch/batch_in_epoch/optimizer）。
+11. **`error.stem/rest/layer2` 键名不得改**（stage2.py:105 注释明写"checkpoints store the
+    frozen backbone under error.stem/rest/layer2 - do not rename"）。
+12. **lr 细节**：`lr_at` 手工实现（train_finesplat.py:228-245），warmup<1 时按总步数比例；
+    wsd 平台段在 `total - 0.2*total` 前恒峰、之后 cosine 到 0；`stage2_lr` 会给非 `model.*`
+    参数单独分组（peak_lr 覆盖）。AdamW 的 wd 只上 2D+ 参数，1D/`_no_weight_decay` 零衰减
+    （training_utils.py:create_optimizer）。S5 全部对拍过。
+13. **requirements 缺 scipy**：`loss.py` 用 `scipy.io.loadmat` 读 .mat 但官方
+    requirements.txt 没列 scipy（本机 finesplat env 已装 1.16.3，新环境记得补）。
+14. **冒烟兜底链**：`21_train_smoke.sh` 缺 `train/stage1_224res.pt` 时用
+    `09_make_stage1_ckpt.py` 从 `finesplat_224res.pt` 剥离（语义等价：load_ckpt 只认
+    ema 键）；缺 .mat 时退化为纯 MSE。**正式训练必须用官方 train 权重 + .mat**
+    （22_train.sh 硬检查，不给兜底）。
+

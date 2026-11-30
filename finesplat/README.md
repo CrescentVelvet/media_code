@@ -93,6 +93,19 @@ python finesplat/15_probe_camera_scale.py \
 python finesplat/05_inspect_ckpt.py --ckpt "$WEIGHT_PATH"
 ```
 
+# 6) 训练（本仓 Stage-2 / 端到端两段；前置=18/19/20 全绿）
+bash finesplat/18_prepare_train_assets.sh          # train 权重 + VGG19 .mat
+python finesplat/19_convert_train_data.py --batch ~/output/da3_portrait_batch_v2 \
+  --out-root ~/datasets/finesplat_human_tr --split train \
+  --scene-list-out ~/datasets/finesplat_human_tr/train_scenes.txt
+#    （单场景用 --scene <dir>；官方 DL3DV 数据直接解包到 datasets/dl3dv_480 即可跳过本步）
+python finesplat/build_train_config.py             # env 见文件头；只裁桶不改架构
+FINESPLAT_REPO=~/repos/FineSplat python finesplat/20_selftest_train.py \
+  --config ~/repos/FineSplat/src/configs/DL3DV/train/stage2/stage2_human.yaml --require-assets
+bash finesplat/21_train_smoke.sh                   # 20 步真跑（Stage-2 链）；E2E=1 验端到端
+DRY=1 PHASE=stage2 bash finesplat/22_train.sh      # 正式训练（先 DRY 过一遍检查+自检）
+```
+
 官方数据集评测（DL3DV / RE10K / ScanNet++ / Mip-NeRF 360，需自备转换好的数据）直接走官方命令，
 本目录不重写：
 
@@ -153,8 +166,11 @@ $OUT_DIR/prune/step4_prune/...           03 的剪枝结果与 gs_count.json
 
 ## 复现边界（先说清，避免过度解读）
 
-- 本目录验证的是**官方发布权重在本机数据上的推理链路**，不是从随机初始化重训论文模型。
-  训练要跨三个仓库（MVP 仓 → 2Xplat 仓 → 本仓），本目录不提供训练编排。
+- 推理链已验证（官方发布权重 × 本机数据）；训练链的**代码编排与自检**由
+  `build_train_config.py` + `18/19/20/21/22` 提供——归一化口径经 `06b` 数值钉死、
+  数据契约经官方 `DynamicInputDataset` 实读验证、ckpt/loss/lr/EMA 语义经 `20` 对拍。
+  完整重训论文模型仍需 MVP 仓与 2Xplat 仓（前馈底座 Stage-1 的前两阶段），本目录
+  覆盖的是 FineSplat 仓内的 Stage-2 与 end_to_end 两段。
 - `TARGET_DIR` 缺省时得到的是**重渲染自一致**指标（同一批图既是 context 又是 target，
   位姿由 DA3 预测），不能当新视角泛化数字用。
 - 位姿-free 的数值依赖 DA3 预测质量；论文 `posed` 与 `unposed` 两栏不可混报。

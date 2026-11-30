@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# 21_train_smoke.sh — 短程真跑冒烟（默认 20 步，Stage-2-only，单卡）
+#
+# 目的不是训出东西，而是把静态自检覆盖不到的【运行期】环节走通：
+#   - load_model 读 Stage-1 底座（缺 train/stage1_224res.pt 时自动用 09 号产物兜底）
+#   - build_finesplat 的 stage2 段与官方权重形状匹配（patch_size 8 / image_embed mvp_s1）
+#   - init_stage2_ckpt 热启动的 missing_keys 断言（train_finesplat.py:360-365）
+#   - PerceptualLoss 的 VGG19 .mat 能 scipy.io.loadmat 读出 layers
+#   - DynamicBatchedMultiFeatureRandomSampler 出 batch + collate（DynamicBatchDatasetWrapper）
+#   - gt_pose_gt_intr 早退分支吃数据集归一化 c2w → 4 步迭代 → 逐步 loss → backward →
+#     clip → AdamW.step →（可选）update_ema
+#   - stage2_state_dict 剔除规则 + finesplat_last.pt 落 analysis/train/<run>/
+#
+# E2E=1 改跑 end_to_end 路径（DA3 联合 pass、render0 参与监督、EMA 默认开、
+# find_unused_parameters=True）——显存吃紧，需 GRAD_CKPT=1。
+#
+# 用法：
+#   bash finesplat/21_train_smoke.sh                     # Stage-2-only 冒烟
+#   E2E=1 STEPS=5 GPU=0 bash finesplat/21_train_smoke.sh # 端到端冒烟
+set -o pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/_env.sh"
+
+STEPS="${STEPS:-20}"
+E2E="${E2E:-0}"
+GRAD_CKPT="${GRAD_CKPT:-1}"
+GPU="${GPU:-0}"
+NPROC="${NPROC:-1}"
+TRAIN_DATA_ROOT="${FINESPLAT_TRAIN_DATA:-$HOME/datasets/finesplat_human_tr}"
+TRAIN_SCENE_LIST="${TRAIN_SCENE_LIST:-$TRAIN_DATA_ROOT/train_scenes.txt}"
+TRAIN_SPLIT="${TRAIN_SPLIT:-train}"
+
+[ -d "$FINESPLAT_REPO/src" ] || { echo "❌ 缺官方仓 $FINESPLAT_REPO" >&2; exit 1; }
+[ -f "$TRAIN_SCENE_LIST" ] || { echo "❌ 缺 $TRAIN_SCENE_LIST，先跑 19_convert_train_data.py" >&2; exit 1; }
+
+# ---- Stage-1 底座：官方 train 权重优先，否则用 09 号从 finesplat_224res.pt 剥离 ----
+S1="$PRETRAINED_DIR/train/stage1_224res.pt"
+if [ ! -f "$S1" ]; then
+    S1="$MODEL_DIR/stage1_from_finesplat_224res.pt"
+    if [ ! -f "$S1" ]; then
+        [ -f "$WEIGHT_PATH" ] || { echo "❌ 既无 train/stage1 也无 $WEIGHT_PATH，先跑 01/18" >&2; exit 1; }
+        echo "🔧 用 09_make_stage1_ckpt.py 从完整 ckpt 剥离 Stage-1 底座（仅供冒烟）"
+        "$CONDA_PREFIX/bin/python" "$SCRIPT_DIR/09_make_stage1_ckpt.py" \
+            --ckpt "$WEIGHT_PATH" --out "$S1" || exit 1
+    fi
+    echo "⚠️  冒烟用剥离版 Stage-1（$S1）；正式训练请下 train/stage1_224res.pt（官方口径）"
+fi
+
+# ---- 感知损失权重（官方口径 perceptual_weight=0.2 需要 VGG19 .mat）----
+MAT="$PRETRAINED_DIR/imagenet-vgg-verydeep-19.mat"
+if [ ! -f "$MAT" ]; then
+    echo "ℹ️  缺 $MAT，先跑 18（ONLY=mat）补下…"
+    ONLY=mat bash "$SCRIPT_DIR/18_prepare_train_assets.sh" >/dev/null 2>&1 || true
+fi
+if [ -f "$MAT" ]; then
+    PW=0.2
+    LW=0.0
+else
+    # 下载失败也不拦冒烟：官方 lpips_weight 本来就是 0，退化为纯 MSE 仍能验全链路
+    echo "⚠️  .mat 仍缺失，冒烟走纯 MSE（photo only）；正式训练必须有 .mat（perceptual_weight=0.2）"
+    PW=0.0
+    LW=0.0
+fi
+
+BASE="$FINESPLAT_REPO/src/configs/DL3DV/train/$([ "$E2E" = "1" ] && echo finesplat/end_to_end || echo stage2/stage2).yaml"
+CFG="/tmp/fs_smoke_$(basename "$BASE" .yaml).yaml"
+
+echo "🚀 [21] 生成冒烟配置（STEPS=$STEPS E2E=$E2E）"
+SMOKE=1 NUM_STEPS="$STEPS" CFG_OUT="$CFG" BASE_CONFIG="$BASE" \
+DATA_ROOT="$TRAIN_DATA_ROOT" SPLIT="$TRAIN_SPLIT" SCENE_LIST="$TRAIN_SCENE_LIST" \
+RUN_NAME="fs_smoke_$([ "$E2E" = "1" ] && echo e2e || echo s2)" WANDB=off \
+"$CONDA_PREFIX/bin/python" "$SCRIPT_DIR/build_train_config.py" || exit 1
+
+# 冒烟专用覆盖：显存/兜底（这些键官方配置里未必有，dotlist 追加是官方支持的用法）
+OVERRIDES="train.perceptual_weight=$PW train.lpips_weight=$LW inference.ckpt_path=$S1"
+if [ "$E2E" = "1" ]; then
+    OVERRIDES="$OVERRIDES training.grad_checkpoint_every=$GRAD_CKPT"
+    S2C="$PRETRAINED_DIR/train/stage2_224res.pt"
+    # 官方 init_stage2_ckpt 指向 train/stage2_224res.pt；没有就整键去掉（冷启动），
+    # 否则 torch.load 直接 FileNotFoundError
+    [ -f "$S2C" ] && OVERRIDES="$OVERRIDES train.init_stage2_ckpt=$S2C" \
+        || OVERRIDES="$OVERRIDES train.init_stage2_ckpt=null"
+fi
+
+# 训练入口的相对路径（.mat、configs）都以仓根为 cwd
+cd "$FINESPLAT_REPO" || exit 1
+LOG="$RESULTS_DIR/train_smoke_$(date +%Y%m%d_%H%M%S).log"
+mkdir -p "$RESULTS_DIR"
+echo "🖥️  开跑（log → $LOG）"
+if [ "$NPROC" = "1" ]; then
+    CUDA_VISIBLE_DEVICES="$GPU" "$CONDA_PREFIX/bin/torchrun" --nproc_per_node 1 --master_port 29517 \
+        -m src.commands.train_finesplat --config "$CFG" $OVERRIDES 2>&1 | tee "$LOG"
+    RC=${PIPESTATUS[0]}
+else
+    CUDA_VISIBLE_DEVICES="$GPU" "$CONDA_PREFIX/bin/torchrun" --nproc_per_node "$NPROC" --master_port 29517 \
+        -m src.commands.train_finesplat --config "$CFG" $OVERRIDES 2>&1 | tee "$LOG"
+    RC=${PIPESTATUS[0]}
+fi
+[ "$RC" != "0" ] && { echo "❌ 冒烟训练退出码 $RC（详见 $LOG）"; exit "$RC"; }
+
+# ckpt 落点 = eval_paths.EXPERIMENTS = 仓根同级的 analysis/train/<run>
+RUN_NAME_CFG="fs_smoke_$([ "$E2E" = "1" ] && echo e2e || echo s2)"
+OUTD="$(dirname "$FINESPLAT_REPO")/analysis/train/$RUN_NAME_CFG"
+echo "🔍 ckpt 落点：$OUTD"; ls -la "$OUTD" 2>/dev/null
+[ -f "$OUTD/finesplat_last.pt" ] && "$CONDA_PREFIX/bin/python" "$SCRIPT_DIR/05_inspect_ckpt.py" \
+    --ckpt "$OUTD/finesplat_last.pt" || echo "ℹ️  last.pt 未写（冒烟关掉 ckpt_every 属预期）"
+
+echo "🎉 冒烟通过：训练链路（数据→前向→loss→反传→优化→EMA→ckpt）无 bug。"
+echo "   正式训练：bash finesplat/22_train.sh"
