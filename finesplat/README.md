@@ -30,6 +30,21 @@ IMAGES_DIR=~/output/da3_portrait_batch_v2/<scene>/images  NUM_VIEWS=6 \
 IMAGES_DIR=.../ctx  TARGET_DIR=.../holdout  NUM_VIEWS=6 NUM_TARGET=8 \
   bash finesplat/02_run_inference.sh
 
+# 2c) 只用 Stage 1（纯前馈，无 4 步精修）——官方控制组，先抽一份 Stage-1 权重
+python finesplat/09_make_stage1_ckpt.py --ckpt "$WEIGHT_PATH" \
+  --out ~/model/finesplat/stage1_from_finesplat_224res.pt
+IMAGES_DIR=... STAGE1_ONLY=1 STAGE1_CKPT=~/model/finesplat/stage1_from_finesplat_224res.pt \
+  bash finesplat/02_run_inference.sh
+
+# 2d) 位姿给定（跳过 DA3）：喂上一次运行导出的 cameras.json
+IMAGES_DIR=... CAMERA_MODE=gt_pose_gt_intr POSES_JSON=.../000001_<scene>/cameras.json \
+  bash finesplat/02_run_inference.sh
+
+# 2e) 三轴消融一把跑完（Stage-2 步数 × 位姿来源/扰动 × EPA）
+CTX=.../ctx TGT=.../tgt POSES=.../cameras.json \
+  STAGE1_CKPT=~/model/finesplat/stage1_from_finesplat_224res.pt \
+  bash finesplat/10_ablation_matrix.sh
+
 # 3) 贡献度剪枝重渲染（官方预算 10,368/视角）
 OUT_DIR=~/output/finesplat_results/portrait6v/unposed bash finesplat/03_eval_prune.sh
 
@@ -63,20 +78,36 @@ python -m src.commands.eval_prune src/configs/DL3DV/eval/6v/posed.yaml
 | `FINESPLAT_REPO` | `~/repos/FineSplat` | 官方代码（`00_setup_env.sh` 用 sibling `../FineSplat`） |
 | `WEIGHT_PATH` | `~/model/finesplat/finesplat_224res.pt` | 官方端到端权重，软链到 `pretrained_weights/` |
 | `RESULTS_DIR` | `~/output/finesplat_results` | Linux fs 输出 |
-| `NUM_VIEWS` | `6` | context 视角数；图更多时按等间隔取 |
+| `NUM_VIEWS` | `6` | context 视角数；图更多时按等间隔取。**必须是偶数**——Stage 1 的 `group_size=2` 会在 `rearrange` 里除不尽（3 视角需 `model.group_size=1`，非官方口径） |
 | `NUM_TARGET` | `0` | 留出视角数，0 = 全取 |
 | `TARGET_DIR` | 空 | 空 = 用 context 图自身（自一致，不是 NVS） |
 | `POSE_OPT` | `0` | 1 = 评测时 EPA（200 步 Adam 只优化 target 位姿） |
 | `EPA_STEPS` | `200` | EPA 步数，仅 `POSE_OPT=1` 时写进配置 |
+| `CAMERA_MODE` | `pred_pose_pred_intr` | `gt_pose_gt_intr` 完全跳过 DA3；`pred_pose_gt_intr` 只借内参 |
+| `POSES_JSON` | 空 | 给了就走 `PosedDataset`（位姿来自该 cameras.json，需配 `gt_pose_gt_intr`） |
+| `STAGE2_STEPS` | 官方 `4` | Stage-2 精修步数；1/2 是消融点，0 不存在（官方会越界） |
+| `STAGE1_ONLY` | `0` | 1 = 空 Stage-2 头（零初始化）+ `STAGE1_CKPT`，等价「只用 Stage 1」 |
+| `STAGE1_CKPT` | 空 | `09_make_stage1_ckpt.py` 产出的 Stage-1-only 权重 |
+| `POSE_NOISE_DEG` | `0` | 给 context 相机加的旋转扰动（度），只对 `POSES_JSON` 生效 |
 | `RESIZE` | `224` | 官方评测分辨率；改成 252 需与论文表 5 口径对齐 |
 | `KEEP_PER_VIEW` | `10368` | 剪枝预算；官方值对齐 ZipSplat 62K@6v |
+
+## 三种口径怎么选（本机实测见 EXPERIMENTS §5）
+
+| 你要什么 | 用哪个 | 代价 |
+|---|---|---|
+| 产品里自由视角渲染（没有 target 真图） | `CAMERA_MODE=pred_pose_pred_intr`，Stage-2 保持 4 步，**EPA 关** | 位姿误差无法在推理期修，只能靠 DA3 |
+| 评测/有 target 实拍，想把最后一点位姿误差吃掉 | 同上 + `POSE_OPT=1`（官方 unposed 口径） | +5.7 s；**用了 target 图本身**，不是纯泛化 |
+| 已经有可信位姿（误差 ≲0.1°） | `CAMERA_MODE=gt_pose_gt_intr` + `POSES_JSON` | 省掉 DA3；位姿差 1° 就比预测更差 |
+
+Stage-1-only 只作对照组：6 视角留出上比完整模型低 0.33 dB，但耗时几乎相同（20.1 s vs 19.4 s）。
 
 ## 输出（`02` 之后）
 
 ```
 $OUT_DIR/run_config.yaml                 本次实际配置（含权重路径、视角数、EPA 开关）
 $OUT_DIR/000001_<scene>/point_cloud.ply  高斯（参考布局，可直接进 3DGS 查看器）
-$OUT_DIR/000001_<scene>/cameras.json     归一化坐标下的 context/target 相机
+$OUT_DIR/000001_<scene>/cameras.json     归一化坐标下的 context/target 相机（可直接回灌成 `POSES_JSON`）
 $OUT_DIR/000001_<scene>/{target,rendering}/*.png   真值 vs 渲染
 $OUT_DIR/000001_<scene>/metrics.json     PSNR / SSIM / LPIPS
 $OUT_DIR/prune/step4_prune/...           03 的剪枝结果与 gs_count.json
@@ -95,7 +126,7 @@ $OUT_DIR/prune/step4_prune/...           03 的剪枝结果与 gs_count.json
 ## 实验记录
 
 - [`EXPERIMENTS.md`](EXPERIMENTS.md) — 本机实测：自一致 6v **26.79 dB**、剪枝 10,368/视角 26.72、
-  留出 8v **22.00**、再开 EPA 23.83、12v/24v 28.55/27.56（RTX 3090 / 224² / 单场景）；
-  环境版本差与耗时同在里面
+  留出 8v **22.00**、再开 EPA 23.83、12v/24v 28.55/27.56；口径消融（Stage-2 步数 0/1/2/4 ×
+  位姿给定/扰动 × EPA）见 §5（RTX 3090 / 224² / 单场景）
 - [`NOTES.md`](NOTES.md) — 数据流、关键 `file:line`、排错手册、指标口径
 - [`README_wsl.md`](README_wsl.md) — WSL / 3090 落地细节

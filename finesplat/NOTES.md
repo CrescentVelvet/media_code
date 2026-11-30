@@ -30,14 +30,15 @@ context images V×3×224×224
 | 文件 | 作用 | 关键位置 |
 |---|---|---|
 | `src/model/stage1.py` | DA3 位姿 + MVP 外观骨干 + 高斯解码 + EPA | `GeometryBackbone.predict_cameras` L120；`_select_cameras` L297；`Stage1Model.__init__` L691；高斯头 L806-813；`_expand_gaussian_head` L1094；`pose_optimization` L1040 |
-| `src/model/stage2.py` | 误差图 + 点云序列化注意力 + 4 步迭代 | `default_conf` L28-55；双渲染 `_render_views(..., with_grad=False, render_mode="RGB+ED")` L756 与 "separate differentiable render" L759 |
+| `src/model/stage2.py` | 误差图 + 点云序列化注意力 + 4 步迭代 | `default_conf` L28-55（`num_steps=4`）；步循环 L752；双渲染 `_render_views(..., with_grad=False, render_mode="RGB+ED")` L756 与 "separate differentiable render" L759 |
+| `src/commands/train_finesplat.py` | `build_finesplat`：按 `stage2.arch` 建 Stage 2（`ptv3` / `resplat`） | L79-93 |
 | `src/model/ptv3/` | Point Transformer V3 的序列化实现 | `serialization/{z_order,hilbert}.py` |
 | `src/commands/inference_finesplat.py` | 评测主入口；`inference.save_gaussians` 导出 PLY + cameras | `save_gaussians` 分支 L145-152 |
 | `src/commands/eval_prune.py` | 贡献度剪枝（一次 backward） | `contribution_scores` L43-62；预算 tag L88 |
 | `src/utils/dataset_utils.py` | 读图/内参缩放/位姿归一化 | `_normalize_poses_to_input_frame` L163-192 |
 | `src/utils/eval_paths.py` | 输出目录规则 | `resolve_out_dir` L93 |
 
-## 3. 七个坑（每个都能白跑半天）
+## 3. 十个坑（每个都能白跑半天）
 
 1. **`stage2.py` 默认窗口是 1024，不是 8。** `default_conf` 里 `"patch_size": 1024`（L33，
    注释 `window = min(points per scene, patch_size)`），所有 yaml 覆盖成 8。只读源码会得出
@@ -59,6 +60,35 @@ context images V×3×224×224
    换算（`07_render_path.py` 就是靠这点只做插值、不做配准）。但两处细节必须照官方写法：
    opacity 要 `(N, D, 1)` 且先过 `_spherical_harmonics(0, ...)` 再进 `render`；内参别用 numpy 标量
    直接 `torch.tensor`（会变 float64，gsplat 只收 float32）。
+8. **`stage2.num_steps` 只能改嵌套键，不能整段替换。** eval yaml 的 `stage2:` 段里
+   `network.patch_size: 8` 与 `error.image_embed: mvp_s1` 都绑着权重形状；用
+   `cfg.stage2 = {num_steps: N}` 整段覆盖会让 `image_embed` 退回默认 `gt_rgb`，
+   加载时 `error.img_proj.0.weight` 从 `[128, 256]` 变 `[128, 48]`，直接
+   `RuntimeError: size mismatch`。改 `cfg.stage2.num_steps` 才对。
+9. **视角数必须是偶数。** `stage1.py:454` 是
+   `rearrange("(b g v) l d -> (b g)(v l) d", g=v // self.group_size, v=group_size)`，
+   `group_size=2`；v=3 时 g=1，张量总量 3 无法按 2 分组 → `EinopsError`。
+   3 视角只能 `model.group_size=1`（改了训练口径，只能内部横比）。
+10. **「只用 Stage 1」既不是 `num_steps=0`，也不是把官方 ckpt 直接喂 `load_ckpt`。**
+    0 步会卡在 `renders[-1]` 越界；`Stage1Model.load_ckpt` 读 `checkpoint["ema"]` 但要求键名
+    无前缀，官方 release 的键全带 `model.`，`strict=False` 会**静默一个都不加载**（随机权重）。
+    正确路径是：`inference.checkpoint.ckpt_path=""`（Stage-2 头零初始化 → 残差恒 0，
+    `stage2.py:494` 注释 "zero-init -> step 0 reproduces the frozen model"）+ 剥了前缀的
+    Stage-1 权重（`09_make_stage1_ckpt.py`）。
+
+## 3b. 谁在「迭代」、谁在「优化」（这三档常被混为一谈）
+
+- **Stage 2 是网络，不是优化器。** `num_steps=4` 是同一次 forward 里展开 4 步：
+  渲 context → 误差图 → PTv3 → token 残差 → 重解码。测试期没有梯度、没有逐场景拟合，
+  步数只是「展开深度」，改它不需要重训（但改了就不是官方口径）。
+- **推理期唯一的梯度优化是 EPA**（`stage1.py:1040`）：200 步 Adam、lr 1e-4，
+  `xyz/feature/scale/rotation/opacity` 全部 `detach()`，只优化 target 的
+  `quats/trans`。所以它**不是**「高斯迭代优化」，而且它的 loss 是
+  `MSE(render, target_image)` —— **用了 target 图像本身**，没有参考图就没有这个开关。
+- **位姿来源三档**（`stage1.py:297-318`）：`gt_pose_gt_intr` 在
+  `predict_cameras` 处直接早退，连 DA3 都不跑（省一次前向）；`pred_pose_gt_intr`
+  只借 GT 内参；`pred_pose_pred_intr` 全预测。位姿-free 分支的 target 位姿来自
+  第二次 DA3 前向 + 到 context 基准的 Sim(3)（`GeometryBackbone._run_da3_and_normalize`）。
 
 ## 4. 与调研笔记的关系
 

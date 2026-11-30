@@ -1,4 +1,4 @@
-"""自定义数据集的官方 Dataset 替换实现（无位姿 / 纯图片目录输入）。
+"""自定义数据集的官方 Dataset 替换实现（无位姿 / 纯图片目录输入，以及位姿已知的版本）。
 
 官方 `InferenceDataset` 要求每个场景带 GT 位姿与内参，并在载入时按输入相机做
 Sim(3) 归一化（`_normalize_poses_to_input_frame`，除以 `max|t|`）。位姿-free 的
@@ -18,9 +18,13 @@ Config (`data.*`)：
   resize_h/resize_w  默认 224/224
   square_crop        默认 true
   resize_mode        默认 lanczos
+
+`PosedDataset` 在此之上多读三档：`poses_json`（必填）、`pose_noise_deg`、`pose_noise_targets`，
+见类文档。
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -127,6 +131,86 @@ class PoseFreeDataset(Dataset):
             "fxfycxcy": torch.from_numpy(np.asarray(intrinsics, dtype=np.float32)),
             # 占位单位位姿：pred_pose_pred_intr 下不会参与渲染
             "c2w": torch.eye(4, dtype=torch.float32).expand(n, 4, 4).clone(),
+            "index": torch.arange(n, dtype=torch.long).unsqueeze(-1),
+            "scene_name": self.scene_name,
+        }
+
+
+def _jitter_rotation(c2w: np.ndarray, rng: np.random.Generator, sigma_rad: float) -> np.ndarray:
+    """给每个相机的朝向加独立小角度扰动（Rodrigues 精确式，轴随机、角服从 N(0, σ)）。"""
+    out = c2w.copy()
+    n = out.shape[0]
+    axis = rng.normal(size=(n, 3))
+    axis /= np.linalg.norm(axis, axis=1, keepdims=True)
+    ang = rng.normal(scale=sigma_rad, size=(n,))
+    K = np.zeros((n, 3, 3), dtype=np.float32)
+    K[:, 0, 1], K[:, 0, 2] = -axis[:, 2], axis[:, 1]
+    K[:, 1, 0], K[:, 1, 2] = axis[:, 2], -axis[:, 0]
+    K[:, 2, 0], K[:, 2, 1] = -axis[:, 1], axis[:, 0]
+    ident = np.eye(3, dtype=np.float32)[None]
+    s, c = np.sin(ang)[:, None, None], (1.0 - np.cos(ang))[:, None, None]
+    out[:, :3, :3] = out[:, :3, :3] @ (ident + s * K + c * (K @ K))
+    return out
+
+
+class PosedDataset(PoseFreeDataset):
+    """位姿已知的数据集：相机取自 `data.poses_json`（`save_scene_cameras` 导出的 cameras.json）。
+
+    `camera_mode=gt_pose_gt_intr` 下 Stage 1 **跳过 DA3、也跳过归一化**，直接拿 `c2w` /
+    `fxfycxcy` 用（`src/model/stage1.py:131-138`），所以这里提供的相机必须已经在归一化
+    场景坐标系里。上一次位姿-free 运行导出的 cameras.json 正满足这一点（context 的
+    `max|t|` 恰为 1），内参按 `image_size`（导出时的 resize_h）等比缩放到当前分辨率。
+
+    `data.pose_noise_deg`（默认 0）给 **context** 相机加独立旋转扰动，用来测「给定的位姿
+    要多准才比预测位姿值得」；`data.pose_noise_targets=1` 时 target 一起扰动（默认不动，
+    这样掉分只归因于输入的位姿误差）。
+    """
+
+    def __init__(self, config):
+        super().__init__(config)
+        poses_json = str(config.data.get("poses_json") or "")
+        if not poses_json or not os.path.isfile(poses_json):
+            raise FileNotFoundError(f"poses_json 不存在: {poses_json!r}")
+        with open(poses_json, "r", encoding="utf-8") as f:
+            blob = json.load(f)
+
+        # 导出时的分辨率可能不是当前 resize，内参要跟着缩放（cx/cy 也在里面）
+        scale = self.resize_h / float(blob.get("image_size", self.resize_h))
+        self.ctx_c2w, self.ctx_intr = self._stack(blob["context"], scale)
+        self.tgt_c2w, self.tgt_intr = self._stack(blob["target"], scale)
+        self._check(self.ctx_c2w.shape[0], len(self.input_paths), "context", poses_json)
+        self._check(self.tgt_c2w.shape[0], len(self.target_paths), "target", poses_json)
+
+        deg = float(config.data.get("pose_noise_deg", 0) or 0)
+        if deg:
+            rng = np.random.default_rng(int(config.data.get("pose_noise_seed", 0) or 0))
+            sigma = np.deg2rad(deg)
+            self.ctx_c2w = _jitter_rotation(self.ctx_c2w, rng, sigma)
+            if bool(config.data.get("pose_noise_targets", False)):
+                self.tgt_c2w = _jitter_rotation(self.tgt_c2w, rng, sigma)
+
+    @staticmethod
+    def _stack(block: dict, scale: float) -> tuple[np.ndarray, np.ndarray]:
+        c2w = np.asarray(block["c2w"], dtype=np.float32)
+        intr = np.asarray(block["fxfycxcy"], dtype=np.float32).copy()
+        intr[:, :4] *= scale
+        return c2w, intr
+
+    @staticmethod
+    def _check(got: int, want: int, tag: str, path: str) -> None:
+        if got != want:
+            raise ValueError(
+                f"poses_json 的 {tag} 相机有 {got} 个，但图片有 {want} 张（{path}）；"
+                "要确认 poses_json 与当前目录是同一次划分导出的"
+            )
+
+    def __getitem__(self, idx: int) -> dict:
+        images = [self._load(p)[0] for p in self.input_paths + self.target_paths]
+        n = len(images)
+        return {
+            "image": torch.stack(images, dim=0),
+            "fxfycxcy": torch.from_numpy(np.concatenate([self.ctx_intr, self.tgt_intr], axis=0)),
+            "c2w": torch.from_numpy(np.concatenate([self.ctx_c2w, self.tgt_c2w], axis=0)),
             "index": torch.arange(n, dtype=torch.long).unsqueeze(-1),
             "scene_name": self.scene_name,
         }
