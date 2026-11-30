@@ -38,7 +38,7 @@ context images V×3×224×224
 | `src/utils/dataset_utils.py` | 读图/内参缩放/位姿归一化 | `_normalize_poses_to_input_frame` L163-192 |
 | `src/utils/eval_paths.py` | 输出目录规则 | `resolve_out_dir` L93 |
 
-## 3. 十二个坑（每个都能白跑半天）
+## 3. 十五个坑（每个都能白跑半天）
 
 1. **`stage2.py` 默认窗口是 1024，不是 8。** `default_conf` 里 `"patch_size": 1024`（L33，
    注释 `window = min(points per scene, patch_size)`），所有 yaml 覆盖成 8。只读源码会得出
@@ -95,6 +95,28 @@ context images V×3×224×224
     另外**端侧管线的 world frame 与 DA3 差约 180°**：这对渲染无害（高斯与相机同帧），但直接
     比较相机中心差向量会得到 94° 这种无意义的数，必须先用 Umeyama Sim(3) 对齐再看残差
     （`EXPERIMENTS.md` 的 case2 一节有对照表）。
+
+13. **`RESIZE` 不是「提高清晰度」的旋钮。** 默认 224 就是官方训练/评测口径，端侧 704² 原图
+    进来先被 Lanczos 裁到 224——所以「改成 224」等于现状。往上抬更不是免费午餐：同一份
+    224 权重跑 336/448/616，PSNR 从 23.40 掉到 17.31/16.15/15.11，高斯数从 12.5 万涨到
+    94.9 万。三处硬绑定：高斯头的 `scale_bias=-5.5137` 与 `patch_size=4` 绑在像素尺度上；
+    DA3 骨干要求边长是 **14 的倍数**（704 就不是，直接 CUDA assert）；Stage-2 的
+    `self.side = image_size // patch` 在构造时绑死，>224 时 `ErrorLifter` 稀疏采样越界。
+    换分辨率 = 重训，不是改 yaml。
+
+14. **`stage2.num_steps=0` 官方跑不起来，要打两行补丁。** 0 步时 `n_vis` 是 `None`
+    （lifter 只在循环里调用）→ 日志 `n_vis.mean()` 抛 AttributeError；紧接着
+    `renders` 为空 → 返回处 `renders[-1]` 抛 IndexError。补丁与验证见
+    `finesplat/patches/stage2_numsteps0.md`。另外补丁里那个兜底渲染**必须走
+    `with_grad=True` 分支**：同一批高斯，`with_grad=False` 的逐视角 `.render` 与
+    `GaussianRenderer.apply` 在 224 上差 4 dB（27.47 对 23.40），两分支不是同一实现。
+
+15. **自一致评测里，「target 相机」和「context 相机」不是同一套，差 4 dB。** 同一份高斯
+    （PLY md5 相同）用 `pred_t_*` 渲是 23.40，用 `pred_i_*` 渲是 27.47。原因是 DA3 对同一批
+    图的两路预测本身就不同：`fx` 差 2.50 px（1.16%）、旋转差 0.335°（max 1.324°）、平移
+    0.52%，`cx/cy` 完全一致。拆开看**内参 3.30 dB + 外参 0.77 dB**。官方正常用法
+    （target 是留出视角）没问题，但在自一致口径下，任何模型侧改进都在跟这 1.16% 的焦距
+    误差赛跑。**报自一致数字必须注明用的是哪一路相机**，否则跨实验不可比。
 
 ## 3b. 谁在「迭代」、谁在「优化」（这三档常被混为一谈）
 

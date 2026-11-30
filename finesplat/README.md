@@ -110,7 +110,7 @@ python -m src.commands.eval_prune src/configs/DL3DV/eval/6v/posed.yaml
 | `STAGE1_ONLY` | `0` | 1 = 空 Stage-2 头（零初始化）+ `STAGE1_CKPT`，等价「只用 Stage 1」 |
 | `STAGE1_CKPT` | 空 | `09_make_stage1_ckpt.py` 产出的 Stage-1-only 权重 |
 | `POSE_NOISE_DEG` | `0` | 给 context 相机加的旋转扰动（度），只对 `POSES_JSON` 生效 |
-| `RESIZE` | `224` | 官方评测分辨率；改成 252 需与论文表 5 口径对齐 |
+| `RESIZE` | `224` | 官方训练/评测口径，**不要当清晰度旋钮**：同一份权重跑 336/448/616 掉到 17.3/16.2/15.1 dB，且 >224 时 Stage-2 的 `ErrorLifter` 会越界。换分辨率 = 重训，见 EXPERIMENTS「分辨率不是旋钮」 |
 | `KEEP_PER_VIEW` | `10368` | 剪枝预算；官方值对齐 ZipSplat 62K@6v |
 
 ## 三种口径怎么选（本机实测见 EXPERIMENTS §5）
