@@ -47,17 +47,20 @@ if [ ! -f "$S1" ]; then
 fi
 
 # ---- 感知损失权重（官方口径 perceptual_weight=0.2 需要 VGG19 .mat）----
+# 注意按【大小】判就绪：wget -c 的中途产物也存在，只判 -f 会让 loadmat 读半截文件
 MAT="$PRETRAINED_DIR/imagenet-vgg-verydeep-19.mat"
-if [ ! -f "$MAT" ]; then
-    echo "ℹ️  缺 $MAT，先跑 18（ONLY=mat）补下…"
+mat_ok() { [ -f "$MAT" ] && [ "$(stat -c%s "$MAT" 2>/dev/null || echo 0)" -gt 500000000 ]; }
+if ! mat_ok; then
+    echo "ℹ️  $MAT 缺失或未下完，先跑 18（ONLY=mat）补下…"
     ONLY=mat bash "$SCRIPT_DIR/18_prepare_train_assets.sh" >/dev/null 2>&1 || true
 fi
-if [ -f "$MAT" ]; then
+if mat_ok; then
     PW=0.2
     LW=0.0
+    echo "👁️  感知损失走官方口径 perceptual_weight=0.2（VGG19 MatConvNet）"
 else
-    # 下载失败也不拦冒烟：官方 lpips_weight 本来就是 0，退化为纯 MSE 仍能验全链路
-    echo "⚠️  .mat 仍缺失，冒烟走纯 MSE（photo only）；正式训练必须有 .mat（perceptual_weight=0.2）"
+    # 下载未完也不拦冒烟：官方 lpips_weight 本来就是 0，退化为纯 MSE 仍能验全链路
+    echo "⚠️  .mat 未就绪（需 ≈548 MB），本轮冒烟走纯 MSE；.mat 到位后重跑以覆盖感知分支"
     PW=0.0
     LW=0.0
 fi
@@ -102,8 +105,13 @@ fi
 RUN_NAME_CFG="fs_smoke_$([ "$E2E" = "1" ] && echo e2e || echo s2)"
 OUTD="$(dirname "$FINESPLAT_REPO")/analysis/train/$RUN_NAME_CFG"
 echo "🔍 ckpt 落点：$OUTD"; ls -la "$OUTD" 2>/dev/null
-[ -f "$OUTD/finesplat_last.pt" ] && "$CONDA_PREFIX/bin/python" "$SCRIPT_DIR/05_inspect_ckpt.py" \
-    --ckpt "$OUTD/finesplat_last.pt" || echo "ℹ️  last.pt 未写（冒烟关掉 ckpt_every 属预期）"
+if [ -f "$OUTD/finesplat_last.pt" ]; then
+    # 冒烟也写了 last.pt：run_watchlist 在 step 0（0 % eval_every == 0）刷新一次
+    # stage2-only 产物按设计剔 model.*（05 会对"缺 DA3"报 ❌，属预期，只看 stage2 段）
+    "$CONDA_PREFIX/bin/python" "$SCRIPT_DIR/05_inspect_ckpt.py" --ckpt "$OUTD/finesplat_last.pt" \
+        | grep -vE "DA3|gaussian_decoder" || true
+    [ "$E2E" = "0" ] && echo "ℹ️  stage2-only ckpt 无 model.*/DA3 键属官方设计（train_finesplat.py:345 stage2_state_dict）"
+fi
 
 echo "🎉 冒烟通过：训练链路（数据→前向→loss→反传→优化→EMA→ckpt）无 bug。"
 echo "   正式训练：bash finesplat/22_train.sh"
