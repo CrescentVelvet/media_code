@@ -89,6 +89,7 @@ $OUT_DIR/prune/step4_prune/...           03 的剪枝结果与 gs_count.json
 ## 实验记录
 
 - [`EXPERIMENTS.md`](EXPERIMENTS.md) — 本机实测：自一致 6v **26.79 dB**、剪枝 10,368/视角 26.72、
-  留出 8v **22.00**、再开 EPA 23.83（RTX 3090 / 224² / 单场景）；环境版本差与耗时同在里面
+  留出 8v **22.00**、再开 EPA 23.83、12v/24v 28.55/27.56（RTX 3090 / 224² / 单场景）；
+  环境版本差与耗时同在里面
 - [`NOTES.md`](NOTES.md) — 数据流、关键 `file:line`、排错手册、指标口径
 - [`README_wsl.md`](README_wsl.md) — WSL / 3090 落地细节
