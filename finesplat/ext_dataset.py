@@ -6,6 +6,11 @@ Sim(3) 归一化（`_normalize_poses_to_input_frame`，除以 `max|t|`）。位�
 占位量：`camera_mode=pred_pose_pred_intr` 下 Stage 1 的相机全部来自 DA3
 （`src/model/stage1.py:313-314`），占位位姿/内参不会被使用。
 
+**位姿已知分支（`PosedDataset`）反过来必须做归一化**：`gt_pose_*` 在 stage1 里早退，
+官方那套 `_shared_scene_normalization`（均值平移 + 平均相机系 + max|t|）一步都不会执行，
+不补就会把训练分布外的绝对相机系喂给模型（2026-11-30 实测掉 4～6 dB，见 `NOTES.md` 第 17 条）。
+所以这里直接调用官方静态方法，不自己重写。
+
 预处理直接复用官方的 `src.utils.dataset_utils._prepare_image_and_intrinsics`
 （Lanczos 缩放 + 中心方形裁剪，内参同步缩放），与论文 224² 评测口径一致——
 自己再写一套 resize 会让 PSNR 与官方数字不可比（`resize_mode` 在输出目录规则里也算口径的一部分）。
@@ -181,6 +186,14 @@ class PosedDataset(PoseFreeDataset):
         self._check(self.ctx_c2w.shape[0], len(self.input_paths), "context", poses_json)
         self._check(self.tgt_c2w.shape[0], len(self.target_paths), "target", poses_json)
 
+        # 与官方 `GeometryBackbone._shared_scene_normalization` 完全一致地重建规范系。
+        # 位姿-free 分支在 stage1 里对 DA3 预测位姿做三步（按 context 均值位置平移 →
+        # 转到平均相机朝向 → 除以 max|t|）；`gt_pose_*` 分支直接吃给定位姿、**不做**。
+        # 少了这一步，两条分支的相机系不同（原点在物体中心 vs 相机阵均值，世界朝向也不同），
+        # 模型收到的是训练分布外的绝对相机位置 → 输出被过度平滑，PSNR 掉 4～6 dB。
+        self.ctx_c2w, self.tgt_c2w = self._shared_scene_normalization(
+            self.ctx_c2w, self.tgt_c2w, float(config.data.get("scene_scale", 1.0) or 1.0))
+
         deg = float(config.data.get("pose_noise_deg", 0) or 0)
         if deg:
             rng = np.random.default_rng(int(config.data.get("pose_noise_seed", 0) or 0))
@@ -188,6 +201,23 @@ class PosedDataset(PoseFreeDataset):
             self.ctx_c2w = _jitter_rotation(self.ctx_c2w, rng, sigma)
             if bool(config.data.get("pose_noise_targets", False)):
                 self.tgt_c2w = _jitter_rotation(self.tgt_c2w, rng, sigma)
+
+    @staticmethod
+    def _shared_scene_normalization(ctx_c2w: np.ndarray, tgt_c2w: np.ndarray,
+                                    scene_scale: float = 1.0):
+        """直接调用官方实现，避免自己重写一份再走样。
+
+        官方对 DA3 预测位姿做的是「均值位置平移 + 平均相机朝向 + max|t| 归一」，
+        这是模型唯一见过的相机系；给定位姿若跳过它，自一致 PSNR 的对比就不是同一口径。
+        """
+        from src.model.stage1 import GeometryBackbone
+
+        ctx = torch.from_numpy(np.ascontiguousarray(ctx_c2w, dtype=np.float32))
+        tgt = torch.from_numpy(np.ascontiguousarray(tgt_c2w, dtype=np.float32))
+        with torch.no_grad():
+            c, t = GeometryBackbone._shared_scene_normalization(
+                ctx, tgt, scene_scale=scene_scale)
+        return c.numpy(), t.numpy()
 
     @staticmethod
     def _stack(block: dict, scale: float) -> tuple[np.ndarray, np.ndarray]:

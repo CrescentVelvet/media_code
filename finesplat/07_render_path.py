@@ -122,12 +122,12 @@ def build_path(c2ws: np.ndarray, frames_per_seg: int, easing: bool):
     return frames
 
 
-def write_video(frames_dir: Path, mp4: Path, fps: int) -> None:
+def write_video(frames_dir: Path, mp4: Path, fps: int, bitrate: str = "8M") -> None:
     pngs = sorted(frames_dir.glob("frame_*.png"))
     if not pngs:
         sys.exit("❌ 没有帧可写")
     writer = imageio.get_writer(
-        str(mp4), fps=fps, codec="libx264", quality=None, bitrate="8M",
+        str(mp4), fps=fps, codec="libx264", quality=None, bitrate=bitrate,
         ffmpeg_log_level="error", macro_block_size=1,  # 尺寸已是偶数，别让 imageio 再缩
         output_params=["-pix_fmt", "yuv420p", "-movflags", "+faststart"],
     )
@@ -147,6 +147,8 @@ def main() -> int:
     ap.add_argument("--frames-per-seg", type=int, default=24, help="每段（相邻 context 之间）帧数")
     ap.add_argument("--size", type=int, default=448, help="渲染边长；224 是模型训练分辨率，放大只提高采样")
     ap.add_argument("--fps", type=int, default=24)
+    ap.add_argument("--bitrate", default="8M",
+                    help="H.264 码率；PPT 内嵌批量用小码率（2M）即可，8M 是单段精看用")
     ap.add_argument("--sh-degree", type=int, default=1)
     ap.add_argument("--repo", default=os.environ.get("FINESPLAT_REPO", ""))
     args = ap.parse_args()
@@ -205,7 +207,7 @@ def main() -> int:
             if idx % step == 0:
                 print(f"  🖼️ {idx + 1}/{total}  seg={seg}  C=({center[0]:+.2f},{center[1]:+.2f},{center[2]:+.2f})")
 
-    write_video(frames_dir, out / "orbit.mp4", args.fps)
+    write_video(frames_dir, out / "orbit.mp4", args.fps, args.bitrate)
     mb = (out / "orbit.mp4").stat().st_size / 1e6
     print(f"🎉 Done: {out / 'orbit.mp4'}（{total} 帧 @ {args.fps} fps，{mb:.1f} MB）")
     return 0
