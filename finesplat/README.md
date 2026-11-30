@@ -52,6 +52,11 @@ python finesplat/11_convert_hisilicon_cameras.py \
   --out   ~/output/fs_case1/case1_cameras.json
 #     之后按 2c × 2d 组合即四模式：STAGE1_ONLY=1/0 × POSES_JSON=有/无
 
+# 2g) 外部样例四模式一把跑完（转换 → s1/s2 × 有位姿/无位姿 → 汇总），产物落样例自己的目录
+CASE_DIR="<样例目录>" bash finesplat/13_case_quad.sh
+#     → <case>/finesplat/{s1_np,s2_np,s1_p,s2_p}/ + logs/ + quad_summary.{md,csv}
+#     已存在 metrics.json 的会跳过，FORCE=1 可重跑；OUT_ROOT 可改落点
+
 # 3) 贡献度剪枝重渲染（官方预算 10,368/视角）
 OUT_DIR=~/output/finesplat_results/portrait6v/unposed bash finesplat/03_eval_prune.sh
 
@@ -69,6 +74,9 @@ python finesplat/12_grid_video.py \
 
 # 4) 静态审计：论文数字 ↔ 代码配置逐条对表（不占 GPU，不起模型）
 bash -c 'source finesplat/_env.sh && python finesplat/04_audit_repro.py'
+
+# 4b) 位姿口径审计：两套相机差多少 + 逐视角 PSNR 差 + 锐度比（判「给不给位姿」该看什么）
+python finesplat/14_audit_pose_choice.py --run-a <无位姿 run> --run-b <给位姿 run>
 
 # 5) checkpoint 结构自检（EMA/full_state、Stage-2 参数、高斯头维度）
 python finesplat/05_inspect_ckpt.py --ckpt "$WEIGHT_PATH"
