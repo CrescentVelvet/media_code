@@ -30,7 +30,7 @@ context images V×3×224×224
 | 文件 | 作用 | 关键位置 |
 |---|---|---|
 | `src/model/stage1.py` | DA3 位姿 + MVP 外观骨干 + 高斯解码 + EPA | `GeometryBackbone.predict_cameras` L120；`_select_cameras` L297；`Stage1Model.__init__` L691；高斯头 L806-813；`_expand_gaussian_head` L1094；`pose_optimization` L1040 |
-| `src/model/stage2.py` | 误差图 + 点云序列化注意力 + 4 步迭代 | `default_conf` L28-55；双渲染 `_render_views(..., with_grad=False, render_mode="RGB+ED")` 与 "separate differentiable render" L753-766 |
+| `src/model/stage2.py` | 误差图 + 点云序列化注意力 + 4 步迭代 | `default_conf` L28-55；双渲染 `_render_views(..., with_grad=False, render_mode="RGB+ED")` L756 与 "separate differentiable render" L759 |
 | `src/model/ptv3/` | Point Transformer V3 的序列化实现 | `serialization/{z_order,hilbert}.py` |
 | `src/commands/inference_finesplat.py` | 评测主入口；`inference.save_gaussians` 导出 PLY + cameras | `save_gaussians` 分支 L145-152 |
 | `src/commands/eval_prune.py` | 贡献度剪枝（一次 backward） | `contribution_scores` L43-62；预算 tag L88 |
@@ -47,7 +47,7 @@ context images V×3×224×224
    本仓的 `ext_dataset.py` 正是为了绕过这一步（`camera_mode=pred_pose_pred_intr` 下占位值不被使用，
    `stage1.py:313`）。
 3. **误差图渲染必须 `with_grad=False`。** 若让它带梯度，网络会去优化误差图本身：loss 掉得很漂亮，
-   图像不变好（`stage2.py:753-766` 注释明写 "the error-map render above must stay detached"）。
+   图像不变好（`stage2.py:756-759` 注释明写 "the error-map render above must stay detached"）。
 4. **`scale_bias` 训练/推理必须一致。** `-5.5137 = -6.9 + ln 4`（每 token 4 个高斯，面积 1/4，
    log 尺度补 `ln4`）。改一个数，高斯整体大/小 2 倍，画面直接糊。
 5. **每 patch 高斯数必须是完全平方且能整除 patch。** `gaussians_per_patch ∈ {1,4,9,16}`，
@@ -75,3 +75,18 @@ context images V×3×224×224
    `NUM_VIEWS` 降回来定位是不是 OOM。
 4. 图像质量差时先看 `rendering/` 与 `target/` 是否错位：错位 = 位姿问题（DA3 或归一化），
    糊但不偏 = 高斯尺度/数量问题（`scale_bias`、剪枝预算）。
+
+## 6. 指标口径（读日志前先看这段）
+
+- `summary.csv` / `metrics.json` 的列序是 **`psnr, lpips, ssim`**。脚本日志那行
+  `Average: 26.787,0.0986,0.8952` 没有表头，按 `psnr, ssim, lpips` 读就会把 SSIM 当成 LPIPS
+  （0.89 这种数当 LPIPS 明显不对，但很容易在顺手 `tail` 的时候看漏）。
+- **`TARGET_DIR` 缺省 = 自一致**（同批图既 context 又 target），给了 `TARGET_DIR` 才是 NVS。
+  两组数字必须成对报，否则别人无法判断是不是在复述自己的输入。
+- 剪枝与 EPA 是两条正交的后处理：剪枝改高斯预算（`03`），EPA 只优化 **target** 位姿（`POSE_OPT=1`）。
+  本机实测前者几乎无损、后者在留出视角上 +1.8 dB（见 `EXPERIMENTS.md`）——
+  所以留出视角掉分先怀疑位姿，别先怀疑高斯数量。
+- `cameras.json` 同时给了 context 与 target 的 c2w，是唯一能自查位姿的地方：同一段采集里
+  相机到场景中心距离 `|C|` 若波动数倍、相邻帧朝向差又很大，就该怀疑 DA3 的基线/尺度，
+  而不是继续调渲染参数。
+

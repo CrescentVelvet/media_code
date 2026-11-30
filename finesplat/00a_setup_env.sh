@@ -50,9 +50,10 @@ if [ "$INSTALL_DEPS" = "1" ]; then
     # 官方 requirements 钉死 numpy==1.26.4 / Pillow==10.0.1 等；torch 不在其中，不会被替换。
     pip install --index-url "$PYPI_INDEX" --find-links "$WHEEL_DIR" --timeout 600 \
         -r "$FINESPLAT_REPO/requirements.txt" || exit 1
-    # pyyaml/plyfile 是官方代码实际 import 但 requirements 漏列的（audit 脚本也会用到）。
+    # pyyaml/plyfile/timm 是官方代码实际 import 但 requirements 漏列的
+    # （ptv3.py:24 `from timm.layers import DropPath`；audit 脚本也要 pyyaml）。
     pip install --index-url "$PYPI_INDEX" --find-links "$WHEEL_DIR" --timeout 600 \
-        pyyaml plyfile || exit 1
+        pyyaml plyfile timm || exit 1
     # 官方 requirements 还漏了 spconv：ptv3.py:14 是硬 import（xCPE 的 SubMConv3d 默认关闭，
     # 但 import 必须成功）。没有 cu128 轮子，cu126 用在 cu128 torch 上仅 import 与关闭态可用。
     python -c 'import spconv.pytorch' 2>/dev/null || \

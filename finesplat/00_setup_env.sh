@@ -26,7 +26,8 @@ if [ "$INSTALL_DEPS" = "1" ]; then
     pip install torch==2.10.0 torchvision==0.25.0 torchaudio==2.10.0 \
         --index-url https://download.pytorch.org/whl/cu130 || exit 1
     pip install -r "$FINESPLAT_REPO/requirements.txt" || exit 1
-    pip install pyyaml plyfile || exit 1
+    # requirements 漏项：pyyaml / plyfile / timm（ptv3.py:24 import DropPath）/ spconv
+    pip install pyyaml plyfile timm || exit 1
     # requirements 漏了 spconv（ptv3.py:14 硬 import）；官方没发 cu130 轮子，用 cu126。
     python -c 'import spconv.pytorch' 2>/dev/null || pip install spconv-cu126 || exit 1
     # gsplat：官方指定 fork；--no-build-isolation 让构建期能链接到 torch 自带的 CUDA 头

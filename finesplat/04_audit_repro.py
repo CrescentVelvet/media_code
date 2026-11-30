@@ -18,12 +18,12 @@ from pathlib import Path
 
 import yaml
 
-PASS, FAIL, SKIP = "PASS", "FAIL", "SKIP"
+PASS, FAIL = "PASS", "FAIL"
 rows: list[tuple[str, str, str, str]] = []
 
 
-def check(name: str, ok: bool | None, detail: str, where: str) -> None:
-    rows.append((name, PASS if ok else (SKIP if ok is None else FAIL), detail, where))
+def check(name: str, ok: bool, detail: str, where: str) -> None:
+    rows.append((name, PASS if ok else FAIL, detail, where))
 
 
 def text(path: Path) -> str:
@@ -100,12 +100,12 @@ def main() -> int:
           "256/16 = 16", "src/model/stage2.py:38-39")
     check("体素网格 384³", '"grid_resolution": 384' in stage2_src, "grid_resolution", "src/model/stage2.py:43")
     check("误差图渲染必须 detach", "with_grad=False" in stage2_src and "RGB+ED" in stage2_src,
-          "同一 step 先无梯度渲误差图，再另开可微渲染", "src/model/stage2.py:752-763")
+          "同一 step 先无梯度渲误差图，再另开可微渲染", "src/model/stage2.py:756-759")
 
     # ── 4. 约束与剪枝
     check("gaussians_per_patch 必须完全平方",
           "gaussians_per_patch must be a perfect square" in stage1_src, "两条 assert",
-          "src/model/stage1.py:747-750")
+          "src/model/stage1.py:748-750")
     check("贡献剪枝预算 10368/视角", inf["prune_keep_per_view"] == [10368] and "10368" in prune_src,
           f"{inf['prune_keep_per_view']}", "config.inference.prune_keep_per_view + eval_prune.py:88")
     check("剪枝用 d(sum(render))/d(color) 打分", "torch.autograd.grad(render.sum(), colors)" in prune_src,
@@ -131,7 +131,7 @@ def main() -> int:
 
     width = max(len(r[0]) for r in rows)
     for name, status, detail, where in rows:
-        mark = {PASS: "✅", FAIL: "❌", SKIP: "⏭️"}[status]
+        mark = "✅" if status == PASS else "❌"
         print(f"{mark} {name:<{width}}  {detail:<34} {where}")
     failed = sum(1 for r in rows if r[1] == FAIL)
     print(f"\n{'🎉 全部通过' if not failed else f'❌ {failed} 项不符'}（共 {len(rows)} 项）")

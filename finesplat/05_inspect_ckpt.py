@@ -18,7 +18,8 @@ GAUSS_DIM_PER_UNIT = 1 + 2 + 3 * (1 + 1) ** 2 + 3 + 4 + 1  # = 23（SH degree 1 
 
 
 def _pick_state(ckpt: dict) -> tuple[str, dict]:
-    for key in ("ema", "model_ema", "state_dict", "model"):
+    """权重字典的位置：官方 `checkpoint_state` 读 `ema`，否则 `state` / `refiner` / 顶层。"""
+    for key in ("ema", "state", "model_ema", "state_dict", "refiner", "model"):
         if isinstance(ckpt.get(key), dict):
             return key, ckpt[key]
     return "<top-level>", ckpt
@@ -71,11 +72,15 @@ def main() -> int:
     for name, numel in groups.items():
         if numel:
             print(f"    {name:28s} {numel/1e6:8.2f}M")
+    print("    （stage2 = FineSplat 的 Stage 2，论文 A.1 报 13.2M；"
+          "model.stage2 = Stage 1 金字塔中层）")
 
     ok = True
-    head = [k for k in state if "gaussian_decoder" in k and k.endswith(".weight")]
+    # gaussian_decoder = LayerNorm(1-D weight) + Linear(2-D weight)：只认 2 维的那个
+    head = [k for k in state
+            if "gaussian_decoder" in k and torch.is_tensor(state[k]) and state[k].dim() == 2]
     if head:
-        weight = state[head[0]]
+        weight = state[max(head, key=lambda k: state[k].numel())]
         out_dim, in_dim = weight.shape[0], weight.shape[1]
         per_patch = out_dim / 4 if out_dim % 4 == 0 else out_dim
         print(f"  高斯头: {tuple(weight.shape)} → 每 patch {per_patch:g} 维")

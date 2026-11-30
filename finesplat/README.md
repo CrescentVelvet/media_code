@@ -61,6 +61,7 @@ python -m src.commands.eval_prune src/configs/DL3DV/eval/6v/posed.yaml
 | `NUM_TARGET` | `0` | 留出视角数，0 = 全取 |
 | `TARGET_DIR` | 空 | 空 = 用 context 图自身（自一致，不是 NVS） |
 | `POSE_OPT` | `0` | 1 = 评测时 EPA（200 步 Adam 只优化 target 位姿） |
+| `EPA_STEPS` | `200` | EPA 步数，仅 `POSE_OPT=1` 时写进配置 |
 | `RESIZE` | `224` | 官方评测分辨率；改成 252 需与论文表 5 口径对齐 |
 | `KEEP_PER_VIEW` | `10368` | 剪枝预算；官方值对齐 ZipSplat 62K@6v |
 
@@ -87,6 +88,7 @@ $OUT_DIR/prune/step4_prune/...           03 的剪枝结果与 gs_count.json
 
 ## 实验记录
 
-- [`EXPERIMENTS.md`](EXPERIMENTS.md) — 本机实测（环境版本差、单场景数字、耗时）
-- [`NOTES.md`](NOTES.md) — 数据流、关键 `file:line`、排错手册
+- [`EXPERIMENTS.md`](EXPERIMENTS.md) — 本机实测：自一致 6v **26.79 dB**、剪枝 10,368/视角 26.72、
+  留出 8v **22.00**、再开 EPA 23.83（RTX 3090 / 224² / 单场景）；环境版本差与耗时同在里面
+- [`NOTES.md`](NOTES.md) — 数据流、关键 `file:line`、排错手册、指标口径
 - [`README_wsl.md`](README_wsl.md) — WSL / 3090 落地细节
