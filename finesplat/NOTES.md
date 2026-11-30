@@ -38,7 +38,7 @@ context images V×3×224×224
 | `src/utils/dataset_utils.py` | 读图/内参缩放/位姿归一化 | `_normalize_poses_to_input_frame` L163-192 |
 | `src/utils/eval_paths.py` | 输出目录规则 | `resolve_out_dir` L93 |
 
-## 3. 十个坑（每个都能白跑半天）
+## 3. 十一个坑（每个都能白跑半天）
 
 1. **`stage2.py` 默认窗口是 1024，不是 8。** `default_conf` 里 `"patch_size": 1024`（L33，
    注释 `window = min(points per scene, patch_size)`），所有 yaml 覆盖成 8。只读源码会得出
@@ -75,6 +75,17 @@ context images V×3×224×224
     正确路径是：`inference.checkpoint.ckpt_path=""`（Stage-2 头零初始化 → 残差恒 0，
     `stage2.py:494` 注释 "zero-init -> step 0 reproduces the frozen model"）+ 剥了前缀的
     Stage-1 权重（`09_make_stage1_ckpt.py`）。
+
+11. **外部位姿是 OpenGL 约定，直接喂会整体反 180°。** 端侧 `*_stage1_cameras.json` 的
+    `rotation3x3` 是 c2w 的旋转，但**相机 +z 朝后**（OpenGL）；FineSplat/DA3 全链路要 OpenCV
+    （+z 朝前）。判据只有一行：`dot(R[:,2], C/|C|)` —— 相机在物体外侧，判据为负才是 OpenCV。
+    实测端侧原样为 **+0.96～+1.00**、官方 `cameras.json` 为 **−0.71～−0.96**，差一个
+    `diag(1,-1,-1)`（右乘翻相机局部轴，平移不变）。
+    **症状极具迷惑性**：PSNR 掉到 15 dB（并非崩到个位数），`tokens visible` 从 5.7 掉到 1.7
+    （点云被渲到相机背后），第一反应会怀疑"模型不适合这个场景"。`11_convert_hisilicon_cameras.py`
+    已内置翻转 + 断言。
+    配套的还有第二关：位姿给定分支**不做归一化**（`stage1.py:131-138` 直接返回），所以外部
+    位姿要自己按 `max|t|` 归一，否则与位姿-free 分支差一次缩放，两边指标不可比。
 
 ## 3b. 谁在「迭代」、谁在「优化」（这三档常被混为一谈）
 

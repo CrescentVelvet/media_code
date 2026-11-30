@@ -45,6 +45,13 @@ CTX=.../ctx TGT=.../tgt POSES=.../cameras.json \
   STAGE1_CKPT=~/model/finesplat/stage1_from_finesplat_224res.pt \
   bash finesplat/10_ablation_matrix.sh
 
+# 2f) 端侧样例：把 stage1_cameras.json 转成 FineSplat 格式（内含 OpenGL→CV 翻转 + max|t| 归一）
+python finesplat/11_convert_hisilicon_cameras.py \
+  --json  "<case>/case1_nopose_stage1_cameras.json" \
+  --images "<case>/images" \
+  --out   ~/output/fs_case1/case1_cameras.json
+#     之后按 2c × 2d 组合即四模式：STAGE1_ONLY=1/0 × POSES_JSON=有/无
+
 # 3) 贡献度剪枝重渲染（官方预算 10,368/视角）
 OUT_DIR=~/output/finesplat_results/portrait6v/unposed bash finesplat/03_eval_prune.sh
 
@@ -53,6 +60,12 @@ python finesplat/07_render_path.py \
   --ply   ~/output/finesplat_results/portrait6v/unposed/000001_portrait6v/point_cloud.ply \
   --cameras ~/output/finesplat_results/portrait6v/unposed/000001_portrait6v/cameras.json \
   --out   ~/output/finesplat_results/portrait6v/orbit --frames-per-seg 24 --size 448
+
+# 3c) 多份同轨迹渲染拼成网格视频（同轨迹横评不同模型/口径）
+python finesplat/12_grid_video.py \
+  --tile s1_np=.../orbit_s1_np/frames --tile s2_np=.../orbit_s2_np/frames \
+  --labels "Stage-1" "Stage-1+2" --notes "26.37 dB" "27.82 dB" \
+  --cols 2 --out .../quad.mp4
 
 # 4) 静态审计：论文数字 ↔ 代码配置逐条对表（不占 GPU，不起模型）
 bash -c 'source finesplat/_env.sh && python finesplat/04_audit_repro.py'
@@ -101,6 +114,12 @@ python -m src.commands.eval_prune src/configs/DL3DV/eval/6v/posed.yaml
 | 已经有可信位姿（误差 ≲0.1°） | `CAMERA_MODE=gt_pose_gt_intr` + `POSES_JSON` | 省掉 DA3；位姿差 1° 就比预测更差 |
 
 Stage-1-only 只作对照组：6 视角留出上比完整模型低 0.33 dB，但耗时几乎相同（20.1 s vs 19.4 s）。
+
+**外部位姿要先过一道格式关**：端侧管线的 `*_stage1_cameras.json` 里 `rotation3x3` 是
+**OpenGL 约定的 c2w**（相机 +z 朝后），直接喂会给 15 dB 级结果、`tokens visible` 从 5.7 掉到 1.7
+（点云被渲到相机背后）。`11_convert_hisilicon_cameras.py` 负责翻到 OpenCV 并按 `max|t|` 归一，
+自检判据是 `dot(R[:,2], C/|C|)` 必须为负。以端侧 case1 实测：给它的位姿得 23.81 dB，
+换成 DA3 自己的预测是 27.82 dB——**同一批图、同一模型，差的全是位姿精度**（相对旋转平均差 0.38°）。
 
 ## 输出（`02` 之后）
 
