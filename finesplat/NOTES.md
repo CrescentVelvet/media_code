@@ -38,7 +38,7 @@ context images V×3×224×224
 | `src/utils/dataset_utils.py` | 读图/内参缩放/位姿归一化 | `_normalize_poses_to_input_frame` L163-192 |
 | `src/utils/eval_paths.py` | 输出目录规则 | `resolve_out_dir` L93 |
 
-## 3. 十五个坑（每个都能白跑半天）
+## 3. 十六个坑（每个都能白跑半天）
 
 1. **`stage2.py` 默认窗口是 1024，不是 8。** `default_conf` 里 `"patch_size": 1024`（L33，
    注释 `window = min(points per scene, patch_size)`），所有 yaml 覆盖成 8。只读源码会得出
@@ -107,9 +107,11 @@ context images V×3×224×224
 14. **`stage2.num_steps=0` 官方跑不起来，要打两行补丁。** 0 步时 `n_vis` 是 `None`
     （lifter 只在循环里调用）→ 日志 `n_vis.mean()` 抛 AttributeError；紧接着
     `renders` 为空 → 返回处 `renders[-1]` 抛 IndexError。补丁与验证见
-    `finesplat/patches/stage2_numsteps0.md`。另外补丁里那个兜底渲染**必须走
-    `with_grad=True` 分支**：同一批高斯，`with_grad=False` 的逐视角 `.render` 与
-    `GaussianRenderer.apply` 在 224 上差 4 dB（27.47 对 23.40），两分支不是同一实现。
+    `finesplat/patches/stage2_numsteps0.md`。补丁里的兜底渲染沿用了最终渲染那条
+    `with_grad=True` 分支，保证同实现。
+    ⚠️ **这里曾把「27.47 对 23.40」记成两个渲染分支的差，是错的**：那 4 dB 是相机差
+    （坑 15/16），与 `with_grad` 无关——同一份 PLY、同一批 target，只换渲染用的相机就
+    能差 4 dB。核不掉的差异先怀疑口径，别急着怀疑实现分支。
 
 15. **自一致评测里，「target 相机」和「context 相机」不是同一套，差 4 dB。** 同一份高斯
     （PLY md5 相同）用 `pred_t_*` 渲是 23.40，用 `pred_i_*` 渲是 27.47。原因是 DA3 对同一批
@@ -117,6 +119,14 @@ context images V×3×224×224
     0.52%，`cx/cy` 完全一致。拆开看**内参 3.30 dB + 外参 0.77 dB**。官方正常用法
     （target 是留出视角）没问题，但在自一致口径下，任何模型侧改进都在跟这 1.16% 的焦距
     误差赛跑。**报自一致数字必须注明用的是哪一路相机**，否则跨实验不可比。
+
+16. **相机口径没锁死之前，小数点后一位的 PSNR 排序没有意义。** 两份渲染用**同一个 PLY**、
+    同一批 target，只把渲染相机从 `pred_i`（context 那路）换成 `pred_t`，PSNR 就从 27.46
+    掉到 23.40；而这只是 1.16% 的焦距差。判据做法：把渲染图**绕主点缩放 s** 扫一遍
+    （`finesplat/15_probe_camera_scale.py`），最佳 s=0.988、与 `fx_ctx/fx_tgt=0.9885` 对上，
+    缩放后 26.46（+3.06）——说明那 4 dB 是「整体大了一号」，靠平移（2 px → 19.86）救不回来。
+    画面上几乎看不出（人像只是偏大一圈），所以**别用肉眼或 PSNR 单指标裁决口径**：
+    先确认两边的 fx/外参是不是同一套，再谈模型好坏。
 
 ## 3b. 谁在「迭代」、谁在「优化」（这三档常被混为一谈）
 

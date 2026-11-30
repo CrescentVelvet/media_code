@@ -78,6 +78,10 @@ bash -c 'source finesplat/_env.sh && python finesplat/04_audit_repro.py'
 # 4b) 位姿口径审计：两套相机差多少 + 逐视角 PSNR 差 + 锐度比（判「给不给位姿」该看什么）
 python finesplat/14_audit_pose_choice.py --run-a <无位姿 run> --run-b <给位姿 run>
 
+# 4c) 相机口径审计：把渲染绕主点缩放扫一遍，判差值是不是焦距/尺度（同一 PLY 换相机差 4 dB 时用）
+python finesplat/15_probe_camera_scale.py \
+  --render-a <run_i>/rendering --render-b <run_t>/rendering --target <run_t>/target
+
 # 5) checkpoint 结构自检（EMA/full_state、Stage-2 参数、高斯头维度）
 python finesplat/05_inspect_ckpt.py --ckpt "$WEIGHT_PATH"
 ```
