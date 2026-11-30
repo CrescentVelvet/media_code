@@ -607,3 +607,45 @@ case3 −6.5 dB。按「谁的结果更可能错」先查自己的代码，查�
 - 灵敏度曲线是 iid 旋转噪声，与「系统性偏差」（整段基线/朝向偏移）不可直接换算。
 - 四组合交叉只在 case3 做过；全量 34 例是修前/修后对照，不是四组合。
 - 端侧位姿仍是旧管线估计值，非真 GT；这组能说明「这份位姿够用」，不能说明「真 GT 能到多少」。
+
+## 2026-11-30 · 训练链路复现：四轮冒烟实测（Stage-2 / E2E / 感知分支 / unposed）
+
+训练代码全部自建（18 下载、19 数据转换、build_train_config 配置生成、20 静态自检、
+21 冒烟、22 正式入口），静态审计 14 条见 NOTES.md §7。本节只记**运行期实测**。
+
+### 数据与自检
+
+- 自有 DA3 场景 55 个全部通过 19 号转换（npz `extrinsics` 即 w2c 直接存、内参按
+  1440/378=1920/504=3.8095 还原到原图分辨率、不做归一化——归一化是数据集/模型侧的活）。
+- 32 帧场景在官方 `_FRAME_DIST_BY_NUM_INPUTS` 下只能进 [2,6,12,24] 桶（32 桶
+  min_required=31+1>32 判不可用），配置生成器自动裁桶。
+- 20 号七段自检全绿；其中 S2 用 06b 与官方 `_shared_scene_normalization` 做 200 组
+  对拍，逐元素差 **0.000e+00**（针对上次 PosedDataset 漏归一化的点名错误）。
+- 用官方 `DynamicInputDataset._get_views` 实读转换产物：max|t_ctx|=1、无 NaN、
+  224 口径下主点=112、fx≈219。
+
+### 四轮冒烟（单卡 3090，Stage-1 底座暂用 09 号剥离版）
+
+| 轮次 | 配置 | 结果 |
+|---|---|---|
+| Stage-2-only | 20 步，纯 MSE | ✅ 13.22M trainable、0.65 s/step、ckpt 161MB / 150 tensor / stage2 13.01M（剔 `model.*` 属官方设计） |
+| E2E | 5 步 + grad_ckpt | ✅ 1407.75M trainable（梯度穿透 Stage-1）、**显存顶满 24242/24576 MiB**、123–134 s/step、ckpt 22.5GB / 998 tensor（含 model.pose_regressor 1155.40M） |
+| 感知分支 | `.mat` 534MB 就位 | ✅ loss 含 perc 0.32、~1–3.8 s/step、官方口径 perceptual_weight=0.2 |
+| unposed_ratio=1.0 | 5 步，stage2 配置 | ✅ 每步走 DA3 `pred_pose_pred_intr` 联合 pass（train_finesplat.py:406-408 逐步切 camera_mode）、2.0–4.5 s/step、RC=0 |
+
+### 冒烟里踩到的脚本坑（都已修）
+
+- `${UNPOSED_RATIO:+UNPOSED_RATIO="..."}` 作为命令前缀展开后**不会被 bash 认作赋值**，
+  被当成命令名报 `command not found` 且 python 没跑——上一轮"通过"是假的，改 `export`。
+  修复后重跑，确认生成的配置里有 `unposed_ratio: 1.0`（此前配置文件里根本没这个键）。
+- `.mat` 用 `wget -c` 断点续传时半截文件骗过 `[ -f ]`，改按大小 >500MB 判就绪。
+- e2e 缺 `train/stage2_224res.pt` 时 `torch.load` 直接 FileNotFoundError，
+  冒烟脚本改为整键置 null 冷启动。
+
+### 待办（正式训练前）
+
+- `train/stage1_224res.pt`（6.15GB）+ `train/stage2_224res.pt`（55.65MB）从 hf-mirror
+  下载中（~4MB/s，约 30 分钟）；下完后跑 `20 --require-assets` 与 `22_train.sh DRY=1`
+  做开跑前总关。
+- E2E 在 3090 上显存顶满且 ~130 s/step，55 场景正式 e2e 建议只在 H100 跑或减 batch；
+  Stage-2-only（0.65 s/step）在 3090 完全可行。
