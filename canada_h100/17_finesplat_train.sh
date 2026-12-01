@@ -54,6 +54,12 @@ cmd_start() {
     [ -f "$MY_ROOT/envs/activate_finesplat.sh" ] || { echo "❌ 先跑 16_setup_finesplat_env.sh"; exit 1; }
     local data="/data/sata/00950754/dl3dv/dl3dv_480_fs/train_scenes.txt"
     [ -f "$data" ] || { echo "❌ 缺 $data —— 先跑 finesplat/23_prepare_dl3dv.py 全量转换"; exit 1; }
+    # 测速/试跑（FS_STEPS）若不给独立 FS_RUN，会与正式 20K 共用 ckpt 目录：
+    # 官方 train.resume=true 自动拾 last.pt → 正式跑会从测速步数热续跑，S6 对拍起点被污染。
+    if [ -n "${FS_STEPS:-}" ] && [ -z "${FS_RUN:-}" ]; then
+        echo "⚠️ 设了 FS_STEPS=$FS_STEPS 但没设 FS_RUN → 与正式 run=finesplat_dl3dv_${phase} 共用 ckpt/resume 链。"
+        echo "   测速请带独立落点：FS_RUN=fs_speed${FS_STEPS}_${phase} FS_STEPS=$FS_STEPS ./17_finesplat_train.sh start $phase $hours $gpus"
+    fi
     echo "提交: phase=$phase gpus=$gpus time=$t run=fs_${phase}_$RANDOM"
     # ⚠️ -o/-e 显式给：#SBATCH 里的 -o 在秒级失败时产物可能不落盘，stderr 单独落
     #    .err 才能追到失败原因（2026-12-01 冒烟 FAILED 无日志的教训）
