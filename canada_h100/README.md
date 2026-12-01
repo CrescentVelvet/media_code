@@ -645,7 +645,8 @@ python 23_prepare_dl3dv.py --verify              # 必须打印「✅ verify 通
 #      11 分卷 10581 zip 全部 size 与 _manifest.json 逐条相等、0 个 .part
 #    盘上结构与 json 字段说明见 finesplat/TRAINING_REVIEW.md §1.6
 
-# 4) 冒烟（2 卡 / 1h / SMOKE 单桶 bs1 / ~500 步，验 DDP + sampler + ckpt 落点）
+# 4) 冒烟（2 卡 / 2h / SMOKE 单桶 bs1 / ~500 步，验 DDP + sampler + ckpt 落点；
+#    2h 里含 gsplat 首编 ~15 分钟，见坑表末条）
 cd ../canada_h100
 ./17_finesplat_train.sh smoke
 ./17_finesplat_train.sh tail                     # 跟日志（日志在 /data/00950754/logs/fs_*_*.out）
@@ -694,6 +695,15 @@ FS_STEPS=300 ./17_finesplat_train.sh start stage2 1h 4   # 官方 stage2 口径�
   nvcc 同档 12.6）；gsplat 1.5.3 缺 API 时 16 号自动改装 QitaoZhao fork；
   glm 头复用 SA 的 `repos/glm_src`。
 - e2e 冒烟在 3090 上显存顶满（~130 s/step），H100 80G 正常——e2e 只在服务器测。
+- **gsplat 首跑必 JIT，多 rank 并发会互删 build 目录**（2026-12-01 冒烟 201392679 实测）：
+  gsplat 1.5.3 wheel **不带预编译 .so**（`site-packages/gsplat/cuda/build` 不存在），第一次
+  光栅化才 lazy JIT。torchrun 多 rank 同时进 cpp_extension 编译路径，互相删/重建同一个
+  build 目录 → 编译中的 rank 报 `sh: 0: getcwd() failed` + `nvcc fatal: Could not open
+  output file ProjectionEWA3DGSPacked.cuda.o.d`（挂在训练第一个 step，~1 分钟）。
+  排障特征：`stat repos/FineSplat` 时间不变（**不是** 16 号把仓重建了）、`squeue` 无并发作业、
+  `cuda/build` 不存在。修法已内置：17 号 job 壳在 torchrun 前先单进程
+  `from gsplat.cuda._backend import _C` 把扩展编出来落缓存（首编 5~15 分钟），后续 rank 全命中缓存；
+  同时 smoke 补上了与 start 同款的 fs_* 并发守卫，冒烟 WALL 放宽到 2h。
 - wandb：`build_train_config.py` 在无 `src/configs/api_keys.yaml` 时整段去掉 train.wandb
   （`init_wandb` 见 conf 无 project 即跳过），指标走 stdout 日志；要传曲线就放 api_keys.yaml
   或显式 `WANDB=auto` 之外再配 key，强制关用 `WANDB=off`。

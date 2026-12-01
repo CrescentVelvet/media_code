@@ -45,5 +45,30 @@ echo "PHASE=$PHASE NPROC=$NPROC RUN=$RUN_NAME SMOKE=${SMOKE:-0} steps=${STEPS:-<
 echo "DATA=$FINESPLAT_TRAIN_DATA OUT=$TRAIN_EXPERIMENTS"
 echo "========================================="
 
+# gsplat 1.5.3 wheel 不带预编译 .so，第一次光栅化才 lazy JIT。torchrun 多 rank
+# 会并发进同一条 cpp_extension 编译路径、互删重建 build 目录 → 编译中的 rank
+# cwd 消失，报 "getcwd() failed" + nvcc 写不出 ProjectionEWA3DGSPacked.cuda.o.d
+# （2026-12-01 冒烟 201392679 实测，09:17 起 09:18 挂）。
+# 修：开跑前单进程先 import _C 触发一次编译并落缓存（首编约 5~15 分钟，计入 WALL）。
+echo "🔧 gsplat CUDA 扩展预热编译（单进程，防多 rank 并发 JIT 互踩）"
+python - <<'PY' || exit 1
+import sys
+try:
+    from gsplat.cuda._backend import _C
+    print("✅ gsplat _C 就绪（缓存命中）")
+except Exception as e:
+    print(f"⚠️ 首编失败: {e}", file=sys.stderr)
+    # 上次多 rank 并发 JIT 可能留了残锁/半编目录，清掉重试一次
+    import importlib.util, os, shutil
+    spec = importlib.util.find_spec("gsplat")
+    if spec and spec.submodule_search_locations:
+        bd = os.path.join(list(spec.submodule_search_locations)[0], "cuda", "build")
+        if os.path.isdir(bd):
+            shutil.rmtree(bd)
+            print(f"🗑️ 已清残编目录 {bd}", file=sys.stderr)
+    from gsplat.cuda._backend import _C
+    print("✅ gsplat _C 就绪（重编成功）")
+PY
+
 cd "$FS_DIR"
 bash 22_train.sh

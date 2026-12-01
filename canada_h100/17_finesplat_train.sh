@@ -72,10 +72,15 @@ cmd_start() {
 cmd_smoke() {
     need_login_node
     [ -f "$MY_ROOT/envs/activate_finesplat.sh" ] || { echo "❌ 先跑 16_setup_finesplat_env.sh"; exit 1; }
-    echo "提交冒烟: 2 卡 / 1h / SMOKE(单桶 bs1) / ~500 步"
+    # 与 cmd_start 同款守卫：冒烟/正式/测速并发跑，torchrun 多 rank 会并发踩
+    # 同一个 gsplat JIT build 目录互删（2026-12-01 冒烟 FAILED 根因之一）
+    if [ -n "$(my_jobs)" ]; then
+        echo "已有 fs_* 作业，先 ./17_finesplat_train.sh stop 或 scancel："; my_jobs; exit 1
+    fi
+    echo "提交冒烟: 2 卡 / 2h / SMOKE(单桶 bs1) / ~500 步（含 gsplat 首编 ~15 分钟）"
     FS_PHASE="${FS_PHASE:-stage2}" FS_NPROC=2 FS_SMOKE=1 FS_STEPS=500 \
     sbatch --partition="$PART" -o "$LOGD/fs_smoke_%j.out" -e "$LOGD/fs_smoke_%j.err" \
-        --job-name=fs_smoke --gres=gpu:2 --time=01:00:00 \
+        --job-name=fs_smoke --gres=gpu:2 --time=02:00:00 \
         "$SCRIPT_DIR/17_finesplat_job.bash"
 }
 
