@@ -518,9 +518,23 @@ wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/canada_h100/13_rsync_dataset.sh
 默认落点 `/data/00950754/datasets/ue53_portrait/`（SSD）。**别改到家目录**——只有 51 G，  
 塞满会连 ssh 都登不上。
 
-**断点续传**：rsync 跳过「大小 + mtime 一致」的已完成文件；`--partial-dir=.rsync-partial`  
-把半截文件留在远端隐藏目录，重跑时对单个大文件做块级续传。脚本外层还有重试循环  
+**断点续传**：rsync 跳过「大小 + mtime 一致」的已完成文件；`--partial-dir=.rsync-partial`
+把半截文件留在远端隐藏目录，重跑时对单个大文件做块级续传。脚本外层还有重试循环
 （默认 5 次，退避 20/40/60…s），网络抖动不用人盯。
+
+**传一半终端断了怎么办**：rsync 是本机 WSL 里跑的进程，终端关了就跟着终止——
+**不用找回现场，重跑第 2 条命令即可**，它自己会跳过已传完的文件接着传。
+想查「断之前传到哪了 / 还剩多少」，跑 `--verify` 对拍，它会列出未同步条目数。
+要彻底防这个场景，在 WSL 里开 tmux 再跑（会话独立于终端，断开不杀进程）：
+
+```bash
+tmux new -s rsync                  # WSL 里建会话，在里面跑第 2 条命令
+# Ctrl-B 松手再按 D                # 主动脱离（进程继续跑）
+tmux ls                            # 列出会话
+tmux attach -t rsync               # 重开终端后找回：回到实时进度条画面
+```
+
+tmux 更多用法见「tmux 速查」（§6.6，同一套命令，服务器侧长任务也用它）。
 
 **退出码**：0 成功｜2 参数/环境错｜3 远端空间不足｜4 重试耗尽或连不上｜5 对拍仍有未同步条目。
 
@@ -613,7 +627,7 @@ HF **下载**实测（2026-11-30）：单流 29.9 MB/s、4 并发合计 ~120 MB/
 | `01_verify_env.sbatch` | 体检的提交脚本                                                          |
 | `11_gpu_monitor.py`    | 显卡监控（算力 / 显存 / 温度 / 功耗 / 进程表，远端 pynvml 采样）                       |
 | `12_sa_train.py`       | **SplatAnything 全参训练**（8 卡 NCCL 数据并行，25 万步）                      |
-| `12_sa_train.sbatch`   | 训练的提交脚本（由 `12_sa_train.sh` 调用，torchrun 起 N 进程）                   |
+| `12_sa_train_job.bash` | 训练的 Slurm 作业脚本（由 `12_sa_train.sh` 提交，torchrun 起 N 进程；旧名 `12_sa_train.sbatch`） |
 | `12_sa_train.sh`       | 训练的登录节点入口（start / scene / ls / stat / metrics / stop / tail）     |
 | `13_rsync_dataset.sh`  | **本机→H100 数据集上传**（WSL 里跑，进度条、断点续传、自动重试）                          |
 | `14_download_dl3dv.py` | **H100 上直接下 DL3DV-ALL 数据集**（480P/960P，HF gated，断点续传 + 进度条，见 6.6） |
