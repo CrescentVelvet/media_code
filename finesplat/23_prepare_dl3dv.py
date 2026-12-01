@@ -63,6 +63,10 @@ def frames_from_transforms(t: dict) -> list[dict]:
             raise ValueError(f"transform_matrix 非 4×4: {T.shape}")
         W = np.linalg.inv(A4 @ T @ C_FLIP)
         name = os.path.basename(fr["file_path"])
+        # np.linalg.inv 在 float64 下给第 4 行留 ~1e-16 残差；解析上 w2c 第 4 行
+        # 恒为 [0,0,0,1]，源头清掉，免得进训练 float32 管线放大成 ~6e-8 齐次噪声
+        # （2026-12-01 20 号自检 S1 第 4 行 FAIL 的定位结论）。
+        W[3] = (0.0, 0.0, 0.0, 1.0)
         out.append({
             "file_path": f"images_8/{name}",
             "w2c": W.tolist(),

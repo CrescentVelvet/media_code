@@ -63,10 +63,13 @@ def s1_dataset_contract(cfg) -> None:
               or torch.isnan(ti).any() or torch.isnan(tc).any()))
         mx = float(ic[:, :3, 3].abs().max())
         check(f"nv={nv} 归一化 max|t_ctx|=1", abs(mx - 1.0) < 1e-4, f"{mx:.6f}")
-        # 末行钉 [0,0,0,1]（_w2c_stack_to_c2w 的数值安全处理）
+        # 末行钉 [0,0,0,1]。容差 1e-5：DL3DV 的 w2c 出自 np.linalg.inv，
+        # 第 4 行有 float64 求逆残差（~1e-16），进 float32 管线矩阵乘后放大为 ~6e-8
+        # 齐次噪声（2026-12-01 服务器实测 input/target 同幅）。默认 atol=1e-8 会误报。
         row3 = torch.cat([ic[:, 3], tc[:, 3]])
         check(f"nv={nv} 第 4 行=[0,0,0,1]",
-              torch.allclose(row3, torch.tensor([0.0, 0.0, 0.0, 1.0]).expand_as(row3)))
+              torch.allclose(row3, torch.tensor([0.0, 0.0, 0.0, 1.0]).expand_as(row3),
+                             atol=1e-5))
         # target 的 max|t| 允许 ≤1（数据集只按 context 归一，target 更远属正常外扩）
         mt = float(tc[:, :3, 3].abs().max())
         check(f"nv={nv} target max|t| 有限", mt < 10.0, f"{mt:.3f}")
