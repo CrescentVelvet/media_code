@@ -42,18 +42,21 @@ NEW_ATTENTION = """            if config.training.train_stage == 1:
                 # [stage1-repro] 按 FineSplat stage1.py 口径参数化（patches_x=width//
                 # (patch_size*2)）；公开版硬编码 480x256 对应 patch8，与官方 1-a/1-b
                 # 配置 resize=224 patch=4 不符，直接跑会 RoPE 表长不匹配。
+                # 注意官方 1-a/1-b yaml 只有 resize_h（square_crop 恒真、res_dict 全 224²），
+                # resize_w 仅 1-c stage1.yaml 带；故缺省回退 resize_h，与官方语义一致。
+                _resize_w = config.data.get("resize_w", config.data.resize_h)
                 self.attention2 = PropeDotProductAttention(
                 head_dim=64,
-                patches_x=config.data.resize_w // (config.model.patch_size * 2),
+                patches_x=_resize_w // (config.model.patch_size * 2),
                 patches_y=config.data.resize_h // (config.model.patch_size * 2),
-                image_width=config.data.resize_w, image_height=config.data.resize_h,
+                image_width=_resize_w, image_height=config.data.resize_h,
                 num_register_tokens=self.num_register_tokens)
 
                 self.attention3 = PropeDotProductAttention(
                     head_dim=64,
-                    patches_x=config.data.resize_w // (config.model.patch_size * 4),
+                    patches_x=_resize_w // (config.model.patch_size * 4),
                     patches_y=config.data.resize_h // (config.model.patch_size * 4),
-                    image_width=config.data.resize_w, image_height=config.data.resize_h,
+                    image_width=_resize_w, image_height=config.data.resize_h,
                     num_register_tokens=self.num_register_tokens)"""
 
 API_KEYS_YAML = "wandb: offline-dummy-key-stage1-repro\n"
