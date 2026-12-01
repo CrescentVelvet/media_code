@@ -44,11 +44,12 @@ def patch(txt, ckpt_dir, steps, repl=None):
     return txt
 
 def bucket(txt, views, targets, batch):
+    n = len([x for x in views.split(",") if x.strip()])  # res_dict 必须每桶一条
     txt = re.sub(r"(?m)^(\s*num_views:\s*)\[.*\]", rf"\g<1>[{views}]", txt)
     txt = re.sub(r"(?m)^(\s*target_views:\s*)\[.*\]", rf"\g<1>[{targets}]", txt)
     txt = re.sub(r"(?m)^(\s*batch_size_per_gpu:\s*)\[.*\]", rf"\g<1>[{batch}]", txt)
     txt = re.sub(r"(?m)^(\s*res_dict:\n)(?:\s*- .*\n)+",
-                 lambda m: m.group(1) + "    - [224, 224]\n", txt)
+                 lambda m: m.group(1) + "    - [224, 224]\n" * n, txt)
     return txt
 
 INIT = {"da_model_weights_path": f"'{DA3}'",
