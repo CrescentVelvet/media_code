@@ -230,6 +230,47 @@ Stage 2 · 误差反馈精修 ×4 步（同一 forward 展开，测试期无梯�
 - **2Xplat**（HwasikJeong/2Xplat，`TwoExpertModel`）：双专家——DA3 几何专家 + MVP 外观专家联合训练，像素对齐、SH1、**view-dependent opacity**。
 - **FineSplat 仓**：在 2Xplat 产物之上加 Stage-2 误差反馈 + 端到端两段。
 
+### 3.2b 五段 ↔ 三仓归属，以及结构键的继承关系（逐键核对 commit 886513c）
+
+| 子阶段 | yaml | 归属仓 · `class_name` | 这一段在干什么 |
+|---|---|---|---|
+| 1-a | `app_backbone_pretrain.yaml` | MVP · `model.mvp.MVPModel` | 打外观与高斯头底子，纯 RGB |
+| 1-b | `app_backbone_finetune.yaml` | MVP · `model.mvp_offset.MVPModel` | 加 offset 头、放开 SH1 |
+| 1-c | `train/stage1/stage1.yaml` | **2Xplat** · `src.model.model.TwoExpertModel` | 接几何分支，全链唯一 camera loss |
+| 2 | `stage2.yaml` | **FineSplat** · `src.model.stage1.Stage1Model` | 时序精修 ← 本仓唯一新写的网络 |
+| 3 | `finesplat/end_to_end.yaml` | **FineSplat** · 同 Stage1Model + stage2 | 全放开联合，只验链路 |
+
+**关键事实：`model` 段的结构键五份 yaml 逐键相同**——`dim1 256 / dim2 512 / dim3 1024`、`head_dim 64`、
+`inter_multi 4`、`qk_norm true`、`num_register_tokens 4`、`stage1_nlayer 2 / stage2_nlayer 4 /
+stage3_nlayer 8`、`group_size 2`、`patch_size 4`、`in_channels 12`。所以「FineSplat 换了骨干」这个
+说法是错的：**骨干完全继承，本仓真正新增的只有 Stage-2 那套网络**。差异只在四处：
+
+| 键 | 1-a | 1-b / 1-c / 2 / 3 |
+|---|---|---|
+| `class_name` | `model.mvp.MVPModel` | 各仓自己的（1-b `mvp_offset`、1-c 2Xplat `TwoExpertModel`、2/3 本仓 `Stage1Model`） |
+| `sh_degree` | 0 | 1 |
+| `scale_bias` | −6.9 | −5.5137（= −6.9 + ln4，4 高斯/patch 的面积补偿） |
+| `opacity_bias` | −2.0 | 4.0 |
+| `gaussians_per_patch` | **无此键**（`getattr` 兜底 `patch_size**2 = 16`，4×4 满格） | 4（4×4 块内 2×2 子网格，`gaussian_stride = 2 px`） |
+
+结构细节（三仓通用）：
+
+- **dim**：三档宽度 256 → 512 → 1024，`head_dim 64` 与 dim 解耦 → 头数 dim/64 = 4/8/16；`inter_multi 4`
+  即 FFN 隐层 4×dim；`qk_norm true` 是 QK 上的 `RMSNorm(head_dim)`；LayerNorm eps 1e-5、**全程无 bias**。
+- **Block**：`TransformerBlock` 是 pre-norm——`x = x + attn(ln1(x))`、`x = x + mlp(ln2(x))`。
+  三层合计 `2 + 4 + 8 = 14` 个 Block。
+- **patch**：`patch_size 4` → 224/4 = 56 → 每视角 56² = 3,136 个 patch token；每 token 出
+  `gaussians_per_patch` 个高斯，1-b 起为 4 → 每视角 12,544 高斯、6v 共 75,264。
+- **tokenize**：`Rearrange("b v c (hh ph) (ww pw) -> b (v hh ww) (ph pw c)", ph=pw=4)`
+  → `Linear(in_channels * patch_size**2 = 12×16 = 192 → dim, bias=False)` → `LayerNorm(dim, bias=False)`；
+  再给每个视角前置 `num_register_tokens = 4` 个 register token。
+- **self-attn 三种范围**：stage1 逐帧 `F.scaled_dot_product_attention`（只做帧内，不跨视角）；
+  stage2 分组 `G=2` 的 `PropeDotProductAttention`（PRoPE = 相机投影 + RoPE，注入 `w2c` / `Ks`）；
+  stage3 全视角拼一起做全局 PRoPE。stage2/3 内部**奇偶交替**：偶层 `prope=False`（视角内）、
+  奇层 `prope=True`（跨视角），所以 4 层 = 2+2、8 层 = 4+4。
+- **分辨率链**：56² →(merge `Conv2d(k=2,s=2,groups=dim)`)→ 28²×512 → 14²×1024 →
+  DPT 融 `[256,512,1024]` 三层回 56²×1024 → `LayerNorm(1024) → Linear(1024 → 4×23)`。
+
 ### 3.3 异同逐条（对照笔记 §2/5/12 与三份 yaml 原文）
 
 | 维度 | MVP | 2Xplat | FineSplat |
