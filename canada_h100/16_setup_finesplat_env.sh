@@ -55,7 +55,9 @@ echo "✅ $(python -V 2>&1) @ $(which python)"
 # ---------- 1) CUDA 工具链（gsplat JIT + spconv 需要）：nvcc 12.6 + host gcc 12 ----------
 if [ ! -x "$ENV_PREFIX/bin/nvcc" ]; then
     echo "📦 conda install cuda-nvcc=12.6 + gxx 12"
-    conda install -p "$ENV_PREFIX" -y -c nvidia -c conda-forge \
+    # ⚠️ --override-channels 必加：不加会去解析 defaults（repo.anaconda.com），
+    #    服务器 conda 未接受其 ToS → CondaToSNonInteractiveError 直接退出
+    conda install -p "$ENV_PREFIX" -y --override-channels -c nvidia -c conda-forge \
         "cuda-nvcc=12.6" "cuda-cudart-dev=12.6" "gxx_linux-64=12" 2>&1 | tail -6 || exit 1
 else
     echo "⏭️  nvcc 已在：$($ENV_PREFIX/bin/nvcc --version | tail -1)"
