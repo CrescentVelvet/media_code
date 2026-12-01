@@ -611,8 +611,13 @@ FineSplat 的算法代码在 `../finesplat/`（复现与自检脚本 18~23 号�
 头部对拍）：**直接用 6.6 下好的 DL3DV-ALL-480P 原始 zip**，不下官方 805GB 处理包——
 `images_8/*.png` 逐字节 md5 一致；`w2c = inv(A4 @ transform_matrix @ diag(1,-1,-1))`、
 内参整除 8，转换脚本 `finesplat/23_prepare_dl3dv.py --verify` 用 fixture 钉死（0 误差）。
-已下 1K/4K/8K 三卷共 3037 zip，与官方 `train_scenes.txt` 交集 **2916** 场景；
-再剔除 1 个仅 19 帧的 `186b5645…`（放不进 24/32v 桶）→ **最终训练集 2915 场景**。
+已下 1K/4K/8K 三卷共 3037 zip。转换口径（2026-12-01 全量完成）：
+3037 → 83 个官方清单外空壳/坏 zip 转不出（见下「要点」）→ 成功 2954 →
+**38 个是官方 test 集场景**（38/38 命中 `test_scenes.txt`，混入训练会污染评测，已从
+`train_scenes.txt` 剔除）→ 再剔 1 个 19 帧的 `186b5645…`（**复现阶段保桶剔场景**，保证
+`[6,12,24,32]` 与官方逐键一致）→ **最终 2915 场景**（2916 train∩zip 全成功、du ≈ 212G）。
+裁桶政策（峰哥 2026-12-01 定）：复现阶段**不裁桶**；增训/短数据阶段裁 32/24v 可接受
+（桶是采样旋钮不绑架构，`build_train_config.py` 自动裁）。
 
 ### 完整操作顺序（登录节点 tmux 里，首次全套约 1~2 h）
 
@@ -636,7 +641,8 @@ python 23_prepare_dl3dv.py --verify              # 必须打印「✅ verify 通
 #    断点续跑，Ctrl-C 后重跑同一条即可
 #    对账（实测值，不是估算）：du -sh ... ≈ 212G（不是 320G）；
 #      train/ 目录 2954 个，train_scenes.txt 2915 行（去重 2915，最短 70 帧，四桶全可用）；
-#      累计 1,015,380 帧；11 分卷 10581 zip 全部 size 与 _manifest.json 逐条相等、0 个 .part
+#      2916 = 3037 − 83（失败全在官方清单外）；38 test 已剔；累计 1,015,380 帧；
+#      11 分卷 10581 zip 全部 size 与 _manifest.json 逐条相等、0 个 .part
 
 # 4) 冒烟（2 卡 / 1h / SMOKE 单桶 bs1 / ~500 步，验 DDP + sampler + ckpt 落点）
 cd ../canada_h100
@@ -690,6 +696,12 @@ FS_STEPS=300 ./17_finesplat_train.sh start stage2 1h 4   # 官方 stage2 口径�
 - wandb：`build_train_config.py` 在无 `src/configs/api_keys.yaml` 时整段去掉 train.wandb
   （`init_wandb` 见 conf 无 project 即跳过），指标走 stdout 日志；要传曲线就放 api_keys.yaml
   或显式 `WANDB=auto` 之外再配 key，强制关用 `WANDB=off`。
+- **顺序闸门（2026-12-01 定，详见 `../finesplat/TRAINING_REVIEW.md` §6）**：DL3DV 复现 =
+  本仓两段重训（stage2 20K @4 卡 → e2e 10K @8 卡）。每次 22_train.sh 内部自动过
+  「build_train_config 硬断言 + 20 号七段自检」＝ **S3 配置对齐**（架构键零改动才有此断言通过）；
+  训练后 loss 轨迹 / 留出 PSNR 再与官方 `train/stage2_224res.pt` 对拍 ＝ **S6 收敛对齐**。
+  **复现报告过 GATE 才开 UE 增训**（G0 基线表 → G1；`PHASE=s1_adapt` 届时再写）；
+  任何一关不过先停下来定位，不带病进 UE。
 
 
 
