@@ -76,4 +76,7 @@ print(f"✅ .mat 校验通过：顶层键 {list(k for k in d if not k.startswith
 PY
 fi
 
-echo "🎉 Done. 下一步: python finesplat/build_train_config.py（见 README 训练段）"
+# build_train_config.py 由 22_train.sh 内部调用，无需手动跑；H100 后续步骤见
+# canada_h100/README.md §6.7，本机训练入口是 bash 22_train.sh PHASE=stage2
+echo "🎉 Done. 下一步: python 23_prepare_dl3dv.py --verify && python 23_prepare_dl3dv.py --workers 8"
+echo "   （数据就绪后冒烟: canada_h100/17_finesplat_train.sh smoke；本机直训: bash 22_train.sh）"

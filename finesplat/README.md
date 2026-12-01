@@ -98,8 +98,9 @@ bash finesplat/18_prepare_train_assets.sh          # train 权重 + VGG19 .mat
 python finesplat/19_convert_train_data.py --batch ~/output/da3_portrait_batch_v2 \
   --out-root ~/datasets/finesplat_human_tr --split train \
   --scene-list-out ~/datasets/finesplat_human_tr/train_scenes.txt
-#    （单场景用 --scene <dir>；官方 DL3DV 数据直接解包到 datasets/dl3dv_480 即可跳过本步）
-python finesplat/build_train_config.py             # env 见文件头；只裁桶不改架构
+#    （单场景用 --scene <dir>；官方 DL3DV 数据见 canada_h100/README §6.7 的 23_prepare_dl3dv.py）
+#    build_train_config.py 无需手动跑：22_train.sh（含 21 冒烟）生成配置时内部调用，
+#    env 变量见该脚本文件头；只裁桶不改架构
 FINESPLAT_REPO=~/repos/FineSplat python finesplat/20_selftest_train.py \
   --config ~/repos/FineSplat/src/configs/DL3DV/train/stage2/stage2_human.yaml --require-assets
 bash finesplat/21_train_smoke.sh                   # 20 步真跑（Stage-2 链）；E2E=1 验端到端
