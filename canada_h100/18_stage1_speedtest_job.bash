@@ -20,7 +20,8 @@
 #   - 每轮并行采 nvidia-smi dmon 显存曲线；OOM 不中断驱动，后续桶照跑。
 #
 # 产物：/data/00950754/output/stage1_speedtest/{logs,dmon,yaml,ckpt_*}
-set -uo pipefail
+# 注意：不用 set -u —— mvp env 的 conda activate 脚本引用未定义变量（NVCC_PREPEND_FLAGS）
+set -o pipefail
 
 BASE=/data/00950754/output/stage1_speedtest
 mkdir -p "$BASE/logs" "$BASE/dmon" "$BASE/yaml"
