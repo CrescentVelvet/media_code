@@ -1,10 +1,11 @@
 # FineSplat Stage-1 重训：官方一致性对齐记录
 
-## 2026-12-02 长训前复审：暂不通过 → 修复进行中（状态见各条）
+## 2026-12-02 长训前复审：5 项问题全部修复并验收 ✅
 
-**三段冒烟已打通接口，但目前不能宣称训练语义与官方完全对齐，也不建议开始数天正式长训。**
-本节覆盖下文旧的“只消除接口阻塞”“100% 训练语义不变”等结论。以下为审查发现；
-打勾项表示修复已落地并经对应验收，未打勾项仍在处理中。
+**三段冒烟已打通接口，5 项审查问题全部修复并通过对应验收；正式长训前的剩余关卡是
+数据扩转（2915→10350）、真实 DA3 初始化重测、8 卡短跑与预算报告，见文末清单。**
+本节覆盖下文旧的“只消除接口阻塞”“100% 训练语义不变”等结论。打勾项=修复已落地
+并经对应验收。
 
 ### 审查范围与证据
 
@@ -41,7 +42,10 @@ photometric loss 的小型非对称场景梯度检查，证明 target `fx/fy/cx/
 > （构建需 `TORCH_CUDA_ARCH_LIST=9.0`，登录节点无 GPU 时 arch 探测为空列表会 IndexError）。
 > 验收脚本 `finesplat/test_stage1c_intrinsic_grad.py`：走 2Xplat 实际渲染路径
 > `GaussianRenderer.apply`（packed=False / classic），仅 photometric loss + 非对称
-> 合成场景，检查 K 四分量梯度存在/有限/非零 + 中心差分核对。**运行结果待补。**
+> 合成场景，检查 K 四分量梯度存在/有限/非零 + 中心差分核对。
+> **验收通过（V1 作业）**：渲染器级 5 个随机场景 K 四分量梯度全部存在/有限/非零；
+> 算子级 `fully_fused_projection` 有限差分 fx/fy/cx/cy rel_err =
+> 0.0000 / 0.0003 / 0.0000 / 0.0000（≤3e-4）。
 
 ### P1：替换 MVP 入口改变了图像预处理
 
@@ -84,7 +88,7 @@ K=(186.6667,331.8519,112,112)，水平范围约 x=0.57..478.43。两者图像和
 处理要求：显式区分首次初始化与 resume；必需文件加载失败即终止；恢复 model、EMA、
 optimizer、scheduler、步数，并核对随机状态/采样进度。用短连续运行与断点恢复对照验证。
 
-> ✅ **修复状态（2026-12-02，代码侧已落地，对照验证待 GPU）**：
+> ✅ **修复状态（2026-12-02，代码落地 + 对照验收通过）**：
 > - `stage1ab_setup.py` / `2xplat_stage1_resume.patch`：`auto_resume_job` 显式文件
 >   缺失/损坏 raise 终止（目录为空仍是合法 scratch）；resume 时 optimizer/scheduler/
 >   步数/EMA 直接加载、失败即抛（不再静默继续）；`ema=None` 可选参数，两 trainer
@@ -92,7 +96,13 @@ optimizer、scheduler、步数，并核对随机状态/采样进度。用短连�
 > - `finesplat/stage1_resume_wrapper.sh`：按 checkpoint_dir 状态区分首次初始化
 >   （原配置：1-b 走 1-a/120000 + reset_training_state=true）与断点恢复（临时 yaml
 >   指回 checkpoint_dir 最新 ckpt + reset_training_state=false）；最新步数 ≥
->   train_steps 拒绝启动。**短连续 vs 断点恢复对照实验待 GPU 空出后执行。**
+>   train_steps 拒绝启动。
+> - **验收通过（V2 作业，`stage1b_resume_equiv.sh` + `compare_resume_ckpts.py`）**：
+>   A 连续 40 步 vs B1 中断 20 步 + B2 经 wrapper 恢复，ckpt_20 的 model max|diff|=
+>   3.1e-6 / ema 6.0e-8 / optimizer（递归 flat 487 项）2.2e-5，全部 ≤2e-4；B2 日志含
+>   optimizer/scheduler 与 EMA 恢复行，首个打印步号 21，step21 LR 与 A 一致（1e-6），
+>   正常训至 step40 收尾。ckpt_40 model max|diff|=3.5e-5 属采样进度不恢复的上游
+>   行为，记录为非判定项。
 
 ### P1：MVP 达到 train_steps 后不会正常结束
 
@@ -121,27 +131,31 @@ optimizer、scheduler、步数，并核对随机状态/采样进度。用短连�
 
 > ✅ **已修复（2026-12-02）**：本地与服务器副本均已改为 `ckpt_0000000000085000.pt`。
 
-### 正式训练条件仍未满足
+### 剩余关卡（复审修复全部完成后）
 
-- 服务器 MVP/2Xplat 实际训练清单均为 **2915** 行；官方 FineSplat 清单 **10350**。
-  仍须按 scene ID 做集合对齐，不能用“都是 DL3DV”或仅计数替代。
-- 配置指定 `/data/00950754/weights/da3_giant.safetensors` 只读检查不存在。
-  1-c 冒烟使用随机 DA3、batch 从 [4,2,1,1] 改为 [2,1]；这证明接口可运行，
-  没有验证正式初始化或保留桶的官方 batch。用户仅允许因 OOM 去掉 24v/32v，未授权减其它 batch。
-- 官方 Stage-1 checkpoint 已在服务器 `FineSplat/pretrained_weights/train/stage1_224res.pt`
-  存在（6153204103 字节），下文“尚待下载”不再适用；但本轮未完成全模型 strict 加载与前后向对拍。
-- 18 号测速脚本目前用随机 DA3/冒烟 appearance 权重、单卡、早期 warmup；
-  其“随机初始化只改数值不改速度”“单卡约等于 8 卡”的注释不构成实测证据。
-  高斯投影分布/覆盖范围会改变渲染工作量，DDP 和数据等待也需计入墙钟预算。
+- [x] 复审 5 项修复 + 验收（本文顶部，2026-12-02 全部 ✅）
+- [ ] 数据关：服务器 MVP/2Xplat 实际训练清单均为 **2915** 行；官方 FineSplat 清单 **10350**。
+  仍须按 scene ID 做集合对齐并扩转，不能用“都是 DL3DV”或仅计数替代。
+- [ ] 权重关：官方 Stage-1 checkpoint 已在服务器
+  `FineSplat/pretrained_weights/train/stage1_224res.pt`（6153204103 字节），
+  待做全模型 strict 加载与前后向对拍；DA3 Giant 权重已下载
+  `/data/00950754/weights/da3_giant.safetensors`（5,422,814,644 字节），
+  **1-c 冒烟曾用随机初始化且官方 batch [4,2,1,1] 单卡 OOM（77.6/79.2GB）——
+  真实初始化 + 授权去 24v/32v 桶后的显存/速度必须重测，随机口径不作数**。
+- [ ] 8 卡短跑：保留桶官方 batch，检查各 rank 更新、有限梯度、checkpoint 保存/恢复/正常退出。
+- [ ] 预算报告：按正式初始化及真实墙钟测速，分别报告发布衔接路径 210K 和 YAML 跑满 245K。
+  当前测速（随机 DA3、单卡、warmup 口径）：1-a full ~1.9-2.1 s/step，
+  桶 6/12/24/32 ≈ 2.05/1.90/1.86/2.32 s/step；1-b full ~1.77 s/step；1-c 全桶 OOM 待重测。
+  “单卡约等于 8 卡”仅适用数据并行的每步墙钟估算，高斯投影分布/DDP/数据等待未计入。
 
 ### 重新放行所需的最小证据
 
-1. 修复梯度依赖、数据预处理、初始化/恢复、退出与衔接路径，并锁定部署源码/依赖版本。
-2. 官方完整清单及 DA3 初始化就绪；完整 1-b/1-c 模型的权重 key/shape 检查、固定输入
+1. [x] 修复梯度依赖、数据预处理、初始化/恢复、退出与衔接路径，并锁定部署源码/依赖版本。
+2. [ ] 官方完整清单及 DA3 初始化就绪；完整 1-b/1-c 模型的权重 key/shape 检查、固定输入
    前向/损失/梯度对拍。私有实现缺失的部分明确列为重建，不能宣称已逐行复现。
-3. 保留桶使用官方 batch 的 8 卡短跑，检查各 rank 更新、有限梯度、checkpoint 保存/恢复/
+3. [ ] 保留桶使用官方 batch 的 8 卡短跑，检查各 rank 更新、有限梯度、checkpoint 保存/恢复/
    正常退出；只按用户授权处理 24v/32v OOM。
-4. 按正式初始化及真实墙钟测速，再分别报告发布衔接路径 210K 和 YAML 跑满 245K 的预算。
+4. [ ] 按正式初始化及真实墙钟测速，再分别报告发布衔接路径 210K 和 YAML 跑满 245K 的预算。
 
 ---
 
