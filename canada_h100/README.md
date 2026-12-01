@@ -611,7 +611,8 @@ FineSplat 的算法代码在 `../finesplat/`（复现与自检脚本 18~23 号�
 头部对拍）：**直接用 6.6 下好的 DL3DV-ALL-480P 原始 zip**，不下官方 805GB 处理包——
 `images_8/*.png` 逐字节 md5 一致；`w2c = inv(A4 @ transform_matrix @ diag(1,-1,-1))`、
 内参整除 8，转换脚本 `finesplat/23_prepare_dl3dv.py --verify` 用 fixture 钉死（0 误差）。
-已下 1K/4K/8K 三卷共 3037 zip，与官方 `train_scenes.txt` 交集 **2916** 场景。
+已下 1K/4K/8K 三卷共 3037 zip，与官方 `train_scenes.txt` 交集 **2916** 场景；
+再剔除 1 个仅 19 帧的 `186b5645…`（放不进 24/32v 桶）→ **最终训练集 2915 场景**。
 
 ### 完整操作顺序（登录节点 tmux 里，首次全套约 1~2 h）
 
@@ -627,16 +628,15 @@ source /data/00950754/envs/activate_finesplat.sh
 # 2) 训练资源（train/stage1_224res.pt 6.15GB + stage2 + VGG .mat 535MB；迪拜直连 ~4 分钟）
 cd ../finesplat && bash 18_prepare_train_assets.sh
 
-# 3) DL3DV 数据转换（产物 ~320GB 落 /data/sata/00950754/dl3dv/dl3dv_480_fs）
+# 3) DL3DV 数据转换（已完成，产物 212G 落 /data/sata/00950754/dl3dv/dl3dv_480_fs）
 python 23_prepare_dl3dv.py --verify              # 必须打印「✅ verify 通过」
-#    快路径：先只转 30 个场景（~10 分钟）就够冒烟/测步速——
-#    22_train.sh 只检查 train_scenes.txt 存在，不校验行数；
-#    每个 DL3DV 场景 384 帧，[6,12,24,32] 全桶都撑得住
-python 23_prepare_dl3dv.py --workers 8 --limit 30
-#    全量 2916 场景放 tmux 后台继续排（断点续跑，与 limit 产物共存）：
-python 23_prepare_dl3dv.py --workers 8           # Ctrl-C 后重跑同一条
-#    对账：du -sh /data/sata/00950754/dl3dv/dl3dv_480_fs ≈ 320G；
-#    train_scenes.txt 行数 = 成功+跳过场景数
+#    ⚠️ _verify/ 有残留会走断点续跑直接 skip、不打对拍数值 —— 重跑前先 rm -rf <out>/_verify
+#    ⚠️ 必须用 conda env 的 python（系统 python3 无 numpy）
+#    全量转换（已跑完，2026-12-01）：python 23_prepare_dl3dv.py --workers 8
+#    断点续跑，Ctrl-C 后重跑同一条即可
+#    对账（实测值，不是估算）：du -sh ... ≈ 212G（不是 320G）；
+#      train/ 目录 2954 个，train_scenes.txt 2915 行（去重 2915，最短 70 帧，四桶全可用）；
+#      累计 1,015,380 帧；11 分卷 10581 zip 全部 size 与 _manifest.json 逐条相等、0 个 .part
 
 # 4) 冒烟（2 卡 / 1h / SMOKE 单桶 bs1 / ~500 步，验 DDP + sampler + ckpt 落点）
 cd ../canada_h100
@@ -674,6 +674,15 @@ FS_STEPS=300 ./17_finesplat_train.sh start stage2 1h 4   # 官方 stage2 口径�
 - **登录节点禁重 CPU**：全量转换放 tmux、workers 别超 8~12；大任务优先 sbatch。
 - DL3DV 场景 384 帧 → 官方全集桶 `[6,12,24,32]` 可用（自有 32 帧数据只有 `[2,6,12,24]`，
   别拿本机冒烟结论套服务器配置）；`20_selftest_train.py` 在 DRY 阶段自动按最短场景裁桶。
+  实测不必盲信 384：2915 场景里 **最短 70 帧、最长 450 帧、p50 = 343**，四桶都能撑住；
+  被剔除的 `186b5645…` 只有 19 帧。
+- **DL3DV 数据完整性 = size 级全绿，但无 sha256**（2026-12-01 实测）：11 分卷 10581 zip，
+  盘上字节数与 `_manifest.json` **逐条相等 10581/10581**、0 个 `.part`、11 分卷各抽 1 例
+  `zipfile.testzip()` 全 OK。**manifest 里没有 sha256 字段**，所以只能说"size + zip CRC 级完整"。
+- **转换 fail 不等于下载缺**：3037 个三卷 zip 有 83 个转不出来（0 张 png，或只有 1 个
+  `transforms.json`），逐条查 size 与 manifest **完全一致** → 上游 HF 原样如此，不是截断。
+  这 83 个全部落在"3037 − 官方 10350 清单 = 121 个"里（官方清单本来就是筛过的）；
+  `23_prepare_dl3dv.py` 会打印具体失败原因（`no transforms.json` / `N png missing`）。
 - 环境版本口径与 WSL 对齐：python 3.11 / torch 2.8.0（服务器 cu126 vs WSL cu128，
   nvcc 同档 12.6）；gsplat 1.5.3 缺 API 时 16 号自动改装 QitaoZhao fork；
   glm 头复用 SA 的 `repos/glm_src`。
