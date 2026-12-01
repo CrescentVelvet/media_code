@@ -59,7 +59,7 @@ cmd_start() {
     SA_RUNDIR="${SA_RUNDIR:-}" \
     SA_RESUME="${SA_RESUME:-0}" \
     sbatch --gres="gpu:${gpus}" --time="$t" \
-        --job-name=sa_train "$SCRIPT_DIR/12_sa_train_job.bash"
+        --job-name=sa_train "$SCRIPT_DIR/10_sa_train_job.bash"
 }
 
 cmd_scene() {

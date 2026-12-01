@@ -77,7 +77,7 @@ python3 11_gpu_monitor.py --jobid <ID>  # 锁定某个作业，它没了就干�
 - 通用、跨机可跑的训练 / 推理 / 数据处理 → **算法目录**
 - `h100a011` 分区、隐藏队列、登录节点无 GPU、`sbatch`/`squeue`/`scancel`、8 卡 DDP 启动、集群路径 → **本目录**
 - 两边都要时：训练主体留算法目录，本目录只放**提交入口 + 集群特化包装**（薄壳调用算法目录脚本），不复制训练代码
-- **`12_sa_train.py` 是历史例外，不迁移**——它是早期专门为蓝区 H100 写的训练本体（8 卡 DDP、集群路径焊死），就地保留。**此后新写的训练脚本一律放算法目录**，本目录不再新增训练本体
+- **`10_sa_train.py`（原 `12_sa_train.py`）是历史例外，不迁移**——它是早期专门为蓝区 H100 写的训练本体（8 卡 DDP、集群路径焊死），就地保留。**此后新写的训练脚本一律放算法目录**，本目录不再新增训练本体
 
 **代码只在本机改**（`C:\code\media_code`），峰哥手动 `git push`；服务器上 `git pull` 下来再运行，不在服务器上改代码或提交。
 
@@ -409,10 +409,10 @@ zero_grad → forward → gsplat 渲染 → MSE 光度 loss → backward
 梯度走下去，几百步后模型就发散。
 
 **6. 启动方式固定为 `torchrun --standalone --nnodes=1 --nproc_per_node=$NGPU`**，  
-`NGPU` 取自 `SLURM_GPUS_ON_NODE`。不要改回 `python 12_sa_train.py`——单进程模式下  
+`NGPU` 取自 `SLURM_GPUS_ON_NODE`。不要改回 `python 10_sa_train.py`——单进程模式下  
 `init_process_group` 会退化成 world_size=1，8 张卡只有一张真正在算。
 
-## 4.5 训练内容：`12_sa_train.py`
+## 4.5 训练内容：`10_sa_train.py`
 
 ### 跑的是什么
 
@@ -626,8 +626,8 @@ HF **下载**实测（2026-11-30）：单流 29.9 MB/s、4 并发合计 ~120 MB/
 | `01_verify_env.py`     | 环境体检：GPU / gsplat JIT / 渲染 / 反传                                  |
 | `01_verify_env.sbatch` | 体检的提交脚本                                                          |
 | `11_gpu_monitor.py`    | 显卡监控（算力 / 显存 / 温度 / 功耗 / 进程表，远端 pynvml 采样）                       |
-| `12_sa_train.py`       | **SplatAnything 全参训练**（8 卡 NCCL 数据并行，25 万步）                      |
-| `12_sa_train_job.bash` | 训练的 Slurm 作业脚本（由 `12_sa_train.sh` 提交，torchrun 起 N 进程；旧名 `12_sa_train.sbatch`） |
+| `10_sa_train.py`       | **SplatAnything 全参训练**（8 卡 NCCL 数据并行，25 万步）                      |
+| `10_sa_train_job.bash` | 训练的 Slurm 作业脚本（由 `12_sa_train.sh` 提交，torchrun 起 N 进程；旧名 `12_sa_train.sbatch` → `12_sa_train_job.bash`） |
 | `12_sa_train.sh`       | 训练的登录节点入口（start / scene / ls / stat / metrics / stop / tail）     |
 | `13_rsync_dataset.sh`  | **本机→H100 数据集上传**（WSL 里跑，进度条、断点续传、自动重试）                          |
 | `14_download_dl3dv.py` | **H100 上直接下 DL3DV-ALL 数据集**（480P/960P，HF gated，断点续传 + 进度条，见 6.6） |

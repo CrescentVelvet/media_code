@@ -4,7 +4,7 @@
 torchrun 起 N 个进程，每张卡一份模型副本；各 rank 读不同的场景，前向 + 反传
 后由 NCCL all-reduce 平均梯度，rank0 统一落盘快照。
 
-    torchrun --standalone --nproc_per_node=8 12_sa_train.py \
+    torchrun --standalone --nproc_per_node=8 10_sa_train.py \
         --iters 250000 --res 504 --n-views 8 --train-scope all
 
 数据：默认取官方仓 examples/ 下的真实场景（aerial / indoor / object / pano /

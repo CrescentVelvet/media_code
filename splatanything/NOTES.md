@@ -190,7 +190,7 @@ ZipSplat“模糊但头更像”先作几何对照假设。结构验收通过才
 - SA 本机 commit `b518996` 的 `src/models/models/rasterization.py`：12 通道为
   quat4/scale3/opacity1/DC residual3/weight1，中心直接由教师深度反投影；合并后 opacity
   为 sum(w*w)/sum(w)。增加纹理不能只在该输出后补通道，渲染与合并接口都需修改。
-- **训练状态更新**：本仓已有 `canada_h100/12_sa_train.py` 的可导前向、functional merge、
+- **训练状态更新**：本仓已有 `canada_h100/10_sa_train.py` 的可导前向、functional merge、
   gsplat 渲染、参数范围选择和分布式训练。当前源码 `slice_views` 取同批 source/target，
   损失为输入视角重渲染 MSE。本次只读代码及本地运行记录，未检查服务器实时作业或重验梯度；
   不应再说“本仓只有推理”，也不能把它称为本文 textured 2DGS 或跨身份 held-out 训练已通过。

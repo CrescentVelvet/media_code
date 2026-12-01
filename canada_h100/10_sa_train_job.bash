@@ -73,6 +73,6 @@ cd /data/00950754/code/media_code/canada_h100
 
 # 单节点独立启动：--standalone 让 torchrun 自建 rendezvous，不依赖外部服务
 torchrun --standalone --nnodes=1 --nproc_per_node="$NGPU" \
-    "$SCRIPT_DIR/12_sa_train.py" "${ARGS[@]}"
+    "$SCRIPT_DIR/10_sa_train.py" "${ARGS[@]}"
 
 echo "end=$(date -Is)"
