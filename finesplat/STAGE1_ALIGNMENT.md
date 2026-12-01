@@ -56,11 +56,28 @@
 - **适配**：`stage1ab_setup.py` 精确字符串替换为参数化版本（公式与 FineSplat 一致），
   一次性备份 `model/mvp.py.bak_stage1`，幂等标记 `[stage1-repro]`，锚文本缺失即拒改。
 
-### A4. 1-c（2Xplat 侧）——待办
+### A4. 1-c（2Xplat 侧）——已完成（2026-12-01 冒烟通过）
 
-公开 2Xplat `model.py:681-685` 高斯头为 16 高斯/补丁 `[368,1024]`，官方
+公开 2Xplat `model.py` 高斯头为 16 高斯/补丁 `[368,1024]`，官方
 `stage1_224res.pt` 为 `[92,1024]`（`gpp=4`）；且无 `_image_offset_version` 识别。
-适配方案与 A2 同一转换链，源码关③执行时落地并做官方权重 strict 加载验收。
+
+- **适配**：`patches/2xplat_stage1c_offset.patch`（201 行增、14 行改，仅 `src/model/model.py`）：
+  ① `TwoExpertModel` 读 `config.model.gaussians_per_patch`，派生 `gaussian_side/stride`，
+  注册 `_image_offset_version` buffer；② decoder 输出维按布局分支（offset = gpp×23=92）；
+  ③ `AppearanceExpert._decode_gaussians` 分支：offset 布局走 depth+image_offset 解码
+  （`_compute_offset_rays` 逐行移植 FineSplat stage1.py:505-544；opacity bias 用 out-of-place，
+  与官方 TTO 口径一致）；④ `_expand_gaussian_head` 逐行移植（与 mvp_offset 同一逻辑），
+  MVP ckpt 加载时 1-a 转换 / 1-b 直通。**公开布局路径（无 gpp 配置）逐字不变**。
+- **对拍**：`test_stage1c_conversion.py`（WSL 实测通过）——两方法与 FineSplat 官方实现
+  逐元素一致（rays 4 组随机相机 + 转换 3 正例 1 反例）。
+- **冒烟**（1×H100，配置只改运行字段；bs [4,2,1,1]→[2,1]、裁 6v/12v 桶、DA3 权重置空）：
+  3 步全链出数（l2/psnr/trans/rot/intrinsics/opacity 全 loss 项）、ckpt step 2/3 保存、
+  落盘头布局 (92,1024)+marker=1；1-b 冒烟 ckpt 直通加载（无 Converted、无 missing keys）。
+  ⚠️ DA3-Giant 随机初始化显存 77GB/80GB（optimizer 状态占大头），单卡 80GB 冒烟需 bs 减半；
+  intrinsics_loss 1e11 为随机权重预期垃圾值。2Xplat 的 VGG19 .mat 需放
+  `pretrained_weights/`（已复用 MVP 下载，md5 校验一致）。
+- **遗留验收**：官方 `stage1_224res.pt` + `da3_giant.safetensors` 下载后做 strict 加载验证
+  （1-b 直通已验证同一格式，属补强）。正式 1-c 训练 8 卡 bs [4,2,1,1] 显存口径待测速确认。
 
 ## 配置保真（数据关前置）
 
