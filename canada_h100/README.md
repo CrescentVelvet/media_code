@@ -2,7 +2,7 @@
 
 > 本目录只描述**蓝区 H100 集群**，不是黄区普通服务器的部署说明。SplatAnything 的黄区运行见 `splatanything/README.md`，蓝区 SA 专用落点与 LGTM 小试见 `splatanything/README_H100.md`。
 
-> 账号 `00950754` · 登录 `ssh h100` · 实测记录 2026-11-13
+> 账号 `00950754` · 登录 `ssh h100` · 实测记录 2026-11-13  
 > 节点 8×H100 PCIe 80GB · 192 核 · 1.35T 内存
 
 ## ⭐ 最常用命令（先看这里）
@@ -13,17 +13,17 @@ cd /data/00950754/code/media_code/canada_h100
 chmod +x *.sh *.py    # 首次在新 clone 里必做，否则 ./12_sa_train.sh 报 Permission denied（见坑 4）
 ```
 
-| 我要做什么 | 命令 |
-|---|---|
-| **起训练（8 卡 DDP）** | `./12_sa_train.sh start` — 8 卡 / 168h / 全参微调 SplatAnything / 25 万步 |
-| **看卡（常驻监控）** | `python3 11_gpu_monitor.py` — 显存 MEM + 算力 UTIL + 进程表，1s 刷新，**只有 Ctrl-C 能退** |
-| 看队列 + 显卡快照 | `./12_sa_train.sh stat` |
-| 跟训练日志 | `./12_sa_train.sh tail` |
-| **逐卡指标汇总** | `./12_sa_train.sh metrics` — 各 rank 的 loss / 步速 / 显存 / util / 功耗 |
-| **停止训练** | `./12_sa_train.sh stop` → **再跑 `./12_sa_train.sh ls` 复查** |
-| 关掉某一个作业 | `scancel <JOBID>`；按名批量 `scancel --name=sa_train` |
-| **传数据上来** | 本机 WSL：`13_rsync_dataset.sh --dry-run` 看清单，去掉 `--dry-run` 正式传（见 6.5 节） |
-| **下 DL3DV 数据集** | 服务器上 `./14_download_dl3dv.py --jobs 8` — 480P 755 GiB / 960P 2.7 TiB，落 `/data/sata`，约 1.9h / 7h（见 6.6 节） |
+| 我要做什么            | 命令                                                                                                       |
+| ---------------- | -------------------------------------------------------------------------------------------------------- |
+| **起训练（8 卡 DDP）** | `./12_sa_train.sh start` — 8 卡 / 168h / 全参微调 SplatAnything / 25 万步                                       |
+| **看卡（常驻监控）**     | `python3 11_gpu_monitor.py` — 显存 MEM + 算力 UTIL + 进程表，1s 刷新，**只有 Ctrl-C 能退**                              |
+| 看队列 + 显卡快照       | `./12_sa_train.sh stat`                                                                                  |
+| 跟训练日志            | `./12_sa_train.sh tail`                                                                                  |
+| **逐卡指标汇总**       | `./12_sa_train.sh metrics` — 各 rank 的 loss / 步速 / 显存 / util / 功耗                                         |
+| **停止训练**         | `./12_sa_train.sh stop` → **再跑 `./12_sa_train.sh ls` 复查**                                                |
+| 关掉某一个作业          | `scancel <JOBID>`；按名批量 `scancel --name=sa_train`                                                         |
+| **传数据上来**        | 本机 WSL：`13_rsync_dataset.sh --dry-run` 看清单，去掉 `--dry-run` 正式传（见 6.5 节）                                   |
+| **下 DL3DV 数据集**  | 服务器上 tmux 里跑 `./14_download_dl3dv.py --jobs 8` — 480P 755 GiB / 960P 2.7 TiB，落 `/data/sata`，约 1.9h / 7h（见 6.6 节） |
 
 **最省心的用法：监控开一个终端常驻，另一个终端随便折腾。**
 
@@ -56,10 +56,10 @@ python3 11_gpu_monitor.py --once      # 只打一次，适合脚本里取数
 python3 11_gpu_monitor.py --jobid <ID>  # 锁定某个作业，它没了就干等、不换台
 ```
 
-> ⚠️ **停止两步走**：`stop` 只 `scancel` 当前作业，跑完一定再 `ls` 复查一次，
+> ⚠️ **停止两步走**：`stop` 只 `scancel` 当前作业，跑完一定再 `ls` 复查一次，  
 > 若还有 RUNNING 就带 JOBID 再停一遍。详见 §4.4。
 >
-> ⚠️ **登录节点没有 GPU**，`nvidia-smi` 报 `Failed to initialize NVML` 是正常的。看卡一律用
+> ⚠️ **登录节点没有 GPU**，`nvidia-smi` 报 `Failed to initialize NVML` 是正常的。看卡一律用  
 > `python3 11_gpu_monitor.py`（它会自己 `srun` 进计算节点采样）。
 >
 > ⚠️ `stop` **只 `scancel` 作业，不杀任何本地进程**。监控是常驻的，与作业生命周期解耦。
@@ -73,6 +73,7 @@ python3 11_gpu_monitor.py --jobid <ID>  # 锁定某个作业，它没了就干�
 **通用训练脚本放各自算法目录**（`splatanything/`、`da3_human/`、`vggt_human/` …），按 AGENTS.md 的编号规范写 `00_setup_env.sh` / `01_download_models.sh` / `02_run_inference.sh`。
 
 判断标准：**换台机器还能不能跑**——
+
 - 通用、跨机可跑的训练 / 推理 / 数据处理 → **算法目录**
 - `h100a011` 分区、隐藏队列、登录节点无 GPU、`sbatch`/`squeue`/`scancel`、8 卡 DDP 启动、集群路径 → **本目录**
 - 两边都要时：训练主体留算法目录，本目录只放**提交入口 + 集群特化包装**（薄壳调用算法目录脚本），不复制训练代码
@@ -80,7 +81,7 @@ python3 11_gpu_monitor.py --jobid <ID>  # 锁定某个作业，它没了就干�
 
 **代码只在本机改**（`C:\code\media_code`），峰哥手动 `git push`；服务器上 `git pull` 下来再运行，不在服务器上改代码或提交。
 
-服务器上的代码位置：`/data/00950754/code/media_code/canada_h100/`（本仓 clone，跟着 git 走）。
+服务器上的代码位置：`/data/00950754/code/media_code/canada_h100/`（本仓 clone，跟着 git 走）。  
 下面所有 `cd` 都指这里；脚本内部一律用 `$(dirname $0)` 解析自身目录，**不硬编码绝对路径**。
 
 ## 快速开始
@@ -96,15 +97,15 @@ sbatch 01_verify_env.sbatch                 # 环境体检（约 1 分钟）
 
 ## 一、环境已建好
 
-| 项 | 值 |
-|---|---|
-| 路径 | `/data/00950754/envs/splatanything`（7.7 G） |
-| 激活 | `source /data/00950754/envs/activate_splatanything.sh` |
-| Python | 3.11.18 |
-| PyTorch | 2.7.1+cu126 |
-| numpy | 1.26.4（**必须 <2**，SplatAnything 要求） |
-| gsplat | 1.5.2（JIT 编译已验证：81.5 s 首次，之后走缓存 0.5 s） |
-| CUDA 工具链 | cuda-nvcc 12.6 + conda gcc 12.4（系统只有 gcc 13、无 nvcc） |
+| 项        | 值                                                      |
+| -------- | ------------------------------------------------------ |
+| 路径       | `/data/00950754/envs/splatanything`（7.7 G）             |
+| 激活       | `source /data/00950754/envs/activate_splatanything.sh` |
+| Python   | 3.11.18                                                |
+| PyTorch  | 2.7.1+cu126                                            |
+| numpy    | 1.26.4（**必须 <2**，SplatAnything 要求）                     |
+| gsplat   | 1.5.2（JIT 编译已验证：81.5 s 首次，之后走缓存 0.5 s）                 |
+| CUDA 工具链 | cuda-nvcc 12.6 + conda gcc 12.4（系统只有 gcc 13、无 nvcc）    |
 
 **为什么环境建在 `/data/00950754/envs/` 而不是 `/data/conda/envs/`**：共享 conda 整个目录只读，`conda create -n` 会失败。必须用 `-p <前缀>` 建到自己的目录。
 
@@ -156,6 +157,7 @@ squeue -a -u $(whoami)
 ### 坑 2：`sacct` / `sstat` 查不到历史
 
 `slurmdbd` 记账服务未运行，`sacctmgr list assoc` 是 0 条记录。所以：
+
 - 任务结束后**查不到**耗时、退出码、峰值显存
 - **对策：日志里自己打全**（时间戳、显存、loss、最终指标）
 
@@ -172,20 +174,20 @@ srun --jobid=<JOBID> --overlap -n1 nvidia-smi # 看正在跑的任务的 GPU
 
 ### 坑 4：`./11_gpu_monitor.py` 报 Permission denied
 
-`bash: ./11_gpu_monitor.py: Permission denied` = 文件没有执行位。**不是脚本坏了**，
+`bash: ./11_gpu_monitor.py: Permission denied` = 文件没有执行位。**不是脚本坏了**，  
 `python3 11_gpu_monitor.py` 照样能跑。
 
-为什么会出现：本仓两边都设了 `core.fileMode=false`（AGENTS.md §11，避免 `chmod` 造出
-假 mode change 导致 pull 冲突），代价是**执行位不随 git 传播**——从本机 pull 到
+为什么会出现：本仓两边都设了 `core.fileMode=false`（AGENTS.md §11，避免 `chmod` 造出  
+假 mode change 导致 pull 冲突），代价是**执行位不随 git 传播**——从本机 pull 到  
 服务器、或在新 clone 里，`100644` 的脚本一律没有 `x`。
 
 ```bash
 chmod +x *.sh *.py        # 手动补
 ```
 
-服务器落点（`/data/00950754/code/media_code`）已装 `.git/hooks/fixperm`，由
-`post-checkout` / `post-merge` / `post-rewrite` 三个钩子触发，在 pull / checkout /
-rebase 后自动给 `canada_h100/` 下带 shebang 的 `.sh` / `.py` 补执行位，不用再手工 chmod。
+服务器落点（`/data/00950754/code/media_code`）已装 `.git/hooks/fixperm`，由  
+`post-checkout` / `post-merge` / `post-rewrite` 三个钩子触发，在 pull / checkout /  
+rebase 后自动给 `canada_h100/` 下带 shebang 的 `.sh` / `.py` 补执行位，不用再手工 chmod。  
 钩子是 `.git/hooks/` 里的**本地文件，不入库**——换新 clone 要重新装一份：
 
 ```bash
@@ -204,8 +206,8 @@ done
 
 ### 4.1 训练：`12_sa_train.sh`
 
-作业形态：**单节点 8 卡，torchrun 起 8 个进程，NCCL 数据并行**。每个 rank 读一个真实场景
-（`examples/` 下 `aerial` / `indoor` / `object` / `pano` / `rig` / `street`，8 个 rank 按序轮转），
+作业形态：**单节点 8 卡，torchrun 起 8 个进程，NCCL 数据并行**。每个 rank 读一个真实场景  
+（`examples/` 下 `aerial` / `indoor` / `object` / `pano` / `rig` / `street`，8 个 rank 按序轮转），  
 每步 `all-reduce` 平均梯度后各自 `optimizer.step()`，快照只在 rank0 写。
 
 ```bash
@@ -222,28 +224,28 @@ cd /data/00950754/code/media_code/canada_h100
 
 `start` 的参数位：`[gpus] [hours] [scope]`，默认 `8 168h all`。
 
-**规模与预算**：全参 9.42 亿参数（encoder + gs_head + 冻结的几何先验），
-每 rank 稳态显存 **18.6 GiB 已用 / 65.9 GiB 预留**，实测 `util 100%`、`约 270~300 W/卡`、
+**规模与预算**：全参 9.42 亿参数（encoder + gs_head + 冻结的几何先验），  
+每 rank 稳态显存 **18.6 GiB 已用 / 65.9 GiB 预留**，实测 `util 100%`、`约 270~300 W/卡`、  
 `1.18 s/step`。8 卡 25 万步约 **82 小时**，落在 168h 时限内自然结束，不续期。
 
-**任务致死只有两种原因**：跑完（退出码 0）或外部 `scancel`。丢卡、OOM 都会直接退出并
+**任务致死只有两种原因**：跑完（退出码 0）或外部 `scancel`。丢卡、OOM 都会直接退出并  
 在 `.out` 里留 traceback，不会静默重试。
 
 环境变量（全部 `SA_` 前缀）：
 
-| 变量 | 默认 | 说明 |
-|---|---|---|
-| `SA_SCENE` | 空 | 单场景 `images/` 目录；给了就 8 卡共用 |
-| `SA_SCENES` | 空 | 逗号分隔多场景；空 = `examples/` 下 6 个按 rank 轮转 |
-| `SA_RES` | `504` | 分辨率，**必须是 14 的倍数**（patch size） |
-| `SA_NVIEWS` | `8` | 每步视角数（场景图多时等间隔均匀抽样到这个数） |
-| `SA_ROTATE` | `500` | 每 N 步轮换一次视角窗口 |
-| `SA_ITERS` | `250000` | 总步数，跑完自然结束 |
-| `SA_LR` | `1e-5` | 学习率 |
-| `SA_SCOPE` | `all` | `all` 全参 / `gshead` 只解码头 |
-| `SA_CKPT_EVERY` | `20000` | 快照间隔（写 `<rundir>/ckpt.pt`，覆盖式） |
-| `SA_RESUME` | `0` | `1` = 从 `<rundir>/ckpt.pt` 续训 |
-| `SA_SEED` | `1234` | 随机种子 |
+| 变量              | 默认       | 说明                                     |
+| --------------- | -------- | -------------------------------------- |
+| `SA_SCENE`      | 空        | 单场景 `images/` 目录；给了就 8 卡共用             |
+| `SA_SCENES`     | 空        | 逗号分隔多场景；空 = `examples/` 下 6 个按 rank 轮转 |
+| `SA_RES`        | `504`    | 分辨率，**必须是 14 的倍数**（patch size）         |
+| `SA_NVIEWS`     | `8`      | 每步视角数（场景图多时等间隔均匀抽样到这个数）                |
+| `SA_ROTATE`     | `500`    | 每 N 步轮换一次视角窗口                          |
+| `SA_ITERS`      | `250000` | 总步数，跑完自然结束                             |
+| `SA_LR`         | `1e-5`   | 学习率                                    |
+| `SA_SCOPE`      | `all`    | `all` 全参 / `gshead` 只解码头               |
+| `SA_CKPT_EVERY` | `20000`  | 快照间隔（写 `<rundir>/ckpt.pt`，覆盖式）         |
+| `SA_RESUME`     | `0`      | `1` = 从 `<rundir>/ckpt.pt` 续训          |
+| `SA_SEED`       | `1234`   | 随机种子                                   |
 
 ### 4.2 监控：`11_gpu_monitor.py`
 
@@ -262,13 +264,13 @@ python3 11_gpu_monitor.py --log mon.jsonl    # 顺带落盘
 
 **跟随规则**（不加 `--jobid` 时）：扫 `squeue` 找一个 **RUNNING 且分到 GPU** 的作业，按 `(GPU 张数, 作业号)` 倒序取第一个。所以：
 
-| 你的操作 | 监控的反应 |
-|---|---|
+| 你的操作             | 监控的反应                                    |
+| ---------------- | ---------------------------------------- |
 | 作业结束 / `scancel` | 采样器报 `STEP CANCELLED` → 转「等待中」，**进程不退出** |
-| 提交新作业 | 最多 `--rescan` 秒后自动接上新作业 |
-| `sbatch` 别的作业 | 同样自动接上；同时在跑就跟 GPU 多的那个 |
-| 采样器崩 / 环境失效 | 退避重试（2s→30s 封顶），**进程不退出** |
-| `Ctrl-C` | 唯一能结束监控的操作 |
+| 提交新作业            | 最多 `--rescan` 秒后自动接上新作业                  |
+| `sbatch` 别的作业    | 同样自动接上；同时在跑就跟 GPU 多的那个                   |
+| 采样器崩 / 环境失效      | 退避重试（2s→30s 封顶），**进程不退出**                |
+| `Ctrl-C`         | 唯一能结束监控的操作                               |
 
 > ⚠️ `--jobid` 是**锁定**语义：那个 ID 不在 RUNNING 就一直等，绝不偷偷换到别的作业。要「跟着当下占 GPU 的作业」就别加这个参数。
 
@@ -305,6 +307,7 @@ python3 11_gpu_monitor.py --log mon.jsonl    # 顺带落盘
 
 > `MEM%` 是**真实占用率**（已用/总量）。NVML 另有一个 `memory util`（显存控制器忙闲）字段，和占用率是两回事、并排看极易混淆，所以**表格里不显示**了，但 `--log` 的 jsonl 里仍保留 `mem_util`，需要时自己取。
 
+
 **为什么不用 nvitop**：nvitop 的本体（`cli.py` / `tui/`）是 **GPL-3.0**，抄进仓库会传染整个项目；它的 API 层（`nvitop/api/`）虽是 Apache-2.0，但它依赖 `nvmlInit()` 直连 NVML，而**本集群登录节点没有 NVML**（`nvmlInit()` 报 `NVMLError_Unknown`）。两个理由一起决定了：**学它的原理，不抄它的代码**。
 
 **架构：远端常驻采样器 + 本地渲染。**
@@ -327,6 +330,7 @@ python3 11_gpu_monitor.py --log mon.jsonl    # 顺带落盘
 ⚠️ **计算节点的非交互 shell 没有 `python`**（`which python` → exit 127）。远端命令串必须先 `source` 环境脚本，默认 `/data/00950754/envs/activate_splatanything.sh`，可用 `--env-script` 改。改了环境路径没同步会看到「远端采样器已退出」，脚本会把远端 stderr 最后 3 行拼进提示。
 
 **取数路径**（自动选）：
+
 1. 已在计算节点（有 `SLURM_JOB_ID`）→ 直接本地 `pynvml`
 2. 在登录节点 → `srun --jobid=<ID> --overlap -n1` 起远端采样器（借用已有作业的资源切片，不重新排队）
 3. 加 `--native` → 退回 `nvidia-smi -lms` 流式模式（无 pynvml 时的兜底，8 卡相邻行间隔约 2 ms，全程 CPU 占用极低）
@@ -340,7 +344,7 @@ cd /data/00950754/code/media_code/canada_h100
 ./12_sa_train.sh start
 ```
 
-看到 `Submitted batch job <JOBID>` 就是提交成功。等 30~60 秒（8 个进程要各自加载 1322 个
+看到 `Submitted batch job <JOBID>` 就是提交成功。等 30~60 秒（8 个进程要各自加载 1322 个  
 张量），然后：
 
 ```bash
@@ -371,27 +375,27 @@ scancel --name=sa_train                  # 按作业名批量停（sbatch 里的
 scontrol show job <JOBID> | grep -i time # 确认到期时间
 ```
 
-**确认真的停了**：`squeue -a -u $USER` 输出为**空**，且 `./12_sa_train.sh stat` 的显卡那段
+**确认真的停了**：`squeue -a -u $USER` 输出为**空**，且 `./12_sa_train.sh stat` 的显卡那段  
 回落到 `0% / 个位数 W / 0 GiB`。两个条件都满足才算停干净（GPU 显存释放有几十秒延迟，别急）。
 
 ### 4.4 DDP 实现要点（改脚本前必读）
 
-**1. 只用 6 个真实场景给 8 个 rank 分**，`scene_path = scenes[rank % len(scenes)]`。
-所以 rank0 与 rank6、rank1 与 rank7 读同一个场景——日志里这两对 loss 会完全相同，
+**1. 只用 6 个真实场景给 8 个 rank 分**，`scene_path = scenes[rank % len(scenes)]`。  
+所以 rank0 与 rank6、rank1 与 rank7 读同一个场景——日志里这两对 loss 会完全相同，  
 这是**梯度同步生效的证据**，不是 bug。
 
-**2. 梯度按 128 MB 分桶 all-reduce**，不能一次性 `all_reduce` 全参梯度（9.4 亿参数 ≈ 7.5 GiB
-的梯度缓冲），否则显存峰值会顶穿。实现用 `torch._utils._flatten_dense_tensors` /
-`_unflatten_dense_tensors` 做桶内拍平与还原，每桶 `all_reduce(SUM)` 后 `div_(world_size)`
+**2. 梯度按 128 MB 分桶 all-reduce**，不能一次性 `all_reduce` 全参梯度（9.4 亿参数 ≈ 7.5 GiB  
+的梯度缓冲），否则显存峰值会顶穿。实现用 `torch._utils._flatten_dense_tensors` /  
+`_unflatten_dense_tensors` 做桶内拍平与还原，每桶 `all_reduce(SUM)` 后 `div_(world_size)`  
 取平均。
 
-**3. NCCL 句柄必须用物理卡号，不能用 local_rank**。`CUDA_VISIBLE_DEVICES` 只影响 torch，
-**NVML / `nvidia-smi` 完全不认它**（实测 CVD=1 时 `--query-gpu` 仍输出全部 8 行，且
-`out[0]` 恒为物理卡 0）。所以日志里的 util/功耗要走 `phys_gpu(local_rank)` 映射回物理号再取句柄。
+**3. NCCL 句柄必须用物理卡号，不能用 local_rank**。`CUDA_VISIBLE_DEVICES` 只影响 torch，  
+**NVML / `nvidia-smi` 完全不认它**（实测 CVD=1 时 `--query-gpu` 仍输出全部 8 行，且  
+`out[0]` 恒为物理卡 0）。所以日志里的 util/功耗要走 `phys_gpu(local_rank)` 映射回物理号再取句柄。  
 这条坑在旧版一卡一进程时曾让 8 卡日志全线读到卡 0 的数。
 
-**4. 快照只在 rank0 写，并且前后各一道 `dist.barrier()`**。`ckpt.pt` 是覆盖式的（全参
-1 份约 11.3 GB），`--resume` 从它恢复；所有 rank 的 optimizer 状态由 DDP 保证一致，
+**4. 快照只在 rank0 写，并且前后各一道 `dist.barrier()`**。`ckpt.pt` 是覆盖式的（全参  
+1 份约 11.3 GB），`--resume` 从它恢复；所有 rank 的 optimizer 状态由 DDP 保证一致，  
 只存 rank0 即可。
 
 **5. 每步顺序不能改**：
@@ -401,11 +405,11 @@ zero_grad → forward → gsplat 渲染 → MSE 光度 loss → backward
         → sync_grads（NCCL all-reduce 平均）→ clip_grad_norm → opt.step
 ```
 
-`sync_grads` 必须在 `opt.step()` 之前、`clip_grad_norm` 之前，否则各 rank 会用不同的
+`sync_grads` 必须在 `opt.step()` 之前、`clip_grad_norm` 之前，否则各 rank 会用不同的  
 梯度走下去，几百步后模型就发散。
 
-**6. 启动方式固定为 `torchrun --standalone --nnodes=1 --nproc_per_node=$NGPU`**，
-`NGPU` 取自 `SLURM_GPUS_ON_NODE`。不要改回 `python 12_sa_train.py`——单进程模式下
+**6. 启动方式固定为 `torchrun --standalone --nnodes=1 --nproc_per_node=$NGPU`**，  
+`NGPU` 取自 `SLURM_GPUS_ON_NODE`。不要改回 `python 12_sa_train.py`——单进程模式下  
 `init_process_group` 会退化成 world_size=1，8 张卡只有一张真正在算。
 
 ## 4.5 训练内容：`12_sa_train.py`
@@ -418,32 +422,32 @@ zero_grad → forward → gsplat 渲染 → MSE 光度 loss → backward
           → NCCL all-reduce 平均梯度 → AdamW
 ```
 
-学生网络 `GaussianWorldMirror`（全参 9.42 亿）+ 冻结的几何先验 `GeometryWorldMirror`。
+学生网络 `GaussianWorldMirror`（全参 9.42 亿）+ 冻结的几何先验 `GeometryWorldMirror`。  
 数据是 `SplatAnything/examples/` 下 6 个真实场景的图片，**不需要额外准备数据集**。
 
 固定 **25 万步**（约 1.18 s/step → 约 82 小时）后自然结束。
 
 ### 实测数据（2026-11-14，8×H100 PCIe，DDP）
 
-| 项 | 8 卡 DDP 全参 | 2 卡 DDP 全参 | 1 卡全参（旧一卡一进程） |
-|---|---|---|---|
-| 可训参数 | 942,046,860 | 同 | 同 |
-| 显存（已用/预留） | 18.6 / 65.9 GiB | 18.6 / 65.9 GiB | 63.6 峰值 |
-| NVML 单卡占用 | 68.5 / 81.5 GiB | — | 63.6 GiB |
-| util | **100%**（8 卡全满） | 100% | 100% |
-| 功耗 | 235~301 W/卡 | 321~323 W/卡 | — |
-| 步速 | 1184~1187 ms/step | 1000 ms/step | 963 ms |
-| loss | 0.0080 → 0.00364（30 步短测） | → 0.0024 | → 0.00637 |
+| 项         | 8 卡 DDP 全参               | 2 卡 DDP 全参      | 1 卡全参（旧一卡一进程） |
+| --------- | ------------------------ | --------------- | ------------- |
+| 可训参数      | 942,046,860              | 同               | 同             |
+| 显存（已用/预留） | 18.6 / 65.9 GiB          | 18.6 / 65.9 GiB | 63.6 峰值       |
+| NVML 单卡占用 | 68.5 / 81.5 GiB          | —               | 63.6 GiB      |
+| util      | **100%**（8 卡全满）          | 100%            | 100%          |
+| 功耗        | 235~301 W/卡              | 321~323 W/卡     | —             |
+| 步速        | 1184~1187 ms/step        | 1000 ms/step    | 963 ms        |
+| loss      | 0.0080 → 0.00364（30 步短测） | → 0.0024        | → 0.00637     |
 
 `gshead` 范围（只训解码头，≈33M 参数）更快更省：426 ms/step。
 
 ### 视角窗口是怎么定的
 
-`build_views` 会读**全部**图片（object 23 张、rig 150 张），但全参训练时 encoder 激活随
-视角数线性涨，23 视角就能把 80G 卡撑爆。所以 `--n-views` 对真实场景也生效：按等间隔
+`build_views` 会读**全部**图片（object 23 张、rig 150 张），但全参训练时 encoder 激活随  
+视角数线性涨，23 视角就能把 80G 卡撑爆。所以 `--n-views` 对真实场景也生效：按等间隔  
 **均匀抽帧**，既保住 360° 覆盖又把激活压回预算。日志会打 `视角抽样 23 → 8`。
 
-视角窗口每 `--rotate-every`（默认 500）步在场景内换一组，窗口起始位按 `n_all // n_views`
+视角窗口每 `--rotate-every`（默认 500）步在场景内换一组，窗口起始位按 `n_all // n_views`  
 步进，保证 360° 都被覆盖到。
 
 ### 日志长什么样
@@ -456,20 +460,19 @@ zero_grad → forward → gsplat 渲染 → MSE 光度 loss → backward
 [rank0/gpu0] step     20/250000｜loss 0.003378（EMA 0.005037，best 0.003378）｜1184 ms/step｜0.84 it/s｜剩 249980 步 / 约 82.2 h｜显存 18.6/65.9 GiB｜util 100%｜  235W｜α 0.973
 ```
 
-每行都带 `util` 和功耗是**故意的**：外部 `nvidia-smi` 看到的是一回事，训练日志里逐步打印
-util/功耗是另一回事 —— 后者是「这个 rank 此刻真在算」的直接证据，且按物理卡号取值，
+每行都带 `util` 和功耗是**故意的**：外部 `nvidia-smi` 看到的是一回事，训练日志里逐步打印  
+util/功耗是另一回事 —— 后者是「这个 rank 此刻真在算」的直接证据，且按物理卡号取值，  
 不会被 `CUDA_VISIBLE_DEVICES` 骗。
 
 ### 为什么现在用 DDP
 
-一卡一进程（8 份互不相关的副本）原来是为了「每张卡都有负载」。但那本质上是 8 个独立实验，
+一卡一进程（8 份互不相关的副本）原来是为了「每张卡都有负载」。但那本质上是 8 个独立实验，  
 不是一次训练。改成 DDP 后：
 
 - 8 个 rank 共享同一份模型状态，等效 batch 是单卡的 8 倍，梯度是真平均过的；
-- 每步多出一次梯度 all-reduce（本机 PCIe 互联，实测 22.8 GB/s，见 §5），8 卡实测
+- 每步多出一次梯度 all-reduce（本机 PCIe 互联，实测 22.8 GB/s，见 §5），8 卡实测  
   1184 ms/step vs 2 卡 1000 ms，**额外开销约 18%**，换来的是真正的一次训练而不是八次；
 - 容错变差（一个 rank 挂全组退出），但换来的是可复现、可续训、指标有意义的单条训练曲线。
-
 
 ## 五、GPU 拓扑（影响多卡策略）
 
@@ -493,8 +496,8 @@ util/功耗是另一回事 —— 后者是「这个 rank 此刻真在算」的�
 
 ## 6.5 上传数据集：`13_rsync_dataset.sh`
 
-Windows 侧没有 `rsync`，脚本必须**在 WSL 里跑**（首次会自动把
-`C:\Users\wangyufeng\.ssh\id_ed25519_h100` 拷进 WSL 并 `chmod 600`，
+Windows 侧没有 `rsync`，脚本必须**在 WSL 里跑**（首次会自动把  
+`C:\Users\wangyufeng\.ssh\id_ed25519_h100` 拷进 WSL 并 `chmod 600`，  
 因为 `/mnt/c` 上的私钥权限是 0777，ssh 会直接拒用）。
 
 ```bash
@@ -511,12 +514,12 @@ wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/canada_h100/13_rsync_dataset.sh
 ... 13_rsync_dataset.sh --verify
 ```
 
-默认源 `D:\dataset\训练数据\第一批UE渲染数据-53组`（约 122 G，53 包共 6.75 万文件），
-默认落点 `/data/00950754/datasets/ue53_portrait/`（SSD）。**别改到家目录**——只有 51 G，
+默认源 `D:\dataset\训练数据\第一批UE渲染数据-53组`（约 122 G，53 包共 6.75 万文件），  
+默认落点 `/data/00950754/datasets/ue53_portrait/`（SSD）。**别改到家目录**——只有 51 G，  
 塞满会连 ssh 都登不上。
 
-**断点续传**：rsync 跳过「大小 + mtime 一致」的已完成文件；`--partial-dir=.rsync-partial`
-把半截文件留在远端隐藏目录，重跑时对单个大文件做块级续传。脚本外层还有重试循环
+**断点续传**：rsync 跳过「大小 + mtime 一致」的已完成文件；`--partial-dir=.rsync-partial`  
+把半截文件留在远端隐藏目录，重跑时对单个大文件做块级续传。脚本外层还有重试循环  
 （默认 5 次，退避 20/40/60…s），网络抖动不用人盯。
 
 **退出码**：0 成功｜2 参数/环境错｜3 远端空间不足｜4 重试耗尽或连不上｜5 对拍仍有未同步条目。
@@ -525,23 +528,25 @@ wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/canada_h100/13_rsync_dataset.sh
 
 **在服务器上下，不要在本机下。** 2026-11-30 实测同一 HF 公开文件：
 
-| 环节 | 本机 | H100 |
-|---|---|---|
-| HF 下载（单流 30 s） | 0.49 MB/s（10808）；直连完全不通 | **29.9 MB/s** |
-| HF 下载（4 并发） | — | **~120 MB/s** |
-| 本机 → H100 上传 | **1.0 MB/s**（200 MB 传 103 s） | — |
+长任务放 tmux 里跑，ssh 断连不影响下载（用法见下方「tmux 速查」）。
+
+| 环节             | 本机                           | H100          |
+| -------------- | ---------------------------- | ------------- |
+| HF 下载（单流 30 s） | 0.49 MB/s（10808）；直连完全不通      | **29.9 MB/s** |
+| HF 下载（4 并发）    | —                            | **~120 MB/s** |
+| 本机 → H100 上传   | **1.0 MB/s**（200 MB 传 103 s） | —             |
 
 两套分辨率都是 11 个分卷 `1K…11K`、10,581 个 zip：
 
-| 数据集 | 总量 | H100 @120 MB/s | 落点 |
-|---|---|---|---|
-| `DL3DV-ALL-480P` | 810.8 GB（755.1 GiB） | 约 1.9 h（单流 7.5 h） | `/data/sata/…/DL3DV-ALL-480P` |
-| `DL3DV-ALL-960P` | 3,015.0 GB（2,807.9 GiB） | 约 7 h（单流 28 h） | `/data/sata/…/DL3DV-ALL-960P` |
+| 数据集              | 总量                      | H100 @120 MB/s    | 落点                            |
+| ---------------- | ----------------------- | ----------------- | ----------------------------- |
+| `DL3DV-ALL-480P` | 810.8 GB（755.1 GiB）     | 约 1.9 h（单流 7.5 h） | `/data/sata/…/DL3DV-ALL-480P` |
+| `DL3DV-ALL-960P` | 3,015.0 GB（2,807.9 GiB） | 约 7 h（单流 28 h）    | `/data/sata/…/DL3DV-ALL-960P` |
 
 本机要 7–19 天，而且下完再传上来还要 9.4 天——"本机下完再传"这条路不成立。
 
-> ⚠️ **两套数据的 zip 文件名完全相同**（场景 hash，如 `1K/001dccbc….zip`），只有内容不同
-> （同一场景 56.5 MB vs 210.5 MB）。**绝不能放同一目录**。脚本已把输出目录按 repo 名自动推导，
+> ⚠️ **两套数据的 zip 文件名完全相同**（场景 hash，如 `1K/001dccbc….zip`），只有内容不同  
+> （同一场景 56.5 MB vs 210.5 MB）。**绝不能放同一目录**。脚本已把输出目录按 repo 名自动推导，  
 > 且目标目录 `_manifest.json` 记录的 repo 不一致时直接拒跑。
 
 数据集是 **gated(auto)**，两个 repo 要**分别**点 Agree。token 配一次就通用：
@@ -560,13 +565,29 @@ chmod +x 14_download_dl3dv.py      # 新 clone 里必做
 
 `--repo` 接受分辨率短名（`480P` / `960P`）或完整 repo id（`DL3DV/DL3DV-ALL-960P`），省略即 480P。
 
-- **默认落点 `/data/sata/00950754/dl3dv/<repo名>`**（HDD，107 T）。`/data` 只剩 733 GiB，
+- **默认落点 `/data/sata/00950754/dl3dv/<repo名>`**（HDD，107 T）。`/data` 只剩 733 GiB，  
   连 480P 都装不下，更别说 960P 的 2.7 TiB。HDD 写 179 MB/s 不是瓶颈，下载才是。
-- 断点：`<name>.zip.part` + `Range` 续传，Ctrl-C / 断网 / 关机后重跑同一条命令即可；
+- 断点：`<name>.zip.part` + `Range` 续传，Ctrl-C / 断网 / 关机后重跑同一条命令即可；  
   清单缓存 `_manifest.json`（按 repo 隔离），上游更新才需要 `--refresh`。
-- 收尾核对：`--dry-run` 打印「已完成 X，还需 Y」，X + Y 等于该数据集总量就是齐了，
+- 收尾核对：`--dry-run` 打印「已完成 X，还需 Y」，X + Y 等于该数据集总量就是齐了，  
   且不会多下一个字节。
 - `--jobs` 从 8 起；进度条速率掉到 30 MB/s 以下说明被上游限流，调回 4 再观察。
+
+### tmux 速查（长任务防断连）
+
+ssh 断连不影响 tmux 里的进程，重连后 attach 回原会话即可看到实时进度条：
+
+```bash
+tmux new -s dl3dv        # 建会话，在里面跑下载命令
+# Ctrl-B 松手再按 D      # 脱离（进程继续跑）
+tmux ls                  # 列出所有会话
+tmux attach -t dl3dv     # 断连重登后找回：回到上次的画面
+tmux kill-session -t dl3dv   # 用完关掉
+exit                     # 会话里退出命令也行
+```
+
+- 会话名随意（`-s dl3dv`），不用 tmux 直接挂后台也行：`nohup ./14_download_dl3dv.py --jobs 8 > /tmp/dl3dv.log 2>&1 &`，看进度 `tail -f /tmp/dl3dv.log`（`--plain` 单行输出更适合重定向）。
+- 找不到会话、或想确认"断连这段时间有没有在跑"：直接 `./14_download_dl3dv.py --repo 960P --dry-run`——它按磁盘上的 zip + `.part` 算进度，与进程状态无关，是最可靠的对账方式。
 
 ## 七、网络
 
@@ -579,22 +600,22 @@ pip install --index-url https://download.pytorch.org/whl/cu126 torch
 
 HF 直连可用（0.069 s），**不需要镜像**。GitHub 直连 0.034 s。
 
-HF **下载**实测（2026-11-30）：单流 29.9 MB/s、4 并发合计 ~120 MB/s；`hf-mirror.com` 26.6 MB/s 单流，
+HF **下载**实测（2026-11-30）：单流 29.9 MB/s、4 并发合计 ~120 MB/s；`hf-mirror.com` 26.6 MB/s 单流，  
 跟直连一个水平但没有任何优势，直接下官方源即可。
 
 ## 八、文件清单
 
-| 文件 | 用途 |
-|---|---|
-| `00_setup_env.sh` | 建 conda 环境（可改 `ENV_NAME` / `PY_VER` / `TORCH_VER` 复用） |
-| `activate_env.sh` | 环境激活脚本（含 gcc 别名、glm、arch 设置） |
-| `01_verify_env.py` | 环境体检：GPU / gsplat JIT / 渲染 / 反传 |
-| `01_verify_env.sbatch` | 体检的提交脚本 |
-| `11_gpu_monitor.py` | 显卡监控（算力 / 显存 / 温度 / 功耗 / 进程表，远端 pynvml 采样） |
-| `12_sa_train.py` | **SplatAnything 全参训练**（8 卡 NCCL 数据并行，25 万步） |
-| `12_sa_train.sbatch` | 训练的提交脚本（由 `12_sa_train.sh` 调用，torchrun 起 N 进程） |
-| `12_sa_train.sh` | 训练的登录节点入口（start / scene / ls / stat / metrics / stop / tail） |
-| `13_rsync_dataset.sh` | **本机→H100 数据集上传**（WSL 里跑，进度条、断点续传、自动重试） |
+| 文件                     | 用途                                                               |
+| ---------------------- | ---------------------------------------------------------------- |
+| `00_setup_env.sh`      | 建 conda 环境（可改 `ENV_NAME` / `PY_VER` / `TORCH_VER` 复用）            |
+| `activate_env.sh`      | 环境激活脚本（含 gcc 别名、glm、arch 设置）                                     |
+| `01_verify_env.py`     | 环境体检：GPU / gsplat JIT / 渲染 / 反传                                  |
+| `01_verify_env.sbatch` | 体检的提交脚本                                                          |
+| `11_gpu_monitor.py`    | 显卡监控（算力 / 显存 / 温度 / 功耗 / 进程表，远端 pynvml 采样）                       |
+| `12_sa_train.py`       | **SplatAnything 全参训练**（8 卡 NCCL 数据并行，25 万步）                      |
+| `12_sa_train.sbatch`   | 训练的提交脚本（由 `12_sa_train.sh` 调用，torchrun 起 N 进程）                   |
+| `12_sa_train.sh`       | 训练的登录节点入口（start / scene / ls / stat / metrics / stop / tail）     |
+| `13_rsync_dataset.sh`  | **本机→H100 数据集上传**（WSL 里跑，进度条、断点续传、自动重试）                          |
 | `14_download_dl3dv.py` | **H100 上直接下 DL3DV-ALL 数据集**（480P/960P，HF gated，断点续传 + 进度条，见 6.6） |
-| `STORAGE.md` | 存储策略详解 |
-| `README.md` | 本文件 |
+| `STORAGE.md`           | 存储策略详解                                                           |
+| `README.md`            | 本文件                                                              |
