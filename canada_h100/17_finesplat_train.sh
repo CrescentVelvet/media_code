@@ -27,6 +27,10 @@ set -eo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MY_ROOT=/data/00950754
 LOGD=$MY_ROOT/logs
+# ⚠️ 本集群 sbatch 要求命令行显式 --partition（file 内 #SBATCH -p 不被接受，
+#    报 "Choose exactly one server partition with --partition=<server>"）；
+#    分区名可用 FS_PARTITION 覆盖（sinfo 可查）
+PART="${FS_PARTITION:-h100a011}"
 
 need_login_node() {
     if [ -n "${SLURM_JOB_ID:-}" ]; then
@@ -52,7 +56,7 @@ cmd_start() {
     [ -f "$data" ] || { echo "❌ 缺 $data —— 先跑 finesplat/23_prepare_dl3dv.py 全量转换"; exit 1; }
     echo "提交: phase=$phase gpus=$gpus time=$t run=fs_${phase}_$RANDOM"
     FS_PHASE="$phase" FS_NPROC="$gpus" FS_SMOKE=0 \
-    sbatch --job-name="fs_${phase}" --gres="gpu:${gpus}" --time="$t" \
+    sbatch --partition="$PART" --job-name="fs_${phase}" --gres="gpu:${gpus}" --time="$t" \
         "$SCRIPT_DIR/17_finesplat_job.bash"
 }
 
@@ -61,7 +65,7 @@ cmd_smoke() {
     [ -f "$MY_ROOT/envs/activate_finesplat.sh" ] || { echo "❌ 先跑 16_setup_finesplat_env.sh"; exit 1; }
     echo "提交冒烟: 2 卡 / 1h / SMOKE(单桶 bs1) / ~500 步"
     FS_PHASE="${FS_PHASE:-stage2}" FS_NPROC=2 FS_SMOKE=1 FS_STEPS=500 \
-    sbatch --job-name=fs_smoke --gres=gpu:2 --time=01:00:00 \
+    sbatch --partition="$PART" --job-name=fs_smoke --gres=gpu:2 --time=01:00:00 \
         "$SCRIPT_DIR/17_finesplat_job.bash"
 }
 

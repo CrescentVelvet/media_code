@@ -660,6 +660,11 @@ FS_STEPS=300 ./17_finesplat_train.sh start stage2 1h 4   # 官方 stage2 口径�
 
 ### 要点与坑
 
+- **sbatch 必须命令行显式 `--partition`**（2026-12-01 实测）：只写 file 内 `#SBATCH -p h100a011` 会被拒
+  （`sbatch: error: Choose exactly one server partition with --partition=<server>`）。
+  17 号入口已改为 `sbatch --partition="${FS_PARTITION:-h100a011}" ...`；`12_sa_train.sh` 尚未跟进，
+  下次提交若报同错，照抄加 `--partition` 即可。分区是每用户隐藏分区 `h100a011_u_00950754`
+  的父分区，`squeue` 看不到自己作业要 `squeue -a`（历史坑，见 11-13 日志）。
 - **数据落点三处要对齐**（已内置，改路径需同步改）：`23_prepare_dl3dv.py` 默认
   `--out /data/sata/00950754/dl3dv/dl3dv_480_fs` = `17_finesplat_job.bash` 的
   `FINESPLAT_TRAIN_DATA` = `17_finesplat_train.sh` 前置检查的 scene_list 路径。
