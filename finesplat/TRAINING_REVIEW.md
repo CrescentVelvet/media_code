@@ -46,30 +46,35 @@
 
 ### 1.3 训练时一个 step 吃多少图
 
-**不是固定喂 N 张图**——每步喂多少由四桶配置决定，四桶写在 `stage2.yaml:45–47`（stage1 系列只有 target_views/batch 略有差异，`num_views` 同为 `[6,12,24,32]`）：
+**不是固定喂 N 张图**——每步喂多少由桶配置决定。重训的 Stage-1 链三段 yaml 是**两套桶**（`num_views` 都是 `[6,12,24,32]`，只有 target/batch 不同 **[yaml]**）：
 
 ```yaml
-training:                          # stage2.yaml:44–52
+training:                          # 1-a/1-b：MVP 仓 app_backbone_{pretrain,finetune}.yaml:63-69
   num_views:          [6, 12, 24, 32]   # context 视角数
-  target_views:       [6,  6,  6,  1]   # target 视角数
-  batch_size_per_gpu: [4,  2,  1,  1]   # 每桶的 batch/GPU
+  target_views:       [6,  6,  8,  4]   # target 视角数
+  batch_size_per_gpu: [32, 16, 8,  8]   # 每桶的 batch/GPU
   res_dict:           [[224,224]] × 4   # 四桶统一 224²，桶不改分辨率
+
+training:                          # 1-c：2Xplat 仓 stage1/stage1.yaml:59-61（与 stage2.yaml:45-47 同口径）
+  num_views:          [6, 12, 24, 32]
+  target_views:       [6,  6,  6,  1]
+  batch_size_per_gpu: [4,  2,  1,  1]
 ```
 
 **抽样机制**：`BatchedSampler.__iter__` 每次 yield 前先 `rng.integers(pool_size)` 逐维抽特征（`batched_sampler.py:114`），视角数就是其中一个特征维——即**每个 batch 独立等概率抽一个桶**，不是按固定比例轮转、也不是「先 6v 后 24v」的课程式切换。桶只改变这一步的 context/target 数与 batch size，表示、分辨率、loss 全不变。
 
-| 桶 | context | target | 每样本图数 | batch/GPU | 4 卡每步图数 | 帧窗口 min_dist–max_dist |
+| 桶 | context | target | 每样本图数 | batch/GPU | 8 卡每步图数 | 帧窗口 min_dist–max_dist |
 |---|---|---|---|---|---|---|
-| 6v | 6 | 6（不与 input 重叠） | 12 | 4 | 16×12 = **192** | 30–50 |
-| 12v | 12 | 6 | 18 | 2 | 8×18 = 144 | 50–100 |
-| 24v | 24 | 6 | 30 | 1 | 4×30 = 120 | 100–150 |
-| 32v | 32 | 1 | 33 | 1 | 4×33 = 132 | 150–200 |
+| 6v | 6 | 6 | 12 | 32 | 256×12 = **3072** | 30–50 |
+| 12v | 12 | 6 | 18 | 16 | 128×18 = 2304 | 50–100 |
+| 24v | 24 | 8 | 32 | 8 | 64×32 = 2048 | 100–150 |
+| ~~32v~~ | 32 | 4 | 36 | 8 | 64×36 = 2304 | 150–200 |
 
 - **处理分辨率**：一律 resize 到 **224×224**（`square_crop: true`，`resize_h/w: 224` **[yaml]**）。480×270 是存储分辨率，不是计算分辨率；四桶 `res_dict` 完全相同，桶扩容不涨价分辨率。
-- 一次 step 的全局图数 = batch/GPU × 卡数 × (context+target)，**随桶在 120–192 张之间跳**。写死「每步 N 张」是错的，估显存要按最重的 6v 桶（192 张）留余量。
-- 序列选择：context 在窗口内 `uniform` 等间隔取，target `random`，`target_has_input: false`（本仓两段训练 **[yaml]**）；`reverse_input_prob: 0.5` 随机反序输入。
-- 帧数门槛（坑）：`min_dist = min(dist_lo, n_frames-1)` 必须 ≥ `nv+tv-1`（target 不重叠时）。**自有 DA3 场景 32 帧 → 32 桶不可用**（33 > 31），只能进 [6,12,24]；`build_train_config.py` 按 scene_list 最短帧数自动裁桶。
-- **裁桶决策（2026-12-01 定）**：复现阶段**保四桶、剔场景**——放不进 24/32v 桶的短场景直接剔出 scene_list（DL3DV 只丢了 1 个 `186b5645…`），保证 `[6,12,24,32]` 与官方配置逐键一致，否则复现结论不纯。**增训/短数据阶段裁桶可接受**（峰哥口径：剔除 32/24v 桶无妨——桶只是采样旋钮，不与架构/权重形状绑定；UE 路线 §5.2 本来就只按 [6,12,24] 桶造数据）。裁桶由 `build_train_config.py` 自动完成，不手改 yaml。
+- 一次 step 的全局图数 = batch/GPU × 卡数 × (context+target)，**1-a/1-b 随桶在 2048–3072 张之间跳**（1-c 按 [4,2,1,1]×8 卡为 240–384 张）。写死「每步 N 张」是错的，估显存按最重的 6v 桶留余量。
+- 序列选择：context 在窗口内 `uniform` 等间隔取，target `random`；Stage-1 三段 `target_has_input: true` **[yaml]**（target 可与 input 重叠，context 也渲染受监督）；`reverse_input_prob: 0.5` 随机反序输入。
+- 帧数门槛：`min_dist = min(dist_lo, n_frames-1)` 必须 ≥ `max(nv,tv)−1`（`target_has_input: true` 分支；stage2 的不重叠分支才是 nv+tv−1，`dynamic_dataset.py:112-117`）。32 帧自有场景在 1-a/1-b 下恰能进 32v 桶（max(32,4)−1 = 31 ≤ 31）——只是该桶已放弃，用不到。
+- **32v 桶放弃（2026-12-01 定）**：**H100（80GB）上 OOM【实测】**；官方全程 NVIDIA **B200（单卡 192GB 显存）[A.2]**，硬件余量不在一个量级。重训与增训统一按 **[6,12,24]** 三桶，`build_train_config.py` 自动裁桶，不手改 yaml。这是对「复现逐键一致」的**唯一硬件豁免**——桶只是采样旋钮，不与架构/权重形状绑定，[6,12,24] 下产物仍与官方逐 tensor 可比。原「保四桶、剔场景」决策随之作废：DL3DV 保全 2915 场景口径不变，短场景由裁桶逻辑自然处理。
 
 ### 1.4 官方处理包细节与对拍链
 
@@ -82,7 +87,7 @@ training:                          # stage2.yaml:44–52
 
 1. **位姿约定**：必须是 **OpenCV w2c**（+z 朝前）。判据一行：`dot(R[:,2], C/|C|) < 0`（相机在物体外侧）。COLMAP 导出是 w2c/OpenCV 可直接用；Blender/UE/端侧管线多为 OpenGL c2w，需右乘 `diag(1,-1,-1)` 翻轴再求逆（端侧 180° 坑 → NOTES 坑 11）。NeRF 式 transforms.json（c2w/OpenGL）用 DL3DV 同款 `inv(A4 @ T @ C)`，**但 A4 以该数据集 `applied_transform` 字段为准，逐数据集枚举验证**，不能照抄。
 2. **内参与图配套**：fx/fy/cx/cy 必须对应 `w/h` 声明的那个分辨率；存 1080p 就写 1080p 内参。数据集若提供多档缩放图（images_2/4/8），选哪档都行，内参跟着除。**先去畸变**（DL3DV 官方没做，是他们口径；我们自有针孔采集不用管；手机/运动相机必须离线 undistort 后再导内参）。
-3. **帧数与基线**：序列帧数要撑得起目标桶（6v 桶最低要能摆下 min_dist 窗口；32 帧短序列只能 [6,12,24] 且窗口被裁）。相机轨迹要有足够基线——`_FRAME_DIST` 的 min_dist 下限（6v 要 ≥30 帧跨度）意味着**三脚架小转盘式采集可能凑不出合法窗口**。
+3. **帧数与基线**：序列帧数要撑得起目标桶（6v 桶最低要能摆下 min_dist 窗口；Stage-1 门槛 = `max(nv,tv)−1`，32v 桶已放弃见 §1.3）。相机轨迹要有足够基线——`_FRAME_DIST` 的 min_dist 下限（6v 要 ≥30 帧跨度）意味着**三脚架小转盘式采集可能凑不出合法窗口**。
 4. **单位尺度无关**：数据集侧会做 `_normalize_poses_to_input_frame`（平移到均值相机系 → 转平均朝向 → 除 max|t|，`dataset_utils.py:163`，与推理侧 `_shared_scene_normalization` 已 200 组对拍差 0），米制/任意单位都行，**只要同场景内一致**。
 5. **内容域**：论文全部是纹理丰富的室内外视频。人物特写（纹理少、对称、弱基线）是训练分布外，增训正是为此——但【推测】无文档依据，需自有评测说话。
 
