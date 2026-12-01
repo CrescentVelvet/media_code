@@ -26,9 +26,11 @@
 用法（服务器，~/code/media_code/finesplat 下）：
   python 23_prepare_dl3dv.py --verify                     # 先跑 fixture 对拍自测
   python 23_prepare_dl3dv.py --src /data/sata/00950754/dl3dv/DL3DV-ALL-480P \
-      --out /data/00950754/dl3dv/dl3dv_480 \
+      --out /data/sata/00950754/dl3dv/dl3dv_480_fs \
       --scenes-file /tmp/train_scenes.txt --workers 16 [--limit N]
 仅依赖 stdlib + numpy。断点续跑：json 存在且帧数一致即跳过。
+默认 --out 与 canada_h100/17_finesplat_* 的 FINESPLAT_TRAIN_DATA 一致（sata，
+/data 放不下 ~320GB 转换产物）。
 """
 from __future__ import annotations
 
@@ -191,7 +193,7 @@ def verify(out_root: str) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", default="/data/sata/00950754/dl3dv/DL3DV-ALL-480P")
-    ap.add_argument("--out", default="/data/00950754/dl3dv/dl3dv_480")
+    ap.add_argument("--out", default="/data/sata/00950754/dl3dv/dl3dv_480_fs")
     ap.add_argument("--scenes-file", default="", help="id 列表（每行 scene_id），只转这些")
     ap.add_argument("--volumes", default="1K,4K,8K")
     ap.add_argument("--workers", type=int, default=12)

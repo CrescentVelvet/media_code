@@ -24,6 +24,7 @@ chmod +x *.sh *.py    # 首次在新 clone 里必做，否则 ./12_sa_train.sh �
 | 关掉某一个作业          | `scancel <JOBID>`；按名批量 `scancel --name=sa_train`                                                         |
 | **传数据上来**        | 本机 WSL：`13_rsync_dataset.sh --dry-run` 看清单，去掉 `--dry-run` 正式传（见 6.5 节）                                   |
 | **下 DL3DV 数据集**  | 服务器上 tmux 里跑 `./14_download_dl3dv.py --jobs 8` — 480P 755 GiB / 960P 2.7 TiB，落 `/data/sata`，约 1.9h / 7h（见 6.6 节） |
+| **FineSplat 训练** | `./17_finesplat_train.sh smoke` / `start stage2` / `start e2e`（完整顺序见 6.7 节）                    |
 
 **最省心的用法：监控开一个终端常驻，另一个终端随便折腾。**
 
@@ -603,7 +604,66 @@ exit                     # 会话里退出命令也行
 - 会话名随意（`-s dl3dv`），不用 tmux 直接挂后台也行：`nohup ./14_download_dl3dv.py --jobs 8 > /tmp/dl3dv.log 2>&1 &`，看进度 `tail -f /tmp/dl3dv.log`（`--plain` 单行输出更适合重定向）。
 - 找不到会话、或想确认"断连这段时间有没有在跑"：直接 `./14_download_dl3dv.py --repo 960P --dry-run`——它按磁盘上的 zip + `.part` 算进度，与进程状态无关，是最可靠的对账方式。
 
-## 七、网络
+## 6.7 FineSplat 训练测试：`16_setup_finesplat_env.sh` + `17_finesplat_train.sh`
+
+FineSplat 的算法代码在 `../finesplat/`（复现与自检脚本 18~23 号），本目录只放蓝区薄壳。
+数据路线已定案（2026-12-01，Range 拉官方 `HwasikJeong/FineSplat_Datasets` dl3dv_480 tar
+头部对拍）：**直接用 6.6 下好的 DL3DV-ALL-480P 原始 zip**，不下官方 805GB 处理包——
+`images_8/*.png` 逐字节 md5 一致；`w2c = inv(A4 @ transform_matrix @ diag(1,-1,-1))`、
+内参整除 8，转换脚本 `finesplat/23_prepare_dl3dv.py --verify` 用 fixture 钉死（0 误差）。
+已下 1K/4K/8K 三卷共 3037 zip，与官方 `train_scenes.txt` 交集 **2916** 场景。
+
+### 完整操作顺序（登录节点 tmux 里，首次全套约 1~2 h）
+
+```bash
+# 0) 本机 push 后，服务器拉代码
+cd /data/00950754/code/media_code && git pull
+cd canada_h100 && chmod +x *.sh *.py
+
+# 1) 建环境（~15-30 分钟；python3.11 + torch 2.8.0+cu126 + nvcc12.6 + gsplat）
+bash 16_setup_finesplat_env.sh
+source /data/00950754/envs/activate_finesplat.sh
+
+# 2) 训练资源（train/stage1_224res.pt 6.15GB + stage2 + VGG .mat 535MB；迪拜直连 ~4 分钟）
+cd ../finesplat && bash 18_prepare_train_assets.sh
+
+# 3) DL3DV 数据转换（产物 ~320GB 落 /data/sata/00950754/dl3dv/dl3dv_480_fs）
+python 23_prepare_dl3dv.py --verify              # 必须打印「✅ verify 通过」
+python 23_prepare_dl3dv.py --workers 8           # 2916 场景，断点续跑，Ctrl-C 后重跑同一条
+#    对账：du -sh /data/sata/00950754/dl3dv/dl3dv_480_fs ≈ 320G；
+#    train_scenes.txt 行数 = 成功+跳过场景数
+
+# 4) 冒烟（2 卡 / 1h / SMOKE 单桶 bs1 / ~500 步，验 DDP + sampler + ckpt 落点）
+cd ../canada_h100
+./17_finesplat_train.sh smoke
+./17_finesplat_train.sh tail                     # 跟日志（日志在 /data/00950754/logs/fs_*_*.out）
+
+# 5) 正式训练（8 卡；ckpt 默认落 /data/sata/00950754/finesplat/analysis/train/<run>/）
+./17_finesplat_train.sh start stage2             # Stage-2 精修段，20000 步
+./17_finesplat_train.sh start e2e                # 端到端热启动，10000 步（80G 显存宽裕）
+./17_finesplat_train.sh ls | stop | stat         # 队列 / 停止 / 汇总
+```
+
+### 要点与坑
+
+- **数据落点三处要对齐**（已内置，改路径需同步改）：`23_prepare_dl3dv.py` 默认
+  `--out /data/sata/00950754/dl3dv/dl3dv_480_fs` = `17_finesplat_job.bash` 的
+  `FINESPLAT_TRAIN_DATA` = `17_finesplat_train.sh` 前置检查的 scene_list 路径。
+  不一致时 22_train.sh 会静默退回本机自有数据 `$HOME/datasets/finesplat_human_tr`。
+- **ckpt 必须重定向 sata**：`/data` 只剩 ~722G，e2e 全量 ckpt 22.5GB/次。薄壳靠
+  `TRAIN_EXPERIMENTS` → 配置 `train.out_dir`（官方 `eval_paths.py:85` 原生支持）。
+- **登录节点禁重 CPU**：全量转换放 tmux、workers 别超 8~12；大任务优先 sbatch。
+- DL3DV 场景 384 帧 → 官方全集桶 `[6,12,24,32]` 可用（自有 32 帧数据只有 `[2,6,12,24]`，
+  别拿本机冒烟结论套服务器配置）；`20_selftest_train.py` 在 DRY 阶段自动按最短场景裁桶。
+- 环境版本口径与 WSL 对齐：python 3.11 / torch 2.8.0（服务器 cu126 vs WSL cu128，
+  nvcc 同档 12.6）；gsplat 1.5.3 缺 API 时 16 号自动改装 QitaoZhao fork；
+  glm 头复用 SA 的 `repos/glm_src`。
+- e2e 冒烟在 3090 上显存顶满（~130 s/step），H100 80G 正常——e2e 只在服务器测。
+- wandb：`build_train_config.py` 在无 `src/configs/api_keys.yaml` 时整段去掉 train.wandb
+  （`init_wandb` 见 conf 无 project 即跳过），指标走 stdout 日志；要传曲线就放 api_keys.yaml
+  或显式 `WANDB=auto` 之外再配 key，强制关用 `WANDB=off`。
+
+
 
 **服务器在迪拜。** 国内镜像反而慢（清华 12 s 超时），用官方源：
 
@@ -631,5 +691,8 @@ HF **下载**实测（2026-11-30）：单流 29.9 MB/s、4 并发合计 ~120 MB/
 | `12_sa_train.sh`       | 训练的登录节点入口（start / scene / ls / stat / metrics / stop / tail）     |
 | `13_rsync_dataset.sh`  | **本机→H100 数据集上传**（WSL 里跑，进度条、断点续传、自动重试）                          |
 | `14_download_dl3dv.py` | **H100 上直接下 DL3DV-ALL 数据集**（480P/960P，HF gated，断点续传 + 进度条，见 6.6） |
+| `16_setup_finesplat_env.sh` | **FineSplat 建环境**（-p 到 /data/00950754/envs/finesplat，torch cu126 + nvcc 12.6 + gsplat，见 6.7） |
+| `17_finesplat_train.sh`  | **FineSplat 训练入口**（smoke / start stage2\|e2e / ls / tail / stop，薄壳调 `../finesplat/22_train.sh`） |
+| `17_finesplat_job.bash`  | FineSplat 的 Slurm 作业本体（由 17_finesplat_train.sh 提交，别直接 sbatch）        |
 | `STORAGE.md`           | 存储策略详解                                                           |
 | `README.md`            | 本文件                                                              |

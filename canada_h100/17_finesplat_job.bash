@@ -28,6 +28,9 @@ if [ "${FS_SMOKE:-0}" = "1" ]; then export SMOKE=1; fi
 # ckpt 落点重定向到 sata（/data 只剩 ~700G；e2e 全量 ckpt 22.5GB/次）。
 # 官方 train_out_dir() 原生读 train.out_dir（eval_paths.py:85），布局不变。
 export TRAIN_EXPERIMENTS="${TRAIN_EXPERIMENTS:-/data/sata/00950754/finesplat/analysis}"
+# DL3DV 转换数据根（23_prepare_dl3dv.py 默认 --out）：不 export 的话 22_train.sh
+# 会退回 $HOME/datasets/finesplat_human_tr 自有数据
+export FINESPLAT_TRAIN_DATA="${FS_TRAIN_DATA:-/data/sata/00950754/dl3dv/dl3dv_480_fs}"
 
 echo "=== FS job $SLURM_JOB_ID on $(hostname) ==="
 nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv,noheader || true
