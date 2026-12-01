@@ -1,0 +1,307 @@
+diff --git a/src/model/model.py b/src/model/model.py
+index a43bc3c..352d976 100644
+--- a/src/model/model.py
++++ b/src/model/model.py
+@@ -3,6 +3,7 @@ import torch
+ import traceback
+ import torch.nn.functional as F
+ from typing import Any
++from collections import OrderedDict
+ from torch import nn
+ from easydict import EasyDict as edict
+ from einops.layers.torch import Rearrange
+@@ -349,6 +350,10 @@ class AppearanceExpert:
+         opacity_bias: float,
+         max_dist: float,
+         inference_mode: bool,
++        # [stage1c] depth + image_offset decode layout (FineSplat stage1.py)
++        gaussian_side: int = 0,
++        gaussian_stride: int = 1,
++        image_offset_layout: bool = False,
+     ):
+         """Store references to all nn.Module components and scalar hyper-parameters.
+ 
+@@ -380,6 +385,9 @@ class AppearanceExpert:
+         self.opacity_bias = opacity_bias
+         self.max_dist = max_dist
+         self.inference_mode = inference_mode
++        self.gaussian_side = gaussian_side
++        self.gaussian_stride = gaussian_stride
++        self.image_offset_layout = image_offset_layout
+ 
+     def predict_gaussians(
+         self,
+@@ -493,31 +501,62 @@ class AppearanceExpert:
+         )
+         output_tokens = rearrange(output_tokens, "(b v) l d -> b (v l) d", v=v)
+         gaussians = self.gaussian_decoder(output_tokens)
++        # [stage1c] offset layout unfolds a gaussian_side x gaussian_side sub-grid
++        # with 23 rows per Gaussian (depth 1 + offset 2 + feature C + scale 3 + rot 4
++        # + opacity O); the public layout unfolds patch_size x patch_size Gaussians
++        # with xyz 3 + feature C + scale 3 + rot 4 + opacity O rows each.
+         gaussians = rearrange(
+             gaussians, "b (v hh ww) (ph pw d) -> b (v hh ph ww pw) d",
+             v=v,
+             hh=h // self.patch_size,
+             ww=w // self.patch_size,
+-            ph=self.patch_size,
+-            pw=self.patch_size,
++            ph=self.gaussian_side if self.image_offset_layout else self.patch_size,
++            pw=self.gaussian_side if self.image_offset_layout else self.patch_size,
+         )
+-        xyz, feature, scale, rotation, opacity = torch.split(
+-            gaussians, [3, self.color_dim, 3, 4, self.opacity_dim], dim=-1,
+-        )
+-        xyz = xyz.float()
++
++        if self.image_offset_layout:
++            depth, image_offset, feature, scale, rotation, opacity = torch.split(
++                gaussians, [1, 2, self.color_dim, 3, 4, self.opacity_dim], dim=-1,
++            )
++            depth = depth.float()
++            image_offset = image_offset.float()
++            xyz = None  # recomputed from depth + offset rays below
++        else:
++            xyz, feature, scale, rotation, opacity = torch.split(
++                gaussians, [3, self.color_dim, 3, 4, self.opacity_dim], dim=-1,
++            )
++            xyz = xyz.float()
++            depth = None
+         feature = feature.float()
+         scale = scale.float()
+         rotation = rotation.float()
+         opacity = opacity.float()
+ 
+         with torch.autocast(device_type="cuda", enabled=False):
+-            rayo_gs, rayd_gs = compute_rays(i_fxfycxcy, i_c2w, h, w)
++            if self.image_offset_layout:
++                # [stage1c] rays through sub-cell centres displaced by the (pre-tanh,
++                # xy) offset; ported from FineSplat stage1.py _compute_offset_rays.
++                rayo_gs, rayd_gs = self._compute_offset_rays(
++                    i_fxfycxcy, i_c2w, h, w, image_offset,
++                )
++            else:
++                rayo_gs, rayd_gs = compute_rays(i_fxfycxcy, i_c2w, h, w)
+             scale = (scale + self.scale_bias).clamp(max=self.scale_max)
+             # Bias only the DC (sh0) component; higher-order terms are bias-free.
+-            opacity[..., 0] = opacity[..., 0] + self.opacity_bias
++            if self.image_offset_layout:
++                # Out-of-place: `opacity` is a torch.split view, and in-place writes
++                # into it fail once tokens require grad (TTO); FineSplat stage1.py.
++                dc_bias = torch.zeros_like(opacity)
++                dc_bias[..., 0] = self.opacity_bias
++                opacity = opacity + dc_bias
++            else:
++                opacity[..., 0] = opacity[..., 0] + self.opacity_bias
+             feature = rearrange(feature, "b n (c d) -> b n d c", c=3).contiguous()
+             opacity = rearrange(opacity, "b n (c d) -> b n d c", c=1).contiguous()
+-            dist = xyz.mean(dim=-1, keepdim=True).sigmoid() * self.max_dist
++            if self.image_offset_layout:
++                dist = depth.sigmoid() * self.max_dist
++            else:
++                dist = xyz.mean(dim=-1, keepdim=True).sigmoid() * self.max_dist
+             xyz = dist * rayd_gs + rayo_gs
+ 
+             if not self.inference_mode:
+@@ -538,6 +577,49 @@ class AppearanceExpert:
+             opacity_precompute=opacity_precompute,
+         )
+ 
++    def _compute_offset_rays(
++        self,
++        fxfycxcy: torch.Tensor,     # (B, V, 4)
++        c2w: torch.Tensor,          # (B, V, 4, 4)
++        h: int,
++        w: int,
++        image_offset: torch.Tensor,  # (B, V*gh*gw, 2)
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        """[stage1c] Rays through sub-cell centers displaced by the (pre-tanh, xy)
++        offset; returns ``ray_o, ray_d`` of shape (B, V*gh*gw, 3). The offset is
++        squashed to +-0.5 cell so a Gaussian never leaves its cell; intrinsics are
++        in input-image pixels like the grid. Ported verbatim from FineSplat
++        src/model/stage1.py ``_compute_offset_rays``."""
++        b, v = fxfycxcy.size(0), fxfycxcy.size(1)
++        stride = self.gaussian_stride
++        gh, gw = h // stride, w // stride
++
++        offset_px = 0.5 * stride * image_offset.tanh()
++        offset_px = offset_px.reshape(b * v, gh * gw, 2)
++
++        fxfycxcy = fxfycxcy.reshape(b * v, 4)
++        c2w = c2w.reshape(b * v, 4, 4)
++
++        idx_x = torch.arange(gw, device=c2w.device)[None, :].expand(gh, -1)
++        idx_y = torch.arange(gh, device=c2w.device)[:, None].expand(-1, gw)
++
++        x = ((idx_x.flatten() + 0.5) * stride + offset_px[..., 0]
++             - fxfycxcy[:, 2:3]) / fxfycxcy[:, 0:1]
++        y = ((idx_y.flatten() + 0.5) * stride + offset_px[..., 1]
++             - fxfycxcy[:, 3:4]) / fxfycxcy[:, 1:2]
++        z = torch.ones_like(x)
++
++        ray_d = torch.stack([x, y, z], dim=1)
++        ray_d = torch.bmm(c2w[:, :3, :3], ray_d)
++        ray_d = ray_d / torch.norm(ray_d, dim=1, keepdim=True)
++
++        ray_o = c2w[:, :3, 3:4].expand(b * v, -1, gh * gw)
++
++        ray_o = rearrange(ray_o, "(b v) c n -> b (v n) c", b=b, v=v)
++        ray_d = rearrange(ray_d, "(b v) c n -> b (v n) c", b=b, v=v)
++
++        return ray_o, ray_d
++
+     def _run_stage1_blocks(self, x: torch.Tensor, info: dict | None) -> torch.Tensor:
+         """Run all stage-1 transformer blocks with per-view self-attention."""
+         for block in self.stage1:
+@@ -628,6 +710,26 @@ class TwoExpertModel(nn.Module):
+         self.color_dim = 3 * (self.sh_degree + 1) ** 2
+         self.opacity_dim = 1 * (self.opacity_degree + 1) ** 2
+ 
++        # [stage1c] FineSplat stage1.yaml trains the appearance expert with
++        # gaussians_per_patch=4: each patch is a gaussian_side x gaussian_side
++        # sub-grid of Gaussians, each Gaussian owning a gaussian_stride x
++        # gaussian_stride pixel cell, decoded as depth + image_offset
++        # (FineSplat src/model/stage1.py). Public 2Xplat decodes patch_size**2
++        # pixel-aligned Gaussians instead; omitting the config key keeps that path.
++        self.gaussians_per_patch = getattr(config.model, "gaussians_per_patch", None)
++        if self.gaussians_per_patch:
++            self.gaussian_side = int(self.gaussians_per_patch ** 0.5)
++            assert self.gaussian_side ** 2 == self.gaussians_per_patch, (
++                "gaussians_per_patch must be a perfect square")
++            self.gaussian_stride = self.patch_size // self.gaussian_side
++            assert self.gaussian_side * self.gaussian_stride == self.patch_size
++            # Marks a state dict as using the depth + image_offset layout
++            # (FineSplat stage1.py registers the same buffer).
++            self.register_buffer("_image_offset_version", torch.tensor(1))
++        else:
++            self.gaussian_side = self.patch_size
++            self.gaussian_stride = 1
++
+         # Build all nn.Module components (names must match checkpoint keys)
+         self._build_geometry_modules()
+         self._build_appearance_modules()
+@@ -665,6 +767,9 @@ class TwoExpertModel(nn.Module):
+             opacity_bias=self.opacity_bias,
+             max_dist=self.max_dist,
+             inference_mode=self.inference_mode,
++            gaussian_side=self.gaussian_side,
++            gaussian_stride=self.gaussian_stride,
++            image_offset_layout=bool(self.gaussians_per_patch),
+         )
+ 
+         if not self.inference_mode:
+@@ -678,13 +783,16 @@ class TwoExpertModel(nn.Module):
+         self.image_tokenizer = self._create_patch_tokenizer(
+             self.in_channels, self.patch_size, self.dim1,
+         )
++        if self.gaussians_per_patch:
++            # [stage1c] [depth 1 | image_offset 2 | feature C | scale 3 | rot 4 | opacity O]
++            decoder_out_dim = self.gaussians_per_patch * (
++                1 + 2 + self.color_dim + 3 + 4 + self.opacity_dim)
++        else:
++            decoder_out_dim = (self.patch_size ** 2) * (
++                3 + self.color_dim + 3 + 4 + self.opacity_dim)
+         self.gaussian_decoder = nn.Sequential(
+             nn.LayerNorm(self.dim3, bias=False),
+-            nn.Linear(
+-                self.dim3,
+-                (self.patch_size ** 2) * (3 + self.color_dim + 3 + 4 + self.opacity_dim),
+-                bias=False,
+-            ),
++            nn.Linear(self.dim3, decoder_out_dim, bias=False),
+         )
+         self.stage1 = self._build_transformer_stage(self.dim1, self.stage1_nlayer)
+         self.stage2 = self._build_transformer_stage(self.dim2, self.stage2_nlayer)
+@@ -730,6 +838,11 @@ class TwoExpertModel(nn.Module):
+         if self.mvp_weights_path != "":
+             checkpoint = torch.load(self.mvp_weights_path, map_location="cpu", weights_only=True)
+             state_dict = checkpoint["ema"] if "ema" in checkpoint else checkpoint
++            # [stage1c] a raw FineSplat/MVP training checkpoint wraps the weights
++            # under "model" (and "ema"); unwrap when the decoder key is absent.
++            if "gaussian_decoder.1.weight" not in state_dict and "model" in checkpoint:
++                state_dict = checkpoint["model"]
++            state_dict = self._expand_gaussian_head(state_dict)
+             result = self.load_state_dict(state_dict, strict=False)
+             # print(f"{result.missing_keys} missing keys")
+             # print(f"{result.unexpected_keys} unexpected keys")
+@@ -1035,6 +1148,80 @@ class TwoExpertModel(nn.Module):
+     # --- Checkpoint loading ---
+ 
+     @torch.no_grad()
++    def _expand_gaussian_head(self, state_dict: dict) -> dict:
++        """[stage1c] Convert a pretrained ``gaussian_decoder`` head to this model's
++        layout: mean-pool a denser patch grid to this sub-grid, replace the xyz
++        rows by depth (mean of xyz) + zero image_offset rows, and zero-pad SH0 to
++        SH1. Converted checkpoints pass through. Ported verbatim from FineSplat
++        src/model/stage1.py ``_expand_gaussian_head`` (and
++        media_code/finesplat/mvp_offset.py, which unit-tests it against the
++        FineSplat reference element-wise)."""
++        if not self.gaussians_per_patch:
++            # Public 2Xplat layout: keep the public behaviour byte-identical.
++            return state_dict
++        key = "gaussian_decoder.1.weight"
++        w = state_dict.get(key, None)
++        if w is None:
++            return state_dict
++        # Pixel xyz and depth + image_offset both use three rows; the marker tells them apart.
++        image_offset = "_image_offset_version" in state_dict
++        if image_offset and w.shape == self.gaussian_decoder[1].weight.shape:
++            return state_dict
++        rows = w.shape[0]
++        # Accept the target color layout or an SH0 head when upgrading to SH1.
++        color_dims = (self.color_dim, 3) if self.color_dim == 12 else (self.color_dim,)
++        for color_dim_old in color_dims:
++            d_old = 3 + color_dim_old + 3 + 4 + self.opacity_dim
++            p_old = rows // d_old
++            side_old = int(round(p_old ** 0.5))
++            if (rows % d_old == 0 and side_old > 0
++                    and side_old ** 2 == p_old
++                    and side_old % self.gaussian_side == 0):
++                break
++        else:
++            raise ValueError(
++                "Expected a pixel-aligned MVP checkpoint or a marked image-offset "
++                "checkpoint with matching SH degree or SH0 for SH1 conversion; "
++                "legacy world-space offsets require explicit migration."
++            )
++        k = side_old // self.gaussian_side
++
++        # Rows are (ph, pw, d) over the pretrained grid; pool each k x k sub-block (k == 1: no-op).
++        w = rearrange(
++            w, "(ah kh aw kw d) D -> ah aw (kh kw) d D",
++            ah=self.gaussian_side, kh=k,
++            aw=self.gaussian_side, kw=k, d=d_old,
++        ).mean(dim=2)
++        position_w, color_w, rest_w = torch.split(
++            w, [3, color_dim_old, 3 + 4 + self.opacity_dim], dim=-2,
++        )
++        if not image_offset:
++            position_w = torch.cat(
++                [position_w.mean(dim=-2, keepdim=True),
++                 torch.zeros_like(position_w[..., :2, :])], dim=-2,
++            )
++        if color_dim_old != self.color_dim:
++            # Forward stores coefficients per RGB channel: R[SH], G[SH], B[SH].
++            color_w = rearrange(color_w, "ah aw (c d) D -> ah aw c d D", c=3)
++            color_w = torch.cat(
++                [color_w,
++                 color_w.new_zeros(*color_w.shape[:-2],
++                                   (self.color_dim - color_dim_old) // 3,
++                                   color_w.shape[-1])], dim=-2,
++            )
++            color_w = rearrange(color_w, "ah aw c d D -> ah aw (c d) D")
++        w = torch.cat([position_w, color_w, rest_w], dim=-2)
++        # Copy, keeping the _metadata that nn.Module.load_state_dict reads.
++        converted = OrderedDict(state_dict)
++        converted._metadata = getattr(state_dict, "_metadata", OrderedDict())
++        state_dict = converted
++        state_dict[key] = rearrange(w, "ah aw d D -> (ah aw d) D")
++        state_dict["_image_offset_version"] = self._image_offset_version.clone()
++        print(f"Converted pretrained {key}: {p_old} -> {self.gaussians_per_patch} "
++              f"gaussians/patch, depth + image_offset layout, "
++              f"{color_dim_old} -> {self.color_dim} color channels")
++        return state_dict
++
+     def load_ckpt(self, load_path: str) -> int | None:
+         """Load EMA weights from a checkpoint file or the latest .pt in a directory.
+ 
