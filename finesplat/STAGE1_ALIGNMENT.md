@@ -131,6 +131,26 @@ optimizer、scheduler、步数，并核对随机状态/采样进度。用短连�
 
 > ✅ **已修复（2026-12-02）**：本地与服务器副本均已改为 `ckpt_0000000000085000.pt`。
 
+### P1（复审后新发现）：2Xplat 静默丢弃官方 DA3 梯度检查点机制，1-c 官方 batch 单卡必 OOM
+
+官方配置 `training.grad_checkpoint_every: 1` 一直都在我们的 yaml 里，但 2Xplat 实现
+从未消费它：dinov2 `vision_transformer.py` 里官方机制被注释成死代码
+（`# x = torch.utils.checkpoint.checkpoint(...)`），`model.py` 也没有
+FineSplat `stage1.py:719/867` 的接线。后果：DA3-giant 以 **fp32、全参数可训**
+（trainable 1.16B，autocast 对 DA3 显式关闭）跑官方 batch，bs=4×12v 前反峰值
+**68.4GB**（探针 `finesplat/probe_da3_memory.py`，作业 201392831 实测）——
+加上 EMA（全模型 deepcopy）+ grads + Adam 静态约 29GB，80GB 卡必爆；
+`expandable_segments` 只省碎片（实测 reserved-unallocated 仅 0.1-4.9GB），无解。
+
+处理：按 FineSplat 官方文件逐行补齐（`patches/2xplat_da3_grad_ckpt.patch`：
+vt 部分与 FineSplat 逐字节对齐 + model.py `[stage1c]` 接线），数学无损
+（梯度检查点只做反向重算，不改数值语义/超参），eval/推理路径不受影响。
+该键本就在官方 yaml 中，此项是把实现补回官方语义，不是新增配方偏差。
+
+> ✅ **修复状态（2026-12-02）**：补丁已应用服务器 2Xplat（.bak_ckpt 备份 + 语法校验），
+> 重测作业 201392840。重测口径：twoxplat env + 真实 DA3 + 授权去 24v/32v，
+> full=[4,2]+b6/b12。**运行结果待补。**
+
 ### 剩余关卡（复审修复全部完成后）
 
 - [x] 复审 5 项修复 + 验收（本文顶部，2026-12-02 全部 ✅）

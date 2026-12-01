@@ -1,0 +1,76 @@
+--- a/src/model/model.py
++++ b/src/model/model.py
+@@ -692,6 +692,11 @@
+         self.max_dist = config.model.gaussians.max_dist
+         self.da_model_name = config.model.da_model_name
+         self.da_weights_path = getattr(config.model, "da_model_weights_path", None)
++        # [stage1c] DA3 backbone 梯度检查点间隔（0 关，N 每 N 块一次；官方 FineSplat
++        # stage1.py:719/867 同款机制，数学无损、仅省激活显存）
++        self.grad_ckpt_every = (
++            config.training.get("grad_checkpoint_every", 0) if hasattr(config, "training") else 0
++        )
+         self.mvp_weights_path = getattr(config.model, "mvp_weights_path", None)
+         self.scene_scale = config.data.scene_scale
+         self.width = config.data.resize_w
+@@ -858,6 +863,9 @@
+             # print(f"{results.unexpected_keys} unexpected keys")
+             print(f"Loaded DA3 pose regressor weights from {self.da_weights_path}")
+         self.pose_regressor.prune_layers()
++        # [stage1c] 官方 FineSplat stage1.py:867 同款接线：训练时按 grad_ckpt_every
++        # 对 DA3 backbone 逐块梯度检查点（eval/推理路径不受影响）
++        self.pose_regressor.model.backbone.pretrained.grad_ckpt_every = self.grad_ckpt_every
+ 
+     def _build_transformer_stage(self, dim: int, nlayer: int) -> nn.ModuleList:
+         """Create a list of identical TransformerBlocks for one transformer stage.
+--- a/src/model/depth_anything/da_model/dinov2/vision_transformer.py
++++ b/src/model/depth_anything/da_model/dinov2/vision_transformer.py
+@@ -153,6 +153,8 @@
+         self.num_register_tokens = num_register_tokens
+         self.interpolate_antialias = interpolate_antialias
+         self.interpolate_offset = interpolate_offset
++        # Gradient checkpointing: 0 disables it, N checkpoints every N-th block.
++        self.grad_ckpt_every = 0
+ 
+         self.patch_embed = embed_layer(
+             img_size=img_size, patch_size=patch_size, in_chans=in_chans, embed_dim=embed_dim
+@@ -331,12 +333,15 @@
+                     cam_token = torch.cat([ref_token, src_token], dim=1)
+                 x[:, :, 0] = cam_token
+ 
++            ckpt = self.grad_ckpt_every > 0 and i % self.grad_ckpt_every == 0
++
+             if self.alt_start != -1 and i >= self.alt_start and i % 2 == 1:
+                 x = self.process_attention(
+-                    x, blk, "global", pos=g_pos, attn_mask=kwargs.get("attn_mask", None)
++                    x, blk, "global", pos=g_pos, attn_mask=kwargs.get("attn_mask", None),
++                    ckpt=ckpt,
+                 )
+             else:
+-                x = self.process_attention(x, blk, "local", pos=l_pos)
++                x = self.process_attention(x, blk, "local", pos=l_pos, ckpt=ckpt)
+                 local_x = x
+ 
+             if i in blocks_to_take:
+@@ -349,7 +354,7 @@
+                 aux_output.append(x)
+         return output, aux_output
+ 
+-    def process_attention(self, x, block, attn_type="global", pos=None, attn_mask=None):
++    def process_attention(self, x, block, attn_type="global", pos=None, attn_mask=None, ckpt=False):
+         b, s, n = x.shape[:3]
+         if attn_type == "local":
+             x = rearrange(x, "b s n c -> (b s) n c")
+@@ -363,9 +368,10 @@
+             raise ValueError(f"Invalid attention type: {attn_type}")
+ 
+ 
+-        ##### 
+-        x = block(x, pos=pos, attn_mask=attn_mask)
+-        # x = torch.utils.checkpoint.checkpoint(block, x, pos, attn_mask, use_reentrant=False)
++        if ckpt and self.training and torch.is_grad_enabled():
++            x = torch.utils.checkpoint.checkpoint(block, x, pos, attn_mask, use_reentrant=False)
++        else:
++            x = block(x, pos=pos, attn_mask=attn_mask)
+ 
+         if attn_type == "local":
+             x = rearrange(x, "(b s) n c -> b s n c", b=b, s=s)

@@ -15,7 +15,12 @@
 #      另单测 b6/b12 每桶显存；去桶属配方偏差，正式预算按此口径披露。
 # 口径不变项：grad_accum=1（Iter Time 即更新步速）、单卡 ≈ 8 卡 DDP 每步墙钟、
 #   训练语义参数（LR/步数 horizon/batch 配比）一字不动，只改 checkpoint_dir/train_steps。
+# 首轮重测（201392777）full/b6/b12 均 OOM：static（fp32 params 6.2G+EMA 6.2G+grads
+#   5.6G+Adam 11.2G≈29G）+ DA3 fp32 激活在 80G 卡上贴边，reserved-unallocated 4.85G
+#   碎片化成为压垮项 → 按 PyTorch 提示启用 expandable_segments（分配器设置，
+#   不改训练语义/batch/LR；twoxplat env 新设，须写进冻结 manifest）。
 set -o pipefail
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 
 BASE=/data/00950754/output/stage1_retest_1c
 mkdir -p "$BASE/logs" "$BASE/dmon" "$BASE/yaml"

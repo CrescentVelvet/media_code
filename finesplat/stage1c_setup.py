@@ -65,6 +65,23 @@ def apply_resume_patch(root, patch_path):
     print("resume 补丁已应用")
 
 
+def apply_grad_ckpt_patch(root, patch_path):
+    """2026-12-02 P1 补丁：官方 grad_checkpoint_every 接线（[stage1c] 标记）。
+
+    2Xplat 把 FineSplat 的 DA3 梯度检查点机制注释成死代码、model.py 未接线，
+    导致官方 batch 单卡必 OOM；补丁把实现补回官方语义（数学无损）。
+    """
+    model_py = os.path.join(root, "src", "model", "model.py")
+    src = open(model_py, encoding="utf-8").read()
+    if "self.grad_ckpt_every = (" in src:
+        print("grad-ckpt 补丁标记已存在，跳过 apply")
+        return
+    run(["git", "apply", "--check", patch_path], cwd=root)
+    run(["git", "apply", patch_path], cwd=root)
+    assert "grad_ckpt_every" in open(model_py, encoding="utf-8").read(), "apply 后仍未见标记"
+    print("grad-ckpt 补丁已应用")
+
+
 def install_data_list(root, mvp_data_txt):
     dst_dir = os.path.join(root, "src", "data")
     os.makedirs(dst_dir, exist_ok=True)
@@ -98,10 +115,14 @@ def main():
     resume_patch = os.path.join(args.media_code_finesplat, "patches",
                                 "2xplat_stage1_resume.patch")
     assert os.path.isfile(resume_patch), f"补丁不存在: {resume_patch}"
+    grad_ckpt_patch = os.path.join(args.media_code_finesplat, "patches",
+                                   "2xplat_da3_grad_ckpt.patch")
+    assert os.path.isfile(grad_ckpt_patch), f"补丁不存在: {grad_ckpt_patch}"
 
     ensure_repo(args.xplat_root)
     apply_patch(args.xplat_root, patch_path)
     apply_resume_patch(args.xplat_root, resume_patch)
+    apply_grad_ckpt_patch(args.xplat_root, grad_ckpt_patch)
     install_data_list(args.xplat_root, args.mvp_data_txt)
     write_api_keys(args.xplat_root)
     print("\n🎉 1-c 部署完成。剩余前置：da3_giant.safetensors、1-b 85K ckpt、"
