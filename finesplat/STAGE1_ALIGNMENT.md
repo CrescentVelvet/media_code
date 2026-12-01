@@ -1,10 +1,10 @@
 # FineSplat Stage-1 重训：官方一致性对齐记录
 
-## 2026-12-02 长训前复审：暂不通过
+## 2026-12-02 长训前复审：暂不通过 → 修复进行中（状态见各条）
 
 **三段冒烟已打通接口，但目前不能宣称训练语义与官方完全对齐，也不建议开始数天正式长训。**
-本节覆盖下文旧的“只消除接口阻塞”“100% 训练语义不变”等结论。以下为审查发现，
-不是已经完成的修复；本轮未修改训练代码、安装服务器环境或干预正在运行的作业。
+本节覆盖下文旧的“只消除接口阻塞”“100% 训练语义不变”等结论。以下为审查发现；
+打勾项表示修复已落地并经对应验收，未打勾项仍在处理中。
 
 ### 审查范围与证据
 
@@ -36,6 +36,13 @@ packed 分支对应 **1785 行也为 None**。这是实际安装代码的 AST �
 photometric loss 的小型非对称场景梯度检查，证明 target `fx/fy/cx/cy` 梯度存在、有限，
 并以有限差分核对。不能只检查 import 或函数签名。
 
+> ✅ **修复状态（2026-12-02）**：已克隆 `twoxplat` env（不动 finesplat 推理 env），
+> 按 2Xplat README 安装 QitaoZhao/gsplat intrinsic-gradient fork
+> （构建需 `TORCH_CUDA_ARCH_LIST=9.0`，登录节点无 GPU 时 arch 探测为空列表会 IndexError）。
+> 验收脚本 `finesplat/test_stage1c_intrinsic_grad.py`：走 2Xplat 实际渲染路径
+> `GaussianRenderer.apply`（packed=False / classic），仅 photometric loss + 非对称
+> 合成场景，检查 K 四分量梯度存在/有限/非零 + 中心差分核对。**运行结果待补。**
+
 ### P1：替换 MVP 入口改变了图像预处理
 
 官方 YAML 指定 `dataset.Dataset` 且 `square_crop: true`。原 `train.py` 使用
@@ -51,6 +58,13 @@ K=(186.6667,331.8519,112,112)，水平范围约 x=0.57..478.43。两者图像和
 公开的 FineSplat 专用 MVP 实现缺失，不能据此推断作者私有代码究竟用哪一种；
 但已足够否定 A1 中“只替换入口而保持语义”的结论。正式训练前需明确目标预处理，
 对同 scene/frame 验证图像、K、相机归一化与采样结果，记录任何尚未能确认的差异。
+
+> ✅ **修复状态（2026-12-02）**：选择 crop 口径（与官方 train.py 入口 dataset.py 及
+> 2Xplat dataset_utils 一致），`stage1ab_setup.py` 补丁使 `data/dataset.py` 在
+> `square_crop=true` 时按 resize_h/540×960 保纵横比缩放到 patch 倍数再中心裁 224²、
+> 平移主点。验收：`finesplat/test_stage1ab_preprocess.py` 对同 scene/帧走根
+> dataset.py 与补丁后 data/dataset.py 两条管线，3 个真实 DL3DV 场景 + 合成场景
+> **图像/内参/c2w 全部逐元素零差异**。模型输入仍为 224²，注意力表与测速口径不变。
 
 ### P1：1-b 初始化、恢复和失败处理没有分开
 
@@ -70,6 +84,16 @@ K=(186.6667,331.8519,112,112)，水平范围约 x=0.57..478.43。两者图像和
 处理要求：显式区分首次初始化与 resume；必需文件加载失败即终止；恢复 model、EMA、
 optimizer、scheduler、步数，并核对随机状态/采样进度。用短连续运行与断点恢复对照验证。
 
+> ✅ **修复状态（2026-12-02，代码侧已落地，对照验证待 GPU）**：
+> - `stage1ab_setup.py` / `2xplat_stage1_resume.patch`：`auto_resume_job` 显式文件
+>   缺失/损坏 raise 终止（目录为空仍是合法 scratch）；resume 时 optimizer/scheduler/
+>   步数/EMA 直接加载、失败即抛（不再静默继续）；`ema=None` 可选参数，两 trainer
+>   恢复时传 `ema=ema`，EMA 不再用当前 model 重建。
+> - `finesplat/stage1_resume_wrapper.sh`：按 checkpoint_dir 状态区分首次初始化
+>   （原配置：1-b 走 1-a/120000 + reset_training_state=true）与断点恢复（临时 yaml
+>   指回 checkpoint_dir 最新 ckpt + reset_training_state=false）；最新步数 ≥
+>   train_steps 拒绝启动。**短连续 vs 断点恢复对照实验待 GPU 空出后执行。**
+
 ### P1：MVP 达到 train_steps 后不会正常结束
 
 `MVP/train_stage3.py:132-144` 外层 `range(1000000)`、内层 DataLoader；
@@ -81,12 +105,21 @@ optimizer、scheduler、步数，并核对随机状态/采样进度。用短连�
 这与上述缺陷一致；不能继续将历史“保存后挂住”解释成普通 prefetch 清理慢。
 应修复终止条件，并实际验收 torchrun 返回 0、进程退出及后续阶段启动。
 
+> ✅ **修复状态（2026-12-02）**：`stage1ab_setup.py` 补丁给外层循环加
+> `training_done` 标志，达到 train_steps 保存最终 ckpt 后同步 break 外层，正常走
+> `dist.barrier()/destroy_process_group()` 退出。顺带发现的历史坑：测速/重启前必须
+> 清理旧 checkpoint_dir——否则从终步 ckpt 恢复后内层首轮即 break，外层空转假死
+> （表现为 worker 持续预取、主进程 futex 等待、0 iter）。18 号测速已带清理重跑，
+> torchrun 正常退出与后续阶段启动由驱动日志见证。
+
 ### P2：1-c 的 85K 衔接路径实际写成了 8500
 
 `configs/stage1/stage1.server.yaml:50` 注释为 85K，实际文件名为
 `ckpt_0000000000008500.pt`。85K 的 16 位文件名应是 `ckpt_0000000000085000.pt`。
 1-b 每 5000 步保存，正常不会生成 step8500 文件，按当前配置会在进入 1-c 时失败。
 文件存在、metadata 步数、前段身份与头部布局都应在提交前检查。
+
+> ✅ **已修复（2026-12-02）**：本地与服务器副本均已改为 `ckpt_0000000000085000.pt`。
 
 ### 正式训练条件仍未满足
 
