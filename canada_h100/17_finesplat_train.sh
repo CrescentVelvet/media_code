@@ -27,9 +27,7 @@ set -eo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MY_ROOT=/data/00950754
 LOGD=$MY_ROOT/logs
-# ⚠️ 本集群 sbatch 要求命令行显式 --partition（file 内 #SBATCH -p 不被接受，
-#    报 "Choose exactly one server partition with --partition=<server>"）；
-#    分区名可用 FS_PARTITION 覆盖（sinfo 可查）
+# 分区显式透传便于覆盖；早期 job 把 set 放在 #SBATCH 前导致指令失效，已修复。
 PART="${FS_PARTITION:-h100a011}"
 
 need_login_node() {
@@ -61,10 +59,7 @@ cmd_start() {
         echo "   测速请带独立落点：FS_RUN=fs_speed${FS_STEPS}_${phase} FS_STEPS=$FS_STEPS ./17_finesplat_train.sh start $phase $hours $gpus"
     fi
     echo "提交: phase=$phase gpus=$gpus time=$t run=fs_${phase}_$RANDOM"
-    # ⚠️ -o/-e 显式给：#SBATCH 里的 -o 在秒级失败时产物可能不落盘，stderr 单独落
-    #    .err 才能追到失败原因（2026-12-01 冒烟 FAILED 无日志的教训）
-    # ⚠️ --cpus-per-task/--mem 必须命令行显式给：本集群忽略 file 内 #SBATCH -c/--mem
-    #    （682 实测只分到 1 CPU，4 个 DataLoader worker 饿死、20 分钟走不到第一个 step）
+    # 命令行保留明确资源与日志配置；旧 #SBATCH 被 set 截断，非集群忽略文件指令。
     FS_PHASE="$phase" FS_NPROC="$gpus" FS_SMOKE=0 \
     sbatch --partition="$PART" -o "$LOGD/fs_${phase}_%j.out" -e "$LOGD/fs_${phase}_%j.err" \
         --job-name="fs_${phase}" --gres="gpu:${gpus}" --time="$t" \

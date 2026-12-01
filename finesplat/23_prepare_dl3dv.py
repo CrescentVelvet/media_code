@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """23_prepare_dl3dv.py — DL3DV-ALL-480P 原始 zip → FineSplat 官方训练格式。
 
-在蓝区 H100 服务器跑（zip 已下载：3037 个，与官方 train_scenes.txt 交集 2916）。
+历史转换仅覆盖 1K/4K/8K 三卷（3037 zip / 官方 train 交集 2916），不是官方全量。
+默认保留该子集以免旧命令意外扩大任务；全量必须显式 --volumes 1K,2K,...,11K
+并用 --scenes-file 指向官方 train_scenes.txt，避免混入 test。详见 STAGE1_REPRO_AUDIT.md。
 数据契约已用官方处理包 `HwasikJeong/FineSplat_Datasets` 的 dl3dv_480 逐项对拍
 （fixture：finesplat/fixtures/opencv_cameras_e883bd3e_official.json，场景 e883bd3e…）：
 
@@ -205,7 +207,7 @@ def main() -> int:
     ap.add_argument("--src", default="/data/sata/00950754/dl3dv/DL3DV-ALL-480P")
     ap.add_argument("--out", default="/data/sata/00950754/dl3dv/dl3dv_480_fs")
     ap.add_argument("--scenes-file", default="", help="id 列表（每行 scene_id），只转这些")
-    ap.add_argument("--volumes", default="1K,4K,8K")
+    ap.add_argument("--volumes", default="1K,4K,8K", help="默认仅三卷子集；完整数据需显式指定 1K 至 11K")
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--dry", action="store_true")
@@ -214,6 +216,10 @@ def main() -> int:
 
     if args.verify:
         return verify(args.out)
+
+    print(f"📋 扫描分卷: {args.volumes}（不代表官方全量，需与官方清单核对覆盖）")
+    if not args.scenes_file:
+        print("⚠️ 未提供 --scenes-file：转换清单可能含官方 test 场景，不可直接用于正式训练")
 
     want = None
     if args.scenes_file:

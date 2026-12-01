@@ -606,18 +606,23 @@ exit                     # 会话里退出命令也行
 
 ## 6.7 FineSplat 训练测试：`16_setup_finesplat_env.sh` + `17_finesplat_train.sh`
 
+> **当前目标为 Stage-1 重训**：本节 17/22 入口仅支持历史 Stage-2/e2e，不能用于
+> Stage-1 验收或估时。跨仓源码核验及新执行门槛见
+> [Stage-1 训练审计](../finesplat/STAGE1_REPRO_AUDIT.md)。32v 已按用户决定停用，属配方差异。
+
 FineSplat 的算法代码在 `../finesplat/`（复现与自检脚本 18~23 号），本目录只放蓝区薄壳。
 数据路线已定案（2026-12-01，Range 拉官方 `HwasikJeong/FineSplat_Datasets` dl3dv_480 tar
 头部对拍）：**直接用 6.6 下好的 DL3DV-ALL-480P 原始 zip**，不下官方 805GB 处理包——
 `images_8/*.png` 逐字节 md5 一致；`w2c = inv(A4 @ transform_matrix @ diag(1,-1,-1))`、
 内参整除 8，转换脚本 `finesplat/23_prepare_dl3dv.py --verify` 用 fixture 钉死（0 误差）。
-已下 1K/4K/8K 三卷共 3037 zip。转换口径（2026-12-01 全量完成）：
+原始 11 卷已下载；旧转换脚本默认仅选 1K/4K/8K 三卷共 3037 zip。
+下面是 **三卷子集** 的转换口径，非官方全量（官方清单 10350 场景）：
 3037 → 83 个官方清单外空壳/坏 zip 转不出（见下「要点」）→ 成功 2954 →
 **38 个是官方 test 集场景**（38/38 命中 `test_scenes.txt`，混入训练会污染评测，已从
 `train_scenes.txt` 剔除）→ 再剔 1 个 19 帧的 `186b5645…`（**复现阶段保桶剔场景**，保证
 `[6,12,24,32]` 与官方逐键一致）→ **最终 2915 场景**（2916 train∩zip 全成功、du ≈ 212G）。
-裁桶政策（峰哥 2026-12-01 定）：复现阶段**不裁桶**；增训/短数据阶段裁 32/24v 可接受
-（桶是采样旋钮不绑架构，`build_train_config.py` 自动裁）。
+上述保四桶为早期 Stage-2 决策；Stage-1 当前按用户决定去掉 32v，剩余桶须在 H100 实测。
+三卷子集约为官方清单的 28.2%，不能以此承诺官方全量训练效果。
 
 ### 完整操作顺序（登录节点 tmux 里，首次全套约 1~2 h）
 
@@ -668,10 +673,12 @@ FS_STEPS=300 ./17_finesplat_train.sh start stage2 1h 4   # 官方 stage2 口径�
 
 ### 要点与坑
 
-- **sbatch 必须命令行显式 `--partition`**（2026-12-01 实测）：只写 file 内 `#SBATCH -p h100a011` 会被拒
-  （`sbatch: error: Choose exactly one server partition with --partition=<server>`）。
-  17 号入口已改为 `sbatch --partition="${FS_PARTITION:-h100a011}" ...`；`12_sa_train.sh` 尚未跟进，
-  下次提交若报同错，照抄加 `--partition` 即可。分区是每用户隐藏分区 `h100a011_u_00950754`
+- **SBATCH 顺序已修复**（2026-12-01）：job 文件曾将 `set -eo pipefail` 放在 `#SBATCH` 前，
+  Slurm 遇首条 shell 命令就停止读取后续指令，故分区/CPU/内存/日志参数失效。
+  这符合 [Slurm 标准规则](https://slurm.schedmd.com/sbatch.html#SECTION_DESCRIPTION)，
+  不是已证实的集群策略变化。现已将指令移到 shell 命令前，入口显式参数保留。
+  `10_sa_train_job.bash` 指令本就在最前，无需因本问题修改 SA 入口。
+  分区是每用户隐藏分区 `h100a011_u_00950754`
   的父分区，`squeue` 看不到自己作业要 `squeue -a`（历史坑，见 11-13 日志）。
 - **数据落点三处要对齐**（已内置，改路径需同步改）：`23_prepare_dl3dv.py` 默认
   `--out /data/sata/00950754/dl3dv/dl3dv_480_fs` = `17_finesplat_job.bash` 的
