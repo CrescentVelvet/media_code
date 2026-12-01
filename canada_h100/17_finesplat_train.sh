@@ -63,9 +63,12 @@ cmd_start() {
     echo "提交: phase=$phase gpus=$gpus time=$t run=fs_${phase}_$RANDOM"
     # ⚠️ -o/-e 显式给：#SBATCH 里的 -o 在秒级失败时产物可能不落盘，stderr 单独落
     #    .err 才能追到失败原因（2026-12-01 冒烟 FAILED 无日志的教训）
+    # ⚠️ --cpus-per-task/--mem 必须命令行显式给：本集群忽略 file 内 #SBATCH -c/--mem
+    #    （682 实测只分到 1 CPU，4 个 DataLoader worker 饿死、20 分钟走不到第一个 step）
     FS_PHASE="$phase" FS_NPROC="$gpus" FS_SMOKE=0 \
     sbatch --partition="$PART" -o "$LOGD/fs_${phase}_%j.out" -e "$LOGD/fs_${phase}_%j.err" \
         --job-name="fs_${phase}" --gres="gpu:${gpus}" --time="$t" \
+        --cpus-per-task="${FS_CPUS:-32}" --mem="${FS_MEM:-200G}" \
         "$SCRIPT_DIR/17_finesplat_job.bash"
 }
 
@@ -81,6 +84,7 @@ cmd_smoke() {
     FS_PHASE="${FS_PHASE:-stage2}" FS_NPROC=2 FS_SMOKE=1 FS_STEPS=500 \
     sbatch --partition="$PART" -o "$LOGD/fs_smoke_%j.out" -e "$LOGD/fs_smoke_%j.err" \
         --job-name=fs_smoke --gres=gpu:2 --time=02:00:00 \
+        --cpus-per-task="${FS_CPUS:-32}" --mem="${FS_MEM:-200G}" \
         "$SCRIPT_DIR/17_finesplat_job.bash"
 }
 
