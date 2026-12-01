@@ -99,6 +99,12 @@ python finesplat/19_convert_train_data.py --batch ~/output/da3_portrait_batch_v2
   --out-root ~/datasets/finesplat_human_tr --split train \
   --scene-list-out ~/datasets/finesplat_human_tr/train_scenes.txt
 #    （单场景用 --scene <dir>；官方 DL3DV 数据见 canada_h100/README §6.7 的 23_prepare_dl3dv.py）
+#    UE 批量渲染包（人像增训）用 23a_prepare_ue.py：头肩固定窗裁剪后落同一契约
+#    python finesplat/23a_prepare_ue.py --verify                      # 跨帧投影闭环自检（30/30 命中才算过）
+#    python finesplat/23a_prepare_ue.py --src /data/00950754/datasets/ue53_portrait \
+#        --out /data/sata/00950754/ue/ue53_fs --split train --limit 3
+#    为什么必须裁：2048² 原画幅人像只占 6.5~11.8%，头宽 267px；整帧缩到 224² 后头部仅 29px
+#    （五官学不到），裁到头肩后 ~87px。裁剪窗按资产固定（头心轨迹漂移 <5px），保证主点一致
 #    build_train_config.py 无需手动跑：22_train.sh（含 21 冒烟）生成配置时内部调用，
 #    env 变量见该脚本文件头；只裁桶不改架构
 FINESPLAT_REPO=~/repos/FineSplat python finesplat/20_selftest_train.py \
