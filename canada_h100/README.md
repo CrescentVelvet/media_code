@@ -24,7 +24,8 @@ chmod +x *.sh *.py    # 首次在新 clone 里必做，否则 ./12_sa_train.sh �
 | 关掉某一个作业          | `scancel <JOBID>`；按名批量 `scancel --name=sa_train`                                                         |
 | **传数据上来**        | 本机 WSL：`13_rsync_dataset.sh --dry-run` 看清单，去掉 `--dry-run` 正式传（见 6.5 节）                                   |
 | **下 DL3DV 数据集**  | 服务器上 tmux 里跑 `./14_download_dl3dv.py --jobs 8` — 480P 755 GiB / 960P 2.7 TiB，落 `/data/sata`，约 1.9h / 7h（见 6.6 节） |
-| **FineSplat 训练** | `./17_finesplat_train.sh smoke` / `start stage2` / `start e2e`（完整顺序见 6.7 节）                    |
+| **FineSplat Stage-1** | [三段执行与周期评测计划](../finesplat/STAGE1_EXECUTION_PLAN.md)（正式入口及评测闭环待验收） |
+| FineSplat 历史 Stage-2/e2e | `./17_finesplat_train.sh smoke` / `start stage2` / `start e2e`（见 6.7 节；不用于当前 Stage-1 任务） |
 
 **最省心的用法：监控开一个终端常驻，另一个终端随便折腾。**
 
@@ -607,7 +608,8 @@ exit                     # 会话里退出命令也行
 ## 6.7 FineSplat 训练测试：`16_setup_finesplat_env.sh` + `17_finesplat_train.sh`
 
 > **当前目标为 Stage-1 重训**：本节 17/22 入口仅支持历史 Stage-2/e2e，不能用于
-> Stage-1 验收或估时。跨仓源码核验及新执行门槛见
+> Stage-1 验收或估时。执行总入口为 [Stage-1 执行计划](../finesplat/STAGE1_EXECUTION_PLAN.md)，
+> 含 1-a/b 每 5K、1-c 每 1K 保存与评测、阶段衔接和恢复验收。跨仓源码核验见
 > [Stage-1 训练审计](../finesplat/STAGE1_REPRO_AUDIT.md)。最新要求为打通从零训练能力，
 > 数据/配置与官方对齐；仅允许因OOM放弃24v和/或32v桶，差异单列。
 

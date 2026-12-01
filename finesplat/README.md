@@ -5,6 +5,12 @@
 本目录只放编排、自有数据适配、静态审计与评测脚本，**不复制官方代码**；官方仓 clone 到
 sibling（服务器 `../FineSplat`，WSL `~/repos/FineSplat`）。
 
+> **当前任务：Stage-1 从零训练（1-a→1-b→1-c）**。执行顺序、每 5K checkpoint/评测、
+> 1-c 每 1K 验收、恢复与成果归档统一见 [Stage-1 执行计划](STAGE1_EXECUTION_PLAN.md)。
+> 修复状态见 [对齐记录](STAGE1_ALIGNMENT.md)。下方 18～22 与 H100 17 号训练命令为
+> 历史 Stage-2/e2e 流程，不用于本次长训；自动周期评测尚待实现与验收。
+> 本次官方基线使用 `train/stage1_224res.pt`，不能用从 e2e 成品抽取的 Stage-1 代替。
+
 一句话：把 patch 从 14×14 缩到 4×4、每 patch 出 4 个有界子像素高斯，再用「Stage 1 视角分组 +
 Stage 2 三维空间序列化分组」两级局部性把注意力成本压回来，并靠渲染误差图迭代 4 步。
 224² / 6 视角下每视角 12,544 个高斯（`56×56×4`），剪枝到 10,368/视角时与 ZipSplat 同预算（62K）。
@@ -93,6 +99,9 @@ python finesplat/15_probe_camera_scale.py \
 python finesplat/05_inspect_ckpt.py --ckpt "$WEIGHT_PATH"
 ```
 
+历史 Stage-2 / 端到端训练命令（不属于当前 Stage-1 任务）：
+
+```bash
 # 6) 训练（本仓 Stage-2 / 端到端两段；前置=18/19/20 全绿）
 bash finesplat/18_prepare_train_assets.sh          # train 权重 + VGG19 .mat
 python finesplat/19_convert_train_data.py --batch ~/output/da3_portrait_batch_v2 \
@@ -152,7 +161,8 @@ python -m src.commands.eval_prune src/configs/DL3DV/eval/6v/posed.yaml
 | 评测/有 target 实拍，想把最后一点位姿误差吃掉 | 同上 + `POSE_OPT=1`（官方 unposed 口径） | +5.7 s；**用了 target 图本身**，不是纯泛化 |
 | 已经有可信位姿（误差 ≲0.1°） | `CAMERA_MODE=gt_pose_gt_intr` + `POSES_JSON` | 省掉 DA3；位姿差 1° 就比预测更差 |
 
-Stage-1-only 只作对照组：6 视角留出上比完整模型低 0.33 dB，但耗时几乎相同（20.1 s vs 19.4 s）。
+历史单样例 Stage-1-only 对照比完整模型低 0.33 dB，旧包装路径耗时为 20.1 s vs 19.4 s；
+这不是本次从零训练的验收基线，也不是纯 Stage-1 端侧性能结论。当前目标只部署 Stage-1。
 
 **外部位姿要先过一道格式关**：端侧管线的 `*_stage1_cameras.json` 里 `rotation3x3` 是
 **OpenGL 约定的 c2w**（相机 +z 朝后），直接喂会给 15 dB 级结果、`tokens visible` 从 5.7 掉到 1.7
@@ -176,8 +186,9 @@ $OUT_DIR/prune/step4_prune/...           03 的剪枝结果与 gs_count.json
 - 推理链已验证（官方发布权重 × 本机数据）；训练链的**代码编排与自检**由
   `build_train_config.py` + `18/19/20/21/22` 提供——归一化口径经 `06b` 数值钉死、
   数据契约经官方 `DynamicInputDataset` 实读验证、ckpt/loss/lr/EMA 语义经 `20` 对拍。
-  完整重训论文模型仍需 MVP 仓与 2Xplat 仓（前馈底座 Stage-1 的前两阶段），本目录
-  覆盖的是 FineSplat 仓内的 Stage-2 与 end_to_end 两段。
+  上述 18～22 覆盖 FineSplat 仓内的 Stage-2 与 end_to_end 两段。当前 Stage-1 另有
+  MVP（1-a/b）与 2Xplat（1-c）适配及三段冒烟记录，正式放行以
+  [Stage-1 执行计划](STAGE1_EXECUTION_PLAN.md)及对齐复验为准。
 - `TARGET_DIR` 缺省时得到的是**重渲染自一致**指标（同一批图既是 context 又是 target，
   位姿由 DA3 预测），不能当新视角泛化数字用。
 - 位姿-free 的数值依赖 DA3 预测质量；论文 `posed` 与 `unposed` 两栏不可混报。

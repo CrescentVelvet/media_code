@@ -1,5 +1,9 @@
 # FineSplat Stage-1 重训：公开源码审计与执行边界
 
+> 执行总入口：[STAGE1_EXECUTION_PLAN.md](STAGE1_EXECUTION_PLAN.md)。
+> 本文保留 2026-12-01 的源码审计与预算依据；三段冒烟后的问题及复验状态见
+> [STAGE1_ALIGNMENT.md](STAGE1_ALIGNMENT.md)，不得把历史状态当作当前放行结论。
+
 ## 目标与当前结论（2026-12-01）
 
 用户最终明确目标：**打通几何重建 Stage-1 从零到一的完整训练链，拥有从零开始训练
