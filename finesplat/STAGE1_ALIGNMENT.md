@@ -1,5 +1,119 @@
 # FineSplat Stage-1 重训：官方一致性对齐记录
 
+## 2026-12-02 长训前复审：暂不通过
+
+**三段冒烟已打通接口，但目前不能宣称训练语义与官方完全对齐，也不建议开始数天正式长训。**
+本节覆盖下文旧的“只消除接口阻塞”“100% 训练语义不变”等结论。以下为审查发现，
+不是已经完成的修复；本轮未修改训练代码、安装服务器环境或干预正在运行的作业。
+
+### 审查范围与证据
+
+- 本机 media_code 基线 `1b3aea0`；三份上游基线见下文。只读 SSH 核验了实际部署的
+  MVP trainer/training_utils/dataset/mvp_offset、2Xplat trainer/training_utils/model/dataset，
+  文件内容（归一化换行后的 SHA256）与本机审查对象一致。
+- YAML 解析后逐叶比较三份官方配置：差异限于路径与 wandb 标识；但路径是否正确、
+  入口是否执行了配置、运行时依赖是否等价，不能由 YAML diff 保证。
+- 重新运行 `test_mvp_offset_conversion.py`、`test_stage1c_conversion.py`：均通过。
+  这只覆盖头部转换、marker 分支与 offset 光线；没有覆盖完整模型输出、损失、梯度或一次参数更新。
+- CPU 提取真实源码函数验证了缺失 checkpoint 的行为、初始化重置、数据预处理差异；
+  提取真实循环控制结构做有限 epoch 重放，验证训练达到步数后仍进入后续 epoch。
+- 没有新提交 GPU 训练。已有单卡冒烟不能替代正式初始化、原 batch 的 8 卡 DDP 验收。
+
+### P1：1-c 实际 gsplat 缺少渲染对内参的梯度
+
+2Xplat `README.md:42-43` 明确要求安装 QitaoZhao 的 intrinsic-gradient gsplat。
+实际 1-c 使用 `/data/00950754/envs/finesplat`，其
+`lib/python3.11/site-packages/gsplat/cuda/_wrapper.py` 中，
+`_FullyFusedProjection.backward` 第 6 个返回值（对应输入 `Ks`）在 **1149 行为 None**；
+packed 分支对应 **1785 行也为 None**。这是实际安装代码的 AST 核验，不是仅凭版本号判断。
+
+2Xplat `src/model/gaussians.py:74-86` 使用默认 classic、`packed=False` 路径；
+`src/model/model.py` 的 `_render_and_compute_loss` 把预测 target 内参传入 renderer。
+因此当前渲染损失到 target 内参的直接梯度路径缺失；相机监督损失和 input 相机相关路径
+仍可能给几何网络梯度，不能误写为“DA3 完全没有梯度”。loss 能出数不能识别此问题。
+
+处理要求：给 1-c 独立锁定官方要求的依赖，保留其它 FineSplat 推理环境；增加只使用
+photometric loss 的小型非对称场景梯度检查，证明 target `fx/fy/cx/cy` 梯度存在、有限，
+并以有限差分核对。不能只检查 import 或函数签名。
+
+### P1：替换 MVP 入口改变了图像预处理
+
+官方 YAML 指定 `dataset.Dataset` 且 `square_crop: true`。原 `train.py` 使用
+`MVP/dataset.py:59-76`，224 高下先缩放到约 400×224，再居中裁 224×224。
+当前 `train_stage3.py` 使用 `MVP/data/dataset.py:18-40,67-76`，直接 resize 到桶尺寸
+224×224，未执行 square crop，且不使用配置中的 `dataset_name`。
+
+CPU 同输入探针：480×270 图片，原始 K=(400,400,240,135)。原路径输出
+K=(333.3333,331.8519,112,112)，水平保留原图约 x=105.7..373.3；动态桶路径输出
+K=(186.6667,331.8519,112,112)，水平范围约 x=0.57..478.43。两者图像和视场明显不同。
+2Xplat `src/utils/dataset_utils.py:18-74` 同样采用保持纵横比缩放+中心裁剪。
+
+公开的 FineSplat 专用 MVP 实现缺失，不能据此推断作者私有代码究竟用哪一种；
+但已足够否定 A1 中“只替换入口而保持语义”的结论。正式训练前需明确目标预处理，
+对同 scene/frame 验证图像、K、相机归一化与采样结果，记录任何尚未能确认的差异。
+
+### P1：1-b 初始化、恢复和失败处理没有分开
+
+`app_backbone_finetune.server.yaml` 固定 `resume_ckpt=1-a/120000` 且
+`reset_training_state=true`（这两个值本身来自官方，适用于首次进入 1-b）。
+但 `MVP/train_stage3.py:110-121` 每次启动都优先取该显式路径，因此中断后原命令重启
+仍加载 1-a、清零步数/优化器，忽略已经产出的 1-b checkpoint。
+
+更危险的是 `MVP/training_utils.py:124-134` 在必要初始化文件不存在/读取失败时
+只输出 traceback 和提示，随后返回 step=0 继续训练。CPU 探针确认缺失的指定 `.pt`
+不会抛出终止异常，模型保持随机初始化；加载初始权重并 reset 后步数也确实返回 (0,0)。
+
+此外 MVP trainer:126、2Xplat trainer:258 在恢复后均用当前 model 重建 EMA，
+没有恢复 checkpoint 内保存的 EMA；中断恢复不等价于连续训练。此处是上游既有问题，
+仍需要长训包装层处理，不能用“沿用官方”作为可靠恢复的依据。
+
+处理要求：显式区分首次初始化与 resume；必需文件加载失败即终止；恢复 model、EMA、
+optimizer、scheduler、步数，并核对随机状态/采样进度。用短连续运行与断点恢复对照验证。
+
+### P1：MVP 达到 train_steps 后不会正常结束
+
+`MVP/train_stage3.py:132-144` 外层 `range(1000000)`、内层 DataLoader；
+达到 `total_train_steps` 只 break 内层。外层仍继续 set_epoch 并开始下一轮读取。
+有限控制流重放：总步数 2、外层限定 5 epoch，实际达到 step=2 后仍启动全部 5 epoch，
+共消费 7 个 batch。真实实现可能一直运行到作业超时，影响串行测速和阶段衔接。
+
+只读检查测速日志时，1-a 已保存 step180，但尚无 `TORCHRUN_EXIT`。
+这与上述缺陷一致；不能继续将历史“保存后挂住”解释成普通 prefetch 清理慢。
+应修复终止条件，并实际验收 torchrun 返回 0、进程退出及后续阶段启动。
+
+### P2：1-c 的 85K 衔接路径实际写成了 8500
+
+`configs/stage1/stage1.server.yaml:50` 注释为 85K，实际文件名为
+`ckpt_0000000000008500.pt`。85K 的 16 位文件名应是 `ckpt_0000000000085000.pt`。
+1-b 每 5000 步保存，正常不会生成 step8500 文件，按当前配置会在进入 1-c 时失败。
+文件存在、metadata 步数、前段身份与头部布局都应在提交前检查。
+
+### 正式训练条件仍未满足
+
+- 服务器 MVP/2Xplat 实际训练清单均为 **2915** 行；官方 FineSplat 清单 **10350**。
+  仍须按 scene ID 做集合对齐，不能用“都是 DL3DV”或仅计数替代。
+- 配置指定 `/data/00950754/weights/da3_giant.safetensors` 只读检查不存在。
+  1-c 冒烟使用随机 DA3、batch 从 [4,2,1,1] 改为 [2,1]；这证明接口可运行，
+  没有验证正式初始化或保留桶的官方 batch。用户仅允许因 OOM 去掉 24v/32v，未授权减其它 batch。
+- 官方 Stage-1 checkpoint 已在服务器 `FineSplat/pretrained_weights/train/stage1_224res.pt`
+  存在（6153204103 字节），下文“尚待下载”不再适用；但本轮未完成全模型 strict 加载与前后向对拍。
+- 18 号测速脚本目前用随机 DA3/冒烟 appearance 权重、单卡、早期 warmup；
+  其“随机初始化只改数值不改速度”“单卡约等于 8 卡”的注释不构成实测证据。
+  高斯投影分布/覆盖范围会改变渲染工作量，DDP 和数据等待也需计入墙钟预算。
+
+### 重新放行所需的最小证据
+
+1. 修复梯度依赖、数据预处理、初始化/恢复、退出与衔接路径，并锁定部署源码/依赖版本。
+2. 官方完整清单及 DA3 初始化就绪；完整 1-b/1-c 模型的权重 key/shape 检查、固定输入
+   前向/损失/梯度对拍。私有实现缺失的部分明确列为重建，不能宣称已逐行复现。
+3. 保留桶使用官方 batch 的 8 卡短跑，检查各 rank 更新、有限梯度、checkpoint 保存/恢复/
+   正常退出；只按用户授权处理 24v/32v OOM。
+4. 按正式初始化及真实墙钟测速，再分别报告发布衔接路径 210K 和 YAML 跑满 245K 的预算。
+
+---
+
+以下为 2026-12-01 适配记录，冲突处以上方复审为准。
+
 > 配套：`STAGE1_REPRO_AUDIT.md`（阻塞审计）→ 本文（适配与对齐记录）。
 > 原则：适配只消除接口阻塞，训练语义与官方逐项对齐；每项适配给出官方出处或明确标注为
 > 「官方私有版必然存在、公开版缺失」的最小重建，不留暗改。
