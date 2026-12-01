@@ -643,6 +643,7 @@ python 23_prepare_dl3dv.py --verify              # 必须打印「✅ verify 通
 #      train/ 目录 2954 个，train_scenes.txt 2915 行（去重 2915，最短 70 帧，四桶全可用）；
 #      2916 = 3037 − 83（失败全在官方清单外）；38 test 已剔；累计 1,015,380 帧；
 #      11 分卷 10581 zip 全部 size 与 _manifest.json 逐条相等、0 个 .part
+#    盘上结构与 json 字段说明见 finesplat/TRAINING_REVIEW.md §1.6
 
 # 4) 冒烟（2 卡 / 1h / SMOKE 单桶 bs1 / ~500 步，验 DDP + sampler + ckpt 落点）
 cd ../canada_h100
