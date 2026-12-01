@@ -44,7 +44,7 @@ model:
   # [stage1-repro] 服务器路径（官方 pretrained_weights/da3_giant.safetensors）
   da_model_weights_path: /data/00950754/weights/da3_giant.safetensors
   # [stage1-repro] 1-b 段 85K 发布衔接点 ckpt（官方 pretrained_weights/appearance_backbone.pt）
-  mvp_weights_path: /data/sata/00950754/finesplat/stage1/ckpt/appearance_backbone_finetune/ckpt_0000000000008500.pt
+  mvp_weights_path: /data/sata/00950754/finesplat/stage1/ckpt/appearance_backbone_finetune/ckpt_0000000000085000.pt
 
 data:
   # [stage1-repro] 服务器路径（官方 src/data/dl3dv_train.txt，同 MVP 逐行 scene JSON 格式）

@@ -1,0 +1,76 @@
+diff --git a/src/commands/train.py b/src/commands/train.py
+index cb2111c..e2d9e7a 100644
+--- a/src/commands/train.py
++++ b/src/commands/train.py
+@@ -250,7 +250,8 @@ def main() -> None:
+     ckpt_load_path = config.training.get("resume_ckpt", "") or config.training.checkpoint_dir
+     reset_training_state = config.training.get("reset_training_state", False)
+     optimizer, lr_scheduler, cur_step, cur_param_step = auto_resume_job(
+-        ckpt_load_path, model, optimizer, lr_scheduler, reset_training_state
++        ckpt_load_path, model, optimizer, lr_scheduler, reset_training_state,
++        ema=ema,  # [stage1c] resume 时恢复 ckpt 内 EMA，不用当前 model 重建
+     )
+     dist.barrier()
+ 
+diff --git a/src/utils/training_utils.py b/src/utils/training_utils.py
+index e008c34..17bc758 100644
+--- a/src/utils/training_utils.py
++++ b/src/utils/training_utils.py
+@@ -170,6 +170,7 @@ def auto_resume_job(
+     optimizer: torch.optim.Optimizer,
+     lr_scheduler: torch.optim.lr_scheduler.LRScheduler,
+     reset_training_state: bool,
++    ema: "torch.nn.Module | None" = None,  # [stage1c] 传入则恢复 ckpt 内 EMA（仅 resume 情形）
+ ) -> tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LRScheduler, int, int]:
+     """Resume training from the latest checkpoint in the specified directory.
+ 
+@@ -189,15 +190,18 @@ def auto_resume_job(
+     param_update_step = 0
+     all_ckpt_paths = find_checkpoints(load_path)
+     if len(all_ckpt_paths) == 0:
++        # [stage1c] 显式指定的初始化文件缺失必须终止（静默回退随机初始化会让 1-c
++        # 漏接 1-b 权重整段白跑）；目录为空仍是合法的从零初始化。
++        if str(load_path).endswith(".pt"):
++            raise RuntimeError(f"[stage1c] 指定的初始化 checkpoint 不存在: {load_path}")
+         print_rank0(f"No checkpoint found in {load_path}, we will start from scratch")
+         return optimizer, lr_scheduler, forward_pass_step, param_update_step
+     try:
+         ckpt_path = all_ckpt_paths[-1]
+         checkpoint = torch.load(ckpt_path, map_location="cpu")
+-    except:
++    except Exception:
+         traceback.print_exc()
+-        print_rank0(f"Failed to load {ckpt_path}, we will start from scratch")
+-        return optimizer, lr_scheduler, forward_pass_step, param_update_step
++        raise RuntimeError(f"[stage1c] 加载 checkpoint 失败（禁止静默回退）: {ckpt_path}")
+ 
+     if isinstance(model, DDP):
+         status = model.module.load_state_dict(checkpoint['model'], strict=False)
+@@ -206,15 +210,18 @@ def auto_resume_job(
+     print_rank0(f"Loaded model from {os.path.abspath(ckpt_path)}, the status is {status}")
+ 
+     if not reset_training_state:
+-        try:
+-            optimizer.load_state_dict(checkpoint["optimizer"])
+-            lr_scheduler.load_state_dict(checkpoint["lr_scheduler"])
+-            forward_pass_step = checkpoint["fwdbwd_pass_step"]
+-            param_update_step = checkpoint["param_update_step"]
+-            print_rank0(f"Resumed optimizer and lr_scheduler from {ckpt_path}")
+-        except:
+-            traceback.print_exc()
+-            print_rank0(f"Failed to load optimizer and lr_scheduler from {ckpt_path}")
++        # [stage1c] 恢复不完整必须终止：optimizer/scheduler/步数/EMA 任一失败都会
++        # 使断点恢复不等价于连续训练，不允许静默继续。
++        optimizer.load_state_dict(checkpoint["optimizer"])
++        lr_scheduler.load_state_dict(checkpoint["lr_scheduler"])
++        forward_pass_step = checkpoint["fwdbwd_pass_step"]
++        param_update_step = checkpoint["param_update_step"]
++        print_rank0(f"Resumed optimizer and lr_scheduler from {ckpt_path}")
++        if ema is not None:
++            if "ema" not in checkpoint:
++                raise RuntimeError(f"[stage1c] checkpoint 缺少 EMA 状态: {ckpt_path}")
++            ema.load_state_dict(checkpoint["ema"])
++            print_rank0(f"Resumed EMA from {ckpt_path}")
+ 
+     return optimizer, lr_scheduler, forward_pass_step, param_update_step
+ 

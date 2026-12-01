@@ -52,6 +52,19 @@ def apply_patch(root, patch_path):
     print("补丁已应用")
 
 
+def apply_resume_patch(root, patch_path):
+    """2026-12-02 复审补丁：auto_resume fail-fast + EMA 恢复（[stage1c] 标记）。"""
+    tu = os.path.join(root, "src", "utils", "training_utils.py")
+    src = open(tu, encoding="utf-8").read()
+    if "[stage1c] 传入则恢复 ckpt 内 EMA" in src:
+        print("resume 补丁标记已存在，跳过 apply")
+        return
+    run(["git", "apply", "--check", patch_path], cwd=root)
+    run(["git", "apply", patch_path], cwd=root)
+    assert "[stage1c]" in open(tu, encoding="utf-8").read(), "apply 后仍未见标记"
+    print("resume 补丁已应用")
+
+
 def install_data_list(root, mvp_data_txt):
     dst_dir = os.path.join(root, "src", "data")
     os.makedirs(dst_dir, exist_ok=True)
@@ -82,9 +95,13 @@ def main():
     patch_path = os.path.join(args.media_code_finesplat, "patches",
                               "2xplat_stage1c_offset.patch")
     assert os.path.isfile(patch_path), f"补丁不存在: {patch_path}"
+    resume_patch = os.path.join(args.media_code_finesplat, "patches",
+                                "2xplat_stage1_resume.patch")
+    assert os.path.isfile(resume_patch), f"补丁不存在: {resume_patch}"
 
     ensure_repo(args.xplat_root)
     apply_patch(args.xplat_root, patch_path)
+    apply_resume_patch(args.xplat_root, resume_patch)
     install_data_list(args.xplat_root, args.mvp_data_txt)
     write_api_keys(args.xplat_root)
     print("\n🎉 1-c 部署完成。剩余前置：da3_giant.safetensors、1-b 85K ckpt、"

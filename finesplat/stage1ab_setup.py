@@ -61,6 +61,225 @@ NEW_ATTENTION = """            if config.training.train_stage == 1:
 
 API_KEYS_YAML = "wandb: offline-dummy-key-stage1-repro\n"
 
+# ---- 2026-12-02 长训前复审修复（见 finesplat/STAGE1_ALIGNMENT.md 顶部）----
+# 三个补丁均为精确字符串替换（锚点缺失/不唯一即拒绝），幂等标记 [stage1-repro]。
+
+# P1-4 终止条件：train_stage3.py 外层 range(1000000) 在达到 train_steps 后只退内层，
+# 进程空转到作业超时。改为同步退出外层循环，正常走 dist 收尾。
+OLD_TERM_LOOP = "for epoch in range(1000000):"
+NEW_TERM_LOOP = (
+    "training_done = False  # [stage1-repro] 达到 train_steps 后同步退出外层循环\n"
+    "for epoch in range(1000000):"
+)
+OLD_TERM_BREAK = (
+    "    for data_dict in data_loader:\n"
+    "        if cur_train_step == total_train_steps:\n"
+    "            break\n"
+)
+NEW_TERM_BREAK = (
+    "    for data_dict in data_loader:\n"
+    "        if cur_train_step == total_train_steps:\n"
+    "            training_done = True  # [stage1-repro] 原实现只退内层，外层继续空转\n"
+    "            break\n"
+)
+OLD_TERM_END = "\ndist.barrier()\ndist.destroy_process_group()\n"
+NEW_TERM_END = (
+    "\n    if training_done:\n"
+    "        break\n"
+    "\n"
+    "dist.barrier()\ndist.destroy_process_group()\n"
+)
+
+# P1-3a 恢复时连 EMA 一起恢复：trainer 把 ema 传入 auto_resume_job。
+OLD_RESUME_CALL = (
+    "optimizer, lr_scheduler, cur_train_step, cur_param_update_step = auto_resume_job(\n"
+    "    ckpt_load_path,\n"
+    "    model,\n"
+    "    optimizer,\n"
+    "    lr_scheduler,\n"
+    "    reset_training_state,\n"
+    ")\n"
+)
+NEW_RESUME_CALL = (
+    "optimizer, lr_scheduler, cur_train_step, cur_param_update_step = auto_resume_job(\n"
+    "    ckpt_load_path,\n"
+    "    model,\n"
+    "    optimizer,\n"
+    "    lr_scheduler,\n"
+    "    reset_training_state,\n"
+    "    ema=ema,  # [stage1-repro] resume 时恢复 ckpt 内 EMA，不用当前 model 重建\n"
+    ")\n"
+)
+
+# P1-3b auto_resume_job：显式文件缺失/损坏即终止；resume 时恢复 EMA。
+OLD_AR_SIG = (
+    "def auto_resume_job(\n"
+    "    load_path,\n"
+    "    model,\n"
+    "    optimizer,\n"
+    "    lr_scheduler,\n"
+    "    reset_training_state\n"
+    "):"
+)
+NEW_AR_SIG = (
+    "def auto_resume_job(\n"
+    "    load_path,\n"
+    "    model,\n"
+    "    optimizer,\n"
+    "    lr_scheduler,\n"
+    "    reset_training_state,\n"
+    "    ema=None,  # [stage1-repro] 传入则恢复 ckpt 内 EMA（仅 resume 情形）\n"
+    "):"
+)
+OLD_AR_EMPTY = (
+    "    all_ckpt_paths = find_checkpoints(load_path)\n"
+    "    if len(all_ckpt_paths) == 0:\n"
+    '        print_rank0(f"No checkpoint found in {load_path}, we will start from scratch")\n'
+    "        return optimizer, lr_scheduler, forward_pass_step, param_update_step\n"
+    "    try:\n"
+    "        ckpt_path = all_ckpt_paths[-1]\n"
+    "        checkpoint = torch.load(ckpt_path, map_location=\"cpu\")\n"
+    "    except:\n"
+    "        traceback.print_exc()\n"
+    '        print_rank0(f"Failed to load {ckpt_path}, we will start from scratch")\n'
+    "        return optimizer, lr_scheduler, forward_pass_step, param_update_step\n"
+)
+NEW_AR_EMPTY = (
+    "    all_ckpt_paths = find_checkpoints(load_path)\n"
+    "    if len(all_ckpt_paths) == 0:\n"
+    "        # [stage1-repro] 显式指定的初始化文件缺失必须终止：静默回退随机初始化会让\n"
+    "        # 1-b 漏接 1-a 权重整段白跑；目录为空仍是合法的从零初始化。\n"
+    "        if str(load_path).endswith(\".pt\"):\n"
+    "            raise RuntimeError(f\"[stage1-repro] 指定的初始化 checkpoint 不存在: {load_path}\")\n"
+    '        print_rank0(f"No checkpoint found in {load_path}, we will start from scratch")\n'
+    "        return optimizer, lr_scheduler, forward_pass_step, param_update_step\n"
+    "    try:\n"
+    "        ckpt_path = all_ckpt_paths[-1]\n"
+    "        checkpoint = torch.load(ckpt_path, map_location=\"cpu\")\n"
+    "    except Exception:\n"
+    "        traceback.print_exc()\n"
+    '        raise RuntimeError(f"[stage1-repro] 加载 checkpoint 失败（禁止静默回退）: {ckpt_path}")\n'
+)
+OLD_AR_STATE = (
+    "    # resume training state\n"
+    "    if not reset_training_state:\n"
+    "        try:\n"
+    "            optimizer.load_state_dict(checkpoint[\"optimizer\"])\n"
+    "            lr_scheduler.load_state_dict(checkpoint[\"lr_scheduler\"])\n"
+    "            forward_pass_step = checkpoint[\"fwdbwd_pass_step\"]\n"
+    "            param_update_step = checkpoint[\"param_update_step\"]\n"
+    '            print_rank0(f"Resumed optimizer and lr_scheduler from {ckpt_path}")\n'
+    "        except:\n"
+    "            traceback.print_exc()\n"
+    '            print_rank0(f"Failed to load optimizer and lr_scheduler from {ckpt_path}")\n'
+)
+NEW_AR_STATE = (
+    "    # resume training state\n"
+    "    if not reset_training_state:\n"
+    "        # [stage1-repro] 恢复不完整必须终止：optimizer/scheduler/步数/EMA 任一失败\n"
+    "        # 都会使断点恢复不等价于连续训练，不允许静默继续。\n"
+    "        optimizer.load_state_dict(checkpoint[\"optimizer\"])\n"
+    "        lr_scheduler.load_state_dict(checkpoint[\"lr_scheduler\"])\n"
+    "        forward_pass_step = checkpoint[\"fwdbwd_pass_step\"]\n"
+    "        param_update_step = checkpoint[\"param_update_step\"]\n"
+    '        print_rank0(f"Resumed optimizer and lr_scheduler from {ckpt_path}")\n'
+    "        if ema is not None:\n"
+    "            if \"ema\" not in checkpoint:\n"
+    '                raise RuntimeError(f"[stage1-repro] checkpoint 缺少 EMA 状态: {ckpt_path}")\n'
+    '            ema.load_state_dict(checkpoint["ema"])\n'
+    '            print_rank0(f"Resumed EMA from {ckpt_path}")\n'
+)
+
+# P1-2 预处理：data/dataset.py 直接拉伸到桶分辨率（宽高比畸变、忽略 square_crop）。
+# 与官方 train.py 入口（MVP/dataset.py）对齐：按 960:540 保纵横比缩放到 patch 倍数，
+# 再中心裁正方形并平移主点。2Xplat dataset_utils 同为 cover+crop 口径。
+OLD_PP_SIG = "def resize_and_crop(image, target_size, fxfycxcy):"
+NEW_PP_SIG = "def resize_and_crop(image, target_size, fxfycxcy, square_crop=False):  # [stage1-repro]"
+OLD_PP_TAIL = (
+    "    resized_image = cv2.resize(image, (target_width, target_height))\n"
+    "    new_fx = fx * (target_width / w)\n"
+    "    new_fy = fy * (target_height / h)\n"
+    "    new_cx = cx * (target_width / w)\n"
+    "    new_cy = cy * (target_height / h)\n"
+    "        \n"
+    "    return resized_image, [new_fx, new_fy, new_cx, new_cy]\n"
+)
+NEW_PP_TAIL = (
+    "    resized_image = cv2.resize(image, (target_width, target_height))\n"
+    "    new_fx = fx * (target_width / w)\n"
+    "    new_fy = fy * (target_height / h)\n"
+    "    new_cx = cx * (target_width / w)\n"
+    "    new_cy = cy * (target_height / h)\n"
+    "\n"
+    "    # [stage1-repro] square_crop：中心裁正方形并平移主点（与官方 train.py 的\n"
+    "    # MVP/dataset.py resize_and_crop 逐行一致）\n"
+    "    if square_crop:\n"
+    "        min_size = min(target_width, target_height)\n"
+    "        start_h = (target_height - min_size) // 2\n"
+    "        start_w = (target_width - min_size) // 2\n"
+    "        resized_image = resized_image[start_h:start_h+min_size, start_w:start_w+min_size, :]\n"
+    "        new_cx -= start_w\n"
+    "        new_cy -= start_h\n"
+    "\n"
+    "    return resized_image, [new_fx, new_fy, new_cx, new_cy]\n"
+)
+OLD_PP_PROC = (
+    "    def process_frames(self, frames, image_base_dir, resolution):\n"
+    "        fxfycxcy_list = []\n"
+    "        image_list = []\n"
+    "\n"
+    "        resize_w, resize_h = int(resolution[1]), int(resolution[0])\n"
+    "\n"
+    "        for frame in frames:\n"
+    "            image = np.array(Image.open(os.path.join(image_base_dir, frame[\"file_path\"])))\n"
+    '            fxfycxcyhw = [frame["fx"], frame["fy"], frame["cx"], frame["cy"], frame["h"], frame["w"]]\n'
+    "\n"
+    "            image, fxfycxcy = resize_and_crop(image, (resize_w, resize_h), fxfycxcyhw)\n"
+)
+NEW_PP_PROC = (
+    "    def process_frames(self, frames, image_base_dir, resolution):\n"
+    "        fxfycxcy_list = []\n"
+    "        image_list = []\n"
+    "\n"
+    "        # [stage1-repro] 与官方 train.py 入口（MVP/dataset.py process_frames）对齐：\n"
+    "        # square_crop=true 时按 resize_h/540*960 保纵横比缩放到 patch 倍数，再中心裁\n"
+    "        # 正方形（原实现直接拉伸到 resolution，宽高比畸变，且忽略 square_crop）。\n"
+    "        # 2Xplat src/utils/dataset_utils.py 同为 cover+crop 口径。\n"
+    "        square_crop = self.config.data.get(\"square_crop\", False)\n"
+    "        if square_crop:\n"
+    "            patch = self.config.model.patch_size * self.config.model.get(\"patch_factor\", 2)\n"
+    "            resize_h = int(round(self.config.data.resize_h / patch)) * patch\n"
+    "            resize_w = int(round(int(self.config.data.resize_h / 540 * 960) / patch)) * patch\n"
+    "        else:\n"
+    "            resize_w, resize_h = int(resolution[1]), int(resolution[0])\n"
+    "\n"
+    "        for frame in frames:\n"
+    "            image = np.array(Image.open(os.path.join(image_base_dir, frame[\"file_path\"])))\n"
+    '            fxfycxcyhw = [frame["fx"], frame["fy"], frame["cx"], frame["cy"], frame["h"], frame["w"]]\n'
+    "\n"
+    "            image, fxfycxcy = resize_and_crop(image, (resize_w, resize_h), fxfycxcyhw, square_crop)\n"
+)
+
+# (文件名, [(old, new), ...])；同一文件多处替换在一次读写内完成
+MVP_PATCHES = {
+    "train_stage3.py": [
+        (OLD_TERM_LOOP, NEW_TERM_LOOP),
+        (OLD_TERM_BREAK, NEW_TERM_BREAK),
+        (OLD_TERM_END, NEW_TERM_END),
+        (OLD_RESUME_CALL, NEW_RESUME_CALL),
+    ],
+    "training_utils.py": [
+        (OLD_AR_SIG, NEW_AR_SIG),
+        (OLD_AR_EMPTY, NEW_AR_EMPTY),
+        (OLD_AR_STATE, NEW_AR_STATE),
+    ],
+    os.path.join("data", "dataset.py"): [
+        (OLD_PP_SIG, NEW_PP_SIG),
+        (OLD_PP_TAIL, NEW_PP_TAIL),
+        (OLD_PP_PROC, NEW_PP_PROC),
+    ],
+}
+
 
 def sha256_of(path):
     h = hashlib.sha256()
@@ -112,6 +331,52 @@ def patch_attention(mvp_root, check=False):
         f.write(new_content)
     print("✅ model/mvp.py stage-1 注意力已参数化（224² 口径）")
     return True
+
+
+def patch_mvp_files(mvp_root, check=False):
+    """2026-12-02 复审修复：终止条件 / auto_resume fail-fast+EMA / 预处理 crop。
+
+    每处替换要求锚点在文件中唯一；任一缺失/不唯一即整体拒绝（防盲目错改）。
+    幂等：文件已含 [stage1-repro] 且所有 new 锚点在位则跳过。
+    """
+    all_ok = True
+    for rel, pairs in MVP_PATCHES.items():
+        target = os.path.join(mvp_root, rel)
+        with open(target, encoding="utf-8") as f:
+            content = f.read()
+        already = all(new in content for _, new in pairs)
+        if already:
+            print(f"⏭️  {rel} 复审补丁已生效（幂等跳过）")
+            continue
+        if check:
+            print(f"❌ {rel} 未打复审补丁")
+            all_ok = False
+            continue
+        if PATCH_MARKER in content:
+            print(f"❌ {rel} 含部分补丁标记但锚点不齐，拒绝叠加（需人工核对）: {target}",
+                  file=sys.stderr)
+            all_ok = False
+            continue
+        new_content = content
+        for old, new in pairs:
+            n = new_content.count(old)
+            if n != 1:
+                print(f"❌ {rel} 锚点出现 {n} 次（要求唯一），拒绝修补: {old[:60]!r}...",
+                      file=sys.stderr)
+                all_ok = False
+                new_content = None
+                break
+            new_content = new_content.replace(old, new, 1)
+        if new_content is None:
+            continue
+        backup = target + ".bak_stage1"
+        if not os.path.exists(backup):
+            shutil.copyfile(target, backup)
+            print(f"📦 备份 -> {backup}")
+        with open(target, "w", encoding="utf-8", newline="\n") as f:
+            f.write(new_content)
+        print(f"✅ {rel} 复审补丁已应用（{len(pairs)} 处）")
+    return all_ok
 
 
 def ensure_api_keys(mvp_root, check=False):
@@ -169,6 +434,7 @@ def main():
     ok = True
     ok &= deploy_mvp_offset(args.mvp_root, args.media_code_finesplat, check=args.check)
     ok &= patch_attention(args.mvp_root, check=args.check)
+    ok &= patch_mvp_files(args.mvp_root, check=args.check)
     ok &= ensure_api_keys(args.mvp_root, check=args.check)
     ok &= write_data_txt(args.data_txt, args.scene_json_list, args.scene_json_dir, check=args.check)
     print("== check 通过 ==" if ok else "== 存在未就绪项 ==")
