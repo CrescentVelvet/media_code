@@ -55,8 +55,11 @@ cmd_start() {
     local data="/data/sata/00950754/dl3dv/dl3dv_480_fs/train_scenes.txt"
     [ -f "$data" ] || { echo "❌ 缺 $data —— 先跑 finesplat/23_prepare_dl3dv.py 全量转换"; exit 1; }
     echo "提交: phase=$phase gpus=$gpus time=$t run=fs_${phase}_$RANDOM"
+    # ⚠️ -o/-e 显式给：#SBATCH 里的 -o 在秒级失败时产物可能不落盘，stderr 单独落
+    #    .err 才能追到失败原因（2026-12-01 冒烟 FAILED 无日志的教训）
     FS_PHASE="$phase" FS_NPROC="$gpus" FS_SMOKE=0 \
-    sbatch --partition="$PART" --job-name="fs_${phase}" --gres="gpu:${gpus}" --time="$t" \
+    sbatch --partition="$PART" -o "$LOGD/fs_${phase}_%j.out" -e "$LOGD/fs_${phase}_%j.err" \
+        --job-name="fs_${phase}" --gres="gpu:${gpus}" --time="$t" \
         "$SCRIPT_DIR/17_finesplat_job.bash"
 }
 
@@ -65,7 +68,8 @@ cmd_smoke() {
     [ -f "$MY_ROOT/envs/activate_finesplat.sh" ] || { echo "❌ 先跑 16_setup_finesplat_env.sh"; exit 1; }
     echo "提交冒烟: 2 卡 / 1h / SMOKE(单桶 bs1) / ~500 步"
     FS_PHASE="${FS_PHASE:-stage2}" FS_NPROC=2 FS_SMOKE=1 FS_STEPS=500 \
-    sbatch --partition="$PART" --job-name=fs_smoke --gres=gpu:2 --time=01:00:00 \
+    sbatch --partition="$PART" -o "$LOGD/fs_smoke_%j.out" -e "$LOGD/fs_smoke_%j.err" \
+        --job-name=fs_smoke --gres=gpu:2 --time=01:00:00 \
         "$SCRIPT_DIR/17_finesplat_job.bash"
 }
 
@@ -74,7 +78,7 @@ case "${1:-}" in
     smoke) shift; cmd_smoke ;;
     ls)    my_jobs | awk -F'|' '{printf "  job %s  %s  %s  %s  %s  nodes=%s\n",$1,$3,$4,$5,$7,$6}' ;;
     stat)  squeue -a -u "$(whoami)" ; ;;
-    tail)  if [ -n "${2:-}" ]; then f=$(ls -t "$LOGD"/fs_*_"$2".out 2>/dev/null | head -1); else f=$(ls -t "$LOGD"/fs_*.out 2>/dev/null | head -1); fi
+    tail)  if [ -n "${2:-}" ]; then f=$(ls -t "$LOGD"/fs_*_"$2".out "$LOGD"/fs_*_"$2".err /data/sata/00950754/finesplat/analysis/logs/fs_"$2"_*.log 2>/dev/null | head -1); else f=$(ls -t "$LOGD"/fs_*.out "$LOGD"/fs_*.err /data/sata/00950754/finesplat/analysis/logs/fs_*.log 2>/dev/null | head -1); fi
            [ -n "$f" ] && { echo "# $f"; tail -f "$f"; } || echo "无 fs_* 日志";;
     stop)  ids=$(my_jobs | awk -F'|' '{print $1}'); if [ -n "${2:-}" ]; then ids="$2"; fi
            [ -n "$ids" ] && { echo "scancel: $ids"; scancel $ids; } || echo "无在跑作业";;

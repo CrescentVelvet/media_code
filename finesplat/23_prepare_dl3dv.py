@@ -97,13 +97,19 @@ def convert_one(zip_path: str, out_root: str, dry: bool = False) -> tuple[str, s
         except Exception as e:
             return scene_id, "fail", f"transforms: {e}"
 
-        # 断点续跑：json 已存在且帧数一致
+        # 断点续跑：json 已存在且帧数一致 **且所有 png 都在盘上**
+        # （2026-12-01 冒烟失败的真因：只查 json 会把上次中断留的残次场景当 done，
+        #  数据集读缺失图片直接炸）
         if os.path.isfile(jp):
             try:
                 with open(jp, encoding="utf-8") as f:
                     old = json.load(f)
                 if len(old.get("frames", [])) == len(frames):
-                    return scene_id, "skip", f"{len(frames)} frames"
+                    ids = {os.path.basename(fr["file_path"]) for fr in frames}
+                    have = set(os.listdir(os.path.join(sdir, "images_8"))) \
+                        if os.path.isdir(os.path.join(sdir, "images_8")) else set()
+                    if ids <= have:
+                        return scene_id, "skip", f"{len(frames)} frames"
             except Exception:
                 pass  # 损坏则重转
 

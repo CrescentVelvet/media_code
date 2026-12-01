@@ -28,6 +28,12 @@ if [ "${FS_SMOKE:-0}" = "1" ]; then export SMOKE=1; fi
 # ckpt 落点重定向到 sata（/data 只剩 ~700G；e2e 全量 ckpt 22.5GB/次）。
 # 官方 train_out_dir() 原生读 train.out_dir（eval_paths.py:85），布局不变。
 export TRAIN_EXPERIMENTS="${TRAIN_EXPERIMENTS:-/data/sata/00950754/finesplat/analysis}"
+# 自我留档：2026-12-01 冒烟 FAILED(1:0) 且 slurm -o 产物被集群机制清掉、sacct 也查不到，
+# 教训 → 无论 -o 是否幸存，都把 stdout/stderr tee 一份到 sata 自己的 logs 目录
+FS_SELFLOG="$TRAIN_EXPERIMENTS/logs/fs_${SLURM_JOB_ID:-local}_$(date +%Y%m%d_%H%M%S).log"
+mkdir -p "$(dirname "$FS_SELFLOG")"
+exec > >(tee -a "$FS_SELFLOG") 2>&1
+echo "📝 self-log: $FS_SELFLOG"
 # DL3DV 转换数据根（23_prepare_dl3dv.py 默认 --out）：不 export 的话 22_train.sh
 # 会退回 $HOME/datasets/finesplat_human_tr 自有数据
 export FINESPLAT_TRAIN_DATA="${FS_TRAIN_DATA:-/data/sata/00950754/dl3dv/dl3dv_480_fs}"
