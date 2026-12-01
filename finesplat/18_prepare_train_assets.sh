@@ -30,7 +30,9 @@ if command -v hf >/dev/null 2>&1; then HF_CLI="hf"
 elif command -v huggingface-cli >/dev/null 2>&1; then HF_CLI="huggingface-cli"
 else
     echo "📦 安装 huggingface_hub CLI"
-    pip install --index-url "${PYPI_INDEX:-https://pypi.tuna.tsinghua.edu.cn/simple}" -q huggingface_hub || exit 1
+    # pip 源：境内默认清华；迪拜机房清华 12s 超时 → 服务器 env 里 export PYPI_INDEX=https://pypi.org/simple
+    : "${PYPI_INDEX:=https://pypi.tuna.tsinghua.edu.cn/simple}"
+    pip install --index-url "$PYPI_INDEX" -q huggingface_hub || exit 1
     HF_CLI="hf"
 fi
 

@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# 17_finesplat_train.sh — FineSplat 训练的登录节点入口（start / smoke / ls / tail / stop）
+#
+#   ./17_finesplat_train.sh smoke            2 卡 / 1h / SMOKE 配置（~500 步）
+#   ./17_finesplat_train.sh start            8 卡 / 168h / Stage-2 正式（20000 步）
+#   ./17_finesplat_train.sh start e2e        8 卡 / 168h / 端到端（10000 步）
+#   ./17_finesplat_train.sh start stage2 12h 8 卡 / 12h（快速试跑）
+#   ./17_finesplat_train.sh ls | tail [ID] | stop [ID] | stat
+#
+# 前置（顺序执行，全部在登录节点 tmux 里）：
+#   1) bash 16_setup_finesplat_env.sh                 # 建 env + clone 官方仓
+#   2) source /data/00950754/envs/activate_finesplat.sh
+#      cd /data/00950754/code/media_code/finesplat
+#      bash 18_prepare_train_assets.sh                # train 权重 + VGG .mat（迪拜直连）
+#   3) python 23_prepare_dl3dv.py --verify            # 数据转换脚本对拍自测
+#      python 23_prepare_dl3dv.py --workers 8         # 2916 场景全量转换（放 tmux）
+#   4) 回本目录 ./17_finesplat_train.sh smoke → 绿了再 start
+#
+# ⚠️ 数据转换别在登录节点开高并发（README 坑：登录节点禁重 CPU）；
+#    跑完用 du 对账：约 2916 × ~110MB ≈ 320GB，落 /data/sata。
+set -eo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MY_ROOT=/data/00950754
+LOGD=$MY_ROOT/logs
+
+need_login_node() {
+    if [ -n "${SLURM_JOB_ID:-}" ]; then
+        echo "⚠️ 当前在作业里（SLURM_JOB_ID=$SLURM_JOB_ID），请回登录节点执行"; exit 1
+    fi
+}
+my_jobs() { squeue -a -u "$(whoami)" -h -o '%i|%P|%j|%T|%M|%D|%R|%b' 2>/dev/null | awk -F'|' '$3 ~ /^fs_/'; }
+
+cmd_start() {
+    local phase="${1:-stage2}" hours="${2:-168h}" gpus="${3:-8}"
+    local t; case "$hours" in
+        *h) t=$(printf "%02d:00:00" "${hours%h}") ;;
+        *:*) t="$hours" ;;
+        *) t=$(printf "%02d:00:00" "$hours") ;;
+    esac
+    need_login_node
+    [ "$phase" = stage2 ] || [ "$phase" = e2e ] || { echo "❌ phase 只能是 stage2|e2e"; exit 1; }
+    if [ -n "$(my_jobs)" ]; then
+        echo "已有 fs_* 作业，先 ./17_finesplat_train.sh stop 或 scancel："; my_jobs; exit 1
+    fi
+    [ -f "$MY_ROOT/envs/activate_finesplat.sh" ] || { echo "❌ 先跑 16_setup_finesplat_env.sh"; exit 1; }
+    local data="/data/sata/00950754/dl3dv/dl3dv_480_fs/train_scenes.txt"
+    [ -f "$data" ] || { echo "❌ 缺 $data —— 先跑 finesplat/23_prepare_dl3dv.py 全量转换"; exit 1; }
+    echo "提交: phase=$phase gpus=$gpus time=$t run=fs_${phase}_$RANDOM"
+    FS_PHASE="$phase" FS_NPROC="$gpus" FS_SMOKE=0 \
+    sbatch --job-name="fs_${phase}" --gres="gpu:${gpus}" --time="$t" \
+        "$SCRIPT_DIR/17_finesplat_job.bash"
+}
+
+cmd_smoke() {
+    need_login_node
+    [ -f "$MY_ROOT/envs/activate_finesplat.sh" ] || { echo "❌ 先跑 16_setup_finesplat_env.sh"; exit 1; }
+    echo "提交冒烟: 2 卡 / 1h / SMOKE(单桶 bs1) / ~500 步"
+    FS_PHASE="${FS_PHASE:-stage2}" FS_NPROC=2 FS_SMOKE=1 FS_STEPS=500 \
+    sbatch --job-name=fs_smoke --gres=gpu:2 --time=01:00:00 \
+        "$SCRIPT_DIR/17_finesplat_job.bash"
+}
+
+case "${1:-}" in
+    start) shift; cmd_start "$@" ;;
+    smoke) shift; cmd_smoke ;;
+    ls)    my_jobs | awk -F'|' '{printf "  job %s  %s  %s  %s  %s  nodes=%s\n",$1,$3,$4,$5,$7,$6}' ;;
+    stat)  squeue -a -u "$(whoami)" ; ;;
+    tail)  if [ -n "${2:-}" ]; then f=$(ls -t "$LOGD"/fs_*_"$2".out 2>/dev/null | head -1); else f=$(ls -t "$LOGD"/fs_*.out 2>/dev/null | head -1); fi
+           [ -n "$f" ] && { echo "# $f"; tail -f "$f"; } || echo "无 fs_* 日志";;
+    stop)  ids=$(my_jobs | awk -F'|' '{print $1}'); if [ -n "${2:-}" ]; then ids="$2"; fi
+           [ -n "$ids" ] && { echo "scancel: $ids"; scancel $ids; } || echo "无在跑作业";;
+    *) grep -E "^#   " "$0" | sed 's/^#   //' ;;
+esac

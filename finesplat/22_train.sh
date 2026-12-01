@@ -50,8 +50,12 @@ fi
 [ "$missing" = "1" ] && exit 1
 
 echo "🚀 [22] 生成训练配置（PHASE=$PHASE RUN=$RUN_NAME）"
+# 注意：`${VAR:+KEY="$VAR"}` 展开出的词首字符是 $，bash 不认作命令赋值前缀
+# （21_train_smoke.sh 同坑，曾导致 unposed 冒烟假通过）——必须显式 export
+[ -n "$STEPS" ] && export NUM_STEPS="$STEPS"
+[ -n "$LR" ] && export LR
 CFG_OUT="$CFG" BASE_CONFIG="$BASE" DATA_ROOT="$TRAIN_DATA_ROOT" SPLIT="$TRAIN_SPLIT" \
-SCENE_LIST="$TRAIN_SCENE_LIST" RUN_NAME="$RUN_NAME" ${STEPS:+NUM_STEPS="$STEPS"} ${LR:+LR="$LR"} \
+SCENE_LIST="$TRAIN_SCENE_LIST" RUN_NAME="$RUN_NAME" \
 "$CONDA_PREFIX/bin/python" "$SCRIPT_DIR/build_train_config.py" || exit 1
 
 echo "🔍 训练前自检（--require-assets）"
@@ -60,7 +64,11 @@ echo "🔍 训练前自检（--require-assets）"
 
 if [ "$DRY" = "1" ]; then echo "🅳 DRY=1：到此为止（配置=$CFG）"; exit 0; fi
 
-OUTD="$(dirname "$FINESPLAT_REPO")/analysis/train/$RUN_NAME"
+OUTD="$("$CONDA_PREFIX/bin/python" -c "
+import sys; sys.path.insert(0, '$FINESPLAT_REPO')
+from src.utils.eval_paths import train_out_dir
+from omegaconf import OmegaConf
+print(train_out_dir(OmegaConf.load('$CFG')))")"
 mkdir -p "$OUTD" "$RESULTS_DIR"
 LOG="$RESULTS_DIR/train_${RUN_NAME}_$(date +%Y%m%d_%H%M%S).log"
 cd "$FINESPLAT_REPO" || exit 1

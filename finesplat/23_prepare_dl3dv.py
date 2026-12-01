@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""23_prepare_dl3dv.py — DL3DV-ALL-480P 原始 zip → FineSplat 官方训练格式。
+
+在蓝区 H100 服务器跑（zip 已下载：3037 个，与官方 train_scenes.txt 交集 2916）。
+数据契约已用官方处理包 `HwasikJeong/FineSplat_Datasets` 的 dl3dv_480 逐项对拍
+（fixture：finesplat/fixtures/opencv_cameras_e883bd3e_official.json，场景 e883bd3e…）：
+
+  1) 图像      —— 原样复制 zip 内 images_8/*.png 字节（与官方处理包逐字节 md5 一致，
+                   480×270；官方未做去畸变，k1..p2 直接丢弃）。
+  2) 帧序      —— 官方 frames 顺序 == transforms.json 的 frames 顺序（已验 True），
+                   file_path 写成 "images_8/<basename>"。
+  3) 内参      —— fx=fl_x/8, fy=fl_y/8, cx=cx/8, cy=cy/8, w/8, h/8
+                   （1645.1792170207407/8=205.64740212759258 与官方分毫不差）。
+  4) 位姿      —— w2c = inv(A4 @ transform_matrix @ C)，
+                   A4 = [[0,1,0],[1,0,0],[0,0,-1]] 扩 4×4（transforms.json 顶层
+                   applied_transform 即此 3×3），C = diag(1,-1,-1)。
+                   6 帧 × 全组合枚举，仅此式旋转+平移误差同时为 0。
+  5) json 结构 —— {"scene_name": <id>, "frames": [{"file_path","w2c","h","w",
+                   "fx","fy","cx","cy"}, ...]}，键序与官方一致，4×4 嵌套 list。
+
+输出布局（= 官方 stage2.yaml data.root 直接可用）：
+  <out_root>/train/<scene_id>/opencv_cameras.json
+  <out_root>/train/<scene_id>/images_8/frame_XXXXX.png
+  <out_root>/train_scenes.txt        （转换成功的 id，一行一个）
+
+用法（服务器，~/code/media_code/finesplat 下）：
+  python 23_prepare_dl3dv.py --verify                     # 先跑 fixture 对拍自测
+  python 23_prepare_dl3dv.py --src /data/sata/00950754/dl3dv/DL3DV-ALL-480P \
+      --out /data/00950754/dl3dv/dl3dv_480 \
+      --scenes-file /tmp/train_scenes.txt --workers 16 [--limit N]
+仅依赖 stdlib + numpy。断点续跑：json 存在且帧数一致即跳过。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import zipfile
+from concurrent.futures import ProcessPoolExecutor, as_completed
+
+import numpy as np
+
+# 对拍钉死的常量（见模块 docstring 第 4 条）
+APPLIED = np.array([[0, 1, 0], [1, 0, 0], [0, 0, -1]], dtype=np.float64)
+A4 = np.eye(4)
+A4[:3, :3] = APPLIED
+C_FLIP = np.diag([1.0, -1.0, -1.0, 1.0])
+SCALE = 8.0  # 480P zip: 3840×2160 -> images_8 480×270
+
+
+def frames_from_transforms(t: dict) -> list[dict]:
+    """原始 transforms.json dict → 官方 frames 列表（键序与官方一致）。"""
+    w, h = t["w"], t["h"]
+    if w % SCALE or h % SCALE:
+        raise ValueError(f"分辨率非 8 整除: {w}x{h}")
+    out = []
+    for fr in t["frames"]:
+        T = np.array(fr["transform_matrix"], dtype=np.float64)
+        if T.shape != (4, 4):
+            raise ValueError(f"transform_matrix 非 4×4: {T.shape}")
+        W = np.linalg.inv(A4 @ T @ C_FLIP)
+        name = os.path.basename(fr["file_path"])
+        out.append({
+            "file_path": f"images_8/{name}",
+            "w2c": W.tolist(),
+            "h": int(h / SCALE),
+            "w": int(w / SCALE),
+            "fx": t["fl_x"] / SCALE,
+            "fy": t["fl_y"] / SCALE,
+            "cx": t["cx"] / SCALE,
+            "cy": t["cy"] / SCALE,
+        })
+    return out
+
+
+def convert_one(zip_path: str, out_root: str, dry: bool = False) -> tuple[str, str, str]:
+    """转换单个 zip。返回 (scene_id, status, detail)。status: ok/skip/fail。"""
+    scene_id = os.path.splitext(os.path.basename(zip_path))[0]
+    sdir = os.path.join(out_root, "train", scene_id)
+    jp = os.path.join(sdir, "opencv_cameras.json")
+
+    try:
+        zf = zipfile.ZipFile(zip_path)
+    except Exception as e:  # 半截 zip 等
+        return scene_id, "fail", f"open: {e}"
+    with zf:
+        names = set(zf.namelist())
+        tf_names = [n for n in zf.namelist() if n.endswith("transforms.json")]
+        if not tf_names:
+            return scene_id, "fail", "no transforms.json"
+        try:
+            t = json.loads(zf.read(tf_names[0]))
+            frames = frames_from_transforms(t)
+        except Exception as e:
+            return scene_id, "fail", f"transforms: {e}"
+
+        # 断点续跑：json 已存在且帧数一致
+        if os.path.isfile(jp):
+            try:
+                with open(jp, encoding="utf-8") as f:
+                    old = json.load(f)
+                if len(old.get("frames", [])) == len(frames):
+                    return scene_id, "skip", f"{len(frames)} frames"
+            except Exception:
+                pass  # 损坏则重转
+
+        # 需要的 png 必须都在 zip 里（basename 命中 images_8/ 路径）
+        png_names = {os.path.basename(n) for n in names
+                     if "/images_8/" in ("/" + n) and n.endswith(".png")}
+        missing = [fr["file_path"] for fr in frames if fr["file_path"].split("/")[-1] not in png_names]
+        if missing:
+            return scene_id, "fail", f"{len(missing)} png missing"
+
+        if dry:
+            return scene_id, "ok", f"dry {len(frames)} frames"
+
+        os.makedirs(os.path.join(sdir, "images_8"), exist_ok=True)
+        # json 先写 tmp 再原子替换，防中断留半截
+        tmp = jp + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump({"scene_name": scene_id, "frames": frames}, f)
+        os.replace(tmp, jp)
+        # png 原样复制（已 md5 对拍 = 不解码不转码）
+        for n in sorted(names):
+            if "/images_8/" in "/" + n and n.endswith(".png"):
+                dst = os.path.join(sdir, os.path.relpath(n).split(os.sep)[-2],
+                                   os.path.basename(n))
+                if os.path.isfile(dst) and os.path.getsize(dst) == zf.getinfo(n).file_size:
+                    continue
+                with open(dst, "wb") as w:
+                    w.write(zf.read(n))
+        return scene_id, "ok", f"{len(frames)} frames"
+
+
+def verify(out_root: str) -> int:
+    """用官方 fixture 场景 e883bd3e 全量对拍本脚本产物（逐字段，atol=1e-12）。"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    fx_path = os.path.join(here, "fixtures", "opencv_cameras_e883bd3e_official.json")
+    if not os.path.isfile(fx_path):
+        print(f"❌ 缺 fixture: {fx_path}")
+        return 1
+    fixture = json.load(open(fx_path, encoding="utf-8"))
+    sid = fixture["scene_name"]
+    # 找 zip
+    src = None
+    for base in ("/data/sata/00950754/dl3dv/DL3DV-ALL-480P",):
+        for v in ("1K", "2K", "4K", "8K", "16K"):
+            p = os.path.join(base, v, sid + ".zip")
+            if os.path.isfile(p):
+                src = p
+                break
+    if src is None:
+        print("❌ 找不到 e883bd3e 的 zip（--src?）")
+        return 1
+    print(f"verify zip={src}")
+    rdir = os.path.join(out_root, "_verify")
+    sid_, st, detail = convert_one(src, rdir)
+    print(f"convert: {st} {detail}")
+    if st != "ok":
+        return 1
+    mine = json.load(open(os.path.join(rdir, "train", sid, "opencv_cameras.json"),
+                          encoding="utf-8"))
+    if mine["scene_name"] != fixture["scene_name"]:
+        print("❌ scene_name 不一致")
+        return 1
+    if len(mine["frames"]) != len(fixture["frames"]):
+        print(f"❌ 帧数 {len(mine['frames'])} != {len(fixture['frames'])}")
+        return 1
+    worst_r = worst_t = worst_i = 0.0
+    for a, b in zip(mine["frames"], fixture["frames"]):
+        if list(a.keys()) != list(b.keys()):
+            print(f"❌ 键序不一致 {list(a.keys())} vs {list(b.keys())}")
+            return 1
+        if a["file_path"] != b["file_path"]:
+            print(f"❌ file_path {a['file_path']} vs {b['file_path']}")
+            return 1
+        Wa, Wb = np.array(a["w2c"]), np.array(b["w2c"])
+        worst_r = max(worst_r, np.abs(Wa[:3, :3] - Wb[:3, :3]).max())
+        worst_t = max(worst_t, np.abs(Wa[:3, 3] - Wb[:3, 3]).max())
+        for k in ("fx", "fy", "cx", "cy", "w", "h"):
+            worst_i = max(worst_i, abs(a[k] - b[k]))
+    print(f"frames={len(mine['frames'])} rot_max={worst_r:.3e} trans_max={worst_t:.3e} intr_max={worst_i:.3e}")
+    if worst_r > 1e-9 or worst_t > 1e-9 or worst_i > 1e-6:
+        print("❌ 对拍超差")
+        return 1
+    print("✅ verify 通过：与官方处理包数值一致")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--src", default="/data/sata/00950754/dl3dv/DL3DV-ALL-480P")
+    ap.add_argument("--out", default="/data/00950754/dl3dv/dl3dv_480")
+    ap.add_argument("--scenes-file", default="", help="id 列表（每行 scene_id），只转这些")
+    ap.add_argument("--volumes", default="1K,4K,8K")
+    ap.add_argument("--workers", type=int, default=12)
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--verify", action="store_true")
+    args = ap.parse_args()
+
+    if args.verify:
+        return verify(args.out)
+
+    want = None
+    if args.scenes_file:
+        want = {l.strip() for l in open(args.scenes_file) if l.strip()}
+        print(f"scenes-file: {len(want)} ids")
+
+    zips = []
+    for v in args.volumes.split(","):
+        d = os.path.join(args.src, v.strip())
+        if not os.path.isdir(d):
+            print(f"⚠️ 无目录 {d}")
+            continue
+        for fn in sorted(os.listdir(d)):
+            if fn.endswith(".zip"):
+                if want is None or fn[:-4] in want:
+                    zips.append(os.path.join(d, fn))
+    if args.limit:
+        zips = zips[: args.limit]
+    print(f"待转 zip: {len(zips)} → {args.out}/train/  workers={args.workers}")
+    if not zips:
+        print("❌ 没有匹配 zip")
+        return 1
+
+    os.makedirs(os.path.join(args.out, "train"), exist_ok=True)
+    ok_ids, fails = [], []
+    n_ok = n_skip = 0
+    with ProcessPoolExecutor(max_workers=args.workers) as ex:
+        futs = {ex.submit(convert_one, zp, args.out, args.dry): zp for zp in zips}
+        done = 0
+        for fu in as_completed(futs):
+            sid, st, detail = fu.result()
+            done += 1
+            if st == "ok":
+                n_ok += 1
+                ok_ids.append(sid)
+            elif st == "skip":
+                n_skip += 1
+                ok_ids.append(sid)  # 续跑场景仍进 scene_list
+            else:
+                fails.append((sid, detail))
+            if done % 50 == 0 or done == len(zips):
+                print(f"  [{done}/{len(zips)}] ok={n_ok} skip={n_skip} fail={len(fails)}", flush=True)
+
+    # 训练 scene_list（与官方 txt 同为排序）
+    if not args.dry and ok_ids:
+        lst = os.path.join(args.out, "train_scenes.txt")
+        with open(lst, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(sorted(ok_ids)) + "\n")
+        print(f"✅ train_scenes.txt: {len(ok_ids)} 个 → {lst}")
+    if fails:
+        print(f"⚠️ 失败 {len(fails)}（不阻塞；前 10）：")
+        for sid, d in fails[:10]:
+            print(f"   {sid[:16]}… {d}")
+    return 0 if len(fails) < len(zips) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

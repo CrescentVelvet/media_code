@@ -126,6 +126,14 @@ def main() -> None:
         cfg.train.num_workers = int(env("NUM_WORKERS"))
     if env("TRAIN_OUT_DIR"):
         cfg.train.out_dir = os.path.abspath(os.path.expanduser(env("TRAIN_OUT_DIR")))
+    # 官方 ckpt 落点写死在仓 sibling（eval_paths.py:22 REPO_ROOT.parent/analysis）。
+    # 服务器 /data 紧张（722G 剩、e2e ckpt 22.5G/次）→ TRAIN_EXPERIMENTS 重定向，
+    # 保持官方 <EXPERIMENTS>/<repo_basename>/train/<run>/ 布局，20 号自检与训练进程共用。
+    exp = env("TRAIN_EXPERIMENTS")
+    if exp:
+        exp = os.path.abspath(os.path.expanduser(exp))
+        os.makedirs(exp, exist_ok=True)
+        cfg.train.out_dir = os.path.join(exp, os.path.basename(repo), "train", str(cfg.train.run))
     # wandb：无 src/configs/api_keys.yaml 时整段去掉（不是置 null，init_wandb 用 .get 判断）
     key_path = os.path.join(repo, str(cfg.train.get("wandb", {}).get("api_key_path", "src/configs/api_keys.yaml")))
     if env("WANDB", "auto") == "off" or (env("WANDB", "auto") == "auto" and not os.path.exists(key_path)):
@@ -153,7 +161,7 @@ def main() -> None:
         cfg.train.ckpt_every = 10 ** 9       # 冒烟不覆盖正式 last.pt
         cfg.train.num_workers = int(env("NUM_WORKERS", "2"))
         cfg.train.warmup_steps = 5
-        if "out_dir" in cfg.train:
+        if "out_dir" in cfg.train and not exp:
             del cfg.train.out_dir
         cfg.train.run = (run or "finesplat_smoke")
         cfg.train.resume = False
