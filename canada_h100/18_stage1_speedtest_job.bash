@@ -68,7 +68,7 @@ for v, t, b in [(6, 6, 32), (12, 6, 16), (24, 8, 8), (32, 4, 8)]:
     (BASE / f"1a_b{v}.yaml").write_text(y, encoding="utf-8")
 
 (BASE / "1b_full.yaml").write_text(patch(
-    y1b, OUT / "ckpt_1b", 150,
+    y1b, OUT / "ckpt_1b", 140,
     {"resume_ckpt": f'"{SMOKE}/appearance_backbone_pretrain/ckpt_0000000000000004.pt"'}),
     encoding="utf-8")
 
@@ -88,52 +88,67 @@ EOF
 
 source /data/conda/etc/profile.d/conda.sh
 
-run_mvp() {  # $1=tag $2=yaml $3=cap秒
-    local tag=$1 yaml=$2 cap=$3
+# 后台启动 + 轮询终步行（print_every=20：步>100 后只每 20 步打印），
+# 匹配到即 TERM——MVP 训练完成后会挂 DataLoader 排干（已知无害），不能干等 timeout。
+launch_and_watch() {  # $1=log $2=cap秒 $3=终步打印号 $4=Forwad/Forward $5..=命令
+    local log=$1 cap=$2 fstep=$3 word=$4; shift 4
+    timeout --signal=TERM "$cap" "$@" > "$log" 2>&1 &
+    local pid=$! ok=0
+    while kill -0 "$pid" 2>/dev/null; do
+        if grep -qE "${word} step: +${fstep} \(Param" "$log" 2>/dev/null; then ok=1; break; fi
+        sleep 10
+    done
+    if [ "$ok" = 1 ]; then
+        sleep 20
+        kill -TERM "$pid" 2>/dev/null || true
+    fi
+    wait "$pid"; echo "TORCHRUN_EXIT=$?" >> "$log"
+}
+
+run_mvp() {  # $1=tag $2=yaml $3=cap $4=终步打印号
+    local tag=$1 yaml=$2 cap=$3 fstep=$4
     echo "===== RUN $tag $(date -Is) ====="
     conda activate /data/00950754/envs/mvp
     nvidia-smi dmon -s um -d 1 -f "$BASE/dmon/$tag.csv" &
     local dmon=$!
     cd /data/00950754/repos/MVP
-    WANDB_MODE=offline OMP_NUM_THREADS=8 \
-        timeout --signal=TERM "$cap" \
+    launch_and_watch "$BASE/logs/$tag.log" "$cap" "$fstep" Forwad \
+        env WANDB_MODE=offline OMP_NUM_THREADS=8 \
         /data/00950754/envs/mvp/bin/torchrun --nproc_per_node 1 \
         --master_port $((29000 + RANDOM % 1000)) \
-        train_stage3.py --config "$yaml" > "$BASE/logs/$tag.log" 2>&1
-    echo "TORCHRUN_EXIT=$?" >> "$BASE/logs/$tag.log"
+        train_stage3.py --config "$yaml"
     kill "$dmon" 2>/dev/null || true
     conda deactivate
     grep -c "CUDA out of memory" "$BASE/logs/$tag.log" | sed "s/^/oom_lines=/" || true
 }
 
-run_2xp() {  # $1=tag $2=yaml $3=cap秒
-    local tag=$1 yaml=$2 cap=$3
+run_2xp() {  # $1=tag $2=yaml $3=cap $4=终步打印号
+    local tag=$1 yaml=$2 cap=$3 fstep=$4
     echo "===== RUN $tag $(date -Is) ====="
     conda activate /data/00950754/envs/finesplat
     nvidia-smi dmon -s um -d 1 -f "$BASE/dmon/$tag.csv" &
     local dmon=$!
     cd /data/00950754/repos/2Xplat
-    WANDB_MODE=offline OMP_NUM_THREADS=8 \
-        timeout --signal=TERM "$cap" \
+    launch_and_watch "$BASE/logs/$tag.log" "$cap" "$fstep" Forward \
+        env WANDB_MODE=offline OMP_NUM_THREADS=8 \
         /data/00950754/envs/finesplat/bin/torchrun --nproc_per_node 1 \
         --master_port $((29000 + RANDOM % 1000)) \
-        -m src.commands.train --config "$yaml" > "$BASE/logs/$tag.log" 2>&1
-    echo "TORCHRUN_EXIT=$?" >> "$BASE/logs/$tag.log"
+        -m src.commands.train --config "$yaml"
     kill "$dmon" 2>/dev/null || true
     conda deactivate
     grep -c "CUDA out of memory" "$BASE/logs/$tag.log" | sed "s/^/oom_lines=/" || true
 }
 
-run_mvp 1a_full "$BASE/yaml/1a_full.yaml" 3000
-run_mvp 1a_b6   "$BASE/yaml/1a_b6.yaml"   900
-run_mvp 1a_b12  "$BASE/yaml/1a_b12.yaml"  900
-run_mvp 1a_b24  "$BASE/yaml/1a_b24.yaml"  900
-run_mvp 1a_b32  "$BASE/yaml/1a_b32.yaml"  900
-run_mvp 1b_full "$BASE/yaml/1b_full.yaml" 3000
-run_2xp 1c_full "$BASE/yaml/1c_full.yaml" 3600
-run_2xp 1c_b6   "$BASE/yaml/1c_b6.yaml"   1200
-run_2xp 1c_b12  "$BASE/yaml/1c_b12.yaml"  1200
-run_2xp 1c_b24  "$BASE/yaml/1c_b24.yaml"  1200
-run_2xp 1c_b32  "$BASE/yaml/1c_b32.yaml"  1200
+run_mvp 1a_full "$BASE/yaml/1a_full.yaml" 1800 180
+run_mvp 1a_b6   "$BASE/yaml/1a_b6.yaml"   900  40
+run_mvp 1a_b12  "$BASE/yaml/1a_b12.yaml"  900  40
+run_mvp 1a_b24  "$BASE/yaml/1a_b24.yaml"  900  40
+run_mvp 1a_b32  "$BASE/yaml/1a_b32.yaml"  900  40
+run_mvp 1b_full "$BASE/yaml/1b_full.yaml" 1800 140
+run_2xp 1c_full "$BASE/yaml/1c_full.yaml" 3600 120
+run_2xp 1c_b6   "$BASE/yaml/1c_b6.yaml"   1200 30
+run_2xp 1c_b12  "$BASE/yaml/1c_b12.yaml"  1200 30
+run_2xp 1c_b24  "$BASE/yaml/1c_b24.yaml"  1200 30
+run_2xp 1c_b32  "$BASE/yaml/1c_b32.yaml"  1200 30
 
 echo "ALL_DONE $(date -Is)"
