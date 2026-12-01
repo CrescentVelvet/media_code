@@ -56,29 +56,48 @@
 
 - [ ] **代码/配置冻结**：三份上游 commit、media_code commit、适配补丁 SHA256、实际生效
   YAML、启动参数、依赖/编译版本留档；本机与服务器内容核对。所有训练语义差异逐项解释。
+  （2026-12-02 进行中：见 `finesplat/preflight/code_freeze_manifest.json`）
 - [ ] **数据完整**：10350 个官方 train ID 的缺少/额外/重复清单、与 test 零交集；图片与
   JSON 可读；短场景/坏数据不得静默换场景或缩训练集。无法补齐的差异作为阻塞报告。
-- [ ] **同帧数据对拍**：固定 scene/frame，比较解码图片、resize/crop、K、坐标系、尺度、
+  （2026-12-02 只读盘点完成：官方 train 10350 在 raw zip **零缺口**、坏 zip 0、
+  train∩test 0、清单无重复、存储 104T 余量；3 个上游残缺 zip 无法补齐
+  ——5dcbbc14…/dbe5cf54…/df6d30b8…（png missing），预计训练清单 10347，
+  扩转作业 201392774 进行中；可读性全量校验待转换完成后执行）
+- [x] **同帧数据对拍**：固定 scene/frame，比较解码图片、resize/crop、K、坐标系、尺度、
   context/target 采样与归一化；核对去畸变口径，不能只比较 JSON 字段。
+  （2026-12-02：`test_stage1ab_preprocess.py` 3 真实 DL3DV 场景+合成场景，根 dataset.py
+  vs 补丁后 data/dataset.py 两条管线图像/内参/c2w 逐元素零差异；去畸变口径=官方未去畸变
+  images_8，已由 23_prepare_dl3dv.py fixture 对拍钉死）
 - [ ] **初始化与模型**：1-a 随机初始化；1-a→b 转换；1-b→c 直通；DA3 非空权重。
   验证 key、shape、marker、参数加载覆盖率；阶段间允许缺项须按名称列白名单。
   缺文件/意外 missing/unexpected keys 必须失败，不允许随机兜底。
+  （部分完成：DA3 Giant 权重已下载 5,422,814,644 字节；1-a→b 转换对拍、
+  1-b→c 直通冒烟已过；strict key/shape 校验待做）
 - [ ] **训练数学**：固定输入/RNG，对比前向、各 loss 分项与权重、总 loss、反向梯度、
   AdamW 参数组、LR 序列、EMA 和一次参数更新。BF16 采用预先写明的误差容限，
   不要求不合理的跨硬件逐 bit 相等。缺少官方私有实现的部分明确记录为重建及证据不足。
-- [ ] **关键梯度**：单独检查 photometric loss 到 target 内参的梯度及有限差分；
+- [x] **关键梯度**：单独检查 photometric loss 到 target 内参的梯度及有限差分；
   DA3、外观、offset 分支均有预期梯度，冻结/训练状态正确，loss 下降不能替代梯度检查。
+  （2026-12-02 V1 作业：`test_stage1c_intrinsic_grad.py`，twoxplat env 真实渲染路径，
+  K 四分量梯度存在/有限/非零 + 算子级 FD rel_err ≤ 3e-4，全 PASS）
 - [ ] **8 卡与各桶**：正式初始化、保留桶官方 batch、相同 world size；检查各 rank
   桶一致性、参数同步、有限梯度、峰值显存；不以单卡冒烟替代。只按授权处理 24v/32v OOM。
-- [ ] **可靠恢复**：同一初始状态做连续 N 步 vs K 步保存→新进程恢复到 N 步；
+- [x] **可靠恢复**：同一初始状态做连续 N 步 vs K 步保存→新进程恢复到 N 步；
   核对 model/EMA/optimizer/scheduler/步数及每 rank RNG、sampler epoch/位置。
   DataLoader prefetch 的消费位置须考虑；无法精确复原时记录边界，不能宣称完全等价续训。
-- [ ] **可靠退出**：达到停止步数 torchrun 返回 0、进程退出、最终文件完成；
+  （2026-12-02 V2 作业 10/10 PASS：ckpt_20 model 3.1e-6/ema 6.0e-8/optimizer 2.2e-5，
+  LR/步数恢复一致；**边界：DynamicBatched sampler 按 epoch 重置 rng，采样进度不恢复
+  属上游行为，断点续训数据序列与连续训练不同，已记录为非判定项**）
+- [x] **可靠退出**：达到停止步数 torchrun 返回 0、进程退出、最终文件完成；
   checkpoint 加载失败返回非零。验证阶段串联不会错误重启或越过失败。
+  （2026-12-02：终止补丁 + 测速驱动 TORCHRUN_EXIT=0 见证；resume 终步假死坑已修复
+  ——重启前必须清 checkpoint_dir）
 - [ ] **评测闭环**：step0 和短跑 checkpoint 真正完成一次保存→读取→评测→报告，
   校验权重与场景身份；证明评测失败能被报告，不会伪装为成功或污染训练状态。
 - [ ] **预算**：正式权重/正式 batch、8 卡真实墙钟，包含数据等待、保存、评测、重启；
   分开报告 210K 发布衔接路径和 245K 满额路径。短跑停止上限不得改变 LR horizon。
+  （2026-12-02 单卡随机初始化口径已测：1-a ~1.9-2.1 s/step、1-b ~1.77 s/step、
+  1-c 官方 batch 单卡 OOM 待真实 DA3+去桶重测——作业待提交）
 
 ## 每个阶段怎样评测
 
@@ -209,10 +228,16 @@ NaN/Inf、错误加载、数据/协议身份变化、DDP 不一致、不可恢�
 
 ## 待落地任务（与 WorkBuddy 对照）
 
-- [ ] 对齐记录中的修复 + 回归证据。
+- [x] 对齐记录中的修复 + 回归证据。（2026-12-02：复审 5 项全部修复并验收，
+  见 STAGE1_ALIGNMENT.md 顶部；V1 梯度 / V2 恢复 / 预处理对拍 / 退出 全部 PASS）
 - [ ] 正式配置冻结/预检与首次初始化、resume、独立停止上限。
+  （首次初始化与 resume 已分离并经 V2 验收；**独立停止上限——不改动 LR horizon 的
+  210K 衔接停止——待实现**：当前 cosine 以 120000 为 horizon，改 train_steps 会改 LR）
 - [ ] a/b 原生 GT 相机评测器，固定官方 fixture。
 - [ ] c 完整 Stage-1 加载验证、官方基线与分协议评测器。
 - [ ] 原子 checkpoint、ready manifest、恢复状态、评测队列和报告汇总。
+  （原子写 checkpoint 已有：23_prepare_dl3dv.py 同款 tmp+os.replace 模式在训练 ckpt
+  尚待确认——MVP save 语义未改，属上游行为，长训包装层待实现 ready manifest）
 - [ ] H100 提交薄壳：训练、评测资源、失败传播、日志及退出。
+  （训练薄壳已有：18 测速 / 19 验收 / 20 扩转；**评测资源薄壳待实现**）
 - [ ] 短跑演练后更新 README 的可执行命令，再进行正式长训。

@@ -1,0 +1,178 @@
+{
+ "collected_at": "2026-12-01T18:13:34+00:00",
+ "host": "h100a011",
+ "repos": {
+  "FineSplat": {
+   "path": "/data/00950754/repos/FineSplat",
+   "commit": "",
+   "dirty_files": [],
+   "note": "服务器为非 git 部署（解压 tarball），以关键文件 SHA256 冻结"
+  },
+  "MVP": {
+   "path": "/data/00950754/repos/MVP",
+   "commit": "a2030d43cd40d11fd3c244c272bf3300cc1ddecd update",
+   "dirty_files": [
+    "M data/dataset.py",
+    " M data/dl3dv_train.txt",
+    " M model/mvp.py",
+    " M train_stage3.py",
+    " M training_utils.py",
+    "?? _probe_scene/",
+    "?? data/dataset.py.bak_stage1",
+    "?? data/dl3dv_train_smoke.txt",
+    "?? model/mvp.py.bak_stage1",
+    "?? model/mvp_offset.py",
+    "?? train_stage3.py.bak_stage1",
+    "?? training_utils.py.bak_stage1"
+   ]
+  },
+  "2Xplat": {
+   "path": "/data/00950754/repos/2Xplat",
+   "commit": "40e7a224271d7df4eca6c2629acb7635bcf81d9b update README",
+   "dirty_files": [
+    "M src/commands/train.py",
+    " M src/data/dl3dv_train.txt",
+    " M src/model/model.py",
+    " M src/utils/training_utils.py",
+    "?? src/data/dl3dv_train_smoke.txt"
+   ]
+  },
+  "media_code": {
+   "path": "/data/00950754/code/media_code",
+   "commit": "f7ee4de6ba2c555086de41824191b18535116226 memory: 12-01 补记 Stage-1 适配层落地",
+   "dirty_files": [
+    "M finesplat/23_prepare_dl3dv.py",
+    " M finesplat/stage1ab_setup.py",
+    "?? canada_h100/20_dl3dv_expand_job.bash",
+    "?? canada_h100/slurm-201392669.out",
+    "?? finesplat/2xplat_stage1c_offset.patch",
+    "?? finesplat/audit_dl3dv_coverage.py",
+    "?? finesplat/collect_freeze_manifest.py",
+    "?? finesplat/compare_resume_ckpts.py",
+    "?? finesplat/configs/stage1/stage1.server.yaml",
+    "?? finesplat/patches/2xplat_stage1_resume.patch",
+    "?? finesplat/patches/2xplat_stage1c_offset.patch",
+    "?? finesplat/stage1.server.yaml",
+    "?? finesplat/stage1_resume_wrapper.sh",
+    "?? finesplat/stage1b_resume_equiv.sh",
+    "?? finesplat/stage1c_setup.py",
+    "?? finesplat/test_stage1c_conversion.py",
+    "?? finesplat/test_stage1c_intrinsic_grad.py"
+   ]
+  }
+ },
+ "patches": {
+  "patches/2xplat_stage1c_offset.patch": {
+   "path": "/data/00950754/code/media_code/finesplat/patches/2xplat_stage1c_offset.patch",
+   "size": 15156,
+   "sha256": "1037645766695de8c8645782c830d71dbc328d8171d9939c73ae7299c805090e"
+  },
+  "patches/2xplat_stage1_resume.patch": {
+   "path": "/data/00950754/code/media_code/finesplat/patches/2xplat_stage1_resume.patch",
+   "size": 4066,
+   "sha256": "71e4c9271d1688f06052e1ca87416061ec0629ae6b48c2c96ced4f623b0397c2"
+  },
+  "mvp_offset.py": {
+   "path": "/data/00950754/code/media_code/finesplat/mvp_offset.py",
+   "size": 21242,
+   "sha256": "59ed6d0d78dfa3c9ac60032246f0cb083ccf76d6374e0e7760f9ee54bd63b014"
+  },
+  "stage1ab_setup.py": {
+   "path": "/data/00950754/code/media_code/finesplat/stage1ab_setup.py",
+   "size": 8314,
+   "sha256": "cb92ecc0591a9c498b26128da9ed6d91f3112f174342d094c68335275bdb4f87"
+  },
+  "stage1c_setup.py": {
+   "path": "/data/00950754/code/media_code/finesplat/stage1c_setup.py",
+   "size": 3773,
+   "sha256": "47c324075139ebeb8f985c4cf493ed7bbb3522ba793e556775586ca942be932b"
+  },
+  "stage1_resume_wrapper.sh": {
+   "path": "/data/00950754/code/media_code/finesplat/stage1_resume_wrapper.sh",
+   "size": 3483,
+   "sha256": "0f13635186757209b4d378b2a52aafc301df35e9cbfd023ac1d08de9578161bc"
+  },
+  "23_prepare_dl3dv.py": {
+   "path": "/data/00950754/code/media_code/finesplat/23_prepare_dl3dv.py",
+   "size": 15575,
+   "sha256": "b9115bad89939a3bf173089ea981d697014646f1cfffcd347e573b24d76f8307"
+  },
+  "audit_dl3dv_coverage.py": {
+   "path": "/data/00950754/code/media_code/finesplat/audit_dl3dv_coverage.py",
+   "size": 7471,
+   "sha256": "4334df549c118b5523f78c3f72c7d813e81085828663ade44c9e9d12b61b59a6"
+  },
+  "compare_resume_ckpts.py": {
+   "path": "/data/00950754/code/media_code/finesplat/compare_resume_ckpts.py",
+   "size": 4637,
+   "sha256": "a5513dcf945a14a4fd32c4734b8a56cdbc4c950675774df460285675bd84dce3"
+  },
+  "test_stage1ab_preprocess.py": {
+   "path": "/data/00950754/code/media_code/finesplat/test_stage1ab_preprocess.py",
+   "missing": true
+  },
+  "test_stage1c_intrinsic_grad.py": {
+   "path": "/data/00950754/code/media_code/finesplat/test_stage1c_intrinsic_grad.py",
+   "size": 7649,
+   "sha256": "dfd265bcd940db778b30470529f70d16bde942f545b53d3c6c81a5f703025a91"
+  }
+ },
+ "configs": {
+  "configs/stage1/stage1.server.yaml": {
+   "path": "/data/00950754/code/media_code/finesplat/configs/stage1/stage1.server.yaml",
+   "size": 3420,
+   "sha256": "df8757fe25e071cde2d7a4d6c6cb21b4812e14cdd11c592d8f517e23cb8495eb"
+  },
+  "configs/stage1/app_backbone_pretrain.server.yaml": {
+   "path": "/data/00950754/code/media_code/finesplat/configs/stage1/app_backbone_pretrain.server.yaml",
+   "size": 3048,
+   "sha256": "3ac3ca9167295bc73badaa53fd7665f7a1aae613b8919a0ac35a54d07ea47ed1"
+  },
+  "configs/stage1/app_backbone_finetune.server.yaml": {
+   "path": "/data/00950754/code/media_code/finesplat/configs/stage1/app_backbone_finetune.server.yaml",
+   "size": 3398,
+   "sha256": "1b2a7f8ad7c0b693235a7870c0a705feabba1bbf277b94495d6c47122e892b73"
+  }
+ },
+ "envs": {
+  "finesplat": {
+   "torch": "2.8.0+cu126",
+   "gsplat": "1.5.3",
+   "numpy": "1.26.4"
+  },
+  "mvp": {
+   "torch": "2.4.1+cu121",
+   "gsplat": "1.5.3+hb",
+   "numpy": "1.26.4"
+  },
+  "twoxplat": {
+   "torch": "2.8.0+cu126",
+   "gsplat": "1.4.0",
+   "numpy": "1.26.4"
+  }
+ },
+ "weights": {
+  "da3_giant": {
+   "path": "/data/00950754/weights/da3_giant.safetensors",
+   "size": 5422814644,
+   "sha256": "1e47a08338ca73a6d6a21d37fd060b26b993b672bc6ddf6295fe474df2592001"
+  },
+  "official_stage1": {
+   "path": "/data/00950754/repos/FineSplat/pretrained_weights/train/stage1_224res.pt",
+   "size": 6153204103,
+   "sha256": "82a6a2ba11df59a9b01482fc0af182198bc308342d7622485cf2ef90a022cfa7"
+  }
+ },
+ "finesplat_official_files": {
+  "src/model/stage1.py": "4729e710856601ec30ce19471a666acfa9a362f3ff219967a47758846ee7db7a",
+  "src/commands/train_finesplat.py": "d5dc550e4b6115491cf8fcd3a643a14c767db05df1054671a607d7323157c422",
+  "src/commands/inference_finesplat.py": "c4ed8d64030be8a5f7c8011571565f2c306b340b5e1bbb5f4798f431ed98548e",
+  "src/commands/eval_prune.py": "81b96b5fb7bded1e96664609e275c63265cf50a76154cfdb3a0f0bf27a07d9d6",
+  "src/datasets/dataset.py": "83d15b2fe22463e1ff0d5f27d481c59570cffca3990b99cf244e803c5cea84d6",
+  "src/model/gaussians.py": "f91b5e672cf9a018e99e97338628e4273c0f931916affb445bfdcb18da9bd463",
+  "src/data/DL3DV/train_scenes.txt": "678eb6e3682393e4241cf26615e6124ba5556d69494477027da6649c8eb560ef",
+  "src/data/DL3DV/test_scenes.txt": "a40203ff0952b4c0cfb2343b0534f1f46dff5eda0e76388bb9f3795dc7af64cb",
+  "src/data/DL3DV/eval_ctx6_tgt8.json": "ecb007c4cd96ff60532a79a4ad658d63c2c73d28cda4d1cecc51a076bec71636",
+  "src/data/DL3DV/eval_ctx12_tgt8.json": "4e191e1feb32a340ec4ec8fa77e7859bf8f44591fda0c1c3ea250619acd562fa"
+ }
+}

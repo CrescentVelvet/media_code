@@ -147,6 +147,51 @@ def convert_one(zip_path: str, out_root: str, dry: bool = False) -> tuple[str, s
         return scene_id, "ok", f"{len(frames)} frames"
 
 
+def rebuild_list(out_root: str, want: set) -> tuple[list, dict]:
+    """扫描 out_root/train 全部 scene 目录，按官方清单 want 过滤后重写 train_scenes.txt。
+
+    与旧的「按本次运行 ok_ids 写清单」不同：部分运行/断点续跑不会把已转换场景
+    从清单里抹掉（2026-12-02 扩转前修复的覆盖隐患）。同时输出 diff manifest：
+    排除的 test/非官方场景、坏 json 场景（各带样例），以及短场景信息（仅披露不剔除）。
+    """
+    train_dir = os.path.join(out_root, "train")
+    kept, excl_other, excl_bad, short_info = [], [], [], []
+    for sid in sorted(os.listdir(train_dir)):
+        sdir = os.path.join(train_dir, sid)
+        if not os.path.isdir(sdir):
+            continue
+        if sid not in want:
+            excl_other.append(sid)
+            continue
+        jp = os.path.join(sdir, "opencv_cameras.json")
+        try:
+            with open(jp, encoding="utf-8") as f:
+                j = json.load(f)
+            n = len(j.get("frames", []))
+            if n == 0:
+                raise ValueError("0 frames")
+        except Exception as e:
+            excl_bad.append([sid, str(e)])
+            continue
+        if n < 30:
+            short_info.append([sid, n])
+        kept.append(sid)
+    diff = {"kept": len(kept),
+            "excluded_test_or_not_in_official": len(excl_other),
+            "excluded_test_or_not_in_official_sample": excl_other[:10],
+            "excluded_bad_json": len(excl_bad),
+            "excluded_bad_json_sample": excl_bad[:10],
+            "short_scenes_below_30_frames_info_only": short_info}
+    lst = os.path.join(out_root, "train_scenes.txt")
+    tmp = lst + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(kept) + "\n")
+    os.replace(tmp, lst)
+    with open(os.path.join(out_root, "train_scenes.diff.json"), "w",
+              encoding="utf-8", newline="\n") as f:
+        json.dump(diff, f, ensure_ascii=False, indent=1)
+    return kept, diff
+
 def verify(out_root: str) -> int:
     """用官方 fixture 场景 e883bd3e 全量对拍本脚本产物（逐字段，atol=1e-12）。"""
     here = os.path.dirname(os.path.abspath(__file__))
@@ -265,10 +310,20 @@ def main() -> int:
 
     # 训练 scene_list（与官方 txt 同为排序）
     if not args.dry and ok_ids:
-        lst = os.path.join(args.out, "train_scenes.txt")
-        with open(lst, "w", encoding="utf-8", newline="\n") as f:
-            f.write("\n".join(sorted(ok_ids)) + "\n")
-        print(f"✅ train_scenes.txt: {len(ok_ids)} 个 → {lst}")
+        if want is not None:
+            # 官方清单在场：按磁盘全量目录重建 ∩ 官方清单，部分运行不会抹掉旧场景；
+            # 排除项（test/非官方/坏 json）与短场景披露进 train_scenes.diff.json
+            kept, diff = rebuild_list(args.out, want)
+            print(f"✅ train_scenes.txt（磁盘重建 ∩ 官方清单）: {len(kept)} 个；"
+                  f"排除 test/非官方 {diff['excluded_test_or_not_in_official']}、"
+                  f"坏 json {diff['excluded_bad_json']}；"
+                  f"短场景(<30帧) {len(diff['short_scenes_below_30_frames_info_only'])}（仅披露）")
+        else:
+            lst = os.path.join(args.out, "train_scenes.txt")
+            with open(lst, "w", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join(sorted(ok_ids)) + "\n")
+            print(f"⚠️ 无 --scenes-file：train_scenes.txt 仅含本次运行 {len(ok_ids)} 个，"
+                  f"可能覆盖全量清单，正式训练前必须核对")
     if fails:
         print(f"⚠️ 失败 {len(fails)}（不阻塞；前 10）：")
         for sid, d in fails[:10]:
