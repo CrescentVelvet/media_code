@@ -5,7 +5,11 @@
 #   ./17_finesplat_train.sh start            8 卡 / 168h / Stage-2 正式（20000 步）
 #   ./17_finesplat_train.sh start e2e        8 卡 / 168h / 端到端（10000 步）
 #   ./17_finesplat_train.sh start stage2 12h 8 卡 / 12h（快速试跑）
+#   FS_STEPS=300 ./17_finesplat_train.sh start stage2 1h 4   正式桶跑300步测s/step（估墙钟用）
 #   ./17_finesplat_train.sh ls | tail [ID] | stop [ID] | stat
+#
+#   ⚠️ smoke 是降级配置（单桶6v/bs1），其 s/step 不能折算正式桶墙钟；
+#      正式口径 stage2 = 4卡 bs[4,2,1,1] 四桶混采，用上面 FS_STEPS=300 方式实测。
 #
 # 前置（顺序执行，全部在登录节点 tmux 里）：
 #   1) bash 16_setup_finesplat_env.sh                 # 建 env + clone 官方仓

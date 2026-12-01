@@ -629,7 +629,12 @@ cd ../finesplat && bash 18_prepare_train_assets.sh
 
 # 3) DL3DV 数据转换（产物 ~320GB 落 /data/sata/00950754/dl3dv/dl3dv_480_fs）
 python 23_prepare_dl3dv.py --verify              # 必须打印「✅ verify 通过」
-python 23_prepare_dl3dv.py --workers 8           # 2916 场景，断点续跑，Ctrl-C 后重跑同一条
+#    快路径：先只转 30 个场景（~10 分钟）就够冒烟/测步速——
+#    22_train.sh 只检查 train_scenes.txt 存在，不校验行数；
+#    每个 DL3DV 场景 384 帧，[6,12,24,32] 全桶都撑得住
+python 23_prepare_dl3dv.py --workers 8 --limit 30
+#    全量 2916 场景放 tmux 后台继续排（断点续跑，与 limit 产物共存）：
+python 23_prepare_dl3dv.py --workers 8           # Ctrl-C 后重跑同一条
 #    对账：du -sh /data/sata/00950754/dl3dv/dl3dv_480_fs ≈ 320G；
 #    train_scenes.txt 行数 = 成功+跳过场景数
 
@@ -637,8 +642,17 @@ python 23_prepare_dl3dv.py --workers 8           # 2916 场景，断点续跑，
 cd ../canada_h100
 ./17_finesplat_train.sh smoke
 ./17_finesplat_train.sh tail                     # 跟日志（日志在 /data/00950754/logs/fs_*_*.out）
+#    ⚠️ smoke 是强制降级配置（FS_SMOKE=1 → 单桶 6v / bs1 / 不写 ckpt），
+#    它的 s/step 只能验链路通，**不能折算正式桶墙钟**（见下）
 
-# 5) 正式训练（8 卡；ckpt 默认落 /data/sata/00950754/finesplat/analysis/train/<run>/）
+# 5) 测正式桶步速（估耗时用，跑 300 步就停，非正式训练）
+FS_STEPS=300 ./17_finesplat_train.sh start stage2 1h 4   # 官方 stage2 口径：4 卡 + bs[4,2,1,1] 四桶混采
+./17_finesplat_train.sh tail
+#    日志按桶分段取均值（6v/12v/24v/32v 步速不同，log_every=1），
+#    再按桶采样占比折算 20K 步墙钟 → 回填 finesplat/TRAINING_REVIEW.md §4【待实测】
+#    到点没停就 ./17_finesplat_train.sh stop
+
+# 6) 正式训练（8 卡；ckpt 默认落 /data/sata/00950754/finesplat/analysis/train/<run>/）
 ./17_finesplat_train.sh start stage2             # Stage-2 精修段，20000 步
 ./17_finesplat_train.sh start e2e                # 端到端热启动，10000 步（80G 显存宽裕）
 ./17_finesplat_train.sh ls | stop | stat         # 队列 / 停止 / 汇总
