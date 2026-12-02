@@ -13,8 +13,11 @@ P1/P2 三处判定漏洞：
     再汇总——重复 scene 必被发现（原版 res[scene]=覆盖后再查 dict key，逻辑上
     查不出）。每轮写**唯一**运行目录（含 ckpt/protocol/fixture hash + 时间戳），
     旧目录内容绝不作为本轮结果；报告锁定权重/协议/fixture hash。默认剔除坏场景
-    会使 monitor32→31，故 report 记 complete=False 并显式标为不完整，需 --strict
+    会使 monitor32 掉到 31，故 report 记 complete=False 并显式标为不完整，需 --strict
     或补齐数据才算正式固定协议通过。
+    **已版本化**：`--scene-set monitor31` 读入仓固定清单（见 protocols/monitor31.md）——
+    官方 32 里 1de58be5… 上游 zip 缺 transforms.json 永远不可用，31 是注册子集；
+    引 31 的结果必须写明 31，不可当 32 引用。
   - P2-2：fail() 在任何检查之前先建立运行身份与报告目录（原版 out_base_run
     在第 231 行才赋值，早期失败抛 NameError 无法落盘）；ckpt 存在性检查先于 hash，
     缺文件不抛异常。
@@ -30,7 +33,7 @@ P1/P2 三处判定漏洞：
   python evaluate_stage1.py --repo /data/00950754/repos/FineSplat \
     --ckpt <具体.pt 文件> --ref-ckpt <repo>/pretrained_weights/train/stage1_224res.pt \
     --data-root /data/sata/00950754/dl3dv/dl3dv_480_fs \
-    --protocol main --views 6 --scene-set monitor32 \
+    --protocol main --views 6 --scene-set monitor31 \
     --out-base /data/00950754/output/stage1_eval
 """
 import argparse
@@ -261,10 +264,10 @@ def main() -> int:
     ap.add_argument("--protocol", choices=list(PROTOCOLS), default="main")
     ap.add_argument("--views", type=int, choices=[6, 12], default=6)
     ap.add_argument("--scene-set", default="monitor32",
-                    help="monitor32 | official-list | <txt 文件路径>")
+                    help="monitor32 | monitor31 | official-list | <txt 文件路径>")
     ap.add_argument("--scenes-file", default="",
-                    help="official-list/自定义时用的 id 清单；monitor32 从 "
-                         "test_scenes.txt 生成")
+                    help="official-list/自定义时用的 id 清单；monitor32/31 从 "
+                         "test_scenes.txt / monitor31_scenes.txt 生成")
     ap.add_argument("--test-scenes", default="",
                     help="官方 test_scenes.txt（monitor32 的来源；默认 repo 内路径）")
     ap.add_argument("--out-base", required=True)
@@ -357,6 +360,21 @@ def main() -> int:
         all_ids = sorted(l.strip() for l in f if l.strip())
     if args.scene_set == "monitor32":
         want = all_ids[:32]
+    elif args.scene_set == "monitor31":
+        # 版本化固定协议：32 个里 1de58be5…（上游 zip 缺 transforms.json → 无
+        # opencv_cameras.json）永远不可用，故把可用 31 个钉死成文件入仓。
+        # **必须读入仓清单，不在运行时从 test_scenes.txt 推导**——否则上游数据
+        # 一变，协议就静默改名（这是"判据漂移"类坑）。清单变了要人工改+改 hash。
+        pin = args.scenes_file or os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "monitor31_scenes.txt")
+        if not os.path.isfile(pin):
+            return fail(f"monitor31 清单不存在: {pin}")
+        with open(pin, encoding="utf-8") as f:
+            want = sorted(l.strip() for l in f if l.strip())
+        if len(want) != 31:
+            return fail(f"monitor31 清单应为 31 项，实际 {len(want)}: {pin}")
+        report["scene_list_sha256"] = sha256_full(pin)
+        report["scene_list_path"] = pin
     elif args.scene_set == "official-list":
         with open(args.scenes_file or test_scenes, encoding="utf-8") as f:
             want = sorted(l.strip() for l in f if l.strip())
@@ -374,6 +392,17 @@ def main() -> int:
     report["scenes_usable"] = len(good)
     report["scenes_rejected"] = bad[:40]
     report["complete_protocol"] = (len(good) == len(want))
+    report["scene_set"] = args.scene_set
+    # 协议族说明：monitor31 是「官方 32 子集」的**注册版本**——它自身完整（31/31 即
+    # complete），但要标明来源，避免日后把它当 32 场景结果引用。
+    if args.scene_set == "monitor31":
+        report["protocol_family"] = "monitor31"
+        report["protocol_note"] = (
+            "31 场景 = 官方 monitor32 去掉 1de58be5…（上游 zip 缺 transforms.json，"
+            "HF 重下不可补）。与 32 场景结果的统计差异见 protocols/monitor31.md；"
+            "引用时必须写明是 31 而非 32。")
+    else:
+        report["protocol_family"] = args.scene_set
     print(f"scenes: want={len(want)} usable={len(good)} rejected={len(bad)}")
     for b in bad[:10]:
         print(f"  REJECT {b[0][:16]}… {b[1]}")

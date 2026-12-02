@@ -354,5 +354,89 @@ context images V×3×224×224
     MVP 两段日志拼写是 `Forwad`、2Xplat 是 `Forward`（`For(?:wa|wo)rd` 兼容）；
     dmon CSV 表头以 `#` 注释起、fb 在第 8 列。脚本见 `canada_h100/parse_8card_smoke.py`、
     `stat_8card_times.py`。
+    **⚠️ 上面这个 `For(?:wa|wo)rd` 写法只管 Forward、**漏了 MVP 的 `Forwad`**（见 8f-18）：
+    它展开是 `For`+`wa`+`rd`，能匹配 2Xplat 的 `Forward`，但 MVP 的 `Forwad` 在 `wa` 后
+    直接要 `d`、没有 `r`，不匹配。实测：`For(?:wa|wo)rd step` 对 `Forwad` = False、
+    对 `Forward` = True；`For[a-z]*d step` 两者皆 True。改判据务必在**真实日志**上
+    各跑一次再收工。
+
+### 8f. 判定逻辑自身失效（2026-12-02，最贵的一类坑）
+
+> 这一节全是「检查程序写错了 / 判据选错观测面」，共同特征是：**训练本身没问题，
+> 是值守脚本给了错的结论**——要么把成功的判成失败（假失败，白等一轮），
+> 要么把失败的判成成功（伪成功，最危险）。凡改判定逻辑，必须准备**能检出错误
+> 版本的负例**，只跑正例等于没验证。
+
+17. **⚠️ 旧 ckpt 残留让 1-a 阶段「瞬间成功」，rc=0 伪成功**（作业 201393948，最危险）。
+    现象：作业 2 分钟「跑完」，`nvidia-smi dmon` 全零、GPU 从未升载，但 sbatch 日志
+    干干净净没有报错，`launch_and_watch` 拿到 rc=0。**根因**：`BASE/ckpt_1a/` 里留着
+    上一轮（201393235）的 `ckpt_...0200.pt`，而 MVP 的 `auto_resume_job` 对
+    `checkpoint_dir` **会取目录内最新 ckpt 自动恢复**；恢复出 step=200 后
+    「已达 train_steps」判定成立 → 直接退出。日志里的铁证是
+    `Loaded model from .../ckpt_1a/ckpt_0000000000000200.pt`（1-a 本该随机初始化）。
+    **修法**（`24_stage1_8card_smoke_job.bash`，双保险）：
+    ① 开跑前清空三个自产 ckpt 目录里本作业的旧 ckpt（打印 `清理旧产物: … 中 N 个`）；
+    ② 1-a 加**随机初始化断言**——`fresh_only=1` 且日志出现 `Loaded model from` 直接
+    判失败。**排查判据**：任何「跑得异常快 + rc=0」的段，先查 dmon 是否真的升过载，
+    再 grep `Loaded model from`，不要只看 exit code。
+18. **MVP 不打印逐步步数，旧解析器恒空 → 成功被判失败**（同一轮的第二层坑）。
+    现象：1-a 明明存下了 `ckpt_...0200.pt`（398M 参数），`check_log` 却报「终步=0 →
+    FAILED」。**根因**：MVP **只有** `Saved checkpoint at step N` 这一处带步数，
+    从不打印 `step: N (Param update step: …)`（那是 2Xplat 的格式），而旧解析器只认
+    后者。**修法**：三路来源取最大——① `Saved checkpoint at step N`；②
+    `For[a-z]*d step: N`；③ ckpt 文件名的数字。第二条的正则要写成 `For[a-z]*d`：
+    MVP 日志把 Forward 拼成 **`Forwad`**（少一个 r），`For(?:wa|wo)rd` 这种写法匹配不了
+    两种（`w` 后紧跟 `a` 又要求 `d`，遇 `r` 失败）。**通用教训**：解析日志前先在真实
+    日志上 `grep` 一次确认格式，别照抄别的仓的格式。
+19. **拿测速 yaml 当短跑基准 = 偷偷压缩 LR horizon**（违反 W4/W5）。
+    现象：24 号旧版以 `stage1_speedtest/yaml/*_full.yaml` 为源，那些文件的
+    `train_steps` 是测速时的缩短值（180/140/120）。**后果**：短跑虽短，但 warmup 与
+    cosine 的 horizon 一起被压缩到 180，**短跑看到的 LR 轨迹不代表正式配置**，
+    用它验「早停不改 horizon」等于自证。**修法**：改以官方 `finesplat/configs/stage1/
+    *.server.yaml` 为源（120000/120000/5000，warmup 3000/3000/0），**只加
+    `stop_steps`、不动 `train_steps`，也不动 `checkpoint_every`**（保留官方值，
+    这样 `ckpt_200` 只能由 stop_cap 的末步保存产生，顺带验证该机制在 8 卡生效）。
+    **注意**：1-c 的 `train_steps` 行带行尾注释（`train_steps: 5000 # 8 GPUs`），
+    插入正则要用 `^(\\s*train_steps:[^\\n]*)$` 而不是 `\\d+$`。
+20. **lpips 是 1/8192 量化值，按 1e-4 核「summary == 逐帧均值」会把真实结果全判死**
+    （评测闭环伪失败，最典型的「判据过紧」）。现象：新加的聚合核对让 4 组真实评测
+    全失败（25/21/28/29 个场景）。**根因**：lpips 逐帧值全是 **1/8192 的整数倍**
+    （如 0.0859375 = 704/8192，低精度量化），`summary` 是低精度下算的均值再量化一次，
+    两边天然差 1 个以上台阶；实测固有差 **2.4e-4 ~ 1.95e-3**，而容差设了 1e-4。
+    **修法**：绝对 + 相对**双判据**（两者都超才判不合格）——
+    `AGG_TOL = {psnr:1e-4, ssim:1e-4, lpips:2e-3}`、
+    `AGG_REL_TOL = {psnr:1e-3, ssim:2e-3, lpips:5e-3}`。实测真实最坏值
+    dv=1.95e-3 但 rel 仅 0.27% → 通过；负例注入 +1.0（rel 4.8%）→ 仍判失败。
+    **教训**：核「聚合是否官方口径」时，容差必须按**该指标的真实数值精度**定，
+    凭空拍一个 1e-4 会把正确结果判死；改完必须用**已有真实产物**复判
+    （`finesplat/recheck_existing_eval.py`，不做推理、只重跑判定，秒级）。
+21. **`per_view` 先转 `set` 再比集合，重复帧被折叠查不出**。现象：负例 N13 注入
+    重复 target 帧，旧逻辑 `set(views) == set(tgt)` 依然成立 → rc=0 错误成功。
+    **修法**：先比**长度**（`len(views) == len(tgt)`，不等即报「疑帧重复/缺失」），
+    再比集合内容，最后才 `per_view_ok`。**通用**：任何「集合相同」的校验都要先问
+    一句「重复元素会不会被吃掉」。
+22. **`if sname and sname != dir_scene` 放过缺失 `scene_name`**。现象：负例 N14 删掉
+    `summary.scene_name`，旧逻辑因为 falsy 直接跳过 → 身份核对形同虚设。
+    **修法**：`scene_name` 必须存在且非空（缺失/空串即 issue），再做相等比较。
+    判据要写成「必须满足」，不是「不满足才报错」。
+23. **补丁脚本的 AST 校验函数写好了但没被调用**（`fix_ema_resume.py`）。现象：文档
+    宣称「AST 静态核验通过」，实际 `ast_check()` 从未在 `main()` 里调用，且函数体用了
+    `re` 却没 `import re`——一旦真调用会 NameError。**修法**：main 对两仓文件逐个调
+    `ast_check`，补 `import re`，并加 `--selftest` 用**正例+反例**两条路径自检
+    （反例 = 无 `if cur_step` 包裹的 `update_ema(decay=0)`，必须被判失败）。
+    **通用**：凡是「静态校验/断言函数」，必须有自检证明它**能失败**；只跑通过路径
+    等于没有校验。
+24. **作业引用的脚本路径 ≠ 我上传的路径，同一份代码两处都要放**（作业 201393895）。
+    现象：29 号作业首跑 `PROBE_FAILED`，但脚本在 `eval_prototype/` 里明明存在。
+    **根因**：作业里写的是 **仓内路径**（`/data/00950754/code/media_code/finesplat/…`），
+    我只 base64 推到了 `eval_prototype/`。**修法**：部署清单里两处都同步
+    （`eval_prototype/` 供手工调用、仓内 `finesplat/` 供作业引用）；作业脚本对
+    依赖文件先 `[ -f ]` 检查并在缺失时**立刻失败**，不要让它跑到中途才炸。
+25. **「跑完」和「跑对」必须分开验，rc=0 什么都证明不了**。汇总本轮所有伪成功：
+    旧 ckpt 误恢复（rc=0）、判据过松放过重复帧（rc=0）、`ALL_EVAL_DONE` 无条件成功
+    （作业 26 号旧版）。**统一原则**（已落到各脚本）：① 退出码必须来自
+    `wait "$pid"` 的真实值，超时用 124 区分、不许 kill 后 `return 0`；② 每段还要断言
+    **期望终步**、**ckpt 可读且步号匹配**、**初始化方式**；③ 多任务循环聚合失败数，
+    任一失败整个 job 非零退出；④ 判据本身要有负例证明能失败。
 
 
