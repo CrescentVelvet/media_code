@@ -72,11 +72,16 @@
   （2026-12-02：`test_stage1ab_preprocess.py` 3 真实 DL3DV 场景+合成场景，根 dataset.py
   vs 补丁后 data/dataset.py 两条管线图像/内参/c2w 逐元素零差异；去畸变口径=官方未去畸变
   images_8，已由 23_prepare_dl3dv.py fixture 对拍钉死）
-- [ ] **初始化与模型**：1-a 随机初始化；1-a→b 转换；1-b→c 直通；DA3 非空权重。
+- [x] **初始化与模型**：1-a 随机初始化；1-a→b 转换；1-b→c 直通；DA3 非空权重。
   验证 key、shape、marker、参数加载覆盖率；阶段间允许缺项须按名称列白名单。
   缺文件/意外 missing/unexpected keys 必须失败，不允许随机兜底。
-  （部分完成：DA3 Giant 权重已下载 5,422,814,644 字节；1-a→b 转换对拍、
-  1-b→c 直通冒烟已过；strict key/shape 校验待做）
+  （2026-12-02 作业 201393234 全 PASS，`verify/init_verify_report.json`：
+  官方 stage1_224res.pt = {ema: 914 键, step: 5000}（只存 EMA），
+  vs TwoExpertModel.state_dict() **914/914 键 100% 覆盖、missing 0、unexpected 0、
+  shape mismatch 0**；1-b→c 直通 load_ckpt 成功；DA3 backbone 675/675 与
+  da3_giant.safetensors 对应、零范数 0；ckpt_1a 结构完整（model 228 键 + ema +
+  optimizer + lr_scheduler + 双步数）。1-a→b 转换对拍（test_stage1c_conversion）
+  与 1-b 冒烟日志 All keys matched 双重证据。无缺项白名单——全覆盖。）
 - [ ] **训练数学**：固定输入/RNG，对比前向、各 loss 分项与权重、总 loss、反向梯度、
   AdamW 参数组、LR 序列、EMA 和一次参数更新。BF16 采用预先写明的误差容限，
   不要求不合理的跨硬件逐 bit 相等。缺少官方私有实现的部分明确记录为重建及证据不足。
@@ -105,7 +110,16 @@
   **full=[4,2] 4.24 s/step、b6 5.06s、b12 4.13s，显存峰值 42.1GiB，零 OOM**；
   1-c 5K ≈ 5.9h。1-a ~2.0s / 1-b ~1.77s 仍为安 18 号随机初始化单卡口径——
   初值对渲染分布的影响未计入；8 卡 DDP allreduce、数据等待、保存、评测、重启
-  开销未计入；数据扩转（作业 201392774）进行中，全量就绪后须复测。）
+  开销未计入；数据扩转（作业 201392774）进行中，全量就绪后须复测。
+  **预估（单卡实测 × 官方步数，待 8 卡短跑与正式初始化复核）：**
+  | 段 | 步数 | s/step | 墙钟 | 备注 |
+  |---|---|---|---|---|
+  | 1-a | 120K | ~2.0 | ~67h (~2.8d) | 随机初始化即官方口径 |
+  | 1-b | 85K | ~1.77 | ~42h (~1.7d) | 保持 120K cosine horizon |
+  | 1-c | 245K | 4.24 | ~289h (~12.0d) | 满额 yaml 路径 |
+  | 1-c | 210K | 4.24 | ~247h (~10.3d) | 发布衔接路径 |
+  | 合计 | | | **245K: ~398h (~16.6d)；210K: ~356h (~14.8d)** | 未计保存/评测/重启开销 |
+  按发布衔接 210K：全链 ≈ 15 个节点日；若保存与评测开销按 5% 计 ≈ 373h (15.5d)。)
 
 ## 每个阶段怎样评测
 
