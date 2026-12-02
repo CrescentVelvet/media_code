@@ -29,8 +29,8 @@ FAILS=0
 
 # 再审 P2 前置门：fork gsplat 真实 GPU render+backward 冒烟（符号探针只证加载）。
 # 失败 = 环境仍不可用，直接判整个 job 失败，不跑注定静默挂的评测。
-SMOKE="$(dirname "$EV")/gsplat_gpu_smoke.py"
-if [ ! -f "$SMOKE" ]; then SMOKE=/data/00950754/code/media_code/canada_h100/27_gsplat_gpu_smoke.py; fi
+SMOKE="$(dirname "$EV")/27_gsplat_gpu_smoke.py"
+if [ ! -f "$SMOKE" ]; then SMOKE="$(dirname "$EV")/gsplat_gpu_smoke.py"; fi
 echo "===== gsplat GPU smoke ====="
 "$PY" "$SMOKE" 2>&1 | tee "$OUT/gsplat_smoke.txt"
 if [ "${PIPESTATUS[0]}" != "0" ]; then
