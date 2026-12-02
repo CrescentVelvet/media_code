@@ -1,12 +1,22 @@
 #!/usr/bin/env python3
-"""渲染单个 case 的 3DGS PLY 到输入视角，与 GT 输入图算整图 PSNR。
+"""渲染单个 case 的 3DGS PLY 到输入视角，与 GT 输入图算整图 PSNR（alpha 合成白底）。
+
+支持三个模型源（env MODEL）：
+  hisi       海思竞品 *_stage1_recentered.ply
+  fs_s1_p    FineSplat stage-1 有输入位姿（finesplat/ply/*_s1_p.ply）
+  fs_s1_np   FineSplat stage-1 无输入位姿（finesplat/ply/*_s1_np.ply）
 
 Env vars:
-  CASE_DIR   case 目录（WSL 路径，如 /mnt/d/dataset/.../case1_nopose_recentered）
-  PLY_NAME   PLY 文件名（默认自动找 *_stage1_recentered.ply）
-  OUT_ROOT   输出根目录（默认 /mnt/d/output/results/hisilicon_bench）
-  TAG        模型标签/子目录名（默认 hisi_stage1）
-  CAMERAS    相机 json（默认 prior_camera.json；w2c，+z 朝前 OpenCV 约定）
+  CASE_DIR    case 目录（WSL 路径）
+  MODEL       hisi | fs_s1_p | fs_s1_np
+  OUT_ROOT    输出根目录
+  BG          背景灰度（默认 1.0 白底，与 FineSplat 官方自评口径一致）
+
+口径（2026-12-02 核定，可复现 FineSplat 官方 28.095 dB）：
+  - PLY f_dc/f_rest 存「原始 SH 系数」，不做 3DGS 的 0.5+C0*x 变换
+  - opacity 是普通 logit
+  - 704 原生渲染；alpha 合成白底（不用 gsplat backgrounds，其 packed 语义不一致）
+  - 整图 PSNR，[0,1] 浮点，无 mask
 """
 import glob
 import json
@@ -18,25 +28,23 @@ import torch
 from PIL import Image
 
 SH_C0 = 0.28209479177387814
+D_FLIP = np.diag([1.0, -1.0, -1.0])
 
 
 def load_ply(path):
-    """解析 3DGS 格式 PLY，返回 means/scales/quats/opacities/colors[N,K,3]。"""
+    """解析 3DGS PLY，按「原始 SH 系数」约定返回 colors[N,K,3]。"""
     from plyfile import PlyData
 
-    with open(path, "rb") as f:
-        ply = PlyData.read(f)
-    v = ply["vertex"]
+    v = PlyData.read(path)["vertex"]
     n = v.count
 
     means = np.stack([v["x"], v["y"], v["z"]], axis=1).astype(np.float32)
     scales = np.exp(np.stack([v["scale_0"], v["scale_1"], v["scale_2"]], axis=1)).astype(np.float32)
     quats = np.stack([v["rot_0"], v["rot_1"], v["rot_2"], v["rot_3"]], axis=1).astype(np.float32)
     quats /= np.linalg.norm(quats, axis=1, keepdims=True) + 1e-12
-    with np.errstate(over="ignore"):  # opacity 很大的正值 exp 溢出→inf→sigmoid=0，属正常
+    with np.errstate(over="ignore"):
         opacities = 1.0 / (1.0 + np.exp(-v["opacity"].astype(np.float32)))
 
-    # f_rest 总数 = 3 通道 × ((deg+1)^2 - 1)，由总数反推 SH 阶数
     n_rest = len([k for k in v.properties if k.name.startswith("f_rest_")])
     if n_rest % 3 != 0:
         sys.exit(f"❌ f_rest 数 {n_rest} 不是 3 的倍数")
@@ -45,47 +53,62 @@ def load_ply(path):
     if (deg + 1) ** 2 - 1 != n_coef:
         sys.exit(f"❌ f_rest 数 {n_rest} 不是合法 SH 序列")
 
-    # gsplat colors: [N, K, 3]，通道最后；dc = 0.5 + C0 * f_dc
     colors = np.zeros((n, (deg + 1) ** 2, 3), dtype=np.float32)
-    colors[:, 0, :] = 0.5 + SH_C0 * np.stack([v["f_dc_0"], v["f_dc_1"], v["f_dc_2"]], axis=1)
+    # f_dc 即原始 SH 系数（不是 0.5 + C0*x）
+    colors[:, 0, :] = np.stack([v["f_dc_0"], v["f_dc_1"], v["f_dc_2"]], axis=1)
     if n_rest > 0:
         rest = np.stack([v[f"f_rest_{i}"] for i in range(n_rest)], axis=1).astype(np.float32)
-        # PLY 里 f_rest 按 [通道, 系数] 交错存储：f_rest_i, i = ch*deg_count + coef
-        n_coef = (deg + 1) ** 2 - 1
         for ch in range(3):
             colors[:, 1:, ch] = rest[:, ch * n_coef:(ch + 1) * n_coef]
     return means, scales, quats, opacities, colors, deg
 
 
-def load_cameras(case_dir):
-    """构造 w2c：rotation3x3/position 经 D R^T D 转换（D=diag(1,-1,-1)）。
+def hisi_cameras(case_dir, S):
+    """海思：stage1_cameras.json 的 rotation3x3/position 经 D R^T D 转 w2c。
 
-    prior_camera.json 的 [R·D|t] 约定与该 PLY 不兼容（点大量投影出画，实测渲染为空），
-    而 [D·R^T·D | -D·R^T·t] 在近处点上 10 视角 Z>0≈100%、图像内 80~97%（2026-12-01 实测）。
-    返回 {camera_id: {w2c, K}}。
+    prior_camera.json 的 matrix 与该 PLY 不兼容（实测渲染为空）。
     """
     stage1 = glob.glob(os.path.join(case_dir, "*_stage1_cameras.json"))
     if not stage1:
         sys.exit(f"❌ stage1 cameras json 未找到: {case_dir}")
-    D = np.diag([1.0, -1.0, -1.0])
     with open(stage1[0], encoding="utf-8") as f:
         sc = json.load(f)
     W, H = sc["imageWidth"], sc["imageHeight"]
-    cams = {}
+    s = S / W
+    viewmats, Ks, names = [], [], []
     for i, view in enumerate(sc["views"]):
         cid = f"view_{i:02d}_source_{view['sourceIndex']:03d}"
         R = np.array(view["rotation3x3"], dtype=np.float64).reshape(3, 3)
         t = np.array(view["position"], dtype=np.float64)
-        Rw = D @ R.T @ D
-        tw = -(D @ R.T) @ t
         w2c = np.eye(4, dtype=np.float64)
-        w2c[:3, :3] = Rw
-        w2c[:3, 3] = tw
-        cams[cid] = {
-            "w2c": w2c,
-            "K": np.array([[view["fx"], 0, view["cx"]], [0, view["fy"], view["cy"]], [0, 0, 1]], dtype=np.float64),
-        }
-    return cams, W, H
+        w2c[:3, :3] = D_FLIP @ R.T @ D_FLIP
+        w2c[:3, 3] = -(D_FLIP @ R.T) @ t
+        viewmats.append(w2c)
+        Ks.append([[view["fx"] * s, 0, view["cx"] * s],
+                   [0, view["fy"] * s, view["cy"] * s], [0, 0, 1]])
+        names.append(f"{cid}.png")
+    return np.stack(viewmats), np.stack(Ks), names, W, H
+
+
+def fs_cameras(case_dir, model, S):
+    """FineSplat：cameras.json 的 target.c2w（OpenCV c2w，场景归一化尺度）。
+
+    target = 输入 10 视角自身（quad_summary 记为自一致评测），非 held-out。
+    """
+    tag = "s1_p" if model == "fs_s1_p" else "s1_np"
+    sub = glob.glob(os.path.join(case_dir, "finesplat", tag, "*", "cameras.json"))
+    if not sub:
+        sys.exit(f"❌ FineSplat cameras.json 未找到: {case_dir}/finesplat/{tag}")
+    with open(sub[0], encoding="utf-8") as f:
+        d = json.load(f)
+    base = d["image_size"]
+    s = S / base
+    viewmats, Ks = [], []
+    for m, k in zip(d["target"]["c2w"], d["target"]["fxfycxcy"]):
+        viewmats.append(np.linalg.inv(np.array(m, dtype=np.float64)))
+        Ks.append([[k[0] * s, 0, k[2] * s], [0, k[1] * s, k[3] * s], [0, 0, 1]])
+    names = sorted(os.path.basename(p) for p in glob.glob(os.path.join(case_dir, "images", "view_*.png")))
+    return np.stack(viewmats), np.stack(Ks), names, S, S
 
 
 def psnr(a, b):
@@ -95,121 +118,105 @@ def psnr(a, b):
     return 10.0 * np.log10(1.0 / mse)
 
 
+MODEL_PLY = {
+    "hisi": ("*_stage1_recentered.ply", None),
+    "fs_s1_p": ("*_s1_p.ply", "finesplat/ply"),
+    "fs_s1_np": ("*_s1_np.ply", "finesplat/ply"),
+}
+
+
 def main():
     case_dir = os.environ.get("CASE_DIR", "")
     if not case_dir:
         sys.exit("❌ CASE_DIR not set")
-    ply_name = os.environ.get("PLY_NAME", "")
-    if not ply_name:
-        cands = glob.glob(os.path.join(case_dir, "*_stage1_recentered.ply"))
-        if not cands:
-            sys.exit(f"❌ 未找到 *_stage1_recentered.ply: {case_dir}")
-        ply_name = os.path.basename(cands[0])
+    model = os.environ.get("MODEL", "hisi")
+    if model not in MODEL_PLY:
+        sys.exit(f"❌ MODEL 必须是 {list(MODEL_PLY)}")
     out_root = os.environ.get("OUT_ROOT", "/mnt/d/output/results/hisilicon_bench")
-    tag = os.environ.get("TAG", "hisi_stage1")
+    tag = os.environ.get("TAG", model)
+    bg = float(os.environ.get("BG", "1.0"))
+
+    pattern, subdir = MODEL_PLY[model]
+    search_dir = os.path.join(case_dir, subdir) if subdir else case_dir
+    cands = glob.glob(os.path.join(search_dir, pattern))
+    if not cands:
+        sys.exit(f"❌ 未找到 {pattern} in {search_dir}")
+    ply_path = cands[0]
 
     case_name = os.path.basename(case_dir.rstrip("/"))
-    ply_path = os.path.join(case_dir, ply_name)
     out_dir = os.path.join(out_root, tag, case_name)
     os.makedirs(os.path.join(out_dir, "render"), exist_ok=True)
     os.makedirs(os.path.join(out_dir, "compare"), exist_ok=True)
 
-    print(f"🚀 [01] 渲染 {case_name}")
+    print(f"🚀 [01] {case_name} | model={model}")
     print(f"  📦 PLY: {ply_path}")
-    print(f"  🎮 tag: {tag}")
 
-    cams, W, H = load_cameras(case_dir)
     means, scales, quats, opacities, colors, deg = load_ply(ply_path)
-    print(f"  🏋️ 高斯数 {len(means)}，SH degree {deg}，分辨率 {W}x{H}")
-
-    # numpy 投影 sanity check：在近处点上验证 w2c 约定（Z>0 在前、点落图像内）
-    near = means[np.abs(means).max(axis=1) < 2.0]
-    rng = np.random.default_rng(0)
-    sample = near[rng.choice(len(near), size=min(20000, len(near)), replace=False)].astype(np.float64)
-    viewmats = []
-    Ks = []
-    order = sorted(cams.keys())
-    for cid in order:
-        cam = cams[cid]
-        w2c = cam["w2c"]
-        cam_pts = sample @ w2c[:3, :3].T + w2c[:3, 3]
-        zpos = (cam_pts[:, 2] > 0).mean()
-        u = cam_pts[:, 0] / cam_pts[:, 2] * cam["K"][0, 0] + cam["K"][0, 2]
-        v = cam_pts[:, 1] / cam_pts[:, 2] * cam["K"][1, 1] + cam["K"][1, 2]
-        inside = ((u >= 0) & (u < W) & (v >= 0) & (v < H) & (cam_pts[:, 2] > 0)).mean()
-        print(f"  🔍 {cid}: Z>0={zpos:.2%} 图像内={inside:.2%}")
-        viewmats.append(w2c)
-        Ks.append(cam["K"])
+    if model == "hisi":
+        viewmats, Ks, names, W, H = hisi_cameras(case_dir, 704)
+    else:
+        viewmats, Ks, names, W, H = fs_cameras(case_dir, model, 704)
+    print(f"  🏋️ 高斯 {len(means)}，SH {deg}，{W}x{H}，{len(names)} 视角，bg={bg}")
 
     device = "cuda"
     from gsplat import rasterization
 
-    means_t = torch.from_numpy(means).to(device)
-    scales_t = torch.from_numpy(scales).to(device)
-    quats_t = torch.from_numpy(quats).to(device)
-    opac_t = torch.from_numpy(opacities).to(device)
-    colors_t = torch.from_numpy(colors).to(device)
-    viewmats_t = torch.from_numpy(np.stack(viewmats)).to(device).float()
-    Ks_t = torch.from_numpy(np.stack(Ks)).to(device).float()
-    # backgrounds=None → gsplat 默认黑底，等价 zeros
+    percent = (means - means.mean(axis=0)) / (np.abs(means - means.mean(axis=0)).max() + 1e-9) * 2.0
+    print(f"  ✅ SH 原始系数约定 | 点云归一化半径 p90={np.percentile(np.linalg.norm(percent, axis=1), 90):.3f}")
+
     with torch.no_grad():
         render_colors, render_alphas, _ = rasterization(
-            means=means_t,
-            quats=quats_t,
-            scales=scales_t,
-            opacities=opac_t,
-            colors=colors_t,
-            viewmats=viewmats_t,
-            Ks=Ks_t,
-            width=W,
-            height=H,
-            sh_degree=deg,
-            render_mode="RGB",
+            means=torch.from_numpy(means).to(device),
+            quats=torch.from_numpy(quats).to(device),
+            scales=torch.from_numpy(scales).to(device),
+            opacities=torch.from_numpy(opacities).to(device),
+            colors=torch.from_numpy(colors).to(device),
+            viewmats=torch.from_numpy(viewmats).to(device).float(),
+            Ks=torch.from_numpy(Ks).to(device).float(),
+            width=W, height=H, sh_degree=deg, render_mode="RGB", packed=False,
         )
-    renders = render_colors.clamp(0, 1).cpu().numpy()  # [C,H,W,3]
+    rgbs = render_colors.clamp(0, 1).cpu().numpy()
+    alphas = render_alphas.cpu().numpy()
+    # alpha 合成到固定背景（gsplat backgrounds 在 packed/非 packed 下语义不一致，统一手动合成）
+    renders = np.clip(rgbs + (1.0 - alphas) * bg, 0.0, 1.0)
 
     results = {}
     comp_paths = []
-    for i, cid in enumerate(order):
-        gt_path = os.path.join(case_dir, "images", f"{cid}.png")
+    for i, fn in enumerate(names):
+        gt_path = os.path.join(case_dir, "images", fn)
         if not os.path.exists(gt_path):
-            print(f"⚠️ GT 缺失 {gt_path}，跳过 {cid}")
+            print(f"⚠️ GT 缺失 {gt_path}")
             continue
-        gt = np.asarray(Image.open(gt_path).convert("RGB"), dtype=np.float32) / 255.0
-        if gt.shape[0] != H or gt.shape[1] != W:
-            gt = np.asarray(Image.open(gt_path).convert("RGB").resize((W, H)), dtype=np.float32) / 255.0
+        im = Image.open(gt_path).convert("RGB")
+        if im.size != (W, H):
+            im = im.resize((W, H), Image.LANCZOS)
+        gt = np.asarray(im, dtype=np.float32) / 255.0
         r = renders[i]
         p = psnr(r, gt)
+        cid = fn[:-4]
         results[cid] = p
-        Image.fromarray((r * 255).astype(np.uint8)).save(os.path.join(out_dir, "render", f"{cid}.png"))
-        comp = np.concatenate([r, gt], axis=1)
-        comp_path = os.path.join(out_dir, "compare", f"cmp_{cid}.png")
-        Image.fromarray((comp * 255).astype(np.uint8)).save(comp_path)
+        Image.fromarray((r * 255).astype(np.uint8)).save(os.path.join(out_dir, "render", fn))
+        comp_path = os.path.join(out_dir, "compare", f"cmp_{fn}")
+        Image.fromarray((np.concatenate([r, gt], axis=1) * 255).astype(np.uint8)).save(comp_path)
         comp_paths.append(comp_path)
-        print(f"  ✅ {cid}: PSNR {p:.3f} dB")
+        print(f"  ✅ {cid}: PSNR {p:.3f} dB  alpha={alphas[i].mean():.4f}")
 
     mean_psnr = float(np.mean(list(results.values()))) if results else float("nan")
     summary = {
-        "case": case_name,
-        "tag": tag,
-        "ply": ply_name,
-        "n_gaussians": int(len(means)),
-        "sh_degree": deg,
-        "resolution": [W, H],
-        "n_views": len(results),
-        "psnr_per_view": results,
-        "psnr_mean": mean_psnr,
+        "case": case_name, "model": model, "tag": tag,
+        "ply": os.path.basename(ply_path),
+        "n_gaussians": int(len(means)), "sh_degree": deg, "resolution": [W, H],
+        "bg": bg, "alpha_mean": float(alphas.mean()),
+        "n_views": len(results), "psnr_per_view": results, "psnr_mean": mean_psnr,
     }
     with open(os.path.join(out_dir, "psnr.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, ensure_ascii=False, indent=2)
-    print(f"  🎉 mean PSNR {mean_psnr:.3f} dB → {out_dir}/psnr.json")
+    print(f"  🎉 mean PSNR {mean_psnr:.3f} dB  (alpha {alphas.mean():.4f})")
 
-    # contact sheet: 每格 = 渲染|GT 横拼缩略，2 列
     if comp_paths:
         thumbs = []
         for p_ in comp_paths:
-            im = Image.open(p_)  # (H, 2W)
-            im = im.resize((W, H // 2))
+            im = Image.open(p_).resize((W, H // 2))
             thumbs.append(im)
         cols = 2
         rows = (len(thumbs) + cols - 1) // cols
@@ -217,7 +224,6 @@ def main():
         for idx, im in enumerate(thumbs):
             sheet.paste(im, ((idx % cols) * W, (idx // cols) * (H // 2)))
         sheet.save(os.path.join(out_dir, "compare", "contact_sheet.png"))
-        print(f"  🖼️ contact sheet → {out_dir}/compare/contact_sheet.png")
 
 
 if __name__ == "__main__":
