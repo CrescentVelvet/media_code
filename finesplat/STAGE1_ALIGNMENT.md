@@ -1,9 +1,116 @@
 # FineSplat Stage-1 重训：官方一致性对齐记录
 
-## 2026-12-02 长训前复审：5 项问题全部修复并验收 ✅
+## 2026-12-02 脚本与执行再审：恢复及评测验收重新打开
 
-**三段冒烟已打通接口，5 项审查问题全部修复并通过对应验收；正式长训前的剩余关卡是
-数据扩转（2915→10350）、真实 DA3 初始化重测、8 卡短跑与预算报告，见文末清单。**
+审查本机基线 `c80c551`，包含未跟踪的 `canada_h100/24_stage1_8card_smoke_job.bash`；
+只读 SSH 检查服务器源码、作业日志、配置及报告。**已有实质进展，但“5 项全部修复并验收”
+结论过强，暂不放行正式长训。** 本轮不修改训练/评测实现、不安装环境、不提交或停止作业。
+
+### 已确认的执行进展与当前状态
+
+- 服务器 MVP、2Xplat 训练清单均为 **10347**，已不再是 2915；缺少官方 10350 中的
+  3 个场景仍属数据偏差，原因见已有转换记录，不能把“清点完成”等同完整官方数据已对齐。
+- 8 卡作业 `201393235` 三段日志到 step200、文件存在：1-a 4978056414 字节、
+  1-b 4975894326 字节、1-c 23463439242 字节。1-c 日志确有有限 loss 和保存记录。
+  这证明有训练与产物，不证明下述退出/恢复/评测验收通过。
+- 实际 1-b 仍接测速的 1-a step180，1-c 接早期 1-b step3；不是本次 a200→b200→c200
+  的串联验收。1-c 真实 DA3、[6,12] / batch[4,2]，配置仍把 train_steps 从 5000 改为 200。
+  因而 1-c cosine 被压缩，step200 的 LR 已为 0；a/b warmup=3000，全程处于 warmup。
+  可作数值/显存短跑，不能称为正式 LR 轨迹或成熟权重的效果验收。
+- 查询时 `squeue -a -u 00950754` 为空。最近评测 `201393242` 的官方/自训 × main/gt
+  四份 report 均 `failed`、infer_rc=1、evaluated=0；want=32、usable=31（缺一份 JSON）。
+  原 traceback 是 Python 包调用扩展中不存在的 `projection_ewa_3dgs_fused_fwd`。
+  最新构建 `201393482` 已安装 gsplat 1.4.0，但 `SYMBOL_EXIT=1`，尚无后续成功评测证据。
+- 服务器 media_code HEAD=`e2f903b`，本机为 `c80c551`；评测实际执行
+  `output/eval_prototype/evaluate_stage1.py`，其归一化换行 SHA256 与本机一致：
+  `6ecbd545afeec09957423a7bdd9333a3030e81c647bab339aa29131295f788ed`。
+  服务器仓内对应评测脚本不存在。文件副本可核验，但不是整仓已同步的证据。
+
+### P1：恢复后的 EMA 仍被立即覆盖，现有恢复测试没有覆盖这个时刻
+
+本机 `stage1ab_setup.py` 与 `patches/2xplat_stage1_resume.patch` 给 auto_resume 加了 EMA
+加载，但没有删除或条件化后续 `update_ema(ema, model.module, decay=0)`。
+服务器实证：MVP `train_stage3.py:127`、2Xplat `src/commands/train.py:259` 仍无条件执行。
+因此“Resumed EMA”日志是真的，随后恢复值被覆盖也是真的。CPU 提取真实 update_ema
+函数验证：checkpoint EMA=7、model=3，恢复后的初始化调用把 EMA 变成 3。
+
+`compare_resume_ckpts.py:36` 只把 **恢复前** A20/B20 的权重纳入判定；恢复后的 A40/B40
+只 INFO 展示，不作判定。步号、LR 和恢复日志无法检出 EMA 覆盖。其第 98 行又把
+ckpt40 存在视为正常退出，仍不等价于子进程返回 0。采样/RNG 未恢复也不能归入完全等价。
+
+修复要求：首次初始化才同步 model→EMA，resume 保留已加载 EMA；在恢复后第一个更新
+之前验证全部状态，再用固定后续 batch/RNG 比较一次更新及最终 EMA。修复测试后重跑，
+不能只重跑当前“10/10 PASS”的判定程序。
+
+### P1：评测可能没有分数却返回 EVAL_OK
+
+`evaluate_stage1.py:120-145` 读取顶层 psnr/ssim/lpips，官方
+`src/utils/metric_utils.py:265-279` 写入的是 `summary` 和 `per_view`。
+CPU 构造官方格式 metrics、模拟成功推理，实际包装器返回 **rc=0、status=succeeded、
+mean={}、per_scene={sceneA:{}}**。这是真实判定逻辑的隔离复现，不是 GPU 评测结果。
+
+修复要求：按真实 schema 读取；每 scene/target 的三个指标齐全且有限、target frame ID
+与 fixture 一致才成功。scene_name 也应从 summary 读取并与目录/清单交叉检查，
+不能默默跳过缺指标再用剩余样例平均。
+
+### P1：重复与陈旧产物可以通过身份验收
+
+`collect_metrics` 先 `res[scene]=vals` 覆盖重复项，后面第 256-257 行再对字典 key 查重，
+逻辑上不可能发现重复。输出路径只有 protocol/views/label，没有 checkpoint/protocol hash，
+已有目录不拒绝、不隔离，报告也未记录有效 YAML/fixture hash 或逐帧身份。
+CPU 复现：保留两个同 scene 目录，让本轮推理不写新 metrics 但返回 0，仍报告 succeeded、
+duplicate_scenes=[]。这证明验收会接受陈旧/重复输出，不代表服务器已有这类假成功产物。
+
+修复要求：先保留原始逐目录记录并验证唯一性，再汇总；每轮使用唯一输出目录，锁定
+权重及协议 hash，逐 scene/frame 验证覆盖，不以旧目录内容作为本轮结果。
+默认剔除坏场景且 26 号未传 --strict 会使 monitor32 变成 31，需要补数据或显式标为
+不完整诊断结果，不能自动通过正式固定协议。
+
+### P1：作业包装层掩盖失败，8 卡退出证据不足
+
+- `26_stage1_eval_job.bash:32-39` 仅 echo 子进程退出码，末尾 `ALL_EVAL_DONE` 返回成功；
+  服务器实证四次 EVAL_EXIT=2 后仍打印 ALL_EVAL_DONE。
+- `27_gsplat_fork_build_job.bash:66-77` 未开 pipefail，pip|tail 的 `$?` 是 tail 状态；
+  符号探针失败后又 echo，脚本最终状态也可为 0。
+- `24_stage1_8card_smoke_job.bash:63-70` 看见终步日志就 TERM/KILL，并 return 0；
+  实际作业三个阶段都打印“已终止”。只表明 watchdog 执行了该分支，无法证明被杀时
+  子进程尚存或自然退出成功。run_mvp/run_2xp 也未向上保留失败码，check_log 仅打印计数。
+
+修复要求：完整传播进程退出码，保存步骤和真实 wait 返回值；正常完成必须自然退出且
+checkpoint 可读；超时 kill 应失败而非通过。循环执行多项可汇总失败，但整个 job 必须非零。
+
+### P2：27 号符号探针要求的是另一版本 API，不能据此继续盲目重编
+
+构建日志记录 fork commit `daad91d9e667cf49bab815d872aa65a5cda0a77e`、
+branch `v1.4.0-working`。现安装 `_wrapper.py:784` 调用 `fully_fused_projection_fwd`，
+同安装包及构建源码 `cuda/csrc/ext.cpp` 也导出该名字；27 号却检查
+`projection_ewa_3dgs_fused_fwd`。因此最新 SYMBOL_EXIT=1 **不单独证明新构建损坏**。
+旧评测发生在此构建之前，旧的 API 混装 traceback 也不能直接代表构建后的行为。
+应核对 Python/扩展来源和同版本符号，再在 GPU 上做实际 render/backward；修正 NOTES
+中“fork 一定有 projection_ewa...、PyPI 没有”的笼统版本归因。
+
+### P2：前置失败分支本身报错
+
+`evaluate_stage1.py:180-200` 的 fail() 使用尚未赋值的 out_base_run（赋值在第 231 行）。
+缺 ema/key 不匹配/零可用场景等早期失败会抛 NameError，无法按承诺写失败报告；
+checkpoint hash 又先于存在性检查，缺文件也会直接异常。CPU 用缺 ema 的小 checkpoint
+确认了 NameError。应在任何检查前建立运行身份与报告目录，并测试这些负例。
+
+### 本轮复核边界与下一步
+
+85K 文件名已修正；预处理/梯度检查点等改动有源码与既有验收记录支持，本轮未重跑 GPU。
+未重新判定所有 GPU 数学对拍。当前还没有 a/b 原生周期评测、ready manifest 队列、
+完整恢复状态、独立停止上限或正式串联的验收证据，不能把“各段能跑”记成完整长训脚本完工。
+优先修复上述判定漏洞和 EMA，再在配套环境完成真实评测及恢复/自然退出复验。
+预算更正为约 142h 的算术是正确的，但仍是短程初始化/变更 horizon 下的步速外推，
+不是含保存、周期评测、成熟高斯渲染负载的最终工期保证。
+
+---
+
+## 2026-12-02 上轮修复记录（验收结论由上方再审覆盖）
+
+上轮记录认为 5 项均已通过；本轮发现 EMA 恢复与测试判定仍有缺陷，见上方再审。
+下面保留原问题及修复历史，旧打勾不能作为当前长训放行依据。
 本节覆盖下文旧的“只消除接口阻塞”“100% 训练语义不变”等结论。打勾项=修复已落地
 并经对应验收。
 

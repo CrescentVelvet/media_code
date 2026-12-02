@@ -8,6 +8,7 @@
 - 执行顺序：DL3DV 与官方训练数据范围/预处理对齐 → 编写 Stage-1 三段训练脚本 → 与官方配置和实现逐项核对 → 冒烟及H100分段测速、估算总耗时 → 正式训练 → 同协议对比官方效果。唯一已授权的训练配方例外是因OOM可放弃24v和/或32v桶，保留桶及其它超参仍按官方；不自行缩数据、减步数、改backbone或学习率。
 - 执行依据 `finesplat/STAGE1_REPRO_AUDIT.md`。公开 MVP/2Xplat 与 FineSplat 三份配置尚不直接兼容；先消除源码/权重接口阻塞，再做分段训练与H100测速。几天是目标，不是已有实测承诺。
 - 2026-12-02 三段冒烟后复审见 `finesplat/STAGE1_ALIGNMENT.md` 顶部：仍未通过长训验收。已确认 1-c 部署 gsplat 缺 target 内参渲染梯度、MVP 动态入口预处理不同、1-b 初始化/恢复混用且缺文件会继续随机训练、MVP 到步数只退出内层、1-c 85K 路径误写 8500。头部转换/offset 光线对拍通过只覆盖局部，不等于全模型梯度或训练一致；修复和正式条件 8 卡短跑后再放行。
+- 同日 c80c551 后再审覆盖中间“5项全部通过”结论：EMA 恢复后仍被 decay=0 覆盖；evaluate_stage1 读错 summary 层可空指标假通过，重复/旧结果验收失效；24/26/27 作业隐藏失败。三段8卡已有200步产物，清单10347，最近四份评测全失败；仍不放行长训。gsplat 1.4 fork 实际用 fully_fused_projection_fwd，27号检查了另一版本符号，不能据失败断言盲目重编。
 - 2915是旧转换默认 `1K,4K,8K` 三卷子集，官方FineSplat/2Xplat清单10350；格式正确不等于数据覆盖一致。发布衔接点路径210K，跑满yaml245K，必须分开计预算。
 - Stage-1 执行总入口 `finesplat/STAGE1_EXECUTION_PLAN.md`（2026-12-02）：1-a/b 每 5K 保存完整恢复 checkpoint 并评测，1-c 保留官方每 1K；默认保留周期及交接成果，不自动删为 best-only。a/b 原生 GT 相机评测，c 对比官方 `train/stage1_224res.pt`，固定协议/fixture；自动评测闭环尚待落地验收。1-b 85K 交接须保持 120K cosine horizon，不能靠改 train_steps 提前停止。e2e 抽取 Stage-1 不作本次主基线。
 - Slurm `#SBATCH` 必须先于任何shell命令。17号job原指令位于set后造成资源/日志参数被忽略；不要再记成“集群忽略文件指令”。本机修复后仍须用户push、服务器pull再验证。
