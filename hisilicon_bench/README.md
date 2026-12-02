@@ -17,6 +17,26 @@
 
 **可复现性**：本口径在 224² 下复现 FineSplat 官方自评 `28.094852` → 28.095（差 0.0001 dB），无位姿版 `26.373` → 26.373（差 0.000 dB）。
 
+## FineSplat 三档位姿来源
+
+FineSplat stage-1 可以吃三种不同来源的输入位姿，对应三次独立推理（`finesplat/CAMERA_MODE` + `POSES_JSON`）：
+
+| 标签 | 位姿来源 | 推理目录 | 数据侧入口 |
+|---|---|---|---|
+| `s1_p` | **竞品位姿** | `finesplat/s1_p/` | `11_convert_hisilicon_cameras.py` → `*_hisilicon_cameras.json` |
+| `s1_np` | **DA3 自预测** | `finesplat/s1_np/` | 不需要位姿文件，`CAMERA_MODE=pred_pose_pred_intr` |
+| `s1_sfm` | **COLMAP SfM** | `finesplat/s1_sfm/` | `11a_convert_sfm_cameras.py` ← `colmap_sfm_results/cameras.npz` |
+
+三个变体的 backbone、权重（`stage1_from_finesplat_224res.pt`）、`RESIZE=224`、高斯数与评测口径完全一致，**只差输入位姿**，因此差值可直接归因于位姿质量。
+
+SfM 位姿的转换有三处必须与竞品位姿转换器区别处理，否则图像会整体翻转：
+
+- `cameras.npz` 的 `c2w` **已是 OpenCV 约定**（`convention` 字段自证），**不能再套 `diag(1,-1,-1)` 翻轴**
+- 不做 `max|C|` 归一（SfM 尺度本就任意，归一化会与训练侧场景归一化打架）
+- 不套「光轴必须背离世界原点」的断言（SfM 世界原点任意，该判据无意义）
+
+SfM 覆盖率（34 case）：**32 例 10/10 全注册**，`case14` 9/10、`case6` 2/10。后两例按 `PosedDataset` 的严格等量约束无法喂入（相机数必须等于图片数），故 `s1_sfm` 在这两例上**缺位**，统计时按缺位处理而非 0。
+
 ## 数据约定（每个 case）
 
 - `caseX_nopose_stage1_recentered.ply` — 竞品（海思）stage1 模型，3DGS 格式，已 recenter 到 stage1 相机坐标系
@@ -24,29 +44,43 @@
 - `prior_camera.json` / `*_stage1_cameras.json` — 相机
 - ⚠️ `splatanything.ply` / `zipsplat.ply` / `depthanything3.ply` 等是各算法**原生世界坐标**，未 recentered，**暂不可与本相机直接渲染**，对齐校验后另行接入
 
-## 结果（34 case 全量，2026-12-02）
+## 结果（四模型，2026-12-02 定稿）
 
-| 模型 | mean | median | min | max | alpha 均值 | 高斯数 |
-|---|---|---|---|---|---|---|
-| 海思竞品 stage1 | **24.592** | 24.896 | 17.594 | 30.477 | 0.9998 | 1,240,064 |
-| FineSplat s1_p（有位姿） | **22.058** | 22.481 | 16.990 | 26.809 | 0.9539 | 125,440 |
-| FineSplat s1_np（无位姿） | **20.794** | 20.981 | 13.825 | 25.273 | 0.9541 | 125,440 |
+| 模型 | n | mean | median | min | max | alpha 均值 | 高斯数 |
+|---|---|---|---|---|---|---|---|
+| 海思竞品 stage1 | 34 | **24.592** | 24.895 | 17.594 | 30.477 | 0.9998 | 1,240,064 |
+| FineSplat s1_p（竞品位姿） | 34 | **22.058** | 22.481 | 16.990 | 26.809 | 0.9539 | 125,440 |
+| FineSplat s1_sfm（SfM 位姿） | **32** | **21.679** | **22.592** | 16.411 | 26.461 | 0.9567 | 125,440 |
+| FineSplat s1_np（DA3 位姿） | 34 | **20.794** | 20.981 | 13.825 | 25.273 | 0.9541 | 125,440 |
 
-海思对 s1_p 33/34 胜出（+2.534 dB 均值），对 s1_np 34/34 全胜（+3.799 dB）。详见 `EXPERIMENTS.md`。
+海思对三档位姿分别 33/34（+2.534）、**32/32（+2.691）**、34/34（+3.799）胜出，无翻车样本。
+
+**位姿净贡献**（唯一变量是相机）：竞品位姿 − DA3 **+1.265**（27/34）、SfM − DA3 **+0.613**（23/32）、竞品位姿 − SfM **+0.471**（25/32）。
+
+两条读图注意：
+
+- **SfM 有 median 倒挂**：中位 22.592 高于竞品位姿 22.481，均值却低 0.471——差距来自 case12（−4.60）等少数尾部退化样本，不是整体水平更差。
+- **单视角崩溃三档共有**：`gap = 次差视角 − 最差视角 > 3 dB` 的 case 数 s1_p 4、s1_sfm 5、s1_np 4；SfM 只是幅度最极端（case19 gap 12.94 dB、单视角 10.33）。剔除每 case 最差视角后 s1_sfm 22.387 反超 s1_p 21.953（口径敏感性注记，不替代主口径）。
+
+详见 `EXPERIMENTS.md`。
 
 ## 常用命令
 
 ```bash
-# 冒烟：单 case 渲染 10 视角 + PSNR + 对比图（MODEL=hisi|fs_s1_p|fs_s1_np）
+# 冒烟：单 case 渲染 10 视角 + PSNR + 对比图
+# MODEL=hisi|fs_s1_p|fs_s1_np|fs_s1_sfm
 CASE_DIR=/mnt/d/dataset/测试数据/海思端侧重建拍摄数据v2/case1_nopose_recentered bash 01_render_case.sh
 
 # 全量 34 case（MODEL 环境变量选择模型）
 MODEL=hisi bash 02_run_batch.sh
+MODEL=fs_s1_sfm bash 02_run_batch.sh     # 走 s1_sfm 的 PLY + s1_sfm 的 cameras.json
 
-# 生成 PPT 素材：单 case 对比图 / 全 case 总览 / 三线曲线
+# 生成 PPT 素材：单 case 对比图 / 全 case 总览 / 多线曲线
 python 03_make_figures.py
 OUT=.../figures/psnr_curves.png python 04_psnr_curve.py
 ```
+
+`02_run_batch.py` 的 `status` 列区分三种情况：`ok` 正常、`missing` 该模型没有这个 case 的 PLY（如 case6 无 SfM）、`failed` 有 PLY 但渲染失败（真 bug）。
 
 ## 输出
 
@@ -55,9 +89,9 @@ OUT=.../figures/psnr_curves.png python 04_psnr_curve.py
 
 ## Roadmap
 
-1. ✅ 输入视角 PSNR benchmark（海思 + FineSplat s1_p / s1_np，34 case 全量）
+1. ✅ 输入视角 PSNR benchmark（海思 + FineSplat s1_p / s1_sfm / s1_np，34 case 全量，s1_sfm 32 例）
 2. ⬜ mask 内 PSNR：用 GT 前景 mask / alpha 交集剔除背景，得纯主体精度（当前整图口径含 4.6% 白底惩罚）
 3. ⬜ 对齐校验器：第三方 PLY（splatanything/zipsplat/depthanything3）坐标系验证后接入
 4. ⬜ 插值轨迹定性视频（固定帧数、输入视角间插值、704×704）
 5. ⬜ held-out 新视角口径（8 训 2 测，需竞品用统一子集重跑）
-6. ⬜ case6 / case24 单例复盘（各代表一类极端失败模式）
+6. ⬜ 尾部退化复盘：case12（SfM −4.60）、case19（单视角塌陷 10.33）、case6（近纯旋转 SfM 仅注册 2/10）

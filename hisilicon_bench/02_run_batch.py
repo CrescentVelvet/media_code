@@ -4,10 +4,15 @@
 Env vars:
   DATASET_ROOT  数据集根（默认 /mnt/d/dataset/测试数据/海思端侧重建拍摄数据v2）
   OUT_ROOT      输出根（默认 /mnt/d/output/results/hisilicon_bench）
-  MODEL         模型标签 hisi | fs_s1_p | fs_s1_np（同时作为 TAG 默认值）
+  MODEL         模型标签 hisi | fs_s1_p | fs_s1_np | fs_s1_sfm（同时作为 TAG 默认值）
   TAG           输出标签（默认取 MODEL）
   BG            背景灰度（默认 1.0）
   ONLY          可选，逗号分隔的 case 名过滤
+
+status 取值：
+  ok       正常出结果
+  missing  该模型没有这个 case 的 PLY（如 case6 无 SfM、case14 仅 9 视角），属已知缺位
+  failed   有 PLY 但渲染失败，属真 bug
 """
 import csv
 import glob
@@ -17,6 +22,14 @@ import subprocess
 import sys
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# 与 01_render_case.py 的 MODEL_PLY 保持一致（这里不 import 01，避免为查路径加载 torch）
+MODEL_PLY = {
+    "hisi": ("*_stage1_recentered.ply", None),
+    "fs_s1_p": ("*_s1_p.ply", "finesplat/ply"),
+    "fs_s1_np": ("*_s1_np.ply", "finesplat/ply"),
+    "fs_s1_sfm": ("*_s1_sfm.ply", "finesplat/ply"),
+}
 
 
 def main():
@@ -42,9 +55,17 @@ def main():
         r = subprocess.run([sys.executable, os.path.join(SCRIPT_DIR, "01_render_case.py")], env=env)
         pj = os.path.join(out_root, tag, case, "psnr.json")
         if r.returncode != 0 or not os.path.exists(pj):
-            print(f"  ❌ {case} FAILED，跳过")
+            # 区分「这个模型本来就没有该 case 的 PLY」与「有 PLY 但渲染失败」：
+            # 前者是已知缺位（case6 无可用 SfM、case14 仅 9 视角），不该当 bug 追。
+            pattern, subdir = MODEL_PLY.get(model, (None, None))
+            have_ply = False
+            if pattern:
+                search = os.path.join(case_dir, subdir) if subdir else case_dir
+                have_ply = bool(glob.glob(os.path.join(search, pattern)))
+            status = "failed" if have_ply else "missing"
+            print(f"  {'❌' if have_ply else '⏭ '} {case} {status}，跳过")
             rows.append({"case": case, "model": model, "tag": tag, "psnr_mean": "",
-                         "alpha_mean": "", "n_views": 0, "n_gaussians": "", "status": "failed"})
+                         "alpha_mean": "", "n_views": 0, "n_gaussians": "", "status": status})
             continue
         with open(pj, encoding="utf-8") as f:
             s = json.load(f)

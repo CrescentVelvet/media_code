@@ -2,9 +2,9 @@
 """生成跨模型对比图，供 PPT / 报告使用。
 
 产物（OUT_ROOT/figures/）：
-  cmp_<case>.png        单 case：4 列 [hisi | fs_s1_p | fs_s1_np | GT]，多行 = 多视角
+  cmp_<case>.png        单 case：5 列 [hisi | s1_p | s1_np | s1_sfm | GT]，多行 = 多视角
   grid_<tag>.png        全部 case 首视角缩略图总览
-  psnr_curves.png       34 case 三模型 PSNR 折线（按 hisi 排序）
+  psnr_curves.png       34 case 多模型 PSNR 折线（按 hisi 排序）
 
 Env vars:
   OUT_ROOT  结果根（默认 /mnt/d/output/results/hisilicon_bench）
@@ -20,8 +20,13 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 OUT_ROOT = os.environ.get("OUT_ROOT", "/mnt/d/output/results/hisilicon_bench")
-MODELS = ["hisi", "fs_s1_p", "fs_s1_np"]
-LABELS = {"hisi": "Hisilicon", "fs_s1_p": "FineSplat s1 (pose)", "fs_s1_np": "FineSplat s1 (no pose)"}
+MODELS = ["hisi", "fs_s1_p", "fs_s1_np", "fs_s1_sfm"]
+# 定义「共同 case」与交集的基准模型：s1_sfm 允许缺位（case6 无、case14 仅 9 视角）
+BASE_MODELS = ["hisi", "fs_s1_p", "fs_s1_np"]
+LABELS = {"hisi": "Hisilicon", "fs_s1_p": "FineSplat s1 (pose)",
+          "fs_s1_np": "FineSplat s1 (no pose)", "fs_s1_sfm": "FineSplat s1 (SfM)"}
+COLORS = {"hisi": (200, 40, 40), "fs_s1_p": (30, 90, 200),
+          "fs_s1_np": (30, 150, 90), "fs_s1_sfm": (122, 74, 168)}
 THUMB = 352
 PAD = 6
 BAR = 30
@@ -66,7 +71,7 @@ def per_case_psnr(tag, case):
 
 
 def fig_case(case, views, dataset_root, out_dir, csvs):
-    """4 列对比图：hisi | s1_p | s1_np | GT，每行一个视角。"""
+    """5 列对比图：hisi | s1_p | s1_np | s1_sfm | GT，每行一个视角。"""
     cells = []
     for v in views:
         row = []
@@ -140,7 +145,7 @@ def fig_psnr_curve(cases, out_dir, csvs):
 
     all_v = [v for _, vs in rows for v in vs if v is not None]
     lo, hi = min(all_v) - 1, max(all_v) + 1
-    colors = {"hisi": (200, 40, 40), "fs_s1_p": (30, 90, 200), "fs_s1_np": (30, 150, 90)}
+    colors = COLORS
 
     def xy(i, v):
         x = L + i * (W - L - R) / max(len(rows) - 1, 1)
@@ -153,15 +158,26 @@ def fig_psnr_curve(cases, out_dir, csvs):
         d.line([(L, y), (W - R, y)], fill=(226, 226, 226))
         d.text((18, y - 8), f"{v:.0f}", fill=(90, 90, 90), font=f)
 
-    for m, ci in zip(MODELS, [0, 1, 2]):
-        pts = [(xy(i, vs[ci]) if vs[ci] is not None else None) for i, (_, vs) in enumerate(rows)]
-        pts = [p for p in pts if p is not None]
-        if len(pts) > 1:
-            d.line(pts, fill=colors[m], width=3)
-        for p in pts:
-            d.ellipse([p[0] - 3, p[1] - 3, p[0] + 3, p[1] + 3], fill=colors[m])
-        mean = np.mean([vs[ci] for _, vs in rows if vs[ci] is not None])
-        d.text((L + 10 + ci * 300, H - 40), f"{LABELS[m]}: mean {mean:.2f} dB", fill=colors[m], font=_font(17))
+    for ci, m in enumerate(MODELS):
+        # 缺位 case 断线（s1_sfm 在 case6/case14 上没有点）
+        seg, segs = [], []
+        for i, (_, vs) in enumerate(rows):
+            if vs[ci] is not None:
+                seg.append(xy(i, vs[ci]))
+            elif seg:
+                segs.append(seg); seg = []
+        if seg:
+            segs.append(seg)
+        for s_ in segs:
+            if len(s_) > 1:
+                d.line(s_, fill=colors[m], width=3)
+            for p in s_:
+                d.ellipse([p[0] - 3, p[1] - 3, p[0] + 3, p[1] + 3], fill=colors[m])
+        got = [vs[ci] for _, vs in rows if vs[ci] is not None]
+        mean = float(np.mean(got))
+        note = "" if len(got) == len(rows) else f" (n={len(got)})"
+        d.text((L + 10 + ci * 240, H - 40), f"{LABELS[m]}: mean {mean:.2f} dB{note}",
+               fill=colors[m], font=_font(15))
 
     step = max(1, len(rows) // 16)
     for i, (c, _) in enumerate(rows):
@@ -208,13 +224,14 @@ def main():
     views = [int(s) for s in os.environ.get("VIEWS", "0,4,8").split(",") if s]
 
     csvs = {m: load_csv(m) for m in MODELS}
-    # 取三模型都有结果的交集 case
+    # 「共同 case」只按基准三模型取交集；s1_sfm 允许缺位，不参与收窄
     common = None
-    for m in MODELS:
+    for m in BASE_MODELS:
         s = set(csvs[m].keys())
         common = s if common is None else (common & s)
     common = sorted(common or [])
-    print(f"🚀 [03] 三模型共同 case {len(common)} 个")
+    print(f"🚀 [03] 基准三模型共同 case {len(common)} 个"
+          f"（含 s1_sfm 的 {len(csvs['fs_s1_sfm'])} 个）")
 
     env_cases = [s for s in os.environ.get("CASES", "").split(",") if s]
     cases = env_cases or common[:3]

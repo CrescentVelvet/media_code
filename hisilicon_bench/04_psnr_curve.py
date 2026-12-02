@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""生成三模型逐 case PSNR 曲线图（PPT 用，白底学术风）。"""
+"""生成多模型逐 case PSNR 曲线图（PPT 用，白底学术风）。
+
+口径：
+  - x 轴取「hisi / s1_p / s1_np」三者的交集（这三个模型 case 覆盖完整）。
+  - s1_sfm 缺位（case6 无可用 SfM、case14 仅 9/10 帧）时按「断线」处理：
+    该 case 不画点，均值仍按「有值的 case」单独算并标注 n，避免把缺位当 0 拉低。
+"""
 import csv
 import json
 import os
@@ -11,7 +17,10 @@ ROOT = "/mnt/d/output/results/hisilicon_bench"
 OUT = os.environ.get("OUT", os.path.join(ROOT, "figures", "psnr_curves.png"))
 MODELS = [("hisi", "Hisilicon", (217, 83, 79)),
           ("fs_s1_p", "FineSplat s1 (pose)", (30, 79, 168)),
-          ("fs_s1_np", "FineSplat s1 (no pose)", (61, 123, 217))]
+          ("fs_s1_np", "FineSplat s1 (no pose)", (61, 123, 217)),
+          ("fs_s1_sfm", "FineSplat s1 (SfM)", (122, 74, 168))]
+# 定义 x 轴交集的「基准模型」：这三个覆盖全部 34 例
+BASE_MODELS = ("hisi", "fs_s1_p", "fs_s1_np")
 
 
 def load(tag):
@@ -35,12 +44,15 @@ def main():
     avail = [(t, lab, c) for t, lab, c in MODELS if data[t]]
     if len(avail) < 2:
         sys.exit("❌ 可用模型不足 2 个")
-    cs = set(data[avail[0][0]])
-    for t, _, _ in avail[1:]:
+    # x 轴只用基准三模型的交集；s1_sfm 等后补模型允许缺口
+    base = [t for t in BASE_MODELS if data.get(t)]
+    cs = set(data[base[0]])
+    for t in base[1:]:
         cs &= set(data[t])
     cs = sorted(cs, key=lambda c: -data["hisi"][c])
     if not cs:
         sys.exit("❌ 无交集 case")
+    print(f"x 轴基准 {base} → {len(cs)} 例（s1_sfm 缺位处断线）")
 
     W, H = 1400, 620
     L, R, T, B = 86, 34, 54, 116
@@ -51,7 +63,7 @@ def main():
     d.text((L, 14), "Per-case PSNR @704x704 — input views, white bg, sorted by Hisilicon",
            fill=(26, 34, 48), font=f18)
 
-    vals = [data[t][c] for t, _, _ in avail for c in cs]
+    vals = [data[t][c] for t, _, _ in avail for c in cs if c in data[t]]
     lo, hi = min(vals) - 1.0, max(vals) + 1.0
 
     def xy(i, v):
@@ -66,11 +78,20 @@ def main():
         d.text((20, y - 8), f"{v:.0f}", fill=(139, 151, 168), font=f13)
 
     for t, lab, col in avail:
-        pts = [xy(i, data[t][c]) for i, c in enumerate(cs)]
-        if len(pts) > 1:
-            d.line(pts, fill=col, width=3)
-        for p in pts:
-            d.ellipse([p[0] - 3.5, p[1] - 3.5, p[0] + 3.5, p[1] + 3.5], fill=col)
+        # 缺位 case 断线：按连续有值的段落分别画
+        seg, segs = [], []
+        for i, c in enumerate(cs):
+            if c in data[t]:
+                seg.append(xy(i, data[t][c]))
+            elif seg:
+                segs.append(seg); seg = []
+        if seg:
+            segs.append(seg)
+        for s_ in segs:
+            if len(s_) > 1:
+                d.line(s_, fill=col, width=3)
+            for p in s_:
+                d.ellipse([p[0] - 3.5, p[1] - 3.5, p[0] + 3.5, p[1] + 3.5], fill=col)
 
     step = max(1, len(cs) // 17)
     for i, c in enumerate(cs):
@@ -80,16 +101,17 @@ def main():
         d.text((x - 9, H - B + 10), c.split("_")[0].replace("case", ""), fill=(139, 151, 168), font=f13)
 
     for j, (t, lab, col) in enumerate(avail):
-        v = [data[t][c] for c in cs]
+        v = [data[t][c] for c in cs if c in data[t]]
         m = sum(v) / len(v)
-        d.text((L + 6 + j * 420, H - 46), f"{lab}: mean {m:.2f} dB", fill=col, font=f15)
+        note = "" if len(v) == len(cs) else f" (n={len(v)})"
+        d.text((L + 6 + j * 320, H - 46), f"{lab}: mean {m:.2f} dB{note}", fill=col, font=f15)
 
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     cv.save(OUT)
     print(OUT, cv.size, "cases=%d models=%d" % (len(cs), len(avail)))
     for t, lab, _ in avail:
-        v = [data[t][c] for c in cs]
-        print("  %-26s mean=%.3f" % (lab, sum(v) / len(v)))
+        v = [data[t][c] for c in cs if c in data[t]]
+        print("  %-26s mean=%.3f  n=%d/%d" % (lab, sum(v) / len(v), len(v), len(cs)))
 
 
 if __name__ == "__main__":

@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """渲染单个 case 的 3DGS PLY 到输入视角，与 GT 输入图算整图 PSNR（alpha 合成白底）。
 
-支持三个模型源（env MODEL）：
+支持四个模型源（env MODEL）：
   hisi       海思竞品 *_stage1_recentered.ply
   fs_s1_p    FineSplat stage-1 有输入位姿（finesplat/ply/*_s1_p.ply）
   fs_s1_np   FineSplat stage-1 无输入位姿（finesplat/ply/*_s1_np.ply）
+  fs_s1_sfm  FineSplat stage-1 COLMAP SfM 位姿（finesplat/ply/*_s1_sfm.ply）
 
 Env vars:
   CASE_DIR    case 目录（WSL 路径）
-  MODEL       hisi | fs_s1_p | fs_s1_np
+  MODEL       hisi | fs_s1_p | fs_s1_np | fs_s1_sfm
   OUT_ROOT    输出根目录
   BG          背景灰度（默认 1.0 白底，与 FineSplat 官方自评口径一致）
 
@@ -94,8 +95,14 @@ def fs_cameras(case_dir, model, S):
     """FineSplat：cameras.json 的 target.c2w（OpenCV c2w，场景归一化尺度）。
 
     target = 输入 10 视角自身（quad_summary 记为自一致评测），非 held-out。
+    三个位姿来源各读自己那次推理产出的 cameras.json：
+      fs_s1_p   → s1_p/   （竞品位姿）
+      fs_s1_np  → s1_np/  （DA3 自预测）
+      fs_s1_sfm → s1_sfm/ （COLMAP SfM）
     """
-    tag = "s1_p" if model == "fs_s1_p" else "s1_np"
+    tag = FS_POSE_TAG.get(model)
+    if tag is None:
+        sys.exit(f"❌ {model} 不是 FineSplat 模型，无位姿 tag")
     sub = glob.glob(os.path.join(case_dir, "finesplat", tag, "*", "cameras.json"))
     if not sub:
         sys.exit(f"❌ FineSplat cameras.json 未找到: {case_dir}/finesplat/{tag}")
@@ -122,6 +129,14 @@ MODEL_PLY = {
     "hisi": ("*_stage1_recentered.ply", None),
     "fs_s1_p": ("*_s1_p.ply", "finesplat/ply"),
     "fs_s1_np": ("*_s1_np.ply", "finesplat/ply"),
+    "fs_s1_sfm": ("*_s1_sfm.ply", "finesplat/ply"),
+}
+
+# 模型 → 位姿目录 tag（fs_cameras 用）。hisi 不在表内，走 hisi_cameras。
+FS_POSE_TAG = {
+    "fs_s1_p": "s1_p",
+    "fs_s1_np": "s1_np",
+    "fs_s1_sfm": "s1_sfm",
 }
 
 
