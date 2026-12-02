@@ -82,6 +82,9 @@ OUT=.../figures/psnr_curves.png python 04_psnr_curve.py
 # 定性对比：每 case 一张 3 视角 x 5 列对比图 + 一页 slide DSL
 python 07_make_case_pages.py     # -> figures/pcase_<case>.jpg（2400x1200，34 张）
 python 08_gen_case_slides.py     # -> D:\ppt\_src\...\slides\p01..p34.slide
+
+# 定量台账：34 case x 四模型逐例 PSNR 总表（双表 + 底条统计）
+python 09_gen_allnum_slide.py    # -> slides/12.slide（PPT 第 8 页）
 ```
 
 `04_psnr_curve.py` 的 x 轴是 **case 编号自然序（1..34）**，不是按海思 PSNR 降序——这样能看见真实样例顺序上的分数分布（哪些 case 是难度尖峰、哪几例位姿收益大）。纵轴固定 2 dB 刻度，缺位的 s1_sfm 断线且均值单独标 n。
@@ -91,6 +94,8 @@ python 08_gen_case_slides.py     # -> D:\ppt\_src\...\slides\p01..p34.slide
 `07_make_case_pages.py` 的 `VIEWS` 默认 `0,4,8`，`CASES` 可指定单个 case 重出图；图内已带右侧 PSNR 面板（每模型一条 + Δ vs 海思），PPT 里只摆图不写长文。
 
 `02_run_batch.py` 的 `status` 列区分三种情况：`ok` 正常、`missing` 该模型没有这个 case 的 PLY（如 case6 无 SfM）、`failed` 有 PLY 但渲染失败（真 bug）。
+
+`09_gen_allnum_slide.py` 把 `summary_*.csv` 直接渲染成 PPT 表格页，**不手抄数字**。表内 Δ 口径是 `海思 − 该 case 最佳 FineSplat 变体`（不是固定减 s1_p），所以 case3/12/18/31 的 Δ 只有 +0.07 之类——那几例是 SfM 或 DA3 反超位姿变体；case16 是唯一负值 −0.018。字号 12 时表格需 `top:130 / height:498` 才过 `child-containment`（18 行 × 12px）；底条极差标的是**海思列**，因为全表最低 13.825（s1_np case6）与海思 17.594 不是同一件事。
 
 ## 输出
 
