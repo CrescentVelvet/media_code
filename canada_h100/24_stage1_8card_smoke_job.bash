@@ -21,6 +21,19 @@ LOGS=$BASE/logs
 mkdir -p "$LOGS" "$BASE/yaml" "$BASE/dmon" "$BASE/ckpt_1a" "$BASE/ckpt_1b" "$BASE/ckpt_1c"
 PYGEN=/data/00950754/envs/finesplat/bin/python
 
+# ---------- 清空本轮产物目录 ----------
+# 再审教训（2026-12-02 实测踩到）：MVP auto_resume_job 对 **目录** 会取其中最新
+# ckpt 恢复，且 1-a 配置的 checkpoint_dir 就是 ckpt_1a。上一轮残留的 ckpt_200
+# 让 1-a 一启动就判断"已达步数"→ 立即退出 rc=0、dmon 全零、看似成功实则没训练。
+# 因此每轮开跑前必须清掉自产 ckpt（只删本脚本自己产出的目录，不碰其它路径）。
+for d in ckpt_1a ckpt_1b ckpt_1c; do
+    n=$(ls "$BASE/$d"/ckpt_*.pt 2>/dev/null | wc -l)
+    if [ "$n" != "0" ]; then
+        echo "清理旧产物: $BASE/$d 中 $n 个 ckpt（防 1-a 误恢复）"
+        rm -f "$BASE/$d"/ckpt_*.pt
+    fi
+done
+
 # ---------- 生成三份 8 卡短跑 yaml ----------
 # 再审 W4/W5 两条硬约束：
 #   ① 源必须是**官方官方配置**（train_steps=120000/120000/5000、warmup=3000/3000/0），
@@ -120,13 +133,17 @@ check_log() {  # $1=log $2=tag $3=ckdir
     local oom nan steps ckpts
     oom=$(grep -cE "CUDA out of memory" "$log" || true)
     nan=$(grep -cE "(loss|Loss|total).{0,24}(nan|NaN|inf|Inf)" "$log" || true)
-    # 两仓打印格式不同：MVP "… step: N (Param"、2Xplat "Forward step: N (Param update step"
-    local s1 s2
-    s1=$(grep -oE "step: +[0-9]+ \(Param" "$log" 2>/dev/null | grep -oE "[0-9]+" | sort -n | tail -1)
-    s2=$(grep -oE "Forward step: +[0-9]+" "$log" 2>/dev/null | grep -oE "[0-9]+" | sort -n | tail -1)
-    steps=$(printf '%s\n%s\n' "${s1:-0}" "${s2:-0}" | sort -n | tail -1)
+    # 步数来源按可信度取三种（2026-12-02 实测：MVP **不打印逐步步数**，只有
+    # "Saved checkpoint at step N" 和 ckpt 文件名，旧版只 grep "step: N (Param"
+    # 在 MVP 上永远为空 → 1-a 明明存了 ckpt_200 却被判"终步=0"假失败）：
+    #   ① MVP Saved checkpoint 行  ② 2Xplat "Forward step: N"  ③ ckpt 文件名
+    local s1 s2 s3
+    s1=$(grep -oE "Saved checkpoint at step [0-9]+" "$log" 2>/dev/null | grep -oE "[0-9]+" | sort -n | tail -1)
+    s2=$(grep -oE "Forward step: +[0-9]+|step: +[0-9]+ \(Param" "$log" 2>/dev/null | grep -oE "[0-9]+" | sort -n | tail -1)
+    s3=$(ls "$ck"/ckpt_*.pt 2>/dev/null | grep -oE "ckpt_0*([0-9]+)\.pt" | grep -oE "[0-9]+" | sort -n | tail -1)
+    steps=$(printf '%s\n%s\n%s\n' "${s1:-0}" "${s2:-0}" "${s3:-0}" | sort -n | tail -1)
     ckpts=$(ls "$ck"/ckpt_*.pt 2>/dev/null | wc -l)
-    echo "== $tag: 终步=${steps:-0} oom=$oom nan_inf=$nan ckpt文件=$ckpts"
+    echo "== $tag: 终步=${steps:-0} (log_saved=${s1:-none} log_step=${s2:-none} ckptname=${s3:-none}) oom=$oom nan_inf=$nan ckpt文件=$ckpts"
     echo "${steps:-0}"
 }
 
@@ -154,8 +171,8 @@ print(f"ck_read ok: {sys.argv[1].split('/')[-1]} step={step} model张量={n} 参
 PYEOF
 }
 
-run_mvp() {  # $1=tag $2=yaml $3=cap $4=ckdir $5=期望终步
-    local tag=$1 yaml=$2 cap=$3 ck=$4 want=$5
+run_mvp() {  # $1=tag $2=yaml $3=cap $4=ckdir $5=期望终步 $6=是否应随机初始化(1a=1)
+    local tag=$1 yaml=$2 cap=$3 ck=$4 want=$5 fresh_only="${6:-0}"
     echo "===== RUN $tag (8卡) $(date -Is) ====="
     conda activate /data/00950754/envs/mvp
     nvidia-smi dmon -s um -d 1 -f "$BASE/dmon/$tag.csv" &
@@ -175,10 +192,17 @@ run_mvp() {  # $1=tag $2=yaml $3=cap $4=ckdir $5=期望终步
     # 再审 W4：终步必须是期望值，不能只判"有步数"
     if [ "$steps" = "$want" ]; then step_ok=1; else
         echo "终步断言失败: 实际=${steps:-0} 期望=$want"; fi
+    # 1-a 必须随机初始化：日志出现 "Loaded model from" 说明误恢复了旧 ckpt
+    # （2026-12-02 实测：旧 ckpt 残留使 1-a 一启动即退出、rc=0、伪成功）
+    local fresh_ok=1
+    if [ "$fresh_only" = "1" ] && grep -q "Loaded model from" "$LOGS/$tag.log" 2>/dev/null; then
+        echo "初始化断言失败: $tag 应为随机初始化，日志却有 'Loaded model from'（误恢复旧 ckpt）"
+        fresh_ok=0
+    fi
     if [ "$rc" = "0" ]; then ck_read_check "$ck" /data/00950754/envs/mvp/bin/python "$want" || ckok=1; else ckok=1; fi
-    echo "$tag rc=$rc steps=$steps want=$want step_ok=$step_ok ck_read=$ckok" >> "$BASE/run_status.txt"
-    if [ "$rc" != "0" ] || [ "$ckok" != "0" ] || [ "$step_ok" != "1" ]; then
-        echo "RUN $tag FAILED (rc=$rc step_ok=$step_ok ck_read=$ckok)"; FAILS=$((FAILS + 1))
+    echo "$tag rc=$rc steps=$steps want=$want step_ok=$step_ok fresh_ok=$fresh_ok ck_read=$ckok" >> "$BASE/run_status.txt"
+    if [ "$rc" != "0" ] || [ "$ckok" != "0" ] || [ "$step_ok" != "1" ] || [ "$fresh_ok" != "1" ]; then
+        echo "RUN $tag FAILED (rc=$rc step_ok=$step_ok fresh_ok=$fresh_ok ck_read=$ckok)"; FAILS=$((FAILS + 1))
     fi
 }
 
@@ -209,7 +233,7 @@ run_2xp() {  # $1=tag $2=yaml $3=cap $4=ckdir $5=期望终步
     fi
 }
 
-run_mvp 1a "$BASE/yaml/1a.yaml" 3600 "$BASE/ckpt_1a" 200
+run_mvp 1a "$BASE/yaml/1a.yaml" 3600 "$BASE/ckpt_1a" 200 1
 run_mvp 1b "$BASE/yaml/1b.yaml" 3600 "$BASE/ckpt_1b" 200
 run_2xp 1c "$BASE/yaml/1c.yaml" 5400 "$BASE/ckpt_1c" 200
 
