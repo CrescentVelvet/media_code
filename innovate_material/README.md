@@ -10,6 +10,7 @@
 | 文件 | 主题 | 状态 |
 |---|---|---|
 | `3d_face_enhancement_proposal.md` | 3D 人脸增强方案（发明背景 / 现有技术 / 4 个创新点内容与效果） | 初稿，细节待填 |
+| `feedforward_highres_2dgs_proposal.md` | 前馈式高分辨率重建方案（冻结 DA3 出 surfel 几何 + per-surfel 2×2 纹理，两阶段训练） | 初稿，无自有实测数字 |
 
 ## 写作约定
 
