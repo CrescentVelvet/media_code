@@ -448,5 +448,15 @@ context images V×3×224×224
     `wait "$pid"` 的真实值，超时用 124 区分、不许 kill 后 `return 0`；② 每段还要断言
     **期望终步**、**ckpt 可读且步号匹配**、**初始化方式**；③ 多任务循环聚合失败数，
     任一失败整个 job 非零退出；④ 判据本身要有负例证明能失败。
+26. **MVP 的 `Loaded model from` 会换行，单行 grep 只能拿到空尾巴**（本轮第三次
+    栽在"日志格式假设"上）。现象：`grep -oE "Loaded model from .+"` 明明第 64 行有
+    这条，却匹配不到内容或整条为空。**根因**：MVP 打印是
+    `Loaded model from \n<path>, the status \nis <All keys matched successfully>`
+    —— **路径在下一行**（也印证 8e-16 那条"tqdm 折行"的普适性）。
+    **修法**：先 `tr '\n' ' ' < log` 压平再匹配，或用 `grep -A1` 取下一行。
+    **判据用途**：1-a 该行为空（必须随机初始化）、1-b 该行必须指向 `ckpt_1a`
+    （衔接成功）、1-c 走 2Xplat 的 `mvp_weights_path` **根本不打印这条**——
+    三段日志格式不同，不能用一个判据套三段。脚本见
+    `canada_h100/30_stage1_chain_verify.sh`。
 
 
