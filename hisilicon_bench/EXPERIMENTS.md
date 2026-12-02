@@ -39,7 +39,7 @@
 
 - CSV：`D:\output\results\hisilicon_bench\summary_{hisi,fs_s1_p,fs_s1_np}.csv`
 - 图：`figures/cmp_<case>.png`（4 列 34 张）、`grid_*.png`（3 张总览）、`psnr_curves.png`（三线）
-- PPT：`ppt/海思vsFineSplat对比/海思vsFineSplat对比.pptx`（10 页）
+- PPT：`D:\ppt\20261202-海思vsFineSplat渲染质量对比.pptx`（10 页），源码 `D:\ppt\_src\20261202-海思vsFineSplat渲染质量对比\`
 - 脚本：`04_psnr_curve.py`（三模型曲线，缺模型自动降级）
 
 ---
