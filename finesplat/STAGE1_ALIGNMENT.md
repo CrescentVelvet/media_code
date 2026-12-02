@@ -1,5 +1,95 @@
 # FineSplat Stage-1 重训：官方一致性对齐记录
 
+## 2026-12-02 WorkBuddy 修复后复审：真实评测已通，长训验收尚未闭环
+
+本机审查基线 `731cd56`；只读核对服务器 trainer、日志和报告，并在本机 WSL/CPU
+复跑评测测试。**本轮认可实际修复和成功执行，但暂不放行数天正式训练。** 未改训练或
+评测实现，未安装环境、提交或停止服务器作业。下面是最新状态，下方旧审查保留为历史。
+
+### 已确认通过的部分
+
+- EMA 覆盖实现已修复：服务器 MVP `train_stage3.py:132`、2Xplat
+  `src/commands/train.py:270` 以恢复步数判断，resume 不再执行 `decay=0` 同步；
+  这关闭了旧实现缺陷，不能代替恢复后状态测试。
+- 真实评测作业 `201393619` 已成功完成 gsplat render/backward 和四次推理。
+  日志 `/data/00950754/logs/stage1_eval_201393619.out`，报告在
+  `/data/00950754/output/stage1_eval/{main,gt}/6v/{official_stage1_224res,ours_1c_step200}/`。
+  四份均为 **31/32 场景、complete_protocol=false**，缺同一场景转换 JSON：
+
+  | 权重 | main PSNR | GT 相机 PSNR |
+  |---|---:|---:|
+  | 官方 `train/stage1_224res.pt` | 23.340 | 26.144 |
+  | 自训 1-c step200 | 12.036 | 11.893 |
+
+  LPIPS/SSIM 也有有限非空数值。200 步产物仅证明评测可运行；低分不能单独证明训练有
+  bug，也不能认为其已接近官方效果。它仍来自旧短跑配置/衔接，不是正式三段训练结果。
+- 本机复跑 `test_eval_negatives.py` **16/16 通过**。旧空指标、重复场景目录、陈旧输出、
+  缺文件/EMA 等问题在这些测试覆盖范围内已修复。它使用合成数据和假推理，是判定器测试，
+  与上述真实 GPU 评测分开记录。
+- 26 号聚合推理失败码、27 号 pipefail/API 探针修正，GPU 实际前后向已成功。
+  24 号源码改成自然 wait/超时失败；尚未找到修复后完整三段 8 卡自然退出的运行证据。
+- 28 号作业 `201393786`：`TORCHRUN_RC=0`、终步30、ckpt10/20/30、wrapper拒绝重跑rc2。
+  末 LR=3.800e-5，与 horizon40/warmup5 理论约3.765e-5相符，支持“停止点未压缩调度”。
+  **仅 MVP 单卡实测**；检查程序实际只约束末 LR 在峰值的3%～60%，不是注释所称逐步对拍。
+- 审查期间服务器仓由 `e249f0a` 更新到 `731cd56`，末次复核与本机 HEAD 相同。
+  本机、服务器仓内、`output/eval_prototype/` 三份评测脚本 SHA256 均为
+  `d6b3416b6c5ba891d095da005e4031d0fbf6ea538f2ccdee678570a1d9ab0827`。
+  不能继续把“服务器未拉取”当当前问题；但运行副本、补丁部署与新冻结清单仍需闭环。
+
+### P1 / W1：新恢复判据仍不能检出恢复时 EMA 被覆盖
+
+`compare_resume_ckpts.py:139-143` 只要求 B40 的 `lag(EMA,model)>1e-6`，并没有把 A40
+作为比较基准。若恢复时 EMA 被覆盖，之后模型继续更新，EMA 自然会再次落后模型。
+本机标量反例：从错误覆盖后的 model=EMA=3 开始，每步 model+=0.01，EMA decay=0.999，
+20 步后相对滞后 **0.0618479**，仍通过当前阈值。日志字符串也不是恢复值的数值证据。
+
+当前已核对的旧恢复目录 `stage1_speedtest/verify/resume_equiv/` 中 B2.log 早于本轮修复，
+且无 B2.exit；本轮未找到新版恢复对拍成功报告。不能沿用旧 V2 PASS 关闭 W1。
+要求：构造 model≠EMA 的 checkpoint，在恢复后首个更新前逐项比较；随后固定 batch/RNG
+比较一步及多步 model/EMA/optimizer/scheduler，并让“故意重新加入覆盖调用”的错误版本
+必然失败。完整数据采样恢复的限制另行披露。
+
+### P2 / W2：重复 target 帧和缺失 scene 身份仍可通过
+
+`evaluate_stage1.py:402` 先转 set，重复帧消失；`:192` 的 `if sname and ...` 接受缺失
+或空 scene_name。本机复用测试的四场景合成树，对假推理分别注入：
+
+1. 每个 metrics 的 `per_view` 追加第一帧的副本；
+2. 删除 `summary.scene_name`。
+
+两例实际均 **rc=0、status=succeeded、mean={psnr:20,lpips:0.2,ssim:0.8}**。
+这是判定器漏洞实证，不是声称服务器真实结果已含重复帧。要求先检长度/唯一性再比较
+target 身份，summary.scene_name 必须存在且匹配；加入这两项负例，并核对 summary
+是否与合法逐帧指标的官方聚合方式一致。
+
+评测报告还只记录大小+首尾16MiB的局部 checkpoint hash（字段名已说明局部），不能写成
+完整权重 SHA256；中间权重变化可不被发现。W2 要求的有效配置/执行版本身份也未齐备。
+建议保存时计算全文件 hash 并写 ready manifest，评测引用同一身份，避免每次重复扫描大文件。
+
+### W0 / W4～W6：保留局部通过，补齐可重复执行的证据
+
+- **部署**：`stage1ab_setup.py` / `stage1c_setup.py` 尚未接入独立 EMA/stop-cap 补丁，
+  按现有 setup 从干净上游部署不能自动得到本次已验证状态。纳入统一部署与检查入口，
+  做干净副本重建；更新 `preflight/code_freeze_manifest.json`（仍为旧版本快照）。
+  `fix_ema_resume.py` 的 `ast_check()` 未被 main 调用且缺 `import re`，文档不能称该
+  入口已执行 AST 语义校验。补齐调用/依赖，并验证错误分支也能检出。
+- **完整评测**：26 号不传 `--strict`，31/32 仍 EVAL_OK/ALL_EVAL_DONE；当前可作为已披露
+  的诊断结果，正式验收必须补齐32场景并严格检查，或先另行确定明确版本化的协议。
+  官方权重是基线，不是自训 step0；a/b 原生 GT 评测、自训 step0 与周期链尚未完成。
+- **退出和串联**：24 号虽保存 steps，但汇总只判 rc 和任一最新 checkpoint 可读，
+  没有把期望终步及本轮 checkpoint 身份作为断言。需拒绝错误终步/陈旧 checkpoint。
+  它还沿用旧 a180→b、旧 b3→c，且改短 train_steps；下轮改为独立 stop_steps、保留
+  正式 LR horizon，用本轮 a→b→c，并补 2Xplat/8卡自然退出、输入 checkpoint hash。
+- **周期保存与评测**：a/b每5K、c每1K的原子完成标识、队列、失败重试/报告、可读性与
+  新进程恢复演练仍未完成。不能从数据转换脚本的 tmp+replace 推断训练保存已原子化。
+  约142h仍是短程步速外推，保存/评测/恢复开销和长期负载未实测，不能当确定工期。
+
+下一次交付先关 W1/W2 判定漏洞与 W0 可重复部署，再以固定正式配置完成 W4/W5/W6。
+不需要重复推翻已验证的渲染环境或重建全部训练代码；每项交付以数值/文件身份/真实退出码
+为证据，避免再把“添加了检查”写成“该行为已被证明”。
+
+---
+
 ## 2026-12-02 脚本与执行再审：恢复及评测验收重新打开
 
 审查本机基线 `c80c551`，包含未跟踪的 `canada_h100/24_stage1_8card_smoke_job.bash`；
