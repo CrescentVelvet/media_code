@@ -56,6 +56,20 @@ PROTOCOLS = {
                      prune=True),
 }
 METRICS = ("psnr", "lpips", "ssim")
+# summary 与 mean(per_view) 的一致性容差：**按指标固有数值精度设**，不是随手放宽。
+# 实测依据（2026-12-02 官方 stage1_224res 真实评测，run_..._291922_472865ce）：
+#   psnr  |diff| ≤ 4.8e-07  （float32）
+#   ssim  |diff| ≤ 1.5e-08  （float32）
+#   lpips |diff| ≤ 4.3e-04  （逐帧值均为 1/8192 整数倍 → 该指标本身在低精度下
+#                            量化；summary 是低精度下的均值再量化，与
+#                            mean(量化后 per_view) 必然差约 1 个台阶）
+# 固定容差 1e-4 比 lpips 的固有误差还小，会把真实正确结果判死（伪失败）。
+# 这里给 lpips 用 2e-3（≈16 个台阶，覆盖 bf16 累加误差），其余保持 1e-4。
+AGG_TOL = {"psnr": 1e-4, "ssim": 1e-4, "lpips": 2e-3}
+# 另加相对误差兜底：修复后 200 步权重 lpips 均值更大（0.73），台阶（1.2e-4）
+# 叠加低精度累加可到 1.95e-3，绝对容差余量偏小。量化误差应按"台阶数"衡量，
+# 故再要求相对误差 ≤5%（真实聚合误差 <0.3%，注入 1.0 的负例会被判死）。
+AGG_REL_TOL = {"psnr": 1e-3, "ssim": 2e-3, "lpips": 5e-3}
 
 
 def sha256_full(path: str) -> str:
@@ -436,15 +450,24 @@ def main() -> int:
             metric_fail.append(f"{s[:12]}:per_view non-finite metric entry")
             continue
         # 官方聚合口径一致性：summary 须等于逐帧均值（metric_utils.py:203-205），
-        # 否则说明 summary 非逐帧数据聚合所得（疑独立注入/旧输出混入）
-        bad_agg = [
-            k for k in METRICS
-            if r["pv_mean"].get(k) is not None
-            and abs(r["metrics"][k] - r["pv_mean"][k]) > 1e-4
-        ]
+        # 否则说明 summary 非逐帧数据聚合所得（疑独立注入/旧输出混入）。
+        # 容差按各指标固有精度设（见 AGG_TOL 注释）：lpips 有量化台阶，
+        # 用 1e-4 会把真实结果判死（实测 2.4e-4~4.3e-4 的固有差）。
+        bad_agg = []
+        for k in METRICS:
+            pm = r["pv_mean"].get(k)
+            if pm is None:
+                continue
+            dv = abs(r["metrics"][k] - pm)
+            rel = dv / max(abs(pm), 1e-12)
+            # 绝对 + 相对双判据：两者都超才算不一致（lpips 低精度量化是按台阶
+            # 累积的，单看绝对值对高分场景过紧、对低分场景过松）
+            if dv > AGG_TOL[k] and rel > AGG_REL_TOL[k]:
+                bad_agg.append((k, dv, rel))
         if bad_agg:
+            dets = [f"{k}:{dv:.2e}(rel {rel:.1%})" for k, dv, rel in bad_agg]
             metric_fail.append(f"{s[:12]}:summary != mean(per_view) "
-                               f"({','.join(bad_agg)}; 非官方聚合)")
+                               f"({', '.join(dets)}; 非官方聚合)")
             continue
         if r["issues"]:
             # 有目录级身份不符等 issue 但未致命的，记录并计入不合格

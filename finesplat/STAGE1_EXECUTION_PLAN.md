@@ -124,7 +124,15 @@ wrapper 完成判定同读 stop_steps）。
 
 - [ ] **代码/配置冻结**：三份上游 commit、media_code commit、适配补丁 SHA256、实际生效
   YAML、启动参数、依赖/编译版本留档；本机与服务器内容核对。所有训练语义差异逐项解释。
-  （2026-12-02 进行中：见 `finesplat/preflight/code_freeze_manifest.json`）
+  （2026-12-02 进行中：见 `finesplat/preflight/code_freeze_manifest.json`。
+  再审 W0 指出旧清单是旧快照、且 setup 未接入 EMA/stop-cap 补丁 → 本轮已补：
+  ① `finesplat/stage1_deploy.py` 统一入口把 setup → fix_ema_resume → patch_stop_cap
+  → 标记/AST 核验 → 恢复瞬间探针串成幂等链，`--check` 只读审计、`--selftest` 验证
+  「漏补丁必被检出」（正反例均 PASS）；服务器实测 `--stage both --skip-setup` 全绿，
+  9 项标记在位（含 2Xplat）。② `collect_freeze_manifest.py` 新增 `trainers` 段，
+  记录两仓 4 个生效 trainer 的 SHA256 + 补丁标记计数 + `ema_conditional` 语义标记，
+  使清单能证明「被验证过的就是这份源码」。**仍缺**：用清单在干净副本重建一次、
+  重生成 manifest 并核对现有工作副本哈希。）
 - [ ] **数据完整**：10350 个官方 train ID 的缺少/额外/重复清单、与 test 零交集；图片与
   JSON 可读；短场景/坏数据不得静默换场景或缩训练集。无法补齐的差异作为阻塞报告。
   （2026-12-02 闭环：官方 train 10350 → 转换 10347 = 10350 - 3 上游残缺 zip
@@ -171,9 +179,22 @@ wrapper 完成判定同读 stop_steps）。
 - [ ] **可靠恢复**：同一初始状态做连续 N 步 vs K 步保存→新进程恢复到 N 步；
   核对 model/EMA/optimizer/scheduler/步数及每 rank RNG、sampler epoch/位置。
   DataLoader prefetch 的消费位置须考虑；无法精确复原时记录边界，不能宣称完全等价续训。
-  （2026-12-02 V2 作业 10/10 PASS：ckpt_20 model 3.1e-6/ema 6.0e-8/optimizer 2.2e-5，
-  LR/步数恢复一致；**边界：DynamicBatched sampler 按 epoch 重置 rng，采样进度不恢复
-  属上游行为，断点续训数据序列与连续训练不同，已记录为非判定项**）
+  （2026-12-02 再审 W1 修复：旧判据 `lag(EMA,model)>1e-6` **无判别力**——恢复时
+  即便 EMA 被 `decay=0` 覆盖，继续训练几步后仍会落后（审查 CPU 反例 20 步后
+  滞后度 0.0618 远过阈）。改为 `verify_ema_restore_instant.py` 直接调用训练仓
+  真实 `auto_resume_job`，用 model=3.0/EMA=1.0 的人造 ckpt 在**首次参数更新前**
+  逐张量比对；`compare_resume_ckpts.py` V4 引用 restore_probe.json，滞后度降为
+  INFO。服务器实测两仓：EMA vs ckpt max|diff|=0.000e+00、EMA vs model=2.0 → 4/4 PASS；
+  `--simulate-bug` 重现无条件 decay=0 → 被检出（EMA vs model 塌为 0.0），证明判据
+  有判别力。
+  完整对拍已跑通（29 号作业 **201393896**，`stage1b_resume_equiv.sh` + 单卡 1-b
+  配置 train_steps=40/每 10 步保存）：**16 项判定全 PASS、RESUME_EQUIV_RC=0**——
+  ckpt_20 model max|diff|=2.824e-06 / ema 3.353e-08 / optimizer 2.043e-05（同种子
+  断点前零发散）、步号 20、B2 日志含 optimizer/scheduler 与 EMA 恢复且打印
+  "keep EMA restored"、首打印步 21、step21 LR A=B=1e-06、B2.exit=0、训练到 step40、
+  恢复瞬间 EMA==ckpt（diff 0.0）且 !=model（2.0）、错误版本被检出。
+  **边界仍同前**：DynamicBatched sampler 按 epoch 重置 rng，采样进度不恢复属上游
+  行为，不等价于完全续训；本次为 1-b 单卡 40 步，未覆盖 8 卡 DDP 与长程。）
 - [ ] **可靠退出**：达到停止步数 torchrun 返回 0、进程退出、最终文件完成；
   checkpoint 加载失败返回非零。验证阶段串联不会错误重启或越过失败。
   （2026-12-02 再审 P1-4 修复后：24 号薄壳去除"见终步 kill+return 0"改自然退出传播
@@ -188,11 +209,16 @@ wrapper 完成判定同读 stop_steps）。
   official main 23.34dB/gt 26.14dB、ours 12.04/11.89dB（200步短跑，不能单凭低分判代码错误）；
   report.json 含 ckpt 首尾局部 sha256（非全文件）、fixture hash、逐场景指标、dup/unexpected 与
   INCOMPLETE 标记（monitor 集 31/32，一份场景 JSON 缺失，待补）。
-  W2 负例复跑完成：`test_eval_negatives.py` 16/16 PASS（假 ckpt/目录 ckpt/缺 ema/
+  W2 负例复跑完成：`test_eval_negatives.py` **19/19 PASS**（假 ckpt/目录 ckpt/缺 ema/
   键集不符/推理 rc=1/无 summary/NaN/视图不符/重复目录/缺场景/全无产物/集外场景/
-  陈旧隔离 + 合法正例）。本轮本机复跑16/16通过，但新增“重复target帧”和
-  “缺summary.scene_name”两例仍错误成功；须修复。官方权重评测不等于自训step0，
-  完整32场景、自训step0、a/b原生评测与周期链均待验，故整项不关闭。）
+  陈旧隔离 + **新增 N13 per_view 帧副本、N14 summary.scene_name 缺失、
+  N15 summary≠逐帧均值** + 合法正例）。
+  2026-12-02 再审 W2 修复：原版 `per_view` 直接转 set 比较，条目级重复帧被折叠；
+  `if sname and ...` 接受缺失 scene_name——两例曾 rc=0 错误成功。现改为**先检
+  长度与唯一性再比 target 集合**，scene_name 必须存在非空，且 summary 须等于
+  per_view 逐帧均值（对齐 metric_utils.py:203-205 官方聚合口径），三例均已判失败。
+  官方权重评测不等于自训step0，完整32场景、自训step0、a/b原生评测与周期链均待验，
+  故整项仍不关闭。）
 - [ ] **预算**：正式权重/正式 batch、8 卡真实墙钟，包含数据等待、保存、评测、重启；
   分开报告 210K 发布衔接路径和 245K 满额路径。短跑停止上限不得改变 LR horizon。
   （2026-12-02 **已有8卡短跑步速，正式预算待验收**（作业201393235，三段各200步，
