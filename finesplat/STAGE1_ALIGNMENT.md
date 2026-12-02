@@ -1,5 +1,89 @@
 # FineSplat Stage-1 重训：官方一致性对齐记录
 
+## 2026-12-02 第三轮复核：旧漏洞已修，新恢复验收脚本仍有错误
+
+审查基线 `94af600`，另只读审查尚未提交的 `33_2xplat_8card_resume_job.bash` 与
+`compare_2xplat_8card_resume.py`。本轮只改审查记录，不改 WorkBuddy 实现，不修改、
+提交或终止服务器作业。**认可已完成的修复，但“仅剩2Xplat恢复”不符合执行计划现状。**
+
+### 本轮确认的进展
+
+- 本机 WSL/CPU 复跑评测测试 **19/19 通过**。上一轮的重复 target 帧、缺 scene_name
+  漏洞已关闭，新增 summary 聚合一致性检查也有负例；不再重复要求修这两项。
+- 服务器 `201393896` 的16项判定通过、B2真实退出0；两仓 EMA 恢复瞬间探针验证了
+  `auto_resume_job` 能加载 EMA，模拟覆盖能被检出。当前 trainer 文件 hash 与重建报告
+  一致，保留 EMA 的条件分支已在位。边界：探针在独立小模型上直接调用加载函数，
+  未走完整 trainer 初始化后第一步；后续固定batch/RNG更新状态对拍仍未实现。
+- `201393957` 三段8卡同轮 a200→b200→c200 真实完成：run_status 三段均
+  `rc=0 steps=200 want=200 step_ok=1 ck_read=0`，a还验证fresh初始化；sbatch最终
+  ALL_DONE，保持原120K/120K/5K horizon。旧“未同轮串联/未自然退出”结论已过时。
+- 重建报告确实记录15份部署产物复现、0项失败，当前两个 trainer hash 仍匹配。
+  这支持源码/数据清单可重建；配置和反向差集的验证范围见下文，不能扩大为全部配置
+  与运行状态已独立重建。
+- 按 WorkBuddy 记录的用户决策接受 **monitor31 v1**；不再把补齐原32场景作为阻塞。
+  正式比较须明确31场景、同一清单/fixture，并在该协议缺样例时失败。
+
+### P1：33号恢复验收把GPU利用率当成GPU编号
+
+`compare_2xplat_8card_resume.py:90` 使用 `gpu=parts[1], fb=parts[8]`；33号实际
+`nvidia-smi dmon -s um` 无时间戳，表头为 `gpu sm mem enc dec jpg ofa fb bar1 ccpm`，
+正确位置是 `parts[0]` 和 `parts[7]`。现实现把SM百分比当GPU编号、BAR1当显存。
+
+本机8卡合成记录全部SM=100，函数返回 **1卡 / {100:47649}**。只读实测正在运行的
+`201394002` 的 `work/dmon/A.csv`，现逻辑统计 **39卡**，按表头正确读取为 **8卡、ID0～7**。
+因末尾要求hot==8，健康训练也会被判失败（其它数据也可能偶然凑成8而假通过）。
+此外合并A/B1/B2所有日志只能证明某组用过8卡，不能单独证明B2恢复组参与度。
+
+要求按表头解析，逐组验证0～7身份；加入带/不带时间戳、8卡全满载与缺1卡负例。
+**保留当前训练与日志，修判定后复判；无需仅为解析错误重跑训练。** 此次查询作业仍在
+运行，不能提前写恢复通过；本轮没有操作该作业。
+
+### P1：恢复比较遇到NaN会报告零差异
+
+`compare_2xplat_8card_resume.py:48-50,63-65` 先计算差再用 `if d > worst` 更新最大值；
+NaN比较为False，worst保持0。本机直接调用 `sd_worst({'w':tensor([nan])},
+{'w':tensor([0.])})` 返回 **(0.0, '', '')**，会通过2e-4阈值。optimizer相同写法也受影响。
+只搜日志中的 `NaN or Inf loss` 无法代替checkpoint张量有限性验证。
+
+要求先对model/EMA/optimizer所有相关张量检查isfinite，再比差；核验恢复终点的
+forward及param_update双步数、optimizer/scheduler状态，加入NaN、Inf、缺键、错shape
+负例。本发现是判定器反例，**不代表当前训练产物实际含NaN**。
+
+### P2：统一部署的 --check 会实际打补丁
+
+`stage1_deploy.py:219-230` 在 `--check` 下仍执行 `fix_ema_resume.py` 和
+`patch_stop_cap.py`，没有只读分支。用本机临时最小副本真实调用
+`--check --skip-setup --skip-ema-probe`，虽然最终rc=1，trainer已被写入EMA补丁。
+因此“检查失败但文件未变”也不成立，不能把此入口用于无副作用审计。
+
+要求check只读验证、缺补丁即失败；真正部署才写文件。分别测试正确副本、缺补丁副本、
+失败中途三种情况下check前后全文件hash不变。另修 `--stage ab` 仍强制调用两仓补丁
+的问题，并在依赖步骤失败时停止，避免继续修改后续仓库。
+
+### P2：monitor31尚未接入实际26号入口；冻结报告范围写大了
+
+- 26号仍执行 `output/eval_prototype/evaluate_stage1.py --scene-set monitor32`，不传strict。
+  实际临时副本hash=`203d6f73…`且没有monitor31分支；仓内/本机是`d96456ca…`且有该分支。
+  最新真实评测 `201393928` 仍是旧32协议下31/32诊断。统一正式执行路径，改用
+  monitor31+strict后补一轮正确标识的基线/自训报告；脚本生成的protocol_note仍误写
+  “缺transforms.json”，应同步已纠正的“有元数据但没有图像”归因。
+- `freeze_rebuild_verify.py:287-292` 给live/fresh传入相同media_code_finesplat，收集器
+  `collect_freeze_manifest.py:148-152` 从该路径取配置。服务器两份manifest的三个
+  config.path **逐项为同一个物理文件**，哈希相等只证明重复读取，没验证独立生成或
+  实际启动YAML。应分别冻结源模板、生成后的有效YAML及允许覆盖差异。
+- 所谓“反向git status差集为空”并非当前程序检查：代码只遍历live脏文件，并在反向
+  段比较trainer标记计数，没有枚举fresh完整脏文件集合。补集合检查或收窄完成表述。
+
+### 放行范围与后续交付
+
+修复上述判定/部署问题后复用已有产物复判。当前仍需完成：2Xplat8卡恢复的真实结果与
+状态验证、自训step0和a/b原生GT评测、周期checkpoint原子完成/ready标识/评测队列、
+失败处理与恢复演练、含这些开销的预算。训练数学对拍和10347/10350偏差也保留原边界。
+源码可重建、冒烟串联通过和完整官方效果复现是不同结论；不得用“只剩一个关卡”覆盖
+执行计划里仍未实现的每5K保存评测要求。
+
+---
+
 ## 2026-12-02 关「干净副本重建冻结清单」（W0 最后一项）
 
 **结论：通过。** 从 GitHub 按冻结 commit 干净 clone 三仓 → 统一部署链重建 →
