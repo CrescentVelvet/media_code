@@ -91,6 +91,9 @@ FineSplat 是 `[92, 1024]`（4 高斯/补丁 × 23 维）。2Xplat 构造路径*
 
 **A. MVP `train.py` — 普通 DistributedSampler，固定 batch**
 
+> ⚠️ 这条路径只服务 `train_stage1.yaml` / `train_stage2.yaml`（标量 batch）。
+> 1-a/1-b/1-c/Stage-2/e2e 五个实际训练段都**不**走它，详见 §1.1-D。
+
 ```
 train.py:77   datasampler = DistributedSampler(dataset)
 train.py:78-87 DataLoader(dataset, batch_size=batch_size_per_gpu, shuffle=False,
@@ -98,7 +101,7 @@ train.py:78-87 DataLoader(dataset, batch_size=batch_size_per_gpu, shuffle=False,
                           pin_memory=False, prefetch_factor=config.training.prefetch_factor)
 ```
 
-- 每个 batch 的输入视角数**恒定**（由 `data.num_input_frames` 决定，1-a = 32）
+- 每个 batch 的输入视角数**恒定**（由 `data.num_input_frames` 决定，标量，一次取完）
 - 一个样本 = 一个 scene 的一段帧窗口，一次取完 input+target 全部帧
 - 输入/目标靠**位置切片**分离：
   ```
@@ -149,6 +152,46 @@ __iter__:
 注意 1-a/1-b 的 batch 是 1-c 的**8 倍**（32 vs 4，在 6v 桶），因为 1-a/1-b 只训外观骨干、
 不需要跑 DA3，显存占用完全不同。**不能把两段的 batch 互相套用。**
 
+**D. 「输入图数」到底看哪个键 —— `num_input_frames` 与 `num_views` 的分工**
+
+这是最容易读错的一处：1-a/1-b 的 yaml 里**同时存在** `data.num_input_frames: 32` 和
+`training.num_views: [6,12,24,32]`，但**只有后者决定实际训练时的输入视角数**。
+
+| 键 | 段 | 谁读 | 值 | 实际作用 |
+|---|---|---|---|---|
+| `data.num_input_frames` | `data:` | **只有 `InferenceDataset`**（`src/datasets/dataset.py:115`） | 标量 32 | 推理/评测固定取几帧 |
+| `training.num_views` | `training:` | `BaseDataset._set_input_views`（`base_dataset.py:12`） | 列表 | **训练时每桶的 context 数** |
+
+证据链（MVP 桶式路径，2Xplat/FineSplat 完全同构）：
+```
+MVP/data/base_dataset.py:12   self._set_input_views(config.training.num_views)
+MVP/data/base_dataset.py:87   input_view = self._input_views[dict_idx]   # ← num_views[dict_idx]
+MVP/data/base_dataset.py:91   views = self._get_views(idx, resolution, input_view, target_view)
+MVP/data/dataset.py:89        def _get_views(..., num_views_to_input, num_views_to_target)
+                              → 函数体全程用参数，从不读 config.data.num_input_frames
+MVP/data/dataset.py           grep num_input_frames → 唯一命中在第 250 行，
+                              且位于 if __name__ == "__main__": 块内（自测脚本）
+```
+FineSplat / 2Xplat 同构：`src/datasets/dataset.py:115` 的读点在 **`InferenceDataset`**
+（该文件唯一类，被 `inference_finesplat.py:37` 与全部 `eval/*.yaml` 引用）；
+训练用的 `DynamicInputDataset`（`dynamic_dataset.py:43`）走 `num_views_to_input` 参数。
+
+**所以三段的每步输入（context）视角数完全相同：**
+
+| 阶段 | 每步 context 视角数 | 来源 |
+|---|---|---|
+| 1-a / 1-b | **6 / 12 / 24 / 32**（每步随机抽一桶） | `training.num_views` |
+| 1-c | **6 / 12 / 24 / 32**（同上） | `training.num_views` |
+| Stage-2 / e2e | **6 / 12 / 24 / 32**（同上） | `training.num_views` |
+
+`num_input_frames: 32` **对训练无效**，是推理配置的遗留键。三段差别只在
+`target_views` 与 `batch_size_per_gpu`，不在 context 视角数。
+
+> 复现提示：改 `num_input_frames` 不会改变训练采样；要改输入视角数必须改
+> `training.num_views`，且必须与 `target_views` / `batch_size_per_gpu` / `res_dict`
+> **等长**（`make_sampler` 用 `enumerate(batch_size_per_gpu)` 建映射，长度不齐会
+> `KeyError` 被 `__getitem__` 的 10 次重试吞掉，表现为"样本加载失败"而非报错）。
+
 ### 1.2 帧窗口 `_FRAME_DIST_BY_NUM_INPUTS`
 
 | 仓 | 表内容 | 出处 |
@@ -164,10 +207,57 @@ MVP 不用这张表，改用配置里的 `min_frame_dist` / `max_frame_dist`：
 代码把它翻译成 `min_frame_dist = len(frames) - 1; max_frame_dist = min_frame_dist`
 （`dataset.py:136-138`）——即**整段视频用满**，只随 `start_frame_idx` 平移。
 
-### 1.3 选帧逻辑（三仓同构）
+### 1.3 桶是不是"等算力"——不是，二次项差 7.11 倍
 
-以 MVP `dataset.py:135-186` 为准，2Xplat/FineSplat 只是把 `num_input_frames` 换成
-动态的 `num_views_to_input`：
+常见误推：四档配 `[4,2,1,1]`、每档 `batch × (context+target)` 恰好是
+`4×12=48 / 2×18=36 / 1×30=30 / 1×33=33`（1-c 口径），看起来像"每步图数守恒"，
+于是推断四档等算力、显存占用相同。**这个推断是错的**，原因有三层：
+
+**① 图数根本不守恒。** 按 1-a/1-b 官方 `[32,16,8,8]` 与 `target_views [6,6,8,4]`：
+
+| 桶 | context | target | 图/样本 | batch/GPU | 8 卡每步图数 |
+|---|---|---|---|---|---|
+| 6v | 6 | 6 | 12 | 32 | 256×12 = **3072** |
+| 12v | 12 | 6 | 18 | 16 | 128×18 = **2304** |
+| 24v | 24 | 8 | 32 | 8 | 64×32 = **2048** |
+| 32v | 32 | 4 | 36 | 8 | 64×36 = **2304** |
+
+1-a/1-b 每步在图数 **2048–3072** 之间跳；1-c 按 `[4,2,1,1]` 是 **240–384**。
+所谓"凑成 24/24/24/32"在任何一档都对不上。
+
+**② 真正的成本主项是 `batch × seq²`，不是图数。** stage3 是**全局跨视图 attention**
+（`_stage3_global_cross_view`，`stage1.py:488-503`），序列长度
+`seq = v × (196 + 4) = 200v`（224² / patch4 / 降采样两次 → 14×14=196 patch，+4 register）。
+attention 显存与算力都是 `O(seq²)`，乘 batch：
+
+| 桶 | v | batch(1-c) | seq = 200v | `batch × seq²` | 相对 6v |
+|---|---|---|---|---|---|
+| 6v | 6 | 4 | 1200 | 5.76 M | 1.00× |
+| 12v | 12 | 2 | 2400 | 11.52 M | **2.00×** |
+| 24v | 24 | 1 | 4800 | 23.04 M | **4.00×** |
+| 32v | 32 | 1 | 6400 | 40.96 M | **7.11×** |
+
+**batch 减半只抵掉 seq 翻倍的 2 倍，抵不掉 4 倍。** `[4,2,1,1]` 这个序列的设计意图是
+"每步图数大致持平"，但它对 `seq²` 项完全没有约束力 —— 视角数翻倍时序列翻倍、
+attention 矩阵面积翻 4 倍，而 batch 只降到 1（已经降无可降）。
+
+**③ 显存还有与 batch 线性、与 v 无关的部分**（DA3 激活、高斯光栅化、优化器状态），
+这部分不会因为"图数守恒"而守恒。
+
+所以：**32v 桶在 H100 80GB 上 OOM 不是配置写错，是 `batch × seq²` 到 7.11× 的必然结果。**
+官方全程 B200（192GB）能跑满四桶，硬件余量差一个量级（本仓 `TRAINING_REVIEW.md:87`）。
+
+> 另注：1-a/1-b 的 `[32,16,8,8]` 在 32v 桶上 `batch × seq² = 327.68M`，是 6v 桶的 7.11×，
+> 绝对值是 1-c 的 8 倍 —— 但 1-a/1-b **不跑 DA3**（`MVPModel` 无 `geometry_backbone`，
+> 几何来自离线预计算的位姿），且 DA3-giant 是 1.16B fp32 全参数可训，
+> 这部分才是 1-c 的主要显存项。两者 OOM 的**主因不同**，不能互相外推。
+
+### 1.4 选帧逻辑（三仓同构）
+
+以 MVP `data/dataset.py:89-179` 为准（桶式路径），2Xplat/FineSplat 的
+`dynamic_dataset.py:_get_views` 同构，区别只在用 `dataset_utils.py` 的 `_pick_frame_window` /
+`_select_*_frames` 工具函数拆着写。入参是 `num_views_to_input` / `num_views_to_target`
+（**来自 `training.num_views`，不是 `data.num_input_frames`**，见 §1.1-D）：
 
 1. `frame_dist = randint(min_dist, max_dist+1)`，`start = randint(0, len(frames)-frame_dist)`
 2. `frame_idx = range(start, start+frame_dist+1)` —— 连续窗口
@@ -181,7 +271,7 @@ MVP 不用这张表，改用配置里的 `min_frame_dist` / `max_frame_dist`：
 即官方预先算好的 k-means 选帧结果——只有 MVP 顶层 `dataset.py` 有这条路径，
 `data/dataset.py:137-141` 只支持 `random`/`uniform`。
 
-### 1.4 位姿归一化
+### 1.5 位姿归一化
 
 三仓一致（MVP `dataset.py:203-232`，FineSplat `dataset_utils.py:_build_avg_camera_frame` /
 `_normalize_poses_to_input_frame`）：
@@ -201,7 +291,7 @@ translation_scale = 1.0 / (scene_scale * |input_c2ws[:, :3, 3]|.max())
 整个场景的坐标朝向，写反了重建会镜像。缩放只作用于**平移列**（`[:, :3, 3] *= scale`），
 旋转不动。
 
-### 1.5 图像预处理差异
+### 1.6 图像预处理差异
 
 | 项 | MVP | FineSplat |
 |---|---|---|
@@ -214,7 +304,7 @@ translation_scale = 1.0 / (scene_scale * |input_c2ws[:, :3, 3]|.max())
 ⚠️ MVP 的 `random_crop_ratio` 只抽**一次**：先处理 target 拿到 ratio，再传给 input
 复用（`dataset.py:190,196`）。两个视角集必须用同一裁剪，否则内参不一致。
 
-### 1.6 `_validate_poses` 的硬断言
+### 1.7 `_validate_poses` 的硬断言
 
 两仓都在拿数据后立刻断言（`dataset.py:188-201`）：
 
@@ -820,7 +910,7 @@ MVP 的 `LossComputer` 签名里就没有 `cam_info`，yaml 也没有 `trans/rot
 
 **⑤ `target_has_input` 在 1-c 之后翻成 false**
 1-a/1-b/1-c 是 `true`（允许 target 帧与 input 重叠）；Stage-2/e2e 是 `false`
-（目标视角必须与输入完全不重叠）。这直接改 `min_required` 的算法（见 §1.3）。
+（目标视角必须与输入完全不重叠）。这直接改 `min_required` 的算法（见 §1.4）。
 
 ### 3.3 高斯头配置差异
 
