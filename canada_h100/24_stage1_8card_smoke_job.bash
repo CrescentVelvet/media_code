@@ -21,54 +21,65 @@ LOGS=$BASE/logs
 mkdir -p "$LOGS" "$BASE/yaml" "$BASE/dmon" "$BASE/ckpt_1a" "$BASE/ckpt_1b" "$BASE/ckpt_1c"
 PYGEN=/data/00950754/envs/finesplat/bin/python
 
-# ---------- 生成三份 8 卡短跑 yaml（源 = 已验收的测速 yaml，只改步数/保存/目录/1-b 衔接） ----------
-# 再审 W4/W5：短跑用 stop_steps 提前停，**不改 train_steps**——否则 warmup/cosine
-# horizon 被压缩，短跑的 LR 轨迹不代表正式配置。衔接用本轮 a→b→c（不再接测速旧 ckpt），
-# 因此 1-b 的 resume_ckpt 指向本轮 1-a 的终步 ckpt。
+# ---------- 生成三份 8 卡短跑 yaml ----------
+# 再审 W4/W5 两条硬约束：
+#   ① 源必须是**官方官方配置**（train_steps=120000/120000/5000、warmup=3000/3000/0），
+#      不能拿测速 yaml 当源——那几份 train_steps 已被改成 180/140/120，horizon 是压缩的。
+#   ② 短跑用 stop_steps 提前停，**不改 train_steps**，所以 LR 轨迹与正式长训一致。
+# 衔接用本轮 a→b→c（不再接测速/冒烟旧 ckpt），1-b/1-c 都是 reset_training_state=true
+# （官方语义：只取上游权重，训练状态清零）。
 "$PYGEN" - <<'PYEOF'
 import re, pathlib
 
 BASE = "/data/00950754/output/stage1_8card"
+CFG = "/data/00950754/code/media_code/finesplat/configs/stage1"
 STOP = 200
 
-def setk(txt, key, val, count_expected=1):
-    new, n = re.subn(rf"(?m)^(\s*{key}:\s*).+$", rf"\g<1>{val}", txt)
-    assert n == count_expected, f"{key} 期望 {count_expected} 处，实际 {n}"
+def setk(txt, key, val, count=1):
+    new, n = re.subn(rf"(?m)^(\s*{key}:\s*).+$", lambda m: m.group(1) + str(val), txt)
+    assert n == count, f"{key} 期望 {count} 处，实际 {n}"
     return new
 
 def patch(src, dst, ckdir, extra=None):
-    raw = pathlib.Path(src).read_text(encoding="utf-8")
-    txt = raw
+    txt = pathlib.Path(src).read_text(encoding="utf-8")
     # 保留 train_steps（LR horizon）不动，只加 stop_steps 提前停
     if not re.search(r"(?m)^\s*stop_steps:", txt):
-        # 源 yaml 无 stop_steps 键：补在 train_steps 后（patch_stop_cap 读 training.stop_steps）
         # 注意 train_steps 行可能带行尾注释（1-c: "train_steps: 5000 # 8 GPUs"）
         txt, n = re.subn(r"(?m)^(\s*train_steps:[^\n]*)$",
-                         rf"\g<1>\n  stop_steps: {STOP}", txt, count=1)
+                         lambda m: m.group(1) + f"\n  stop_steps: {STOP}", txt, count=1)
         assert n == 1, f"{src}: 未找到 train_steps 行，无法插入 stop_steps"
     txt = setk(txt, "stop_steps", STOP)
-    txt = setk(txt, "checkpoint_every", STOP)
+    # checkpoint_every 保留官方值（5000/5000/1000）：200 步内不会命中周期保存，
+    # 因而 ckpt_200 只能由 patch_stop_cap 的「末步强制保存」产生——顺带验证
+    # 该机制在 8 卡 DDP 下真生效（若未生效则本段判失败，正是要发现的问题）。
     txt = setk(txt, "checkpoint_dir", ckdir)
     if extra:
         txt = extra(txt)
     pathlib.Path(dst).write_text(txt, encoding="utf-8")
     print("yaml ->", dst)
 
-patch("/data/00950754/output/stage1_speedtest/yaml/1a_full.yaml",
+patch(f"{CFG}/app_backbone_pretrain.server.yaml",
       f"{BASE}/yaml/1a.yaml", f"{BASE}/ckpt_1a")
-# 1-b 接**本轮** 1-a 终步（fresh 初始化语义：reset_training_state=true）
+
+# 1-b 接**本轮** 1-a 终步（fresh 初始化：只取权重，状态清零）
 def b_extra(txt):
-    txt = setk(txt, "resume_ckpt",
-               f'"{BASE}/ckpt_1a/ckpt_{STOP:016d}.pt"')
+    txt = setk(txt, "resume_ckpt", f'"{BASE}/ckpt_1a/ckpt_{STOP:016d}.pt"')
     return setk(txt, "reset_training_state", "true")
-patch("/data/00950754/output/stage1_speedtest/yaml/1b_full.yaml",
+patch(f"{CFG}/app_backbone_finetune.server.yaml",
       f"{BASE}/yaml/1b.yaml", f"{BASE}/ckpt_1b", b_extra)
-# 1-c 接**本轮** 1-b 终步（同 1-b 口径：继承权重但重置训练状态）
+
+# 1-c 接**本轮** 1-b 终步，且桶按授权范围裁掉 24v/32v（用户已授权的 OOM 例外）
 def c_extra(txt):
-    txt = setk(txt, "resume_ckpt",
-               f'"{BASE}/ckpt_1b/ckpt_{STOP:016d}.pt"')
-    return setk(txt, "reset_training_state", "true")
-patch("/data/00950754/output/stage1_retest_1c/yaml/1c_kept_full.yaml",
+    txt = setk(txt, "mvp_weights_path", f'"{BASE}/ckpt_1b/ckpt_{STOP:016d}.pt"')
+    # 保留桶：num_views/target_views/batch_size_per_gpu/res_dict 四者必须同长同序
+    txt = setk(txt, "num_views", "[6, 12]")
+    txt = setk(txt, "target_views", "[6, 6]")
+    txt = setk(txt, "batch_size_per_gpu", "[4, 2]")
+    txt = re.subn(r"(?ms)^(\s*res_dict:\n)(?:\s*- \[[^\]]*\]\n)+",
+                  r"\1    - [224, 224]\n    - [224, 224]\n", txt)
+    assert txt[1] == 1, f"res_dict 替换 {txt[1]} 处"
+    return txt[0]
+patch(f"{CFG}/stage1.server.yaml",
       f"{BASE}/yaml/1c.yaml", f"{BASE}/ckpt_1c", c_extra)
 PYEOF
 
