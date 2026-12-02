@@ -23,6 +23,8 @@ mkdir -p "$LOGS" "$BASE/yaml" "$BASE/ckpt"
 source /data/conda/etc/profile.d/conda.sh
 conda activate /data/00950754/envs/mvp
 PY=/data/00950754/envs/mvp/bin/python
+# 可重跑：清掉上一轮 ckpt（否则 auto_resume 从 ckpt_30 恢复，本轮变 0 步空跑）
+rm -rf "$BASE/ckpt" && mkdir -p "$BASE/ckpt"
 
 "$PY" - <<'PYEOF'
 import re, pathlib
@@ -59,7 +61,11 @@ echo "TORCHRUN_RC=$RC"
 
 FAILS=0
 [ "$RC" = "0" ] || { echo "FAIL rc=$RC"; FAILS=$((FAILS+1)); }
-grep -m1 "stage1c-w5" "$LOGS/stop.log" || { echo "FAIL 无 w5 标记"; FAILS=$((FAILS+1)); }
+# w5 落位证据 = 两仓源码含补丁标记（MVP 不打日志行，2Xplat 才有 print_rank0；
+# 功能证据是 终步=30≠40 + LR 对拍，不看日志标记）
+grep -q "total_forward_limit" /data/00950754/repos/MVP/train_stage3.py \
+    && grep -q "stage1c-w5" /data/00950754/repos/2Xplat/src/commands/train.py \
+    || { echo "FAIL 补丁未落位"; FAILS=$((FAILS+1)); }
 LAST=$(grep -oE "Forwad step: +([0-9]+)" "$LOGS/stop.log" | grep -oE "[0-9]+" | sort -n | tail -1)
 echo "终步=${LAST:-0}（应=30）"
 [ "${LAST:-0}" = "30" ] || FAILS=$((FAILS+1))
