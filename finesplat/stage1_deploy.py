@@ -168,8 +168,9 @@ def main() -> int:
 
     if args.selftest:
         return 0 if selftest() else 1
-    if not args.mvp_root:
-        ap.error("需要 --mvp-root")
+    # 按 stage 校验必填 root（--stage c 只需要 2Xplat，不该强制 --mvp-root）
+    if args.stage in ("ab", "both") and not args.mvp_root:
+        ap.error("--stage ab/both 需要 --mvp-root")
     if args.stage in ("c", "both") and not args.twoxplat_root:
         ap.error("--stage c/both 需要 --twoxplat-root")
 
@@ -177,8 +178,11 @@ def main() -> int:
     ok = True
 
     # ---- 0. 数据清单（重建场景必做：上游自带清单口径不同，见上注释）----
-    data_txt = args.data_txt or os.path.join(args.mvp_root, "data", "dl3dv_train.txt")
-    if args.scene_json_list:
+    # 只有涉及 1-a/1-b（有 MVP 仓）时才谈 MVP 数据清单；--stage c 单独跑时
+    # inputs 走 --mvp-data-txt 指向的 1-a/1-b 成品清单，不动 MVP 仓。
+    data_txt = args.data_txt or (
+        os.path.join(args.mvp_root, "data", "dl3dv_train.txt") if args.mvp_root else "")
+    if args.scene_json_list and args.mvp_root:
         ok &= run_step("data-list", [
             py, os.path.join(HERE, "stage1ab_setup.py"),
             "--mvp-root", args.mvp_root,
@@ -188,10 +192,10 @@ def main() -> int:
             "--scene-json-dir", args.scene_json_dir,
             "--only-data",
         ] + (["--check"] if args.check else []))
-    elif args.require_data_rebuild:
+    elif args.require_data_rebuild and args.mvp_root:
         print(f"\n❌ 要求重建数据清单但未给 --scene-json-list（{data_txt} 将保持上游子集）")
         ok = False
-    else:
+    elif args.mvp_root:
         print(f"\n⚠️  未给 --scene-json-list：沿用现有 {data_txt}（仅适用于保留原数据清单）")
 
     # ---- 1. setup（上游官方 patch / offset / 预处理对齐）----
@@ -215,19 +219,33 @@ def main() -> int:
                     "--mvp-data-txt", mvp_data_txt,
                 ] + (["--check"] if args.check else []))
 
-    # ---- 2. EMA 覆盖修复（两仓；1-c 只用 2Xplat 但幂等无害）----
-    ok &= run_step("fix-ema-resume", [
-        py, os.path.join(HERE, "fix_ema_resume.py"),
-        "--mvp-root", args.mvp_root,
-        "--twoxplat-root", args.twoxplat_root or args.mvp_root,
-    ])
+    # ---- 2/3. EMA 覆盖修复 + 独立停止上限 ----
+    # 再审指出：`--check` 此前只传给 setup，这两步仍会**真改文件**——
+    # 于是出现「声称只审计，实际改写工作副本」。现两条在 --check 下改走子脚本的
+    # 只读模式（标记 + AST），既不写盘又保留核验能力。
+    #
+    # GPT 第三轮复核 P2 另指出：`--stage ab` 时也传 `--twoxplat-root <mvp_root>`，
+    # 相当于拿 MVP 目录去当 2Xplat 仓改——路径不存在就会报错，若历史上存在同名
+    # 文件更危险。现按 stage 分别只处理对应仓；另一个仓传空，由子脚本跳过。
+    chk = ["--check"] if args.check else []
+    mvp_arg = args.mvp_root if args.stage in ("ab", "both") else ""
+    xpl_arg = args.twoxplat_root if args.stage in ("c", "both") else ""
 
-    # ---- 3. 独立停止上限 ----
-    ok &= run_step("patch-stop-cap", [
-        py, os.path.join(HERE, "patch_stop_cap.py"),
-        "--mvp-root", args.mvp_root,
-        "--twoxplat-root", args.twoxplat_root or args.mvp_root,
-    ])
+    def _chain(step_name, script):
+        """依赖链：只要前一步失败，就不再往下改仓库（避免半打补丁状态）。"""
+        nonlocal ok
+        if not ok:
+            print(f"\n⏭️  跳过 [{step_name}]：前序步骤已失败，停止继续修改仓库")
+            return
+        cmd = [py, os.path.join(HERE, script)]
+        if mvp_arg:
+            cmd += ["--mvp-root", mvp_arg]
+        if xpl_arg:
+            cmd += ["--twoxplat-root", xpl_arg]
+        ok &= run_step(step_name, cmd + chk)
+
+    _chain("fix-ema-resume", "fix_ema_resume.py")
+    _chain("patch-stop-cap", "patch_stop_cap.py")
 
     # ---- 4. 核验（标记 + AST）----
     print("\n===== [verify] 标记与语法核验 =====")

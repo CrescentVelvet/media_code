@@ -111,12 +111,47 @@ def ast_check(path: str) -> bool:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mvp-root", required=True)
-    ap.add_argument("--twoxplat-root", required=True)
+    ap.add_argument("--mvp-root", default="",
+                    help="MVP 仓根；--stage ab/both 时给。缺省则该仓不处理")
+    ap.add_argument("--twoxplat-root", default="",
+                    help="2Xplat 仓根；--stage c/both 时给。缺省则该仓不处理")
     ap.add_argument("--revert", action="store_true")
+    ap.add_argument("--check", action="store_true",
+                    help="只核验 [stage1c-w5] 标记与 AST，不写任何文件")
     args = ap.parse_args()
     ok = True
-    if not args.revert:
+    if args.check:
+        # 只核验实际给了 root 的仓（--stage ab 只查 MVP，不能去读空的 /src/...）
+        targets = [(args.mvp_root, "train_stage3.py"),
+                   (args.twoxplat_root, "src/commands/train.py")]
+        n_checked = 0
+        for root, rel in targets:
+            if not root:
+                continue
+            n_checked += 1
+            p = f"{root.rstrip('/')}/{rel}"
+            try:
+                src = open(p, encoding="utf-8").read()
+            except OSError as e:
+                print(f"❌ 无法读取 {p}: {e}")
+                ok = False
+                continue
+            hit = "[stage1c-w5]" in src
+            print(f"{'✅' if hit else '❌'} 停止上限标记: {p}")
+            ok &= hit
+            ok &= ast_check(p)
+        if n_checked == 0:
+            print("❌ 至少给一个 --mvp-root / --twoxplat-root")
+            sys.exit(2)
+        print("== W5 停止上限 check 通过 ==" if ok else "== 存在未就绪项 ==")
+        sys.exit(0 if ok else 1)
+    # 只处理实际给了 root 的仓（--stage ab 不该碰 2Xplat，反之亦然）
+    if not args.mvp_root and not args.twoxplat_root:
+        print("❌ 至少给一个 --mvp-root / --twoxplat-root")
+        sys.exit(2)
+    xpl_on = bool(args.twoxplat_root)
+    mvp_on = bool(args.mvp_root)
+    if xpl_on and not args.revert:
         # helper 先插（幂等）
         tp = f"{args.twoxplat_root.rstrip('/')}/src/commands/train.py"
         src = open(tp, encoding="utf-8").read()
@@ -127,19 +162,23 @@ def main():
                 open(tp, "w", encoding="utf-8", newline="\n").write(
                     src.replace(XPL_HELPER_ANCHOR, XPL_HELPER + XPL_HELPER_ANCHOR))
                 print("✅ helper 插入:", tp)
-    else:
+    elif xpl_on and args.revert:
         tp = f"{args.twoxplat_root.rstrip('/')}/src/commands/train.py"
         src = open(tp, encoding="utf-8").read()
         if XPL_HELPER in src:
             open(tp, "w", encoding="utf-8", newline="\n").write(src.replace(XPL_HELPER, ""))
             print("↩️ helper 移除:", tp)
-    for rel, old, new in XPL_JOBS:
-        ok &= patch_file(args.twoxplat_root, rel, old, new, args.revert)
-    for rel, old, new in MVP_JOBS:
-        ok &= patch_file(args.mvp_root, rel, old, new, args.revert)
+    if xpl_on:
+        for rel, old, new in XPL_JOBS:
+            ok &= patch_file(args.twoxplat_root, rel, old, new, args.revert)
+    if mvp_on:
+        for rel, old, new in MVP_JOBS:
+            ok &= patch_file(args.mvp_root, rel, old, new, args.revert)
     if ok:
-        ok &= ast_check(f"{args.mvp_root.rstrip('/')}/train_stage3.py")
-        ok &= ast_check(f"{args.twoxplat_root.rstrip('/')}/src/commands/train.py")
+        if mvp_on:
+            ok &= ast_check(f"{args.mvp_root.rstrip('/')}/train_stage3.py")
+        if xpl_on:
+            ok &= ast_check(f"{args.twoxplat_root.rstrip('/')}/src/commands/train.py")
     print("== W5 停止上限补丁完成 ==" if ok else "== 存在未就绪项 ==")
     sys.exit(0 if ok else 1)
 

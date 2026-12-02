@@ -249,6 +249,7 @@ def main() -> int:
         return 0 if selftest() else 1
     if not args.work:
         ap.error("需要 --work（重建根目录），或用 --selftest")
+    fails_early = []
     work = os.path.abspath(args.work)
     mvp = os.path.join(work, "MVP")
     xpl = os.path.join(work, "2Xplat")
@@ -284,15 +285,50 @@ def main() -> int:
         print("  --reuse：跳过 clone/deploy")
 
     print(f"\n===== [3] 生成两份清单 =====")
+    # GPT 第三轮复核 P2 指出：此前 live/fresh 都传同一个 --media-code-finesplat，
+    # 收集器从该路径取配置 → 两份 manifest 的 configs[].path 是**同一个物理文件**，
+    # 「哈希相等」只证明重复读了同一份，没验证重建副本自己的配置。
+    # 现 fresh 侧显式指向重建副本里的 finesplat 目录（若存在），并单独记录
+    # 「源模板 vs 生效 YAML」两层身份。
+    fresh_fs = os.path.join(work, "media_code_finesplat")
+    if not os.path.isdir(fresh_fs):
+        # 重建副本没有独立 media_code 时，按清单逐个复制被冻结的 finesplat 文件，
+        # 使 fresh 侧读取的是副本自己的文件，而不是现网路径。
+        fresh_fs = os.path.join(work, "finesplat_copy")
+        os.makedirs(fresh_fs, exist_ok=True)
+        for sub in ("configs", "patches", "protocols"):
+            s = os.path.join(args.media_code_finesplat, sub)
+            if os.path.isdir(s):
+                shutil.copytree(s, os.path.join(fresh_fs, sub), dirs_exist_ok=True)
+        for fn in ("monitor31_scenes.txt", "collect_freeze_manifest.py"):
+            p = os.path.join(args.media_code_finesplat, fn)
+            if os.path.isfile(p):
+                shutil.copyfile(p, os.path.join(fresh_fs, fn))
+        print(f"  fresh 侧独立 finesplat 副本 -> {fresh_fs}")
+
     live_m = collect(args.media_code, args.media_code_finesplat,
                      LIVE["MVP"], LIVE["2Xplat"], LIVE["FineSplat"],
                      os.path.join(work, "manifest_live.json"), "live", py)
-    fresh_m = collect(args.media_code, args.media_code_finesplat,
+    fresh_m = collect(args.media_code, fresh_fs,
                       mvp, xpl, fsroot,
                       os.path.join(work, "manifest_fresh.json"), "fresh", py)
 
+    # 反向硬检查（GPT P2：此前"反向差集为空"只是我口头观察，程序并未检查）：
+    # 重建副本的脏文件集合必须是现网脏文件集合的子集，否则说明部署链多打了东西。
+    print(f"\n--- 反向集合检查（程序断言，不再靠口头观察）---")
+    for tag, live_root, fresh_root in (("MVP", LIVE["MVP"], mvp),
+                                       ("2Xplat", LIVE["2Xplat"], xpl)):
+        lset = {rel for _, rel in dirty_files(live_root) if not is_artifact(rel)}
+        fset = {rel for _, rel in dirty_files(fresh_root) if not is_artifact(rel)}
+        extra = sorted(fset - lset)
+        good = not extra
+        print(f"{'PASS' if good else 'FAIL'} {tag} 重建副本无多余部署产物"
+              f"（live={len(lset)} fresh={len(fset)}）{extra if extra else ''}")
+        if not good:
+            fails_early.append(f"{tag} 重建多出 {extra}")
+
     print(f"\n===== [4] 逐项对拍 =====")
-    fails, warns = [], []
+    fails, warns = list(fails_early), []
     detail = {}
 
     # --- 4.1 trainers / configs / data_lists / finesplat_sources ---
@@ -355,8 +391,10 @@ def main() -> int:
                 fails.append(f"{name}/{rel} 内容不一致")
                 miss.append(f"{name}/{rel}")
 
-    # --- 4.3 反向检查：重建副本是否多出补丁标记 ---
-    print(f"\n--- 反向（重建副本不得出现现网没有的补丁）---")
+    # --- 4.3 反向检查（第二层）：重建副本不得多出**补丁标记** ---
+    # 第一层（脏文件集合 ⊆ 现网）已在 [3] 里做成程序断言；这里补标记层面的
+    # 反向检查，防止「重建把某个补丁打了两次」这类只在计数上体现的差异。
+    print(f"\n--- 反向（重建副本不得出现现网没有的补丁标记）---")
     for k, f in fresh_m.get("trainers", {}).items():
         l = live_m.get("trainers", {}).get(k, {})
         lm, fm = l.get("patch_markers") or {}, f.get("patch_markers") or {}
@@ -364,6 +402,8 @@ def main() -> int:
             if cnt > (lm.get(mk) or 0):
                 print(f"  ❌ {k}: 重建多出标记 {mk} ({lm.get(mk)}→{cnt})")
                 fails.append(f"{k} 多出标记 {mk}")
+    if not any("多出" in x for x in fails):
+        print("  ✅ 各 trainer 补丁标记计数均不高于现网")
 
     summary = {
         "work": work,

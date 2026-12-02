@@ -501,4 +501,103 @@ context images V×3×224×224
     **清单条目也要查漏**：`2xplat_da3_grad_ckpt.patch`（决定 1-c 官方 batch 是否 OOM）
     此前根本没进清单，本轮补入；现 23 条 patches 全部有 SHA、无 missing。
 
+### 8h. 2Xplat 8 卡长程恢复（2026-12-02，最后一个关卡）
+
+> 单卡 40 步那次（29 号作业 16/16）证明不了 8 卡：ckpt 只由 rank0 存，8 个 rank
+> 各自 `load_state_dict`，任一 rank 失败会撞 NCCL。判据
+> `finesplat/compare_2xplat_8card_resume.py`，作业 `canada_h100/33_*`，
+> 判别力自检 `finesplat/test_2xplat_resume_negatives.py`（10/10）。
+
+32. **⚠️ 8 卡 DDP 不能逐位复现，「逐张量对拍」这条判据在 8 卡下根本不成立**
+    （本轮最贵的教训，浪费两次作业）。现象：33 号首跑 A（连续）与 B1（同配置、
+    同 epoch0、同 seed777）到 step2 就出现 1e-5 的 loss 差，到 step120 的 ckpt
+    差 1.461e-03，被 2e-4 阈值判 FAIL。**验证方式**：专门跑 34 号确定性对照——
+    同一配置、同样 8 卡、**连跑两次只有 20 步**，ckpt 就差了 model 2.689e-04 /
+    ema 3.338e-06。结论：这是 NCCL allreduce 归约顺序 + bf16 autocast 的固有
+    非确定性，**不是恢复 bug**（单卡能逐位对拍，8 卡不能）。
+    **修法**：8 卡判据改「同分布容差 1e-2 + 恢复点连续性」，不判逐张量相等。
+    **通用**：任何"两次应完全相同"的判据，先在**目标硬件**上做一次"同配置重复跑"
+    对照，确认它本就可复现，否则判据一定误杀。
+33. **判「恢复是否连续」不能拿 loss 的逐步相对差 <1% 卡**。现象：改成看 A/B1
+    loss 轨迹后仍 FAIL——最大相对差 16.5%（step 58）。**查真相**：loss 本身逐
+    batch 波动极大，A 的**相邻步相对跳变中位就有 15.5%、最大 130%**；用 1% 卡它
+    必然失败，那是判据脱离指标精度。**修法**：把 B2 恢复点跳变（B1 的 step120 →
+    B2 的 step121，跨进程相接，因 B2 日志没有 120 这一步）与**同进程常规步跳变
+    分布**比：实测恢复点 3.19e-02 ≪ 常规中位 1.55e-01，说明恢复连续、没有突跳；
+    再补一条「两进程跳变分布同阶（比值 0.3~3）」防整体数值异常。若 optimizer/EMA
+    没恢复，恢复点会出现远超常规分布的突跳。
+34. **heredoc 里的 python 出错会被 `$?` 后面的命令吃掉，作业白跑到 FileNotFoundError**
+    （34 号连踩两次）。现象：`"$PYGEN" - <<'PYEOF' ... PYEOF` 里生成器抛
+    NameError/SyntaxError，但紧接着的 `echo`/`grep` 把退出码覆盖，作业一路跑到
+    torchrun 才报 `FileNotFoundError: .../D1.yaml`，看日志像训练启动失败，实则
+    yaml 从未生成。**修法**：① heredoc 后**紧跟硬断言** `[ -f ... ] || exit 1`；
+    ② 关键字段再断言（如 `train_steps == 5000`）；③ 提交前用
+    `python -c "compile(heredoc)"` 本地校验内嵌脚本（本次已做）。
+    **附带坑**：heredoc 用带引号形式（`<<'PYEOF'`）时**不展开 shell 变量**，
+    里面写 `$WORK` 会 NameError——改用 python 侧重新拼 `BASE + "/work"`。
+35. **`print_rank0` 会把 `[stage1c] ` 前缀和内容拆成两行**。现象：判据要求
+    `\[stage1c\] resumed: keep EMA restored`，实际日志是
+    ` resumed: keep EMA restored by auto_resume_job`（前缀行尾被截断）。
+    **修法**：只匹配内容本体 `resumed: keep EMA restored`，不要求行首标记。
+    这是本会话第 3 次栽在"日志换行"上（8e-16 tqdm 折行、8f-26 `Loaded model from`
+    路径在下一行），**凡按日志判据，先 `cat -A` 看一眼真实分行**。
+36. **判据必须有判别力自检，否则「全 PASS」可能只是恒真**。本关补
+    `test_2xplat_resume_negatives.py`：基线（真实产物未注入）必须 rc=0，再注入
+    10 类错误——删 B2.exit / B2.exit=1 / 抹 Resumed EMA / 抹 keep EMA restored /
+    删 restore_probe / bug_detected=false / 步号伪重跑 / 删 ckpt_240 / dmon 只留
+    4 卡 / 注入 OOM——**10/10 全部被检出**。**性能坑**：首版用软链真实 23GB ckpt，
+    每个用例 torch.load 读满 23GB，跑到第 7 个就超时；改合成 4×4 小张量（判据只
+    用 model/ema/两个 step 键）后 10 个用例秒级跑完。
+37. **`stop_steps` 在 2Xplat 的接线必须核对「只影响停止/保存，不影响调度」**。
+    实测源码：`total_forward_steps` 只用于 ① 循环退出 ② 末步累积边界 ③ 末步保存，
+    而 `create_lr_scheduler(optimizer, param_update_steps, ...)` 用的是
+    `param_update_steps = train_steps = 5000`。故本关 `stop_steps=240` 下 LR 仍
+    恒为 2e-5（warmup=0 的 cosine 才起步），三段日志 LR 完全相同——这既证明
+    horizon 未被压缩，也说明 **warmup=0 时短程内 LR 没有区分度**，不能只靠它判
+    调度恢复，还要看 scheduler state 恢复日志 + 恢复点连续性。
+38. **`stage1_deploy.py --check` 曾真的会写文件**（GPT 复审指出，已修并实证）。
+    根因：`--check` 只传给了 setup 两步，`fix_ema_resume.py` / `patch_stop_cap.py`
+    仍是"无条件执行"——于是"只审计"的调用实际改写了工作副本，而我又拿它去审计
+    重建副本，等于污染了刚对拍干净的产物。**修法**：两个子脚本各加 `--check`
+    （只核标记 + AST，不写盘），`stage1_deploy` 把 `--check` 透传下去。
+    **实证**：重建副本 `--check` 前后 `find -printf %T@` 对拍 mtime 完全未变；
+    负例目录（四个文件都是 `x=1`）两脚本 `--check` 均 rc=1 且 md5 未变。
+    **教训**：写"只读"模式时，要把**每个** downstream 步骤都串上，漏一个就等于没只读。
+39. **NaN 判据只查 "NaN or Inf loss" 会漏掉"指标自己写成 nan"**（GPT 复审指出）。
+    2Xplat 有两种表现：① 显式打印 `NaN or Inf loss at step N`（跳过该次更新）；
+    ② 指标本身是 `loss: nan` / `psnr: -inf`。只查 ① 时 ② 会静默通过。
+    **修法**：两条都查——`NaN or Inf loss` 计数 + `(?:loss|*_loss|psnr):\s*(-?nan|-?inf)`
+    计数，任一非零即失败。负例 N11（往 B2 日志追加 `loss: nan`）验证能检出。
+40. **⚠️ 用 NaN 做比较会「静默通过」——这是判据里最阴的一类**（GPT 第三轮复核 P1）。
+    现象：`d = (a - b).abs().max().item(); if d > worst: worst = d`。当 `d` 是
+    `nan` 时，`nan > worst` **恒为 False**，于是 `worst` 停在初值 0.0 ——
+    两个 ckpt 里只要有一侧是 NaN，判据就报告「零差异，完全一致」。
+    Inf 同样会污染（`inf - inf = nan`）。**修法**：比差之前先
+    `torch.isfinite(x).all()` 校验两侧，不有限直接返回 `inf`（判失败）。
+    `optimizer` 的 `exp_avg`（Adam 二阶矩）是 NaN 高发区，也要同样处理。
+    **通用**：凡「取最大/最小再比较」的判据，先想清楚 NaN 会走到哪个分支；
+    默认 `if x > best` 这种写法对 NaN 是**静默跳过**，不是报错。
+41. **dmon 解析必须读表头，且要逐组验证**（GPT 复核 P1，两个独立问题）。
+    ① **列号不能硬编码**：`-s um` 是 `# gpu sm mem enc dec jpg ofa fb bar1 ccpm`，
+    但加 `-t` 后前面多一列 `#Time`，硬编码 `parts[0]/parts[7]` 立刻错位。
+    正确做法是从 `#` 行里 `index("gpu")` / `index("fb")`。
+    ② **不能合并三组日志判 8 卡**：A/B1/B2 三份 csv 合并只能证明"某组用过 8 卡"，
+    不能证明 B2（恢复组）也参与。要逐组各判「升载 GPU 恰好是 0~7 这 8 个身份」。
+    负例 N17（带时间戳）/N18（B2 缺 1 卡）验证两种错法都能被检出。
+42. **「只读审计」入口要把只读串到每一步，否则等于没只读**（GPT 复核 P2）。
+    `stage1_deploy.py --check` 原来只把 `--check` 传给 setup 两步，
+    `fix_ema_resume.py` / `patch_stop_cap.py` 仍无条件执行 → 拿它审计重建副本时
+    **实际改写了刚对拍干净的文件**。修法：两子脚本各加 `--check`（只核标记+AST），
+    主入口透传。另一处：`--stage ab` 原来也传 `--twoxplat-root <mvp_root>`，
+    等于拿 MVP 目录当 2Xplat 改；现按 stage 只给对应仓。
+    **实证**：三种 stage 在重建副本上 `--check` 均 rc=0 且 mtime 前后不变；
+    缺补丁副本三种 stage 均 rc=1 且 md5 不变；前序步骤失败即停止后续（`_chain`）。
+43. **对拍里 live/fresh 传同一个配置路径 = 只证明重复读了同一份文件**（GPT 复核 P2）。
+    原 `freeze_rebuild_verify.py` 两侧都用 `--media-code-finesplat <现网路径>`，
+    两份 manifest 的 `configs[].path` 指向同一物理文件，哈希相等毫无信息量。
+    修法：fresh 侧另建 `finesplat_copy/`（复制 configs/patches/protocols +
+    收集器本体），让重建侧读自己的副本；并把「反向差集为空」从口头观察改成
+    **程序断言**（`fresh 脏文件集合 - live 脏文件集合 == 空`，逐仓 PASS/FAIL）。
+    重跑：RC=0、15/15 复现、反向断言两边 PASS（MVP live=10 fresh=10、2Xplat 5/5）。
+
 

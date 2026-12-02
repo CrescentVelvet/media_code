@@ -152,23 +152,54 @@ def main():
     ap.add_argument("--twoxplat-root", help="2Xplat 仓根（--selftest 时可省略）")
     ap.add_argument("--selftest", action="store_true",
                     help="只跑 ast_check 的正/反例自检，不改任何文件")
+    ap.add_argument("--check", action="store_true",
+                    help="只核验（标记 + AST），不写任何文件——审计/CI 用")
     args = ap.parse_args()
     if args.selftest:
         sys.exit(0 if selftest() else 1)
-    if not args.mvp_root or not args.twoxplat_root:
-        ap.error("非 --selftest 时必须提供 --mvp-root 与 --twoxplat-root")
+    if not args.mvp_root and not args.twoxplat_root:
+        ap.error("至少提供 --mvp-root 或 --twoxplat-root（按 stage 只处理对应仓）")
+    if args.check:
+        # 只读路径：不再调用 patch_file（它会写盘），只做标记 + AST 核验。
+        # 只核验实际给了 root 的仓（--stage ab 不该拿 MVP 目录去当 2Xplat 查）。
+        ok = True
+        for root, rel, tu, mark in (
+            (args.mvp_root, JOBS[0][0], "training_utils.py", "[stage1-repro]"),
+            (args.twoxplat_root, JOBS[1][0], "src/utils/training_utils.py", "[stage1c]"),
+        ):
+            if not root:
+                continue
+            p = f"{root.rstrip('/')}/{rel}"
+            try:
+                hit = "keep EMA restored by auto_resume_job" in open(p, encoding="utf-8").read()
+            except OSError:
+                hit = False
+            print(f"{'✅' if hit else '❌'} EMA 同步已条件化: {p}")
+            ok &= hit
+            ok &= ast_check(p)
+            tp = f"{root.rstrip('/')}/{tu}"
+            try:
+                hit2 = mark in open(tp, encoding="utf-8").read()
+            except OSError:
+                hit2 = False
+            print(f"{'✅' if hit2 else '❌'} resume 补丁在位: {tp}")
+            ok &= hit2
+        print("== EMA 恢复修复 check 通过 ==" if ok else "== 存在未就绪项 ==")
+        sys.exit(0 if ok else 1)
     ok = True
-    ok &= patch_file(args.mvp_root, JOBS[0][0], JOBS[0][1], JOBS[0][2], JOBS[0][3])
-    ok &= patch_file(args.twoxplat_root, JOBS[1][0], JOBS[1][1], JOBS[1][2], JOBS[1][3])
-    # 补丁后必须过 AST 语义核验（此前 ast_check 定义了却没被调用，
-    # 文档却称"已 AST 核验"——再审 W0 指出该缺口）
-    ok &= ast_check(f"{args.mvp_root.rstrip('/')}/{JOBS[0][0]}")
-    ok &= ast_check(f"{args.twoxplat_root.rstrip('/')}/{JOBS[1][0]}")
-    # training_utils 前置核验（EMA 恢复能力所在，两处都要）
+    if args.mvp_root:
+        ok &= patch_file(args.mvp_root, JOBS[0][0], JOBS[0][1], JOBS[0][2], JOBS[0][3])
+        ok &= ast_check(f"{args.mvp_root.rstrip('/')}/{JOBS[0][0]}")
+    if args.twoxplat_root:
+        ok &= patch_file(args.twoxplat_root, JOBS[1][0], JOBS[1][1], JOBS[1][2], JOBS[1][3])
+        ok &= ast_check(f"{args.twoxplat_root.rstrip('/')}/{JOBS[1][0]}")
+    # training_utils 前置核验（EMA 恢复能力所在，给了哪个仓就核哪个）
     for root, tu, marker in [
         (args.mvp_root, "training_utils.py", "[stage1-repro]"),
         (args.twoxplat_root, "src/utils/training_utils.py", "[stage1c]"),
     ]:
+        if not root:
+            continue
         p = f"{root.rstrip('/')}/{tu}"
         try:
             hit = marker in open(p, encoding="utf-8").read()

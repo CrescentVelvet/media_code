@@ -84,6 +84,51 @@ forward及param_update双步数、optimizer/scheduler状态，加入NaN、Inf、
 
 ---
 
+## 2026-12-02 第三轮复核 P1/P2 修复与复验（应 GPT 审查）
+
+针对上方「第三轮复核」，四项全部修掉并用**反例**证明能被检出。**未重跑训练**，
+复用 33 号已有产物复判（复核明确许可）。
+
+| 复核项 | 修法 | 复验证据 |
+|---|---|---|
+| P1 dmon 把 SM% 当 GPU 号 | 按**表头**取 `index("gpu")`/`index("fb")`（兼容 `-t` 时间戳）；改**逐组**判 0~7 | 33 号产物复判：A/B1/B2 各自 `[0..7]` 全 PASS；`test_2xplat_judge_p1.py` N17（带时间戳）/N18（B2 缺 1 卡）均检出 |
+| P1 NaN 比较静默通过 | 比差前 `torch.isfinite` 校验 model/ema/optimizer 全部张量；ckpt 终点另查双步数 + 含 opt/sched + 有限性 | N12 model NaN / N13 ema Inf / N14 `exp_avg` NaN 全部 `worst=inf` 判失败；正例仍为 0 差、1e-3 微差可测 |
+| P2 `--check` 会实际打补丁 | 两子脚本各加 `--check`（只核标记+AST），主入口透传；`--stage ab/c/both` 按 stage 只给对应仓；前序失败即停（`_chain`） | 重建副本三 stage `--check` 全 rc=0 且 **mtime 未变**；缺补丁副本三 stage 全 rc=1 且 **md5 未变**；`--stage ab` 完全不含 2Xplat 步骤 |
+| P2 冻结对拍 live/fresh 共用配置路径 | fresh 侧独立 `finesplat_copy/`（configs+patches+protocols+收集器本体）；「反向差集为空」改为**程序断言** | 32 号重跑 RC=0、15/15 复现；反向断言逐仓 PASS（MVP live=10/fresh=10、2Xplat 5/5） |
+
+**仍未处理（保持原边界，不扩大表述）**：
+- 26 号入口仍用 `monitor32` 且不传 `--strict`；`output/eval_prototype/` 的临时副本
+  hash 与仓内不一致且缺 monitor31 分支——正式评测入口统一仍待做。
+- 自训 step0 评测、a/b 原生 GT 相机评测、周期 checkpoint 原子完成/ready 标识/
+  评测队列/失败恢复演练、含这些开销的预算；训练数学对拍；10347/10350 数据偏差。
+- 探针在独立小模型上直接调加载函数，未走完整 trainer 初始化后第一步；
+  固定 batch/RNG 的更新状态对拍仍未实现。
+
+---
+
+## 2026-12-02 关「2Xplat 8 卡长程恢复」
+
+**结论：通过。** 33 号作业 201394002（8 卡、三段 A/B1/B2）+ 34 号作业 201394058
+（确定性对照），复核后复判 **22 项 PASS / 0 FAIL，RC=0**；负例 11/11 被检出。
+
+| 项 | 实测证据 |
+|---|---|
+| 8 卡真参与 | dmon **逐组**验证 A/B1/B2 各自升载 GPU 均为 `[0..7]`，峰值 47.2~47.7 GiB |
+| 长程跨边界 | stop_steps=240，跨两次 checkpoint_every=120，ckpt_120/240 均落盘 |
+| 真中断→重启 | B2 经 wrapper `RESUME from step 120`，首步=121（非从 0 重跑） |
+| 状态恢复 | 日志含 optimizer/scheduler 恢复 + EMA 恢复 + `resumed: keep EMA restored` |
+| horizon 未压缩 | `train_steps` 保持官方 5000，只加 `stop_steps`；LR 三段恒 2e-5 |
+| 恢复连续性 | 恢复点跳变 3.19e-02 ≪ 常规步中位 1.55e-01（无突跳） |
+| 自然退出 | B2 子进程真实 rc=0（`B2.exit`）；ckpt_240 双步数=240、含 opt/sched、张量全有限 |
+| 恢复瞬间 EMA | 2xplat flavor 探针 4/4 PASS，`--simulate-bug` 被检出 |
+
+**本轮最贵的教训（34 号专门验证）**：8 卡 DDP **不可逐位复现**——同配置连跑两次
+仅 20 步，ckpt 就差 model 2.689e-04 / ema 3.338e-06（NCCL 归约顺序 + bf16
+autocast）。所以「A 与 B1 的 ckpt 必须逐张量相等」这条单卡判据在 8 卡下必然
+误杀，已改判「同分布容差 1e-2 + 恢复点连续性 + 跳变分布同阶」。
+
+---
+
 ## 2026-12-02 关「干净副本重建冻结清单」（W0 最后一项）
 
 **结论：通过。** 从 GitHub 按冻结 commit 干净 clone 三仓 → 统一部署链重建 →
