@@ -123,6 +123,12 @@ for i, s in enumerate(scenes):
     mm = metrics(s_write, target=tgt)
     if mode == "unexpected" and i == 0:
         mm["summary"]["scene_name"] = "ZZ_not_in_set"
+    if mode == "dupview":          # N13：每场景 per_view 追加首帧副本（set 折叠查不出）
+        mm["per_view"].append(dict(mm["per_view"][0]))
+    if mode == "noscene":          # N14：删 summary.scene_name（原版接受缺失）
+        del mm["summary"]["scene_name"]
+    if mode == "badagg":           # N15：summary 与逐帧均值不符（非官方聚合）
+        mm["summary"]["psnr"] = mm["summary"]["psnr"] + 1.0
     json.dump(mm, open(os.path.join(sub, "metrics.json"), "w"))
 sys.exit(0)
 '''
@@ -227,6 +233,13 @@ def main():
     p, rep = run_eval("unexpected", good, "unexpected", ob("n11"))
     # 集外场景 sc00 被顶掉 → missing 先命中（missing 与 unexpected 都会判死）
     expect_fail("N11 评测集外场景（随机替换疑点）", p, rep, "produced no metrics")
+    # ---- 再审 W2 回归：set 折叠查不出的帧重复 / scene_name 缺失 / 聚合不符 ----
+    p, rep = run_eval("dupview", good, "dupview", ob("n13"))
+    expect_fail("N13 per_view 帧副本（原版转 set 后通过）", p, rep, "per_view len")
+    p, rep = run_eval("noscene", good, "noscene", ob("n14"))
+    expect_fail("N14 summary.scene_name 缺失（原版接受）", p, rep, "scene_name")
+    p, rep = run_eval("badagg", good, "badagg", ob("n15"))
+    expect_fail("N15 summary != 逐帧均值（非官方聚合）", p, rep, "summary != mean")
 
     p, rep = run_eval("positive", good, "good", ob("p1"), )
     expect_ok("P1 合法 schema 正例", p, rep)

@@ -80,8 +80,39 @@ def main():
                 "mvp_offset.py", "stage1ab_setup.py", "stage1c_setup.py",
                 "stage1_resume_wrapper.sh", "23_prepare_dl3dv.py",
                 "audit_dl3dv_coverage.py", "compare_resume_ckpts.py",
-                "test_stage1ab_preprocess.py", "test_stage1c_intrinsic_grad.py"):
+                "test_stage1ab_preprocess.py", "test_stage1c_intrinsic_grad.py",
+                # 2026-12-02 再审 W0：新增的补丁/判定/部署文件必须进冻结清单，
+                # 否则「按清单重建」得不到本次已验证状态。
+                "fix_ema_resume.py", "patch_stop_cap.py",
+                "verify_ema_restore_instant.py", "stage1_deploy.py",
+                "evaluate_stage1.py", "test_eval_negatives.py"):
         m["patches"][rel] = file_record(os.path.join(FS_DIR, rel))
+
+    # 训练侧生效源码：记录 SHA + 补丁标记在位情况（清单要能证明"这两个文件
+    # 就是被验证过的版本"，而不只是 media_code 里脚本的版本）
+    m["trainers"] = {}
+    for name, path, marks in (
+        ("MVP/train_stage3.py", "/data/00950754/repos/MVP/train_stage3.py",
+         ("[stage1-repro]", "[stage1c-w5]")),
+        ("MVP/training_utils.py", "/data/00950754/repos/MVP/training_utils.py",
+         ("[stage1-repro]",)),
+        ("2Xplat/src/commands/train.py",
+         "/data/00950754/repos/2Xplat/src/commands/train.py",
+         ("[stage1c]", "[stage1c-w5]")),
+        ("2Xplat/src/utils/training_utils.py",
+         "/data/00950754/repos/2Xplat/src/utils/training_utils.py",
+         ("[stage1c]",)),
+    ):
+        rec = file_record(path)
+        try:
+            with open(path, encoding="utf-8") as f:
+                src = f.read()
+            rec["patch_markers"] = {mk: src.count(mk) for mk in marks}
+            # EMA 覆盖修复的语义标记（fix_ema_resume 的 print 行）
+            rec["ema_conditional"] = "keep EMA restored by auto_resume_job" in src
+        except OSError as e:
+            rec["patch_markers"] = {"error": str(e)}
+        m["trainers"][name] = rec
 
     m["configs"] = {}
     for rel in ("configs/stage1/stage1.server.yaml",

@@ -22,31 +22,54 @@ mkdir -p "$LOGS" "$BASE/yaml" "$BASE/dmon" "$BASE/ckpt_1a" "$BASE/ckpt_1b" "$BAS
 PYGEN=/data/00950754/envs/finesplat/bin/python
 
 # ---------- 生成三份 8 卡短跑 yaml（源 = 已验收的测速 yaml，只改步数/保存/目录/1-b 衔接） ----------
+# 再审 W4/W5：短跑用 stop_steps 提前停，**不改 train_steps**——否则 warmup/cosine
+# horizon 被压缩，短跑的 LR 轨迹不代表正式配置。衔接用本轮 a→b→c（不再接测速旧 ckpt），
+# 因此 1-b 的 resume_ckpt 指向本轮 1-a 的终步 ckpt。
 "$PYGEN" - <<'PYEOF'
 import re, pathlib
 
-def patch(src, dst, steps, ckdir, extra=None):
-    txt = pathlib.Path(src).read_text(encoding="utf-8")
-    txt = re.sub(r"(?m)^(\s*train_steps:\s*)\d+", rf"\g<1>{steps}", txt)
-    txt = re.sub(r"(?m)^(\s*checkpoint_every:\s*)\d+", rf"\g<1>{steps}", txt)
-    txt = re.sub(r"(?m)^(\s*checkpoint_dir:\s*).+$", rf"\g<1>{ckdir}", txt)
+BASE = "/data/00950754/output/stage1_8card"
+STOP = 200
+
+def setk(txt, key, val, count_expected=1):
+    new, n = re.subn(rf"(?m)^(\s*{key}:\s*).+$", rf"\g<1>{val}", txt)
+    assert n == count_expected, f"{key} 期望 {count_expected} 处，实际 {n}"
+    return new
+
+def patch(src, dst, ckdir, extra=None):
+    raw = pathlib.Path(src).read_text(encoding="utf-8")
+    txt = raw
+    # 保留 train_steps（LR horizon）不动，只加 stop_steps 提前停
+    if not re.search(r"(?m)^\s*stop_steps:", txt):
+        # 源 yaml 无 stop_steps 键：补在 train_steps 后（patch_stop_cap 读 training.stop_steps）
+        # 注意 train_steps 行可能带行尾注释（1-c: "train_steps: 5000 # 8 GPUs"）
+        txt, n = re.subn(r"(?m)^(\s*train_steps:[^\n]*)$",
+                         rf"\g<1>\n  stop_steps: {STOP}", txt, count=1)
+        assert n == 1, f"{src}: 未找到 train_steps 行，无法插入 stop_steps"
+    txt = setk(txt, "stop_steps", STOP)
+    txt = setk(txt, "checkpoint_every", STOP)
+    txt = setk(txt, "checkpoint_dir", ckdir)
     if extra:
         txt = extra(txt)
     pathlib.Path(dst).write_text(txt, encoding="utf-8")
     print("yaml ->", dst)
 
-BASE = "/data/00950754/output/stage1_8card"
 patch("/data/00950754/output/stage1_speedtest/yaml/1a_full.yaml",
-      f"{BASE}/yaml/1a.yaml", 200, f"{BASE}/ckpt_1a")
+      f"{BASE}/yaml/1a.yaml", f"{BASE}/ckpt_1a")
+# 1-b 接**本轮** 1-a 终步（fresh 初始化语义：reset_training_state=true）
 def b_extra(txt):
-    return re.sub(
-        r"(?m)^(\s*resume_ckpt:\s*).+$",
-        r'\g<1>"/data/00950754/output/stage1_speedtest/ckpt_1a/ckpt_0000000000000180.pt"',
-        txt)
+    txt = setk(txt, "resume_ckpt",
+               f'"{BASE}/ckpt_1a/ckpt_{STOP:016d}.pt"')
+    return setk(txt, "reset_training_state", "true")
 patch("/data/00950754/output/stage1_speedtest/yaml/1b_full.yaml",
-      f"{BASE}/yaml/1b.yaml", 200, f"{BASE}/ckpt_1b", b_extra)
+      f"{BASE}/yaml/1b.yaml", f"{BASE}/ckpt_1b", b_extra)
+# 1-c 接**本轮** 1-b 终步（同 1-b 口径：继承权重但重置训练状态）
+def c_extra(txt):
+    txt = setk(txt, "resume_ckpt",
+               f'"{BASE}/ckpt_1b/ckpt_{STOP:016d}.pt"')
+    return setk(txt, "reset_training_state", "true")
 patch("/data/00950754/output/stage1_retest_1c/yaml/1c_kept_full.yaml",
-      f"{BASE}/yaml/1c.yaml", 200, f"{BASE}/ckpt_1c")
+      f"{BASE}/yaml/1c.yaml", f"{BASE}/ckpt_1c", c_extra)
 PYEOF
 
 # ---------- 公共启动/监视 ----------
@@ -86,27 +109,42 @@ check_log() {  # $1=log $2=tag $3=ckdir
     local oom nan steps ckpts
     oom=$(grep -cE "CUDA out of memory" "$log" || true)
     nan=$(grep -cE "(loss|Loss|total).{0,24}(nan|NaN|inf|Inf)" "$log" || true)
-    steps=$(grep -oE "step: +[0-9]+ \(Param" "$log" | grep -oE "[0-9]+" | sort -n | tail -1)
+    # 两仓打印格式不同：MVP "… step: N (Param"、2Xplat "Forward step: N (Param update step"
+    local s1 s2
+    s1=$(grep -oE "step: +[0-9]+ \(Param" "$log" 2>/dev/null | grep -oE "[0-9]+" | sort -n | tail -1)
+    s2=$(grep -oE "Forward step: +[0-9]+" "$log" 2>/dev/null | grep -oE "[0-9]+" | sort -n | tail -1)
+    steps=$(printf '%s\n%s\n' "${s1:-0}" "${s2:-0}" | sort -n | tail -1)
     ckpts=$(ls "$ck"/ckpt_*.pt 2>/dev/null | wc -l)
     echo "== $tag: 终步=${steps:-0} oom=$oom nan_inf=$nan ckpt文件=$ckpts"
     echo "${steps:-0}"
 }
 
-ck_read_check() {  # $1=ckdir $2=python -> 0/1（最新 ckpt 可读且含 model 键）
-    local f
-    f=$(ls "$1"/ckpt_*.pt 2>/dev/null | sort | tail -1)
-    if [ -z "$f" ]; then echo "ck_read: 无 ckpt 文件"; return 1; fi
+ck_read_check() {  # $1=ckdir $2=python $3=期望终步 -> 0/1（本轮 ckpt 存在且可读）
+    local f exp="${3:-}"
+    # 再审 W4：必须断言**本轮期望终步**的文件存在，而不是"最新一个可读"——
+    # 旧版取 sort|tail -1，陈旧 ckpt（如上一轮 step180）也能通过。
+    if [ -n "$exp" ]; then
+        f="$1/ckpt_$(printf '%016d' "$exp").pt"
+        if [ ! -f "$f" ]; then
+            echo "ck_read: 期望终步 ckpt 不存在: $f（疑步数未到或落盘失败）"
+            return 1
+        fi
+    else
+        f=$(ls "$1"/ckpt_*.pt 2>/dev/null | sort | tail -1)
+        if [ -z "$f" ]; then echo "ck_read: 无 ckpt 文件"; return 1; fi
+    fi
     "$2" - "$f" <<'PYEOF'
 import sys, torch
 d = torch.load(sys.argv[1], map_location="cpu")
 assert "model" in d, f"缺 model 键: {sorted(d.keys())}"
 n = sum(v.numel() for v in d["model"].values() if torch.is_tensor(v))
-print(f"ck_read ok: {sys.argv[1].split('/')[-1]} model张量={n} 参数量={n:,}")
+step = d.get("fwdbwd_pass_step", d.get("param_update_step", "?"))
+print(f"ck_read ok: {sys.argv[1].split('/')[-1]} step={step} model张量={n} 参数量={n:,}")
 PYEOF
 }
 
-run_mvp() {  # $1=tag $2=yaml $3=cap $4=ckdir
-    local tag=$1 yaml=$2 cap=$3 ck=$4
+run_mvp() {  # $1=tag $2=yaml $3=cap $4=ckdir $5=期望终步
+    local tag=$1 yaml=$2 cap=$3 ck=$4 want=$5
     echo "===== RUN $tag (8卡) $(date -Is) ====="
     conda activate /data/00950754/envs/mvp
     nvidia-smi dmon -s um -d 1 -f "$BASE/dmon/$tag.csv" &
@@ -122,15 +160,19 @@ run_mvp() {  # $1=tag $2=yaml $3=cap $4=ckdir
     conda deactivate
     local steps; steps=$(check_log "$LOGS/$tag.log" "$tag" "$ck" | tail -1)
     local ckok=0
-    if [ "$rc" = "0" ]; then ck_read_check "$ck" /data/00950754/envs/mvp/bin/python || ckok=1; else ckok=1; fi
-    echo "$tag rc=$rc steps=$steps ck_read=$ckok" >> "$BASE/run_status.txt"
-    if [ "$rc" != "0" ] || [ "$ckok" != "0" ]; then
-        echo "RUN $tag FAILED (rc=$rc ck_read=$ckok)"; FAILS=$((FAILS + 1))
+    local step_ok=0
+    # 再审 W4：终步必须是期望值，不能只判"有步数"
+    if [ "$steps" = "$want" ]; then step_ok=1; else
+        echo "终步断言失败: 实际=${steps:-0} 期望=$want"; fi
+    if [ "$rc" = "0" ]; then ck_read_check "$ck" /data/00950754/envs/mvp/bin/python "$want" || ckok=1; else ckok=1; fi
+    echo "$tag rc=$rc steps=$steps want=$want step_ok=$step_ok ck_read=$ckok" >> "$BASE/run_status.txt"
+    if [ "$rc" != "0" ] || [ "$ckok" != "0" ] || [ "$step_ok" != "1" ]; then
+        echo "RUN $tag FAILED (rc=$rc step_ok=$step_ok ck_read=$ckok)"; FAILS=$((FAILS + 1))
     fi
 }
 
-run_2xp() {  # $1=tag $2=yaml $3=cap $4=ckdir
-    local tag=$1 yaml=$2 cap=$3 ck=$4
+run_2xp() {  # $1=tag $2=yaml $3=cap $4=ckdir $5=期望终步
+    local tag=$1 yaml=$2 cap=$3 ck=$4 want=$5
     echo "===== RUN $tag (8卡) $(date -Is) ====="
     conda activate /data/00950754/envs/twoxplat
     nvidia-smi dmon -s um -d 1 -f "$BASE/dmon/$tag.csv" &
@@ -146,16 +188,19 @@ run_2xp() {  # $1=tag $2=yaml $3=cap $4=ckdir
     conda deactivate
     local steps; steps=$(check_log "$LOGS/$tag.log" "$tag" "$ck" | tail -1)
     local ckok=0
-    if [ "$rc" = "0" ]; then ck_read_check "$ck" /data/00950754/envs/twoxplat/bin/python || ckok=1; else ckok=1; fi
-    echo "$tag rc=$rc steps=$steps ck_read=$ckok" >> "$BASE/run_status.txt"
-    if [ "$rc" != "0" ] || [ "$ckok" != "0" ]; then
-        echo "RUN $tag FAILED (rc=$rc ck_read=$ckok)"; FAILS=$((FAILS + 1))
+    local step_ok=0
+    if [ "$steps" = "$want" ]; then step_ok=1; else
+        echo "终步断言失败: 实际=${steps:-0} 期望=$want"; fi
+    if [ "$rc" = "0" ]; then ck_read_check "$ck" /data/00950754/envs/twoxplat/bin/python "$want" || ckok=1; else ckok=1; fi
+    echo "$tag rc=$rc steps=$steps want=$want step_ok=$step_ok ck_read=$ckok" >> "$BASE/run_status.txt"
+    if [ "$rc" != "0" ] || [ "$ckok" != "0" ] || [ "$step_ok" != "1" ]; then
+        echo "RUN $tag FAILED (rc=$rc step_ok=$step_ok ck_read=$ckok)"; FAILS=$((FAILS + 1))
     fi
 }
 
-run_mvp 1a "$BASE/yaml/1a.yaml" 3600 "$BASE/ckpt_1a"
-run_mvp 1b "$BASE/yaml/1b.yaml" 3600 "$BASE/ckpt_1b"
-run_2xp 1c "$BASE/yaml/1c.yaml" 5400 "$BASE/ckpt_1c"
+run_mvp 1a "$BASE/yaml/1a.yaml" 3600 "$BASE/ckpt_1a" 200
+run_mvp 1b "$BASE/yaml/1b.yaml" 3600 "$BASE/ckpt_1b" 200
+run_2xp 1c "$BASE/yaml/1c.yaml" 5400 "$BASE/ckpt_1c" 200
 
 cat "$BASE/run_status.txt"
 if [ "$FAILS" != "0" ]; then

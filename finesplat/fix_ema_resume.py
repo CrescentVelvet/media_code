@@ -13,9 +13,12 @@ model/EMA/optimizer/步数）时跳过同步并打印标记行；fresh/reset 交
 服务器工作副本。前置缺失（ema=ema 调用 / training_utils EMA 恢复）时拒绝修补
 并提示先跑对应 setup。幂等：已条件化则跳过。
 
-用法：python fix_ema_resume.py --mvp-root /path/MVP --2xplat-root /path/2Xplat
+用法：python fix_ema_resume.py --mvp-root /path/MVP --twoxplat-root /path/2Xplat
+补丁完成后自动对两仓 trainer 执行 ast_check（decay=0 调用必须在 cur_step 条件
+分支内）；--selftest 用沙盒临时副本验证 ast_check 对「未打补丁」文件必判失败。
 """
 import argparse
+import re
 import sys
 
 MVP_OLD = (
@@ -112,14 +115,55 @@ def ast_check(path: str) -> bool:
     return True
 
 
+def selftest() -> bool:
+    """错误分支自检：ast_check 必须对「未条件化」的假文件判 False，
+    对已条件化的判 True。证明该检查本身有判别力（不是恒真）。"""
+    import tempfile
+    bad = (
+        "def f(model, ema, cur_step):\n"
+        "    start = cur_step\n"
+        "    update_ema(ema, model, decay=0)\n"
+    )
+    good = (
+        "def f(model, ema, cur_step):\n"
+        "    if cur_step > 0:\n"
+        "        pass\n"
+        "    else:\n"
+        "        update_ema(ema, model, decay=0)\n"
+    )
+    ok = True
+    with tempfile.TemporaryDirectory() as td:
+        for name, src, expect in (("bad", bad, False), ("good", good, True)):
+            p = f"{td}/{name}.py"
+            with open(p, "w", encoding="utf-8", newline="\n") as f:
+                f.write(src)
+            got = ast_check(p)
+            hit = (got == expect)
+            print(f"   selftest {name}: ast_check={got} 期望={expect} "
+                  f"{'PASS' if hit else 'FAIL'}")
+            ok &= hit
+    print(f"== ast_check 自检{'通过' if ok else '失败'}（错误版本必被检出）==")
+    return ok
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mvp-root", required=True)
-    ap.add_argument("--twoxplat-root", required=True)
+    ap.add_argument("--mvp-root", help="MVP 仓根（--selftest 时可省略）")
+    ap.add_argument("--twoxplat-root", help="2Xplat 仓根（--selftest 时可省略）")
+    ap.add_argument("--selftest", action="store_true",
+                    help="只跑 ast_check 的正/反例自检，不改任何文件")
     args = ap.parse_args()
+    if args.selftest:
+        sys.exit(0 if selftest() else 1)
+    if not args.mvp_root or not args.twoxplat_root:
+        ap.error("非 --selftest 时必须提供 --mvp-root 与 --twoxplat-root")
     ok = True
     ok &= patch_file(args.mvp_root, JOBS[0][0], JOBS[0][1], JOBS[0][2], JOBS[0][3])
     ok &= patch_file(args.twoxplat_root, JOBS[1][0], JOBS[1][1], JOBS[1][2], JOBS[1][3])
+    # 补丁后必须过 AST 语义核验（此前 ast_check 定义了却没被调用，
+    # 文档却称"已 AST 核验"——再审 W0 指出该缺口）
+    ok &= ast_check(f"{args.mvp_root.rstrip('/')}/{JOBS[0][0]}")
+    ok &= ast_check(f"{args.twoxplat_root.rstrip('/')}/{JOBS[1][0]}")
     # training_utils 前置核验（EMA 恢复能力所在，两处都要）
     for root, tu, marker in [
         (args.mvp_root, "training_utils.py", "[stage1-repro]"),

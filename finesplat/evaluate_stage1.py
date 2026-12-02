@@ -173,7 +173,8 @@ def collect_metrics(out_dir: str) -> list:
         m = re.fullmatch(r"\d+_(.+)", d)
         dir_scene = m.group(1) if m else d
         rec = {"dir": d, "scene": dir_scene, "has_summary": False,
-               "metrics": {}, "views": [], "per_view_ok": False, "issues": []}
+               "metrics": {}, "views": [], "pv_mean": {}, "per_view_ok": False,
+               "issues": []}
         try:
             with open(mjp, encoding="utf-8") as f:
                 mm = json.load(f)
@@ -187,9 +188,13 @@ def collect_metrics(out_dir: str) -> list:
             recs.append(rec)
             continue
         rec["has_summary"] = True
-        # summary.scene_name 必须与目录后缀一致（交叉核对身份）
+        # summary.scene_name：必须存在、非空且与目录后缀一致（交叉核对身份）。
+        # 再审 W2：原版 `if sname and ...` 接受缺失/空 scene_name——身份核查被
+        # 静默绕过，注入删 scene_name 的负例曾 rc=0 通过，此为回归用例。
         sname = summ.get("scene_name")
-        if sname and sname != dir_scene:
+        if not sname:
+            rec["issues"].append("summary.scene_name missing/empty (identity unchecked)")
+        elif sname != dir_scene:
             rec["scene"] = sname
             rec["issues"].append(f"summary.scene_name {sname!r} != dir {dir_scene!r}")
         for k in METRICS:
@@ -202,14 +207,31 @@ def collect_metrics(out_dir: str) -> list:
             rec["issues"].append("per_view empty/missing")
         else:
             views, pv_bad = [], 0
+            pv_acc = {k: [] for k in METRICS}
             for it in pv:
-                views.append(it.get("view"))
-                if not all(is_finite(it.get(k)) for k in METRICS):
+                if isinstance(it, dict):
+                    views.append(it.get("view"))
+                    for k in METRICS:
+                        if is_finite(it.get(k)):
+                            pv_acc[k].append(float(it[k]))
+                    if not all(is_finite(it.get(k)) for k in METRICS):
+                        pv_bad += 1
+                else:
                     pv_bad += 1
             rec["views"] = views
-            rec["per_view_ok"] = pv_bad == 0
+            # 再审 W2：原版把 views 直接转 set 比较，条目级重复帧（同一 view
+            # 出现两次、副本指标相同）被折叠后查不出。这里在**转 set 之前**
+            # 检长度与唯一性。
+            dups = sorted({v for v in views if views.count(v) > 1})
+            if dups:
+                rec["issues"].append(f"per_view duplicate frames: {dups[:4]}")
+            rec["per_view_ok"] = (pv_bad == 0)
             if pv_bad:
                 rec["issues"].append(f"{pv_bad} per_view entries with non-finite metrics")
+            # 官方聚合口径（metric_utils._save_metrics:203-205）：summary 各指标
+            # = 该场景逐帧均值。均值核对证明 summary 与逐帧数据一致，非独立注入。
+            rec["pv_mean"] = {k: (sum(vs) / len(vs) if len(vs) == len(pv) else None)
+                              for k, vs in pv_acc.items()}
         recs.append(rec)
     return recs
 
@@ -397,8 +419,14 @@ def main() -> int:
         if not r["has_summary"] or any(r["metrics"].get(k) is None for k in METRICS):
             metric_fail.append(f"{s[:12]}:{'no summary' if not r['has_summary'] else 'summary non-finite'}")
             continue
-        # per_view 的 view 集合必须与 fixture target 集合一致
+        # per_view 必须先过长度/唯一性，再与 fixture target 集合比身份：
+        # 副本帧会让 len 超界（原代码 set() 折叠后查不出）
         tgt = set(fixture[s]["target"])
+        tgt_n = len(tgt)
+        if len(r["views"]) != tgt_n:
+            metric_fail.append(f"{s[:12]}:per_view len {len(r['views'])} != "
+                               f"target {tgt_n}（疑帧重复/缺失）")
+            continue
         views = set(r["views"])
         if views != tgt:
             metric_fail.append(f"{s[:12]}:per_view views {sorted(views)[:3]}… "
@@ -406,6 +434,17 @@ def main() -> int:
             continue
         if not r["per_view_ok"]:
             metric_fail.append(f"{s[:12]}:per_view non-finite metric entry")
+            continue
+        # 官方聚合口径一致性：summary 须等于逐帧均值（metric_utils.py:203-205），
+        # 否则说明 summary 非逐帧数据聚合所得（疑独立注入/旧输出混入）
+        bad_agg = [
+            k for k in METRICS
+            if r["pv_mean"].get(k) is not None
+            and abs(r["metrics"][k] - r["pv_mean"][k]) > 1e-4
+        ]
+        if bad_agg:
+            metric_fail.append(f"{s[:12]}:summary != mean(per_view) "
+                               f"({','.join(bad_agg)}; 非官方聚合)")
             continue
         if r["issues"]:
             # 有目录级身份不符等 issue 但未致命的，记录并计入不合格

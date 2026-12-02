@@ -29,6 +29,18 @@ WRAPPER="$MEDIA_CODE_FS/stage1_resume_wrapper.sh"
 mkdir -p "$WORK"
 cd "$MVP_ROOT"
 
+# ---- 再审 W1：恢复**瞬间** EMA 直接探针（不依赖本次训练，秒级）----
+# 旧判据 lag(EMA,model)>1e-6 无判别力（覆盖后继续训练会重新落后），改为直接
+# 调用真实 auto_resume_job，用人造 model=3.0/EMA=1.0 的 ckpt 逐张量核对；
+# 再以 --simulate-bug 重现无条件 decay=0，证明判据能检出错误版本。
+echo "===== EMA 恢复瞬间探针 $(date -Is) ====="
+"$PYBIN" "$MEDIA_CODE_FS/verify_ema_restore_instant.py" --repo "$MVP_ROOT" \
+    --flavor mvp --out "$WORK/restore_probe.json" \
+    || echo "⚠️ restore_probe 未通过（判定段会失败，见下）"
+"$PYBIN" "$MEDIA_CODE_FS/verify_ema_restore_instant.py" --repo "$MVP_ROOT" \
+    --flavor mvp --simulate-bug --out "$WORK/restore_probe_bug.json" \
+    || echo "⚠️ restore_probe_bug 未检出错误版本（判定段会失败）"
+
 "$PYBIN" - "$BASE_CFG" "$WORK" <<'EOF'
 import sys, pathlib, yaml
 base = pathlib.Path(sys.argv[1]); work = pathlib.Path(sys.argv[2])
@@ -59,8 +71,7 @@ run_train() {  # $1=tag $2=yaml
 
 run_train A   "$WORK/resume_A.yaml"
 run_train B1  "$WORK/resume_B1.yaml"
-echo "===== B2 via resume wrapper $(date -Is) ====="
-# 再审 P1-4：wrapper（exec torchrun）的真实退出码必须落盘 B2.exit 供判定，
+echo "===== B2 via resume wrapper $(date -Is) ====="# 再审 P1-4：wrapper（exec torchrun）的真实退出码必须落盘 B2.exit 供判定，
 # 且不能依赖 set -e 的即时退出——先捕获 rc、写文件，再决定继续或失败。
 set +e
 PYBIN="$PYBIN" NPROC=1 bash "$WRAPPER" "$MVP_ROOT" train_stage3.py "$WORK/resume_B2.yaml" \

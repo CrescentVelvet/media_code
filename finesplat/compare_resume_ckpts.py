@@ -1,17 +1,21 @@
 # -*- coding: utf-8 -*-
 """compare_resume_ckpts.py —— 断点恢复等价性比对（stage1b_resume_equiv.sh 的判定段）。
 
-V3（2026-12-02 再审 P1-1/P1-4 修复）：
-  1. 判定段从「只比恢复前 ckpt_20」扩展到**恢复后**：B2 日志必须出现
-     "resumed: keep EMA restored"（EMA 同步被条件化跳过），且 ckpt_40 的
-     EMA 滞后度 >0（若恢复后被 decay=0 覆盖，EMA@40≈model@40，滞后度塌缩）；
-  2. B2 正常完成以**子进程真实退出码**（B2.exit 由 wrapper 写入）判定，
-     ckpt_40 文件存在只作辅助信息，不再等价于退出码 0；
-  3. ckpt_20 的 model/ema/optimizer 一致性、步号/LR 恢复判定不变。
+V4（2026-12-02 再审 W1 修复）：
+  W1 漏洞：V3 的 `lag(EMA,model)>1e-6` 判据没有判别力——恢复时 EMA 被
+  `update_ema(decay=0)` 覆盖后，只要继续训练几步 EMA 仍会落后，判据照过
+  （审查 CPU 反例：20 步后滞后度 0.0618 ≫ 1e-6）。事后产物证明不了恢复瞬间。
+  V4 改为引用 **restore_probe.json**（verify_ema_restore_instant.py 直接调用
+  训练仓真实 auto_resume_job，在首次参数更新前逐张量比对 ckpt["ema"]），
+  并要求 **restore_probe_bug.json** 证明该判据能检出「无条件 decay=0」的错误
+  版本；两者缺一即失败。ckpt_40 滞后度降级为 INFO。
+  其余判定沿用 V3：ckpt_20 的 model/ema/optimizer 一致性、恢复日志、
+  步号/LR、B2.exit 真实退出码、ckpt_40 到达。
 采样/RNG 不恢复属上游行为，仍记录为非判定边界，不得宣称完全等价续训。
 
 用法：python compare_resume_ckpts.py <workdir>
 """
+import json
 import re
 import sys
 import pathlib
@@ -119,12 +123,40 @@ def main():
           f"（max_step={max(steps_b) if steps_b else None}）")
     ok &= reached
 
-    # P1-1 核心新增：恢复后 EMA 未被覆盖的直接证据（ckpt_20 层面看不出，
-    # 覆盖发生在 ckpt_20 保存之后的 resume 加载点）。判据 = EMA 滞后度
-    # ‖ema-model‖/‖model‖：连续组 A 的 EMA 持续滞后 model（decay 0.999）；
-    # 若 B 恢复时 EMA 被 decay=0 同步覆盖成 model，之后仅 20 步更新，
-    # 滞后度会塌缩到与 A 明显不同的量级（审用 CPU 实证：覆盖使 7→3 即完全相等）。
-    # 判定容差按「数量级」设，不做逐 bit——采样序列不同本就发散。
+    # P1-1 核心：恢复**瞬间** EMA 是否被覆盖，由 verify_ema_restore_instant.py
+    # 的直接探针判定（调用真实 auto_resume_job，逐张量比对 ckpt["ema"]）。
+    #
+    # V4 变更原因（2026-12-02 再审 W1）：V3 只看 ckpt_40 的 lag(EMA,model)>1e-6
+    # 没有判别力——覆盖后模型继续更新，EMA 会重新落后；审查 CPU 反例 20 步后
+    # 滞后度 0.0618 仍过阈。事后产物无法证明恢复瞬间的状态，故降级为 INFO。
+    probe_f = work / "restore_probe.json"
+    bug_f = work / "restore_probe_bug.json"
+    if not probe_f.exists():
+        print("FAIL restore_probe.json 缺失——恢复瞬间 EMA 未被直接核验"
+              "（不得用 ckpt_40 滞后度代替）")
+        ok = False
+    else:
+        pr = json.loads(probe_f.read_text(encoding="utf-8"))
+        good = bool(pr.get("passed")) and bool(pr.get("checks", {}).get("ema_matches_ckpt"))
+        print(f"{'PASS' if good else 'FAIL'} 恢复瞬间 EMA == ckpt['ema']"
+              f"（max|diff|={pr.get('ema_vs_ckpt_max_abs_diff'):.3e}）")
+        ok &= good
+        good = bool(pr.get("checks", {}).get("ema_differs_from_model"))
+        print(f"{'PASS' if good else 'FAIL'} 恢复后 EMA != model"
+              f"（max|diff|={pr.get('ema_vs_model_max_abs_diff'):.3e}，覆盖则塌缩为 0）")
+        ok &= good
+    # 错误版本必失败：同一探针 --simulate-bug 重现旧实现的无条件 decay=0，
+    # 必须被检出，否则说明判据恒真、不能放行。
+    if not bug_f.exists():
+        print("FAIL restore_probe_bug.json 缺失——未证明判据能检出错误版本")
+        ok = False
+    else:
+        bp = json.loads(bug_f.read_text(encoding="utf-8"))
+        good = bool(bp.get("bug_detected"))
+        print(f"{'PASS' if good else 'FAIL'} 错误版本（无条件 decay=0）被检出"
+              f"（bug_ema_vs_model={bp.get('bug_ema_vs_model_max_abs_diff')}）")
+        ok &= good
+
     try:
         a40, b40 = ckpt("ckpt_A", 40), ckpt("ckpt_B", 40)
 
@@ -137,20 +169,17 @@ def main():
             return num / max(den, 1e-12)
 
         la40, lb40 = lag(a40), lag(b40)
-        print(f"INFO ckpt_40 EMA 滞后度 A={la40:.3e} B={lb40:.3e}")
-        good = lb40 > 1e-6
-        print(f"{'PASS' if good else 'FAIL'} B ckpt_40 EMA 未被 model 覆盖"
-              f"（滞后度 {lb40:.3e} 应显著 >0；覆盖则塌缩至 <1e-6）")
-        ok &= good
+        print(f"INFO ckpt_40 EMA 滞后度 A={la40:.3e} B={lb40:.3e}"
+              "（仅参考：覆盖后也会重新变大，不作判据）")
         # 轨迹级参考（非判定）：model 差值仅 INFO
         d = max((a40["model"][k].float() - b40["model"][k].float()).abs().max().item()
                 for k in a40["model"])
         print(f"INFO ckpt_40 model max|diff|={d:.3e}（采样序列不同属预期，非判定）")
     except Exception as e:  # noqa: BLE001
-        print(f"FAIL ckpt_40 EMA 滞后度核验异常: {e}")
+        print(f"FAIL ckpt_40 读取/比较异常: {e}")
         ok = False
 
-    print("== 断点恢复等价性（V3 含恢复后 EMA 判定）: 通过 ==" if ok
+    print("== 断点恢复等价性（V4 含恢复瞬间 EMA 探针）: 通过 ==" if ok
           else "== 断点恢复等价性: 失败 ==")
     sys.exit(0 if ok else 1)
 
