@@ -84,6 +84,8 @@ python 07_make_case_pages.py     # -> figures/pcase_<case>.jpg（2400x1200，34 
 python 08_gen_case_slides.py     # -> D:\ppt\_src\...\slides\p01..p34.slide
 ```
 
+`04_psnr_curve.py` 的 x 轴是 **case 编号自然序（1..34）**，不是按海思 PSNR 降序——这样能看见真实样例顺序上的分数分布（哪些 case 是难度尖峰、哪几例位姿收益大）。纵轴固定 2 dB 刻度，缺位的 s1_sfm 断线且均值单独标 n。
+
 `07_make_case_pages.py` 的 `VIEWS` 默认 `0,4,8`，`CASES` 可指定单个 case 重出图；图内已带右侧 PSNR 面板（每模型一条 + Δ vs 海思），PPT 里只摆图不写长文。
 
 `02_run_batch.py` 的 `status` 列区分三种情况：`ok` 正常、`missing` 该模型没有这个 case 的 PLY（如 case6 无 SfM）、`failed` 有 PLY 但渲染失败（真 bug）。
