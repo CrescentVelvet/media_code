@@ -33,6 +33,10 @@ cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
 training = cfg.setdefault("training", {})
 ckpt_dir = training.get("checkpoint_dir", "")
 train_steps = training.get("train_steps", 0)
+# W5 独立停止上限：配置了 stop_steps 且更早时，完成判定以 stop_steps 为准
+# （LR horizon 仍是 train_steps，训练脚本需已打 patch_stop_cap 补丁）
+stop_steps = int(training.get("stop_steps", 0) or 0)
+effective_cap = min(train_steps, stop_steps) if stop_steps else train_steps
 
 def latest_step(d):
     steps = []
@@ -43,8 +47,10 @@ def latest_step(d):
     return max(steps) if steps else None
 
 step = latest_step(ckpt_dir) if ckpt_dir else None
-if step is not None and train_steps and step >= train_steps:
-    print(f"REFUSE: {ckpt_dir} 最新 ckpt 步数 {step} >= train_steps {train_steps}，该段已完成", file=sys.stderr)
+if step is not None and effective_cap and step >= effective_cap:
+    print(f"REFUSE: {ckpt_dir} 最新 ckpt 步数 {step} >= 有效上限 {effective_cap}"
+          f"（train_steps={train_steps}, stop_steps={stop_steps}），该段已完成",
+          file=sys.stderr)
     sys.exit(2)
 if step is not None:
     # 断点恢复：指回 checkpoint_dir（trainer 取最新 ckpt），恢复全部训练状态

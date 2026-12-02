@@ -39,6 +39,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -116,7 +117,15 @@ def check_scenes(root: str, ids: list, fixture: dict) -> tuple[list, list]:
 
 def run_official_infer(repo: str, cfg: str, ckpt: str, out_dir: str,
                        root: str, scene_list: str, fixture: str, views: int,
-                       proto: dict, log_path: str, extra_overrides: list) -> int:
+                       proto: dict, log_path: str, extra_overrides: list,
+                       fake_infer: str = "") -> int:
+    if fake_infer:
+        # 负例测试通路（再审 W2）：用注入脚本替代官方推理，向 out_dir 写
+        # 合成 metrics.json，验证判定段能检出各类坏输出。生产评测禁用此参数。
+        cmd = shlex.split(fake_infer) + [out_dir, scene_list, fixture, str(views)]
+        with open(log_path, "w", encoding="utf-8") as lf:
+            p = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT)
+        return p.returncode
     overrides = [
         f"data.root={root}",
         "data.split=test",
@@ -226,6 +235,8 @@ def main() -> int:
     ap.add_argument("--label", default="", help="报告子目录名（默认权重文件 stem）")
     ap.add_argument("--strict", action="store_true",
                     help="存在不合格场景即失败（默认剔除并标 incomplete）")
+    ap.add_argument("--fake-infer", default="",
+                    help="负例测试专用：注入命令替代官方推理（W2），生产禁用")
     args = ap.parse_args()
 
     tag = args.label or os.path.splitext(os.path.basename(args.ckpt))[0]
@@ -245,7 +256,8 @@ def main() -> int:
     else:
         ckpt_hash = sha256_partial(args.ckpt)
     # 固定协议参照：先建 identity（不含 hash 也可，fail 需目录）
-    identity = f"run_{stamp}_{(ckpt_hash[:8] if len(ckpt_hash) == 64 else 'bad')}"
+    # pid 参与唯一性：同秒重跑（如失败重试）不得复用同一目录读旧输出
+    identity = f"run_{stamp}_{os.getpid()}_{(ckpt_hash[:8] if len(ckpt_hash) == 64 else 'bad')}"
     out_base_run = os.path.join(args.out_base, args.protocol,
                                 f"{args.views}v", tag, identity)
     os.makedirs(out_base_run, exist_ok=True)
@@ -345,7 +357,7 @@ def main() -> int:
     t0 = time.time()
     rc = run_official_infer(args.repo, cfg, args.ckpt, out_base_run,
                             args.data_root, scene_list_path, fixture_path,
-                            args.views, proto, log_path, [])
+                            args.views, proto, log_path, [], args.fake_infer)
     report["infer_rc"] = rc
     report["infer_seconds"] = round(time.time() - t0, 1)
     print(f"infer rc={rc} in {report['infer_seconds']}s (log: {log_path})")
