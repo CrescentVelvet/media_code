@@ -261,3 +261,95 @@ context images V×3×224×224
     ema 键）；缺 .mat 时退化为纯 MSE。**正式训练必须用官方 train 权重 + .mat**
     （22_train.sh 硬检查，不给兜底）。
 
+## 8. H100 集群执行期踩坑录（2026-12-01/02，STAGE1 执行计划阶段）
+
+> 按「现象 → 根因 → 修法/避坑」记录，全部是本轮从零重训打通过程中真实烧掉的作业轮次。
+> 作业号可在 `canada_h100/` 薄壳与 `/data/00950754/logs/` 回查。
+
+### 8a. 训练与环境
+
+1. **1-c 真实 DA3 权重下仍 OOM（两轮返工）**。现象：18 号测速用随机初始化跑通、21 号
+   换真实 DA3 权重就爆。第一反应是 DA3 权重激活更大或显存碎片——`expandable_segments`
+   加了无效（碎片实测 <5G），方向全错。**根因**：2Xplat 把 FineSplat 的
+   `grad_checkpoint_every` 机制注释成了死代码（vt 文件整段被摘），配置里写多少都无效；
+   18 号"跑通"是随机初始化下激活分布不同掩盖了它。**修法**：补回 checkpoint 接线
+   （`patches/2xplat_da3_grad_ckpt.patch`，锚点插入后 `diff -u` 回生成规范补丁），
+   `grad_checkpoint_every: 1` 后 full=[4,2] 峰值 42.1GiB 零 OOM。
+   **教训**：单变量改动（权重来源）引发 OOM 时，先 diff 两条代码路径的激活规模，
+   别在显存分配器旋钮上试错。
+2. **`KeyError: 1` 被数据加载重试吞成 "Failed to load valid sample"**。现象：21 号
+   round3 全桶报"样本加载失败"，看起来像数据坏了。**根因**：res_dict 硬编码恒写一条，
+   两桶配置下索引越界；`base_dataset` 的 except-retry 把真异常名吞掉。**修法**：
+   monkeypatch 探针把原始 traceback 打出来才定位。**教训**：集群上任何"随机换样本"
+   式容错都要先临时禁用再看第一现场；错误消息与怀疑对象对不上时，堵重试、放裸异常。
+3. **8 卡短跑结论要按口径分栏**。现象：8 rank 到步、loss 有限、ckpt 落盘全过，但预算表
+   差点直接拿它当"1-c 长训 210K 步"的依据。**根因**：衔接源 ckpt 是测速短程产物
+   （180 步/3 步），非训成的 120K/85K 权重——机制与数值健康已验，效果不可外推。
+   **避坑**：验收清单里把"链路健康"与"效果达标"分两栏打勾，防一条 ✅ 掩盖另一条。
+
+### 8b. 数据
+
+4. **扩转作业被 sata 坏区 EIO 崩掉，且盘点漏判残缺目录**。现象：作业失败退出，
+   但"目录存在即算转换"的盘点脚本报全部就绪。**根因**：`convert_one` 里
+   `fu.result()` 无 try/except，单目录 Errno 5 逃逸崩整个进程池，尾部清单重建也没跑；
+   两个残缺目录（半成品）目录名在、内容不齐。**修法**：worker 记失败不阻塞
+   （commit e2f903b）；残缺目录改名 `.bad_eio` 留底、HF 重下 zip 重转。
+   **教训**：盘点判据必须是"契约文件齐"（如 `opencv_cameras.json` 在场），不是"目录在"。
+5. **清单重建可能抹掉全量**。现象：23 号脚本部分运行后 `dl3dv_train.txt` 只剩本次子集。
+   **修法**：官方清单在场时改为「磁盘重建 ∩ 官方清单」交集写入。
+   **另**：清单行是 `opencv_cameras.json` 路径，比对覆盖要取上级目录名，直接比行会假缺。
+6. **预算口径算错 ~3 倍（自查发现）**。现象：文档写"全链 ~439h/19 天"。**根因**：把
+   210K/245K 这个**三段加总步数**记成 1-c 单段步数去乘 1-c 步速。**修法**：分段步数
+   一律回官方 YAML 的 `max_steps` 核对（1-a 120K / 1-b 85K 衔接 / 1-c 5K），全链 8 卡
+   ≈ 142h。官方 README 的 "two steps" 只指外观骨干两段，1-c 入口在 2Xplat 仓、易漏数。
+
+### 8c. 集群与 SSH 操作
+
+7. **SSH 多层转义必坏内联脚本（本轮踩 ≥4 次，同一坑）**。`ssh host "bash -lc '...'"`
+   里嵌 heredoc、`$s`、内联 python 引号，经 Git Bash → ssh → bash -lc → python 四层，
+   引号/变量必被吃（症状：`SyntaxError`、`while read` 空转、正则变成 `116` 这类残片）。
+   **铁律：凡是要在服务器跑的 python/带变量脚本，本地写好 → scp → 远程只执行文件路径。**
+8. **`#SBATCH` 必须位于任何 shell 命令之前**，否则该行起全部 SBATCH 被静默忽略
+   （资源/日志参数没生效，别误记成"集群忽略文件指令"）。
+9. **登录节点无 GPU**（NVML 未初始化）：任何推理/评测必须 sbatch 到计算节点，
+   登录节点只做 scontrol/squeue/文件操作。
+10. **22 端口间歇 timeout/连接重置**：ping 通但 22 断是已知抖动，等 30~60s 重试即通，
+    别在脚本里写紧循环重试。
+11. **服务器 git 与本机对齐**：我 scp 过二进制/脚本到代码目录会造成
+    "Changes not staged for commit" 阻塞 pull——那些是本机 commit 的**副本**，
+    直接 checkout/reset 丢弃即可。纪律：代码只本机 commit，服务器只 pull + 运行；
+    作业运行中会 cp 仓库脚本的，先确认目标版本再覆盖（25 号作业改成 PROT 缺失才复制）。
+
+### 8d. 评测闭环（gsplat 连环雷，26/27 号作业）
+
+12. **finesplat env 的 gsplat 装错了来源**。现象：官方推理报 `No CUDA toolkit found.
+    gsplat will be disabled`，随后 rasterization 全挂。**根因**：FineSplat README 第 4 步
+    要求 `pip install git+https://github.com/QitaoZhao/gsplat.git`（作者 fork），
+    我们装的是 PyPI 1.5.3。**注意**：fork 与 PyPI 的 csrc 符号不兼容
+    （fork 有 `projection_ewa_3dgs_fused_fwd`，PyPI 没有）——把 twoxplat（PyPI 1.4.0）
+    编译好的 `csrc.so` 拷过去会**加载成功但符号缺失**，比直接报错更阴。
+13. **计算节点编译 fork 的三连坑**（同一个 27 号作业修了三轮）：
+    ① `CUDA_HOME` 未设 → setup.py `CUDAExtension` 在 **metadata 阶段**就抛
+    （不是编译阶段，`pip -v | tail -15` 还会把 traceback 截掉——排错先手动
+    `python setup.py egg_info` 复现）；② conda cuda-toolkit 的 CUDA 头在
+    `targets/x86_64-linux/include`，env 根 `include/` 是别的包的实体目录，
+    torch 找不到 `cuda_runtime.h` → 用软链合并视图目录当 CUDA_HOME（不动 env 实体）；
+    ③ `git clone --depth 1` 不带 submodule，glm 头缺失 → nvcc `fatal error:
+    glm/glm.hpp`，需 `git submodule update --init --depth 1 .../third_party/glm`。
+14. **官方评测通路两处静默坑**（执行计划要点，`evaluate_stage1.py` 已把关）：
+    `load_ckpt` 失败只 `print(None)` 不退出（随机权重照跑）；dataset 读某场景失败会
+    **随机替换成别的场景**（指标看着正常但身份全错）。必须包装层做 ema 键集对拍 +
+    输出场景 ID 逐一致核对。另：`prune_mode` 只在 `eval_prune.py` 生效，主推理入口
+    传了等于没传。
+15. **官方 140 test 场景有 6 个上游 zip 本身不可用**（5 缺 transforms.json、1 缺 319 png），
+    HF 重下也补不了；评测按 134/140 口径报，逐场景列表可回查 `test_raw_coverage.json`。
+
+### 8e. 日志解析
+
+16. **训练日志三处格式陷阱**：tqdm 折行（`Forward step: 21 |` 后 LR 换行、
+    `Iter time:` 与数值之间换行）——regex 必须 `[Tt]ime:\s*\n?\s*([0-9.]+)s` 跨行；
+    MVP 两段日志拼写是 `Forwad`、2Xplat 是 `Forward`（`For(?:wa|wo)rd` 兼容）；
+    dmon CSV 表头以 `#` 注释起、fb 在第 8 列。脚本见 `canada_h100/parse_8card_smoke.py`、
+    `stat_8card_times.py`。
+
+
