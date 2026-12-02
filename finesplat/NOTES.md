@@ -344,8 +344,18 @@ context images V×3×224×224
     **随机替换成别的场景**（指标看着正常但身份全错）。必须包装层做 ema 键集对拍 +
     输出场景 ID 逐一致核对。另：`prune_mode` 只在 `eval_prune.py` 生效，主推理入口
     传了等于没传。
-15. **官方 140 test 场景有 6 个上游 zip 本身不可用**（5 缺 transforms.json、1 缺 319 png），
-    HF 重下也补不了；评测按 134/140 口径报，逐场景列表可回查 `test_raw_coverage.json`。
+15. **官方 140 test 场景有 6 个上游 zip 本身不可用**，HF 重下也补不了。
+    **2026-12-02 逐层实测纠偏**（此前笼统记成"5 缺 transforms.json、1 缺 319 png"）：
+    典型样本 `1de58be5…` 的真实情况是 **zip 里 `transforms.json` 完好（283KB/319 帧/
+    内参+c2w 全有），但 `images_8/` 是空目录、图像文件数 0**，所以整个 zip 只有
+    **45002 字节**（正常场景 68–104 MB）；480P/960P 两个包同为 44K。
+    **关键判据**：HF tree API 查到的 `size=45002 / lfs.size=45002` 与本地逐字节一致
+    → **本地下载没问题，是上游样本本身残缺**，重下无意义（别再花时间试）。
+    查法：`curl -s "https://huggingface.co/api/datasets/DL3DV/DL3DV-ALL-480P/tree/main/8K"`
+    里按 path 找该 id 看 size；或 `python3 -c "import zipfile;..."` 数 `namelist` 里
+    的真实图像条目（`endswith('.png')`），**不要只数目录条目**——空目录在 `-l` 里也占一行。
+    评测按 134/140 口径报，逐场景列表可回查 `test_raw_coverage.json`。
+    32→31 的协议处置见 `finesplat/protocols/monitor31.md`。
 
 ### 8e. 日志解析
 
