@@ -60,8 +60,17 @@ run_train() {  # $1=tag $2=yaml
 run_train A   "$WORK/resume_A.yaml"
 run_train B1  "$WORK/resume_B1.yaml"
 echo "===== B2 via resume wrapper $(date -Is) ====="
+# 再审 P1-4：wrapper（exec torchrun）的真实退出码必须落盘 B2.exit 供判定，
+# 且不能依赖 set -e 的即时退出——先捕获 rc、写文件，再决定继续或失败。
+set +e
 PYBIN="$PYBIN" NPROC=1 bash "$WRAPPER" "$MVP_ROOT" train_stage3.py "$WORK/resume_B2.yaml" \
-    > "$WORK/B2.log" 2>&1 || { echo "B2 wrapper failed"; tail -20 "$WORK/B2.log"; exit 1; }
+    > "$WORK/B2.log" 2>&1
+B2_RC=$?
+set -e
+echo "$B2_RC" > "$WORK/B2.exit"
+grep -E "RESUME from step|FRESH init|REFUSE" "$WORK/B2.log" > "$WORK/B2.resume_mode.txt" 2>/dev/null || true
+echo "B2 wrapper rc=$B2_RC (written to B2.exit)"
+[ "$B2_RC" = "0" ] || tail -20 "$WORK/B2.log"
 tail -2 "$WORK/B2.log"
 
 # 判定段独立成 compare_resume_ckpts.py：

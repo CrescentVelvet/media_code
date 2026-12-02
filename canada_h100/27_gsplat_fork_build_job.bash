@@ -8,13 +8,16 @@
 #SBATCH --time=02:00:00
 #SBATCH --output=/data/00950754/logs/gsplat_build_%j.out
 # 27 号：修 finesplat env 的 gsplat——README 要求装 QitaoZhao/gsplat fork，
-#   现装的是 PyPI 1.5.3（API 不同：projection_ewa_3dgs_fused_fwd vs 旧符号）。
-#   步骤：备份现 gsplat -> 卸 -> clone fork(main) -> pip install --no-build-isolation
-#   -> 符号检查 + 无 GPU 断言的导入冒烟（真正渲染在 26 号评测作业复跑）
+#   现装的是 PyPI 1.5.3（fork 基于 1.4.0，Python API 与官方调用参数不匹配，
+#   且 rasterization 内部依赖的 C 符号家族不同：fork 1.4.0 = fully_fused_*，
+#   PyPI 1.5.x 才有 projection_ewa_3dgs_*——探针断言必须对准 fork 的真实符号，
+#   断 PyPI 侧符号会「构建成功却假失败」，2026-12-02 再审 P2 实证）。
+#   步骤：备份现 gsplat -> 卸 -> clone fork -> pip install --no-build-isolation
+#   -> 符号检查 + 导入冒烟（真正的 GPU render/backward 在 26 号作业前置门验证）
 #   v2：计算节点无系统 CUDA，metadata 阶段 CUDAExtension 因 CUDA_HOME 未设直接抛错
 #   （setup.py:94 -> _join_cuda_home）。finesplat env 自带 conda-cuda-toolkit 12.6
 #   （bin/nvcc + targets/x86_64-linux），设 CUDA_HOME=env 根、PATH 前置 env/bin。
-set -u
+set -u -o pipefail
 export CUDA_HOME=/data/00950754/envs/finesplat
 export PATH="$CUDA_HOME/bin:$PATH"
 # conda cuda-toolkit 解包后 CUDA 头只在 targets/x86_64-linux/include，
@@ -62,16 +65,26 @@ if [ ! -f gsplat/cuda/csrc/third_party/glm/glm/glm.hpp ]; then
 fi
 ls gsplat/cuda/csrc/third_party/glm/glm/glm.hpp || { echo GLM_MISSING; exit 4; }
 echo "fork commit: $(git rev-parse HEAD) branch: $(git rev-parse --abbrev-ref HEAD)"
-grep -rn "projection_ewa_3dgs_fused_fwd" cpp_extension/src gsplat 2>/dev/null | head -3
+# fork 1.4.0 commit daad91d 的 CUDA 入口是 fully_fused_projection（ext.cpp 25 个 m.def），
+# projection_ewa_3dgs 是 PyPI 1.5.x 的符号家族，fork 里没有——断言用它会假失败。
+grep -n "fully_fused_projection_fwd" gsplat/cuda/csrc/ext.cpp 2>/dev/null | head -2
+set -o pipefail
 "$PIPV" install . --no-build-isolation -v 2>&1 | tail -15
-echo "PIP_EXIT=$?"
+echo "PIP_EXIT=${PIPESTATUS[0]}"
+[ "${PIPESTATUS[0]}" = "0" ] || { echo "PIP_INSTALL_FAIL"; exit 5; }
 
 "$PYP" - <<'PYEOF'
 import torch
 from gsplat.cuda._backend import _C
 assert _C is not None, "backend None"
 print("loaded:", _C)
-assert hasattr(_C, "projection_ewa_3dgs_fused_fwd"), "missing fork symbol"
-print("symbol ok")
+assert hasattr(_C, "fully_fused_projection_fwd"), "missing fork symbol fully_fused_projection_fwd"
+assert hasattr(_C, "fully_fused_projection_bwd"), "missing fork symbol fully_fused_projection_bwd"
+assert hasattr(_C, "rasterize_to_pixels_fwd"), "missing rasterize_to_pixels_fwd"
+import gsplat
+print("gsplat", gsplat.__version__, "from", gsplat.__file__)
+print("symbol ok (fork 1.4.0 exports)")
 PYEOF
-echo "SYMBOL_EXIT=$?"
+rc=$?
+echo "SYMBOL_EXIT=$rc"
+[ "$rc" = "0" ] || { echo "SYMBOL_PROBE_FAIL"; exit "$rc"; }

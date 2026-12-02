@@ -324,10 +324,13 @@ context images V×3×224×224
 
 12. **finesplat env 的 gsplat 装错了来源**。现象：官方推理报 `No CUDA toolkit found.
     gsplat will be disabled`，随后 rasterization 全挂。**根因**：FineSplat README 第 4 步
-    要求 `pip install git+https://github.com/QitaoZhao/gsplat.git`（作者 fork），
-    我们装的是 PyPI 1.5.3。**注意**：fork 与 PyPI 的 csrc 符号不兼容
-    （fork 有 `projection_ewa_3dgs_fused_fwd`，PyPI 没有）——把 twoxplat（PyPI 1.4.0）
-    编译好的 `csrc.so` 拷过去会**加载成功但符号缺失**，比直接报错更阴。
+    要求 `pip install git+https://github.com/QitaoZhao/gsplat.git`（作者 fork，commit
+    daad91d，基于 1.4.0），我们装的是 PyPI 1.5.3。**符号归因更正（再审 P2 实证）**：
+    此前"fork 一定有 `projection_ewa_3dgs_fused_fwd`、PyPI 没有"写反了方向——拉 fork
+    ext.cpp 确认其导出 25 个符号、**没有** ewa 家族（ewa 是 PyPI 1.5.x 引入的），fork
+    的入口是 `fully_fused_projection_fwd/bwd`。用 ewa 符号做探针会把**成功的构建判成假
+    失败**（27 号作业 SYMBOL_EXIT=1 即此坑，构建实际已完成）。跨版本拷 `.so` 仍不可取：
+    Python 侧 `rasterization()` 与 C 符号家族必须同版本配套。
 13. **计算节点编译 fork 的三连坑**（同一个 27 号作业修了三轮）：
     ① `CUDA_HOME` 未设 → setup.py `CUDAExtension` 在 **metadata 阶段**就抛
     （不是编译阶段，`pip -v | tail -15` 还会把 traceback 截掉——排错先手动

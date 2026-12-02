@@ -2,26 +2,36 @@
 # -*- coding: utf-8 -*-
 """Stage-1 评测闭环包装器（执行计划"评测闭环"关卡）。
 
-流程（对应 STAGE1_EXECUTION_PLAN.md 评测入口核对要点 1-5）：
-  1. 前置校验：ckpt 文件显式存在；torch.load 后检查 ema 键与参照（官方
-     stage1_224res.pt 的 ema 键集）完全一致——官方 load_ckpt 是 strict=False
-     且失败只 print None 不退出，本包装替它把关，失败即非零退出。
-  2. 评测数据校验：test_scenes 各场景 <root>/test/<id>/opencv_cameras.json
-     存在，逐场景核对 fixture（eval_ctxN_tgt8.json）帧数足够；不合格场景
-     进缺失清单（默认剔除出本次评测集并披露，--strict 时直接失败）。
-  3. 官方推理：cwd=FineSplat repo，跑 src.commands.inference_finesplat，
-     覆盖 data.root/split/scene_list/json_path、inference.ckpt_path、
-     inference.checkpoint.ckpt_path=''、inference.out_dir/run/ckpt_tag、
-     协议开关（camera_mode/pose_optimization/prune）。
-  4. 身份核对：out_dir 下 per-scene 目录集合 == 评测集场景集合（官方
-     dataset 读取失败会随机替换场景，只能靠这里抓重复/缺失，不能按文件数）。
-  5. 报告：逐场景指标 + scene mean + 失败列表 + 配置/权重/fixture hash，
-     写 report.json；任何一步失败 → 非零退出并写明原因，不伪装成功。
+对应 STAGE1_EXECUTION_PLAN.md 评测入口核对要点 1-5，并修复 2026-12-02 再审
+P1/P2 三处判定漏洞：
+  - P1-2：按官方真实 schema 读指标（metric_utils._save_metrics 写的是
+    {"summary":{scene_name,psnr,lpips,ssim}, "per_view":[{view,psnr,lpips,ssim}]}，
+    不是顶层 psnr/ssim/lpips）。每 scene 的 summary 三指标齐全且有限、per_view
+    非空且每 target 三指标有限、per_view 的 view ID 集合 == fixture target 集合，
+    才计入成功；缺指标/非有限/身份不符 → 判失败，不"剩余样例平均"蒙混。
+  - P1-3：先保留原始逐目录记录（dir→summary.scene_name）再做唯一性检查，
+    再汇总——重复 scene 必被发现（原版 res[scene]=覆盖后再查 dict key，逻辑上
+    查不出）。每轮写**唯一**运行目录（含 ckpt/protocol/fixture hash + 时间戳），
+    旧目录内容绝不作为本轮结果；报告锁定权重/协议/fixture hash。默认剔除坏场景
+    会使 monitor32→31，故 report 记 complete=False 并显式标为不完整，需 --strict
+    或补齐数据才算正式固定协议通过。
+  - P2-2：fail() 在任何检查之前先建立运行身份与报告目录（原版 out_base_run
+    在第 231 行才赋值，早期失败抛 NameError 无法落盘）；ckpt 存在性检查先于 hash，
+    缺文件不抛异常。
 
-用法示例（H100 上）：
+官方通路两处静默坑仍由本包装把关（要点 2/3/4）：
+  - inference.checkpoint.ckpt_path=null（否则默认 FineSplat Stage-2 覆盖 Stage-1）
+  - 替官方 strict=False + load_ckpt 失败仅 print(None) 把关：torch.load 后比对
+    ema 键集 == 官方 stage1_224res.pt，不符即非零退出。
+  - 官方 dataset 读失败随机换场景 → 逐 scene/frame 身份核对抓重复/缺失。
+  - prune 只在 eval_prune 生效（要点 5），official 协议走 eval_prune。
+
+用法示例（H100 上，env python 需含 torch）：
   python evaluate_stage1.py --repo /data/00950754/repos/FineSplat \
-    --ckpt /path/stage1_224res.pt --ref-ckpt /data/00950754/repos/FineSplat/pretrained_weights/train/stage1_224res.pt \
-    --protocol main --views 6 --scene-set monitor32 --out-base /data/00950754/output/stage1_eval
+    --ckpt <具体.pt 文件> --ref-ckpt <repo>/pretrained_weights/train/stage1_224res.pt \
+    --data-root /data/sata/00950754/dl3dv/dl3dv_480_fs \
+    --protocol main --views 6 --scene-set monitor32 \
+    --out-base /data/00950754/output/stage1_eval
 """
 import argparse
 import csv
@@ -44,17 +54,32 @@ PROTOCOLS = {
     "official": dict(camera_mode="pred_pose_pred_intr", pose_optimization=True,
                      prune=True),
 }
+METRICS = ("psnr", "lpips", "ssim")
 
 
-def sha256(path: str, nbytes: int = 0) -> str:
+def sha256_full(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
-        if nbytes:
-            h.update(f.read(nbytes))
-        else:
-            for chunk in iter(lambda: f.read(1 << 20), b""):
-                h.update(chunk)
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
     return h.hexdigest()
+
+
+def sha256_partial(path: str, head: int = 16 << 20) -> str:
+    """大 ckpt 身份 hash：文件大小 + 首/尾各 head 字节。避免对 23GB 全量哈希。"""
+    h = hashlib.sha256()
+    size = os.path.getsize(path)
+    h.update(str(size).encode())
+    with open(path, "rb") as f:
+        h.update(f.read(head))
+        if size > 2 * head:
+            f.seek(-head, os.SEEK_END)
+            h.update(f.read(head))
+    return h.hexdigest()
+
+
+def is_finite(v) -> bool:
+    return isinstance(v, (int, float)) and v == v and abs(v) != float("inf")
 
 
 def load_fixture(json_path: str) -> dict:
@@ -63,7 +88,7 @@ def load_fixture(json_path: str) -> dict:
     return d if isinstance(d, dict) else {it["scene_name"]: it for it in d}
 
 
-def check_scenes(root: str, ids: list, fixture: dict, views: int) -> tuple[list, list]:
+def check_scenes(root: str, ids: list, fixture: dict) -> tuple[list, list]:
     """返回 (合格场景, [(id, 原因)])。帧数需 >= max(context∪target)+1。"""
     ok, bad = [], []
     for sid in ids:
@@ -122,27 +147,62 @@ def run_official_infer(repo: str, cfg: str, ckpt: str, out_dir: str,
     return p.returncode
 
 
-def collect_metrics(out_dir: str) -> dict:
-    """读 per-scene metrics.json，返回 {scene: {psnr,ssim,lpips}}。"""
-    res = {}
+def collect_metrics(out_dir: str) -> list:
+    """扫描 per-scene 目录，返回**原始逐目录记录**（不做 key 折叠，供唯一性检查）。
+
+    每条：{dir, scene, has_summary, metrics:{psnr,lpips,ssim|None}, views:[...],
+    per_view_ok: bool, issues:[...]}。metrics 缺失/非有限不在此处报错，交由判定段。
+    """
+    recs = []
+    if not os.path.isdir(out_dir):
+        return recs
     for d in sorted(os.listdir(out_dir)):
-        mjp = os.path.join(out_dir, d, "metrics.json")
-        if not os.path.isdir(os.path.join(out_dir, d)) or not os.path.isfile(mjp):
+        sub = os.path.join(out_dir, d)
+        mjp = os.path.join(sub, "metrics.json")
+        if not os.path.isdir(sub) or not os.path.isfile(mjp):
             continue
         m = re.fullmatch(r"\d+_(.+)", d)
-        if not m:
+        dir_scene = m.group(1) if m else d
+        rec = {"dir": d, "scene": dir_scene, "has_summary": False,
+               "metrics": {}, "views": [], "per_view_ok": False, "issues": []}
+        try:
+            with open(mjp, encoding="utf-8") as f:
+                mm = json.load(f)
+        except Exception as e:  # noqa: BLE001
+            rec["issues"].append(f"metrics.json unreadable: {e}")
+            recs.append(rec)
             continue
-        with open(mjp, encoding="utf-8") as f:
-            mm = json.load(f)
-        scene = mm.get("scene_name", m.group(1))
-        vals = {}
-        for k in ("psnr", "ssim", "lpips"):
-            for kk, vv in mm.items():
-                if kk.lower() == k and isinstance(vv, (int, float)):
-                    vals[k] = float(vv)
-                    break
-        res[scene] = vals
-    return res
+        summ = mm.get("summary")
+        if not isinstance(summ, dict):
+            rec["issues"].append("no 'summary' block (unexpected schema)")
+            recs.append(rec)
+            continue
+        rec["has_summary"] = True
+        # summary.scene_name 必须与目录后缀一致（交叉核对身份）
+        sname = summ.get("scene_name")
+        if sname and sname != dir_scene:
+            rec["scene"] = sname
+            rec["issues"].append(f"summary.scene_name {sname!r} != dir {dir_scene!r}")
+        for k in METRICS:
+            v = summ.get(k)
+            rec["metrics"][k] = float(v) if is_finite(v) else None
+            if rec["metrics"][k] is None:
+                rec["issues"].append(f"summary.{k} missing/non-finite")
+        pv = mm.get("per_view")
+        if not isinstance(pv, list) or not pv:
+            rec["issues"].append("per_view empty/missing")
+        else:
+            views, pv_bad = [], 0
+            for it in pv:
+                views.append(it.get("view"))
+                if not all(is_finite(it.get(k)) for k in METRICS):
+                    pv_bad += 1
+            rec["views"] = views
+            rec["per_view_ok"] = pv_bad == 0
+            if pv_bad:
+                rec["issues"].append(f"{pv_bad} per_view entries with non-finite metrics")
+        recs.append(rec)
+    return recs
 
 
 def main() -> int:
@@ -165,47 +225,86 @@ def main() -> int:
     ap.add_argument("--out-base", required=True)
     ap.add_argument("--label", default="", help="报告子目录名（默认权重文件 stem）")
     ap.add_argument("--strict", action="store_true",
-                    help="存在不合格场景即失败（默认剔除并披露）")
+                    help="存在不合格场景即失败（默认剔除并标 incomplete）")
     args = ap.parse_args()
 
     tag = args.label or os.path.splitext(os.path.basename(args.ckpt))[0]
     proto = PROTOCOLS[args.protocol]
+    started = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+    # ---- P2-2：先建立运行身份目录，任何 fail() 都能落盘报告 ----
+    # 唯一运行目录含 ckpt/protocol hash 前缀 + 时间戳，杜绝复用旧目录。
+    proto_sig = (f"{proto['camera_mode']}_e{int(proto['pose_optimization'])}"
+                 f"p{int(proto['prune'])}")
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    # ckpt 存在性/类型先判（缺文件不让 sha256 抛栈）
+    if os.path.isdir(args.ckpt):
+        ckpt_hash = "DIR"
+    elif not os.path.isfile(args.ckpt):
+        ckpt_hash = "MISSING"
+    else:
+        ckpt_hash = sha256_partial(args.ckpt)
+    # 固定协议参照：先建 identity（不含 hash 也可，fail 需目录）
+    identity = f"run_{stamp}_{(ckpt_hash[:8] if len(ckpt_hash) == 64 else 'bad')}"
+    out_base_run = os.path.join(args.out_base, args.protocol,
+                                f"{args.views}v", tag, identity)
+    os.makedirs(out_base_run, exist_ok=True)
+
     report = {
-        "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "ckpt": args.ckpt, "ckpt_sha256": sha256(args.ckpt),
-        "protocol": args.protocol, "views": args.views, "proto": proto,
-        "fail_reasons": [],
+        "started": started,
+        "ckpt": args.ckpt, "ckpt_sha256_head_tail": ckpt_hash,
+        "protocol": args.protocol, "protocol_sig": proto_sig,
+        "views": args.views, "proto": proto,
+        "run_dir": out_base_run, "label": tag,
+        "status": "running", "fail_reasons": [],
     }
 
-    def fail(reason: str) -> int:
-        report["fail_reasons"].append(reason)
-        report["status"] = "failed"
-        os.makedirs(out_base_run, exist_ok=True)
-        with open(os.path.join(out_base_run, "report.json"), "w",
-                  encoding="utf-8", newline="\n") as f:
+    def write_report() -> None:
+        tmp = os.path.join(out_base_run, "report.json.tmp")
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             json.dump(report, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, os.path.join(out_base_run, "report.json"))
+
+    def fail(reason: str) -> int:
+        report.setdefault("fail_reasons", []).append(reason)
+        report["status"] = "failed"
+        report["ended"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        try:
+            write_report()
+        except Exception as e:  # noqa: BLE001
+            print(f"report write failed: {e}", file=sys.stderr)
         print(f"EVAL_FAILED: {reason}")
         return 2
 
     # ---- 1. ckpt 结构 + ema 键集校验（替官方 strict=False 把关）----
     import torch  # noqa: PLC0415  (env python 才有 torch)
-    if os.path.isdir(args.ckpt):  # 要点 1：禁目录
-        return fail("ckpt is a directory; explicit file required")
-    ck = torch.load(args.ckpt, map_location="cpu", weights_only=True)
-    if "ema" not in ck:
-        return fail(f"ckpt has no 'ema' key (top={list(ck)[:8]})")
+    if ckpt_hash == "DIR":
+        return fail("ckpt is a directory; explicit file required (要点1)")
+    if ckpt_hash == "MISSING":
+        return fail(f"ckpt file not found: {args.ckpt}")
+    if not os.path.isfile(args.ref_ckpt):
+        return fail(f"ref-ckpt not found: {args.ref_ckpt}")
+    try:
+        ck = torch.load(args.ckpt, map_location="cpu", weights_only=True)
+    except Exception as e:  # noqa: BLE001
+        return fail(f"torch.load ckpt failed: {e}")
+    if not isinstance(ck, dict) or "ema" not in ck:
+        return fail(f"ckpt has no 'ema' key (top={list(ck)[:8] if isinstance(ck,dict) else type(ck)})")
     ref = torch.load(args.ref_ckpt, map_location="cpu", weights_only=True)["ema"]
     ks, kr = set(ck["ema"]), set(ref)
     if ks != kr:
         return fail(f"ema keys != official reference: "
                     f"missing={sorted(kr - ks)[:5]} extra={sorted(ks - kr)[:5]}")
     report["ema_keys"] = len(ks)
-    report["step"] = ck.get("param_update_step", ck.get("step", "?"))
+    report["step"] = ck.get("param_update_step", ck.get("fwdbwd_pass_step",
+                                                        ck.get("step", "?")))
     print(f"ckpt ok: {len(ks)} ema keys, step={report['step']}")
 
     # ---- 2. 评测集构建与数据校验 ----
     test_scenes = args.test_scenes or os.path.join(
         args.repo, "src/data/DL3DV/test_scenes.txt")
+    if not os.path.isfile(test_scenes):
+        return fail(f"test_scenes.txt not found: {test_scenes}")
     with open(test_scenes, encoding="utf-8") as f:
         all_ids = sorted(l.strip() for l in f if l.strip())
     if args.scene_set == "monitor32":
@@ -216,21 +315,26 @@ def main() -> int:
     else:
         with open(args.scene_set, encoding="utf-8") as f:
             want = sorted(l.strip() for l in f if l.strip())
-    fixture = load_fixture(os.path.join(
-        args.repo, f"src/data/DL3DV/eval_ctx{args.views}_tgt8.json"))
-    good, bad = check_scenes(args.data_root, want, fixture, args.views)
+    fixture_path = os.path.join(args.repo,
+                                f"src/data/DL3DV/eval_ctx{args.views}_tgt8.json")
+    if not os.path.isfile(fixture_path):
+        return fail(f"fixture not found: {fixture_path}")
+    report["fixture_sha256"] = sha256_full(fixture_path)
+    fixture = load_fixture(fixture_path)
+    good, bad = check_scenes(args.data_root, want, fixture)
     report["scenes_wanted"] = len(want)
     report["scenes_usable"] = len(good)
-    report["scenes_rejected"] = bad[:20]
+    report["scenes_rejected"] = bad[:40]
+    report["complete_protocol"] = (len(good) == len(want))
     print(f"scenes: want={len(want)} usable={len(good)} rejected={len(bad)}")
     for b in bad[:10]:
         print(f"  REJECT {b[0][:16]}… {b[1]}")
-    if not good or (bad and args.strict):
+    if not good:
         return fail(f"usable scenes {len(good)}/{len(want)}")
+    if bad and args.strict:
+        return fail(f"--strict: {len(bad)} scenes rejected "
+                    f"(usable {len(good)}/{len(want)}) — 协议不完整")
 
-    out_base_run = os.path.join(args.out_base, args.protocol,
-                                f"{args.views}v", tag)
-    os.makedirs(out_base_run, exist_ok=True)
     scene_list_path = os.path.join(out_base_run, "scene_ids.txt")
     with open(scene_list_path, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(good) + "\n")
@@ -240,53 +344,93 @@ def main() -> int:
     log_path = os.path.join(out_base_run, "inference.log")
     t0 = time.time()
     rc = run_official_infer(args.repo, cfg, args.ckpt, out_base_run,
-                            args.data_root, scene_list_path,
-                            os.path.join(args.repo,
-                                         f"src/data/DL3DV/eval_ctx{args.views}_tgt8.json"),
+                            args.data_root, scene_list_path, fixture_path,
                             args.views, proto, log_path, [])
     report["infer_rc"] = rc
     report["infer_seconds"] = round(time.time() - t0, 1)
     print(f"infer rc={rc} in {report['infer_seconds']}s (log: {log_path})")
 
-    # ---- 4. 身份核对（抓官方 dataset 随机替换场景）----
+    # ---- 4. 身份核对（P1-3：先看原始逐目录，再查重复，再查覆盖）----
     # eval_prune 的结果在 <out_dir>/step4_prune/ 下一层
     metrics_root = (os.path.join(out_base_run, "step4_prune")
                     if proto["prune"] else out_base_run)
-    metrics = collect_metrics(metrics_root) if os.path.isdir(metrics_root) else {}
-    got = list(metrics.keys())
-    dup = sorted({s for s in got if got.count(s) > 1})
-    missing = sorted(set(good) - set(got))
-    report["scenes_evaluated"] = len(set(got))
+    recs = collect_metrics(metrics_root)
+    raw_scenes = [r["scene"] for r in recs]
+    # 重复：同一 scene 出现在多个目录（原版折叠后查不出）
+    dup = sorted({s for s in raw_scenes if raw_scenes.count(s) > 1})
+    got = set(raw_scenes)
+    missing = sorted(set(good) - got)
+    unexpected = sorted(got - set(good))
+    report["dirs_with_metrics"] = len(recs)
     report["duplicate_scenes"] = dup
-    report["missing_scenes"] = missing[:20]
+    report["missing_scenes"] = missing[:40]
+    report["unexpected_scenes"] = unexpected[:40]
+
     if rc != 0:
         return fail(f"inference exit {rc}")
-    if dup or missing or set(got) != set(good):
-        return fail(f"identity check: dup={dup[:3]} missing={len(missing)}")
+    if dup:
+        return fail(f"duplicate scene dirs: {dup[:5]}")
+    if missing:
+        return fail(f"{len(missing)} good scenes produced no metrics "
+                    f"(e.g. {missing[:3]}) — 推理未覆盖/随机替换")
+    if unexpected:
+        return fail(f"scenes not in eval set produced metrics: {unexpected[:5]} "
+                    "— 身份不符（疑随机替换）")
 
-    # ---- 5. 报告 ----
-    per = {s: metrics[s] for s in good}
+    # ---- 5. 指标 schema/有限性/帧身份判定（P1-2）----
+    per_scene = {}
+    metric_fail = []
+    for r in recs:
+        s = r["scene"]
+        if not r["has_summary"] or any(r["metrics"].get(k) is None for k in METRICS):
+            metric_fail.append(f"{s[:12]}:{'no summary' if not r['has_summary'] else 'summary non-finite'}")
+            continue
+        # per_view 的 view 集合必须与 fixture target 集合一致
+        tgt = set(fixture[s]["target"])
+        views = set(r["views"])
+        if views != tgt:
+            metric_fail.append(f"{s[:12]}:per_view views {sorted(views)[:3]}… "
+                               f"!= fixture target {sorted(tgt)[:3]}…")
+            continue
+        if not r["per_view_ok"]:
+            metric_fail.append(f"{s[:12]}:per_view non-finite metric entry")
+            continue
+        if r["issues"]:
+            # 有目录级身份不符等 issue 但未致命的，记录并计入不合格
+            metric_fail.append(f"{s[:12]}:{r['issues'][0]}")
+            continue
+        per_scene[s] = dict(r["metrics"])
+    if metric_fail:
+        report["scene_metric_failures"] = metric_fail[:40]
+        return fail(f"{len(metric_fail)} scenes failed metric/schema/identity "
+                    f"check (e.g. {metric_fail[:3]})")
+
+    # ---- 6. 报告（全绿才 succeeded）----
     mean = {}
-    for k in ("psnr", "ssim", "lpips"):
-        vs = [v[k] for v in per.values() if k in v]
-        if vs:
-            mean[k] = sum(vs) / len(vs)
+    for k in METRICS:
+        vs = [v[k] for v in per_scene.values()]
+        mean[k] = sum(vs) / len(vs)
     report["status"] = "succeeded"
     report["mean"] = mean
-    report["per_scene"] = per
+    report["n_scenes"] = len(per_scene)
+    report["per_scene"] = per_scene
+    report["incomplete_note"] = ("" if report["complete_protocol"] else
+                                 f"monitor 集实际 {len(good)}/{len(want)}，非完整固定协议")
     report["ended"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-    with open(os.path.join(out_base_run, "report.json"), "w",
-              encoding="utf-8", newline="\n") as f:
-        json.dump(report, f, ensure_ascii=False, indent=2)
+    write_report()
     with open(os.path.join(out_base_run, "per_scene.csv"), "w",
               encoding="utf-8", newline="\n") as f:
         w = csv.writer(f)
-        w.writerow(["scene", "psnr", "ssim", "lpips"])
+        w.writerow(["scene", "psnr", "lpips", "ssim"])
         for s in good:
-            m = per[s]
-            w.writerow([s, m.get("psnr", ""), m.get("ssim", ""), m.get("lpips", "")])
+            m = per_scene[s]
+            w.writerow([s, m.get("psnr", ""), m.get("lpips", ""), m.get("ssim", "")])
+    note = "" if report["complete_protocol"] else " [INCOMPLETE protocol]"
     print(f"EVAL_OK mean={ {k: round(v, 4) for k, v in mean.items()} } "
-          f"n={len(good)} report={out_base_run}/report.json")
+          f"n={len(per_scene)}{note} report={out_base_run}/report.json")
+    # 协议不完整时非零退出（防被当正式通过），但报告已 succeeded 明细
+    if not report["complete_protocol"] and args.strict:
+        return 3
     return 0
 
 
