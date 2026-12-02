@@ -53,12 +53,24 @@ s1_sfm 只缺 2 例：case6（近纯旋转，SfM 仅注册 2/10 帧）、case14�
 
 - `hisilicon_bench/05_four_way_stats.py`：只读 `summary_<tag>.csv` 做四模型总表 + 6 组成对 + 3 组净贡献 + 缺位清单。
 - `hisilicon_bench/06_sfm_outliers.py`：逐 case 四方表（按海思降序）+ sfm 相对 DA3/竞品位姿差值排序 + 「剔除最差 k 例后均值」。
+- `hisilicon_bench/07_make_case_pages.py`：逐 case 出定性对比图 `pcase_<case>.jpg`（2400×1200，3 视角 × 5 列 + 右侧 PSNR 面板）。
+- `hisilicon_bench/08_gen_case_slides.py`：按 case 编号生成 34 个 slide DSL（`p01..p34.slide`），只摆图 + 标 PSNR。
 
 ### 产物（本轮更新）
 
 - CSV：`summary_{hisi,fs_s1_p,fs_s1_np,fs_s1_sfm}.csv`、`_batch_s1_sfm_summary.csv`
-- 图：`figures/cmp_<case>.png`（**5 列** 34 张）、`grid_*.png`（4 张）、`psnr_curves.png`（**四线**）
-- PPT：`D:\ppt\20261202-海思vsFineSplat渲染质量对比.pptx`（**11 页**），源码 `D:\ppt\_src\20261202-海思vsFineSplat渲染质量对比\`
+- 图：`figures/cmp_<case>.png`（**5 列** 34 张）、`grid_*.png`（4 张）、`psnr_curves.png`（**四线**）、`pcase_<case>.jpg`（**逐样例页** 34 张）
+- PPT：`D:\ppt\20261202-海思vsFineSplat渲染质量对比.pptx`（**45 页** = 定量 7 页 + 逐样例 34 页 + 汇总 4 页），源码 `D:\ppt\_src\20261202-海思vsFineSplat渲染质量对比\`
+
+### 逐样例定性页（本会话新增）
+
+用户要求「每个样例挑选三张图，对比输入 GT 图、海思竞品、FineSplat 三种模式，每个样例一页，只摆图 + 写 PSNR」。
+
+- 版式：1280×720，标题 `case N　海思 XX.XX dB` + 右上三档 PSNR，主体 1120×560 图（`objectFit: contain`），底部单行口径说明。
+- 图内：5 列 = GT | 海思 | s1_p | s1_sfm | s1_np，3 行 = view 00 / 04 / 08（**都是输入视角，非新视角合成**）。
+- 页序：01-07 原样 → p01-p34（case 1..34，按编号而非海思排名）→ 08-11 顺延为 P42-P45。
+- 抽样标注：海思排名第 1 的 case6 写「海思 34 例中最高」，第 34 的 case16 写「最低」（该例 FineSplat 最佳变体 17.61 **反超**海思 17.59 达 +0.02 dB，是唯一一例）。
+- ⚠️ 踩坑：`07_make_case_pages.py` 面板底部原先重复 `d.text` 两行（y=1136 / 1138），渲染成糊字，已合并为一行。
 
 ---
 

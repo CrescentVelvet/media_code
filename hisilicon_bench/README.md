@@ -78,7 +78,13 @@ MODEL=fs_s1_sfm bash 02_run_batch.sh     # 走 s1_sfm 的 PLY + s1_sfm 的 camer
 # 生成 PPT 素材：单 case 对比图 / 全 case 总览 / 多线曲线
 python 03_make_figures.py
 OUT=.../figures/psnr_curves.png python 04_psnr_curve.py
+
+# 定性对比：每 case 一张 3 视角 x 5 列对比图 + 一页 slide DSL
+python 07_make_case_pages.py     # -> figures/pcase_<case>.jpg（2400x1200，34 张）
+python 08_gen_case_slides.py     # -> D:\ppt\_src\...\slides\p01..p34.slide
 ```
+
+`07_make_case_pages.py` 的 `VIEWS` 默认 `0,4,8`，`CASES` 可指定单个 case 重出图；图内已带右侧 PSNR 面板（每模型一条 + Δ vs 海思），PPT 里只摆图不写长文。
 
 `02_run_batch.py` 的 `status` 列区分三种情况：`ok` 正常、`missing` 该模型没有这个 case 的 PLY（如 case6 无 SfM）、`failed` 有 PLY 但渲染失败（真 bug）。
 
@@ -86,6 +92,9 @@ OUT=.../figures/psnr_curves.png python 04_psnr_curve.py
 
 `/mnt/d/output/results/hisilicon_bench/<tag>/<case>/`：`render/` 渲染图、`compare/` 渲染|GT 对比、`psnr.json`；
 汇总 `summary_<tag>.csv`（per-case mean/min PSNR）。
+
+`figures/` 下的 PPT 素材：`cmp_<case>.png`（5 列横向对比）、`grid_*.png`（全 case 首视角总览）、
+`psnr_curves.png`（四线逐 case 曲线）、`pcase_<case>.jpg`（**逐样例页用**，3 视角 × 5 列 + PSNR 面板）。
 
 ## Roadmap
 
