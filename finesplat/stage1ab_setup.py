@@ -398,22 +398,38 @@ def ensure_api_keys(mvp_root, check=False):
 def write_data_txt(data_txt, scene_json_list, scene_json_dir, check=False):
     if scene_json_list is None:
         return True  # 未要求
-    if check:
-        ok = os.path.isfile(data_txt)
-        n = sum(1 for _ in open(data_txt)) if ok else 0
-        print(f"{'✅' if ok else '❌'} data_path 清单: {data_txt}（{n} 行）")
-        return ok
+    # 先算出「按当前 scene 清单应该得到的清单内容」，让 --check 能比对内容而不仅是行数
     with open(scene_json_list, encoding="utf-8") as f:
         scenes = [ln.strip() for ln in f if ln.strip()]
-    lines = []
-    missing = []
+    lines, missing = [], []
     for s in scenes:
         p = os.path.join(scene_json_dir, s, "opencv_cameras.json")
         (lines if os.path.isfile(p) else missing).append(p if os.path.isfile(p) else s)
-    os.makedirs(os.path.dirname(data_txt), exist_ok=True)
+    expect = "\n".join(lines) + "\n"
+    expect_sha = hashlib.sha256(expect.encode("utf-8")).hexdigest()
+    if check:
+        ok = os.path.isfile(data_txt)
+        if not ok:
+            print(f"❌ 数据清单缺失: {data_txt}")
+            return False
+        with open(data_txt, encoding="utf-8") as f:
+            got = f.read()
+        same = got == expect
+        print(f"{'✅' if same else '❌'} 数据清单内容与 scene 清单一致: {data_txt}"
+              f"（期望 {len(lines)} 行 sha {expect_sha[:12]}）")
+        if not same:
+            got_lines = [l for l in got.splitlines() if l.strip()]
+            print(f"   实际 {len(got_lines)} 行；差异行数 "
+                  f"{abs(len(got_lines) - len(lines))}+")
+        if missing:
+            print(f"   ⚠️ 缺 opencv_cameras.json {len(missing)} 个，示例 {missing[:3]}")
+        return same and not missing
+    d = os.path.dirname(data_txt)
+    if d:
+        os.makedirs(d, exist_ok=True)
     with open(data_txt, "w", encoding="utf-8", newline="\n") as f:
-        f.write("\n".join(lines) + "\n")
-    print(f"✅ 已生成 {data_txt}：{len(lines)} 行，缺 json {len(missing)} 个")
+        f.write(expect)
+    print(f"✅ 已生成 {data_txt}：{len(lines)} 行 sha {expect_sha[:12]}，缺 json {len(missing)} 个")
     if missing:
         print(f"   缺失示例: {missing[:5]}")
     return len(missing) == 0
@@ -429,7 +445,17 @@ def main():
     ap.add_argument("--scene-json-list", default=None, help="逐行 scene_id 清单")
     ap.add_argument("--scene-json-dir", default=None, help="scene_id -> <dir>/<id>/opencv_cameras.json")
     ap.add_argument("--check", action="store_true", help="只核验不修改")
+    ap.add_argument("--only-data", action="store_true",
+                    help="只生成/核验数据清单（部署链在 setup 之外单独调，避免重复跑补丁）")
     args = ap.parse_args()
+
+    if args.only_data:
+        if not args.data_txt or not args.scene_json_list or not args.scene_json_dir:
+            ap.error("--only-data 需要 --data-txt / --scene-json-list / --scene-json-dir")
+        ok = write_data_txt(args.data_txt, args.scene_json_list, args.scene_json_dir,
+                            check=args.check)
+        print("== 数据清单就绪 ==" if ok else "== 数据清单有缺失 ==")
+        sys.exit(0 if ok else 1)
 
     ok = True
     ok &= deploy_mvp_offset(args.mvp_root, args.media_code_finesplat, check=args.check)

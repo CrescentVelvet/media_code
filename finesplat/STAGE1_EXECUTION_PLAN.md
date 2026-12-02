@@ -9,8 +9,9 @@
 > 改为「恢复瞬间逐张量对拍」并经 29 号作业 16 项验证、评测身份与聚合判据已修（19/19
 > 负例）、统一部署入口与冻结清单已落地、独立停止上限已实现并实证、
 > **8 卡三段串联自然退出与阶段衔接已通过（24 号作业 201393957）**、
-> **评测协议版本化为 monitor31（31 场景注册子集，不再阻塞）**。
-> 剩余：干净副本重建冻结清单、2Xplat 8 卡长程恢复；未完成前不放行正式长训。
+> **评测协议版本化为 monitor31（31 场景注册子集，不再阻塞）**、
+> **干净副本重建冻结清单已实测通过（32 号脚本，15/15 部署产物逐字节 SHA256 一致）**。
+> 剩余：2Xplat 8 卡长程恢复；未完成前不放行正式长训。
 
 ## WorkBuddy 执行交接：难点判断与工作方法纠正（2026-12-02）
 
@@ -125,17 +126,27 @@ wrapper 完成判定同读 stop_steps）。
 
 每项保存命令、源码版本、配置、结果路径和退出码；失败则保留失败记录，不能只留“通过”。
 
-- [ ] **代码/配置冻结**：三份上游 commit、media_code commit、适配补丁 SHA256、实际生效
+- [x] **代码/配置冻结**：三份上游 commit、media_code commit、适配补丁 SHA256、实际生效
   YAML、启动参数、依赖/编译版本留档；本机与服务器内容核对。所有训练语义差异逐项解释。
-  （2026-12-02 进行中：见 `finesplat/preflight/code_freeze_manifest.json`。
-  再审 W0 指出旧清单是旧快照、且 setup 未接入 EMA/stop-cap 补丁 → 本轮已补：
-  ① `finesplat/stage1_deploy.py` 统一入口把 setup → fix_ema_resume → patch_stop_cap
-  → 标记/AST 核验 → 恢复瞬间探针串成幂等链，`--check` 只读审计、`--selftest` 验证
-  「漏补丁必被检出」（正反例均 PASS）；服务器实测 `--stage both --skip-setup` 全绿，
-  9 项标记在位（含 2Xplat）。② `collect_freeze_manifest.py` 新增 `trainers` 段，
-  记录两仓 4 个生效 trainer 的 SHA256 + 补丁标记计数 + `ema_conditional` 语义标记，
-  使清单能证明「被验证过的就是这份源码」。**仍缺**：用清单在干净副本重建一次、
-  重生成 manifest 并核对现有工作副本哈希。）
+  （2026-12-02 **闭环**。清单 `finesplat/preflight/code_freeze_manifest.json`
+  （label=live，57 项全有 SHA、无 missing）：三仓 commit + 23 条补丁/判定/部署文件 +
+  4 个生效 trainer（SHA256 + 补丁标记计数 + `ema_conditional`）+ 3 份生效 YAML +
+  2 份数据清单（10347 行/SHA）+ FineSplat 10 个关键源文件（非 git 部署靠 SHA 冻结）+
+  3 套 env 版本 + 2 个大权重（全文件 SHA256）。
+  **干净副本重建已实测通过**（`canada_h100/32_freeze_rebuild.sh`，
+  报告 `/data/00950754/output/freeze_rebuild/freeze_rebuild_report.json`，
+  `FREEZE_REBUILD: PASS`）：按冻结 commit 从 GitHub 干净 clone
+  （MVP `a2030d43cd40`、2Xplat `40e7a224`、FineSplat `886513cc`）→ 统一部署链
+  `stage1_deploy.py --stage both --require-data-rebuild` → **15 个部署产物（含 5 个源码
+  修改、2 份清单、4 个 `.bak_stage1` 备份、`mvp_offset.py`）与现网逐字节 SHA256 全同**，
+  未复现 0 个；反向检查重建副本不多出任何脏文件；重建副本独立过 `--check`（9 项标记 +
+  AST）与 EMA 恢复探针（MVP/2Xplat 各 4/4 PASS，`--simulate-bug` 均被检出）。
+  11 个手工残留（`_probe_scene/`、`*_smoke.txt`、`*.bak_ckpt`）如实列出——说明现网
+  不是纯部署产物，但它们不参与训练语义。
+  ⚠️ 本轮同时发现：上游自带数据清单是 **MVP 9995 行去畸变子集 / 2Xplat 10350 行占位
+  前缀**，与正式 10347 行不同口径 → 部署链已强制 `--require-data-rebuild` 从
+  `train_scenes.txt` 确定性重建，否则干净副本会训错数据（NOTES 8g-27）。
+  判据自检 `--selftest` 6 类（含 CRLF 差异必判 DIFF）本机与服务器均 PASS（8g-30）。）
 - [ ] **数据完整**：10350 个官方 train ID 的缺少/额外/重复清单、与 test 零交集；图片与
   JSON 可读；短场景/坏数据不得静默换场景或缩训练集。无法补齐的差异作为阻塞报告。
   （2026-12-02 闭环：官方 train 10350 → 转换 10347 = 10350 - 3 上游残缺 zip
@@ -412,8 +423,8 @@ NaN/Inf、错误加载、数据/协议身份变化、DDP 不一致、不可恢�
   终步=30、LR 末值 3.800e-05≈理论 horizon=40 值 3.765e-05（horizon 未被改）、
   wrapper REFUSE rc=2。210K 主链 1-b 即用 train_steps=120000+stop_steps=85000。
   未配置 stop_steps 时意图保持原停止语义，尚未做完整数值回归，不称逐字节等价。
-  **仍缺：2Xplat/8卡同轮串联、干净上游统一部署、正式配置整体冻结清单
-  （code_freeze_manifest 补 w5/ema 补丁 SHA）**。）
+  **仍缺：2Xplat/8卡同轮串联、2Xplat 长程恢复**。干净上游统一部署与整体冻结清单
+  **已闭环**（见上方「代码/配置冻结」项，32 号脚本实测 15/15 逐字节一致）。）
 - [ ] a/b 原生 GT 相机评测器，固定官方 fixture。
 - [ ] c 完整 Stage-1 加载验证、官方基线与分协议评测器。
 - [ ] 原子 checkpoint、ready manifest、恢复状态、评测队列和报告汇总。

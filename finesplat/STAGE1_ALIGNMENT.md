@@ -1,5 +1,38 @@
 # FineSplat Stage-1 重训：官方一致性对齐记录
 
+## 2026-12-02 关「干净副本重建冻结清单」（W0 最后一项）
+
+**结论：通过。** 从 GitHub 按冻结 commit 干净 clone 三仓 → 统一部署链重建 →
+与现网工作副本逐文件 SHA256 对拍，**15 个部署产物全部一致、未复现 0 个**。
+
+| 项 | 证据 |
+|---|---|
+| clone commit | MVP `a2030d43cd40`、2Xplat `40e7a224`、FineSplat `886513cc` |
+| 部署入口 | `stage1_deploy.py --stage both --require-data-rebuild`（9 项标记 + AST 全绿） |
+| 逐字节一致 | 5 个源码修改 + 2 份数据清单 + 4 个 `.bak_stage1` + `mvp_offset.py` + 3 份 YAML |
+| 反向检查 | 重建副本 `git status -uall` 差集为空（不多打任何东西） |
+| 独立语义核验 | 重建副本 `--check` 9/9；EMA 恢复探针 MVP/2Xplat 各 4/4 PASS，`--simulate-bug` 均检出 |
+| 判据自检 | `--selftest` 6 类全 PASS（含 CRLF 差异必判 DIFF），本机与服务器各跑一次 |
+
+报告：`/data/00950754/output/freeze_rebuild/freeze_rebuild_report.json`（`PASS`）。
+入口：`canada_h100/32_freeze_rebuild.sh`；判据：`finesplat/freeze_rebuild_verify.py`。
+
+**本轮新发现的实质缺陷（已修）**：上游自带数据清单不是正式清单——MVP 是
+**9995 行、前缀 `dl3dv_undistort_hr/`（去畸变）**，2Xplat 是 **10350 行带 `path/to/`
+占位前缀**；按旧 setup 从干净上游部署会让 1-a/1-b 吃到去畸变子集，而哈希对拍
+（两边同错）照不出来。部署链现已强制 `--require-data-rebuild`，从 `train_scenes.txt`
+确定性生成 10347 行清单，重建副本 sha256 与现网完全一致。
+
+11 个手工残留（`_probe_scene/`、`*_smoke.txt`、`*.bak_ckpt`）如实列出并说明现网
+不是纯部署产物，但不参与训练语义。冻结清单已按新结构重生成：
+`finesplat/preflight/code_freeze_manifest.json`（23 条 patches 无 missing，
+新增 `data_lists` / `finesplat_sources` 段，补入此前漏掉的
+`2xplat_da3_grad_ckpt.patch`）。
+
+剩余未闭环项：**2Xplat 8 卡长程恢复**（仅单卡 40 步实证）。
+
+---
+
 ## 2026-12-02 WorkBuddy 修复后复审：真实评测已通，长训验收尚未闭环
 
 本机审查基线 `731cd56`；只读核对服务器 trainer、日志和报告，并在本机 WSL/CPU

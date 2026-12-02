@@ -147,10 +147,23 @@ def main() -> int:
     ap.add_argument("--twoxplat-root", default="")
     ap.add_argument("--media-code-finesplat", default=HERE)
     ap.add_argument("--mvp-data-txt", default="", help="1-c 需要 1-a/1-b 数据清单")
+    # 2026-12-02「干净副本重建」关：数据清单也必须由部署链生成，否则重建副本
+    # 拿到的是上游自带清单（MVP 9995 行且前缀 dl3dv_undistort_hr/ 去畸变子集；
+    # 2Xplat 10350 行带 path/to/ 占位），与正式 10347 行的未去畸变口径不一致。
+    ap.add_argument("--data-txt", default="",
+                    help="MVP data_path 清单输出（默认 <mvp-root>/data/dl3dv_train.txt）")
+    ap.add_argument("--scene-json-list", default="",
+                    help="逐行 scene_id 清单（如 train_scenes.txt）；给定才会重建数据清单")
+    ap.add_argument("--scene-json-dir", default="",
+                    help="scene_id -> <dir>/<id>/opencv_cameras.json")
+    ap.add_argument("--require-data-rebuild", action="store_true",
+                    help="未给 --scene-json-list 时直接失败（重建场景必须显式给数据来源）")
     ap.add_argument("--check", action="store_true", help="只核验不改文件")
     ap.add_argument("--skip-setup", action="store_true",
                     help="上游 patch 已就位时跳过 setup（只补 ema/stop_cap 并核验）")
     ap.add_argument("--selftest", action="store_true", help="判据自检，不动任何仓")
+    ap.add_argument("--skip-ema-probe", action="store_true",
+                    help="跳过恢复瞬间探针（重建副本验收时单独跑，避免重复起 torch）")
     args = ap.parse_args()
 
     if args.selftest:
@@ -163,7 +176,27 @@ def main() -> int:
     py = sys.executable
     ok = True
 
+    # ---- 0. 数据清单（重建场景必做：上游自带清单口径不同，见上注释）----
+    data_txt = args.data_txt or os.path.join(args.mvp_root, "data", "dl3dv_train.txt")
+    if args.scene_json_list:
+        ok &= run_step("data-list", [
+            py, os.path.join(HERE, "stage1ab_setup.py"),
+            "--mvp-root", args.mvp_root,
+            "--media-code-finesplat", args.media_code_finesplat,
+            "--data-txt", data_txt,
+            "--scene-json-list", args.scene_json_list,
+            "--scene-json-dir", args.scene_json_dir,
+            "--only-data",
+        ] + (["--check"] if args.check else []))
+    elif args.require_data_rebuild:
+        print(f"\n❌ 要求重建数据清单但未给 --scene-json-list（{data_txt} 将保持上游子集）")
+        ok = False
+    else:
+        print(f"\n⚠️  未给 --scene-json-list：沿用现有 {data_txt}（仅适用于保留原数据清单）")
+
     # ---- 1. setup（上游官方 patch / offset / 预处理对齐）----
+    # 1-c 的数据清单直接用 1-a/1-b 的成品清单，避免两段清单来源不一致
+    mvp_data_txt = args.mvp_data_txt or data_txt
     if not args.skip_setup:
         if args.stage in ("ab", "both"):
             ok &= run_step("setup-ab", [
@@ -172,15 +205,15 @@ def main() -> int:
                 "--media-code-finesplat", args.media_code_finesplat,
             ] + (["--check"] if args.check else []))
         if args.stage in ("c", "both"):
-            if not args.mvp_data_txt:
+            if not mvp_data_txt:
                 print("⚠️  1-c setup 需要 --mvp-data-txt；跳过 setup 只做核验")
             else:
                 ok &= run_step("setup-c", [
                     py, os.path.join(HERE, "stage1c_setup.py"),
                     "--xplat-root", args.twoxplat_root,
                     "--media-code-finesplat", args.media_code_finesplat,
-                    "--mvp-data-txt", args.mvp_data_txt,
-                ])
+                    "--mvp-data-txt", mvp_data_txt,
+                ] + (["--check"] if args.check else []))
 
     # ---- 2. EMA 覆盖修复（两仓；1-c 只用 2Xplat 但幂等无害）----
     ok &= run_step("fix-ema-resume", [
@@ -205,7 +238,7 @@ def main() -> int:
 
     # ---- 5. 恢复瞬间探针（只核验，不改仓；需要 torch）----
     probe = os.path.join(HERE, "verify_ema_restore_instant.py")
-    if os.path.isfile(probe) and args.stage in ("ab", "both"):
+    if os.path.isfile(probe) and args.stage in ("ab", "both") and not args.skip_ema_probe:
         ok &= run_step("ema-instant-probe", [
             py, probe, "--repo", args.mvp_root, "--flavor", "mvp",
         ])

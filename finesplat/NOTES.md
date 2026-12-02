@@ -459,4 +459,46 @@ context images V×3×224×224
     三段日志格式不同，不能用一个判据套三段。脚本见
     `canada_h100/30_stage1_chain_verify.sh`。
 
+### 8g. 「干净副本重建」关（2026-12-02，W0 最后一项）
+
+> 目标不是再写一份清单，而是**用清单重建一次并证明结果相同**。判据是逐文件
+> SHA256 对拍，不是「部署脚本 rc=0」。脚本 `finesplat/freeze_rebuild_verify.py`，
+> 集群入口 `canada_h100/32_freeze_rebuild.sh`。
+
+27. **⚠️ 上游自带的数据清单不是正式清单，直接沿用会训错数据**（本轮最实质的发现）。
+    clone 干净 MVP 后，`git show HEAD:data/dl3dv_train.txt` 是 **9995 行**，且路径前缀
+    是 **`dl3dv_undistort_hr/`**（去畸变版本！）——而正式训练用的是
+    `dl3dv_480_fs/train/<id>/opencv_cameras.json` 的 **10347 行**未去畸变清单
+    （去畸变口径已在「同帧数据对拍」项钉死为"官方未去畸变 images_8"）。
+    2Xplat 上游清单则是 **10350 行 + `path/to/dl3dv/` 占位前缀**（拷不到数据）。
+    **后果**：按 setup 原逻辑从干净上游部署，1-a/1-b 会吃到去畸变子集，
+    与已验证的 10347 行口径不一致，而**哈希对拍也照不出这个问题**（两边都错）。
+    **修法**：`stage1_deploy.py` 增 `--scene-json-list/--scene-json-dir` 与
+    `--require-data-rebuild`，由 `train_scenes.txt` 确定性生成清单；
+    `stage1ab_setup.py --only-data` 独立成一步，`--check` 比对**内容**（不只行数）。
+    重建后两仓清单 sha256 一致（`8655942182d1`）、10347 行，与现网逐字节相同。
+28. **「哈希一致」不等于「补丁在位」——两边可能一起漏**。第一版对拍只比文件哈希，
+    如果部署链少打一个补丁、而现网也恰好没打，哈希就一致了。**修法**：重建副本还要
+    独立过一遍 `stage1_deploy.py --check`（9 项标记 + AST）和
+    `verify_ema_restore_instant.py` 的**正例+反例**。实测重建副本：MVP/2Xplat 两
+    flavor 探针均 4/4 PASS，`--simulate-bug` 都能检出（说明是同一份真代码）。
+29. **`.bak_stage1` 是部署产物、`*.bak_ckpt` 是手工残留，分类错了判据就漏**。
+    第一版把所有 `.bak*` 都归为「历史残留、允许差异」，结果 4 个 `*.bak_stage1`
+    被放过。**但它们是 setup 幂等备份，内容=上游原文件**，一旦上游 commit 漂移，
+    这里就会先暴露。**修法**：`ARTIFACT_PAT` 只留手工产物
+    （`*.bak_ckpt` / `*_smoke.txt` / `_probe_scene/`），`.bak_stage1` 归入**必须复现**。
+    改分类后 15 个部署产物全部 SAM，反向检查确认重建副本**不多出任何脏文件**
+    （`git status -uall` 差集为空）。
+30. **对拍器必须有判别力自检，否则「全部 SAME」可能只是比较函数恒真**。
+    `freeze_rebuild_verify.py --selftest` 覆盖 6 类：同文件→SAME、改一字节→DIFF、
+    **只差 CRLF→DIFF**（防 Windows 写回污染被当等价）、副本缺文件→FRESH_MISSING、
+    ARTIFACT 分类正反例、`.bak_stage1` 必须判"需复现"。本机与服务器各跑一次均全 PASS。
+31. **冻结清单的路径写死会让「对拍」无法进行**。旧 `collect_freeze_manifest.py` 把
+    `MEDIA_CODE`/三仓路径写成常量，只能采现网，没法采重建副本。
+    **修法**：全部参数化（`--mvp-root/--twoxplat-root/--finesplat-root/--media-code`）
+    并加 `--label live|fresh`；新增 `data_lists`（行数+SHA）、`finesplat_sources`
+    （FineSplat 非 git 解压部署，靠 10 个关键文件 SHA 冻结）。
+    **清单条目也要查漏**：`2xplat_da3_grad_ckpt.patch`（决定 1-c 官方 batch 是否 OOM）
+    此前根本没进清单，本轮补入；现 23 条 patches 全部有 SHA、无 missing。
+
 

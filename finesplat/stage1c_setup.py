@@ -82,22 +82,34 @@ def apply_grad_ckpt_patch(root, patch_path):
     print("grad-ckpt 补丁已应用")
 
 
-def install_data_list(root, mvp_data_txt):
+def install_data_list(root, mvp_data_txt, check=False):
     dst_dir = os.path.join(root, "src", "data")
-    os.makedirs(dst_dir, exist_ok=True)
     dst = os.path.join(dst_dir, "dl3dv_train.txt")
+    if check:
+        same = (os.path.isfile(dst) and os.path.isfile(mvp_data_txt)
+                and open(dst, encoding="utf-8").read() == open(mvp_data_txt, encoding="utf-8").read())
+        n = sum(1 for line in open(dst, encoding="utf-8") if line.strip()) if os.path.isfile(dst) else 0
+        print(f"{'✅' if same else '❌'} 数据清单与 MVP 一致: {dst}（{n} 场景）")
+        return same
+    os.makedirs(dst_dir, exist_ok=True)
     shutil.copyfile(mvp_data_txt, dst)
     n = sum(1 for line in open(dst, encoding="utf-8") if line.strip())
     print(f"数据清单 {dst}: {n} 场景")
+    return True
 
 
-def write_api_keys(root):
+def write_api_keys(root, check=False):
     dst = os.path.join(root, "src", "configs", "api_keys.yaml")
+    if check:
+        ok = os.path.isfile(dst)
+        print(f"{'✅' if ok else '❌'} api_keys 占位: {dst}")
+        return ok
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     if not os.path.exists(dst):
         with open(dst, "w", encoding="utf-8", newline="\n") as f:
             f.write("wandb: offline-placeholder\n")
     print(f"api_keys 占位: {dst}")
+    return True
 
 
 def main():
@@ -107,6 +119,7 @@ def main():
     ap.add_argument("--media-code-finesplat", default=here)
     ap.add_argument("--mvp-data-txt", required=True,
                     help="1-a/1-b 已生成的逐行 scene JSON 清单（绝对路径格式）")
+    ap.add_argument("--check", action="store_true", help="只核验不修改（审计重建副本用）")
     args = ap.parse_args()
 
     patch_path = os.path.join(args.media_code_finesplat, "patches",
@@ -118,6 +131,23 @@ def main():
     grad_ckpt_patch = os.path.join(args.media_code_finesplat, "patches",
                                    "2xplat_da3_grad_ckpt.patch")
     assert os.path.isfile(grad_ckpt_patch), f"补丁不存在: {grad_ckpt_patch}"
+
+    if args.check:
+        ok = True
+        model_py = os.path.join(args.xplat_root, "src", "model", "model.py")
+        tu = os.path.join(args.xplat_root, "src", "utils", "training_utils.py")
+        for path, mark, desc in (
+            (model_py, MARKER, "1-c offset 补丁"),
+            (tu, "[stage1c] 传入则恢复 ckpt 内 EMA", "resume 补丁"),
+            (model_py, "self.grad_ckpt_every = (", "grad-ckpt 补丁"),
+        ):
+            hit = os.path.isfile(path) and mark in open(path, encoding="utf-8").read()
+            print(f"{'✅' if hit else '❌'} {desc}: {path}")
+            ok &= hit
+        ok &= install_data_list(args.xplat_root, args.mvp_data_txt, check=True)
+        ok &= write_api_keys(args.xplat_root, check=True)
+        print("== 1-c check 通过 ==" if ok else "== 1-c 存在未就绪项 ==")
+        sys.exit(0 if ok else 1)
 
     ensure_repo(args.xplat_root)
     apply_patch(args.xplat_root, patch_path)
