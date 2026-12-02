@@ -86,6 +86,8 @@ python 08_gen_case_slides.py     # -> D:\ppt\_src\...\slides\p01..p34.slide
 
 `04_psnr_curve.py` 的 x 轴是 **case 编号自然序（1..34）**，不是按海思 PSNR 降序——这样能看见真实样例顺序上的分数分布（哪些 case 是难度尖峰、哪几例位姿收益大）。纵轴固定 2 dB 刻度，缺位的 s1_sfm 断线且均值单独标 n。
 
+**配色与线型（全篇统一，勿单改曲线）**：海思红 `#D9534F` 实线圆点、s1_p 深蓝 `#1E4FA8` 实线方点、s1_np 绿 `#1E965A` 虚线三角、s1_sfm 紫 `#7A4AA8` 点线菱形。除颜色外另用**线型 + 标记形状**做第二重区分，因为蓝/紫 CIELAB 色差只有 24，曲线靠拢时光靠颜色会看混。s1_np 曾误用中蓝 `#3D7BD9`（与 s1_p 色差仅 17.8，几乎不可分辨），2026-12-03 已统一为绿色，与 `03_make_figures.py`、`07_make_case_pages.py` 及 34 张逐样例页一致。
+
 `07_make_case_pages.py` 的 `VIEWS` 默认 `0,4,8`，`CASES` 可指定单个 case 重出图；图内已带右侧 PSNR 面板（每模型一条 + Δ vs 海思），PPT 里只摆图不写长文。
 
 `02_run_batch.py` 的 `status` 列区分三种情况：`ok` 正常、`missing` 该模型没有这个 case 的 PLY（如 case6 无 SfM）、`failed` 有 PLY 但渲染失败（真 bug）。

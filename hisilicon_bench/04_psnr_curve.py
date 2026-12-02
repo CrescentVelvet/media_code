@@ -18,10 +18,21 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = "/mnt/d/output/results/hisilicon_bench"
 OUT = os.environ.get("OUT", os.path.join(ROOT, "figures", "psnr_curves.png"))
+# 配色与 03_make_figures.py / 07_make_case_pages.py / 逐样例页保持一致：
+# s1_np 用绿 (30,150,90)，不用中蓝——中蓝与 s1_p 深蓝色差仅 17.8，曲线靠拢时无法分辨。
+# 另外给每条线配「线型 + 标记形状」双通道，蓝/紫再近也不会看混。
 MODELS = [("hisi", "Hisilicon", (217, 83, 79)),
           ("fs_s1_p", "FineSplat s1 (pose)", (30, 79, 168)),
-          ("fs_s1_np", "FineSplat s1 (no pose)", (61, 123, 217)),
+          ("fs_s1_np", "FineSplat s1 (no pose)", (30, 150, 90)),
           ("fs_s1_sfm", "FineSplat s1 (SfM)", (122, 74, 168))]
+# 线型：None=实线；(dash, gap) 表示虚线节奏（像素）
+STYLES = {"hisi": (None, "circle"),
+          "fs_s1_p": (None, "square"),
+          "fs_s1_np": ((7, 4), "triangle"),
+          "fs_s1_sfm": ((2, 3), "diamond")}
+# 图例用短名：要在线型样例后面放下，长标签会互相压字
+SHORT = {"hisi": "Hisilicon", "fs_s1_p": "s1 pose",
+         "fs_s1_np": "s1 no-pose", "fs_s1_sfm": "s1 SfM"}
 # 定义 x 轴交集的「基准模型」：这三个覆盖全部 34 例
 BASE_MODELS = ("hisi", "fs_s1_p", "fs_s1_np")
 
@@ -46,6 +57,47 @@ def font(sz):
         if os.path.exists(q):
             return ImageFont.truetype(q, sz)
     return ImageFont.load_default()
+
+
+def draw_polyline(d, pts, col, width=3, dash=None):
+    """画折线；dash=(实,虚) 时按节奏切成短段，模拟虚线。"""
+    if len(pts) < 2:
+        return
+    if not dash:
+        d.line(pts, fill=col, width=width)
+        return
+    on, off = dash
+    period = on + off
+    acc = 0.0
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        seglen = math.hypot(x1 - x0, y1 - y0)
+        if seglen == 0:
+            continue
+        pos = 0.0
+        while pos < seglen:
+            phase = acc % period
+            remain = (on - phase) if phase < on else (period - phase)
+            step = min(remain, seglen - pos)
+            if phase < on:  # 只在「实」段落笔
+                t0, t1 = pos / seglen, (pos + step) / seglen
+                d.line([(x0 + (x1 - x0) * t0, y0 + (y1 - y0) * t0),
+                        (x0 + (x1 - x0) * t1, y0 + (y1 - y0) * t1)],
+                       fill=col, width=width)
+            pos += step
+            acc += step
+
+
+def draw_marker(d, x, y, col, shape, r=4.2):
+    """四种标记形状，作为颜色之外的第二重区分通道。"""
+    if shape == "circle":
+        d.ellipse([x - r, y - r, x + r, y + r], fill=col)
+    elif shape == "square":
+        d.rectangle([x - r, y - r, x + r, y + r], fill=col)
+    elif shape == "triangle":
+        d.polygon([(x, y - r - 0.6), (x - r - 0.3, y + r * 0.8),
+                   (x + r + 0.3, y + r * 0.8)], fill=col)
+    else:  # diamond
+        d.polygon([(x, y - r - 0.6), (x + r + 0.6, y), (x, y + r + 0.6), (x - r - 0.6, y)], fill=col)
 
 
 def main():
@@ -98,6 +150,7 @@ def main():
         d.text((x - 8, H - B + 10), str(case_no(c)), fill=(139, 151, 168), font=f13)
 
     for t, lab, col in avail:
+        dash, shape = STYLES[t]
         # 缺位 case 断线：按连续有值的段落分别画
         seg, segs = [], []
         for i, c in enumerate(cs):
@@ -108,10 +161,9 @@ def main():
         if seg:
             segs.append(seg)
         for s_ in segs:
-            if len(s_) > 1:
-                d.line(s_, fill=col, width=3)
+            draw_polyline(d, s_, col, width=3, dash=dash)
             for p in s_:
-                d.ellipse([p[0] - 3.5, p[1] - 3.5, p[0] + 3.5, p[1] + 3.5], fill=col)
+                draw_marker(d, p[0], p[1], col, shape)
 
     # 均值参考线（虚线感：短划线），只画海思与最佳 FS，避免刷屏
     for t in ("hisi", "fs_s1_p"):
@@ -128,7 +180,13 @@ def main():
         v = [data[t][c] for c in cs if c in data[t]]
         m = sum(v) / len(v)
         note = "" if len(v) == len(cs) else f" (n={len(v)})"
-        d.text((L + 6 + j * 320, H - 48), f"{lab}: mean {m:.2f} dB{note}", fill=col, font=f15)
+        x0 = L + 6 + j * 320
+        y0 = H - 41
+        dash, shape = STYLES[t]
+        # 图例里画出线型与标记，和曲线本身一一对应
+        draw_polyline(d, [(x0, y0), (x0 + 34, y0)], col, width=3, dash=dash)
+        draw_marker(d, x0 + 34, y0, col, shape, r=4.0)
+        d.text((x0 + 44, H - 48), f"{SHORT[t]} mean {m:.2f}{note}", fill=col, font=f15)
 
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     cv.save(OUT)
