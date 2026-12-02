@@ -14,17 +14,25 @@
 
 ---
 
-## 速查：八个关键数一眼看完
+## 速查：九个关键数一眼看完
 
 > 后面全是推导。只想拿参数的人看这一节就够，每个数都标了出处章节。
 >
-> 1 输入图数 · 2 分辨率 · 3 预处理 · 4 子阶段网络 · 5 高斯数 · 6 token 数 ·
-> 7 训练参数 · 8 损失函数
+> 1 输入图数 · 2 分辨率 · 3 预处理 · 4 **各段训什么** · 5 子阶段网络 · 6 高斯数 ·
+> 7 token 数 · 8 训练参数 · 9 损失函数
 
-### ① **输入图数**：context 6/12/24/32，target 另算
+### ① **输入图数与 context/target 的分工**
 
-**三段完全相同**，都是 `training.num_views = [6,12,24,32]`，
-**每步随机抽一个桶**（不是按比例轮转，不是课程式切换）。
+**context = 喂进网络的图；target = 只用来算 loss 的图。** 两者取自同一 scene 的同一连续
+帧窗口，**不是训练集/测试集的划分**。
+
+| | 进网络 | 算 loss | 代码键 |
+|---|---|---|---|
+| **context**（代码叫 `input`） | ✅ 唯一输入 | ❌ | `input_image` / `input_c2w` / `input_fxfycxcy` |
+| **target** | ❌ | ✅ 唯一监督 | `target_image` / `target_c2w` / `target_fxfycxcy` |
+
+**三段视角数完全相同**，都是 `training.num_views = [6,12,24,32]`，
+**每步随机抽一个桶**（不是按比例轮转，不是课程式切换）：
 
 | 段 | context | target | 每样本图数 |
 |---|---|---|---|
@@ -32,9 +40,24 @@
 | 1-c | **6 / 12 / 24 / 32** | **6 / 6 / 6 / 1** | 12 / 18 / 30 / 33 |
 | Stage-2 / e2e | **6 / 12 / 24 / 32** | **6 / 6 / 6 / 1** | 12 / 18 / 30 / 33 |
 
+⚠️ **32v 桶只有 1 张 target**（`target_views: [6,6,6,1]`），不是笔误。context 多是为了看得全，
+target 少是因为**每渲一张都要跑 CUDA raster 且要反传**，纯算力权衡。
+
+⚠️ **`target_has_input` 决定两组能不能重叠**：1-a/b/c = `true`（target 可同时出现在
+context 里，任务偏易）；Stage-2/e2e = `false`（必须剔除，真新视角合成）。
+
 ⚠️ **`data.num_input_frames: 32` 对训练无效** —— 它只被 `InferenceDataset` 读
 （`src/datasets/dataset.py:115`），训练走 `DynamicInputDataset` 的
-`num_views_to_input` 参数。改它不会改变训练采样。完整证据链见 §1.1-D。
+`num_views_to_input` 参数。改它不会改变训练采样。完整证据链见 §1.0 与 §1.1 的 D 小节。
+
+**batch 里怎么处理**：一批内**所有样本共享同一个桶号**，所以形状能 stack；
+跨 batch 形状会变。`input_image` 形如 `[B, 6|12|24|32, 3, 224, 224]`，
+`B = [4,2,1,1][桶号]`。这就是 `batch_size_per_gpu` 必须是**列表**的原因（§1.0.1）。
+
+⚠️ **`num_views` / `target_views` / `batch_size_per_gpu` / `res_dict` 必须等长** ——
+它们是四张用同一桶号索引的平行表。缺项时 `batch_size_per_gpu` 会**静默降级成 1**
+（`.get(k, 1)`），而另外三张表会抛 `KeyError` 被 10 次重试吞掉，最终报
+`Failed to load a valid sample after 10 retries`（§1.0.2）。
 
 ### ② **分辨率**：一律 224×224，四桶同分辨率
 
@@ -83,7 +106,46 @@ FineSplat 那条保住长宽比、裁掉两侧。同样的 224×224，**两仓�
    `world → 平均相机系` + 平移缩放到 `max|t| = 1`。**手性约定**
    `right = cross(down, forward)` 写反会导致重建镜像（§1.5）
 
-### ④ **子阶段网络结构**：三段 Transformer，交替单视图/跨视图
+⚠️ **DL3DV 从 4K 到 224 是四道工序**：① 480P 包已把 3840×2160 做成 **480×270**
+（`images_8/`，`SCALE=8`）→ ② 内参 `/8` + w2c 换基（离线一次性）→
+③ 每步 `resize_to_cover`(398×224) + `center_square_crop`(裁掉左右 174px) →
+④ `*2-1` 归一化并烘进 12 通道射线图。
+
+⚠️ **MVP 桶式路径完全不读 `square_crop`**（全文件唯一出现在 `__main__` 块），
+所以它把 480×270 **直接拉伸**成 224×224，长宽比 1.778→1.0，画面横向压扁 44%；
+FineSplat 走等比+裁剪，保住长宽比但只保留 **56% 视野宽**。**两者看到的画面不一样**，
+对拍前必须统一（§1.8）。
+
+### ④ **各段训什么**：1-a/1-b 不跑 DA3，1-c 才跑
+
+**"跑不跑 DA3"= 几何模块的权重是否被优化器更新**，不是"用不用几何"。
+
+| | 1-a | 1-b | 1-c |
+|---|---|---|---|
+| **有 DA3 吗** | ❌ 没有 | ❌ 没有 | ✅ `da3-giant` |
+| 相机从哪来 | **GT 位姿** | **GT 位姿** | **DA3 现场预测**（带梯度） |
+| 训练的参数 | 外观骨干 | 外观骨干 + 新高斯头 | **DA3 + 外观骨干（联合）** |
+| `lr` / 步数 | 2e-4 / **120K** | 2e-4 / **120K** | 2e-5 / **5K** |
+| 初始化 | 从零 | 1-a 的 120K ckpt | 1-b 的 85K ckpt + DA3 预训练 |
+| loss 项 | l2 + perc | l2 + perc | l2 + perc + **trans 10 / rot 0.1 / intr 0.5** |
+
+**1-a 训的是"像素→高斯→图像"**：相机是 GT 常量，不需要学，`MVPModel` 全文件无
+`DepthAnything`/`da3`。它只学外观（颜色/透明度/尺度/旋转）。
+
+**1-b 训的是"4 个高斯怎么顶 16 个高斯的面积"**：换高斯头（16→4）是换参数化，
+不是微调，所以也要 120K 步。
+
+**1-c 训的是"DA3 在 6~32 图下估出可用相机"**：`all_images = cat([input, target])`
+一次全喂 DA3，预测位姿**带梯度**，loss 从渲染一路流回去。`trans` 权重给到 **10**
+（外观项 1.0 的 10 倍）说明主矛盾是拉准位姿。
+
+**为什么 1-c 只要 5K 步**：① 外观已过 240K 步（1-a 120K + 1-b 120K），只需适配新相机分布；
+② `warmup: 0` + `lr` 小 10 倍 + `grad_clip 1.0` 三件套说明是"轻推"不是重训；
+③ 几何输出维度极低（每帧 6 DoF + 4 内参），比"每视角 12,544 个高斯"低几个数量级；
+④ `stage1_224res.pt` 就是它的产物，Stage-2 能用说明是官方验证过的收敛点。
+⚠️ 但 5K 是**官方验证值不是通用下限** —— 换数据集/换 backbone 要重新估（§2.1.1）。
+
+### ⑤ **子阶段网络结构**：三段 Transformer，交替单视图/跨视图
 
 | 段 | 层数 | 宽度 | 序列长度 | 注意力范围 | 降采样 |
 |---|---|---|---|---|---|
@@ -103,7 +165,7 @@ FineSplat 那条保住长宽比、裁掉两侧。同样的 224×224，**两仓�
 - **PRoPE** 把相机几何编进 Q/K/V：`head_dim=64` 分三段 `[0:32]` 投影矩阵、
   `[32:48]` RoPE-x、`[48:64]` RoPE-y（§2.4）
 
-### ⑤ **高斯数量**：每补丁 16 个 → 4 个，这是 1-b 的分水岭
+### ⑥ **高斯数量**：每补丁 16 个 → 4 个，这是 1-b 的分水岭
 
 | 段 | `patch_size` | 高斯/补丁 | 高斯/视角 | 每补丁输出行数 |
 |---|---|---|---|---|
@@ -131,7 +193,7 @@ FineSplat 那条保住长宽比、裁掉两侧。同样的 224×224，**两仓�
 `4×8 = 32`）。但 1-a/1-b **不跑 DA3** —— 两者的显存
 瓶颈完全不在一个地方，不能互相外推（§1.3）。
 
-### ⑥ **token 数量**：与高斯数是两回事
+### ⑦ **token 数量**：与高斯数是两回事
 
 | 段 | token/视角 | 6v 全局 | 32v 全局 |
 |---|---|---|---|
@@ -142,7 +204,7 @@ FineSplat 那条保住长宽比、裁掉两侧。同样的 224×224，**两仓�
 `stage3` 的 `1,200 / 6,400` 就是 attention 序列长度，直接决定显存
 （`batch × seq²`，见 §1.3）。**token 数 ∝ v，attention 显存 ∝ v²。**
 
-### ⑦ **训练参数**：六份配置的主差异
+### ⑧ **训练参数**：六份配置的主差异
 
 | 项 | 1-a | 1-b | 1-c | Stage-2 | e2e |
 |---|---|---|---|---|---|
@@ -157,7 +219,7 @@ FineSplat 那条保住长宽比、裁掉两侧。同样的 224×224，**两仓�
 
 完整六份（含 MVP stage3）见 §3.1；tf32 三方矛盾见 §3.4。
 
-### ⑧ **损失函数**：三条路径，别混
+### ⑨ **损失函数**：三条路径，别混
 
 | 路径 | 用在哪 | 组成 |
 |---|---|---|
@@ -244,6 +306,203 @@ FineSplat 是 `[92, 1024]`（4 高斯/补丁 × 23 维）。2Xplat 构造路径*
 
 ## 1. Dataloader
 
+### 1.0 先分清 context 与 target：它们不是"训练集/测试集"
+
+这是最容易误解的一处。**context（代码里叫 `input`）和 target 是同一个 scene、同一个
+帧窗口里的两组视角，分工是"输入侧"与"渲染侧"，不是数据划分。**
+
+```
+一个 scene（DL3DV 一段视频，几百帧）
+   └─ 随机取一个连续帧窗口 [_pick_frame_window，长度 30~200]
+        ├─ target 帧：6 / 6 / 6 / 1 张（随桶变）  ← 只用作监督
+        └─ context 帧：6 / 12 / 24 / 32 张（随桶变）← 只用作输入
+```
+
+**context（`input_*`）**：喂给网络的图像。网络只看这些帧的 RGB + 位姿/内参，
+把它们的像素"提"成高斯点云。**训练时它的 GT 图不参与 loss**。
+
+**target（`target_*`）**：只用来算 loss。网络输出高斯后，在 target 位姿上**渲一张图**，
+再和 target 的 GT 图比。**target 的图从不进网络输入**。
+
+一句话分工：
+
+| | 进网络吗 | 算 loss 吗 | 代码键名 |
+|---|---|---|---|
+| **context / input** | ✅ 是唯一输入 | ❌ 不进（有个例外，见下） | `input_image` / `input_c2w` / `input_fxfycxcy` |
+| **target** | ❌ 不进去 | ✅ 是唯一监督 | `target_image` / `target_c2w` / `target_fxfycxcy` |
+
+**这个划分的三个反直觉后果**：
+
+**① `target_has_input` 决定两组帧能不能重叠。**
+1-a/1-b/1-c 是 `true` —— target 帧**允许同时出现在 context 里**，此时相当于"输入里给过这张图，
+要它渲回来"，任务退化成自编码，偏容易。Stage-2/e2e 是 `false` —— target 帧必须从候选里
+**剔除**（`dynamic_dataset.py:123`），变成真正的"新视角合成"。这也直接改了 `min_required`
+的算法（`num_input + num_target - 1` vs `max(...) - 1`，见 §1.4）。
+
+**② target 数远少于 context 数，因为渲染是 O(target) 次全图 raster。**
+6v 桶是 6 context + 6 target，32v 桶是 32 context + 1 target。**context 多是为了让网络看得全，
+target 少是因为每渲一张都要跑一遍 CUDA rasterizer 且要反传梯度**。这是纯算力权衡，
+不是"32 视角时只关心 1 个新视角"这种语义。
+
+**③ "context 不进 loss"有一个例外**：`context_loss_views`（`stage2.py:583`）。
+默认 0（两份 yaml 都没写），设成 k>0 时会 `randperm(v)[:k]` 抽 k 个 context 视角
+也算 photometric loss（`stage2.py:748-752`）。**这是 Stage-2 专属的正则**，Stage-1 没有。
+
+**为什么这套设计能省一半显存**：如果把 context 也拿去做监督，就要在 context 位姿上再渲
+一遍全图并反传。官方把"看"和"渲"分开，**每步只渲 target 那几张**，梯度只从这几次 raster
+回流。这就是 `num_views` 能开到 32 而 target 只留 1 的原因。
+
+### 1.0.1 batch 里图像数量怎么处理：同桶同 batch，四个张量形状随桶漂
+
+关键在于 **batch 的张量形状不是固定的，它跟着当前桶走**。整个机制分四层：
+
+**第一层：采样器决定"这一批全是同一个桶"**
+
+`DynamicBatchedMultiFeatureRandomSampler.__iter__`（`batched_sampler.py:85-137`）：
+
+```python
+feat_idxs   = [rng.integers(pool_size) for pool_size in self.pool_sizes]  # 本例只有 1 维 → 1 个数
+scaling_feat = feat_idxs[0]                       # 这就是桶号 0/1/2/3
+batch_size   = feature_to_batch_size_map[scaling_feat]   # [4,2,1,1][桶号]
+batch        = [(sample_idx, 桶号) for i in range(batch_size)]
+```
+
+`pool_sizes = [len(num_views)] = [4]`，所以 `feat_idxs` 只有一个元素 = 桶号。
+**一批里所有样本共享同一个桶号** —— 这是"桶式 batch"的全部含义，也是形状能 stack 的前提。
+
+**第二层：`__getitem__` 按桶号查表拿视角数和分辨率**
+
+`base_dataset.py:112-126` `_getitem_fn`：
+
+```python
+idx, dict_idx = idx                       # dict_idx = 桶号
+resolution  = self._resolutions[dict_idx]     # (224,224)
+input_view  = self._input_views[dict_idx]     # 6/12/24/32
+target_view = self._target_views[dict_idx]    # 6/6/6/1
+return self._get_views(idx, resolution, input_view, target_view)
+```
+
+三个 dict 都是 `dict(enumerate(列表))`，**桶号就是下标**。所以三张表必须等长，
+否则 `KeyError`（见 §1.0.2）。
+
+**第三层：每个样本出两个 `[N,3,224,224]` 张量，N 随桶变**
+
+`_get_views` 返回的 `input_image` 是 `[6|12|24|32, 3, 224, 224]`，
+`target_image` 是 `[6|6|6|1, 3, 224, 224]`。
+
+**第四层：DataLoader 的默认 collate 把 list 叠成 batch**
+
+`DynamicBatchDatasetWrapper.__getitem__`（`datasets/__init__.py:29-41`）收到的是
+`batch_indices = [(idx,桶), (idx,桶), ...]`，返回 `[dataset[i] for i in ...]` —— 一个 **list of dict**。
+DataLoader 的默认 collate 再把它叠成：
+
+```
+input_image  : [B, 6|12|24|32, 3, 224, 224]
+target_image : [B, 6|6|6|1,    3, 224, 224]
+input_c2w    : [B, 6|12|24|32, 4, 4]
+input_fxfycxcy: [B, 6|12|24|32, 4]
+```
+
+其中 `B = [4,2,1,1][桶号]`。**跨 batch 形状会变，batch 内部完全一致** —— 这就是它可以
+绕过 `DistributedSampler`（那个默认所有样本同形状）的原因，也是 `batch_size_per_gpu`
+必须是**列表**而不是标量的原因。
+
+**实测四个桶的完整形状（8 卡，1-c）**：
+
+| 桶 | B/gpu | context | target | `input_image` | `target_image` | 每步图数（8卡） |
+|---|---|---|---|---|---|---|
+| 0 | 4 | 6 | 6 | `[4,6,3,224,224]` | `[4,6,3,224,224]` | 384 |
+| 1 | 2 | 12 | 6 | `[2,12,3,224,224]` | `[2,6,3,224,224]` | 288 |
+| 2 | 1 | 24 | 6 | `[1,24,3,224,224]` | `[1,6,3,224,224]` | 240 |
+| 3 | 1 | 32 | 1 | `[1,32,3,224,224]` | `[1,1,3,224,224]` | 264 |
+
+⚠️ **注意 target 第 4 桶只有 1 张**：32 context 视角 + 1 个目标视角。这是官方配置，
+不是打字错误（`target_views: [6,6,6,1]`）。1-a/1-b 是 `[6,6,8,4]`，第 4 桶渲 4 张。
+
+⚠️ **每步图数并不守恒**（384/288/240/264），所以"四个桶凑成等算力"这个直觉不成立，
+真正的主项是 attention 二次项，详见 §1.3。
+
+### 1.0.2 `num_views` / `target_views` / `batch_size_per_gpu` / `res_dict` 为什么必须等长
+
+**因为它们是四个用同一个下标索引的平行表**，长度就是桶数。
+
+`base_dataset.py:14-17` 三行构造三个 dict，`base_dataset.py:52-53` 再用 `len(num_views)`
+当桶池大小：
+
+```python
+self.num_views = config.training.num_views              # 桶数的唯一定义
+self._set_resolutions(config.training.res_dict)         # dict(enumerate(res_dict))
+self._set_input_views(config.training.num_views)        # dict(enumerate(num_views))
+self._set_target_views(config.training.target_views)    # dict(enumerate(target_views))
+
+# make_sampler:
+num_of_num_views = len(self.num_views)                  # ← 桶数 = 4
+feature_to_batch_size_map = {i: bs for i, bs in enumerate(batch_size_per_gpu)}
+pool_sizes = [num_of_num_views]
+```
+
+**四个约束逐条拆**：
+
+**① `res_dict` / `target_views` 必须与 `num_views` 等长**
+桶号 `dict_idx ∈ [0, len(num_views))`。少一项 → 该桶下 `self._resolutions[dict_idx]`
+抛 `KeyError`。
+
+**② `batch_size_per_gpu` 必须与 `num_views` 等长**
+`feature_to_batch_size_map = dict(enumerate(batch_size_per_gpu))`。
+注意这里**不会**报错：`__iter__` 用的是 `.get(scaling_feat, 1)`（`batched_sampler.py:120`），
+**缺桶时静默降级成 batch=1**。表现是那个桶的吞吐量掉了 4 倍而**不报任何错**，
+只有看 wandb 的 `samples/s` 才会发现。这是个很隐蔽的坑。
+
+**③ 短的那一侧会拖低 `__len__`**
+`__len__` 用 `max(feature_to_batch_size_map.values())` 估批数（`batched_sampler.py:60-82`）。
+如果批量表被截短，`max` 变小 → `total_batches` 变大 → epoch 变长、每步桶分布跟着变。
+
+**④ `res_dict` 每项必须是 `[h, w]` 二元组，不能写成 `224`**
+`_set_resolutions` 里 `tuple(res)`，传标量会 `TypeError: 'int' object is not iterable`。
+
+**真正危险的失败模式是它被吞掉**：`base_dataset.BatchDataset.__getitem__` 有
+**10 次重试**（`base_dataset.py:128-150`）：
+
+```python
+for _ in range(self.max_num_retries + 1):
+    try:
+        return self._getitem_fn(idx)
+    except Exception:                       # ← KeyError 也被吞
+        idx = (np.random.randint(0, len(self)), idx[1])   # 换 scene，桶号不变
+```
+
+`KeyError` 被 `except Exception` 接住，然后换 scene 重试 —— **桶号 `idx[1]` 不变，
+所以重试 10 次必然全失败**，最后抛的是
+`RuntimeError: Failed to load a valid sample after 10 retries.`。
+现场看着像"数据坏了/某几个 scene 有问题"，实际是配置表长短不一致。
+本仓 `NOTES.md` 8a-2 记过这个症状的实际发生过程。
+
+**正确写法**（以官方 1-c 为例，四张表都是 4 项）：
+
+```yaml
+training:
+  num_views:          [6, 12, 24, 32]    # 桶数 = 4
+  target_views:       [6, 6,  6,  1 ]    # 4 项 ✓
+  batch_size_per_gpu: [4, 2,  1,  1 ]    # 4 项 ✓
+  res_dict:                              # 4 项 ✓
+    - [224, 224]
+    - [224, 224]
+    - [224, 224]
+    - [224, 224]
+```
+
+**加桶/删桶的标准动作**：四张表**同时**改，且 `_FRAME_DIST_BY_NUM_INPUTS` 里要有对应的
+`num_input_views` 键（`dynamic_dataset.py:33-40`），否则 `_frame_dist_bounds` 抛
+`NotImplementedError`。例如加一个 48v 桶，要同时改四张表 + 在帧窗口表里加 `48: (200, 250)`。
+
+⚠️ **这五个失败模式全部被 10 次重试掩盖**，现场一律表现为
+`RuntimeError: Failed to load a valid sample after 10 retries.`。因为
+`_frame_dist_bounds` 也在 `_get_views` 内部调用（`dynamic_dataset.py:105`），
+而 `_getitem_fn → _get_views` 整条链在 `try` 里。**排查顺序**：
+① 四张表长度是否一致 → ② `num_views` 每项在帧窗口表里有键吗 →
+③ `assert min_dist >= min_required`（`dynamic_dataset.py:108-114`）是否被序列长度卡住。
+把 `base_dataset.py:128-150` 的 `except Exception` 临时改成打印 `repr(e)` 是最快的定位手段。
+
 ### 1.1 三套采样器的本质差异
 
 这是三个仓最实质的分歧点。**不是"参数不同"，是"采样范式不同"**。
@@ -251,7 +510,7 @@ FineSplat 是 `[92, 1024]`（4 高斯/补丁 × 23 维）。2Xplat 构造路径*
 **A. MVP `train.py` — 普通 DistributedSampler，固定 batch**
 
 > ⚠️ 这条路径只服务 `train_stage1.yaml` / `train_stage2.yaml`（标量 batch）。
-> 1-a/1-b/1-c/Stage-2/e2e 五个实际训练段都**不**走它，详见 §1.1-D。
+> 1-a/1-b/1-c/Stage-2/e2e 五个实际训练段都**不**走它，详见 §1.1 的 D 小节。
 
 ```
 train.py:77   datasampler = DistributedSampler(dataset)
@@ -415,7 +674,7 @@ attention 矩阵面积翻 4 倍，而 batch 只降到 1（已经降无可降）�
 
 | 误读 | 为什么错 | 正确说法 |
 |---|---|---|
-| "1-a 输入 32 张图" | 把 `data.num_input_frames: 32` 当真了 | 那是推理键，训练是 6/12/24/32 随机抽桶（§1.1-D） |
+| "1-a 输入 32 张图" | 把 `data.num_input_frames: 32` 当真了 | 那是推理键，训练是 6/12/24/32 随机抽桶（§1.1 D 小节） |
 | "四档配 `[4,2,1,1]` 凑成等算力" | 只算了图数，没算 `seq²` | `batch×seq²` = 1 : 2 : 4 : 7.11，**不是等算力** |
 | "32v 桶 OOM 是因为图太多" | 32v 每步 2304 图，比 6v 的 3072 **还少** | attention 序列 6400 vs 1200（面积差 28.4 倍） |
 
@@ -429,7 +688,7 @@ attention 矩阵面积翻 4 倍，而 batch 只降到 1（已经降无可降）�
 以 MVP `data/dataset.py:89-179` 为准（桶式路径），2Xplat/FineSplat 的
 `dynamic_dataset.py:_get_views` 同构，区别只在用 `dataset_utils.py` 的 `_pick_frame_window` /
 `_select_*_frames` 工具函数拆着写。入参是 `num_views_to_input` / `num_views_to_target`
-（**来自 `training.num_views`，不是 `data.num_input_frames`**，见 §1.1-D）：
+（**来自 `training.num_views`，不是 `data.num_input_frames`**，见 §1.1 D 小节）：
 
 1. `frame_dist = randint(min_dist, max_dist+1)`，`start = randint(0, len(frames)-frame_dist)`
 2. `frame_idx = range(start, start+frame_dist+1)` —— 连续窗口
@@ -465,12 +724,16 @@ translation_scale = 1.0 / (scene_scale * |input_c2ws[:, :3, 3]|.max())
 
 ### 1.6 图像预处理差异
 
-| 项 | MVP | FineSplat |
+> ⚠️ 本节讲的是 **MVP 标量路径**（`train.py` + 根目录 `dataset.py`）的实现。
+> 1-a/1-b 走的是桶式路径（`data/dataset.py`），**那一份完全不读 `square_crop`**，
+> 会把画面直接拉伸。**两套实现不同**，完整对比见 §1.8。
+
+| 项 | MVP 标量路径 | FineSplat |
 |---|---|---|
 | 宽高比 | 固定 `resize_w = int(resize_h/540*960)`（`dataset.py:69`） | 配置直给 `resize_h`/`resize_w` |
 | 对齐 patch | `round(resize_h/patch)*patch`，`patch = patch_size * patch_factor` | 配置值已是 224 的倍数 |
 | 方形裁剪 | `square_crop: true` 中心裁（`resize_and_crop`） | 同 |
-| 随机裁剪 | `random_crop: 0.77`（仅 stage2/3）：先放大 `1/0.77` 再中心裁回，同时 `intrinsics[:, :2] *= mag/cur` | 无 |
+| 随机裁剪 | `random_crop` 默认 **1.0**（= 关闭）。只有 `train_stage2.yaml` / `train_stage3.yaml` 写 `0.77`：先放大 `1/0.77` 再中心裁回，同时 `intrinsics[:, :2] *= mag/cur`。**`train_stage1.yaml` 没写，1-a/1-b 实际不裁剪** | 无 |
 | resize 插值 | `cv2.resize`（默认 bilinear） | `resize_mode` 可配，默认 `lanczos` |
 
 ⚠️ MVP 的 `random_crop_ratio` 只抽**一次**：先处理 target 拿到 ratio，再传给 input
@@ -485,6 +748,138 @@ translation_scale = 1.0 / (scene_scale * |input_c2ws[:, :3, 3]|.max())
 - `det(R)` 不≈1 → assert False（旋转矩阵不正交）
 
 失败直接杀进程，不降级。这是刻意的——位姿错了后面全白训。
+
+### 1.8 DL3DV 从原始 4K 到 224×224：一共四道工序
+
+**"DL3DV 原始输入不是 224×224"这句话要拆成两层**：一个是**存储分辨率**（数据包就带这个），
+一个是**计算分辨率**（训练时喂进网络的）。中间有四道工序，前三道在数据准备期做完，
+第四道在每个 `__getitem__` 里实时做。
+
+```
+DL3DV-ALL-480P 原始 zip
+   3840 × 2160  (4K, 8 倍下采样版)
+        │
+   ① 解包 + 8 倍空间下采样 → images_8/*.png
+        ↓      （官方数据包已经做好，字节原样 copy）
+   480 × 270    ← 这是"DL3DV 原始输入"的真实尺寸
+        │
+   ② 内参 /8、w2c 换基、写 opencv_cameras.json
+        ↓      （一次性离线：23_prepare_dl3dv.py）
+   480×270 + fx/fy/cx/cy + w2c  （磁盘上长期就是这份）
+        │
+   ③ 每帧读入 → resize_to_cover → center_square_crop
+        ↓      （每个 __getitem__ 实时）
+   224 × 224
+        │
+   ④ *2-1 归一化 + 烘进 12 通道射线图
+        ↓
+   [B, V, 12, 224, 224]
+```
+
+#### ① 存储层：为什么是 480×270 而不是 4K
+
+DL3DV-ALL-**480P** 这个包名就是答案：官方已经把 3840×2160 按下采样做成了
+**480×270**，存在 zip 内的 `images_8/` 目录里（"8" = 1/8 边长）。
+`23_prepare_dl3dv.py:53` 的 `SCALE = 8.0` 就是这个关系：
+
+```python
+SCALE = 8.0  # 480P zip: 3840×2160 -> images_8 480×270
+```
+
+⚠️ **480P 包里没有 4K 原图**。想用更高清必须下 DL3DV-ALL-960P 或 1K/2K 卷，
+但那不是官方 FineSplat 的训练口径 —— 官方 `data.root: datasets/dl3dv_480` 明确指向 480P。
+
+⚠️ 480×270 是 **16:9**，但 `270 = 2×135` 是偶数、`480 = 2^5×15` 能被 16 整除，
+所以 `/8` 之后仍可继续被 2 整除 —— 这点很重要，因为 `resize_to_cover` 之后要
+`round` 到整数，如果原始不是 8 的倍数会直接抛
+`ValueError: 分辨率非 8 整除`（`23_prepare_dl3dv.py:59-60`）。
+
+#### ② 内参层：/8 与 w2c 换基（离线一次性）
+
+`23_prepare_dl3dv.py:66-80` 做的三件事：
+
+```python
+"h": int(h/8), "w": int(w/8)                    # 尺寸 /8
+"fx": t["fl_x"]/8, "fy": t["fl_y"]/8,           # 焦距 /8
+"cx": t["cx"]/8,   "cy": t["cy"]/8              # 主点 /8
+W = inv(A4 @ T @ C_FLIP)                        # 位姿换基
+```
+
+**内参为什么能直接 /8**：内参是像素单位的量，图像边长缩 8 倍，焦距和主点的像素坐标
+同比例缩 8 倍，视线方向不变。这一步不需要重投影验证，因为 `x = fx·X/Z + cx` 里
+`fx` 和 `cx` 都 ×1/8，`X/Z` 不变 → 归一化坐标不变。
+
+**位姿为什么要换基**：NeRF 系（`transform_matrix`，OpenGL 约定，y 向上 z 向后）→
+OpenCV 系（y 向下 z 向前），靠 `C_FLIP = diag(1,-1,-1)` 翻转 y/z 两轴；
+顶层 `applied_transform` 是 DL3DV 的坐标系归一化矩阵，要一起乘进去。
+本仓做过 6 帧全组合枚举，只有这一个式子能让旋转和平移误差同时为 0
+（详见 `23_prepare_dl3dv.py:19-22` 的记录）。
+
+⚠️ **官方没有做去畸变**（`23_prepare_dl3dv.py:10` 明确记录）：`k1..p2` 五个畸变系数
+**直接丢弃**。480P 包里已经过一轮重采样，残差畸变按官方口径就是"不建模"。
+
+#### ③ 计算层：每帧实时 resize + crop，两仓做法不同
+
+这是**唯一一道每步都跑的工序**，也是两仓最实质的分歧。DL3DV 的 480×270 是 16:9，
+224×224 是 1:1 —— **必须二选一：压扁（丢长宽比）还是裁掉（丢视野）**。
+
+**FineSplat / 2Xplat 走"裁掉"**（`dataset_utils.py:22-104`）：
+
+```python
+scale = max(target_h/orig_h, target_w/orig_w) = max(224/270, 224/480) = 0.8296
+scaled_h = round(270 * 0.8296) = 224
+scaled_w = round(480 * 0.8296) = 398          # ← 等比放大到"覆盖"224×224
+image = resize(scaled_w=398, scaled_h=224, LANCZOS)
+crop_size = min(224, 224) = 224
+start_w = (398-224)//2 = 87                   # ← 左右各裁 87，总共裁掉 174 列
+image = image[..., 0:224, 87:311]
+intrinsics[2] -= 87                           # cx 跟着平移
+```
+
+**结果：保留 224/398 = 56% 的原始视野宽度，长宽比不失真。**
+
+**MVP 桶式走"压扁"**（`MVP/data/dataset.py:18-40`）：
+
+```python
+image = cv2.resize(image, (224, 224))         # ← 480×270 硬拉成 224×224
+new_fx = fx * (224/480); new_fy = fy * (224/270)   # fx/fy 缩放比不同 → 各向异性
+```
+
+长宽比从 1.778 变成 1.0，**画面横向压扁 44%**，等于把 FOV 人为改了。
+
+⚠️ **MVP 桶式路径完全不读 `square_crop`** —— 全文件 `square_crop` 唯一出现在
+`data/dataset.py:247`（`__main__` 自测块）。所以 yaml 写 `square_crop: true`
+**对 1-a/1-b 无效**。这是官方两套入口分裂留下的坑，本仓
+`stage1ab_setup.py:196-262` 打了补丁（把 `resize_and_crop` 改成接受 `square_crop`
+并按 `resize_h/540*960` 保纵横比缩放到 patch 倍数再中心裁）。
+
+**两者视野对比**：
+
+| | 缩放 | 裁切 | 保留视野 | 长宽比 | 重采样 |
+|---|---|---|---|---|---|
+| FineSplat/2Xplat | 398×224（等比） | 左右各 87px | **56% 宽** | 保持 16:9 局部 | LANCZOS |
+| MVP 桶式 | 224×224（拉伸） | 无 | **100% 宽但压扁** | **1.778→1.0** | cv2 bilinear |
+
+⚠️ **做数值对拍必须先统一这条**。同样的 224×224 张量，两者看到的画面根本不一样，
+PSNR 差几个 dB 说不清是谁的问题。本仓对齐口径见 `STAGE1_ALIGNMENT.md:175`。
+
+#### ④ 张量层：归一化 + 12 通道射线图
+
+预处理最后一步不是"变成张量"那么简单，而是**把相机信息烘进通道**：
+
+```python
+image = tensor / 255.0                       # [0,255] → [0,1]
+i_normalized_image = image * 2.0 - 1.0       # [0,1] → [-1,1]
+i_raymap_images = concat([ray_o, ray_d, o_cross_d, i_normalized_image], dim=2)
+#                           3        3         3              3          = 12 通道
+```
+
+**所以进 Transformer 的不是 3 通道图，是 12 通道**。相机不再是外挂参数，
+而是输入的一部分（详见 §2.2）。这也是"换相机不用改模型"的原因。
+
+⚠️ **重采样核会影响报数**：`resize_mode` 两个选项 `lanczos`（PIL 重采样 uint8）
+和 `bilinear_antialias`（torch 对 float 张量重采样）**不可互换** —— 核不同、
+量化时机也不同。`dataset_utils.py` 的注释明确要求"报 PSNR 时必须声明用的哪个"。
 
 ---
 
@@ -511,6 +906,143 @@ translation_scale = 1.0 / (scene_scale * |input_c2ws[:, :3, 3]|.max())
 （训练）`_training_forward` /（推理）`_inference_forward`。
 
 **外观骨干不看原图，只看射线图**。图像信息进网络的方式是拼在射线的第 10-12 通道。
+
+### 2.1.1 三段各训什么：参数冻结表
+
+**"不跑 DA3"和"跑 DA3"不是"用不用几何"，而是"几何模块的权重是不是被优化器更新"。**
+
+先把三段的参数归属列清楚。整个模型只有两大块：
+
+```
+TwoExpertModel / MVPModel
+  ├─ geometry_backbone / pose_regressor   ← DA3-giant（只有 1-c/Stage-2/e2e 有）
+  └─ appearance_backbone                  ← 三阶段 Transformer + DPTHead + GaussianDecoder
+                                              （三段都有，且三段都在训）
+```
+
+| | 1-a | 1-b | 1-c |
+|---|---|---|---|
+| 模型类 | `MVPModel`（MVP 仓） | `mvp_offset.MVPModel`（本仓重建） | `TwoExpertModel`（2Xplat 仓） |
+| **有 DA3 吗** | ❌ **没有** | ❌ **没有** | ✅ **有**（`da3-giant`） |
+| 几何（相机）从哪来 | **GT 位姿**（数据集直接给） | **GT 位姿** | **DA3 现场预测** |
+| 训练的参数 | 外观骨干全部 | 外观骨干全部（含新高斯头） | **DA3 + 外观骨干**（联合） |
+| 损失项 | l2 + perceptual | 同 | l2 + perceptual + **trans/rot/intr** |
+| 初始化 | 从零（`from scratch`） | 从 1-a 的 120K ckpt 热启 | 从 1-b 的 85K ckpt 热启（外观）+ DA3 预训练权重 |
+| 步数 | 120,000 | 120,000 | **5,000** |
+
+**① 1-a 训练的是什么：只训"像素→高斯→图像"这一条通路**
+
+`MVPModel.forward`（`MVP/model/mvp.py:347-519`）**完全不用 DA3** ——
+全文件搜 `DepthAnything` / `da3` **零命中**。它直接读数据里的 GT 位姿：
+
+```python
+i_fxfycxcy = input_data_dict["fxfycxcy"]      # ← GT 内参
+i_c2w      = input_data_dict["c2w"]           # ← GT 位姿
+ray_o, ray_d = compute_plucmap(i_fxfycxcy, i_c2w, h, w)   # 直接烘成射线
+```
+
+所以 1-a 的训练目标非常单纯：**给定正确的相机，学会把图像变成能复原图像的高斯**。
+它要学的是"外观"——颜色、透明度、尺度、旋转该长什么样。相机是已知常量，不需要学。
+
+⚠️ **1-a 的 loss 里没有相机项**，因为 `MVP/LossComputer.forward(rendering, target)`
+签名里根本没有 `cam_info` 参数（§4.1）。位姿是 GT，没有"预测得对不对"这回事。
+
+**② 1-b 训练的是什么：换高斯头，重学"4 个高斯怎么表达 16 个高斯的面积"**
+
+1-b 同样是纯外观训练、不用 DA3，但它把高斯头从"每 patch 16 个像素对齐高斯"
+换成"每 patch 4 个 + depth/offset 参数化"（§2.6）。**参数量骤减 4 倍，但每个高斯要覆盖
+4 倍面积**，所以 `scale_bias` 从 −6.9 改成 −5.5137（= −6.9 + ln4）、
+`opacity_bias` 从 −2.0 改成 4.0。
+
+它要重新学的是：**怎么用 1/4 的点数表达同样的表面**。这不是微调，是换了一套几何参数化。
+所以也要跑 120K 步 —— 和 1-a 同量级。
+
+⚠️ 1-b 的模型类 `model.mvp_offset.MVPModel` **在公开 MVP 仓里不存在**
+（见 §0.1 阻塞 #2），本仓按 FineSplat `stage1.py` 逐行移植重建（`finesplat/mvp_offset.py`）。
+
+**③ 1-c 训练的是什么：让 DA3 学会"在只有 6~32 张图时估出可用相机"**
+
+1-c 才第一次引入 DA3-giant（`stage1.yaml:36-38`）：
+
+```yaml
+da_model_name: da3-giant
+da_model_weights_path: pretrained_weights/da3_giant.safetensors
+mvp_weights_path: pretrained_weights/appearance_backbone.pt   # ← 1-b 的产物
+```
+
+`GeometryBackbone.predict_cameras`（`stage1.py:120-161`）**在训练期就是把
+`input+target` 全部图像喂进 DA3**，拿走它预测的 `c2w` 和 `fxfycxcy`：
+
+```python
+all_images = cat([input_images, target_images], dim=1)   # 一次性全喂
+output = self._forward_pose_regressor(all_images, gt_fxfycxcy)
+i_c2w = output["extrinsics"][:, :v]                       # ← 预测位姿，不是 GT
+```
+
+**关键：这些预测位姿是带梯度的**。DA3 没有被冻结，梯度从渲染 loss 一路流回去，
+所以 1-c 在教 DA3 **"你的相机要估到能让下游渲对图的程度"**。这是纯几何自监督
+（photometric），不需要相机真值。
+
+配套的 loss 也变了 —— 多了三项显式的相机约束（`stage1.yaml:84-86`）：
+
+```yaml
+trans_loss_weight: 10        # 相对平移
+rot_loss_weight: 0.1         # 相对旋转（测地线角）
+intrinsics_loss_weight: 0.5  # fx/fy 的 MSE
+```
+
+**trans 权重给到 10**，是外观项（l2=1.0）的 10 倍 —— 说明 1-c 的主要矛盾是**把位姿拉准**，
+而不是把像素磨细。像素那边已经有 1-a/1-b 打好的底子。
+
+⚠️ **1-c 是"联合训练"不是"只训 DA3"**：`stage1.yaml` 没有任何 `freeze` 键，
+`create_optimizer(model, ...)` 收的是整个 `model` 的全部 `requires_grad=True` 参数
+（`2Xplat/src/utils/training_utils.py:74-75`）。所以 DA3 和外观骨干**同时被更新**。
+`mvp_weights_path` 只是**初始化**外观骨干，不是冻结它。
+
+⚠️ **1-c 的 tf32 被代码强制关掉**（`2Xplat/src/commands/train.py:213-215` 硬编码 `False`），
+虽然 yaml 写 `use_tf32: true`。联合训练对数值更敏感，官方选择了保守设置（§3.2 ③）。
+
+#### 为什么 1-c 只用 5,000 步
+
+这是用户最容易怀疑的一点：**前两段各 120K 步，第三段只有 5K，是不是训练不足？**
+
+不是。三个理由，按权重排：
+
+**① 它不是在"从零学习"，是在"改一个已经很不错的解的坐标系"**
+
+进入 1-c 时，外观骨干已经过了 1-a（120K）+ 1-b（120K）= **240K 步**，
+已经能把 DL3DV 的图像渲得很准。1-c 要做的事只有一件：**更换相机的来源** ——
+从"数据集给的 GT 位姿"换成"DA3 现场预测的位姿"。外观不用重学，只需要**适配**
+新的（带误差的）相机分布。
+
+**② `warmup: 0` + `lr: 2e-5` 的组合说明它是"轻推"**
+
+| | 1-a / 1-b | 1-c |
+|---|---|---|
+| `lr` | 2e-4 | **2e-5**（小 10 倍） |
+| `warmup` | 3,000 | **0**（第 0 步直接满 lr） |
+| `grad_clip_norm` | 无 | **1.0**（开始要裁剪） |
+
+`warmup: 0` 是因为不需要"慢慢起步"—— 权重已经在一个好点上，直接给满 lr 也不会炸。
+`lr` 小 10 倍是因为**大幅更新会破坏 240K 步积累的外观**。`grad_clip` 是因为
+DA3 的梯度比外观骨干野得多，必须有闸门。
+
+**③ 它要学的是一个"低维量的映射"，不是一个高维分布**
+
+DA3 要输出的东西很小：每帧一个 `c2w`（6 自由度）+ 4 个内参。相比外观骨干要生成
+**每视角 12,544 个高斯**（= 3136 patch × 4），几何的输出维度低几个数量级。
+低维映射收敛快得多 —— 5K 步 × 8 卡 × 期望 batch 2.0（`[4,2,1,1]` 四桶均分）
+≈ **8 万次样本更新**，对 6 DoF 的回归任务足够。
+
+**④ 反证：如果 5K 步不够，官方不会这么发布**
+
+`train/stage1_224res.pt` 就是 1-c 的产物，README 明确写它是 Stage-2 的输入
+（`README.md:132-134`）。Stage-2 在这个权重上能用，说明 1-c 的 5K 步是**经官方验证过的收敛点**。
+
+⚠️ **但不能反过来推"任意场景 5K 都够"**：官方是 8 卡 × 2215 个场景 × DL3DV 全域。
+换数据集、换 DA3 backbone、或从零训 DA3 都要重新估算步数。本仓
+`STAGE1_EXECUTION_PLAN.md` 明确禁止"自行减步数"，也是这个道理 —— 5K 是**官方验证值**，
+不是**通用下限**。
 
 ### 2.2 12 通道射线图输入
 
