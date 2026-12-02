@@ -82,10 +82,12 @@ def frames_from_transforms(t: dict) -> list[dict]:
     return out
 
 
-def convert_one(zip_path: str, out_root: str, dry: bool = False) -> tuple[str, str, str]:
-    """转换单个 zip。返回 (scene_id, status, detail)。status: ok/skip/fail。"""
+def convert_one(zip_path: str, out_root: str, dry: bool = False,
+                subset: str = "train") -> tuple[str, str, str]:
+    """转换单个 zip 到 <out_root>/<subset>/<scene_id>/。返回 (scene_id, status, detail)。
+    status: ok/skip/fail。subset=test 用于评测数据（官方 root/split 约定）。"""
     scene_id = os.path.splitext(os.path.basename(zip_path))[0]
-    sdir = os.path.join(out_root, "train", scene_id)
+    sdir = os.path.join(out_root, subset, scene_id)
     jp = os.path.join(sdir, "opencv_cameras.json")
 
     try:
@@ -254,6 +256,8 @@ def main() -> int:
     ap.add_argument("--scenes-file", default="", help="id 列表（每行 scene_id），只转这些")
     ap.add_argument("--volumes", default="1K,4K,8K", help="默认仅三卷子集；完整数据需显式指定 1K 至 11K")
     ap.add_argument("--workers", type=int, default=12)
+    ap.add_argument("--subset", default="train", choices=["train", "test"],
+                    help="转换落点子目录；test 用于官方评测数据（root/split 约定）")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--dry", action="store_true")
     ap.add_argument("--verify", action="store_true")
@@ -283,16 +287,17 @@ def main() -> int:
                     zips.append(os.path.join(d, fn))
     if args.limit:
         zips = zips[: args.limit]
-    print(f"待转 zip: {len(zips)} → {args.out}/train/  workers={args.workers}")
+    print(f"待转 zip: {len(zips)} → {args.out}/{args.subset}/  workers={args.workers}")
     if not zips:
         print("❌ 没有匹配 zip")
         return 1
 
-    os.makedirs(os.path.join(args.out, "train"), exist_ok=True)
+    os.makedirs(os.path.join(args.out, args.subset), exist_ok=True)
     ok_ids, fails = [], []
     n_ok = n_skip = 0
     with ProcessPoolExecutor(max_workers=args.workers) as ex:
-        futs = {ex.submit(convert_one, zp, args.out, args.dry): zp for zp in zips}
+        futs = {ex.submit(convert_one, zp, args.out, args.dry, args.subset): zp
+                for zp in zips}
         done = 0
         for fu in as_completed(futs):
             done += 1
@@ -312,8 +317,16 @@ def main() -> int:
             if done % 50 == 0 or done == len(zips):
                 print(f"  [{done}/{len(zips)}] ok={n_ok} skip={n_skip} fail={len(fails)}", flush=True)
 
-    # 训练 scene_list（与官方 txt 同为排序）
-    if not args.dry and ok_ids:
+    # 训练 scene_list（与官方 txt 同为排序）；subset=test 不动训练清单，
+    # 官方评测直接吃 root/split + test_scenes.txt，这里只核对转换缺口
+    if not args.dry and args.subset == "test" and want is not None:
+        have = {d for d in os.listdir(os.path.join(args.out, "test"))
+                if os.path.isfile(os.path.join(args.out, "test", d, "opencv_cameras.json"))}
+        gaps = sorted(want - have)
+        print(f"✅ test 就绪 {len(have)}/{len(want)}；缺口 {len(gaps)}")
+        for g in gaps[:20]:
+            print(f"   MISSING {g}")
+    if not args.dry and ok_ids and args.subset == "train":
         if want is not None:
             # 官方清单在场：按磁盘全量目录重建 ∩ 官方清单，部分运行不会抹掉旧场景；
             # 排除项（test/非官方/坏 json）与短场景披露进 train_scenes.diff.json
