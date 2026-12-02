@@ -295,8 +295,12 @@ def main() -> int:
         futs = {ex.submit(convert_one, zp, args.out, args.dry): zp for zp in zips}
         done = 0
         for fu in as_completed(futs):
-            sid, st, detail = fu.result()
             done += 1
+            try:
+                sid, st, detail = fu.result()
+            except Exception as e:  # worker 内逃逸异常（如 zip 读取 EIO）：记失败不阻塞整体
+                sid = os.path.basename(futs[fu])[:-4]
+                st, detail = "fail", f"{type(e).__name__}: {e}"
             if st == "ok":
                 n_ok += 1
                 ok_ids.append(sid)

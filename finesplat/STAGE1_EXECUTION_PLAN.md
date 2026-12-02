@@ -57,12 +57,16 @@
 - [ ] **代码/配置冻结**：三份上游 commit、media_code commit、适配补丁 SHA256、实际生效
   YAML、启动参数、依赖/编译版本留档；本机与服务器内容核对。所有训练语义差异逐项解释。
   （2026-12-02 进行中：见 `finesplat/preflight/code_freeze_manifest.json`）
-- [ ] **数据完整**：10350 个官方 train ID 的缺少/额外/重复清单、与 test 零交集；图片与
+- [x] **数据完整**：10350 个官方 train ID 的缺少/额外/重复清单、与 test 零交集；图片与
   JSON 可读；短场景/坏数据不得静默换场景或缩训练集。无法补齐的差异作为阻塞报告。
-  （2026-12-02 只读盘点完成：官方 train 10350 在 raw zip **零缺口**、坏 zip 0、
-  train∩test 0、清单无重复、存储 104T 余量；3 个上游残缺 zip 无法补齐
-  ——5dcbbc14…/dbe5cf54…/df6d30b8…（png missing），预计训练清单 10347，
-  扩转作业 201392774 进行中；可读性全量校验待转换完成后执行）
+  （2026-12-02 闭环：官方 train 10350 → 转换 10347 = 10350 - 3 上游残缺 zip
+  （5dcbbc14…/dbe5cf54…/df6d30b8… png missing，上游即缺，无法补齐）；2 个 EIO 坏 zip
+  （405f0e20…/0880f252…，sata 读错误，已用 HF 重下替换 .bad_eio 备份+重转修复）；
+  train_scenes.txt 与 MVP/2Xplat dl3dv_train.txt 均 10347 行、缺 json 0、train∩test 0、
+  无重复；38 个 test 混入旧目录已排除出清单并披露（train_scenes.diff.json）；
+  4 个 <30 帧短场景仅披露不加排除；盘点+核验脚本 `audit_dl3dv_coverage.py`，
+  证据 `/data/00950754/output/stage1_speedtest/verify/dl3dv_coverage_audit.json`。
+  ⚠️ 磁盘曾报 Errno 5 EIO（2 个文件尾部坏区，已绕开），如再出现需报管理员。）
 - [x] **同帧数据对拍**：固定 scene/frame，比较解码图片、resize/crop、K、坐标系、尺度、
   context/target 采样与归一化；核对去畸变口径，不能只比较 JSON 字段。
   （2026-12-02：`test_stage1ab_preprocess.py` 3 真实 DL3DV 场景+合成场景，根 dataset.py
