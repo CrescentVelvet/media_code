@@ -1,26 +1,33 @@
 #!/usr/bin/env bash
-# 13_case_quad.sh — 外部样例（端侧管线导出目录）四模式一把跑完，产物落在样例自己的 finesplat/
+# 13_case_quad.sh — 外部样例（端侧管线导出目录）多模式一把跑完，产物落在样例自己的 finesplat/
 #
 # 为什么要这个脚本：11 只负责把端侧 `*_stage1_cameras.json` 转成 FineSplat 格式，四模式还得
 # 手工拼 `STAGE1_ONLY × POSES_JSON`，容易漏掉某一格或用错 SCENE_NAME 导致 metrics 覆盖。
-# 这里把「转换 → 四跑 → 汇总」串成一条命令，结果按模式分目录，互不覆盖。
+# 这里把「转换 → 各模式跑 → 汇总」串成一条命令，结果按模式分目录，互不覆盖。
 #
-#   s1_np  Stage 1 纯前馈      × 无位姿（DA3 自预测）
-#   s1_p   Stage 1 纯前馈      × 端侧 JSON 位姿
-#   s2_np  Stage 1 + 4 步精修  × 无位姿
-#   s2_p   Stage 1 + 4 步精修  × 端侧 JSON 位姿
+#   s1_np   Stage 1 纯前馈      × 无位姿（DA3 自预测）
+#   s1_p    Stage 1 纯前馈      × 端侧 JSON 位姿（竞品位姿）
+#   s2_np   Stage 1 + 4 步精修  × 无位姿
+#   s2_p    Stage 1 + 4 步精修  × 端侧 JSON 位姿
+#   s1_sfm  Stage 1 纯前馈      × COLMAP SfM 位姿（可选，仅当样例有 colmap_sfm_results/）
+#
+# 三种「位姿来源」对比看 s1_np / s1_p / s1_sfm 三行：同一 Stage-1 权重、同一批图，
+# 只换喂进去的相机，差值即「位姿来源」本身的贡献。
 #
 # 用法：
 #   CASE_DIR=/mnt/d/dataset/.../case2_nopose_recentered bash finesplat/13_case_quad.sh
 #
 # 可选环境变量：
-#   OUT_ROOT     默认 $CASE_DIR/finesplat（四模式产物 + logs + 汇总）
+#   OUT_ROOT     默认 $CASE_DIR/finesplat（各模式产物 + logs + 汇总）
 #   RESIZE       默认 224（官方推理口径）
 #   NUM_VIEWS    默认读 JSON 的 viewCount
 #   CAM_JSON     样例里有多份 *_stage1_cameras.json 时显式指定
 #   SCENE_NAME   默认取目录名第一个 `_` 之前的部分（case2_nopose_recentered → case2）
 #   FORCE=1      已有 metrics.json 也重跑（默认跳过，便于断点续跑）
 #   STAGE1_CKPT  Stage-1-only 权重，默认 $MODEL_DIR/stage1_from_finesplat_224res.pt
+#   SFM_NPZ      SfM 结果路径，默认 $CASE_DIR/colmap_sfm_results/cameras.npz
+#   SKIP_SFM=1   不跑 s1_sfm（默认只要 npz 存在就跑）
+#   SFM_ALLOW_PARTIAL=1  SfM 注册不全时也跑（需配合裁剪后的图片目录，见 11a 头部）
 #
 # 注意：中文路径经 wsl.exe 传参会被吞，务必写进脚本文件再执行，或先 cd 到仓库根用相对路径。
 set -o pipefail
@@ -79,6 +86,24 @@ echo "  💾 输出   : $OUT_ROOT"
 python "$SCRIPT_DIR/11_convert_hisilicon_cameras.py" \
     --json "$CAM_JSON" --images "$IMAGES_DIR" --out "$CAM_OUT" || exit 1
 
+# 2) COLMAP SfM 位姿（可选）：npz 已是 OpenCV，不翻轴、不做 max|C| 归一
+SFM_OUT=""
+if [ "${SKIP_SFM:-0}" != "1" ]; then
+    SFM_NPZ="${SFM_NPZ:-$CASE_DIR/colmap_sfm_results/cameras.npz}"
+    if [ -f "$SFM_NPZ" ]; then
+        SFM_OUT="$OUT_ROOT/${SCENE_NAME}_sfm_cameras.json"
+        SFM_ARGS=(--npz "$SFM_NPZ" --images "$IMAGES_DIR" --out "$SFM_OUT")
+        [ "${SFM_ALLOW_PARTIAL:-0}" = "1" ] && SFM_ARGS+=(--allow-partial)
+        echo "  🧭 SfM   : $SFM_NPZ"
+        if ! python "$SCRIPT_DIR/11a_convert_sfm_cameras.py" "${SFM_ARGS[@]}"; then
+            echo "⚠️  SfM 位姿转换失败，跳过 s1_sfm（不影响其它模式）" >&2
+            SFM_OUT=""
+        fi
+    else
+        echo "  ⏭  SfM   : 无 $SFM_NPZ，跳过 s1_sfm"
+    fi
+fi
+
 run_mode() {
     local name="$1"; shift
     local out="$OUT_ROOT/$name"
@@ -112,9 +137,12 @@ run_mode s2_np
 run_mode s1_np STAGE1_ONLY=1 STAGE1_CKPT="$STAGE1_CKPT"
 run_mode s2_p  CAMERA_MODE=gt_pose_gt_intr POSES_JSON="$CAM_OUT"
 run_mode s1_p  CAMERA_MODE=gt_pose_gt_intr POSES_JSON="$CAM_OUT" STAGE1_ONLY=1 STAGE1_CKPT="$STAGE1_CKPT"
+if [ -n "$SFM_OUT" ]; then
+    run_mode s1_sfm CAMERA_MODE=gt_pose_gt_intr POSES_JSON="$SFM_OUT" STAGE1_ONLY=1 STAGE1_CKPT="$STAGE1_CKPT"
+fi
 set +e
 
-# 2) 汇总（按列名重排，`Average` 行列序是 psnr,lpips,ssim）
+# 3) 汇总（按列名重排，`Average` 行列序是 psnr,lpips,ssim）
 python - "$OUT_ROOT" "$SCENE_NAME" "$N_IMAGES" "$NUM_VIEWS" "$RESIZE" "$CASE_DIR" <<'PY'
 import json
 import sys
@@ -123,9 +151,10 @@ from pathlib import Path
 root, scene, n_img, n_view, resize, case_dir = sys.argv[1:7]
 modes = [
     ("s1_np", "Stage-1", "DA3 自预测"),
+    ("s1_p", "Stage-1", "竞品位姿"),
+    ("s1_sfm", "Stage-1", "SfM 位姿"),
     ("s2_np", "Stage-1+2", "DA3 自预测"),
-    ("s1_p", "Stage-1", "端侧 JSON"),
-    ("s2_p", "Stage-1+2", "端侧 JSON"),
+    ("s2_p", "Stage-1+2", "竞品位姿"),
 ]
 
 rows = []
@@ -143,10 +172,10 @@ def fmt(v, nd):
     return "—" if v is None else f"{v:.{nd}f}"
 
 lines = [
-    f"# 四模式汇总：{Path(case_dir).name}",
+    f"# 多模式汇总：{Path(case_dir).name}",
     "",
     f"- 输入：{n_img} 张，{resize}² 推理（原图见 case 目录），自一致评测（同一批图既是 context 也是 target）",
-    f"- 位姿：端侧旧管线 `*_stage1_cameras.json`（**不是 GT**，是估计值）",
+    "- 三种位姿来源：竞品位姿（端侧 `*_stage1_cameras.json`）/ DA3 自预测 / COLMAP SfM",
     "",
     "| 模式 | 位姿来源 | PSNR↑ | SSIM↑ | LPIPS↓ | 耗时 |",
     "|---|---|---|---|---|---|",
@@ -154,7 +183,7 @@ lines = [
 for tag, stage, pose, psnr, ssim, lpips, sec in rows:
     lines.append(f"| {stage} | {pose} | {fmt(psnr, 3)} | {fmt(ssim, 4)} | "
                  f"{fmt(lpips, 4)} | {'—' if sec is None else f'{sec:.0f} s'} |")
-lines += ["", "目录：`s1_np` / `s2_np` / `s1_p` / `s2_p`；日志在 `logs/`。", ""]
+lines += ["", "目录：`s1_np` / `s2_np` / `s1_p` / `s2_p` / `s1_sfm`；日志在 `logs/`。", ""]
 out_md = Path(root) / "quad_summary.md"
 out_md.write_text("\n".join(lines), encoding="utf-8", newline="\n")
 

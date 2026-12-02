@@ -2,9 +2,11 @@
 # 16_batch_quad_cases.sh — 对整个海思 v2 样例集批量跑四模式，并导出 PLY 与轨迹视频
 #
 # 每例产出（都在样例自己的 finesplat/ 下，不污染仓库）：
-#   ply/<case>_<mode>.ply       四份点云，固定命名，便于直接给外部工具
+#   ply/<case>_<mode>.ply       点云，固定命名，便于直接给外部工具
+#                               （四模式 + s1_sfm，后者缺位时自动跳过）
 #   orbit_<mode>/orbit.mp4      沿该例 context 相机闭环的轨迹渲染（PPT 用）
 #   s1_np/ s2_np/ s1_p/ s2_p/   原有四模式产物（metrics/rendering/target）
+#   s1_sfm/                     第三位姿来源（COLMAP SfM），单独脚本 17 补跑
 #
 # 四模式口径见 13_case_quad.sh。批量脚本只做「循环 + 失败隔离 + 汇总」，
 # 单例逻辑仍由 13 承担，避免两处口径分叉。
@@ -74,16 +76,21 @@ for idx in "${!CASES[@]}"; do
     SCENE="$SHORT"
     mkdir -p "$FS/ply"
 
+    # 五个 tag：四模式 + s1_sfm。s1_sfm 是后补的第三位姿来源，
+    # case6（SfM 只注册 2/10）与 case14（9/10）没有，下面按存在性过滤。
+    TAGS=(s1_np s2_np s1_p s2_p)
+    [ -d "$FS/s1_sfm" ] && TAGS+=(s1_sfm)
+
     # 1) PLY 固定命名导出
-    for tag in s1_np s2_np s1_p s2_p; do
+    for tag in "${TAGS[@]}"; do
         src="$FS/$tag/000001_$SCENE/point_cloud.ply"
-        [ -f "$src" ] || { echo "❌ 缺 $src" >&2; continue; }
+        [ -f "$src" ] || { echo "  ⚠️  [$tag] 缺 point_cloud.ply，跳过导出" >&2; continue; }
         cp -f "$src" "$FS/ply/${CASE_NAME}_${tag}.ply"
     done
-    echo "  💾 PLY: $FS/ply/（4 份）"
+    echo "  💾 PLY: $FS/ply/（${#TAGS[@]} 份）"
 
     # 2) 轨迹视频（同一批 context 相机 → 相对轨迹一致，可并排比）
-    for tag in s1_np s2_np s1_p s2_p; do
+    for tag in "${TAGS[@]}"; do
         ply="$FS/$tag/000001_$SCENE/point_cloud.ply"
         cams="$FS/$tag/000001_$SCENE/cameras.json"
         odir="$FS/orbit_$tag"
@@ -114,8 +121,11 @@ from pathlib import Path
 
 fs, case, summary = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
 short = case.split("_")[0]
+tags = ["s1_np", "s2_np", "s1_p", "s2_p"]
+if (fs / "s1_sfm").is_dir():
+    tags.append("s1_sfm")
 rows = []
-for tag in ("s1_np", "s2_np", "s1_p", "s2_p"):
+for tag in tags:
     m = fs / tag / f"000001_{short}" / "metrics.json"
     if not m.exists():
         continue

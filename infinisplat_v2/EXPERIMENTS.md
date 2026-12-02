@@ -6,6 +6,35 @@
 > 2026-11-02 源码/证据复核：E-26 的逐视角尺度解释已更正；E-35 的外推保证收紧。
 > 跨项目迁移方案与其它归因边界见 [NOTES.md](NOTES.md)，其中计划不属于新增实测结果。
 
+## 2026-12-02 · COLMAP 小基线失败定位 + `INTRINSICS_FROM_STAGE1` 静默失效修复
+
+### 1. 批量 SfM 里 case5 / case6 注册不全的几何原因
+
+两只 case 的十个视角几乎同机位（用竞品位姿量，**case5 光轴夹角中位 0.68°、case6 0.49°**，
+而 case1 是 24.44°；全 34 例普查见 `finesplat/EXPERIMENTS.md` 2026-12-02 条）。
+SIFT 能匹配上（画面几乎相同）却建不出三角化——`--Mapper.init_min_tri_angle 16` 是给
+正常多视角设的，对纯旋转拍摄过严。
+
+处理：`run_colmap_sfm.py` 增加 `TRI_ANGLE_FALLBACK`（默认开），按 `16 → 8 → 4 → 2`
+逐个降档重跑 mapper，取注册帧数最多的模型；不设该变量时行为与旧版完全一致。
+另加 `FROM_DB=1`：复用 `FORCE` 备份里的 `database.db`，跳过 SIFT/匹配只重跑 mapper，
+用于「SIFT 已成功、mapper 阶段中断」的历史恢复（case5/case6 重跑整条 SIFT 要几分钟且无意义）。
+
+### 2. `INTRINSICS_FROM_STAGE1` 一直是死开关（已修）
+
+`run_colmap_sfm.py` 原有两个 `mapper_overrides = []`：第 110 行（mapper_overrides 首建）
+与第 142 行（`INIT_IMAGE_ID1/2` 前）。第 142 行的重新赋值把第 131 行刚写入的
+`--ImageReader.camera_params` **清空**，导致 `INTRINSICS_FROM_STAGE1=1` 只在
+`feature_extractor` 阶段生效、到 `mapper` 阶段已丢失。该缺陷在 2026-11-30 版本即存在，
+不属于 12-02 改动引入。
+
+修复：删掉第 142 行的重新赋值（改为追加），并留注释说明为何不能重置。
+**验证状态：语法通过；未重跑 SfM 做端到端确认**——若要断言该开关现在真的生效，
+需带 `INTRINSICS_FROM_STAGE1=1` 跑一例并检查 `logs/03_mapper.log` 的命令行。
+
+> 定位过程用的临时诊断脚本（`_diag_colmap_mapper*.sh`、`_diag_tri_*.sh`、
+> `_fix_case5_6.sh`）按仓库约定未入库，结论即本节内容。
+
 ## 2026-11-26 · 海思批量总览内嵌 17 组交互位姿
 
 批量页原有“打开交互位姿”是子目录相对 HTML 链接，在预览代理下不能可靠打开。
