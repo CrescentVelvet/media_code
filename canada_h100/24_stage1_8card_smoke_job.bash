@@ -139,7 +139,10 @@ check_log() {  # $1=log $2=tag $3=ckdir
     #   ① MVP Saved checkpoint 行  ② 2Xplat "Forward step: N"  ③ ckpt 文件名
     local s1 s2 s3
     s1=$(grep -oE "Saved checkpoint at step [0-9]+" "$log" 2>/dev/null | grep -oE "[0-9]+" | sort -n | tail -1)
-    s2=$(grep -oE "Forward step: +[0-9]+|step: +[0-9]+ \(Param" "$log" 2>/dev/null | grep -oE "[0-9]+" | sort -n | tail -1)
+    # 注意 MVP 真实日志是 "Forwad step:"（作者拼写错误，非 Forward），
+    # 2Xplat 是 "Forward step:"。用 "For[a-z]*d step" 覆盖两种拼写，
+    # 避免只认一种导致解析恒空（曾因此把已存 ckpt_200 的段判成终步=0 假失败）
+    s2=$(grep -oE "For[a-z]*d step: +[0-9]+|step: +[0-9]+ \(Param" "$log" 2>/dev/null | grep -oE "[0-9]+" | sort -n | tail -1)
     s3=$(ls "$ck"/ckpt_*.pt 2>/dev/null | grep -oE "ckpt_0*([0-9]+)\.pt" | grep -oE "[0-9]+" | sort -n | tail -1)
     steps=$(printf '%s\n%s\n%s\n' "${s1:-0}" "${s2:-0}" "${s3:-0}" | sort -n | tail -1)
     ckpts=$(ls "$ck"/ckpt_*.pt 2>/dev/null | wc -l)
