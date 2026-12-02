@@ -5,9 +5,12 @@
 [对齐记录](STAGE1_ALIGNMENT.md)保留问题、修复和复验的证据。
 这里规定要完成的工作和交付物，未勾选项均不是已实现功能。
 
-> 最新修复后复审见 [对齐记录顶部](STAGE1_ALIGNMENT.md)：EMA 覆盖实现已修、真实
-> 官方/自训评测已通（31/32诊断）、MVP单卡停止上限已验证；恢复判据和评测身份
-> 仍有漏洞，可重复部署、同轮三段与周期评测尚待验收，暂不放行正式长训。
+> 最新修复后复审见 [对齐记录顶部](STAGE1_ALIGNMENT.md)：EMA 覆盖实现已修、恢复判据
+> 改为「恢复瞬间逐张量对拍」并经 29 号作业 16 项验证、评测身份与聚合判据已修（19/19
+> 负例）、统一部署入口与冻结清单已落地、独立停止上限已实现并实证、
+> **评测协议版本化为 monitor31（31 场景注册子集，不再阻塞）**。
+> 剩余：同轮三段 8 卡串联的自然退出（24 号作业 201393957 在跑）、干净副本重建冻结
+> 清单、2Xplat 8 卡长程恢复；未完成前不放行正式长训。
 
 ## WorkBuddy 执行交接：难点判断与工作方法纠正（2026-12-02）
 
@@ -209,6 +212,12 @@ wrapper 完成判定同读 stop_steps）。
   official main 23.34dB/gt 26.14dB、ours 12.04/11.89dB（200步短跑，不能单凭低分判代码错误）；
   report.json 含 ckpt 首尾局部 sha256（非全文件）、fixture hash、逐场景指标、dup/unexpected 与
   INCOMPLETE 标记（monitor 集 31/32，一份场景 JSON 缺失，待补）。
+  **协议已版本化（2026-12-02 用户决策：方案3）**：`--scene-set monitor31` 读入仓固定
+  清单 `finesplat/monitor31_scenes.txt`（31 行、sha256 `78349eaf…`）——官方 monitor32
+  里 `1de58be5…` 属上游 zip 缺 transforms.json（HF 重下不可补），31 是**注册子集**，
+  自身完整即 `complete_protocol=true`。实测 want=31 usable=31 rejected=0；负例
+  （30 项清单喂 monitor31）被拒 RC=2，判据有判别力。引用纪律：31 的结果必须写明
+  31，不可当 32 引用；补齐上游后再出 32 对照版。详见 `finesplat/protocols/monitor31.md`。
   W2 负例复跑完成：`test_eval_negatives.py` **19/19 PASS**（假 ckpt/目录 ckpt/缺 ema/
   键集不符/推理 rc=1/无 summary/NaN/视图不符/重复目录/缺场景/全无产物/集外场景/
   陈旧隔离 + **新增 N13 per_view 帧副本、N14 summary.scene_name 缺失、
@@ -223,8 +232,8 @@ wrapper 完成判定同读 stop_steps）。
   **绝对+相对双判据**（lpips 2e-3 且 5e-3；psnr/ssim 1e-4）：四组真实产物
   31 场景全过（`recheck_existing_eval.py` 对已有产物复判，不重跑推理），
   N15 注入 +1.0 仍被检出。19/19 负例全过。
-  官方权重评测不等于自训step0，完整32场景、自训step0、a/b原生评测与周期链均待验，
-  故整项仍不关闭。）
+  **剩余待验**：自训 step0 评测、a/b 原生 GT 相机评测、周期评测链；官方权重评测
+  不等于自训 step0，故整项仍不关闭。32 场景改为 monitor31 后不再是阻塞项。）
 - [ ] **预算**：正式权重/正式 batch、8 卡真实墙钟，包含数据等待、保存、评测、重启；
   分开报告 210K 发布衔接路径和 245K 满额路径。短跑停止上限不得改变 LR horizon。
   （2026-12-02 **已有8卡短跑步速，正式预算待验收**（作业201393235，三段各200步，
@@ -257,9 +266,15 @@ wrapper 完成判定同读 stop_steps）。
 用官方 `eval_ctx6_tgt8.json` / 对应视角 fixture，不随机重新抽帧；context 与 target
 实际分离，不能拿输入图重渲染当新视角分数。
 
-- **日常监测集**：从官方 test manifest 按 scene ID 稳定排序取前 32 个合格场景，
-  固定后不随结果挑选；首跑前验证各场景都满足所需 fixture。6v 每次必测，12v 同协议跟踪。
-  若数据不足则报告缺失，不能静默补入其它 scene。保存全部指标，固定 8 个场景出图。
+- **日常监测集 = monitor31（2026-12-02 冻结）**：官方 test manifest 按 scene ID 稳定
+  排序取前 32 个，去掉上游不可用的 `1de58be5…`（缺 transforms.json，HF 重下不可补），
+  余 31 个钉死为 `finesplat/monitor31_scenes.txt`（sha256 `78349eaf…`）。
+  **不在运行时从 test_scenes.txt 推导**（否则上游一变协议就静默改名）；固定后不随结果
+  挑选，首跑前验证各场景都满足所需 fixture。31 个自身完整即 `complete_protocol=true`，
+  但引用时**必须写明 31 场景**，不可当官方 32 引用。6v 每次必测，12v 同协议跟踪。
+  若数据不足则报告缺失并**整体失败**（`--strict`），不能静默补入其它 scene。
+  保存全部指标，固定 8 个场景出图。上游补齐后再出 32 场景对照版
+  （见 `finesplat/protocols/monitor31.md` 的升级条件）。
 - **全量评测**：各段结束/交接点，以及最终 1-c 5K，跑完整官方 DL3DV test。
   6v/12v 分列；24v 在资源允许时作为额外泛化检查，训练弃桶与测试视角数量分开记录。
 - 每场景及每 target 输出 PSNR↑、SSIM↑、LPIPS↓，用固定官方实现汇总 scene mean；
