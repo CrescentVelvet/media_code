@@ -67,6 +67,86 @@ def file_record(path):
     return {"path": path, "size": p.stat().st_size, "sha256": sha256(str(p))}
 
 
+# 启动 YAML 名 → 对应的源模板（用于检出「只改了这一份」的覆盖差异）
+_RUN_YAML_TEMPLATE = {
+    "1a.yaml": "configs/stage1/app_backbone_pretrain.server.yaml",
+    "1b.yaml": "configs/stage1/app_backbone_finetune.server.yaml",
+    "1c.yaml": "configs/stage1/stage1.server.yaml",
+    # 33 号 2Xplat 三段都用同一份官方 stage1 模板
+    "A.yaml": "configs/stage1/stage1.server.yaml",
+    "B1.yaml": "configs/stage1/stage1.server.yaml",
+    "B2.yaml": "configs/stage1/stage1.server.yaml",
+}
+
+
+def _flatten_scalars(txt):
+    """把 YAML 摊平成 {点号路径: 标量字符串}，用于只比较标量覆盖。
+
+    只为「找出启动 YAML 覆盖了源模板哪些键」服务，不追求完整 YAML 语义
+    （不处理锚点/多行块）。覆盖差异最终仍以行级 diff 计数 + SHA 为准，
+    这里的解析失败不会让清单失真：失败时返回 None，改只报行级 diff。
+    """
+    flat, stack = {}, []
+    for raw in txt.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip())
+        s = raw.strip()
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        if ":" in s and not s.startswith("-"):
+            k, _, v = s.partition(":")
+            k, v = k.strip(), v.strip()
+            path = ".".join([x[1] for x in stack] + [k])
+            if v == "" or v.startswith("&") or v.startswith("*"):
+                stack.append((indent, k))
+            else:
+                flat[path] = v
+    return flat
+
+
+def yaml_override_diff(run_path, tpl_path):
+    """返回启动 YAML 相对源模板的覆盖差异（只报标量键，不打印全文）。"""
+    try:
+        rt = pathlib.Path(run_path).read_text(encoding="utf-8", errors="replace")
+        tt = pathlib.Path(tpl_path).read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        return {"error": str(e)}
+    r, t = _flatten_scalars(rt), _flatten_scalars(tt)
+    if r is None or t is None:
+        return {"scalar_parse": "failed"}
+    added = sorted(set(r) - set(t))
+    removed = sorted(set(t) - set(r))
+    changed = sorted(k for k in (set(r) & set(t)) if r[k] != t[k])
+    return {
+        "template": tpl_path,
+        "changed": {k: {"template": t[k], "run": r[k]} for k in changed},
+        "added_keys": added,
+        "removed_keys": removed,
+        "n_changed": len(changed),
+    }
+
+
+def collect_run_configs(args):
+    """收集 --run-yaml-dir 下实际启动 YAML 的 hash 与源模板覆盖差异。"""
+    out = {}
+    for d in (args.run_yaml_dir or []):
+        if not os.path.isdir(d):
+            out[d] = {"error": "missing_dir"}
+            continue
+        for name in sorted(_RUN_YAML_TEMPLATE):
+            p = os.path.join(d, name)
+            if not os.path.isfile(p):
+                continue
+            rec = file_record(p)
+            tpl = _RUN_YAML_TEMPLATE[name]
+            rec["template_rel"] = tpl
+            rec["override_vs_template"] = yaml_override_diff(
+                p, os.path.join(FS_DIR, tpl))
+            out[p] = rec
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="")
@@ -80,6 +160,10 @@ def main():
     ap.add_argument("--media-code-finesplat", default="",
                     help="默认 <media-code>/finesplat；重建副本可用独立清单目录")
     ap.add_argument("--label", default="live", help="清单标签（live / fresh），便于对拍识别")
+    # 2026-12-02 GPT 第三轮复核 P2：启动 YAML 必须单独冻结（源模板 ≠ 实际启动）
+    ap.add_argument("--run-yaml-dir", action="append", default=[],
+                    help="实际启动 YAML 目录（可重复）；如 "
+                         "/data/00950754/output/stage1_8card/yaml")
     args = ap.parse_args()
 
     global MEDIA_CODE, FS_DIR
@@ -145,11 +229,18 @@ def main():
             rec["patch_markers"] = {"error": str(e)}
         m["trainers"][name] = rec
 
+    # 源模板：仓库里受版本管理的官方配置（三份）
     m["configs"] = {}
     for rel in ("configs/stage1/stage1.server.yaml",
                 "configs/stage1/app_backbone_pretrain.server.yaml",
                 "configs/stage1/app_backbone_finetune.server.yaml"):
         m["configs"][rel] = file_record(os.path.join(FS_DIR, rel))
+
+    # 实际启动 YAML（GPT 第三轮复核 P2）：只冻结源模板不够——作业真正喂给 trainer
+    # 的是 24/33 号在运行时**生成**的 1a/1b/1c.yaml（加了 stop_steps、
+    # checkpoint_dir 等覆盖）。源模板哈希相等不能证明"那次训练用的是哪份配置"。
+    # 故启动 YAML 单独入清单，并记录它与源模板的覆盖差异（diff）。
+    m["run_configs"] = collect_run_configs(args)
 
     # 2026-12-02「干净副本重建」关：数据清单是 setup 的可重建产物，也是训练数据范围
     # 的身份。只记行数不够——要能证明重建副本拿到的是同一份 10347 行清单。

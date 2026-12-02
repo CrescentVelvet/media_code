@@ -1,6 +1,6 @@
 {
  "label": "live",
- "collected_at": "2026-12-02T15:05:23+00:00",
+ "collected_at": "2026-12-02T17:42:33+00:00",
  "host": "h100a011",
  "repos": {
   "FineSplat": {
@@ -44,13 +44,22 @@
    "path": "/data/00950754/code/media_code",
    "commit": "e22ef67c17d3471cc373889e9652abcbd24044b9 finesplat: 执行计划按 monitor31 决策更新——32场景不再阻塞",
    "dirty_files": [
-    "M finesplat/collect_freeze_manifest.py",
+    "M canada_h100/26_stage1_eval_job.bash",
+    " M finesplat/collect_freeze_manifest.py",
+    " M finesplat/evaluate_stage1.py",
+    " M finesplat/fix_ema_resume.py",
+    " M finesplat/patch_stop_cap.py",
     " M finesplat/preflight/code_freeze_manifest.json",
     " M finesplat/stage1_deploy.py",
     " M finesplat/stage1ab_setup.py",
     " M finesplat/stage1c_setup.py",
     "?? canada_h100/32_freeze_rebuild.sh",
-    "?? finesplat/freeze_rebuild_verify.py"
+    "?? canada_h100/33_2xplat_8card_resume_job.bash",
+    "?? canada_h100/34_2xplat_determinism_probe_job.bash",
+    "?? finesplat/compare_2xplat_8card_resume.py",
+    "?? finesplat/freeze_rebuild_verify.py",
+    "?? finesplat/test_2xplat_judge_p1.py",
+    "?? finesplat/test_2xplat_resume_negatives.py"
    ]
   }
  },
@@ -117,13 +126,13 @@
   },
   "fix_ema_resume.py": {
    "path": "/data/00950754/code/media_code/finesplat/fix_ema_resume.py",
-   "size": 8139,
-   "sha256": "b3db01cd26d64ac1583b2e6a299d6ab3bf5b2b1cdbc3b04019a0abf1e4552073"
+   "size": 9520,
+   "sha256": "25d973aeac660a3b421d98616ff9f3d5698b1f82323364b0836340b2f510c3ef"
   },
   "patch_stop_cap.py": {
    "path": "/data/00950754/code/media_code/finesplat/patch_stop_cap.py",
-   "size": 6752,
-   "sha256": "5f10d5bdb6673e6b0fdd630b0df7f51c1ab25bc685cbed6153a74570c2f4becb"
+   "size": 8528,
+   "sha256": "267f7690cba6f06c11350a05a722e43b605609204ec858585815813dcf8d1f66"
   },
   "verify_ema_restore_instant.py": {
    "path": "/data/00950754/code/media_code/finesplat/verify_ema_restore_instant.py",
@@ -132,13 +141,13 @@
   },
   "stage1_deploy.py": {
    "path": "/data/00950754/code/media_code/finesplat/stage1_deploy.py",
-   "size": 11084,
-   "sha256": "b49e45c553c42fa813715e43ca2c21dec7e2b919f732a3b53c33c31e5d75b63f"
+   "size": 12524,
+   "sha256": "450706af7dc9facb4a1efe56f82357d05b81f047afb88b6c4b803321a58a4134"
   },
   "evaluate_stage1.py": {
    "path": "/data/00950754/code/media_code/finesplat/evaluate_stage1.py",
-   "size": 27035,
-   "sha256": "d96456ca2e1b43edf4884939e135afeea2a57c4165258210b1d8ba90a5836fe4"
+   "size": 27300,
+   "sha256": "b6d90afdaf1a0838e81bb8ee8a6fca1ddc0ab85a9cf99a8fe23aa39cf1c773f7"
   },
   "test_eval_negatives.py": {
    "path": "/data/00950754/code/media_code/finesplat/test_eval_negatives.py",
@@ -157,8 +166,8 @@
   },
   "freeze_rebuild_verify.py": {
    "path": "/data/00950754/code/media_code/finesplat/freeze_rebuild_verify.py",
-   "size": 18344,
-   "sha256": "7cb78805368a1df559beeac14d7c376cf3b509c0e40d31015906abf6a8a3a575"
+   "size": 21801,
+   "sha256": "878f42851ec4f2484b441230be087116db69204c391d67206ddeace7810e218e"
   },
   "monitor31_scenes.txt": {
    "path": "/data/00950754/code/media_code/finesplat/monitor31_scenes.txt",
@@ -226,6 +235,211 @@
    "path": "/data/00950754/code/media_code/finesplat/configs/stage1/app_backbone_finetune.server.yaml",
    "size": 3398,
    "sha256": "1b2a7f8ad7c0b693235a7870c0a705feabba1bbf277b94495d6c47122e892b73"
+  }
+ },
+ "run_configs": {
+  "/data/00950754/output/stage1_8card/yaml/1a.yaml": {
+   "path": "/data/00950754/output/stage1_8card/yaml/1a.yaml",
+   "size": 3036,
+   "sha256": "de380d686d5c966933a93ba689ea5a4e1382f2dae3e5ec62c06dcff0926c104f",
+   "template_rel": "configs/stage1/app_backbone_pretrain.server.yaml",
+   "override_vs_template": {
+    "template": "/data/00950754/code/media_code/finesplat/configs/stage1/app_backbone_pretrain.server.yaml",
+    "changed": {
+     "training.checkpoint_dir": {
+      "template": "\"/data/sata/00950754/finesplat/stage1/ckpt/appearance_backbone_pretrain\"",
+      "run": "/data/00950754/output/stage1_8card/ckpt_1a"
+     }
+    },
+    "added_keys": [
+     "training.stop_steps"
+    ],
+    "removed_keys": [],
+    "n_changed": 1
+   }
+  },
+  "/data/00950754/output/stage1_8card/yaml/1b.yaml": {
+   "path": "/data/00950754/output/stage1_8card/yaml/1b.yaml",
+   "size": 3358,
+   "sha256": "01281294cbb3cc8e76d17d26ccdf9f33aeb2063f853e035bec9b2a4e6d87d44d",
+   "template_rel": "configs/stage1/app_backbone_finetune.server.yaml",
+   "override_vs_template": {
+    "template": "/data/00950754/code/media_code/finesplat/configs/stage1/app_backbone_finetune.server.yaml",
+    "changed": {
+     "training.checkpoint_dir": {
+      "template": "\"/data/sata/00950754/finesplat/stage1/ckpt/appearance_backbone_finetune\"",
+      "run": "/data/00950754/output/stage1_8card/ckpt_1b"
+     },
+     "training.resume_ckpt": {
+      "template": "\"/data/sata/00950754/finesplat/stage1/ckpt/appearance_backbone_pretrain/ckpt_0000000000120000.pt\"",
+      "run": "\"/data/00950754/output/stage1_8card/ckpt_1a/ckpt_0000000000000200.pt\""
+     }
+    },
+    "added_keys": [
+     "training.stop_steps"
+    ],
+    "removed_keys": [],
+    "n_changed": 2
+   }
+  },
+  "/data/00950754/output/stage1_8card/yaml/1c.yaml": {
+   "path": "/data/00950754/output/stage1_8card/yaml/1c.yaml",
+   "size": 3346,
+   "sha256": "6cb4f2278c2e34991bc7e4da80e1daf5b855625174a81b313b0c0cb16ef21f89",
+   "template_rel": "configs/stage1/stage1.server.yaml",
+   "override_vs_template": {
+    "template": "/data/00950754/code/media_code/finesplat/configs/stage1/stage1.server.yaml",
+    "changed": {
+     "model.mvp_weights_path": {
+      "template": "/data/sata/00950754/finesplat/stage1/ckpt/appearance_backbone_finetune/ckpt_0000000000085000.pt",
+      "run": "\"/data/00950754/output/stage1_8card/ckpt_1b/ckpt_0000000000000200.pt\""
+     },
+     "training.batch_size_per_gpu": {
+      "template": "[4, 2, 1, 1]",
+      "run": "[4, 2]"
+     },
+     "training.checkpoint_dir": {
+      "template": "/data/sata/00950754/finesplat/stage1/ckpt/stage1_joint",
+      "run": "/data/00950754/output/stage1_8card/ckpt_1c"
+     },
+     "training.num_views": {
+      "template": "[6, 12, 24, 32]",
+      "run": "[6, 12]"
+     },
+     "training.target_views": {
+      "template": "[6, 6, 6, 1]",
+      "run": "[6, 6]"
+     }
+    },
+    "added_keys": [
+     "training.stop_steps"
+    ],
+    "removed_keys": [],
+    "n_changed": 5
+   }
+  },
+  "/data/00950754/output/stage1_2xp_resume/yaml/A.yaml": {
+   "path": "/data/00950754/output/stage1_2xp_resume/yaml/A.yaml",
+   "size": 3383,
+   "sha256": "77556b057d0b56b58ed687e99f5df01f97de1c32d6c582f48eb9c0c51a59f8c5",
+   "template_rel": "configs/stage1/stage1.server.yaml",
+   "override_vs_template": {
+    "template": "/data/00950754/code/media_code/finesplat/configs/stage1/stage1.server.yaml",
+    "changed": {
+     "model.mvp_weights_path": {
+      "template": "/data/sata/00950754/finesplat/stage1/ckpt/appearance_backbone_finetune/ckpt_0000000000085000.pt",
+      "run": "\"/data/00950754/output/stage1_8card/ckpt_1b/ckpt_0000000000000200.pt\""
+     },
+     "training.batch_size_per_gpu": {
+      "template": "[4, 2, 1, 1]",
+      "run": "[4, 2]"
+     },
+     "training.checkpoint_dir": {
+      "template": "/data/sata/00950754/finesplat/stage1/ckpt/stage1_joint",
+      "run": "/data/00950754/output/stage1_2xp_resume/work/ckpt_A"
+     },
+     "training.checkpoint_every": {
+      "template": "1000",
+      "run": "120"
+     },
+     "training.num_views": {
+      "template": "[6, 12, 24, 32]",
+      "run": "[6, 12]"
+     },
+     "training.target_views": {
+      "template": "[6, 6, 6, 1]",
+      "run": "[6, 6]"
+     }
+    },
+    "added_keys": [
+     "training.reset_training_state",
+     "training.stop_steps"
+    ],
+    "removed_keys": [],
+    "n_changed": 6
+   }
+  },
+  "/data/00950754/output/stage1_2xp_resume/yaml/B1.yaml": {
+   "path": "/data/00950754/output/stage1_2xp_resume/yaml/B1.yaml",
+   "size": 3383,
+   "sha256": "123c53206658cfab2a3d813baaebf03f68cc33a81e0f3c3f321bfaf9c03b19d6",
+   "template_rel": "configs/stage1/stage1.server.yaml",
+   "override_vs_template": {
+    "template": "/data/00950754/code/media_code/finesplat/configs/stage1/stage1.server.yaml",
+    "changed": {
+     "model.mvp_weights_path": {
+      "template": "/data/sata/00950754/finesplat/stage1/ckpt/appearance_backbone_finetune/ckpt_0000000000085000.pt",
+      "run": "\"/data/00950754/output/stage1_8card/ckpt_1b/ckpt_0000000000000200.pt\""
+     },
+     "training.batch_size_per_gpu": {
+      "template": "[4, 2, 1, 1]",
+      "run": "[4, 2]"
+     },
+     "training.checkpoint_dir": {
+      "template": "/data/sata/00950754/finesplat/stage1/ckpt/stage1_joint",
+      "run": "/data/00950754/output/stage1_2xp_resume/work/ckpt_B"
+     },
+     "training.checkpoint_every": {
+      "template": "1000",
+      "run": "120"
+     },
+     "training.num_views": {
+      "template": "[6, 12, 24, 32]",
+      "run": "[6, 12]"
+     },
+     "training.target_views": {
+      "template": "[6, 6, 6, 1]",
+      "run": "[6, 6]"
+     }
+    },
+    "added_keys": [
+     "training.reset_training_state",
+     "training.stop_steps"
+    ],
+    "removed_keys": [],
+    "n_changed": 6
+   }
+  },
+  "/data/00950754/output/stage1_2xp_resume/yaml/B2.yaml": {
+   "path": "/data/00950754/output/stage1_2xp_resume/yaml/B2.yaml",
+   "size": 3383,
+   "sha256": "a2222f64a9dd9733d867191c8db0644822c30f8133a81bb59492c1f23aa3937c",
+   "template_rel": "configs/stage1/stage1.server.yaml",
+   "override_vs_template": {
+    "template": "/data/00950754/code/media_code/finesplat/configs/stage1/stage1.server.yaml",
+    "changed": {
+     "model.mvp_weights_path": {
+      "template": "/data/sata/00950754/finesplat/stage1/ckpt/appearance_backbone_finetune/ckpt_0000000000085000.pt",
+      "run": "\"/data/00950754/output/stage1_8card/ckpt_1b/ckpt_0000000000000200.pt\""
+     },
+     "training.batch_size_per_gpu": {
+      "template": "[4, 2, 1, 1]",
+      "run": "[4, 2]"
+     },
+     "training.checkpoint_dir": {
+      "template": "/data/sata/00950754/finesplat/stage1/ckpt/stage1_joint",
+      "run": "/data/00950754/output/stage1_2xp_resume/work/ckpt_B"
+     },
+     "training.checkpoint_every": {
+      "template": "1000",
+      "run": "120"
+     },
+     "training.num_views": {
+      "template": "[6, 12, 24, 32]",
+      "run": "[6, 12]"
+     },
+     "training.target_views": {
+      "template": "[6, 6, 6, 1]",
+      "run": "[6, 6]"
+     }
+    },
+    "added_keys": [
+     "training.reset_training_state",
+     "training.stop_steps"
+    ],
+    "removed_keys": [],
+    "n_changed": 6
+   }
   }
  },
  "data_lists": {

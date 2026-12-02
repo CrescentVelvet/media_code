@@ -26,11 +26,16 @@ echo "=== 1. 判据自检（差异必被检出）==="
 "$PY" "$FSDIR/freeze_rebuild_verify.py" --selftest || { echo "SELFTEST_FAIL"; exit 1; }
 
 echo ""
-echo "=== 2. 干净副本重建 + 对拍 ==="
+echo "=== 2. 干净副本重建 + 对拍（含实际启动 YAML）==="
+# --run-yaml-dir：GPT 第三轮复核 P2 —— 源模板哈希相等只证明"两份相同的模板"，
+# 真正喂给 trainer 的是 24/33 号运行时生成的 1a/1b/1c.yaml（含 stop_steps 等覆盖）。
+# 把它们一并冻结并记录相对源模板的覆盖差异，才算证明"那次训练用的是哪份配置"。
 "$PY" "$FSDIR/freeze_rebuild_verify.py" \
   --work "$WORK" \
   --scene-json-list "$DATA/train_scenes.txt" \
   --scene-json-dir "$DATA/train" \
+  --run-yaml-dir /data/00950754/output/stage1_8card/yaml \
+  --run-yaml-dir /data/00950754/output/stage1_2xp_resume/yaml \
   --python "$PY" "$@"
 RC=$?
 echo ""

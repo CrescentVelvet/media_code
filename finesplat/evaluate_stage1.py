@@ -16,8 +16,8 @@ P1/P2 三处判定漏洞：
     会使 monitor32 掉到 31，故 report 记 complete=False 并显式标为不完整，需 --strict
     或补齐数据才算正式固定协议通过。
     **已版本化**：`--scene-set monitor31` 读入仓固定清单（见 protocols/monitor31.md）——
-    官方 32 里 1de58be5… 上游 zip 缺 transforms.json 永远不可用，31 是注册子集；
-    引 31 的结果必须写明 31，不可当 32 引用。
+    官方 32 里 1de58be5… 的上游 zip 是空图包（transforms.json 完好但 images_8/ 为空、
+    图像数 0），永远不可评，31 是注册子集；引 31 的结果必须写明 31，不可当 32 引用。
   - P2-2：fail() 在任何检查之前先建立运行身份与报告目录（原版 out_base_run
     在第 231 行才赋值，早期失败抛 NameError 无法落盘）；ckpt 存在性检查先于 hash，
     缺文件不抛异常。
@@ -361,8 +361,9 @@ def main() -> int:
     if args.scene_set == "monitor32":
         want = all_ids[:32]
     elif args.scene_set == "monitor31":
-        # 版本化固定协议：32 个里 1de58be5…（上游 zip 缺 transforms.json → 无
-        # opencv_cameras.json）永远不可用，故把可用 31 个钉死成文件入仓。
+        # 版本化固定协议：32 个里 1de58be5… 的上游 zip 是**空图包**（transforms.json
+        # 完好，但 images_8/ 为空、图像数 0）→ 无 opencv_cameras.json 可评，
+        # 故把可用 31 个钉死成文件入仓。
         # **必须读入仓清单，不在运行时从 test_scenes.txt 推导**——否则上游数据
         # 一变，协议就静默改名（这是"判据漂移"类坑）。清单变了要人工改+改 hash。
         pin = args.scenes_file or os.path.join(
@@ -398,9 +399,10 @@ def main() -> int:
     if args.scene_set == "monitor31":
         report["protocol_family"] = "monitor31"
         report["protocol_note"] = (
-            "31 场景 = 官方 monitor32 去掉 1de58be5…（上游 zip 缺 transforms.json，"
-            "HF 重下不可补）。与 32 场景结果的统计差异见 protocols/monitor31.md；"
-            "引用时必须写明是 31 而非 32。")
+            "31 场景 = 官方 monitor32 去掉 1de58be5…（上游 zip 是空图包：transforms.json "
+            "完好 283KB/319 帧/内参齐全，但 images_8/ 为空目录、图像数 0；HF 上同文件 "
+            "size 也是 45002 字节，重下不可补）。与 32 场景结果的统计差异见 "
+            "protocols/monitor31.md；引用时必须写明是 31 而非 32。")
     else:
         report["protocol_family"] = args.scene_set
     print(f"scenes: want={len(want)} usable={len(good)} rejected={len(bad)}")

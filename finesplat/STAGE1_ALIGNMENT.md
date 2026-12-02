@@ -97,12 +97,34 @@ forward及param_update双步数、optimizer/scheduler状态，加入NaN、Inf、
 | P2 冻结对拍 live/fresh 共用配置路径 | fresh 侧独立 `finesplat_copy/`（configs+patches+protocols+收集器本体）；「反向差集为空」改为**程序断言** | 32 号重跑 RC=0、15/15 复现；反向断言逐仓 PASS（MVP live=10/fresh=10、2Xplat 5/5） |
 
 **仍未处理（保持原边界，不扩大表述）**：
-- 26 号入口仍用 `monitor32` 且不传 `--strict`；`output/eval_prototype/` 的临时副本
-  hash 与仓内不一致且缺 monitor31 分支——正式评测入口统一仍待做。
 - 自训 step0 评测、a/b 原生 GT 相机评测、周期 checkpoint 原子完成/ready 标识/
   评测队列/失败恢复演练、含这些开销的预算；训练数学对拍；10347/10350 数据偏差。
 - 探针在独立小模型上直接调加载函数，未走完整 trainer 初始化后第一步；
   固定 batch/RNG 的更新状态对拍仍未实现。
+
+> 上表第 4 行的「反向差集程序断言」与「fresh 独立配置」已在同一轮补齐；
+> 但当时**仍有两项没做**（26 号入口未统一、启动 YAML 未冻结），见下一节
+> 「第三轮复核 P2 剩余两项」——那份表只覆盖了当轮宣称修掉的部分。
+
+---
+
+## 2026-12-02 第三轮复核 P2 剩余两项（上一节遗漏补完）
+
+上一节的复验只覆盖了四项中的判定器/部署部分。逐条回读复核原文后发现
+**还有两项当时确实没做**，本轮补齐：
+
+| 复核项 | 当时的实际状态 | 本轮修法 | 复验证据 |
+|---|---|---|---|
+| P2 monitor31 未接入 26 号入口 | 26 号仍跑 `output/eval_prototype/evaluate_stage1.py --scene-set monitor32`，**不传 strict**；该副本 md5 `d2c57607`、`grep monitor31`=**0 次**，与仓内 `7b993bac`（含 12 处 monitor31）不是同一份代码 | 26 号改指**仓内受 git 管理的** `finesplat/evaluate_stage1.py`；协议固定 `--scene-set monitor31 --strict`；加前置门「EV 不含 monitor31 分支即 `exit 8`」，并落 `eval_script_md5.txt` + git commit 便于溯源 | 副本 md5 实测 `d2c57607`、`grep -c monitor31`=0；仓内 `7b993bac`、12 处 → 前置门能拦住旧副本 |
+| P2 冻结报告把「配置已冻结」写大 | 清单 `configs` 段只有 3 份**源模板**；24/33 号实际喂给 trainer 的是运行时生成的 `1a/1b/1c.yaml`、`A/B1/B2.yaml`（含 stop_steps 等覆盖），**完全没有入清单**。故「配置哈希一致」只证明源模板相同，不能证明那次训练用的哪份配置 | 收集器新增 `run_configs` 段（`--run-yaml-dir` 可重复）：记每份启动 YAML 的 SHA 与 `override_vs_template`（changed/added/removed 标量键 + 源模板路径）；对拍脚本把 `run_configs` 纳入逐项比对；32 号入口传两个实际 YAML 目录 | 32 号重跑 **RC=0 / verdict=PASS**，`run_configs` 6 份全 **SAME**；覆盖差异如实记录：`1a` changed=1+`stop_steps`、`1b`=2+`stop_steps`、`1c`=5+`stop_steps`、`A/B1/B2` 各 6 + `reset_training_state`/`stop_steps` |
+| （附）脚本内 protocol_note 归因仍写错 | `evaluate_stage1.py` 三处（docstring、monitor31 分支注释、`protocol_note` 文本）仍写「上游 zip **缺 transforms.json**」，与已实测纠正的「元数据完好、图像全空」矛盾 | 三处统一改为「空图包：transforms.json 完好 283KB/319 帧/内参齐全，但 `images_8/` 为空、图像数 0；HF 同文件 size 也是 45002，重下不可补」 | `grep -n transforms.json` 三处文本均为新表述；`test_eval_negatives.py` 19/19 仍全过 |
+
+**这一项仍没做（明确记录，避免再被当成已完成）**：
+- **未补跑新一轮 monitor31+strict 的真实基线报告**。当前 `stage1_eval/main/6v/*/run_*/report.json`
+  最新几份仍是旧副本产物（`scene_set=None`、`protocol_family=None`、
+  `complete_protocol=False`、usable=31/rejected=1），无法作为「31 协议正式基线」引用。
+  需要提交一次 26 号作业产出带 `protocol_family=monitor31`、`complete_protocol=True`
+  的新报告后，才能销这一项。
 
 ---
 

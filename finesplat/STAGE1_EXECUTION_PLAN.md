@@ -15,8 +15,16 @@
 > 上一轮复审指出的三处仍已修并实证：dmon 列错位（曾算出"82 张卡"）、
 > NaN 漏检（只查 "NaN or Inf loss"，漏掉 `loss: nan`）、`--check` 会写文件
 > （只传给 setup，两个补丁脚本仍真改盘 → 现各有 `--check`，mtime 对拍未变）。
-> **仍开**：自训 step0 评测、a/b 原生 GT 相机评测、周期保存/评测队列与 ready
-> manifest、含评测开销的正式预算；monitor31 正式评测入口尚未统一。
+> **第三轮复核 P2 剩余两项已补**：26 号评测入口改为仓内受版本管理的
+> `finesplat/evaluate_stage1.py` + `--scene-set monitor31 --strict`（旧
+> `output/eval_prototype/` 副本 md5 `d2c57607` 无 monitor31 分支，已加前置门拦）；
+> 冻结清单新增 `run_configs` 段，把 24/33 号**运行时生成的实际启动 YAML**
+> （`1a/1b/1c/A/B1/B2`，含 stop_steps 等覆盖）连同相对源模板的覆盖差异一并冻结，
+> 32 号对拍 RC=0、6 份全 SAME。脚本内 `protocol_note` 的「缺 transforms.json」
+> 错误归因也已按「空图包」实测纠正。
+> **仍开**：**尚未补跑 monitor31+strict 的真实基线报告**（现有 `run_*/report.json`
+> 仍是旧副本产物，`protocol_family=None`，不能当 31 协议基线引用）；自训 step0
+> 评测、a/b 原生 GT 相机评测、周期保存/评测队列与 ready manifest、含评测开销的预算。
 
 ## WorkBuddy 执行交接：难点判断与工作方法纠正（2026-12-02）
 

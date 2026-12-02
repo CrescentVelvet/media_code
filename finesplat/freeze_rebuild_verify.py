@@ -135,13 +135,16 @@ def deploy_fresh(mvp, xpl, media_code_finesplat, scene_list, scene_dir, py):
     return sh(cmd, timeout=3600, check=False)
 
 
-def collect(media_code, fs_dir, mvp, xpl, fsroot, out, label, py):
+def collect(media_code, fs_dir, mvp, xpl, fsroot, out, label, py,
+            run_yaml_dirs=()):
     cmd = [py, os.path.join(fs_dir, "collect_freeze_manifest.py"),
            "--out", out, "--label", label,
            "--media-code", media_code,
            "--media-code-finesplat", fs_dir,
            "--mvp-root", mvp, "--twoxplat-root", xpl,
            "--finesplat-root", fsroot]
+    for d in run_yaml_dirs:
+        cmd += ["--run-yaml-dir", d]
     sh(cmd, timeout=1800)
     with open(out, encoding="utf-8") as f:
         return json.load(f)
@@ -241,6 +244,10 @@ def main() -> int:
     ap.add_argument("--media-code-finesplat", default=FS_DIR)
     ap.add_argument("--python", default="")
     ap.add_argument("--reuse", action="store_true", help="复用已建好的副本，不重复 clone/deploy")
+    ap.add_argument("--run-yaml-dir", action="append", default=[],
+                    help="实际启动 YAML 目录（可重复），如 "
+                         "/data/00950754/output/stage1_8card/yaml；"
+                         "用于冻结「真正喂给 trainer 的配置」而非只冻结源模板")
     ap.add_argument("--skip-deploy", action="store_true", help="只对拍，不跑部署")
     args = ap.parse_args()
 
@@ -306,12 +313,17 @@ def main() -> int:
                 shutil.copyfile(p, os.path.join(fresh_fs, fn))
         print(f"  fresh 侧独立 finesplat 副本 -> {fresh_fs}")
 
+    # GPT 第三轮复核 P2：启动 YAML 也要冻结。live 侧记实际启动过的 YAML 目录
+    # （--run-yaml-dir 可重复），fresh 侧用同一目录以便对拍覆盖差异是否一致。
+    run_dirs = list(args.run_yaml_dir or [])
     live_m = collect(args.media_code, args.media_code_finesplat,
                      LIVE["MVP"], LIVE["2Xplat"], LIVE["FineSplat"],
-                     os.path.join(work, "manifest_live.json"), "live", py)
+                     os.path.join(work, "manifest_live.json"), "live", py,
+                     run_yaml_dirs=run_dirs)
     fresh_m = collect(args.media_code, fresh_fs,
                       mvp, xpl, fsroot,
-                      os.path.join(work, "manifest_fresh.json"), "fresh", py)
+                      os.path.join(work, "manifest_fresh.json"), "fresh", py,
+                      run_yaml_dirs=run_dirs)
 
     # 反向硬检查（GPT P2：此前"反向差集为空"只是我口头观察，程序并未检查）：
     # 重建副本的脏文件集合必须是现网脏文件集合的子集，否则说明部署链多打了东西。
@@ -332,7 +344,8 @@ def main() -> int:
     detail = {}
 
     # --- 4.1 trainers / configs / data_lists / finesplat_sources ---
-    for section in ("trainers", "configs", "data_lists", "finesplat_sources"):
+    for section in ("trainers", "configs", "run_configs", "data_lists",
+                    "finesplat_sources"):
         detail[section] = {}
         keys = sorted(set(live_m.get(section, {})) | set(fresh_m.get(section, {})))
         print(f"\n--- {section} ---")
