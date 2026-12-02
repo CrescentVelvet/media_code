@@ -85,7 +85,18 @@ python 08_gen_case_slides.py     # -> D:\ppt\_src\...\slides\p01..p34.slide
 
 # 定量台账：34 case x 四模型逐例 PSNR 总表（双表 + 底条统计）
 python 09_gen_allnum_slide.py    # -> slides/12.slide（PPT 第 8 页）
+
+# 视角数消融的 704 口径复测（把 v6/v10 两臂 PLY 按主榜口径渲到 704，重算 PSNR）
+# 推理本身由 finesplat/19_ablation_viewcount.sh 产 PLY（那是 224 口径）
+CASE=case1 ARM=both python 20_render_ablation_704.py
+python 21_summarize_704.py       # -> vcount_ablation/vcount_704_summary.md（含配对 t 检验）
 ```
+
+> **704 渲染需要 `vggt_human` env 且要显式给 CUDA_HOME**。`bash -lc` 不激活 conda 时
+> `nvcc`/`gcc` 都不在 PATH，gsplat 会报 `No CUDA toolkit found` 并把 `_C` 置成 None，
+> 最终表现为 `AttributeError: 'NoneType' has no attribute 'CameraModelType'`。修法：
+> `export CUDA_HOME=$HOME/miniconda3/envs/vggt_human`，`CC`/`CXX` 指向该 env 的
+> `x86_64-conda-linux-gnu-gcc/g++`（**系统没装 gcc，sudo 要密码**），PATH 去掉 Windows 段。
 
 `04_psnr_curve.py` 的 x 轴是 **case 编号自然序（1..34）**，不是按海思 PSNR 降序——这样能看见真实样例顺序上的分数分布（哪些 case 是难度尖峰、哪几例位姿收益大）。纵轴固定 2 dB 刻度，缺位的 s1_sfm 断线且均值单独标 n。
 
