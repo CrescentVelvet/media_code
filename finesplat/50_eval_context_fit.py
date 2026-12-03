@@ -188,6 +188,22 @@ def save_pngs(raw, gt, out_dir):
                                      os.path.join(out_dir, "gt", "%d.png" % i))
 
 
+def save_sheet(raw, gt, path):
+    """一行：上排 GT、下排渲染，便于一眼看“糊在哪”。
+
+    纯诊断用途，不参与任何指标计算。
+    """
+    import torch
+    import torchvision
+
+    r = raw.clamp(0, 1)
+    g = gt.clamp(0, 1)
+    n = min(r.shape[0], 8)
+    grid = torch.cat([g[:n], r[:n]], dim=0)              # (2n, C, H, W)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    torchvision.utils.save_image(grid, path, nrow=n, padding=2, pad_value=1.0)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", required=True)
@@ -199,6 +215,8 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=0, help="只跑前 N 个场景（调试）")
     ap.add_argument("--n-ctx-render", type=int, default=0,
                     help="context 里只渲染前 N 个视角（0=全部）")
+    ap.add_argument("--no-sheets", action="store_true",
+                    help="不生成 _sheets/ 下的 GT/渲染对照拼图（默认生成，纯诊断）")
     ap.add_argument("--finesplat-repo", default=os.environ.get(
         "FINESPLAT_REPO", os.path.expanduser("~/repos/FineSplat")),
         help="官方预处理与评分（dataset_utils / metric_utils）所在仓")
@@ -208,6 +226,7 @@ def main() -> int:
     ap.add_argument("--config", default="",
                     help="模型配置 yaml（默认用 ckpt 同目录 config.yaml）")
     args = ap.parse_args()
+    save_sheets = not args.no_sheets
 
     import torch
 
@@ -305,11 +324,15 @@ def main() -> int:
         d = os.path.join(args.out, sid, "ctx")
         raw_c, gt_c, d_c = render_split(model, mcfg, frames, scene_dir, ctx_r, dev)
         save_pngs(raw_c, gt_c, d)
+        if save_sheets:
+            save_sheet(raw_c, gt_c, os.path.join(args.out, "_sheets", sid[:12] + "_ctx.png"))
 
         # ---- held-out target（原协议，作对照）
         d2 = os.path.join(args.out, sid, "tgt")
         raw_t, gt_t, d_t = render_split(model, mcfg, frames, scene_dir, tgt, dev)
         save_pngs(raw_t, gt_t, d2)
+        if save_sheets:
+            save_sheet(raw_t, gt_t, os.path.join(args.out, "_sheets", sid[:12] + "_tgt.png"))
 
         gap = d_c["psnr_mean"] - d_t["psnr_mean"]
         print("    ctx PSNR %.3f dB (flat %.3f, ge %.4f)"
