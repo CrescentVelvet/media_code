@@ -624,6 +624,9 @@ context images V×3×224×224
     `+reset_training_state +stop_steps`。这样"哪份配置被跑过"有据可查。
 
 46. **DL3DV 的位姿换算里，最不能省的是 `C_FLIP` 而不是 `applied_transform`**
+    > **同日独立复审更正**：下面“全链路 w2c”“归一化必差 180°”及由此推断模糊
+    > 的说法不能作为验收结论。现有训练/评测数据已经正确包含 C；合成圆环探针退化，
+    > 24 号审计也有误报 PASS 漏洞。以 [最新对齐复审](STAGE1_ALIGNMENT.md) 为准。
     （2026-12-03，`24_audit_dl3dv_pose.py` 实测，回应"直接用原生 DL3DV 重训会重影"的传言）。
     传言本身成立：原始 DL3DV 的 `transform_matrix` 确实是 **OpenGL c2w**（+z 朝后），
     而 FineSplat 全链路要 **OpenCV w2c**（+z 朝前）。三条独立证据：
