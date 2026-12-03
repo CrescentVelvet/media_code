@@ -2,7 +2,7 @@
 
 > 本目录只描述**蓝区 H100 集群**，不是黄区普通服务器的部署说明。SplatAnything 的黄区运行见 `splatanything/README.md`，蓝区 SA 专用落点与 LGTM 小试见 `splatanything/README_H100.md`。
 
-> 账号 `00950754` · 登录 `ssh h100` · 实测记录 2026-11-13  
+> 账号 `00950754` · 登录 `ssh 加研H100服务器` · 实测记录 2026-11-13  
 > 节点 8×H100 PCIe 80GB · 192 核 · 1.35T 内存
 
 ## ⭐ 最常用命令（先看这里）
@@ -30,7 +30,7 @@ bash /data/00950754/code/media_code/canada_h100/36_stage1_1a_report.sh
 ### 其余常用
 
 ```bash
-ssh h100
+ssh 加研H100服务器
 cd /data/00950754/code/media_code/canada_h100
 chmod +x *.sh *.py    # 首次在新 clone 里必做，否则 ./12_sa_train.sh 报 Permission denied（见坑 4）
 ```
@@ -112,7 +112,7 @@ python3 11_gpu_monitor.py --jobid <ID>  # 锁定某个作业，它没了就干�
 ## 快速开始
 
 ```bash
-ssh h100                                    # 已配好别名
+ssh 加研H100服务器                          # 已配好别名
 source /data/00950754/envs/activate_splatanything.sh
 cd /data/00950754/code/media_code/canada_h100
 sbatch 01_verify_env.sbatch                 # 环境体检（约 1 分钟）
