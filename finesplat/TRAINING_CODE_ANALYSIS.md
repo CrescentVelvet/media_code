@@ -52,12 +52,23 @@ context 里，任务偏易）；Stage-2/e2e = `false`（必须剔除，真新视
 
 **batch 里怎么处理**：一批内**所有样本共享同一个桶号**，所以形状能 stack；
 跨 batch 形状会变。`input_image` 形如 `[B, 6|12|24|32, 3, 224, 224]`，
-`B = [4,2,1,1][桶号]`。这就是 `batch_size_per_gpu` 必须是**列表**的原因（§1.0.1）。
+`B = [4,2,1,1][桶号]`。这就是 `batch_size_per_gpu` 必须是**列表**的原因（§1.0.3）。
+
+**"一个 batch 是不是随机读一个桶"—— 是，但只精确到"抽桶号"这一步**：
+
+```
+抽桶号(等概率1/4) → B=bs_map[桶号] → 取 sample_idxs[idx:idx+B] 连续B个 → idx+=B
+```
+
+批内 B 个 scene 在**打乱后的序列里相邻**（不是独立随机挑），且全部打同一桶号。
+每卡按 `batch_idx % 8 == rank` **轮流领批**，所以**每卡批数相同、样本数可差 16–23%**。
+⚠️ 更反直觉的是：`__len__` 用最大 batch 当除数，导致**每个 epoch 只覆盖约一半 scene**
+（1-a/1-b 与 1-c 都恰好 50%）。完整推导、仿真数字与"epoch 数到底怎么算"见 §1.0.1。
 
 ⚠️ **`num_views` / `target_views` / `batch_size_per_gpu` / `res_dict` 必须等长** ——
 它们是四张用同一桶号索引的平行表。缺项时 `batch_size_per_gpu` 会**静默降级成 1**
 （`.get(k, 1)`），而另外三张表会抛 `KeyError` 被 10 次重试吞掉，最终报
-`Failed to load a valid sample after 10 retries`（§1.0.2）。
+`Failed to load a valid sample after 10 retries`（§1.0.4）。
 
 ### ② **分辨率**：一律 224×224，四桶同分辨率
 
@@ -307,10 +318,17 @@ repository"（`FineSplat/src/configs/DL3DV/train/stage1/stage1.yaml:3-4`）。�
 
 **(1) 1-a/1-b 指定的 `train.py` 吃不了桶化 batch。**
 `app_backbone_pretrain.yaml:75-79` 写 `batch_size_per_gpu: [32, 16, 8, 8]`（list），
-而 `MVP/train.py:75-80` 原样把它塞进 `DataLoader(batch_size=batch_size_per_gpu, ...)`。
-torch 会报 `batch_size should be a positive integer`。
-同仓的 `train_stage3.py:70-76` 走 `get_train_data_loader()`（`MVP/data/__init__.py:35`），
-内部用 `batch_sampler=dataset.make_sampler(...)` 才能吃 list。
+而 `MVP/train.py:75-80` 原样把它塞进 `DataLoader(batch_size=batch_size_per_gpu, ...)`，
+torch 要求 `batch_size` 是正整数。同仓的 `train_stage3.py:70-76` 走
+`get_train_data_loader()`（`MVP/data/__init__.py:35`），内部用
+`batch_sampler=dataset.make_sampler(...)` 才吃 list。
+
+⚠️ **顺带纠正一个流传的说法：`train.py` 不是死代码。** 它服务 MVP 原版
+`train_stage1.yaml`（标量 `batch_size: 8`）和 `train_stage2.yaml`（标量 `batch_size: 2`），
+两份配置都能正常运行，而且它们的 `resize_h`（270 / 544）与 `MVP/model/mvp.py:218-244`
+里 PRoPE 的硬编码网格（`30×16/480×256` / `60×34/960×544`）**自洽**。
+只有 FineSplat 的两份 `app_backbone_*.yaml`（list batch）跑不了它。
+详见 §1.1 A 小节的用途对照表。
 
 **(2) 1-b 的模型文件不存在。**
 `app_backbone_finetune.yaml:9` 指定 `model.mvp_offset.MVPModel`，公开 MVP main 无
@@ -394,7 +412,163 @@ target 少是因为每渲一张都要跑一遍 CUDA rasterizer 且要反传梯�
 一遍全图并反传。官方把"看"和"渲"分开，**每步只渲 target 那几张**，梯度只从这几次 raster
 回流。这就是 `num_views` 能开到 32 而 target 只留 1 的原因。
 
-### 1.0.1 batch 里图像数量怎么处理：同桶同 batch，四个张量形状随桶漂
+### 1.0.1 iter / step / batch / epoch 的准确含义（含一个反直觉后果）
+
+#### 名词表
+
+| 名词 | 准确定义 | 代码里对应什么 |
+|---|---|---|
+| **iter**（iteration） | **一次 `next(loader)`**，取出一批数据 | `for data_dict in data_loader:` 的一轮 |
+| **batch** | 一个 iter 产出的**样本集合**，`B = batch_size_per_gpu[桶号]`（每卡） | `DynamicBatchDatasetWrapper` 返回的 list |
+| **forward step** | 一次前向 + 反传（**不区分是否更新权重**） | `cur_train_step`（MVP）/ `cur_step`（2Xplat） |
+| **param update step** | 一次 `optimizer.step()` | `cur_param_update_step` |
+| **epoch** | **采样器 `__iter__` 自然耗尽一次** | `for epoch in range(1000000):` 的一轮 |
+
+⚠️ **三个最容易混的点：**
+
+**(1) 本仓训练里 `iter` 与 `forward step` 是 1:1**（`grad_accum_steps: 1`，六份 yaml 全是 1），
+但代码**不保证**——只有 `grad_accum > 1` 时才会一个 step 跑多次 iter：
+
+```python
+# MVP/train_stage3.py:165-172
+update_grads = (cur_train_step + 1) % grad_accum_steps == 0 or ...
+```
+
+2Xplat 的命名更直白：`total_forward_steps = param_update_steps × grad_accum_steps`
+（`train.py`）。**读日志时 `Forward step` 和 `Param update step` 是两个数**，
+`grad_accum=1` 时才相等。
+
+**(2) epoch 数是"跑出来的"，不是配的。** 六份 yaml 都**没有** `num_epochs` 这个键。
+外层是 `for epoch in range(1_000_000)`（MVP `train_stage3.py:132`、2Xplat `train.py:146`、
+FineSplat `train_finesplat.py:385`），靠 `if step >= num_steps: break` 提前跳出来。
+`train.py` 里那个 `total_num_epochs` 变量算出来了但**没人用**（`MVP/train.py:97`）。
+
+**(3) 一个 batch 不是"随机读一个桶"——是先抽桶号，再在这个桶里取连续样本。**
+见下面第二小节。
+
+#### ★ 反直觉后果：每 epoch 有约一半 scene 完全没被看到
+
+`__len__` 用**最大** batch 做除数（`batched_sampler.py:58-72`）：
+
+```python
+max_batch_size = max(feature_to_batch_size_map.values())     # 1-a/1-b 是 32
+total_batches  = total_size // max_batch_size                 # 10347 // 32 = 323
+return total_batches // world_size                            # 323 // 8 = 40
+```
+
+而 `__iter__` 的停机条件是**自己这个 rank 产满 `target_batches = len(self)` 批**就退出
+（`batched_sampler.py:107-137`：`while idx < N and batches_yielded < target_batches`）。
+每批实际消耗的样本是 `feature_to_batch_size_map[随机抽到的桶]`，**期望值 = 平均 batch**。
+
+于是每 epoch 消费的样本数 ≈ `__len__ × world × 平均batch`，覆盖率是：
+
+```
+每 epoch 覆盖率 = 平均 batch ÷ 最大 batch
+```
+
+| 配置 | batch 列表 | 平均 | 最大 | 预测覆盖率 | 仿真实测 |
+|---|---|---|---|---|---|
+| 1-a / 1-b | `[32,16,8,8]` | 16 | 32 | **50.0%** | 49.6% |
+| 1-c / Stage-2 / e2e | `[4,2,1,1]` | 2 | 4 | **50.0%** | 49.8% |
+| 假设 `[8,8,8,8]` | 全等 | 8 | 8 | 100% | 99.6% |
+
+仿真（DL3DV 10347 scene，8 卡，按 `__iter__` 逐行复刻）：
+
+```
+1-a/1-b: __len__=40/卡 → 全局 320 批 → 消费 5128 样本 = 49.6%
+         ★ 每 epoch 有 5219 个 scene（50.4%）完全没被看到
+1-c    : __len__=323/卡 → 全局 2584 批 → 消费 5156 样本 = 49.8%
+         ★ 每 epoch 有 5191 个 scene（50.2%）完全没被看到
+```
+
+**影响有多大 —— 要看你是按"批"还是按"样本"数 epoch，两者差 4 倍：**
+
+| 口径 | 1-a/1-b（120K 步） | 1-b（85K 步） | 1-c（5K 步） |
+|---|---|---|---|
+| 每 epoch 全局批数 | 320 | 320 | 2584 |
+| **按批算**：`步数 ÷ 每 epoch 批数` | **375 epoch** | 266 epoch | **1.9 epoch** |
+| 每步全局 scene 数（期望） | 128 | 128 | 16 |
+| 总 scene 次 ÷ 10347 | 1484 | 1052 | 8 |
+
+⚠️ **"1.9 epoch"不是训练不足**：5K 步对 1-c 只有不到 2 轮，但它做的事只是把相机来源换掉
+（§2.1.1），不是重学外观。反过来，**别拿"按批算的 epoch 数"去估算数据是否看得够** ——
+一个 epoch 只覆盖一半 scene，按批算会系统性高估（375 看着像 375 遍，实际是 375 遍
+**各覆盖一半**）。
+
+**它真正解释的现象**：为什么"一个 epoch 多少步"这个数，按 `10347 / (32×8)` 算出 40、
+按 `10347 / (16×8)` 算出 80，**两个都不对**。真实值是 `__len__ × world` = **320**。
+前两个数只是碰巧等于 `__len__`（40）或它的两倍。
+
+#### 每卡分片：不是"平均分样本"，是"轮流领 batch"
+
+`batched_sampler.py:133-136`：
+
+```python
+batch = [tuple([sample_idxs[idx + i]] + feat_idxs) for i in range(batch_size)]
+if batch_idx % self.world_size == self.rank:      # ← round-robin
+    yield batch
+    batches_yielded += 1
+batch_idx += 1
+idx += batch_size
+```
+
+**执行顺序**（这是理解分片的关键）：
+
+1. **每张卡都从 index 0 开始遍历同一个 `sample_idxs`**（同 seed → 同 shuffle 顺序）
+2. 每张卡**各自**抽桶号、算 batch_size、推进 `idx`
+   —— ⚠️ 但 `rng` 是每卡独立初始化的同种子 `np.random.default_rng(epoch+777)`，
+   所以**各卡抽到的桶序列完全相同**
+3. 第 `batch_idx` 批只交给 `batch_idx % world == rank` 那张卡 yield，其余卡跳过但仍推进
+
+**后果：每卡批数完全相同（各 `__len__` 批），但每卡样本数不同** —— 因为各卡抽到的桶组合不同。
+仿真值：
+
+| 配置 | 每卡批数 | 每卡样本数 min / max | 差距 |
+|---|---|---|---|
+| 1-a/1-b | 各 40 批 | 560 / 688 | **22.9%** |
+| 1-c | 各 323 批 | 601 / 697 | **16.0%** |
+
+⚠️ **这就是最容易踩的坑：`DistributedSampler` 保证"每卡样本数差 ≤ 1"，这套采样器不保证。**
+`batch_idx % world` 在**批**层面轮转，而批的大小本身不等，所以负载天然倾斜。
+DDP 每步要 AllReduce 等最慢的卡，实际速度由样本最多的那张卡决定。
+
+**为什么不能简单改成"按样本均分"：** batch 大小由桶号决定，而桶号是每卡独立抽的
+（为了让各卡数据分布不同以增加随机性）。要均分样本就得让各卡协调桶序列，
+那就退化成全局同步采样，牺牲了随机性。官方选了简单实现，代价是 16–23% 的负载不均。
+
+---
+
+### 1.0.2 batch 里图像数量怎么处理：同桶同 batch，四个张量形状随桶漂
+
+#### 先回答"一个 batch 是不是随机读一个桶" —— 是，但"随机"只在桶号这一层
+
+准确的执行顺序是 **"抽桶号 → 定 batch 大小 → 从这个桶里取连续若干 scene"**，
+不是"随机挑 batch_size 个 scene"：
+
+```
+① 抽桶号：      feat = rng.integers(4)              → 0/1/2/3，等概率 25%
+② 定 batch 大小：B   = [32,16,8,8][feat]（1-a/1-b）  → 这一批就是 B 个样本
+③ 取 scene：    sample_idxs[idx : idx+B]            ← ★ 连续切片，不是随机挑
+④ 全部打同一桶：batch = [(scene_i, feat) for scene_i in ③]
+⑤ 交给某一张卡：if batch_idx % world == rank: yield batch
+⑥ idx += B，回 ①
+```
+
+**第 ③ 步是重点**：`sample_idxs` 在 epoch 开头被 `rng.shuffle` 打乱过一次，
+之后**顺序消费、不回头**。所以一批内的 B 个 scene 在打乱后的序列里是**相邻的**，
+对原始 scene 顺序而言是随机的，但对彼此而言不是独立随机抽样。
+
+**推论（影响 loss 曲线）：** 同一批里的 B 个 scene 共享同一个桶号，
+所以**每批的输入视角数完全一致**，但**跨批会在 6/12/24/32 之间跳**。
+这意味着 loss 的方差比"固定 batch 大小"的训练大得多 —— 看到一个尖峰，
+先确认那一步是不是抽到了 32v 桶，而不是急着怀疑出了 bug。
+
+**⚠️ 顺带纠正一个常见误解：桶号是"每批抽一次"，不是"每样本抽一次"。**
+`feat_idxs` 在 `while` 循环**内部**（每批一次），然后 `batch = [tuple([sample_idxs[idx+i]] + feat_idxs) ...]`
+把这**同一个** `feat_idxs` 灌给批内所有样本（`batched_sampler.py:129-131`）。
+这是"同桶同 batch"的字面来源，也是张量能 stack 的唯一原因。
+
+---
 
 关键在于 **batch 的张量形状不是固定的，它跟着当前桶走**。整个机制分四层：
 
@@ -425,7 +599,7 @@ return self._get_views(idx, resolution, input_view, target_view)
 ```
 
 三个 dict 都是 `dict(enumerate(列表))`，**桶号就是下标**。所以三张表必须等长，
-否则 `KeyError`（见 §1.0.2）。
+否则 `KeyError`（见 §1.0.4）。
 
 **第三层：每个样本出两个 `[N,3,224,224]` 张量，N 随桶变**
 
@@ -464,7 +638,55 @@ input_fxfycxcy: [B, 6|12|24|32, 4]
 ⚠️ **每步图数并不守恒**（384/288/240/264），所以"四个桶凑成等算力"这个直觉不成立，
 真正的主项是 attention 二次项，详见 §1.3。
 
-### 1.0.2 `num_views` / `target_views` / `batch_size_per_gpu` / `res_dict` 为什么必须等长
+### 1.0.3 round-robin 分片到底是什么：按批轮流发，不是按样本均分
+
+`batched_sampler.py:132-137`：
+
+```python
+if batch_idx % self.world_size == self.rank:      # ← 只在自己轮到的批上 yield
+    yield batch
+    batches_yielded += 1
+batch_idx += 1
+idx += batch_size
+```
+
+**关键：每张卡都从 index 0 开始跑同一个 `sample_idxs` 序列，但只有一张卡在每批上真正 yield。**
+不是"把数据集切成 8 份各拿一份"，而是"8 张卡一起看同一条序列，轮流拿走属于自己的那些批"。
+
+**真实前 16 批（8 卡，seed=777，1-a/1-b 的 `[32,16,8,8]`）**：
+
+```
+批号   0   1   2   3   4   5   6   7   8   9  10  11  12  13  14  15
+卡号   0   1   2   3   4   5   6   7   0   1   2   3   4   5   6   7
+桶号   3   2   1   1   0   2   1   3   1   0   1   1   1   2   1   2
+大小   8   8  16  16  32   8  16   8  16  32  16  16  16   8  16   8
+```
+
+- **卡号那行是死规律**：`batch_idx % 8`，卡 0 拿批 0/8/16/…，卡 4 拿批 4/12/…
+- **大小那行完全随机**：因为它由桶号决定，而桶号是每批独立抽的
+- 第一轮里**卡 4 抽到 32、卡 3 只拿到 16** —— 负载从这里就开始偏
+
+**于是产生两个必须区分的结论**：
+
+| 量 | 是否相等 | 原因 |
+|---|---|---|
+| 每卡**批数** | ✅ 完全相等（各 `__len__` 批） | `batch_idx % world` 严格轮转 |
+| 每卡**样本数** | ❌ 可差 16–23% | 批大小不等，抽到 32 桶的卡吃亏 |
+
+仿真（DL3DV 10347 scene）：1-a/1-b 每卡 560～688（**22.9%**），1-c 每卡 601～697（**16.0%**）。
+
+⚠️ **这是与 `DistributedSampler` 的根本差别**：后者按**样本**切，保证每卡样本数差 ≤ 1；
+这套采样器按**批**切，只保证批数相等。DDP 每步要 AllReduce 等最慢的卡，
+所以**实际吞吐由样本最多的那张卡决定**，不是平均值。
+
+**为什么官方不做成均分样本**：批大小由桶号决定，桶号又是每卡**独立抽**的
+（为了各卡数据分布不同、增加随机性）。要均分样本就得让各卡协调桶序列，
+那就退化成全局同步采样，牺牲了随机性。官方选了简单实现，代价是这 16–23% 的不均。
+
+**怎么验证自己算对了**：在 `__iter__` 里统计每个 rank 的 `(批数, 样本数)` 直方图。
+若各卡批数相等而样本数不等 → 正常；若**批数**都不相等 → 说明 `world_size` 传错了。
+
+### 1.0.4 `num_views` / `target_views` / `batch_size_per_gpu` / `res_dict` 为什么必须等长
 
 **因为它们是四个用同一个下标索引的平行表**，长度就是桶数。
 
@@ -551,8 +773,11 @@ training:
 
 **A. MVP `train.py` — 普通 DistributedSampler，固定 batch**
 
-> ⚠️ 这条路径只服务 `train_stage1.yaml` / `train_stage2.yaml`（标量 batch）。
-> 1-a/1-b/1-c/Stage-2/e2e 五个实际训练段都**不**走它，详见 §1.1 的 D 小节。
+> ⚠️ **这条路径只服务 `train_stage1.yaml` / `train_stage2.yaml`（标量 batch），
+> 它跟 1-a / 1-b 没有任何关系。** `train_stage3.yaml` 虽然名字里有 stage3，但它
+> `batch_size_per_gpu` 是 list、`dataset_name` 写的是顶层 `dataset.Dataset`，
+> 而 `train.py` 用 `DataLoader(batch_size=<list>)` 会直接报错 —— 所以它也跑不了 `train.py`。
+> 1-a/1-b/1-c/Stage-2/e2e 五个实际训练段都**不**走这条路径，详见 D 小节。
 
 ```
 train.py:77   datasampler = DistributedSampler(dataset)
@@ -571,6 +796,25 @@ train.py:78-87 DataLoader(dataset, batch_size=batch_size_per_gpu, shuffle=False,
   所以 `dataset.py` 里 `torch.cat([input_images, target_images], dim=0)`（`dataset.py:243`）
   的拼接顺序就是这个切片能成立的前提
 
+**这条路径什么时候真的会被用到 —— 说清楚，别以为它是"死代码"：**
+
+| 用途 | 能不能跑 | 依据 |
+|---|---|---|
+| **MVP 原版 stage-1 训练**（`train_stage1.yaml`：`batch_size: 8` 标量、`resize_h: 270`、`train_stage: 1`） | ✅ 能 | 标量 batch + prope 硬编码 `30×16 / 480×256` 与 270×480 自洽（§2.4 的推导） |
+| **MVP 原版 stage-2 训练**（`train_stage2.yaml`：`batch_size: 2`、`resize_h: 544`、`train_stage: 2`） | ✅ 能 | 标量 batch + prope 硬编码 `60×34 / 960×544` 与 544×960 自洽 |
+| **FineSplat 的 1-a / 1-b**（`app_backbone_*.yaml`） | ❌ **不能** | `batch_size_per_gpu` 是 `[32,16,8,8]`（list），`DataLoader` 拒收 |
+| **MVP `train_stage3.yaml`** | ❌ 不能 | 同上（`[4,2,1,1]`） |
+| **MVP `inference.yaml`** | ✅ 能 | `inference.py` 单独一份，`batch_size_per_gpu: 1` |
+
+**所以"FineSplat 为什么写了 `train.py` 却用不上"的答案是：**
+FineSplat 的 README（`README.md:123-127`）直接抄了 MVP 的启动命令 `train.py --config ...`，
+但两份 `app_backbone_*.yaml` 是**按 MVP 的桶式入口 `train_stage3.py` 改的**（加了
+`num_views` / `target_views` / `res_dict` / list batch），**没有回头改 README**。
+这是官方文档与配置脱节，不是配置写错。
+
+**1-a / 1-b 的真实入口是 `MVP/train_stage3.py`** —— 它读 `data/` 包（`get_train_data_loader`），
+才是能吃 list batch 的那一套。这也是本仓 `finesplat/stage1ab_setup.py` 打补丁的对象。
+
 **B. 2Xplat / FineSplat — 桶式动态 batch**
 
 `DynamicBatchedMultiFeatureRandomSampler`（`FineSplat/src/datasets/batched_sampler.py`，
@@ -580,13 +824,20 @@ train.py:78-87 DataLoader(dataset, batch_size=batch_size_per_gpu, shuffle=False,
 __iter__:
   seed = self.epoch + 777                    # batched_sampler.py:96
   rng  = np.random.default_rng(seed)         # 每 epoch 固定种子，可复现
-  sample_idxs = arange(total_size); rng.shuffle
-  while ...:
-      feat_idxs   = [rng.integers(pool) for pool in self.pool_sizes]   # 抽桶
-      batch_size  = feature_to_batch_size_map[feat_idxs[scaling_feature_idx]]
-      batch = [(sample_idxs[idx+i], *feat_idxs) for i in range(batch_size)]
-      if batch_idx % world_size == rank: yield batch                  # round-robin 分发
+  sample_idxs = arange(total_size); rng.shuffle   # ← 整个 epoch 只洗这一次
+  idx = 0; batch_idx = 0
+  while idx < len(sample_idxs) and batches_yielded < len(self):   # ← 双重停机条件
+      feat_idxs   = [rng.integers(pool) for pool in self.pool_sizes]   # 每批抽一次桶
+      batch_size  = feature_to_batch_size_map.get(feat_idxs[0], 1)     # 缺桶静默降级
+      batch = [tuple([sample_idxs[idx+i]] + feat_idxs)
+               for i in range(batch_size)]        # ★ 连续切片，不回头
+      if batch_idx % world_size == rank: yield batch                   # round-robin
+      batch_idx += 1; idx += batch_size
 ```
+
+⚠️ **`batches_yielded < len(self)` 这个条件决定"一个 epoch 跑多远"**，而 `len(self)` 是
+用**最大** batch 算出来的下界。所以每个 epoch 只消费约 `平均batch / 最大batch` 比例的样本
+（1-a/1-b 与 1-c 都是 **50%**）。完整推导与仿真见 §1.0.1。
 
 - `pool_sizes = [len(num_views)]`，`scaling_feature_idx = 0`
   （`FineSplat/src/datasets/base_dataset.py:make_sampler`）
