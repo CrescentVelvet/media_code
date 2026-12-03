@@ -7,6 +7,28 @@
 
 ## ⭐ 最常用命令（先看这里）
 
+### 看一眼 1-a 训练到哪了（最高频，只读、不占 GPU）
+
+```bash
+bash /data/00950754/code/media_code/canada_h100/36_stage1_1a_report.sh
+```
+
+**登录节点直接跑，不用 salloc、不用等队列，随时可跑、可以反复跑。** 一条命令出齐：
+
+| 项 | 内容 |
+|---|---|
+| job | 从 `last_job` 取 jobid → `squeue -j` 精确查状态（不走 `-u`，避免非 tty 下只回表头误报"已结束"） |
+| 进度 | 当前步 / 最近保存步（官方每 5K 存一份） |
+| 健康 | OOM 计数 + loss 里 NaN/Inf 行数 |
+| ckpt | 清单与各自体积（每份约 4.7GB） |
+| 曲线 | 调 `finesplat/stage1_curve.py` 出**分段均值**（`--window 500`），看 trend 不看逐点 |
+| 判读 | 末尾附"该不该续跑"的三条判据 + 本轮 `stop_steps` 是墙钟截断的口径提醒 |
+
+> 它只读 `/data/sata/00950754/stage1_formal` 下的日志和 ckpt，**不写训练目录、不碰显卡**。
+> 切到 1-b 时改脚本顶部 `BASE` / `LOG` 即可（当前写死 1-a 的路径）。
+
+### 其余常用
+
 ```bash
 ssh h100
 cd /data/00950754/code/media_code/canada_h100
@@ -24,6 +46,7 @@ chmod +x *.sh *.py    # 首次在新 clone 里必做，否则 ./12_sa_train.sh �
 | 关掉某一个作业          | `scancel <JOBID>`；按名批量 `scancel --name=sa_train`                                                         |
 | **传数据上来**        | 本机 WSL：`13_rsync_dataset.sh --dry-run` 看清单，去掉 `--dry-run` 正式传（见 6.5 节）                                   |
 | **下 DL3DV 数据集**  | 服务器上 tmux 里跑 `./14_download_dl3dv.py --jobs 8` — 480P 755 GiB / 960P 2.7 TiB，落 `/data/sata`，约 1.9h / 7h（见 6.6 节） |
+| **看 1-a 训到哪了** | `bash 36_stage1_1a_report.sh` — 只读、不占 GPU，一次给出进度 / OOM / NaN / ckpt 清单 / 曲线分段均值（见上方首节） |
 | **FineSplat Stage-1** | [三段执行与周期评测计划](../finesplat/STAGE1_EXECUTION_PLAN.md)（正式入口及评测闭环待验收） |
 | FineSplat 历史 Stage-2/e2e | `./17_finesplat_train.sh smoke` / `start stage2` / `start e2e`（见 6.7 节；不用于当前 Stage-1 任务） |
 
