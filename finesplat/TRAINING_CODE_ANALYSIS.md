@@ -18,7 +18,7 @@
 
 > 后面全是推导。只想拿参数的人看这一节就够，每个数都标了出处章节。
 >
-> 1 输入图数 · 2 分辨率 · 3 预处理 · 4 **各段训什么** · 5 子阶段网络 · 6 高斯数 ·
+> 1 输入图数 · 2 分辨率 · 3 预处理 · 4 **各段训什么** · 5 **网络三级结构**（不是图像金字塔） · 6 高斯数 ·
 > 7 token 数 · 8 训练参数 · 9 损失函数
 
 ### ① **输入图数与 context/target 的分工**
@@ -125,7 +125,7 @@ FineSplat 走等比+裁剪，保住长宽比但只保留 **56% 视野宽**。**�
 | **有 DA3 吗** | ❌ 没有 | ❌ 没有 | ✅ `da3-giant` |
 | 相机从哪来 | **GT 位姿** | **GT 位姿** | **DA3 现场预测**（带梯度） |
 | 训练的参数 | 外观骨干 | 外观骨干 + 新高斯头 | **DA3 + 外观骨干（联合）** |
-| `lr` / 步数 | 2e-4 / **120K** | 2e-4 / **120K** | 2e-5 / **5K** |
+| `lr` / 步数 | 2e-4 / **120K** | 2e-4 / **85K**（视界 120K） | 2e-5 / **5K** |
 | 初始化 | 从零 | 1-a 的 120K ckpt | 1-b 的 85K ckpt + DA3 预训练 |
 | loss 项 | l2 + perc | l2 + perc | l2 + perc + **trans 10 / rot 0.1 / intr 0.5** |
 
@@ -133,25 +133,67 @@ FineSplat 走等比+裁剪，保住长宽比但只保留 **56% 视野宽**。**�
 `DepthAnything`/`da3`。它只学外观（颜色/透明度/尺度/旋转）。
 
 **1-b 训的是"4 个高斯怎么顶 16 个高斯的面积"**：换高斯头（16→4）是换参数化，
-不是微调，所以也要 120K 步。
+不是微调，所以主链要跑到 **85K**（官方发布用的就是这一档）。
+⚠️ **yaml 的 `train_steps: 120000` 不是要跑 120K** —— 它只是 cosine 衰减的
+**视界**，官方注释明确"发布的 Stage-1 是从这次训练的 85k-step checkpoint 初始化的"
+（`app_backbone_finetune.yaml:5`）。85K 处 cosine 因子 ≈ **0.205**、lr ≈ **4.1e-5**，
+即"跑到七成、lr 已降到五分之一"时停，**不能把 `train_steps` 改成 85000 来提前停**
+（那样会改变 85K 之前整条 lr 曲线）。正确做法是保留 120K horizon + 独立停止上限
+（本仓 `training.stop_steps: 85000`，见 `STAGE1_EXECUTION_PLAN.md`）。
 
 **1-c 训的是"DA3 在 6~32 图下估出可用相机"**：`all_images = cat([input, target])`
 一次全喂 DA3，预测位姿**带梯度**，loss 从渲染一路流回去。`trans` 权重给到 **10**
 （外观项 1.0 的 10 倍）说明主矛盾是拉准位姿。
 
-**为什么 1-c 只要 5K 步**：① 外观已过 240K 步（1-a 120K + 1-b 120K），只需适配新相机分布；
+**为什么 1-c 只要 5K 步**：① 外观已过 205K 步（1-a 120K + 1-b 85K），只需适配新相机分布；
 ② `warmup: 0` + `lr` 小 10 倍 + `grad_clip 1.0` 三件套说明是"轻推"不是重训；
 ③ 几何输出维度极低（每帧 6 DoF + 4 内参），比"每视角 12,544 个高斯"低几个数量级；
 ④ `stage1_224res.pt` 就是它的产物，Stage-2 能用说明是官方验证过的收敛点。
 ⚠️ 但 5K 是**官方验证值不是通用下限** —— 换数据集/换 backbone 要重新估（§2.1.1）。
 
-### ⑤ **子阶段网络结构**：三段 Transformer，交替单视图/跨视图
+### ⑤ **子阶段网络结构**：一个骨干，三级 token 网格（不是图像金字塔）
 
-| 段 | 层数 | 宽度 | 序列长度 | 注意力范围 | 降采样 |
+⚠️ **先澄清最大的命名坑：代码里的 `stage1/stage2/stage3` 是网络的三个"深度级"，
+跟训练阶段 1-a / 1-b / 1-c 毫无关系。** 前者是 `config.model.stage1_nlayer` 之类的
+**网络超参**，后者是 `train_steps` 之类的**训练流程**。官方用了同一个词，极易混。
+
+**它也不是图像金字塔**：输入**只有一种分辨率**（224×224），没有多尺度图像、
+没有图像 resize 池化。所谓"三级"只发生在 **token 网格**上 —— 同一张图切出的
+特征图被逐级降采样，然后三段 Transformer 各自在上面做注意力。
+
+**整条前向链**（`MVP/model/mvp.py:347-440`，2Xplat `src/model/model.py:392-408` 同构）：
+
+```
+224×224×12 射线图
+  → patch_embed (4×4 无重叠) ................. 56×56 = 3136 token，dim 256
+  → [stage1: 2 层 Transformer，全单视图] ...... 留下 256@56²  → DPT 尺度 1
+  → merge_block1: dwConv2d(k2s2) → 28×28 ..... dim 256→512
+  → [stage2: 4 层，单/跨交替] ................. 留下 512@28²  → DPT 尺度 2
+  → merge_block2: dwConv2d(k2s2) → 14×14 ..... dim 512→1024
+  → [stage3: 8 层，单/跨交替] ................. 留下 1024@14² → DPT 尺度 3
+  → DPTHead: 三尺度自粗向细融合，上采样回 56×56
+  → gaussian_decoder: Linear(dim3 → 224 或 92)
+```
+
+⚠️ **真正的"金字塔"只有最后 DPTHead 那一步**：它把 14²、28²、56² 三个尺度
+融合回 56²（`refinenet3→2→1` 逐级 bilinear 上采样，§2.5）。前面的降采样是
+**单向的、不回头**——stage1 的 56² 分辨率是靠"提前留副本"保下来的，不是上采样回来的。
+
+| 级 | 层数 | 宽度 | 序列长度 | 注意力范围 | 出口分辨率 |
 |---|---|---|---|---|---|
-| stage1 | **2** | **256** | **56×56 + 4 = 3140 / 视角** | **仅单视图** | 输出后 2×2 池化 |
-| stage2 | **4** | **512** | **28×28 + 4 = 788 / 视角** | **组内**（group_size=2） | 输出后 2×2 池化 |
-| stage3 | **8** | **1024** | **14×14 + 4 = 200 / 视角**，全局 `200×v` | **全局跨视图** | — |
+| stage1 | **2** | **256** | **56×56 + 4 = 3140 / 视角** | **仅单视图** | 56×56 |
+| stage2 | **4** | **512** | **28×28 + 4 = 788 / 视角** | **组内**（group_size=2） | 28×28 |
+| stage3 | **8** | **1024** | **14×14 + 4 = 200 / 视角**，全局 `200×v` | **全局跨视图** | 14×14 |
+
+**一句话记法**：**级数固定 2/4/8 层、宽度 256/512/1024、分辨率 56/28/14，
+三次降采样（patch 4×4 + 两次 dwConv2d 2×2），只有宽度在涨、网格在缩。**
+
+**这三段在四个仓里是同一套**：MVP、2Xplat `TwoExpertModel`、FineSplat `Stage1Model`
+的 `merge_block1/2`、`resize_block1/2`、`dpt_head` 构造代码逐行相同。
+唯一差异是 **PRoPE 的 patch 网格**：MVP 硬编码 30×16 / 480×256
+（`MVP/model/mvp.py:218-244`），FineSplat/2Xplat 运行时算
+（`patches_x = width // (patch_size*2)`，`stage1.py:820-834`）—— 这也是
+1-a 的 `resize_h: 224` 与硬编码 480 冲突会 assert 失败的原因（§7 坑 1）。
 
 **关键机制（决定显存）**：
 
@@ -208,7 +250,7 @@ FineSplat 走等比+裁剪，保住长宽比但只保留 **56% 视野宽**。**�
 
 | 项 | 1-a | 1-b | 1-c | Stage-2 | e2e |
 |---|---|---|---|---|---|
-| 步数 | **120K** | **120K** | **5K** | **20K** | **10K** |
+| 步数 | **120K** | **85K**（视界 120K） | **5K** | **20K** | **10K** |
 | lr | **2e-4** | **2e-4** | **2e-5** | **1e-4** | **2e-5** |
 | warmup | **3000** | **3000** | **0** | **200** | **200** |
 | schedule | cosine | cosine | cosine | **wsd** | cosine |
@@ -243,7 +285,7 @@ FineSplat 的 Stage-1 不是"一个模型训一次"，而是**四段串联**，�
 | 段 | 配置文件 | 入口脚本 | 所在仓 | 模型 class | 步数 | 训练什么 |
 |---|---|---|---|---|---|---|
 | 1-a | `stage1/app_backbone_pretrain.yaml` | `train_stage3.py`（见 §0.1） | MVP | `model.mvp.MVPModel` | 120K | 外观骨干，像素对齐头，SH0 |
-| 1-b | `stage1/app_backbone_finetune.yaml` | `train_stage3.py` | MVP | `model.mvp_offset.MVPModel` | 120K（85K 交接） | 外观骨干，patch 头，SH1 |
+| 1-b | `stage1/app_backbone_finetune.yaml` | `train_stage3.py` | MVP | `model.mvp_offset.MVPModel` | **85K** | 外观骨干，patch 头，SH1 |
 | 1-c | `stage1/stage1.yaml` | `src/commands/train.py` | **2Xplat** | `src.model.model.TwoExpertModel` | 5K | 几何(DA3)+外观联合 |
 | 2 | `stage2/stage2.yaml` | `train_finesplat.py` | FineSplat | `src.model.stage1.Stage1Model` | 20K | 加 Stage-2 误差反馈 |
 | e2e | `finesplat/end_to_end.yaml` | `train_finesplat.py` | FineSplat | `src.model.stage1.Stage1Model` | 10K | 端到端解冻 |
@@ -928,7 +970,7 @@ TwoExpertModel / MVPModel
 | 训练的参数 | 外观骨干全部 | 外观骨干全部（含新高斯头） | **DA3 + 外观骨干**（联合） |
 | 损失项 | l2 + perceptual | 同 | l2 + perceptual + **trans/rot/intr** |
 | 初始化 | 从零（`from scratch`） | 从 1-a 的 120K ckpt 热启 | 从 1-b 的 85K ckpt 热启（外观）+ DA3 预训练权重 |
-| 步数 | 120,000 | 120,000 | **5,000** |
+| 步数 | 120,000 | **85,000**（cosine 视界 120,000） | **5,000** |
 
 **① 1-a 训练的是什么：只训"像素→高斯→图像"这一条通路**
 
@@ -955,7 +997,8 @@ ray_o, ray_d = compute_plucmap(i_fxfycxcy, i_c2w, h, w)   # 直接烘成射线
 `opacity_bias` 从 −2.0 改成 4.0。
 
 它要重新学的是：**怎么用 1/4 的点数表达同样的表面**。这不是微调，是换了一套几何参数化。
-所以也要跑 120K 步 —— 和 1-a 同量级。
+所以也要跑到 85K（主链）—— 和 1-a 同量级，都不是"几步微调"能完成的。
+⚠️ 但 1-b 的 `train_steps: 120000` 只是 cosine 视界，**实际发布用的是 85K**（见上）。
 
 ⚠️ 1-b 的模型类 `model.mvp_offset.MVPModel` **在公开 MVP 仓里不存在**
 （见 §0.1 阻塞 #2），本仓按 FineSplat `stage1.py` 逐行移植重建（`finesplat/mvp_offset.py`）。
@@ -1004,13 +1047,13 @@ intrinsics_loss_weight: 0.5  # fx/fy 的 MSE
 
 #### 为什么 1-c 只用 5,000 步
 
-这是用户最容易怀疑的一点：**前两段各 120K 步，第三段只有 5K，是不是训练不足？**
+这是用户最容易怀疑的一点：**前两段各跑 120K / 85K，第三段只有 5K，是不是训练不足？**
 
 不是。三个理由，按权重排：
 
 **① 它不是在"从零学习"，是在"改一个已经很不错的解的坐标系"**
 
-进入 1-c 时，外观骨干已经过了 1-a（120K）+ 1-b（120K）= **240K 步**，
+进入 1-c 时，外观骨干已经过了 1-a（120K）+ 1-b（85K）= **205K 步**，
 已经能把 DL3DV 的图像渲得很准。1-c 要做的事只有一件：**更换相机的来源** ——
 从"数据集给的 GT 位姿"换成"DA3 现场预测的位姿"。外观不用重学，只需要**适配**
 新的（带误差的）相机分布。
@@ -1024,7 +1067,7 @@ intrinsics_loss_weight: 0.5  # fx/fy 的 MSE
 | `grad_clip_norm` | 无 | **1.0**（开始要裁剪） |
 
 `warmup: 0` 是因为不需要"慢慢起步"—— 权重已经在一个好点上，直接给满 lr 也不会炸。
-`lr` 小 10 倍是因为**大幅更新会破坏 240K 步积累的外观**。`grad_clip` 是因为
+`lr` 小 10 倍是因为**大幅更新会破坏 205K 步积累的外观**。`grad_clip` 是因为
 DA3 的梯度比外观骨干野得多，必须有闸门。
 
 **③ 它要学的是一个"低维量的映射"，不是一个高维分布**
@@ -1568,7 +1611,7 @@ shuffle_orders=True → perm = randperm 打乱三个张量（训练时正则）
 |---|---|---|---|---|---|---|
 | 文件 | `MVP/configs/app_backbone_pretrain.yaml` | `MVP/configs/app_backbone_finetune.yaml` | `FineSplat/src/configs/DL3DV/train/stage1/stage1.yaml` | `.../stage2/stage2.yaml` | `.../finesplat/end_to_end.yaml` | `MVP/configs/train_stage3.yaml` |
 | 入口 | `train_stage3.py` | `train_stage3.py` | `2Xplat: src/commands/train.py` | `train_finesplat.py` | `train_finesplat.py` | `train_stage3.py` |
-| `train_steps` | 120000 | 120000 | 5000 | 20000 | 10000 | 50000 |
+| `train_steps` | 120000 | 120000（**实跑 85000**） | 5000 | 20000 | 10000 | 50000 |
 | `lr` | 2e-4 | 2e-4 | 2e-5 | 1e-4 | 2e-5 | 2e-5 |
 | `warmup` | 3000 | 3000 | 0 | 200 | 200 | 3000 |
 | schedule | `cosine`（默认） | `cosine` | `cosine`（默认） | **`wsd`** | **`cosine`** | `cosine` |
@@ -1589,10 +1632,21 @@ shuffle_orders=True → perm = randperm 打乱三个张量（训练时正则）
 ### 3.2 五处必须注意的陷阱
 
 **① 1-a/1-b 的 batch 是 1-c 的 8 倍**
-`[32,16,8,8]` vs `[4,2,1,1]`。配合 120K 步，1-a/1-b 的总样本量远大于 1-c。
+`[32,16,8,8]` vs `[4,2,1,1]`。配合 120K / 85K 步，1-a/1-b 的总样本量远大于 1-c。
 且 `target_views [6,6,8,4]` 也比 1-c 的 `[6,6,6,1]` 大 —— 第三个桶多渲 2 个目标视角，
 第四个桶多渲 3 个。
 → **1-c 只有 5K 步不是"训练不足"，是因为它只微调、且前置两个阶段已经把外观训透了。**
+
+**①b 1-b 的 `train_steps: 120000` ≠ 要跑 120K**
+yaml 里 1-b 和 1-a 都写 `train_steps: 120000`，但 1-b **官方发布点是 85K**
+（`app_backbone_finetune.yaml:5`："The released Stage 1 was initialised from the
+85k-step checkpoint of this run"）。120000 在这里的作用只有两个：cosine 的衰减视界、
+以及 `checkpoint_every: 5000` 的保存节奏。
+85K 处 cosine 因子 = `0.5*(1+cos(π*(85000-3000)/(120000-3000)))` ≈ **0.205**，
+lr ≈ **4.1e-5**（满值的 1/5）—— 这是个"已基本收敛"的位置，不是半途而废。
+⚠️ **不要为了跑 85K 而把 `train_steps` 改成 85000**：那会让 3000→85000 段的
+lr 按 85K horizon 衰减（更陡），85K 之前的每一步 lr 都变了，权重也就和官方对不上了。
+正确做法是保持 120K horizon + 在 85K 停机（本仓 `training.stop_steps: 85000`）。
 
 **② `train_stage3.yaml` 名不副实**
 `train_stage: 2`、`num_views: [16,32,64,128]`、`res_dict: [544,960]` —— 这是
