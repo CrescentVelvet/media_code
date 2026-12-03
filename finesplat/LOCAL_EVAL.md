@@ -239,3 +239,58 @@ python evaluate_stage1_native.py \
 - `pkill -f "字串"` 会匹配到调用它的脚本自身（命令行含同一字串），把人自己杀掉。
 - Git Bash 会把 `REMOTE=/data/...` 当成本地路径前缀 → 通过写死的 `.sh` 里
   `export` 传参，别在命令行直接赋 `/data/...`。
+
+---
+
+## ✅ 交叉验证完成（2026-12-03，5K 全量 31 场景）
+
+用同一份 5K 精简 ckpt、同一 fixture、同 31 场景，本机与服务器逐项对拍：
+
+| 指标 | 本机 3090 | 服务器 H100 | 差异 |
+|---|---|---|---|
+| PSNR mean | 13.977745 | 13.977747 | **−0.0000014** |
+| SSIM mean | 0.344976 | 0.344976 | 0.000000 |
+| LPIPS mean | 0.842743 | 0.842745 | −0.000002 |
+| flat 基线 PSNR | 13.453801 | 13.453801 | 0.000000 |
+| render-vs-GT corr | 0.442765 | 0.442766 | −0.000001 |
+| grad energy ratio | 0.042596 | 0.042596 | 0.000000 |
+| raw min / max | 0.117095 / 0.959667 | 0.117095 / 0.959668 | ~1e-6 |
+| **逐场景 max PSNR 差** | | | **0.00002003** |
+| **逐场景 mean PSNR 差** | | | **0.00000698** |
+| 符号一致 | | | **31 / 31** |
+| 推理耗时 | 20.8 s | 20.8 s | 一致 |
+
+三条判据全 PASS。结论：**本机可以出正式数字**，sm_86 与 sm_90 的 gsplat 差异仅
+在 1e-5 dB 的浮点舍入量级，不构成测量学差异。
+
+对拍脚本 `56_compare_reports.py`（返回码 0=通过），报告来自
+`stage1_eval_native_v2/6v/ckpt_*_/run_*/report.json`。
+
+## 本机与服务器的一致性来源
+
+三者缺一不可，缺任何一个都会导致数字不可比：
+
+1. **MVP 源码补丁**：服务器的 `[stage1-repro]` 补丁把 Prope 网格参数化。不打补丁
+   公开版是硬编码 480×256 的 (30,16)/(15,8)，与 224 输入不匹配。
+2. **gsplat 来源**：必须是 `MVP/rendering_cuda`（Gynjn fork, commit f4c0fab,
+   包名 `gsplat 1.5.3+hb`），不是 PyPI 版、不是 QitaoZhao fork。
+3. **FineSplat utils**：`metric_utils.py` / `dataset_utils.py` 与服务器 sha256 一致
+   （`29c4fd9c…` / `5c6ba5ae…`）。
+
+## 日常用法（环境已就绪）
+
+```bash
+# 单份 ckpt，31 场景，约 20 秒
+wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/finesplat/55_eval_local_31.sh
+
+# 指定别的 ckpt
+CKPT=/home/velvet/ckpt/stage1_1a_ema/ckpt_0000000000012000_ema.pt \
+LABEL=ckpt_12000_ema \
+  wsl -d Ubuntu2404 -- bash .../55_eval_local_31.sh
+
+# 与服务器对拍
+wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/finesplat/_run_compare.sh
+```
+
+输出落 `/home/velvet/output/stage1_eval_local/6v/<label>/run_*/`，含 `report.json`、
+逐场景 `metrics.json` / `diagnostics.json` / `rendering/*.png` / `target/*.png`。
