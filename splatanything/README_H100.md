@@ -42,16 +42,16 @@ wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/canada_h100/13_rsync_dataset.sh
 默认落点 `/data/00950754/datasets/ue53_portrait/`。审核模板是小文件，单独传：
 
 ```bash
-ssh h100 "mkdir -p /data/00950754/runs/splatanything_portrait"
+ssh 加研H100服务器 "mkdir -p /data/00950754/runs/splatanything_portrait"
 rsync -az -e ssh \
   "/mnt/d/output/results/splatanything_results/portrait_ue53/short_v3_review.json" \
-  "h100:/data/00950754/runs/splatanything_portrait/review_template.json"
+  "加研H100服务器:/data/00950754/runs/splatanything_portrait/review_template.json"
 ```
 
 H100 上生成与机器路径匹配的 manifest；`short_v1` 必须不存在：
 
 ```bash
-ssh h100
+ssh 加研H100服务器
 source /data/00950754/envs/activate_splatanything.sh
 export SPLATANYTHING_DIR=/data/00950754/repos/SplatAnything
 export SPLATANYTHING_MODEL_DIR=/data/00950754/models/splatanything
@@ -132,7 +132,7 @@ python splatanything/42_eval_portrait.py \
 
 ```bash
 rsync -az --info=progress2 -e ssh \
-  "h100:/data/00950754/runs/splatanything_portrait/" \
+  "加研H100服务器:/data/00950754/runs/splatanything_portrait/" \
   "/mnt/d/output/results/splatanything_results/portrait_ue53/h100_v1/"
 ```
 
@@ -141,7 +141,7 @@ rsync -az --info=progress2 -e ssh \
 这是 `canada_h100` 的自研训练链，不是 SA 官方发布的训练代码，也不是 35 号 LGTM 小试。
 
 ```bash
-ssh h100
+ssh 加研H100服务器
 cd /data/00950754/code/media_code/canada_h100
 chmod +x *.sh *.py
 ./12_sa_train.sh start                  # 8 卡 / 168h / 全参 / 25 万步

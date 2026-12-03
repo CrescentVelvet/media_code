@@ -225,6 +225,29 @@ done
 #   printf '#!/bin/sh\ncat >/dev/null 2>&1\nexec "$(git rev-parse --git-dir)/hooks/fixperm"\n'
 ```
 
+### 坑 5：`ssh h100` 连不上 / 直连 IP 被拒
+
+**登录一律用中文别名 `ssh 加研H100服务器`。** 原因有三层，逐层说清：
+
+| 写法 | 结果 | 为什么 |
+|---|---|---|
+| **`ssh 加研H100服务器`** | ✅ **正解** | 命中 `~/.ssh/config` 里的 `Host 加研H100服务器`，带 `IdentityFile ~/.ssh/id_ed25519_h100` |
+| `ssh 00950754@69.48.159.15` | ❌ `Permission denied (publickey)` | 直连 IP **不带密钥路径**，默认拿 `~/.ssh/id_rsa` 去试，而这台机只认专用 key |
+| `ssh h100` | ⚠️ 时好时坏 | 见下 |
+
+`ssh h100` 的历史变化，值得单独记一笔：
+
+- 一度**完全不可解析**（`Could not resolve hostname`）——config 里只有中文 Host 名，没有 `h100`
+- 后来把 Host 行写成 `Host 加研H100服务器 h100`，**两个别名同时挂上**，`ssh h100` 才跟着能用
+
+所以 `ssh h100` 能用是**中文别名存在**的副产品，不是独立的配置。**用中文名，别用 `h100`** ——
+换机器、换 clone、别人接手时，中文名是唯一保证存在的那个。
+
+另外 22 端口**偶发 timeout**（出口 IP 白名单 / WiFi 认证所致，见 `2026-11-21` 日志），
+不是别名问题：`ping 69.48.159.15` 通但 22 超时，先查本机出口 IP 有没有备案，别去改 config。
+
+`IdentityFile` 那条是硬前提：少了它就只能走密码，而集群**已禁用密码登录**。
+
 ## 四、训练与监控
 
 两个脚本，配套用：`12_sa_train.sh` 提交训练，`11_gpu_monitor.py` 实时看卡。
