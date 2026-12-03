@@ -1,5 +1,70 @@
 # FineSplat Stage-1 重训：官方一致性对齐记录
 
+## 2026-12-03 12K 完成后：1-a 原生评测器审查
+
+审查基线 `9423ffd`（实现 `eec713b`）。本轮只改审查文档，不改实现、不提交或干预
+服务器作业。结论：**12K 成果保留，固定留出 PSNR 改善可信；评测器尚不能签为完全
+对齐官方。先修下列评测问题，用现有三份权重重评，不需要为这些问题重训。**
+
+### 发现与交给 WorkBuddy 的修复要求
+
+1. **[P2] 指标输入提前 clamp，LPIPS/SSIM 偏离官方口径。**
+   `evaluate_stage1_native.py:520-538` 把 `render[0]` 截断后传给 `_save_metrics`。
+   服务器 FineSplat `src/utils/metric_utils.py:239` 明确保留原始渲染值：只有 PSNR
+   内部 clamp，LPIPS/SSIM 不 clamp。本机调用真实 `eval_one_scene`、替换模型及
+   指标接收端的 CPU 探针：原始输出 [-0.2,1.2]，接收端实际只见 [0,1]。
+   **修法**：原始 float 渲染进入官方评分，保存 PNG/显示使用独立 clamp 副本；
+   报告记录 raw min/max/越界比例。增加越界输出负例，修后重评 5K/10K/12K。
+   当前 PSNR 不受这次额外 clamp 影响；LPIPS/SSIM 的实际差值未量测，不引用官方
+   注释里的微小差值作为本轮误差上限，也不能从量化 PNG 恢复 raw 指标。
+2. **[P2] `--limit` 可以绕过完整协议判定。**
+   `evaluate_stage1_native.py:708-720,778` 在截断场景前设置 complete_protocol，
+   最终只对截断后的 good 验收。CPU 隔离探针调用真实 CLI/main（仅替换 GPU 模型/
+   渲染）：`--strict --limit 2` 得到 `status=succeeded, complete_protocol=true,
+   scenes_wanted=31, n_scenes=2, incomplete_note=""`，退出 0。
+   **修法**：以原始 requested scene 身份集合验收完整性，调试子集显式标 incomplete，
+   strict 下不得成功；拒绝负 limit。测试必须走 main 和报告/退出码，不能只测 judge。
+   本次实际三轮均 31/31、没有 limit，已有成绩不受该漏洞影响。
+3. **[P2] 平坦基线与模型 PSNR 混用两种聚合。**
+   `evaluate_stage1_native.py:541-568` 的 flat 用所有 target 的 pooled MSE 再取 log，
+   模型 summary 却是逐视角 PSNR 均值。log 非线性使 flat 偏低，夸大超出基线的收益。
+   真实函数 CPU 探针算出 30.967915 vs 同输入逐视角均值 31.185942。
+   **修法**：同一逐视角 PSNR 实现后求均值；加各 target 方差不同且 render=flat 的
+   负例，必须得到增益 0。用本次已存 `per_view_flat_psnr` 重算，flat 应为
+   **13.453801**，5K/10K/12K 收益 **+0.523946/+1.174116/+1.600716 dB**；
+   `<= flat+0.2` 告警数应 **7/7/1**，真正 `<= flat` 为 **5/4/1**，二者不能混称。
+4. **[P2] 报告与执行文档扩大解释、混淆官方权重来源。**
+   `evaluate_stage1_native.py:807,841-850` 的“完整 Stage-1 + e2e 抽取”、
+   “1=同等锐度”“不高于平坦基线说明整幅单色”不成立。
+   **修法**：主基线仍为 `train/stage1_224res.pt`（e2e 前），不是从最终 FineSplat
+   抽取。gradient energy ratio 仅是相邻像素差分能量比，不是锐度百分比或几何精度；
+   低 PSNR 也可能来自错位/曝光/颜色误差，单凭阈值不能断定单色塌缩。
+   去掉“训练 1K 最好已被证伪”：本轮没有固定集 1K checkpoint 评测。
+
+### 已确认的执行与边界
+
+- 只读复核 `201394189`：实际日志 fwdbwd/param_update 都到12000，末步保存成功；
+  run_status rc=0；OOM、trainer非有限跳步、Traceback均0。状态文件旧 `0\n0`
+  问题是已记录的报告误报，不据此推翻实际训练完成。
+- 只读复核 `201394816`：三轮 `EVAL_EXIT=0`、`evaluated=3 failed=0`；逐轮重新读
+  原始 metrics.json 经场景/target/聚合判定均31通过、0错误，非空成功标记。
+  统一 monitor31 清单 SHA256 `78349eaf…`、6ctx8target fixture `ecb007c4…`；
+  EMA228键，SH0、train_stage1，224，ProPE28×28/14×14；本地/服务器评测器
+  SHA256同为 `ad6e6852…`。
+- 原生 MVP 前向的高斯仅依赖 context RGB/相机；target RGB 用于视角数量和渲染后的
+  loss，未发现 GT 图像进入高斯预测。姿态中心与尺度只由 context 决定，目标相机
+  同变换；本次采用 FineSplat 固定验证预处理，不宣称等同 MVP 随机训练采样。
+- 主 PSNR均值 **13.977747 → 14.627917 → 15.054516**，5K→12K **+1.076770dB**。
+  严格符号统计是30升、1降（`286239bd…` **−0.031908dB**）；若把±0.05dB称持平，
+  须显式写阈值，才可写30升、1持平。12K不是官方1-a 120K终点，也不是完整Stage-1。
+- 本机现有测试 **27/27** 通过，但主要覆盖判定层/静态守卫；上面三项真实函数/
+  main 探针证明它们尚未覆盖评分数据路径与完整性状态。补回归后再关闭审查项。
+  后续补固定 case 的预处理数值对拍、target RGB 置换后 render 不变测试；1-b真实
+  checkpoint尚未在本轮验证，不能把1-a成功扩为a/b全部验收。
+- 继续顺序：修评测及新增负例 → 三份已有权重同协议重评并保留旧报告版本 →
+  固定样例目检 → 再按执行计划续训并每5K保存/评测。周期队列/ready manifest
+  不因37号批量补评成功而自动销项；不重置120K LR horizon。
+
 ## 2026-12-02 第三轮复核：旧漏洞已修，新恢复验收脚本仍有错误
 
 审查基线 `94af600`，另只读审查尚未提交的 `33_2xplat_8card_resume_job.bash` 与
