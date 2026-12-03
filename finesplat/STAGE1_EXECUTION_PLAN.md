@@ -13,14 +13,66 @@
 
 WorkBuddy 下一步先完成[对齐记录顶部](STAGE1_ALIGNMENT.md)四项：
 
-- [ ] raw渲染进入官方LPIPS/SSIM，PNG显示单独clamp；增加越界输出回归。
-- [ ] `--strict --limit 2` 不得把2/31写成完整成功；增加真实main/退出码回归。
-- [ ] flat baseline改逐视角PSNR均值；用不同方差、render=flat的样例验证增益为0。
-- [ ] 修正官方权重来源、梯度能量与低PSNR的解释；更新报告scope_note。
-- [ ] 保留旧报告，重评现有5K/10K/12K，输出固定GT/三checkpoint同帧对照图。
+- [x] raw渲染进入官方LPIPS/SSIM，PNG显示单独clamp；增加越界输出回归。
+- [x] `--strict --limit 2` 不得把2/31写成完整成功；增加真实main/退出码回归。
+- [x] flat baseline改逐视角PSNR均值；用不同方差、render=flat的样例验证增益为0。
+- [x] 修正官方权重来源、梯度能量与低PSNR的解释；更新报告scope_note。
+- [x] 保留旧报告，重评现有5K/10K/12K，输出固定GT/三checkpoint同帧对照图。
 
 以上是评测修复，不改训练配方。重评后再依据固定集和样例续训；原定每5K保存/评测、
 周期队列/ready manifest仍需实现验收。27/27测试通过不等于评分数据路径已经对齐。
+
+### 四项修复与重评实测（2026-12-03，作业 201394831）
+
+四项已全部修完并用现有三份权重重评（旧产物 `stage1_eval_native/` 保留，
+新产物 `stage1_eval_native_v2/`）。**未重训，三份 ckpt 未动。**
+回归由 27 项扩到 **49 项**，并做变异体反向验证（见下）。
+
+1. **raw 进评分**：`_save_metrics(g_raw, raw, ...)`，PNG 用独立 clamp 副本。
+   **实测本轮 raw 值域 [0.066, 0.977]、越界 0.0000%（0/7,225,344 像素）**
+   —— 故该项对本轮 PSNR/LPIPS/SSIM **数值无影响**，属口径正确性修复而非数值修正。
+   诊断新增 `raw_render_min/max/out_of_range_frac` 三项留痕，越界回归用
+   fake 模型强制输出 [-0.2,1.2] 验证（R1/R1b/R1c/R2）。
+2. **完整性以原始请求集合判定**：`--limit` 后强制 `complete_protocol=False`
+   并要求 `incomplete_note`；`--strict` 与 `--limit` 冲突即失败；拒绝负 limit。
+   真实 main/退出码回归 M1–M4 覆盖。审查报的 `--strict --limit 2 → succeeded`
+   已复现并封堵。
+3. **flat 改逐视角均值**：实测 pooled 13.429825 vs per_view 13.453801，
+   **差 +0.023976 dB**，与审查给的 13.453801 逐位一致。改用 per_view 后：
+   基线 **13.454**、收益 **+0.524 / +1.174 / +1.601 dB**（原报 +0.548/+1.198/+1.625）；
+   `<=flat+0.2` 告警 **7/7/1**、严格 `<=flat` 为 **5/4/1**，与审查预测完全吻合。
+   pooled 值另存 `flat_baseline_psnr_pooled` 仅留痕，禁止引用。
+4. **措辞纠正**：`scope_note` 明确参照物是 `train/stage1_224res.pt`（官方 README
+   第54行：Stage 1，供 Stage-2 使用），**不是**端到端微调的
+   `finesplat_224res.pt`；grad_energy_ratio 注明"相邻像素差分能量比，
+   不是锐度百分比、不是几何精度"；近平坦告警补"低 PSNR 也可能来自错位/曝光，
+   不能仅凭阈值断定单色塌缩"。删除"训练 1K 最好已被证伪"——本轮无 1K ckpt
+   （`checkpoint_every: 5000`），该结论无固定集证据，不成立。
+
+**重评数字**（monitor31 v1、6v、224、31/31 全跑通，三份 `EVAL_EXIT=0`）：
+
+| ckpt | PSNR mean/med | LPIPS | SSIM | corr | ge | 高于 flat |
+|---|---|---|---|---|---|---|
+| 5K | 13.978 / 13.764 | 0.8427 | 0.3450 | 0.443 | 0.0426 | +0.524 |
+| 10K | 14.628 / 14.817 | 0.8197 | 0.3525 | 0.578 | 0.0684 | +1.174 |
+| 12K | 15.055 / 15.128 | 0.8193 | 0.3556 | 0.578 | 0.0797 | +1.601 |
+
+逐场景 12K vs 5K：严格符号 **升 30 / 降 1**（`286239bd…` **−0.031908 dB**）；
+若把 ±0.05 dB 称持平，须显式写阈值，则为 **30 升 / 1 持平 / 0 退化**。
+corr 到 10K 即饱和于 0.578、ge 仅 0.08（GT 的 8%）——**位置大致对上、锐度严重不足**，
+这是续训前必须承认的事实，不能因 PSNR 单调上升就说"效果好"。
+
+**变异体反向验证**（证明测试真能检出错误版本，非仅"全绿"）：
+- 变异A 评分改回传 clamp 后张量 → D3c/R1/R1b 三项 FAIL；
+- 变异B 去掉 `complete_protocol=False` → M1b/M2b/M2c 三项 FAIL；
+- 变异C flat 退回 pooled 口径 → D2f FAIL（flat 30.43 vs pv_mean 73.71）。
+三者均被准确抓到；若测试只做静态 grep，C 会漏（初版即漏，故补
+`_check_flat_behavior` 真跑 `eval_one_scene` 的行为验证）。
+
+**仍待办**：`--strict --limit` 之外的周期队列/ready manifest 未实现；
+1-b 真实 ckpt 未验证（不能把 1-a 成功扩为 a/b 全部验收）；
+预处理数值对拍（固定 case）与 target RGB 置换后 render 不变测试未补。
+
 
 ## 2026-12-03 当前1-a观察轮：继续条件与中间效果检查
 

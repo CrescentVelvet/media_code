@@ -36,11 +36,24 @@
   resize-to-cover 224² + 中心方裁 + w2c→c2w + 平均相机帧归一化），与官方推理路径
   逐函数相同，不自己重写一份。
 - 指标：直接调用 FineSplat `src/utils/metric_utils.py::_save_metrics`
-  （PSNR clamp、SSIM win=11 gaussian、LPIPS vgg），分辨率 224。
+  （PSNR 内部 clamp、SSIM win=11 gaussian、LPIPS vgg），分辨率 224。
+  **渲染以未 clamp 的 raw 值进入评分**：官方 `metric_utils.py:257-259` 明确
+  "Deliberately unclamped"，只有 PSNR 内部 clamp。故 raw 交给 `_save_metrics`，
+  另存 clamp 副本仅用于 PNG 与诊断；report 记录 raw min/max 与越界比例。
 
 **边界**：本脚本的数只用于 **1-a 各 ckpt 之间的趋势比较**，以及 1-b 交接连续性
-判断。它不是官方完整 Stage-1（210K 三段链 + e2e 抽取）的分数，也**不能**与
-`stage1_224res.pt` 的 23.340 相减比较。
+判断。参照物是 `train/stage1_224res.pt`（官方 README 明确它是 Stage-1 训练产物，
+供 Stage-2 使用），**不是**端到端微调的 `finesplat_224res.pt`；即便对这份
+Stage-1 权重也不能直接相减——官方是 92 通道（gpp4+SH1）且经过 1-b 及后续增训，
+本轮是 224 通道（patch4/16高斯/SH0），**模型形态不同**。本报告也不代表官方
+1-a 120K 终点，更不代表完整 Stage-1。
+
+**质量诊断不是判定门，但必须出现在报告里**（否则等于把"能跑"当"效果好"）：
+`flat_baseline_psnr`（逐视角 PSNR 再取均值，**与模型 summary 同构**）、
+`render_vs_gt_corr`、`grad_energy_ratio`（相邻像素差分能量比，仅描述高频细节量，
+**不是锐度百分比、不是几何精度**）。若模型 PSNR 不高于平坦基线 + 0.2，报告显式打
+`[WARN render near-flat]`；但低 PSNR 也可能来自错位或曝光偏差，不能仅凭该阈值
+断定画面塌成单色，须结合渲染图与 corr。
 
 ## 判定门（可被负例检出，见 test_eval_native.py）
 
@@ -349,6 +362,7 @@ def judge(recs, good, fixture, strict_structure=True):
 def summarize_diag(recs, per_scene):
     """把逐场景诊断汇总；返回 (agg, near_flat_scenes)。"""
     flats, cors, ratios = [], [], []
+    raws_lo, raws_hi, oobs = [], [], []
     near = []
     for r in recs:
         if r["scene"] not in per_scene:
@@ -363,12 +377,23 @@ def summarize_diag(recs, per_scene):
             cors.append(float(c))
         if is_finite(ra):
             ratios.append(float(ra))
+        for key, bucket, fn in (("raw_render_min", raws_lo, min),
+                                ("raw_render_max", raws_hi, max)):
+            v = d.get(key)
+            if is_finite(v):
+                bucket.append(float(v))
+        o = d.get("raw_render_out_of_range_frac")
+        if is_finite(o):
+            oobs.append(float(o))
         if is_finite(f) and per_scene[r["scene"]]["psnr"] <= float(f) + NEAR_FLAT_MARGIN:
             near.append(r["scene"])
     agg = {
         "flat_baseline_psnr_mean": (sum(flats) / len(flats)) if flats else None,
         "render_vs_gt_corr_mean": (sum(cors) / len(cors)) if cors else None,
         "grad_energy_ratio_mean": (sum(ratios) / len(ratios)) if ratios else None,
+        "raw_min": min(raws_lo) if raws_lo else None,
+        "raw_max": max(raws_hi) if raws_hi else None,
+        "raw_out_of_range_frac_mean": (sum(oobs) / len(oobs)) if oobs else None,
         "n_with_diag": len(flats),
     }
     return agg, near
@@ -517,15 +542,34 @@ def eval_one_scene(model, mcfg, fs_repo, scene_dir, scene_name, info, out_dir):
         n_bad = int((~torch.isfinite(render)).sum())
         raise RuntimeError("渲染含 %d 个非有限值（NaN/Inf）" % n_bad)
 
-    r = render[0].clamp(0, 1).float()
-    g = ti.to(dev).float()
+    # **原始渲染值必须原样进入官方评分**（2026-12-03 审查 P2）：
+    # FineSplat `metric_utils.py:257-259` 明确"Deliberately unclamped"——只有
+    # compute_psnr 内部 clamp，SSIM/LPIPS 不 clamp。若先把渲染截到 [0,1] 再算，
+    # LPIPS/SSIM 就与官方口径不一致。故：
+    #   raw  → 交给 _save_metrics（官方评分）
+    #   r01  → 只用于存 PNG / 诊断（显示与视觉产物）
+    # 同时记录 raw min/max 与越界比例，使"越界多少"可核查，而不是靠猜。
+    raw = render[0].detach().float()
+    g_raw = ti.to(dev).float()          # GT 本身在 [0,1]，但仍不 clamp，保持一致
+    r = raw.clamp(0, 1)                 # 仅用于落盘 PNG / 诊断
+
+    below = int((raw < 0).sum())
+    above = int((raw > 1).sum())
+    tot = raw.numel()
+    oob = {
+        "raw_min": float(raw.min()),
+        "raw_max": float(raw.max()),
+        "raw_below0_frac": below / tot if tot else 0.0,
+        "raw_above1_frac": above / tot if tot else 0.0,
+        "raw_out_of_range_frac": (below + above) / tot if tot else 0.0,
+    }
 
     os.makedirs(out_dir, exist_ok=True)
     os.makedirs(os.path.join(out_dir, "rendering"), exist_ok=True)
     os.makedirs(os.path.join(out_dir, "target"), exist_ok=True)
     for i in range(r.shape[0]):
         torchvision.utils.save_image(r[i], os.path.join(out_dir, "rendering", "%d.png" % i))
-        torchvision.utils.save_image(g[i], os.path.join(out_dir, "target", "%d.png" % i))
+        torchvision.utils.save_image(g_raw[i], os.path.join(out_dir, "target", "%d.png" % i))
     with open(os.path.join(out_dir, "target_indices.txt"), "w", encoding="utf-8",
               newline="\n") as f:
         f.write("\n".join(str(i) for i in tgt_idx) + "\n")
@@ -533,8 +577,8 @@ def eval_one_scene(model, mcfg, fs_repo, scene_dir, scene_name, info, out_dir):
               newline="\n") as f:
         f.write("\n".join(str(i) for i in ctx) + "\n")
 
-    # 指标用官方实现，保证与 c 段同一口径
-    _save_metrics(g, r, np.array(tgt_idx), out_dir, scene_name)
+    # 指标用官方实现；传 raw（未 clamp），与官方评测路径同口径
+    _save_metrics(g_raw, raw, np.array(tgt_idx), out_dir, scene_name)
     with open(os.path.join(out_dir, "metrics.json"), encoding="utf-8") as f:
         summ = json.load(f)["summary"]
 
@@ -543,7 +587,8 @@ def eval_one_scene(model, mcfg, fs_repo, scene_dir, scene_name, info, out_dir):
         mse = ((a.clamp(0, 1) - b.clamp(0, 1)) ** 2).mean()
         return float(-10 * torch.log10(mse.clamp_min(1e-12)))
 
-    flat = g.mean(dim=(2, 3), keepdim=True).expand_as(g)  # 每视角逐通道均值填满
+    flat = g_raw.mean(dim=(2, 3), keepdim=True).expand_as(g_raw)  # 每视角逐通道均值填满
+
     def corr(a, b):
         a = a.flatten() - a.flatten().mean()
         b = b.flatten() - b.flatten().mean()
@@ -555,17 +600,35 @@ def eval_one_scene(model, mcfg, fs_repo, scene_dir, scene_name, info, out_dir):
         dy = (x[..., 1:, :] - x[..., :-1, :]).abs().mean()
         return float(dx + dy)
 
-    ge_r, ge_g = grad_energy(r), grad_energy(g)
+    ge_r, ge_g = grad_energy(r), grad_energy(g_raw)
+
+    # **聚合口径必须与模型 PSNR 同构**（2026-12-03 审查 P2）：
+    # 模型 summary 是"逐视角 PSNR 再取均值"，平坦基线若用"所有视角 pooled MSE 再取
+    # log"，log 非线性会让基线系统性偏低（实测 13.4298 vs 13.4538，差 0.024dB），
+    # 从而夸大"超出基线的收益"。故此处一律先逐视角算 PSNR，再跨视角取均值。
+    # 同时保留 pooled 值仅作诊断留痕，不参与任何判定或对外引用。
+    pv_psnr = [psnr(r[i], g_raw[i]) for i in range(r.shape[0])]
+    pv_flat = [psnr(flat[i], g_raw[i]) for i in range(r.shape[0])]
+    flat_pv_mean = float(sum(pv_flat) / len(pv_flat))
     diag = {
-        "flat_baseline_psnr": psnr(flat, g),
-        "render_vs_gt_corr": float(np.mean([corr(r[i], g[i]) for i in range(r.shape[0])])),
+        "flat_baseline_psnr": flat_pv_mean,          # 主口径：逐视角均值（与模型同构）
+        "flat_baseline_psnr_pooled": psnr(flat, g_raw),  # 仅留痕，禁止用于比较
+        "flat_baseline_aggregation": "per_view_mean",
+        "render_vs_gt_corr": float(np.mean([corr(r[i], g_raw[i]) for i in range(r.shape[0])])),
         "grad_energy_ratio": (ge_r / ge_g) if ge_g > 0 else None,
+        "grad_energy_note": "相邻像素差分的平均绝对能量比；不是锐度百分比，也不代表几何精度",
         "render_std": float(r.std()),
-        "gt_std": float(g.std()),
+        "gt_std": float(g_raw.std()),
         "render_mean": float(r.mean()),
-        "gt_mean": float(g.mean()),
-        "per_view_psnr": [psnr(r[i], g[i]) for i in range(r.shape[0])],
-        "per_view_flat_psnr": [psnr(flat[i], g[i]) for i in range(r.shape[0])],
+        "gt_mean": float(g_raw.mean()),
+        "per_view_psnr": pv_psnr,
+        "per_view_flat_psnr": pv_flat,
+        # raw 渲染值域留痕：官方评分用未 clamp 的 raw，这里记录越界程度
+        "raw_render_min": oob["raw_min"],
+        "raw_render_max": oob["raw_max"],
+        "raw_render_below0_frac": oob["raw_below0_frac"],
+        "raw_render_above1_frac": oob["raw_above1_frac"],
+        "raw_render_out_of_range_frac": oob["raw_out_of_range_frac"],
     }
     with open(os.path.join(out_dir, "diagnostics.json"), "w", encoding="utf-8",
               newline="\n") as f:
@@ -702,6 +765,9 @@ def main():
     fixture = load_fixture(fixture_path)
 
     good, bad = check_scenes(args.data_root, ids, fixture)
+    # **完整性以"原始请求集合"为准，不以截断后的 good 为准**（2026-12-03 审查 P2）。
+    # 原实现先设 complete_protocol 再被 --limit 截断，导致 `--strict --limit 2`
+    # 会报 status=succeeded / complete_protocol=true / n_scenes=2，把 2/31 写成完整成功。
     report["scenes_wanted"] = len(ids)
     report["scenes_usable"] = len(good)
     report["scenes_rejected"] = [(s, r) for s, r in bad][:40]
@@ -714,10 +780,20 @@ def main():
     if bad and args.strict:
         return fail("--strict: %d 个场景不可用（usable %d/%d）— 协议不完整"
                     % (len(bad), len(good), len(ids)))
+    if args.limit < 0:
+        return fail("--limit 不能为负（传 %d）" % args.limit)
     if args.limit:
+        # 调试子集必须显式降级身份：它是子集，永远不是完整协议。
         good = good[:args.limit]
-        print("--limit: 只跑 %d 个场景（调试，结果不可作正式引用）" % len(good))
         report["limited_to"] = len(good)
+        report["complete_protocol"] = False
+        print("--limit: 只跑 %d/%d 个场景（调试，结果不可作正式引用）"
+              % (len(good), len(ids)))
+        if args.strict:
+            # strict 的语义是"协议必须完整"；子集与之直接冲突，不能报成功。
+            return fail("--strict 与 --limit 冲突：%d/%d 场景是调试子集，"
+                        "不是完整协议（协议不完整即失败）"
+                        % (len(good), len(ids)))
 
     # ---- 4. 逐场景推理 ----
     # FineSplat 的 `src` 包必须在 sys.path 上（eval_one_scene 里 `from src.utils...`
@@ -803,9 +879,18 @@ def main():
                                  "实际 %d/%d 场景，非完整固定协议"
                                  % (len(good), len(ids)))
     report["scope_note"] = (
-        "本结果的数只用于 1-a/1-b 各 ckpt 之间的趋势比较与交接连续性判断；"
-        "不是官方完整 Stage-1（210K 三段链 + e2e 抽取）的分数，"
-        "不可与官方 stage1_224res.pt 的 23.340 相减比较。")
+        "本结果的数只用于 1-a/1-b 各 ckpt 之间的趋势比较与交接连续性判断。"
+        "参照物是 `train/stage1_224res.pt`（官方 README 明确它是 **Stage-1 训练产物**，"
+        "供 Stage-2 使用），**不是**端到端微调后的 `finesplat_224res.pt`。"
+        "即便如此也不能直接相减：官方那份是 92 通道（gpp4 + SH1）并经过 1-b 及后续增训，"
+        "本轮是 224 通道（patch4/16高斯/SH0），模型形态不同。"
+        "本报告也不代表官方 1-a 120K 终点。")
+    report["quality_note"] = (
+        "`grad_energy_ratio` 是相邻像素差分能量比，只能说明渲染有多少高频细节，"
+        "**不是锐度百分比、不是几何精度、不是 SSIM 的替代**。"
+        "PSNR 偏低可能来自错位、曝光/颜色偏差或细节缺失，"
+        "因此**不能仅凭该比值低于某阈值就断定画面塌成单色**；"
+        "是否单色要看渲染图与 `render_vs_gt_corr`。")
     report["ended"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     write_report()
 
@@ -832,13 +917,17 @@ def main():
     print("  PSNR   mean/med   : %.3f / %.3f" % (mean["psnr"], median["psnr"]))
     print("  LPIPS  mean/med   : %.4f / %.4f" % (mean["lpips"], median["lpips"]))
     print("  SSIM   mean/med   : %.4f / %.4f" % (mean["ssim"], median["ssim"]))
-    print("  flat baseline PSNR: %.3f  (模型须明显高于此值才算学到结构)"
+    print("  flat baseline PSNR: %.3f  (逐视角均值，与模型 PSNR 同口径；模型须明显高于此值)"
           % (agg["flat_baseline_psnr_mean"] if agg["flat_baseline_psnr_mean"] is not None
              else float("nan")))
+    print("  raw render range  : [%.3f, %.3f]  越界 %.4f%%（官方评分用未 clamp 的 raw）"
+          % (agg["raw_min"] if agg["raw_min"] is not None else float("nan"),
+             agg["raw_max"] if agg["raw_max"] is not None else float("nan"),
+             100.0 * (agg["raw_out_of_range_frac_mean"] or 0.0)))
     print("  render-vs-GT corr : %.3f  (0=无结构相关)"
           % (agg["render_vs_gt_corr_mean"] if agg["render_vs_gt_corr_mean"] is not None
              else float("nan")))
-    print("  grad energy ratio : %.4f  (1=与GT同等锐度)"
+    print("  grad energy ratio : %.4f  (相邻像素差分能量比；不是锐度百分比)"
           % (agg["grad_energy_ratio_mean"] if agg["grad_energy_ratio_mean"] is not None
              else float("nan")))
     if near_flat:
@@ -846,8 +935,9 @@ def main():
         print("[WARN render near-flat] %d/%d 场景的 PSNR 不高于平坦基线+%.1f：%s"
               % (len(near_flat), len(per_scene), NEAR_FLAT_MARGIN,
                  [s[:12] for s in near_flat[:5]]))
-        print("  → 说明渲染几乎没有高频结构（不是「图糊」，是接近整幅单色）。")
-        print("  → 不能据此认为训练成功；续跑前须先确认数据/损失/渲染配方。")
+        print("  → 这些场景的渲染几乎没有超出「整幅平均色」的信息量。")
+        print("  → 但低 PSNR 也可能来自错位/曝光偏差，须结合渲染图与 corr 判断，"
+              "不能仅凭本行断定单色塌缩。")
     note = "" if report["complete_protocol"] else " [INCOMPLETE]"
     print("")
     print("EVAL_OK run=%s%s" % (out_run, note))
