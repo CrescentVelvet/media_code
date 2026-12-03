@@ -90,7 +90,15 @@ python 09_gen_allnum_slide.py    # -> slides/12.slide（PPT 第 8 页）
 # 推理本身由 finesplat/19_ablation_viewcount.sh 产 PLY（那是 224 口径）
 CASE=case1 ARM=both python 20_render_ablation_704.py
 python 21_summarize_704.py       # -> vcount_ablation/vcount_704_summary.md（含配对 t 检验）
+
+# 视角数消融的逐 case 定性页（GT | 10 图 | 6 图，2 视角 = 弧段两端）
+VIEWS=0,5 python 23_make_vcount_case_pages.py   # -> case_pages/vcase_<case>.jpg（2400x1590）
+python 24_gen_vcount_case_slides.py             # -> slides/v01..v10.slide（PPT P47-P56）
 ```
+
+> **`23` 的 `VIEWS` 是 6 个评估视角里的下标**（不是 source 帧号）：`0,5` = view 00（src 000）与
+> view 09（src 029），即弧段两端。别用 `0,2,5`（三行版）：三行时 `tile` 与 `row_h` 不等会互相压盖，
+> 且宽高比只有 1.02，PPT 里每格被压到 175px，比两行版的 264px 小一半。
 
 > **704 渲染需要 `vggt_human` env 且要显式给 CUDA_HOME**。`bash -lc` 不激活 conda 时
 > `nvcc`/`gcc` 都不在 PATH，gsplat 会报 `No CUDA toolkit found` 并把 `_C` 置成 None，

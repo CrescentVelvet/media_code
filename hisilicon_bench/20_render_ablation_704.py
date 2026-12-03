@@ -96,11 +96,20 @@ def render_arm(case, arm, abl_root, data_root, S):
 
     out_dir = os.path.join(abl_root, case, f"{arm}_704", f"000001_{case}")
     os.makedirs(out_dir, exist_ok=True)
+
+    # SAVE_RENDER=1 时落 704 渲染图（拼 PPT 对比图用）。默认不存，避免 34 例 x 2 臂 x 6 视角占盘。
+    if os.environ.get("SAVE_RENDER") == "1":
+        rd = os.path.join(out_dir, "render")
+        os.makedirs(rd, exist_ok=True)
+        for i, fn in enumerate(names):
+            Image.fromarray((renders[i] * 255).astype(np.uint8)).save(os.path.join(rd, fn))
+
     summary = {
         "case": case, "arm": arm, "ply": os.path.basename(ply),
         "n_gaussians": int(len(means)), "resolution": [S, S],
         "n_context": len(d["context"]["c2w"]), "n_target": n_tgt,
         "alpha_mean": float(alphas.mean()),
+        "views": names,
         "psnr_per_view": per_view,
         "psnr_mean": float(np.mean(list(per_view.values()))),
     }
