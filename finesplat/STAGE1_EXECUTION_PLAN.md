@@ -283,6 +283,66 @@ wrapper 完成判定同读 stop_steps）。
 也可跑满 120K，但正式主链仍使用固定的 85K，不根据测试集表现改选。
 首次进入下一阶段重置优化器/步数与同一阶段 resume 恢复全部状态必须明确分开。
 
+#### 为什么必须是 stop_steps 而不是改 train_steps（2026-12-03 代码级确认）
+
+**根本原因是 cosine 调度的 horizon 直接取自 `train_steps`，改它就是改整条 LR 曲线**，
+不是只改"什么时候停"。代码链路（`train_stage3.py`）：
+
+```
+:78   total_train_steps  = config.training.train_steps
+:80   total_param_update_steps = total_train_steps
+:104  lr_scheduler = create_lr_scheduler(       # :104-109
+:106        optimizer, total_param_update_steps, config.training.warmup, ...
+```
+
+`create_lr_scheduler`（`training_utils.py:72-81`）把它作为 `get_cosine_schedule_with_warmup`
+的 `num_training_steps`。该函数按 `(t - warmup) / (T - warmup)` 计算相位角，
+**T 一变，3000 步之后每一步的 lr 都变**（warmup 段因分母只含 warmup，故 0–3000 不受影响）。
+
+实测差异（base 2e-4 / warmup 3000，按该函数公式）：
+
+| step | lr @120K horizon | lr @85K horizon | 比值 |
+|---|---|---|---|
+| 3000 | 2.000e-4 | 2.000e-4 | 1.000 |
+| 20000 | 1.898e-4 | 1.795e-4 | 0.946 |
+| 40000 | 1.546e-4 | 1.153e-4 | 0.746 |
+| 60000 | 1.040e-4 | 0.425e-4 | 0.408 |
+| 80000 | 0.523e-4 | 0.018e-4 | 0.035 |
+| 85000 | 0.410e-4 | **0** | 0.000 |
+
+3000–84999 累计 lr 少约 **27%**；85K 处两者根本不重合（120K horizon 仍剩 20.5% 峰值，
+85K horizon 已衰减到 0）。因此改 `train_steps` 得到的 85K 权重**在任何一步都不等于**
+120K-horizon 轨迹上 85K 的权重，与官方取用点不可比。
+
+范围界定（避免把理由说大）：`train_steps` 在本 trainer 里的引用只有
+`:78/:80/:81/:83/:139`。其中真正影响训练结果的是 `:80` 经 `:106` 传入 LR 调度；
+`:83` 只决定从零起跑时的 `total_forward_limit` 上限，`:139 remain_steps` 仅赋值、
+全仓无读取点（死变量）。**所以"改 horizon 才是根本问题"是准确的，但严格说
+`train_steps` 的作用不止 LR 一项**——只是其余项不改变轨迹。
+
+`stop_steps` 之所以安全：`:82-83` 独立计算 `total_forward_limit = stop_steps * grad_accum`，
+不参与 LR 构造，故 horizon 保持 120K、只在 85K 处自然退出并落末步 ckpt。
+
+**官方做法对照（补一条常被误解的事实）**：官方
+`src/configs/DL3DV/train/stage1/app_backbone_finetune.yaml` **没有 `stop_steps`**，
+`train_steps: 120000`、`warmup: 3000`；其第 5 行注释只写
+`The released Stage 1 was initialised from the 85k-step checkpoint of this run.`
+即官方是**跑满 120K，事后取用 85K 那份 ckpt**，并非"在 85K 停"。故本仓
+`stop_steps: 85000` 是**等价省算力**的做法（只截掉官方自己也没用于 1-c 的 85K–120K 段），
+不是配方变更；代价是 85K 之后那段轨迹不存在，需在报告中记录这一点。
+
+**决策（2026-12-03，用户确认）**：采用方案 B —— 保持 `train_steps: 120000`
+（horizon 不变）+ `stop_steps: 85000` 停机。不采用方案 A（跑满 120K）以省约 23h，
+也不改 `train_steps`。
+
+**1-b 启动前须复核的一点**：`stop_steps` 是**全局步数**而非相对偏移。`reset_training_state`
+为 true 时 `cur_train_step` 从 0 起算（`training_utils.py:148-155` 仅在
+`not reset_training_state` 时恢复步数），两者才一致；1-b 官方配置正是
+`reset_training_state: true`。因此 1-b **首次**启动可用；若 1-b 中途断点 resume，
+`cur_train_step` 会被恢复成实际步数，此时仍写 `stop_steps: 85000` 才正确
+（`:153` 是 `==` 比较，写成相对偏移会直接跨过停止点）。与 `create_lr_scheduler`
+同理，`stop_steps` 一旦设定不要跨阶段复用。
+
 每一段同时记录 forward step、optimizer update step 和跳过的更新数。官方当前累积为 1，
 正常情况下两者相等；发生 NaN 跳步不能用日志中的 forward step 冒充成功更新数。
 阶段间权重选择也要冻结：当前 MVP 初始化入口取 `model`，2Xplat 外观初始化优先取 `ema`；
