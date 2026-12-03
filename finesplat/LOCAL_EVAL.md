@@ -294,3 +294,58 @@ wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/finesplat/_run_compare.sh
 
 输出落 `/home/velvet/output/stage1_eval_local/6v/<label>/run_*/`，含 `report.json`、
 逐场景 `metrics.json` / `diagnostics.json` / `rendering/*.png` / `target/*.png`。
+
+---
+
+## Context 数量扫描（2026-12-04，判收敛）
+
+### 为什么做
+
+6v 全量 PSNR 上升只能说明"同样输入下更好"，不能区分两件事：
+1. 模型先验/几何理解变强（真收敛方向）；
+2. 只是更会吃额外视角（可能是拟合）。
+
+用不同数量的 context 渲染**同一批 target**（8 帧不裁），若少视角也同步改善，
+就是先验在变强；若只有 6 视角改善，则要警惕。
+
+### 约束
+
+- `mvp.py:408` 用 `g = v // self.group_size`，`group_size=2`，**ctx 必须为偶数**。
+- 只取 2/4/6；ctx 从 `eval_ctx6_tgt8.json` 的 context 顺序里取前 N 个，
+  target 始终完整 8 帧，因此不同 N 的 PSNR 可直接相减。
+- 复用 `eval_one_scene`，与正式评测同一条数值路径（已用 ctx6 = 13.977745
+  与正式报告**逐位相同**验证过）。
+
+### 结果（31 场景全量）
+
+| ctx | 5K | 10K | 10K−5K |
+|---|---|---|---|
+| 2 | 11.9668 | 12.2443 | **+0.2776** |
+| 4 | 13.9048 | 14.2841 | **+0.3794** |
+| 6 | 13.9777 | 14.6279 | **+0.6501** |
+
+边际增益（饱和判断）：
+
+| | ctx2→ctx4 | ctx4→ctx6 |
+|---|---|---|
+| 5K | +1.9380 | **+0.0730** |
+| 10K | +2.0398 | **+0.3437** |
+
+### 判读
+
+- **ctx2 也涨 0.28 dB（31 场景里 20 升 11 降）** → 不是只靠更多视角，
+  像素/几何先验在变强。这是收敛的正面证据。
+- 5K 的 ctx4→ctx6 几乎为零（+0.073），10K 恢复到 +0.344 →
+  5K 时第三个视角对几乎无增量（先验太弱，多给视角也无用）；
+  10K 能把额外视角用起来，说明表征能力提升。
+- **两个 ckpt 的 ctx6 仍低于 flat 基线**（5K gain −0.09、10K gain +1.17 才刚转正）；
+  且 10K 有 7/31 场景 `[WARN render near-flat]`。绝对质量还很低，
+  谈"收敛"只能是**趋势层面**，不是"已训好"。
+- 少视角增益/多视角增益 = 0.43。若后续 ckpt 该比值继续上升，说明先验占比增大，
+  是更健康的收敛；若只涨 6v 而 ctx2 停滞，则更像在拟合训练视角分布。
+
+### 脚本
+
+- `58_ctx_scan.py`：扫描主体（复用 `build_model`/`load_ema_weights`/`eval_one_scene`）
+- `59_compare_ctxscan.py`：两 ckpt 对比 + 逐场景配对差 + 判读提示
+- 输出 `~/output/stage1_eval_local/ctxscan/<label>/{ctx2,ctx4,ctx6}/<scene>/`
