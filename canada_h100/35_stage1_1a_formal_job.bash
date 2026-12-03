@@ -123,8 +123,13 @@ SAVED=$(grep -a -oE "Saved checkpoint at step [0-9]+" "$LOGS/1a_formal.log" 2>/d
         | grep -oE "[0-9]+" | sort -n | tail -1)
 CKN=$(ls "$CK"/ckpt_*.pt 2>/dev/null | wc -l)
 LAST=$(ls "$CK"/ckpt_*.pt 2>/dev/null | sort | tail -1)
-OOM=$(grep -acE "CUDA out of memory" "$LOGS/1a_formal.log" 2>/dev/null || echo 0)
-NAN=$(grep -acE "(loss|Loss|total).{0,24}(nan|NaN|inf|Inf)" "$LOGS/1a_formal.log" 2>/dev/null || echo 0)
+# 计数必须只取一个整数。原写法 `grep -acE ... || echo 0` 在"匹配 0 条"时
+# grep 退出码为 1 → `||` 追加一次 echo，变量拿到 "0\n0" 两行；后面用
+# [ "$OOM" != "0" ] 比较必然成立，把健康训练误判成 FAILED（2026-12-03 作业
+# 201394189 实况触发：rc=0/12000步/3个ckpt 却被判 FORMAL_1A_FAILED）。
+# grep -c 无匹配时本身已输出 0，故壳去掉；再兜底空串。
+OOM=$(grep -acE "CUDA out of memory" "$LOGS/1a_formal.log" 2>/dev/null); OOM=${OOM:-0}
+NAN=$(grep -acE "(loss|Loss|total).{0,24}(nan|NaN|inf|Inf)" "$LOGS/1a_formal.log" 2>/dev/null); NAN=${NAN:-0}
 echo "trainer rc=$RC"
 echo "终步=${STEPS:-0} 日志末次保存=${SAVED:-none} ckpt文件数=$CKN 最新=$LAST"
 echo "OOM=$OOM NaN/Inf行=$NAN"
@@ -133,9 +138,11 @@ echo "OOM=$OOM NaN/Inf行=$NAN"
 } > "$BASE/run_status.txt"
 cat "$BASE/run_status.txt"
 
-# 判定：只要有 ckpt 落盘且无 OOM/NaN、步数>0，就算"本轮有产出"（长训可能被
-# --time 正常截断，rc 非 0 不必然是失败）。真失败是：无步数、无 ckpt、或有 OOM/NaN。
-if [ "${STEPS:-0}" = "0" ] || [ "$CKN" = "0" ] || [ "$OOM" != "0" ] || [ "$NAN" != "0" ]; then
+# 判定：只要有 ckpt 落盘且无 OOM/NaN、步数>0、trainer 正常退出，就算本轮完成。
+# 长训可能被 --time 正常截断，故 rc 非 0 不必然是失败；但 trainer 真异常（非 0
+# 且非 SIGTERM 截断）必须判失败，否则有旧 ckpt 时会把异常中断写成 ROUND_DONE。
+# 真失败：无步数、无 ckpt、有 OOM/NaN、或 trainer rc 非 0。
+if [ "${STEPS:-0}" = "0" ] || [ "$CKN" = "0" ] || [ "$OOM" != "0" ] || [ "$NAN" != "0" ] || [ "$RC" != "0" ]; then
   echo "FORMAL_1A_FAILED rc=$RC steps=${STEPS:-0} ckpts=$CKN oom=$OOM nan=$NAN"
   exit 1
 fi
