@@ -17,12 +17,15 @@ bash /data/00950754/code/media_code/canada_h100/36_stage1_1a_report.sh
 
 | 项 | 内容 |
 |---|---|
-| job | 从 `last_job` 取 jobid → `squeue -j` 精确查状态（不走 `-u`，避免非 tty 下只回表头误报"已结束"） |
-| 进度 | 当前步 / 最近保存步（官方每 5K 存一份） |
-| 健康 | OOM 计数 + loss 里 NaN/Inf 行数 |
-| ckpt | 清单与各自体积（每份约 4.7GB） |
-| 曲线 | 调 `finesplat/stage1_curve.py` 出**分段均值**（`--window 500`），看 trend 不看逐点 |
-| 判读 | 末尾附"该不该续跑"的三条判据 + 本轮 `stop_steps` 是墙钟截断的口径提醒 |
+| 🎯 作业 | 从 `last_job` 取 jobid → `squeue -j` 精确查状态（不走 `-u`，避免非 tty 下只回表头误报"已结束"）；状态带图标 `✅RUNNING / ⏳PENDING / 🏁COMPLETED / ⛔其他` |
+| 📈 进度 | 当前步 / 最近保存步（官方每 5K 存一份）+ `✅ OOM=0` / `✅ NaN=0` 一票否决式自检 |
+| 💾 ckpt | 文件名 + 体积，按 `ls -lh` 顺序（每份约 4.7GB），末尾给份数 |
+| 📉 曲线 | 调 `finesplat/stage1_curve.py` 出**分段均值**（`--window 500`），看 trend 不看逐点 |
+| ⏱️ 步速 | median 2.4s/step 的参照值，换算 120K 步约 80h |
+| 🧭 判读 | 末尾附"该不该续跑"的三条判据 + 本轮 `stop_steps` 是墙钟截断的口径提醒 |
+
+> 段落用 emoji 做锚点（`🚀 🎯 📈 💾 📉 ⏱️ 🧭`）+ `━` 分隔线，终端里先扫颜色再读数字；
+> 重定向到文件也不影响（纯 UTF-8 字符）。
 
 > 它只读 `/data/sata/00950754/stage1_formal` 下的日志和 ckpt，**不写训练目录、不碰显卡**。
 > 切到 1-b 时改脚本顶部 `BASE` / `LOG` 即可（当前写死 1-a 的路径）。
