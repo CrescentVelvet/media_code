@@ -1,0 +1,174 @@
+diff --git a/model/mvp.py b/model/mvp.py
+index ce0204b..9e1c48d 100644
+--- a/model/mvp.py
++++ b/model/mvp.py
+@@ -216,14 +216,24 @@ class MVPModel(nn.Module):
+         ### hard-coded Prope attention modules
+         if not self.inference_mode:
+             if config.training.train_stage == 1:
++                # [stage1-repro] 按 FineSplat stage1.py 口径参数化（patches_x=width//
++                # (patch_size*2)）；公开版硬编码 480x256 对应 patch8，与官方 1-a/1-b
++                # 配置 resize=224 patch=4 不符，直接跑会 RoPE 表长不匹配。
++                # 注意官方 1-a/1-b yaml 只有 resize_h（square_crop 恒真、res_dict 全 224²），
++                # resize_w 仅 1-c stage1.yaml 带；故缺省回退 resize_h，与官方语义一致。
++                _resize_w = config.data.get("resize_w", config.data.resize_h)
+                 self.attention2 = PropeDotProductAttention(
+-                head_dim=64, patches_x=30, patches_y=16,
+-                image_width=480, image_height=256,
++                head_dim=64,
++                patches_x=_resize_w // (config.model.patch_size * 2),
++                patches_y=config.data.resize_h // (config.model.patch_size * 2),
++                image_width=_resize_w, image_height=config.data.resize_h,
+                 num_register_tokens=self.num_register_tokens)
+ 
+                 self.attention3 = PropeDotProductAttention(
+-                    head_dim=64, patches_x=15, patches_y=8,
+-                    image_width=480, image_height=256,
++                    head_dim=64,
++                    patches_x=_resize_w // (config.model.patch_size * 4),
++                    patches_y=config.data.resize_h // (config.model.patch_size * 4),
++                    image_width=_resize_w, image_height=config.data.resize_h,
+                     num_register_tokens=self.num_register_tokens)
+ 
+             # elif config.training.train_stage in [2, 3]:
+diff --git a/train_stage3.py b/train_stage3.py
+index e94abe3..3a3644b 100644
+--- a/train_stage3.py
++++ b/train_stage3.py
+@@ -79,6 +79,8 @@ total_train_steps = config.training.train_steps
+ grad_accum_steps = config.training.grad_accum_steps
+ total_param_update_steps = total_train_steps
+ total_train_steps = total_train_steps * grad_accum_steps # real train steps when using gradient accumulation
++stop_steps_cfg = config.training.get("stop_steps", 0) or total_param_update_steps  # [stage1c-w5]
++total_forward_limit = (stop_steps_cfg * grad_accum_steps if stop_steps_cfg < total_param_update_steps else total_train_steps)  # [stage1c-w5]
+ 
+ 
+ module, class_name = config.model.class_name.rsplit(".", 1)
+@@ -118,17 +120,25 @@ optimizer, lr_scheduler, cur_train_step, cur_param_update_step = auto_resume_job
+     optimizer,
+     lr_scheduler,
+     reset_training_state,
++    ema=ema,  # [stage1-repro] resume 时恢复 ckpt 内 EMA，不用当前 model 重建
+ )
+ 
+ dist.barrier()
+ 
+ start_train_step = cur_train_step
+-update_ema(ema, model.module, decay=0)
++# [stage1-repro] 再审 P1：resume 时 auto_resume_job 已从 ckpt 恢复 EMA，
++# 无条件 decay=0 同步会用当前 model 覆盖恢复值。cur_train_step>0 仅出现在
++# 真断点恢复（fresh=0；reset 交接收 step=0，按 model 重建 EMA 是预期语义）。
++if cur_train_step > 0:
++    print_rank0("[stage1-repro] resumed: keep EMA restored by auto_resume_job")
++else:
++    update_ema(ema, model.module, decay=0)
+ model.train()
+ ema.eval()
+ # ema99.eval()
+ remain_steps = total_train_steps - cur_train_step
+ 
++training_done = False  # [stage1-repro] 达到 train_steps 后同步退出外层循环
+ for epoch in range(1000000):
+     if hasattr(data_loader, "dataset") and hasattr(data_loader.dataset, "set_epoch"):
+         data_loader.dataset.set_epoch(epoch)
+@@ -140,7 +150,8 @@ for epoch in range(1000000):
+         data_loader.batch_sampler.set_epoch(epoch)
+ 
+     for data_dict in data_loader:
+-        if cur_train_step == total_train_steps:
++        if cur_train_step == total_forward_limit:
++            training_done = True  # [stage1-repro] 原实现只退内层，外层继续空转
+             break
+         tic = time.time()
+         batch = {k: v.to(ddp_info.device) for k, v in data_dict.items() if type(v) == torch.Tensor}
+@@ -162,7 +173,7 @@ for epoch in range(1000000):
+             dtype=amp_dtype_mapping[config.training.amp_dtype],
+         ):
+             ret_dict = model(input_data_dict, target_data_dict)
+-        update_grads = (cur_train_step + 1) % grad_accum_steps == 0 or cur_train_step == total_train_steps        
++        update_grads = (cur_train_step + 1) % grad_accum_steps == 0 or cur_train_step == total_forward_limit  # [stage1c-w5]
+ 
+         if update_grads:
+             with model.no_sync():  # no sync grads for efficiency
+@@ -220,7 +231,7 @@ for epoch in range(1000000):
+                 )
+ 
+             # save checkpoint
+-            if (cur_train_step % config.training.checkpoint_every == 0) or (cur_train_step == total_train_steps):
++            if (cur_train_step % config.training.checkpoint_every == 0) or (cur_train_step == total_forward_limit):  # [stage1c-w5]
+                 checkpoint = {
+                     "model": remove_module_prefix(model.state_dict()),
+                     "ema": ema.state_dict(),
+@@ -235,5 +246,8 @@ for epoch in range(1000000):
+                 torch.save(checkpoint, ckpt_path)
+                 print(f"Saved checkpoint at step {cur_train_step} to {os.path.abspath(ckpt_path)}")        
+ 
++    if training_done:
++        break
++
+ dist.barrier()
+ dist.destroy_process_group()
+diff --git a/training_utils.py b/training_utils.py
+index 4d32037..2bd99ec 100644
+--- a/training_utils.py
++++ b/training_utils.py
+@@ -101,7 +101,8 @@ def auto_resume_job(
+     model,
+     optimizer,
+     lr_scheduler,
+-    reset_training_state
++    reset_training_state,
++    ema=None,  # [stage1-repro] 传入则恢复 ckpt 内 EMA（仅 resume 情形）
+ ):
+     """
+     Resume training from the latest checkpoint in the specified directory.
+@@ -123,15 +124,18 @@ def auto_resume_job(
+     param_update_step = 0
+     all_ckpt_paths = find_checkpoints(load_path)
+     if len(all_ckpt_paths) == 0:
++        # [stage1-repro] 显式指定的初始化文件缺失必须终止：静默回退随机初始化会让
++        # 1-b 漏接 1-a 权重整段白跑；目录为空仍是合法的从零初始化。
++        if str(load_path).endswith(".pt"):
++            raise RuntimeError(f"[stage1-repro] 指定的初始化 checkpoint 不存在: {load_path}")
+         print_rank0(f"No checkpoint found in {load_path}, we will start from scratch")
+         return optimizer, lr_scheduler, forward_pass_step, param_update_step
+     try:
+         ckpt_path = all_ckpt_paths[-1]
+         checkpoint = torch.load(ckpt_path, map_location="cpu")
+-    except:
++    except Exception:
+         traceback.print_exc()
+-        print_rank0(f"Failed to load {ckpt_path}, we will start from scratch")
+-        return optimizer, lr_scheduler, forward_pass_step, param_update_step
++        raise RuntimeError(f"[stage1-repro] 加载 checkpoint 失败（禁止静默回退）: {ckpt_path}")
+ 
+     # Load model weights
+     if isinstance(model, DDP):
+@@ -142,15 +146,18 @@ def auto_resume_job(
+ 
+     # resume training state
+     if not reset_training_state:
+-        try:
+-            optimizer.load_state_dict(checkpoint["optimizer"])
+-            lr_scheduler.load_state_dict(checkpoint["lr_scheduler"])
+-            forward_pass_step = checkpoint["fwdbwd_pass_step"]
+-            param_update_step = checkpoint["param_update_step"]
+-            print_rank0(f"Resumed optimizer and lr_scheduler from {ckpt_path}")
+-        except:
+-            traceback.print_exc()
+-            print_rank0(f"Failed to load optimizer and lr_scheduler from {ckpt_path}")
++        # [stage1-repro] 恢复不完整必须终止：optimizer/scheduler/步数/EMA 任一失败
++        # 都会使断点恢复不等价于连续训练，不允许静默继续。
++        optimizer.load_state_dict(checkpoint["optimizer"])
++        lr_scheduler.load_state_dict(checkpoint["lr_scheduler"])
++        forward_pass_step = checkpoint["fwdbwd_pass_step"]
++        param_update_step = checkpoint["param_update_step"]
++        print_rank0(f"Resumed optimizer and lr_scheduler from {ckpt_path}")
++        if ema is not None:
++            if "ema" not in checkpoint:
++                raise RuntimeError(f"[stage1-repro] checkpoint 缺少 EMA 状态: {ckpt_path}")
++            ema.load_state_dict(checkpoint["ema"])
++            print_rank0(f"Resumed EMA from {ckpt_path}")
+     
+     return optimizer, lr_scheduler, forward_pass_step, param_update_step
+ 

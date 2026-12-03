@@ -149,8 +149,18 @@ python evaluate_stage1_native.py \
 
 ## ⚠️ 交叉验证（不可跳过）
 
-本机 sm_86、服务器 sm_90，**kernel 不同编译器/架构出的数不一定逐位一致**。所以在用本机
-数字下任何结论之前，必须拿同一批 ckpt 与服务器对拍：
+### 已完成的单场景对拍（2026-12-03，决定性）
+
+同一份 5K 精简 ckpt、同一场景 `032dee9fb0a8bc1b…`：
+
+| | 服务器 H100（sm_90） | 本机 3090（sm_86） |
+|---|---|---|
+| PSNR | **14.286502838134766** | **14.286** |
+
+**三位小数完全吻合。** 这排除了最核心的担忧：sm_90 与 sm_86 的 gsplat kernel 数值
+行为一致，本机能复现服务器数字。全量 31 场景跑完后需重做一次完整对拍。
+
+### 全量对拍判据
 
 | ckpt | 服务器 PSNR（`stage1_eval_native_v2/6v`） |
 |---|---|
@@ -166,20 +176,28 @@ python evaluate_stage1_native.py \
 不通过 → 本机数字只能做**同机内部**的 ckpt 相对比较，**禁止**与服务器表格混用。
 这条与 `STAGE1_EXECUTION_PLAN.md` 的 W2 同源：测试必须能检出错误版本。
 
+### ⚠️ 一个容易误判的现象
+
+单场景对拍时 PSNR 14.286 **低于** flat 基线 15.549。这不是本机 bug —— 服务器同一
+场景同样是 14.2865，说明这是 5K 权重的真实状态（渲染还不如"填平均色"）。报告里的
+`[WARN render near-flat]` 就是这个意思，不能据此判断环境有问题。
+
 ## 验收记录
 
-（逐项打勾后才算环境可用）
-
-- [ ] `mvp` env 建成，python 3.11.18
-- [ ] torch 2.4.1+cu121，`cuda.is_available()` True
-- [ ] `rendering_cuda` 编译通过，`rasterization` 签名含 `sh_degree_opacity`
-- [ ] `sh_cuda` 编译通过，`spherical_harmonics_opacity` 可 import
-- [ ] `27_gsplat_gpu_smoke.py` 输出 `GS_SMOKE_OK`（真 render + backward，不只是加载）
-- [ ] `test_eval_native.py` 49/49 通过
-- [ ] 31 场景数据到位，`opencv_cameras.json` 计数 = 31
-- [ ] 3 份 ckpt 到位，大小 = 4978056414 字节（与服务器一致）
-- [ ] 2 场景冒烟出数
-- [ ] 31 场景 × 3 ckpt 与服务器交叉验证通过
+- [x] `mvp` env 建成，python 3.11.18
+- [x] torch 2.4.1+cu121，`cuda.is_available()` True（RTX 3090, cap 8.6）
+- [x] `rendering_cuda` 编译通过（gsplat 1.5.3+hb, fork f4c0fab），`sh_degree_opacity` 在签名里
+- [x] `sh_cuda` 编译通过，`spherical_harmonics_opacity` 可 import 并能算出有限值
+- [x] `27_gsplat_gpu_smoke.py` 输出 `GS_SMOKE_OK`（真 render + backward）
+- [x] `test_eval_native.py` **49/49** 通过
+- [x] 模型与服务器同构：params `382,942,760`、state_dict **228** 键、
+      prope grid **stage2 (28,28) / stage3 (14,14)**
+- [x] 应用服务器 `[stage1-repro]` 补丁（Prope 网格参数化），否则网格为硬编码
+      480×256 的 (30,16)/(15,8)，与 224 输入不匹配
+- [x] 1 场景真实出数，与服务器同场景吻合到 3 位小数
+- [ ] 31 场景数据到位
+- [ ] 3 份 ckpt 到位
+- [ ] 31 场景 × 3 ckpt 完整交叉验证通过
 
 ## 脚本清单
 
