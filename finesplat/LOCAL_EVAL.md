@@ -1,0 +1,223 @@
+# 本机评测环境（WSL2 / RTX 3090）
+
+> 目的：把 FineSplat Stage-1 的原生评测搬到本机，做到**随时能跑、不排集群队**。
+> 建立日期 2026-12-03。环境状态见本文件末尾「验收记录」。
+
+## 为什么必须单独建 env
+
+| 原因 | 说明 |
+|---|---|
+| torch 版本冲突 | 官方 MVP `requirements.txt` 钉 `torch==2.4.1+cu121`；本机 `finesplat` env 是 `2.8.0+cu128`。CUDA ABI 与 torch C++ ABI 不同，混装后已编译 kernel 直接崩。 |
+| gsplat 包名冲突 | MVP 的 `rendering_cuda` 装出来**也叫 `gsplat`**（`1.5.3+hb`），会覆盖 PyPI 的 `gsplat 1.5.3`。而 `finesplat` env 正靠 PyPI 那个跑 Stage-2 / e2e 推理，覆盖掉会静默破坏另一个可用环境。 |
+
+所以：**`mvp` env 独立建，`finesplat` env 一个字不动。**
+
+## 与服务器的对齐目标（2026-12-03 实测）
+
+| 项 | 服务器 `/data/00950754/envs/mvp` | 本机目标 | 状态 |
+|---|---|---|---|
+| Python | 3.11.18 | 3.11.18 | ✅ |
+| torch | 2.4.1+cu121 | 2.4.1+cu121 | 待验证 |
+| torchvision | 0.19.1+cu121 | 0.19.1+cu121 | 待验证 |
+| gsplat | 1.5.3+hb（`direct_url` → `MVP/rendering_cuda`） | 同 | 待编译 |
+| mvp_cuda | 0.1.0（`MVP/sh_cuda`） | 同 | 待编译 |
+| MVP 源码 | commit `a2030d43cd40` | `a2030d43cd40` | ✅ 已一致 |
+| FineSplat `metric_utils.py` | sha256 `29c4fd9c…` | 同 | ✅ 已一致 |
+| FineSplat `dataset_utils.py` | sha256 `5c6ba5ae…` | 同 | ✅ 已一致 |
+| GPU 算力 | sm_90（H100） | sm_86（3090） | ⚠️ 不同，见下方风险 |
+
+## 一键搭建
+
+```bash
+# 全流程（幂等，可重复跑）
+wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/finesplat/40_setup_local_eval_env.sh
+
+# 分阶段
+wsl -d Ubuntu2404 -- bash .../40_setup_local_eval_env.sh --stage env     # 建 env + gcc + nvcc
+wsl -d Ubuntu2404 -- bash .../40_setup_local_eval_env.sh --stage deps    # torch + requirements
+wsl -d Ubuntu2404 -- bash .../40_setup_local_eval_env.sh --stage kernel  # 编 rendering_cuda + sh_cuda
+wsl -d Ubuntu2404 -- bash .../40_setup_local_eval_env.sh --stage verify  # 探针 + smoke + 负例回归
+```
+
+### 两个绕不开的本机坑
+
+1. **系统没有 gcc**。`/usr/bin/gcc`、`cc`、`make` 全都不存在，且 `sudo` 需要密码。
+   解法：用 conda-forge 的 `gcc_linux-64=12` / `gxx_linux-64=12`，并显式设
+   `CC` / `CXX` / `CUDAHOSTCXX` 指向 `x86_64-conda-linux-gnu-gcc`。
+2. **不要装完整 `cuda-toolkit`**。实测 `conda install cuda-toolkit=12.1` 卡在求解
+   12 分钟无进展（要拉 Nsight / cuBLAS / cuFFT 等一堆无关包，2GB+）。
+   只装编译真正需要的四个：`cuda-nvcc cuda-cudart-dev cuda-crt cuda-nvtx`，
+   几十秒完成。装完 nvcc 在 `envs/mvp/bin/nvcc`（12.1.66），头文件在
+   `envs/mvp/include/`（注意**不是** `targets/x86_64-linux/include/`，与 12.8 布局不同）。
+
+## 拉数据与权重
+
+```bash
+### ⚠️ 链路实测（2026-12-03，决定了拉取策略）
+
+| 事实 | 数值 |
+|---|---|
+| WSL → h100 RTT | 147 ms |
+| 丢包率 | 33% |
+| 大块单流（`dd` 50MB） | ~17 MB/s ← 链路本身不慢 |
+| rsync 单流传 1.53GB ckpt | **36 KB/s**（12 分钟只走 26MB） |
+| 逐场景逐文件 tar | 1 小时只走 87MB |
+| **分块并行 32 流** | **~1 MB/s**（比单流快 28 倍） |
+
+**结论：瓶颈是「连接数 × RTT × 丢包」，不是带宽。** 单条 TCP 流在 33% 丢包下拥塞
+窗口涨不上去，但多条流并行能把损失摊开。所有批量传输必须走分块并行。
+
+### 场景数据
+
+```bash
+# 推荐：远端打包成整块 tar 再传（抗高 RTT）
+wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/finesplat/47_pull_scenes_blocks.sh
+
+# 断点续传：直接重跑同一命令，已完成的场景会跳过
+```
+
+落点 `/home/velvet/datasets/dl3dv_480_fs/test/<sid>/{opencv_cameras.json, images_8/}`。
+只取 `opencv_cameras.json` + `images_8/`，不含 `depth/`、`sparse/`。
+
+31 场景合计约 2.5GB，`47_pull_scenes_blocks.sh` 会远端打包成整块 tar 再传，并做
+场景级幂等（重跑跳过已完成的）。
+
+> 曾试过两种更差的方案，记录以免重复踩坑：
+> 逐场景 rsync（每次新建 SSH 连接，31 次握手）跑 1 小时一个场景都没落完；
+> 单条 tar 长连接跑 1 小时走了 87MB 后整条流被丢包打断。
+> 原因是 147ms RTT 下每次小文件往返的成本被放大，而长连接在 33% 丢包下会被重置。
+
+### 权重：**先瘦身再拉**
+
+完整 ckpt 4.98GB/份，但评测器只读 `ck['ema']` 与 `param_update_step`。实测构成：
+
+| 字段 | 大小 | 评测是否使用 |
+|---|---|---|
+| `model` | 1.593 GB | ❌ |
+| `ema` | 1.593 GB | ✅ |
+| `optimizer` | 极小（本配置状态在 model 内） | ❌ |
+| `lr_scheduler` / step | 忽略不计 | step ✅ |
+
+```bash
+# 1) 服务器上导出精简版（4.98GB → 1.53GB，省 69%）
+scp finesplat/45_export_eval_ckpt.py h100:/tmp/
+ssh h100 '/data/00950754/envs/mvp/bin/python /tmp/45_export_eval_ckpt.py \
+  --src /data/sata/00950754/stage1_formal/ckpt_1a/ckpt_0000000000012000.pt \
+  --out /data/sata/00950754/stage1_formal/ckpt_1a_ema/ckpt_0000000000012000_ema.pt'
+
+# 2) 分块并行拉到本机（自动 sha256 对拍）
+REMOTE=/data/sata/00950754/stage1_formal/ckpt_1a_ema/ckpt_0000000000012000_ema.pt \
+DEST_DIR=/home/velvet/ckpt/stage1_1a_ema PARTS=32 JOBS=32 \
+  bash /mnt/c/code/media_code/finesplat/46_parallel_pull.sh
+```
+
+**精简版已过自一致门**（2026-12-03 服务器 CPU 侧实测：`ckpt.ema` 228 键与
+`model.state_dict()` 逐键同形，PASS）。
+
+### ⚠️ 精简版的身份链
+
+导出改写了文件字节，**hash 必然与原 ckpt 不同**。精简文件里的 `_export` 字段记录了
+源文件的路径、大小、`sha256_partial`（与评测器同算法）与被丢弃字段。任何引用本机
+数字的报告都必须同时带上这个源 hash，否则无法回溯到训练产物。
+
+---
+
+## 跑评测
+
+```bash
+wsl -d Ubuntu2404 -- bash -lc '
+source ~/miniconda3/etc/profile.d/conda.sh && conda activate mvp
+cd /mnt/c/code/media_code/finesplat
+python evaluate_stage1_native.py \
+  --repo /mnt/c/code/MVP \
+  --fs-repo /home/velvet/repos/FineSplat \
+  --config configs/stage1/app_backbone_pretrain.server.yaml \
+  --ckpt /home/velvet/ckpt/stage1_1a_ema/ckpt_0000000000012000_ema.pt \
+  --data-root /home/velvet/datasets/dl3dv_480_fs \
+  --scene-set monitor31 --views 6 --strict \
+  --out-base /home/velvet/output/stage1_eval_local
+'
+```
+
+首次先跑 2 场景冒烟（不要 `--strict`，否则 2/31 会直接判失败，这是设计如此）：
+
+```bash
+... --limit 2 --out-base /home/velvet/output/stage1_eval_smoke
+```
+
+判据看 `report.json` 的 `status`、`complete_protocol`、`aggregate`。
+
+## ⚠️ 交叉验证（不可跳过）
+
+本机 sm_86、服务器 sm_90，**kernel 不同编译器/架构出的数不一定逐位一致**。所以在用本机
+数字下任何结论之前，必须拿同一批 ckpt 与服务器对拍：
+
+| ckpt | 服务器 PSNR（`stage1_eval_native_v2/6v`） |
+|---|---|
+| 5K | 13.978 |
+| 10K | 14.628 |
+| 12K | 15.055 |
+
+通过判据（三条同时满足）：
+1. 每个 ckpt 的 mean PSNR 差 `< 0.05 dB`
+2. 31 个场景里 **≥29 个**的单场景差值符号与服务器一致
+3. `flat_baseline_psnr` 与 `grad_energy_ratio` 也在同量级（不是只看 PSNR）
+
+不通过 → 本机数字只能做**同机内部**的 ckpt 相对比较，**禁止**与服务器表格混用。
+这条与 `STAGE1_EXECUTION_PLAN.md` 的 W2 同源：测试必须能检出错误版本。
+
+## 验收记录
+
+（逐项打勾后才算环境可用）
+
+- [ ] `mvp` env 建成，python 3.11.18
+- [ ] torch 2.4.1+cu121，`cuda.is_available()` True
+- [ ] `rendering_cuda` 编译通过，`rasterization` 签名含 `sh_degree_opacity`
+- [ ] `sh_cuda` 编译通过，`spherical_harmonics_opacity` 可 import
+- [ ] `27_gsplat_gpu_smoke.py` 输出 `GS_SMOKE_OK`（真 render + backward，不只是加载）
+- [ ] `test_eval_native.py` 49/49 通过
+- [ ] 31 场景数据到位，`opencv_cameras.json` 计数 = 31
+- [ ] 3 份 ckpt 到位，大小 = 4978056414 字节（与服务器一致）
+- [ ] 2 场景冒烟出数
+- [ ] 31 场景 × 3 ckpt 与服务器交叉验证通过
+
+## 脚本清单
+
+| 编号 | 用途 |
+|---|---|
+| `40_setup_local_eval_env.sh` | 一键建 env（分 env/deps/kernel/verify 四阶段，幂等） |
+| `41_probe_local_env.py` | 能力探针：gsplat fork / sh_cuda / 模型构建 |
+| `42_build_kernels_local.sh` | 编译 `rendering_cuda` + `sh_cuda` |
+| `43_install_deps_local.sh` | 装 MVP 剩余依赖（跳过已装 torch） |
+| `44_verify_local_env.sh` | 探针 + GPU smoke + 负例回归三连 |
+| `45_export_eval_ckpt.py` | 服务器侧导出精简 ckpt（只留 ema） |
+| `46_parallel_pull.sh` | 分块并行拉文件（sha256 对拍） |
+| `47_pull_scenes_blocks.sh` | 拉场景（远端打包整块） |
+| `48_patch_and_concat.sh` | 补齐缺失块 → 拼接 → 校验 |
+| `49_rescue_part.sh` | 单块反复失败时细粒度重传（再切 12 子块） |
+
+## 已踩的坑（按环境/链路/工具分类）
+
+**环境**
+- 系统无 `gcc`/`cc`/`make`，`sudo` 要密码 → 用 conda `gcc_linux-64=12`，显式设
+  `CC`/`CXX`/`CUDAHOSTCXX`，否则 torch 报 `which /bin/x86_64-conda-linux-gnu-g++`
+  找不到（路径被拼成 `/bin/...`）。
+- 完整 `cuda-toolkit=12.1` 求解 12 分钟无进展（要拉 Nsight/cuBLAS 全套 2GB+）。
+  只装 `cuda-nvcc cuda-cudart-dev cuda-crt cuda-nvtx` 几十秒完成。
+- `sh_cuda` 编译报 `cusparse.h: No such file` —— torch 的 `CUDAContextLight.h` 需要
+  数学库头文件。补 `libcusparse-dev libcublas-dev libcusolver-dev libcurand-dev
+  libcufft-dev`。
+- 12.1 的头文件在 `envs/mvp/include/`（**不是** 12.8 的
+  `targets/x86_64-linux/include/`），布局不同，别照抄旧笔记。
+
+**链路**
+- RTT 147ms、丢包 33%。**瓶颈是连接数×RTT，不是带宽**（`dd` 50MB 只需 3s）。
+- 单流 rsync 传 ckpt 只有 36 KB/s；32 流并行约 1 MB/s（快 28 倍）。
+- 偶发某一块反复失败（实测 part.002 整块 8 分钟只走 1MB），改切 12 个子块并行。
+
+**工具**
+- `wsl -d Ubuntu2404 -- bash -lc '<多行脚本>'` 里 `$var` 会被吞成空值
+  （`$E`/`$s`/`$HOME` 都遇到过）→ 多行逻辑一律写成 `.sh` 文件再 `bash` 执行。
+- `pkill -f "字串"` 会匹配到调用它的脚本自身（命令行含同一字串），把人自己杀掉。
+- Git Bash 会把 `REMOTE=/data/...` 当成本地路径前缀 → 通过写死的 `.sh` 里
+  `export` 传参，别在命令行直接赋 `/data/...`。
