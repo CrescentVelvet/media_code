@@ -68,6 +68,22 @@ for CK in "${CKPTS[@]}"; do
   O="$OUT/$TAG"
   mkdir -p "$O"
 
+  # 增量模式（长训 watchdog 用）：已评过的跳过；评坏被标记的跳过
+  if [ "${SKIP_DONE:-0}" = "1" ]; then
+    [ -f "$O/ctxfit/summary.json" ] && { echo "  SKIP $TAG (done)"; continue; }
+    [ -f "$O/EVAL_SKIP" ] && { echo "  SKIP $TAG (marked EVAL_SKIP)"; continue; }
+  fi
+  # ckpt 可能正在写入（训练还在跑）：size 不稳定就本轮跳过，下轮再来
+  if [ "${STABLE_CHECK:-0}" = "1" ]; then
+    SZ1=$(stat -c%s "$CK" 2>/dev/null || echo 0)
+    sleep 20
+    SZ2=$(stat -c%s "$CK" 2>/dev/null || echo 1)
+    if [ "$SZ1" != "$SZ2" ] || [ "$SZ1" = "0" ]; then
+      echo "  SKIP $TAG (ckpt still writing: $SZ1 -> $SZ2)"
+      continue
+    fi
+  fi
+
   echo
   echo "================ $BASE (tag=$TAG) ================"
   echo "$CK" > "$O/ckpt_path.txt"
