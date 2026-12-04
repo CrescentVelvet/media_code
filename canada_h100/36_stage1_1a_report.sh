@@ -59,32 +59,47 @@ if [ -n "$JID" ]; then
 fi
 
 # ── 头一行：轮次 + 作业标签 ────────────────────────────────────
+# 颜色只在 tty 下加，重定向到文件/管道时保持纯文本（否则日志里全是转义码）
+# 颜色：auto=只在 tty 上色；always=强制；never=不用
+case "${COLOR:-auto}" in
+  always) WANT_COLOR=1 ;;
+  never)  WANT_COLOR=0 ;;
+  *)      { [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; } && WANT_COLOR=1 || WANT_COLOR=0 ;;
+esac
+if [ "$WANT_COLOR" = "1" ]; then
+  CB="\033[1m"; CG="\033[32m"; CY="\033[33m"; CGY="\033[90m"; CR="\033[0m"
+else
+  CB=""; CG=""; CY=""; CGY=""; CR=""
+fi
 case "${STATE:-X}" in
-  RUNNING)   ICON="✅ running" ;;
-  PENDING)   ICON="⏳ pending" ;;
-  COMPLETED) ICON="🏁 completed" ;;
+  RUNNING)   ICON="${CG}✅ running${CR}" ;;
+  PENDING)   ICON="${CY}⏳ pending${CR}" ;;
+  COMPLETED) ICON="${CG}🏁 completed${CR}" ;;
   "")        ICON="⛔ 不在队列(已结束)" ;;
   *)         ICON="⛔ $STATE" ;;
 esac
 echo ""
-echo "🌿 1-a  $RUN_TAG  ·  $ICON${JID:+ (job $JID)}  ·  $(date '+%m-%d %H:%M')"
-echo "   $LOG"
+printf '%b\n' "${CB}🌿 FineSplat 1-a${CR}  ${CB}$RUN_TAG${CR}  ·  $ICON${JID:+ (job $JID)}  ·  $(date '+%m-%d %H:%M')"
+printf '%b\n' "${CGY}   $LOG${CR}"
 # last_job 是「最后提交的作业」，跨轮次查看时墙钟会串。日志首步 >1 表示续训轮次。
 FIRST=$(grep -a -oE "For[a-z]*d step: +[0-9]+" "$LOG" 2>/dev/null |
         grep -oE "[0-9]+" | sort -n | head -1)
 if [ -n "${FIRST:-}" ] && [ "${FIRST:-0}" -gt 1 ]; then
-  echo "   ⚠️ 本轮从 $FIRST 步续训；墙钟取自已提交作业，可能与日志轮次不符"
+  printf '%b\n' "${CGY}   ⚠️ 本轮从 $FIRST 步续训；墙钟取自已提交作业，可能与日志轮次不符${CR}"
 fi
-echo ""
 
-# ── 核心 6 行 ──────────────────────────────────────────────────
+# ── 核心状态（进度/耗时/存档/loss/评测/健康） ──────────────────
+# 颜色默认 auto：tty 下上色，重定向到文件自动降级为纯文本。
+# 想强制关掉：NO_COLOR=1 或 COLOR=never
 "$PY" "$MC/finesplat/stage1_quick_status.py" \
   --log "$LOG" \
   --curve "$EVAL_OUT/curve.json" \
   --ckpt-dir "$CK" \
+  --ckpt-every 5000 \
   --target "$TARGET" \
   --elapsed-sec "$EL_SEC" \
-  --time-limit-sec "$TL_SEC"
+  --time-limit-sec "$TL_SEC" \
+  --color "${COLOR:-auto}"
 
 # ── 明细（按需） ───────────────────────────────────────────────
 if [ "${VERBOSE:-0}" != "0" ]; then
