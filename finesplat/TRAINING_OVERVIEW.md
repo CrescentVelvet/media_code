@@ -3,6 +3,9 @@
 > **本文是主线**。按「目标 → 入口 → 配置 → 网络 → 优化器 → 调度 → 损失 → 训练流程 → 推理」一条线走完，
 > 不再按问题堆叠。逐条坑位详解见 [TRAINING_CODE_ANALYSIS.md](TRAINING_CODE_ANALYSIS.md)（细节附录）。
 >
+> **先看 §0.4**：MVP 原生三段（stage1/2/3）和本文的五段（1-a/1-b/1-c/Stage-2/e2e）是**两套编号**，
+> 不是一一对应。搞错这一层，后面所有配置都会被读错。
+>
 > 代码基准（本机路径，均为公开仓 commit）：
 > `C:/code/MVP` = `a2030d4` · `C:/code/2Xplat` = `40e7a22` · `C:/code/FineSplat` = `886513c`
 >
@@ -58,6 +61,118 @@
 | **`batch_size`** | 原生配置里的**标量**（`train_stage1.yaml: 8`） | 桶式配置里的**列表**（`[32,16,8,8]`），第 i 项对应第 i 个视角桶 |
 
 第 3 条会直接导致跑不起来，见 §2.5。
+
+### 0.4 MVP 原生三段 ↔ FineSplat 五段：到底怎么对应
+
+**一句话结论：MVP 的三段（stage1 / stage2 / stage3）和 FineSplat 的 1-a / 1-b / 1-c 是两套独立的划分，不是一一对应的改名。FineSplat 复用了 MVP 的模型代码，但把训练配方从「3 段」重写成了「2 段 + 1 段几何」。**
+
+最容易被误传成 `1-a=stage1`、`1-b=stage2`、`1-c=stage3`。这个对应**是错的**，有三个硬证据。
+
+#### 证据一：官方配置自己把 1-a/1-b 叫作 "step 1 / step 2"，而不是 stage1/stage2
+
+三份配置的头部注释是官方自己写的：
+
+| 文件 | 官方原文（节选） |
+|---|---|
+| `app_backbone_pretrain.yaml:1-2` | `Appearance backbone, step 1: the original pixel-aligned MVP trained from scratch with view-independent opacity` |
+| `app_backbone_finetune.yaml:1-2` | `Appearance backbone, step 2: fine-tune the step-1 model with the 4x4-patch head and SH degree 1` |
+| `stage1/stage1.yaml:1-2` | `Stage 1: joint training of the geometry backbone (DA3) and the pretrained appearance backbone with the 2Xplat code base` |
+
+也就是说，FineSplat 眼里的「Stage 1」= 1-a + 1-b + 1-c **三段合起来**；
+而 MVP 眼里的 `stage1/stage2/stage3` 是它自己的三个训练阶段。**两个 "Stage 1" 的粒度差了一层。**
+
+#### 证据二：按「做什么事」对齐，MVP 的中间那段在 FineSplat 里直接没有
+
+| MVP 原生 | 做的事 | FineSplat 对应 | 对应关系 |
+|---|---|---|---|
+| **stage1**<br>`train_stage1.yaml` | 从零训像素对齐 MVP，`256×480`，`patch_size=8`，SH1，GT 相机 | **1-a**<br>`app_backbone_pretrain.yaml` | ✅ **角色相同**（从零、外观、无几何），但**配置是重写的**（见下表） |
+| **stage2**<br>`train_stage2.yaml` | **升分辨率**续训，`256×480 → 544×960`，lr 降 10 倍，50K 步 | **无** | ❌ **被删掉**。FineSplat 全程锁定 `224×224`，没有升分辨率这一步 |
+| **stage3**<br>`train_stage3.yaml` | 冻结前级、只训 stage3 的 8 层 + DPT + 高斯头，输入视图扩到 `[16,32,64,128]` | **无**（1-c 形似神不似） | ❌ `freeze_prev` 这个机制 FineSplat **一次都没开过**：1-a/1-b 显式写 `freeze_prev: false`，1-c 的配置连这个键都不存在 |
+| — | — | **1-b**<br>`app_backbone_finetune.yaml` | ➕ **新增**：不升分辨率，改为换高斯参数化（16→4 个/patch）+ SH0→SH1 |
+| — | — | **1-c**<br>`stage1/stage1.yaml` | ➕ **新增**：加 DA3 几何专家，**全模型一起训**（不是冻结前级） |
+
+所以真实对应是：
+
+```
+MVP:        stage1 ──────► stage2 ──────► stage3
+              │              (升分辨率)      (冻结前级+多视图)
+              │                 ✗ 被删          ✗ 被删
+              ▼
+FineSplat:   1-a ─────────► 1-b ─────────► 1-c ─────► Stage-2 ──► e2e
+           (从零,外观)   (换头+SH,不升分辨率)  (加DA3,全训)
+```
+
+**1-b 接了 MVP stage2 的「热启续训」壳子，但换了目的**：MVP stage2 续训是为了升分辨率，
+FineSplat 1-b 续训是为了换高斯头。**这是最容易混的一处** —— 两者都叫「第二步、都热启前一段」。
+
+#### 证据三：1-c 和 MVP stage3 是相反的
+
+| | MVP stage3 | FineSplat 1-c |
+|---|---|---|
+| 冻结 | `freeze_prev: true`，冻结 tokenizer + stage1 + stage2 + 两个 merge/resize + register token，`no_grad` 前向 | **不冻结**，无任何 `freeze` 键 |
+| 训什么 | 只训 stage3 的 8 层 + DPT + 高斯头 | 外观骨干 + DA3 **全部可训**（`create_optimizer` 收全模型） |
+| 目的 | 让最后一层适应更多输入视图 | 让外观骨干适应「带误差的相机」这个新输入分布 |
+| 分辨率 | 544×960 | 224×224 |
+| 步数 | 50K | 5K |
+
+**名字都带 "3"，做的事几乎相反。** 把 1-c 当 MVP stage3 理解，会得出「1-c 只训 DA3」的错误结论 ——
+这正是 §3.5 开头那条澄清要防的东西。
+
+#### 配置换算：同一套骨干，尺度被整体缩小
+
+| 项 | MVP stage1 | MVP stage2/3 | FineSplat 1-a | FineSplat 1-b/1-c |
+|---|---|---|---|---|
+| 分辨率 | **256×480** | **544×960** | **224×224** | **224×224** |
+| `patch_size` | **8** | **8** | **4** | **4** |
+| `patch_factor`（只管 resize 对齐单位） | 4 | 2 | 2 | 2 |
+| token 网格/视角 | `32×60 = 1920` | `68×120 = 8160` | `56×56 = 3136` | `56×56 = 3136` |
+| 高斯/patch | `8² = 64` | `8² = 64` | `4² = 16` | **4**（2×2 子网格） |
+| 高斯数/视角 | **122,880** | **522,240** | **50,176** | **12,544** |
+| `group_size` | 4 | 4 | **2** | **2** |
+| `sh_degree` | 1 | 1 | **0** | **1** |
+| `opacity_degree` | **2** | **2** | **0** | **0** |
+| batch | 标量 8 | 标量 2 / 桶 `[4,2,1,1]` | 桶 `[32,16,8,8]` | 桶 `[32,16,8,8]` |
+
+三个反直觉点：
+
+1. **像素少了，token 反而多了。** MVP stage1 是 `122,880` 像素 / `1920` token；
+   FineSplat 是 `50,176` 像素 / `3136` token。因为 `patch_size` 从 8 砍到 4，
+   单个 token 覆盖面积 ÷4，token 密度 ×4，抵消了分辨率的下降。
+2. **`patch_factor` 不是 token 粒度。** 它只决定 resize 时按多少像素对齐
+   （`MVP/dataset.py:65-71` 里 `patch_size * patch_factor` 只用于 `round()`）。
+   token 粒度**永远等于 `patch_size`**。MVP stage1→stage2 `patch_factor` 从 4 降到 2，
+   `patch_size` 始终是 8，所以粒度没变。别把它读成「4 个像素一个 token」。
+3. **`opacity_degree` 从 2 降到 0。** MVP 原生是视角相关透明度（SH 二阶展开，9 个系数），
+   FineSplat 全部改成视角无关（1 个系数）。这是**减少参数**的改动，配置注释写的是
+   `view-independent opacity`。
+
+#### 为什么 FineSplat 敢砍掉升分辨率段（推断，非官方说明）
+
+配置和注释里没有写原因，以下是可从结果反推的：
+
+- **下游全是 224。** `stage1/stage1.yaml`、`stage2/stage2.yaml`、`end_to_end.yaml`、
+  所有 eval 配置都是 `resize_h: 224` + `resize_w: 224`。升到 544×960 再退回 224 是纯浪费。
+- **产品目标是端侧。** 224² 是训练与推理的同一个分辨率，没有「训高分、推低分」的域差。
+- **代价被 1-b/1-c 吸收。** MVP 靠 stage2 提分辨率来找高频细节；FineSplat 改由
+  1-b 换 4 高斯/patch（更细的位置参数化）+ SH1（视角相关颜色）来补，1-c 再加 DA3 补几何。
+
+⚠️ 这一段是推断，不要当官方设计动机引用。
+
+#### 迁移时最容易踩的三个坑
+
+1. **`train_stage` 这个键不是「第几段」，是 PRoPE 尺寸选择器。**
+   `train_stage3.yaml:74` 写的是 `train_stage: 2`（不是 3），因为 stage2/stage3 共用 544×960。
+   FineSplat 的 1-a/1-b 写 `train_stage: 1`；**1-c 走 2Xplat，整个仓 `grep train_stage` 零命中**，
+   网格由 `config.data.resize_w/resize_h` 推导（`2Xplat/src/model/model.py:697-698, 806-816`）。
+   这也是 1-c 能直接用 224×224 而不撞 PRoPE 断言的原因 —— 它压根不走 MVP 那段硬编码。
+2. **MVP stage1→stage2 没有自动权重衔接。** `train_stage2.yaml` 的 `resume_ckpt` 是注释掉的，
+   默认读同一个 `checkpoint_dir`；不手动填就会**从零开始**。
+   FineSplat 1-b 反而写死了 `resume_ckpt: .../ckpt_0000000000120000.pt` + `reset_training_state: true`
+   （`app_backbone_finetune.yaml:58-59`）—— **衔接是 FineSplat 显式补上的，不是 MVP 自带的**。
+3. **`train.py` 与 `train_stage3.py` 吃两套 Dataset，键名不同。**
+   `train.py` 走 `config.training.dataset_name`（`dataset.Dataset`，返回 `image/fxfycxcy/c2w`，`train.py:158-159` 按位置切片）；
+   `train_stage3.py` 走 `data.dataset.Dataset`（返回 `input_image/target_image/...`，`train_stage3.py:159-168` 按显式键取）。
+   两套不能互换，也不能把标量 batch 喂给后者、把桶式 batch 喂给前者（见 §2.5 断链 ①）。
 
 ---
 
@@ -302,6 +417,9 @@ patches_y = config.data.resize_h // (config.model.patch_size * 4)
 ---
 
 ## 3. 每个子阶段的训练配置
+
+> 本节只讲 FineSplat 五段。**MVP 原生三段（stage1/2/3）的配置与对应关系见 §0.4**，
+> 两者编号不同、分辨率不同，不要混查。
 
 ### 3.1 主表
 
