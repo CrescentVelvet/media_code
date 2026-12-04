@@ -5,7 +5,7 @@ source /home/velvet/miniconda3/etc/profile.d/conda.sh
 conda activate mvp
 PY=/home/velvet/miniconda3/envs/mvp/bin/python
 MC=/mnt/c/code/media_code
-CKPT="${CKPT:-/home/velvet/ckpt/stage1_1a_ema/ckpt_0000000000005000_ema.pt}"
+CKPT="${CKPT:-/mnt/d/output/model/finesplat/ckpt_0000000000005000_ema.pt}"
 LABEL="${LABEL:-ckpt_5000_ema}"
 
 cd "$MC/finesplat" || exit 1

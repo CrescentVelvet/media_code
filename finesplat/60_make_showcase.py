@@ -148,6 +148,34 @@ SUSPECT_STEPS = {25000}
 R1_R2_BOUNDARY = 25000
 
 
+def _place_avoiding(ax, fig, text: str, xy, points, cands, **kw):
+    """在候选偏移里挑一个不压住数据点的位置。
+
+    检查点变多后（10 个及以上）固定偏移必然撞上相邻点，写死 xytext 会随数据
+    增长反复失效，所以这里逐个试候选偏移、用真实渲染 bbox 判定碰撞。
+    """
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+
+    cv = FigureCanvasAgg(fig)
+    ann = None
+    for dx, dy, ha in cands:
+        if ann is not None:
+            ann.remove()
+        ann = ax.annotate(text, xy, textcoords="offset points", xytext=(dx, dy),
+                          ha=ha, **kw)
+        cv.draw()
+        bb = ann.get_window_extent(renderer=cv.get_renderer())
+        clash = False
+        for px, py in points:
+            P = ax.transData.transform((px, py))
+            if bb.x0 - 3 <= P[0] <= bb.x1 + 3 and bb.y0 - 3 <= P[1] <= bb.y1 + 3:
+                clash = True
+                break
+        if not clash:
+            return ann
+    return ann
+
+
 def fig_curve(ck: list[dict], out: Path) -> None:
     steps = [c["step"] for c in ck]
     psnr = [c["psnr"] for c in ck]
@@ -182,17 +210,21 @@ def fig_curve(ck: list[dict], out: Path) -> None:
         if s in steps:
             y = psnr[steps.index(s)]
             ax.scatter([s], [y], s=190, marker="x", color=C_ACCENT, lw=2.4, zorder=5)
-            ax.annotate("r1 末次检查点\n不稳定高点，不作效果代表",
-                        (s, y), textcoords="offset points", xytext=(18, 6),
-                        fontsize=8.8, color=C_ACCENT, ha="left", va="center",
-                        bbox=dict(boxstyle="round,pad=0.32", fc="#fdf2f0",
-                                  ec=C_ACCENT, lw=0.8, alpha=0.95))
+            _place_avoiding(ax, fig, "r1 末次检查点\n不稳定高点，不作效果代表", (s, y),
+                            list(zip(steps, psnr)),
+                            [(18, 6, "left"), (18, -18, "left"), (-18, 22, "right"),
+                             (-18, -14, "right"), (20, 26, "left")],
+                            fontsize=8.8, color=C_ACCENT, va="center",
+                            bbox=dict(boxstyle="round,pad=0.32", fc="#fdf2f0",
+                                      ec=C_ACCENT, lw=0.8, alpha=0.95))
 
     ax.scatter([best_s], [best_y], s=170, facecolors="none", edgecolors="#1f7a3d",
                lw=1.9, zorder=4)
-    ax.annotate(f"稳定段最高 {best_t}  {best_y:.2f} dB", (best_s, best_y),
-                textcoords="offset points", xytext=(-12, -34), fontsize=9.5,
-                color="#1f7a3d", fontweight="bold", ha="right")
+    _place_avoiding(ax, fig, f"稳定段最高 {best_t}  {best_y:.2f} dB", (best_s, best_y),
+                    list(zip(steps, psnr)),
+                    [(-12, -34, "right"), (-14, 20, "right"), (14, -30, "left"),
+                     (-12, -50, "right"), (16, 14, "left"), (-12, 30, "right")],
+                    fontsize=9.5, color="#1f7a3d", fontweight="bold")
 
     ax.axhline(FLAT, color=C_GRAY, ls="--", lw=1.4, zorder=2)
     ax.text(steps[0], FLAT + 0.15, f"无内容基线（GT 均值填充）= {FLAT:.2f} dB",
@@ -479,12 +511,16 @@ def curve_note(ck: list[dict]) -> str:
                        f"（{gap:+.2f} dB），且相比上一个检查点没有上升，续训收益存疑")
         parts.append(f"第 2 轮续训至 {last_r2['tag']} 为 {last_r2['psnr']:.2f} dB，{verdict}。")
 
-    # 35K→40K 的大跳必须与 25K 的"孤立高点"区分开，否则会重蹈把不可信高值当结论的错。
+    # 大跳必须与 25K 的"孤立高点"区分开，否则会重蹈把不可信高值当结论的错。
     # 判定依据不是跳幅大小，而是**多个独立质量维度是否同向改善**：
-    # corr（结构相关性）、SSIM、LPIPS 三者都变好 = 渲染确实更像 GT，不是评测口径漂移。
-    prev, last = by_step.get(35000), by_step.get(40000)
-    if prev and last and last["psnr"] - prev["psnr"] > 1.5:
+    # corr（结构相关性）、SSIM、LPIPS 三者都变好 = 渲染确实更像 GT，不是口径漂移。
+    # 遍历所有相邻对（不写死 35K→40K），新增检查点后自动适用。
+    # 15K 段跳过：它是已单独解释过的"回落→恢复"，再判一次只会制造噪音。
+    ordered = sorted(ck, key=lambda c: c["step"])
+    for prev, last in zip(ordered, ordered[1:]):
         jump = last["psnr"] - prev["psnr"]
+        if jump <= 1.5 or prev["step"] in SUSPECT_STEPS or prev["step"] == 15000:
+            continue
         dg0, dg1 = prev.get("diag") or {}, last.get("diag") or {}
         c0, c1 = dg0.get("render_vs_gt_corr_mean"), dg1.get("render_vs_gt_corr_mean")
         better = sum([
@@ -492,19 +528,41 @@ def curve_note(ck: list[dict]) -> str:
             last["lpips"] < prev["lpips"],  # LPIPS 越小越好
             (c1 is not None and c0 is not None and c1 > c0),
         ])
-        txt = (f"<b>35K → 40K 提升 {jump:+.2f} dB</b>，跳幅与 25K 那次接近，"
-               f"但性质相反：")
+        txt = (f"<b>{prev['tag']} → {last['tag']} 提升 {jump:+.2f} dB</b>，"
+               f"跳幅较大，需与 25K 的孤立高点区分：")
         if better == 3:
             txt += (f"结构相关性 {c0:.3f}→{c1:.3f}、SSIM {prev['ssim']:.3f}→{last['ssim']:.3f}、"
                     f"LPIPS {prev['lpips']:.3f}→{last['lpips']:.3f} <b>三个独立指标同时改善</b>，"
-                    f"且 31/31 个场景全部上升，是模型真的学到了更多内容，"
-                    f"而非局部尖峰；训练侧同步 psnr 也从 35K 的 16.3 升到 40K 的 17.2，两端一致。")
+                    f"是模型真的学到了更多内容，而非局部尖峰。")
         else:
+            corr_s = (f"{c0:.3f}→{c1:.3f}" if (c0 is not None and c1 is not None)
+                      else "缺测")
             txt += (f"但三项质量指标中只有 {better}/3 同向改善"
-                    f"（corr {c0}→{c1}，SSIM {prev['ssim']:.3f}→{last['ssim']:.3f}，"
+                    f"（corr {corr_s}，SSIM {prev['ssim']:.3f}→{last['ssim']:.3f}，"
                     f"LPIPS {prev['lpips']:.3f}→{last['lpips']:.3f}），"
                     f"证据不足以判定为真实进步，暂按待核实处理。")
         parts.append(txt)
+
+    # 收敛速率：看 r2 段（排除 25K 那个不可代表点及其后回落）的增量是否衰减
+    r2_seq = [c for c in ordered if c["step"] > 25000]
+    incs = [(b["step"], b["psnr"] - a["psnr"]) for a, b in zip(r2_seq, r2_seq[1:])]
+    if len(incs) >= 2:
+        txt = "第 2 轮各段增量：" + "、".join(f"{s//1000}K {d:+.2f}" for s, d in incs)
+        last_d, prev_d = incs[-1][1], incs[-2][1]
+        if len(incs) >= 3 and last_d < prev_d < incs[-3][1]:
+            txt += "，<b>连续两段衰减，增速已明显放缓</b>（收敛的正常特征）。"
+        elif last_d > prev_d:
+            txt += ("，最近一段增量回升，仍在上升通道，尚未进入平台；"
+                    "但该段增幅远小于 35K→40K，不能据此说收敛已停滞。"
+                    if last_d < 1.5 else "，最近一段增量明显回升，仍在快速上升通道。")
+        elif last_d < prev_d and prev_d >= 1.5:
+            txt += (f"，最近一段从 {prev_d:+.2f} 回落到 {last_d:+.2f}，"
+                    f"<b>增速已放缓</b>，是趋向平台的信号，但单点不足以定论，"
+                    f"需看 50K/55K 是否继续收敛。")
+        else:
+            txt += "，暂未见稳定的衰减趋势。"
+        parts.append(txt)
+
 
     if not parts:
         return ""

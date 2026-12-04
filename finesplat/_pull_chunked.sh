@@ -6,7 +6,7 @@ REMOTE="${1:?need remote path}"
 OUTNAME="${2:?need out name}"
 CH="${3:-6291456}"
 PAR="${4:-16}"
-DEST=/home/velvet/ckpt/stage1_1a_ema
+DEST="${DEST:-/mnt/d/output/model/finesplat}"
 PART="$DEST/.part_$OUTNAME"
 mkdir -p "$DEST"
 
