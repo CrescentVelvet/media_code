@@ -1,6 +1,8 @@
 # 蓝区 H100 集群使用指南（ca-uae / 迪拜）
 
 > 本目录只描述**蓝区 H100 集群**，不是黄区普通服务器的部署说明。SplatAnything 的黄区运行见 `splatanything/README.md`，蓝区 SA 专用落点与 LGTM 小试见 `splatanything/README_H100.md`。
+>
+> 🔒 **本站脚本一律不要套到黄区保密服务器上。** 黄区那台 AI 无法登录（只能本机写代码 → 用户手动 push → 服务器手动 pull），机器级边界、禁止出现的东西与预检入口见 [`huangqu_airgap/README.md`](../huangqu_airgap/README.md)。本目录里的 `ssh` / `scp` / `rsync` 目标、Slurm 提交（`sbatch`/`squeue`/`scancel`）、集群路径与账号**全部属于蓝区专有**，复制过去改路径就是错的。
 
 > 账号 `00950754` · 登录 `ssh 加研H100服务器` · 实测记录 2026-11-13  
 > 节点 8×H100 PCIe 80GB · 192 核 · 1.35T 内存
