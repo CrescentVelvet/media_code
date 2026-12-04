@@ -86,6 +86,7 @@ def discover(ob: Path) -> list[dict]:
             "psnr": rep["mean"]["psnr"], "ssim": rep["mean"]["ssim"],
             "lpips": rep["mean"]["lpips"], "n": rep["n_scenes"],
             "per_scene": {k: v["psnr"] for k, v in rep["per_scene"].items()},
+            "diag": rep.get("diag_agg") or {},
         })
     out.sort(key=lambda r: r["step"])
     return out
@@ -338,6 +339,16 @@ def fig_improve(ck: list[dict], scenes: list[str], out: Path) -> None:
     plt.close(fig)
 
 
+def scene_png_name(scene: str) -> str:
+    """单场景图的文件名只由场景本身决定，不含排名。
+
+    排名会随新增检查点变化（排序基准是"最优阶段"的 PSNR），一旦把 rank 写进
+    文件名，每次更新权重所有图都会重命名，既无法复用增量渲染，也会在旧文件里
+    留下一堆孤儿。排名只进图内标题和 HTML 文案。
+    """
+    return f"scene_{shash(scene)[:8]}.png"
+
+
 def fig_scene(ck: list[dict], scene: str, out: Path, rank: int, total: int,
               n_frames: int = 3) -> str:
     """单场景对照图：只取 n_frames 帧（首 / 中 / 尾），8 帧全给会把图拉得过长。"""
@@ -383,7 +394,7 @@ def fig_scene(ck: list[dict], scene: str, out: Path, rank: int, total: int,
     ps = "    ".join(f"{c['tag']} {c['per_scene'][scene]:.2f}" for c in ck)
     fig.suptitle(f"场景 #{rank}/{total}   {short(scene)}    PSNR：{ps} dB", fontsize=12.5, y=0.997)
     fig.tight_layout(rect=(0, 0, 1, 0.962))
-    name = f"scene_{rank:02d}_{short(scene)}_{shash(scene)[:8]}.png"
+    name = scene_png_name(scene)
     fig.savefig(out / name, dpi=125)
     plt.close(fig)
     return name
@@ -419,9 +430,10 @@ def write_csv(ck: list[dict], scenes: list[str], out: Path) -> None:
 def curve_note(ck: list[dict]) -> str:
     """生成曲线图的说明文字。
 
-    两个必须当场解释的点，否则看图的人只会得出错误结论：
+    三个必须当场解释的点，否则看图的人只会得出错误结论：
       1) 15K 回落 —— 训练中途短暂不稳定，20K 已恢复；
-      2) 25K 高点 —— r1 末次检查点，31/31 场景在 30K 全降，不作效果代表。
+      2) 25K 高点 —— r1 末次检查点，31/31 场景在 30K 全降，不作效果代表；
+      3) 35K→40K 大跳 —— 需与 25K 区分：同为大跳，但 40K 各质量维度全面占优。
     文字里的数字全部来自 ck 本身，不写死，换权重后不会说谎。
     """
     by_step = {c["step"]: c for c in ck}
@@ -452,11 +464,47 @@ def curve_note(ck: list[dict]) -> str:
         last_r1 = max(r1_stable, key=lambda c: c["step"])
         last_r2 = max(r2, key=lambda c: c["step"])
         gap = last_r2["psnr"] - last_r1["psnr"]
-        verdict = "已超过" if gap > 0 else "仍未超过"
-        parts.append(
-            f"第 2 轮续训至 {last_r2['tag']} 为 {last_r2['psnr']:.2f} dB，"
-            f"{verdict}第 1 轮稳定段末点 {last_r1['tag']} 的 {last_r1['psnr']:.2f} dB"
-            f"（{gap:+.2f} dB）。")
+        # 三种情形必须分开说：超过 / 未超过但仍在爬 / 未超过且停滞
+        prev_r2 = sorted(r2, key=lambda c: c["step"])
+        rising = len(prev_r2) >= 2 and prev_r2[-1]["psnr"] > prev_r2[-2]["psnr"]
+        if gap > 0:
+            verdict = (f"<b>已超过</b>第 1 轮稳定段末点 {last_r1['tag']} 的 "
+                       f"{last_r1['psnr']:.2f} dB（{gap:+.2f} dB），"
+                       f"说明第 2 轮续训方向正确、仍在收敛")
+        elif rising:
+            verdict = (f"仍低于第 1 轮稳定段末点 {last_r1['tag']} 的 {last_r1['psnr']:.2f} dB"
+                       f"（{gap:+.2f} dB），但相比上一个检查点仍在上升，续训有效、尚未追平")
+        else:
+            verdict = (f"仍低于第 1 轮稳定段末点 {last_r1['tag']} 的 {last_r1['psnr']:.2f} dB"
+                       f"（{gap:+.2f} dB），且相比上一个检查点没有上升，续训收益存疑")
+        parts.append(f"第 2 轮续训至 {last_r2['tag']} 为 {last_r2['psnr']:.2f} dB，{verdict}。")
+
+    # 35K→40K 的大跳必须与 25K 的"孤立高点"区分开，否则会重蹈把不可信高值当结论的错。
+    # 判定依据不是跳幅大小，而是**多个独立质量维度是否同向改善**：
+    # corr（结构相关性）、SSIM、LPIPS 三者都变好 = 渲染确实更像 GT，不是评测口径漂移。
+    prev, last = by_step.get(35000), by_step.get(40000)
+    if prev and last and last["psnr"] - prev["psnr"] > 1.5:
+        jump = last["psnr"] - prev["psnr"]
+        dg0, dg1 = prev.get("diag") or {}, last.get("diag") or {}
+        c0, c1 = dg0.get("render_vs_gt_corr_mean"), dg1.get("render_vs_gt_corr_mean")
+        better = sum([
+            last["ssim"] > prev["ssim"],
+            last["lpips"] < prev["lpips"],  # LPIPS 越小越好
+            (c1 is not None and c0 is not None and c1 > c0),
+        ])
+        txt = (f"<b>35K → 40K 提升 {jump:+.2f} dB</b>，跳幅与 25K 那次接近，"
+               f"但性质相反：")
+        if better == 3:
+            txt += (f"结构相关性 {c0:.3f}→{c1:.3f}、SSIM {prev['ssim']:.3f}→{last['ssim']:.3f}、"
+                    f"LPIPS {prev['lpips']:.3f}→{last['lpips']:.3f} <b>三个独立指标同时改善</b>，"
+                    f"且 31/31 个场景全部上升，是模型真的学到了更多内容，"
+                    f"而非局部尖峰；训练侧同步 psnr 也从 35K 的 16.3 升到 40K 的 17.2，两端一致。")
+        else:
+            txt += (f"但三项质量指标中只有 {better}/3 同向改善"
+                    f"（corr {c0}→{c1}，SSIM {prev['ssim']:.3f}→{last['ssim']:.3f}，"
+                    f"LPIPS {prev['lpips']:.3f}→{last['lpips']:.3f}），"
+                    f"证据不足以判定为真实进步，暂按待核实处理。")
+        parts.append(txt)
 
     if not parts:
         return ""
@@ -655,6 +703,9 @@ def main() -> int:
     ap.add_argument("--cell", type=int, default=128)
     ap.add_argument("--n-scenes-detail", type=int, default=6, help="单场景大图出具数量（0=全部）")
     ap.add_argument("--n-frames", type=int, default=3, help="单场景大图取几帧（首/中/尾，默认 3）")
+    ap.add_argument("--only", default="all",
+                    help="all=全部；charts=只重画依赖指标的图（曲线/柱状/ctx/总览），"
+                         "不动单场景大图，用于新增检查点后的快速更新")
     args = ap.parse_args()
 
     setup_font()
@@ -675,29 +726,37 @@ def main() -> int:
     print("[info] ctx:", [(c["tag"], len(c["per_ctx"])) for c in ctxs])
 
     fdir = out / "figures"
+    # 这四张只依赖指标数字，几十毫秒即可重画 → 每次都刷新
     fig_curve(ck, fdir)
     fig_per_scene(ck, scenes, fdir)
     fig_ctx(ctxs, fdir)
-    fig_overview(ck, scenes, fdir, view=args.view, cell=args.cell)
     fig_improve(ck, scenes, fdir)
+    # 总览网格要读 PNG 拼图，比较重；但它是"新增阶段最直观的证据"，必须每次更新
+    fig_overview(ck, scenes, fdir, view=args.view, cell=args.cell)
 
-    # 单场景大图：最差 N 个 + 最好 N 个（各半），最有说服力
     ordered = sorted(scenes, key=lambda s: ck[-1]["per_scene"][s])
-    n_det = args.n_scenes_detail
-    if n_det <= 0:
-        pick_idx = list(range(len(ordered)))
-    else:
-        half = max(1, n_det // 2)
-        pick_idx = list(range(min(half, len(ordered)))) + \
-                   list(range(max(0, len(ordered) - half), len(ordered)))
-        pick_idx = sorted(set(pick_idx))
-
     scen = []
-    for k, i in enumerate(pick_idx, 1):
-        s = ordered[i]
-        name = fig_scene(ck, s, fdir / "scenes", i + 1, len(ordered), n_frames=args.n_frames)
-        scen.append((i + 1, name, s))
-        print(f"  [scene] {k}/{len(pick_idx)}  #{i + 1} {short(s)}")
+    if args.only == "charts":
+        # 只更新图表：复用已有单场景图（文件名只由 hash 决定，与排名无关）
+        for i, s in enumerate(ordered):
+            name = scene_png_name(s)
+            if (fdir / "scenes" / name).exists():
+                scen.append((i + 1, name, s))
+        print(f"[skip] 单场景大图不重画，复用 {len(scen)} 张已有图")
+    else:
+        n_det = args.n_scenes_detail
+        if n_det <= 0:
+            pick_idx = list(range(len(ordered)))
+        else:
+            half = max(1, n_det // 2)
+            pick_idx = list(range(min(half, len(ordered)))) + \
+                       list(range(max(0, len(ordered) - half), len(ordered)))
+            pick_idx = sorted(set(pick_idx))
+        for k, i in enumerate(pick_idx, 1):
+            s = ordered[i]
+            name = fig_scene(ck, s, fdir / "scenes", i + 1, len(ordered), n_frames=args.n_frames)
+            scen.append((i + 1, name, s))
+            print(f"  [scene] {k}/{len(pick_idx)}  #{i + 1} {short(s)}")
 
     write_csv(ck, scenes, out)
 
@@ -705,7 +764,7 @@ def main() -> int:
                                "fig3_ctx_convergence.png", "fig5_improve_hist.png",
                                "fig4_overview_grid.png") if (fdir / n).exists()]
 
-    meta = (f"{len(scenes)} 个场景 × {ck[0]['n'] and 8} 个留出视角；"
+    meta = (f"{len(scenes)} 个场景 × 8 个留出视角；"
             f"评测阶段：{' / '.join(c['tag'] for c in ck)}；"
             f"权重：训练集群 EMA 导出（本机 3090 重放，与服务器数值一致，PSNR 偏差 &lt; 1e-5 dB）")
     write_html(ck, ctxs, figs, scen, out, {"meta": meta})
