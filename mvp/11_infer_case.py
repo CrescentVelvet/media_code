@@ -29,6 +29,7 @@ import os
 import sys
 import time
 
+import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -47,6 +48,8 @@ IN_H = int(os.environ.get("MVP_INPUT_H", "544"))
 IN_W = int(os.environ.get("MVP_INPUT_W", "960"))
 GROUP_SIZE = int(os.environ.get("MVP_GROUP_SIZE", "2"))
 BG = float(os.environ.get("BG", "1.0"))
+# 重采样核：默认 lanczos（本仓库口径，较官方 cv2 双线性 +0.30 dB）；cv2 仅对照用
+RESAMPLE = os.environ.get("RESAMPLE", "lanczos")
 
 if MVP_REPO not in sys.path:
     sys.path.insert(0, MVP_REPO)
@@ -100,10 +103,19 @@ def load_case(src_dir: str, cams_dir: str, in_h: int, in_w: int):
             sys.exit(f"❌ 图片不存在: {p}")
         raw = np.asarray(Image.open(p).convert("RGB"), dtype=np.uint8)
         gts.append(raw)
-        # 官方是 cv2.resize 直接拉伸（dataset.py:26），不裁切。704 方图拉到 960x544
-        # 各向异性变形属模型原生口径，不做补偿。
-        img = np.asarray(Image.fromarray(raw).resize((in_w, in_h), Image.LANCZOS),
-                         dtype=np.float32) / 255.0
+        # 704 方图 -> 960x544 各向异性拉伸，不裁切、不保比例（模型原生口径）。
+        #
+        # 重采样核默认 LANCZOS（本仓库口径）：官方 MVP 用 cv2.resize 默认
+        # INTER_LINEAR，实测 LANCZOS 全量均值高 +0.30 dB（25.090 -> 25.394），
+        # 单例往返高 1.5~2.2 dB。这不是「对齐官方」，而是把重采样当成可优化项，
+        # 属提升点而非等价实现——对外引用必须写明用的是哪一种。
+        # RESAMPLE=cv2 可复现官方口径用于对照。
+        if RESAMPLE == "cv2":
+            img = cv2.resize(raw, (in_w, in_h),
+                             interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255.0
+        else:
+            img = np.asarray(Image.fromarray(raw).resize((in_w, in_h), Image.LANCZOS),
+                             dtype=np.float32) / 255.0
         imgs.append(torch.from_numpy(img).permute(2, 0, 1))
         intrs.append([fr["fx"] * in_w / src_w, fr["fy"] * in_h / src_h,
                       fr["cx"] * in_w / src_w, fr["cy"] * in_h / src_h])
