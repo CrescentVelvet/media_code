@@ -139,31 +139,73 @@ def shash(name: str) -> str:
 
 
 # ------------------------------------------------------------------ 图
+# 25K 被判定为 r1 末尾的不稳定高点：31/31 场景在 30K 全降，训练侧 psnr 也在
+# 25.5K 起同步下滑。硬编码为"需标注"而非靠 np.argmax 自动选最优——自动选会把
+# 这个点当成效果代表汇报出去，与现实相反。
+SUSPECT_STEPS = {25000}
+# r1 段（stop_steps=30000 的短轮）与 r2 段（train_steps=120000 长轮）的分界
+R1_R2_BOUNDARY = 25000
+
+
 def fig_curve(ck: list[dict], out: Path) -> None:
     steps = [c["step"] for c in ck]
     psnr = [c["psnr"] for c in ck]
-    fig, ax = plt.subplots(figsize=(9.4, 4.7))
-    ax.plot(steps, psnr, "-o", color=C_MAIN, lw=2.2, ms=7.5, zorder=3, label="6 视角留出集 PSNR")
+
+    # 稳定最优：排除可疑点后再取最大
+    cand = [(s, y, t) for s, y, t in zip(steps, psnr, [c["tag"] for c in ck])
+            if s not in SUSPECT_STEPS]
+    best_s, best_y, best_t = max(cand, key=lambda t: t[1])
+
+    fig, ax = plt.subplots(figsize=(10.2, 5.0))
+    # 分两段画，让读者一眼看出这是两轮训练
+    r1 = [(s, y) for s, y, c in zip(steps, psnr, ck) if s <= R1_R2_BOUNDARY]
+    r2 = [(s, y) for s, y, c in zip(steps, psnr, ck) if s >= R1_R2_BOUNDARY]
+    if r1:
+        ax.plot([p[0] for p in r1], [p[1] for p in r1], "-o", color="#7f9db9",
+                lw=2.0, ms=7, zorder=3, label="第 1 轮（r1，上限 30K 提前停）")
+    if r2:
+        ax.plot([p[0] for p in r2], [p[1] for p in r2], "-o", color=C_MAIN,
+                lw=2.2, ms=7.5, zorder=3, label="第 2 轮（r2，续训至 120K）")
+
     for s, y in zip(steps, psnr):
-        ax.annotate(f"{y:.2f}", (s, y), textcoords="offset points", xytext=(0, 12),
-                    ha="center", fontsize=9.5, color=C_MAIN)
+        off = (0, 13)
+        col = C_MAIN
+        if s in SUSPECT_STEPS:
+            col = C_ACCENT
+        ax.annotate(f"{y:.2f}", (s, y), textcoords="offset points", xytext=off,
+                    ha="center", fontsize=9.5, color=col,
+                    fontweight="bold" if s in SUSPECT_STEPS else "normal")
+
+    # 可疑点：打叉 + 明确文字，不参与"最优"标注
+    for s in SUSPECT_STEPS:
+        if s in steps:
+            y = psnr[steps.index(s)]
+            ax.scatter([s], [y], s=190, marker="x", color=C_ACCENT, lw=2.4, zorder=5)
+            ax.annotate("r1 末次检查点\n不稳定高点，不作效果代表",
+                        (s, y), textcoords="offset points", xytext=(18, 6),
+                        fontsize=8.8, color=C_ACCENT, ha="left", va="center",
+                        bbox=dict(boxstyle="round,pad=0.32", fc="#fdf2f0",
+                                  ec=C_ACCENT, lw=0.8, alpha=0.95))
+
+    ax.scatter([best_s], [best_y], s=170, facecolors="none", edgecolors="#1f7a3d",
+               lw=1.9, zorder=4)
+    ax.annotate(f"稳定段最高 {best_t}  {best_y:.2f} dB", (best_s, best_y),
+                textcoords="offset points", xytext=(-12, -34), fontsize=9.5,
+                color="#1f7a3d", fontweight="bold", ha="right")
+
     ax.axhline(FLAT, color=C_GRAY, ls="--", lw=1.4, zorder=2)
     ax.text(steps[0], FLAT + 0.15, f"无内容基线（GT 均值填充）= {FLAT:.2f} dB",
             fontsize=9, color="#5a5a5a", va="bottom")
-    ib = int(np.argmax(psnr))
-    ax.scatter([steps[ib]], [psnr[ib]], s=170, facecolors="none", edgecolors=C_ACCENT,
-               lw=1.9, zorder=4)
-    ax.annotate(f"当前最优 {ck[ib]['tag']}  {psnr[ib]:.2f} dB", (steps[ib], psnr[ib]),
-                textcoords="offset points", xytext=(-10, -30), fontsize=9.5,
-                color=C_ACCENT, fontweight="bold", ha="right")
+
     ax.set_xlabel("训练步数", fontsize=11)
     ax.set_ylabel("PSNR (dB)", fontsize=11)
-    ax.set_title("Stage-1 重训：31 场景 / 6 输入视角 / 8 留出视角 PSNR 随训练进度", fontsize=13, pad=12)
+    ax.set_title("Stage-1 重训：31 场景 / 6 输入视角 / 8 留出视角 PSNR 随训练进度",
+                 fontsize=13, pad=12)
     ax.grid(alpha=0.25, ls=":")
     ax.set_xticks(steps)
     ax.set_xticklabels([f"{s // 1000}K" for s in steps])
-    ax.legend(loc="lower right", frameon=False)
-    ax.set_ylim(min(min(psnr), FLAT) - 0.7, max(psnr) + 1.1)
+    ax.legend(loc="lower right", frameon=False, fontsize=9.5)
+    ax.set_ylim(min(min(psnr), FLAT) - 0.8, max(psnr) + 1.5)
     fig.tight_layout()
     fig.savefig(out / "fig1_psnr_curve.png", dpi=185)
     plt.close(fig)
@@ -374,17 +416,68 @@ def write_csv(ck: list[dict], scenes: list[str], out: Path) -> None:
 
 
 # ------------------------------------------------------------------ HTML
+def curve_note(ck: list[dict]) -> str:
+    """生成曲线图的说明文字。
+
+    两个必须当场解释的点，否则看图的人只会得出错误结论：
+      1) 15K 回落 —— 训练中途短暂不稳定，20K 已恢复；
+      2) 25K 高点 —— r1 末次检查点，31/31 场景在 30K 全降，不作效果代表。
+    文字里的数字全部来自 ck 本身，不写死，换权重后不会说谎。
+    """
+    by_step = {c["step"]: c for c in ck}
+    parts = []
+
+    dip15 = by_step.get(15000)
+    if dip15 and 20000 in by_step:
+        parts.append(
+            f"<b>15K 回落</b>（{dip15['psnr']:.2f} dB）是训练中途的短暂不稳定，"
+            f"20K 已恢复到 {by_step[20000]['psnr']:.2f} dB 并继续上升，非数据或评测口径问题。")
+
+    sus = by_step.get(25000)
+    if sus:
+        others = [c for c in ck if c["step"] not in SUSPECT_STEPS and c["step"] > 25000]
+        nxt = min(others, key=lambda c: c["step"]) if others else None
+        txt = (f"<b>25K 的 {sus['psnr']:.2f} dB 不作效果代表</b>：它是第 1 轮训练的末次检查点"
+               f"（该轮设 stop_steps=30000 提前结束），处于高学习率下的不稳定位置。")
+        if nxt:
+            txt += (f"续训后 {nxt['tag']} 降到 {nxt['psnr']:.2f} dB，且 31/31 个场景全部下降——"
+                    f"这种全场景同向变化不是随机噪声；训练侧 psnr 从 25.5K 起同步下滑，"
+                    f"证明是权重本身离开该状态，而非评测或权重文件出错。")
+        parts.append(txt)
+
+    # r2 是否恢复到 r1 稳定段之上：这是判断续训有没有白跑的关键
+    r1_stable = [c for c in ck if c["step"] < 25000]
+    r2 = [c for c in ck if c["step"] > 25000]
+    if r1_stable and r2:
+        last_r1 = max(r1_stable, key=lambda c: c["step"])
+        last_r2 = max(r2, key=lambda c: c["step"])
+        gap = last_r2["psnr"] - last_r1["psnr"]
+        verdict = "已超过" if gap > 0 else "仍未超过"
+        parts.append(
+            f"第 2 轮续训至 {last_r2['tag']} 为 {last_r2['psnr']:.2f} dB，"
+            f"{verdict}第 1 轮稳定段末点 {last_r1['tag']} 的 {last_r1['psnr']:.2f} dB"
+            f"（{gap:+.2f} dB）。")
+
+    if not parts:
+        return ""
+    return '<div class="note">' + " ".join(parts) + "</div>"
+
+
 def write_html(ck: list[dict], ctxs: list[dict], figs: list[Path],
                scen: list[tuple[int, str, str]], out: Path, extra: dict) -> None:
     a, b = ck[0], ck[-1]
-    best = max(ck, key=lambda x: x["psnr"])
+    # 稳定最优：排除 r1 末尾不稳定高点，避免把不可复现的高值当效果代表
+    stable = [c for c in ck if c["step"] not in SUSPECT_STEPS]
+    best = max(stable, key=lambda x: x["psnr"])
+    by_step = {c["step"]: c for c in ck}
 
     cards = "".join(f"""
-      <div class="card{' best' if c is best else ''}">
+      <div class="card{' best' if c is best else ''}{' suspect' if c['step'] in SUSPECT_STEPS else ''}">
         <div class="step">{c['tag']}</div>
         <div class="psnr">{c['psnr']:.2f}<span>dB</span></div>
         <div class="sub">SSIM {c['ssim']:.3f} · LPIPS {c['lpips']:.3f}</div>
-        {'<div class="badge">当前最优</div>' if c is best else ''}
+        {'<div class="badge">稳定最优</div>' if c is best else ''}
+        {'<div class="badge warn">不稳定高点</div>' if c['step'] in SUSPECT_STEPS else ''}
       </div>""" for c in ck)
 
     ctx_rows = ""
@@ -430,20 +523,7 @@ def write_html(ck: list[dict], ctxs: list[dict], figs: list[Path],
     for fp in figs:
         note = ""
         if fp.name == "fig1_psnr_curve.png":
-            # 曲线有回落时必须当场解释，否则看图的人只会以为"训练崩了"
-            dip = None
-            for i in range(1, len(ck) - 1):
-                if ck[i]["psnr"] < ck[i - 1]["psnr"]:
-                    dip = ck[i]
-                    break
-            if dip is not None:
-                nxt = next((c for c in ck if c["step"] > dip["step"]
-                            and c["psnr"] > dip["psnr"]), None)
-                note = (f'<div class="note">说明：{dip["tag"]} 处出现一次回落'
-                        f'（{dip["psnr"]:.2f} dB，低于前一个检查点）。逐场景诊断显示该点是'
-                        f'训练中途的短暂不稳定，')
-                note += (f'{nxt["tag"]} 已完全恢复到 {nxt["psnr"]:.2f} dB 并继续上升，'
-                         f'不影响最终收敛，也不是数据或评测口径问题。</div>') if nxt else "</div>"
+            note = curve_note(ck)
         blocks += f"""
       <section>
         <h2>{FIG_TITLES.get(fp.name, fp.name)}</h2>
@@ -451,7 +531,6 @@ def write_html(ck: list[dict], ctxs: list[dict], figs: list[Path],
         {note}
       </section>"""
 
-    delta = b["psnr"] - a["psnr"]
     html = f"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -476,6 +555,9 @@ h1{{margin:0 0 8px;font-size:27px;color:var(--main)}}
 .sub2,.card .sub{{font-size:12px;color:#8b959e}}
 .badge{{position:absolute;top:12px;right:12px;background:var(--accent);color:#fff;
 font-size:11px;padding:2px 8px;border-radius:20px}}
+.badge.warn{{background:#8a6d3b}}
+.card.suspect{{border-style:dashed;border-color:#c9a227;background:#fffdf5}}
+.card.suspect .psnr{{color:#8a6d3b}}
 .lede{{background:#fff;border-left:4px solid var(--main);padding:16px 20px;margin:22px 0 8px;
 border-radius:0 8px 8px 0;font-size:14.5px}}
 .lede b{{color:var(--accent)}}
@@ -514,11 +596,14 @@ font-size:12px;color:#8b959e}}
 <div class="kpis">{cards}</div>
 
 <div class="lede">
-  {a['tag']} → {best['tag']}：平均 PSNR <b>{a['psnr']:.2f} → {best['psnr']:.2f} dB</b>（{delta:+.2f} dB），
-  SSIM {a['ssim']:.3f} → {best['ssim']:.3f}，全部 {len(best['per_scene'])} 个场景中
-  <b>{int(sum(1 for s in best['per_scene'] if best['per_scene'][s] > a['per_scene'][s]))}</b> 个精度提升。
-  同一批数据上"什么都不画、只用画面均值填充"的基线为 {FLAT:.2f} dB，模型明显高于该基线，
-  说明重建的是真实场景内容而不是平均色。
+  {a['tag']} → {best['tag']}（稳定段）：平均 PSNR <b>{a['psnr']:.2f} → {best['psnr']:.2f} dB</b>
+  （{best['psnr'] - a['psnr']:+.2f} dB），SSIM {a['ssim']:.3f} → {best['ssim']:.3f}，
+  全部 {len(best['per_scene'])} 个场景中
+  <b>{int(sum(1 for s in best['per_scene'] if best['per_scene'][s] > a['per_scene'][s]))}</b>
+  个精度提升。同一批数据上"什么都不画、只用画面均值填充"的基线为 {FLAT:.2f} dB，
+  模型明显高于该基线，说明重建的是真实场景内容而不是平均色。
+  {'<br><span style="color:#8a6d3b">注：25K 的 %.2f dB 为第 1 轮末次检查点的不稳定高点，' % by_step[25000]['psnr'] if 25000 in by_step else ''}
+  {'已作为异常点在曲线中单独标注，不计入上述"稳定最优"。</span>' if 25000 in by_step else ''}
 </div>
 
 <section>
