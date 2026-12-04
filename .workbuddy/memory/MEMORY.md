@@ -11,6 +11,16 @@
 - **海思每 case 仅 10 帧，低于模型下界 16，且 10 的因数里没有 4 的倍数，无整数 group_size 可救**，只能按官方 `all_dup` 补帧；对外报数必须写 n_pad，留出评测不代表 16 视角性能。
 - 搭建四个坑：WSL 无系统工具链（全走 conda）；`cusparse.h` 在 pip 的 `nvidia/cu13/include` 而 nvcc 只搜 `<env>/include`（`04_link_cuda_headers.sh`）；`datasets` 与 numpy1.26 冲突但官方代码不 import 它；torch 会把 numpy 拉到 2.x 需手动降回。
 
+## MVP 三方对比评测口径（2026-12-04，入口 `mvp/README.md`）
+
+- 主榜：MVP 25.394 / 海思 24.592 / s1_p 22.058（34 例，704² 渲染，10 输入视角自身 PSNR）。MVP−海思 +0.802（胜 23/34），剔除 case6（0.5° 近零基线）后 +1.198。
+- **PSNR 口径必须说清是 input 还是 target**。官方 `metric_utils.py` 评 **target（留出视角）**；本主榜评的是**输入视角自身重建**。两者对 group_size 的结论**方向相反**：input 下 gs1>gs2>gs4>gs8 严格单调（gs2→4 ≈ −1.19 dB，8v/10v 两种视角数一致），held-out target 下 gs4 vs gs2 仅 +0.06。
+- 原因是 stage-2/3 PROPE attention 按位姿跨视角聚合：gs 越大单视角独有高频被平均掉，未观测视角反而略受益。**不要把这个现象当成 bug**，权重与 group_size 无关（0 missing）、gs=4 等价性自检 mean 0.0015。
+- 主榜保留 gs=2（10 视角不被 4 整除所迫），但对外必须标注「这是已观测视角口径的最优档，换官方 gs=4 掉约 1.2 dB」。
+- 11_ 路径只能评输入视角（逐视角 patch 生成高斯，没喂的视角没有高斯）；留出视角评测用 `11c_infer_heldout.py` 单独实现。
+- 重采样核保留 LANCZOS（25.394）而非官方 cv2（25.090），作为提升点记录，`RESAMPLE=cv2` 可复现官方口径。
+- PPT `D:\ppt\20261204-海思vsFineSplatvsMVP对比.pptx` 52 页，源码 `_src\20261204-...`，页序映射与改页铁律见其 DESIGN.md（**slidep 按路径缓存，改页序后再 upsert 会写出空壳页**）。
+
 ## FineSplat Stage-1 训练目标（2026-12-01）
 
 - 2026-12-03 用户指定 `D:\dataset\测试数据\海思端侧重建拍摄数据v2` 补充官方/自训效果测试。已纳入 `finesplat/STAGE1_EXECUTION_PLAN.md`：作为34场景业务回归验证集，不替代DL3DV；新增固定6输入+4留出主协议，10输入自重建仅作辅助。相机为外部估计不称GT；重跑官方`train/stage1_224res.pt`，不复用历史e2e抽取权重和输入视角分数。协议适配、manifest和新基线待执行验收，原始目录保持只读。
