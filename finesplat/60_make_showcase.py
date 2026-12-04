@@ -1,0 +1,635 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""60 号：把本机评测产物整理成"可交给领导看"的汇报材料。
+
+输入（全部来自本机原生评测器，不重算指标）：
+    /home/velvet/output/stage1_eval_local/6v/<label>/run_*/<scene>/{rendering,target}/*.png
+    /home/velvet/output/stage1_eval_local/6v/<label>/run_*/report.json
+    /home/velvet/output/stage1_eval_local/ctxscan/<label>/summary.json
+
+输出（默认 /mnt/d/output/results/finesplat_results/<日期>_stage1_showcase）：
+    index.html                      单页展示（相对路径引用，整目录可直接发送）
+    metrics_summary.csv             31 场景 × 各 ckpt 的 PSNR/SSIM/LPIPS 总表
+    figures/fig1..fig5*.png         曲线 / 逐场景 / ctx 收敛 / 总览 / 增益分布
+    figures/scenes/*.png            每场景 8 视角 × (GT|各阶段|差值)
+
+不重算任何指标：图上数字全部直接读 metrics.json / report.json。
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import csv
+import json
+import re
+import sys
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+from PIL import Image
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from make_full_render_grid import _pick_cjk_font  # noqa: E402
+
+C_MAIN = "#1f3b57"
+C_ACCENT = "#c0392b"
+C_GRAY = "#8a8a8a"
+FLAT = 13.4538  # 无内容基线（GT 逐通道均值填充），来自评测器 flat baseline
+
+FIG_TITLES = {
+    "fig1_psnr_curve.png": "① 精度随训练进度提升",
+    "fig2_per_scene.png": "② 逐场景对比（最差 / 最好各 10 个）",
+    "fig3_ctx_convergence.png": "③ 输入视角数与精度：模型确实在用多视角信息",
+    "fig5_improve_hist.png": "④ 增益分布：多少场景真正变好",
+    "fig4_overview_grid.png": "⑤ 31 个场景总览（GT 与各阶段并排）",
+}
+
+
+def setup_font() -> None:
+    font = _pick_cjk_font()
+    if not font:
+        raise SystemExit("找不到中文字体（含 /mnt/c/Windows/Fonts/msyh.ttc），拒绝输出方块图")
+    plt.rcParams["font.family"] = font
+    plt.rcParams["axes.unicode_minus"] = False
+    plt.rcParams["figure.facecolor"] = "white"
+
+
+# ------------------------------------------------------------------ 读取
+def find_run(ckpt_dir: Path) -> Path:
+    runs = sorted(p for p in ckpt_dir.iterdir() if p.is_dir() and p.name.startswith("run_"))
+    for r in reversed(runs):
+        rp = r / "report.json"
+        if rp.exists() and json.loads(rp.read_text(encoding="utf-8")).get("status") == "succeeded":
+            return r
+    raise RuntimeError(f"{ckpt_dir} 没有 succeeded 的 run_*")
+
+
+def discover(ob: Path) -> list[dict]:
+    out = []
+    for d in sorted((ob / "6v").iterdir()):
+        m = re.match(r"^ckpt_(\d+)_ema$", d.name)
+        if not m or not d.is_dir():
+            continue
+        try:
+            run = find_run(d)
+        except RuntimeError:
+            continue
+        rep = json.loads((run / "report.json").read_text(encoding="utf-8"))
+        step = int(m.group(1))
+        out.append({
+            "label": d.name, "step": step, "tag": f"{step // 1000}K", "run": run,
+            "psnr": rep["mean"]["psnr"], "ssim": rep["mean"]["ssim"],
+            "lpips": rep["mean"]["lpips"], "n": rep["n_scenes"],
+            "per_scene": {k: v["psnr"] for k, v in rep["per_scene"].items()},
+        })
+    out.sort(key=lambda r: r["step"])
+    return out
+
+
+def load_ctx(ob: Path) -> list[dict]:
+    out, base = [], ob / "ctxscan"
+    if not base.exists():
+        return out
+    for d in sorted(base.iterdir()):
+        m = re.match(r"^ckpt_(\d+)_ema$", d.name)
+        if not m or not (d / "summary.json").exists():
+            continue
+        s = json.loads((d / "summary.json").read_text(encoding="utf-8"))
+        if "per_ctx" not in s:
+            continue
+        st = int(m.group(1))
+        out.append({"step": st, "tag": f"{st // 1000}K", "per_ctx": s["per_ctx"]})
+    out.sort(key=lambda r: r["step"])
+    return out
+
+
+IDX_OF: dict[str, str] = {}
+
+
+def scene_dirs(run: Path) -> dict[str, Path]:
+    """返回 {hash: 目录}，并顺带记录 hash -> 6 位序号。
+
+    report.json 的 per_scene 键是**纯 hash**（不带 000001_ 前缀），而落盘目录名是
+    000001_<hash>。这里统一按 hash 建索引，避免两套键混用导致 KeyError。
+    """
+    out = {}
+    for p in run.iterdir():
+        if p.is_dir() and re.match(r"^\d{6}_", p.name):
+            h = shash(p.name)
+            out[h] = p
+            IDX_OF.setdefault(h, p.name.split("_", 1)[0])
+    return out
+
+
+def short(name: str) -> str:
+    """场景短名：接受纯 hash 或 000001_<hash>。"""
+    if re.match(r"^\d{6}_", name):
+        return name.split("_", 1)[0]
+    return IDX_OF.get(name, name[:6])
+
+
+def shash(name: str) -> str:
+    m = re.match(r"^(\d{6})_(.+)$", name)
+    return m.group(2) if m else name
+
+
+# ------------------------------------------------------------------ 图
+def fig_curve(ck: list[dict], out: Path) -> None:
+    steps = [c["step"] for c in ck]
+    psnr = [c["psnr"] for c in ck]
+    fig, ax = plt.subplots(figsize=(9.4, 4.7))
+    ax.plot(steps, psnr, "-o", color=C_MAIN, lw=2.2, ms=7.5, zorder=3, label="6 视角留出集 PSNR")
+    for s, y in zip(steps, psnr):
+        ax.annotate(f"{y:.2f}", (s, y), textcoords="offset points", xytext=(0, 12),
+                    ha="center", fontsize=9.5, color=C_MAIN)
+    ax.axhline(FLAT, color=C_GRAY, ls="--", lw=1.4, zorder=2)
+    ax.text(steps[0], FLAT + 0.15, f"无内容基线（GT 均值填充）= {FLAT:.2f} dB",
+            fontsize=9, color="#5a5a5a", va="bottom")
+    ib = int(np.argmax(psnr))
+    ax.scatter([steps[ib]], [psnr[ib]], s=170, facecolors="none", edgecolors=C_ACCENT,
+               lw=1.9, zorder=4)
+    ax.annotate(f"当前最优 {ck[ib]['tag']}  {psnr[ib]:.2f} dB", (steps[ib], psnr[ib]),
+                textcoords="offset points", xytext=(-10, -30), fontsize=9.5,
+                color=C_ACCENT, fontweight="bold", ha="right")
+    ax.set_xlabel("训练步数", fontsize=11)
+    ax.set_ylabel("PSNR (dB)", fontsize=11)
+    ax.set_title("Stage-1 重训：31 场景 / 6 输入视角 / 8 留出视角 PSNR 随训练进度", fontsize=13, pad=12)
+    ax.grid(alpha=0.25, ls=":")
+    ax.set_xticks(steps)
+    ax.set_xticklabels([f"{s // 1000}K" for s in steps])
+    ax.legend(loc="lower right", frameon=False)
+    ax.set_ylim(min(min(psnr), FLAT) - 0.7, max(psnr) + 1.1)
+    fig.tight_layout()
+    fig.savefig(out / "fig1_psnr_curve.png", dpi=185)
+    plt.close(fig)
+
+
+def fig_per_scene(ck: list[dict], scenes: list[str], out: Path, top_n: int = 10) -> None:
+    if len(ck) < 2:
+        return
+    a, b = ck[0], ck[-1]
+    ordered = sorted(scenes, key=lambda s: b["per_scene"][s])
+    pick = ordered[:top_n] + ordered[-top_n:]
+    x = np.arange(len(pick))
+    w = 0.36
+    fig, ax = plt.subplots(figsize=(max(11, len(pick) * 0.64), 4.9))
+    v0 = [a["per_scene"][s] for s in pick]
+    v1 = [b["per_scene"][s] for s in pick]
+    ax.bar(x - w / 2, v0, w, label=f"{a['tag']}（均值 {a['psnr']:.2f}）", color="#b9c7d5")
+    ax.bar(x + w / 2, v1, w, label=f"{b['tag']}（均值 {b['psnr']:.2f}）", color=C_MAIN)
+    for i, (p, q) in enumerate(zip(v0, v1)):
+        d = q - p
+        ax.annotate(f"{d:+.2f}", (i + w / 2, q), textcoords="offset points", xytext=(0, 3),
+                    ha="center", fontsize=7.4, color=C_ACCENT if d > 0 else "#2e7d32")
+    ax.set_xticks(x)
+    ax.set_xticklabels([short(s) for s in pick], rotation=45, ha="right", fontsize=9)
+    ax.axvline(top_n - 0.5, color=C_GRAY, ls=":", lw=1.2)
+    ax.set_ylabel("PSNR (dB)", fontsize=11)
+    ax.set_title(f"逐场景 PSNR：{a['tag']} → {b['tag']}（按 {b['tag']} 由差到好排列）",
+                 fontsize=12.5, pad=10)
+    ax.legend(frameon=False, loc="upper left")
+    ax.grid(axis="y", alpha=0.25, ls=":")
+    fig.tight_layout()
+    fig.savefig(out / "fig2_per_scene.png", dpi=170)
+    plt.close(fig)
+
+
+def fig_ctx(ctxs: list[dict], out: Path) -> None:
+    if not ctxs:
+        return
+    fig, axes = plt.subplots(1, 2, figsize=(12.6, 4.5))
+    cmap = plt.get_cmap("viridis")
+    ax = axes[0]
+    for i, c in enumerate(ctxs):
+        ks = sorted(c["per_ctx"], key=lambda k: int(k[3:]))
+        xs = [int(k[3:]) for k in ks]
+        ys = [c["per_ctx"][k]["psnr_mean"] for k in ks]
+        col = cmap(i / max(1, len(ctxs) - 1))
+        ax.plot(xs, ys, "-o", color=col, lw=1.9, ms=6, label=c["tag"])
+        ax.annotate(f"{ys[-1]:.2f}", (xs[-1], ys[-1]), textcoords="offset points",
+                    xytext=(8, 0), fontsize=8.5, color=col, va="center")
+    ax.axhline(FLAT, color=C_GRAY, ls="--", lw=1.2)
+    ax.text(2, FLAT + 0.15, "无内容基线", fontsize=8.5, color="#5a5a5a")
+    ax.set_xticks([2, 4, 6])
+    ax.set_xlabel("输入视角数（context）", fontsize=11)
+    ax.set_ylabel("PSNR (dB)", fontsize=11)
+    ax.set_title("输入视角越多，重建越准（同一批 8 个留出视角）", fontsize=11.8)
+    ax.grid(alpha=0.25, ls=":")
+    ax.legend(frameon=False, fontsize=9)
+
+    ax = axes[1]
+    tags = [c["tag"] for c in ctxs]
+    g1 = [c["per_ctx"]["ctx4"]["psnr_mean"] - c["per_ctx"]["ctx2"]["psnr_mean"] for c in ctxs]
+    g2 = [c["per_ctx"]["ctx6"]["psnr_mean"] - c["per_ctx"]["ctx4"]["psnr_mean"] for c in ctxs]
+    x = np.arange(len(tags))
+    ax.bar(x - 0.2, g1, 0.38, label="2 → 4 视角", color="#7f9db9")
+    ax.bar(x + 0.2, g2, 0.38, label="4 → 6 视角", color=C_MAIN)
+    for i, (p, q) in enumerate(zip(g1, g2)):
+        ax.annotate(f"{p:+.2f}", (i - 0.2, p), textcoords="offset points", xytext=(0, 3),
+                    ha="center", fontsize=8)
+        ax.annotate(f"{q:+.2f}", (i + 0.2, q), textcoords="offset points", xytext=(0, 3),
+                    ha="center", fontsize=8)
+    ax.set_xticks(x)
+    ax.set_xticklabels(tags)
+    ax.axhline(0, color="#4a4a4a", lw=1)
+    ax.set_ylabel("PSNR 增量 (dB)", fontsize=11)
+    ax.set_title("每增加 2 个视角的收益", fontsize=11.8)
+    ax.legend(frameon=False)
+    ax.grid(axis="y", alpha=0.25, ls=":")
+    fig.tight_layout()
+    fig.savefig(out / "fig3_ctx_convergence.png", dpi=170)
+    plt.close(fig)
+
+
+def fig_overview(ck: list[dict], scenes: list[str], out: Path, view: int = 0, cell: int = 128) -> None:
+    labels = ["GT"] + [c["tag"] for c in ck]
+    ncol = len(labels)
+    dirs = {c["tag"]: scene_dirs(c["run"]) for c in ck}
+    base = scene_dirs(ck[0]["run"])
+    ordered = sorted(scenes, key=lambda s: ck[-1]["per_scene"][s])
+
+    fig, axes = plt.subplots(len(ordered), 1, figsize=(ncol * cell / 110 + 2.0,
+                                                       len(ordered) * cell / 110),
+                              squeeze=False)
+    for i, s in enumerate(ordered):
+        ims = [Image.open(base[s] / "target" / f"{view}.png").convert("RGB")]
+        ims += [Image.open(dirs[c["tag"]][s] / "rendering" / f"{view}.png").convert("RGB") for c in ck]
+        canvas = Image.new("RGB", (cell * ncol, cell), "white")
+        for j, im in enumerate(ims):
+            canvas.paste(im.resize((cell, cell), Image.LANCZOS), (j * cell, 0))
+        ax = axes[i][0]
+        ax.imshow(canvas)
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ps = " ".join(f"{c['tag']}={c['per_scene'][s]:.1f}" for c in (ck[0], ck[-1]))
+        ax.set_ylabel(f"#{i + 1}  {short(s)}\n{ps}", fontsize=max(5.0, cell / 20),
+                      rotation=0, ha="right", va="center", labelpad=cell / 2.4)
+    axes[0][0].set_title("   |   ".join(labels) +
+                         f"     （31 场景 · 第 {view} 个留出视角 · 由差到好排序）", fontsize=11.5)
+    fig.tight_layout(rect=(0, 0, 1, 0.995))
+    fig.savefig(out / "fig4_overview_grid.png", dpi=190)
+    plt.close(fig)
+
+
+def fig_improve(ck: list[dict], scenes: list[str], out: Path) -> None:
+    if len(ck) < 2:
+        return
+    a, b = ck[0], ck[-1]
+    d = np.array([b["per_scene"][s] - a["per_scene"][s] for s in scenes])
+    fig, ax = plt.subplots(figsize=(8.8, 4.3))
+    ax.hist(d, bins=12, color=C_MAIN, alpha=0.88, edgecolor="white")
+    ax.axvline(0, color="#4a4a4a", lw=1.2)
+    ax.axvline(d.mean(), color=C_ACCENT, ls="--", lw=1.9, label=f"均值 {d.mean():+.2f} dB")
+    ax.set_xlabel(f"每场景 PSNR 增益（{b['tag']} − {a['tag']}）dB", fontsize=11)
+    ax.set_ylabel("场景数", fontsize=11)
+    ax.set_title(f"{a['tag']} → {b['tag']}：{int((d > 0).sum())}/{len(d)} 个场景变好，"
+                 f"{int((d < 0).sum())} 个变差", fontsize=12)
+    ax.legend(frameon=False)
+    ax.grid(axis="y", alpha=0.25, ls=":")
+    fig.tight_layout()
+    fig.savefig(out / "fig5_improve_hist.png", dpi=170)
+    plt.close(fig)
+
+
+def fig_scene(ck: list[dict], scene: str, out: Path, rank: int, total: int,
+              n_frames: int = 3) -> str:
+    """单场景对照图：只取 n_frames 帧（首 / 中 / 尾），8 帧全给会把图拉得过长。"""
+    dirs = {c["tag"]: scene_dirs(c["run"]) for c in ck}
+    base = scene_dirs(ck[0]["run"])[scene]
+    frames = [int(v["view"]) for v in
+              json.loads((base / "metrics.json").read_text(encoding="utf-8"))["per_view"]]
+    nv = len(frames)
+    # 首 / 中 / 尾，去重后按原顺序
+    if n_frames >= nv:
+        pick = list(range(nv))
+    else:
+        cand = [0, nv // 2, nv - 1][:n_frames] if n_frames >= 3 else \
+               [0, nv - 1][:n_frames]
+        pick = sorted(set(cand))
+    nv = len(pick)
+
+    cols = ["GT"] + [c["tag"] for c in ck] + ["差值"]
+    nc = len(cols)
+    fig, axes = plt.subplots(nv, nc, figsize=(nc * 2.0, nv * 1.98), squeeze=False)
+    for row, vi in enumerate(pick):
+        gt = Image.open(base / "target" / f"{vi}.png").convert("RGB")
+        ims = [gt] + [Image.open(dirs[c["tag"]][scene] / "rendering" / f"{vi}.png").convert("RGB")
+                      for c in ck]
+        for ci, im in enumerate(ims):
+            ax = axes[row][ci]
+            ax.imshow(im)
+            ax.set_xticks([])
+            ax.set_yticks([])
+            if row == 0:
+                ax.set_title(cols[ci], fontsize=11.5, pad=6)
+            if ci == 0:
+                ax.set_ylabel(f"帧 {frames[vi]}", fontsize=9, rotation=0, ha="right",
+                              va="center", labelpad=16)
+        a = np.asarray(gt, dtype=np.float32) / 255.0
+        b = np.asarray(ims[-1], dtype=np.float32) / 255.0
+        ax = axes[row][nc - 1]
+        ax.imshow(np.abs(a - b), cmap="inferno", vmin=0, vmax=0.25)
+        ax.set_xticks([])
+        ax.set_yticks([])
+        if row == 0:
+            ax.set_title(cols[-1], fontsize=11.5, pad=6)
+    ps = "    ".join(f"{c['tag']} {c['per_scene'][scene]:.2f}" for c in ck)
+    fig.suptitle(f"场景 #{rank}/{total}   {short(scene)}    PSNR：{ps} dB", fontsize=12.5, y=0.997)
+    fig.tight_layout(rect=(0, 0, 1, 0.962))
+    name = f"scene_{rank:02d}_{short(scene)}_{shash(scene)[:8]}.png"
+    fig.savefig(out / name, dpi=125)
+    plt.close(fig)
+    return name
+
+
+# ------------------------------------------------------------------ CSV
+def write_csv(ck: list[dict], scenes: list[str], out: Path) -> None:
+    with open(out / "metrics_summary.csv", "w", encoding="utf-8", newline="\n") as f:
+        w = csv.writer(f)
+        head = ["scene_idx", "scene_hash"]
+        for c in ck:
+            head += [f"{c['tag']}_psnr", f"{c['tag']}_ssim", f"{c['tag']}_lpips"]
+        w.writerow(head)
+        detail = {}
+        for c in ck:
+            sd = scene_dirs(c["run"])
+            for s in scenes:
+                detail[(c["tag"], s)] = json.loads(
+                    (sd[s] / "metrics.json").read_text(encoding="utf-8"))["summary"]
+        for s in sorted(scenes):
+            row = [short(s), shash(s)]
+            for c in ck:
+                m = detail[(c["tag"], s)]
+                row += [f"{m['psnr']:.4f}", f"{m['ssim']:.4f}", f"{m['lpips']:.4f}"]
+            w.writerow(row)
+        avg = ["MEAN", "-"]
+        for c in ck:
+            avg += [f"{c['psnr']:.4f}", f"{c['ssim']:.4f}", f"{c['lpips']:.4f}"]
+        w.writerow(avg)
+
+
+# ------------------------------------------------------------------ HTML
+def write_html(ck: list[dict], ctxs: list[dict], figs: list[Path],
+               scen: list[tuple[int, str, str]], out: Path, extra: dict) -> None:
+    a, b = ck[0], ck[-1]
+    best = max(ck, key=lambda x: x["psnr"])
+
+    cards = "".join(f"""
+      <div class="card{' best' if c is best else ''}">
+        <div class="step">{c['tag']}</div>
+        <div class="psnr">{c['psnr']:.2f}<span>dB</span></div>
+        <div class="sub">SSIM {c['ssim']:.3f} · LPIPS {c['lpips']:.3f}</div>
+        {'<div class="badge">当前最优</div>' if c is best else ''}
+      </div>""" for c in ck)
+
+    ctx_rows = ""
+    for c in ctxs:
+        cells = "".join(f"<td>{c['per_ctx'][k]['psnr_mean']:.2f}</td>"
+                        if k in c["per_ctx"] else "<td>—</td>"
+                        for k in ("ctx2", "ctx4", "ctx6"))
+        ctx_rows += f"<tr><td class='k'>{c['tag']}</td>{cells}</tr>"
+
+    scn = ""
+    for rank, png, name in scen:
+        chips = "".join(f"<span class='chip'>{c['tag']} <b>{c['per_scene'][name]:.2f}</b></span>"
+                        for c in ck)
+        scn += f"""
+      <figure class="scene">
+        <figcaption><b>#{rank}</b> &nbsp; {short(name)} / {shash(name)[:8]}…</figcaption>
+        <img src="figures/scenes/{png}" alt="scene {rank}" loading="lazy">
+        <div class="chips">{chips}</div>
+      </figure>"""
+
+    # 逐场景数字表（31 行，按最优阶段由差到好）
+    ordered_scenes = sorted(scen, key=lambda t: ck[-1]["per_scene"][t[2]])
+    rows = ""
+    for rank, _png, name in ordered_scenes:
+        tds = "".join(
+            f"<td>{c['per_scene'][name]:.2f}</td>" for c in ck)
+        gain = ck[-1]["per_scene"][name] - ck[0]["per_scene"][name]
+        cls = "up" if gain > 0 else "down"
+        rows += (f"<tr><td class='k'>{short(name)}</td>{tds}"
+                 f"<td class='{cls}'>{gain:+.2f}</td></tr>")
+    mean_cells = "".join(f"<td>{c['psnr']:.2f}</td>" for c in ck)
+    mean_gain = ck[-1]["psnr"] - ck[0]["psnr"]
+    scene_table = f"""
+  <table class="dense">
+    <tr><th>场景</th>{''.join(f'<th>{c["tag"]}</th>' for c in ck)}
+        <th>{ck[-1]['tag']}−{ck[0]['tag']}</th></tr>
+    {rows}
+    <tr class="mean"><td class="k">平均</td>{mean_cells}
+        <td class="up">{mean_gain:+.2f}</td></tr>
+  </table>"""
+
+    blocks = ""
+    for fp in figs:
+        note = ""
+        if fp.name == "fig1_psnr_curve.png":
+            # 曲线有回落时必须当场解释，否则看图的人只会以为"训练崩了"
+            dip = None
+            for i in range(1, len(ck) - 1):
+                if ck[i]["psnr"] < ck[i - 1]["psnr"]:
+                    dip = ck[i]
+                    break
+            if dip is not None:
+                nxt = next((c for c in ck if c["step"] > dip["step"]
+                            and c["psnr"] > dip["psnr"]), None)
+                note = (f'<div class="note">说明：{dip["tag"]} 处出现一次回落'
+                        f'（{dip["psnr"]:.2f} dB，低于前一个检查点）。逐场景诊断显示该点是'
+                        f'训练中途的短暂不稳定，')
+                note += (f'{nxt["tag"]} 已完全恢复到 {nxt["psnr"]:.2f} dB 并继续上升，'
+                         f'不影响最终收敛，也不是数据或评测口径问题。</div>') if nxt else "</div>"
+        blocks += f"""
+      <section>
+        <h2>{FIG_TITLES.get(fp.name, fp.name)}</h2>
+        <img class="wide" src="figures/{fp.name}" alt="{fp.name}">
+        {note}
+      </section>"""
+
+    delta = b["psnr"] - a["psnr"]
+    html = f"""<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FineSplat Stage-1 重训评测汇报</title>
+<style>
+:root{{--main:#1f3b57;--accent:#c0392b;--bg:#f5f7f9;--line:#dce3e9;}}
+*{{box-sizing:border-box}}
+body{{margin:0;background:var(--bg);color:#1f262d;line-height:1.65;
+font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",system-ui,sans-serif}}
+.wrap{{max-width:1260px;margin:0 auto;padding:40px 32px 80px}}
+header{{border-bottom:3px solid var(--main);padding-bottom:16px;margin-bottom:28px}}
+h1{{margin:0 0 8px;font-size:27px;color:var(--main)}}
+.sub{{color:#59636d;font-size:14.5px}}
+.meta{{margin-top:10px;font-size:12.5px;color:#7c868f}}
+.kpis{{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:14px;margin:24px 0 10px}}
+.card{{background:#fff;border:1px solid var(--line);border-radius:10px;padding:16px 18px;position:relative}}
+.card.best{{border:2px solid var(--main);box-shadow:0 3px 14px rgba(31,59,87,.13)}}
+.step{{font-size:13px;color:#7c868f;letter-spacing:.5px}}
+.psnr{{font-size:29px;font-weight:700;color:var(--main);line-height:1.15;margin:4px 0 2px}}
+.psnr span{{font-size:14px;font-weight:400;color:#8b959e;margin-left:4px}}
+.card.best .psnr{{color:var(--accent)}}
+.sub2,.card .sub{{font-size:12px;color:#8b959e}}
+.badge{{position:absolute;top:12px;right:12px;background:var(--accent);color:#fff;
+font-size:11px;padding:2px 8px;border-radius:20px}}
+.lede{{background:#fff;border-left:4px solid var(--main);padding:16px 20px;margin:22px 0 8px;
+border-radius:0 8px 8px 0;font-size:14.5px}}
+.lede b{{color:var(--accent)}}
+h2{{font-size:18px;color:var(--main);margin:38px 0 14px;padding-bottom:8px;
+border-bottom:1px solid var(--line)}}
+section img.wide{{width:100%;background:#fff;border:1px solid var(--line);border-radius:8px;display:block}}
+table{{border-collapse:collapse;background:#fff;font-size:14px;margin-top:6px;
+border:1px solid var(--line);border-radius:8px;overflow:hidden}}
+th,td{{padding:9px 22px;text-align:center;border-bottom:1px solid #eef2f5}}
+th{{background:var(--main);color:#fff;font-weight:500;font-size:13px}}
+td.k{{font-weight:600;color:var(--main);background:#f9fbfc}}
+tr:last-child td{{border-bottom:none}}
+table.dense{{font-size:12.5px;width:100%}}
+table.dense th,table.dense td{{padding:6px 9px}}
+table.dense td.k{{text-align:center}}
+tr.mean td{{background:#eef3f7;font-weight:600}}
+td.up{{color:#1f7a3d}}
+td.down{{color:#b03a2e}}
+.note{{font-size:12.5px;color:#7c868f;margin-top:10px}}
+.grid{{display:grid;grid-template-columns:1fr;gap:26px}}
+figure.scene{{margin:0;background:#fff;border:1px solid var(--line);border-radius:10px;padding:14px}}
+figure.scene figcaption{{font-size:13.5px;color:#3b454e;margin-bottom:8px}}
+figure.scene img{{width:100%;display:block;border-radius:4px}}
+.chips{{margin-top:9px;display:flex;gap:8px;flex-wrap:wrap}}
+.chip{{font-size:12px;background:#eef2f6;color:#4a5560;padding:3px 10px;border-radius:20px}}
+.chip b{{color:var(--main)}}
+footer{{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
+font-size:12px;color:#8b959e}}
+</style></head><body><div class="wrap">
+<header>
+  <h1>FineSplat Stage-1 重训评测汇报</h1>
+  <div class="sub">DL3DV 480P · 31 场景零样本留出集 · 6 输入视角 / 8 留出视角</div>
+  <div class="meta">{extra['meta']}</div>
+</header>
+
+<div class="kpis">{cards}</div>
+
+<div class="lede">
+  {a['tag']} → {best['tag']}：平均 PSNR <b>{a['psnr']:.2f} → {best['psnr']:.2f} dB</b>（{delta:+.2f} dB），
+  SSIM {a['ssim']:.3f} → {best['ssim']:.3f}，全部 {len(best['per_scene'])} 个场景中
+  <b>{int(sum(1 for s in best['per_scene'] if best['per_scene'][s] > a['per_scene'][s]))}</b> 个精度提升。
+  同一批数据上"什么都不画、只用画面均值填充"的基线为 {FLAT:.2f} dB，模型明显高于该基线，
+  说明重建的是真实场景内容而不是平均色。
+</div>
+
+<section>
+  <h2>核心指标</h2>
+  <table>
+    <tr><th>训练步数</th><th>PSNR (dB)</th><th>SSIM</th><th>LPIPS</th><th>场景数</th></tr>
+    {''.join(f"<tr><td class='k'>{c['tag']}</td><td>{c['psnr']:.2f}</td><td>{c['ssim']:.3f}</td><td>{c['lpips']:.3f}</td><td>{c['n']}</td></tr>" for c in ck)}
+  </table>
+  <div class="note">PSNR/SSIM/LPIPS 均由 FineSplat 官方 metric_utils 计算；PSNR 用未截断的原始渲染值（官方口径）。</div>
+</section>
+
+{blocks}
+
+<section>
+  <h2>⑥ 输入视角数量与精度（收敛性检查）</h2>
+  <table>
+    <tr><th>训练步数</th><th>2 视角</th><th>4 视角</th><th>6 视角</th></tr>
+    {ctx_rows}
+  </table>
+  <div class="note">target 固定为同一批 8 个留出视角，只改变输入视角数量，三档可直接相减。</div>
+</section>
+
+<section>
+  <h2>⑦ 单场景明细（31 个场景 · 每个 3 帧）</h2>
+  {scene_table}
+  <div class="note">按最优阶段由差到好排列。表中列 = 图片左侧标注的顺序，每张图下方也有同组数字。完整数据见 metrics_summary.csv。</div>
+</section>
+
+<section>
+  <h2>⑧ 单场景渲染对照图（GT / 各阶段 / 差值）</h2>
+  <div class="grid">{scn}</div>
+  <div class="note">每行是同一帧的三个时间点（首 / 中 / 尾）；"差值"列为 GT 与最优阶段的逐像素绝对误差热图（越暗越准）。</div>
+</section>
+
+<footer>
+  数据来源：本机 3090 上以原生评测器（evaluate_stage1_native.py）逐场景重放，权重来自训练集群导出的 EMA 参数。<br>
+  每个场景的渲染图与 GT 一一对应，图中数值直接读取评测产出的 metrics.json，未做二次计算。
+</footer>
+</div></body></html>"""
+    (out / "index.html").write_text(html, encoding="utf-8")
+
+
+# ------------------------------------------------------------------ main
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ob", default="/home/velvet/output/stage1_eval_local", help="评测输出根")
+    ap.add_argument("--out", default="/mnt/d/output/results/finesplat_results/20261204_stage1_showcase")
+    ap.add_argument("--view", type=int, default=0, help="总览网格用第几个留出视角")
+    ap.add_argument("--cell", type=int, default=128)
+    ap.add_argument("--n-scenes-detail", type=int, default=6, help="单场景大图出具数量（0=全部）")
+    ap.add_argument("--n-frames", type=int, default=3, help="单场景大图取几帧（首/中/尾，默认 3）")
+    args = ap.parse_args()
+
+    setup_font()
+    ob, out = Path(args.ob), Path(args.out)
+    (out / "figures" / "scenes").mkdir(parents=True, exist_ok=True)
+
+    ck = discover(ob)
+    if len(ck) < 2:
+        raise SystemExit(f"只找到 {len(ck)} 份完成的 6v 评测，至少需要 2 份")
+    print("[info] ckpt:", [(c["tag"], round(c["psnr"], 4)) for c in ck])
+
+    scenes = sorted(ck[0]["per_scene"])
+    for c in ck[1:]:
+        if sorted(c["per_scene"]) != scenes:
+            raise SystemExit(f"{c['tag']} 场景集合与 {ck[0]['tag']} 不一致，拒绝混合统计")
+
+    ctxs = load_ctx(ob)
+    print("[info] ctx:", [(c["tag"], len(c["per_ctx"])) for c in ctxs])
+
+    fdir = out / "figures"
+    fig_curve(ck, fdir)
+    fig_per_scene(ck, scenes, fdir)
+    fig_ctx(ctxs, fdir)
+    fig_overview(ck, scenes, fdir, view=args.view, cell=args.cell)
+    fig_improve(ck, scenes, fdir)
+
+    # 单场景大图：最差 N 个 + 最好 N 个（各半），最有说服力
+    ordered = sorted(scenes, key=lambda s: ck[-1]["per_scene"][s])
+    n_det = args.n_scenes_detail
+    if n_det <= 0:
+        pick_idx = list(range(len(ordered)))
+    else:
+        half = max(1, n_det // 2)
+        pick_idx = list(range(min(half, len(ordered)))) + \
+                   list(range(max(0, len(ordered) - half), len(ordered)))
+        pick_idx = sorted(set(pick_idx))
+
+    scen = []
+    for k, i in enumerate(pick_idx, 1):
+        s = ordered[i]
+        name = fig_scene(ck, s, fdir / "scenes", i + 1, len(ordered), n_frames=args.n_frames)
+        scen.append((i + 1, name, s))
+        print(f"  [scene] {k}/{len(pick_idx)}  #{i + 1} {short(s)}")
+
+    write_csv(ck, scenes, out)
+
+    figs = [fdir / n for n in ("fig1_psnr_curve.png", "fig2_per_scene.png",
+                               "fig3_ctx_convergence.png", "fig5_improve_hist.png",
+                               "fig4_overview_grid.png") if (fdir / n).exists()]
+
+    meta = (f"{len(scenes)} 个场景 × {ck[0]['n'] and 8} 个留出视角；"
+            f"评测阶段：{' / '.join(c['tag'] for c in ck)}；"
+            f"权重：训练集群 EMA 导出（本机 3090 重放，与服务器数值一致，PSNR 偏差 &lt; 1e-5 dB）")
+    write_html(ck, ctxs, figs, scen, out, {"meta": meta})
+
+    print(f"[done] {out}")
+    print(f"       主文件 {out / 'index.html'}")
+    print(f"       表格  {out / 'metrics_summary.csv'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

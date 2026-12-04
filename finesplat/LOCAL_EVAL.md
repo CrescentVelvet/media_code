@@ -360,3 +360,71 @@ wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/finesplat/_run_compare.sh
 - `58_ctx_scan.py`：扫描主体（复用 `build_model`/`load_ema_weights`/`eval_one_scene`）
 - `59_compare_ctxscan.py`：两 ckpt 对比 + 逐场景配对差 + 判读提示
 - 输出 `~/output/stage1_eval_local/ctxscan/<label>/{ctx2,ctx4,ctx6}/<scene>/`
+
+---
+
+## 收敛判据的正确定义（重要，防止把 PSNR 上升当"收敛"）
+
+PSNR 上升只说明渲染更像 GT，**不等于训练收敛**，更不等于"训好了能用"。
+本机现在能提供的是第 1 条，第 2/3 条需要服务器侧日志，不能凭空断。
+
+| 判据 | 现在有什么 | 结论 |
+|---|---|---|
+| ① 效果随步数单调改善，且改善来源是"先验变强"而非"吃更多视角" | 5K/10K/12K 的 ctx2/4/6 扫描，三点 | ✅ 改善成立；10K→12K 变"平权"（三档同步、29/31 场景升） |
+| ② 训练损失/指标进入平台，学习率衰减到接近 0 | 只有 `curve.csv` 训练侧 psnr（25.66K 步 15.66），**未做平台判定** | ⚠️ 待判定 |
+| ③ 与官方 `train/stage1_224res.pt` 同协议对比 | 官方权重未在本机评过 | ⚠️ 待做 |
+
+### 当前训练实况（2026-12-04 02:20 北京时间 / 18:20 UTC）
+
+- 正跑 `canada_h100/37_stage1_1a_resume_120k_job.bash` 的 r2 轮：
+  `yaml/1a_r2_120k.yaml`，`train_steps=120000`、`stop_steps=120000`、
+  `checkpoint_every=5000`。
+- 实时到 **26,980 步**，日志 `logs/1a_r2.log` 仍在写入（`squeue` 为空是这集群的
+  已知假象，判断存活看日志 mtime / `/proc/*/fd`，不要看 `squeue`）。
+- 已有 ckpt：5K/10K/12K/15K/20K/25K（完整版），其中 5K/10K/12K/15K/20K/25K
+  均已导出 ema 精简版在 `ckpt_1a_ema/`。
+
+### 后续计划（拉一份评一份，不必等 120K）
+
+按 5000 步间隔，每份精简 ckpt 约 1.5GB、链路约 45~60 分钟。建议节奏：
+
+| ckpt | 价值 |
+|---|---|
+| 30K | 观察 25K→30K 是否延续 +0.4 dB/5K 步的增速 |
+| 40K/50K | 判断增速是否衰减（真收敛应显著放缓） |
+| 100K/120K | 与官方权重对比的终点 |
+
+判"收敛"的信号应该是：**ctx6 的 5K 步增量从 +0.4 掉到 +0.05 量级，同时 ctx2 增量
+先归零**（先验到顶），且 `curve.csv` 训练 psnr 曲线走平。如果 ctx6 还在涨但 ctx2
+不动，那是在拟合训练视角分布，不是收敛。
+
+### 汇报材料生成（60_make_showcase.py，2026-12-04）
+
+领导展示用的一站式产物，输出到 `D:\output\results\finesplat_results\<日期>_stage1_showcase\`：
+
+```
+60_make_showcase.py --out <目录> --n-scenes-detail 0 --n-frames 3
+```
+
+| 产物 | 内容 |
+|---|---|
+| `index.html` | 单页汇报：KPI 卡 → 5 张图表 → 31 场景明细表 → 31 张单场景对照图 |
+| `metrics_summary.csv` | 31 场景 × 各 ckpt 的 PSNR/SSIM/LPIPS（含 MEAN 行） |
+| `figures/fig1` | PSNR 随步数曲线，带无内容基线与最优标记，15K 回落附原因说明 |
+| `figures/fig2` | 逐场景分组柱状（最差/最好各 10 个） |
+| `figures/fig3` | ctx2/4/6 收敛曲线 + 每 2 视角边际收益 |
+| `figures/fig4` | 31 场景总览网格（GT 与各阶段并排） |
+| `figures/fig5` | 增益分布直方图 |
+| `figures/scenes/` | 每场景首/中/尾三帧 × (GT|各阶段|差值热图) |
+
+**只读不重算**：所有图上数字直接取 `metrics.json` / `report.json`，与 CSV 同源，
+避免"图上一个数、表里另一个数"。`--n-frames` 控制单场景取几帧（默认 3），
+`--n-scenes-detail 0` 表示 31 个场景全出。
+
+踩坑记录：
+- `report.json` 的 `per_scene` 键是**纯 hash**，落盘目录名是 `000001_<hash>`，
+  两套键直接互查会 KeyError；统一按 hash 建索引、序号另存。
+- matplotlib 在 WSL 下要显式注册 `/mnt/c/Windows/Fonts/msyh.ttc`，否则中文全方块，
+  且不会报错——出图前必须用 `FT2Font.get_char_index` 验字形，别只看"图生成了"。
+- 三帧图行高不一致会让 `np.array_split` 对齐失败，切分后取最小行高再比较。
+
