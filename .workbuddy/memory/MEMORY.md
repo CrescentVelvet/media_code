@@ -2,6 +2,15 @@
 
 > 日期明细见 `.workbuddy/memory/YYYY-MM-DD.md`。本文件只留跨会话仍需遵守的结论，后续复审覆盖旧推断。
 
+## U-MVP（2026-12-04）
+
+- `umvp/` 是唯一入口，README 有环境/硬约束/脚本表，EXPERIMENTS.md 有实测数字。官方仓 `~/repos/UMVP`，env **`umvp`**（py3.11+torch2.9.1+cu130+conda CUDA13+gcc12）。**不能 clone mvp env**（torch 2.4.1 vs 2.9.1，CUDA 扩展按 ABI 编；两份 rendering_cuda 有 1660 处差异）。权重 `D:\wheel\umvp\umvp_960x540.pt`。
+- 三个硬约束：v 必须是 `group_size*4=16` 倍数；分辨率必须 16 倍数（yaml 的 540 靠 dataset.py:110-112 修正成 544）；相机必须翻 OpenCV 手性（比 OpenGL 高 5.4dB）。
+- `frames[*]["w2c"]` 字段名骗人，内容是 c2w（dataset.py:120-121 读进来就求逆）。
+- letterbox（保持宽高比）比官方 `cv2.resize` 各向异性拉伸高 3.1dB（严格口径，已排除 padding 刷分）；centercrop 反而更低，说明关键是宽高比不压扁。
+- **海思每 case 仅 10 帧，低于模型下界 16，且 10 的因数里没有 4 的倍数，无整数 group_size 可救**，只能按官方 `all_dup` 补帧；对外报数必须写 n_pad，留出评测不代表 16 视角性能。
+- 搭建四个坑：WSL 无系统工具链（全走 conda）；`cusparse.h` 在 pip 的 `nvidia/cu13/include` 而 nvcc 只搜 `<env>/include`（`04_link_cuda_headers.sh`）；`datasets` 与 numpy1.26 冲突但官方代码不 import 它；torch 会把 numpy 拉到 2.x 需手动降回。
+
 ## FineSplat Stage-1 训练目标（2026-12-01）
 
 - 2026-12-03 用户指定 `D:\dataset\测试数据\海思端侧重建拍摄数据v2` 补充官方/自训效果测试。已纳入 `finesplat/STAGE1_EXECUTION_PLAN.md`：作为34场景业务回归验证集，不替代DL3DV；新增固定6输入+4留出主协议，10输入自重建仅作辅助。相机为外部估计不称GT；重跑官方`train/stage1_224res.pt`，不复用历史e2e抽取权重和输入视角分数。协议适配、manifest和新基线待执行验收，原始目录保持只读。
