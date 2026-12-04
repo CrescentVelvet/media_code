@@ -794,7 +794,26 @@ def main() -> int:
 
     ordered = sorted(scenes, key=lambda s: ck[-1]["per_scene"][s])
     scen = []
-    if args.only == "charts":
+
+    # 复用旧图的前提：旧图**画的就是这批阶段**。文件名只由 hash 决定（与排名无关），
+    # 所以新增检查点后文件名照样能命中，但图里少画了新阶段——HTML 正文的数字会变成
+    # 12 个、图里只有 10 列，读者以为图在支持正文，其实对不上。
+    # 用 manifest 记下画图时的阶段列表，不一致就强制全量重画。
+    manifest_f = fdir / "scenes" / "_stages.json"
+    stages_now = [c["step"] for c in ck]
+    stages_old = None
+    if manifest_f.is_file():
+        try:
+            stages_old = json.loads(manifest_f.read_text(encoding="utf-8")).get("steps")
+        except Exception:
+            stages_old = None
+
+    reuse = args.only == "charts" and stages_old == stages_now
+    if args.only == "charts" and not reuse:
+        print(f"[warn] 单场景图对应的阶段 {stages_old} != 当前 {stages_now}，"
+              f"强制全量重画（否则图内列数与正文数字不一致）")
+
+    if reuse:
         # 只更新图表：复用已有单场景图（文件名只由 hash 决定，与排名无关）
         for i, s in enumerate(ordered):
             name = scene_png_name(s)
@@ -815,6 +834,10 @@ def main() -> int:
             name = fig_scene(ck, s, fdir / "scenes", i + 1, len(ordered), n_frames=args.n_frames)
             scen.append((i + 1, name, s))
             print(f"  [scene] {k}/{len(pick_idx)}  #{i + 1} {short(s)}")
+        # 记录本批单场景图覆盖的阶段，供下次增量判断能否复用
+        manifest_f.write_text(
+            json.dumps({"steps": stages_now, "n_frames": args.n_frames}, ensure_ascii=False),
+            encoding="utf-8")
 
     write_csv(ck, scenes, out)
 
