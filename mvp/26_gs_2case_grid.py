@@ -24,7 +24,7 @@ OUT = os.environ.get("OUT", "/mnt/d/output/results/mvp_results/figures")
 MVC_ROOT = os.environ.get("MVC_ROOT", os.path.expanduser("~/output/mvp_results"))
 GT_ROOT = os.environ.get("GT_ROOT", "/mnt/d/dataset/测试数据/海思端侧重建拍摄数据v2")
 
-S = 218
+S = 257   # 257 使总比例 = (2S+150)/(5S+64) = 0.4923，与 19 号脚本产出对齐
 PADX, PADTOP, GAP = 16, 52, 8
 ROW_GAP = 26
 HEAT_MAX = 24.0
@@ -32,6 +32,10 @@ ADV_MAX = 30.0
 BG, INK, MUTED = (255, 255, 255), (26, 34, 48), (139, 151, 168)
 NC = 5
 W = PADX * 2 + NC * S + (NC - 1) * GAP
+
+# 目标宽高比：与 19_gs_zoom_cmp.py 的产出（1300×640 = 0.4923）完全一致，
+# 这样两页同宽显示时高度相同，翻页不会跳动。内容放不下就调 S。
+TARGET_RATIO = 0.4923
 
 
 def font(sz, bold=True):
@@ -80,7 +84,12 @@ def main():
                          dif=dif, mean=dif.mean()))
 
     row_h = S + 30
-    H = PADTOP + len(rows) * row_h + (len(rows) - 1) * ROW_GAP + 12
+    H_nat = PADTOP + len(rows) * row_h + (len(rows) - 1) * ROW_GAP + 12
+    # 竖向留白由画布补足到目标比例，内容仍从 PADTOP 起排，
+    # 多出来的高度平均分到上下，保持视觉居中（hover 边距一致）。
+    H = max(H_nat, int(round(W * TARGET_RATIO)))
+    extra = H - H_nat
+    PADTOP_EFF = PADTOP + extra // 2
     cv = Image.new("RGB", (W, H), BG)
     d = ImageDraw.Draw(cv)
 
@@ -88,10 +97,10 @@ def main():
     hcol = [(26, 34, 48), (30, 90, 200), (200, 60, 30), (150, 120, 30), (120, 60, 140)]
     xs = [PADX + j * (S + GAP) for j in range(NC)]
     for j in range(NC):
-        d.text((xs[j] + 1, PADTOP - 20), heads[j], fill=hcol[j], font=font(13))
+        d.text((xs[j] + 1, PADTOP_EFF - 20), heads[j], fill=hcol[j], font=font(13))
 
     for ri, r in enumerate(rows):
-        y = PADTOP + ri * (row_h + ROW_GAP)
+        y = PADTOP_EFF + ri * (row_h + ROW_GAP)
         for j in range(NC):
             cv.paste(Image.fromarray(r["panels"][j]).resize((S, S), Image.LANCZOS), (xs[j], y))
         lab = f"{r['case']}   {r['d']:+.2f} dB   ·   gs4 worse on {r['worse']:.0f}% pixels   ·   mean|Δ| {r['mean']:.1f}/255"
