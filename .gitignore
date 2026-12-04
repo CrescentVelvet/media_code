@@ -33,6 +33,24 @@ infinisplat_v2/_check/
 # 一次性探针/诊断脚本（约定不入库，结论一律回填 README_wsl.md / EXPERIMENTS.md）
 _tmp_view/
 
+# ── 权重 / 数据集 / checkpoint（2026-12-04 加，纵深防御）──
+# 约定是都放仓外（../<algo>/experiments、../../model、D:/wheel 等），但一旦在仓内
+# 建了 experiments/，`git add -A` 就会把 GB 级权重和真实人脸数据一起加进来。
+# 黄区保密机 push 虽被阻断，仍不能让这类文件有机会进 git 历史。
+# 当前全仓已跟踪文件中此类扩展名为 0 个（2026-12-04 核验），加规则不影响现有文件。
+*.pth
+*.pt
+*.parquet
+*.safetensors
+*.ckpt
+*.onnx
+*.engine
+
+# 训练产物目录（若因误配落在仓内）
+experiments/
+checkpoint-*/
+**/checkpoints/
+
 renderbus_project-master
 renderbus-project-anomaly-detection
 renderbus-project-refactor-v2-data-plane

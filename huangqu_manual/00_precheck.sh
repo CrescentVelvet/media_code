@@ -97,22 +97,32 @@ check_dir "权重根 HQ_MODEL_DIR" "$HQ_MODEL_DIR"
 check_dir "数据根 HQ_DATA_DIR"  "$HQ_DATA_DIR"
 check_dir "输出根 HQ_OUT_DIR"   "$HQ_OUT_DIR"
 
-sec "7. 网络（黄区通常全封闭，仅确认状态，不代表能下载）"
-if command -v curl >/dev/null 2>&1; then
-  # -m 6 超时会返回非 0，但仍可能已收到响应头 → 用 http_code 判断，不看退出码
-  _out=$(curl -sS -m 6 -o /dev/null -w "%{http_code} %{time_total}" https://github.com 2>/dev/null)
-  _rc=$?
-  _code=$(echo "$_out" | awk '{print $1}')
-  _time=$(echo "$_out" | awk '{print $2}')
-  if [ "$_code" = "000" ] || [ -z "$_code" ] || [ "$_rc" -ne 0 ]; then
-    echo "github.com    : 不可达（黄区预期行为；rc=$_rc）"
+sec "7. 下载通道（黄区单向网络：出向拉取应通，上行上传被策略阻断）"
+# 只测拉取方向。不要测 POST/上传 —— 在保密机上探测上行可能触发安全审计，收益为零。
+_probe() {
+  # $1=标签 $2=URL
+  local label="$1" url="$2"
+  if ! command -v curl >/dev/null 2>&1; then return; fi
+  # -m 6 超时返回非 0，但仍可能收到响应头 → 用 http_code 判断，不看退出码
+  local out rc code time
+  out=$(curl -sS -m 8 -o /dev/null -w "%{http_code} %{time_total}" "$url" 2>/dev/null)
+  rc=$?
+  code=$(echo "$out" | awk '{print $1}')
+  time=$(echo "$out" | awk '{print $2}')
+  if [ "$code" = "000" ] || [ -z "${code:-}" ] || [ "$rc" -ne 0 ]; then
+    printf '%-16s: ❌ 拉取不通 (rc=%s) —— 该源需人工搬运或换镜像\n' "$label" "$rc"
   else
-    echo "github.com    : HTTP $_code, ${_time}s —— ⚠️ 外网可达，确认这是否符合保密要求"
+    printf '%-16s: ✅ HTTP %s, %ss\n' "$label" "$code" "$time"
   fi
-else
-  echo "curl 未安装，跳过"
-fi
-echo "pip 源: $(pip3 config get global.index-url 2>/dev/null || echo '未配置（用官方源，黄区通常不可达）')"
+}
+_probe "github.com"     "https://github.com"
+_probe "pypi.org"       "https://pypi.org/simple/"
+_probe "huggingface.co" "https://huggingface.co"
+_probe "hf-mirror.com"  "https://hf-mirror.com"
+
+echo
+echo "⚠️  上行（git push / scp 上传）按策略应被阻断，本脚本**不测试**，请勿手动探测。"
+echo "   pip 源: $(pip3 config get global.index-url 2>/dev/null || echo '未配置，走官方源')"
 
 sec "8. 调度方式（决定训练脚本怎么写）"
 if command -v sbatch >/dev/null 2>&1; then
