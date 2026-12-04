@@ -149,6 +149,7 @@ wsl -d Ubuntu2404 -- bash -lc '~/miniconda3/envs/mvp/bin/python /mnt/c/code/medi
 | `23_gs_allviews.py` | 单 case 全部 8 视角 × 3 列网格（差异跨视角一致性） |
 | `24_gs_contact.py` | 多例 zoom 拼版 + 双例全视角拼版（PPT 配图） |
 | `25_gs_corr.py` | 平滑程度 ↔ ΔPSNR 相关性（r=+0.806，证明平滑是掉分主因） |
+| `26_gs_2case_grid.py` | 两 case × 5 列 × 1 行紧凑图（PPT 一页放两例用，避免叠图溢出） |
 
 ## 结果（34/34 例）
 
