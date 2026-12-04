@@ -87,7 +87,24 @@ HOLD=2 PREP=stretch wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/umvp/02_run
 | `02_run_inference.sh` | 批量推理（34 case） |
 | `12_summarize.py` | 汇总 PSNR/SSIM/LPIPS，可与其它方法对比 |
 | `13_diag_prep.py` | 预处理方式（stretch/letterbox/centercrop）对 PSNR 的影响诊断 |
+| `_orbit_traj.py` | 四方法共用轨迹数学（PCA 排序 / Catmull-Rom / SLERP / ping-pong），保证四格逐帧同步 |
+| `14_render_orbit_ply.py` | PLY 类方法（海思 / FineSplat）内插轨迹渲染 → `orbit.mp4` |
+| `15_audit_orbit_render.py` | PLY 渲染器零误差对拍（回渲输入相机原位，实测 Δ=0.00000） |
+| `16_render_orbit_mvp.py` | MVP 内插渲染（不导 PLY，同实例换相机重渲） |
+| `17_audit_orbit_nn.py` | MVP 渲染器对拍（发现存盘 psnr.json 是旧版遗留） |
+| `18_render_orbit_umvp.py` | U-MVP 内插渲染（letterbox 内参按内容区 544 换算） |
+| `20_audit_orbit_umvp.py` | U-MVP 渲染器对拍（Δ=0.011 = bf16 抖动） |
+| `21_render_orbit_batch.sh` | 34 case × 4 方法批量内插渲染 |
+| `22_make_fourway.py` | 四宫格同步对比视频（1x4 或 2x2） |
+| `23_eval_umvp_batch.py` | ⚠️ 已废弃，报 960×544 原生口径（仅留档 27.288 dB） |
+| `24_summarize_four.py` | ⚠️ 已废弃，同上 |
+| `27_eval_fair_704.py` | **公平口径主脚本**：统一「渲染 704² vs 原图 704²」，`--methods` 分段跑 |
+| `28_merge_fair.py` | 合并 umvp env / mvp env 两段结果 → `fair_704_final.json` |
+| `29_make_charts.py` | 4 张图（曲线 / 均值柱 / 胜率矩阵 / U-MVP vs MVP 差） |
+| `30_make_posters.py` | 从四宫格视频抽第 108 帧作 PPT 海报 |
 | `pget.py` | 多线程分块下载器（大文件慢速场景） |
+
+> 内插视频与四方对比的完整用法见 **`ORBIT_VIDEO.md`**。
 
 ## 三个硬约束（违反会直接报错，不是风格问题）
 
