@@ -459,6 +459,43 @@ def write_csv(ck: list[dict], scenes: list[str], out: Path) -> None:
 
 
 # ------------------------------------------------------------------ HTML
+def ctx_note(ctxs: list[dict]) -> str:
+    """生成 ctx 图的说明。
+
+    这张图最容易被误读成"每档都在涨 = 全面变强"。实际上 ctx2 长期停在基线以下，
+    必须把这个事实从数据里算出来写进页面，而不是让人自己看柱子高度猜。
+    """
+    if len(ctxs) < 2:
+        return ""
+    a, b = ctxs[0], ctxs[-1]
+    p0, p1 = a.get("per_ctx") or {}, b.get("per_ctx") or {}
+    if "ctx2" not in p0 or "ctx2" not in p1:
+        return ""
+
+    v2a, v2b = p0["ctx2"]["psnr_mean"], p1["ctx2"]["psnr_mean"]
+    fl2 = p0["ctx2"].get("flat_mean")
+    v6a, v6b = p0["ctx6"]["psnr_mean"], p1["ctx6"]["psnr_mean"]
+
+    parts = []
+    if fl2 is not None and v2b < fl2:
+        parts.append(
+            f"<b>需注意 2 视角这一档</b>：{a['tag']} 的 {v2a:.2f} dB 到 {b['tag']} 的 "
+            f"{v2b:.2f} dB 几乎没有提升，且<b>始终低于"
+            f"\"什么都不画、只用画面均值填充\"的 {fl2:.2f} dB</b>。"
+            f"单一视角提供的先验不足以战胜平均色，此时模型的输出不如直接把画面涂成平均色。")
+
+    parts.append(
+        f"增益几乎全部来自多视角融合：6 视角从 {v6a:.2f} 提到 {v6b:.2f} dB"
+        f"（{v6b - v6a:+.2f}）。这说明模型学到的是<b>跨视角一致性求解</b>，"
+        f"而不是单图先验变强。")
+
+    parts.append(
+        "如果目标场景只能提供单目输入，总 PSNR 的提升不代表该场景可用；"
+        "如果产品能给多视角（≥4），则这一提升是真实的。这是两个必须分开回答的问题。")
+
+    return '<div class="note">' + "".join(parts) + "</div>"
+
+
 def curve_note(ck: list[dict]) -> str:
     """生成曲线图的说明文字。
 
@@ -630,6 +667,8 @@ def write_html(ck: list[dict], ctxs: list[dict], figs: list[Path],
         note = ""
         if fp.name == "fig1_psnr_curve.png":
             note = curve_note(ck)
+        elif fp.name == "fig3_ctx_convergence.png":
+            note = ctx_note(ctxs)
         blocks += f"""
       <section>
         <h2>{FIG_TITLES.get(fp.name, fp.name)}</h2>
