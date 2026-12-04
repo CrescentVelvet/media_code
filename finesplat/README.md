@@ -10,6 +10,10 @@ sibling（服务器 `../FineSplat`，WSL `~/repos/FineSplat`）。
 > 修复状态见 [对齐记录](STAGE1_ALIGNMENT.md)。下方 18～22 与 H100 17 号训练命令为
 > 历史 Stage-2/e2e 流程，不用于本次长训；自动周期评测尚待实现与验收。
 > 本次官方基线使用 `train/stage1_224res.pt`，不能用从 e2e 成品抽取的 Stage-1 代替。
+>
+> **代码怎么读**：[训练代码整体分析](TRAINING_OVERVIEW.md)（主线：目标→入口→配置→网络→
+> 优化器→调度→损失→训练流程→推理，含 MVP / 2Xplat / FineSplat 三仓相同点与不同点）→
+> [细节附录](TRAINING_CODE_ANALYSIS.md)（逐条坑位推导与 `file:line` 索引）。**先看前者**。
 
 一句话：把 patch 从 14×14 缩到 4×4、每 patch 出 4 个有界子像素高斯，再用「Stage 1 视角分组 +
 Stage 2 三维空间序列化分组」两级局部性把注意力成本压回来，并靠渲染误差图迭代 4 步。
