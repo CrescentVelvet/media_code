@@ -21,6 +21,11 @@
 
 Env vars（由 11_run_inference.sh 导出）:
   CASE_DIR  MVP_REPO  MVP_WEIGHT  OUT_DIR  RENDER_SIZE  MVP_INPUT_H/W  MVP_GROUP_SIZE
+  VIEW_SUBSET  可选，逗号分隔的视角索引（按 frames 顺序，0-based）。
+               用于 8 视角 + group_size=4 的官方配置对照实验：
+               10 视角做不了 gs=4（不整除），8 视角可以（8/4=2）。
+               注意 PSNR 只在**输入视角**上算——MVP 是逐视角 patch 生成高斯，
+               没喂进去的视角没有对应高斯，渲出来是空的，不能当 held-out。
 """
 from __future__ import annotations
 
@@ -50,6 +55,8 @@ GROUP_SIZE = int(os.environ.get("MVP_GROUP_SIZE", "2"))
 BG = float(os.environ.get("BG", "1.0"))
 # 重采样核：默认 lanczos（本仓库口径，较官方 cv2 双线性 +0.30 dB）；cv2 仅对照用
 RESAMPLE = os.environ.get("RESAMPLE", "lanczos")
+# 视角子集（逗号分隔，frames 顺序 0-based）。空 = 用全部视角。
+VIEW_SUBSET = os.environ.get("VIEW_SUBSET", "").strip()
 
 if MVP_REPO not in sys.path:
     sys.path.insert(0, MVP_REPO)
@@ -80,12 +87,17 @@ def build_config(group_size: int):
     })
 
 
-def load_case(src_dir: str, cams_dir: str, in_h: int, in_w: int):
+def load_case(src_dir: str, cams_dir: str, in_h: int, in_w: int,
+              subset: list[int] | None = None):
     """读 cameras_mvp.json + 图片，复刻 `data/dataset.py:59-101,203-224`。
 
     src_dir  : 原始 case 目录（读 images/，只读）
     cams_dir : 放着 cameras_mvp.json 的目录（通常是输出目录）
-    返回 images/intr/c2w 与原始 GT。
+    subset   : 只用 frames 里这些索引的视角（None/空 = 全用）
+    返回 images/intr/c2w 与对应 GT、图片名。
+
+    **GT 必须按 frames 的 file_path 逐个取**，不能 `sorted(os.listdir(images))`
+    再按下标对——筛选子集后下标会整体错位，PSNR 会拿错帧算（表面看还合理）。
     """
     cams_path = os.path.join(cams_dir, "cameras_mvp.json")
     if not os.path.exists(cams_path):
@@ -94,8 +106,14 @@ def load_case(src_dir: str, cams_dir: str, in_h: int, in_w: int):
         blob = json.load(f)
 
     frames = blob["frames"]
+    if subset:
+        bad = [i for i in subset if not (0 <= i < len(frames))]
+        if bad:
+            sys.exit(f"❌ VIEW_SUBSET 越界 {bad}（共 {len(frames)} 视角）")
+        frames = [frames[i] for i in subset]
+
     src_h, src_w = int(frames[0]["h"]), int(frames[0]["w"])
-    imgs, intrs, c2ws, gts = [], [], [], []
+    imgs, intrs, c2ws, gts, names = [], [], [], [], []
     for fr in frames:
         # 图片在原始 case 目录（frames 里的 file_path 是相对该目录的 images/xxx.png）
         p = os.path.join(src_dir, fr["file_path"])
@@ -103,6 +121,7 @@ def load_case(src_dir: str, cams_dir: str, in_h: int, in_w: int):
             sys.exit(f"❌ 图片不存在: {p}")
         raw = np.asarray(Image.open(p).convert("RGB"), dtype=np.uint8)
         gts.append(raw)
+        names.append(os.path.basename(fr["file_path"]))
         # 704 方图 -> 960x544 各向异性拉伸，不裁切、不保比例（模型原生口径）。
         #
         # 重采样核默认 LANCZOS（本仓库口径）：官方 MVP 用 cv2.resize 默认
@@ -140,7 +159,7 @@ def load_case(src_dir: str, cams_dir: str, in_h: int, in_w: int):
     c2w = c2w.clone()
     c2w[:, :3, 3] *= 1.0 / float(c2w[:, :3, 3].abs().max())
 
-    return (torch.stack(imgs, 0), intr, c2w, np.stack(gts), (src_w, src_h))
+    return (torch.stack(imgs, 0), intr, c2w, np.stack(gts), (src_w, src_h), names)
 
 
 def psnr(a: np.ndarray, b: np.ndarray) -> float:
@@ -314,7 +333,9 @@ def main() -> int:
     print(f"  📐 前向 {IN_W}x{IN_H} → 渲染 {RENDER_SIZE}², group_size={GROUP_SIZE}")
 
     t0 = time.time()
-    images, intr, c2w, gts, (src_w, src_h) = load_case(CASE_DIR, OUT_DIR, IN_H, IN_W)
+    subset = [int(x) for x in VIEW_SUBSET.split(",")] if VIEW_SUBSET else []
+    images, intr, c2w, gts, (src_w, src_h), names = load_case(
+        CASE_DIR, OUT_DIR, IN_H, IN_W, subset)
     v = images.shape[0]
 
     from model.mvp import MVPModel
@@ -376,7 +397,6 @@ def main() -> int:
 
     os.makedirs(os.path.join(OUT_DIR, "render"), exist_ok=True)
     os.makedirs(os.path.join(OUT_DIR, "compare"), exist_ok=True)
-    names = sorted(n for n in os.listdir(os.path.join(CASE_DIR, "images"))                   if n.lower().endswith(".png"))
     per_view = {}
     for i, fn in enumerate(names):
         gt = gts[i].astype(np.float32) / 255.0
@@ -390,6 +410,11 @@ def main() -> int:
         print(f"  ✅ {fn[:-4]}: PSNR {p:.3f} dB  alpha={a_np[i].mean():.4f}")
 
     mean = float(np.mean(list(per_view.values())))
+    note = "MVP 前向 544x960 拉伸输入、渲染 704"
+    if GROUP_SIZE == 4 and v == 8:
+        note += "；group_size=4（与官方一致，8 视角输入）"
+    else:
+        note += f"；group_size={GROUP_SIZE}（官方 4，因 {v} 视角整除约束降级）"
     summary = {
         "case": case_name, "model": "mvp", "tag": "mvp", "weight": WEIGHT,
         "sh_degree": 1, "opacity_degree": 2,
@@ -397,7 +422,8 @@ def main() -> int:
         "group_size": GROUP_SIZE, "bg": BG, "alpha_mean": float(a_np.mean()),
         "n_views": len(per_view), "psnr_per_view": per_view, "psnr_mean": mean,
         "forward_equivalence_maxdiff_544": d,
-        "note": "MVP 前向 544x960 拉伸输入、渲染 704；group_size=2（官方 4，因 10 视角整除约束降级）",
+        "view_subset": subset, "resample": RESAMPLE,
+        "note": note,
     }
     with open(os.path.join(OUT_DIR, "psnr.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, ensure_ascii=False, indent=2)
