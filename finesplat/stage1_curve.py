@@ -7,10 +7,18 @@
 解析：先认 `Forwad step: N`（作者拼写），再把块内用 `|` 分隔的 k: v 全部摊平。
 
 用法：
-  python stage1_curve.py <log> [--csv out.csv] [--window 200]
+  python stage1_curve.py <log> [--csv out.csv] [--window 200] [--step-window 1000]
+
+--window 与 --step-window 的区别（曾踩坑）：
+  --window N       按 **N 条日志记录** 切块。日志是 print_every=20 打印一次，
+                   且前 ~100 步逐步打印，所以 500 条记录 ≠ 500 步，头段块内
+                   步数极少、会被逐步打印的低分拉低均值。
+  --step-window N  按 **真实训练步数** 分箱（floor(step/N)*N），推荐用这个。
 """
 import argparse
+import collections
 import csv
+import math
 import re
 import sys
 
@@ -70,7 +78,11 @@ def main():
     ap.add_argument("log")
     ap.add_argument("--csv", default="")
     ap.add_argument("--window", type=int, default=200,
-                    help="滚动均值窗口（默认 200 步）")
+                    help="按 N 条日志记录切块的滚动均值（默认 200）；"
+                         "注意记录数≠步数，要按步数分箱请用 --step-window")
+    ap.add_argument("--step-window", type=int, default=0,
+                    help="按真实步数分箱（如 1000 = 每 1000 步一个均值块），"
+                         "优先于 --window")
     args = ap.parse_args()
 
     rows = parse(args.log)
@@ -97,17 +109,31 @@ def main():
         print(f"CSV -> {args.csv}")
 
     # 分段滚动均值：把整段按窗口切块，看趋势（比逐点更能说明"在学"）
-    print(f"\n=== 每 {args.window} 步均值 ===")
-    hdr = f"{'步区间':>18} " + " ".join(f"{k:>12}" for k in ("loss", "psnr", "iter_s"))
-    print(hdr)
-    for i in range(0, len(rows), args.window):
-        chunk = rows[i:i + args.window]
-        if len(chunk) < max(3, args.window // 10):
-            continue
+    if args.step_window > 0:
+        w = args.step_window
+        print(f"\n=== 每 {w} 训练步均值（按真实步数分箱）===")
+        buckets = collections.defaultdict(list)
+        for r in rows:
+            buckets[int(math.floor(r["step"] / w) * w)].append(r)
+    else:
+        w = args.window
+        print(f"\n=== 每 {w} 条记录均值（注意：记录数≠步数，"
+              f"print_every=1 的头段会偏小）===")
+        print("    按步数更准：加 --step-window 1000")
+        buckets = {}
+        for i in range(0, len(rows), w):
+            chunk = rows[i:i + w]
+            if len(chunk) < max(3, w // 10):
+                continue
+            buckets[chunk[0]["step"]] = chunk
+
+    print(f"{'步区间':>18} " + " ".join(f"{k:>12}" for k in ("loss", "psnr", "iter_s")))
+    for k in sorted(buckets):
+        chunk = buckets[k]
         lo, hi = chunk[0]["step"], chunk[-1]["step"]
         cells = []
-        for k in ("loss", "psnr", "iter_s"):
-            vs = [c["vals"][k] for c in chunk if k in c["vals"]]
+        for name in ("loss", "psnr", "iter_s"):
+            vs = [c["vals"][name] for c in chunk if name in c["vals"]]
             cells.append(f"{sum(vs) / len(vs):12.4f}" if vs else f"{'-':>12}")
         print(f"{lo:>8}-{hi:<8} " + " ".join(cells))
     return 0

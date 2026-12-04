@@ -302,9 +302,18 @@ PSNR可保留。平坦基线/收益已按现有逐视角diagnostics重算，不�
 
 ### 当前报告脚本还需纠正的判读问题
 
-- `stage1_curve.py --window 500` 实际切500条日志记录，不是500训练步；print_every=20
-  时通常覆盖约10K步。应按step区间聚合，必要时按桶分组。36号“loss单调下降”和
-  “平台说明饱和”的文案应改为上述固定验证判据，不能凭训练曲线判断官方效果复现。
+- ~~`stage1_curve.py --window 500` 实际切500条日志记录，不是500训练步~~ **（2026-12-04 已修）**：
+  新增 `--step-window N` 按真实步数分箱（`floor(step/N)*N`），`--window` 保留旧语义并在
+  输出里明确提示"记录数≠步数"。36 号改用 `--step-window 5000`。同时新增
+  `finesplat/stage1_eval_summary.py` 汇总 `ctx_fit_all/curve.json`，把「ctx 增益停滞」
+  「ctx-tgt 脱钩」「末点相对峰值」三条判据做成自动判定，不再靠肉眼读训练曲线。
+  36 号另修：日志按 mtime/`RUN_TAG` 自动选段（原硬编码 `1a_formal.log`，R2 跑着时报 R1
+  的 25,660 步）、NaN 正则防 `info/inference` 误命中、`curve.csv` 按轮次命名防互相覆盖、
+  判读文案改为从 yaml 读 `stop_steps` 而非写死 12000、补 210K 全链边界声明。
+
+- **仍未关闭**：训练 batch 的 `psnr` 是当批拟合分，**不能**用于判断官方效果复现；
+  官方效果必须走同协议固定 fixture 评测（`ctx_fit_all` 那一路）。36 号现在只展示训练
+  曲线的 trend，不再写"loss 单调下降即复现"的结论。
 - 35号 `grep -c ... || echo 0` 在无匹配时生成两个0；本机隔离复现值为`0\n0`，
   与字符串0比较失败，会把健康训练判FAILED。另末尾没将trainer非零rc作为失败，
   有旧checkpoint时可能把异常中断写为ROUND_DONE。保留真实退出码并区分完成/中断；

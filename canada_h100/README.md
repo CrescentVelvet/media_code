@@ -17,12 +17,21 @@ bash /data/00950754/code/media_code/canada_h100/36_stage1_1a_report.sh
 
 | 项 | 内容 |
 |---|---|
-| 🎯 作业 | 从 `last_job` 取 jobid → `squeue -j` 精确查状态（不走 `-u`，避免非 tty 下只回表头误报"已结束"）；状态带图标 `✅RUNNING / ⏳PENDING / 🏁COMPLETED / ⛔其他` |
-| 📈 进度 | 当前步 / 最近保存步（官方每 5K 存一份）+ `✅ OOM=0` / `✅ NaN=0` 一票否决式自检 |
-| 💾 ckpt | 文件名 + 体积，按 `ls -lh` 顺序（每份约 4.7GB），末尾给份数 |
-| 📉 曲线 | 调 `finesplat/stage1_curve.py` 出**分段均值**（`--window 500`），看 trend 不看逐点 |
-| ⏱️ 步速 | median 2.4s/step 的参照值，换算 120K 步约 80h |
-| 🧭 判读 | 末尾附"该不该续跑"的三条判据 + 本轮 `stop_steps` 是墙钟截断的口径提醒 |
+| 🎯 作业 | 从 `last_job` 取 jobid → `squeue -j` 精确查状态（不走 `-u`，避免非 tty 下只回表头误报"已结束"）；状态带图标 `✅RUNNING / ⏳PENDING / 🏁COMPLETED / ⛔其他`，并带已跑/时限/预计结束 |
+| 📈 进度 | 当前步 / 最近保存步（官方每 5K 存一份）+ `✅ OOM=0` / `✅ NaN=0` / `✅ NaN 跳步分支 0 次` 一票否决式自检 + resume 次数 |
+| 💾 ckpt | 文件名 + 体积 + mtime，末尾给份数 |
+| 📉 曲线 | 调 `finesplat/stage1_curve.py --step-window 5000` 出**按真实步数分箱**的均值，看 trend 不看逐点 |
+| 🎯 评测 | 调 `finesplat/stage1_eval_summary.py` 汇总 `ctx_fit_all/curve.json`：ctx/tgt PSNR、ctx-flat 增益、ge_ratio，并自动判停滞与 ctx-tgt 脱钩 |
+| 🐕 watchdog | `eval_watch.log` 的成功轮次数（`EXIT_AGG=0`）与失败行数 |
+| ⏱️ 步速 | Iter Time 中位/mean/p90 实测，附 2.4s/step、120K≈80h 的参照 |
+| 🧭 判读 | 末尾附四条判据 + 从 yaml 读出的真实 `train_steps`/`stop_steps` + **210K 全链边界**（1-a 仅占 57%，不是成品） |
+
+**选哪一轮日志**（2026-12-04 修）：默认按 mtime 自动挑 `logs/1a*.log` 最新的那一份，
+标题里显式打印选中的日志路径。也可用 `RUN_TAG=1a_r2` 或 `LOG=/path/x.log` 强制指定。
+此前脚本硬编码 `1a_formal.log`，R2 在跑时仍报 R1 的 25,660 步，晨报串段。
+
+**曲线分箱口径**：`--window N` 切的是 **N 条日志记录**（print_every=20，且头 100 步逐步
+打印），记录数 ≠ 步数，分段均值会被头段拖偏。按步数分箱必须用 `--step-window`。
 
 > 段落用 emoji 做锚点（`🚀 🎯 📈 💾 📉 ⏱️ 🧭`）+ `━` 分隔线，终端里先扫颜色再读数字；
 > 重定向到文件也不影响（纯 UTF-8 字符）。
