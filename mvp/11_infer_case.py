@@ -113,6 +113,10 @@ def load_case(src_dir: str, cams_dir: str, in_h: int, in_w: int):
         if RESAMPLE == "cv2":
             img = cv2.resize(raw, (in_w, in_h),
                              interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255.0
+        elif RESAMPLE == "area":
+            # 消融：INTER_AREA 在缩小侧按面积平均（自带抗混叠），放大侧退化双线性
+            img = cv2.resize(raw, (in_w, in_h),
+                             interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
         else:
             img = np.asarray(Image.fromarray(raw).resize((in_w, in_h), Image.LANCZOS),
                              dtype=np.float32) / 255.0
