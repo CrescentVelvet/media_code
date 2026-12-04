@@ -29,10 +29,23 @@ source "$SCRIPT_DIR/_env.sh"   # 激活 conda 环境、设代理/CA、按 GPU=N 
 HYPIR_DIR="${HYPIR_DIR:-$REPO_DIR/../HYPIR}"
 MODEL_DIR="${MODEL_DIR:-$REPO_DIR/../../model/HYPIR}"
 BASE_MODEL_PATH="${BASE_MODEL_PATH:-$MODEL_DIR/sd2_base}"            # SD2 基座(本地 diffusers)
-LORA_WEIGHT_PATH="${LORA_WEIGHT_PATH:-$MODEL_DIR/HYPIR_sd2.pth}"    # 暖启动 LoRA；设 "" 则从零训
+LORA_WEIGHT_PATH="${LORA_WEIGHT_PATH-$MODEL_DIR/HYPIR_sd2.pth}"    # 暖启动 LoRA；显式设 LORA_WEIGHT_PATH='' 则从零训
+# 注意用 ${VAR-default} 而非 ${VAR:-default}：后者对空串也会替换成默认值，
+# 导致注释承诺的「设 '' 从零训」实际走不到（2026-12-04 修）。
 
 # 实验输出目录(checkpoint + 日志)，默认 HYPIR_DIR/experiments/ppr10k_faces_paired
 OUTPUT_DIR="${OUTPUT_DIR:-$HYPIR_DIR/experiments/ppr10k_faces_paired}"
+
+# --- 前置检查必须在 mkdir 之前 ---
+# 坑：OUTPUT_DIR 默认在 $HYPIR_DIR 下，若先 `mkdir -p "$OUTPUT_DIR"`，
+# 目录路径配错时 mkdir -p 会把不存在的 $HYPIR_DIR 一起建出来，
+# 下面的 `[ -d "$HYPIR_DIR" ]` 就永远通过，错误被推迟到 Python import 才暴露。
+[ -d "$HYPIR_DIR" ] || { echo "ERROR: HYPIR code dir not found at $HYPIR_DIR. Run run_all.sh first." >&2; exit 1; }
+[ -d "$BASE_MODEL_PATH" ] || { echo "ERROR: base model not found at $BASE_MODEL_PATH. Run 01_download_models.sh first." >&2; exit 1; }
+if [ -n "$LORA_WEIGHT_PATH" ] && [ ! -f "$LORA_WEIGHT_PATH" ]; then
+    echo "ERROR: lora_weight_path not found: $LORA_WEIGHT_PATH (run 01_download_models.sh, or LORA_WEIGHT_PATH='' for from-scratch)" >&2; exit 1
+fi
+
 OUTPUT_DIR="$(mkdir -p "$OUTPUT_DIR" && cd "$OUTPUT_DIR" && pwd)"
 
 # 默认数据集位置(用环境变量覆盖即可)
@@ -51,7 +64,10 @@ if [ -z "$PARQUET_PATH" ]; then
     echo "--- no PARQUET_PATH; building one from HQ=$HQ_DIR LQ=$LQ_DIR (03) ---"
     PARQUET_OUT="$OUTPUT_DIR/hypir_paired.parquet" \
         HQ_DIR="$HQ_DIR" LQ_DIR="$LQ_DIR" \
-        bash "$SCRIPT_DIR/03b_build_paired_dataset.sh"
+        bash "$SCRIPT_DIR/03b_build_paired_dataset.sh" || {
+            echo "ERROR: 03b 构建配对数据集失败（真因见上方 03b 输出）；" >&2
+            echo "       不要再往下跑。也可直接给 PARQUET_PATH=/path/to/existing.parquet 跳过此步。" >&2
+            exit 1; }
     PARQUET_PATH="$OUTPUT_DIR/hypir_paired.parquet"
 fi
 [ -f "$PARQUET_PATH" ] || { echo "ERROR: parquet not found: $PARQUET_PATH" >&2; exit 1; }
@@ -96,12 +112,7 @@ else
     echo "  GPU:       all visible  [set GPU=N to pin a single card]"
 fi
 
-# --- 前置检查：官方代码、基座、(若暖启动)LoRA 文件、训练依赖 ---
-[ -d "$HYPIR_DIR" ] || { echo "ERROR: HYPIR code dir not found at $HYPIR_DIR. Run run_all.sh first." >&2; exit 1; }
-[ -d "$BASE_MODEL_PATH" ] || { echo "ERROR: base model not found at $BASE_MODEL_PATH. Run 01_download_models.sh first." >&2; exit 1; }
-if [ -n "$LORA_WEIGHT_PATH" ] && [ ! -f "$LORA_WEIGHT_PATH" ]; then
-    echo "ERROR: lora_weight_path not found: $LORA_WEIGHT_PATH (run 01_download_models.sh, or LORA_WEIGHT_PATH='' for from-scratch)" >&2; exit 1
-fi
+# --- 前置检查：训练依赖（目录/权重已在 OUTPUT_DIR 建立之前检查过） ---
 python -c "import accelerate, omegaconf, peft, diffusers, polars" 2>/dev/null || {
     echo "ERROR: training deps missing. Run: INSTALL_DEPS=1 bash $SCRIPT_DIR/00_setup_env.sh  and  pip install polars" >&2; exit 1; }
 
@@ -110,7 +121,8 @@ TEMPLATE="$SCRIPT_DIR/sd2_train_paired.yaml"
 CONFIG_OUT="$OUTPUT_DIR/sd2_train_paired_filled.yaml"
 export TEMPLATE CONFIG_OUT OUTPUT_DIR PARQUET_PATH BASE_MODEL_PATH LORA_WEIGHT_PATH
 export CROP_TYPE OUT_SIZE
-python "$SCRIPT_DIR/gen_paired_config.py"
+python "$SCRIPT_DIR/gen_paired_config.py" || {
+    echo "ERROR: gen_paired_config.py failed (see message above); config NOT written, aborting." >&2; exit 1; }
 
 # --- 5. 打官方 trainer 从顶层 config 读的那些标量超参 ---
 python - <<PY

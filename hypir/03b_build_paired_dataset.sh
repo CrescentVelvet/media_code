@@ -31,7 +31,8 @@ if ! python -c "import polars, PIL" 2>/dev/null; then
 fi
 
 export HQ_DIR LQ_DIR PARQUET_OUT
-python "$SCRIPT_DIR/build_paired_dataset.py"
+python "$SCRIPT_DIR/build_paired_dataset.py" || {
+    echo "ERROR: build_paired_dataset.py failed; parquet NOT written: $PARQUET_OUT" >&2; exit 1; }
 
 echo "=== [03b] Done. Paired parquet: $PARQUET_OUT ==="
 echo "    Next: PARQUET_PATH=$PARQUET_OUT bash $SCRIPT_DIR/04b_train_paired.sh"

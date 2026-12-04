@@ -21,9 +21,18 @@ source "$SCRIPT_DIR/_env.sh"   # 激活 conda、设代理/CA、按 GPU=N 选卡
 HYPIR_DIR="${HYPIR_DIR:-$REPO_DIR/../HYPIR}"
 MODEL_DIR="${MODEL_DIR:-$REPO_DIR/../../model/HYPIR}"
 BASE_MODEL_PATH="${BASE_MODEL_PATH:-$MODEL_DIR/sd2_base}"
-LORA_WEIGHT_PATH="${LORA_WEIGHT_PATH:-$MODEL_DIR/HYPIR_sd2.pth}"   # 暖启动；04c 默认暖启动发布 LoRA
+LORA_WEIGHT_PATH="${LORA_WEIGHT_PATH-$MODEL_DIR/HYPIR_sd2.pth}"   # 暖启动；显式设 '' 则从零训
+# ${VAR-default} 而非 ${VAR:-default}：后者对空串也替换，"从零训" 将失效。
 
 OUTPUT_DIR="${OUTPUT_DIR:-$HYPIR_DIR/experiments/synthetic_exp1}"
+
+# --- 前置检查必须在 mkdir 之前 ---
+# 坑：OUTPUT_DIR 默认在 $HYPIR_DIR 下，先 `mkdir -p "$OUTPUT_DIR"` 会把不存在的
+# $HYPIR_DIR 一起建出来，导致下面的 `[ -d "$HYPIR_DIR" ]` 永远通过，
+# 路径配错时错误被推迟到 Python import 才暴露。
+[ -d "$HYPIR_DIR" ] || { echo "ERROR: HYPIR code dir not found at $HYPIR_DIR." >&2; exit 1; }
+[ -d "$BASE_MODEL_PATH" ] || { echo "ERROR: base model not found at $BASE_MODEL_PATH." >&2; exit 1; }
+
 OUTPUT_DIR="$(mkdir -p "$OUTPUT_DIR" && cd "$OUTPUT_DIR" && pwd)"
 
 # 默认数据集(用环境变量覆盖)；没给 parquet 就从 HQ_DIR 自动建一张
@@ -81,9 +90,7 @@ else
     echo "  GPU:       all visible  [set GPU=N to pin a single card]"
 fi
 
-# --- 前置检查 ---
-[ -d "$HYPIR_DIR" ] || { echo "ERROR: HYPIR code dir not found at $HYPIR_DIR." >&2; exit 1; }
-[ -d "$BASE_MODEL_PATH" ] || { echo "ERROR: base model not found at $BASE_MODEL_PATH." >&2; exit 1; }
+# --- 前置检查：LoRA 权重与训练依赖（目录已在 OUTPUT_DIR 建立之前检查过） ---
 if [ -n "$LORA_WEIGHT_PATH" ] && [ ! -f "$LORA_WEIGHT_PATH" ]; then
     echo "ERROR: lora_weight_path not found: $LORA_WEIGHT_PATH" >&2; exit 1; fi
 python -c "import accelerate, omegaconf, peft, diffusers, polars" 2>/dev/null || {
@@ -94,7 +101,8 @@ TEMPLATE="$HYPIR_DIR/configs/sd2_train.yaml"
 CONFIG_OUT="$OUTPUT_DIR/sd2_train_synthetic_filled.yaml"
 export TEMPLATE CONFIG_OUT OUTPUT_DIR PARQUET_PATH BASE_MODEL_PATH
 export CROP_TYPE OUT_SIZE IMAGE_PATH_PREFIX IMAGE_PATH_KEY PROMPT_KEY
-python "$SCRIPT_DIR/gen_train_config.py"
+python "$SCRIPT_DIR/gen_train_config.py" || {
+    echo "ERROR: gen_train_config.py failed (see message above); config NOT written, aborting." >&2; exit 1; }
 
 # --- 2. 补标量超参 + lora_weight_path(暖启动) + resume_ema=false ---
 python - <<PY
