@@ -25,8 +25,22 @@ INK, MUTED, GRID = (26, 34, 48), (139, 151, 168), (232, 236, 242)
 
 
 def font(sz, bold=True):
-    cands = (["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"] if bold else []) + \
-            ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
+    """中文字体回退链。
+
+    历史 bug：这里原来只找 DejaVuSans，而 DejaVu **不含 CJK 字形**，
+    图里的中文（「海思」「均值」「视角」）全部渲染成方框乱码。
+    DejaVu 只作为最后的兜底（此时必然乱码，但至少不崩）。
+    优先用 Windows 微软雅黑，其次 Linux 常见中文字体。
+    """
+    cands = [
+        "/mnt/c/Windows/Fonts/msyhbd.ttc" if bold else "/mnt/c/Windows/Fonts/msyh.ttc",
+        "/mnt/c/Windows/Fonts/msyh.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc" if bold
+        else "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold
+        else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ]
     for p in cands:
         if os.path.exists(p):
             return ImageFont.truetype(p, sz)
