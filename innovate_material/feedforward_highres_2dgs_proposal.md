@@ -12,7 +12,8 @@
 >   `splatanything/` 与本仓 `FINDINGS.md`。
 > - **设计预期**：标「目标 / 待实测」的，尚无实测。
 >
-> ⚠️ **早期稿（2026-12-04）有 11 处机制错误**，成因是按本仓 DA3 原生 GS 头的结构外推。
+> ⚠️ **早期稿（2026-12-04）有 14 处机制错误**，成因是按本仓 DA3 原生 GS 头的结构外推，
+> 以及未核对 DA3 / LGTM 的实际配置开关。
 > 逐条更正见 **附录 A**。若手上有旧稿，以本文件为准。
 
 ---
@@ -90,24 +91,36 @@ aux 特征，喂进自研的 DPT 风格解码器 `_DA3DPT2DGSDecoder`，由可�
         │
         ▼
 ┌─────────── 阶段一：几何（只冻结 backbone；解码器与几何头可训）───────────┐
-│ DA3 backbone（DINOv2 类 transformer，冻结；LoRA 可选）                     │
-│   ├─ depth / ray head ──▶ 深度 D + ray (t,d) ──▶ DLT+RANSAC 解位姿/内参    │
-│   │                     （DA3 自带 GSDPT 头未启用：infer_gs=False）        │
-│   └─ block 19 / 27 / 33 / 39 的 aux 特征（各 3072 通道）                   │
-│                       │                                                    │
-│        ┌──────────────┴────────────────┐                                   │
-│        │ _DA3DPT2DGSDecoder（自研）      │  DPT 风格融合：                  │
-│        │ 32.33M 可训练参数               │  1×1 投影 → 尺度对齐 → refinenet │
-│        └──────────────┬────────────────┘                                   │
-│                       │ 逐像素 37 维：                                      │
-│                       │ opacity 1 + xy offset 2 + scale 3 + quat 4 + SH 27 │
-│                       │ 法向由 quat 决定（单位四元数初始化）；无置信度输出  │
-│        几何网格 = 输入分辨率 532×952（无 down_ratio 降采样）               │
-│                       │                                                    │
+│ DA3NESTED-GIANT-LARGE-1.1（model_name: da3-giant，冻结；LoRA 可选）        │
+│  DINOv2 类 ViT：40 block，embed dim 1536（cat-token 后特征 3072 ch）        │
+│                                                                            │
+│   ├─ depth head ──▶ 深度 D + depth_conf（深度置信度，仅监督/诊断用）        │
+│   ├─ ray head  ──▶ use_ray_pose=true 时解 extrinsics / intrinsics          │
+│   │               _process_ray_pose_estimation                        │
+│   │                 → get_extrinsic_from_camray                        │
+│   │                 → 加权 homography RANSAC + QL 分解（ray_utils.py） │
+│   │                 → 输出 w2c → 转 c2w                                │
+│   └─ aux：export_feat_layers=[19,27,33,39] 的 backbone block 特征（各 3072）│
+│      （infer_gs=False ⇒ DA3 原生 GSDPT 头不参与前向）                       │
+│                   │ 位姿（c2w）+ 内参 + 深度 D                             │
+│                   ├──────────────▶ get_world_rays_depthsplat(coords,       │
+│                   │                  poses, intrinsics)                     │
+│                   │                = 由**解出的相机**重算的相机射线        │
+│                   │                  （不是 DA3 ray head 的逐像素 ray 场）  │
+│                   │                                                        │
+│        ┌──────────┴────────────────┐                                       │
+│        │ _DA3DPT2DGSDecoder（自研）│  DPT 风格融合：                       │
+│        │ 32.33M 可训练参数          │  1×1 投影 → 尺度对齐 → refinenet      │
+│        └──────────┬────────────────┘                                       │
+│                   │ 逐像素 37 维：                                          │
+│                   │ opacity 1 + xy offset 2 + scale 3 + quat 4 + SH 27     │
+│                   │ 法向由 quat 决定（单位四元数初始化）；无置信度输出      │
+│        几何网格 = 输入分辨率 532×952（无 down_ratio 降采样）                │
+│                   │                                                        │
 │   gsplat_lgtm 光栅化 ──▶ 渲染 context 视图 ──▶ 自监督                       │
-│   损失：MSE + 0.05·LPIPS + 0.01·渲染深度 L1（中位尺度对齐）                 │
-│        + 0.01·depth_offset L1                                              │
-└────────────────────────────────────────────────────────────────────────────┘
+│   损失：MSE + 0.05·LPIPS + 0.01·渲染深度 L1（中位尺度对齐）                │
+│        + 0.01·depth_offset L1                                             │
+└───────────────────────────────────────────────────────────────────────────┘
         │ 冻结：backbone、解码器、几何头，以及全部几何/不透明度/SH 参数
         ▼
 ┌─────────── 阶段二：外观（只训纹理头）──────────────────────────────────────┐
@@ -125,7 +138,7 @@ aux 特征，喂进自研的 DPT 风格解码器 `_DA3DPT2DGSDecoder`，由可�
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
-**四条必须写清的实现事实**（这些与早期稿完全不同，详见附录 A）：
+**六条必须写清的实现事实**（这些与早期稿完全不同，详见附录 A）：
 
 1. **特征不是 DPT 解码器的 4 层中间层。** 取的是 backbone 第 19/27/33/39 个 block 的
    aux（辅助）特征，**各 3072 通道**，再由 LGTM 自研的 `_DA3DPT2DGSDecoder` 做 DPT 风格
@@ -140,6 +153,24 @@ aux 特征，喂进自研的 DPT 风格解码器 `_DA3DPT2DGSDecoder`，由可�
    早期稿把本仓 DA3 原生 GS 头 2K OOM 的问题（卡在 Dual-DPT 全分辨率上采样
    `head_utils.py:228` 与 `refinenet1` `dualdpt.py:304`）当成了 LGTM 几何路径的问题，
    **这是错的**——两者是不同代码路径。
+5. **位姿不是 DLT 解的，是加权 homography RANSAC + QL 分解。** 早期稿写「DLT + RANSAC」，
+   不准确。实际链路：`use_ray_pose=true` 时，DA3 的 `_process_ray_pose_estimation`
+   调 `get_extrinsic_from_camray`，内部用**加权 homography RANSAC 求相机射线间的变换**，
+   再**QL 分解**拆出旋转/内参（`ray_utils.py`），输出 **w2c，再转 c2w**。
+   这对材料的影响：位姿求解的鲁棒性来源是 homography 假设 + 加权 + RANSAC 外点剔除，
+   不是「最小二乘拟合点云」——写方案时不要说成后者。
+6. **【最容易写错的一条】Gaussian 中心用的射线不是 DA3 的逐像素 ray 场。**
+   实际由 `get_world_rays_depthsplat(coordinates, poses, intrinsics)`
+   **从解出的相机位姿/内参重新计算相机射线**，再沿该射线放置深度 D 处的点。
+   也就是说：**DA3 ray head 的输出只用于解位姿，不直接作为 Gaussian 的射线**。
+   早期稿写 `P = t + D·d`、把 `t,d` 当成「DA3 ray head 原始逐像素 ray」是错的。
+
+   这条不只是措辞问题，它改变机制解释：
+   - 由于射线是**由相机做严格透视投影生成**的，所有 Gaussian 中心天然落在各自相机的
+     透视锥上，**逐像素与成像网格一一对应**——这才是「浮岛少、重影轻」的结构性来源。
+   - 反之若真用 DA3 逐像素 ray 场，射线本身带预测误差，点就不会严格共锥，
+     浮岛反而更容易出现。所以「锚在反投影」这个说法的准确形式是：
+     **锚在「相机透视射线 + 预测深度」的交点上**，而不是「锚在 ray head 的原始射线上」。
 
 架构沿用 `da3_human/28_da3_gt_feedforward_plan.md` §3.1-§3.3 的 geometry/appearance
 分支划分思路，纹理参数化参考 `splatanything/NOTES.md` §0.3-§0.5；
@@ -160,6 +191,42 @@ aux 特征，喂进自研的 DPT 风格解码器 `_DA3DPT2DGSDecoder`，由可�
 3 视角就是 3×532×952 = **1,519,392** 个 Gaussian，不是早期稿写的 50 万。
 也就是说**没有跨视角可见性/遮挡加权聚合**——这与 `splatanything/NOTES.md` 里设想的
 「多视角融合到同一 surfel」是两种不同方案，本方案（内部仓实际实现）是前者。
+
+### DA3 侧接口约定（逐项写清，避免再按本仓结构外推）
+
+| 项 | 取值 | 含义 / 影响 |
+|---|---|---|
+| 模型 | **DA3NESTED-GIANT-LARGE-1.1**，`model_name: da3-giant` | 重量级档；许可证 CC BY-NC 4.0（§四 纪律 3） |
+| Backbone | DINOv2 类 ViT，**40 个 block**，**embed dim 1536** | cat-token 拼接后特征 **3072 通道** |
+| aux 输出 | `export_feat_layers=[19,27,33,39]` | 4 个中间 block 的特征，各 3072 ch；这是几何头唯一的特征来源 |
+| depth | DA3 depth head | 度量深度 D |
+| depth_conf | DA3 深度置信度 | **存在但本方案未用于几何筛选**（早期稿误写成「置信度驱动浮岛抑制」，见附录 A #3） |
+| extrinsics / intrinsics | `use_ray_pose=true` 时由 ray head 解出 | 链路见下方「位姿求解」 |
+| infer_gs | **false** | DA3 原生 GSDPT 头不参与前向——这是「为什么要自研解码器」的直接原因 |
+| 位姿求解 | `_process_ray_pose_estimation` → `get_extrinsic_from_camray` → **加权 homography RANSAC + QL 分解**（`ray_utils.py`） | 输出 **w2c，再转 c2w**；鲁棒性来自 homography 假设 + 加权 + RANSAC 外点剔除，**不是点云最小二乘** |
+| Gaussian 射线 | `get_world_rays_depthsplat(coordinates, poses, intrinsics)` | **用解出的相机位姿/内参重算**，不是 ray head 的逐像素 ray 场（见上文事实 6） |
+
+**LGTM 侧的三个开关**（决定几何建在哪个坐标系，写材料时容易被忽略但影响所有指标的解读）：
+
+| 开关 | 取值 | 后果 |
+|---|---|---|
+| `use_context_poses` | **false** | 不用数据集的 context 位姿，几何完全建在 **DA3 预测坐标系** |
+| `use_ray_pose` | **true** | 位姿由 ray head 解，不依赖 GT |
+| `align_gt_poses_to_da3` | **true** | GT 位姿只用于把 **held-out target 对齐进 DA3 帧** |
+
+**对齐方式**：Umeyama **Sim(3)**（含尺度），`align_pose_ransac_view_thresh=4`，
+**≥4 视角时启用 RANSAC**。
+
+这三条合起来有一个必须讲清的后果：
+
+- **context 视图的位姿是 DA3 预测的，不是 GT。** 所以阶段一的自监督里，
+  「相机位姿」本身带预测误差，网络在拟合一个**自洽的**几何-位姿对，不是拟合真值。
+- **target 视图是先被 Sim(3) 对齐进 DA3 帧之后才评分的。** 这意味着报出的 target
+  指标里**内含一次 Sim(3) 对齐的自由度**——它不是「DA3 位姿绝对准确度」的度量，
+  而是「对齐后可达到的重建质量」的度量。这两者不能混为一谈（§九 口径第 9 条）。
+- **3 视角时 `align_pose_ransac_view_thresh=4` 不满足，RANSAC 未启用。** 内部仓当前
+  正是 3 视角（§8.1），所以现行的 target 对齐是**无 RANSAC 的 Umeyama**，
+  外点鲁棒性弱于 ≥4 视角配置。若要报「对齐后的 target 指标」，须注明这一条。
 
 ---
 
@@ -207,7 +274,17 @@ aux 特征，喂进自研的 DPT 风格解码器 `_DA3DPT2DGSDecoder`，由可�
    **DA3 自带的 GSDPT 头完全没有被调用**（`infer_gs=False`）——
    所以早期稿里「沿用上游 GSDPT 的 4 层索引与融合链」的说法不成立，
    实际是自研实现，不是复用上游。
-3. **图元与输出定义（写清楚，避免歧义）。** 每个像素输出 **37 维 3D Gaussian 参数**：
+3. **位姿与射线：ray head 只解位姿，高斯不用它的逐像素 ray。** 这一条是全篇最容易被
+   写错的地方，单独列出：
+   - 位姿：`use_ray_pose=true` → `_process_ray_pose_estimation` →
+     `get_extrinsic_from_camray` → **加权 homography RANSAC + QL 分解**（`ray_utils.py`）
+     → w2c → c2w。**不是 DLT，也不是点云最小二乘。**
+   - 高斯射线：`get_world_rays_depthsplat(coordinates, poses, intrinsics)`，
+     由**解出的相机位姿/内参**重新计算透视射线，再取深度 D 处的点。
+     **DA3 ray head 的输出只用于解位姿，不直接放进 `P = t + D·d`。**
+   - 机制后果：点严格落于各相机透视锥、与成像网格一一对应，这是浮岛/重影改善的
+     结构性来源之一；若真用 ray head 原始 ray 场，射线自带预测误差，点不严格共锥。
+4. **图元与输出定义（写清楚，避免歧义）。** 每个像素输出 **37 维 3D Gaussian 参数**：
 
    | 字段 | 维度 | 说明 |
    |---|---|---|
@@ -220,12 +297,15 @@ aux 特征，喂进自研的 DPT 风格解码器 `_DA3DPT2DGSDecoder`，由可�
    **没有置信度输出，没有独立的法向通道，没有「两切向尺度」这种 2DGS 专有参数。**
    法向不是一个被显式回归的量，而是四元数旋转后的某个轴的派生结果。
    这一点对后续「怎么算法向误差」有直接影响（§九 口径）。
-4. **几何网格不降采样。** 输出网格等于输入分辨率 **532×952**。
+5. **几何网格不降采样。** 输出网格等于输入分辨率 **532×952**。
    LGTM 代码里**没有 `down_ratio` 旋钮**——那是 DA3 原生 DPT 头的参数，与这条路径无关。
    早期稿说「靠 down_ratio 去掉全分辨率上采样」是错误的，本方案在几何侧**不做分辨率妥协**。
-5. **DA3 侧 LoRA 与几何头分开计账。** backbone 冻结后另插低秩适配做域适配
+6. **DA3 侧 LoRA 与几何头分开计账。** backbone 冻结后另插低秩适配做域适配
    （UE 渲染属合成域，与 DA3 训练分布有差距）。
    【待核实 · 内部仓：LoRA 的 rank、插入层、学习率】
+7. **depth_conf 存在但未用于几何。** DA3 输出深度置信度，但本方案**没有**用它做
+   图元筛选或浮岛抑制（早期稿误写成「置信度驱动 mask」，见附录 A #3）。
+   它是可用的未来杠杆，不是当前机制的一部分。
 
 ### 训练配置（内部仓实测）
 
@@ -257,7 +337,7 @@ aux 特征，喂进自研的 DPT 风格解码器 `_DA3DPT2DGSDecoder`，由可�
   【待实测：单场景前向耗时与显存峰值】
 - **可对标基线**：本仓官方等价 22.11 dB / 人脸 20.00 dB（`FINDINGS.md` §5.3-octies）——
   **但这是人脸场景、504 输入**，内部仓是物体场景、532×952 输入，**两者不可直接比**
-  （§9.5 口径纪律）。
+  （§九 口径第 5 条）。
 
 ---
 
@@ -387,8 +467,21 @@ aux 特征，喂进自研的 DPT 风格解码器 `_DA3DPT2DGSDecoder`，由可�
 | 1. 几何分支 | 同上 | `_DA3DPT2DGSDecoder` + 几何头，**32.33M** | 10000 step | MSE + 0.05·LPIPS + 0.01·深度 L1（中位尺度对齐）+ 0.01·depth_offset L1 | 目检渲染 + per-step metrics |
 | 2. 纹理分支 | 同上 | 仅纹理头 | 5000 step | 【待核实 · 内部仓：阶段二损失构成】 | 目检渲染 + per-step metrics |
 
-固定设置：输入 **532×952**（几何网格同此分辨率，无降采样）；context 视角 **S=3**；
-纹理源 **1920×1080 → 2× crop 重采样 1064×1904**；`infer_gs=False`（DA3 GSDPT 头不启用）；
+**模型与坐标系配置**（内部仓实测，均已确认）：
+
+| 项 | 取值 |
+|---|---|
+| 模型 | `DA3NESTED-GIANT-LARGE-1.1`，`model_name: da3-giant` |
+| Backbone | DINOv2 类 ViT，40 block，embed dim 1536（cat-token 后 3072 ch） |
+| aux 层 | `export_feat_layers=[19,27,33,39]` |
+| `infer_gs` | **false**（DA3 GSDPT 头不参与前向） |
+| `use_context_poses` | **false**（几何建在 DA3 预测坐标系） |
+| `use_ray_pose` | **true**（位姿由 ray head 解） |
+| `align_gt_poses_to_da3` | **true**（GT 仅用于把 target 对齐进 DA3 帧） |
+| 对齐方式 | Umeyama **Sim(3)**，`align_pose_ransac_view_thresh=4`（S=3 时 RANSAC 未启用） |
+
+**其余固定设置**：输入 **532×952**（几何网格同此分辨率，无降采样）；context 视角 **S=3**；
+纹理源 **1920×1080 → 2× crop 重采样 1064×1904**；
 `texture_alpha_mode=GAUSSIAN`；`texture_project_as_base=false`。
 
 三条待确认口径：
@@ -420,9 +513,13 @@ aux 特征，喂进自研的 DPT 风格解码器 `_DA3DPT2DGSDecoder`，由可�
 
 - **重影** —— §二 写明它来自「同一空间多份几何副本」，靠补 SH、加分辨率、加视角都治不了。
   本方案改为逐像素 37 维高斯（含被学习的 xy offset），从结构上减少了「自由位置多副本」的产生条件。
-- **浮岛** —— 游移图元本质是无支撑点被赋予自由位置；逐像素锚定成像网格直接压制。
-  **但注意：本实现没有置信度输出，所以浮岛改善不是靠 mask，而是靠参数化本身**——
-  这一点早期稿写错了，已更正。
+- **浮岛** —— 游移图元本质是无支撑点被赋予自由位置。本实现的抑制力来自两处结构性设计：
+  ① **高斯中心由「解出的相机透视射线 + 预测深度」求交得到**
+  （`get_world_rays_depthsplat`，不是 ray head 的逐像素 ray 场），
+  点因而严格落于各相机透视锥、与成像网格一一对应，不存在"自由漂移的位置"；
+  ② 逐像素输出 xy offset，偏移被网络学习约束在像素邻域内。
+  **注意：不是靠置信度 mask**——本实现没有几何置信度输出，`depth_conf` 存在但未参与筛选
+  （早期稿两处都写错，已更正）。
 - **纹理清晰度** —— §三 已论证「特征图分辨率 532×952 决定了 SH 基色的上限」。
   阶段二从 1064×1904 的重采样图取细节，2×2 档才第一次让「细节」有高于特征图的来源。
 
@@ -468,7 +565,7 @@ PSNR、SSIM、LPIPS**。但有三个限制，使它**不能当固定评测集**�
 
 ## 九、评测口径（不达标就不许报数）
 
-沿用本仓已付出代价换来的纪律，并针对本方案的实际实现补充两条。
+沿用本仓已付出代价换来的纪律（1–4、8 条），并针对本方案的实际实现补充（5–7、9–10 条）。
 
 1. **区域指标必须逐视角定框**，禁止固定 ROI——固定人脸框在 view 8 落在书架上，
    人脸锐度虚高 +180（`da3_human/28_da3_gt_feedforward_plan.md` 批注第 5 条）。
@@ -488,6 +585,14 @@ PSNR、SSIM、LPIPS**。但有三个限制，使它**不能当固定评测集**�
    与什么真值比。否则这个指标没有意义（这也是早期稿把「法向由局部深度估计」写错的连带后果）。
 8. **报视角覆盖**：本仓 32 视角实测只覆盖 252.7° 弧（−147.4°→−40.2° 有 107.3° 无观测），
    缺口段拖影既不算方法失败也不算成功（`FINDINGS.md` §2 注）。
+9. **【本方案特有，必须写】target 指标内含一次 Sim(3) 对齐自由度。**
+   内部仓 `align_gt_poses_to_da3=true`，GT 位姿先经 Umeyama **Sim(3)（含尺度）**
+   对齐进 DA3 帧，target 才参与评分。所以这个数字度量的是「对齐后可达到的重建质量」，
+   **不是「DA3 位姿绝对准确度」**。报数时必须注明「target 已 Sim(3) 对齐」。
+10. **【本方案特有】3 视角时 RANSAC 未启用，外点鲁棒性弱于 ≥4 视角。**
+    `align_pose_ransac_view_thresh=4`，内部仓当前 S=3（§8.1），
+    实际是**无 RANSAC 的 Umeyama**。若将来加视角到 ≥4，对齐质量会变，
+    **不同视角数下的 target 数字不可直接比较**。
 
 ---
 
@@ -511,6 +616,12 @@ PSNR、SSIM、LPIPS**。但有三个限制，使它**不能当固定评测集**�
 
 **A. 内部仓取数（优先）**
 
+✅ **DA3 侧已全部取得**（2026-12-05 补齐，详见 §三「DA3 侧接口约定」与 §8.1）：
+模型档位、backbone 结构、aux 层号、infer_gs、位姿求解链路、射线来源、
+三个坐标系开关、Sim(3) 对齐与 RANSAC 阈值。这一段不再有空白。
+
+仍缺：
+
 1. LoRA 段确切总步数（「500×16」口径）、batch size、梯度累积、rank、插入层、学习率。
 2. **Stage-2 的损失构成与权重**（← 当前最大空白）。
 3. 两阶段学习率、优化器、梯度检查点、DDP 分桶。
@@ -518,6 +629,8 @@ PSNR、SSIM、LPIPS**。但有三个限制，使它**不能当固定评测集**�
 5. 目检的对照基线是哪一版输出（原 DA3 头 / 上一版内部实现 / 无基线）。
 6. 纹理导出格式、布局、接收方读取约定与包体大小。
 7. 是否计划补 **textured-3DGS 光栅器**（当前不存在，只有 gsplat_lgtm 的 2DGS 路径）。
+7b. **`depth_conf` 是否有过尝试**：当前未参与几何筛选，若曾试过并失败，是个值得记录的负结果；
+    若从未试过，是低成本的改进杠杆。
 
 **B. 量化与消融（优先，缺了 §八 只能定性）**
 
@@ -564,7 +677,7 @@ PSNR、SSIM、LPIPS**。但有三个限制，使它**不能当固定评测集**�
 
 ---
 
-## 附录 A、早期稿 11 处机制错误的更正
+## 附录 A、早期稿 14 处机制错误的更正
 
 > 早期稿（2026-12-04）按本仓 DA3 原生 GS 头的结构外推，与内部仓实际 LGTM 实现不符。
 > 此处逐条记录，便于核对与防止旧稿回流。
@@ -582,3 +695,6 @@ PSNR、SSIM、LPIPS**。但有三个限制，使它**不能当固定评测集**�
 | 9 | 「跨视角可见性/遮挡加权聚合到同一 surfel；50 万 surfel」 | **逐视角自投影 + patchify**，每个高斯只属于一个 context 视角，**无跨视角融合**。3 视角 = **1,519,392** 个高斯 | §三、§六 |
 | 10 | 「完全没有 PSNR/SSIM/LPIPS」 | 代码写 `validation_renders/step_*/<scene>/metrics.json`（target/context PSNR/SSIM/LPIPS）；但每步仅 1 batch/1 场景、换场景不同步，**不能当固定评测集**；且 **Stage-1 不记 context_psnr** | §八（8.4） |
 | 11 | 「必须做带纹理 3DGS EWA 对照臂」 | **当前没有 textured-3DGS**。Stage-1 可切 `gsplat_3dgs` 做**无纹理** 3DGS 对照；纹理光栅器只有 `gsplat_lgtm` 的 2DGS 路径 | §四、§八（8.5） |
+| 12 | 「位姿用 DLT + RANSAC 解」 | **加权 homography RANSAC + QL 分解**（`ray_utils.py`）：`_process_ray_pose_estimation` → `get_extrinsic_from_camray`，输出 w2c 再转 c2w。**不是 DLT，也不是点云最小二乘** | §三、§五 |
+| 13 | 「Gaussian 中心 = `t + D·d`，t/d 取自 DA3 ray head 的逐像素 ray 场」 | 实际由 `get_world_rays_depthsplat(coordinates, poses, intrinsics)` 用**解出的相机位姿/内参重算**射线。**ray head 只解位姿，不提供高斯射线** | §三、§五、§8.3 机制解释 |
+| 14 | 未写坐标系来源，隐含假设用 GT 位姿 | `use_context_poses=false` + `use_ray_pose=true` + `align_gt_poses_to_da3=true`：几何建在 **DA3 预测坐标系**；GT 只用于把 target 经 Umeyama **Sim(3)** 对齐进 DA3 帧（`align_pose_ransac_view_thresh=4`，≥4 视角才启用 RANSAC） | §三（DA3 侧接口约定）、§九 第 9–10 条 |
