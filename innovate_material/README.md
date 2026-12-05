@@ -10,7 +10,7 @@
 | 文件 | 主题 | 状态 |
 |---|---|---|
 | `3d_face_enhancement_proposal.md` | 三维人脸增强训练闭环（成果概述 / 三项技术贡献 + 流程设计 / 近景注入归因对照 / 应用价值 / 实施参数附录） | 已优化结构与证据口径，待补完整系统效果及业务事实 |
-| `feedforward_highres_2dgs_proposal.md` | 前馈式高分辨率重建方案（DA3 backbone 冻结 + 自研 `_DA3DPT2DGSDecoder` 出 37 维高斯 + per-Gaussian 2×2 纹理零初始化残差，两阶段训练） | 三段链路已跑通（LoRA 7 数据集 / Stage-1 50k / Stage-2 20k）；**结果以目检为主，per-step metrics 不足以当评测集**；**数据口径（1.6 万组 UE 物体 vs 7 数据集）待与内部仓对齐**；附录 A 记录早期 26 处机制错误更正 |
+| `feedforward_highres_2dgs_proposal.md` | 前馈式高分辨率重建方案（DA3 backbone 冻结 + 自研 `_DA3DPT2DGSDecoder` 出 37 维高斯 + per-Gaussian 2×2 纹理零初始化残差，两阶段训练） | 批量物体 UE 渲染（约 1.6 万组）、8×A100 跑通三段（LoRA / Stage-1 50k / Stage-2 20k）；**目检为主，per-step metrics 不足以当评测集**；人像域数据不足待补；**§五 有 DA3 / LGTM / 自研的三级来源归属表**；附录 A 记录 26 处机制更正 |
 
 ## 写作约定
 
