@@ -63,17 +63,39 @@ echo "📊 [64] 校验产物"
 "$PY" - "$OUT" <<'PYEOF'
 import re, sys
 from pathlib import Path
+
 out = Path(sys.argv[1])
 h = (out / "index.html").read_text(encoding="utf-8")
 srcs = re.findall(r'<img[^>]+src="([^"]+)"', h)
 missing = [s for s in srcs if not (out / s).exists()]
+steps = re.findall(r'<div class="step">([^<]+)</div>\s*<div class="psnr">([\d.]+)<span>', h)
+scn = [s for s in srcs if "scenes" in s]
 tot = sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
+
 print(f"  图片 {len(srcs)} 张，缺失 {len(missing)}")
 if missing:
     print("  ❌", missing[:5])
-print(f"  体积 {tot/1048576:.1f} MB")
-steps = re.findall(r'<div class="step">([^<]+)</div>\s*<div class="psnr">([\d.]+)<span>', h)
+print(f"  场景图 {len(scn)} 张   体积 {tot/1048576:.1f} MB")
 print(f"  阶段 {len(steps)}: " + " ".join(f"{a}={b}" for a, b in steps))
-PYEOF
 
-[ "$rc" = "0" ] && echo "🎉 Done. → $OUT/index.html" || echo "❌ 生成失败"
+# 只查"引用能否解析"会漏掉"整体变少"这一类回归：少图不算缺失。
+# 2026-12-05 就因此把 31 张单场景图缩成 6 张而自检报"缺失 0"。必须核期望数量。
+N_SCENES = 31  # monitor31 fixture 固定 31 个场景
+bad = []
+if len(scn) != N_SCENES:
+    bad.append(f"场景图 {len(scn)} 张，期望 {N_SCENES} 张")
+if len(steps) < 2:
+    bad.append(f"阶段数 {len(steps)}，异常")
+figs = [s for s in srcs if s.startswith("figures/fig") and "scenes" not in s]
+if len(figs) < 5:
+    bad.append(f"汇总图 {len(figs)} 张，期望 5 张")
+if bad:
+    print("  ❌ 数量校验失败：")
+    for b in bad:
+        print(f"     - {b}")
+    sys.exit(1)
+print("  ✅ 数量校验通过")
+PYEOF
+rc=$?
+
+[ "$rc" = "0" ] && echo "🎉 Done. → $OUT/index.html" || echo "❌ 生成失败（见上方数量校验）"

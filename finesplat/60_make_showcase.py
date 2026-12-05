@@ -537,9 +537,10 @@ def curve_note(ck: list[dict]) -> str:
         prev_r2 = sorted(r2, key=lambda c: c["step"])
         rising = len(prev_r2) >= 2 and prev_r2[-1]["psnr"] > prev_r2[-2]["psnr"]
         if gap > 0:
+            # "已超过"只说明续训方向对，不等于还在收敛——末段增量才是收敛状态
             verdict = (f"<b>已超过</b>第 1 轮稳定段末点 {last_r1['tag']} 的 "
                        f"{last_r1['psnr']:.2f} dB（{gap:+.2f} dB），"
-                       f"说明第 2 轮续训方向正确、仍在收敛")
+                       f"说明第 2 轮续训方向正确")
         elif rising:
             verdict = (f"仍低于第 1 轮稳定段末点 {last_r1['tag']} 的 {last_r1['psnr']:.2f} dB"
                        f"（{gap:+.2f} dB），但相比上一个检查点仍在上升，续训有效、尚未追平")
@@ -580,24 +581,30 @@ def curve_note(ck: list[dict]) -> str:
                     f"证据不足以判定为真实进步，暂按待核实处理。")
         parts.append(txt)
 
-    # 收敛速率：看 r2 段（排除 25K 那个不可代表点及其后回落）的增量是否衰减
+    # 收敛速率：看 r2 段的增量趋势。
+    # 判定要按**绝对增量**分档，不能只比相邻两段的大小——+0.07→+0.09 属于噪声级
+    # 波动，若按"回升"口径描述，读者会以为仍在上升通道，而实际已连续四段低于 0.2。
     r2_seq = [c for c in ordered if c["step"] > 25000]
     incs = [(b["step"], b["psnr"] - a["psnr"]) for a, b in zip(r2_seq, r2_seq[1:])]
-    if len(incs) >= 2:
+    if len(incs) >= 3:
         txt = "第 2 轮各段增量：" + "、".join(f"{s//1000}K {d:+.2f}" for s, d in incs)
-        last_d, prev_d = incs[-1][1], incs[-2][1]
-        if len(incs) >= 3 and last_d < prev_d < incs[-3][1]:
-            txt += "，<b>连续两段衰减，增速已明显放缓</b>（收敛的正常特征）。"
-        elif last_d > prev_d:
-            txt += ("，最近一段增量回升，仍在上升通道，尚未进入平台；"
-                    "但该段增幅远小于 35K→40K，不能据此说收敛已停滞。"
-                    if last_d < 1.5 else "，最近一段增量明显回升，仍在快速上升通道。")
-        elif last_d < prev_d and prev_d >= 1.5:
-            txt += (f"，最近一段从 {prev_d:+.2f} 回落到 {last_d:+.2f}，"
-                    f"<b>增速已放缓</b>，是趋向平台的信号，但单点不足以定论，"
-                    f"需看 50K/55K 是否继续收敛。")
+        last_d = incs[-1][1]
+        tail3 = [d for _, d in incs[-3:]]
+
+        if all(d < 0.2 for d in tail3):
+            # 连续三段都低于 0.2 dB：无论谁大谁小，这都是平台期
+            span = incs[-3][0] // 1000
+            txt += (f"，<b>最近三段（{span}K 起）均低于 0.20 dB，已进入平台期</b>。"
+                    f"相邻两段之间的微小起伏（{tail3[0]:+.2f} → {tail3[1]:+.2f} → {tail3[2]:+.2f}）"
+                    f"属于噪声级波动，不构成\"回升通道\"的依据。"
+                    f"继续训练的边际收益已很低，是否续训取决于目标而非曲线。")
+        elif last_d > incs[-2][1] and last_d >= 0.2:
+            txt += (f"，最近一段增量回升到 {last_d:+.2f}，仍在上升通道，尚未进入平台。")
+        elif last_d < 0.2:
+            txt += (f"，最近一段只有 {last_d:+.2f}，增速已明显放缓，"
+                    f"但仅一段不足以判定进入平台，需继续观察。")
         else:
-            txt += "，暂未见稳定的衰减趋势。"
+            txt += f"，最近一段 {last_d:+.2f}，暂未见稳定的衰减趋势。"
         parts.append(txt)
 
 
@@ -837,15 +844,19 @@ def main() -> int:
     # 复用旧图的前提：旧图**画的就是这批阶段**。文件名只由 hash 决定（与排名无关），
     # 所以新增检查点后文件名照样能命中，但图里少画了新阶段——HTML 正文的数字会变成
     # 12 个、图里只有 10 列，读者以为图在支持正文，其实对不上。
-    # 用 manifest 记下画图时的阶段列表，不一致就强制全量重画。
+    # 用 manifest 记下画图时的阶段列表与场景列表，不一致就强制全量重画。
     manifest_f = fdir / "scenes" / "_stages.json"
     stages_now = [c["step"] for c in ck]
     stages_old = None
+    scenes_old = None
     if manifest_f.is_file():
         try:
-            stages_old = json.loads(manifest_f.read_text(encoding="utf-8")).get("steps")
+            _m = json.loads(manifest_f.read_text(encoding="utf-8"))
+            stages_old = _m.get("steps")
+            scenes_old = _m.get("scenes")
         except Exception:
             stages_old = None
+            scenes_old = None
 
     reuse = args.only == "charts" and stages_old == stages_now
     if args.only == "charts" and not reuse:
@@ -860,22 +871,40 @@ def main() -> int:
                 scen.append((i + 1, name, s))
         print(f"[skip] 单场景大图不重画，复用 {len(scen)} 张已有图")
     else:
-        n_det = args.n_scenes_detail
-        if n_det <= 0:
+        # 因 manifest 不一致而重画时，必须按**上次画过的场景集合**重画，而不是退回
+        # --n-scenes-detail 的默认值 6。踩过这个坑：防护逻辑本身对，但重画时只画了 6 张，
+        # 31 张场景图里 25 张从 HTML 消失，页面"图 11 张、缺失 0"看起来还全部正常。
+        if args.n_scenes_detail > 0:
+            n_det = args.n_scenes_detail
+        elif scenes_old:
+            n_det = 0  # manifest 有记录 → 按记录恢复，不按默认值裁剪
+        else:
+            n_det = 0 if args.only == "charts" else args.n_scenes_detail
+
+        if scenes_old:
+            # 按记录的 hash 还原（顺序不重要，后面按 ordered 重排）
+            want = set(scenes_old)
+            pick_idx = [i for i, s in enumerate(ordered) if s in want]
+            if not pick_idx:
+                pick_idx = list(range(len(ordered)))
+        elif n_det <= 0:
             pick_idx = list(range(len(ordered)))
         else:
             half = max(1, n_det // 2)
             pick_idx = list(range(min(half, len(ordered)))) + \
                        list(range(max(0, len(ordered) - half), len(ordered)))
             pick_idx = sorted(set(pick_idx))
+
         for k, i in enumerate(pick_idx, 1):
             s = ordered[i]
             name = fig_scene(ck, s, fdir / "scenes", i + 1, len(ordered), n_frames=args.n_frames)
             scen.append((i + 1, name, s))
             print(f"  [scene] {k}/{len(pick_idx)}  #{i + 1} {short(s)}")
-        # 记录本批单场景图覆盖的阶段，供下次增量判断能否复用
+        # 记录本批单场景图覆盖的阶段与场景，供下次增量判断能否复用
         manifest_f.write_text(
-            json.dumps({"steps": stages_now, "n_frames": args.n_frames}, ensure_ascii=False),
+            json.dumps({"steps": stages_now,
+                        "scenes": sorted(s for _, _, s in scen),
+                        "n_frames": args.n_frames}, ensure_ascii=False),
             encoding="utf-8")
 
     write_csv(ck, scenes, out)
