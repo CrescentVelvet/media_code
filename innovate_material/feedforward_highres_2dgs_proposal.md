@@ -12,7 +12,7 @@
 >   `splatanything/` 与本仓 `FINDINGS.md`。
 > - **设计预期**：标「目标 / 待实测」的，尚无实测。
 >
-> ⚠️ **早期稿（2026-12-04）有 17 处机制错误**，成因是按本仓 DA3 原生 GS 头的结构外推，
+> ⚠️ **早期稿（2026-12-04）有 21 处机制错误**，成因是按本仓 DA3 原生 GS 头的结构外推，
 > 以及未核对 DA3 / LGTM 的实际配置开关。
 > 逐条更正见 **附录 A**。若手上有旧稿，以本文件为准。
 
@@ -82,7 +82,7 @@
 
 一句话：**冻结 DA3 backbone（可选 LoRA 域适配），从第 19/27/33/39 个 block 取 3072 通道
 aux 特征，喂进自研的 DPT 风格解码器 `_DA3DPT2DGSDecoder`，由可训练几何头逐像素输出
-37 维 3D Gaussian 参数，经 gsplat_lgtm 光栅化渲染 context 视图做自监督（阶段一）；
+37 维 3D Gaussian 参数，经 gsplat_2dgs 光栅化渲染 context 视图做自监督（阶段一）；
 随后冻结整条几何分支，只训纹理头——从 2× 重采样的源图 crop 逐视角预测每高斯 2×2 texel，
 以零初始化残差叠加在 SH 基色上输出最终画面（阶段二）。**
 
@@ -117,7 +117,8 @@ aux 特征，喂进自研的 DPT 风格解码器 `_DA3DPT2DGSDecoder`，由可�
 │                   │ 法向由 quat 决定；头本身不输出置信度（conf 走输入特征） │
 │        几何网格 = 输入分辨率 532×952（无 down_ratio 降采样）                │
 │                   │                                                        │
-│   gsplat_lgtm 光栅化 ──▶ 渲染 context 视图 ──▶ 自监督                       │
+│   backend=gsplat_2dgs（rasterization_2dgs，SH 颜色，输出 RGB+ED）           │
+│            ──▶ 渲染 context 视图 ──▶ 自监督                                │
 │   损失：MSE + 0.05·LPIPS + 0.01·渲染深度 L1（中位尺度对齐）                │
 │        + 0.01·depth_offset L1                                             │
 └───────────────────────────────────────────────────────────────────────────┘
@@ -127,12 +128,13 @@ aux 特征，喂进自研的 DPT 风格解码器 `_DA3DPT2DGSDecoder`，由可�
 │ 1920×1080 源图 → 2× 编码器 crop 窗口重采样 → 1064×1904 → patchify          │
 │        │ 逐视角自投影：每个高斯只投回**它所属的那一个 context 视角**        │
 │        ▼                                                                   │
-│ 纹理头（最后一层零初始化）──▶ 每高斯 2×2 texel 残差                        │
-│        │                                                                   │
+│ 纹理头（4,197,388 参数；最后一层零初始化）──▶ 每高斯 2×2 RGB (12 ch)      │
+│        │  无纹理 alpha；texture_alpha_mode=GAUSSIAN                        │
 │ final_color = sampled_texture_color + SH_base_color                        │
 │   （texture_project_as_base=false ⇒ 零纹理残差精确退化为阶段一）           │
 │        │                                                                   │
-│ gsplat_lgtm 光栅器（2DGS 路径；alpha 用高斯自身 opacity × 高斯衰减）        │
+│ backend=gsplat_lgtm（rasterization_2dgs + texture）                        │
+│   α = min(0.999, opacity·exp(−0.5·min(gauss_w_3d, gauss_w_2d)))            │
 │        │                                                                   │
 │  高分辨率输出 ──▶ 监督：context 视图；target 视图只评分不入损失            │
 └────────────────────────────────────────────────────────────────────────────┘
@@ -151,7 +153,7 @@ aux 特征，喂进自研的 DPT 风格解码器 `_DA3DPT2DGSDecoder`，由可�
    `opacity(1) + xy offset(2) + scale(3) + quaternion(4) + SH(27)`。
    法向由**学习的 quaternion 决定**（单位四元数初始化），没有「从局部深度估法向」。
    **几何头本身不输出置信度通道**；但 DA3 的 `depth_conf` 会以 `c/(c+1)` 作为输入特征进入
-   几何头（事实 8-9）——「不输出 conf」与「不使用 conf」是两件事，别混。
+   几何头（§五 内容第 8-9 条）——「不输出 conf」与「不使用 conf」是两件事，别混。
 4. **几何网格就是输入分辨率 532×952，没有降采样。** LGTM 代码里**没有 `down_ratio`**。
    早期稿把本仓 DA3 原生 GS 头 2K OOM 的问题（卡在 Dual-DPT 全分辨率上采样
    `head_utils.py:228` 与 `refinenet1` `dualdpt.py:304`）当成了 LGTM 几何路径的问题，
@@ -207,7 +209,7 @@ aux 特征，喂进自研的 DPT 风格解码器 `_DA3DPT2DGSDecoder`，由可�
 | extrinsics / intrinsics | `use_ray_pose=true` 时由 ray head 解出 | 链路见下方「位姿求解」 |
 | infer_gs | **false** | DA3 原生 GSDPT 头不参与前向——这是「为什么要自研解码器」的直接原因 |
 | 位姿求解 | `_process_ray_pose_estimation` → `get_extrinsic_from_camray` → **加权 homography RANSAC + QL 分解**（`ray_utils.py`） | 输出 **w2c，再转 c2w**；鲁棒性来自 homography 假设 + 加权 + RANSAC 外点剔除，**不是点云最小二乘** |
-| Gaussian 射线 | `get_world_rays_depthsplat(coordinates, poses, intrinsics)` | **用解出的相机位姿/内参重算**，不是 ray head 的逐像素 ray 场（见上文事实 6） |
+| Gaussian 射线 | `get_world_rays_depthsplat(coordinates, poses, intrinsics)` | **用解出的相机位姿/内参重算**，不是 ray head 的逐像素 ray 场（见上文第 6 条） |
 
 **LGTM 侧的三个开关**（决定几何建在哪个坐标系，写材料时容易被忽略但影响所有指标的解读）：
 
@@ -240,7 +242,7 @@ aux 特征，喂进自研的 DPT 风格解码器 `_DA3DPT2DGSDecoder`，由可�
 
 | 历史负结果 | 它否定的是什么 | 本方案如何不重犯 |
 |---|---|---|
-| **I-03**：只把 3DGS 换成 2DGS 重排，22.11 → 21.82 dB（−0.29）；**I-03b** 给 GT 法向（每点唯一、覆盖 65.1%）21.40、逐视角 oracle 21.11，法向净贡献全图 −0.43 / 人脸 −0.81 dB，**该 2DGS 重排路线终止**（`FINDINGS.md` §5.3-septies、§5.3-octies） | 否定的是 **「per-scene 下只换光栅器或只给正确法向」**，几何与未训练属性不变、单改原语 | 本方案**不靠换原语记收益**：图元仍可能是 3DGS（内部仓 Stage-1 可切 `gsplat_3dgs` 做无纹理对照），主改动是「每高斯加纹理 + 两阶段训练」。换光栅器路径只在 gsplat_lgtm 内作为载体，不作为创新点 |
+| **I-03**：只把 3DGS 换成 2DGS 重排，22.11 → 21.82 dB（−0.29）；**I-03b** 给 GT 法向（每点唯一、覆盖 65.1%）21.40、逐视角 oracle 21.11，法向净贡献全图 −0.43 / 人脸 −0.81 dB，**该 2DGS 重排路线终止**（`FINDINGS.md` §5.3-septies、§5.3-octies） | 否定的是 **「per-scene 下只换光栅器或只给正确法向」**，几何与未训练属性不变、单改原语 | 本方案**不靠换原语记收益**：图元仍可能是 3DGS（内部仓 Stage-1 可切 `gsplat_3dgs` 做无纹理对照），主改动是「每高斯加纹理 + 两阶段训练」。光栅化后端只是载体（Stage-1 `gsplat_2dgs`、Stage-2 `gsplat_lgtm`），不作为创新点 |
 | **C-06**：逐场景双分支（低分几何 + 全分纹理 + 焊死 offset）终止 | 否定的是**关 densify、固定点数、缺可增长容量**这套配置（`EXPERIMENT_PLAN.md` L1117） | 本方案是**前馈**，容量由网络权重与纹理预算决定，不靠冻结点数省钱；且几何网格不降采样（532×952 原样） |
 | **LGTM K=4 纹理逐场景小试**：留出增益 +0.992 dB < 普通残差臂 +1.479 dB，且有网格/摩尔纹（`splatanything/EXPERIMENTS.md` 2026-11-24 节） | 否定的是**冻结几何 + 逐场景约 40 步拟合**下纹理的即时收益 | 本方案纹理头是**跨场景训练的网络预测输出**，非逐场景拟合；且用**零初始化残差**做精确退化门（§六「正确性硬门」），先证算子正确再谈收益 |
 | **P0 三项**：SH rest / 504→1008 / 32→50 视角全判 B（`FINDINGS.md` §5.3-bis、`P0_EXPERIMENTS.md`） | 否定的是「加 SH 阶数、加网络输入分辨率、加视角」三条便宜解 | 本方案不动网络输入分辨率、不加视角、**不靠提高 SH 阶数**；改的是「每高斯自带纹理」这一表示维度。注意：本方案仍用 SH（27 通道 = SH degree 2，(2+1)²×3=27）作为基色，只是把细节交给纹理残差 |
@@ -298,7 +300,7 @@ aux 特征，喂进自研的 DPT 风格解码器 `_DA3DPT2DGSDecoder`，由可�
    | SH | 27 | SH **degree 2** 基色系数（(2+1)²=9 每通道 × 3 = 27）；SH0 从输入 RGB 初始化，网络只学残差 |
 
    **几何头不输出置信度通道、没有独立的法向通道、没有「两切向尺度」这种 2DGS 专有参数。**
-   （注：DA3 的 `depth_conf` 是**输入特征**而非本头输出，见事实 8-9。）
+   （注：DA3 的 `depth_conf` 是**输入特征**而非本头输出，见 §五 内容第 8-9 条。）
    法向不是一个被显式回归的量，而是四元数旋转后的某个轴的派生结果。
    这一点对后续「怎么算法向误差」有直接影响（§九 口径）。
 5. **几何网格不降采样。** 输出网格等于输入分辨率 **532×952**。
@@ -359,7 +361,7 @@ aux 特征，喂进自研的 DPT 风格解码器 `_DA3DPT2DGSDecoder`，由可�
   早期稿写的「L1 + SSIM + scale-shift-invariant 深度 + 法向/畸变守门」全部不成立。
 
   > 术语注意：这里的 `depth_offset` 是**深度方向上的偏移量损失**，与几何构建里的
-  > `xy_offset`（亚像素平面偏移，§五 事实 7）不是同一个量。名字像，别混。
+  > `xy_offset`（亚像素平面偏移，§五 内容第 7 条）不是同一个量。名字像，别混。
   > 另注：`xy_offset` **没有任何正则项**——它在 [−0.5, 0.5] px 内是纯自由的，
   > 只靠 `sigmoid` 的界约束。
 
@@ -387,12 +389,24 @@ aux 特征，喂进自研的 DPT 风格解码器 `_DA3DPT2DGSDecoder`，由可�
 
 ## 六、创新点 2：per-Gaussian 2×2 纹理头 + 零初始化残差叠加
 
+### 规格（内部仓实测）
+
+| 项 | 取值 |
+|---|---|
+| 参数量 | **4,197,388** |
+| 输出 | 每 Gaussian **2×2 RGB = 12 通道**（`texture_colors` 形状 [N,3,2,2]） |
+| 纹理 alpha | **无**。`texture_alpha_mode=GAUSSIAN` |
+| 最后一层 | **零初始化** |
+| `texture_project_as_base` | **false** ⇒ 纹理是**零残差** |
+| 纹理源 | `context_supervision`，**1064×1904**（= 532×952 × 2），由 `_scaled_high_crop_from_low_plan` 从 1920×1080 源图按 **2× crop 窗口**重采样 |
+| 逐视角投影 | `_project_texture_colors`：每个 view 用自己的 Gaussians 投回**自己的图**，无跨视角聚合 |
+
 ### 内容
 
-1. **纹理是残差，不是替换。** 光栅化公式为
+1. **纹理是残差，不是替换。** 光栅化公式（`RasterizeToPixels2DGSFwd.cu`）为
 
    ```
-   final_color = sampled_texture_color + SH_base_color
+   final_color = sampled_texture_color + base_color        # base_color = SH 颜色
    ```
 
    纹理头**最后一层零初始化**，`texture_project_as_base=false`。
@@ -403,12 +417,37 @@ aux 特征，喂进自研的 DPT 风格解码器 `_DA3DPT2DGSDecoder`，由可�
    > 实际上恒 RGB **会叠加一层常量色**，不会退化。正确的退化条件是「纹理残差恒为零」，
    > 靠零初始化保证，而不是靠输入恒定色。
 
-2. **没有纹理 alpha。** 当前 `texture_alpha_mode=GAUSSIAN`，alpha 完全沿用
-   **高斯自身 opacity × 高斯衰减**，没有可学习的 alpha 纹理。
-   因此早期稿「先 RGB 后 alpha 两轮」的路线**不是当前实现**，是未来可选方向。
+2. **alpha 不是简单的 opacity × 高斯衰减，而是两个高斯权重的 min。** 实际公式：
+
+   ```
+   α = min(0.999, opacity · exp(−0.5 · min(gauss_weight_3d, gauss_weight_2d)))
+
+   gauss_weight_3d = s.x² + s.y²                 # 射线与平面交点的平面局部 UV 平方和
+   gauss_weight_2d = 2·‖xy_opac − pixel‖²         # 图元二维投影中心到像素的距离平方
+   ```
+
+   三点必须讲清：
+
+   - **两个权重管的不是同一件事。** `gauss_weight_3d = s.x² + s.y²` 是**射线与图元平面的
+     交点**在平面局部坐标下的平方和，衡量"该像素落在盘面内多远"；
+     `gauss_weight_2d = 2‖xy_opac − pixel‖²` 是**图元二维投影中心到该像素**的距离平方，
+     衡量"屏幕上偏了多远"。前者是 2DGS 的平面支撑域，后者是常规 2D 高斯衰减。
+   - **`min` 的语义是「取衰减更强的那一侧」。** 即一个像素必须**同时**满足
+     "落在盘面内"且"靠近屏幕投影中心"，才拿到高 alpha。这对斜视/薄表面有利：
+     平面被拉到掠射角时 `s.x²+s.y²` 会迅速变大，`min` 取到它，
+     图元就不会在极端掠射下铺成一片虚影。这是 2DGS 相对 3DGS 的结构性优势。
+   - ⚠️ **但不要把 `min` 理解成"任何情况下都压 alpha"。** 在投影中心处
+     `gauss_weight_2d ≈ 0`，`min` 会取到 0，此时 alpha **恒为 `min(0.999, opacity)`**，
+     3D 项完全不起作用。也就是说 **`min` 只在 2D 项较大（像素偏离投影中心）时才让 3D 项
+     接管**。实际行为取决于两个权重的相对尺度，不能一概而论。
+   - **`min(0.999, ...)` 的硬上界**：alpha 永不为 1，省掉"完全不透明"的数值边界，
+     代价是**任何单图元都无法 100% 遮挡其后内容**，高覆盖区需靠多层叠加。
+
+   **没有纹理 alpha**：`texture_alpha_mode=GAUSSIAN` 时**根本不采样纹理 alpha 通道**，
+   所以早期稿「先 RGB 后 alpha 两轮」的路线**不是当前实现**，是未来可选方向。
 
 3. **纹理头是逐视角自投影，不是多视角融合。** 每个视角的 Gaussian 投影回
-   **自己的那张源图**，纹理头逐视角预测、逐视角 patchify。
+   **自己的那张源图**（`_project_texture_colors`），纹理头逐视角预测、逐视角 patchify。
    一个 Gaussian 只属于一个 context 视角，**没有跨视角可见性/遮挡加权聚合**。
    3 视角即 3×532×952 = **1,519,392** 个 Gaussian。
 
@@ -417,14 +456,46 @@ aux 特征，喂进自研的 DPT 风格解码器 `_DA3DPT2DGSDecoder`，由可�
    > 若几何略有偏差，纹理会把偏差"固化"成细节。
 
 4. **纹理源是 2× 重采样的 crop，不是任意原始分辨率。**
-   实现路径：1920×1080 源图 → 按 **2× 编码器 crop 窗口**重采样出 **1064×1904** → patchify。
-   这个分辨率选择直接决定了 2×2 是「几乎无损」而 4×4 是「插值放大」（§六「分辨率天花板」）。
+   实现路径（`_scaled_high_crop_from_low_plan`）：1920×1080 源图 → 按 **2× 编码器 crop 窗口**
+   重采样出 **1064×1904**（= 532×952 × 2）→ patchify 成每图元 2×2。
+   这个分辨率选择直接决定了 2×2 是「几乎无损」而 4×4 是「插值放大」（见下方天花板表）。
 
 5. **采样契约必须闭环。** 输入 K、crop、resize、像素中心约定要与编码器一致。
    本仓已踩过一遍：SA 的整数 lifting 中心要求 `grid_sample` 中 `(coord+0.5)/W`，
    漏掉产生约 0.5 px 系统误差；与 LGTM 官方 `project_texture_colors()` 的采样约定
    相差 0.3916（RGB 最大差）。**该差异是采样契约不同，不是 CUDA 转置 bug**
    （`splatanything/EXPERIMENTS.md` 2026-11-24 节、`NOTES.md` §0 投影契约段）。
+
+### 光栅化后端与导出（两阶段不同，容易踩）
+
+| 阶段 | `rasterizer.backend` | 说明 |
+|---|---|---|
+| Stage-1 | **`gsplat_2dgs`** | `rasterization_2dgs`，SH 颜色，输出 **RGB + ED**（ED = 期望深度） |
+| Stage-2 | **`gsplat_lgtm`** | `rasterization_2dgs` **+ texture**，走带纹理的 CUDA 核 |
+
+**导出是两件文件，不是单一 PLY**：
+
+| 文件 | 内容 |
+|---|---|
+| `gaussians_model.ply` | **标准 3DGS** 格式：log scale、logit opacity、wxyz（四元数） |
+| `gaussians_texture.npz` | `texture_colors` [N,3,2,2]、`texture_size`、`num_gaussians`、`sh_degree`、`texture_alpha_mode` 等 |
+
+**没有 atlas**，是 **per-Gaussian 纹理张量**（`[N,3,2,2]`）。
+这一点对下游很关键：普通 3DGS 查看器（SuperSplat 等）读 PLY 只会显示 SH 基色，
+**纹理残差不体现在 PLY 里**；要完整复现必须两个文件一起读，且渲染端要支持
+"采样 per-Gaussian 纹理 + 叠加到 base_color"这条公式。
+【待核实 · 内部仓：接收方是否已有支持该格式的渲染端；npz 的版本兼容约定】
+
+**包体估算**（仅纹理张量，不含 PLY、元数据与压缩）：
+
+| 精度 | 计算 | 大小 |
+|---|---|---|
+| FP16 | 1,519,392 × 12 × 2 B | **≈ 34.8 MiB** |
+| FP32 | 1,519,392 × 12 × 4 B | **≈ 69.6 MiB** |
+
+对照：DA3 原生 610 万高斯的 PLY 是 314 MB（§一）。本方案 151.9 万高斯，
+**纹理张量本身在 35~70 MiB 量级**，不是数量级问题；但**必须与实际精度核对**，
+因为 PLY 里 SH degree 2 本身已占 27 float/高斯。【待核实 · 内部仓：npz 实际 dtype】
 
 ### 分辨率天花板（本方案最该先承认的硬约束）
 
@@ -456,9 +527,11 @@ aux 特征，喂进自研的 DPT 风格解码器 `_DA3DPT2DGSDecoder`，由可�
   差 3.4×），必须同分辨率比或用分频相关（`FINDINGS.md` §5.3-quinquies 口径修正 ①）】
 - **成本边界**：每高斯 2×2 texel；151.9 万高斯（3 视角）时纹理张量规模可算，
   【待实测：纹理头前向 + 反向的显存与耗时，以及 4×4 时的增长曲线】
-- **导出要单独设计**：标准 PLY / SuperSplat 不会自动显示纹理，几何 + 纹理张量 + 元数据
-  需一起导出，普通 PLY 只能另导近似版（`NOTES.md` §0.4 表「渲染/导出」行）。
-  【待核实 · 内部仓：导出格式、纹理布局、接收方读取约定】
+- **导出格式已定，但下游兼容是风险**：`gaussians_model.ply`（标准 3DGS：log scale /
+  logit opacity / wxyz）+ `gaussians_texture.npz`（`texture_colors` [N,3,2,2] 等），
+  **无 atlas、per-Gaussian 纹理张量**。风险在于：通用 3DGS 查看器只读 PLY 时**看不到纹理残差**，
+  显示的只是 SH 基色；完整复现要求渲染端实现"采样纹理 + 叠加 base_color"。
+  【待核实 · 内部仓：接收方是否已有支持该格式的渲染端；npz 版本兼容约定】
 
 ---
 
@@ -509,7 +582,7 @@ aux 特征，喂进自研的 DPT 风格解码器 `_DA3DPT2DGSDecoder`，由可�
 |---|---|---|---|---|---|
 | 0. LoRA 域适配 | 1.6 万组物体 UE 渲染 | DA3 backbone 上的 LoRA（backbone 冻结） | 6× A100，500×16 step | 【待核实 · 内部仓】 | 目检输出点云 |
 | 1. 几何分支 | 同上 | `_DA3DPT2DGSDecoder` + 几何头，**32,328,614（checkpoint 实测）** | 10000 step | MSE + 0.05·LPIPS + 0.01·深度 L1（中位尺度对齐）+ 0.01·depth_offset L1 | 目检渲染 + per-step metrics |
-| 2. 纹理分支 | 同上 | 仅纹理头 | 5000 step | 【待核实 · 内部仓：阶段二损失构成】 | 目检渲染 + per-step metrics |
+| 2. 纹理分支 | 同上 | 仅纹理头，**4,197,388** | 5000 step | 【待核实 · 内部仓：阶段二损失构成】 | 目检渲染 + per-step metrics |
 
 **模型与坐标系配置**（内部仓实测，均已确认）：
 
@@ -560,13 +633,13 @@ aux 特征，喂进自研的 DPT 风格解码器 `_DA3DPT2DGSDecoder`，由可�
   1,519,392，不多不少），且中心 = `解析射线 · refined_depth`（残差仅 ±10%）。
   即**图元数量与成像采样一一对应，位置偏差被 ±10% 兜住**——副本没有生成空间。
 - **浮岛** —— 游移图元本质是无支撑点被赋予自由位置。本实现的抑制力来自
-  **整个参数化的「解析基值 + 有界残差」结构**（§五 事实 7）：
+  **整个参数化的「解析基值 + 有界残差」结构**（§五 内容第 7 条）：
   - 中心：透视射线上 × `depth·exp(0.1·tanh(r))`，偏离 ≤10%；
   - 尺度：等于该深度处的**成像像素尺寸** `d/(f·W)`，残差 ≤4×，再 clamp；
   - 朝向：单位四元数归一。
   三项都有物理量作基值，网络只能"修正"不能"乱跑"，所以不存在无支撑的游离点。
   **这不是靠置信度 mask**——`depth_conf` 只是以 `c/(c+1)` 作为**输入特征**喂给几何头
-  （§五 事实 8-9），不做图元筛选。早期稿在此错了两轮（先写"mask"、后写"没用"），已更正。
+  （§五 内容第 8-9 条），不做图元筛选。早期稿在此错了两轮（先写"mask"、后写"没用"），已更正。
 - **纹理清晰度** —— §三 已论证「特征图分辨率 532×952 决定了 SH 基色的上限」。
   阶段二从 1064×1904 的重采样图取细节，2×2 档才第一次让「细节」有高于特征图的来源。
 
@@ -648,7 +721,7 @@ PSNR、SSIM、LPIPS**。但有三个限制，使它**不能当固定评测集**�
 | # | 创新点 | 本仓证据强度 | 内部仓实测 | 还缺什么 |
 |---|---|---|---|---|
 | 1 | 只冻结 backbone + 自研 `_DA3DPT2DGSDecoder`（blk 19/27/33/39 各 3072 ch，32,328,614 可训）+ 逐像素 37 维高斯头 | **中偏强**（实现细节已由内部仓核对到字段级） | 已训 10000 step + LoRA；目检点云细节↑噪点↓、重影浮岛改善（§8.2） | 阶段一**单独**的固定评测集指标、对照臂、耗时/显存 |
-| 2 | per-Gaussian 2×2 纹理头，**零初始化残差**叠加 SH 基色（`final_color = tex + SH_base`） | **中**（退化门清晰可验；本仓有 LGTM 逐场景负结果作反证） | 已训 5000 step；目检纹理清晰度提升（§8.2） | 纹理 on/off 同协议增益、4×4 对照（§六「分辨率天花板」已指出会被源图分辨率锁死）、导出约定 |
+| 2 | per-Gaussian 2×2 纹理头（**4,197,388** 参数，12 ch 输出，零初始化残差叠加 SH 基色） | **中偏强**（规格已到字段级；退化门清晰可验） | 已训 5000 step；目检纹理清晰度提升（§8.2） | 纹理 on/off 同协议增益、4×4 对照（会被源图分辨率锁死）、下游渲染端支持 |
 | 3 | 两阶段协议（冻结几何，只让纹理梯度回外观） | **中**（C-06 与 LGTM 两条负结果支持该切法） | 三段依次跑通（§8.1） | 缺「跳过阶段一直接训纹理」对照，协议的因果收益未建立 |
 
 > 「本仓证据强度」只反映本仓能否核对，不代表方案成熟度。
@@ -674,10 +747,13 @@ PSNR、SSIM、LPIPS**。但有三个限制，使它**不能当固定评测集**�
 3. 两阶段学习率、优化器、梯度检查点、DDP 分桶。
 4. 6× A100 的由来（为何不是 8 卡）。
 5. 目检的对照基线是哪一版输出（原 DA3 头 / 上一版内部实现 / 无基线）。
-6. 纹理导出格式、布局、接收方读取约定与包体大小。
+6. ✅ 格式已确认：`gaussians_model.ply`（标准 3DGS）+ `gaussians_texture.npz`
+   （`texture_colors` [N,3,2,2]、`texture_size`、`num_gaussians`、`sh_degree`、
+   `texture_alpha_mode` 等），无 atlas。**仍缺**：接收方渲染端支持情况、npz 版本兼容约定、
+   实际包体大小（N ≈ 151.9 万 × 12 float16 可估，但需实测）。
 7. 是否计划补 **textured-3DGS 光栅器**（当前不存在，只有 gsplat_lgtm 的 2DGS 路径）。
 7b. ✅ 已澄清：`depth_conf` **确实在用**，以 `confidence_bounded = c/(c+1)` 作为几何头
-    输入特征（§五 事实 8-9）。**仍待解的问题是**：它只作为输入特征，没有做图元级筛选或
+    输入特征（§五 内容第 8-9 条）。**仍待解的问题是**：它只作为输入特征，没有做图元级筛选或
     loss 加权——是否有过「用 conf 加权深度 loss / 剔除低置信图元」的尝试？那才是提升杠杆。
 
 **B. 量化与消融（优先，缺了 §八 只能定性）**
@@ -725,7 +801,7 @@ PSNR、SSIM、LPIPS**。但有三个限制，使它**不能当固定评测集**�
 
 ---
 
-## 附录 A、早期稿 17 处机制错误的更正
+## 附录 A、早期稿 21 处机制错误的更正
 
 > 早期稿（2026-12-04）按本仓 DA3 原生 GS 头的结构外推，与内部仓实际 LGTM 实现不符。
 > 此处逐条记录，便于核对与防止旧稿回流。
@@ -748,5 +824,9 @@ PSNR、SSIM、LPIPS**。但有三个限制，使它**不能当固定评测集**�
 | 13 | 「Gaussian 中心 = `t + D·d`，t/d 取自 DA3 ray head 的逐像素 ray 场」 | 实际由 `get_world_rays_depthsplat(coordinates, poses, intrinsics)` 用**解出的相机位姿/内参重算**射线。**ray head 只解位姿，不提供高斯射线** | §三、§五、§8.3 机制解释 |
 | 14 | 未写坐标系来源，隐含假设用 GT 位姿 | `use_context_poses=false` + `use_ray_pose=true` + `align_gt_poses_to_da3=true`：几何建在 **DA3 预测坐标系**；GT 只用于把 target 经 Umeyama **Sim(3)** 对齐进 DA3 帧（`align_pose_ransac_view_thresh=4`，≥4 视角才启用 RANSAC） | §三（DA3 侧接口约定）、§九 第 9–10 条 |
 | 15 | 未写解码器通道 | `da3_decoder_channels=256`；stage channels **(256, 512, 1024, 1024)** | §五 |
-| 16 | 未写几何特征注入 | 三项有界化深度特征：`depth_local`（空间标准化 log depth）、`depth_absolute`（`tanh(log_depth/4)`）、`confidence_bounded`（`c/(c+1)`）——**均为几何头输入**，非图元筛选 | §五（事实 8） |
-| 17 | 「深度残差无界 / 尺度是自由三轴」 | 中心残差 `exp(0.1·tanh(r))` **±10%**（resolved config 是 **0.1**，不是 encoder yaml 注释里的 0.20）；尺度基值 `d/(f·W)` 等、残差 `exp(ln4·tanh)` **±4×** 后 clamp [1e-10, 0.1]；xy offset `sigmoid−0.5` ∈ [−0.5, 0.5] px **且无正则**——**全部是「解析基值 + 有界残差」**，这是浮岛/重影改善的真正机制 | §五（事实 7）、§8.3 |
+| 16 | 未写几何特征注入 | 三项有界化深度特征：`depth_local`（空间标准化 log depth）、`depth_absolute`（`tanh(log_depth/4)`）、`confidence_bounded`（`c/(c+1)`）——**均为几何头输入**，非图元筛选 | §五（内容第 8 条） |
+| 17 | 「深度残差无界 / 尺度是自由三轴」 | 中心残差 `exp(0.1·tanh(r))` **±10%**（resolved config 是 **0.1**，不是 encoder yaml 注释里的 0.20）；尺度基值 `d/(f·W)` 等、残差 `exp(ln4·tanh)` **±4×** 后 clamp [1e-10, 0.1]；xy offset `sigmoid−0.5` ∈ [−0.5, 0.5] px **且无正则**——**全部是「解析基值 + 有界残差」**，这是浮岛/重影改善的真正机制 | §五（内容第 7 条）、§8.3 |
+| 18 | 未写纹理头规格 | 纹理头 **4,197,388** 参数，输出 **每 Gaussian 2×2 RGB = 12 通道**（`texture_colors` [N,3,2,2]） | §六（规格表）、§8.1 |
+| 19 | 「alpha = 高斯自身 opacity × 高斯衰减」 | 实际是 `α = min(0.999, opacity·exp(−0.5·min(gauss_weight_3d, gauss_weight_2d)))`，其中 `gauss_weight_3d = s.x²+s.y²`（射线-平面交点平面 UV）、`gauss_weight_2d = 2‖xy_opac − pixel‖²`。**取 min 意味着像素须同时落在盘面内且靠近投影中心**；掠射时 3D 项变大被取到、抑制虚影。注意 `gauss_weight_2d≈0`（投影中心）时 min 取 0，3D 项不生效 | §六（内容 2）、架构图 |
+| 20 | 「Stage-1 用 gsplat_lgtm 光栅化」 | **Stage-1 用 `gsplat_2dgs`**（`rasterization_2dgs`，SH 颜色，输出 RGB+ED）；**Stage-2 才用 `gsplat_lgtm`**（+texture）。两阶段后端不同 | §三（架构图）、§六（光栅化后端表） |
+| 21 | 「导出格式待核实 / 可能用 atlas」 | 已确认：**两个文件**——`gaussians_model.ply`（标准 3DGS：log scale / logit opacity / wxyz）+ `gaussians_texture.npz`（`texture_colors` [N,3,2,2]、`texture_size`、`num_gaussians`、`sh_degree`、`texture_alpha_mode`）。**无 atlas，是 per-Gaussian 纹理张量** | §六（导出表） |
