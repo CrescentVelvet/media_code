@@ -102,6 +102,8 @@ HOLD=2 PREP=stretch wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/umvp/02_run
 | `28_merge_fair.py` | 合并 umvp env / mvp env 两段结果 → `fair_704_final.json` |
 | `29_make_charts.py` | 4 张图（曲线 / 均值柱 / 胜率矩阵 / U-MVP vs MVP 差） |
 | `30_make_posters.py` | 从四宫格视频抽第 108 帧作 PPT 海报 |
+| `31_probe_input_views.py` | 视角数/gs 扫查：补帧有没有害、改 gs 能不能少补（16 例实测） |
+| `32_check_dup_gaussians.py` | 重复高斯审计：补帧副本是否产出逐位相同的高斯 |
 | `pget.py` | 多线程分块下载器（大文件慢速场景） |
 
 > 内插视频与四方对比的完整用法见 **`ORBIT_VIDEO.md`**。
