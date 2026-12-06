@@ -140,26 +140,35 @@ nvidia-smi dmon -s um -d 5 -f "$BASE/dmon/1a_r2.csv" &
 DMON=$!
 cd "$REPO"
 
+# resume 断言必须只认**本次运行**新增的日志行。
+# 旧版 `tee -a` 追加到同一个 53MB 日志，而断言 grep 全文件 → 立刻命中上次
+# 从 25000 恢复的旧记录，导致"以为从 110K 起、实际没验证"的静默放行（2026-12-06 修正）。
+# 做法：记录启动前行数作为基线，断言只看基线之后的内容。
+LOG_LINES_BEFORE=$(wc -l < "$LOG" 2>/dev/null || echo 0)
+echo "日志基线行数: $LOG_LINES_BEFORE（断言只看这之后的新增行）"
+tail_new() { tail -n +$((LOG_LINES_BEFORE + 1)) "$LOG" 2>/dev/null; }
+
 env WANDB_MODE=offline OMP_NUM_THREADS=12 \
     "$PYTRAIN" -m torch.distributed.run --nproc_per_node 8 --master_port 29519 \
     train_stage3.py --config "$YAML/1a_r2_120k.yaml" > >(tee -a "$LOG") 2>&1 &
 TRAIN=$!
 trap 'echo "SIGTERM: 转给 trainer（由它/周期 ckpt 兜底）"; kill -TERM $TRAIN 2>/dev/null' TERM
 
-# ④ resume 断言：4 分钟内日志必须确认从**本次起点**恢复（不再写死 25000）
-echo "等待 trainer 打印 resume 信息..."
+# ④ resume 断言：4 分钟内日志必须确认从**本次起点**恢复
+#    只看 LOG_LINES_BEFORE 之后的新增行，避免命中旧日志里的历史 resume 记录。
+echo "等待 trainer 打印 resume 信息（只认基线后的新增行）..."
 OK=0
 for i in $(seq 1 24); do
-  if grep -aq "Resumed optimizer and lr_scheduler from" "$LOG" 2>/dev/null; then OK=1; break; fi
+  if tail_new | grep -aq "Resumed optimizer and lr_scheduler from"; then OK=1; break; fi
   kill -0 $TRAIN 2>/dev/null || break   # trainer 已死就别等了
   sleep 10
 done
 if [ "$OK" != "1" ]; then
-  echo "RESUME_ASSERT_FAIL: 4 分钟内未见 Resumed optimizer 日志"
+  echo "RESUME_ASSERT_FAIL: 4 分钟内未见【本次新增】的 Resumed optimizer 日志"
   kill -TERM $TRAIN 2>/dev/null; sleep 5; kill -KILL $TRAIN 2>/dev/null
   exit 1
 fi
-RSRC=$(grep -a -A1 "Resumed optimizer and lr_scheduler from" "$LOG" | tail -1 | tr -d ' ')
+RSRC=$(tail_new | grep -a -A1 "Resumed optimizer and lr_scheduler from" | tail -1 | tr -d ' ')
 WANTNAME=$(basename "$LAST")
 case "$RSRC" in
   *"$WANTNAME"*) echo "  OK resume 来源 = $RSRC（期望 $WANTNAME）";;
@@ -225,14 +234,16 @@ fi
 
 echo ""
 echo "===== [3] 结果核验 $(date -Is) ====="
-STEPS=$(grep -a -oE "For[a-z]*d step: +[0-9]+" "$LOG" 2>/dev/null \
+# 同样只看本次新增行：旧日志最后一步是 110900，若 grep 全文件会把这次的空跑
+# 误判成"跑到 110900"，掩盖真实失败（2026-12-06 修正）。
+STEPS=$(tail_new | grep -a -oE "For[a-z]*d step: +[0-9]+" \
         | grep -oE "[0-9]+" | sort -n | tail -1)
-SAVED=$(grep -a -oE "Saved checkpoint at step [0-9]+" "$LOG" 2>/dev/null \
+SAVED=$(tail_new | grep -a -oE "Saved checkpoint at step [0-9]+" \
         | grep -oE "[0-9]+" | sort -n | tail -1)
 CKN=$(ls "$CK"/ckpt_*.pt 2>/dev/null | wc -l)
 LASTN=$(ls "$CK"/ckpt_*.pt 2>/dev/null | sort | tail -1)
-OOM=$(grep -acE "CUDA out of memory" "$LOG" 2>/dev/null); OOM=${OOM:-0}
-NAN=$(grep -acE "(loss|Loss|total).{0,24}(nan|NaN|inf|Inf)" "$LOG" 2>/dev/null); NAN=${NAN:-0}
+OOM=$(tail_new | grep -acE "CUDA out of memory"); OOM=${OOM:-0}
+NAN=$(tail_new | grep -acE "(loss|Loss|total).{0,24}(nan|NaN|inf|Inf)"); NAN=${NAN:-0}
 echo "trainer rc=$RC"
 echo "终步=${STEPS:-0} 日志末次保存=${SAVED:-none} ckpt文件数=$CKN 最新=$LASTN"
 echo "OOM=$OOM NaN/Inf行=$NAN"
