@@ -68,20 +68,28 @@ grep -q "\[stage1c-w5\]" "$REPO/train_stage3.py" || fail "1-a trainer 缺 [stage
 [ -f "$MC/canada_h100/51_stage1_ctxfit_all_job.bash" ] || fail "缺 51 号评测脚本"
 [ -f "$FSDIR/52_diag_render_quality.py" ] || fail "缺 52 号诊断脚本"
 
-# ② 起点断言：最新 ckpt 必须是 25000，且是带训练状态的完整 ckpt
+# ② 起点断言：最新 ckpt 必须是带训练状态的完整 ckpt，且步数 == 期望起点
+#    RESUME_FROM=空 → 自动取目录内最新（默认，2026-12-06 起 110K 中断续训用）
+#    RESUME_FROM=<step> → 显式指定，防"以为从 110K 起实际从别处起"
 LAST=$(ls "$CK"/ckpt_[0-9]*.pt 2>/dev/null | grep -v _ema | sort | tail -1)
-[ "$LAST" = "$CK/ckpt_0000000000025000.pt" ] || fail "最新 ckpt 不是 25000: $LAST"
-"$PYGEN" - "$LAST" <<'PYEOF'
+[ -n "$LAST" ] || fail "目录内没有 ckpt: $CK"
+if [ -n "${RESUME_FROM:-}" ]; then
+  WANT=$(printf "%s/ckpt_%016d.pt" "$CK" "$RESUME_FROM")
+  [ "$LAST" = "$WANT" ] || fail "最新 ckpt 不是指定的 $RESUME_FROM: $LAST"
+fi
+START_STEP=$(basename "$LAST" .pt | grep -oE '[0-9]{5,}')
+"$PYGEN" - "$LAST" "$START_STEP" <<'PYEOF'
 import sys, torch
 ck = torch.load(sys.argv[1], map_location="cpu", weights_only=True)
+want = int(sys.argv[2])
 need = {"model", "ema", "optimizer", "lr_scheduler", "param_update_step"}
 missing = need - set(ck.keys())
 assert not missing, f"ckpt 缺键: {missing}"
-assert ck["param_update_step"] == 25000, \
-    f"param_update_step={ck['param_update_step']} != 25000"
-print("  OK 起点 ckpt 完整，param_update_step=25000")
+assert ck["param_update_step"] == want, \
+    f"param_update_step={ck['param_update_step']} != 文件名步数 {want}"
+print(f"  OK 起点 ckpt 完整，param_update_step={want}")
 PYEOF
-[ $? = 0 ] || fail "25K ckpt 结构断言失败"
+[ $? = 0 ] || fail "起点 ckpt 结构断言失败"
 
 # ③ yaml：官方配置 + stop_steps=120000（与 train_steps 相同 = 跑满官方计划）
 "$PYGEN" - <<'PYEOF'
@@ -138,7 +146,7 @@ env WANDB_MODE=offline OMP_NUM_THREADS=12 \
 TRAIN=$!
 trap 'echo "SIGTERM: 转给 trainer（由它/周期 ckpt 兜底）"; kill -TERM $TRAIN 2>/dev/null' TERM
 
-# ④ resume 断言：4 分钟内日志必须确认从 25000 恢复
+# ④ resume 断言：4 分钟内日志必须确认从**本次起点**恢复（不再写死 25000）
 echo "等待 trainer 打印 resume 信息..."
 OK=0
 for i in $(seq 1 24); do
@@ -152,9 +160,10 @@ if [ "$OK" != "1" ]; then
   exit 1
 fi
 RSRC=$(grep -a -A1 "Resumed optimizer and lr_scheduler from" "$LOG" | tail -1 | tr -d ' ')
+WANTNAME=$(basename "$LAST")
 case "$RSRC" in
-  *ckpt_0000000000025000.pt*) echo "  OK resume 来源 = $RSRC";;
-  *) echo "RESUME_ASSERT_FAIL: 恢复来源不是 25000: $RSRC"
+  *"$WANTNAME"*) echo "  OK resume 来源 = $RSRC（期望 $WANTNAME）";;
+  *) echo "RESUME_ASSERT_FAIL: 恢复来源不是 $WANTNAME: $RSRC"
      kill -TERM $TRAIN 2>/dev/null; sleep 5; kill -KILL $TRAIN 2>/dev/null
      exit 1;;
 esac
