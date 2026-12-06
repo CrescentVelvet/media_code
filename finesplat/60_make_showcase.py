@@ -549,6 +549,17 @@ def curve_note(ck: list[dict]) -> str:
                        f"（{gap:+.2f} dB），且相比上一个检查点没有上升，续训收益存疑")
         parts.append(f"第 2 轮续训至 {last_r2['tag']} 为 {last_r2['psnr']:.2f} dB，{verdict}。")
 
+        # 曲线出现反转时，"末点"和"峰值"是两个不同答案，不能默认末点最好。
+        # 2026-12-07 踩到：100K 是峰值 19.951，但末点 110K 只有 19.926，
+        # 若只报"续训至 110K 为 19.93"，读者会以为 110K 是最佳权重。
+        peak_r2 = max(prev_r2, key=lambda c: c["psnr"])
+        if peak_r2["step"] != last_r2["step"] and peak_r2["psnr"] - last_r2["psnr"] >= 0.005:
+            parts.append(
+                f"<b>注意：最优检查点是 {peak_r2['tag']}（{peak_r2['psnr']:.3f} dB），"
+                f"不是末点 {last_r2['tag']}（{last_r2['psnr']:.3f} dB，"
+                f"低 {peak_r2['psnr'] - last_r2['psnr']:.3f}）</b>。"
+                f"曲线已过峰值，交付权重应取 {peak_r2['tag']}。")
+
     # 大跳必须与 25K 的"孤立高点"区分开，否则会重蹈把不可信高值当结论的错。
     # 判定依据不是跳幅大小，而是**多个独立质量维度是否同向改善**：
     # corr（结构相关性）、SSIM、LPIPS 三者都变好 = 渲染确实更像 GT，不是口径漂移。
@@ -587,17 +598,34 @@ def curve_note(ck: list[dict]) -> str:
     r2_seq = [c for c in ordered if c["step"] > 25000]
     incs = [(b["step"], b["psnr"] - a["psnr"]) for a, b in zip(r2_seq, r2_seq[1:])]
     if len(incs) >= 3:
-        txt = "第 2 轮各段增量：" + "、".join(f"{s//1000}K {d:+.2f}" for s, d in incs)
+        txt = "第 2 轮各段增量：" + "、".join(
+            f"{s//1000}K {d:+.2f}" if abs(d) >= 0.005 else f"{s//1000}K {d:+.3f}"
+            for s, d in incs)
         last_d = incs[-1][1]
         tail3 = [d for _, d in incs[-3:]]
 
         if all(d < 0.2 for d in tail3):
-            # 连续三段都低于 0.2 dB：无论谁大谁小，这都是平台期
-            span = incs[-3][0] // 1000
-            txt += (f"，<b>最近三段（{span}K 起）均低于 0.20 dB，已进入平台期</b>。"
-                    f"相邻两段之间的微小起伏（{tail3[0]:+.2f} → {tail3[1]:+.2f} → {tail3[2]:+.2f}）"
-                    f"属于噪声级波动，不构成\"回升通道\"的依据。"
-                    f"继续训练的边际收益已很低，是否续训取决于目标而非曲线。")
+            # 连续三段都低于 0.2 dB。但"低于 0.2"有两种完全相反的性质，必须分开措辞：
+            #   (a) 全是微小正增量 → 饱和/平台期，还在涨但涨不动
+            #   (b) 末尾转负且跌幅扩大 → 已触顶回落，属于过拟合，不能再叫"平台期"
+            # 2026-12-07 就踩到过：100K→105K→110K 为 −0.01 / −0.02，若只按"低于 0.2"
+            # 判定，会写成"仍在平台期、边际收益低"，掩盖"已经开始变差"这个更关键的事实。
+            neg_tail = [d for d in tail3 if d < 0]
+            if len(neg_tail) >= 2 and tail3[-1] < tail3[-2]:
+                peak_i = max(range(len(ordered)), key=lambda i: ordered[i]["psnr"])
+                peak = ordered[peak_i]
+                peak_tag = peak["tag"]
+                txt += (f"，<b>但曲线已在 {peak_tag} 触顶回落</b>：最近三段为 "
+                        f"{tail3[0]:+.03f} → {tail3[1]:+.03f} → {tail3[2]:+.03f}，"
+                        f"末段跌幅还在扩大。这不是平台期，是<b>过拟合下降段</b>——"
+                        f"PSNR 峰值锁定在 {peak_tag}（{peak['psnr']:.3f} dB），"
+                        f"之后的检查点不应作为交付权重。")
+            else:
+                span = incs[-3][0] // 1000
+                txt += (f"，<b>最近三段（{span}K 起）均低于 0.20 dB，已进入平台期</b>。"
+                        f"相邻两段之间的微小起伏（{tail3[0]:+.2f} → {tail3[1]:+.2f} → {tail3[2]:+.2f}）"
+                        f"属于噪声级波动，不构成\"回升通道\"的依据。"
+                        f"继续训练的边际收益已很低，是否续训取决于目标而非曲线。")
         elif last_d > incs[-2][1] and last_d >= 0.2:
             txt += (f"，最近一段增量回升到 {last_d:+.2f}，仍在上升通道，尚未进入平台。")
         elif last_d < 0.2:
