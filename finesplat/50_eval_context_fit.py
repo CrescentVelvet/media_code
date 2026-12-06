@@ -111,8 +111,19 @@ def corr_t(a, b) -> float:
     return float((a @ b) / d) if d > 0 else 0.0
 
 
-def render_split(model, mcfg, frames, scene_dir, idx, dev):
+def render_split(model, mcfg, frames, scene_dir, in_idx, out_idx, dev):
     """对给定帧索引做一次前向，返回渲染与 GT（都在归一化后的同一场景帧里）。
+
+    参数分开是**必须的**（2026-12-06 修正）：
+      in_idx  : 喂给模型、用来提高斯的视角（context）
+      out_idx : 被渲染并与 GT 比的视角（ctx 自重建时 = in_idx；tgt 留出时 = target）
+
+    旧版只有一个 idx，tgt 分支把 target 帧同时当输入和渲染目标，实际变成了
+    **自重建**（模型已经"看过"这些图），比真正的留出视角虚高约 0.81 dB。
+    本机 vs 服务器同一 65K ckpt 曾差 0.79 dB 就是这一处造成的。
+
+    归一化参考系按官方 `_normalize_poses_to_input_frame`：只用 **输入相机**
+    建 avg frame，被渲染相机跟随同一变换。
 
     返回 (raw_render, gt, per_view_psnr, diag)。raw 未 clamp。
     """
@@ -127,33 +138,41 @@ def render_split(model, mcfg, frames, scene_dir, idx, dev):
     w = int(mcfg.data.get("resize_w", h))
     crop = bool(mcfg.data.get("square_crop", True))
 
-    imgs, intr = [], []
-    for i in idx:
-        t, k = _load_frame_image_and_intrinsics(frames[i], scene_dir, h, w,
-                                                crop, "lanczos")
-        imgs.append(t)
-        intr.append(k)
-    im = torch.stack(imgs)
-    kk = torch.from_numpy(np.array(intr, dtype=np.float32))
-    c2w = _w2c_stack_to_c2w([frames[i] for i in idx])
+    def load(idx):
+        imgs, intr = [], []
+        for i in idx:
+            t, k = _load_frame_image_and_intrinsics(frames[i], scene_dir, h, w,
+                                                    crop, "lanczos")
+            imgs.append(t)
+            intr.append(k)
+        return (torch.stack(imgs),
+                torch.from_numpy(np.array(intr, dtype=np.float32)),
+                _w2c_stack_to_c2w([frames[i] for i in idx]))
+
+    im_in, kk_in, c2w_in = load(in_idx)
+    if list(in_idx) == list(out_idx):
+        im_out, kk_out, c2w_out = im_in, kk_in, c2w_in
+    else:
+        im_out, kk_out, c2w_out = load(out_idx)
 
     # 与官方逐行等价：归一化只依赖"输入相机"，被渲染相机同变换
-    w2a = torch.inverse(_build_avg_camera_frame(c2w))
-    c2w_n = torch.matmul(w2a.unsqueeze(0), c2w)
+    w2a = torch.inverse(_build_avg_camera_frame(c2w_in))
+    in_n = torch.matmul(w2a.unsqueeze(0), c2w_in)
+    out_n = torch.matmul(w2a.unsqueeze(0), c2w_out).clone()
     scale = 1.0 / (float(mcfg.data.get("scene_scale", 1.0))
-                   * c2w_n[:, :3, 3].abs().max())
-    c2w_n[:, :3, 3] *= scale
+                   * in_n[:, :3, 3].abs().max())
+    in_n[:, :3, 3] *= scale
+    out_n[:, :3, 3] *= scale
 
-    inp = {"image": im[None].to(dev), "fxfycxcy": kk[None].to(dev),
-           "c2w": c2w_n[None].to(dev)}
-    # 渲染同一批相机：把 target 也设成这批（模型只从 inp 提高斯，tgt 只提供渲染相机）
-    tgt = {"image": im[None].to(dev), "fxfycxcy": kk[None].to(dev),
-           "c2w": c2w_n[None].to(dev)}
+    inp = {"image": im_in[None].to(dev), "fxfycxcy": kk_in[None].to(dev),
+           "c2w": in_n[None].to(dev)}
+    tgt = {"image": im_out[None].to(dev), "fxfycxcy": kk_out[None].to(dev),
+           "c2w": out_n[None].to(dev)}
 
     with torch.no_grad():
         out = model(inp, tgt)
     raw = out["render"][0].detach().float()
-    gt = im.to(dev).float()
+    gt = im_out.to(dev).float()
     if not torch.isfinite(raw).all():
         raise RuntimeError("渲染含 %d 个非有限值" % int((~torch.isfinite(raw)).sum()))
 
@@ -320,16 +339,19 @@ def main() -> int:
         ctx_r = ctx[: args.n_ctx_render] if args.n_ctx_render else ctx
         print("\n[%d/%d] %s  ctx=%d tgt=%d" % (k, len(ids), sid[:12], len(ctx_r), len(tgt)))
 
-        # ---- context 视角（模型输入的那些图）自行渲染
+        # ---- context 视角（模型输入的那些图）自行渲染：输入=渲染，真正的自一致性
         d = os.path.join(args.out, sid, "ctx")
-        raw_c, gt_c, d_c = render_split(model, mcfg, frames, scene_dir, ctx_r, dev)
+        raw_c, gt_c, d_c = render_split(model, mcfg, frames, scene_dir,
+                                        ctx_r, ctx_r, dev)
         save_pngs(raw_c, gt_c, d)
         if save_sheets:
             save_sheet(raw_c, gt_c, os.path.join(args.out, "_sheets", sid[:12] + "_ctx.png"))
 
-        # ---- held-out target（原协议，作对照）
+        # ---- held-out target：输入仍是 context，只有**渲染相机**换成 target。
+        # 旧版把 target 也当输入，等于自重建，虚高约 0.81 dB（2026-12-06 修正）
         d2 = os.path.join(args.out, sid, "tgt")
-        raw_t, gt_t, d_t = render_split(model, mcfg, frames, scene_dir, tgt, dev)
+        raw_t, gt_t, d_t = render_split(model, mcfg, frames, scene_dir,
+                                        ctx_r, tgt, dev)
         save_pngs(raw_t, gt_t, d2)
         if save_sheets:
             save_sheet(raw_t, gt_t, os.path.join(args.out, "_sheets", sid[:12] + "_tgt.png"))
