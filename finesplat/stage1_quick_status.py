@@ -120,15 +120,17 @@ def trend_split(vals, lower_is_better, tol_abs=0.0, tol_rel=0.0):
     """
     if len(vals) < 2:
         return ("", C.GRY), ("", C.GRY)
-    tol = max(tol_abs, abs(vals[-2]) * tol_rel)
 
-    def judge(d):
+    def judge(d, base):
+        tol = max(tol_abs, abs(base) * tol_rel)
         if abs(d) <= tol:
             return "=", C.YEL
         better = (d < 0) if lower_is_better else (d > 0)
         return ("↓" if d < 0 else "↑"), (C.GRN if better else C.RED)
 
-    return judge(vals[-1] - vals[0]), judge(vals[-1] - vals[-2])
+    # 整段的容差基准取首箱（跨度大，基准必须是起点），末档取次末箱。
+    return (judge(vals[-1] - vals[0], vals[0]),
+            judge(vals[-1] - vals[-2], vals[-2]))
 
 
 def bar(pct, width=22):
