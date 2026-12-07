@@ -73,15 +73,39 @@ def find_run(ckpt_dir: Path) -> Path:
     raise RuntimeError("%s 没有 succeeded 的 run_*" % ckpt_dir)
 
 
+def step_tag(step: int) -> str:
+    """步数 → 短标签。5000 → "5K"，7500 → "7.5K"（不许把 7500 截成 7K）。"""
+    if step % 1000 == 0:
+        return "%dK" % (step // 1000)
+    return "%.1fK" % (step / 1000.0)
+
+
+def parse_step(ckpt_dir: Path, rep: dict) -> int:
+    """取这一档的训练步数。
+
+    **优先用 report.json 里的 `step`**（评测器从权重里读出来写的，权威）；
+    目录名只作兜底，且正则不能用 `\\d{5,}`——1-b 从 0 起算，5K 的目录名是
+    `ckpt_5000_ema`，只有 4 位数字。2026-12-07 就因此把整页标签写成
+    「1-b 0K」：5 位下限匹配失败 → step=0 → tag = "0K"。
+    """
+    s = rep.get("step")
+    if isinstance(s, int) and s > 0:
+        return s
+    m = re.search(r"(\d+)", ckpt_dir.name)
+    return int(m.group(1)) if m else 0
+
+
 def load_stage(ckpt_dir: Path, tag: str | None = None) -> dict:
     """读一份评测产物成统一结构（与 60 号的 ck dict 同 schema，可直接喂它的出图函数）。"""
     run = find_run(ckpt_dir)
     rep = json.loads((run / "report.json").read_text(encoding="utf-8"))
-    m = re.search(r"(\d{5,})", ckpt_dir.name)
-    step = int(m.group(1)) if m else 0
+    step = parse_step(ckpt_dir, rep)
+    if step <= 0:
+        raise RuntimeError("%s 既没有 report.json 的 step，目录名也解析不出步数"
+                           % ckpt_dir.name)
     return {
         "label": ckpt_dir.name, "step": step,
-        "tag": tag or ("%dK" % (step // 1000)),
+        "tag": tag or step_tag(step),
         "run": run,
         "psnr": rep["mean"]["psnr"], "ssim": rep["mean"]["ssim"],
         "lpips": rep["mean"]["lpips"], "n": rep["n_scenes"],
@@ -108,6 +132,36 @@ def discover_1b(ob: Path) -> list[dict]:
             out.append(load_stage(d))
         except RuntimeError as e:
             print("[skip] %s: %s" % (d.name, e))
+    out.sort(key=lambda r: r["step"])
+    return out
+
+
+def load_ctx(ob: Path) -> list[dict]:
+    """读 58 号 ctx 扫描（输入 2/4/6 视角、target 固定 8 留出视角）。
+
+    ⚠️ 与 `50_eval_context_fit.py` 的 ctx **同名不同义**：
+    50 号的 ctx 是「输入=渲染=context」的自重建，58 号的 ctx6 才是主口径
+    （= 6v 主评测的同一个 eval_one_scene）。这里读 58 号，所以 ctx6 的数值
+    与报告 mean.psnr 逐位相同，可用作自一致检查。
+    """
+    out, base = [], ob / "ctxscan"
+    if not base.is_dir():
+        return out
+    for d in sorted(base.iterdir()):
+        sp = d / "summary.json"
+        if not d.is_dir() or not sp.exists():
+            continue
+        try:
+            s = json.loads(sp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if "per_ctx" not in s:
+            continue
+        m = re.search(r"(\d+)", d.name)
+        step = int(s["step"]) if isinstance(s.get("step"), int) else (
+            int(m.group(1)) if m else 0)
+        out.append({"step": step, "tag": step_tag(step), "per_ctx": s["per_ctx"],
+                    "summary": s})
     out.sort(key=lambda r: r["step"])
     return out
 
@@ -158,11 +212,12 @@ def fig_curve_1b(ck: list[dict], base: dict | None, flat: float, out: Path) -> N
 
     ax.set_xlabel("1-b 训练步数（从 0 重新计数，不是 1-a 的步数）", fontsize=11)
     ax.set_ylabel("PSNR (dB)", fontsize=11)
-    ax.set_title("1-b 换表示后的 held-out 精度：31 场景 / 6 输入视角 / 8 留出视角",
+    n_sc = len(ck[0]["per_scene"]) if ck and ck[0].get("per_scene") else 0
+    ax.set_title("1-b 换表示后的 held-out 精度：%d 场景 / 6 输入视角 / 8 留出视角" % n_sc,
                  fontsize=13, pad=12)
     ax.grid(alpha=0.25, ls=":")
     ax.set_xticks(steps)
-    ax.set_xticklabels(["%dK" % (s // 1000) for s in steps])
+    ax.set_xticklabels([step_tag(s) for s in steps])
     ax.legend(loc="lower right", frameon=False, fontsize=9.5)
     lo = min(psnr + ([base["psnr"]] if base else []) + ([flat] if math.isfinite(flat) else []))
     hi = max(psnr + ([base["psnr"]] if base else []))
@@ -227,7 +282,7 @@ def fig_metric_compare(ck: list[dict], base: dict | None, out: Path) -> None:
                         ha="center", fontsize=8.5)
         ax.set_title(nm, fontsize=11.5)
         ax.set_xticks(steps)
-        ax.set_xticklabels(["%dK" % (s // 1000) for s in steps], fontsize=9)
+        ax.set_xticklabels([step_tag(s) for s in steps], fontsize=9)
         ax.grid(alpha=0.22, ls=":")
     axes[0].set_ylabel("指标值", fontsize=10)
     if base is not None:
@@ -405,7 +460,7 @@ def write_html(ck: list[dict], base: dict | None, flat: float, scenes: list[str]
     for fn, title, note in [
         ("fig1_psnr_curve_1b.png", "① 1-b 轨迹与 1-a 120K 起点",
          "红色虚线是 1-b 的初始化来源（1-a 120K）。1-b 的步数从 0 重新计数，"
-         "**不能与 1-a 的步数放在同一条时间轴上比较**；图上蓝色数字是绝对 PSNR，"
+         "<b>不能与 1-a 的步数放在同一条时间轴上比较</b>；图上蓝色数字是绝对 PSNR，"
          "下方小字是与起点的差。"),
         ("fig2_delta_per_scene_1b.png", "② 逐场景与起点的差值（换表示的分裂风险）",
          "均值差值很小时，这张图才能看出是否「一部分场景变好、另一部分变差」。"
@@ -425,7 +480,7 @@ def write_html(ck: list[dict], base: dict | None, flat: float, scenes: list[str]
     if (out / "figures" / "fig4_overview_grid.jpg").exists():
         blocks += f"""
       <section>
-        <h2>④ 31 个场景总览（GT 与 1-b 各档并排）</h2>
+        <h2>④ {len(scenes)} 个场景总览（GT 与 1-b 各档并排）</h2>
         <img class="wide" src="figures/fig4_overview_grid.jpg" alt="overview">
         <p class="note">{len(ck) + 1} 个阶段（GT + {len(ck)} 档），每行折行排列，"
         每块左侧标注该场景的首末阶段 PSNR。</p>
@@ -438,7 +493,7 @@ def write_html(ck: list[dict], base: dict | None, flat: float, scenes: list[str]
         nbetter = sum(1 for s in scenes if last["per_scene"][s] > base["per_scene"][s])
         d_txt = (f"1-b {last['tag']} 相对 1-a 120K 起点 <b>{d:+.3f} dB</b>"
                  f"（{abs(d):.3f} dB，{rel}于起点），"
-                 f"31 个场景中 <b>{nbetter}</b> 个优于起点。")
+                 f"{len(scenes)} 个场景中 <b>{nbetter}</b> 个优于起点。")
 
     html = f"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
@@ -447,7 +502,7 @@ def write_html(ck: list[dict], base: dict | None, flat: float, scenes: list[str]
 <style>{CSS}</style></head><body><div class="wrap">
 <header>
   <h1>FineSplat Stage-1 <b>1-b</b> 换表示评测</h1>
-  <div class="sub">4 高斯/patch + depth/offset + SH1 · DL3DV 480P · 31 场景零样本留出集 · 6 输入 / 8 留出视角</div>
+  <div class="sub">4 高斯/patch + depth/offset + SH1 · DL3DV 480P · {len(scenes)} 场景零样本留出集 · 6 输入 / 8 留出视角</div>
   <div class="meta">{meta}</div>
 </header>
 
@@ -636,7 +691,25 @@ def main() -> int:
     meta = ("评测阶段：%s；权重：训练集群 EMA 导出（本机 3090 重放）；"
             "1-b 起点 = 1-a 120K，步数从 0 重计"
             % " / ".join("1-b " + c["tag"] for c in ck))
-    write_html(ck, base, flat, scenes, scen, [], out, meta)
+
+    # ctx 扫描（58 号口径）。ctx6 = 主口径，可与 report 的 psnr 自一致核对。
+    ctxs = load_ctx(ob)
+    if ctxs:
+        print("[info] ctx 扫描:", [(c["tag"], sorted(c["per_ctx"])) for c in ctxs])
+        bystep = {c["step"]: c for c in ck}
+        for c in ctxs:
+            main_psnr = bystep.get(c["step"], {}).get("psnr")
+            c6 = c["per_ctx"].get("ctx6", {}).get("psnr_mean")
+            if main_psnr is not None and c6 is not None:
+                if abs(c6 - main_psnr) > 1e-4:
+                    print("  ⚠️  %s ctx6=%.6f ≠ 主评测 psnr=%.6f，口径可能变了"
+                          % (c["tag"], c6, main_psnr))
+                else:
+                    print("  ✅ %s ctx6 与主评测 psnr 逐位一致（%.6f）" % (c["tag"], c6))
+    else:
+        print("[warn] 没有 ctxscan，页面第五节将为空")
+
+    write_html(ck, base, flat, scenes, scen, ctxs, out, meta)
 
     print("[done] %s" % out)
     print("       index.html / metrics_summary.csv / figures/")
