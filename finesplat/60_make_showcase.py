@@ -21,6 +21,7 @@ import argparse
 import base64
 import csv
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -46,7 +47,7 @@ FIG_TITLES = {
     "fig2_per_scene.png": "② 逐场景对比（最差 / 最好各 10 个）",
     "fig3_ctx_convergence.png": "③ 输入视角数与精度：模型确实在用多视角信息",
     "fig5_improve_hist.png": "④ 增益分布：多少场景真正变好",
-    "fig4_overview_grid.png": "⑤ 31 个场景总览（GT 与各阶段并排）",
+    "fig4_overview_grid.jpg": "⑤ 31 个场景总览（GT 与各阶段并排，折行放大单图）",
 }
 
 
@@ -321,34 +322,97 @@ def fig_ctx(ctxs: list[dict], out: Path) -> None:
     plt.close(fig)
 
 
-def fig_overview(ck: list[dict], scenes: list[str], out: Path, view: int = 0, cell: int = 128) -> None:
+def _cjk_font_file() -> Path | None:
+    """给 PIL 用的中文字体文件路径（matplotlib 的族名在 PIL 里用不了）。
+
+    WSL 与 Windows 原生两种跑法都要覆盖：同一份脚本在 /mnt/c 下看得到
+    C:/Windows/Fonts，在 Windows 里则应直接用 C:/Windows/Fonts。
+    """
+    cands = [
+        "/mnt/c/Windows/Fonts/msyh.ttc",
+        "C:/Windows/Fonts/msyh.ttc",
+        "/mnt/c/Windows/Fonts/simhei.ttf",
+        "C:/Windows/Fonts/simhei.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    ]
+    for c in cands:
+        if Path(c).exists():
+            return Path(c)
+    return None
+
+
+def fig_overview(ck: list[dict], scenes: list[str], out: Path, view: int = 0,
+                 cell: int = 0, per_row: int = 6) -> None:
+    """31 场景总览：每场景一块，块内按 per_row 折行，避免 26 列被压成 48px 小图。
+
+    为什么不用 matplotlib 的 subplots：26 个阶段并排时，页面宽 1260px 意味着每张图
+    只有约 48px，加 dpi 也救不了（dpi 只增加像素、不增加页面上的物理宽度）。
+    唯一出路是减少横向列数 → 折行。这里直接拼一张大图，逐像素控制，避免
+    subplots 的 spacing 把本来就小的图再挤掉一圈。
+    """
     labels = ["GT"] + [c["tag"] for c in ck]
     ncol = len(labels)
     dirs = {c["tag"]: scene_dirs(c["run"]) for c in ck}
     base = scene_dirs(ck[0]["run"])
     ordered = sorted(scenes, key=lambda s: ck[-1]["per_scene"][s])
 
-    fig, axes = plt.subplots(len(ordered), 1, figsize=(ncol * cell / 110 + 2.0,
-                                                       len(ordered) * cell / 110),
-                              squeeze=False)
+    per_row = max(2, min(per_row, ncol))
+    n_block_rows = math.ceil(ncol / per_row)
+
+    cap_h = 26          # 每张小图下方的阶段名
+    gap = 14            # 场景块之间的间隔
+    label_w = 210       # 左侧场景编号/名称/首末 PSNR
+    pad = 12
+    # 图片总宽对齐页面 content 宽（1260 - 左右 padding 64 = 1196px）：
+    # 超出会被浏览器缩小，格子再大也白搭。这里按目标宽度反推 cell，
+    # 保证 1 张图像素 ≈ 1 个屏幕像素，不浪费也不缩水。
+    target_w = 1196
+    auto_cell = max(96, (target_w - label_w - pad * 2) // per_row)
+    cell = cell if cell > 0 else auto_cell
+    block_w = per_row * cell
+    block_h = n_block_rows * (cell + cap_h)
+
+    head_h = 34         # 顶部总标题占位（不占位会压到第一块的第一行图）
+    W = label_w + block_w + pad * 2
+    H = pad * 2 + head_h + len(ordered) * (block_h + gap)
+
+    canvas = Image.new("RGB", (W, H), "white")
+    font_file = _cjk_font_file()
+    from PIL import ImageDraw, ImageFont
+    f_cap = ImageFont.truetype(str(font_file), 19) if font_file else ImageFont.load_default()
+    f_lab = ImageFont.truetype(str(font_file), 21) if font_file else ImageFont.load_default()
+    draw = ImageDraw.Draw(canvas)
+
+    first, last = ck[0], ck[-1]
     for i, s in enumerate(ordered):
+        y0 = pad + head_h + i * (block_h + gap)
         ims = [Image.open(base[s] / "target" / f"{view}.png").convert("RGB")]
-        ims += [Image.open(dirs[c["tag"]][s] / "rendering" / f"{view}.png").convert("RGB") for c in ck]
-        canvas = Image.new("RGB", (cell * ncol, cell), "white")
-        for j, im in enumerate(ims):
-            canvas.paste(im.resize((cell, cell), Image.LANCZOS), (j * cell, 0))
-        ax = axes[i][0]
-        ax.imshow(canvas)
-        ax.set_xticks([])
-        ax.set_yticks([])
-        ps = " ".join(f"{c['tag']}={c['per_scene'][s]:.1f}" for c in (ck[0], ck[-1]))
-        ax.set_ylabel(f"#{i + 1}  {short(s)}\n{ps}", fontsize=max(5.0, cell / 20),
-                      rotation=0, ha="right", va="center", labelpad=cell / 2.4)
-    axes[0][0].set_title("   |   ".join(labels) +
-                         f"     （31 场景 · 第 {view} 个留出视角 · 由差到好排序）", fontsize=11.5)
-    fig.tight_layout(rect=(0, 0, 1, 0.995))
-    fig.savefig(out / "fig4_overview_grid.png", dpi=190)
-    plt.close(fig)
+        ims += [Image.open(dirs[c["tag"]][s] / "rendering" / f"{view}.png").convert("RGB")
+                for c in ck]
+        for j, (lab, im) in enumerate(zip(labels, ims)):
+            r, cidx = divmod(j, per_row)
+            x = pad + label_w + cidx * cell
+            y = y0 + r * (cell + cap_h)
+            canvas.paste(im.resize((cell, cell), Image.LANCZOS), (x, y))
+            tw = draw.textlength(lab, font=f_cap)
+            draw.text((x + (cell - tw) / 2, y + cell + 2), lab, fill="#4a5560", font=f_cap)
+
+        # 左侧：排名 + 场景 + 首末阶段 PSNR
+        ps = f"{first['tag']} {first['per_scene'][s]:.1f} → {last['tag']} {last['per_scene'][s]:.1f}"
+        draw.text((pad + label_w - 18, y0 + block_h / 2 - 26), f"#{i + 1}",
+                  fill=C_MAIN, font=f_lab, anchor="ra")
+        draw.text((pad + label_w - 18, y0 + block_h / 2 + 2), short(s),
+                  fill="#3b454e", font=f_lab, anchor="ra")
+        draw.text((pad + label_w - 18, y0 + block_h / 2 + 28), ps,
+                  fill="#7c868f", font=f_cap, anchor="ra")
+
+    draw.text((pad, 6), f"31 个场景总览 · 第 {view} 个留出视角 · 由差到好排序 · "
+                        f"每行 {per_row} 个阶段（共 {ncol} 个，折 {n_block_rows} 行）",
+              fill=C_MAIN, font=f_lab)
+    # 存 JPEG 而非 PNG：这张是 31 块 × 5 行照片拼图，PNG 要 30MB 以上，页面滚动就卡；
+    # q92 视觉无损（无文字大色块边缘），体积降到 1/4。
+    canvas.save(out / "fig4_overview_grid.jpg", quality=92, subsampling=0, optimize=True)
 
 
 def fig_improve(ck: list[dict], scenes: list[str], out: Path) -> None:
@@ -716,6 +780,10 @@ def write_html(ck: list[dict], ctxs: list[dict], figs: list[Path],
             note = curve_note(ck)
         elif fp.name == "fig3_ctx_convergence.png":
             note = ctx_note(ctxs)
+        elif fp.name.startswith("fig4_overview_grid"):
+            note = (f'<p class="note">{len(ck) + 1} 个阶段（GT + {len(ck)} 档）按每行 6 个折行排列，'
+                    f'每块左侧标注该场景的首末阶段 PSNR。'
+                    f'折行是为了让单图看得清——若 {len(ck) + 1} 列并排，页面宽 1196px 下每张只剩 ~45px。</p>')
         blocks += f"""
       <section>
         <h2>{FIG_TITLES.get(fp.name, fp.name)}</h2>
@@ -844,7 +912,10 @@ def main() -> int:
     ap.add_argument("--ob", default="/home/velvet/output/stage1_eval_local", help="评测输出根")
     ap.add_argument("--out", default="/mnt/d/output/results/finesplat_results/20261204_stage1_showcase")
     ap.add_argument("--view", type=int, default=0, help="总览网格用第几个留出视角")
-    ap.add_argument("--cell", type=int, default=128)
+    ap.add_argument("--cell", type=int, default=0,
+                    help="总览图单个小图边长；0=按页面宽与 --per-row 自动算（推荐）")
+    ap.add_argument("--per-row", type=int, default=6,
+                    help="总览图每行放几个阶段，超出折到下一行（默认 6，26 阶段折 5 行）")
     ap.add_argument("--n-scenes-detail", type=int, default=6, help="单场景大图出具数量（0=全部）")
     ap.add_argument("--n-frames", type=int, default=3, help="单场景大图取几帧（首/中/尾，默认 3）")
     ap.add_argument("--only", default="all",
@@ -876,7 +947,7 @@ def main() -> int:
     fig_ctx(ctxs, fdir)
     fig_improve(ck, scenes, fdir)
     # 总览网格要读 PNG 拼图，比较重；但它是"新增阶段最直观的证据"，必须每次更新
-    fig_overview(ck, scenes, fdir, view=args.view, cell=args.cell)
+    fig_overview(ck, scenes, fdir, view=args.view, cell=args.cell, per_row=args.per_row)
 
     ordered = sorted(scenes, key=lambda s: ck[-1]["per_scene"][s])
     scen = []
@@ -951,7 +1022,7 @@ def main() -> int:
 
     figs = [fdir / n for n in ("fig1_psnr_curve.png", "fig2_per_scene.png",
                                "fig3_ctx_convergence.png", "fig5_improve_hist.png",
-                               "fig4_overview_grid.png") if (fdir / n).exists()]
+                               "fig4_overview_grid.jpg") if (fdir / n).exists()]
 
     meta = (f"{len(scenes)} 个场景 × 8 个留出视角；"
             f"评测阶段：{' / '.join(c['tag'] for c in ck)}；"
