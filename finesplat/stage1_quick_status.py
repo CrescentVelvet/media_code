@@ -107,17 +107,28 @@ def recent_bins(pairs, last_step, width, n=3):
     return out
 
 
-def trend_arrow(vals, better_is_lower, tol_ratio=0.01):
-    """返回 (箭头, 颜色, 是否变好)。比较末值与次末值。"""
+def trend_split(vals, lower_is_better, tol_abs=0.0, tol_rel=0.0):
+    """整段（首→末）与末档（次末→末）分开判，返回 [(箭头, 颜色), (箭头, 颜色)]。
+
+    这里以前是单箭头、只比末两档、且 loss/psnr 共享一个 1% 相对阈值（旧
+    trend_arrow）。后果是「0.1917 → 0.0875 → 0.0885」这种整段降 54%、末档升
+    1.1% 的行只显示一个红 ↑，被读成「loss 在上升」；同一次里 psnr 末档 −0.168
+    又因 1% 阈值（0.19 dB）判成 '='，一行里两个指标互相打脸。
+
+    现在两段各判各的，阈值按指标给：loss 用相对（--tol-loss-pct），psnr 用
+    绝对 dB（--tol-psnr-db）。理由见 2026-12-07 的 39 号报告问题。
+    """
     if len(vals) < 2:
-        return "", C.GRY, None
-    a, b = vals[-2], vals[-1]
-    d = b - a
-    tol = abs(a) * tol_ratio
-    if abs(d) <= tol:
-        return "=", C.YEL, None
-    better = (d < 0) if better_is_lower else (d > 0)
-    return ("↓" if d < 0 else "↑"), (C.GRN if better else C.RED), better
+        return ("", C.GRY), ("", C.GRY)
+    tol = max(tol_abs, abs(vals[-2]) * tol_rel)
+
+    def judge(d):
+        if abs(d) <= tol:
+            return "=", C.YEL
+        better = (d < 0) if lower_is_better else (d > 0)
+        return ("↓" if d < 0 else "↑"), (C.GRN if better else C.RED)
+
+    return judge(vals[-1] - vals[0]), judge(vals[-1] - vals[-2])
 
 
 def bar(pct, width=22):
@@ -163,6 +174,11 @@ def main():
     ap.add_argument("--ckpt-every", type=int, default=5000)
     ap.add_argument("--trend-bins", type=int, default=3)
     ap.add_argument("--trend-width", type=int, default=2000)
+    ap.add_argument("--tol-loss-pct", type=float, default=1.0,
+                    help="loss 趋势容差（相对百分比）；箱均值噪声约 1%%")
+    ap.add_argument("--tol-psnr-db", type=float, default=0.05,
+                    help="psnr 趋势容差（绝对 dB）；不能用相对百分比，"
+                         "18dB 的 1%%=0.19dB 会把真实的 0.17dB 变化藏掉")
     ap.add_argument("--window", type=int, default=0,
                     help="末段均值窗口，0 表示取 trend-width")
     ap.add_argument("--ctx-tgt-tol", type=float, default=0.5)
@@ -249,19 +265,30 @@ def main():
     print("%s   %s" % (col("💾 存档", C.B), "  ·  ".join(ck) if ck else "-"))
 
     # ── 📉 loss / 📈 psnr：最近 N 个分箱 ──
-    for label, pairs, lower_better, digits, unit in (
-            ("📉 loss", losses, True, 4, ""),
-            ("📈 psnr", psnrs, False, 3, "  训练集")):
+    # emoji 是指标身份（loss 越小越好），不表示方向；方向一律看箭头。
+    # 箭头分「整段」「末档」两段给，避免把整段下降读成上升。
+    for label, pairs, lower_better, digits, unit, (ta, tr) in (
+            ("📉 loss", losses, True, 4, "", (0.0, a.tol_loss_pct / 100.0)),
+            ("📈 psnr", psnrs, False, 3, "  训练集", (a.tol_psnr_db, 0.0))):
         bins = recent_bins(pairs, last, a.trend_width, a.trend_bins)
         if not bins:
             print("%s   -" % col(label, C.B))
             continue
         vals = [b[2] for b in bins]
-        arrow, c, _ = trend_arrow(vals, lower_better)
-        seq = col(" → ".join("%.*f" % (digits, v) for v in vals), c)
+        (ga, gc), (la, lc) = trend_split(vals, lower_better, ta, tr)
+        pct = 100.0 * (vals[-1] - vals[0]) / abs(vals[0]) if vals[0] else 0.0
+        seq = col(" → ".join("%.*f" % (digits, v) for v in vals), gc)
         span = col("[每 %s 步]" % "{:,}".format(a.trend_width), C.GRY)
-        print("%s   %s  %s  %s%s" % (
-            col(label, C.B), seq, col(arrow, c), span, col(unit, C.GRY)))
+        # 整段箭头后面带上总变化幅度，否则「0.1917 → 0.0885」的方向要靠自己算
+        bits = [seq]
+        if len(vals) >= 2:
+            bits.append(col(la, lc) + "末档")
+        if ga:
+            bits.append(col("%s 整段 %+.1f%%" % (ga, pct), gc))
+        bits.append(span)
+        if unit:
+            bits.append(col(unit.strip(), C.GRY))
+        print("%s   %s" % (col(label, C.B), "  ".join(bits)))
 
     # ── 🔬 评测曲线：末 3 点 + 峰值 ──
     if a.curve and os.path.exists(a.curve):
