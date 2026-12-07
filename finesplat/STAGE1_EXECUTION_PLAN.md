@@ -426,11 +426,34 @@ W1/W2 可分别准备修复，但 W4 依赖可靠判定与环境；不得用正�
 |---|---|---|
 | 三段单卡冒烟 | 已有日志，见对齐记录 | 证明运行链，不代表正式初始化、batch、8 卡或效果通过 |
 | 长训对齐问题 | WorkBuddy 修复中 | 本文不覆盖或提前关闭对齐记录中的问题 |
-| 通用 a/b 启动 | `stage1ab_launch.sh` + `configs/stage1/` | 初始化、恢复、停止步数等能力须以修复后实测为准 |
+| 通用 a/b 启动 | 1-a：`../canada_h100/35`(首轮)/`37`(续训)；1-b：**`../canada_h100/38`** | 1-b 脚本 2026-12-07 就位，前置断言已干测通过；尚未正式长训 |
+| 阶段进度报告 | 1-a：`../canada_h100/36`；1-b：**`../canada_h100/39`** | 只读，不占 GPU |
 | c 适配 | `stage1c_setup.py` + `patches/2xplat_stage1c_offset.patch` | 依赖、完整权重加载与梯度仍须复验 |
 | H100 测速 | `../canada_h100/18_stage1_speedtest_job.bash` | 当前随机初始化/单卡结果不能直接作为正式预算 |
-| 每个 checkpoint 自动评测 | **待实现并验收** | 有保存功能不等于有评测队列 |
-| 历史 17/22 训练入口 | `../canada_h100/17_finesplat_train.sh`、`22_train.sh` | 只支持 Stage-2/e2e，不用于本计划 |
+| 每个 checkpoint 自动评测 | 51 号（`--views`/`CKPT_DIR`/`OUT` 参数化，`SKIP_DONE` 增量）+ 52 号诊断 | 已接入 37/38 号 watchdog（每 10 分钟扫卡 0，余量 <18GiB 跳过） |
+| 历史 17/22 训练入口 | `../canada_h100/17_finesplat_train_job.bash`、`22_train.sh` | 只支持 Stage-2/e2e，不用于本计划 |
+
+### 1-a / 1-b 脚本状态（2026-12-07）
+
+| 阶段 | 训练入口 | 报告 | 状态 |
+|---|---|---|---|
+| 1-a | 35（R1 首轮）/ 37（续训，`RESUME_FROM` 可配） | 36 | **已完成 120K**（job 201397428，rc=0、120000 步、OOM=0、NaN=0、25 ckpt） |
+| 1-b | **38**（`stop_steps=85000`，官方语义 12 项断言） | **39** | 脚本就位、前置干测通过；**未启动** |
+| 1-c | 待写 | 待写 | 依赖 1-b 85K ckpt |
+
+1-b 与 1-a 的实质差异（38 号已逐项断言）：`class_name=model.mvp_offset.MVPModel`、
+`gaussians_per_patch=4`、`sh_degree=1`、`scale_bias=-5.5137`、`opacity_bias=4.0`、
+`resume_ckpt` → 1-a 120K ckpt、`reset_training_state=true`（只取权重、不继承优化器）。
+
+**头转换不需要预转换文件**：`mvp_offset.MVPModel.load_state_dict` 会在加载时调
+`_expand_gaussian_head`（移植自 FineSplat `src/model/stage1.py:1094-1162`），
+把 224 行（16 高斯/patch×14，SH0）改成 92 行（4 高斯/patch×23，SH1），
+并写入 `_image_offset_version` 标记。已转换 ckpt 再次加载会直通。
+2026-12-07 干测实测：`missing=0 unexpected=0 marker=1`、转换后权重全有限。
+
+| 项目 | 状态 / 入口 | 使用限制 |
+|---|---|---|
+| 三段单卡冒烟 | 已有日志，见对齐记录 | 证明运行链，不代表正式初始化、batch、8 卡或效果通过 |
 
 机器运维和提交参数见 [H100 README](../canada_h100/README.md)。通用训练/评测逻辑放
 `finesplat/`，H100 目录仅放提交薄壳。改动在本机提交，用户 push、服务器 pull 后运行。

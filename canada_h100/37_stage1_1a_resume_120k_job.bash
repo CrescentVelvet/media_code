@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH --job-name=stage1_1a_r2_120k
-#SBATCH --partition=h100a011
+#SBATCH --partition=uae-h100
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=8
 #SBATCH --cpus-per-task=12

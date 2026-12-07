@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH --job-name=s1_ctxfit_all
-#SBATCH --partition=h100a011
+#SBATCH --partition=uae-h100
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --gres=gpu:1
