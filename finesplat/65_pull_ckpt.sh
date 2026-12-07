@@ -23,33 +23,51 @@ DEST="${5:-${DEST:-/mnt/d/output/model/finesplat}}"
 PART="$DEST/.part_$OUTNAME"
 mkdir -p "$DEST" "$PART"
 
-SIZE=$(ssh -n -o BatchMode=yes h100 "stat -c%s $REMOTE" 2>/dev/null)
-if [ -z "$SIZE" ]; then echo "❌ 取不到远端大小（检查 ssh 主机名与路径）"; exit 1; fi
+# ⚠️ 这一步也要重试。链路对 h100 是**时通时断**（banner exchange / connection reset
+# 轮着来），单次 stat 失败很常见；2026-12-07 就因此把一次完整可用的下载判成
+# "取不到远端大小"直接退出，断点续传连第一块都没开始下。
+# 12 次重试×2s 覆盖了本机实测的最大中断时长（约 20s）。
+SIZE=""
+for _a in $(seq 1 12); do
+    SIZE=$(ssh -n -o BatchMode=yes -o ConnectTimeout=15 h100 "stat -c%s $REMOTE" 2>/dev/null)
+    case "$SIZE" in ''|*[!0-9]*) SIZE=""; sleep 2 ;; *) break ;; esac
+done
+if [ -z "$SIZE" ]; then
+    echo "❌ 取不到远端大小（已重试 12 次；检查 ssh 主机名与路径）"
+    exit 1
+fi
 N=$(((SIZE + CH - 1) / CH))
 echo "远端 $SIZE bytes  chunk=$CH  并发=$PAR  共 $N 块"
 
 done_n=$(find "$PART" -name 'c.*' -size ${CH}c 2>/dev/null | wc -l)
 echo "已完成 $done_n / $N，断点续传"
 
-fetch_chunk() {
-    local i="$1" o l a sz out
-    o=$((i * CH)); l=$CH
-    if [ $((o + l)) -gt "$SIZE" ]; then l=$((SIZE - o)); fi
-    out="$PART/c.$i"
-    if [ -s "$out" ] && [ "$(stat -c%s "$out")" -eq "$l" ]; then return 0; fi
-    for a in 1 2 3 4 5 6 7 8 9 10 11 12; do
-        ssh -n -o BatchMode=yes -o Compression=no -o ConnectTimeout=15 h100 \
-            "dd if=$REMOTE bs=64k skip=$((o / 65536)) count=$(((l + 65535) / 65536)) 2>/dev/null" \
-            > "$out" 2>/dev/null
-        sz=$(stat -c%s "$out" 2>/dev/null || echo 0)
-        if [ "$sz" -eq "$l" ]; then return 0; fi
-        rm -f "$out"; sleep 1
-    done
-    echo "FAIL $i"
-    return 1
-}
-export -f fetch_chunk
-export PART CH SIZE REMOTE
+# ⚠️ 不要用 `export -f` + `xargs bash -c`：本会话环境变量极多（工具注入的
+# PATH/PYTHON*/代理等上百个），`export -f` 会把整份函数与 env 塞进每个子进程的
+# 环境块，触发 `xargs: environment is too large for exec`，731 块一块都没下。
+# 改为写一个独立 worker 脚本，参数走位置参数、环境用 `env -i` 清空后只留必需项。
+WORKER="$PART/.worker.sh"
+cat > "$WORKER" <<'WORKER_EOF'
+#!/usr/bin/env bash
+# 单块拉取 worker：$1=块号。参数全部从位置参数/文件读取，不依赖父进程环境。
+i="$1"
+PART="$2"; CH="$3"; SIZE="$4"; REMOTE="$5"
+o=$((i * CH)); l=$CH
+if [ $((o + l)) -gt "$SIZE" ]; then l=$((SIZE - o)); fi
+out="$PART/c.$i"
+if [ -s "$out" ] && [ "$(stat -c%s "$out")" -eq "$l" ]; then exit 0; fi
+for a in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    ssh -n -o BatchMode=yes -o Compression=no -o ConnectTimeout=15 h100 \
+        "dd if=$REMOTE bs=64k skip=$((o / 65536)) count=$(((l + 65535) / 65536)) 2>/dev/null" \
+        > "$out" 2>/dev/null
+    sz=$(stat -c%s "$out" 2>/dev/null || echo 0)
+    if [ "$sz" -eq "$l" ]; then exit 0; fi
+    rm -f "$out"; sleep 1
+done
+echo "FAIL $i"
+exit 1
+WORKER_EOF
+chmod +x "$WORKER"
 
 TODO=/tmp/todo_$$.txt
 : > "$TODO"
@@ -61,7 +79,13 @@ for i in $(seq 0 $((N - 1))); do
 done
 todo=$(wc -l < "$TODO")
 echo "本次需拉 $todo 块"
-[ "$todo" -gt 0 ] && xargs -P "$PAR" -I{} bash -c 'fetch_chunk {}' < "$TODO"
+# ⚠️ `env -i` 必须套在 **xargs 自己**外面，不能只套在被它 fork 的 bash 上。
+# 本会话有 251 个环境变量（30KB），xargs 启动时会把这整份环境带给每个子进程，
+# 在 fork 阶段就报 `environment is too large for exec`，子进程里再 env -i 来不及。
+# 2026-12-07 两次踩到：第一次是 export -f 装箱，第二次是 env -i 位置不对。
+# 清空后只保留 ssh 必需的 PATH 与 HOME（HOME 用于读 ~/.ssh/config 与私钥）。
+[ "$todo" -gt 0 ] && env -i PATH=/usr/bin:/bin HOME="$HOME" \
+    xargs -P "$PAR" -I{} bash "$WORKER" {} "$PART" "$CH" "$SIZE" "$REMOTE" < "$TODO"
 rm -f "$TODO"
 
 got=0

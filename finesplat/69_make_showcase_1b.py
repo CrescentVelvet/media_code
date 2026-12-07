@@ -1,0 +1,647 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""69 号：1-b（gpp4 + SH1）本机主评测汇报页。
+
+## 与 60 号的分工（不要合并）
+
+60 号是 **1-a 专用**：它的曲线里硬编码了 `SUSPECT_STEPS={25000}`、
+`R1_R2_BOUNDARY=25000`（1-a 的 r1/r2 两轮短训分界），这些前提在 1-b 上不存在。
+1-b 是**跨阶段初始化**（从 1-a 120K 起，reset_training_state=True），只有一个阶段
+序列，且当前只有 5K 一档。把 1-b 塞进 60 号会让那些常量变成错误语义。
+
+所以本脚本只重写"页面组织"，**出图函数全部复用 60 号已验收的实现**
+（`fig_overview` 手写 PIL 拼版、`fig_scene` 单场景对照、`scene_dirs` 索引、
+`scene_png_name` 命名），不复制一份出图逻辑——两套出图代码一定会漂移。
+
+## 本脚本独有的一件事：把 1-a 120K 作为起点基线并进同一张曲线
+
+1-b 的 5K 是从 1-a 120K 转换初始化后训出来的。**单独看 1-b 5K 的绝对 PSNR 说不了
+任何事**，必须与"起点"对比才知道换表示（16 高斯/patch + SH0 → 4 高斯/patch + SH1）
+之后是掉还是涨。故支持 `--baseline-out` 指定 1-a 的评测输出根，把 120K 那档
+以灰点形式并入曲线，并在所有差值列里以它为参照。
+
+## 用法
+
+    python 69_make_showcase_1b.py \
+        --ob /home/velvet/output/stage1_eval_local_1b \
+        --baseline-out /home/velvet/output/stage1_eval_local \
+        --baseline-label ckpt_120000_ema \
+        --out /mnt/d/output/results/finesplat_results/20261207_stage1_1b_showcase
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import math
+import re
+import sys
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+from PIL import Image
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+
+def _load60():
+    """按路径加载 60 号，避免 `import 60_make_showcase`（数字开头不是合法标识符）。"""
+    spec = importlib.util.spec_from_file_location("ms60", HERE / "60_make_showcase.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+ms60 = _load60()
+C_MAIN, C_ACCENT, C_GRAY = ms60.C_MAIN, ms60.C_ACCENT, ms60.C_GRAY
+
+
+def find_run(ckpt_dir: Path) -> Path:
+    """取该 label 下最后一份 status=succeeded 的 run_ 目录。"""
+    runs = sorted(p for p in ckpt_dir.iterdir() if p.is_dir() and p.name.startswith("run_"))
+    for r in reversed(runs):
+        rp = r / "report.json"
+        if not rp.exists():
+            continue
+        if json.loads(rp.read_text(encoding="utf-8")).get("status") == "succeeded":
+            return r
+    raise RuntimeError("%s 没有 succeeded 的 run_*" % ckpt_dir)
+
+
+def load_stage(ckpt_dir: Path, tag: str | None = None) -> dict:
+    """读一份评测产物成统一结构（与 60 号的 ck dict 同 schema，可直接喂它的出图函数）。"""
+    run = find_run(ckpt_dir)
+    rep = json.loads((run / "report.json").read_text(encoding="utf-8"))
+    m = re.search(r"(\d{5,})", ckpt_dir.name)
+    step = int(m.group(1)) if m else 0
+    return {
+        "label": ckpt_dir.name, "step": step,
+        "tag": tag or ("%dK" % (step // 1000)),
+        "run": run,
+        "psnr": rep["mean"]["psnr"], "ssim": rep["mean"]["ssim"],
+        "lpips": rep["mean"]["lpips"], "n": rep["n_scenes"],
+        "per_scene": {k: v["psnr"] for k, v in rep["per_scene"].items()},
+        "per_scene_ssim": {k: v["ssim"] for k, v in rep["per_scene"].items()},
+        "per_scene_lpips": {k: v["lpips"] for k, v in rep["per_scene"].items()},
+        "diag": rep.get("diag_agg") or {},
+        "step_raw": rep.get("step"),
+        "ckpt_sha": rep.get("ckpt_sha256_head_tail", ""),
+        "report": rep,
+    }
+
+
+def discover_1b(ob: Path) -> list[dict]:
+    """1-b 各档（按步数升序）。目录名形如 ckpt_5000_ema / ckpt_10000_ema。"""
+    base = ob / "6v"
+    if not base.is_dir():
+        raise SystemExit("找不到 %s（1-b 评测输出根不对？）" % base)
+    out = []
+    for d in sorted(base.iterdir()):
+        if not d.is_dir() or not re.match(r"^ckpt_\d+", d.name):
+            continue
+        try:
+            out.append(load_stage(d))
+        except RuntimeError as e:
+            print("[skip] %s: %s" % (d.name, e))
+    out.sort(key=lambda r: r["step"])
+    return out
+
+
+def flat_baseline(ck: list[dict]) -> float:
+    """无内容基线：取各档 diag 里的 flat_baseline_psnr_mean 平均（评测器实测值，不硬编码）。
+
+    60 号里写死 13.4538 是 1-a 31 场景的值；1-b 换了表示但 GT 与场景相同，
+    实测应当一致——这里仍从报告读，避免"抄一个常数"掩盖口径变化。
+    """
+    vs = [c["diag"].get("flat_baseline_psnr_mean") for c in ck]
+    vs = [float(v) for v in vs if isinstance(v, (int, float))]
+    return sum(vs) / len(vs) if vs else float("nan")
+
+
+# ------------------------------------------------------------------ 图
+def fig_curve_1b(ck: list[dict], base: dict | None, flat: float, out: Path) -> None:
+    """1-b 自己的轨迹 + 1-a 120K 起点参考线。
+
+    与 60 号曲线的区别：不分 r1/r2（1-b 只有一个阶段序列），
+    起点不是 0 而是 1-a 120K，所以基线画成**水平虚线**而不是第二个数据点。
+    """
+    steps = [c["step"] for c in ck]
+    psnr = [c["psnr"] for c in ck]
+
+    fig, ax = plt.subplots(figsize=(10.2, 5.0))
+    ax.plot(steps, psnr, "-o", color=C_MAIN, lw=2.2, ms=8, zorder=4,
+            label="1-b（gpp4 + SH1）")
+    for s, y in zip(steps, psnr):
+        ax.annotate("%.3f" % y, (s, y), textcoords="offset points", xytext=(0, 13),
+                    ha="center", fontsize=9.5, color=C_MAIN)
+
+    if base is not None:
+        b = base["psnr"]
+        ax.axhline(b, color=C_ACCENT, ls="--", lw=1.8, zorder=2)
+        ax.text(steps[0], b + 0.06, "1-a 120K 起点 = %.3f dB（换表示前的参照）" % b,
+                fontsize=9.5, color=C_ACCENT, va="bottom")
+        # 直接在图上标出与起点的差，避免读者心算
+        for s, y in zip(steps, psnr):
+            ax.annotate("%+.3f" % (y - b), (s, y), textcoords="offset points",
+                        xytext=(0, -20), ha="center", fontsize=9,
+                        color="#1f7a3d" if y >= b else C_ACCENT)
+
+    if math.isfinite(flat):
+        ax.axhline(flat, color=C_GRAY, ls=":", lw=1.4, zorder=1)
+        ax.text(steps[0], flat + 0.06, "无内容基线（GT 均值填充）= %.2f dB" % flat,
+                fontsize=9, color="#5a5a5a", va="bottom")
+
+    ax.set_xlabel("1-b 训练步数（从 0 重新计数，不是 1-a 的步数）", fontsize=11)
+    ax.set_ylabel("PSNR (dB)", fontsize=11)
+    ax.set_title("1-b 换表示后的 held-out 精度：31 场景 / 6 输入视角 / 8 留出视角",
+                 fontsize=13, pad=12)
+    ax.grid(alpha=0.25, ls=":")
+    ax.set_xticks(steps)
+    ax.set_xticklabels(["%dK" % (s // 1000) for s in steps])
+    ax.legend(loc="lower right", frameon=False, fontsize=9.5)
+    lo = min(psnr + ([base["psnr"]] if base else []) + ([flat] if math.isfinite(flat) else []))
+    hi = max(psnr + ([base["psnr"]] if base else []))
+    ax.set_ylim(lo - 0.6, hi + 0.8)
+    fig.tight_layout()
+    fig.savefig(out / "fig1_psnr_curve_1b.png", dpi=185)
+    plt.close(fig)
+
+
+def fig_delta_per_scene(ck: list[dict], base: dict, scenes: list[str], out: Path,
+                        top_n: int = 12) -> None:
+    """逐场景 1-b 最好档 相对 1-a 120K 起点的差值，按差值排序。
+
+    这是 1-b 页面**最该看的一张图**：均值只差零点几 dB 时，均值会掩盖
+    "一部分场景明显变好、另一部分明显变差"。换表示最可能的表现就是这种分裂。
+    """
+    last = ck[-1]
+    d = {s: last["per_scene"][s] - base["per_scene"][s] for s in scenes}
+    ordered = sorted(scenes, key=lambda s: d[s])
+    pick = ordered[:top_n] + ordered[-top_n:]
+    vals = [d[s] for s in pick]
+
+    fig, ax = plt.subplots(figsize=(max(11, len(pick) * 0.66), 4.9))
+    x = np.arange(len(pick))
+    colors = ["#c0392b" if v < 0 else "#1f7a3d" for v in vals]
+    ax.bar(x, vals, 0.72, color=colors)
+    ax.axhline(0, color="#4a5560", lw=1.0)
+    ax.set_xticks(x)
+    ax.set_xticklabels([ms60.short(s) for s in pick], rotation=45, ha="right", fontsize=9)
+    ax.set_ylabel("PSNR 差值 (dB)：%s − 1-a 120K" % last["tag"], fontsize=10.5)
+    ax.set_title("逐场景差值：最差 %d 与最好 %d（红=比起点差，绿=比起点好）"
+                 % (top_n, top_n), fontsize=12.5)
+    ngood = sum(1 for s in scenes if d[s] > 0)
+    ax.text(0.01, 0.96, "%s 优于起点：%d/%d 场景（均值 %+.3f dB）"
+            % (last["tag"], ngood, len(scenes), last["psnr"] - base["psnr"]),
+            transform=ax.transAxes, fontsize=10, va="top",
+            bbox=dict(boxstyle="round,pad=0.32", fc="#f7f9fb", ec="#dce3e9"))
+    ax.grid(alpha=0.22, ls=":", axis="y")
+    fig.tight_layout()
+    fig.savefig(out / "fig2_delta_per_scene_1b.png", dpi=170)
+    plt.close(fig)
+
+
+def fig_metric_compare(ck: list[dict], base: dict | None, out: Path) -> None:
+    """三指标（PSNR / SSIM / LPIPS）各自归一化后并排，看指标是否打架。
+
+    1-a 的经历是"PSNR 见顶时 LPIPS/锐度还在改善"，所以换表示后必须分开看，
+    不能只用 PSNR 一句定好坏。
+    """
+    names = ["PSNR ↑", "SSIM ↑", "LPIPS ↓"]
+    keys = ["psnr", "ssim", "lpips"]
+    fig, axes = plt.subplots(1, 3, figsize=(12.4, 3.9))
+    steps = [c["step"] for c in ck]
+    for ax, nm, k in zip(axes, names, keys):
+        ys = [c[k] for c in ck]
+        ax.plot(steps, ys, "-o", color=C_MAIN, lw=2.0, ms=6.5, zorder=3)
+        if base is not None:
+            ax.axhline(base[k], color=C_ACCENT, ls="--", lw=1.5, zorder=2)
+        for s, y in zip(steps, ys):
+            ax.annotate(("%.2f" if k == "psnr" else "%.3f") % y, (s, y),
+                        textcoords="offset points", xytext=(0, 9),
+                        ha="center", fontsize=8.5)
+        ax.set_title(nm, fontsize=11.5)
+        ax.set_xticks(steps)
+        ax.set_xticklabels(["%dK" % (s // 1000) for s in steps], fontsize=9)
+        ax.grid(alpha=0.22, ls=":")
+    axes[0].set_ylabel("指标值", fontsize=10)
+    if base is not None:
+        fig.suptitle("三指标各自与 1-a 120K 起点（红色虚线）的关系：是否同向改善",
+                     fontsize=12.5, y=1.02)
+    fig.tight_layout()
+    fig.savefig(out / "fig3_metric_compare_1b.png", dpi=170, bbox_inches="tight")
+    plt.close(fig)
+
+
+
+def overview_safe_cell(ncol: int, n_scenes: int, per_row: int) -> int:
+    """算一个不超过 JPEG 单边上限的单图边长。
+
+    ⚠️ 2026-12-07 冒烟实测踩到：60 号的 `fig_overview` 按 `target_w=1196` 反推 cell，
+    高度 = `31 个场景 × 每块 (cell+26) × 折行数`。当阶段数很多（如 27 列 ×
+    per_row=3 → 折 9 行）时总高到 9 万多像素，PIL 存 JPEG 直接报
+    `OSError: broken connection / Maximum supported image dimension is 65500 pixels`。
+    阶段少时不会触发，档数一多就炸——必须在调用方限制，不能指望它自己收敛。
+    """
+    per_row = max(2, min(per_row, ncol))
+    n_block_rows = math.ceil(ncol / per_row)
+    label_w, pad, cap_h, gap, head_h = 210, 12, 26, 14, 34
+    LIMIT = 64000  # 留 1500px 余量，别贴着 65500
+
+    def height(cell: int) -> int:
+        return pad * 2 + head_h + n_scenes * (n_block_rows * (cell + cap_h) + gap)
+
+    auto = max(96, (1196 - label_w - pad * 2) // per_row)
+    if height(auto) <= LIMIT:
+        return auto
+    lo = 96
+    while lo < auto and height(lo + 4) <= LIMIT:
+        lo += 4
+    print("[warn] 总览图按 per_row=%d 折 %d 行会超出 JPEG 高度上限，"
+          "单图边长从 %d 缩到 %d" % (per_row, n_block_rows, auto, lo))
+    return lo
+
+
+# ------------------------------------------------------------------ HTML
+CSS = """
+:root{--main:#1f3b57;--accent:#c0392b;--bg:#f5f7f9;--line:#dce3e9;}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:#1f262d;line-height:1.65;
+font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",system-ui,sans-serif}
+.wrap{max-width:1260px;margin:0 auto;padding:40px 32px 80px}
+header{border-bottom:3px solid var(--main);padding-bottom:16px;margin-bottom:28px}
+h1{margin:0 0 8px;font-size:27px;color:var(--main)}
+.sub{color:#59636d;font-size:14.5px}
+.meta{margin-top:10px;font-size:12.5px;color:#7c868f}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px;margin:24px 0 10px}
+.card{background:#fff;border:1px solid var(--line);border-radius:10px;padding:16px 18px;position:relative}
+.card.base{border:1px dashed var(--accent)}
+.step{font-size:13px;color:#7c868f;letter-spacing:.5px}
+.psnr{font-size:29px;font-weight:700;color:var(--main);line-height:1.15;margin:4px 0 2px}
+.psnr span{font-size:14px;font-weight:400;color:#8b959e;margin-left:4px}
+.card.base .psnr{color:var(--accent)}
+.carddim{font-size:12px;color:#8b959e}
+.delta{font-size:13px;margin-top:6px}
+.delta.up{color:#1f7a3d}.delta.down{color:#b03a2e}
+.lede{background:#fff;border-left:4px solid var(--main);padding:16px 20px;margin:22px 0 8px;
+border-radius:0 8px 8px 0;font-size:14.5px}
+.lede b{color:var(--accent)}
+h2{font-size:18px;color:var(--main);margin:38px 0 14px;padding-bottom:8px;
+border-bottom:1px solid var(--line)}
+section img.wide{width:100%;background:#fff;border:1px solid var(--line);border-radius:8px;display:block}
+table{border-collapse:collapse;background:#fff;font-size:14px;margin-top:6px;
+border:1px solid var(--line);border-radius:8px;overflow:hidden}
+th,td{padding:9px 22px;text-align:center;border-bottom:1px solid #eef2f5}
+th{background:var(--main);color:#fff;font-weight:500;font-size:13px}
+td.k{font-weight:600;color:var(--main);background:#f9fbfc}
+tr:last-child td{border-bottom:none}
+table.dense{font-size:12.5px;width:100%}
+table.dense th,table.dense td{padding:6px 9px}
+tr.mean td{background:#eef3f7;font-weight:600}
+td.up{color:#1f7a3d}td.down{color:#b03a2e}
+.note{font-size:12.5px;color:#7c868f;margin-top:10px}
+figure.scene{margin:0;background:#fff;border:1px solid var(--line);border-radius:10px;padding:14px}
+figure.scene figcaption{font-size:13.5px;color:#3b454e;margin-bottom:8px}
+figure.scene img{width:100%;display:block;border-radius:4px}
+.chips{margin-top:9px;display:flex;gap:8px;flex-wrap:wrap}
+.chip{font-size:12px;background:#eef2f6;color:#4a5560;padding:3px 10px;border-radius:20px}
+.chip b{color:var(--main)}
+footer{margin-top:52px;padding-top:18px;border-top:1px solid var(--line);
+font-size:12px;color:#8b959e}
+.warnbox{background:#fffdf5;border:1px dashed #c9a227;border-radius:8px;
+padding:14px 18px;margin:16px 0;font-size:13.5px;color:#6b5417}
+"""
+
+
+def write_html(ck: list[dict], base: dict | None, flat: float, scenes: list[str],
+               scen: list[tuple[int, str, str]], ctxs: list[dict],
+               out: Path, meta: str) -> None:
+    last = ck[-1]
+    first = ck[0]
+
+    def card_html(c: dict, is_base: bool = False) -> str:
+        if is_base:
+            return f"""
+      <div class="card base">
+        <div class="step">1-a 120K（起点）</div>
+        <div class="psnr">{c['psnr']:.3f}<span>dB</span></div>
+        <div class="carddim">SSIM {c['ssim']:.3f} · LPIPS {c['lpips']:.3f}</div>
+        <div class="delta">换表示前的参照，不参与 1-b 轨迹</div>
+      </div>"""
+        d = (c["psnr"] - base["psnr"]) if base else None
+        dcls = "up" if (d is not None and d >= 0) else "down"
+        dtxt = ("<div class='delta %s'>%+.3f dB vs 起点</div>" % (dcls, d)) if d is not None else ""
+        return f"""
+      <div class="card">
+        <div class="step">1-b {c['tag']}</div>
+        <div class="psnr">{c['psnr']:.3f}<span>dB</span></div>
+        <div class="carddim">SSIM {c['ssim']:.3f} · LPIPS {c['lpips']:.3f}</div>
+        {dtxt}
+      </div>"""
+
+    cards = (card_html(base, True) if base else "") + "".join(card_html(c) for c in ck)
+
+    # ---- 逐场景表（1-a 起点 + 1-b 各档 + 与起点的差）
+    ordered_scenes = sorted(scenes, key=lambda s: last["per_scene"][s])
+    rows = ""
+    for s in ordered_scenes:
+        tds = ""
+        if base:
+            tds += "<td>%.2f</td>" % base["per_scene"][s]
+        tds += "".join("<td>%.2f</td>" % c["per_scene"][s] for c in ck)
+        if base:
+            dv = last["per_scene"][s] - base["per_scene"][s]
+            tds += "<td class='%s'>%+.2f</td>" % ("up" if dv >= 0 else "down", dv)
+        rows += "<tr><td class='k'>%s</td>%s</tr>" % (ms60.short(s), tds)
+    head = "<th>场景</th>"
+    if base:
+        head += "<th>1-a 120K</th>"
+    head += "".join("<th>1-b %s</th>" % c["tag"] for c in ck)
+    if base:
+        head += "<th>%s−起点</th>" % last["tag"]
+    mean_tds = ""
+    if base:
+        mean_tds += "<td>%.3f</td>" % base["psnr"]
+    mean_tds += "".join("<td>%.3f</td>" % c["psnr"] for c in ck)
+    if base:
+        dv = last["psnr"] - base["psnr"]
+        mean_tds += "<td class='%s'>%+.3f</td>" % ("up" if dv >= 0 else "down", dv)
+    scene_table = f"""
+  <table class="dense">
+    <tr>{head}</tr>
+    {rows}
+    <tr class="mean"><td class="k">平均</td>{mean_tds}</tr>
+  </table>"""
+
+    # ---- 单场景对照图（复用 60 号的 fig_scene 产物）
+    scn = ""
+    for rank, png, name in scen:
+        chips = ""
+        if base:
+            chips += "<span class='chip'>1-a 120K <b>%.2f</b></span>" % base["per_scene"][name]
+        chips += "".join("<span class='chip'>1-b %s <b>%.2f</b></span>"
+                         % (c["tag"], c["per_scene"][name]) for c in ck)
+        scn += f"""
+      <figure class="scene">
+        <figcaption><b>#{rank}</b> &nbsp; {ms60.short(name)} / {ms60.shash(name)[:8]}…</figcaption>
+        <img src="figures/scenes/{png}" alt="scene {rank}" loading="lazy">
+        <div class="chips">{chips}</div>
+      </figure>"""
+
+    # ---- ctx 表（1-a / 1-b 并列，1-b 只有跑过的档）
+    ctx_rows = ""
+    for c in ctxs:
+        cells = "".join("<td>%.2f</td>" % c["per_ctx"][k]["psnr_mean"]
+                        if k in c["per_ctx"] else "<td>—</td>"
+                        for k in ("ctx2", "ctx4", "ctx6"))
+        ctx_rows += "<tr><td class='k'>1-b %s</td>%s</tr>" % (c["tag"], cells)
+
+    blocks = ""
+    for fn, title, note in [
+        ("fig1_psnr_curve_1b.png", "① 1-b 轨迹与 1-a 120K 起点",
+         "红色虚线是 1-b 的初始化来源（1-a 120K）。1-b 的步数从 0 重新计数，"
+         "**不能与 1-a 的步数放在同一条时间轴上比较**；图上蓝色数字是绝对 PSNR，"
+         "下方小字是与起点的差。"),
+        ("fig2_delta_per_scene_1b.png", "② 逐场景与起点的差值（换表示的分裂风险）",
+         "均值差值很小时，这张图才能看出是否「一部分场景变好、另一部分变差」。"
+         "换表示（16 高斯/patch+SH0 → 4 高斯/patch+SH1）最典型的表现就是这种分裂。"),
+        ("fig3_metric_compare_1b.png", "③ 三指标是否同向",
+         "PSNR / SSIM / LPIPS 分别对齐起点。1-a 的现象是「PSNR 见顶时 LPIPS 仍在改善」，"
+         "所以 1-b 不能只用 PSNR 一句定好坏。"),
+    ]:
+        if (out / "figures" / fn).exists():
+            blocks += f"""
+      <section>
+        <h2>{title}</h2>
+        <img class="wide" src="figures/{fn}" alt="{fn}">
+        <p class="note">{note}</p>
+      </section>"""
+
+    if (out / "figures" / "fig4_overview_grid.jpg").exists():
+        blocks += f"""
+      <section>
+        <h2>④ 31 个场景总览（GT 与 1-b 各档并排）</h2>
+        <img class="wide" src="figures/fig4_overview_grid.jpg" alt="overview">
+        <p class="note">{len(ck) + 1} 个阶段（GT + {len(ck)} 档），每行折行排列，"
+        每块左侧标注该场景的首末阶段 PSNR。</p>
+      </section>"""
+
+    d_txt = ""
+    if base:
+        d = last["psnr"] - base["psnr"]
+        rel = "高" if d >= 0 else "低"
+        nbetter = sum(1 for s in scenes if last["per_scene"][s] > base["per_scene"][s])
+        d_txt = (f"1-b {last['tag']} 相对 1-a 120K 起点 <b>{d:+.3f} dB</b>"
+                 f"（{abs(d):.3f} dB，{rel}于起点），"
+                 f"31 个场景中 <b>{nbetter}</b> 个优于起点。")
+
+    html = f"""<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FineSplat 1-b 换表示评测</title>
+<style>{CSS}</style></head><body><div class="wrap">
+<header>
+  <h1>FineSplat Stage-1 <b>1-b</b> 换表示评测</h1>
+  <div class="sub">4 高斯/patch + depth/offset + SH1 · DL3DV 480P · 31 场景零样本留出集 · 6 输入 / 8 留出视角</div>
+  <div class="meta">{meta}</div>
+</header>
+
+<div class="kpis">{cards}</div>
+
+<div class="lede">
+  {d_txt}
+  同批次数据的"什么都不画、只用画面均值填充"基线为 {flat:.2f} dB，
+  1-b {last['tag']} 高出该基线 <b>{last['psnr'] - flat:+.2f} dB</b>。
+</div>
+
+<div class="warnbox">
+  <b>口径提醒（必读）</b><br>
+  ① <b>1-b 的步数从 0 重新计数</b>（跨阶段初始化 <code>reset_training_state: true</code>），
+  1-b 的 5K ≠ 1-a 的 5K，两条曲线只有"相对于各自起点"的意义，不能首尾相接。<br>
+  ② 1-b 换了高斯表示（16 高斯/patch + SH0 → 4 高斯/patch + depth-offset + SH1），
+  <b>同样 PSNR 不代表同样画面</b>：模型形态不同，PSNR 与 1-a 相减只能作趋势参考，
+  不能当作"谁更好"的严格结论。<br>
+  ③ 本页所有数字来自<b>本机 3090 原生评测器</b>（evaluate_stage1_native.py），
+  与服务器同一份 fixture / 同一套官方 metric_utils；1-a 阶段已验证逐场景最大差 2e-5 dB。
+</div>
+
+<section>
+  <h2>核心指标</h2>
+  <table>
+    <tr><th>阶段</th><th>PSNR (dB)</th><th>SSIM</th><th>LPIPS</th><th>场景数</th><th>vs 1-a 120K</th></tr>
+    {f"<tr><td class='k'>1-a 120K（起点）</td><td>{base['psnr']:.3f}</td><td>{base['ssim']:.3f}</td><td>{base['lpips']:.3f}</td><td>{base['n']}</td><td>—</td></tr>" if base else ""}
+    {''.join(f"<tr><td class='k'>1-b {c['tag']}</td><td>{c['psnr']:.3f}</td><td>{c['ssim']:.3f}</td><td>{c['lpips']:.3f}</td><td>{c['n']}</td><td class='{'up' if (c['psnr'] - base['psnr']) >= 0 else 'down'}'>{c['psnr'] - base['psnr']:+.3f}</td></tr>" if base else f"<tr><td class='k'>1-b {c['tag']}</td><td>{c['psnr']:.3f}</td><td>{c['ssim']:.3f}</td><td>{c['lpips']:.3f}</td><td>{c['n']}</td><td>—</td></tr>" for c in ck)}
+  </table>
+  <div class="note">PSNR/SSIM/LPIPS 均由 FineSplat 官方 metric_utils 计算；PSNR 用未截断的原始渲染值（官方口径 "deliberately unclamped"）。</div>
+</section>
+
+{blocks}
+
+<section>
+  <h2>⑤ 输入视角数量与精度</h2>
+  <table>
+    <tr><th>阶段</th><th>2 视角</th><th>4 视角</th><th>6 视角</th></tr>
+    {ctx_rows or "<tr><td colspan='4'>本次未跑 ctx 扫描</td></tr>"}
+  </table>
+  <div class="note">target 固定为同一批 8 个留出视角，只改输入视角数，三档可直接相减。
+  1-a 的教训：ctx2 全程低于均值填充基线，说明单目不可用，收益全在多视角融合。
+  1-b 必须重测这条，不能沿用 1-a 的结论。</div>
+</section>
+
+<section>
+  <h2>⑥ 单场景明细</h2>
+  {scene_table}
+  <div class="note">按 1-b 最优阶段由差到好排列。完整数据见 metrics_summary.csv。</div>
+</section>
+
+<section>
+  <h2>⑦ 单场景渲染对照图</h2>
+  <div class="grid">{scn}</div>
+  <div class="note">每行同一帧的三个时间点（首 / 中 / 尾），列为 GT / 各阶段 / 与最优阶段的差值热图。</div>
+</section>
+
+<footer>
+  数据来源：本机 3090 原生评测器逐场景重放，权重为训练集群导出的 EMA 精简版。<br>
+  每个场景的渲染图与 GT 一一对应，图中数值直接读取评测产出的 metrics.json / report.json，未做二次计算。
+</footer>
+</div></body></html>"""
+    (out / "index.html").write_text(html, encoding="utf-8", newline="\n")
+
+
+# ------------------------------------------------------------------ main
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ob", default="/home/velvet/output/stage1_eval_local_1b",
+                    help="1-b 的评测输出根（6v/<label>/run_*/report.json）")
+    ap.add_argument("--baseline-out", default="",
+                    help="1-a 评测输出根；给了就把其中 baseline-label 那档画成参考线")
+    ap.add_argument("--baseline-label", default="ckpt_120000_ema")
+    ap.add_argument("--out", default="/mnt/d/output/results/finesplat_results/"
+                                     "20261207_stage1_1b_showcase")
+    ap.add_argument("--view", type=int, default=0, help="总览/单场景图取第几个留出视角")
+    ap.add_argument("--per-row", type=int, default=4, help="总览图每行阶段数（1-b 档少，可放大）")
+    ap.add_argument("--cell", type=int, default=0, help="总览图单图边长；0=自动")
+    ap.add_argument("--n-scenes-detail", type=int, default=0, help="单场景大图数量；0=全部 31")
+    ap.add_argument("--n-frames", type=int, default=3, help="单场景取几帧（首/中/尾）")
+    args = ap.parse_args()
+
+    ms60.setup_font()
+    ob, out = Path(args.ob), Path(args.out)
+    (out / "figures" / "scenes").mkdir(parents=True, exist_ok=True)
+
+    ck = discover_1b(ob)
+    if not ck:
+        raise SystemExit("1-b 没有任何完成的 6v 评测（%s/6v/*/run_*/report.json）" % ob)
+    print("[info] 1-b 阶段:", [(c["tag"], round(c["psnr"], 4)) for c in ck])
+
+    base = None
+    if args.baseline_out:
+        bdir = Path(args.baseline_out) / "6v" / args.baseline_label
+        if bdir.is_dir():
+            try:
+                base = load_stage(bdir, tag="1-a 120K")
+                print("[info] 基线 1-a:", args.baseline_label,
+                      round(base["psnr"], 4))
+            except RuntimeError as e:
+                print("[warn] 基线读不到，跳过：%s" % e)
+        else:
+            print("[warn] 基线目录不存在：%s" % bdir)
+
+    # 场景集合一致性：1-b 各档必须同集合，且（若有基线）与基线同集合
+    scenes = sorted(ck[-1]["per_scene"])
+    for c in ck:
+        if sorted(c["per_scene"]) != scenes:
+            raise SystemExit("%s 的场景集合与 %s 不一致，拒绝混合统计"
+                             % (c["tag"], ck[-1]["tag"]))
+    if base is not None and sorted(base["per_scene"]) != scenes:
+        raise SystemExit("基线场景集合与 1-b 不一致（%d vs %d），拒绝并排"
+                         % (len(base["per_scene"]), len(scenes)))
+
+    flat = flat_baseline(ck + ([base] if base else []))
+    print("[info] flat 基线:", round(flat, 4))
+
+    fdir = out / "figures"
+    fig_curve_1b(ck, base, flat, fdir)
+    if base is not None:
+        fig_delta_per_scene(ck, base, scenes, fdir)
+    fig_metric_compare(ck, base, fdir)
+
+    # 总览：1-a 起点若存在，并入最左侧一列，让"换表示长什么样"一眼可比
+    ck_for_grid = ([base] if base else []) + ck
+    if base is not None:
+        # fig_overview 用 c["tag"] 建 dict，基线的 tag 必须与 1-b 各档不撞
+        base = dict(base)
+        base["tag"] = "1a120K"
+        ck_for_grid = [base] + ck
+    # 1-b 档数会随训练增长，总览图行数随之增加；高到一定程度 JPEG 存不下
+    # （单边 65500px），必须先把 cell 收下来
+    cell = args.cell or overview_safe_cell(len(ck_for_grid), len(scenes), args.per_row)
+    # 兜底：即便高度"合法"，超长拼图在 libjpeg 里仍可能抛
+    # `broken data stream when writing image file`（冒烟用 27 阶段 × 3 列实测触发）。
+    # 逐次减半重试，宁可图小也不让整页生成失败。
+    for _try in range(4):
+        try:
+            ms60.fig_overview(ck_for_grid, scenes, fdir, view=args.view,
+                              cell=cell, per_row=args.per_row)
+            break
+        except OSError as e:
+            nxt = max(96, int(cell * 0.65))
+            if nxt == cell:
+                raise
+            print("[warn] 总览图保存失败（%s），cell %d → %d 重试" % (e, cell, nxt))
+            cell = nxt
+
+    # 单场景对照图：直接复用 60 号的 fig_scene（同一套列布局）
+    ordered = sorted(scenes, key=lambda s: ck[-1]["per_scene"][s])
+    scen = []
+    if args.n_scenes_detail <= 0:
+        pick_idx = list(range(len(ordered)))
+    else:
+        half = max(1, args.n_scenes_detail // 2)
+        pick_idx = sorted(set(list(range(min(half, len(ordered)))) +
+                              list(range(max(0, len(ordered) - half), len(ordered)))))
+    for i in pick_idx:
+        s = ordered[i]
+        name = ms60.fig_scene(ck_for_grid, s, fdir / "scenes", i + 1, len(ordered),
+                              n_frames=args.n_frames)
+        scen.append((i + 1, name, s))
+        print("  [scene] %d/%d #%d %s" % (len(scen), len(pick_idx), i + 1, ms60.short(s)))
+
+    # CSV（1-a 起点 + 1-b 各档）
+    import csv as _csv
+    with open(out / "metrics_summary.csv", "w", encoding="utf-8", newline="\n") as f:
+        w = _csv.writer(f)
+        head = ["scene_idx", "scene_hash"]
+        cols = ([base] if base else []) + ck
+        for c in cols:
+            head += ["%s_psnr" % c["tag"], "%s_ssim" % c["tag"], "%s_lpips" % c["tag"]]
+        w.writerow(head)
+        for s in sorted(scenes):
+            row = [ms60.short(s), ms60.shash(s)]
+            for c in cols:
+                row += ["%.4f" % c["per_scene"][s],
+                        "%.4f" % c.get("per_scene_ssim", {}).get(s, float("nan")),
+                        "%.4f" % c.get("per_scene_lpips", {}).get(s, float("nan"))]
+            w.writerow(row)
+        avg = ["MEAN", "-"]
+        for c in cols:
+            avg += ["%.4f" % c["psnr"], "%.4f" % c["ssim"], "%.4f" % c["lpips"]]
+        w.writerow(avg)
+
+    meta = ("评测阶段：%s；权重：训练集群 EMA 导出（本机 3090 重放）；"
+            "1-b 起点 = 1-a 120K，步数从 0 重计"
+            % " / ".join("1-b " + c["tag"] for c in ck))
+    write_html(ck, base, flat, scenes, scen, [], out, meta)
+
+    print("[done] %s" % out)
+    print("       index.html / metrics_summary.csv / figures/")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

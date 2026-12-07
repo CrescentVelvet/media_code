@@ -5,6 +5,14 @@
 #   bash 64_refresh_showcase.sh                 # 用已有评测结果，只重画图表（约 12s）
 #   bash 64_refresh_showcase.sh --eval 45000    # 先评测 45K，再重画（评测用 D 盘权重）
 #
+# 1-b 阶段（换表示后步数从 0 重计，与 1-a 的 5K 不是同一件事）必须分目录存放，
+# 否则 1-a 的 ckpt_5000_ema 和 1-b 的 ckpt_5000_ema 会互相覆盖：
+#   CKPT_DIR=/mnt/d/output/model/finesplat/1b \
+#   OB=/home/velvet/output/stage1_eval_local_1b \
+#   OUT=/mnt/d/output/results/finesplat_results/20261207_stage1_1b_showcase \
+#   MAKER=69_make_showcase_1b.py \
+#     bash 64_refresh_showcase.sh --eval 5000
+#
 # 权重默认从 D:\output\model\finesplat 读，不再占用 WSL/C 盘空间。
 set -o pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,6 +21,8 @@ PY=/home/velvet/miniconda3/envs/mvp/bin/python
 CKPT_DIR="${CKPT_DIR:-/mnt/d/output/model/finesplat}"
 OB="${OB:-/home/velvet/output/stage1_eval_local}"
 OUT="${OUT:-/mnt/d/output/results/finesplat_results/20261204_stage1_showcase}"
+# 1-b 用 69 号出页（60 号含 r1/r2 分界与 SUSPECT_STEPS=25K，语义只对 1-a 成立）
+MAKER="${MAKER:-60_make_showcase.py}"
 
 EVAL_STEP=""
 while [ $# -gt 0 ]; do
@@ -50,7 +60,10 @@ if [ -n "$EVAL_STEP" ]; then
         echo "  ⏭️  6v 已有报告，跳过"
     else
         [ -n "$RPT" ] && echo "  ⚠️  已有报告不可用（失败或过小），重新评测"
-        CKPT="$F" LABEL="ckpt_${EVAL_STEP}_ema" bash "$SCRIPT_DIR/55_eval_local_31.sh" \
+        # 55 号现在会自动按 ckpt 头行数判 1a/1b；OUT_BASE 必须显式传，否则 1-b 的
+        # 结果会写进 1-a 的目录，两个 ckpt_5000_ema 混在一起。
+        CKPT="$F" LABEL="ckpt_${EVAL_STEP}_ema" OUT_BASE="$OB" \
+            bash "$SCRIPT_DIR/55_eval_local_31.sh" \
             > "/tmp/e6v_${EVAL_STEP}.log" 2>&1
         rc=$?
         grep -aE "PSNR   mean|EVAL_EXIT" "/tmp/e6v_${EVAL_STEP}.log" | tail -2
@@ -72,8 +85,18 @@ if [ -n "$EVAL_STEP" ]; then
     fi
 fi
 
-echo "🎨 [64] 重画图表并刷新 HTML"
-"$PY" "$SCRIPT_DIR/60_make_showcase.py" --out "$OUT" --only charts 2>&1 | tail -6
+echo "🎨 [64] 重画图表并刷新 HTML（$MAKER）"
+# 69 号（1-b）参数与 60 号不同：它要多收 --baseline-out 才能画起点参考线。
+if [ "$MAKER" = "69_make_showcase_1b.py" ]; then
+    BASE_ARGS=""
+    if [ -n "${BASELINE_OUT:-}" ]; then
+        BASE_ARGS="--baseline-out $BASELINE_OUT"
+        [ -n "${BASELINE_LABEL:-}" ] && BASE_ARGS="$BASE_ARGS --baseline-label $BASELINE_LABEL"
+    fi
+    "$PY" "$SCRIPT_DIR/$MAKER" --ob "$OB" --out "$OUT" $BASE_ARGS 2>&1 | tail -8
+else
+    "$PY" "$SCRIPT_DIR/$MAKER" --ob "$OB" --out "$OUT" --only charts 2>&1 | tail -6
+fi
 rc=$?
 
 echo "📊 [64] 校验产物"
@@ -101,11 +124,13 @@ N_SCENES = 31  # monitor31 fixture 固定 31 个场景
 bad = []
 if len(scn) != N_SCENES:
     bad.append(f"场景图 {len(scn)} 张，期望 {N_SCENES} 张")
-if len(steps) < 2:
-    bad.append(f"阶段数 {len(steps)}，异常")
+if len(steps) < 1:
+    bad.append(f"阶段卡片数 {len(steps)}，异常")
+# 1-b 页面用 4 张图（曲线/逐场景差值/三指标/总览），1-a 是 5 张
+NEED_FIGS = 4 if "1-b" in h[:4000] else 5
 figs = [s for s in srcs if s.startswith("figures/fig") and "scenes" not in s]
-if len(figs) < 5:
-    bad.append(f"汇总图 {len(figs)} 张，期望 5 张")
+if len(figs) < NEED_FIGS:
+    bad.append(f"汇总图 {len(figs)} 张，期望 {NEED_FIGS} 张")
 if bad:
     print("  ❌ 数量校验失败：")
     for b in bad:
