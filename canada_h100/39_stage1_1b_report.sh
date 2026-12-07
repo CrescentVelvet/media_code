@@ -44,9 +44,19 @@ EL_SEC=0; TL_SEC=0; STATE=""
 if [ -n "$JID" ]; then
   STATE=$(squeue -j "$JID" -h -o "%T" 2>/dev/null | head -1)
   to_sec() {
-    local v="$1" d=0 h=0 m=0 s=0
+    # squeue %M 的格式是 [days-][hours:]minutes:seconds —— **不足 1 小时时只有两段**
+    # （如 "5:35" = 5 分 35 秒）。按字段个数判断，不能一律当 h:m:s。
+    # 早前一律当 h:m:s，把 5 分 35 秒算成 5 小时 35 分，ETA 从 100h 膨胀到 280 天。
+    local v="$1" d=0
     case "$v" in *-*) d=${v%%-*}; v=${v#*-} ;; esac
-    IFS=':' read -r h m s <<< "$v"
+    local n
+    n=$(awk -F: '{print NF}' <<< "$v")
+    case "$n" in
+      3) IFS=':' read -r h m s <<< "$v" ;;
+      2) IFS=':' read -r m s <<< "$v"; h=0 ;;
+      1) h=0; m=0; s="$v" ;;
+      *) echo 0; return ;;
+    esac
     echo $(( 10#${d:-0}*86400 + 10#${h:-0}*3600 + 10#${m:-0}*60 + 10#${s:-0} ))
   }
   if [ -n "$STATE" ]; then
@@ -83,6 +93,12 @@ FIRST=$(grep -a -oE "For[a-z]*d step: +[0-9]+" "$LOG" 2>/dev/null |
         grep -oE "[0-9]+" | sort -n | head -1)
 CONV=$(grep -a -c "Converted pretrained gaussian_decoder.1.weight" "$LOG" 2>/dev/null || echo 0)
 RESUME_OPT=$(grep -a -c "Resumed optimizer and lr_scheduler from" "$LOG" 2>/dev/null || echo 0)
+# 8 卡 DDP 下每个 rank 都会打日志，grep -c 可能返回多行（每 rank 一行），
+# 取首个即可；否则 `[ "$X" -eq 0 ]` 会报 "integer expression expected"。
+CONV=${CONV%%$'\n'*}
+RESUME_OPT=${RESUME_OPT%%$'\n'*}
+CONV=${CONV:-0}
+RESUME_OPT=${RESUME_OPT:-0}
 echo ""
 echo "── 1-b 语义自检 ────────────────────────────────────"
 if [ "${CONV:-0}" -ge 1 ]; then

@@ -43,13 +43,21 @@ TL_SEC=0
 STATE=""
 if [ -n "$JID" ]; then
   STATE=$(squeue -j "$JID" -h -o "%T" 2>/dev/null | head -1)
-  # %M 形如 1-02:03:04 或 03:04:05；%l 同格式。换算成秒。
+  # %M 形如 [d-][h:]m:s；**不足 1 小时时只有两段**（"5:35" = 5 分 35 秒）。
+  # 按字段个数判断；一律当 h:m:s 会把 5m35s 算成 5h35m，ETA 从 100h 膨胀到 280 天。
   to_sec() {
-    local v="$1" d=0 h=0 m=0 s=0
+    local v="$1" d=0
     case "$v" in
       *-*) d=${v%%-*}; v=${v#*-} ;;
     esac
-    IFS=':' read -r h m s <<< "$v"
+    local n
+    n=$(awk -F: '{print NF}' <<< "$v")
+    case "$n" in
+      3) IFS=':' read -r h m s <<< "$v" ;;
+      2) IFS=':' read -r m s <<< "$v"; h=0 ;;
+      1) h=0; m=0; s="$v" ;;
+      *) echo 0; return ;;
+    esac
     echo $(( 10#${d:-0}*86400 + 10#${h:-0}*3600 + 10#${m:-0}*60 + 10#${s:-0} ))
   }
   if [ -n "$STATE" ]; then
