@@ -1,5 +1,64 @@
 # FineSplat Stage-1 重训：官方一致性对齐记录
 
+## 2026-12-07 1-a→1-b 衔接点冒烟：起点 PSNR 6.81 dB 属官方设计，非链路缺陷
+
+**结论：50 号能在 `mvp_offset` 上跑通（exit=0、出图、出 PSNR），但 1-a 120K 权重
+经官方 `_expand_gaussian_head` 转成 1-b 布局后，ctx 只有 6.81 dB、比 flat 基线低
+6.72 dB，渲染近乎纯白（mean=0.956）。根因是 `scale_bias`/`opacity_bias` 在两阶段
+配置里本就不一致，官方转换器也不修正，靠 1-b 训练拉回。不是转换 bug。**
+
+### 冒烟实测（job 201397626，h100a011，1 卡，34 秒）
+
+合成 ckpt = 1-a 120K 的 `ema` 经 `_expand_gaussian_head` 转成 1-b 布局（229 键、
+头 (92,1024)、`_image_offset_version=1`、offset 两行全零、SH 高阶零填），
+50 号 `--views 6 --limit 2`：
+
+| 场景 | 1-a 120K | 1-b 合成(step 1) | 差 |
+|---|---:|---:|---:|
+| 032dee9fb0a8 | 19.036 dB | 8.380 dB | −10.66 |
+| 0569e83fdc24 | 19.576 dB | 5.245 dB | −14.33 |
+| 汇总 ctx | 21.018（31 场景） | 6.812（2 场景） | −14.21 |
+
+渲染诊断（同一 `render_split`，可直接对拍）：
+
+| 指标 | 1-a 032dee/0569e8 | 1-b 032dee/0569e8 | 判读 |
+|---|---|---|---|
+| `render_std` | 0.113 / 0.250 | **0.029 / 0.067** | 渲染几乎无变化 |
+| `render_vs_gt_corr` | 0.749 / 0.925 | **0.392 / 0.392** | 相关性塌到 0.39 |
+| `raw_max` | 0.923 / 1.113 | **1.004 / 1.000** | 顶到 1.0 饱和 |
+| 落盘 PNG mean | — | **0.956**（GT 0.579） | 画面近纯白 |
+
+### 根因：两阶段 bias 不匹配，官方转换器不修正
+
+| 参数 | 1-a `app_backbone_pretrain` | 1-b `app_backbone_finetune` | 同一份 raw 权重的后果 |
+|---|---|---|---|
+| `opacity_bias` | **−2.0** | **+4.0** | sigmoid 输入多 **+6.0**：raw=0 时 0.119 → **0.982** |
+| `scale_bias` | **−6.9** | **−5.5137** | `exp(0.9137)=` **2.494×** 尺度放大 |
+
+已核对 `/data/00950754/repos/FineSplat/src/configs/DL3DV/train/stage1/` 的官方两份
+yaml，数值与我们 `configs/stage1/*.server.yaml` 逐字一致；官方
+`stage1.py:1094-1162` 的 `_expand_gaussian_head` 只做「2×2 均值池化 + xyz→depth +
+offset 置零 + SH0→SH1 零填」，**不改 opacity/scale 行**。故这是官方设计：
+1-b 从 1-a 权重起步时本就过曝，靠 1-b 训练把 bias 学回来。
+
+### 已排除的可能（逐项实测，权重层面全部正确）
+
+- 头转换数学：手工复现 `rearrange`+`mean` → 23 通道、`1+2+12+3+4+1` 对齐、
+  offset 两行 `absmax=0.000000`。
+- SH 通道排布：`(c=3,d=4)` 拆解后 R0/G0/B0 分别 0.0165/0.0145/0.0160，
+  高阶 9 项全 0；1-a 本身 RGB 三通道 std 就不等（0.0275/0.0241/0.0229），非错位。
+- depth 分布：1-a `mean(xyz)` 与 1-b `depth` 过 sigmoid 后都是 **250m ± 1m**
+  （`max_dist=500`），两者一致，不是 depth 均值导致塌陷。
+- 高斯数量：1-a 301056（stride=1）/ 1-b 75264（stride=2），4:1 是配置使然。
+- 渲染路径：两边 `GaussianRenderer.apply` 参数逐项相同，仅 `sh_degree`/`feature`
+  通道数不同。
+
+### 待验证（GPU 排上后第一件事）
+
+1-b 训练前 5K 步内 ctx PSNR 是否从 6.8 快速回升。若 5K 处仍 <12 dB，说明
+`opacity_bias` 差 6.0 太大、仅靠训练收敛过慢，需考虑改 `reset` 时对 opacity/scale
+行做偏置补偿（属**偏离官方**，须先确认官方曲线再决定）。
+
 ## 2026-12-03 DL3DV 坐标约定：独立复审 a7c6286 / f220a99
 
 **结论：当前证据不支持把 12K 的严重模糊归因于漏做 OpenGL→OpenCV 转换。**
