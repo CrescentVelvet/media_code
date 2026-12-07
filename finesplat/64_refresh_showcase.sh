@@ -35,14 +35,31 @@ if [ -n "$EVAL_STEP" ]; then
     echo "  🏋️ 权重: $F ($(stat -c%s "$F") bytes)"
 
     # 6v 全量
-    if ls "$OB/6v/ckpt_${EVAL_STEP}_ema"/run_*/report.json >/dev/null 2>&1; then
+    # ⚠️ 判断"已有报告"必须查 status，不能只看文件存在。
+    # 2026-12-07 踩到：ckpt 中间块损坏，评测器写了 1301 字节的 report.json
+    # （status=failed），本脚本当成"已完成"跳过，页面继续用旧阶段列表。
+    report_ok() {
+        local d="$1"
+        [ -f "$d" ] || return 1
+        # 正常报告约 51KB；失败报告只有 1KB 级，且 status != ok
+        [ "$(stat -c%s "$d")" -gt 10000 ] || return 1
+        ! grep -qa '"status": *"failed"' "$d"
+    }
+    RPT=$(ls "$OB/6v/ckpt_${EVAL_STEP}_ema"/run_*/report.json 2>/dev/null | tail -1)
+    if [ -n "$RPT" ] && report_ok "$RPT"; then
         echo "  ⏭️  6v 已有报告，跳过"
     else
+        [ -n "$RPT" ] && echo "  ⚠️  已有报告不可用（失败或过小），重新评测"
         CKPT="$F" LABEL="ckpt_${EVAL_STEP}_ema" bash "$SCRIPT_DIR/55_eval_local_31.sh" \
             > "/tmp/e6v_${EVAL_STEP}.log" 2>&1
         rc=$?
         grep -aE "PSNR   mean|EVAL_EXIT" "/tmp/e6v_${EVAL_STEP}.log" | tail -2
-        [ "$rc" != "0" ] && { echo "❌ 6v 评测失败，见 /tmp/e6v_${EVAL_STEP}.log"; exit 1; }
+        if [ "$rc" != "0" ]; then
+            echo "❌ 6v 评测失败（rc=$rc），见 /tmp/e6v_${EVAL_STEP}.log"
+            echo "   常见原因：ckpt 中间块损坏（sha256_partial 只查首尾 16MB，查不出）"
+            echo "   核对方法：sha256sum 本机文件 vs 服务器导出处记录的全量哈希"
+            exit 1
+        fi
     fi
 
     # ctx 扫描

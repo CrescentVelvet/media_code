@@ -20,4 +20,11 @@ echo "=== label: $LABEL"
   --scene-set monitor31 --views 6 --strict \
   --out-base /home/velvet/output/stage1_eval_local \
   --label "$LABEL" 2>&1 | tail -45
-echo "EVAL_EXIT=${PIPESTATUS[0]}"
+
+# ⚠️ 必须把评测器的退出码传出去。原来只 echo "EVAL_EXIT=..."，
+# 脚本自身始终 exit 0，导致 64 号里 `rc=$?` 永远是 0——评测失败也会继续
+# 重画图表并报"校验通过"。2026-12-07 就因此把一份 corrupted 的 ckpt 当成功：
+# report.json 里写着 status=failed、只有 1301 字节，页面却显示一切正常。
+EVAL_RC=${PIPESTATUS[0]}
+echo "EVAL_EXIT=$EVAL_RC"
+exit "$EVAL_RC"

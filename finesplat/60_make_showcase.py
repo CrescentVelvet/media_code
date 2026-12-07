@@ -605,25 +605,37 @@ def curve_note(ck: list[dict]) -> str:
         tail3 = [d for _, d in incs[-3:]]
 
         if all(d < 0.2 for d in tail3):
-            # 连续三段都低于 0.2 dB。但"低于 0.2"有两种完全相反的性质，必须分开措辞：
-            #   (a) 全是微小正增量 → 饱和/平台期，还在涨但涨不动
-            #   (b) 末尾转负且跌幅扩大 → 已触顶回落，属于过拟合，不能再叫"平台期"
-            # 2026-12-07 就踩到过：100K→105K→110K 为 −0.01 / −0.02，若只按"低于 0.2"
-            # 判定，会写成"仍在平台期、边际收益低"，掩盖"已经开始变差"这个更关键的事实。
+            # 连续三段都低于 0.2 dB。但"低于 0.2"有三种性质，必须分开措辞：
+            #   (a) 全是微小正增量      → 饱和/平台期，还在涨但涨不动
+            #   (b) 末尾转负且跌幅扩大  → 刚触顶，仍在下降通道
+            #   (c) 已跌过、末段微升/走平 → 触顶后跌到底再走平（终点态）
+            # 2026-12-07 两次都踩到：先是 100→105→110K 为 −0.01/−0.02 被写成"平台期"，
+            # 掩盖了"已经开始变差"；补了 (b) 之后，115→120K 又变成 +0.003，
+            # 末三段只剩一个负值，于是又回落到"平台期"分支，把"峰值在 100K、
+            # 现在比峰值低 0.03"这个事实彻底盖掉了。判据不能只看末一段的符号，
+            # 必须看**当前水平相对峰值的落差**。
+            peak_i = max(range(len(ordered)), key=lambda i: ordered[i]["psnr"])
+            peak = ordered[peak_i]
+            peak_tag = peak["tag"]
+            drop = peak["psnr"] - ordered[-1]["psnr"]
             neg_tail = [d for d in tail3 if d < 0]
-            if len(neg_tail) >= 2 and tail3[-1] < tail3[-2]:
-                peak_i = max(range(len(ordered)), key=lambda i: ordered[i]["psnr"])
-                peak = ordered[peak_i]
-                peak_tag = peak["tag"]
+
+            if drop >= 0.02:
+                # 已经明显低于峰值：无论末段微升还是下跌，都属触顶之后的下降/走平段
+                if tail3[-1] < tail3[-2]:
+                    shape = "末段跌幅还在扩大"
+                else:
+                    shape = "末段已跌到底并转为走平"
                 txt += (f"，<b>但曲线已在 {peak_tag} 触顶回落</b>：最近三段为 "
-                        f"{tail3[0]:+.03f} → {tail3[1]:+.03f} → {tail3[2]:+.03f}，"
-                        f"末段跌幅还在扩大。这不是平台期，是<b>过拟合下降段</b>——"
-                        f"PSNR 峰值锁定在 {peak_tag}（{peak['psnr']:.3f} dB），"
+                        f"{tail3[0]:+.03f} → {tail3[1]:+.03f} → {tail3[2]:+.03f}，{shape}。"
+                        f"当前 {ordered[-1]['tag']} 比峰值低 <b>{drop:.3f} dB</b>，"
+                        f"这不是平台期，是<b>过拟合下降段</b>——"
+                        f"峰值锁定在 {peak_tag}（{peak['psnr']:.3f} dB），"
                         f"之后的检查点不应作为交付权重。")
             else:
                 span = incs[-3][0] // 1000
                 txt += (f"，<b>最近三段（{span}K 起）均低于 0.20 dB，已进入平台期</b>。"
-                        f"相邻两段之间的微小起伏（{tail3[0]:+.2f} → {tail3[1]:+.2f} → {tail3[2]:+.2f}）"
+                        f"相邻两段之间的微小起伏（{tail3[0]:+.02f} → {tail3[1]:+.02f} → {tail3[2]:+.02f}）"
                         f"属于噪声级波动，不构成\"回升通道\"的依据。"
                         f"继续训练的边际收益已很低，是否续训取决于目标而非曲线。")
         elif last_d > incs[-2][1] and last_d >= 0.2:
