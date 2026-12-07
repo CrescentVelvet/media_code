@@ -26,11 +26,42 @@ MC=/data/00950754/code/media_code
 EV=$MC/finesplat/50_eval_context_fit.py
 FS=/data/00950754/repos/FineSplat
 MVP=/data/00950754/repos/MVP
-CFG=$MC/finesplat/configs/stage1/app_backbone_pretrain.server.yaml
 DATA=/data/sata/00950754/dl3dv/dl3dv_480_fs
 CKPT_DIR=${CKPT_DIR:-/data/sata/00950754/stage1_formal/ckpt_1a}
 OUT=${OUT:-/data/sata/00950754/ctx_fit_all}
 VIEWS=${VIEWS:-6}
+
+# 配置必须与 ckpt 阶段匹配，否则模型类/头维度对不上，check_ckpt_against 会直接失败。
+#   1-a: model.mvp.MVPModel        + 16 高斯/patch + SH0 → gaussian_decoder.1.weight (224,1024)
+#   1-b: model.mvp_offset.MVPModel +  4 高斯/patch + SH1 → gaussian_decoder.1.weight  (92,1024)
+# CFG_STAGE 可显式指定 1a/1b；不指定时按 ckpt 头行数自动判（见 cfg_for_ckpt）。
+CFG_STAGE=${CFG_STAGE:-}
+CFG_1A=${CFG_1A:-$MC/finesplat/configs/stage1/app_backbone_pretrain.server.yaml}
+CFG_1B=${CFG_1B:-$MC/finesplat/configs/stage1/app_backbone_finetune.server.yaml}
+
+# 读 ckpt['model'|'ema'] 里 gaussian_decoder.1.weight 的 0 维，判断阶段。
+# 224 = 1-a（16 高斯/patch × 14 通道），92 = 1-b（4 × 23）。读不到返回空。
+cfg_for_ckpt() {
+  "$PY" - "$1" "$CFG_1A" "$CFG_1B" "$CFG_STAGE" 2>/dev/null <<'PYEOF'
+import sys, torch
+ck_path, cfg_1a, cfg_1b, stage = sys.argv[1:5]
+try:
+    ck = torch.load(ck_path, map_location="cpu", weights_only=True)
+except Exception as e:
+    print("", end=""); raise SystemExit(0)
+sd = ck.get("ema") or ck.get("model") or {}
+w = sd.get("gaussian_decoder.1.weight")
+rows = int(w.shape[0]) if w is not None and hasattr(w, "shape") else -1
+if stage in ("1a", "1b"):
+    print(cfg_1a if stage == "1a" else cfg_1b, end=""); raise SystemExit(0)
+if rows == 224:
+    print(cfg_1a, end="")
+elif rows == 92:
+    print(cfg_1b, end="")
+else:
+    print("", end="")
+PYEOF
+}
 
 mkdir -p "$OUT"
 { date; hostname; nvidia-smi --query-gpu=name,memory.total --format=csv,noheader; } \
@@ -39,14 +70,20 @@ mkdir -p "$OUT"
 echo "===== 前置门 ====="
 [ -f "$EV" ] || { echo "MISSING $EV"; exit 8; }
 grep -q "context 自拟合" "$EV" || { echo "STALE: $EV 不像 50 号"; exit 8; }
-[ -f "$CFG" ] || { echo "MISSING $CFG"; exit 8; }
+[ -f "$CFG_1A" ] || { echo "MISSING 1-a 配置 $CFG_1A"; exit 8; }
+[ -f "$CFG_1B" ] || { echo "MISSING 1-b 配置 $CFG_1B"; exit 8; }
+case "${CFG_STAGE:-}" in
+  ""|1a|1b) ;;
+  *) echo "CFG_STAGE 只接受 1a / 1b（或留空自动判），收到 '$CFG_STAGE'"; exit 8;;
+esac
 [ -d "$DATA/test" ] || { echo "MISSING $DATA/test"; exit 8; }
 [ -f "$FS/src/data/DL3DV/eval_ctx${VIEWS}_tgt8.json" ] || {
   echo "MISSING fixture eval_ctx${VIEWS}_tgt8.json"; exit 8; }
 
 # 评测器身份留痕：跨报告核对是不是同一份代码
-sha256sum "$EV" "$CFG" > "$OUT/eval_identity.txt"
+sha256sum "$EV" "$CFG_1A" "$CFG_1B" > "$OUT/eval_identity.txt"
 cat "$OUT/eval_identity.txt"
+echo "  CFG_STAGE=${CFG_STAGE:-auto}（auto=按 ckpt 头行数判 224→1a / 92→1b）"
 
 echo
 echo "===== 待评 ckpt ====="
@@ -89,9 +126,22 @@ for CK in "${CKPTS[@]}"; do
   echo "$CK" > "$O/ckpt_path.txt"
   T0=$(date +%s)
 
+  # 本 ckpt 该用哪份配置（1-a/1-b 的模型类与头维度不同，混用必 CKPT_MISMATCH）
+  CKCFG=${CFG_STAGE:+$([ "$CFG_STAGE" = "1b" ] && echo "$CFG_1B" || echo "$CFG_1A")}
+  if [ -z "${CKCFG:-}" ]; then
+    CKCFG=$(cfg_for_ckpt "$CK")
+  fi
+  if [ -z "${CKCFG:-}" ] || [ ! -f "$CKCFG" ]; then
+    echo "  ❌ CFG_UNRESOLVED: 无法从 ckpt 判定阶段（头行数既不是 224 也不是 92），跳过"
+    echo "unresolved" > "$O/EVAL_SKIP"
+    RC_ALL=1
+    continue
+  fi
+  echo "  cfg: $(basename "$CKCFG")"
+
   $PY "$EV" \
     --ckpt "$CK" \
-    --config "$CFG" \
+    --config "$CKCFG" \
     --data-root "$DATA" \
     --out "$O/ctxfit" \
     --views "$VIEWS" \
