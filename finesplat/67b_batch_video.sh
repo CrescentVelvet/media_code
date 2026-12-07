@@ -16,7 +16,7 @@ conda activate mvp
 PY=/home/velvet/miniconda3/envs/mvp/bin/python
 MC=/mnt/c/code/media_code
 CASES="/mnt/d/dataset/测试数据/海思端侧重建拍摄数据v2"
-ROOT="/mnt/d/output/results/finesplat_results/20261207_stage1_video"
+ROOT="${ROOT:-/mnt/d/output/results/finesplat_results/20261207_stage1_video}"
 CKPT_DIR="/mnt/d/output/model/finesplat"
 
 CASESEL="${CASESEL:-case1,case2,case18}"
@@ -24,6 +24,9 @@ RSIZE="${RSIZE:-448}"
 RFPS="${RFPS:-24}"
 FPS_PER_SEG="${FPS_PER_SEG:-12}"
 BITRATE="${BITRATE:-8M}"
+# 与官方权重渲染图对拍：默认关闭。旧 s1_p/rendering 是**官方权重**产物，
+# 与自训 1-a 不是同一模型，拿它当"链路对不对"的判据会误判（实测只 21 dB）。
+REFCHECK="${REFCHECK:-0}"
 
 declare -A SHA=( [120000]="5b91be72f2767449" [100000]="32b872b3ce487f32" )
 STEPS="${STEPS:-120000 100000}"
@@ -42,13 +45,14 @@ for cn in "${WANT[@]}"; do
     CKPT="$CKPT_DIR/ckpt_$(printf '%016d' "$st")_ema.pt"
     [ -f "$CKPT" ] || { echo "⚠️ 跳过：缺 $CKPT"; continue; }
     OUT="$ROOT/$cn/$st"
+    REFARG=""
+    [ "$REFCHECK" = "1" ] && REFARG="--ref-rendering $CASES/$CASE/finesplat/s1_p/000001_${cn}/rendering"
     echo
     echo "════════ $cn @ ${st} ════════"
     "$PY" 67_render_stage1_video.py \
       --ckpt "$CKPT" --case-dir "$CASES/$CASE" --out "$OUT" \
       --size "$RSIZE" --fps "$RFPS" --frames-per-seg "$FPS_PER_SEG" \
-      --bitrate "$BITRATE" --expect-sha256 "${SHA[$st]}" \
-      --ref-rendering "$CASES/$CASE/finesplat/s1_p/000001_${cn}/rendering" \
+      --bitrate "$BITRATE" --expect-sha256 "${SHA[$st]}" $REFARG \
       2>&1 | tail -12
     RC=${PIPESTATUS[0]}
     if [ "$RC" -ne 0 ]; then echo "❌ [$cn@$st] exit=$RC" >&2; continue; fi
