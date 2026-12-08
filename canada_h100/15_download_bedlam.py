@@ -18,17 +18,17 @@ import 14，避免同一套代码维护两遍。
   - v1 序列内相机完全静止（跨度精确 0.00），零视差 → 不能做多视角前馈重建
   - v2 序列内相机真实运动（跨度 2.4–5.2m，相邻帧 4–5cm），可做
   - 单目录：v1 1000 序列 = 495GiB；v2 250 序列 = 449GiB（深度 345 + RGB 104）
-  - 有深度的 upperbody 目录只有 4 个；名字最像人像的 portrait 三个目录【无深度】
+  - 名字最像人像的 portrait 三个目录【无深度】
+  - ⚠️ upperbody 是「仅旋转」机位，**零视差**，对多视角前馈重建无价值（实测见 CAMERA_MOTION）
 
 用法（服务器上）:
   export HF_TOKEN=hf_xxxxxx
-  ./15_download_bedlam.py --list                          # 看 v2 有哪些目录/数据类型
+  ./15_download_bedlam.py --list                          # 看目录/数据类型 + 相机运动分组
   ./15_download_bedlam.py --list --both                   # 同时看 RGB 与 depth 两侧
-  ./15_download_bedlam.py --parts gt --dirs 20250211_1_250_ai1105_upperbody
   ./15_download_bedlam.py --both --parts gt \\             # 只下 GT 小包（MB 级）先验证
-      --dirs 20250214_1_250_chemicalplant_upperbody
-  ./15_download_bedlam.py --both --parts gt,rgb,depth \\    # 正式下载
-      --dirs 20250211_1_250_ai1105_upperbody --max-bytes 500G
+      --dirs 20240806_1_250_ai1101_vcam
+  ./15_download_bedlam.py --both --parts gt,rgb,depth \\    # 正式下载（约 449GB/目录）
+      --dirs 20240806_1_250_ai1101_vcam --max-bytes 500G
 
 设计要点:
   - 断点/.part/Range 续传、401 立即中止、进度条，全部来自 14_download_dl3dv.py
@@ -79,13 +79,50 @@ PART_MAP = {
 PART_ALIAS = {"gt": "gt", "rgb": "rgb", "depth": "depth", "mask": "mask",
               "masks": "mask", "mp4": "mp4", "overview": "overview"}
 
-# 有深度的 upperbody 目录（2026-12-08 实测 BEDLAM2-depth 的 25 个目录里筛出）
-UPPERBODY_WITH_DEPTH = [
-    "20250211_1_250_ai1105_upperbody",
-    "20250212_1_250_yakohama_upperbody",
-    "20250214_1_250_chemicalplant_upperbody",
-    "20250218_2-3_250_middleeast_upperbody",
-]
+# 相机运动分组（2026-12-08 实测：读 GT 里逐帧位姿，算序列内位置/yaw 跨度）
+#
+# 分类依据是「序列内相机有没有平移」，不是名字像不像人像。前馈几何头要的是同一
+# 静态场景的多视角视差；只有旋转的机位等于单目重复采样，加视角不加信息。
+#
+# MEASURED：真的读位姿算过（4 个目录 × 250 序列，结论是全称判断）
+# INFERRED：只按命名推断，没实测 → 用之前请先自己抽 1 个序列验
+CAMERA_MOTION = {
+    "MEASURED": {
+        # 仅旋转、零平移：跨度精确 0.00。不要用。
+        "20250211_1_250_ai1105_upperbody": ("upperbody", "零平移", False),
+        # 有平移 3–5m，相邻帧 4–5cm，人尺度最近 → 首选
+        "20240806_1_250_ai1101_vcam": ("vcam", "3–5m", True),
+        # yaw 跨 359°，但场景是公里级街景，人在画面里很小
+        "20241211_5-10_250_rome_orbit_zoom": ("orbit_zoom", "242–423m", True),
+        "20241213_1_250_rome_tracking": ("tracking", "169–306m", True),
+    },
+    # v1 全库同类问题：序列内相机跨度精确 0.00（6 序列验证），只能做单目监督
+    "V1_ALL_ZERO_PARALLAX": True,
+}
+
+# 无深度的目录，即便运动合格也做不了几何监督
+NO_DEPTH_HINT = "portrait 三个目录【无深度】"
+
+
+def motion_note(name):
+    """给一个目录名，返回 (分组, 平移量, 可用于多视角?, 是否实测)。
+
+    四个字段都是显式的：不要靠字符串里有没有「推断」二字反推可信度 —— 第一版
+    就是这么写的，结果 hdri 目录（内容里根本没这个词）被当成"已实测"。
+    """
+    row = CAMERA_MOTION["MEASURED"].get(name)
+    if row:
+        return row + (True,)
+    low = name.lower()
+    # 按命名后缀推断运动量级（未实测）
+    for suf, mag in (("upperbody", "零平移"), ("orbit_zoom", "数十–数百 m"),
+                     ("dolly_zoom", "数 m"), ("tracking", "百米级"),
+                     ("dollyz_zoom", "数 m"), ("vcamego", "数 m"),
+                     ("approach", "数 m"), ("vcam", "数 m")):
+        if suf in low:
+            return (suf, mag, suf != "upperbody", False)
+    # 命名看不出机位类型（hdri 等）：不敢断言能用，也不敢断言不能用
+    return ("unknown", "未知（命名无法判断）", None, False)
 
 
 def default_out_for(repo):
@@ -194,11 +231,73 @@ def print_overview(cfgs):
     print()
     print("提示: --parts 取值 " + " / ".join(sorted(set(
         v for m in PART_MAP.values() for v in m.values()))))
-    print("      upperbody 且有深度（推荐，4 个）:")
-    for d in UPPERBODY_WITH_DEPTH:
-        print(f"        {d}")
+
+    # 有深度的目录集合 = 出现在任一 -depth repo 里的顶层目录
+    depth_dirs = set()
+    for repo, subs in cfgs.items():
+        if repo.endswith("-depth"):
+            depth_dirs |= set(subs)
+    have_depth_info = bool(depth_dirs)
+    if not have_depth_info:
+        # 只看 RGB 侧时无法判断有无深度，退回用主 repo 的目录，只按相机运动分组
+        for repo, subs in cfgs.items():
+            if not repo.endswith("-depth"):
+                depth_dirs |= set(subs)
+    if not depth_dirs:
+        print()
+        return
+
+    # 按「能不能做多视角」分三档：确定能用 / 确定不能用 / 命名看不出
+    usable, zero_motion, unknown = [], [], []
+    for d in sorted(depth_dirs):
+        group, mag, ok, measured = motion_note(d)
+        if ok is False:
+            zero_motion.append((d, group, mag, measured))
+        elif ok is None:
+            unknown.append((d, group, mag))
+        else:
+            usable.append((d, group, mag, measured))
+
+    head = f"📷 有深度的目录 {len(depth_dirs)} 个" if have_depth_info \
+        else f"📷 目录 {len(depth_dirs)} 个（未加 --both，无法判断有无深度）"
     print()
-    print("      有深度的全部 25 个目录用: --both --list  （看 BEDLAM2-depth 那一栏）")
+    print(f"{head}，按相机运动分组：")
+    print("-" * 78)
+    print(f"  ✅ 可用于多视角前馈重建（{len(usable)} 个）")
+    shown = 0
+    for d, g, mag, measured in usable:
+        # 66 个目录全量打印太长，实测过的必须列全，推断的最多列 6 个
+        if not measured and shown >= 6:
+            continue
+        tag = "" if measured else "  【推断】"
+        print(f"      {d:<44} {g:<12} {mag}{tag}")
+        if not measured:
+            shown += 1
+    rest = len(usable) - shown - sum(1 for u in usable if u[3])
+    if rest > 0:
+        print(f"      …另有 {rest} 个目录省略（命名推断有运动，量级未实测）")
+    if zero_motion:
+        print()
+        print(f"  ❌ 仅旋转/零平移，零视差，不要用（{len(zero_motion)} 个）")
+        for d, g, mag, measured in zero_motion:
+            tag = "" if measured else "【推断】"
+            print(f"      {d:<44} {g:<12} {mag}{tag}")
+    if unknown:
+        print()
+        print(f"  ❓ 命名看不出机位类型，用前须自己抽序列验（{len(unknown)} 个）")
+        for d, g, mag in unknown[:8]:
+            print(f"      {d}")
+        if len(unknown) > 8:
+            print(f"      …另有 {len(unknown) - 8} 个，全量列表见 --repo <x> --list 输出")
+    print()
+    print("  说明：「实测」= 2026-12-08 读逐帧位姿算过（每目录 250 序列）；")
+    print("        标【推断】的只按命名推测，用前先自己抽 1 个序列验一下。")
+    if have_depth_info:
+        print(f"        另注：{NO_DEPTH_HINT}")
+    else:
+        print("        另注：深度覆盖不易猜，选目录前建议加 --both 看一眼。")
+    if CAMERA_MOTION["V1_ALL_ZERO_PARALLAX"]:
+        print("        v1（BEDLAM）全库序列内也是零视差，只能做单目监督。")
 
 
 def main():
