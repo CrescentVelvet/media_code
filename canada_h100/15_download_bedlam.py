@@ -79,34 +79,60 @@ PART_MAP = {
 PART_ALIAS = {"gt": "gt", "rgb": "rgb", "depth": "depth", "mask": "mask",
               "masks": "mask", "mp4": "mp4", "overview": "overview"}
 
-# 相机运动分组（2026-12-08 实测：解包全帧，按位姿极差统计）
+# 相机运动分组（2026-12-08 实测 20 个候选目录，权威口径 = 逐帧 meta 的 curPos）
 #
-# 分类依据是「序列内相机有没有平移」，不是名字像不像人像。前馈几何头要的是同一
+# 分类依据是「序列内相机位置极差」，不是名字像不像人像。前馈几何头要的是同一
 # 静态场景的多视角视差；只有旋转的机位等于单目重复采样，加视角不加信息。
 #
-# ⚠️ 坐标单位是 **cm**。三证：config 里 camera_height_min/max=50/250、be_seq.csv
-# 的 ground_height_world=-140、首帧 curPos/z=12.98（+ ground 140 = 离地 153cm）。
-# 早期记录把 cm 当 m 写过「3–5m」，量级差 100 倍，已推翻。
+# ⚠️ 坐标单位是 **cm**。三证：config 里 camera_height_min/max、be_seq.csv 的
+# ground_height_world=-140、首帧 curPos/z=12.98（+ ground 140 = 离地 153cm）。
+# 早期记录把 cm 当 m 写过「vcam 3–5m」，量级差 100 倍，已推翻。
+#
+# ⚠️ 不要用 be_camera_animations.json 判运动：cam_follow_*_shake 类（tracking）
+# 里 cameraroot/camera_local 全是 null，会测出 0 极差假象。必须读逐帧 meta。
 #
 # 评级用字符串枚举，别用 True/False/None —— None 同时表达「评级未知」和
-# 「命名看不出机位」，第一版就这么混着用，结果已实测的 vcam 被归到"未知"档。
+# 「命名看不出机位」，第一版就这么混用，结果已实测的 vcam 被归到"未知"档。
 RATING = {
-    "ok": "有明确视差，可用",
-    "weak": "视差偏小/量级待核，能用但需先验",
-    "zero": "仅旋转零平移，零视差，不要用",
-    "unknown": "定位类型未知，须自己抽序列验",
+    "ok": "视差充足，优先",
+    "weak": "视差偏小，勉强可用",
+    "zero": "零视差，不要用",
+    "unknown": "未实测",
 }
 
+# 实测极差（cm，p50 / max）—— 20 个目录共 5000 个序列抽样（每目录前 40 序列全帧）
 CAMERA_MOTION = {
     "MEASURED": {
-        # 仅旋转、零平移：跨度精确 0.00。不要用。
+        # —— 强视差：位置极差 1–5m，真正的多视角 ——
+        # 极差 483 / 707cm，yaw 32°，busstation 街景
+        "20241001_5-10_250_busstation_orbit_zoom": ("orbit_zoom", "483 / 707cm", "ok"),
+        # 极差 409 / 479cm，逼近人（approach），yaw 仅 9°
+        "20250206_4-7_250_yakohama_vcamego_approach": ("vcamego_approach", "409 / 479cm", "ok"),
+        # 极差 328 / 526cm，yaw 32°，罗马街景
+        "20241211_5-10_250_rome_orbit_zoom": ("orbit_zoom", "328 / 526cm", "ok"),
+        # —— 中等视差：1–3m ——
+        "20241210_5-10_250_rome_dollyz_zoom": ("dollyz_zoom", "266 / 393cm", "ok"),
+        "20241213_1_250_rome_tracking": ("tracking", "248 / 553cm", "ok"),
+        "20250123_1_250_chemicalplant_vcamego": ("vcamego", "237 / 319cm", "ok"),
+        "20250103_1_250_rome_vcam": ("vcam", "213 / 248cm", "ok"),
+        "20250114_4-5_250_chemicalplant_dolly_zoom": ("dolly_zoom", "188 / 327cm", "ok"),
+        "20241219_5_250_chemicalplant_dollyz_zoom": ("dollyz_zoom", "186 / 292cm", "ok"),
+        "20241212_5-10_250_rome_dolly_zoom": ("dolly_zoom", "183 / 337cm", "ok"),
+        "20250110_1_250_chemicalplant_vcam": ("vcam", "181 / 360cm", "ok"),
+        "20240813_1_250_ai1004_tracking": ("tracking", "178 / 711cm", "ok"),
+        "20250113_1_250_rome_vcam": ("vcam", "137 / 200cm", "ok"),
+        "20250219_3-4_250_middleeast_vcam_approach": ("vcam_approach", "110 / 370cm", "ok"),
+        # —— 弱视差：几十厘米 ——
+        "20250131_1_250_ai1102_vcamego": ("vcamego", "68 / 135cm", "weak"),
+        # —— 几乎零视差：几厘米（早期被误记成 3–5m）——
+        "20240806_1_250_ai1101_vcam": ("vcam", "4.4 / 46cm", "weak"),
+        "20240809_1_250_ai1102_vcam": ("vcam", "5.9 / 45cm", "weak"),
+        "20241217_1_250_rome_vcam": ("vcam", "5.2 / 45cm", "weak"),
+        "20240808_1_250_ai1105_vcam": ("vcam", "5.1 / 36cm", "weak"),
+        # —— 零平移：hdri 是纯转台/环境贴图，位置极差精确 0 ——
+        "20241114_1_4619_hdri": ("hdri", "0 / 0cm", "zero"),
+        "20241204_1_2120_hdri": ("hdri", "0 / 0cm", "zero"),
         "20250211_1_250_ai1105_upperbody": ("upperbody", "零平移", "zero"),
-        # ⚠️ 实测几乎无视差：yaw p50 3.2°/max 18.1°，位置极差 p50 5.7cm/max 62.7cm，
-        #    yaw>30° 的 0/250、>100cm 的 0/250。能用但不理想（见 12-08 记忆）。
-        "20240806_1_250_ai1101_vcam": ("vcam", "极差≤63cm / yaw≤18°", "weak"),
-        # yaw 跨 359°；原始记录 242–423（cm 制 → 2.4–4.2m），未按 cm 复核
-        "20241211_5-10_250_rome_orbit_zoom": ("orbit_zoom", "242–423〔疑 cm〕", "ok"),
-        "20241213_1_250_rome_tracking": ("tracking", "169–306〔疑 cm〕", "ok"),
     },
     # v1 全库同类问题：序列内相机跨度精确 0.00（6 序列验证），只能做单目监督
     "V1_ALL_ZERO_PARALLAX": True,
@@ -309,7 +335,10 @@ def print_overview(cfgs):
         if len(unknown) > 8:
             print(f"      …另有 {len(unknown) - 8} 个，全量列表见 --repo <x> --list 输出")
     print()
-    print("  说明：「实测」= 2026-12-08 读逐帧位姿算过（每目录 250 序列）；")
+    print("  说明：「实测」= 2026-12-08 读逐帧 meta 的 curPos（每目录前 40 序列全帧），")
+    print("        数字是序列内相机位置极差 p50 / max，单位 cm；yaw 未列。")
+    print("        ⚠️ 不要用 be_camera_animations.json 判运动：tracking 类那里面")
+    print("           cameraroot/camera_local 全是 null，会测出 0 极差的假象。")
     print("        标【推断】的只按命名推测，用前先自己抽 1 个序列验一下。")
     if have_depth_info:
         print(f"        另注：{NO_DEPTH_HINT}")
