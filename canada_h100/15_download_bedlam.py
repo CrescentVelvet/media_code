@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""BEDLAM / BEDLAM2 选择性下载器（断点续传 + 进度条）。
+
+数据集（MPI-IS，gated auto，需先在网页点 Agree 再带 HF token）:
+  Intelligent-Systems/BEDLAM          RGB+GT+mask  2.2TB 深度另见 -depth
+  Intelligent-Systems/BEDLAM-depth    深度 EXR 32bit 3.8TB，30/30 目录 100% 覆盖
+  Intelligent-Systems/BEDLAM2         RGB+GT       11TB  深度另见 -depth
+  Intelligent-Systems/BEDLAM2-depth   深度 EXR 16bit 15TB，仅 25/66 目录、约 44% 图像
+
+⚠️ 深度包不含图像也不含 GT（官方 README 明写），要深度必须成对下载同一目录的两份。
+
+为什么不直接复用 14：14 的清单是「顶层目录 = 分卷」的两层结构；BEDLAM 是
+「<序列组目录>/<数据类型>/<xxx.tar>」三层，且 tar 动辄 40–65GB、单目录 449–495GiB，
+必须能按 part 和目录裁剪，否则起步就是 TB 级。下载引擎/进度面板/续传逻辑直接
+import 14，避免同一套代码维护两遍。
+
+实测（2026-12-08，读 HF 清单 + 下载 GT 包核对）:
+  - v1 序列内相机完全静止（跨度精确 0.00），零视差 → 不能做多视角前馈重建
+  - v2 序列内相机真实运动（跨度 2.4–5.2m，相邻帧 4–5cm），可做
+  - 单目录：v1 1000 序列 = 495GiB；v2 250 序列 = 449GiB（深度 345 + RGB 104）
+  - 有深度的 upperbody 目录只有 4 个；名字最像人像的 portrait 三个目录【无深度】
+
+用法（服务器上）:
+  export HF_TOKEN=hf_xxxxxx
+  ./15_download_bedlam.py --list                          # 看 v2 有哪些目录/数据类型
+  ./15_download_bedlam.py --list --both                   # 同时看 RGB 与 depth 两侧
+  ./15_download_bedlam.py --parts gt --dirs 20250211_1_250_ai1105_upperbody
+  ./15_download_bedlam.py --both --parts gt \\             # 只下 GT 小包（MB 级）先验证
+      --dirs 20250214_1_250_chemicalplant_upperbody
+  ./15_download_bedlam.py --both --parts gt,rgb,depth \\    # 正式下载
+      --dirs 20250211_1_250_ai1105_upperbody --max-bytes 500G
+
+设计要点:
+  - 断点/.part/Range 续传、401 立即中止、进度条，全部来自 14_download_dl3dv.py
+  - 三层遍历按需触发：--list 只看目录与数据类型（便宜），选中目录才列到底（贵）
+  - --max-bytes 在下载前卡总量，避免一条命令误拉 TB 级
+  - 目标目录按 repo 隔离（DL3DV 不比 BEDLAM：同名 tar 不存在，但仍分开好管理）
+"""
+import argparse
+import importlib.util
+import json
+import os
+import sys
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load_engine():
+    """import 14 的下载引擎。文件名以数字开头，不能用普通 import。"""
+    path = os.path.join(HERE, "14_download_dl3dv.py")
+    if not os.path.isfile(path):
+        sys.exit(f"❌ 找不到下载引擎 {path}\n   15 依赖同目录的 14_download_dl3dv.py，请一起 checkout。")
+    spec = importlib.util.spec_from_file_location("dl3dv_engine", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+dl = _load_engine()
+
+REPOS = {
+    "BEDLAM": "Intelligent-Systems/BEDLAM",
+    "BEDLAM-depth": "Intelligent-Systems/BEDLAM-depth",
+    "BEDLAM2": "Intelligent-Systems/BEDLAM2",
+    "BEDLAM2-depth": "Intelligent-Systems/BEDLAM2-depth",
+}
+
+# 每个 repo 内部的数据类型子目录 → 统一 part 名。用于 --parts 过滤。
+PART_MAP = {
+    "BEDLAM": {"ground_truth": "gt", "png": "rgb", "masks": "mask", "mp4": "mp4"},
+    "BEDLAM-depth": {"depth": "depth"},
+    "BEDLAM2": {"ground_truth": "gt", "png": "rgb", "mp4": "mp4", "overview": "overview"},
+    "BEDLAM2-depth": {"exr_depth": "depth", "ground_truth": "gt"},
+}
+# --parts 的合法取值（含缩写别名）
+PART_ALIAS = {"gt": "gt", "rgb": "rgb", "depth": "depth", "mask": "mask",
+              "masks": "mask", "mp4": "mp4", "overview": "overview"}
+
+# 有深度的 upperbody 目录（2026-12-08 实测 BEDLAM2-depth 的 25 个目录里筛出）
+UPPERBODY_WITH_DEPTH = [
+    "20250211_1_250_ai1105_upperbody",
+    "20250212_1_250_yakohama_upperbody",
+    "20250214_1_250_chemicalplant_upperbody",
+    "20250218_2-3_250_middleeast_upperbody",
+]
+
+
+def default_out_for(repo):
+    name = repo
+    return (f"D:\\dataset\\训练数据\\{name}" if os.name == "nt"
+            else f"/data/sata/00950754/bedlam/{name}")
+
+
+class BedlamHF(dl.HF):
+    """在 14 的 HF 基础上加「三层遍历」。"""
+
+    def children(self, path=""):
+        """列一层子项（目录+文件），带 429 退避。"""
+        url = f"{self.endpoint}/api/datasets/{dl.REPO}/tree/main" + (f"/{path}" if path else "")
+        out = []
+        while url:
+            data, link = self._get_json(url)
+            out.extend(data)
+            url = link.split("<")[1].split(">")[0] if 'rel="next"' in link else None
+        return out
+
+    def subdirs(self, path=""):
+        return sorted(x["path"].rsplit("/", 1)[-1] for x in self.children(path)
+                      if x.get("type") == "directory")
+
+    def files_under(self, path, parts, want_dirs, budget=None):
+        """列 <dir>/<part>/*.tar 到底。只对 want_dirs 里的目录下探，避免上百次请求。"""
+        part_map = PART_MAP.get(_repo_short(), {})
+        files = []
+        dirs = [d for d in self.subdirs(path) if not want_dirs or d in want_dirs]
+        skipped = [d for d in want_dirs if d not in dirs]
+        if skipped:
+            print(f"⚠️ 这些目录在 {dl.REPO} 里不存在，已跳过: {', '.join(skipped[:5])}")
+        total = len(dirs)
+        for i, d in enumerate(dirs, 1):
+            subs = self.subdirs(f"{path}/{d}" if path else d)
+            picked = [s for s in subs if part_map.get(s) in parts]
+            if not picked:
+                continue
+            for s in picked:
+                rel_dir = f"{path}/{d}/{s}" if path else f"{d}/{s}"
+                items = self.children(quote(rel_dir, safe="/"))
+                got = 0
+                for it in items:
+                    if it.get("type") != "file":
+                        continue
+                    name = it["path"].rsplit("/", 1)[-1]
+                    if not (name.endswith(".tar") or name.endswith(".tar.gz")):
+                        continue  # 跳过 .xxh128 校验文件
+                    size = int(it.get("size") or 0)
+                    files.append({"path": it["path"], "size": size, "sha256": None})
+                    got += size
+                print(f"  [{i}/{total}] {d}/{s}  {dl.fmt_size(got)}")
+                if budget and sum(f["size"] for f in files) > budget:
+                    print(f"⚠️ 已超出 --max-bytes {dl.fmt_size(budget)}，停止列清单")
+                    return files
+        return files
+
+
+def _repo_short():
+    return dl.REPO.rsplit("/", 1)[-1]
+
+
+def resolve_repos(spec, both):
+    """--repo 接短名/BEDLAM/BEDLAM-depth/...；--both 自动带 -depth 配对。"""
+    names = [x.strip() for x in (spec or "BEDLAM2").split(",") if x.strip()]
+    out = []
+    for n in names:
+        key = n if n in REPOS else None
+        if key is None:
+            low = n.lower().replace("_", "").replace("-", "")
+            for k in REPOS:
+                if k.lower().replace("-", "").replace("2", "") == low.replace("2", ""):
+                    key = k
+                    break
+            if key is None:
+                key = n
+        out.append(key)
+        if both and not key.endswith("-depth") and f"{key}-depth" in REPOS:
+            out.append(f"{key}-depth")
+    # 去重保序
+    seen, res = set(), []
+    for k in out:
+        if k in seen:
+            continue
+        seen.add(k)
+        if k not in REPOS:
+            sys.exit(f"❌ 不认识的 repo: {k}\n   可选: {', '.join(REPOS)}")
+        res.append(k)
+    return res
+
+
+def print_overview(cfgs):
+    print()
+    print(f"{'repo':<18}{'顶层目录数':>10}   数据类型（该 repo 内可用的 --parts）")
+    print("-" * 78)
+    for repo, subs in cfgs.items():
+        parts = sorted(set(PART_MAP.get(repo, {}).values()))
+        print(f"{repo:<18}{len(subs):>10}   {', '.join(parts)}")
+    print()
+    print("各 repo 的 <顶层目录>/<数据类型>/ 映射:")
+    for repo, subs in cfgs.items():
+        print(f"  [{repo}]")
+        for d, v in sorted(PART_MAP.get(repo, {}).items()):
+            print(f"      {d:<16} → --parts {v}")
+    print()
+    print("提示: --parts 取值 " + " / ".join(sorted(set(
+        v for m in PART_MAP.values() for v in m.values()))))
+    print("      upperbody 且有深度（推荐，4 个）:")
+    for d in UPPERBODY_WITH_DEPTH:
+        print(f"        {d}")
+    print()
+    print("      有深度的全部 25 个目录用: --both --list  （看 BEDLAM2-depth 那一栏）")
+
+
+def main():
+    dl.setup_stdout()
+    p = argparse.ArgumentParser(
+        description="BEDLAM / BEDLAM2 选择性下载器（断点续传 + 进度条）",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("--repo", default="BEDLAM2",
+                   help="BEDLAM / BEDLAM2 / BEDLAM-depth / BEDLAM2-depth，可逗号分隔（默认 BEDLAM2）")
+    p.add_argument("--both", action="store_true", help="自动配对下载 <repo> + <repo>-depth")
+    p.add_argument("--parts", default="gt",
+                   help="下载哪类数据，逗号分隔：gt,rgb,depth,mask,mp4（默认 gt）")
+    p.add_argument("--dirs", nargs="*", help="只下这些顶层目录（不给则全部）")
+    p.add_argument("--max-bytes", type=float, default=None,
+                   help="总量上限，支持 500G / 2T 写法（超了在列清单阶段就停）")
+    p.add_argument("--out", help="输出根目录（默认 /data/sata/00950754/bedlam/<repo>）")
+    p.add_argument("--list", action="store_true", help="只列出目录与数据类型，不下载")
+    p.add_argument("--dry-run", action="store_true", help="列清单并统计总量后退出")
+    p.add_argument("--jobs", type=int, default=4)
+    p.add_argument("--retries", type=int, default=5)
+    p.add_argument("--timeout", type=float, default=60.0)
+    p.add_argument("--endpoint", default=os.environ.get("HF_ENDPOINT", "https://huggingface.co"))
+    p.add_argument("--token")
+    p.add_argument("--proxy", nargs="?", const="", default=None)
+    p.add_argument("--insecure", action="store_true")
+    p.add_argument("--refresh", action="store_true")
+    p.add_argument("--plain", action="store_true")
+    args = p.parse_args()
+
+    parts = {PART_ALIAS.get(x.strip().lower(), x.strip().lower())
+             for x in args.parts.split(",") if x.strip()}
+    bad = parts - set(PART_ALIAS.values())
+    if bad:
+        sys.exit(f"❌ --parts 有未知取值: {bad}\n   可选: gt / rgb / depth / mask / mp4 / overview")
+
+    max_bytes = None
+    if args.max_bytes:
+        max_bytes = parse_size_arg(args.max_bytes)
+
+    repos = resolve_repos(args.repo, args.both)
+    token = dl.find_token(args.token)
+
+    # --list：只看目录结构，不下探到 tar（省上百次请求）
+    if args.list:
+        cfgs = {}
+        for repo in repos:
+            dl.REPO = REPOS[repo]
+            client = BedlamHF(args.endpoint, token, args.proxy, args.timeout, args.insecure)
+            try:
+                subs = client.subdirs("")
+            except dl.AuthError as e:
+                sys.exit(f"❌ 无权访问 {repo}（{e}）\n   到 https://huggingface.co/datasets/{dl.REPO} 点 Agree，再确认 token。")
+            cfgs[repo] = subs
+            time.sleep(2)  # 镜像对连续请求会 429
+        print_overview(cfgs)
+        return 0
+
+    grand = 0
+    for repo in repos:
+        dl.REPO = REPOS[repo]
+        out = os.path.abspath(args.out or default_out_for(repo))
+        print()
+        print("=" * 62)
+        print(f"[配置] repo     : {dl.REPO}")
+        print(f"[配置] 目标目录 : {out}")
+        print(f"[配置] 数据类型 : {sorted(parts)}")
+        print(f"[配置] 目录     : {args.dirs if args.dirs else '全部'}")
+        print(f"[配置] token    : {'***' + token[-4:] if token else '未设置（gated 会 401）'}")
+        print("=" * 62)
+
+        client = BedlamHF(args.endpoint, token, args.proxy, args.timeout, args.insecure)
+        try:
+            files = client.files_under("", parts, set(args.dirs) if args.dirs else None,
+                                       budget=max_bytes)
+        except dl.AuthError as e:
+            sys.exit(f"❌ 无权访问（{e}）\n   1) 打开 https://huggingface.co/datasets/{dl.REPO} 点 Agree\n"
+                     "   2) 确认 HF_TOKEN 是该账号的 read token")
+        except (URLError, HTTPError, OSError) as e:
+            sys.exit(f"❌ 拉清单失败: {e}")
+
+        if not files:
+            print(f"⚠️ {repo} 没有匹配 --parts {sorted(parts)} 的文件")
+            continue
+
+        total = sum(f["size"] for f in files)
+        print(f"\n[清单] {len(files)} 个 tar / {dl.fmt_size(total)}")
+        grand += total
+
+        if args.dry_run:
+            print("[dry-run] 不下载。")
+            continue
+
+        os.makedirs(out, exist_ok=True)
+        free = dl.shutil.disk_usage(dl.nearest_existing(out)).free
+        print(f"[空间] 可用 {dl.fmt_size(free)}")
+        if free < total:
+            sys.exit(f"❌ 空间不足：需要 {dl.fmt_size(total)}，可用 {dl.fmt_size(free)}")
+
+        have = 0
+        for f in files:
+            final = os.path.join(out, *f["path"].split("/"))
+            if os.path.exists(final) and os.path.getsize(final) == f["size"]:
+                have += f["size"]
+        print(f"[计划] 已完成 {dl.fmt_size(have)}，还需 {dl.fmt_size(total - have)}")
+
+        if not token:
+            print("⚠️ 未找到 HF token：gated 仓库需要 token。")
+
+        ansi = (not args.plain) and dl.enable_ansi() and sys.stdout.isatty()
+        ctx = dl.Ctx(out, client, args.jobs, args.retries, False, total, len(files))
+        ctx.done_bytes = have
+        panel = dl.Panel(1 + args.jobs, ansi)
+        run_pool(ctx, files, panel, args.jobs)
+        print(f"✅ {repo} 完成\n")
+
+    if args.dry_run:
+        print(f"\n[dry-run] 合计需下载 {dl.fmt_size(grand)}")
+    return 0
+
+
+def run_pool(ctx, files, panel, jobs):
+    """与 14 的下载循环一致：线程池 + 面板刷新 + 401 立即中止。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    pool = ThreadPoolExecutor(max_workers=jobs)
+    stop = {"auth": None}
+
+    def worker(item):
+        if ctx.stopping.is_set():
+            return
+        try:
+            dl.download_one(ctx, item)
+        except dl.AuthError as e:
+            stop["auth"] = str(e)
+            ctx.stopping.set()
+        except Exception as e:
+            ctx.record_fail(item["path"], f"{type(e).__name__}: {e}")
+
+    try:
+        fs = [pool.submit(worker, it) for it in files]
+        while not all(f.done() for f in fs):
+            panel.render(ctx.lines())
+            time.sleep(0.2)
+            if stop["auth"]:
+                break
+    except KeyboardInterrupt:
+        ctx.stopping.set()
+        print("\n⚠️ 已中断，重跑同一命令即续传。")
+    finally:
+        pool.shutdown(wait=not stop["auth"], cancel_futures=True)
+        panel.render(ctx.lines())
+        panel.close()
+
+    if stop["auth"]:
+        sys.exit(f"❌ 下载过程中鉴权失败：{stop['auth']}\n"
+                 f"   到 https://huggingface.co/datasets/{dl.REPO} 确认已 Agree。")
+
+
+def parse_size_arg(v):
+    """500G / 2T / 800M → 字节。"""
+    s = str(v).strip().upper()
+    mult = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
+    if s and s[-1] in mult:
+        return float(s[:-1]) * mult[s[-1]]
+    return float(s)
+
+
+if __name__ == "__main__":
+    main()
