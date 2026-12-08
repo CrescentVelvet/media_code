@@ -79,22 +79,34 @@ PART_MAP = {
 PART_ALIAS = {"gt": "gt", "rgb": "rgb", "depth": "depth", "mask": "mask",
               "masks": "mask", "mp4": "mp4", "overview": "overview"}
 
-# 相机运动分组（2026-12-08 实测：读 GT 里逐帧位姿，算序列内位置/yaw 跨度）
+# 相机运动分组（2026-12-08 实测：解包全帧，按位姿极差统计）
 #
 # 分类依据是「序列内相机有没有平移」，不是名字像不像人像。前馈几何头要的是同一
 # 静态场景的多视角视差；只有旋转的机位等于单目重复采样，加视角不加信息。
 #
-# MEASURED：真的读位姿算过（4 个目录 × 250 序列，结论是全称判断）
-# INFERRED：只按命名推断，没实测 → 用之前请先自己抽 1 个序列验
+# ⚠️ 坐标单位是 **cm**。三证：config 里 camera_height_min/max=50/250、be_seq.csv
+# 的 ground_height_world=-140、首帧 curPos/z=12.98（+ ground 140 = 离地 153cm）。
+# 早期记录把 cm 当 m 写过「3–5m」，量级差 100 倍，已推翻。
+#
+# 评级用字符串枚举，别用 True/False/None —— None 同时表达「评级未知」和
+# 「命名看不出机位」，第一版就这么混着用，结果已实测的 vcam 被归到"未知"档。
+RATING = {
+    "ok": "有明确视差，可用",
+    "weak": "视差偏小/量级待核，能用但需先验",
+    "zero": "仅旋转零平移，零视差，不要用",
+    "unknown": "定位类型未知，须自己抽序列验",
+}
+
 CAMERA_MOTION = {
     "MEASURED": {
         # 仅旋转、零平移：跨度精确 0.00。不要用。
-        "20250211_1_250_ai1105_upperbody": ("upperbody", "零平移", False),
-        # 有平移 3–5m，相邻帧 4–5cm，人尺度最近 → 首选
-        "20240806_1_250_ai1101_vcam": ("vcam", "3–5m", True),
-        # yaw 跨 359°，但场景是公里级街景，人在画面里很小
-        "20241211_5-10_250_rome_orbit_zoom": ("orbit_zoom", "242–423m", True),
-        "20241213_1_250_rome_tracking": ("tracking", "169–306m", True),
+        "20250211_1_250_ai1105_upperbody": ("upperbody", "零平移", "zero"),
+        # ⚠️ 实测几乎无视差：yaw p50 3.2°/max 18.1°，位置极差 p50 5.7cm/max 62.7cm，
+        #    yaw>30° 的 0/250、>100cm 的 0/250。能用但不理想（见 12-08 记忆）。
+        "20240806_1_250_ai1101_vcam": ("vcam", "极差≤63cm / yaw≤18°", "weak"),
+        # yaw 跨 359°；原始记录 242–423（cm 制 → 2.4–4.2m），未按 cm 复核
+        "20241211_5-10_250_rome_orbit_zoom": ("orbit_zoom", "242–423〔疑 cm〕", "ok"),
+        "20241213_1_250_rome_tracking": ("tracking", "169–306〔疑 cm〕", "ok"),
     },
     # v1 全库同类问题：序列内相机跨度精确 0.00（6 序列验证），只能做单目监督
     "V1_ALL_ZERO_PARALLAX": True,
@@ -105,24 +117,28 @@ NO_DEPTH_HINT = "portrait 三个目录【无深度】"
 
 
 def motion_note(name):
-    """给一个目录名，返回 (分组, 平移量, 可用于多视角?, 是否实测)。
+    """给一个目录名，返回 (分组, 平移量, 评级, 是否实测)。
 
-    四个字段都是显式的：不要靠字符串里有没有「推断」二字反推可信度 —— 第一版
+    评级是 RATING 里的字符串（ok / weak / zero / unknown），不要用 True/False/None
+    —— None 会同时表达「评级未知」和「命名看不出机位」，已踩过一次。
+
+    四个字段都显式返回：也不要靠字符串里有没有「推断」二字反推可信度 —— 第一版
     就是这么写的，结果 hdri 目录（内容里根本没这个词）被当成"已实测"。
     """
     row = CAMERA_MOTION["MEASURED"].get(name)
     if row:
         return row + (True,)
     low = name.lower()
-    # 按命名后缀推断运动量级（未实测）
-    for suf, mag in (("upperbody", "零平移"), ("orbit_zoom", "数十–数百 m"),
-                     ("dolly_zoom", "数 m"), ("tracking", "百米级"),
-                     ("dollyz_zoom", "数 m"), ("vcamego", "数 m"),
-                     ("approach", "数 m"), ("vcam", "数 m")):
+    # 按命名后缀推断机位类型（未实测），统一标「推断」
+    for suf, mag in (("upperbody", "零平移"), ("orbit_zoom", "数十–数百"),
+                     ("dolly_zoom", "数"), ("tracking", "百米级"),
+                     ("dollyz_zoom", "数"), ("vcamego", "数"),
+                     ("approach", "数"), ("vcam", "数")):
         if suf in low:
-            return (suf, mag, suf != "upperbody", False)
+            rating = "zero" if suf == "upperbody" else "ok"
+            return (suf, mag + "〔推断〕", rating, False)
     # 命名看不出机位类型（hdri 等）：不敢断言能用，也不敢断言不能用
-    return ("unknown", "未知（命名无法判断）", None, False)
+    return ("unknown", "未知（命名无法判断）", "unknown", False)
 
 
 def default_out_for(repo):
@@ -247,23 +263,20 @@ def print_overview(cfgs):
         print()
         return
 
-    # 按「能不能做多视角」分三档：确定能用 / 确定不能用 / 命名看不出
-    usable, zero_motion, unknown = [], [], []
+    # 按 RATING 分档
+    buckets = {"ok": [], "weak": [], "zero": [], "unknown": []}
     for d in sorted(depth_dirs):
-        group, mag, ok, measured = motion_note(d)
-        if ok is False:
-            zero_motion.append((d, group, mag, measured))
-        elif ok is None:
-            unknown.append((d, group, mag))
-        else:
-            usable.append((d, group, mag, measured))
+        group, mag, rating, measured = motion_note(d)
+        buckets[rating].append((d, group, mag, measured))
+    usable, weak, zero_motion, unknown = (
+        buckets["ok"], buckets["weak"], buckets["zero"], buckets["unknown"])
 
     head = f"📷 有深度的目录 {len(depth_dirs)} 个" if have_depth_info \
         else f"📷 目录 {len(depth_dirs)} 个（未加 --both，无法判断有无深度）"
     print()
     print(f"{head}，按相机运动分组：")
     print("-" * 78)
-    print(f"  ✅ 可用于多视角前馈重建（{len(usable)} 个）")
+    print(f"  ✅ 有明确视差，可用于多视角前馈重建（{len(usable)} 个）")
     shown = 0
     for d, g, mag, measured in usable:
         # 66 个目录全量打印太长，实测过的必须列全，推断的最多列 6 个
@@ -276,16 +289,22 @@ def print_overview(cfgs):
     rest = len(usable) - shown - sum(1 for u in usable if u[3])
     if rest > 0:
         print(f"      …另有 {rest} 个目录省略（命名推断有运动，量级未实测）")
+    if weak:
+        print()
+        print(f"  ⚠️ 视差偏小或量级待核，能用但需先验（{len(weak)} 个）")
+        for d, g, mag, measured in weak:
+            tag = "" if measured else "  【推断】"
+            print(f"      {d:<44} {g:<12} {mag}{tag}")
     if zero_motion:
         print()
         print(f"  ❌ 仅旋转/零平移，零视差，不要用（{len(zero_motion)} 个）")
         for d, g, mag, measured in zero_motion:
-            tag = "" if measured else "【推断】"
+            tag = "" if measured else "  【推断】"
             print(f"      {d:<44} {g:<12} {mag}{tag}")
     if unknown:
         print()
         print(f"  ❓ 命名看不出机位类型，用前须自己抽序列验（{len(unknown)} 个）")
-        for d, g, mag in unknown[:8]:
+        for d, g, mag, measured in unknown[:8]:
             print(f"      {d}")
         if len(unknown) > 8:
             print(f"      …另有 {len(unknown) - 8} 个，全量列表见 --repo <x> --list 输出")
