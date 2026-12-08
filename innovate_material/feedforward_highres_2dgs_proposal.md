@@ -172,40 +172,50 @@ LGTM 原论文第二阶段为**联合训练**：几何分支保留梯度，仅�
 
 ### B.1 总体流程与分辨率
 
-```text
-  输入：3 个源视角 RGB（不提供 GT 位姿）        同批源图另存 1064x1904
-  │                                             │
-  ▼                                             ▼
-  [A 几何分支]                                  [B 纹理分支]
-  │                                             │
-  ├─ DA3 主干（Stage-0 后冻结）                 ├─ 逐视角投影 _project_texture
-  │    输出 深度/相机/多层特征                  │   （LGTM 官方，输入 1064x1904）
-  │                                             │
-  ├─ _DA3DPT2DGSDecoder  ← 本项目新增           ├─ texture_head  ← LGTM 官方
-  │    DPT 投影 + 尺度对齐 + refinenet          │   输出 每高斯 2x2 RGB 残差
-  │    通道 256/(256,512,1024,1024)             │   （12 标量，输入含 A 的网格）
-  │                                             │
-  ├─ 37 维几何头  ← 本项目新增                  │
-  │    opacity(1)+xy(2)+scale(3)                │
-  │    +quat(4)+SH(27)                          │
-  │    另设 depth_residual_head                 │
-  │                                             │
-  ├─ 每视角 532x952 高斯网格                    │
-  │  N = 3x532x952 = 1,519,392                  │
-  │                                             │
-  └───────────────────────┬─────────────────────┘
-                          ▼
-                    [汇合] 共享同一批三维图元
-                          │
-                          ▼
-                 纹理 2DGS 光栅器  ← LGTM 官方
-                 final = sampled_texture + SH_base
-                          │
-                          ▼
-                   目标视角图像 / PLY + NPZ 导出
+```mermaid
+flowchart TD
+    IN["3 个源视角 RGB<br/>不提供 GT 位姿"] --> A0
+    IN --> B0
+    SUB["同批源图另存<br/>1920x1080 → 1064x1904 裁剪"] --> B0
+
+    subgraph GA["A 几何分支 · 本项目新增"]
+        A0["DA3 主干<br/>Stage-0 后冻结<br/>输出 深度 / 相机 / 多层特征"]
+        A1["_DA3DPT2DGSDecoder<br/>DPT 投影 + 尺度对齐 + refinenet<br/>通道 256 / 256,512,1024,1024"]
+        A2["37 维几何头<br/>opacity1 + xy2 + scale3<br/>+ quat4 + SH27"]
+        A3["depth_residual_head<br/>GT 深度残差细化"]
+        A4["每视角 532x952 高斯网格<br/>N = 3x532x952 = 1,519,392"]
+        A0 --> A1 --> A2
+        A1 --> A3
+        A2 --> A4
+    end
+
+    subgraph GB["B 纹理分支 · LGTM 官方"]
+        B0["逐视角投影 _project_texture"]
+        B1["texture_head<br/>输出 每高斯 2x2 RGB 残差<br/>12 标量"]
+        B0 --> B1
+    end
+
+    A4 --> M["汇合：两条分支共享同一批三维图元"]
+    B1 --> M
+    M --> R["纹理 2DGS 光栅器<br/>final = sampled_texture + SH_base"]
+    R --> OUT["目标视角图像<br/>PLY + NPZ 双文件导出"]
 ```
 
-图为机制示意，不是性能或准确度结果。两条分支共享同一批三维图元，最终在光栅器汇合。Stage-1 训练 A 分支后段（本项目新增的解码器与几何头）；Stage-2 硬冻结整个 A 分支，仅训练 B 分支中的 LGTM 官方纹理头。B 分支的高分辨率输入来自同一批 source 图像，不引入 target RGB。
+上图用 mermaid 渲染；若目标文档（如部分 Word/PPT 环境）不支持 mermaid，下列文字版给出同样的分支关系。
+
+```text
+A 几何分支（本项目新增）            B 纹理分支（LGTM 官方）
+  DA3 主干（Stage-0 后冻结）          逐视角投影 _project_texture
+  → _DA3DPT2DGSDecoder                → texture_head
+  → 37 维几何头 + depth_residual       每高斯 2x2 RGB 残差（12 标量）
+  → 每视角 532x952 高斯网格
+                 \                      /
+                  → 汇合：共享同一批三维图元
+                  → 纹理 2DGS 光栅器（LGTM 官方）
+                  → 目标视角图像 / PLY + NPZ 导出
+```
+
+图为机制示意，不是性能或准确度结果。两条分支共享同一批三维图元，最终在光栅器汇合。Stage-1 训练 A 分支（本项目新增的解码器与几何头）；Stage-2 硬冻结整个 A 分支，仅训练 B 分支中的 LGTM 官方纹理头。B 分支的高分辨率输入来自同一批 source 图像，不引入 target RGB。
 
 当前无裁剪/筛除时的名义图元数：
 
