@@ -1,6 +1,6 @@
 # MVP 增训实验设计（UE-20261208-91组 高精度人像数据 · RGB-only）
 
-> 状态：2026-12-09 v1.4。**按峰哥确认的口径：全图 PSNR，输入视角为主，少量内插视角为辅；代码未实现，实验未跑。** v1.2 修订测试集使用、训练入口、权重加载及结果判定（GPT 优化，小华子逐项核实）；v1.3 数据集切换为 `UE-20261208-91组` 并全量重扫；v1.4 §6/§9 落地脚本编排（`mvp/` 通用层 40~44b + `canada_h100/` 薄壳 52~56，三段式上传→环境→训练）。
+> 状态：2026-12-09 v1.5。**按峰哥确认的口径：全图 PSNR，输入视角为主，少量内插视角为辅；代码未实现，实验未跑。** v1.2 修订测试集使用、训练入口、权重加载及结果判定（GPT 优化，小华子逐项核实）；v1.3 数据集切换为 `UE-20261208-91组` 并全量重扫；v1.4 §6/§9 落地脚本编排（`mvp/` 通用层 40~44b + `canada_h100/` 薄壳 52~56，三段式上传→环境→训练）；v1.5 GPT 复审 6 条全部解决：训练入口三模式断言、env 体检补 gsplat 定制接口/VGG/LPIPS、ckpt 容量算法纠正、冒烟两段制、§2.4 重统计、训练集场景 8 个、内插改为披露+参考线。
 > 前置依赖：蓝区 H100 排队运行，不打断已有训练；卡位以执行前查询为准，旧版占用时长不代表当前状态。
 > 数据：`D:\dataset\训练数据\UE-20261208-91组`（同事 UE 渲染小批量，91 case，**本机尚未转蓝区**）。
 > 官方仓：蓝区 `/data/00950754/repos/MVP` / 本机 `C:/code/MVP`，基础 commit `a2030d4`；本机存在本地补丁，正式运行必须另记录补丁与实际源码哈希。
@@ -10,7 +10,7 @@
 
 | # | 名称 | 配置 | 进展 |
 |---|---|---|---|
-| 设计 | 方案文档 v1.4 | 三臂 A0/A1/A2；全图输入视角主榜 + 2 个内插视角辅榜 | ✅ 文档已修订 |
+| 设计 | 方案文档 v1.5 | 三臂 A0/A1/A2；全图输入视角主榜 + 2 个内插视角辅榜 | ✅ 文档已修订 |
 | 前置 | 蓝区卡位 | 执行前查询，排队且不打断已有任务 | ⬜ 待查询 |
 | 40 | 相机转换（`mvp/`，本机） | UE `cameras.json` → `opencv_cameras.json`，核心 `w2c_out = inv(c2w_ue)`（§6.1） | ⬜ 未写 |
 | 41 | 划分+评测清单（`mvp/`，本机） | 训练 86 / 测试 Cooper 4 / 诊断 2（含在 86 内）+ `ue_eval_views.json` | ⬜ 未写 |
@@ -18,7 +18,7 @@
 | 52 | 数据上传（`canada_h100/`，WSL rsync） | images+cameras（跳过 depths，~3.6GB）→ `datasets/ue_20261208_91/`；后补 40/41 产物 + mvp.pt | ⬜ 未写 |
 | 53 | 环境体检（`canada_h100/`） | mvp env verify-only（env 已存在，非重建） | ⬜ 未写 |
 | sanity | A0 本机 sanity | WSL 3090，训练诊断 case 推理（§6.1 两层验证） | ⬜ 未跑 |
-| 54 | 冒烟 job（`canada_h100/`） | 100 更新工程检查 + step-0 三臂对照（§4.1） | ⬜ 未写 |
+| 54 | 冒烟 job（`canada_h100/`） | 功能段（1~2 卡 `stop_steps=100` + step-0 对照 + 实测 ckpt 大小）+ 吞吐段（8 卡短程跨 epoch） | ⬜ 未写 |
 | A1 | DL3DV 对照臂（55 提交） | 纯 DL3DV 续训，20K 步 / lr 5e-6 / 16 输入 / gs=4 / `freeze_prev`（§5） | ⬜ 未跑 |
 | A2 | **UE 增训臂（主命题，55 提交）** | 纯 UE 86 case / 15,765 帧，同 A1 配方；固定 20K 终点 EMA | ⬜ 未跑 |
 | A0 | baseline 臂（随 56 评测） | `mvp.pt` 原权重，不训练 | ⬜ 未跑 |
@@ -52,8 +52,8 @@
 
 | 观测 | 结论 | 动作 |
 |---|---|---|
-| 三条主判据全部通过，内插相对 A0/A1 未下降且无明显新增重影/断裂 | 当前试点支持 UE 增训改善全图输入视角重建 | 建议先扩一小批新身份与场景复核，再决定大批量生产 |
-| 主判据通过，但内插分数下降或出现明显新增伪影 | 输入视角获益，局部视角一致性存在代价 | 单列下降幅度与图像；结论限于输入视角，不直接推广为整体重建改善，先复核再放量 |
+| **三条输入视角主判据全部通过**（内插不参与通过判定，单独披露） | 当前试点支持 UE 增训改善全图输入视角重建 | 建议先扩一小批新身份与场景复核，再决定大批量生产 |
+| 主判据通过；内插 A2−A0 < **−0.3 dB**（参考线，与海思门槛同级）或固定视角人工复核见明显新增伪影 | 输入视角获益，局部视角一致性存在代价 | 单列下降幅度与图像；结论限于输入视角，不直接推广为整体重建改善；放量建议附加一致性复核，微小波动不自动否决 |
 | A2 涨但 A2−A0 <1.0，或 A2−A1 <0.5 | 未达到预设收益或对照优势 | 暂缓放量；不能仅凭这一结果断言增益主要来自多训 |
 | 海思 A2−A0 <−0.3 | 原评测域平均退化超门槛 | 后续研究混合数据、lr、步数或冻结范围，按新一轮实验记录 |
 | A2 ≈ A0 ≈ A1，或 A2 变差 | 当前配方未观察到有效收益 | 检查管线、拟合与泛化；不能断言 UE 数据无信息或一定训练不足 |
@@ -103,14 +103,15 @@
 > **原勘察结论：该 UE 样本 `cameras.json` 的 `w2c` 字段存的是 c2w，轴方向符合 OpenCV。按此格式转换时写 `w2c = inv(c2w)`，逐帧补齐 fx/fy/cx/cy/h/w，不重复翻轴；整批按 §6.1 复核。**
 > 源码依据：根目录 `dataset.py` 与本轮使用的 `data/dataset.py` 都会将 `frames[*]["w2c"]` 求逆后当 c2w 用；因此输出必须是真 w2c。原 DL3DV 朝向抽样仅作辅助记录，不作为所有相机语义已验证的证明。若把源 c2w 原样写入，loader 会得到错误的相机位姿。
 
-### 2.4 采集参数分布（104 个 `info.json` 汇总）
+### 2.4 采集参数分布（91 个 `info.json` 汇总，v1.3 重统计；旧批次 104 份统计已作废不再引用）
 
-| 参数 | 分布 | 含义 |
+| 参数 | 分布（括号内 = case 数） | 含义 |
 |---|---|---|
-| `steps` | 36 / 45 / 60 / 90 / 120 | 环绕轨迹步数 |
-| `azimuth_angle` | 3 / 4 / 6 / 8 / 10 | 方位角间隔 |
-| `theta_down` / `theta_up` | 5–25 / 5–35 | 俯仰范围 |
-| `center_offset` | 60–150 | 主体偏移 |
+| `steps` | 36（16）/ 45（14）/ 60（23）/ 90（16）/ 120（22） | 环绕轨迹步数 |
+| `azimuth_angle` | 3（22）/ 4（16）/ 6（23）/ 8（14）/ 10（16） | 方位角间隔 |
+| `theta_down` | 5（19）/ 10（17）/ 15（15）/ 20（14）/ 25（26） | 俯仰下界 |
+| `theta_up` | 5（13）/ 10（11）/ 15（9）/ 20（14）/ 25（14）/ 30（14）/ 35（16） | 俯仰上界 |
+| `center_offset` | 60~150 共 10 档（每档 5~16） | 主体偏移 |
 
 帧数 = 按参数组合的环绕采样总数；**同一动作同一角色不同机位重复渲染**，这是多 case 的来源。
 
@@ -141,13 +142,14 @@
 | Cooper ④ | F4AA9A9D_20261208 | AfricanVillagePack | 108 |
 
 训练集没有 Cooper 的任何 case → **Cooper 未参与本轮增训**；不宣称已审计原始预训练数据。4 个 case 实际只有 **1 个测试身份**，且部分场景与训练集重叠，因此只能支持有限身份、场景范围内的结论。不能把多个视角视为大量独立测试人物，也不计算按帧扩充样本量的显著性。⚠️ 旧数据集曾有第 5 个 Cooper case（AfricanVillagePack 360 帧），新数据集 `UE-20261208-91组` 已不含；测试 case 数 5 → 4，门槛判据不变。
+- ⚠️ **Cooper②（Sayantan）双重未见属性**：Sayantan 场景不在训练集（§3.2），该 case 同时测试**未见身份 + 未见场景**。保留进统一主榜，但逐例披露其差值，不把它的变化全部归因于人物泛化。
 
 **这 4 例只做最终评测，不用于挑 checkpoint、调 lr、选择步数或挑评分视角。** 先根据相机与原始图像固定评测清单，再训练与评测。若需要验证集选优，必须另划独立验证集；本轮遵循“其余全部训练”，采用固定终点。
 
 ### 3.2 训练集：**其余 86 个有效 case**（剔除 Cooper 与空 case）
 
 - 共 **15,765 帧**；帧数 p5 68 / p50 168 / p95 360，全部 ≥32。
-- 角色 8 个（Danielle / Bernice / Bes / Bryan / Ada / Amelia / Aoi / Chandra），场景 9 个全覆盖。
+- 角色 8 个（Danielle / Bernice / Bes / Bryan / Ada / Amelia / Aoi / Chandra）；**场景 8 个**（缺 Sayantan——它只在测试集 Cooper② 出现，见 §3.1 双重未见属性）。
 
 ### 3.3 诊断集（不进主榜，仅失败归因用）
 
@@ -179,7 +181,7 @@
 - **统一初始参数**：先检查 `mvp.pt` 结构，沿用 A0 推理所选参数（有 `ema` 则取 `ema`，否则确认纯 state dict 或明确选择 `model`）。将同一组参数作为 A1/A2 的 model 与 EMA 初值，重置 optimizer/scheduler/step；记录源字段和 SHA256。当前 `auto_resume_job` 只读取 `checkpoint['model']`，必须显式适配，不能直接假设 `resume_ckpt=mvp.pt` 可用。
 - **step-0 验收**：三臂在相同训练诊断 case、同一 10 输入/gs=2 评测路径上对照。重建网络参数键和张量逐项一致，缺失/多余键须解释并对白名单以外的项失败退出；推理数值误差按同环境 A0 重复运行的容差判断，不承诺 bf16 输出逐位一致。训练专用 loss 模块与推理模型的差异需单列。
 - **冒烟**：只用训练数据检查实际 batch、前向/反向、可训练参数梯度、loss 有限、参数实际更新、EMA 更新、保存/恢复及评测加载。先做 100 次更新的工程检查；拟合趋势若需更长观察，仍只看训练诊断数据。loss 不要求每步单调，A1/A2 的绝对 loss 也不要求相同。
-- **正式权重**：A1/A2 都交付固定 **20,000 次成功 optimizer 更新后的 EMA**。每 1K 更新保存用于恢复；中间 checkpoint 不在 Cooper/海思榜选峰值。NaN、跳步或中断必须记录并处理，未完成预算的结果不能冒充正式终点。
+- **正式权重**：A1/A2 都交付固定 **20,000 次成功 optimizer 更新后的 EMA**。**终点成功判定读取 ckpt 内 `param_update_step` = 20000**，不能只看文件名或日志「Saved checkpoint at step」——文件名按 `cur_train_step`（前向计数）命名，跳步时不等于成功更新数（`train_stage3.py:234-242`）。每 1K 更新保存用于恢复；保存容量按 54 冒烟实测 ckpt 大小与执行时实际 `df` 余量预算（§6.0a 55），不预写「够用」。中间 checkpoint 不在 Cooper/海思榜选峰值。NaN、跳步或中断必须记录并处理，未完成预算的结果不能冒充正式终点。
 - 冒烟产物不接入正式训练，正式两臂重新从统一初值启动。若在正式评测前确需改变预算，先更新方案并同时应用于两臂；看过测试结果后的修改按新一轮探索记录。
 
 ### 4.2 UE 榜评测口径
@@ -256,7 +258,7 @@
 | `40_convert_ue_cameras.py` | UE 相机 → MVP `opencv_cameras.json` | `w2c_out = inv(c2w_ue)`（§6.1）；从源文件读取实际内参与尺寸，映射 `rgb_path` → `file_path`，写唯一 `scene_name`；不提前归一化/翻轴；在 c2w 上检查 det≈1 与 col2·指向主体>0 |
 | `41_build_ue_splits.py` | 生成训练/测试/诊断及评测视角清单 | 完整相对路径唯一标识 case；输出 86/4/2 清单（2 是 86 的子集）及 §4.2 的 `ue_eval_views.json`；校验身份、重复文件与清单哈希 |
 | `42_check_ue_stats.py` | 全量数据与几何体检 | 帧数、图像尺寸、相机正交性、位姿重复、归一化稳定性、scene_scale、文件对应；可选深度统计按 §6.3 解码，不作为 RGB 训练依赖；输出 `ue_split_report.csv` |
-| `43_train_ue.sh` | **训练主体（A1/A2 通用入口）** | 激活 env、由模板 `mvp/configs/ue_finetune.server.yaml` 生成两臂 yaml（setk 覆盖 `data_path`/`checkpoint_dir`）并做官方语义逐项断言（仿 38 号 `want` dict）；`torch.distributed.run` 启动；日志基线断言（无 `Resumed optimizer`、首步小、无 NaN）；收尾 steps=20000 + ckpt + rc 核验；参数化 `ARM=a1\|a2`、`NPROC`、`ENV`，**不绑集群路径** |
+| `43_train_ue.sh` | **训练主体（A1/A2 通用入口，三种模式互斥）** | 激活 env、由模板 `mvp/configs/ue_finetune.server.yaml` 生成两臂 yaml（setk 覆盖 `data_path`/`checkpoint_dir`）并做官方语义逐项断言（仿 38 号 `want` dict）；`torch.distributed.run` 启动。⚠️ **日志断言按模式区分，统一「无 Resumed optimizer」会误杀正常续训**：**首次增训**=加载统一初始参数（ema→model+EMA 初值）、`reset_training_state: true`，断言「**无** `Resumed optimizer`」+ 首步从 1 起；**断点恢复**=`reset_training_state: false`，恢复完整状态（optimizer/scheduler/步数/EMA），断言「**有** `Resumed optimizer`」+ 首步接原进度，**禁止重新暖启动**；**冒烟**=沿用正式 lr 日程，`stop_steps=100` 提前结束按 100 更新验收（不与「终点 20K」混用）。收尾判定读 ckpt 内 **`param_update_step`**（§4.1），不只看文件名/日志；参数化 `ARM=a1\|a2`、`MODE=first\|resume\|smoke`、`NPROC`、`ENV`，**不绑集群路径** |
 | `44_eval_ue.py` | UE 主榜与内插辅榜 | 按冻结视角清单同一次前馈生成高斯、两组渲染；输出完整结果身份、逐视角/逐 case 分数和失败状态 |
 | `44b_eval_hisilicon.sh` | 海思榜 wrapper | 复用 `11_run_inference.sh` 前先**补失败传播**（`:64-82` 的「存在 psnr.json 即跳过、失败 continue」缺陷，§4.3）；要求 34/34、每例 10 视角 |
 
@@ -267,9 +269,9 @@
 | 脚本 | 作用 | 关键坑 |
 |---|---|---|
 | `52_ue_upload.sh` | 数据上传（**在 WSL 里跑**，仿 `13_rsync_dataset.sh`） | 源 `/mnt/d/dataset/训练数据/UE-20261208-91组/` → 目标 **`/data/sata/00950754/datasets/ue_20261208_91/`（SATA HDD，110T 余 102T；DL3DV 本来就在 SATA，HDD dataloader 是既有惯例，峰哥 2026-12-09 定）**；**只传 images + cameras.json + info.json，跳过 depths**（~3.6GB，省 60%）；断点续传 `--partial-dir` + 重试退避 + dry-run 对拍；之后**补传 40/41 产物**（opencv_cameras.json + 清单，几 MB）；`mvp.pt` 传 SSD `/data/00950754/model/mvp/mvp.pt`（`model/<algo>/` 惯例，~965MB）。✅ 峰哥 2026-12-09 定：蓝区第一批 `/data/00950754/datasets/ue53_portrait/`（53 组，实测 114G / 53 case）**格式已改版作废，删除**（SSD `/data` 已用 95%、余 197G）。删除是写操作，**由用户手动执行**（蓝区纪律：AI 只跑只读命令）；旧批与本批格式不兼容，无并存/复用价值 |
-| `53_mvp_env_verify.sh` | mvp env 体检（**verify-only，非重建**） | 蓝区 `envs/mvp` 已存在（38 号 PYTRAIN 复用过）：torch 版本、`sh_cuda`/`mvp_cuda` CUDA 扩展 import、omegaconf、GPU 可见性；**缺啥装啥，不从零建** |
-| `54_mvp_ue_smoke_job.bash` | sbatch 冒烟（1~2 卡） | **#SBATCH 头必须先于任何 shell 命令**（17 号教训）；A2 数据 100 更新工程检查（实际 batch/梯度/EMA/保存恢复/数值有限）+ step-0 三臂对照（§4.1：键逐项一致、EMA 初始化、torch.load 读 `checkpoint['ema']` 而非 `'model'`） |
-| `55_mvp_ue_train_job.bash` | sbatch 正式（8 卡，A1/A2 两次提交串行） | preflight（repo/env/数据清单行数/`mvp.pt` 哈希/yaml 语义断言/ema→model 初始化适配）→ 调用 `mvp/43_train_ue.sh`；SIGTERM 转发、日志基线行断言、收尾 steps=20000 + ckpt 数 + rc → `run_status_ue_<arm>.txt`；**ckpt 落 SSD `/data/00950754/model/mvp_ue/<arm>/`（峰哥 2026-12-09 定：SSD 存训练权重，删 ue53 后余量 ~311G，2 臂 × 20 个 ~1G ckpt 约 40G 够用）；日志/评测产物落 SATA `/data/sata/00950754/mvp_ue/`** |
+| `53_mvp_env_verify.sh` | mvp env 体检（**verify-only，缺项即明确失败；修复另设步骤，不顺手改共用环境**） | 蓝区 `envs/mvp` 已存在（实测 torch 2.4.1+cu121，38 号 PYTRAIN 复用过）。检查项：torch 版本、`sh_cuda`/`mvp_cuda` CUDA 扩展 import、omegaconf、GPU 可见性；**定制 `gsplat.rasterization` 的 `sh_degree_opacity` 接口签名断言**（`model/mvp.py:94` 依赖，普通 gsplat 能 import 不代表该接口可用——实测蓝区 fork 有，但体检必须显式断言）+ 最小 CUDA 渲染/反向冒烟；**VGG `imagenet-vgg-verydeep-19.mat` 预置检查**（perceptual loss，`model/loss.py:37` 按 CWD 相对路径读取，缺则 wget）；评测 `lpips` 包（`metric_utils.py:45`）。缺项即失败并列出清单 |
+| `54_mvp_ue_smoke_job.bash` | sbatch 冒烟（**两段：功能 + 吞吐**） | **#SBATCH 头必须先于任何 shell 命令**（17 号教训）。**功能段（1~2 卡，只覆盖机制）**：A2 数据 `stop_steps=100` 工程检查（实际 batch/梯度/EMA/保存恢复/数值有限）+ step-0 三臂对照（§4.1：键逐项一致、EMA 初始化、torch.load 读 `checkpoint['ema']` 而非 `'model'`）+ **保存一次完整 ckpt 实测大小**（喂给 55 容量预算）。**吞吐段（8 卡短程、跨多个 epoch，A1/A2 数据路径都要查）**：86 case / 8 卡 / batch 4 / `drop_last=True` ≈ **每 epoch 仅 2 个训练 step**；loader 未开 `persistent_workers`（`data/__init__.py:58`）会反复重建 worker；日志计时从取到 batch 后才开始（`train_stage3.py:152`），**不含取数等待/worker 启动**——必须实测端到端吞吐、数据等待、保存耗时，再决定是否改 worker 生命周期；**不能仅凭「DL3DV 也放 SATA」认定吞吐没问题** |
+| `55_mvp_ue_train_job.bash` | sbatch 正式（8 卡，A1/A2 两次提交串行） | preflight（repo/env/数据清单行数/`mvp.pt` 哈希/yaml 语义断言/ema→model 初始化适配）→ 调用 `mvp/43_train_ue.sh`；SIGTERM 转发、日志基线行断言、收尾核验 → `run_status_ue_<arm>.txt`。**⚠️ ckpt 容量不得按 ~1G/个推理权重估算**：训练 ckpt = model + EMA + AdamW 状态 + scheduler + 训练专用 loss 模块（`train_stage3.py:235-242`），仅 model+EMA 两份已 ~2G/个、含 optimizer 估算 **~4G/个**，20 保存 × 2 臂 ≈ **160G 量级**——54 冒烟保存一次完整 ckpt 实测大小后，再按 实测大小 × 保留数量 + 执行时实际 `df` 余量 定落点（SSD 优先 `/data/00950754/model/mvp_ue/<arm>/`，SATA 兜底）；删除 ue53 后的余量也须以执行时实测为准，不预写「够用」。日志/评测产物落 SATA `/data/sata/00950754/mvp_ue/` |
 | `56_mvp_ue_eval_job.bash` | sbatch 评测（A0/A1/A2 三臂一次跑） | UE 榜（`44`，4/4 case × 每例 10+2 视角）+ 海思榜（`44b`，34/34）；结果身份校验（权重/配置/清单哈希一致），缺例或失败即停止汇总 |
 
 ### 6.1 `w2c` 二次求逆陷阱（最高优先级，写代码前再读一遍）
