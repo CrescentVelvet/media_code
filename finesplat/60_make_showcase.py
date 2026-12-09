@@ -362,12 +362,60 @@ def fig_overview(ck: list[dict], scenes: list[str], out: Path, view: int = 0,
 
     cap_h = 26          # 每张小图下方的阶段名
     gap = 14            # 场景块之间的间隔
-    label_w = 210       # 左侧场景编号/名称/首末 PSNR
+    label_w = 210       # 左侧场景编号/名称/首末 PSNR（PSNR 超宽时折行，不加宽画布）
     pad = 12
-    # 图片总宽对齐页面 content 宽（1260 - 左右 padding 64 = 1196px）：
-    # 超出会被浏览器缩小，格子再大也白搭。这里按目标宽度反推 cell，
-    # 保证 1 张图像素 ≈ 1 个屏幕像素，不浪费也不缩水。
-    target_w = 1196
+    target_w = 1196     # 页面 content 宽（1260 - 左右 padding 64）
+
+    first, last = ck[0], ck[-1]
+
+    _font_file = _cjk_font_file()
+    from PIL import ImageDraw, ImageFont
+    f_cap = ImageFont.truetype(str(_font_file), 19) if _font_file else ImageFont.load_default()
+    f_lab = ImageFont.truetype(str(_font_file), 21) if _font_file else ImageFont.load_default()
+    _probe = ImageDraw.Draw(Image.new("RGB", (8, 8)))
+
+    def _ps_text(t1, t2, val1, val2):
+        return f"{t1} {val1:.1f} → {t2} {val2:.1f}"
+
+    def _wrap(text: str, font, max_w: float) -> list[str]:
+        """按宽度折行，但**不把数值和它的标签拆开**。
+
+        ⚠️ 2026-12-09：1-b 页面把 1-a 基线并进总览后首个 tag 是 "1a120K"，
+        左侧摘要 "1a120K 16.5 → 60K 17.0" 在 label_w=210 下放不满一行。
+        加宽画布会让总宽超页面 content 宽而被浏览器整体缩小（字反而更小），
+        所以正确做法是**折行**，画布宽保持 1196。
+
+        按 " → " 切成「起点段 / 终点段」两段，各自内部用空格分段折行：
+        这样不会出现 "60K" 与 "17.0" 被拆到两行、留一个孤零零数值的情况。
+        拼图用绝对坐标 draw.text，越界不会报错只会静默截断 —— 只能事先量。
+        """
+        groups = text.split(" → ")
+
+        def pack(segs: list[str]) -> list[str]:
+            lines, cur = [], ""
+            for w in segs:
+                test = (cur + " " + w) if cur else w
+                if _probe.textlength(test, font=font) <= max_w or not cur:
+                    cur = test
+                else:
+                    lines.append(cur)
+                    cur = w
+            if cur:
+                lines.append(cur)
+            return lines
+
+        # 两段各占一行能放下时，就一段一行（最整齐）
+        if len(groups) == 2 and all(
+                _probe.textlength(g, font=font) <= max_w for g in groups):
+            out = [groups[0], "→ " + groups[1]]
+            if _probe.textlength(out[1], font=font) <= max_w:
+                return out
+        return pack(text.split(" "))
+
+    _left_max = label_w - 18 - pad   # 左侧可用文字宽
+
+    # 图片总宽对齐页面 content 宽：超出会被浏览器缩小，格子再大也白搭。
+    # 先按目标宽反推 cell，保证 1 张图像素 ≈ 1 个屏幕像素。
     auto_cell = max(96, (target_w - label_w - pad * 2) // per_row)
     cell = cell if cell > 0 else auto_cell
     block_w = per_row * cell
@@ -378,13 +426,8 @@ def fig_overview(ck: list[dict], scenes: list[str], out: Path, view: int = 0,
     H = pad * 2 + head_h + len(ordered) * (block_h + gap)
 
     canvas = Image.new("RGB", (W, H), "white")
-    font_file = _cjk_font_file()
-    from PIL import ImageDraw, ImageFont
-    f_cap = ImageFont.truetype(str(font_file), 19) if font_file else ImageFont.load_default()
-    f_lab = ImageFont.truetype(str(font_file), 21) if font_file else ImageFont.load_default()
     draw = ImageDraw.Draw(canvas)
 
-    first, last = ck[0], ck[-1]
     for i, s in enumerate(ordered):
         y0 = pad + head_h + i * (block_h + gap)
         ims = [Image.open(base[s] / "target" / f"{view}.png").convert("RGB")]
@@ -398,14 +441,22 @@ def fig_overview(ck: list[dict], scenes: list[str], out: Path, view: int = 0,
             tw = draw.textlength(lab, font=f_cap)
             draw.text((x + (cell - tw) / 2, y + cell + 2), lab, fill="#4a5560", font=f_cap)
 
-        # 左侧：排名 + 场景 + 首末阶段 PSNR
-        ps = f"{first['tag']} {first['per_scene'][s]:.1f} → {last['tag']} {last['per_scene'][s]:.1f}"
-        draw.text((pad + label_w - 18, y0 + block_h / 2 - 26), f"#{i + 1}",
-                  fill=C_MAIN, font=f_lab, anchor="ra")
-        draw.text((pad + label_w - 18, y0 + block_h / 2 + 2), short(s),
-                  fill="#3b454e", font=f_lab, anchor="ra")
-        draw.text((pad + label_w - 18, y0 + block_h / 2 + 28), ps,
-                  fill="#7c868f", font=f_cap, anchor="ra")
+        # 左侧：排名 + 场景 + 首末阶段 PSNR（放不下就折行，整体垂直居中）
+        ps_lines = _wrap(_ps_text(first["tag"], last["tag"],
+                                  first["per_scene"][s], last["per_scene"][s]),
+                         f_cap, _left_max)
+        lh = 30          # 大字号行高
+        lh2 = 24         # PSNR 行高
+        total_h = lh + lh + lh2 * len(ps_lines)
+        ty = y0 + block_h / 2 - total_h / 2
+        rx = pad + label_w - 18
+        draw.text((rx, ty), f"#{i + 1}", fill=C_MAIN, font=f_lab, anchor="ra")
+        ty += lh
+        draw.text((rx, ty), short(s), fill="#3b454e", font=f_lab, anchor="ra")
+        ty += lh
+        for ln in ps_lines:
+            draw.text((rx, ty), ln, fill="#7c868f", font=f_cap, anchor="ra")
+            ty += lh2
 
     draw.text((pad, 6), f"31 个场景总览 · 第 {view} 个留出视角 · 由差到好排序 · "
                         f"每行 {per_row} 个阶段（共 {ncol} 个，折 {n_block_rows} 行）",

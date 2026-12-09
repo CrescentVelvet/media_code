@@ -579,7 +579,9 @@ def main() -> int:
     ap.add_argument("--out", default="/mnt/d/output/results/finesplat_results/"
                                      "20261207_stage1_1b_showcase")
     ap.add_argument("--view", type=int, default=0, help="总览/单场景图取第几个留出视角")
-    ap.add_argument("--per-row", type=int, default=4, help="总览图每行阶段数（1-b 档少，可放大）")
+    ap.add_argument("--per-row", type=int, default=6,
+                    help="总览图每行阶段数（默认 6，与 60 号一致；"
+                         "档数多时靠折行而不是压小图）")
     ap.add_argument("--cell", type=int, default=0, help="总览图单图边长；0=自动")
     ap.add_argument("--n-scenes-detail", type=int, default=0, help="单场景大图数量；0=全部 31")
     ap.add_argument("--n-frames", type=int, default=3, help="单场景取几帧（首/中/尾）")
