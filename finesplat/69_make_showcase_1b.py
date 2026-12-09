@@ -197,13 +197,23 @@ def fig_curve_1b(ck: list[dict], base: dict | None, flat: float, out: Path) -> N
     if base is not None:
         b = base["psnr"]
         ax.axhline(b, color=C_ACCENT, ls="--", lw=1.8, zorder=2)
-        ax.text(steps[0], b + 0.06, "1-a 120K 起点 = %.3f dB（换表示前的参照）" % b,
-                fontsize=9.5, color=C_ACCENT, va="bottom")
-        # 直接在图上标出与起点的差，避免读者心算
+        # ⚠️ 标注不能贴在 steps[0] 处：档数多了以后（2026-12-09 已到 16 档，
+        # 5K~40K 挤在左侧 1/3），文字会压在曲线起点、数据点标签和下方差值数字上。
+        # 改放右下角空白区（那里只有图例，且 y 靠近 flat 基线，曲线早已升上去）。
+        ax.text(0.985, 0.055, "1-a 120K 起点 = %.3f dB（换表示前的参照）" % b,
+                transform=ax.transAxes, ha="right", va="bottom",
+                fontsize=9.5, color=C_ACCENT,
+                bbox=dict(boxstyle="round,pad=0.3", fc="white", ec=C_ACCENT,
+                          lw=0.9, alpha=0.92), zorder=6)
+        # 直接在图上标出与起点的差，避免读者心算。
+        # ⚠️ 早期档（5K~20K）的差值几乎贴着基线，红虚线会从字中间穿过去；
+        # 加白底（不是纯白框，用半透明白 + 无边框）既压住虚线又不显眼。
         for s, y in zip(steps, psnr):
             ax.annotate("%+.3f" % (y - b), (s, y), textcoords="offset points",
                         xytext=(0, -20), ha="center", fontsize=9,
-                        color="#1f7a3d" if y >= b else C_ACCENT)
+                        color="#1f7a3d" if y >= b else C_ACCENT, zorder=5,
+                        bbox=dict(boxstyle="square,pad=0.12", fc="white",
+                                  ec="none", alpha=0.95))
 
     if math.isfinite(flat):
         ax.axhline(flat, color=C_GRAY, ls=":", lw=1.4, zorder=1)
@@ -218,7 +228,9 @@ def fig_curve_1b(ck: list[dict], base: dict | None, flat: float, out: Path) -> N
     ax.grid(alpha=0.25, ls=":")
     ax.set_xticks(steps)
     ax.set_xticklabels([step_tag(s) for s in steps])
-    ax.legend(loc="lower right", frameon=False, fontsize=9.5)
+    # 图例挪到左上：曲线从低往高走，右上/右下已被数据点密集区与起点标注占用
+    ax.legend(loc="upper left", frameon=True, framealpha=0.9, fontsize=9.5,
+              edgecolor="#dce3e9")
     lo = min(psnr + ([base["psnr"]] if base else []) + ([flat] if math.isfinite(flat) else []))
     hi = max(psnr + ([base["psnr"]] if base else []))
     ax.set_ylim(lo - 0.6, hi + 0.8)
@@ -266,25 +278,56 @@ def fig_metric_compare(ck: list[dict], base: dict | None, out: Path) -> None:
 
     1-a 的经历是"PSNR 见顶时 LPIPS/锐度还在改善"，所以换表示后必须分开看，
     不能只用 PSNR 一句定好坏。
+
+    ⚠️ 2026-12-09 重写刻度与标注（16 档时原写法已经不可读）：
+    原来 `set_xticks(steps)` + 每点都标数值，12 档时横轴就已连成
+    "5K10K15K20K..." 一串、末档数值互相压盖。改为：
+      - 横轴用连续步数，刻度只取 10K 的整数倍（约 4~8 个），标签稀疏可读；
+      - 数值只标 首档 / 峰值 / 末档 三个（其余看曲线），避免挤在一起。
     """
     names = ["PSNR ↑", "SSIM ↑", "LPIPS ↓"]
     keys = ["psnr", "ssim", "lpips"]
-    fig, axes = plt.subplots(1, 3, figsize=(12.4, 3.9))
+    fig, axes = plt.subplots(1, 3, figsize=(12.8, 4.2))
     steps = [c["step"] for c in ck]
+    smax = max(steps)
+    # 刻度：优先每 10K 一格；档数少时退回逐档
+    tick_step = 10000 if smax > 60000 else 5000
+    ticks = [s for s in range(0, smax + 1, tick_step)]
+
+    def pick_marks(k: str) -> set[int]:
+        """要标数值的档：首档、该指标最优档、末档。最优档按方向判（LPIPS 取最小）。"""
+        ys = {c["step"]: c[k] for c in ck}
+        best = (min if k == "lpips" else max)(ys, key=ys.get)
+        return {steps[0], best, steps[-1]}
+
     for ax, nm, k in zip(axes, names, keys):
         ys = [c[k] for c in ck]
-        ax.plot(steps, ys, "-o", color=C_MAIN, lw=2.0, ms=6.5, zorder=3)
+        ax.plot(steps, ys, "-o", color=C_MAIN, lw=2.0, ms=6.0, zorder=3)
         if base is not None:
             ax.axhline(base[k], color=C_ACCENT, ls="--", lw=1.5, zorder=2)
+            ax.annotate("1-a 起点", (smax, base[k]), textcoords="offset points",
+                        xytext=(-2, 5), ha="right", fontsize=8.2, color=C_ACCENT)
+        marks = pick_marks(k)
+        fmt = "%.2f" if k == "psnr" else "%.3f"
+        # 最优档与末档挨得近时会互相压字：末档标注改到点下方，最优档留上方
+        best_step = (min if k == "lpips" else max)(
+            {c["step"]: c[k] for c in ck}, key=lambda s: {c["step"]: c[k] for c in ck}[s])
         for s, y in zip(steps, ys):
-            ax.annotate(("%.2f" if k == "psnr" else "%.3f") % y, (s, y),
-                        textcoords="offset points", xytext=(0, 9),
-                        ha="center", fontsize=8.5)
+            if s in marks:
+                below = (s == steps[-1] and s != best_step)
+                ax.annotate(fmt % y, (s, y), textcoords="offset points",
+                            xytext=(0, -16 if below else 10), ha="center",
+                            fontsize=8.6, color=C_MAIN, zorder=5,
+                            bbox=dict(boxstyle="square,pad=0.12", fc="white",
+                                      ec="none", alpha=0.95))
         ax.set_title(nm, fontsize=11.5)
-        ax.set_xticks(steps)
-        ax.set_xticklabels([step_tag(s) for s in steps], fontsize=9)
+        ax.set_xlim(-1500, smax + 3000)
+        ax.set_xticks(ticks)
+        ax.set_xticklabels([step_tag(t) for t in ticks], fontsize=8.8)
         ax.grid(alpha=0.22, ls=":")
     axes[0].set_ylabel("指标值", fontsize=10)
+    for ax in axes:
+        ax.set_xlabel("1-b 训练步数", fontsize=9.5)
     if base is not None:
         fig.suptitle("三指标各自与 1-a 120K 起点（红色虚线）的关系：是否同向改善",
                      fontsize=12.5, y=1.02)
