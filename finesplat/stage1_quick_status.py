@@ -200,6 +200,7 @@ def main():
     now = time.time()
     window = a.window or a.trend_width
     warns = []
+    notes = []   # 预期内的说明，不算告警（如 watchdog 已停导致的评测落后）
 
     # ── 步速与时间基准 ──
     med = sorted(iters)[len(iters) // 2] if iters else 0.0
@@ -320,8 +321,17 @@ def main():
                     tag))
             lastev = rows[-1]
             dm = lastev.get("ctx_minus_tgt_db")
-            if dm is not None and abs(dm) > a.ctx_tgt_tol:
-                warns.append("ctx/tgt 脱钩 %.2fdB（阈值 %.1f）" % (dm, a.ctx_tgt_tol))
+            # ctx = 已观测视角自重建，tgt = held-out。新版评测口径（50 号
+            # 980822d 起）下两者本就有 ~1dB 的泛化落差，**绝对差不是异常**，
+            # 只有「差在持续扩大」才说明模型往过拟合/退化走。旧版按 |dm|>0.5
+            # 判会把这个正常落差天天报成告警（1-a 的 115K/120K、1-b 全程都中招）。
+            if dm is not None:
+                dprev = rows[-2].get("ctx_minus_tgt_db") if len(rows) >= 2 else None
+                if dprev is not None and (dm - dprev) > a.ctx_tgt_tol:
+                    warns.append("ctx/tgt 差在扩大 %.2f→%.2f dB（步进 >%.1f）"
+                                 % (dprev, dm, a.ctx_tgt_tol))
+                elif abs(dm) > 3.0:
+                    warns.append("ctx/tgt 差 %.2fdB 过大，需核查评测口径" % dm)
             if len(rows) >= 3:
                 g1 = rows[-3].get("ctx_gain_over_flat_db")
                 g2 = rows[-1].get("ctx_gain_over_flat_db")
@@ -329,7 +339,10 @@ def main():
                     warns.append("ctx 增益停滞（末两点 %+.2f dB）" % (g2 - g1))
             ev = lastev.get("step")
             if ev and last - ev > 6000:
-                warns.append("最新评测停在 {:,}，落后训练 {:,} 步".format(ev, last - ev))
+                # watchdog 已停（slurm 停用后评测随作业一起被杀），这条落后
+                # 会一直存在且是预期内的，不能再当告警刷存在感，降为说明。
+                notes.append("评测停在 {:,}（落后训练 {:,} 步）：watchdog 已停，属预期".format(
+                    ev, last - ev))
     else:
         print("%s   ⏳ 还没有 curve.json" % col("🔬 评测", C.B))
 
@@ -346,6 +359,9 @@ def main():
         warns.append("OOM %d 行" % oom)
     if nan:
         warns.append("NaN 跳步 %d 次" % nan)
+    if notes:
+        print("%s   %s" % (col("ℹ️  说明", C.GRY),
+                           col("  ·  ".join(notes), C.GRY)))
     if warns:
         print("%s   %s" % (col("⚠️  告警", C.YEL + C.B),
                            col("  ·  ".join(warns), C.YEL)))
