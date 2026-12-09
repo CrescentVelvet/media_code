@@ -266,10 +266,10 @@
 
 | 脚本 | 作用 | 关键坑 |
 |---|---|---|
-| `52_ue_upload.sh` | 数据上传（**在 WSL 里跑**，仿 `13_rsync_dataset.sh`） | 源 `/mnt/d/dataset/训练数据/UE-20261208-91组/` → 目标 `/data/00950754/datasets/ue_20261208_91/`（SSD）；**只传 images + cameras.json + info.json，跳过 depths**（~3.6GB，省 60%）；断点续传 `--partial-dir` + 重试退避 + dry-run 对拍；之后**补传 40/41 产物**（opencv_cameras.json + 清单，几 MB）；检查并补传 `mvp.pt` 到蓝区模型目录（~965MB）。✅ 峰哥 2026-12-09 定：蓝区第一批 `datasets/ue53_portrait/`（53 组，实测 114G / 53 case）**格式已改版作废，删除**（SSD `/data` 已用 95%、余 197G）。删除是写操作，**由用户手动执行**（蓝区纪律：AI 只跑只读命令），52 上传前确认完成；旧批与本批格式不兼容，无并存/复用价值 |
+| `52_ue_upload.sh` | 数据上传（**在 WSL 里跑**，仿 `13_rsync_dataset.sh`） | 源 `/mnt/d/dataset/训练数据/UE-20261208-91组/` → 目标 **`/data/sata/00950754/datasets/ue_20261208_91/`（SATA HDD，110T 余 102T；DL3DV 本来就在 SATA，HDD dataloader 是既有惯例，峰哥 2026-12-09 定）**；**只传 images + cameras.json + info.json，跳过 depths**（~3.6GB，省 60%）；断点续传 `--partial-dir` + 重试退避 + dry-run 对拍；之后**补传 40/41 产物**（opencv_cameras.json + 清单，几 MB）；`mvp.pt` 传 SSD `/data/00950754/model/mvp/mvp.pt`（`model/<algo>/` 惯例，~965MB）。✅ 峰哥 2026-12-09 定：蓝区第一批 `/data/00950754/datasets/ue53_portrait/`（53 组，实测 114G / 53 case）**格式已改版作废，删除**（SSD `/data` 已用 95%、余 197G）。删除是写操作，**由用户手动执行**（蓝区纪律：AI 只跑只读命令）；旧批与本批格式不兼容，无并存/复用价值 |
 | `53_mvp_env_verify.sh` | mvp env 体检（**verify-only，非重建**） | 蓝区 `envs/mvp` 已存在（38 号 PYTRAIN 复用过）：torch 版本、`sh_cuda`/`mvp_cuda` CUDA 扩展 import、omegaconf、GPU 可见性；**缺啥装啥，不从零建** |
 | `54_mvp_ue_smoke_job.bash` | sbatch 冒烟（1~2 卡） | **#SBATCH 头必须先于任何 shell 命令**（17 号教训）；A2 数据 100 更新工程检查（实际 batch/梯度/EMA/保存恢复/数值有限）+ step-0 三臂对照（§4.1：键逐项一致、EMA 初始化、torch.load 读 `checkpoint['ema']` 而非 `'model'`） |
-| `55_mvp_ue_train_job.bash` | sbatch 正式（8 卡，A1/A2 两次提交串行） | preflight（repo/env/数据清单行数/`mvp.pt` 哈希/yaml 语义断言/ema→model 初始化适配）→ 调用 `mvp/43_train_ue.sh`；SIGTERM 转发、日志基线行断言、收尾 steps=20000 + ckpt 数 + rc → `run_status_ue_<arm>.txt`；ckpt 落 `/data/sata/00950754/mvp_ue/`（HDD 大容量） |
+| `55_mvp_ue_train_job.bash` | sbatch 正式（8 卡，A1/A2 两次提交串行） | preflight（repo/env/数据清单行数/`mvp.pt` 哈希/yaml 语义断言/ema→model 初始化适配）→ 调用 `mvp/43_train_ue.sh`；SIGTERM 转发、日志基线行断言、收尾 steps=20000 + ckpt 数 + rc → `run_status_ue_<arm>.txt`；**ckpt 落 SSD `/data/00950754/model/mvp_ue/<arm>/`（峰哥 2026-12-09 定：SSD 存训练权重，删 ue53 后余量 ~311G，2 臂 × 20 个 ~1G ckpt 约 40G 够用）；日志/评测产物落 SATA `/data/sata/00950754/mvp_ue/`** |
 | `56_mvp_ue_eval_job.bash` | sbatch 评测（A0/A1/A2 三臂一次跑） | UE 榜（`44`，4/4 case × 每例 10+2 视角）+ 海思榜（`44b`，34/34）；结果身份校验（权重/配置/清单哈希一致），缺例或失败即停止汇总 |
 
 ### 6.1 `w2c` 二次求逆陷阱（最高优先级，写代码前再读一遍）
