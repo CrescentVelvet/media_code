@@ -79,7 +79,10 @@ if [ -n "$EVAL_STEP" ]; then
     if [ -f "$OB/ctxscan/ckpt_${EVAL_STEP}_ema/summary.json" ]; then
         echo "  ⏭️  ctx 已有 summary，跳过"
     else
-        bash "$SCRIPT_DIR/_run_ctxscan.sh" "$NAME" "ckpt_${EVAL_STEP}_ema" 0 "2,4,6" \
+        # OUT_BASE 必须显式传：否则 58 号的 summary 会写进 1-a 的树里。
+        # CKPT_DIR 靠环境继承（本脚本顶部已 export 语义），这里一并写明便于阅读。
+        CKPT_DIR="$CKPT_DIR" OUT_BASE="$OB" \
+            bash "$SCRIPT_DIR/_run_ctxscan.sh" "$NAME" "ckpt_${EVAL_STEP}_ema" 0 "2,4,6" \
             > "/tmp/ectx_${EVAL_STEP}.log" 2>&1
         grep -aE "PSNR mean" "/tmp/ectx_${EVAL_STEP}.log" | tail -3
     fi
