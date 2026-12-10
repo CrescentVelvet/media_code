@@ -1,5 +1,98 @@
 # EXPERIMENTS.md — hisilicon_bench 实验归档（按日期倒序）
 
+> ⚠️ **新会话先看 `BENCHMARK_PLAYBOOK.md`**（操作手册：三条铁律 + 接新算法检查清单）。
+> 本文件按日期倒序，越早的记录越沉底 —— 但早期记录里的结论**往往仍然有效**，别只看最近的。
+>
+> **高频复踩清单（2026-12-10 补，都是"已记录过又被重犯"的）**
+>
+> | 坑 | 正解在哪 | 症状 |
+> |---|---|---|
+> | 自己重推海思相机变换 | `README.md` 相机那行 / 本文件 2026-12-01 节：`w2c=[D·Rᵀ·D \| −D·Rᵀ·t]`，**平移右边不乘 D** | 画面只有背景墙，主体消失 |
+> | 非 224 分辨率直接跑推理 | `20_render_ablation_704.py:5` 头注释 | `stage2.py:296` CUDA device-side assert |
+> | 以为 PPT 不能嵌视频 | 2026-12-10 节 / `depth_pro_2/build_video_results_ppt.py` | 白做一堆关键帧拼图 |
+> | gsplat 报 `NoneType has no attribute CameraModelType` | `README.md` 环境段落：显式给 `CUDA_HOME` | JIT 编译失败被静默吞掉 |
+> | 跨渲染分辨率比 PSNR | 2026-12-10 节：同 PLY 224²→23.98 / 704²→16.99 | 结论方向可能相反 |
+
+## 2026-12-10 三方对比（海思 / FineSplat-224 / FineSplat-448 增训）+ 独立 PPT
+
+用户诉求：加入同事基于官方 FineSplat 用高分辨率数据增训的 `fineSplat448_B001.pt`，做三方对比。客观指标 = 统一 704 渲染 + 10 图自一致 PSNR（输入分辨率各模型原生）；主观指标 = 10 图内插视角轨迹视频（须标注相机轨迹与 FPS）。
+
+### 448 权重身份与跑通条件
+
+- 权重移到 `D:\wheel\finesplat\finesplat_448res_hr_stage1_B001.pt`（4,975,894,479 字节），sha256 `60737843...7433`，与 Downloads 原文件逐字节一致，校验和落 `.sha256` 旁文件。
+- **结构确认**：229 张量、无 `pose_regressor`（DA3 从 safetensors 单独加载，本来就不在 ckpt 里）、多出 66 个 `loss_computer`；与 `stage1_from_finesplat_224res.pt` 的 **163 个共有键形状全同**。即官方 `Stage1Model` 用 448² 数据增训，不是另一套结构。
+- **`RESIZE=448` 不能直接跑**：触发 `stage2.py:296` `vis.nonzero()` 的 CUDA device-side assert —— 见下方"复踩"条目。
+- **解法 `STAGE2_STEPS=0`**：走 `stage2.py:822` 的 `if not renders:` 纯 Stage-1 出口，绕过 lifter。
+- **等价性已实测**：224 下官方权重跑 `num_steps=4` 与 `0`，PSNR 28.094852447509766 / LPIPS 0.08984375 / SSIM 0.9337952733039856 **逐位相同**（零初始化 head 时那 4 步 refiner 是恒等映射）。所以 448 走 0 不是偷工减料。
+
+### 全量结果（34 例，统一 704² 渲染 + 10 输入视角自一致）
+
+| 模型 | 输入分辨率 | PSNR@704 | 高斯数 | alpha 均值 |
+|---|---|---|---|---|
+| 海思竞品 | 704 | **24.592** | 1,240,064 | 0.9998 |
+| FineSplat 原版 s1_p | 224 | **22.058** | 125,440 | 0.9539 |
+| FineSplat-448 增训 | 448 | **23.776** | 501,760 | **0.9813** |
+
+- 448 − 原版 **+1.718 dB**（**32/34** 胜，95%CI [+1.26,+2.28]，配对 t=6.48）
+- 448 − 海思 **−0.816 dB**（**2/34** 胜，CI [−1.14,−0.56]，t=−5.38）
+- 唯一两例退化：case16 −0.47、case31 −0.93
+- **501,760 = 125,440 × 4**，正好是 `(448/224)²` 的 patch 倍数，**不是额外加密**，对外必须写明
+- 448 的 alpha 0.9813 **高于**原版 0.9539，说明增益不只有"分辨率高细节多"，还包含"高斯更少落空"
+
+### case6：覆盖塌陷的修复，不是细节增益
+
+海思 30.477 / 原版 **16.990**（alpha **0.7920**）/ 448 **25.873**（alpha **0.9361**）。448 的 +8.88 dB 是**覆盖率从崩溃恢复到正常**，属修复效应。这个 alpha 0.7920 在 2026-12-02 就已记录并推测过原因，本轮得到验证。
+
+### 渲染分辨率敏感性（本轮补测，纠正旧记录）
+
+同一份 case6 的 `s1_p` PLY、同一套相机，**只改渲染边长**（内参按 `S/base` 同步缩放）：
+
+| 渲染分辨率 | PSNR | alpha |
+|---|---|---|
+| 224² | **23.98** | 0.9554 |
+| 448² | 19.24 | 0.8404 |
+| 704² | **16.99** | 0.7920 |
+
+⚠️ **更正**：此前 `25_render_448_704.py` 头注释写"224 下 27.9 dB、差 11 dB"是**错的**，实际 23.98、掉 **6.99 dB**。704 值 16.9897 与主榜 CSV 逐位吻合，证明实测口径正确。方向（跨分辨率不可比）没变，幅度错了 4 dB。
+
+### 主观指标：三臂同轨迹轨迹视频
+
+- 口径沿用 `finesplat/67` 的开链轨迹：10 机位 Catmull-Rom 位置 + SLERP 朝向、端点复制切线不闭环、24 fps、每段 12 帧 → 109 帧，正放倒放拼 **217 帧**、渲染 704²。
+- **每个 arm 必须用自己坐标系下的 c2w**：海思 PLY 在端侧系、FineSplat PLY 在归一化系，混用会整体错位（见下方"复踩"）。
+- 全量 34 case × 3 arm 共 102 个视频。
+
+### PPT（独立新建，不覆盖 20261202 那份）
+
+`D:\ppt\20261210-海思vsFineSplat448三方对比.pptx`，**38 页 / 291 MB / 102 个内嵌视频**。结构：P1 封面 → P2 平均 PSNR 卡片 → P3 逐例折线图 → P4–P37 逐 case 三视频对比 → P38 结论。
+
+### 本轮四个真正的新坑（旧文档无记录）
+
+| 现象 | 真因 | 处理 |
+|---|---|---|
+| 误判"PPT 放不了视频" | `slidep` CLI 不做，但 `python-pptx` 的 `add_movie()` 能做。`20261127-...v2.pptx`（750MB）里就有上百个 `ppt/media/media*.mp4` | 用 `add_movie(mp4, ..., poster_frame_image=png, mime_type="video/mp4")`，参照 `depth_pro_2/build_video_results_ppt.py` |
+| 视频全跑到末尾空白页 | 先 `add_slide()` 新建页再重排 → "文字页"和"视频页"拆成两批 | **必须挂在 slidep 已生成的 case 页上**，不新建页 |
+| PPT 972 MB | `write_video` 用恒定 `bitrate="8M"`，102 视频共 918 MB。3DGS 渲染帧间连贯，8M 有 ~9 倍冗余（实测 CRF20 体积 1/12 而 video-PSNR 39.9 dB） | 改 CRF 20。新增 `30_reencode_videos.py` 就地吃 PNG 帧重编码，**不重跑 3D 渲染**，8 分钟搞定。972→291 MB |
+| 第三列视频超画布右缘 22pt | `XS=[12,338,664]` + W=318 → 右缘 982 > 960。算力矩时漏了边距 | 按 `3W+2gap+2margin=960` 反解：W=302.67、XS=[16, 328.67, 641.33]、右缘 944、左右各 16 对称。**加 assert 防回归**；体检用遍历 shape 判 `left+width > slide_width` |
+| `slidep` 在 Python subprocess 里跑不了 | `which slidep` 是 bash shim，`CreateProcess` 报 WinError 2 | 真入口 `<node目录>/node.exe node_modules/@tencent/slidep/dist/index.js` |
+| `slidep screenshot` 看不到视频 | 渲染器不画 video 形状 | 验证必须用 PowerPoint COM 导出，否则误判"视频丢了" |
+
+### ⚠️ 仓内风险：`~/repos/FineSplat` 不是 git 仓库
+
+- 该目录**没有 `.git`**（直接下载的代码包），`src/model/stage2.py` mtime=11-30 晚于代码包下载日 11-02。
+- 内含非官方调试代码（`stage2.py:822-828`）：`FS_RENDER_MIX` 环境变量 + `[diag] render mix=` 打印。
+- **无法与官方版 diff**，换机器重下载的代码没有这段，行为可能漂移。**尚未处理**，建议 clone 干净版并把补丁整理成 `.patch` 入库。
+
+### 新增脚本
+
+`finesplat/71_batch_s1_448.sh`（448 全量推理）、`hisilicon_bench/{25_render_448_704, 26_render_threeway_video, 27_make_threeway_pages, 28_make_threeway_figures, 29_build_threeway_ppt, 30_reencode_videos}.py`。
+
+### 复踩记录（教训，不是成果）
+
+本轮至少四次走进已有记录的老坑：①自己重推海思相机变换（README 已给公式）；②`RESIZE≠224` 崩 stage-2（`20_render_ablation_704.py` 头注释已警告）；③case6 alpha 0.7920（EXPERIMENTS 已记）；④非 git 仓这件事直到本轮才查。
+
+**根因是动手前没读 `README.md` 的口径表和本文件早期节。** 已新增 `BENCHMARK_PLAYBOOK.md` 把这些前置成检查清单，本文件顶部也加了高频复踩表。
+
+
 ## 2026-12-02（四续）PPT 增补「全部原始数值」总表页（P08）
 
 用户诉求：「第7页之后再加一页 PPT，把所有数值都列上去」——把 P07 折线图还原成可逐格复核的数字台账。

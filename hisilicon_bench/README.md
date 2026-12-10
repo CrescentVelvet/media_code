@@ -47,7 +47,7 @@ SfM 覆盖率（34 case）：**32 例 10/10 全注册**，`case14` 9/10、`case6
 - `prior_camera.json` / `*_stage1_cameras.json` — 相机
 - ⚠️ `splatanything.ply` / `zipsplat.ply` / `depthanything3.ply` 等是各算法**原生世界坐标**，未 recentered，**暂不可与本相机直接渲染**，对齐校验后另行接入
 
-## 结果（四模型，2026-12-02 定稿）
+## 结果（四模型，2026-12-02 定稿；2026-12-10 增补 448 增训档）
 
 | 模型 | n | mean | median | min | max | alpha 均值 | 高斯数 |
 |---|---|---|---|---|---|---|---|
@@ -55,6 +55,24 @@ SfM 覆盖率（34 case）：**32 例 10/10 全注册**，`case14` 9/10、`case6
 | FineSplat s1_p（竞品位姿） | 34 | **22.058** | 22.481 | 16.990 | 26.809 | 0.9539 | 125,440 |
 | FineSplat s1_sfm（SfM 位姿） | **32** | **21.679** | **22.592** | 16.411 | 26.461 | 0.9567 | 125,440 |
 | FineSplat s1_np（DA3 位姿） | 34 | **20.794** | 20.981 | 13.825 | 25.273 | 0.9541 | 125,440 |
+
+### 2026-12-10 增补：FineSplat-448 高分辨率增训（三方对比主口径）
+
+同事基于官方 FineSplat 用 448² 高分辨率数据增训的权重（`D:\wheel\finesplat\finesplat_448res_hr_stage1_B001.pt`）。**输入分辨率各模型原生、渲染统一 704²**，与上表同一评测口径，可直接同列比较：
+
+| 模型 | 输入分辨率 | PSNR@704 | 高斯数 | alpha 均值 |
+|---|---|---|---|---|
+| 海思竞品 | 704 | **24.592** | 1,240,064 | 0.9998 |
+| FineSplat 原版 s1_p | 224 | **22.058** | 125,440 | 0.9539 |
+| **FineSplat-448 增训** | **448** | **23.776** | 501,760 | **0.9813** |
+
+- 448 − 原版 **+1.718 dB**（32/34 胜，95%CI [+1.26,+2.28]，t=6.48）
+- 448 − 海思 **−0.816 dB**（2/34 胜，CI [−1.14,−0.56]，t=−5.38）；差距从 +2.534 收窄到 +0.816，但仍显著
+- 退化仅 2 例：case16 −0.47、case31 −0.93
+- ⚠️ **501,760 = 125,440 × 4** 是 `(448/224)²` 的 patch 倍数，**不是额外加密** —— 引用时必须写明，否则会被读成靠加高斯刷分
+- ⚠️ 448 的 alpha 0.9813 高于原版 0.9539，说明增益不只是"分辨率高"，还包含"高斯更少落空"
+- case6 的 +8.88 dB 是**覆盖塌陷的修复**（原版 alpha 0.7920 → 0.9361），不是细节增益
+- 跑法：`RESIZE=448` 会在 stage-2 崩溃，须配 `STAGE2_STEPS=0`（`stage2.py:822` 纯 Stage-1 出口，已实测与默认 4 步逐位等价）。见 `finesplat/71_batch_s1_448.sh`
 
 海思对三档位姿分别 33/34（+2.534）、**32/32（+2.691）**、34/34（+3.799）胜出，无翻车样本。
 
@@ -97,6 +115,14 @@ python 21_summarize_704.py       # -> vcount_ablation/vcount_704_summary.md（�
 # 视角数消融的逐 case 定性页（GT | 10 图 | 6 图，2 视角 = 弧段两端）
 VIEWS=0,5 python 23_make_vcount_case_pages.py   # -> case_pages/vcase_<case>.jpg（2400x1590）
 python 24_gen_vcount_case_slides.py             # -> slides/v01..v10.slide（PPT P47-P56）
+
+# 三方轨迹视频（26 出 mp4 → 28 折线/平均图 → 29 构建 PPT）
+python 26_render_threeway_video.py --case case1 --size 704 --fps 24 --frames-per-seg 12
+python 28_make_threeway_figures.py --csv threeway.csv --out-dir <assets>
+python 29_build_threeway_ppt.py --csv threeway.csv --fig-dir <assets> --vid-root <vid_root> --out xxx.pptx
+
+# 视频重编码（已有 frames/*.png 时用，不重跑 3D 渲染；8 分钟处理 102 个）
+CRF=20 python 30_reencode_videos.py             # 全量；--cases case1,case2 指定
 ```
 
 > **`23` 的 `VIEWS` 是 6 个评估视角里的下标**（不是 source 帧号）：`0,5` = view 00（src 000）与
@@ -132,6 +158,7 @@ python 24_gen_vcount_case_slides.py             # -> slides/v01..v10.slide（PPT
 1. ✅ 输入视角 PSNR benchmark（海思 + FineSplat s1_p / s1_sfm / s1_np，34 case 全量，s1_sfm 32 例）
 2. ⬜ mask 内 PSNR：用 GT 前景 mask / alpha 交集剔除背景，得纯主体精度（当前整图口径含 4.6% 白底惩罚）
 3. ⬜ 对齐校验器：第三方 PLY（splatanything/zipsplat/depthanything3）坐标系验证后接入
-4. ⬜ 插值轨迹定性视频（固定帧数、输入视角间插值、704×704）
+4. ✅ 插值轨迹定性视频（开链 Catmull-Rom + SLERP、704×704、24 fps、34 case × 3 arm，2026-12-10 完成）
 5. ⬜ held-out 新视角口径（8 训 2 测，需竞品用统一子集重跑）
 6. ⬜ 尾部退化复盘：case12（SfM −4.60）、case19（单视角塌陷 10.33）、case6（近纯旋转 SfM 仅注册 2/10）
+7. ⬜ **`~/repos/FineSplat` 无 `.git` 且 `stage2.py` 含 `FS_RENDER_MIX` 本地补丁**（2026-12-10 发现），重跑前需 clone 干净版 + 整理 patch
