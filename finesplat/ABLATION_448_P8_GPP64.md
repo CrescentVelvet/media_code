@@ -1,6 +1,6 @@
 # 实验方案：448² / patch=8 / 10 视角严格自重建（MVP 官方配方延续）
 
-> 立项 2026-12-10。**状态：v2（外部审查后修订），仍为设计稿，未提交任何作业。**
+> 立项 2026-12-10。**状态：v3（两轮外部审查后修订），仍为设计稿，未提交任何作业。**
 > 服务器当前有训练在跑（1-b 正式段），本文件只做设计与论证。
 > 凡标【推测】的数字，均须以首 5K 实测校正后回填。
 
@@ -8,33 +8,45 @@
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
-| v1 | 2026-12-10 | 初稿，622 行。**自我标为「定稿」，这个标注已被撤回** |
-| **v2** | 2026-12-10 | 经外部静态审查后修订。**撤回「定稿」标注**，修正 1 个框架性错误（gpp 不是变量）、5 个事实错误（`target_has_input` 语义、50 号跳过、opacity 数值、`num_input_frames` 语义、`patch_factor`/`4K` 表述）、补 3 个缺失脚本（fixture 帧身份、预处理契约、自一致断言） |
+| v1 | 2026-12-10 | 初稿，622 行。**自我标为「定稿」，标注已撤回** |
+| v2 | 2026-12-10 | 第一轮审查后修订：修正 1 个框架性错误（gpp 不是变量）、5 个事实错误，补 3 个缺失脚本 |
+| **v3** | 2026-12-10 | 第二轮审查后修订：**7 条全部成立**。修正 v2 新引入的 3 个错误（`index` 字段不存在、gpp 算术算错、`[0,1]` 硬门误杀），补 4 项缺失定义（动态桶配置键、训练状态语义、场景集冻结、50 号四处改动） |
 
-### v2 修正清单（外部审查提出，逐条核实后采纳）
+### v3 修正清单（第二轮审查，逐条核实后全部采纳）
 
 | # | 审查意见 | 我的核实 | 处置 |
 |---|---|---|---|
-| 1 | `target_has_input=true` ≠ 训练 10 进 10 出自重建 | ✅ **成立**。`dataset.py:148` 先随机抽 target、`:165` 再独立等距抽 input，两者不同组 | §3 重写；改 `target_frame_select_type: uniform` + 运行时断言 |
-| 2 | 新 fixture 会被 50 号全部跳过 | ✅ **成立**。`:331-333` 明确拒绝交集，落到 `:372` 报错 | §7.3 新增 `--self-consistency` 分支，不再「只改 choices」 |
-| 3 | 缺「高分辨率是否有收益」的训练对照 | ✅ **成立**。单臂无法分离五个差异 | §7.4 拆为选项 A（收窄目标，推荐）与 B（加 224² 对照臂） |
-| 4 | opacity 数值解释错误（`sigmoid(-2)` 应为 `sigmoid(DC×bias)`） | ✅ **成立**。`mvp.py:464` 把 bias 加在 SH DC 上。真实 α=0.363，初稿写 0.119，**差 3 倍** | §6.2 重算；「64 层叠加」论证作废 |
-| 5 | 预处理两条路径混写 | ✅ **成立**。训练 `resize_w=800`（32 对齐、cv2）vs 评测 `796`（Lanczos） | §4.3 重写，新增脚本 `01c_check_preproc_parity.py` |
-| 6 | 缺 960P 测试集与清单重建 | ✅ **成立**。MVP 清单是 json 路径非场景 ID；50 号读 `data_root/test/` | §4.1.1 新增 |
-| 7 | 5K 判定归因过早 | ✅ **成立**。改为「阶段验收」+ 冻结配方（lr/warmup/EMA/grad_accum） | §3.2 重写 |
-| 8 | 「只能用 `mvp.pt`」过强 | ✅ **成立**。形状不匹配 ≠ 不能迁移 | §2 全文改措辞 |
-| 9 | 「patch=4/gpp=16 在 MVP 无法表达」是错的 | ✅ **成立**。`16 = 4²` 同样满足 | §0.1 / §2.4 修正 |
-| 10 | `num_input_frames=32` 是输入数量，不是窗口上限 | ✅ **成立**。初稿把 `min/max_frame_dist` 的职责错记到 `num_input_frames` | §3.1 修正，并删「stage-1 标量 8」 |
-| 11 | 「只差三处」漏了 `group_size` 4→2 与裁剪方式 | ✅ **成立**。且 gs 的实测影响可达 1 dB 量级 | §2.3 改为五项差异表 |
-| 12 | 「降 gpp 32/16」不是配置级选项 | ✅ **成立**。`mvp.MVPModel` 无此键，要换实现 | §5.2 删除该选项 |
-| 13 | 不能称 960×540 为「4K 信息量」 | ✅ **成立**。它是 4K 降采样产物 | §4.4 改措辞 |
+| 1 | 自重建断言与倒序冲突，且取错 batch 字段 | ✅ **成立**。`data/dataset.py:214-220` 返回 `input_indices`/`target_indices`，**无 `index`**（那行被注释）；`reverse_input_prob=0.5` 会让逐位比失败 | §3.0.3 重写：改用 `sorted(input)==sorted(target)` 集合断言 |
+| 2 | 没有统一训练入口，配置可能改了不生效 | ✅ **成立**。`38` 号跑 `train_stage3.py` → `data/base_dataset.py:11-13` 只读 `training.num_views/target_views/res_dict`（**列表**），不读 `data.num_target_frames` | §3.0.2 新增动态桶配置；§3.2.1 补训练状态语义 |
+| 3 | 预处理补丁落点写错，「无法消除」理由不成立 | ✅ **成立**。`stage1ab_setup.py:264` 的 `MVP_PATCHES` 改的是 **`$MVP/data/dataset.py`**，不是 FineSplat；且 tokenizer 只要求最终 448 能被 8 整除，800/796 是协议选择 | §4.3 重写（错 1 + 错 2） |
+| 4 | step-0 硬门可能误杀 | ✅ **成立**。`mvp.py:484-499` 训练分支返回 raw render **无 clamp**，`clamp(0,1)` 只在 `:654` inference 分支 | §6.3 降为诊断项；删 `scale_bias` 那行（走 exp 不走 sigmoid） |
+| 5 | gpp 修正中又引入算术错误 | ✅ **成立**。`patch=4,gpp=16` → `side=4, stride=1`，密度 **1.0**；`patch=4,gpp=4` 才是 0.25。且 **1-a 用的是 `mvp.MVPModel`** 不是 `mvp_offset` | §0.1 / §2.4 重写，附正确 stride 表 |
+| 6 | 备选对照臂仍不能隔离分辨率 | ✅ **成立**。v2 一边说「只差分辨率」一边改 patch。且「按样本数配平需 224 多跑」写反了 | §7.4 选项 B 改为 **同 patch=8**；配平表述修正 |
+| 7 | 评测完整性有绕过口子，汇总改造未列全 | ✅ **成立**。「缺 json 可 skip」就是漏洞；`50:417-428` 仍算 gap 并出 verdict，`None` 会让 `%.2f` 抛 TypeError | §7.5 三步封死；50 号改 4 处 |
 
-**审查提出但我判断需要保留/微调的：**
+**另两句建议也已采纳：**
 
-- 审查说「`evaluate_stage1_native.py` 结构性禁止自一致」——**这条正确**，但它没提
-  50 号 `render_split:153` 内部确实有 `in_idx == out_idx` 分支（只是外层循环挡掉了）。
-  我在 §7.2 两个阻断都写了，避免读者以为「改一行就能用」。
-- 审查没提「MVP 仓的 `square_crop` 是否上游自带」——这是我补的 #8 待核实项。
+- 「flat baseline 不天然跨场景/跨分辨率可比」→ §7.4 削弱表述，主指标仍是 PSNR 配对差值。
+- 「`mvp.pt` 是官方 Stage-1 产物、训过 100K+」与「履历待核实」口径矛盾 → §0.1 统一为
+  **只知道权重形状，不知道训练履历**，凡涉履历一律【待核实】。
+
+### v2 修正清单（第一轮，保留备查）
+
+| # | 审查意见 | 核实 | 处置 |
+|---|---|---|---|
+| 1 | `target_has_input=true` ≠ 10 进 10 出自重建 | ✅ `dataset.py:148` 先随机抽 target、`:165` 独立抽 input | §3 重写 |
+| 2 | 新 fixture 会被 50 号全部跳过 | ✅ `:331-333` 拒绝交集 | §7.3 `--self-consistency` |
+| 3 | 缺分辨率对照 | ✅ 单臂无法分离差异 | §7.4 选项 A/B |
+| 4 | opacity 数值错（`sigmoid(DC×bias)`） | ✅ `mvp.py:464` bias 加在 DC 上，α=0.363 非 0.119 | §6.2 重算 |
+| 5 | 预处理两条路径混写 | ✅ 800(cv2) vs 796(Lanczos) | §4.3（v3 再改） |
+| 6 | 缺 960P 测试集与清单重建 | ✅ 清单是 json 路径；50 号读 `test/` | §4.1.1 |
+| 7 | 5K 判定归因过早 | ✅ | §3.2 阶段验收 |
+| 8 | 「只能用 `mvp.pt`」过强 | ✅ 形状不匹配 ≠ 不能迁移 | §2 改措辞 |
+| 9 | 「gpp16 在 MVP 无法表达」错 | ✅ `16 = 4²` | §0.1 |
+| 10 | `num_input_frames=32` 非窗口上限 | ✅ 就是视角数 | §3.1 |
+| 11 | 「只差三处」漏 group/裁剪 | ✅ | §2.3 五项表 |
+| 12 | 降 gpp 不是配置级选项 | ✅ 无此键 | §5.2 删除 |
+| 13 | 不能称「4K 信息量」 | ✅ | §4.4 改措辞 |
 
 ---
 
@@ -42,41 +54,77 @@
 
 在 **448×448 输入、patch_size=8、SH1、opacity_degree=0、group_size=2** 的前提下，
 **从 MVP 官方权重 `mvp.pt` 续训**，训练与评测都用 **10 视角严格自一致口径**
-（context 与 target 是**同一组 10 帧**），回答「**把输入分辨率从 270/544 抬到 448²，
-在 10 视角重建这一产品口径下能不能带来实质增益、这条路是否跑得通**」。
+（context 与 target 是**同一组 10 帧**），回答「**448² 这套配置续训是否可行、
+相对零样本是否有实质增益**」。
 
-### 0.1 一个必须纠正的框架性错误（2026-12-10 复审）
+> **v3 措辞纠正**：v2 写「把输入分辨率从 270/544 抬到 448²」，**不准确**。
+> 相对 `train_stage1.yaml` 的 `resize_h: 270`，448 确实是提高；
+> 但相对 `train_stage3.yaml` 的 `resize_h: 544`（**544×960 才是更大的画幅**），
+> 448² 是**更小**的像素总量（448² = 200,704 vs 544×960 = 522,240），
+> 只是纵横比从 16:9 变 1:1、且**每像素覆盖更大视野范围**。
+> 所以不能说「提高分辨率」，只能说「换成 448² 方形画幅」。
+> 见 §4.4 与 §7.4。
+
+### 0.1 必须纠正的框架性错误：gpp 不是变量
 
 初稿写成「更高分辨率 **+ 每 patch 更多高斯**」，**这是错的，必须删掉**。
 
 `mvp.MVPModel` 的 `gaussian_decoder` 输出维度写死为
 `patch_size² × (3 + color + 3 + 4 + opacity)`（本机 `MVP/model/mvp.py:313-318`），
-配合 `align_to_pixel: true`，**永远是「每像素 1 个高斯」**。所以：
+配合 `align_to_pixel: true`，**永远是「每像素 1 个高斯」**。
+
+**⚠️ v2 这一段又引入了新的算术错误（v3 修正）：**
 
 | 说法 | 判定 |
 |---|---|
-| 「每 patch 64 高斯」是比 MVP 更密 | ❌ **错**。MVP 原配方就是 `8² = 64`，一字未改 |
-| 「gpp=64 是独立自变量」 | ❌ **错**。在 `mvp.MVPModel` 里 `gpp ≡ patch_size²`，不是可调的旋钮 |
-| 「1-a 的 gpp16 在 MVP 里无法表达」 | ❌ **错**。`16 = 4²`，同样满足 `gpp = patch²`。1-a 用 `mvp_offset` 是因为要 `stride=2px` 的**子网格**布局，不是因为它「更密」 |
+| 「每 patch 64 高斯」是比 MVP 更密 | ❌ 错。MVP 原配方就是 `8² = 64`，未改 |
+| 「gpp=64 是独立自变量」 | ❌ 错。`mvp.MVPModel` 里 `gpp ≡ patch_size²`，不是旋钮 |
+| 「1-a 用 `mvp_offset`」 | ❌ **错**。核 `configs/stage1/app_backbone_pretrain.server.yaml:14` = `class_name: model.mvp.MVPModel`。**1-a 用的是 MVP 类**，不是 offset 类 |
+| 「gpp16 在 MVP 里无法表达」 | ❌ 错。`16 = 4²` 完全满足，1-a 就是这个配置 |
+| ~~「patch=4、gpp=16 → stride=2、每像素 0.25」~~ | ❌ **v2 的错**。见下方正解表 |
 
-**三臂（1-a / `mvp.pt` / 本实验）的每像素高斯密度完全相同（都是 1 个）。**
-本实验总高斯数是 1-a 的 4 倍，**唯一原因是有 4 倍的像素**，不是密度变了。
+**正确的 stride / 密度对照**（`mvp_offset.py:72-76`：
+`side = sqrt(gpp)`、`stride = patch_size // side`）：
 
-因此本实验真实的变量只有四个，且**全部相对 `mvp.pt` 原配方**：
-
-| 变量 | `mvp.pt` 原配方 | 本实验 | 性质 |
+| 配置 | side | stride | 每像素高斯 |
 |---|---|---|---|
-| 输入分辨率 | `resize_h: 270`（stage-1） | 448 | 主变量 |
-| 视角数 | `num_input_frames: 32` / `num_target_frames: 12` | 10 / 10 | 主变量（产品口径） |
-| `group_size` | 4 | **2**（10 不能被 4 整除，见 §9 陷阱 7） | 被迫附带 |
-| `opacity_degree` | 2 | 0 | 附带（降阶，有信息损失） |
-| `square_crop` | `false`（拉伸） | **true**（cover + 中心裁） | 附带（见 §4.3） |
+| `patch=8, gpp=64`（`mvp.pt` / 本实验） | 8 | **1 px** | **1.000** |
+| `patch=4, gpp=16`（**1-a**，`mvp.MVPModel`） | — | **1 px**（MVP 类无此概念） | **1.000** |
+| `patch=4, gpp=4`（1-b / 1-c） | 2 | **2 px** | **0.250** |
 
-**这五个差异里，只有第一个是「分辨率」。** 报告不得把全部增益归因于分辨率——
-见 §7.4 与 §12 第 3 条。
+**所以 v2 那句「1-a 是 stride=2、0.25 个/像素」把 1-a 和 1-b 的配置搞混了。**
+1-a 是 `patch=4 + gpp=16 + mvp.MVPModel`，密度 1.0，与本实验相同。
 
-**这也不是 FineSplat 三段的延续**：起点、数据、预处理、评测口径、模型类五件全不同，
-与前三个臂的数字不并排比较。
+**三臂真实密度：**
+
+| 臂 | 模型类 | patch | 每视角高斯 | 密度 |
+|---|---|---|---|---|
+| 1-a | `mvp.MVPModel` | 4 | 50,176 = 56²×16 | **1.0** |
+| gpp16 消融 | `mvp_offset` | 4 | 50,176 = 56²×16 | **1.0** |
+| 1-b / 1-c | `mvp_offset` | 4 | 12,544 = 56²×4 | **0.25** |
+| **本实验** | `mvp.MVPModel` | 8 | 200,704 = 56²×64 | **1.0** |
+
+**本实验总高斯是 1-a 的 4 倍，唯一原因是 448² 有 4 倍像素，密度完全相同。**
+
+**本实验相对 `mvp.pt` 的真实差异（五项，只有第一项与分辨率有关）：**
+
+| # | 变量 | `mvp.pt` 原配方 | 本实验 | 性质 |
+|---|---|---|---|---|
+| 1 | 输入画幅 | `resize_h: 270`，`square_crop: false`（拉伸） | 448²，`square_crop: true` | 主变量（见 §0 的措辞纠正） |
+| 2 | 视角数 | `num_input_frames: 32` / `num_target_frames: 12` | 10 / 10 | 主变量（产品口径） |
+| 3 | `group_size` | 4 | **2**（10 不能被 4 整除，见 §9 陷阱 7） | 被迫附带 |
+| 4 | `opacity_degree` | 2 | 0 | 附带（降阶，有信息损失） |
+| 5 | 训练入口 | `train_stage1.py` + `dataset.py` | **`train_stage3.py` + `data/dataset.py`** | 附带（接口不同，见 §3.0.2） |
+
+**这五项里只有第 1 项是「画幅」。** 报告不得把全部增益归因于分辨率——见 §7.4。
+
+**这也不是 FineSplat 三段的延续**：起点、数据、预处理、评测口径、模型类、训练入口
+六项都不同，与前三个臂的数字不并排比较。
+
+**⚠️ 证据口径一致性问题（v3 补）**：v2 正文说 `mvp.pt` 是「官方 Stage-1 产物、
+训过 100K+ 步」，同时又把它的训练履历列为 §11 待核实——**两处自相矛盾**。
+v3 统一为：**只知道它的权重形状（`(256,768)` / `(1984,1024)`），
+不知道它跑过哪些训练段**。凡涉及训练履历的表述，一律加【待核实】。
 
 ---
 
@@ -269,10 +317,20 @@ gs2 25.394 / gs5 24.220，**摆动 2.7 dB**），这一项不能省略不提。
 3. 用 `mvp_offset` 反而要多做一次 xyz→depth 的降维，而这一步**没有收益**
    ——本实验不是在测 offset 参数化的价值。
 
-> **与 gpp16 消融的区别**：那次用 `mvp_offset` 是为了拿到 `stride=2px` 的**子网格**
-> 布局（`gpp=16` 而 `patch=4` → 每像素 0.25 个高斯），**不是因为「gpp16 在 MVP 里
-> 无法表达」**——`16 = 4²` 同样满足 `gpp = patch²`，MVP 完全能表达，只是它每像素
-> 只能 1 个高斯、没有子网格选项。**初稿把这句写错，已改。**
+> **与 gpp16 消融的区别（v3 重写，v2 这段算错了）**：
+>
+> | 臂 | 模型类 | patch | gpp | stride | 每像素 |
+> |---|---|---|---|---|---|
+> | 1-a | `mvp.MVPModel` | 4 | 16（=4²，隐式） | 1 px | **1.0** |
+> | gpp16 消融 | `mvp_offset` | 4 | 16 | **1 px** | **1.0** |
+> | 1-b | `mvp_offset` | 4 | 4 | 2 px | **0.25** |
+>
+> **v2 写「gpp16 消融是 stride=2、每像素 0.25」是错的**——`side = sqrt(16) = 4`，
+> `stride = 4 // 4 = 1`，密度仍是 1.0。**gpp16 消融与 1-a 的密度完全相同**，
+> 那次的变量是「模型类（offset 参数化）+ SH1」，不是密度。
+>
+> 用 `mvp_offset` 的真正理由是：**1-b 的 gpp=4（stride=2px 稀疏子网格）只能在
+> offset 类里表达**，而 gpp16 消融为了与 1-b 可比（同起点、同模型类）也跟着用了 offset 类。
 
 **因此本实验相对 `mvp.pt` 的高斯头改动只有一处：opacity 9 行 → 1 行。**
 （`gpp` 写不写都不影响——`mvp.MVPModel` 根本不读这个键。）
@@ -354,37 +412,97 @@ target 是**从窗口里随机挑 10 个**，input 是**等距挑 10 个**，两
 有确定含义的选法。B 的问题是每次 batch 的 target 里有多少张是「看过的」不确定，
 PSNR 无法解释。
 
-### 3.0.2 实现方式：把 target 的抽样类型也改成 `uniform`（**不改代码**）
+### 3.0.2 实现必须在**动态桶入口**上做（这里是 v2 的第二个硬错）
 
-我核过两条路径的索引公式，**它们逐位等价**：
+**先说清一个前置事实：38 号入口跑的是 `train_stage3.py`，它用的是「动态桶 dataset」。**
+
+核 `canada_h100/38_stage1_1b_formal_job.bash:191`：
+`train_stage3.py --config "$YAML/1b.yaml"`；`train_stage3.py:13` 是
+`from data import get_train_data_loader` → 走 `data/dataset.py` + `data/base_dataset.py`。
+**不是** MVP 根目录那个 `dataset.py`。
+
+这两个 dataset 的接口完全不同：
+
+| | `MVP/dataset.py`（单桶） | `MVP/data/dataset.py`（动态桶，**本实验实际用**） |
+|---|---|---|
+| 视角数来源 | `data.num_input_frames` / `num_target_frames`（标量） | `training.num_views` / `training.target_views` / `training.res_dict`（**列表**） |
+| `process_frames` | `(frames, image_base_dir)`，内部按 `config.data.resize_h` 算 | `(frames, image_base_dir, resolution)`，**按传进来的 `resolution`** |
+| 返回字段 | `"input_indices"` / `"target_indices"` / `"index"` | **`"input_indices"` / `"target_indices"`（无 `index`）** |
+| 预处理补丁 | 已打 `square_crop`（`dataset.py:15`） | **未打**（见 §4.3） |
+
+**⚠️ 所以 v2 写的「改 `num_target_frames` 即可」是错的——那个键动态桶不读。**
+`base_dataset.py:11-13` 只读 `config.training.res_dict / num_views / target_views`：
+
+```python
+self._set_resolutions(config.training.res_dict)      # 要求列表
+self._set_input_views(config.training.num_views)     # 要求列表
+self._set_target_views(config.training.target_views) # 要求列表
+```
+
+**正确的配置（冻结，不可省）**：
+
+```yaml
+training:
+  num_views: [10]            # ← 不是 data.num_input_frames
+  target_views: [10]         # ← 不是 data.num_target_frames
+  res_dict:
+    - [448, 448]
+  batch_size_per_gpu: [1]    # 冒烟实测后可改 [2]
+```
+
+**⚠️ 但动态桶的 `_get_views(idx, resolution, input_view, target_view)` 传的是
+`resolution`（来自 `res_dict`），而 `data/dataset.py:67` 是
+`resize_w, resize_h = int(resolution[1]), int(resolution[0])` —— 直接拉伸到 448×448，
+不按 `patch_factor=32` 对齐、也不 `square_crop`。** 这正好接上 §4.3 的补丁落点问题。
+
+### 3.0.3 索引等价性 + 断言该检查什么（v2 的断言写法也是错的）
+
+**先说为什么改 `target_frame_select_type: uniform` 仍然有效。**
+两条路径的索引公式在数学上等价：
 
 ```
-target:  np.linspace(start, end, 10, dtype=int)
-input :  [frame_idx[i] for i in np.linspace(0, end-start, 10, dtype=int)]
-         其中 frame_idx[i] = start + i
+target:  np.linspace(start, end, 10, dtype=int)                          # data/dataset.py:128
+input :  [frame_idx[i] for i in np.linspace(0, end-start, 10, dtype=int)] # :165 + :166
 ```
 
-`np.linspace(a, b, n, dtype=int)` 的整型截断对 `a + x` 与 `x` 完全一致（`a` 是整数），
-所以两者给出**同一组索引**。数值验证（`start=0/13/100`，`end-start=64`）：
+`np.linspace(a, b, n, dtype=int)` 的整型截断对 `a+x` 与 `x` 一致（`a` 是整数），
+实测 `start=0/13/100`、`end-start=64` 三者全部相同。
 
+**但断言不能写 `index[:10] == index[10:]`**，v2 这里犯了两个错：
+
+**错 1：字段名。** 动态桶返回的是两个独立张量（`data/dataset.py:214-220`）：
+
+```python
+"input_indices":  input_indices,   # (num_input, 1)
+"target_indices": target_indices,  # (num_target, 1)
 ```
-start=0  : tgt [0,7,14,21,28,35,42,49,56,64]  in [0,7,14,21,28,35,42,49,56,64]  same=True
-start=13 : tgt [13,20,27,34,41,48,55,62,69,77] in [13,20,...]                 same=True
-start=100: tgt [100,107,...164]                in [100,107,...164]              same=True
+
+**没有 `"index"`**（那行被注释掉了，`:216-218`）。v2 引用的是 MVP 根目录
+`dataset.py:237` 的 `"index"`，那是另一个 dataset。
+
+**错 2：`reverse_input_prob: 0.5` 会让逐位比较失败。** `data/dataset.py:143-144`
+在 `sorted` 之后可能整体倒序 input，而 target 侧不倒序。同一组帧、顺序不同，
+`index[:10] == index[10:]` 会**误报失败**。
+
+**正确断言（集合 + 对应关系，不比顺序）：**
+
+```python
+inp = data["input_indices"].flatten().tolist()
+tgt = data["target_indices"].flatten().tolist()
+assert len(inp) == 10 and len(tgt) == 10
+assert len(set(inp)) == 10 and len(set(tgt)) == 10      # 各自无重复
+assert sorted(inp) == sorted(tgt)                        # 同一组帧，顺序无关
+# 再核对应内容（防索引相同但读错图）
+assert torch.allclose(data["input_image"][0].float().mean(dim=(1,2)),
+                      data["target_image"][0].float().mean(dim=(1,2)), atol=1e-3)
 ```
 
-**所以只需在 yaml 里把 `target_frame_select_type: random` 改成 `uniform`，
-并把 `num_target_frames` 从 12 改成 10（= `num_input_frames`），即可严格自重建。**
+**若坚持逐位一致，就必须把 `reverse_input_prob` 设 0。** 我建议：
+**保留 0.5、用集合断言**——倒序是无害增广，强行关掉反而改变训练分布。
 
-⚠️ **但这是「数学巧合成立」，不是「代码保证」。** 必须在执行清单里加一步
-**运行时断言**（§8 第 7 项）：在真实 batch 上取 `data["index"]`，
-校验 `index[:10] == index[10:]`（`dataset.py:237` 把两段拼成一个 `index` 张量）。
-断言失败就停下来查，不靠推理。
-
-还有一处要注意：`reverse_input_prob: 0.5` 会**倒序** input（`dataset.py:170-171`），
-集合不变但顺序变。stage2 是**相邻成组**（`group_size=2`），倒序会改变分组配对。
-本实验保留 0.5（属数据增广，且 target 侧不受影响），但要记录：
-**训练时「哪两张在同一个 group」是随机的**。若后续怀疑分组影响，可单独设 0 复跑。
+**顺带纠正 v2 一句错话**：「倒序会随机改变哪两张配对」是错的。10 帧按 2 分组后
+整体反转，`[a,b,c,d] → [d,c,b,a]`，**每组内部成员不变**（`(a,b)` 仍相邻、
+`(c,d)` 仍相邻），只改变组的先后顺序。`group_size=2` 下成员配对不受影响。
 
 ### 3.1 视角数迁移的风险（初稿这段有三处事实错误，已改正）
 
@@ -453,6 +571,37 @@ stage-3 配方训过」属于推断，已删除。这一点列为 §11 待核实
 > 本实验若只能跑 1，8 卡 = 8，**相差 8 倍**。这会直接影响收敛速度与最终质量。
 > 报告必须写明「本实验有效 batch = N，官方为 64」，不能让读者以为「85K 步等价」。
 > 若显存允许 `batch_size_per_gpu=2`（8 卡 = 16），优先取 2。
+
+### 3.2.1 训练状态语义（v3 新增：**「改自 38 号」不足以定义这些行为**）
+
+`38` 号脚本里有 `reset_training_state: true` 与 `stop_steps` 的处理逻辑，
+但**首次载入转换权重**与**断点恢复**是两种完全不同的语义，必须分别写清：
+
+| 场景 | `resume_ckpt` | `reset_training_state` | 期望行为 |
+|---|---|---|---|
+| **首次启动**（从 `mvp.pt` 转换后） | 转换产物路径 | **`true`** | 只载入**模型权重**；optimizer / scheduler / EMA / `cur_train_step` **全部重置**；`cur_train_step` 从 0 起算 |
+| **断点恢复**（训练中断后） | 最近一次 `ckpt_*.pt` | **`false`** | 恢复模型 + **optimizer state + scheduler state + EMA + `cur_train_step`**；步数接着走 |
+
+**为什么必须区分：** 若首次启动写成 `reset=false`，optimizer 会用空状态或报错；
+若断点恢复写成 `reset=true`，**步数归零、cosine horizon 重算**，等于偷偷延长训练。
+`STAGE1_ALIGNMENT.md` 已记过类似的 EMA 恢复被 decay 覆盖的坑。
+
+**必须写进 `44` 号的 preflight 断言：**
+
+```python
+# 首次启动
+assert cfg.training.resume_ckpt == CONVERTED_PT
+assert cfg.training.reset_training_state is True
+# 断点恢复（脚本带 --resume 时反转）
+assert cfg.training.reset_training_state is False
+# 两种情况下都断言：
+assert cfg.training.stop_steps == 85000
+assert cfg.training.train_steps == 120000      # cosine horizon 不因 stop 而改
+```
+
+**`stop_steps` 与 `train_steps` 分离**（1-b 的做法）：`train_steps=120000` 是
+cosine 的 horizon，`stop_steps=85000` 是实际停机点。**两者不能混写**，
+否则 cosine 曲线形状会变，与 1-b 不可比。
 
 ---
 
@@ -550,36 +699,66 @@ SCALE = 8.0  # 480P zip: 3840×2160 -> images_8 480×270
 **位姿换基（`A4 @ T @ C_FLIP`）与内参 `/SCALE` 逻辑无需改动**——只改比例常数。
 改完必须重跑 `24_audit_dl3dv_pose.py` 对新产物做位姿对拍。
 
-### 4.3 预处理契约：**训练与评测是两条不同路径，必须显式对齐**（初稿混写成一条）
+### 4.3 预处理契约（v2 这一节有**两处硬错**，已重写）
 
-初稿把训练侧的补丁与评测侧的官方预处理混在一起描述。**它们是两套代码，参数不同：**
+#### 错 1：补丁落点写错了，实际改的是 `data/dataset.py`
 
-| 路径 | 实现 | 目标尺寸公式 | 插值 | 裁剪 |
-|---|---|---|---|---|
-| **训练**（MVP `dataset.py:59-79`） | `resize_and_crop`（本机 `MVP/dataset.py:15-36`） | `resize_h=round(448/32)*32=448`<br>`resize_w=round(int(448/540*960)/32)*32 = 800` | **`cv2.resize`**（默认 bilinear） | 裁 `448×448`，横裁 `(800-448)/2 = 176` px |
-| **评测**（FineSplat `src/utils/dataset_utils.py:22-107`） | `_resize_to_cover` + `_center_square_crop` | `h = mcfg.data.resize_h`，`w = mcfg.data.resize_w` | **Lanczos**（`resize_mode="lanczos"`） | 裁 `min(h,w)`，横裁 `(w-h)/2` |
+v2 写「`square_crop` 补丁只作用于 FineSplat 仓的 `dataset.py`」——**错**。
+核 `stage1ab_setup.py:264` 的 `MVP_PATCHES` 字典：
 
-**两条路径的差异（在 448 下都会实际体现）：**
+```python
+os.path.join("data", "dataset.py"): [      # ← 是 MVP/data/dataset.py
+    (OLD_PP_SIG, NEW_PP_SIG),
+    (OLD_PP_TAIL, NEW_PP_TAIL),
+    (OLD_PP_PROC, NEW_PP_PROC),
+],
+```
 
-| 项 | 训练 | 评测 | 影响 |
+并且补丁路径是 `os.path.join(mvp_root, rel)`（`:340` 附近 `patch_mvp_files`），
+即 **`$MVP/data/dataset.py`**。**这正好是动态桶实际调用的那个文件**（§3.0.2）。
+
+**反过来说：MVP 根目录的 `MVP/dataset.py`（`:15` 自带 `square_crop` 参数）是上游自带的，
+不是我们打的补丁，而且它根本不是动态桶的入口。** v2 拿它当证据是错的。
+
+**所以真正的验证方式：**
+
+```bash
+# 1) 确认补丁已落到动态桶入口
+grep -c "\[stage1-repro\]" $MVP_ROOT/data/dataset.py     # 必须 > 0
+# 2) 记录补丁后文件哈希，防止后续被覆盖
+sha256sum $MVP_ROOT/data/dataset.py
+# 3) 与 media_code 侧的补丁源比对（stage1ab_setup.py --check 模式）
+python finesplat/stage1ab_setup.py --check --mvp-root $MVP_ROOT
+```
+
+**⚠️ 本机 sibling `MVP/data/dataset.py` 当前没有 `[stage1-repro]` 标记**（我核过：
+`grep square_crop` 只命中 `:247` 的测试代码）。这不代表服务器没打，但**说明本机不能
+作为「已打补丁」的证据**。服务器侧必须显式验证，列为 §11 待核实。
+
+#### 错 2：「差异无法消除」的理由不成立
+
+v2 说「训练必须按 32 对齐，这是 tokenizer 要求，所以 800 vs 796 无法消除」——**错**。
+
+tokenizer 看到的是**最终 448×448**，它只要求 448 能被 `patch_size=8` 整除。
+`patch_factor=32` 只影响「先缩到多宽再裁」，**与 tokenizer 无关**。
+所以两条路都能收敛到 448×448，差异是**协议选择，不是技术约束**。
+
+**三个可选契约，必须挑一个并写明：**
+
+| 契约 | 训练侧 | 评测侧 | 代价 |
 |---|---|---|---|
-| 宽度 | **800**（按 32 对齐） | **796**（不按 32 对齐） | 缩放到 448² 后的**采样相位不同**，同一像素对应的原图位置差约 0.5px |
-| 插值核 | `cv2.resize` bilinear | Lanczos | 频域响应不同，LV 侧 PSNR 有系统性偏移 |
-| 横裁量 | 176 px | 174 px | 裁掉的区域不同 |
+| **C1 跟随训练**（推荐用于本实验） | 800（32 对齐，`cv2`） | **改成 800 + `cv2`** | 偏离官方评测协议，需声明 |
+| C2 跟随评测 | 改成 796 + Lanczos | 796（Lanczos） | 训练侧要改补丁，且 `cv2`→Lanczos 需重写 |
+| C3 保留差异并量化 | 800（`cv2`） | 796（Lanczos） | 需报「数字含预处理偏移」，且**不能声称偏移 X dB** |
 
-**这是既存事实，无法在本实验内消除**——训练必须按 32 对齐（tokenizer 要求），
-评测按原图比例。**必须做的事：**
+**⚠️ v2 说「PSNR 差 >0.3 dB 就报偏移了 X dB」也是错的。** 两张预处理图之间的
+PSNR 只能说明两图多不同，**不能直接换算成模型评测的系统偏移**——模型对预处理
+差异的敏感度与图像差异不是线性关系。正确表述：「训练/评测预处理存在差异，
+其影响未单独标定，本实验数字含此项不确定性」。
 
-1. **量化这个差异**：在同一帧上分别走两条路径，比对 `(h, w, 裁切偏移, 内参)`，
-   输出到 CSV，写进报告。**不能假设「都 square_crop=true 就一致」**（初稿的错）。
-2. **判断是否可忽略**：若 PSNR 差 < 0.1 dB，声明「可忽略」；若 > 0.3 dB，
-   必须报「本实验的评测数字含约 X dB 的预处理偏移」，或改成
-   评测侧也走 32 对齐（那会偏离官方评测协议，需单独授权）。
-3. **补丁版本列入执行依赖**：`stage1ab_setup.py` 的 `square_crop` 补丁只作用于
-   **FineSplat 仓的 `dataset.py`**（`NEW_PP_TAIL` 写的是 `cv2.resize` 那条）。
-   MVP 仓是否已打补丁要单独确认——**我核过服务器 `MVP/dataset.py:59-79` 已带
-   `square_crop` 参数，本机 sibling `MVP/` 也带**（`dataset.py:15`），
-   但**这是 MVP 上游自带还是被我们改过，我没查 git blame**，列为 §11 待核实。
+**必须做的量化（不管选哪个契约）**：`01c_check_preproc_parity.py` 在同一帧上
+走两条路径，输出 `(h, w, 裁切偏移, fx/fy/cx/cy, 两图 PSNR)`，
+**只作为差异度量，不作为偏移量**。
 
 ### 4.4 448² 从 960×540 来的真实倍率
 
@@ -603,7 +782,7 @@ resize_h = 448, patch = 8 × 4 = 32
 960P，**它不含 4K 的高频**。正确说法是「960×540 的 540 像素纵向有效区，
 到 448² 是 0.83× 下采样，仍在上采样边界之内」。这样站得住，「4K 信息量」站不住。
 
-### 4.4 转换成本【推测】
+### 4.5 转换成本【推测】
 
 - 输入 2.8 T / 10,581 zip；输出预估 **≈ 2.8 T**（PNG 不重编码，只解包复制）
 - SATA 剩 102 T，装得下
@@ -753,7 +932,11 @@ alpha = sigmoid( Σ_k bases_k · coeffs_k )
 |---|---|---|---|
 | **-2.0**（`mvp.pt` 原配方） | **0.363** | 0.119 | **3.0×** |
 | +4.0（1-b 用） | **0.756** | 0.982 | 0.77× |
-| -6.9（scale_bias） | 0.125 | 0.001 | 125× |
+
+> **v3 修正**：v2 这张表里还有一行 `-6.9（scale_bias） | 0.125`，**已删**。
+> `scale_bias` 走的是**指数变换**（`mvp.py:463` `scale = (scale + scale_bias).clamp(...)`
+> 后由渲染器 `scale.exp()`，见 `mvp.py:335` `scale = scale.exp()`），
+> **与 sigmoid 无关**，把它放进这张表是概念混淆。
 
 **所以初稿的整个「近透明 / 近不透明」论证作废。** 正确表述：
 
@@ -766,15 +949,28 @@ alpha = sigmoid( Σ_k bases_k · coeffs_k )
 沿一条视线的实际叠加层数取决于场景深度与高斯尺度，**与 64 没有直接关系**。
 初稿用「64 层」论证过曝风险，属于混淆了「空间密度」与「视线方向层数」。
 
-### 6.3 仍然保留的定性检查（便宜，作为补充而非判据）
+### 6.3 定性检查（**v2 的 `[0,1]` 硬门会误杀正常模型，已降级为诊断项**）
 
-等价性测试通过后，再做三项廉价检查，用于**发现转换之外的问题**：
+等价性测试通过后，再做几项廉价检查，**全部是诊断项，不作硬门**：
 
-| 检查 | 判据 | 若失败说明 |
-|---|---|---|
-| `render` 无 NaN/Inf | 必须 | 数值溢出，可能是 scale 或 depth 问题 |
-| `render` 值域 | 落在 `[0, 1]`（渲染器输出已 clamp 或近饱和） | 若大面积 0/1，查 `scale_bias` 是否适用 448 |
-| 逐场景 `psnr vs flat_baseline` | 高于 flat 基线 | 若低于均值填充，说明模型完全没工作 |
+| 检查 | 性质 | 判据 / 读法 | 若异常说明 |
+|---|---|---|---|
+| `render` 无 NaN/Inf | **硬门** | 必须通过 | 数值溢出（scale/depth 问题），必须停 |
+| `render` 值域 | **诊断项** | 记录 `min/max/p1/p99`、超出 `[0,1]` 的比例 | **不设硬门**，见下 |
+| 逐场景 `psnr vs flat_baseline` | **诊断项** | 报差值，不设「必须高于」 | 低于均值填充是**强提示**，但不是判决 |
+
+**为什么删掉 `[0,1]` 硬门：** v2 写「渲染器已 clamp」，这是错的。
+核 `MVP/model/mvp.py:484-499`（训练分支）：`GaussianRenderer.apply(...)` 返回的
+`renderings` 直接进 `loss_computer`，**没有 clamp**；`clamp(0,1)` 只出现在
+`:654` 的 **inference 分支**。颜色分支本身也只做下限截断。
+所以**原始 render 完全可能 >1**（尤其高斯叠加密集时），用 `[0,1]` 当硬门会误杀。
+
+**正确做法**：评分时统一用 `clamp(0,1)` 之后的图（`50_eval_context_fit.py` 的
+`render_split` 已经是这个口径），**原始值只用来诊断**。若越界比例 >5%，
+说明 scale 或 opacity 偏大，值得看一眼，但不构成停止理由。
+
+**「低于 flat 就说明模型完全没工作」也要改成提示。** 低于均值填充可能来自：
+训练还不够、opacity 全透明、深度塌陷、或该场景本身极难。**它是线索，不是结论。**
 
 **`opacity_bias` / `scale_bias` 取 `mvp.pt` 原值（-2.0 / -6.9）**，理由不变：
 它们是配 patch=8 + per-pixel 布局调的，与本实验这两项一致。
@@ -878,16 +1074,40 @@ summary 里的 `ctx_minus_tgt_db` 会变成恒 0 的噪声列。
 
 **选项 B（要归因则必须加对照臂，+1 次训练）**
 
-若一定要回答「分辨率贡献多少」，需要**同起点、同数据、同视角、同 opacity/group、
-同有效 batch、同步数**，只差分辨率的对照臂。问题：448²/8 与 224²/4 的 token 数相同
-（都是 56²），所以 224² 臂的**计算量小很多**——两者「配平」要么按样本数（224 臂多跑
-步数），要么按算力（448 臂少跑步数），**必须预先声明配平方式**，否则又是一笔糊涂账。
+**⚠️ v2 这里有个自相矛盾（v3 修正）**：v2 说「只差分辨率的对照臂」，同时又写
+「448²/8 与 224²/4 的 token 数相同」——**后者意味着 patch 也要变，那就不止差分辨率**。
+而且 patch 4→8 会引入 tokenizer 迁移问题（§2.2），彻底破坏单变量。
+
+**正确做法：对照臂保持 `patch_size=8`，只改画幅。**
+
+| 项 | 本实验 | 224² 对照臂 |
+|---|---|---|
+| 画幅 | 448×448 | **224×224** |
+| `patch_size` | 8 | **8**（不变） |
+| token 数/视角 | 56² = 3136 | **28² = 784**（4 倍少） |
+| 每视角高斯 | 200,704 | 50,176 |
+| `opacity_degree` / `group_size` / 视角数 | 0 / 2 / 10 | 同 |
+| 有效 batch | 同 | 同 |
+| 步数 | 85K | **85K（同）** |
+
+**配平方式的正确表述（v2 写反了）：**
+
+- **同步数 + 同有效 batch = 匹配「样本量」**。这是本实验该选的口径——
+  因为要回答的是「同样的训练量下，画幅的影响」，不是「同样的 GPU 小时」。
+- **匹配「算力预算」才需要 448 臂少跑步数**（因为 448² 每步更贵）。
+  v2 写「按样本数配平需要 224 臂多跑步数」是**反的**：按样本数配平就是两者同步数；
+  若 224 臂多跑，那是在**凑等算力**（224 每步便宜，多跑几步才能烧掉同样的 GPU 小时）。
 
 **建议：本轮只做 A。** 把 B 列为「若 A 通过后，是否需要归因」的下一个决策，
-并写明它需要额外 1 次训练（224² 臂，步速约 1/3，预估 30~50h）。
+并写明它需要额外 1 次训练（224² + patch8 臂，token 数 1/4，预估 30~50h）。
 
 **必报的一列**：`flat_baseline_psnr`（均值填充基线，50 号 `:210` 每个场景都算）。
-它跨场景、跨分辨率可比，比绝对 PSNR 稳得多。
+
+> **⚠️ v2 说它「跨场景、跨分辨率可比，比绝对 PSNR 稳」——这句话要削弱。**
+> flat 基线是目标图的逐通道均值，**它本身受图像方差影响**；不同场景的 flat 值
+> 可以差很多，跨分辨率时下采样也会改变方差。**正确说法**：flat 基线与目标图内容
+> 强相关，是「该场景/该画幅下最低有效线」，**用于判断模型是否低于无信息基线**，
+> 不宜当作跨场景、跨画幅的统一标尺。主指标仍是 PSNR 本身，配对差值才是判定依据。
 
 **逐场景配对报告**：不能只报均值。必须出「每场景 85K − step-0」的配对差值表与胜率
 （31 个场景里赢几个），参照 1-a 的做法（`LOCAL_EVAL.md` 的 31/31 场景提升）。
@@ -903,10 +1123,57 @@ summary 里的 `ctx_minus_tgt_db` 会变成恒 0 的噪声列。
 
 **5K 通过后不再逐档停机，让 watchdog 增量评。**
 
-**⚠️ 场景完整性要求**：正式评测必须**固定场景集全跑成功**，不能只对「未跳过的子集」
-报均值。50 号的 `summary.json` 里有 `n_scenes` / `n_skipped` / `skipped` 三项，
-判定时必须检查 `n_skipped == 0`（或所有 skip 原因都属于「该场景本就缺 json」）。
-**不同步数之间若跳过集合不同，均值不可比。**
+**⚠️ 场景完整性：v2 留了绕过口子，v3 封死。**
+
+v2 写「`n_skipped == 0`（或所有 skip 原因都属于『该场景本就缺 json』）」——
+**这第二个分支就是漏洞**：只要缺 json，场景就能被静默剔除，评测集悄悄缩水，
+而不同步数之间缩水的集合还不同，均值不可比。
+
+**正确做法（三步，缺一不可）：**
+
+1. **冻结前处理缺失**：在生成 fixture 阶段，把「缺 json / 缺帧 / 缺图」的场景
+   **逐个列出并修好**（重新转换或换场景）。不能留到评测阶段再跳过。
+2. **冻结时命名并锁定场景集**：把最终场景列表写成 `exp448_eval_scenes.txt`，
+   落盘 SHA256。**这份清单一旦冻结，任何步数的评测都必须跑完同样的集合。**
+3. **评测后断言**：
+   ```
+   assert n_skipped == 0
+   assert set(实际评的场景) == set(exp448_eval_scenes.txt)
+   assert n_scenes == len(exp448_eval_scenes.txt)
+   ```
+   任一不成立 → 这次评测结果**不得进入对比表**。
+
+**若确实只能评子集**（例如某些场景 960P 转换失败），必须**预先**把这个子集
+命名冻结（如 `exp448_eval_subset_v1.txt`），并在报告里写清「本实验评测集为
+N 个场景的子集，与 monitor31 不完全相同」，**不能默默按实际跑成功的算**。
+
+**⚠️ 50 号的汇总与 verdict 必须一起改（v2 只改了循环内 `gap=None`，不够）。**
+
+v2 说「自一致模式下令 `gap=None`」——但 `50_eval_context_fit.py:417-428` 的
+**汇总段仍会重算 `gap = ctx_p - tgt_p` 并给出三种 verdict**：
+
+```python
+gap = ctx_p - tgt_p                                       # :417
+if ctx_p - ctx_f < 1.0:        verdict = "A-强：..."      # :422
+elif gap > 3.0:                verdict = "B：context 明显好于 target..."  # :424
+else:                          verdict = "两者接近（+%.2f dB）→ 偏 A..."  # :426
+```
+
+自一致下 `ctx_p == tgt_p`，所以必然落到 `:426` 的「两者接近 +0.000 dB」，
+**这个 verdict 是无意义的常数**，而且 `:424/:426` 的 `%.2f` 格式化遇到 `None` 会
+`TypeError`（若真把 gap 设 None）。
+
+**改动必须包含：**
+
+| 位置 | 改动 |
+|---|---|
+| `:395` | `ctx_minus_tgt_db` 在自一致模式下写 `None`（不是 0） |
+| `:403-404` | `note` 文案改成「自一致模式，gap 不适用」 |
+| `:414-416` | 打印 tgt 行时若 `tgt_p is None` 则跳过，不格式化 |
+| `:417-428` | **自一致模式直接跳过整个 verdict 分支**，输出 `verdict = "self-consistency: gap 不适用"` |
+
+**结论：自一致模式不是「加个开关就行」，它要改动循环内、汇总、格式化、verdict 四处。**
+这笔工作量要写进 §8 的执行清单（序 4）。
 
 ---
 
@@ -920,19 +1187,22 @@ summary 里的 `ctx_minus_tgt_db` 会变成恒 0 的噪声列。
 |---|---|---|---|
 | 1 | `finesplat/23b_prepare_dl3dv_960.py` | 960P 转换（`SCALE=4.0`、`images_4/`、**`--subset train\|test` 两套**） | — |
 | 2 | `finesplat/24_audit_dl3dv_pose.py` | 复用，对新产物做位姿对拍 | 1 |
-| 3 | `finesplat/02b_make_ctx10_fixture.py` | 从 960P 产物生成 `eval_ctx10_self.json`（ctx≡tgt），**落盘索引→文件名映射 + SHA256** | 1 |
-| 4 | `finesplat/50_eval_context_fit.py` | **加 `--self-consistency` 模式 + `--fixture` 参数**，`choices` 去限制 | 3 |
+| 3 | `finesplat/02b_make_ctx10_fixture.py` | 从 960P 产物生成 `eval_ctx10_self.json`（ctx≡tgt），**落盘索引→文件名映射 + SHA256**；**同时产出 `exp448_eval_scenes.txt` 并锁定** | 1 |
+| 4 | `finesplat/50_eval_context_fit.py` | 加 `--self-consistency` + `--fixture`；**改 4 处**（`:395` summary、`:403` note、`:414` 打印、`:417-428` verdict）；`choices` 去限制 | 3 |
 | 5 | `finesplat/mvp_pt_to_p8_op0.py` | `mvp.pt` → opacity 9→1 转换，**含 §6.1 等价性自检** | — |
-| 6 | `finesplat/01c_check_preproc_parity.py` | **新增**：同一帧走训练/评测两条预处理，比对尺寸/内参/裁切偏移，落 CSV | 1 |
-| 7 | `finesplat/configs/stage1/exp448_p8_10v.server.yaml` | 完整配置（`target_frame_select_type: uniform`、`num_target_frames: 10`、`group_size: 2`） | 5 |
-| 8 | `finesplat/01d_check_self_consistency.py` | **新增**：在真实 batch 上断言 `index[:10] == index[10:]` | 7 |
+| 6 | `finesplat/01c_check_preproc_parity.py` | **新增**：同一帧走训练/评测两条预处理，比对尺寸/内参/裁切偏移，落 CSV（**只作差异度量，不换算偏移量**） | 1 |
+| 7 | `finesplat/configs/stage1/exp448_p8_10v.server.yaml` | **动态桶格式**：`training.num_views: [10]` / `target_views: [10]` / `res_dict: [[448,448]]` / `batch_size_per_gpu: [1]`；`data.target_frame_select_type: uniform`；`group_size: 2` | 5 |
+| 8 | `finesplat/01d_check_self_consistency.py` | **新增**：真实 batch 断言 **`sorted(input_indices) == sorted(target_indices)`**（不比顺序，见 §3.0.3） | 7 |
 | 9 | `canada_h100/43_exp448_smoke_job.bash` | 200 步冒烟：loss 有限 / 8 卡同步 / dmon 峰值 / ckpt head 1472 行 / **帧身份断言** | 1,7 |
-| 10 | `canada_h100/44_exp448_formal_job.bash` | 正式 85K，改自 `38` 号（preflight 断言 + watchdog 增量评测） | 9 |
+| 10 | `canada_h100/44_exp448_formal_job.bash` | 正式 85K，改自 `38` 号（preflight 断言 + watchdog 增量评测 + **场景完整性断言**） | 9 |
 | 11 | `canada_h100/45_exp448_report.sh` | 进度查看，改自 `39` 号 | — |
 | 12 | `finesplat/test_mvp_offset_conversion.py` | 补用例 `(1472, ...)`（现有 4 例只覆盖 224/92/368） | 5 |
 
-**三项初稿漏掉的关键脚本，用粗体标出：序 3（fixture 帧身份）、序 6（预处理契约）、
-序 8（自一致断言）。** 这三项不做，实验口径就是含混的。
+**四项初稿漏掉的关键项：序 3（fixture 帧身份 + 场景集锁定）、序 6（预处理契约）、
+序 8（自一致断言）、序 4 的四处改动。** 缺任何一项，实验口径就是含混的。
+
+**⚠️ 序 7 的 yaml 键必须按动态桶写**（`training.num_views` 列表），
+不是 `data.num_input_frames` 标量——见 §3.0.2。写错的话配置改了也不生效。
 
 ### 8.2 执行顺序与门禁
 
@@ -976,17 +1246,23 @@ summary 里的 `ctx_minus_tgt_db` 会变成恒 0 的噪声列。
 | 10 | 960P 与 480P 场景 ID 相同、目录名不同 | 若误放同一 `data_path` 会静默混用 | 输出到独立根目录（`dl3dv_960_fs`），配置显式指向 |
 | 11 | **MVP 训练清单是「json 路径」不是「场景 ID」** | 直接复用 480P 清单会仍指向 `dl3dv_480_fs` | 为 960P 产物重建清单（§4.1.1） |
 | 12 | **50 号读 `data_root/test/`，而 23b 默认只转 train** | 评测全跳过 | `--subset train` 与 `--subset test` 都要跑 |
-| 13 | **训练 `resize_w=800`（32 对齐）vs 评测 `796`** | 同一帧两条路径的像素相位差约 0.5px，PSNR 有系统偏移 | §4.3 量化并声明 |
-| 14 | **`target_frame_select_type: random` 与 `input: uniform` 不同组** | 达不到「10 进 10 出自重建」 | 改 `uniform` + 运行时断言 `index[:10]==index[10:]` |
+| 13 | **训练/评测预处理参数不同**（见 §4.3，v3 已改：800 vs 796 是协议选择不是硬约束） | 采样相位与裁切区域不同 | 择一并声明（C1/C2/C3），量化只作差异度量 |
+| 14 | **`target_frame_select_type: random` 与 `input: uniform` 不同组** | 达不到「10 进 10 出自重建」 | 改 `uniform` + 断言 **`sorted(input_indices)==sorted(target_indices)`**（**不是**逐位比） |
 | 15 | **`opacity_bias` 加在 SH DC 上，不是 sigmoid 前** | 用 `sigmoid(-2)=0.119` 会把初始 α 低估 3 倍（真实 0.363） | §6.2 已修正，勿再用旧算法 |
+| 16 | **配置写 `data.num_target_frames` 但入口是动态桶** | 该键不被读，改了也不生效 | 用 `training.num_views/target_views/res_dict` 列表（§3.0.2） |
+| 17 | **`data/dataset.py` 返回 `input_indices`/`target_indices`，无 `index`** | 断言写 `data["index"]` 会 KeyError | §3.0.3 |
+| 18 | **`reverse_input_prob=0.5` 与逐位断言冲突** | 误报断言失败 | 用集合比较，或把该值设 0 |
+| 19 | **`square_crop` 补丁落点是 `$MVP/data/dataset.py`**（不是 FineSplat，也不是 MVP 根） | 补丁没落到动态桶入口 → `square_crop` 静默失效，仍是拉伸 | grep `[stage1-repro]` + sha256 + `stage1ab_setup.py --check`（§4.3） |
+| 20 | **raw render 无上限 clamp**（`clamp` 只在 inference 分支 `:654`） | 用 `[0,1]` 当硬门会误杀 | 降为诊断项，评分统一 `clamp` 后（§6.3） |
+| 21 | **50 号汇总段 `:417-428` 仍算 gap 并出 verdict** | 自一致下恒为「+0.000 dB」，且 `None` 会让 `%.2f` 抛 TypeError | 改 4 处（§7.5 表） |
 
 ---
 
-## 10. 与领导汇报时必须写清的五句话（**初稿有三句过强，已改**）
+## 10. 与领导汇报时必须写清的五句话（**v2 有三句不准，v3 改**）
 
-1. **「这不是 FineSplat 三段的第五个臂，是换体系。」** 分辨率、patch、视角数、
-   起点、模型类、预处理六项全变，**与前三个臂的数字不可直接比**。
-   （纠正：初稿写「gpp ×4」——**gpp 不是变量**，MVP 永远是每像素 1 个高斯。）
+1. **「这不是 FineSplat 三段的第五个臂，是换体系。」** 画幅、patch、视角数、
+   起点、模型类、训练入口六项全变，**与前三个臂的数字不可直接比**。
+   （v2 纠正：初稿写「gpp ×4」——**gpp 不是变量**，MVP 恒每像素 1 个高斯。）
 
 2. **「本实验选择不转换 tokenizer，直接用 MVP 官方 patch=8 权重。」**
    FineSplat 三段的 `image_tokenizer` 是 `(256, 192)`（patch=4），本配置需要
@@ -995,17 +1271,19 @@ summary 里的 `ctx_minus_tgt_db` 会变成恒 0 的噪声列。
    （纠正：初稿说「只能是 mvp.pt、物理上载不进去」——**形状不匹配 ≠ 不能迁移**，
    跨 patch 转换技术上可做，我们选择不做。）
 
-3. **「`mvp.pt` 与目标配置差五项，其中只有第一项是分辨率。」**
-   ① 分辨率 270→448（主变量）② 视角 32/12→10/10（主变量）
+3. **「`mvp.pt` 与目标配置差五到六项，只有第一项与画幅有关。」**
+   ① 画幅 270（拉伸）→ 448²（cover+crop，主变量）② 视角 32/12→10/10（主变量）
    ③ `group_size` 4→2（被迫，10 不被 4 整除）④ `opacity_degree` 2→0（信息损失）
-   ⑤ `square_crop` false→true（预处理变了）。
-   **报告不得把增益全部归因于分辨率**——`group_size` 4→2 的实测影响可达 1 dB 量级。
-   （纠正：初稿说「只差三处」，漏了 ③ 和 ⑤。）
+   ⑤ 训练入口 `train_stage1.py`+`dataset.py` → **`train_stage3.py`+`data/dataset.py`**。
+   **报告不得把增益归因于画幅**——`group_size` 4→2 的实测影响可达 1 dB 量级。
+   （v3 纠正：v2 的 ⑤ 写的是 `square_crop`，已并入 ①；新增训练入口这一项。）
 
-4. **「448² 有真实信息支撑，但不要说『4K 信息量』。」**
+4. **「448² 有真实信息支撑，但不要说『提高分辨率』或『4K 信息量』。」**
    从 960×540 到 448² 是 0.83× 下采样 + 横向裁剪；用 480P（480×270）做 448²
    则是 1.66× 上采样，等于训练超分自己的插值模糊。**960P 是前提。**
-   但 960P 卷本身是 4K 降采样来的 960×540，**不含 4K 高频**。
+   但 960P 卷本身是 4K 降采样来的 960×540，**不含 4K 高频**；
+   而且相对 `stage3` 的 544×960（522,240 像素），448²（200,704）**像素更少**，
+   只是变成 1:1 画幅。**统一说法：换成 448² 方形画幅。**
 
 5. **「本实验的 PSNR 是自重建口径，与官方 held-out 数字不可比。」**
    target ≡ context（同一组 10 帧），模型看过被评的图。官方
@@ -1025,9 +1303,12 @@ summary 里的 `ctx_minus_tgt_db` 会变成恒 0 的噪声列。
 | 5 | 960P 转换的实际耗时与产物体积 | 先转 30~50 场景小试测速 |
 | 6 | fixture 帧身份在 960P 上是否仍可用 | **必须逐场景比对 `frames[i]["file_path"]`**，只查帧数不够（§4.1.1 ③） |
 | 7 | `patch_factor=4` 的 resize 对齐 | **已核**：`dataset.py:65` 与 `data/dataset.py:83` 用 `patch = patch_size × patch_factor = 32`；448/32 = 14 ✓ 整除，无需改 |
-| 8 | **MVP 仓的 `square_crop` 是上游自带还是我们改的** | `git -C MVP log -p -- dataset.py` 查；影响「预处理契约」的可信度 |
-| 9 | **960P 的 `images_4` 与 `transforms.json` 的 w/h=3840×2160 关系** | 已实测图像是 960×540、json 写 3840×2160 → **必须确认 `/SCALE` 该用 4.0 而不是 8.0**，即图像是 4K 的 1/4 还是 1/8。用一张图的实际像素数反算（已确认 960，故 SCALE=4 正确） |
-| 10 | **评测 fixture 与 960P 帧数是否兼容** | 960P 前三个场景 330/358/355 帧 > fixture maxidx=99，兼容；但需逐场景确认，短场景（若 <100 帧）会被 `:335` 跳过 |
+| 8 | **`square_crop` 补丁是否已落到 `$MVP/data/dataset.py`** | `grep -c "\[stage1-repro\]" $MVP/data/dataset.py` + `sha256sum` + `stage1ab_setup.py --check`。**本机 sibling 未打**，不能作为已打证据 |
+| 9 | **960P 的 `images_4` 与 `transforms.json` w/h=3840×2160 的关系** | 已实测图像 960×540、json 写 3840×2160 → **`SCALE=4.0` 正确**（图像是 4K 的 1/4）。已用 PNG 头反算确认 |
+| 10 | **评测 fixture 与 960P 帧数是否兼容** | 960P 前三个场景 330/358/355 帧 > maxidx=99；但短场景（<100 帧）会被 `:335` 跳过，**必须在冻结前逐个修** |
+| 11 | **`data/dataset.py` 的 `process_frames` 是否真的忽略 `square_crop`** | 已核 `:63-80`：`resize_w, resize_h = int(resolution[1]), int(resolution[0])`，直接拉伸。**补丁未打时 `square_crop` 完全无效**（`resize_and_crop` 的 `square_crop` 参数在未打补丁版本里不存在） |
+| 12 | **动态桶的 `resolution` 与 `data.resize_h` 谁生效** | `_getitem_fn` 传 `res_dict` 的 `resolution`；补丁生效后改读 `config.data.resize_h`。**两者必须一致**，否则 448 与 448 对齐但宽度算错 |
+| 13 | **`mvp.pt` 的训练履历** | 只知道形状；**不得再写「训过 100K+」或「官方 Stage-1 产物」**，除非找到发布说明 |
 
 ---
 
