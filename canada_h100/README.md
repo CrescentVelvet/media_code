@@ -17,6 +17,32 @@ bash /data/00950754/code/media_code/canada_h100/39_stage1_1b_report.sh
 bash /data/00950754/code/media_code/canada_h100/41_stage1_1c_report.sh
 ```
 
+### 试一下八卡训练脚本能否跑通
+
+```bash
+cd /data/00950754/code/media_code/canada_h100
+
+# 入口 1：通过 Slurm 提交 8 卡 / 168h / 全参 / 25 万步
+./12_sa_train.sh start
+
+# 入口 2：Slurm 暂停时直接 torchrun（先 dry-run，不启动训练）
+./12a_sa_train_noslurm.sh --gpus 0,1,2,3,4,5,6,7 --iters 250000 --dry-run
+
+# 去掉 --dry-run 后前台启动 8 卡训练；Ctrl-C 收尾
+./12a_sa_train_noslurm.sh --gpus 0,1,2,3,4,5,6,7 --iters 250000
+```
+
+**两个入口二选一，不要同时跑。** 直接入口仅在管理员允许直接训练的节点使用；登录节点没有 GPU。训练日志与 checkpoint 默认落在 `runs/sa_train/run_<时间戳>_<PID>/`。
+
+其余常用：
+```bash
+# 单卡 100 步冒烟
+./12a_sa_train_noslurm.sh --gpus 0 --iters 100 --ckpt-every 100
+# 从已有快照续训
+./12a_sa_train_noslurm.sh --rundir /data/00950754/runs/sa_train/job_201366403 --resume
+```
+完整参数与日志说明见 §4.5。
+
 **登录节点直接跑，不用 salloc、不用等队列，随时可跑、可以反复跑。** 一条命令出齐：
 
 | 项 | 内容 |
