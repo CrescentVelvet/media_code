@@ -97,7 +97,13 @@ def _vgg():
 
 def _lpips():
     import lpips
-    return f"lpips {lpips.__version__}"
+    from importlib.metadata import version
+    from lpips import LPIPS  # noqa: F401  # 真实用到的只有 LPIPS class（metric_utils.py:45）
+    try:
+        v = version("lpips")
+    except Exception:
+        v = "unknown"  # lpips 0.1.4 不暴露 __version__，别用属性探测
+    return f"lpips {v}, LPIPS class ok"
 
 def _dl3dv():
     lst = os.environ.get("DL3DV_LIST")
