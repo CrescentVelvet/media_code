@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""23_prepare_dl3dv.py — DL3DV-ALL-480P 原始 zip → FineSplat 官方训练格式。
+"""23_prepare_dl3dv.py — DL3DV-ALL 原始 zip → FineSplat 官方训练格式（480P / 960P 两档）。
+
+**默认 480P（SCALE=8.0、images_8），行为与旧版逐位一致。**
+960P 用 `--scale 4.0 --images-dir images_4`，或直接用薄壳 `23b_prepare_dl3dv_960.py`。
+
+为什么参数化而不是另写一份 23b：转换逻辑 380 行，双份必然漂移；
+而 960P 与 480P 的差异只有两件事——**降采样倍率**（3840/8=480 vs 3840/4=960）
+与 **zip 内目录名**（`images_8` vs `images_4`）。位姿换基 `inv(A4 @ T @ C_FLIP)`
+完全不变（只看 transform_matrix，与分辨率无关）。
 
 历史转换仅覆盖 1K/4K/8K 三卷（3037 zip / 官方 train 交集 2916），不是官方全量。
 默认保留该子集以免旧命令意外扩大任务；全量必须显式 --volumes 1K,2K,...,11K
@@ -25,16 +33,27 @@
   5) json 结构 —— {"scene_name": <id>, "frames": [{"file_path","w2c","h","w",
                    "fx","fy","cx","cy"}, ...]}，键序与官方一致，4×4 嵌套 list。
 
+**960P 档（2026-12-10 新增）的实测依据**：`DL3DV-ALL-960P` 共 11 卷 10,581 zip，
+zip 内图像在 `images_4/`（不是 `images_8/`），实测 960×540；`transforms.json`
+仍写 `w=3840 h=2160`，故 `SCALE=4.0`。10,347 个 id 与官方 train 清单重合。
+⚠️ 960P **没有**对应的官方对拍 fixture（`opencv_cameras_e883bd3e_official.json`
+是 480P 口径），所以 `--verify` 对 960P 只做**自洽性**检查（见下）。
+
 输出布局（= 官方 stage2.yaml data.root 直接可用）：
-  <out_root>/train/<scene_id>/opencv_cameras.json
-  <out_root>/train/<scene_id>/images_8/frame_XXXXX.png
+  <out_root>/<subset>/<scene_id>/opencv_cameras.json
+  <out_root>/<subset>/<scene_id>/<images_dir>/frame_XXXXX.png
   <out_root>/train_scenes.txt        （转换成功的 id，一行一个）
 
 用法（服务器，~/code/media_code/finesplat 下）：
-  python 23_prepare_dl3dv.py --verify                     # 先跑 fixture 对拍自测
+  python 23_prepare_dl3dv.py --verify                     # 先跑 fixture 对拍自测（480P）
   python 23_prepare_dl3dv.py --src /data/sata/00950754/dl3dv/DL3DV-ALL-480P \
       --out /data/sata/00950754/dl3dv/dl3dv_480_fs \
       --scenes-file /tmp/train_scenes.txt --workers 16 [--limit N]
+  # 960P（train + test 两套都要转）
+  python 23_prepare_dl3dv.py --960 --subset train \
+      --scenes-file /tmp/dl3dv_train_ids.txt --volumes 1K,2K,...,11K
+  python 23_prepare_dl3dv.py --960 --subset test \
+      --scenes-file /tmp/dl3dv_test_ids.txt  --volumes 1K,2K,...,11K
 仅依赖 stdlib + numpy。断点续跑：json 存在且帧数一致即跳过。
 默认 --out 与 canada_h100/17_finesplat_* 的 FINESPLAT_TRAIN_DATA 一致（sata，
 /data 放不下 ~320GB 转换产物）。
@@ -55,14 +74,25 @@ APPLIED = np.array([[0, 1, 0], [1, 0, 0], [0, 0, -1]], dtype=np.float64)
 A4 = np.eye(4)
 A4[:3, :3] = APPLIED
 C_FLIP = np.diag([1.0, -1.0, -1.0, 1.0])
-SCALE = 8.0  # 480P zip: 3840×2160 -> images_8 480×270
+
+# 两档配方（2026-12-10）：默认值 = 旧 480P 行为，逐位不变。
+# 用模块级可变全局而不是到处传参，是因为 convert_one 跑在 ProcessPoolExecutor
+# 子进程里；fork 会继承、spawn 不会。改成显式参数更稳，见 convert_one 签名。
+RECIPES = {
+    "480p": (8.0, "images_8"),   # 3840×2160 -> 480×270
+    "960p": (4.0, "images_4"),   # 3840×2160 -> 960×540
+}
+VOLS = ["1K", "2K", "3K", "4K", "5K", "6K", "7K", "8K", "9K", "10K", "11K"]
+SCALE = 8.0   # 兼容旧引用；实际以 convert_one 的 scale 参数为准
+IMAGES_DIR = "images_8"
 
 
-def frames_from_transforms(t: dict) -> list[dict]:
+def frames_from_transforms(t: dict, scale: float = SCALE,
+                           images_dir: str = IMAGES_DIR) -> list[dict]:
     """原始 transforms.json dict → 官方 frames 列表（键序与官方一致）。"""
     w, h = t["w"], t["h"]
-    if w % SCALE or h % SCALE:
-        raise ValueError(f"分辨率非 8 整除: {w}x{h}")
+    if w % scale or h % scale:
+        raise ValueError(f"分辨率 {w}x{h} 不能被 scale={scale} 整除")
     out = []
     for fr in t["frames"]:
         T = np.array(fr["transform_matrix"], dtype=np.float64)
@@ -75,22 +105,24 @@ def frames_from_transforms(t: dict) -> list[dict]:
         # （2026-12-01 20 号自检 S1 第 4 行 FAIL 的定位结论）。
         W[3] = (0.0, 0.0, 0.0, 1.0)
         out.append({
-            "file_path": f"images_8/{name}",
+            "file_path": f"{images_dir}/{name}",
             "w2c": W.tolist(),
-            "h": int(h / SCALE),
-            "w": int(w / SCALE),
-            "fx": t["fl_x"] / SCALE,
-            "fy": t["fl_y"] / SCALE,
-            "cx": t["cx"] / SCALE,
-            "cy": t["cy"] / SCALE,
+            "h": int(h / scale),
+            "w": int(w / scale),
+            "fx": t["fl_x"] / scale,
+            "fy": t["fl_y"] / scale,
+            "cx": t["cx"] / scale,
+            "cy": t["cy"] / scale,
         })
     return out
 
 
 def convert_one(zip_path: str, out_root: str, dry: bool = False,
-                subset: str = "train") -> tuple[str, str, str]:
+                subset: str = "train", scale: float = SCALE,
+                images_dir: str = IMAGES_DIR) -> tuple[str, str, str]:
     """转换单个 zip 到 <out_root>/<subset>/<scene_id>/。返回 (scene_id, status, detail)。
-    status: ok/skip/fail。subset=test 用于评测数据（官方 root/split 约定）。"""
+    status: ok/skip/fail。subset=test 用于评测数据（官方 root/split 约定）。
+    scale/images_dir 显式入参（不靠全局），因为本函数跑在子进程里。"""
     scene_id = os.path.splitext(os.path.basename(zip_path))[0]
     sdir = os.path.join(out_root, subset, scene_id)
     jp = os.path.join(sdir, "opencv_cameras.json")
@@ -106,7 +138,7 @@ def convert_one(zip_path: str, out_root: str, dry: bool = False,
             return scene_id, "fail", "no transforms.json"
         try:
             t = json.loads(zf.read(tf_names[0]))
-            frames = frames_from_transforms(t)
+            frames = frames_from_transforms(t, scale, images_dir)
         except Exception as e:
             return scene_id, "fail", f"transforms: {e}"
 
@@ -119,34 +151,33 @@ def convert_one(zip_path: str, out_root: str, dry: bool = False,
                     old = json.load(f)
                 if len(old.get("frames", [])) == len(frames):
                     ids = {os.path.basename(fr["file_path"]) for fr in frames}
-                    have = set(os.listdir(os.path.join(sdir, "images_8"))) \
-                        if os.path.isdir(os.path.join(sdir, "images_8")) else set()
+                    idir = os.path.join(sdir, images_dir)
+                    have = set(os.listdir(idir)) if os.path.isdir(idir) else set()
                     if ids <= have:
                         return scene_id, "skip", f"{len(frames)} frames"
             except Exception:
                 pass  # 损坏则重转
 
-        # 需要的 png 必须都在 zip 里（basename 命中 images_8/ 路径）
+        # 需要的 png 必须都在 zip 里（basename 命中 <images_dir>/ 路径）
         png_names = {os.path.basename(n) for n in names
-                     if "/images_8/" in ("/" + n) and n.endswith(".png")}
+                     if f"/{images_dir}/" in ("/" + n) and n.endswith(".png")}
         missing = [fr["file_path"] for fr in frames if fr["file_path"].split("/")[-1] not in png_names]
         if missing:
-            return scene_id, "fail", f"{len(missing)} png missing"
+            return scene_id, "fail", f"{len(missing)} png missing in {images_dir}/"
 
         if dry:
             return scene_id, "ok", f"dry {len(frames)} frames"
 
-        os.makedirs(os.path.join(sdir, "images_8"), exist_ok=True)
+        os.makedirs(os.path.join(sdir, images_dir), exist_ok=True)
         # json 先写 tmp 再原子替换，防中断留半截
         tmp = jp + ".tmp"
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             json.dump({"scene_name": scene_id, "frames": frames}, f)
         os.replace(tmp, jp)
-        # png 原样复制（已 md5 对拍 = 不解码不转码）
+        # png 原样复制（480P 已 md5 对拍 = 不解码不转码；960P 同样不解码）
         for n in sorted(names):
-            if "/images_8/" in "/" + n and n.endswith(".png"):
-                dst = os.path.join(sdir, os.path.relpath(n).split(os.sep)[-2],
-                                   os.path.basename(n))
+            if f"/{images_dir}/" in "/" + n and n.endswith(".png"):
+                dst = os.path.join(sdir, images_dir, os.path.basename(n))
                 if os.path.isfile(dst) and os.path.getsize(dst) == zf.getinfo(n).file_size:
                     continue
                 with open(dst, "wb") as w:
@@ -199,8 +230,12 @@ def rebuild_list(out_root: str, want: set) -> tuple[list, dict]:
         json.dump(diff, f, ensure_ascii=False, indent=1)
     return kept, diff
 
-def verify(out_root: str) -> int:
-    """用官方 fixture 场景 e883bd3e 全量对拍本脚本产物（逐字段，atol=1e-12）。"""
+def verify(out_root: str, src_480: str = "") -> int:
+    """用官方 fixture 场景 e883bd3e 全量对拍本脚本产物（逐字段，atol=1e-12）。
+
+    只对 480P 有效——官方处理包 `HwasikJeong/FineSplat_Datasets` 的 dl3dv_480
+    是唯一有对拍基准的一档。960P 无 fixture，改用 verify_cross_scale 间接验证。
+    """
     here = os.path.dirname(os.path.abspath(__file__))
     fx_path = os.path.join(here, "fixtures", "opencv_cameras_e883bd3e_official.json")
     if not os.path.isfile(fx_path):
@@ -210,20 +245,23 @@ def verify(out_root: str) -> int:
     sid = fixture["scene_name"]
     # 找 zip
     src = None
-    for base in ("/data/sata/00950754/dl3dv/DL3DV-ALL-480P",):
-        for v in ("1K", "2K", "4K", "8K", "16K"):
+    bases = [src_480] if src_480 else ["/data/sata/00950754/dl3dv/DL3DV-ALL-480P"]
+    for base in bases:
+        for v in VOLS:
             p = os.path.join(base, v, sid + ".zip")
             if os.path.isfile(p):
                 src = p
                 break
+        if src:
+            break
     if src is None:
-        print("❌ 找不到 e883bd3e 的 zip（--src?）")
+        print(f"❌ 找不到 {sid} 的 480P zip（--src-480?）")
         return 1
     print(f"verify zip={src}")
     rdir = os.path.join(out_root, "_verify")
     sid_, st, detail = convert_one(src, rdir)
     print(f"convert: {st} {detail}")
-    if st != "ok":
+    if st not in ("ok", "skip"):
         return 1
     mine = json.load(open(os.path.join(rdir, "train", sid, "opencv_cameras.json"),
                           encoding="utf-8"))
@@ -254,6 +292,70 @@ def verify(out_root: str) -> int:
     return 0
 
 
+def verify_cross_scale(src_960: str, n: int = 3) -> int:
+    """960P 没有官方 fixture → 用「位姿与分辨率无关」这个不变量间接验证。
+
+    对同一份 transforms.json 分别按 SCALE=8 / SCALE=4 走 frames_from_transforms：
+      - w2c 必须**逐位相同**（位姿只依赖 transform_matrix，与分辨率无关）
+      - 内参与 w/h 必须**恰好 2 倍关系**（480×270 → 960×540）
+      - zip 里必须真有 images_4/ 目录且文件名能对上
+    任一不成立，说明 960P 的 SCALE 或 images_dir 用错了。
+    """
+    if not os.path.isdir(src_960):
+        print(f"❌ 无目录 {src_960}")
+        return 1
+    zips = []
+    for v in VOLS:
+        d = os.path.join(src_960, v)
+        if os.path.isdir(d):
+            zips += [os.path.join(d, f) for f in sorted(os.listdir(d)) if f.endswith(".zip")]
+        if len(zips) >= n:
+            break
+    if not zips:
+        print(f"❌ {src_960} 下没找到 zip")
+        return 1
+    zips = zips[:n]
+    print(f"🔍 跨档自洽性检查（{len(zips)} 个 zip）")
+    for zp in zips:
+        sid = os.path.splitext(os.path.basename(zp))[0][:12]
+        with zipfile.ZipFile(zp) as zf:
+            tf = [x for x in zf.namelist() if x.endswith("transforms.json")]
+            if not tf:
+                print(f"  ⚠️ {sid} 无 transforms.json")
+                continue
+            t = json.loads(zf.read(tf[0]))
+            names4 = {os.path.basename(x) for x in zf.namelist() if "/images_4/" in ("/" + x)}
+        try:
+            f480 = frames_from_transforms(t, 8.0, "images_8")
+            f960 = frames_from_transforms(t, 4.0, "images_4")
+        except Exception as e:
+            print(f"  ❌ {sid} 转换抛错: {e}")
+            return 1
+        if len(f480) != len(f960):
+            print(f"  ❌ {sid} 帧数不一致")
+            return 1
+        wr = 0.0
+        wa = 0.0
+        for a, b in zip(f480, f960):
+            wr = max(wr, float(np.abs(np.array(a["w2c"]) - np.array(b["w2c"])).max()))
+            wa = max(wa, float(np.abs(np.array(a["w2c"])[:3, :3]
+                                    @ np.array(b["w2c"])[:3, :3].T
+                                    - np.eye(3)).max()))
+        wh_ok = all(b["w"] == 2 * a["w"] and b["h"] == 2 * a["h"]
+                    for a, b in zip(f480, f960))
+        intr_ok = all(abs(b["fx"] - 2 * a["fx"]) <= 1e-9 * abs(b["fx"])
+                      and abs(b["cx"] - 2 * a["cx"]) <= 1e-9 * abs(b["cx"])
+                      for a, b in zip(f480, f960))
+        dir_ok = names4 >= {os.path.basename(fr["file_path"]) for fr in f960[:5]}
+        print(f"  {sid}: frames={len(f960)} w2c_max={wr:.2e} wh_2x={wh_ok} "
+              f"intr_2x={intr_ok} images_4={dir_ok}")
+        if wr > 1e-12 or not wh_ok or not intr_ok or not dir_ok:
+            print("  ❌ 跨档自洽性不成立")
+            return 1
+    print("✅ 跨档自洽性通过：w2c 逐位相同、内参/wh 恰 2 倍、images_4 存在")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", default="/data/sata/00950754/dl3dv/DL3DV-ALL-480P")
@@ -265,12 +367,53 @@ def main() -> int:
                     help="转换落点子目录；test 用于官方评测数据（root/split 约定）")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--dry", action="store_true")
-    ap.add_argument("--verify", action="store_true")
+    ap.add_argument("--verify", action="store_true",
+                    help="480P 官方 fixture 对拍")
+    # ---- 960P 档（2026-12-10）----
+    ap.add_argument("--960", dest="use_960", action="store_true",
+                    help="切 960P 配方（SCALE=4.0 / images_4），并改默认 src/out")
+    ap.add_argument("--scale", type=float, default=None,
+                    help="显式指定降采样倍率；不填则由 --960 决定（8.0 / 4.0）")
+    ap.add_argument("--images-dir", default="",
+                    help="zip 内图像目录名；不填则由 --960 决定（images_8 / images_4）")
+    ap.add_argument("--verify-cross-scale", dest="verify_cross",
+                    action="store_true",
+                    help="960P 用：对同一 zip 验 w2c 与分辨率无关、内参恰 2 倍")
+    ap.add_argument("--verify-n", type=int, default=3,
+                    help="--verify-cross-scale 抽几个 zip")
     args = ap.parse_args()
 
-    if args.verify:
-        return verify(args.out)
+    # 960P 默认路径（显式 --src/--out 仍优先，靠 argparse 默认值区分）
+    D480 = "/data/sata/00950754/dl3dv/DL3DV-ALL-480P"
+    O480 = "/data/sata/00950754/dl3dv/dl3dv_480_fs"
+    D960 = "/data/sata/00950754/dl3dv/DL3DV-ALL-960P"
+    O960 = "/data/sata/00950754/dl3dv/dl3dv_960_fs"
+    if args.use_960:
+        if args.src == D480:
+            args.src = D960
+        if args.out == O480:
+            args.out = O960
+        if not args.volumes or args.volumes == "1K,4K,8K":
+            args.volumes = ",".join(VOLS)
 
+    scale = args.scale if args.scale else (4.0 if args.use_960 else 8.0)
+    images_dir = args.images_dir or ("images_4" if args.use_960 else "images_8")
+    # 只做一致性提醒，不阻止（允许非标准组合，由 verify 兜底）
+    for name, (sc, idir) in RECIPES.items():
+        if sc == scale and idir != images_dir:
+            print(f"⚠️ scale={scale} 通常配 {idir}，你指定了 {images_dir}（{name} 配方不匹配）")
+
+    if args.verify:
+        if args.use_960:
+            print("❌ --verify 只用于 480P（官方 fixture 只有 dl3dv_480 一档）。")
+            print("   960P 请用 --verify-cross-scale（验 w2c 与分辨率无关、内参恰 2 倍）。")
+            return 1
+        return verify(args.out, args.src)
+    if args.verify_cross:
+        return verify_cross_scale(args.src, args.verify_n)
+
+    print(f"📋 配置: scale={scale} images_dir={images_dir} "
+          f"({'960P' if args.use_960 else '480P'})")
     print(f"📋 扫描分卷: {args.volumes}（不代表官方全量，需与官方清单核对覆盖）")
     if not args.scenes_file:
         print("⚠️ 未提供 --scenes-file：转换清单可能含官方 test 场景，不可直接用于正式训练")
@@ -301,7 +444,8 @@ def main() -> int:
     ok_ids, fails = [], []
     n_ok = n_skip = 0
     with ProcessPoolExecutor(max_workers=args.workers) as ex:
-        futs = {ex.submit(convert_one, zp, args.out, args.dry, args.subset): zp
+        futs = {ex.submit(convert_one, zp, args.out, args.dry, args.subset,
+                          scale, images_dir): zp
                 for zp in zips}
         done = 0
         for fu in as_completed(futs):

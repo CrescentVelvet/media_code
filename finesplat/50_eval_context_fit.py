@@ -90,6 +90,18 @@ def sha256_partial(path: str, chunk: int = 16 * 1024 * 1024) -> str:
     return h.hexdigest()
 
 
+def sha256_file(path: str) -> str:
+    """全文件 sha256。fixture 很小（KB 级），用全量而不是 partial。
+    ⚠️ partial 查不出中间块损坏（115K ckpt 踩过），fixture 不冒这个险。"""
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def psnr_t(a, b) -> float:
     """逐视角 PSNR（与官方 compute_psnr 同式：clamp 后 mse）。"""
     import torch
@@ -229,8 +241,15 @@ def main() -> int:
     ap.add_argument("--data-root", required=True, help="含 test/<id>/opencv_cameras.json 的根")
     ap.add_argument("--scenes-file", default=os.path.join(SCRIPT_DIR, "monitor31_scenes.txt"))
     ap.add_argument("--out", required=True)
-    ap.add_argument("--views", type=int, default=6, choices=[6, 12, 24],
-                    help="决定读哪个 eval_ctx{N}_tgt8.json fixture")
+    ap.add_argument("--views", type=int, default=6,
+                    help="视角数。默认 6。**不再限制 choices**——10 视角自一致走 "
+                         "--self-consistency + --fixture，别的值仍按 eval_ctx{N}_tgt8.json 找")
+    ap.add_argument("--fixture", default="",
+                    help="显式指定 fixture 路径；不填则按 views 拼 eval_ctx{N}_tgt8.json")
+    ap.add_argument("--self-consistency", action="store_true",
+                    help="自重建模式：fixture 的 target 必须与 context 逐位相同，"
+                         "只渲一次（渲染视角=输入视角）。此时不计算 ctx-tgt gap，"
+                         "也不出瓶颈判读。需配 --fixture 指向 02b 的产物")
     ap.add_argument("--limit", type=int, default=0, help="只跑前 N 个场景（调试）")
     ap.add_argument("--n-ctx-render", type=int, default=0,
                     help="context 里只渲染前 N 个视角（0=全部）")
@@ -298,8 +317,17 @@ def main() -> int:
     model.eval()
     print("  step   : %s  device: %s" % (step, dev))
 
-    with open(os.path.join(fs, "src/data/DL3DV/eval_ctx%d_tgt8.json" % args.views),
-              encoding="utf-8") as f:
+    if args.fixture:
+        fx_path = os.path.abspath(os.path.expanduser(args.fixture))
+    else:
+        fx_path = os.path.join(fs, "src/data/DL3DV/eval_ctx%d_tgt8.json" % args.views)
+    if not os.path.isfile(fx_path):
+        print("ERROR: 找不到 fixture %s（用 --fixture 指定）" % fx_path)
+        return 1
+    print("  fixture: %s" % fx_path)
+    if args.self_consistency:
+        print("  模式   : 自重建（target ≡ context，不计算 gap）")
+    with open(fx_path, encoding="utf-8") as f:
         fixture = json.load(f)
     if isinstance(fixture, list):
         fixture = {x["scene_name"]: x for x in fixture}
@@ -328,9 +356,19 @@ def main() -> int:
         if not ctx or not tgt:
             skipped.append((sid, "empty ctx/tgt"))
             continue
-        if set(ctx) & set(tgt):
-            skipped.append((sid, "ctx∩tgt not empty"))
-            continue
+
+        if args.self_consistency:
+            # 自重建模式：target 必须与 context **逐位相同**。不同就是 fixture 造错了，
+            # 不能"尽量评"——那会变成留出视角协议，与 --self-consistency 的声明矛盾。
+            if list(ctx) != list(tgt):
+                skipped.append((sid, "self-consistency 要求 target≡context，实际不同"))
+                continue
+        else:
+            # 留出视角模式：原有的互斥检查保持不变（这是主评测协议的硬约束）
+            if set(ctx) & set(tgt):
+                skipped.append((sid, "ctx∩tgt not empty"))
+                continue
+
         need = max(ctx + tgt) + 1
         if need > len(frames):
             skipped.append((sid, "需要 %d 帧，实际 %d" % (need, len(frames))))
@@ -346,6 +384,18 @@ def main() -> int:
         save_pngs(raw_c, gt_c, d)
         if save_sheets:
             save_sheet(raw_c, gt_c, os.path.join(args.out, "_sheets", sid[:12] + "_ctx.png"))
+
+        if args.self_consistency:
+            # 只渲一次。**不能**再跑 tgt 分支（同输入同输出，白烧一倍算力），
+            # 也不能把 gap 设成 0.0 —— 那会让下游把"无意义"当"零差距"。
+            d_t = None
+            gap = None
+            print("    PSNR %.3f dB (flat %.3f, ge %.4f, corr %.4f)"
+                  % (d_c["psnr_mean"], d_c["flat_baseline_psnr"],
+                     d_c["grad_energy_ratio"] or -1, d_c["render_vs_gt_corr"]))
+            rows.append({"scene": sid, "ctx": d_c, "tgt": None, "gap": None,
+                         "n_ctx_rendered": len(ctx_r)})
+            continue
 
         # ---- held-out target：输入仍是 context，只有**渲染相机**换成 target。
         # 旧版把 target 也当输入，等于自重建，虚高约 0.81 dB（2026-12-06 修正）
@@ -376,54 +426,85 @@ def main() -> int:
 
     # ---- 汇总
     def mean_of(key, sub):
-        return float(np.mean([r[sub][key] for r in rows]))
+        """只对 sub 非 None 的行求均值；自一致模式下 tgt 全为 None。"""
+        vals = [r[sub][key] for r in rows if r.get(sub) is not None]
+        return float(np.mean(vals)) if vals else None
 
     ctx_p = mean_of("psnr_mean", "ctx")
-    tgt_p = mean_of("psnr_mean", "tgt")
     ctx_f = mean_of("flat_baseline_psnr", "ctx")
-    tgt_f = mean_of("flat_baseline_psnr", "tgt")
+    ctx_g = mean_of("grad_energy_ratio", "ctx")
+    self_cons = bool(args.self_consistency)
+
+    if self_cons:
+        # 自重建模式：tgt 与 ctx 是同一批图，再报一份 tgt 只会让人误以为有两组数据
+        tgt_p = tgt_f = tgt_g = None
+        gap_db = None
+    else:
+        tgt_p = mean_of("psnr_mean", "tgt")
+        tgt_f = mean_of("flat_baseline_psnr", "tgt")
+        tgt_g = mean_of("grad_energy_ratio", "tgt")
+        gap_db = (ctx_p - tgt_p) if (ctx_p is not None and tgt_p is not None) else None
+
     summary = {
         "ckpt": os.path.abspath(args.ckpt),
         "ckpt_sha256_partial": sha256_partial(args.ckpt),
         "step": step,
         "views": args.views,
+        "mode": "self_consistency" if self_cons else "heldout",
+        "fixture": fx_path,
+        "fixture_sha256": sha256_file(fx_path),
         "n_scenes": len(rows),
         "n_skipped": len(skipped),
         "skipped": [{"scene": s, "why": w} for s, w in skipped],
         "ctx_psnr_mean": ctx_p,
-        "tgt_psnr_mean": tgt_p,
-        "ctx_minus_tgt_db": ctx_p - tgt_p,
         "ctx_flat_baseline": ctx_f,
+        "ctx_gain_over_flat_db": ((ctx_p - ctx_f)
+                                  if (ctx_p is not None and ctx_f is not None) else None),
+        "ctx_ge_ratio": ctx_g,
+        # 以下四项在自一致模式下显式为 None（不是 0），避免下游把无意义当零差距
+        "tgt_psnr_mean": tgt_p,
         "tgt_flat_baseline": tgt_f,
-        "ctx_gain_over_flat_db": ctx_p - ctx_f,
-        "tgt_gain_over_flat_db": tgt_p - tgt_f,
-        "ctx_ge_ratio": mean_of("grad_energy_ratio", "ctx"),
-        "tgt_ge_ratio": mean_of("grad_energy_ratio", "tgt"),
+        "tgt_ge_ratio": tgt_g,
+        "ctx_minus_tgt_db": gap_db,
+        "gap_valid": (not self_cons),
         "per_scene": rows,
-        "note": ("ctx 是模型输入视角的自一致性渲染，不是泛化能力；"
-                 "它只用于定位瓶颈在链路哪一段"),
+        "note": ("ctx 是模型输入视角的自一致性渲染，不是泛化能力"
+                 if not self_cons else
+                 "自重建口径：target≡context，模型看过被评的图。PSNR 显著高于 held-out，"
+                 "不可与 evaluate_stage1_native 的留出数字比较。"),
     }
     with open(os.path.join(args.out, "summary.json"), "w", encoding="utf-8",
               newline="\n") as f:
         json.dump(summary, f, ensure_ascii=False, indent=2)
 
     print("\n" + "=" * 78)
-    print("汇总（%d 场景，%dv，step=%s）" % (len(rows), args.views, step))
-    print("=" * 78)
-    print("           PSNR    -flat    ge_ratio")
-    print("  ctx   %7.3f  %+7.3f   %.4f" % (ctx_p, ctx_p - ctx_f,
-                                           summary["ctx_ge_ratio"]))
-    print("  tgt   %7.3f  %+7.3f   %.4f" % (tgt_p, tgt_p - tgt_f,
-                                           summary["tgt_ge_ratio"]))
-    print("  ctx - tgt = %+.3f dB" % (ctx_p - tgt_p))
-    print()
-    gap = ctx_p - tgt_p
-    if ctx_p - ctx_f < 1.0:
-        verdict = "A-强：context 自身几乎不可重建（增益 %.2f dB ≪ 1dB）→ 链路/学习问题" % (ctx_p - ctx_f)
-    elif gap > 3.0:
-        verdict = "B：context 明显好于 target（+%.2f dB）→ 跨视角几何/泛化问题" % gap
+    if self_cons:
+        print("汇总（%d 场景，%dv 自重建，step=%s）" % (len(rows), args.views, step))
     else:
-        verdict = "两者接近（+%.2f dB）→ 偏 A，主要瓶颈不在跨视角" % gap
+        print("汇总（%d 场景，%dv，step=%s）" % (len(rows), args.views, step))
+    print("=" * 78)
+    if self_cons:
+        print("           PSNR    -flat    ge_ratio")
+        print("  self  %7.3f  %+7.3f   %.4f"
+              % (ctx_p, ctx_p - ctx_f, ctx_g if ctx_g is not None else -1))
+        print("\n  ⚠️ 自重建口径：target ≡ context，不计算 ctx-tgt gap，"
+              "也不出瓶颈判读。")
+        verdict = "自重建口径：只报绝对 PSNR 与 flat 基线增益，不做 A/B 判读"
+    else:
+        print("           PSNR    -flat    ge_ratio")
+        print("  ctx   %7.3f  %+7.3f   %.4f" % (ctx_p, ctx_p - ctx_f,
+                                               summary["ctx_ge_ratio"]))
+        print("  tgt   %7.3f  %+7.3f   %.4f" % (tgt_p, tgt_p - tgt_f,
+                                               summary["tgt_ge_ratio"]))
+        print("  ctx - tgt = %+.3f dB" % gap_db)
+        print()
+        gap = gap_db
+        if ctx_p - ctx_f < 1.0:
+            verdict = "A-强：context 自身几乎不可重建（增益 %.2f dB ≪ 1dB）→ 链路/学习问题" % (ctx_p - ctx_f)
+        elif gap is not None and gap > 3.0:
+            verdict = "B：context 明显好于 target（+%.2f dB）→ 跨视角几何/泛化问题" % gap
+        else:
+            verdict = "两者接近（%+.2f dB）→ 偏 A，主要瓶颈不在跨视角" % (gap or 0.0)
     print("  判读：%s" % verdict)
     summary["verdict"] = verdict
     with open(os.path.join(args.out, "summary.json"), "w", encoding="utf-8",

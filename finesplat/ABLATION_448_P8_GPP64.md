@@ -1183,48 +1183,76 @@ else:                          verdict = "两者接近（+%.2f dB）→ 偏 A...
 
 ### 8.1 脚本清单
 
-| 序 | 落点 | 内容 | 依赖 |
-|---|---|---|---|
-| 1 | `finesplat/23b_prepare_dl3dv_960.py` | 960P 转换（`SCALE=4.0`、`images_4/`、**`--subset train\|test` 两套**） | — |
-| 2 | `finesplat/24_audit_dl3dv_pose.py` | 复用，对新产物做位姿对拍 | 1 |
-| 3 | `finesplat/02b_make_ctx10_fixture.py` | 从 960P 产物生成 `eval_ctx10_self.json`（ctx≡tgt），**落盘索引→文件名映射 + SHA256**；**同时产出 `exp448_eval_scenes.txt` 并锁定** | 1 |
-| 4 | `finesplat/50_eval_context_fit.py` | 加 `--self-consistency` + `--fixture`；**改 4 处**（`:395` summary、`:403` note、`:414` 打印、`:417-428` verdict）；`choices` 去限制 | 3 |
-| 5 | `finesplat/mvp_pt_to_p8_op0.py` | `mvp.pt` → opacity 9→1 转换，**含 §6.1 等价性自检** | — |
-| 6 | `finesplat/01c_check_preproc_parity.py` | **新增**：同一帧走训练/评测两条预处理，比对尺寸/内参/裁切偏移，落 CSV（**只作差异度量，不换算偏移量**） | 1 |
-| 7 | `finesplat/configs/stage1/exp448_p8_10v.server.yaml` | **动态桶格式**：`training.num_views: [10]` / `target_views: [10]` / `res_dict: [[448,448]]` / `batch_size_per_gpu: [1]`；`data.target_frame_select_type: uniform`；`group_size: 2` | 5 |
-| 8 | `finesplat/01d_check_self_consistency.py` | **新增**：真实 batch 断言 **`sorted(input_indices) == sorted(target_indices)`**（不比顺序，见 §3.0.3） | 7 |
-| 9 | `canada_h100/43_exp448_smoke_job.bash` | 200 步冒烟：loss 有限 / 8 卡同步 / dmon 峰值 / ckpt head 1472 行 / **帧身份断言** | 1,7 |
-| 10 | `canada_h100/44_exp448_formal_job.bash` | 正式 85K，改自 `38` 号（preflight 断言 + watchdog 增量评测 + **场景完整性断言**） | 9 |
-| 11 | `canada_h100/45_exp448_report.sh` | 进度查看，改自 `39` 号 | — |
-| 12 | `finesplat/test_mvp_offset_conversion.py` | 补用例 `(1472, ...)`（现有 4 例只覆盖 224/92/368） | 5 |
+**状态图例**：✅ 已写完并通过本机自测 ｜ 🔧 已写完但需服务器/GPU 才能验证 ｜ ⬜ 未写
 
-**四项初稿漏掉的关键项：序 3（fixture 帧身份 + 场景集锁定）、序 6（预处理契约）、
+| 序 | 落点 | 内容 | 状态 |
+|---|---|---|---|
+| 0 | `finesplat/00_run_local_selftests.py` | 本机自测总入口（7 项，全绿） | ✅ |
+| 1 | `finesplat/23_prepare_dl3dv.py` | **参数化**（`--960` / `--scale` / `--images-dir`），默认值保持 480P 逐位不变；新增 `--verify-cross-scale` | ✅ 本机自测；`--verify` 需服务器 |
+| 1b | `finesplat/23b_prepare_dl3dv_960.py` | 960P 薄壳：强制 `--subset`、清单核对、train/test 交集检测 | ✅ 本机自测 |
+| 2 | `finesplat/24_audit_dl3dv_pose.py` | 复用，对新产物做位姿对拍 | ⬜ 未改（复用即可） |
+| 3 | `finesplat/02b_make_ctx10_fixture.py` | 从 ctx12 派生 `eval_ctx10_self.json`（ctx≡tgt），落 SHA256 manifest | ✅ 本机自测（真 fixture 140/140） |
+| 4 | `finesplat/50_eval_context_fit.py` | 加 `--self-consistency` + `--fixture`；**汇总段按模式分支**，自一致下 tgt/gap 全为 `None`、`gap_valid=false`；`choices` 去限制 | ✅ 本机自测（逻辑层） |
+| 5 | `finesplat/01e_check_opacity_equiv.py` | 等价性：deg0 vs deg2+高阶置零，`max|Δα|` 必须为 0 | ✅ 数学层；`--full` 需 GPU |
+| 6 | `finesplat/01c_check_preproc_parity.py` | 训练 800 vs 评测 796：尺寸/内参/裁切偏移量化 | ✅ 本机自测 |
+| 7 | `finesplat/configs/stage1/exp448_p8_10v.server.yaml` | 动态桶格式完整配置（173 行） | ✅ |
+| 7b | `finesplat/01f_check_exp448_config.py` | 配置语义断言 **40 项**（防 yaml 静默失效） | ✅ 本机自测 |
+| 8 | `finesplat/01d_check_self_consistency.py` | 真实 batch 断言 `sorted(input_indices)==sorted(target_indices)`，字段名自动识别 | 🔧 需 torch + 真数据 |
+| 9 | `finesplat/mvp_pt_to_p8_op0.py` | `mvp.pt` → opacity 9→1 的**在线转换**（目前由 01e `--full` 内含；独立脚本待写） | ⬜ 未写 |
+| 10 | `canada_h100/43_exp448_smoke_job.bash` | 200 步冒烟 | ⬜ 未写 |
+| 11 | `canada_h100/44_exp448_formal_job.bash` | 正式 85K | ⬜ 未写 |
+| 12 | `canada_h100/45_exp448_report.sh` | 进度查看 | ⬜ 未写 |
+| 13 | `finesplat/test_mvp_offset_conversion.py` | 补 `(368, gpp16)` 与 `(1472, gpp64)` 用例；`FakeSelf` 参数化 | 🔧 语法通过，本机无 torch 未执行 |
+
+**四项初稿漏掉的关键项：序 3（fixture 帧身份）、序 6（预处理契约）、
 序 8（自一致断言）、序 4 的四处改动。** 缺任何一项，实验口径就是含混的。
 
 **⚠️ 序 7 的 yaml 键必须按动态桶写**（`training.num_views` 列表），
 不是 `data.num_input_frames` 标量——见 §3.0.2。写错的话配置改了也不生效。
 
+### 8.1.1 已写脚本的本机自测结果（2026-12-10）
+
+```
+python3 finesplat/00_run_local_selftests.py
+  ✅ 23  参数化 480P/960P          20 项断言
+  ✅ 23b 960P 薄壳                 19 项（合成 zip 端到端）
+  ✅ 02b ctx10 fixture             30 项（含真 fixture 140/140 全部通过）
+  ✅ 50  汇总分支                  19 项（自一致 vs 留出 + 静态源码检查）
+  ✅ 01c 预处理差异                geometry 层
+  ✅ 01e opacity 等价              max|Δα| = 0
+  ✅ 01f 配置语义                  40 项
+  7/7 通过
+```
+
+**必须说清的边界**：以上全部是**不占 GPU 的本机验证**。
+`test_mvp_offset_conversion.py`（需 torch）、`01d`（需真 batch）、
+`01e --full`（需 mvp_cuda）、`23 --verify`（需 480P zip）、
+`23 --verify-cross-scale`（需 960P zip）**都还没跑过**，
+不能声称已验证。
+
 ### 8.2 执行顺序与门禁
 
 ```
-1（数据转换，train+test 两套）
-  → 1b 检查 train/test 无交集（comm -12 必须为空）
-  → 2（位姿对拍，960P vs 480P 同场景位姿应逐位相同）
-  → 6（预处理契约量化，产 CSV，决定是否需要额外声明）
-  → 3（fixture + 帧身份映射）
-  → 5（权重转换）+ 6.1 等价性测试【硬门，不过则停】
-  → 12（单测）
-  → 7（配置）+ 8（自一致断言）【硬门，不过则停】
-  → 9（200 步冒烟）
+0（本机自测 7 项，全绿才往下）
+  → 1（数据转换，train + test 两套）
+  → 1b 检查 train/test 无交集（23b 自动做，非零退出即停）
+  → 2（位姿对拍：960P vs 480P 同场景 w2c 应逐位相同）
+  → 6（预处理契约量化，定 800 vs 796 怎么声明）
+  → 3（fixture：ctx10 自一致 + SHA256）
+  → 7（配置）+ 7b（40 项语义断言）【硬门】
+  → 5（权重转换）+ 01e 等价性【硬门，max|Δα| 不为 0 就停】
+  → 13（单测 1472 用例）
+  → 8（自一致断言，真 batch）【硬门】
+  → 10（200 步冒烟）
   → §6.3 定性检查 + step-0 评测【硬门】
-  → 10（正式 85K）
-  → 11（监控）
+  → 11（正式 85K）
+  → 12（监控）
   → 5K 阶段验收【关键决策点】
   → 评测 80K/85K
   → 回填 EXPERIMENTS.md 与本文件
 ```
 
-**硬门（不过就停，不许往下）**：§6.1 等价性、序 8 自一致断言、step-0 定性检查。
+**硬门（不过就停，不许往下）**：7b 配置断言、01e 等价性、8 自一致断言、step-0 定性检查。
 
 **⚠️ 全部等待 1-b 训练结束、用户明确指令后再执行。本文件只做设计。**
 

@@ -1,0 +1,173 @@
+# 448² / patch=8 / 10 视角严格自重建（MVP 官方配方延续）—— **尚未提交任何作业**
+#
+# 方案文档：finesplat/ABLATION_448_P8_GPP64.md（§1 配置定义、§3 视角语义）
+# 立项 2026-12-10。★ 本文件是**设计稿**，提交作业前必须逐项过 §8.2 的门禁。
+#
+# ============================================================================
+# 三个必须读的语义说明（写在这里，避免只看 yaml 的人误解）
+# ============================================================================
+#
+# 1) 训练入口是 **train_stage3.py**（动态桶），不是 train.py / train_stage1.py。
+#    它走 `data/base_dataset.py`，只读 `training.num_views` / `target_views` /
+#    `res_dict` 这三个**列表**，**不读 `data.num_input_frames`**。
+#    所以「视角数」在这一段必须写在 training 段，写在 data 段不生效。
+#
+# 2) class_name 用 `model.mvp.MVPModel`（per-pixel xyz），**不是** 1-b 的
+#    `model.mvp_offset.MVPModel`。理由：gpp=64 恰好等于 patch²=8²，MVP 原生
+#    支持；而 mvp_offset 的 _expand_gaussian_head 遇到 1984 行会算
+#    1984/23=86.3 不整除 → ValueError。详见方案 §2.4。
+#
+# 3) `group_size` 必须是 2：10 个视角做 rearrange("(b g v)") 时 10//4 不整除。
+#    这是**被迫附带变更**（官方 mvp.pt 用 4），不是自变量。
+#
+# ============================================================================
+# 起点不是 FineSplat 三段的任何一段（形状硬约束，见方案 §2.2）
+# ============================================================================
+#   FineSplat 1-a/1-b/1-c: image_tokenizer.1.weight = (256, 192)  ← patch=4
+#   本实验需要            = (256, 768)  ← patch=8，12×8²
+#   MVP 官方 mvp.pt 实测  = (256, 768)  ✅
+#   gaussian_decoder.1.weight = (1984, 1024) = 64 × 31
+#     31 = 3(xyz) + 12(SH1) + 3(scale) + 4(rot) + 9(opacity SH2)
+#   ⇒ 本实验唯一改动：opacity 9 行 → 1 行（取 DC），见 01e_check_opacity_equiv.py
+
+model:
+  class_name: model.mvp.MVPModel
+
+  # patch = patch_size × patch_factor = 8 × 4 = 32，用于 resize 对齐
+  # 448 / 32 = 14 ✓ 整除
+  patch_factor: 4
+  patch_size: 8
+  dim1: 256
+  dim2: 512
+  dim3: 1024
+  num_register_tokens: 4
+  head_dim: 64
+  inter_multi: 4
+  qk_norm: true
+  stage1_nlayer: 2
+  stage2_nlayer: 4
+  stage3_nlayer: 8
+
+  # 10 不能被 4 整除（rearrange "(b g v)"），被迫从 mvp.pt 的 4 改成 2
+  group_size: 2
+
+  # ⚠️ mvp.MVPModel 里 gpp ≡ patch_size²，不是独立旋钮（gaussian_decoder 输出
+  # 维度写死 patch²×raw_dim，mvp.py:313-318）。这里写 64 只是让断言能核对，
+  # 改它不会改变真实密度（永远每像素 1 个高斯）。
+  gaussians_per_patch: 64
+
+  in_channels: 12
+  freeze_prev: false
+
+  gaussians:
+    sh_degree: 1
+    # 与 1-b/1-c 一致；**与 mvp.pt 的 2 不同**，是一次真实的信息损失
+    opacity_degree: 0
+    near_plane: 0.01
+    far_plane: 1000000.0
+    # 取 mvp.pt 原配方（train_stage1.yaml:24,26）：这两个 bias 是配
+    # patch=8 + per-pixel 布局调的，本实验这两项与 mvp.pt 完全一致
+    scale_bias: -6.9
+    scale_max: -1.2
+    # ⚠️ bias 加在 **SH DC 系数**上（mvp.py:463-465），不是 sigmoid 前。
+    # 真实初始 α = sigmoid(0.2820948 × (dc + bias))，DC=0 时约 0.363，
+    # 不是 sigmoid(-2)=0.119。方案初稿在此算错过 3 倍（v3 已改）。
+    opacity_bias: -2.0
+    align_to_pixel: true
+    max_dist: 500.0
+
+data:
+  # 960P 转换产物（23b_prepare_dl3dv_960.py --subset train）
+  # ⚠️ 必须是 dl3dv_960_fs，**不得与 480P 的 dl3dv_480_fs 混用**：
+  #    场景 ID 两套相同，混放会静默读到 images_8 而非 images_4。
+  data_path: "/data/sata/00950754/dl3dv/dl3dv_960_fs/train_scenes.txt"
+
+  # 严格自重建的关键：target 也用 uniform，与 input 走同一条 linspace 路径
+  # ⇒ 两者给出同一组索引（数学上逐位等价，已验证 start=0/13/100）
+  # ⇒ 但这是**数学巧合不是代码保证**，必须用 01d_check_self_consistency.py
+  #    在真 batch 上断言 sorted(input_indices)==sorted(target_indices)
+  input_frame_select_type: "uniform"
+  target_frame_select_type: "uniform"
+
+  json_path: "data/dl3dv_fold_8_kmeans_input_idx.json"
+  max_frame_dist: 128
+  min_frame_dist: all
+  # 以下两项在本入口（data/base_dataset.py）**不生效**，实际由 training.num_views
+  # 决定。保留只为与官方配置对齐、便于人工比对；改它们不会有任何效果。
+  num_input_frames: 10
+  num_target_frames: 10
+
+  resize_h: 448
+  resize_w: 448
+  # mvp.pt 原配方是 false（直接拉伸 270×480）。设 true 走 cover + 中心裁，
+  # 且**要求 $MVP/data/dataset.py 已打 stage1-repro 补丁**，否则该键被静默忽略。
+  square_crop: true
+
+  reverse_input_prob: 0.5   # 数据增广；倒序不改集合（组内成员不变）
+  shuffle_input_prob: 0.0
+  scene_scale: 1
+  seed: 777
+  target_has_input: true    # ⚠️ 只允许重叠，**不保证同一组帧**，见方案 §3.0
+
+training:
+  # 起点：MVP 官方权重，经 opacity 9→1 转换后载入
+  resume_ckpt: "/data/sata/00950754/stage1_exp448/ckpt_mvp_p8_op0.pt"
+  # 首次启动必须 true：只取权重，清 optimizer/scheduler/EMA/step
+  # 断点恢复时改 false（见方案 §3.2.1）
+  reset_training_state: true
+
+  use_amp: true
+  use_tf32: true
+  amp_dtype: bf16
+  chunk_size: 1
+
+  api_key_path: "/data/00950754/repos/MVP/configs/api_keys.yaml"
+
+  # ---- 单桶：10 视角 / 10 目标 ----
+  # ⚠️ 这三个键是**本入口真正生效的地方**（data/base_dataset.py:11-13）
+  num_views: [10]
+  target_views: [10]
+  res_dict:
+    - [448, 448]
+  # 显存未知，先 1；200 步冒烟实测后可试 2。
+  # 官方是 8（8 卡=64），本实验若只能 1（8 卡=8）**有效 batch 差 8 倍**，
+  # 报告必须写明，不能让读者以为「85K 步等价」。
+  batch_size_per_gpu: [1]
+
+  warmup: 3000
+  weight_decay: 0.05
+  beta1: 0.9
+  beta2: 0.95
+  lr: 0.0002
+
+  # ★ 两个步数必须分离（方案 §3.2.1）：
+  #   train_steps 是 **cosine horizon**（决定 lr 曲线形状）
+  #   stop_steps  是 **停机点**
+  # 二者写成一样会让曲线形状与 1-b 不同，历史对照失效。
+  train_steps: 120000
+  stop_steps: 85000      # 与 1-b 的发布衔接点一致
+
+  train_stage: 1
+
+  dataset_name: dataset.Dataset
+
+  checkpoint_dir: "/data/sata/00950754/stage1_exp448/ckpt_exp448"
+  checkpoint_every: 5000
+  grad_accum_steps: 1
+  grad_checkpoint_every: 1
+
+  l2_loss_weight: 1.0
+  lpips_loss_weight: 0.0
+  perceptual_loss_weight: 0.2
+
+  num_threads: 8
+  num_workers: 4
+  prefetch_factor: 8
+  print_every: 20
+
+  wandb_logging: true
+  wandb_entity: stage1_repro
+  wandb_project: finesplat_stage1
+  wandb_group: stage1_repro
+  wandb_exp_name: exp448_p8_10v_selfcons
+  wandb_log_every: 50
