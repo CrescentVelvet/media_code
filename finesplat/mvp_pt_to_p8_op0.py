@@ -386,7 +386,9 @@ def do_convert(src: str, out: str, dry: bool, opacity_bias: float,
 
     # ---- 落盘
     os.makedirs(os.path.dirname(os.path.abspath(out)) or ".", exist_ok=True)
-    payload = {"model": new["model"], "ema": new.get("ema", new["model"])}
+    payload, ema_copied_to_model = build_payload(new)
+    meta["ema_copied_to_model"] = ema_copied_to_model
+    meta["wrote_keys"] = sorted(payload)
     # 不写 optimizer/lr_scheduler/步数（见文件头说明）
     torch.save(payload, out)
     print(f"\n✅ 已写出: {out}")
@@ -402,6 +404,33 @@ def do_convert(src: str, out: str, dry: bool, opacity_bias: float,
     print("      01e_check_opacity_equiv.py --full  → max|render_R − render_T| < 1e-5")
     print("      本脚本只证明「切的是同一批通道」，不证明「渲染等价」。")
     return 0
+
+
+def build_payload(new: dict) -> tuple[dict, bool]:
+    """把转换后的 state_dict 组装成落盘 payload。返回 (payload, ema_copied_to_model)。
+
+    训练读 `ck["model"]`（`train_stage3.auto_resume_job`），评测读 `ck["ema"]`
+    （50 号 `check_ckpt_against`），所以两个键都必须在。
+
+    ⚠️ **`mvp.pt` 顶层只有 `ema` 一个键**（实测：`list(ck) == ['ema']`）。
+    这种情况下没有独立的 model 可写，只能把 EMA 权重复制成两份。语义是
+    「以 EMA 权重作初始化」，没有信息损失，但必须在 meta 里留痕。
+
+    ⚠️ 这里曾经写成 `payload = {"model": new["model"], ...}`，对只有 ema 的
+    容器直接 KeyError —— 而 `mvp.pt` 正是这种。单测当时没覆盖写盘分支，
+    所以没拦住。现在抽成纯函数 + 专门用例，两类容器都必须能过。
+    """
+    if not new:
+        raise ValueError("空 state_dict，无内容可写")
+    if "model" in new:
+        base = new["model"]
+        copied = False
+    elif "ema" in new:
+        base = new["ema"]
+        copied = True
+    else:
+        raise ValueError(f"既无 model 也无 ema，键={sorted(new)}")
+    return {"model": base, "ema": new.get("ema", base)}, copied
 
 
 def do_check_only(path: str) -> int:

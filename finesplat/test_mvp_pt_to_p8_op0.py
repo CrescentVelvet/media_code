@@ -45,6 +45,7 @@ from mvp_pt_to_p8_op0 import (  # noqa: E402
     SRC_OPACITY_DIM,
     alpha_stats,
     convert_head,
+    build_payload,
     decompose_rows,
     spot_check,
 )
@@ -230,6 +231,42 @@ def test_roundtrip_guard():
               f"convert_head 正确拒绝并说明原因（{type(e).__name__}: {e}）")
 
 
+def test_build_payload():
+    """落盘 payload 的容器组装。**这条用例是为了锁死一个真跑才暴露的 bug**。
+
+    `mvp.pt` 顶层实测只有 `ema`（`list(ck) == ['ema']`），旧实现写
+    `payload = {"model": new["model"], ...}` 会直接 KeyError。单测当时只覆盖
+    转换逻辑、没覆盖写盘分支，所以本地 35 项全绿却在服务器上炸了。
+    """
+    print("\n[8] build_payload 容器组装（含只有 ema 的真实情形）")
+    t = torch.zeros(4, 4)
+
+    # 1) 只有 ema —— 这是 mvp.pt 的真实形状，必须能写出 model+ema
+    p, copied = build_payload({"ema": {"w": t}})
+    check(copied is True, "只有 ema 时 ema_copied_to_model=True（要留痕）")
+    check(sorted(p) == ["ema", "model"], f"产出键为 model+ema（得到 {sorted(p)}）")
+
+    # 2) 只有 model —— 反向也要能过，ema 由 model 复制
+    p, copied = build_payload({"model": {"w": t}})
+    check(copied is False, "只有 model 时 copied=False")
+    check(sorted(p) == ["ema", "model"], f"产出键为 model+ema（得到 {sorted(p)}）")
+
+    # 3) 两者都有 —— 不得互相覆盖，且不是复制
+    a, b = torch.zeros(2, 2), torch.ones(2, 2)
+    p, copied = build_payload({"model": {"w": a}, "ema": {"w": b}})
+    check(copied is False, "model/ema 都有时 copied=False")
+    check(p["model"]["w"] is a and p["ema"]["w"] is b,
+          "model 与 ema 各自保持独立，未被对方覆盖（写错会用 EMA 污染训练起点）")
+
+    # 4) 空 / 未知键 —— 必须报错而不是写出空壳
+    for bad, why in ({}, "空 dict"), ({"foo": {}}, "未知键"):
+        try:
+            build_payload(bad)
+            check(False, f"build_payload 应拒绝 {why}")
+        except ValueError:
+            check(True, f"build_payload 拒绝 {why}")
+
+
 def main() -> int:
     print("=" * 74)
     print("mvp_pt_to_p8_op0 转换逻辑单测（合成权重，不需 GPU / mvp.pt）")
@@ -241,6 +278,7 @@ def main() -> int:
     test_identical_across_pixels()
     test_alpha_stats()
     test_roundtrip_guard()
+    test_build_payload()
     print("\n" + "=" * 74)
     if FAILS:
         print(f"❌ {len(FAILS)} 项失败：")
