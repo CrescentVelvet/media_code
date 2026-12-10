@@ -366,6 +366,72 @@ mvp.pt 的 31 维/高斯：
   直接 `KeyError: 'model'`。**已在服务器真跑时暴露并修复**（抽成 `build_payload`
   纯函数 + 补单测覆盖四种容器）。
 
+### 2.5.1 「只有 `ema`」到底有没有影响？——**没有，已实测到逐位**
+
+这是领导最可能追问的一句，必须能当场答。分两层：
+
+**① 只有 `ema` 反而更好，不是更差。** EMA（指数滑动平均）权重是训练全程的滑动平均，
+按惯例**质量优于或等于**同 step 的瞬时权重（`train_stage3.py` 存盘时 `model` 与 `ema`
+各存一份，正是为了让评测用 `ema`）。50 号评测器 `check_ckpt_against` 读的就是 `ema`。
+所以「以 EMA 作初始化」在语义上是**取更好的那份**，不是降级。
+**要注意的只有一点：它是 stage1 末的 EMA，不是「最优 step 的 EMA」**——这个差异与
+「只有 ema」无关，任何 checkpoint 作起点都同样存在，已由 §3.2.1 的前 5K 适应期判定覆盖。
+
+**② `mvp.pt` 的 162 个张量是不是「只有一部分权重」？——不是，是完整主干。**
+
+用真实的 `MVPModel(cfg)` 构建后逐键对比（服务器实测，`configs/train_stage1.yaml`）：
+
+| 项 | 数 | 结论 |
+|---|---|---|
+| 模型总键数（含 loss） | 228 | |
+| `ema` 提供 | 162 | |
+| 模型需要但 `ema` 没有 | **66** | **全部在 `loss_computer`**（VGG19 perceptual loss） |
+| `ema` 有但模型不要 | 0 | 无冗余 |
+| 形状不匹配 | 0 | 完全对得上 |
+
+11 个主干模块**逐个 100% 覆盖**：
+
+```
+stage1 16/16  stage2 32/32  stage3 64/64  dpt_head 37/37
+image_tokenizer 2/2  gaussian_decoder 2/2
+merge_block1 2/2  resize_block1 2/2  merge_block2 2/2  resize_block2 2/2
+```
+
+**那 66 个 `loss_computer` 键为什么不在 checkpoint 里？因为它们本来就不该在。**
+`model/loss.py:37-66`：VGG19 权重从**外部 `.mat` 文件**（`imagenet-vgg-verydeep-19.mat`，
+服务器上 511 MiB、`Sep 30 2016` 的原始文件）读入，并以
+`nn.Parameter(..., requires_grad=False)` **冻结**写入。它是固定常量的损失函数部件，
+不参与训练、不需要被 checkpoint 保存。服务器上该 `.mat` 已在位。
+
+**③ 会不会被静默随机初始化成垃圾？——不会，`strict=False` 之后逐位验证过。**
+
+`training_utils.py:118` 用 `load_state_dict(..., strict=False)`，所以缺这 66 个键
+**不报错**。这正是需要警惕的地方——`strict=False` 也能掩盖真正的缺失。实测：
+
+```
+load_state_dict(ema, strict=False)
+  missing_keys = 66（全为 loss_computer.*）
+  unexpected_keys = 0
+  ema 的 162 个键载入后与 ema 逐位一致: 0 个不一致  ✅
+```
+
+**这 162 个键全部逐位相同，说明主干确实吃进了权重**；66 个 loss 键保持构造时的值
+（`.mat` 里的冻结 VGG），不会变成随机数。
+
+> **一句话答领导**：「`mvp.pt` 只存了模型主干（162 个张量，11 个模块全覆盖），
+> 损失函数里那份 VGG19 是冻结的第三方权重，按设计就不进 checkpoint，从 `.mat`
+> 单独加载。实测载入后主干 162 个键逐位一致、0 个意外键、0 个形状不匹配。」
+>
+> **⚠️ 唯一需要盯的**：`strict=False` 下若换成别的权重文件，缺关键键也不会报错。
+> 所以 43/44 号的 preflight 已改为**只放行 `loss_computer.*` 前缀**的 missing，
+> 出现任何其它前缀即 `LOAD_ASSERT_FAIL` 并终止作业。
+>
+> **这条断言本身也踩过一个坑**（记下来免得再犯）：抽取 `missing_keys=[...]` 时
+> 用 `sed 's/.*missing_keys=\[\(.*\)\].*/\1/p'` **贪婪匹配会把后面的
+> `unexpected_keys=[]` 一起吃进来**，导致「全是 loss_computer」也被判 FAIL。
+> 必须用 `[^]]*` 非贪婪。已用 4 个场景（全 loss / 缺 gaussian_decoder /
+> 缺 stage3 / 空 missing）喂真脚本片段验证，判定全部正确。
+
 **降阶的实际信息损失可以量化，且比直觉小得多**（服务器实测 `mvp.pt` ema 权重）：
 
 | 量 | 实测值 | 说明 |

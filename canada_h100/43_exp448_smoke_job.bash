@@ -237,16 +237,41 @@ if tail_new | grep -aq "Resumed optimizer and lr_scheduler from"; then
 fi
 echo "  ✅ 无 optimizer 恢复日志（reset_training_state=true 生效）"
 
-# ── 断言：头形状必须是 1472（不是 1984/224/92）
-# 'Loaded model from ... status is <IncompatibleKeys>' 里会列 missing/unexpected。
-# 我们的转换不删键、只改头行数，所以理应 missing=0 unexpected=0。
-if tail_new | grep -aqE "missing_keys=\['[^']" ; then
-  echo "  ⚠️ load_state_dict 有 missing_keys，检查："
-  tail_new | grep -aE "missing_keys=" | head -2
+# ── 断言：头形状必须是 1472（不是 1984/224/92），且 missing 只能是 loss_computer.*
+#
+# ⚠️ 这里不能断言 missing_keys 为空。实测 `mvp.MVPModel` 有 228 个键，而
+# `mvp.pt` 只存 162 个 —— 差的 66 个**全部是 `loss_computer.*`**（VGG19
+# perceptual loss）。那部分权重按设计来自外部 `imagenet-vgg-verydeep-19.mat`
+# （`model/loss.py:37-66`，`requires_grad=False` 冻结），本来就不进 checkpoint。
+# 所以「missing=0」是错的期望，写成那样会天天误报。
+#
+# 真正要防的是 `strict=False` 掩盖主干缺键：只要 missing 里出现任何
+# **非** loss_computer 前缀，就是权重文件不对或有键被转换丢了 → 必须 fail。
+LOADLINE=$(tail_new | grep -a "Loaded model from" | head -1)
+echo "  $LOADLINE"
+if echo "$LOADLINE" | grep -aq "missing_keys="; then
+  # ⚠️ 必须用 `[^]]*` 非贪婪。写成 `\(.*\)` 会把后面的 `unexpected_keys=[]`
+  #    一起吃进来，导致「全是 loss_computer」也被判成 FAIL（已实测踩到）。
+  MISSING=$(echo "$LOADLINE" | sed -n "s/.*missing_keys=\[\([^]]*\)\].*/\1/p")
+  echo "  missing_keys: ${MISSING:-<空>}"
+  # 逐个拆开，凡不以 loss_computer. 开头的都是真问题
+  BAD=$(echo "$MISSING" | tr ',' '\n' | tr -d " '[]" | grep -v '^$' \
+        | grep -v '^loss_computer\.' | head -5)
+  if [ -n "${BAD:-}" ]; then
+    echo "  ❌ 出现非 loss_computer 的缺失键（权重文件不对或转换丢键）："
+    echo "$BAD" | sed 's/^/       /'
+    echo "LOAD_ASSERT_FAIL: 主干键缺失"
+    exit 1
+  fi
+  echo "  ✅ missing 全部是 loss_computer.*（VGG 从 .mat 加载，非 checkpoint 责任）"
+else
+  echo "  ℹ️ 日志里没有 missing_keys 字段（可能 strict 加载成功），跳过该断言"
 fi
 if tail_new | grep -aqE "unexpected_keys=\['[^']" ; then
-  echo "  ⚠️ load_state_dict 有 unexpected_keys（转换不该删键）："
+  echo "  ❌ load_state_dict 有 unexpected_keys（转换不该引入新键）："
   tail_new | grep -aE "unexpected_keys=" | head -2
+  echo "LOAD_ASSERT_FAIL: 存在 unexpected_keys"
+  exit 1
 fi
 
 # ── 断言：步数从 1 起（reset 后 cur_train_step=0，首步打印 1）

@@ -250,6 +250,32 @@ done
                      kill -TERM $TRAIN 2>/dev/null; sleep 5; kill -KILL $TRAIN 2>/dev/null; exit 1; }
 tail_new | grep -a "Loaded model from" | head -1
 
+# ── 断言：missing 只能含 loss_computer.*（见 43 号同名断言的详细说明）
+# 实测 MVPModel 228 键 vs mvp.pt 162 键，差的 66 个全是 VGG perceptual loss，
+# 按设计来自 imagenet-vgg-verydeep-19.mat（loss.py:37-66，requires_grad=False）。
+# `strict=False` 会掩盖主干缺键，所以必须显式检查前缀，别指望它报错。
+LOADLINE=$(tail_new | grep -a "Loaded model from" | head -1)
+if echo "$LOADLINE" | grep -aq "missing_keys="; then
+  # ⚠️ `[^]]*` 非贪婪：用 `\(.*\)` 会把 `unexpected_keys=[]` 一并吃进来，
+  #    「全是 loss_computer」也会被误判 FAIL（已实测踩到）。
+  MISSING=$(echo "$LOADLINE" | sed -n "s/.*missing_keys=\[\([^]]*\)\].*/\1/p")
+  BAD=$(echo "$MISSING" | tr ',' '\n' | tr -d " '[]" | grep -v '^$' \
+        | grep -v '^loss_computer\.' | head -5)
+  if [ -n "${BAD:-}" ]; then
+    echo "LOAD_ASSERT_FAIL: 非 loss_computer 的主干键缺失，权重文件不对或转换丢键"
+    echo "$BAD" | sed 's/^/       /'
+    kill -TERM $TRAIN 2>/dev/null; sleep 5; kill -KILL $TRAIN 2>/dev/null
+    exit 1
+  fi
+  echo "  ✅ missing 全部是 loss_computer.*"
+fi
+if tail_new | grep -aqE "unexpected_keys=\['[^']" ; then
+  echo "LOAD_ASSERT_FAIL: 出现 unexpected_keys（转换不该引入新键）"
+  tail_new | grep -aE "unexpected_keys=" | head -2
+  kill -TERM $TRAIN 2>/dev/null; sleep 5; kill -KILL $TRAIN 2>/dev/null
+  exit 1
+fi
+
 if tail_new | grep -aq "Resumed optimizer and lr_scheduler from"; then
   echo "RESET_ASSERT_FAIL: reset_training_state 未生效"
   kill -TERM $TRAIN 2>/dev/null; sleep 5; kill -KILL $TRAIN 2>/dev/null
