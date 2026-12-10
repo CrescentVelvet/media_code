@@ -16,9 +16,11 @@
 | 41 | 划分+评测清单（`mvp/`，本机） | 训练 86 / 测试 Cooper 4 / 诊断 2（含在 86 内）+ `ue_eval_views.json` | ✅ 已写+本机跑通（4 case 各 10 输入+2 内插，跨段覆盖、输入 min 距 0.08~0.21） |
 | 42 | 全量体检（`mvp/`，本机） | 逐 case 统计 + §6.3 深度抽样，出 `ue_split_report.csv` | ✅ 已写+本机跑通（90 OK / 0 FAIL；非相邻重合为环/同轨设计，仅相邻重合判 FAIL） |
 | 52 | 数据上传（`canada_h100/`，WSL rsync） | images+cameras（跳过 depths，实测 **~23GB**：16,489 张 2048² JPG ≈ 1.4MB/张）→ `datasets/ue_20261208_91/`；三段 raw/converted/weights | ✅ 已写 ▶ 传输中（链路拥塞，见 §9 注） |
-| 53 | 环境体检（`canada_h100/`） | mvp env verify-only（含 gsplat 定制签名/sh_cuda/VGG/lpips/GPU 最小渲染反向） | ✅ 已写 ⬜ 未跑（待峰哥在服务器执行） |
+| 53 | 环境体检（`canada_h100/`） | mvp env verify-only（含 gsplat 定制签名/sh_cuda/VGG/lpips/GPU 最小渲染反向） | ✅ 已跑通（2026-12-10，环境全过；lpips 探测 bug 已修） |
+| 53b | 官方仓补丁提交 | MVP 仓 5 个 `[stage1-repro]` 改动单独 commit + `PATCH_NOTES.md`（§5.3） | ⬜ 待提交 |
+| 前置2 | slurm 失联 | 全部改裸跑（`torchrun`）；**8 卡实测全空闲** | ✅ 已确认（54/55/56 改 `.sh`） |
 | sanity | A0 本机 sanity | WSL 3090，训练诊断 case 推理（§6.1 两层验证） | ⬜ 未跑 |
-| 54 | 冒烟 job（`canada_h100/`） | 功能段（1~2 卡 `stop_steps=100` + step-0 对照 + 实测 ckpt 大小）+ 吞吐段（8 卡短程跨 epoch） | ⬜ 未写 |
+| 54 | 冒烟（`canada_h100/`，裸跑） | 功能段（1~2 卡 `stop_steps=100` + step-0 对照 + 实测 ckpt 大小）+ 吞吐段（8 卡短程跨 epoch） | ⬜ 未写 |
 | A1 | DL3DV 对照臂（55 提交） | 纯 DL3DV 续训，20K 步 / lr 5e-6 / 16 输入 / gs=4 / `freeze_prev`（§5） | ⬜ 未跑 |
 | A2 | **UE 增训臂（主命题，55 提交）** | 纯 UE 86 case / 15,765 帧，同 A1 配方；固定 20K 终点 EMA | ⬜ 未跑 |
 | A0 | baseline 臂（随 56 评测） | `mvp.pt` 原权重，不训练 | ⬜ 未跑 |
@@ -246,6 +248,26 @@
 
 ---
 
+## 5.3 官方仓补丁（`/data/00950754/repos/MVP`，**A1/A2 依赖，必须保留**）
+
+> 实测 2026-12-10：官方仓 HEAD `a2030d4` 上有 **5 个未提交修改**，带 `[stage1-repro]` / `[stage1c-w5]` 标记，来自 FineSplat Stage-1 复现期修的 bug。**这些不是脏数据**——其中 3 项直接决定本实验能不能正确跑。已单独提交到 MVP 仓（附 `PATCH_NOTES.md` 说明来源），A1/A2 与 FineSplat 共用同一份代码状态。
+
+| # | 文件 | 改动 | 对本实验的影响 |
+|---|---|---|---|
+| 1 | `training_utils.py` | `auto_resume_job(..., ema=None)` 新增 EMA 参数，`reset_training_state=false` 时恢复 ckpt 内 EMA；**加载 ckpt 失败/初始化文件缺失不再静默回退**（原版 `except:` 后打印一行就返回随机初始化）；`except:` 收窄为 `except Exception:` | **必须**。不加则「断点恢复」与「首次增训」无法区分，且 silent fallback 会让续训等价性失效而无人察觉（正是 §4.1 要防的假通过） |
+| 2 | `train_stage3.py` | 新增 `training.stop_steps` 配置；`total_forward_limit` 截断；`training_done` 标志退出外层 `for epoch in range(1000000)`；`cur_train_step>0` 时才 `update_ema(decay=0)`，resume 时保留恢复的 EMA | **必须**。`stop_steps` 是冒烟模式（100 更新）的唯一实现方式；`training_done` 修掉原版「到步数只退内层、外层空转」（记忆里已记的坑）；EMA 保护保证 resume 不从 model 重建 |
+| 3 | `data/dl3dv_train.txt` | 从 9995 行**相对路径**（指向不存在的 `dl3dv_undistort_hr/`）改为 10347 行**绝对路径**（真实存在的 `/data/sata/00950754/dl3dv/dl3dv_480_fs/train/`） | **必须**。A1 臂的数据来源，不改则 A1 一行都读不到 |
+| 4 | `data/dataset.py` | `resize_and_crop` 新增 `square_crop` 参数与中心裁逻辑；`process_frames` 在 `square_crop=true` 时按 patch 倍数缩放再裁 | **不启用**。本实验 `square_crop: false`，走原 `cv2.resize` 直接拉伸（§6.1 口径）。改动存在但不生效，**与 §6 口径严格一致** |
+| 5 | `model/mvp.py` | stage1 的 `PropeDotProductAttention` 从硬编码 `patches_x=30/patches_y=16/480x256` 改为按 `resize_w//(patch_size*2)` 参数化 | **无影响**。仅 `training.train_stage == 1` 分支执行；本实验 `train_stage: 3` |
+
+**对 A1/A2 的口径约束（写入 §4.1 的三模式断言）**：
+
+- 「首次增训」必须 `reset_training_state: true`，且初始化 ckpt 要含 `checkpoint["model"]` 键 —— **`mvp.pt` 顶层只有 `['ema']`**（162 张量），直接喂会 KeyError。43 号负责把 `ema` 转成模型可用的初始状态（详见 §6.0 43 行）。
+- 「断点恢复」必须 `reset_training_state: false`，日志**应出现** `Resumed optimizer and lr_scheduler` + `Resumed EMA`；缺失则补丁 1 未生效或 ckpt 结构不符，须停止排查。
+- 补丁 4 保持禁用；若后续要试 `square_crop: true`，等于同时改了预处理口径，不能与本次 A0/A1/A2 结果横向比较。
+
+---
+
 ## 6. 脚本编排（按 AGENTS.md 纪律分层）
 
 > ⚠️ 编号分两段、互不冲突：**`mvp/` 通用层用 40~44b**（30~34 已被 DEPTH_EXPERIMENT 规划占用）；**`canada_h100/` 蓝区薄壳用 52~56**（现有最大编号 51）。
@@ -266,13 +288,19 @@
 
 ### 6.0a `canada_h100/` 蓝区薄壳（只在蓝区 H100 运行）
 
+> ⚠️ **2026-12-10 实测：蓝区 slurm 完全不可用，全部改为裸跑。** `sbatch`/`srun`/`squeue`/`sinfo` 一律报 `resolve_ctls_from_dns_srv: Unknown host` / `DNS SRV lookup failed`（controller 失联，`/etc/slurm/` 无 `slurm.conf`，走 `hi-region.lua` 外部配置），管理员确认**短期内均关闭**。
+>
+> 同时实测 **8 张 H100 全部 0 MiB 空闲**（FineSplat 已结束），**卡位不再是约束**——裸跑无排队代价，直接用 `torchrun` 起 N 卡。
+>
+> ∴ 54/55/56 的 `.bash` sbatch 头全部作废，改为**可直跑的 `.sh`**：不自带 `#SBATCH`、不做 `squeue` 等待、由运行者 `bash xx.sh` 直接起；脚本内用 `NPROC`/`GPUS` 变量控制卡数，退出码即状态。**保留 `nvidia-smi` 占用预检**（裸跑没有调度器保护，抢别人的卡就是事故）。
+
 | 脚本 | 作用 | 关键坑 |
 |---|---|---|
 | `52_ue_upload.sh` | 数据上传（**在 WSL 里跑**，仿 `13_rsync_dataset.sh`） | 源 `/mnt/d/dataset/训练数据/UE-20261208-91组/` → 目标 **`/data/sata/00950754/datasets/ue_20261208_91/`（SATA HDD，110T 余 102T；DL3DV 本来就在 SATA，HDD dataloader 是既有惯例，峰哥 2026-12-09 定）**；**只传 images + cameras.json + info.json，跳过 depths**（实测 **~23GB**（16,489 张 2048² JPG ≈ 1.4MB/张），省 ~60%）；断点续传 `--partial-dir` + 重试退避 + dry-run 对拍；之后**补传 40/41 产物**（opencv_cameras.json + 清单，几 MB）；`mvp.pt` 传 SSD `/data/00950754/model/mvp/mvp.pt`（`model/<algo>/` 惯例，~965MB）。✅ 峰哥 2026-12-09 定：蓝区第一批 `/data/00950754/datasets/ue53_portrait/`（53 组，实测 114G / 53 case）**格式已改版作废，删除**（SSD `/data` 已用 95%、余 197G）。删除是写操作，**由用户手动执行**（蓝区纪律：AI 只跑只读命令）；旧批与本批格式不兼容，无并存/复用价值 |
 | `53_mvp_env_verify.sh` | mvp env 体检（**verify-only，缺项即明确失败；修复另设步骤，不顺手改共用环境**） | 蓝区 `envs/mvp` 已存在（实测 torch 2.4.1+cu121，38 号 PYTRAIN 复用过）。检查项：torch 版本、`sh_cuda`/`mvp_cuda` CUDA 扩展 import、omegaconf、GPU 可见性；**定制 `gsplat.rasterization` 的 `sh_degree_opacity` 接口签名断言**（`model/mvp.py:94` 依赖，普通 gsplat 能 import 不代表该接口可用——实测蓝区 fork 有，但体检必须显式断言）+ 最小 CUDA 渲染/反向冒烟；**VGG `imagenet-vgg-verydeep-19.mat` 预置检查**（perceptual loss，`model/loss.py:37` 按 CWD 相对路径读取，缺则 wget）；评测 `lpips` 包（`metric_utils.py:45`）。缺项即失败并列出清单 |
-| `54_mvp_ue_smoke_job.bash` | sbatch 冒烟（**两段：功能 + 吞吐**） | **#SBATCH 头必须先于任何 shell 命令**（17 号教训）。**功能段（1~2 卡，只覆盖机制）**：A2 数据 `stop_steps=100` 工程检查（实际 batch/梯度/EMA/保存恢复/数值有限）+ step-0 三臂对照（§4.1：键逐项一致、EMA 初始化、torch.load 读 `checkpoint['ema']` 而非 `'model'`）+ **保存一次完整 ckpt 实测大小**（喂给 55 容量预算）。**吞吐段（8 卡短程、跨多个 epoch，A1/A2 数据路径都要查）**：86 case / 8 卡 / batch 4 / `drop_last=True` ≈ **每 epoch 仅 2 个训练 step**；loader 未开 `persistent_workers`（`data/__init__.py:58`）会反复重建 worker；日志计时从取到 batch 后才开始（`train_stage3.py:152`），**不含取数等待/worker 启动**——必须实测端到端吞吐、数据等待、保存耗时，再决定是否改 worker 生命周期；**不能仅凭「DL3DV 也放 SATA」认定吞吐没问题** |
-| `55_mvp_ue_train_job.bash` | sbatch 正式（8 卡，A1/A2 两次提交串行） | preflight（repo/env/数据清单行数/`mvp.pt` 哈希/yaml 语义断言/ema→model 初始化适配）→ 调用 `mvp/43_train_ue.sh`；SIGTERM 转发、日志基线行断言、收尾核验 → `run_status_ue_<arm>.txt`。**⚠️ ckpt 容量不得按 ~1G/个推理权重估算**：训练 ckpt = model + EMA + AdamW 状态 + scheduler + 训练专用 loss 模块（`train_stage3.py:235-242`），仅 model+EMA 两份已 ~2G/个、含 optimizer 估算 **~4G/个**，20 保存 × 2 臂 ≈ **160G 量级**——54 冒烟保存一次完整 ckpt 实测大小后，再按 实测大小 × 保留数量 + 执行时实际 `df` 余量 定落点（SSD 优先 `/data/00950754/model/mvp_ue/<arm>/`，SATA 兜底）；删除 ue53 后的余量也须以执行时实测为准，不预写「够用」。日志/评测产物落 SATA `/data/sata/00950754/mvp_ue/` |
-| `56_mvp_ue_eval_job.bash` | sbatch 评测（A0/A1/A2 三臂一次跑） | UE 榜（`44`，4/4 case × 每例 10+2 视角）+ 海思榜（`44b`，34/34）；结果身份校验（权重/配置/清单哈希一致），缺例或失败即停止汇总 |
+| `54_mvp_ue_smoke.sh` | **裸跑**冒烟（**两段：功能 + 吞吐**） | 无 `#SBATCH`、不等队列，`bash 54_mvp_ue_smoke.sh` 直接起；起前 `nvidia-smi` 预检目标卡空闲（裸跑无调度器保护）。**功能段（1~2 卡，只覆盖机制）**：A2 数据 `stop_steps=100` 工程检查（实际 batch/梯度/EMA/保存恢复/数值有限）+ step-0 三臂对照（§4.1：键逐项一致、EMA 初始化、torch.load 读 `checkpoint['ema']` 而非 `'model'`）+ **保存一次完整 ckpt 实测大小**（喂给 55 容量预算）。**吞吐段（8 卡短程、跨多个 epoch，A1/A2 数据路径都要查）**：86 case / 8 卡 / batch 4 / `drop_last=True` ≈ **每 epoch 仅 2 个训练 step**；loader 未开 `persistent_workers`（`data/__init__.py:58`）会反复重建 worker；日志计时从取到 batch 后才开始（`train_stage3.py:152`），**不含取数等待/worker 启动**——必须实测端到端吞吐、数据等待、保存耗时，再决定是否改 worker 生命周期；**不能仅凭「DL3DV 也放 SATA」认定吞吐没问题** |
+| `55_mvp_ue_train.sh` | **裸跑**正式（8 卡，A1/A2 两次串行） | 无 `#SBATCH`；preflight（repo/env/数据清单行数/`mvp.pt` 哈希/yaml 语义断言/ema→model 初始化适配/`nvidia-smi` 空卡确认）→ 调用 `mvp/43_train_ue.sh`；日志基线行断言、收尾核验 → `run_status_ue_<arm>.txt`。裸跑要点：**用 `nohup`+`setsid` 或 `tmux` 托管**（SSH 断开不能杀训练）；记录 PID 到 `run.pid` 便于停；SIGTERM 手动转发。**⚠️ ckpt 容量不得按 ~1G/个推理权重估算**：训练 ckpt = model + EMA + AdamW 状态 + scheduler + 训练专用 loss 模块（`train_stage3.py:235-242`），仅 model+EMA 两份已 ~2G/个、含 optimizer 估算 **~4G/个**，20 保存 × 2 臂 ≈ **160G 量级**——54 冒烟保存一次完整 ckpt 实测大小后，再按 实测大小 × 保留数量 + 执行时实际 `df` 余量 定落点（SSD 优先 `/data/00950754/model/mvp_ue/<arm>/`，SATA 兜底）；删除 ue53 后的余量也须以执行时实测为准，不预写「够用」。日志/评测产物落 SATA `/data/sata/00950754/mvp_ue/` |
+| `56_mvp_ue_eval.sh` | **裸跑**评测（A0/A1/A2 三臂一次跑） | 无 `#SBATCH`；UE 榜（`44`，4/4 case × 每例 10+2 视角）+ 海思榜（`44b`，34/34）；结果身份校验（权重/配置/清单哈希一致），缺例或失败即停止汇总 |
 
 ### 6.1 `w2c` 二次求逆陷阱（最高优先级，写代码前再读一遍）
 
