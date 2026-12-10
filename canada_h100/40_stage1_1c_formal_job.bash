@@ -87,8 +87,19 @@ grep -q "gaussians_per_patch" "$REPO2X/src/model/model.py" || \
 echo "  OK 2Xplat 代码与环境齐备"
 
 # ---------- ② 1-b 85K 起点权重（硬前置，缺则不启动） ----------
-INIT=$CK1B/ckpt_000000000085000.pt
-[ -f "$INIT" ] || fail "缺 1-b 85K 衔接权重: $INIT（1-b 尚未跑到 85K 或未落盘）"
+# ⚠️ ckpt 文件名是 **16 位补零**（ckpt_%016d.pt）：85000 → ckpt_0000000000085000.pt。
+#    原先写成 15 位的 ckpt_000000000085000.pt，路径必然不存在，1-c 会直接 PREFLIGHT_FAIL
+#    （2026-12-10 实测踩到；同款坑 1-a 时也踩过「14 位全 MISSING」）。
+#    这里保留 16 位直写，再加 glob 兜底，避免以后再靠数零。
+INIT=$CK1B/ckpt_0000000000085000.pt
+if [ ! -f "$INIT" ]; then
+  INIT=$(ls -1 "$CK1B"/ckpt_*00085000.pt 2>/dev/null | sort | tail -1)
+fi
+[ -f "$INIT" ] || fail "缺 1-b 85K 衔接权重（找过 $CK1B/ckpt_0000000000085000.pt 与 ckpt_*00085000.pt）：1-b 尚未跑到 85K 或未落盘"
+case "$(basename "$INIT")" in
+  *85000.pt) : ;;
+  *) fail "起点权重文件名不含 85000，接错 ckpt: $INIT" ;;
+esac
 SZ=$(du -h "$INIT" | cut -f1)
 echo "  起点权重: $INIT ($SZ)"
 
@@ -261,9 +272,28 @@ WANDB_MODE=offline OMP_NUM_THREADS=12 \
   -m src.commands.train --config "$YAML/1c.yaml" >> "$LOG" 2>&1 &
 TRAIN=$!
 
+# ---- 自动评测能力探测（1-c 与 1-a/1-b 不同，评测栈可能根本不支持） ----
+# 1-c 的模型类是 src.model.model.TwoExpertModel（2Xplat 仓 / twoxplat env），
+# 而 50/51 号评测栈是 **MVP 专用**：50 号经 evaluate_stage1_native.build_model() 构建模型，
+# 它 sys.path 插 MVP 仓、os.chdir 到 MVP 仓找 imagenet-vgg mat、并依赖 MVP 的
+# mvp_cuda / gsplat 扩展；ckpt 键集合也与 TwoExpertModel 不同（52 号 check_ckpt_against
+# 会直接 CKPT_MISMATCH）。所以对 1-c 调用 51 号是**必然失败**的。
+# ⚠️ 必须先探测再决定，**绝不能留一个看似在跑、实际每轮都失败的循环** ——
+#    1-b 的 watchdog 静默死了 27 小时才被发现，同一类"假运行"不能再犯第二次。
+CTX_EVAL_OK=0
+grep -q "TwoExpertModel" "$FSDIR/50_eval_context_fit.py" 2>/dev/null && CTX_EVAL_OK=1
+
 # watchdog：每 10 分钟增量评测新 1K ckpt（卡 0，余量不足则跳过）
 # 1-c 每 1000 步存一次，5 份 ckpt，共评 5 次，比 1-a/1-b 轻得多。
 watchdog() {
+  if [ "$CTX_EVAL_OK" != "1" ]; then
+    echo "[watchdog] $(date -Is) ⚠️ 自动评测不可用，本次不启动评测循环。"
+    echo "[watchdog]   原因：50/51 号是 MVP 专用评测栈（build_model 硬依赖 MVP 仓 + mvp_cuda/gsplat），"
+    echo "[watchdog]         构造不出 1-c 的 TwoExpertModel，ckpt 键集合也不匹配。"
+    echo "[watchdog]   影响：1-c 的 5 份 ckpt 不会被自动评测，需训练结束后用官方入口人工评。"
+    echo "[watchdog]   训练本身不受影响。"
+    return 0
+  fi
   sleep 600
   while kill -0 $TRAIN 2>/dev/null; do
     FREE=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -i 0 2>/dev/null || echo 0)
@@ -309,7 +339,9 @@ CKPTS=$(ls "$CK"/ckpt_*.pt 2>/dev/null | wc -l)
 OOM=$(grep -c "CUDA out of memory" "$LOG" 2>/dev/null || echo 0)
 NAN=$(grep -c "NaN or Inf loss detected" "$LOG" 2>/dev/null || echo 0)
 HAS5K=0
-[ -f "$CK/ckpt_0000000000005000.pt" ] && HAS5K=1
+# 16 位补零文件名（同 ② 的坑），用 glob 兜底
+ls "$CK"/ckpt_*00000005000.pt >/dev/null 2>&1 && HAS5K=1
+ls "$CK"/ckpt_0000000000005000.pt >/dev/null 2>&1 && HAS5K=1
 
 echo "trainer rc=$RC"
 echo "终步=$STEPS 期望=$TARGET ckpt数=$CKPTS 5K在位=$HAS5K"
@@ -324,11 +356,20 @@ echo "job=${SLURM_JOB_ID:-direct} rc=$RC steps=$STEPS saved=$CKPTS ckpts=$CKPTS 
 echo "$STATUS rc=$RC steps=$STEPS ckpts=$CKPTS has5k=$HAS5K oom=$OOM nan=$NAN"
 
 # ---------- 收尾：补评剩余 ckpt ----------
+# 与 watchdog 同一个能力门：评测栈不支持 1-c 时**明确跳过并说明**，
+# 不要让它跑一遍必然失败的流程、在日志里刷一堆 CKPT_MISMATCH 后还显示"已完成"。
 echo ""
 echo "===== [3] 收尾补评 $(date -Is) ====="
-CUDA_VISIBLE_DEVICES=0 SKIP_DONE=1 STABLE_CHECK=1 \
-  CKPT_DIR="$CK" OUT="$EVAL_OUT" \
-  bash "$MC/canada_h100/51_stage1_ctxfit_all_job.bash" 2>&1 | tail -30
+if [ "$CTX_EVAL_OK" = "1" ]; then
+  CUDA_VISIBLE_DEVICES=0 SKIP_DONE=1 STABLE_CHECK=1 \
+    CKPT_DIR="$CK" OUT="$EVAL_OUT" \
+    bash "$MC/canada_h100/51_stage1_ctxfit_all_job.bash" 2>&1 | tail -30
+else
+  echo "⏭️  跳过：50/51 号评测栈是 MVP 专用，无法评测 1-c 的 TwoExpertModel。"
+  echo "    1-c 的 ckpt（$CK）需用 2Xplat 官方入口人工评："
+  echo "      cd $REPO2X && $PY2X -m src.commands.eval --config $YAML/1c.yaml --ckpt <ckpt 路径>"
+  echo "    （具体子命令以 2Xplat src/commands/ 下的实现为准，本脚本不代劳）"
+fi
 
 echo ""
 echo "1-c 产物: $CK"
