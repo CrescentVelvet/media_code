@@ -356,6 +356,34 @@ mvp.pt 的 31 维/高斯：
 降成 SH0 后变成**视角无关的不透明度**。对 3DGS 而言这是常见的简化（1-b/1-c 就是
 `opacity_degree=0`），但它确实丢掉了掠射角下的通透感。
 
+**`mvp.pt` 顶层只有一个键：`ema`。** 服务器实测 `list(ck) == ['ema']`（162 个张量），
+没有 `model`、没有 `optimizer`、没有步数。这对 9 号脚本有直接影响：
+
+- 落盘必须产出 `{"model":..., "ema":...}` 两份（训练读 `model`、50 号评测读 `ema`），
+  而源头只有一份 → **把 EMA 权重复制成两份**，并在 `.meta.json` 里写
+  `ema_copied_to_model: true` 留痕。语义是「以 EMA 权重作初始化」，无信息损失。
+- ⚠️ 9 号脚本初版写成 `payload = {"model": new["model"], ...}`，对这份文件
+  直接 `KeyError: 'model'`。**已在服务器真跑时暴露并修复**（抽成 `build_payload`
+  纯函数 + 补单测覆盖四种容器）。
+
+**降阶的实际信息损失可以量化，且比直觉小得多**（服务器实测 `mvp.pt` ema 权重）：
+
+| 量 | 实测值 | 说明 |
+|---|---|---|
+| `mean|DC|` | 0.1515 | 单个 DC 系数的平均绝对值 |
+| `mean|HIGH|` | 0.0678 | 8 个高阶系数**各自的**平均绝对值 |
+| 单系数比 | DC 是每个高阶的 **2.24×** | 按均值比，DC 明显占优 |
+| **求和口径** | 高阶占总 opacity L1 的 **78.2%** | ⚠️ **这是假象**：8 个系数对 1 个，求和自然放大 8 倍 |
+| 每高斯高阶 L2 范数 | mean 0.242 / p99 0.713 / max 1.158 | |
+| **α 最大变化**（8 个系数全部同向落在基函数峰值 1.09 上，**物理上不可达**） | mean 0.011 / p99 0.028 / **max 0.043** | **无一个高斯 > 0.05** |
+
+结论：**「丢掉 78.2% 的 opacity 能量」这句话不能直接用**——它是 8:1 求和比的产物。
+按 α 的实际影响算，即使取不可达的最坏同向叠加，α 变化上界也只有 0.043，
+没有任何高斯超过 0.05。**这为 `opacity_degree=0` 提供了量化依据，而不是一句「常见简化」。**
+
+（α 口径：`α = sigmoid(0.2821 × (dc + bias))`，bias 加在 SH **DC** 上而不是
+sigmoid 之前，bias=-2 → α≈0.363，不是 sigmoid(-2)=0.119。已单测锁死。）
+
 **⚠️ 但「转换写没写对」不能用 PSNR 判断。** 初稿写「step-0 PSNR 低于某阈值即
 说明转换或 bias 有问题」——**这不可靠**：降阶损失、分辨率变化、视角数变化、
 `square_crop` 变化、`group_size` 变化全都会让 PSNR 掉，无法从最终 PSNR 反推
@@ -1198,9 +1226,9 @@ else:                          verdict = "两者接近（+%.2f dB）→ 偏 A...
 | 7 | `finesplat/configs/stage1/exp448_p8_10v.server.yaml` | 动态桶格式完整配置（173 行） | ✅ |
 | 7b | `finesplat/01f_check_exp448_config.py` | 配置语义断言 **40 项**（防 yaml 静默失效） | ✅ 本机自测 |
 | 8 | `finesplat/01d_check_self_consistency.py` | 真实 batch 断言 `sorted(input_indices)==sorted(target_indices)`，字段名自动识别 | 🔧 需 torch + 真数据 |
-| 9 | `finesplat/mvp_pt_to_p8_op0.py` | `mvp.pt` → opacity 9→1 的**独立转换**，产出可被 `train_stage3` 与 `50` 同时加载的权重 + `.meta.json` | ✅ **本机 35 项断言全绿**（`test_mvp_pt_to_p8_op0.py`，WSL mvp env）；真转换需 `mvp.pt` |
-| 10 | `canada_h100/43_exp448_smoke_job.bash` | 200 步冒烟：测 s/step 与显存峰值，回填 §5.3 | 🔧 已写完，需服务器 |
-| 11 | `canada_h100/44_exp448_formal_job.bash` | 正式 85K：含 01d 硬门、batch 由 43 号实测决定 | 🔧 已写完，需服务器 |
+| 9 | `finesplat/mvp_pt_to_p8_op0.py` | `mvp.pt` → opacity 9→1 的**独立转换**，产出可被 `train_stage3` 与 `50` 同时加载的权重 + `.meta.json` | ✅ **服务器真 `mvp.pt` 跑通**（dry + 真转 + `--check-only`）；单测 **43 项**全绿。修了「只有 ema 时 `KeyError`」的真 bug |
+| 10 | `canada_h100/43_exp448_smoke_job.bash` | 200 步冒烟：测 s/step 与显存峰值，回填 §5.3 | 🔧 已写完，前置门本机验过；训练本体需服务器 |
+| 11 | `canada_h100/44_exp448_formal_job.bash` | 正式 85K：含 01d 硬门、batch 由 43 号实测决定 | 🔧 已写完，前置门本机验过；训练本体需服务器 |
 | 12 | `canada_h100/45_exp448_report.sh` | 进度查看（含 5K 阶段验收判定） | 🔧 已写完，本机跑到日志缺失即正确退出 |
 | 12b | `canada_h100/46_exp448_eval_job.bash` | **10v 自一致增量评测**（44 号 watchdog 调它） | 🔧 已写完，前置门本机三分支均验证 |
 | 13 | `finesplat/test_mvp_offset_conversion.py` | 补 `(368, gpp16)` 与 `(1472, gpp64)` 用例；`FakeSelf` 参数化 | 🔧 语法通过，本机无 torch 未执行 |
@@ -1239,24 +1267,61 @@ wsl → ~/miniconda3/envs/mvp/bin/python finesplat/test_mvp_pt_to_p8_op0.py
   ✅ [5] 像素内区分（4 像素 × 23 维按 (像素, 偏移) 对齐）
   ✅ [6] alpha_stats：DC=0 时 α=0.362579 = sigmoid(0.2821×-2)，与错误算法 sigmoid(-2)=0.119 相差 >0.2
   ✅ [7] 误用防护：92 行权重被拒且给出可操作原因
-  35 项全过，rc=0
+  ✅ [8] build_payload：只有 ema / 只有 model / 两者都有 / 空与未知键
+  43 项全过，rc=0
 ```
 
-**必须说清的边界**：以上全部是**不占 GPU 的本机验证**。
+### 8.1.1 服务器实跑记录（2026-12-10，真实 `mvp.pt`）
+
+在本机验证之外，服务器上已经跑过**真实权重**这一步，结论如下（可复查）：
+
+```bash
+# 环境：/data/00950754/envs/mvp/bin/python  →  Python 3.11.18
+# 权重：/data/00950754/model/mvp/mvp.pt     →  921 MiB
+#       sha256 = 85538e64b6d0babf452f1659546aa5e4523f322ba02b9ea9c2e53335a96157dc
+
+python3 finesplat/mvp_pt_to_p8_op0.py --src .../mvp.pt --dry
+  ✅ 源顶层键: ['ema']（只有 ema！）
+  ✅ gaussian_decoder.1.weight = (1984,1024) → patch_side=8, opacity_dim=9
+  ✅ 切分 (1984,1024) → (1472,1024)
+  ✅ 前缀 0..21 全量逐元素相同；DC 逐像素相同；高阶不同 7/7
+  ✅ 转换后 α: mean=0.3626 std=0.0106 p01=0.344 p50=0.362 p99=0.382
+     （<0.01: 0.00%  >0.99: 0.00% —— 无退化到全透明/全不透的迹象）
+
+python3 finesplat/mvp_pt_to_p8_op0.py --src .../mvp.pt --out .../ckpt_mvp_p8_op0.pt
+  ❌ 初版在这里 KeyError: 'model'（见 §2.5，已修复）
+```
+
+**⚠️ 命令行参数与早期草稿不同**：实际是 `--dry` / `--check-only`，
+不是 `--dry-run` / `--verify`；也没有 `--config`（`opacity_bias` 由 `--opacity-bias`
+给，默认 -2.0）。文档旧段落若写 `--dry-run` 一律以本节为准。
+
+**这轮还实测澄清了两个数**：
+
+1. **「高阶占 opacity L1 的 78.2%」不是「丢了 78% 的信息」** —— 8 个高阶对 1 个 DC，
+   求和口径天然放大 8 倍。按单系数均值，DC 是高阶的 **2.24×**。按 α 实际影响算，
+   即使取不可达的最坏同向叠加，**α 变化上界只有 0.043，无一个高斯超过 0.05**。
+2. **`mvp.pt` 顶层只有 `ema`**（162 个张量，无 `model` / 无 `optimizer` / 无步数），
+   落盘必须把 EMA 复制成 `model`+`ema` 两份。
+
+**必须说清的边界**：以上全部是**不占 GPU 的本机验证 + 不占 GPU 的权重转换**。
 `test_mvp_offset_conversion.py`（需 torch）、`01d`（需真 batch）、
-`01e --full`（需 mvp_cuda）、`23 --verify`（需 480P zip）、
-`23 --verify-cross-scale`（需 960P zip）、`mvp_pt_to_p8_op0.py --dry`（需真 `mvp.pt`）
-**都还没跑过**，不能声称已验证。
+`01e --full`（需 mvp_cuda + gsplat 渲染）、`23 --verify`（需 480P zip）、
+`23 --verify-cross-scale`（需 960P zip）**都还没跑过**，不能声称已验证。
+**尤其 `01e --full` 才是「render 逐位等价」的唯一证据，9 号脚本不能替代它。**
 
 43/44/46 号三个作业脚本**只验证了「前置门在错误条件下会停」**：
 本机用假路径跑到 `PREFLIGHT_FAIL` 即退出；46 号另外用真配置 + 假 fixture 验了三条分支
 （配置口径不符 → 拒；清单与 fixture 不一致 → 拒；数据目录缺 → 拒）。
 **训练本体、显存、步速、评测数值全部未验证**，必须在服务器上跑才知道。
 
+**数据现状（已核实）**：`DL3DV-ALL-960P` 完整在位（2.8T / 10581 zip / 12 个分档目录），
+`/data/sata` 余量 102T；但**转换产物 `dl3dv_960_fs` 还不存在**，第 1 步必须先跑 23b。
+
 ### 8.2 执行顺序与门禁
 
 ```
-0（本机自测 7 项，全绿才往下）+ 9 号单测（WSL mvp env，35 项）
+0（本机自测 7 项，全绿才往下）+ 9 号单测（43 项，本机 WSL / 服务器都跑）
   → 1（数据转换，train + test 两套）
   → 1b 检查 train/test 无交集（23b 自动做，非零退出即停）
   → 2（位姿对拍：960P vs 480P 同场景 w2c 应逐位相同）
@@ -1329,6 +1394,10 @@ python finesplat/mvp_pt_to_p8_op0.py --dry         # 先干跑看形状/α 分�
 python finesplat/mvp_pt_to_p8_op0.py \
     --src /data/00950754/model/mvp/mvp.pt \
     --out /data/sata/00950754/stage1_exp448/ckpt_mvp_p8_op0.pt
+python finesplat/mvp_pt_to_p8_op0.py \
+    --out /data/sata/00950754/stage1_exp448/ckpt_mvp_p8_op0.pt --check-only
+#    ↑ 事后复核已落盘文件（形状/键/抽检）；与 --dry 不同，它不信源头而信产物
+#    产出旁边有 .meta.json，须含 "ema_copied_to_model": true（mvp.pt 只有 ema）
 python finesplat/01e_check_opacity_equiv.py --full \
     --mvp-repo /data/00950754/repos/MVP \
     --ckpt /data/00950754/model/mvp/mvp.pt \
