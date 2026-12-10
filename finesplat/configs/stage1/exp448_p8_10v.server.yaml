@@ -80,6 +80,21 @@ data:
   # 960P 转换产物（23b_prepare_dl3dv_960.py --subset train）
   # ⚠️ 必须是 dl3dv_960_fs，**不得与 480P 的 dl3dv_480_fs 混用**：
   #    场景 ID 两套相同，混放会静默读到 images_8 而非 images_4。
+  #
+  # 🔴 data_path 要的是「**相机 json 路径清单**」，一行一个 opencv_cameras.json
+  #    的绝对路径（或相对本清单所在目录的相对路径）。依据 data/dataset.py:49-57：
+  #      data_path_text = config.data.data_path
+  #      data_folder = data_path_text.rsplit('/', 1)[0]
+  #      逐行 readlines()，非绝对路径则拼成 os.path.join(data_folder, line)
+  #    而 `dl3dv_960_fs/train_scenes.txt` 里是 **scene_id**（一行一个），
+  #    指过去会让每一行 open() 都失败。
+  #    ⇒ 正确做法（方案 §8.4 第 3 步）：
+  #      cd dl3dv_960_fs
+  #      awk -v p="$PWD" '{print p"/train/"$0"/opencv_cameras.json"}' \
+  #          train_scenes.txt > exp448_train_json.txt
+  #      data_path: "/data/sata/00950754/dl3dv/dl3dv_960_fs/exp448_train_json.txt"
+  #    ⚠️ 下面的值**是错的占位**，提交作业前必须改成展开后的 json 清单：
+  #    43/44 号 preflight 会检查首行是否以 .json 结尾，指错会直接 fail（故意如此）。
   data_path: "/data/sata/00950754/dl3dv/dl3dv_960_fs/train_scenes.txt"
 
   # 严格自重建的关键：target 也用 uniform，与 input 走同一条 linspace 路径

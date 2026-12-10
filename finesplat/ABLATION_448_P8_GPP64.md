@@ -1198,10 +1198,11 @@ else:                          verdict = "两者接近（+%.2f dB）→ 偏 A...
 | 7 | `finesplat/configs/stage1/exp448_p8_10v.server.yaml` | 动态桶格式完整配置（173 行） | ✅ |
 | 7b | `finesplat/01f_check_exp448_config.py` | 配置语义断言 **40 项**（防 yaml 静默失效） | ✅ 本机自测 |
 | 8 | `finesplat/01d_check_self_consistency.py` | 真实 batch 断言 `sorted(input_indices)==sorted(target_indices)`，字段名自动识别 | 🔧 需 torch + 真数据 |
-| 9 | `finesplat/mvp_pt_to_p8_op0.py` | `mvp.pt` → opacity 9→1 的**在线转换**（目前由 01e `--full` 内含；独立脚本待写） | ⬜ 未写 |
-| 10 | `canada_h100/43_exp448_smoke_job.bash` | 200 步冒烟 | ⬜ 未写 |
-| 11 | `canada_h100/44_exp448_formal_job.bash` | 正式 85K | ⬜ 未写 |
-| 12 | `canada_h100/45_exp448_report.sh` | 进度查看 | ⬜ 未写 |
+| 9 | `finesplat/mvp_pt_to_p8_op0.py` | `mvp.pt` → opacity 9→1 的**独立转换**，产出可被 `train_stage3` 与 `50` 同时加载的权重 + `.meta.json` | ✅ **本机 35 项断言全绿**（`test_mvp_pt_to_p8_op0.py`，WSL mvp env）；真转换需 `mvp.pt` |
+| 10 | `canada_h100/43_exp448_smoke_job.bash` | 200 步冒烟：测 s/step 与显存峰值，回填 §5.3 | 🔧 已写完，需服务器 |
+| 11 | `canada_h100/44_exp448_formal_job.bash` | 正式 85K：含 01d 硬门、batch 由 43 号实测决定 | 🔧 已写完，需服务器 |
+| 12 | `canada_h100/45_exp448_report.sh` | 进度查看（含 5K 阶段验收判定） | 🔧 已写完，本机跑到日志缺失即正确退出 |
+| 12b | `canada_h100/46_exp448_eval_job.bash` | **10v 自一致增量评测**（44 号 watchdog 调它） | 🔧 已写完，前置门本机三分支均验证 |
 | 13 | `finesplat/test_mvp_offset_conversion.py` | 补 `(368, gpp16)` 与 `(1472, gpp64)` 用例；`FakeSelf` 参数化 | 🔧 语法通过，本机无 torch 未执行 |
 
 **四项初稿漏掉的关键项：序 3（fixture 帧身份）、序 6（预处理契约）、
@@ -1224,29 +1225,51 @@ python3 finesplat/00_run_local_selftests.py
   7/7 通过
 ```
 
+9 号转换逻辑另跑一套（需 torch，本机内置 Python 没有，走 WSL）：
+
+```
+wsl → ~/miniconda3/envs/mvp/bin/python finesplat/test_mvp_pt_to_p8_op0.py
+  ✅ [1] 常量算术 1984 = 64×31、1472 = 64×23
+  ✅ [2] decompose_rows：1984→(8,9)、1472→(8,1)、224+cd3→(4,1)、92→(2,1)，
+         并验证 1985 / 31×10 / 224+cd12 **推不出**（不会乱猜）
+  ✅ [3] 切片位置：前缀 22 维全量逐元素相同、DC 逐像素相同、
+         行号映射 j → (j//23)*31 + j%23 正确；
+         且三种错法（W[:1472] 截断 / 组内取 [8:31] / 取 offset 23 当 DC）**都能被判出**
+  ✅ [4] spot_check 自证 + 丢弃高阶占 opacity L1 的 88.9%（合成权重）
+  ✅ [5] 像素内区分（4 像素 × 23 维按 (像素, 偏移) 对齐）
+  ✅ [6] alpha_stats：DC=0 时 α=0.362579 = sigmoid(0.2821×-2)，与错误算法 sigmoid(-2)=0.119 相差 >0.2
+  ✅ [7] 误用防护：92 行权重被拒且给出可操作原因
+  35 项全过，rc=0
+```
+
 **必须说清的边界**：以上全部是**不占 GPU 的本机验证**。
 `test_mvp_offset_conversion.py`（需 torch）、`01d`（需真 batch）、
 `01e --full`（需 mvp_cuda）、`23 --verify`（需 480P zip）、
-`23 --verify-cross-scale`（需 960P zip）**都还没跑过**，
-不能声称已验证。
+`23 --verify-cross-scale`（需 960P zip）、`mvp_pt_to_p8_op0.py --dry`（需真 `mvp.pt`）
+**都还没跑过**，不能声称已验证。
+
+43/44/46 号三个作业脚本**只验证了「前置门在错误条件下会停」**：
+本机用假路径跑到 `PREFLIGHT_FAIL` 即退出；46 号另外用真配置 + 假 fixture 验了三条分支
+（配置口径不符 → 拒；清单与 fixture 不一致 → 拒；数据目录缺 → 拒）。
+**训练本体、显存、步速、评测数值全部未验证**，必须在服务器上跑才知道。
 
 ### 8.2 执行顺序与门禁
 
 ```
-0（本机自测 7 项，全绿才往下）
+0（本机自测 7 项，全绿才往下）+ 9 号单测（WSL mvp env，35 项）
   → 1（数据转换，train + test 两套）
   → 1b 检查 train/test 无交集（23b 自动做，非零退出即停）
   → 2（位姿对拍：960P vs 480P 同场景 w2c 应逐位相同）
   → 6（预处理契约量化，定 800 vs 796 怎么声明）
   → 3（fixture：ctx10 自一致 + SHA256）
   → 7（配置）+ 7b（40 项语义断言）【硬门】
-  → 5（权重转换）+ 01e 等价性【硬门，max|Δα| 不为 0 就停】
+  → 9（权重转换）+ 01e 等价性【硬门，max|Δα| 不为 0 就停】
   → 13（单测 1472 用例）
   → 8（自一致断言，真 batch）【硬门】
-  → 10（200 步冒烟）
+  → 10（200 步冒烟，43 号）
   → §6.3 定性检查 + step-0 评测【硬门】
-  → 11（正式 85K）
-  → 12（监控）
+  → 11（正式 85K，44 号）
+  → 12（监控，45 号）+ 12b（增量评测，46 号）
   → 5K 阶段验收【关键决策点】
   → 评测 80K/85K
   → 回填 EXPERIMENTS.md 与本文件
@@ -1254,7 +1277,87 @@ python3 finesplat/00_run_local_selftests.py
 
 **硬门（不过就停，不许往下）**：7b 配置断言、01e 等价性、8 自一致断言、step-0 定性检查。
 
-**⚠️ 全部等待 1-b 训练结束、用户明确指令后再执行。本文件只做设计。**
+**⚠️ 全部等待 1-b 训练结束、用户明确指令后再执行。**
+
+### 8.3 落地时新发现的三条约束（v3 后续补，均已在脚本里固化为断言）
+
+写 43/44/45/46 时对着源码核出三条，都会让整套实验**静默失真**：
+
+| # | 约束 | 依据 | 脚本里的处置 |
+|---|---|---|---|
+| 1 | **`data_path` 是「相机 json 清单」，不是场景 ID 清单** | `data/dataset.py:49-57` 逐行读，非绝对路径会拼 `<清单目录>/<行>`；23 号产出的 `train_scenes.txt` 里是 **scene_id** | 43/44 号 preflight 抽首行判 `*.json` 结尾 + 抽 3 行验存在；44 号还要求 ≥1000 行 |
+| 2 | **`square_crop: true` 依赖 `$MVP/data/dataset.py` 的补丁，不打就静默忽略** | `data/dataset.py:34` 调的是 **3 参数** `resize_and_crop`（`cv2.resize` 直接拉伸）；4 参数版本在 MVP 根目录的 `dataset.py:15` | 43 号只告警并记录 `has_square_crop_patch`；**44 号直接 `fail`**（正式训练不接受非等比拉伸） |
+| 3 | **不能复用 51 号评测**：它的 `cfg_for_ckpt` 只认 224/92 行 | `51_stage1_ctxfit_all_job.bash` 的 `cfg_for_ckpt` 分支只有 224/92；1472 会走「无法判定阶段」→ 写 `EVAL_SKIP` 跳过**每一个** ckpt | 新增 **46 号**：同 50 号引擎，但阶段与协议显式钉死（`--self-consistency` + 10v fixture + 冻结场景清单），并断言配置必须是 exp448 |
+
+第 3 条尤其隐蔽：复用 51 号不会报错，只会 **`NO_RESULT`**，或在有人手动补 `CFG_STAGE` 后
+跑成**留出协议**——数字看着有，却和本实验口径不是一回事。
+
+**另外 45 号不能复用 39 号**：39 号断言 `Converted pretrained gaussian_decoder.1.weight`
+（那是 `mvp_offset` 的**运行期**头转换），本实验用 `model.mvp.MVPModel`，永远不会打这行，
+沿用会一直报假告警。45 号改成断言 `Loaded model from`，并把「出现 mvp_offset 转换日志」
+当作**反例**（说明 yaml 的 `class_name` 被改了）。
+
+### 8.4 服务器上的执行顺序（可直接复制）
+
+```bash
+# 0) 代码到位
+cd /data/00950754/code/media_code && git pull
+
+# 1) 本机不占 GPU 的那批（先跑，全绿再往下）
+python3 finesplat/00_run_local_selftests.py
+~/miniconda3/envs/mvp/bin/python finesplat/test_mvp_pt_to_p8_op0.py   # 或服务器 mvp env
+
+# 2) 960P 数据（train + test 两套，预估 6~10h）
+python finesplat/23b_prepare_dl3dv_960.py --verify-cross-scale        # 1 分钟，先验档
+python finesplat/23b_prepare_dl3dv_960.py --subset test \
+    --scenes-file /data/00950754/repos/FineSplat/src/data/DL3DV/test_scenes.txt
+python finesplat/23b_prepare_dl3dv_960.py --subset train \
+    --scenes-file /tmp/dl3dv_train_ids.txt --workers 12
+
+# 3) ⚠️ data_path 要的是「相机 json 清单」，不是 train_scenes.txt（那是场景 ID）
+#    由 train_scenes.txt 展开成绝对路径清单
+cd /data/sata/00950754/dl3dv/dl3dv_960_fs
+awk -v p="$PWD" '{print p"/train/"$0"/opencv_cameras.json"}' train_scenes.txt \
+    > exp448_train_json.txt
+wc -l exp448_train_json.txt    # 应等于 train_scenes.txt 行数
+head -1 exp448_train_json.txt  # 必须以 .json 结尾
+#    然后把 yaml 里的 data_path 指到它（或在生成 yaml 的 heredoc 里改）
+#    ⚠️ 别指向 train_scenes.txt：43/44 号的 preflight 会因首行不是 .json 直接 fail
+
+# 4) 转换起点权重（CPU，秒级）+ 硬门
+python finesplat/mvp_pt_to_p8_op0.py --dry         # 先干跑看形状/α 分布
+python finesplat/mvp_pt_to_p8_op0.py \
+    --src /data/00950754/model/mvp/mvp.pt \
+    --out /data/sata/00950754/stage1_exp448/ckpt_mvp_p8_op0.pt
+python finesplat/01e_check_opacity_equiv.py --full \
+    --mvp-repo /data/00950754/repos/MVP \
+    --ckpt /data/00950754/model/mvp/mvp.pt \
+    --config /data/00950754/code/media_code/finesplat/configs/stage1/exp448_p8_10v.server.yaml
+#    ↑ 必须 max|render_R − render_T| < 1e-5，否则停
+
+# 5) 冻结评测场景清单（方案 §7.5）+ fixture
+python finesplat/02b_make_ctx10_fixture.py \
+    --data-root /data/sata/00950754/dl3dv/dl3dv_960_fs \
+    --scenes-file /tmp/dl3dv_test_ids.txt --require-all-scenes
+cp /tmp/dl3dv_test_ids.txt /data/sata/00950754/stage1_exp448/exp448_eval_scenes.txt
+sha256sum /data/sata/00950754/stage1_exp448/exp448_eval_scenes.txt
+
+# 6) 200 步冒烟（唯一目的：测 s/step 与显存）
+sbatch canada_h100/43_exp448_smoke_job.bash
+bash canada_h100/45_exp448_report.sh          # 另开一个 shell 看进度
+
+# 7) 正式 85K（会自动读 43 号的显存决定 batch，并跑 01d 自一致硬门）
+sbatch canada_h100/44_exp448_formal_job.bash
+bash canada_h100/45_exp448_report.sh          # 每 5K 步看一次
+
+# 8) 单独补评某个 ckpt（阶段验收用）
+ONLY_STEP=5000 bash canada_h100/46_exp448_eval_job.bash
+```
+
+**⚠️ 第 3 步是最容易出错的一步。** `train_scenes.txt` 里是 `scene_id`（一行一个），
+而 `data/dataset.py:49-57` 把每行当**文件路径**打开。指错了不会一开始就报错——
+`open()` 会抛 `FileNotFoundError`，但如果在 `__getitem__` 里被 dataloader 吞掉，
+表现是**训练步数不走**或**一路重试**。所以 43/44 号把它做成 preflight 硬断言。
 
 ---
 
@@ -1283,6 +1386,9 @@ python3 finesplat/00_run_local_selftests.py
 | 19 | **`square_crop` 补丁落点是 `$MVP/data/dataset.py`**（不是 FineSplat，也不是 MVP 根） | 补丁没落到动态桶入口 → `square_crop` 静默失效，仍是拉伸 | grep `[stage1-repro]` + sha256 + `stage1ab_setup.py --check`（§4.3） |
 | 20 | **raw render 无上限 clamp**（`clamp` 只在 inference 分支 `:654`） | 用 `[0,1]` 当硬门会误杀 | 降为诊断项，评分统一 `clamp` 后（§6.3） |
 | 21 | **50 号汇总段 `:417-428` 仍算 gap 并出 verdict** | 自一致下恒为「+0.000 dB」，且 `None` 会让 `%.2f` 抛 TypeError | 改 4 处（§7.5 表） |
+| 22 | **不能复用 51 号评本实验的 ckpt** | 它的 `cfg_for_ckpt` 只认 224/92 行，1472 行 → 「无法判定阶段」→ 写 `EVAL_SKIP` 跳过**每一个** ckpt → `NO_RESULT`。手填 `CFG_STAGE` 更糟：会跑成留出协议，数字与自一致口径不可比 | 用 **46 号**（同 50 号引擎，协议与阶段显式钉死）。§8.3 第 3 条 |
+| 23 | **不能复用 39 号看本实验进度** | 39 号断言 `Converted pretrained gaussian_decoder.1.weight`（`mvp_offset` 的运行期头转换）；本实验用 `model.mvp.MVPModel` 永不打印该行 → 每轮报假告警 | 用 **45 号**：断言 `Loaded model from`，并把 mvp_offset 转换日志当**反例**。§8.3 |
+| 24 | **`data_path` 是相机 json 路径清单，不是场景 ID 清单** | 指到 `train_scenes.txt`（scene_id）会让 `open()` 全部失败；若被 dataloader 吞掉则表现为**步数不走**，很难看出根因 | 展开成 `.../train/<sid>/opencv_cameras.json` 绝对路径清单；43/44 号 preflight 断言首行 `*.json` + 抽样存在性 |
 
 ---
 
