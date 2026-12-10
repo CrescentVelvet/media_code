@@ -2,6 +2,9 @@
 
 对 `D:\dataset\测试数据\海思端侧重建拍摄数据v2`（34 个 case，每个 10 张 704×704 输入图 + 环绕相机位姿 + 各算法重建 PLY）做统一口径的渲染评估。
 
+> 📘 **要新接一个算法进 benchmark，先读 [`BENCHMARK_PLAYBOOK.md`](BENCHMARK_PLAYBOOK.md)** —— 三条铁律（渲染分辨率统一/位姿口径/只跑 Stage-1）、坐标系陷阱、接新算法的检查清单。
+> 本文件是**当前结果的快照**，`EXPERIMENTS.md` 是**历史归档**，`BENCHMARK_PLAYBOOK.md` 是**操作手册**。
+
 ## 评估口径（2026-12-02 修正）
 
 | 项 | 约定 |
