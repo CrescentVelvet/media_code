@@ -20,12 +20,22 @@
 之后是掉还是涨。故支持 `--baseline-out` 指定 1-a 的评测输出根，把 120K 那档
 以灰点形式并入曲线，并在所有差值列里以它为参照。
 
+## 2026-12-10 起：并挂 1-c（TwoExpertModel 联合训练段）
+
+`--stage2 <评测目录>[:显示标签]` 把 1-c 的档并进来。它**不并入 1-b 的曲线**：
+1-c 步号与 1-b 撞号（都是 5K 起），且是跨阶段换模型形态（单专家 → 双专家，
+评测时剥离 `pose_regressor.*` 只评 appearance 分支 + GT 位姿）。并进同一条线会把
+「同一模型的收敛」和「换模型的跃迁」混成一条。所以单独成节，只与 1-b 的**末档**
+做逐场景对照。
+
 ## 用法
 
     python 69_make_showcase_1b.py \
         --ob /home/velvet/output/stage1_eval_local_1b \
         --baseline-out /home/velvet/output/stage1_eval_local \
         --baseline-label ckpt_120000_ema \
+        --stage2 /home/velvet/output/stage1_eval_local_twoexpert/6v/ckpt_1c_5000_nopose:"1-c 5K" \
+        --stage2-ctx /home/velvet/output/ctx_fit_twoexpert_ckpt_1c_5000_nopose/summary.json \
         --out /mnt/d/output/results/finesplat_results/20261207_stage1_1b_showcase
 """
 from __future__ import annotations
@@ -113,6 +123,8 @@ def load_stage(ckpt_dir: Path, tag: str | None = None) -> dict:
         "per_scene_ssim": {k: v["ssim"] for k, v in rep["per_scene"].items()},
         "per_scene_lpips": {k: v["lpips"] for k, v in rep["per_scene"].items()},
         "diag": rep.get("diag_agg") or {},
+        "corr": (rep.get("diag_agg") or {}).get("render_vs_gt_corr_mean"),
+        "grad_energy": (rep.get("diag_agg") or {}).get("grad_energy_ratio_mean"),
         "step_raw": rep.get("step"),
         "ckpt_sha": rep.get("ckpt_sha256_head_tail", ""),
         "report": rep,
@@ -175,6 +187,42 @@ def flat_baseline(ck: list[dict]) -> float:
     vs = [c["diag"].get("flat_baseline_psnr_mean") for c in ck]
     vs = [float(v) for v in vs if isinstance(v, (int, float))]
     return sum(vs) / len(vs) if vs else float("nan")
+
+
+def load_stage2(spec: str) -> dict:
+    """解析 `--stage2` 的一项：`<ckpt目录>[:<显示标签>]`，读成与 1-b 同 schema。
+
+    ⚠️ 传的是 **ckpt 目录**（如 `.../6v/ckpt_1c_5000_nopose`），不是评测根：
+    1-c 与 1-b 分属两个 OUT_BASE（`stage1_eval_local_twoexpert` vs
+    `stage1_eval_local_1b`），没有共同的"根/6v"可拼。
+
+    ⚠️ 标签默认取目录名，但**不能只靠这个**：`ckpt_1c_5000_nopose` 这种名字
+    在页面上会被读成"5K 就比 1-b 85K 好 2 dB"，实际是**换模型形态 + 剥离位姿分支**
+    （口径不同），标签必须写清归属。
+    """
+    if ":" in spec:
+        path, lab = spec.rsplit(":", 1)
+    else:
+        path, lab = spec, ""
+    d = Path(path)
+    if not d.is_dir():
+        raise SystemExit("--stage2 目录不存在：%s" % d)
+    ck = load_stage(d, tag=lab or d.name)
+    ck["tag"] = lab or d.name
+    return ck
+
+
+def load_stage2_ctx(p: str) -> dict | None:
+    """读 1-c 的 ctx 自拟合 summary（50 号口径，**不是** 58 号的 per_ctx 结构）。
+
+    字段：`ctx_psnr_mean` / `tgt_psnr_mean` / `ctx_minus_tgt_db` / `verdict`，
+    没有 `per_ctx`。别硬套 58 号那张 ctx2/4/6 表——两者同名不同义。
+    """
+    f = Path(p)
+    if not f.is_file():
+        print("[warn] --stage2-ctx 不存在：%s" % f)
+        return None
+    return json.loads(f.read_text(encoding="utf-8"))
 
 
 # ------------------------------------------------------------------ 图
@@ -337,6 +385,101 @@ def fig_metric_compare(ck: list[dict], base: dict | None, out: Path) -> None:
 
 
 
+def fig_stage2_delta(s2: dict, ref: dict, scenes: list[str], out: Path) -> None:
+    """1-c 相对 1-b 末档的逐场景差值（全 31 个都画，不截断）。
+
+    为什么不全截 top_n：1-c 的涨幅是「补短板」型——最差的 7 个场景平均 +3.81，
+    最好的 18 个只有 +1.69。只画两头会掩盖"中间那批温和提升"这个主体。
+    31 个场景竖排是能画的（横排每个还有 ~30px），所以给全部。
+
+    右侧再叠一个累计箭头：读图时先看「有没有负柱」（有没有场景被弄坏），
+    再看均值。1-c 当前 31/31 全为正，这个事实必须写进图内，不能只说均值。
+    """
+    d = {s: s2["per_scene"][s] - ref["per_scene"][s] for s in scenes}
+    ordered = sorted(scenes, key=lambda s: d[s])
+    vals = [d[s] for s in ordered]
+
+    fig, ax = plt.subplots(figsize=(13.2, 5.2))
+    x = np.arange(len(ordered))
+    colors = ["#c0392b" if v < 0 else "#1f7a3d" for v in vals]
+    ax.bar(x, vals, 0.74, color=colors)
+    ax.axhline(0, color="#4a5560", lw=1.0)
+    ax.set_xticks(x)
+    ax.set_xticklabels([ms60.short(s) for s in ordered], rotation=90, fontsize=7.6)
+    ax.set_ylabel("PSNR 差值 (dB)：%s − %s" % (s2["tag"], ref["tag"]), fontsize=10.5)
+    ax.set_title("逐场景：%s 相对 1-b 末档（%s）的增益，按增益升序"
+                 % (s2["tag"], ref["tag"]), fontsize=12.5)
+    neg = sum(1 for v in vals if v < 0)
+    ax.text(0.012, 0.965,
+            "%d/%d 场景为正（负 %d）· 均值 %+.3f dB · 中位 %+.3f dB"
+            % (len(vals) - neg, len(vals), neg, float(np.mean(vals)),
+               float(np.median(vals))),
+            transform=ax.transAxes, fontsize=10.2, va="top",
+            bbox=dict(boxstyle="round,pad=0.32", fc="#f7f9fb", ec="#dce3e9"))
+    # 分桶幅度：让"补短板"这个形状自己说话，而不是让读者数柱子
+    lo = [v for v in vals if v < 1.0]
+    mid = [v for v in vals if 1.0 <= v < 3.0]
+    hi = [v for v in vals if v >= 3.0]
+    ax.text(0.012, 0.86,
+            "分桶：<1 dB %d 个（均 %+.2f） · 1–3 dB %d 个（均 %+.2f） · ≥3 dB %d 个（均 %+.2f）"
+            % (len(lo), float(np.mean(lo)) if lo else 0.0,
+               len(mid), float(np.mean(mid)) if mid else 0.0,
+               len(hi), float(np.mean(hi)) if hi else 0.0),
+            transform=ax.transAxes, fontsize=9.6, va="top", color="#5a6a78")
+    ax.grid(alpha=0.22, ls=":", axis="y")
+    fig.tight_layout()
+    fig.savefig(out / "fig5_stage2_delta_per_scene.png", dpi=170)
+    plt.close(fig)
+
+
+def fig_stage2_metrics(s2: dict, ref: dict, out: Path) -> None:
+    """1-c 与 1-b 末档的五个指标并排（绝对值 + 相对差），看是否同向。
+
+    1-b 后期出现的现象是「PSNR 掉、LPIPS/锐度仍涨」（指标打架）。1-c 若在
+    全部五项同时占优，才是干净的提升；只要有反向项，就必须在页面写出来。
+    """
+    items = [("PSNR ↑", "psnr", 1), ("SSIM ↑", "ssim", 1), ("LPIPS ↓", "lpips", -1),
+             ("corr ↑", "corr", 1), ("锐度 ↑", "grad_energy", 1)]
+    fig, axes = plt.subplots(1, 5, figsize=(14.2, 3.9))
+    for ax, (nm, k, sign) in zip(axes, items):
+        va = ref.get(k)
+        vb = s2.get(k)
+        if va is None or vb is None:
+            ax.axis("off")
+            continue
+        cols = ["#8b959e", C_MAIN]
+        ax.bar([0, 1], [va, vb], 0.62, color=cols)
+        ax.set_xticks([0, 1])
+        ax.set_xticklabels(["1-b\n%s" % ref["tag"], s2["tag"]], fontsize=8.6)
+        d = vb - va
+        good = (d * sign) > 0
+        fmt = "%.3f" if k in ("psnr", "corr", "grad_energy") else "%.4f"
+        for i, v in enumerate([va, vb]):
+            ax.annotate(fmt % v, (i, v), textcoords="offset points", xytext=(0, 4),
+                        ha="center", fontsize=8.8, color="#33404c")
+        ax.set_title("%s\nΔ %+.4f %s" % (nm, d, "转好" if good else "变差"),
+                     fontsize=10.2, color="#1f7a3d" if good else "#c0392b")
+        lo = min(va, vb)
+        hi = max(va, vb)
+        # ⚠️ y 轴截断是必须的（五个指标量级差 20 倍，从 0 起柱子几乎等高、看不出差），
+        # 但截断会让"238 vs 23.3"看起来像差好几倍。所以图底必须写明轴不从 0 起，
+        # 真实差值一律读标题里的 Δ —— 否则这张图会被当成柱高比来读。
+        ax.set_ylim(max(0, lo - (hi - lo) * 1.6 - 1e-6),
+                    hi + (hi - lo) * 0.45 + 1e-6)
+        ax.grid(alpha=0.2, ls=":", axis="y")
+        ax.tick_params(axis="y", labelsize=8)
+    fig.suptitle("%s 与 1-b 末档（%s）：五个指标是否同向转好"
+                 % (s2["tag"], ref["tag"]), fontsize=12.5, y=1.03)
+    # ⚠️ 图内文字不要用 emoji：中文字体（Noto/微软雅黑）没有 emoji 字形，
+    # matplotlib 会画成空心方框（2026-12-10 实测 ✅ / 🔻 / ⚠️ 全是框）。
+    fig.text(0.5, -0.045, "注意：y 轴按各指标自身范围放大，均不从 0 起 —— "
+                          "柱高比例不代表倍数关系，真实差值读每格标题的 Δ",
+             ha="center", fontsize=9, color="#8b5a00")
+    fig.tight_layout()
+    fig.savefig(out / "fig6_stage2_metrics.png", dpi=170, bbox_inches="tight")
+    plt.close(fig)
+
+
 def overview_safe_cell(ncol: int, n_scenes: int, per_row: int) -> int:
     """算一个不超过 JPEG 单边上限的单图边长。
 
@@ -379,6 +522,9 @@ h1{margin:0 0 8px;font-size:27px;color:var(--main)}
 .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px;margin:24px 0 10px}
 .card{background:#fff;border:1px solid var(--line);border-radius:10px;padding:16px 18px;position:relative}
 .card.base{border:1px dashed var(--accent)}
+.card.s2{border:2px solid #1f7a3d;background:#f7fcf8}
+.card.s2 .psnr{color:#1f7a3d}
+.card.s2 .step{color:#1f7a3d;font-weight:600}
 .step{font-size:13px;color:#7c868f;letter-spacing:.5px}
 .psnr{font-size:29px;font-weight:700;color:var(--main);line-height:1.15;margin:4px 0 2px}
 .psnr span{font-size:14px;font-weight:400;color:#8b959e;margin-left:4px}
@@ -418,7 +564,9 @@ padding:14px 18px;margin:16px 0;font-size:13.5px;color:#6b5417}
 
 def write_html(ck: list[dict], base: dict | None, flat: float, scenes: list[str],
                scen: list[tuple[int, str, str]], ctxs: list[dict],
-               out: Path, meta: str) -> None:
+               out: Path, meta: str,
+               s2: dict | None = None, s2ctx: dict | None = None,
+               scen2: list[tuple[int, str, str]] | None = None) -> None:
     last = ck[-1]
     first = ck[0]
 
@@ -443,6 +591,16 @@ def write_html(ck: list[dict], base: dict | None, flat: float, scenes: list[str]
       </div>"""
 
     cards = (card_html(base, True) if base else "") + "".join(card_html(c) for c in ck)
+    # 1-c 单独一张卡：它不在 1-b 轨迹上，卡片必须能一眼看出是「另一个模型」
+    if s2 is not None:
+        dv2 = s2["psnr"] - ck[-1]["psnr"]
+        cards += f"""
+      <div class="card s2">
+        <div class="step">{s2['tag']}（双专家·换模型·独立口径）</div>
+        <div class="psnr">{s2['psnr']:.3f}<span>dB</span></div>
+        <div class="carddim">SSIM {s2['ssim']:.3f} · LPIPS {s2['lpips']:.3f}</div>
+        <div class="delta {'up' if dv2 >= 0 else 'down'}">{dv2:+.3f} dB vs 1-b {ck[-1]['tag']}</div>
+      </div>"""
 
     # ---- 逐场景表（1-a 起点 + 1-b 各档 + 与起点的差）
     ordered_scenes = sorted(scenes, key=lambda s: last["per_scene"][s])
@@ -538,14 +696,115 @@ def write_html(ck: list[dict], base: dict | None, flat: float, scenes: list[str]
                  f"（{abs(d):.3f} dB，{rel}于起点），"
                  f"{len(scenes)} 个场景中 <b>{nbetter}</b> 个优于起点。")
 
+    # ---- 1-c（TwoExpertModel）独立成节：换模型形态，不与 1-b 同轴
+    sec2, sec2_lede = "", ""
+    if s2 is not None:
+        dv = s2["psnr"] - last["psnr"]
+        npos = sum(1 for s in scenes if s2["per_scene"][s] > last["per_scene"][s])
+        negs = [s for s in scenes if s2["per_scene"][s] <= last["per_scene"][s]]
+        gains = [s2["per_scene"][s] - last["per_scene"][s] for s in scenes]
+        # 分桶按 1-b 原 PSNR 高低切，用来判断涨幅是「补短板」还是「均匀抬升」
+        lo_sc = [s for s in scenes if last["per_scene"][s] < 19.0]
+        hi_sc = [s for s in scenes if last["per_scene"][s] >= 21.0]
+        glo = (sum(s2["per_scene"][s] - last["per_scene"][s] for s in lo_sc) / len(lo_sc)
+               if lo_sc else float("nan"))
+        ghi = (sum(s2["per_scene"][s] - last["per_scene"][s] for s in hi_sc) / len(hi_sc)
+               if hi_sc else float("nan"))
+        # corr(原 PSNR, 涨幅)：负值 = 越差涨越多
+        try:
+            xs = np.array([last["per_scene"][s] for s in scenes])
+            ys = np.array(gains)
+            r = float(np.corrcoef(xs, ys)[0, 1]) if xs.std() > 1e-9 else float("nan")
+        except Exception:
+            r = float("nan")
+
+        negtxt = ("，<b>没有场景被弄坏</b>" if not negs else
+                  "；未变好的 %d 个：%s" % (len(negs), "、".join(
+                      "%s(%+.2f)" % (ms60.short(s),
+                                     s2["per_scene"][s] - last["per_scene"][s])
+                      for s in negs)))
+        sec2_lede = (
+            f"{s2['tag']} 的 PSNR <b>{s2['psnr']:.3f} dB</b>，"
+            f"相对 1-b {last['tag']} 的 {last['psnr']:.3f} 高 <b>{dv:+.3f} dB</b>，"
+            f"逐场景胜率 <b>{npos}/{len(scenes)}</b>{negtxt}。"
+            f"涨幅明显偏向前期差的场景：1-b 下 &lt;19 dB 的 {len(lo_sc)} 个平均 <b>{glo:+.2f}</b> dB，"
+            f"≥21 dB 的 {len(hi_sc)} 个平均 <b>{ghi:+.2f}</b> dB，"
+            f"corr(原 PSNR, 涨幅) = <b>{r:+.3f}</b>。")
+
+        ctx2_txt = ""
+        if s2ctx:
+            ctx2_txt = (
+                f"<div class='note'>ctx 自拟合（输入=渲染=6 视角）："
+                f"<b>{s2ctx.get('ctx_psnr_mean', float('nan')):.3f}</b> dB，"
+                f"留出视角 <b>{s2ctx.get('tgt_psnr_mean', float('nan')):.3f}</b> dB，"
+                f"差 <b>{s2ctx.get('ctx_minus_tgt_db', float('nan')):+.3f}</b> dB。"
+                f"判定：{s2ctx.get('verdict', '—')}。"
+                f"⚠️ {s2ctx.get('note', '')}</div>")
+        sec2 = f"""
+<section>
+  <h2>⑧ {s2['tag']}：TwoExpertModel 联合训练段（独立口径）</h2>
+  <div class="lede">{sec2_lede}</div>
+  <table>
+    <tr><th>阶段</th><th>PSNR (dB)</th><th>SSIM</th><th>LPIPS</th><th>corr</th><th>锐度</th><th>场景数</th><th>vs 1-b {last['tag']}</th></tr>
+    <tr class="mean"><td class="k">1-b {last['tag']}</td><td>{last['psnr']:.3f}</td><td>{last['ssim']:.3f}</td><td>{last['lpips']:.3f}</td><td>{last.get('corr', float('nan')):.4f}</td><td>{last.get('grad_energy', float('nan')):.4f}</td><td>{last['n']}</td><td>—</td></tr>
+    <tr class="mean"><td class="k">{s2['tag']}</td><td>{s2['psnr']:.3f}</td><td>{s2['ssim']:.3f}</td><td>{s2['lpips']:.3f}</td><td>{s2.get('corr', float('nan')):.4f}</td><td>{s2.get('grad_energy', float('nan')):.4f}</td><td>{s2['n']}</td><td class="{'up' if dv >= 0 else 'down'}">{dv:+.3f}</td></tr>
+  </table>
+  {ctx2_txt}
+  <div class="warnbox">
+    <b>这一节的口径与前面几节不同，引用数字必须一起写</b><br>
+    ① 1-c 是 <b>TwoExpertModel</b>（914 键 = 229 appearance + 685 <code>pose_regressor.*</code>），
+    训练用 2Xplat 联合（DA3-Giant 位姿专家 + 1-b 85K 外观专家）。评测前<b>剥离了
+    <code>pose_regressor.*</code></b>（23.46 GB → 1.53 GB），所以这里评的是
+    <b>appearance 分支 + 外部 GT 位姿</b>，<b>不是端到端分数</b>，几何分支的收益完全没被评到。<br>
+    ② 1-c 的步号从 0 重计，与 1-b 的 5K <b>撞号但不同义</b>，所以它不并入①③的曲线，只与
+    1-b 末档逐场景对照。<br>
+    ③ 与官方 <code>train/stage1_224res.pt</code> 的同协议对比<b>尚未做</b>，
+    故「是否达到官方水平」这一问<b>无结论</b>。
+  </div>
+</section>"""
+
+        if (out / "figures" / "fig5_stage2_delta_per_scene.png").exists():
+            sec2 += f"""
+<section>
+  <h2>⑨ {s2['tag']} 逐场景增益（相对 1-b {last['tag']}）</h2>
+  <img class="wide" src="figures/fig5_stage2_delta_per_scene.png" alt="stage2 delta">
+  <p class="note">全部 {len(scenes)} 个场景按增益升序。柱状图右侧的分桶是重点：
+    若涨幅集中在「原本就差的场景」，说明这一步是在补短板而不是整体抬升。</p>
+</section>"""
+        if (out / "figures" / "fig6_stage2_metrics.png").exists():
+            sec2 += f"""
+<section>
+  <h2>⑩ 五指标是否同向转好</h2>
+  <img class="wide" src="figures/fig6_stage2_metrics.png" alt="stage2 metrics">
+  <p class="note">1-b 后期曾出现「PSNR 掉、LPIPS/锐度仍涨」的指标打架；
+    这里逐项标出方向，只要有一项反向就不能说"全面变好"。</p>
+</section>"""
+
+        if scen2:
+            figs2 = ""
+            for rank, png, name in scen2:
+                figs2 += f"""
+      <figure class="scene">
+        <figcaption><b>#{rank}</b> &nbsp; {ms60.short(name)} / {ms60.shash(name)[:8]}…</figcaption>
+        <img src="figures/scenes_1c/{png}" alt="scene2 {rank}" loading="lazy">
+        <div class="chips"><span class='chip'>1-b {last['tag']} <b>{last['per_scene'][name]:.2f}</b></span><span class='chip'>{s2['tag']} <b>{s2['per_scene'][name]:.2f}</b></span><span class='chip'>Δ <b>{s2['per_scene'][name] - last['per_scene'][name]:+.2f}</b> dB</span></div>
+      </figure>"""
+            sec2 += f"""
+<section>
+  <h2>⑪ {s2['tag']} 单场景渲染对照（涨幅最大的几个）</h2>
+  <div class="grid">{figs2}</div>
+  <div class="note">列为 GT / 1-b 末档 / {s2['tag']} / 差值热图。挑选依据是本节逐场景增益的前几名。</div>
+</section>"""
+
+
     html = f"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>FineSplat 1-b 换表示评测</title>
 <style>{CSS}</style></head><body><div class="wrap">
 <header>
-  <h1>FineSplat Stage-1 <b>1-b</b> 换表示评测</h1>
-  <div class="sub">4 高斯/patch + depth/offset + SH1 · DL3DV 480P · {len(scenes)} 场景零样本留出集 · 6 输入 / 8 留出视角</div>
+  <h1>FineSplat Stage-1 <b>1-b</b> 换表示评测{' ＋ 1-c 双专家' if s2 is not None else ''}</h1>
+  <div class="sub">4 高斯/patch + depth/offset + SH1 · DL3DV 480P · {len(scenes)} 场景零样本留出集 · 6 输入 / 8 留出视角{' · 另附 1-c（TwoExpertModel，独立口径，见第八节）' if s2 is not None else ''}</div>
   <div class="meta">{meta}</div>
 </header>
 
@@ -565,7 +824,8 @@ def write_html(ck: list[dict], base: dict | None, flat: float, scenes: list[str]
   <b>同样 PSNR 不代表同样画面</b>：模型形态不同，PSNR 与 1-a 相减只能作趋势参考，
   不能当作"谁更好"的严格结论。<br>
   ③ 本页所有数字来自<b>本机 3090 原生评测器</b>（evaluate_stage1_native.py），
-  与服务器同一份 fixture / 同一套官方 metric_utils；1-a 阶段已验证逐场景最大差 2e-5 dB。
+  与服务器同一份 fixture / 同一套官方 metric_utils；1-a 阶段已验证逐场景最大差 2e-5 dB。<br>
+  {'④ 第八节起的 1-c 是<b>换了模型形态</b>（单专家 → 双专家）且评测前剥离了位姿分支，' + '口径与 1-b 不同，不可直接当作"同一模型的继续训练"。' if s2 is not None else ''}
 </div>
 
 <section>
@@ -603,6 +863,8 @@ def write_html(ck: list[dict], base: dict | None, flat: float, scenes: list[str]
   <div class="note">每行同一帧的三个时间点（首 / 中 / 尾），列为 GT / 各阶段 / 与最优阶段的差值热图。</div>
 </section>
 
+{sec2}
+
 <footer>
   数据来源：本机 3090 原生评测器逐场景重放，权重为训练集群导出的 EMA 精简版。<br>
   每个场景的渲染图与 GT 一一对应，图中数值直接读取评测产出的 metrics.json / report.json，未做二次计算。
@@ -628,6 +890,13 @@ def main() -> int:
     ap.add_argument("--cell", type=int, default=0, help="总览图单图边长；0=自动")
     ap.add_argument("--n-scenes-detail", type=int, default=0, help="单场景大图数量；0=全部 31")
     ap.add_argument("--n-frames", type=int, default=3, help="单场景取几帧（首/中/尾）")
+    ap.add_argument("--stage2", action="append", default=[],
+                    help="1-c 等跨阶段档：`<ckpt目录>[:<显示标签>]`，可重复。"
+                         "只与 1-b 末档对照，不并入曲线")
+    ap.add_argument("--stage2-ctx", default="",
+                    help="1-c 的 ctx 自拟合 summary.json（50 号口径，含 ctx_minus_tgt_db）")
+    ap.add_argument("--stage2-n-scenes", type=int, default=6,
+                    help="1-c 单场景对照图数量（按相对 1-b 末档的增益取前 N）")
     args = ap.parse_args()
 
     ms60.setup_font()
@@ -712,12 +981,53 @@ def main() -> int:
         scen.append((i + 1, name, s))
         print("  [scene] %d/%d #%d %s" % (len(scen), len(pick_idx), i + 1, ms60.short(s)))
 
-    # CSV（1-a 起点 + 1-b 各档）
+    # ---- 1-c（TwoExpertModel）：独立口径，不与 1-b 同轴
+    s2_list, s2ctx, scen2 = [], None, []
+    if args.stage2:
+        for spec in args.stage2:
+            try:
+                st = load_stage2(spec)
+            except (RuntimeError, KeyError) as e:
+                print("[warn] 跳过 %s：%s" % (spec, e))
+                continue
+            if sorted(st["per_scene"]) != scenes:
+                print("[warn] %s 场景集合与 1-b 不一致（%d vs %d），拒绝并排"
+                      % (st["tag"], len(st["per_scene"]), len(scenes)))
+                continue
+            s2_list.append(st)
+            print("[info] 阶段2 %s: psnr=%.4f ssim=%.4f lpips=%.4f"
+                  % (st["tag"], st["psnr"], st["ssim"], st["lpips"]))
+        s2_list.sort(key=lambda r: r["psnr"])
+        s2ctx = load_stage2_ctx(args.stage2_ctx) if args.stage2_ctx else None
+
+    # 1-c 的两张图 + 涨幅最大的几个场景对照图
+    if s2_list:
+        s2 = s2_list[-1]
+        ref = ck[-1]
+        fig_stage2_delta(s2, ref, scenes, fdir)
+        fig_stage2_metrics(s2, ref, fdir)
+        if args.stage2_n_scenes > 0:
+            # ⚠️ 必须落独立子目录：60 号 `fig_scene` 的文件名只由场景决定
+            # （`scene_<hash8>.png`），写进 figures/scenes/ 会**覆盖 1-b 的同名文件**
+            # ——那张是 19 列长条，这张只有 4 列，刷新一次页面就把 1-b 的图换掉了。
+            s2dir = fdir / "scenes_1c"
+            s2dir.mkdir(parents=True, exist_ok=True)
+            top = sorted(scenes, key=lambda s: -(s2["per_scene"][s] - ref["per_scene"][s]))
+            for k, s in enumerate(top[:args.stage2_n_scenes]):
+                # 列只有 GT / 1-b 末档 / 1-c 三列，fig_scene 的排名与总数按这个小集合给
+                name = ms60.fig_scene([ref, s2], s, s2dir, k + 1,
+                                      args.stage2_n_scenes, n_frames=args.n_frames)
+                scen2.append((k + 1, name, s))
+                print("  [scene2] %d/%d %s Δ=%+.2f"
+                      % (k + 1, args.stage2_n_scenes, ms60.short(s),
+                         s2["per_scene"][s] - ref["per_scene"][s]))
+
+    # CSV（1-a 起点 + 1-b 各档 + 1-c）
     import csv as _csv
     with open(out / "metrics_summary.csv", "w", encoding="utf-8", newline="\n") as f:
         w = _csv.writer(f)
         head = ["scene_idx", "scene_hash"]
-        cols = ([base] if base else []) + ck
+        cols = ([base] if base else []) + ck + s2_list
         for c in cols:
             head += ["%s_psnr" % c["tag"], "%s_ssim" % c["tag"], "%s_lpips" % c["tag"]]
         w.writerow(head)
@@ -736,6 +1046,10 @@ def main() -> int:
     meta = ("评测阶段：%s；权重：训练集群 EMA 导出（本机 3090 重放）；"
             "1-b 起点 = 1-a 120K，步数从 0 重计"
             % " / ".join("1-b " + c["tag"] for c in ck))
+    if s2_list:
+        meta = meta.rstrip("。") + ("；另附 %s（TwoExpertModel，剥离 pose_regressor 后"
+                                    "只评 appearance 分支 + GT 位姿，口径见第八节）"
+                                    % " / ".join(s["tag"] for s in s2_list))
 
     # ctx 扫描（58 号口径）。ctx6 = 主口径，可与 report 的 psnr 自一致核对。
     ctxs = load_ctx(ob)
@@ -754,7 +1068,12 @@ def main() -> int:
     else:
         print("[warn] 没有 ctxscan，页面第五节将为空")
 
-    write_html(ck, base, flat, scenes, scen, ctxs, out, meta)
+    # CSV 追加 1-c 列（与 1-b 同表但列名带归属，避免"5K 对 5K"的误读）
+    if s2_list:
+        print("[info] CSV 已含 1-c 列：%s" % " / ".join(s["tag"] for s in s2_list))
+
+    write_html(ck, base, flat, scenes, scen, ctxs, out, meta,
+               s2=(s2_list[-1] if s2_list else None), s2ctx=s2ctx, scen2=scen2)
 
     print("[done] %s" % out)
     print("       index.html / metrics_summary.csv / figures/")

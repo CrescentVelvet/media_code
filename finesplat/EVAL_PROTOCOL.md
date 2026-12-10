@@ -991,3 +991,53 @@ PSNR 峰值 **21.1468 @70K**（vs 1-a 起点 +1.2253），85K 回落到 21.0845�
    两者训练数据分布不同，但这只影响「1-c 为何提升」，不影响「1-c 当前水平」这个测量。
 3. 与官方 `stage1_224res.pt` 的同协议对比**仍未做**（73 号已支持 `SRC=` 直接跑）；
    这是判断「自训 1-c 5K 是否达到官方水平」的唯一依据。
+
+## 15. 1-c 并入 1-b 汇报页（2026-12-10 晚）
+
+### 15.1 为什么单独成节而不是并进曲线
+
+1-c 步号从 0 重计，与 1-b 的 5K **撞号但不同义**；且它是**换模型形态**
+（单专家 `MVPModel` 229 键 → 双专家 `TwoExpertModel` 914 键），评测前剥离
+`pose_regressor.*`，评的是 appearance 分支 + GT 位姿。并进同一条曲线会把
+「同一模型的收敛」与「换模型的跃迁」混成一条线，读图必然误判。
+
+落法：`--stage2 <ckpt目录>:<标签>` 只与 **1-b 末档**逐场景对照，页面第八节起独立编号
+（⑧ 口径 + 总表、⑨ 逐场景增益、⑩ 五指标方向、⑪ 单场景渲染）。
+
+### 15.2 页面新增的四张图/表怎么读
+
+| 页内 | 图 | 读法（每张图自己带着判据） |
+|---|---|---|
+| ⑨ | `fig5_stage2_delta_per_scene.png` | **全部 31 个**按增益升序，不截 top_n。1-c 的涨幅是「补短板」型，只画两头会丢掉中间那批温和提升（10 个 <1dB、14 个 1–3dB、7 个 ≥3dB） |
+| ⑩ | `fig6_stage2_metrics.png` | 五项各自独立 y 轴（从各指标自身范围放大）。**柱高比例不代表倍数**，真实差值只读标题的 Δ —— 图底已写明 |
+| ⑪ | `figures/scenes_1c/scene_*.png` | 4 列（GT / 1-b 85K / 1-c / 差值），按增益取前 6 |
+
+### 15.3 本轮踩到的三个坑（写代码时已规避，别回退）
+
+1. **`fig_scene` 的文件名只由场景决定**（`scene_<hash8>.png`）。1-c 的单场景图若写进
+   `figures/scenes/`，会**覆盖 1-b 的同名文件** —— 那张是 19 列长条，这张只有 4 列，
+   刷新一次页面就把 1-b 的图换掉且不可见（引用仍解析成功，自检报"缺失 0"）。
+   故 1-c 落独立子目录 `figures/scenes_1c/`。
+2. **matplotlib 图内不能用 emoji**：中文字体（Noto/微软雅黑）无 emoji 字形，
+   `✅` / `🔻` / `⚠️` 全画成空心方框（本轮实测三处）。图内改用「转好 / 变差 / 注意」。
+3. **57 号 `report.json` 没有 `corr` / `grad_energy` 顶层键**，在 `diag_agg` 里
+   （`render_vs_gt_corr_mean` / `grad_energy_ratio_mean`）。`load_stage` 原先只取
+   `diag` 字典、不摊平，导致 1-c 的五指标表拿不到这两项 —— 已在 `load_stage` 里补
+   `corr` / `grad_energy` 两个顶层字段。
+
+### 15.4 页面校验（本轮实测）
+
+- 19 张阶段卡（1-a 起点 + 17 档 + 1-c），图片引用缺失 0，`figures/` 126 MB。
+- 17 档 ctx6 与主评测 `mean.psnr` **逐位一致**（自一致门全过）。
+- 分桶数字回算 CSV 核对：10 / 14 / 7，均值 0.448 / 1.715 / 5.877，与图内标注一致。
+- 复现命令（**本机 WSL 的 mvp env**，不是 bash 脚本）：
+  ```bash
+  /home/velvet/miniconda3/envs/mvp/bin/python 69_make_showcase_1b.py \
+    --ob /home/velvet/output/stage1_eval_local_1b \
+    --baseline-out /home/velvet/output/stage1_eval_local \
+    --baseline-label ckpt_120000_ema \
+    --stage2 "/home/velvet/output/stage1_eval_local_twoexpert/6v/ckpt_1c_5000_nopose:1-c 5K" \
+    --stage2-ctx /home/velvet/output/ctx_fit_twoexpert_ckpt_1c_5000_nopose/summary.json \
+    --per-row 6 \
+    --out /mnt/d/output/results/finesplat_results/20261207_stage1_1b_showcase
+  ```
