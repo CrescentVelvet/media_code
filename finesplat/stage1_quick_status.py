@@ -184,6 +184,11 @@ def main():
     ap.add_argument("--window", type=int, default=0,
                     help="末段均值窗口，0 表示取 trend-width")
     ap.add_argument("--ctx-tgt-tol", type=float, default=0.5)
+    ap.add_argument("--no-eval", action="store_true",
+                    help="该阶段根本不产出 curve.json（如 1-c 换 2Xplat 仓，"
+                         "50/51 评测栈构造不出 TwoExpertModel）。"
+                         "此时不要打印「还没有 curve.json」——那是能力缺失，"
+                         "不是还没跑到，天天刷会让人当成评测挂了。")
     ap.add_argument("--color", default="auto", choices=("auto", "always", "never"))
     a = ap.parse_args()
     setup_color(a.color)
@@ -294,7 +299,10 @@ def main():
         print("%s   %s" % (col(label, C.B), "  ".join(bits)))
 
     # ── 🔬 评测曲线：末 3 点 + 峰值 ──
-    if a.curve and os.path.exists(a.curve):
+    # --no-eval：该阶段压根没有 curve.json（评测栈不支持其模型类），整段跳过。
+    if a.no_eval:
+        pass
+    elif a.curve and os.path.exists(a.curve):
         try:
             rows = json.load(open(a.curve, encoding="utf-8"))
         except (json.JSONDecodeError, OSError) as e:
