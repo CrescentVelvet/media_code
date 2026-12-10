@@ -1,6 +1,6 @@
 # MVP 增训实验设计（UE-20261208-91组 高精度人像数据 · RGB-only）
 
-> 状态：2026-12-09 v1.6。**按峰哥确认的口径：全图 PSNR，输入视角为主，少量内插视角为辅；实验未跑。** v1.2 修订测试集使用、训练入口、权重加载及结果判定（GPT 优化，小华子逐项核实）；v1.3 数据集切换为 `UE-20261208-91组` 并全量重扫；v1.4 §6/§9 落地脚本编排（`mvp/` 通用层 40~44b + `canada_h100/` 薄壳 52~56，三段式上传→环境→训练）；v1.5 GPT 复审 6 条全部解决：训练入口三模式断言、env 体检补 gsplat 定制接口/VGG/LPIPS、ckpt 容量算法纠正、冒烟两段制、§2.4 重统计、训练集场景 8 个、内插改为披露+参考线；v1.6 本机 40/41/42 写码并跑通（90/90 转换、86/4/2 划分、90 OK 体检），52/53 写码待执行，产物落点改为「写回 case 目录 + 根目录清单」。
+> 状态：2026-12-10 v1.8。**按峰哥确认的口径：全图 PSNR，输入视角为主，少量内插视角为辅；实验未跑。** v1.2 修订测试集使用、训练入口、权重加载及结果判定（GPT 优化，小华子逐项核实）；v1.3 数据集切换为 `UE-20261208-91组` 并全量重扫；v1.4 §6/§9 落地脚本编排（`mvp/` 通用层 40~44b + `canada_h100/` 薄壳 52~56，三段式上传→环境→训练）；v1.5 GPT 复审 6 条全部解决：训练入口三模式断言、env 体检补 gsplat 定制接口/VGG/LPIPS、ckpt 容量算法纠正、冒烟两段制、§2.4 重统计、训练集场景 8 个、内插改为披露+参考线；v1.6 本机 40/41/42 写码并跑通（90/90 转换、86/4/2 划分、90 OK 体检），52/53 写码待执行，产物落点改为「写回 case 目录 + 根目录清单」；v1.7 补 §5.3 官方仓 5 个补丁说明、slurm 失联改裸跑；**v1.8（2026-12-10）52 上传完成并通过服务器端验收（22G / 清单哈希 4/4 一致 / 三层路径链全通）、53 环境全过、MVP 仓补丁已提交 `b837b7e`、43/43a/43b 训练主体写码并在蓝区实测（first 8 → resume 9~15 精确对上，见 §6.4）**。
 > 前置依赖：蓝区 H100 排队运行，不打断已有训练；卡位以执行前查询为准，旧版占用时长不代表当前状态。
 > 数据：`D:\dataset\训练数据\UE-20261208-91组`（同事 UE 渲染小批量，91 case，**本机尚未转蓝区**）。
 > 官方仓：蓝区 `/data/00950754/repos/MVP` / 本机 `C:/code/MVP`，基础 commit `a2030d4`；本机存在本地补丁，正式运行必须另记录补丁与实际源码哈希。
@@ -10,17 +10,18 @@
 
 | # | 名称 | 配置 | 进展 |
 |---|---|---|---|
-| 设计 | 方案文档 v1.6 | 三臂 A0/A1/A2；全图输入视角主榜 + 2 个内插视角辅榜 | ✅ 文档已修订 |
-| 前置 | 蓝区卡位 | 执行前查询，排队且不打断已有任务 | ⬜ 待查询 |
+| 设计 | 方案文档 v1.8 | 三臂 A0/A1/A2；全图输入视角主榜 + 2 个内插视角辅榜 | ✅ 文档已修订 |
+| 前置 | 蓝区卡位 | 8 卡全空闲（slurm 关闭，改裸跑） | ✅ 已确认 |
 | 40 | 相机转换（`mvp/`，本机） | UE `cameras.json` → `opencv_cameras.json`，核心 `w2c_out = inv(c2w_ue)`（§6.1） | ✅ 已写+本机跑通（90/90，det=1、dot_min=+1.000、残差 0） |
 | 41 | 划分+评测清单（`mvp/`，本机） | 训练 86 / 测试 Cooper 4 / 诊断 2（含在 86 内）+ `ue_eval_views.json` | ✅ 已写+本机跑通（4 case 各 10 输入+2 内插，跨段覆盖、输入 min 距 0.08~0.21） |
 | 42 | 全量体检（`mvp/`，本机） | 逐 case 统计 + §6.3 深度抽样，出 `ue_split_report.csv` | ✅ 已写+本机跑通（90 OK / 0 FAIL；非相邻重合为环/同轨设计，仅相邻重合判 FAIL） |
-| 52 | 数据上传（`canada_h100/`，WSL rsync） | images+cameras（跳过 depths，实测 **~23GB**：16,489 张 2048² JPG ≈ 1.4MB/张）→ `datasets/ue_20261208_91/`；三段 raw/converted/weights | ✅ 已写 ▶ 传输中（链路拥塞，见 §9 注） |
+| 52 | 数据上传（`canada_h100/`，WSL rsync） | images+cameras（跳过 depths，实测 **~23GB**：16,489 张 2048² JPG ≈ 1.4MB/张）→ `datasets/ue_20261208_91/`；三段 raw/converted/weights | ✅ 已完成（22G/91 case，清单哈希 4/4 对拍一致，三层路径链全通） |
 | 53 | 环境体检（`canada_h100/`） | mvp env verify-only（含 gsplat 定制签名/sh_cuda/VGG/lpips/GPU 最小渲染反向） | ✅ 已跑通（2026-12-10，环境全过；lpips 探测 bug 已修） |
-| 53b | 官方仓补丁提交 | MVP 仓 5 个 `[stage1-repro]` 改动单独 commit + `PATCH_NOTES.md`（§5.3） | ⬜ 待提交 |
+| 53b | 官方仓补丁提交 | MVP 仓 5 个 `[stage1-repro]` 改动单独 commit + `PATCH_NOTES.md`（§5.3） | ✅ 已提交（`b837b7e`） |
 | 前置2 | slurm 失联 | 全部改裸跑（`torchrun`）；**8 卡实测全空闲** | ✅ 已确认（54/55/56 改 `.sh`） |
+| 43 | 训练主体（`mvp/`，跨机） | `43` 入口 + `43a` 配置生成断言 + `43b` 初始化 ckpt 适配 | ✅ 已写+蓝区实测（first 8→resume 9~15 精确对上，见 §6.4） |
 | sanity | A0 本机 sanity | WSL 3090，训练诊断 case 推理（§6.1 两层验证） | ⬜ 未跑 |
-| 54 | 冒烟（`canada_h100/`，裸跑） | 功能段（1~2 卡 `stop_steps=100` + step-0 对照 + 实测 ckpt 大小）+ 吞吐段（8 卡短程跨 epoch） | ⬜ 未写 |
+| 54 | 冒烟（`canada_h100/`，裸跑） | 功能段（1~2 卡 `stop_steps=100` + step-0 对照 + 实测 ckpt 大小）+ 吞吐段（8 卡短程跨 epoch） | ⬜ 未写（ckpt 实测 4.889GB/个 已得，可直接算容量） |
 | A1 | DL3DV 对照臂（55 提交） | 纯 DL3DV 续训，20K 步 / lr 5e-6 / 16 输入 / gs=4 / `freeze_prev`（§5） | ⬜ 未跑 |
 | A2 | **UE 增训臂（主命题，55 提交）** | 纯 UE 86 case / 15,765 帧，同 A1 配方；固定 20K 终点 EMA | ⬜ 未跑 |
 | A0 | baseline 臂（随 56 评测） | `mvp.pt` 原权重，不训练 | ⬜ 未跑 |
@@ -280,7 +281,9 @@
 | `40_convert_ue_cameras.py` | UE 相机 → MVP `opencv_cameras.json` | `w2c_out = inv(c2w_ue)`（§6.1）；从源文件读取实际内参与尺寸，映射 `rgb_path` → `file_path`，写唯一 `scene_name`；不提前归一化/翻轴；在 c2w 上检查 det≈1 与 col2·指向主体>0 |
 | `41_build_ue_splits.py` | 生成训练/测试/诊断及评测视角清单 | 完整相对路径唯一标识 case；输出 86/4/2 清单（2 是 86 的子集）及 §4.2 的 `ue_eval_views.json`；校验身份、重复文件与清单哈希 |
 | `42_check_ue_stats.py` | 全量数据与几何体检 | 帧数、图像尺寸、相机正交性、位姿重复、归一化稳定性、scene_scale、文件对应；可选深度统计按 §6.3 解码，不作为 RGB 训练依赖；输出 `ue_split_report.csv` |
-| `43_train_ue.sh` | **训练主体（A1/A2 通用入口，三种模式互斥）** | 激活 env、由模板 `mvp/configs/ue_finetune.server.yaml` 生成两臂 yaml（setk 覆盖 `data_path`/`checkpoint_dir`）并做官方语义逐项断言（仿 38 号 `want` dict）；`torch.distributed.run` 启动。⚠️ **日志断言按模式区分，统一「无 Resumed optimizer」会误杀正常续训**：**首次增训**=加载统一初始参数（ema→model+EMA 初值）、`reset_training_state: true`，断言「**无** `Resumed optimizer`」+ 首步从 1 起；**断点恢复**=`reset_training_state: false`，恢复完整状态（optimizer/scheduler/步数/EMA），断言「**有** `Resumed optimizer`」+ 首步接原进度，**禁止重新暖启动**；**冒烟**=沿用正式 lr 日程，`stop_steps=100` 提前结束按 100 更新验收（不与「终点 20K」混用）。收尾判定读 ckpt 内 **`param_update_step`**（§4.1），不只看文件名/日志；参数化 `ARM=a1\|a2`、`MODE=first\|resume\|smoke`、`NPROC`、`ENV`，**不绑集群路径** |
+| `43_train_ue.sh` | **训练主体（A1/A2 通用入口，三模式互斥）** | ✅ 已实现并实测（见 §6.4）。**不复制/不改写官方训练代码**，直接调 `train_stage3.py`；配置由 `43a` 从官方 `train_stage3.yaml` 派生（非另写模板）。前置：repo 补丁存在性、数据清单、磁盘余量、**目标卡显存空闲**（裸跑无调度器保护）、**MASTER_PORT 未被占用**（孤儿 torchrun 会 EADDRINUSE + 占 50G 显存）。启动断言按模式区分（统一「无 Resumed optimizer」会误杀正常续训）：**first/smoke**=`reset_training_state: true`，断言「**无** `Resumed optimizer`」+ 首步从 1 起；**resume**=不设 `resume_ckpt`、`reset_training_state: false`，断言「**有** `Resumed optimizer`」+ 首步接原进度 + EMA 未被覆盖。另断言 `missing_keys` 全部落在 `loss_computer.*`。收尾判定读 ckpt 内 **`param_update_step`**（§4.1），resume 下若 ckpt 已超目标则提示而非判失败。`stop_steps` **三模式统一**（0=跑满，>0=停在该步），用于冒烟与长训分段。参数化 `ARM`/`MODE`/`NPROC`/`STOP_STEPS`/`OUT`，**不绑集群路径** |
+| `43a_make_ue_config.py` | 配置生成 + 语义断言 | ✅ 已实现。加载官方 yaml → 只覆盖白名单键 → 读回逐项断言：**54 项 FROZEN 键必须与官方完全相同**（模型结构/损失权重/优化器/采样/AMP）、单桶断言、**白名单外的配置差异为零**。这是"训练逻辑与原代码一致"的机器可验证保证 |
+| `43b_prepare_init_ckpt.py` | `mvp.pt` → 初始化 ckpt | ✅ 已实现。实测 `mvp.pt` 顶层只有 `['ema']`（162 张量），而 `auto_resume_job` 硬读 `checkpoint['model']` → 必须适配。**只做 key 重映射**（同一份参数同时作 model 与 EMA 初值），不含 optimizer/scheduler/steps（配合 `reset_training_state=true`）。实测 162 个非 loss 张量与模型 **100% 对齐（0 缺失/0 shape 不匹配）**，其余 66 个是 `loss_computer.perceptual_loss_module`（从 VGG `.mat` 自加载） |
 | `44_eval_ue.py` | UE 主榜与内插辅榜 | 按冻结视角清单同一次前馈生成高斯、两组渲染；输出完整结果身份、逐视角/逐 case 分数和失败状态 |
 | `44b_eval_hisilicon.sh` | 海思榜 wrapper | 复用 `11_run_inference.sh` 前先**补失败传播**（`:64-82` 的「存在 psnr.json 即跳过、失败 continue」缺陷，§4.3）；要求 34/34、每例 10 视角 |
 
@@ -324,6 +327,26 @@
 - ∴ 用 PIL（或任何按 RGB 解释读取的库）读回来，先把通道转成 uint32 再移位：**`depth_m = ((B<<16) | (G<<8) | R) / 1000`**；不可直接对 uint8 移位。原记录按反向字节序解码曾得到约 7800 m 的异常值。
 - 直觉佐证：文件 B 通道只有 {0, 15} 两个值 —— 正是「高位字节」特征（深度 <16 m 时高 8 位 = 0），**不是数据损坏**。
 - 原抽样解码记录（`depth_000.png`）：1.21 m ~ 1000 m（8.8% 像素饱和为远背景天空），主体深度 p50 ≈ 1.45 m 与相机半径 1.5 m 数量级一致；证据边界见 §2.5。
+
+### 6.4 43 训练入口实测（2026-12-10，蓝区 H100 单卡）
+
+**核心纪律**：本实验只增训人像数据，训练逻辑必须与原代码一致。因此 43 **不复制、不改写** `train_stage3.py` / `model/` / `loss/`，而是直接调官方入口；一切差异收敛到 `43a` 的白名单，并由「白名单外零差异」断言机器校验。
+
+| 验证项 | 实测结果 |
+|---|---|
+| 配置一致性 | `43a` 断言 **54 项 FROZEN 键**（模型结构/损失权重/优化器/采样/AMP/分辨率）与官方 yaml 完全相同；白名单外的差异 **0 处** |
+| 初始化对齐 | `mvp.pt['ema']` 162 张量与模型非 loss 参数 **100% 覆盖**（0 缺失 / 0 shape 不匹配 / 241,225,216 参数）；`43b` 输出 1.80 GiB |
+| `missing_keys` | 66 个全部是 `loss_computer.perceptual_loss_module.*`（VGG 从 `imagenet-vgg-verydeep-19.mat` 自加载，首层权重和 270.43 非零）→ 无真实缺失 |
+| first 模式 | 停 8 步，`param_update_step=8` 精确匹配；首步 = 1；**无** `Resumed optimizer` ✅ |
+| resume 模式 | 从 8 步续到 15 步，**首步 = 9**（接上原进度）；日志有 `Resumed optimizer and lr_scheduler` + `Resumed EMA` + `resumed: keep EMA restored`；`param_update_step=15` ✅ |
+| ckpt 大小 | **4.889 GB/个**（model + EMA + AdamW 状态 + scheduler + loss 模块）→ 20 保存 × 2 臂 ≈ **196 GB**，SSD 需按此实测值预算（§6.0a 55） |
+| 单步耗时 | 单卡 16v/bs4/544×960 ≈ **1.9 s/step**；20000 步约 10.6 h/臂（单卡），8 卡 DDP 需实测吞吐 |
+
+**踩过的坑（都已修进脚本）**：
+1. `stop_steps` 曾只在 smoke 模式传给 `43a`，导致 first/resume 的 `STOP_STEPS` 被静默忽略 → 想"先跑 5000 步再续"会直接跑满 20000。现三模式统一传。
+2. `rich` 的 print 会按终端宽度折行，`missing_keys=[...]` 被切断导致正则解析失败 → 现先把换行合并再匹配。
+3. 孤儿 `torchrun` 进程会占住端口（EADDRINUSE）并吃 50 GB 显存 → 现加**端口占用预检** + **显存空闲预检**，并用负 PID 杀整个进程组。
+4. `LR: 0.000000` **是正常的**：cosine + warmup 3000，"训练步/3000" 使其极小（第 100 步 lr = 1.67e-7），`%f` 打印成 0；ckpt 内 `optimizer.param_groups.lr` 可验证。
 
 ---
 
