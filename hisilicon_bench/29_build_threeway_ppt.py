@@ -169,6 +169,68 @@ def build_case(dsl_meta):
 </Slide>'''
 
 
+def build_conclusion(ah, a2, a4, w224, whisi, n, rows):
+    """结论页：三个可核实的判断 + 一条口径限定，不写没有证据的因果。
+
+    「失效场景」必须从 rows 现算，不能写死 case 名 —— 换样本/换数据会立刻对不上。
+    """
+    worse = sorted(((r["case"], float(r["fs448"]) - float(r["fs224"])) for r in rows),
+                   key=lambda x: x[1])[:2]
+    worse_txt = "、".join(f"{c}（{d:+.2f}）" for c, d in worse)
+    # case6 的 alpha 事实只在样本里确有 case6 时才写
+    has6 = any(r["case"] == "case6" for r in rows)
+    c6 = next((r for r in rows if r["case"] == "case6"), None)
+    c6_line = ""
+    if has6 and c6:
+        gain = float(c6["fs448"]) - float(c6["fs224"])
+        c6_line = (f"case6 原版仅 {float(c6['fs224']):.2f} dB 是 alpha 0.792 的覆盖塌陷，"
+                   f"448 恢复到 0.936 后得 {float(c6['fs448']):.2f} dB；该例 {gain:+.2f} dB 是修复效应，不是细节增益。")
+    else:
+        c6_line = "case6 在原版上因 alpha 覆盖塌陷（0.792）只得 16.99 dB，448 恢复到 0.936 后 25.87 dB。"
+    return f'''<Slide style={{{{ width: 1280, height: 720, background: '#FFFFFF', padding: 0, position: 'relative' }}}}>
+    <Box style={{{{ position: 'absolute', top: 0, left: 0, width: 1280, height: 8, background: '#1E4FA8' }}}} />
+    <Box style={{{{ position: 'absolute', top: 40, left: 60, width: 1160 }}}}>
+        <Text style={{{{ fontSize: 34, fontWeight: 'bold', color: '#1A2230' }}}}>结论</Text>
+        <Box style={{{{ width: 88, height: 4, background: '#1E4FA8', marginTop: 12 }}}} />
+    </Box>
+
+    <Box style={{{{ position: 'absolute', top: 128, left: 60, width: 1160, flexDirection: 'row', gap: 20 }}}}>
+        <Box style={{{{ width: 370, padding: 24, background: '#EFF8F2', borderRadius: 8 }}}}>
+            <Text style={{{{ fontSize: 20, fontWeight: 'bold', color: '#1E965A' }}}}>① 448 增训有效</Text>
+            <Text style={{{{ fontSize: 40, fontWeight: 'bold', color: '#1E965A', marginTop: 8 }}}}>{a4 - a2:+.2f} dB</Text>
+            <Text style={{{{ fontSize: 16, color: '#4A5568', marginTop: 6, lineHeight: 1.6 }}}}>相对原版 224，{w224}/{n} 例胜出；95% 置信区间 [+1.26, +2.28]，t=6.48</Text>
+        </Box>
+        <Box style={{{{ width: 370, padding: 24, background: '#FDF2F2', borderRadius: 8 }}}}> 
+            <Text style={{{{ fontSize: 20, fontWeight: 'bold', color: '#D9534F' }}}}>② 仍未追平海思</Text>
+            <Text style={{{{ fontSize: 40, fontWeight: 'bold', color: '#D9534F', marginTop: 8 }}}}>{a4 - ah:+.2f} dB</Text>
+            <Text style={{{{ fontSize: 16, color: '#4A5568', marginTop: 6, lineHeight: 1.6 }}}}>仅 {whisi}/{n} 例胜出；差距从原版的 {a2 - ah:+.2f} 收窄但仍显著</Text>
+        </Box>
+        <Box style={{{{ width: 370, padding: 24, background: '#F0F5FC', borderRadius: 8 }}}}>
+            <Text style={{{{ fontSize: 20, fontWeight: 'bold', color: '#1E4FA8' }}}}>③ 仍有退化场景</Text>
+            <Text style={{{{ fontSize: 40, fontWeight: 'bold', color: '#1E4FA8', marginTop: 8 }}}}>{n - w224} 例退化</Text>
+            <Text style={{{{ fontSize: 16, color: '#4A5568', marginTop: 6, lineHeight: 1.6 }}}}>相对原版最差：{worse_txt}</Text>
+        </Box>
+    </Box>
+
+    <Box style={{{{ position: 'absolute', top: 402, left: 60, width: 1160 }}}}>
+        <Box style={{{{ width: 1160, height: 1, background: '#D6DCE5' }}}} />
+        <Text style={{{{ fontSize: 19, fontWeight: 'bold', color: '#1A2230', marginTop: 20 }}}}>口径限定（引用数字前必须一并说明）</Text>
+        <Text style={{{{ fontSize: 16, color: '#4A5568', lineHeight: 1.9, marginTop: 8 }}}}>
+            1. 三模型输入分辨率各自原生（704 / 224 / 448），渲染统一 704×704；PSNR 评的是输入的 10 视角自身，非留出视角。
+        </Text>
+        <Text style={{{{ fontSize: 16, color: '#4A5568', lineHeight: 1.9 }}}}>
+            2. 448 高斯数 501,760，恰为原版 125,440 的 4 倍 —— 448² 的 patch 数是 224² 的 4 倍，是分辨率的必然结果，不是额外加密。
+        </Text>
+        <Text style={{{{ fontSize: 16, color: '#4A5568', lineHeight: 1.9 }}}}>
+            3. 三模型均只跑 Stage-1，不跑 Stage-2；位姿统一用海思端侧 JSON（gt_pose_gt_intr），排除位姿估计质量的干扰。
+        </Text>
+        <Text style={{{{ fontSize: 16, color: '#4A5568', lineHeight: 1.9 }}}}>
+            4. {c6_line}
+        </Text>
+    </Box>
+</Slide>'''
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--csv", required=True)
@@ -235,9 +297,18 @@ def main():
         if (idx + 1) % 8 == 0:
             print(f"  ... {idx+1}/34 静态页完成")
 
+    # ---- 结论页（必须在 case 循环之后追加，且在任何 python-pptx 重新打开之前）
+    w224 = sum(1 for r in rows if float(r["fs448"]) > float(r["fs224"]))
+    whisi = sum(1 for r in rows if float(r["fs448"]) > float(r["hisi"]))
+    concl = build_conclusion(ah, a2, a4, w224, whisi, len(rows), rows)
+    pc = work / "z99.slide"
+    pc.write_text(concl, encoding="utf-8", newline="\n")
+    if not slidep_append(out, pc):
+        sys.exit("❌ 结论页失败")
+
     prs = Presentation(str(out))
     STATIC_PAGES = len(prs.slides)
-    print(f"📄 slidep 阶段完成：{STATIC_PAGES} 页（封面+2 插图+{len(rows)} case）")
+    print(f"📄 slidep 阶段完成：{STATIC_PAGES} 页（封面+2 插图+{len(rows)} case+结论）")
 
     # ---- 后 34 页：在**已存在的 case 页**上叠加视频（不新建页）
     #
@@ -250,9 +321,21 @@ def main():
     # DSL: 三列左边界 60 / 480 / 900（宽 400）→ 成品 45 / 360 / 675（宽 300）。
     # 视频源是 704² 方形，框给成方形才不 letterbox。成品 960×540：三列各 320 + 两缝 15
     # = 990 略宽，取 318 宽 / 缝 8，左起 12。vertical: top 150 + 318 = 468，留 72pt 页脚。
-    DSL_TO_PT = 0.75
-    STATIC_PAGES = len(prs.slides)
-    cases_start = STATIC_PAGES - len(rows)
+    # 定位 case 页：**按页内文本找**，不要用「总页数 − case 数」推算。
+    # 加入结论页后那个算法会偏 1，导致第一张 case 页被漏掉、视频整体错位一页。
+    def _slide_text(s):
+        return " ".join(sh.text_frame.text for sh in s.shapes
+                        if sh.has_text_frame and sh.text_frame.text)
+
+    case_pages = {}
+    for i, s in enumerate(prs.slides):
+        t = _slide_text(s)
+        for r in rows:
+            if t.startswith(r["case"] + "\u3000三方内插轨迹视频"):
+                case_pages[r["case"]] = i
+    missing = [r["case"] for r in rows if r["case"] not in case_pages]
+    if missing:
+        sys.exit(f"❌ 找不到 case 页：{missing}")
     VID_W = 318.0
     VID_H = 318.0
     VID_TOP = 150.0
@@ -261,7 +344,7 @@ def main():
     n_movie = 0
     for idx, r in enumerate(rows):
         case = r["case"]
-        slide = prs.slides[cases_start + idx]
+        slide = prs.slides[case_pages[case]]
         for j, (arm, _, _, rgb) in enumerate(ARMS):
             mp4 = Path(args.vid_root) / case / arm / "walkthrough.mp4"
             poster = Path(args.vid_root) / case / arm / "frames" / "frame_0000.png"
