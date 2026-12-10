@@ -239,14 +239,26 @@ def render_arm(arm, ply, cam_json, case_dir, frames_per_seg, S, frames_dir, devi
     return n, len(path)
 
 
-def write_video(frames_dir, mp4, fps, bitrate="8M", pingpong=True):
+def write_video(frames_dir, mp4, fps, crf=20, preset="slow", pingpong=True):
+    """把帧序列编码成 mp4。
+
+    用 CRF 而不是恒定码率：本轮实测（case1/fs448，109 帧 704²）——
+      8 Mbps 恒定码率  9.02 MB
+      CRF 18           0.99 MB  video-PSNR 40.43 dB
+      CRF 20           0.78 MB  video-PSNR 39.89 dB
+      CRF 22           0.63 MB  video-PSNR 39.28 dB
+    3DGS 渲染画面平滑、帧间连贯，8 Mbps 有约 9 倍冗余。默认 CRF 20：视频自身
+    失真 39.9 dB，远高于肉眼可辨阈值，也远高于三方 PSNR 差距（~1.7 dB）的判读
+    需求；38 页 PPT 从 972 MB 降到约 100 MB。要更高保真用 --crf 18。
+    """
     import imageio.v2 as imageio
     pngs = sorted(frames_dir.glob("frame_*.png"))
     if not pngs:
         return 0
     seq = list(pngs) + (list(reversed(pngs[:-1])) if pingpong else [])
     writer = imageio.get_writer(
-        str(mp4), fps=fps, codec="libx264", quality=None, bitrate=bitrate,
+        str(mp4), fps=fps, codec="libx264", quality=None,
+        ffmpeg_params=["-crf", str(crf), "-preset", preset],
         ffmpeg_log_level="error", macro_block_size=1,
         output_params=["-pix_fmt", "yuv420p", "-movflags", "+faststart"],
     )
@@ -269,6 +281,10 @@ def main():
     ap.add_argument("--fps", type=int, default=24)
     ap.add_argument("--frames-per-seg", type=int, default=12)
     ap.add_argument("--arms", default="hisi,fs224,fs448")
+    # 编码质量：CRF 越小越清晰、体积越大。实测 704²/24fps 下
+    # CRF 18→1.0MB/40.4dB、20→0.78MB/39.9dB、22→0.63MB/39.3dB。
+    ap.add_argument("--crf", type=int, default=20)
+    ap.add_argument("--preset", default="slow", help="libx264 preset，slow 已足够快")
     args = ap.parse_args()
 
     out = Path(args.out)
@@ -313,7 +329,7 @@ def main():
                            args.size, fd, "cuda")
         if n:
             mp4 = out / arm / "walkthrough.mp4"
-            nv = write_video(fd, mp4, args.fps)
+            nv = write_video(fd, mp4, args.fps, crf=args.crf, preset=args.preset)
             index[arm] = {"mp4": str(mp4), "frames": n, "video_frames": nv,
                           "ply": ply, "cameras": cam_json, "size": args.size,
                           "fps": args.fps, "frames_per_seg": args.frames_per_seg}

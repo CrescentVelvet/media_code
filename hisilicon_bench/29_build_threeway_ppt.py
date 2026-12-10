@@ -154,15 +154,15 @@ def build_case(dsl_meta):
     <Box style={{{{ position: 'absolute', top: 74, left: 60, width: 1160 }}}}>
         <Text style={{{{ fontSize: 15, color: '#4A5568' }}}}>轨迹：10 个 context 机位串成开链，Catmull-Rom 位置 + SLERP 朝向，端点复制切线，不闭环　·　24 fps　·　正放倒放拼接 · 渲染 704×704</Text>
     </Box>
-    <Box style={{{{ position: 'absolute', top: 112, left: 20, width: 400 }}}}>
+    <Box style={{{{ position: 'absolute', top: 126, left: 21, width: 404 }}}}>
         <Text style={{{{ fontSize: 19, fontWeight: 'bold', color: '#{hexs(ARMS[0][3])}' }}}}>海思竞品　<Text style={{{{ fontSize: 16, color: '#8B97A8', fontWeight: 'normal' }}}}>PSNR {h:.2f} dB</Text></Text>
         <Text style={{{{ fontSize: 14, color: '#8B97A8' }}}}>704 × 704 输入</Text>
     </Box>
-    <Box style={{{{ position: 'absolute', top: 112, left: 452, width: 400 }}}}>
+    <Box style={{{{ position: 'absolute', top: 126, left: 438, width: 404 }}}}>
         <Text style={{{{ fontSize: 19, fontWeight: 'bold', color: '#1E4FA8' }}}}>FineSplat 原版　<Text style={{{{ fontSize: 16, color: '#8B97A8', fontWeight: 'normal' }}}}>PSNR {f2:.2f} dB</Text></Text>
         <Text style={{{{ fontSize: 14, color: '#8B97A8' }}}}>224 × 224 输入 · 输入位姿 JSON</Text>
     </Box>
-    <Box style={{{{ position: 'absolute', top: 112, left: 884, width: 380 }}}}>
+    <Box style={{{{ position: 'absolute', top: 126, left: 855, width: 404 }}}}>
         <Text style={{{{ fontSize: 19, fontWeight: 'bold', color: '#1E965A' }}}}>FineSplat-448　<Text style={{{{ fontSize: 16, color: '#8B97A8', fontWeight: 'normal' }}}}>PSNR {f4:.2f} dB</Text></Text>
         <Text style={{{{ fontSize: 14, color: '#8B97A8' }}}}>448 × 448 输入 · 输入位姿 JSON</Text>
     </Box>
@@ -336,10 +336,23 @@ def main():
     missing = [r["case"] for r in rows if r["case"] not in case_pages]
     if missing:
         sys.exit(f"❌ 找不到 case 页：{missing}")
-    VID_W = 318.0
-    VID_H = 318.0
-    VID_TOP = 150.0
-    XS = [12.0, 338.0, 664.0]
+
+    # ---- 三列几何（单位 pt，成品画布 960×540）
+    # 约束：3W + 2*GAP + 2*MARGIN = 960，取 MARGIN=16、GAP=10 → W=302.67
+    #   右缘 = 16 + 3*302.67 + 2*10 = 944，右侧余 16 —— 与左边距对称。
+    # ⚠️ 旧值 XS=[12,338,664] W=318 会让第三列右缘落到 982，超画布 22pt（本轮返工原因）。
+    # 视频源是 704² 方形，框也必须给成方形，否则 PowerPoint 会 letterbox 出黑边。
+    SLIDE_W, SLIDE_H = 960.0, 540.0
+    MARGIN, GAP = 16.0, 10.0
+    VID_W = (SLIDE_W - 2 * MARGIN - 2 * GAP) / 3.0      # 302.667
+    VID_H = VID_W
+    # 3 个正方形并排时宽度已吃满，垂直方向必然有富余 → 把视频带在
+    # 「副标题底部 118pt」到「画布底 540pt」之间做垂直居中，避免上紧下松。
+    TEXT_BOTTOM = 118.0
+    VID_TOP = TEXT_BOTTOM + (SLIDE_H - TEXT_BOTTOM - VID_H) / 2.0   # ≈177.7
+    XS = [MARGIN + j * (VID_W + GAP) for j in range(3)]  # [16, 328.67, 641.33]
+    assert XS[-1] + VID_W <= SLIDE_W - MARGIN + 1e-6, "视频超出画布右缘"
+    assert VID_TOP + VID_H <= SLIDE_H, "视频超出画布下缘"
 
     n_movie = 0
     for idx, r in enumerate(rows):
