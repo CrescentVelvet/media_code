@@ -31,13 +31,33 @@
   # 0) 先验 960P 档本身（不需要全量转换，抽 3 个 zip 即可，1 分钟内）
   python 23b_prepare_dl3dv_960.py --verify-cross-scale
 
-  # 1) train（全量约 2.8T，预估 6~10h）
+  # 1) train（全量约 2.8T；**workers=2，约 24h**，见下方「并发」一节）
   python 23b_prepare_dl3dv_960.py --subset train \
-      --scenes-file /tmp/dl3dv_train_ids.txt --workers 12
+      --scenes-file /tmp/dl3dv_train_ids.txt --workers 2
 
   # 2) test（140 个场景，几分钟）
   python 23b_prepare_dl3dv_960.py --subset test \
-      --scenes-file /c/code/FineSplat/src/data/DL3DV/test_scenes.txt --workers 8
+      --scenes-file /c/code/FineSplat/src/data/DL3DV/test_scenes.txt --workers 2
+
+## 并发：为什么默认 workers 从 12 改成 2（2026-12-10 实测）
+
+`/data/sata` 是 **linear LVM**（不是 stripe）：实测写 10GB 只落在 `sdd` 一块盘上，
+其余 5 盘增量 0.00GB。源 zip 与产物又同在 `satavg-satalv` 上，所以转换本质是
+**在同一块机械盘上交替读 zip、写 png**。单盘读写共享上限约 55MB/s。
+
+四组各 ≥8 分钟的对照（`Dirty` 全程稳定，非缓存假象）：
+
+| workers | 场景/分钟 | MB/s |
+|---|---|---|
+| 1 | 5.23 | 27.2 |
+| **2** | **6.34** | **34.4** |
+| 3 | 5.2 | ~21 |
+| 4 | 2.33 | 9.5 |
+
+**worker 越多越慢**：w4 只有 w2 的 37%。多进程在单盘上互相打断寻道。
+⚠️ 别用短窗口测速——本机 `dirty_background_ratio=10%` = 151GB，写 1~2GB 全被内存
+吸收，测出 290~742MB/s 的假值。必须跑 ≥8 分钟并确认 `Dirty` 没持续增长。
+完整推导与两个被证伪的优化（按物理顺序读、整包读进内存）见 `NOTES.md` 第 48 条。
 
   # 3) 小试（先转 5 个场景测速，再决定全量）
   python 23b_prepare_dl3dv_960.py --subset train --limit 5 --dry
@@ -123,7 +143,8 @@ def main() -> int:
     ap.add_argument("--scenes-file", default="", help="scene_id 清单（一行一个）")
     ap.add_argument("--src", default=D960)
     ap.add_argument("--out", default=O960)
-    ap.add_argument("--workers", type=int, default=12)
+    ap.add_argument("--workers", type=int, default=2,
+                    help="默认 2（实测最优）；>2 会在单盘上互相打断寻道，见模块 docstring")
     ap.add_argument("--volumes", default="", help="默认全量 1K..11K")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--dry", action="store_true")

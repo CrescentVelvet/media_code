@@ -362,7 +362,10 @@ def main() -> int:
     ap.add_argument("--out", default="/data/sata/00950754/dl3dv/dl3dv_480_fs")
     ap.add_argument("--scenes-file", default="", help="id 列表（每行 scene_id），只转这些")
     ap.add_argument("--volumes", default="1K,4K,8K", help="默认仅三卷子集；完整数据需显式指定 1K 至 11K")
-    ap.add_argument("--workers", type=int, default=12)
+    ap.add_argument("--workers", type=int, default=2,
+                    help="默认 2。实测 /data/sata 是 linear LVM（单盘），"
+                         "workers>2 反而更慢：w2 6.34 场景/min、w4 只有 2.33。"
+                         "详见 NOTES.md 第 48 条")
     ap.add_argument("--subset", default="train", choices=["train", "test"],
                     help="转换落点子目录；test 用于官方评测数据（root/split 约定）")
     ap.add_argument("--limit", type=int, default=0)
