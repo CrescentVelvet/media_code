@@ -173,7 +173,9 @@ if [ "$STAGE" = "raw" ] || [ "$STAGE" = "all" ]; then
 fi
 
 # ---------- stage: converted（40/41/42 产物，只传白名单小文件） ----------
-CONV_INCL=(--include='*/' --include='opencv_cameras.json' --include='ue_*.txt'
+# 注意 --include='*/' 会连 depths/ 这类空目录一起建出来（本机 depths 只传目录名不传内容），
+# 加 --exclude='depths/' 且置于 include 之前，避免远端出现 90 个空 depths 壳。
+CONV_INCL=(--exclude='depths/' --include='*/' --include='opencv_cameras.json' --include='ue_*.txt'
            --include='ue_eval_views.json' --include='ue_manifest.json'
            --include='ue_split_report.csv' --exclude='*')
 if [ "$STAGE" = "converted" ] || [ "$STAGE" = "all" ]; then
