@@ -51,6 +51,9 @@ export HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}"
 # mvp env 是唯一带 sh_degree_opacity 的环境，别改默认值
 CONDA_ENV="${CONDA_ENV:-mvp}"
 export CONDA_ENV
+# MVP_SKIP_CONDA=1：调用方自带绝对路径解释器（如蓝区 H100 的 envs/mvp/bin/python，
+# 那台机器没有 conda），跳过 conda 激活。默认不设置 -> 行为与以前完全一致。
+if [ "${MVP_SKIP_CONDA:-0}" != "1" ]; then
 if ! command -v conda >/dev/null 2>&1; then
     for _cb in "$HOME/miniconda3" "$HOME/anaconda3" "/opt/conda"; do
         if [ -f "$_cb/etc/profile.d/conda.sh" ]; then
@@ -63,10 +66,12 @@ fi
 if ! command -v conda >/dev/null 2>&1; then
     echo "ERROR: conda not found on PATH (need env '$CONDA_ENV')." >&2
     echo "       Install miniconda or run: source ~/miniconda3/etc/profile.d/conda.sh" >&2
+    echo "       若用绝对路径解释器（无 conda 的机器），设 MVP_SKIP_CONDA=1 并传 PYBIN" >&2
     exit 1
 fi
 source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate "$CONDA_ENV" 2>/dev/null || true
+fi
 
 if [ -n "${GPU:-}" ]; then
     export CUDA_VISIBLE_DEVICES="$GPU"
