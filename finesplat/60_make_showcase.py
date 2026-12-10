@@ -358,7 +358,33 @@ def fig_overview(ck: list[dict], scenes: list[str], out: Path, view: int = 0,
     ordered = sorted(scenes, key=lambda s: ck[-1]["per_scene"][s])
 
     per_row = max(2, min(per_row, ncol))
-    n_block_rows = math.ceil(ncol / per_row)
+
+    # ⚠️ 按 per_row 硬折行会在「列数不是每行张数的整数倍」时留出难看的尾行。
+    # 2026-12-10 实测：19 列（GT + 17 档 + 起点）按每行 6 折成 6+6+6+1，
+    # 第 4 行只剩 85K 一张、右侧整片空白，看起来像排版坏了。
+    # 解法：在不超过 per_row 的候选里，优先「行数最少」，其次「尾行最满」，
+    # 让每行张数自动均衡（19 列 → 5+5+5+4，18 列 → 6+6+6 不变）。
+    # 格子只会变大不会变小，因此不会超页面宽度。
+    def _plan(pr: int) -> tuple[int, float]:
+        rows = math.ceil(ncol / pr)
+        last = ncol - (rows - 1) * pr
+        return rows, last / pr
+
+    best_pr = per_row
+    best_rows = math.ceil(ncol / per_row)
+    for pr in range(per_row, 1, -1):
+        rows, fill = _plan(pr)
+        # 更少行数直接胜出；同样行数下要求尾行至少六成满
+        if rows < best_rows or (rows == best_rows and fill >= 0.6):
+            best_pr, best_rows = pr, rows
+    if best_pr != per_row:
+        print("[info] 总览图每行 %d → %d 张（%d 列均衡为 %d 行，避免尾行只剩 1 张）"
+              % (per_row, best_pr, ncol, best_rows))
+        per_row_changed = True
+    else:
+        per_row_changed = False
+    per_row = best_pr
+    n_block_rows = best_rows
 
     cap_h = 26          # 每张小图下方的阶段名
     gap = 14            # 场景块之间的间隔
@@ -416,8 +442,17 @@ def fig_overview(ck: list[dict], scenes: list[str], out: Path, view: int = 0,
 
     # 图片总宽对齐页面 content 宽：超出会被浏览器缩小，格子再大也白搭。
     # 先按目标宽反推 cell，保证 1 张图像素 ≈ 1 个屏幕像素。
+    #
+    # ⚠️ 2026-12-10：调用方（69 号 overview_safe_cell）按**它传的 per_row** 算好 cell
+    # 再显式传进来。上面把 per_row 均衡成更小值后，若继续沿用那个较小的 cell，
+    # 画布宽 = 均衡后列数 × 旧 cell，会白丢掉右侧（19 列实测 1034 < 1196）。
+    # 故：per_row 被改过 → 按实际列数重算 cell 填满宽度；没改 → 尊重调用方上限。
+    # 高度安全由 69 号的「OSError → cell×0.65 重试」兜底。
     auto_cell = max(96, (target_w - label_w - pad * 2) // per_row)
-    cell = cell if cell > 0 else auto_cell
+    if cell > 0 and not per_row_changed:
+        cell = min(cell, auto_cell) if cell > auto_cell else cell
+    else:
+        cell = auto_cell
     block_w = per_row * cell
     block_h = n_block_rows * (cell + cap_h)
 
@@ -428,13 +463,34 @@ def fig_overview(ck: list[dict], scenes: list[str], out: Path, view: int = 0,
     canvas = Image.new("RGB", (W, H), "white")
     draw = ImageDraw.Draw(canvas)
 
+    # 逐行张数分布：均衡后每行不一定等量（如 19 列 → 5+5+5+4），
+    # 所以不能用 divmod(j, per_row) 定位，必须先算好每行的起止下标。
+    row_slots: list[int] = []
+    left = ncol
+    for r in range(n_block_rows):
+        take = math.ceil(left / (n_block_rows - r))
+        row_slots.append(take)
+        left -= take
+    row_start = [sum(row_slots[:r]) for r in range(n_block_rows)]
+    assert sum(row_slots) == ncol, (row_slots, ncol)
+    # 各行起始列是 cidx*cell，最宽行不超过 per_row 张，故 W 按 per_row*cell 足够；
+    # 显式断言防止以后改分布时越界（越界会被静默裁剪，见 §11 的教训）。
+    assert max(row_slots) * cell <= block_w, (row_slots, cell, block_w)
+
+    def _pos(j: int) -> tuple[int, int]:
+        """第 j 张图 → (行号, 该行内列号)。"""
+        for r, st in enumerate(row_start):
+            if j < st + row_slots[r]:
+                return r, j - st
+        return n_block_rows - 1, row_slots[-1] - 1
+
     for i, s in enumerate(ordered):
         y0 = pad + head_h + i * (block_h + gap)
         ims = [Image.open(base[s] / "target" / f"{view}.png").convert("RGB")]
         ims += [Image.open(dirs[c["tag"]][s] / "rendering" / f"{view}.png").convert("RGB")
                 for c in ck]
         for j, (lab, im) in enumerate(zip(labels, ims)):
-            r, cidx = divmod(j, per_row)
+            r, cidx = _pos(j)
             x = pad + label_w + cidx * cell
             y = y0 + r * (cell + cap_h)
             canvas.paste(im.resize((cell, cell), Image.LANCZOS), (x, y))
@@ -459,7 +515,8 @@ def fig_overview(ck: list[dict], scenes: list[str], out: Path, view: int = 0,
             ty += lh2
 
     draw.text((pad, 6), f"31 个场景总览 · 第 {view} 个留出视角 · 由差到好排序 · "
-                        f"每行 {per_row} 个阶段（共 {ncol} 个，折 {n_block_rows} 行）",
+                        f"共 {ncol} 个阶段，折 {n_block_rows} 行"
+                        f"（每行 {min(row_slots)}–{max(row_slots)} 个）",
               fill=C_MAIN, font=f_lab)
     # 存 JPEG 而非 PNG：这张是 31 块 × 5 行照片拼图，PNG 要 30MB 以上，页面滚动就卡；
     # q92 视觉无损（无文字大色块边缘），体积降到 1/4。
