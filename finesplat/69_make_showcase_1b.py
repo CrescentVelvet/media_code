@@ -544,6 +544,13 @@ th,td{padding:9px 22px;text-align:center;border-bottom:1px solid #eef2f5}
 th{background:var(--main);color:#fff;font-weight:500;font-size:13px}
 td.k{font-weight:600;color:var(--main);background:#f9fbfc}
 tr:last-child td{border-bottom:none}
+/* 1-c 列：绿色竖条区分"换模型"，同时让它在同表里不被误读成 1-b 的某一档 */
+th.s2h{background:#1f7a3d}
+td.s2c{background:#f4faf6;color:#1f6b38;font-weight:600}
+.chip.s2chip{background:#e3f3e8;color:#1f6b38}
+.s2t{color:#1f6b38}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:16px}
+@media(max-width:980px){.two{grid-template-columns:1fr}}
 table.dense{font-size:12.5px;width:100%}
 table.dense th,table.dense td{padding:6px 9px}
 tr.mean td{background:#eef3f7;font-weight:600}
@@ -565,8 +572,7 @@ padding:14px 18px;margin:16px 0;font-size:13.5px;color:#6b5417}
 def write_html(ck: list[dict], base: dict | None, flat: float, scenes: list[str],
                scen: list[tuple[int, str, str]], ctxs: list[dict],
                out: Path, meta: str,
-               s2: dict | None = None, s2ctx: dict | None = None,
-               scen2: list[tuple[int, str, str]] | None = None) -> None:
+               s2: dict | None = None, s2ctx: dict | None = None) -> None:
     last = ck[-1]
     first = ck[0]
 
@@ -591,7 +597,7 @@ def write_html(ck: list[dict], base: dict | None, flat: float, scenes: list[str]
       </div>"""
 
     cards = (card_html(base, True) if base else "") + "".join(card_html(c) for c in ck)
-    # 1-c 单独一张卡：它不在 1-b 轨迹上，卡片必须能一眼看出是「另一个模型」
+    # 1-c 一张卡：绿色实线框 + 标明"换模型"，与 1-b 轨迹卡区分开
     if s2 is not None:
         dv2 = s2["psnr"] - ck[-1]["psnr"]
         cards += f"""
@@ -602,7 +608,11 @@ def write_html(ck: list[dict], base: dict | None, flat: float, scenes: list[str]
         <div class="delta {'up' if dv2 >= 0 else 'down'}">{dv2:+.3f} dB vs 1-b {ck[-1]['tag']}</div>
       </div>"""
 
-    # ---- 逐场景表（1-a 起点 + 1-b 各档 + 与起点的差）
+    # ---- 逐场景表（1-a 起点 + 1-b 各档 + 1-c + 与起点的差）
+    # 1-c 直接并进同一张表（末列之前），不再单开一张只有两行的表。
+    # ⚠️ 1-c 的列必须紧邻 1-b 末档并带 `1-c ` 前缀：两者的 5K 撞号，
+    # 不加前缀会被读成"同一模型的第 5K 步"。
+    s2l = [s2] if s2 is not None else []
     ordered_scenes = sorted(scenes, key=lambda s: last["per_scene"][s])
     rows = ""
     for s in ordered_scenes:
@@ -610,6 +620,7 @@ def write_html(ck: list[dict], base: dict | None, flat: float, scenes: list[str]
         if base:
             tds += "<td>%.2f</td>" % base["per_scene"][s]
         tds += "".join("<td>%.2f</td>" % c["per_scene"][s] for c in ck)
+        tds += "".join("<td class='s2c'>%.2f</td>" % c["per_scene"][s] for c in s2l)
         if base:
             dv = last["per_scene"][s] - base["per_scene"][s]
             tds += "<td class='%s'>%+.2f</td>" % ("up" if dv >= 0 else "down", dv)
@@ -618,12 +629,14 @@ def write_html(ck: list[dict], base: dict | None, flat: float, scenes: list[str]
     if base:
         head += "<th>1-a 120K</th>"
     head += "".join("<th>1-b %s</th>" % c["tag"] for c in ck)
+    head += "".join("<th class='s2h'>%s</th>" % c["tag"] for c in s2l)
     if base:
         head += "<th>%s−起点</th>" % last["tag"]
     mean_tds = ""
     if base:
         mean_tds += "<td>%.3f</td>" % base["psnr"]
     mean_tds += "".join("<td>%.3f</td>" % c["psnr"] for c in ck)
+    mean_tds += "".join("<td class='s2c'>%.3f</td>" % c["psnr"] for c in s2l)
     if base:
         dv = last["psnr"] - base["psnr"]
         mean_tds += "<td class='%s'>%+.3f</td>" % ("up" if dv >= 0 else "down", dv)
@@ -634,7 +647,7 @@ def write_html(ck: list[dict], base: dict | None, flat: float, scenes: list[str]
     <tr class="mean"><td class="k">平均</td>{mean_tds}</tr>
   </table>"""
 
-    # ---- 单场景对照图（复用 60 号的 fig_scene 产物）
+    # ---- 单场景对照图（复用 60 号的 fig_scene 产物；1-c 已并入最右列）
     scn = ""
     for rank, png, name in scen:
         chips = ""
@@ -642,6 +655,8 @@ def write_html(ck: list[dict], base: dict | None, flat: float, scenes: list[str]
             chips += "<span class='chip'>1-a 120K <b>%.2f</b></span>" % base["per_scene"][name]
         chips += "".join("<span class='chip'>1-b %s <b>%.2f</b></span>"
                          % (c["tag"], c["per_scene"][name]) for c in ck)
+        chips += "".join("<span class='chip s2chip'>%s <b>%.2f</b></span>"
+                         % (c["tag"], c["per_scene"][name]) for c in s2l)
         scn += f"""
       <figure class="scene">
         <figcaption><b>#{rank}</b> &nbsp; {ms60.short(name)} / {ms60.shash(name)[:8]}…</figcaption>
@@ -679,12 +694,16 @@ def write_html(ck: list[dict], base: dict | None, flat: float, scenes: list[str]
       </section>"""
 
     if (out / "figures" / "fig4_overview_grid.jpg").exists():
+        # 总列数 = GT + (1-a 起点) + 1-b 各档 + 1-c 各档；不引用 main 里的 ck_for_grid
+        ncol_grid = 1 + (1 if base else 0) + len(ck) + (1 if s2 is not None else 0)
+        tail = ("" if s2 is None else
+                f"最右一列是 <b>{s2['tag']}</b>（换模型，口径不同，见⑧）。")
         blocks += f"""
       <section>
-        <h2>④ {len(scenes)} 个场景总览（GT 与 1-b 各档并排）</h2>
+        <h2>④ {len(scenes)} 个场景总览（GT + 1-a 起点 + 1-b 各档 + 1-c）</h2>
         <img class="wide" src="figures/fig4_overview_grid.jpg" alt="overview">
-        <p class="note">{len(ck) + 1} 个阶段（GT + {len(ck)} 档），每行折行排列，"
-        每块左侧标注该场景的首末阶段 PSNR。</p>
+        <p class="note">{ncol_grid} 个阶段（GT + {ncol_grid - 1} 档），每行折行排列，"
+        每块左侧标注该场景的首末阶段 PSNR。{tail}</p>
       </section>"""
 
     d_txt = ""
@@ -696,21 +715,19 @@ def write_html(ck: list[dict], base: dict | None, flat: float, scenes: list[str]
                  f"（{abs(d):.3f} dB，{rel}于起点），"
                  f"{len(scenes)} 个场景中 <b>{nbetter}</b> 个优于起点。")
 
-    # ---- 1-c（TwoExpertModel）独立成节：换模型形态，不与 1-b 同轴
-    sec2, sec2_lede = "", ""
+    # ---- 1-c：只保留两张它独有的分析图 + 一段口径说明，合成一节
+    sec2 = ""
     if s2 is not None:
         dv = s2["psnr"] - last["psnr"]
         npos = sum(1 for s in scenes if s2["per_scene"][s] > last["per_scene"][s])
         negs = [s for s in scenes if s2["per_scene"][s] <= last["per_scene"][s]]
         gains = [s2["per_scene"][s] - last["per_scene"][s] for s in scenes]
-        # 分桶按 1-b 原 PSNR 高低切，用来判断涨幅是「补短板」还是「均匀抬升」
         lo_sc = [s for s in scenes if last["per_scene"][s] < 19.0]
         hi_sc = [s for s in scenes if last["per_scene"][s] >= 21.0]
         glo = (sum(s2["per_scene"][s] - last["per_scene"][s] for s in lo_sc) / len(lo_sc)
                if lo_sc else float("nan"))
         ghi = (sum(s2["per_scene"][s] - last["per_scene"][s] for s in hi_sc) / len(hi_sc)
                if hi_sc else float("nan"))
-        # corr(原 PSNR, 涨幅)：负值 = 越差涨越多
         try:
             xs = np.array([last["per_scene"][s] for s in scenes])
             ys = np.array(gains)
@@ -723,77 +740,40 @@ def write_html(ck: list[dict], base: dict | None, flat: float, scenes: list[str]
                       "%s(%+.2f)" % (ms60.short(s),
                                      s2["per_scene"][s] - last["per_scene"][s])
                       for s in negs)))
-        sec2_lede = (
-            f"{s2['tag']} 的 PSNR <b>{s2['psnr']:.3f} dB</b>，"
-            f"相对 1-b {last['tag']} 的 {last['psnr']:.3f} 高 <b>{dv:+.3f} dB</b>，"
-            f"逐场景胜率 <b>{npos}/{len(scenes)}</b>{negtxt}。"
-            f"涨幅明显偏向前期差的场景：1-b 下 &lt;19 dB 的 {len(lo_sc)} 个平均 <b>{glo:+.2f}</b> dB，"
-            f"≥21 dB 的 {len(hi_sc)} 个平均 <b>{ghi:+.2f}</b> dB，"
-            f"corr(原 PSNR, 涨幅) = <b>{r:+.3f}</b>。")
-
         ctx2_txt = ""
         if s2ctx:
-            ctx2_txt = (
-                f"<div class='note'>ctx 自拟合（输入=渲染=6 视角）："
-                f"<b>{s2ctx.get('ctx_psnr_mean', float('nan')):.3f}</b> dB，"
-                f"留出视角 <b>{s2ctx.get('tgt_psnr_mean', float('nan')):.3f}</b> dB，"
-                f"差 <b>{s2ctx.get('ctx_minus_tgt_db', float('nan')):+.3f}</b> dB。"
-                f"判定：{s2ctx.get('verdict', '—')}。"
-                f"⚠️ {s2ctx.get('note', '')}</div>")
+            ctx2_txt = (f"ctx 自拟合 <b>{s2ctx.get('ctx_psnr_mean', float('nan')):.3f}</b> dB "
+                        f"vs 留出 <b>{s2ctx.get('tgt_psnr_mean', float('nan')):.3f}</b> dB，"
+                        f"差 <b>{s2ctx.get('ctx_minus_tgt_db', float('nan')):+.3f}</b> dB"
+                        f"（{s2ctx.get('verdict', '—')}；{s2ctx.get('note', '')}）。")
+
         sec2 = f"""
 <section>
-  <h2>⑧ {s2['tag']}：TwoExpertModel 联合训练段（独立口径）</h2>
-  <div class="lede">{sec2_lede}</div>
-  <table>
-    <tr><th>阶段</th><th>PSNR (dB)</th><th>SSIM</th><th>LPIPS</th><th>corr</th><th>锐度</th><th>场景数</th><th>vs 1-b {last['tag']}</th></tr>
-    <tr class="mean"><td class="k">1-b {last['tag']}</td><td>{last['psnr']:.3f}</td><td>{last['ssim']:.3f}</td><td>{last['lpips']:.3f}</td><td>{last.get('corr', float('nan')):.4f}</td><td>{last.get('grad_energy', float('nan')):.4f}</td><td>{last['n']}</td><td>—</td></tr>
-    <tr class="mean"><td class="k">{s2['tag']}</td><td>{s2['psnr']:.3f}</td><td>{s2['ssim']:.3f}</td><td>{s2['lpips']:.3f}</td><td>{s2.get('corr', float('nan')):.4f}</td><td>{s2.get('grad_energy', float('nan')):.4f}</td><td>{s2['n']}</td><td class="{'up' if dv >= 0 else 'down'}">{dv:+.3f}</td></tr>
-  </table>
-  {ctx2_txt}
-  <div class="warnbox">
-    <b>这一节的口径与前面几节不同，引用数字必须一起写</b><br>
-    ① 1-c 是 <b>TwoExpertModel</b>（914 键 = 229 appearance + 685 <code>pose_regressor.*</code>），
-    训练用 2Xplat 联合（DA3-Giant 位姿专家 + 1-b 85K 外观专家）。评测前<b>剥离了
-    <code>pose_regressor.*</code></b>（23.46 GB → 1.53 GB），所以这里评的是
-    <b>appearance 分支 + 外部 GT 位姿</b>，<b>不是端到端分数</b>，几何分支的收益完全没被评到。<br>
-    ② 1-c 的步号从 0 重计，与 1-b 的 5K <b>撞号但不同义</b>，所以它不并入①③的曲线，只与
-    1-b 末档逐场景对照。<br>
-    ③ 与官方 <code>train/stage1_224res.pt</code> 的同协议对比<b>尚未做</b>，
-    故「是否达到官方水平」这一问<b>无结论</b>。
+  <h2>⑧ {s2['tag']}：换到双专家后的增益结构</h2>
+  <div class="lede">
+    {s2['tag']} 比 1-b {last['tag']} 高 <b>{dv:+.3f} dB</b>，逐场景胜率 <b>{npos}/{len(scenes)}</b>{negtxt}；
+    涨幅偏向前期差的场景（1-b &lt;19 dB 的 {len(lo_sc)} 个 <b>{glo:+.2f}</b>，
+    ≥21 dB 的 {len(hi_sc)} 个 <b>{ghi:+.2f}</b>，corr(原 PSNR, 涨幅) = <b>{r:+.3f}</b>）。
+    总表与渲染对照图<b>已并入上文⑥⑦</b>（表内与图内最右一列），本节点只看增益形状。{ctx2_txt}
   </div>
-</section>"""
-
-        if (out / "figures" / "fig5_stage2_delta_per_scene.png").exists():
-            sec2 += f"""
-<section>
-  <h2>⑨ {s2['tag']} 逐场景增益（相对 1-b {last['tag']}）</h2>
-  <img class="wide" src="figures/fig5_stage2_delta_per_scene.png" alt="stage2 delta">
-  <p class="note">全部 {len(scenes)} 个场景按增益升序。柱状图右侧的分桶是重点：
-    若涨幅集中在「原本就差的场景」，说明这一步是在补短板而不是整体抬升。</p>
-</section>"""
-        if (out / "figures" / "fig6_stage2_metrics.png").exists():
-            sec2 += f"""
-<section>
-  <h2>⑩ 五指标是否同向转好</h2>
-  <img class="wide" src="figures/fig6_stage2_metrics.png" alt="stage2 metrics">
-  <p class="note">1-b 后期曾出现「PSNR 掉、LPIPS/锐度仍涨」的指标打架；
-    这里逐项标出方向，只要有一项反向就不能说"全面变好"。</p>
-</section>"""
-
-        if scen2:
-            figs2 = ""
-            for rank, png, name in scen2:
-                figs2 += f"""
-      <figure class="scene">
-        <figcaption><b>#{rank}</b> &nbsp; {ms60.short(name)} / {ms60.shash(name)[:8]}…</figcaption>
-        <img src="figures/scenes_1c/{png}" alt="scene2 {rank}" loading="lazy">
-        <div class="chips"><span class='chip'>1-b {last['tag']} <b>{last['per_scene'][name]:.2f}</b></span><span class='chip'>{s2['tag']} <b>{s2['per_scene'][name]:.2f}</b></span><span class='chip'>Δ <b>{s2['per_scene'][name] - last['per_scene'][name]:+.2f}</b> dB</span></div>
-      </figure>"""
-            sec2 += f"""
-<section>
-  <h2>⑪ {s2['tag']} 单场景渲染对照（涨幅最大的几个）</h2>
-  <div class="grid">{figs2}</div>
-  <div class="note">列为 GT / 1-b 末档 / {s2['tag']} / 差值热图。挑选依据是本节逐场景增益的前几名。</div>
+  <div class="warnbox">
+    <b>口径（引用 1-c 数字时必须一起写）</b>　1-c 是 <b>TwoExpertModel</b>
+    （914 键 = 229 appearance + 685 <code>pose_regressor.*</code>），2Xplat 联合训练；
+    评测前<b>剥离 <code>pose_regressor.*</code></b>（23.46 GB → 1.53 GB），故评的是
+    <b>appearance 分支 + 外部 GT 位姿</b>，<b>不是端到端分数</b>，几何分支收益未评。
+    其步号从 0 重计，与 1-b 的 5K <b>撞号但不同义</b>，两者不可当作同一条曲线；
+    与官方 <code>stage1_224res.pt</code> 的同协议对比<b>尚未做</b>，「是否达到官方水平」<b>无结论</b>。
+  </div>
+  <div class="two">
+    <figure class="scene">
+      <figcaption>逐场景增益（相对 1-b {last['tag']}，全部 {len(scenes)} 个按升序）</figcaption>
+      <img src="figures/fig5_stage2_delta_per_scene.png" alt="stage2 delta" loading="lazy">
+    </figure>
+    <figure class="scene">
+      <figcaption>五指标方向（y 轴各自放大，真实差值读标题 Δ）</figcaption>
+      <img src="figures/fig6_stage2_metrics.png" alt="stage2 metrics" loading="lazy">
+    </figure>
+  </div>
 </section>"""
 
 
@@ -831,11 +811,14 @@ def write_html(ck: list[dict], base: dict | None, flat: float, scenes: list[str]
 <section>
   <h2>核心指标</h2>
   <table>
-    <tr><th>阶段</th><th>PSNR (dB)</th><th>SSIM</th><th>LPIPS</th><th>场景数</th><th>vs 1-a 120K</th></tr>
-    {f"<tr><td class='k'>1-a 120K（起点）</td><td>{base['psnr']:.3f}</td><td>{base['ssim']:.3f}</td><td>{base['lpips']:.3f}</td><td>{base['n']}</td><td>—</td></tr>" if base else ""}
-    {''.join(f"<tr><td class='k'>1-b {c['tag']}</td><td>{c['psnr']:.3f}</td><td>{c['ssim']:.3f}</td><td>{c['lpips']:.3f}</td><td>{c['n']}</td><td class='{'up' if (c['psnr'] - base['psnr']) >= 0 else 'down'}'>{c['psnr'] - base['psnr']:+.3f}</td></tr>" if base else f"<tr><td class='k'>1-b {c['tag']}</td><td>{c['psnr']:.3f}</td><td>{c['ssim']:.3f}</td><td>{c['lpips']:.3f}</td><td>{c['n']}</td><td>—</td></tr>" for c in ck)}
+    <tr><th>阶段</th><th>PSNR (dB)</th><th>SSIM</th><th>LPIPS</th><th>场景数</th><th>vs 1-a 120K</th><th>vs 1-b {last['tag']}</th></tr>
+    {f"<tr><td class='k'>1-a 120K（起点）</td><td>{base['psnr']:.3f}</td><td>{base['ssim']:.3f}</td><td>{base['lpips']:.3f}</td><td>{base['n']}</td><td>—</td><td>—</td></tr>" if base else ""}
+    {''.join(f"<tr><td class='k'>1-b {c['tag']}</td><td>{c['psnr']:.3f}</td><td>{c['ssim']:.3f}</td><td>{c['lpips']:.3f}</td><td>{c['n']}</td><td class='{'up' if (c['psnr'] - base['psnr']) >= 0 else 'down'}'>{c['psnr'] - base['psnr']:+.3f}</td><td>—</td></tr>" if base else f"<tr><td class='k'>1-b {c['tag']}</td><td>{c['psnr']:.3f}</td><td>{c['ssim']:.3f}</td><td>{c['lpips']:.3f}</td><td>{c['n']}</td><td>—</td><td>—</td></tr>" for c in ck)}
+    {''.join(f"<tr><td class='k s2c'>{c['tag']}<br><span style='font-weight:400;font-size:11px'>换模型·独立口径</span></td><td class='s2c'>{c['psnr']:.3f}</td><td class='s2c'>{c['ssim']:.3f}</td><td class='s2c'>{c['lpips']:.3f}</td><td class='s2c'>{c['n']}</td><td class='s2c'>{c['psnr'] - base['psnr']:+.3f}</td><td class='s2c'>{c['psnr'] - last['psnr']:+.3f}</td></tr>" if base else f"<tr><td class='k s2c'>{c['tag']}</td><td class='s2c'>{c['psnr']:.3f}</td><td class='s2c'>{c['ssim']:.3f}</td><td class='s2c'>{c['lpips']:.3f}</td><td class='s2c'>{c['n']}</td><td class='s2c'>—</td><td class='s2c'>{c['psnr'] - last['psnr']:+.3f}</td></tr>" for c in s2l)}
   </table>
-  <div class="note">PSNR/SSIM/LPIPS 均由 FineSplat 官方 metric_utils 计算；PSNR 用未截断的原始渲染值（官方口径 "deliberately unclamped"）。</div>
+  <div class="note">PSNR/SSIM/LPIPS 均由 FineSplat 官方 metric_utils 计算；PSNR 用未截断的原始渲染值（官方口径 "deliberately unclamped"）。
+  <b class="s2t">绿色行</b>是 TwoExpertModel（换模型形态 + 剥离位姿分支，口径见第八节说明），
+  它的步号与 1-b 撞号但不同义，<b>不可与上面各行连成一条曲线</b>。</div>
 </section>
 
 {blocks}
@@ -860,7 +843,10 @@ def write_html(ck: list[dict], base: dict | None, flat: float, scenes: list[str]
 <section>
   <h2>⑦ 单场景渲染对照图</h2>
   <div class="grid">{scn}</div>
-  <div class="note">每行同一帧的三个时间点（首 / 中 / 尾），列为 GT / 各阶段 / 与最优阶段的差值热图。</div>
+  <div class="note">每行同一帧的三个时间点（首 / 中 / 尾），列为 GT / 各阶段 / 差值热图。
+  <b>差值列 = GT 与最右一列（{s2['tag'] if s2 is not None else last['tag']}）之差的绝对值</b>
+  {'——合并 1-c 后，差值基准从 1-b 末档变成了 1-c，与合并前的旧图不可直接对比。' if s2 is not None else '。'}
+  列顺序为：1-a 起点 → 1-b 5K…{last['tag']}{' → ' + s2['tag'] + '（换模型，口径不同）' if s2 is not None else ''}。</div>
 </section>
 
 {sec2}
@@ -892,11 +878,9 @@ def main() -> int:
     ap.add_argument("--n-frames", type=int, default=3, help="单场景取几帧（首/中/尾）")
     ap.add_argument("--stage2", action="append", default=[],
                     help="1-c 等跨阶段档：`<ckpt目录>[:<显示标签>]`，可重复。"
-                         "只与 1-b 末档对照，不并入曲线")
+                         "并入核心表与总览/单场景图的最右列，另出一节增益分析")
     ap.add_argument("--stage2-ctx", default="",
                     help="1-c 的 ctx 自拟合 summary.json（50 号口径，含 ctx_minus_tgt_db）")
-    ap.add_argument("--stage2-n-scenes", type=int, default=6,
-                    help="1-c 单场景对照图数量（按相对 1-b 末档的增益取前 N）")
     args = ap.parse_args()
 
     ms60.setup_font()
@@ -940,13 +924,40 @@ def main() -> int:
         fig_delta_per_scene(ck, base, scenes, fdir)
     fig_metric_compare(ck, base, fdir)
 
-    # 总览：1-a 起点若存在，并入最左侧一列，让"换表示长什么样"一眼可比
+    # ---- 1-c（TwoExpertModel）：**并入总览与单场景图，不再单开一套图**
+    # 2026-12-10 峰哥要求：只有一档时单列四节纯属浪费版面。表格与渲染对照图
+    # 一律合并（总览图最右加一列、单场景图最右加一列），只保留两张它独有的
+    # 分析图（逐场景增益、五指标方向）合成一节。
+    #
+    # ⚠️ 与 1-b **不同轴**仍是事实，靠两处标：列名带 `1-c ` 前缀、图内标题写明
+    # 「换模型形态 + 剥离位姿分支」。合并的是版面，不是口径。
+    s2_list, s2ctx = [], None
+    if args.stage2:
+        for spec in args.stage2:
+            try:
+                st = load_stage2(spec)
+            except (RuntimeError, KeyError) as e:
+                print("[warn] 跳过 %s：%s" % (spec, e))
+                continue
+            if sorted(st["per_scene"]) != scenes:
+                print("[warn] %s 场景集合与 1-b 不一致（%d vs %d），拒绝并排"
+                      % (st["tag"], len(st["per_scene"]), len(scenes)))
+                continue
+            s2_list.append(st)
+            print("[info] 阶段2 %s: psnr=%.4f ssim=%.4f lpips=%.4f"
+                  % (st["tag"], st["psnr"], st["ssim"], st["lpips"]))
+        s2_list.sort(key=lambda r: r["psnr"])
+        s2ctx = load_stage2_ctx(args.stage2_ctx) if args.stage2_ctx else None
+
+    # 总览：1-a 起点并入最左侧一列，让"换表示长什么样"一眼可比；
+    # 1-c 并入最右侧一列，让"换到双专家后长什么样"也在同一张图里。
     ck_for_grid = ([base] if base else []) + ck
     if base is not None:
         # fig_overview 用 c["tag"] 建 dict，基线的 tag 必须与 1-b 各档不撞
         base = dict(base)
         base["tag"] = "1a120K"
         ck_for_grid = [base] + ck
+    ck_for_grid = ck_for_grid + s2_list
     # 1-b 档数会随训练增长，总览图行数随之增加；高到一定程度 JPEG 存不下
     # （单边 65500px），必须先把 cell 收下来
     cell = args.cell or overview_safe_cell(len(ck_for_grid), len(scenes), args.per_row)
@@ -981,46 +992,13 @@ def main() -> int:
         scen.append((i + 1, name, s))
         print("  [scene] %d/%d #%d %s" % (len(scen), len(pick_idx), i + 1, ms60.short(s)))
 
-    # ---- 1-c（TwoExpertModel）：独立口径，不与 1-b 同轴
-    s2_list, s2ctx, scen2 = [], None, []
-    if args.stage2:
-        for spec in args.stage2:
-            try:
-                st = load_stage2(spec)
-            except (RuntimeError, KeyError) as e:
-                print("[warn] 跳过 %s：%s" % (spec, e))
-                continue
-            if sorted(st["per_scene"]) != scenes:
-                print("[warn] %s 场景集合与 1-b 不一致（%d vs %d），拒绝并排"
-                      % (st["tag"], len(st["per_scene"]), len(scenes)))
-                continue
-            s2_list.append(st)
-            print("[info] 阶段2 %s: psnr=%.4f ssim=%.4f lpips=%.4f"
-                  % (st["tag"], st["psnr"], st["ssim"], st["lpips"]))
-        s2_list.sort(key=lambda r: r["psnr"])
-        s2ctx = load_stage2_ctx(args.stage2_ctx) if args.stage2_ctx else None
-
-    # 1-c 的两张图 + 涨幅最大的几个场景对照图
+    # ---- 1-c 独有的两张分析图（逐场景增益、五指标方向）。
+    # 渲染对照图**不再另出**：它已并入 figures/scenes/ 的同一张长图最右列。
     if s2_list:
         s2 = s2_list[-1]
         ref = ck[-1]
         fig_stage2_delta(s2, ref, scenes, fdir)
         fig_stage2_metrics(s2, ref, fdir)
-        if args.stage2_n_scenes > 0:
-            # ⚠️ 必须落独立子目录：60 号 `fig_scene` 的文件名只由场景决定
-            # （`scene_<hash8>.png`），写进 figures/scenes/ 会**覆盖 1-b 的同名文件**
-            # ——那张是 19 列长条，这张只有 4 列，刷新一次页面就把 1-b 的图换掉了。
-            s2dir = fdir / "scenes_1c"
-            s2dir.mkdir(parents=True, exist_ok=True)
-            top = sorted(scenes, key=lambda s: -(s2["per_scene"][s] - ref["per_scene"][s]))
-            for k, s in enumerate(top[:args.stage2_n_scenes]):
-                # 列只有 GT / 1-b 末档 / 1-c 三列，fig_scene 的排名与总数按这个小集合给
-                name = ms60.fig_scene([ref, s2], s, s2dir, k + 1,
-                                      args.stage2_n_scenes, n_frames=args.n_frames)
-                scen2.append((k + 1, name, s))
-                print("  [scene2] %d/%d %s Δ=%+.2f"
-                      % (k + 1, args.stage2_n_scenes, ms60.short(s),
-                         s2["per_scene"][s] - ref["per_scene"][s]))
 
     # CSV（1-a 起点 + 1-b 各档 + 1-c）
     import csv as _csv
@@ -1073,7 +1051,7 @@ def main() -> int:
         print("[info] CSV 已含 1-c 列：%s" % " / ".join(s["tag"] for s in s2_list))
 
     write_html(ck, base, flat, scenes, scen, ctxs, out, meta,
-               s2=(s2_list[-1] if s2_list else None), s2ctx=s2ctx, scen2=scen2)
+               s2=(s2_list[-1] if s2_list else None), s2ctx=s2ctx)
 
     print("[done] %s" % out)
     print("       index.html / metrics_summary.csv / figures/")
