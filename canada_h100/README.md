@@ -13,6 +13,8 @@
 
 ```bash
 bash /data/00950754/code/media_code/canada_h100/36_stage1_1a_report.sh
+bash /data/00950754/code/media_code/canada_h100/39_stage1_1b_report.sh
+bash /data/00950754/code/media_code/canada_h100/41_stage1_1c_report.sh
 ```
 
 **登录节点直接跑，不用 salloc、不用等队列，随时可跑、可以反复跑。** 一条命令出齐：
@@ -60,6 +62,7 @@ chmod +x *.sh *.py    # 首次在新 clone 里必做，否则 ./12_sa_train.sh �
 | 我要做什么            | 命令                                                                                                       |
 | ---------------- | -------------------------------------------------------------------------------------------------------- |
 | **起训练（8 卡 DDP）** | `./12_sa_train.sh start` — 8 卡 / 168h / 全参微调 SplatAnything / 25 万步                                       |
+| **无 Slurm 训练** | `python3 12a_sa_train_noslurm.py --gpus 0,1,2,3,4,5,6,7` — 直接 torchrun DDP；仅在管理员允许直接训练的节点使用 |
 | **看卡（常驻监控）**     | `python3 11_gpu_monitor.py` — 显存 MEM + 算力 UTIL + 进程表，1s 刷新，**只有 Ctrl-C 能退**                              |
 | 看队列 + 显卡快照       | `./12_sa_train.sh stat`                                                                                  |
 | 跟训练日志            | `./12_sa_train.sh tail`                                                                                  |
@@ -484,6 +487,28 @@ zero_grad → forward → gsplat 渲染 → MSE 光度 loss → backward
 
 ## 4.5 训练内容：`10_sa_train.py`
 
+### Slurm 暂停时：直接启动（`12a_sa_train_noslurm.py`）
+
+仅在管理员允许直接运行训练的节点使用。该启动器复用同一训练主体与真实损失，不调用
+`sbatch`，不自动重启，也不包含后台保活逻辑：
+
+```bash
+cd /data/00950754/code/media_code/canada_h100
+# 先打印完整配置，不启动训练
+python3 12a_sa_train_noslurm.py --gpus 0,1,2,3,4,5,6,7 --iters 250000 --dry-run
+# 在允许直接训练的节点前台启动 8 卡 DDP；Ctrl-C 收尾
+./12a_sa_train_noslurm.sh --gpus 0,1,2,3,4,5,6,7 --iters 250000
+# 单卡 100 步冒烟
+./12a_sa_train_noslurm.sh --gpus 0 --iters 100 --ckpt-every 100
+# 已有快照续训
+./12a_sa_train_noslurm.sh --rundir /data/00950754/runs/sa_train/job_201366403 --resume
+```
+
+缺省激活 `/data/00950754/envs/activate_splatanything.sh`，在 `runs/sa_train/run_<时间戳>_<PID>/`
+新建输出目录，`console.log` 与终端同步记录真实训练输出，`metrics_rank*.jsonl` 和
+`ckpt.pt` 与原入口兼容。`--max-hours` 可设置主动收尾时限；`--iters 0` 没有调度器兜底，
+仅限有人看守的短测试。**直接运行是否合规由集群当前管理策略决定，不要用本入口绕过 Slurm 限制。**
+
 ### 跑的是什么
 
 ```
@@ -818,6 +843,8 @@ HF **下载**实测（2026-11-30）：单流 29.9 MB/s、4 并发合计 ~120 MB/
 | `10_sa_train.py`       | **SplatAnything 全参训练**（8 卡 NCCL 数据并行，25 万步）                      |
 | `10_sa_train_job.bash` | 训练的 Slurm 作业脚本（由 `12_sa_train.sh` 提交，torchrun 起 N 进程；旧名 `12_sa_train.sbatch` → `12_sa_train_job.bash`） |
 | `12_sa_train.sh`       | 训练的登录节点入口（start / scene / ls / stat / metrics / stop / tail）     |
+| `12a_sa_train_noslurm.py` | 无 Slurm 的直接 torchrun 启动器（参数检查、真实 DDP 训练、前台日志、续训） |
+| `12a_sa_train_noslurm.sh` | 无 Slurm 入口薄壳；须获节点使用许可，不复制训练逻辑 |
 | `13_rsync_dataset.sh`  | **本机→H100 数据集上传**（WSL 里跑，进度条、断点续传、自动重试）                          |
 | `14_download_dl3dv.py` | **H100 上直接下 DL3DV-ALL 数据集**（480P/960P，HF gated，断点续传 + 进度条，见 6.6） |
 | `16_setup_finesplat_env.sh` | **FineSplat 建环境**（-p 到 /data/00950754/envs/finesplat，torch cu126 + nvcc 12.6 + gsplat，见 6.7） |

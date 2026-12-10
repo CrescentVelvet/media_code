@@ -59,7 +59,7 @@ def parse_args(argv=None):
 
     g = p.add_argument_group("优化")
     g.add_argument("--iters", type=int, default=250000,
-                   help="训练总步数（默认 25 万步；0 = 不限，由 Slurm 时限兜底）")
+                   help="训练总步数（默认 25 万步；0 = 不限，须主动停止）")
     g.add_argument("--lr", type=float, default=1e-5, help="学习率（默认 1e-5）")
     g.add_argument("--train-scope", default="all", choices=("gshead", "all"),
                    help="gshead = 只训解码头（≈33M）；all = 全参微调（默认）")
@@ -405,7 +405,7 @@ def main():
               % (len(scenes), ", ".join(s.parent.name for s in scenes)), flush=True)
         print("  训练范围 : %s｜lr=%g｜grad-clip=%g"
               % (args.train_scope, args.lr, args.grad_clip), flush=True)
-        print("  迭代     : %s" % ("不限（由 Slurm 时限兜底）" if args.iters <= 0
+        print("  迭代     : %s" % ("不限（须主动停止）" if args.iters <= 0
                                    else "%d 步" % args.iters), flush=True)
         print("  分辨率   : %d x %d（%d 视角/步，每 %d 步轮换窗口）"
               % (args.res, args.res, args.n_views, max(1, args.rotate_every)),
