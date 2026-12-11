@@ -29,6 +29,7 @@
 #
 # 用法（在服务器上，仓库任意位置）：
 #   HISI_B200_CONDA_ENV=2xplat HISI_B200_CODE_ROOT=/path/parent \
+#   HISI_B200_GSPLAT_SRC=/你的/gsplat_fork \     # 黄区 github 不通时，从本地装 fork
 #   HISI_B200_PIP_INDEX=https://pypi.org/simple \
 #     bash yellow_hisi_b200/10_setup_env_2xplat.sh 2>&1 | tee ~/setup_$(date +%Y%m%d_%H%M).log
 #
@@ -85,7 +86,9 @@ CUDA_NVCC_VER="${CUDA_NVCC_VER:-12.8}"
 _TORCH_CU="cu$(echo "$CUDA_NVCC_VER" | cut -d. -f1)$(echo "$CUDA_NVCC_VER" | cut -d. -f2)"
 TORCH_INDEX="${TORCH_INDEX:-https://download.pytorch.org/whl/${_TORCH_CU}}"
 # pypi 在黄区实测**不通**（01_p: N=net=hf,pt），默认改用可配置镜像；不设则回退官方源
-PIP_INDEX="${HISI_B200_PIP_INDEX:-https://pypi.org/simple}"
+# ⚠️ pypi.org 在黄区**实测不通**（04_p: PYPI=tuna,huawei,files），默认改清华源。
+#    仍可用 HISI_B200_PIP_INDEX 覆盖（想走官方源就设成 https://pypi.org/simple）。
+PIP_INDEX="${HISI_B200_PIP_INDEX:-https://pypi.tuna.tsinghua.edu.cn/simple}"
 GXX_VER="${GXX_VER:-12}"
 
 echo "  ENV_NAME      : $ENV_NAME"
@@ -272,16 +275,31 @@ else
     fi
     [ -d "$GLM_SRC" ] && export CPATH="$GLM_SRC${CPATH:+:$CPATH}"
 
+    # ⚠️ env 里若已有 gsplat（finesplat 那种 PyPI 版 1.4.0），**必须先卸**：
+    #    原逻辑只 warn 不卸，pip 可能因版本号更高而跳过覆盖 → fork 没装上，
+    #    到 12 号真跑才报 no kernel image（2026-12-11 查出）。
     if python -c "import gsplat" 2>/dev/null; then
-        warn "env 内已有 gsplat（$(python -c 'import gsplat;print(getattr(gsplat,"__version__","?"))' 2>/dev/null)）"
-        echo "     ⚠️ 不校验它是否为 QitaoZhao fork、是否带 sm_100 —— 03 号会用真算检验"
-        echo "     若 03 报 no kernel image，先删掉重装：pip uninstall -y gsplat && 重跑本脚本"
+        _oldv=$(python -c 'import gsplat;print(getattr(gsplat,"__version__","?"))' 2>/dev/null)
+        warn "env 内已有 gsplat $_oldv —— 先卸载，避免 pip 因版本号跳过覆盖 fork"
+        python -m pip uninstall -y gsplat 2>&1 | tail -3 || warn "卸载失败，继续尝试安装"
     fi
-    echo "  📦 pip install git+https://github.com/QitaoZhao/gsplat.git --no-build-isolation"
-    echo "     （编译耗时可能 10~40 分钟；--no-build-isolation 让构建期能看到 torch 的 CUDA 头）"
-    python -m pip install --no-build-isolation -i "$PIP_INDEX" \
-        "git+https://github.com/QitaoZhao/gsplat.git" 2>&1 | tail -15 \
-        || die "gsplat 编译失败 —— 把上面 15 行贴回来（重点看 nvcc 报错与 arch）"
+
+    # 安装来源：黄区 github 不通时用本地目录（手动下载的 fork，见 README §6.6）
+    _GSPLAT_SRC="${HISI_B200_GSPLAT_SRC:-}"
+    if [ -n "$_GSPLAT_SRC" ]; then
+        [ -d "$_GSPLAT_SRC" ] || die "HISI_B200_GSPLAT_SRC 指向的目录不存在：$_GSPLAT_SRC"
+        echo "  📦 从本地装 gsplat fork：$_GSPLAT_SRC"
+        python -m pip install --no-build-isolation -i "$PIP_INDEX" "$_GSPLAT_SRC" 2>&1 | tail -15 \
+            || die "gsplat 编译失败 —— 把上面 15 行贴回来（重点看 nvcc 报错与 arch）"
+    else
+        echo "  📦 pip install git+https://github.com/QitaoZhao/gsplat.git --no-build-isolation"
+        echo "     （编译耗时可能 10~40 分钟；--no-build-isolation 让构建期能看到 torch 的 CUDA 头）"
+        echo "     ⚠️ 黄区 github 实测不通（04_p: GH=ssh-*:NET）→ 建议手动下载 fork 后设："
+        echo "        export HISI_B200_GSPLAT_SRC=/你的/gsplat_fork  （README §6.6 B）"
+        python -m pip install --no-build-isolation -i "$PIP_INDEX" \
+            "git+https://github.com/QitaoZhao/gsplat.git" 2>&1 | tail -15 \
+            || die "gsplat 编译失败。若是网络问题，按上面提示手动下 fork 再设 HISI_B200_GSPLAT_SRC 重跑"
+    fi
 fi
 
 # ════════════════════════════════════════════════════════════

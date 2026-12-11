@@ -706,8 +706,15 @@ ls "$HISI_B200_CODE_ROOT/2Xplat/pretrained_weights/imagenet-vgg-verydeep-19.mat"
 ls "$HISI_B200_MODEL_DIR/stage1_224res.pt"
 ```
 
-> **gsplat fork 需要手动装**（`10` 号的 `pip install git+https://...` 在黄区会失败）：
-> 按上面 B 的说明从本地目录装，**并钉 `TORCH_CUDA_ARCH_LIST=10.0`**。
+> **gsplat fork 走本地源**（`10` 号已支持，无需自己敲 pip）：
+> ```bash
+> export HISI_B200_GSPLAT_SRC=$HISI_B200_CODE_ROOT/_src/gsplat_fork
+> ```
+> `10` 号会自动从该目录 `pip install --no-build-isolation`，并**钉 `TORCH_CUDA_ARCH_LIST=10.0`**。
+> 不设这个变量时仍走 `git+https://`（黄区会失败）。
+
+> ⚠️ **10 号会先卸载 env 里已有的 gsplat**（如 `finesplat` 那种 PyPI 版 1.4.0），
+> 否则 pip 可能因版本号更高而跳过覆盖 → fork 没装上，到 `12` 号真跑才报 `no kernel image`。
 
 ## 7. 结论记录
 
