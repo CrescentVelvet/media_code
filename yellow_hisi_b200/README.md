@@ -577,7 +577,7 @@ print('✅ 校验通过')
 | B | gsplat fork（QitaoZhao） | intrinsic gradient，源码编译 | 装进 env（`pip install` 指向本地目录） | 🔴 必需 |
 | C | glm 头 | gsplat 构建时需要（蓝区 16 号踩过） | `$HISI_B200_CODE_ROOT/glm_src` | 🔴 必需 |
 | D | VGG19 感知损失权重 | `perceptual_loss_weight: 0.2` 隐式依赖 | `$REPO_2X/pretrained_weights/` | 🔴 必需 |
-| E | FineSplat Stage-1 权重 | 本实验起点 | `$HISI_B200_MODEL_DIR/stage1_224res.pt` | 🔴 必需 |
+| E | FineSplat Stage-1 权重 | 本实验起点（**本机已有，无需下载**，见 §6.6 E） | `$HISI_B200_MODEL_DIR/stage1_224res.pt` | 🔴 必需 |
 | F | pypi 依赖（wheel 包） | `requirements.txt` | 装进 env | 🟡 有镜像可替代 |
 
 #### A / B / C：三个 GitHub 仓（tarball）
