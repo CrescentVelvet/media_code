@@ -237,7 +237,15 @@ fi
 # shellcheck disable=SC1091
 source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate "$ENV_NAME" || die "conda activate $ENV_NAME 失败"
-ENV_PREFIX="$(conda info --prefix 2>/dev/null)"
+# 🔴 2026-12-11 实测纠正：`conda info --prefix` **不是有效参数**！
+#    WSL 实测报 `conda: error: unrecognized arguments: --prefix`（`--base` 才是对的）。
+#    原写法 `2>/dev/null` 把错误吞掉 → ENV_PREFIX 为空 → 后续检查的是 `/bin/nvcc`，
+#    安装参数、CUDA_HOME、编译器路径全部出错。
+#    正确做法：activate 成功后直接读 conda 设好的 $CONDA_PREFIX，并校验非空。
+ENV_PREFIX="${CONDA_PREFIX:-}"
+if [ -z "$ENV_PREFIX" ] || [ ! -d "$ENV_PREFIX" ]; then
+    die "ENV_PREFIX 为空或不存在（CONDA_PREFIX=${CONDA_PREFIX:-未设置}）—— activate 未生效？"
+fi
 export PATH="$ENV_PREFIX/bin:$PATH"
 ok "python: $(python -V 2>&1) @ $(command -v python)"
 

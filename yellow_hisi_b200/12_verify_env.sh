@@ -401,15 +401,49 @@ try:
 except Exception as e:
     print(f"  ❌ 官方取类路径失败: {type(e).__name__}: {e}")
     raise SystemExit(1)
-if Got is not Model:
-    print(f"  ❌ 注册器取到的类与 11 号直接构造的不是同一个: {Got} vs {Model}")
-    raise SystemExit(1)
+# 🔴 2026-12-11 实测纠正两处**必然误判**（原实现会无条件失败）：
+#
+# ① `Got is Model` 必然 False：
+#    `register()` 内部会**再调一次** `kc._make_class(repo)`（见 12_register:99），
+#    每次执行类定义都创建**新类对象** → 两者是不同实例，`is` 恒为 False，
+#    即使实现完全一致。实测：两次 _make_class 后 `A is B = False`。
+#    改为比对**行为与关键属性**（同类 + 同基类 + 同方法签名）。
+if Got is Model:
+    print("  ℹ️  注册器取到的类与直接构造的是同一对象（register 未重新生成）")
+else:
+    # 不比身份，比「是否同源同构」
+    if Got.__name__ != Model.__name__:
+        print(f"  ❌ 类名不同: {Got.__name__} vs {Model.__name__}")
+        raise SystemExit(1)
+    _gb, _mb = Got.__mro__[1], Model.__mro__[1]
+    if (_gb.__module__, _gb.__name__) != (_mb.__module__, _mb.__name__):
+        print(f"  ❌ 基类不同: {_gb.__module__}.{_gb.__name__} vs {_mb.__module__}.{_mb.__name__}")
+        raise SystemExit(1)
+    for _m in ("_build_geometry_modules", "forward"):
+        if not hasattr(Got, _m):
+            print(f"  ❌ 注册的类缺方法 {_m}")
+            raise SystemExit(1)
+
 import inspect as _insp
 if "pose_regressor = None" not in _insp.getsource(Got._build_geometry_modules):
     print("  ❌ 注册的类没有覆盖 _build_geometry_modules —— DA3 仍会被构造")
     raise SystemExit(1)
-if "predict_cameras" in _insp.getsource(Got.forward):
-    print("  ❌ 注册的类 forward 仍调 predict_cameras —— 位姿仍由 DA3 预测")
+
+# ② 字符串搜 `predict_cameras` 会误判：
+#    `forward` 的 **docstring 里就写着「不调 predict_cameras」**，
+#    源码字符串包含该词 → 判失败，但实际调用次数为 0（实测复现）。
+#    改为 **AST 检查真实调用**（Call 节点），不看字符串/注释/docstring。
+import ast as _ast
+import textwrap as _tw
+# ⚠️ `inspect.getsource` 返回的是**带缩进的方法体**（class 内的相对缩进），
+#    直接 ast.parse 会 IndentationError → 必须先 textwrap.dedent。
+_src = _tw.dedent(_insp.getsource(Got.forward))
+_tree = _ast.parse(_src)
+_calls = [n for n in _ast.walk(_tree)
+          if isinstance(n, _ast.Call) and isinstance(n.func, _ast.Attribute)
+          and n.func.attr == "predict_cameras"]
+if _calls:
+    print(f"  ❌ 注册的类 forward 真的调用了 predict_cameras {len(_calls)} 次 —— 位姿仍由 DA3 预测")
     raise SystemExit(1)
 print(f"  ✅ 注册器自检通过：class_name = {dotted}")
 print("     官方 importlib.import_module 能取到，且确认覆盖了 geometry/forward")

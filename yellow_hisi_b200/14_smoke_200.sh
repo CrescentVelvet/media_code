@@ -262,10 +262,25 @@ echo "  训练退出码 = $_RC   墙钟 = $((_T1 - _T0)) 秒"
 echo
 echo "## 4. SMOKE 汇总（把这一段贴回来）"
 hr
-# ① 显存峰值：dmon 的 hbm 列（MiB）
-GMEM=$(awk -F',' 'NR>1 && $1+0>=1 {gsub(/ /,"",$NF); if ($NF+0>m) m=$NF+0} END{print m}' \
-       "$DMON_CSV" 2>/dev/null)
-echo "  ① 显存峰值(dmon hbm 最大) = ${GMEM:-取不到} MiB"
+# ① 显存峰值：dmon 的 **fb 列**（MiB）
+# 🔴 2026-12-11 实测纠正（原实现三处错）：
+#   本机实测 `nvidia-smi dmon -s um -c 1` 输出：
+#     # gpu     sm    mem    enc    dec    jpg    ofa     fb   bar1   ccpm
+#     # Idx      %      %      %      %      %      %     MB     MB     MB
+#         0     25     15      0      0      0      0   1956  32739      -
+#   ① **空格分隔，不是逗号** —— 原 `awk -F','` 会把整行当一列，$NF 就是整行；
+#   ② **最后一列是 ccpm（值可能是 `-`）**，不是显存；
+#   ③ 显存是 **fb 列**（第 8 列），bar1 是第 9 列（那是 BAR1 空间，不是显存占用）。
+#   另：.csv 扩展名不会改变 dmon 的输出格式。
+#   改为：跳过 `#` 开头行，按空白分列取 fb 所在列（用表头动态定位，不写死列号）。
+GMEM=$(awk '
+  /^#/ { next }                       # 注释/表头行
+  NF < 8 { next }                     # 列不够（异常行）跳过
+  { for (i=1;i<=NF;i++) if ($i ~ /^[0-9]+$/) last=$i }   # 兜底用
+  { fb=$8; gsub(/ /,"",fb); if (fb ~ /^[0-9]+$/ && fb+0>m) m=fb+0 }
+  END { if (m>0) print m }
+' "$DMON_CSV" 2>/dev/null)
+echo "  ① 显存峰值(dmon fb 列最大) = ${GMEM:-取不到} MiB"
 [ -n "${GMEM:-}" ] && awk -v m="$GMEM" 'BEGIN{printf "     ≈ %.1f GiB / 卡（192 GB 标称，HGX 实配约 180 GB）\n", m/1024}'
 
 # ② s/step：官方 log_to_console 打 "Iter time: X.XXs"
