@@ -659,6 +659,35 @@ sha256sum "$HISI_B200_MODEL_DIR/stage1_224res.pt"
 
 #### E：FineSplat Stage-1 权重
 
+> ✅ **本机已有官方原件，可直接复制，省掉 6.1 GB 下载**（2026-12-11 核实）：
+>
+> ```
+> \\wsl.localhost\Ubuntu2404\home\velvet\model\finesplat\train\stage1_224res.pt
+> ```
+>
+> | 判据 | 官方（HF） | 本机 | |
+> |---|---|---|---|
+> | 大小 | `X-Linked-Size: 6153204103` | `6153204103` | ✅ 一致 |
+> | 顶层键 | `{'ema', 'step'}` | `{'ema', 'step'}` | ✅ |
+> | **`ema` 键数** | **914**（外观分支） | **914** | ✅ |
+> | `step` | — | 5000 | |
+>
+> **不要用同目录另外两个**（结构不同，2026-12-11 实测）：
+>
+> | 文件 | 大小 | ema 键数 | step | 为什么不能用 |
+> |---|---|---|---|---|
+> | `finesplat_224res.pt` | 5.25 GiB | **998** | 10000 | Stage1+Stage2 端到端权重，多 `stage2_conf` |
+> | `stage1_from_finesplat_224res.pt` | 5.20 GiB | **848** | 10000 | 从上面**裁出来**的，键数不符（914 才对） |
+>
+> ⚠️ **914 键是判据**：`11` 号注释写明本实验起点是"外观分支，914 键"。
+> 848 / 998 都对不上，用错会让迁移产物 `p4/gpp4 → p8/gpp64` 出问题。
+>
+> **复制方式**（Windows 侧）：从上面那个 UNC 路径复制出来，**文件名保持
+> `stage1_224res.pt`**，传到服务器 `~/w00950754/dataset/`，
+> `05_p_stage.sh` 会自动归位到 `$HISI_B200_MODEL_DIR/stage1_224res.pt`。
+
+
+
 | 项 | 值 |
 |---|---|
 | 来源 | HF `HyebinKim/FineSplat`，文件 `train/stage1_224res.pt` |
