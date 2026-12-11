@@ -1162,6 +1162,33 @@ ImportError: pyarrow requires NumPy 2.0 or newer, found 1.26.4
 （最后一个明确声明 `numpy<2` 的版本；16.0.0 起声明放宽但 18+ 实际链 numpy 2 ABI），
 不能只装 `datasets`。
 
+#### ⚠️ `opencv-python` 换 `headless`（同一次实测）
+
+官方 requirements **两个都列了**（`opencv-python==4.7.0.72` 与 `opencv-python-headless==4.7.0.72`），
+装前者会炸：
+
+```
+cv2: ImportError: libGL.so.1: cannot open shared object file: No such file or directory
+```
+
+| 环节 | 事实 |
+|---|---|
+| 为什么炸 | `opencv-python` 链 GUI 库（`libGL.so.1`），**服务器没有图形环境**；`headless` 版不链 libGL |
+| 两者能否共存 | ❌ **不能** —— 它们装同一个 `cv2` 模块，后装的覆盖前面的。官方同时列两个是给不同环境选 |
+| 2Xplat 用不用 | ❌ **不用** —— 核过 **19 个非 DA3 源文件（5441 行）**，**`cv2` 引用 0 次**；图像读写实际只用 PIL（`Image.open`） |
+
+> 装 headless 是为了与官方 requirements 对齐（万一将来用到），不影响运行。
+
+**若已误装 `opencv-python`**（第 5 步冒烟会给出指引）：
+
+```bash
+pip uninstall -y opencv-python
+pip install --no-deps 'opencv-python-headless==4.7.0.72'
+```
+
+> ⚠️ **两个冗余项都是官方 requirements 的**：`datasets` 与 `opencv-python`。
+> 教训同上一条 —— **见「官方钉了版本」不能照装，先 grep 源码确认真被 import**。
+
 > ✅ **结论逻辑 7 种情况自测全对**（没 gsplat / 官方 gsplat / 跳过真渲 / arch 不匹配 /
 > 内参无梯度 / 只缺依赖 / 全通过）。
 > ⚠️ **真渲那一节要占 GPU**（判 sm_100 的唯一办法）；`ENVP_SKIP_GPU=1` 可跳过，

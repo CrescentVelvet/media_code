@@ -196,7 +196,7 @@ echo "## 2. 缺哪些依赖（按 2Xplat requirements.txt 判定）"
 # 2Xplat 官方钉死的版本（requirements.txt 实取）：
 #   datasets==2.14.5 / opencv-python==4.7.0.72 / opencv-python-headless==4.7.0.72
 #   numpy==1.26.4 / Pillow==10.0.1
-# ⚠️ opencv-python 与 opencv-python-headless **两个都要装** —— 官方两个都列了。
+# ⚠️ 但**不是照抄**：datasets 不装、opencv 只装 headless（见下面两条踩坑记录）。
 # ⚠️🔴 **`datasets` 不装**（2026-12-11 实测踩坑）：
 #   官方 requirements.txt 列了 `datasets==2.14.5`（2023-09 发布），但
 #   **2Xplat 训练链路根本不 import 它** —— 核过 dynamic_dataset / train /
@@ -213,6 +213,20 @@ echo "## 2. 缺哪些依赖（按 2Xplat requirements.txt 判定）"
 #
 #   处置：**跳过 datasets**。若将来确实需要它，必须同时钉 pyarrow 到
 #   `15.0.0`（最后一个明确声明 `numpy<2` 的版本），不能只装 datasets。
+#
+# ⚠️🔴 **`opencv-python` 换成 `opencv-python-headless`**（2026-12-11 实测踩坑）：
+#   官方 requirements **两个都列了**（`opencv-python==4.7.0.72` 与
+#   `opencv-python-headless==4.7.0.72`）。装前者会炸：
+#     `cv2: ImportError: libGL.so.1: cannot open shared object file`
+#   因为 `opencv-python` 链 GUI 库（libGL），**服务器没有图形环境**；
+#   `headless` 版不链 libGL，专为服务器设计。
+#
+#   **两者不能共存**：它们装同一个 `cv2` 模块，后装的覆盖前面的。
+#   官方同时列两个是给不同环境选，这里只装 headless。
+#
+#   另：`opencv-python-headless` 也是 2Xplat 的**冗余项** —— 核过 19 个非 DA3
+#   源文件（5441 行），**`cv2` 引用 0 次**；图像读写实际只用 PIL（`Image.open`）。
+#   装它是为了与官方 requirements 对齐（万一将来用到），不影响运行。
 MISSING=$("$PYBIN" - <<'PY'
 import importlib
 # 模块名 → (pip 包名, 钉死版本或 None)
@@ -221,7 +235,9 @@ NEED = [
     ("torchmetrics", "torchmetrics", None),
     # ("datasets", "datasets", "2.14.5"),   # 刻意不装，见上面注释
     ("rich", "rich", None), ("wandb", "wandb", None),
-    ("cv2", "opencv-python", "4.7.0.72"),
+    # ⚠️ 只装 headless：opencv-python 需要 libGL.so.1（GUI 库），
+    #    黄区服务器没有 → ImportError: libGL.so.1: cannot open shared object file
+    ("cv2", "opencv-python-headless", "4.7.0.72"),
     ("easydict", "easydict", None), ("lpips", "lpips", None),
     ("jaxtyping", "jaxtyping", None), ("skimage", "scikit-image", None),
     ("addict", "addict", None), ("sklearn", "scikit-learn", None),
@@ -267,6 +283,7 @@ else
     #    不同环境需求不同；这里**两个都装**以保持与 requirements 一致，
     #    若报冲突再人工决定（装完复核段会验 cv2 能 import）。
     echo "  📦 pip install --no-deps $MISSING"
+    echo "     ⚠️ 用 headless 版（opencv-python 需要 libGL.so.1，服务器没有）"
     "$ENV_PREFIX/bin/python" -m pip install --no-cache-dir --no-deps \
         -i "$PIP_INDEX" $MISSING 2>&1 | tail -8
     _rc=${PIPESTATUS[0]}
@@ -357,6 +374,10 @@ for m in ("torch", "omegaconf", "easydict", "einops", "addict", "yaml",
         print(f"  ✅ {m}")
     except Exception as e:
         print(f"  ❌ {m}: {type(e).__name__}: {e}")
+        if m == "cv2" and "libGL" in str(e):
+            print("     → 装成了 opencv-python（要 libGL.so.1），应装 headless：")
+            print("       pip uninstall -y opencv-python")
+            print("       pip install --no-deps 'opencv-python-headless==4.7.0.72'")
         raise SystemExit(1)
 try:
     import gsplat
