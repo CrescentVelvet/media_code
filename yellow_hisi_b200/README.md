@@ -1003,6 +1003,54 @@ HISI_B200_DATA_LIST=<out>/dl3dv_train.txt bash yellow_hisi_b200/13_gate_checks.s
 
 ---
 
+### 6.7.2 ⏱️ 10 号跑很久时，什么能并行做
+
+10 号要 conda 建 env + 编 gsplat（10~40 分钟）。这段时间**不要空等**：
+
+```bash
+# ① 10 号在跑（终端 A）
+bash yellow_hisi_b200/10_setup_env_2xplat.sh
+
+# ② 同时开终端 B：只打补丁（纯 git apply，不需要 env）
+PATCH_ONLY=1 bash yellow_hisi_b200/11_fetch_repos_weights.sh
+```
+
+**为什么能并行**（三条依据）：
+
+| 依据 | 内容 |
+|---|---|
+| 2Xplat 仓已就位 | `05_p_stage.sh` 已归位，10 号的 clone 段会 `⏭️ 跳过` |
+| 打补丁不需要 env | 纯 `git apply`，不用 python / conda |
+| 写的是不同文件 | 10 号只在仓不存在时 clone；11 号只改 4 个源文件 —— **无竞争** |
+
+⚠️ **权重下载段需要 env**（`hf` CLI / `huggingface_hub`），所以并行时用
+`PATCH_ONLY=1` 只跑补丁。10 号完成后重跑 11 号（**幂等**，补丁会跳过，只补权重）：
+
+```bash
+bash yellow_hisi_b200/11_fetch_repos_weights.sh   # 补权重 + VGG19 校验
+```
+
+**各脚本对 env 的依赖**（决定能不能并行）：
+
+| 脚本 | 需要 2xplat env | 需要 GPU | 能否与 10 号并行 |
+|---|---|---|---|
+| `06_p_transforms.sh` | ❌ | ❌ | ✅ 已跑完 |
+| `07_p_convert_dl3dv.sh` | ❌（只要 numpy+PIL） | ❌ | ✅ 已跑完 |
+| `11` 的补丁段 | ❌ | ❌ | ✅ `PATCH_ONLY=1` |
+| `11` 的权重段 | ✅（hf CLI） | ❌ | ❌ 等 10 号 |
+| `12_verify_env.sh` | ✅ | ✅ | ❌ 等 11 号 |
+| `13_gate_checks.sh` | ✅（门 1/门 4 要 torch） | ✅（门 4 读真 batch） | ❌ 等 12 号 |
+
+> ⚠️ **13 号不能提前跑**：门 1 用 `10_migrate_stage1_p4_to_p8.py`（`import torch`）、
+> 门 4 要真读一批数据过 `DynamicInputDataset` —— 两者都要 2xplat env。
+> 只有门 2（配置断言，纯 stdlib）和门 3（清单格式，只要 numpy）不依赖 env，
+> 但它们被写死在同一个脚本里，没有拆开跑的必要。
+
+**13 号之后**：`14_smoke_200.sh`（定 batch）→ `15_formal_85k.sh`（正式），
+这两个都必须等前面的全过。
+
+---
+
 ### 6.8 起训脚本 `14_smoke_200.sh` / `15_formal_85k.sh`（薄壳，调用 `finesplat/13_exp448_train.py`）
 
 两个都是**薄壳**：只做「路径解析 + 生成 yaml + 起 torchrun + 汇总」，
