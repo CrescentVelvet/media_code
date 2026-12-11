@@ -24,6 +24,7 @@ bash 04_p_gaps.sh            # pypi / vlfeat / github / gcc 四项
 bash 05_p_stage.sh           # 手动资源归位，贴回 STAGE 一行
 bash 06_p_transforms.sh      # 判 DL3DV 坐标系口径，贴回 TFM 一行（会写 verdict 文件）
 bash 07_p_convert_dl3dv.sh   # 数据转换，贴回「CONVERT 汇总」（自动读 06 的 verdict，免手输）
+bash 08_p_env_probe.sh       # 探已有 conda env 能否复用（省建环境时间），贴回 ENVP 一行
 
 bash 10_setup_env_2xplat.sh      # 建 env + 装 CUDA + 编 gsplat（gsplat 编译 10~40 分钟）
 PATCH_ONLY=1 bash 11_fetch_repos_weights.sh # 可与10并行，只打补丁，纯 git apply，不需要 env
@@ -318,6 +319,7 @@ push/pull 是唯一通道 ⇒ **代码必须先 commit**。入口第一件事打
 | `05_p_stage.sh` | **手动资源归位**：识别文件→剥目录→复制到落点→校验 | 资源已传到 `~/w00950754/dataset` |
 | `06_p_transforms.sh` | **判 `transforms.json` 口径**（换基公式对不对得上） | 数据已在盘上 |
 | `07_p_convert_dl3dv.sh` | **数据转换一键**（口径门 + 抽 scene_id + dry + 正式） | 06 确认 `CONV=RAW_OPENGL` |
+| `08_p_env_probe.sh` | **探已有 conda env 能否复用**（判 fork / sm_100 / 内参梯度） | 10 号之前跑，省时间 |
 | `10_setup_env_2xplat.sh` | 建 env + 装 CUDA + 编 gsplat | 04 确认无阻断 |
 | `11_fetch_repos_weights.sh` | 给 2Xplat 打补丁 + 下 Stage-1 权重 | 10 完成 |
 | `12_verify_env.sh` | **真跑 sm_100 kernel**（占 GPU）+ 薄壳注册自检 | 11 完成 |
@@ -1053,6 +1055,51 @@ bash yellow_hisi_b200/11_fetch_repos_weights.sh   # 补权重 + VGG19 校验
 
 **13 号之后**：`14_smoke_200.sh`（定 batch）→ `15_formal_85k.sh`（正式），
 这两个都必须等前面的全过。
+
+---
+
+### 6.7.3 ⏱️ 已有 `finesplat` conda env 能不能直接用（`08_p_env_probe.sh`）
+
+```bash
+bash yellow_hisi_b200/08_p_env_probe.sh
+# ENVP: ENV=finesplat V=… T=… TC=… G=… SRC=… SIGMISS=… GPU=… IGRAD=… DEPMISS=… WHY=…
+```
+
+**为什么必须探**：`finesplat` env 是**蓝区 FineSplat（MVP）路线**建的，本实验走 **2Xplat**，
+两者对 gsplat 的要求**不同**：
+
+| 项 | FineSplat（MVP） | 2Xplat（本实验） |
+|---|---|---|
+| gsplat | 官方 PyPI 版够用 | **必须 QitaoZhao fork** |
+| 内参梯度 | 不需要 | **必须可导**（offset 布局依赖它） |
+| arch | sm_90（H100） | **sm_100（B200）** |
+
+⚠️ 04 号只查了版本号（`EXIST=fp:torch=2.10.0+cu128,gsplat=1.4.0`）——
+**版本号对 ≠ 是 fork ≠ 为 sm_100 编的**。
+
+🔴 **最阴险的失败模式**：官方 gsplat 也能 `import gsplat` 成功、版本号也显示 `1.4.0`，
+但 `Ks.grad is None`（内参不参与 autograd）→ 训练**不报错**，内参永远不动 →
+offset 分支学不到东西，表现为 PSNR 莫名偏低，**排查成本极高**。
+
+| 判据 | 含义 |
+|---|---|
+| `SIGMISS=` | `rasterization` 缺哪些参数（`render_mode`/`rasterize_mode` 是 fork 标志） |
+| `GPU=` | 真渲结果：`ok` ✅ / `ARCH` ❌（no kernel image，不是 sm_100）/ `skipped` |
+| `IGRAD=` | 内参梯度：`ok` ✅ / `NONE` ❌（不是 intrinsic-gradient fork） |
+| `SRC=` | gsplat 来源：`fork` / `pypi` / `local` / `unknown` |
+| `DEPMISS=` | 缺的依赖（pip 能补，不是重编） |
+
+| `V=` | 含义 | 下一步 |
+|---|---|---|
+| **`REUSE`** | gsplat 是 fork + sm_100 可跑 + 内参可导 + 依赖齐 | ✅ **跳过 10 号的建 env 与编 gsplat**，直接 `HISI_B200_CONDA_ENV=finesplat bash 12_verify_env.sh` |
+| **`CLONE_REBUILD_GSPLAT`** | torch 与依赖可复用，但 gsplat 必须重编 | `conda create --clone finesplat -n 2xplat`（省 torch 3GB）→ 跑 10 号（自动卸 gsplat 重编） |
+| `CLONE_AND_PIP` | gsplat 没问题，只缺依赖 | clone + `pip install <缺的>`，**不用编 gsplat，最快** |
+| `REBUILD` | env 里没 gsplat | 老实跑 10 号从零建 |
+
+> ✅ **结论逻辑 7 种情况自测全对**（没 gsplat / 官方 gsplat / 跳过真渲 / arch 不匹配 /
+> 内参无梯度 / 只缺依赖 / 全通过）。
+> ⚠️ **真渲那一节要占 GPU**（判 sm_100 的唯一办法）；`ENVP_SKIP_GPU=1` 可跳过，
+> 但那就判不出 arch → 结论会保守地给 `CLONE_REBUILD_GSPLAT`。
 
 ---
 
