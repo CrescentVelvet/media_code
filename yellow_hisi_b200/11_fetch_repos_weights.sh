@@ -180,12 +180,20 @@ apply_patch() {
     [ -f "$pp" ] || die "缺补丁文件 $pp"
 
     # 剩余参数成对：marker_file marker
+    # ⚠️ 标记串一律用 `grep -qF`（**固定串**，不当正则解释）—— 2026-12-11 踩坑：
+    #    用 `grep -q` 时标记里的 `(` / `[` 被当 BRE 元字符，
+    #    `if not \(math\.isfinite(grad_norm)` 匹配不到实际文本
+    #    `if not (math.isfinite(grad_norm) and ...` → 误判「补丁没打上」。
     local n_total=0 n_hit=0 n_miss=0
     local miss_desc=""
+    local own_pairs=""          # 🔴 **只**存本补丁自己的标记对，apply 后只复核它
     while [ "$#" -ge 2 ]; do
         local mf="$1" mk="$2"; shift 2
         n_total=$((n_total + 1))
-        if grep -q "$mk" "$REPO_2X/$mf" 2>/dev/null; then
+        # ⚠️ 必须用**真换行**分隔（$NL 在 heredoc/函数里可能未定义，改用 printf）
+        own_pairs="${own_pairs}${mf}|${mk}
+"
+        if grep -qF "$mk" "$REPO_2X/$mf" 2>/dev/null; then
             n_hit=$((n_hit + 1))
         else
             n_miss=$((n_miss + 1))
@@ -240,15 +248,20 @@ apply_patch() {
         die "$name 打不上"
     fi
     git -C "$REPO_2X" apply "$pp" || die "$name apply 失败"
-    # apply 后所有标记必须都在
+    # 🔴 apply 后**只复核本补丁自己的标记**（own_pairs），不能用全局 _MARKER_PAIRS！
+    #    2026-12-11 踩坑：原来用全局（5 个补丁共 8 个标记）复核，导致
+    #    **第 1 个补丁 apply 成功后报「缺 7 个标记」** —— 那些是后面 4 个补丁的标记，
+    #    此刻本来就该缺。已改。
     local _post_miss=0
     while IFS= read -r _pair; do
         [ -z "$_pair" ] && continue
         local _f="${_pair%%|*}" _m="${_pair#*|}"
-        grep -q "$_m" "$REPO_2X/$_f" 2>/dev/null || { _post_miss=$((_post_miss+1)); echo "       缺 $_f: '$_m'"; }
-    done <<< "$_MARKER_PAIRS"
-    [ "$_post_miss" -eq 0 ] || die "$name apply 后仍有 $_post_miss 个标记找不到（补丁内容与预期不符）"
-    ok "$name 已应用（$n_total/$n_total 标记已验）"
+        grep -qF "$_m" "$REPO_2X/$_f" 2>/dev/null \
+            || { _post_miss=$((_post_miss+1)); echo "       本补丁应留下的标记缺失: $_f: '$_m'"; }
+    done <<< "$own_pairs"
+    [ "$_post_miss" -eq 0 ] \
+        || die "$name apply 后本补丁的 $_post_miss 个标记仍找不到（补丁内容与预期不符）"
+    ok "$name 已应用（本补丁 $n_total/$n_total 标记已验）"
 }
 
 if [ ! -d "$REPO_2X/.git" ]; then
@@ -264,25 +277,20 @@ fi
 #     · train.py           加 `if not _ema_restored:` 保护  → [stage1c-ema]
 #   ⚠️ 旧版只有前半；只查前半会把「EMA 保护未装」判成「已打过」。
 
-# 标记对（供 apply_patch 内部复核用）
-_MARKER_PAIRS="src/model/model.py|\[stage1c\]
-src/commands/train.py|exp448-stop
-src/utils/training_utils.py|\[stage1c\] 传入则恢复 ckpt 内 EMA
-src/commands/train.py|\[stage1c-ema\]
-src/model/model.py|exp448-loadckpt
-src/commands/train.py|\[exp448-nan\] 2026-12-11 审查项 1
-src/commands/train.py|if not \(math\.isfinite(grad_norm)
-src/commands/train.py|cur_step >= total_forward_steps"
+# ⚠️ **不要**在这里维护一个全局「所有标记」列表给 apply_patch 复核用！
+#   2026-12-11 踩坑：全局 `_MARKER_PAIRS`（5 补丁共 8 标记）被用在 apply 后复核，
+#   导致**第 1 个补丁 apply 成功后报「缺 7 个标记」** —— 那些是后面 4 个补丁的标记，
+#   此刻本来就该缺。现在 apply_patch 只复核**自己参数里的**标记对（own_pairs）。
 
 apply_patch "2xplat_stage1c_offset.patch"  \
-    "src/model/model.py" "\[stage1c\]"
+    "src/model/model.py" "[stage1c]"
 
 apply_patch "2xplat_exp448_stop_v10.patch" \
     "src/commands/train.py" "exp448-stop"
 
 apply_patch "2xplat_stage1_resume.patch"   \
-    "src/utils/training_utils.py" "\[stage1c\] 传入则恢复 ckpt 内 EMA" \
-    "src/commands/train.py" "\[stage1c-ema\]"
+    "src/utils/training_utils.py" "[stage1c] 传入则恢复 ckpt 内 EMA" \
+    "src/commands/train.py" "[stage1c-ema]"
 
 apply_patch "2xplat_exp448_loadckpt.patch" \
     "src/model/model.py" "exp448-loadckpt"
@@ -290,8 +298,8 @@ apply_patch "2xplat_exp448_loadckpt.patch" \
 # 🔴 [2026-12-11 审查项 1/2/3/6] 非有限值守卫。
 #   ⚠️ **必须最后打**：它改的 `clip_and_step` 与训练循环是其它补丁之后才稳定的锚点。
 apply_patch "2xplat_exp448_nan_guard.patch" \
-    "src/commands/train.py" "\[exp448-nan\] 2026-12-11 审查项 1" \
-    "src/commands/train.py" "if not \(math\.isfinite(grad_norm)" \
+    "src/commands/train.py" "[exp448-nan] 2026-12-11 审查项 1" \
+    "src/commands/train.py" "if not (math.isfinite(grad_norm)" \
     "src/commands/train.py" "cur_step >= total_forward_steps"
 
 echo
@@ -301,9 +309,9 @@ for _f in src/model/model.py src/utils/training_utils.py \
     _p="$REPO_2X/$_f"
     [ -f "$_p" ] || { bad "缺 $_f"; continue; }
     printf '    %-38s stage1c=%s exp448=%s nan=%s\n' "$_f" \
-        "$(grep -c '\[stage1c\]' "$_p" 2>/dev/null || true)" \
-        "$(grep -c 'exp448-' "$_p" 2>/dev/null || true)" \
-        "$(grep -c 'exp448-nan' "$_p" 2>/dev/null || true)"
+        "$(grep -cF '[stage1c]' "$_p" 2>/dev/null || true)" \
+        "$(grep -cF 'exp448-' "$_p" 2>/dev/null || true)" \
+        "$(grep -cF 'exp448-nan' "$_p" 2>/dev/null || true)"
 done
 
 # 关键语义复核：gpp 分支 + stop_steps + 10 视角窗口都在
@@ -317,27 +325,27 @@ grep -q 'self.gaussians_per_patch = getattr(config.model, "gaussians_per_patch"'
 # 🔴 EMA 保护（审查项 4 的核心）：train.py 必须有 `if not _ema_restored:`
 #    否则 `update_ema(ema, model.module, decay=0)` 会把 auto_resume_job
 #    刚恢复的 EMA 全部覆盖 → 断点恢复与连续训练**不一致**（不报错，只体现在指标上）。
-grep -q 'if not _ema_restored:' "$REPO_2X/src/commands/train.py" \
+grep -qF 'if not _ema_restored:' "$REPO_2X/src/commands/train.py" \
     && ok "EMA 恢复保护在（train.py 有 if not _ema_restored）" \
     || die "train.py 缺 EMA 恢复保护 —— 断点恢复会覆盖 EMA（审查项 4）"
-grep -q '_ema_restored = auto_resume_job' "$REPO_2X/src/commands/train.py" \
+grep -qF '_ema_restored = auto_resume_job' "$REPO_2X/src/commands/train.py" \
     && ok "auto_resume_job 的 _ema_restored 返回值被接收（train.py）" \
     || die "train.py 没接收 auto_resume_job 的第 5 个返回值 —— 恢复语义不完整（审查项 4）"
-grep -q 'ema_restored' "$REPO_2X/src/utils/training_utils.py" \
+grep -qF 'ema_restored' "$REPO_2X/src/utils/training_utils.py" \
     && ok "auto_resume_job 内部有 ema_restored 分支（training_utils.py）" \
     || die "training_utils.py 缺 ema_restored —— auto_resume_job 未实现 EMA 恢复（审查项 4）"
 
 # 🔴 非有限值守卫（审查项 1/2/3/6）—— 三条语义必须都在
-grep -q 'if not (math.isfinite(grad_norm)' "$REPO_2X/src/commands/train.py" \
+grep -qF 'if not (math.isfinite(grad_norm)' "$REPO_2X/src/commands/train.py" \
     && ok "梯度有限性检查在（clip_and_step 不让 inf/NaN 进 optimizer）" \
     || die "train.py 缺梯度有限性检查 —— 非有限梯度会污染参数（审查项 1）"
-grep -q 'dist.all_reduce(bad_t' "$REPO_2X/src/commands/train.py" \
+grep -qF 'dist.all_reduce(bad_t' "$REPO_2X/src/commands/train.py" \
     && ok "跨卡异常状态汇总在（all_reduce MAX，各 rank 一致动作）" \
     || die "train.py 缺跨卡汇总 —— 各 rank 独立跳步会导致参数分裂（审查项 2）"
-grep -q 'cur_step >= total_forward_steps' "$REPO_2X/src/commands/train.py" \
+grep -qF 'cur_step >= total_forward_steps' "$REPO_2X/src/commands/train.py" \
     && ok "停止条件用 >=（恢复步数超目标能停）" \
     || die "train.py 停止条件还是 == —— 恢复步数超目标时会永远不满足（审查项 6）"
-grep -q 'exp448-nan\] non-finite loss/grad' "$REPO_2X/src/commands/train.py" \
+grep -qF '[exp448-nan] non-finite loss/grad' "$REPO_2X/src/commands/train.py" \
     && ok "异常统一终止在（raise 而非跳过）" \
     || die "train.py 缺异常终止 —— 异常后会继续推进 scheduler/EMA（审查项 3）"
 grep -q 'config.training.get("stop_steps"' "$REPO_2X/src/commands/train.py" \

@@ -24,17 +24,10 @@ bash 04_p_gaps.sh            # pypi / vlfeat / github / gcc 四项
 bash 05_p_stage.sh           # 手动资源归位，贴回 STAGE 一行
 bash 06_p_transforms.sh      # 判 DL3DV 坐标系口径，贴回 TFM 一行（会写 verdict 文件）
 bash 07_p_convert_dl3dv.sh   # 数据转换，贴回「CONVERT 汇总」（自动读 06 的 verdict，免手输）
-# ① 先探已有 env（5 分钟）—— 判 V=CLONE_AND_PIP 才走下面；贴回 ENVP 一行
-bash 08_p_env_probe.sh
+bash 08_p_env_probe.sh       # ① 先探已有 env（5 分钟）
 
-# ② 终端 A：复用 finesplat env + 补 3 个依赖（**不 conda create、不编 gsplat**）
-bash 10_setup_env_2xplat.sh      # 省下 conda 建 env + torch 3GB + gsplat 编译 ≈ 25~55 分钟
-
-# ③ 终端 B（同时开）：只打补丁，纯 git apply，不需要 env
-PATCH_ONLY=1 bash 11_fetch_repos_weights.sh
-
-# 10 号跑完后：幂等重跑 11（补丁按标记跳过，只补权重 + VGG19 校验）
-bash 11_fetch_repos_weights.sh
+bash 10_setup_env_2xplat.sh      # 复用 finesplat env + 补 3 个依赖（**不 conda create、不编 gsplat**）
+bash 11_fetch_repos_weights.sh   # 打补丁 + 补权重 + VGG19 校验
 bash 12_verify_env.sh            # 真跑 sm_100 kernel + 薄壳注册自检（占 GPU）
 
 HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt bash 13_gate_checks.sh # 起训前四道硬门（占 GPU，门 4 读真 batch）
@@ -1217,6 +1210,28 @@ cv2: ImportError: libGL.so.1: cannot open shared object file: No such file or di
 > 内参无梯度 / 只缺依赖 / 全通过）。
 > ⚠️ **真渲那一节要占 GPU**（判 sm_100 的唯一办法）；`ENVP_SKIP_GPU=1` 可跳过，
 > 但那就判不出 arch → 结论会保守地给 `CLONE_REBUILD_GSPLAT`。
+
+---
+
+### 6.7.4 11 号补丁判据的三个坑（2026-12-11 连踩）
+
+审查项 4 修复后，11 号的 `apply_patch` 又连踩三个坑，都已修：
+
+| # | 坑 | 症状 | 修法 |
+|---|---|---|---|
+| 1 | apply 后用**全局**标记表复核 | 第 1 个补丁 apply 成功后报「缺 7 个标记」—— 那些是后面 4 个补丁的标记，此刻本来就该缺 | 只复核**本补丁自己**的标记（`own_pairs`），删掉全局 `_MARKER_PAIRS` |
+| 2 | `own_pairs` 拼接缺换行 | 两个标记对粘成一行，`[stage1c] ...EMAsrc/commands/train.py\|...` | 用真换行分隔 |
+| 3 | 标记串用 `grep -q`（BRE） | `if not \(math\.isfinite(grad_norm)` 匹配不到实际文本 `if not (math.isfinite(grad_norm) and ...` → 误判补丁没打上 | 全部改 **`grep -qF`**（固定串） |
+
+⚠️ **标记串一律用 `grep -F`** —— 它们是固定文本，不该按正则解释。
+
+**验证**（干净基线模拟 11 号的 5 次调用）：
+
+| 场景 | 期望 | 结果 |
+|---|---|---|
+| 干净仓 | 5 补丁全 apply | ✅ `ALL_5_APPLIED`（1/1、1/1、2/2、1/1、3/3） |
+| 二次运行 | 全 SKIP | ✅ 幂等 |
+| 旧版补丁（只前半） | 拒绝 | ✅ `BAD 只命中 1/2` + 明确指出缺 `train.py: '[stage1c-ema]'` |
 
 ---
 
