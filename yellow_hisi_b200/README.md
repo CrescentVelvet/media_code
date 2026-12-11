@@ -68,6 +68,72 @@ cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yel
 cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/15_formal_85k.sh
 ```
 
+## 常用命令
+
+```
+cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code
+```
+
+```
+git pull
+```
+
+```
+cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code/yellow_hisi_b200
+```
+
+```
+bash 00_p_precheck.sh
+```
+
+```
+bash 01_p_probe.sh
+```
+
+```
+bash 02_p_probe2.sh
+```
+
+```
+bash 03_p_conda_cuda.sh
+```
+
+```
+bash 04_p_gaps.sh
+```
+
+```
+bash 05_p_stage.sh
+```
+
+```
+bash 06_p_transforms.sh
+```
+
+```
+bash 10_setup_env_2xplat.sh
+```
+
+```
+bash 11_fetch_repos_weights.sh
+```
+
+```
+bash 12_verify_env.sh
+```
+
+```
+bash 13_gate_checks.sh
+```
+
+```
+bash 14_smoke_200.sh
+```
+
+```
+bash 15_formal_85k.sh
+```
+
 ## 1. 这台机器是什么
 
 | 项 | 内容 |
