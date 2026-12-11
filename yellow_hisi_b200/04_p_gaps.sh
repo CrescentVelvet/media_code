@@ -106,17 +106,31 @@ if command -v git >/dev/null 2>&1; then
       "ssh-glm|git@github.com:g-truc/glm.git" ; do
     _k=${pair%%|*}; _u=${pair#*|}
     _hit=""
+    _why=""
     for _try in 1 2 3; do
-      if GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15" \
-           git ls-remote --heads "$_u" >/dev/null 2>&1; then
-        _hit="yes"; break
-      fi
-      log "gh-$_k 第${_try}次 不通"
+      _err=$(GIT_TERMINAL_PROMPT=0 \
+             GIT_SSH_COMMAND="ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15" \
+             git ls-remote --heads "$_u" 2>&1 >/dev/null)
+      if [ $? -eq 0 ]; then _hit="yes"; break; fi
+      # 区分失败原因：网络层 vs 认证层 vs 仓库层 —— 混为一谈会误导判断
+      case "$_err" in
+        *"Connection timed out"*|*"Connection refused"*|*"Could not resolve"*|*"Network is unreachable"*|*"Operation timed out"*)
+            _why="NET" ;;
+        *"Permission denied"*|*"publickey"*)
+            _why="AUTH" ;;                      # 端口通但 key 不认 → 这台机器没配 GitHub key
+        *"Repository not found"*|*"not found"*)
+            _why="REPO" ;;                      # 仓不存在或无权限
+        *)  _why="OTHER" ;;
+      esac
+      log "gh-$_k 第${_try}次 失败 原因=$_why  stderr=$(echo "$_err" | head -2 | tr '\n' ' ')"
       [ "$_try" -lt 3 ] && sleep 2
     done
     if [ -n "$_hit" ]; then
       log "gh-$_k SSH 可达"
       GH="${GH:+${GH},}${_k}"
+    else
+      # 把失败原因也带进短码，避免「不通」被误解成「不可用」
+      GH="${GH:+${GH},}${_k}:${_why:-?}"
     fi
   done
   # 单独测 22 端口连通性（不依赖 key 是否配好）
@@ -202,5 +216,7 @@ if hq_conda_ensure 2>/dev/null; then
   fi
 fi
 
-echo "VERDICT4: PYPI=$PYPI VL=$VL GH=$GH GCC=$GCC GLIBC=$GLIBC GL=$GL PY312=$PY312 EXIST=$EXIST"
+# V=脚本版本：确认跑的是含 SSH 探测的新版（2=含 HTTPS/SSH 分测+重试+端口探测）
+VER=2
+echo "VERDICT4: V=$VER PYPI=$PYPI VL=$VL GH=$GH GCC=$GCC GLIBC=$GLIBC GL=$GL PY312=$PY312 EXIST=$EXIST"
 echo "（细节见 $LOG ；只贴 VERDICT4 那一行即可）"
