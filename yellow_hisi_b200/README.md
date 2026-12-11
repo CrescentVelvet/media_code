@@ -347,6 +347,28 @@ bash yellow_hisi_b200/02_probe2.sh
 | `GH=` | 可用的代码/包源 | 列出**通的**；github 主站不通时看 `codeload` |
 | `PIP=` | pip 位置与源 | 决定 `pip install` 走哪个索引 |
 
+### 6.4 第三轮 `03_conda_cuda.sh`（绕开系统 CUDA 12.1）
+
+⚠️ **先 source 再跑**，否则 conda 不在 PATH：
+
+```bash
+source ~/miniconda3/etc/profile.d/conda.sh
+bash yellow_hisi_b200/03_conda_cuda.sh
+# VERDICT3: CO=… CV=… ENVS=… CH=… FOUND=… SYSNV=… TW=…
+```
+
+| 字段 | 含义 | 我要看的 |
+|---|---|---|
+| `CO=` | conda 实际路径 | 确认 `~/miniconda3` |
+| `CV=` | conda 版本 | 太老可能不支持新 channel 布局 |
+| `ENVS=` | 已有 env | 复用还是新建 |
+| `CH=` | 可达的 conda channel | **nvidia 或 conda-forge 必须有一个通**，否则装不了 CUDA |
+| `FOUND=` | 可装的 CUDA 版本 | **要有 12.8+**；`NONE` 表示这条路走不通 |
+| `SYSNV=` | 系统 nvcc | 对照用（已知 12.1） |
+| `TW=` | pytorch cu128 wheel 可达 | `yes` 则预编译路线可行 |
+
+> 只查询不安装，不会改动环境。
+
 #### ⚠️ 用卡编号的头号坑（务必先确认 `VIS`）
 
 你提到用 **4 卡和 5 卡**。如果 `CUDA_VISIBLE_DEVICES` 已被设置（或将来要设），**程序内编号会被重排**：

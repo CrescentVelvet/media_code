@@ -1,0 +1,314 @@
+#!/usr/bin/env bash
+# 01_setup_env_2xplat.sh —— 黄区 B200：建 2Xplat 训练环境（sm_100 编译）
+#
+# 🔒 AI 无法接触这台机器。本脚本由峰哥手动执行，输出贴回来。
+#    实时故障排查优先在服务器上输入 `codeagent`（黄区本地 AI）。
+#
+# 覆盖：conda env + CUDA Toolkit（编 sm_100）+ 2Xplat 仓 + python 依赖 + gsplat fork。
+# 不覆盖：权重下载（见 02）、2Xplat 补丁（见 02）、数据转换（见 finesplat/23c）。
+#
+# ════════════════════════════════════════════════════════════════
+# 为什么必须现场编译（不能照搬蓝区 H100）
+# ════════════════════════════════════════════════════════════════
+#   B200 是 Blackwell **sm_100**（compute_cap 10.0），H100 是 sm_90。
+#   2Xplat README 要求 `pip install git+https://github.com/QitaoZhao/gsplat.git`
+#   ——**源码编译**，没有预编译 wheel 可用。所以：
+#     * nvcc 必须 **>= 12.8**（12.8 是首个完整支持 Blackwell 的版本；
+#       12.4~12.7 识别但编不出 sm_100 kernel）。README §1.1 已把
+#       「编译门槛」与「运行门槛」分开写，别再混成一句「CUDA ≥ 12.4」。
+#     * `TORCH_CUDA_ARCH_LIST=10.0` 必须显式钉。不钉会按 torch 默认架构集编，
+#       登录/无卡环境下还可能编全部架构、耗时数小时。
+#     * gsplat 的 glm 头缺失时要补（蓝区 16 号踩过）。
+#
+# ════════════════════════════════════════════════════════════════
+# ⚠️ 本脚本**不 source** finesplat/_env.sh
+# ════════════════════════════════════════════════════════════════
+#   那个文件第 84 行是 `TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-8.6}"`
+#   ——在 B200 上会把 gsplat 编成 sm_86，跑起来直接 kernel 不匹配。
+#   这正是 yellow_hisi_b200/README.md §4.1 禁止的「复制改路径」错误。
+#
+# 用法（在服务器上，仓库任意位置）：
+#   HISI_B200_CONDA_ENV=2xplat HISI_B200_CODE_ROOT=/path/parent \
+#   HISI_B200_PIP_INDEX=https://pypi.org/simple \
+#     bash yellow_hisi_b200/01_setup_env_2xplat.sh 2>&1 | tee ~/setup_$(date +%Y%m%d_%H%M).log
+#
+#   FORCE_RECREATE=1 可删掉 env 重建（会删整个 env 目录，先确认里面没别的东西）。
+#   SKIP_GSPLAT=1 只建 env 不编 gsplat（想先验证 import 链时用）。
+set -o pipefail
+# ⚠️ 不要 set -e / set -u：conda activate 的钩子会引用未定义变量导致静默退出。
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MC_DIR="$(dirname "$SCRIPT_DIR")"          # media_code 根
+FS_DIR="$MC_DIR/finesplat"
+
+hr()  { printf '%s\n' "────────────────────────────────────────────────────────────"; }
+ok()  { echo "  ✅ $*"; }
+warn(){ echo "  ⚠️  $*"; }
+bad() { echo "  ❌ $*"; }
+die() { echo; echo "❌ 终止: $*"; echo "   把上面整段贴回给 AI"; exit 1; }
+
+echo "🚀 [01] 黄区 B200 建 2Xplat 环境  $(date '+%Y-%m-%d %H:%M:%S %Z')"
+hr
+echo "  代码版本（贴日志必须带）:"
+echo "    HEAD    : $(git -C "$MC_DIR" rev-parse HEAD 2>/dev/null || echo 'FAILED（非 git 仓库？）')"
+echo "    commit  : $(git -C "$MC_DIR" log --oneline -1 2>/dev/null || echo FAILED)"
+_dirty=$(git -C "$MC_DIR" status --porcelain 2>/dev/null | wc -l)
+[ "${_dirty:-0}" -gt 0 ] && warn "工作区有 $_dirty 处未提交改动 —— 跑的不是干净版本，结论不可归因"
+hr
+
+# ════════════════════════════════════════════════════════════
+echo
+echo "## 0. 必填变量（不猜，缺了就停）"
+# README §4.2：路径一律显式传入，缺失立刻停，不用 :-default。
+: "${HISI_B200_CONDA_ENV:?❌ 请设置 HISI_B200_CONDA_ENV（conda 环境名，例：2xplat）}"
+: "${HISI_B200_CODE_ROOT:?❌ 请设置 HISI_B200_CODE_ROOT（repos 的父目录，官方仓会 clone 到 \$HISI_B200_CODE_ROOT/2Xplat）}"
+
+ENV_NAME="$HISI_B200_CONDA_ENV"
+CODE_ROOT="$HISI_B200_CODE_ROOT"
+REPO_2X="$CODE_ROOT/2Xplat"
+GLM_SRC="$CODE_ROOT/glm_src"
+PY_VER="${PY_VER:-3.12}"          # 2Xplat README 写 python 3.12
+TORCH_VER="${TORCH_VER:-2.10.0}"
+TORCHVISION_VER="${TORCHVISION_VER:-0.25.0}"
+# cu130 是 2Xplat README 官方口径；B200 需 CUDA>=12.4 运行时，cu130 满足。
+TORCH_INDEX="${TORCH_INDEX:-https://download.pytorch.org/whl/cu130}"
+PIP_INDEX="${HISI_B200_PIP_INDEX:-https://pypi.org/simple}"
+CUDA_NVCC_VER="${CUDA_NVCC_VER:-12.8}"
+GXX_VER="${GXX_VER:-12}"
+
+echo "  ENV_NAME      : $ENV_NAME"
+echo "  CODE_ROOT     : $CODE_ROOT"
+echo "  REPO_2X       : $REPO_2X"
+echo "  python        : $PY_VER"
+echo "  torch         : $TORCH_VER  ($TORCH_INDEX)"
+echo "  pip 源        : $PIP_INDEX"
+echo "  cuda-nvcc     : $CUDA_NVCC_VER  （编 sm_100 需 >= 12.8）"
+echo "  gxx           : $GXX_VER"
+echo "  FORCE_RECREATE: ${FORCE_RECREATE:-0}   SKIP_GSPLAT: ${SKIP_GSPLAT:-0}"
+
+# ── conda 可用性（README §1：conda 前缀未知，这里只找不改）
+if ! command -v conda >/dev/null 2>&1; then
+    for _cb in "$HOME/miniconda3" "$HOME/anaconda3" "/opt/conda"; do
+        if [ -f "$_cb/etc/profile.d/conda.sh" ]; then
+            # shellcheck disable=SC1091
+            source "$_cb/etc/profile.d/conda.sh"
+            echo "  (conda 不在 PATH，已从 $_cb 加载)"
+            break
+        fi
+    done
+    unset _cb
+fi
+command -v conda >/dev/null 2>&1 || die "找不到 conda。请先跑 00_precheck.sh 第 5 节，把 conda 前缀贴回来再定 HISI_B200_CONDA_ENV"
+ok "conda: $(conda --version 2>/dev/null)  base=$(conda info --base 2>/dev/null)"
+
+# ── 磁盘：先看 CODE_ROOT 在哪个盘、有多少空间（README §4.3：先检查后建）
+if [ ! -d "$CODE_ROOT" ]; then
+    bad "HISI_B200_CODE_ROOT 不存在: $CODE_ROOT"
+    echo "     → 先建目录并确认它在有大空间的盘上（env + 官方仓 + gsplat 编译产物约需 30~40 GB）"
+    die "CODE_ROOT 不存在（不自动建，避免建到错误的盘上）"
+fi
+[ -w "$CODE_ROOT" ] || die "CODE_ROOT 不可写: $CODE_ROOT"
+echo "  CODE_ROOT 容量: $(df -h "$CODE_ROOT" 2>/dev/null | awk 'NR==2{print $4" 可用 / "$2" 总 ("$5" 已用)"}')"
+ok "CODE_ROOT 可写"
+
+# ════════════════════════════════════════════════════════════
+echo
+echo "## 1. GPU / 驱动前置（本脚本会编译 sm_100 kernel）"
+if command -v nvidia-smi >/dev/null 2>&1; then
+    nvidia-smi --query-gpu=index,name,driver_version,memory.total,compute_cap \
+               --format=csv,noheader 2>/dev/null | sed 's/^/    /'
+    _cap=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d ' ')
+    case "$_cap" in
+        10.0) ok "compute_cap=$_cap  Blackwell，符合预期" ;;
+        9.0)  bad "compute_cap=$_cap —— 这是 Hopper，不是 B200。确认拿没拿错机器" ;;
+        "")   warn "取不到 compute_cap（驱动可能 < 550）" ;;
+        *)    warn "compute_cap=$_cap 与预期 10.0 不符" ;;
+    esac
+else
+    warn "没有 nvidia-smi —— 编译不受影响（登录/无卡环境可编），但后面 03 验证会失败"
+fi
+# 驱动只需支持 CUDA 运行时；编译门槛是 nvcc，与驱动无关（README §1.1）
+echo "  注：驱动侧 CUDA 版本只影响「能不能跑」，不影响「能不能编 sm_100」。"
+
+# ════════════════════════════════════════════════════════════
+echo
+echo "## 2. conda env（python $PY_VER）"
+if [ "${FORCE_RECREATE:-0}" = "1" ] && conda env list 2>/dev/null | awk '{print $1}' | grep -qx "$ENV_NAME"; then
+    echo "  🗑️  FORCE_RECREATE=1 → 删除 env $ENV_NAME"
+    conda deactivate 2>/dev/null || true
+    conda env remove -n "$ENV_NAME" -y 2>&1 | tail -3 || die "删 env 失败"
+fi
+if ! conda env list 2>/dev/null | awk '{print $1}' | grep -qx "$ENV_NAME"; then
+    echo "  📦 conda create -n $ENV_NAME python=$PY_VER"
+    conda create -n "$ENV_NAME" "python=$PY_VER" -y 2>&1 | tail -8 || die "conda create 失败"
+else
+    echo "  ⏭️  env $ENV_NAME 已存在（如需重装依赖用 FORCE_RECREATE=1）"
+fi
+# shellcheck disable=SC1091
+source "$(conda info --base)/etc/profile.d/conda.sh"
+conda activate "$ENV_NAME" || die "conda activate $ENV_NAME 失败"
+ENV_PREFIX="$(conda info --prefix 2>/dev/null)"
+export PATH="$ENV_PREFIX/bin:$PATH"
+ok "python: $(python -V 2>&1) @ $(command -v python)"
+
+# ════════════════════════════════════════════════════════════
+echo
+echo "## 3. CUDA Toolkit（cuda-nvcc $CUDA_NVCC_VER + gxx $GXX_VER）"
+# 为什么不直接用系统 nvcc：系统可能没有、或版本 < 12.8。conda 装到 env 内最可控，
+# 且与 torch 的 CUDA 头同处一个 prefix，gsplat --no-build-isolation 能直接找到。
+if [ -x "$ENV_PREFIX/bin/nvcc" ]; then
+    _have="$("$ENV_PREFIX/bin/nvcc" --version 2>/dev/null | grep -o 'release [0-9.]*' | head -1 | awk '{print $2}')"
+    ok "env 内已有 nvcc release ${_have:-?}"
+else
+    echo "  📦 conda install cuda-nvcc=$CUDA_NVCC_VER cuda-cudart-dev=$CUDA_NVCC_VER gxx_linux-64=$GXX_VER"
+    # --override-channels：不加会解析 defaults（repo.anaconda.com），
+    # 未接受 ToS 的机器会 CondaToSNonInteractiveError 直接退出（蓝区 16 号踩过）。
+    conda install -p "$ENV_PREFIX" -y --override-channels -c nvidia -c conda-forge \
+        "cuda-nvcc=$CUDA_NVCC_VER" "cuda-cudart-dev=$CUDA_NVCC_VER" \
+        "gxx_linux-64=$GXX_VER" 2>&1 | tail -8 || die "conda install CUDA 工具链失败"
+fi
+[ -x "$ENV_PREFIX/bin/nvcc" ] || die "装完仍没有 $ENV_PREFIX/bin/nvcc"
+_nvcc="$("$ENV_PREFIX/bin/nvcc" --version 2>/dev/null | grep -o 'release [0-9.]*' | head -1 | awk '{print $2}')"
+_maj=$(echo "$_nvcc" | cut -d. -f1); _min=$(echo "$_nvcc" | cut -d. -f2)
+if [ "$_maj" -gt 12 ] || { [ "$_maj" -eq 12 ] && [ "$_min" -ge 8 ]; }; then
+    ok "nvcc release $_nvcc >= 12.8，可以编 sm_100"
+else
+    bad "nvcc release $_nvcc < 12.8 —— **编不出 sm_100 kernel**"
+    echo "     → 调大 CUDA_NVCC_VER（需 >= 12.8）后重跑，或确认有带 sm_100 的预编译 wheel"
+    die "nvcc 版本不足"
+fi
+# conda 只带 x86_64-conda-linux-gnu-gcc，nvcc 找的是裸 `gcc` → 补别名（蓝区 16 号同款）
+for _pair in "gcc:gcc" "g++:g++" "cc:gcc" "c++:g++"; do
+    _n="${_pair%%:*}"; _s="${_pair##*:}"
+    if [ ! -e "$ENV_PREFIX/bin/$_n" ] && [ -e "$ENV_PREFIX/bin/x86_64-conda-linux-gnu-$_s" ]; then
+        ln -sf "x86_64-conda-linux-gnu-$_s" "$ENV_PREFIX/bin/$_n"
+        echo "  🔗 补别名 $_n -> x86_64-conda-linux-gnu-$_s"
+    fi
+done
+unset _pair _n _s
+
+# ════════════════════════════════════════════════════════════
+echo
+echo "## 4. 2Xplat 官方仓（训练入口在这边，不在 FineSplat）"
+# 依据：FineSplat stage1.yaml 头部写明 "Run from the 2Xplat repository"，
+# 且 FineSplat src/commands/ 只有 train_finesplat.py(Stage-2)/inference/eval_prune，无 Stage-1 训练。
+if [ -f "$REPO_2X/src/model/model.py" ]; then
+    echo "  ⏭️  已存在 $REPO_2X"
+    echo "     HEAD: $(git -C "$REPO_2X" rev-parse HEAD 2>/dev/null || echo '非 git 仓（tarball？）')"
+else
+    echo "  📦 clone 2Xplat → $REPO_2X"
+    if git clone --depth 1 https://github.com/HwasikJeong/2Xplat.git "$REPO_2X" 2>&1 | tail -4; then
+        :
+    else
+        warn "git clone 失败，改试 codeload tarball（README §1.2.3：先分清没权限还是超时）"
+        mkdir -p "$CODE_ROOT" || die "建目录失败"
+        if curl -sL --max-time 600 \
+            "https://codeload.github.com/HwasikJeong/2Xplat/tar.gz/refs/heads/main" \
+            -o "$CODE_ROOT/2Xplat.tar.gz"; then
+            tar xzf "$CODE_ROOT/2Xplat.tar.gz" -C "$CODE_ROOT" || die "解压失败"
+            mv "$CODE_ROOT/2Xplat-main" "$REPO_2X" || die "改名失败"
+            rm -f "$CODE_ROOT/2Xplat.tar.gz"
+            warn "tarball 落地：**无 .git**，后续贴日志无法对应 commit（记录 main HEAD 即可）"
+        else
+            die "git clone 与 tarball 都失败 —— 先跑 00_precheck.sh 第 8 节看 github.com 通不通"
+        fi
+    fi
+fi
+for _f in src/model/model.py src/commands/train.py src/datasets/dynamic_dataset.py \
+          src/utils/training_utils.py src/model/loss.py requirements.txt; do
+    [ -f "$REPO_2X/$_f" ] || die "2Xplat 仓缺 $_f（clone 不完整？）"
+done
+ok "2Xplat 关键文件齐"
+echo "     ⚠️ 补丁（offset 布局 / stop_steps / 10 视角窗口 / EMA 恢复）由 02 号打，本脚本不碰。"
+
+# ════════════════════════════════════════════════════════════
+echo
+echo "## 5. python 依赖"
+echo "  📦 torch==$TORCH_VER torchvision==$TORCHVISION_VER ($TORCH_INDEX)"
+python -m pip install --no-cache-dir --index-url "$TORCH_INDEX" \
+    "torch==$TORCH_VER" "torchvision==$TORCHVISION_VER" 2>&1 | tail -4 \
+    || die "torch 安装失败（若超时，先看是不是有别的下载在抢带宽）"
+python -c "import torch; print('  torch', torch.__version__, '| cuda', torch.version.cuda)" || die "torch import 失败"
+
+echo "  📦 requirements.txt + 官方漏项"
+# 官方 requirements 钉死 numpy==1.26.4 / Pillow==10.0.1；torch 不在其中，不会被替换。
+python -m pip install --no-cache-dir -i "$PIP_INDEX" -r "$REPO_2X/requirements.txt" 2>&1 | tail -4 \
+    || die "requirements 安装失败"
+# 官方 requirements 漏了 pyyaml / plyfile：
+#   pyyaml  —— init_utils.py::init_wandb_and_backup 用 yaml.safe_load 读 api_keys.yaml
+#   plyfile —— 评测/导出脚本用（训练不 import，但装上省得后面缺）
+python -m pip install --no-cache-dir -i "$PIP_INDEX" pyyaml plyfile 2>&1 | tail -2 \
+    || die "补装 pyyaml/plyfile 失败"
+# ⚠️ 2Xplat **不需要** spconv / timm / ptv3 —— 那是 FineSplat 侧（src/model/ptv3.py）才 import。
+#    2Xplat model.py 的 import 链是：sh_eval / transformer / dpt_head / prope_custom /
+#    depth_anything.da_model.da3 / gaussians / utils.camera_utils。
+#    但 da3.py 硬依赖 addict + huggingface_hub（requirements 已含 addict，
+#    huggingface_hub 是 transformers 的依赖会被带上）—— 即使薄壳把 pose_regressor 置 None，
+#    import 链仍会拉 da3.py，所以这两个不能省。
+
+# ════════════════════════════════════════════════════════════
+echo
+echo "## 6. gsplat（QitaoZhao fork，源码编译 sm_100）"
+if [ "${SKIP_GSPLAT:-0}" = "1" ]; then
+    warn "SKIP_GSPLAT=1 → 跳过 gsplat 编译（03 验证会失败，仅用于先查 import 链）"
+else
+    export CUDA_HOME="$ENV_PREFIX"
+    export PATH="$ENV_PREFIX/bin:$PATH"
+    export CC="$ENV_PREFIX/bin/gcc"
+    export CXX="$ENV_PREFIX/bin/g++"
+    # ⚠️ 必须钉 10.0。不钉会按 torch 默认架构集编（可能含 sm_90 等一堆），
+    #    登录/无卡环境下尤其慢，且可能编不出 sm_100。
+    export TORCH_CUDA_ARCH_LIST="10.0"
+    # glm 头：gsplat fork 的 JIT/构建需要（蓝区 16 号踩过）
+    if [ ! -d "$GLM_SRC" ]; then
+        echo "  📦 补 glm 头 → $GLM_SRC"
+        git clone --depth 1 https://github.com/g-truc/glm.git "$GLM_SRC" 2>&1 | tail -2 \
+            || warn "glm clone 失败（若 gsplat 构建不报缺 glm 头，可忽略）"
+    fi
+    [ -d "$GLM_SRC" ] && export CPATH="$GLM_SRC${CPATH:+:$CPATH}"
+
+    if python -c "import gsplat" 2>/dev/null; then
+        warn "env 内已有 gsplat（$(python -c 'import gsplat;print(getattr(gsplat,"__version__","?"))' 2>/dev/null)）"
+        echo "     ⚠️ 不校验它是否为 QitaoZhao fork、是否带 sm_100 —— 03 号会用真算检验"
+        echo "     若 03 报 no kernel image，先删掉重装：pip uninstall -y gsplat && 重跑本脚本"
+    fi
+    echo "  📦 pip install git+https://github.com/QitaoZhao/gsplat.git --no-build-isolation"
+    echo "     （编译耗时可能 10~40 分钟；--no-build-isolation 让构建期能看到 torch 的 CUDA 头）"
+    python -m pip install --no-build-isolation -i "$PIP_INDEX" \
+        "git+https://github.com/QitaoZhao/gsplat.git" 2>&1 | tail -15 \
+        || die "gsplat 编译失败 —— 把上面 15 行贴回来（重点看 nvcc 报错与 arch）"
+fi
+
+# ════════════════════════════════════════════════════════════
+echo
+echo "## 7. 冒烟 import（不碰 GPU，只验依赖链完整）"
+python - <<'PY' || die "import 自检失败"
+import sys, torch
+print(f"  python  {sys.version.split()[0]}")
+print(f"  torch   {torch.__version__}  cuda={torch.version.cuda}")
+for m in ("omegaconf", "easydict", "einops", "addict", "yaml", "transformers",
+          "huggingface_hub", "lpips", "wandb", "rich", "plyfile"):
+    try:
+        __import__(m)
+        print(f"  ✅ {m}")
+    except Exception as e:
+        print(f"  ❌ {m}: {type(e).__name__}: {e}")
+        raise SystemExit(1)
+try:
+    import gsplat
+    print(f"  ✅ gsplat {getattr(gsplat, '__version__', '?')}")
+except Exception as e:
+    print(f"  ❌ gsplat: {type(e).__name__}: {e}")
+    raise SystemExit(1)
+PY
+
+# ════════════════════════════════════════════════════════════
+echo
+hr
+echo "🎉 HISI_B200_SETUP_ENV_DONE"
+echo
+echo "下一步："
+echo "  bash yellow_hisi_b200/02_fetch_repos_weights.sh   # 打补丁 + 下 stage1_224res.pt"
+echo "  bash yellow_hisi_b200/03_verify_env.sh            # 真跑 sm_100 kernel"
+echo
+echo "⚠️ 贴回日志时请带上本脚本开头的 HEAD，否则我无法对应代码版本。"

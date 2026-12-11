@@ -136,14 +136,27 @@ PY
 fi
 
 # ───────── 5. conda ─────────
+# ⚠️ conda 需 source 才进 PATH（source ~/miniconda3/etc/profile.d/conda.sh），
+#    只查 `command -v conda` 会把「装了但没 source」误判成 NOCONDA（2026-12-11 实测踩过）。
+#    所以这里同时按常见安装路径直接找 bin/conda。
 C="?"
+_CO=""
 if command -v conda >/dev/null 2>&1; then
-  _envs=$(conda env list 2>/dev/null | grep -v '^#' | awk '{print $1}' | grep -v '^$' | tr '\n' ',' | sed 's/,$//')
+  _CO="$(command -v conda | sed 's|/bin/conda$||')"
+else
+  for c in "$HOME/miniconda3" "$HOME/anaconda3" "$HOME/miniconda" "$HOME/anaconda" \
+           /opt/conda /opt/miniconda3 /usr/local/miniconda3 /usr/local/anaconda3; do
+    if [ -f "$c/bin/conda" ]; then _CO="$c"; break; fi
+  done
+fi
+if [ -n "$_CO" ]; then
+  _envs=$("$_CO/bin/conda" env list 2>/dev/null | grep -v '^#' | awk '{print $1}' | grep -v '^$' | tr '\n' ',' | sed 's/,$//')
   if [ -n "$_envs" ]; then C="$_envs"; else C="NOENV"; fi
-  log "conda envs: $_envs"
+  log "conda=$_CO  envs=$_envs"
+  [ "$_CO" = "$HOME/miniconda3" ] || [ "$_CO" = "$HOME/anaconda3" ] || log "注意：conda 在非默认路径 $_CO"
 else
   C="NOCONDA"
-  log "conda 不在 PATH"
+  log "conda 既不在 PATH，常见路径下也没有 bin/conda"
 fi
 
 # ───────── 6. 网络（只测拉取，绝不测上传）─────────
