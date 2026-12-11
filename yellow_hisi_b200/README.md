@@ -1181,6 +1181,11 @@ cv2: ImportError: libGL.so.1: cannot open shared object file: No such file or di
 
 **⚠️ 不用手动清理 —— 10 号的 `§2b` 段会自动做**（重跑脚本即可）。
 
+🔴 **顺序坑（2026-12-11 踩过）**：判定「缺哪些依赖」必须在 `§2b` 清理**之后**。
+原顺序是「先判定 → 再清理」，于是判定时 opencv-python 还在（cv2 能 import → 不算缺），
+清理后第 3 段按旧结果不装 → **headless 永远装不上**。
+现已改为 `2b 清理 → 2c 判定 → 3 装 headless`。
+
 两个包**共用同一个 `site-packages/cv2/` 目录**（wheel 名不同但装同一路径），所以：
 
 | 操作 | 后果 |
