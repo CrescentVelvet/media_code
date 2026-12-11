@@ -10,15 +10,15 @@
 #   这里给**本机默认路径**，已设置的变量**绝不覆盖**（:${VAR:-默认}）。
 #
 # ⚠️ 路径按本机实测布局写死（2026-12-11 峰哥确认）：
-#     代码根  /src/kirin_descartes_software/home/y00882697/w00950754/code
-#     权重根  /src/kirin_descartes_software/home/y00882697/w00950754/model
+#     代码根  /srv/kirin_descartes_software/home/y00882697/w00950754/code
+#     权重根  /srv/kirin_descartes_software/home/y00882697/w00950754/model
 #     手动下载的资源放在  ~/w00950754/dataset  （05_p_stage.sh 的源目录）
 #
 # ⚠️ 换机器/换用户必须改这里，或用 export 覆盖 —— 这不是通用配置。
 # ⚠️ 本文件含机器真实路径，**不要外传、不要贴到公开渠道**。
 
 # ── 根目录（按本机实际布局）──
-_HISI_ROOT="${HISI_B200_ROOT:-/src/kirin_descartes_software/home/y00882697/w00950754}"
+_HISI_ROOT="${HISI_B200_ROOT:-/srv/kirin_descartes_software/home/y00882697/w00950754}"
 
 # ── 三个必填变量给默认值（已设则不动）──
 export HISI_B200_CODE_ROOT="${HISI_B200_CODE_ROOT:-$_HISI_ROOT/code}"

@@ -65,7 +65,7 @@ if [ -z "$ROOT" ]; then
         "${HISI_B200_DATA_ROOT:-}" \
         "$HISI_B200_CODE_ROOT/../DL3DV/DL3DV-10K" \
         "$HOME/w00950754/DL3DV/DL3DV-10K" \
-        "/src/kirin_descartes_software/home/y00882697/DL3DV/DL3DV-10K" ; do
+        "/srv/kirin_descartes_software/home/y00882697/DL3DV/DL3DV-10K" ; do
         [ -n "$_c" ] && [ -d "$_c" ] && { ROOT="$_c"; break; }
     done
 fi

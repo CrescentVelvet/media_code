@@ -357,7 +357,7 @@ push/pull 是唯一通道 ⇒ **代码必须先 commit**。入口第一件事打
 跑法（若网络恢复后要重测）：
 
 ```bash
-cd /src/kirin_descartes_software/home/y00882697/w00950754/media_code
+cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code
 git pull
 bash yellow_hisi_b200/04_p_gaps.sh
 # 贴 VERDICT4 那一行
@@ -597,7 +597,7 @@ print('✅ 校验通过')
 
 **下载方式：黄区电脑是 Windows，直接复制下面的链接到浏览器即可**（不用敲命令）。
 下完把 5 个文件一起传到服务器的 `~/w00950754/dataset`
-（即 `/src/kirin_descartes_software/home/y00882697/w00950754/dataset`）。
+（即 `/srv/kirin_descartes_software/home/y00882697/w00950754/dataset`）。
 
 | 文件 | 链接 |
 |---|---|

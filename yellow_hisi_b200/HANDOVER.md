@@ -81,7 +81,7 @@ export CUDA_VISIBLE_DEVICES=4,5     # 物理卡号
 ## 3. 路径（`_paths.sh` 已内置，**不用手写 export**）
 
 ```
-/src/kirin_descartes_software/home/y00882697/w00950754/
+/srv/kirin_descartes_software/home/y00882697/w00950754/
 ├── code/                      ← HISI_B200_CODE_ROOT
 │   ├── media_code/            ← 本仓
 │   ├── 2Xplat/                ← 05_p_stage 归位（官方仓）
