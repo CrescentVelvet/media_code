@@ -455,6 +455,7 @@ def main():
 
     ckpt_path = rundir / "ckpt.pt"
     step = 0
+    resumed = {}
     if args.resume and ckpt_path.is_file():
         blob = torch.load(ckpt_path, map_location=dev, weights_only=False)
         with torch.no_grad():
@@ -463,6 +464,7 @@ def main():
                     p.copy_(blob["model"][n].to(dev))
         opt.load_state_dict(blob["opt"])
         step = int(blob.get("step", 0))
+        resumed = {"loss_ema": blob.get("loss_ema"), "best": blob.get("best")}
         if is_main():
             print("[resume] 从 %s 恢复，step %d" % (ckpt_path, step), flush=True)
     dist.barrier()
@@ -513,8 +515,9 @@ def main():
             pass
 
     t0 = time.time()
-    loss_ema = None
-    best = None
+    # 续训时从快照读回，旧快照没有这两个键则保持 None（兼容历史 ckpt）。
+    loss_ema = resumed.get("loss_ema")
+    best = resumed.get("best")
     win = -1
     win_bad = 0
     views = target = geometry = None
@@ -624,7 +627,8 @@ def main():
                 torch.save({"step": step, "opt": opt.state_dict(),
                             "model": {n: p.detach().cpu()
                                       for n, p in model.named_parameters()},
-                            "args": vars(args)}, tmp)
+                            "args": vars(args),
+                            "loss_ema": loss_ema, "best": best}, tmp)
                 os.replace(tmp, ckpt_path)
                 print("%s 快照 → %s（step %d）"
                       % (tag, ckpt_path.name, step), flush=True)
