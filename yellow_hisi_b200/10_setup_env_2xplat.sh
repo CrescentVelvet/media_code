@@ -86,19 +86,12 @@ echo "  cuda-nvcc     : $CUDA_NVCC_VER  （编 sm_100 需 >= 12.8）"
 echo "  gxx           : $GXX_VER"
 echo "  FORCE_RECREATE: ${FORCE_RECREATE:-0}   SKIP_GSPLAT: ${SKIP_GSPLAT:-0}"
 
-# ── conda 可用性（README §1：conda 前缀未知，这里只找不改）
-if ! command -v conda >/dev/null 2>&1; then
-    for _cb in "$HOME/miniconda3" "$HOME/anaconda3" "/opt/conda"; do
-        if [ -f "$_cb/etc/profile.d/conda.sh" ]; then
-            # shellcheck disable=SC1091
-            source "$_cb/etc/profile.d/conda.sh"
-            echo "  (conda 不在 PATH，已从 $_cb 加载)"
-            break
-        fi
-    done
-    unset _cb
+# ── conda 可用性：统一走 _conda.sh（免手动 source；覆盖候选比原来更全）
+source "$SCRIPT_DIR/_conda.sh"
+if ! hq_conda_ensure; then
+    die "找不到 conda。设 HISI_B200_CONDA_HOME=/你的conda前缀 后重跑，
+     或先跑 00_p_precheck.sh 第 5 节把 conda 前缀贴回来再定 HISI_B200_CONDA_ENV"
 fi
-command -v conda >/dev/null 2>&1 || die "找不到 conda。请先跑 00_p_precheck.sh 第 5 节，把 conda 前缀贴回来再定 HISI_B200_CONDA_ENV"
 ok "conda: $(conda --version 2>/dev/null)  base=$(conda info --base 2>/dev/null)"
 
 # ── 磁盘：先看 CODE_ROOT 在哪个盘、有多少空间（README §4.3：先检查后建）

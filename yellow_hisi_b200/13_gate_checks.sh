@@ -107,11 +107,9 @@ if grep -qE '^\s+state_dict = self\._expand_gaussian_head\(state_dict\)\s*$' \
 fi
 ok "2Xplat 四个关键补丁在位（构造期不做 layout 转换已独立复核）"
 
-if command -v conda >/dev/null 2>&1; then
-    # shellcheck disable=SC1091
-    source "$(conda info --base)/etc/profile.d/conda.sh" 2>/dev/null || true
-    conda activate "$HISI_B200_CONDA_ENV" 2>/dev/null || die "activate 失败"
-fi
+# 原来没 source 时整块跳过 → 静默不激活；改用 _conda.sh 无条件 ensure
+source "$SCRIPT_DIR/_conda.sh"
+hq_conda_activate "$HISI_B200_CONDA_ENV" || die "activate $HISI_B200_CONDA_ENV 失败（conda 前缀：$(hq_conda_prefix)）"
 echo "  python   : $(python -V 2>&1) @ $(command -v python)"
 
 # ════════════════════════════════════════════════════════════

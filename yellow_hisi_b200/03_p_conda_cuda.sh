@@ -7,8 +7,7 @@
 #   → 唯一出路：conda 自带 CUDA Toolkit ≥ 12.8，不动系统 CUDA
 #
 # 本脚本只查「能不能装」和「装哪个版本」，**不实际安装**。
-# 用法：
-#   source ~/miniconda3/etc/profile.d/conda.sh   # 先 source，否则 conda 不在 PATH
+# 用法（不用手动 source，脚本自己会找 conda）：
 #   bash yellow_hisi_b200/03_p_conda_cuda.sh
 #   # 贴 VERDICT3 那一行即可
 set -o pipefail
@@ -19,22 +18,18 @@ LOG="${PROBE_LOG:-/tmp/hisi_b200_cuda.log}"
 log() { printf '%s\n' "$*" >> "$LOG" 2>/dev/null; }
 log "=== conda_cuda $(date '+%F %T %Z') ==="
 
-# conda 定位（2026-12-11 修）：必须把「可执行文件」和「安装根」分开。
-# 原写法 `command -v conda | sed 's|/bin/conda$||'` 只剥 /bin/conda，
-# 遇到 condabin/conda 时 CO 会带上文件名，再拼 /bin/conda 就成了不存在的路径
-# → CV/ENVS/FOUND 全空、FOUND=NONE 是假阴性（实测踩过）。
+# conda 定位统一走 _conda.sh（免手动 source）。
+# 历史坑：原写法用 `command -v conda | sed 's|/bin/conda$||'` 剥路径再拼 /bin/conda，
+# 遇 condabin/conda（黄区就是这个布局）就成了不存在的路径
+# → CV/ENVS/FOUND 全空、FOUND=NONE 是假阴性（2026-12-11 实测踩过）。
+source "$SCRIPT_DIR/_conda.sh"
 CND=""
-for c in "$HOME/miniconda3" "$HOME/anaconda3" "$HOME/miniconda" "$HOME/anaconda" \
-         /opt/conda /opt/miniconda3 /usr/local/miniconda3 /usr/local/anaconda3; do
-  if [ -x "$c/bin/conda" ]; then CND="$c/bin/conda"; break; fi
-  if [ -x "$c/condabin/conda" ]; then CND="$c/condabin/conda"; break; fi
-done
-if [ -z "$CND" ] && command -v conda >/dev/null 2>&1; then
-  CND="$(command -v conda)"        # 直接用，不剥不拼
+CO="none"
+if hq_conda_ensure; then
+  CND="$(command -v conda)"
+  CO="$(hq_conda_prefix)"
+  [ -z "$CO" ] && CO="none"
 fi
-# 从 CND 反推根目录：剥掉 /bin/conda 或 /condabin/conda
-CO="${CND%/condabin/conda}"; CO="${CO%/bin/conda}"
-[ -z "$CO" ] && CO="none"
 
 # 2. conda 版本（老版本可能不支持新 channel 布局）
 CV=$("$CND" --version 2>/dev/null | awk '{print $NF}')

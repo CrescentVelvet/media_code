@@ -111,11 +111,10 @@ fi
 ok "构造期不走 _expand_gaussian_head（独立复核，非仅查标记）"
 
 # ── 环境
-if command -v conda >/dev/null 2>&1; then
-    # shellcheck disable=SC1091
-    source "$(conda info --base)/etc/profile.d/conda.sh" 2>/dev/null || true
-    conda activate "$HISI_B200_CONDA_ENV" 2>/dev/null || die "activate $HISI_B200_CONDA_ENV 失败"
-fi
+# 原写法 `if command -v conda; then source ...; fi` 在没预先 source 时会**整块跳过**，
+# 等于静默不激活 env（2026-12-11 查出）。改用 _conda.sh 无条件 ensure。
+source "$SCRIPT_DIR/_conda.sh"
+hq_conda_activate "$HISI_B200_CONDA_ENV" || die "activate $HISI_B200_CONDA_ENV 失败（conda 前缀：$(hq_conda_prefix)）"
 export CUDA_VISIBLE_DEVICES="$GPU"
 echo "  python  : $(python -V 2>&1) @ $(command -v python)"
 echo "  CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES"

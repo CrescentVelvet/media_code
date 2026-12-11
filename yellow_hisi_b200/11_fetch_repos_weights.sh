@@ -218,11 +218,11 @@ CKPT="$MODEL_DIR/stage1_224res.pt"
 if [ "${SKIP_WEIGHTS:-0}" = "1" ]; then
     warn "SKIP_WEIGHTS=1 → 跳过权重下载"
 else
-    # shellcheck disable=SC1091
-    if command -v conda >/dev/null 2>&1; then
-        source "$(conda info --base)/etc/profile.d/conda.sh" 2>/dev/null || true
-        conda activate "$HISI_B200_CONDA_ENV" 2>/dev/null || warn "activate $HISI_B200_CONDA_ENV 失败，用当前 python"
-    fi
+    # 原来写成 `if command -v conda` → 没预先 source 时整块跳过、静默不激活。
+    # 改用 _conda.sh 无条件 ensure；仍保留「激活失败只 warn」的宽松语义。
+    source "$SCRIPT_DIR/_conda.sh"
+    hq_conda_activate "$HISI_B200_CONDA_ENV" \
+        || warn "activate $HISI_B200_CONDA_ENV 失败，用当前 python（可能缺依赖）"
 
     if [ -f "$CKPT" ]; then
         echo "  ⏭️  已存在 $CKPT ($(du -h "$CKPT" 2>/dev/null | cut -f1))"

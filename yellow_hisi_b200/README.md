@@ -377,13 +377,15 @@ bash yellow_hisi_b200/02_p_probe2.sh
 
 ### 6.4 第三轮 `03_p_conda_cuda.sh`（绕开系统 CUDA 12.1）
 
-⚠️ **先 source 再跑**，否则 conda 不在 PATH：
+**不用手动 source**（2026-12-11 起）：脚本经 `_conda.sh` 自动找 conda。
 
 ```bash
-source ~/miniconda3/etc/profile.d/conda.sh
 bash yellow_hisi_b200/03_p_conda_cuda.sh
 # VERDICT3: CO=… CV=… ENVS=… CH=… FOUND=… SYSNV=… TW=…
 ```
+
+> conda 不在常见路径时，设 `HISI_B200_CONDA_HOME=/你的conda前缀` 再跑。
+> 全部脚本（`03_p` 与 `10`~`13`）都走 `_conda.sh`，**不再需要手动 source**。
 
 | 字段 | 含义 | 我要看的 |
 |---|---|---|
