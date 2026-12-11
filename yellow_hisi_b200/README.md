@@ -10,128 +10,28 @@
 > 它跑在黄区内部，能直接读这台机器的实时状态、日志和环境，比"贴回来再由外部 AI 判断"快得多。
 > 本目录文档是给人和外部 AI 看的约定，**实时故障排查优先找 `codeagent`**。
 
-## 常用命令（直接复制执行）
-
-```
-cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && git pull
-```
-
-```
-cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/00_p_precheck.sh
-```
-
-```
-cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/01_p_probe.sh
-```
-
-```
-cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/02_p_probe2.sh
-```
-
-```
-cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/03_p_conda_cuda.sh
-```
-
-```
-cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/04_p_gaps.sh
-```
-
-```
-cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/05_p_stage.sh
-```
-
-```
-cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/06_p_transforms.sh
-```
-
-```
-cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/10_setup_env_2xplat.sh
-```
-
-```
-cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/11_fetch_repos_weights.sh
-```
-
-```
-cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/12_verify_env.sh
-```
-
-```
-cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/13_gate_checks.sh
-```
-
-```
-cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/14_smoke_200.sh
-```
-
-```
-cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/15_formal_85k.sh
-```
-
 ## 常用命令
 
-```
-cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code
-```
+```bash
+cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code   # 进仓库
+git pull                                                                # 拉最新（AI 改完的脚本在这）
+cd yellow_hisi_b200                                                    # 进脚本目录（之后的命令都在这里跑）
 
-```
-git pull
-```
+bash 00_p_precheck.sh        # 全量自检 11 段，上机第一件事
+bash 01_p_probe.sh           # 紧凑探针，贴回 VERDICT 一行
+bash 02_p_probe2.sh          # GPU 可见性 / conda / 可用源
+bash 03_p_conda_cuda.sh      # conda 能否装 CUDA ≥ 12.8
+bash 04_p_gaps.sh            # pypi / vlfeat / github / gcc 四项
+bash 05_p_stage.sh           # 手动资源归位，贴回 STAGE 一行
+bash 06_p_transforms.sh      # 判 DL3DV 坐标系口径，贴回 TFM 一行
 
-```
-cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code/yellow_hisi_b200
-```
+bash 10_setup_env_2xplat.sh  # 建 env + 装 CUDA + 编 gsplat（最慢，gsplat 编译 10~40 分钟）
+bash 11_fetch_repos_weights.sh   # 打 4 个补丁 + 下 Stage-1 权重
+bash 12_verify_env.sh        # 真跑 sm_100 kernel（占 GPU）
+bash 13_gate_checks.sh       # 起训前四道硬门
 
-```
-bash 00_p_precheck.sh
-```
-
-```
-bash 01_p_probe.sh
-```
-
-```
-bash 02_p_probe2.sh
-```
-
-```
-bash 03_p_conda_cuda.sh
-```
-
-```
-bash 04_p_gaps.sh
-```
-
-```
-bash 05_p_stage.sh
-```
-
-```
-bash 06_p_transforms.sh
-```
-
-```
-bash 10_setup_env_2xplat.sh
-```
-
-```
-bash 11_fetch_repos_weights.sh
-```
-
-```
-bash 12_verify_env.sh
-```
-
-```
-bash 13_gate_checks.sh
-```
-
-```
-bash 14_smoke_200.sh
-```
-
-```
-bash 15_formal_85k.sh
+bash 14_smoke_200.sh         # 200 步冒烟，测 s/step 与显存峰值
+bash 15_formal_85k.sh        # 正式 85K 训练
 ```
 
 ## 1. 这台机器是什么
