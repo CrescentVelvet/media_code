@@ -50,7 +50,72 @@ python -c "import torch;print(torch.__version__, torch.version.cuda, torch.cuda.
 # 期望 capability 为 (10, 0)；若是 (9, 0) 说明拿错卡或驱动回退
 ```
 
-### 1.2 ⚠️ 本仓 clone 会超时：先看这一节
+### 1.2 ⚠️ 本仓 clone 会失败：先分清「没权限」还是「超时」
+
+本仓远端是 **SSH 协议**：`git@github.com:CrescentVelvet/media_code.git`。
+SSH 协议要求**黄区那台机器上有你的 SSH key 并已登记到 GitHub**。本机有 key
+**不代表黄区有**——两套环境各自独立，必须在黄区单独配一次。
+
+**先跑这一条判断属于哪种失败**（只做认证，不下载数据，几秒出结果）：
+
+```bash
+ssh -T git@github.com
+```
+
+| 输出 | 含义 | 处理 |
+|---|---|---|
+| `Hi CrescentVelvet! You've successfully authenticated...` | ✅ 权限 OK | 问题是**体积/带宽**，看下面方案 A |
+| `Permission denied (publickey).` | ❌ **没权限**，key 没配或没登记 | 跳到「配 SSH key」 |
+| `Connection timed out` / `Could not resolve hostname` | ❌ **网络不通**（不是权限问题） | 调 clone 参数没用，先解决网络 |
+| `Repository not found` | ⚠️ key 有效但**无权访问该私有仓** | 需确认该 key 所属账号有仓库权限 |
+
+> 💡 权限问题和超时**报错长得不一样**，别混：权限是「立刻拒绝」（秒级），
+> 超时是「卡很久然后断」。如果你看到的是卡住不动，那大概率是体积问题，不是 key。
+
+### 1.2.1 配 SSH key（若上面报 Permission denied）
+
+在**黄区服务器上**执行（不要在本机做）：
+
+```bash
+# 1. 看有没有现成的 key
+ls -l ~/.ssh/id_ed25519.pub 2>/dev/null || ls -l ~/.ssh/id_rsa.pub 2>/dev/null || echo "没有，需要生成"
+
+# 2. 没有就生成（把邮箱换成你的 GitHub 邮箱；一路回车，passphrase 可留空）
+ssh-keygen -t ed25519 -C "你的GitHub邮箱" -f ~/.ssh/id_ed25519
+
+# 3. 打印公钥，**整段复制**（含开头 ssh-ed25519 和结尾邮箱）
+cat ~/.ssh/id_ed25519.pub
+```
+
+4. 浏览器打开 **GitHub → Settings → SSH and GPG keys → New SSH key**，粘贴保存。
+   （**私钥 `id_ed25519`（无 .pub）绝不能外传、不能贴给任何人，包括我。**）
+
+```bash
+# 5. 验证（首次会问是否信任 github.com 的指纹，输 yes）
+ssh -T git@github.com
+# 期望：Hi CrescentVelvet! You've successfully authenticated...
+
+# 6. 再 clone
+git clone --depth 1 git@github.com:CrescentVelvet/media_code.git
+```
+
+⚠️ 密钥权限必须是 `600`，否则 ssh 会拒绝使用：
+```bash
+chmod 700 ~/.ssh && chmod 600 ~/.ssh/id_ed25519 && chmod 644 ~/.ssh/id_ed25519.pub
+```
+
+### 1.2.2 不想配 key：改用 HTTPS + Token
+
+```bash
+git clone --depth 1 https://github.com/CrescentVelvet/media_code.git
+```
+
+私有仓走 HTTPS 需要 **Personal Access Token**（GitHub → Settings → Developer settings →
+Tokens (classic) → 勾 `repo`），密码处**粘贴 token 而不是账号密码**。
+HTTPS 每次 pull 都可能要求输 token，建议用 `git config --global credential.helper store` 缓存
+（**仅限这台保密机，且确认你接受 token 明文落盘**）。
+
+### 1.2.3 体积问题（权限已 OK 时）
 
 **本仓实测规模（2026-12-11）**：`.git` **155 MB**、**1893 次提交**、**1793 个文件**、工作区 393 MB。
 历史里有 **31 个超过 1 MB 的对象**（最大是 `compare_4methods/ppt_assets/video_five_way_arc.mp4` 9.3 MB，
@@ -58,7 +123,7 @@ python -c "import torch;print(torch.__version__, torch.version.cuda, torch.cuda.
 
 黄区出向带宽有限时，155 MB 的完整 clone **很容易超时**。按下面顺序处理。
 
-### 方案 A（推荐）：浅克隆，只要 7 MB
+#### 方案 A（推荐）：浅克隆，只要 7 MB
 
 ```bash
 git clone --depth 1 git@github.com:CrescentVelvet/media_code.git
@@ -77,7 +142,7 @@ cd media_code
 
 黄区只需要「跑代码」，不需要翻历史，所以方案 A 够用。
 
-### 方案 B：完整 clone 但放宽超时 + 续传
+#### 方案 B：完整 clone 但放宽超时 + 续传
 
 如果确实需要完整历史（例如要 `git log` 查某行是哪个 commit 引入的）：
 
@@ -89,7 +154,7 @@ git clone git@github.com:CrescentVelvet/media_code.git
 cd media_code && git fetch --unshallow          # 或 git fetch origin
 ```
 
-### 方案 C：仍失败时
+#### 方案 C：仍失败时
 
 1. **先分清是网络还是体积**：跑 `00_precheck.sh` 看第 8 节 github.com 的延迟。
    若 github 本身不通，调 clone 参数没用，得先解决网络（代理 / 镜像）。
@@ -97,7 +162,7 @@ cd media_code && git fetch --unshallow          # 或 git fetch origin
 3. **本地打包拷过去**（下策）：`git archive` 只导文件不含 `.git`，后续**无法 `git pull` 增量更新**，
    且贴回日志时**无法对应代码版本**，不推荐。
 
-### ⚠️ 无论哪种方案，注意这两点
+#### ⚠️ 无论哪种方案，注意这两点
 
 - **clone 完先确认版本**：`git log --oneline -1`，和本机最新 commit 对上再跑。
   不一致就先 `git pull`，否则预检结果对应的是旧代码，结论不可归因。
