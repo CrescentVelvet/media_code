@@ -111,7 +111,10 @@ def out(k, v):
     R[k] = v
     print(f"@@{k}={v}", flush=True)
 
-# ── 1. torch / cuda / python 版本 ──
+# ── 1. torch / torchvision / numpy / python 版本 ──
+# ⚠️ torchvision 必须查：10 号会装 torchvision==0.25.0，若 env 里是别的版本，
+#    pip 替换它会**连带拉新的 torch** → gsplat 的 .so 链着 torch ABI，
+#    torch 一换就崩（2026-12-11 补这个盲区）。
 try:
     import torch
     out("TORCH", torch.__version__)
@@ -123,6 +126,16 @@ except Exception as e:
     out("TCUDA", "none")
     out("PY", sys.version.split()[0])
     out("TARCH", "?")
+try:
+    import torchvision
+    out("TV", torchvision.__version__)
+except Exception as e:
+    out("TV", f"ERR:{type(e).__name__}")
+try:
+    import numpy
+    out("NP", numpy.__version__)
+except Exception as e:
+    out("NP", f"ERR:{type(e).__name__}")
 
 # ── 2. gsplat 版本 + 安装来源 ──
 gsplat_ok = False
@@ -319,10 +332,12 @@ done <<< "$_RES"
 
 # 详细打印（给人看）
 echo "## 1. torch / python"
-echo "  python   : ${K[PY]:-?}"
-echo "  torch    : ${K[TORCH]:-?}  (cuda ${K[TCUDA]:-?})"
-echo "  arch list: ${K[TARCH]:-?}"
-echo "  cc       : ${K[CCAP]:-?}"
+echo "  python     : ${K[PY]:-?}"
+echo "  torch      : ${K[TORCH]:-?}  (cuda ${K[TCUDA]:-?})"
+echo "  torchvision: ${K[TV]:-?}  ⚠️ 10 号要 0.25.0，不同则 pip 会连带换 torch"
+echo "  numpy      : ${K[NP]:-?}  （2Xplat 钉死 1.26.4）"
+echo "  arch list  : ${K[TARCH]:-?}"
+echo "  cc         : ${K[CCAP]:-?}"
 echo
 echo "## 2. gsplat"
 echo "  版本     : ${K[GSPLAT]:-?}"
@@ -346,7 +361,7 @@ hr
 # ── 唯一一行短码 ──
 _v() { printf '%s' "${K[$1]:-?}"; }
 _short() { printf '%s' "$1" | tr ',' ' ' | cut -c1-60; }
-echo "ENVP: ENV=$ENV_NAME V=$(_v VERDICT) T=$(_v TORCH) TC=$(_v TCUDA) G=$(_v GSPLAT) SRC=$(_v GSRC) SIGMISS=$(_short "$(_v SIGMISS)") GPU=$(_v GPU) IGRAD=$(_v IGRAD) DEPMISS=$(_short "$(_v DEPMISS)") WHY=$(printf '%s' "$(_v WHY)" | tr ' ' '_' | cut -c1-110)"
+echo "ENVP: ENV=$ENV_NAME V=$(_v VERDICT) T=$(_v TORCH) TV=$(_v TV) NP=$(_v NP) TC=$(_v TCUDA) G=$(_v GSPLAT) SRC=$(_v GSRC) SIGMISS=$(_short "$(_v SIGMISS)") GPU=$(_v GPU) IGRAD=$(_v IGRAD) DEPMISS=$(_short "$(_v DEPMISS)") WHY=$(printf '%s' "$(_v WHY)" | tr ' ' '_' | cut -c1-110)"
 log "ENVP 行已输出"
 
 # ── 下一步建议 ──
@@ -366,10 +381,21 @@ case "${K[VERDICT]:-}" in
     echo "   → 只编 gsplat 一个包（10~40 分钟），比从零建环境快得多"
     ;;
   CLONE_AND_PIP)
-    echo "🟢 **gsplat 没问题，只缺依赖**："
-    echo "   conda create --clone $ENV_NAME -n 2xplat"
-    echo "   然后 pip 补：${K[DEPMISS]}"
-    echo "   → 不用编 gsplat，最快的路"
+    echo "🟢 **gsplat 与 arch 都没问题，只缺依赖 —— 最快的路**："
+    echo "   ⚠️ **不要跑 10 号**！它会无条件 \`pip install torch==... torchvision==0.25.0\`，"
+    echo "      若 torchvision 版本不同会连带换 torch → gsplat 的 .so 链着 torch ABI，"
+    echo "      torch 一换就崩（那个 gsplat 是 fork + sm_100 编好的，别毁掉它）"
+    echo
+    echo "   直接补依赖（钉死 2Xplat 要求的版本，且**不许动 torch/torchvision/numpy**）："
+    echo "     conda activate $ENV_NAME"
+    echo "     pip install --no-deps datasets==2.14.5 plyfile"
+    echo "     pip install 'opencv-python==4.7.0.72' 'opencv-python-headless==4.7.0.72'"
+    echo "     # ⚠️ --no-deps 是关键：不让 pip 顺手升级 numpy / 拉新 torch"
+    echo
+    echo "   然后直接验证（跳过 10 号）："
+    echo "     HISI_B200_CONDA_ENV=$ENV_NAME bash yellow_hisi_b200/12_verify_env.sh"
+    echo
+    echo "   省下：conda 建 env + torch 3GB 下载 + gsplat 编译 ≈ 25~55 分钟"
     ;;
   REBUILD)
     echo "🔴 **这个 env 没有 gsplat，等于要从零建**："

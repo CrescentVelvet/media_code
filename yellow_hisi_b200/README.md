@@ -1087,14 +1087,46 @@ offset 分支学不到东西，表现为 PSNR 莫名偏低，**排查成本极�
 | `GPU=` | 真渲结果：`ok` ✅ / `ARCH` ❌（no kernel image，不是 sm_100）/ `skipped` |
 | `IGRAD=` | 内参梯度：`ok` ✅ / `NONE` ❌（不是 intrinsic-gradient fork） |
 | `SRC=` | gsplat 来源：`fork` / `pypi` / `local` / `unknown` |
+| `TV=` | torchvision 版本 | ⚠️ 10 号要 `0.25.0`；不同则 pip 会**连带换 torch** → 崩 gsplat |
+| `NP=` | numpy 版本 | 2Xplat 钉死 `1.26.4` |
 | `DEPMISS=` | 缺的依赖（pip 能补，不是重编） |
 
 | `V=` | 含义 | 下一步 |
 |---|---|---|
 | **`REUSE`** | gsplat 是 fork + sm_100 可跑 + 内参可导 + 依赖齐 | ✅ **跳过 10 号的建 env 与编 gsplat**，直接 `HISI_B200_CONDA_ENV=finesplat bash 12_verify_env.sh` |
 | **`CLONE_REBUILD_GSPLAT`** | torch 与依赖可复用，但 gsplat 必须重编 | `conda create --clone finesplat -n 2xplat`（省 torch 3GB）→ 跑 10 号（自动卸 gsplat 重编） |
-| `CLONE_AND_PIP` | gsplat 没问题，只缺依赖 | clone + `pip install <缺的>`，**不用编 gsplat，最快** |
+| **`CLONE_AND_PIP`** | gsplat 与 arch 都没问题，只缺依赖 | 🟢 **别跑 10 号**（见下），直接补依赖 → `12_verify_env.sh` |
 | `REBUILD` | env 里没 gsplat | 老实跑 10 号从零建 |
+
+#### ✅ `V=CLONE_AND_PIP` 的最快路径（2026-12-11 实测命中）
+
+**峰哥实测**：`V=CLONE_AND_PIP T=2.10.0+cu128 TV=? G=1.4.0 SRC=local SIGMISS=none GPU=ok IGRAD=ok DEPMISS=datasets cv2 plyfile`
+
+**gsplat 是 fork + sm_100 可跑 + 内参梯度正常**（`SRC=local file:///tmp/gsplat_fork`），
+**只有 3 个依赖缺**。⚠️ **不要跑 10 号**：
+
+| 10 号会做什么 | 后果 |
+|---|---|
+| `pip install torch==2.10.0 torchvision==0.25.0`（`:340-342`，**无条件**） | 若 env 里 torchvision 版本不同 → pip 替换它会**连带拉新 torch** → gsplat 的 `.so` 链着 torch ABI，**torch 一换就崩** |
+| `conda create`（若 env 名不存在） | 白建一遍，torch 3GB 重下 |
+
+**正确做法**（补依赖时**必须 `--no-deps`**，不让 pip 顺手升级 numpy / 拉新 torch）：
+
+```bash
+conda activate finesplat
+pip install --no-deps datasets==2.14.5 plyfile
+pip install 'opencv-python==4.7.0.72' 'opencv-python-headless==4.7.0.72'
+# ⚠️ 装完必须确认 torch/gsplat 没被动：
+python -c "import torch, gsplat; print(torch.__version__, gsplat.__version__)"
+
+# 直接验证（跳过 10 号）
+HISI_B200_CONDA_ENV=finesplat bash yellow_hisi_b200/12_verify_env.sh
+```
+
+**省下**：conda 建 env + torch 3GB 下载 + gsplat 编译 ≈ **25~55 分钟**。
+
+⚠️ **探针的 torchvision 盲区已补**（2026-12-11）：08 号现在会查 `TV=` 与 `NP=`。
+`torchvision` 版本必须确认 —— 它是 `pip install` 时最容易连带换 torch 的那个包。
 
 > ✅ **结论逻辑 7 种情况自测全对**（没 gsplat / 官方 gsplat / 跳过真渲 / arch 不匹配 /
 > 内参无梯度 / 只缺依赖 / 全通过）。
