@@ -723,7 +723,7 @@ FineSplat 侧完全不同：`src/utils/dataset_utils.py:45` `scale = max(th/h, t
 | **0-b′** | **把 `_prep` 接进 MVP `data/dataset.py`**，并改 config（`train_stage: 1`、`resize_h=resize_w=448`、`square_crop: true`、`freeze_prev: false`） | 见 §7.1a-补：`train_stage: 2` 会硬编码 Prope 960×544，**只改 resize 不够** |
 | **0-c** ⛔ | **B1 训练链适配**（§7.1a 五条清单） | **阻塞**：实测 `gaussian_decoder` shape 不匹配（`1984` vs `92`），B001 是 `patch=4/gpp=4`、MVP 是 `patch=8/像素对齐`。**需要峰哥在 C-1/C-2/C-3 中选一条**（§9.1a），选前不得动模型代码 |
 | **0-c′** | 按选定路径改造，并做 step-0 对齐 | DA3 不参与前向（双证）；163 appearance 全中 / 0 shape 不匹配；更新参数前复现 B001 推理 |
-| **0-d** | **B001 上传蓝区**（§7.1 B2） | `sha256sum` = `60737843…7433` |
+| **0-d** ✅ | **B001 上传蓝区**（`canada_h100/57_finesplat_b001_upload.sh`） | **已完成**（2h47m，rsync 均速 497 KB/s）：远端 `/data/00950754/model/finesplat/finesplat_448res_hr_stage1_B001.pt`，大小 `4975894479` 与本地一致；**sha256 双向对拍一致** `60737843d6cadcabbbed181ae8ffd1c72c546ab7cca42d97877e7ec633274733`；伴生 `.sha256` 已落盘 |
 | **0-e** | **写 UE 榜评测器**（§7.1 B3） | 能用 B001 在 Cooper 4 例上出 F0 数（10 输入 + 2 局部内插） |
 | 0-f | 数据侧复核 | 已有，`/data/sata/00950754/datasets/ue_20261208_91/` + 清单哈希对上 |
 
