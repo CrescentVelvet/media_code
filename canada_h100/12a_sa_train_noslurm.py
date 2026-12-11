@@ -107,19 +107,33 @@ def validate(args):
         raise SystemExit("❌ 续训快照不存在：%s" % (Path(args.rundir) / "ckpt.pt"))
 
 
-def build_probe(source_part, py, activate):
+def build_probe(source_part, py, activate, gpu_ids):
     """构造环境预检的 bash 串（单引号包 Python 代码，避免多层转义）。
 
     预检放在激活之后：确认解释器能 import torch 并打印实际解析到的路径，
     否则 torchrun 会用系统解释器跑到一半才报 ModuleNotFoundError: torch。
+    GPU 模式额外校验 CUDA 可用性与可见卡数：NVML/驱动失效时
+    torch.cuda.is_available() 为 False，不拦住就会退化成 CPU 空跑
+    （显存为空），并在几分钟后报成 gsplat JIT 的无关 IndexError。
     """
     # 内层 Python 代码只能用双引号：外层是 shell 单引号串，混用单引号会截断。
-    code = ('import sys, torch; '
-            'print("  🔧 解释器: %s" % sys.executable); '
-            'print("  🔧 torch : %s" % torch.__version__)')
+    checks = [
+        "import sys, torch",
+        'print("  🔧 解释器: %s" % sys.executable)',
+        'print("  🔧 torch : %s" % torch.__version__)',
+    ]
+    if gpu_ids:
+        checks += [
+            "n = torch.cuda.device_count()",
+            'ok = torch.cuda.is_available() and n >= %d' % len(gpu_ids),
+            'print("  🎮 CUDA  : avail=%s count=%d（需要 ' + str(len(gpu_ids))
+            + '）" % (torch.cuda.is_available(), n))',
+            "sys.exit(0 if ok else 99)",
+        ]
+    code = "; ".join(checks)
     return ("%s"
             "{ command -v %s >/dev/null 2>&1 || { echo '❌ 找不到 %s，请检查 --activate'; exit 97; }; } && "
-            "%s -c '%s' || { echo '❌ %s 无法 import torch：环境脚本未生效或路径不对'; exit 98; }"
+            "%s -c '%s' || { echo '❌ %s 预检未通过：无法 import torch，或 CUDA 不可用/卡数不足'; exit 98; }"
             % (source_part, py, py, py, code, py))
 
 
@@ -192,7 +206,7 @@ def main():
     # bash 只负责按用户指定的方式激活环境；torchrun 的真实输出原样保留并落盘。
     quoted = " ".join("'%s'" % x.replace("'", "'\\''") for x in cmd)
     source_part = ("source '%s' && " % args.activate) if args.activate else ""
-    probe = build_probe(source_part, py, args.activate)
+    probe = build_probe(source_part, py, args.activate, gpu_ids)
     print("  预检    : %s" % py, flush=True)
     chk = subprocess.run(["bash", "-c", probe], env=env,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -200,6 +214,12 @@ def main():
     sys.stdout.write(chk.stdout)
     if chk.returncode != 0:
         print("❌ 环境预检失败（退出码 %d），未启动训练" % chk.returncode, flush=True)
+        if gpu_ids:
+            print("   节点 CUDA 不可用或可见卡数不足时，先跑 nvidia-smi 确认：\n"
+                  "   正常会列出 8 张卡；驱动/NVML 失效时报 "
+                  "'Failed to initialize NVML: Unknown Error'。\n"
+                  "   这是节点侧状态问题，等恢复后重跑；CPU 调试用 --gpus cpu。",
+                  flush=True)
         return chk.returncode
     shell_cmd = source_part + quoted
     with open(log_path, "a", encoding="utf-8", newline="\n") as log:

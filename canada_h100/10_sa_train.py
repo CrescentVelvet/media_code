@@ -125,6 +125,29 @@ def resolve_scenes(args, repo):
 # --------------------------------------------------------------------------------------
 # 分布式
 # --------------------------------------------------------------------------------------
+def require_cuda(world_hint):
+    """CUDA 不可用时立刻报错退出，不要静默退回 gloo 跑 CPU。
+
+    为什么必须放在 setup_dist() 之前：NVML/驱动失效时 torch.cuda.is_available()
+    返回 False，原逻辑会退化到 gloo，把一个本该立刻失败的错误拖到几分钟后
+    render_splats() 首次碰 CUDA 才爆，且报成 gsplat JIT 的
+    "IndexError: arch_list[-1] += '+PTX'"，与真因无关、极难排查。
+    """
+    if not torch.cuda.is_available():
+        raise SystemExit(
+            "❌ 节点 CUDA 不可用：torch.cuda.is_available() = False\n"
+            "   这是节点侧 NVML/驱动状态问题，不是脚本或数据问题。\n"
+            "   排查：nvidia-smi（正常应列出 8 张卡；失效时报 "
+            "'Failed to initialize NVML: Unknown Error'）\n"
+            "   恢复：等节点恢复后重跑；持续失败请联系管理员看驱动/节点状态。\n"
+            "   仅做 CPU 调试可显式传 --device=cpu。")
+    n = torch.cuda.device_count()
+    if n < world_hint:
+        raise SystemExit(
+            "❌ 可见 GPU 数量不足：需要 %d 张，torch 只看到 %d 张\n"
+            "   检查 CUDA_VISIBLE_DEVICES 与节点 GPU 状态。" % (world_hint, n))
+
+
 def setup_dist():
     local_rank = int(os.environ.get("LOCAL_RANK", 0))
     backend = "nccl" if torch.cuda.is_available() else "gloo"
@@ -371,6 +394,11 @@ def main():
     args = parse_args()
     if args.res % 14:
         raise SystemExit("❌ --res 必须是 14 的倍数（模型 patch size 是 14）")
+
+    # fail-fast 必须在建进程组之前：CUDA 不可用就立刻退出，别让它拖到几分钟后
+    # 在 gsplat JIT 里报成一个无关的 IndexError。--device=cpu 是显式 CPU 调试，不拦。
+    if args.device != "cpu":
+        require_cuda(int(os.environ.get("WORLD_SIZE", 1)))
 
     local_rank = setup_dist()
     rank = dist.get_rank()
