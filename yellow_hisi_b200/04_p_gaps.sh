@@ -64,24 +64,76 @@ if command -v curl >/dev/null 2>&1; then
   done
 fi
 
-# ── ③ github / codeload（2Xplat 仓、gsplat fork、glm 头）──
+# ── ③ github：HTTPS 与 SSH 分开测，且要重试 ──
+# ⚠️ 2026-12-11 踩坑：原探针只测 HTTPS(443)，得出 GH=NONE，
+#    但峰哥的 media_code 远端是 git@github.com（SSH 22 端口）且 clone 成功
+#    → **SSH 和 HTTPS 可能一个通一个不通**，必须分开测。
+# ⚠️ 且 github 时通时断（01 轮 net=hf,pt 不含 gh；02 轮 GH=pytorch-whl 通），
+#    所以每个源重试 3 次、间隔 2 秒，**一次不通不等于不可用**。
 GH=""
+
+# 3a. HTTPS 侧（curl）
 if command -v curl >/dev/null 2>&1; then
   for pair in \
-      "github|https://github.com/HwasikJeong/2Xplat" \
-      "codeload2x|https://codeload.github.com/HwasikJeong/2Xplat/tar.gz/refs/heads/main" \
-      "codeloadgs|https://codeload.github.com/QitaoZhao/gsplat/tar.gz/refs/heads/main" \
-      "codeloadglm|https://codeload.github.com/g-truc/glm/tar.gz/refs/heads/master" \
-      "gitee|https://gitee.com" ; do
+      "https-gh|https://github.com/HwasikJeong/2Xplat" \
+      "https-cl2x|https://codeload.github.com/HwasikJeong/2Xplat/tar.gz/refs/heads/main" \
+      "https-clgs|https://codeload.github.com/QitaoZhao/gsplat/tar.gz/refs/heads/main" \
+      "https-clglm|https://codeload.github.com/g-truc/glm/tar.gz/refs/heads/master" \
+      "https-gitee|https://gitee.com" ; do
     _k=${pair%%|*}; _u=${pair#*|}
-    _c=$(curl -sS -m 12 -o /dev/null -w '%{http_code}' "$_u" 2>/dev/null); _rc=$?
-    if [ "$_c" = "000" ] || [ -z "${_c:-}" ] || [ "$_rc" -ne 0 ]; then
-      log "gh-$_k 不通 rc=$_rc"
-    else
-      log "gh-$_k 通 code=$_c"
+    _hit=""
+    for _try in 1 2 3; do
+      _c=$(curl -sS -m 15 -o /dev/null -w '%{http_code}' "$_u" 2>/dev/null); _rc=$?
+      if [ "$_c" != "000" ] && [ -n "${_c:-}" ] && [ "$_rc" -eq 0 ]; then
+        _hit="$_c"; break
+      fi
+      log "gh-$_k 第${_try}次 不通 rc=$_rc code=$_c"
+      [ "$_try" -lt 3 ] && sleep 2
+    done
+    if [ -n "$_hit" ]; then
+      log "gh-$_k 通 code=$_hit"
       GH="${GH:+${GH},}${_k}"
     fi
   done
+fi
+
+# 3b. SSH 侧（22 端口）：git ls-remote 是最接近「真能 clone」的判据
+#     比 curl 更可信 —— 10 号实际用的是 git clone，不是 curl
+if command -v git >/dev/null 2>&1; then
+  for pair in \
+      "ssh-2xplat|git@github.com:HwasikJeong/2Xplat.git" \
+      "ssh-gsplat|git@github.com:QitaoZhao/gsplat.git" \
+      "ssh-glm|git@github.com:g-truc/glm.git" ; do
+    _k=${pair%%|*}; _u=${pair#*|}
+    _hit=""
+    for _try in 1 2 3; do
+      if GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15" \
+           git ls-remote --heads "$_u" >/dev/null 2>&1; then
+        _hit="yes"; break
+      fi
+      log "gh-$_k 第${_try}次 不通"
+      [ "$_try" -lt 3 ] && sleep 2
+    done
+    if [ -n "$_hit" ]; then
+      log "gh-$_k SSH 可达"
+      GH="${GH:+${GH},}${_k}"
+    fi
+  done
+  # 单独测 22 端口连通性（不依赖 key 是否配好）
+  if command -v timeout >/dev/null 2>&1; then
+    if timeout 8 bash -c 'cat < /dev/null > /dev/tcp/github.com/22' 2>/dev/null; then
+      log "github.com:22 端口 TCP 可达"
+      GH="${GH:+${GH},}tcp22"
+    else
+      log "github.com:22 端口 TCP 不可达"
+    fi
+    if timeout 8 bash -c 'cat < /dev/null > /dev/tcp/github.com/443' 2>/dev/null; then
+      log "github.com:443 端口 TCP 可达"
+      GH="${GH:+${GH},}tcp443"
+    else
+      log "github.com:443 端口 TCP 不可达"
+    fi
+  fi
 fi
 [ -z "$GH" ] && GH="NONE"
 
