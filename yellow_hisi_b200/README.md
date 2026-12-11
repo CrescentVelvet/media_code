@@ -14,7 +14,7 @@
 
 ```bash
 cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code/yellow_hisi_b200
-git pull                     # 拉最新（AI 改完的脚本在这）
+git pull                     # 拉最新脚本
 
 bash 00_p_precheck.sh        # 全量自检 11 段，上机第一件事
 bash 01_p_probe.sh           # 紧凑探针，贴回 VERDICT 一行
@@ -105,11 +105,6 @@ ssh -T git@github.com
 > ⚠️ **如果你登录这台服务器用的是别人的账号，`~/.ssh/` 里那把 key 是别人的 —— 不要直接用，新建你自己的。**  
 > 这是保密机，凭据归属必须清晰：
 
-|   |   |   |
-| - | - | - |
-
-|   |   |   |
-| - | - | - |
 
 > | 用别人的 key                      | 新建自己的 key |
 > | ----------------------------- | --------- |
@@ -491,7 +486,6 @@ bash yellow_hisi_b200/02_p_probe2.sh
 | `GH=` | 可用的代码/包源 | 列出**通的**；github 主站不通时看 `codeload` |
 | `PIP=` | pip 位置与源 | 决定 `pip install` 走哪个索引 |
 
-
 ### 6.4 第三轮 `03_p_conda_cuda.sh`（绕开系统 CUDA 12.1）
 
 **不用手动 source**（2026-12-11 起）：脚本经 `_conda.sh` 自动找 conda。
@@ -598,8 +592,6 @@ print('✅ 校验通过')
 
 > 若这个权重确实拿不到，唯一的替代是把 `perceptual_loss_weight` 设 0 ——
 > 那是**改配方**，与官方 `stage1.yaml`（0.2）不再一致，**报告必须写明，不要悄悄改**。
-
-
 
 ### 6.6 手动下载清单（黄区电脑下载 → 传服务器）
 
@@ -905,6 +897,58 @@ bash yellow_hisi_b200/06_p_transforms.sh
 >
 > 另测了无数据根 / 空 frames / 非 4×4 矩阵 / det<0 / scale 非整数 / 纯平移轨迹
 > 六种边界，均能正确报出（纯平移会报 `OTH=1` 表示判据失效，需人工看日志）。
+
+---
+
+### 6.7.1 数据转换一键脚本 `07_p_convert_dl3dv.sh`
+
+```bash
+# ① 先跑 06 拿 CONV=
+bash yellow_hisi_b200/06_p_transforms.sh
+# TFM: … CONV=RAW_OPENGL …   ← 必须是 RAW_OPENGL
+
+# ② 再转（口径由 HISI_B200_CONV 显式声明，脚本会拒绝其它值）
+HISI_B200_DL3DV_ROOT=/src/kirin_descartes_software/home/y00882697/DL3DV/DL3DV-10K \
+HISI_B200_CONV=RAW_OPENGL \
+  bash yellow_hisi_b200/07_p_convert_dl3dv.sh 2>&1 | tee ~/convert_$(date +%Y%m%d_%H%M).log
+```
+
+**它做四件事**：① 解释器自检（只要 `numpy`+`PIL`，**不需要 2xplat env**，可与 10 号并行）；
+② 把官方清单的**路径格式**自动抽成纯 `scene_id`（官方 `src/data/dl3dv_train.txt` 每行是
+`path/to/dl3dv/<id>/opencv_cameras.json`，而 `23c --scenes-file` 要纯 id）；
+③ **永远先 dry 3 个**（秒级验 `--scale` 与图像落位）；④ 正式转换 + 抽检 2 个场景。
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `HISI_B200_DL3DV_ROOT` | ⚠️ 必须 | DL3DV-10K 解压根 |
+| **`HISI_B200_CONV`** | ⚠️ **必须** | 只接受 `RAW_OPENGL` / `ALREADY_OPENCV`；**不设直接拒绝转换** |
+| `HISI_B200_FS_OUT` | `$CODE_ROOT/../dl3dv_960_fs` | 输出根 |
+| `HISI_B200_DL3DV_SCALE` | `4.0` | **应等于 06 的 `SC=`**；`23c` 不给默认值，缺了直接退 |
+| `HISI_B200_SUBSET` | `train` | `test` 也要转一份（50 号评测读 `test/`） |
+| `HISI_B200_LIMIT` | `0`（全量） | 先小试再全量 |
+| `HISI_B200_LINK_MODE` | `symlink` | 不占额外磁盘；`copy` 要预留 2.8 TB |
+| `HISI_B200_SCENES_FILE` | 2Xplat 仓内官方清单 | 路径格式或纯 id 都行 |
+| `HISI_B200_WORKERS` | `2` | |
+| `HISI_B200_DRY` | `0` | `1` = 全程不写盘 |
+
+⚠️ **口径门是刻意的**：`HISI_B200_CONV` 不设就拒绝转换 —— 不确认口径就转，
+等于把「相机全反 180°」的风险静默带进训练（**不报错**，只让 PSNR 莫名偏低）。
+
+⚠️ **官方清单与蓝区不是同一份**：2Xplat 官方 `dl3dv_train.txt` 是 **9228 行**，
+蓝区用的是 **10347 行**。本脚本按你给的清单转；要复现蓝区口径需拿到那份清单。
+
+**产出**：`<out>/dl3dv_train.txt`（相机 json **绝对路径**，一行一个）——
+正是 `13` 号要的 `HISI_B200_DATA_LIST`。
+
+```bash
+# 汇合到 13 号
+HISI_B200_DATA_LIST=<out>/dl3dv_train.txt bash yellow_hisi_b200/13_gate_checks.sh
+```
+
+> ✅ **端到端自测**（合成 2 场景，原生 OpenGL + `applied_transform`）：
+> dry → 正式 → 抽检全绿，产出清单每行都是 `.json` 路径、w2c 末行 `[0,0,0,1]`、
+> 首帧在盘。反向验证：`--scale 8.0` 被 `23c` 正确拒绝
+> （「推出 480×270，但 images_4/ 实测 960×540」）。
 
 ---
 
