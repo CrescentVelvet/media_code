@@ -202,7 +202,7 @@ echo "## 门 3：数据清单格式 + 场景可读性"
 #    不是 scene_id 清单（那是 MVP/FineSplat 侧的 train_scenes.txt 格式）。
 #    依据 dynamic_dataset.py::_load_scene_paths：逐行 readlines，
 #    非绝对路径会拼到「清单文件所在目录」下。
-echo "  清单行数: $(grep -cve '^\s*$' "$DATA_LIST" 2>/dev/null || echo 0)"
+echo "  清单行数: $(grep -cve '^\s*$' "$DATA_LIST" 2>/dev/null || true)"
 echo "  前 3 行:"
 head -3 "$DATA_LIST" 2>/dev/null | sed 's/^/    /'
 

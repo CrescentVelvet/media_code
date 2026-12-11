@@ -279,13 +279,13 @@ grep -oE 'Iter time: [0-9.]+s' "$LOG" 2>/dev/null | awk '{print $3}' | sed 's/s$
 
 # ③ NaN / Inf / OOM
 echo "  ③ 异常检查:"
-_nan=$(grep -c 'NaN or Inf loss' "$LOG" 2>/dev/null || echo 0)
-_oom=$(grep -ci 'out of memory\|CUDA out of memory' "$LOG" 2>/dev/null || echo 0)
-_nk=$(grep -ci 'no kernel image\|invalid device function' "$LOG" 2>/dev/null || echo 0)
-echo "     NaN/Inf 跳步 = $_nan   OOM = $_oom   arch 不匹配 = $_nk"
-[ "$_nan" -gt 0 ] && warn "有 $_nan 次 NaN/Inf 跳步（官方只跳步不报错，必须看）"
-[ "$_oom" -gt 0 ] && bad "发生 OOM → batch=$BATCH 在本机不可行，见方案 §5.2（只能降 batch）"
-[ "$_nk" -gt 0 ]  && bad "arch 不匹配 → gsplat 不是为 sm_100 编的，重跑 10（它钉 TORCH_CUDA_ARCH_LIST=10.0）"
+_nan=$(grep -c 'NaN or Inf loss' "$LOG" 2>/dev/null || true)
+_oom=$(grep -ci 'out of memory\|CUDA out of memory' "$LOG" 2>/dev/null || true)
+_nk=$(grep -ci 'no kernel image\|invalid device function' "$LOG" 2>/dev/null || true)
+echo "     NaN/Inf 跳步 = ${_nan:-0}   OOM = ${_oom:-0}   arch 不匹配 = ${_nk:-0}"
+[ "${_nan:-0}" -gt 0 ] && warn "有 ${_nan:-0} 次 NaN/Inf 跳步（官方只跳步不报错，必须看）"
+[ "${_oom:-0}" -gt 0 ] && bad "发生 OOM → batch=$BATCH 在本机不可行，见方案 §5.2（只能降 batch）"
+[ "${_nk:-0}" -gt 0 ]  && bad "arch 不匹配 → gsplat 不是为 sm_100 编的，重跑 10（它钉 TORCH_CUDA_ARCH_LIST=10.0）"
 
 # ④ loss / psnr 量级（诊断项，不作硬门）
 echo "  ④ loss / psnr 轨迹（诊断，不作硬门）:"

@@ -184,8 +184,8 @@ for _f in src/model/model.py src/utils/training_utils.py \
     _p="$REPO_2X/$_f"
     [ -f "$_p" ] || { bad "缺 $_f"; continue; }
     printf '    %-38s stage1c=%s exp448=%s\n' "$_f" \
-        "$(grep -c '\[stage1c\]' "$_p" 2>/dev/null || echo 0)" \
-        "$(grep -c 'exp448-' "$_p" 2>/dev/null || echo 0)"
+        "$(grep -c '\[stage1c\]' "$_p" 2>/dev/null || true)" \
+        "$(grep -c 'exp448-' "$_p" 2>/dev/null || true)"
 done
 
 # 关键语义复核：gpp 分支 + stop_steps + 10 视角窗口都在

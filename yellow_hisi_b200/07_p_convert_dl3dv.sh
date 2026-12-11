@@ -239,7 +239,39 @@ if bad:
         print(f"       L{ln}: {s}")
     print("     → 若这是官方清单，可能是版本差异；先核对 06 的场景数是否对得上")
 PY
-echo "  scene_id 清单: $ID_LIST ($(grep -c . "$ID_LIST" 2>/dev/null || echo 0) 个)"
+_n_ids=$(grep -c . "$ID_LIST" 2>/dev/null || true)
+echo "  scene_id 清单: $ID_LIST (${_n_ids:-0} 个)"
+
+# ── 覆盖率核对：清单 id 数 vs 磁盘实际场景数 ──
+# 23c 的 scenes = find_scenes(src) ∩ want（`:375-377`），即**磁盘上必须真有**才转。
+# 清单比产出多，只可能是「磁盘上没这个场景」—— 这不是 bug，但要看得见，
+# 否则「官方 9228 行 → 产出 7880 行」的缺口无从解释。
+_n_disk=$("$PY" - "$SRC" <<'PYX'
+import os, sys
+src = sys.argv[1]
+root_depth = src.rstrip("/").count("/")
+n = 0
+for dirpath, dirnames, filenames in os.walk(src):
+    if dirpath.rstrip("/").count("/") - root_depth >= 3:
+        dirnames[:] = []
+    if "transforms.json" in filenames:
+        n += 1
+        dirnames[:] = []
+print(n)
+PYX
+)
+_n_disk="${_n_disk:-0}"
+echo "  磁盘场景数  : $_n_disk（含 transforms.json 的目录）"
+if [ "${_n_ids:-0}" -gt 0 ] && [ "$_n_disk" -gt 0 ]; then
+    if [ "$_n_disk" -lt "$_n_ids" ]; then
+        warn "磁盘只有 $_n_disk 个场景 < 清单 $_n_ids 个 —— 缺的 $((_n_ids - _n_disk)) 个不会被转"
+        echo "     → 23c 的 scenes = 磁盘场景 ∩ 清单 id（23c:375-377），磁盘没有就跳过"
+        echo "     → 这不是错误：DL3DV-ALL-960P 只下了部分卷时本来就对不上"
+        echo "     → 训练用产出清单即可（它只列真转成功的），但报告要写明实际场景数"
+    else
+        ok "磁盘场景数 ≥ 清单 id 数"
+    fi
+fi
 
 # ════════════════════════════════════════════════════════════
 echo
@@ -264,13 +296,23 @@ else
     [ "$LIMIT" != "0" ] && _LIM="--limit $LIMIT"
     echo "  转 $SUBSET 集，workers=$WORKERS，link=$LINK_MODE ${_LIM:+limit=$LIMIT}"
     echo "  ⚠️ 全量 960P 约 2.8 TB；symlink 模式不占额外空间，copy 模式要预留同等空间"
+    # 转换日志落盘：23c 的 ok/skip/fail 统计与失败明细只在 stdout，
+    # 不落盘的话「清单比官方少 1348 个」这类缺口事后无从追溯。
+    mkdir -p "$OUT/_logs" || true
+    _CONV_LOG="$OUT/_logs/convert_${SUBSET}_$(date +%Y%m%d_%H%M).log"
+    echo "  转换日志: $_CONV_LOG"
     _T0=$(date +%s)
     "$PY" "$CONV" --src "$SRC" --out "$OUT" \
         --scale "$SCALE" --images-dir images_4 \
         --subset "$SUBSET" --scenes-file "$ID_LIST" \
-        --workers "$WORKERS" --link-mode "$LINK_MODE" $_LIM || die "转换失败"
+        --workers "$WORKERS" --link-mode "$LINK_MODE" $_LIM 2>&1 | tee "$_CONV_LOG"
+    _RC=${PIPESTATUS[0]}
     _T1=$(date +%s)
-    echo "  墙钟 = $((_T1 - _T0)) 秒"
+    echo "  墙钟 = $((_T1 - _T0)) 秒   退出码 = $_RC"
+    # ⚠️ 23c 的退出码是 `0 if len(fails) < len(jobs) else 1`，
+    #    少量失败不阻塞（这是刻意的：个别场景缺图不该拦住全量转换）。
+    #    但必须把失败数显式打出来，不能让人以为「全转成功了」。
+    [ "$_RC" -ne 0 ] && die "转换失败（退出码 $_RC）—— 看 $_CONV_LOG"
 fi
 
 # ════════════════════════════════════════════════════════════
@@ -282,15 +324,25 @@ _n_scenes=$(find "$OUT/$SUBSET" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | wc
 _n_json=$(find "$OUT/$SUBSET" -maxdepth 2 -name opencv_cameras.json 2>/dev/null | wc -l)
 echo "  场景目录数   : $_n_scenes"
 echo "  相机 json 数 : $_n_json"
+# 23c 的 ok/skip/fail 统计（从转换日志里提；dry 或日志缺失时为空）
+if [ -n "${_CONV_LOG:-}" ] && [ -f "$_CONV_LOG" ]; then
+    _last=$(grep -oE 'ok=[0-9]+ skip=[0-9]+ fail=[0-9]+' "$_CONV_LOG" 2>/dev/null | tail -1)
+    [ -n "$_last" ] && echo "  23c 统计     : $_last"
+    _nf=$(grep -c '⚠️ 失败' "$_CONV_LOG" 2>/dev/null || true)
+    if [ "${_nf:-0}" -gt 0 ]; then
+        warn "有失败场景（23c 只列前 10 个），完整原因在转换日志"
+        grep -A11 '⚠️ 失败' "$_CONV_LOG" 2>/dev/null | head -12 | sed 's/^/     /'
+    fi
+fi
 if [ "$DRY" != "1" ]; then
     echo "  训练清单     : $LST"
     if [ -f "$LST" ]; then
-        _nl=$(grep -c . "$LST" 2>/dev/null || echo 0)
+        _nl=$(grep -c . "$LST" 2>/dev/null || true)
         echo "  清单行数     : $_nl"
         echo "  首 2 行:"
         head -2 "$LST" 2>/dev/null | sed 's/^/    /'
         # 13 号门 3 的硬要求：每行必须以 .json 结尾
-        _bad=$(grep -vc '\.json$' "$LST" 2>/dev/null || echo 0)
+        _bad=$(grep -vc '\.json$' "$LST" 2>/dev/null || true)
         if [ "${_bad:-0}" -gt 0 ]; then
             bad "清单有 $_bad 行不以 .json 结尾 —— 13 号门 3 会直接 fail"
         else

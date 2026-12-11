@@ -267,8 +267,8 @@ echo "  显存峰值(dmon) = ${GMEM:-取不到} MiB"
 echo "  实际跑到的步数:"
 grep -oE 'Forward step: *[0-9]+' "$LOG" 2>/dev/null | tail -1 | sed 's/^/     /' \
     || echo "     （取不到）"
-echo "  NaN/Inf 跳步 = $(grep -c 'NaN or Inf loss' "$LOG" 2>/dev/null || echo 0)"
-echo "  OOM          = $(grep -ci 'out of memory' "$LOG" 2>/dev/null || echo 0)"
+echo "  NaN/Inf 跳步 = $(grep -c 'NaN or Inf loss' "$LOG" 2>/dev/null || true)"
+echo "  OOM          = $(grep -ci 'out of memory' "$LOG" 2>/dev/null || true)"
 echo "  权重加载:"
 grep -E 'Loaded MVP appearance weights|Loaded 2Xplat checkpoint|exp448-loadckpt' "$LOG" 2>/dev/null \
     | head -3 | sed 's/^/     /' || echo "     （没看到加载日志 → 必须查）"
@@ -367,9 +367,9 @@ else
     GATE_FAIL=1
 fi
 # 官方 save_checkpoint 每次都会打 "Saved checkpoint at step N"
-_n_saved=$(grep -c 'Saved checkpoint at step' "$LOG" 2>/dev/null || echo 0)
-echo "     日志里 'Saved checkpoint' 出现 $_n_saved 次（ckpt 实际 $_n_ck 个）"
-if [ "$_n_saved" != "$_n_ck" ]; then
+_n_saved=$(grep -c 'Saved checkpoint at step' "$LOG" 2>/dev/null || true)
+echo "     日志里 'Saved checkpoint' 出现 ${_n_saved:-0} 次（ckpt 实际 $_n_ck 个）"
+if [ "${_n_saved:-0}" != "$_n_ck" ]; then
     warn "两者不一致 —— 可能有 ckpt 写失败或被手工增删"
 fi
 # 官方到步会正常退出；没有 traceback

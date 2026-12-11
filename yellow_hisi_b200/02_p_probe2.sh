@@ -42,7 +42,9 @@ log "--- 隐藏线索 ---"
 log "NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-未设置}"
 log "可读 /proc/driver/nvidia/gpus: $(ls /proc/driver/nvidia/gpus 2>/dev/null | wc -l | tr -d ' ') 个条目"
 # 驱动日志里是否提到某卡掉线
-_dmesg=$(dmesg 2>/dev/null | grep -ci "Xid\|fallen off\|GPU has fallen" || echo 0)
+# ⚠️ `grep -c` 无匹配时**已打印 0 并返回 1**，`|| echo 0` 会叠成 "0\n0"，
+#    后续若做数值比较会报 integer expression expected（07 号踩过，commit 6afdf11 之后）。
+_dmesg=$(dmesg 2>/dev/null | grep -ci "Xid\|fallen off\|GPU has fallen" || true)
 log "dmesg Xid/掉卡计数: $_dmesg"
 
 # GPU 总数判定
