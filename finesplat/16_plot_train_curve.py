@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""16_plot_train_curve.py —— 从 2Xplat/FineSplat 训练日志画 loss/psnr 曲线。
+
+为什么单独写（不并进 stage1_curve.py）：
+  `stage1_curve.py` 负责**解析 + 出 CSV/文本摘要**，是数据层；
+  本文件只负责**画图**，复用它的 `parse()`，不重复写正则。
+  解析逻辑改一处即可两处生效。
+
+用法（在黄区服务器上，训练跑完后或训练中都可）：
+  python finesplat/16_plot_train_curve.py <日志路径> [--out 曲线.png] [--csv 指标.csv]
+  python finesplat/16_plot_train_curve.py <日志> --window 500      # 按记录数平滑
+  python finesplat/16_plot_train_curve.py <日志> --step-window 1000  # 按真实步数分箱
+
+⚠️ 日志格式依据（2026-12-11 核实 2Xplat 源码）：
+  `src/utils/training_utils.py::log_to_console` 打印两行：
+    第 1 行: `[Epoch   0] | Forward step:    160 (Param update step:    160) | Iter time: 0.25s | LR: 0.000020`
+    第 2 行: `loss: 0.123456 | l2_loss: 0.050000 | psnr: 25.123456 | lpips_loss: ... | ...`
+  → **loss 在下一行**（所以 14 号只 grep `Forward step` 那行时看不到 loss，
+     这是正常的，不是日志缺数据）。
+  loss 字典的键来自 `src/model/loss.py:279` 的 edict：
+    loss / l2_loss / psnr / lpips_loss / perceptual_loss /
+    trans_loss / rot_loss / intrinsics_loss / norm_perceptual_loss / norm_lpips_loss
+
+⚠️ 依赖：matplotlib（本机/黄区 finesplat env 都应有；没有就 pip install matplotlib）。
+   若缺 matplotlib 会明确报错退出，不会静默产出空图。
+"""
+import argparse
+import csv
+import os
+import sys
+
+# 复用 stage1_curve 的解析器（同目录）
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import stage1_curve as _sc  # noqa: E402
+except ImportError as e:
+    print(f"❌ 无法 import stage1_curve.py（同目录应存在）: {e}")
+    raise SystemExit(1)
+
+# 🔴 2026-12-11 实测发现 stage1_curve 的两处与 2Xplat 日志不匹配
+#    （它是给 MVP 写的，MVP 与 2Xplat 的打印格式不同）：
+#      ① ITER_RE 是 `Iter Time`（大写 T）且**无 re.I**，2Xplat 是 `Iter time`
+#         → 实测原正则 search 返回 None，s/step 全丢。
+#      ② LR_RE 本身能匹配，但 parse() 只在 **loss 行**（第二行）搜它，
+#         而 `LR:` 实际在 **step 行**（第一行）→ lr 全丢。
+#    这里**不改 stage1_curve.py**（避免影响 MVP 用法），
+#    而是在本文件内补一个 2Xplat 专用解析器，两套日志各走各的。
+import re as _re
+
+_STEP = _re.compile(r"For[a-z]*d step:\s+(\d+)")
+_ITER = _re.compile(r"Iter time:\s*([0-9.]+)s", _re.I)
+_LR = _re.compile(r"LR:\s*([0-9.eE+-]+)")
+_KV = _re.compile(r"([A-Za-z_][A-Za-z0-9_]*):\s*(-?[0-9.]+(?:e[+-]?\d+)?|-?nan|-?inf)", _re.I)
+
+
+def parse(path):
+    """2Xplat 日志解析：step 行取 step/iter/lr，loss 行取各 loss 键。
+
+    日志形如（training_utils.py::log_to_console 打印两行）：
+      [Epoch   0] | Forward step:    160 (Param update step:    160) | Iter time: 0.25s | LR: 0.000020
+      loss: 0.123456 | l2_loss: 0.050000 | psnr: 25.123456 | ...
+    """
+    rows, cur = [], None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            line = raw.rstrip("\n")
+            m = _STEP.search(line)
+            if m:
+                if cur:
+                    rows.append(cur)
+                cur = {"step": int(m.group(1)), "vals": {}}
+                it = _ITER.search(line)          # ← 在 step 行取（修 ①②）
+                if it:
+                    cur["vals"]["iter_s"] = float(it.group(1))
+                lr = _LR.search(line)            # ← 在 step 行取
+                if lr:
+                    try:
+                        cur["vals"]["lr"] = float(lr.group(1))
+                    except ValueError:
+                        pass
+                continue
+            if cur is None:
+                continue
+            for k, v in _KV.findall(line):
+                try:
+                    cur["vals"][k.lower()] = float(v)
+                except ValueError:
+                    pass
+    if cur:
+        rows.append(cur)
+    return rows
+
+
+# 主指标（loss 侧降、psnr 侧升），画在第一张图
+MAIN_KEYS = ["loss", "l2_loss", "psnr"]
+# 次要指标（诊断用），画在第二张图
+AUX_KEYS = ["lpips_loss", "perceptual_loss", "trans_loss", "rot_loss", "intrinsics_loss"]
+# 第三张图：lr 与 s/step
+SYS_KEYS = ["lr", "iter_s"]
+
+
+def smooth(rows, key, window, step_window):
+    """按记录数或真实步数分箱求均值。
+
+    两者区别（stage1_curve 头部已记过踩坑）：
+      window      按 N 条**日志记录**切块。print_every=20 且前 ~100 步逐步打印，
+                  所以 N 条记录 ≠ N 步，头段块内步数极少、会被逐步打印的低分拉低。
+      step_window 按**真实训练步数**分箱（floor(step/N)*N），推荐。
+    """
+    import collections
+    buckets = collections.OrderedDict()
+    for r in rows:
+        v = r["vals"].get(key)
+        if v is None:
+            continue
+        b = (r["step"] // step_window) * step_window if step_window else None
+        key2 = b if b is not None else len(buckets) // max(window, 1)
+        buckets.setdefault(key2, []).append((r["step"], v))
+
+    xs, ys = [], []
+    for k, items in buckets.items():
+        # x 用块内步数中位，避免首块被前 100 步的逐步打印带偏
+        steps = sorted(s for s, _ in items)
+        xs.append(steps[len(steps) // 2])
+        ys.append(sum(v for _, v in items) / len(items))
+    return xs, ys
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("log", help="训练日志路径")
+    ap.add_argument("--out", default="", help="输出图片路径（默认 <log>.curve.png）")
+    ap.add_argument("--csv", default="", help="可选：同时导出逐记录 CSV")
+    ap.add_argument("--window", type=int, default=200, help="按记录数平滑（默认 200）")
+    ap.add_argument("--step-window", type=int, default=0,
+                    help="按真实步数分箱（>0 时优先，推荐 1000）")
+    args = ap.parse_args()
+
+    if not os.path.isfile(args.log):
+        print(f"❌ 日志不存在: {args.log}")
+        raise SystemExit(1)
+
+    rows = parse(args.log)
+    if not rows:
+        print(f"❌ 没解析到任何 step 记录 —— 日志格式可能不符，或训练刚开始还没打印")
+        print("   → 期望行格式: 'Forward step:  N (Param update step: ...)'")
+        raise SystemExit(1)
+
+    steps = [r["step"] for r in rows]
+    print(f"✅ 解析到 {len(rows)} 条记录，step {steps[0]} → {steps[-1]}")
+
+    # 统计有哪些键
+    all_keys = set()
+    for r in rows:
+        all_keys.update(r["vals"].keys())
+    print(f"   出现的指标: {', '.join(sorted(all_keys))}")
+
+    # CSV 导出
+    if args.csv:
+        keys = sorted(all_keys)
+        with open(args.csv, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["step"] + keys)
+            for r in rows:
+                w.writerow([r["step"]] + [r["vals"].get(k, "") for k in keys])
+        print(f"📄 CSV: {args.csv}")
+
+    # matplotlib 必须在这里才 import，缺了能给出明确提示
+    try:
+        import matplotlib
+        matplotlib.use("Agg")   # 服务器无显示环境，必须 Agg
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print("❌ 缺 matplotlib，无法画图（CSV 已导出的话可先用它看数）")
+        print("   → pip install matplotlib  或  conda install -c conda-forge matplotlib")
+        raise SystemExit(1)
+
+    out = args.out or (args.log + ".curve.png")
+    n_plot = 3
+    fig, axes = plt.subplots(n_plot, 1, figsize=(13, 4.2 * n_plot))
+    if n_plot == 1:
+        axes = [axes]
+
+    def draw(ax, keys, title, logy=False):
+        got = False
+        for k in keys:
+            if k not in all_keys:
+                continue
+            xs, ys = smooth(rows, k, args.window, args.step_window)
+            if not xs:
+                continue
+            ax.plot(xs, ys, label=k, linewidth=1.4)
+            got = True
+        if not got:
+            ax.text(0.5, 0.5, f"(no such keys in log: {', '.join(keys)})",
+                    ha="center", va="center", transform=ax.transAxes, fontsize=11)
+        ax.set_title(title, fontsize=12)
+        ax.set_xlabel("step", fontsize=10)
+        ax.grid(alpha=0.3)
+        if logy:
+            ax.set_yscale("log")
+        if got:
+            ax.legend(fontsize=9)
+
+    draw(axes[0], MAIN_KEYS, "Main: loss / l2_loss / psnr  (psnr higher=better, others lower=better)")
+    draw(axes[1], AUX_KEYS, "Sub-losses (diagnostic)")
+    draw(axes[2], SYS_KEYS, "lr & s/step  (lr is cosine; s/step = throughput)")
+
+    fig.tight_layout()
+    fig.savefig(out, dpi=130)
+    print(f"🖼️  曲线图: {out}")
+
+    # 文本摘要：首尾对比，便于贴回
+    print()
+    print("── 关键指标首尾（按记录）──")
+    for k in ["loss", "l2_loss", "psnr", "iter_s"]:
+        vals = [(r["step"], r["vals"][k]) for r in rows if k in r["vals"]]
+        if len(vals) < 2:
+            continue
+        s0, v0 = vals[0]
+        s1, v1 = vals[-1]
+        # 用末尾 20 条均值更稳
+        tail = [v for _, v in vals[-20:]]
+        vt = sum(tail) / len(tail)
+        print(f"  {k:18s} step{s0}: {v0:.6f}  →  step{s1}: {v1:.6f}   (末20条均值 {vt:.6f})")
+
+    print()
+    print("⚠️ 判读提醒（方案 §5.3 / 14 号汇总都说过）：")
+    print("   · 首步 loss 量级本就不可预期（p4→p8、gpp4→64 结构变了），别当失败判据")
+    print("   · loss 降但 psnr 不升 = 过拟合或 lr 太高，需结合 psnr 一起看")
+    print("   · s/step 首条通常偏大（含编译/预热），看均值或中位数")
+
+
+if __name__ == "__main__":
+    main()
