@@ -39,6 +39,9 @@ set -o pipefail
 # ⚠️ 不要 set -e / set -u：conda activate 的钩子会引用未定义变量导致静默退出。
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# 黄区本机默认路径（已设的变量不覆盖）；必须在 : "${VAR:?}" 校验之前
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/_paths.sh"
 MC_DIR="$(dirname "$SCRIPT_DIR")"          # media_code 根
 FS_DIR="$MC_DIR/finesplat"
 

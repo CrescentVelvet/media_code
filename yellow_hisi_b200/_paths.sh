@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# _paths.sh —— 共享：黄区本机的默认路径（免去每次手写 export）
+#
+# 用法（在脚本里 source，**必须在 : "${VAR:?}" 校验之前**）：
+#   source "$SCRIPT_DIR/_paths.sh"
+#   # 之后那些 `: "${HISI_B200_CODE_ROOT:?...}"` 就不会因缺变量而停
+#
+# 为什么需要：10~13 号都要求 CODE_ROOT / MODEL_DIR / CONDA_ENV 三个变量，
+#   每次跑都要敲一串 export，麻烦且容易漏。
+#   这里给**本机默认路径**，已设置的变量**绝不覆盖**（:${VAR:-默认}）。
+#
+# ⚠️ 路径按本机实测布局写死（2026-12-11 峰哥确认）：
+#     代码根  /src/kirin_descartes_software/home/y00882697/w00950754/code
+#     权重根  /src/kirin_descartes_software/home/y00882697/w00950754/model
+#     手动下载的资源放在  ~/w00950754/dataset  （05_p_stage.sh 的源目录）
+#
+# ⚠️ 换机器/换用户必须改这里，或用 export 覆盖 —— 这不是通用配置。
+# ⚠️ 本文件含机器真实路径，**不要外传、不要贴到公开渠道**。
+
+# ── 根目录（按本机实际布局）──
+_HISI_ROOT="${HISI_B200_ROOT:-/src/kirin_descartes_software/home/y00882697/w00950754}"
+
+# ── 三个必填变量给默认值（已设则不动）──
+export HISI_B200_CODE_ROOT="${HISI_B200_CODE_ROOT:-$_HISI_ROOT/code}"
+export HISI_B200_MODEL_DIR="${HISI_B200_MODEL_DIR:-$_HISI_ROOT/model}"
+export HISI_B200_CONDA_ENV="${HISI_B200_CONDA_ENV:-2xplat}"
+
+# ── 手动资源源目录（05_p_stage.sh 用）──
+export HISI_B200_STAGE_SRC="${HISI_B200_STAGE_SRC:-$_HISI_ROOT/dataset}"
+
+# ── gsplat fork 本地源（05_p_stage 归位后 10 号据此从本地装）──
+export HISI_B200_GSPLAT_SRC="${HISI_B200_GSPLAT_SRC:-$HISI_B200_CODE_ROOT/_src/gsplat_fork}"
+
+unset _HISI_ROOT

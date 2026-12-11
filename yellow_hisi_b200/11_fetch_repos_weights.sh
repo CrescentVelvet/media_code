@@ -95,6 +95,9 @@
 set -o pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# 黄区本机默认路径（已设的变量不覆盖）；必须在 : "${VAR:?}" 校验之前
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/_paths.sh"
 MC_DIR="$(dirname "$SCRIPT_DIR")"
 FS_DIR="$MC_DIR/finesplat"
 PATCH_DIR="$FS_DIR/patches"

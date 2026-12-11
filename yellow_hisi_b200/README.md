@@ -272,7 +272,7 @@ push/pull 是唯一通道 ⇒ **代码必须先 commit**。入口第一件事打
 
 | 段 | 编号 | 性质 | 要不要贴回结果 |
 |---|---|---|---|
-| **探针类** | `00_p_*` `01_p_*` `02_p_*` `03_p_*` `04_p_*` | 只读探测，判定环境 | ✅ 贴一行 `VERDICT` 短码 |
+| **探针类** | `00_p_*` `01_p_*` `02_p_*` `03_p_*` `04_p_*` `05_p_*` | 只读探测/搬运，判定环境 | ✅ 贴一行 `VERDICT` / `STAGE` 短码 |
 | **实操类** | `10_*` `11_*` `12_*` `13_*` | 会改环境/占 GPU | ⚠️ 出错才贴，正常不用 |
 
 `_p_` = probe，**探针类一律只读**，不建 env、不装包、不写业务文件。
@@ -284,12 +284,13 @@ push/pull 是唯一通道 ⇒ **代码必须先 commit**。入口第一件事打
 | `02_p_probe2.sh` | 查 GPU 可见性、conda 路径、可用源 | 无 |
 | `03_p_conda_cuda.sh` | 查 conda 能否装 CUDA ≥ 12.8 | 无（自动找 conda） |
 | `04_p_gaps.sh` | **建环境前最后一轮**：pypi 镜像 / vlfeat / codeload / gcc+glibc | 无 |
+| `05_p_stage.sh` | **手动资源归位**：识别文件→剥目录→复制到落点→校验 | 资源已传到 `~/w00950754/dataset` |
 | `10_setup_env_2xplat.sh` | 建 env + 装 CUDA + 编 gsplat | 04 确认无阻断 |
 | `11_fetch_repos_weights.sh` | 给 2Xplat 打补丁 + 下 Stage-1 权重 | 10 完成 |
 | `12_verify_env.sh` | **真跑 sm_100 kernel**（占 GPU） | 11 完成 |
 | `13_gate_checks.sh` | 起训前四道硬门 | 12 完成 |
 
-执行链：`00_p → 01_p → 02_p → 03_p → 04_p`（摸清环境）→ `10 → 11 → 12 → 13`（建环境到可起训）。
+执行链：`00_p → 01_p → 02_p → 03_p → 04_p`（摸清环境）→ `05_p`（手动资源归位）→ `10 → 11 → 12 → 13`（建环境到可起训）。
 
 > ⚠️ `12_verify_env.sh` 与 `13_gate_checks.sh` 会**占 GPU**，跑之前先确认卡是空闲的。
 > ✅ 所有脚本**都不用手动 `source conda.sh`**（经 `_conda.sh` 自动找 conda）。
@@ -589,54 +590,60 @@ print('✅ 校验通过')
 
 > **分支名已实测可用**（三个都返回 HTTP 200）。`glm` 用 `master` 而非 `main`——它的默认分支就是 master。
 
-**下载与解压**（在黄区电脑）：
+**下载方式：黄区电脑是 Windows，直接复制下面的链接到浏览器即可**（不用敲命令）。
+下完把 5 个文件一起传到服务器的 `~/w00950754/dataset`
+（即 `/src/kirin_descartes_software/home/y00882697/w00950754/dataset`）。
+
+| 文件 | 链接 |
+|---|---|
+| `2Xplat-main.tar.gz` | `https://codeload.github.com/HwasikJeong/2Xplat/tar.gz/refs/heads/main` |
+| `gsplat-main.tar.gz` | `https://codeload.github.com/QitaoZhao/gsplat/tar.gz/refs/heads/main` |
+| `glm-master.tar.gz` | `https://codeload.github.com/g-truc/glm/tar.gz/refs/heads/master` |
+| `imagenet-vgg-verydeep-19.mat` | `https://www.vlfeat.org/matconvnet/models/imagenet-vgg-verydeep-19.mat` |
+| `stage1_224res.pt` | `https://huggingface.co/HyebinKim/FineSplat/resolve/main/train/stage1_224res.pt` |
+
+> ⚠️ **`glm` 用 `master`**：`main` 实测返回 404。
+> ⚠️ `stage1_224res.pt` 若 HF 直连慢，换镜像：
+> `https://hf-mirror.com/HyebinKim/FineSplat/resolve/main/train/stage1_224res.pt`
+
+**归位不用手动敲命令** —— 跑 `05_p_stage.sh`，它自动识别文件、剥 tarball 目录、复制到正确落点并校验：
 
 ```bash
-mkdir -p ~/b200_manual && cd ~/b200_manual
-curl -L -o 2Xplat.tar.gz  "https://codeload.github.com/HwasikJeong/2Xplat/tar.gz/refs/heads/main"
-curl -L -o gsplat.tar.gz "https://codeload.github.com/QitaoZhao/gsplat/tar.gz/refs/heads/main"
-curl -L -o glm.tar.gz    "https://codeload.github.com/g-truc/glm/tar.gz/refs/heads/master"
-ls -l *.tar.gz          # 看大小，异常小（< 100KB）就是没下成功
+bash yellow_hisi_b200/05_p_stage.sh
+# 贴 STAGE 那一行
 ```
 
-**传到服务器后解压到正确落点**（⚠️ tarball 解压会带一层 `2Xplat-main/` 目录，必须剥掉）：
+> ✅ **不用写 export**：路径默认值在 `_paths.sh`（本机布局 `.../w00950754/{code,model,dataset}`），
+> 10~13 号与 05 号都自动加载。**已设的同名变量不会被覆盖**，临时换路径照旧用 export。
+
+`STAGE` 字段判读：
+
+| 字段 | 含义 | 期望 |
+|---|---|---|
+| `A=` 2Xplat | `ok` ✅ / `skip` 已在位 / `MISS` 源目录没有 / `INCOMPLETE` 缺关键文件 | `ok` 或 `skip` |
+| `B=` gsplat fork | `ok` ✅（含 `render_mode`/`rasterize_mode`）/ `NOTFORK?` ⚠️ 不是 fork | `ok` |
+| `C=` glm 头 | `ok` ✅ / `INCOMPLETE` 找不到 `glm/glm.hpp` | `ok` |
+| `D=` VGG19 | `ok` ✅ / `BADSIZE` 🔴 **大小不等于 534904783，传输截断，必须重传** | `ok` |
+| `E=` Stage-1 权重 | `ok` ✅（**脚本不校验完整性**） | `ok` |
+
+> `05_p_stage.sh` 会**自动探测 tarball 顶层目录名**再剥掉，不硬编码 `2Xplat-main` ——
+> 免得目录名与预期不符时静默失败。
+
+**`E=` 必须自己再校验一次**（脚本不查完整性）：
 
 ```bash
-# A. 2Xplat → $HISI_B200_CODE_ROOT/2Xplat
-mkdir -p "$HISI_B200_CODE_ROOT"
-tar xzf 2Xplat.tar.gz -C "$HISI_B200_CODE_ROOT"
-mv "$HISI_B200_CODE_ROOT/2Xplat-main" "$HISI_B200_CODE_ROOT/2Xplat"
-
-# B. gsplat fork → 任意目录，pip 从本地装（不必叫 gsplat）
-mkdir -p "$HISI_B200_CODE_ROOT/_src"
-tar xzf gsplat.tar.gz -C "$HISI_B200_CODE_ROOT/_src"
-mv "$HISI_B200_CODE_ROOT/_src/gsplat-main" "$HISI_B200_CODE_ROOT/_src/gsplat_fork"
-
-# C. glm 头 → $HISI_B200_CODE_ROOT/glm_src（10 号会 export CPATH 指向它）
-tar xzf glm.tar.gz -C "$HISI_B200_CODE_ROOT"
-mv "$HISI_B200_CODE_ROOT/glm-master" "$HISI_B200_CODE_ROOT/glm_src"
+sha256sum ~/w00950754/dataset/stage1_224res.pt
+sha256sum "$HISI_B200_MODEL_DIR/stage1_224res.pt"
+# 两个值必须一致。⚠️ sha256_partial 只算大小+首尾 16MB，查不出中间块损坏
 ```
 
-**校验**：
-
-```bash
-# A. 2Xplat 关键文件（10 号会查）
-ls "$HISI_B200_CODE_ROOT/2Xplat/src/model/model.py" \
-   "$HISI_B200_CODE_ROOT/2Xplat/requirements.txt"
-
-# B. gsplat fork 必须是 QitaoZhao 版 —— 看 setup.py / README 里的 fork 痕迹
-grep -rl "render_mode\|rasterize_mode" "$HISI_B200_CODE_ROOT/_src/gsplat_fork/gsplat/" | head -3
-
-# C. glm 头目录
-ls "$HISI_B200_CODE_ROOT/glm_src/glm/glm.hpp"
-```
-
-> **B 的装法变了**：`10` 号默认 `pip install git+https://github.com/QitaoZhao/gsplat.git`，
-> 黄区 github 不通会失败。手动模式下改成：
+> **gsplat fork 走本地源**（`10` 号已支持，无需自己敲 pip）：
 > ```bash
-> pip install --no-build-isolation "$HISI_B200_CODE_ROOT/_src/gsplat_fork"
+> export HISI_B200_GSPLAT_SRC=$HISI_B200_CODE_ROOT/_src/gsplat_fork
 > ```
-> ⚠️ **编译必须钉 `TORCH_CUDA_ARCH_LIST=10.0`**（sm_100），否则会按 torch 默认架构集编，
+> `10` 号会自动从该目录 `pip install --no-build-isolation`，并**钉 `TORCH_CUDA_ARCH_LIST=10.0`**。
+> ⚠️ `10` 号会**先卸载 env 里已有的 gsplat**（如 `finesplat` 那种 PyPI 版 1.4.0），
+> 否则 pip 可能因版本号更高而跳过覆盖 → fork 没装上，到 `12` 号真跑才报 `no kernel image`。
 > 极慢且可能编不出 sm_100。
 
 #### D：VGG19 感知损失权重
@@ -687,8 +694,8 @@ HISI_B200_PIP_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
 ```
 
 只有在 `10` 号装 `requirements.txt` 报网络失败时，才需要手动下 wheel：
-`pip download -r requirements.txt -d ~/b200_manual/wheels -i https://pypi.tuna.tsinghua.edu.cn/simple`，
-然后服务器上 `pip install --no-index --find-links ~/b200_manual/wheels -r requirements.txt`。
+`pip download -r requirements.txt -d ~/w00950754/dataset/wheels -i https://pypi.tuna.tsinghua.edu.cn/simple`，
+然后服务器上 `pip install --no-index --find-links ~/w00950754/dataset/wheels -r requirements.txt`。
 
 #### 6.6.1 手动模式怎么跑 `10` 号
 
