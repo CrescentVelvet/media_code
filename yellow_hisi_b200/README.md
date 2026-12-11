@@ -559,6 +559,156 @@ print('✅ 校验通过')
 > 若这个权重确实拿不到，唯一的替代是把 `perceptual_loss_weight` 设 0 ——
 > 那是**改配方**，与官方 `stage1.yaml`（0.2）不再一致，**报告必须写明，不要悄悄改**。
 
+### 6.6 手动下载清单（黄区电脑下载 → 传服务器）
+
+黄区实测 **github（SSH/HTTPS/codeload）时通时断、vlfeat 不通**，所以把**所有外部资源**
+列在这里，能在黄区电脑一次下完传过去，就不用再赌网络。
+
+> ⚠️ **下面的链接我都在本机实测过可达（HTTP 200 / 有效文件头）**；
+> **但 codeload 是流式生成、不返回 Content-Length，所以给不出精确字节数** ——
+> 传输后**必须用各条给出的校验命令核对**，不要假定"下完了就是对的"。
+
+#### 清单总览
+
+| # | 资源 | 用途 | 落点 | 优先级 |
+|---|---|---|---|---|
+| A | 2Xplat 官方仓 | 训练主仓 | `$HISI_B200_CODE_ROOT/2Xplat` | 🔴 必需 |
+| B | gsplat fork（QitaoZhao） | intrinsic gradient，源码编译 | 装进 env（`pip install` 指向本地目录） | 🔴 必需 |
+| C | glm 头 | gsplat 构建时需要（蓝区 16 号踩过） | `$HISI_B200_CODE_ROOT/glm_src` | 🔴 必需 |
+| D | VGG19 感知损失权重 | `perceptual_loss_weight: 0.2` 隐式依赖 | `$REPO_2X/pretrained_weights/` | 🔴 必需 |
+| E | FineSplat Stage-1 权重 | 本实验起点 | `$HISI_B200_MODEL_DIR/stage1_224res.pt` | 🔴 必需 |
+| F | pypi 依赖（wheel 包） | `requirements.txt` | 装进 env | 🟡 有镜像可替代 |
+
+#### A / B / C：三个 GitHub 仓（tarball）
+
+| 资源 | 链接 |
+|---|---|
+| A 2Xplat | `https://codeload.github.com/HwasikJeong/2Xplat/tar.gz/refs/heads/main` |
+| B gsplat fork | `https://codeload.github.com/QitaoZhao/gsplat/tar.gz/refs/heads/main` |
+| C glm | `https://codeload.github.com/g-truc/glm/tar.gz/refs/heads/master` |
+
+> **分支名已实测可用**（三个都返回 HTTP 200）。`glm` 用 `master` 而非 `main`——它的默认分支就是 master。
+
+**下载与解压**（在黄区电脑）：
+
+```bash
+mkdir -p ~/b200_manual && cd ~/b200_manual
+curl -L -o 2Xplat.tar.gz  "https://codeload.github.com/HwasikJeong/2Xplat/tar.gz/refs/heads/main"
+curl -L -o gsplat.tar.gz "https://codeload.github.com/QitaoZhao/gsplat/tar.gz/refs/heads/main"
+curl -L -o glm.tar.gz    "https://codeload.github.com/g-truc/glm/tar.gz/refs/heads/master"
+ls -l *.tar.gz          # 看大小，异常小（< 100KB）就是没下成功
+```
+
+**传到服务器后解压到正确落点**（⚠️ tarball 解压会带一层 `2Xplat-main/` 目录，必须剥掉）：
+
+```bash
+# A. 2Xplat → $HISI_B200_CODE_ROOT/2Xplat
+mkdir -p "$HISI_B200_CODE_ROOT"
+tar xzf 2Xplat.tar.gz -C "$HISI_B200_CODE_ROOT"
+mv "$HISI_B200_CODE_ROOT/2Xplat-main" "$HISI_B200_CODE_ROOT/2Xplat"
+
+# B. gsplat fork → 任意目录，pip 从本地装（不必叫 gsplat）
+mkdir -p "$HISI_B200_CODE_ROOT/_src"
+tar xzf gsplat.tar.gz -C "$HISI_B200_CODE_ROOT/_src"
+mv "$HISI_B200_CODE_ROOT/_src/gsplat-main" "$HISI_B200_CODE_ROOT/_src/gsplat_fork"
+
+# C. glm 头 → $HISI_B200_CODE_ROOT/glm_src（10 号会 export CPATH 指向它）
+tar xzf glm.tar.gz -C "$HISI_B200_CODE_ROOT"
+mv "$HISI_B200_CODE_ROOT/glm-master" "$HISI_B200_CODE_ROOT/glm_src"
+```
+
+**校验**：
+
+```bash
+# A. 2Xplat 关键文件（10 号会查）
+ls "$HISI_B200_CODE_ROOT/2Xplat/src/model/model.py" \
+   "$HISI_B200_CODE_ROOT/2Xplat/requirements.txt"
+
+# B. gsplat fork 必须是 QitaoZhao 版 —— 看 setup.py / README 里的 fork 痕迹
+grep -rl "render_mode\|rasterize_mode" "$HISI_B200_CODE_ROOT/_src/gsplat_fork/gsplat/" | head -3
+
+# C. glm 头目录
+ls "$HISI_B200_CODE_ROOT/glm_src/glm/glm.hpp"
+```
+
+> **B 的装法变了**：`10` 号默认 `pip install git+https://github.com/QitaoZhao/gsplat.git`，
+> 黄区 github 不通会失败。手动模式下改成：
+> ```bash
+> pip install --no-build-isolation "$HISI_B200_CODE_ROOT/_src/gsplat_fork"
+> ```
+> ⚠️ **编译必须钉 `TORCH_CUDA_ARCH_LIST=10.0`**（sm_100），否则会按 torch 默认架构集编，
+> 极慢且可能编不出 sm_100。
+
+#### D：VGG19 感知损失权重
+
+| 项 | 值 |
+|---|---|
+| 链接 | `https://www.vlfeat.org/matconvnet/models/imagenet-vgg-verydeep-19.mat` |
+| 大小 | **534,904,783 字节**（已实测 Content-Length） |
+| 文件头 | `MATLAB 5.0 MAT-file`（已实测前 1KB） |
+| 落点 | `$HISI_B200_CODE_ROOT/2Xplat/pretrained_weights/imagenet-vgg-verydeep-19.mat` |
+
+⚠️ **文件名和路径都不能改**（`loss.py:107` 写死）。校验见 §6.5.1。
+
+#### E：FineSplat Stage-1 权重
+
+| 项 | 值 |
+|---|---|
+| 来源 | HF `HyebinKim/FineSplat`，文件 `train/stage1_224res.pt` |
+| 链接 | `https://huggingface.co/HyebinKim/FineSplat/resolve/main/train/stage1_224res.pt` |
+| 镜像 | `https://hf-mirror.com/HyebinKim/FineSplat/resolve/main/train/stage1_224res.pt` |
+| 落点 | `$HISI_B200_MODEL_DIR/stage1_224res.pt`（**不要保留 `train/` 子目录**） |
+
+> 本机实测 hf-mirror 返回 **HTTP 429（限流）而非 404** → 文件存在，慢一点重试即可。
+> `11` 号会用 `huggingface-cli download`；手动模式下直接 `curl -L` 或浏览器下载。
+
+**校验**（`11` 号不校验完整性，**你必须自己查**）：
+
+```bash
+# ⚠️ sha256_partial 只算大小+首尾 16MB，**查不出中间块损坏**
+#    （项目踩过：115K 的 corrupted 被当合格，torch.load 才报 PytorchStreamReader failed）
+sha256sum "$HISI_B200_MODEL_DIR/stage1_224res.pt"     # 全量，比对传输前后的值
+python -c "
+import torch
+sd = torch.load('$HISI_B200_MODEL_DIR/stage1_224res.pt', map_location='cpu', weights_only=False)
+print('✅ 能 load，键数', len(sd if hasattr(sd,'keys') else sd.get('state_dict',{})))
+"
+```
+
+> 本实验**只需要这一个权重**。`finesplat_224res.pt`（5.6 GB，Stage1+Stage2 端到端评测）与
+> `da3_giant.safetensors`（5.1 GB）**都不用下** —— 见 `11` 号头部注释。
+
+#### F：pypi 依赖（可用镜像，可能不必手动）
+
+黄区实测 **`tuna` / `huawei` / `files.pythonhosted` 可用**，所以优先直接装：
+
+```bash
+HISI_B200_PIP_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
+```
+
+只有在 `10` 号装 `requirements.txt` 报网络失败时，才需要手动下 wheel：
+`pip download -r requirements.txt -d ~/b200_manual/wheels -i https://pypi.tuna.tsinghua.edu.cn/simple`，
+然后服务器上 `pip install --no-index --find-links ~/b200_manual/wheels -r requirements.txt`。
+
+#### 6.6.1 手动模式怎么跑 `10` 号
+
+`10` 号默认会自己 clone/download。手动模式下**先把它要的东西放到位**，它检测到已存在就跳过：
+
+```bash
+export HISI_B200_CODE_ROOT=/你的代码根
+export HISI_B200_MODEL_DIR=/你的权重根
+export HISI_B200_CONDA_ENV=2xplat
+
+# 先确认落点都对（10 号会自己查 2Xplat 关键文件）
+ls "$HISI_B200_CODE_ROOT/2Xplat/src/model/model.py"
+ls "$HISI_B200_CODE_ROOT/glm_src/glm/glm.hpp"
+ls "$HISI_B200_CODE_ROOT/2Xplat/pretrained_weights/imagenet-vgg-verydeep-19.mat"
+ls "$HISI_B200_MODEL_DIR/stage1_224res.pt"
+```
+
+> **gsplat fork 需要手动装**（`10` 号的 `pip install git+https://...` 在黄区会失败）：
+> 按上面 B 的说明从本地目录装，**并钉 `TORCH_CUDA_ARCH_LIST=10.0`**。
+
 ## 7. 结论记录
 
 - 黄区实测数字回填 `<algo>/EXPERIMENTS.md` 时，必须标注 **`来源：黄区手动执行`**，和本机、蓝区数据分行记录，不并排比较、不混算
