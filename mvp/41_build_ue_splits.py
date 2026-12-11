@@ -8,22 +8,29 @@
 - ue_eval_views.json  Cooper 4 case 的冻结评测清单（10 输入 + 2 内插，§4.2 口径）
 - ue_manifest.json    上述文件的 sha256 清单
 
-评测视角选择规则（§4.2，确定性、无随机）：
-1. 轨迹分段：源 cameras.json 的 'w2c' 字段实为 c2w，取相机位置；连续位置间距 >
-   3×中位数 即分段。环闭合段（首末位置距离 < 2×连续间距中位数）识别为重复端点，
-   末帧从候选池剔除。
-2. 10 输入：按段长比例分配名额（最大余数法凑整到 10；段数 > 10 时取最大的 10 段），
-   段内沿弧等距取点；若等距取点撞重，按「与已选点最小距离最大」补足。
-3. 2 内插 target：同段内相邻已选输入之间、间隙最大的弧段中点（帧必须未入选），
-   两张分布在**不同段**；并做**局部内插资格检查**（见下），不满足就换下一个候选。
+评测视角选择规则（v2.3，确定性、无随机）：
 
-内插资格（v1.9 新增，原版只看帧号间隔 → 实测出过 45.4°/48.4° 夹角与 ±1.43 m 的 Y 跳变）：
-  - `nearest_input_deg`   ：target 光轴与**最近输入**光轴的夹角 ≤ MAX_INTERP_DEG；
-  - `endpoint_span_deg`   ：target 所夹两端输入的光轴夹角 ≤ MAX_SPAN_DEG
-                            （两端 >180° 说明是绕到背面，帧号在中间 ≠ 视角在中间）；
-  - `y_span_in_seg`       ：同段内相机高度范围 ≤ MAX_SEG_Y_SPAN（整段均值掩盖上下层）；
-  - 默认收紧为「真正相邻的一对输入」优先，间隙最大不再是唯一排序依据。
-  全部指标写进 ue_eval_views.json，评测前可复核；不满足则整个脚本失败而非静默降级。
+1. **10 输入 = 球面最远点采样（FPS）**。以光轴单位向量做最远点采样：起点取「与全体
+   平均方向夹角最小」的那帧，之后每次取「到已选集合最小夹角最大」的帧。
+   ⛔ v1.9~v2.1 曾按「轨迹段长比例分名额 + 段内弧等距」，在 3 趟扫描的 case 上实测失效：
+   每趟只分到 3~4 个名额 → 同趟内相邻输入必然相距 84°~120°；且段边界会选出 f89/f90
+   这种只差 0.21 m 的**重复覆盖**（minPair=0°），白占一个名额。
+   实测对比（4 个 Cooper case）：FPS 把 minPair 由 0~10° 提到 31°~45°、把 maxGap
+   由 42°~60° 压到 27°~45°，且无覆盖空槽。
+
+2. **2 内插 target = 全帧枚举 + 测地几何判定**。对每个未入选帧，取光轴最近的**两个**
+   输入 a、b，用三角不等式余量 `slack = angle(f,a) + angle(f,b) - angle(a,b)` 判断
+   target 是否**真的夹在 a 与 b 之间**（slack≈0 即在大圆弧上）。旧版只按「帧号中点」
+   取，会把「贴着某个输入的下一帧」误当插值，也会把绕到背面的帧当成中间视角。
+
+   资格门槛（分层，先严后宽，记录实际用到的档位）：
+   - `endpoint_span_deg`   ：angle(a,b) ≤ tier.span（两端共同可见内容的下界）；
+   - `between_slack_deg`   ：≤ tier.slack（真在大圆弧上，不是绕背）；
+   - `balance_deg`         ：|da-db| ≤ tier.bal（两端均衡，才是「中点」）；
+   - `y_offset_m`          ：与两端输入高度差 ≤ tier.y_off（防上下层跨界）；
+   - `pitch_offset_deg`    ：与两端输入俯仰差 ≤ tier.pitch（**只看位置高度抓不到跨层**）；
+   - `nearest_input_deg`   ：≥ tier.min_target（太近等于输入的近重复，测不出插值）。
+   全部指标写进 ue_eval_views.json，评测前可复核；任一档都选不满就整个脚本失败。
 """
 from __future__ import annotations
 
@@ -37,16 +44,24 @@ import numpy as np
 
 N_INPUT = 10
 N_INTERP = 2
-SEG_BREAK_K = 3.0      # 连续间距 > 3×中位数 → 分段
-RING_K = 2.0           # 首末距离 < 2×中位数 → 环闭合（重复端点）
 
-# 内插资格门槛（v1.9）。依据：本轮实测若只看"最大帧号间隙中点"，会选出
-# 最近输入夹角 27.9°~48.4°、段内 Y 跨度 ±1.43 m 的 target —— 那已经不是
-# "局部视角过渡"，而是跨层/转到背面，用作辅榜会失真。
-MAX_INTERP_DEG = 20.0   # target 到最近输入的夹角上限（局部）
-MAX_SPAN_DEG = 90.0     # target 两端输入的夹角上限（同一段弧，非绕背）
-MAX_SEG_Y_SPAN = 0.6    # 同段内相机高度跨度上限（m），防"整段均值掩盖上下层"
-STRICT_INTERP = False   # True = 未达门槛即失败；False = 写清单但标 qualified=false
+# 仅用于 _segments() 输出的诊断信息（轨迹趟数 / 环闭合），**不参与选点**。
+SEG_BREAK_K = 3.0      # 连续位置间距 > 3×中位数 → 视野为另一趟扫描
+RING_K = 2.0           # 段首末距离 < 2×中位数 → 视为环闭合（重复端点）
+
+# 内插 target 资格门槛（v2.3）。分档尝试，取第一个能凑满 N_INTERP 张的档位，
+# 并把实际用到的档位名写进 json，防止「文档说严、实际用宽」。
+# 依据：实测 4 个 Cooper case 在 FPS 输入下，「严」档各剩 4~32 个候选，
+# 「严+」档要求 near>=15° 各剩 4~32 个 —— 都够选 2 张，不需要放宽。
+# v2.3 新增 pitch：UE 每个 case 是 2~3 趟**不同俯仰层**的 360° 扫描，光轴夹角小
+# 但俯仰差大 = 跨层（画面完全不同，实测 AVP f5 夹 f3(pitch 0°) 与 f43(pitch -11.3°)
+# 时中间图与左图几乎一致）。只看位置高度 y_off 抓不到这个，必须直接比俯仰角。
+INTERP_TIERS = [
+    ("strict",  dict(span=55.0, slack=5.0, bal=8.0, y_off=0.15, pitch=6.0,  min_target=12.0)),
+    ("medium",  dict(span=70.0, slack=8.0, bal=12.0, y_off=0.30, pitch=12.0, min_target=10.0)),
+    ("loose",   dict(span=90.0, slack=12.0, bal=20.0, y_off=0.60, pitch=20.0, min_target=5.0)),
+]
+STRICT_INTERP = False   # True = 只用 strict 档，选不满即失败
 
 
 def _parse_case(case: str):
@@ -110,169 +125,152 @@ def _segments(P: np.ndarray):
     return seg_id, segs
 
 
-def _largest_remainder_quota(lengths, total):
-    """按段长比例分配 total 个名额，每段至少 1（段数<=total 时），最大余数法凑整。"""
-    n_seg = len(lengths)
-    if n_seg > total:
-        keep = np.argsort(np.asarray(lengths))[::-1][:total]
-        mask = np.zeros(n_seg, bool)
-        mask[keep] = True
-        lengths = [l if mask[i] else 0 for i, l in enumerate(lengths)]
-    s = float(sum(lengths))
-    raw = [total * l / s if l > 0 else 0.0 for l in lengths]
-    quota = [max(1, int(np.floor(r))) if l > 0 else 0 for r, l in zip(raw, lengths)]
-    quota = [min(q, l) for q, l in zip(quota, lengths)]   # 名额不超候选数
-    while sum(quota) > total:
-        i = int(np.argmax([q - 1 for q in quota]))
-        quota[i] -= 1
-    while sum(quota) < total:
-        # 给余数最大且还能加的分
-        rem = [(raw[i] - np.floor(raw[i])) if quota[i] < lengths[i] and lengths[i] > 0 else -1
-               for i in range(n_seg)]
-        i = int(np.argmax(rem))
-        if rem[i] < 0:
-            break
-        quota[i] += 1
-    return quota
+def _angle_matrix(Fn: np.ndarray) -> np.ndarray:
+    """n×n 光轴夹角矩阵（度）。"""
+    C = np.clip(Fn @ Fn.T, -1.0, 1.0)
+    return np.degrees(np.arccos(C))
 
 
-def _pick_in_segment(cand_idx, k):
-    """在段候选帧（升序帧号）沿弧等距取 k 个；撞重则按最小距离最大补足。"""
-    n = len(cand_idx)
-    k = min(k, n)
-    picks = sorted(set(int(round(x)) for x in np.linspace(0, n - 1, k)))
-    while len(picks) < k:
-        rest = [i for i in range(n) if i not in picks]
-        best = max(rest, key=lambda i: min(abs(i - p) for p in picks))
-        picks.append(best)
-    return sorted(cand_idx[i] for i in picks)
+def _fps_views(M: np.ndarray, k: int) -> list:
+    """球面最远点采样：起点取「到全体平均方向夹角最小」的帧，之后每次取
+    「到已选集合最小夹角最大」者。返回升序帧号。"""
+    n = M.shape[0]
+    if n <= k:
+        return list(range(n))
+    mean_dir = M.mean(axis=1)          # 每帧到其他帧的平均夹角，最小者最"居中"
+    sel = [int(np.argmin(mean_dir))]
+    for _ in range(k - 1):
+        dmin = M[:, sel].min(axis=1)
+        dmin[sel] = -1.0
+        sel.append(int(np.argmax(dmin)))
+    return sorted(sel)
 
 
-def _angle_deg(a: np.ndarray, b: np.ndarray) -> float:
-    """两个光轴（已归一化或未归一化均可）的夹角，度。"""
-    na = np.linalg.norm(a) + 1e-12
-    nb = np.linalg.norm(b) + 1e-12
-    c = float(np.clip(np.dot(a, b) / (na * nb), -1.0, 1.0))
-    return float(np.degrees(np.arccos(c)))
+def _interp_candidates(M: np.ndarray, P: np.ndarray, Fn: np.ndarray, inputs: list, tier: dict):
+    """全帧枚举内插候选，返回按「最优」排序的 list。
+
+    对每个未入选帧 f：取光轴最近的**两个**输入 a、b，算
+      da = angle(f,a), db = angle(f,b), span = angle(a,b)
+      slack = da + db - span        # ≈0 说明 f 真在大圆弧 a~b 上（三角不等式取等）
+    slack 大 = f 在弧外侧/绕背面，不是这两张的中间视角。
+    """
+    inset = set(inputs)
+    pitch = np.degrees(np.arcsin(np.clip(Fn[:, 1], -1.0, 1.0)))   # 视线俯仰角（度）
+    rows = []
+    for f in range(len(P)):
+        if f in inset:
+            continue
+        order = np.argsort(M[f, inputs])
+        a, b = int(inputs[order[0]]), int(inputs[order[1]])
+        da, db, span = float(M[f, a]), float(M[f, b]), float(M[a, b])
+        near = min(da, db)
+        slack = da + db - span
+        bal = abs(da - db)
+        y_off = float(max(abs(P[f, 1] - P[a, 1]), abs(P[f, 1] - P[b, 1])))
+        p_off = float(max(abs(pitch[f] - pitch[a]), abs(pitch[f] - pitch[b])))
+        rows.append({"frame_idx": f, "a": a, "b": b,
+                     "pitch_offset_deg": round(p_off, 1),
+                     "nearest_input_deg": round(near, 2),
+                     "endpoint_span_deg": round(span, 2),
+                     "between_slack_deg": round(slack, 2),
+                     "balance_deg": round(bal, 2),
+                     "y_offset_m": round(y_off, 3),
+                     "qualified": bool(span <= tier["span"] and slack <= tier["slack"]
+                                       and bal <= tier["bal"] and y_off <= tier["y_off"]
+                                       and p_off <= tier["pitch"]
+                                       and near >= tier["min_target"])})
+    # 排序：合格优先 → 两端跨度小 → 均衡 → near 大（越"未观测"越有区分力）→ slack 小
+    rows.sort(key=lambda r: (0 if r["qualified"] else 1, r["pitch_offset_deg"],
+                             r["endpoint_span_deg"], r["balance_deg"],
+                             -r["nearest_input_deg"], r["between_slack_deg"]))
+    return rows
 
 
 def _eval_views(cdir: str):
-    """为单个 Cooper case 生成 10 输入 + 2 内插清单（含资格指标）。"""
+    """为单个 Cooper case 生成 10 输入 + 2 局部内插 target（含全部资格指标）。"""
     P, F, paths = _positions(cdir)
     Fn = F / (np.linalg.norm(F, axis=1, keepdims=True) + 1e-12)
-    seg_id, segs = _segments(P)
-    # 候选池：剔除环闭合段的重复末帧
-    cand = []
-    for s, seg in enumerate(segs):
-        idx = list(range(seg["start"], seg["end"] + 1))
-        if seg["ring"] and len(idx) > 1:
-            idx = idx[:-1]
-        cand.append(idx)
-    lengths = [len(c) for c in cand]
-    quota = _largest_remainder_quota(lengths, N_INPUT)
+    M = _angle_matrix(Fn)
 
-    inputs, input_set = [], set()
-    for s, (c, q) in enumerate(zip(cand, quota)):
-        for fi in _pick_in_segment(c, q):
-            inputs.append({"frame_idx": int(fi), "file": paths[fi], "seg": int(s),
-                           "layer_y": round(segs[s]["layer_y"], 4),
-                           "reason": f"seg{s} 弧等距分层选点"})
-            input_set.add(int(fi))
-    assert len(inputs) == N_INPUT, f"输入数 {len(inputs)} ≠ {N_INPUT}"
+    sel = _fps_views(M, N_INPUT)
+    if len(sel) != N_INPUT:
+        raise RuntimeError(f"{cdir}: 帧数 {len(F)} < {N_INPUT}，无法取 {N_INPUT} 个输入")
+    inputs = [{"frame_idx": int(fi), "file": paths[fi],
+               "reason": f"球面最远点采样（第 {r + 1} 个）"} for r, fi in enumerate(sel)]
 
-    # 内插候选：同段内相邻已选输入的间隙
-    gaps = []
-    for s, seg in enumerate(segs):
-        chosen = sorted(i["frame_idx"] for i in inputs if i["seg"] == s)
-        for a, b in zip(chosen[:-1], chosen[1:]):
-            if b - a >= 2:  # 中间至少 1 帧
-                mid = (a + b) // 2
-                if mid not in input_set:
-                    gaps.append({"gap": b - a, "seg": int(s), "a": int(a), "b": int(b), "mid": int(mid)})
-    if not gaps:
-        raise RuntimeError("没有任何段内间隙可做内插候选")
+    sub = M[np.ix_(sel, sel)]
+    min_pair = float(sub[~np.eye(len(sel), dtype=bool)].min())
+    if min_pair < 1e-6:
+        raise RuntimeError(f"{cdir}: 输入存在重复位姿（min 夹角 {min_pair:.2e}°）")
 
-    # ---- 资格评分（v1.9）：把三项几何指标算出来，按「是否真局部」排序 ----
-    for g in gaps:
-        m, a, b = g["mid"], g["a"], g["b"]
-        g["nearest_input_deg"] = round(_angle_deg(Fn[m], Fn[a]) if
-                                       _angle_deg(Fn[m], Fn[a]) <= _angle_deg(Fn[m], Fn[b])
-                                       else _angle_deg(Fn[m], Fn[b]), 2)
-        g["endpoint_span_deg"] = round(_angle_deg(Fn[a], Fn[b]), 2)
-        seg = segs[g["seg"]]
-        ys = P[seg["start"]:seg["end"] + 1, 1]
-        g["y_span_in_seg"] = round(float(ys.max() - ys.min()), 4)
-        g["qualified"] = (g["nearest_input_deg"] <= MAX_INTERP_DEG
-                          and g["endpoint_span_deg"] <= MAX_SPAN_DEG
-                          and g["y_span_in_seg"] <= MAX_SEG_Y_SPAN)
-        # 排序：先合格，再按 (夹角和, 段内Y跨度) 从小到大 —— 真正"最近邻过渡"优先，
-        # 不再把"帧号间隙最大"当首选（那正是选出 45° 夹角的原因）。
-        g["_key"] = (0 if g["qualified"] else 1,
-                     g["nearest_input_deg"] + g["endpoint_span_deg"],
-                     g["y_span_in_seg"],
-                     -g["gap"])
-    gaps.sort(key=lambda x: x["_key"])
-
-    interps, used_seg = [], set()
-    for g in gaps:
-        if len(interps) >= N_INTERP:
+    # ---- 分档选 target：取第一个能凑满 N_INTERP 张的档位 ----
+    used_tier, cands = None, []
+    for name, tier in INTERP_TIERS:
+        if STRICT_INTERP and name != "strict":
             break
-        if g["seg"] in used_seg:
-            continue  # 两张分布在不同段
-        a_file, b_file = paths[g["a"]], paths[g["b"]]
-        interps.append({"frame_idx": g["mid"], "file": paths[g["mid"]], "seg": g["seg"],
-                        "layer_y": round(segs[g["seg"]]["layer_y"], 4),
-                        "between_inputs": [a_file, b_file],
-                        "nearest_input_deg": g["nearest_input_deg"],
-                        "endpoint_span_deg": g["endpoint_span_deg"],
-                        "y_span_in_seg": g["y_span_in_seg"],
-                        "qualified": g["qualified"],
-                        "reason": (f"seg{g['seg']} 相邻输入 "
-                                   f"{os.path.basename(a_file)}~{os.path.basename(b_file)} "
-                                   f"弧段中点；距最近输入 {g['nearest_input_deg']:.1f}°，"
-                                   f"两端跨度 {g['endpoint_span_deg']:.1f}°，"
-                                   f"段内 Y 跨度 {g['y_span_in_seg']:.2f}m"
-                                   f"{'' if g['qualified'] else '（⚠️ 未达局部内插门槛）'}")})
-        used_seg.add(g["seg"])
-    if len(interps) < N_INTERP:
-        raise RuntimeError(f"合格内插帧不足（只有 {len(interps)} 张），需人工修订清单")
-
-    # ---- 未达门槛怎么办（v1.9 定论）----
-    # 实测真相：10 个输入覆盖 360° 整圈，任意相邻输入的平均夹角 = 360/10 = 36°，
-    # 而实际四点最小间隙是 84°/105°/116°/170° —— **在 10 输入整圈覆盖的前提下，
-    # 「最近邻输入夹角 ≤20°」在几何上不可能满足**。这不是脚本 bug，改阈值也改不出来。
-    # 因此：
-    #   默认 -> 照常写清单，但每条 target 标 qualified=false，并在清单顶层写
-    #           interp_is_local=false；辅榜只能作「跨视角一致性探测」，不得称为
-    #           「局部视角过渡已验收」（与文档 §1/§4.2 的披露口径一致）。
-    #   --strict-interp -> 直接失败，适用于将来改用更密输入（如 24v）时强制验收。
-    unq = [t for t in interps if not t["qualified"]]
-    if unq and STRICT_INTERP:
-        detail = "; ".join(
-            f"seg{t['seg']} frame{t['frame_idx']}（最近输入 {t['nearest_input_deg']:.1f}°，"
-            f"跨度 {t['endpoint_span_deg']:.1f}°，Y 跨度 {t['y_span_in_seg']:.2f}m）"
-            for t in unq)
+        cands = _interp_candidates(M, P, Fn, sel, tier)
+        ok = [r for r in cands if r["qualified"]]
+        if len(ok) >= N_INTERP:
+            used_tier = dict(tier, name=name, n_qualified=len(ok))
+            break
+    if used_tier is None:
         raise RuntimeError(
-            f"--strict-interp：内插 target 未达局部过渡门槛 —— {detail}\n"
-            f"  （10 输入整圈覆盖时 20° 门槛几何上不可达；只有提高输入密度才能满足）")
-    if unq:
-        print(f"  ⚠️ {len(unq)} 张内插 target 未达局部门槛（夹角 "
-              f"{min(t['nearest_input_deg'] for t in unq):.0f}°~"
-              f"{max(t['nearest_input_deg'] for t in unq):.0f}°）→ 标 qualified=false，"
-              f"辅榜降级为跨视角一致性探测")
+            f"{cdir}: 任何档位都凑不满 {N_INTERP} 张合格内插 target"
+            f"（最后一档合格数 {sum(1 for r in cands if r['qualified'])}）；"
+            f"该 case 轨迹可能过于稀疏，需人工复核")
 
-    # 校验：输入无重复位姿、输入与 target 不重叠
-    pin = P[[i["frame_idx"] for i in inputs]]
-    dmin = min(np.linalg.norm(pin[i] - pin[j])
-               for i in range(len(pin)) for j in range(i + 1, len(pin)))
-    if dmin < 1e-6:
-        raise RuntimeError(f"输入存在重复位姿（min dist {dmin:.2e}）")
+    # 两张 target 要分散：第二张要求与第一张光轴夹角 >= 40°，避免同区域重复
+    picked = []
+    for r in cands:
+        if not r["qualified"]:
+            continue
+        if picked and M[r["frame_idx"], picked[0]["frame_idx"]] < 40.0:
+            continue
+        picked.append(r)
+        if len(picked) >= N_INTERP:
+            break
+    if len(picked) < N_INTERP:      # 分散约束太紧就退回只要合格
+        picked = [r for r in cands if r["qualified"]][:N_INTERP]
+
+    interps = []
+    for r in picked:
+        interps.append({
+            "frame_idx": int(r["frame_idx"]), "file": paths[r["frame_idx"]],
+            "between_inputs": [paths[r["a"]], paths[r["b"]]],
+            "between_input_frames": [int(r["a"]), int(r["b"])],
+            "nearest_input_deg": r["nearest_input_deg"],
+            "endpoint_span_deg": r["endpoint_span_deg"],
+            "between_slack_deg": r["between_slack_deg"],
+            "balance_deg": r["balance_deg"],
+            "y_offset_m": r["y_offset_m"],
+            "pitch_offset_deg": r["pitch_offset_deg"],
+            "qualified": r["qualified"],
+            "reason": (f"夹在输入 f{r['a']} 与 f{r['b']} 之间（大圆弧 slack="
+                       f"{r['between_slack_deg']:.1f}°）；距最近输入 "
+                       f"{r['nearest_input_deg']:.1f}°，两端跨度 "
+                       f"{r['endpoint_span_deg']:.1f}°，两端差 "
+                       f"{r['balance_deg']:.1f}°，俯仰差 {r['pitch_offset_deg']:.1f}°，"
+                       f"高度差 {r['y_offset_m']:.2f}m"),
+        })
+
+    # 校验：target 不得与输入重叠；不得重复
+    input_set = set(sel)
     if any(t["frame_idx"] in input_set for t in interps):
-        raise RuntimeError("内插 target 与输入重叠")
-    return {"inputs": inputs, "interp_targets": interps,
-            "segments": [{"seg": s, "start": seg["start"], "end": seg["end"],
-                          "ring": seg["ring"], "layer_y": round(seg["layer_y"], 4)}
-                         for s, seg in enumerate(segs)]}
+        raise RuntimeError(f"{cdir}: 内插 target 与输入重叠")
+    if len({t["frame_idx"] for t in interps}) != len(interps):
+        raise RuntimeError(f"{cdir}: 内插 target 重复")
+
+    seg_id, segs = _segments(P)
+    return {
+        "inputs": inputs,
+        "interp_targets": interps,
+        "input_min_pair_deg": round(min_pair, 2),
+        "input_coverage_max_gap_deg": round(float(M[:, sel].min(axis=1).max()), 2),
+        "interp_tier": used_tier,
+        "segments": [{"seg": s, "start": seg["start"], "end": seg["end"],
+                      "ring": seg["ring"], "layer_y": round(seg["layer_y"], 4)}
+                     for s, seg in enumerate(segs)],
+    }
 
 
 def _sha256(path: str) -> str:
@@ -333,13 +331,12 @@ def main() -> int:
     p_diag = _write_list(f"ue_diag_{len(diag)}.txt", diag)
 
     # 冻结评测清单（仅测试集）
-    eval_views = {"note": ("UE held-out eval views, frozen by 41_build_ue_splits.py. "
-                           "10 input views (gs=2) + 2 interp targets per case; "
+    eval_views = {"note": ("UE held-out eval views, frozen by 41_build_ue_splits.py (v2.3). "
+                           "10 input views by spherical farthest-point sampling + "
+                           "2 local-interpolation targets per case; "
                            "see UE_DATA_EXPERIMENT.md §4.2. 输入顺序固定为下表顺序。"),
                   "n_input": N_INPUT, "n_interp": N_INTERP, "cases": {},
-                  "interp_gate": {"max_interp_deg": MAX_INTERP_DEG,
-                                  "max_span_deg": MAX_SPAN_DEG,
-                                  "max_seg_y_span": MAX_SEG_Y_SPAN},
+                  "interp_tiers": [{"name": n, **t} for n, t in INTERP_TIERS],
                   "interp_is_local": None}
     _all_q = []
     for r in test:
@@ -349,18 +346,24 @@ def main() -> int:
         segs = ev["segments"]
         print(f"评测清单 {r['relpath']}")
         print(f"  {len(segs)} 段（ring={sum(1 for s in segs if s['ring'])}），"
-              f"输入 {N_INPUT} + 内插 {len(ev['interp_targets'])}")
+              f"输入 {N_INPUT} + 内插 {len(ev['interp_targets'])}"
+              f" | 输入最小夹角 {ev['input_min_pair_deg']:.1f}°"
+              f" / 覆盖最大空洞 {ev['input_coverage_max_gap_deg']:.1f}°"
+              f" | target 档位 {ev['interp_tier']['name']}"
+              f"（合格池 {ev['interp_tier']['n_qualified']}）")
+        print("    输入帧: " + ", ".join(f"f{i['frame_idx']}" for i in ev["inputs"]))
         for t in ev["interp_targets"]:
-            print(f"    target frame{t['frame_idx']:>4} seg{t['seg']}: "
+            print(f"    target f{t['frame_idx']:>4} 夹 f{t['between_input_frames'][0]}~"
+                  f"f{t['between_input_frames'][1]}: "
                   f"最近输入 {t['nearest_input_deg']:>5.1f}° / 两端跨度 "
-                  f"{t['endpoint_span_deg']:>5.1f}° / 段内Y跨度 "
-                  f"{t['y_span_in_seg']:.2f}m -> "
-                  f"{'✅ 局部' if t['qualified'] else '⚠️ 非局部'}")
+                  f"{t['endpoint_span_deg']:>5.1f}° / slack "
+                  f"{t['between_slack_deg']:>4.1f}° / 均衡差 "
+                  f"{t['balance_deg']:>4.1f}° / 俯仰差 {t['pitch_offset_deg']:>4.1f}° / "
+                  f"高度差 {t['y_offset_m']:.2f}m -> "
+                  f"{'✅ 局部内插' if t['qualified'] else '❌ 未达门槛'}")
     eval_views["interp_is_local"] = bool(_all_q) and all(_all_q)
     if not eval_views["interp_is_local"]:
-        eval_views["note"] += (" ⚠️ 内插 target 未达局部过渡门槛（10 输入整圈覆盖，"
-                               "相邻输入夹角 ≥84°），辅榜只能作跨视角一致性探测，"
-                               "不得表述为「局部视角过渡已验收」。")
+        eval_views["note"] += " ⚠️ 存在未达门槛的内插 target，辅榜需降级说明。"
     p_eval = os.path.join(a.root, "ue_eval_views.json")
     with open(p_eval, "w", encoding="utf-8", newline="\n") as f:
         json.dump(eval_views, f, ensure_ascii=False, indent=1)
