@@ -23,6 +23,14 @@ _HISI_ROOT="${HISI_B200_ROOT:-/srv/kirin_descartes_software/home/y00882697/w0095
 # ── 三个必填变量给默认值（已设则不动）──
 export HISI_B200_CODE_ROOT="${HISI_B200_CODE_ROOT:-$_HISI_ROOT/code}"
 export HISI_B200_MODEL_DIR="${HISI_B200_MODEL_DIR:-$_HISI_ROOT/model}"
+# ⚠️ 记下「用户是否显式指定过」，供 10 号区分「没指定」与「显式设成 2xplat」。
+#    不用它的话，10 号无法判断该不该把 2xplat 换成 finesplat（2026-12-11 踩坑：
+#    `_paths.sh` 已 export，10 号的 `${VAR:-finesplat}` 永远取不到默认值）。
+if [ -n "${HISI_B200_CONDA_ENV:-}" ]; then
+    export HISI_B200_CONDA_ENV_EXPLICIT=1
+else
+    export HISI_B200_CONDA_ENV_EXPLICIT=0
+fi
 export HISI_B200_CONDA_ENV="${HISI_B200_CONDA_ENV:-2xplat}"
 
 # ── 手动资源源目录（05_p_stage.sh 用）──

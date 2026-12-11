@@ -72,15 +72,37 @@ hr
 # ════════════════════════════════════════════════════════════
 echo
 echo "## 0. 变量与前置"
-# ⚠️ _paths.sh 给的默认是 2xplat，但本脚本的前提是「复用已有 finesplat env」。
-#    这里**显式改默认**（已 export 的不覆盖），否则会去建一个不存在的 2xplat。
-ENV_NAME="${HISI_B200_CONDA_ENV:-finesplat}"
+# ⚠️🔴 **不能用 `${HISI_B200_CONDA_ENV:-finesplat}`**（2026-12-11 踩坑）：
+#    `_paths.sh:26` 已经 `export HISI_B200_CONDA_ENV="${...:-2xplat}"`，
+#    变量此时**已有值**，`:-` 取不到默认 → 永远是 2xplat → 报「找不到 conda env 2xplat」。
+#    正确做法：用一个**本脚本专属**的变量做开关，显式覆盖 `_paths.sh` 的值。
+#
+#    语义：
+#      · 用户显式 `HISI_B200_CONDA_ENV=xxx` → 尊重它（用 xxx）
+#      · 没显式给（值还是 _paths.sh 的默认 2xplat）→ 用 finesplat
+#
+#    判据：值等于 `_paths.sh` 的默认值 2xplat 且 `HISI_B200_PROBE_ENV` 未设，
+#    就认为「用户没指定」。若将来 _paths.sh 默认值变了，这里要同步改。
+#    判据用 `_paths.sh` 记下的 `HISI_B200_CONDA_ENV_EXPLICIT`：
+#      1 = 用户显式 export 过 → 尊重它（哪怕值就是 2xplat）
+#      0 = _paths.sh 给的默认 → 本脚本改用 finesplat（或 HISI_B200_PROBE_ENV）
+if [ "${HISI_B200_CONDA_ENV_EXPLICIT:-0}" = "1" ]; then
+    ENV_NAME="$HISI_B200_CONDA_ENV"
+    _ENV_WHY="用户显式指定 → 用 $ENV_NAME"
+elif [ -n "${HISI_B200_PROBE_ENV:-}" ]; then
+    ENV_NAME="$HISI_B200_PROBE_ENV"
+    _ENV_WHY="HISI_B200_PROBE_ENV 指定（与 08 号同一个变量）→ 用 $ENV_NAME"
+else
+    ENV_NAME="finesplat"
+    _ENV_WHY="未显式指定 → 用默认 finesplat（08 探针实测可复用）"
+fi
 export HISI_B200_CONDA_ENV="$ENV_NAME"
 PIP_INDEX="${HISI_B200_PIP_INDEX:-https://pypi.tuna.tsinghua.edu.cn/simple}"
 DRY="${HISI_B200_SETUP_DRY:-0}"
 REPO_2X="$HISI_B200_CODE_ROOT/2Xplat"
 
 echo "  ENV_NAME  : $ENV_NAME"
+echo "  取值来源  : $_ENV_WHY"
 echo "  PIP_INDEX : $PIP_INDEX"
 echo "  DRY       : $DRY"
 echo "  REPO_2X   : $REPO_2X"
@@ -101,7 +123,17 @@ if [ -z "$ENV_PREFIX" ]; then
         [ -x "$_c/bin/python" ] && { ENV_PREFIX="$_c"; break; }
     done
 fi
-[ -n "$ENV_PREFIX" ] || die "找不到 conda env '$ENV_NAME'（先跑 08_p_env_probe.sh 看有哪些 env）"
+if [ -z "$ENV_PREFIX" ]; then
+    bad "找不到 conda env '$ENV_NAME'"
+    echo "     → 当前 conda 有这些 env："
+    conda env list 2>/dev/null | tail -n +2 | sed 's/^/         /'
+    echo "     → 处置："
+    echo "        a) 先跑 08_p_env_probe.sh 看哪个 env 可复用（默认探 finesplat）"
+    echo "        b) 指定 env：HISI_B200_CONDA_ENV=<名字> bash yellow_hisi_b200/10_setup_env_2xplat.sh"
+    echo "        c) 或 HISI_B200_PROBE_ENV=<名字>（与 08 号同一个变量）"
+    echo "     ⚠️ 本脚本**不会建 env** —— 它只复用已有的（建 env 用已废弃的 10b）"
+    die "conda env '$ENV_NAME' 不存在"
+fi
 echo "  ENV_PREFIX: $ENV_PREFIX"
 PYBIN="$ENV_PREFIX/bin/python"
 echo "  python    : $("$PYBIN" -V 2>&1)"
