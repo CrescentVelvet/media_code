@@ -383,8 +383,8 @@ hr
 echo "🎉 HISI_B200_GATE_DONE —— 四道门全过，可以冒烟"
 echo
 echo "下一步："
-echo "  bash yellow_hisi_b200/05_smoke_200.sh   # 200 步实测 s/step 与显存峰值"
+echo "  bash yellow_hisi_b200/14_smoke_200.sh   # 200 步实测 s/step 与显存峰值"
 echo
 echo "⚠️ 起训前再确认两件事（脚本会自己打，但你要看）："
-echo "   ① 迁移产物路径与 05/06 号的 HISI_B200_MIGRATED_CKPT 一致"
-echo "   ② batch_size_per_gpu 由 05 号实测决定，别沿用配置里的 1 直接跑 85K"
+echo "   ① 迁移产物路径与 14/15 号的 HISI_B200_MIGRATED_CKPT 一致"
+echo "   ② batch 由 14 号实测决定；15 号的 HISI_B200_BATCH 不给默认值，必须显式传"

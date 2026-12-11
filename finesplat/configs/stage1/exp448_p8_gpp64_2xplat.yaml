@@ -1,0 +1,174 @@
+# 448² / patch=8 / gpp=64 / 10 视角自重建 —— **2Xplat 入口**（FineSplat Stage-1 起点）
+#
+# 方案：finesplat/ABLATION_448_P8_GPP64.md（v4 改线后）
+# 立项 2026-12-11。**本文件是机器无关的基线**，路径一律由调用方用
+# `key=value` CLI override 传入（2Xplat `init_config` 支持，见
+# `src/utils/init_utils.py::init_config` 的 `OmegaConf.from_cli`）。
+# 黄区入口见 `yellow_hisi_b200/05_smoke_200.sh` / `06_formal_85k.sh`。
+#
+# ============================================================================
+# 与 exp448_p8_10v.server.yaml 的关系：**不是同一路线，不要混用**
+# ============================================================================
+#   exp448_p8_10v.server.yaml  → MVP 路线（`model.mvp.MVPModel`，per-pixel xyz，
+#                                `train_stage3.py` 动态桶，起点 mvp.pt 转换产物）
+#   本文件                      → FineSplat/2Xplat 路线（`src.model.model.TwoExpertModel`，
+#                                `-m src.commands.train`，起点 stage1_224res.pt 迁移产物）
+#   两者 patch/gpp/高斯参数化完全不同（xyz 3 行 vs depth 1 + offset 2 行）。
+#
+# ============================================================================
+# 三个必须知道的实现约束（都在官方源码里核过）
+# ============================================================================
+#
+# 1) `grad_clip_norm` **必须存在**。`src/commands/train.py::clip_and_step` 无条件读
+#    `training_cfg.grad_clip_norm`，缺键 → AttributeError。官方 stage1.yaml 有 1.0。
+#
+# 2) **2Xplat 没有 `stop_steps`**。官方 `total_forward_steps = train_steps * grad_accum_steps`，
+#    `train_steps` 同时是 cosine horizon 和停机点。方案 §3.2.1 要求两者分离
+#    （horizon 120K / 停 85K），靠 `patches/2xplat_stop_steps.patch` 补。
+#    **不打这个补丁就别写 stop_steps**（写了不生效，训练会跑满 120K）。
+#
+# 3) `num_views: [10]` 需要 `_FRAME_DIST_BY_NUM_INPUTS` 里有 10。官方白名单只有
+#    {6,12,24,32}（`src/datasets/dynamic_dataset.py`），缺 10 → NotImplementedError
+#    → `BaseDataset.__getitem__` 重试 10 次后 RuntimeError。靠
+#    `patches/2xplat_numviews10.patch` 补。
+#
+# ============================================================================
+# scale_bias 为什么是 -6.9 而不是官方的 -5.5137
+# ============================================================================
+# 官方 stage1.yaml：`scale_bias: -5.5137  # -6.9 + ln(4)`，配 gpp=4 / stride=2，
+# 即 1 个高斯覆盖 2×2 像素 cell。ln(4) = ln(2)×2 是二维各放大 2 倍的补偿。
+# 本实验 gpp=64 → side=8 / stride=1，1 个高斯覆盖 1×1 像素 cell，**不需要补偿**。
+# 两条独立证据：① 上述几何推导；② MVP 原配方（per-pixel 布局，等价于本实验的
+# 每像素一个高斯）用的就是 `scale_bias: -6.9`
+# （见 exp448_p8_10v.server.yaml 的 `scale_bias` 注释引用的 train_stage1.yaml:24）。
+# ⚠️ 这是**推导值**，B 点（迁移未训练）评测若异常，应把 -6.9 与 -5.5137 各跑一次对照。
+#
+# `opacity_bias: 4.0` 保持官方值：它不随 gpp 变（2Xplat 侧是
+# `opacity[...,0] += bias` 后过 SH 再 sigmoid，opacity_degree=0 时
+# 初始 α = sigmoid(0.2820948 × bias) ≈ 0.756）。**不要套用 MVP 路线的 -2.0**
+# —— 那是「bias 加在 SH DC 系数上」的另一种参数化。
+
+model:
+  class_name: src.model.model.TwoExpertModel
+
+  dim1: 256
+  dim2: 512
+  dim3: 1024
+  num_register_tokens: 4
+  head_dim: 64
+  inter_multi: 4
+  qk_norm: true
+  stage1_nlayer: 2
+  stage2_nlayer: 4
+  stage3_nlayer: 8
+
+  # 10 视角：10 // group_size 必须整除（`_run_stage2_blocks` 的 rearrange "(b g v)"）。
+  # 官方 stage1.yaml 本来就是 2，**不是被迫变更**（与 MVP 路线不同）。
+  group_size: 2
+
+  patch_size: 8
+  # side = sqrt(64) = 8，stride = patch_size // side = 1
+  # 断言 `gaussian_side * gaussian_stride == patch_size`（patches/2xplat_stage1c_offset.patch）
+  gaussians_per_patch: 64
+  in_channels: 12
+
+  gaussians:
+    sh_degree: 1
+    opacity_degree: 0
+    near_plane: 0.01
+    far_plane: 1000000.0
+    scale_bias: -6.9
+    scale_max: -1.2
+    opacity_bias: 4.0
+    align_to_pixel: true
+    max_dist: 500.0
+
+  da_model_name: da3-giant
+  # 本实验彻底关掉 DA3（finesplat/11_known_camera_two_expert.py 覆盖
+  # `_build_geometry_modules` → pose_regressor = None），**这两个路径都不会被打开**：
+  #   da_model_weights_path → 只在官方 `_build_geometry_modules` 里用，已被覆盖
+  #   mvp_weights_path      → 指向 10 号迁移产物（外观分支起点）
+  # 留空字符串而不是删键，避免 `getattr(config.model, ..., None)` 拿到 None 后
+  # 走到 `if self.mvp_weights_path != ""` 的 None 比较分支。
+  da_model_weights_path: ""
+  mvp_weights_path: ""          # ← 必须由调用方 override 成迁移产物路径
+
+data:
+  data_path: ""                 # ← 必须 override：相机 json 绝对路径清单（不是 scene_id）
+  input_frame_select_type: uniform
+  # 与 input 同为 uniform ⇒ 两者索引数学等价（方案 §3.0.3 已核）。
+  # 官方是 random，那样 target/input 通常不是同一组帧，PSNR 口径不可解释。
+  target_frame_select_type: uniform
+  target_has_input: true
+  shuffle_input_prob: 0.0
+  # 倒序只改组顺序、不改组内成员（group_size=2），保留作增广。
+  # 断言必须用集合比较，见 04_gate_checks.sh。
+  reverse_input_prob: 0.5
+  # 2Xplat 原生支持（`dataset_utils.py::_resize_to_cover` + `_center_square_crop`，PIL LANCZOS）：
+  # 960×540 → scale=max(448/540, 448/960)=0.8296 → 796×448 → 中心裁 448²（横裁 174px）。
+  # **不需要 MVP 路线那套 square_crop 补丁**。
+  square_crop: true
+  scene_scale: 1.0
+  seed: 777
+  resize_h: 448
+  resize_w: 448
+
+training:
+  use_amp: true
+  use_tf32: true          # ⚠️ 2Xplat 的 train.py 硬编码 allow_tf32=False，此键不生效
+  amp_dtype: bf16
+
+  api_key_path: ""        # ← override；内容只需 `wandb: <非空>`（离线模式不鉴权）
+
+  # ---- 单桶：10 视角 / 10 目标 ----
+  num_views: [10]
+  target_views: [10]
+  res_dict:
+    - [448, 448]
+  # 448²/10v/200,704 高斯每视角，显存未知 → 先 1，由 05 冒烟实测决定能否 2。
+  # 官方 stage1.yaml 是 8 卡 × [4,2,1,1]（单桶 32 视角档 batch=1）。
+  batch_size_per_gpu: [1]
+
+  warmup: 0                # 官方 stage1.yaml 值（不是 MVP 路线的 3000）
+  weight_decay: 0.05
+  beta1: 0.9
+  beta2: 0.95
+  lr: 0.00002              # 官方 stage1.yaml 值（不是 MVP 路线的 2e-4）
+
+  # cosine horizon；实际停机点由 stop_steps 控制（需补丁）
+  train_steps: 120000
+  stop_steps: 85000
+
+  # 首次启动留空 → `ckpt_load_path = "" or checkpoint_dir` → 走空目录
+  # → 打印 "No checkpoint found" → 步数从 0 起（方案 §2.5 要的语义）。
+  # ⚠️ **不要**指向 10 号迁移产物：`auto_resume_job` 读 `checkpoint['model']`，
+  #    迁移产物只有 {"ema","step","_migration"} → KeyError，且那行不在 try 里。
+  #    迁移产物走 model.mvp_weights_path（`load_ckpt` 读 `ema`）。
+  resume_ckpt: ""
+  reset_training_state: true
+
+  checkpoint_dir: ""       # ← override
+  checkpoint_every: 5000
+  grad_accum_steps: 1
+  grad_checkpoint_every: 1
+  grad_clip_norm: 1.0      # ⚠️ 必须有（见头部第 1 条）
+
+  l2_loss_weight: 1.0
+  lpips_loss_weight: 0.0
+  perceptual_loss_weight: 0.2
+  # 注入 GT 相机后这三项恒为 0，但**必须显式设 0**：
+  # 权重非 0 时 `compute_relative_camera_loss` 仍会跑（invert_SE3 + V×V 矩阵乘），白耗算力。
+  trans_loss_weight: 0.0
+  rot_loss_weight: 0.0
+  intrinsics_loss_weight: 0.0
+
+  num_threads: 8
+  num_workers: 4
+  prefetch_factor: 2       # 官方是 8；单样本 20 张 448² float32 ≈ 48MB，8×4 workers 易吃满内存
+  print_every: 20
+
+  wandb_entity: stage1_repro
+  wandb_project: finesplat_stage1
+  wandb_group: stage1_repro
+  wandb_exp_name: exp448_p8_gpp64_10v
+  wandb_log_every: 50

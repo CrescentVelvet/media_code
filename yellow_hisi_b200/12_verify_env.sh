@@ -382,6 +382,37 @@ if tuple(sd["image_tokenizer.1.weight"].shape) != (256, 768):
     print(f"  ❌ tokenizer 形状 {tuple(sd['image_tokenizer.1.weight'].shape)} != (256,768)")
     raise SystemExit(1)
 print("  🎉 薄壳构造通过：DA3 已排除，外观 229 键，形状与 10 号迁移产物对齐")
+
+# ── 注册器自检：官方 train.py 用 class_name 字符串取类，薄壳必须能被取到 ──
+# 依据 src/commands/train.py::load_model：
+#   module_path, class_name = config.model.class_name.rsplit(".", 1)
+#   ModelClass = importlib.import_module(module_path).__dict__[class_name]
+# 11 号的类是 _make_class() 内部动态生成的，不在任何模块 __dict__ 里，
+# 所以必须由 12_register_known_camera_model.py 注册成模块属性。
+# 不验这一条，14/15 号跑起来会 ModuleNotFoundError。
+spec2 = importlib.util.spec_from_file_location(
+    "reg", os.path.join(fsdir, "12_register_known_camera_model.py"))
+reg = importlib.util.module_from_spec(spec2)
+spec2.loader.exec_module(reg)
+dotted = reg.register(repo, verbose=False)
+module_path, class_name = dotted.rsplit(".", 1)
+try:
+    Got = importlib.import_module(module_path).__dict__[class_name]
+except Exception as e:
+    print(f"  ❌ 官方取类路径失败: {type(e).__name__}: {e}")
+    raise SystemExit(1)
+if Got is not Model:
+    print(f"  ❌ 注册器取到的类与 11 号直接构造的不是同一个: {Got} vs {Model}")
+    raise SystemExit(1)
+import inspect as _insp
+if "pose_regressor = None" not in _insp.getsource(Got._build_geometry_modules):
+    print("  ❌ 注册的类没有覆盖 _build_geometry_modules —— DA3 仍会被构造")
+    raise SystemExit(1)
+if "predict_cameras" in _insp.getsource(Got.forward):
+    print("  ❌ 注册的类 forward 仍调 predict_cameras —— 位姿仍由 DA3 预测")
+    raise SystemExit(1)
+print(f"  ✅ 注册器自检通过：class_name = {dotted}")
+print("     官方 importlib.import_module 能取到，且确认覆盖了 geometry/forward")
 PY
 
 # ════════════════════════════════════════════════════════════
@@ -390,7 +421,8 @@ hr
 echo "🎉 HISI_B200_VERIFY_DONE"
 echo
 echo "下一步："
-echo "  bash yellow_hisi_b200/13_gate_checks.sh   # 迁移产物 + 数据清单 + 自一致 三道硬门"
+echo "  bash yellow_hisi_b200/13_gate_checks.sh   # 迁移产物 + 数据清单 + 自一致 四道硬门"
+echo "  bash yellow_hisi_b200/14_smoke_200.sh     # 200 步冒烟（测 s/step 与显存峰值）"
 echo
 echo "⚠️ 若第 2 节报 arch 不匹配，别改 TORCH_CUDA_ARCH_LIST 硬试 ——"
-echo "   那是编译期目标，10.0 是对的；先看 01 号的 nvcc 是否真 >= 12.8。"
+echo "   那是编译期目标，10.0 是对的；先看 10 号的 nvcc 是否真 >= 12.8。"

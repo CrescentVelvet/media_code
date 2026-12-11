@@ -1,0 +1,29 @@
+diff --git a/src/model/model.py b/src/model/model.py
+index 352d976..9476261 100644
+--- a/src/model/model.py
++++ b/src/model/model.py
+@@ -842,7 +842,23 @@ class TwoExpertModel(nn.Module):
+             # under "model" (and "ema"); unwrap when the decoder key is absent.
+             if "gaussian_decoder.1.weight" not in state_dict and "model" in checkpoint:
+                 state_dict = checkpoint["model"]
+-            state_dict = self._expand_gaussian_head(state_dict)
++            # [exp448-loadckpt] 构造期只做「形状对齐」，**不做 layout 转换**。
++            # 理由：本实验的 mvp_weights_path 指向 10 号迁移产物，它**已经是**
++            # depth+image_offset 布局。若交给 _expand_gaussian_head：
++            #   ① `image_offset and w.shape == ...` 因产物缺 _image_offset_version
++            #      而 image_offset=False → 短路，**shape 检查根本不执行**；
++            #   ② 1472 % 23 == 0、side_old=8、8 % 8 == 0 → 循环正常 break；
++            #   ③ k=1 时 rearrange+mean 是 no-op，但 split(..., [3, C, ...]) 把
++            #      [depth, off_x, off_y] 当 xyz 三行 → depth 被三者平均、offset 清零。
++            # ⇒ **权重静默损坏，不报错**。真正的加载交给 load_ckpt
++            #    （train.py::load_model 紧接着调 model.load_ckpt(mvp_weights_path)，
++            #     它直接读 ema、不做转换）。这里只留形状预检，让不符时构造期就报。
++            _hw = state_dict.get("gaussian_decoder.1.weight")
++            if _hw is not None and tuple(_hw.shape) != tuple(
++                    self.gaussian_decoder[1].weight.shape):
++                print(f"[exp448-loadckpt] head {tuple(_hw.shape)} != 模型 "
++                      f"{tuple(self.gaussian_decoder[1].weight.shape)}"
++                      f" —— 不走 _expand_gaussian_head，交给 load_ckpt")
+             result = self.load_state_dict(state_dict, strict=False)
+             # print(f"{result.missing_keys} missing keys")
+             # print(f"{result.unexpected_keys} unexpected keys")

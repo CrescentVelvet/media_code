@@ -1,0 +1,318 @@
+#!/usr/bin/env bash
+# 14_smoke_200.sh —— 黄区 B200：448²/p8/gpp64/10v 的 **200 步冒烟**（唯一目的：测未知量）
+#
+# 🔒 AI 无法接触这台机器。峰哥手动执行，输出贴回来。
+#    实时故障排查优先在服务器上输入 `codeagent`（黄区本地 AI）。
+#
+# ════════════════════════════════════════════════════════════════
+# 为什么必须先冒烟
+# ════════════════════════════════════════════════════════════════
+#   方案 §5.3 的两项最大未知**区间太宽**：3~6 s/step、85K 步 70~142h（差 2 倍）。
+#   而且 `batch_size_per_gpu` 该取 1 还是 2 **完全取决于实测显存**。
+#   200 步就能把这两个数字钉死，成本约 20~40 分钟。
+#
+#   ⚠️ B200 是 sm_100 / 192 GB，**H100 的 batch 与显存数值不可照搬**
+#     （AGENTS.md §11.5）。1-a 在 H100 上 8 卡 dmon 峰值 58.1 GiB，但那含
+#     stage3 的 32v×6400 token attention；本实验是 10v×2000 token 级，
+#     两项方向相反，**净结果无法先验判断**。
+#
+# ════════════════════════════════════════════════════════════════
+# 本脚本测什么（判定看这四项）
+# ════════════════════════════════════════════════════════════════
+#   ① 显存峰值 → 决定 batch 能否从 1 提到 2
+#   ② s/step 中位数 → 回填方案 §5.3、推算 85K 墙钟
+#   ③ 无 OOM / 无 NaN / 无 Inf（官方对 NaN/Inf 只跳步不报错，必须自己查）
+#   ④ 前若干步的 loss / psnr 量级（**诊断项，不作硬门**：结构变了，量级本就不可预期）
+#
+# ════════════════════════════════════════════════════════════════
+# ⚠️ 三个「不」字
+# ════════════════════════════════════════════════════════════════
+#   · **不产出可交付权重**：stop_steps=200，checkpoint 落在 smoke 专用目录
+#   · **不覆盖正式 checkpoint_dir**：用 HISI_B200_SMOKE_CKPT_DIR，缺省在 OUT_DIR 下
+#   · **不删任何东西**：冒烟产物留着供排查（README §5「检查点只增不删」）
+#
+# ════════════════════════════════════════════════════════════════
+# 用法
+# ════════════════════════════════════════════════════════════════
+#   bash yellow_hisi_b200/14_smoke_200.sh 2>&1 | tee ~/smoke_$(date +%Y%m%d_%H%M).log
+#
+#   变量（都可 export 覆盖）：
+#     HISI_B200_DATA_LIST      ⚠️ 必须（13 号门 3 已验过格式）
+#     HISI_B200_GPUS           默认 4,5   ← 卡号会变，只放这里
+#     HISI_B200_SMOKE_STEPS    默认 200
+#     HISI_B200_SMOKE_BATCH    默认 1     ← 探显存上限时改成 2 再跑一遍
+#     HISI_B200_OUT_DIR        默认 $MODEL_DIR/exp448_smoke
+#
+#   跑完把「SMOKE 汇总」那一段贴回来。
+set -o pipefail
+# ⚠️ 不要 set -e / set -u：conda activate 的钩子会引用未定义变量导致静默退出。
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MC_DIR="$(dirname "$SCRIPT_DIR")"
+FS_DIR="$MC_DIR/finesplat"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/_paths.sh"
+
+hr()  { printf '%s\n' "────────────────────────────────────────────────────────────"; }
+ok()  { echo "  ✅ $*"; }
+warn(){ echo "  ⚠️  $*"; }
+bad() { echo "  ❌ $*"; }
+die() { echo; echo "❌ 终止: $*"; echo "   把上面整段贴回给 AI"; exit 1; }
+
+echo "🚀 [14] 黄区 B200 200 步冒烟  $(date '+%Y-%m-%d %H:%M:%S %Z')"
+hr
+echo "  HEAD    : $(git -C "$MC_DIR" rev-parse HEAD 2>/dev/null || echo FAILED)"
+echo "  commit  : $(git -C "$MC_DIR" log --oneline -1 2>/dev/null || echo FAILED)"
+_dirty=$(git -C "$MC_DIR" status --porcelain 2>/dev/null | wc -l)
+[ "${_dirty:-0}" -gt 0 ] && warn "工作区有 $_dirty 处未提交改动 —— 跑的不是干净版本，结论不可归因"
+hr
+
+# ════════════════════════════════════════════════════════════
+echo
+echo "## 0. 必填变量与前置"
+: "${HISI_B200_DATA_LIST:?❌ 请设置 HISI_B200_DATA_LIST（相机 json 绝对路径清单；13 号门 3 已验格式）}"
+
+REPO_2X="$HISI_B200_CODE_ROOT/2Xplat"
+SRC_CKPT="$HISI_B200_MODEL_DIR/stage1_224res.pt"
+MIG_CKPT="${HISI_B200_MIGRATED_CKPT:-$HISI_B200_MODEL_DIR/exp448/stage1_448_p8_gpp64.pt}"
+DATA_LIST="$HISI_B200_DATA_LIST"
+CFG_SRC="$FS_DIR/configs/stage1/exp448_p8_gpp64_2xplat.yaml"
+GPUS="${HISI_B200_GPUS:-4,5}"
+STEPS="${HISI_B200_SMOKE_STEPS:-200}"
+BATCH="${HISI_B200_SMOKE_BATCH:-1}"
+OUT_DIR="${HISI_B200_OUT_DIR:-$HISI_B200_MODEL_DIR/exp448_smoke}"
+CKPT_DIR="${HISI_B200_SMOKE_CKPT_DIR:-$OUT_DIR/ckpt_smoke}"
+LOG_DIR="$OUT_DIR/logs"
+DMON_DIR="$OUT_DIR/dmon"
+YAML_OUT="$OUT_DIR/yaml/exp448_smoke.yaml"
+
+# 卡号 → torchrun 的 nproc 与 CUDA_VISIBLE_DEVICES
+# ⚠️ VIS=none（实测）⇒ 物理编号即程序内编号；设了 CUDA_VISIBLE_DEVICES 后程序内是 0..N-1
+NPROC=$(echo "$GPUS" | tr ',' '\n' | grep -c .)
+
+echo "  REPO_2X   : $REPO_2X"
+echo "  SRC_CKPT  : $SRC_CKPT"
+echo "  MIG_CKPT  : $MIG_CKPT"
+echo "  DATA_LIST : $DATA_LIST"
+echo "  CFG_SRC   : $CFG_SRC"
+echo "  GPU       : $GPUS  → nproc_per_node=$NPROC"
+echo "  STEPS     : $STEPS   BATCH/gpu: $BATCH  → 有效 batch = $((NPROC * BATCH))"
+echo "  OUT_DIR   : $OUT_DIR"
+echo "  CKPT_DIR  : $CKPT_DIR"
+echo "  ⚠️ 有效 batch 与官方 8 卡×[4,2,1,1] 的差异必须在报告里写明（方案 §3.2 硬伤）"
+
+# ── 先检查输入，再建输出目录（README §4.3）
+[ -f "$REPO_2X/src/model/model.py" ] || die "缺 2Xplat 仓（先跑 05_p → 10 → 11）"
+[ -f "$SRC_CKPT" ] || die "缺源权重 $SRC_CKPT"
+[ -f "$MIG_CKPT" ] || die "缺迁移产物 $MIG_CKPT（先跑 13_gate_checks.sh，它会生成）"
+[ -f "$CFG_SRC" ] || die "缺配置 $CFG_SRC"
+[ -f "$DATA_LIST" ] || die "缺数据清单 $DATA_LIST"
+for _f in 13_exp448_train.py 12_register_known_camera_model.py \
+          11_known_camera_two_expert.py 10_migrate_stage1_p4_to_p8.py; do
+    [ -f "$FS_DIR/$_f" ] || die "缺 $FS_DIR/$_f（media_code 仓不完整？push 前先确认已 commit）"
+done
+ok "输入齐"
+
+# ── 补丁复核（13 号已验，这里再确认一次：补丁掉了会静默走偏）
+for _pair in "src/model/model.py|\[stage1c\]|offset 布局" \
+             "src/commands/train.py|exp448-stop|stop_steps" \
+             "src/datasets/dynamic_dataset.py|exp448-v10|10 视角窗口" \
+             "src/model/model.py|exp448-loadckpt|构造期不做 layout 转换"; do
+    _f="${_pair%%|*}"; _rest="${_pair#*|}"; _m="${_rest%%|*}"; _label="${_rest#*|}"
+    grep -q "$_m" "$REPO_2X/$_f" 2>/dev/null \
+        || die "补丁未打：$_label（$_f）。重跑 11_fetch_repos_weights.sh"
+done
+if grep -qE '^\s+state_dict = self\._expand_gaussian_head\(state_dict\)\s*$' \
+        "$REPO_2X/src/model/model.py"; then
+    die "构造期仍调 _expand_gaussian_head —— 迁移产物会被静默损坏。重跑 11"
+fi
+ok "四个补丁在位"
+
+# ── VGG19 权重（perceptual_loss_weight=0.2 的隐式依赖，11 号已预置）
+MAT="$REPO_2X/pretrained_weights/imagenet-vgg-verydeep-19.mat"
+NO_PERC=0
+if [ -f "$MAT" ]; then
+    _msz=$(stat -c %s "$MAT" 2>/dev/null || echo 0)
+    if [ "$_msz" -gt 100000000 ]; then
+        ok "VGG19 权重在位 ($((_msz / 1024 / 1024)) MiB)"
+    else
+        die "$MAT 只有 $_msz 字节 —— 是坏文件，官方 loadmat 会报无关错误。重跑 11"
+    fi
+else
+    bad "缺 $MAT"
+    echo "     → perceptual_loss_weight=0.2 会让 LossComputer 构造期自己 wget vlfeat.org"
+    echo "        （实测不通），失败不抛异常、只留坏文件，到 scipy.io.loadmat 才炸"
+    echo "     → 处置二选一（都要贴回告诉我）："
+    echo "        a) 把 548MB 的 .mat 放到 \$HISI_B200_STAGE_SRC 后重跑 05_p_stage.sh + 11"
+    echo "        b) 设 HISI_B200_NO_PERCEPTUAL=1 —— **这是改配方**（官方是 0.2），报告必须写明"
+    if [ "${HISI_B200_NO_PERCEPTUAL:-0}" = "1" ]; then
+        warn "HISI_B200_NO_PERCEPTUAL=1 → perceptual_loss_weight 强制 0（**偏离官方配方**）"
+        NO_PERC=1
+    else
+        die "VGG19 权重缺失（未设 HISI_B200_NO_PERCEPTUAL=1）"
+    fi
+fi
+
+source "$SCRIPT_DIR/_conda.sh"
+hq_conda_activate "$HISI_B200_CONDA_ENV" \
+    || die "activate $HISI_B200_CONDA_ENV 失败（conda 前缀：$(hq_conda_prefix)）"
+echo "  python    : $(python -V 2>&1) @ $(command -v python)"
+
+# ════════════════════════════════════════════════════════════
+echo
+echo "## 1. 生成冒烟 yaml（源=实验配置，只改路径与步数）"
+# ⚠️ 不手写 yaml：源配置已过 01g 的 58 项断言，改动越少越不容易漏。
+mkdir -p "$LOG_DIR" "$DMON_DIR" "$(dirname "$YAML_OUT")" "$CKPT_DIR" || die "建输出目录失败"
+
+python - "$CFG_SRC" "$YAML_OUT" "$DATA_LIST" "$MIG_CKPT" "$CKPT_DIR" "$STEPS" "$BATCH" \
+          "${NO_PERC:-0}" <<'PY' || die "生成冒烟 yaml 失败"
+import re, sys
+
+src, dst, data_list, mig, ckpt, steps, batch, no_perc = sys.argv[1:9]
+txt = open(src, encoding="utf-8").read()
+
+def setk(t, key, val):
+    new, n = re.subn(rf"(?m)^(\s*{key}:\s*).*$", lambda m: m.group(1) + str(val), t)
+    if n != 1:
+        raise SystemExit(f"键 {key} 期望出现 1 次，实际 {n} 次 —— 源配置结构变了？")
+    return new
+
+# 路径三项
+txt = setk(txt, "data_path", f'"{data_list}"')
+txt = setk(txt, "mvp_weights_path", f'"{mig}"')
+txt = setk(txt, "checkpoint_dir", f'"{ckpt}"')
+txt = setk(txt, "api_key_path", '""')          # 13_exp448_train.py 会建占位
+# class_name 必须是注册后的薄壳（13 号会打印这个值）
+txt = setk(txt, "class_name", '"src.commands.exp448_entry.KnownCameraTwoExpert"')
+# 冒烟：stop_steps 压到 STEPS；**train_steps 保持 120000**
+# ⚠️ train_steps 是 cosine horizon，改它会改 lr 曲线形状 → 与正式训练不可比
+txt = setk(txt, "stop_steps", steps)
+# batch：冒烟要探显存，允许覆盖
+txt = setk(txt, "batch_size_per_gpu", f"[{batch}]")
+if no_perc == "1":
+    txt = setk(txt, "perceptual_loss_weight", "0.0")
+
+open(dst, "w", encoding="utf-8", newline="\n").write(txt)
+print(f"  ✅ 已写 {dst}")
+print(f"     data_path          = {data_list}")
+print(f"     mvp_weights_path   = {mig}")
+print(f"     checkpoint_dir     = {ckpt}")
+print(f"     class_name         = src.commands.exp448_entry.KnownCameraTwoExpert")
+print(f"     stop_steps         = {steps}   train_steps = 120000（cosine horizon 未改）")
+print(f"     batch_size_per_gpu = [{batch}]")
+if no_perc == "1":
+    print("     perceptual_loss_weight = 0.0  ⚠️ 偏离官方 0.2")
+PY
+
+# ── 生成后再跑一次断言（防 setk 把值写坏）
+python "$FS_DIR/01g_check_exp448_2xplat_config.py" --config "$YAML_OUT" --quiet \
+    || die "冒烟 yaml 未通过 58 项断言 —— setk 写坏了某项，别硬跑"
+
+# ════════════════════════════════════════════════════════════
+echo
+echo "## 2. 显存采样器（dmon，5 秒一采）"
+# nvidia-smi dmon 的 hbm 列是 MiB；只采我们用的卡
+DMON_CSV="$DMON_DIR/smoke_$(date +%Y%m%d_%H%M).csv"
+nvidia-smi dmon -s um -d 5 -f "$DMON_CSV" -i "$GPUS" >/dev/null 2>&1 &
+DMON_PID=$!
+echo "  dmon PID=$DMON_PID → $DMON_CSV"
+# ⚠️ 退出时必须收掉采样器，否则会一直挂着
+cleanup() {
+    if [ -n "${DMON_PID:-}" ] && kill -0 "$DMON_PID" 2>/dev/null; then
+        kill "$DMON_PID" 2>/dev/null || true
+        echo "  (dmon 已停)"
+    fi
+}
+trap cleanup EXIT INT TERM
+
+# ════════════════════════════════════════════════════════════
+echo
+echo "## 3. 启动训练（$NPROC 卡 × batch $BATCH × $STEPS 步）"
+LOG="$LOG_DIR/smoke_$(date +%Y%m%d_%H%M).log"
+echo "  日志: $LOG"
+echo "  CUDA_VISIBLE_DEVICES=$GPUS  nproc_per_node=$NPROC"
+echo "  ⚠️ 官方 init_wandb_and_backup 会 dump config + 备份 src/utils/ 到 checkpoint_dir"
+
+# 环境：钉 arch（gsplat 已编好，这里只是防 JIT 二次编译用错架构）
+export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-10.0}"
+export HISI_B200_EXP448_REPO="$REPO_2X"
+# ⚠️ 上行被阻断 → 必须 offline（13 号也会 setdefault，这里显式设，双保险）
+export WANDB_MODE=offline
+export WANDB_SILENT=true
+export CUDA_VISIBLE_DEVICES="$GPUS"
+# 官方 init_distributed 读 RANK/WORLD_SIZE/LOCAL_RANK（torchrun 提供）
+# NCCL 调试：真出问题时有信息可看
+export NCCL_DEBUG="${NCCL_DEBUG:-WARN}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
+
+_T0=$(date +%s)
+# 13 号必须在仓根跑（官方按相对路径找 pretrained_weights/）；它自己会 chdir
+cd "$REPO_2X" || die "cd $REPO_2X 失败"
+torchrun --nproc_per_node "$NPROC" --nnodes 1 \
+    "$FS_DIR/13_exp448_train.py" \
+    --repo "$REPO_2X" \
+    --config "$YAML_OUT" \
+    2>&1 | tee "$LOG"
+_RC=${PIPESTATUS[0]}
+_T1=$(date +%s)
+echo
+echo "  训练退出码 = $_RC   墙钟 = $((_T1 - _T0)) 秒"
+
+# ════════════════════════════════════════════════════════════
+echo
+echo "## 4. SMOKE 汇总（把这一段贴回来）"
+hr
+# ① 显存峰值：dmon 的 hbm 列（MiB）
+GMEM=$(awk -F',' 'NR>1 && $1+0>=1 {gsub(/ /,"",$NF); if ($NF+0>m) m=$NF+0} END{print m}' \
+       "$DMON_CSV" 2>/dev/null)
+echo "  ① 显存峰值(dmon hbm 最大) = ${GMEM:-取不到} MiB"
+[ -n "${GMEM:-}" ] && awk -v m="$GMEM" 'BEGIN{printf "     ≈ %.1f GiB / 卡（192 GB 标称，HGX 实配约 180 GB）\n", m/1024}'
+
+# ② s/step：官方 log_to_console 打 "Iter time: X.XXs"
+echo "  ② s/step（官方打印 Iter time）:"
+grep -oE 'Iter time: [0-9.]+s' "$LOG" 2>/dev/null | awk '{print $3}' | sed 's/s$//' \
+  | sort -n | awk '{a[NR]=$1; s+=$1} END{
+      if (NR==0) {print "     取不到（训练没跑到打印步数？）"; exit}
+      printf "     样本 %d  最小 %.2f  中位 %.2f  最大 %.2f  均值 %.2f\n", NR, a[1], a[int((NR+1)/2)], a[NR], s/NR
+      printf "     → 85K 步墙钟预估 ≈ %.1f h（按中位数，2 卡口径）\n", a[int((NR+1)/2)]*85000/3600
+    }'
+
+# ③ NaN / Inf / OOM
+echo "  ③ 异常检查:"
+_nan=$(grep -c 'NaN or Inf loss' "$LOG" 2>/dev/null || echo 0)
+_oom=$(grep -ci 'out of memory\|CUDA out of memory' "$LOG" 2>/dev/null || echo 0)
+_nk=$(grep -ci 'no kernel image\|invalid device function' "$LOG" 2>/dev/null || echo 0)
+echo "     NaN/Inf 跳步 = $_nan   OOM = $_oom   arch 不匹配 = $_nk"
+[ "$_nan" -gt 0 ] && warn "有 $_nan 次 NaN/Inf 跳步（官方只跳步不报错，必须看）"
+[ "$_oom" -gt 0 ] && bad "发生 OOM → batch=$BATCH 在本机不可行，见方案 §5.2（只能降 batch）"
+[ "$_nk" -gt 0 ]  && bad "arch 不匹配 → gsplat 不是为 sm_100 编的，重跑 10（它钉 TORCH_CUDA_ARCH_LIST=10.0）"
+
+# ④ loss / psnr 量级（诊断项，不作硬门）
+echo "  ④ loss / psnr 轨迹（诊断，不作硬门）:"
+grep -oE 'Forward step: *[0-9]+.*' "$LOG" 2>/dev/null | head -3 | sed 's/^/     /'
+echo "     ..."
+grep -oE 'Forward step: *[0-9]+.*' "$LOG" 2>/dev/null | tail -3 | sed 's/^/     /'
+echo "     ⚠️ 结构变了（p4→p8、gpp4→64），首步 loss 量级本就不可预期，别当失败判据"
+
+# ⑤ 权重加载确认（方案 §2.5：看逐键核验，不看步数）
+echo "  ⑤ 权重加载确认:"
+grep -E 'Loaded MVP appearance weights|Loaded 2Xplat checkpoint|exp448-loadckpt' "$LOG" 2>/dev/null \
+    | head -3 | sed 's/^/     /' || echo "     （没看到加载日志 → 必须查）"
+echo "     ⚠️ 步数从 0 起是**设计如此**（reset_training_state=true），不是加载失败"
+
+# ⑥ 产物
+echo "  ⑥ 产物:"
+echo "     ckpt: $(ls -1 "$CKPT_DIR"/*.pt 2>/dev/null | wc -l) 个 → $CKPT_DIR"
+echo "     日志: $LOG"
+echo "     dmon: $DMON_CSV"
+hr
+if [ "$_RC" -ne 0 ]; then
+    echo "❌ 训练退出码 $_RC ≠ 0 —— 贴回上面整段 + 日志尾部 50 行"
+    exit "$_RC"
+fi
+echo "🎉 HISI_B200_SMOKE_DONE"
+echo
+echo "下一步（先看上面 ①② 再决定）："
+echo "  · 显存有余（峰值 < 60% 卡容量）→ HISI_B200_SMOKE_BATCH=2 再跑一遍本脚本对比"
+echo "  · 数字满意 → bash yellow_hisi_b200/15_formal_85k.sh"
+echo "  · ⚠️ 报告必须写明「有效 batch = $((NPROC * BATCH))，官方为 64（8 卡 × [4,2,1,1]）」"

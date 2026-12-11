@@ -1,0 +1,43 @@
+diff --git a/src/commands/train.py b/src/commands/train.py
+index cb2111c..7949f16 100644
+--- a/src/commands/train.py
++++ b/src/commands/train.py
+@@ -230,7 +230,22 @@ def main() -> None:
+ 
+     param_update_steps = config.training.train_steps
+     grad_accum_steps = config.training.grad_accum_steps
+-    total_forward_steps = param_update_steps * grad_accum_steps
++    # [exp448-stop] train_steps 只做 cosine horizon；stop_steps 才是停机点。
++    # 官方没有 stop_steps：写进 yaml 也不会生效，训练会跑满 horizon。
++    _stop = config.training.get("stop_steps", None)
++    if _stop is None:
++        _stop = param_update_steps
++    _stop = int(_stop)
++    if _stop > param_update_steps:
++        raise RuntimeError(
++            f"[exp448-stop] stop_steps={_stop} > train_steps={param_update_steps}："
++            "停机点不能超过 cosine horizon"
++        )
++    if _stop != param_update_steps:
++        print_rank0(
++            f"[exp448-stop] cosine horizon={param_update_steps}，停机点 stop_steps={_stop}"
++        )
++    total_forward_steps = _stop * grad_accum_steps
+ 
+     model, ema = load_model(config, ddp_info.device)
+ 
+diff --git a/src/datasets/dynamic_dataset.py b/src/datasets/dynamic_dataset.py
+index ae1c8ef..9aed462 100644
+--- a/src/datasets/dynamic_dataset.py
++++ b/src/datasets/dynamic_dataset.py
+@@ -26,6 +26,10 @@ _FRAME_DIST_BY_NUM_INPUTS: dict[int, tuple[int, int]] = {
+     12: (50,  100),
+     24: (100, 150),
+     32: (150, 200),
++    # [exp448-v10] 448²/10 视角自重建实验用。区间按相邻两档线性内插
++    # （6→(30,50)、12→(50,100)），**不是官方实测值**。
++    # ⚠️ 后续若要比较不同视角数的窗口效应，这里必须标为「内插设定」。
++    10: (40,  75),
+ }
+ 
+ 

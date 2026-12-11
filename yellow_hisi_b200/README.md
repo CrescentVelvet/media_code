@@ -272,8 +272,8 @@ push/pull 是唯一通道 ⇒ **代码必须先 commit**。入口第一件事打
 
 | 段 | 编号 | 性质 | 要不要贴回结果 |
 |---|---|---|---|
-| **探针类** | `00_p_*` `01_p_*` `02_p_*` `03_p_*` `04_p_*` `05_p_*` | 只读探测/搬运，判定环境 | ✅ 贴一行 `VERDICT` / `STAGE` 短码 |
-| **实操类** | `10_*` `11_*` `12_*` `13_*` | 会改环境/占 GPU | ⚠️ 出错才贴，正常不用 |
+| **探针类** | `00_p_*` ~ `06_p_*` | 只读探测/搬运，判定环境与数据口径 | ✅ 贴一行 `VERDICT` / `STAGE` / `TFM` 短码 |
+| **实操类** | `10_*` ~ `15_*` | 会改环境/占 GPU/起训练 | ⚠️ 出错才贴，正常不用 |
 
 `_p_` = probe，**探针类一律只读**，不建 env、不装包、不写业务文件。
 
@@ -285,15 +285,20 @@ push/pull 是唯一通道 ⇒ **代码必须先 commit**。入口第一件事打
 | `03_p_conda_cuda.sh` | 查 conda 能否装 CUDA ≥ 12.8 | 无（自动找 conda） |
 | `04_p_gaps.sh` | **建环境前最后一轮**：pypi 镜像 / vlfeat / codeload / gcc+glibc | 无 |
 | `05_p_stage.sh` | **手动资源归位**：识别文件→剥目录→复制到落点→校验 | 资源已传到 `~/w00950754/dataset` |
+| `06_p_transforms.sh` | **判 `transforms.json` 口径**（换基公式对不对得上） | 数据已在盘上 |
 | `10_setup_env_2xplat.sh` | 建 env + 装 CUDA + 编 gsplat | 04 确认无阻断 |
 | `11_fetch_repos_weights.sh` | 给 2Xplat 打补丁 + 下 Stage-1 权重 | 10 完成 |
-| `12_verify_env.sh` | **真跑 sm_100 kernel**（占 GPU） | 11 完成 |
+| `12_verify_env.sh` | **真跑 sm_100 kernel**（占 GPU）+ 薄壳注册自检 | 11 完成 |
 | `13_gate_checks.sh` | 起训前四道硬门 | 12 完成 |
+| `14_smoke_200.sh` | **200 步冒烟**：测 s/step 与显存峰值（占 GPU） | 13 全过 |
+| `15_formal_85k.sh` | 正式 85K 训练（占 GPU，数小时~数天） | 14 定下 batch |
 
-执行链：`00_p → 01_p → 02_p → 03_p → 04_p`（摸清环境）→ `05_p`（手动资源归位）→ `10 → 11 → 12 → 13`（建环境到可起训）。
+执行链：`00_p → 01_p → 02_p → 03_p → 04_p`（摸清环境）→ `05_p`（手动资源归位）→ `10 → 11 → 12 → 13`（建环境到可起训）→ `14`（冒烟定 batch）→ `15`（正式）。
+**`06_p_transforms.sh` 与环境无关**，数据一到就能跑，建议先跑（它决定 23c 能不能直接转）。
 
-> ⚠️ `12_verify_env.sh` 与 `13_gate_checks.sh` 会**占 GPU**，跑之前先确认卡是空闲的。
+> ⚠️ `12` / `13` / `14` / `15` 会**占 GPU**，跑之前先确认卡是空闲的。
 > ✅ 所有脚本**都不用手动 `source conda.sh`**（经 `_conda.sh` 自动找 conda）。
+> ✅ 路径**都不用手动 export**（经 `_paths.sh` 给本机默认值，已设的变量不覆盖）。
 
 ### 6.0.1 现在还剩什么要测？（2026-12-11 状态）
 
@@ -371,7 +376,7 @@ bash yellow_hisi_b200/04_p_gaps.sh
 
 ---
 
----
+## 6A. 探针实测记录（按轮次）
 
 ### 6.0 全量自检 `00_p_precheck.sh`
 
@@ -751,6 +756,113 @@ ls "$HISI_B200_MODEL_DIR/stage1_224res.pt"
 
 > ⚠️ **10 号会先卸载 env 里已有的 gsplat**（如 `finesplat` 那种 PyPI 版 1.4.0），
 > 否则 pip 可能因版本号更高而跳过覆盖 → fork 没装上，到 `12` 号真跑才报 `no kernel image`。
+
+### 6.7 数据口径探针 `06_p_transforms.sh`（**跑 23c 之前必须先跑**）
+
+```bash
+bash yellow_hisi_b200/06_p_transforms.sh
+# TFM: NS=… M23=… DIFF=… BEST=… AT=… SC=… W=…
+```
+
+**为什么必须先判**：`finesplat/23c_prepare_dl3dv_dir.py` 的换基公式
+`w2c = inv(A4 @ transform_matrix @ C_FLIP)` 里，`A4`/`C_FLIP` 是
+**硬编码常量**（`23_prepare_dl3dv.py:73-76`），只在 480P 官方 fixture 上逐位对拍过。
+但 DL3DV 目录至少有两种布局，`transform_matrix` 的坐标系约定可能不同：
+
+| 布局 | 特征 | 换基该用 |
+|---|---|---|
+| 带 `applied_transform`（23 号对拍过的口径） | `AT=present` | `A4@T@C` ✅ 直接转 |
+| nerfstudio 原生 OpenGL | `AT=absent` | `T@C` —— **23c 不能直接用** |
+
+⚠️ **写错不报错**：23 号 docstring 第 4 条已记过 —— `C` 漏掉会让每个相机
+朝向反 180°（前景 z 全负）→ 图像模糊/重影，**但不抛异常**。
+
+| 字段 | 含义 | 我要看的 |
+|---|---|---|
+| `NS=` | 抽样场景数 | > 0，否则看 `FAIL=` |
+| `M23=` | 判定「与 23 号口径一致」的场景数 | 全部场景都该是 M23 |
+| `DIFF=` | **口径不同**的场景数 | 🔴 > 0 则不能直接转，需先改换基公式 |
+| `BEST=` | 枚举 4 种换基组合里得分最高的 | `A4@T@C` ✅；其它值说明口径不同 |
+| `AT=` | `applied_transform` 存在性 | `present` / `absent` |
+| `SC=` | `transforms.w` ÷ 实际图片宽 | `23c --scale` 必须显式给这个值 |
+| `W=` | 警告码 | `DIFF_FROM_23` / `REFL`（det<0）/ `SCALE_NONINT` / `NO_IMG_DIR` |
+| `FAIL=` | 硬失败 | `no_data_root` / `no_transforms` / `parse_error` |
+
+判据是三个独立证据：`applied_transform` 是否等于 `[[0,1,0],[1,0,0],[0,0,-1]]`、
+旋转是否正交（det=+1）、以及**枚举 4 种换基组合后哪种给出「相机朝向场景内部」**
+（单个矩阵本身区分不出 OpenGL 与 OpenCV，两者只差一个 `diag(1,-1,-1)`，必须联合轨迹判定）。
+
+详细日志在 `/tmp/hisi_b200_tfm.log`。
+
+> ✅ 本探针已在**合成数据上自测**：23 号口径 → `BEST=A4@T@C`；
+> OpenGL 原生 → `BEST=T@C W=DIFF_FROM_23`；另测了无数据根 / 空 frames /
+> 非 4×4 矩阵 / det<0 / scale 非整数 五种边界，均能正确报出。
+
+---
+
+### 6.8 起训脚本 `14_smoke_200.sh` / `15_formal_85k.sh`（薄壳，调用 `finesplat/13_exp448_train.py`）
+
+两个都是**薄壳**：只做「路径解析 + 生成 yaml + 起 torchrun + 汇总」，
+训练本体是 `finesplat/13_exp448_train.py`（算法侧通用入口，换机器也能跑）。
+
+```bash
+# 冒烟：测 s/step 与显存峰值（唯一目的就是把方案 §5.3 的宽区间钉死）
+HISI_B200_DATA_LIST=/path/list.txt bash yellow_hisi_b200/14_smoke_200.sh
+
+# 正式：batch 必须显式传（不给默认值，防止没跑冒烟就跑 85K）
+HISI_B200_DATA_LIST=/path/list.txt HISI_B200_BATCH=2 HISI_B200_GPUS=4,5 \
+  bash yellow_hisi_b200/15_formal_85k.sh
+```
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `HISI_B200_DATA_LIST` | ⚠️ 必须 | 相机 json 绝对路径清单（13 号门 3 已验格式） |
+| `HISI_B200_GPUS` | `4,5` | **卡号只放这里**，不进脚本/配置 |
+| `HISI_B200_BATCH` | ⚠️ 15 号必须 | 每卡 batch；由 14 号实测决定 |
+| `HISI_B200_SMOKE_STEPS` | `200` | 冒烟步数 |
+| `HISI_B200_SMOKE_BATCH` | `1` | 冒烟 batch（探显存上限时改 2 再跑一遍） |
+| `HISI_B200_STOP_STEPS` | `85000` | 停机点；**`train_steps=120000` 是 cosine horizon，不改** |
+| `HISI_B200_RESUME` | `0` | `1` = 断点恢复（`reset_training_state=false`） |
+| `HISI_B200_NO_PERCEPTUAL` | `0` | `1` = `perceptual_loss_weight=0`（**改配方，报告必须写明**） |
+
+⚠️ **三个必须写进报告的口径**：
+
+1. **有效 batch = 卡数 × batch**，官方是 8 卡 × `[4,2,1,1]`（单桶 32 视角档 batch 1）。
+   本实验是单桶 **10 视角**，口径不同，**不可说「同 85K 步等价」**。
+2. **B200 是 sm_100 / 192 GB**，H100 的 batch 与显存数值**不可照搬**
+   （1-a 在 H100 上 8 卡 dmon 峰值 58.1 GiB，但那含 stage3 的 32v×6400 token attention；
+   本实验是 10v×2000 token 级，两项方向相反，净结果必须实测）。
+3. `stop_steps` 与 `train_steps` **必须分离**：混写会让 cosine 曲线形状与 1-b 不同，
+   历史对照失效。
+
+---
+
+### 6.9 训练入口的实现障碍（写代码前必须知道）
+
+官方 `src/commands/train.py::load_model` 用**字符串**取模型类：
+
+```python
+module_path, class_name = config.model.class_name.rsplit(".", 1)
+ModelClass = importlib.import_module(module_path).__dict__[class_name]
+```
+
+而 `finesplat/11_known_camera_two_expert.py` 的 `KnownCameraTwoExpert` 是
+`_make_class(repo)` **函数内部动态生成**的类 —— 不在任何模块 `__dict__` 里，
+`class_name` **无法指向它**（11 号不能用静态子类的原因：官方 `__init__` 第一句是零参
+`super().__init__()`，依赖 `__class__` 单元，import 期才拿到父类会抛
+`obj must be an instance or subtype of type`）。
+
+**解法**：`finesplat/12_register_known_camera_model.py` 把动态类注册成
+`sys.modules["src.commands.exp448_entry"]` 的属性，`class_name` 写
+`src.commands.exp448_entry.KnownCameraTwoExpert`。
+`finesplat/13_exp448_train.py` 负责「注册 + `WANDB_MODE=offline` + 建 `api_keys.yaml`
+占位 + 转调官方 `main()`」。
+
+⚠️ **不能直接跑官方 `-m src.commands.train`** —— 会
+`ModuleNotFoundError: src.commands.exp448_entry`。必须经 `13_exp448_train.py` 启动。
+`12` 号会自检这条注册路径（不验的话 14/15 号起来就炸）。
+
+---
 
 ## 7. 结论记录
 

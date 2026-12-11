@@ -1,0 +1,334 @@
+#!/usr/bin/env bash
+# 06_p_transforms.sh —— 黄区 B200：判定 DL3DV 目录的 `transforms.json` 口径
+#
+# 🔒 AI 无法接触这台机器。峰哥手动执行，**只贴回最后一行 `TFM:`**。
+#    详细日志在 /tmp/hisi_b200_tfm.log，需要时单取。
+#
+# ════════════════════════════════════════════════════════════════
+# 为什么必须先判口径（不判就转 = 静默错）
+# ════════════════════════════════════════════════════════════════
+#   `finesplat/23c_prepare_dl3dv_dir.py` 的换基公式是
+#       w2c = inv(A4 @ transform_matrix @ C_FLIP)
+#   其中 A4 / C_FLIP 是**硬编码常量**（`23_prepare_dl3dv.py:73-76`），
+#   只在 480P 官方 fixture 上逐位对拍过。但 DL3DV 目录有**至少三种布局**，
+#   不同布局下 `transform_matrix` 的坐标系约定可能不同：
+#
+#     ① nerfstudio 原生（公开 loader 这么读）：
+#        OpenGL c2w（相机看 -Z），`c2w @ diag(1,-1,-1,1)` 转 OpenCV
+#     ② 已预处理成 OpenCV（部分二次处理过的数据集）
+#     ③ 顶层带 `applied_transform`（23 号假设 A4 = [[0,1,0],[1,0,0],[0,0,-1]]）
+#
+#   ⚠️ 写错**不会报错**：23 号 docstring 第 4 条已记过——C 漏掉会让每个相机
+#      朝向反 180°（前景 z 全负）→ 图像模糊/重影，**但不抛异常**。
+#   所以必须先判清口径，再决定 23c 要不要改参数（当前 23c **没有**参数可改，
+#   若判出非预期口径，需要先改 23 号/23c 的换基，而不是硬转）。
+#
+# ════════════════════════════════════════════════════════════════
+# 判据（三个独立证据，互相印证）
+# ════════════════════════════════════════════════════════════════
+#   A. `applied_transform` 键是否存在、是否等于 [[0,1,0],[1,0,0],[0,0,-1]]
+#   B. 相机朝向：把 `transform_matrix` 当 OpenGL c2w 时，相机 -Z 轴应指向
+#      场景中心（`forward = -R[:,2]`）；若当 OpenCV（+Z 朝前）才对，说明是 ②
+#   C. 位姿自洽：相邻帧平移量应远小于场景跨度（连续帧轨迹），且
+#      `transform_matrix` 的旋转部分必须是正交阵（det=+1，无反射）
+#
+#   ⚠️ B 的判据要小心：单场景无法区分「OpenGL 约定」与「OpenCV 约定」——
+#     两者只差一个 diag(1,-1,-1)，**从单个矩阵本身看不出来**。
+#     所以本脚本用「与 23 号假设的 A4/C_FLIP 组合是否给出合理轨迹」做联合判定：
+#     枚举 4 种组合，看哪种给出**相机朝向场景内部**（z>0 侧）且轨迹连续。
+#
+# ════════════════════════════════════════════════════════════════
+# 用法
+# ════════════════════════════════════════════════════════════════
+#   bash yellow_hisi_b200/06_p_transforms.sh
+#   # 贴 TFM: 那一行
+#
+#   可选：
+#     HISI_B200_DL3DV_ROOT   数据根（默认从 _paths.sh 推；也可直接给场景目录）
+#     TFM_SCENES             抽几个场景（默认 2）
+set -o pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/_paths.sh"
+LOG="${PROBE_LOG:-/tmp/hisi_b200_tfm.log}"
+: > "$LOG" 2>/dev/null || LOG="/dev/null"
+log() { printf '%s\n' "$*" >> "$LOG" 2>/dev/null; }
+log "=== transforms 口径探测 $(date '+%F %T %Z') ==="
+
+hr() { printf '%s\n' "────────────────────────────────────────────────────────────"; }
+
+# ── 数据根：优先显式给，否则按 _paths.sh 的布局猜几个候选 ──
+ROOT="${HISI_B200_DL3DV_ROOT:-}"
+if [ -z "$ROOT" ]; then
+    for _c in \
+        "${HISI_B200_DATA_ROOT:-}" \
+        "$HISI_B200_CODE_ROOT/../DL3DV/DL3DV-10K" \
+        "$HOME/w00950754/DL3DV/DL3DV-10K" \
+        "/src/kirin_descartes_software/home/y00882697/DL3DV/DL3DV-10K" ; do
+        [ -n "$_c" ] && [ -d "$_c" ] && { ROOT="$_c"; break; }
+    done
+fi
+if [ -z "$ROOT" ] || [ ! -d "$ROOT" ]; then
+    echo "TFM: FAIL=no_data_root  （设 HISI_B200_DL3DV_ROOT=/实际数据根 再跑）"
+    log "候选目录都不存在"
+    exit 0
+fi
+log "ROOT=$ROOT"
+
+# ── 找场景：含 transforms.json 的目录，最多下探 4 层 ──
+# ⚠️ `_n` 必须用 `grep -c .` 的输出，且**不能再 `|| echo 0`**：
+#   grep -c 在无匹配时打印 "0" 并返回 1，`|| echo 0` 会让 `_n` 变成 "0\n0"（两行），
+#   后续 `[ "$_n" -eq 0 ]` 直接报 "integer expected"（2026-12-11 自测踩到）。
+SCENES=$(find "$ROOT" -maxdepth 4 -name transforms.json -printf '%h\n' 2>/dev/null | head -20)
+_n=$(printf '%s\n' "$SCENES" | grep -c . || true)
+[ -z "$_n" ] && _n=0
+log "找到 $_n 个含 transforms.json 的目录"
+if [ "$_n" -eq 0 ]; then
+    echo "TFM: FAIL=no_transforms  ROOT=$ROOT"
+    exit 0
+fi
+
+NS="${TFM_SCENES:-2}"
+PICK=$(printf '%s\n' "$SCENES" | head -"$NS")
+log "抽样 $NS 个:"
+printf '%s\n' "$PICK" | sed 's/^/  /' >> "$LOG"
+
+# ── 判定主体（纯 stdlib + numpy，不依赖 torch）──
+python - "$ROOT" "$NS" >> "$LOG" 2>&1 <<'PY'
+import json, os, sys
+import numpy as np
+
+root, ns = sys.argv[1], int(sys.argv[2])
+scenes = []
+for dirpath, dirnames, filenames in os.walk(root):
+    if dirpath.count(os.sep) - root.count(os.sep) >= 4:
+        dirnames[:] = []
+    if "transforms.json" in filenames:
+        scenes.append(dirpath)
+        dirnames[:] = []
+    if len(scenes) >= ns:
+        break
+print(f"### 抽样 {len(scenes)} 个场景")
+
+C_FLIP = np.diag([1.0, -1.0, -1.0, 1.0])
+APPLIED = np.array([[0, 1, 0], [1, 0, 0], [0, 0, -1]], dtype=np.float64)
+A4 = np.eye(4); A4[:3, :3] = APPLIED
+
+verdicts = []
+for sd in scenes:
+    sid = os.path.basename(sd.rstrip(os.sep))
+    tj = os.path.join(sd, "transforms.json")
+    try:
+        with open(tj, encoding="utf-8") as f:
+            t = json.load(f)
+    except Exception as e:
+        print(f"\n[{sid}] ❌ 读不了 transforms.json: {type(e).__name__}: {e}")
+        verdicts.append(("unreadable", sid, str(e)[:60]))
+        continue
+
+    print(f"\n[{sid}]")
+    keys = sorted(k for k in t if not k.startswith("__"))
+    print(f"  顶层键: {keys}")
+    for k in ("w", "h", "fl_x", "fl_y", "cx", "cy", "camera_model",
+              "k1", "k2", "p1", "p2", "applied_transform", "scene_name"):
+        if k in t:
+            v = t[k]
+            vs = json.dumps(v) if isinstance(v, (list, dict)) else repr(v)
+            print(f"    {k} = {vs[:100]}")
+
+    frames = t.get("frames")
+    if not isinstance(frames, list) or not frames:
+        print("  ❌ 没有 frames 列表")
+        verdicts.append(("no_frames", sid, ""))
+        continue
+    print(f"  frames: {len(frames)} 个")
+    f0 = frames[0]
+    print(f"  frame[0] 键: {sorted(f0.keys()) if isinstance(f0, dict) else type(f0).__name__}")
+    for kk, vv in (f0.items() if isinstance(f0, dict) else []):
+        s = json.dumps(vv) if isinstance(vv, (list, dict)) else repr(vv)
+        print(f"      {kk} = {s[:120]}")
+
+    # ── 证据 A：applied_transform ──
+    at = t.get("applied_transform")
+    if at is None:
+        a_txt = "absent"
+        a_match = False
+    else:
+        at_arr = np.array(at, dtype=np.float64)
+        a_match = at_arr.shape == (3, 3) and np.allclose(at_arr, APPLIED, atol=1e-6)
+        a_txt = f"present match23={a_match} shape={at_arr.shape}"
+    print(f"  A. applied_transform: {a_txt}")
+
+    # ── 证据 C1：旋转正交性 ──
+    try:
+        Ts = np.stack([np.array(fr["transform_matrix"], dtype=np.float64) for fr in frames])
+    except Exception as e:
+        print(f"  ❌ 拿不到 transform_matrix: {e}")
+        verdicts.append(("no_matrix", sid, str(e)[:60]))
+        continue
+    if Ts.shape[1:] != (4, 4):
+        print(f"  ❌ transform_matrix 形状 {Ts.shape} 不是 (N,4,4)")
+        verdicts.append(("bad_shape", sid, str(Ts.shape)))
+        continue
+
+    R = Ts[:, :3, :3]
+    dets = np.linalg.det(R)
+    orth = np.max([np.abs(R[i] @ R[i].T - np.eye(3)).max() for i in range(min(len(R), 5))])
+    print(f"  C1. det 范围 [{dets.min():.6f}, {dets.max():.6f}]  "
+          f"正交残差 max={orth:.2e}")
+    refl = bool(np.any(dets < 0))
+    nonunit = bool(np.any(np.abs(np.abs(dets) - 1) > 1e-4))
+    if refl:
+        print("  ⚠️ det<0：含反射（手性破缺）—— 23 号的 C_FLIP 可能已包含该翻转")
+
+    # ── 证据 B：四种换基组合，看哪种给出「相机朝向场景内部」──
+    # 判据：把 w2c 算出来后，相机光轴（OpenCV +Z）应与「指向场景中心」同向。
+    # 场景中心用相机位置的均值近似。
+    centers = Ts[:, :3, 3]
+    scene_c = centers.mean(axis=0)
+    print(f"  B. 相机位置跨度: {np.ptp(centers, axis=0).round(3).tolist()}  "
+          f"到中心距离均值 {np.linalg.norm(centers - scene_c, axis=1).mean():.3f}")
+
+    combos = {
+        "A4@T@C  (23号当前)": lambda T: A4 @ T @ C_FLIP,
+        "T@C     (仅相机翻转)": lambda T: T @ C_FLIP,
+        "A4@T    (仅世界换基)": lambda T: A4 @ T,
+        "T       (不换基)": lambda T: T,
+    }
+    best = None
+    print("  组合扫描（fwd·to_center 的均值，>0 = 相机朝场景内部）：")
+    for name, fn in combos.items():
+        try:
+            W = np.stack([np.linalg.inv(fn(Ts[i])) for i in range(len(Ts))])
+        except np.linalg.LinAlgError:
+            print(f"    {name}: 奇异矩阵，跳过")
+            continue
+        w2c = W[:, :3, :3]
+        # OpenCV 约定：w2c 的第 3 行（+Z 轴在世界系的方向）= 相机朝向
+        fwd_world = w2c[:, 2, :]                       # (N,3)
+        to_c = scene_c - centers
+        to_c = to_c / np.maximum(np.linalg.norm(to_c, axis=1, keepdims=True), 1e-9)
+        score = float((fwd_world * to_c).sum(axis=1).mean())
+        # 轨迹连续性：相邻帧平移量的相对大小
+        tr = np.linalg.norm(np.diff(W[:, :3, 3], axis=0), axis=1)
+        cont = float(np.median(tr)) if len(tr) else 0.0
+        print(f"    {name:24s} score={score:+.4f}  相邻帧平移中位={cont:.4f}")
+        if best is None or score > best[1]:
+            best = (name, score, cont)
+
+    if best:
+        print(f"  → 最佳组合: {best[0]}  (score={best[1]:+.4f})")
+        match23 = best[0].startswith("A4@T@C")
+        verdicts.append((
+            "match23" if match23 else "DIFF",
+            sid,
+            f"best={best[0].split()[0]} score={best[1]:+.3f} at={a_txt} "
+            f"det={'refl' if refl else 'ok'} orth={orth:.1e}",
+        ))
+        if not match23:
+            print("  🔴 与 23 号假设不符 —— **不能直接用 23c 转换**，需先改换基公式")
+
+    # ── 内参 / 分辨率口径 ──
+    tw, th = t.get("w"), t.get("h")
+    for idir in ("images_4", "images_8", "images", "images_2"):
+        d = os.path.join(sd, idir)
+        if not os.path.isdir(d):
+            continue
+        names = sorted(n for n in os.listdir(d) if n.lower().endswith((".png", ".jpg", ".jpeg")))
+        if not names:
+            continue
+        try:
+            from PIL import Image
+            with Image.open(os.path.join(d, names[0])) as im:
+                rw, rh = im.size
+        except Exception as e:
+            print(f"  ⚠️ 读不了 {idir}/{names[0]}: {e}")
+            continue
+        ratio = (tw / rw) if (tw and rw) else None
+        print(f"  {idir}: {len(names)} 张，实测 {rw}×{rh}；transforms w/h={tw}/{th}"
+              f"  → scale={ratio:.4f}" if ratio else f"  {idir}: {len(names)} 张 {rw}×{rh}")
+        if ratio:
+            is_int = abs(ratio - round(ratio)) < 1e-6
+            print(f"      scale {'是整数 ✅' if is_int else '非整数 ⚠️'}"
+                  f"（23c 的 --scale 必须显式给这个值）")
+        break
+    else:
+        print(f"  ⚠️ 没找到 images_4/images_8/images/images_2；该场景下有: "
+              f"{[x for x in sorted(os.listdir(sd)) if os.path.isdir(os.path.join(sd, x))][:8]}")
+
+    # ── 其它文件（判断是否已预处理过）──
+    extra = [f for f in sorted(os.listdir(sd))
+             if f.endswith(".json") and f != "transforms.json"]
+    if extra:
+        print(f"  其它 json: {extra[:6]}")
+        for ef in extra[:3]:
+            try:
+                with open(os.path.join(sd, ef), encoding="utf-8") as f:
+                    ej = json.load(f)
+                if isinstance(ej, dict):
+                    print(f"    {ef} 顶层键: {sorted(ej.keys())[:10]}")
+                elif isinstance(ej, list):
+                    print(f"    {ef} 是 list，len={len(ej)}"
+                          f"{'，首项键 ' + str(sorted(ej[0].keys())) if ej and isinstance(ej[0], dict) else ''}")
+            except Exception as e:
+                print(f"    {ef}: 读不了 {e}")
+
+print("\n### 汇总")
+# ⚠️ 格式必须是「VERDICT_KIND<TAB>scene_id<TAB>detail」，给下面的解析器用。
+#    不要改成 print(v)：tuple 形式 `('match23', ...)` 会让正则匹配不上，
+#    解析出 M23=0 DIFF=0 的假零（2026-12-11 自测踩到）。
+for kind, sid, detail in verdicts:
+    print(f"  VERDICT_KIND\t{kind}\t{sid}\t{detail}")
+PY
+
+# ── 唯一一行结论 ──
+# 从日志里提关键字段，压缩成一行
+TFM=$(python - "$LOG" <<'PY' 2>/dev/null
+import re, sys
+p = sys.argv[1]
+try:
+    txt = open(p, encoding="utf-8", errors="replace").read()
+except Exception:
+    print("FAIL=log_unreadable"); raise SystemExit(0)
+
+# 场景数
+m = re.findall(r"### 抽样 (\d+) 个场景", txt)
+ns = m[-1] if m else "0"
+
+# 汇总段里的判定（格式见上面 VERDICT_KIND 行）
+verd = re.findall(r"^\s*VERDICT_KIND\t(\S+)\t(\S+)\t(.*)$", txt, re.M)
+n_match = sum(1 for v in verd if v[0] == "match23")
+n_diff = sum(1 for v in verd if v[0] == "DIFF")
+n_other = len(verd) - n_match - n_diff
+
+# 最佳组合
+best = re.findall(r"→ 最佳组合: (\S+)", txt)
+best_set = sorted(set(best))
+
+# applied_transform
+at = re.findall(r"A\. applied_transform: (\S+)", txt)
+at_set = sorted(set(at))
+
+# scale
+sc = re.findall(r"→ scale=([0-9.]+)", txt)
+sc_set = sorted(set(sc))
+
+# 关键提示
+warn = []
+if n_diff: warn.append("DIFF_FROM_23")
+if any("det<0" in l for l in txt.splitlines()): warn.append("REFL")
+if any("非整数" in l for l in txt.splitlines()): warn.append("SCALE_NONINT")
+if any("没找到 images_" in l for l in txt.splitlines()): warn.append("NO_IMG_DIR")
+
+parts = [f"NS={ns}", f"M23={n_match}", f"DIFF={n_diff}"]
+if n_other: parts.append(f"OTH={n_other}")
+if best_set: parts.append("BEST=" + ",".join(best_set))
+if at_set: parts.append("AT=" + ",".join(at_set))
+if sc_set: parts.append("SC=" + ",".join(sc_set))
+if warn: parts.append("W=" + ",".join(warn))
+print(" ".join(parts))
+PY
+)
+echo "TFM: ${TFM:-FAIL=parse_error}"
+log "TFM: $TFM"

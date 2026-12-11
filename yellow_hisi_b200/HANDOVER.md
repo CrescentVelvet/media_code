@@ -8,9 +8,23 @@
 
 ## 0. 一句话现状
 
-环境**已摸清但尚未建好**。探针阶段全部完成（5 轮），`10`~`13` 号实操脚本已写好但**还没跑过**。
+环境**已摸清但尚未建好**。探针阶段完成（5 轮），`10`~`15` 号实操脚本已写好但**还没跑过**。
 下一步是峰哥执行 `05_p_stage.sh` + `10_setup_env_2xplat.sh`。
-**训练代码还没写** —— 这就是接手方要做的。
+
+**训练代码已写完**（2026-12-11 本会话）：
+
+| 文件 | 作用 |
+|---|---|
+| `finesplat/12_register_known_camera_model.py` | 把 11 号薄壳类注册成模块属性（官方 `class_name` 字符串取不到动态生成的类） |
+| `finesplat/13_exp448_train.py` | 训练入口：注册薄壳 + `WANDB_MODE=offline` + 建 `api_keys.yaml` 占位 + 转调官方 `main()` |
+| `yellow_hisi_b200/14_smoke_200.sh` | 200 步冒烟薄壳（测 s/step 与显存峰值） |
+| `yellow_hisi_b200/15_formal_85k.sh` | 正式 85K 薄壳（batch 不给默认值，必须显式传） |
+| `yellow_hisi_b200/06_p_transforms.sh` | `transforms.json` 口径探针（跑 23c 之前必须先跑） |
+| `finesplat/01g_check_exp448_2xplat_config.py` | 配置语义断言 **60 项**（含两种启动语义） |
+| `finesplat/23c_prepare_dl3dv_dir.py` | 已解压目录 → 训练格式（23 号只吃 zip） |
+
+⚠️ **不能直接跑官方 `-m src.commands.train`** —— 会
+`ModuleNotFoundError: src.commands.exp448_entry`，必须经 `13_exp448_train.py` 启动。
 
 ---
 
@@ -150,14 +164,19 @@ wget 挂了只留 0 字节/HTML 文件，到 `scipy.io.loadmat` 才炸，报错�
 | `03_p_conda_cuda.sh` | 探针 | conda 能否装 CUDA ≥ 12.8 | ✅ 已跑 |
 | `04_p_gaps.sh` | 探针 | pypi/vlfeat/github/gcc 四项 | ✅ 已跑（`V=2`） |
 | `05_p_stage.sh` | 搬运 | **手动资源归位 + 校验** | ⏳ **待跑** |
+| `06_p_transforms.sh` | 探针 | **判 `transforms.json` 口径**（换基公式对不对得上） | ⏳ 待跑（数据已在盘上，与环境无关） |
 | `10_setup_env_2xplat.sh` | 实操 | 建 env + 装 CUDA + 编 gsplat | ⏳ **待跑** |
 | `11_fetch_repos_weights.sh` | 实操 | 打 4 个补丁 + 下 Stage-1 权重 | ⏳ 待跑 |
-| `12_verify_env.sh` | 实操 | **真跑 sm_100 kernel**（占 GPU） | ⏳ 待跑 |
+| `12_verify_env.sh` | 实操 | **真跑 sm_100 kernel** + 薄壳注册自检（占 GPU） | ⏳ 待跑 |
 | `13_gate_checks.sh` | 实操 | 起训前四道硬门 | ⏳ 待跑 |
+| `14_smoke_200.sh` | 实操 | **200 步冒烟**：测 s/step 与显存峰值（占 GPU） | ⏳ 待跑 |
+| `15_formal_85k.sh` | 实操 | 正式 85K 训练（占 GPU，数小时~数天） | ⏳ 待跑 |
 | `_conda.sh` | 共享 | 自动找 conda（免手动 source） | — |
 | `_paths.sh` | 共享 | 本机默认路径（免 export） | — |
 
 **执行链**：`00_p→01_p→02_p→03_p→04_p`（✅ 已完成）→ `05_p`（归位）→ `10`→`11`→`12`→`13`
+→ `14`（冒烟定 batch）→ `15`（正式）
+**`06_p_transforms.sh` 与环境无关**，数据一到就能跑，且**必须先于 `23c` 转换**。
 
 ### 手动下载的资源（已在 `~/w00950754/dataset`，峰哥已下好）
 

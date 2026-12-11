@@ -859,6 +859,117 @@ resize_h = 448, patch = 8 × 4 = 32
   瓶颈是 HDD 随机读 zip
 - **若只做 30~50 场景小试，转换量降到分钟级**；全量转换是为正式训练
 
+### 4.6 ✅ 改线后（2Xplat 路线）：§4.3 的补丁落点与 800 vs 796 争议**不存在**
+
+> **2026-12-11 核实。** §4.3 整节的纠结是 **MVP 路线**（`train_stage3.py` +
+> `MVP/data/dataset.py` + `cv2` + `patch_factor=32`）的问题。
+> **本实验 v4 改线走 2Xplat 入口，这两项都不成立。**
+
+#### ① `square_crop` 不需要任何补丁
+
+2Xplat 官方 `src/utils/dataset_utils.py` **原生实现**了 cover + 中心裁：
+
+```python
+def _resize_to_cover(image, target_h, target_w):
+    """Scale image so both target dimensions are covered, preserving aspect ratio."""
+    scale = max(target_h / orig_h, target_w / orig_w)
+    scaled_h = round(orig_h * scale); scaled_w = round(orig_w * scale)
+    image = image.resize((scaled_w, scaled_h), Image.LANCZOS)
+    return image, orig_w, orig_h, scaled_w, scaled_h
+
+def _center_square_crop(image, intrinsics, crop_size):
+    w, h = image.size
+    start_h = (h - crop_size) // 2; start_w = (w - crop_size) // 2
+    image = image.crop((start_w, start_h, start_w + crop_size, start_h + crop_size))
+    adjusted = intrinsics.copy(); adjusted[2] -= start_w; adjusted[3] -= start_h
+    return image, adjusted
+```
+
+`_load_frame_image_and_intrinsics` 按 `square_crop` 开关二选一，
+`DynamicInputDataset.process_frames` 直接传 `self.config.data.square_crop`。
+**配置写 `square_crop: true` 就生效，不需要 `stage1-repro` 补丁。**
+
+#### ② 重采样是 PIL **LANCZOS**，不是 `cv2`
+
+这直接接上 MVP 项目已定的结论（`mvp/README.md`）：**LANCZOS 比 `cv2.resize` 高 0.30 dB**
+（25.394 vs 25.090），且已排除「padding 刷分」。2Xplat 原生就是 LANCZOS，
+**不需要像 MVP 路线那样纠结 `cv2` vs Lanczos**。
+
+#### ③ 800 vs 796 争议消失 —— 实际是 **796×448 → 裁 448²**
+
+2Xplat 没有 `patch_factor` 这个键。`_resize_to_cover` 只按目标尺寸算比例：
+
+```
+960×540 → scale = max(448/540, 448/960) = max(0.8296, 0.4667) = 0.8296
+        → scaled_w = round(960 × 0.8296) = 796，scaled_h = round(540 × 0.8296) = 448
+        → _center_square_crop(448) → 横裁 (796-448)/2 = 174 px
+```
+
+**结果：796×448 → 中心裁 448×448，横裁 174 px。**
+没有「先缩到 800 再裁」的步骤，**§4.3 错 2 的三个契约（C1/C2/C3）全部不需要选**。
+
+#### ④ 仍然成立的只有一条
+
+`§4.3` 末尾那条**措辞纠偏依然有效**：960P 卷的 `transforms.json` 写 `w/h = 3840×2160`，
+但实际图像是 960×540，**它不含 4K 的高频**。正确说法是「960×540 的 540 像素纵向有效区，
+到 448² 是 0.83× 下采样」，**不能称「4K 信息量」**。
+
+#### ⑤ 新增的、§4.3 没提的坑：`transforms.json` 口径必须先判
+
+`finesplat/23c_prepare_dl3dv_dir.py` 的换基公式 `w2c = inv(A4 @ transform_matrix @ C_FLIP)`
+里，`A4`/`C_FLIP` 是**硬编码常量**（`23_prepare_dl3dv.py:73-76`），只在 480P 官方 fixture
+上逐位对拍过。但 DL3DV 目录至少两种布局：
+
+| 布局 | 判据 | 换基该用 |
+|---|---|---|
+| 带 `applied_transform`（对拍过的口径） | `AT=present` | `A4@T@C` ✅ |
+| nerfstudio 原生 OpenGL | `AT=absent` | `T@C` —— **不能直接转** |
+
+⚠️ **写错不报错**：23 号 docstring 第 4 条已记过 —— `C` 漏掉会让每个相机朝向反 180°
+（前景 z 全负）→ 图像模糊/重影，**但不抛异常**。
+
+**判据已写成探针**：`yellow_hisi_b200/06_p_transforms.sh`，枚举 4 种换基组合、
+按「相机是否朝向场景内部」打分，并检查 `applied_transform` 与旋转正交性。
+已在合成数据上自测：23 号口径 → `BEST=A4@T@C`；OpenGL 原生 → `BEST=T@C W=DIFF_FROM_23`。
+
+**`23c` 还有一个 `--scale` 必须显式给**（不猜）：`transforms.w ÷ 实际图片宽`。
+960P 档是 4.0，但探针会实测（`SC=` 字段），因为少数场景的 960P zip 只有 480×270。
+
+### 4.7 训练入口：为什么必须经 `13_exp448_train.py`（不能直接 `-m src.commands.train`）
+
+官方入口是 `torchrun -m src.commands.train --config <yaml>`，它有两处本实验必须改：
+
+| 官方行为 | 本实验需要 | 落点 |
+|---|---|---|
+| `load_model` 用 `class_name` 字符串取类 | 取 **11 号动态生成的薄壳类**（不在任何 `__dict__` 里） | `12_register_known_camera_model.py` 注册成 `src.commands.exp448_entry.KnownCameraTwoExpert` |
+| `init_wandb_and_backup` 断言 `api_keys.yaml` 存在且 `wandb` 非空，然后 `wandb.init()` | 黄区上行被阻断，必须 **offline** | `13_exp448_train.py` 启动前设 `WANDB_MODE=offline` |
+
+**为什么 11 号不能用静态子类**（该文件已写明）：官方 `TwoExpertModel.__init__` 第一句是
+零参 `super().__init__()`，依赖 `__class__` 单元；静态子类若在 import 期才拿到父类，
+零参 super 会抛 `obj must be an instance or subtype of type`。
+所以必须是 `_make_class()` 动态生成 → 也就必须注册成模块属性才能被
+`importlib.import_module(module_path).__dict__[class_name]` 取到。
+
+**启动方式**：
+
+```bash
+cd <2Xplat 仓根>          # 官方 init_wandb_and_backup 按相对路径找 pretrained_weights/
+HISI_B200_EXP448_REPO=<2Xplat 仓根> \
+torchrun --nproc_per_node 2 \
+    <media_code>/finesplat/13_exp448_train.py \
+    --config <yaml> [key=value ...]
+```
+
+⚠️ 直接跑官方入口会 `ModuleNotFoundError: No module named 'src.commands.exp448_entry'`。
+
+**`13_exp448_train.py` 只做三件启动前的事**，训练循环/优化器/EMA/checkpoint 全走官方：
+1. `WANDB_MODE=offline`（`setdefault`，不覆盖已有设置）；
+2. `api_keys.yaml` **不存在时**才建占位（绝不覆盖已有文件，可能含真 key）；
+3. 注册薄壳类，然后 `sys.argv` 剥掉私有参数、转调官方 `main()`。
+
+黄区侧的 `14_smoke_200.sh` / `15_formal_85k.sh` 是**薄壳**：只做路径解析、生成 yaml、
+起 torchrun、汇总；训练本体就是本文件（算法侧通用入口，换机器也能跑）。
+
 ---
 
 ## 5. 显存与步速（最大未知，必须实测）
@@ -1212,6 +1323,15 @@ ONLY_STEP=5000 bash canada_h100/46_exp448_eval_job.bash
 | 19 | **`square_crop` 补丁落点是 `$MVP/data/dataset.py`**（不是 FineSplat，也不是 MVP 根） | 补丁没落到动态桶入口 → `square_crop` 静默失效，仍是拉伸 | grep `[stage1-repro]` + sha256 + `stage1ab_setup.py --check`（§4.3） |
 | 20 | **raw render 无上限 clamp**（`clamp` 只在 inference 分支 `:654`） | 用 `[0,1]` 当硬门会误杀 | 降为诊断项，评分统一 `clamp` 后（§6.3） |
 | 21 | **50 号汇总段 `:417-428` 仍算 gap 并出 verdict** | 自一致下恒为「+0.000 dB」，且 `None` 会让 `%.2f` 抛 TypeError | 改 4 处（§7.5 表） |
+| 22 | **`class_name` 字符串取不到 11 号的动态薄壳类** | 官方 `load_model` 用 `importlib.import_module(module_path).__dict__[class_name]`，而 `KnownCameraTwoExpert` 是 `_make_class()` 内部生成的，不在任何模块 `__dict__` 里 → 直接跑官方入口会 `ModuleNotFoundError` | 用 `finesplat/12_register_known_camera_model.py` 注册成 `src.commands.exp448_entry` 的属性，`class_name` 写 `src.commands.exp448_entry.KnownCameraTwoExpert`；**必须经 `finesplat/13_exp448_train.py` 启动**，不能直接 `-m src.commands.train`（§4.7） |
+| 23 | **构造期 `_expand_gaussian_head` 会把迁移产物当 xyz 布局重写** | 迁移产物缺 `_image_offset_version` → `image_offset=False` 使 shape 检查短路 → `1472 % 23 == 0`、side_old=8、`8 % 8 == 0` 全部通过 → `split(..., [3, C, ...])` 把 `[depth, off_x, off_y]` 当 xyz 三行 → **depth 被三者平均、offset 清零，不报错** | 打 `finesplat/patches/2xplat_exp448_loadckpt.patch`（构造期只做形状预检，转换交给紧随的 `load_ckpt`）；12/13/14/15 号都有独立复核：grep 那一行还在就 die |
+| 24 | **`_FRAME_DIST_BY_NUM_INPUTS` 白名单没有 10** | 官方只有 `{6,12,24,32}` → `num_views: [10]` 触发 `NotImplementedError` → `__getitem__` 重试 10 次后 `RuntimeError` | 打 `finesplat/patches/2xplat_exp448_stop_v10.patch` 补 `10: (40, 75)`。⚠️ 这是**按相邻两档线性内插**，不是官方实测值，报告必须标注 |
+| 25 | **2Xplat 没有 `stop_steps`** | `total_forward_steps = train_steps * grad_accum_steps`，写进 yaml 也不生效，训练会跑满 120K horizon | 同上补丁补 `stop_steps`；**只改 stop_steps，不改 `train_steps`**（后者是 cosine horizon，改了 lr 曲线形状与 1-b 不可比） |
+| 26 | **`wandb.init` 默认 online** | 黄区上行被策略阻断 → 挂住或失败 | `WANDB_MODE=offline`（`13_exp448_train.py` 会 `setdefault`，14/15 号再显式设一次双保险）。⚠️ 不能改成「跳过 wandb」：官方 `init_wandb_and_backup` 还负责 dump config + 备份源码，且 `log_to_wandb` 每 `wandb_log_every` 步都调 `wandb.log`，没有 `wandb.init` 会直接抛错 |
+| 27 | **`api_keys.yaml` 两条 assert** | `init_wandb_and_backup` 断言文件存在 + `api_keys.wandb is not None`，缺了直接 AssertionError | `13_exp448_train.py` 在文件**不存在时**才建占位（绝不覆盖已有文件，可能含真 key）；offline 模式不联网鉴权 |
+| 28 | **VGG19 权重是运行时隐式下载** | `perceptual_loss_weight: 0.2` → `LossComputer.__init__` 无条件 `os.system("wget https://www.vlfeat.org/...")`，**失败不抛异常**（只留 0 字节/HTML 文件），到 `scipy.io.loadmat` 才炸，报错离真因很远 | 预置到 `$REPO_2X/pretrained_weights/imagenet-vgg-verydeep-19.mat`（`loss.py:107` 写死相对路径，训练 cwd = 仓根）并校验 MATLAB 文件头 + `layers` 键；11 号已做。拿不到则 `perceptual_loss_weight=0` —— **那是改配方**（官方 0.2），报告必须写明 |
+| 29 | **`transforms.json` 口径未判就转换** | `23c` 的 `A4`/`C_FLIP` 是硬编码常量，只在 480P fixture 上对拍过；OpenGL 原生布局该用 `T@C`。**写错不报错**，只让每个相机朝向反 180° → 图像模糊/重影 | 先跑 `yellow_hisi_b200/06_p_transforms.sh`，看 `BEST=` 是否 `A4@T@C`；`DIFF>0` 则不能直接转（§4.6 ⑤） |
+| 30 | **`23c` 的 `--scale` 不给默认值** | `transforms.w ÷ 实际图片宽` 若与假设不符，内参整体差一个倍率，**不报错** | 探针的 `SC=` 字段实测（960P 档应为 4.0）；`23c` 缺 `--scale` 直接退出，且实测尺寸与推算不符时拒绝转换 |
 | 22 | **不能复用 51 号评本实验的 ckpt** | 它的 `cfg_for_ckpt` 只认 224/92 行，1472 行 → 「无法判定阶段」→ 写 `EVAL_SKIP` 跳过**每一个** ckpt → `NO_RESULT`。手填 `CFG_STAGE` 更糟：会跑成留出协议，数字与自一致口径不可比 | 用 **46 号**（同 50 号引擎，协议与阶段显式钉死）。§8.3 第 3 条 |
 | 23 | **不能复用 39 号看本实验进度** | 39 号断言 `Converted pretrained gaussian_decoder.1.weight`（`mvp_offset` 的运行期头转换）；本实验用 `model.mvp.MVPModel` 永不打印该行 → 每轮报假告警 | 用 **45 号**：断言 `Loaded model from`，并把 mvp_offset 转换日志当**反例**。§8.3 |
 | 24 | **`data_path` 是相机 json 路径清单，不是场景 ID 清单** | 指到 `train_scenes.txt`（scene_id）会让 `open()` 全部失败；若被 dataloader 吞掉则表现为**步数不走**，很难看出根因 | 展开成 `.../train/<sid>/opencv_cameras.json` 绝对路径清单；43/44 号 preflight 断言首行 `*.json` + 抽样存在性 |
