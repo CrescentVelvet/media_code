@@ -54,6 +54,26 @@ source "$SCRIPT_DIR/_paths.sh"
 LOG="${PROBE_LOG:-/tmp/hisi_b200_tfm.log}"
 : > "$LOG" 2>/dev/null || LOG="/dev/null"
 log() { printf '%s\n' "$*" >> "$LOG" 2>/dev/null; }
+
+# ⚠️ 黄区实测**只有 python3，没有 python**（2026-12-11 峰哥踩到：command not found, rc=127）。
+#    06 号是纯探针，跑在**裸系统环境**（不激活 conda env），所以必须自己找解释器。
+#    10~15 号会先 activate env，那里有 python，不受影响。
+PY_BIN=""
+for _c in python3 python; do
+  command -v "$_c" >/dev/null 2>&1 && { PY_BIN="$_c"; break; }
+done
+if [ -z "$PY_BIN" ]; then
+  echo "TFM: FAIL=no_python  （系统既无 python3 也无 python；探针需要 python+numpy）"
+  log "找不到 python3 / python"
+  exit 0
+fi
+log "解释器: $PY_BIN ($($PY_BIN -V 2>&1))"
+# numpy 是硬依赖（判定主体要算矩阵），缺了就明确报，别让 Traceback 藏进日志
+if ! "$PY_BIN" -c "import numpy" 2>/dev/null; then
+  echo "TFM: FAIL=no_numpy  （$PY_BIN 缺 numpy；这是判定主体的硬依赖）"
+  log "$PY_BIN 缺 numpy"
+  exit 0
+fi
 log "=== transforms 口径探测 $(date '+%F %T %Z') ==="
 
 hr() { printf '%s\n' "────────────────────────────────────────────────────────────"; }
@@ -95,7 +115,7 @@ log "抽样 $NS 个:"
 printf '%s\n' "$PICK" | sed 's/^/  /' >> "$LOG"
 
 # ── 判定主体（纯 stdlib + numpy，不依赖 torch）──
-python - "$ROOT" "$NS" >> "$LOG" 2>&1 <<'PY'
+"$PY_BIN" - "$ROOT" "$NS" >> "$LOG" 2>&1 <<'PY'
 import json, os, sys
 import numpy as np
 
@@ -287,7 +307,7 @@ PY
 # ⚠️ 原来用 2>/dev/null 吞掉 stderr，导致 python 报任何错都只显示
 #    "FAIL=parse_error"（那是兜底默认值），真实原因不可见（2026-12-11 峰哥踩到）。
 #    改为：stderr 落日志，且 python 非零退出时把退出码带回短码。
-TFM=$(python - "$LOG" 2>>"$LOG" <<'PY'
+TFM=$("$PY_BIN" - "$LOG" 2>>"$LOG" <<'PY'
 import re, sys
 p = sys.argv[1]
 try:
