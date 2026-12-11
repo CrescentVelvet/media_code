@@ -43,14 +43,34 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/_paths.sh"
 
-# ⚠️ conda 26.9.4 实测会输出 no-plugins 提示并让 `conda create` 失败（2026-12-11 峰哥踩到）。
-#    报错形如：
-#      Example: conda --no-plugins install <package>
-#      Alternatively, you can set the CONDA_NO_PLUGINS environment variable ...
-#    本机用 fake conda 验证：设 CONDA_NO_PLUGINS=true 后退出码 1 → 0。
-#    在这里统一设上，后续所有 conda 子命令（create/install/env）都受益；
-#    已设的同名变量不覆盖。
-export CONDA_NO_PLUGINS="${CONDA_NO_PLUGINS:-true}"
+# ── conda solver（2026-12-11 两轮实测踩坑，务必看完）─────────────────────
+# 轮1：conda create 失败，贴回输出里有
+#        Example: conda --no-plugins install <package>
+#        Alternatively, you can set the CONDA_NO_PLUGINS environment variable ...
+#      我据此设了 CONDA_NO_PLUGINS=true（**这是错的**，见轮2）。
+# 轮2：设了之后报
+#        CondaValueError: You have chosen a non-default solver backend (libmamba)
+#        but it was not recognized. Choose one of: classic
+#      → 根因：conda 26.9.4 **默认 solver 就是 libmamba**，而 libmamba 是**插件**提供的；
+#        关掉插件 → libmamba 不可用 → 只剩 classic → 报错。
+#      ⚠️ 轮1 的 no-plugins 提示只是**警告性输出**，不是失败真因；
+#        我当时用 fake conda 验证「退出码 1→0」是**无效验证**（假 conda 不会真依赖插件）。
+#
+# 正解：**不碰插件开关**，改为显式指定 solver。
+#   - 默认用 classic（不依赖插件，最稳）
+#   - 想要 libmamba 的速度就显式写 `--solver=libmamba`（此时插件必须是开着的）
+CONDA_SOLVER="${CONDA_SOLVER:-classic}"
+case "$CONDA_SOLVER" in
+  libmamba|classic) : ;;
+  *) echo "  ⚠️  CONDA_SOLVER=$CONDA_SOLVER 无效（只能是 classic 或 libmamba），回退 classic"
+     CONDA_SOLVER=classic ;;
+esac
+echo "  conda solver  : $CONDA_SOLVER"
+# 若外部把 CONDA_NO_PLUGINS 设成 true 且想要 libmamba，会冲突 → 明确提示
+if [ "$CONDA_SOLVER" = "libmamba" ] && [ "${CONDA_NO_PLUGINS:-}" = "true" ]; then
+  echo "  ⚠️  libmamba 依赖插件，但 CONDA_NO_PLUGINS=true —— 改用 classic"
+  CONDA_SOLVER=classic
+fi
 
 # conda 子命令完整输出落这里（避免 `| tail` 截断真实错误、且吞退出码）
 _cclog="${PROBE_LOG:-/tmp/hisi_b200_10_setup.log}"
@@ -167,13 +187,13 @@ if ! conda env list 2>/dev/null | awk '{print $1}' | grep -qx "$ENV_NAME"; then
     #   ① `2>&1 | tail -8` 会**截断真实错误**（贴回来的只是尾部，看不到根因）
     #   ② `| tail` **吞掉 conda 的退出码**，$? 恒为 tail 的 0 → 失败也可能被当成功
     #   改为：完整输出落日志，终端只回尾部；退出码用 PIPESTATUS[0] 取。
-    conda create -n "$ENV_NAME" "python=$PY_VER" -y > "$_cclog" 2>&1
+    conda create -n "$ENV_NAME" "python=$PY_VER" -y --solver="$CONDA_SOLVER" > "$_cclog" 2>&1
     _ccrc=$?
     tail -12 "$_cclog"
     if [ "$_ccrc" -ne 0 ]; then
         echo "     ── conda create 完整输出见 $_cclog（退出码 $_ccrc）──"
-        # conda 26.x 报 "no-plugins" 提示时，多半是插件系统干扰 → 给可直接用的绕过
-        echo "     若报上面那种 no-plugins 提示，先试：CONDA_NO_PLUGINS=true 重跑本脚本"
+        echo "     ── 可试：CONDA_SOLVER=libmamba bash 10_setup_env_2xplat.sh ──"
+        echo "     ── 其它可能：ToS 未接受（蓝区踩过）、代理证书、channel 不通 ──"
         die "conda create 失败（退出码 $_ccrc）"
     fi
 else
@@ -199,7 +219,7 @@ else
     # --override-channels：不加会解析 defaults（repo.anaconda.com），
     # 未接受 ToS 的机器会 CondaToSNonInteractiveError 直接退出（蓝区 16 号踩过）。
     # 同 conda create：完整输出落日志，退出码别被 `| tail` 吞（否则失败也看不出原因）
-    conda install -p "$ENV_PREFIX" -y --override-channels -c nvidia -c conda-forge \
+    conda install -p "$ENV_PREFIX" -y --solver="$CONDA_SOLVER" --override-channels -c nvidia -c conda-forge \
         "cuda-nvcc=$CUDA_NVCC_VER" "cuda-cudart-dev=$CUDA_NVCC_VER" \
         "gxx_linux-64=$GXX_VER" > "$_cclog" 2>&1
     _cci=$?
