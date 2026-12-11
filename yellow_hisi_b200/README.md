@@ -309,6 +309,61 @@ bash yellow_hisi_b200/01_probe.sh
 > 只读、不写业务文件、不占 GPU、**不测上传通道**（保密机探测上行可能触发审计）。
 > 需要某段细节时再单独取：`sed -n '/--- nvidia-smi/,/^---/p' /tmp/hisi_b200_probe.log`
 
+### 6.2 第一轮实测结论（2026-12-11，`8138bbd`）
+
+```
+VERDICT: R=clean@8138bbd G=B200x7 D=drv595.71.05 NV=LOW12.1 T=NOTORCH
+         C=NOCONDA N=net=hf,pt S=NOSLURM K=52T
+```
+
+| 项 | 实测 | 判定 |
+|---|---|---|
+| 仓库 | `clean@8138bbd` | ✅ 与本机 commit 一致 |
+| GPU | **B200x7**，物理 8 张 | ⚠️ 少 1 张，见 §6.3 Q1 |
+| 驱动 | 595.71.05 | ✅ 远超 550 要求 |
+| nvcc | **LOW12.1** | 🔴 **编不出 sm_100**（需 ≥ 12.8） |
+| torch / conda | `NOTORCH` / `NOCONDA` | ⚠️ 环境未建，或 conda 在非标准路径 |
+| 网络 | 仅 `hf`、`pt` 通 | ⚠️ **github 与 pypi 不通** |
+| 调度 / 磁盘 | 无 Slurm / 52T | ✅ 充足 |
+
+**核心约束：系统 CUDA 12.1 距 sm_100 门槛差两代。** 任何需现场编译的扩展（gsplat、flash-attn）
+在这台机器上默认会失败。后续装环境必须走 **conda 自带 CUDA Toolkit ≥ 12.8**，不要指望系统 nvcc。
+
+### 6.3 第二轮探针 `02_probe2.sh`（查 5 件事，仍只回一行）
+
+```bash
+bash yellow_hisi_b200/02_probe2.sh
+# VERDICT2: GP=… NSMI=… VIS=… CO=… PYT=… CU=… GH=… PIP=…
+```
+
+| 字段 | 含义 | 我要看的 |
+|---|---|---|
+| `GP=` | 可见 GPU 数 | `8of8` ✅；`7of8?` ⚠️ 与物理 8 张不符，**必须查清** |
+| `NSMI=` | `nvidia-smi -L` 计数 | 与 `GP` 对照，判断是驱动漏认还是被环境变量限制 |
+| `VIS=` | `CUDA_VISIBLE_DEVICES` | `none` = 程序内编号即物理编号；**有值则编号会被重排** |
+| `CO=` | conda 安装路径 | `none` = 没装；给路径才能建 env |
+| `PYT=` | 带 torch 的 python | 决定复用现有 env 还是新建 |
+| `CU=` | conda 能否装 CUDA ≥ 12.8 | `can:12.8.x/…` ✅ 这是绕开系统 12.1 的关键 |
+| `GH=` | 可用的代码/包源 | 列出**通的**；github 主站不通时看 `codeload` |
+| `PIP=` | pip 位置与源 | 决定 `pip install` 走哪个索引 |
+
+#### ⚠️ 用卡编号的头号坑（务必先确认 `VIS`）
+
+你提到用 **4 卡和 5 卡**。如果 `CUDA_VISIBLE_DEVICES` 已被设置（或将来要设），**程序内编号会被重排**：
+
+```bash
+CUDA_VISIBLE_DEVICES=4,5 python train.py   # 程序里看到的 device 是 cuda:0 / cuda:1，不是 4/5
+```
+
+所以训练脚本里**永远不要写死 `cuda:4`**，一律：
+
+```bash
+export CUDA_VISIBLE_DEVICES=4,5    # 物理卡号
+# 脚本内只用 cuda:0 / cuda:1，或 torch.cuda.device_count() 自动判断
+```
+
+卡号以后会变（你说过），所以**卡号只放在命令行/环境变量里，不进脚本、不进配置文件**。
+
 
 ## 7. 结论记录
 
