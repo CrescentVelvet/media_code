@@ -28,17 +28,24 @@
 | 维度 | H100（蓝区） | B200（本机，厂商规格） | 影响 |
 |---|---|---|---|
 | 架构 | Hopper sm_90 | **Blackwell sm_100**（compute_cap 10.0） | 预编译 wheel 未必带 sm_100 → 可能需现场编译 |
-| CUDA | 12.x | **≥ 12.4**，驱动 ≥ 550 | 旧 torch / 旧 nvcc 不识别卡（`nvidia-smi` 认不到是最常见首障） |
+| **编译** CUDA Toolkit | ≥ 11.8 | **≥ 12.8** 才原生支持 sm_100 | nvcc < 12.8 **编不出** sm_100 kernel（12.0–12.7 只是"识别但不完整"） |
+| **运行** 驱动 | — | 驱动需支持 CUDA ≥ 12.4 运行时 | 驱动 < 550 时 `nvidia-smi` 都认不到卡，是最常见首障 |
 | 显存 | 80 GB | **192 GB HBM3e**（HGX 实配 ~180 GB） | batch 可放大，但**别照搬 H100 的 batch 数值当基准** |
 | 带宽 | 3.35 TB/s | **8 TB/s** | 大 batch 吞吐受益，但瓶颈可能转到数据加载 |
 | flash-attn / gsplat 等 | 按 sm_90 编译 | 需 **sm_100** 编译 | JIT 编译耗时长、易失败，是首要风险点 |
+
+> ⚠️ **「编译」和「运行」是两条独立门槛，别混**（2026-12-11 查 NVIDIA 架构矩阵后修正）：
+> - **编 sm_100 kernel**：CUDA Toolkit **≥ 12.8**（12.8 是首个"完整支持 Blackwell"的版本）
+> - **把已编好的程序跑起来**：驱动支持对应 CUDA 运行时即可（B200 上 12.4+ 可用）
+>
+> 我此前把这两条写成一句"CUDA ≥ 12.4"，是错的——如果 `nvcc` 是 12.4，`TORCH_CUDA_ARCH_LIST=10.0` 会直接编译失败。
 
 **首次上机必须实测四项**，没确认前任何"能跑"都是猜的（`00_precheck.sh` 第 3 节已含）：
 
 ```bash
 nvidia-smi --query-gpu=name,memory.total,compute_cap --format=csv
 # 期望 compute_cap 为 10.0；若报错或不显示，多半是驱动 < 550
-nvcc --version                      # 需 CUDA >= 12.4
+nvcc --version          # 编 sm_100 需 >= 12.8；仅运行已编好的程序可更低
 python -c "import torch;print(torch.__version__, torch.version.cuda, torch.cuda.get_device_capability())"
 # 期望 capability 为 (10, 0)；若是 (9, 0) 说明拿错卡或驱动回退
 ```
@@ -90,7 +97,7 @@ python -c "import torch;print(torch.__version__, torch.version.cuda, torch.cuda.
 黄区的盘位、环境前缀我一无所知，所以**不用 `:-default` 猜**：
 
 ```bash
-: "${HQ_MODEL_DIR:?❌ 请设置 HQ_MODEL_DIR（权重根，例：/xxx/model）}"
+: "${HISI_B200_MODEL_DIR:?❌ 请设置 HISI_B200_MODEL_DIR（权重根，例：/xxx/model）}"
 ```
 
 宁可第 3 行报错停下，也不要跑到 `torch.load` 才崩——那样峰哥看到的是无关堆栈，又多一轮往返。
@@ -111,7 +118,7 @@ push/pull 是唯一通道 ⇒ **代码必须先 commit**。入口第一件事打
 
 1. **头部信息块**：打印 `HEAD` + 分支 + 关键环境变量实际取值 + `nvidia-smi` 摘要
 2. **前置检查**：权重存在、数据目录存在、输入目录**先检查后建输出目录**
-3. **失败给一句可执行的话**：`❌ 缺 X：请把 Y 放到 $HQ_MODEL_DIR/<file>`，不要只说「not found」
+3. **失败给一句可执行的话**：`❌ 缺 X：请把 Y 放到 $HISI_B200_MODEL_DIR/<file>`，不要只说「not found」
 4. **日志默认落文件**：无 tty 会话里进度条刷屏，`tee` 到文件后贴关键段
 5. **不要自动删/自动覆盖**：黄区样本难得，检查点只增不删，覆盖前必须问
 
@@ -121,13 +128,13 @@ push/pull 是唯一通道 ⇒ **代码必须先 commit**。入口第一件事打
 
 ```bash
 cd <代码仓>/media_code/yellow_hisi_b200
-HQ_MODEL_DIR=/path/model HQ_DATA_DIR=/path/data HQ_OUT_DIR=/path/out \
+HISI_B200_MODEL_DIR=/path/model HISI_B200_DATA_DIR=/path/data HISI_B200_OUT_DIR=/path/out \
   bash 00_precheck.sh 2>&1 | tee ~/precheck_$(date +%Y%m%d_%H%M).log
 ```
 
 它会把 `HEAD`、GPU、Python/conda、各下载通道可达性、三个目录可写性、调度方式一次打全。**别挤牙膏**——一次贴全比五轮往返便宜，而黄区每轮都贵。
 
-输出末尾有 `HQ_PRECHECK_DONE` 标记，看不到就说明脚本中途死了，把完整文件贴回来。
+输出末尾有 `HISI_B200_PRECHECK_DONE` 标记，看不到就说明脚本中途死了，把完整文件贴回来。
 
 ## 7. 结论记录
 
@@ -135,13 +142,19 @@ HQ_MODEL_DIR=/path/model HQ_DATA_DIR=/path/data HQ_OUT_DIR=/path/out \
 - 不能写「已验证」「已通过」，写「峰哥执行，日志见 <日期>；我未复核机器状态」
 - 环境细节（GPU 型号、驱动、conda 前缀、各通道是否放行）一旦确认，回填本文第 1 节
 
-## 8. 与蓝区分工
+## 8. 与蓝区分工（严格同构，2026-12-11 峰哥定）
 
-| 要做什么 | 放哪 |
-|---|---|
-| 通用训练脚本、算法本体 | `<algo>/`（跨机可跑） |
-| 蓝区 Slurm 提交、8 卡 DDP、集群路径 | `canada_h100/` |
-| 黄区机器自检、黄区特有前置检查、黄区运行入口薄壳 | 本目录 |
-| 黄区路径/环境的猜测 vs 实测 | 本目录 README，实测回填第 1 节 |
+**和 `canada_h100/` 完全同一个原则**：算法脚本进算法目录，本目录只放「只在这台机器上有意义」的脚本。
+
+| 要做什么 | 放哪 | 例子 |
+|---|---|---|
+| 通用训练/推理脚本、算法本体 | **`<algo>/`** | `finesplat/`、`hisilicon_bench/`、`mvp/` |
+| 本机专属：自检、环境体检、这台机器的调度/batch 入口（**薄壳**，调算法目录脚本） | **本目录** | `00_precheck.sh` |
+| 路径适配（不同机器的权重/数据根） | 环境变量（`HISI_B200_*`），**不写进算法脚本** | — |
+| 蓝区 Slurm / 8 卡 DDP / 集群路径 | `canada_h100/` | 不要拿过来改路径 |
+
+**判断标准同 `AGENTS.md` §1：换台机器还能不能跑。** 能跑 → 算法目录；只有在这台 B200 上才成立 → 本目录。
+
+变量命名也按机器前缀：本机一律 `HISI_B200_*`，不用泛化的 `HQ_*`（将来有第二台黄区机器时，`HQ_` 无法区分归属）。算法目录里的脚本要读这些变量时，写 `: "${HISI_B200_MODEL_DIR:?...}"` 即可，**不要在算法脚本里写死机器路径**。
 
 规则同 `AGENTS.md` §1「机器目录 vs 算法目录」：算法目录引用本机须知时写一句指过来，**不复制机器知识**。
