@@ -216,7 +216,111 @@ attention3: // (patch_size * 4) = 448 // 32 = 14
 | 1-a（`ckpt_0000000000120000.pt`） | ❌ | tokenizer `(256, 192)` vs 需要 `(256, 768)` |
 | 1-b（`ckpt_0000000000085000.pt`） | ❌ | 同上 |
 | 1-c（`ckpt_*/stage1_joint`） | ❌ | 同上 |
+| FineSplat 官方 `stage1_224res.pt` | ❌（本实验框架下） | 与本实验的 `mvp.MVPModel` **不是同一个模型**；原生路径见 §2.6 |
 | **MVP 官方 `mvp.pt`** | ✅ | tokenizer **实测 `(256, 768)`**，直接匹配 |
+
+### 2.6 领导指示改用 FineSplat Stage-1 续训：实测阻断点清单（2026-12-11）
+
+> **背景**：2026-12-11 领导指示「用 FineSplat 的 stage-1 续训」。用户明确
+> 「B001（正在上传的 `finesplat_448res_hr_stage1_B001.pt`）我也不清楚怎么训的，
+> 与本实验无关」，故 B001 不入本路线。
+> 本节只做一件事：**把 FineSplat 原生 Stage-1 路线真正跑通所需的阻断点逐条实测列出**，
+> 而不是替换 §2 的结论。**这不是「换个权重」，而是换模型类 + 换代码库 + 换训练入口。**
+
+#### 2.6.1 关键前提：官方 224 与 `TwoExpertModel` 是**完全同形**的（已实测通过）
+
+此前的 §2.1 把 `stage1_224res.pt` 判为 ✅ 之外，理由只写了「模型类不同」，
+**现已实测确认它在本模型内是零转换可加载的**，这一点必须先讲清楚，否则下面
+的阻断点会被误读成「权重不能用」。
+
+实测（`finesplat/_probe_twoexpert_load.py`，服务器 `/data/00950754/repos/2Xplat`）：
+
+```
+class_name = src.model.model.TwoExpertModel
+[2] 构造 TwoExpertModel ...   → 参数张量 914
+[3] ckpt 张量数 = 914
+    ✅ strict=True 通过 —— 官方 224 与该模型完全同形，可直接原生续训
+```
+
+改成目标配置（`resize_h/w=448`、`num_views=[10]`、`target_views=[10]`、`batch=1`）后重测，
+**`strict=True` 仍然通过**：
+
+```
+✅ 构造成功: 张量=914
+  attention2 grid: 56 x 56
+  attention3 grid: 28 x 28
+  gaussian_decoder.1: (92, 1024)
+✅ 官方224 strict=True 在 448 + 10v 下仍通过 → 形状与分辨率/视角数无关
+```
+
+**原因**：`2Xplat/src/model/model.py:702-703` 的 `self.width/height` 取自
+`config.data.resize_w/resize_h`，`attention2/3` 的网格是 `width//(patch*2)` /
+`width//(patch*4)` **现算**（`:813-824`），PRoPE 的 `patches_x/y` 是传参不是 buffer
+（`prope_custom.py:265` 只做 `seqlen == cameras*px*py + cameras*reg` 断言）。
+**换分辨率、换视角数都不改任何权重形状。**
+
+#### 2.6.2 阻断点清单（逐条实测，含解法与代价）
+
+| # | 阻断点 | 实测现象 | 解法 | 代价 | 状态 |
+|---|---|---|---|---|---|
+| **1** | 权重初始化路径存在但**内容为空** | `stage1.yaml` 的 `mvp_weights_path: pretrained_weights/appearance_backbone.pt`，全盘 `find` **不存在** | 该文件只是 `load_ckpt` 的初始占位，**随后被 `resume_ckpt` 的官方 224 覆盖**。建一个空 `{"ema":{}}` 占位即可（`load_ckpt` 用 `strict=False`，空字典不报错） | 极低 | ✅ 已验证 |
+| **2** | DA3-Giant 权重路径不在仓内 | 仓内 `pretrained_weights/` 只有 `imagenet-vgg-verydeep-19.mat`；DA3 在 `/data/00950754/weights/da3_giant.safetensors`（5.1G） | `ln -sf` 接入（已执行） | 极低 | ✅ 已解决 |
+| **3** | 训练入口在 **2Xplat 仓**，不在 FineSplat 仓 | FineSplat `src/commands/` 只有 `train_finesplat.py`（Stage-2/e2e）、`inference_finesplat.py`、`eval_prune.py`，**无 Stage-1 训练**；`stage1.yaml` 头部写明 `Run from the 2Xplat repository` | `cd /data/00950754/repos/2Xplat && torchrun --nproc_per_node N -m src.commands.train --config <stage1.yaml>` | 低（仓已在） | ✅ 已定位 |
+| **4** | 本实验框架（`mvp.MVPModel`）**无法**加载官方 224 | §2.1/§2.2 已证：`mvp.MVPModel` 无 `pose_regressor`、`gaussian_decoder` 为 `(1984,1024)` vs 官方 `(92,1024)` | **不能混用**。走原生路线就必须整体切到 `TwoExpertModel`（下方 §2.6.3） | **高** | ⚠️ 决策点 |
+| **5** | `load_ckpt` 是 `strict=False`，静默漏权重 | `2Xplat/src/model/model.py:1258` `self.load_state_dict(checkpoint["ema"], strict=False)`，注释掉 missing/unexpected 打印（`:1259-1260`） | 训练前必须**独立跑一次 strict=True 校验**（本次已做，914/914 命中）；否则「没报错」可能等于「一个都没加载」 | 低 | ✅ 已校验 |
+| **6** | 数据清单指向 **480P**，本实验要 960P | `src/data/dl3dv_train.txt` 10347 行，实际 `head` 显示指向 `dl3dv_480_fs` | 换成 960P 清单（`dl3dv_960_fs`，转换中） | 中（等转换完成） | ⏳ 进行中 |
+| **7** | 训练配置要改 5 处才符合本实验口径 | 官方 `num_views: [6,12,24,32]` / `target_views: [6,6,6,1]` / `resize 224²`；本实验要 10v 自一致 448² | 改 `resize_h/w=448`、`num_views=[10]`、`target_views=[10]`、`res_dict=[[448,448]]`、`batch_size_per_gpu=[1]`。**已实测构造通过且官方权重仍 strict 命中** | 低 | ✅ 已验证 |
+| **8** | wandb 必填 | `wandb_entity/project/group/exp_name` 都是 `your_*` 占位 | 填真实值或离线模式 | 低 | ⚠️ 待定 |
+| **9** | PRoPE 网格会随分辨率变，但**无硬编码** | `patches_x = width//(patch*2)`，224 时 28×28，448 时 56×56 | 无需改代码 | 无 | ✅ 已验证 |
+
+#### 2.6.3 与 MVP 路线的本质差异（这是真正的决策点，不是技术细节）
+
+| 维度 | MVP 路线（本实验原设计） | FineSplat 原生路线 |
+|---|---|---|
+| 模型类 | `mvp.MVPModel`（162 张量） | `TwoExpertModel`（**914 张量**，含 `pose_regressor` 686 项） |
+| 代码库 | MVP 仓 | **2Xplat 仓**（FineSplat 只是配置+Stage-2） |
+| 起点权重 | `mvp.pt`（需切片 `1984→1472` 降 opacity） | **官方 224，`strict=True` 零转换** ✅ |
+| patch / gpp | 8 / 64（像素对齐） | **4 / 4**（`gaussians_per_patch: 4`，stride 2px） |
+| group_size / opacity_degree | 4 → 需改 2 / 2 → 需降 0 | **2 / 0，原生匹配** ✅ |
+| 每视角高斯（448²） | 200,704（=56²×64） | **125,440**（=56²×4×4，`gpp=4`） |
+| 位姿来源 | 外部 raymap 输入 | **DA3-Giant 内部预测**（`pose_regressor`） |
+| 训练入口成熟度 | 已验证（1-a/1-b/1-c 跑通） | **未在本仓验证过**，配置现成但无实测记录 |
+| 与 Stage-2 衔接 | 无（产品不投 Stage-2） | **原生支持**（官方主线） |
+
+**最重要的两条**：
+
+1. **官方 224 的优势（group=2 / opacity_degree=0 / patch=4+gpp=4）是真实的**，
+   而且和 `stage1.yaml` 逐字一致——这条路在「配方原生性」上确实优于 `mvp.pt`
+   （后者要切 `1984→1472`、把 `group_size` 4 改 2）。
+2. **但它换了模型类和代码库**。本实验文档 §3~§7 的评测口径、50 号改造、
+   `mvp/_prep.py` 预处理移植、9 号权重转换脚本**全部作废**，需要按 `TwoExpertModel`
+   重做。这不是成本估算问题，是**另一个实验**。
+
+#### 2.6.4 若领导坚持，最短可执行路径（按依赖排序）
+
+| 步 | 动作 | 前置 | 预估 |
+|---|---|---|---|
+| 0 | 建 `appearance_backbone.pt` 空占位 + `ln -sf da3_giant.safetensors` | 无 | ✅ 已完成 |
+| 1 | strict=True 校验官方 224 命中 914/914 | 步 0 | ✅ 已完成 |
+| 2 | 等 960P 转换完成（当前 4521/10347） | — | ~17h |
+| 3 | 写 960P 清单（10347 行，指向 `dl3dv_960_fs`） | 步 2 | 分钟级 |
+| 4 | 复制 `stage1.yaml` → `exp448_p4_10v.yaml`，改 5 处（见阻断点 7） | 无 | 分钟级 |
+| 5 | 200 步冒烟：验证 `resume_ckpt` 生效（打印 `Loaded 2Xplat checkpoint` + step 从 5000 起）+ 显存/步速 | 步 3、4 | ~0.5h |
+| 6 | 5K 阶段验收 → 85K 正式 | 步 5 | 待实测 |
+
+**⚠️ 步 5 的验收口径**：`load_ckpt` 的 `strict=False` 与 `auto_resume_job` 是两条
+独立路径。`resume_ckpt` 走后者（`train.py:259-266`），若它**静默失败**会从 step 0
+随机重训而看不出异常。必须同时看三处：① 日志有 `Loaded 2Xplat checkpoint`；
+② 起始 step 是 5000 而非 0；③ 首个 loss 明显低于随机初始化。
+
+#### 2.6.5 尚未验证的风险（不得当成已通过）
+
+| 风险 | 为什么没验证 | 怎么验 |
+|---|---|---|
+| 2Xplat 训练入口在本机环境能否真跑起来（依赖、`init_config`、`api_keys.yaml`） | 只做了 CPU 构造+加载，**没跑 DV 训练循环** | 步 5 冒烟 |
+| 448²/10v 的真实显存峰值 | 无实测 | 步 5 冒烟 |
+| `125,440` 高斯/视角（gpp=4）够不够表达 448² 细节 | 高斯数只有 MVP 路线的 **62.5%**（125440 vs 200704） | 5K 验收看 PSNR |
+| DA3 在位姿上的增益/损失 | 官方主线用 DA3，但本实验原本固定外部位姿 | 需要独立对照 |
 
 ### 2.2 形状证据（实测，非推断）
 
