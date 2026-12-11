@@ -266,6 +266,27 @@ for sd in scenes:
     print(f"  B. 相机位置跨度(transforms 原值): "
           f"{np.ptp(centers_raw, axis=0).round(3).tolist()}")
 
+    # ── 先判拍摄方式：轨迹共线性（PCA 第一主成分方差占比）──
+    # 为什么需要：**前进式拍摄**（DL3DV 大量场景是手持/无人机前进）相机位置近似共线，
+    # 场景中心落在轨迹上 → 前半段 to_center 朝前、后半段朝后 → 「朝向场景中心」
+    # 打分被平均抵消 ≈ 0，四种组合全落模糊区。
+    # 这正是 EXPERIMENTS.md 记的「dot(cam_+z, 相机→质心) 在前进式拍摄趋近 0，
+    # 200 场景批量 57/200 落灰区」。
+    #
+    # 合成数据实测：严格共线 1.0000 / 加抖动 0.9995 / 环绕圆弧 0.5000。
+    # 阈值 0.95。
+    _cc = centers_raw - centers_raw.mean(axis=0)
+    try:
+        _sv = np.linalg.svd(_cc, compute_uv=False)
+        collin = float(_sv[0] ** 2 / max((_sv ** 2).sum(), 1e-12))
+    except Exception:
+        collin = float("nan")
+    forward_shot = bool(collin > 0.95)
+    print(f"  轨迹共线性(PCA 第一主成分方差占比) = {collin:.4f}"
+          f"  → {'**前进式拍摄**' if forward_shot else '环绕/一般拍摄'}")
+    if forward_shot:
+        print("    前进式：改用「朝向 · 全局位移方向」判据（不用场景中心）")
+
     combos = {
         "A4@T@C  (23号当前)": lambda T: A4 @ T @ C_FLIP,
         "T@C     (仅相机翻转)": lambda T: T @ C_FLIP,
@@ -273,7 +294,8 @@ for sd in scenes:
         "T       (不换基)": lambda T: T,
     }
     results = []
-    print("  组合扫描（fwd·to_center 的均值，>0 = 相机朝场景内部）：")
+    _crit = "朝向·全局位移" if forward_shot else "朝向·to_center"
+    print(f"  组合扫描（判据 = {_crit}，>0 = 相机朝向合理）：")
     for name, fn in combos.items():
         try:
             W = np.stack([np.linalg.inv(fn(Ts[i])) for i in range(len(Ts))])
@@ -283,14 +305,28 @@ for sd in scenes:
         w2c = W[:, :3, :3]
         # OpenCV 约定：w2c 的第 3 行（+Z 轴在世界系的方向）= 相机朝向
         fwd_world = w2c[:, 2, :3]                      # (N,3) ← 必须切到 3 列
-        # ⚠️ `w2c[:, 2, :]` 是 4 列（含平移分量），与 3 维的 to_c 相乘会
-        #    广播失败（2026-12-11 自测踩到 shapes (12,4) vs (12,3)）。
-        # 🔴 关键修正：centers 用**该组合换基后**的相机位置
+        # ⚠️ `w2c[:, 2, :]` 是 4 列（含平移分量），与 3 维向量相乘会广播失败
+        #    （2026-12-11 自测踩到 shapes (12,4) vs (12,3)）。
+        fwd_n = fwd_world / np.maximum(
+            np.linalg.norm(fwd_world, axis=1, keepdims=True), 1e-9)
+        # 🔴 centers 必须用**该组合换基后**的相机位置（A4 是世界侧左乘会一起换基）
         centers = np.stack([fn(Ts[i])[:3, 3] for i in range(len(Ts))])
-        scene_c = centers.mean(axis=0)
-        to_c = scene_c - centers
-        to_c = to_c / np.maximum(np.linalg.norm(to_c, axis=1, keepdims=True), 1e-9)
-        score = float((fwd_world * to_c).sum(axis=1).mean())
+
+        if forward_shot:
+            # 前进式：用首尾位移方向（全局，不逐帧 —— 逐帧在环绕时会变号）
+            disp = centers[-1] - centers[0]
+            dn = float(np.linalg.norm(disp))
+            if dn < 1e-9:
+                print(f"    {name:24s} 首尾位移为 0，跳过")
+                continue
+            ref = disp / dn
+            score = float((fwd_n @ ref).mean())
+        else:
+            scene_c = centers.mean(axis=0)
+            to_c = scene_c - centers
+            to_c = to_c / np.maximum(np.linalg.norm(to_c, axis=1, keepdims=True), 1e-9)
+            score = float((fwd_n * to_c).sum(axis=1).mean())
+
         # 轨迹连续性：相邻帧平移量的相对大小
         tr = np.linalg.norm(np.diff(W[:, :3, 3], axis=0), axis=1)
         cont = float(np.median(tr)) if len(tr) else 0.0
@@ -309,9 +345,16 @@ for sd in scenes:
               f" —— 场景中心近似失效（可能是直线轨迹或近零基线）")
 
     if not inward:
-        print("  ❌ 没有任何组合给出「相机朝场景内部」—— 判据失效，需人工看日志")
+        # 走到这里说明两个判据都失效（前进了新判据后仍无组合得分 > 0.5）。
+        # 常见原因：轨迹退化（首尾位移≈0 且位置共线）、帧数太少、或近零基线场景。
+        print(f"  ❌ 判据失效（轨迹共线性 {collin:.4f}，拍摄方式 "
+              f"{'前进式' if forward_shot else '环绕/一般'}）—— 需人工看日志")
+        print("     → 本探针无法判「是否已转 OpenCV」，须逐位对拍：")
+        print("       python finesplat/24_audit_dl3dv_pose.py")
+        print("       ⚠️ 24 号只吃 zip；黄区是解压目录，需先打包或改它（见 README §6.7）")
         verdicts.append(("ambiguous", sid,
-                         f"no_inward at={a_txt} det={'refl' if refl else 'ok'}"))
+                         f"collin={collin:.3f} forward={forward_shot} at={a_txt} "
+                         f"det={'refl' if refl else 'ok'}"))
     else:
         inward_names = {n.split()[0] for n, _ in inward}
 
@@ -477,7 +520,12 @@ if any("非整数" in l for l in txt.splitlines()): warn.append("SCALE_NONINT")
 if any("没找到 images_" in l for l in txt.splitlines()): warn.append("NO_IMG_DIR")
 
 parts = [f"NS={ns}", f"M23={n_match}", f"DIFF={n_diff}"]
-if n_other: parts.append(f"OTH={n_other}")
+# forward_shot / ambiguous / mismatch 等非 match23/DIFF 的情形，单列出来
+other_kinds = sorted({v[0] for v in verd if v[0] not in ("match23", "DIFF")})
+if n_other:
+    parts.append(f"OTH={n_other}")
+if other_kinds:
+    parts.append("KIND=" + ",".join(other_kinds))
 if conv_set: parts.append("CONV=" + ",".join(conv_set))
 if best_set: parts.append("BEST=" + ",".join(best_set))
 if at_set: parts.append("AT=" + ",".join(at_set))
