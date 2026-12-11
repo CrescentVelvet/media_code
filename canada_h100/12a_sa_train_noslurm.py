@@ -34,8 +34,8 @@ def parse_args():
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--gpus", default="0,1,2,3,4,5,6,7",
                    help="逗号分隔的物理 GPU 编号；cpu = CPU 调试（默认 0..7）")
-    p.add_argument("--python", default=sys.executable,
-                   help="Python 解释器（默认当前解释器）")
+    p.add_argument("--python", default="",
+                   help="Python 解释器；缺省用 --activate 之后的 python3（PATH）")
     p.add_argument("--train-script", default=str(TRAIN_SCRIPT),
                    help="训练主体路径（默认同目录 10_sa_train.py）")
     p.add_argument("--activate", default=str(DEFAULT_ACTIVATE),
@@ -91,7 +91,7 @@ def parse_gpus(text):
 def validate(args):
     if not Path(args.train_script).is_file():
         raise SystemExit("❌ 训练主体不存在：%s" % args.train_script)
-    if not Path(args.python).is_file() and "/" in args.python:
+    if args.python and "/" in args.python and not Path(args.python).is_file():
         raise SystemExit("❌ Python 不存在：%s" % args.python)
     if args.activate and not Path(args.activate).is_file():
         raise SystemExit("❌ 环境脚本不存在：%s（用 --activate '' 可关闭）" % args.activate)
@@ -105,6 +105,22 @@ def validate(args):
         raise SystemExit("❌ --resume 必须同时指定已有 --rundir")
     if args.resume and not (Path(args.rundir) / "ckpt.pt").is_file():
         raise SystemExit("❌ 续训快照不存在：%s" % (Path(args.rundir) / "ckpt.pt"))
+
+
+def build_probe(source_part, py, activate):
+    """构造环境预检的 bash 串（单引号包 Python 代码，避免多层转义）。
+
+    预检放在激活之后：确认解释器能 import torch 并打印实际解析到的路径，
+    否则 torchrun 会用系统解释器跑到一半才报 ModuleNotFoundError: torch。
+    """
+    # 内层 Python 代码只能用双引号：外层是 shell 单引号串，混用单引号会截断。
+    code = ('import sys, torch; '
+            'print("  🔧 解释器: %s" % sys.executable); '
+            'print("  🔧 torch : %s" % torch.__version__)')
+    return ("%s"
+            "{ command -v %s >/dev/null 2>&1 || { echo '❌ 找不到 %s，请检查 --activate'; exit 97; }; } && "
+            "%s -c '%s' || { echo '❌ %s 无法 import torch：环境脚本未生效或路径不对'; exit 98; }"
+            % (source_part, py, py, py, code, py))
 
 
 def main():
@@ -137,13 +153,16 @@ def main():
             raise SystemExit("❌ 训练本体的额外参数请放在 -- 之后")
         train_args += args.extra[1:]
 
+    # 解释器必须在 source 环境之后再解析：绝对路径会绕过 conda 的 PATH，
+    # 用系统 /usr/bin/python3 时会报 ModuleNotFoundError: No module named 'torch'。
+    py = args.python or "python3"
     if gpu_ids:
-        cmd = [args.python, "-m", "torch.distributed.run", "--standalone",
+        cmd = [py, "-m", "torch.distributed.run", "--standalone",
                "--nnodes=1", "--nproc-per-node", str(len(gpu_ids)),
                str(args.train_script)] + train_args
     else:
         train_args.append("--device=cpu")
-        cmd = [args.python, "-m", "torch.distributed.run", "--standalone",
+        cmd = [py, "-m", "torch.distributed.run", "--standalone",
                "--nnodes=1", "--nproc-per-node", "1",
                str(args.train_script)] + train_args
 
@@ -172,7 +191,17 @@ def main():
 
     # bash 只负责按用户指定的方式激活环境；torchrun 的真实输出原样保留并落盘。
     quoted = " ".join("'%s'" % x.replace("'", "'\\''") for x in cmd)
-    shell_cmd = ("source '%s' && " % args.activate if args.activate else "") + quoted
+    source_part = ("source '%s' && " % args.activate) if args.activate else ""
+    probe = build_probe(source_part, py, args.activate)
+    print("  预检    : %s" % py, flush=True)
+    chk = subprocess.run(["bash", "-c", probe], env=env,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         text=True)
+    sys.stdout.write(chk.stdout)
+    if chk.returncode != 0:
+        print("❌ 环境预检失败（退出码 %d），未启动训练" % chk.returncode, flush=True)
+        return chk.returncode
+    shell_cmd = source_part + quoted
     with open(log_path, "a", encoding="utf-8", newline="\n") as log:
         log.write("start=%s\ncommand=%s\n" % (datetime.now().isoformat(), quoted))
         log.flush()
