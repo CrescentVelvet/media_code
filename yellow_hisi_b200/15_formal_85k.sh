@@ -282,7 +282,17 @@ python "$FS_DIR/01g_check_exp448_2xplat_config.py" --config "$YAML_OUT" --quiet 
 echo
 echo "## 2. 显存采样器"
 DMON_CSV="$DMON_DIR/formal_$(date +%Y%m%d_%H%M).csv"
-nvidia-smi dmon -s um -d 30 -f "$DMON_CSV" -i "$GPUS" >/dev/null 2>&1 &
+# 🔴 2026-12-11 实测：**dmon 的 `-f` 是进程结束才落盘**（-d 5 无 -c 跑 13 秒文件仍 0 字节；
+#    -c 20 跑完才写出）。训练期间读文件永远为空 → 改用 --query-gpu 循环采样（每条立即 append）。
+nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits \
+    -i "$GPUS" > /dev/null 2>&1 || echo "  ⚠️  nvidia-smi --query-gpu 不可用，显存采样会缺"
+(
+  while :; do
+    nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits \
+      -i "$GPUS" >> "$DMON_CSV" 2>/dev/null || break
+    sleep 30
+  done
+) &
 DMON_PID=$!
 echo "  dmon PID=$DMON_PID（30 秒一采，85K 步跑几小时，别采太密）→ $DMON_CSV"
 cleanup() {
@@ -326,13 +336,14 @@ hr
 # 🔴 2026-12-11 实测纠正（同 14 号）：dmon 输出**空格分隔**不是逗号，
 #    且最后一列是 ccpm（值可能是 `-`）；显存是 **fb 列（第 8 列）**。
 #    原 `awk -F','` 取 `$NF` 实测得到 0 → 「低于容量 60% 就增大 batch」会失真。
-GMEM=$(awk '
-  /^#/ { next }
-  NF < 8 { next }
-  { fb=$8; gsub(/ /,"",fb); if (fb ~ /^[0-9]+$/ && fb+0>m) m=fb+0 }
+# 格式：`index, MiB`（noheader,nounits），无表头、逗号分隔；每行一张卡一次采样。
+GMEM=$(awk -F',' '
+  NF < 2 { next }
+  { v=$2; gsub(/[ \t]/,"",v);
+    if (v ~ /^[0-9]+$/ && v+0>m) m=v+0 }
   END { if (m>0) print m }
 ' "$DMON_CSV" 2>/dev/null)
-echo "  显存峰值(dmon) = ${GMEM:-取不到} MiB"
+echo "  显存峰值(query-gpu memory.used 最大) = ${GMEM:-取不到} MiB"
 echo "  实际跑到的步数:"
 grep -oE 'Forward step: *[0-9]+' "$LOG" 2>/dev/null | tail -1 | sed 's/^/     /' \
     || echo "     （取不到）"

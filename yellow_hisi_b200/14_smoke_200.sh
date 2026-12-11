@@ -240,8 +240,30 @@ DMON_CSV="$DMON_DIR/smoke_$(date +%Y%m%d_%H%M).csv"
 # 改为：① 错误落文件 ② 启动后自检表头 ③ **按表头动态定位显存列**（不写死列号）
 #       ④ 失败时给出可手工执行的诊断命令，而不是只报「取不到」
 DMON_ERR="$DMON_DIR/dmon_err_$(date +%Y%m%d_%H%M).txt"
-nvidia-smi dmon -s um -d 5 -f "$DMON_CSV" -i "$GPUS" >"$DMON_ERR" 2>&1 &
-DMON_PID=$!
+# 🔴 2026-12-11 峰哥实测「显存峰值取不到 / 文件 0 字节」——本机已复现并定位根因：
+#    **dmon 的 `-f` 是「进程结束才落盘」**。实测：
+#      · `dmon -s um -d 5 -f X`（无 -c）跑 13 秒 → 文件始终 **0 字节**
+#      · `dmon -s um -d 1 -c 20 -f X` → 前 8 秒 0 字节，**跑完才写出 22 行**
+#    训练期间去读这个文件，永远是空的（不是自检时机问题）。
+#
+#    改用 `--query-gpu` 循环采样：**每条立即 append 落盘**，实测 3 秒就有 3 行。
+#    输出格式 `index, MiB`（用 noheader,nounits，无表头纯数字，好解析）。
+nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits \
+    -i "$GPUS" > /dev/null 2>"$DMON_ERR"   # 先探一次，确认命令可用
+if [ $? -ne 0 ]; then
+    bad "nvidia-smi --query-gpu 不可用"
+    sed 's/^/       /' "$DMON_ERR" 2>/dev/null | head -5
+    DMON_OK=0
+else
+    (
+      while :; do
+        nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits \
+          -i "$GPUS" >> "$DMON_CSV" 2>>"$DMON_ERR" || break
+        sleep 5
+      done
+    ) &
+    DMON_PID=$!
+fi
 echo "  dmon PID=$DMON_PID → $DMON_CSV"
 sleep 6
 # ── 自检：dmon 是否真活着 + 表头长什么样 ──
@@ -303,39 +325,18 @@ echo "  训练退出码 = $_RC   墙钟 = $((_T1 - _T0)) 秒"
 echo
 echo "## 4. SMOKE 汇总（把这一段贴回来）"
 hr
-# ① 显存峰值：dmon 的 **fb 列**（MiB）
-# 🔴 2026-12-11 实测纠正（原实现三处错）：
-#   本机实测 `nvidia-smi dmon -s um -c 1` 输出：
-#     # gpu     sm    mem    enc    dec    jpg    ofa     fb   bar1   ccpm
-#     # Idx      %      %      %      %      %      %     MB     MB     MB
-#         0     25     15      0      0      0      0   1956  32739      -
-#   ① **空格分隔，不是逗号** —— 原 `awk -F','` 会把整行当一列，$NF 就是整行；
-#   ② **最后一列是 ccpm（值可能是 `-`）**，不是显存；
-#   ③ 显存是 **fb 列**（第 8 列），bar1 是第 9 列（那是 BAR1 空间，不是显存占用）。
-#   另：.csv 扩展名不会改变 dmon 的输出格式。
-#   改为：跳过 `#` 开头行，按空白分列取 fb 所在列（用表头动态定位，不写死列号）。
-# 🔴 2026-12-11 实测「取不到」后重写：按**表头动态定位**显存列，不写死 $8。
-#   H100 的 `dmon -s um` 表头是 `gpu sm mem enc dec jpg ofa fb bar1 ccpm`，
-#   B200（HBM3e）可能不同（hbm / 缺列 / 列序变）。所以：
-#     ① 先从表头找显存列名（fb / hbm / mem_used 之类）
-#     ② 找不到就**报出实际表头**让人判断，而不是静默返回空
-# 🔴 **表头第一列是 `#`，数据行没有** —— 表头比数据行多一列，列号会错位 1！
-#   实测：表头 `# gpu sm mem enc dec jpg ofa fb bar1 ccpm` 里 fb 是第 9 列，
-#   但数据行 `0 25 15 0 0 0 0 1956 32739 -` 的显存（1956）在第 8 列。
-#   **原实现写死 $8 恰好对 H100 侥幸正确，但一旦列序变就取到 bar1**（32739）。
-#   修法：表头定位到 col 后，**数据行取 col-1**（剥掉表头的 `#`）。
-GMEM=$(awk '
-  /^# *gpu/ {                       # 表头行：定位显存列名
-    for (i=1;i<=NF;i++) {
-      c=tolower($i)
-      if (c=="fb" || c=="hbm" || c=="mem_used") { col=i-1; break }   # −1：表头多一个 #
-    }
-    next
-  }
-  /^#/ { next }                     # 其它注释行（单位行等）
-  col<=0 { next }                   # 没定位到列
-  NF < col { next }
-  { v=$col; gsub(/ /,"",v); if (v ~ /^[0-9]+$/ && v+0>m) m=v+0 }
+# ① 显存峰值：--query-gpu 的 memory.used（MiB）
+# 🔴 2026-12-11 两次修正：
+#   第一次：原 `dmon -s um -f` 解析错（空格分隔、末列是 ccpm、显存在 fb 第 8 列），
+#           改成了按表头动态定位。
+#   第二次（峰哥实测「取不到 / 0 字节」）：**dmon 的 -f 是进程结束才落盘**，
+#           训练期间文件恒为 0 字节 → 改用 `--query-gpu` 循环采样（每条立即 append）。
+#   现在格式是 `index, MiB`（noheader,nounits），无表头、逗号分隔。
+#   每行一张卡的一次数值；峰值 = 所有行、所有卡的最大值。
+GMEM=$(awk -F',' '
+  NF < 2 { next }                               # 列不够
+  { v=$2; gsub(/[ \t]/,"",v);                   # 去空格
+    if (v ~ /^[0-9]+$/ && v+0>m) m=v+0 }
   END { if (m>0) print m }
 ' "$DMON_CSV" 2>/dev/null)
 
@@ -352,7 +353,7 @@ if [ -z "${GMEM:-}" ]; then
     [ -s "$DMON_ERR" ] && { echo "     dmon stderr:"; sed 's/^/       /' "$DMON_ERR" | head -6; }
     echo "     → 手工诊断：nvidia-smi dmon -s um -c 1 2>&1 | head -6"
     echo "     → 换用法试：nvidia-smi --query-gpu=index,memory.used --format=csv -l 5"
-    echo "     → 改用训练日志里的 torch 显存统计（下面 §4b）"
+    echo "     → 训练日志里若有 torch 显存统计会在 ① 之后单独列出"
 else
     echo "  ① 显存峰值(dmon 显存列最大) = $GMEM MiB"
     awk -v m="$GMEM" 'BEGIN{printf "     ≈ %.1f GiB / 卡（192 GB 标称，HGX 实配约 180 GB）\n", m/1024}'
@@ -364,6 +365,19 @@ fi
 [ -n "${GMEM:-}" ] && awk -v m="$GMEM" 'BEGIN{printf "     ≈ %.1f GiB / 卡（192 GB 标称，HGX 实配约 180 GB）\n", m/1024}'
 
 # ② s/step：官方 log_to_console 打 "Iter time: X.XXs"
+# ①b 兜底：从训练日志里抓 torch 自己报的显存（若官方/补丁打了该统计）
+#     🔴 2026-12-11 补实现：原脚本两处提示「改用训练日志里的 torch 显存统计（见 §4b）」
+#     但**根本没有 §4b 段**——只承诺没实现（今天第三次「说了没做」）。
+#     这里真正实现：有就列出来，没有就明说没有，不含糊。
+_tm=$(grep -oiE '(max_memory_allocated|peak.*mem|memory.*GiB|cuda.*mem[^ ]*)[^,|]*' "$LOG" 2>/dev/null \
+      | head -3 || true)
+if [ -n "${_tm:-}" ]; then
+    echo "  ①b 训练日志里的 torch 显存统计:"
+    echo "$_tm" | sed 's/^/     /'
+else
+    echo "  ①b 训练日志里**没有** torch 显存统计（官方 2Xplat 不打这个，需靠上面的采样器）"
+fi
+
 echo "  ② s/step（官方打印 Iter time）:"
 grep -oE 'Iter time: [0-9.]+s' "$LOG" 2>/dev/null | awk '{print $3}' | sed 's/s$//' \
   | sort -n | awk '{a[NR]=$1; s+=$1} END{
