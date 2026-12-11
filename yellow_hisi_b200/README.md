@@ -10,6 +10,64 @@
 > 它跑在黄区内部，能直接读这台机器的实时状态、日志和环境，比"贴回来再由外部 AI 判断"快得多。
 > 本目录文档是给人和外部 AI 看的约定，**实时故障排查优先找 `codeagent`**。
 
+## 常用命令（直接复制执行）
+
+```
+cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && git pull
+```
+
+```
+cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/00_p_precheck.sh
+```
+
+```
+cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/01_p_probe.sh
+```
+
+```
+cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/02_p_probe2.sh
+```
+
+```
+cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/03_p_conda_cuda.sh
+```
+
+```
+cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/04_p_gaps.sh
+```
+
+```
+cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/05_p_stage.sh
+```
+
+```
+cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/06_p_transforms.sh
+```
+
+```
+cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/10_setup_env_2xplat.sh
+```
+
+```
+cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/11_fetch_repos_weights.sh
+```
+
+```
+cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/12_verify_env.sh
+```
+
+```
+cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/13_gate_checks.sh
+```
+
+```
+cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/14_smoke_200.sh
+```
+
+```
+cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code && bash yellow_hisi_b200/15_formal_85k.sh
+```
+
 ## 1. 这台机器是什么
 
 | 项 | 内容 |
