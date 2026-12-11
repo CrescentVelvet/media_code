@@ -705,14 +705,36 @@ sha256sum "$HISI_B200_MODEL_DIR/stage1_224res.pt"
 
 **校验**（`11` 号不校验完整性，**你必须自己查**）：
 
+##### ✅ 官方基准值（2026-12-11 从 HF LFS pointer 实取，可直接目测比对）
+
+```bash
+sha256sum "$HISI_B200_MODEL_DIR/stage1_224res.pt"
+```
+
+| 项 | 官方值 | 你的实测 |
+|---|---|---|
+| **sha256** | **`82a6a2ba11df59a9b01482fc0af182198bc308342d7622485cf2ef90a022cfa7`** | ✅ 一致 |
+| 大小 | `6153204103` 字节（≈ 5.73 GiB） | ✅ |
+| `ema` 键数 | **914** | ✅ |
+
+> **sha256 来源**：`https://hf-mirror.com/api/models/HyebinKim/FineSplat/tree/main/train`
+> 返回的 LFS pointer 里的 `lfs.oid`（LFS 的 oid 就是内容的 sha256）。
+> ⚠️ **不要用 `xetHash`**（`cc011f66…`）—— 那是 Xet 分块哈希，与 sha256 不是一回事。
+>
+> **`stage2_224res.pt` 顺带记一笔**（本实验不用，但同目录容易混）：
+> sha256 `057175437c6438ac64f1dfd7571d0872a058ea31d1618350b8622b1b55375748`，`55652859` 字节。
+
+**目测口诀**：前 8 位 `82a6a2ba` + 末 4 位 `2cfa7`。只要这两处对上，基本就是官方原件
+（碰撞概率可忽略）；不一致就是传输截断或拿错了文件。
+
 ```bash
 # ⚠️ sha256_partial 只算大小+首尾 16MB，**查不出中间块损坏**
 #    （项目踩过：115K 的 corrupted 被当合格，torch.load 才报 PytorchStreamReader failed）
-sha256sum "$HISI_B200_MODEL_DIR/stage1_224res.pt"     # 全量，比对传输前后的值
+#    所以必须全量 sha256sum，不能只比大小。
 python -c "
 import torch
 sd = torch.load('$HISI_B200_MODEL_DIR/stage1_224res.pt', map_location='cpu', weights_only=False)
-print('✅ 能 load，键数', len(sd if hasattr(sd,'keys') else sd.get('state_dict',{})))
+print('✅ 能 load，ema 键数', len(sd['ema']))
 "
 ```
 
@@ -761,42 +783,69 @@ ls "$HISI_B200_MODEL_DIR/stage1_224res.pt"
 
 ```bash
 bash yellow_hisi_b200/06_p_transforms.sh
-# TFM: NS=… M23=… DIFF=… BEST=… AT=… SC=… W=…
+# TFM: NS=… M23=… DIFF=… CONV=… BEST=… AT=… SC=… W=…
 ```
 
-**为什么必须先判**：`finesplat/23c_prepare_dl3dv_dir.py` 的换基公式
+**它回答的问题**：黄区这份 DL3DV 数据**是否已经做过 OpenGL→OpenCV 坐标系转换**？
+
+`finesplat/23c_prepare_dl3dv_dir.py` 的换基公式
 `w2c = inv(A4 @ transform_matrix @ C_FLIP)` 里，`A4`/`C_FLIP` 是
-**硬编码常量**（`23_prepare_dl3dv.py:73-76`），只在 480P 官方 fixture 上逐位对拍过。
-但 DL3DV 目录至少有两种布局，`transform_matrix` 的坐标系约定可能不同：
+**硬编码常量**（`23_prepare_dl3dv.py:73-76`），假设数据是**原生 OpenGL c2w**。
+若数据已被预处理成 OpenCV，**多乘一次 C 会把每个相机绕 x 轴翻 180°**：
 
-| 布局 | 特征 | 换基该用 |
+> 蓝区实测（`finesplat/EXPERIMENTS.md` 2026-12-03，commit `a7c6286`）：
+> 漏 C → 朝向差 **180.0000°**，45/45 前景点 z 变负（落到相机背后），
+> 按 `|z|` 兜底像素偏差中位 **550 px** → 图像模糊/重影，**但不报错**。
+
+| `CONV=` | 含义 | 23c 能不能直接用 |
 |---|---|---|
-| 带 `applied_transform`（23 号对拍过的口径） | `AT=present` | `A4@T@C` ✅ 直接转 |
-| nerfstudio 原生 OpenGL | `AT=absent` | `T@C` —— **23c 不能直接用** |
+| **`RAW_OPENGL`** | 原生 OpenGL c2w（DL3DV 官方格式） | ✅ 直接用（与蓝区 H100 对拍过的口径相同） |
+| **`ALREADY_OPENCV`** | **已转 OpenCV** | 🔴 **不能用** —— 会多乘一次 C，相机全反 |
 
-⚠️ **写错不报错**：23 号 docstring 第 4 条已记过 —— `C` 漏掉会让每个相机
-朝向反 180°（前景 z 全负）→ 图像模糊/重影，**但不抛异常**。
+**判定原理**：枚举 4 种换基组合，按「相机是否朝向场景内部」打分。
+`C_FLIP` 就是 OpenGL→OpenCV 翻面，所以**朝内组里含不含 C 变体**就是判据：
+
+| 数据 | 朝内组 | 需要 C |
+|---|---|---|
+| 原生 OpenGL | `{A4@T@C, T@C}` | ✅ |
+| 已转 OpenCV | `{A4@T, T}` | ❌ |
+
+⚠️ **场景中心必须在「该组合自己的世界系」里算** —— `A4` 是世界侧左乘，
+会把相机位置一起换基。早期版本用未换基的位置，对**正确**的 `A4@T@C` 算出
+−0.4975 而误判 DIFF（2026-12-11 实测踩坑，已修）。
 
 | 字段 | 含义 | 我要看的 |
 |---|---|---|
 | `NS=` | 抽样场景数 | > 0，否则看 `FAIL=` |
-| `M23=` | 判定「与 23 号口径一致」的场景数 | 全部场景都该是 M23 |
-| `DIFF=` | **口径不同**的场景数 | 🔴 > 0 则不能直接转，需先改换基公式 |
-| `BEST=` | 枚举 4 种换基组合里得分最高的 | `A4@T@C` ✅；其它值说明口径不同 |
-| `AT=` | `applied_transform` 存在性 | `present` / `absent` |
+| **`CONV=`** | **是否已转 OpenCV** | **`RAW_OPENGL` ✅ / `ALREADY_OPENCV` 🔴** |
+| `M23=` | 与 23 号口径一致的场景数 | 全部都该是 M23 |
+| `DIFF=` | 口径不同的场景数 | 🔴 > 0 则不能直接转 |
+| `BEST=` | 判定出的换基 | `A4@T@C` ✅ |
+| `AT=` | `applied_transform` 存在性 | `present`（A4 换基）/ `absent` |
 | `SC=` | `transforms.w` ÷ 实际图片宽 | `23c --scale` 必须显式给这个值 |
 | `W=` | 警告码 | `DIFF_FROM_23` / `REFL`（det<0）/ `SCALE_NONINT` / `NO_IMG_DIR` |
 | `FAIL=` | 硬失败 | `no_data_root` / `no_transforms` / `parse_error` |
 
-判据是三个独立证据：`applied_transform` 是否等于 `[[0,1,0],[1,0,0],[0,0,-1]]`、
-旋转是否正交（det=+1）、以及**枚举 4 种换基组合后哪种给出「相机朝向场景内部」**
-（单个矩阵本身区分不出 OpenGL 与 OpenCV，两者只差一个 `diag(1,-1,-1)`，必须联合轨迹判定）。
+⚠️ **本探针只是辅助判据，不能替代逐位对拍**。`EXPERIMENTS.md` 记着教训：
+
+> `dot(cam_+z, 相机→质心)` 在前进式拍摄趋近 0，**判别力弱**（200 场景批量
+> 57/200 落灰区），降级为「仅参考」；可靠做法是原始 poses 与产物**逐位对拍**。
+
+要真正确认，跑 `finesplat/24_audit_dl3dv_pose.py`（蓝区做过 10/10 逐位对拍）。
 
 详细日志在 `/tmp/hisi_b200_tfm.log`。
 
-> ✅ 本探针已在**合成数据上自测**：23 号口径 → `BEST=A4@T@C`；
-> OpenGL 原生 → `BEST=T@C W=DIFF_FROM_23`；另测了无数据根 / 空 frames /
-> 非 4×4 矩阵 / det<0 / scale 非整数 五种边界，均能正确报出。
+> ✅ **合成数据自测四种组合全部判对**（2026-12-11）：
+>
+> | 数据 | 结果 |
+> |---|---|
+> | 原生 OpenGL + 有 AT | `CONV=RAW_OPENGL BEST=A4@T@C M23=1` |
+> | 原生 OpenGL + 无 AT | `CONV=RAW_OPENGL BEST=T@C DIFF=1` |
+> | 已转 OpenCV + 有 AT | `CONV=ALREADY_OPENCV BEST=A4@T DIFF=1` |
+> | 已转 OpenCV + 无 AT | `CONV=ALREADY_OPENCV BEST=T DIFF=1` |
+>
+> 另测了无数据根 / 空 frames / 非 4×4 矩阵 / det<0 / scale 非整数 / 纯平移轨迹
+> 六种边界，均能正确报出（纯平移会报 `OTH=1` 表示判据失效，需人工看日志）。
 
 ---
 

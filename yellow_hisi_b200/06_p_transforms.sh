@@ -282,7 +282,9 @@ for sd in scenes:
             continue
         w2c = W[:, :3, :3]
         # OpenCV 约定：w2c 的第 3 行（+Z 轴在世界系的方向）= 相机朝向
-        fwd_world = w2c[:, 2, :]                       # (N,3)
+        fwd_world = w2c[:, 2, :3]                      # (N,3) ← 必须切到 3 列
+        # ⚠️ `w2c[:, 2, :]` 是 4 列（含平移分量），与 3 维的 to_c 相乘会
+        #    广播失败（2026-12-11 自测踩到 shapes (12,4) vs (12,3)）。
         # 🔴 关键修正：centers 用**该组合换基后**的相机位置
         centers = np.stack([fn(Ts[i])[:3, 3] for i in range(len(Ts))])
         scene_c = centers.mean(axis=0)
@@ -295,7 +297,7 @@ for sd in scenes:
         print(f"    {name:24s} score={score:+.4f}  相邻帧平移中位={cont:.4f}")
         results.append((name, score, cont))
 
-    # ── 判定：先按 score 分组，再靠 applied_transform 定组内 ──
+    # ── 判定：按 score 分组 → 判「是否已转 OpenCV」→ 再靠 applied_transform 定世界侧 ──
     # 「朝内」组 = score 明显为正（> 0.5）且接近 1 的那些组合。
     inward = [(n, s) for n, s, _ in results if s > 0.5]
     outward = [(n, s) for n, s, _ in results if s < -0.5]
@@ -311,35 +313,67 @@ for sd in scenes:
         verdicts.append(("ambiguous", sid,
                          f"no_inward at={a_txt} det={'refl' if refl else 'ok'}"))
     else:
-        # 组内裁决：有 applied_transform（且等于 A4）→ 必须用 A4@T@C；
-        # 没有 → T@C。两者 score 相同，靠这个键区分。
         inward_names = {n.split()[0] for n, _ in inward}
-        if a_match:
-            chosen = "A4@T@C" if "A4@T@C" in inward_names else None
-            why = "applied_transform 存在且等于 A4 ⇒ 世界侧必须换基"
+
+        # ① 相机侧是否需要 C_FLIP（**这才是峰哥真正要问的**）：
+        #    C_FLIP 就是 OpenGL→OpenCV 翻面。朝内组里含 C 变体 ⇒ 原生 OpenGL c2w；
+        #    不含 ⇒ 数据已经转成 OpenCV，再乘 C 会把相机翻反 180°。
+        #    合成数据实测（2026-12-11）：
+        #      原生 OpenGL → 朝内组 {A4@T@C, T@C}，需要 C
+        #      已转 OpenCV → 朝内组 {A4@T, T}，不需要 C
+        need_c = bool(inward_names & {"A4@T@C", "T@C"})
+        if need_c:
+            conv_txt = "RAW_OPENGL（原生 OpenGL c2w，**需要** C_FLIP 翻面）"
         else:
-            chosen = "T@C" if "T@C" in inward_names else None
-            why = "applied_transform 缺失 ⇒ 世界侧不该换基（原生 OpenGL c2w）"
-        if chosen is None:
-            print(f"  ⚠️ applied_transform 与朝内组不一致：{why}，但朝内组是 "
-                  f"{sorted(inward_names)}")
+            conv_txt = "ALREADY_OPENCV（已转 OpenCV，**不能再乘 C**）"
+        print(f"  ① 相机侧：{conv_txt}")
+
+        # ② 世界侧是否需要 A4：靠 applied_transform 存在且等于 A4 判定
+        #    （A4 会被官方 _normalize_poses_to_input_frame 完全吸收，写错不报错也不影响渲染，
+        #     但 23 号与官方逐位对拍过，保持一致更好）
+        need_a4 = a_match
+        print(f"  ② 世界侧：applied_transform {'存在且等于 A4 ⇒ 用 A4' if need_a4 else '缺失 ⇒ 不用 A4'}")
+
+        # ③ 组合出最终换基
+        if need_c and need_a4:
+            chosen = "A4@T@C"
+        elif need_c and not need_a4:
+            chosen = "T@C"
+        elif (not need_c) and need_a4:
+            chosen = "A4@T"
+        else:
+            chosen = "T"
+
+        if chosen not in inward_names:
+            print(f"  ⚠️ 推出的换基 {chosen} 不在朝内组 {sorted(inward_names)} —— 判据自相矛盾")
             verdicts.append(("mismatch", sid,
-                             f"at={a_txt} inward={sorted(inward_names)}"))
+                             f"chosen={chosen} not in inward={sorted(inward_names)} at={a_txt}"))
         else:
-            match23 = (chosen == "A4@T@C")
             best_s = next(s for n, s, _ in results if n.split()[0] == chosen)
-            print(f"  → 判定换基 = {chosen}（score={best_s:+.4f}）；{why}")
+            match23 = (chosen == "A4@T@C")
+            print(f"  → 判定换基 = {chosen}（score={best_s:+.4f}）")
             verdicts.append((
                 "match23" if match23 else "DIFF",
                 sid,
-                f"chosen={chosen} score={best_s:+.3f} at={a_txt} "
-                f"inward={sorted(inward_names)} det={'refl' if refl else 'ok'}",
+                f"chosen={chosen} score={best_s:+.3f} need_c={need_c} need_a4={need_a4} "
+                f"at={a_txt} inward={sorted(inward_names)} det={'refl' if refl else 'ok'}",
             ))
             if not match23:
-                print("  🔴 与 23 号假设不符 —— **不能直接用 23c 转换**，需先改换基公式")
-            elif outward:
-                print(f"  ✅ 与 23 号一致；同时确认 {sorted(n.split()[0] for n, _ in outward)} "
-                      f"会把相机朝外（这些是错解，排除）")
+                if not need_c:
+                    print("  🔴 数据**已是 OpenCV** —— 23c 会多乘一次 C_FLIP，"
+                          "把每个相机绕 x 轴翻 180°（前景 z 全负 → 模糊/重影，**但不报错**）")
+                elif not need_a4:
+                    print("  ⚠️ 原生 OpenGL 但**缺 applied_transform** —— 23c 的 A4 换基"
+                          "会被官方归一化吸收（不报错、不影响渲染），但与官方 480P fixture"
+                          "不再逐位一致，建议记录在案")
+                else:
+                    print("  🔴 与 23 号假设不符 —— 不能直接用 23c 转换")
+            else:
+                print("  ✅ 与 23 号一致：原生 OpenGL + 带 applied_transform"
+                      "（与蓝区 H100 逐位对拍过的口径相同）")
+                if outward:
+                    print(f"     同时确认 {sorted(n.split()[0] for n, _ in outward)} "
+                          f"会把相机朝外（错解，已排除）")
 
     # ── 内参 / 分辨率口径 ──
     tw, th = t.get("w"), t.get("h")
@@ -431,6 +465,10 @@ at_set = sorted(set(at))
 sc = re.findall(r"→ scale=([0-9.]+)", txt)
 sc_set = sorted(set(sc))
 
+# 相机侧结论：数据是原生 OpenGL 还是已转 OpenCV（峰哥最关心的那一项）
+conv = re.findall(r"① 相机侧：(RAW_OPENGL|ALREADY_OPENCV)", txt)
+conv_set = sorted(set(conv))
+
 # 关键提示
 warn = []
 if n_diff: warn.append("DIFF_FROM_23")
@@ -440,6 +478,7 @@ if any("没找到 images_" in l for l in txt.splitlines()): warn.append("NO_IMG_
 
 parts = [f"NS={ns}", f"M23={n_match}", f"DIFF={n_diff}"]
 if n_other: parts.append(f"OTH={n_other}")
+if conv_set: parts.append("CONV=" + ",".join(conv_set))
 if best_set: parts.append("BEST=" + ",".join(best_set))
 if at_set: parts.append("AT=" + ",".join(at_set))
 if sc_set: parts.append("SC=" + ",".join(sc_set))

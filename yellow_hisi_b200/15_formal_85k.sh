@@ -273,16 +273,148 @@ echo "  权重加载:"
 grep -E 'Loaded MVP appearance weights|Loaded 2Xplat checkpoint|exp448-loadckpt' "$LOG" 2>/dev/null \
     | head -3 | sed 's/^/     /' || echo "     （没看到加载日志 → 必须查）"
 echo "  ckpt: $(ls -1 "$CKPT_DIR"/*.pt 2>/dev/null | wc -l) 个 → $CKPT_DIR"
-echo "     ⚠️ 交付前必须**全量 sha256sum**（sha256_partial 查不出中间块损坏）"
 echo "  日志: $LOG"
 hr
-if [ "$_RC" -ne 0 ]; then
-    echo "❌ 训练退出码 $_RC ≠ 0 —— 贴回上面整段 + 日志尾部 50 行"
-    exit "$_RC"
+
+# ════════════════════════════════════════════════════════════
+# 蓝区 H100 踩过的四个坑，逐条做成硬门（finesplat/OFFICIAL_BUGS_AND_PITFALLS.md）
+# ════════════════════════════════════════════════════════════
+echo
+echo "## 5. 交付前硬门（对应蓝区 P1~P4）"
+GATE_FAIL=0
+
+# ── P1：ckpt 文件名是 16 位补零，数错零就 PREFLIGHT_FAIL ──
+#   官方 save_checkpoint 写 `ckpt_{cur_step:016}.pt` → 85000 是
+#   ckpt_0000000000085000.pt（**16 位数字段**）。蓝区 40 号原写 15 位，
+#   1-a 时还踩过「14 位全 MISSING」。
+echo "  P1. ckpt 文件名格式（官方 %016d）："
+_bad_name=0
+for _f in "$CKPT_DIR"/*.pt; do
+    [ -e "$_f" ] || continue
+    _b=$(basename "$_f")
+    if ! printf '%s' "$_b" | grep -qE '^ckpt_[0-9]{16}\.pt$'; then
+        bad "  文件名不合 %016d 格式: $_b"
+        _bad_name=1
+    fi
+done
+if [ "$_bad_name" -eq 0 ]; then
+    ok "全部符合 ckpt_<16位数字>.pt"
+else
+    GATE_FAIL=1
+    echo "     → 不是训练写的（可能是手工改名/拷贝）。官方只写 %016d，"
+    echo "        评测脚本若按固定位数拼路径会找不到。"
 fi
+# 末步 ckpt 应该存在（stop_steps 能被 checkpoint_every 整除时才有）
+_last=$(ls -1 "$CKPT_DIR"/*.pt 2>/dev/null | tail -1)
+if [ -n "$_last" ]; then
+    _step=$(basename "$_last" | sed 's/^ckpt_0*\([0-9]\)/\1/; s/\.pt$//')
+    echo "     末个 ckpt 步数 = ${_step:-?}"
+    if [ "${_step:-0}" -ge "$STOP_STEPS" ] 2>/dev/null; then
+        ok "已到 stop_steps=$STOP_STEPS"
+    else
+        warn "末个 ckpt 步数 ${_step:-?} < stop_steps=$STOP_STEPS —— 训练被中断或未跑完"
+        echo "     → 恢复用 HISI_B200_RESUME=1 重跑本脚本（会接着步数走）"
+    fi
+fi
+
+# ── P2：sha256_partial 查不出中间块损坏 ──
+#   1-b 115K 把中间块损坏的 ckpt 判为合格，torch.load 才报
+#   `PytorchStreamReader failed reading data/15`。
+#   铁律：交付前全量 sha256sum。
+echo
+echo "  P2. 全量 sha256（partial 只算首尾 16MB，查不出中间块损坏）："
+if [ "${HISI_B200_SKIP_SHA:-0}" = "1" ]; then
+    warn "HISI_B200_SKIP_SHA=1 → 跳过（**交付前必须补做**）"
+else
+    _n_ck=$(ls -1 "$CKPT_DIR"/*.pt 2>/dev/null | wc -l)
+    if [ "$_n_ck" -eq 0 ]; then
+        bad "没有 ckpt 可校验"
+        GATE_FAIL=1
+    else
+        echo "     正在算 $_n_ck 个 ckpt 的全量 sha256（每个约 2 GB，17 个约需数分钟）…"
+        _sha_fail=0
+        for _f in "$CKPT_DIR"/*.pt; do
+            [ -e "$_f" ] || continue
+            _h=$(sha256sum "$_f" 2>/dev/null | awk '{print $1}')
+            if [ -z "$_h" ]; then
+                bad "  算不出: $(basename "$_f")"
+                _sha_fail=1
+            else
+                printf '     %s  %s\n' "${_h:0:16}…" "$(basename "$_f")"
+            fi
+        done
+        if [ "$_sha_fail" -eq 0 ]; then
+            ok "$_n_ck 个全量 sha256 已算（完整值见 $LOG_DIR/sha256_$(date +%Y%m%d).txt）"
+            # 落盘完整值，供日后比对
+            sha256sum "$CKPT_DIR"/*.pt 2>/dev/null > "$LOG_DIR/sha256_$(date +%Y%m%d).txt" || true
+            echo "     ⚠️ 这些值要贴回给我 —— 交付时随 ckpt 一起记录"
+        else
+            GATE_FAIL=1
+            echo "     → 读不到文件 = 磁盘/权限问题，先查再谈交付"
+        fi
+    fi
+fi
+
+# ── P3：| tail 吞退出码 + 「文件存在即已完成」 ──
+#   蓝区 55 号只 echo 不 exit，rc 恒 0；失败时写的 1301 字节 report.json
+#   被当完成跳过。本脚本已用 PIPESTATUS[0] 取退出码，这里再确认一次。
+echo
+echo "  P3. 退出码与日志完整性："
+if [ "$_RC" -eq 0 ]; then
+    ok "训练退出码 = 0（取自 \${PIPESTATUS[0]}，不是 tail）"
+else
+    bad "训练退出码 = $_RC"
+    GATE_FAIL=1
+fi
+# 官方 save_checkpoint 每次都会打 "Saved checkpoint at step N"
+_n_saved=$(grep -c 'Saved checkpoint at step' "$LOG" 2>/dev/null || echo 0)
+echo "     日志里 'Saved checkpoint' 出现 $_n_saved 次（ckpt 实际 $_n_ck 个）"
+if [ "$_n_saved" != "$_n_ck" ]; then
+    warn "两者不一致 —— 可能有 ckpt 写失败或被手工增删"
+fi
+# 官方到步会正常退出；没有 traceback
+if grep -qE 'Traceback \(most recent call last\)' "$LOG" 2>/dev/null; then
+    bad "日志里有 Traceback"
+    GATE_FAIL=1
+    grep -nE 'Traceback \(most recent call last\)' "$LOG" | head -3 | sed 's/^/       /'
+else
+    ok "日志无 Traceback"
+fi
+
+# ── P4：watchdog 随旧作业被 SIGTERM 带走，静默 27 小时 ──
+#   蓝区 1-b 的 watchdog 是脚本里的 bash 后台函数，父作业死它就死，
+#   eval_watch.log mtime 冻结，评测落后 6 个 ckpt 一天没人发现。
+#   本脚本的 dmon 已用 trap cleanup 收，但**没有**「日志 mtime 超时告警」。
+echo
+echo "  P4. 日志活跃度（防「静默挂死」，蓝区曾静默 27 小时）："
+_now=$(date +%s)
+_mt=$(stat -c %Y "$LOG" 2>/dev/null || echo "$_now")
+_age=$((_now - _mt))
+echo "     日志最后更新: ${_age} 秒前"
+if [ "$_age" -gt 900 ]; then
+    warn "日志超过 15 分钟没更新（$_age 秒）"
+    echo "     → 若训练已结束，这是正常的；若还在跑，可能是**静默挂死**（GPU 空转）"
+    echo "     → 查：nvidia-smi 看利用率 + ps 看 torchrun 进程"
+else
+    ok "日志 15 分钟内有更新"
+fi
+echo "     dmon 采样 CSV: $DMON_CSV（$(wc -l < "$DMON_CSV" 2>/dev/null || echo 0) 行）"
+echo "     ⚠️ dmon 是本脚本的后台进程，**父进程死它就死**（同蓝区 P4 的坑）。"
+echo "        长时间挂机请用 nohup 跑本脚本，别在会被杀的会话里跑。"
+
+hr
+if [ "$GATE_FAIL" -ne 0 ]; then
+    echo "❌ 交付硬门未全过（上面标 ❌ 的项）—— 先修再谈交付"
+    exit 1
+fi
+echo "✅ P1~P4 交付硬门全过"
+echo
 echo "🎉 HISI_B200_FORMAL_DONE"
 echo
 echo "下一步："
 echo "  · 评测 A/B/C 三点（方案 §2.1）：A=原 Stage-1+已知相机、B=迁移未训练、C=续训后"
 echo "  · 数字回填 finesplat/EXPERIMENTS.md，标「来源：黄区手动执行」"
 echo "  · ⚠️ 不得写「已验证」，写「峰哥执行，日志见 <日期>；AI 未复核机器状态」"
+echo "  · ⚠️ **P6 语义**：官方 stage1_224res.pt 的 step=5000 **不是** param_update_step"
+echo "    （官方顶层只有 ['ema','step']）。引用时写「官方发布 Stage-1 权重，step 字段 5000」，"
+echo "    不要当成功更新步数。"
