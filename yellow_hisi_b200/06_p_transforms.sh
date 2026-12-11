@@ -250,11 +250,21 @@ for sd in scenes:
 
     # ── 证据 B：四种换基组合，看哪种给出「相机朝向场景内部」──
     # 判据：把 w2c 算出来后，相机光轴（OpenCV +Z）应与「指向场景中心」同向。
-    # 场景中心用相机位置的均值近似。
-    centers = Ts[:, :3, 3]
-    scene_c = centers.mean(axis=0)
-    print(f"  B. 相机位置跨度: {np.ptp(centers, axis=0).round(3).tolist()}  "
-          f"到中心距离均值 {np.linalg.norm(centers - scene_c, axis=1).mean():.3f}")
+    #
+    # ⚠️🔴 **场景中心必须在「该组合自己的世界系」里算**（2026-12-11 实测踩坑）：
+    #   A4 是世界侧左乘，会把相机位置一起换基。早期版本用**未换基**的
+    #   `Ts[:, :3, 3]` 当 centers，于是对 A4@T@C 这个**正确**组合算出
+    #   score = -0.4975，而对 T@C 算出 +0.9950 → 判成 DIFF（假阳性）。
+    #   同一批合成数据用修正算法：四个组合里只有 A4@T@C 与 T@C 得 +0.9950，
+    #   而 A4@T / T 得 -0.9950 —— 这才是「相机确实朝内」的正确表现。
+    #
+    #   为什么修正后 A4@T@C 与 T@C 都会得高分：两者只差一个世界侧正交变换
+    #   A4（行列式 -1 的置换 + 反射），而「朝向场景中心」这个判据对**世界系
+    #   的正交变换不变**。所以本判据只能区分 {A4@T@C, T@C} 与 {A4@T, T} 两组，
+    #   **无法区分组内**—— 组内要靠 `applied_transform` 是否存在来定（见下）。
+    centers_raw = Ts[:, :3, 3]
+    print(f"  B. 相机位置跨度(transforms 原值): "
+          f"{np.ptp(centers_raw, axis=0).round(3).tolist()}")
 
     combos = {
         "A4@T@C  (23号当前)": lambda T: A4 @ T @ C_FLIP,
@@ -262,7 +272,7 @@ for sd in scenes:
         "A4@T    (仅世界换基)": lambda T: A4 @ T,
         "T       (不换基)": lambda T: T,
     }
-    best = None
+    results = []
     print("  组合扫描（fwd·to_center 的均值，>0 = 相机朝场景内部）：")
     for name, fn in combos.items():
         try:
@@ -273,6 +283,9 @@ for sd in scenes:
         w2c = W[:, :3, :3]
         # OpenCV 约定：w2c 的第 3 行（+Z 轴在世界系的方向）= 相机朝向
         fwd_world = w2c[:, 2, :]                       # (N,3)
+        # 🔴 关键修正：centers 用**该组合换基后**的相机位置
+        centers = np.stack([fn(Ts[i])[:3, 3] for i in range(len(Ts))])
+        scene_c = centers.mean(axis=0)
         to_c = scene_c - centers
         to_c = to_c / np.maximum(np.linalg.norm(to_c, axis=1, keepdims=True), 1e-9)
         score = float((fwd_world * to_c).sum(axis=1).mean())
@@ -280,20 +293,53 @@ for sd in scenes:
         tr = np.linalg.norm(np.diff(W[:, :3, 3], axis=0), axis=1)
         cont = float(np.median(tr)) if len(tr) else 0.0
         print(f"    {name:24s} score={score:+.4f}  相邻帧平移中位={cont:.4f}")
-        if best is None or score > best[1]:
-            best = (name, score, cont)
+        results.append((name, score, cont))
 
-    if best:
-        print(f"  → 最佳组合: {best[0]}  (score={best[1]:+.4f})")
-        match23 = best[0].startswith("A4@T@C")
-        verdicts.append((
-            "match23" if match23 else "DIFF",
-            sid,
-            f"best={best[0].split()[0]} score={best[1]:+.3f} at={a_txt} "
-            f"det={'refl' if refl else 'ok'} orth={orth:.1e}",
-        ))
-        if not match23:
-            print("  🔴 与 23 号假设不符 —— **不能直接用 23c 转换**，需先改换基公式")
+    # ── 判定：先按 score 分组，再靠 applied_transform 定组内 ──
+    # 「朝内」组 = score 明显为正（> 0.5）且接近 1 的那些组合。
+    inward = [(n, s) for n, s, _ in results if s > 0.5]
+    outward = [(n, s) for n, s, _ in results if s < -0.5]
+    ambiguous = [(n, s) for n, s, _ in results if -0.5 <= s <= 0.5]
+    print(f"  → 朝内组(>0.5): {[n.split()[0] for n, _ in inward]}")
+    print(f"    朝外组(<-0.5): {[n.split()[0] for n, _ in outward]}")
+    if ambiguous:
+        print(f"    ⚠️ 模糊(-0.5~0.5): {[(n.split()[0], round(s,3)) for n, s in ambiguous]}"
+              f" —— 场景中心近似失效（可能是直线轨迹或近零基线）")
+
+    if not inward:
+        print("  ❌ 没有任何组合给出「相机朝场景内部」—— 判据失效，需人工看日志")
+        verdicts.append(("ambiguous", sid,
+                         f"no_inward at={a_txt} det={'refl' if refl else 'ok'}"))
+    else:
+        # 组内裁决：有 applied_transform（且等于 A4）→ 必须用 A4@T@C；
+        # 没有 → T@C。两者 score 相同，靠这个键区分。
+        inward_names = {n.split()[0] for n, _ in inward}
+        if a_match:
+            chosen = "A4@T@C" if "A4@T@C" in inward_names else None
+            why = "applied_transform 存在且等于 A4 ⇒ 世界侧必须换基"
+        else:
+            chosen = "T@C" if "T@C" in inward_names else None
+            why = "applied_transform 缺失 ⇒ 世界侧不该换基（原生 OpenGL c2w）"
+        if chosen is None:
+            print(f"  ⚠️ applied_transform 与朝内组不一致：{why}，但朝内组是 "
+                  f"{sorted(inward_names)}")
+            verdicts.append(("mismatch", sid,
+                             f"at={a_txt} inward={sorted(inward_names)}"))
+        else:
+            match23 = (chosen == "A4@T@C")
+            best_s = next(s for n, s, _ in results if n.split()[0] == chosen)
+            print(f"  → 判定换基 = {chosen}（score={best_s:+.4f}）；{why}")
+            verdicts.append((
+                "match23" if match23 else "DIFF",
+                sid,
+                f"chosen={chosen} score={best_s:+.3f} at={a_txt} "
+                f"inward={sorted(inward_names)} det={'refl' if refl else 'ok'}",
+            ))
+            if not match23:
+                print("  🔴 与 23 号假设不符 —— **不能直接用 23c 转换**，需先改换基公式")
+            elif outward:
+                print(f"  ✅ 与 23 号一致；同时确认 {sorted(n.split()[0] for n, _ in outward)} "
+                      f"会把相机朝外（这些是错解，排除）")
 
     # ── 内参 / 分辨率口径 ──
     tw, th = t.get("w"), t.get("h")
@@ -371,8 +417,10 @@ n_match = sum(1 for v in verd if v[0] == "match23")
 n_diff = sum(1 for v in verd if v[0] == "DIFF")
 n_other = len(verd) - n_match - n_diff
 
-# 最佳组合
-best = re.findall(r"→ 最佳组合: (\S+)", txt)
+# 判定出的换基（每个场景一行，取并集）
+# ⚠️ 必须用非贪婪 + 锚定「（」：`\S+` 会把后面的中文一起吞掉
+#    （中文不是空白字符），BEST= 变成 "A4@T@C（score=+0.9950）；applied_transform"。
+best = re.findall(r"→ 判定换基 = (\S+?)（", txt)
 best_set = sorted(set(best))
 
 # applied_transform
