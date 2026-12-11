@@ -7,7 +7,7 @@
 
 - 中文 commit：`<项目名>: <简短描述>`，标题一行 + 正文 ≤3 行，完成即提交；只 add 具体文件并核对 staged diff。**AI 不 push、不改远端**。
 - **代码只在本机 `C:\code\media_code` 改、只在本机 commit**；用户手动 push → 服务器手动 pull 后只运行。
-- 脚本落点：通用训练脚本进各自 `<algo>/`；只在蓝区 H100 跑的（sbatch/squeue/保活/8 卡 DDP/集群路径）进 `canada_h100/`（薄壳，不复制训练代码）。例外 `canada_h100/12_sa_train.py` 不迁移。黄区脚本进 `huangqu_manual/`，**不得含 ssh/scp 主机名、分区名、蓝区路径**。
+- 脚本落点：通用训练脚本进各自 `<algo>/`；只在蓝区 H100 跑的（sbatch/squeue/保活/8 卡 DDP/集群路径）进 `canada_h100/`（薄壳，不复制训练代码）。例外 `canada_h100/12_sa_train.py` 不迁移。黄区脚本进 `yellow_hisi_b200/`（黄区+海思+B200，**一台机器一个目录**），**不得含 ssh/scp 主机名、分区名、蓝区路径**；单向网络（能 pull 不能 push）；**B200 是 sm_100，别拿 H100 sm_90 经验平移**（CUDA≥12.4/驱动≥550，扩展可能需现场编译）。
 - 删除先判 `is_symlink()`；`bash` 里 `rm -rf` 可能被沙箱拦（退出码仍 0），要确认结果。产物与一次性脚本不入库。JSON 显式 UTF-8/LF。
 - D 盘前读 `D:\ppt\README.md` + AGENTS.md §15。成品 `D:\ppt\YYYYMMDD-标题.pptx`，源码 `_src\同名前缀\`，配图 `figures\<项目>\`，产物 `D:\output\results\<algo>_results\`。
 

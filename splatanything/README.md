@@ -4,7 +4,7 @@
 
 > **两套服务器不要混淆：** 本文 00–11 节及 35 节的通用命令只面向**黄区普通服务器**，**不是蓝区 H100 集群的操作手册**。蓝区的专用路径、环境和 Slurm 运行方式见 [README_H100.md](README_H100.md)，集群公共规则见 [canada_h100/README.md](../canada_h100/README.md)。
 >
-> 🔒 黄区这台机器 **AI 无法登录**（只能本机写代码 → 手动 push → 服务器手动 pull 执行）。机器级协作边界、禁止出现的东西（ssh/scp/rsync 目标、Slurm 命令、蓝区路径）与一次性预检脚本见 [`huangqu_manual/README.md`](../huangqu_manual/README.md)。**本文的黄区命令一律不得带 Slurm 提交、不得指向蓝区路径。**
+> 🔒 黄区这台机器 **AI 无法登录**（只能本机写代码 → 手动 push → 服务器手动 pull 执行）。机器级协作边界、禁止出现的东西（ssh/scp/rsync 目标、Slurm 命令、蓝区路径）与一次性预检脚本见 [`yellow_hisi_b200/README.md`](../yellow_hisi_b200/README.md)。**本文的黄区命令一律不得带 Slurm 提交、不得指向蓝区路径。**
 >
 > 📄 本机 WSL 路径与人脸研究命令见 [README_wsl.md](README_wsl.md)；GSN、相机坐标及排错见 [NOTES.md](NOTES.md)；本机实测与人脸实验见 [EXPERIMENTS.md](EXPERIMENTS.md)。黄区普通服务器的基础前馈流程尚未完整实跑；35 号 LGTM 小试只在**蓝区 H100** 独立环境实测，两者验证状态分开记录。
 

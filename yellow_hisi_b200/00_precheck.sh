@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# 00_precheck.sh —— 黄区保密服务器一次性自检（只读，不写任何东西、不占 GPU）
+# 00_precheck.sh —— 黄区海思 B200 单机一次性自检（只读，不写任何东西、不占 GPU）
 #
 # AI 无法登录这台机器，所以本脚本的目的只有一个：
 #   把「我判断不了、必须你告诉我」的东西一次打全，省掉挤牙膏式来回。
 #
 # 用法（在服务器上）：
-#   cd <代码仓>/media_code/huangqu_airgap
+#   cd <代码仓>/media_code/yellow_hisi_b200
 #   HQ_MODEL_DIR=/path/model HQ_DATA_DIR=/path/data HQ_OUT_DIR=/path/out \
 #     bash 00_precheck.sh 2>&1 | tee ~/precheck_$(date +%Y%m%d_%H%M).log
 #
@@ -48,16 +48,31 @@ echo "内存     : $(free -g 2>/dev/null | awk '/^Mem:/{print $2" GiB total, "$7
 echo "容器     : $( [ -f /.dockerenv ] && echo 'docker 容器内' || echo '非 docker（或其它容器）' )"
 echo "sudo     : $( command -v sudo >/dev/null 2>&1 && echo '有' || echo '无' )"
 
-sec "3. GPU"
+sec "3. GPU（本机应为 B200：compute_cap 10.0 / CUDA ≥ 12.4 / 驱动 ≥ 550）"
 if command -v nvidia-smi >/dev/null 2>&1; then
   nvidia-smi --query-gpu=index,name,driver_version,memory.total,memory.used,utilization.gpu \
              --format=csv,noheader 2>/dev/null || echo "❌ nvidia-smi 执行失败"
   echo
-  echo "CUDA 版本（驱动侧）: $(nvidia-smi 2>/dev/null | grep -o 'CUDA Version: [0-9.]*' | head -1)"
+  # compute_cap 是判断"卡是否被正确识别"的关键。B200 必须是 10.0；
+  # 若显示 9.0 说明驱动回退或拿错卡，此时编译/训练的一切结论都不可信。
+  _cap=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d ' ')
+  if [ -n "$_cap" ]; then
+    case "$_cap" in
+      10.0) echo "compute_cap       : $_cap  ✅ B200/Blackwell，符合预期" ;;
+      9.0)  echo "compute_cap       : $_cap  ⚠️ 这是 Hopper（H100/H200），不是 B200！确认拿没拿错机器" ;;
+      *)    echo "compute_cap       : $_cap  —— 与本机预期的 10.0 不符，请核对" ;;
+    esac
+  else
+    echo "compute_cap       : 取不到 —— 多半是驱动 < 550，或 nvidia-smi 版本过旧"
+  fi
+  echo "CUDA 版本（驱动侧）: $(nvidia-smi 2>/dev/null | grep -o 'CUDA Version: [0-9.]*' | head -1)  —— B200 需 ≥ 12.4"
   echo "nvcc              : $(nvcc --version 2>/dev/null | grep -o 'release [0-9.]*' | head -1 || echo '未找到 nvcc（若需编译 CUDA 扩展会失败）')"
   echo "gcc / g++         : $(gcc --version 2>/dev/null | head -1 || echo '未找到 gcc')"
+  echo
+  echo "💡 sm_100 扩展编译是首要风险点：flash-attn / gsplat 等若在预编译 wheel 里无 sm_100，"
+  echo "   需要现场编译（耗时长、易失败）。编译失败请把完整 stderr 贴回，不要只贴最后一行。"
 else
-  echo "❌ 没有 nvidia-smi —— 这台机器不带 GPU，或驱动未装"
+  echo "❌ 没有 nvidia-smi —— 驱动未装（B200 需驱动 ≥ 550），或这台机器不带 GPU"
 fi
 
 sec "4. Python / conda"

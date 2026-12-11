@@ -1,6 +1,8 @@
-# 黄区保密服务器使用与协作约束
+# 黄区海思 B200 服务器使用与协作约束
 
-> **本目录只描述黄区保密服务器。** 它和蓝区 H100 集群（`canada_h100/`）、本机 WSL（各算法 `README_wsl.md`）是三个互不相通的环境，路径、环境、验证状态**一律不能互相套用**。
+> **本目录只描述黄区海思 B200 这一台服务器。** 它和蓝区 H100 集群（`canada_h100/`）、本机 WSL（各算法 `README_wsl.md`）是三个互不相通的环境，路径、环境、验证状态**一律不能互相套用**。
+>
+> 目录名三段的含义：`yellow`（黄区，单向网络）+ `hisi`（海思项目线）+ `b200`（NVIDIA B200）。**只服务这一台机器**，不承担"黄区通用"的角色——将来若接入别的黄区机器，另开一个目录（如 `yellow_xxx_<型号>/`），不要把两台机器的知识混进同一份文档。
 >
 > 🔒 **核心事实：AI 无法接触这台机器。** 不是"没网"，而是**单向网络**（可拉取、禁止上传）+ 无凭据 + AI 不知道地址。所有命令由峰哥本人在服务器上手动执行，所有输出靠峰哥贴回来。本目录的脚本，AI 只能在**本机写好并 commit**，由峰哥 push → 服务器 pull → 手动运行。
 
@@ -8,7 +10,8 @@
 
 | 项 | 内容 |
 |---|---|
-| 定位 | 保密黄区训练机（数据不出区） |
+| 定位 | 保密黄区训练机（数据不出区），海思项目线 |
+| 显卡 | **NVIDIA B200**（Blackwell，sm_100）—— 与蓝区 H100（sm_90）**不是一回事**，见 §1.1 |
 | AI 直连 | ❌ 不可能，且不要尝试（无地址、无凭据） |
 | 网络模型 | **单向**：出向 `git pull` / `pip install` / 权重下载可用；**上行 push / upload 被策略阻断** |
 | 代码到达方式 | 本机 commit → 峰哥手动 `git push` → 服务器 `git pull` |
@@ -16,6 +19,31 @@
 | 结果回流方式 | 峰哥贴日志/数字 → AI 回填文档。**没有 git 回传通道**（push 被阻断） |
 | 仓库检出方式 | 整仓 clone（非 sparse） |
 | 训练调度 | 未知（可能裸机多卡、可能容器）。**脚本不得假设 Slurm**，调度细节以实测为准 |
+
+### 1.1 B200 与蓝区 H100 的硬差异（别把 H100 经验套过来）
+
+> 下表为**厂商规格**（2026-12-11 查证），不是本机实测值。实机以 `00_precheck.sh` 第 3 节为准，
+> 显存/算力口径各家不一（192 GB 为官方标称，HGX B200 实配约 180 GB），**对外报数必须标实际测量来源**。
+
+| 维度 | H100（蓝区） | B200（本机，厂商规格） | 影响 |
+|---|---|---|---|
+| 架构 | Hopper sm_90 | **Blackwell sm_100**（compute_cap 10.0） | 预编译 wheel 未必带 sm_100 → 可能需现场编译 |
+| CUDA | 12.x | **≥ 12.4**，驱动 ≥ 550 | 旧 torch / 旧 nvcc 不识别卡（`nvidia-smi` 认不到是最常见首障） |
+| 显存 | 80 GB | **192 GB HBM3e**（HGX 实配 ~180 GB） | batch 可放大，但**别照搬 H100 的 batch 数值当基准** |
+| 带宽 | 3.35 TB/s | **8 TB/s** | 大 batch 吞吐受益，但瓶颈可能转到数据加载 |
+| flash-attn / gsplat 等 | 按 sm_90 编译 | 需 **sm_100** 编译 | JIT 编译耗时长、易失败，是首要风险点 |
+
+**首次上机必须实测四项**，没确认前任何"能跑"都是猜的（`00_precheck.sh` 第 3 节已含）：
+
+```bash
+nvidia-smi --query-gpu=name,memory.total,compute_cap --format=csv
+# 期望 compute_cap 为 10.0；若报错或不显示，多半是驱动 < 550
+nvcc --version                      # 需 CUDA >= 12.4
+python -c "import torch;print(torch.__version__, torch.version.cuda, torch.cuda.get_device_capability())"
+# 期望 capability 为 (10, 0)；若是 (9, 0) 说明拿错卡或驱动回退
+```
+
+
 
 ## 2. 单向网络意味着什么（最容易判错的一条）
 
@@ -92,7 +120,7 @@ push/pull 是唯一通道 ⇒ **代码必须先 commit**。入口第一件事打
 `00_precheck.sh` 是唯一"先跑一次、把结果贴回来"的入口。它只读、不写、不需要 GPU 空闲：
 
 ```bash
-cd <代码仓>/media_code/huangqu_manual
+cd <代码仓>/media_code/yellow_hisi_b200
 HQ_MODEL_DIR=/path/model HQ_DATA_DIR=/path/data HQ_OUT_DIR=/path/out \
   bash 00_precheck.sh 2>&1 | tee ~/precheck_$(date +%Y%m%d_%H%M).log
 ```
