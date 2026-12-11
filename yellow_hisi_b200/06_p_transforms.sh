@@ -55,25 +55,72 @@ LOG="${PROBE_LOG:-/tmp/hisi_b200_tfm.log}"
 : > "$LOG" 2>/dev/null || LOG="/dev/null"
 log() { printf '%s\n' "$*" >> "$LOG" 2>/dev/null; }
 
-# ⚠️ 黄区实测**只有 python3，没有 python**（2026-12-11 峰哥踩到：command not found, rc=127）。
-#    06 号是纯探针，跑在**裸系统环境**（不激活 conda env），所以必须自己找解释器。
-#    10~15 号会先 activate env，那里有 python，不受影响。
+# ⚠️ 黄区实测两个坑（2026-12-11 峰哥连踩）：
+#    ① **只有 python3，没有 python**（rc=127 command not found）
+#    ② **系统 python3 缺 numpy**（FAIL=no_numpy）
+#    06 号是纯探针（判定主体只做矩阵运算，不需要 torch），跑在裸系统环境，
+#    所以这里按「**能 import numpy 就算可用**」挑解释器：
+#      候选顺序 = 显式指定 → conda env 里的 python → 系统 python3 → 系统 python
+#    conda env（finesplat/base 等）通常自带 numpy，优先用它；
+#    10~15 号会先 activate env，不受这里影响。
 PY_BIN=""
-for _c in python3 python; do
-  command -v "$_c" >/dev/null 2>&1 && { PY_BIN="$_c"; break; }
-done
+_hq_try_py() {
+  [ -n "${1:-}" ] || return 1
+  [ -x "$1" ] || command -v "$1" >/dev/null 2>&1 || return 1
+  # 必须能 import numpy 才算合格
+  "$1" -c "import numpy" >/dev/null 2>&1 || return 1
+  PY_BIN="$1"
+  return 0
+}
+
+# 1) 显式指定优先
+_hq_try_py "${HISI_B200_PYTHON:-}" && log "解释器: 显式 HISI_B200_PYTHON=$PY_BIN"
+
+# 2) conda env 里的 python（base + 常见 env 名），不 activate，**直接调它的 python**
 if [ -z "$PY_BIN" ]; then
-  echo "TFM: FAIL=no_python  （系统既无 python3 也无 python；探针需要 python+numpy）"
-  log "找不到 python3 / python"
+  # shellcheck disable=SC1091
+  source "$SCRIPT_DIR/_conda.sh" 2>/dev/null || true
+  _base=""
+  if command -v hq_conda_prefix >/dev/null 2>&1; then
+    hq_conda_ensure >/dev/null 2>&1 && _base="$(hq_conda_prefix 2>/dev/null)"
+  fi
+  if [ -n "$_base" ]; then
+    # base 与已知 env 一起试；finesplat 优先（已确认存在且带 numpy）
+    for _env in finesplat base; do
+      for _cand in "$_base/envs/$_env/bin/python" "$_base/bin/python"; do
+        if _hq_try_py "$_cand"; then
+          log "解释器: conda $_env → $PY_BIN"
+          break 2
+        fi
+      done
+    done
+  fi
+  unset _base _env _cand
+fi
+
+# 3) 系统 python3 / python（可能缺 numpy）
+if [ -z "$PY_BIN" ]; then
+  for _c in python3 python; do
+    _hq_try_py "$_c" && { log "解释器: 系统 $_c"; break; }
+  done
+  unset _c
+fi
+
+if [ -z "$PY_BIN" ]; then
+  # 区分「没有解释器」与「有但缺 numpy」，别再混成一句
+  _any=""
+  for _c in python3 python; do command -v "$_c" >/dev/null 2>&1 && { _any="$_c"; break; }; done
+  if [ -n "$_any" ]; then
+    echo "TFM: FAIL=no_numpy  （$_any 缺 numpy，且 conda env 里也没找到带 numpy 的 python）"
+    echo "     → 设 HISI_B200_PYTHON=/带numpy的python 再跑，或 pip install numpy"
+    log "所有候选都缺 numpy"
+  else
+    echo "TFM: FAIL=no_python  （系统既无 python3 也无 python）"
+    log "找不到任何 python"
+  fi
   exit 0
 fi
-log "解释器: $PY_BIN ($($PY_BIN -V 2>&1))"
-# numpy 是硬依赖（判定主体要算矩阵），缺了就明确报，别让 Traceback 藏进日志
-if ! "$PY_BIN" -c "import numpy" 2>/dev/null; then
-  echo "TFM: FAIL=no_numpy  （$PY_BIN 缺 numpy；这是判定主体的硬依赖）"
-  log "$PY_BIN 缺 numpy"
-  exit 0
-fi
+log "解释器: $PY_BIN ($("$PY_BIN" -V 2>&1))  numpy=$("$PY_BIN" -c 'import numpy;print(numpy.__version__)' 2>/dev/null)"
 log "=== transforms 口径探测 $(date '+%F %T %Z') ==="
 
 hr() { printf '%s\n' "────────────────────────────────────────────────────────────"; }
