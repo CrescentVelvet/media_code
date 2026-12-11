@@ -607,6 +607,45 @@ FineSplat 侧完全不同：`src/utils/dataset_utils.py:45` `scale = max(th/h, t
 
 > ⚠️ **这条同时修正了「预处理只需移植 `_resize_to_cover`」的说法**：光移植图像缩放不够，**`train_stage` 与 `resize_h/w` 必须一起改**，否则 Prope 的位置编码尺寸与输入分辨率对不上。`_prep.py` 只解决几何一致性，配置一致性由 `43a` 负责（下一步）。
 
+#### 7.1a-补2 ⛔ 0-c 实测结论：**B001 用了不同的高斯布局，MVPModel 无法零改动加载**（2026-12-11）
+
+`mvp/55_check_b001_loads_in_mvp.py` 直接构建 `MVPModel`（`train_stage=1`、448²、`freeze_prev=false`）并 `load_state_dict`，结果：
+
+| 项 | 结果 | 判定 |
+|---|---|---|
+| Prope 网格 | `attention2 = 28×28`、`attention3 = 14`（即 `448//16` / `448//32`） | ✅ 与 `train_stage=1` + 448² 的预期一致 |
+| `stage1/2/3`（112 键） | 全部命中、shape 全对 | ✅ |
+| `dpt_head`（37 键） | 全部命中、shape 全对 | ✅ |
+| `image_tokenizer.1` | 两边都是 `(256, 192)` | ✅ 一致（`in_channels=3`、`3×8²=192`） |
+| **`gaussian_decoder.1`** | **B001 `(92, 1024)` vs MVP `(1984, 1024)`** | ❌ **shape 不匹配，加载直接报错** |
+| `_image_offset_version` | B001 有，MVP 无 | ⚠️ 额外 buffer（`strict=False` 可忽略，但要显式处理） |
+
+**根因（已由 FineSplat 官方 stage1 配置逐字确认，不是猜测）**：
+
+| | MVP | B001 / FineSplat |
+|---|---|---|
+| 输出宽度公式 | `patch_size² × (3 + color + 3 + 4 + opacity)`<br>`model/mvp.py:313-317` | `gaussians_per_patch × (1 + 2 + color + 3 + 4 + opacity)`<br>`src/model/stage1.py:806-812` |
+| 关键配置 | `patch_size: 8`、`in_channels: 12`、`sh_degree: 1`、`opacity_degree: 2` | **`patch_size: 4`、`gaussians_per_patch: 4`、`in_channels: 12`、`sh_degree: 1`、`opacity_degree: 0`**<br>（`src/configs/DL3DV/train/stage1/stage1.yaml:19-28`） |
+| 代入 | `8² × (3+12+3+4+9) = 64×31 = **1984**` | `4 × (1+2+12+3+4+1) = 4×23 = **92**` ✅ |
+| 交叉验证 | — | `image_tokenizer.1 = (256, 192)`：`in_channels 12 × patch 4² = 12×16 = 192` ✅ |
+
+**结论**：B001 是 **4×4 的 patch、每 patch 出 2×2 个高斯**（`gaussian_side=2`、`stride=2` px），MVP 是 **8×8 的 patch、每 patch 出 8×8 个高斯**（像素对齐）。两者 patch 尺寸差 2 倍、高斯数差 16 倍，`gaussian_decoder` 输出宽度必然不同。
+
+> **但这不等于「无法复用」——FineSplat 的 `Stage1Model.load_state_dict` 自带转换器**（`src/model/stage1.py:1091` `_expand_gaussian_head`）：它把**像素对齐的 MVP 格式**（`side_old² × 31`）**池化**成子网格（`gaussian_side × gaussian_side`）+ 补 SH 阶。这正是 MipNeRF360 / DL3DV 复用 MVP appearance backbone 的官方路径。
+>
+> 也就是说：**方向应当反过来——用 MVP 的 `MVPModel` 训练，再按其原生格式保存**，而不是把 B001 硬塞进 MVPModel。B001 的“多高斯”布局是 FineSplat 侧的表示，MVP 侧没有对应实现。
+
+> ∴ **0-c 的真实结论**：有两条互斥路径，都必须峰哥决策（§9.1a），**都不能靠改 config 蒙过去**：
+>
+> | 路径 | 做法 | 代价 | 风险 |
+> |---|---|---|---|
+> | **C-1 原地改 MVP 表示** | 改 `model/mvp.py:313-317`（decoder 宽度）+ `:454`（split 长度）+ 渲染侧支持 `gaussian_side=2/stride=2` | 中等：约 5 处、涉及渲染索引 | **顶掉「完全不改网络结构」这条前提**；且 B001 的 `_image_offset_version`、depth+offset 布局也要搬 |
+> | **C-2 用 FineSplat `Stage1Model` 训练** | 直接用它（自带转换器） | **实测更糟**：`Stage1Model.__init__` **强制加载 DA3 Giant**（`pretrained_weights/da3_giant.safetensors`），缺失即 `FileNotFoundError`（本机实测抛错原文：`构建失败: FileNotFoundError No such file or directory: pretrained_weights/da3_giant.safetensors`）。即必须额外下 DA3-Giant（数 GB），且 DA3 必然参与前向 | B001 无 DA3 权重 → 只能随机初始化或另下；§7.1a 的 4 条不兼容依旧，且与「只用外观前馈」的初衷冲突 |
+>
+> ⚠️ **不推荐第三条**「先用 MVP 训一个 8×8/像素对齐的模型再转换」：那样 F0 基线就不是 B001 了，§1 的 `F2 − F0 ≥ +1.0 dB` 失去意义。
+>
+> **我的判断：C-1 更可控**。理由是 MVP 侧只有 2 个函数要动、且改动可被 `gaussians_per_patch` 开关隔离（默认 `patch_size²` 时行为完全不变，等于给 MVP 加了个可选的多高斯布局），而 C-2 要动 DA3 的短路逻辑，风险更高且更偏离「固定结构」的初衷。但**这与「完全不改网络结构」冲突，需要峰哥拍板**。
+
 ### 7.1b ~~由此得到的 B001 训练配方~~ → **只能确认这四项**
 
 > ⚠️ **GPT 第 4 条成立，我上轮把调度器类型写死了，是错的。** 重新读权重实测：`lr_lambdas = [{}, {}]` 是**空 dict**，`base_lrs = _last_lr = [8e-06, 8e-06]`，`last_epoch = 120000`。**这些字段不足以恢复调度函数、warmup 长度或完整学习率历史。**
@@ -682,7 +721,8 @@ FineSplat 侧完全不同：`src/utils/dataset_utils.py:45` `scale = max(th/h, t
 | **0-a′** | 三份清单（train/test/diag）**未变**，仍可复用；仅 `ue_eval_views.json` 需重新分发到蓝区 | 蓝区 `ue_eval_views.json` 的 sha256 = `2faed1eb…` |
 | **0-b** ✅ | **移植 `_prepare_image_and_intrinsics`**（§4.0b） | **参考实现已完成**：`mvp/_prep.py`（cover + center crop + 主点偏移 + LANCZOS）。`mvp/53_check_prep_consistency.py` 在 WSL 真实 torch 环境与 FineSplat 官方函数**逐位对拍通过**（图像 `max|Δ|=0`、内参 `max|Δ|=0`）；UE 2048²→448² 无变形（`start_w=start_h=0`、`sx/sy=1.000000`）；DL3DV 960×540→796×448 裁 348 列、`sx/sy=0.9994`；反证 MVP 拉伸口径各向异性 1.7857 |
 | **0-b′** | **把 `_prep` 接进 MVP `data/dataset.py`**，并改 config（`train_stage: 1`、`resize_h=resize_w=448`、`square_crop: true`、`freeze_prev: false`） | 见 §7.1a-补：`train_stage: 2` 会硬编码 Prope 960×544，**只改 resize 不够** |
-| **0-c** | **B1 训练链适配**（§7.1a 五条清单）：GT 相机训练路径、`da_model_name` 等配置补齐、损失量纲对齐、权重加载逐键核对 | DA3 不参与前向（`pose_regressor.training=False` 且 `requires_grad=False` 双证）；163 appearance 全中 / 0 shape 不匹配 |
+| **0-c** ⛔ | **B1 训练链适配**（§7.1a 五条清单） | **阻塞**：实测 `gaussian_decoder` shape 不匹配（`1984` vs `92`），B001 是 `patch=4/gpp=4`、MVP 是 `patch=8/像素对齐`。**需要峰哥在 C-1/C-2/C-3 中选一条**（§9.1a），选前不得动模型代码 |
+| **0-c′** | 按选定路径改造，并做 step-0 对齐 | DA3 不参与前向（双证）；163 appearance 全中 / 0 shape 不匹配；更新参数前复现 B001 推理 |
 | **0-d** | **B001 上传蓝区**（§7.1 B2） | `sha256sum` = `60737843…7433` |
 | **0-e** | **写 UE 榜评测器**（§7.1 B3） | 能用 B001 在 Cooper 4 例上出 F0 数（10 输入 + 2 局部内插） |
 | 0-f | 数据侧复核 | 已有，`/data/sata/00950754/datasets/ue_20261208_91/` + 清单哈希对上 |
@@ -690,6 +730,24 @@ FineSplat 侧完全不同：`src/utils/dataset_utils.py:45` `scale = max(th/h, t
 > **0-a 为什么排第一**：清单是评测的输入，**改清单必须在不看模型分数的前提下完成**。现在还没跑任何 F0/F2，正是修正窗口；一旦开跑再改，这 4 例就不再是"未参与调参的测试集"。
 > **0-b 为什么必须和训练一起改**：F0 评测走 FineSplat 的 cover，F2 训练若走 MVP 的拉伸，**差值里混入预处理差异**（§4.0b）。
 > **0-e 的意义**：**F0 在 UE 榜上必须有自己的数**。海思 34 例的 23.776 是"海思榜 F0"，**不能拿来当 UE 榜 F0**。
+
+### 9.1a ⛔ 待峰哥决策：B001 的高斯布局与 MVP 不同（2026-12-11 实测，**阻塞 0-c**）
+
+`55_check_b001_loads_in_mvp.py` 实测：`MVPModel` + B001 的 `gaussian_decoder.1` **shape 不匹配**（`(1984,1024)` vs `(92,1024)`），`load_state_dict` 直接报错。
+
+已由 FineSplat 官方 `src/configs/DL3DV/train/stage1/stage1.yaml:19-28` 逐字确认 B001 是 `patch_size=4` + `gaussians_per_patch=4` + `sh_degree=1` + `opacity_degree=0`，而 MVP 是 `patch_size=8` + 像素对齐（`8×8`）+ `opacity_degree=2`。**两者是不同表示**，不是配置能桥接的。
+
+三条路（详见 §7.1a-补2）：
+
+| 路径 | 若要选它，需要确认 | 代价 |
+|---|---|---|
+| **C-1 给 MVP 加 `gaussians_per_patch` 开关**（我倾向这条） | 可以接受"改约 5 处模型/渲染代码" | 中：`model/mvp.py` decoder 宽度 + `torch.split` + 渲染索引 + 搬 B001 的 depth/offset 布局。默认 `patch_size²` 时行为不变，可隔离 |
+| **C-2 改用 `Stage1Model`** | 可以接受"额外下 DA3-Giant（数 GB）+ DA3 参与前向" | 大：实测 `Stage1Model` 构建即强制要 `da3_giant.safetensors`；且 §7.1a 四条不兼容仍在 |
+| **C-3 放弃 B001 基线，改用可加载的 MVP 权重** | 可以接受"F0 基线换模型，`F2−F0` 口径重定义" | 小，但**主判据失去意义**（基线不同了） |
+
+> **为什么必须先停在这里**：0-c 的选法决定了 F0 与 F2 的**共同代码基线**。选错会导致 F2−F0 里混入表示差异（和 §4.0b 的预处理差异是同一类错误）。而 0-a/0-b 已完成且与这条无关，不受影响。
+>
+> **不做的事**：不与 0-c 冲突的 0-e（UE 榜评测器）可以继续，但它同样需要一份**能加载 B001 的前向代码**，所以也卡在这里。
 
 ### 9.2 阶段 1：Step-0 对齐与冒烟（§4.1）
 
