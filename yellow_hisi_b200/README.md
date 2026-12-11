@@ -50,6 +50,60 @@ python -c "import torch;print(torch.__version__, torch.version.cuda, torch.cuda.
 # 期望 capability 为 (10, 0)；若是 (9, 0) 说明拿错卡或驱动回退
 ```
 
+### 1.2 ⚠️ 本仓 clone 会超时：先看这一节
+
+**本仓实测规模（2026-12-11）**：`.git` **155 MB**、**1893 次提交**、**1793 个文件**、工作区 393 MB。
+历史里有 **31 个超过 1 MB 的对象**（最大是 `compare_4methods/ppt_assets/video_five_way_arc.mp4` 9.3 MB，
+另有多份 PPT 配图 png），它们**都留在 git 历史里**，完整 clone 必须全部下载。
+
+黄区出向带宽有限时，155 MB 的完整 clone **很容易超时**。按下面顺序处理。
+
+### 方案 A（推荐）：浅克隆，只要 7 MB
+
+```bash
+git clone --depth 1 git@github.com:CrescentVelvet/media_code.git
+cd media_code
+```
+
+实测对比（同一份代码，本机 file:// 协议实测）：
+
+| 方式 | `.git` 体积 | 说明 |
+|---|---|---|
+| 完整 clone | **155 MB** | 拉全部 1893 次提交历史 |
+| `--depth 1` | **7 MB** | 只当前快照，**约省 22 倍** |
+
+✅ 已实测确认：**浅克隆后 `git pull` 仍能正常 fast-forward 更新**，不需要 `--unshallow`，
+也不会因为 shallow 而拉不到新提交（验证方式：本机加一个提交，浅克隆侧 `git pull` 成功拉到该文件）。
+
+黄区只需要「跑代码」，不需要翻历史，所以方案 A 够用。
+
+### 方案 B：完整 clone 但放宽超时 + 续传
+
+如果确实需要完整历史（例如要 `git log` 查某行是哪个 commit 引入的）：
+
+```bash
+git config --global http.lowSpeedLimit 1000     # 低于 1 KB/s 才算卡死
+git config --global http.lowSpeedTime 300       # 连续 300s 低于该速度才判超时
+git clone git@github.com:CrescentVelvet/media_code.git
+# 中断后不要删目录，进目录续传：
+cd media_code && git fetch --unshallow          # 或 git fetch origin
+```
+
+### 方案 C：仍失败时
+
+1. **先分清是网络还是体积**：跑 `00_precheck.sh` 看第 8 节 github.com 的延迟。
+   若 github 本身不通，调 clone 参数没用，得先解决网络（代理 / 镜像）。
+2. **换协议**：SSH(22) 被封就试 `https://github.com/...`，反之亦然。
+3. **本地打包拷过去**（下策）：`git archive` 只导文件不含 `.git`，后续**无法 `git pull` 增量更新**，
+   且贴回日志时**无法对应代码版本**，不推荐。
+
+### ⚠️ 无论哪种方案，注意这两点
+
+- **clone 完先确认版本**：`git log --oneline -1`，和本机最新 commit 对上再跑。
+  不一致就先 `git pull`，否则预检结果对应的是旧代码，结论不可归因。
+- **`.gitignore` 不会减少 clone 体积**：它只决定「哪些文件不被提交」，
+  对历史里已存在的 31 个大对象没有任何作用（它们已经进历史了）。
+
 
 
 ## 2. 单向网络意味着什么（最容易判错的一条）
