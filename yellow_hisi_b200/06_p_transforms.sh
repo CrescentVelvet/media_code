@@ -284,7 +284,10 @@ PY
 
 # ── 唯一一行结论 ──
 # 从日志里提关键字段，压缩成一行
-TFM=$(python - "$LOG" <<'PY' 2>/dev/null
+# ⚠️ 原来用 2>/dev/null 吞掉 stderr，导致 python 报任何错都只显示
+#    "FAIL=parse_error"（那是兜底默认值），真实原因不可见（2026-12-11 峰哥踩到）。
+#    改为：stderr 落日志，且 python 非零退出时把退出码带回短码。
+TFM=$(python - "$LOG" 2>>"$LOG" <<'PY'
 import re, sys
 p = sys.argv[1]
 try:
@@ -330,5 +333,14 @@ if warn: parts.append("W=" + ",".join(warn))
 print(" ".join(parts))
 PY
 )
-echo "TFM: ${TFM:-FAIL=parse_error}"
-log "TFM: $TFM"
+_rc=$?
+if [ -z "${TFM:-}" ]; then
+  # 空输出：python 崩了（异常/语法/编码），退出码就是线索
+  echo "TFM: FAIL=summary_py_failed(rc=$_rc)  —— 看 $LOG 尾部 Traceback"
+  log "TFM 为空，python 退出码 $_rc"
+  log "---- 日志尾部 30 行 ----"
+  tail -30 "$LOG" 2>/dev/null | while IFS= read -r _l; do log "$_l"; done
+else
+  echo "TFM: $TFM"
+  log "TFM: $TFM"
+fi
