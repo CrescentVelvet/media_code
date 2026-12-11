@@ -10,7 +10,8 @@
 #   `08_p_env_probe.sh` 实测（2026-12-11）：黄区已有 `finesplat` conda env，
 #   里面是 **torch 2.10.0+cu128 + gsplat 1.4.0（QitaoZhao fork）**，
 #   且 **sm_100 真渲通过 + 内参梯度正常**（`GPU=ok` / `IGRAD=ok 5.205e-04`），
-#   只缺 3 个依赖（`datasets` / `cv2` / `plyfile`）。
+#   只缺 3 个依赖（`datasets` / `cv2` / `plyfile`）—— 其中 **datasets 不装**，
+#   详见 §2 的说明（官方 requirements 冗余项，装了会因 pyarrow/numpy ABI 冲突炸）。
 #
 #   从零建（`10b_setup_env_from_scratch.sh`，已废弃）要花 25~55 分钟
 #   （conda 建 env + torch 3GB 下载 + gsplat 编译 10~40 分钟），而且
@@ -196,12 +197,29 @@ echo "## 2. 缺哪些依赖（按 2Xplat requirements.txt 判定）"
 #   datasets==2.14.5 / opencv-python==4.7.0.72 / opencv-python-headless==4.7.0.72
 #   numpy==1.26.4 / Pillow==10.0.1
 # ⚠️ opencv-python 与 opencv-python-headless **两个都要装** —— 官方两个都列了。
+# ⚠️🔴 **`datasets` 不装**（2026-12-11 实测踩坑）：
+#   官方 requirements.txt 列了 `datasets==2.14.5`（2023-09 发布），但
+#   **2Xplat 训练链路根本不 import 它** —— 核过 dynamic_dataset / train /
+#   loss / model / base_dataset / training_utils / init_utils / dataset_utils
+#   八个文件，顶层 `import datasets` **一次都没有**；那几处 `datasets`
+#   是它自己的 `src/datasets/` 目录。
+#
+#   而装它会炸：`datasets 2.14.5`（2023）依赖 `pyarrow>=8.0.0`，本 env 里
+#   的 pyarrow 是新版（链 numpy 2 ABI）→ `ImportError: pyarrow requires
+#   NumPy 2.0 or newer, found 1.26.4`。numpy 被 2Xplat 钉死 1.26.4 **不能升**
+#   （升了 gsplat 的 .so 会因 ABI 变化崩，且官方代码行为会变）。
+#
+#   项目记忆也记过这条：「datasets 冲突但官方代码不 import」（UMVP 搭建四坑）。
+#
+#   处置：**跳过 datasets**。若将来确实需要它，必须同时钉 pyarrow 到
+#   `15.0.0`（最后一个明确声明 `numpy<2` 的版本），不能只装 datasets。
 MISSING=$("$PYBIN" - <<'PY'
 import importlib
 # 模块名 → (pip 包名, 钉死版本或 None)
 NEED = [
     ("omegaconf", "omegaconf", None), ("einops", "einops", None),
-    ("torchmetrics", "torchmetrics", None), ("datasets", "datasets", "2.14.5"),
+    ("torchmetrics", "torchmetrics", None),
+    # ("datasets", "datasets", "2.14.5"),   # 刻意不装，见上面注释
     ("rich", "rich", None), ("wandb", "wandb", None),
     ("cv2", "opencv-python", "4.7.0.72"),
     ("easydict", "easydict", None), ("lpips", "lpips", None),
@@ -221,6 +239,7 @@ for mod, pkg, pin in NEED:
 print(" ".join(miss))
 PY
 )
+echo "  ⚠️ datasets **刻意不装**（官方 requirements 冗余项，装了会因 pyarrow/numpy ABI 冲突炸）"
 if [ -z "${MISSING// /}" ]; then
     ok "依赖已齐，不用装任何东西"
     _NEED_INSTALL=0
@@ -331,7 +350,8 @@ import sys
 print(f"  python  {sys.version.split()[0]}")
 for m in ("torch", "omegaconf", "easydict", "einops", "addict", "yaml",
           "transformers", "huggingface_hub", "lpips", "wandb", "rich", "plyfile",
-          "datasets", "cv2", "skimage", "sklearn", "jaxtyping", "tqdm", "imageio", "PIL"):
+          # ⚠️ 不验 datasets：官方训练链路不 import 它，且与 numpy 1.26.4 的 ABI 冲突
+          "cv2", "skimage", "sklearn", "jaxtyping", "tqdm", "imageio", "PIL"):
     try:
         __import__(m)
         print(f"  ✅ {m}")

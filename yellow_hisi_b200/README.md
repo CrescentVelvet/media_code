@@ -1141,6 +1141,27 @@ HISI_B200_CONDA_ENV=finesplat bash yellow_hisi_b200/12_verify_env.sh
 ⚠️ **探针的 torchvision 盲区已补**（2026-12-11）：08 号现在会查 `TV=` 与 `NP=`。
 `torchvision` 版本必须确认 —— 它是 `pip install` 时最容易连带换 torch 的那个包。
 
+#### ⚠️ `datasets` **刻意不装**（2026-12-11 实测踩坑）
+
+官方 `requirements.txt` 列了 `datasets==2.14.5`，但装它会炸：
+
+```
+ImportError: pyarrow requires NumPy 2.0 or newer, found 1.26.4
+```
+
+| 环节 | 事实 |
+|---|---|
+| **2Xplat 用不用它** | ❌ **不用** —— 核过 `dynamic_dataset` / `train` / `loss` / `model` / `base_dataset` / `training_utils` / `init_utils` / `dataset_utils` 八个文件，顶层 `import datasets` **一次都没有**（那几处 `datasets` 是它自己的 `src/datasets/` 目录） |
+| 为什么炸 | `datasets 2.14.5`（2023-09 发布）依赖 `pyarrow>=8.0.0`，但 env 里的 pyarrow 是新版（链 **numpy 2 ABI**）→ 版本差 1 年多，ABI 不兼容 |
+| 为什么不能升 numpy | 2Xplat 钉死 `numpy==1.26.4`；升了 gsplat 的 `.so` 会因 ABI 变化崩，官方代码行为也会变 |
+
+> 项目记忆里早有这条：「`datasets` 冲突但官方代码不 import」（UMVP 搭建四坑）。
+> 这次是**同一个坑第二次出现** —— 说明官方 requirements 的冗余项值得逐个核。
+
+**若将来确实需要 `datasets`**：必须**同时**钉 `pyarrow==15.0.0`
+（最后一个明确声明 `numpy<2` 的版本；16.0.0 起声明放宽但 18+ 实际链 numpy 2 ABI），
+不能只装 `datasets`。
+
 > ✅ **结论逻辑 7 种情况自测全对**（没 gsplat / 官方 gsplat / 跳过真渲 / arch 不匹配 /
 > 内参无梯度 / 只缺依赖 / 全通过）。
 > ⚠️ **真渲那一节要占 GPU**（判 sm_100 的唯一办法）；`ENVP_SKIP_GPU=1` 可跳过，
