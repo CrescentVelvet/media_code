@@ -399,7 +399,7 @@ case "${K[VERDICT]:-}" in
     ;;
   REBUILD)
     echo "🔴 **这个 env 没有 gsplat，等于要从零建**："
-    echo "   bash yellow_hisi_b200/10_setup_env_2xplat.sh"
+    echo "   bash yellow_hisi_b200/10b_setup_env_from_scratch.sh   # ⛔ 已废弃，仅在必须从零建时参考"
     ;;
 esac
 echo

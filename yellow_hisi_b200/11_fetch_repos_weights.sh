@@ -147,7 +147,7 @@ echo "  MODEL_DIR: $MODEL_DIR"
 echo "  HF_ENDPOINT: ${HF_ENDPOINT:-（未设置，直连 huggingface.co）}"
 
 # ── 前置检查（README §4.3：先校验输入，再建输出目录）
-[ -f "$REPO_2X/src/model/model.py" ] || die "缺 2Xplat 仓 $REPO_2X（先跑 10_setup_env_2xplat.sh）"
+[ -f "$REPO_2X/src/model/model.py" ] || die "缺 2Xplat 仓 $REPO_2X（先跑 05_p_stage.sh 归位；10 号不 clone）"
 [ -d "$PATCH_DIR" ] || die "缺补丁目录 $PATCH_DIR"
 if [ ! -d "$MODEL_DIR" ]; then
     bad "HISI_B200_MODEL_DIR 不存在: $MODEL_DIR"

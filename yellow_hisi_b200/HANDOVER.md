@@ -11,6 +11,17 @@
 环境**已摸清但尚未建好**。探针阶段完成（5 轮），`10`~`15` 号实操脚本已写好但**还没跑过**。
 下一步是峰哥执行 `05_p_stage.sh` + `10_setup_env_2xplat.sh`。
 
+**⚠️ 2026-12-11 重大变更：10 号已改为「复用 env 补依赖」，不再从零建。**
+`08_p_env_probe.sh` 实测黄区已有 `finesplat` conda env：
+torch `2.10.0+cu128` + gsplat `1.4.0` **QitaoZhao fork**（`SRC=local file:///tmp/gsplat_fork`），
+**sm_100 真渲通过 + 内参梯度正常**（`GPU=ok` / `IGRAD=ok 5.205e-04`），
+只缺 3 个依赖（`datasets` / `cv2` / `plyfile`）→ 判 `V=CLONE_AND_PIP`。
+
+🔴 **旧的从零建脚本已改名 `10b_setup_env_from_scratch.sh` 并标废弃**：
+它 `:340-342` 无条件 `pip install torch==2.10.0 torchvision==0.25.0`，
+若 torchvision 版本不同会连带换 torch → gsplat 的 `.so` 链着 torch ABI → **torch 一换就崩**。
+**省下 25~55 分钟**（conda 建 env + torch 3GB + gsplat 编译）。
+
 **训练代码已写完**（2026-12-11 本会话）：
 
 | 文件 | 作用 |
@@ -165,7 +176,9 @@ wget 挂了只留 0 字节/HTML 文件，到 `scipy.io.loadmat` 才炸，报错�
 | `04_p_gaps.sh` | 探针 | pypi/vlfeat/github/gcc 四项 | ✅ 已跑（`V=2`） |
 | `05_p_stage.sh` | 搬运 | **手动资源归位 + 校验** | ⏳ **待跑** |
 | `06_p_transforms.sh` | 探针 | **判 `transforms.json` 口径**（换基公式对不对得上） | ⏳ 待跑（数据已在盘上，与环境无关） |
-| `10_setup_env_2xplat.sh` | 实操 | 建 env + 装 CUDA + 编 gsplat | ⏳ **待跑** |
+| `08_p_env_probe.sh` | 探针 | **探已有 conda env 能否复用**（判 fork / sm_100 / 内参梯度） | ✅ **已跑**，判 `V=CLONE_AND_PIP` |
+| `10_setup_env_2xplat.sh` | 实操 | **复用 finesplat env + 补 3 个依赖**（不重编 gsplat，装后复核） | ⏳ **待跑** |
+| ~~`10b_setup_env_from_scratch.sh`~~ | — | ⛔ **已废弃**（无条件装 torch 会毁掉已编好的 gsplat），仅保留参考 | — |
 | `11_fetch_repos_weights.sh` | 实操 | 打 4 个补丁 + 下 Stage-1 权重 | ⏳ 待跑 |
 | `12_verify_env.sh` | 实操 | **真跑 sm_100 kernel** + 薄壳注册自检（占 GPU） | ⏳ 待跑 |
 | `13_gate_checks.sh` | 实操 | 起训前四道硬门 | ⏳ 待跑 |

@@ -246,4 +246,5 @@ echo "🎉 STAGE_DONE"
 echo "STAGE: $R"
 echo
 echo "下一步（路径已由 _paths.sh 提供，不用再写 export）："
-echo "  bash yellow_hisi_b200/10_setup_env_2xplat.sh"
+echo "  bash yellow_hisi_b200/08_p_env_probe.sh          # 先探已有 env 能否复用"
+echo "  bash yellow_hisi_b200/10_setup_env_2xplat.sh    # 复用 env + 补依赖（不重编 gsplat）"

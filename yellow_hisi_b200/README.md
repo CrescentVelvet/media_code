@@ -24,11 +24,17 @@ bash 04_p_gaps.sh            # pypi / vlfeat / github / gcc 四项
 bash 05_p_stage.sh           # 手动资源归位，贴回 STAGE 一行
 bash 06_p_transforms.sh      # 判 DL3DV 坐标系口径，贴回 TFM 一行（会写 verdict 文件）
 bash 07_p_convert_dl3dv.sh   # 数据转换，贴回「CONVERT 汇总」（自动读 06 的 verdict，免手输）
-bash 08_p_env_probe.sh       # 探已有 conda env 能否复用（省建环境时间），贴回 ENVP 一行
+# ① 先探已有 env（5 分钟）—— 判 V=CLONE_AND_PIP 才走下面；贴回 ENVP 一行
+bash 08_p_env_probe.sh
 
-bash 10_setup_env_2xplat.sh      # 建 env + 装 CUDA + 编 gsplat（gsplat 编译 10~40 分钟）
-PATCH_ONLY=1 bash 11_fetch_repos_weights.sh # 可与10并行，只打补丁，纯 git apply，不需要 env
-bash 11_fetch_repos_weights.sh # 10 号跑完后：幂等重跑 11（补丁按标记跳过，只补权重 + VGG19 校验）
+# ② 终端 A：复用 finesplat env + 补 3 个依赖（**不 conda create、不编 gsplat**）
+bash 10_setup_env_2xplat.sh      # 省下 conda 建 env + torch 3GB + gsplat 编译 ≈ 25~55 分钟
+
+# ③ 终端 B（同时开）：只打补丁，纯 git apply，不需要 env
+PATCH_ONLY=1 bash 11_fetch_repos_weights.sh
+
+# 10 号跑完后：幂等重跑 11（补丁按标记跳过，只补权重 + VGG19 校验）
+bash 11_fetch_repos_weights.sh
 bash 12_verify_env.sh            # 真跑 sm_100 kernel + 薄壳注册自检（占 GPU）
 
 HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt bash 13_gate_checks.sh # 起训前四道硬门（占 GPU，门 4 读真 batch）
@@ -36,6 +42,12 @@ bash 14_smoke_200.sh             # 200 步冒烟，测 s/step 与显存峰值 �
 HISI_B200_BATCH=2 HISI_B200_GPUS=4,5 bash 15_formal_85k.sh # batch 必须显式传（不给默认值，防止没跑冒烟就跑 85K）
 ```
 
+> ⛔ **`10b_setup_env_from_scratch.sh` 已废弃**（2026-12-11）—— 它无条件
+> `pip install torch torchvision`，会**毁掉** `finesplat` env 里那个已验证的 gsplat
+> （torch 一换，`.so` 的 ABI 就崩）。仅保留作从零建的参考。
+> ✅ **10 号的核心保障**：装依赖前记录 torch/torchvision/numpy/gsplat 版本 + `.so` 指纹，
+> 装完**逐项复核**，被改动就拒绝继续（pip 的依赖解析会"顺手"换 torch）。
+>
 > ⚠️ **卡号只放 `HISI_B200_GPUS`**，不进脚本/配置（卡号会变）。
 > ⚠️ **有效 batch = 卡数 × batch**，官方是 8 卡 × `[4,2,1,1]`（单桶 32 视角档），
 > 本实验是单桶 **10 视角**，口径不同，**不可说「同 85K 步等价」**。
@@ -320,7 +332,8 @@ push/pull 是唯一通道 ⇒ **代码必须先 commit**。入口第一件事打
 | `06_p_transforms.sh` | **判 `transforms.json` 口径**（换基公式对不对得上） | 数据已在盘上 |
 | `07_p_convert_dl3dv.sh` | **数据转换一键**（口径门 + 抽 scene_id + dry + 正式） | 06 确认 `CONV=RAW_OPENGL` |
 | `08_p_env_probe.sh` | **探已有 conda env 能否复用**（判 fork / sm_100 / 内参梯度） | 10 号之前跑，省时间 |
-| `10_setup_env_2xplat.sh` | 建 env + 装 CUDA + 编 gsplat | 04 确认无阻断 |
+| `10_setup_env_2xplat.sh` | **复用已有 env + 补依赖**（不重编 gsplat，装后复核版本未变） | 08 判 `V=CLONE_AND_PIP` |
+| ~~`10b_setup_env_from_scratch.sh`~~ | ⛔ **已废弃**（会毁掉已编好的 gsplat），仅保留作参考 | 仅 `V=REBUILD` 时参考 |
 | `11_fetch_repos_weights.sh` | 给 2Xplat 打补丁 + 下 Stage-1 权重 | 10 完成 |
 | `12_verify_env.sh` | **真跑 sm_100 kernel**（占 GPU）+ 薄壳注册自检 | 11 完成 |
 | `13_gate_checks.sh` | 起训前四道硬门 | 12 完成 |

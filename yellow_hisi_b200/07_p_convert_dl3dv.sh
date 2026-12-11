@@ -9,7 +9,7 @@
 #   它**不建 env、不装包、不占 GPU**，只做文件搬运 + json 重写；
 #   依赖只有 `numpy` + `PIL`（系统 python3 就有）。
 #   与 06_p 一样**与 2Xplat env 无关**，所以归在探针/准备段，
-#   可以和 `10_setup_env_2xplat.sh` **并行跑**。
+#   可以和 `10_setup_env_2xplat.sh` **并行跑**（那个也只补依赖，不占 GPU）。
 #
 # ════════════════════════════════════════════════════════════════
 # ⚠️ 三个必须先想清楚的事（错了会静默出错）
@@ -394,7 +394,7 @@ hr
 echo "🎉 HISI_B200_CONVERT_DONE"
 echo
 echo "下一步（数据线完成）："
-echo "  · 另一条线：bash yellow_hisi_b200/10_setup_env_2xplat.sh（建环境，可并行）"
+echo "  · 另一条线：bash yellow_hisi_b200/10_setup_env_2xplat.sh（复用 env 补依赖，可并行）"
 echo "  · 汇合：HISI_B200_DATA_LIST=$LST bash yellow_hisi_b200/13_gate_checks.sh"
 echo
 echo "⚠️ 两条提醒："
