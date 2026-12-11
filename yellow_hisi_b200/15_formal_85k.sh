@@ -89,13 +89,23 @@ BATCH="$HISI_B200_BATCH"
 STOP_STEPS="${HISI_B200_STOP_STEPS:-85000}"
 CKPT_EVERY="${HISI_B200_CKPT_EVERY:-5000}"
 RESUME="${HISI_B200_RESUME:-0}"
-OUT_DIR="${HISI_B200_OUT_DIR:-$HISI_B200_MODEL_DIR/exp448}"
+NPROC=$(echo "$GPUS" | tr ',' '\n' | grep -c .)
+
+# 🔴 **输出目录必须按卡数隔离**（2026-12-11 补）：
+#   原实现固定写 `$OUT_DIR/ckpt_formal` —— 2 卡与 4 卡两次跑会**互相覆盖 ckpt**，
+#   而且覆盖是静默的（文件名 ckpt_<16位数字>.pt 完全一样）。
+#   改为默认带卡数后缀；`HISI_B200_OUT_DIR` 显式给定时尊重它（用户自己负责隔离）。
+if [ -n "${HISI_B200_OUT_DIR:-}" ]; then
+    OUT_DIR="$HISI_B200_OUT_DIR"
+    _OUT_WHY="显式 HISI_B200_OUT_DIR（⚠️ 多次跑不同卡数时请自己保证隔离）"
+else
+    OUT_DIR="$HISI_B200_MODEL_DIR/exp448/${NPROC}gpu_b${BATCH}"
+    _OUT_WHY="按卡数与 batch 自动隔离 → ${NPROC}gpu_b${BATCH}"
+fi
 CKPT_DIR="$OUT_DIR/ckpt_formal"
 LOG_DIR="$OUT_DIR/logs"
 DMON_DIR="$OUT_DIR/dmon"
 YAML_OUT="$OUT_DIR/yaml/exp448_formal.yaml"
-
-NPROC=$(echo "$GPUS" | tr ',' '\n' | grep -c .)
 
 echo "  REPO_2X    : $REPO_2X"
 echo "  MIG_CKPT   : $MIG_CKPT"
@@ -105,9 +115,17 @@ echo "  BATCH/gpu  : $BATCH → 有效 batch = $((NPROC * BATCH))"
 echo "  STOP_STEPS : $STOP_STEPS  （cosine horizon 固定 120000，不改）"
 echo "  CKPT_EVERY : $CKPT_EVERY  → 约 $((STOP_STEPS / CKPT_EVERY)) 个 ckpt"
 echo "  RESUME     : $RESUME  （0=首次启动 / 1=断点恢复）"
+echo "  OUT_DIR    : $OUT_DIR"
+echo "               （$_OUT_WHY）"
 echo "  CKPT_DIR   : $CKPT_DIR"
 echo
-echo "  ⚠️ 报告必须写明：有效 batch = $((NPROC * BATCH))，官方 8 卡×[4,2,1,1] 单桶档为 1~4"
+echo "  ⚠️ 报告必须写明：有效 batch = $((NPROC * BATCH))"
+echo "     官方 train_update_dynamic.yaml:52-54 是**按视角分桶**的数组，**没有 10 视角档**："
+echo "       num_views:          [6, 12, 24, 32]"
+echo "       batch_size_per_gpu: [4,  2,  1,  1]"
+echo "     → 官方 8 卡有效 batch：6视角=32 / 12视角=16 / 24视角=8 / 32视角=8"
+echo "     → 本实验 10 视角**无官方对应档**，最近的是 12 视角档（官方 8 卡 = 16）"
+echo "     → **不可说「85K 步等价」**：有效 batch 差 $((16 / (NPROC * BATCH) )) 倍（对 12 视角档）"
 echo "     两者口径不同（视角数 10 vs 6/12/24/32），**不可说「同 85K 步等价」**"
 
 # ── 先检查输入，再建输出目录（README §4.3）

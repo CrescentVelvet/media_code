@@ -15,6 +15,8 @@
 ```bash
 cd ~/w00950754/media_code/yellow_hisi_b200
 git pull                     # 拉最新脚本
+tmux new -t finesplat        # 创建 tmux
+tmux attach -t finesplat     # 进入 tmux
 
 bash 00_p_precheck.sh        # 全量自检 11 段，上机第一件事
 bash 01_p_probe.sh           # 紧凑探针，贴回 VERDICT 一行
@@ -23,17 +25,35 @@ bash 03_p_conda_cuda.sh      # conda 能否装 CUDA ≥ 12.8
 bash 04_p_gaps.sh            # pypi / vlfeat / github / gcc 四项
 bash 05_p_stage.sh           # 手动资源归位，贴回 STAGE 一行
 bash 06_p_transforms.sh      # 判 DL3DV 坐标系口径，贴回 TFM 一行（会写 verdict 文件）
-bash 07_p_convert_dl3dv.sh   # 数据转换，贴回「CONVERT 汇总」（自动读 06 的 verdict，免手输）
-bash 08_p_env_probe.sh       # ① 先探已有 env（5 分钟）
+bash 07_p_convert_dl3dv.sh   # 数据转换，贴回CONVERT 汇总，自动读 06 的 verdict
+bash 08_p_env_probe.sh       # 探已有 env
 
-bash 10_setup_env_2xplat.sh      # 复用 finesplat env + 补 3 个依赖（**不 conda create、不编 gsplat**）
+bash 10_setup_env_2xplat.sh      # 复用 finesplat env + 补 3 个依赖，不编 gsplat
 bash 11_fetch_repos_weights.sh   # 打补丁 + 补权重 + VGG19 校验
 bash 12_verify_env.sh            # 真跑 sm_100 kernel + 薄壳注册自检（占 GPU）
-
-HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt bash 13_gate_checks.sh # 起训前四道硬门（占 GPU，门 4 读真 batch）
+bash 13_gate_checks.sh           # 起训前四道硬门（占 GPU，门 4 读真 batch）
 bash 14_smoke_200.sh             # 200 步冒烟，测 s/step 与显存峰值 → 定 batch
-HISI_B200_BATCH=2 HISI_B200_GPUS=4,5 bash 15_formal_85k.sh # batch 必须显式传（不给默认值，防止没跑冒烟就跑 85K）
 ```
+
+### 正式 85K（batch 必须显式传；**卡数可 2 或 4，两次跑互不干扰**）
+
+```bash
+# ① 2 卡（有效 batch = 2 × BATCH）
+HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+HISI_B200_BATCH=2 HISI_B200_GPUS=4,5 \
+  bash 15_formal_85k.sh
+
+# ② 4 卡（有效 batch = 4 × BATCH）
+HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+HISI_B200_BATCH=2 HISI_B200_GPUS=3,4,5,6 \
+  bash 15_formal_85k.sh
+```
+
+> ✅ **输出目录按卡数与 batch 自动隔离**：`$OUT_DIR/{N}gpu_b{B}/ckpt_formal` ——
+> 2 卡与 4 卡**不会互相覆盖**（2026-12-11 补；原来固定 `ckpt_formal`，
+> 覆盖是静默的，文件名 `ckpt_<16位数字>.pt` 完全一样）。
+> ⚠️ 若显式给 `HISI_B200_OUT_DIR`，隔离由你自己负责。
+> `nproc` 按 `HISI_B200_GPUS` 自动算，卡号只放这里、不进配置。
 
 > ⛔ **`10b_setup_env_from_scratch.sh` 已废弃**（2026-12-11）—— 它无条件
 > `pip install torch torchvision`，会**毁掉** `finesplat` env 里那个已验证的 gsplat
@@ -42,8 +62,22 @@ HISI_B200_BATCH=2 HISI_B200_GPUS=4,5 bash 15_formal_85k.sh # batch 必须显式�
 > 装完**逐项复核**，被改动就拒绝继续（pip 的依赖解析会"顺手"换 torch）。
 >
 > ⚠️ **卡号只放 `HISI_B200_GPUS`**，不进脚本/配置（卡号会变）。
-> ⚠️ **有效 batch = 卡数 × batch**，官方是 8 卡 × `[4,2,1,1]`（单桶 32 视角档），
-> 本实验是单桶 **10 视角**，口径不同，**不可说「同 85K 步等价」**。
+>
+> ⚠️ **有效 batch 口径**（官方 `train_update_dynamic.yaml:52-54` 实取）：
+>
+> ```yaml
+> num_views:          [6, 12, 24, 32]
+> batch_size_per_gpu: [4,  2,  1,  1]
+> ```
+>
+> 这是**按视角分桶的数组**，**没有 10 视角档**。官方 8 卡有效 batch：
+> 6 视角=32 / 12 视角=16 / 24 视角=8 / 32 视角=8。
+>
+> 本实验是 **10 视角**，**无官方对应档**，最近的是 12 视角档（官方 8 卡 = 16）。
+> **不可说「同 85K 步等价」** —— 报告必须写明实际有效 batch。
+>
+> 🔴 旧文档写的「官方 `batch_size_per_gpu: 8`（8 卡 = 64）」**是错的** ——
+> 官方没有 `8` 这个值，最大是 4（6 视角桶）。已纠正。
 
 ## 1. 这台机器是什么
 
