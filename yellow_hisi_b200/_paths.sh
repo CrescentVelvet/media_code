@@ -46,4 +46,17 @@ export HISI_B200_STAGE_SRC="${HISI_B200_STAGE_SRC:-$_HISI_ROOT/dataset}"
 # ── gsplat fork 本地源（05_p_stage 归位后 10 号据此从本地装）──
 export HISI_B200_GSPLAT_SRC="${HISI_B200_GSPLAT_SRC:-$HISI_B200_CODE_ROOT/_src/gsplat_fork}"
 
+# ── 数据清单（13 号门 3 需要）──────────────────────────────────────
+# 13 号要求 HISI_B200_DATA_LIST（相机 json 绝对路径清单，一行一个）。
+# 它由 **07_p_convert_dl3dv.sh → finesplat/23c_prepare_dl3dv_dir.py** 产出：
+#   23c 第 417 行写 `{out}/dl3dv_{subset}.txt`
+#   07 号的 OUT 默认 `$(dirname $HISI_B200_CODE_ROOT)/dl3dv_960_fs`（07 号第 86 行）
+#   subset 默认 `train`
+# → 所以默认清单 = $(dirname $HISI_B200_CODE_ROOT)/dl3dv_960_fs/dl3dv_train.txt
+# ⚠️ 这个文件**必须先跑 07 号才会存在**；13 号会 `[ -f ]` 检查并 die。
+# ⚠️ 格式硬要求（13 号门 3）：每行必须以 .json 结尾，且是**绝对路径**
+#    （2Xplat dynamic_dataset.py::_load_scene_paths 逐行 readlines，
+#     非绝对路径会拼到「清单文件所在目录」下）。
+export HISI_B200_DATA_LIST="${HISI_B200_DATA_LIST:-$(dirname "$HISI_B200_CODE_ROOT")/dl3dv_960_fs/dl3dv_train.txt}"
+
 unset _HISI_ROOT

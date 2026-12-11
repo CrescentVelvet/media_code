@@ -66,13 +66,25 @@ echo "## 0. 必填变量与前置"
 : "${HISI_B200_CODE_ROOT:?❌ 请设置 HISI_B200_CODE_ROOT}"
 : "${HISI_B200_MODEL_DIR:?❌ 请设置 HISI_B200_MODEL_DIR}"
 : "${HISI_B200_CONDA_ENV:?❌ 请设置 HISI_B200_CONDA_ENV}"
-: "${HISI_B200_DATA_LIST:?❌ 请设置 HISI_B200_DATA_LIST（相机 json 绝对路径清单，一行一个）}"
+# ⚠️ _paths.sh 已给默认值（07 号产出位置），这里不再用 :? 硬停 ——
+#    改成「给默认值 + 文件不存在时明确提示」，否则用户只看到「请设置变量」，
+#    不知道其实是要先跑 07 号转换（2026-12-11 峰哥踩到）。
+DATA_LIST="${HISI_B200_DATA_LIST:-}"
+if [ -z "$DATA_LIST" ]; then
+    die "HISI_B200_DATA_LIST 为空（_paths.sh 应已给默认值，检查是否被覆盖成空）"
+fi
+if [ ! -f "$DATA_LIST" ]; then
+    echo "❌ 数据清单不存在：$DATA_LIST"
+    echo "   → 它由 07_p_convert_dl3dv.sh（→ finesplat/23c）产出："
+    echo "     23c 写 {out}/dl3dv_{subset}.txt，默认 dl3dv_960_fs/dl3dv_train.txt"
+    echo "   → 先跑 07 号，或 export HISI_B200_DATA_LIST=<实际清单绝对路径>"
+    die "缺数据清单（13 号门 3 需要）"
+fi
 
 REPO_2X="$HISI_B200_CODE_ROOT/2Xplat"
 SRC_CKPT="$HISI_B200_MODEL_DIR/stage1_224res.pt"
 # 迁移产物落点：由调用方定，默认放在权重根下的 exp448 子目录（不覆盖源权重）
 MIG_CKPT="${HISI_B200_MIGRATED_CKPT:-$HISI_B200_MODEL_DIR/exp448/stage1_448_p8_gpp64.pt}"
-DATA_LIST="$HISI_B200_DATA_LIST"
 
 echo "  REPO_2X  : $REPO_2X"
 echo "  SRC_CKPT : $SRC_CKPT"
@@ -85,7 +97,7 @@ echo "  GATE4_SAMPLES: ${GATE4_SAMPLES:-3}   SKIP_GATE4: ${SKIP_GATE4:-0}"
 [ -f "$REPO_2X/src/model/model.py" ] || die "缺 2Xplat 仓（先跑 01）"
 [ -f "$SRC_CKPT" ] || die "缺源权重 $SRC_CKPT（先跑 02）"
 [ -f "$CFG" ] || die "缺配置 $CFG（media_code 仓不完整？）"
-[ -f "$DATA_LIST" ] || die "缺数据清单 $DATA_LIST"
+# DATA_LIST 已在前面检查过（带「先跑 07 号」的提示），这里不重复
 for _f in 10_migrate_stage1_p4_to_p8.py 01g_check_exp448_2xplat_config.py; do
     [ -f "$FS_DIR/$_f" ] || die "缺 $FS_DIR/$_f（media_code 仓不完整？）"
 done
