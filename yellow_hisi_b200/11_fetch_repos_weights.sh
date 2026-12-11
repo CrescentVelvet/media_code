@@ -160,16 +160,59 @@ echo "  MODEL_DIR 容量: $(df -h "$MODEL_DIR" 2>/dev/null | awk 'NR==2{print $4
 # ════════════════════════════════════════════════════════════
 echo
 echo "## 1. 打补丁到 2Xplat 官方仓"
-# 幂等判据：按各补丁自己的标记串 grep。标记已在就跳过，绝不重复 apply。
+# ── 幂等判据：按各补丁自己的标记串 grep（**全部命中**才算已打过）──
+#
+# 🔴 **2026-12-11 审查指出并实测确认的缺陷（已修）**：
+#   旧版每个补丁只查**一个**标记，且 resume 补丁查的是 `training_utils.py` 的
+#   `[stage1c] 传入则恢复 ckpt 内 EMA` —— 但该补丁**同时改 `train.py`**
+#   （加 `if not _ema_restored:` 的 EMA 保护，标记 `[stage1c-ema]`）。
+#   于是「旧版补丁」（只有 training_utils 那半）的机器会被判「已打过」→
+#   **`train.py` 的 EMA 保护永远装不上** → 断点恢复时 `update_ema(decay=0)`
+#   把刚恢复的 EMA 全部覆盖，与连续训练不一致。
+#
+#   修法：每个补丁声明**所有**标记（文件+串），**全部命中**才算已打过；
+#   部分命中 → 判「旧版补丁」并**拒绝**（不静默跳过、也不强行重打，
+#   因为重打会因锚点已变而失败）。让用户显式处理，而不是掩盖版本问题。
 apply_patch() {
-    local name="$1" marker_file="$2" marker="$3"
+    local name="$1"; shift
     local pp="$PATCH_DIR/$name"
     [ -f "$pp" ] || die "缺补丁文件 $pp"
-    if grep -q "$marker" "$REPO_2X/$marker_file" 2>/dev/null; then
-        ok "$name 已打过（标记 '$marker' 在 $marker_file）"
+
+    # 剩余参数成对：marker_file marker
+    local n_total=0 n_hit=0 n_miss=0
+    local miss_desc=""
+    while [ "$#" -ge 2 ]; do
+        local mf="$1" mk="$2"; shift 2
+        n_total=$((n_total + 1))
+        if grep -q "$mk" "$REPO_2X/$mf" 2>/dev/null; then
+            n_hit=$((n_hit + 1))
+        else
+            n_miss=$((n_miss + 1))
+            miss_desc="${miss_desc}\n         $mf 缺 '$mk'"
+        fi
+    done
+
+    if [ "$n_miss" -eq 0 ]; then
+        ok "$name 已打过（$n_hit/$n_total 个标记全命中）"
         return 0
     fi
-    echo "  🔧 $name → $marker_file"
+
+    if [ "$n_hit" -gt 0 ]; then
+        # 🔴 部分命中 = 旧版补丁。**拒绝**，不静默跳过也不强行重打。
+        bad "$name **只命中 $n_hit/$n_total 个标记 —— 这是旧版补丁**"
+        printf '%b\n' "$miss_desc"
+        echo "     → 旧版补丁的锚点已变，git apply 会失败；强行重打会掩盖版本问题。"
+        echo "     → 处置（二选一，都要贴回告诉我）："
+        echo "        a) 恢复官方仓到干净基线后重跑本脚本："
+        echo "           git -C \"$REPO_2X\" checkout -- src/"
+        echo "           （⚠️ 会丢掉所有已打补丁，确认仓里没有你的手改）"
+        echo "        b) 手工把缺失的那半补上（按 \"$pp\" 的 diff 改）"
+        echo "     → **不要**用 FORCE 之类的方式绕过：EMA 保护缺失会让断点恢复"
+        echo "        与连续训练不一致，而这种不一致不会报错，只会体现在指标上。"
+        die "$name 补丁版本不一致"
+    fi
+
+    echo "  🔧 $name → 应用（$n_total 个标记待验证）"
     # git apply 要求在仓根执行；--check 先验锚点，不符就失败而非静默错改
     if ! git -C "$REPO_2X" apply --check "$pp" 2>/tmp/_pa_err; then
         bad "$name 锚点不符，apply --check 失败："
@@ -180,9 +223,15 @@ apply_patch() {
         die "$name 打不上"
     fi
     git -C "$REPO_2X" apply "$pp" || die "$name apply 失败"
-    grep -q "$marker" "$REPO_2X/$marker_file" 2>/dev/null \
-        || die "$name apply 后仍找不到标记 '$marker'（补丁内容与预期不符）"
-    ok "$name 已应用"
+    # apply 后所有标记必须都在
+    local _post_miss=0
+    while IFS= read -r _pair; do
+        [ -z "$_pair" ] && continue
+        local _f="${_pair%%|*}" _m="${_pair#*|}"
+        grep -q "$_m" "$REPO_2X/$_f" 2>/dev/null || { _post_miss=$((_post_miss+1)); echo "       缺 $_f: '$_m'"; }
+    done <<< "$_MARKER_PAIRS"
+    [ "$_post_miss" -eq 0 ] || die "$name apply 后仍有 $_post_miss 个标记找不到（补丁内容与预期不符）"
+    ok "$name 已应用（$n_total/$n_total 标记已验）"
 }
 
 if [ ! -d "$REPO_2X/.git" ]; then
@@ -190,10 +239,33 @@ if [ ! -d "$REPO_2X/.git" ]; then
     echo "     → git apply 仍可工作（不需要 .git），但失败时无法 git diff 排查"
 fi
 
-apply_patch "2xplat_stage1c_offset.patch"   "src/model/model.py"           "\[stage1c\]"
-apply_patch "2xplat_exp448_stop_v10.patch"  "src/commands/train.py"        "exp448-stop"
-apply_patch "2xplat_stage1_resume.patch"    "src/utils/training_utils.py" "\[stage1c\] 传入则恢复 ckpt 内 EMA"
-apply_patch "2xplat_exp448_loadckpt.patch"  "src/model/model.py"           "exp448-loadckpt"
+# ⚠️ 每个补丁**必须列全它改的所有文件与标记** —— 少列一个就会把「旧版补丁」
+#    误判成「已打过」（审查项 4 的根因）。补丁改的文件见各自 diff 的 `+++` 行。
+#
+#   2xplat_stage1_resume.patch 改两个文件：
+#     · training_utils.py  加 ema 参数与 ema_restored 返回  → [stage1c] 传入则恢复 ckpt 内 EMA
+#     · train.py           加 `if not _ema_restored:` 保护  → [stage1c-ema]
+#   ⚠️ 旧版只有前半；只查前半会把「EMA 保护未装」判成「已打过」。
+
+# 标记对（供 apply_patch 内部复核用）
+_MARKER_PAIRS="src/model/model.py|\[stage1c\]
+src/commands/train.py|exp448-stop
+src/utils/training_utils.py|\[stage1c\] 传入则恢复 ckpt 内 EMA
+src/commands/train.py|\[stage1c-ema\]
+src/model/model.py|exp448-loadckpt"
+
+apply_patch "2xplat_stage1c_offset.patch"  \
+    "src/model/model.py" "\[stage1c\]"
+
+apply_patch "2xplat_exp448_stop_v10.patch" \
+    "src/commands/train.py" "exp448-stop"
+
+apply_patch "2xplat_stage1_resume.patch"   \
+    "src/utils/training_utils.py" "\[stage1c\] 传入则恢复 ckpt 内 EMA" \
+    "src/commands/train.py" "\[stage1c-ema\]"
+
+apply_patch "2xplat_exp448_loadckpt.patch" \
+    "src/model/model.py" "exp448-loadckpt"
 
 echo
 echo "  补丁标记计数（贴日志时带上，便于我核对）："
@@ -213,6 +285,19 @@ grep -q 'self.gaussians_per_patch = getattr(config.model, "gaussians_per_patch"'
     "$REPO_2X/src/model/model.py" \
     && ok "gaussians_per_patch 分支在（model.py）" \
     || die "model.py 缺 gaussians_per_patch 分支 —— offset 补丁不完整"
+
+# 🔴 EMA 保护（审查项 4 的核心）：train.py 必须有 `if not _ema_restored:`
+#    否则 `update_ema(ema, model.module, decay=0)` 会把 auto_resume_job
+#    刚恢复的 EMA 全部覆盖 → 断点恢复与连续训练**不一致**（不报错，只体现在指标上）。
+grep -q 'if not _ema_restored:' "$REPO_2X/src/commands/train.py" \
+    && ok "EMA 恢复保护在（train.py 有 if not _ema_restored）" \
+    || die "train.py 缺 EMA 恢复保护 —— 断点恢复会覆盖 EMA（审查项 4）"
+grep -q '_ema_restored = auto_resume_job' "$REPO_2X/src/commands/train.py" \
+    && ok "auto_resume_job 的 _ema_restored 返回值被接收（train.py）" \
+    || die "train.py 没接收 auto_resume_job 的第 5 个返回值 —— 恢复语义不完整（审查项 4）"
+grep -q 'ema_restored' "$REPO_2X/src/utils/training_utils.py" \
+    && ok "auto_resume_job 内部有 ema_restored 分支（training_utils.py）" \
+    || die "training_utils.py 缺 ema_restored —— auto_resume_job 未实现 EMA 恢复（审查项 4）"
 grep -q 'config.training.get("stop_steps"' "$REPO_2X/src/commands/train.py" \
     && ok "stop_steps 分支在（train.py）" \
     || die "train.py 缺 stop_steps 分支 —— 训练会跑满 horizon"

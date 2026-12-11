@@ -180,10 +180,30 @@ def build_state_dict(src_sd: dict, keep_pose: bool) -> tuple[dict, dict]:
     return out, stats
 
 
-def verify(path: str) -> int:
-    """逐键核验迁移产物。"""
+def verify(path: str, src: str = "") -> int:
+    """逐键核验迁移产物。
+
+    🔴 **2026-12-11 审查指出并实测确认的缺陷（已修）**：
+      旧版用「隔行隔列取样」（`v[:, 0::2, 0::2]`）判 tokenizer 子块一致，
+      但实际迁移是 **tile**（`dst[ph2,pw2] = src[ph2 % 4, pw2 % 4] / 4`）——
+      `0::2` 取到的是 `src[0,0] src[2,0] src[0,2] src[2,2]` **四个不同的值**，
+      于是**正确的 tile 产物必然被拒绝**（numpy 复现：tile 失败、repeat_interleave
+      才通过 —— 旧核验器检查的是另一种复制方式）。
+      高斯头同理：旧版只比「首块」，失败仅打 ⚠️ 不置 `ok=False`。
+
+    新版核验三件事（任一不过即失败，**不再有静默警告**）：
+      ① 形状：tokenizer / 高斯头必须是目标形状。
+      ② **与源重算的期望值逐位相等**：把源张量再走一遍 `migrate_*`，
+         与产物 `torch.equal` 比 —— 这是「由源权重重新计算的期望值」，
+         不依赖任何采样假设，tile 与 repeat_interleave 都能正确区分。
+      ③ 其余外观键逐键核对，**禁止静默缺失**（缺一个就失败）。
+    """
     ck = torch.load(path, map_location="cpu", weights_only=False)
     sd = ck.get("ema", ck.get("model", ck))
+    if not isinstance(sd, dict):
+        print(f"❌ 产物里没有 ema/model 字典（顶层键 "
+              f"{list(ck.keys()) if isinstance(ck, dict) else type(ck)}）")
+        return 1
     print(f"🔍 核验 {path}")
     print(f"  顶层键: {list(ck.keys()) if isinstance(ck, dict) else type(ck)}")
     print(f"  张量数: {len(sd)}")
@@ -191,6 +211,8 @@ def verify(path: str) -> int:
     ok = True
     exp_tok = (256, IN_CHANNELS * DST_PATCH ** 2)
     exp_head = (DST_GPP * PER_GAUSS, 1024)
+
+    # ── ① 形状 ──
     for key, exp in ((KEY_TOK, exp_tok), (KEY_HEAD, exp_head)):
         if key not in sd:
             print(f"  ❌ 缺 {key}")
@@ -199,24 +221,105 @@ def verify(path: str) -> int:
             print(f"  ❌ {key}: {tuple(sd[key].shape)} != 期望 {exp}")
             ok = False
         else:
-            print(f"  ✅ {key}: {tuple(sd[key].shape)}")
+            print(f"  ✅ {key} 形状 {tuple(sd[key].shape)}")
 
-    # 其余键必须与源同形
-    if ck.get("_src_ref"):
-        print("  (含 _src_ref，可做逐位比对)")
-    # 数值自洽：tokenizer 的 4 个子块应完全相同
-    if KEY_TOK in sd and tuple(sd[KEY_TOK].shape) == exp_tok:
-        v = sd[KEY_TOK].reshape(256, DST_PATCH, DST_PATCH, IN_CHANNELS)
-        blk = v[:, 0::2, 0::2]
-        same = all(torch.equal(blk, v[:, i::2, j::2])
-                   for i in range(2) for j in range(2))
-        print(f"  {'✅' if same else '❌'} tokenizer 4 个子块一致（复制语义）")
-        ok &= same
-    if KEY_HEAD in sd and tuple(sd[KEY_HEAD].shape) == exp_head:
-        v = sd[KEY_HEAD].reshape(DST_GPP, PER_GAUSS, -1)
-        blk = v[0::4].reshape(-1, PER_GAUSS, v.shape[-1])
-        same = all(torch.equal(blk[0], blk[i]) for i in range(blk.shape[0]))
-        print(f"  {'✅' if same else '⚠️'} 高斯头 2×2 子块首块一致")
+    # ── ② 与源重算的期望值逐位比（核心）──
+    if not src:
+        print("  ❌ **未给 --src，无法做「与源重算期望值」的核验**")
+        print("     → 旧版只查形状与采样自洽，会放过错误的复制方式（2026-12-11 实测）")
+        print("     → 必须：python 10_migrate_stage1_p4_to_p8.py --verify <产物> --src <源>")
+        return 1
+    src_ck = torch.load(src, map_location="cpu", weights_only=False)
+    src_sd = src_ck.get("ema", src_ck.get("model"))
+    if not isinstance(src_sd, dict):
+        print(f"  ❌ 源 {src} 里没有 ema/model 字典")
+        return 1
+    print(f"  源张量数: {len(src_sd)}")
+
+    for key, fn, exp in ((KEY_TOK, migrate_tokenizer, exp_tok),
+                         (KEY_HEAD, migrate_gaussian_head, exp_head)):
+        if key not in sd or key not in src_sd:
+            print(f"  ❌ {key} 缺失（产物 {key in sd} / 源 {key in src_sd}）")
+            ok = False
+            continue
+        try:
+            want = fn(src_sd[key])
+        except Exception as e:
+            print(f"  ❌ {key} 由源重算期望值失败: {type(e).__name__}: {e}")
+            ok = False
+            continue
+        got = sd[key]
+        if tuple(got.shape) != tuple(want.shape):
+            print(f"  ❌ {key}: 产物 {tuple(got.shape)} != 源重算 {tuple(want.shape)}")
+            ok = False
+            continue
+        if torch.equal(got, want):
+            print(f"  ✅ {key} 与源重算期望值**逐位相等**（{tuple(got.shape)}）")
+        else:
+            d = (got.float() - want.float()).abs()
+            print(f"  ❌ {key} 与源重算期望值**不符**：max|Δ|={d.max().item():.3e} "
+                  f"mean|Δ|={d.mean().item():.3e}")
+            # 给出「像是哪种复制方式」的诊断，帮定位是 tile 还是 repeat_interleave
+            try:
+                ratio = DST_PATCH // SRC_PATCH
+                src_v = src_sd[key].reshape(src_sd[key].shape[0], SRC_PATCH, SRC_PATCH, -1)
+                ri = src_v.repeat_interleave(ratio, dim=1).repeat_interleave(ratio, dim=2)
+                ri = ri.reshape(ri.shape[0], -1)
+                if key == KEY_TOK:
+                    ri = ri / (ratio * ratio)
+                if ri.shape == got.shape and torch.equal(got, ri):
+                    print("     → 产物像是 **repeat_interleave**（本实现用的是 **tile**）")
+            except Exception:
+                pass
+            ok = False
+
+    # ── ③ 其余外观键逐键核对，禁止静默缺失 ──
+    if KEY_TOK in src_sd and KEY_HEAD in src_sd:
+        src_other = {k for k in src_sd if not k.startswith("pose_regressor.")}
+        want_other = src_other - {KEY_TOK, KEY_HEAD}
+        # 产物里除两个迁移键之外的键集合（排除它们，否则会被误报成「多出」）
+        got_other = set(sd.keys()) - {KEY_TOK, KEY_HEAD}
+        missing = sorted(want_other - got_other)
+        extra = sorted(got_other - want_other)
+        if missing:
+            print(f"  ❌ **缺失 {len(missing)} 个外观键**（禁止静默缺失），前 5：")
+            for k in missing[:5]:
+                print(f"       {k}")
+            ok = False
+        else:
+            print(f"  ✅ 其余 {len(want_other)} 个外观键齐全")
+        if extra:
+            print(f"  ⚠️ 多出 {len(extra)} 个键（前 5）：{extra[:5]}")
+        # 形状逐键核对
+        shape_bad = [k for k in want_other & got_other
+                     if tuple(sd[k].shape) != tuple(src_sd[k].shape)]
+        if shape_bad:
+            print(f"  ❌ {len(shape_bad)} 个外观键形状与源不符（前 5）：")
+            for k in shape_bad[:5]:
+                print(f"       {k}: {tuple(sd[k].shape)} != 源 {tuple(src_sd[k].shape)}")
+            ok = False
+        else:
+            print(f"  ✅ 其余外观键形状与源一致")
+        # 数值逐位比（copied 键应与源完全相同）
+        val_bad = []
+        for k in sorted(want_other & got_other):
+            if tuple(sd[k].shape) != tuple(src_sd[k].shape):
+                continue
+            a, b = sd[k], src_sd[k]
+            if a.dtype.is_floating_point or b.dtype.is_floating_point:
+                if not torch.equal(a, b):
+                    val_bad.append(k)
+            else:
+                if not torch.equal(a, b):
+                    val_bad.append(k)
+        if val_bad:
+            print(f"  ❌ {len(val_bad)} 个拷贝键数值与源**不相等**（前 5）：")
+            for k in val_bad[:5]:
+                print(f"       {k}")
+            ok = False
+        else:
+            print(f"  ✅ 其余外观键数值与源逐位相等")
+
     print("  🎉 核验通过" if ok else "  ❌ 核验失败")
     return 0 if ok else 1
 
@@ -227,12 +330,17 @@ def main() -> int:
     ap.add_argument("--dst", help="输出路径")
     ap.add_argument("--dry", action="store_true", help="只打印计划不写盘")
     ap.add_argument("--verify", help="核验已迁移的文件")
+    ap.add_argument("--verify-src", default="",
+                    help="核验时的源 ckpt（**必须给**：要与源重算的期望值逐位比，"
+                         "否则只能查形状，会放过错误的复制方式）")
     ap.add_argument("--keep-pose", action="store_true",
                     help="保留 pose_regressor.*（默认丢弃，外观分支不需要）")
     args = ap.parse_args()
 
     if args.verify:
-        return verify(args.verify)
+        # 兼容旧写法 `--verify X --src Y`（--src 同时用作核验源）
+        _vsrc = args.verify_src or (args.src if args.src else "")
+        return verify(args.verify, _vsrc)
     if not (args.src and args.dst):
         ap.error("需要 --src 与 --dst，或 --verify")
 
@@ -260,10 +368,13 @@ def main() -> int:
         return 0
 
     out = {"ema": new_sd, "step": 0,
+           "_src_ref": args.src,          # 供 --verify 做「与源重算」核验
            "_migration": {
                "src": args.src, "src_patch": SRC_PATCH, "src_gpp": SRC_GPP,
                "dst_patch": DST_PATCH, "dst_gpp": DST_GPP,
                "per_gaussian": PER_GAUSS, "stats": stats,
+               "method_tokenizer": "tile(1,2,2,1) / 4  —— dst[ph2,pw2]=src[ph2%4,pw2%4]/4",
+               "method_head": "repeat_interleave(4,dim=0/1) 不缩放 —— 4x4 复制子网格",
                "note": "tokenizer 4x 复制并除 4（Linear 求和）；高斯头 4x4 复制不缩放（行间不求和）",
            }}
     torch.save(out, args.dst)
