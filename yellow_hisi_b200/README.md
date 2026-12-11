@@ -13,13 +13,9 @@
 ## 常用命令
 
 ```bash
-cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code/yellow_hisi_b200
+cd ~/w00950754/media_code/yellow_hisi_b200
 git pull                     # 拉最新脚本
-```
 
-### 探针 / 准备（只读，不占 GPU）
-
-```bash
 bash 00_p_precheck.sh        # 全量自检 11 段，上机第一件事
 bash 01_p_probe.sh           # 紧凑探针，贴回 VERDICT 一行
 bash 02_p_probe2.sh          # GPU 可见性 / conda / 可用源
@@ -28,42 +24,15 @@ bash 04_p_gaps.sh            # pypi / vlfeat / github / gcc 四项
 bash 05_p_stage.sh           # 手动资源归位，贴回 STAGE 一行
 bash 06_p_transforms.sh      # 判 DL3DV 坐标系口径，贴回 TFM 一行（会写 verdict 文件）
 bash 07_p_convert_dl3dv.sh   # 数据转换，贴回「CONVERT 汇总」（自动读 06 的 verdict，免手输）
-```
 
-> ✅ `06` / `07` **只依赖 `numpy`+`PIL`**，不需要 2xplat env、不占 GPU —— 10 号没跑也能用。
-> ⚠️ `07` 的口径来自 06 的 verdict 文件（`/tmp/hisi_b200_tfm_verdict.txt`），
-> **必须先跑 06**；找不到 verdict 且没设 `HISI_B200_CONV` 会直接拒绝转换（刻意的）。
-
-### 建环境（10 号最慢，可与 11 的补丁段并行）
-
-```bash
-# 终端 A
 bash 10_setup_env_2xplat.sh      # 建 env + 装 CUDA + 编 gsplat（gsplat 编译 10~40 分钟）
-
-# 终端 B（同时开）—— 只打补丁，纯 git apply，不需要 env
-PATCH_ONLY=1 bash 11_fetch_repos_weights.sh
-```
-
-> ✅ **能并行的三条依据**：2Xplat 仓已由 `05_p_stage.sh` 归位（10 号 clone 段会跳过）；
-> 打补丁不用 python/conda；两者写不同文件（10 号只在仓不存在时 clone）→ **无竞争**。
-> ⚠️ 权重下载段要 `hf` CLI（需 env），所以并行时 `PATCH_ONLY=1` 跳过它。
-
-```bash
-# 10 号跑完后：幂等重跑 11（补丁按标记跳过，只补权重 + VGG19 校验）
-bash 11_fetch_repos_weights.sh
+PATCH_ONLY=1 bash 11_fetch_repos_weights.sh # 可与10并行，只打补丁，纯 git apply，不需要 env
+bash 11_fetch_repos_weights.sh # 10 号跑完后：幂等重跑 11（补丁按标记跳过，只补权重 + VGG19 校验）
 bash 12_verify_env.sh            # 真跑 sm_100 kernel + 薄壳注册自检（占 GPU）
-```
 
-### 起训前硬门 → 冒烟 → 正式
-
-```bash
-HISI_B200_DATA_LIST=/srv/kirin_descartes_software/home/y00882697/w00950754/dl3dv_960_fs/dl3dv_train.txt \
-  bash 13_gate_checks.sh        # 四道硬门（占 GPU，门 4 读真 batch）
-
+HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt bash 13_gate_checks.sh # 起训前四道硬门（占 GPU，门 4 读真 batch）
 bash 14_smoke_200.sh             # 200 步冒烟，测 s/step 与显存峰值 → 定 batch
-
-# batch 必须显式传（不给默认值，防止没跑冒烟就跑 85K）
-HISI_B200_BATCH=2 HISI_B200_GPUS=4,5 bash 15_formal_85k.sh
+HISI_B200_BATCH=2 HISI_B200_GPUS=4,5 bash 15_formal_85k.sh # batch 必须显式传（不给默认值，防止没跑冒烟就跑 85K）
 ```
 
 > ⚠️ **卡号只放 `HISI_B200_GPUS`**，不进脚本/配置（卡号会变）。
@@ -432,7 +401,7 @@ push/pull 是唯一通道 ⇒ **代码必须先 commit**。入口第一件事打
 跑法（若网络恢复后要重测）：
 
 ```bash
-cd /srv/kirin_descartes_software/home/y00882697/w00950754/media_code
+cd ~/w00950754/media_code
 git pull
 bash yellow_hisi_b200/04_p_gaps.sh
 # 贴 VERDICT4 那一行
@@ -672,8 +641,7 @@ print('✅ 校验通过')
 > **分支名已实测可用**（三个都返回 HTTP 200）。`glm` 用 `master` 而非 `main`——它的默认分支就是 master。
 
 **下载方式：黄区电脑是 Windows，直接复制下面的链接到浏览器即可**（不用敲命令）。
-下完把 5 个文件一起传到服务器的 `~/w00950754/dataset`
-（即 `/srv/kirin_descartes_software/home/y00882697/w00950754/dataset`）。
+下完把 5 个文件一起传到服务器的 `~/w00950754/dataset`。
 
 | 文件 | 链接 |
 |---|---|
