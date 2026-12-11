@@ -19,27 +19,22 @@ LOG="${PROBE_LOG:-/tmp/hisi_b200_cuda.log}"
 log() { printf '%s\n' "$*" >> "$LOG" 2>/dev/null; }
 log "=== conda_cuda $(date '+%F %T %Z') ==="
 
-# 1. conda 可用性（兼容未 source 的情况）
-CO="none"
-if command -v conda >/dev/null 2>&1; then
-  CO="$(command -v conda | sed 's|/bin/conda$||')"
-else
-  for c in "$HOME/miniconda3" "$HOME/anaconda3" "$HOME/miniconda" "$HOME/anaconda" \
-           /opt/conda /opt/miniconda3 /usr/local/miniconda3 /usr/local/anaconda3; do
-    [ -f "$c/bin/conda" ] && { CO="$c"; break; }
-  done
+# conda 定位（2026-12-11 修）：必须把「可执行文件」和「安装根」分开。
+# 原写法 `command -v conda | sed 's|/bin/conda$||'` 只剥 /bin/conda，
+# 遇到 condabin/conda 时 CO 会带上文件名，再拼 /bin/conda 就成了不存在的路径
+# → CV/ENVS/FOUND 全空、FOUND=NONE 是假阴性（实测踩过）。
+CND=""
+for c in "$HOME/miniconda3" "$HOME/anaconda3" "$HOME/miniconda" "$HOME/anaconda" \
+         /opt/conda /opt/miniconda3 /usr/local/miniconda3 /usr/local/anaconda3; do
+  if [ -x "$c/bin/conda" ]; then CND="$c/bin/conda"; break; fi
+  if [ -x "$c/condabin/conda" ]; then CND="$c/condabin/conda"; break; fi
+done
+if [ -z "$CND" ] && command -v conda >/dev/null 2>&1; then
+  CND="$(command -v conda)"        # 直接用，不剥不拼
 fi
-
-if [ "$CO" = "none" ]; then
-  echo "VERDICT3: CO=none  —— 找不到 conda，请先确认安装路径"
-  echo "（细节见 $LOG）"
-  exit 0
-fi
-log "conda=$CO"
-echo "conda 路径: $CO" | tee -a "$LOG" >/dev/null
-
-CND="$CO/bin/conda"
-[ -x "$CND" ] || CND="$CO/condabin/conda"
+# 从 CND 反推根目录：剥掉 /bin/conda 或 /condabin/conda
+CO="${CND%/condabin/conda}"; CO="${CO%/bin/conda}"
+[ -z "$CO" ] && CO="none"
 
 # 2. conda 版本（老版本可能不支持新 channel 布局）
 CV=$("$CND" --version 2>/dev/null | awk '{print $NF}')

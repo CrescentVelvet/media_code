@@ -140,17 +140,25 @@ fi
 #    只查 `command -v conda` 会把「装了但没 source」误判成 NOCONDA（2026-12-11 实测踩过）。
 #    所以这里同时按常见安装路径直接找 bin/conda。
 C="?"
-_CO=""
-if command -v conda >/dev/null 2>&1; then
-  _CO="$(command -v conda | sed 's|/bin/conda$||')"
-else
-  for c in "$HOME/miniconda3" "$HOME/anaconda3" "$HOME/miniconda" "$HOME/anaconda" \
-           /opt/conda /opt/miniconda3 /usr/local/miniconda3 /usr/local/anaconda3; do
-    if [ -f "$c/bin/conda" ]; then _CO="$c"; break; fi
-  done
+# conda 定位（2026-12-11 修）：必须把「可执行文件」和「安装根」分开。
+# 原写法 `command -v conda | sed 's|/bin/conda$||'` 只剥 /bin/conda，
+# 遇到 condabin/conda 时 CO 会带上文件名，再拼 /bin/conda 就成了不存在的路径
+# → CV/ENVS/FOUND 全空、FOUND=NONE 是假阴性（实测踩过）。
+CND=""
+for c in "$HOME/miniconda3" "$HOME/anaconda3" "$HOME/miniconda" "$HOME/anaconda" \
+         /opt/conda /opt/miniconda3 /usr/local/miniconda3 /usr/local/anaconda3; do
+  if [ -x "$c/bin/conda" ]; then CND="$c/bin/conda"; break; fi
+  if [ -x "$c/condabin/conda" ]; then CND="$c/condabin/conda"; break; fi
+done
+if [ -z "$CND" ] && command -v conda >/dev/null 2>&1; then
+  CND="$(command -v conda)"        # 直接用，不剥不拼
 fi
-if [ -n "$_CO" ]; then
-  _envs=$("$_CO/bin/conda" env list 2>/dev/null | grep -v '^#' | awk '{print $1}' | grep -v '^$' | tr '\n' ',' | sed 's/,$//')
+# 从 CND 反推根目录：剥掉 /bin/conda 或 /condabin/conda
+CO="${CND%/condabin/conda}"; CO="${CO%/bin/conda}"
+[ -z "$CO" ] && CO="none"
+if [ -n "$CND" ]; then
+  _CO="$CO"
+  _envs=$("$CND" env list 2>/dev/null | grep -v '^#' | awk '{print $1}' | grep -v '^$' | tr '\n' ',' | sed 's/,$//')
   if [ -n "$_envs" ]; then C="$_envs"; else C="NOENV"; fi
   log "conda=$_CO  envs=$_envs"
   [ "$_CO" = "$HOME/miniconda3" ] || [ "$_CO" = "$HOME/anaconda3" ] || log "注意：conda 在非默认路径 $_CO"
