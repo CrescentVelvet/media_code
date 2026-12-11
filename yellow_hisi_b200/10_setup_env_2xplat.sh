@@ -42,6 +42,18 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # 黄区本机默认路径（已设的变量不覆盖）；必须在 : "${VAR:?}" 校验之前
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/_paths.sh"
+
+# ⚠️ conda 26.9.4 实测会输出 no-plugins 提示并让 `conda create` 失败（2026-12-11 峰哥踩到）。
+#    报错形如：
+#      Example: conda --no-plugins install <package>
+#      Alternatively, you can set the CONDA_NO_PLUGINS environment variable ...
+#    本机用 fake conda 验证：设 CONDA_NO_PLUGINS=true 后退出码 1 → 0。
+#    在这里统一设上，后续所有 conda 子命令（create/install/env）都受益；
+#    已设的同名变量不覆盖。
+export CONDA_NO_PLUGINS="${CONDA_NO_PLUGINS:-true}"
+
+# conda 子命令完整输出落这里（避免 `| tail` 截断真实错误、且吞退出码）
+_cclog="${PROBE_LOG:-/tmp/hisi_b200_10_setup.log}"
 MC_DIR="$(dirname "$SCRIPT_DIR")"          # media_code 根
 FS_DIR="$MC_DIR/finesplat"
 
@@ -151,7 +163,19 @@ if [ "${FORCE_RECREATE:-0}" = "1" ] && conda env list 2>/dev/null | awk '{print 
 fi
 if ! conda env list 2>/dev/null | awk '{print $1}' | grep -qx "$ENV_NAME"; then
     echo "  📦 conda create -n $ENV_NAME python=$PY_VER"
-    conda create -n "$ENV_NAME" "python=$PY_VER" -y 2>&1 | tail -8 || die "conda create 失败"
+    # ⚠️ 两个坑（2026-12-11 峰哥踩到）：
+    #   ① `2>&1 | tail -8` 会**截断真实错误**（贴回来的只是尾部，看不到根因）
+    #   ② `| tail` **吞掉 conda 的退出码**，$? 恒为 tail 的 0 → 失败也可能被当成功
+    #   改为：完整输出落日志，终端只回尾部；退出码用 PIPESTATUS[0] 取。
+    conda create -n "$ENV_NAME" "python=$PY_VER" -y > "$_cclog" 2>&1
+    _ccrc=$?
+    tail -12 "$_cclog"
+    if [ "$_ccrc" -ne 0 ]; then
+        echo "     ── conda create 完整输出见 $_cclog（退出码 $_ccrc）──"
+        # conda 26.x 报 "no-plugins" 提示时，多半是插件系统干扰 → 给可直接用的绕过
+        echo "     若报上面那种 no-plugins 提示，先试：CONDA_NO_PLUGINS=true 重跑本脚本"
+        die "conda create 失败（退出码 $_ccrc）"
+    fi
 else
     echo "  ⏭️  env $ENV_NAME 已存在（如需重装依赖用 FORCE_RECREATE=1）"
 fi
@@ -174,9 +198,16 @@ else
     echo "  📦 conda install cuda-nvcc=$CUDA_NVCC_VER cuda-cudart-dev=$CUDA_NVCC_VER gxx_linux-64=$GXX_VER"
     # --override-channels：不加会解析 defaults（repo.anaconda.com），
     # 未接受 ToS 的机器会 CondaToSNonInteractiveError 直接退出（蓝区 16 号踩过）。
+    # 同 conda create：完整输出落日志，退出码别被 `| tail` 吞（否则失败也看不出原因）
     conda install -p "$ENV_PREFIX" -y --override-channels -c nvidia -c conda-forge \
         "cuda-nvcc=$CUDA_NVCC_VER" "cuda-cudart-dev=$CUDA_NVCC_VER" \
-        "gxx_linux-64=$GXX_VER" 2>&1 | tail -8 || die "conda install CUDA 工具链失败"
+        "gxx_linux-64=$GXX_VER" > "$_cclog" 2>&1
+    _cci=$?
+    tail -12 "$_cclog"
+    if [ "$_cci" -ne 0 ]; then
+        echo "     ── conda install 完整输出见 $_cclog（退出码 $_cci）──"
+        die "conda install CUDA 工具链失败（退出码 $_cci）"
+    fi
 fi
 [ -x "$ENV_PREFIX/bin/nvcc" ] || die "装完仍没有 $ENV_PREFIX/bin/nvcc"
 _nvcc="$("$ENV_PREFIX/bin/nvcc" --version 2>/dev/null | grep -o 'release [0-9.]*' | head -1 | awk '{print $2}')"
