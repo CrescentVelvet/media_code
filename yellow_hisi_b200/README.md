@@ -854,13 +854,15 @@ bash yellow_hisi_b200/06_p_transforms.sh
 |---|---|---|
 | `NS=` | 抽样场景数 | > 0，否则看 `FAIL=` |
 | **`CONV=`** | **是否已转 OpenCV** | **`RAW_OPENGL` ✅ / `ALREADY_OPENCV` 🔴** |
-| `M23=` | 与 23 号口径一致的场景数 | 原生 OpenGL 时应全为 M23 |
-| `DIFF=` | 口径不同的场景数 | 🔴 > 0 则不能直接转 |
+| `M23=` | 与 23 号口径**完全一致**的场景数 | 原生 OpenGL + `AT=A4` 时才 > 0 |
+| `DIFF=` | 🔴 **致命**场景数（相机全反） | > 0 则**绝对不能转** |
+| **`A4ABS=`** | 🟢 **无害**场景数（A4 被归一化吸收） | > 0 **可以转**，只需在报告记一句 |
+| **`SEV=`** | 判定级别，一眼可辨 | `OK` ✅ / `HARMLESS` 🟢 / `FATAL` 🔴 / `UNKNOWN` ⚠️ |
 | `BEST=` | 判定出的换基 | `A4@T@C` ✅ |
 | `AT=` | `applied_transform` 存在性 | `present`（用 A4）/ `absent` |
 | `SC=` | `transforms.w` ÷ 实际图片宽 | `23c --scale` 必须显式给这个值 |
 | `KIND=` | 判据失效类型（**不是数据有问题**） | `forward_shot` / `ambiguous` |
-| `W=` | 警告码 | `DIFF_FROM_23` / `REFL`（det<0）/ `SCALE_NONINT` / `NO_IMG_DIR` |
+| `W=` | 警告码 | `CAMERA_FLIPPED`（致命）/ `REFL`（det<0）/ `SCALE_NONINT` / `NO_IMG_DIR` |
 | `FAIL=` | 硬失败 | `no_data_root` / `no_transforms` / `parse_error` |
 
 **判定原理**：枚举 4 种换基组合打分，**按拍摄方式选判据**（两者互补）：
@@ -885,6 +887,29 @@ bash yellow_hisi_b200/06_p_transforms.sh
 ⚠️ **场景中心必须在「该组合自己的世界系」里算** —— `A4` 是世界侧左乘，
 会把相机位置一起换基。早期版本用未换基的位置，对**正确**的 `A4@T@C` 算出
 −0.4975 而误判 DIFF（2026-12-11 实测踩坑，已修）。
+
+#### ⚠️ A4 缺失/不符是**无害**的（2026-12-11 核实，别被 DIFF 吓到）
+
+若 06 报 `BEST=T@C` 但 `CONV=RAW_OPENGL`（即 `applied_transform` 存在却**不等于** A4），
+**可以直接用 23c 转换**。两条独立证据：
+
+| 证据 | 内容 |
+|---|---|
+| **蓝区实测**（`EXPERIMENTS.md` 2026-12-03 P3） | 漏 A4 → 旋转差 **0.0000°**；漏 C → **180.0000°**，45/45 前景点 z 变负 |
+| **复刻官方归一化**（本机 2026-12-11） | 对同一批位姿左乘 A4 后再过 `_normalize_poses_to_input_frame`：旋转最大差 **1.110e-16**、平移比值恒为 **1.000000** |
+
+机制：2Xplat 的 `_build_avg_camera_frame` 用 Gram-Schmidt 把世界系**整个重定到
+平均相机系**，任何世界侧正交变换（含 A4）都被完全吸收。
+
+| 情形 | `SEV=` | 23c 能不能用 |
+|---|---|---|
+| `need_c=True` + `AT=A4` | `OK` | ✅ 完全一致 |
+| `need_c=True` + `AT≠A4`/缺失 | **`HARMLESS`** | 🟢 **能用**，报告记一句即可 |
+| **`need_c=False`（已转 OpenCV）** | **`FATAL`** | 🔴 **不能用**，会多乘一次 C，相机全反 |
+
+> ⚠️ 早期版本把第二类也算进 `DIFF` 并报 `W=DIFF_FROM_23`，**纯属吓人**——
+> 峰哥第一次看到 `DIFF=2` 就以为不能转。已改为 `A4ABS=` + `SEV=HARMLESS`，
+> 警告码也改名 `CAMERA_FLIPPED`（只保留给真正致命的情形）。
 
 **`KIND=` 字段**（判据失效时才有，不是数据有问题）：
 

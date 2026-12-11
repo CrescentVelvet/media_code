@@ -395,28 +395,53 @@ for sd in scenes:
             best_s = next(s for n, s, _ in results if n.split()[0] == chosen)
             match23 = (chosen == "A4@T@C")
             print(f"  → 判定换基 = {chosen}（score={best_s:+.4f}）")
+
+            # ── 关键分级：A4 缺失**无害**，C 缺失才致命 ──
+            #   依据（两条独立证据）：
+            #   ① EXPERIMENTS.md 2026-12-03 P3（蓝区实测）：漏 A4 → 旋转差 **0.0000°**；
+            #      漏 C → **180.0000°**，45/45 前景点 z 变负。
+            #   ② 复刻 2Xplat `dataset_utils._normalize_poses_to_input_frame` +
+            #      `_build_avg_camera_frame` 的吸收性实测（2026-12-11）：对同一批位姿
+            #      左乘 A4 后再归一化，旋转最大差 **1.110e-16**、平移比值恒为 1.000000
+            #      ⇒ **A4 被官方归一化完全吸收**（世界系整个重定到平均相机系）。
+            #
+            #   所以三种情形要分开报，不能一律 DIFF：
+            #     need_c=False                    → 致命（相机全反）
+            #     need_c=True 且 need_a4=False    → **无害**（A4 被吸收），只需记录
+            #     need_c=True 且 need_a4=True     → 完全一致
+            if not need_c:
+                kind = "DIFF"
+                sev = "🔴 致命"
+                msg = ("数据**已是 OpenCV** —— 23c 会多乘一次 C_FLIP，"
+                       "把每个相机绕 x 轴翻 180°（前景 z 全负 → 模糊/重影，**但不报错**）")
+            elif not need_a4:
+                kind = "a4_absorbed"
+                sev = "🟢 无害"
+                msg = ("原生 OpenGL 但 applied_transform **不等于 A4**（或缺失）。"
+                       "23c 的 A4 换基会被官方 `_normalize_poses_to_input_frame` "
+                       "**完全吸收**（实测旋转差 1.1e-16），**不影响渲染**。\n"
+                       "     与官方 480P fixture 不再逐位一致，但 23c **可以直接用**。")
+            else:
+                kind = "match23"
+                sev = "🟢 完全一致"
+                msg = "原生 OpenGL + applied_transform 等于 A4（与蓝区 H100 对拍口径相同）"
+
+            print(f"  判定级别: {sev}  (kind={kind})")
+            print(f"  {msg}")
             verdicts.append((
-                "match23" if match23 else "DIFF",
+                kind,
                 sid,
                 f"chosen={chosen} score={best_s:+.3f} need_c={need_c} need_a4={need_a4} "
                 f"at={a_txt} inward={sorted(inward_names)} det={'refl' if refl else 'ok'}",
             ))
-            if not match23:
-                if not need_c:
-                    print("  🔴 数据**已是 OpenCV** —— 23c 会多乘一次 C_FLIP，"
-                          "把每个相机绕 x 轴翻 180°（前景 z 全负 → 模糊/重影，**但不报错**）")
-                elif not need_a4:
-                    print("  ⚠️ 原生 OpenGL 但**缺 applied_transform** —— 23c 的 A4 换基"
-                          "会被官方归一化吸收（不报错、不影响渲染），但与官方 480P fixture"
-                          "不再逐位一致，建议记录在案")
-                else:
-                    print("  🔴 与 23 号假设不符 —— 不能直接用 23c 转换")
-            else:
-                print("  ✅ 与 23 号一致：原生 OpenGL + 带 applied_transform"
-                      "（与蓝区 H100 逐位对拍过的口径相同）")
-                if outward:
-                    print(f"     同时确认 {sorted(n.split()[0] for n, _ in outward)} "
-                          f"会把相机朝外（错解，已排除）")
+            if kind == "DIFF":
+                print("  🔴 **不要用 23c 转换** —— 须先改换基公式（去掉 C_FLIP），不是调参")
+            elif kind == "a4_absorbed":
+                print("     → 可直接跑 07_p_convert_dl3dv.sh（设 HISI_B200_CONV=RAW_OPENGL）")
+                print("     → 但要在报告里记一句：applied_transform 与 23 号假设不同，A4 换基被归一化吸收")
+            elif outward:
+                print(f"     同时确认 {sorted(n.split()[0] for n, _ in outward)} "
+                      f"会把相机朝外（错解，已排除）")
 
     # ── 内参 / 分辨率口径 ──
     tw, th = t.get("w"), t.get("h")
@@ -491,8 +516,9 @@ ns = m[-1] if m else "0"
 # 汇总段里的判定（格式见上面 VERDICT_KIND 行）
 verd = re.findall(r"^\s*VERDICT_KIND\t(\S+)\t(\S+)\t(.*)$", txt, re.M)
 n_match = sum(1 for v in verd if v[0] == "match23")
-n_diff = sum(1 for v in verd if v[0] == "DIFF")
-n_other = len(verd) - n_match - n_diff
+n_diff = sum(1 for v in verd if v[0] == "DIFF")          # 🔴 致命（相机全反）
+n_a4 = sum(1 for v in verd if v[0] == "a4_absorbed")     # 🟢 无害（A4 被归一化吸收）
+n_other = len(verd) - n_match - n_diff - n_a4
 
 # 判定出的换基（每个场景一行，取并集）
 # ⚠️ 必须用非贪婪 + 锚定「（」：`\S+` 会把后面的中文一起吞掉
@@ -513,19 +539,34 @@ conv = re.findall(r"① 相机侧：(RAW_OPENGL|ALREADY_OPENCV)", txt)
 conv_set = sorted(set(conv))
 
 # 关键提示
+# ⚠️ 只有 need_c=False（相机全反）才报 DIFF_FROM_23 警告。
+#    a4_absorbed 是**无害**的（A4 被官方归一化吸收，实测旋转差 1.1e-16），
+#    不能混进警告里吓人 —— 峰哥第一次看到时就是这样被误导的。
 warn = []
-if n_diff: warn.append("DIFF_FROM_23")
+if n_diff: warn.append("CAMERA_FLIPPED")
 if any("det<0" in l for l in txt.splitlines()): warn.append("REFL")
 if any("非整数" in l for l in txt.splitlines()): warn.append("SCALE_NONINT")
 if any("没找到 images_" in l for l in txt.splitlines()): warn.append("NO_IMG_DIR")
 
 parts = [f"NS={ns}", f"M23={n_match}", f"DIFF={n_diff}"]
-# forward_shot / ambiguous / mismatch 等非 match23/DIFF 的情形，单列出来
-other_kinds = sorted({v[0] for v in verd if v[0] not in ("match23", "DIFF")})
+# a4_absorbed 单独给计数 + 级别，让峰哥一眼看出「无害」
+if n_a4:
+    parts.append(f"A4ABS={n_a4}")
+# ambiguous / mismatch 等判据失效的情形
+other_kinds = sorted({v[0] for v in verd if v[0] not in ("match23", "DIFF", "a4_absorbed")})
 if n_other:
     parts.append(f"OTH={n_other}")
 if other_kinds:
     parts.append("KIND=" + ",".join(other_kinds))
+# 判定级别：OK / HARMLESS / FATAL，一眼可辨
+if n_diff:
+    parts.append("SEV=FATAL")
+elif n_a4 and not n_match:
+    parts.append("SEV=HARMLESS")
+elif n_match:
+    parts.append("SEV=OK")
+elif n_other:
+    parts.append("SEV=UNKNOWN")
 if conv_set: parts.append("CONV=" + ",".join(conv_set))
 if best_set: parts.append("BEST=" + ",".join(best_set))
 if at_set: parts.append("AT=" + ",".join(at_set))
