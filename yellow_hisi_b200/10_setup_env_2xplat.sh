@@ -70,10 +70,22 @@ GLM_SRC="$CODE_ROOT/glm_src"
 PY_VER="${PY_VER:-3.12}"          # 2Xplat README 写 python 3.12
 TORCH_VER="${TORCH_VER:-2.10.0}"
 TORCHVISION_VER="${TORCHVISION_VER:-0.25.0}"
-# cu130 是 2Xplat README 官方口径；B200 需 CUDA>=12.4 运行时，cu130 满足。
-TORCH_INDEX="${TORCH_INDEX:-https://download.pytorch.org/whl/cu130}"
-PIP_INDEX="${HISI_B200_PIP_INDEX:-https://pypi.org/simple}"
+
+# ── ⚠️ nvcc 与 torch 的 CUDA 必须同档（2026-12-11 定，蓝区踩过）─────────
+#   蓝区 16 号明确记着「torch cu126 与 nvcc 12.6 同档最稳」：nvcc 大版本高于
+#   torch 的 CUDA 时，gsplat 等扩展编译会报
+#   `The detected CUDA version (x) mismatches the version that was used to compile PyTorch (y)`。
+#   原默认值 torch=cu130 + nvcc=12.8 就是跨大版本，会撞这个错。
+#   实测 nvidia channel 同时有 12.8.61/12.8.93 与 13.1+（03_p 的 FOUND 只显示
+#   尾部 6 个版本，所以看不到 12.8，但它确实可装）。
+#
+#   默认改为 **torch cu128 + nvcc 12.8**（同档，且 12.8 是首个完整支持
+#   Blackwell sm_100 的版本）。若要改用 cu130，务必同时设 CUDA_NVCC_VER=13.x。
 CUDA_NVCC_VER="${CUDA_NVCC_VER:-12.8}"
+_TORCH_CU="cu$(echo "$CUDA_NVCC_VER" | cut -d. -f1)$(echo "$CUDA_NVCC_VER" | cut -d. -f2)"
+TORCH_INDEX="${TORCH_INDEX:-https://download.pytorch.org/whl/${_TORCH_CU}}"
+# pypi 在黄区实测**不通**（01_p: N=net=hf,pt），默认改用可配置镜像；不设则回退官方源
+PIP_INDEX="${HISI_B200_PIP_INDEX:-https://pypi.org/simple}"
 GXX_VER="${GXX_VER:-12}"
 
 echo "  ENV_NAME      : $ENV_NAME"
