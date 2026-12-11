@@ -1,0 +1,139 @@
+diff --git a/src/commands/train.py b/src/commands/train.py
+index 7ad6891..e4bae54 100644
+--- a/src/commands/train.py
++++ b/src/commands/train.py
+@@ -1,3 +1,4 @@
++import math
+ import os
+ import time
+ import torch
+@@ -115,11 +116,25 @@ def clip_and_step(
+     optimizer: torch.optim.Optimizer,
+     param_list: list[torch.nn.Parameter],
+     clip_norm: float,
+-) -> float:
+-    """Clip gradients and step the optimizer. Returns the grad norm."""
++) -> tuple[float, bool]:
++    """Clip gradients and step the optimizer.
++
++    🔴 [exp448-nan] 2026-12-11 审查项 1：原实现只由调用方查 loss 是否有限，
++    **梯度非有限时仍会进 optimizer**。实测复现：`loss=0.0` 而 `grad=inf` 时，
++    `optimizer.step()` 后参数变成 NaN —— 之后所有 step 都无效且静默。
++
++    ⚠️ **梯度裁剪不能代替数值检查**：`clip_grad_norm_` 只做缩放，
++    inf/NaN 缩放后仍是 inf/NaN。
++
++    Returns:
++        (grad_norm, stepped)：stepped=False 表示梯度非有限、**未**更新 optimizer。
++    """
+     grad_norm = torch.nn.utils.clip_grad_norm_(param_list, max_norm=clip_norm).item()
++    # 🔴 梯度范数非有限 → 绝不进 optimizer（否则参数被污染成 NaN）
++    if not (math.isfinite(grad_norm) and grad_norm == grad_norm):
++        return grad_norm, False
+     optimizer.step()
+-    return grad_norm
++    return grad_norm, True
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -147,7 +162,15 @@ def training_loop(
+         set_epoch(data_loader, epoch)
+ 
+         for batch_data in data_loader:
+-            if cur_step == total_forward_steps:
++            # 🔴 [exp448-nan] 官方用 `==`：恢复步数已超过目标时**永远不满足**，
++            #    训练继续跑下去。改成 `>=`（审查项 6，实测：恢复 step=3、目标 step=2
++            #    后仍继续更新）。
++            if cur_step >= total_forward_steps:
++                if cur_step > total_forward_steps:
++                    print_rank0(
++                        f"[exp448-nan] ⚠️ 恢复步数 cur_step={cur_step} 已超过目标 "
++                        f"total_forward_steps={total_forward_steps}，立即停止"
++                    )
+                 return
+ 
+             step_start_time = time.time()
+@@ -165,15 +188,51 @@ def training_loop(
+ 
+             grad_norm = 0.0
+             if is_last_accum_step:
+-                loss_is_finite = not (
+-                    torch.isnan(model_output.loss_metrics.loss)
+-                    or torch.isinf(model_output.loss_metrics.loss)
+-                )
++                loss = model_output.loss_metrics.loss
++                loss_is_finite = not (torch.isnan(loss) or torch.isinf(loss))
++                stepped = False
+                 if loss_is_finite:
+-                    grad_norm = clip_and_step(optimizer, optim_params, training_cfg.grad_clip_norm)
+-                    cur_param_step += 1
+-                else:
+-                    print_rank0(f"NaN or Inf loss at step {cur_step}, skipping optimizer step")
++                    # 🔴 [exp448-nan] 梯度也必须有限（审查项 1）
++                    grad_norm, stepped = clip_and_step(
++                        optimizer, optim_params, training_cfg.grad_clip_norm)
++                    if stepped:
++                        cur_param_step += 1
++
++                # 🔴 [exp448-nan] 跨卡汇总异常状态（审查项 2）。
++                # 原实现各 rank 独立决定跳步：DDP 下 rank0 跳过、rank1 更新 →
++                # 两卡参数分裂，且下次 AllReduce 把 NaN 广播给所有卡。
++                # 实测（两进程 Gloo）：rank0 参数仍 1.0、rank1 变成 NaN。
++                bad_local = 0 if stepped else 1
++                bad_t = torch.tensor([bad_local], device=ddp_info.device, dtype=torch.int32)
++                if dist.is_available() and dist.is_initialized():
++                    dist.all_reduce(bad_t, op=dist.ReduceOp.MAX)
++                bad_any = int(bad_t.item()) > 0
++
++                if bad_any:
++                    # ⚠️ 策略：**统一终止并诊断**（审查建议），不新增复杂跳步机制。
++                    # 理由：异常后继续跑出来的 checkpoint 本来也不可信，
++                    # 而「跳过」会掩盖问题并让各 rank 状态分裂。
++                    optimizer.zero_grad(set_to_none=True)
++                    print_rank0("")
++                    print_rank0("=" * 72)
++                    print_rank0(f"🔴 [exp448-nan] 训练在 forward_step={cur_step} 检测到非有限值，"
++                                f"按策略**统一终止**")
++                    print_rank0(f"   loss 有限: {loss_is_finite}   grad_norm: {grad_norm}")
++                    print_rank0(f"   本 rank 是否异常: {bad_local}   "
++                                f"全局是否有 rank 异常: {bad_any}")
++                    print_rank0(f"   param_update_step={cur_param_step}（本步未计入）")
++                    print_rank0("   诊断建议：")
++                    print_rank0("     1) 查最近一次正常 ckpt 的 loss 曲线是否已发散")
++                    print_rank0("     2) 降 lr 或关 AMP 后重试")
++                    print_rank0("     3) 若 grad_norm 是 inf 而 loss 有限，多半是 AMP 溢出")
++                    print_rank0("=" * 72)
++                    # 🔴 异常终止时**不**推进 scheduler / EMA（审查项 3），
++                    #    也**不**写 checkpoint（避免留下不可信的产物）。
++                    raise RuntimeError(
++                        f"[exp448-nan] non-finite loss/grad at forward_step={cur_step}, "
++                        f"terminating on all ranks"
++                    )
++
+                 optimizer.zero_grad(set_to_none=True)
+                 lr_scheduler.step()
+                 update_ema(ema, model.module)
+@@ -270,6 +329,23 @@ def main() -> None:
+     )
+     dist.barrier()
+ 
++    # 🔴 [exp448-nan] 启动时核对恢复步数与目标（审查项 6）。
++    #    缩短 stop_steps 后若用旧 ckpt 恢复，必须显式报出来而非静默继续/静默不训。
++    if cur_step > total_forward_steps:
++        print_rank0("")
++        print_rank0("=" * 72)
++        print_rank0(f"🔴 [exp448-nan] 恢复步数 cur_step={cur_step} > 目标 "
++                    f"total_forward_steps={total_forward_steps}")
++        print_rank0("   → 训练不会进行任何更新即退出。")
++        print_rank0("   → 若要继续训，调大 stop_steps；若想从更早的 ckpt 恢复，")
++        print_rank0("     把 resume_ckpt 指向那个 ckpt。")
++        print_rank0("=" * 72)
++        raise RuntimeError(
++            f"[exp448-nan] resume step {cur_step} > target {total_forward_steps}"
++        )
++    if cur_step == total_forward_steps:
++        print_rank0(f"[exp448-nan] cur_step={cur_step} 已等于目标，训练立即结束")
++
+     start_step = cur_step
+     # [stage1c-ema] 原实现无条件 `update_ema(ema, model.module, decay=0)`，
+     # 而 update_ema 公式是 `ema.mul_(decay).add_(model, alpha=1-decay)`，

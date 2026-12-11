@@ -352,16 +352,118 @@ else
     echo "     → 不是训练写的（可能是手工改名/拷贝）。官方只写 %016d，"
     echo "        评测脚本若按固定位数拼路径会找不到。"
 fi
-# 末步 ckpt 应该存在（stop_steps 能被 checkpoint_every 整除时才有）
+# ── P1b：只查文件名不可靠 —— 必须读 ckpt **内部**步数（审查项 3）──
+# 🔴 2026-12-11 审查指出：官方跳过 optimizer step 时**仍推进 scheduler**，
+#    所以「文件名步数到了」不等于「有效更新数到了」。官方 save_checkpoint 存了
+#    两个字段（training_utils.py:222-243）：
+#      fwdbwd_pass_step   = cur_step        （前向次数，含跳过的）
+#      param_update_step  = param_step      （**成功更新次数**）
+#    验收必须看 param_update_step，且要核 model/EMA/optimizer 的浮点状态有限。
 _last=$(ls -1 "$CKPT_DIR"/*.pt 2>/dev/null | tail -1)
 if [ -n "$_last" ]; then
     _step=$(basename "$_last" | sed 's/^ckpt_0*\([0-9]\)/\1/; s/\.pt$//')
-    echo "     末个 ckpt 步数 = ${_step:-?}"
+    echo "     末个 ckpt 文件名步数 = ${_step:-?}"
     if [ "${_step:-0}" -ge "$STOP_STEPS" ] 2>/dev/null; then
-        ok "已到 stop_steps=$STOP_STEPS"
+        ok "文件名步数已到 stop_steps=$STOP_STEPS"
     else
-        warn "末个 ckpt 步数 ${_step:-?} < stop_steps=$STOP_STEPS —— 训练被中断或未跑完"
+        warn "文件名步数 ${_step:-?} < stop_steps=$STOP_STEPS —— 训练被中断或未跑完"
         echo "     → 恢复用 HISI_B200_RESUME=1 重跑本脚本（会接着步数走）"
+    fi
+
+    # ── 读内部步数 + 有限性检查（真正的验收判据）──
+    # 15 号在 §0 已 hq_conda_activate，所以 python 可用；仍做自检兜底
+    _PYB=""
+    for _c in python python3; do
+        command -v "$_c" >/dev/null 2>&1 && { _PYB="$_c"; break; }
+    done
+    if [ -z "$_PYB" ]; then
+        warn "找不到 python，**跳过内部步数核验**（审查项 3 要求必须做）"
+        echo "     → 手工核（用 env 的 python）："
+        echo "         python - <<'EOF'"
+        echo "         import torch; ck=torch.load('<ckpt>', map_location='cpu', weights_only=False)"
+        echo "         print(ck['fwdbwd_pass_step'], ck['param_update_step'])"
+        echo "         EOF"
+        GATE_FAIL=1
+    else
+        "$_PYB" - "$_last" "$STOP_STEPS" <<'PY' || GATE_FAIL=1
+import sys
+import torch
+
+path, stop = sys.argv[1], int(sys.argv[2])
+try:
+    ck = torch.load(path, map_location="cpu", weights_only=False)
+except Exception as e:
+    print(f"  ❌ 读不了 ckpt: {type(e).__name__}: {e}")
+    print("     → 若是 PytorchStreamReader failed reading data/… 那是**中间块损坏**（P2 的坑）")
+    raise SystemExit(1)
+
+fw = ck.get("fwdbwd_pass_step")
+pu = ck.get("param_update_step")
+print(f"  内部 fwdbwd_pass_step  = {fw}   （前向次数，含被跳过的）")
+print(f"  内部 param_update_step = {pu}   （**成功更新次数**）")
+if fw is None or pu is None:
+    print("  ❌ ckpt 缺 fwdbwd_pass_step / param_update_step —— 不是官方 save_checkpoint 写的")
+    raise SystemExit(1)
+
+# 🔴 核心：跳步会让 fw > pu，必须显式报出来
+gap = int(fw) - int(pu)
+if gap > 0:
+    print(f"  ⚠️ 前向 {fw} 次但只成功更新 {pu} 次 —— **跳过 {gap} 次 optimizer step**")
+    print("     → 官方实现里跳步仍推进 scheduler（审查项 3），")
+    print("        所以「跑满 stop_steps」不等于「有效训练量到 stop_steps」")
+    print("     → 打了 2xplat_exp448_nan_guard.patch 后异常会**统一终止**而非跳过；")
+    print("        若这里 gap>0，说明训练时用的**不是**打过该补丁的仓")
+    if gap > int(fw) * 0.05:
+        print(f"  ❌ 跳过比例 {gap/fw:.1%} > 5% —— 训练质量不可信")
+        raise SystemExit(1)
+else:
+    print("  ✅ 无跳步：前向次数 == 成功更新次数")
+
+# 有限性：model / EMA / optimizer 的浮点状态
+bad = []
+for key in ("model", "ema"):
+    sd = ck.get(key)
+    if not isinstance(sd, dict):
+        print(f"  ❌ ckpt 缺 {key}")
+        bad.append(key)
+        continue
+    n_nan = 0
+    for k, v in sd.items():
+        if hasattr(v, "dtype") and v.dtype.is_floating_point:
+            if not torch.isfinite(v).all():
+                n_nan += 1
+                if n_nan <= 3:
+                    print(f"     {key}.{k} 含非有限值")
+    if n_nan:
+        bad.append(f"{key}({n_nan} 个张量)")
+        print(f"  ❌ {key} 有 {n_nan} 个张量含 NaN/Inf")
+
+opt = ck.get("optimizer")
+if isinstance(opt, dict):
+    n_bad = 0
+    for st in opt.get("state", {}).values():
+        for k, v in st.items():
+            if hasattr(v, "dtype") and v.dtype.is_floating_point:
+                if not torch.isfinite(v).all():
+                    n_bad += 1
+    if n_bad:
+        bad.append(f"optimizer({n_bad} 项)")
+        print(f"  ❌ optimizer state 有 {n_bad} 项含 NaN/Inf")
+    else:
+        print("  ✅ optimizer state 全部有限")
+else:
+    print("  ⚠️ ckpt 没有 optimizer 字段（不一定是问题，但要确认）")
+
+if bad:
+    print(f"  ❌ **非有限状态: {bad}** —— 训练产物不可信，不能交付")
+    raise SystemExit(1)
+
+if int(fw) < stop:
+    print(f"  ⚠️ 内部步数 {fw} < stop_steps={stop} —— 训练未跑完（文件名可能不可靠）")
+else:
+    print(f"  ✅ 内部步数 {fw} >= stop_steps={stop}")
+print("  ✅ P1b 内部步数与有限性核验通过")
+PY
     fi
 fi
 

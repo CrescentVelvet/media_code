@@ -53,7 +53,8 @@
 #      {6,12,24,32}，缺 10 会 NotImplementedError → __getitem__ 重试 10 次 → RuntimeError。
 #      ⚠️ 10: (40,75) 是**按相邻两档线性内插**，不是官方实测值。
 #
-#   3) 2xplat_stage1_resume.patch    [stage1c]
+#   3) 2xplat_stage1_resume.patch    [stage1c] / [stage1c-ema]
+#   5) 2xplat_exp448_nan_guard.patch [exp448-nan]  ← 审查项 1/2/3/6，**必须最后打**
 #      修两个会「静默出错」的问题：① 显式指定的 .pt 缺失时静默回退随机初始化；
 #      ② 断点恢复不恢复 EMA（`update_ema(..., decay=0)` 会把 EMA 覆盖成当前 model）。
 #      本实验首次启动 `resume_ckpt=""`，走不到 resume 分支，但**断点恢复时必须有**。
@@ -252,7 +253,10 @@ _MARKER_PAIRS="src/model/model.py|\[stage1c\]
 src/commands/train.py|exp448-stop
 src/utils/training_utils.py|\[stage1c\] 传入则恢复 ckpt 内 EMA
 src/commands/train.py|\[stage1c-ema\]
-src/model/model.py|exp448-loadckpt"
+src/model/model.py|exp448-loadckpt
+src/commands/train.py|\[exp448-nan\] 2026-12-11 审查项 1
+src/commands/train.py|if not \(math\.isfinite(grad_norm)
+src/commands/train.py|cur_step >= total_forward_steps"
 
 apply_patch "2xplat_stage1c_offset.patch"  \
     "src/model/model.py" "\[stage1c\]"
@@ -267,15 +271,23 @@ apply_patch "2xplat_stage1_resume.patch"   \
 apply_patch "2xplat_exp448_loadckpt.patch" \
     "src/model/model.py" "exp448-loadckpt"
 
+# 🔴 [2026-12-11 审查项 1/2/3/6] 非有限值守卫。
+#   ⚠️ **必须最后打**：它改的 `clip_and_step` 与训练循环是其它补丁之后才稳定的锚点。
+apply_patch "2xplat_exp448_nan_guard.patch" \
+    "src/commands/train.py" "\[exp448-nan\] 2026-12-11 审查项 1" \
+    "src/commands/train.py" "if not \(math\.isfinite(grad_norm)" \
+    "src/commands/train.py" "cur_step >= total_forward_steps"
+
 echo
 echo "  补丁标记计数（贴日志时带上，便于我核对）："
 for _f in src/model/model.py src/utils/training_utils.py \
           src/commands/train.py src/datasets/dynamic_dataset.py; do
     _p="$REPO_2X/$_f"
     [ -f "$_p" ] || { bad "缺 $_f"; continue; }
-    printf '    %-38s stage1c=%s exp448=%s\n' "$_f" \
+    printf '    %-38s stage1c=%s exp448=%s nan=%s\n' "$_f" \
         "$(grep -c '\[stage1c\]' "$_p" 2>/dev/null || true)" \
-        "$(grep -c 'exp448-' "$_p" 2>/dev/null || true)"
+        "$(grep -c 'exp448-' "$_p" 2>/dev/null || true)" \
+        "$(grep -c 'exp448-nan' "$_p" 2>/dev/null || true)"
 done
 
 # 关键语义复核：gpp 分支 + stop_steps + 10 视角窗口都在
@@ -298,6 +310,20 @@ grep -q '_ema_restored = auto_resume_job' "$REPO_2X/src/commands/train.py" \
 grep -q 'ema_restored' "$REPO_2X/src/utils/training_utils.py" \
     && ok "auto_resume_job 内部有 ema_restored 分支（training_utils.py）" \
     || die "training_utils.py 缺 ema_restored —— auto_resume_job 未实现 EMA 恢复（审查项 4）"
+
+# 🔴 非有限值守卫（审查项 1/2/3/6）—— 三条语义必须都在
+grep -q 'if not (math.isfinite(grad_norm)' "$REPO_2X/src/commands/train.py" \
+    && ok "梯度有限性检查在（clip_and_step 不让 inf/NaN 进 optimizer）" \
+    || die "train.py 缺梯度有限性检查 —— 非有限梯度会污染参数（审查项 1）"
+grep -q 'dist.all_reduce(bad_t' "$REPO_2X/src/commands/train.py" \
+    && ok "跨卡异常状态汇总在（all_reduce MAX，各 rank 一致动作）" \
+    || die "train.py 缺跨卡汇总 —— 各 rank 独立跳步会导致参数分裂（审查项 2）"
+grep -q 'cur_step >= total_forward_steps' "$REPO_2X/src/commands/train.py" \
+    && ok "停止条件用 >=（恢复步数超目标能停）" \
+    || die "train.py 停止条件还是 == —— 恢复步数超目标时会永远不满足（审查项 6）"
+grep -q 'exp448-nan\] non-finite loss/grad' "$REPO_2X/src/commands/train.py" \
+    && ok "异常统一终止在（raise 而非跳过）" \
+    || die "train.py 缺异常终止 —— 异常后会继续推进 scheduler/EMA（审查项 3）"
 grep -q 'config.training.get("stop_steps"' "$REPO_2X/src/commands/train.py" \
     && ok "stop_steps 分支在（train.py）" \
     || die "train.py 缺 stop_steps 分支 —— 训练会跑满 horizon"

@@ -1554,3 +1554,80 @@ update_ema(ema, model.module)        # ← 跳步也更新 EMA（项 3）
 2. **真实前后向**：黄区用正式配置短跑，确认 tokenizer / 主干 / 高斯头获得有限梯度并更新；DA3 不参与
 3. **恢复一致性**：固定数据与随机条件，比较连续训练 vs 保存后恢复的 model / EMA / optimizer / scheduler / 步数
 4. **提前评测**：训练前存 A、B，早期 ckpt 就评测 C（不等 85K 完成）
+
+### 11.6 ✅ [P1/P2] 非有限值守卫 + 停止条件 + 内部步数验收（审查项 1/2/3/6，已修）
+
+**采纳策略**：审查建议的「**异常统一终止并诊断**」而非新增复杂跳步机制。
+理由：异常后继续跑出来的 checkpoint 本来也不可信，而「跳过」会掩盖问题并让各 rank 状态分裂。
+
+#### 新增补丁 `finesplat/patches/2xplat_exp448_nan_guard.patch`（139 行，只改 `train.py`）
+
+⚠️ **必须最后打**（11 号已排在第 5 位）：它改的 `clip_and_step` 与训练循环是其它
+补丁之后才稳定的锚点。**生成方式**：在「已打前 4 个补丁并 commit」的树上做 diff，
+避免把前 4 个补丁的 hunk 混进来（第一次生成时踩过，导出的 592 行补丁含无关改动）。
+
+| 审查项 | 官方原实现 | 修复后 |
+|---|---|---|
+| **1** 非有限梯度进 optimizer | `clip_grad_norm_` 后**直接** `optimizer.step()` | `clip_and_step` 返回 `(grad_norm, stepped)`；`grad_norm` 非有限则**不 step** |
+| **2** 多卡独立跳步 | 各 rank 自己判 `loss_is_finite` | `dist.all_reduce(bad_t, op=MAX)` 汇总，**所有 rank 一致动作** |
+| **3** 跳步仍推进 scheduler/EMA | `lr_scheduler.step()` + `update_ema()` 无条件执行 | 异常时 **raise**，**不**推进 scheduler/EMA、**不**写 ckpt |
+| **6** `==` 停止条件失效 | `if cur_step == total_forward_steps` | 改 `>=`；启动时核对恢复步数，超目标则报错退出 |
+
+⚠️ **梯度裁剪不能代替数值检查**：`clip_grad_norm_` 只做缩放，inf/NaN 缩放后仍是 inf/NaN。
+
+#### 实测（WSL finesplat env，torch 2.8.0）
+
+| 用例 | 官方原实现 | 修复后 | 判定 |
+|---|---|---|---|
+| `loss=0` 但 `grad=inf` | 参数被污染成 NaN | `stepped=False`，参数未污染 | ✅ |
+| 正常梯度 | 更新 | 更新（`grad_norm=1.0`） | ✅ |
+| 连续 2 次异常 | scheduler 推进 2 步（lr 0.25） | raise，lr 未动（1.0） | ✅ |
+| 恢复 step=3 / 目标 step=2 | 继续训练 | 立即停止 | ✅ |
+| rank0 正常 / rank1 NaN | 参数分裂 | `all_reduce MAX` 后全局可见 | ✅ |
+
+**5/5 通过**。
+
+#### 15 号验收：新增 P1b「读 ckpt 内部步数」（审查项 3）
+
+官方 `save_checkpoint`（`training_utils.py:222-243`）存了两个字段：
+
+```python
+"fwdbwd_pass_step": cur_step,      # 前向次数（**含被跳过的**）
+"param_update_step": param_step,    # **成功更新次数**
+```
+
+所以「文件名步数到了」**不等于**「有效更新数到了」。15 号新增核验：
+
+| 检查 | 判据 |
+|---|---|
+| 内部步数 | 读 `fwdbwd_pass_step` / `param_update_step`，缺任一即失败 |
+| **跳步数** | `gap = fw - pu`；`gap > 0` 显式报出，`gap/fw > 5%` 直接失败 |
+| 有限性 | `model` / `ema` 每个浮点张量 `torch.isfinite().all()`；`optimizer.state` 逐项查 |
+| 步数达标 | `fw >= stop_steps`（不信文件名） |
+
+> 若 `gap > 0`，15 号会提示「训练时用的不是打过 `nan_guard` 的仓」——
+> 因为打了该补丁后异常会**统一终止**而非跳过，不该留下跳步。
+
+#### 11 号接入
+
+- 补丁清单加第 5 个（**最后打**），`apply_patch` 多标记判据覆盖它
+- 标记计数段加 `nan=` 列
+- 语义复核加 4 条：梯度有限性 / 跨卡汇总 / `>=` 停止条件 / 异常终止
+
+**5 补丁连打验证**（干净基线，模拟 11 号顺序）：`stage1c_offset` → `stop_v10` →
+`stage1_resume` → `exp448_loadckpt` → `nan_guard` **全部 apply 成功**，
+4 条语义复核全命中，语法通过。
+
+#### 至此审查 6 条全部处理完
+
+| # | 问题 | 状态 |
+|---|---|---|
+| 1 | 非有限梯度进 optimizer | ✅ 补丁 `nan_guard` |
+| 2 | 多卡独立跳步 | ✅ 补丁 `nan_guard`（统一终止） |
+| 3 | 跳步推进 scheduler/EMA + 15 号只查文件名 | ✅ 补丁 + 15 号 P1b |
+| 4 | 11 号幂等标记太宽 | ✅ §11.2 |
+| 5 | 迁移核验器不一致 | ✅ §11.1 |
+| 6 | `==` 停止条件 | ✅ 补丁 `nan_guard` |
+
+⬜ **仍未补**（§11.5 列的四项，属正式长训前必做）：
+原结构一致性、真实前后向、恢复一致性、提前评测。
