@@ -105,7 +105,10 @@ fi
 CKPT_DIR="$OUT_DIR/ckpt_formal"
 LOG_DIR="$OUT_DIR/logs"
 DMON_DIR="$OUT_DIR/dmon"
-YAML_OUT="$OUT_DIR/yaml/exp448_formal.yaml"
+# ⚠️ yaml 也按卡数与 batch 隔离：原来固定 `exp448_formal.yaml`，2 卡与 4 卡两次跑
+#    会互相覆盖 —— 覆盖后无法回溯「2 卡那次到底用的什么配置」。
+#    （yaml 可由脚本重新生成，但回溯能力丢了；log/dmon 本来就带时间戳，不会覆盖。）
+YAML_OUT="$OUT_DIR/yaml/exp448_formal_${NPROC}gpu_b${BATCH}.yaml"
 
 echo "  REPO_2X    : $REPO_2X"
 echo "  MIG_CKPT   : $MIG_CKPT"

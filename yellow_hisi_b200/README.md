@@ -49,11 +49,25 @@ HISI_B200_BATCH=2 HISI_B200_GPUS=3,4,5,6 \
   bash 15_formal_85k.sh
 ```
 
-> ✅ **输出目录按卡数与 batch 自动隔离**：`$OUT_DIR/{N}gpu_b{B}/ckpt_formal` ——
-> 2 卡与 4 卡**不会互相覆盖**（2026-12-11 补；原来固定 `ckpt_formal`，
-> 覆盖是静默的，文件名 `ckpt_<16位数字>.pt` 完全一样）。
+> ✅ **输出按卡数与 batch 自动隔离**（2026-12-11 补）：
+>
+> | 产物 | 路径 | 原实现 |
+> |---|---|---|
+> | ckpt | `$OUT_DIR/{N}gpu_b{B}/ckpt_formal` | 固定 `ckpt_formal` → **静默覆盖** |
+> | yaml | `$OUT_DIR/{N}gpu_b{B}/yaml/exp448_formal_{N}gpu_b{B}.yaml` | 固定 `exp448_formal.yaml` → 覆盖后无法回溯配置 |
+> | log / dmon | `$OUT_DIR/{N}gpu_b{B}/logs/formal_<时间戳>.log` | 本来就带时间戳 ✅ |
+>
+> ⚠️ ckpt 目录**不能**加时间戳 —— 官方 `save_checkpoint`（`training_utils.py:241`）
+> 写死 `ckpt_{cur_step:016}.pt`，目录名变了断点恢复就找不到；
+> 且 `train.py:250` 是 `resume_ckpt or checkpoint_dir`，目录非空会误加载旧模型。
+> 所以 ckpt 按**配置**隔离，log/dmon 按**时间**隔离。
+>
 > ⚠️ 若显式给 `HISI_B200_OUT_DIR`，隔离由你自己负责。
 > `nproc` 按 `HISI_B200_GPUS` 自动算，卡号只放这里、不进配置。
+>
+> ⚠️ **断点恢复时卡数与 batch 必须一致**（目录名含 `{N}gpu_b{B}`）。
+> 换卡数会指向空目录 → 报「恢复失败，拒绝启动」—— 这是有意的：
+> 从 2 卡 ckpt 恢复到 4 卡，有效 batch 变了，optimizer 状态与步数语义都变，静默允许很危险。
 
 > ⛔ **`10b_setup_env_from_scratch.sh` 已废弃**（2026-12-11）—— 它无条件
 > `pip install torch torchvision`，会**毁掉** `finesplat` env 里那个已验证的 gsplat
