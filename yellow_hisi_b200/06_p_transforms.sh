@@ -585,4 +585,13 @@ if [ -z "${TFM:-}" ]; then
 else
   echo "TFM: $TFM"
   log "TFM: $TFM"
+  # ── 结果落盘，供 07_p_convert_dl3dv.sh 自动读取（免手输，且不绕过口径门）──
+  # ⚠️ 只在**成功**产出 TFM 时写；FAIL 分支不写，避免 07 读到上一次的成功结果。
+  # ⚠️ 落点是固定路径（不由 LOG 决定），否则 07 找不到。
+  _VERDICT_FILE="${HISI_B200_TFM_VERDICT:-/tmp/hisi_b200_tfm_verdict.txt}"
+  if printf '%s\n' "$TFM" > "$_VERDICT_FILE" 2>/dev/null; then
+    log "verdict 已写 $_VERDICT_FILE"
+  else
+    log "写不了 $_VERDICT_FILE（07 号会要求手输 HISI_B200_CONV）"
+  fi
 fi

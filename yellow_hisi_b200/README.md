@@ -939,15 +939,29 @@ bash yellow_hisi_b200/06_p_transforms.sh
 ### 6.7.1 数据转换一键脚本 `07_p_convert_dl3dv.sh`
 
 ```bash
-# ① 先跑 06 拿 CONV=
+# ① 先跑 06（它会把 CONV 写到 /tmp/hisi_b200_tfm_verdict.txt）
 bash yellow_hisi_b200/06_p_transforms.sh
 # TFM: … CONV=RAW_OPENGL …   ← 必须是 RAW_OPENGL
 
-# ② 再转（口径由 HISI_B200_CONV 显式声明，脚本会拒绝其它值）
-HISI_B200_DL3DV_ROOT=/src/kirin_descartes_software/home/y00882697/DL3DV/DL3DV-10K \
-HISI_B200_CONV=RAW_OPENGL \
-  bash yellow_hisi_b200/07_p_convert_dl3dv.sh 2>&1 | tee ~/convert_$(date +%Y%m%d_%H%M).log
+# ② 再转 —— **不用手输任何变量**（06 的 verdict 会被自动读取）
+bash yellow_hisi_b200/07_p_convert_dl3dv.sh 2>&1 | tee ~/convert_$(date +%Y%m%d_%H%M).log
 ```
+
+**口径传递**：06 成功时把 `TFM:` 那行写到
+`${HISI_B200_TFM_VERDICT:-/tmp/hisi_b200_tfm_verdict.txt}`，07 自动读它的 `CONV=`。
+
+| 优先级 | 来源 | 说明 |
+|---|---|---|
+| 1 | `HISI_B200_CONV` 环境变量 | 显式声明，最高优先 |
+| 2 | 06 的 verdict 文件 | 免手输；超 24 小时会警告（数据可能换过） |
+| 3 | — | **报错退出**，不猜 |
+
+⚠️ **`CONV` 故意不给默认值**。理由：默认值 = 隐式声明「我确认过口径」，而口径没确认
+就转的后果是**静默出错** —— 数据若已转 OpenCV，23c 会多乘一次 `C_FLIP`，每个相机
+绕 x 轴翻 180°（前景 z 全负、像素偏差中位 550px、模糊重影）但**不抛异常**，
+要等训练完看 PSNR 莫名偏低才发现。改成「读 06 的 verdict」既免手输，又不绕过这道门。
+
+> ⚠️ **FAIL 分支不写 verdict**，避免 07 读到上一次的成功结果。
 
 **它做四件事**：① 解释器自检（只要 `numpy`+`PIL`，**不需要 2xplat env**，可与 10 号并行）；
 ② 把官方清单的**路径格式**自动抽成纯 `scene_id`（官方 `src/data/dl3dv_train.txt` 每行是
@@ -956,8 +970,9 @@ HISI_B200_CONV=RAW_OPENGL \
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `HISI_B200_DL3DV_ROOT` | ⚠️ 必须 | DL3DV-10K 解压根 |
-| **`HISI_B200_CONV`** | ⚠️ **必须** | 只接受 `RAW_OPENGL` / `ALREADY_OPENCV`；**不设直接拒绝转换** |
+| `HISI_B200_DL3DV_ROOT` | 自动探测 | 候选里第一个存在的（`/srv/.../DL3DV/DL3DV-10K` 等）；**前缀是 `/srv` 不是 `/src`**（commit `9bab58c`） |
+| **`HISI_B200_CONV`** | **自动读 06 的 verdict** | 只接受 `RAW_OPENGL` / `ALREADY_OPENCV`；**找不到就拒绝转换**（不给默认值） |
+| `HISI_B200_TFM_VERDICT` | `/tmp/hisi_b200_tfm_verdict.txt` | 06 与 07 之间的口径传递文件 |
 | `HISI_B200_FS_OUT` | `$CODE_ROOT/../dl3dv_960_fs` | 输出根 |
 | `HISI_B200_DL3DV_SCALE` | `4.0` | **应等于 06 的 `SC=`**；`23c` 不给默认值，缺了直接退 |
 | `HISI_B200_SUBSET` | `train` | `test` 也要转一份（50 号评测读 `test/`） |

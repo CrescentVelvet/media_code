@@ -68,9 +68,21 @@ hr
 # ════════════════════════════════════════════════════════════
 echo
 echo "## 0. 必填变量与前置"
-: "${HISI_B200_DL3DV_ROOT:?❌ 请设置 HISI_B200_DL3DV_ROOT（DL3DV-10K 解压根目录）}"
 
-SRC="$HISI_B200_DL3DV_ROOT"
+# ── 数据根：给本机默认值（候选里第一个存在的），已设的变量不覆盖 ──
+# ⚠️ 前缀是 **/srv**（不是 /src）—— commit 9bab58c 已按 VERDICT3 的实测 conda
+#    路径 `/srv/kirin_descartes_software/...` 更正。写错会因 SRC 不存在而 die。
+SRC="${HISI_B200_DL3DV_ROOT:-}"
+if [ -z "$SRC" ]; then
+    for _c in \
+        "$HISI_B200_CODE_ROOT/../DL3DV/DL3DV-10K" \
+        "/srv/kirin_descartes_software/home/y00882697/DL3DV/DL3DV-10K" \
+        "/srv/kirin_descartes_software/home/y00882697/DL3DV/DL3DV-ALL-960P" \
+        "$HOME/DL3DV/DL3DV-10K" ; do
+        if [ -d "$_c" ]; then SRC="$_c"; break; fi
+    done
+fi
+[ -n "$SRC" ] || SRC="/srv/kirin_descartes_software/home/y00882697/DL3DV/DL3DV-10K"
 OUT="${HISI_B200_FS_OUT:-$(dirname "$HISI_B200_CODE_ROOT")/dl3dv_960_fs}"
 SCALE="${HISI_B200_DL3DV_SCALE:-4.0}"
 SUBSET="${HISI_B200_SUBSET:-train}"
@@ -99,15 +111,37 @@ ok "输入齐"
 #   ⚠️ 不自动跑 06 是因为它与本脚本可能同时在跑（并行），重复扫盘没意义。
 echo
 echo "  口径确认（06_p_transforms.sh 的 CONV= 字段）："
+# ── 优先级：显式 env > 06 落盘的 verdict > 报错 ──
+# ⚠️ **故意不给 RAW_OPENGL 默认值**。理由：
+#   默认值 = 隐式声明「我确认过口径」，而口径没确认就转的后果是
+#   **静默出错** —— 数据若已转 OpenCV，23c 会多乘一次 C_FLIP，
+#   每个相机绕 x 轴翻 180°（前景 z 全负、像素偏差中位 550px、
+#   模糊重影）但**不抛异常**，要等训练完看 PSNR 莫名偏低才发现。
+#   改成「读 06 的 verdict 文件」既免手输，又不绕过这道门。
+VERDICT_FILE="${HISI_B200_TFM_VERDICT:-/tmp/hisi_b200_tfm_verdict.txt}"
+CONV_SRC="显式 HISI_B200_CONV"
+if [ -z "${HISI_B200_CONV:-}" ] && [ -f "$VERDICT_FILE" ]; then
+    _v=$(grep -oE 'CONV=[A-Z_]+' "$VERDICT_FILE" 2>/dev/null | tail -1 | cut -d= -f2)
+    if [ -n "$_v" ]; then
+        HISI_B200_CONV="$_v"
+        CONV_SRC="$VERDICT_FILE"
+        _mtime=$(stat -c %Y "$VERDICT_FILE" 2>/dev/null || echo 0)
+        _age=$(( $(date +%s) - _mtime ))
+        echo "  从 06 的 verdict 自动读取: CONV=$HISI_B200_CONV（$_age 秒前跑的）"
+        [ "$_age" -gt 86400 ] && warn "06 的 verdict 超过 24 小时 —— 数据若换过请重跑 06"
+    fi
+fi
 if [ -z "${HISI_B200_CONV:-}" ]; then
-    bad "未设置 HISI_B200_CONV"
-    echo "     → 先跑 06 拿到 CONV=，然后："
-    echo "         HISI_B200_CONV=RAW_OPENGL bash yellow_hisi_b200/07_p_convert_dl3dv.sh"
+    bad "口径未确认（既无 HISI_B200_CONV，也没找到 06 的 verdict）"
+    echo "     → 先跑 06（它会把 CONV 写到 $VERDICT_FILE，本脚本自动读）："
+    echo "         bash yellow_hisi_b200/06_p_transforms.sh"
+    echo "     → 或手动声明：HISI_B200_CONV=RAW_OPENGL bash yellow_hisi_b200/07_p_convert_dl3dv.sh"
     echo "     → 若 06 报 CONV=ALREADY_OPENCV，**不要转**：23c 会多乘一次 C_FLIP"
     echo "        把每个相机绕 x 轴翻 180°（前景 z 全负 → 模糊/重影，但不报错）"
-    echo "     → 若 06 报 KIND=ambiguous，判据失效，须先逐位对拍"
+    echo "     → 若 06 报 SEV=UNKNOWN / KIND=ambiguous，判据失效，须先逐位对拍"
     die "口径未确认（这是刻意的：不确认就转 = 静默出错）"
 fi
+echo "  CONV 来源: $CONV_SRC"
 case "$HISI_B200_CONV" in
     RAW_OPENGL)
         ok "CONV=RAW_OPENGL —— 原生 OpenGL c2w，23c 的换基公式适用" ;;
