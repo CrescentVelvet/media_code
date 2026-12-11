@@ -296,10 +296,17 @@ echo "## 3. VGG19 感知损失权重（perceptual_loss_weight=0.2 的隐式依�
 MAT="$REPO_2X/pretrained_weights/imagenet-vgg-verydeep-19.mat"
 MAT_URL="https://www.vlfeat.org/matconvnet/models/imagenet-vgg-verydeep-19.mat"
 
+# ── PATCH_ONLY：整段跳过（**含下面的 scipy 校验**）──
+# ⚠️ 2026-12-11 踩坑：原来只拦了下载，校验段在 if/elif 之外，
+#    于是 PATCH_ONLY 时仍跑 `python - "$MAT"` → 黄区无 `python`（只有 python3）
+#    → 「python: command not found」→ 误报「VGG19 .mat 校验失败」。
+_VGG_SKIP=0
 if [ "${PATCH_ONLY:-0}" = "1" ]; then
-    warn "PATCH_ONLY=1 → 跳过 VGG19（10 号并行模式；05_p_stage 已归位则无需重下）"
+    warn "PATCH_ONLY=1 → 跳过 VGG19 整段（10 号并行模式；05_p_stage 已归位则无需重下）"
+    _VGG_SKIP=1
 elif [ "${SKIP_WEIGHTS:-0}" = "1" ]; then
     warn "SKIP_WEIGHTS=1 → 跳过 VGG19 权重"
+    _VGG_SKIP=1
 elif [ -f "$MAT" ] && [ "$(stat -c %s "$MAT" 2>/dev/null || echo 0)" -gt 100000000 ]; then
     ok "已存在 $MAT ($(du -h "$MAT" 2>/dev/null | cut -f1))"
 else
@@ -324,9 +331,20 @@ else
     ok "已下载 $MAT ($(du -h "$MAT" 2>/dev/null | cut -f1))"
 fi
 
-if [ -f "$MAT" ]; then
-    # scipy.io.loadmat 能读才算数（loss.py:119）。HTML 错误页在这里会被抓出来。
-    python - "$MAT" <<'PY' || die "VGG19 .mat 校验失败（多半下到了 HTML 错误页）"
+# ⚠️ 校验段必须受 _VGG_SKIP 约束（否则 PATCH_ONLY 时仍会跑，见上面踩坑记录）
+if [ "$_VGG_SKIP" = "0" ] && [ -f "$MAT" ]; then
+    # ⚠️ 不能硬编码 `python`：黄区实测**只有 python3**（06 号已记过同样问题）。
+    #    10 号跑完后重跑本脚本时 env 已激活，此时 `python` 才有；
+    #    PATCH_ONLY 并行模式下 env 未激活，必须用 python3 或直接跳过。
+    _PY=""
+    for _c in python python3; do
+        command -v "$_c" >/dev/null 2>&1 && { _PY="$_c"; break; }
+    done
+    if [ -z "$_PY" ]; then
+        warn "找不到 python/python3，跳过 .mat 校验（12 号会再验）"
+        _PY=""
+    fi
+    [ -n "$_PY" ] && "$_PY" - "$MAT" <<'PY' || die "VGG19 .mat 校验失败（多半下到了 HTML 错误页）"
 import os, sys
 p = sys.argv[1]
 sz = os.path.getsize(p)
