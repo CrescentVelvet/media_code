@@ -272,7 +272,7 @@ push/pull 是唯一通道 ⇒ **代码必须先 commit**。入口第一件事打
 
 | 段 | 编号 | 性质 | 要不要贴回结果 |
 |---|---|---|---|
-| **探针类** | `00_p_*` `01_p_*` `02_p_*` `03_p_*` | 只读探测，判定环境 | ✅ 贴一行 `VERDICT` 短码 |
+| **探针类** | `00_p_*` `01_p_*` `02_p_*` `03_p_*` `04_p_*` | 只读探测，判定环境 | ✅ 贴一行 `VERDICT` 短码 |
 | **实操类** | `10_*` `11_*` `12_*` `13_*` | 会改环境/占 GPU | ⚠️ 出错才贴，正常不用 |
 
 `_p_` = probe，**探针类一律只读**，不建 env、不装包、不写业务文件。
@@ -282,15 +282,61 @@ push/pull 是唯一通道 ⇒ **代码必须先 commit**。入口第一件事打
 | `00_p_precheck.sh` | 全量自检（11 段），上机第一件事 | 无 |
 | `01_p_probe.sh` | 紧凑探针，**只回一行** `VERDICT` | 无 |
 | `02_p_probe2.sh` | 查 GPU 可见性、conda 路径、可用源 | 无 |
-| `03_p_conda_cuda.sh` | 查 conda 能否装 CUDA ≥ 12.8 | `source conda.sh` |
-| `10_setup_env_2xplat.sh` | 建 env + 装 CUDA + 编 gsplat | 03 确认可行 |
+| `03_p_conda_cuda.sh` | 查 conda 能否装 CUDA ≥ 12.8 | 无（自动找 conda） |
+| `04_p_gaps.sh` | **建环境前最后一轮**：pypi 镜像 / vlfeat / codeload / gcc+glibc | 无 |
+| `10_setup_env_2xplat.sh` | 建 env + 装 CUDA + 编 gsplat | 04 确认无阻断 |
 | `11_fetch_repos_weights.sh` | 给 2Xplat 打补丁 + 下 Stage-1 权重 | 10 完成 |
 | `12_verify_env.sh` | **真跑 sm_100 kernel**（占 GPU） | 11 完成 |
 | `13_gate_checks.sh` | 起训前四道硬门 | 12 完成 |
 
-执行链：`00_p → 01_p → 02_p → 03_p`（摸清环境）→ `10 → 11 → 12 → 13`（建环境到可起训）。
+执行链：`00_p → 01_p → 02_p → 03_p → 04_p`（摸清环境）→ `10 → 11 → 12 → 13`（建环境到可起训）。
 
 > ⚠️ `12_verify_env.sh` 与 `13_gate_checks.sh` 会**占 GPU**，跑之前先确认卡是空闲的。
+> ✅ 所有脚本**都不用手动 `source conda.sh`**（经 `_conda.sh` 自动找 conda）。
+
+### 6.0.1 现在还剩什么要测？（2026-12-11 状态）
+
+**已查清，不用再测**：
+
+| 项 | 实测 | 结论 |
+|---|---|---|
+| GPU | `B200x7`，`VIS=none` | ✅ 4/5 号卡可直接用（编号未重排）；7 张够用不再追 |
+| 驱动 | 595.71.05 | ✅ 远超 550 |
+| conda | 26.9.4，18 个 env（含 `finesplat`） | ✅ 可复用 |
+| CUDA 可装 | 12.8.61/12.8.93 + 13.1~13.3 | ✅ 默认用 12.8（与 torch cu128 同档） |
+| cu128 wheel | `TW=yes(200)` | ✅ 可达 |
+| Slurm / 磁盘 | 无 / 51T | ✅ 用 nohup+torchrun |
+
+**还剩 4 项必须先测**（`04_p_gaps.sh` 一次查完）—— 任一不通都会让 `10` 号中途失败：
+
+| # | 待查 | 为什么必须查 | 不通的后果 |
+|---|---|---|---|
+| ① | **pypi 镜像** | 实测 `N=net=hf,pt`，**pypi 不通**；`10` 号要装 `requirements.txt` | 依赖装不上，建环境卡在第 5 步 |
+| ② | **vlfeat.org** | VGG19 权重 548 MB，`11` 号要下 | **静默失败**：`os.system(wget)` 不抛异常，留个 0 字节文件，到 `loadmat` 才炸 |
+| ③ | **codeload.github** | 2Xplat 仓 / gsplat fork / glm 头都要从 github 拿 | `10` 号 clone 失败（脚本有 tarball 回退，但要确认 codeload 通） |
+| ④ | **gcc / glibc** | 装 `gxx_linux-64=12` 编 gsplat | glibc < 2.17 装不上或运行报错 |
+
+跑法：
+
+```bash
+cd /src/kirin_descartes_software/home/y00882697/w00950754/media_code
+git pull
+bash yellow_hisi_b200/04_p_gaps.sh
+# 贴 VERDICT4 那一行
+```
+
+判读：
+
+| 字段 | 我要看的 |
+|---|---|
+| `PYPI=` | **必须非 `NONE`**；列出的就是可用镜像（`tuna`/`aliyun`/`tencent`/`huawei` 之一即可） |
+| `VL=` | `yes` ✅；`NO` ⚠️ 需改用 HF 镜像或把 `perceptual_loss_weight` 设 0（**那是改配方，要写进报告**） |
+| `GH=` | 要有 `codeload2x`（拿 2Xplat）、`codeloadgs`（gsplat fork）、`codeloadglm` |
+| `GCC=` / `GLIBC=` / `GL=` | `GL=ok` ✅；`GL=OLD:2.x` ⚠️ 装 gxx 会失败 |
+| `PY312=` | 2Xplat 要 python 3.12，要有版本号 |
+| `EXIST=` | `finesplat` env 里有没有现成 torch/gsplat —— **有则可能省掉整个建环境** |
+
+---
 
 ---
 
