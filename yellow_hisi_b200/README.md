@@ -311,6 +311,7 @@ push/pull 是唯一通道 ⇒ **代码必须先 commit**。入口第一件事打
 | `04_p_gaps.sh` | **建环境前最后一轮**：pypi 镜像 / vlfeat / codeload / gcc+glibc | 无 |
 | `05_p_stage.sh` | **手动资源归位**：识别文件→剥目录→复制到落点→校验 | 资源已传到 `~/w00950754/dataset` |
 | `06_p_transforms.sh` | **判 `transforms.json` 口径**（换基公式对不对得上） | 数据已在盘上 |
+| `07_p_convert_dl3dv.sh` | **数据转换一键**（口径门 + 抽 scene_id + dry + 正式） | 06 确认 `CONV=RAW_OPENGL` |
 | `10_setup_env_2xplat.sh` | 建 env + 装 CUDA + 编 gsplat | 04 确认无阻断 |
 | `11_fetch_repos_weights.sh` | 给 2Xplat 打补丁 + 下 Stage-1 权重 | 10 完成 |
 | `12_verify_env.sh` | **真跑 sm_100 kernel**（占 GPU）+ 薄壳注册自检 | 11 完成 |
@@ -319,7 +320,17 @@ push/pull 是唯一通道 ⇒ **代码必须先 commit**。入口第一件事打
 | `15_formal_85k.sh` | 正式 85K 训练（占 GPU，数小时~数天） | 14 定下 batch |
 
 执行链：`00_p → 01_p → 02_p → 03_p → 04_p`（摸清环境）→ `05_p`（手动资源归位）→ `10 → 11 → 12 → 13`（建环境到可起训）→ `14`（冒烟定 batch）→ `15`（正式）。
-**`06_p_transforms.sh` 与环境无关**，数据一到就能跑，建议先跑（它决定 23c 能不能直接转）。
+
+**数据线与环境线可并行**（互不依赖）：
+
+```
+数据线：06_p_transforms → 07_p_convert_dl3dv ─┐
+                                             ├→ 13_gate_checks → 14 → 15
+环境线：10 → 11 → 12 ────────────────────────┘
+```
+
+- `06_p` / `07_p` **只依赖 `numpy`+`PIL`**，不需要 2xplat env（10 号未跑也能用）
+- `13` 号要 `HISI_B200_DATA_LIST`，正是 `07_p` 的产出 —— 所以数据线必须先走完
 
 > ⚠️ `12` / `13` / `14` / `15` 会**占 GPU**，跑之前先确认卡是空闲的。
 > ✅ 所有脚本**都不用手动 `source conda.sh`**（经 `_conda.sh` 自动找 conda）。
