@@ -27,7 +27,7 @@
 | 设计 | 方案文档 **v2.0** | F0/F2 首轮（F1 可选）；FineSplat-448 B001；全图输入视角主榜 + 2 未输入视角一致性探测 | ✅ 文档已改（基模 MVP→FineSplat-448） |
 | **★前提** | **B001 权重** | `D:\wheel\finesplat\finesplat_448res_hr_stage1_B001.pt`，4.98GB，sha256 `60737843…7433` | ✅ 本机齐；**蓝区未上传**（§7.1 阻塞项） |
 | **★前提** | **B001 评测结果（=F0 基线）** | 海思 34 例，704² 渲染 + 10 输入视角自一致 | ✅ 已测：**PSNR@704 23.776** / LPIPS 0.1599 / SSIM 0.8469 / alpha 0.9813（§3.5） |
-| **★前提** | **Stage-1 训练入口** | B001 是 `src.model.stage1.Stage1Model`（229 键） | ❌ **不存在**（§7.1 阻塞项） |
+| **★前提** | **Stage-1 训练入口** | B001 是 `src.model.stage1.Stage1Model`（229 键），**由 MVP 框架训练** | ✅ **已解**：直接用 `train_stage3.py` + `class_name` 指向它（§7.1a 五条证据） |
 | **★前提** | **UE 榜评测器** | 需评测 FineSplat 前馈 + 448 输入 | ❌ 未写（现只有海思 34 例口径） |
 | 数据 | 相机转换 / 划分 / 体检 | `mvp/40` `41` `42` 已完成，**可直接复用**（与基模无关） | ✅ 90/90 转换、86/4/2 划分、13 OK/77 WARN/0 FAIL |
 | 数据 | 上传蓝区 | `/data/sata/00950754/datasets/ue_20261208_91/`（22G） | ✅ 已完成并验收 |
@@ -226,6 +226,59 @@
 
 > 本轮先不增加 DL3DV+UE 混合臂；纯 UE 增训是对本批数据的试点。若出现遗忘，混合数据是后续配方，不得由纯 UE 失败直接推断"加入 UE 数据一定无效"。
 
+### 4.0 为什么首轮选「纯 UE」而不是「UE + 等量 DL3DV」
+
+> 峰哥 2026-12-11 提出：UE 只有 86 个 case，是否该掺等量 DL3DV-960P 一起训。**结论：首轮仍走纯 UE，但理由不是"数据够"，而是一个更前置的发现——UE 与 DL3DV 的输入形态不兼容，掺混之前必须先解决预处理口径。** 详见 §4.0b。
+
+#### 4.0a 三条理由（按重要性）
+
+| # | 理由 | 说明 |
+|---|---|---|
+| **1** | **掺混会毁掉归因，而本轮唯一目的就是归因** | `F2 − F0` 要回答"本批 UE 数据带来多少收益"。若 F2 = UE+DL3DV，F1 = 纯 DL3DV，则 `F2 − F1` 混入了两个变量：**数据来源** 和 **数据量**。要分离必须再加 UE-only 和 UE+DL3DV 两臂 → 四臂，8 卡要排 2 轮以上。**首轮四臂的成本远超收益**（§5.2 单臂 20K 约 10.6h/8卡） |
+| **2** | **"等量"在语义上没有干净定义** | UE 86 case / 15,765 帧；DL3DV-960P **4,752 场景 / 每场景约 300 帧 ≈ 150 万帧**（实测 `images_4` 317 张/场景）。"等量"可以是等 **case 数**（86）、等 **帧数**（15,765）、等 **采样次数**。三者对应的数据多样性差异巨大：86 个 DL3DV 场景 ⊂ 4,752 的 1.8%，掺进去几乎是噪声 |
+| **3** | **混合配方本身值得单独一轮，不该塞进首轮** | 若纯 UE 出现遗忘（海思掉点），混合是**标准解**。那时才知道要用多大比例、怎么分层采样。**先证明纯 UE 有没有效，再决定要不要混**——顺序反了会同时得不到两个答案 |
+
+#### 4.0b ⛔ 但掺混前必须先解决一个更硬的问题（2026-12-11 实测）
+
+**UE 原图 1:1（2048²），DL3DV 原图 16:9（960×540）。两者的 `square_crop` 行为完全不同。**
+
+MVP 的 `data/dataset.py:18-50`（`[stage1-repro]` 补丁版）预处理链是**先拉伸、后裁切**：
+
+```python
+resized = cv2.resize(image, (target_width, target_height))   # ← 强制拉伸到目标尺寸
+if square_crop:                                              # ← 目标已是正方形 → 裁切为 no-op
+    ...
+```
+
+而 `process_frames`（`dataset.py:81-87`）在 `square_crop=true` 时把目标算成 **`800 × 448`**（`resize_h/540*960` 的 16:9 硬编码），于是：
+
+| 数据 | 原图 | `cv2.resize(800,448)` 的缩放比 | 结果 |
+|---|---|---|---|
+| **DL3DV-960P** | 960×540（1.778） | 水平 0.8333 / 垂直 0.8296，**比值 1.004** | ✅ 各向同性，裁掉左右 352px（44%），保留中间 538×540 → 448²，**畸变 0.4%** |
+| **UE-20261208** | 2048²（1.000） | 水平 0.3906 / 垂直 0.2188，**比值 1.786** | ❌ **各向异性，横向拉伸 78.6%**；裁掉左右 44% 后保留区 1147×2048 → 448²，**仍是 78.6% 拉伸** |
+
+**根因**：`square_crop` 的裁切发生在**拉伸之后**，而 `target` 已是 448×448，`min(448,448)=448` → `start_h=start_w=0` → **裁切是空操作**。真正的「保持纵横比」只发生在 FineSplat 侧（`src/utils/dataset_utils.py:45` `scale = max(th/h, tw/w)` 的 `_resize_to_cover`，对 UE 2048² 得 448×448 等比、对 DL3DV 得 796×448 等比 + 裁 352）。
+
+**所以三种口径必须选一个，且写死在方案里**：
+
+| 口径 | 做法 | UE 是否变形 | 与 B001 评测是否一致 | 评价 |
+|---|---|---|---|---|
+| **A. 保持 MVP 现状** | `square_crop: true` + 16:9 硬编码 | ❌ 横向拉伸 78.6% | ❌ 不一致（评测走 cover） | **不可接受**。人脸会被横向拉宽近 1.8 倍，比任何增训收益都大 |
+| **B. 改用 FineSplat `_resize_to_cover`** | 等比缩放到覆盖 448² 后中心裁 | ✅ 无变形（2048²→448² 裁 0） | ✅ 与 B001 评测同源 | **推荐**。FineSplat 侧已有现成实现，移植进 `dataset.py` 约 30 行 |
+| **C. UE 单独走 1:1 路径** | UE 直接 resize 448²，不裁 | ✅ 无变形 | ⚠️ 需改 loader 分支 | 等价于 B（UE 的 cover 结果就是 448² 无裁） |
+
+> ⚠️ **这条同时影响 F0**：若 F0 评测走 FineSplat 的 `_resize_to_cover`（`71_batch_s1_448.sh` 实测 `square_crop: true` + `resize_mode: lanczos`），而 F2 训练走 MVP 的拉伸口径，则 **F0 与 F2 的输入分布不一致**，差值里混入了预处理差异。**必须先统一到 B，再谈训练。**
+
+#### 4.0c 若首轮结束决定掺混，怎么做
+
+| 决策点 | 建议 | 理由 |
+|---|---|---|
+| 混合比例 | **UE 帧数 : DL3DV 帧数 = 1:1 起步**，而非 case 数 1:1 | UE 15,765 帧 vs DL3DV 单场景 ~300 帧，按 case 配会让 DL3DV 主导梯度 |
+| DL3DV 规格 | **必须用 960P**（`dl3dv_960_fs`，4,752 场景已确认在蓝区），不用 480P | B001 是 448² 输入，960×540→448 的 cover 后保留 796×448，有效像素远高于 480×270 |
+| 采样策略 | **分层**：每步按固定比例从两个池抽，不做单一 list 拼接 | 拼接会被 `shuffle` 打散，实际比例随 epoch 漂移，无法复现 |
+| 归因 | 需要 **四条臂**：F0 / UE-only / DL3DV-only / UE+DL3DV | 只有四臂齐全才能把「数据来源」与「数据量」分开 |
+
+
 
 ### 4.1 结构一致与初始化规则（**本轮最关键的技术约束**）
 
@@ -384,7 +437,7 @@
 
 | 需要什么 | 现状 | 关键坑 |
 |---|---|---|
-| **Stage-1 训练入口** | ❌ **不存在**（§7.1 B1） | FineSplat 官方只有 `train_finesplat.py`（Stage-2/e2e）。须先确认 B001 是用什么 trainer 训的。**不能套 `exp448_p8_10v.server.yaml`**（那是 `mvp.MVPModel`） |
+| **Stage-1 训练入口** | ✅ **已解**（§7.1a） | B001 由 **MVP 框架**训练：ckpt 顶层是 `model/ema/optimizer/lr_scheduler/fwdbwd_pass_step/param_update_step`、优化器分组 80/82、`base_lrs=8e-06`，全部对应 `train_stage3.py`。**直接复用该 trainer + `class_name: src.model.stage1.Stage1Model`**，不写新 trainer |
 | **初始化适配** | ❌ 未写 | `Stage1Model.load_ckpt()` 读 `ema`；`strict=False` 会**静默空加载**（`09_make_stage1_ckpt.py` 已记录的坑）。必须逐键核对：163 appearance 全中、66 `loss_computer` 可缺、无 shape 不匹配 |
 | **优化器/调度/步数** | ❌ 未写 | **新建**，不继承 B001 的 12 万步状态 |
 | **UE 榜评测器** | ❌ 未写（§7.1 B3） | 现只有海思 34 例口径。需读 `ue_eval_views.json`，一次前馈渲染 10 输入 + 2 未输入，**448 输入 / 704² 渲染** |
@@ -457,15 +510,55 @@
 
 ## 7. 阻塞项与风险
 
-### 7.1 ⛔ 开跑前的阻塞项（实测确认，缺一不可）
+### 7.1 开跑前的阻塞项（B1 已解，B2 上传中，B3 待写）
 
-> **MVP 训练链已跑通，不等于 FineSplat 增训链已跑通。** 以下三项在实际完成前**全部标为待完成**，不得在文档或汇报中写成已具备。
+> **MVP 训练链已跑通，不等于 FineSplat 增训链已跑通。** 但 **B1 已由实测解掉**（见 §7.1a），训练入口不是从零写，而是**直接复用 MVP 的 `train_stage3.py`**。
 
-| # | 阻塞项 | 实测证据 | 影响 | 处置 |
+| # | 阻塞项 | 状态 | 实测证据 | 处置 |
 |---|---|---|---|---|
-| **B1** | **FineSplat 官方仓没有 Stage-1 训练入口** | `src/commands/` 只有 `train_finesplat.py`（Stage-2 / e2e）、`inference_finesplat.py`、`eval_prune.py`。`train_finesplat.py` 头注释明确写「Train FineSplat: **Stage 2** on a frozen Stage 1 (default), or **end-to-end**」。`src/configs/.../stage1/stage1.yaml` 的 `class_name` 是 `TwoExpertModel`（1-c 形态），`train_steps: 5000`，**不是** `Stage1Model` | **F2 无法起训**；这是本轮最大的未知 | 需从 FineSplat/2Xplat 侧确认 B001 到底用什么 trainer 训出来的（同事那条链）。**在新入口写出来并过 step-0 之前，F2 一律标"未跑通"** |
-| **B2** | **B001 权重不在蓝区** | `find /data/00950754 -maxdepth 4 -name "*B001*"` **无结果**；`/data/00950754/model/finesplat/` 下只有 `train/` 与 `.cache/` | F0 无法在蓝区复评测，F2 无法起训 | 走 `52_ue_upload.sh` 同款 rsync 传 `finesplat_448res_hr_stage1_B001.pt`（4.98GB）到 SSD `/data/00950754/model/finesplat/`，传后核 sha256 `60737843…7433` |
-| **B3** | **UE 榜评测器不存在** | `finesplat/71_batch_s1_448.sh` + `hisilicon_bench/{25..30}` 只覆盖**海思 34 例**；UE 的 4 个 Cooper case 从未用 FineSplat 跑过 | F0/F2 在 UE 主榜上都**没有数**（连基线都没有） | 需写 `44` 的 FineSplat 版：读 `ue_eval_views.json` 冻结清单 → 一次前馈渲染 10 输入 + 2 未输入 → 704² 全图评分 |
+| **B1** | ~~FineSplat 官方仓没有 Stage-1 训练入口~~ → **已解：B001 由 MVP 框架训练** | ✅ **已解** | 见 §7.1a 五条独立证据 | **不写新 trainer**，直接用 `train_stage3.py` + `class_name: src.model.stage1.Stage1Model` |
+| **B2** | **B001 权重不在蓝区** | ⏳ **上传中** | 本机实测 4,975,894,479 B（4.63 GiB），sha256 `60737843…`；远端 SSD 可用 308.73 GiB | `canada_h100/57_finesplat_b001_upload.sh`（rsync 断点续传 + sha256 对拍）→ `/data/00950754/model/finesplat/` |
+| **B3** | **UE 榜评测器不存在** | ⬜ 待写 | `finesplat/71_batch_s1_448.sh` + `hisilicon_bench/{25..30}` 只覆盖**海思 34 例**；UE 的 4 个 Cooper case 从未用 FineSplat 跑过 | 需写 `44` 的 FineSplat 版：读 `ue_eval_views.json` 冻结清单 → 一次前馈渲染 10 输入 + 2 未输入 → 704² 全图评分 |
+
+### 7.1a B1 解扣证据链（2026-12-11 实测，同事口述 + 权重结构双向验证）
+
+> 同事明确说 **「B001 是基于 MVP 的代码框架改的」**。我没有停在这句话上，而是拿权重结构反向验证——**五条独立证据全部指向 MVP 的 `train_stage3.py`**，不是 FineSplat 官方 trainer。
+
+| # | 证据 | 内容 | 排他性 |
+|---|---|---|---|
+| **1** | **ckpt 顶层结构** | `['model', 'ema', 'optimizer', 'lr_scheduler', 'fwdbwd_pass_step', 'param_update_step']`，`fwdbwd_pass_step = param_update_step = 120000` | 这是 **MVP `train_stage3.py:236-242`** 的`torch.save` 字段组合。FineSplat `train_finesplat.py` 存的是 `finesplat_last.pt` / `step_<n>.pt`，字段名是 `step`，**没有 `fwdbwd_pass_step`** |
+| **2** | **优化器分组 80/82** | `param_groups[0].nparams=80`（`weight_decay=0.05`）+ `param_groups[1].nparams=82`（`weight_decay=0.0`），合计 **162** | 对应 `MVP training_utils.py:31-49` `create_optimizer` 按 `param.dim()==1` 分 decay/nodecay。162 = **229 键 − 67 个不可训练键**（66 `loss_computer` + 1 `_image_offset_version`），与 `loss_computer.eval()` 完全吻合 |
+| **3** | **`lr_scheduler` 形态** | `base_lrs=[8e-06, 8e-06]`、`last_epoch=120000`、含 `lr_lambdas` | `get_cosine_schedule_with_warmup`（transformers）的 state_dict 形态，即 `MVP create_lr_scheduler(..., 'cosine')`。FineSplat 用自定义 `lr_at()` 函数，**不产生这个 state_dict** |
+| **4** | **模型键前缀与 `MVPModel` 同名** | `loss_computer(66) / stage3(64) / dpt_head(37) / stage2(32) / stage1(16) / image_tokenizer(2) / gaussian_decoder(2) / merge_block1-2 / resize_block1-2 / register_token_init / _image_offset_version` | `MVP model/mvp.py` 与 FineSplat `src/model/stage1.py` **模块命名完全一致**（同源代码演进），但 ckpt 外壳只能是 MVP 的 |
+| **5** | **接口签名直接对上** | `train_stage3.py:175` `ret_dict = model(input_data_dict, target_data_dict)`；`train_stage3.py:180` `ret_dict.loss_metrics.loss.backward()` | `Stage1Model.forward(input_data_dict, target_data_dict)` 返回 `edict(loss_metrics=...)`（`stage1.py:1025`、972），**零适配** |
+
+**为什么之前会误判「没有训练入口」**：我查的是 FineSplat 官方仓，确实没有 `Stage1Model` 的 trainer（22 处引用全是 eval / 冻结 base）。但**训练入口从来不在 FineSplat 仓，而在 MVP 仓**——`train_stage3.py:86-87` 是**反射式**建模型：
+
+```python
+module, class_name = config.model.class_name.rsplit(".", 1)
+MVP = importlib.import_module(module).__dict__[class_name]   # 任何 class 都能建
+```
+
+**这同时解释了「能评测不能训练」的假象**：两边都是反射加载，所以 B001 在哪都能被实例化；差别在于 FineSplat 的 trainer 硬编码只训 Stage-2，而 **MVP 的 trainer 训的就是它建出来的那个 class**。
+
+**配置键也对得上**：MVP `configs/train_stage3.yaml` 的 `model:` 段已有 `num_register_tokens=4 / head_dim=64 / inter_multi=4 / qk_norm=true / group_size=4 / patch_size=8 / in_channels=12 / gaussians`，覆盖 `Stage1Model.__init__` 所需的全部键（其余 `da_model_name / dim / stage` 走 `.get()` 默认值）。
+
+> ⚠️ **仍然必须做 step-0 对齐**（§4.1）：ckpt 结构相同**只证明能加载且能继续训**，不证明我们的新配置复现了 B001 的推理数值。且**不要复用 B001 的 `optimizer`/`lr_scheduler` 状态**——那会让 20K 步的日程接在 12 万步余弦尾巴上，学习率接近 0。**新建优化器与调度器**。
+
+### 7.1b 由此得到的 B001 训练配方（从 ckpt 反推，作 §5 填实的起点）
+
+| 项 | 实测值 | 来源 |
+|---|---|---|
+| 成功更新步数 | **120,000** | `param_update_step` |
+| 学习率 | **8e-06**（两组相同） | `param_groups[*].lr` / `base_lrs` |
+| betas | **(0.9, 0.95)** | `param_groups[*].betas` |
+| weight decay | **0.05**（decay 组）/ 0.0（nodecay 组） | `param_groups` |
+| scheduler | **cosine + warmup**（`last_epoch=120000`） | `lr_scheduler.lr_lambdas` 非空 → transformers 调度器 |
+| 可训练参数 | **162 组**（decay 80 / nodecay 82） | `optimizer.state` |
+| EMA | **有**，229 键全量 | `ema` 子字典 |
+
+> ⚠️ **这些是 B001 的原始配方，不是本轮 F2 的配方**。F2 是**增训**，步数与 lr 要按 §5 重新冻结（候选 20K / 5e-6 源自 MVP 经验，**未经 448 实测验证**）。**不得声称「沿用 B001 配方」**——我们只知道它训了 12 万步 @8e-6，不知道它的 batch / 视角数 / 数据清单。
+
 
 **另外两项已有结论，不需要重复劳动**：
 - **数据侧已完成**：`mvp/40/41/42` 与基模无关，**可直接复用**——90/90 相机转换、86/4/2 身份划分、`ue_eval_views.json` 冻结清单（含 sha256）、90 例体检（13 OK / 77 WARN / 0 FAIL）。**不重新随机抽测试集。**
@@ -506,7 +599,7 @@
 
 | 步 | 动作 | 完成标志 |
 |---|---|---|
-| 0-a | **确认 B001 是用什么 trainer 训出来的**（§7.1 B1） | 找到/写出 Stage-1 训练入口，且能与 `Stage1Model` 对接 |
+| 0-a | ~~确认 B001 是用什么 trainer 训出来的~~ **已解** | ✅ 结论：MVP `train_stage3.py`（§7.1a）。**改为：用 43a 派生配置，把 `class_name` 指向 `Stage1Model`** |
 | 0-b | **B001 上传蓝区**（§7.1 B2） | `sha256sum` = `60737843…7433` |
 | 0-c | **写 UE 榜评测器**（§7.1 B3） | 能用 B001 在 Cooper 4 例上出 F0 数（10 输入 + 2 未输入） |
 | 0-d | 数据侧复核 | 已有，`/data/sata/00950754/datasets/ue_20261208_91/` + 清单哈希对上 |
