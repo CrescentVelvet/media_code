@@ -85,17 +85,16 @@ if [ -z "$PY_BIN" ]; then
     hq_conda_ensure >/dev/null 2>&1 && _base="$(hq_conda_prefix 2>/dev/null)"
   fi
   if [ -n "$_base" ]; then
-    # base 与已知 env 一起试；finesplat 优先（已确认存在且带 numpy）
-    for _env in finesplat base; do
-      for _cand in "$_base/envs/$_env/bin/python" "$_base/bin/python"; do
-        if _hq_try_py "$_cand"; then
-          log "解释器: conda $_env → $PY_BIN"
-          break 2
-        fi
-      done
+    # finesplat 优先（已确认存在，且 torch 依赖 numpy → 必有 numpy）；
+    # 再退 base。**每个 env 只试自己的路径**，避免标注错乱。
+    for _cand in "$_base/envs/finesplat/bin/python" "$_base/bin/python"; do
+      if _hq_try_py "$_cand"; then
+        log "解释器: conda → $PY_BIN"
+        break
+      fi
     done
   fi
-  unset _base _env _cand
+  unset _base _cand
 fi
 
 # 3) 系统 python3 / python（可能缺 numpy）
