@@ -74,6 +74,17 @@ fi
 
 # conda 子命令完整输出落这里（避免 `| tail` 截断真实错误、且吞退出码）
 _cclog="${PROBE_LOG:-/tmp/hisi_b200_10_setup.log}"
+
+# ── conda create 的 channel（2026-12-11 定）─────────────────────────────
+# 黄区实测：**defaults（repo.anaconda.com）被拦** →
+#   CondaHTTPError: HTTP 000 CONNECTION FAILED for url
+#   https://repo.anaconda.com/pkgs/main/linux-64/current_repodata.json
+# 而 python 3.12 来自 **conda-forge**：04_p_gaps.sh:197 用
+#   `conda search -c conda-forge --override-channels "python=3.12"`
+# 实测拿到 PY312=3.12.9 → **conda-forge 可用**（03_p 那轮没测出来，以 04_p 为准）。
+# 所以 create 必须 `--override-channels -c conda-forge`，绕开 defaults。
+# ⚠️ nvidia channel 不提供 python，别拿它建 env。
+CONDA_CREATE_CH="${CONDA_CREATE_CH:-conda-forge}"
 MC_DIR="$(dirname "$SCRIPT_DIR")"          # media_code 根
 FS_DIR="$MC_DIR/finesplat"
 
@@ -182,18 +193,29 @@ if [ "${FORCE_RECREATE:-0}" = "1" ] && conda env list 2>/dev/null | awk '{print 
     conda env remove -n "$ENV_NAME" -y 2>&1 | tail -3 || die "删 env 失败"
 fi
 if ! conda env list 2>/dev/null | awk '{print $1}' | grep -qx "$ENV_NAME"; then
-    echo "  📦 conda create -n $ENV_NAME python=$PY_VER"
+    # ⚠️ 必须 --override-channels（2026-12-11 峰哥踩到）：
+    #    不加会解析 defaults（repo.anaconda.com），黄区实测**被拦**：
+    #      CondaHTTPError: HTTP 000 CONNECTION FAILED for url
+    #      https://repo.anaconda.com/pkgs/main/linux-64/current_repodata.json
+    #    探针实测 CH=nvidia（只有 nvidia 通；conda-forge/清华/阿里当时未通）。
+    #    ⚠️ 注意：这**不是代理问题** —— 上一轮输出里已有 proxyhk.huawei.com 的
+    #    InsecureRequestWarning，说明代理是通的；是 defaults 这个 host 不通。
+    echo "  📦 conda create -n $ENV_NAME python=$PY_VER  （channel: $CONDA_CREATE_CH）"
     # ⚠️ 两个坑（2026-12-11 峰哥踩到）：
     #   ① `2>&1 | tail -8` 会**截断真实错误**（贴回来的只是尾部，看不到根因）
     #   ② `| tail` **吞掉 conda 的退出码**，$? 恒为 tail 的 0 → 失败也可能被当成功
     #   改为：完整输出落日志，终端只回尾部；退出码用 PIPESTATUS[0] 取。
-    conda create -n "$ENV_NAME" "python=$PY_VER" -y --solver="$CONDA_SOLVER" > "$_cclog" 2>&1
+    conda create -n "$ENV_NAME" "python=$PY_VER" -y --solver="$CONDA_SOLVER" \
+        --override-channels -c "$CONDA_CREATE_CH" > "$_cclog" 2>&1
     _ccrc=$?
     tail -12 "$_cclog"
     if [ "$_ccrc" -ne 0 ]; then
         echo "     ── conda create 完整输出见 $_cclog（退出码 $_ccrc）──"
-        echo "     ── 可试：CONDA_SOLVER=libmamba bash 10_setup_env_2xplat.sh ──"
-        echo "     ── 其它可能：ToS 未接受（蓝区踩过）、代理证书、channel 不通 ──"
+        echo "     ── 若报 repo.anaconda.com CONNECTION FAILED：那是 defaults 被拦，"
+        echo "        已改用 -c $CONDA_CREATE_CH --override-channels；仍失败再试换 channel："
+        echo "        CONDA_CREATE_CH=tsinghua bash 10_setup_env_2xplat.sh"
+        echo "     ── 其它可能：ToS 未接受（蓝区踩过 CondaToSNonInteractiveError）──"
+        echo "     ── ⚠️ 一般不是代理问题：代理已生效（输出里有 proxyhk 的 InsecureRequestWarning）──"
         die "conda create 失败（退出码 $_ccrc）"
     fi
 else
