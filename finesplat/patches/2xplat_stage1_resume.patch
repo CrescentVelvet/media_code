@@ -1,31 +1,51 @@
 diff --git a/src/commands/train.py b/src/commands/train.py
-index cb2111c..e2d9e7a 100644
+index cb2111c..a791924 100644
 --- a/src/commands/train.py
 +++ b/src/commands/train.py
-@@ -250,7 +250,8 @@ def main() -> None:
+@@ -249,13 +249,21 @@ def main() -> None:
+ 
      ckpt_load_path = config.training.get("resume_ckpt", "") or config.training.checkpoint_dir
      reset_training_state = config.training.get("reset_training_state", False)
-     optimizer, lr_scheduler, cur_step, cur_param_step = auto_resume_job(
+-    optimizer, lr_scheduler, cur_step, cur_param_step = auto_resume_job(
 -        ckpt_load_path, model, optimizer, lr_scheduler, reset_training_state
++    optimizer, lr_scheduler, cur_step, cur_param_step, _ema_restored = auto_resume_job(
 +        ckpt_load_path, model, optimizer, lr_scheduler, reset_training_state,
 +        ema=ema,  # [stage1c] resume 时恢复 ckpt 内 EMA，不用当前 model 重建
      )
      dist.barrier()
  
+     start_step = cur_step
+-    update_ema(ema, model.module, decay=0)
++    # [stage1c-ema] 原实现无条件 `update_ema(ema, model.module, decay=0)`，
++    # 而 update_ema 公式是 `ema.mul_(decay).add_(model, alpha=1-decay)`，
++    # decay=0 → ema = model，**把 auto_resume_job 刚恢复的 EMA 全部覆盖**，
++    # 断点恢复与连续训练不一致（2026-12-11 审查指出，已用源码核实）。
++    if not _ema_restored:
++        update_ema(ema, model.module, decay=0)
++    else:
++        print_rank0("[stage1c-ema] EMA 已从 checkpoint 恢复，跳过 decay=0 覆盖")
+     model.train()
+     ema.eval()
+ 
 diff --git a/src/utils/training_utils.py b/src/utils/training_utils.py
-index e008c34..17bc758 100644
+index e008c34..40e56a9 100644
 --- a/src/utils/training_utils.py
 +++ b/src/utils/training_utils.py
-@@ -170,6 +170,7 @@ def auto_resume_job(
+@@ -170,7 +170,8 @@ def auto_resume_job(
      optimizer: torch.optim.Optimizer,
      lr_scheduler: torch.optim.lr_scheduler.LRScheduler,
      reset_training_state: bool,
+-) -> tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LRScheduler, int, int]:
 +    ema: "torch.nn.Module | None" = None,  # [stage1c] 传入则恢复 ckpt 内 EMA（仅 resume 情形）
- ) -> tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LRScheduler, int, int]:
++) -> tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LRScheduler, int, int, bool]:
      """Resume training from the latest checkpoint in the specified directory.
  
-@@ -189,15 +190,18 @@ def auto_resume_job(
+     Args:
+@@ -187,17 +188,21 @@ def auto_resume_job(
+     """
+     forward_pass_step = 0
      param_update_step = 0
++    ema_restored = False  # [stage1c-ema] 是否真的从 ckpt 恢复了 EMA
      all_ckpt_paths = find_checkpoints(load_path)
      if len(all_ckpt_paths) == 0:
 +        # [stage1c] 显式指定的初始化文件缺失必须终止（静默回退随机初始化会让 1-c
@@ -33,7 +53,8 @@ index e008c34..17bc758 100644
 +        if str(load_path).endswith(".pt"):
 +            raise RuntimeError(f"[stage1c] 指定的初始化 checkpoint 不存在: {load_path}")
          print_rank0(f"No checkpoint found in {load_path}, we will start from scratch")
-         return optimizer, lr_scheduler, forward_pass_step, param_update_step
+-        return optimizer, lr_scheduler, forward_pass_step, param_update_step
++        return optimizer, lr_scheduler, forward_pass_step, param_update_step, False
      try:
          ckpt_path = all_ckpt_paths[-1]
          checkpoint = torch.load(ckpt_path, map_location="cpu")
@@ -46,7 +67,7 @@ index e008c34..17bc758 100644
  
      if isinstance(model, DDP):
          status = model.module.load_state_dict(checkpoint['model'], strict=False)
-@@ -206,15 +210,18 @@ def auto_resume_job(
+@@ -206,17 +211,21 @@ def auto_resume_job(
      print_rank0(f"Loaded model from {os.path.abspath(ckpt_path)}, the status is {status}")
  
      if not reset_training_state:
@@ -59,6 +80,8 @@ index e008c34..17bc758 100644
 -        except:
 -            traceback.print_exc()
 -            print_rank0(f"Failed to load optimizer and lr_scheduler from {ckpt_path}")
+-
+-    return optimizer, lr_scheduler, forward_pass_step, param_update_step
 +        # [stage1c] 恢复不完整必须终止：optimizer/scheduler/步数/EMA 任一失败都会
 +        # 使断点恢复不等价于连续训练，不允许静默继续。
 +        optimizer.load_state_dict(checkpoint["optimizer"])
@@ -71,6 +94,9 @@ index e008c34..17bc758 100644
 +                raise RuntimeError(f"[stage1c] checkpoint 缺少 EMA 状态: {ckpt_path}")
 +            ema.load_state_dict(checkpoint["ema"])
 +            print_rank0(f"Resumed EMA from {ckpt_path}")
++            ema_restored = True
++
++    return optimizer, lr_scheduler, forward_pass_step, param_update_step, ema_restored
  
-     return optimizer, lr_scheduler, forward_pass_step, param_update_step
  
+ def save_checkpoint(

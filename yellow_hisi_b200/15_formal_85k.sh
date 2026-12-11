@@ -77,6 +77,9 @@ echo "## 0. 必填变量（batch 不给默认值，理由见头部）"
 : "${HISI_B200_BATCH:?❌ 请设置 HISI_B200_BATCH（每卡 batch；必须由 14 号冒烟实测决定，例：1 或 2）}"
 
 REPO_2X="$HISI_B200_CODE_ROOT/2Xplat"
+# ⚠️ 必须在生成 yaml 的 heredoc **之前** export —— heredoc 在 180+ 行，
+# 原先的 export 在 250+ 行会太晚（2026-12-11 实测顺序问题）。
+export HISI_B200_EXP448_REPO="$REPO_2X"
 SRC_CKPT="$HISI_B200_MODEL_DIR/stage1_224res.pt"
 MIG_CKPT="${HISI_B200_MIGRATED_CKPT:-$HISI_B200_MODEL_DIR/exp448/stage1_448_p8_gpp64.pt}"
 DATA_LIST="$HISI_B200_DATA_LIST"
@@ -185,7 +188,24 @@ def setk(t, key, val):
 txt = setk(txt, "data_path", f'"{data_list}"')
 txt = setk(txt, "mvp_weights_path", f'"{mig}"')
 txt = setk(txt, "checkpoint_dir", f'"{ckpt}"')
-txt = setk(txt, "api_key_path", '""')
+# 🔴 2026-12-11 审查指出、已用源码核实：官方 init_utils.py:216 是
+#    `assert os.path.exists(config.training.api_key_path)`，`""` 必然失败。
+#    这里写**实际路径**（13 号会确保该文件存在）。
+#    落点与 13_exp448_train.py::_ensure_api_keys 的默认一致：
+#      $HISI_B200_EXP448_REPO/src/configs/api_keys.yaml
+#    可用 HISI_B200_EXP448_API_KEYS 覆盖。
+# ⚠️ heredoc 里没有 `repo` 变量（参数走 sys.argv），所以从环境变量取仓根。
+import os as _os
+_repo = _os.environ.get("HISI_B200_EXP448_REPO", "")
+if not _repo:
+    print("❌ HISI_B200_EXP448_REPO 未设置，无法确定 api_keys.yaml 落点")
+    raise SystemExit(1)
+_akp = _os.environ.get(
+    "HISI_B200_EXP448_API_KEYS",
+    _os.path.join(_repo, "src", "configs", "api_keys.yaml"),
+)
+txt = setk(txt, "api_key_path", f'"{_akp}"')
+print(f"  🔑 api_key_path = {_akp}")
 txt = setk(txt, "class_name", '"src.commands.exp448_entry.KnownCameraTwoExpert"')
 # ⚠️ 只改 stop_steps，**train_steps 保持 120000**（cosine horizon 决定 lr 曲线形状）
 txt = setk(txt, "stop_steps", stop_steps)
@@ -194,12 +214,34 @@ txt = setk(txt, "batch_size_per_gpu", f"[{batch}]")
 if no_perc == "1":
     txt = setk(txt, "perceptual_loss_weight", "0.0")
 
+# 🔴 2026-12-11 审查指出、已用源码核实的坑：
+#    官方 train.py:250 是 `ckpt_load_path = resume_ckpt or checkpoint_dir`
+#    → resume_ckpt="" 时会 **fallback 到 checkpoint_dir**。
+#    所以「首次启动」若 checkpoint_dir 非空，仍会**误加载旧模型**
+#    （只重置 optimizer/scheduler/步数，model 权重是旧的），后续保存还会覆盖旧 ckpt。
+#    反过来 RESUME=1 指向空目录时，补丁允许从 step 0 开始，不算「恢复失败」。
+#    → 这里在**写 yaml 之前**就按目录实际内容判定，不合规直接停。
+import glob as _glob, os as _os
+_ckpts = sorted(_glob.glob(_os.path.join(ckpt, "*.pt")))
 if resume == "1":
-    # 断点恢复：读 checkpoint_dir 里最后一个 ckpt，恢复 optimizer/scheduler/EMA/步数
+    # 断点恢复：必须真的找到 ckpt，否则就是假恢复
+    if not _ckpts:
+        print(f"❌ HISI_B200_RESUME=1 但 {ckpt} 里没有 .pt —— 恢复失败，拒绝启动")
+        print("   → 想从零开始请设 HISI_B200_RESUME=0")
+        raise SystemExit(1)
+    print(f"  ♻️  断点恢复：找到 {len(_ckpts)} 个 ckpt，用最后一个 {_os.path.basename(_ckpts[-1])}")
     txt = setk(txt, "resume_ckpt", f'"{ckpt}"')
     txt = setk(txt, "reset_training_state", "false")
 else:
-    # 首次启动：resume_ckpt 留空 → 走空目录 → "No checkpoint found" → 步数从 0
+    # 首次启动：checkpoint_dir 必须为空 —— 否则 fallback 会误加载旧模型
+    if _ckpts:
+        print(f"❌ HISI_B200_RESUME=0（首次启动）但 {ckpt} 已有 {len(_ckpts)} 个 .pt：")
+        for _c in _ckpts[:5]:
+            print(f"     {_os.path.basename(_c)}")
+        print("   → 官方 `resume_ckpt or checkpoint_dir` 会 fallback 到该目录，**误加载旧模型**并可能覆盖")
+        print("   → 要接着跑请设 HISI_B200_RESUME=1；要从零开始请先清空该目录或换新目录")
+        raise SystemExit(1)
+    print(f"  🆕 首次启动：{ckpt} 为空，步数从 0")
     # ⚠️ 不能指向迁移产物：auto_resume_job 读 checkpoint['model']，迁移产物只有 ema
     txt = setk(txt, "resume_ckpt", '""')
     txt = setk(txt, "reset_training_state", "true")
@@ -238,7 +280,6 @@ echo "  CUDA_VISIBLE_DEVICES=$GPUS  nproc=$NPROC  batch/gpu=$BATCH  stop=$STOP_S
 echo "  ⚠️ 预计跑数小时到数天（按 14 号实测 s/step 推算）"
 
 export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-10.0}"
-export HISI_B200_EXP448_REPO="$REPO_2X"
 export WANDB_MODE=offline
 export WANDB_SILENT=true
 export CUDA_VISIBLE_DEVICES="$GPUS"

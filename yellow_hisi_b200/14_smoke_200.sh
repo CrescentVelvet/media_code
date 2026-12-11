@@ -73,6 +73,9 @@ echo "## 0. 必填变量与前置"
 : "${HISI_B200_DATA_LIST:?❌ 请设置 HISI_B200_DATA_LIST（相机 json 绝对路径清单；13 号门 3 已验格式）}"
 
 REPO_2X="$HISI_B200_CODE_ROOT/2Xplat"
+# ⚠️ 必须在生成 yaml 的 heredoc **之前** export —— heredoc 在 180+ 行，
+# 原先的 export 在 250+ 行会太晚（2026-12-11 实测顺序问题）。
+export HISI_B200_EXP448_REPO="$REPO_2X"
 SRC_CKPT="$HISI_B200_MODEL_DIR/stage1_224res.pt"
 MIG_CKPT="${HISI_B200_MIGRATED_CKPT:-$HISI_B200_MODEL_DIR/exp448/stage1_448_p8_gpp64.pt}"
 DATA_LIST="$HISI_B200_DATA_LIST"
@@ -181,7 +184,24 @@ def setk(t, key, val):
 txt = setk(txt, "data_path", f'"{data_list}"')
 txt = setk(txt, "mvp_weights_path", f'"{mig}"')
 txt = setk(txt, "checkpoint_dir", f'"{ckpt}"')
-txt = setk(txt, "api_key_path", '""')          # 13_exp448_train.py 会建占位
+# 🔴 2026-12-11 审查指出、已用源码核实：官方 init_utils.py:216 是
+#    `assert os.path.exists(config.training.api_key_path)`，`""` 必然失败。
+#    这里写**实际路径**（13 号会确保该文件存在）。
+#    落点与 13_exp448_train.py::_ensure_api_keys 的默认一致：
+#      $HISI_B200_EXP448_REPO/src/configs/api_keys.yaml
+#    可用 HISI_B200_EXP448_API_KEYS 覆盖。
+# ⚠️ heredoc 里没有 `repo` 变量（参数走 sys.argv），所以从环境变量取仓根。
+import os as _os
+_repo = _os.environ.get("HISI_B200_EXP448_REPO", "")
+if not _repo:
+    print("❌ HISI_B200_EXP448_REPO 未设置，无法确定 api_keys.yaml 落点")
+    raise SystemExit(1)
+_akp = _os.environ.get(
+    "HISI_B200_EXP448_API_KEYS",
+    _os.path.join(_repo, "src", "configs", "api_keys.yaml"),
+)
+txt = setk(txt, "api_key_path", f'"{_akp}"')
+print(f"  🔑 api_key_path = {_akp}")
 # class_name 必须是注册后的薄壳（13 号会打印这个值）
 txt = setk(txt, "class_name", '"src.commands.exp448_entry.KnownCameraTwoExpert"')
 # 冒烟：stop_steps 压到 STEPS；**train_steps 保持 120000**
@@ -235,7 +255,6 @@ echo "  ⚠️ 官方 init_wandb_and_backup 会 dump config + 备份 src/utils/ 
 
 # 环境：钉 arch（gsplat 已编好，这里只是防 JIT 二次编译用错架构）
 export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-10.0}"
-export HISI_B200_EXP448_REPO="$REPO_2X"
 # ⚠️ 上行被阻断 → 必须 offline（13 号也会 setdefault，这里显式设，双保险）
 export WANDB_MODE=offline
 export WANDB_SILENT=true

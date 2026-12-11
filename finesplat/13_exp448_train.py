@@ -139,7 +139,19 @@ def main() -> int:
     # ── 2. api_keys.yaml（官方两条 assert）──
     if known.api_keys:
         os.environ["HISI_B200_EXP448_API_KEYS"] = known.api_keys
-    _ensure_api_keys(repo)
+    # 🔴 2026-12-11 审查指出、已用源码核实的坑：
+    #    官方 init_utils.py:216-218 是 `assert os.path.exists(config.training.api_key_path)`，
+    #    而 14/15 号把 api_key_path 写成 `""` → `os.path.exists("")` 恒为 False → 必失败。
+    #    原实现只调 `_ensure_api_keys(repo)` 却**丢弃返回值**，配置里仍是空串。
+    #    这里把实际路径写进 config（通过环境变量传给 14/15 号的 yaml 生成，
+    #    同时打印出来便于核对）。
+    _api_keys_path = _ensure_api_keys(repo)
+    if not _api_keys_path or not os.path.isfile(_api_keys_path):
+        print(f"❌ api_keys.yaml 路径无效: {_api_keys_path!r}")
+        return 1
+    os.environ["HISI_B200_EXP448_API_KEYS"] = _api_keys_path
+    print(f"🔑 api_keys.yaml 就绪: {_api_keys_path}")
+    print("   ⚠️ yaml 里的 api_key_path 必须指向它（见 14/15 号），否则官方 assert 失败")
 
     # ── 3. 注册薄壳类，让 class_name 能指向它 ──
     reg = _load_reg()
