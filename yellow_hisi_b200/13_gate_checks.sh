@@ -133,8 +133,11 @@ else
     echo "  ⏭️  产物已存在，只核验（不覆盖）：$MIG_CKPT ($(du -h "$MIG_CKPT" 2>/dev/null | cut -f1))"
 fi
 
-echo "  🔍 --verify 逐键核验"
-python "$FS_DIR/10_migrate_stage1_p4_to_p8.py" --verify "$MIG_CKPT" || die "门 1 失败：迁移产物核验不过"
+echo "  🔍 --verify 逐键核验（**必须带 --src**：要与源重算的期望值逐位比）"
+# ⚠️ 2026-12-11 审查项 5 后 verify 已改：不给 --src 会直接失败
+#    （只查形状会放过错误的复制方式 —— 旧版正是这样放过了 tile/repeat_interleave 的差异）。
+python "$FS_DIR/10_migrate_stage1_p4_to_p8.py" --verify "$MIG_CKPT" --src "$SRC_CKPT" \
+    || die "门 1 失败：迁移产物核验不过（看上面是形状/期望值/外观键哪一项）"
 
 echo
 echo "  🔍 源 ckpt 与迁移产物的键数对账"
