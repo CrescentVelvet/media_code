@@ -261,8 +261,15 @@ echo "  训练退出码 = $_RC   墙钟 = $((_T1 - _T0)) 秒 = $(awk -v s=$((_T1
 echo
 echo "## 4. FORMAL 汇总"
 hr
-GMEM=$(awk -F',' 'NR>1 && $1+0>=1 {gsub(/ /,"",$NF); if ($NF+0>m) m=$NF+0} END{print m}' \
-       "$DMON_CSV" 2>/dev/null)
+# 🔴 2026-12-11 实测纠正（同 14 号）：dmon 输出**空格分隔**不是逗号，
+#    且最后一列是 ccpm（值可能是 `-`）；显存是 **fb 列（第 8 列）**。
+#    原 `awk -F','` 取 `$NF` 实测得到 0 → 「低于容量 60% 就增大 batch」会失真。
+GMEM=$(awk '
+  /^#/ { next }
+  NF < 8 { next }
+  { fb=$8; gsub(/ /,"",fb); if (fb ~ /^[0-9]+$/ && fb+0>m) m=fb+0 }
+  END { if (m>0) print m }
+' "$DMON_CSV" 2>/dev/null)
 echo "  显存峰值(dmon) = ${GMEM:-取不到} MiB"
 echo "  实际跑到的步数:"
 grep -oE 'Forward step: *[0-9]+' "$LOG" 2>/dev/null | tail -1 | sed 's/^/     /' \
