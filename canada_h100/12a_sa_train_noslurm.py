@@ -16,6 +16,7 @@
   SPLATANYTHING_MODEL_DIR。原 SA_* 环境变量仍可传；显式命令行参数优先。
 """
 import argparse
+import base64
 import os
 import signal
 import socket
@@ -123,12 +124,28 @@ def build_probe(source_part, py, activate, gpu_ids):
         'print("  🔧 torch : %s" % torch.__version__)',
     ]
     if gpu_ids:
+        # 诊断分支用 base64 传多行代码：exec 的字符串参数含引号，
+        # 放在 shell 单引号串里会被截断（实测报 syntax error near '('）。
+        diag = (
+            "import os\n"
+            'print("  ── 诊断 ──")\n'
+            'print("  CVD           : %r" % os.environ.get("CUDA_VISIBLE_DEVICES"))\n'
+            'print("  /dev/nvidia0  : %s" % os.path.exists("/dev/nvidia0"))\n'
+            'print("  /dev/nvidiactl: %s" % os.path.exists("/dev/nvidiactl"))\n'
+            'os.system("nvidia-smi -L 2>&1 | head -3")\n'
+            "sys.exit(99)\n"
+        )
+        diag_b64 = base64.b64encode(diag.encode("utf-8")).decode("ascii")
         checks += [
             "n = torch.cuda.device_count()",
             'ok = torch.cuda.is_available() and n >= %d' % len(gpu_ids),
             'print("  🎮 CUDA  : avail=%s count=%d（需要 ' + str(len(gpu_ids))
             + '）" % (torch.cuda.is_available(), n))',
-            "sys.exit(0 if ok else 99)",
+            # 失败时把现场环境打出来：NVML 失效与 CVD 被污染的签名不同，
+            # 不打现场就只能靠猜（历史上这个错被误判成 gsplat 编译问题）。
+            # 用 and 短路而非 if：'; ' 后面不能直接跟 if 复合语句（SyntaxError）。
+            'ok or exec(__import__("base64").b64decode("%s").decode("utf-8"))'
+            % diag_b64,
         ]
     code = "; ".join(checks)
     return ("%s"
