@@ -844,6 +844,22 @@ bash yellow_hisi_b200/06_p_transforms.sh
 | **`RAW_OPENGL`** | 原生 OpenGL c2w（DL3DV 官方格式） | ✅ 直接用（与蓝区 H100 对拍过的口径相同） |
 | **`ALREADY_OPENCV`** | **已转 OpenCV** | 🔴 **不能用** —— 会多乘一次 C，相机全反 |
 
+
+**全部字段**：
+
+| 字段 | 含义 | 我要看的 |
+|---|---|---|
+| `NS=` | 抽样场景数 | > 0，否则看 `FAIL=` |
+| **`CONV=`** | **是否已转 OpenCV** | **`RAW_OPENGL` ✅ / `ALREADY_OPENCV` 🔴** |
+| `M23=` | 与 23 号口径一致的场景数 | 原生 OpenGL 时应全为 M23 |
+| `DIFF=` | 口径不同的场景数 | 🔴 > 0 则不能直接转 |
+| `BEST=` | 判定出的换基 | `A4@T@C` ✅ |
+| `AT=` | `applied_transform` 存在性 | `present`（用 A4）/ `absent` |
+| `SC=` | `transforms.w` ÷ 实际图片宽 | `23c --scale` 必须显式给这个值 |
+| `KIND=` | 判据失效类型（**不是数据有问题**） | `forward_shot` / `ambiguous` |
+| `W=` | 警告码 | `DIFF_FROM_23` / `REFL`（det<0）/ `SCALE_NONINT` / `NO_IMG_DIR` |
+| `FAIL=` | 硬失败 | `no_data_root` / `no_transforms` / `parse_error` |
+
 **判定原理**：枚举 4 种换基组合打分，**按拍摄方式选判据**（两者互补）：
 
 | 拍摄方式 | 识别（PCA 第一主成分方差占比） | 判据 |
