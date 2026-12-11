@@ -82,9 +82,20 @@ _cclog="${PROBE_LOG:-/tmp/hisi_b200_10_setup.log}"
 # 而 python 3.12 来自 **conda-forge**：04_p_gaps.sh:197 用
 #   `conda search -c conda-forge --override-channels "python=3.12"`
 # 实测拿到 PY312=3.12.9 → **conda-forge 可用**（03_p 那轮没测出来，以 04_p 为准）。
-# 所以 create 必须 `--override-channels -c conda-forge`，绕开 defaults。
+# 所以 create 必须 `--override-channels -c <channel>`，绕开 defaults。
 # ⚠️ nvidia channel 不提供 python，别拿它建 env。
-CONDA_CREATE_CH="${CONDA_CREATE_CH:-conda-forge}"
+#
+# 峰哥的 conda config（2026-12-11 贴回）实测为：
+#   channels:
+#     https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud/conda-forge
+#     https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/main
+#     https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/r
+#     defaults                      ← 就是它导致 HTTP 000
+# → **清华 conda-forge 镜像是峰哥自己配的**，境内更快更稳，默认用它。
+# ⚠️ 注意 `-c conda-forge`（标签）会经 channel_alias 解析到
+#    conda.anaconda.org，**不是**清华镜像；`--override-channels` 也不会用上面配的 URL。
+#    要用清华必须写**完整 URL**。
+CONDA_CREATE_CH="${CONDA_CREATE_CH:-https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud/conda-forge}"
 MC_DIR="$(dirname "$SCRIPT_DIR")"          # media_code 根
 FS_DIR="$MC_DIR/finesplat"
 
@@ -212,8 +223,9 @@ if ! conda env list 2>/dev/null | awk '{print $1}' | grep -qx "$ENV_NAME"; then
     if [ "$_ccrc" -ne 0 ]; then
         echo "     ── conda create 完整输出见 $_cclog（退出码 $_ccrc）──"
         echo "     ── 若报 repo.anaconda.com CONNECTION FAILED：那是 defaults 被拦，"
-        echo "        已改用 -c $CONDA_CREATE_CH --override-channels；仍失败再试换 channel："
-        echo "        CONDA_CREATE_CH=tsinghua bash 10_setup_env_2xplat.sh"
+        echo "        已改用 -c <清华 conda-forge 镜像> --override-channels。"
+        echo "     ── 仍失败可换（直连，04_p 用它成功查到 PY312=3.12.9）："
+        echo "        CONDA_CREATE_CH=conda-forge bash 10_setup_env_2xplat.sh"
         echo "     ── 其它可能：ToS 未接受（蓝区踩过 CondaToSNonInteractiveError）──"
         echo "     ── ⚠️ 一般不是代理问题：代理已生效（输出里有 proxyhk 的 InsecureRequestWarning）──"
         die "conda create 失败（退出码 $_ccrc）"
