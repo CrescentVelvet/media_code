@@ -233,9 +233,31 @@ echo
 echo "## 2. 显存采样器（dmon，5 秒一采）"
 # nvidia-smi dmon 的 hbm 列是 MiB；只采我们用的卡
 DMON_CSV="$DMON_DIR/smoke_$(date +%Y%m%d_%H%M).csv"
-nvidia-smi dmon -s um -d 5 -f "$DMON_CSV" -i "$GPUS" >/dev/null 2>&1 &
+# 🔴 2026-12-11 实测「显存峰值 = 取不到」—— 原实现把 dmon 的 stderr 丢进 /dev/null，
+#    失败时完全看不出原因。且 `-s um` 是按 H100 经验写的，**B200 的列可能不同**
+#    （HBM3e 可能报 hbm 而非 fb），写死 $8 会取到非数字。
+#
+# 改为：① 错误落文件 ② 启动后自检表头 ③ **按表头动态定位显存列**（不写死列号）
+#       ④ 失败时给出可手工执行的诊断命令，而不是只报「取不到」
+DMON_ERR="$DMON_DIR/dmon_err_$(date +%Y%m%d_%H%M).txt"
+nvidia-smi dmon -s um -d 5 -f "$DMON_CSV" -i "$GPUS" >"$DMON_ERR" 2>&1 &
 DMON_PID=$!
 echo "  dmon PID=$DMON_PID → $DMON_CSV"
+sleep 6
+# ── 自检：dmon 是否真活着 + 表头长什么样 ──
+if ! kill -0 "$DMON_PID" 2>/dev/null; then
+    bad "dmon 启动后立刻退出了（显存采样不可用）"
+    echo "     stderr:"; sed 's/^/       /' "$DMON_ERR" 2>/dev/null | head -8
+    echo "     → 手工诊断：nvidia-smi dmon -s um -c 1 2>&1 | head -6"
+    echo "     → 若 dmon 不可用，14 号会改用训练日志里的 torch 显存统计（见汇总 §4）"
+    DMON_OK=0
+else
+    DMON_OK=1
+    echo "  dmon 表头:"
+    grep '^#' "$DMON_CSV" 2>/dev/null | head -2 | sed 's/^/     /'
+    _hdr=$(grep -m1 '^# *gpu' "$DMON_CSV" 2>/dev/null || true)
+    [ -z "$_hdr" ] && warn "采样文件里没有表头行，显存列定位可能失败"
+fi
 # ⚠️ 退出时必须收掉采样器，否则会一直挂着
 cleanup() {
     if [ -n "${DMON_PID:-}" ] && kill -0 "$DMON_PID" 2>/dev/null; then
@@ -292,14 +314,53 @@ hr
 #   ③ 显存是 **fb 列**（第 8 列），bar1 是第 9 列（那是 BAR1 空间，不是显存占用）。
 #   另：.csv 扩展名不会改变 dmon 的输出格式。
 #   改为：跳过 `#` 开头行，按空白分列取 fb 所在列（用表头动态定位，不写死列号）。
+# 🔴 2026-12-11 实测「取不到」后重写：按**表头动态定位**显存列，不写死 $8。
+#   H100 的 `dmon -s um` 表头是 `gpu sm mem enc dec jpg ofa fb bar1 ccpm`，
+#   B200（HBM3e）可能不同（hbm / 缺列 / 列序变）。所以：
+#     ① 先从表头找显存列名（fb / hbm / mem_used 之类）
+#     ② 找不到就**报出实际表头**让人判断，而不是静默返回空
+# 🔴 **表头第一列是 `#`，数据行没有** —— 表头比数据行多一列，列号会错位 1！
+#   实测：表头 `# gpu sm mem enc dec jpg ofa fb bar1 ccpm` 里 fb 是第 9 列，
+#   但数据行 `0 25 15 0 0 0 0 1956 32739 -` 的显存（1956）在第 8 列。
+#   **原实现写死 $8 恰好对 H100 侥幸正确，但一旦列序变就取到 bar1**（32739）。
+#   修法：表头定位到 col 后，**数据行取 col-1**（剥掉表头的 `#`）。
 GMEM=$(awk '
-  /^#/ { next }                       # 注释/表头行
-  NF < 8 { next }                     # 列不够（异常行）跳过
-  { for (i=1;i<=NF;i++) if ($i ~ /^[0-9]+$/) last=$i }   # 兜底用
-  { fb=$8; gsub(/ /,"",fb); if (fb ~ /^[0-9]+$/ && fb+0>m) m=fb+0 }
+  /^# *gpu/ {                       # 表头行：定位显存列名
+    for (i=1;i<=NF;i++) {
+      c=tolower($i)
+      if (c=="fb" || c=="hbm" || c=="mem_used") { col=i-1; break }   # −1：表头多一个 #
+    }
+    next
+  }
+  /^#/ { next }                     # 其它注释行（单位行等）
+  col<=0 { next }                   # 没定位到列
+  NF < col { next }
+  { v=$col; gsub(/ /,"",v); if (v ~ /^[0-9]+$/ && v+0>m) m=v+0 }
   END { if (m>0) print m }
 ' "$DMON_CSV" 2>/dev/null)
-echo "  ① 显存峰值(dmon fb 列最大) = ${GMEM:-取不到} MiB"
+
+if [ -z "${GMEM:-}" ]; then
+    bad "显存峰值**取不到**（dmon 采样失效）"
+    echo "     采样文件: $DMON_CSV"
+    if [ -f "$DMON_CSV" ]; then
+        echo "     文件大小: $(stat -c %s "$DMON_CSV" 2>/dev/null) 字节，行数 $(wc -l < "$DMON_CSV" 2>/dev/null)"
+        echo "     实际表头与首行:"
+        head -4 "$DMON_CSV" 2>/dev/null | sed 's/^/       /'
+    else
+        echo "     ❌ 文件不存在 —— dmon 根本没写出东西"
+    fi
+    [ -s "$DMON_ERR" ] && { echo "     dmon stderr:"; sed 's/^/       /' "$DMON_ERR" | head -6; }
+    echo "     → 手工诊断：nvidia-smi dmon -s um -c 1 2>&1 | head -6"
+    echo "     → 换用法试：nvidia-smi --query-gpu=index,memory.used --format=csv -l 5"
+    echo "     → 改用训练日志里的 torch 显存统计（下面 §4b）"
+else
+    echo "  ① 显存峰值(dmon 显存列最大) = $GMEM MiB"
+    awk -v m="$GMEM" 'BEGIN{printf "     ≈ %.1f GiB / 卡（192 GB 标称，HGX 实配约 180 GB）\n", m/1024}'
+    awk -v m="$GMEM" 'BEGIN{
+      if (m*2 < 175*1024) printf "     ✅ batch 翻倍预估 %.1f GiB < 175 GB，可试 HISI_B200_SMOKE_BATCH=2\n", m*2/1024
+      else printf "     ⚠️ batch 翻倍预估 %.1f GiB ≥ 175 GB，**不要**加 batch\n", m*2/1024
+    }'
+fi
 [ -n "${GMEM:-}" ] && awk -v m="$GMEM" 'BEGIN{printf "     ≈ %.1f GiB / 卡（192 GB 标称，HGX 实配约 180 GB）\n", m/1024}'
 
 # ② s/step：官方 log_to_console 打 "Iter time: X.XXs"
