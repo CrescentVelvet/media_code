@@ -92,6 +92,24 @@
 #
 #   HF_ENDPOINT=https://hf-mirror.com 可选（境外源不通时用镜像）。
 #   SKIP_WEIGHTS=1 只打补丁不下权重。
+#
+# ════════════════════════════════════════════════════════════════
+# ✅ 可以与 10 号并行（PATCH_ONLY=1）
+# ════════════════════════════════════════════════════════════════
+#   10 号要跑很久（conda 建 env + 编 gsplat 10~40 分钟）。它跑的时候本脚本
+#   **可以同时跑补丁段** —— 依据：
+#     · 2Xplat 仓已由 05_p_stage.sh 归位（10 号的 clone 段会跳过它）
+#     · 打补丁是纯 `git apply`，**不需要 python / 不需要 conda env**
+#     · 10 号只在「仓不存在时」才 clone，已存在就 `⏭️ 跳过`
+#   ⚠️ 但**权重下载段需要 env**（`hf` CLI / huggingface_hub），
+#      所以并行时用 PATCH_ONLY=1 只跑补丁，权重等 10 号完了再补：
+#        PATCH_ONLY=1 bash yellow_hisi_b200/11_fetch_repos_weights.sh
+#      之后 10 号完成，再跑一次（幂等，补丁会跳过，只补权重）：
+#        bash yellow_hisi_b200/11_fetch_repos_weights.sh
+#
+#   ⚠️ 两者都会写 2Xplat 仓，但**写的是不同文件**：
+#      10 号只在仓不存在时 clone；本脚本只改 4 个源文件（git apply）。
+#      不存在竞争条件。
 set -o pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -218,7 +236,11 @@ echo "## 2. 下载 FineSplat Stage-1 权重"
 # （finesplat/01_download_models.sh 的 WITH_TRAIN=1 分支就是它）
 CKPT="$MODEL_DIR/stage1_224res.pt"
 
-if [ "${SKIP_WEIGHTS:-0}" = "1" ]; then
+if [ "${PATCH_ONLY:-0}" = "1" ]; then
+    warn "PATCH_ONLY=1 → 只打补丁，跳过权重下载与 VGG19（10 号并行模式）"
+    echo "     → 10 号跑完后重跑本脚本（幂等）补权重："
+    echo "         bash yellow_hisi_b200/11_fetch_repos_weights.sh"
+elif [ "${SKIP_WEIGHTS:-0}" = "1" ]; then
     warn "SKIP_WEIGHTS=1 → 跳过权重下载"
 else
     # 原来写成 `if command -v conda` → 没预先 source 时整块跳过、静默不激活。
@@ -274,7 +296,9 @@ echo "## 3. VGG19 感知损失权重（perceptual_loss_weight=0.2 的隐式依�
 MAT="$REPO_2X/pretrained_weights/imagenet-vgg-verydeep-19.mat"
 MAT_URL="https://www.vlfeat.org/matconvnet/models/imagenet-vgg-verydeep-19.mat"
 
-if [ "${SKIP_WEIGHTS:-0}" = "1" ]; then
+if [ "${PATCH_ONLY:-0}" = "1" ]; then
+    warn "PATCH_ONLY=1 → 跳过 VGG19（10 号并行模式；05_p_stage 已归位则无需重下）"
+elif [ "${SKIP_WEIGHTS:-0}" = "1" ]; then
     warn "SKIP_WEIGHTS=1 → 跳过 VGG19 权重"
 elif [ -f "$MAT" ] && [ "$(stat -c %s "$MAT" 2>/dev/null || echo 0)" -gt 100000000 ]; then
     ok "已存在 $MAT ($(du -h "$MAT" 2>/dev/null | cut -f1))"
@@ -335,6 +359,16 @@ fi
 # ════════════════════════════════════════════════════════════
 echo
 hr
+if [ "${PATCH_ONLY:-0}" = "1" ]; then
+    echo "🎉 HISI_B200_PATCH_DONE（并行模式：只打了补丁）"
+    echo
+    echo "下一步："
+    echo "  1) 等 10 号跑完（建 env + 编 gsplat）"
+    echo "  2) 重跑本脚本补权重与 VGG19（幂等，补丁会跳过）："
+    echo "       bash yellow_hisi_b200/11_fetch_repos_weights.sh"
+    echo "  3) bash yellow_hisi_b200/12_verify_env.sh"
+    exit 0
+fi
 echo "🎉 HISI_B200_FETCH_DONE"
 echo
 echo "下一步："
