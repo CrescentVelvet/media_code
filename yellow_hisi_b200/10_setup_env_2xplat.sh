@@ -83,6 +83,7 @@ _cclog="${PROBE_LOG:-/tmp/hisi_b200_10_setup.log}"
 #   `conda search -c conda-forge --override-channels "python=3.12"`
 # 实测拿到 PY312=3.12.9 → **conda-forge 可用**（03_p 那轮没测出来，以 04_p 为准）。
 # 所以 create 必须 `--override-channels -c <channel>`，绕开 defaults。
+# （install 步也复用这个变量装 gxx_linux-64，命名沿用但语义是「conda-forge 镜像」）
 # ⚠️ nvidia channel 不提供 python，别拿它建 env。
 #
 # 峰哥的 conda config（2026-12-11 贴回）实测为：
@@ -253,7 +254,14 @@ else
     # --override-channels：不加会解析 defaults（repo.anaconda.com），
     # 未接受 ToS 的机器会 CondaToSNonInteractiveError 直接退出（蓝区 16 号踩过）。
     # 同 conda create：完整输出落日志，退出码别被 `| tail` 吞（否则失败也看不出原因）
-    conda install -p "$ENV_PREFIX" -y --solver="$CONDA_SOLVER" --override-channels -c nvidia -c conda-forge \
+    # ⚠️ channel 组合（2026-12-11 实测核实，**不是照搬 create 的做法**）：
+    #   · cuda-nvcc / cuda-cudart-dev → **nvidia 官方**（`-c nvidia` 标签走 conda.anaconda.org）
+    #     清华**没有** nvidia 镜像（实测 404，试过 cloud/nvidia、pkgs/nvidia、cloud/nvidia-cuda）
+    #     → 只能直连；03_p 实测 CH=nvidia 通，本机 HTTP 206 复核过。
+    #   · gxx_linux-64 → **conda-forge**，用清华镜像完整 URL（比直连快）
+    #   ⚠️ 不要把 nvidia 也换成清华 URL —— 会 404。
+    conda install -p "$ENV_PREFIX" -y --solver="$CONDA_SOLVER" --override-channels \
+        -c nvidia -c "$CONDA_CREATE_CH" \
         "cuda-nvcc=$CUDA_NVCC_VER" "cuda-cudart-dev=$CUDA_NVCC_VER" \
         "gxx_linux-64=$GXX_VER" > "$_cclog" 2>&1
     _cci=$?
