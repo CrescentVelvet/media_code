@@ -39,15 +39,50 @@ def main() -> int:
     ap.add_argument("--src", required=True, help="原始 mvp.pt（顶层只有 ema）")
     ap.add_argument("--dst", required=True, help="输出初始化 ckpt")
     ap.add_argument("--force", action="store_true", help="覆盖已存在的 dst")
+    ap.add_argument("--expect-src-sha256", default=None,
+                    help="若给出，源文件 sha256 必须等于此值（锁定权重版本）")
     args = ap.parse_args()
 
     if not os.path.isfile(args.src):
         print(f"❌ 源文件不存在: {args.src}", file=sys.stderr)
         return 2
+
+    src_sha = sha256(args.src)
+    print(f"源 sha256 {src_sha}")
+    if args.expect_src_sha256 and src_sha != args.expect_src_sha256:
+        print(f"❌ 源权重哈希不符：期望 {args.expect_src_sha256} 实际 {src_sha}", file=sys.stderr)
+        return 3
+
+    # ---- 复用前必须核对来源（原实现只判「文件存在」就 return 0）----
+    # 风险：换过 MVP_WEIGHT 或改过源权重后，旧的 INIT_CKPT 会被静默复用，
+    #       三臂初始化不一致 -> A2−A0 / A2−A1 的差值失去意义。
     if os.path.exists(args.dst) and not args.force:
-        print(f"✅ 已存在，跳过（--force 覆盖）: {args.dst}")
-        print(f"   sha256 {sha256(args.dst)}")
-        return 0
+        try:
+            old = torch.load(args.dst, map_location="cpu", weights_only=False)
+        except Exception as e:                                    # noqa: BLE001
+            print(f"⚠️ 已存在的 dst 无法解析，将重建：{e}")
+            old = None
+        if isinstance(old, dict):
+            prov = old.get("_provenance", {}) or {}
+            old_sha = prov.get("src_sha256")
+            old_field = prov.get("src_field")
+            old_numel = prov.get("n_numel")
+            issues = []
+            if old_sha != src_sha:
+                issues.append(f"来源权重不符：文件内 {old_sha} ≠ 当前源 {src_sha}")
+            if old_field not in ("ema", "model"):
+                issues.append(f"来源字段缺失/异常：{old_field!r}")
+            if issues:
+                print("❌ 已存在的初始化 ckpt 与本次源不一致，拒绝复用（消除三臂初始化漂移）：")
+                for i in issues:
+                    print("   - " + i)
+                print(f"   文件: {args.dst}")
+                print("   处理：确认 MVP_WEIGHT 后加 --force 重建，或换个 --dst 路径")
+                return 4
+            print(f"✅ 已存在且来源一致，跳过: {args.dst}")
+            print(f"   src_sha256 {old_sha} / 字段 {old_field} / {old_numel:,} 参数")
+            return 0
+        print("⚠️ 已存在的 dst 不是预期结构，将重建")
 
     ckpt = torch.load(args.src, map_location="cpu", weights_only=False)
     if not isinstance(ckpt, dict):
@@ -57,19 +92,19 @@ def main() -> int:
     keys = sorted(ckpt.keys())
     print(f"源顶层 key: {keys}")
 
-    if "model" in ckpt and "ema" in ckpt:
-        # 已是训练 ckpt 结构，只需确认可用
-        src_sd = ckpt["model"]
-        src_name = "model"
-    elif "ema" in ckpt:
-        src_sd = ckpt["ema"]
-        src_name = "ema"
+    # 字段优先级（§4.1：A0 推理口径用 EMA，A0/A1/A2 初始化必须同源）：
+    #   官方 mvp.pt 只有 ['ema']，但若源里同时有 model 与 ema，**必须取 ema**。
+    #   原实现先判 "model" in ckpt -> 会静默选中 model，与 A0 评测用的 EMA 不是同一份，
+    #   直接破坏三臂可比性。
+    if "ema" in ckpt:
+        src_sd, src_name = ckpt["ema"], "ema"
     elif "model" in ckpt:
-        src_sd = ckpt["model"]
-        src_name = "model"
+        src_sd, src_name = ckpt["model"], "model"
     else:
         print(f"❌ 找不到 model/ema 任一 key，顶层为 {keys}", file=sys.stderr)
         return 3
+    if src_name == "model" and "ema" in ckpt:
+        print("  ⚠️ 意外：同时存在 ema 却选了 model（不应发生，请检查上面的分支）")
 
     if not isinstance(src_sd, dict) or not src_sd:
         print("❌ 取出的 state_dict 非法", file=sys.stderr)

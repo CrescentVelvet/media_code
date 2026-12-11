@@ -28,7 +28,16 @@ source "$SCRIPT_DIR/_env.sh"
 ARM="${ARM:-a2}"
 MODE="${MODE:-first}"
 NPROC="${NPROC:-8}"
-STOP_STEPS="${STOP_STEPS:-100}"
+# stop_steps 默认值按模式区分（原来统一 100 会让"正式 first 训练"只跑 100 步就
+# 正常退出并打印成功 —— 等于把阶段完成误报成正式完成）：
+#   smoke  -> 100（工程冒烟的固定终点）
+#   first/resume -> 0（跑满 train_steps=20000；分段时由调用方显式传 STOP_STEPS）
+if [ -z "${STOP_STEPS:-}" ]; then
+  case "$MODE" in
+    smoke) STOP_STEPS=100 ;;
+    *)     STOP_STEPS=0 ;;
+  esac
+fi
 MASTER_PORT="${MASTER_PORT:-29541}"
 PYBIN="${PYBIN:-python}"
 # 训练产物根目录（yaml / init / ckpt / logs 都在其下）
@@ -40,8 +49,13 @@ MVP_WEIGHT="${MVP_WEIGHT:-$HOME/model/mvp/mvp.pt}"
 # 数据清单：A1=DL3DV，A2=UE 86 例
 DATA_LIST_A1="${DATA_LIST_A1:-$MVP_REPO/data/dl3dv_train.txt}"
 DATA_LIST_A2="${DATA_LIST_A2:-}"
-# 磁盘余量门槛（GB）：每个 ckpt 实测约 4.89G，20 个/臂
-MIN_FREE_GB="${MIN_FREE_GB:-80}"
+# 磁盘余量门槛（GB）：按实测 ckpt 大小 × 剩余保存数计算，不再写死 80G。
+#   实测 2026-12-10 蓝区 H100：一个完整训练 ckpt = 4.889 GB
+#   （model + EMA + AdamW + scheduler + loss 模块，train_stage3.py:235-242）。
+#   预算 = ckpt 大小 × 本次还要保存的个数。first 跑满 20K、每 1000 保存 -> 20 个 ≈ 98G；
+#   分段/续训时只需为「剩余保存数」留空间，不再按整段预算。
+CKPT_SIZE_GB="${CKPT_SIZE_GB:-4.89}"
+MIN_FREE_GB="${MIN_FREE_GB:-}"   # 显式给值时优先，否则下面按剩余保存数推算
 # 目标卡已用显存超过此值即视为被占用（单卡 16v/bs4 实测峰值 ~30G，H100 80G）
 MIN_GPU_FREE_USED_MIB="${MIN_GPU_FREE_USED_MIB:-2000}"
 WANDB_MODE_VAL="${WANDB_MODE_VAL:-offline}"
@@ -103,10 +117,52 @@ if [ "$MODE" != "resume" ]; then
   [ -f "$MVP_WEIGHT" ] || fail "缺原始权重 $MVP_WEIGHT"
 fi
 
-# 磁盘余量（训练 ckpt 在此盘）
+# 【三臂公平性】first/smoke 必须从干净目录起步：
+#   checkpoint_dir 里已有 ckpt 说明这个臂跑过（或跑挂过），此时 reset_training_state=true
+#   虽然会重置步数，但旧 ckpt 仍留在目录里，后续 resume 会挑到不属于本轮的那个；
+#   评测也可能拿错文件。要求显式确认，不默默续用。
+if [ "$MODE" != "resume" ]; then
+  if [ -n "$(ls -1 "$CKPT_DIR"/ckpt_*.pt 2>/dev/null | head -1)" ]; then
+    echo "  ❌ $CKPT_DIR 里已有旧 ckpt（$(ls -1 "$CKPT_DIR"/ckpt_*.pt | wc -l) 个）"
+    ls -1t "$CKPT_DIR"/ckpt_*.pt | head -3 | sed 's/^/     /'
+    if [ "${ALLOW_DIRTY_OUT:-0}" = "1" ]; then
+      echo "  ⚠️ ALLOW_DIRTY_OUT=1：显式覆盖本检查，旧 ckpt 保留在目录内"
+    else
+      fail "首次训练拒绝复用非空 ckpt 目录。换 OUT，或先移走旧 ckpt；确认要覆盖设 ALLOW_DIRTY_OUT=1" 2
+    fi
+  fi
+fi
+
+# 磁盘余量（训练 ckpt 在此盘）。
+# 门槛按「本次还要保存几个 ckpt」推算，而不是写死 80G（旧值低于实测 98G/臂，
+# 会让磁盘真不足时照样放行）。剩余保存数：
+#   smoke              -> 1（只在 stop_steps 存一次）
+#   first 跑满 20000   -> ceil(20000/1000) = 20
+#   first/resume 分段  -> ceil((STOP_STEPS - 已有最新步数)/1000) + 1（留一个余量）
+CKPT_EVERY=1000
+if [ "$MODE" = "smoke" ]; then
+  N_SAVE=1
+else
+  resumed_step=0
+  if [ -d "$CKPT_DIR" ]; then
+    _last=$(ls -1 "$CKPT_DIR"/ckpt_*.pt 2>/dev/null | sort | tail -1)
+    # ckpt_0000000000000100.pt -> 100（文件名是前向计数，够用于估算保存数）
+    [ -n "${_last:-}" ] && resumed_step=$((10#$(basename "$_last" .pt | sed 's/^ckpt_0*//' )))
+    resumed_step=${resumed_step:-0}
+  fi
+  target_step=${STOP_STEPS}
+  [ "${target_step:-0}" -le 0 ] && target_step=20000
+  remain=$(( (target_step - resumed_step + CKPT_EVERY - 1) / CKPT_EVERY + 1 ))
+  [ "$remain" -lt 1 ] && remain=1
+  N_SAVE=$remain
+fi
+if [ -z "${MIN_FREE_GB:-}" ]; then
+  MIN_FREE_GB=$(awk -v a="$CKPT_SIZE_GB" -v b="$N_SAVE" 'BEGIN{printf "%d", a*b + 10}')
+  echo "  磁盘门槛按实测推算: ${CKPT_SIZE_GB}G/ckpt × ${N_SAVE} 个 + 10G 余量 = ${MIN_FREE_GB}G"
+fi
 FREE_GB=$(df -BG --output=avail "$CKPT_DIR" 2>/dev/null | tail -1 | tr -dc '0-9')
 if [ -n "$FREE_GB" ] && [ "$FREE_GB" -lt "$MIN_FREE_GB" ]; then
-  fail "磁盘余量 ${FREE_GB}G < 门槛 ${MIN_FREE_GB}G（$CKPT_DIR）" 3
+  fail "磁盘余量 ${FREE_GB}G < 门槛 ${MIN_FREE_GB}G（$CKPT_DIR，预计还要存 ${N_SAVE} 个 ckpt）" 3
 fi
 echo "  磁盘余量 ${FREE_GB:-?}G ≥ ${MIN_FREE_GB}G"
 
@@ -149,6 +205,34 @@ if [ "$MODE" = "resume" ]; then
   EXISTING=$(ls -1 "$CKPT_DIR"/ckpt_*.pt 2>/dev/null | sort | tail -1)
   [ -n "$EXISTING" ] || fail "resume 模式下 $CKPT_DIR 里没有可恢复的 ckpt" 2
   echo "  将恢复自: $(basename "$EXISTING")"
+  # ⚠️ 超目标/已达标必须在**启动前**判定，不能留到训练结束（原实现放在收尾比较）。
+  # 原因：trainer 只在 `cur_train_step == total_forward_limit` 时停（train_stage3.py:153），
+  # 而 cur_train_step 只增不减。若恢复点已越过目标（例：从 100 步恢复、目标 15），
+  # 永远不会再等于 15 —— 训练既停不下来也不报错，等于失控。
+  RESUME_STATE=$("$PYBIN" - "$EXISTING" "$STOP_STEPS" <<'PYEOF'
+import sys, torch
+ck = torch.load(sys.argv[1], map_location="cpu", weights_only=False)
+stop = int(sys.argv[2])
+fwd = int(ck.get("fwdbwd_pass_step", -1))
+pup = ck.get("param_update_step", -1)
+target = stop if stop > 0 else 20000
+if fwd < 0:
+    print("ERR -1 %s %d" % (pup, target)); sys.exit(3)
+print("OVER" if fwd > target else ("DONE" if fwd == target else "OK"), fwd, pup, target)
+PYEOF
+)
+  RS_RC=$?
+  [ "$RS_RC" -eq 0 ] || fail "读取恢复 ckpt 步数失败（rc=$RS_RC，ckpt=$EXISTING）" 2
+  read -r RS_VERDICT RS_FWD RS_PUP RS_TARGET <<< "$RESUME_STATE"
+  echo "  恢复点 fwdbwd_pass_step=$RS_FWD param_update_step=$RS_PUP 目标=$RS_TARGET -> $RS_VERDICT"
+  if [ "$RS_VERDICT" = "OVER" ]; then
+    fail "恢复点 $RS_FWD 已超过目标 $RS_TARGET：trainer 只在『相等』时停，起训将失控。
+     处理（二选一）：① 把 STOP_STEPS 调大到 > $RS_FWD；② 将目标那一步的 ckpt 单独放到干净目录，再用 OUT 指过去" 2
+  elif [ "$RS_VERDICT" = "DONE" ]; then
+    echo "  ✅ 恢复点恰好等于目标 $RS_TARGET：预算已完成，不启动训练"
+    echo "arm=$ARM mode=$MODE skipped=already_at_target step=$RS_PUP" > "$STATUS"
+    exit 0
+  fi
 else
   INIT_LOG="$LOG_DIR/${TAG}_initckpt.log"
   "$PYBIN" "$SCRIPT_DIR/43b_prepare_init_ckpt.py" \
@@ -204,19 +288,58 @@ cd "$MVP_REPO" || fail "无法进入 $MVP_REPO"
 export WANDB_MODE="$WANDB_MODE_VAL"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
 
-"$PYBIN" -m torch.distributed.run --nproc_per_node "$NPROC" --master_port "$MASTER_PORT" \
+# 【进程组纪律】torchrun 会 fork 出 worker，只 kill 父进程会留孤儿（实测占 50GB 显存 +
+# 占住端口）。必须让 trainer 落在一个**我们确知 PGID** 的独立进程组里，才能整组清理。
+# 旧实现的问题：注释写了 setsid，命令里却没有（于是 `kill -TERM -$TRAIN` 打的是本脚本
+# 自己的进程组，或根本不存在该组，实际退化成只杀父进程）——注释与实现必须一致。
+#
+# 做法：用 setsid 起一个 wrapper，wrapper 的第一件事是 `echo $$` 把真实 PGID 写文件；
+# 父脚本轮询该文件拿到 PGID，后续所有清理都针对这个 PGID。
+PGID_FILE="$OUT/.trainer_pgid_${TAG}"
+rm -f "$PGID_FILE"
+setsid bash -c 'echo $$ > "$1"; shift; exec "$@"' _ "$PGID_FILE" \
+    "$PYBIN" -m torch.distributed.run --nproc_per_node "$NPROC" --master_port "$MASTER_PORT" \
     train_stage3.py --config "$CFG" > >(tee -a "$LOG") 2>&1 &
 TRAIN=$!
 
-# torchrun 会 fork 出 worker，只 kill 父进程会留孤儿（实测占 50GB 显存 + 占住端口）。
-# 用负 PID 杀整个进程组；setsid 让 trainer 自成一组，避免误伤本脚本。
+TRAIN_PGID=""
+for _ in $(seq 1 20); do
+  if [ -s "$PGID_FILE" ]; then TRAIN_PGID=$(tr -dc '0-9' < "$PGID_FILE"); [ -n "$TRAIN_PGID" ] && break; fi
+  kill -0 "$TRAIN" 2>/dev/null || break
+  sleep 0.5
+done
+if [ -n "${TRAIN_PGID:-}" ]; then
+  echo "  trainer PGID=$TRAIN_PGID（setsid 独立进程组，pid=$TRAIN）"
+else
+  echo "  ⚠️ 未能读到 trainer PGID，清理退化为按 PID 杀（可能有 worker 残留）"
+fi
+
 cleanup_train() {
-  kill -TERM -"$TRAIN" 2>/dev/null || kill -TERM "$TRAIN" 2>/dev/null
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
-    kill -0 "$TRAIN" 2>/dev/null || break
+  # 优先按进程组清理（负 PGID）；拿不到 PGID 时才退化为整棵子进程树。
+  if [ -n "${TRAIN_PGID:-}" ]; then
+    kill -TERM -"$TRAIN_PGID" 2>/dev/null
+  fi
+  pkill -TERM -P "$TRAIN" 2>/dev/null
+  kill -TERM "$TRAIN" 2>/dev/null
+  for _ in $(seq 1 15); do
+    local alive=0
+    [ -n "${TRAIN_PGID:-}" ] && kill -0 -"$TRAIN_PGID" 2>/dev/null && alive=1
+    kill -0 "$TRAIN" 2>/dev/null && alive=1
+    [ "$alive" = "0" ] && break
     sleep 1
   done
-  kill -KILL -"$TRAIN" 2>/dev/null || kill -KILL "$TRAIN" 2>/dev/null
+  if [ -n "${TRAIN_PGID:-}" ]; then
+    kill -KILL -"$TRAIN_PGID" 2>/dev/null
+  fi
+  pkill -KILL -P "$TRAIN" 2>/dev/null
+  kill -KILL "$TRAIN" 2>/dev/null
+  sleep 1
+  # 清理结果自证：端口必须释放、组内不能还有活进程（不能只打印"已清理"）
+  if port_busy; then
+    echo "  ⚠️ 清理后 MASTER_PORT=$MASTER_PORT 仍被占用，请手工检查：ss -tlnp | grep :$MASTER_PORT"
+  else
+    echo "  ✅ 清理完成：进程组已退出，MASTER_PORT=$MASTER_PORT 已释放"
+  fi
 }
 trap 'echo "收到信号，清理 trainer 进程组"; cleanup_train; exit 130' TERM INT
 
@@ -338,16 +461,19 @@ NCK=$(ls -1 "$CKPT_DIR"/ckpt_*.pt 2>/dev/null | wc -l)
 
 if [ "$MODE" = "smoke" ]; then
   EXPECT_UPD=$STOP_STEPS
+  STAGE_LABEL="工程冒烟（非正式结果）"
 elif [ "$STOP_STEPS" -gt 0 ]; then
-  # resume 分段续训：停在 stop_steps
+  # first/resume 的分段续训：只到 stop_steps，属**阶段完成**，不是正式完成
   EXPECT_UPD=$STOP_STEPS
+  STAGE_LABEL="分段阶段完成（非正式终点，尚未跑满 20000）"
 else
   EXPECT_UPD=20000
+  STAGE_LABEL="正式完成（20K 终点 EMA）"
 fi
 
 echo "  ckpt 数=$NCK 最新=${LAST_CK:-none}"
 echo "  OOM=$OOM NaN跳过行=$NAN"
-echo "  期望 param_update_step=$EXPECT_UPD"
+echo "  期望 param_update_step=$EXPECT_UPD -> $STAGE_LABEL"
 
 PU=""
 if [ -n "${LAST_CK:-}" ]; then
@@ -378,20 +504,25 @@ if [ "$OOM" != "0" ]; then echo "❌ 出现 OOM"; exit 5; fi
 if [ "$NAN" != "0" ]; then echo "⚠️ 有 $NAN 次 NaN 跳步（已跳过 optimizer.step），可用但需记录"; fi
 if [ "${NCK:-0}" = "0" ]; then echo "❌ 没有任何 ckpt"; exit 6; fi
 # param_update_step 判据（按 ckpt 内字段，不看文件名/日志）：
-#   = 期望值            -> 到达目标，通过
-#   > 期望值 且 resume  -> 该 ckpt 已在目标之后（如想停 15 但目录里最新是 100），
-#                          说明预算早已完成，不是失败；提示需换更早的 ckpt 或改目标
-#   其余                -> 未完成预算，失败
+#   = 期望值 -> 到达目标，通过
+#   其余     -> 失败。**不再容忍 resume 超目标"视为完成"**：超目标的场景已在启动前
+#              拦截（见 [1]），能走到这里还超目标说明状态被外部改动，必须报错。
 if [ "${PU:-none}" = "$EXPECT_UPD" ]; then
   :
-elif [ "$MODE" = "resume" ] && [ "${PU:-0}" -gt "$EXPECT_UPD" ]; then
-  echo "  ⚠️ resume: ckpt param_update_step=$PU 已超过目标 $EXPECT_UPD（预算早已完成）"
-  echo "     如需精确停在 $EXPECT_UPD，请把该步的 ckpt 单独放到恢复目录，或调大 stop_steps"
 else
   echo "❌ param_update_step=${PU:-none} != 期望 $EXPECT_UPD（未完成训练预算）"
   exit 6
 fi
 
+# 正式成功状态必须额外满足 20K（防止把分段完成误当正式结果上报）
+if [ "$MODE" != "smoke" ] && [ "$EXPECT_UPD" = "20000" ] && [ "${PU:-0}" != "20000" ]; then
+  echo "❌ 正式训练未达 20000 更新（实际 $PU）"; exit 6
+fi
+
 echo ""
-echo "🎉 [43] 完成：$ARM/$MODE param_update_step=$PU ckpt=$NCK"
+if [ "$EXPECT_UPD" = "20000" ]; then
+  echo "🎉 [43] 正式完成：$ARM/$MODE param_update_step=$PU ckpt=$NCK"
+else
+  echo "✅ [43] $STAGE_LABEL：$ARM/$MODE param_update_step=$PU ckpt=$NCK"
+fi
 exit 0
