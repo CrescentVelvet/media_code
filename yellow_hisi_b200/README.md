@@ -280,6 +280,36 @@ HISI_B200_MODEL_DIR=/path/model HISI_B200_DATA_DIR=/path/data HISI_B200_OUT_DIR=
 
 输出末尾有 `HISI_B200_PRECHECK_DONE` 标记，看不到就说明脚本中途死了，把完整文件贴回来。
 
+### 6.1 紧凑探针 `01_probe.sh`（回传信息受限时用）
+
+黄区回传长文本麻烦，所以这个脚本**只在终端打一行 `VERDICT:` 短码**，细节全写本地日志。
+**贴那一行就够**，不需要贴日志。
+
+```bash
+bash yellow_hisi_b200/01_probe.sh
+# 终端只会出现一行，形如：
+# VERDICT: R=clean@1a2b3c4 G=B200x8 D=drv570.86 NV=ok12.8 T=OK-sm100 C=base,finesplat N=net=gh,py,hf,hm,pt S=NOSLURM K=2.1T
+# 细节日志：/tmp/hisi_b200_probe.log
+```
+
+判读表（按字段）：
+
+| 字段 | 含义 | 我要看的 |
+|---|---|---|
+| `R=` | 仓库状态 | `clean@<hash>` ✅；`dirty@…` 表示有未提交改动；`NOGIT` 表示不是 git 仓库 |
+| `G=` | GPU | `B200x8` ✅（8 张 B200）；`HOPPERx…` ⚠️ 拿错机器；`CAP<其它>` 机型不符；`NOSMI` 没驱动 |
+| `D=` | 驱动 | `drv<版本>`；`DRVOLD:<版本>` 表示 < 550，认不到 B200 |
+| `NV=` | nvcc | `ok12.8`/`ok13.0` ✅ 可编 sm_100；`LOW<版本>` ⚠️ < 12.8 编不出；`NONE` 没有 nvcc |
+| `T=` | torch 实测 | `OK-sm100` ✅ 真算通了；`OK-HOPPER` 机型不对；`NOCUDA`/`NOTORCH`/`COMPUTEFAIL` 需处理 |
+| `C=` | conda env | 已存在的 env 名（决定我让你新建还是复用）；`NOCONDA` 没装 |
+| `N=` | 网络 | `net=gh,py,hf,hm,pt` 列出**能通**的；**没列出的就是不通**（只测拉取，不测上传） |
+| `S=` | 调度 | `SLURM` 需 sbatch 提交；`NOSLURM` 用 nohup/torchrun |
+| `K=` | 仓库盘可用 | 容量够不够放 ckpt |
+
+> 只读、不写业务文件、不占 GPU、**不测上传通道**（保密机探测上行可能触发审计）。
+> 需要某段细节时再单独取：`sed -n '/--- nvidia-smi/,/^---/p' /tmp/hisi_b200_probe.log`
+
+
 ## 7. 结论记录
 
 - 黄区实测数字回填 `<algo>/EXPERIMENTS.md` 时，必须标注 **`来源：黄区手动执行`**，和本机、蓝区数据分行记录，不并排比较、不混算
