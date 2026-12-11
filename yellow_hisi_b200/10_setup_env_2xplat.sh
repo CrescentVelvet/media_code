@@ -266,6 +266,39 @@ fi
 
 # ════════════════════════════════════════════════════════════
 echo
+echo "## 2b. opencv 冲突清理（两个包共用同一个 cv2/ 目录）"
+# ⚠️ `opencv-python` 与 `opencv-python-headless` 的 wheel **都装到
+#    `site-packages/cv2/`**（同一路径），所以：
+#      · 同时装着 → 后装的覆盖前面的，行为不确定
+#      · 只卸一个 → pip 按自己的 RECORD 删文件，可能**删掉另一个的共用文件**
+#    正确顺序：**两个都卸 → 只装 headless**。
+#
+# ⚠️ 本段**自动做**，不用手动 pip（峰哥在 conda 外没有 pip，裸 pip 命令不可用）。
+#    全部用 `$ENV_PREFIX/bin/python -m pip` 绝对路径，与当前 shell 环境无关。
+_OCV_FIXED=0
+for _pkg in opencv-python opencv-python-headless; do
+    if "$ENV_PREFIX/bin/python" -m pip show "$_pkg" >/dev/null 2>&1; then
+        _ver=$("$ENV_PREFIX/bin/python" -m pip show "$_pkg" 2>/dev/null | awk '/^Version:/{print $2}')
+        warn "已装 $_pkg $_ver —— 卸载（与 headless 共用 cv2/ 目录，不能共存）"
+        "$ENV_PREFIX/bin/python" -m pip uninstall -y "$_pkg" 2>&1 | tail -3 || true
+        _OCV_FIXED=1
+    fi
+done
+if [ "$_OCV_FIXED" = "1" ]; then
+    # 卸载后 cv2/ 可能有残留（pip RECORD 不完整时会留文件）
+    _cv2dir=$("$ENV_PREFIX/bin/python" -c "import sysconfig;print(sysconfig.get_paths()['purelib'])" 2>/dev/null)
+    if [ -n "$_cv2dir" ] && [ -d "$_cv2dir/cv2" ]; then
+        warn "卸载后仍残留 $_cv2dir/cv2 —— 清掉（否则装 headless 会混入旧文件）"
+        rm -rf "$_cv2dir/cv2" "$_cv2dir"/opencv_python-*.dist-info \
+               "$_cv2dir"/opencv_python_headless-*.dist-info 2>/dev/null || true
+    fi
+    ok "opencv 已清理干净，下一步装 headless"
+else
+    echo "  ⏭️  没装 opencv，无需清理"
+fi
+
+# ════════════════════════════════════════════════════════════
+echo
 echo "## 3. 补依赖（⚠️ --no-deps：不让 pip 动 torch/torchvision/numpy）"
 if [ "$_NEED_INSTALL" = "0" ]; then
     echo "  ⏭️  跳过"
@@ -375,9 +408,11 @@ for m in ("torch", "omegaconf", "easydict", "einops", "addict", "yaml",
     except Exception as e:
         print(f"  ❌ {m}: {type(e).__name__}: {e}")
         if m == "cv2" and "libGL" in str(e):
-            print("     → 装成了 opencv-python（要 libGL.so.1），应装 headless：")
-            print("       pip uninstall -y opencv-python")
-            print("       pip install --no-deps 'opencv-python-headless==4.7.0.72'")
+            print("     → 装成了 opencv-python（要 libGL.so.1），应只留 headless。")
+            print("     → 重跑本脚本即可（§2b 会自动清理冲突），或手动（**用 env 的绝对路径**，")
+            print("        在 conda 外没有 pip）：")
+            print(f"       {sys.executable} -m pip uninstall -y opencv-python opencv-python-headless")
+            print(f"       {sys.executable} -m pip install --no-deps 'opencv-python-headless==4.7.0.72'")
         raise SystemExit(1)
 try:
     import gsplat

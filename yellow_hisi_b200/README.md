@@ -1179,11 +1179,30 @@ cv2: ImportError: libGL.so.1: cannot open shared object file: No such file or di
 
 > 装 headless 是为了与官方 requirements 对齐（万一将来用到），不影响运行。
 
-**若已误装 `opencv-python`**（第 5 步冒烟会给出指引）：
+**⚠️ 不用手动清理 —— 10 号的 `§2b` 段会自动做**（重跑脚本即可）。
+
+两个包**共用同一个 `site-packages/cv2/` 目录**（wheel 名不同但装同一路径），所以：
+
+| 操作 | 后果 |
+|---|---|
+| 同时装着 | 后装的覆盖前面的，行为不确定 |
+| **只卸一个** | pip 按自己的 RECORD 删文件，可能**删掉另一个的共用文件** |
+| ✅ 正确 | **两个都卸 → 只装 headless** |
+
+`§2b` 段做三件事：① 两个包都 `pip uninstall`；② 清残留的 `cv2/` 与 `dist-info`
+（pip RECORD 不完整时会留文件，否则装 headless 会混入旧文件）；③ 全部用
+`$ENV_PREFIX/bin/python -m pip` **绝对路径**。
+
+> ⚠️ **不要用裸 `pip` 命令** —— 在 conda env 外没有 pip（峰哥踩过）。
+> 10 号一律用 `$_ENV/bin/python -m pip`，与当前 shell 环境无关。
+
+若要手动（用 env 的绝对路径）：
 
 ```bash
-pip uninstall -y opencv-python
-pip install --no-deps 'opencv-python-headless==4.7.0.72'
+/srv/kirin_descartes_software/home/y00882697/miniconda3/envs/finesplat/bin/python -m pip \
+  uninstall -y opencv-python opencv-python-headless
+/srv/kirin_descartes_software/home/y00882697/miniconda3/envs/finesplat/bin/python -m pip \
+  install --no-deps 'opencv-python-headless==4.7.0.72'
 ```
 
 > ⚠️ **两个冗余项都是官方 requirements 的**：`datasets` 与 `opencv-python`。
