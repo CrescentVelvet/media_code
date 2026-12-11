@@ -327,7 +327,7 @@ push/pull 是唯一通道 ⇒ **代码必须先 commit**。入口第一件事打
 | cu128 wheel | `TW=yes(200)` | ✅ 可达 |
 | Slurm / 磁盘 | 无 / 51T | ✅ 用 nohup+torchrun |
 
-**还剩 4 项必须先测**（`04_p_gaps.sh` 一次查完）—— 任一不通都会让 `10` 号中途失败：
+**第四轮已测完（2026-12-11）**，结果见 §6.5。四个外部依赖里 **3 个不通**，需人工介入：
 
 | # | 待查 | 为什么必须查 | 不通的后果 |
 |---|---|---|---|
@@ -336,7 +336,19 @@ push/pull 是唯一通道 ⇒ **代码必须先 commit**。入口第一件事打
 | ③ | **codeload.github** | 2Xplat 仓 / gsplat fork / glm 头都要从 github 拿 | `10` 号 clone 失败（脚本有 tarball 回退，但要确认 codeload 通） |
 | ④ | **gcc / glibc** | 装 `gxx_linux-64=12` 编 gsplat | glibc < 2.17 装不上或运行报错 |
 
-跑法：
+**实测结果（`V=2`）**：
+
+| # | 项 | 结果 | 处置 |
+|---|---|---|---|
+| ① | pypi | ✅ `tuna`,`huawei`,`files` 可用 | 装依赖时指定 `HISI_B200_PIP_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple` |
+| ② | vlfeat | 🔴 **`VL=NO`** | VGG19 手动下载，见 **§6.5.1** |
+| ③ | github | 🔴 **SSH 三仓全 `NET`**，HTTPS 也不通 | 需代理或等；`10` 号会自动试 codeload tarball |
+| ④ | 编译链 | ✅ `GCC=11.4.0` `GLIBC=2.35` `GL=ok` | 无需处理 |
+
+另：`EXIST=fp:torch=2.10.0+cu128,gsplat=1.4.0` —— **torch cu128 可复用**，
+但 `gsplat=1.4.0` 疑似非 QitaoZhao fork，`12` 号会真验（查 `render_mode`/`rasterize_mode` + 内参可导）。
+
+跑法（若网络恢复后要重测）：
 
 ```bash
 cd /src/kirin_descartes_software/home/y00882697/w00950754/media_code
@@ -482,6 +494,70 @@ export CUDA_VISIBLE_DEVICES=4,5    # 物理卡号
 
 卡号以后会变（你说过），所以**卡号只放在命令行/环境变量里，不进脚本、不进配置文件**。
 
+
+### 6.5 第四轮 `04_p_gaps.sh`（建环境前最后一轮）
+
+前四轮已摸清 GPU/conda/CUDA，这轮只查**会让 `10` 号中途失败的 4 个外部依赖**。
+同样**只回一行**。
+
+```bash
+bash yellow_hisi_b200/04_p_gaps.sh
+# VERDICT4: V=2 PYPI=… VL=… GH=… GCC=… GLIBC=… GL=… PY312=… EXIST=…
+```
+
+| 字段 | 含义 | 我要看的 |
+|---|---|---|
+| **`V=`** | 脚本版本 | **`V=2`** = 含 SSH 分测与原因分类的新版；没有说明没 `git pull` |
+| `PYPI=` | 可用 pypi 镜像 | 必须非 `NONE`；`10` 号装 `requirements.txt` 要用 |
+| `VL=` | vlfeat.org 可达性 | `yes` ✅；`NO` → VGG19 权重，见 §6.5.1 |
+| `GH=` | github 通道 | `ssh-*` ✅ / `ssh-*:NET` 网络不通 / `ssh-*:AUTH` 没配 key / `https-*` HTTPS |
+| `GCC=` `GLIBC=` `GL=` | 编译链 | `GL=ok` ✅（glibc ≥ 2.17 才能装 `gxx_linux-64=12`） |
+| `PY312=` | python 3.12 可用版本 | 2Xplat 要求 3.12 |
+| `EXIST=` | `finesplat` env 现状 | 有 torch/gsplat 则**可能省掉建环境**；但 `gsplat=1.4.0` 疑似非 fork |
+
+#### 6.5.1 `VL=NO` 时：VGG19 权重手动下载
+
+配置 `perceptual_loss_weight: 0.2` 会让 `LossComputer` 无条件 `os.system("wget ...")`
+下 VGG19 权重。**`os.system` 失败不抛异常**——wget 挂了只留个 0 字节/HTML 文件，
+到 `scipy.io.loadmat` 才炸，报错离真因很远。所以必须**预先放好并校验**。
+
+**在能上网的机器下载**（本机已实测该链接有效）：
+
+| 项 | 值 |
+|---|---|
+| 链接 | `https://www.vlfeat.org/matconvnet/models/imagenet-vgg-verydeep-19.mat` |
+| 大小 | **534,904,783 字节**（约 510 MB） |
+| 文件头 | `MATLAB 5.0 MAT-file`（已实测前 1KB 确认） |
+
+**传到黄区后的落点必须是仓库根下的 `pretrained_weights/`**：
+
+```bash
+# 假设 2Xplat 仓在 $REPO_2X
+mkdir -p "$REPO_2X/pretrained_weights"
+# 把文件放到这里，文件名必须完全一致：
+#   $REPO_2X/pretrained_weights/imagenet-vgg-verydeep-19.mat
+```
+
+⚠️ **路径不能改**：`loss.py:107` 写死相对路径 `pretrained_weights/imagenet-vgg-verydeep-19.mat`，
+而训练 cwd 就是仓根；放别处不会被识别，运行时又会去 wget。
+
+**传完必须校验**（`11` 号会自动做，手动传时自己跑一遍）：
+
+```bash
+# 1. 大小必须精确等于 534904783
+stat -c %s "$REPO_2X/pretrained_weights/imagenet-vgg-verydeep-19.mat"
+
+# 2. scipy 能读且有 layers 键（能抓出 HTML 错误页）
+python -c "
+import scipy.io
+d = scipy.io.loadmat('$REPO_2X/pretrained_weights/imagenet-vgg-verydeep-19.mat')
+assert 'layers' in d, '缺 layers 键，可能下到了错误页'
+print('✅ 校验通过')
+"
+```
+
+> 若这个权重确实拿不到，唯一的替代是把 `perceptual_loss_weight` 设 0 ——
+> 那是**改配方**，与官方 `stage1.yaml`（0.2）不再一致，**报告必须写明，不要悄悄改**。
 
 ## 7. 结论记录
 
