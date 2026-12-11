@@ -303,10 +303,43 @@ attention3: // (patch_size * 4) = 448 // 32 = 14
 > G-3（外观分支 + 外部相机）路径值得优先核验，代价可能远小于改 DA3。
 > 但**目前不能认定训练入口已就绪**。
 
-**必须验的三件事（G-3 若走）**：
-1. 逐键加载：`mvp_offset.MVPModel` 的 229 键与官方 224 剥壳后的 229 键**形状全等**；
-2. 原配置（224/p4/gpp4）下前向输出与 `TwoExpertModel` 外观分支**逐元素一致**；
-3. **反向传播可跑通**（只验前向不够——旧坑：结构相似 ≠ 能训）。
+**✅ 已实现并验证（2026-12-11）**：`finesplat/11_known_camera_two_expert.py`
+
+**决策（峰哥确认）**：**彻底关掉 DA3** + **薄壳 wrapper 不改官方仓**。
+
+**为什么必须彻底关掉，而不是「保留但不用输出」**：
+若把 `pred_*` 换成 GT，`compute_relative_camera_loss`（`loss.py:40-67`）比较的
+`pred_c2w` 与 `gt_c2w` **恒等** → loss 恒 0 → **梯度为零**，DA3 完全不更新。
+于是每次前向白跑 ViT-Giant 级推理、占 5.1G 权重内存，且留下「DA3 输出与 GT
+尺度不一致」这类**不可预测误差**的入口——正是增训最该避免的。
+
+**实现要点**：
+
+| 项 | 做法 |
+|---|---|
+| 不改官方仓 | 动态生成 `KnownCameraTwoExpert(TwoExpertModel)` 子类，只重写 `_build_geometry_modules` 与 `forward` |
+| 不构造 DA3 | 覆盖 `_build_geometry_modules` → `self.pose_regressor = None`（不注册为 Module，不进 state_dict） |
+| GT 透传 | `_gt_cameras()` 直接用 `input/target_data_dict` 的 `c2w` / `fxfycxcy` 构造 `CameraBundle` |
+| **不做二次归一化** | 数据集侧 `dataset.py:241` 已调 `_normalize_poses_to_input_frame`；官方对 DA3 预测值会再归一化一次（`model.py:189-193`），**注入 GT 时重复会让尺度错且不报错，只让 PSNR 莫名偏低** |
+| 相机损失置 0 | `stage1.yaml` 三项权重非零（10/0.1/0.5）；注入 GT 后恒 0 但仍执行 `invert_SE3` + V×V 矩阵乘，配置须设 0 |
+
+**实测结果（服务器，GPU）**：
+
+| 项 | 结果 |
+|---|---|
+| 构造 | ✅ 229 个外观键完整，`pose_regressor.*` = **0** |
+| 前向 | ✅ render `(1,10,3,448,448)`，loss 0.2635 / PSNR 9.53 |
+| 相机损失 | ✅ trans/rot/intr **全为 0**（权重置 0 后） |
+| **反向** | ✅ **162 个可训练参数全部拿到梯度，0 个无梯度**，grad norm 0.9954 |
+| 关键层梯度 | tokenizer `1.48e-01`、高斯头 `2.75e-01`（都真的在更新） |
+| **端到端** | ✅ 10 号迁移产物 `strict=True` 装入薄壳，229 键全对齐 |
+
+**踩坑记录**：静态写 `class KnownCameraTwoExpert(TwoExpertModel)` 会失败——
+官方 `__init__` 第一句是零参 `super().__init__()`，依赖 `__class__` 单元，
+import 期才拿到父类时抛 `obj must be an instance or subtype of type`。
+改用**动态生成子类**解决，官方仓仍一行不改。
+
+**仍待验证**：真实 960P 数据上的显存峰值与 s/step（当前用合成 batch 冒烟）。
 
 ### 2.4 【P0】权重迁移：patch 4→8、gpp 4→64
 
