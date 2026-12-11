@@ -26,7 +26,7 @@
 
 ### 1.1 B200 与蓝区 H100 的硬差异（别把 H100 经验套过来）
 
-> 下表为**厂商规格**（2026-12-11 查证），不是本机实测值。实机以 `00_precheck.sh` 第 3 节为准，
+> 下表为**厂商规格**（2026-12-11 查证），不是本机实测值。实机以 `00_p_precheck.sh` 第 3 节为准，
 > 显存/算力口径各家不一（192 GB 为官方标称，HGX B200 实配约 180 GB），**对外报数必须标实际测量来源**。
 
 | 维度 | H100（蓝区） | B200（本机，厂商规格） | 影响 |
@@ -44,7 +44,7 @@
 >
 > 我此前把这两条写成一句"CUDA ≥ 12.4"，是错的——如果 `nvcc` 是 12.4，`TORCH_CUDA_ARCH_LIST=10.0` 会直接编译失败。
 
-**首次上机必须实测四项**，没确认前任何"能跑"都是猜的（`00_precheck.sh` 第 3 节已含）：
+**首次上机必须实测四项**，没确认前任何"能跑"都是猜的（`00_p_precheck.sh` 第 3 节已含）：
 
 ```bash
 nvidia-smi --query-gpu=name,memory.total,compute_cap --format=csv
@@ -181,7 +181,7 @@ cd media_code && git fetch --unshallow          # 或 git fetch origin
 
 #### 方案 C：仍失败时
 
-1. **先分清是网络还是体积**：跑 `00_precheck.sh` 看第 8 节 github.com 的延迟。
+1. **先分清是网络还是体积**：跑 `00_p_precheck.sh` 看第 8 节 github.com 的延迟。
    若 github 本身不通，调 clone 参数没用，得先解决网络（代理 / 镜像）。
 2. **换协议**：SSH(22) 被封就试 `https://github.com/...`，反之亦然。
 3. **本地打包拷过去**（下策）：`git archive` 只导文件不含 `.git`，后续**无法 `git pull` 增量更新**，
@@ -209,7 +209,7 @@ cd media_code && git fetch --unshallow          # 或 git fetch origin
 2. **"缺包就 pip 兜底"是合理设计，不是缺陷。** 之前把这类兜底当成黄区隐患是错的。
 3. **靠 git 泄露数据的风险远低于预期**（push 被阻断），但仍保留 `.gitignore` 拦截作为纵深防御——防的是 `git add -A` 之后、将来某台机器能 push 时的顺手提交。
 
-**不要主动去测试上传通道。** 探测 `curl -X POST` 之类行为在保密机上可能触发安全审计，收益为零（策略已知），风险是给对方添麻烦。`00_precheck.sh` 只测拉取方向。
+**不要主动去测试上传通道。** 探测 `curl -X POST` 之类行为在保密机上可能触发安全审计，收益为零（策略已知），风险是给对方添麻烦。`00_p_precheck.sh` 只测拉取方向。
 
 ## 3. 三个环境的差别（唯一判据：AI 能观察到什么）
 
@@ -266,27 +266,55 @@ push/pull 是唯一通道 ⇒ **代码必须先 commit**。入口第一件事打
 4. **日志默认落文件**：无 tty 会话里进度条刷屏，`tee` 到文件后贴关键段
 5. **不要自动删/自动覆盖**：黄区样本难得，检查点只增不删，覆盖前必须问
 
-## 6. 预检脚本
+## 6. 脚本清单与编号规则（2026-12-11 定）
 
-`00_precheck.sh` 是唯一"先跑一次、把结果贴回来"的入口。它只读、不写、不需要 GPU 空闲：
+编号分两段，**一眼区分「探针」和「实操」**：
+
+| 段 | 编号 | 性质 | 要不要贴回结果 |
+|---|---|---|---|
+| **探针类** | `00_p_*` `01_p_*` `02_p_*` `03_p_*` | 只读探测，判定环境 | ✅ 贴一行 `VERDICT` 短码 |
+| **实操类** | `10_*` `11_*` `12_*` `13_*` | 会改环境/占 GPU | ⚠️ 出错才贴，正常不用 |
+
+`_p_` = probe，**探针类一律只读**，不建 env、不装包、不写业务文件。
+
+| 脚本 | 作用 | 前置 |
+|---|---|---|
+| `00_p_precheck.sh` | 全量自检（11 段），上机第一件事 | 无 |
+| `01_p_probe.sh` | 紧凑探针，**只回一行** `VERDICT` | 无 |
+| `02_p_probe2.sh` | 查 GPU 可见性、conda 路径、可用源 | 无 |
+| `03_p_conda_cuda.sh` | 查 conda 能否装 CUDA ≥ 12.8 | `source conda.sh` |
+| `10_setup_env_2xplat.sh` | 建 env + 装 CUDA + 编 gsplat | 03 确认可行 |
+| `11_fetch_repos_weights.sh` | 给 2Xplat 打补丁 + 下 Stage-1 权重 | 10 完成 |
+| `12_verify_env.sh` | **真跑 sm_100 kernel**（占 GPU） | 11 完成 |
+| `13_gate_checks.sh` | 起训前四道硬门 | 12 完成 |
+
+执行链：`00_p → 01_p → 02_p → 03_p`（摸清环境）→ `10 → 11 → 12 → 13`（建环境到可起训）。
+
+> ⚠️ `12_verify_env.sh` 与 `13_gate_checks.sh` 会**占 GPU**，跑之前先确认卡是空闲的。
+
+---
+
+### 6.0 全量自检 `00_p_precheck.sh`
+
+它是"先跑一次、把结果贴回来"的入口。只读、不写、不需要 GPU 空闲：
 
 ```bash
 cd <代码仓>/media_code/yellow_hisi_b200
 HISI_B200_MODEL_DIR=/path/model HISI_B200_DATA_DIR=/path/data HISI_B200_OUT_DIR=/path/out \
-  bash 00_precheck.sh 2>&1 | tee ~/precheck_$(date +%Y%m%d_%H%M).log
+  bash 00_p_precheck.sh 2>&1 | tee ~/precheck_$(date +%Y%m%d_%H%M).log
 ```
 
 它会把 `HEAD`、GPU、Python/conda、各下载通道可达性、三个目录可写性、调度方式一次打全。**别挤牙膏**——一次贴全比五轮往返便宜，而黄区每轮都贵。
 
 输出末尾有 `HISI_B200_PRECHECK_DONE` 标记，看不到就说明脚本中途死了，把完整文件贴回来。
 
-### 6.1 紧凑探针 `01_probe.sh`（回传信息受限时用）
+### 6.1 紧凑探针 `01_p_probe.sh`（回传信息受限时用）
 
 黄区回传长文本麻烦，所以这个脚本**只在终端打一行 `VERDICT:` 短码**，细节全写本地日志。
 **贴那一行就够**，不需要贴日志。
 
 ```bash
-bash yellow_hisi_b200/01_probe.sh
+bash yellow_hisi_b200/01_p_probe.sh
 # 终端只会出现一行，形如：
 # VERDICT: R=clean@1a2b3c4 G=B200x8 D=drv570.86 NV=ok12.8 T=OK-sm100 C=base,finesplat N=net=gh,py,hf,hm,pt S=NOSLURM K=2.1T
 # 细节日志：/tmp/hisi_b200_probe.log
@@ -329,10 +357,10 @@ VERDICT: R=clean@8138bbd G=B200x7 D=drv595.71.05 NV=LOW12.1 T=NOTORCH
 **核心约束：系统 CUDA 12.1 距 sm_100 门槛差两代。** 任何需现场编译的扩展（gsplat、flash-attn）
 在这台机器上默认会失败。后续装环境必须走 **conda 自带 CUDA Toolkit ≥ 12.8**，不要指望系统 nvcc。
 
-### 6.3 第二轮探针 `02_probe2.sh`（查 5 件事，仍只回一行）
+### 6.3 第二轮探针 `02_p_probe2.sh`（查 5 件事，仍只回一行）
 
 ```bash
-bash yellow_hisi_b200/02_probe2.sh
+bash yellow_hisi_b200/02_p_probe2.sh
 # VERDICT2: GP=… NSMI=… VIS=… CO=… PYT=… CU=… GH=… PIP=…
 ```
 
@@ -347,13 +375,13 @@ bash yellow_hisi_b200/02_probe2.sh
 | `GH=` | 可用的代码/包源 | 列出**通的**；github 主站不通时看 `codeload` |
 | `PIP=` | pip 位置与源 | 决定 `pip install` 走哪个索引 |
 
-### 6.4 第三轮 `03_conda_cuda.sh`（绕开系统 CUDA 12.1）
+### 6.4 第三轮 `03_p_conda_cuda.sh`（绕开系统 CUDA 12.1）
 
 ⚠️ **先 source 再跑**，否则 conda 不在 PATH：
 
 ```bash
 source ~/miniconda3/etc/profile.d/conda.sh
-bash yellow_hisi_b200/03_conda_cuda.sh
+bash yellow_hisi_b200/03_p_conda_cuda.sh
 # VERDICT3: CO=… CV=… ENVS=… CH=… FOUND=… SYSNV=… TW=…
 ```
 
@@ -400,7 +428,7 @@ export CUDA_VISIBLE_DEVICES=4,5    # 物理卡号
 | 要做什么 | 放哪 | 例子 |
 |---|---|---|
 | 通用训练/推理脚本、算法本体 | **`<algo>/`** | `finesplat/`、`hisilicon_bench/`、`mvp/` |
-| 本机专属：自检、环境体检、这台机器的调度/batch 入口（**薄壳**，调算法目录脚本） | **本目录** | `00_precheck.sh` |
+| 本机专属：自检、环境体检、这台机器的调度/batch 入口（**薄壳**，调算法目录脚本） | **本目录** | `00_p_precheck.sh` |
 | 路径适配（不同机器的权重/数据根） | 环境变量（`HISI_B200_*`），**不写进算法脚本** | — |
 | 蓝区 Slurm / 8 卡 DDP / 集群路径 | `canada_h100/` | 不要拿过来改路径 |
 

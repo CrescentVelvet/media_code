@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# 01_probe.sh —— 黄区 B200 紧凑探针：把环境判定压缩成「一行短码」
+# 01_p_probe.sh —— 黄区 B200 紧凑探针：把环境判定压缩成「一行短码」
 #
 # 设计目标：黄区回传信息越长越麻烦，所以
 #   · 终端只输出 1 行 VERDICT 短码（贴这一行就够，几十个字符）
 #   · 完整细节写进本地日志（需要时再单独取某段）
 #
 # 用法（在仓库任意位置）：
-#   bash yellow_hisi_b200/01_probe.sh
+#   bash yellow_hisi_b200/01_p_probe.sh
 #   # 终端只会看到一行 VERDICT: ...，把它贴回给 AI 即可
 #
 # 详细日志默认在：/tmp/hisi_b200_probe.log  （可用 PROBE_LOG=改路径）

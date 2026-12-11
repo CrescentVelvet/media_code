@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 03_conda_cuda.sh —— 确认 conda 能否提供 CUDA ≥ 12.8（绕开系统 nvcc 12.1）
+# 03_p_conda_cuda.sh —— 确认 conda 能否提供 CUDA ≥ 12.8（绕开系统 nvcc 12.1）
 #
 # 背景（2026-12-11 实测）：
 #   系统 nvcc = 12.1 → 编不出 sm_100 kernel（Blackwell 需 CUDA Toolkit ≥ 12.8）
@@ -9,7 +9,7 @@
 # 本脚本只查「能不能装」和「装哪个版本」，**不实际安装**。
 # 用法：
 #   source ~/miniconda3/etc/profile.d/conda.sh   # 先 source，否则 conda 不在 PATH
-#   bash yellow_hisi_b200/03_conda_cuda.sh
+#   bash yellow_hisi_b200/03_p_conda_cuda.sh
 #   # 贴 VERDICT3 那一行即可
 set -o pipefail
 

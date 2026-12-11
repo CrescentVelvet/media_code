@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 00_precheck.sh —— 黄区 B200 单机一次性自检（只读，不写任何东西、不占 GPU）
+# 00_p_precheck.sh —— 黄区 B200 单机一次性自检（只读，不写任何东西、不占 GPU）
 #
 # AI 无法登录这台机器，所以本脚本的目的只有一个：
 #   把「我判断不了、必须你告诉我」的东西一次打全，省掉挤牙膏式来回。
@@ -7,7 +7,7 @@
 # 用法（在服务器上，仓库任意位置均可）：
 #   cd <代码仓>/media_code/yellow_hisi_b200
 #   HISI_B200_MODEL_DIR=/path/model HISI_B200_DATA_DIR=/path/data HISI_B200_OUT_DIR=/path/out \
-#     bash 00_precheck.sh 2>&1 | tee ~/precheck_$(date +%Y%m%d_%H%M).log
+#     bash 00_p_precheck.sh 2>&1 | tee ~/precheck_$(date +%Y%m%d_%H%M).log
 #
 # 变量都可缺省：缺哪个就报哪个，不中断，方便你一次看到全部缺口。
 # 末尾必须有 HISI_B200_PRECHECK_DONE，没看到说明脚本中途死了。

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 02_probe2.sh —— 第二轮细化探针（针对 01_probe 的三个异常）
+# 02_p_probe2.sh —— 第二轮细化探针（针对 01_probe 的三个异常）
 #
 # 01_probe 实测（2026-12-11）：
 #   G=B200x7  但物理 8 张 → 有卡不可见？
@@ -10,7 +10,7 @@
 # 本脚本只回答这 5 个问题，终端仍只打一行 VERDICT2，细节落日志。
 #
 # 用法：
-#   bash yellow_hisi_b200/02_probe2.sh
+#   bash yellow_hisi_b200/02_p_probe2.sh
 #   # 贴 VERDICT2 那一行即可
 set -o pipefail
 

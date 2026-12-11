@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 02_fetch_repos_weights.sh —— 黄区 B200：给 2Xplat 打补丁 + 下载 FineSplat Stage-1 权重
+# 11_fetch_repos_weights.sh —— 黄区 B200：给 2Xplat 打补丁 + 下载 FineSplat Stage-1 权重
 #
 # 🔒 AI 无法接触这台机器。峰哥手动执行，输出贴回来。
 #
@@ -10,7 +10,21 @@
 #   B. 下载 FineSplat 官方 `train/stage1_224res.pt`（本实验起点）
 #
 # ════════════════════════════════════════════════════════════════
-# ⚠️ 只下一个权重，不是三个 —— 5.1G + 5.6G 是白省
+# ⚠️ 还要下一个你可能没料到的：VGG19 感知损失权重（548 MB）
+# ════════════════════════════════════════════════════════════════
+#   配置里 `perceptual_loss_weight: 0.2`（官方 stage1.yaml 值）→ `LossComputer.__init__`
+#   会无条件 `PerceptualLoss()` → `_load_weights()` → **os.system("wget https://www.vlfeat.org/...")**。
+#   这是**运行时隐式下载**，走的是 vlfeat.org（不是 HF、不是 pypi），黄区可能不通。
+#   ⚠️ `os.system` 的失败**不抛异常**：wget 挂了就留一个 0 字节/HTML 文件，
+#      接着 `scipy.io.loadmat` 才炸，报错点离真因很远。
+#   所以本脚本**预先下好并校验**，让 `_load_weights` 的 `if not weight_file.exists()` 短路。
+#   落点必须是 **2Xplat 仓根下的 pretrained_weights/**（loss.py:107 写死相对路径，
+#   而训练 cwd 就是仓根）。
+#   若这个权重下不到，唯一的替代是把 `perceptual_loss_weight` 设 0 —— 那是**改配方**，
+#   与官方 stage1.yaml 不再一致，必须在报告里写明，不要悄悄改。
+#
+# ════════════════════════════════════════════════════════════════
+# ⚠️ 只下一个 Stage-1 权重，另两个大件是白省（5.1G + 5.6G）
 # ════════════════════════════════════════════════════════════════
 #   本实验起点是 **train/stage1_224res.pt**（外观分支，914 键）。
 #   不需要 `finesplat_224res.pt`（5.6 GB，那是 Stage1+Stage2 端到端评测权重）。
@@ -44,7 +58,20 @@
 #      ② 断点恢复不恢复 EMA（`update_ema(..., decay=0)` 会把 EMA 覆盖成当前 model）。
 #      本实验首次启动 `resume_ckpt=""`，走不到 resume 分支，但**断点恢复时必须有**。
 #
-#   4) 2xplat_da3_grad_ckpt.patch
+#   4) 2xplat_exp448_loadckpt.patch  [exp448-loadckpt]
+#      🔴 **本实验最容易静默损坏权重的一处**。构造期 `_build_appearance_modules`
+#      会把 `mvp_weights_path` 交给 `_expand_gaussian_head`，而 10 号迁移产物
+#      **缺 `_image_offset_version` 标记**：
+#        ① `if image_offset and w.shape == ...` 因 image_offset=False **短路**，
+#           shape 检查根本不执行；
+#        ② 1472 % 23 == 0、side_old=8、8 % 8 == 0 → 循环正常 break；
+#        ③ k=1 时 rearrange+mean 是 no-op，但 `split(..., [3, C, ...])` 把
+#           `[depth, off_x, off_y]` 当 xyz 三行 → **depth 被三者平均、offset 清零**。
+#      ⇒ 权重静默损坏且不报错。本补丁让构造期只做形状预检、**不做 layout 转换**，
+#        真正的加载交给紧随其后的 `model.load_ckpt(mvp_weights_path)`
+#        （`train.py::load_model`，它直接读 ema 不转换）。
+#
+#   ✋ 2xplat_da3_grad_ckpt.patch
 #      ⚠️ **本实验不打**。它给 DA3 开 gradient checkpointing，
 #      而 11 号薄壳把 pose_regressor 置 None，DA3 根本不参与前向。
 #      打上无害但也无用，且多一处与官方分叉 —— 不打。
@@ -61,7 +88,7 @@
 # 用法：
 #   HISI_B200_CODE_ROOT=/path/parent HISI_B200_MODEL_DIR=/path/model \
 #   HISI_B200_CONDA_ENV=2xplat \
-#     bash yellow_hisi_b200/02_fetch_repos_weights.sh 2>&1 | tee ~/fetch_$(date +%Y%m%d_%H%M).log
+#     bash yellow_hisi_b200/11_fetch_repos_weights.sh 2>&1 | tee ~/fetch_$(date +%Y%m%d_%H%M).log
 #
 #   HF_ENDPOINT=https://hf-mirror.com 可选（境外源不通时用镜像）。
 #   SKIP_WEIGHTS=1 只打补丁不下权重。
@@ -99,7 +126,7 @@ echo "  MODEL_DIR: $MODEL_DIR"
 echo "  HF_ENDPOINT: ${HF_ENDPOINT:-（未设置，直连 huggingface.co）}"
 
 # ── 前置检查（README §4.3：先校验输入，再建输出目录）
-[ -f "$REPO_2X/src/model/model.py" ] || die "缺 2Xplat 仓 $REPO_2X（先跑 01_setup_env_2xplat.sh）"
+[ -f "$REPO_2X/src/model/model.py" ] || die "缺 2Xplat 仓 $REPO_2X（先跑 10_setup_env_2xplat.sh）"
 [ -d "$PATCH_DIR" ] || die "缺补丁目录 $PATCH_DIR"
 if [ ! -d "$MODEL_DIR" ]; then
     bad "HISI_B200_MODEL_DIR 不存在: $MODEL_DIR"
@@ -142,9 +169,10 @@ if [ ! -d "$REPO_2X/.git" ]; then
     echo "     → git apply 仍可工作（不需要 .git），但失败时无法 git diff 排查"
 fi
 
-apply_patch "2xplat_stage1c_offset.patch"  "src/model/model.py"              "\[stage1c\]"
-apply_patch "2xplat_exp448_stop_v10.patch" "src/commands/train.py"           "exp448-stop"
-apply_patch "2xplat_stage1_resume.patch"   "src/utils/training_utils.py"    "\[stage1c\] 传入则恢复 ckpt 内 EMA"
+apply_patch "2xplat_stage1c_offset.patch"   "src/model/model.py"           "\[stage1c\]"
+apply_patch "2xplat_exp448_stop_v10.patch"  "src/commands/train.py"        "exp448-stop"
+apply_patch "2xplat_stage1_resume.patch"    "src/utils/training_utils.py" "\[stage1c\] 传入则恢复 ckpt 内 EMA"
+apply_patch "2xplat_exp448_loadckpt.patch"  "src/model/model.py"           "exp448-loadckpt"
 
 echo
 echo "  补丁标记计数（贴日志时带上，便于我核对）："
@@ -170,6 +198,15 @@ grep -q 'config.training.get("stop_steps"' "$REPO_2X/src/commands/train.py" \
 grep -qE '^\s*10:\s*\(40' "$REPO_2X/src/datasets/dynamic_dataset.py" \
     && ok "10 视角窗口在（dynamic_dataset.py）" \
     || die "dynamic_dataset.py 缺 10 视角条目 —— num_views=[10] 会 NotImplementedError"
+# 🔴 最关键的一条：构造期必须**不再**调用 _expand_gaussian_head。
+#    若这行还在，迁移产物会被当 xyz 布局重写 → depth 被平均、offset 清零，静默损坏。
+if grep -qE '^\s+state_dict = self\._expand_gaussian_head\(state_dict\)\s*$' \
+        "$REPO_2X/src/model/model.py"; then
+    bad "构造期仍在调用 _expand_gaussian_head —— 迁移产物会被静默损坏！"
+    echo "     → 缺 2xplat_exp448_loadckpt.patch。重跑本脚本（它是幂等的）"
+    die "loadckpt 补丁未生效"
+fi
+ok "构造期不走 _expand_gaussian_head（迁移产物不会被二次转换）"
 
 # ════════════════════════════════════════════════════════════
 echo
@@ -211,7 +248,7 @@ else
         # --local-dir 保留 train/ 子目录结构 → 落 $MODEL_DIR/train/stage1_224res.pt
         if ! $HF_CLI download HyebinKim/FineSplat train/stage1_224res.pt \
                 --local-dir "$MODEL_DIR" 2>&1 | tail -8; then
-            die "权重下载失败（网络问题先跑 00_precheck.sh 第 8 节）"
+            die "权重下载失败（网络问题先跑 00_p_precheck.sh 第 8 节）"
         fi
         # 落点可能是 $MODEL_DIR/train/stage1_224res.pt；统一成 $CKPT 便于后续脚本引用
         if [ ! -f "$CKPT" ] && [ -f "$MODEL_DIR/train/stage1_224res.pt" ]; then
@@ -228,11 +265,77 @@ fi
 
 # ════════════════════════════════════════════════════════════
 echo
+echo "## 3. VGG19 感知损失权重（perceptual_loss_weight=0.2 的隐式依赖）"
+# 落点必须精确：loss.py:107 写死 `Path("pretrained_weights/imagenet-vgg-verydeep-19.mat")`
+# （相对 cwd = 2Xplat 仓根）。放别处不会被识别，运行时又会去 wget。
+MAT="$REPO_2X/pretrained_weights/imagenet-vgg-verydeep-19.mat"
+MAT_URL="https://www.vlfeat.org/matconvnet/models/imagenet-vgg-verydeep-19.mat"
+
+if [ "${SKIP_WEIGHTS:-0}" = "1" ]; then
+    warn "SKIP_WEIGHTS=1 → 跳过 VGG19 权重"
+elif [ -f "$MAT" ] && [ "$(stat -c %s "$MAT" 2>/dev/null || echo 0)" -gt 100000000 ]; then
+    ok "已存在 $MAT ($(du -h "$MAT" 2>/dev/null | cut -f1))"
+else
+    # ⚠️ 可能是上次 wget 挂掉留的 0 字节 / HTML 错误页 —— 必须清掉，
+    #    否则 `_load_weights` 的 `if not exists()` 会短路，随后 loadmat 报无关错误。
+    if [ -f "$MAT" ]; then
+        warn "$MAT 存在但大小可疑（$(stat -c %s "$MAT" 2>/dev/null || echo '?') 字节），删除重下"
+        rm -f "$MAT" || die "删不掉损坏的 $MAT（请人工处理）"
+    fi
+    mkdir -p "$(dirname "$MAT")" || die "建 pretrained_weights/ 失败"
+    echo "  📥 wget $MAT_URL  (≈548 MB，非 HF/非 pypi，境外站)"
+    if ! wget -c --tries=3 --timeout=60 -O "$MAT" "$MAT_URL" 2>&1 | tail -4; then
+        bad "vlfeat.org 下载失败"
+        echo "     → 这是**运行时隐式依赖**：不下好的话，LossComputer 构造期会自己 wget，"
+        echo "        失败不抛异常（os.system），只留坏文件，到 scipy.io.loadmat 才炸。"
+        echo "     → 处置二选一（都要贴回告诉我）："
+        echo "        a) 换源/代理后重跑本脚本；"
+        echo "        b) 把 perceptual_loss_weight 改 0 —— **这是改配方**，"
+        echo "           与官方 stage1.yaml（0.2）不再一致，报告必须写明。"
+        die "VGG19 权重缺失"
+    fi
+    ok "已下载 $MAT ($(du -h "$MAT" 2>/dev/null | cut -f1))"
+fi
+
+if [ -f "$MAT" ]; then
+    # scipy.io.loadmat 能读才算数（loss.py:119）。HTML 错误页在这里会被抓出来。
+    python - "$MAT" <<'PY' || die "VGG19 .mat 校验失败（多半下到了 HTML 错误页）"
+import os, sys
+p = sys.argv[1]
+sz = os.path.getsize(p)
+print(f"  大小 = {sz/1024**2:.1f} MiB")
+if sz < 100 * 1024 * 1024:
+    print(f"  ❌ 只有 {sz} 字节 —— 不是 548MB 的 .mat")
+    raise SystemExit(1)
+with open(p, "rb") as f:
+    head = f.read(64)
+if not head.startswith(b"MATLAB"):
+    print(f"  ❌ 文件头不是 MATLAB 格式: {head[:32]!r}")
+    print("     → 下到的是 HTML 错误页，删掉重下")
+    raise SystemExit(1)
+try:
+    import scipy.io
+    d = scipy.io.loadmat(p)
+except Exception as e:
+    print(f"  ❌ loadmat 失败: {type(e).__name__}: {e}")
+    raise SystemExit(1)
+if "layers" not in d:
+    print(f"  ❌ 缺 'layers' 键（实际键 {[k for k in d if not k.startswith('__')][:5]}）")
+    raise SystemExit(1)
+n = d["layers"][0].shape[0]
+print(f"  ✅ .mat 校验通过：layers {n} 项（loss.py 需要 16 个 layer 的权重）")
+if n < 35:
+    print(f"  ⚠️ layers 只有 {n} 项，loss.py 的 layer_indices 最大到 34，可能不够")
+PY
+fi
+
+# ════════════════════════════════════════════════════════════
+echo
 hr
 echo "🎉 HISI_B200_FETCH_DONE"
 echo
 echo "下一步："
-echo "  bash yellow_hisi_b200/03_verify_env.sh    # 真跑 sm_100 kernel + 权重结构自检"
+echo "  bash yellow_hisi_b200/12_verify_env.sh    # 真跑 sm_100 kernel + 权重结构自检"
 echo
 echo "⚠️ 04 号之前不要起训练：10 号迁移产物、11 号薄壳 229 键、数据清单格式"
-echo "   三道硬门都还没验（04_gate_checks.sh）。"
+echo "   三道硬门都还没验（13_gate_checks.sh）。"

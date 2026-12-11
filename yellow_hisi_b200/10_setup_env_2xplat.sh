@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 01_setup_env_2xplat.sh —— 黄区 B200：建 2Xplat 训练环境（sm_100 编译）
+# 10_setup_env_2xplat.sh —— 黄区 B200：建 2Xplat 训练环境（sm_100 编译）
 #
 # 🔒 AI 无法接触这台机器。本脚本由峰哥手动执行，输出贴回来。
 #    实时故障排查优先在服务器上输入 `codeagent`（黄区本地 AI）。
@@ -30,7 +30,7 @@
 # 用法（在服务器上，仓库任意位置）：
 #   HISI_B200_CONDA_ENV=2xplat HISI_B200_CODE_ROOT=/path/parent \
 #   HISI_B200_PIP_INDEX=https://pypi.org/simple \
-#     bash yellow_hisi_b200/01_setup_env_2xplat.sh 2>&1 | tee ~/setup_$(date +%Y%m%d_%H%M).log
+#     bash yellow_hisi_b200/10_setup_env_2xplat.sh 2>&1 | tee ~/setup_$(date +%Y%m%d_%H%M).log
 #
 #   FORCE_RECREATE=1 可删掉 env 重建（会删整个 env 目录，先确认里面没别的东西）。
 #   SKIP_GSPLAT=1 只建 env 不编 gsplat（想先验证 import 链时用）。
@@ -98,7 +98,7 @@ if ! command -v conda >/dev/null 2>&1; then
     done
     unset _cb
 fi
-command -v conda >/dev/null 2>&1 || die "找不到 conda。请先跑 00_precheck.sh 第 5 节，把 conda 前缀贴回来再定 HISI_B200_CONDA_ENV"
+command -v conda >/dev/null 2>&1 || die "找不到 conda。请先跑 00_p_precheck.sh 第 5 节，把 conda 前缀贴回来再定 HISI_B200_CONDA_ENV"
 ok "conda: $(conda --version 2>/dev/null)  base=$(conda info --base 2>/dev/null)"
 
 # ── 磁盘：先看 CODE_ROOT 在哪个盘、有多少空间（README §4.3：先检查后建）
@@ -210,7 +210,7 @@ else
             rm -f "$CODE_ROOT/2Xplat.tar.gz"
             warn "tarball 落地：**无 .git**，后续贴日志无法对应 commit（记录 main HEAD 即可）"
         else
-            die "git clone 与 tarball 都失败 —— 先跑 00_precheck.sh 第 8 节看 github.com 通不通"
+            die "git clone 与 tarball 都失败 —— 先跑 00_p_precheck.sh 第 8 节看 github.com 通不通"
         fi
     fi
 fi
@@ -308,7 +308,7 @@ hr
 echo "🎉 HISI_B200_SETUP_ENV_DONE"
 echo
 echo "下一步："
-echo "  bash yellow_hisi_b200/02_fetch_repos_weights.sh   # 打补丁 + 下 stage1_224res.pt"
-echo "  bash yellow_hisi_b200/03_verify_env.sh            # 真跑 sm_100 kernel"
+echo "  bash yellow_hisi_b200/11_fetch_repos_weights.sh   # 打补丁 + 下 stage1_224res.pt"
+echo "  bash yellow_hisi_b200/12_verify_env.sh            # 真跑 sm_100 kernel"
 echo
 echo "⚠️ 贴回日志时请带上本脚本开头的 HEAD，否则我无法对应代码版本。"
