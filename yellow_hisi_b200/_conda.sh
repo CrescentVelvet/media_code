@@ -61,7 +61,13 @@ hq_conda_activate() {
     [ -n "$env_name" ] || return 1
     hq_conda_ensure || return 1
     # activate 是 shell 函数，必须在 source 之后调用
-    conda activate "$env_name" 2>/dev/null || return 1
+    # ⚠️ 原来 `2>/dev/null` 把真实错误吞掉（2026-12-11 峰哥踩到：只看到
+    #    "activate 2xplat 失败"，不知道是 env 不存在还是路径问题）。
+    #    改为：错误落 stderr 让调用方能看到，但仍返回 1 让上层判失败。
+    if ! conda activate "$env_name" 2>&1; then
+        echo "  ⚠️  conda activate $env_name 失败" >&2
+        return 1
+    fi
     return 0
 }
 

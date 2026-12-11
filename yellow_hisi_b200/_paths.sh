@@ -31,7 +31,14 @@ if [ -n "${HISI_B200_CONDA_ENV:-}" ]; then
 else
     export HISI_B200_CONDA_ENV_EXPLICIT=0
 fi
-export HISI_B200_CONDA_ENV="${HISI_B200_CONDA_ENV:-2xplat}"
+# ⚠️ 默认值必须是 **finesplat**，不是 2xplat（2026-12-11 峰哥踩到）：
+#    10 号已改为「复用已有 env、**不做 conda create**」，实际用的是 finesplat
+#    （08_p_env_probe.sh 实测可复用）。而 11~15 号直接读这个变量去 activate，
+#    默认 2xplat **根本不存在** → 11 号报「activate 2xplat 失败，用当前 python」
+#    → 后续 loadmat 等依赖全缺（No module named 'scipy'）。
+#    10 号里另有 HISI_B200_CONDA_ENV_EXPLICIT 判据：显式 export 过就尊重，
+#    否则用 finesplat；这里默认值跟着对齐，避免两处不一致。
+export HISI_B200_CONDA_ENV="${HISI_B200_CONDA_ENV:-finesplat}"
 
 # ── 手动资源源目录（05_p_stage.sh 用）──
 export HISI_B200_STAGE_SRC="${HISI_B200_STAGE_SRC:-$_HISI_ROOT/dataset}"

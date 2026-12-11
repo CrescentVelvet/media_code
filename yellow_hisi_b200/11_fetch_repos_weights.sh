@@ -246,8 +246,18 @@ else
     # 原来写成 `if command -v conda` → 没预先 source 时整块跳过、静默不激活。
     # 改用 _conda.sh 无条件 ensure；仍保留「激活失败只 warn」的宽松语义。
     source "$SCRIPT_DIR/_conda.sh"
-    hq_conda_activate "$HISI_B200_CONDA_ENV" \
-        || warn "activate $HISI_B200_CONDA_ENV 失败，用当前 python（可能缺依赖）"
+    # 🔴 2026-12-11 峰哥踩到：原先「激活失败只 warn」→ 带着系统 python 继续跑，
+    #    到 loadmat 才报 `No module named 'scipy'`，**报错离真因很远**。
+    #    真因其实是 env 名不对（_paths.sh 默认 2xplat，而 10 号实际用 finesplat）。
+    #    改为：激活失败直接停，并提示可能的原因。
+    if ! hq_conda_activate "$HISI_B200_CONDA_ENV"; then
+        echo "  ❌ activate $HISI_B200_CONDA_ENV 失败"
+        echo "     → 先确认 env 存在：conda env list"
+        echo "     → 10 号用的是 finesplat（不做 conda create），_paths.sh 默认已对齐"
+        echo "     → 若确实要别的 env：export HISI_B200_CONDA_ENV=<名字> 后重跑"
+        die "conda env 激活失败：$HISI_B200_CONDA_ENV"
+    fi
+    ok "已激活 $HISI_B200_CONDA_ENV → $(command -v python)"
 
     if [ -f "$CKPT" ]; then
         echo "  ⏭️  已存在 $CKPT ($(du -h "$CKPT" 2>/dev/null | cut -f1))"
