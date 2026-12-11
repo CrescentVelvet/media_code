@@ -8,7 +8,7 @@
 > ④ **ckpt 不能反推调度器类型**——`lr_lambdas=[{},{}]` 为空、`_last_lr = base_lrs = 8e-6`，只能说"保存时 lr 是 8e-6"，§7.1b；
 > ⑤ **裁切不是空操作，且纯 UE 同样受影响**——`square_crop=true` 时 target 是 800×448，`start_w=176` 真在裁；UE 1:1 被纵向拉伸 78.6%，§4.0b。
 > v2.0：基模由 MVP `mvp.pt` 换成 `finesplat_448res_hr_stage1_B001.pt`（448²、`src.model.stage1.Stage1Model`）；三臂 A0/A1/A2 → F0/F2（+ 可选 F1），删对 F1 的强制依赖。v1.2~v1.9 见 §11。
-> ⚠️ **本文所有训练/评测链路对 FineSplat Stage-1 均未跑通**，详见 §7.1。MVP 侧成果只能复用**数据转换、划分、评测产物**，**训练与评测接口必须重新适配**。
+> ⚠️ **本文所有训练/评测链路对 FineSplat Stage-1 均未跑通**，详见 §7.1。**2026-12-11 11:57 仓库发生改线**：`finesplat` 侧另起一路（官方 224 起点 + 迁移到 p8/gpp64），与本文不是同一实验，两者关系见 §9.1b。MVP 侧成果只能复用**数据转换、划分、评测产物**，**训练与评测接口必须重新适配**。
 > 数据：`D:\dataset\训练数据\UE-20261208-91组`（91 case，1 空 → 90 有效；已转蓝区 22G）。
 > 基模：`D:\wheel\finesplat\finesplat_448res_hr_stage1_B001.pt`（4,975,894,479 B，sha256 `60737843d6cadcabbbed181ae8ffd1c72c546ab7cca42d97877e7ec633274733`，与旁置 `.sha256` 一致）。
 > FineSplat 官方仓：蓝区 `/data/00950754/repos/FineSplat`；本机 `C:/code/FineSplat`。
@@ -721,7 +721,7 @@ FineSplat 侧完全不同：`src/utils/dataset_utils.py:45` `scale = max(th/h, t
 | **0-a′** | 三份清单（train/test/diag）**未变**，仍可复用；仅 `ue_eval_views.json` 需重新分发到蓝区 | 蓝区 `ue_eval_views.json` 的 sha256 = `2faed1eb…` |
 | **0-b** ✅ | **移植 `_prepare_image_and_intrinsics`**（§4.0b） | **参考实现已完成**：`mvp/_prep.py`（cover + center crop + 主点偏移 + LANCZOS）。`mvp/53_check_prep_consistency.py` 在 WSL 真实 torch 环境与 FineSplat 官方函数**逐位对拍通过**（图像 `max|Δ|=0`、内参 `max|Δ|=0`）；UE 2048²→448² 无变形（`start_w=start_h=0`、`sx/sy=1.000000`）；DL3DV 960×540→796×448 裁 348 列、`sx/sy=0.9994`；反证 MVP 拉伸口径各向异性 1.7857 |
 | **0-b′** | **把 `_prep` 接进 MVP `data/dataset.py`**，并改 config（`train_stage: 1`、`resize_h=resize_w=448`、`square_crop: true`、`freeze_prev: false`） | 见 §7.1a-补：`train_stage: 2` 会硬编码 Prope 960×544，**只改 resize 不够** |
-| **0-c** ⛔ | **B1 训练链适配**（§7.1a 五条清单） | **阻塞**：实测 `gaussian_decoder` shape 不匹配（`1984` vs `92`），B001 是 `patch=4/gpp=4`、MVP 是 `patch=8/像素对齐`。**需要峰哥在 C-1/C-2/C-3 中选一条**（§9.1a），选前不得动模型代码 |
+| **0-c** ⛔ | **B1 训练链适配**（§7.1a 五条清单） | **阻塞**：实测 `gaussian_decoder` shape 不匹配（`1984` vs `92`），B001 是 `patch=4/gpp=4`、MVP 是 `patch=8/像素对齐`。**需要峰哥在 C-1/C-2/C-3 中选一条**（§9.1a），选前不得动模型代码。⚠️ **改线后多出第四种可能**：并入 `finesplat` 侧实验线（迁移到 p8/gpp64，`10` 号脚本已实现），但那会重定义本文 F0 基线，见 §9.1b |
 | **0-c′** | 按选定路径改造，并做 step-0 对齐 | DA3 不参与前向（双证）；163 appearance 全中 / 0 shape 不匹配；更新参数前复现 B001 推理 |
 | **0-d** ✅ | **B001 上传蓝区**（`canada_h100/57_finesplat_b001_upload.sh`） | **已完成**（2h47m，rsync 均速 497 KB/s）：远端 `/data/00950754/model/finesplat/finesplat_448res_hr_stage1_B001.pt`，大小 `4975894479` 与本地一致；**sha256 双向对拍一致** `60737843d6cadcabbbed181ae8ffd1c72c546ab7cca42d97877e7ec633274733`；伴生 `.sha256` 已落盘 |
 | **0-e** | **写 UE 榜评测器**（§7.1 B3） | 能用 B001 在 Cooper 4 例上出 F0 数（10 输入 + 2 局部内插） |
@@ -748,6 +748,24 @@ FineSplat 侧完全不同：`src/utils/dataset_utils.py:45` `scale = max(th/h, t
 > **为什么必须先停在这里**：0-c 的选法决定了 F0 与 F2 的**共同代码基线**。选错会导致 F2−F0 里混入表示差异（和 §4.0b 的预处理差异是同一类错误）。而 0-a/0-b 已完成且与这条无关，不受影响。
 >
 > **不做的事**：不与 0-c 冲突的 0-e（UE 榜评测器）可以继续，但它同样需要一份**能加载 B001 的前向代码**，所以也卡在这里。
+
+### 9.1b ⚠️ 本文与 `finesplat/ABLATION_448_P8_GPP64.md` 的关系（2026-12-11 改线后，必读）
+
+**11:57 起仓库发生了一次改线**（`finesplat` 侧 commit `00c16bd`/`da047e5`/`068f58a`），本文（`mvp/UE_DATA_EXPERIMENT.md`）**尚未随之改写**。两者不是同一实验，**不得混引数字**：
+
+| | 本文（MVP UE 增训） | `finesplat/ABLATION_448_P8_GPP64.md`（v4） |
+|---|---|---|
+| 起点 | **`finesplat_448res_hr_stage1_B001.pt`**（229 键，p4/gpp4） | **官方 `train/stage1_224res.pt`**（914 键，同为 p4/gpp4） |
+| 目标布局 | **保持 p4/gpp4 不动**（本实验只做数据侧增训，不改表示） | **迁移到 p8/gpp64**（448²） |
+| 模型类 | MVP `train_stage3.py` 训练链（B001 由它产生，§7.1a 已证） | `TwoExpertModel` + `11` 号动态子类 |
+| 位姿 | GT 相机（B001 无 `pose_regressor`） | GT 注入 + 彻底关 DA3（`11` 号，已实测反向 162 参数全有梯度） |
+| 当前状态 | 0-a/0-b/0-d 完成，0-c 曾因 `gaussian_decoder` 宽度阻塞 | 两个 P0 已完成，待 960P 转换/清单/yaml/冒烟 |
+
+> **§9.1a 的三选一（C-1/C-2/C-3）在改线后已不再是唯一出路**。改线走的是「迁移权重到目标布局」这条路（相当于 C-1 的替代：不改 MVP 侧，而在 `finesplat` 侧把权重重排成目标形状）。
+>
+> **但本条不改变本文的判断**：本文要的是「在 p4/gpp4 的 B001 上做 UE 增训」，若仍走这条路，§9.1a 依然要选。**若决定并入改线（改用 224 起点 + p8/gpp64），则本文主判据 `F2 − F0 ≥ +1.0 dB` 的基线要重定义**（F0 不再是 B001）。
+>
+> ∴ **下一步的岔路口不在技术，而在选哪条实验线**。这一点必须峰哥定，我不自行合并。
 
 ### 9.2 阶段 1：Step-0 对齐与冒烟（§4.1）
 
