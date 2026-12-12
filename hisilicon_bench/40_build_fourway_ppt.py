@@ -148,36 +148,40 @@ def build_full_image(img):
 </Slide>'''.replace("{IMG}", img)
 
 
-def build_case(case, vals, strip, n=10):
-    """case 页 = 标题区 + 一行四列视频（后填）+ 底部静态对比带（图片）。
+def build_case(case, vals, n=10):
+    """case 页 = 标题区 + 一行四列视频（视频框由 python-pptx 后填）+ 底部一行文字汇总。
 
-    ## 版式：一行四列，不是 2×2
+    ## 版式：一行四列，四个视频并列铺满
     四臂对比的叙事是「海思 → 224 → 448 → 896 逐级增训」，横向一行读得通顺；
     2×2 会把这个顺序拆成 Z 字（896 落到右下），读者要回头找对应关系。
 
-    ## 视频列必须与底部静态带的臂格**逐列对齐**
-    静态带是 5 格等宽方形（GT 在第 1 格，四臂在 2–5 格）：
-        5S + 4×8 + 2×16 = 960 → S = 179.2；格 x = [16, 203.2, 390.4, 577.6, 764.8]
-    所以视频也落在第 2–5 列（x 与 S 同上），**不要从 x=16 起铺四列** ——
-    那样四臂会与静态带错开一格，读者把第 2 格「海思」读成第 1 列。
+    ⚠️ **不要在这页再放静态帧拼图**（2026-12-12 峰哥明确否掉）：视频本身就是画面，
+    下方再贴一排同视角静态图属于重复内容，页面变成上下两排一样的图。
+    静态帧只在需要单独举证某个退例时才单独出图（case31 用 `_cmp_case31_v00.png`）。
 
-    DSL(1280×720) → 成品(960×540) 是 ×0.75，所以 DSL 侧坐标要 ÷0.75。
-    ⚠️ DSL 的 top 与 add_movie 的 TOP 必须对齐：标签在 y=94 DSL（≈70.5pt），视频从 104pt 起。
+    几何（成品 960×540 pt）：4W + 3gap + 2margin = 960，margin=16, gap=12 → **W=223**。
+    DSL(1280×720) → 成品(960×540) 是 ×0.75，所以 DSL 侧坐标要 ÷0.75：
+      成品 XS = [16, 251, 486, 721] → DSL [21.3, 334.7, 648, 961.3]，宽 297.3。
+    纵向：标签 76pt、视频 120pt 起、底 343pt、汇总 400pt 起。
+
+    ⚠️ DSL 的 top 与 add_movie 的 TOP 必须对齐，否则标签会浮在视频框外。
     """
-    # 成品坐标（pt）：与 41 号脚本 strip 的格 x 完全一致
-    S = 179.2
-    VID_W = S
-    xs_dsl = [(203.2 + j * (S + 8.0)) / 0.75 for j in range(4)]
+    MARGIN, GAP = 16.0, 12.0
+    VID_W = (960.0 - 2 * MARGIN - 3 * GAP) / 4.0      # 223.0
+    VID_TOP = 120.0
+    LABEL_TOP = 76.0
+    xs_dsl = [(MARGIN + j * (VID_W + GAP)) / 0.75 for j in range(4)]
     w_dsl = VID_W / 0.75
     blocks = []
     for x, (arm, name, sub, rgb), v in zip(xs_dsl, ARMS, vals):
         col = "#%s" % hexs(rgb)
-        blocks.append(f'''    <Box style={{{{ position: 'absolute', top: 94, left: {x:.1f}, width: {w_dsl:.1f} }}}}>
-        <Text style={{{{ fontSize: 16, fontWeight: 'bold', color: '{col}' }}}}>{name}</Text>
-        <Text style={{{{ fontSize: 11, color: '#8B97A8' }}}}>{sub}　·　PSNR {v:.2f}</Text>
+        blocks.append(f'''    <Box style={{{{ position: 'absolute', top: {LABEL_TOP / 0.75:.1f}, left: {x:.1f}, width: {w_dsl:.1f} }}}}>
+        <Text style={{{{ fontSize: 18, fontWeight: 'bold', color: '{col}' }}}}>{name}</Text>
+        <Text style={{{{ fontSize: 12, color: '#8B97A8' }}}}>{sub}　·　PSNR {v:.2f}</Text>
     </Box>''')
     body = "\n".join(blocks)
-    # 静态带：成品 x=16 w=928 → DSL 21.3 / 1237.3；top 298 → DSL 397.3；高 217 → 289.3
+    spread = max(vals) - min(vals)
+    best, worst = max(vals), min(vals)
     return f'''<Slide style={{{{ width: 1280, height: 720, background: '#FFFFFF', padding: 0, position: 'relative' }}}}>
     <Box style={{{{ position: 'absolute', top: 0, left: 0, width: 1280, height: 8, background: '#1E4FA8' }}}} />
     <Box style={{{{ position: 'absolute', top: 16, left: 60, width: 1160, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-end' }}}}>
@@ -185,13 +189,14 @@ def build_case(case, vals, strip, n=10):
         <Text style={{{{ fontSize: 14, color: '#8B97A8' }}}}>{n} 个采集视角　·　4 个算法同轨迹</Text>
     </Box>
     <Box style={{{{ position: 'absolute', top: 56, left: 60, width: 1160 }}}}>
-        <Text style={{{{ fontSize: 13, color: '#4A5568' }}}}>上：内插轨迹视频（Catmull-Rom + SLERP，24 fps，正放倒放拼接）　·　下：view_00 静态帧，首列为输入原图，2–5 列与上方视频严格同列　·　均渲染 704×704</Text>
+        <Text style={{{{ fontSize: 13, color: '#4A5568' }}}}>轨迹：10 个 context 机位串成开链，Catmull-Rom 位置 + SLERP 朝向，端点复制切线，不闭环　·　24 fps　·　正放倒放拼接　·　渲染 704×704</Text>
     </Box>
 {body}
-    <Box style={{{{ position: 'absolute', top: 397.3, left: 21.3, width: 1237.3, height: 289.3 }}}}>
-        <Image src="{{STRIP}}" style={{{{ width: 1237.3, height: 289.3, objectFit: 'contain' }}}} />
+    <Box style={{{{ position: 'absolute', top: 400, left: 60, width: 1160 }}}}>
+        <Box style={{{{ width: 1160, height: 1, background: '#D6DCE5', marginBottom: 16 }}}} />
+        <Text style={{{{ fontSize: 15, color: '#4A5568' }}}}>本页 PSNR 极差 {spread:.2f} dB（最高 {best:.2f} / 最低 {worst:.2f}）　·　四个 arm 各自在自己的坐标系建同构轨迹（海思端侧系 vs FineSplat 归一化系不通用），视觉等价</Text>
     </Box>
-</Slide>'''.replace("{STRIP}", strip)
+</Slide>'''
 
 
 def build_conclusion(avg, rows):
@@ -262,8 +267,6 @@ def main():
     ap.add_argument("--csv", required=True)
     ap.add_argument("--fig-dir", required=True)
     ap.add_argument("--vid-root", required=True)
-    ap.add_argument("--strip-dir", required=True,
-                    help="41_ 号脚本产出目录（strip_case<N>.png）")
     ap.add_argument("--out", required=True)
     ap.add_argument("--work", required=True)
     ap.add_argument("--expect", type=int, default=0)
@@ -307,11 +310,8 @@ def main():
     for idx, row in enumerate(rows):
         vals = (float(row["hisi"]), float(row["fs224"]),
                 float(row["fs448"]), float(row["b002"]))
-        strip_png = (Path(args.strip_dir) / f"strip_{row['case']}.png").resolve()
-        if not strip_png.is_file():
-            sys.exit(f"❌ 缺静态带 {strip_png}（先跑 41_make_fourway_case_strip.py）")
         p = work / f"c{idx+1:02d}.slide"
-        p.write_text(build_case(row["case"], vals, str(strip_png)),
+        p.write_text(build_case(row["case"], vals),
                      encoding="utf-8", newline="\n")
         if not slidep_append(out, p):
             sys.exit(f"❌ {row['case']} 页失败")
@@ -342,20 +342,19 @@ def main():
     if missing:
         sys.exit(f"❌ 找不到 case 页：{missing}")
 
-    # ---- 视频几何：必须与 build_case 的标签、41 号脚本的静态带格 x **三处一致**
-    # 静态带 5 格等宽：5S + 4×8 + 2×16 = 960 → S = 179.2，格 x = [16, 203.2, 390.4, 577.6, 764.8]
-    # 四臂落在 2–5 格，视频用同一组 x / S。
+    # ---- 一行四列几何（成品 960×540 pt），与 build_case 的标签坐标必须一致
+    # 4W + 3×gap + 2×margin = 960，margin=16, gap=12 → W = 223
+    # 纵向：标签 76、视频 120 起、底 343、底部汇总文字 400 起
     SLIDE_W, SLIDE_H = 960.0, 540.0
-    S = 179.2
-    VID_W = VID_H = S
-    VID_TOP = 104.0
-    XS = [203.2 + j * (S + 8.0) for j in range(4)]
-    assert abs(XS[0] - (16.0 + S + 8.0)) < 1e-6, "视频首列未与静态带第 2 格对齐"
-    assert abs(XS[-1] + VID_W - (16.0 + 5 * S + 4 * 8.0)) < 1e-6, "末列右缘与静态带不一致"
-    assert XS[-1] + VID_W <= SLIDE_W - 16.0 + 1e-6, "视频超出画布右缘"
-    assert VID_TOP + VID_H < 397.3, "视频压到底部静态带"
-    print(f"  📐 四列（对齐静态带 2–5 格）：S={VID_W:.1f} XS={[round(x,1) for x in XS]} "
-          f"右缘 {XS[-1]+VID_W:.1f} 底 {VID_TOP+VID_H:.1f} / 静态带起 397.3")
+    MARGIN, GAP = 16.0, 12.0
+    VID_W = (SLIDE_W - 2 * MARGIN - 3 * GAP) / 4.0      # 223.0
+    VID_H = VID_W                                       # 704² 方形源
+    VID_TOP = 120.0
+    XS = [MARGIN + j * (VID_W + GAP) for j in range(4)]
+    assert XS[-1] + VID_W <= SLIDE_W - MARGIN + 1e-6, "视频超出画布右缘"
+    assert VID_TOP + VID_H < 400.0, "视频压到底部汇总文字"
+    print(f"  📐 一行四列：W={VID_W:.1f} XS={[round(x,1) for x in XS]} "
+          f"右缘 {XS[-1]+VID_W:.1f} 底 {VID_TOP+VID_H:.1f}")
 
     n_movie = 0
     miss_vid = []

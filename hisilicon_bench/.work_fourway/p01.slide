@@ -1,0 +1,25 @@
+<Slide style={{ width: 1280, height: 720, background: '#FFFFFF', padding: 0, position: 'relative' }}>
+    <Box style={{ position: 'absolute', top: 0, left: 0, width: 1280, height: 8, background: '#1E4FA8' }} />
+    <Box style={{ position: 'absolute', top: 44, left: 60, width: 1160, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+        <Text style={{ fontSize: 15, color: '#8B97A8', letterSpacing: 2 }}>3D RECONSTRUCTION BENCHMARK</Text>
+        <Text style={{ fontSize: 15, color: '#8B97A8' }}>2026-12-12</Text>
+    </Box>
+    <Box style={{ position: 'absolute', top: 200, left: 60, width: 1160 }}>
+        <Text style={{ fontSize: 46, fontWeight: 'bold', color: '#0E3F8C', lineHeight: 1.24 }}>海思竞品 · FineSplat 原版 · 448 / 896 增训</Text>
+        <Text style={{ fontSize: 46, fontWeight: 'bold', color: '#0E3F8C', lineHeight: 1.24 }}>四方渲染质量对比</Text>
+        <Box style={{ width: 88, height: 4, background: '#1E4FA8', marginTop: 24, marginBottom: 20 }} />
+        <Text style={{ fontSize: 24, color: '#3D7BD9', fontFamily: 'Times New Roman', fontStyle: 'italic', lineHeight: 1.5 }}>Four-way Render Quality Benchmark across 34 Real Captures</Text>
+        <Text style={{ fontSize: 20, color: '#4A5568', lineHeight: 1.7, marginTop: 12 }}>统一 704×704 渲染　·　输入的 10 视角自一致 PSNR　·　白底 alpha 合成　·　整图无 mask</Text>
+    </Box>
+    <Box style={{ position: 'absolute', top: 596, left: 60, width: 1160, height: 1, background: '#D6DCE5' }} />
+    <Box style={{ position: 'absolute', top: 620, left: 60, width: 1160, flexDirection: 'row', justifyContent: 'space-between' }}>
+        <Box style={{ flexDirection: 'column', gap: 6 }}>
+            <Text style={{ fontSize: 16, color: '#1A2230', fontWeight: 'bold' }}>三维重建评测组</Text>
+            <Text style={{ fontSize: 15, color: '#8B97A8' }}>数据集：海思端侧重建拍摄数据 v2（34 case · 每 case 10 视角）</Text>
+        </Box>
+        <Box style={{ flexDirection: 'column', gap: 6, alignItems: 'flex-end' }}>
+            <Text style={{ fontSize: 15, color: '#8B97A8' }}>平均 PSNR</Text>
+            <Text style={{ fontSize: 15, color: '#4A5568' }}>海思 24.59　|　224 22.06　|　448 23.78　|　896 24.21 dB</Text>
+        </Box>
+    </Box>
+</Slide>

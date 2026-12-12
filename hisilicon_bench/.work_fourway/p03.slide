@@ -1,0 +1,6 @@
+<Slide style={{ width: 1280, height: 720, background: '#FFFFFF', padding: 0, position: 'relative' }}>
+    <Box style={{ position: 'absolute', top: 0, left: 0, width: 1280, height: 6, background: '#1E4FA8' }} />
+    <Box style={{ position: 'absolute', top: 8, left: 0, width: 1280, height: 712 }}>
+        <Image src="D:\output\results\hisilicon_bench\figures_fourway\fourway_curve.png" style={{ width: 1280, height: 712, objectFit: 'contain' }} />
+    </Box>
+</Slide>

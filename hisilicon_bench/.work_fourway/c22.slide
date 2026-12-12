@@ -1,0 +1,30 @@
+<Slide style={{ width: 1280, height: 720, background: '#FFFFFF', padding: 0, position: 'relative' }}>
+    <Box style={{ position: 'absolute', top: 0, left: 0, width: 1280, height: 8, background: '#1E4FA8' }} />
+    <Box style={{ position: 'absolute', top: 16, left: 60, width: 1160, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-end' }}>
+        <Text style={{ fontSize: 27, fontWeight: 'bold', color: '#1A2230' }}>case22　四方内插轨迹视频</Text>
+        <Text style={{ fontSize: 14, color: '#8B97A8' }}>10 个采集视角　·　4 个算法同轨迹</Text>
+    </Box>
+    <Box style={{ position: 'absolute', top: 56, left: 60, width: 1160 }}>
+        <Text style={{ fontSize: 13, color: '#4A5568' }}>轨迹：10 个 context 机位串成开链，Catmull-Rom 位置 + SLERP 朝向，端点复制切线，不闭环　·　24 fps　·　正放倒放拼接　·　渲染 704×704</Text>
+    </Box>
+    <Box style={{ position: 'absolute', top: 101.3, left: 21.3, width: 297.3 }}>
+        <Text style={{ fontSize: 18, fontWeight: 'bold', color: '#D9534F' }}>海思竞品</Text>
+        <Text style={{ fontSize: 12, color: '#8B97A8' }}>704 输入　·　PSNR 24.78</Text>
+    </Box>
+    <Box style={{ position: 'absolute', top: 101.3, left: 334.7, width: 297.3 }}>
+        <Text style={{ fontSize: 18, fontWeight: 'bold', color: '#1E4FA8' }}>FineSplat 原版</Text>
+        <Text style={{ fontSize: 12, color: '#8B97A8' }}>224 输入 · 输入位姿 JSON　·　PSNR 22.41</Text>
+    </Box>
+    <Box style={{ position: 'absolute', top: 101.3, left: 648.0, width: 297.3 }}>
+        <Text style={{ fontSize: 18, fontWeight: 'bold', color: '#1E965A' }}>FineSplat-448 增训</Text>
+        <Text style={{ fontSize: 12, color: '#8B97A8' }}>448 输入 · 输入位姿 JSON　·　PSNR 24.21</Text>
+    </Box>
+    <Box style={{ position: 'absolute', top: 101.3, left: 961.3, width: 297.3 }}>
+        <Text style={{ fontSize: 18, fontWeight: 'bold', color: '#C77C1E' }}>FineSplat-896 增训</Text>
+        <Text style={{ fontSize: 12, color: '#8B97A8' }}>896 输入 · 输入位姿 JSON　·　PSNR 24.46</Text>
+    </Box>
+    <Box style={{ position: 'absolute', top: 400, left: 60, width: 1160 }}>
+        <Box style={{ width: 1160, height: 1, background: '#D6DCE5', marginBottom: 16 }} />
+        <Text style={{ fontSize: 15, color: '#4A5568' }}>本页 PSNR 极差 2.37 dB（最高 24.78 / 最低 22.41）　·　四个 arm 各自在自己的坐标系建同构轨迹（海思端侧系 vs FineSplat 归一化系不通用），视觉等价</Text>
+    </Box>
+</Slide>

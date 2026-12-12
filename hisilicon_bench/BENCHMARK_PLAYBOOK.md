@@ -308,8 +308,10 @@ slide.shapes.add_movie(
 | 2×2 | 高度绑定：`2H + gap ≤ 540 − 页眉 − 页脚` | 205 pt |
 
 一行四列更大，且四臂同视角可横向连读 —— 四臂对比的叙事本来就是「海思 → 224 → 448 → 896」
-逐级增训，横向读得通顺；2×2 会拆成 Z 字。**但四列时底部会空出 213pt**，
-应补一条静态对比带（见 §4.6），不要留白。
+逐级增训，横向读得通顺；2×2 会拆成 Z 字。
+
+**四列时底部空出的 213pt 只放一行文字**（PSNR 极差 + 坐标系说明），
+不要再贴静态帧拼图 —— 见 §4.6。
 
 **体检方法**（比肉眼看图可靠）：遍历所有页所有 shape，`left + width > slide_width + 0.5` 即超界。
 
@@ -341,25 +343,29 @@ DSL 有任何语法/资源问题都整体失败，错误在 stdout 的 JSON 里 
 
 **每个 arm 用自己坐标系下的 c2w 建轨迹**（见 §1.1），视觉上等价（同批机位、同插值规则），但各自在自己的系里。
 
-### 4.6 底部必须配静态对比带（视频看不出空间伪影）
+### 4.6 case 页只放视频，不要再叠静态帧拼图
 
-视频是持续运动的画面，**糊边、重影、条带这类空间伪影在动态里反而判读不出来**
-（人眼被运动掩盖，编码又有额外失真）。四列版底部空出 213pt，正好放一条
-「GT + 各 arm 同视角静态帧」带。
+⚠️ **2026-12-12 峰哥明确否掉的做法，别再犯。**
 
-实现：`41_make_fourway_case_strip.py` 预渲成单张 PNG（图内已含标签，避免 DSL 文字与图块错位）：
+我曾给 case 页加了「底部静态对比带」（GT + 四臂 view_00 横排，`41_make_fourway_case_strip.py`），
+理由是「视频是运动画面，糊边/重影/条带在动态里判读不出来」—— **理由本身成立，但载体选错了**：
 
-```
-5 格（GT + 4 arm）铺满 928pt：5S + 4G = 928，取 G=8 → S = 179.2
-带整体 top=331、高 200（成品 pt）；按 2× 出图 1856×400
-```
+- 一页变成**上下两排一样的图**（上面四段视频就是这四个算法的画面，下面再贴四张同视角静态帧），
+  内容重复，读者要在两排之间做无意义的对应
+- 四个视频被迫压到 179pt 见方（原来可 223pt），细微信号反而更难看
 
-**有效性实证**：896 增训在 `case31` 上的条带重影，**视频里几乎看不出**（被运动掩盖），
-静态帧上一眼可见（`figures_fourway/_cmp_case31_v00.png`）。没有这条带就会漏掉这个退例。
+**正解**：case 页只放一行四列视频、铺满（W=223），下方只留**一行文字**汇总
+（本页 PSNR 极差 + 坐标系等价说明）。
+
+需要静态帧举证某个具体退例时，**单独出图**，不要塞进 case 页。例如 case31 的 896 条纹拖影：
+`figures_fourway/_cmp_case31_v00.png`（GT / 896 / 448 / 224 / 海思 五图横排）——
+这张图在口头/文档里引用，不占 PPT 页面。
+
+> 41 号脚本保留（它产出的静态带仍是**独立举证材料**，成本低），但 PPT 不再引用它。
 
 ### 4.7 图片资源的路径必须绝对且 `.resolve()`
 
-32 号 / 40 号脚本里 `<Image src="{STRIP}">` 必须传**绝对路径**，
+凡是用 `<Image src="...">` 的地方，必须传**绝对路径**，
 且 Windows 下要 `Path(...).resolve()` —— slidep 会对相对路径做二次拼接，拼出 `.../assets/assets/...` 然后报资源缺失。
 
 ---
@@ -581,9 +587,9 @@ pip install imageio imageio-ffmpeg      # 不要加 --no-deps
 | 视频重编码 | `hisilicon_bench/30_reencode_videos.py` | CRF，不重跑渲染 |
 | 统计（配对检验） | `hisilicon_bench/31_threeway_1b_stats.py` / `38_fourway_stats.py` | bootstrap CI + 配对 t |
 | 出图 | `hisilicon_bench/28_make_threeway_figures.py` / `39_make_fourway_figures.py` | 折线 + 平均卡片 |
-| 静态对比带 | `hisilicon_bench/41_make_fourway_case_strip.py` | GT + 四臂 view_00，5 格等宽 |
+| 静态对比带（**仅作独立举证，不进 PPT**） | `hisilicon_bench/41_make_fourway_case_strip.py` | GT + 四臂 view_00，5 格等宽；见 §4.6 |
 | PPT 构建 | `hisilicon_bench/29_build_threeway_ppt.py` | 三方版（slidep + python-pptx 叠视频） |
-| | `hisilicon_bench/42_build_fourway_ppt.sh` → `40_build_fourway_ppt.py` | **四方版**，视频列对齐静态带 |
+| | `hisilicon_bench/42_build_fourway_ppt.sh` → `40_build_fourway_ppt.py` | **四方版**，一行四列视频 + 一行文字汇总 |
 
 ### 主榜 / 四方榜的口径差异（别混用）
 

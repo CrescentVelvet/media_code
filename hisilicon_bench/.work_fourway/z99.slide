@@ -1,0 +1,47 @@
+<Slide style={{ width: 1280, height: 720, background: '#FFFFFF', padding: 0, position: 'relative' }}>
+    <Box style={{ position: 'absolute', top: 0, left: 0, width: 1280, height: 8, background: '#1E4FA8' }} />
+    <Box style={{ position: 'absolute', top: 34, left: 60, width: 1160 }}>
+        <Text style={{ fontSize: 32, fontWeight: 'bold', color: '#1A2230' }}>结论</Text>
+        <Box style={{ width: 88, height: 4, background: '#1E4FA8', marginTop: 10 }} />
+    </Box>
+
+    <Box style={{ position: 'absolute', top: 112, left: 60, width: 1160, flexDirection: 'row', gap: 18 }}>
+        <Box style={{ width: 276, padding: 20, background: '#FDF6EB', borderRadius: 8 }}>
+            <Text style={{ fontSize: 18, fontWeight: 'bold', color: '#A8651A' }}>① 896 比 448 又进一档</Text>
+            <Text style={{ fontSize: 36, fontWeight: 'bold', color: '#A8651A', marginTop: 6 }}>+0.44 dB</Text>
+            <Text style={{ fontSize: 15, color: '#4A5568', marginTop: 4, lineHeight: 1.5 }}>相对 448 增训，32/34 例胜出</Text>
+        </Box>
+        <Box style={{ width: 276, padding: 20, background: '#EFF8F2', borderRadius: 8 }}>
+            <Text style={{ fontSize: 18, fontWeight: 'bold', color: '#1E965A' }}>② 相对原版累计提升</Text>
+            <Text style={{ fontSize: 36, fontWeight: 'bold', color: '#1E965A', marginTop: 6 }}>+2.15 dB</Text>
+            <Text style={{ fontSize: 15, color: '#4A5568', marginTop: 4, lineHeight: 1.5 }}>相对原版 224，32/34 例胜出</Text>
+        </Box>
+        <Box style={{ width: 276, padding: 20, background: '#FDF2F2', borderRadius: 8 }}>
+            <Text style={{ fontSize: 18, fontWeight: 'bold', color: '#D9534F' }}>③ 仍未追平海思</Text>
+            <Text style={{ fontSize: 36, fontWeight: 'bold', color: '#D9534F', marginTop: 6 }}>-0.38 dB</Text>
+            <Text style={{ fontSize: 15, color: '#4A5568', marginTop: 4, lineHeight: 1.5 }}>仅 9/34 例胜出，差距比 448 更小仍为负</Text>
+        </Box>
+        <Box style={{ width: 276, padding: 20, background: '#F0F5FC', borderRadius: 8 }}>
+            <Text style={{ fontSize: 18, fontWeight: 'bold', color: '#1E4FA8' }}>④ 反向样本</Text>
+            <Text style={{ fontSize: 36, fontWeight: 'bold', color: '#1E4FA8', marginTop: 6 }}>2 例</Text>
+            <Text style={{ fontSize: 15, color: '#4A5568', marginTop: 4, lineHeight: 1.5 }}>896 未超 448：case31（-1.55）、case26（-0.003）（后者为持平）</Text>
+        </Box>
+    </Box>
+
+    <Box style={{ position: 'absolute', top: 344, left: 60, width: 1160 }}>
+        <Box style={{ width: 1160, height: 1, background: '#D6DCE5' }} />
+        <Text style={{ fontSize: 18, fontWeight: 'bold', color: '#1A2230', marginTop: 16 }}>口径限定（引用数字前必须一并说明）</Text>
+        <Text style={{ fontSize: 15, color: '#4A5568', lineHeight: 1.85, marginTop: 8 }}>
+            1. 四模型输入分辨率各自原生（704 / 224 / 448 / 896），渲染统一 704×704；PSNR 评的是输入的 10 视角自身，非留出视角。
+        </Text>
+        <Text style={{ fontSize: 15, color: '#4A5568', lineHeight: 1.85 }}>
+            2. 高斯数严格等于 125,440×(res/224)²：224→125,440、448→501,760、896→2,007,040。是 patch 网格随分辨率平方增长的必然结果，不是额外加密。
+        </Text>
+        <Text style={{ fontSize: 15, color: '#4A5568', lineHeight: 1.85 }}>
+            3. 四模型均只跑 Stage-1，不跑 Stage-2；位姿统一用海思端侧 JSON（gt_pose_gt_intr），排除位姿估计质量的干扰。
+        </Text>
+        <Text style={{ fontSize: 15, color: '#4A5568', lineHeight: 1.85 }}>
+            4. 896 增训（B002）只提供 PLY，无自带 cameras.json；其点云与 448/224 同处 FineSplat 归一化系，相机沿用同批 10 个 context 机位。
+        </Text>
+    </Box>
+</Slide>
