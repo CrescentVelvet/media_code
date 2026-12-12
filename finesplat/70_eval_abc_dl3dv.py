@@ -322,11 +322,39 @@ def build_model(repo: str, cfg_path: str, ckpt_path: str, in_res: int,
     n_unexp = len(unexpected)
     log(f"    load_state_dict: missing={n_miss} unexpected={n_unexp}")
     # 🔴 关键键缺失必须报错（否则可能静默用了随机初始化）
+    # 🔴 2026-12-12 峰哥报「5K/10K 渲染图**位姿错了**」（40K 正常）。
+    #    原白名单只覆盖 3 个模块，而模型有 14 个顶层模块（model.py:363-382）：
+    #      image_tokenizer ✅  stage1 ✅  gaussian_decoder ✅
+    #      stage2 ❌ stage3 ❌ merge_block1/2 ❌ resize_block1/2 ❌
+    #      attention2/3 ❌ dpt_head ❌ register_token_init ❌
+    #    → **其余模块缺失会静默用随机初始化**。`dpt_head`（DPT 深度头）与
+    #      位姿/几何相关，缺它很可能就是位姿错的根因。
+    #
+    #    改为：**任何模块级缺失都报警**（不只三类白名单）。
+    #    ⚠️ 但**不直接 raise** —— A 点官方 ckpt 可能本来就不含某些模块
+    #      （如 stage2/stage3 在 stage-1 训练时未启用），一刀切报错会误杀。
+    #    做法：按顶层模块归类缺失键，打印清单；并用 --strict-missing 让它变成硬错误。
+    _miss_by_mod = {}
+    for k in missing:
+        _miss_by_mod.setdefault(k.split(".", 1)[0], []).append(k)
+    if _miss_by_mod:
+        log(f"    ⚠️  有 {len(missing)} 个键缺失，涉及 {len(_miss_by_mod)} 个模块：")
+        for _m, _ks in sorted(_miss_by_mod.items(), key=lambda x: -len(x[1]))[:12]:
+            log(f"       {_m:26s} 缺 {len(_ks):4d} 键  例: {_ks[0]}")
+        log("       → 这些模块会**用随机初始化**（strict=False）！")
+        log("       → 排查：python finesplat/01i_inspect_ckpt_keys.py <各 ckpt 对比>")
+        if os.environ.get("ABC_STRICT_MISSING", "0") == "1":
+            raise RuntimeError(
+                f"ABC_STRICT_MISSING=1 且有 {len(missing)} 键缺失（模块："
+                f"{sorted(_miss_by_mod)})")
+
+    # 原三类白名单保持硬报错（这几个缺了模型基本不可用）
     crit = [k for k in missing
             if k.startswith(("image_tokenizer.", "gaussian_decoder.", "stage1."))]
     if crit:
         raise RuntimeError(f"关键权重缺失 {len(crit)} 个（前 5）：{crit[:5]}")
-    return model, cfg, {"missing": n_miss, "unexpected": n_unexp}
+    return model, cfg, {"missing": n_miss, "unexpected": n_unexp,
+                        "missing_by_mod": {m: len(v) for m, v in _miss_by_mod.items()}}
 
 
 # --------------------------------------------------------------------------- #
@@ -454,9 +482,13 @@ def save_abc_sheet(sheet_dir: str, scene: str, mode: str, rows: list,
              if arr is not None and arr.shape[0] > view_idx]
     if not tiles:
         return ""
-    if len(tiles) != 4:
-        # 不是 4 格就按实际数量排一行（不做静默补位）
-        log(f"    ⚠️ {scene} 只有 {len(tiles)} 格（期望 4：GT/A/B/C），仍按现有排出图")
+    # 🔴 2026-12-12 修（峰哥报「自检只支持四格」）：原来硬编码「期望 4：GT/A/B/C」，
+    #    加了 5K/10K 后是 6 格 → 每次都误报警。
+    #    改为按**本次评测的点数**算期望值：GT(1) + len(points)。
+    _n_expect = len(rows)                  # rows 第一项是 GT，其余每点一项
+    if len(tiles) != _n_expect:
+        log(f"    ⚠️ {scene} 只有 {len(tiles)} 格（期望 {_n_expect}：GT + {_n_expect - 1} 个评测点），"
+            f"仍按现有排出图 —— **缺格通常是某点该场景渲染失败，必须查**")
 
     _, _, t0 = tiles[0]
     h, w = t0.shape[2], t0.shape[3]
