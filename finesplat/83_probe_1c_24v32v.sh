@@ -47,17 +47,44 @@ s = open(src, encoding="utf-8").read()
 s = re.sub(r'num_views: \[[^\]]*\]', 'num_views: %s' % nv, s)
 s = re.sub(r'target_views: \[[^\]]*\]', 'target_views: %s' % tv, s)
 s = re.sub(r'batch_size_per_gpu: \[[^\]]*\]', 'batch_size_per_gpu: %s' % bs, s)
-# res_dict 条数必须与桶数一致，否则 sampler 抽不到桶（曾踩 KeyError:1 被重试吞掉）
+# 🔴 res_dict 条数必须与桶数一致，否则 sampler 抽不到 24/32 桶
+#    （`STAGE1_ALIGNMENT.md` 记过 `KeyError:1` 被重试吞掉）。
+#    2026-12-12 实测踩坑：这一段写的是 `/n`（**反斜杠被 heredoc 吃掉**）而不是 `\n`，
+#    所以替换**从未生效**——四个变体的 res_dict 全是继承来的 2 条，
+#    而 full 有 4 个桶 → full 的 sampler 会抽不到 24/32 桶，结果不可信。
+#    现在改用 lines 逐行重建，**不依赖正则里的换行转义**，并在生成后硬校验条数。
 n = nv.count(",") + 1
-s = re.sub(r'res_dict:/n(?:    - \[[^\]]*\]\n)+',
-           "res_dict:/n" + "".join("    - [224, 224]\n" for _ in range(n)), s)
+lines = s.split("\n")
+out, i = [], 0
+while i < len(lines):
+    if lines[i].rstrip().endswith("res_dict:"):
+        out.append(lines[i])
+        # 跳过原有的 res_dict 条目（形如 `    - [224, 224]`）
+        j = i + 1
+        while j < len(lines) and lines[j].strip().startswith("- ["):
+            j += 1
+        out.extend("    - [224, 224]" for _ in range(n))
+        i = j
+        continue
+    out.append(lines[i])
+    i += 1
+s = "\n".join(out)
+# 硬校验：res_dict 条数必须等于桶数
+got = sum(1 for ln in s.split("\n") if ln.strip() == "- [224, 224]")
+if got != n:
+    sys.exit("❌ res_dict 条数 %d != 桶数 %d —— sampler 会抽不到桶，拒绝生成" % (got, n))
 # 🔴 2026-12-12 踩坑：正则必须**行首锚定**（^\s*）。
 #    早先写成 `checkpoint_every: \d+` 没锚定 → 匹配到 `grad_checkpoint_every: 1`
 #    的后缀，把它改成 20 → 梯度检查点基本关闭 → **四个变体全部 OOM，探针结果全废**。
 #    （1-c 正式训练用 grad_checkpoint_every=1 跑满 5000 步零 OOM，
 #      而 baseline 变体只改 train_steps/checkpoint_every 却 OOM，就是这个 bug。）
 s = re.sub(r'^(\s*)train_steps: \d+', r'\g<1>train_steps: %s' % steps, s, flags=re.M)
-s = re.sub(r'^(\s*)checkpoint_every: \d+', r'\g<1>checkpoint_every: %s' % steps,
+# ⚠️ 探针**不存 ckpt**：checkpoint_every 设成极大值。
+# 2026-12-12 踩坑：baseline 跑满 20 步后保存 23.46GB ckpt，
+# sata 盘 QoS 限流（进程 wchan=rq_qos_wait、Ds 不可中断）→ DDP 保存的 barrier
+# 等不到其它 rank → 卡死 19 分钟且 kill -9 无效，还占着 GPU0 的 47GB
+# 污染后续变体的 OOM 判定。探针只需显存/步速，**不需要 ckpt**。
+s = re.sub(r'^(\s*)checkpoint_every: \d+', r'\g<1>checkpoint_every: 999999999',
            s, flags=re.M)
 s = re.sub(r'^(\s*)checkpoint_dir: "[^"]*"',
            r'\g<1>checkpoint_dir: "%s"' % ckdir, s, flags=re.M)
@@ -104,6 +131,28 @@ for TAG in baseline b24 b32 full; do
     OOM=$(grep -ciE "out of memory|CUDA error|device-side assert" "$LOG" 2>/dev/null || echo 0)
     NSTEP=$(tr "\n" " " < "$LOG" | grep -oE "Param update step: +[0-9]+" | tail -1)
     echo "  rc=$RC  OOM=$OOM  末步=[$NSTEP]"
+    # ⚠️ 防御：确认该变体的 rank 全部退出再进下一个。
+    # 上一轮正是残留 rank 占用 GPU0 47GB，让 b24/b32 的 OOM 判定失真。
+    # ⚠️ 不能用 `pgrep -cf "1c_$TAG.yaml"`：它会**匹配到本脚本自己的命令行**
+    #    （脚本参数里就含这个字符串），永远不为 0 → 误判「残留」而中止。
+    #    2026-12-12 实测踩到：baseline 明明 rc=0/OOM=0/20 步跑完，却被判中止。
+    #    改用「按 rank 进程名精确匹配」：python 进程 + 配置路径同时出现。
+    for _i in 1 2 3 4 5 6; do
+        LEFT=$(ps -eo pid,cmd --no-headers 2>/dev/null \
+               | grep -E "python .*src\.commands\.train" \
+               | grep -c "1c_$TAG.yaml" || true)
+        [ "${LEFT:-0}" = "0" ] && break
+        sleep 5
+    done
+    LEFT=$(ps -eo pid,cmd --no-headers 2>/dev/null \
+           | grep -E "python .*src\.commands\.train" \
+           | grep -c "1c_$TAG.yaml" || true)
+    if [ "${LEFT:-0}" != "0" ]; then
+        echo "  ⛔ $TAG 残留 $LEFT 个 rank 未退出，**中止**（会污染后续变体判定）"
+        FAIL=$((FAIL+1))
+        break
+    fi
+    echo "  ✅ rank 全部退出，可进下一个变体"
     if [ "$RC" -ne 0 ] || [ "$OOM" != "0" ]; then
         echo "  ❌ 失败/ OOM，真因："
         grep -E "out of memory|CUDA error|device-side assert|Error|Traceback" "$LOG" \
