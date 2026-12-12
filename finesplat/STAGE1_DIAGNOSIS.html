@@ -1,0 +1,196 @@
+<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FineSplat Stage-1 诊断报告</title>
+<style>
+:root{--bg:#f8fafc;--card:#fff;--line:#e2e8f0;--ink:#0f172a;--sub:#64748b;
+--red:#dc2626;--green:#059669;--amber:#d97706;--blue:#2563eb;}
+*{box-sizing:border-box}
+body{margin:0;padding:32px 18px 60px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",
+"PingFang SC","Microsoft YaHei",Roboto,sans-serif;background:var(--bg);color:var(--ink);
+line-height:1.6;font-size:14px}
+.wrap{max-width:1060px;margin:0 auto}
+h1{font-size:1.5rem;margin:0 0 4px}
+h2{font-size:1.12rem;margin:34px 0 10px;padding-bottom:6px;border-bottom:2px solid var(--line)}
+h3{font-size:.98rem;margin:20px 0 8px;color:#334155}
+.sub{color:var(--sub);font-size:.86rem;margin-bottom:22px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px 18px;margin:12px 0}
+.kpi{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:14px 0}
+.kpi>div{background:#fff;border:1px solid var(--line);border-radius:8px;padding:11px 13px}
+.kpi .n{font-size:1.35rem;font-weight:700;line-height:1.2}
+.kpi .l{font-size:.76rem;color:var(--sub);margin-top:2px}
+.bad{color:var(--red)}.good{color:var(--green)}.warn{color:var(--amber)}
+.tag{display:inline-block;font-size:.7rem;font-weight:700;padding:1px 7px;border-radius:9px;
+color:#fff;margin-right:6px;vertical-align:1px}
+.t-实测{background:var(--blue)}.t-推断{background:var(--amber)}.t-未核实{background:#64748b}
+table{width:100%;border-collapse:collapse;font-size:.84rem;margin:8px 0}
+th,td{border:1px solid var(--line);padding:5px 8px;text-align:left;vertical-align:top}
+th{background:#f1f5f9;font-weight:600}
+code{background:#f1f5f9;padding:1px 5px;border-radius:4px;font-size:.86em;
+font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.chart{width:100%;height:auto;display:block}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:760px){.grid2{grid-template-columns:1fr}}
+.empty{color:var(--sub);font-size:.84rem;padding:10px}
+.src{font-size:.76rem;color:var(--sub);margin-top:6px}
+.flag{background:#fef2f2;border-left:3px solid var(--red);padding:9px 12px;margin:10px 0;
+font-size:.86rem;border-radius:0 6px 6px 0}
+.ok{background:#f0fdf4;border-left:3px solid var(--green);padding:9px 12px;margin:10px 0;
+font-size:.86rem;border-radius:0 6px 6px 0}
+ul{margin:6px 0;padding-left:20px}li{margin:3px 0}
+</style></head><body>
+<div class="wrap">
+<h1>FineSplat Stage-1 诊断报告</h1>
+<div class="sub">主线：按官方配置 + 官方数据集重训，效果是否与官方一致 · 数据采集 2026-12-12 · 全部数字可回原文核对</div>
+<div class="kpi">
+<div><div class="n bad">−2.9012 dB</div><div class="l">自训 1-c 5K vs 官方（PSNR）</div></div>
+<div><div class="n bad">0 / 31</div><div class="l">自训逐场景胜出</div></div>
+<div><div class="n">112×</div><div class="l">权重距离 / 1-c 自身变化量</div></div>
+<div><div class="n good">4 / 4</div><div class="l">官方 4 桶探针跑通</div></div>
+<div><div class="n bad">2 / 17</div><div class="l">1-b ckpt 损坏</div></div>
+</div>
+<div class="flag"><b>主线结论：目前还不能说「与官方一致」。</b>自训 1-c 5K 为 23.3302，官方 <code>stage1_224res.pt</code> 为 26.2314，同口径差 2.9012 dB，31 个场景无一反超。差距几乎全部继承自 1-b 起点（1-c 5000 步只改权重 1.13%），但<b>根因仍未定位</b>——官方 1-a/1-b 权重均未发布，无法直接比对。</div>
+<h2>1. 核心结论（每条标出处）</h2>
+<div class="card"><div><span class="tag t-实测">实测</span><b>自训 1-c 5K 距官方 2.9012 dB</b></div><div style="margin-top:6px">31 场景逐场景配对：自训 23.330247 vs 官方 26.231428，t=−14.35，95%CI[−3.298,−2.505]，自训胜 <b>0/31</b>。逐场景差 min −5.952 / median −2.857 / max −1.202，分布窄、无一反超。</div><div class="src">出处：82_compare_1c_official.py；官方 report.json 的 per_scene（31 条）</div></div>
+<div class="card"><div><span class="tag t-实测">实测</span><b>口径可比，无错位</b></div><div style="margin-top:6px">两边都 <code>protocol_family=monitor31</code>、31 场景、6 输入视角、held-out target 8、224²、都剥 <code>pose_regressor.*</code>。官方 ckpt 顶层 <code>['ema','step']</code>、<code>step=5000</code>，与官方 <code>stage1.yaml</code> 的 <code>train_steps: 5000</code> 同值。键结构与自训 1-c 完全相同（914 键 = 229 appearance + 685 pose_regressor，0 形状差异）。</div><div class="src">出处：官方 stage1_224res.pt 顶层键；自训 ckpt_1c/ckpt_0000000000005000.pt</div></div>
+<div class="card"><div><span class="tag t-实测">实测</span><b>差距几乎全部继承自 1-b 起点，不是 1-c 训练造成的</b></div><div style="margin-top:6px">自训 1-c 跑 5000 步只把权重改了 <b>1.13%</b>（1-b85K→1-c5K 中位相对距离 0.0113），而官方 1-c 与自训 1-c 的距离是 <b>1.2691</b> —— 差 <b>112 倍</b>。1-c 的 lr=2e-5、warmup=0，本质是微调，起点质量被大量继承。</div><div class="src">出处：_probe_off3.py：三方权重距离（appearance 主干 163 键）</div></div>
+<div class="card"><div><span class="tag t-实测">实测</span><b>1-b 阶段让情况变差，gaussian_decoder 偏离最远</b></div><div style="margin-top:6px">与官方 1-c 的中位距离：1-a120K <b>1.0683</b> → 1-b85K <b>1.1951</b>（+0.127）。按模块：<code>gaussian_decoder</code> 0.4073→0.7849（<b>+0.378</b>）、<code>dpt_head</code> 1.1365→1.3509（+0.214）、<code>resize_block</code> +0.094；仅 <code>merge_block</code> 改善（−0.230）。</div><div class="src">出处：_probe_chain2.py：按模块分组的中位相对距离</div></div>
+<div class="card"><div><span class="tag t-实测">实测</span><b>官方 1-b 也是 85K，不是 120K</b></div><div style="margin-top:6px">官方 <code>app_backbone_finetune.yaml</code> 第 5 行原话：<code># The released Stage 1 was initialised from the 85k-step checkpoint of this run.</code>官方 <code>train_steps: 120000</code> 是配置上限，发布版 Stage 1 用的是 85k 档。自训的 <code>stop_steps: 85000</code> <b>与官方一致</b>。</div><div class="src">出处：FineSplat/src/configs/DL3DV/train/stage1/app_backbone_finetune.yaml:5</div></div>
+<div class="card"><div><span class="tag t-实测">实测</span><b>官方 4 桶 1-c 完全能跑，减桶前提失效</b></div><div style="margin-top:6px">8 卡、官方 batch 原值、20 步、不存 ckpt：<b>full（[6,12,24,32]）跑满 20 步，零 OOM、零重试耗尽、5.22s/步、psnr 25.578</b>。单桶 b24 4.05s/psnr 29.025、b32 4.56s/psnr 26.970，均零 OOM，显存 44-47/80 GB。⇒「因 OOM 放弃 24v/32v 桶」的授权前提在 grad-checkpoint 修复后<b>已不成立</b>。</div><div class="src">出处：83_probe_1c_24v32v.sh；/data/sata/00950754/probe_1c_buckets/full2_20.log</div></div>
+<div class="card"><div><span class="tag t-实测">实测</span><b>暖启动假设证伪</b></div><div style="margin-top:6px">用官方 <code>mvp.pt</code> 的 160 个同形主干暖启动 1-a，与随机初始化各跑 200 步。逐点配对 105 个同一步数点：warm 臂 loss 更低仅 <b>2 点（2%）</b>、psnr 更高仅 5 点（5%）。分段：前 100 步 cold 反而低 0.0176；后 100 步基本持平。⇒「官方 1-a 用了 mvp.pt 暖启动」<b>不成立</b>。</div><div class="src">出处：81_compare_warmstart_ab.py；warmstart_ab/{warm,cold}_200.log</div></div>
+<h2>2. 三段训练曲线</h2>
+<div class="flag"><b>⚠️ 日志缺口（必须知道）：</b><ul><li><b>1-a</b>：<code>1a_r2.log</code> 只从 step <b>25001</b> 起（前 25K 步日志不在），到 120000 完整。</li><li><b>1-b</b>：<code>1b_formal.log</code> 末步 <b>57800</b>（mtime 12-08 22:03），而 85K ckpt 是 12-09 18:10 落盘 ⇒ <b>57800→85000 那 27200 步的日志不存在</b>。85K 段只能用 <code>ctx_fit_1b</code> 评测与 ckpt 内部 <code>param_update_step</code> 佐证。</li></ul></div>
+<div class="grid2">
+<div class="card"><h3>1-a（120K，8 卡）</h3><svg viewBox="0 0 560 180" class="chart" role="img" aria-label="训练 psnr（每 10K 均值）"><rect x="0" y="0" width="560" height="180" fill="#fff" rx="6"/><line x1="34" y1="34.0" x2="526" y2="34.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="62.0" x2="526" y2="62.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="90.0" x2="526" y2="90.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="118.0" x2="526" y2="118.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="146.0" x2="526" y2="146.0" stroke="#e2e8f0" stroke-width="1"/><polyline points="34.0,146.0 88.7,127.5 143.3,91.1 198.0,72.1 252.7,64.0 307.3,52.5 362.0,49.7 416.7,40.5 471.3,35.3 526.0,34.0" fill="none" stroke="#2563eb" stroke-width="2" stroke-linejoin="round"/><text x="34" y="26" font-size="11" fill="#64748b">训练 psnr（每 10K 均值）</text><text x="34" y="172" font-size="10" fill="#64748b">30000</text><text x="526" y="172" font-size="10" fill="#64748b" text-anchor="end">120000</text><text x="4" y="38" font-size="10" fill="#64748b">20.21</text><text x="4" y="146" font-size="10" fill="#64748b">15.07</text></svg><svg viewBox="0 0 560 180" class="chart" role="img" aria-label="训练 loss（每 10K 均值）"><rect x="0" y="0" width="560" height="180" fill="#fff" rx="6"/><line x1="34" y1="34.0" x2="526" y2="34.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="62.0" x2="526" y2="62.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="90.0" x2="526" y2="90.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="118.0" x2="526" y2="118.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="146.0" x2="526" y2="146.0" stroke="#e2e8f0" stroke-width="1"/><polyline points="34.0,34.0 88.7,53.3 143.3,93.0 198.0,112.3 252.7,120.6 307.3,130.1 362.0,133.4 416.7,141.2 471.3,145.1 526.0,146.0" fill="none" stroke="#dc2626" stroke-width="2" stroke-linejoin="round"/><text x="34" y="26" font-size="11" fill="#64748b">训练 loss（每 10K 均值）</text><text x="34" y="172" font-size="10" fill="#64748b">30000</text><text x="526" y="172" font-size="10" fill="#64748b" text-anchor="end">120000</text><text x="4" y="38" font-size="10" fill="#64748b">0.1403</text><text x="4" y="146" font-size="10" fill="#64748b">0.07318</text></svg></div>
+<div class="card"><h3>1-b（85K，8 卡）</h3><svg viewBox="0 0 560 180" class="chart" role="img" aria-label="训练 psnr（每 10K 均值，止于 57800）"><rect x="0" y="0" width="560" height="180" fill="#fff" rx="6"/><line x1="34" y1="34.0" x2="526" y2="34.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="62.0" x2="526" y2="62.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="90.0" x2="526" y2="90.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="118.0" x2="526" y2="118.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="146.0" x2="526" y2="146.0" stroke="#e2e8f0" stroke-width="1"/><polyline points="34.0,146.0 132.4,91.0 230.8,69.6 329.2,53.4 427.6,44.9 526.0,34.0" fill="none" stroke="#7c3aed" stroke-width="2" stroke-linejoin="round"/><text x="34" y="26" font-size="11" fill="#64748b">训练 psnr（每 10K 均值，止于 57800）</text><text x="34" y="172" font-size="10" fill="#64748b">10000</text><text x="526" y="172" font-size="10" fill="#64748b" text-anchor="end">60000</text><text x="4" y="38" font-size="10" fill="#64748b">20.83</text><text x="4" y="146" font-size="10" fill="#64748b">17.61</text></svg><svg viewBox="0 0 560 180" class="chart" role="img" aria-label="训练 loss（每 10K 均值，止于 57800）"><rect x="0" y="0" width="560" height="180" fill="#fff" rx="6"/><line x1="34" y1="34.0" x2="526" y2="34.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="62.0" x2="526" y2="62.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="90.0" x2="526" y2="90.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="118.0" x2="526" y2="118.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="146.0" x2="526" y2="146.0" stroke="#e2e8f0" stroke-width="1"/><polyline points="34.0,34.0 132.4,106.3 230.8,121.8 329.2,132.9 427.6,138.8 526.0,146.0" fill="none" stroke="#dc2626" stroke-width="2" stroke-linejoin="round"/><text x="34" y="26" font-size="11" fill="#64748b">训练 loss（每 10K 均值，止于 57800）</text><text x="34" y="172" font-size="10" fill="#64748b">10000</text><text x="526" y="172" font-size="10" fill="#64748b" text-anchor="end">60000</text><text x="4" y="38" font-size="10" fill="#64748b">0.1117</text><text x="4" y="146" font-size="10" fill="#64748b">0.06644</text></svg></div>
+</div>
+<div class="card"><h3>1-c（5000 步，8 卡，lr 2e-5 / warmup 0）</h3><div class="grid2"><svg viewBox="0 0 560 180" class="chart" role="img" aria-label="训练 psnr（每 500 步均值）"><rect x="0" y="0" width="560" height="180" fill="#fff" rx="6"/><line x1="34" y1="34.0" x2="526" y2="34.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="62.0" x2="526" y2="62.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="90.0" x2="526" y2="90.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="118.0" x2="526" y2="118.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="146.0" x2="526" y2="146.0" stroke="#e2e8f0" stroke-width="1"/><polyline points="34.0,146.0 88.7,44.4 143.3,100.9 198.0,73.5 252.7,51.1 307.3,101.8 362.0,34.0 416.7,46.2 471.3,48.5 526.0,56.6" fill="none" stroke="#059669" stroke-width="2" stroke-linejoin="round"/><text x="34" y="26" font-size="11" fill="#64748b">训练 psnr（每 500 步均值）</text><text x="34" y="172" font-size="10" fill="#64748b">500</text><text x="526" y="172" font-size="10" fill="#64748b" text-anchor="end">5000</text><text x="4" y="38" font-size="10" fill="#64748b">22.94</text><text x="4" y="146" font-size="10" fill="#64748b">21.22</text></svg><svg viewBox="0 0 560 180" class="chart" role="img" aria-label="训练 loss（每 500 步均值）"><rect x="0" y="0" width="560" height="180" fill="#fff" rx="6"/><line x1="34" y1="34.0" x2="526" y2="34.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="62.0" x2="526" y2="62.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="90.0" x2="526" y2="90.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="118.0" x2="526" y2="118.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="146.0" x2="526" y2="146.0" stroke="#e2e8f0" stroke-width="1"/><polyline points="34.0,47.6 88.7,146.0 143.3,67.7 198.0,48.1 252.7,34.0 307.3,73.4 362.0,72.5 416.7,128.8 471.3,84.1 526.0,115.6" fill="none" stroke="#dc2626" stroke-width="2" stroke-linejoin="round"/><text x="34" y="26" font-size="11" fill="#64748b">训练 loss（每 500 步均值）</text><text x="34" y="172" font-size="10" fill="#64748b">500</text><text x="526" y="172" font-size="10" fill="#64748b" text-anchor="end">5000</text><text x="4" y="38" font-size="10" fill="#64748b">0.08805</text><text x="4" y="146" font-size="10" fill="#64748b">0.05728</text></svg></div></div>
+<h2>3. 1-b 17 档评测（服务器 50 号 ctx-fit 口径，31 场景）</h2>
+<div class="card"><svg viewBox="0 0 980 220" class="chart" role="img" aria-label="tgt_psnr 随步数（峰值 70K = 21.1468，85K 回落到 21.0846）"><rect x="0" y="0" width="980" height="220" fill="#fff" rx="6"/><line x1="34" y1="34.0" x2="946" y2="34.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="72.0" x2="946" y2="72.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="110.0" x2="946" y2="110.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="148.0" x2="946" y2="148.0" stroke="#e2e8f0" stroke-width="1"/><line x1="34" y1="186.0" x2="946" y2="186.0" stroke="#e2e8f0" stroke-width="1"/><polyline points="34.0,186.0 91.0,162.8 148.0,136.9 205.0,120.2 262.0,97.5 319.0,80.9 376.0,71.3 433.0,60.4 490.0,50.4 547.0,47.1 604.0,42.5 661.0,38.4 718.0,34.8 775.0,34.0 832.0,36.7 889.0,39.9 946.0,42.7" fill="none" stroke="#2563eb" stroke-width="2" stroke-linejoin="round"/><text x="34" y="26" font-size="11" fill="#64748b">tgt_psnr 随步数（峰值 70K = 21.1468，85K 回落到 21.0846）</text><text x="34" y="212" font-size="10" fill="#64748b">5000</text><text x="946" y="212" font-size="10" fill="#64748b" text-anchor="end">85000</text><text x="4" y="38" font-size="10" fill="#64748b">21.15</text><text x="4" y="186" font-size="10" fill="#64748b">20.05</text></svg>
+<table><tr><th>step</th><th>tgt_psnr</th><th>ctx_psnr</th><th>ctx−tgt</th><th>tgt 相对 flat 增益</th></tr>
+<tr><td>5000</td><td>20.0541</td><td>20.9965</td><td>0.9425</td><td>6.6003</td></tr>
+<tr><td>10000</td><td>20.2206</td><td>21.2456</td><td>1.0250</td><td>6.7668</td></tr>
+<tr><td>15000</td><td>20.4068</td><td>21.4694</td><td>1.0626</td><td>6.9530</td></tr>
+<tr><td>20000</td><td>20.5268</td><td>21.6578</td><td>1.1310</td><td>7.0730</td></tr>
+<tr><td>25000</td><td>20.6899</td><td>21.8456</td><td>1.1556</td><td>7.2361</td></tr>
+<tr><td>30000</td><td>20.8099</td><td>22.0421</td><td>1.2322</td><td>7.3561</td></tr>
+<tr><td>35000</td><td>20.8783</td><td>22.1510</td><td>1.2727</td><td>7.4245</td></tr>
+<tr><td>40000</td><td>20.9568</td><td>22.2853</td><td>1.3285</td><td>7.5030</td></tr>
+<tr><td>45000</td><td>21.0285</td><td>22.3917</td><td>1.3632</td><td>7.5747</td></tr>
+<tr><td>50000</td><td>21.0524</td><td>22.4725</td><td>1.4202</td><td>7.5986</td></tr>
+<tr><td>55000</td><td>21.0857</td><td>22.5382</td><td>1.4525</td><td>7.6319</td></tr>
+<tr><td>60000</td><td>21.1154</td><td>22.5929</td><td>1.4775</td><td>7.6616</td></tr>
+<tr><td>65000</td><td>21.1409</td><td>22.6238</td><td>1.4829</td><td>7.6871</td></tr>
+<tr><td>70000 <b class="good">← 峰值</b></td><td>21.1468</td><td>22.6609</td><td>1.5141</td><td>7.6930</td></tr>
+<tr><td>75000</td><td>21.1273</td><td>22.6568</td><td>1.5295</td><td>7.6735</td></tr>
+<tr><td>80000</td><td>21.1046</td><td>22.6634</td><td>1.5588</td><td>7.6508</td></tr>
+<tr><td>85000</td><td>21.0846</td><td>22.6610</td><td>1.5764</td><td>7.6308</td></tr>
+</table>
+<div class="ok"><b>1-b 在 70K 达峰值 21.1468，85K 是 21.0846（距峰 −0.062）</b>——85K 已在过拟合下降段。官方选 85K 而非 70K 的理由未说明。</div>
+<div class="src">数据源：<code>/data/sata/00950754/ctx_fit_1b/step*/ctxfit/summary.json</code>（17 档，由 84 号抓取）</div></div>
+<h2>4. 1-b ckpt 完整性（2 份损坏）</h2>
+<div class="flag">逐份 <code>torch.load</code> 校验 17 份，<b>2 份报 <code>OSError: [Errno 5] Input/output error</code></b>（磁盘 IO 错误，与历史记录的 115K corrupted 同类）。⚠️ <code>sha256_partial</code> 只算大小 + 首尾 16MB，<b>查不出中间块损坏</b>，交付前必须全量 <code>sha256sum</code>。</div>
+<table><tr><th>ckpt</th><th>大小</th><th>状态</th><th>step</th><th>LR</th></tr>
+<tr><td><code>ckpt_0000000000005000.pt</code></td><td>4.98 GB</td><td class="bad">❌ OSError: [Errno 5] Input/output error</td><td colspan="2">—</td></tr>
+<tr><td><code>ckpt_0000000000010000.pt</code></td><td>4.98 GB</td><td class="good">✅</td><td>10000</td><td>1.982e-04</td></tr>
+<tr><td><code>ckpt_0000000000015000.pt</code></td><td>4.98 GB</td><td class="good">✅</td><td>15000</td><td>1.949e-04</td></tr>
+<tr><td><code>ckpt_0000000000020000.pt</code></td><td>4.98 GB</td><td class="good">✅</td><td>20000</td><td>1.898e-04</td></tr>
+<tr><td><code>ckpt_0000000000025000.pt</code></td><td>4.98 GB</td><td class="good">✅</td><td>25000</td><td>1.831e-04</td></tr>
+<tr><td><code>ckpt_0000000000030000.pt</code></td><td>4.98 GB</td><td class="good">✅</td><td>30000</td><td>1.749e-04</td></tr>
+<tr><td><code>ckpt_0000000000035000.pt</code></td><td>4.98 GB</td><td class="good">✅</td><td>35000</td><td>1.653e-04</td></tr>
+<tr><td><code>ckpt_0000000000040000.pt</code></td><td>4.98 GB</td><td class="good">✅</td><td>40000</td><td>1.546e-04</td></tr>
+<tr><td><code>ckpt_0000000000045000.pt</code></td><td>4.98 GB</td><td class="good">✅</td><td>45000</td><td>1.429e-04</td></tr>
+<tr><td><code>ckpt_0000000000050000.pt</code></td><td>4.98 GB</td><td class="good">✅</td><td>50000</td><td>1.304e-04</td></tr>
+<tr><td><code>ckpt_0000000000055000.pt</code></td><td>4.98 GB</td><td class="good">✅</td><td>55000</td><td>1.174e-04</td></tr>
+<tr><td><code>ckpt_0000000000060000.pt</code></td><td>4.98 GB</td><td class="good">✅</td><td>60000</td><td>1.040e-04</td></tr>
+<tr><td><code>ckpt_0000000000065000.pt</code></td><td>4.98 GB</td><td class="good">✅</td><td>65000</td><td>9.062e-05</td></tr>
+<tr><td><code>ckpt_0000000000070000.pt</code></td><td>4.98 GB</td><td class="good">✅</td><td>70000</td><td>7.737e-05</td></tr>
+<tr><td><code>ckpt_0000000000075000.pt</code></td><td>4.98 GB</td><td class="bad">❌ OSError: [Errno 5] Input/output error</td><td colspan="2">—</td></tr>
+<tr><td><code>ckpt_0000000000080000.pt</code></td><td>4.98 GB</td><td class="good">✅</td><td>80000</td><td>5.234e-05</td></tr>
+<tr><td><code>ckpt_0000000000085000.pt</code></td><td>4.98 GB</td><td class="good">✅</td><td>85000</td><td>4.100e-05</td></tr>
+</table>
+<div class="src">85K（1-c 的起点）与 70K/80K 均完好，损坏不影响主线数字。</div>
+<h2>5. 官方 4 桶探针：24v/32v 完全能跑</h2>
+<div class="card"><table><tr><th>变体</th><th>桶</th><th>batch</th><th>步速</th><th>末步 psnr</th><th>OOM</th></tr>
+<tr><td><code>baseline</code></td><td><code>[6, 12]</code></td><td><code>[4, 2]</code></td><td>5.24s</td><td>23.617</td><td class="good">0</td></tr>
+<tr><td><code>b24</code></td><td><code>[24]</code></td><td><code>[1]</code></td><td>4.05s</td><td>29.025</td><td class="good">0</td></tr>
+<tr><td><code>b32</code></td><td><code>[32]</code></td><td><code>[1]</code></td><td>4.56s</td><td>26.970</td><td class="good">0</td></tr>
+<tr><td><code>full</code></td><td><code>[6, 12, 24, 32]</code></td><td><code>[4, 2, 1, 1]</code></td><td>5.22s</td><td>25.578</td><td class="good">0</td></tr>
+</table>
+<div class="ok"><b>结论：官方 4 桶 1-c 完全能跑</b>（8 卡、官方 batch 原值、20 步，显存 44-47/80 GB，零 OOM）。⇒「因 OOM 放弃 24v/32v 桶」的授权前提在 grad-checkpoint 修复后<b>已不成立</b>。</div>
+<div class="flag"><b>但这不解释 2.90 dB 差距</b>：测试只用 6 视角输入，训练有 6 视角桶，分布匹配——减桶<b>不该</b>影响 6 视角测试性能。补齐 4 桶对 6 视角测试的增益应为 0 或极小。</div>
+<div class="src">数据源：<code>/data/sata/00950754/probe_1c_buckets/{baseline,b24,b32}_20.log</code>、<code>full2_20.log</code>（修正 res_dict 后重跑）</div></div>
+<h2>6. 暖启动假设：证伪</h2>
+<div class="card">
+<table><tr><th>臂</th><th>前 20 步 loss</th><th>末 20 步 loss</th><th>前 20 步 psnr</th><th>末 20 步 psnr</th></tr>
+<tr><td><code>warm</code></td><td>0.2413</td><td>0.1927</td><td>10.714</td><td>12.359</td></tr>
+<tr><td><code>cold</code></td><td>0.2182</td><td>0.1870</td><td>11.305</td><td>12.521</td></tr>
+</table>
+<div class="flag">逐点配对 105 个同一步数点：warm 臂 loss 更低仅 <b>2 点（2%）</b>、psnr 更高仅 5 点（5%）。分段看前 100 步 <b>cold 反而低 0.0176</b>。⇒「官方 1-a 用了 <code>mvp.pt</code> 暖启动」<b>不成立</b>。</div>
+<div class="src">81_compare_warmstart_ab.py；<code>warmstart_ab/{warm,cold}_200.log</code>（各 200 步，8 卡，官方 batch 原值）</div></div>
+<h2>7. 官方 vs 自训 配置逐项对照</h2>
+<table><tr><th>项</th><th>官方</th><th>自训</th><th>判定</th></tr>
+<tr><td>1-a num_views</td><td><code>[6, 12, 24, 32]</code></td><td><code>[6, 12, 24, 32]</code></td><td class="good">一致</td></tr>
+<tr><td>1-a target_views</td><td><code>[6, 6, 8, 4]</code></td><td><code>[6, 6, 8, 4]</code></td><td class="good">一致</td></tr>
+<tr><td>1-a batch_size_per_gpu</td><td><code>[32, 16, 8, 8]</code></td><td><code>[32, 16, 8, 8]</code></td><td class="good">一致</td></tr>
+<tr><td>1-a train_steps</td><td><code>120000</code></td><td><code>120000</code></td><td class="good">一致（自训跑满）</td></tr>
+<tr><td>1-b train_steps</td><td><code>120000（发布版用 85k）</code></td><td><code>120000 + stop_steps 85000</code></td><td class="good">一致</td></tr>
+<tr><td>1-b resume_ckpt</td><td><code>1-a 120000</code></td><td><code>自训 1-a 120000</code></td><td class="good">一致</td></tr>
+<tr><td>1-c num_views</td><td><code>[6, 12, 24, 32]</code></td><td><code>**[6, 12]**</code></td><td class="bad">🔴 缺 24/32 桶</td></tr>
+<tr><td>1-c target_views</td><td><code>[6, 6, 6, 1]</code></td><td><code>**[6, 6]**</code></td><td class="bad">🔴 缺 2 桶</td></tr>
+<tr><td>1-c batch_size_per_gpu</td><td><code>[4, 2, 1, 1]</code></td><td><code>**[4, 2]**</code></td><td class="bad">🔴 缺 2 桶</td></tr>
+<tr><td>1-c train_steps</td><td><code>5000</code></td><td><code>5000</code></td><td class="good">一致</td></tr>
+<tr><td>1-c lr / warmup</td><td><code>2e-5 / 0</code></td><td><code>2e-5 / 0</code></td><td class="good">一致</td></tr>
+<tr><td>1-c grad_checkpoint_every</td><td><code>1</code></td><td><code>1</code></td><td class="good">一致（补丁已应用）</td></tr>
+<tr><td>训练清单行数</td><td><code>10350</code></td><td><code>10347</code></td><td class="good">差 3 个（本机无数据）</td></tr>
+</table>
+<div class="src">官方：<code>FineSplat/src/configs/DL3DV/train/stage1/*.yaml</code>；自训：<code>/data/sata/00950754/stage1_formal/yaml/{1a,1b,1c}.yaml</code></div>
+<h2>8. 已排除项</h2>
+<table><tr><th>假设</th><th>判定</th><th>依据</th></tr>
+<tr><td>口径错位</td><td class="good">✅ 排除</td><td>同为 monitor31 / 31 场景 / 6 视角 / 剥 pose；官方 step=5000 语义一致</td></tr>
+<tr><td>键结构不同</td><td class="good">✅ 排除</td><td>914 键、0 形状差异、gaussian_decoder.1.weight 同为 (92,1024)</td></tr>
+<tr><td>1-a 步数不足</td><td class="good">✅ 排除</td><td>自训 1-a 跑满 120000（1a_r2.log 末步 120000，ckpt 齐全）</td></tr>
+<tr><td>1-a 没收敛</td><td class="good">✅ 排除</td><td>loss 0.1403→0.0732 单调下降，psnr 15.07→20.21，120K 仍在降</td></tr>
+<tr><td>1-b 步数不足</td><td class="good">✅ 排除</td><td>官方发布版也是 85k（yaml:5 原话）；自训 85K 内部 param_update_step=85000</td></tr>
+<tr><td>1-b 换头失败</td><td class="good">✅ 排除</td><td>日志打印 8 次 Converted pretrained（16→4 gaussians/patch），非随机初始化</td></tr>
+<tr><td>数据清单不同</td><td class="good">✅ 排除</td><td>官方 10350 / 自训 10347，差的 3 个场景本机无数据，剔除合理</td></tr>
+<tr><td>24/32 视角缺失</td><td class="warn">⚠️ 非主因</td><td>测试只用 6 视角，训练有 6 桶，分布匹配；且 4 桶实测可跑</td></tr>
+<tr><td>官方 1-a 暖启动</td><td class="good">✅ 证伪</td><td>暖启动对照 200 步，warm 臂仅 2/105 点更优</td></tr>
+</table>
+<h2>9. 仍未定位的根因</h2>
+<div class="card">
+<p>已排除 9 项后，<b>2.9012 dB 的来源仍未确定</b>。核心障碍：</p>
+<div class="flag"><b>官方只发布了 1-c 终点 <code>stage1_224res.pt</code>，1-a（<code>appearance_backbone_pretrain</code>）与 1-b（<code>appearance_backbone.pt</code>）均未发布。</b>因此无法直接比对「我们的 1-b 85K」与「官方 1-b 85K」——而权重距离显示差距正是从 1-b 阶段拉开的。</div>
+<h3>已知的反常现象</h3><ul>
+<li><b>1-b 涨得慢</b>：从 1-a 120K（19.9215）到 1-b 85K（21.0845），85000 步只涨 <b>1.16 dB</b>；而 1-c 从 21.0845 到 23.3302，<b>只 5000 步就涨 2.2457 dB</b>（约 2 倍）。</li>
+<li><b>1-b 阶段把 <code>gaussian_decoder</code> 推离官方最远</b>（0.4073→0.7849，+0.378）——而 1-b 正是换头的阶段（224 行 gpp16/SH0 → 92 行 gpp4/SH1）。</li>
+<li><b>1-b 85K 不是峰值</b>：峰值在 70K（21.1468），85K 已回落 0.062。</li>
+</ul>
+<h3>无法从权重距离区分的两种解释</h3><ul>
+<li>① 1-b 训练方向与官方不同（真的训歪了）</li>
+<li>② 1-b 换头时我们的头从<b>自训</b> 1-a 转换、官方从<b>官方</b> 1-a 转换，起点不同自然距离大</li>
+</ul>
+<div class="src">⚠️ 这两条<b>无法用现有数据区分</b>，需要官方 1-a 或 1-b 权重才能判定。</div>
+</div>
+<h2>10. 本轮探针踩的 6 个 bug（教训）</h2>
+<div class="card"><table><tr><th>bug</th><th>现象</th><th>修法</th></tr>
+<tr><td><b>正则未行首锚定</b></td><td>re.sub(r'checkpoint_every: \d+') 匹配到 grad_checkpoint_every: 1 的<b>后缀</b>，把它改成 20 → 梯度检查点关闭 → 四个变体全部 OOM。症状迷惑：1-c 正式训练同配置跑满 5000 步零 OOM，而只改了 train_steps/checkpoint_every 的变体却 OOM。</td><td>加 <code>^(\s*)</code> 行首锚定 + 生成后硬门断言 grad_checkpoint_every == 1</td></tr>
+<tr><td><b>heredoc 吃掉反斜杠</b></td><td>正则里写 <code>/n</code> 而非 <code>\n</code> → res_dict 替换<b>从未生效</b>，full 是 4 桶配 2 条 → sampler 抽第 3/4 桶索引越界 → 重试 10 次耗尽。这是 full 之前失败的<b>唯一</b>原因，修正后一次跑通。</td><td>改用逐行重建（不依赖转义）+ 硬校验 res_dict 条数 == 桶数</td></tr>
+<tr><td><b>pgrep 自匹配</b></td><td><code>pgrep -cf "1c_$TAG.yaml"</code> 匹配到脚本自己的命令行，永不为 0 → 误判「残留」而中止。baseline 明明 rc=0/OOM=0/20 步跑完却被判中止。</td><td>改用 <code>ps | grep "python .*src\.commands\.train"</code> 精确匹配 rank</td></tr>
+<tr><td><b>存 ckpt 触发 sata QoS 限流</b></td><td>baseline 跑满 20 步后保存 23.46 GB ckpt，进程 <code>wchan=rq_qos_wait</code>、<code>Ds</code> 不可中断、<code>kill -9</code> 无效，还占着 GPU0 47 GB 污染后续变体的 OOM 判定。</td><td>探针 <code>checkpoint_every: 999999999</code> 不存 ckpt + 残留 rank 门</td></tr>
+<tr><td><b>glob 层级少一层</b></td><td>目录是 <code>6v/&lt;run_label&gt;/&lt;run_ts&gt;/&lt;scene&gt;/metrics.json</code>（四层），写成三层 → 命中 0 份；兜底 recursive 又把<b>两个 run</b> 混在一起，导致逐场景配对算出 −5.15 而汇总差是 −2.90，两个数字自相矛盾。</td><td>按 run_label 精确定位 + 断言 run_ts 唯一 + 自洽门（逐场景均值必须 == 汇总）</td></tr>
+<tr><td><b>open() 截断后抛异常</b></td><td>heredoc 里写 <code>open(p, "w", newline="\\n")</code>，反斜杠被吃掉成字面两字符，<code>open()</code> <b>先截断文件</b>再抛 <code>ValueError: illegal newline value</code> → 脚本变 0 字节且无法恢复（未提交过 git）。</td><td>改文件一律用 Write/Edit 工具；必须用 Python 时先写临时文件再 <code>os.replace</code></td></tr>
+</table>
+<div class="flag"><b>共同点：全部无声失败。</b><code>re.sub</code> 改 yaml 的两个陷阱——未加行首锚定（后缀误匹配）、heredoc 吃掉反斜杠（整段替换失效）——都不报错，只是结果错。<b>必须：行首锚定 + 生成后硬校验关键键/条数。</b></div></div>
+<h2>11. 数据源清单</h2>
+<table><tr><th>用途</th><th>路径</th><th>范围</th></tr>
+<tr><td>1-a 训练曲线</td><td><code>/data/sata/00950754/stage1_formal/logs/1a_r2.log</code></td><td>4985 条，step 25001..120000</td></tr>
+<tr><td>1-b 训练曲线</td><td><code>/data/sata/00950754/stage1_formal/logs/1b_formal.log</code></td><td>2985 条，step 1..57800</td></tr>
+<tr><td>1-c 训练曲线</td><td><code>/data/sata/00950754/stage1_formal/logs/1c_formal.log</code></td><td>345 条，step 1..5000</td></tr>
+<tr><td>1-b 17 档评测</td><td><code>/data/sata/00950754/ctx_fit_1b/step*/ctxfit/summary.json</code></td><td>17 档</td></tr>
+<tr><td>1-b ckpt</td><td><code>/data/sata/00950754/stage1_formal/ckpt_1b/*.pt</code></td><td>17 份，2 损坏</td></tr>
+<tr><td>桶探针</td><td><code>/data/sata/00950754/probe_1c_buckets/*.log</code></td><td>4 变体</td></tr>
+<tr><td>暖启动对照</td><td><code>/data/sata/00950754/warmstart_ab/{warm,cold}_200.log</code></td><td>各 200 步</td></tr>
+<tr><td>官方 1-c</td><td><code>/data/00950754/repos/FineSplat/pretrained_weights/train/stage1_224res.pt</code></td><td>step=5000，914 键</td></tr>
+</table>
+<div class="src">抓取脚本：<code>finesplat/84_collect_diag_data.py</code>；本文件：<code>finesplat/85_make_diag_html.py</code></div>
+</div></body></html>
