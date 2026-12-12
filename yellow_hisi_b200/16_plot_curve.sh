@@ -143,15 +143,82 @@ if ! python -c "import matplotlib" 2>/dev/null; then
         ok "numpy/torch 未被改动"
     fi
 
-    # 验证能否真正 import（--no-deps 可能漏装依赖）
-    if ! python -c "import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot" 2>&1; then
-        echo "     ❌ matplotlib 装上了但 import 失败 → 多半是 --no-deps 漏了依赖"
-        echo "        缺哪个包上面有报；单独补装（仍用 --no-deps，避免动 numpy/torch）："
-        echo "        python -m pip install --no-deps <缺的包名>"
-        echo "        若缺的是 numpy/pillow 这类底层包，**先别装** —— 贴回来让 AI 判断"
-        die "matplotlib import 失败"
-    fi
-    ok "matplotlib 及依赖 import 通过"
+    # ── 验证 import，缺依赖就自动补（仍 --no-deps，守住 numpy/torch）──
+    # 🔴 2026-12-12 峰哥实测：WSL 探测时 pyparsing 恰好在 env 里，黄区**没有**
+    #    → `--no-deps` 装完 import 失败。这是 --no-deps 的固有代价，
+    #    必须有「自动补装缺失依赖」这一层，否则每次都要人工介入。
+    #
+    # 补装策略：从 import 报错里抓 `No module named 'X'`，映射成 pip 包名，
+    #   · 白名单内（matplotlib 的纯 Python 依赖）→ 自动 `pip install --no-deps`
+    #   · **numpy / torch / torchvision → 绝不自动装**（红线，见下）
+    #   · 其它不认识的名字 → 停下来贴回给 AI，不瞎猜
+    #
+    # 🔴 为什么 numpy/torch 是红线：
+    #   · numpy 1.26.4 是 2Xplat 钉死的，升级会让官方代码行为变化
+    #   · gsplat 的 .so 链着 torch ABI 编的，torch 一换就崩（10 号第 316 行）
+    _try_import() {
+        python -c "import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot" 2>&1
+    }
+
+    # import 名 → pip 包名（不一致的要单独映射）
+    _PIP_NAME() {
+        case "$1" in
+            PIL)      echo "pillow" ;;
+            dateutil) echo "python-dateutil" ;;
+            yaml)     echo "pyyaml" ;;
+            cv2)      echo "opencv-python-headless" ;;
+            *)        echo "$1" ;;
+        esac
+    }
+    # 红线：这些绝不能自动装
+    _IS_REDLINE() {
+        case "$1" in
+            numpy|torch|torchvision|gsplat) return 0 ;;
+            *) return 1 ;;
+        esac
+    }
+
+    _round=0
+    while :; do
+        _round=$((_round + 1))
+        _imp_err=$(_try_import 2>&1)
+        if [ -z "$_imp_err" ]; then
+            ok "matplotlib 及依赖 import 通过（补装 $_((_round - 1)) 轮）"
+            break
+        fi
+        echo "     ⚠️  import 失败（第 $_round 轮）:"
+        echo "$_imp_err" | tail -3 | sed 's/^/        /'
+
+        if [ "$_round" -gt 8 ]; then
+            die "补装 8 轮仍失败，停止（避免无限循环）"
+        fi
+
+        # 抓缺失模块名
+        _mod=$(echo "$_imp_err" | grep -oE "No module named ['\"][A-Za-z0-9_.]+['\"]" \
+               | head -1 | sed "s/.*['\"]\([^'\"]*\)['\"].*/\1/")
+        if [ -z "$_mod" ]; then
+            echo "     → 不是「缺模块」类错误（可能是 ABI/权限问题），不自动处理"
+            die "matplotlib import 失败（非缺依赖）"
+        fi
+        # 只取顶层包名（matplotlib.backends → matplotlib）
+        _mod="${_mod%%.*}"
+        _pip_pkg=$(_PIP_NAME "$_mod")
+
+        if _IS_REDLINE "$_mod"; then
+            echo "     🔴 缺的是 **$_mod** —— 这是本 env 的红线包，**不自动装**"
+            echo "        · numpy 1.26.4 是 2Xplat 钉死的；torch 换了 gsplat 的 .so 就崩"
+            echo "        → 贴回给 AI 判断（可能该换 env，而不是补包）"
+            die "缺红线包 $_mod，需人工决策"
+        fi
+
+        echo "     📦 补装缺失依赖：$_mod → pip 包 $_pip_pkg（--no-deps）"
+        python -m pip install --no-cache-dir --no-deps -i "$_pip_index" "$_pip_pkg" 2>&1 | tail -3
+        _rc=${PIPESTATUS[0]}
+        if [ "$_rc" -ne 0 ]; then
+            echo "     → 装 $_pip_pkg 失败（退出码 $_rc）"
+            die "补装依赖失败"
+        fi
+    done
 fi
 ok "matplotlib $(python -c 'import matplotlib;print(matplotlib.__version__)' 2>/dev/null)"
 
