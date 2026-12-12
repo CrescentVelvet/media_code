@@ -27,10 +27,21 @@
 3. **自重建 ≠ 泛化**：`self` 口径渲染的是**输入视角自身**（模型已经"看过"这些图），
    属自一致性检查，**不能当泛化能力**；`heldout` 才是真泛化。两者**分开报**。
 
-4. **分辨率口径**：PSNR 跨分辨率**不可直接比**（448² 的高频细节天然更难）。
-   本脚本按 `--res-modes` 分别报：
-   - `native`：各自训练分辨率（A=224，B/C=448）—— 看各自能力
-   - `common448`：全部在 448² 评 —— 本实验目的分辨率，**A 为外推**
+4. **分辨率口径（2026-12-12 峰哥纠正）**：**输入分辨率 ≠ 渲染分辨率**。
+   - **输入分辨率**决定 token 数与**高斯数**（`model.py:419-420`
+     `h_patches = h // patch_size`），也决定模型是否在训练分布内；
+   - **渲染分辨率**只由 `target_data_dict["image"].shape` 决定（`model.py:915`），
+     光栅化对**任意**分辨率都成立。
+
+   所以 **A 用 224² 输入生成高斯、再渲染到 448² 是合法的，不是外推**。
+   真正的外推是「A 用 448² **输入**」（它训练时只见过 224² 输入）。
+
+   本脚本**统一 448² 渲染/评分**（本实验目的分辨率）；
+   输入分辨率 A=224（默认）、B/C=448。
+
+   ⚠️ **A 的高斯数是 B/C 的 1/4**（224²/p4/gpp4 = 50,176 vs
+   448²/p8/gpp64 = 200,704）—— 这是**模型能力差异**，本来就该体现在数字里，
+   不是评测口径问题。
 
 ## 取帧（不依赖官方 fixture）
 
@@ -65,8 +76,8 @@
     # 只评单点（调试）
     python 70_eval_abc_dl3dv.py --repo ... --ckpt-a ... --only a
 
-    # 只报某一分辨率口径
-    python 70_eval_abc_dl3dv.py ... --res-modes native
+    # 渲染分辨率默认 448；A 的输入分辨率默认 224（**不要**改成 448 —— 那是外推）
+    python 70_eval_abc_dl3dv.py ... --render-res 448 --input-res-a 224
 """
 from __future__ import annotations
 
@@ -96,9 +107,9 @@ A_CFG_OVERRIDES = {
     "model.gaussians_per_patch": 4,
     "model.gaussians.opacity_degree": 2,
     "model.gaussians.opacity_bias": -2.0,
-    "data.resize_h": 224,
-    "data.resize_w": 224,
 }
+# ⚠️ **不**在这里设 resize：输入分辨率由 `--input-res-a/bc` 统一控制
+#    （A 必须 224，不能给 448 —— 那是外推；B/C 用 448）。
 
 
 def log(*a):
@@ -172,7 +183,7 @@ def pick_indices(n_total: int, num_input: int, num_target: int,
 # --------------------------------------------------------------------------- #
 # 模型构建（走 2Xplat 的 load_model + 薄壳注册）
 # --------------------------------------------------------------------------- #
-def build_model(repo: str, cfg_path: str, ckpt_path: str, res: int,
+def build_model(repo: str, cfg_path: str, ckpt_path: str, in_res: int,
                 is_a: bool, dev):
     """用官方 load_model 建模型，再灌 EMA（或 model）权重。
 
@@ -211,8 +222,9 @@ def build_model(repo: str, cfg_path: str, ckpt_path: str, res: int,
             sec, key = k.split(".", 1)
             cfg[sec][key] = v
 
-    cfg["data"]["resize_h"] = res
-    cfg["data"]["resize_w"] = res
+    # 输入分辨率决定 token 数与高斯数（model.py:419-420）
+    cfg["data"]["resize_h"] = in_res
+    cfg["data"]["resize_w"] = in_res
 
     from easydict import EasyDict
     cfg = EasyDict(cfg)
@@ -245,8 +257,23 @@ def build_model(repo: str, cfg_path: str, ckpt_path: str, res: int,
 # --------------------------------------------------------------------------- #
 # 单场景前向（复刻 50 号 render_split 的口径）
 # --------------------------------------------------------------------------- #
-def render_scene(model, cfg, frames, scene_dir, in_idx, out_idx, dev):
-    """返回 (raw_render, gt)，都在归一化后的同一参考系。raw 未 clamp。"""
+def render_scene(model, cfg, frames, scene_dir, in_idx, out_idx, dev,
+                 in_res: int, tgt_res: int):
+    """返回 (raw_render, gt)，都在归一化后的同一参考系。raw 未 clamp。
+
+    🔴 **输入分辨率与渲染分辨率是两回事**（2026-12-12 峰哥纠正）：
+      · **输入分辨率**决定 token 数与**高斯数**（`model.py:419-420`
+        `h_patches = h // patch_size`），也决定模型是否在训练分布内。
+      · **渲染分辨率**只由 `target_data_dict["image"].shape` 决定
+        （`model.py:915`），光栅化对**任意**分辨率都成立。
+
+      所以 A 用 224² 输入生成高斯、再渲染到 448² 是**合法的**，不是外推。
+      真正的外推是「A 用 448² **输入**」（它训练时只见过 224² 输入）。
+
+    参数：
+      in_res  : 输入图分辨率（A=224，B/C=448）
+      tgt_res : 渲染/评分分辨率（三点统一，本实验目的分辨率 448）
+    """
     import torch
     from src.utils.dataset_utils import (
         _build_avg_camera_frame,
@@ -254,11 +281,9 @@ def render_scene(model, cfg, frames, scene_dir, in_idx, out_idx, dev):
         _w2c_stack_to_c2w,
     )
 
-    h = int(cfg.data.resize_h)
-    w = int(cfg.data.get("resize_w", h))
     crop = bool(cfg.data.get("square_crop", True))
 
-    def load(idx):
+    def load(idx, res):
         imgs, intr = [], []
         for i in idx:
             # 🔴 签名自适应：2Xplat 的 `_load_frame_image_and_intrinsics`
@@ -266,21 +291,19 @@ def render_scene(model, cfg, frames, scene_dir, in_idx, out_idx, dev):
             #    50 号给的是 FineSplat 仓所以带 resample，这里按实际签名传。
             try:
                 t, k = _load_frame_image_and_intrinsics(
-                    frames[i], scene_dir, h, w, crop)
+                    frames[i], scene_dir, res, res, crop)
             except TypeError:
                 t, k = _load_frame_image_and_intrinsics(
-                    frames[i], scene_dir, h, w, crop, "lanczos")
+                    frames[i], scene_dir, res, res, crop, "lanczos")
             imgs.append(t)
             intr.append(k)
         return (torch.stack(imgs),
                 torch.from_numpy(np.array(intr, dtype=np.float32)),
                 _w2c_stack_to_c2w([frames[i] for i in idx]))
 
-    im_in, kk_in, c2w_in = load(in_idx)
-    if list(in_idx) == list(out_idx):
-        im_out, kk_out, c2w_out = im_in, kk_in, c2w_in
-    else:
-        im_out, kk_out, c2w_out = load(out_idx)
+    im_in, kk_in, c2w_in = load(in_idx, in_res)
+    # 🔴 自重建时输入=输出帧，但**分辨率仍按 tgt_res 渲染**（GT 也取 tgt_res）
+    im_out, kk_out, c2w_out = load(out_idx, tgt_res)
 
     # 归一化只用**输入相机**（与官方 `_normalize_poses_to_input_frame` 等价）
     w2a = torch.inverse(_build_avg_camera_frame(c2w_in))
@@ -336,8 +359,13 @@ def main() -> int:
         SCRIPT_DIR, "configs/stage1/exp448_p8_gpp64_2xplat.yaml"),
         help="B/C 用的配置（A 会在此基础上 override 回 224/p4/gpp4）")
     ap.add_argument("--only", default="", help="只评某一点：a / b / c（调试用）")
-    ap.add_argument("--res-modes", default="native,common448",
-                    help="native=各自训练分辨率；common448=全部 448（A 为外推）")
+    ap.add_argument("--render-res", type=int, default=448,
+                    help="渲染/评分分辨率（三点统一；本实验目的分辨率 448）")
+    ap.add_argument("--input-res-a", type=int, default=224,
+                    help="A 的**输入**分辨率。默认 224（官方 stage1 训练分辨率）。"
+                         "⚠️ 不要设 448 —— A 训练时只见过 224² 输入，那是外推")
+    ap.add_argument("--input-res-bc", type=int, default=448,
+                    help="B/C 的**输入**分辨率（= 训练分辨率 448）")
     ap.add_argument("--modes", default="self,heldout",
                     help="self=自重建；heldout=留出视角（真泛化）")
     ap.add_argument("--out", required=True)
@@ -361,18 +389,20 @@ def main() -> int:
 
     points = {}
     if args.ckpt_a:
-        points["a"] = {"ckpt": args.ckpt_a, "is_a": True, "native": 224}
+        points["a"] = {"ckpt": args.ckpt_a, "is_a": True,
+                       "in_res": args.input_res_a}
     if args.ckpt_b:
-        points["b"] = {"ckpt": args.ckpt_b, "is_a": False, "native": 448}
+        points["b"] = {"ckpt": args.ckpt_b, "is_a": False,
+                       "in_res": args.input_res_bc}
     if args.ckpt_c:
-        points["c"] = {"ckpt": args.ckpt_c, "is_a": False, "native": 448}
+        points["c"] = {"ckpt": args.ckpt_c, "is_a": False,
+                       "in_res": args.input_res_bc}
     if args.only:
         points = {k: v for k, v in points.items() if k == args.only.lower()}
     if not points:
         log("❌ 没有可评的点：至少给一个 --ckpt-a/b/c")
         return 1
 
-    res_modes = [m.strip() for m in args.res_modes.split(",") if m.strip()]
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
 
     with open(args.scenes_file, encoding="utf-8") as f:
@@ -386,7 +416,9 @@ def main() -> int:
     log(f"  2Xplat 仓 : {args.repo}")
     log(f"  场景数     : {len(cam_paths)}")
     log(f"  评测点     : {sorted(points)}")
-    log(f"  分辨率口径 : {res_modes}")
+    log(f"  渲染分辨率 : {args.render_res}²（三点统一，本实验目的分辨率）")
+    log(f"  输入分辨率 : A={args.input_res_a}²  B/C={args.input_res_bc}²")
+    log(f"               （输入分辨率决定高斯数：A 50,176 vs B/C 200,704，差 4 倍）")
     log(f"  任务口径   : {modes}")
     log(f"  输入/留出  : {NUM_INPUT} / {NUM_TARGET_HELDOUT}")
     log(f"  seed       : {SEED}（三点用同一组帧索引）")
@@ -396,7 +428,8 @@ def main() -> int:
     log("     1) A vs B/C 混了结构与 opacity 参数化两项差异 → 不归因单项改动")
     log("     2) A 在 448² 上是**外推**（训练分辨率 224）")
     log("     3) self ≠ 泛化；heldout 才是真泛化，两者分开报")
-    log("     4) PSNR 跨分辨率不可直接比 → native 与 common448 分开报")
+    log("     4) 输入分辨率≠渲染分辨率：A 用 224² 输入、渲染 448² 是**合法**的")
+    log("        A 高斯数 50,176 vs B/C 200,704（差 4 倍）是模型能力差异，不是口径问题")
     log("")
 
     results = {}          # {point: {res_mode: {mode: {scene: metrics}}}}
@@ -404,78 +437,72 @@ def main() -> int:
 
     for pname, pinfo in points.items():
         log(f"─── 评测点 {pname.upper()}  ckpt={os.path.basename(pinfo['ckpt'])} ───")
+        log(f"  输入 {pinfo['in_res']}² → 渲染 {args.render_res}²")
+        model, cfg, loadinfo = build_model(
+            args.repo, args.cfg_448, pinfo["ckpt"], pinfo["in_res"],
+            pinfo["is_a"], dev)
         results[pname] = {}
-        for rm in res_modes:
-            res = pinfo["native"] if rm == "native" else 448
-            log(f"  [{rm}] 分辨率 {res}²"
-                + ("（**A 为外推**）" if pinfo["is_a"] and res != 224 else ""))
-            model, cfg, loadinfo = build_model(
-                args.repo, args.cfg_448, pinfo["ckpt"], res,
-                pinfo["is_a"], dev)
-            results[pname][rm] = {}
-            for mode in modes:
-                n_tgt = NUM_TARGET_HELDOUT if mode == "heldout" else NUM_INPUT
-                per_scene = {}
-                for ci, cjp in enumerate(cam_paths):
-                    scene_dir = os.path.dirname(cjp)
-                    scene_name = os.path.basename(scene_dir)
-                    try:
-                        frames = load_frames(cjp)
-                        in_idx, out_idx = pick_indices(
-                            len(frames), NUM_INPUT, n_tgt,
-                            heldout=(mode == "heldout"), seed=SEED)
-                        raw, gt = render_scene(
-                            model, cfg, frames, scene_dir, in_idx, out_idx, dev)
-                        m = metrics_of(raw, gt)
-                        if args.no_lpips:
-                            m.pop("lpips", None)
-                        m["n_frames"] = len(frames)
-                        m["in_idx"] = in_idx
-                        m["out_idx"] = out_idx
-                        per_scene[scene_name] = m
-                    except Exception as e:
-                        log(f"    ⚠️ {scene_name} 失败: {type(e).__name__}: {e}")
-                        per_scene[scene_name] = {"error": f"{type(e).__name__}: {e}"}
-                results[pname][rm][mode] = per_scene
-                ok_s = [v for v in per_scene.values() if "error" not in v]
-                if ok_s:
-                    log(f"    {mode:8s} PSNR {np.mean([v['psnr'] for v in ok_s]):.4f}  "
-                        f"SSIM {np.mean([v['ssim'] for v in ok_s]):.4f}  "
-                        f"LPIPS {np.mean([v.get('lpips', float('nan')) for v in ok_s]):.4f}  "
-                        f"({len(ok_s)}/{len(per_scene)} 场景)")
-                else:
-                    log(f"    {mode:8s} ❌ 全部场景失败")
-            # 释放显存
-            del model
-            torch.cuda.empty_cache()
+        for mode in modes:
+            n_tgt = NUM_TARGET_HELDOUT if mode == "heldout" else NUM_INPUT
+            per_scene = {}
+            for cjp in cam_paths:
+                scene_dir = os.path.dirname(cjp)
+                scene_name = os.path.basename(scene_dir)
+                try:
+                    frames = load_frames(cjp)
+                    in_idx, out_idx = pick_indices(
+                        len(frames), NUM_INPUT, n_tgt,
+                        heldout=(mode == "heldout"), seed=SEED)
+                    raw, gt = render_scene(
+                        model, cfg, frames, scene_dir, in_idx, out_idx, dev,
+                        in_res=pinfo["in_res"], tgt_res=args.render_res)
+                    m = metrics_of(raw, gt)
+                    if args.no_lpips:
+                        m.pop("lpips", None)
+                    m["n_frames"] = len(frames)
+                    m["in_idx"] = in_idx
+                    m["out_idx"] = out_idx
+                    per_scene[scene_name] = m
+                except Exception as e:
+                    log(f"    ⚠️ {scene_name} 失败: {type(e).__name__}: {e}")
+                    per_scene[scene_name] = {"error": f"{type(e).__name__}: {e}"}
+            results[pname][mode] = per_scene
+            ok_s = [v for v in per_scene.values() if "error" not in v]
+            if ok_s:
+                log(f"    {mode:8s} PSNR {np.mean([v['psnr'] for v in ok_s]):.4f}  "
+                    f"SSIM {np.mean([v['ssim'] for v in ok_s]):.4f}  "
+                    f"LPIPS {np.mean([v.get('lpips', float('nan')) for v in ok_s]):.4f}  "
+                    f"({len(ok_s)}/{len(per_scene)} 场景)")
+            else:
+                log(f"    {mode:8s} ❌ 全部场景失败")
+        del model
+        torch.cuda.empty_cache()
         log("")
 
     # ── 汇总与两两差值 ──
     summary = {}
     for pname in results:
         summary[pname] = {}
-        for rm in results[pname]:
-            summary[pname][rm] = {}
-            for mode in results[pname][rm]:
-                ok_s = {k: v for k, v in results[pname][rm][mode].items()
-                        if "error" not in v}
-                if not ok_s:
-                    summary[pname][rm][mode] = {"n": 0}
-                    continue
-                summary[pname][rm][mode] = {
-                    "n": len(ok_s),
-                    "psnr": float(np.mean([v["psnr"] for v in ok_s.values()])),
-                    "ssim": float(np.mean([v["ssim"] for v in ok_s.values()])),
-                    "lpips": float(np.mean([v.get("lpips", float("nan"))
+        for mode in results[pname]:
+            ok_s = {k: v for k, v in results[pname][mode].items()
+                    if "error" not in v}
+            if not ok_s:
+                summary[pname][mode] = {"n": 0}
+                continue
+            summary[pname][mode] = {
+                "n": len(ok_s),
+                "psnr": float(np.mean([v["psnr"] for v in ok_s.values()])),
+                "ssim": float(np.mean([v["ssim"] for v in ok_s.values()])),
+                "lpips": float(np.mean([v.get("lpips", float("nan"))
+                                        for v in ok_s.values()])),
+                "flat_psnr": float(np.mean([v["flat_psnr"]
                                             for v in ok_s.values()])),
-                    "flat_psnr": float(np.mean([v["flat_psnr"]
-                                                for v in ok_s.values()])),
-                }
+            }
 
-    def pairwise(x, y, rm, mode):
+    def pairwise(x, y, mode):
         """配对差值 + 胜率（只在两者都成功的场景上算）。"""
-        sx = results.get(x, {}).get(rm, {}).get(mode, {})
-        sy = results.get(y, {}).get(rm, {}).get(mode, {})
+        sx = results.get(x, {}).get(mode, {})
+        sy = results.get(y, {}).get(mode, {})
         common = [k for k in sx if k in sy
                   and "error" not in sx[k] and "error" not in sy[k]]
         if not common:
@@ -491,26 +518,24 @@ def main() -> int:
         }
 
     comparisons = {}
-    for rm in res_modes:
-        for mode in modes:
-            for x, y in (("a", "b"), ("b", "c"), ("a", "c")):
-                r = pairwise(x, y, rm, mode)
-                if r:
-                    comparisons[f"{y}-{x}@{rm}/{mode}"] = r
+    for mode in modes:
+        for x, y in (("a", "b"), ("b", "c"), ("a", "c")):
+            r = pairwise(x, y, mode)
+            if r:
+                comparisons[f"{y}-{x}@{mode}"] = r
 
     log("=" * 78)
     log("汇总（把这一段连同口径声明一起贴回）")
     log("=" * 78)
     for pname in sorted(summary):
-        for rm in summary[pname]:
-            for mode in summary[pname][rm]:
-                s = summary[pname][rm][mode]
-                if not s.get("n"):
-                    log(f"  {pname.upper()} {rm:10s} {mode:8s} ❌ 无有效场景")
-                    continue
-                log(f"  {pname.upper()} {rm:10s} {mode:8s} "
-                    f"PSNR {s['psnr']:.4f}  SSIM {s['ssim']:.4f}  "
-                    f"LPIPS {s['lpips']:.4f}  (n={s['n']}, 平坦基线 {s['flat_psnr']:.3f})")
+        for mode in summary[pname]:
+            sv = summary[pname][mode]
+            if not sv.get("n"):
+                log(f"  {pname.upper()} {mode:8s} ❌ 无有效场景")
+                continue
+            log(f"  {pname.upper()} {mode:8s} "
+                f"PSNR {sv['psnr']:.4f}  SSIM {sv['ssim']:.4f}  "
+                f"LPIPS {sv['lpips']:.4f}  (n={sv['n']}, 平坦基线 {sv['flat_psnr']:.3f})")
     log("")
     log("  配对差值（后 − 前，只在两者都成功的场景上算）：")
     for k, v in comparisons.items():
@@ -521,7 +546,8 @@ def main() -> int:
     log("     C−B → 续训是否有效")
     log("     C−A → **整套方案**净收益（混了结构与 opacity 两项，不归因单项）")
     log("     B−A → 迁移与配置变化的影响")
-    log("     common448 口径下 A 是**外推**，不可读作「A 在 448 的真实能力」")
+    log("     A 用 224² 输入渲染到 448² 是合法的（光栅化对任意分辨率成立）")
+    log("     ⚠️ 但 A 的高斯数只有 B/C 的 1/4 —— 差异来自模型，不是评测口径")
     log(f"  耗时: {time.time() - t0:.1f} s")
 
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
@@ -531,15 +557,18 @@ def main() -> int:
                 "repo": args.repo, "scenes_file": args.scenes_file,
                 "num_input": NUM_INPUT, "num_target_heldout": NUM_TARGET_HELDOUT,
                 "seed": SEED, "frame_dist_10": FRAME_DIST_10,
-                "res_modes": res_modes, "modes": modes,
+                "render_res": args.render_res,
+                "input_res_a": args.input_res_a,
+                "input_res_bc": args.input_res_bc,
+                "modes": modes,
                 "ckpt": {k: v["ckpt"] for k, v in points.items()},
             },
             "caveats": [
                 "A vs B/C 混了结构(p4→p8,gpp4→64)与 opacity 参数化(degree 2→0,bias -2.0→4.0)两项差异",
                 "本轮不归因单项改动；C−A 只能读作整套方案净收益",
-                "A 在 448² 上是外推（训练分辨率 224）",
+                "输入分辨率≠渲染分辨率：A 用 224² 输入、渲染 448² 是合法的（非外推）",
+                "A 高斯数 50,176 vs B/C 200,704（差 4 倍）是模型能力差异，不是口径问题",
                 "self 口径是自一致性检查，不等于泛化；heldout 才是真泛化",
-                "PSNR 跨分辨率不可直接比，native 与 common448 分开报",
                 "frame_dist 10=(40,75) 是内插设定，非官方实测值",
             ],
             "summary": summary,
