@@ -25,7 +25,16 @@ SuperSplat）打开都会看到**尺度错得离谱**的点云。这是 3DGS 导
 导出时取 **DC 项（0 阶）** 近似颜色（与 `opacity_degree=0` 时的不透明度同理）：
 
     rgb = 0.5 + C0 * feature[..., 0, :]        其中 C0 = 0.28209479177387814
-    alpha = sigmoid(opacity[..., 0, 0])
+    alpha = sigmoid(C0 * opacity[..., 0, 0])   # 🔴 2026-12-13 修：opacity 也要乘 C0
+
+🔴 **opacity 的 C0（2026-12-13 修）**：官方渲染链路是
+`opacity → _spherical_harmonics(degree=0) → sigmoid`（`model.py:997-1000` +
+`gaussians.py:70`），SH 即使 0 阶也会乘 DC 常数 C0。原实现直接
+`sigmoid(opacity)` **漏了 C0** → alpha 低估 2~16000 倍（logit=-8.25 时
+native 0.0889 vs 漏 C0 的 0.00026，差 340×）→ 高斯几乎全透明 →
+PLY 光栅化与 SuperSplat 打开都**发白过曝**。实测对照：native forward
+`std=66.15`（正常）vs 漏 C0 的 PLY 渲染 `std=30.15`。
+PLY 的 `opacity` 字段存 `C0 * opacity`（等价 logit），viewer 做 sigmoid 即得正确 alpha。
 
 ⚠️ 这是**与渲染不完全等价的近似**：渲染走完整 SH 求值（依赖视角），
 这里只取 DC 项 → 颜色是无方向的平均色。**看几何形状够用，看颜色细节不准。**
@@ -209,6 +218,17 @@ def export_scene_ply(model, cfg, frames, scene_dir, in_idx, out_idx, dev,
     # opacity：模型侧是 pre-sigmoid 的 SH 系数；标准 PLY 存 logit，viewer 做 sigmoid。
     # 本模型 opacity_degree=0 → D_o=1，直接取第 0 项即可。
     opacity_logit = opac_sh[:, 0, 0]                  # (N,)
+    # 🔴 2026-12-13 修（峰哥质疑「机位帧为啥也发白」追到的根因）：
+    #   官方渲染链路是 `opacity → _spherical_harmonics(opacity_degree=0) → sigmoid`
+    #   （model.py:997-1000 + gaussians.py:70），SH 即使 0 阶也会乘 DC 常数 C0。
+    #   原实现直接 `sigmoid(opacity)` **漏了 C0** → alpha 被低估 2~16000 倍
+    #   （logit=-8.25 时 native 0.0889 vs 漏 C0 的 0.00026，差 340×）
+    #   → 高斯几乎全透明 → PLY 光栅化/SuperSplat 打开**发白过曝**。
+    #   实测：native forward std=66.15（正常）vs 漏 C0 的 PLY 渲染 std=30.15。
+    #   颜色侧 `0.5 + C0*f_dc` 一直是乘了 C0 的，只有 opacity 漏了。
+    #   标准 3DGS PLY 的 `opacity` 字段是「viewer 直接 sigmoid」的 logit，
+    #   所以这里存 `C0 * opacity`（等价 logit），viewer sigmoid 后即得正确 alpha。
+    opacity_logit = opacity_logit * SH_C0
     scale_log = scale_raw                             # (N,3) 已是 log
 
     # f_rest：高阶 SH，**channel-major**（先全部 R，再 G，再 B）
