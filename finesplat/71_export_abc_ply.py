@@ -260,6 +260,9 @@ def main() -> int:
     ap.add_argument("--input-res-a", type=int, default=224)
     ap.add_argument("--input-res-bc", type=int, default=448)
     ap.add_argument("--ply-dir", required=True, help="PLY 输出根目录")
+    ap.add_argument("--heldout-mode", default="official",
+                    choices=["official", "strict"],
+                    help="与 70 号同：official=对齐官方（target/input 独立选、允许重叠）")
     ap.add_argument("--limit", type=int, default=20,
                     help="只导前 N 个场景（默认 20；0=全部）")
     args = ap.parse_args()
@@ -337,7 +340,8 @@ def main() -> int:
                 # 用 heldout 口径取帧（与 70 号一致，固定 SEED）
                 in_idx, out_idx = abc70.pick_indices(
                     len(frames), abc70.NUM_INPUT, abc70.NUM_TARGET_HELDOUT,
-                    heldout=True, seed=abc70.SEED)
+                    heldout=True, seed=abc70.SEED,
+                    heldout_mode=args.heldout_mode)
                 ply_path = os.path.join(out_dir, f"{scene_name}.ply")
                 st = export_scene_ply(
                     model, cfg, frames, scene_dir, in_idx, out_idx, dev,

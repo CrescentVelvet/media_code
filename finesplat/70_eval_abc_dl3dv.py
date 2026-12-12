@@ -175,7 +175,7 @@ def load_frames(cam_json: str) -> list:
 
 
 def pick_indices(n_total: int, num_input: int, num_target: int,
-                 heldout: bool, seed: int):
+                 heldout: bool, seed: int, heldout_mode: str = "official"):
     """复刻 dynamic_dataset 的取帧逻辑，返回 (input_idx, target_idx)。
 
     heldout=False → target ≡ input（自重建）
@@ -194,7 +194,22 @@ def pick_indices(n_total: int, num_input: int, num_target: int,
         log(f"    ⚠️ 场景仅 {n_total} 帧 → 窗口压缩到 ({lo},{hi})，"
             f"小于训练分布 {FRAME_DIST_10}；该场景数字**与训练分布不可比**")
 
-    min_required = (max(num_input, num_target) - 1 if not heldout
+    # 🔴 2026-12-12 修（峰哥确认「heldout 明显转偏了，大块颜色位置与 GT 不一致」）：
+    #   448 yaml:102 是 `target_has_input: true` → 官方语义是 **target 与 input 允许重叠**，
+    #   两路**独立**从同一候选池选（`dynamic_dataset.py:165-169, 175-182`）：
+    #       min_required = max(num_input, num_target) - 1      # 允许重叠
+    #       （target_has_input=false 才是 num_input + num_target - 1）
+    #   而原实现**强制剔除** target 后再选 input：
+    #       cand_in = [x for x in cand if x not in tgt]
+    #   → 输入视角被挤在剩余帧里，**分布偏离训练时的输入分布** → 几何推断错位 → 转偏。
+    #   ✅ self 不受影响（out_idx == in_idx，不走剔除分支）—— 与峰哥观察一致。
+    #   ✅ 审计也抓不到（审计只验 gsplat 收到的 == tgt["c2w"] 的逆，输入本身选错时照样通过）。
+    #
+    #   heldout_mode:
+    #     official（默认）—— 严格对齐官方，两路独立选、允许重叠
+    #     strict          —— 旧行为（剔除 target 再选 input），仅作对照用
+    has_input = (heldout_mode == "official")
+    min_required = (max(num_input, num_target) - 1 if (has_input or not heldout)
                     else num_input + num_target - 1)
     if lo < min_required:
         # 窗口下界不够时抬到刚好够（不静默截断 num_input）
@@ -215,13 +230,22 @@ def pick_indices(n_total: int, num_input: int, num_target: int,
         li = np.linspace(0, len(pool) - 1, n, dtype=int)
         return sorted(pool[i] for i in li)
 
-    if heldout:
-        tgt = uniform(cand, num_target)
-        cand_in = [x for x in cand if x not in tgt]      # 🔴 剔除后才选输入
-        inp = uniform(cand_in, num_input)
-    else:
+    if not heldout:
         inp = uniform(cand, num_input)
         tgt = list(inp)                                   # 自重建：target ≡ input
+    elif heldout_mode == "official":
+        # 严格对齐官方（dataset_utils.py:217-230 / 162-181）：
+        #   target: np.linspace(start, end, num_target)  —— 值上的 linspace
+        #   input : [cand[i] for i in np.linspace(0, len(cand)-1, num_input)] —— 索引上的 linspace
+        #   **不剔除**，两路独立
+        c0, c1 = cand[0], cand[-1]
+        tgt = sorted(int(v) for v in np.linspace(c0, c1, num_target, dtype=int))
+        inp = uniform(cand, num_input)
+    else:
+        # strict：旧行为（仅对照用）
+        tgt = uniform(cand, num_target)
+        cand_in = [x for x in cand if x not in tgt]
+        inp = uniform(cand_in, num_input)
     return inp, tgt
 
 
@@ -652,6 +676,12 @@ def main() -> int:
     ap.add_argument("--audit-views", action="store_true",
                     default=os.environ.get("ABC_AUDIT_VIEWS") == "1",
                     help="逐帧核对 gsplat 的 w2c、K、返回 RGB 顺序，并记录指纹（会增加开销）")
+    # 🔴 2026-12-12 修 heldout 转偏：official = 对齐官方（target/input 独立选、允许重叠）
+    ap.add_argument("--heldout-mode", default="official",
+                    choices=["official", "strict"],
+                    help="heldout 取帧口径：official（默认，对齐官方 target_has_input=true，"
+                         "两路独立选、允许重叠）；strict（旧行为，剔除 target 再选 input，"
+                         "仅作对照用——它会让输入分布偏离训练分布，导致渲染转偏）")
     ap.add_argument("--point-order", default="",
                     help="指定评测顺序，逗号分隔内部键名（a/b/c/x0/x1）。"
                          "例 --point-order x0,x1,a,b,c 让 5K/10K 先跑。"
@@ -806,7 +836,8 @@ def main() -> int:
                     frames = load_frames(cjp)
                     in_idx, out_idx = pick_indices(
                         len(frames), NUM_INPUT, n_tgt,
-                        heldout=(mode == "heldout"), seed=SEED)
+                        heldout=(mode == "heldout"), seed=SEED,
+                        heldout_mode=args.heldout_mode)
                     audit = {} if args.audit_views else None
                     raw, gt = render_scene(
                         model, cfg, frames, scene_dir, in_idx, out_idx, dev,
