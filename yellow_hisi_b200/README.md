@@ -180,18 +180,44 @@ bash 17_eval_abc.sh
 **与第一轮曲线不可逐点比**。这正是第一轮选 uniform 的理由（推翻的是有意的
 历史设计，见方案 §6.3）。
 
-### 诊断先行提醒（方案 §5）
+### 诊断先行提醒（方案 §5）：先跑诊断再决定跑哪个
 
 第二轮跑哪个（E1/E2/E3）应由**阶段 0 诊断**判定（不花训练钱，
-用第一轮 5K~46K ckpt 时间轴）：
+用第一轮 5K~46K ckpt 时间轴 + 训练日志）。
 
-| 诊断信号 | 判定 | 跑 |
+| 判定 | 信号 | 建议跑 |
 |---|---|---|
-| grad norm 有 >10× 中位数尖峰 | R1 优化失稳 | E1 |
-| 高斯几何退化（depth 向 near_plane 集中 / scale 坍缩 / alpha 覆盖率下降） | R2 作弊几何 | E2 |
-| 两类都有 | R3 叠加 | E3 |
+| **R1** 优化失稳 | loss 从最小值上升 >50% + psnr 震荡能爬回 + NaN 跳步（grad_norm 不可得，见下） | E1 |
+| **R2** 几何退化 | depth 向 near 集中 / scale 坍缩或膨胀 / alpha 覆盖率下降（时间轴首档 vs 末档） | E2 |
+| **R3** 叠加 | 两类都命中 ≥2 项 | E3 |
+| UNKNOWN | 两类信号都不足 → 数据/口径问题，重新排查 | 不跑训练 |
 
-诊断脚本 `finesplat/71_diag_gaussian_health.py` 状态：**待写**。
+诊断脚本 `finesplat/71_diag_gaussian_health.py` 状态：**已写（2026-12-12）**，
+本机验证 4 个模拟场景判定全对（R1/E1、R2/E2、R3/E3、UNKNOWN）。
+
+```bash
+# 诊断命令（黄区，2xplat env，占 GPU；约几分钟，不花训练钱）
+cd ~/w00950754/media_code/yellow_hisi_b200
+source _conda.sh && hq_conda_activate "$HISI_B200_CONDA_ENV"
+
+python ../finesplat/71_diag_gaussian_health.py \
+    --repo "$HISI_B200_CODE_ROOT/2Xplat" \
+    --ckpt-dir "$HISI_B200_MODEL_DIR/exp448/4gpu_b2/ckpt_formal" \
+    --config "$HISI_B200_MODEL_DIR/exp448/4gpu_b2/yaml/exp448_formal_4gpu_b2.yaml" \
+    --data-list "$HISI_B200_DATA_LIST" \
+    --log "$HISI_B200_MODEL_DIR/exp448/4gpu_b2/logs/<第一轮训练日志>.log" \
+    --out ~/diag_health_report.json
+# 贴回 VERDICT 一行（如「VERDICT: R2 → 建议跑 E2」）
+```
+
+⚠️ **grad_norm 不可得**：官方 `log_to_console` 只打 loss_dict，grad_norm 只进
+wandb offline（`training_utils.py:319-343`），offline 二进制格式未自动解析。
+段 2 标注【可选/不可得】，R1 用段 1 的 psnr 震荡模式兜底（这是 16 号已验证的
+判据：升降段数接近且能爬回高位 = 优化不稳，崩了的爬不回来）。
+
+⚠️ **诊断阈值是推导值**（`--depth-drop/--scale-half/--cov-drop` 等），
+已按方案 §5.1 设默认；若首档本身就退化（比如 5K 已崩），首档不是健康参考，
+时间轴对比会失真 → 报告里会标 ⚠️，此时按段 1 日志信号判。
 
 ## 1. 这台机器是什么
 
