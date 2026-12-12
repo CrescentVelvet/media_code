@@ -239,6 +239,7 @@ PLOT_FULL="${PLOT_FULL:-0}"
 PLOT_DIAG="${PLOT_DIAG:-1}"
 PLOT_TABLE="${PLOT_TABLE:-200}"
 PLOT_BASELINE="${PLOT_BASELINE:-13.45}"
+PLOT_BATCH="${PLOT_BATCH:-2}"   # 每卡 batch（仅用于解释波动幅度）
 PLOT_OUT="$OUT_DIR/curve_$(basename "$PLOT_LOG" .log).png"
 PLOT_CSV="$OUT_DIR/curve_$(basename "$PLOT_LOG" .log).csv"
 
@@ -259,6 +260,7 @@ _ARGS=(--out "$PLOT_OUT" --csv "$PLOT_CSV" --smooth "$PLOT_SMOOTH")
 [ "$PLOT_DIAG" = "1" ] && _ARGS+=(--diag)
 [ "${PLOT_TABLE:-0}" -gt 0 ] 2>/dev/null && _ARGS+=(--table "$PLOT_TABLE")
 _ARGS+=(--baseline "$PLOT_BASELINE")
+_ARGS+=(--batch "$PLOT_BATCH")
 python "$FS_DIR/16_plot_train_curve.py" "$PLOT_LOG" "${_ARGS[@]}" \
     || die "绘图失败（见上面输出）"
 
