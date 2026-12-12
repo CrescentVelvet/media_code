@@ -97,7 +97,8 @@ def parse(path):
 #    拆成 **每张图一个量纲组**，不再混在一张图里：
 #      图1 只画总 loss（一条线，看趋势和尖峰）
 #      图2 只画 psnr（方向与 loss 相反，**绝不能与 loss 同图** —— 同图会误读）
-#      图3 分项 loss（诊断用，默认画但可用 --no-aux 关掉）
+#      ③ 分项 loss / lr / s-step **默认不画**（峰哥定：只留 loss + psnr 两张），
+#         要看加 --full
 #      图4 lr（cosine 曲线）与 s/step（吞吐）—— 两者量纲不同，分两张
 MAIN_KEYS = ["loss"]
 PSNR_KEYS = ["psnr"]
@@ -115,15 +116,24 @@ def smooth(rows, key, window, step_window):
                   所以 N 条记录 ≠ N 步，头段块内步数极少、会被逐步打印的低分拉低。
       step_window 按**真实训练步数**分箱（floor(step/N)*N），推荐。
     """
+    # 🔴 2026-12-12 修 bug：原实现 `key2 = len(buckets) // max(window, 1)`
+    #    用**当前桶数**算 key —— 桶数在循环中才增长，导致 window=20 时
+    #    几乎所有记录落进**同一个桶**，实测 295 条记录只返回 **1 个点**
+    #    （这就是"红线看不见"的原因）。
+    #    改为用**已处理记录的序号**分箱（先收集再分箱）。
     import collections
+    pts = [(r["step"], r["vals"][key]) for r in rows if key in r["vals"]]
+    if not pts:
+        return [], []
+
     buckets = collections.OrderedDict()
-    for r in rows:
-        v = r["vals"].get(key)
-        if v is None:
-            continue
-        b = (r["step"] // step_window) * step_window if step_window else None
-        key2 = b if b is not None else len(buckets) // max(window, 1)
-        buckets.setdefault(key2, []).append((r["step"], v))
+    if step_window:
+        for st, v in pts:
+            buckets.setdefault((st // step_window) * step_window, []).append((st, v))
+    else:
+        w = max(window, 1)
+        for i, (st, v) in enumerate(pts):
+            buckets.setdefault(i // w, []).append((st, v))
 
     xs, ys = [], []
     for k, items in buckets.items():
@@ -139,12 +149,14 @@ def main():
     ap.add_argument("log", help="训练日志路径")
     ap.add_argument("--out", default="", help="输出图片路径（默认 <log>.curve.png）")
     ap.add_argument("--csv", default="", help="可选：同时导出逐记录 CSV")
-    # 🔴 2026-12-12 峰哥反馈「loss 应该有尖峰震荡」→ **默认不平滑**（0）
-    ap.add_argument("--smooth", type=int, default=0,
-                    help="按 N 条记录滑动平均（默认 0=不平滑，画原始曲线；"
-                         "建议 50~200；开了会同时画淡色原始线垫底）")
-    ap.add_argument("--no-aux", action="store_true",
-                    help="不画分项 loss 那一栏（图更简洁）")
+    # 🔴 2026-12-12 峰哥定：**每张图同时画原始 + 平滑两条线**
+    #    所以默认必须非 0（否则只剩原始线）。默认 20 条记录 ≈ 400 步
+    #    （官方 print_every=20，即每 20 步打印一次）。
+    ap.add_argument("--smooth", type=int, default=20,
+                    help="平滑窗口（按**记录数**，默认 20 ≈ 400 步）。"
+                         "设 0 则只画原始线。原始线永远会画（淡蓝细线）")
+    ap.add_argument("--full", action="store_true",
+                    help="额外画分项 loss / lr / s-step（默认只画 loss + psnr 两张）")
     args = ap.parse_args()
 
     if not os.path.isfile(args.log):
@@ -194,17 +206,26 @@ def main():
     #   ②「曲线做了平滑吗？loss 应该有尖峰震荡」→ **默认画原始逐记录曲线**，
     #      平滑变成可选（--smooth N）。之前默认 step-window=1000 会把 85K 步
     #      压成 85 个点，**所有尖峰都被平均掉了** —— 那正是要看的东西。
-    panels = [
-        (MAIN_KEYS, "loss  (lower=better)", True),
-        (PSNR_KEYS, "psnr  (higher=better)", False),
-    ]
-    if not args.no_aux:
-        panels.append((AUX_KEYS, "sub-losses (diagnostic)", False))
-    panels.append((["lr"], "lr  (cosine schedule)", False))
-    panels.append((["iter_s"], "s/step  (throughput)", False))
+    # 🔴 2026-12-12 峰哥定：**只画 loss 与 psnr 两张图**，
+    #    每张图**同时**画原始曲线（淡蓝细线）+ 平滑曲线（红线）。
+    #    理由：原始线看尖峰震荡（NaN 跳步/坏 batch），平滑线看趋势，两者缺一不可。
+    #    分项 loss / lr / s-step 不画（要看用 --full）。
+    if args.full:
+        panels = [
+            (MAIN_KEYS, "loss  (lower=better)", True),
+            (PSNR_KEYS, "psnr  (higher=better)", False),
+            (AUX_KEYS, "sub-losses (diagnostic)", False),
+            (["lr"], "lr  (cosine schedule)", False),
+            (["iter_s"], "s/step  (throughput)", False),
+        ]
+    else:
+        panels = [
+            (MAIN_KEYS, "loss  (lower=better)", True),
+            (PSNR_KEYS, "psnr  (higher=better)", False),
+        ]
 
     n_plot = len(panels)
-    fig, axes = plt.subplots(n_plot, 1, figsize=(13, 3.4 * n_plot))
+    fig, axes = plt.subplots(n_plot, 1, figsize=(13, 4.0 * n_plot))
     if n_plot == 1:
         axes = [axes]
 
@@ -213,20 +234,21 @@ def main():
         for k in keys:
             if k not in all_keys:
                 continue
-            if args.smooth > 0:
-                xs, ys = smooth(rows, k, args.smooth, 0)
-                ax.plot(xs, ys, label=f"{k} (smoothed n={args.smooth})",
-                        linewidth=1.6, color="tab:red", zorder=3)
-                # 原始曲线画淡色垫底 —— 平滑后仍能看到尖峰在哪
-                raw_x = [r["step"] for r in rows if k in r["vals"]]
-                raw_y = [r["vals"][k] for r in rows if k in r["vals"]]
-                ax.plot(raw_x, raw_y, label=f"{k} (raw)", linewidth=0.5,
-                        alpha=0.35, color="tab:blue", zorder=1)
-            else:
-                xs = [r["step"] for r in rows if k in r["vals"]]
-                ys = [r["vals"][k] for r in rows if k in r["vals"]]
-                ax.plot(xs, ys, label=k, linewidth=0.7, color="tab:blue")
+            # 原始曲线（永远画）：淡蓝细线，保留全部尖峰
+            # alpha 别太淡 —— 2026-12-12 看图发现 alpha=0.45 + lw=0.6 时
+            # 原始线在 log 轴上几乎看不见，红线又与它重合，整张图"只有一条线"。
+            raw_x = [r["step"] for r in rows if k in r["vals"]]
+            raw_y = [r["vals"][k] for r in rows if k in r["vals"]]
+            ax.plot(raw_x, raw_y, label=f"{k} raw",
+                    linewidth=0.9, alpha=0.55, color="tab:blue", zorder=1)
             got = True
+            # 平滑曲线（永远画）：红线压在原始线之上看趋势
+            if args.smooth > 0:
+                sx, sy = smooth(rows, k, args.smooth, 0)
+                if sx:
+                    ax.plot(sx, sy, label=f"{k} smoothed (n={args.smooth})",
+                            linewidth=2.4, color="tab:red", zorder=3,
+                            solid_capstyle="round")
         if not got:
             ax.text(0.5, 0.5, f"(no such keys in log: {', '.join(keys)})",
                     ha="center", va="center", transform=ax.transAxes, fontsize=11)
@@ -245,9 +267,11 @@ def main():
     fig.savefig(out, dpi=130)
     print(f"🖼️  曲线图: {out}")
     if args.smooth > 0:
-        print(f"   （已开平滑 n={args.smooth}；淡蓝细线是原始值，红线是平滑后）")
+        print(f"   淡蓝细线 = 原始逐记录（保留全部尖峰）；红线 = 平滑 n={args.smooth}（看趋势）")
     else:
-        print("   （默认画**原始逐记录曲线**，尖峰震荡都保留；要平滑加 --smooth N）")
+        print("   --smooth 0 → 只画原始线（无平滑）")
+    if not args.full:
+        print("   默认只画 loss + psnr 两张；要分项 loss/lr/s-step 加 --full")
 
     # 文本摘要：首尾对比，便于贴回
     print()

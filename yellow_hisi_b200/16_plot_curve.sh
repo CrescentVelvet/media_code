@@ -30,7 +30,8 @@
 #   变量（都可 export 覆盖）：
 #     PLOT_TARGET       formal（默认）| smoke
 #     PLOT_LOG          直接指定日志路径（优先于 PLOT_TARGET）
-#     PLOT_STEP_WINDOW  按真实步数分箱（默认 1000，推荐；0=按记录数）
+#     PLOT_SMOOTH       平滑窗口（按记录数，默认 20≈400 步；0=只画原始线）
+#     PLOT_FULL         1 = 额外画分项 loss / lr / s-step（默认 0 只画 loss+psnr）
 #     PLOT_AUTO_INSTALL 缺 matplotlib 时自动装（默认 1）；0 = 只提示不装
 #     HISI_B200_PIP_INDEX  pip 源（默认清华，04_p 实测通）
 #     HISI_B200_OUT_DIR 与 14/15 号同一个变量，指定则直接用
@@ -225,19 +226,26 @@ ok "matplotlib $(python -c 'import matplotlib;print(matplotlib.__version__)' 2>/
 # ── 3. 画图 ────────────────────────────────────────────────────
 echo
 hr
-PLOT_STEP_WINDOW="${PLOT_STEP_WINDOW:-1000}"
+# 🔴 2026-12-12 改（峰哥定）：py 侧的 `--step-window` 已删除（它把 85K 压成
+#    85 点、尖峰全被平均掉），换成 `--smooth`（默认 20 条记录 ≈ 400 步），
+#    且**原始线永远会画**。这里同步换参数，否则 argparse 会直接报
+#    unrecognized arguments。
+PLOT_SMOOTH="${PLOT_SMOOTH:-20}"
+PLOT_FULL="${PLOT_FULL:-0}"
 PLOT_OUT="$OUT_DIR/curve_$(basename "$PLOT_LOG" .log).png"
 PLOT_CSV="$OUT_DIR/curve_$(basename "$PLOT_LOG" .log).csv"
 
 echo "## 绘图"
 echo "  日志     : $PLOT_LOG"
-echo "  分箱     : step-window=$PLOT_STEP_WINDOW（>0 按真实步数，推荐）"
+echo "  平滑窗口 : smooth=$PLOT_SMOOTH 条记录（≈ $((PLOT_SMOOTH * 20)) 步）；原始线总是会画"
+echo "  图内容   : loss + psnr 两张$([ "$PLOT_FULL" = "1" ] && echo '（+ 分项/lr/s-step）' || echo '')"
 echo "  输出 png : $PLOT_OUT"
 echo "  输出 csv : $PLOT_CSV"
 echo
 
-python "$FS_DIR/16_plot_train_curve.py" "$PLOT_LOG" \
-    --out "$PLOT_OUT" --csv "$PLOT_CSV" --step-window "$PLOT_STEP_WINDOW" \
+_ARGS=(--out "$PLOT_OUT" --csv "$PLOT_CSV" --smooth "$PLOT_SMOOTH")
+[ "$PLOT_FULL" = "1" ] && _ARGS+=(--full)
+python "$FS_DIR/16_plot_train_curve.py" "$PLOT_LOG" "${_ARGS[@]}" \
     || die "绘图失败（见上面输出）"
 
 # ── 4. 汇总 ────────────────────────────────────────────────────
