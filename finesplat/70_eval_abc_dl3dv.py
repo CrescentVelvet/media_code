@@ -603,6 +603,8 @@ def main() -> int:
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     points = {}
+    # 🔴 2026-12-12 视角一致性自检用：(mode,scene) → {点: (in_idx,out_idx) / raw.shape}
+    _sigs, _shapes = {}, {}
     # 🔴 2026-12-12：每个点带 **label**（拼图格子里显示的完整名字），
     # ⚠️ **label 必须纯 ASCII** —— 拼图用 PIL 默认字体（Aileron），
     #    **实测中文会渲染成方块**（224² 这类 Latin-1 上标则正常）。
@@ -715,6 +717,12 @@ def main() -> int:
                     m["in_idx"] = in_idx
                     m["out_idx"] = out_idx
                     per_scene[scene_name] = m
+                    # 🔴 2026-12-12 峰哥报「5K/10K 渲染图**角度错了**」（40K 正常）。
+                    #    逐点核对**帧索引与视角数**是否真的相同 —— 若不同，
+                    #    拼图里各格取的第 view_idx 个视角就不是同一个视角（=角度错）。
+                    _sig = (tuple(in_idx), tuple(out_idx))
+                    _sigs.setdefault((mode, scene_name), {})[pname] = _sig
+                    _shapes.setdefault((mode, scene_name), {})[pname] = tuple(raw.shape)
                     # 🔴 拼图用：uint8 量化（20 场景×2 模式×3 点×4 视角 ≈ 276 MB）
                     if want_sheets:
                         sheets[pname][mode][scene_name] = (
@@ -736,6 +744,37 @@ def main() -> int:
         del model
         torch.cuda.empty_cache()
         log("")
+
+    # ── 视角一致性自检（排查「拼图角度错」）──
+    # 🔴 2026-12-12 峰哥报 5K/10K 渲染图角度错、40K 正常。
+    #    若各点的 (in_idx,out_idx) 或 raw.shape 不同，拼图里"第 view_idx 个视角"
+    #    就不是同一个视角 → 看起来像角度错。**这里逐场景核对并报出来**。
+    _bad_sig, _bad_shape = [], []
+    for (_mode, _sc), _d in _sigs.items():
+        _vals = set(_d.values())
+        if len(_vals) > 1:
+            _bad_sig.append((_mode, _sc, _d))
+    for (_mode, _sc), _d in _shapes.items():
+        _vals = set(_d.values())
+        if len(_vals) > 1:
+            _bad_shape.append((_mode, _sc, _d))
+    log("=" * 78)
+    log("视角一致性自检（排查拼图「角度错」）")
+    log("=" * 78)
+    if not _bad_sig and not _bad_shape:
+        log("  ✅ 所有评测点的帧索引与渲染张量形状**完全一致**")
+        log("     → 拼图各格取的是同一视角，角度错**不是**取帧/视角数问题")
+        log("     → 若图仍看着角度不对，请贴图给 AI 判读（可能是模型早期位姿未收敛）")
+    else:
+        log(f"  ❌ 有 {len(_bad_sig)} 处帧索引不一致、{len(_bad_shape)} 处形状不一致！")
+        for _mode, _sc, _d in _bad_sig[:5]:
+            log(f"     [{_mode}] {_sc}:")
+            for _pn, _v in _d.items():
+                log(f"        {_pn}: in={_v[0]} out={_v[1]}")
+        for _mode, _sc, _d in _bad_shape[:5]:
+            log(f"     [shape] [{_mode}] {_sc}: {_d}")
+        log("     → **这就是拼图角度错的根因**：各格取的不是同一视角")
+    log("")
 
     # ── 汇总与两两差值 ──
     summary = {}
@@ -834,11 +873,21 @@ def main() -> int:
                 scenes = ks if scenes is None else (scenes & ks)
             for scene in sorted(scenes or []):
                 rows = []
-                # 第一行 GT（取任一点的 gt，三点同帧同分辨率）
-                any_p = sorted(sheets)[0]
+                # 🔴 2026-12-12 修：原来 `sorted(sheets)` 按**内部键名**排序
+                #    → a,b,c,x0,x1，即 **40K 排在 5K/10K 前面**，与时间顺序相反。
+                #    改为按**步数**排（无步数的 A/B 排最前）。
+                def _sort_key(pn):
+                    _lb = points.get(pn, {}).get("label", pn)
+                    _m = _re.search(r"(\d+)K\b", _lb)
+                    if _m:
+                        return (1, int(_m.group(1)))
+                    return (0, 0)
+                _ordered = sorted(sheets.keys(), key=_sort_key)
+                # 第一行 GT（取任一点的 gt，各点同帧同分辨率）
+                any_p = _ordered[0]
                 gt_u8 = sheets[any_p][mode][scene][1]
                 rows.append(("GT", None, gt_u8))
-                for pname in sorted(sheets):
+                for pname in _ordered:
                     if scene not in sheets[pname][mode]:
                         continue
                     r_u8, _ = sheets[pname][mode][scene]
