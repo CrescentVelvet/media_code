@@ -174,6 +174,19 @@ echo "## 1. 生成冒烟 yaml（源=实验配置，只改路径与步数）"
 # ⚠️ 不手写 yaml：源配置已过 01g 的 58 项断言，改动越少越不容易漏。
 mkdir -p "$LOG_DIR" "$DMON_DIR" "$(dirname "$YAML_OUT")" "$CKPT_DIR" || die "建输出目录失败"
 
+# 🔴 与 15 号同款防护（2026-12-12 补）：冒烟 heredoc 不改 resume_ckpt/reset_training_state，
+#   保持基线 `\"\"`/`true`。官方 `auto_resume_job` 是 `resume_ckpt or checkpoint_dir`，
+#   `\"\"` 会 fallback 到 checkpoint_dir —— 冒烟 ckpt 目录若有第一轮产物，
+#   会**误加载旧模型权重**（步数从 0 但 model 是旧冒烟末态，完全违背冒烟「从迁移产物起步」的本意）。
+#   第一轮冒烟时目录空所以侥幸，第二轮重跑必踩。强制空目录，拒绝就换新 HISI_B200_OUT_DIR。
+_smoke_old=$(ls -1 "$CKPT_DIR"/*.pt 2>/dev/null | wc -l)
+if [ "${_smoke_old:-0}" -gt 0 ]; then
+    echo "  ❌ 冒烟 ckpt 目录已有 $_smoke_old 个 .pt："
+    ls -1 "$CKPT_DIR"/*.pt 2>/dev/null | head -5 | sed 's/^/     /'
+    die "resume_ckpt=\"\" 会 fallback 到 checkpoint_dir 误加载旧模型。请换新 HISI_B200_OUT_DIR（如 exp448_smoke_e1）或清空该目录"
+fi
+ok "冒烟 ckpt 目录为空（首次启动语义干净）"
+
 python - "$CFG_SRC" "$YAML_OUT" "$DATA_LIST" "$MIG_CKPT" "$CKPT_DIR" "$STEPS" "$BATCH" \
           "${NO_PERC:-0}" "$LR" "$WARMUP" "$TARGET_SELECT" <<'PY' || die "生成冒烟 yaml 失败"
 import re, sys

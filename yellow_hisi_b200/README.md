@@ -110,7 +110,7 @@ bash 18_export_ply.sh         # 导出重建模型ply
 | `12_verify_env.sh` | ❌ | env 验证过一次即可 |
 | `06_p` / `07_p` | ❌ | 数据已转好，`HISI_B200_DATA_LIST` 清单已产出 |
 | `13_gate_checks.sh` | ✅ **必须** | yaml 变了（lr/warmup/ckpt/target），重新过四道门（E2/E3 时门 4 要先改，见下面 checklist） |
-| `14_smoke_200.sh` | ✅ **建议** | lr/warmup 变了，200 步验证新配置不崩（成本低）；14 号已支持同通道 override |
+| `14_smoke_200.sh` | ✅ **建议** | lr/warmup 变了，200 步验证新配置不崩（成本低）；14 号已支持同通道 override。⚠️ **必须换新 OUT_DIR**（旧 smoke 目录有第一轮产物会误加载，14 号已加空目录防护） |
 | `15_formal_85k.sh` | ✅ **必须** | 核心训练；**必须显式给新 `HISI_B200_OUT_DIR`**（见下） |
 
 ### ⚠️ OUT_DIR 必须换新（关键，不换会被 15 号拦）
@@ -139,19 +139,30 @@ HISI_B200_OUT_DIR="$HISI_B200_MODEL_DIR/exp448/4gpu_b2_e1"    # E1
 cd ~/w00950754/media_code/yellow_hisi_b200
 git pull                     # 拉到带 override 的 14/15 号
 
-# ① 冒烟（重跑：验证 lr/warmup 下不崩 + 复测显存峰值）
+# ① 四道门（必须重跑：yaml 变了重新过门）
+#    ⚠️ 13 号查的是**基线 yaml**（`exp448_p8_gpp64_2xplat.yaml`）的数据链路语义
+#    （自重建索引 / 数据清单 / 迁移产物），与 lr/warmup override 无关 → **不用传 override**。
+#    override 后的值由 14/15 号各自生成正式 yaml 时再跑 01g 检查，链路完整。
+HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+  bash 13_gate_checks.sh
+
+# ② 冒烟（建议重跑：验证 lr/warmup 下不崩 + 复测显存峰值）
+#    ⚠️ 必须换新 OUT_DIR（如 exp448_smoke_e1）：14 号不改 resume_ckpt（保持基线 \"\"/true），
+#    resume_ckpt=\"\" 会 fallback 到 checkpoint_dir —— 旧 smoke 目录有第一轮产物会**误加载
+#    旧模型**。14 号已加空目录防护，撞旧目录会直接拒绝（2026-12-12 补）。
 HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
 HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 \
+HISI_B200_OUT_DIR=$HISI_B200_MODEL_DIR/exp448_smoke_e1 \
   bash 14_smoke_200.sh
 
-# ② 正式 85K（4 卡，有效 batch = 4×2=8，新 OUT_DIR）
+# ③ 正式 85K（4 卡，有效 batch = 4×2=8，新 OUT_DIR）
 HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
 HISI_B200_BATCH=2 HISI_B200_GPUS=3,4,5,6 \
 HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_CKPT_EVERY=2000 \
 HISI_B200_OUT_DIR=$HISI_B200_MODEL_DIR/exp448/4gpu_b2_e1 \
   bash 15_formal_85k.sh
 
-# ③ 曲线与评测（同第一轮）
+# ④ 曲线与评测（同第一轮；16 号自动找最新日志，评测指向新 OUT_DIR 的 ckpt）
 bash 16_plot_curve.sh
 bash 17_eval_abc.sh
 ```
