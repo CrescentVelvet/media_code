@@ -342,7 +342,7 @@ def build_model(repo: str, cfg_path: str, ckpt_path: str, in_res: int,
         for _m, _ks in sorted(_miss_by_mod.items(), key=lambda x: -len(x[1]))[:12]:
             log(f"       {_m:26s} 缺 {len(_ks):4d} 键  例: {_ks[0]}")
         log("       → 这些模块会**用随机初始化**（strict=False）！")
-        log("       → 排查：python finesplat/01i_inspect_ckpt_keys.py <各 ckpt 对比>")
+        log("       → 若怀疑权重结构差异，用 torch.load 对比各 ckpt 的 state_dict 键")
         if os.environ.get("ABC_STRICT_MISSING", "0") == "1":
             raise RuntimeError(
                 f"ABC_STRICT_MISSING=1 且有 {len(missing)} 键缺失（模块："
@@ -579,6 +579,15 @@ def main() -> int:
     ap.add_argument("--sheet-dir", default="",
                     help="每场景出 A/B/C 四行对比图（GT/A/B/C）的输出目录。"
                          "⚠️ 图像只落黄区本地，**绝不入库**（AGENTS.md:72 保密约束）")
+    # 🔴 2026-12-12 峰哥关键观察：
+    #   「四格时 40K 没问题、单独加 10K 也没问题，**六格同时画才出现视角错**」
+    #   → 这排除了「某个 ckpt 有问题」，指向**顺序/状态污染**
+    #     （5K/10K 在 points 里排在 40K 之后，是第 4、5 个构建的模型）。
+    #   本参数用于验证：改评测顺序后若错位跟着变 → 证实是状态污染。
+    ap.add_argument("--point-order", default="",
+                    help="指定评测顺序，逗号分隔内部键名（a/b/c/x0/x1）。"
+                         "例 --point-order x0,x1,a,b,c 让 5K/10K 先跑。"
+                         "留空 = 默认 a,b,c,x0,x1（额外点排最后）")
     ap.add_argument("--sheet-font", default="",
                     help="拼图标注字体路径（留空用 PIL 默认 Aileron，**无中文**）。"
                          "想用中文标题就指一个 CJK 字体，例 "
@@ -649,6 +658,16 @@ def main() -> int:
         # --only 支持逗号分隔多点（调试用）
         _want = {x.strip().lower() for x in args.only.split(",") if x.strip()}
         points = {k: v for k, v in points.items() if k in _want}
+
+    # 🔴 2026-12-12 按 --point-order 重排评测顺序（验证顺序污染）
+    if args.point_order:
+        _ord = [x.strip().lower() for x in args.point_order.split(",") if x.strip()]
+        _unknown = [x for x in _ord if x not in points]
+        if _unknown:
+            raise SystemExit(f"--point-order 里有不存在的点 {_unknown}（现有：{sorted(points)}）")
+        _rest = [k for k in points if k not in _ord]
+        points = {k: points[k] for k in (_ord + _rest)}
+        log(f"  🔀 评测顺序已指定: {list(points.keys())}")
     if not points:
         log("❌ 没有可评的点：至少给一个 --ckpt-a/b/c")
         return 1
@@ -741,8 +760,26 @@ def main() -> int:
                     f"({len(ok_s)}/{len(per_scene)} 场景)")
             else:
                 log(f"    {mode:8s} ❌ 全部场景失败")
-        del model
-        torch.cuda.empty_cache()
+        # 🔴 2026-12-12 强化清理（峰哥观察：5K/10K 排在 40K 之后才出错）。
+        #    原来只有 `del model` + `empty_cache()` —— 但：
+        #      · `cfg` 是 EasyDict，可能被模型/回调持有引用
+        #      · `register()` 每次新建类并覆盖 sys.modules[ENTRY_MODULE]，
+        #        旧类对象可能还被别处引用
+        #      · CUDA 缓存只清显存块，**不清 Python 侧的对象图**
+        #    这里把能清的清掉，并强制 gc，减少跨点残留。
+        try:
+            del model
+        except NameError:
+            pass
+        try:
+            del cfg
+        except NameError:
+            pass
+        import gc
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.synchronize()
         log("")
 
     # ── 视角一致性自检（排查「拼图角度错」）──
