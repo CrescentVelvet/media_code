@@ -31,6 +31,8 @@
 #     PLOT_TARGET       formal（默认）| smoke
 #     PLOT_LOG          直接指定日志路径（优先于 PLOT_TARGET）
 #     PLOT_STEP_WINDOW  按真实步数分箱（默认 1000，推荐；0=按记录数）
+#     PLOT_AUTO_INSTALL 缺 matplotlib 时自动装（默认 1）；0 = 只提示不装
+#     HISI_B200_PIP_INDEX  pip 源（默认清华，04_p 实测通）
 #     HISI_B200_OUT_DIR 与 14/15 号同一个变量，指定则直接用
 set -o pipefail
 # ⚠️ 不要 set -e / set -u：conda activate 的钩子会引用未定义变量导致静默退出。
@@ -46,6 +48,7 @@ source "$SCRIPT_DIR/_conda.sh"
 
 die() { echo; echo "❌ 终止: $*"; echo "   把上面整段贴回给 AI"; exit 1; }
 ok()  { echo "  ✅ $*"; }
+warn(){ echo "  ⚠️  $*"; }
 hr()  { printf '%s\n' "────────────────────────────────────────────────────────────"; }
 
 echo "════════════════════════════════════════════════════════════"
@@ -93,8 +96,62 @@ ok "env: $HISI_B200_CONDA_ENV → $(command -v python)"
 
 if ! python -c "import matplotlib" 2>/dev/null; then
     echo "  ⚠️  $HISI_B200_CONDA_ENV 缺 matplotlib"
-    echo "     → pip install matplotlib   或   conda install -c conda-forge matplotlib"
-    die "缺 matplotlib，无法画图"
+
+    if [ "${PLOT_AUTO_INSTALL:-1}" != "1" ]; then
+        echo "     → PLOT_AUTO_INSTALL=0 → 不自动装，手动执行："
+        echo "        python -m pip install --no-deps matplotlib"
+        die "缺 matplotlib，无法画图"
+    fi
+
+    # ── 自动装（⚠️ 必须不破坏 env）──────────────────────────────
+    # 🔴 为什么不能裸 `pip install matplotlib`：
+    #    pip 的依赖解析会"顺手"升级 numpy / 拉新 torch。
+    #    · numpy 1.26.4 是 2Xplat 钉死的（WSL finesplat env 实测就是这个版本），
+    #      升级会让官方代码行为变化；
+    #    · gsplat 的 .so 链着 torch ABI 编的，torch 一换就崩
+    #      —— 10 号第 316 行对同一件事有详细说明。
+    #    所以与 10 号一致：**--no-deps 只装 matplotlib 本身，不碰依赖树**。
+    #
+    # ⚠️ --no-deps 的代价：matplotlib 的依赖（contourpy/cycler/fonttools/
+    #    kiwisolver/packaging/pillow/pyparsing/python-dateutil）不会被自动装。
+    #    WSL 的 finesplat env 实测已有 matplotlib 3.11.2，说明这些依赖
+    #    大概率已在 env 里（torch 生态常带 pillow/pyparsing）。
+    #    装完会**逐个 import 验证**，缺哪个明确报出来，不静默留坑。
+    echo "  📦 自动安装（--no-deps，不碰 numpy/torch）…"
+
+    # 装前记录关键包版本，装后复核 —— 被改动就报警（照 10 号的做法）
+    # 用 finesplat/01h_key_pkg_versions.py 而非 `python -c`：后者缺包会整体抛错，
+    # 拿不到任何版本，且 shell 引号嵌套极易出错。
+    _before=$(python "$FS_DIR/01h_key_pkg_versions.py" 2>/dev/null || true)
+    echo "     装前: ${_before:-<取不到>}"
+
+    _pip_index="${HISI_B200_PIP_INDEX:-https://pypi.tuna.tsinghua.edu.cn/simple}"
+    echo "     源  : $_pip_index（04_p 实测 tuna 通）"
+    python -m pip install --no-cache-dir --no-deps -i "$_pip_index" matplotlib 2>&1 | tail -6
+    _rc=${PIPESTATUS[0]}
+    if [ "$_rc" -ne 0 ]; then
+        echo "     → 换镜像重试：HISI_B200_PIP_INDEX=https://repo.huaweicloud.com/repository/pypi/simple"
+        echo "     → pip 完整输出被 tail 截断，可去掉 tail 重跑看根因"
+        die "pip install matplotlib 失败（退出码 $_rc）"
+    fi
+
+    _after=$(python "$FS_DIR/01h_key_pkg_versions.py" 2>/dev/null || true)
+    echo "     装后: ${_after:-<取不到>}"
+    if [ -n "$_before" ] && [ -n "$_after" ] && [ "$_before" != "$_after" ]; then
+        warn "numpy/torch 版本变了（$_before → $_after）—— 与预期不符，请人工确认 env 状态"
+    else
+        ok "numpy/torch 未被改动"
+    fi
+
+    # 验证能否真正 import（--no-deps 可能漏装依赖）
+    if ! python -c "import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot" 2>&1; then
+        echo "     ❌ matplotlib 装上了但 import 失败 → 多半是 --no-deps 漏了依赖"
+        echo "        缺哪个包上面有报；单独补装（仍用 --no-deps，避免动 numpy/torch）："
+        echo "        python -m pip install --no-deps <缺的包名>"
+        echo "        若缺的是 numpy/pillow 这类底层包，**先别装** —— 贴回来让 AI 判断"
+        die "matplotlib import 失败"
+    fi
+    ok "matplotlib 及依赖 import 通过"
 fi
 ok "matplotlib $(python -c 'import matplotlib;print(matplotlib.__version__)' 2>/dev/null)"
 
