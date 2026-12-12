@@ -88,17 +88,26 @@ def fig_curve(data, out):
         F.text(d, (lx + 54, 174), ARM_NAME[a], 20, color=(50, 62, 78))
         lx += 54 + int(d.textlength(ARM_NAME[a], font=F.font(20))) + 56
 
-    # 关键标注：放绘图区右下空白（hisi/s1_p 在 60-90 高位，5k/10k 谷底在 0-15，
-    # 中段 20-55 在右侧无曲线 → 避开所有线）
-    ax.note(1180, 380, "10K 内插帧 std = 0.00（纯白，完全无内容）", size=23, color=F.RED)
-    ax.note(1180, 418, "5K 内插帧降至机位帧的 51%", size=21, color=F.AMBER)
+    # 🔴 2026-12-13：标注与数字条一律从 data 现算，不硬编码
+    #    （修 71 号 opacity C0 后机位帧 std 从 30 → 71，硬编码会留旧值误导）
+    def _r(a):
+        return data[a]["interp_mean"] / data[a]["kp_mean"]
+
+    v10 = np.array(data["10k"]["all"])
+    it10 = [v10[i] for i in range(len(v10)) if i % 12 != 0]
+    ax.note(1180, 380, f"10K 内插帧 std 最低 {min(it10):.2f}"
+                       f"（{'纯白无内容' if min(it10) < 1 else '几乎全白'}）",
+            size=23, color=F.RED)
+    ax.note(1180, 418, f"5K 内插帧降至机位帧的 {_r('5k')*100:.0f}%",
+            size=21, color=F.AMBER)
 
     # 数字条
     y = 830
-    items = [("hisi", "机位 72.4 / 内插 72.6", "比值 1.003", F.GREEN),
-             ("s1_p", "机位 71.7 / 内插 72.0", "比值 1.003", F.GREEN),
-             ("5k", "机位 30.4 / 内插 15.6", "比值 0.513", F.RED),
-             ("10k", "机位 48.7 / 内插 11.7", "比值 0.240", F.RED)]
+    items = []
+    for a in ARMS:
+        c = F.GREEN if _r(a) > 0.9 else F.RED
+        items.append((a, f"机位 {data[a]['kp_mean']:.1f} / 内插 "
+                          f"{data[a]['interp_mean']:.1f}", f"比值 {_r(a):.3f}", c))
     x = 150
     for a, l1, l2, c in items:
         F.rrect(d, (x, y, x + 400, y + 96), r=12, fill=F.CARD_FILL, outline=F.CARD_EDGE)
@@ -110,7 +119,8 @@ def fig_curve(data, out):
 
     F.footer(d, "口径：case1 海思 10 帧（窗口压到 (9,9)，与训练分布 (40,75) 不可比）；"
                 "内插轨迹 = 开链 Catmull-Rom + SLERP（与 hisilicon_bench/26 逐行等价）；"
-                "5K/10K 的 PLY 是 10 视角高斯全叠加（200 万点），与竞品/官方单份 PLY 口径不同")
+                "5K/10K 的 PLY 为 10 视角高斯全叠加（200 万点），与竞品/官方单份 PLY 口径不同；"
+                "opacity 已乘 SH DC 常数 C0（71 号已修）")
     im.save(out, optimize=True)
     log(f"  ✅ {out}")
 

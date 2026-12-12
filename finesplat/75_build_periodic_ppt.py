@@ -111,8 +111,9 @@ def build_cover(st):
 </Slide>'''
 
 
-def build_conclusion(st):
-    ratio = lambda a: st[a]  # noqa: E731
+def build_conclusion(st, kp_mean):
+    ratio = lambda a: st[a]          # noqa: E731  内插/机位 比值
+    kp = lambda a: kp_mean[a]    # noqa: E731  机位帧 std 均值
     return f'''<Slide style={{{{ width: 1280, height: 720, background: '#FFFFFF', padding: 0, position: 'relative' }}}}>
     <Box style={{{{ position: 'absolute', top: 0, left: 0, width: 1280, height: 8, background: '#1E4FA8' }}}} />
     <Box style={{{{ position: 'absolute', top: 20, left: 60, width: 1160 }}}}>
@@ -121,12 +122,12 @@ def build_conclusion(st):
     </Box>
     <Box style={{{{ position: 'absolute', top: 110, left: 60, width: 1160, flexDirection: 'column', gap: 18 }}}}>
         <Box style={{{{ width: 1160, padding: 16, background: '#FDF3F2', borderLeft: '6px solid #C0473C' }}}}>
-            <Text style={{{{ fontSize: 19, fontWeight: 'bold', color: '#1A2230' }}}}>① 5K/10K 沿内插轨迹呈 12 帧周期性塌陷</Text>
-            <Text style={{{{ fontSize: 15, color: '#4A5568', marginTop: 6, lineHeight: 1.6 }}}}>内插帧 / 机位帧 std 比值：5K {ratio('5k'):.3f}、10K {ratio('10k'):.3f}；海思 {ratio('hisi'):.3f}、官方 {ratio('s1_p'):.3f}（恒定无周期）。10K 内插帧 std 精确为 0.00（纯白）。</Text>
+            <Text style={{{{ fontSize: 19, fontWeight: 'bold', color: '#1A2230' }}}}>① 5K/10K 沿内插轨迹呈 12 帧周期性塌陷，竞品与官方无此现象</Text>
+            <Text style={{{{ fontSize: 15, color: '#4A5568', marginTop: 6, lineHeight: 1.6 }}}}>内插帧 / 机位帧 std 比值：5K {ratio('5k'):.3f}、10K {ratio('10k'):.3f}；海思 {ratio('hisi'):.3f}、官方 {ratio('s1_p'):.3f}（恒定无周期）。10K 内插帧 std 最低 0.00（纯白）。</Text>
         </Box>
         <Box style={{{{ width: 1160, padding: 16, background: '#F6F8FB', borderLeft: '6px solid #1E4FA8' }}}}>
-            <Text style={{{{ fontSize: 19, fontWeight: 'bold', color: '#1A2230' }}}}>② 高斯只在输入机位那一层有内容，离开机位就是空的</Text>
-            <Text style={{{{ fontSize: 15, color: '#4A5568', marginTop: 6, lineHeight: 1.6 }}}}>每 12 帧里第 0 帧（原始机位）正常，其余 11 帧（内插位置）几乎全白。相邻机位之间没有高斯 → 连"两机位之间"都覆盖不到，比预期更严重。</Text>
+            <Text style={{{{ fontSize: 19, fontWeight: 'bold', color: '#1A2230' }}}}>② 机位帧四臂同等正常，问题只在机位之间</Text>
+            <Text style={{{{ fontSize: 15, color: '#4A5568', marginTop: 6, lineHeight: 1.6 }}}}>机位帧 std：海思 {kp('hisi'):.1f} / 官方 {kp('s1_p'):.1f} / 5K {kp('5k'):.1f} / 10K {kp('10k'):.1f} —— 四臂同级、画质无差别。每 12 帧里第 0 帧（原始机位）正常，其余 11 帧（内插位置）5K 只剩几丝残影、10K 全白。相邻机位之间没有高斯，比预期更严重。</Text>
         </Box>
         <Box style={{{{ width: 1160, padding: 16, background: '#F6F8FB', borderLeft: '6px solid #1E4FA8' }}}}>
             <Text style={{{{ fontSize: 19, fontWeight: 'bold', color: '#1A2230' }}}}>③ self PSNR 36→37.7 dB 不能代表重建能力</Text>
@@ -138,7 +139,7 @@ def build_conclusion(st):
         </Box>
     </Box>
     <Box style={{{{ position: 'absolute', top: 650, left: 60, width: 1160 }}}}>
-        <Text style={{{{ fontSize: 13, color: '#8B97A8', lineHeight: 1.6 }}}}>口径：case1 海思 10 帧（窗口压到 (9,9)，与训练分布 (40,75) 不可比）；内插轨迹 = 开链 Catmull-Rom + SLERP；5K/10K 的 PLY 为 10 视角高斯全叠加（200 万点），与竞品/官方单份 PLY 口径不同</Text>
+        <Text style={{{{ fontSize: 13, color: '#8B97A8', lineHeight: 1.6 }}}}>口径：case1 海思 10 帧（窗口压到 (9,9)，与训练分布 (40,75) 不可比）；内插轨迹 = 开链 Catmull-Rom + SLERP；5K/10K 的 PLY 为 10 视角高斯全叠加（200 万点），与竞品/官方单份 PLY 口径不同。证据经校验：opacity 已按 native 口径乘 SH DC 常数 C0（71 号已修），机位帧与 native forward 渲染一致</Text>
     </Box>
 </Slide>'''
 
@@ -244,6 +245,7 @@ def main():
     with open(interp / "periodic_std.json", encoding="utf-8") as f:
         raw = json.load(f)
     st = {a: raw[a]["interp_mean"] / raw[a]["kp_mean"] for a in raw}
+    kp = {a: raw[a]["kp_mean"] for a in raw}
     print("📊 内插/机位 std 比值: " + "  ".join(f"{k}={v:.3f}" for k, v in st.items()))
 
     work = Path(args.work)
@@ -263,7 +265,7 @@ def main():
 
     pages = [
         ("p01_cover", build_cover(st)),
-        ("p02_conclusion", build_conclusion(st)),
+        ("p02_conclusion", build_conclusion(st, kp)),
         ("p03_curve", build_full_image(str(fig / "fig_periodic_curve.png"))),
         ("p04_grid", build_full_image(str(fig / "fig_evidence_grid.png"))),
         ("p05_mechanism", build_full_image(str(fig / "fig_mechanism.png"))),
