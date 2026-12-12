@@ -89,6 +89,12 @@ BATCH="$HISI_B200_BATCH"
 STOP_STEPS="${HISI_B200_STOP_STEPS:-85000}"
 CKPT_EVERY="${HISI_B200_CKPT_EVERY:-5000}"
 RESUME="${HISI_B200_RESUME:-0}"
+# ── 第二轮对照实验 override（2026-12-12 方案 ABLATION_448_P8_GPP64_NEXT_ROUND.md）──
+#   空 = 用基线 yaml 值，第一轮实验语义不变（可复现性保持）；
+#   显式给 = 在生成正式 yaml 时覆写对应键。三键都是「机制变量」，改值必须换新 OUT_DIR。
+LR="${HISI_B200_LR:-}"
+WARMUP="${HISI_B200_WARMUP:-}"
+TARGET_SELECT="${HISI_B200_TARGET_SELECT:-}"
 NPROC=$(echo "$GPUS" | tr ',' '\n' | grep -c .)
 
 # 🔴 **输出目录必须按卡数隔离**（2026-12-11 补）：
@@ -118,6 +124,10 @@ echo "  BATCH/gpu  : $BATCH → 有效 batch = $((NPROC * BATCH))"
 echo "  STOP_STEPS : $STOP_STEPS  （cosine horizon 固定 120000，不改）"
 echo "  CKPT_EVERY : $CKPT_EVERY  → 约 $((STOP_STEPS / CKPT_EVERY)) 个 ckpt"
 echo "  RESUME     : $RESUME  （0=首次启动 / 1=断点恢复）"
+echo "  LR         : ${LR:-（基线 0.00002）}   WARMUP: ${WARMUP:-（基线 0）}   TARGET: ${TARGET_SELECT:-（基线 uniform）}"
+if [ -n "$LR" ] || [ -n "$WARMUP" ] || [ -n "$TARGET_SELECT" ]; then
+    warn "第二轮 override 生效中 —— 必须确认 OUT_DIR 是新的，不与第一轮混"
+fi
 echo "  OUT_DIR    : $OUT_DIR"
 echo "               （$_OUT_WHY）"
 echo "  CKPT_DIR   : $CKPT_DIR"
@@ -202,11 +212,12 @@ echo "  python     : $(python -V 2>&1) @ $(command -v python)"
 echo
 echo "## 1. 生成正式 yaml"
 python - "$CFG_SRC" "$YAML_OUT" "$DATA_LIST" "$MIG_CKPT" "$CKPT_DIR" \
-          "$STOP_STEPS" "$CKPT_EVERY" "$BATCH" "$RESUME" "${NO_PERC:-0}" <<'PY' || die "生成正式 yaml 失败"
+          "$STOP_STEPS" "$CKPT_EVERY" "$BATCH" "$RESUME" "${NO_PERC:-0}" \
+          "$LR" "$WARMUP" "$TARGET_SELECT" <<'PY' || die "生成正式 yaml 失败"
 import re, sys
 
 (src, dst, data_list, mig, ckpt, stop_steps, ckpt_every,
- batch, resume, no_perc) = sys.argv[1:11]
+ batch, resume, no_perc, lr, warmup, target_select) = sys.argv[1:14]
 txt = open(src, encoding="utf-8").read()
 
 def setk(t, key, val):
@@ -243,6 +254,19 @@ txt = setk(txt, "checkpoint_every", ckpt_every)
 txt = setk(txt, "batch_size_per_gpu", f"[{batch}]")
 if no_perc == "1":
     txt = setk(txt, "perceptual_loss_weight", "0.0")
+# ── 第二轮对照实验 override（空 = 保持基线值）──
+#   E1：lr=1e-5 + warmup=2000（target 不动）；
+#   E2/E3：target_frame_select_type=random（⚠️ 需先改 01g 断言 15 与 13 号门 4，否则被 gate 拦）。
+_overridden = []
+if lr:
+    txt = setk(txt, "lr", lr)
+    _overridden.append(f"lr={lr}")
+if warmup:
+    txt = setk(txt, "warmup", warmup)
+    _overridden.append(f"warmup={warmup}")
+if target_select:
+    txt = setk(txt, "target_frame_select_type", f'"{target_select}"')
+    _overridden.append(f"target_frame_select_type={target_select}")
 
 # 🔴 2026-12-11 审查指出、已用源码核实的坑：
 #    官方 train.py:250 是 `ckpt_load_path = resume_ckpt or checkpoint_dir`
@@ -282,6 +306,10 @@ print(f"     stop_steps={stop_steps}  train_steps=120000（horizon 未改）  ch
 print(f"     batch_size_per_gpu=[{batch}]  resume={'断点恢复' if resume=='1' else '首次启动（步数从 0）'}")
 if no_perc == "1":
     print("     perceptual_loss_weight=0.0  ⚠️ 偏离官方 0.2")
+if _overridden:
+    print(f"     ⚠️ 第二轮 override: {', '.join(_overridden)}")
+    if target_select == "random":
+        print("     ⚠️ target=random：train loss/PSNR 变为部分 held-out 口径，与第一轮曲线不可逐点比")
 PY
 
 python "$FS_DIR/01g_check_exp448_2xplat_config.py" --config "$YAML_OUT" --quiet \

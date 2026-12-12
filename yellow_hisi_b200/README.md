@@ -33,30 +33,20 @@ bash 11_fetch_repos_weights.sh   # 打补丁 + 补权重 + VGG19 校验
 bash 12_verify_env.sh            # 真跑 sm_100 kernel + 薄壳注册自检（占 GPU）
 bash 13_gate_checks.sh           # 起训前四道硬门（占 GPU，门 4 读真 batch）
 bash 14_smoke_200.sh             # 200 步冒烟，测 s/step 与显存峰值 → 定 batch
-```
 
-### 正式 85K（batch 必须显式传；**卡数可 2 或 4，两次跑互不干扰**）
-
-```bash
-# ① 2 卡（有效 batch = 2 × BATCH）
+# 正式 85K 训练 2 卡（有效 batch = 2 × BATCH）
 HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
 HISI_B200_BATCH=2 HISI_B200_GPUS=4,5 \
   bash 15_formal_85k.sh
 
-# ② 4 卡（有效 batch = 4 × BATCH）
+# 正式 85K 训练 4 卡（有效 batch = 4 × BATCH）
 HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
 HISI_B200_BATCH=2 HISI_B200_GPUS=3,4,5,6 \
   bash 15_formal_85k.sh
-```
 
-```bash
-# 画训练曲线（自动找最新日志；训练中也能跑）
-bash 16_plot_curve.sh
-```
-
-```bash
-# 画 14 号冒烟的曲线
-PLOT_TARGET=smoke bash 16_plot_curve.sh
+bash 16_plot_curve.sh         # 画训练曲线（自动找最新日志；训练中也能跑）
+bash 17_eval_abc.sh           # 画重建模型渲染图像对比（默认占用0卡）
+bash 18_export_ply.sh         # 导出重建模型ply
 ```
 
 > ✅ **输出按卡数与 batch 自动隔离**（2026-12-11 补）：
@@ -102,6 +92,95 @@ PLOT_TARGET=smoke bash 16_plot_curve.sh
 >
 > 🔴 旧文档写的「官方 `batch_size_per_gpu: 8`（8 卡 = 64）」**是错的** ——
 > 官方没有 `8` 这个值，最大是 4（6 视角桶）。已纠正。
+
+## 第二轮对照实验常用命令（2026-12-12）
+
+> 方案：`finesplat/ABLATION_448_P8_GPP64_NEXT_ROUND.md`。第一轮 4gpu_b2
+> （85K，lr 2e-5 / warmup 0 / ckpt 5000 / uniform target）已跑完且确认 **8K 达最小后一路上升崩盘**。
+> 第二轮改「机制变量」：lr / warmup / ckpt 频率（E1），或加 target 采样（E2/E3）。
+> **环境、数据、权重、补丁全没变 → 大部分脚本不需要重跑。**
+
+### 重跑判定表
+
+| 脚本 | 重跑？ | 原因 |
+|---|---|---|
+| `00_p` ~ `08_p` 全部探针 | ❌ | 机器 / conda / CUDA / 数据口径 / env 都没变（换机器才需要） |
+| `10_setup_env_2xplat.sh` | ❌ | env 不变，E1/E2/E3 都不需要新依赖 |
+| `11_fetch_repos_weights.sh` | ❌ | 补丁已打过且幂等；15 号起训前会复核 8 个补丁标记，缺失会拦 |
+| `12_verify_env.sh` | ❌ | env 验证过一次即可 |
+| `06_p` / `07_p` | ❌ | 数据已转好，`HISI_B200_DATA_LIST` 清单已产出 |
+| `13_gate_checks.sh` | ✅ **必须** | yaml 变了（lr/warmup/ckpt/target），重新过四道门（E2/E3 时门 4 要先改，见下面 checklist） |
+| `14_smoke_200.sh` | ✅ **建议** | lr/warmup 变了，200 步验证新配置不崩（成本低）；14 号已支持同通道 override |
+| `15_formal_85k.sh` | ✅ **必须** | 核心训练；**必须显式给新 `HISI_B200_OUT_DIR`**（见下） |
+
+### ⚠️ OUT_DIR 必须换新（关键，不换会被 15 号拦）
+
+15 号默认 OUT_DIR 是 `exp448/{N}gpu_b{B}`。第二轮若卡数/batch 不变（仍 `4gpu_b2`），
+默认会指向**第一轮同目录** → 「首次启动必须空目录」检查拦截（防覆盖，有意设计）。
+所以第二轮必须显式给：
+
+```bash
+HISI_B200_OUT_DIR="$HISI_B200_MODEL_DIR/exp448/4gpu_b2_e1"    # E1
+# 或 .../exp448/4gpu_b2_e2                                     # E2/E3
+```
+
+### 第二轮 override 通道（2026-12-12 新增，14/15 号同通道）
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `HISI_B200_LR` | 空=基线 `2e-5` | E1 用 `1e-5`（线性缩放推导见方案 §2） |
+| `HISI_B200_WARMUP` | 空=基线 `0` | 建议 `2000`（2Xplat 原生支持，`training_utils.py:110-138`，**不需补丁**） |
+| `HISI_B200_CKPT_EVERY` | `5000` | E1 用 `2000`（第一轮峰值 6700 被 5000 档漏掉） |
+| `HISI_B200_TARGET_SELECT` | 空=基线 `uniform` | E2/E3 用 `random`（⚠️ 需先完成下面 checklist） |
+
+### E1 命令（lr 1e-5 + warmup 2000 + ckpt 2000，target 不动）
+
+```bash
+cd ~/w00950754/media_code/yellow_hisi_b200
+git pull                     # 拉到带 override 的 14/15 号
+
+# ① 冒烟（重跑：验证 lr/warmup 下不崩 + 复测显存峰值）
+HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 \
+  bash 14_smoke_200.sh
+
+# ② 正式 85K（4 卡，有效 batch = 4×2=8，新 OUT_DIR）
+HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+HISI_B200_BATCH=2 HISI_B200_GPUS=3,4,5,6 \
+HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_CKPT_EVERY=2000 \
+HISI_B200_OUT_DIR=$HISI_B200_MODEL_DIR/exp448/4gpu_b2_e1 \
+  bash 15_formal_85k.sh
+
+# ③ 曲线与评测（同第一轮）
+bash 16_plot_curve.sh
+bash 17_eval_abc.sh
+```
+
+### E2/E3 前置 checklist（target 改 random 前必做）
+
+- [ ] `finesplat/01g_check_exp448_2xplat_config.py` 断言 15（line 407-408）：
+      放宽双 uniform 为「uniform 或 random 均可，random 时打警告」
+- [ ] `yellow_hisi_b200/13_gate_checks.sh` 门 4（line 309 起）：
+      `sorted(input)==sorted(target)` 在 random 下失效，换成
+      「target ⊆ candidate 窗口且非空、数量 == num_views」的新断言
+- [ ] 改完 push → 黄区 pull → 才能跑 `HISI_B200_TARGET_SELECT=random`
+
+⚠️ **E2/E3 口径变化**：train loss/PSNR 变为「部分 held-out」混合口径，
+**与第一轮曲线不可逐点比**。这正是第一轮选 uniform 的理由（推翻的是有意的
+历史设计，见方案 §6.3）。
+
+### 诊断先行提醒（方案 §5）
+
+第二轮跑哪个（E1/E2/E3）应由**阶段 0 诊断**判定（不花训练钱，
+用第一轮 5K~46K ckpt 时间轴）：
+
+| 诊断信号 | 判定 | 跑 |
+|---|---|---|
+| grad norm 有 >10× 中位数尖峰 | R1 优化失稳 | E1 |
+| 高斯几何退化（depth 向 near_plane 集中 / scale 坍缩 / alpha 覆盖率下降） | R2 作弊几何 | E2 |
+| 两类都有 | R3 叠加 | E3 |
+
+诊断脚本 `finesplat/71_diag_gaussian_health.py` 状态：**待写**。
 
 ## 1. 这台机器是什么
 

@@ -83,6 +83,12 @@ CFG_SRC="$FS_DIR/configs/stage1/exp448_p8_gpp64_2xplat.yaml"
 GPUS="${HISI_B200_GPUS:-4,5}"
 STEPS="${HISI_B200_SMOKE_STEPS:-200}"
 BATCH="${HISI_B200_SMOKE_BATCH:-1}"
+# ── 第二轮对照实验 override（与 15 号同通道，空 = 用基线 yaml 值）──
+#   冒烟要验证的正是 override 后的 lr/warmup/target 是否不崩 —— 不传则冒烟跑基线值，
+#   对 E1（lr/warmup 变更）验证失效。
+LR="${HISI_B200_LR:-}"
+WARMUP="${HISI_B200_WARMUP:-}"
+TARGET_SELECT="${HISI_B200_TARGET_SELECT:-}"
 OUT_DIR="${HISI_B200_OUT_DIR:-$HISI_B200_MODEL_DIR/exp448_smoke}"
 CKPT_DIR="${HISI_B200_SMOKE_CKPT_DIR:-$OUT_DIR/ckpt_smoke}"
 LOG_DIR="$OUT_DIR/logs"
@@ -100,6 +106,7 @@ echo "  DATA_LIST : $DATA_LIST"
 echo "  CFG_SRC   : $CFG_SRC"
 echo "  GPU       : $GPUS  → nproc_per_node=$NPROC"
 echo "  STEPS     : $STEPS   BATCH/gpu: $BATCH  → 有效 batch = $((NPROC * BATCH))"
+echo "  LR/WARMUP/TARGET: ${LR:-基线} / ${WARMUP:-基线} / ${TARGET_SELECT:-基线}"
 echo "  OUT_DIR   : $OUT_DIR"
 echo "  CKPT_DIR  : $CKPT_DIR"
 echo "  ⚠️ 有效 batch 与官方 8 卡×[4,2,1,1] 的差异必须在报告里写明（方案 §3.2 硬伤）"
@@ -168,10 +175,11 @@ echo "## 1. 生成冒烟 yaml（源=实验配置，只改路径与步数）"
 mkdir -p "$LOG_DIR" "$DMON_DIR" "$(dirname "$YAML_OUT")" "$CKPT_DIR" || die "建输出目录失败"
 
 python - "$CFG_SRC" "$YAML_OUT" "$DATA_LIST" "$MIG_CKPT" "$CKPT_DIR" "$STEPS" "$BATCH" \
-          "${NO_PERC:-0}" <<'PY' || die "生成冒烟 yaml 失败"
+          "${NO_PERC:-0}" "$LR" "$WARMUP" "$TARGET_SELECT" <<'PY' || die "生成冒烟 yaml 失败"
 import re, sys
 
-src, dst, data_list, mig, ckpt, steps, batch, no_perc = sys.argv[1:9]
+(src, dst, data_list, mig, ckpt, steps, batch,
+ no_perc, lr, warmup, target_select) = sys.argv[1:12]
 txt = open(src, encoding="utf-8").read()
 
 def setk(t, key, val):
@@ -211,6 +219,17 @@ txt = setk(txt, "stop_steps", steps)
 txt = setk(txt, "batch_size_per_gpu", f"[{batch}]")
 if no_perc == "1":
     txt = setk(txt, "perceptual_loss_weight", "0.0")
+# ── 第二轮对照实验 override（空 = 保持基线值，与 15 号同通道）──
+_overridden = []
+if lr:
+    txt = setk(txt, "lr", lr)
+    _overridden.append(f"lr={lr}")
+if warmup:
+    txt = setk(txt, "warmup", warmup)
+    _overridden.append(f"warmup={warmup}")
+if target_select:
+    txt = setk(txt, "target_frame_select_type", f'"{target_select}"')
+    _overridden.append(f"target_frame_select_type={target_select}")
 
 open(dst, "w", encoding="utf-8", newline="\n").write(txt)
 print(f"  ✅ 已写 {dst}")
@@ -222,6 +241,8 @@ print(f"     stop_steps         = {steps}   train_steps = 120000（cosine horizo
 print(f"     batch_size_per_gpu = [{batch}]")
 if no_perc == "1":
     print("     perceptual_loss_weight = 0.0  ⚠️ 偏离官方 0.2")
+if _overridden:
+    print(f"     ⚠️ 第二轮 override: {', '.join(_overridden)}")
 PY
 
 # ── 生成后再跑一次断言（防 setk 把值写坏）
