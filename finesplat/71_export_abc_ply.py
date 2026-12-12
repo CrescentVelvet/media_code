@@ -81,40 +81,56 @@ def log(*a):
     print(*a, flush=True)
 
 
-def write_ply(path, xyz, rgb, alpha, scale, rot):
-    """写二进制 PLY（含标准 3DGS 属性：scale/rot/opacity）。
+def write_ply(path, xyz, f_dc, opacity_logit, scale_log, rot, f_rest=None):
+    """写**标准 3DGS PLY**（对齐 graphdeco-inria `GaussianModel.save_ply`）。
 
-    属性名沿用 3DGS 惯例（CloudCompare / SuperSplat / gsplat 都能识别）：
-      x y z, nx ny nz, f_dc_0..2, opacity, scale_0..2, rot_0..3
-    ⚠️ 这里存的 scale 是**已 exp 的真实尺度**，与 3DGS 官方导出的 log-scale 不同。
-       若用 SuperSplat 这类按 log-scale 解析的查看器，颜色/尺度会显示异常，
-       但**几何位置是对的** —— 看形状用 CloudCompare/MeshLab 更稳。
+    🔴 2026-12-12 修（峰哥报「放进 SuperSplat 里看是黑的」）：
+    上一版存的是**激活后**的值，而所有 splat 查看器（SuperSplat / SIBR /
+    RealityKit / web player）都按**未激活的原始参数**解析并自己施加激活：
+
+    | 属性 | 标准存法 | viewer 端 | 上一版错在哪 |
+    |---|---|---|---|
+    | `opacity` | logit（未 sigmoid） | `sigmoid()` | 存了概率 → 被再 sigmoid 一次 |
+    | `scale_0..2` | **log**（未 exp） | `exp()` | 存了真实尺度 ~1e-3 → `exp(0.001)≈1.001` 高斯巨大 → 糊成一片/发黑 |
+    | `f_dc_0..2` | SH DC **系数** | `0.5 + C0·f_dc` | 存了已换算的 RGB → 颜色算错 |
+    | `f_rest_*` | 高阶 SH 系数 | 视角相关颜色 | **完全缺失** → 解析可能异常 |
+
+    标准格式（已核实多个来源一致）：属性顺序为
+      x y z / nx ny nz / f_dc_0..2 / f_rest_0..N / opacity / scale_0..2 / rot_0..3
+    · `f_rest` 按 **channel-major** 存：先全部 R，再全部 G，最后全部 B。
+    · 数量由 SH 阶数定：degree=1 → 3 个/通道 → 共 9 个；degree=3 → 15/通道 → 45。
+    · `nx ny nz` 写 0（3DGS 原版就是从点云写入器改的，viewer 不用）。
+    · `rot` 是 **w-first** 单位四元数。
     """
     import numpy as np
     n = xyz.shape[0]
+    if f_rest is None:
+        f_rest = np.zeros((n, 0), dtype=np.float32)
+    n_rest = f_rest.shape[1]
+
+    props = ["x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2"]
+    props += [f"f_rest_{i}" for i in range(n_rest)]
+    props += ["opacity", "scale_0", "scale_1", "scale_2",
+              "rot_0", "rot_1", "rot_2", "rot_3"]
+
     header = (
         "ply\n"
         "format binary_little_endian 1.0\n"
+        "comment written by finesplat/71_export_abc_ply.py (standard 3DGS layout)\n"
         f"element vertex {n}\n"
-        "property float x\nproperty float y\nproperty float z\n"
-        "property float nx\nproperty float ny\nproperty float nz\n"
-        "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n"
-        "property float opacity\n"
-        "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
-        "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
-        "end_header\n"
+        + "".join(f"property float {p}\n" for p in props)
+        + "end_header\n"
     )
     nrm = np.zeros((n, 3), dtype=np.float32)
-    data = np.concatenate(
-        [xyz.astype(np.float32),
-         nrm,
-         rgb.astype(np.float32),
-         alpha.reshape(n, 1).astype(np.float32),
-         scale.astype(np.float32),
-         rot.astype(np.float32)],
-        axis=1,
-    )
-    assert data.shape[1] == 17, f"列数应为 17，实际 {data.shape[1]}"
+    parts = [xyz.astype(np.float32), nrm, f_dc.astype(np.float32)]
+    if n_rest:
+        parts.append(f_rest.astype(np.float32))
+    parts += [opacity_logit.reshape(n, 1).astype(np.float32),
+              scale_log.astype(np.float32),
+              rot.astype(np.float32)]
+    data = np.concatenate(parts, axis=1)
+    assert data.shape[1] == len(props), \
+        f"列数 {data.shape[1]} 与属性数 {len(props)} 不符"
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with open(path, "wb") as f:
         f.write(header.encode("ascii"))
@@ -180,35 +196,50 @@ def export_scene_ply(model, cfg, frames, scene_dir, in_idx, out_idx, dev,
             "forward 没返回 gaussians —— 薄壳的 _want_gaussians 没生效。"
             "检查 11_known_camera_two_expert.py 的 forward 是否已打本仓库的补丁")
 
-    # 🔴 与渲染一致的两步变换（gaussians.py:70-71）
     xyz = g.xyz[0]                       # (N,3)
-    feat = g.feature[0]                  # (N,D,3) SH
-    opac_sh = g.opacity[0]               # (N,D,1) pre-sigmoid SH
-    scale_raw = g.scale[0]               # (N,3) log-scale
+    feat = g.feature[0]                  # (N,D,3) SH 系数，**未激活**
+    opac_sh = g.opacity[0]               # (N,D_o,1) pre-sigmoid SH
+    scale_raw = g.scale[0]               # (N,3) **log-scale**
     rot = g.rotation[0]                  # (N,4)
 
-    opacity = torch.sigmoid(opac_sh).squeeze(-1)        # (N,D)
-    scale = torch.exp(scale_raw)                        # (N,3) 真实尺度
+    # 🔴 2026-12-12 改：**存未激活的原始参数**（标准 3DGS 约定），
+    #    viewer 自己施加 sigmoid/exp。上一版存激活后的值 → SuperSplat 再激活一次
+    #    → scale 变巨大、颜色算错 → **画面发黑**（峰哥实测）。
+    f_dc = feat[:, 0, :]                              # (N,3) SH DC 系数
+    # opacity：模型侧是 pre-sigmoid 的 SH 系数；标准 PLY 存 logit，viewer 做 sigmoid。
+    # 本模型 opacity_degree=0 → D_o=1，直接取第 0 项即可。
+    opacity_logit = opac_sh[:, 0, 0]                  # (N,)
+    scale_log = scale_raw                             # (N,3) 已是 log
 
-    # 颜色取 DC 项（见模块 docstring 的近似说明）
-    rgb = (0.5 + SH_C0 * feat[:, 0, :]).clamp(0, 1)     # (N,3)
-    alpha = opacity[:, 0]                               # (N,)
+    # f_rest：高阶 SH，**channel-major**（先全部 R，再 G，再 B）
+    D = feat.shape[1]
+    if D > 1:
+        # feat: (N, D, 3) → rest: (N, D-1, 3) → channel-major 展平
+        rest = feat[:, 1:, :]                         # (N, D-1, 3)
+        f_rest = rest.permute(0, 2, 1).reshape(feat.shape[0], -1)   # (N, 3*(D-1))
+    else:
+        f_rest = None
 
-    # rot 归一化（gsplat 要求单位四元数）
+    # rot 归一化为单位四元数（w-first，gsplat/3DGS 约定）
     rot = rot / rot.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+
+    # 统计仍用激活后的值（便于人工判读）
+    alpha_stat = torch.sigmoid(opacity_logit)
+    scale_stat = torch.exp(scale_log)
 
     n = xyz.shape[0]
     sz = write_ply(ply_path,
                    xyz.float().cpu().numpy(),
-                   rgb.float().cpu().numpy(),
-                   alpha.float().cpu().numpy(),
-                   scale.float().cpu().numpy(),
-                   rot.float().cpu().numpy())
+                   f_dc.float().cpu().numpy(),
+                   opacity_logit.float().cpu().numpy(),
+                   scale_log.float().cpu().numpy(),
+                   rot.float().cpu().numpy(),
+                   f_rest.float().cpu().numpy() if f_rest is not None else None)
     return {
         "n_points": int(n),
         "bytes": int(sz),
-        "scale_mean": float(scale.mean()),
-        "alpha_mean": float(alpha.mean()),
+        "scale_mean": float(scale_stat.mean()),
+        "alpha_mean": float(alpha_stat.mean()),
         "xyz_min": [float(v) for v in xyz.min(0).values],
         "xyz_max": [float(v) for v in xyz.max(0).values],
     }
