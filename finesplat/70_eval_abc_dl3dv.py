@@ -88,6 +88,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import os
 import re as _re
@@ -360,8 +361,61 @@ def build_model(repo: str, cfg_path: str, ckpt_path: str, in_res: int,
 # --------------------------------------------------------------------------- #
 # 单场景前向（复刻 50 号 render_split 的口径）
 # --------------------------------------------------------------------------- #
+def _fingerprint(*tensors):
+    h = hashlib.sha256()
+    for t in tensors:
+        h.update(t.detach().float().contiguous().cpu().numpy())
+    return h.hexdigest()[:16]
+
+
+def _audit_forward(model, inp, tgt, renderer, audit):
+    """单线程诊断。截取 2Xplat 实际调用 gsplat 的参数，检查逐视角返回顺序。"""
+    import torch
+    from unittest.mock import patch
+
+    # forward 前独立保存期望值，避免原地修改让实际与期望一起变化。
+    c2w = tgt["c2w"][0].detach().cpu().double()
+    expected_view = torch.linalg.inv(c2w).float()
+    intr = tgt["fxfycxcy"][0].detach().cpu()
+    expected_k = torch.eye(3).repeat(len(intr), 1, 1)
+    expected_k[:, [0, 1, 0, 1], [0, 1, 2, 2]] = intr
+    audit["target"] = _fingerprint(c2w, intr, tgt["image"])
+    audit["input"] = _fingerprint(inp["c2w"], inp["fxfycxcy"], inp["image"])
+    rasterize = renderer.rasterization
+    calls = []
+    first_field = []
+
+    def capture(*args, **kwargs):
+        # src/model/gaussians.py::render 每次传单视角，前九项是位置参数。
+        if not calls:
+            first_field.extend(args[:5])  # xyz、旋转、尺度、不透明度、颜色
+        view, k = args[5].clone(), args[6].clone()
+        result = rasterize(*args, **kwargs)
+        calls.append((view, k, result[0].clone()))
+        return result
+
+    with patch.object(renderer, "rasterization", capture):
+        out = model(inp, tgt)
+    if len(calls) != len(intr):
+        raise RuntimeError(f"gsplat 调用 {len(calls)} 次，预期 {len(intr)} 次")
+    rendered = out["render"][0]
+    for i, (view, k, rgb) in enumerate(calls):
+        for name, actual, expected in (
+            ("w2c", view.cpu(), expected_view[i:i+1]),
+            ("K", k.cpu(), expected_k[i:i+1]),
+            ("RGB", rgb, rendered[i:i+1].permute(0, 2, 3, 1)),
+        ):
+            tol = 1e-5 if name == "w2c" else 0
+            if actual.shape != expected.shape or not torch.allclose(
+                    actual, expected, atol=tol, rtol=tol):
+                raise RuntimeError(f"gsplat 视角 {i} 的 {name} 与预期不一致")
+    audit["first_field"] = _fingerprint(*first_field)
+    audit["rgb"] = [_fingerprint(x) for x in rendered]
+    return out
+
+
 def render_scene(model, cfg, frames, scene_dir, in_idx, out_idx, dev,
-                 in_res: int, tgt_res: int):
+                 in_res: int, tgt_res: int, audit=None):
     """返回 (raw_render, gt)，都在归一化后的同一参考系。raw 未 clamp。
 
     🔴 **输入分辨率与渲染分辨率是两回事**（2026-12-12 峰哥纠正）：
@@ -423,9 +477,15 @@ def render_scene(model, cfg, frames, scene_dir, in_idx, out_idx, dev,
            "c2w": out_n[None].to(dev)}
 
     with torch.no_grad():
-        out = model(inp, tgt)
+        if audit is None:
+            out = model(inp, tgt)
+        else:
+            from src.model import gaussians
+            out = _audit_forward(model, inp, tgt, gaussians, audit)
     raw = out["render"][0].detach().float()
     gt = im_out.to(dev).float()
+    if raw.shape != gt.shape:
+        raise RuntimeError(f"渲染形状 {tuple(raw.shape)} 与 GT {tuple(gt.shape)} 不符")
     if not torch.isfinite(raw).all():
         raise RuntimeError(
             f"渲染含 {int((~torch.isfinite(raw)).sum())} 个非有限值")
@@ -546,6 +606,16 @@ def save_abc_sheet(sheet_dir: str, scene: str, mode: str, rows: list,
 # --------------------------------------------------------------------------- #
 # 主流程
 # --------------------------------------------------------------------------- #
+def _finetuned_label(name, path):
+    # 17 号可以指定任意 C，也会自动选择最新一步，不能固定标成 40K。
+    match = _re.fullmatch(r"ckpt_(\d+)\.pt", os.path.basename(path))
+    step = ""
+    if match:
+        n = int(match.group(1))
+        step = f" {n // 1000}K" if n and n % 1000 == 0 else f" {n}"
+    return f"{name}  finetuned{step} 448²/p8/gpp64"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", required=True, help="2Xplat 仓根（已打全部补丁）")
@@ -579,15 +649,13 @@ def main() -> int:
     ap.add_argument("--sheet-dir", default="",
                     help="每场景出 A/B/C 四行对比图（GT/A/B/C）的输出目录。"
                          "⚠️ 图像只落黄区本地，**绝不入库**（AGENTS.md:72 保密约束）")
-    # 🔴 2026-12-12 峰哥关键观察：
-    #   「四格时 40K 没问题、单独加 10K 也没问题，**六格同时画才出现视角错**」
-    #   → 这排除了「某个 ckpt 有问题」，指向**顺序/状态污染**
-    #     （5K/10K 在 points 里排在 40K 之后，是第 4、5 个构建的模型）。
-    #   本参数用于验证：改评测顺序后若错位跟着变 → 证实是状态污染。
+    ap.add_argument("--audit-views", action="store_true",
+                    default=os.environ.get("ABC_AUDIT_VIEWS") == "1",
+                    help="逐帧核对 gsplat 的 w2c、K、返回 RGB 顺序，并记录指纹（会增加开销）")
     ap.add_argument("--point-order", default="",
                     help="指定评测顺序，逗号分隔内部键名（a/b/c/x0/x1）。"
                          "例 --point-order x0,x1,a,b,c 让 5K/10K 先跑。"
-                         "留空 = 默认 a,b,c,x0,x1（额外点排最后）")
+                         "留空 = 默认 x0,x1,a,b,c（额外点优先）")
     ap.add_argument("--sheet-font", default="",
                     help="拼图标注字体路径（留空用 PIL 默认 Aileron，**无中文**）。"
                          "想用中文标题就指一个 CJK 字体，例 "
@@ -607,6 +675,10 @@ def main() -> int:
         if v:
             setattr(args, k, os.path.abspath(v))
     args.out = os.path.abspath(args.out)
+    if args.sheet_dir:
+        args.sheet_dir = os.path.abspath(args.sheet_dir)
+        if glob.glob(os.path.join(args.sheet_dir, "*__*.png")):
+            log("⚠️ 拼图目录已有历史图片。本轮失败或跳过的场景可能仍显示旧图。")
 
     import torch
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -631,7 +703,7 @@ def main() -> int:
     if args.ckpt_c:
         points["c"] = {"ckpt": args.ckpt_c, "is_a": False,
                        "in_res": args.input_res_bc,
-                       "label": "C  finetuned 40K 448²/p8/gpp64"}
+                       "label": _finetuned_label("C", args.ckpt_c)}
     # 额外 C 类点（同 B/C 配置，只是步数不同）
     for _i, _item in enumerate(args.ckpt_extra or []):
         if "=" not in _item:
@@ -643,35 +715,21 @@ def main() -> int:
         _key = f"x{_i}"          # 内部键名，排序用
         if _key in points:
             raise SystemExit(f"内部键冲突 {_key}")
-        # 从 ckpt 文件名提步数（官方写死 `ckpt_{cur_step:016}.pt`），
-        # 提不到就用标签原样，不瞎猜
-        _step = ""
-        _m = _re.search(r"ckpt_(\d+)\.pt$", os.path.basename(_path))
-        if _m:
-            _n = int(_m.group(1))
-            _step = f"{_n // 1000}K" if _n % 1000 == 0 and _n else f"{_n}"
-        _desc = f"finetuned {_step}" if _step else "finetuned"
-        points[_key] = {"ckpt": _path, "is_a": False,
+        points[_key] = {"ckpt": os.path.abspath(os.path.expanduser(_path)), "is_a": False,
                         "in_res": args.input_res_bc,
-                        "label": f"{_lb}  {_desc} 448²/p8/gpp64"}
+                        "label": _finetuned_label(_lb, _path)}
     if args.only:
         # --only 支持逗号分隔多点（调试用）
         _want = {x.strip().lower() for x in args.only.split(",") if x.strip()}
         points = {k: v for k, v in points.items() if k in _want}
 
-    # 🔴 2026-12-12 峰哥实测：**默认顺序 a,b,c,x0,x1 会让 5K/10K 的 heldout
-    #    渲染视角错**（self 正常）；**换成 x0,x1,a,b,c 后全部正常**。
-    #    → 顺序依赖 = 存在未定位的跨点状态污染（已排除：load_frames 缓存、
-    #      官方模块级可变状态、_w2c_stack_to_c2w/_build_avg_camera_frame 副作用、
-    #      PROPE KV cache 未被调用）。
-    #    ⚠️ 这里改的是**默认顺序**（让默认即安全），**不是根因修复**。
-    #    根因未定位前，任何顺序变更都可能再次触发 —— 长期方案是每点独立子进程。
+    # 保留报告中的临时顺序。换序时也改了清理逻辑，单次观察无法确定因果。
     if not args.point_order:
         _extras = sorted(k for k in points if k.startswith("x"))
         if _extras:
             _rest = [k for k in points if not k.startswith("x")]
             points = {k: points[k] for k in (_extras + _rest)}
-            log(f"  🔀 默认顺序（额外点优先，已验证安全）: {list(points.keys())}")
+            log(f"  🔀 默认顺序（额外点优先）: {list(points.keys())}")
 
     # 按 --point-order 显式重排（覆盖默认）
     if args.point_order:
@@ -692,6 +750,14 @@ def main() -> int:
         cam_paths = [l.strip() for l in f if l.strip()]
     if args.limit:
         cam_paths = cam_paths[: args.limit]
+    scene_names = [os.path.basename(os.path.dirname(p)) for p in cam_paths]
+    if not scene_names or len(set(scene_names)) != len(scene_names):
+        raise SystemExit("场景清单为空或场景目录名重复，无法唯一匹配拼图和指标")
+    if not modes or any(m not in ("self", "heldout") for m in modes):
+        raise SystemExit("--modes 只支持 self 和 heldout")
+    if args.sheet_dir and not 0 <= args.sheet_view < (
+            NUM_TARGET_HELDOUT if "heldout" in modes else NUM_INPUT):
+        raise SystemExit("--sheet-view 超出所选模式的视角范围")
 
     log("=" * 78)
     log("A/B/C 三点配对评测（DL3DV 独立测试集）")
@@ -719,6 +785,7 @@ def main() -> int:
     results = {}
     # 拼图缓存：{point: {mode: {scene: (render_u8, gt_u8)}}}
     sheets = {p: {m: {} for m in modes} for p in points}
+    references = {}
     want_sheets = bool(args.sheet_dir)
     t0 = time.time()
 
@@ -740,15 +807,27 @@ def main() -> int:
                     in_idx, out_idx = pick_indices(
                         len(frames), NUM_INPUT, n_tgt,
                         heldout=(mode == "heldout"), seed=SEED)
+                    audit = {} if args.audit_views else None
                     raw, gt = render_scene(
                         model, cfg, frames, scene_dir, in_idx, out_idx, dev,
-                        in_res=pinfo["in_res"], tgt_res=args.render_res)
+                        in_res=pinfo["in_res"], tgt_res=args.render_res, audit=audit)
                     # want_lpips=False 时 metrics_of 内部不调用 compute_lpips，
                     # 真正绕过依赖（不是算完再删）
                     m = metrics_of(raw, gt, want_lpips=not args.no_lpips)
                     m["n_frames"] = len(frames)
                     m["in_idx"] = in_idx
                     m["out_idx"] = out_idx
+                    if audit is not None:
+                        # A 的输入为 224，只有输入分辨率相同时才能逐像素比较输入。
+                        for name, res in (("target", args.render_res), ("input", pinfo["in_res"])):
+                            key = (mode, scene_name, name, res)
+                            ref, digest = references.setdefault(key, (pname, audit[name]))
+                            if digest != audit[name]:
+                                raise RuntimeError(f"{pname} 与 {ref} 的 {name} 图像或相机不一致")
+                        m["view_audit"] = audit
+                        log(f"    [audit] {pname} {mode} {scene_name} "
+                            f"in={audit['input']} tgt={audit['target']} "
+                            f"gs0={audit['first_field']} rgb={','.join(audit['rgb'])}")
                     per_scene[scene_name] = m
                     # 🔴 2026-12-12 峰哥关键线索：**self 正常、heldout 视角错**。
                     #    self 时 out_idx == in_idx → 即使渲染错用了输入相机也看不出；
@@ -773,7 +852,7 @@ def main() -> int:
                             (gt.clamp(0, 1) * 255).round().to(torch.uint8).cpu().numpy(),
                         )
                 except Exception as e:
-                    log(f"    ⚠️ {scene_name} 失败: {type(e).__name__}: {e}")
+                    log(f"    ⚠️ {pname} {mode} {scene_name} 失败: {type(e).__name__}: {e}")
                     per_scene[scene_name] = {"error": f"{type(e).__name__}: {e}"}
             results[pname][mode] = per_scene
             ok_s = [v for v in per_scene.values() if "error" not in v]
@@ -822,11 +901,16 @@ def main() -> int:
     log("=" * 78)
     log("视角一致性自检（排查拼图「角度错」）")
     log("=" * 78)
-    if not _bad_sig and not _bad_shape:
-        log("  ✅ 所有评测点的帧索引与渲染张量形状**完全一致**")
-        log("     → 拼图各格取的是同一视角，角度错**不是**取帧/视角数问题")
-        log("     → 若图仍看着角度不对，请贴图给 AI 判读（可能是模型早期位姿未收敛）")
-    else:
+    complete = sum(all("error" not in results[p][m][s] for p in points)
+                   for m in modes for s in scene_names)
+    expected = len(modes) * len(scene_names)
+    if complete != expected:
+        log(f"  ⚠️ 仅 {complete}/{expected} 个场景×模式具有全部点，无法确认整体一致")
+    if not _bad_sig and not _bad_shape and complete == expected:
+        log("  ✅ 帧索引和形状匹配。仅凭这两项无法判断实际渲染视角。")
+        if args.audit_views:
+            log("  ✅ gsplat 的逐帧 w2c、K、RGB 顺序及跨点输入与目标指纹检查通过")
+    if _bad_sig or _bad_shape:
         log(f"  ❌ 有 {len(_bad_sig)} 处帧索引不一致、{len(_bad_shape)} 处形状不一致！")
         for _mode, _sc, _d in _bad_sig[:5]:
             log(f"     [{_mode}] {_sc}:")
@@ -834,7 +918,7 @@ def main() -> int:
                 log(f"        {_pn}: in={_v[0]} out={_v[1]}")
         for _mode, _sc, _d in _bad_shape[:5]:
             log(f"     [shape] [{_mode}] {_sc}: {_d}")
-        log("     → **这就是拼图角度错的根因**：各格取的不是同一视角")
+        log("     → 存在配对风险，需核查上述场景")
     log("")
 
     # ── 汇总与两两差值 ──
@@ -921,7 +1005,7 @@ def main() -> int:
     # ── A/B/C 四行对比图（纯目检，不参与任何指标）──
     if want_sheets:
         log("")
-        log("  🖼️  生成 2×2 对比图（GT / A / B / C）")
+        log(f"  🖼️  生成 {1 + len(points)} 格对比图")
         log(f"     视角索引: {args.sheet_view}（heldout 下即第一个留出视角）")
         log(f"     输出目录: {args.sheet_dir}")
         log("     🔴 **保密**：图像只落黄区本地，**绝不要** git add（AGENTS.md:72）")
@@ -974,6 +1058,8 @@ def main() -> int:
                 "input_res_a": args.input_res_a,
                 "input_res_bc": args.input_res_bc,
                 "modes": modes,
+                "audit_views": args.audit_views, "point_order": list(points),
+                "sheet_view": args.sheet_view,
                 "ckpt": {k: v["ckpt"] for k, v in points.items()},
             },
             "caveats": [
@@ -1015,6 +1101,10 @@ def main() -> int:
                 else:
                     _n_ok += 1
     log(f"  场景×模式 统计: 成功 {_n_ok} / 失败 {_n_fail}（共 {_n_total}）")
+    if args.audit_views and (_n_fail or _bad_sig or _bad_shape or
+                             (want_sheets and n_written != expected)):
+        log("  ❌ 视角诊断未通过或结果不完整，详见上面的失败位置")
+        return 2
     if _n_ok == 0:
         log("  ❌ **没有任何有效配对结果** —— 评测失败，不能当成功")
         return 2
