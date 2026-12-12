@@ -157,16 +157,20 @@ ok "输入齐"
 #   等于数值保护静默失效。
 #   11 号实际打 5 个补丁（见 11 号第 285-303 行），这里必须全覆盖。
 #   标记取自 11 号 apply_patch 自己的参数（不另编一套，避免两处漂移）。
-for _pair in "src/model/model.py|\[stage1c\]|offset 布局" \
+# 🔴 2026-12-12 再踩坑（峰哥黄区实测）：初版用 grep -q（BRE）+ 按 ERE 思维转义
+#   `\(` —— BRE 里 `\(` 是**组语法**不是字面括号，报 Unmatched 误判「补丁未打」，
+#   而 11 号注释（line 183-186）早就记录过这个坑（`-qF` 固定串，不转义）。
+#   现统一与 11 号同款：`grep -qF`（固定字符串），参数一律不转义。
+for _pair in "src/model/model.py|[stage1c]|offset 布局" \
              "src/commands/train.py|exp448-stop|stop_steps" \
              "src/datasets/dynamic_dataset.py|exp448-v10|10 视角窗口" \
              "src/model/model.py|exp448-loadckpt|构造期不做 layout 转换" \
-             "src/commands/train.py|\[exp448-nan\] 2026-12-11 审查项 1|nan_guard 数值守卫" \
-             "src/commands/train.py|if not \(math.isfinite\(grad_norm\)|梯度有限性检查" \
+             "src/commands/train.py|[exp448-nan] 2026-12-11 审查项 1|nan_guard 数值守卫" \
+             "src/commands/train.py|if not (math.isfinite(grad_norm)|梯度有限性检查" \
              "src/commands/train.py|cur_step >= total_forward_steps|>= 停止条件（恢复超步要停）" \
              "src/utils/training_utils.py|ema_restored|EMA 恢复保护（不被 decay=0 覆盖）"; do
     _f="${_pair%%|*}"; _rest="${_pair#*|}"; _m="${_rest%%|*}"; _label="${_rest#*|}"
-    grep -q "$_m" "$REPO_2X/$_f" 2>/dev/null \
+    grep -qF "$_m" "$REPO_2X/$_f" 2>/dev/null \
         || die "补丁未打：$_label（$_f）。重跑 11"
 done
 if grep -qE '^\s+state_dict = self\._expand_gaussian_head\(state_dict\)\s*$' \
