@@ -196,19 +196,28 @@ bash 17_eval_abc.sh
 本机验证 4 个模拟场景判定全对（R1/E1、R2/E2、R3/E3、UNKNOWN）。
 
 ```bash
-# 诊断命令（黄区，2xplat env，占 GPU；约几分钟，不花训练钱）
+# 诊断命令（黄区，finesplat env，占 GPU；约几分钟，不花训练钱）
 cd ~/w00950754/media_code/yellow_hisi_b200
-source _conda.sh && hq_conda_activate "$HISI_B200_CONDA_ENV"
+source _paths.sh                        # ⚠️ 必须先 source：CODE_ROOT/MODEL_DIR/DATA_LIST
+                                        #    默认值都在这里；不 source 这三个变量是空的
+source _conda.sh && conda activate finesplat
 
 python ../finesplat/71_diag_gaussian_health.py \
     --repo "$HISI_B200_CODE_ROOT/2Xplat" \
     --ckpt-dir "$HISI_B200_MODEL_DIR/exp448/4gpu_b2/ckpt_formal" \
     --config "$HISI_B200_MODEL_DIR/exp448/4gpu_b2/yaml/exp448_formal_4gpu_b2.yaml" \
     --data-list "$HISI_B200_DATA_LIST" \
-    --log "$HISI_B200_MODEL_DIR/exp448/4gpu_b2/logs/<第一轮训练日志>.log" \
+    --log "$HISI_B200_MODEL_DIR/exp448/4gpu_b2/logs/formal_20261211_2118.log" \
     --out ~/diag_health_report.json
-# 贴回 VERDICT 一行（如「VERDICT: R2 → 建议跑 E2」）
+# ⚠️ 日志文件名带训练启动时间戳，按实际改；贴回 VERDICT 一行（如「VERDICT: R2 → 建议跑 E2」）
 ```
+
+> ⚠️ **2026-12-12 踩坑记录**：诊断命令是**手动 python**（不是脚本），不会自动
+> source `_paths.sh`/`_conda.sh`。只 source `_conda.sh` 时 `$HISI_B200_CONDA_ENV`
+> 为空 → `hq_conda_activate ""` 静默返回 1 激活失败；`--data-list ""` →
+> 「读 data_list 失败」；`--log`/`--ckpt-dir` 展开成 `/exp448/...` → 「日志分析
+> 不可用」。统一根因就是漏 source `_paths.sh`（13/14/15 号脚本内部自己 source，
+> 所以训练命令不受影响）。激活已按峰哥建议简化为 `conda activate finesplat`。
 
 ⚠️ **grad_norm 不可得**：官方 `log_to_console` 只打 loss_dict，grad_norm 只进
 wandb offline（`training_utils.py:319-343`），offline 二进制格式未自动解析。

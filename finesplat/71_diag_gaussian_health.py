@@ -69,8 +69,13 @@ def _import_file(name: str, path: str):
 def analyze_log(log_path: str, baseline: float, rise_ratio: float) -> dict:
     """复用 16 号 parse，分析 loss/psnr 序列。返回 R1 信号与统计。"""
     out = {"available": False, "signals": {}, "stats": {}, "notes": []}
-    if not log_path or not os.path.isfile(log_path):
-        out["notes"].append("训练日志未提供或不存在，段 1 跳过")
+    if not log_path:
+        out["notes"].append("--log 为空字符串（HISI_B200_MODEL_DIR 等变量为空？"
+                            "先 source _paths.sh 再跑），段 1 跳过")
+        return out
+    if not os.path.isfile(log_path):
+        out["notes"].append(f"训练日志不存在: {log_path}（变量为空会展开成 "
+                            f"/exp448/... 这种半截路径；先 source _paths.sh）")
         return out
     try:
         _sc16 = _import_file("_diag16", os.path.join(
@@ -331,6 +336,24 @@ def run_ckpt_diag(repo: str, cfg_path: str, ckpt_dir: str, data_list: str,
     """各档位 ckpt 的时间轴诊断。"""
     out = {"available": False, "timeline": [], "signals": {}, "stats": {},
            "notes": []}
+    # data_list 前置检查放最前（不依赖 torch/70号，环境缺依赖也能给出明确报错）
+    if not data_list:
+        out["notes"].append("--data-list 为空字符串（HISI_B200_DATA_LIST 未设置；"
+                            "先 source _paths.sh 再跑）")
+        return out
+    if not os.path.isfile(data_list):
+        out["notes"].append(f"data_list 不存在: {data_list}")
+        return out
+    try:
+        lines = [ln.strip() for ln in open(data_list, encoding="utf-8")
+                 if ln.strip()]
+        cam_jsons = lines[:n_scenes]
+    except Exception as e:
+        out["notes"].append(f"读 data_list 失败: {e}")
+        return out
+    if not cam_jsons:
+        out["notes"].append(f"data_list 为空文件: {data_list}")
+        return out
     try:
         sc70 = _import_file("_diag70", os.path.join(
             SCRIPT_DIR, "70_eval_abc_dl3dv.py"))
@@ -342,16 +365,7 @@ def run_ckpt_diag(repo: str, cfg_path: str, ckpt_dir: str, data_list: str,
     dev = torch.device(dev_name if torch.cuda.is_available()
                        or dev_name == "cpu" else "cpu")
 
-    # 取固定场景（同一批，各档可比；seed 固定）
-    try:
-        list_path = data_list
-        lines = [ln.strip() for ln in open(list_path, encoding="utf-8")
-                 if ln.strip()]
-        cam_jsons = lines[:n_scenes]
-    except Exception as e:
-        out["notes"].append(f"读 data_list 失败: {e}")
-        return out
-
+    # 取固定场景（同一批，各档可比；seed 固定；cam_jsons 已在开头检查过）
     scenes = []
     for cj in cam_jsons:
         frames = sc70.load_frames(cj)
@@ -585,7 +599,17 @@ def main():
         pass
     log(f"  repo: {args.repo}")
     log(f"  ckpt-dir: {args.ckpt_dir}")
+    log(f"  config: {args.config}")
+    log(f"  data-list: {args.data_list or '(空！)'}")
+    log(f"  log: {args.log or '(未提供，段 1 跳过)'}")
     log(f"  scenes: {args.scenes}  in_res: {args.in_res}  tgt_res: {args.tgt_res}")
+    # 提前发现「变量为空展开出半截路径」：非空参数必须是以 / 开头的绝对路径
+    for name, val in [("--repo", args.repo), ("--ckpt-dir", args.ckpt_dir),
+                      ("--config", args.config), ("--data-list", args.data_list),
+                      ("--log", args.log)]:
+        if val and not val.startswith("/"):
+            log(f"  ⚠️ {name}={val!r} 不是绝对路径——变量为空展开成半截路径？"
+                f"先 source _paths.sh 再跑")
 
     ckpt_steps = [s for s in args.ckpts.split(",") if s.strip()]
     ckpt_steps = [int(s) for s in ckpt_steps] if ckpt_steps else []
