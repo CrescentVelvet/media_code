@@ -284,19 +284,47 @@ slide.shapes.add_movie(
 
 > 已有帧目录时，用 `30_reencode_videos.py` 就地重编码，**不必重跑 3D 渲染**（8 分钟搞定 102 个）。
 
-### 4.3 三列并排的坐标必须反解，不能拍脑袋
+### 4.3 三列 / 四列并排的坐标必须反解，不能拍脑袋
 
 ⚠️ **另一个实际翻车点。** 曾用 `XS=[12,338,664]` + 宽 318，第三列右缘 = 982pt，**超 960 画布 22pt**，正面被裁掉。
 
 正确做法是按约束反解：
 
 ```
-3W + 2×gap + 2×margin = 960
-取 margin=16, gap=10  →  W = 302.67
-XS = [16, 328.67, 641.33]   右缘 944，左右各余 16（对称）
+三列：3W + 2×gap + 2×margin = 960
+      取 margin=16, gap=10  →  W = 302.67
+      XS = [16, 328.67, 641.33]   右缘 944
+
+四列：4W + 3×gap + 2×margin = 960
+      取 margin=16, gap=12  →  W = 223.00
+      XS = [16, 251, 486, 721]    右缘 944
 ```
 
+**四列 vs 2×2 的取舍**（四条 704² 方形视频，实测两种解）：
+
+| 排法 | 约束 | 单格边长 |
+|---|---|---|
+| 一行四列 | 宽度绑定：`4W+3gap+2margin=960` | **223 pt** |
+| 2×2 | 高度绑定：`2H + gap ≤ 540 − 页眉 − 页脚` | 205 pt |
+
+一行四列更大，且四臂同视角可横向连读 —— 四臂对比的叙事本来就是「海思 → 224 → 448 → 896」
+逐级增训，横向读得通顺；2×2 会拆成 Z 字。**但四列时底部会空出 213pt**，
+应补一条静态对比带（见 §4.6），不要留白。
+
 **体检方法**（比肉眼看图可靠）：遍历所有页所有 shape，`left + width > slide_width + 0.5` 即超界。
+
+### 4.3b slidep 6.x 移除了 `upsert-dsl`
+
+旧脚本（29 号）用 `slidep upsert-dsl <pptx> --dsl-file <f> --strict-resources`，
+**6.17.0 已删掉该子命令**，报 `Unknown command: upsert-dsl`。改用：
+
+```bash
+slidep page append <pptx> --dsl-file <f>        # 追加
+slidep page replace <pptx> --page-index N --dsl-file <f>
+```
+
+⚠️ `page append` **写入前强制跑 lint**（`lint.ok === true` 才落盘），
+DSL 有任何语法/资源问题都整体失败，错误在 stdout 的 JSON 里 —— 不再有 `--strict-resources` 开关可调。
 
 ### 4.4 DSL 画布 ≠ 成品坐标
 
@@ -313,30 +341,133 @@ XS = [16, 328.67, 641.33]   右缘 944，左右各余 16（对称）
 
 **每个 arm 用自己坐标系下的 c2w 建轨迹**（见 §1.1），视觉上等价（同批机位、同插值规则），但各自在自己的系里。
 
+### 4.6 底部必须配静态对比带（视频看不出空间伪影）
+
+视频是持续运动的画面，**糊边、重影、条带这类空间伪影在动态里反而判读不出来**
+（人眼被运动掩盖，编码又有额外失真）。四列版底部空出 213pt，正好放一条
+「GT + 各 arm 同视角静态帧」带。
+
+实现：`41_make_fourway_case_strip.py` 预渲成单张 PNG（图内已含标签，避免 DSL 文字与图块错位）：
+
+```
+5 格（GT + 4 arm）铺满 928pt：5S + 4G = 928，取 G=8 → S = 179.2
+带整体 top=331、高 200（成品 pt）；按 2× 出图 1856×400
+```
+
+**有效性实证**：896 增训在 `case31` 上的条带重影，**视频里几乎看不出**（被运动掩盖），
+静态帧上一眼可见（`figures_fourway/_cmp_case31_v00.png`）。没有这条带就会漏掉这个退例。
+
+### 4.7 图片资源的路径必须绝对且 `.resolve()`
+
+32 号 / 40 号脚本里 `<Image src="{STRIP}">` 必须传**绝对路径**，
+且 Windows 下要 `Path(...).resolve()` —— slidep 会对相对路径做二次拼接，拼出 `.../assets/assets/...` 然后报资源缺失。
+
 ---
 
 ## 5. 环境
 
-### 5.1 704 渲染必须显式给 CUDA_HOME
+### 5.0 统一入口：`00b`（自检）+ `00c`（WSL 运行）
 
-`bash -lc` 不激活 conda 时 `nvcc`/`gcc` 都不在 PATH，gsplat 报 `No CUDA toolkit found` 并把 `_C` 置 None，最终表现为：
+**先跑自检，再跑任何东西：**
+
+```bash
+MSYS_NO_PATHCONV=1 wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/hisilicon_bench/00b_check_env_wsl.sh
+```
+
+它逐项报告：两个 env 的 `cuda_runtime_api.h` 有无、torch/gsplat/imageio 是否可导入、
+ffmpeg 是否可用、CUDA 是否可见、中文字体是否在位。**§5.1–§5.6 的坑它全能提前发现。**
+
+全流程（WSL 侧）：
+
+```bash
+MSYS_NO_PATHCONV=1 wsl -d Ubuntu2404 -- \
+  bash /mnt/c/code/media_code/hisilicon_bench/00c_wsl_run.sh <step>
+# step ∈ check | render896 | video | stats | figs | strip | all
+```
+
+> 这两个脚本存在的原因：2026-12-12 之前的正确调用方式只存在于 **被 gitignore 的 `.tmp_diag/`** 里，
+> 换人换天重跑就得靠翻临时文件考古。入口一旦固化进仓库，就不会再"上次明明是这么跑的"。
+
+### 5.1 `CUDA_HOME` 指错 env → gsplat JIT 失败并被层层包装
+
+`bash -lc` 不激活 conda 时 `nvcc`/`gcc` 都不在 PATH，gsplat 把 `_C` 置 None，最终表现为：
 
 ```
 AttributeError: 'NoneType' has no attribute 'CameraModelType'
 ```
 
-修法：
+但 **`CUDA_HOME` 指向的 env 没有 `include/cuda_runtime_api.h` 时，报错完全不像这么回事**（2026-12-12 实测）：
+
+```
+ImportError: cannot import name 'csrc' from 'gsplat'
+→ 再被包装成 _jit_compile() missing 2 required positional arguments
+```
+
+真正的根因（埋在 gsplat 的构建日志里，表层的 `ImportError` 与之毫无相似之处）：
+
+```
+c10/cuda/CUDAStream.h:3:10: fatal error: cuda_runtime_api.h: No such file or directory
+```
+
+两个 env 的头文件布局**不一样**，这是必须跨 env 混搭的真正原因：
+
+| 需要的资源 | `vggt_human` | `finesplat` |
+|---|---|---|
+| `include/cuda_runtime_api.h` | ✅ 有 | ❌ **没有**（只在 `targets/x86_64-linux/include/`） |
+| gsplat 预编译缓存 `.cache/torch_extensions/py310_cu121` | ✅ 12-10 编好 | ❌ 无，须现场 JIT（而 JIT 又缺头文件 → 死循环） |
+| `imageio` / `imageio_ffmpeg` | ❌ 无 | ✅ 有 |
+| torch | 2.5.1 | 2.8 |
+
+**诊断方法（30 秒，别再靠读长日志猜）：**
 
 ```bash
-export CUDA_HOME=$HOME/miniconda3/envs/vggt_human
+ls "$HOME/miniconda3/envs/<env>/include/cuda_runtime_api.h"   # 有 → 可作 CUDA_HOME
+```
+
+### 5.2 视频链路必须「跨 env 混搭」，不是单一 env
+
+26/37 号视频脚本要同时满足「gsplat 能 JIT」+「imageio 能编码」，**没有任何单一 env 同时具备两者**（见 §5.1 表）。正确写法是 python 与 CUDA_HOME 分别指向不同 env：
+
+```bash
+# ✅ 已验证可跑（2026-12-10 与 2026-12-12 两次实测）
+PY=$HOME/miniconda3/envs/finesplat/bin/python        # 提供 imageio + torch
+export CUDA_HOME=$HOME/miniconda3/envs/vggt_human    # 提供 cuda_runtime_api.h + 编译缓存
 export CC=x86_64-conda-linux-gnu-gcc
 export CXX=x86_64-conda-linux-gnu-g++
 export PATH=$HOME/miniconda3/envs/vggt_human/bin:/usr/bin:/bin
+$PY 26_render_threeway_video.py ...
 ```
 
-（系统没装 gcc，`sudo` 要密码，所以指向 conda env 里的编译器）
+**环境分工总表：**
 
-### 5.2 `wsl.exe` 会吃掉 shell 变量
+| 用途 | python | CUDA_HOME |
+|---|---|---|
+| 704 PSNR 渲染（25/36 号，不写 mp4） | `vggt_human` | `vggt_human` |
+| 轨迹视频（26/37 号，要写 mp4） | **`finesplat`** | **`vggt_human`** |
+| 出图（39/41 号，纯 PIL） | `vggt_human` 即可 | 不需要 |
+| PPT 构建（40/42 号） | 本机 Windows python | 不需要 |
+
+### 5.3 `${VAR:-default}` 会把错误默认值藏很久
+
+```bash
+export CUDA_HOME="${CUDA_HOME:-$HOME/miniconda3/envs/finesplat}"   # ❌ 默认值是错的
+```
+
+**危害机制**：只要调用方（wrapper 脚本）事先 `export CUDA_HOME=...` 覆盖了它，默认值就永远不生效，错误也就永远不暴露。12-10 是靠手写 wrapper 里显式 export 才侥幸跑通；12-12 换成不设该变量的全量 wrapper，**错误默认值第一次真正生效就崩了**。
+
+修法两条同时做：
+1. 默认值必须写成**已验证正确**的那个（视频链路：`vggt_human`）
+2. 脚本开头加**前置断言**，而不是信任默认值：
+
+```bash
+if [ ! -f "$CUDA_HOME/include/cuda_runtime_api.h" ]; then
+    echo "❌ CUDA_HOME=$CUDA_HOME 缺 include/cuda_runtime_api.h（gsplat JIT 会失败）" >&2
+    echo "   视频链路正确写法见 BENCHMARK_PLAYBOOK.md §5.2" >&2
+    exit 1
+fi
+```
+
+### 5.4 `wsl.exe` 会吃掉 shell 变量
 
 ```bash
 # ❌ 这样写 D 变量会被 wsl.exe 预展开，打印为空 / 路径错乱
@@ -348,13 +479,28 @@ wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/xxx.sh
 
 Git Bash 侧还要加 `MSYS_NO_PATHCONV=1`，否则 `/mnt/d/...` 会被改写成 `C:/Program Files/.../mnt/d/...` 且**静默写出**。
 
-### 5.3 环境分工
+### 5.5 PIL 字体：WSL 里不能用 figkit 的 `font()`
 
-| 用途 | env |
-|---|---|
-| 704 渲染（gsplat 光栅化） | `vggt_human`（gsplat 1.5.3 + torch 2.5.1） |
-| FineSplat 推理 | `finesplat`（torch 2.8） |
-| 视频编码 / 图 / PPT | `finesplat` 已够（imageio / PIL 齐全） |
+`figkit/figlib.py` 把字体路径硬编码成 `C:/Windows/Fonts/msyh.ttc`，在 Linux 下这个路径不存在，PIL 直接抛：
+
+```
+OSError: cannot open resource
+```
+
+WSL 里要自带候选链（39/41 号脚本各自带了一份）：
+
+```python
+cands = ["/mnt/c/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/msyh.ttc",
+         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
+```
+
+### 5.6 ffmpeg：`pip install imageio --no-deps` 会漏掉编码器
+
+`--no-deps` 装上 imageio 但没装 `imageio_ffmpeg`，`get_writer()` 报找不到 ffmpeg 插件。必须：
+
+```bash
+pip install imageio imageio-ffmpeg      # 不要加 --no-deps
+```
 
 ---
 
@@ -422,12 +568,26 @@ Git Bash 侧还要加 `MSYS_NO_PATHCONV=1`，否则 `/mnt/d/...` 会被改写成
 
 | 步骤 | 脚本 | 说明 |
 |---|---|---|
+| **环境自检（先跑这个）** | `hisilicon_bench/00b_check_env_wsl.sh` | 逐项报 §5.1–5.6 的坑，30 秒 |
+| **WSL 统一入口** | `hisilicon_bench/00c_wsl_run.sh <step>` | `check/render896/video/stats/figs/strip/all` |
 | 竞品推理产物 → PLY 推理 | `finesplat/02_run_inference.sh` | `RESIZE`/`CAMERA_MODE`/`STAGE2_STEPS` |
 | 448 批量推理 | `finesplat/71_batch_s1_448.sh` | RESIZE=448 + STAGE2_STEPS=0 |
 | 统一 704 渲染 + PSNR | `hisilicon_bench/01_render_case.py` | 单 case |
 | | `hisilicon_bench/02_run_batch.py` | 全量 34 case |
 | | `hisilicon_bench/25_render_448_704.py` | 448 产物渲到 704 |
-| 三方轨迹视频 | `hisilicon_bench/26_render_threeway_video.py` | 开链 Catmull-Rom + SLERP |
+| | `hisilicon_bench/36_render_b002_704.py` | **896（B002）纯 PLY 渲到 704**，相机复用 fs448 |
+| 轨迹视频（3 臂 / 4 臂） | `hisilicon_bench/26_render_threeway_video.py` | 开链 Catmull-Rom + SLERP；`--arms` 控制臂数 |
+| | `hisilicon_bench/37_render_fourway_videos.sh` | **四方批处理**，旧臂复用帧（109/109 字节一致） |
 | 视频重编码 | `hisilicon_bench/30_reencode_videos.py` | CRF，不重跑渲染 |
-| 出图 | `hisilicon_bench/28_make_threeway_figures.py` | 折线 + 平均卡片 |
-| PPT 构建 | `hisilicon_bench/29_build_threeway_ppt.py` | slidep 静态页 + python-pptx 叠视频 |
+| 统计（配对检验） | `hisilicon_bench/31_threeway_1b_stats.py` / `38_fourway_stats.py` | bootstrap CI + 配对 t |
+| 出图 | `hisilicon_bench/28_make_threeway_figures.py` / `39_make_fourway_figures.py` | 折线 + 平均卡片 |
+| 静态对比带 | `hisilicon_bench/41_make_fourway_case_strip.py` | GT + 四臂 view_00，5 格等宽 |
+| PPT 构建 | `hisilicon_bench/29_build_threeway_ppt.py` | 三方版（slidep + python-pptx 叠视频） |
+| | `hisilicon_bench/42_build_fourway_ppt.sh` → `40_build_fourway_ppt.py` | **四方版**，视频列对齐静态带 |
+
+### 主榜 / 四方榜的口径差异（别混用）
+
+- **主榜**（`summary_hisi.csv` / `summary_fs_s1_p.csv`）：2026-12-02 定稿，`01_render_case.py` 产物
+- **四方榜**（`fourway.csv`）：`38_fourway_stats.py` 合成，hisi/fs224 读主榜 CSV，fs448/b002 读各自 `render704/psnr.json`
+- 两者**同一口径**（704² + 10 视角自一致），数字逐位吻合；但四方榜的 fs448/b002 是后加的，
+  `psnr.json` 少存了 median/min/max，需要分位数时回主榜脚本重算

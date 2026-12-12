@@ -39,24 +39,33 @@ ARMS = {
     "fs224":    ("{case}_nopose_recentered/finesplat/s1_p/000001_{case}/point_cloud.ply",
                  "{case}_nopose_recentered/finesplat/s1_p/000001_{case}/cameras.json"),
     "fs448":    ("", ""),   # 由 --fs448-root 拼，见 resolve_arms
+    "b002":     ("", ""),   # 由 --b002-ply-root 拼（裸 PLY，相机借 fs448 的），见 resolve_arms
 }
 
 
-def resolve_arms(case, data_root, fs448_root):
+def resolve_arms(case, data_root, fs448_root, b002_ply_root=None):
     """返回 {arm: (ply_path, cameras_json_or_None)}。
 
     hisi 的相机不走 cameras.json 而是 stage1_cameras.json（海思原始格式），
     所以这里返回 None，交由调用方用 hisi_cameras() 现算 —— 与 01_render_case.py 一致。
+
+    b002（896² 增训）这批只有裸 PLY，**没有 cameras.json**。它的点云与 fs448/fs224
+    同处 FineSplat 归一化系（质心差 < 0.03，见 36_render_b002_704.py 头注释的实测表），
+    所以相机直接借 fs448 的同名 cameras.json —— 同一批 10 个 context 机位、同一坐标系。
     """
     cd = os.path.join(data_root, f"{case}_nopose_recentered")
+    fs448_cam = os.path.join(fs448_root, case, f"000001_{case}", "cameras.json")
     out = {
         # 海思：端侧 stage1 产物，文件名 <case>_nopose_stage1_recentered.ply
         "hisi": (os.path.join(cd, f"{case}_nopose_stage1_recentered.ply"), None),
         "fs224": (os.path.join(cd, "finesplat/s1_p", f"000001_{case}", "point_cloud.ply"),
                   os.path.join(cd, "finesplat/s1_p", f"000001_{case}", "cameras.json")),
         "fs448": (os.path.join(fs448_root, case, f"000001_{case}", "point_cloud.ply"),
-                  os.path.join(fs448_root, case, f"000001_{case}", "cameras.json")),
+                  fs448_cam),
     }
+    if b002_ply_root:
+        out["b002"] = (os.path.join(b002_ply_root, f"{case}_nopose_recentered_hr896.ply"),
+                       fs448_cam)
     out["_case_dir"] = cd
     return out
 
@@ -174,8 +183,14 @@ def hisi_c2w_intr_base(case_dir, _r, S):
     return c2ws, ks, float(W), "stage1_cameras.json"
 
 
-def render_arm(arm, ply, cam_json, case_dir, frames_per_seg, S, frames_dir, device):
-    """沿该 arm 自己的开链轨迹渲染。返回 (帧数, 轨迹帧数)。"""
+def render_arm(arm, ply, cam_json, case_dir, frames_per_seg, S, frames_dir, device,
+               skip_if_complete=0):
+    """沿该 arm 自己的开链轨迹渲染。返回 (帧数, 轨迹帧数)。
+
+    skip_if_complete>0 时：帧目录里 PNG 数已达该值就**跳过光栅化**，直接复用。
+    用于「三个旧 arm 已渲过、只补新 arm」的场景（省 3/4 时间）。
+    判据是**帧数**而非目录存在 —— 中途失败会留下半截帧，只判存在会静默复用残缺序列。
+    """
     import torch
     import imageio.v2 as imageio
     from importlib import import_module
@@ -202,6 +217,12 @@ def render_arm(arm, ply, cam_json, case_dir, frames_per_seg, S, frames_dir, devi
 
     path = build_open_path(c2ws, frames_per_seg)
 
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    existing = sorted(frames_dir.glob("frame_*.png"))
+    if skip_if_complete and len(existing) >= skip_if_complete:
+        print(f"  ♻️  {arm}: 复用已有 {len(existing)} 帧（跳过光栅化）")
+        return len(existing), len(path)
+
     means, scales, quats, opacities, colors, deg = load_ply(ply)
     dev = device
     M = torch.from_numpy(means).to(dev)
@@ -214,7 +235,6 @@ def render_arm(arm, ply, cam_json, case_dir, frames_per_seg, S, frames_dir, devi
     frames_dir.mkdir(parents=True, exist_ok=True)
     for f in frames_dir.glob("frame_*.png"):
         f.unlink()
-
     n = 0
     with torch.no_grad():
         for idx, (center, R, seg) in enumerate(path):
@@ -277,6 +297,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--data-root", default="/mnt/d/dataset/测试数据/海思端侧重建拍摄数据v2")
     ap.add_argument("--fs448-root", default="/mnt/d/output/results/hisilicon_bench/fs448")
+    ap.add_argument("--b002-ply-root", default="",
+                    help="896² 增训（B002）裸 PLY 目录；给了才渲染 b002 arm")
     ap.add_argument("--size", type=int, default=704)
     ap.add_argument("--fps", type=int, default=24)
     ap.add_argument("--frames-per-seg", type=int, default=12)
@@ -285,12 +307,16 @@ def main():
     # CRF 18→1.0MB/40.4dB、20→0.78MB/39.9dB、22→0.63MB/39.3dB。
     ap.add_argument("--crf", type=int, default=20)
     ap.add_argument("--preset", default="slow", help="libx264 preset，slow 已足够快")
+    ap.add_argument("--reuse-frames", action="store_true",
+                    help="帧目录已满 %d 帧则跳过光栅化（只补新 arm 时用，省 3/4 时间）"
+                         % ((10 - 1) * 12 + 1))
     args = ap.parse_args()
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
-    arms = resolve_arms(args.case, args.data_root, args.fs448_root)
+    arms = resolve_arms(args.case, args.data_root, args.fs448_root,
+                        args.b002_ply_root or None)
     case_dir = arms.pop("_case_dir")
     want = args.arms.split(",")
 
@@ -326,7 +352,8 @@ def main():
         ply, cam_json = arms[arm]
         fd = out / arm / "frames"
         n, nt = render_arm(arm, ply, cam_json, case_dir, args.frames_per_seg,
-                           args.size, fd, "cuda")
+                           args.size, fd, "cuda",
+                           skip_if_complete=(n_frames if args.reuse_frames else 0))
         if n:
             mp4 = out / arm / "walkthrough.mp4"
             nv = write_video(fd, mp4, args.fps, crf=args.crf, preset=args.preset)
