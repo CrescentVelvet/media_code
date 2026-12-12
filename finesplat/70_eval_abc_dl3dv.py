@@ -427,7 +427,7 @@ def metrics_of(raw, gt, want_lpips=True):
 
 
 def save_abc_sheet(sheet_dir: str, scene: str, mode: str, rows: list,
-                   view_idx: int = 0) -> str:
+                   view_idx: int = 0, font_path: str = "") -> str:
     """2×2 对比图：GT / A / B / C 四格，每格上方标方法名与该场景 PSNR。
 
     ```
@@ -478,14 +478,27 @@ def save_abc_sheet(sheet_dir: str, scene: str, mode: str, rows: list,
         y0 = pad + r * (h + lab_h + pad)
         txt = label if psnr is None else f"{label}   {psnr:.2f} dB"
         # 文字超宽就缩小字号重画（默认 10px 放不下时退到 8px）
-        _fs = 10
         try:
             from PIL import ImageFont
-            _font = ImageFont.load_default()
-            while _fs > 7 and draw.textlength(txt, font=_font) > w - 8:
+            _fs = 10
+            _font = None
+            if font_path:
+                # 指定了字体（中文标题需要）→ 加载失败要报出来，不静默退回无中文的默认字体
+                try:
+                    _font = ImageFont.truetype(font_path, _fs)
+                except Exception as _e:
+                    raise RuntimeError(
+                        f"--sheet-font 加载失败 {font_path}: {_e}（路径对吗？）")
+            else:
                 _font = ImageFont.load_default(size=_fs)
+            # 超宽就缩字号
+            while _fs > 7 and draw.textlength(txt, font=_font) > w - 8:
                 _fs -= 1
+                _font = (ImageFont.truetype(font_path, _fs) if font_path
+                         else ImageFont.load_default(size=_fs))
             draw.text((x0 + 4, y0 + 5), txt, fill=(0, 0, 0), font=_font)
+        except RuntimeError:
+            raise
         except Exception:
             draw.text((x0 + 4, y0 + 5), txt, fill=(0, 0, 0))
         # (C,H,W) uint8 → (H,W,C)
@@ -534,6 +547,10 @@ def main() -> int:
     ap.add_argument("--sheet-dir", default="",
                     help="每场景出 A/B/C 四行对比图（GT/A/B/C）的输出目录。"
                          "⚠️ 图像只落黄区本地，**绝不入库**（AGENTS.md:72 保密约束）")
+    ap.add_argument("--sheet-font", default="",
+                    help="拼图标注字体路径（留空用 PIL 默认 Aileron，**无中文**）。"
+                         "想用中文标题就指一个 CJK 字体，例 "
+                         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
     ap.add_argument("--sheet-view", type=int, default=0,
                     help="拼图取第几个视角（默认 0 = 第一个；heldout 下即第一个留出视角）")
     ap.add_argument("--no-lpips", action="store_true",
@@ -555,19 +572,23 @@ def main() -> int:
 
     points = {}
     # 🔴 2026-12-12：每个点带 **label**（拼图格子里显示的完整名字），
+    # ⚠️ **label 必须纯 ASCII** —— 拼图用 PIL 默认字体（Aileron），
+    #    **实测中文会渲染成方块**（224² 这类 Latin-1 上标则正常）。
+    #    想用中文标题请给 --sheet-font 指定中文字体（如 NotoSansCJK）。
+    #    日志/JSON 里仍是完整中文口径说明，不受影响。
     #    不再用 `pname.upper()` 这种光秃秃的 A/B/C —— 峰哥要求标题写清楚。
     if args.ckpt_a:
         points["a"] = {"ckpt": args.ckpt_a, "is_a": True,
                        "in_res": args.input_res_a,
-                       "label": "A  官方基线 224²/p4/gpp4"}
+                       "label": "A  official baseline 224²/p4/gpp4"}
     if args.ckpt_b:
         points["b"] = {"ckpt": args.ckpt_b, "is_a": False,
                        "in_res": args.input_res_bc,
-                       "label": "B  迁移未训练 448²/p8/gpp64"}
+                       "label": "B  migrated, untrained 448²/p8/gpp64"}
     if args.ckpt_c:
         points["c"] = {"ckpt": args.ckpt_c, "is_a": False,
                        "in_res": args.input_res_bc,
-                       "label": "C  续训 40K 448²/p8/gpp64"}
+                       "label": "C  finetuned 40K 448²/p8/gpp64"}
     # 额外 C 类点（同 B/C 配置，只是步数不同）
     for _i, _item in enumerate(args.ckpt_extra or []):
         if "=" not in _item:
@@ -586,7 +607,7 @@ def main() -> int:
         if _m:
             _n = int(_m.group(1))
             _step = f"{_n // 1000}K" if _n % 1000 == 0 and _n else f"{_n}"
-        _desc = f"续训 {_step}" if _step else "续训"
+        _desc = f"finetuned {_step}" if _step else "finetuned"
         points[_key] = {"ckpt": _path, "is_a": False,
                         "in_res": args.input_res_bc,
                         "label": f"{_lb}  {_desc} 448²/p8/gpp64"}
@@ -795,7 +816,7 @@ def main() -> int:
                     _lb = points.get(pname, {}).get("label", pname.upper())
                     rows.append((_lb, m.get("psnr"), r_u8))
                 p = save_abc_sheet(args.sheet_dir, scene, mode, rows,
-                                   args.sheet_view)
+                                   args.sheet_view, args.sheet_font)
                 if p:
                     n_written += 1
         log(f"     ✅ 写出 {n_written} 张对比图")
