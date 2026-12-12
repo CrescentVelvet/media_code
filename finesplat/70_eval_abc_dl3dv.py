@@ -344,6 +344,66 @@ def metrics_of(raw, gt):
     }
 
 
+def save_abc_sheet(sheet_dir: str, scene: str, mode: str, rows: list,
+                   view_idx: int = 0) -> str:
+    """2×2 对比图：GT / A / B / C 四格，每格上方标方法名与该场景 PSNR。
+
+    ```
+    ┌──────────────┬──────────────┐
+    │ GT           │ A  28.12 dB  │
+    │   [img]      │   [img]      │
+    ├──────────────┼──────────────┤
+    │ B  21.34 dB  │ C  26.70 dB  │
+    │   [img]      │   [img]      │
+    └──────────────┴──────────────┘
+    ```
+
+    rows: [(label, psnr_or_None, uint8_nchw), ...]，第一项必须是 GT。
+
+    🔴 **保密约束**（AGENTS.md:72）：黄区的数据样本、**渲染图**一律不得提交。
+    本函数只把图写到黄区本地，**绝不要** `git add` 这些产物。
+    图像仅供人工目检，不参与任何指标计算。
+
+    view_idx: 取第几个视角（heldout 口径取 0 = 第一个留出视角）。
+    """
+    from PIL import Image, ImageDraw
+
+    tiles = [(lb, ps, arr) for lb, ps, arr in rows
+             if arr is not None and arr.shape[0] > view_idx]
+    if not tiles:
+        return ""
+    if len(tiles) != 4:
+        # 不是 4 格就按实际数量排一行（不做静默补位）
+        log(f"    ⚠️ {scene} 只有 {len(tiles)} 格（期望 4：GT/A/B/C），仍按现有排出图")
+
+    _, _, t0 = tiles[0]
+    h, w = t0.shape[2], t0.shape[3]
+    lab_h = 24                        # 每格上方标注栏高
+    pad = 6
+    ncol = 2
+    nrow = (len(tiles) + ncol - 1) // ncol
+    W = ncol * (w + pad) + pad
+    H = nrow * (h + lab_h + pad) + pad
+
+    canvas = Image.new("RGB", (W, H), (255, 255, 255))
+    draw = ImageDraw.Draw(canvas)
+
+    for k, (label, psnr, arr) in enumerate(tiles):
+        r, c = divmod(k, ncol)
+        x0 = pad + c * (w + pad)
+        y0 = pad + r * (h + lab_h + pad)
+        txt = label if psnr is None else f"{label}   {psnr:.2f} dB"
+        draw.text((x0 + 4, y0 + 5), txt, fill=(0, 0, 0))
+        # (C,H,W) uint8 → (H,W,C)
+        im = Image.fromarray(np.transpose(arr[view_idx], (1, 2, 0)))
+        canvas.paste(im, (x0, y0 + lab_h))
+
+    os.makedirs(sheet_dir, exist_ok=True)
+    path = os.path.join(sheet_dir, f"{mode}__{scene}.png")
+    canvas.save(path)
+    return path
+
+
 # --------------------------------------------------------------------------- #
 # 主流程
 # --------------------------------------------------------------------------- #
@@ -370,6 +430,11 @@ def main() -> int:
                     help="self=自重建；heldout=留出视角（真泛化）")
     ap.add_argument("--out", required=True)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--sheet-dir", default="",
+                    help="每场景出 A/B/C 四行对比图（GT/A/B/C）的输出目录。"
+                         "⚠️ 图像只落黄区本地，**绝不入库**（AGENTS.md:72 保密约束）")
+    ap.add_argument("--sheet-view", type=int, default=0,
+                    help="拼图取第几个视角（默认 0 = 第一个；heldout 下即第一个留出视角）")
     ap.add_argument("--no-lpips", action="store_true",
                     help="跳过 LPIPS（省时间；VGG19 权重缺失时用）")
     args = ap.parse_args()
@@ -432,7 +497,10 @@ def main() -> int:
     log("        A 高斯数 50,176 vs B/C 200,704（差 4 倍）是模型能力差异，不是口径问题")
     log("")
 
-    results = {}          # {point: {res_mode: {mode: {scene: metrics}}}}
+    results = {}
+    # 拼图缓存：{point: {mode: {scene: (render_u8, gt_u8)}}}
+    sheets = {p: {m: {} for m in modes} for p in points}
+    want_sheets = bool(args.sheet_dir)
     t0 = time.time()
 
     for pname, pinfo in points.items():
@@ -463,6 +531,12 @@ def main() -> int:
                     m["in_idx"] = in_idx
                     m["out_idx"] = out_idx
                     per_scene[scene_name] = m
+                    # 🔴 拼图用：uint8 量化（20 场景×2 模式×3 点×4 视角 ≈ 276 MB）
+                    if want_sheets:
+                        sheets[pname][mode][scene_name] = (
+                            (raw.clamp(0, 1) * 255).round().to(torch.uint8).cpu().numpy(),
+                            (gt.clamp(0, 1) * 255).round().to(torch.uint8).cpu().numpy(),
+                        )
                 except Exception as e:
                     log(f"    ⚠️ {scene_name} 失败: {type(e).__name__}: {e}")
                     per_scene[scene_name] = {"error": f"{type(e).__name__}: {e}"}
@@ -549,6 +623,39 @@ def main() -> int:
     log("     A 用 224² 输入渲染到 448² 是合法的（光栅化对任意分辨率成立）")
     log("     ⚠️ 但 A 的高斯数只有 B/C 的 1/4 —— 差异来自模型，不是评测口径")
     log(f"  耗时: {time.time() - t0:.1f} s")
+
+    # ── A/B/C 四行对比图（纯目检，不参与任何指标）──
+    if want_sheets:
+        log("")
+        log("  🖼️  生成 2×2 对比图（GT / A / B / C）")
+        log(f"     视角索引: {args.sheet_view}（heldout 下即第一个留出视角）")
+        log(f"     输出目录: {args.sheet_dir}")
+        log("     🔴 **保密**：图像只落黄区本地，**绝不要** git add（AGENTS.md:72）")
+        n_written = 0
+        for mode in modes:
+            # 只在三点都成功的场景上出图（否则缺行没意义）
+            scenes = None
+            for pname in sheets:
+                ks = set(sheets[pname][mode].keys())
+                scenes = ks if scenes is None else (scenes & ks)
+            for scene in sorted(scenes or []):
+                rows = []
+                # 第一行 GT（取任一点的 gt，三点同帧同分辨率）
+                any_p = sorted(sheets)[0]
+                gt_u8 = sheets[any_p][mode][scene][1]
+                rows.append(("GT", None, gt_u8))
+                for pname in sorted(sheets):
+                    if scene not in sheets[pname][mode]:
+                        continue
+                    r_u8, _ = sheets[pname][mode][scene]
+                    m = results[pname][mode].get(scene, {})
+                    rows.append((pname.upper(),
+                                 m.get("psnr"), r_u8))
+                p = save_abc_sheet(args.sheet_dir, scene, mode, rows,
+                                   args.sheet_view)
+                if p:
+                    n_written += 1
+        log(f"     ✅ 写出 {n_written} 张对比图")
 
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     with open(args.out, "w", encoding="utf-8", newline="\n") as f:
