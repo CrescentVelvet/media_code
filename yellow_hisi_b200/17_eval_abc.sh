@@ -132,13 +132,26 @@ echo "  场景清单           : $SCENES_FILE"
      HISI_B200_SUBSET=test bash 07_p_convert_dl3dv.sh
    → 或 export ABC_SCENES_FILE=<你的 test 清单绝对路径>"
 
-_n_scene=$(grep -cve '^\s*$' "$SCENES_FILE" 2>/dev/null || echo 0)
+# 🔴 2026-12-12 修（GPT 审查指出，已用合法清单复现）：
+#    `grep -c` **无匹配时输出 `0` 但返回码为 1** → 触发 `|| echo 0`
+#    → 变量变成两行 `0\n0` → `[ "$_bad" -eq 0 ]` 报 integer expected，
+#    **合法的清单会被误拒**（阻塞评测）。
+#    改为：`grep ... | head -1` 取首行 + `case` 校验纯数字，
+#    并区分「没有匹配（合法，0）」与「读取失败（空）」。
+_n_scene=$(grep -cve '^[[:space:]]*$' "$SCENES_FILE" 2>/dev/null | head -1)
+case "$_n_scene" in ''|*[!0-9]*) _n_scene=0 ;; esac
 echo "  清单行数           : $_n_scene"
-[ "$_n_scene" -gt 0 ] || die "清单是空的: $SCENES_FILE"
+[ "$_n_scene" -gt 0 ] || die "清单是空的或读不到: $SCENES_FILE"
 
 # 13 号门 3 的同款硬要求：每行必须 .json 结尾（这里提前拦，别等 70 号跑一半才炸）
-_bad=$(grep -vce '\.json$' "$SCENES_FILE" 2>/dev/null || echo 0)
-[ "$_bad" -eq 0 ] || die "清单有 $_bad 行不以 .json 结尾（70 号要的是相机 json 绝对路径，不是 scene_id）"
+_bad=$(grep -vc '\.json$' "$SCENES_FILE" 2>/dev/null | head -1)
+case "$_bad" in ''|*[!0-9]*) _bad=0 ;; esac
+if [ "$_bad" -ne 0 ]; then
+    echo "  不以 .json 结尾的行（前 5 条）:"
+    grep -vn '\.json$' "$SCENES_FILE" 2>/dev/null | head -5 | sed 's/^/     /'
+    die "清单有 $_bad 行不以 .json 结尾（70 号要的是相机 json 绝对路径，不是 scene_id）"
+fi
+ok "清单格式校验通过（$_n_scene 行，全部 .json 结尾）"
 
 # ── 3. env ─────────────────────────────────────────────────────
 if ! hq_conda_activate "$HISI_B200_CONDA_ENV"; then

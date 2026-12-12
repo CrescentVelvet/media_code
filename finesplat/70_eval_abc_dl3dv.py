@@ -16,8 +16,11 @@
 
 ## 🔴 口径声明（必须随数字一起报，不可省略）
 
-1. **A vs B/C 混了两个差异**：结构（p4→p8、gpp4→64）**与** opacity 参数化
-   （`opacity_degree` 2→0、`opacity_bias` −2.0→4.0）。
+1. **A vs B/C 差三项**（2026-12-12 更正）：结构（p4→p8、gpp4→64）**与** `scale_bias`
+   （−5.5137→−6.9，由 gpp 决定：gpp=4 配 2×2 cell 需 ln4 补偿，gpp=64 配 1×1 cell 不需）。
+   ⚠️ **opacity 参数化两者相同**（都是 `degree=0` / `bias=4.0`，官方 stage1.yaml 值）——
+   原说明写「混了 opacity 差异(degree 2→0, bias −2.0→4.0)」是**错的**，那是本脚本
+   早先的 bug 值（嵌套赋值没生效才"碰巧"与官方一致），已修。
    方案 §2.1 明确「**本轮不归因单项改动**」—— 所以 C−A 只能读作
    「**整套方案的净收益**」，**不能**说「p8/gpp64 带来了 X dB」。
 
@@ -39,9 +42,11 @@
    本脚本**统一 448² 渲染/评分**（本实验目的分辨率）；
    输入分辨率 A=224（默认）、B/C=448。
 
-   ⚠️ **A 的高斯数是 B/C 的 1/4**（224²/p4/gpp4 = 50,176 vs
+   ⚠️ **A 的高斯数是 B/C 的 1/16**（224²/p4/gpp4 = **12,544** vs
    448²/p8/gpp64 = 200,704）—— 这是**模型能力差异**，本来就该体现在数字里，
    不是评测口径问题。
+   （2026-12-12 更正：原写「1/4、50,176」是错的 —— 50,176 是 224²/p8/gpp64 的值，
+   A 用 p4/gpp4 应为 12,544，差 16 倍。）
 
 ## 取帧（不依赖官方 fixture）
 
@@ -102,11 +107,49 @@ SEED = 777              # yaml: data.seed
 FRAME_DIST_10 = (40, 75)  # 我们的补丁加的内插值，**不是官方实测**
 
 # A 点的模型配置（复现官方 stage1，**不能**用 448 的那份）
+#
+# 🔴 2026-12-12 修正（GPT 审查指出，已用官方 yaml 与本脚本双向核实）：
+#
+# ① **原实现有嵌套赋值 bug**：`k.split(".", 1)` 对 `model.gaussians.opacity_degree`
+#    只切一次 → `sec="model"`、`key="gaussians.opacity_degree"`，
+#    写进 `cfg["model"]["gaussians.opacity_degree"]` 这个**带点的无效键**，
+#    真正的 `cfg["model"]["gaussians"]` **没被更新**（实测已复现）。
+#    改为按 `.` 全切、逐层下钻。
+#
+# ② **原值也是错的**：`opacity_degree=2 / opacity_bias=-2.0` 与官方
+#    `stage1.yaml:26,31` 的 **`opacity_degree=0 / opacity_bias=4.0`** 相反
+#    （-2.0 是 MVP 路线「bias 加在 SH DC 系数上」的另一种参数化，
+#     448 配置第 48-50 行已明确警告「不要套用 MVP 路线的 -2.0」）。
+#    ⚠️ 巧的是：因为 ① 的 bug，这两个错值**恰好没生效**，所以 A 用的
+#    一直是 B/C 的 0/4.0 —— **与官方真值一致**。但这不是"碰巧对"，
+#    修好 ① 之后若不改 ② 就会真的错，所以两条一起改。
+#
+# ③ **scale_bias 必须恢复官方值**（这条是真错，之前漏了）：
+#    官方 gpp=4 / stride=2（1 高斯覆盖 2×2 像素 cell）→ `scale_bias: -5.5137`
+#      （= -6.9 + ln(4)，ln4 是二维各放大 2 倍的补偿，见官方 yaml:29 注释）
+#    本实验 B/C gpp=64 / stride=1（1×1 cell，不需要补偿）→ `-6.9`
+#      （448 配置第 34-43 行有完整推导 + MVP 原配方佐证）
+#    **A 是 gpp=4 → 必须用 -5.5137**，沿用 -6.9 会让 A 的高斯尺度系统性偏小。
+#
+# ✅ 结论：A = 官方 stage1 的 gaussians 参数（degree=0 / bias=4.0 / scale_bias=-5.5137），
+#    配 p4/gpp4；B/C = 448 配置（degree=0 / bias=4.0 / scale_bias=-6.9）配 p8/gpp64。
+#    **A 与 B/C 的差异是 patch_size / gpp / scale_bias 三项**
+#    —— 注意：**opacity 参数化两者相同**（都是 0/4.0），
+#    所以头部原说明「A vs B/C 混了 opacity 参数化差异」是**错的**，已一并更正。
 A_CFG_OVERRIDES = {
     "model.patch_size": 4,
     "model.gaussians_per_patch": 4,
-    "model.gaussians.opacity_degree": 2,
-    "model.gaussians.opacity_bias": -2.0,
+    "model.gaussians.opacity_degree": 0,        # 官方 stage1.yaml:26
+    "model.gaussians.opacity_bias": 4.0,        # 官方 stage1.yaml:31
+    "model.gaussians.scale_bias": -5.5137,      # 官方 stage1.yaml:29（gpp=4 的补偿值）
+}
+# A 点**必须**与官方一致的硬断言值（改上面这里要同步改这里）
+A_EXPECT = {
+    "patch_size": 4,
+    "gaussians_per_patch": 4,
+    "opacity_degree": 0,
+    "opacity_bias": 4.0,
+    "scale_bias": -5.5137,
 }
 # ⚠️ **不**在这里设 resize：输入分辨率由 `--input-res-a/bc` 统一控制
 #    （A 必须 224，不能给 448 —— 那是外推；B/C 用 448）。
@@ -218,9 +261,40 @@ def build_model(repo: str, cfg_path: str, ckpt_path: str, in_res: int,
     cfg["model"]["class_name"] = dotted
 
     if is_a:
+        # 🔴 2026-12-12 修：原 `k.split(".", 1)` 只切一次，三层键
+        #    （model.gaussians.opacity_degree）会写成 `cfg["model"]["gaussians.opacity_degree"]`
+        #    这个**带点的无效键**，真正的 gaussians 段没被更新（实测复现）。
+        #    改为按 `.` 全切、逐层下钻。
         for k, v in A_CFG_OVERRIDES.items():
-            sec, key = k.split(".", 1)
-            cfg[sec][key] = v
+            parts = k.split(".")
+            node = cfg
+            for p in parts[:-1]:
+                if p not in node or not isinstance(node[p], dict):
+                    raise RuntimeError(f"A 点 override 路径 {k} 的中间段 {p!r} 不存在或不是 dict")
+                node = node[p]
+            node[parts[-1]] = v
+
+        # ✅ 硬断言：改完必须真的生效（不靠"应该对"）
+        #    A 必须与官方 stage1.yaml 一致：p4/gpp4/degree0/bias4.0/scale_bias-5.5137
+        _g = cfg["model"]["gaussians"]
+        _got = {
+            "patch_size": cfg["model"]["patch_size"],
+            "gaussians_per_patch": cfg["model"]["gaussians_per_patch"],
+            "opacity_degree": _g["opacity_degree"],
+            "opacity_bias": _g["opacity_bias"],
+            "scale_bias": _g["scale_bias"],
+        }
+        for _k, _want in A_EXPECT.items():
+            if _got[_k] != _want:
+                raise RuntimeError(
+                    f"A 点配置未生效：{_k} = {_got[_k]!r}，期望 {_want!r}（官方 stage1.yaml）"
+                )
+        log(f"  [A] 配置断言通过: {_got}")
+        # ⚠️ 断言不能只查 model 顶层有没有带点的脏键（那只是症状），
+        #    上面查的是**实际读到的值**，才是真正要保证的。
+        _dirty = [k for k in cfg["model"] if "." in k]
+        if _dirty:
+            raise RuntimeError(f"model 段出现带点的无效键（override 写错了）：{_dirty}")
 
     # 输入分辨率决定 token 数与高斯数（model.py:419-420）
     cfg["data"]["resize_h"] = in_res
@@ -329,19 +403,26 @@ def render_scene(model, cfg, frames, scene_dir, in_idx, out_idx, dev,
     return raw, gt
 
 
-def metrics_of(raw, gt):
-    """官方 metric_utils 的三项指标。"""
+def metrics_of(raw, gt, want_lpips=True):
+    """官方 metric_utils 的三项指标。
+
+    🔴 2026-12-12 修（GPT 审查指出）：原实现在**算完之后**才由调用方 `m.pop("lpips")`
+    —— 如果 LPIPS 依赖缺失（VGG19 权重没下），`compute_lpips` 早已抛错，
+    `--no-lpips` **根本绕不过**。改为**计算前**判断，want_lpips=False 时不调用。
+    """
     import torch
     from src.utils.metric_utils import compute_lpips, compute_psnr, compute_ssim
     r = raw.clamp(0, 1)
     g = gt.clamp(0, 1)
-    return {
+    out = {
         "psnr": float(compute_psnr(g, r).mean().item()),
         "ssim": float(compute_ssim(g, r).mean().item()),
-        "lpips": float(compute_lpips(g, r).mean().item()),
         "flat_psnr": float(compute_psnr(
             g, g.mean(dim=(2, 3), keepdim=True).expand_as(g)).mean().item()),
     }
+    if want_lpips:
+        out["lpips"] = float(compute_lpips(g, r).mean().item())
+    return out
 
 
 def save_abc_sheet(sheet_dir: str, scene: str, mode: str, rows: list,
@@ -483,18 +564,19 @@ def main() -> int:
     log(f"  评测点     : {sorted(points)}")
     log(f"  渲染分辨率 : {args.render_res}²（三点统一，本实验目的分辨率）")
     log(f"  输入分辨率 : A={args.input_res_a}²  B/C={args.input_res_bc}²")
-    log(f"               （输入分辨率决定高斯数：A 50,176 vs B/C 200,704，差 4 倍）")
+    log(f"               （输入分辨率决定高斯数：A 12,544 vs B/C 200,704，差 16 倍）")
     log(f"  任务口径   : {modes}")
     log(f"  输入/留出  : {NUM_INPUT} / {NUM_TARGET_HELDOUT}")
     log(f"  seed       : {SEED}（三点用同一组帧索引）")
     log(f"  设备       : {dev}")
     log("")
     log("  🔴 口径声明（必须随数字一起报）：")
-    log("     1) A vs B/C 混了结构与 opacity 参数化两项差异 → 不归因单项改动")
+    log("     1) A vs B/C 差 patch_size/gpp/scale_bias 三项（opacity 参数化**相同**）")
+    log("        → 不归因单项改动，C−A 只是整套方案净收益")
     log("     2) A 在 448² 上是**外推**（训练分辨率 224）")
     log("     3) self ≠ 泛化；heldout 才是真泛化，两者分开报")
     log("     4) 输入分辨率≠渲染分辨率：A 用 224² 输入、渲染 448² 是**合法**的")
-    log("        A 高斯数 50,176 vs B/C 200,704（差 4 倍）是模型能力差异，不是口径问题")
+    log("        A 高斯数 12,544 vs B/C 200,704（差 16 倍）是模型能力差异，不是口径问题")
     log("")
 
     results = {}
@@ -524,9 +606,9 @@ def main() -> int:
                     raw, gt = render_scene(
                         model, cfg, frames, scene_dir, in_idx, out_idx, dev,
                         in_res=pinfo["in_res"], tgt_res=args.render_res)
-                    m = metrics_of(raw, gt)
-                    if args.no_lpips:
-                        m.pop("lpips", None)
+                    # want_lpips=False 时 metrics_of 内部不调用 compute_lpips，
+                    # 真正绕过依赖（不是算完再删）
+                    m = metrics_of(raw, gt, want_lpips=not args.no_lpips)
                     m["n_frames"] = len(frames)
                     m["in_idx"] = in_idx
                     m["out_idx"] = out_idx
@@ -621,7 +703,8 @@ def main() -> int:
     log("     C−A → **整套方案**净收益（混了结构与 opacity 两项，不归因单项）")
     log("     B−A → 迁移与配置变化的影响")
     log("     A 用 224² 输入渲染到 448² 是合法的（光栅化对任意分辨率成立）")
-    log("     ⚠️ 但 A 的高斯数只有 B/C 的 1/4 —— 差异来自模型，不是评测口径")
+    log("     ⚠️ 但 A 的高斯数只有 B/C 的 1/16（12,544 vs 200,704）"
+        "—— 差异来自模型，不是评测口径")
     log(f"  耗时: {time.time() - t0:.1f} s")
 
     # ── A/B/C 四行对比图（纯目检，不参与任何指标）──
@@ -671,10 +754,22 @@ def main() -> int:
                 "ckpt": {k: v["ckpt"] for k, v in points.items()},
             },
             "caveats": [
-                "A vs B/C 混了结构(p4→p8,gpp4→64)与 opacity 参数化(degree 2→0,bias -2.0→4.0)两项差异",
+                # 🔴 2026-12-12 更正（GPT 审查指出，已用算术核实）：
+                #   ① A vs B/C 的差异是 **patch_size / gaussians_per_patch / scale_bias** 三项，
+                #      **opacity 参数化两者相同**（都是 degree=0 / bias=4.0，官方 stage1.yaml 值）。
+                #      原说明「混了 opacity 参数化(degree 2→0, bias -2.0→4.0)」是错的 ——
+                #      那是原实现的 bug 值，因嵌套赋值没生效才"碰巧"与官方一致，已一并修掉。
+                #   ② scale_bias 差异是 gpp 决定的、不是随意改：
+                #      A gpp=4/stride=2（2×2 cell）→ -5.5137（= -6.9+ln4 补偿）
+                #      B/C gpp=64/stride=1（1×1 cell）→ -6.9（不需补偿）
+                "A vs B/C 的差异是 patch_size(4→8) / gaussians_per_patch(4→64) / "
+                "scale_bias(-5.5137→-6.9) 三项；**opacity 参数化两者相同**"
+                "（degree=0 / bias=4.0，均为官方 stage1.yaml 值）",
                 "本轮不归因单项改动；C−A 只能读作整套方案净收益",
                 "输入分辨率≠渲染分辨率：A 用 224² 输入、渲染 448² 是合法的（非外推）",
-                "A 高斯数 50,176 vs B/C 200,704（差 4 倍）是模型能力差异，不是口径问题",
+                # ③ 算术更正：A=12,544（224²/p4/gpp4），B/C=200,704（448²/p8/gpp64），**差 16 倍**
+                #    原写「50,176 vs 200,704（差 4 倍）」是错的（50,176 是 224²/p8/gpp64 的值）。
+                "A 高斯数 12,544 vs B/C 200,704（**差 16 倍**）是模型能力差异，不是口径问题",
                 "self 口径是自一致性检查，不等于泛化；heldout 才是真泛化",
                 "frame_dist 10=(40,75) 是内插设定，非官方实测值",
             ],
@@ -683,6 +778,26 @@ def main() -> int:
             "per_scene": results,
         }, f, ensure_ascii=False, indent=2)
     log(f"  ✅ 已写 {args.out}")
+
+    # 🔴 2026-12-12 修（GPT 审查指出）：原实现**全部场景失败也 return 0**，
+    #    评测失败会被当成功（下游脚本/报告拿到的数字全是空）。
+    #    改为：统计有效配对，无有效结果必须非零退出。
+    _n_total, _n_fail, _n_ok = 0, 0, 0
+    for _p, _modes_d in results.items():
+        for _m, _per in _modes_d.items():
+            for _sc, _v in _per.items():
+                _n_total += 1
+                if "error" in _v:
+                    _n_fail += 1
+                else:
+                    _n_ok += 1
+    log(f"  场景×模式 统计: 成功 {_n_ok} / 失败 {_n_fail}（共 {_n_total}）")
+    if _n_ok == 0:
+        log("  ❌ **没有任何有效配对结果** —— 评测失败，不能当成功")
+        return 2
+    if _n_fail > 0:
+        log(f"  ⚠️  有 {_n_fail} 个场景×模式失败；"
+            f"**正式结论必须只用固定的共同成功场景集合**，并报告失败数")
     return 0
 
 
