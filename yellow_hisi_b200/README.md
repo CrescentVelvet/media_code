@@ -135,6 +135,12 @@ HISI_B200_OUT_DIR="$HISI_B200_MODEL_DIR/exp448/4gpu_b2_e1"    # E1
 
 ### E1 命令（lr 1e-5 + warmup 2000 + ckpt 2000，target 不动）
 
+> 📌 **本轮实际决策（2026-12-12）**：诊断判定 R1（R1 命中 2 项：collapse、loss_rise；
+> R2 命中 1 项：depth_collapse），规则输出建议 E1；**峰哥人工决策走 E3**——
+> depth_collapse 是最直接的几何证据，命中说明作弊几何已实际发生，只改 lr/warmup
+> 会保留自重建作弊自由度。E3 命令见下方 checklist 之后；E1 命令保留备查
+> （若 E3 失败后需单变量对照，回退跑 E1）。决策论证留痕见方案文档 §5.3。
+
 ```bash
 cd ~/w00950754/media_code/yellow_hisi_b200
 git pull                     # 拉到带 override 的 14/15 号
@@ -180,6 +186,46 @@ bash 17_eval_abc.sh
 **与第一轮曲线不可逐点比**。这正是第一轮选 uniform 的理由（推翻的是有意的
 历史设计，见方案 §6.3）。
 
+📊 **random target 的 context/target 重叠率**（2026-12-12 蒙特卡洛 1 万次验证，
+seed=777，total=400 帧）：random 从候选窗口（补丁内插 `(40,75)`，窗口长
+N∈[41,76]）无放回抽 10 帧，与 uniform input 重叠期望 = 100/N ≈ **1.77/10 帧
+（17.7%）**，即 **~82.3% target 是未输入的新视角**。分布：0 帧 12.7%、1 帧
+31.0%、2 帧 31.1%、3 帧 18.1%、4 帧 5.7%。⚠️ `(40,75)` 是内插设定非官方实测值。
+这是预期行为，不是采样 bug。
+
+### E3 命令（本轮实际决策走这个；先完成上面 checklist 再跑）
+
+```bash
+cd ~/w00950754/media_code/yellow_hisi_b200
+git pull                     # 拉到改完 gate 的最新代码
+
+# ① 四道门（必须重跑；门 4 已按 checklist 改，否则会断言失败）
+HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+  bash 13_gate_checks.sh
+
+# ② 冒烟（建议重跑：lr/warmup/random 三重变化下 200 步验证不崩）
+#    ⚠️ 新 OUT_DIR（exp448_smoke_e3），14 号空目录防护会拦旧目录
+HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
+HISI_B200_OUT_DIR=$HISI_B200_MODEL_DIR/exp448_smoke_e3 \
+  bash 14_smoke_200.sh
+
+# ③ 正式 85K（4 卡，有效 batch = 4×2=8，新 OUT_DIR）
+HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+HISI_B200_BATCH=2 HISI_B200_GPUS=3,4,5,6 \
+HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
+HISI_B200_CKPT_EVERY=2000 \
+HISI_B200_OUT_DIR=$HISI_B200_MODEL_DIR/exp448/4gpu_b2_e3 \
+  bash 15_formal_85k.sh
+
+# ④ 曲线与评测（同第一轮）
+bash 16_plot_curve.sh
+bash 17_eval_abc.sh
+```
+
+⚠️ E3 的 train 曲线口径：~82.3% held-out 混合（见上面重叠率），与第一轮自重建
+曲线**不可逐点比**；best ckpt 判定须切 eval 指标（方案 §8 风险清单）。
+
 ### 诊断先行提醒（方案 §5）：先跑诊断再决定跑哪个
 
 第二轮跑哪个（E1/E2/E3）应由**阶段 0 诊断**判定（不花训练钱，
@@ -194,6 +240,11 @@ bash 17_eval_abc.sh
 
 诊断脚本 `finesplat/71_diag_gaussian_health.py` 状态：**已写（2026-12-12）**，
 本机验证 4 个模拟场景判定全对（R1/E1、R2/E2、R3/E3、UNKNOWN）。
+
+📌 **第一轮实跑结果（2026-12-12，黄区执行，峰哥转述）**：R1 命中 2 项
+（`collapse` psnr 低于基线占比、`loss_rise` loss 从最小值上升 >50%），
+R2 命中 1 项（`depth_collapse` depth 中位数向 near_plane 集中）。
+规则输出 R1 → 建议 E1；**峰哥人工决策走 E3**（理由与代价见方案文档 §5.3）。
 
 ```bash
 # 诊断命令（黄区，占 GPU；约几分钟，不花训练钱）
