@@ -117,11 +117,12 @@ bash 18_export_ply.sh         # 导出重建模型ply
 
 15 号默认 OUT_DIR 是 `exp448/{N}gpu_b{B}`。第二轮若卡数/batch 不变（仍 `4gpu_b2`），
 默认会指向**第一轮同目录** → 「首次启动必须空目录」检查拦截（防覆盖，有意设计）。
-所以第二轮必须显式给：
+所以第二轮必须显式给（⚠️ 写字面量路径，别内联 `$HISI_B200_MODEL_DIR`——
+执行 shell 里变量为空会展开成半截路径，见 override 通道表后的说明）：
 
 ```bash
-HISI_B200_OUT_DIR="$HISI_B200_MODEL_DIR/exp448/4gpu_b2_e1"    # E1
-# 或 .../exp448/4gpu_b2_e2                                     # E2/E3
+HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e3      # E3（本轮实际跑）
+# 备查：.../exp448/4gpu_b2_e1                              # E1（E3 失败回退用）
 ```
 
 ### 第二轮 override 通道（2026-12-12 新增，14/15 号同通道）
@@ -142,45 +143,19 @@ HISI_B200_OUT_DIR="$HISI_B200_MODEL_DIR/exp448/4gpu_b2_e1"    # E1
 > 与 `HISI_B200_DATA_LIST=~/w00950754/...` 同款风格。**你要自定义 OUT_DIR 时**
 > 也照此：写完整字面量路径，别内联 `$HISI_B200_MODEL_DIR`。
 
-### E1 命令（lr 1e-5 + warmup 2000 + ckpt 2000，target 不动）
+### E1（备查：E3 失败后单变量对照才用）
 
 > 📌 **本轮实际决策（2026-12-12）**：诊断判定 R1（R1 命中 2 项：collapse、loss_rise；
 > R2 命中 1 项：depth_collapse），规则输出建议 E1；**峰哥人工决策走 E3**——
 > depth_collapse 是最直接的几何证据，命中说明作弊几何已实际发生，只改 lr/warmup
-> 会保留自重建作弊自由度。E3 命令见下方 checklist 之后；E1 命令保留备查
-> （若 E3 失败后需单变量对照，回退跑 E1）。决策论证留痕见方案文档 §5.3。
-
-```bash
-cd ~/w00950754/media_code/yellow_hisi_b200
-git pull                     # 拉到带 override 的 14/15 号
-
-# ① 四道门（必须重跑：yaml 变了重新过门）
-#    ⚠️ 13 号查的是**基线 yaml**（`exp448_p8_gpp64_2xplat.yaml`）的数据链路语义
-#    （自重建索引 / 数据清单 / 迁移产物），与 lr/warmup override 无关 → **不用传 override**。
-#    override 后的值由 14/15 号各自生成正式 yaml 时再跑 01g 检查，链路完整。
-HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
-  bash 13_gate_checks.sh
-
-# ② 冒烟（建议重跑：验证 lr/warmup 下不崩 + 复测显存峰值）
-#    ⚠️ 必须换新 OUT_DIR（如 exp448_smoke_e1）：14 号不改 resume_ckpt（保持基线 \"\"/true），
-#    resume_ckpt=\"\" 会 fallback 到 checkpoint_dir —— 旧 smoke 目录有第一轮产物会**误加载
-#    旧模型**。14 号已加空目录防护，撞旧目录会直接拒绝（2026-12-12 补）。
-HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
-HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 \
-HISI_B200_OUT_DIR=~/w00950754/model/exp448_smoke_e1 \
-  bash 14_smoke_200.sh
-
-# ③ 正式 85K（4 卡，有效 batch = 4×2=8，新 OUT_DIR）
-HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
-HISI_B200_BATCH=2 HISI_B200_GPUS=3,4,5,6 \
-HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_CKPT_EVERY=2000 \
-HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e1 \
-  bash 15_formal_85k.sh
-
-# ④ 曲线与评测（同第一轮；16 号自动找最新日志，评测指向新 OUT_DIR 的 ckpt）
-bash 16_plot_curve.sh
-bash 17_eval_abc.sh
-```
+> 会保留自重建作弊自由度。**本轮实际跑 E3**（完整命令在下方 checklist 之后），
+> E1 完整命令已删避免找错。决策论证留痕见方案文档 §5.3。
+>
+> E1 备查（E3 失败回退用）：命令与 E3 完全相同、只改两处——**去掉**
+> `HISI_B200_TARGET_SELECT=random`（13/14/15 号都去掉），**OUT_DIR 后缀** `_e3` 改
+> `_e1`（`exp448_smoke_e1` / `exp448/4gpu_b2_e1`）。13 号门 4 不带 TARGET_SELECT 时
+> 默认 uniform 模式，正是 E1 要验证的语义；14 号冒烟注释里「14 号不改 resume_ckpt，
+> 旧 smoke 目录有产物会误加载旧模型」的防护说明对 E1/E3 同样适用。
 
 ### E2/E3 前置 checklist（target 改 random 前必做）
 
