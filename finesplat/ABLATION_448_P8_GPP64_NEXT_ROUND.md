@@ -97,7 +97,7 @@ lr(8000) ≈ 2e-5 × cos(π/2 × 8000/120000) ≈ 2e-5 × 0.9956 ≈ 1.99e-5
 
 配套改动：
 
-1. 新增轮转清理脚本 `yellow_hisi_b200/19_ckpt_prune.sh`（17/18 已被 `17_eval_abc.sh`/`18_export_ply.sh` 占用，顺延到 19；黄区目录、遵守黄区约束：无 ssh/蓝区路径/分区名）。
+1. 新增轮转清理脚本 `yellow_hisi_b200/20_ckpt_prune.sh`（17/18 已被 `17_eval_abc.sh`/`18_export_ply.sh` 占用，顺延到 19；黄区目录、遵守黄区约束：无 ssh/蓝区路径/分区名）。
 2. best ckpt 的判定口径：**在 uniform（自重建）实验下用 train loss 即可；在 random target 实验下 train loss 变为「部分 held-out」混合口径，best 判定需改用 eval 指标**——见 §6 的口径警告。
 
 > ✅ **落地方式（2026-12-12 已实现）**：不改基线 yaml，走 override 通道。
@@ -210,6 +210,6 @@ lr(8000) ≈ 2e-5 × cos(π/2 × 8000/120000) ≈ 2e-5 × 0.9956 ≈ 1.99e-5
 
 1. **阶段 0**：写 `71_diag_gaussian_health.py`，跑现有 ckpt，出报告 → 判定 R1/R2/R3。
 2. 按判定选 E1/E2/E3，用 override 通道传参（`HISI_B200_LR` / `HISI_B200_WARMUP` / `HISI_B200_CKPT_EVERY` / `HISI_B200_TARGET_SELECT`，14/15 号同通道，**不改基线 yaml**），E2/E3 先改 §7 两个 gate。命令与重跑判定见 `yellow_hisi_b200/README.md`「第二轮对照实验常用命令」。
-3. 写 `yellow_hisi_b200/19_ckpt_prune.sh` 轮转脚本，确认 best ckpt 口径。
+3. 写 `yellow_hisi_b200/20_ckpt_prune.sh` 轮转脚本，确认 best ckpt 口径。
 4. 新 `HISI_B200_OUT_DIR` 起训（同卡数同 batch 时默认目录与第一轮相同，必须显式给新值），每 5K 评测，按 §8 阈值判定。
 5. 结果回填 `finesplat/EXPERIMENTS.md`（标「来源：黄区手动执行」，与本机数据分行，不混算）。
