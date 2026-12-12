@@ -34,7 +34,7 @@
 #   # 只评单点（调试）
 #   ABC_ONLY=c bash yellow_hisi_b200/17_eval_abc.sh
 #
-#   # 指定 C 点 ckpt（默认自动找 ckpt_format/ 里步数最大的）
+#   # 指定 C 点 ckpt（默认自动找 ckpt_formal/ 里步数最大的）
 #   ABC_CKPT_C=/path/ckpt_0000000000040000.pt bash yellow_hisi_b200/17_eval_abc.sh
 #
 #   变量（都可 export 覆盖）：
@@ -69,23 +69,20 @@ echo "════════════════════════�
 REPO_2X="$HISI_B200_CODE_ROOT/2Xplat"
 
 # ── 1. 三个权重 ────────────────────────────────────────────────
-# A/B 与 13 号的约定一致（13_gate_checks.sh:85/87）；C 是 15 号产物。
-# ⚠️ 15 号写的是 `ckpt_formal`，但峰哥实测目录名是 `ckpt_format`
-#    —— 两处都试，取存在的那个（目录名不一致可能是手动改过或不同批次）。
+# A/B 与 13 号的约定一致（13_gate_checks.sh:85/87）；C 是 15 号产物（CKPT_DIR=ckpt_formal）。
 CKPT_A="${ABC_CKPT_A:-$HISI_B200_MODEL_DIR/stage1_224res.pt}"
 CKPT_B="${ABC_CKPT_B:-$HISI_B200_MODEL_DIR/exp448/stage1_448_p8_gpp64.pt}"
 
-_C_DIR=""
-for _d in "$HISI_B200_MODEL_DIR/exp448/4gpu_b2/ckpt_format" \
-          "$HISI_B200_MODEL_DIR/exp448/4gpu_b2/ckpt_formal"; do
-    [ -d "$_d" ] && { _C_DIR="$_d"; break; }
-done
-if [ -z "$_C_DIR" ]; then
-    # 兜底：exp448 下任意 *gpu_b*/ckpt_format|formal
-    _C_DIR=$(find "$HISI_B200_MODEL_DIR/exp448" -maxdepth 2 \
-             \( -name ckpt_format -o -name ckpt_formal \) -type d 2>/dev/null | head -1)
+# C 点目录：与 15 号的 `CKPT_DIR="$OUT_DIR/ckpt_formal"` 一致（15 号第 105 行）。
+# 15 号 OUT_DIR 默认 `$HISI_B200_MODEL_DIR/exp448/{N}gpu_b{B}`，
+# 峰哥这次是 4 卡 × batch 2 → `4gpu_b2`。目录名不对时用 ABC_CKPT_C 直接指定。
+_C_DIR="$HISI_B200_MODEL_DIR/exp448/4gpu_b2/ckpt_formal"
+if [ ! -d "$_C_DIR" ]; then
+    # 兜底：exp448 下任意 *gpu_b*/ckpt_formal（换了卡数/batch 时）
+    _C_DIR=$(find "$HISI_B200_MODEL_DIR/exp448" -maxdepth 2 -name ckpt_formal \
+             -type d 2>/dev/null | head -1)
+    [ -n "$_C_DIR" ] && warn "4gpu_b2/ckpt_formal 不存在，自动定位到：$_C_DIR"
 fi
-[ -n "$_C_DIR" ] && warn "C 点 ckpt 目录自动定位：$_C_DIR"
 
 if [ -n "${ABC_CKPT_C:-}" ]; then
     CKPT_C="$ABC_CKPT_C"
