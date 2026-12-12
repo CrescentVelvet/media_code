@@ -188,12 +188,14 @@ lr(8000) ≈ 2e-5 × cos(π/2 × 8000/120000) ≈ 2e-5 × 0.9956 ≈ 1.99e-5
 
 ## 7. gate 检查同步修改清单（E2/E3 前置）
 
-| 位置 | 现状 | 改法 |
-|---|---|---|
-| `finesplat/01g_check_exp448_2xplat_config.py:407-408` | `c.eq(tst, "uniform")` 强制双 uniform | 按实验类型参数化：E1 保持 uniform 断言；E2/E3 断言 `random` |
-| `yellow_hisi_b200/13_gate_checks.sh:309` 门 4 | 断言 `sorted(input_indices)==sorted(target_indices)`（315 起 PY 块，353-371 核心） | E2/E3 下**整个失效**：替换成「target ⊆ candidate 窗口且非空、数量 == num_views」的新断言，或按实验跳过门 4 |
+| 位置 | 现状 | 改法 | 状态 |
+|---|---|---|---|
+| `finesplat/01g_check_exp448_2xplat_config.py`「10. 采样语义」段（原 line 407-408） | `c.eq(tst, "uniform")` 强制双 uniform | 放宽为「input 恒 uniform；target ∈ {uniform(E1), random(E2/E3)}，random 打警告」，两分支各 3 条计数不变 | ✅ 2026-12-12 完成（本机三场景验证：uniform 60/60、random 过带警告、非法值拦） |
+| `yellow_hisi_b200/13_gate_checks.sh` 门 4（line 307 起） | 断言 `sorted(input_indices)==sorted(target_indices)` | 按 `HISI_B200_TARGET_SELECT` 参数化：uniform 模式保持索引等价；random 模式 **override cfg 后构造 DataLoader**（否则验证的还是 uniform 采样），断言「target ⊆ input 窗口（min/max 包含）+ 交集 <10（不全重合）+ 交集帧内容一致（无交集 12.7% 概率正常跳过）」 | ✅ 2026-12-12 完成（断言分支本机单测全对；真 batch 端到端待黄区跑 13 号验证） |
 
 > 这两个 gate 是**当初为锁死自重建口径而写的**，不是 bug。改动属「推翻设计决策」，commit 信息要写明。
+
+> ⚠️ E3 的 13 号命令必须带 `HISI_B200_TARGET_SELECT=random`（不带时门 4 默认 uniform 模式，验证不了 random 语义）——README E3 命令段已含。
 
 ---
 

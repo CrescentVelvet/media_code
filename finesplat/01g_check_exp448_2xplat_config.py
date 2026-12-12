@@ -29,12 +29,22 @@
 | 12 | `stop_steps <= train_steps` | 补丁会 raise |
 | 13 | `resume_ckpt` 必须为空字符串 | 指向迁移产物 → `auto_resume_job` 读 `checkpoint['model']` → KeyError（不在 try 里） |
 | 14 | `reset_training_state` 为 true（首次启动） | 首次启动若 false，optimizer 用空状态 |
-| 15 | `input_frame_select_type == target_frame_select_type == uniform` | 不同则 input/target 不是同一组帧，PSNR 口径不可解释 |
+| 15 | `input == uniform`；`target ∈ {uniform(E1 自重建), random(E2/E3)}` | random 时 train 口径变为 ~82% held-out 混合（2026-12-12 放宽，见 docstring 下方说明） |
 | 16 | `target_has_input == true` | false 时 target 帧会被从候选池剔除，自重建不成立 |
 | 17 | `square_crop == true` | false 则 960×540 直接拉伸到 448²，宽高比压扁 |
 | 18 | `da_model_weights_path` 为空 | 非空会尝试读 5.1G 权重（薄壳已覆盖该分支，但留着是隐患） |
 | 19 | `mvp_weights_path` 为空（由调用方 override） | 本文件查的是仓库里的基线，值应为空 |
 | 20 | 无重复键、无错段落（缩进层级） | yaml 后者覆盖前者，静默丢配置 |
+
+## 断言 15 的历史与放宽（2026-12-12）
+
+原设计（exp448 yaml:99-100 注释）：`uniform+uniform` 让 input/target 索引数学等价，
+PSNR 口径可解释 —— 是**有意的历史设计**。2026-12-12 黄区诊断判定作弊几何已实际
+发生（depth_collapse 命中），峰哥决策走 E3（lr 1e-5 + warmup 2000 + random target），
+按 checklist 放宽断言 15 为「input 恒 uniform、target ∈ {uniform, random}」。
+放宽后：uniform（E1）仍断言索引等价；random（E2/E3）打警告并断言组合合法；
+其它值（kmeans/json_target 等）判失败。详见
+`finesplat/ABLATION_448_P8_GPP64_NEXT_ROUND.md` §5.3/§7。
 
 ## 用法
 
@@ -400,13 +410,22 @@ def main() -> int:
     c.ok(not (rc == "" and rst is False),
          "resume_ckpt='' 与 reset=false 没有同时出现（语义含混）")
 
-    # ── 10. 自重建语义 ──
-    print("\n## 10. 自重建语义（input/target 必须是同一组帧）")
+    # ── 10. 采样语义（断言 15，2026-12-12 按 E2/E3 checklist 放宽）──
+    print("\n## 10. 采样语义（input 恒 uniform；target ∈ {uniform(E1), random(E2/E3)}）")
     ist = _unquote(g("data.input_frame_select_type", ""))
     tst = _unquote(g("data.target_frame_select_type", ""))
     c.eq(ist, "uniform", "input_frame_select_type == uniform")
-    c.eq(tst, "uniform", "target_frame_select_type == uniform（官方是 random，那样不是同一组帧）")
-    c.ok(ist == tst, "input 与 target 抽样方式相同（索引数学等价）")
+    if tst == "uniform":
+        c.ok(True, "target_frame_select_type == uniform（E1：自重建，索引与 input 等价）")
+        c.ok(ist == tst, "input 与 target 抽样方式相同（索引数学等价）")
+    elif tst == "random":
+        print("  ⚠️  target_frame_select_type == random（E2/E3：train 口径变为 "
+              "~82% held-out 混合，与 uniform 曲线不可逐点比）")
+        c.ok(True, "target_frame_select_type ∈ {uniform, random}（random 合法，见上警告）")
+        c.ok(True, "input uniform + target random 是 E2/E3 预期组合（索引不等价属预期）")
+    else:
+        c.ok(False, f"target_frame_select_type ∈ {{uniform, random}}",
+             f"实得 {tst!r}（只允许 uniform 或 random）")
     c.eq(_as_bool(g("data.target_has_input", "")), True,
          "target_has_input == true（否则 target 帧被剔出候选池）")
     sc = _as_bool(g("data.square_crop", ""))

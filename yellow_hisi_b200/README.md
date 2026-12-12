@@ -175,12 +175,15 @@ bash 17_eval_abc.sh
 
 ### E2/E3 前置 checklist（target 改 random 前必做）
 
-- [ ] `finesplat/01g_check_exp448_2xplat_config.py` 断言 15（line 407-408）：
-      放宽双 uniform 为「uniform 或 random 均可，random 时打警告」
-- [ ] `yellow_hisi_b200/13_gate_checks.sh` 门 4（line 309 起）：
-      `sorted(input)==sorted(target)` 在 random 下失效，换成
-      「target ⊆ candidate 窗口且非空、数量 == num_views」的新断言
-- [ ] 改完 push → 黄区 pull → 才能跑 `HISI_B200_TARGET_SELECT=random`
+- [x] `finesplat/01g_check_exp448_2xplat_config.py` 断言 15（原 line 407-408，现「10. 采样语义」段）：
+      已放宽为「input 恒 uniform；target ∈ {uniform(E1), random(E2/E3)}，random 打警告」
+      （2026-12-12 完成，本机三场景验证：uniform 60/60 过、random 过带警告、非法值拦）
+- [x] `yellow_hisi_b200/13_gate_checks.sh` 门 4（line 307 起）：
+      已按 `HISI_B200_TARGET_SELECT` 参数化（2026-12-12 完成）。
+      uniform 模式保持 `sorted(input)==sorted(target)`；random 模式 override cfg 后断言
+      「target ⊆ input 窗口 + 交集 <10 + 交集帧内容一致（无交集 12.7% 概率正常跳过）」。
+      断言分支本机单测全对；真 batch 端到端需黄区跑 13 号验证。
+- [ ] 改完 push → 黄区 pull → 才能跑 `HISI_B200_TARGET_SELECT=random`（待峰哥执行）
 
 ⚠️ **E2/E3 口径变化**：train loss/PSNR 变为「部分 held-out」混合口径，
 **与第一轮曲线不可逐点比**。这正是第一轮选 uniform 的理由（推翻的是有意的
@@ -199,8 +202,11 @@ N∈[41,76]）无放回抽 10 帧，与 uniform input 重叠期望 = 100/N ≈ *
 cd ~/w00950754/media_code/yellow_hisi_b200
 git pull                     # 拉到改完 gate 的最新代码
 
-# ① 四道门（必须重跑；门 4 已按 checklist 改，否则会断言失败）
+# ① 四道门（必须重跑；⚠️ 必须带 TARGET_SELECT=random —— 13 号门 4 按它参数化：
+#    不带时默认跑 uniform 模式（验证基线 yaml 自重建语义），带了才 override cfg
+#    验证 random 真实采样：target ⊆ 窗口 + 交集 <10 + 交集帧内容一致）
 HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+HISI_B200_TARGET_SELECT=random \
   bash 13_gate_checks.sh
 
 # ② 冒烟（建议重跑：lr/warmup/random 三重变化下 200 步验证不崩）

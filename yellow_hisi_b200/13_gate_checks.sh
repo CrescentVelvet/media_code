@@ -306,17 +306,27 @@ PY
 
 # ════════════════════════════════════════════════════════════
 echo
-echo "## 门 4：自重建索引等价（真 batch 断言）"
+echo "## 门 4：采样语义（真 batch 断言）"
+# 2026-12-12 按 E2/E3 checklist 参数化（方案 §7）：
+#   HISI_B200_TARGET_SELECT 空/uniform（默认，E1）→ 断言 sorted(input)==sorted(target)
+#   HISI_B200_TARGET_SELECT=random（E2/E3）→ override cfg 后断言：
+#     target ⊆ input 窗口（min/max 包含）+ 交集 <10（不全重合）+ 交集帧内容一致
+TARGET_SEL="${HISI_B200_TARGET_SELECT:-uniform}"
+if [ "$TARGET_SEL" != "uniform" ] && [ "$TARGET_SEL" != "random" ]; then
+    die "HISI_B200_TARGET_SELECT=$TARGET_SEL 非法（只允许 uniform 或 random）"
+fi
 if [ "${SKIP_GATE4:-0}" = "1" ]; then
     warn "SKIP_GATE4=1 → 跳过"
     echo "     ⚠️ 方案 §3.0.3 明确说「数学巧合不是代码保证」。"
-    echo "        跳过这道门，等于没验证 target 与 input 真是同一组帧。"
+    echo "        跳过这道门，等于没验证采样语义符合训练假设。"
 else
-python - "$REPO_2X" "$CFG" "$DATA_LIST" "${GATE4_SAMPLES:-3}" <<'PY' || die "门 4 失败：自重建索引不等价"
+echo "  target 采样模式: $TARGET_SEL（uniform=E1 自重建 / random=E2/E3 held-out）"
+python - "$REPO_2X" "$CFG" "$DATA_LIST" "${GATE4_SAMPLES:-3}" "$TARGET_SEL" <<'PY' || die "门 4 失败：采样语义断言未过（uniform 查索引等价 / random 查窗口包含+不全重合）"
 import os, sys
 import torch
 
-repo, cfg_path, lst, n_s = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+repo, cfg_path, lst, n_s, tsel = (sys.argv[1], sys.argv[2], sys.argv[3],
+                                  int(sys.argv[4]), sys.argv[5])
 sys.path.insert(0, repo)
 os.chdir(repo)
 
@@ -327,6 +337,11 @@ cfg = OmegaConf.load(cfg_path)
 cfg.data.data_path = lst
 cfg.model.da_model_weights_path = ""
 cfg.model.mvp_weights_path = ""
+# random 模式：基线 yaml 是 uniform，必须 override 后构造 DataLoader，
+# 否则验证的还是 uniform 采样（查了个寂寞）
+if tsel == "random":
+    cfg.data.target_frame_select_type = "random"
+    print("  ⚠️ override cfg.data.target_frame_select_type=random（验证 E2/E3 真实采样）")
 
 ds = DynamicInputDataset(cfg)
 print(f"  场景数 = {len(ds)}  num_views={cfg.training.num_views} "
@@ -362,33 +377,64 @@ for i in range(n_s):
     if len(set(inp)) != 10 or len(set(tgt)) != 10:
         print(f"  ❌ 取样 {i}: 帧有重复 input={inp} target={tgt}")
         fail += 1; continue
-    # ③ 同一组帧（顺序无关 —— reverse_input_prob=0.5 会整体倒序）
-    if sorted(inp) != sorted(tgt):
-        inter = set(inp) & set(tgt)
-        print(f"  ❌ 取样 {i}: input/target 不是同一组帧，交集仅 {len(inter)}/10")
-        print(f"     input={inp}")
-        print(f"     target={tgt}")
-        print("     → target_frame_select_type 必须是 uniform（官方 random 会这样）")
-        fail += 1; continue
-    # ④ 顺序是否被倒序（仅披露，不作门）
-    order = "倒序" if inp != tgt else "同序"
-    # ⑤ 对应内容一致（防索引相同但读错图）
+
     ii = d["input_image"].float().mean(dim=(2, 3))     # (10, 3)
     ti = d["target_image"].float().mean(dim=(2, 3))
-    # 按 input 的顺序重排 target 后逐帧比较
-    pos = {v: k for k, v in enumerate(tgt)}
-    ti_r = ti[[pos[v] for v in inp]]
-    dmax = (ii - ti_r).abs().max().item()
-    if dmax > 1e-3:
-        print(f"  ❌ 取样 {i}: 索引同组但图像内容不一致 max|Δ|={dmax:.3e}")
-        fail += 1; continue
-    print(f"  ✅ 取样 {i}: 10/10 同组（{order}），图像 max|Δ|={dmax:.2e}，"
-          f"shape={tuple(d['input_image'].shape)}")
+    ipos = {v: k for k, v in enumerate(inp)}
+    tpos = {v: k for k, v in enumerate(tgt)}
+
+    if tsel == "uniform":
+        # ③ 同一组帧（顺序无关 —— reverse_input_prob=0.5 会整体倒序）
+        if sorted(inp) != sorted(tgt):
+            inter = set(inp) & set(tgt)
+            print(f"  ❌ 取样 {i}: input/target 不是同一组帧，交集仅 {len(inter)}/10")
+            print(f"     input={inp}")
+            print(f"     target={tgt}")
+            print("     → E1 要求 target_frame_select_type == uniform")
+            fail += 1; continue
+        # ④ 顺序是否被倒序（仅披露，不作门）
+        order = "倒序" if inp != tgt else "同序"
+        # ⑤ 对应内容一致（防索引相同但读错图）：按 input 的顺序重排 target 后逐帧比较
+        ti_r = ti[[tpos[v] for v in inp]]
+        dmax = (ii - ti_r).abs().max().item()
+        if dmax > 1e-3:
+            print(f"  ❌ 取样 {i}: 索引同组但图像内容不一致 max|Δ|={dmax:.3e}")
+            fail += 1; continue
+        print(f"  ✅ 取样 {i}: 10/10 同组（{order}），图像 max|Δ|={dmax:.2e}，"
+              f"shape={tuple(d['input_image'].shape)}")
+    else:
+        # ── random 模式（E2/E3）：新断言 ──
+        # ③' target ⊆ input 窗口（input 是窗口 linspace，min/max 即窗口两端）
+        if not all(min(inp) <= t <= max(inp) for t in tgt):
+            print(f"  ❌ 取样 {i}: target 越出 input 窗口 "
+                  f"[{min(inp)}, {max(inp)}]：{tgt}")
+            fail += 1; continue
+        # ③'' 交集 <10（不全重合；期望 ~1.77，完全重合说明 override 没生效）
+        inter = sorted(set(inp) & set(tgt))
+        if len(inter) == 10:
+            print(f"  ❌ 取样 {i}: random 模式下 input/target 完全重合——"
+                  f"override 未生效？cfg={cfg.data.target_frame_select_type}")
+            fail += 1; continue
+        # ⑤' 交集帧内容一致（防读错图；无交集时跳过——蒙特卡洛 12.7% 概率，正常）
+        if inter:
+            dmax = max((ii[ipos[v]] - ti[tpos[v]]).abs().max().item()
+                       for v in inter)
+            if dmax > 1e-3:
+                print(f"  ❌ 取样 {i}: 交集帧内容不一致 max|Δ|={dmax:.3e}")
+                fail += 1; continue
+            extra = f"交集 {len(inter)}/10 帧内容一致 max|Δ|={dmax:.2e}"
+        else:
+            extra = "本样本无交集帧（12.7% 概率，正常），内容检查跳过"
+        print(f"  ✅ 取样 {i}: target ⊆ 窗口 [{min(inp)},{max(inp)}]，{extra}，"
+              f"shape={tuple(d['input_image'].shape)}")
 
 if fail:
     print(f"  ❌ {fail} 个取样未通过")
     raise SystemExit(1)
-print(f"  🎉 {n_s} 个真 batch 全部满足 sorted(input)==sorted(target) 且图像一致")
+if tsel == "uniform":
+    print(f"  🎉 {n_s} 个真 batch 全部满足 sorted(input)==sorted(target) 且图像一致")
+else:
+    print(f"  🎉 {n_s} 个真 batch 全部满足 target ⊆ 窗口 + 交集 <10 + 交集内容一致")
 PY
 fi
 
