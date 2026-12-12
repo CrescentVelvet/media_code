@@ -93,7 +93,14 @@ def parse(path):
 
 
 # 主指标（loss 侧降、psnr 侧升），画在第一张图
-MAIN_KEYS = ["loss", "l2_loss", "psnr"]
+# 🔴 2026-12-12 峰哥反馈「三个框、每框多条线，太复杂」→
+#    拆成 **每张图一个量纲组**，不再混在一张图里：
+#      图1 只画总 loss（一条线，看趋势和尖峰）
+#      图2 只画 psnr（方向与 loss 相反，**绝不能与 loss 同图** —— 同图会误读）
+#      图3 分项 loss（诊断用，默认画但可用 --no-aux 关掉）
+#      图4 lr（cosine 曲线）与 s/step（吞吐）—— 两者量纲不同，分两张
+MAIN_KEYS = ["loss"]
+PSNR_KEYS = ["psnr"]
 # 次要指标（诊断用），画在第二张图
 AUX_KEYS = ["lpips_loss", "perceptual_loss", "trans_loss", "rot_loss", "intrinsics_loss"]
 # 第三张图：lr 与 s/step
@@ -132,9 +139,12 @@ def main():
     ap.add_argument("log", help="训练日志路径")
     ap.add_argument("--out", default="", help="输出图片路径（默认 <log>.curve.png）")
     ap.add_argument("--csv", default="", help="可选：同时导出逐记录 CSV")
-    ap.add_argument("--window", type=int, default=200, help="按记录数平滑（默认 200）")
-    ap.add_argument("--step-window", type=int, default=0,
-                    help="按真实步数分箱（>0 时优先，推荐 1000）")
+    # 🔴 2026-12-12 峰哥反馈「loss 应该有尖峰震荡」→ **默认不平滑**（0）
+    ap.add_argument("--smooth", type=int, default=0,
+                    help="按 N 条记录滑动平均（默认 0=不平滑，画原始曲线；"
+                         "建议 50~200；开了会同时画淡色原始线垫底）")
+    ap.add_argument("--no-aux", action="store_true",
+                    help="不画分项 loss 那一栏（图更简洁）")
     args = ap.parse_args()
 
     if not os.path.isfile(args.log):
@@ -177,8 +187,24 @@ def main():
         raise SystemExit(1)
 
     out = args.out or (args.log + ".curve.png")
-    n_plot = 3
-    fig, axes = plt.subplots(n_plot, 1, figsize=(13, 4.2 * n_plot))
+
+    # 🔴 2026-12-12 峰哥两点反馈：
+    #   ①「三个框、每框多条线，太复杂」→ 改成**每张图一个量纲组**，
+    #      loss 与 psnr **绝不同图**（方向相反，同图必然误读）。
+    #   ②「曲线做了平滑吗？loss 应该有尖峰震荡」→ **默认画原始逐记录曲线**，
+    #      平滑变成可选（--smooth N）。之前默认 step-window=1000 会把 85K 步
+    #      压成 85 个点，**所有尖峰都被平均掉了** —— 那正是要看的东西。
+    panels = [
+        (MAIN_KEYS, "loss  (lower=better)", True),
+        (PSNR_KEYS, "psnr  (higher=better)", False),
+    ]
+    if not args.no_aux:
+        panels.append((AUX_KEYS, "sub-losses (diagnostic)", False))
+    panels.append((["lr"], "lr  (cosine schedule)", False))
+    panels.append((["iter_s"], "s/step  (throughput)", False))
+
+    n_plot = len(panels)
+    fig, axes = plt.subplots(n_plot, 1, figsize=(13, 3.4 * n_plot))
     if n_plot == 1:
         axes = [axes]
 
@@ -187,10 +213,19 @@ def main():
         for k in keys:
             if k not in all_keys:
                 continue
-            xs, ys = smooth(rows, k, args.window, args.step_window)
-            if not xs:
-                continue
-            ax.plot(xs, ys, label=k, linewidth=1.4)
+            if args.smooth > 0:
+                xs, ys = smooth(rows, k, args.smooth, 0)
+                ax.plot(xs, ys, label=f"{k} (smoothed n={args.smooth})",
+                        linewidth=1.6, color="tab:red", zorder=3)
+                # 原始曲线画淡色垫底 —— 平滑后仍能看到尖峰在哪
+                raw_x = [r["step"] for r in rows if k in r["vals"]]
+                raw_y = [r["vals"][k] for r in rows if k in r["vals"]]
+                ax.plot(raw_x, raw_y, label=f"{k} (raw)", linewidth=0.5,
+                        alpha=0.35, color="tab:blue", zorder=1)
+            else:
+                xs = [r["step"] for r in rows if k in r["vals"]]
+                ys = [r["vals"][k] for r in rows if k in r["vals"]]
+                ax.plot(xs, ys, label=k, linewidth=0.7, color="tab:blue")
             got = True
         if not got:
             ax.text(0.5, 0.5, f"(no such keys in log: {', '.join(keys)})",
@@ -201,15 +236,18 @@ def main():
         if logy:
             ax.set_yscale("log")
         if got:
-            ax.legend(fontsize=9)
+            ax.legend(fontsize=9, loc="best")
 
-    draw(axes[0], MAIN_KEYS, "Main: loss / l2_loss / psnr  (psnr higher=better, others lower=better)")
-    draw(axes[1], AUX_KEYS, "Sub-losses (diagnostic)")
-    draw(axes[2], SYS_KEYS, "lr & s/step  (lr is cosine; s/step = throughput)")
+    for ax, (keys, title, logy) in zip(axes, panels):
+        draw(ax, keys, title, logy)
 
     fig.tight_layout()
     fig.savefig(out, dpi=130)
     print(f"🖼️  曲线图: {out}")
+    if args.smooth > 0:
+        print(f"   （已开平滑 n={args.smooth}；淡蓝细线是原始值，红线是平滑后）")
+    else:
+        print("   （默认画**原始逐记录曲线**，尖峰震荡都保留；要平滑加 --smooth N）")
 
     # 文本摘要：首尾对比，便于贴回
     print()
