@@ -27,7 +27,8 @@
 #   两者接近 ⇒ 排除，差距另有原因
 #
 # ## 用法
-#   bash 80_warmstart_ab_server.sh
+#   bash 80_warmstart_ab_server.sh                 # 默认只补 cold 臂
+#   ARMS=warm,cold bash 80_warmstart_ab_server.sh  # 两臂全重跑（会 rm -rf 已有 ckpt）
 #   STEPS=400 bash 80_warmstart_ab_server.sh
 set -o pipefail
 
@@ -49,6 +50,9 @@ OUT_ROOT="${OUT_ROOT:-/data/sata/00950754/warmstart_ab}"
 WARM="${WARM:-$OUT_ROOT/warmstart_1a_from_mvp.pt}"
 SRC_YAML="${SRC_YAML:-$FSDIR/configs/stage1/app_backbone_pretrain.server.yaml}"
 NPROC="${NPROC:-8}"
+# 只跑某几臂（逗号分隔）。warm 臂 200 步已跑完并落盘（2026-12-10），
+# 故默认只补 cold；**不要**重跑 warm（会 rm -rf ckpt_warm，白费 40 分钟）。
+ARMS="${ARMS:-cold}"
 
 for p in "$DATA_LIST" "$SRC_YAML" "$PY_MVP"; do
     [ -e "$p" ] || { echo "❌ 缺 $p"; exit 1; }
@@ -135,7 +139,7 @@ grep -n "batch_size_per_gpu" "$OUT_ROOT/1a_warm.yaml"
 
 cd "$REPO2X" || exit 1
 FAIL=0
-for ARM in warm cold; do
+for ARM in $(echo "$ARMS" | tr ',' ' '); do
     LOG="$OUT_ROOT/${ARM}_${STEPS}.log"
     echo
     echo "🚀 [$ARM] $NPROC 卡跑 $STEPS 步 → $LOG"
@@ -160,7 +164,7 @@ for ARM in warm cold; do
 done
 
 echo
-echo "=== 对照汇总 ==="
+echo "=== 对照汇总（两臂都列，warm 用已有日志）==="
 for ARM in warm cold; do
     LOG="$OUT_ROOT/${ARM}_${STEPS}.log"
     [ -f "$LOG" ] || continue
