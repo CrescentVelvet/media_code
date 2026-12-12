@@ -34,12 +34,19 @@
 #   # 只评单点（调试）
 #   ABC_ONLY=c bash yellow_hisi_b200/17_eval_abc.sh
 #
+#   # 训练中先小试 3 个场景（默认走 0 号卡，不碰训练的 3,4,5,6）
+#   ABC_LIMIT=3 bash yellow_hisi_b200/17_eval_abc.sh
+#
+#   # 换卡
+#   ABC_GPUS=1 bash yellow_hisi_b200/17_eval_abc.sh
+#
 #   # 指定 C 点 ckpt（默认自动找 ckpt_formal/ 里步数最大的）
 #   ABC_CKPT_C=/path/ckpt_0000000000040000.pt bash yellow_hisi_b200/17_eval_abc.sh
 #
 #   变量（都可 export 覆盖）：
 #     ABC_CKPT_A / ABC_CKPT_B / ABC_CKPT_C   三个权重（见下方默认值）
 #     ABC_SCENES_FILE   测试场景清单（每行一个 opencv_cameras.json 绝对路径）
+#     ABC_GPUS          评测用卡（默认 0；训练占 3,4,5,6，与 0 号不冲突）
 #     ABC_ONLY          只评某点：a / b / c（默认全评）
 #     ABC_LIMIT         只评前 N 个场景（默认 0=全量；先小试再全量）
 #     ABC_OUT           结果 json 落点
@@ -138,6 +145,26 @@ if ! hq_conda_activate "$HISI_B200_CONDA_ENV"; then
     die "activate $HISI_B200_CONDA_ENV 失败（先 conda env list 确认）"
 fi
 ok "env: $HISI_B200_CONDA_ENV → $(command -v python)"
+
+# ── 3b. GPU 选择（默认 0 号卡，与训练的 3,4,5,6 隔离）────────────
+# 70 号第 453 行是 `dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")`
+# —— **它不认卡号，只用 cuda:0**。所以必须靠 CUDA_VISIBLE_DEVICES 把
+# 目标物理卡映射成"第 0 张可见卡"。
+# ⚠️ 不设这个变量时，70 号会直接用**物理 0 号卡**（碰运气，训练若也占 0 就撞）。
+# 峰哥的用法：训练占 3,4,5,6，评测固定走 0 号 → 互不干扰。
+ABC_GPUS="${ABC_GPUS:-0}"
+export CUDA_VISIBLE_DEVICES="$ABC_GPUS"
+echo "  评测用卡   : $ABC_GPUS（CUDA_VISIBLE_DEVICES 已设；70 号只认 cuda:0，靠这个映射）"
+echo "     ⚠️ 训练中跑评测仍会抢整机 CPU/IO，拖慢 s/step；"
+echo "        若只是验证脚本能跑通，用 ABC_LIMIT=3 小试即可。"
+# 用 -i 直接查这几张卡（不用行号算——多卡时 sed -n Np 会错位）
+_nv=$(nvidia-smi --query-gpu=index,name,memory.used --format=csv,noheader \
+      -i "$ABC_GPUS" 2>/dev/null || true)
+if [ -n "$_nv" ]; then
+    echo "$_nv" | sed 's/^/     该卡当前: /'
+else
+    warn "nvidia-smi 查不到卡 $ABC_GPUS（卡号写错？共 7 张：0-6）"
+fi
 [ -f "$REPO_2X/src/model/model.py" ] || die "缺 2Xplat 仓: $REPO_2X（先跑 11 号）"
 
 # ── 4. 跑评测 ──────────────────────────────────────────────────
