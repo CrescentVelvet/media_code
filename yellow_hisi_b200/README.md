@@ -133,6 +133,15 @@ HISI_B200_OUT_DIR="$HISI_B200_MODEL_DIR/exp448/4gpu_b2_e1"    # E1
 | `HISI_B200_CKPT_EVERY` | `5000` | E1 用 `2000`（第一轮峰值 6700 被 5000 档漏掉） |
 | `HISI_B200_TARGET_SELECT` | 空=基线 `uniform` | E2/E3 用 `random`（⚠️ 需先完成下面 checklist） |
 
+> ⚠️ **命令示例里的 OUT_DIR 为什么写字面量路径不写 `$HISI_B200_MODEL_DIR/...`**：
+> 命令行内联的 `$VAR` 是在**执行命令的 shell** 里展开的——那个 shell 没 source
+> `_paths.sh`，变量为空，展开成 `/exp448_smoke_e3` 这种**半截路径**传给脚本，
+> mkdir 建根目录下目录直接 Permission denied（2026-12-12 峰哥实测报错）。
+> 脚本内部的 `$HISI_B200_MODEL_DIR` 不受影响（脚本自己 source `_paths.sh` 有默认值），
+> 坑只在命令示例的内联展开。所以示例统一写 `~/w00950754/model/...` 字面量，
+> 与 `HISI_B200_DATA_LIST=~/w00950754/...` 同款风格。**你要自定义 OUT_DIR 时**
+> 也照此：写完整字面量路径，别内联 `$HISI_B200_MODEL_DIR`。
+
 ### E1 命令（lr 1e-5 + warmup 2000 + ckpt 2000，target 不动）
 
 > 📌 **本轮实际决策（2026-12-12）**：诊断判定 R1（R1 命中 2 项：collapse、loss_rise；
@@ -158,14 +167,14 @@ HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
 #    旧模型**。14 号已加空目录防护，撞旧目录会直接拒绝（2026-12-12 补）。
 HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
 HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 \
-HISI_B200_OUT_DIR=$HISI_B200_MODEL_DIR/exp448_smoke_e1 \
+HISI_B200_OUT_DIR=~/w00950754/model/exp448_smoke_e1 \
   bash 14_smoke_200.sh
 
 # ③ 正式 85K（4 卡，有效 batch = 4×2=8，新 OUT_DIR）
 HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
 HISI_B200_BATCH=2 HISI_B200_GPUS=3,4,5,6 \
 HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_CKPT_EVERY=2000 \
-HISI_B200_OUT_DIR=$HISI_B200_MODEL_DIR/exp448/4gpu_b2_e1 \
+HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e1 \
   bash 15_formal_85k.sh
 
 # ④ 曲线与评测（同第一轮；16 号自动找最新日志，评测指向新 OUT_DIR 的 ckpt）
@@ -213,7 +222,7 @@ HISI_B200_TARGET_SELECT=random \
 #    ⚠️ 新 OUT_DIR（exp448_smoke_e3），14 号空目录防护会拦旧目录
 HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
 HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
-HISI_B200_OUT_DIR=$HISI_B200_MODEL_DIR/exp448_smoke_e3 \
+HISI_B200_OUT_DIR=~/w00950754/model/exp448_smoke_e3 \
   bash 14_smoke_200.sh
 
 # ③ 正式 85K（4 卡，有效 batch = 4×2=8，新 OUT_DIR）
@@ -221,7 +230,7 @@ HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
 HISI_B200_BATCH=2 HISI_B200_GPUS=3,4,5,6 \
 HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
 HISI_B200_CKPT_EVERY=2000 \
-HISI_B200_OUT_DIR=$HISI_B200_MODEL_DIR/exp448/4gpu_b2_e3 \
+HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e3 \
   bash 15_formal_85k.sh
 
 # ④ 曲线与评测（同第一轮）
@@ -264,7 +273,7 @@ bash 19_diag_health.sh        # 全部默认即可：与 13/14/15 号同款，
 默认诊断第一轮 `exp448/4gpu_b2`；要诊断别的训练输出目录（第二轮跑起来后）：
 
 ```bash
-HISI_B200_DIAG_DIR=$HISI_B200_MODEL_DIR/exp448/4gpu_b2_e1 bash 19_diag_health.sh
+HISI_B200_DIAG_DIR=~/w00950754/model/exp448/4gpu_b2_e1 bash 19_diag_health.sh
 ```
 
 其它覆盖变量（都走 export，不改脚本）：`HISI_B200_DIAG_LOG`（日志，
