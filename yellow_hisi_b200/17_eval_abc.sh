@@ -41,13 +41,25 @@
 #   ABC_GPUS=1 bash yellow_hisi_b200/17_eval_abc.sh
 #
 #   # 指定 C 点 ckpt（默认自动找 ckpt_formal/ 里步数最大的）
+#
+#   # 额外评 5K / 10K（默认就是这两个，与 40K 一起 6 格对比）
+#   bash yellow_hisi_b200/17_eval_abc.sh
+#
+#   # 改额外点的步数
+#   ABC_EXTRA_STEPS=5000,10000,20000 bash yellow_hisi_b200/17_eval_abc.sh
+#
+#   # 完全自定义额外点
+#   ABC_EXTRA="C5k=/p/ckpt_0000000000005000.pt,C10k=/p/ckpt_0000000000010000.pt" \
+#     bash yellow_hisi_b200/17_eval_abc.sh
 #   ABC_CKPT_C=/path/ckpt_0000000000040000.pt bash yellow_hisi_b200/17_eval_abc.sh
 #
 #   变量（都可 export 覆盖）：
 #     ABC_CKPT_A / ABC_CKPT_B / ABC_CKPT_C   三个权重（见下方默认值）
 #     ABC_SCENES_FILE   测试场景清单（每行一个 opencv_cameras.json 绝对路径）
 #     ABC_GPUS          评测用卡（默认 0；训练占 3,4,5,6，与 0 号不冲突）
-#     ABC_ONLY          只评某点：a / b / c（默认全评）
+#     ABC_EXTRA_STEPS   额外 C 类点的步数，逗号分隔（默认 "5000,10000"）
+#     ABC_EXTRA         完全自定义额外点："标签=路径,标签=路径"（优先于 STEPS）
+#     ABC_ONLY          只评某点：a / b / c / x0 / x1（逗号分隔；默认全评）
 #     ABC_LIMIT         只评前 N 个场景（默认 0=全量；先小试再全量）
 #     ABC_OUT           结果 json 落点
 #     ABC_SHEET_DIR     拼图输出目录（默认 $OUT_DIR/sheets）
@@ -100,16 +112,57 @@ else
     CKPT_C=""
 fi
 
+# ── 1b. 额外的 C 类点（中间步，看训练收益曲线）──────────────────
+# 🔴 2026-12-12 峰哥要求：除了 40K，再评 5K 与 10K → 共 6 格（GT + A/B/C/C5k/C10k）。
+#    它们与 C 同配置（448²/p8/gpp64），只是步数不同。
+#    ABC_EXTRA_STEPS：逗号分隔的步数（默认 "5000,10000"），用 `_C_DIR` 拼路径；
+#    想完全自定义用 ABC_EXTRA="标签=路径,标签=路径"（优先）。
+EXTRA_ARGS=()
+EXTRA_LABELS=()
+if [ -n "${ABC_EXTRA:-}" ]; then
+    # 自定义：标签=路径,标签=路径
+    _IFS_OLD="$IFS"; IFS=','
+    for _it in $ABC_EXTRA; do
+        [ -n "$_it" ] || continue
+        _lb="${_it%%=*}"; _pth="${_it#*=}"
+        [ -f "$_pth" ] || die "ABC_EXTRA 里的权重不存在: $_pth"
+        EXTRA_ARGS+=(--ckpt-extra "$_lb=$_pth")
+        EXTRA_LABELS+=("$_lb=$_pth")
+    done
+    IFS="$_IFS_OLD"
+else
+    ABC_EXTRA_STEPS="${ABC_EXTRA_STEPS:-5000,10000}"
+    _IFS_OLD="$IFS"; IFS=','
+    for _st in $ABC_EXTRA_STEPS; do
+        [ -n "$_st" ] || continue
+        # 补成 16 位（官方写死 ckpt_{cur_step:016}.pt）
+        _f=$(printf 'ckpt_%016d.pt' "$_st" 2>/dev/null) || die "步数不是数字: $_st"
+        _pth="$_C_DIR/$_f"
+        if [ ! -f "$_pth" ]; then
+            warn "跳过 $_st（不存在: $_pth）"
+            continue
+        fi
+        # 标签：5K / 10K / 40K
+        if [ $((_st % 1000)) -eq 0 ]; then _lb="C$((_st / 1000))K"; else _lb="C${_st}"; fi
+        EXTRA_ARGS+=(--ckpt-extra "$_lb=$_pth")
+        EXTRA_LABELS+=("$_lb=$_pth")
+    done
+    IFS="$_IFS_OLD"
+fi
+
 echo "  A (官方 224² 基线) : $CKPT_A"
 echo "  B (迁移未训练)     : $CKPT_B"
-echo "  C (续训后)         : ${CKPT_C:-<未找到>}"
+echo "  C (续训最大步)     : ${CKPT_C:-<未找到>}"
+for _x in "${EXTRA_LABELS[@]}"; do
+    echo "  额外点 ${_x%%=*}  : ${_x#*=}"
+done
 [ -f "$CKPT_A" ] || die "A 点权重不存在: $CKPT_A（先跑 11 号下载，或设 ABC_CKPT_A）"
 [ -f "$CKPT_B" ] || die "B 点权重不存在: $CKPT_B（先跑 11/13 号迁移，或设 ABC_CKPT_B）"
 if [ -z "$CKPT_C" ]; then
     die "C 点权重没找到（15 号还没跑完？或设 ABC_CKPT_C=<ckpt 绝对路径>）"
 fi
 [ -f "$CKPT_C" ] || die "C 点权重不存在: $CKPT_C"
-ok "三个权重都在"
+ok "基础三点都在；额外点 ${#EXTRA_LABELS[@]} 个"
 
 # ⚠️ sha256_partial 查不出中间块损坏（项目踩过：115K corrupted 被当合格），
 #    这里只做「文件存在 + 非零」，完整性需交付前全量 sha256sum 比对。
@@ -192,7 +245,8 @@ hr
 echo "## 开始评测"
 echo "  渲染分辨率 : 448²（三点统一；A 的输入 224²、B/C 的输入 448²）"
 echo "  模式       : self,heldout（self=自重建非泛化，heldout=真泛化，分开报）"
-echo "  只评       : ${ABC_ONLY:-三点全评}"
+echo "  只评       : ${ABC_ONLY:-全部点}"
+echo "  评测点数   : 3 基础 + ${#EXTRA_LABELS[@]} 额外"
 echo "  场景上限   : ${ABC_LIMIT}（0=全量）"
 echo "  结果 json  : $ABC_OUT"
 echo "  拼图目录   : $ABC_SHEET_DIR"
@@ -206,6 +260,8 @@ ARGS=(--repo "$REPO_2X"
       --ckpt-c "$CKPT_C"
       --out "$ABC_OUT"
       --sheet-dir "$ABC_SHEET_DIR")
+# 额外 C 类点（5K/10K 等），每个都是 `--ckpt-extra 标签=路径`
+[ ${#EXTRA_ARGS[@]} -gt 0 ] && ARGS+=("${EXTRA_ARGS[@]}")
 [ -n "$ABC_ONLY" ] && ARGS+=(--only "$ABC_ONLY")
 [ "$ABC_LIMIT" != "0" ] && ARGS+=(--limit "$ABC_LIMIT")
 

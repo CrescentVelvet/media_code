@@ -90,6 +90,7 @@ import argparse
 import glob
 import json
 import os
+import re as _re
 import sys
 import time
 
@@ -459,9 +460,11 @@ def save_abc_sheet(sheet_dir: str, scene: str, mode: str, rows: list,
 
     _, _, t0 = tiles[0]
     h, w = t0.shape[2], t0.shape[3]
-    lab_h = 24                        # 每格上方标注栏高
+    # 🔴 2026-12-12：标签变长（含配置与步数）→ 标注栏加高到 40，避免文字被裁
+    lab_h = 40
     pad = 6
-    ncol = 2
+    # 列数按格数定：4 格 → 2×2；6 格（GT+5 点）→ 3×2；其它 → 尽量 3 列
+    ncol = 2 if len(tiles) <= 4 else 3
     nrow = (len(tiles) + ncol - 1) // ncol
     W = ncol * (w + pad) + pad
     H = nrow * (h + lab_h + pad) + pad
@@ -474,7 +477,17 @@ def save_abc_sheet(sheet_dir: str, scene: str, mode: str, rows: list,
         x0 = pad + c * (w + pad)
         y0 = pad + r * (h + lab_h + pad)
         txt = label if psnr is None else f"{label}   {psnr:.2f} dB"
-        draw.text((x0 + 4, y0 + 5), txt, fill=(0, 0, 0))
+        # 文字超宽就缩小字号重画（默认 10px 放不下时退到 8px）
+        _fs = 10
+        try:
+            from PIL import ImageFont
+            _font = ImageFont.load_default()
+            while _fs > 7 and draw.textlength(txt, font=_font) > w - 8:
+                _font = ImageFont.load_default(size=_fs)
+                _fs -= 1
+            draw.text((x0 + 4, y0 + 5), txt, fill=(0, 0, 0), font=_font)
+        except Exception:
+            draw.text((x0 + 4, y0 + 5), txt, fill=(0, 0, 0))
         # (C,H,W) uint8 → (H,W,C)
         im = Image.fromarray(np.transpose(arr[view_idx], (1, 2, 0)))
         canvas.paste(im, (x0, y0 + lab_h))
@@ -496,6 +509,13 @@ def main() -> int:
     ap.add_argument("--ckpt-a", default="")
     ap.add_argument("--ckpt-b", default="")
     ap.add_argument("--ckpt-c", default="")
+    # 🔴 2026-12-12 峰哥要求：加两个中间步 C 点（5K/10K）与 40K 对比，看训练收益曲线。
+    #    它们与 C 同配置（448²/p8/gpp64），只是步数不同 → 走 extra 通道。
+    #    格式：`标签=路径`，可重复给；标签会成为拼图格子里的名字。
+    ap.add_argument("--ckpt-extra", action="append", default=[],
+                    help="额外评测点，格式 `标签=ckpt路径`，可重复（例："
+                         "--ckpt-extra C5k=/p/ckpt_0000000000005000.pt "
+                         "--ckpt-extra C10k=/p/ckpt_0000000000010000.pt）")
     ap.add_argument("--cfg-448", default=os.path.join(
         SCRIPT_DIR, "configs/stage1/exp448_p8_gpp64_2xplat.yaml"),
         help="B/C 用的配置（A 会在此基础上 override 回 224/p4/gpp4）")
@@ -534,17 +554,46 @@ def main() -> int:
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     points = {}
+    # 🔴 2026-12-12：每个点带 **label**（拼图格子里显示的完整名字），
+    #    不再用 `pname.upper()` 这种光秃秃的 A/B/C —— 峰哥要求标题写清楚。
     if args.ckpt_a:
         points["a"] = {"ckpt": args.ckpt_a, "is_a": True,
-                       "in_res": args.input_res_a}
+                       "in_res": args.input_res_a,
+                       "label": "A  官方基线 224²/p4/gpp4"}
     if args.ckpt_b:
         points["b"] = {"ckpt": args.ckpt_b, "is_a": False,
-                       "in_res": args.input_res_bc}
+                       "in_res": args.input_res_bc,
+                       "label": "B  迁移未训练 448²/p8/gpp64"}
     if args.ckpt_c:
         points["c"] = {"ckpt": args.ckpt_c, "is_a": False,
-                       "in_res": args.input_res_bc}
+                       "in_res": args.input_res_bc,
+                       "label": "C  续训 40K 448²/p8/gpp64"}
+    # 额外 C 类点（同 B/C 配置，只是步数不同）
+    for _i, _item in enumerate(args.ckpt_extra or []):
+        if "=" not in _item:
+            raise SystemExit(f"--ckpt-extra 格式应为 `标签=路径`，实际：{_item!r}")
+        _lb, _path = _item.split("=", 1)
+        _lb, _path = _lb.strip(), _path.strip()
+        if not _lb or not _path:
+            raise SystemExit(f"--ckpt-extra 标签或路径为空：{_item!r}")
+        _key = f"x{_i}"          # 内部键名，排序用
+        if _key in points:
+            raise SystemExit(f"内部键冲突 {_key}")
+        # 从 ckpt 文件名提步数（官方写死 `ckpt_{cur_step:016}.pt`），
+        # 提不到就用标签原样，不瞎猜
+        _step = ""
+        _m = _re.search(r"ckpt_(\d+)\.pt$", os.path.basename(_path))
+        if _m:
+            _n = int(_m.group(1))
+            _step = f"{_n // 1000}K" if _n % 1000 == 0 and _n else f"{_n}"
+        _desc = f"续训 {_step}" if _step else "续训"
+        points[_key] = {"ckpt": _path, "is_a": False,
+                        "in_res": args.input_res_bc,
+                        "label": f"{_lb}  {_desc} 448²/p8/gpp64"}
     if args.only:
-        points = {k: v for k, v in points.items() if k == args.only.lower()}
+        # --only 支持逗号分隔多点（调试用）
+        _want = {x.strip().lower() for x in args.only.split(",") if x.strip()}
+        points = {k: v for k, v in points.items() if k in _want}
     if not points:
         log("❌ 没有可评的点：至少给一个 --ckpt-a/b/c")
         return 1
@@ -674,11 +723,18 @@ def main() -> int:
         }
 
     comparisons = {}
+    # 🔴 2026-12-12：原来硬编码 (a,b)(b,c)(a,c) 三对；加了 extra 点后要**全配对**，
+    #    否则 5K/10K 与 40K 之间没有差值，看不出训练收益曲线。
+    #    规则：所有点两两配对（x<y 按内部键序），键名用 label 里的短名。
+    _keys = sorted(results.keys())
     for mode in modes:
-        for x, y in (("a", "b"), ("b", "c"), ("a", "c")):
-            r = pairwise(x, y, mode)
-            if r:
-                comparisons[f"{y}-{x}@{mode}"] = r
+        for _i, x in enumerate(_keys):
+            for y in _keys[_i + 1:]:
+                r = pairwise(x, y, mode)
+                if r:
+                    _nx = points.get(x, {}).get("label", x).split()[0]
+                    _ny = points.get(y, {}).get("label", y).split()[0]
+                    comparisons[f"{_ny}-{_nx}@{mode}"] = r
 
     log("=" * 78)
     log("汇总（把这一段连同口径声明一起贴回）")
@@ -686,10 +742,12 @@ def main() -> int:
     for pname in sorted(summary):
         for mode in summary[pname]:
             sv = summary[pname][mode]
+            # 🔴 2026-12-12：用完整 label（含配置与步数），日志里也能直接贴
+            _lb = points.get(pname, {}).get("label", pname.upper())
             if not sv.get("n"):
-                log(f"  {pname.upper()} {mode:8s} ❌ 无有效场景")
+                log(f"  {_lb} | {mode:8s} ❌ 无有效场景")
                 continue
-            log(f"  {pname.upper()} {mode:8s} "
+            log(f"  {_lb} | {mode:8s} "
                 f"PSNR {sv['psnr']:.4f}  SSIM {sv['ssim']:.4f}  "
                 f"LPIPS {sv['lpips']:.4f}  (n={sv['n']}, 平坦基线 {sv['flat_psnr']:.3f})")
     log("")
@@ -732,8 +790,10 @@ def main() -> int:
                         continue
                     r_u8, _ = sheets[pname][mode][scene]
                     m = results[pname][mode].get(scene, {})
-                    rows.append((pname.upper(),
-                                 m.get("psnr"), r_u8))
+                    # 🔴 2026-12-12：用 points 里的完整 label（含配置与步数），
+                    #    不再用 `pname.upper()` 的光秃秃 A/B/C —— 峰哥要求标题写清楚
+                    _lb = points.get(pname, {}).get("label", pname.upper())
+                    rows.append((_lb, m.get("psnr"), r_u8))
                 p = save_abc_sheet(args.sheet_dir, scene, mode, rows,
                                    args.sheet_view)
                 if p:
