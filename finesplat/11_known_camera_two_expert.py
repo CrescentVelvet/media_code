@@ -129,7 +129,15 @@ def _make_class(repo: str):
             )
 
         def forward(self, input_data_dict: dict, target_data_dict: dict):
-            """与官方 `forward`（`model.py:1054-1076`）唯一差异：不调 `predict_cameras`。"""
+            """与官方 `forward`（`model.py:1054-1076`）唯一差异：不调 `predict_cameras`。
+
+            🔴 2026-12-12 峰哥要求导出点云（PLY）查看：
+            官方 `_inference_forward`（`model.py:1047-1051`）只返回
+            `{input, target, render}` —— **不含 gaussians**，所以默认拿不到点云。
+            这里在**默认关闭**的前提下把 gaussians 挂到返回 dict 上：
+              · `self._want_gaussians = True` 才挂（由 70 号按需设置）
+              · 默认 False → **返回值与官方完全一致，不影响已有评测**
+            """
             cameras = self._gt_cameras(input_data_dict, target_data_dict)
             raymap_images, Ks, i_w2c = self._build_raymap_input(
                 input_data_dict, cameras.pred_i_fxfycxcy, cameras.pred_i_c2w,
@@ -141,8 +149,12 @@ def _make_class(repo: str):
             if not self.inference_mode:
                 return self._training_forward(
                     gaussians, cameras, target_data_dict, input_data_dict)
-            return self._inference_forward(
+            out = self._inference_forward(
                 gaussians, cameras, target_data_dict, input_data_dict)
+            if getattr(self, "_want_gaussians", False):
+                # 挂上去（不影响 render/input/target 三个既有键）
+                out["gaussians"] = gaussians
+            return out
 
     return KnownCameraTwoExpert
 
