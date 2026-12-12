@@ -28,7 +28,15 @@
    **超分辨率外推**，不是它训练时的分布。该口径的数字**必须标「外推」**。
 
 3. **自重建 ≠ 泛化**：`self` 口径渲染的是**输入视角自身**（模型已经"看过"这些图），
-   属自一致性检查，**不能当泛化能力**；`heldout` 才是真泛化。两者**分开报**。
+   属自一致性检查，**不能当泛化能力**。
+
+   ⚠️ **2026-12-12 改名**：`heldout` → **`uniform`**。
+   448 配置是 `uniform`+`uniform`+`target_has_input: true`，实测 **target 的 4 帧
+   全部落在 input 的 10 帧里（4/4 重叠）** —— 评的是「**输入视角子集的重渲染**」，
+   **不是真留出**，叫 heldout 名不副实。
+   · `uniform` 与训练同分布 → **可与官方/历史数字对比**，但**不能宣称泛化**
+   · 真留出 = `--heldout-mode strict`（剔除 target 再选 input）
+   · 官方 stage1 用 `random`，实测 target 与 input 通常只重叠 0~1/4 —— 那才是真留出
 
 4. **分辨率口径（2026-12-12 峰哥纠正）**：**输入分辨率 ≠ 渲染分辨率**。
    - **输入分辨率**决定 token 数与**高斯数**（`model.py:419-420`
@@ -55,7 +63,7 @@
 
 - 窗口：`_FRAME_DIST_BY_NUM_INPUTS[10] = (40, 75)`（我们补丁加的，**内插值**）
 - 输入：`uniform`（与 yaml `input_frame_select_type` 一致）
-- 目标：`uniform`，`heldout` 时从候选池**剔除**后再选输入（复刻
+- 目标：`uniform`（与官方 `target_has_input: true` 一致，**不剔除**）；`strict` 时才剔除
   `dynamic_dataset.py:178-183` 的 `target_has_input=false` 分支）
 - **seed 固定**，三点用**同一组帧索引**（否则三点不可比）
 
@@ -179,7 +187,9 @@ def pick_indices(n_total: int, num_input: int, num_target: int,
     """复刻 dynamic_dataset 的取帧逻辑，返回 (input_idx, target_idx)。
 
     heldout=False → target ≡ input（自重建）
-    heldout=True  → target 先从候选池选，**再从池里剔除**后才选 input
+    heldout=True  → target 与 input **独立**从候选池选（official，允许重叠）
+                    或 target 先选、剔除后再选 input（strict，真留出）
+    🔴 448 配置 uniform+uniform 下 official 的 target ⊂ input（4/4 重叠）
                     （对应官方 `target_has_input=false`，见 dynamic_dataset.py:178-183）
     """
     lo, hi = FRAME_DIST_10
@@ -666,8 +676,10 @@ def main() -> int:
                          "⚠️ 不要设 448 —— A 训练时只见过 224² 输入，那是外推")
     ap.add_argument("--input-res-bc", type=int, default=448,
                     help="B/C 的**输入**分辨率（= 训练分辨率 448）")
-    ap.add_argument("--modes", default="self,heldout",
-                    help="self=自重建；heldout=留出视角（真泛化）")
+    ap.add_argument("--modes", default="self,uniform",
+                    help="self=自重建（target≡input）；uniform=输入视角子集重渲染"
+                         "（target⊂input，**与训练同分布，但不是泛化**）；"
+                         "heldout 是 uniform 的兼容别名")
     ap.add_argument("--out", required=True)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--sheet-dir", default="",
@@ -716,6 +728,7 @@ def main() -> int:
     points = {}
     # 🔴 2026-12-12 视角一致性自检用：(mode,scene) → {点: (in_idx,out_idx) / raw.shape}
     _sigs, _shapes = {}, {}
+    _ov_warned = set()          # official 模式下重叠提示只打一次
     # 🔴 2026-12-12：每个点带 **label**（拼图格子里显示的完整名字），
     # ⚠️ **label 必须纯 ASCII** —— 拼图用 PIL 默认字体（Aileron），
     #    **实测中文会渲染成方块**（224² 这类 Latin-1 上标则正常）。
@@ -783,8 +796,16 @@ def main() -> int:
     scene_names = [os.path.basename(os.path.dirname(p)) for p in cam_paths]
     if not scene_names or len(set(scene_names)) != len(scene_names):
         raise SystemExit("场景清单为空或场景目录名重复，无法唯一匹配拼图和指标")
-    if not modes or any(m not in ("self", "heldout") for m in modes):
-        raise SystemExit("--modes 只支持 self 和 heldout")
+    # 🔴 2026-12-12 峰哥定（方案 A）：`heldout` **改名**为 `uniform`。
+    #   原因：448 配置是 uniform+uniform + target_has_input=true，
+    #   实测 **target 的 4 帧全部落在 input 的 10 帧里**（4/4 重叠）——
+    #   评的是「输入视角子集的重渲染」，**不是真留出**，叫 heldout 名不副实。
+    #   改名不改数字：`heldout` 仍作**兼容别名**接受（映射到 uniform）。
+    #   真留出口径 = `--heldout-mode strict`（剔除 target 再选 input）。
+    _ALIAS = {"heldout": "uniform"}
+    modes = [_ALIAS.get(m, m) for m in (modes or [])]
+    if not modes or any(m not in ("self", "uniform") for m in modes):
+        raise SystemExit("--modes 只支持 self 和 uniform（heldout 是 uniform 的兼容别名）")
     if args.sheet_dir and not 0 <= args.sheet_view < (
             NUM_TARGET_HELDOUT if "heldout" in modes else NUM_INPUT):
         raise SystemExit("--sheet-view 超出所选模式的视角范围")
@@ -807,7 +828,8 @@ def main() -> int:
     log("     1) A vs B/C 差 patch_size/gpp/scale_bias 三项（opacity 参数化**相同**）")
     log("        → 不归因单项改动，C−A 只是整套方案净收益")
     log("     2) A 在 448² 上是**外推**（训练分辨率 224）")
-    log("     3) self ≠ 泛化；heldout 才是真泛化，两者分开报")
+    log("     3) self = 自重建上界；uniform = 输入子集重渲染（与训练同分布，**非泛化**）")
+    log("        → 两者都不能宣称泛化能力；真留出要 --heldout-mode strict")
     log("     4) 输入分辨率≠渲染分辨率：A 用 224² 输入、渲染 448² 是**合法**的")
     log("        A 高斯数 12,544 vs B/C 200,704（差 16 倍）是模型能力差异，不是口径问题")
     log("")
@@ -827,7 +849,7 @@ def main() -> int:
             pinfo["is_a"], dev)
         results[pname] = {}
         for mode in modes:
-            n_tgt = NUM_TARGET_HELDOUT if mode == "heldout" else NUM_INPUT
+            n_tgt = NUM_TARGET_HELDOUT if mode == "uniform" else NUM_INPUT
             per_scene = {}
             for cjp in cam_paths:
                 scene_dir = os.path.dirname(cjp)
@@ -836,7 +858,7 @@ def main() -> int:
                     frames = load_frames(cjp)
                     in_idx, out_idx = pick_indices(
                         len(frames), NUM_INPUT, n_tgt,
-                        heldout=(mode == "heldout"), seed=SEED,
+                        heldout=(mode == "uniform"), seed=SEED,
                         heldout_mode=args.heldout_mode)
                     audit = {} if args.audit_views else None
                     raw, gt = render_scene(
@@ -865,11 +887,30 @@ def main() -> int:
                     #    heldout 时两者必须不同，否则评的不是"泛化"而是自重建。
                     #    这里**硬断言**两者不相交，不相交才算真 heldout。
                     if mode == "heldout":
-                        _ov = set(in_idx) & set(out_idx)
-                        if _ov:
-                            raise RuntimeError(
-                                f"{scene_name} heldout 口径下 out_idx 与 in_idx "
-                                f"有交集 {sorted(_ov)} —— 评的不是留出视角！")
+                        # 🔴 2026-12-12 修：原断言「out_idx 与 in_idx 不许有交集」
+                        #    是按 **strict**（剔除）写的，与 **official** 直接冲突 ——
+                        #    官方 target_has_input=true 下两路独立 linspace，
+                        #    **必然都含窗口两端**（实测交集 = 全部 target 帧）。
+                        #    改为按模式区分：
+                        #      official → 只要求 out_idx ≠ in_idx（不是自重建即可）
+                        #      strict   → 必须无交集（它本来就是剔除的）
+                        _ov = sorted(set(in_idx) & set(out_idx))
+                        if args.heldout_mode == "strict":
+                            if _ov:
+                                raise RuntimeError(
+                                    f"{scene_name} strict 模式下 out_idx 与 in_idx "
+                                    f"有交集 {_ov} —— strict 本该剔除，出现交集说明取帧错了")
+                        else:
+                            # official：允许重叠，但**不能完全相同**（否则退化成自重建）
+                            if set(in_idx) == set(out_idx):
+                                raise RuntimeError(
+                                    f"{scene_name} heldout 口径下 out_idx 与 in_idx "
+                                    f"完全相同 —— 退化成了自重建，评不出泛化！")
+                            # 记录重叠情况（官方语义下重叠是正常的，仅提示）
+                            if _ov and scene_name not in _ov_warned:
+                                _ov_warned.add(scene_name)
+                                log(f"    ℹ️  {scene_name}: target 与 input 重叠 {len(_ov)} 帧"
+                                    f"（target_has_input=true 的正常表现）")
                     # 🔴 2026-12-12 峰哥报「5K/10K 渲染图**角度错了**」（40K 正常）。
                     #    逐点核对**帧索引与视角数**是否真的相同 —— 若不同，
                     #    拼图里各格取的第 view_idx 个视角就不是同一个视角（=角度错）。
