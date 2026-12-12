@@ -73,6 +73,21 @@ CONCLUSIONS = [
           "分段：前 100 步 cold 反而低 0.0176；后 100 步基本持平。"
           "⇒「官方 1-a 用了 mvp.pt 暖启动」<b>不成立</b>。",
      "src": "81_compare_warmstart_ab.py；warmstart_ab/{warm,cold}_200.log"},
+    {"tag": "实测", "t": "1-a 与 1-b 都在 60K 后饱和——是「中途停」不是「一直慢」",
+     "d": "1-a 25 档（ctx6 口径）：峰值 <b>100K = 19.9507</b>，120K 回落 −0.029。"
+          "1-b 17 档：峰值 <b>70K = 21.1468</b>，85K 回落 −0.062。"
+          "分段效率（每 5K）：1-a 60K→120K <b>+0.0282</b>、1-b 60K→85K <b>−0.0062</b>；"
+          "而 1-c 换训练方式后 5000 步涨 <b>+2.2456 dB</b>（是 1-b 末段的 362 倍）。"
+          "⇒ 两段都收敛到了平台，1-a 的饱和值 19.95 是整条链的天花板起点。",
+     "src": "86_eval_1a_curve.sh；ctx_fit_1a（25 档）+ ctx_fit_1b（17 档）"},
+    {"tag": "实测", "t": "1-a 前 40K 步几乎没学到东西",
+     "d": "<code>ctx−tgt ≤ 0.02</code> 的档位只有 4 个（5000/10000/12000/<b>30000</b>），"
+          "<b>全部在 40K 之前</b>；40K 后 <code>ctx−tgt</code> 单调升到 1.10、"
+          "<code>ge_ratio</code> 从 0.04 升到 0.58。"
+          "<code>ctx ≈ tgt</code> 说明模型此时连输入视角都重建不好"
+          "（50 号判读：偏 A）。30K 掉 2.17 dB 已排查<b>不是 ckpt 损坏</b>"
+          "（25/25 可加载、0 NaN、范数单调、与相邻档距离对称）。",
+     "src": "ctx_fit_1a/step*/summary.json；1-a ckpt 逐份 torch.load 校验"},
 ]
 
 EXCLUDED = [
@@ -110,6 +125,14 @@ BUGS = [
      "<code>open()</code> <b>先截断文件</b>再抛 <code>ValueError: illegal newline value</code> → "
      "脚本变 0 字节且无法恢复（未提交过 git）。",
      "改文件一律用 Write/Edit 工具；必须用 Python 时先写临时文件再 <code>os.replace</code>"),
+    ("ckpt 文件名位数写错", "86 号用 <code>printf \"%012d\"</code> 拼路径，但实际文件名是 <b>16 位</b>"
+     "零填充（<code>ckpt_0000000000120000.pt</code>）→ 拼出 <code>ckpt_000000120000.pt</code>，"
+     "所有档位都报「无 ckpt，跳过」却 <b>rc=0</b>，看起来像跑通了其实一档没跑。",
+     "改 16 位 + 加两道硬门：① 每档必须能在磁盘找到 ckpt ② 零结果必须 <code>exit 1</code>"),
+    ("summary.json 路径假设错", "按 <code>ctx_fit_1b</code> 的结构找 <code>step*/ctxfit/summary.json</code>，"
+     "但 86 号的输出是 <code>step*/summary.json</code>（<code>ctxfit/</code> 是 1-b 那次的额外包装层）"
+     "→ 明明 31 场景全跑完、tgt=19.922，却判「产物缺失」。",
+     "50 号把 <code>--out</code> 当最终目录；路径以实际产物为准，不照抄另一批的结构"),
 ]
 
 # 官方 vs 自训配置对照
@@ -234,6 +257,8 @@ def build(d):
     b1 = agg(d["1b_curve"], 10000)
     c1 = agg(d["1c_curve"], 500)
     ev = d["1b_eval"]
+    aev = d.get("1a_eval", [])
+    ack = d.get("1a_ckpt", [])
     bk = d["buckets"]
     ws = d["warmstart"]
 
@@ -298,6 +323,45 @@ def build(d):
              '<div class="grid2">%s%s</div></div>'
              % (svg_line(c1, "psnr", title="训练 psnr（每 500 步均值）", color="#059669"),
                 svg_line(c1, "loss", title="训练 loss（每 500 步均值）", color="#dc2626")))
+
+    # ---- 2b. 1-a 全档评测 ----
+    if aev:
+        P.append("<h2>2b. 1-a 25 档评测（ctx6 口径，31 场景）</h2>")
+        P.append('<div class="card">%s' % svg_line(
+            [{"step": r["step"], "psnr": r["tgt_psnr"]} for r in aev], "psnr",
+            w=980, h=220,
+            title="tgt_psnr 随步数（峰值 100K = 19.9507，120K 回落到 19.9215）"))
+        P.append('<table><tr><th>step</th><th>tgt_psnr</th><th>ctx_psnr</th>'
+                 '<th>ctx−tgt</th><th>ge_ratio</th></tr>')
+        abest = max(aev, key=lambda r: r["tgt_psnr"])
+        for r in aev:
+            mark = ' <b class="good">← 峰值</b>' if r is abest else ""
+            gap = r.get("ctx_minus_tgt") or 0
+            ge = r.get("tgt_ge_ratio") or 0
+            warn = ' <b class="bad">⚠️ ctx≈tgt</b>' if gap <= 0.02 else ""
+            P.append('<tr><td>%d%s</td><td>%.4f</td><td>%.4f</td>'
+                     '<td class="%s">%.4f</td><td>%.4f%s</td></tr>'
+                     % (r["step"], mark, r["tgt_psnr"], r["ctx_psnr"],
+                        "bad" if gap <= 0.02 else "", gap, ge, warn))
+        P.append("</table>")
+        P.append('<div class="ok"><b>1-a 峰值 100K = 19.9507，120K = 19.9215（回落 −0.029）</b>'
+                 '——与历史记录「交付取 100K 而非训练终点」完全吻合。</div>')
+        P.append('<div class="flag"><b>🔴 前 40K 步几乎没学到东西</b>：'
+                 '<code>ctx−tgt ≤ 0.02</code> 的档位只有 4 个（5000 / 10000 / 12000 / '
+                 '<b>30000</b>），<b>全部在 40K 之前</b>。'
+                 '40K 后 <code>ctx−tgt</code> 单调升到 1.10、'
+                 '<code>ge_ratio</code> 从 0.04 升到 0.58。'
+                 '<code>ctx ≈ tgt</code> 说明模型此时<b>连输入视角都重建不好</b>'
+                 '（50 号判读：偏 A，瓶颈不在跨视角）。</div>')
+        P.append('<div class="flag"><b>30K 掉 2.17 dB 已排查，不是 ckpt 损坏</b>：'
+                 '25/25 份 ckpt 全部可加载、0 个键含 NaN/Inf、'
+                 '权重范数单调增长（22.21→22.50→22.79）、与相邻档距离对称、'
+                 '训练日志无 skip/非有限标记。'
+                 '⇒ 是<b>前 40K 步训练本身不稳定</b>的最后一个表现，不影响主线结论。</div>')
+        P.append('<div class="src">数据源：'
+                 '<code>/data/sata/00950754/ctx_fit_1a/step*/summary.json</code>'
+                 '（25 档，86 号产出）；ckpt 校验 '
+                 '<code>stage1_formal/ckpt_1a/*.pt</code>（25 份，0 损坏）</div></div>')
 
     # ---- 3. 1-b 全档评测 ----
     P.append("<h2>3. 1-b 17 档评测（服务器 50 号 ctx-fit 口径，31 场景）</h2>")
@@ -424,6 +488,14 @@ def build(d):
              '因此无法直接比对「我们的 1-b 85K」与「官方 1-b 85K」——'
              '而权重距离显示差距正是从 1-b 阶段拉开的。</div>')
     P.append("<h3>已知的反常现象</h3><ul>")
+    P.append("<li><b>1-a 与 1-b 都在 60K 后饱和</b>：1-a 峰值 100K=19.9507、"
+             "1-b 峰值 70K=21.1468，之后都单调回落。"
+             "而 1-c 换训练方式（联合训练 + DA3 + lr 降到 2e-5）后 5000 步涨 2.2457 dB，"
+             "是 1-b 末段效率的 <b>362 倍</b>。"
+             "⇒ <b>不是「训得慢」，是收敛到了错误的平台。</b></li>")
+    P.append("<li><b>1-a 前 40K 步几乎没学到东西</b>：<code>ctx−tgt ≤ 0.02</code> 的 4 个档位"
+             "全在 40K 前，<code>ge_ratio</code> 只有 0.04~0.20；"
+             "真正的学习发生在 40K~100K（占 120K 的 1/2）。</li>")
     P.append("<li><b>1-b 涨得慢</b>：从 1-a 120K（19.9215）到 1-b 85K（21.0845），"
              "85000 步只涨 <b>1.16 dB</b>；而 1-c 从 21.0845 到 23.3302，"
              "<b>只 5000 步就涨 2.2457 dB</b>（约 2 倍）。</li>")
@@ -442,7 +514,7 @@ def build(d):
     P.append("</div>")
 
     # ---- 10. bug ----
-    P.append("<h2>10. 本轮探针踩的 6 个 bug（教训）</h2>")
+    P.append("<h2>10. 本轮探针踩的 8 个 bug（教训）</h2>")
     P.append('<div class="card"><table><tr><th>bug</th><th>现象</th><th>修法</th></tr>')
     for name, phen, fix in BUGS:
         P.append('<tr><td><b>%s</b></td><td>%s</td><td>%s</td></tr>'
@@ -462,6 +534,12 @@ def build(d):
         P.append('<tr><td>%s</td><td><code>%s</code></td>'
                  '<td>%d 条，step %s..%s</td></tr>'
                  % (label, n["path"], n["n_rows"], n["step_min"], n["step_max"]))
+    P.append('<tr><td>1-a 25 档评测</td>'
+             '<td><code>/data/sata/00950754/ctx_fit_1a/step*/summary.json</code></td>'
+             '<td>25 档（86 号产出）</td></tr>')
+    P.append('<tr><td>1-a ckpt</td>'
+             '<td><code>/data/sata/00950754/stage1_formal/ckpt_1a/*.pt</code></td>'
+             '<td>25 份，<b>0 损坏</b></td></tr>')
     P.append('<tr><td>1-b 17 档评测</td>'
              '<td><code>/data/sata/00950754/ctx_fit_1b/step*/ctxfit/summary.json</code></td>'
              '<td>17 档</td></tr>')
@@ -479,6 +557,7 @@ def build(d):
              'stage1_224res.pt</code></td><td>step=5000，914 键</td></tr>')
     P.append("</table>")
     P.append('<div class="src">抓取脚本：<code>finesplat/84_collect_diag_data.py</code>；'
+             '1-a 评测：<code>finesplat/86_eval_1a_curve.sh</code>；'
              '本文件：<code>finesplat/85_make_diag_html.py</code></div>')
 
     P.append("</div></body></html>")

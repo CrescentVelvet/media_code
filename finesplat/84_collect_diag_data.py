@@ -121,8 +121,52 @@ def main() -> int:
     OUT["1b_eval"] = ev
     print("1b_eval    %6d 档" % len(ev))
 
-    # ---- 3. 1-b ckpt 完整性（只读顶层键，快）----
+    # ---- 2b. 1-a 全档 ctx-fit 评测（86 号产出）----
+    # ⚠️ summary.json 直接在 step 目录下，**不在 ctxfit/ 子目录**——
+    #    那是 ctx_fit_1b 那次的额外包装层（50 号把 --out 当最终目录）。
+    a_ev = []
+    for d in sorted(glob.glob("/data/sata/00950754/ctx_fit_1a/step*")):
+        sp = int(os.path.basename(d).replace("step", ""))
+        sj = os.path.join(d, "summary.json")
+        if not os.path.isfile(sj):
+            continue
+        j = json.load(open(sj, encoding="utf-8"))
+        if j.get("tgt_psnr_mean") is None:
+            continue
+        a_ev.append({"step": sp,
+                     "tgt_psnr": j.get("tgt_psnr_mean"),
+                     "ctx_psnr": j.get("ctx_psnr_mean"),
+                     "ctx_minus_tgt": j.get("ctx_minus_tgt_db"),
+                     "tgt_flat": j.get("tgt_flat_baseline"),
+                     "tgt_ge_ratio": j.get("tgt_ge_ratio"),
+                     "n_scenes": j.get("n_scenes"),
+                     "verdict": (j.get("verdict") or "")[:60],
+                     "ckpt_sha_partial": j.get("ckpt_sha256_partial", "")[:16]})
+    a_ev.sort(key=lambda r: r["step"])
+    OUT["1a_eval"] = a_ev
+    print("1a_eval    %6d 档" % len(a_ev))
+
+    # ---- 2c. 1-a ckpt 完整性（逐份 torch.load，25 份）----
+    # ⚠️ import torch 必须在**首次使用之前**；原本在 1-b 段才 import，
+    #    新增的 1-a 段在它前面 → 会 NameError。
     import torch
+    a_ck = []
+    for p in sorted(glob.glob(os.path.join(S, "ckpt_1a/ckpt_*.pt"))):
+        name = os.path.basename(p)
+        item = {"name": name, "size_gb": round(os.path.getsize(p) / 1e9, 2)}
+        try:
+            c = torch.load(p, map_location="cpu", weights_only=False)
+            item["ok"] = True
+            item["step"] = c.get("param_update_step")
+            item["last_lr"] = (c.get("lr_scheduler", {}).get("_last_lr") or [None])[0]
+        except Exception as e:
+            item["ok"] = False
+            item["err"] = "%s: %s" % (type(e).__name__, str(e)[:90])
+        a_ck.append(item)
+    OUT["1a_ckpt"] = a_ck
+    print("1a_ckpt    %6d 份，损坏 %d" % (len(a_ck), sum(1 for x in a_ck if not x["ok"])))
+
+    # ---- 3. 1-b ckpt 完整性（只读顶层键，快）----
     ck = []
     for p in sorted(glob.glob(os.path.join(S, "ckpt_1b/*.pt"))):
         name = os.path.basename(p)
