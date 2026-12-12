@@ -32,6 +32,9 @@
 #     PLOT_LOG          直接指定日志路径（优先于 PLOT_TARGET）
 #     PLOT_SMOOTH       平滑窗口（按记录数，默认 20≈400 步；0=只画原始线）
 #     PLOT_FULL         1 = 额外画分项 loss / lr / s-step（默认 0 只画 loss+psnr）
+#     PLOT_DIAG         1 = 训练健康诊断（默认 1；峰值/骤降/基线/l2 占比，纯文本）
+#     PLOT_TABLE        step↔psnr 配对表每 N 条取一条（默认 200；0=不打印）
+#     PLOT_BASELINE     均值填充基线 psnr（默认 13.45）
 #     PLOT_AUTO_INSTALL 缺 matplotlib 时自动装（默认 1）；0 = 只提示不装
 #     HISI_B200_PIP_INDEX  pip 源（默认清华，04_p 实测通）
 #     HISI_B200_OUT_DIR 与 14/15 号同一个变量，指定则直接用
@@ -232,6 +235,10 @@ hr
 #    unrecognized arguments。
 PLOT_SMOOTH="${PLOT_SMOOTH:-20}"
 PLOT_FULL="${PLOT_FULL:-0}"
+# 🔴 2026-12-12：诊断默认**开**（峰哥跑完没看到峰值就是因为薄壳没传 --diag）
+PLOT_DIAG="${PLOT_DIAG:-1}"
+PLOT_TABLE="${PLOT_TABLE:-200}"
+PLOT_BASELINE="${PLOT_BASELINE:-13.45}"
 PLOT_OUT="$OUT_DIR/curve_$(basename "$PLOT_LOG" .log).png"
 PLOT_CSV="$OUT_DIR/curve_$(basename "$PLOT_LOG" .log).csv"
 
@@ -239,12 +246,19 @@ echo "## 绘图"
 echo "  日志     : $PLOT_LOG"
 echo "  平滑窗口 : smooth=$PLOT_SMOOTH 条记录（≈ $((PLOT_SMOOTH * 20)) 步）；原始线总是会画"
 echo "  图内容   : loss + psnr 两张$([ "$PLOT_FULL" = "1" ] && echo '（+ 分项/lr/s-step）' || echo '')"
+echo "  健康诊断 : $([ "$PLOT_DIAG" = "1" ] && echo "开（峰值/骤降/基线/l2 占比）" || echo 关)"
+echo "  配对表   : $([ "${PLOT_TABLE:-0}" -gt 0 ] 2>/dev/null && echo "每 $PLOT_TABLE 条" || echo 关)"
+echo "  基线     : $PLOT_BASELINE dB（均值填充）"
 echo "  输出 png : $PLOT_OUT"
 echo "  输出 csv : $PLOT_CSV"
 echo
 
 _ARGS=(--out "$PLOT_OUT" --csv "$PLOT_CSV" --smooth "$PLOT_SMOOTH")
 [ "$PLOT_FULL" = "1" ] && _ARGS+=(--full)
+# 🔴 诊断与配对表：纯文本，缺 matplotlib 也能跑（--diag 不 import matplotlib）
+[ "$PLOT_DIAG" = "1" ] && _ARGS+=(--diag)
+[ "${PLOT_TABLE:-0}" -gt 0 ] 2>/dev/null && _ARGS+=(--table "$PLOT_TABLE")
+_ARGS+=(--baseline "$PLOT_BASELINE")
 python "$FS_DIR/16_plot_train_curve.py" "$PLOT_LOG" "${_ARGS[@]}" \
     || die "绘图失败（见上面输出）"
 
