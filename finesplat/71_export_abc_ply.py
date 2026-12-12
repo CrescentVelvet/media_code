@@ -125,6 +125,7 @@ def write_ply(path, xyz, rgb, alpha, scale, rot):
 def export_scene_ply(model, cfg, frames, scene_dir, in_idx, out_idx, dev,
                      in_res, tgt_res, ply_path, point_label):
     """跑一次 forward 拿 gaussians，写 PLY。返回统计 dict。"""
+    import numpy as np      # 放在函数开头：下面 load() 里就要用
     import torch
 
     # 复刻 70 号 render_scene 的归一化（保证与评测口径同坐标系）
@@ -147,10 +148,13 @@ def export_scene_ply(model, cfg, frames, scene_dir, in_idx, out_idx, dev,
             imgs.append(t)
             intr.append(k)
         return (torch.stack(imgs),
-                torch.from_numpy(np.array(intr, dtype=torch.float32)),
+                # 🔴 2026-12-12 修：原写 `dtype=torch.float32` —— numpy 不认
+                #    torch 的 dtype，抛 `TypeError: Cannot interpret
+                #    'torch.float32' as a data type`（18 号全部场景失败的原因）。
+                #    70 号第 458 行用的是 `np.float32`，这里抄错了。
+                torch.from_numpy(np.array(intr, dtype=np.float32)),
                 _w2c_stack_to_c2w([frames[i] for i in idx]))
 
-    import numpy as np
     im_in, kk_in, c2w_in = load(in_idx, in_res)
     im_out, kk_out, c2w_out = load(out_idx, tgt_res)
 
