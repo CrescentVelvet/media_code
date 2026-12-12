@@ -30,6 +30,10 @@ SRC_YAML="${SRC_YAML:-/data/sata/00950754/stage1_formal/yaml/1c.yaml}"
 PY="${PY:-/data/00950754/envs/twoxplat/bin/python}"
 OUT_ROOT="${OUT_ROOT:-/data/sata/00950754/probe_1c_buckets}"
 NPROC="${NPROC:-8}"
+# 只跑某几个变体（逗号分隔）。默认四个全跑。
+# 单跑某个用：ARMS=full bash 83_probe_1c_24v32v.sh
+# （2026-12-12 曾误用不存在的 ARMS 变量，导致四变体全重跑、白等 30 分钟。）
+ARMS="${ARMS:-baseline,b24,b32,full}"
 
 [ -f "$SRC_YAML" ] || { echo "❌ 缺 $SRC_YAML"; exit 1; }
 [ -x "$PY" ] || { echo "❌ 缺 python $PY"; exit 1; }
@@ -98,11 +102,16 @@ PYEOF
     echo "  $tag -> $y"
 }
 
-echo "🔧 生成变体 yaml"
-gen baseline "[6, 12]"       "[6, 6]"    "[4, 2]"
-gen b24      "[24]"          "[6]"       "[1]"
-gen b32      "[32]"          "[1]"       "[1]"
-gen full     "[6, 12, 24, 32]" "[6, 6, 6, 1]" "[4, 2, 1, 1]"
+echo "🔧 生成变体 yaml（ARMS=$ARMS）"
+_want() { echo ",$ARMS," | grep -q ",$1,"; }
+_want baseline && gen baseline "[6, 12]"       "[6, 6]"    "[4, 2]"
+_want b24      && gen b24      "[24]"          "[6]"       "[1]"
+_want b32      && gen b32      "[32]"          "[1]"       "[1]"
+_want full     && gen full     "[6, 12, 24, 32]" "[6, 6, 6, 1]" "[4, 2, 1, 1]"
+# ⚠️ 硬门：ARMS 里的变体必须有 yaml，否则训练会读到旧 yaml 得出错误结论
+for _t in $(echo "$ARMS" | tr ',' ' '); do
+    [ -f "$OUT_ROOT/1c_$_t.yaml" ] || { echo "❌ 缺 1c_$_t.yaml"; exit 1; }
+done
 
 echo
 echo "🔍 full 变体与官方逐项核对"
@@ -115,7 +124,7 @@ done
 
 cd "$REPO" || exit 1
 FAIL=0
-for TAG in baseline b24 b32 full; do
+for TAG in $(echo "$ARMS" | tr ',' ' '); do
     Y="$OUT_ROOT/1c_$TAG.yaml"
     LOG="$OUT_ROOT/${TAG}_${STEPS}.log"
     echo
@@ -165,8 +174,8 @@ for TAG in baseline b24 b32 full; do
 done
 
 echo
-echo "=== 汇总（$STEPS 步/变体）==="
-for TAG in baseline b24 b32 full; do
+echo "=== 汇总（$STEPS 步/变体，ARMS=$ARMS）==="
+for TAG in $(echo "$ARMS" | tr ',' ' '); do
     LOG="$OUT_ROOT/${TAG}_${STEPS}.log"
     [ -f "$LOG" ] || continue
     RC=$(grep -ciE "out of memory" "$LOG" 2>/dev/null || echo 0)
