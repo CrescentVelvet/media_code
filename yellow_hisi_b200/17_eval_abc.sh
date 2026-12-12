@@ -60,6 +60,7 @@
 #     ABC_EXTRA_STEPS   额外 C 类点的步数，逗号分隔（默认 "5000,10000"）
 #     ABC_EXTRA         完全自定义额外点："标签=路径,标签=路径"（优先于 STEPS）
 #     ABC_ONLY          只评某点：a / b / c / x0 / x1（逗号分隔；默认全评）
+#     ABC_POINT_ORDER   评测顺序（验证顺序污染用），例 "x0,x1,a,b,c"
 #     ABC_LIMIT         只评前 N 个场景（默认 0=全量；先小试再全量）
 #     ABC_OUT           结果 json 落点
 #     ABC_SHEET_DIR     拼图输出目录（默认 $OUT_DIR/sheets）
@@ -263,6 +264,8 @@ ARGS=(--repo "$REPO_2X"
 # 额外 C 类点（5K/10K 等），每个都是 `--ckpt-extra 标签=路径`
 [ ${#EXTRA_ARGS[@]} -gt 0 ] && ARGS+=("${EXTRA_ARGS[@]}")
 [ -n "$ABC_ONLY" ] && ARGS+=(--only "$ABC_ONLY")
+# 评测顺序（验证「顺序污染」用；留空 = 默认 a,b,c,x0,x1 即额外点排最后）
+[ -n "${ABC_POINT_ORDER:-}" ] && ARGS+=(--point-order "$ABC_POINT_ORDER")
 [ "$ABC_LIMIT" != "0" ] && ARGS+=(--limit "$ABC_LIMIT")
 
 python "$FS_DIR/70_eval_abc_dl3dv.py" "${ARGS[@]}" || die "70 号评测失败（见上面输出）"
