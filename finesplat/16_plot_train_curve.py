@@ -92,6 +92,96 @@ def parse(path):
     return rows
 
 
+def diagnose(rows, baseline: float = 13.45):
+    """训练健康诊断（纯文本，不依赖 matplotlib）—— 2026-12-12 峰哥加。
+
+    回答四个问题：
+      ① psnr 峰值在哪一步？之后掉了多少？
+      ② 有没有**骤降点**（相邻记录 Δpsnr 远小于均值）→ 定位发散起点
+      ③ psnr 是否**跌破均值填充基线**（低于它 = 比输出常数还差）
+      ④ loss 的 l2 分量占比怎么变（l2 暴涨 = 颜色/亮度整体偏移）
+
+    baseline: 均值填充基线 psnr（历史实测 13.45，31 场景）。
+    """
+    import math
+
+    pts = [(r["step"], r["vals"]["psnr"]) for r in rows if "psnr" in r["vals"]]
+    if len(pts) < 2:
+        print("⚠️ psnr 记录不足 2 条，无法诊断")
+        return
+
+    steps = [p[0] for p in pts]
+    ps = [p[1] for p in pts]
+    n = len(pts)
+
+    print("")
+    print("=" * 78)
+    print("训练健康诊断")
+    print("=" * 78)
+    print(f"  记录数: {n}   step {steps[0]} → {steps[-1]}")
+
+    # ① 峰值与谷值
+    i_max = max(range(n), key=lambda i: ps[i])
+    i_min = min(range(n), key=lambda i: ps[i])
+    print(f"  峰值 psnr {ps[i_max]:.4f} @ step {steps[i_max]}")
+    print(f"  谷值 psnr {ps[i_min]:.4f} @ step {steps[i_min]}")
+    print(f"  末值 psnr {ps[-1]:.4f} @ step {steps[-1]}")
+    drop = ps[i_max] - ps[-1]
+    print(f"  峰→末 跌幅 {drop:+.4f} dB"
+          + ("  🔴 **发散**" if drop > 3.0 else ""))
+
+    # ② 骤降点
+    deltas = [(steps[i + 1] - steps[i], ps[i + 1] - ps[i]) for i in range(n - 1)]
+    if deltas:
+        worst = min(deltas, key=lambda d: d[1])
+        mean_d = sum(d[1] for d in deltas) / len(deltas)
+        print(f"  最大单次降幅 {worst[1]:+.4f} dB（间隔 {worst[0]} 步），"
+              f"平均 Δ {mean_d:+.4f}")
+        # 骤降判据：降幅 > 3×|平均| 且 > 2 dB
+        if worst[1] < -2.0 and abs(worst[1]) > 3 * abs(mean_d) + 1e-9:
+            print(f"    🔴 **检测到骤降** —— 发散可能始于 step {steps[deltas.index(worst)]}")
+        else:
+            print("    ✅ 未见明显骤降（变化是渐进的）")
+
+    # ③ 基线对比（末值贴基线 = collapse；低于基线 = 比输出常数还差）
+    below = sum(1 for v in ps if v < baseline)
+    near = ps[-1] < baseline + 0.5
+    print(f"  均值填充基线 {baseline} dB：{below}/{n} 条记录**低于**它")
+    if near:
+        print(f"    🔴 末值 {ps[-1]:.4f} 距基线仅 {ps[-1]-baseline:+.2f} dB"
+              f" → **输出接近均值色（collapse）**，渲染图会全灰")
+    elif below:
+        print(f"    🔴 有 {below} 条记录**低于**基线 → 比输出常数还差")
+    else:
+        print(f"    ✅ 末值高出基线 {ps[-1]-baseline:+.2f} dB")
+
+    # ④ l2 占比
+    pairs = [(r["vals"]["loss"], r["vals"]["l2_loss"]) for r in rows
+             if "loss" in r["vals"] and "l2_loss" in r["vals"]]
+    if pairs:
+        l0, l1 = pairs[0], pairs[-1]
+        r0 = l0[1] / l0[0] if l0[0] else float("nan")
+        r1 = l1[1] / l1[0] if l1[0] else float("nan")
+        print(f"  l2 占 loss 比: 首 {r0:.1%} → 末 {r1:.1%}"
+              + ("  🔴 l2 占比暴涨（颜色/亮度整体偏移）" if r1 > r0 * 1.5 else ""))
+        print(f"  l2 绝对值: 首 {l0[1]:.6f} → 末 {l1[1]:.6f}"
+              + (f"（×{l1[1]/l0[1]:.2f}）" if l0[1] else ""))
+
+    # ⑤ grad_norm 盲区提醒
+    if not any("grad_norm" in r["vals"] for r in rows):
+        print("  ⚠️ 日志里**没有 grad_norm** —— 官方 log_to_console 只打 loss_dict，")
+        print("     grad_norm 只进 wandb（training_utils.py:319-343）。")
+        print("     要看梯度范数需查 wandb offline 目录，或给补丁加打印。")
+
+    # ⑥ 建议
+    print("")
+    print("  读法：")
+    print("    · 峰→末跌幅 > 3 dB → 训练中期发散（lr 相对有效 batch 过大是首要嫌疑）")
+    print("    · 末值 ≈ 基线 → collapse 成均值色；此时渲染图会全灰")
+    print("    · 渐变下滑而非骤降 → 可能是模型在「遗忘」迁移权重")
+    print("")
+
+
 # 主指标（loss 侧降、psnr 侧升），画在第一张图
 # 🔴 2026-12-12 峰哥反馈「三个框、每框多条线，太复杂」→
 #    拆成 **每张图一个量纲组**，不再混在一张图里：
@@ -157,6 +247,12 @@ def main():
                          "设 0 则只画原始线。原始线永远会画（淡蓝细线）")
     ap.add_argument("--full", action="store_true",
                     help="额外画分项 loss / lr / s-step（默认只画 loss + psnr 两张）")
+    ap.add_argument("--diag", action="store_true",
+                    help="只跑健康诊断（纯文本，不出图、不依赖 matplotlib）")
+    ap.add_argument("--baseline", type=float, default=13.45,
+                    help="均值填充基线 psnr（默认 13.45，历史 31 场景实测）")
+    ap.add_argument("--table", type=int, default=0,
+                    help="额外打印 step↔psnr 配对表，每 N 条取一条（0=不打印）")
     args = ap.parse_args()
 
     if not os.path.isfile(args.log):
@@ -171,6 +267,25 @@ def main():
 
     steps = [r["step"] for r in rows]
     print(f"✅ 解析到 {len(rows)} 条记录，step {steps[0]} → {steps[-1]}")
+
+    # ── step↔psnr 配对表（定位峰值/骤降在哪一步）──
+    if args.table:
+        pts = [(r["step"], r["vals"].get("psnr"), r["vals"].get("loss"))
+               for r in rows if "psnr" in r["vals"]]
+        print("")
+        print(f"  step ↔ psnr/loss 配对表（每 {args.table} 条取一条）：")
+        print(f"  {'step':>8s} {'psnr':>10s} {'loss':>10s}")
+        for i in range(0, len(pts), max(args.table, 1)):
+            st, pv, lv = pts[i]
+            print(f"  {st:>8d} {pv:>10.4f} "
+                  + (f"{lv:>10.6f}" if lv is not None else f"{'-':>10s}"))
+        print("")
+
+    # ── 健康诊断（纯文本）──
+    if args.diag:
+        diagnose(rows, args.baseline)
+        if not args.out and not args.csv:
+            return 0
 
     # 统计有哪些键
     all_keys = set()
