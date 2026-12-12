@@ -49,6 +49,16 @@ HISI_B200_BATCH=2 HISI_B200_GPUS=3,4,5,6 \
   bash 15_formal_85k.sh
 ```
 
+```bash
+# 画训练曲线（自动找最新日志；训练中也能跑）
+bash 16_plot_curve.sh
+```
+
+```bash
+# 画 14 号冒烟的曲线
+PLOT_TARGET=smoke bash 16_plot_curve.sh
+```
+
 > ✅ **输出按卡数与 batch 自动隔离**（2026-12-11 补）：
 >
 > | 产物 | 路径 | 原实现 |
