@@ -659,7 +659,21 @@ def main() -> int:
         _want = {x.strip().lower() for x in args.only.split(",") if x.strip()}
         points = {k: v for k, v in points.items() if k in _want}
 
-    # 🔴 2026-12-12 按 --point-order 重排评测顺序（验证顺序污染）
+    # 🔴 2026-12-12 峰哥实测：**默认顺序 a,b,c,x0,x1 会让 5K/10K 的 heldout
+    #    渲染视角错**（self 正常）；**换成 x0,x1,a,b,c 后全部正常**。
+    #    → 顺序依赖 = 存在未定位的跨点状态污染（已排除：load_frames 缓存、
+    #      官方模块级可变状态、_w2c_stack_to_c2w/_build_avg_camera_frame 副作用、
+    #      PROPE KV cache 未被调用）。
+    #    ⚠️ 这里改的是**默认顺序**（让默认即安全），**不是根因修复**。
+    #    根因未定位前，任何顺序变更都可能再次触发 —— 长期方案是每点独立子进程。
+    if not args.point_order:
+        _extras = sorted(k for k in points if k.startswith("x"))
+        if _extras:
+            _rest = [k for k in points if not k.startswith("x")]
+            points = {k: points[k] for k in (_extras + _rest)}
+            log(f"  🔀 默认顺序（额外点优先，已验证安全）: {list(points.keys())}")
+
+    # 按 --point-order 显式重排（覆盖默认）
     if args.point_order:
         _ord = [x.strip().lower() for x in args.point_order.split(",") if x.strip()]
         _unknown = [x for x in _ord if x not in points]
@@ -736,6 +750,16 @@ def main() -> int:
                     m["in_idx"] = in_idx
                     m["out_idx"] = out_idx
                     per_scene[scene_name] = m
+                    # 🔴 2026-12-12 峰哥关键线索：**self 正常、heldout 视角错**。
+                    #    self 时 out_idx == in_idx → 即使渲染错用了输入相机也看不出；
+                    #    heldout 时两者必须不同，否则评的不是"泛化"而是自重建。
+                    #    这里**硬断言**两者不相交，不相交才算真 heldout。
+                    if mode == "heldout":
+                        _ov = set(in_idx) & set(out_idx)
+                        if _ov:
+                            raise RuntimeError(
+                                f"{scene_name} heldout 口径下 out_idx 与 in_idx "
+                                f"有交集 {sorted(_ov)} —— 评的不是留出视角！")
                     # 🔴 2026-12-12 峰哥报「5K/10K 渲染图**角度错了**」（40K 正常）。
                     #    逐点核对**帧索引与视角数**是否真的相同 —— 若不同，
                     #    拼图里各格取的第 view_idx 个视角就不是同一个视角（=角度错）。
