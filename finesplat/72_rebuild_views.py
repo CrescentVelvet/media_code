@@ -78,6 +78,8 @@ def main():
     ap.add_argument("--num-target", type=int, default=10)
     ap.add_argument("--seed", type=int, default=777)
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--ply", action="store_true",
+                    help="同时导出高斯点云 PLY（复用 71 号 export_scene_ply）")
     args = ap.parse_args()
 
     import torch
@@ -111,6 +113,13 @@ def main():
                                         args.in_res, False, dev)
     miss = info.get("missing") if isinstance(info, dict) else None
     log(f"  ✅ 模型就绪（missing keys: {len(miss) if miss else 0}）")
+
+    sc71 = None
+    if args.ply:
+        sc71 = _import_file("_sc71", os.path.join(SCRIPT_DIR,
+                                                  "71_export_abc_ply.py"))
+        model._want_gaussians = True   # 薄壳按需挂 gaussians（71 号同款）
+        log("  ✅ PLY 导出已启用（_want_gaussians=True）")
 
     cam_jsons = sorted(glob.glob(os.path.expanduser(args.scenes_glob)))[: args.n_scenes]
     if not cam_jsons:
@@ -160,6 +169,35 @@ def main():
                  "overlap_strict": overlap_str,
                  "views": {}}
 
+        # ⚠️ 帧数不足警告（海思 10 帧场景必然触发）：
+        #    窗口 (40,75) 需 ≥41 帧；strict 真留出需 ≥19 帧。
+        if n_total < 41:
+            log(f"  ⚠️ 场景仅 {n_total} 帧 < 窗口下界 41 → 窗口被压缩，"
+                f"**与训练分布 (40,75) 不可比**")
+            log(f"     后果：official 下 target 必然 ⊆ input（无真留出），"
+                f"self/official 都只能验证「模型没坏」，验证不了几何作弊")
+            entry["window_compressed"] = True
+        if n_total < 19:
+            log(f"  ⚠️ {n_total} 帧 < 19 → strict 真留出**不可用**（本次诊断核心信号缺失）")
+            entry["strict_unavailable"] = True
+
+        # ── PLY 导出（用 self 视角那批高斯：输入 10 帧的全部高斯）──
+        if sc71 is not None:
+            ply_path = os.path.join(args.out, f"{args.label}_{sname[:16]}.ply")
+            try:
+                st = sc71.export_scene_ply(model, cfg, frames, scene_dir,
+                                            in_self, out_self, dev,
+                                            args.in_res, args.tgt_res,
+                                            ply_path, args.label or "rebuild")
+                entry["ply"] = ply_path
+                if isinstance(st, dict):
+                    entry["ply_stats"] = {k: (str(v)[:120] if not isinstance(
+                        v, (int, float, str, bool, type(None))) else v)
+                        for k, v in st.items()}
+                log(f"  📦 PLY: {ply_path}")
+            except Exception as e:
+                log(f"  ❌ PLY 导出失败: {type(e).__name__}: {e}")
+
         renders = {}
         for vname, (in_idx, out_idx) in [
             ("self", (in_self, out_self)),
@@ -202,13 +240,18 @@ def main():
                 f"（{n_v} 视角逐帧: {per[0]:.2f} … {per[-1]:.2f}）")
 
         # ── 出 2×2 拼图（GT / self / official / strict）──
+        # 🔴 2026-12-12 修：GT 原只从 renders["self"] 取 —— self 渲染失败（如
+        #    首次触发 gsplat JIT 编译缺 gcc）时整张图都不出，即使 official 成功。
+        #    改为从任一可用视角取 GT（三类视角的 GT 都是同一批 target 帧）。
         try:
             from PIL import Image
             tiles = []
-            g = renders["self"][1] if "self" in renders else None
+            g = None
             for vname in ("self", "official", "strict"):
                 if vname in renders:
                     tiles.append((vname, renders[vname][0]))
+                    if g is None:
+                        g = renders[vname][1]
             if g is not None and tiles:
                 h, w = g.shape[:2]
                 canvas = np.zeros((h * 2, w * 2, 3), dtype=np.float32)
@@ -240,6 +283,11 @@ def main():
     log("")
     log("⚠️ 判读：self 高而 strict 明显低 = 自重建作弊几何已发生（高斯贴输入相机）。")
     log("   self 高 + strict 也高 = 几何健康。strict 低但 self 也低 = 模型整体能力不足。")
+    if any(s.get("window_compressed") for s in all_metrics["scenes"]):
+        log("")
+        log("🔴 本次含帧数不足场景（窗口被压缩）：self/official 数字**与训练分布不可比**，")
+        log("   且无 strict → 只能验证「模型没坏」，**不能**判断几何作弊。")
+        log("   要判决作弊几何，必须在帧数 ≥41 的场景上跑（黄区 dl3dv_960_fs）。")
 
     mpath = os.path.join(args.out, f"metrics_{args.label}.json")
     with open(mpath, "w", encoding="utf-8", newline="\n") as f:
