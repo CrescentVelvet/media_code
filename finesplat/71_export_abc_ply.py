@@ -227,6 +227,8 @@ def export_scene_ply(model, cfg, frames, scene_dir, in_idx, out_idx, dev,
     alpha_stat = torch.sigmoid(opacity_logit)
     scale_stat = torch.exp(scale_log)
 
+    geo = _geometry_report(xyz, scale_stat, alpha_stat, in_n[:, :3, 3])
+
     n = xyz.shape[0]
     sz = write_ply(ply_path,
                    xyz.float().cpu().numpy(),
@@ -235,7 +237,7 @@ def export_scene_ply(model, cfg, frames, scene_dir, in_idx, out_idx, dev,
                    scale_log.float().cpu().numpy(),
                    rot.float().cpu().numpy(),
                    f_rest.float().cpu().numpy() if f_rest is not None else None)
-    return {
+    out = {
         "n_points": int(n),
         "bytes": int(sz),
         "scale_mean": float(scale_stat.mean()),
@@ -243,6 +245,64 @@ def export_scene_ply(model, cfg, frames, scene_dir, in_idx, out_idx, dev,
         "xyz_min": [float(v) for v in xyz.min(0).values],
         "xyz_max": [float(v) for v in xyz.max(0).values],
     }
+    out.update(geo)
+    return out
+
+
+def _geometry_report(xyz, scale_true, alpha, cam_centers):
+    """几何健康诊断（只读统计，不改 PLY）。
+
+    🔴 2026-12-12 新增：峰哥报「17 号渲染 30dB 正常，但 18 号导出的 PLY 在
+    SuperSplat 里只有几片漂浮高斯、转不出可观测视角」。
+
+    为什么要加（机理已在源码核过）：
+      · 渲染器 `src/model/gaussians.py` 对 xyz **不做任何变换** → 导出的点就是
+        渲染用的点，几何在**输入视角**上成立。
+      · `src/model/loss.py:186-257` **没有深度监督**；飞点在自己的视角上投影
+        是亚像素（px = scale_true·fx/dist，dist=50 时约 0.0075px）→ 对 L2 贡献
+        ≈0 → 梯度≈0 → **永远不会被优化掉**。这是退化解，不是导出 bug。
+      · `max_dist=500`（exp448 yaml:84）+ 场景半径≈1 → 正确几何要求 depth logit
+        落在 −6.9~−5.1 的窄带，偏大即飞到几十倍半径。
+
+    判读（`frac_far` 是核心指标）：
+      · frac_far(r>5) 接近 0 → 几何健康，PLY 的"几片"是查看器取景问题
+      · frac_far(r>5) 显著（>5%）→ **退化解坐实**：大量高斯堆在场景外，
+        包围盒被撑大 → SuperSplat 按包围盒取景，真实几何缩成中心一个点。
+    """
+    import numpy as np
+    import torch
+
+    p = xyz.detach().float()
+    r = p.norm(dim=1)                        # 到归一化系原点的距离
+    c = cam_centers.detach().float().to(p.device)
+
+    rep = {}
+    rep["r_p50"] = float(r.median())
+    rep["r_p90"] = float(torch.quantile(r, 0.90))
+    rep["r_p99"] = float(torch.quantile(r, 0.99))
+    rep["r_max"] = float(r.max())
+    rep["bbox_diag"] = float((p.max(0).values - p.min(0).values).norm())
+    for thr in (2.0, 5.0, 20.0):
+        rep["frac_far_r%g" % thr] = float((r > thr).float().mean())
+
+    # 可见性：投影半径（像素）。fx 用 448 输入的量级 372 做估计，只作量级判读。
+    # 亚像素（<0.05px）的高斯在训练视角上贡献≈0 → 不受惩罚 → 不会被优化掉。
+    px = scale_true.detach().float().mean(dim=1) * 372.0 / r.clamp_min(1e-6)
+    rep["proj_px_p50"] = float(px.median())
+    rep["frac_subpixel"] = float((px < 0.05).float().mean())
+
+    # 每视角分层：gaussians 按 (v, ...) 排布，V 等分。若点数不能整除则跳过。
+    n = p.shape[0]
+    for v in (10, 6, 12, 24, 32):
+        if n % v == 0:
+            per = n // v
+            rr = r.reshape(v, per)
+            rep["per_view_r_med"] = [float(x) for x in rr.median(dim=1).values]
+            rep["per_view_frac_far_r5"] = [
+                float(x) for x in (rr > 5.0).float().mean(dim=1)]
+            break
+    rep["n_cams"] = int(c.shape[0])
+    return rep
 
 
 def main() -> int:
@@ -352,6 +412,20 @@ def main() -> int:
                 log(f"    ✅ {scene_name}: {st['n_points']:,} 点 "
                     f"{st['bytes']/1e6:.1f} MB  scale均值 {st['scale_mean']:.5f} "
                     f"alpha均值 {st['alpha_mean']:.3f}")
+                # 🔴 几何健康（判「几片漂浮」到底是导出问题还是退化解）
+                log(f"       半径 r: p50 {st['r_p50']:.3f} p90 {st['r_p90']:.3f} "
+                    f"p99 {st['r_p99']:.3f} max {st['r_max']:.1f} | "
+                    f"包围盒对角 {st['bbox_diag']:.1f}")
+                log(f"       场景外占比: r>2 {st['frac_far_r2']*100:.2f}%  "
+                    f"r>5 {st['frac_far_r5']*100:.2f}%  r>20 {st['frac_far_r20']*100:.2f}%  "
+                    f"| 亚像素高斯 {st['frac_subpixel']*100:.2f}%")
+                if "per_view_r_med" in st:
+                    pv = st["per_view_r_med"]
+                    pf = st["per_view_frac_far_r5"]
+                    log(f"       逐视角 r 中位数: "
+                        + " ".join(f"{v:.2f}" for v in pv))
+                    log(f"       逐视角 r>5 占比: "
+                        + " ".join(f"{v*100:.1f}%" for v in pf))
             except Exception as e:
                 n_fail += 1
                 log(f"    ⚠️ {scene_name} 失败: {type(e).__name__}: {e}")
@@ -381,13 +455,42 @@ def main() -> int:
         npts = [v["n_points"] for v in ok]
         log(f"  {pname} ({points[pname]['label']}): "
             f"{len(ok)}/{len(per)} 场景，点数 min {min(npts):,} / max {max(npts):,}")
+        # 🔴 几何健康汇总（把这一段贴回给 AI 就能定论）
+        far5 = [v["frac_far_r5"] for v in ok]
+        sub = [v["frac_subpixel"] for v in ok]
+        rmax = [v["r_max"] for v in ok]
+        r99 = [v["r_p99"] for v in ok]
+        log(f"      场景外(r>5)占比 均值 {sum(far5)/len(far5)*100:.2f}%  "
+            f"最大 {max(far5)*100:.2f}%")
+        log(f"      亚像素高斯占比  均值 {sum(sub)/len(sub)*100:.2f}%  "
+            f"最大 {max(sub)*100:.2f}%")
+        log(f"      r_p99 均值 {sum(r99)/len(r99):.2f}   r_max 最大 {max(rmax):.1f}")
+        _verdict = _geometry_verdict(sum(far5) / len(far5), sum(sub) / len(sub))
+        log(f"      判定: {_verdict}")
     log("")
     log(f"  PLY 根目录: {args.ply_dir}")
     log("  🔴 保密：这些 PLY 含场景几何，**留在黄区本地，不要上传/不要入库**")
     log("  ⚠️ 颜色是 SH DC 项近似（无方向），看形状可靠、看颜色细节不准")
-    log("  ⚠️ 尺度已 exp（与 3DGS 官方导出的 log-scale 不同），")
-    log("     SuperSplat 类查看器尺度/颜色可能异常 → 用 CloudCompare / MeshLab 看几何")
+    log("  ⚠️ 判读要点（别用「17 号渲染 30dB」当几何正常的证据）：")
+    log("     · 渲染器对 xyz 零变换 → 导出的点就是渲染用的点；几何只在**输入视角**成立")
+    log("     · loss.py:186-257 无深度监督 → 亚像素飞点梯度≈0，**永远优化不掉**")
+    log("     · 包围盒被飞点撑大 → SuperSplat 按包围盒取景，真实几何缩成中心一点")
+    log("     · 训练是纯自重建（target≡input，159/159 实测）→ 跨视角一致性压力为零")
     return 0 if n_ok else 2
+
+
+def _geometry_verdict(frac_far5: float, frac_subpixel: float) -> str:
+    """按场景外占比与亚像素占比给一句可判读的结论。"""
+    if frac_far5 < 0.01 and frac_subpixel < 0.01:
+        return ("✅ 几何健康（场景外/亚像素均 <1%）——"
+                "SuperSplat 里的「几片」是查看器取景/缩放问题，不是模型退化")
+    if frac_far5 >= 0.05:
+        return (f"🔴 退化解坐实：{frac_far5*100:.1f}% 高斯堆在 r>5（场景半径≈1），"
+                f"包围盒被撑大 → 真实几何在 SuperSplat 里缩成一点。"
+                f"根因是无深度监督 + 纯自重建，**不是导出 bug**")
+    return (f"⚠️ 轻中度漂浮：场景外 {frac_far5*100:.2f}% / "
+            f"亚像素 {frac_subpixel*100:.2f}%，介于健康与退化之间，"
+            f"建议加 --heldout-mode strict 复测")
 
 
 if __name__ == "__main__":
