@@ -259,9 +259,9 @@ def main():
         sys.exit(f"❌ slidep create 失败：{r.stdout}\n{r.stderr}")
 
     for need in ("fig_periodic_curve.png", "fig_evidence_grid.png",
-                 "fig_mechanism.png"):
+                 "fig_mechanism.png", "fig_overlap_mechanism.png"):
         if not (fig / need).is_file():
-            sys.exit(f"❌ 缺插图 {fig / need}（先跑 74_make_periodic_evidence.py）")
+            sys.exit(f"❌ 缺插图 {fig / need}（先跑 74/76 号出图脚本）")
 
     pages = [
         ("p01_cover", build_cover(st)),
@@ -269,8 +269,9 @@ def main():
         ("p03_curve", build_full_image(str(fig / "fig_periodic_curve.png"))),
         ("p04_grid", build_full_image(str(fig / "fig_evidence_grid.png"))),
         ("p05_mechanism", build_full_image(str(fig / "fig_mechanism.png"))),
-        ("p06_video", build_video_page()),
-        ("p07_caveat", build_caveat()),
+        ("p06_overlap", build_full_image(str(fig / "fig_overlap_mechanism.png"))),
+        ("p07_video", build_video_page()),
+        ("p08_caveat", build_caveat()),
     ]
     for name, dsl in pages:
         p = work / f"{name}.slide"
