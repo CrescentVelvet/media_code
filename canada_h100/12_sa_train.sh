@@ -25,7 +25,23 @@ need_login_node() {
     fi
 }
 
+# Slurm 是否可用。控制器挂掉时 sinfo/squeue/sbatch 都会返回非 0
+# （实测报 "Could not establish a configuration source"，DNS SRV 解析失败）。
+# 2026-12-13 实测：Slurm 停用期间 start 直接失败，ls/stop/tail 也全部失效。
+slurm_ok() {
+    timeout 15 sinfo >/dev/null 2>&1
+}
+
+# 无 Slurm 时用 12a 入口起的那批进程（torchrun 起的 8 个 rank + 启动器）。
+# 末尾补 `|| true`：无匹配时 grep 返回 1，在 set -e 下会直接终止整个脚本
+# （实测 ls/stop 变成 rc=1 且无输出）。
+local_procs() {
+    { ps -eo pid,etime,args 2>/dev/null \
+        | grep "10_sa_train.py" | grep -v grep; } || true
+}
+
 my_jobs() {
+    slurm_ok || return 0
     squeue -a -u "$(whoami)" -h -o '%i|%P|%j|%T|%M|%D|%R|%b' 2>/dev/null \
         | awk -F'|' '$3=="sa_train"'
 }
@@ -39,6 +55,45 @@ cmd_start() {
         *)  t=$(printf "%02d:00:00" "$hours") ;;
     esac
     need_login_node
+
+    # Slurm 停用 → 自动降级到无 Slurm 入口，不再让 sbatch 直接失败。
+    if ! slurm_ok; then
+        echo "⚠️ Slurm 不可用（sinfo 无响应），降级为直接 torchrun 启动"
+        echo "   时限参数 $hours 在此模式下不生效——由 --iters 控制收尾。"
+        local nproc
+        nproc="$(local_procs | wc -l)"
+        if [ "$nproc" -gt 0 ]; then
+            echo "已有 $nproc 个训练进程在跑，先停掉：$0 stop"
+            exit 1
+        fi
+        local gpu_list
+        gpu_list="$(seq -s, 0 $((gpus - 1)))"
+        echo "直接启动: gpus=$gpu_list scope=$scope iters=${SA_ITERS:-250000}"
+        # setsid：SSH 断开时的 SIGHUP 不会带走训练
+        # （2026-12-11 那次 25 万步跑到 57931 步就被信号杀掉）。
+        local stamp log rundir
+        stamp="$(date +%Y%m%d_%H%M%S)"
+        log="/tmp/sa_train_${stamp}.log"
+        rundir="${SA_RUNDIR:-/data/00950754/runs/sa_train/run_${stamp}}"
+        SA_SCRIPT_DIR="$SCRIPT_DIR" SA_SCOPE="$scope" \
+        setsid nohup "$SCRIPT_DIR/12a_sa_train_noslurm.sh" \
+            --gpus "$gpu_list" --iters "${SA_ITERS:-250000}" \
+            --train-scope "$scope" --rundir "$rundir" \
+            > "$log" 2>&1 < /dev/null &
+        sleep 20
+        nproc="$(local_procs | wc -l)"
+        if [ "$nproc" -gt 0 ]; then
+            echo "✅ 已启动 $nproc 个进程（脱离 SSH 会话）"
+            echo "  💾 rundir: $rundir"
+            echo "  📄 日志  : $log"
+            echo "  📊 进度  : grep 'step ' $log | tail -8"
+        else
+            echo "❌ 20 秒内没看到训练进程，启动日志："
+            tail -20 "$log" 2>&1
+            exit 1
+        fi
+        return 0
+    fi
 
     if [ -n "$(my_jobs)" ]; then
         echo "已有训练任务，先停掉再提交："
@@ -85,6 +140,18 @@ cmd_scene() {
 }
 
 cmd_ls() {
+    if ! slurm_ok; then
+        echo "⚠️ Slurm 不可用，只显示直接启动的进程"
+        local out
+        out="$(local_procs)"
+        if [ -z "$out" ]; then
+            echo "没有训练进程。"
+            return 0
+        fi
+        printf '%-9s %-10s %s\n' PID RUNTIME CMD
+        echo "$out" | awk '{printf "%-9s %-10s %s\n", $1, $2, "10_sa_train.py …"}'
+        return 0
+    fi
     local out
     out="$(my_jobs)"
     if [ -z "$out" ]; then
@@ -99,6 +166,25 @@ cmd_ls() {
 cmd_stop() {
     local job="${1:-}"
     need_login_node
+    if ! slurm_ok; then
+        local pids
+        pids="$(local_procs | awk '{print $1}')"
+        if [ -z "$pids" ]; then echo "没有可停的训练进程。"; return 0; fi
+        echo "停止（直接启动的进程）: $(echo $pids | tr '\n' ' ')"
+        # SIGTERM 让 rank 有机会落盘；torchrun 收到后会带走子进程
+        kill $pids 2>/dev/null
+        sleep 5
+        local left
+        left="$(local_procs | wc -l)"
+        if [ "$left" -gt 0 ]; then
+            echo "⚠️ 还有 $left 个进程没退，强制结束"
+            local_procs | awk '{print $1}' | xargs -r kill -9 2>/dev/null
+            sleep 3
+        fi
+        echo "剩余进程: $(local_procs | wc -l)（应为 0）"
+        echo "说明：只结束 10_sa_train.py 进程，不碰其它任何进程。"
+        return 0
+    fi
     if [ -z "$job" ]; then
         local ids
         ids="$(my_jobs | awk -F'|' '{print $1}' | tr '\n' ' ')"
@@ -113,6 +199,15 @@ cmd_stop() {
 
 cmd_tail() {
     local job="${1:-}"
+    if ! slurm_ok; then
+        # 直接启动时没有 jobid，日志在 /tmp/sa_train_<时间戳>.log
+        local f
+        f="$(ls -t /tmp/sa_train_*.log 2>/dev/null | head -1)"
+        [ -n "$f" ] || { echo "没有找到直接启动的日志（/tmp/sa_train_*.log）"; exit 1; }
+        echo "=== tail -f $f （Ctrl-C 退出，不会杀掉训练）==="
+        tail -f "$f"
+        return 0
+    fi
     if [ -z "$job" ]; then
         job="$(my_jobs | awk -F'|' '{print $1}' | head -1)"
     fi
@@ -135,7 +230,8 @@ cmd_stat() {
 cmd_metrics() {
     local d="${1:-}"
     if [ -z "$d" ]; then
-        d="$(ls -dt "$RUNS"/job_* 2>/dev/null | head -1)"
+        # Slurm 作业是 job_*，直接启动是 run_*，两种都要能默认找到最新的
+        d="$(ls -dt "$RUNS"/job_* "$RUNS"/run_* 2>/dev/null | head -1)"
     fi
     [ -n "$d" ] && [ -d "$d" ] || { echo "没有 run 目录（$RUNS）"; exit 1; }
     echo "=== $d ==="
