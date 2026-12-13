@@ -245,6 +245,15 @@ img = rgb + (1.0 - alpha) * 1.0    # 手工合成
 
 补一个全局观察：三方 alpha 均值为 海思 **0.9998** / 原版 **0.9539** / 448 **0.9813**。448 不仅 PSNR 高，**覆盖率也更接近海思** —— 说明 448 的增益不只是「分辨率高所以细节多」，还包含「生成的高斯更少落空」。这两件事在报告里应分开说。
 
+🔴 **2026-12-13 提醒：自己导出的 PLY 算 alpha 前先确认 opacity 口径。**
+本节上面三个数来自**海思/官方 PLY**（标准 logit 语义，`sigmoid(opacity)` 即可），不受影响。
+但用 `finesplat/71_export_abc_ply.py` 从 2Xplat ckpt 导出的 PLY，opacity 是
+**SH 系数**，native 渲染链路为 `sigmoid(C0 × opacity)`（`model.py:997-1000`，
+SH 即使 0 阶也乘 DC 常数 C0=0.282095）。71 号曾漏乘 C0 → alpha 低估 2~16000 倍
+（logit=−8.25 时 0.0889 vs 0.00026，差 340×）→ PLY 渲染发白。**已在 892e77f 修复**。
+判据：同一 ckpt 的 native forward 渲染 std 应与 PLY 渲染 std 同级；
+若 PLY 明显偏低，先查 opacity 口径，别急着归因模型退化。
+
 ---
 
 ## 4. 视频与 PPT
