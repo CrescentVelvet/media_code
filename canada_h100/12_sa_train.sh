@@ -40,6 +40,20 @@ local_procs() {
         | grep "10_sa_train.py" | grep -v grep; } || true
 }
 
+# CUDA 是否可用且卡数够。成功打印 "OK <卡数>"，否则 "BAD <卡数> <avail>"。
+# 与 12a 的预检同一判据，但用环境脚本激活后再测，避免误判。
+cuda_ok() {
+    local need="${1:-8}" out
+    out="$(source /data/00950754/envs/activate_splatanything.sh >/dev/null 2>&1 && \
+        python3 -c '
+import sys, torch
+n = torch.cuda.device_count()
+ok = torch.cuda.is_available() and n >= int(sys.argv[1])
+print("OK %d" % n if ok else "BAD %d %s" % (n, torch.cuda.is_available()))
+' "$need" 2>/dev/null | tail -1)"
+    printf '%s\n' "${out:-BAD 0 False}"
+}
+
 my_jobs() {
     slurm_ok || return 0
     squeue -a -u "$(whoami)" -h -o '%i|%P|%j|%T|%M|%D|%R|%b' 2>/dev/null \
@@ -66,6 +80,32 @@ cmd_start() {
             echo "已有 $nproc 个训练进程在跑，先停掉：$0 stop"
             exit 1
         fi
+
+        # NVML 间歇性失效：torch.cuda.is_available() 返回 False，12a 的预检会
+        # 直接退出（这正是 2026-12-13 08:32 峰哥那次失败的形态）。
+        # 实测同一节点 3 分钟后即自愈，故这里等而不是让它失败。
+        # SA_WAIT_MIN=0 可关掉等待。
+        local wait_min="${SA_WAIT_MIN:-20}"
+        if [ "$wait_min" -gt 0 ]; then
+            local deadline=$(( $(date +%s) + wait_min * 60 )) try=0
+            while :; do
+                try=$((try + 1))
+                local avail
+                avail="$(cuda_ok "$gpus")"
+                case "$avail" in
+                    OK*) echo "✅ CUDA 可用（$avail），第 $try 次探测通过"; break ;;
+                esac
+                if [ "$(date +%s)" -ge "$deadline" ]; then
+                    echo "❌ 等了 $wait_min 分钟 CUDA 仍不可用（$avail）" >&2
+                    echo "   节点侧 NVML/驱动问题，脚本无能为力。" >&2
+                    echo "   排查：nvidia-smi（失效时报 'Failed to initialize NVML: Unknown Error'）" >&2
+                    exit 98
+                fi
+                echo "⏳ CUDA 不可用（$avail），第 $try 次探测；继续等（最多 $wait_min 分钟）…"
+                sleep 30
+            done
+        fi
+
         local gpu_list
         gpu_list="$(seq -s, 0 $((gpus - 1)))"
         echo "直接启动: gpus=$gpu_list scope=$scope iters=${SA_ITERS:-250000}"
@@ -80,6 +120,8 @@ cmd_start() {
             --gpus "$gpu_list" --iters "${SA_ITERS:-250000}" \
             --train-scope "$scope" --rundir "$rundir" \
             > "$log" 2>&1 < /dev/null &
+        # 20 秒只够看到进程起来；预检失败时 12a 会在几秒内退出，
+        # 所以再探一次才能区分「真启动」和「预检拦下」。
         sleep 20
         nproc="$(local_procs | wc -l)"
         if [ "$nproc" -gt 0 ]; then
