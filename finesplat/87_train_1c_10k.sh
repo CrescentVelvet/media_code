@@ -140,11 +140,23 @@ WANDB_MODE=offline OMP_NUM_THREADS=12 \
     > "$LOG" 2>&1
 RC=$?
 
-OOM=$(grep -ciE "out of memory|CUDA error|device-side assert" "$LOG" 2>/dev/null || echo 0)
-NSTEP=$(tr "\n" " " < "$LOG" | grep -oE "Param update step: +[0-9]+" | tail -1)
-echo "  rc=$RC  OOM=$OOM  末步=[$NSTEP]"
+# 🔴 2026-12-13 踩坑：`grep -c` 无匹配时**输出 "0" 但退出码非 0**，
+#   `|| echo 0` 会再追加一个 → OOM="0\n0"，与 "0" 字符串比较失败
+#   → 训练明明跑满 10000 步、零 OOM、零 Traceback，却被判「失败/OOM」报 rc=1。
+#   修法：用 `$(... || true)` + 取首行 + 兜底 0，且只接受纯数字。
+OOM=$(grep -ciE "out of memory|CUDA error|device-side assert" "$LOG" 2>/dev/null \
+      | head -1 || true)
+case "${OOM:-0}" in
+    ''|*[!0-9]*) OOM=0 ;;
+esac
+NTB=$(grep -c "Traceback" "$LOG" 2>/dev/null | head -1 || true)
+case "${NTB:-0}" in
+    ''|*[!0-9]*) NTB=0 ;;
+esac
+NSTEP=$(tr "\n" " " < "$LOG" | grep -oE "Param update step: +[0-9]+" | tail -1 || true)
+echo "  rc=$RC  OOM=$OOM  Traceback=$NTB  末步=[$NSTEP]"
 
-if [ "$RC" -ne 0 ] || [ "$OOM" != "0" ]; then
+if [ "$RC" -ne 0 ] || [ "$OOM" != "0" ] || [ "$NTB" != "0" ]; then
     echo "  ❌ 失败/OOM，真因："
     grep -E "out of memory|CUDA error|device-side assert|Error|Traceback" "$LOG" \
         | grep -vE "distributed|elastic|launcher|run\.py" | head -6
@@ -153,8 +165,11 @@ fi
 
 # 硬门：末步必须真到 $STEPS（防「跑了一半但 rc=0」）
 GOT=$(tr "\n" " " < "$LOG" | grep -oE "Param update step: +[0-9]+" | tail -1 \
-      | grep -oE "[0-9]+" || echo 0)
-if [ "${GOT:-0}" -lt "$STEPS" ]; then
+      | grep -oE "[0-9]+" | head -1 || true)
+case "${GOT:-0}" in
+    ''|*[!0-9]*) GOT=0 ;;
+esac
+if [ "$GOT" -lt "$STEPS" ]; then
     echo "  ❌ 只跑到 $GOT / $STEPS 步（rc=0 但未跑满）"
     exit 1
 fi
