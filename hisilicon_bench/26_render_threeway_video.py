@@ -22,6 +22,7 @@ PLY 与 cameras.json 同处归一化场景坐标系（见 07_render_path.py 头�
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import math
 import os
@@ -43,7 +44,8 @@ ARMS = {
 }
 
 
-def resolve_arms(case, data_root, fs448_root, b002_ply_root=None):
+def resolve_arms(case, data_root, fs448_root, b002_ply_root=None,
+                 b003_root=None):
     """返回 {arm: (ply_path, cameras_json_or_None)}。
 
     hisi 的相机不走 cameras.json 而是 stage1_cameras.json（海思原始格式），
@@ -52,6 +54,9 @@ def resolve_arms(case, data_root, fs448_root, b002_ply_root=None):
     b002（896² 增训）这批只有裸 PLY，**没有 cameras.json**。它的点云与 fs448/fs224
     同处 FineSplat 归一化系（质心差 < 0.03，见 36_render_b002_704.py 头注释的实测表），
     所以相机直接借 fs448 的同名 cameras.json —— 同一批 10 个 context 机位、同一坐标系。
+
+    b003（448²/p8/gpp64 消融）**不能借 fs448 的相机**：它的 PLY 活在 2Xplat 归一化系，
+    相机要传 `cameras_mvp.json`，由 `arm_c2w_intr` 的 b003 分支现算（见该函数 docstring）。
     """
     cd = os.path.join(data_root, f"{case}_nopose_recentered")
     fs448_cam = os.path.join(fs448_root, case, f"000001_{case}", "cameras.json")
@@ -66,6 +71,15 @@ def resolve_arms(case, data_root, fs448_root, b002_ply_root=None):
     if b002_ply_root:
         out["b002"] = (os.path.join(b002_ply_root, f"{case}_nopose_recentered_hr896.ply"),
                        fs448_cam)
+    if b003_root:
+        # 43 号（72 号）导出名是 `b003_<case>_nopose_rec.ply` —— 场景名被截断到 16 字符
+        # （`sname[:16]`），所以**不能硬编码完整名**，用通配取唯一匹配。
+        hits = sorted(glob.glob(os.path.join(b003_root, case, f"b003_{case}_*.ply")))
+        hits = [h for h in hits if not h.endswith("_2x2.png")]
+        if not hits:
+            sys.exit(f"❌ {case}: 在 {b003_root}/{case}/ 找不到 b003_{case}_*.ply"
+                     f"（先跑 43_batch_b003.sh）")
+        out["b003"] = (hits[0], os.path.join(cd, "cameras_mvp.json"))
     out["_case_dir"] = cd
     return out
 
@@ -157,9 +171,17 @@ def arm_c2w_intr(arm, cam_json, case_dir, S):
     ⚠️ hisi 必须复用 01_render_case.hisi_cameras()，**不要自己推**：
     平移项是 `-(D_FLIP @ R.T) @ t`，右边**没有** D_FLIP；写成
     `-(D_FLIP @ R.T @ D_FLIP) @ t` 会整体错位（本轮实测踩过，画面只剩墙面）。
+
+    🔴 **b003 走第三条系**（2026-12-14）：它的 PLY 活在 **2Xplat 归一化系**
+    （`w2a = inv(_build_avg_camera_frame(c2w_in))` + 平移乘 `1/(scene_scale×max|t|)`），
+    与 FineSplat 系**不通用** —— 借 fs448 的 cameras.json 会整体错位。
+    所以 cam_json 传的是 `cameras_mvp.json`，这里走 `cams_from_mvp_json()` 现算。
     """
     from importlib import import_module
     _r = import_module("01_render_case")
+
+    if arm == "b003":
+        return _b003_c2w_intr(cam_json, S)
 
     if cam_json and os.path.exists(cam_json):
         with open(cam_json, encoding="utf-8") as f:
@@ -169,6 +191,25 @@ def arm_c2w_intr(arm, cam_json, case_dir, S):
             float(d["image_size"]), os.path.basename(cam_json)
 
     return hisi_c2w_intr_base(case_dir, _r, S)
+
+
+def _b003_c2w_intr(cam_json, S):
+    """b003 的相机：复用 73 号的 `cams_from_mvp_json()`（世界上只需一份正确实现）。
+
+    为什么不自己写：`w2a = inv(_build_avg_camera_frame(c2w_in))` 里的
+    `_build_avg_camera_frame` 用 Gram-Schmidt 建正交基，自己重写必然漂移，
+    而且错了不报错、只会让画面整体错位（PLAYBOOK §1.2 同类坑）。
+    """
+    import importlib.util
+    mc = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    p = os.path.join(mc, "finesplat", "73_interp_fourway_video.py")
+    spec = importlib.util.spec_from_file_location("_s73", p)
+    s73 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(s73)
+    cfg = os.path.join(mc, "finesplat", "configs", "stage1",
+                       "exp448_p8_gpp64_2xplat.yaml")
+    repo = os.environ.get("REPO", "/mnt/c/code/2Xplat")
+    return s73.cams_from_mvp_json(cam_json, repo, cfg)
 
 
 def hisi_c2w_intr_base(case_dir, _r, S):
@@ -299,6 +340,10 @@ def main():
     ap.add_argument("--fs448-root", default="/mnt/d/output/results/hisilicon_bench/fs448")
     ap.add_argument("--b002-ply-root", default="",
                     help="896² 增训（B002）裸 PLY 目录；给了才渲染 b002 arm")
+    ap.add_argument("--b003-root", default="",
+                    help="B003（448²/p8/gpp64 消融）产物根（43 号的输出）；"
+                         "给了才渲染 b003 arm。⚠️ 它的相机走 cameras_mvp.json "
+                         "+ 2Xplat 归一化，**不是** fs448")
     ap.add_argument("--size", type=int, default=704)
     ap.add_argument("--fps", type=int, default=24)
     ap.add_argument("--frames-per-seg", type=int, default=12)
@@ -316,7 +361,8 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
 
     arms = resolve_arms(args.case, args.data_root, args.fs448_root,
-                        args.b002_ply_root or None)
+                        args.b002_ply_root or None,
+                        args.b003_root or None)
     case_dir = arms.pop("_case_dir")
     want = args.arms.split(",")
 

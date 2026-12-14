@@ -210,6 +210,98 @@ if not renders:  # num_steps == 0: 纯 Stage-1 出口
 
 **教训**：不要信默认值，每次跑都在命令里显式写全。
 
+### 2.6 🔴 新权重先判「是 ckpt 还是 PLY」+ 判架构（2026-12-14 补）
+
+接新模型时**第一件事**是判类型，它决定能用哪些脚本：
+
+| 输入 | 能用的链路 | 典型场景 |
+|---|---|---|
+| **裸 PLY**（无相机、无 metrics） | `36_render_b002_704.py`（借同系 arm 的相机） | B002（896 增训） |
+| **FineSplat Stage-1 ckpt** | `finesplat/71_batch_s1_448.sh` | B001（448 增训） |
+| **2Xplat ckpt**（p8/gpp64 配方） | `43_batch_b003.sh` → `44_render_b003_704.py` | B003（消融 E3） |
+
+**架构判据（30 秒，别靠猜）**：
+
+```python
+c = torch.load(ckpt, map_location="cpu", weights_only=False)
+sd = c["model"]          # 训练 ckpt 顶层是 model/ema/optimizer/lr_scheduler
+print(len(sd), [k for k in sd if "gaussian_decoder" in k or "image_tokenizer" in k])
+```
+
+与 448 B001 逐键比形状——**键集相同 ≠ 可互换**：
+
+| 张量 | B001（FineSplat） | B003（2Xplat p8/gpp64） |
+|---|---|---|
+| `gaussian_decoder.1.weight` | 92 | **1472**（= 64×23，gpp64） |
+| `image_tokenizer.1.weight` | 192 | **768**（= 8×96，patch 8） |
+
+键集完全相同（229 键、0 差异）但**有 2 个张量形状不同** → 直接喂给 FineSplat 推理入口必然形状不匹配。
+
+**2Xplat 仓位置**：`C:\code\2Xplat`（WSL 侧 `/mnt/c/code/2Xplat`），**已打 loadckpt + numviews10 补丁**，
+是 git 仓。72/73 号都会自检补丁是否在位，缺了会直接 die（不是静默出错）。
+
+### 2.7 🔴 72 号的 `--tgt-res` 默认 448，不改就与主榜不同分母
+
+`72_rebuild_views.py` 的 `--tgt-res` 默认 **448**（实验目的分辨率），
+而本项目主榜/四方榜**统一 704²**。跑海思 34 例时**必须显式 `--tgt-res 704`**，
+否则 PSNR 分母不同，数字不可比（铁律 1）。
+
+### 2.8 🔴 72 号 native 渲染与 gsplat 渲 PLY **已验证等价**
+
+72 号用 2Xplat 原生 forward 算 PSNR，四方榜用 gsplat 渲 PLY。两条链路能否互换，
+2026-12-14 在 case1 / 704² 上实测：
+
+| 链路 | self PSNR |
+|---|---|
+| 72 号 native forward | 28.5242 |
+| gsplat 渲导出的 PLY | 28.5241 |
+
+逐视角最大差 **0.001 dB**、画面目检一致 → **等价**。
+所以 B003 可以用 PLY 走与四方榜完全相同的口径（`44_render_b003_704.py`），
+不必担心「两条链路不同口径」。
+
+### 2.9 🔴 海思 10 帧场景：strict 真留出不可用，`self` 与 `official` 完全相同
+
+海思每 case 只有 **10 帧**，72 号的取帧逻辑要求：
+
+- 窗口 `(40, 75)` 需 ≥41 帧 → **窗口被压缩**（`window_compressed: true`）
+- strict 真留出需 ≥19 帧（10 输入 + 10 留出）→ **不可用**（`strict_unavailable: true`）
+
+后果（72 号自己会打印）：
+
+- `official` 的 target **必然 ⊆ input**（实测 `target∩input = 10/10`），**没有真留出**
+- `self` 与 `official` 的 PSNR **逐位相同**（都是 28.524），不是巧合
+- 因此海思 34 例上**只能验证「模型没坏」，不能判断几何作弊**；
+  要判作弊必须在帧数 ≥41 的场景上跑（黄区 `dl3dv_960_fs`）
+
+**报告口径**：海思 34 例的数字必须标「输入视角自一致（self）」，
+不要因为 72 号也输出 `official` 就当成留出视角结果。
+
+### 2.10 ⚠️ `--scenes-glob` 的中文路径：要跨**两层**中文目录
+
+海思数据路径是 `dataset/测试数据/海思端侧重建拍摄数据v2/case<N>_nopose_recentered/`，
+**两层都是中文**。glob 必须写两级 `*`：
+
+```bash
+--scenes-glob '/mnt/d/dataset/*/*/case1_nopose_recentered/cameras_mvp.json'   # ✅
+--scenes-glob '/mnt/d/dataset/*/case1_nopose_recentered/cameras_mvp.json'     # ❌ 匹配不到
+```
+
+判据：`ls` 同一个 glob 能匹配而脚本报「glob 没匹配到场景」→ 就是少写了一级。
+
+### 2.11 环境：2Xplat 链路要 **gcc 12.4**（flashworld env）
+
+系统 gcc 13.3 编译 gsplat 扩展会报 `unsupported`。本机可用组合（2026-12-14 实测）：
+
+```bash
+E=$HOME/miniconda3/envs/finesplat      # python（要 imageio）
+CU=$HOME/miniconda3/envs/vggt_human    # CUDA_HOME（要 cuda_runtime_api.h）
+GCC=$HOME/miniconda3/envs/flashworld/bin   # gcc 12.4
+export CUDA_HOME=$CU PATH=$GCC:$CU/bin:$E/bin:/usr/bin:/bin CC=$GCC/gcc CXX=$GCC/g++
+```
+
+与 §5.2 的视频链路同构（python 与 CUDA_HOME 分属不同 env），只是多了 gcc 12.4 这条。
+
 ---
 
 ## 3. 评测口径
@@ -576,6 +668,10 @@ pip install imageio imageio-ffmpeg      # 不要加 --no-deps
 3. ⬜ 第三方 PLY 对齐校验器
 4. ⬜ held-out 新视角口径（需竞品用统一子集重跑）
 5. ⬜ 尾部退化复盘：case12（SfM −4.60）、case19（单视角塌陷 10.33）、case6（近纯旋转 SfM 仅注册 2/10）
+6. ⬜ **B003 的高斯尺度语义未确认**（2026-12-14）：`load_ply` 取 exp 后各向异性中位数
+   达 10³ 量级（正常 3DGS 应为个位到几十），B002 也有同样现象。**查清前不要用它下任何结论。**
+7. ⬜ **B003 的 `official` 口径在海思 10 帧上与 `self` 完全相同**（见 §2.9），
+   要判几何作弊必须在帧数 ≥41 的场景（黄区 dl3dv_960_fs）上另跑。
 
 ---
 
@@ -591,18 +687,37 @@ pip install imageio imageio-ffmpeg      # 不要加 --no-deps
 | | `hisilicon_bench/02_run_batch.py` | 全量 34 case |
 | | `hisilicon_bench/25_render_448_704.py` | 448 产物渲到 704 |
 | | `hisilicon_bench/36_render_b002_704.py` | **896（B002）纯 PLY 渲到 704**，相机复用 fs448 |
-| 轨迹视频（3 臂 / 4 臂） | `hisilicon_bench/26_render_threeway_video.py` | 开链 Catmull-Rom + SLERP；`--arms` 控制臂数 |
-| | `hisilicon_bench/37_render_fourway_videos.sh` | **四方批处理**，旧臂复用帧（109/109 字节一致） |
+| 轨迹视频（3/4/5 臂） | `hisilicon_bench/26_render_threeway_video.py` | 开链 Catmull-Rom + SLERP；`--arms` 控制臂数 |
+| | `hisilicon_bench/37_render_fourway_videos.sh` | 四方批处理，旧臂复用帧（109/109 字节一致） |
+| | `hisilicon_bench/45_batch_fiveway_videos.sh` | **五方批处理**（含 b003，相机走 2Xplat 归一化） |
 | 视频重编码 | `hisilicon_bench/30_reencode_videos.py` | CRF，不重跑渲染 |
-| 统计（配对检验） | `hisilicon_bench/31_threeway_1b_stats.py` / `38_fourway_stats.py` | bootstrap CI + 配对 t |
-| 出图 | `hisilicon_bench/28_make_threeway_figures.py` / `39_make_fourway_figures.py` | 折线 + 平均卡片 |
-| 静态对比带（**仅作独立举证，不进 PPT**） | `hisilicon_bench/41_make_fourway_case_strip.py` | GT + 四臂 view_00，5 格等宽；见 §4.6 |
-| PPT 构建 | `hisilicon_bench/29_build_threeway_ppt.py` | 三方版（slidep + python-pptx 叠视频） |
-| | `hisilicon_bench/42_build_fourway_ppt.sh` → `40_build_fourway_ppt.py` | **四方版**，一行四列视频 + 一行文字汇总 |
+| 统计（配对检验） | `31_threeway_1b_stats.py` / `38_fourway_stats.py` / `46_fiveway_stats.py` | bootstrap CI + 配对 t |
+| 出图 | `28_make_threeway_figures.py` / `39_make_fourway_figures.py` / `47_make_fiveway_figures.py` | 折线 + 平均卡片 |
+| 静态对比带（**仅作独立举证，不进 PPT**） | `hisilicon_bench/41_make_fourway_case_strip.py` | GT + 四臂 view_00；见 §4.6 |
+| PPT 构建 | `29_build_threeway_ppt.py` | 三方版 |
+| | `42_build_fourway_ppt.sh` → `40_build_fourway_ppt.py` | 四方版，一行四列（223pt） |
+| | `49_build_fiveway_ppt.sh` → `48_build_fiveway_ppt.py` | **五方版**，一行五列（179.2pt） |
 
-### 主榜 / 四方榜的口径差异（别混用）
+### 主榜 / 四方榜 / 五方榜的口径差异（别混用）
 
 - **主榜**（`summary_hisi.csv` / `summary_fs_s1_p.csv`）：2026-12-02 定稿，`01_render_case.py` 产物
 - **四方榜**（`fourway.csv`）：`38_fourway_stats.py` 合成，hisi/fs224 读主榜 CSV，fs448/b002 读各自 `render704/psnr.json`
-- 两者**同一口径**（704² + 10 视角自一致），数字逐位吻合；但四方榜的 fs448/b002 是后加的，
-  `psnr.json` 少存了 median/min/max，需要分位数时回主榜脚本重算
+- **五方榜**（`fiveway.csv`）：`46_fiveway_stats.py` 在四方榜基础上加 b003（读 `b003/<case>/render704/psnr.json`）
+- 三者**同一口径**（704² + 10 视角自一致），数字逐位吻合；但后加的 arm 的 `psnr.json`
+  少存了 median/min/max，需要分位数时回主榜脚本重算
+
+### 🔴 五方榜新增的两条「同名不同义」陷阱（2026-12-14）
+
+1. **b002 与 b003 高斯数都是 2,007,040 —— 巧合，不是同一配置**
+
+   | arm | 配方 | patch 网格 | 每视角 | ×10 视角 |
+   |---|---|---|---|---|
+   | b002 | 896²/p4/gpp4 | (896/4)² = 50,176 | ×4 = 200,704 | 2,007,040 |
+   | b003 | 448²/p8/gpp64 | (448/8)² = 3,136 | ×64 = 200,704 | 2,007,040 |
+
+   分辨率减半被 gpp 放大 16 倍恰好抵消。**对外必须写明**，否则会被读成「b003 也是靠分辨率刷高斯」。
+
+2. **b003 与 fs448 输入分辨率都是 448 —— 但配方不同**
+
+   fs448 是 p4/gpp4，b003 是 p8/gpp64。所以「b003 vs fs448」是**同分辨率不同配方**的对照，
+   **不是**分辨率对照；b003 与 b002 才是跨分辨率。

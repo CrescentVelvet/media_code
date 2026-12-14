@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+"""48_build_fiveway_ppt.py — 五方对比 PPT 构建。
+
+## 页序
+  P01        封面
+  P02        平均 PSNR（47 号整页插图）
+  P03        逐样例 PSNR 折线图（47 号整页插图）
+  P04-P37    34 个样例，每页五个算法内插轨迹视频（一行五列）
+  P38        结论
+
+## 版式：一行五列
+    5W + 4×gap + 2×margin = 960，margin=14, gap=8 → W = 179.2
+    XS = [14, 201.2, 388.4, 575.6, 762.8]，右缘 942
+
+⚠️ 五列比四列小（179.2 vs 223），但**不要改成 2×2 或 3+2**：
+   五臂横向一行的叙事（海思 → 224 → 448 → 896 → 448消融）需要同列连读，
+   拆行后读者要在两行之间做对应，反而更难判读。
+   改用 2×2 会让第 5 臂落单，3+2 同样割裂。
+
+⚠️ **不要在 case 页再放静态帧拼图**（2026-12-12 峰哥明确否掉，见 PLAYBOOK §4.6）。
+
+## 视频页做法
+`python-pptx` 的 `add_movie()`，**必须挂在 slidep 已生成的 case 页上**，
+不能 add_slide() 新建（否则文字页与视频页拆两批，视频全跑到末尾空白页）。
+
+DSL 画布 1280×720，成品 960×540 pt（×0.75）；add_movie 吃成品 pt 坐标，DSL 的 x 必须 ÷0.75。
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+from pptx import Presentation
+from pptx.util import Pt
+
+ARMS = [
+    ("hisi",  "海思竞品",        "704² 竞品",            (217, 83, 79)),
+    ("fs224", "FineSplat 原版",  "224² p4/gpp4",         (30, 79, 168)),
+    ("fs448", "448 增训 B001",   "448² p4/gpp4",         (30, 150, 90)),
+    ("b002",  "896 增训 B002",   "896² p4/gpp4",         (199, 124, 30)),
+    ("b003",  "B003 消融",       "448² p8/gpp64",        (142, 68, 173)),
+]
+
+SLIDE_W, SLIDE_H = 960.0, 540.0
+MARGIN, GAP = 14.0, 8.0
+VID_W = (SLIDE_W - 2 * MARGIN - 4 * GAP) / 5.0       # 179.2
+VID_H = VID_W
+VID_TOP = 124.0
+LABEL_TOP = 78.0
+SUMMARY_Y = 396.0
+XS = [MARGIN + j * (VID_W + GAP) for j in range(5)]
+
+assert abs(XS[-1] + VID_W + MARGIN - SLIDE_W) < 1e-6, "五列不铺满（宽度预算算错）"
+assert VID_TOP + VID_H < SUMMARY_Y, "视频压到底部汇总文字"
+
+
+def hexs(rgb):
+    return "%02X%02X%02X" % rgb
+
+
+def _slidep_cmd():
+    """定位 slidep 的可直接执行形式（PLAYBOOK §4.1 第 2 条）。"""
+    import glob
+    import shutil
+    exe = shutil.which("slidep")
+    if exe:
+        base = Path(exe).parent
+        entry = base / "node_modules" / "@tencent" / "slidep" / "dist" / "index.js"
+        node = base / "node.exe"
+        if entry.is_file() and node.is_file():
+            return [str(node), str(entry)]
+    for cand in sorted(glob.glob(os.path.expanduser(
+            "~/.workbuddy/binaries/node/versions/*/node.exe")), reverse=True):
+        b = Path(cand).parent
+        entry = b / "node_modules" / "@tencent" / "slidep" / "dist" / "index.js"
+        if entry.is_file():
+            return [str(cand), str(entry)]
+    sys.exit("❌ 找不到 slidep 入口（node.exe + dist/index.js）")
+
+
+SLIDEP = None
+
+
+def slidep(*args):
+    global SLIDEP
+    if SLIDEP is None:
+        SLIDEP = _slidep_cmd()
+    return subprocess.run(SLIDEP + list(args), capture_output=True, text=True,
+                          encoding="utf-8", errors="replace")
+
+
+def slidep_append(pptx, dsl_path):
+    """追加一页。⚠️ slidep 6.x 已移除 `upsert-dsl`，用 `page append`（PLAYBOOK §4.3b）。"""
+    r = slidep("page", "append", str(pptx), "--dsl-file", str(dsl_path))
+    if r.returncode != 0 or '"ok":false' in (r.stdout or ""):
+        print(f"❌ slidep 失败 {dsl_path.name}\n{r.stdout}\n{r.stderr}")
+        return False
+    return True
+
+
+def build_cover(avg):
+    ah, a2, a4, a8, a3 = avg
+    return f'''<Slide style={{{{ width: 1280, height: 720, background: '#FFFFFF', padding: 0, position: 'relative' }}}}>
+    <Box style={{{{ position: 'absolute', top: 0, left: 0, width: 1280, height: 8, background: '#1E4FA8' }}}} />
+    <Box style={{{{ position: 'absolute', top: 44, left: 60, width: 1160, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}}}>
+        <Text style={{{{ fontSize: 15, color: '#8B97A8', letterSpacing: 2 }}}}>3D RECONSTRUCTION BENCHMARK</Text>
+        <Text style={{{{ fontSize: 15, color: '#8B97A8' }}}}>2026-12-14</Text>
+    </Box>
+    <Box style={{{{ position: 'absolute', top: 196, left: 60, width: 1160 }}}}>
+        <Text style={{{{ fontSize: 44, fontWeight: 'bold', color: '#0E3F8C', lineHeight: 1.24 }}}}>海思竞品 · FineSplat 原版 · 448 / 896 增训 · B003 消融</Text>
+        <Text style={{{{ fontSize: 44, fontWeight: 'bold', color: '#0E3F8C', lineHeight: 1.24 }}}}>五方渲染质量对比</Text>
+        <Box style={{{{ width: 88, height: 4, background: '#1E4FA8', marginTop: 24, marginBottom: 20 }}}} />
+        <Text style={{{{ fontSize: 24, color: '#3D7BD9', fontFamily: 'Times New Roman', fontStyle: 'italic', lineHeight: 1.5 }}}}>Five-way Render Quality Benchmark across 34 Real Captures</Text>
+        <Text style={{{{ fontSize: 20, color: '#4A5568', lineHeight: 1.7, marginTop: 12 }}}}>统一 704×704 渲染　·　输入的 10 视角自一致 PSNR　·　白底 alpha 合成　·　整图无 mask</Text>
+    </Box>
+    <Box style={{{{ position: 'absolute', top: 596, left: 60, width: 1160, height: 1, background: '#D6DCE5' }}}} />
+    <Box style={{{{ position: 'absolute', top: 620, left: 60, width: 1160, flexDirection: 'row', justifyContent: 'space-between' }}}}>
+        <Box style={{{{ flexDirection: 'column', gap: 6 }}}}>
+            <Text style={{{{ fontSize: 16, color: '#1A2230', fontWeight: 'bold' }}}}>三维重建评测组</Text>
+            <Text style={{{{ fontSize: 15, color: '#8B97A8' }}}}>数据集：海思端侧重建拍摄数据 v2（34 case · 每 case 10 视角）</Text>
+        </Box>
+        <Box style={{{{ flexDirection: 'column', gap: 6, alignItems: 'flex-end' }}}}>
+            <Text style={{{{ fontSize: 15, color: '#8B97A8' }}}}>平均 PSNR</Text>
+            <Text style={{{{ fontSize: 15, color: '#4A5568' }}}}>海思 {ah:.2f}　|　224 {a2:.2f}　|　448 {a4:.2f}　|　896 {a8:.2f}　|　B003 {a3:.2f} dB</Text>
+        </Box>
+    </Box>
+</Slide>'''
+
+
+def build_full_image(img):
+    """整页插图页：插图自身已含标题/脚注，PPT 侧只留顶条与图（PLAYBOOK §4.7）。"""
+    return f'''<Slide style={{{{ width: 1280, height: 720, background: '#FFFFFF', padding: 0, position: 'relative' }}}}>
+    <Box style={{{{ position: 'absolute', top: 0, left: 0, width: 1280, height: 6, background: '#1E4FA8' }}}} />
+    <Box style={{{{ position: 'absolute', top: 8, left: 0, width: 1280, height: 712 }}}}>
+        <Image src="{{IMG}}" style={{{{ width: 1280, height: 712, objectFit: 'contain' }}}} />
+    </Box>
+</Slide>'''.replace("{IMG}", img)
+
+
+def build_case(case, vals, n=10):
+    """case 页：标题 + 一行五列「名称在上、视频在下」，底部一行文字汇总。"""
+    d = 0.75
+    blocks = []
+    for j, ((arm, name, sub, rgb), v) in enumerate(zip(ARMS, vals)):
+        x = XS[j] / d
+        col = "#%s" % hexs(rgb)
+        blocks.append(f'''    <Box style={{{{ position: 'absolute', top: {LABEL_TOP / d:.1f}, left: {x:.1f}, width: {VID_W / d:.1f}, alignItems: 'center' }}}}>
+        <Text style={{{{ fontSize: 17, fontWeight: 'bold', color: '{col}' }}}}>{name}</Text>
+        <Text style={{{{ fontSize: 11, color: '#8B97A8', marginTop: 2 }}}}>{sub}</Text>
+        <Text style={{{{ fontSize: 19, fontWeight: 'bold', color: '{col}', marginTop: 4 }}}}>PSNR {v:.2f}</Text>
+    </Box>''')
+    body = "\n".join(blocks)
+    spread = max(vals) - min(vals)
+    return f'''<Slide style={{{{ width: 1280, height: 720, background: '#FFFFFF', padding: 0, position: 'relative' }}}}>
+    <Box style={{{{ position: 'absolute', top: 0, left: 0, width: 1280, height: 8, background: '#1E4FA8' }}}} />
+    <Box style={{{{ position: 'absolute', top: 16, left: 60, width: 1160, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-end' }}}}>
+        <Text style={{{{ fontSize: 27, fontWeight: 'bold', color: '#1A2230' }}}}>{case}　五方内插轨迹视频</Text>
+        <Text style={{{{ fontSize: 14, color: '#8B97A8' }}}}>{n} 个采集视角　·　5 个算法同轨迹</Text>
+    </Box>
+    <Box style={{{{ position: 'absolute', top: 56, left: 60, width: 1160 }}}}>
+        <Text style={{{{ fontSize: 13, color: '#4A5568' }}}}>轨迹：10 个 context 机位串成开链，Catmull-Rom 位置 + SLERP 朝向，端点复制切线，不闭环　·　24 fps　·　正放倒放拼接　·　渲染 704×704</Text>
+    </Box>
+{body}
+    <Box style={{{{ position: 'absolute', top: {SUMMARY_Y / d:.1f}, left: 60, width: 1160 }}}}>
+        <Box style={{{{ width: 1160, height: 1, background: '#D6DCE5', marginBottom: 14 }}}} />
+        <Text style={{{{ fontSize: 15, color: '#4A5568' }}}}>本页 PSNR 极差 {spread:.2f} dB（最高 {max(vals):.2f} / 最低 {min(vals):.2f}）　·　五个 arm 各自在自己的坐标系建同构轨迹（海思端侧系 / FineSplat 归一化系 / 2Xplat 归一化系三套互不通用），视觉等价</Text>
+    </Box>
+</Slide>'''
+
+
+def build_conclusion(avg, rows, stats):
+    """结论页：数字全部从 rows / stats 现算，不写死。"""
+    ah, a2, a4, a8, a3 = avg
+    n = len(rows)
+    p = stats["pairs"]
+    c348, c388, c3h = p["b003_vs_fs448"], p["b003_vs_b002"], p["b003_vs_hisi"]
+    cross = c348["ci95_t"][0] < 0 < c348["ci95_t"][1]
+
+    w448 = sum(1 for r in rows if float(r["b003"]) > float(r["fs448"]))
+    w388 = sum(1 for r in rows if float(r["b003"]) > float(r["b002"]))
+    whisi = sum(1 for r in rows if float(r["b003"]) > float(r["hisi"]))
+
+    verdict = ("95% CI 跨零 → 统计上不可区分" if cross
+               else "95% CI 不含零 → 差异显著")
+    return f'''<Slide style={{{{ width: 1280, height: 720, background: '#FFFFFF', padding: 0, position: 'relative' }}}}>
+    <Box style={{{{ position: 'absolute', top: 0, left: 0, width: 1280, height: 8, background: '#1E4FA8' }}}} />
+    <Box style={{{{ position: 'absolute', top: 34, left: 60, width: 1160 }}}}>
+        <Text style={{{{ fontSize: 32, fontWeight: 'bold', color: '#1A2230' }}}}>结论</Text>
+        <Box style={{{{ width: 88, height: 4, background: '#1E4FA8', marginTop: 10 }}}} />
+    </Box>
+
+    <Box style={{{{ position: 'absolute', top: 112, left: 60, width: 1160, flexDirection: 'row', gap: 18 }}}}>
+        <Box style={{{{ width: 276, padding: 20, background: '#F6F1FB', borderRadius: 8 }}}}>
+            <Text style={{{{ fontSize: 18, fontWeight: 'bold', color: '#8E44AD' }}}}>① B003 vs 448</Text>
+            <Text style={{{{ fontSize: 36, fontWeight: 'bold', color: '#8E44AD', marginTop: 6 }}}}>{c348["mean_diff"]:+.2f} dB</Text>
+            <Text style={{{{ fontSize: 15, color: '#4A5568', marginTop: 4, lineHeight: 1.5 }}}}>{verdict}；{w448}/{n} 例胜出</Text>
+        </Box>
+        <Box style={{{{ width: 276, padding: 20, background: '#FDF6EB', borderRadius: 8 }}}}>
+            <Text style={{{{ fontSize: 18, fontWeight: 'bold', color: '#A8651A' }}}}>② B003 vs 896</Text>
+            <Text style={{{{ fontSize: 36, fontWeight: 'bold', color: '#A8651A', marginTop: 6 }}}}>{c388["mean_diff"]:+.2f} dB</Text>
+            <Text style={{{{ fontSize: 15, color: '#4A5568', marginTop: 4, lineHeight: 1.5 }}}}>显著落后，仅 {w388}/{n} 例胜出</Text>
+        </Box>
+        <Box style={{{{ width: 276, padding: 20, background: '#FDF2F2', borderRadius: 8 }}}}>
+            <Text style={{{{ fontSize: 18, fontWeight: 'bold', color: '#D9534F' }}}}>③ B003 vs 海思</Text>
+            <Text style={{{{ fontSize: 36, fontWeight: 'bold', color: '#D9534F', marginTop: 6 }}}}>{c3h["mean_diff"]:+.2f} dB</Text>
+            <Text style={{{{ fontSize: 15, color: '#4A5568', marginTop: 4, lineHeight: 1.5 }}}}>五方中差距最大，仅 {whisi}/{n} 例胜出</Text>
+        </Box>
+        <Box style={{{{ width: 276, padding: 20, background: '#EFF8F2', borderRadius: 8 }}}}>
+            <Text style={{{{ fontSize: 18, fontWeight: 'bold', color: '#1E965A' }}}}>④ 896 仍是最强自训</Text>
+            <Text style={{{{ fontSize: 36, fontWeight: 'bold', color: '#1E965A', marginTop: 6 }}}}>{a8:.2f} dB</Text>
+            <Text style={{{{ fontSize: 15, color: '#4A5568', marginTop: 4, lineHeight: 1.5 }}}}>相对 448 {p["b002_vs_fs448"]["mean_diff"]:+.2f}，仍显著</Text>
+        </Box>
+    </Box>
+
+    <Box style={{{{ position: 'absolute', top: 344, left: 60, width: 1160 }}}}>
+        <Box style={{{{ width: 1160, height: 1, background: '#D6DCE5' }}}} />
+        <Text style={{{{ fontSize: 18, fontWeight: 'bold', color: '#1A2230', marginTop: 16 }}}}>口径限定（引用数字前必须一并说明）</Text>
+        <Text style={{{{ fontSize: 15, color: '#4A5568', lineHeight: 1.8, marginTop: 6 }}}}>
+            1. 五方输入分辨率各自原生（704 / 224 / 448 / 896 / 448），渲染统一 704×704；PSNR 评的是输入的 10 视角自身，非留出视角。
+        </Text>
+        <Text style={{{{ fontSize: 15, color: '#4A5568', lineHeight: 1.8 }}}}>
+            2. B003 是 448² 输入但配方为 p8/gpp64（消融 E3 80K），与 448 增训 B001 的 p4/gpp4 同分辨率不同配方 —— 不是分辨率对照。
+        </Text>
+        <Text style={{{{ fontSize: 15, color: '#4A5568', lineHeight: 1.8 }}}}>
+            3. B003 与 B002 高斯数同为 2,007,040 纯属巧合：B002 = (896/4)²×4，B003 = (448/8)²×64，每视角都恰为 200,704。
+        </Text>
+        <Text style={{{{ fontSize: 15, color: '#4A5568', lineHeight: 1.8 }}}}>
+            4. 五个 arm 分属三套互不通用的坐标系（海思端侧 / FineSplat 归一化 / 2Xplat 归一化），各用自己系里的相机建同构轨迹。
+        </Text>
+        <Text style={{{{ fontSize: 15, color: '#4A5568', lineHeight: 1.8 }}}}>
+            5. 海思每 case 仅 10 帧，2Xplat 的 strict 真留出不可用（需 ≥19 帧），故 B003 只能给输入视角自一致数字，不能判几何作弊。
+        </Text>
+    </Box>
+</Slide>'''
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--csv", required=True)
+    ap.add_argument("--stats", required=True)
+    ap.add_argument("--fig-dir", required=True)
+    ap.add_argument("--vid-root", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--work", required=True)
+    ap.add_argument("--expect", type=int, default=0)
+    args = ap.parse_args()
+
+    with open(args.csv, encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    with open(args.stats, encoding="utf-8") as f:
+        stats = json.load(f)
+    assert args.expect == 0 or len(rows) == args.expect, \
+        f"期望 {args.expect} 例，实得 {len(rows)}"
+    n = len(rows)
+    keys = [a[0] for a in ARMS]
+    avg = tuple(sum(float(r[k]) for r in rows) / n for k in keys)
+    print("📊 均值 " + " ".join(f"{k}={v:.4f}" for k, v in zip(keys, avg)))
+
+    work = Path(args.work)
+    work.mkdir(parents=True, exist_ok=True)
+    out = Path(args.out)
+    if out.exists():
+        out.unlink()
+    print("🏗  创建空白 PPT")
+    r = slidep("create", str(out))
+    if r.returncode != 0:
+        sys.exit(f"❌ slidep create 失败：{r.stdout}\n{r.stderr}")
+
+    FIG_DIR = Path(args.fig_dir).resolve()
+    for need in ("fiveway_avg.png", "fiveway_curve.png"):
+        if not (FIG_DIR / need).is_file():
+            sys.exit(f"❌ 缺插图 {FIG_DIR / need}（先跑 47_make_fiveway_figures.py）")
+
+    dsls = [build_cover(avg),
+            build_full_image(str(FIG_DIR / "fiveway_avg.png")),
+            build_full_image(str(FIG_DIR / "fiveway_curve.png"))]
+    for i, dsl in enumerate(dsls):
+        p = work / f"p{i+1:02d}.slide"
+        p.write_text(dsl, encoding="utf-8", newline="\n")
+        if not slidep_append(out, p):
+            sys.exit(f"❌ 第 {i+1} 页失败")
+
+    for idx, row in enumerate(rows):
+        vals = tuple(float(row[k]) for k in keys)
+        p = work / f"c{idx+1:02d}.slide"
+        p.write_text(build_case(row["case"], vals), encoding="utf-8", newline="\n")
+        if not slidep_append(out, p):
+            sys.exit(f"❌ {row['case']} 页失败")
+        if (idx + 1) % 8 == 0:
+            print(f"  ... {idx+1}/{n} 静态页完成")
+
+    pc = work / "z99.slide"
+    pc.write_text(build_conclusion(avg, rows, stats), encoding="utf-8", newline="\n")
+    if not slidep_append(out, pc):
+        sys.exit("❌ 结论页失败")
+
+    prs = Presentation(str(out))
+    print(f"📄 slidep 阶段完成：{len(prs.slides)} 页")
+
+    # case 页定位：**按页内文本找**，不要用「总页数 − case 数」推算
+    def _slide_text(s):
+        return " ".join(sh.text_frame.text for sh in s.shapes
+                        if sh.has_text_frame and sh.text_frame.text)
+
+    case_pages = {}
+    for i, s in enumerate(prs.slides):
+        t = _slide_text(s)
+        for row in rows:
+            if t.startswith(row["case"] + "\u3000五方内插轨迹视频"):
+                case_pages[row["case"]] = i
+    missing = [r["case"] for r in rows if r["case"] not in case_pages]
+    if missing:
+        sys.exit(f"❌ 找不到 case 页：{missing}")
+
+    print(f"  📐 一行五列：W={VID_W:.1f} XS={[round(x,1) for x in XS]} "
+          f"右缘 {XS[-1]+VID_W:.1f} 底 {VID_TOP+VID_H:.1f} / 汇总 {SUMMARY_Y:.0f}")
+
+    n_movie = 0
+    miss_vid = []
+    for idx, row in enumerate(rows):
+        case = row["case"]
+        slide = prs.slides[case_pages[case]]
+        for j, (arm, *_rest) in enumerate(ARMS):
+            mp4 = Path(args.vid_root) / case / arm / "walkthrough.mp4"
+            poster = Path(args.vid_root) / case / arm / "frames" / "frame_0000.png"
+            if not mp4.exists():
+                miss_vid.append(f"{case}/{arm}")
+                continue
+            slide.shapes.add_movie(
+                str(mp4), Pt(XS[j]), Pt(VID_TOP), Pt(VID_W), Pt(VID_H),
+                poster_frame_image=str(poster) if poster.exists() else None,
+                mime_type="video/mp4",
+            )
+            n_movie += 1
+        if (idx + 1) % 8 == 0:
+            print(f"  ... {idx+1}/{n} 视频页完成")
+
+    if miss_vid:
+        print(f"⚠️  缺视频 {len(miss_vid)} 个：{miss_vid[:8]}")
+    print(f"📄 视频叠加完成：{n_movie} 个 mp4 / {len(prs.slides)} 页")
+
+    prs.save(str(out))
+
+    with zipfile.ZipFile(out) as z:
+        seen, items = set(), []
+        for it in z.infolist():
+            if it.filename not in seen:
+                seen.add(it.filename)
+                items.append((it, z.read(it.filename)))
+    with zipfile.ZipFile(out, "w") as z:
+        for it, data in items:
+            z.writestr(it, data)
+    with zipfile.ZipFile(out) as z:
+        names = z.namelist()
+        assert len(names) == len(set(names)), "仍有重复条目"
+        assert z.testzip() is None, "zip 损坏"
+        mp4s = [x for x in names if x.endswith(".mp4")]
+    print(f"🎉 {out}  {out.stat().st_size/1e6:.1f} MB  {len(names)} 条目  内嵌 mp4 {len(mp4s)} 个")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
