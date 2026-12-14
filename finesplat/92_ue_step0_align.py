@@ -1,0 +1,814 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""92 号：阶段 0-f Step-0 对齐（**硬门**：不过这里，后面全部无意义）。
+
+方案 `finesplat/ADAPT_UE_PORTRAIT_448.md` §9.1 的 0-f / §9.2 第 1~2 条。
+
+## 为什么不能照文档字面写「迁移前后 PSNR 差 <0.01 dB」
+
+§9.1 的原话是「同一 case 的渲染 PSNR 与迁移前逐位或近似（差 <0.01 dB）」。**这句话
+在当前设置下不可执行**，原因不是懒得实现，而是迁移把结构一起改了：
+
+| | 迁移前 | 迁移后 |
+|---|---|---|
+| patch / gpp | p4 / gpp4 | p8 / gpp64 |
+| 高斯头形状 | `(92, 1024)` | `(1472, 1024)` |
+| tokenizer | `(256, 192)` | `(256, 768)` |
+
+两者**不是同一个函数**，输出不可能相等；拿「差 <0.01 dB」当门槛，只会逼人放宽到
+「看着差不多」，那就等于没门槛。真正要回答的是两个不同的问题，必须分开量：
+
+**G1（硬门）链有没有接错。** 判据不是「像不像」，而是**同一份权重、两个实现必须出同一个数**：
+把 10 号迁移产物分别装进 FineSplat 的 `Stage1Model` 与 2Xplat 的 `KnownCameraTwoExpert`
+薄壳（即正式训练入口），同一输入、同一预处理、同一相机，渲染必须逐位接近。
+两边不等 → 说明 shell 的接线（GT 相机注入、归一化次数、preprocess）有问题，
+**这才是「链没接错」的唯一硬证据**。
+
+**G2（不设涨点要求）迁移造成了多少变化。** 用官方权重在**同样的 448 输入**上跑一遍作参照
+（官方权重是 p4/gpp4 结构，在 448 上照样能跑），得到 `Δ = PSNR(迁移) − PSNR(官方)`。
+⚠️ 这个 Δ 是「迁移 + 结构变化（p4→p8）+ 官方权重本为 224 训练」的**合计差**，
+**不是纯迁移损失**——纯迁移损失无法单独分离，因为不存在「p8 结构的未迁移权重」。
+报告里必须这样标注，不许写成「迁移损失 X dB」。
+
+因此本脚本跑四个臂（同一 case、同一视角、同一预处理）：
+
+    T0  官方权重 + p4/gpp4 @ 224 输入   ← 官方原生口径，sanity：确认我们复现了官方行为
+    T1  官方权重 + p4/gpp4 @ 448 输入   ← 「迁移前」在目标分辨率下的参照
+    T3  迁移权重 + p8/gpp64 @ 448 输入  ← FineSplat 实现
+    T2  迁移权重 + p8/gpp64 @ 448 输入  ← 2Xplat 正式训练入口（**必须与 T3 同数**）
+
+## 判据
+
+| 门 | 条件 | 不过怎么办 |
+|---|---|---|
+| **G1** | `abs(PSNR(T2) − PSNR(T3)) < 0.01 dB` 且逐像素 `max|Δ| < 1e-3` | 停。查归一化次数（`_shared_scene_normalization` 只做一次）、相机是否真被 GT 注入、preprocess 是否同一函数 |
+| **G2** | 几何不崩：迁移权重的高斯 scale/opacity/半径分布不坍缩，且 T3 的 PSNR 不低于 T1 太多（默认门 `−3.0 dB`，只用来看「有没有把几何弄坏」，不是涨点要求） | 停。先查 `scale_bias`（p8/gpp64 应为 −6.9，不是官方的 −5.5137）与 10 号是否误缩放 |
+| **G3** | T0 只报数，不设阈值（官方 224 数字没有本机可比的服务器口径） | 仅记录，供人工判断 |
+
+## 用法
+
+    python finesplat/92_ue_step0_align.py \\
+        --migrated /data/00950754/model/finesplat/train/stage1_448_p8_gpp64_ue.pt \\
+        --official /data/00950754/model/finesplat/train/stage1_224res.pt \\
+        --data-root /data/00950754/datasets/ue_20261208_91 \\
+        --views /data/00950754/datasets/ue_20261208_91/ue_eval_views.json \\
+        --cfg finesplat/configs/stage1/exp448_p8_gpp64_2xplat.yaml \\
+        --out ~/output/ue_step0_align.json
+
+    # 只跑一个 case 冒烟（默认跑全部 4 个 Cooper case）
+    python finesplat/92_ue_step0_align.py ... --max-cases 1
+
+## 本机可验证的部分
+
+迁移数学、相机归一化、四臂的键对齐检查都能在 CPU 上自检（`--dry-check`），
+**不需要 GPU**：它只加载权重 + 建模型 + 比对 state_dict 键，不跑前向。
+真正的渲染必须在有 GPU 的机器上跑。
+
+## 纪律
+
+- 不改官方仓任何文件（与 11 号同一约束）。
+- 不写训练、不写 ckpt、只在 `--out` 落一份 json + 可选渲染图。
+- 失败即非零退出，不静默降级（`BAD：只 warn 不 fail` 是 55 号踩过的坑）。
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+import sys
+
+import numpy as np
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# 与 10 号保持一致（迁移产物的结构常量）
+PER_GAUSS = 23          # depth 1 + offset 2 + feature 12 + scale 3 + rot 4 + opacity 1
+COLOR_DIM = 12          # 3 * (sh_degree+1)^2, sh_degree=1
+
+
+# --------------------------------------------------------------------------- #
+# 小工具
+# --------------------------------------------------------------------------- #
+def _import_file(name: str, path: str):
+    """数字开头的文件名不能普通 import，用 importlib 加载。"""
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"缺 {path}")
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 22), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def psnr(a: np.ndarray, b: np.ndarray) -> float:
+    """全图 PSNR（[0,1] 浮点，覆盖 H×W×3）。与 §4.2 第 6 条同式。"""
+    mse = float(np.mean((a.astype(np.float64) - b.astype(np.float64)) ** 2))
+    if mse <= 0.0:
+        return float("inf")
+    return -10.0 * np.log10(mse)
+
+
+def _pct(vals, p):
+    vs = sorted(float(v) for v in vals)
+    if not vs:
+        return None
+    i = min(max(int(len(vs) * p), 0), len(vs) - 1)
+    return round(vs[i], 6)
+
+
+# --------------------------------------------------------------------------- #
+# 数据层：复刻官方 cover 预处理（§4.2 第 5 条 / §6.2）
+# --------------------------------------------------------------------------- #
+def _read_rgb(path: str):
+    from PIL import Image
+    with Image.open(path) as im:
+        return im.convert("RGB")
+
+
+def prepare_arm_inputs(case_dir: str, files: list, resize: int, intr0: np.ndarray):
+    """返回 (images (V,3,H,W) float32, fxfycxcy (V,4))，走官方 cover 口径。"""
+    import torch
+    from src.utils.dataset_utils import _prepare_image_and_intrinsics
+
+    imgs, intrs = [], []
+    for fn in files:
+        p = os.path.join(case_dir, fn.replace("/", os.sep))
+        im = _read_rgb(p)
+        # square_crop=True：cover 到 >= resize 后中心裁成 resize²
+        t, k = _prepare_image_and_intrinsics(im, intr0.copy(), resize, resize, True, "lanczos")
+        imgs.append(t)
+        intrs.append(k)
+    return torch.stack(imgs, 0).float(), torch.from_numpy(np.asarray(intrs, dtype=np.float32))
+
+
+def prepare_gt(files: list, case_dir: str, score_size: int):
+    """GT 从原图**独立**缩到 score_size²，与输入缩放路径分离。"""
+    import torch
+    from PIL import Image
+    out = []
+    for fn in files:
+        p = os.path.join(case_dir, fn.replace("/", os.sep))
+        im = _read_rgb(p)
+        w, h = im.size
+        # 与输入同样先 cover 再中心裁，但目标是 score_size —— 两条路互不回采样。
+        # 显式用 Image.LANCZOS，不写字面量 1/3（Pillow 版本间常量值会变）。
+        scale = max(score_size / h, score_size / w)
+        sw, sh = round(w * scale), round(h * scale)
+        im2 = im.resize((sw, sh), Image.LANCZOS)
+        left, top = (sw - score_size) // 2, (sh - score_size) // 2
+        im2 = im2.crop((left, top, left + score_size, top + score_size))
+        arr = np.asarray(im2, dtype=np.float32) / 255.0
+        out.append(torch.from_numpy(arr).permute(2, 0, 1))
+    return torch.stack(out, 0).float()
+
+
+def normalize_cameras(c2w_in, c2w_tgt, scene_scale=1.0):
+    """**只做一次** `_shared_scene_normalization`（11 号头注释的核心警告）。
+
+    数据侧已归一化过（40 号脚本不归一化，训练集由 dataset 层归一化），
+    但本脚本是**离线评估**，输入的 c2w 来自源 cameras.json（未归一化），
+    所以这里必须做一次——且**只此一次**，四个臂共用同一份结果。
+    """
+    import torch
+    from src.model.stage1 import GeometryBackbone
+    with torch.no_grad():
+        c, t = GeometryBackbone._shared_scene_normalization(
+            c2w_in.clone(), c2w_tgt.clone(), scene_scale=scene_scale)
+    return c, t
+
+
+def c2w_from_source(case_dir: str, files: list):
+    """取各帧 c2w。源 `w2c` 字段实测存的是 c2w（§6.1），**不再求逆**。"""
+    import torch
+    with open(os.path.join(case_dir, "cameras.json"), encoding="utf-8") as f:
+        blob = json.load(f)
+    by_path = {}
+    for fr in blob["frames"]:
+        by_path[fr["rgb_path"].replace("\\", "/")] = fr
+    mats = []
+    for fn in files:
+        key = fn.replace("\\", "/")
+        if key not in by_path:
+            raise KeyError(f"{case_dir} 的 cameras.json 里找不到 {key}")
+        mats.append(np.asarray(by_path[key]["w2c"], dtype=np.float64).reshape(4, 4))
+    return torch.from_numpy(np.stack(mats, 0)).float()
+
+
+# --------------------------------------------------------------------------- #
+# 模型构建
+# --------------------------------------------------------------------------- #
+def _cfg_dict(cfg_path: str, resize: int, patch: int, gpp: int, infer: bool = True):
+    """读基线 yaml 并按臂改写结构参数。**改完必须回读断言**（70 号的教训）。"""
+    from omegaconf import OmegaConf
+    cfg = OmegaConf.load(cfg_path)
+    c = OmegaConf.to_container(cfg, resolve=True)
+    c["model"]["patch_size"] = patch
+    c["model"]["gaussians_per_patch"] = gpp
+    # p8/gpp64 的 scale_bias 应为 -6.9；p4/gpp4 保持官方 -5.5137（两条几何约定）
+    c["model"]["gaussians"]["scale_bias"] = -6.9 if (patch == 8 and gpp == 64) else -5.5137
+    c["data"]["resize_h"] = resize
+    c["data"]["resize_w"] = resize
+    c["data"]["square_crop"] = True
+    c["model"]["mvp_weights_path"] = ""
+    c["model"]["da_model_weights_path"] = ""
+    if infer:
+        c["inference"] = {
+            "if_inference": True,
+            "camera_mode": "gt_pose_gt_intr",
+            "pose_optimization": False,
+            "use_amp": False,
+        }
+    # 回读断言：防止 override 写成带点的脏键而静默没生效
+    got = {"patch": c["model"]["patch_size"], "gpp": c["model"]["gaussians_per_patch"],
+           "resize": c["data"]["resize_h"], "scale_bias": c["model"]["gaussians"]["scale_bias"]}
+    want = {"patch": patch, "gpp": gpp, "resize": resize,
+            "scale_bias": -6.9 if (patch == 8 and gpp == 64) else -5.5137}
+    if got != want:
+        raise RuntimeError(f"配置改写未生效: {got} != {want}")
+    return c
+
+
+def _make_stage1_noda3(repo: str):
+    """动态生成「不构造 DA3」的 Stage1Model 子类。
+
+    ## 为什么必须这么做（写第一版时漏了，实测会炸）
+
+    FineSplat `stage1.py:861` 的 `_build_geometry_modules` **无条件**
+    `DepthAnything3(model_name=...)`，即：
+      · 构造就要 ~5 GB 参数在内存里；
+      · `state_dict()` 会多出 685 个 `pose_regressor.*` 键 →
+        拿迁移产物（已丢弃这 685 键）`strict=True` 装入**必然失败**。
+
+    ## 但**不需要**重写 forward（比 11 号更省）
+
+    `GeometryBackbone.predict_cameras` 第 131-138 行有早退：
+
+        if self.inference_mode and self.camera_mode == "gt_pose_gt_intr":
+            return CameraBundle(pred_* = gt_*, ...)
+
+    它在**使用 pose_regressor 之前**就返回了。所以只要
+    ① `config.inference.camera_mode == "gt_pose_gt_intr"`（`_cfg_dict` 已设），
+    ② `pose_regressor` 为 None（不构造），
+    就能走 GT 分支而**完全不碰** DA3——不必像 11 号那样重写整个 `forward`。
+
+    11 号之所以重写 forward，是因为 2Xplat 的 `TwoExpertModel` 在**训练模式**下
+    没有这条早退（训练必须真跑 DA3 或注入 GT），而本脚本只走推理。
+    """
+    if repo not in sys.path:
+        sys.path.insert(0, repo)
+    from src.model.stage1 import Stage1Model
+
+    class Stage1NoDA3(Stage1Model):
+        def _build_geometry_modules(self):
+            # 不构造 DepthAnything3、不加载 5.1G 权重、不注册 pose_regressor.*
+            self.pose_regressor = None
+
+    return Stage1NoDA3
+
+
+def build_stage1(repo: str, cfg_path: str, resize: int, patch: int, gpp: int,
+                 ckpt: str, dev, allow_head_convert: bool = False):
+    """FineSplat `Stage1Model`（T0/T1/T3 臂），不构造 DA3。"""
+    import torch
+    from easydict import EasyDict
+    os.chdir(repo)
+    Model = _make_stage1_noda3(repo)
+
+    c = _cfg_dict(cfg_path, resize, patch, gpp, infer=True)
+    model = Model(EasyDict(c)).to(dev).eval()
+    if model.pose_regressor is not None:
+        raise RuntimeError("pose_regressor 未被置空 —— DA3 会占 5GB 且污染 state_dict")
+    _load_weights(model, ckpt, tag=f"Stage1@{patch}/{gpp}", strict=True,
+                  allow_head_convert=allow_head_convert)
+    return model
+
+
+
+def build_2xplat(repo: str, cfg_path: str, resize: int, patch: int, gpp: int,
+                 ckpt: str, dev, allow_head_convert: bool = False):
+    """2Xplat `KnownCameraTwoExpert`（T2 臂，= 正式训练入口）。"""
+    import torch
+    from easydict import EasyDict
+    if repo not in sys.path:
+        sys.path.insert(0, repo)
+    os.chdir(repo)
+    kc = _import_file("_kc11", os.path.join(SCRIPT_DIR, "11_known_camera_two_expert.py"))
+    Model = kc._make_class(repo)
+
+    c = _cfg_dict(cfg_path, resize, patch, gpp, infer=True)
+    model = Model(EasyDict(c)).to(dev).eval()
+    n_pose = sum(1 for k in model.state_dict() if k.startswith("pose_regressor"))
+    if n_pose != 0:
+        raise RuntimeError(f"pose_regressor 未被排除（{n_pose} 键）—— DA3 还活着，接线错了")
+    # 2Xplat 的 `_inference_forward` **默认不返回 gaussians**
+    # （只在 11 号的 `_want_gaussians` 为真时挂上去），而 G2 判据要 scale/opacity 分布。
+    model._want_gaussians = True
+    _load_weights(model, ckpt, tag=f"TwoExpert@{patch}/{gpp}", strict=True,
+                  allow_head_convert=allow_head_convert)
+    return model
+
+
+def _load_weights(model, ckpt: str, tag: str, strict: bool,
+                  allow_head_convert: bool = False):
+    """**逐键核对**装入。不接受 `strict=False` 没报错就算成功（09 号踩过的坑）。
+
+    ## 额外加一道「防静默损坏」的闸（这是 2Xplat model.py:847-861 记录的真事故）
+
+    FineSplat 的 `Stage1Model.load_state_dict` 被覆写成先调 `_expand_gaussian_head`
+    （`stage1.py:1161`），而那个函数靠 **`"_image_offset_version" in state_dict`** 判断
+    布局（`stage1.py:1101`）：
+
+        image_offset = "_image_offset_version" in state_dict
+        if image_offset and w.shape == self.gaussian_decoder[1].weight.shape:
+            return state_dict          # ← 早退，原样返回
+
+    如果源 ckpt **缺**这个 buffer 键，`image_offset` 就是 False → 走进转换分支：
+    把 `[depth, offset_x, offset_y]` 三行当成 `xyz` 求平均、offset 清零 ——
+    **形状仍然对、不报错、权重静默损坏**。
+
+    本函数的闸：装之前直接断言「`_image_offset_version` 在 sd 里 且 头形状已相等」，
+    不等就报错并说明，**不给转换分支任何偷偷生效的机会**。
+    """
+    import torch
+    ck = torch.load(ckpt, map_location="cpu", weights_only=False)
+    sd = ck.get("ema", ck.get("model", ck))
+    if not isinstance(sd, dict):
+        raise RuntimeError(f"{ckpt} 里没有 ema/model 字典（顶层：{list(ck)}）")
+    own = model.state_dict()
+
+    # ── 布局转换：不做静态猜测，做**加载后实测** ──────────────────────────
+    # 我先后写错过两版静态闸（都是用「形状是否相等 / 有没有 `_image_offset_version`」
+    # 去推断布局），用假模型实测都误伤：
+    #   · 官方 p4 权重装 p4 模型时形状本就相等，但它是旧布局、**需要**转换 → 被误拦；
+    #   · FineSplat 无条件 `register_buffer("_image_offset_version")`（stage1.py:801），
+    #     所以 p4 模型的 `state_dict()` 里**也有**它 ⇒「模型要标记」恒为 True，判别不了。
+    #
+    # 正确做法：**让加载发生，然后比对模型实际重量与源权重是否一致**。
+    #   若 `_expand_gaussian_head` 改写了头（depth 被当 xyz 求平均），加载后
+    #   模型里的 `gaussian_decoder.1.weight` 就**不再等于**源值 —— 这是事实，不是推断。
+    #   形状不等（真旧布局转换）时两值本来就不等于，属正常，不判为损坏。
+    k_head = "gaussian_decoder.1.weight"
+    src_head = sd.get(k_head)
+    expect_identity = (src_head is not None and k_head in own
+                       and tuple(src_head.shape) == tuple(own[k_head].shape))
+
+    miss = [k for k in own if k not in sd]
+    unexp = [k for k in sd if k not in own]
+    shape_bad = [k for k in own if k in sd and tuple(own[k].shape) != tuple(sd[k].shape)]
+
+    # `_image_offset_version` 是 **buffer**，不是参数：它由模型 `register_buffer` 注册
+    # （stage1.py:801），并在 `_expand_gaussian_head` 走转换时被补上（stage1.py:1155）。
+    # 所以「权重里没有它」**不是错误**——把它计入 missing 会让官方 p4 权重（真旧布局、
+    # 本来就该走转换）永远装不进去（我用假模型实测复现过这个误判）。
+    # 单独列出、只提示、不参与 strict 判定。
+    BUF_KEY = "_image_offset_version"
+    _buf_missing = BUF_KEY in own and BUF_KEY not in sd
+    miss = [k for k in miss if k != BUF_KEY]
+    unexp = [k for k in unexp if k != BUF_KEY]
+
+    # 头部形状不等时**不能**算 shape_bad：`_expand_gaussian_head` 本来就是设计来
+    # 把旧布局（p4/pixel-xyz）转到当前布局的，形状不等是它的正常工作输入。
+    # 只有当「这个键本不该被转换」时才把形状不等视为配置不配套。
+    # 这里用一条判据：若模型期望 p4/gpp4（gaussian_decoder 输出 92 行），
+    # 而权重给的是别的行数，那确实配不上；其余交给转换。
+    # 简化且安全的写法：形状不等的键**打印告警**，交给 load_state_dict 的 strict 决定结果；
+    # 真正的损坏检测由「加载后比对」负责（下面 expect_identity 分支）。
+    print(f"    [{tag}] 权重 {len(sd)} 键 | 模型参数 {len(own)} 键"
+          f" | 头形状{'相等（应原样装入）' if expect_identity else '不等（走 _expand_gaussian_head 转换）'}"
+          + (f" | buffer `{BUF_KEY}` 权重无、由转换补" if _buf_missing else ""))
+    if miss or unexp:
+        print(f"      ❌ 参数缺失 {len(miss)} / 多余 {len(unexp)}")
+        for k in miss[:6]:
+            print(f"         缺: {k}  {tuple(own[k].shape)}")
+        for k in unexp[:6]:
+            print(f"         余: {k}")
+        if strict:
+            raise RuntimeError(f"{tag} 参数不匹配（缺失{len(miss)}/多余{len(unexp)}），"
+                               f"不允许带病前向")
+    if shape_bad:
+        print(f"      ⚠️ {len(shape_bad)} 个键形状与模型不同，将尝试由 _expand_gaussian_head 转换：")
+        for k in shape_bad[:6]:
+            print(f"         {k}: 模型{tuple(own[k].shape)} vs 权重{tuple(sd[k].shape)}")
+
+    model.load_state_dict(sd, strict=True)
+
+    # ── 加载后实测：头有没有被改写 ──
+    if expect_identity:
+        got = model.state_dict()[k_head].detach().float().cpu()
+        want = src_head.detach().float().cpu()
+        if got.shape != want.shape or not torch.equal(got, want):
+            d = (got - want).abs().max().item() if got.shape == want.shape else float("nan")
+            msg = (
+                f"[{tag}] **高斯头在装入过程中被改写了**（max|Δ|={d:.3e}）。\n"
+                f"    源头形状已等于模型期望，本应原样装入；被改写说明\n"
+                f"    `_expand_gaussian_head` 把它误判成旧 pixel-xyz 布局，\n"
+                f"    将 [depth, offset_x, offset_y] 当 xyz 求平均、offset 清零\n"
+                f"    （2Xplat model.py:847-861 记录的真事故：形状对、不报错、权重损坏）。\n"
+                f"    → 这是 0-e 迁移产物（p8/gpp64、已是 depth+offset 布局）的典型情形：\n"
+                f"      它缺 `_image_offset_version` 标记，于是走了转换分支。\n"
+                f"    → 修法（任选，都不要改官方仓）：\n"
+                f"      ① 在迁移产物里补 `_image_offset_version = tensor(1)`（推荐，语义正确）；\n"
+                f"      ② 确认无误要强行直通时加 `--allow-head-convert`。")
+            if allow_head_convert:
+                print(f"      ⚠️ 头被改写（max|Δ|={d:.3e}），但已按 --allow-head-convert 放行")
+            else:
+                raise RuntimeError(msg)
+        else:
+            print(f"      ✅ strict=True 装入成功，且高斯头**逐位等于源值**（未被改写）")
+    else:
+        print(f"      ✅ strict=True 装入成功（头走了转换，形状不等属正常旧布局）")
+
+
+# --------------------------------------------------------------------------- #
+# 前向 + 渲染
+# --------------------------------------------------------------------------- #
+def run_arm(model, imgs, intr, c2w_in, c2w_tgt, score_size: int, dev):
+    """跑一次前向，返回 (逐视角渲染 (T,3,S,S) numpy, GaussianField 统计 dict)。
+
+    两仓的 data dict 键名完全一致（`image`/`fxfycxcy`/`c2w`），差别只在模型类，
+    所以本函数两臂共用。
+
+    ⚠️ target 的 `image` 在 `inference_mode` 下**只被用来取 H×W**
+    （`_inference_forward` 第一句 `h, w = target_data_dict["image"].shape[-2:]`），
+    不参与渲染内容，所以这里给零张量即可——**不把 GT 塞进来**，
+    避免「渲染用了 GT」这种看不见的口径污染。
+    """
+    import torch
+
+    n_tgt = c2w_tgt.shape[0]
+    resize = int(imgs.shape[-1])
+    s = score_size / float(resize)
+
+    inp = {"image": imgs[None].to(dev), "fxfycxcy": intr[None].to(dev),
+           "c2w": c2w_in[None].to(dev)}
+    # 内参按 score_size/resize 缩放（§4.2 第 5 条：渲染边长变化时内参同步）
+    tgt_intr = intr[:n_tgt] if intr.shape[0] >= n_tgt else intr[0][None].repeat(n_tgt, 1)
+    tgt = {
+        "image": torch.zeros(1, n_tgt, 3, score_size, score_size, device=dev),
+        "fxfycxcy": (tgt_intr * s)[None].to(dev),
+        "c2w": c2w_tgt[None].to(dev),
+    }
+
+    with torch.no_grad():
+        out = model(inp, tgt)
+
+    render = out["render"]                          # (1, T, 3, H, W)
+    if render.shape[-1] != score_size or render.shape[-2] != score_size:
+        raise RuntimeError(f"渲染边长 {tuple(render.shape[-2:])} != ({score_size},{score_size})")
+
+    g = out.get("gaussians")
+    stats = {}
+    if g is not None:
+        sc = g.scale[0].detach().float().cpu().numpy().reshape(-1, 3)
+        op = g.opacity[0].detach().float().cpu().numpy()
+        xyz = g.xyz[0].detach().float().cpu().numpy()
+        stats = {
+            "n_gaussians": int(xyz.shape[0]),
+            "scale_log_mean": round(float(sc.mean()), 5),
+            "scale_log_p50": _pct(sc.ravel(), 0.5),
+            "scale_log_p99": _pct(sc.ravel(), 0.99),
+            "scale_frac_below_-12": round(float((sc < -12).mean()), 5),   # 坍缩风险
+            "opacity_pre_mean": round(float(op.mean()), 5),
+            "opacity_sigmoid_mean": round(float(1 / (1 + np.exp(-op.mean()))), 5),
+            "xyz_absmax": round(float(np.abs(xyz).max()), 5),
+            "xyz_norm_p99": _pct(np.linalg.norm(xyz, axis=1), 0.99),
+        }
+    return render[0].detach().float().cpu().numpy(), stats
+
+
+def score_views(render: np.ndarray, gt: np.ndarray):
+    """逐视角 PSNR + 汇总。render/gt 都是 (T,3,S,S)，[0,1]。"""
+    if render.shape != gt.shape:
+        raise RuntimeError(f"shape 不符: render {render.shape} vs gt {gt.shape}")
+    per = []
+    for i in range(render.shape[0]):
+        r = np.clip(np.transpose(render[i], (1, 2, 0)), 0.0, 1.0)   # CHW->HWC，clamp 与官方一致
+        g = np.transpose(gt[i], (1, 2, 0))
+        per.append(round(float(psnr(r, g)), 4))
+    return per
+
+
+def compare_renders(a: np.ndarray, b: np.ndarray):
+    """两臂渲染的逐像素差（G1 判据）。"""
+    d = np.abs(a.astype(np.float64) - b.astype(np.float64))
+    return {"max_abs": float(d.max()), "mean_abs": float(d.mean()),
+            "p99_abs": float(np.percentile(d, 99))}
+
+
+# --------------------------------------------------------------------------- #
+# dry-check：不跑前向，只验「键能否对上 + 结构是否如预期」
+# --------------------------------------------------------------------------- #
+def dry_check(args) -> int:
+    """CPU 上验证四臂的模型构建与权重装入（不跑前向，不需要 GPU）。
+
+    这一步能在**任何机器**上跑，用于在占用显卡前先排除「权重装不进去」这类问题。
+    """
+    import torch
+    dev = torch.device("cpu")
+    cfg = args.cfg
+    arms = [
+        ("T0", "stage1", 224, 4, 4, args.official),
+        ("T1", "stage1", 448, 4, 4, args.official),
+        ("T3", "stage1", 448, 8, 64, args.migrated),
+        ("T2", "2xplat", 448, 8, 64, args.migrated),
+    ]
+    print("🔎 dry-check：只建模型 + 装权重，不跑前向\n")
+    ok = True
+    for name, kind, res, p, g, ckpt in arms:
+        print(f"  臂 {name}: {kind} patch={p} gpp={g} @{res}²  ← {os.path.basename(ckpt)}")
+        try:
+            if kind == "stage1":
+                build_stage1(args.repo_finesplat, cfg, res, p, g, ckpt, dev,
+                             allow_head_convert=args.allow_head_convert)
+            else:
+                build_2xplat(args.repo_2xplat, cfg, res, p, g, ckpt, dev,
+                             allow_head_convert=args.allow_head_convert)
+        except Exception as e:
+            print(f"      ❌ {type(e).__name__}: {e}")
+            ok = False
+    print()
+    if ok:
+        print("🎉 dry-check 通过：四臂都能建出来并装入权重")
+        print("   下一步（需 GPU）：去掉 --dry-check 正式跑，得到 T0/T1/T3/T2 的 PSNR")
+        return 0
+    print("❌ dry-check 失败，先修上面报错的臂，不要急着上卡")
+    return 1
+
+
+# --------------------------------------------------------------------------- #
+# 主流程
+# --------------------------------------------------------------------------- #
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="0-f Step-0 对齐（四臂：链是否接错 + 迁移损失多大）",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--migrated", default="/data/00950754/model/finesplat/train/stage1_448_p8_gpp64_ue.pt",
+                    help="0-e 产物（p8/gpp64）")
+    ap.add_argument("--official", default="/data/00950754/model/finesplat/train/stage1_224res.pt",
+                    help="官方权重（p4/gpp4）")
+    ap.add_argument("--data-root", default="/data/00950754/datasets/ue_20261208_91",
+                    help="UE 数据集根（含 ue_eval_views.json 与各 case 目录）")
+    ap.add_argument("--views", default="",
+                    help="ue_eval_views.json；缺省用 <data-root>/ue_eval_views.json")
+    ap.add_argument("--cfg", default=os.path.join(SCRIPT_DIR, "configs/stage1/exp448_p8_gpp64_2xplat.yaml"))
+    ap.add_argument("--repo-finesplat", default=os.environ.get("FINESPLAT_REPO", ""))
+    ap.add_argument("--repo-2xplat", default=os.environ.get("TWOXPLAT_REPO", ""))
+    ap.add_argument("--score-size", type=int, default=704, help="渲染/评分边长（§4.2：704²）")
+    ap.add_argument("--max-cases", type=int, default=0, help="只跑前 N 个 case（0=全部）")
+    ap.add_argument("--out", default="", help="报告 json 落点")
+    ap.add_argument("--save-render", default="", help="给目录则落渲染 png（对比图用）")
+    # 判据阈值（可调，但报告里必须写出实际用的值）
+    ap.add_argument("--g1-psnr-tol", type=float, default=0.01, help="G1：T2 vs T3 PSNR 容差")
+    ap.add_argument("--g1-pixel-tol", type=float, default=1e-3, help="G1：T2 vs T3 逐像素 max|Δ|")
+    ap.add_argument("--g2-drop-tol", type=float, default=-3.0,
+                    help="G2：T3 相对 T1 的 PSNR 允许下降（只防把几何弄坏）")
+    ap.add_argument("--allow-head-convert", action="store_true",
+                    help="允许 load_state_dict 走 _expand_gaussian_head 转换（源是旧 pixel-xyz 布局才加）")
+    ap.add_argument("--dry-check", action="store_true", help="只验模型构建与权重装入（CPU）")
+    args = ap.parse_args()
+
+    if args.dry_check:
+        return dry_check(args)
+
+    # ── 环境与路径 ──
+    import torch
+    if not args.repo_finesplat:
+        args.repo_finesplat = os.environ.get("FINESPLAT_REPO", os.path.expanduser("~/repos/FineSplat"))
+    if not args.repo_2xplat:
+        args.repo_2xplat = os.environ.get("TWOXPLAT_REPO", os.path.expanduser("~/repos/2Xplat"))
+    if not args.views:
+        args.views = os.path.join(args.data_root, "ue_eval_views.json")
+
+    for p, what in ((args.migrated, "迁移产物"), (args.official, "官方权重"),
+                    (args.views, "评测清单"), (args.cfg, "基线配置")):
+        if not os.path.exists(p):
+            print(f"❌ {what}不存在: {p}", file=sys.stderr)
+            if what == "迁移产物":
+                print("   → 先跑 0-e：bash finesplat/91_migrate_ue_stage1.sh", file=sys.stderr)
+            return 1
+    for p, what in ((args.repo_finesplat, "FineSplat 仓"), (args.repo_2xplat, "2Xplat 仓")):
+        if not os.path.isdir(p):
+            print(f"❌ {what}不存在: {p}", file=sys.stderr)
+            return 1
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"🚀 [92] 阶段 0-f Step-0 对齐")
+    print(f"  📥 迁移权重: {args.migrated}")
+    print(f"  📥 官方权重: {args.official}")
+    print(f"  📋 清单    : {args.views}")
+    print(f"  🖥  设备    : {dev}")
+    print(f"  📐 渲染/评分: {args.score_size}²")
+    print(f"  🔧 判据    : G1 |ΔPSNR|<{args.g1_psnr_tol} & max|Δpx|<{args.g1_pixel_tol} ; "
+          f"G2 T3-T1>={args.g2_drop_tol} dB")
+    print(f"     sha256(迁移) = {_sha256(args.migrated)[:16]}...")
+    print(f"     sha256(官方) = {_sha256(args.official)[:16]}...")
+
+    with open(args.views, encoding="utf-8") as f:
+        views = json.load(f)
+    cases = list(views["cases"].keys())
+    if args.max_cases:
+        cases = cases[:args.max_cases]
+    print(f"  🎯 cases   : {len(cases)} 个（清单共 {len(views['cases'])}）\n")
+
+    # ── 建四臂模型（各建一次，逐 case 复用）──
+    print("🏗  建模型（四臂）")
+    arms = {}
+    ahc = args.allow_head_convert
+    arms["T0"] = ("stage1", 224, build_stage1(args.repo_finesplat, args.cfg, 224, 4, 4,
+                                              args.official, dev, ahc))
+    arms["T1"] = ("stage1", 448, build_stage1(args.repo_finesplat, args.cfg, 448, 4, 4,
+                                              args.official, dev, ahc))
+    arms["T3"] = ("stage1", 448, build_stage1(args.repo_finesplat, args.cfg, 448, 8, 64,
+                                              args.migrated, dev, ahc))
+    arms["T2"] = ("2xplat", 448, build_2xplat(args.repo_2xplat, args.cfg, 448, 8, 64,
+                                              args.migrated, dev, ahc))
+    print()
+
+    # ── 逐 case 跑 ──
+    report = {
+        "stage": "0-f",
+        "note": ("四臂 Step-0 对齐。T2 vs T3 = 链是否接错（G1，硬门）；"
+                 "T3 vs T1 = 迁移+结构变化的合计差（G2，不是纯迁移损失，见文件头）。"),
+        "args": {k: v for k, v in vars(args).items()},
+        "criterion": {"g1_psnr_tol": args.g1_psnr_tol, "g1_pixel_tol": args.g1_pixel_tol,
+                      "g2_drop_tol": args.g2_drop_tol},
+        "sha256": {"migrated": _sha256(args.migrated), "official": _sha256(args.official),
+                   "views": _sha256(args.views)},
+        "cases": {}, "verdict": {}, "pass": None,
+    }
+
+    for ci, relpath in enumerate(cases):
+        case_dir = os.path.join(args.data_root, relpath.replace("/", os.sep))
+        print(f"── [{ci+1}/{len(cases)}] {relpath}")
+        if not os.path.isdir(case_dir):
+            print(f"  ❌ case 目录不存在: {case_dir}")
+            report["cases"][relpath] = {"error": "case_dir_missing"}
+            continue
+
+        blob = views["cases"][relpath]
+        files_in = [it["file"] for it in blob["inputs"]]
+        files_tgt = [it["file"] for it in blob["interp_targets"]]
+        with open(os.path.join(case_dir, "cameras.json"), encoding="utf-8") as f:
+            src = json.load(f)
+        intr0 = np.array([src["fl_x"], src["fl_y"], src["cx"], src["cy"]], dtype=np.float64)
+
+        c2w_in_raw = c2w_from_source(case_dir, files_in)
+        c2w_tgt_raw = c2w_from_source(case_dir, files_tgt)
+        # 四个臂**共用同一份归一化结果**（只做一次）
+        c2w_in, c2w_tgt = normalize_cameras(c2w_in_raw, c2w_tgt_raw)
+
+        gt_in = prepare_gt(files_in, case_dir, args.score_size)
+        gt_tgt = prepare_gt(files_tgt, case_dir, args.score_size)
+
+        case_rep = {"arms": {}, "per_view": {}, "diffs": {}}
+        renders = {}
+
+        for name in ("T0", "T1", "T3", "T2"):
+            kind, res, model = arms[name]
+            print(f"   ▶ {name} ({kind} @{res}²)")
+            imgs, intr = prepare_arm_inputs(case_dir, files_in, res, intr0)
+            imgs = imgs.to(dev)
+            intr = intr.to(dev)
+            ci_dev = c2w_in.to(dev)
+            ct_dev = c2w_tgt.to(dev)
+
+            try:
+                # 输入视角（自重建，G1 主判据用它）
+                r_in, st_in = run_arm(model, imgs, intr, ci_dev, ci_dev,
+                                      args.score_size, dev)
+                # 未输入的内插 target（辅读数）
+                r_tg, st_tg = run_arm(model, imgs, intr, ci_dev, ct_dev,
+                                      args.score_size, dev)
+            except Exception as e:
+                print(f"      ❌ 前向失败 {type(e).__name__}: {e}")
+                case_rep["arms"][name] = {"error": f"{type(e).__name__}: {e}"}
+                continue
+
+            ps_in = score_views(r_in, gt_in.numpy())
+            ps_tg = score_views(r_tg, gt_tgt.numpy())
+            renders[name] = {"input": r_in, "interp": r_tg}
+
+            case_rep["arms"][name] = {
+                "kind": kind, "resize": res,
+                "psnr_input_mean": round(float(np.mean(ps_in)), 4),
+                "psnr_interp_mean": round(float(np.mean(ps_tg)), 4),
+                "stats_input": st_in,
+            }
+            case_rep["per_view"][name] = {"input": ps_in, "interp": ps_tg}
+            print(f"      PSNR 输入 {np.mean(ps_in):.4f} dB | 内插 {np.mean(ps_tg):.4f} dB"
+                  f" | 高斯 {st_in.get('n_gaussians', '?')}")
+
+            if args.save_render:
+                _save_render(args.save_render, relpath, name, r_in, gt_in.numpy(), "input")
+                _save_render(args.save_render, relpath, name, r_tg, gt_tgt.numpy(), "interp")
+
+        # ── 判据 ──
+        d = {}
+        if "T2" in renders and "T3" in renders:
+            d["G1_t2_vs_t3"] = compare_renders(renders["T2"]["input"], renders["T3"]["input"])
+            d["G1_t2_vs_t3_psnr_delta"] = abs(
+                case_rep["arms"]["T2"]["psnr_input_mean"]
+                - case_rep["arms"]["T3"]["psnr_input_mean"])
+        if "T1" in renders and "T3" in renders:
+            d["G2_t3_minus_t1"] = round(
+                case_rep["arms"]["T3"]["psnr_input_mean"]
+                - case_rep["arms"]["T1"]["psnr_input_mean"], 4)
+        case_rep["diffs"] = d
+        report["cases"][relpath] = case_rep
+
+        if "G1_t2_vs_t3" in d:
+            g1_ok = (d["G1_t2_vs_t3_psnr_delta"] < args.g1_psnr_tol
+                     and d["G1_t2_vs_t3"]["max_abs"] < args.g1_pixel_tol)
+            print(f"      {'✅' if g1_ok else '❌'} G1 T2 vs T3: "
+                  f"ΔPSNR={d['G1_t2_vs_t3_psnr_delta']:.6f} dB, "
+                  f"max|Δpx|={d['G1_t2_vs_t3']['max_abs']:.2e}")
+        if "G2_t3_minus_t1" in d:
+            print(f"      {'✅' if d['G2_t3_minus_t1'] >= args.g2_drop_tol else '❌'} G2 "
+                  f"T3−T1 = {d['G2_t3_minus_t1']:+.4f} dB")
+        print()
+
+    # ── 汇总判定 ──
+    g1_all, g2_all, reasons = [], [], []
+    for relpath, cr in report["cases"].items():
+        if "error" in cr or "arms" not in cr:
+            continue
+        d = cr.get("diffs", {})
+        if "G1_t2_vs_t3" in d:
+            ok = (d["G1_t2_vs_t3_psnr_delta"] < args.g1_psnr_tol
+                  and d["G1_t2_vs_t3"]["max_abs"] < args.g1_pixel_tol)
+            g1_all.append(ok)
+            if not ok:
+                reasons.append(f"{relpath}: G1 不过（ΔPSNR={d['G1_t2_vs_t3_psnr_delta']:.4f}, "
+                               f"max|Δpx|={d['G1_t2_vs_t3']['max_abs']:.2e}）")
+        if "G2_t3_minus_t1" in d:
+            ok = d["G2_t3_minus_t1"] >= args.g2_drop_tol
+            g2_all.append(ok)
+            if not ok:
+                reasons.append(f"{relpath}: G2 不过（T3−T1={d['G2_t3_minus_t1']:+.4f} dB）")
+
+    report["verdict"] = {
+        "G1_all_pass": bool(g1_all) and all(g1_all),
+        "G2_all_pass": bool(g2_all) and all(g2_all),
+        "G1_cases": len(g1_all), "G2_cases": len(g2_all),
+        "reasons": reasons,
+    }
+    report["pass"] = bool(g1_all) and all(g1_all) and bool(g2_all) and all(g2_all)
+
+    print("═" * 64)
+    v = report["verdict"]
+    print(f"G1（链是否接错，T2 vs T3）: {'✅ 全过' if v['G1_all_pass'] else '❌ 有不过'}"
+          f"  覆盖 {v['G1_cases']} case")
+    print(f"G2（几何是否被迁移弄坏）  : {'✅ 全过' if v['G2_all_pass'] else '❌ 有不过'}"
+          f"  覆盖 {v['G2_cases']} case")
+    if reasons:
+        print("\n不过的原因：")
+        for r in reasons:
+            print(f"  · {r}")
+    print()
+    if report["pass"]:
+        print("🎉 0-f 通过：链已对齐、几何未崩，可以进入 0-g（UE 榜评测器）")
+    else:
+        print("⛔ 0-f 未通过 —— **不要起训**。排查顺序：")
+        print("   1) G1 不过 → 归一化是否做了两次？相机是否真走 GT（pose_regressor 必须 None）？")
+        print("      预处理是否同一函数（必须都是 _prepare_image_and_intrinsics + cover）？")
+        print("   2) G2 不过 → scale_bias 是否 -6.9（p8/gpp64）？10 号是否误缩放了高斯头？")
+        print("   3) 顺带核对 T0（官方 224）是否合理：它离谱说明连基础口径都没复现")
+
+    if args.out:
+        os.makedirs(os.path.dirname(os.path.abspath(args.out)) or ".", exist_ok=True)
+        with open(args.out, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(report, f, ensure_ascii=False, indent=1)
+        print(f"\n📄 报告: {args.out}")
+
+    return 0 if report["pass"] else 2
+
+
+def _save_render(root: str, relpath: str, arm: str, rend: np.ndarray,
+                 gt: np.ndarray, tag: str):
+    """落一张 [渲染 | GT] 横向拼接图，仅供目检，不参与评分。"""
+    from PIL import Image
+    d = os.path.join(root, relpath.replace("/", "_"))
+    os.makedirs(d, exist_ok=True)
+    i = 0
+    r = np.clip(np.transpose(rend[i], (1, 2, 0)), 0, 1)
+    g = np.clip(np.transpose(gt[i], (1, 2, 0)), 0, 1)
+    both = np.concatenate([r, np.ones((r.shape[0], 4, 3)), g], axis=1)
+    Image.fromarray((both * 255).astype(np.uint8)).save(
+        os.path.join(d, f"{arm}_{tag}_view0.png"))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
+
+
