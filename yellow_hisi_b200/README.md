@@ -232,6 +232,8 @@ bash 17_eval_abc.sh
 
 > E3 已闭合（C80K PSNR 不降 + FLOPs 21%），E4 验证加深几何收益。
 > **变量只有层数**：其余配方与 E3 完全一致（lr 1e-5 / warmup 2000 / random / batch 4卡×2）。
+> ⏱️ **步数 120K**（2026-12-14 峰哥定：85K→120K 跑满 cosine horizon；train_steps=120000 不动
+> → 前 80K 的 lr 曲线与 E3 完全一致，C80K 对照链不丢；200K 否决理由见方案 §2 变更记录）。
 > 判定：heldout PSNR ≥ E3 C80K + 0.3dB（方案 §5）。
 > 🎛️ **换卡**（2026-12-14 加）：默认 4,5 被别人占了时用 `HISI_B200_GPUS=0,1` 前缀，
 > 脚本启动前会打全卡占用表并校验卡号（14/15 号同款）。
@@ -270,19 +272,21 @@ HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp6
 HISI_B200_OUT_DIR=~/w00950754/model/exp448_smoke_e4 \
   bash 14_smoke_200.sh
 
-# ④ 正式 85K（4 卡，有效 batch = 4×2=8，新 OUT_DIR）
+# ④ 正式 120K = 跑满 cosine horizon（4 卡，有效 batch = 4×2=8，新 OUT_DIR）
+#    ⚠️ 120K → 约 60 个 ckpt（42 层单个比 E3 的 5.0 GB 更大），先 df -h 确认输出盘
 HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
 HISI_B200_BATCH=2 HISI_B200_GPUS=0,2,3,6 \
 HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
-HISI_B200_CKPT_EVERY=2000 \
+HISI_B200_STOP_STEPS=120000 HISI_B200_CKPT_EVERY=2000 \
 HISI_B200_MIGRATED_CKPT=~/w00950754/model/exp448/stage1_448_p8_gpp64_depth3x.pt \
 HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth3x.yaml \
 HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e4 \
   bash 15_formal_85k.sh
 
-# ⑤ 曲线与评测（17 号 ABC_CKPT_DIR 指 E4 目录；档位默认 C80K/C10K/C40K 与 E3 同款）
+# ⑤ 曲线与评测（17 号 ABC_CKPT_DIR 指 E4 目录；主点 C80K 不动，额外点加 C120K）
 bash 16_plot_curve.sh
-ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e4/ckpt_formal bash 17_eval_abc.sh
+ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e4/ckpt_formal \
+ABC_EXTRA_STEPS=10000,40000,120000 bash 17_eval_abc.sh
 ```
 
 ### 导出评测 ckpt（20 号：只留 EMA 的瘦身 pt，下载回本机评测）
@@ -301,9 +305,9 @@ bash 20_export_eval_ckpt.sh
 # 顺带导对照点 C10K/C40K（与 17 号评测同款组合）
 EXPORT_STEPS=10000,40000,80000 bash 20_export_eval_ckpt.sh
 
-# 导 E4 的（换源目录；第一轮同理换 4gpu_b2）
+# 导 E4 的（换源目录；E4 跑到 120K，对照点加 120000；第一轮同理换 4gpu_b2）
 EXPORT_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e4/ckpt_formal \
-EXPORT_STEPS=10000,40000,80000 bash 20_export_eval_ckpt.sh
+EXPORT_STEPS=10000,40000,80000,120000 bash 20_export_eval_ckpt.sh
 
 # 覆盖已存在的导出文件（默认 0=跳过）
 EXPORT_FORCE=1 bash 20_export_eval_ckpt.sh

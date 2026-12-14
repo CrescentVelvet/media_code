@@ -46,6 +46,14 @@ PSNR 口径可解释 —— 是**有意的历史设计**。2026-12-12 黄区诊�
 其它值（kmeans/json_target 等）判失败。详见
 `finesplat/ABLATION_448_P8_GPP64_NEXT_ROUND.md` §5.3/§7。
 
+## 断言 12 的放宽（2026-12-14 晚）
+
+原设计 `stop_steps != train_steps` 为硬门，防「把停机点当 horizon 用导致 lr 曲线变形」。
+E4（MVP 加深×3）决定 stop=120000=train_steps=120000「跑满 horizon」：horizon 本身
+没动，lr 曲线形状不变（前 80K 与 E3 完全一致），属**有意设计** → 该硬门降级为打印
+⚠️ 提示后放行。`stop_steps <= train_steps` 硬门保留（补丁会 raise）。
+详见 `finesplat/ABLATION_448_P8_GPP64_DEPTH3X.md` §2 步数变更记录。
+
 ## 用法
 
     python 01g_check_exp448_2xplat_config.py
@@ -360,8 +368,15 @@ def main() -> int:
     if ts is not None and ss is not None:
         c.ok(int(ss) <= int(ts), f"stop_steps({int(ss)}) <= train_steps({int(ts)})",
              "补丁会 raise")
-        c.ok(int(ss) != int(ts),
-             f"stop_steps({int(ss)}) != train_steps({int(ts)})（否则分离无意义）")
+        # 🔴 2026-12-14 晚放宽：E4 决定 stop=120000=train_steps（跑满 horizon）。
+        #    「必须分离」的原意是防「把停机点当 horizon 用而改 lr 曲线形状」——
+        #    相等时 horizon 本身没动，曲线形状不变，是有意设计 → 硬门降级为提示。
+        if int(ss) == int(ts):
+            print(f"  ⚠️ stop_steps == train_steps = {int(ts)}：跑满 horizon 的有意设计"
+                  f"（2026-12-14 E4 120K，lr 走完整 cosine，形状不变）")
+            c.ok(True, "stop == train（E4 有意跑满 horizon，放行）")
+        else:
+            c.ok(True, f"stop_steps({int(ss)}) < train_steps({int(ts)})（horizon 中途停机）")
 
     # ── 9. 启动语义（两种合法组合，混用会静默出错）──
     print("\n## 9. 启动语义（首次启动 / 断点恢复必须配套）")

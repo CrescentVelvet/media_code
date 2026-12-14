@@ -24,8 +24,20 @@ E3（lr 1e-5 + warmup 2000 + random target，85K 全程跑完）结果（来源�
 | 1 | **加深范围** | 三段全×3：**6/12/24 = 42 层**，hidden dim 不变 | 「直接乘三」字面含义；结构规则；前 14 层与旧 ckpt 逐层兼容（可部分载） |
 | 2 | **成功口径** | 主判定 **heldout PSNR ≥ E3 C80K + 0.3dB**；depth 分布回正作几何代理；LPIPS/SSIM **只报告不判定** | heldout 是唯一真泛化口径；无可评测 GT depth 时只能由其代理；防「指标打架」重蹈 110K 教训 |
 | 3 | **FLOPs 预算** | 不设硬上限，报告为主 | ×3 只涨 backbone transformer（渲染 FLOPs 与层数无关）；最坏 ≈63%【推导值】仍低于 A；产品侧若有端侧预算再压下一轮 |
-| 4 | **初始化+预算** | **迁移产物部分载**（前 14 层逐层映射 + 新增 28 层随机）+ **从头 85K** | 变量只有「层数」一个；from scratch 断 A/B/C 对照链；C80K 续训归因混淆；重复堆叠有训不动风险 |
-| 5 | **工程细节** | batch 冒烟实测定（OOM 则降 1 + lr 线性缩 5e-6）；对照档位沿用 C10K/C40K/C80K；01g gate 同步 | 沿用 E3 惯例与已参数化的 17 号 |
+| 4 | **初始化+预算** | **迁移产物部分载**（前 14 层逐层映射 + 新增 28 层随机）+ **从头 120K**（原定 85K，2026-12-14 晚峰哥决定跑满 horizon，见下变更记录） | 变量只有「层数」一个；from scratch 断 A/B/C 对照链；C80K 续训归因混淆；重复堆叠有训不动风险 |
+| 5 | **工程细节** | batch 冒烟实测定（OOM 则降 1 + lr 线性缩 5e-6）；对照档位 C10K/C40K/C80K + C120K；01g gate 同步 | 沿用 E3 惯例与已参数化的 17 号 |
+
+> ⏱️ **步数变更记录（2026-12-14 晚，峰哥决定）**：「层数×3 是否加步数」的讨论结论——
+> **不加到 200K，跑满 cosine horizon = 120K**。
+> ① 200K 否决理由：`stop=200K` 超出 `train_steps=120000`（horizon），lr 行为未验证
+> （CosineAnnealingLR 类实现超 T_max 可能回升）【待核实】；horizon 同步改 200K 则 C80K 的
+> lr 与 E3 不同 → 归因混淆。② **120K 对照链不丢**：`train_steps` 不动 → 前 80K 的 lr 曲线
+> 与 E3 完全一致，C80K ckpt 仍落（120000 是 2000 整数倍），§5 主判定不受影响。
+> ③ 新增 **C120K** 观察点：看加深充分收敛的上限（C120K 明显高于 C80K = 加深收敛变慢
+> 而非失败，见 §5 分级归因）。④ 成本：墙钟 ≈ 85K 计划的 ×1.41（再乘加深 s/step 系数，
+> 待冒烟实测），ckpt 约 60 个。⑤ **01g 断言同步**：原硬门 `stop_steps != train_steps`
+> 与「跑满 horizon」冲突 → 降级为打印 ⚠️ 提示后放行（`ss <= ts` 硬门保留），已本机
+> 三场景验证（相等放行 / 小于放行 / 大于拦截），与本变更一并提交。
 
 ## 3. 技术设计
 
@@ -39,7 +51,7 @@ stage2_nlayer: 12     # 原 4
 stage3_nlayer: 24     # 原 8
 ```
 
-其余全部一致（448²、p8、gpp64、10v/10tgt、random target、lr 1e-5、warmup 2000、cosine 120K horizon、85K、checkpoint_every 2000——其中 lr/warmup/target/ckpt_every 继续走 14/15 号 override 通道，不写死进 yaml）。
+其余全部一致（448²、p8、gpp64、10v/10tgt、random target、lr 1e-5、warmup 2000、cosine 120K horizon、stop 120K 跑满 horizon、checkpoint_every 2000——其中 lr/warmup/target/ckpt_every/stop_steps 继续走 14/15 号 override 通道，不写死进 yaml）。
 
 ### 3.2 初始化（关键路径）：`finesplat/80_depth3x_init_ckpt.py`
 
@@ -69,7 +81,7 @@ stage3_nlayer: 24     # 原 8
 | warmup | 2000 | E3 同款（override） |
 | target | random | E3 同款（override） |
 | batch | 4 卡 × 2 = 8 | **冒烟实测定**：42 层 activation 显存 ≈ transformer 部分 ×3，OOM 则降 batch 1（有效 4）+ lr 线性缩 5e-6 |
-| stop_steps | 85000（cosine horizon 120000 不动） | 与 E3 同 |
+| stop_steps | 120000（= cosine horizon 满；train_steps 不动） | 2026-12-14 晚改（原 85K）；前 80K lr 曲线与 E3 完全一致，C80K 对照不受影响 |
 | checkpoint_every | 2000 | 与 E3 同 |
 | OUT_DIR | `~/w00950754/model/exp448/4gpu_b2_e4` | 新目录，防撞 |
 
@@ -83,9 +95,9 @@ stage3_nlayer: 24     # 原 8
 |---|---|---|
 | A | 官方 stage1_224res.pt（224²/p4/gpp4） | 原模型基线（与 E3 同一点，报告数字应一致） |
 | B | **加深架构迁移未训练**（80 号产物，未训） | 验证「部分载初始化」本身不引入退化：B 应 ≈ E3 的 B 点水平，前 14 层一致、28 层随机的影响可见 |
-| C | 加深训练后 | **C10K / C40K / C80K**（17 号同款，`ABC_MAIN_STEP=80000` + `ABC_EXTRA_STEPS=10000,40000` 默认即可） |
+| C | 加深训练后 | **C10K / C40K / C80K / C120K**（17 号同款；主点 C80K `ABC_MAIN_STEP=80000` 不动，额外点显式 `ABC_EXTRA_STEPS=10000,40000,120000`） |
 
-递进曲线 C10K→C40K→C80K 的单调性用于判断加深收敛形态（是否比 E3 更稳——E3 的 random target 已消除作弊自由度，加深若进一步压低振荡是收益证据）。
+递进曲线 C10K→C40K→C80K→C120K 的单调性用于判断加深收敛形态（是否比 E3 更稳——E3 的 random target 已消除作弊自由度，加深若进一步压低振荡是收益证据）。C120K 是跑满 horizon 后的上限观察点：**C120K 明显高于 C80K = 加深收敛变慢而非架构失败**，走 §5 分级归因。
 
 ## 5. 判定口径（焊死，不回头改）
 
@@ -93,6 +105,7 @@ stage3_nlayer: 24     # 原 8
 |---|---|---|
 | **主判定** | heldout PSNR ≥ E3 C80K heldout + 0.3dB | 加深成功 → backbone 定 42 层，进入下一轮 |
 | 未达标 | heldout < E3 + 0.3dB | **阴性结论「加深不值」，回退 E3 配置**——同样是有效结论，记录后归档 |
+| **分级归因**（2026-12-14 晚加） | C80K 未达但 **C120K 达标** | 加深有效但**收敛变慢**——记「成功但训练成本更高」；是否接受步数成本由产品决定，不算纯阴性 |
 | 几何代理 | 71 号诊断 depth/scale/alpha：depth_collapse 回正 | E3 已命中 depth_collapse；回正 = 几何改善直接证据，与 heldout 互证 |
 | 防作弊 | self PSNR 不劣于 E3 同档 | 自重建口径只防退化不作收益 |
 | 防打架 | LPIPS/SSIM 只报告 | 不参与判定 |
@@ -105,10 +118,10 @@ stage3_nlayer: 24     # 原 8
 |---|---|---|---|
 | 1 | `finesplat/configs/stage1/exp448_p8_gpp64_depth3x.yaml` | 新建（3 键） | 只改 nlayer，其余与 E3 基线一致 |
 | 2 | `finesplat/80_depth3x_init_ckpt.py` | 新建 | 部分载转换 + 三项自检（§3.2） |
-| 3 | `finesplat/01g_check_exp448_2xplat_config.py` | gate 同步 | 新增/参数化 depth3x 断言（nlayer 6/12/24；random target 分支已支持） |
-| 4 | `yellow_hisi_b200/15_formal_85k.sh` | 不改 | 现有 override 通道（LR/WARMUP/TARGET_SELECT/CKPT_EVERY/OUT_DIR）够用，yaml 换 depth3x 版即可 |
-| 5 | `yellow_hisi_b200/17_eval_abc.sh` | 不改 | `ABC_CKPT_DIR` 指 E4 目录即可（已参数化） |
-| 6 | `yellow_hisi_b200/README.md` | 新增第三轮（E4）命令段 | 与 E3 同结构：13 门 → 14 冒烟 → 15 正式 → 16/17 |
+| 3 | `finesplat/01g_check_exp448_2xplat_config.py` | gate 同步 | 新增/参数化 depth3x 断言（nlayer 6/12/24；random target 分支已支持）+ **stop==train 放宽**（2026-12-14 晚，见 §2 变更记录⑤） |
+| 4 | `yellow_hisi_b200/15_formal_85k.sh` | 不改 | 现有 override 通道（LR/WARMUP/TARGET_SELECT/STOP_STEPS/CKPT_EVERY/OUT_DIR）够用，yaml 换 depth3x 版即可 |
+| 5 | `yellow_hisi_b200/17_eval_abc.sh` | 不改 | `ABC_CKPT_DIR` 指 E4 目录 + `ABC_EXTRA_STEPS=10000,40000,120000`（多一个 C120K 档位） |
+| 6 | `yellow_hisi_b200/README.md` | 新增第三轮（E4）命令段 | 与 E3 同结构：13 门 → 14 冒烟 → 15 正式 → 16/17；2026-12-14 晚更新 stop=120K |
 | 7 | 回填 `finesplat/EXPERIMENTS.md` | 结果落档 | 标「来源：黄区手动执行」，与本机数据分行不混算 |
 
 ## 7. 风险清单
@@ -120,6 +133,7 @@ stage3_nlayer: 24     # 原 8
 | R3 E3 heldout 基线缺失 | §5 判定不可执行 | 从 17 号报告提取后回填【待核实】 |
 | R4 部分载实现错误 | 新旧层索引错位、missing ≠ 0 | 80 号三项自检硬门，不过不落盘 |
 | R5 深度增加训练不稳 | 42 层梯度路径更长，NaN 风险 | nan_guard 已在（补丁复核 8 标记含）；warmup 2000 沿用；冒烟 200 步验证 |
+| R6 墙钟与磁盘（2026-12-14 晚加） | 120K = 85K 计划的 ×1.41 墙钟，再乘加深 s/step 系数【待冒烟实测】；约 60 个 ckpt（42 层单个比 E3 的 5.0 GB 更大） | 跑前 `df -h` 确认输出盘（README E4 ④ 已写警告）；15 号磁盘估算按 STOP_STEPS 自动算 |
 
 ## 8. 一页速查（执行顺序）
 
@@ -127,10 +141,12 @@ stage3_nlayer: 24     # 原 8
 本机：写 yaml（3键）→ 写 80 号（部分载+自检）→ 01g gate 同步 → push
 黄区：pull → bash 13_gate_checks.sh（TARGET_SELECT=random）
      → bash 14_smoke_200.sh（LR=1e-5 WARMUP=2000 TARGET_SELECT=random OUT_DIR=exp448_smoke_e4；复测显存）
-     → bash 15_formal_85k.sh（同上 + CKPT_EVERY=2000 OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e4）
+     → bash 15_formal_85k.sh（同上 + STOP_STEPS=120000 CKPT_EVERY=2000
+                              OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e4）
      → bash 16_plot_curve.sh
-     → ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e4/ckpt_formal bash 17_eval_abc.sh
-判定：按 §5，heldout ≥ E3 C80K + 0.3dB？
+     → ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e4/ckpt_formal \
+       ABC_EXTRA_STEPS=10000,40000,120000 bash 17_eval_abc.sh
+判定：按 §5，heldout ≥ E3 C80K + 0.3dB？（主点 C80K；C120K 走分级归因）
 ```
 
 > ⚠️ 13 号门 4 的 random 分支、14/15 号 override 通道、17 号 ABC_MAIN_STEP/EXTRA_STEPS
