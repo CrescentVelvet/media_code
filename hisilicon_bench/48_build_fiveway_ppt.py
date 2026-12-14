@@ -154,6 +154,11 @@ def build_flops(fl, stats):
     by = {r["label"]: r for r in fl["results"]}
     b1, b3 = by["p4g4_448"], by["p8g64_448"]
     same_g = by["p8g16_448"]
+    # B002 行是 50 号 v2 新增的（896²/p4/gpp4）；旧 json 没有也能跑，只是表格少一行
+    b2 = by.get("p4g4_896")
+    if b2 is None:
+        raise SystemExit("❌ flops_patch_gpp.json 缺 p4g4_896（B002 配方）—— "
+                         "先重跑 51_run_flops.sh（50 号已含该组）")
     ratio = b3["gflops"] / b1["gflops"] * 100.0
     param_ratio = b3["n_param"] / b1["n_param"] * 100.0
     gauss_ratio = b3["n_gaussians_total"] / b1["n_gaussians_total"]
@@ -167,8 +172,8 @@ def build_flops(fl, stats):
     # ── 表格（2026-12-14 峰哥要求换掉条形图）
     # 条形图的问题：后三组 5189.7 / 5118.7 / 5091.7 G 长度几乎相同，视觉无区分度，
     # 却占了 4 行；而 token/视角、高斯总数、参数量这几列（解释机制的关键）放不进条形图。
-    # 表格七列同屏，「相对 B001」一列直接把 21.2% / 20.9% / 20.8% 摆在表里。
-    def _cell(text, color, bold=False, bg=None, size=15):
+    # 表格八列同屏，「相对 B001」一列直接把 21.2% / 20.9% / 20.8% 摆在表里。
+    def _cell(text, color, bold=False, bg=None, size=14):
         st = "{ fontSize: %d, color: '%s'%s }" % (
             size, color, ", bold: true" if bold else "")
         bg_s = (", cellStyle: { background: { color: '%s' } }" % bg) if bg else ""
@@ -178,19 +183,27 @@ def build_flops(fl, stats):
               " right: { width: 1, color: '#E2E8F0' },"
               " top: { width: 1, color: '#E2E8F0' },"
               " bottom: { width: 1, color: '#E2E8F0' } } }")
-    HEAD = ["配置", "patch", "gpp", "token/视角", "高斯总数", "参数量", "GFLOPs", "相对 B001"]
+    # 第一列注明分辨率（峰哥 2026-12-14 要求）：p4/gpp4 出现在 224/448/896 三档，
+    # 只看 patch/gpp 分不清是哪一档。
+    HEAD = ["配置（输入分辨率）", "patch", "gpp", "token/视角", "高斯总数",
+            "参数量", "GFLOPs", "相对 B001"]
     head = "[\n" + ",\n".join(
-        "                    " + _cell(t, "#FFFFFF", True, "#1E4FA8", 15)
+        "                    " + _cell(t, "#FFFFFF", True, "#1E4FA8")
         for t in HEAD) + "\n                ]"
 
+    # 行序：按 GFLOPs 升序，让「谁省谁贵」一眼可读；B001 是基准单独标绿
+    rows_sorted = sorted(fl["results"], key=lambda r: r["gflops"])
     body_rows = [head]
-    for r in fl["results"]:
+    for r in rows_sorted:
         is_b3 = r["label"] == "p8g64_448"
         is_b1 = r["label"] == "p4g4_448"
-        bg = "#F6F1FB" if is_b3 else ("#EFF8F2" if is_b1 else None)
-        col = "#8E44AD" if is_b3 else ("#1E965A" if is_b1 else "#1A2230")
-        bold = is_b3 or is_b1
-        name = r["note"].split("（")[0]
+        is_b2 = r["label"] == "p4g4_896"
+        bg = ("#F6F1FB" if is_b3 else "#EFF8F2" if is_b1
+              else "#FDF6EB" if is_b2 else None)
+        col = ("#8E44AD" if is_b3 else "#1E965A" if is_b1
+               else "#A8651A" if is_b2 else "#1A2230")
+        bold = is_b3 or is_b1 or is_b2
+        name = f"{r['note'].split('（')[0]}（{r['in_res']}²）"
         if is_b3:
             name += " ★"
         rel = r["gflops"] / b1["gflops"] * 100.0
@@ -201,24 +214,41 @@ def build_flops(fl, stats):
             _cell(f"{r['tokens_per_view']:,}", col, bold, bg),
             _cell(f"{r['n_gaussians_total']:,}", col, bold, bg),
             _cell(f"{r['n_param']/1e6:.2f} M", col, bold, bg),
-            _cell(f"{r['gflops']:,.2f}", col, bold, bg),
+            _cell(f"{r['gflops']:,.1f}", col, bold, bg),
             _cell(f"{rel:.1f}%", col, bold, bg),
         ]
         body_rows.append("[\n" + ",\n".join("                    " + c for c in cells) + "\n                ]")
+
+    # ── 海思竞品行：只有产物 PLY、无推理代码 → FLOPs/参数量不可测
+    # 🔴 绝不能留空或瞎填：海思高斯数 1,240,064 = 2¹⁰×7×173，**不能被 10 整除**，
+    #    反推不出 patch/gpp 结构；它的 PLY 是 SH degree 3（45 个 f_rest），
+    #    与 FineSplat 系的 degree 1（9 个）也不同 —— 渲染侧更贵，但推理 FLOPs 无从测起。
+    hisi_g = stats["n_gaussians"]["hisi"]
+    hisi_cells = [
+        _cell(f"海思竞品（{stats['input_resolution']['hisi']}²）", "#D9534F", True, "#FDF2F2"),
+        _cell("—", "#8B97A8", False, "#FDF2F2"),
+        _cell("—", "#8B97A8", False, "#FDF2F2"),
+        _cell("—", "#8B97A8", False, "#FDF2F2"),
+        _cell(f"{hisi_g:,}", "#D9534F", True, "#FDF2F2"),
+        _cell("不可测", "#8B97A8", False, "#FDF2F2"),
+        _cell("不可测", "#8B97A8", False, "#FDF2F2"),
+        _cell("—", "#8B97A8", False, "#FDF2F2"),
+    ]
+    body_rows.append("[\n" + ",\n".join("                    " + c for c in hisi_cells) + "\n                ]")
     cells_js = ",\n                ".join(body_rows)
 
     return f'''<Slide style={{{{ width: 1280, height: 720, background: '#FFFFFF', padding: 0, position: 'relative' }}}}>
     <Box style={{{{ position: 'absolute', top: 0, left: 0, width: 1280, height: 8, background: '#1E4FA8' }}}} />
-    <Box style={{{{ position: 'absolute', top: 30, left: 60, width: 1160 }}}}>
+    <Box style={{{{ position: 'absolute', top: 26, left: 60, width: 1160 }}}}>
         <Text style={{{{ fontSize: 30, fontWeight: 'bold', color: '#1A2230' }}}}>计算量：B003 配方只需 B001 的 {ratio:.0f}% FLOPs</Text>
         <Box style={{{{ width: 88, height: 4, background: '#1E4FA8', marginTop: 10 }}}} />
-        <Text style={{{{ fontSize: 15, color: '#4A5568', marginTop: 12 }}}}>同一 2Xplat 架构内只改 patch/gpp · 前向 10 视角 · 参数量几乎不变（{param_ratio:.1f}%）· 质量统计上不可区分</Text>
+        <Text style={{{{ fontSize: 15, color: '#4A5568', marginTop: 12 }}}}>同一 2Xplat 架构内只改 patch/gpp/输入分辨率 · 前向 10 视角 · 参数量几乎不变（{param_ratio:.1f}%）· 按 GFLOPs 升序</Text>
     </Box>
 
-    <Box style={{{{ position: 'absolute', top: 158, left: 60, width: 1160 }}}}>
+    <Box style={{{{ position: 'absolute', top: 148, left: 60, width: 1160 }}}}>
         <Table
-            style={{{{ width: 1160, height: 176 }}}}
-            defaultTextStyle={{{{ fontSize: 15, textAlign: 'center', color: '#1A2230' }}}}
+            style={{{{ width: 1160, height: 216 }}}}
+            defaultTextStyle={{{{ fontSize: 14, textAlign: 'center', color: '#1A2230' }}}}
             defaultCellStyle={{{BORDER}}}
             cells={{[
                 {cells_js}
@@ -226,32 +256,29 @@ def build_flops(fl, stats):
         />
     </Box>
 
-    <Box style={{{{ position: 'absolute', top: 356, left: 60, width: 1160, flexDirection: 'row', gap: 16 }}}}>
-        <Box style={{{{ width: 376, padding: 18, background: '#F6F1FB', borderRadius: 8 }}}}>
-            <Text style={{{{ fontSize: 17, fontWeight: 'bold', color: '#8E44AD' }}}}>① 算力降到约 1/5</Text>
-            <Text style={{{{ fontSize: 14, color: '#4A5568', marginTop: 8, lineHeight: 1.6 }}}}>FLOPs {b1["gflops"]:,.0f} → {b3["gflops"]:,.0f} G（{ratio:.1f}%），参数量 {b1["n_param"]/1e6:.2f} → {b3["n_param"]/1e6:.2f} M</Text>
+    <Box style={{{{ position: 'absolute', top: 388, left: 60, width: 1160, flexDirection: 'row', gap: 16 }}}}>
+        <Box style={{{{ width: 376, padding: 16, background: '#F6F1FB', borderRadius: 8 }}}}>
+            <Text style={{{{ fontSize: 16, fontWeight: 'bold', color: '#8E44AD' }}}}>① B003 vs B001：算力约 1/5</Text>
+            <Text style={{{{ fontSize: 13, color: '#4A5568', marginTop: 6, lineHeight: 1.55 }}}}>FLOPs {b1["gflops"]:,.0f} → {b3["gflops"]:,.0f} G（{ratio:.1f}%），参数量 {b1["n_param"]/1e6:.2f} → {b3["n_param"]/1e6:.2f} M</Text>
         </Box>
-        <Box style={{{{ width: 376, padding: 18, background: '#EFF8F2', borderRadius: 8 }}}}>
-            <Text style={{{{ fontSize: 17, fontWeight: 'bold', color: '#1E965A' }}}}>② 质量未掉</Text>
-            <Text style={{{{ fontSize: 14, color: '#4A5568', marginTop: 8, lineHeight: 1.6 }}}}>{psnr_txt}</Text>
+        <Box style={{{{ width: 376, padding: 16, background: '#FDF6EB', borderRadius: 8 }}}}>
+            <Text style={{{{ fontSize: 16, fontWeight: 'bold', color: '#A8651A' }}}}>② B002 是 B003 的 {b2["gflops"]/b3["gflops"]:.1f} 倍</Text>
+            <Text style={{{{ fontSize: 13, color: '#4A5568', marginTop: 6, lineHeight: 1.55 }}}}>两者高斯数同为 {b3["n_gaussians_total"]:,}，但 896² 的 token 是 448²/p8 的 {b2["tokens_per_view"]/b3["tokens_per_view"]:.0f} 倍 → 算力差 {b2["gflops"]/b3["gflops"]:.1f} 倍</Text>
         </Box>
-        <Box style={{{{ width: 376, padding: 18, background: '#FDF6EB', borderRadius: 8 }}}}>
-            <Text style={{{{ fontSize: 17, fontWeight: 'bold', color: '#A8651A' }}}}>③ 高斯数反增 {gauss_ratio:.0f} 倍</Text>
-            <Text style={{{{ fontSize: 14, color: '#4A5568', marginTop: 8, lineHeight: 1.6 }}}}>gpp 4→64：decoder 末层 92→1472，该层 FLOPs 涨 4 倍但只占总量 1.8%</Text>
+        <Box style={{{{ width: 376, padding: 16, background: '#EFF8F2', borderRadius: 8 }}}}>
+            <Text style={{{{ fontSize: 16, fontWeight: 'bold', color: '#1E965A' }}}}>③ B003 质量未掉</Text>
+            <Text style={{{{ fontSize: 13, color: '#4A5568', marginTop: 6, lineHeight: 1.55 }}}}>{psnr_txt}</Text>
         </Box>
     </Box>
 
-    <Box style={{{{ position: 'absolute', top: 468, left: 60, width: 1160 }}}}>
+    <Box style={{{{ position: 'absolute', top: 494, left: 60, width: 1160 }}}}>
         <Box style={{{{ width: 1160, height: 1, background: '#D6DCE5' }}}} />
-        <Text style={{{{ fontSize: 17, fontWeight: 'bold', color: '#1A2230', marginTop: 14 }}}}>为什么 token 减少的收益远大于 gpp 放大的代价</Text>
-        <Text style={{{{ fontSize: 15, color: '#4A5568', lineHeight: 1.75, marginTop: 6 }}}}>
-            主干 transformer 按 token 数计费：patch 4→8 使 token 从 {b1["tokens_per_view"]:,} 降到 {b3["tokens_per_view"]:,}（1/4），注意力与 FFN 的开销随之平方/线性下降。
+        <Text style={{{{ fontSize: 16, fontWeight: 'bold', color: '#1A2230', marginTop: 12 }}}}>为什么 token 减少的收益远大于 gpp 放大的代价</Text>
+        <Text style={{{{ fontSize: 14, color: '#4A5568', lineHeight: 1.7, marginTop: 4 }}}}>
+            主干 transformer 按 token 数计费：patch 4→8 使 token 从 {b1["tokens_per_view"]:,} 降到 {b3["tokens_per_view"]:,}（1/4），注意力与 FFN 开销随之平方/线性下降。高斯解码器是「每 token 一条 MLP」，gpp 放大只让它变宽（线性涨该层）不增 token —— 对照组 p8/gpp16 与 B003 仅差 {(b3["gflops"]/same_g["gflops"]-1)*100:.1f}%，印证高斯数翻 4 倍的代价可忽略。
         </Text>
-        <Text style={{{{ fontSize: 15, color: '#4A5568', lineHeight: 1.75 }}}}>
-            高斯解码器是「每 token 一条 MLP」，gpp 放大只让它变宽（线性涨该层），不增加 token 数 —— 对照组 p8/gpp16 与 B003 的 FLOPs 仅差 {(b3["gflops"]/same_g["gflops"]-1)*100:.1f}%，印证高斯数翻 4 倍的代价可忽略。
-        </Text>
-        <Text style={{{{ fontSize: 13, color: '#8B97A8', marginTop: 12, lineHeight: 1.6 }}}}>
-            口径：{fl["flops_convention"]}；{fl["num_views"]} 视角。不含反向（训练约 3×）、不含 gsplat 光栅化（渲染成本与高斯数强相关，B003 为 B001 的 {gauss_ratio:.0f} 倍，端侧部署需另测）。B001 属 FineSplat 架构，故在同一 2Xplat 代码上构造四组配置对比以隔离架构差异。
+        <Text style={{{{ fontSize: 12, color: '#8B97A8', marginTop: 10, lineHeight: 1.55 }}}}>
+            口径：{fl["flops_convention"]}；{fl["num_views"]} 视角。不含反向（训练约 3×）、不含 gsplat 光栅化（渲染成本与高斯数强相关，端侧部署需另测）。B001 属 FineSplat 架构，故在同一 2Xplat 代码上构造各配置以隔离架构差异。海思竞品只有产物 PLY、无推理代码，其高斯数 {hisi_g:,} = 2^10 × 7 × 173 不能被 10 整除、反推不出 patch/gpp，PLY 为 SH degree 3（FineSplat 系为 degree 1），故 FLOPs 与参数量标「不可测」而非留空。
         </Text>
     </Box>
 </Slide>'''
