@@ -96,12 +96,31 @@ CKPT_B="${ABC_CKPT_B:-$HISI_B200_MODEL_DIR/exp448/stage1_448_p8_gpp64.pt}"
 # C 点目录：与 15 号的 `CKPT_DIR="$OUT_DIR/ckpt_formal"` 一致（15 号第 105 行）。
 # 15 号 OUT_DIR 默认 `$HISI_B200_MODEL_DIR/exp448/{N}gpu_b{B}`，
 # 峰哥这次是 4 卡 × batch 2 → `4gpu_b2`。目录名不对时用 ABC_CKPT_C 直接指定。
-_C_DIR="$HISI_B200_MODEL_DIR/exp448/4gpu_b2/ckpt_formal"
-if [ ! -d "$_C_DIR" ]; then
-    # 兜底：exp448 下任意 *gpu_b*/ckpt_formal（换了卡数/batch 时）
-    _C_DIR=$(find "$HISI_B200_MODEL_DIR/exp448" -maxdepth 2 -name ckpt_formal \
-             -type d 2>/dev/null | head -1)
-    [ -n "$_C_DIR" ] && warn "4gpu_b2/ckpt_formal 不存在，自动定位到：$_C_DIR"
+# 🔴 2026-12-12/14 补（E3 训练后峰哥踩坑预警）：默认目录写死第一轮 4gpu_b2，
+#   第二轮训练（如 4gpu_b2_e3）跑完后第一轮目录**仍在** → 兜底不触发，
+#   裸跑会**静默评第一轮的 C**。现加 ABC_CKPT_DIR 目录级 override：
+#   显式指定就用指定的（不存在 die，不兜底）；未指定才用默认+兜底。
+if [ -n "${ABC_CKPT_DIR:-}" ]; then
+    _C_DIR="$ABC_CKPT_DIR"
+    [ -d "$_C_DIR" ] || die "ABC_CKPT_DIR 指定的目录不存在: $_C_DIR"
+else
+    _C_DIR="$HISI_B200_MODEL_DIR/exp448/4gpu_b2/ckpt_formal"
+    if [ ! -d "$_C_DIR" ]; then
+        # 兜底：exp448 下任意 *gpu_b*/ckpt_formal（换了卡数/batch 时）
+        _C_DIR=$(find "$HISI_B200_MODEL_DIR/exp448" -maxdepth 2 -name ckpt_formal \
+                 -type d 2>/dev/null | head -1)
+        [ -n "$_C_DIR" ] && warn "4gpu_b2/ckpt_formal 不存在，自动定位到：$_C_DIR"
+    fi
+fi
+# 多轮训练并存时防静默评错：列出所有候选目录，默认指向哪个必须显性可见
+_cands=$(find "$HISI_B200_MODEL_DIR/exp448" -maxdepth 2 -name ckpt_formal \
+         -type d 2>/dev/null | sort)
+if [ "$(echo "$_cands" | grep -c .)" -gt 1 ]; then
+    warn "exp448 下存在多轮 ckpt_formal 目录（防静默评错对象）："
+    echo "$_cands" | sed 's/^/     /'
+    echo "     → 本次评: $_C_DIR（要评其它轮请设 ABC_CKPT_DIR=<目录>）"
+else
+    echo "  C 点目录           : $_C_DIR"
 fi
 
 if [ -n "${ABC_CKPT_C:-}" ]; then
