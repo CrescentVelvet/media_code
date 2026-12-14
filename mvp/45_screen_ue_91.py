@@ -216,8 +216,31 @@ def main() -> int:
     print(f"  保留 {len(keep)} / {len(rows)}")
     print(f"    radius < {args.min_radius:g} cm : {n_r}")
     print(f"    脸出画                : {n_f}")
-    if n_x:
-        print(f"    其它（无 depths/缺 info）: {n_x}")
+
+    # 无 depths 的 case 单列，它是「数据不在这台机器上」的强信号，不是真的判定为剔除。
+    # 典型场景：在蓝区跑本脚本，但 91 组的 depths 当初按 --no-depths 上传，目录存在却为空。
+    n_nodepth = sum(1 for r in rows if r["reason"] == "no_depth_or_empty")
+    if n_x - n_nodepth:
+        print(f"    其它（缺 info/radius）  : {n_x - n_nodepth}")
+    if n_nodepth:
+        print(f"    无可用 depths          : {n_nodepth}")
+
+    # ⚠️ 硬失败两条：否则会静默产出空/残缺的 keep 清单，一路传到 41 号变成「91 组白丢」。
+    #   ① 一张都没保留 —— 后面 41 号会拿空 --keep 过滤出 0 个 case；
+    #   ② 过半 case 没有 depths —— 说明这份数据在本机没有 depths（多半是在蓝区跑的），
+    #      此时结论不可用，**不要**写出 keep 清单让人误用。
+    if not keep:
+        print(f"\n❌ 没有任何 case 通过筛选，拒绝写出 {args.out_keep}。", file=sys.stderr)
+        print(f"   最常见原因：根目录 {root} 下没有 depths（或 depths 为空）。", file=sys.stderr)
+        print(f"   本脚本需要 depths 判「脸出画」，请在有 depths 的机器上跑"
+              f"（本地 {root}）。", file=sys.stderr)
+        return 1
+    if n_nodepth * 2 > len(rows):
+        print(f"\n❌ {n_nodepth}/{len(rows)} 个 case 没有可用 depths，筛选结论不可用，"
+              f"拒绝写出 {args.out_keep}。", file=sys.stderr)
+        print(f"   请确认 depths 已上传：find '<root>' -path '*/depths/*.png' | wc -l",
+              file=sys.stderr)
+        return 1
 
     if args.dry_run:
         print("\n(dry-run，未写文件)")

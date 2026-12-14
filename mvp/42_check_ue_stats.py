@@ -67,6 +67,18 @@ def check_case(relpath: str, cdir: str, with_depth: bool, n_decode: int,
 
     with open(os.path.join(cdir, "cameras.json"), encoding="utf-8") as f:
         blob = json.load(f)
+    # ⚠️ 417 组实测有 1 个 cameras.json 是裸数组 `[216][3][4][4]`（无 dict 头）。
+    # 原实现直接 blob["frames"] 抛 TypeError → 整个脚本 Traceback 中断，
+    # 其余 400+ case 一个都不体检（实测复现）。降级成 FAIL 行并继续。
+    # 其余列留空（DictWriter 用 restval='' 填），避免伪造数值。
+    if not isinstance(blob, dict) or "frames" not in blob:
+        row["status"] = "FAIL"
+        row["notes"] = (f"cameras.json 顶层不是含 frames 的 dict"
+                        f"（实际 {type(blob).__name__}），无法解析")
+        row["n_depths"] = len(os.listdir(dep_dir)) if os.path.isdir(dep_dir) else 0
+        row["has_info"] = os.path.exists(os.path.join(cdir, "info.json"))
+        row["has_converted"] = os.path.exists(os.path.join(cdir, "opencv_cameras.json"))
+        return row
     frames = blob["frames"]
     row["n_frames"] = len(frames)
     row["n_depths"] = len(os.listdir(dep_dir)) if os.path.isdir(dep_dir) else 0
@@ -307,8 +319,14 @@ def main() -> int:
             print(f"     {r['relpath']}: {r['notes'][:110]}")
         if len(warns) > 5:
             print(f"     ...（其余 {len(warns) - 5} 例见 CSV）")
-    frames = [r["n_frames"] for r in rows if r["status"] != "SKIP"]
-    print(f"帧数 min/p50/max: {min(frames)}/{sorted(frames)[len(frames)//2]}/{max(frames)}")
+    # ⚠️ 坏 cameras.json 的 FAIL 行没有 n_frames（解析不到帧数），必须用 .get 过滤，
+    # 否则 min() 在混入 None 时抛 TypeError，整个汇总段崩掉（实测复现）。
+    frames = [int(r["n_frames"]) for r in rows
+              if r["status"] != "SKIP" and r.get("n_frames") not in (None, "")]
+    if frames:
+        print(f"帧数 min/p50/max: {min(frames)}/{sorted(frames)[len(frames)//2]}/{max(frames)}")
+    else:
+        print("帧数 min/p50/max: — （无可用 case）")
     conv = sum(1 for r in rows if r.get("has_converted"))
     print(f"opencv_cameras.json: {conv}/{len(rows)} case 已转换")
     # loader 级汇总（与 dir 级分开报，不能混为一谈）

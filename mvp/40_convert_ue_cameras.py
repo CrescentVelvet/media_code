@@ -71,6 +71,11 @@ def convert_case(relpath: str, cdir: str) -> dict:
         return st
     with open(src_json, encoding="utf-8") as f:
         blob = json.load(f)
+    # 顶层不是 dict（实测 417 组有 1 个裸数组 `[216][3][4][4]`）→ 记错误、跳过该 case，
+    # 不让它把整批转换打断。
+    if not isinstance(blob, dict):
+        st["err"] = f"顶层不是 dict（实际 {type(blob).__name__}），无 fl_x/frames"
+        return st
     for key in ("fl_x", "fl_y", "cx", "cy", "h", "w", "frames"):
         if key not in blob:
             st["err"] = f"缺顶层字段 {key}"
@@ -146,6 +151,10 @@ def main() -> int:
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--root", required=True, help="UE 数据集根目录（含 4 个批次目录）")
     p.add_argument("--only", default="", help="只转某个 case（'<batch>/<case>'）")
+    p.add_argument("--allow-partial", action="store_true",
+                   help="有 case 失败也返回 0（默认返回 1，提醒有 case 需处理）。"
+                        "注意：无论是否加这个开关，**成功的 case 都会照常写出**——"
+                        "失败只影响退出码，不会回滚已写的产物")
     a = p.parse_args()
 
     root = a.root
@@ -170,9 +179,15 @@ def main() -> int:
     bad = [s for s in results if not s["ok"] and s["err"] != "EMPTY_IMAGES"]
     print(f"\n汇总: {ok} 转换成功 / {skip} 空图跳过 / {len(bad)} 失败，共 {len(results)} case")
     if bad:
+        # ⚠️ 实测澄清（2026-12-14）：本脚本是**逐 case 写盘**，失败只影响该 case，
+        # 已成功的 case 产物照常存在。旧文档写成「整批一个都不写」是错的——
+        # 那会把「有 1 个坏 case」误判成「417 个全白跑」。
         for s in bad:
             print(f"  ❌ {s['case']}: {s['err']}")
-        sys.exit(1)
+        print(f"\n  ✅ 其余 {ok} 个 case 的 opencv_cameras.json 已写出，可直接用。")
+        print(f"  处理上面 {len(bad)} 个坏 case 后重跑本脚本即可（幂等，已转的会重写一遍）。")
+        print(f"  或加 --allow-partial 让退出码为 0（不推荐：会掩盖坏 case）。")
+        return 0 if a.allow_partial else 1
     print(f"🎉 opencv_cameras.json 已写入各 case 目录（{ok} 份）")
     return 0
 

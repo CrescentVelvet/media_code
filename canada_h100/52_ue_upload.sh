@@ -247,19 +247,24 @@ RAW_EXCL=()
 [ "$WITH_EXR"    -eq 0 ] && RAW_EXCL+=(--exclude='*.exr')
 RAW_EXCL+=(--exclude='*.npy'
            --exclude='opencv_cameras.json' --exclude='ue_*.txt'
-           --exclude='ue_eval_views.json' --exclude='ue_manifest.json' --exclude='ue_split_report.csv')
+           --exclude='ue_eval_views.json' --exclude='ue_manifest.json'
+           --exclude='ue_excluded.json' --exclude='ue_screen_91.csv'
+           --exclude='ue_split_report.csv')
 if [ "$STAGE" = "raw" ] || [ "$STAGE" = "all" ]; then
   if [ "$VERIFY" -eq 0 ]; then run_stage raw "${RAW_EXCL[@]}"; fi
   [ "$DRY_RUN" -eq 1 ] && [ "$VERIFY" -eq 0 ] && { log "dry-run 结束"; exit 0; }
   verify_stage raw "${RAW_EXCL[@]}" || RC_FINAL=$?
 fi
 
-# ---------- stage: converted（40/41/42 产物，只传白名单小文件） ----------
+# ---------- stage: converted（40/41/42/45 产物，只传白名单小文件） ----------
 # 注意 --include='*/' 会连 depths/ 这类目录也建出来。用 --no-depths 分两段传的第一段里
 # 远端还没有 depths，这里 --exclude='depths/' 置于 include 之前，可避免先建出几百个空壳目录。
+# ⚠️ `ue_*.txt` 已经覆盖 ue_keep_91.txt（45 号产物，41 号划分的必需输入），
+#    但 `ue_excluded.json`（41 号排除清单，排查用）不在 ue_* 通配里，必须单列。
 CONV_INCL=(--exclude='depths/' --exclude='*.exr' --include='*/'
            --include='opencv_cameras.json' --include='ue_*.txt'
            --include='ue_eval_views.json' --include='ue_manifest.json'
+           --include='ue_excluded.json' --include='ue_screen_91.csv'
            --include='ue_split_report.csv' --exclude='*')
 if [ "$STAGE" = "converted" ] || [ "$STAGE" = "all" ]; then
   if [ "$VERIFY" -eq 0 ]; then run_stage converted "${CONV_INCL[@]}"; fi

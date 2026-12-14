@@ -395,7 +395,7 @@
 
 | 项 | 实测 | 影响 |
 |---|---|---|
-| 坏 `cameras.json` | 1 例（417 组），顶层裸数组 | ⚠️ `40_convert_ue_cameras.py` 遇此会 `sys.exit(1)` **整批不写**，必须 `--only` 排除 |
+| 坏 `cameras.json` | 1 例（417 组），顶层裸数组 | ⚠️ `40` 号遇此会**跳过该 case 并记失败**，其余照常写出，最后退出码 1（见 §9.0 ①） |
 | `mask_path` | **全数据集 100% 空串**（两批均如此） | 本轮不用 mask，无影响；若后续要人物 ROI 需另做 |
 | depths 缺失 | 5 例（417 组），最多缺 133/134 | 本轮 RGB-only，无影响 |
 
@@ -1028,27 +1028,57 @@ wsl -d Ubuntu2404 -- bash -c 'tail -c 3000 ~/ue_upload_logs/latest/seg*.log | tr
 
 **传完立刻要做的三件事**（顺序不能换）：
 
-**① 转换相机**：`python mvp/40_convert_ue_cameras.py --root <417 组>` → `opencv_cameras.json`。
+> ⛔ **蓝区 python 不在 PATH 上**（2026-12-14 实测）：蓝区系统 `python3` 是 3.12 且**没有 numpy/PIL/pip**；
+> 带依赖的解释器在 **`/data/00950754/envs/<env>/bin/python`**。下面所有 `PY` 都指它：
+>
+> ```bash
+> PY=/data/00950754/envs/finesplat/bin/python    # 40/41/42/45 只需 numpy+PIL，finesplat env 够
+> # 或 /data/00950754/envs/mvp/bin/python        # 实测两者都是 numpy 1.26.4 + PIL 10.0.1
+> ```
+>
+> 直接写 `python mvp/40_...` 会因 `ModuleNotFoundError: numpy` 失败。
 
-> ⚠️ 417 组有 **1 个坏 `cameras.json`**（`9C48B1DF_.../AsianInspiredLivingRoomInterior_...` 是裸数组无 dict 头），40 号会 `sys.exit(1)` **整批一个都不写** → 用 `--only` 排除，或先把它移走再跑。
+**① 转换相机**：`$PY mvp/40_convert_ue_cameras.py --root <417 组>` → `opencv_cameras.json`。
+
+> ⚠️ 417 组有 **1 个坏 `cameras.json`**（`9C48B1DF_.../AsianInspiredLivingRoomInterior_...` 是裸数组无 dict 头）。
+> **实测澄清（2026-12-14，别再传错）**：40 号是**逐 case 写盘**，遇到坏 json 只跳过那一个、
+> 其余 **416 个照常写出**，最后返回退出码 1。**不是「整批一个都不写」**——我此前写反了。
+> 所以看到 `exit 1` 不要慌，看汇总行的「✅ 其余 N 个 case 已写出」即可直接进 ②。
+> 若确实要把那 1 个也排除掉：先 `--only` 单独跳过，或修好 json 后重跑（幂等）。
 
 **② 筛选 91 组 + 两批合并划分**（`41` 号已支持多根，v3.1）：
 
-```bash
-# 2a. 先筛 91 组 → ue_keep_91.txt（41 例）
-python mvp/45_screen_ue_91.py --root "/mnt/d/dataset/训练数据/UE-20261208-91组"
+> ⚠️ **2a 必须在有 depths 的机器上跑**（本机）。蓝区的 91 组是当年 `--no-depths` 传的，
+> `depths/` 目录存在但**里面 0 张 png**（2026-12-14 实测）。45 号靠 depths 判「脸出画」，
+> 在蓝区跑会把 91 个 case 全判成 `no_depth_or_empty` → 静默产出空 keep 清单。
+> 45 号已加硬失败拦这种情况（保留 0 例、或过半 case 无 depths，都直接退出且不写清单）。
 
-# 2b. 多根合并划分（423 训练 / 34 测试）
-python mvp/41_build_ue_splits.py \
+```bash
+# 2a. 先筛 91 组 → ue_keep_91.txt（41 例）—— 在**本机**（WSL）跑，因为本机才有 depths
+python mvp/45_screen_ue_91.py --root "/mnt/d/dataset/训练数据/UE-20261208-91组"
+#    产物：91组根目录下 ue_keep_91.txt + ue_screen_91.csv
+#    传 keep 清单到蓝区（几百字节）：
+scp ~/.ssh/...  # 或用 52 号 converted 段；也可直接 cat 内容贴过去
+
+# 2b. 多根合并划分（423 训练 / 34 测试）—— 在**蓝区**跑，因为 417 组数据在蓝区
+$PY mvp/41_build_ue_splits.py \
     --root /data/sata/00950754/datasets/ue_20261214_417=ue417 \
     --root /data/sata/00950754/datasets/ue_20261208_91=ue91 \
     --keep - \
-    --keep "/mnt/d/dataset/训练数据/UE-20261208-91组/ue_keep_91.txt" \
+    --keep /data/sata/00950754/datasets/ue_20261208_91/ue_keep_91.txt \
     --out-dir /data/sata/00950754/datasets/ue_merged \
     --test-char Wallace,Fei,Zhen,Maria,Rowan \
     --expect-train 423 --expect-test 34 \
     --skip-bad-cameras
 ```
+
+> ✅ **`--out-dir` 会自带软链，任意目录都能直接喂训练**：`41` 号 v3.1 在 out-dir 下为每个 tag
+> 建 `<out-dir>/ue417 -> <真实 417 组>`、`<out-dir>/ue91 -> <真实 91 组>`。
+> 原因：FineSplat `src/datasets/scene_lists.py:resolve_scene_paths` 在 `data_path` 模式下
+> **按「清单文件所在目录」解析相对路径**；不建链时 `ue417/...` 全是死路径。
+> **实测**：建链前 2/2 行解析失败、建链后 0 失败；且写出后脚本会**逐行自检**，
+> 有死路径直接退出（不会静默交付一份用不了的清单）。
+> 若 out-dir 下同名目录已存在且指向别处，脚本会报错而不是覆盖（防串数据）。
 
 **多根参数说明**（`41` 号 v3.1 新增）：
 
@@ -1056,21 +1086,53 @@ python mvp/41_build_ue_splits.py \
 |---|---|
 | `--root DIR` 或 `--root DIR=TAG` | 可重复。每个渲染批次给一个；`=TAG` 显式指定短前缀，不写则取目录名 |
 | `--keep FILE` | 与 `--root` 一一对应。该根只取清单内的 case；**不需要过滤的根用 `-` 占位** |
-| `--out-dir DIR` | 输出目录，不存在会自动创建。默认 = 第一个 `--root` |
+| `--out-dir DIR` | 输出目录，不存在会自动创建。默认 = 第一个 `--root`。**会为每个 tag 自动建软链**，保证清单里的相对路径可被训练侧解析 |
 | `--test-char A,B,C` | 测试角色，逗号分隔可给多个 |
 | `--expect-train/--expect-test` | **默认不检查**（旧版默认 86/4，多批次永远对不上）。给了才断言，不符即失败 |
 | `--skip-bad-cameras` | 跳过顶层不是 dict 的 `cameras.json`（否则只警告，仍在清单里，到 40 号才炸） |
 
 > **多根时清单路径带 tag 前缀**：`ue417/<batch>/<case>/opencv_cameras.json`。这解决了跨批次同名 case 冲突——实测两批共有 `AbandonedPowerPlant_and_Bryan_and_..._21_and_136_and_327_and_151` 这类完全同名目录，不带 tag 会互相覆盖。
-> **单根且不写 `=TAG` 时保持旧格式**（无前缀），v3.0 的产物可逐字节复现（已验证 91 组新旧清单 `diff` 无差异）。
+> **单根且不写 `=TAG` 时保持旧格式**（无前缀），v3.0 的产物可逐字节复现（已验证 91 组新旧清单 `sha256` 一致：`ue_train_86.txt` / `ue_test_cooper_4.txt` / `ue_diag_2.txt` 三份全同；`ue_eval_views.json` 的 4 个 case 选点也完全一致，仅新增 `sources`/`test_chars` 字段与版本号）。
 > **将来加新批次**：只需多给一个 `--root`，不用改代码。
 
-**③ 体检**：`python mvp/42_check_ue_stats.py --root <...>`（417 组有 5 个 case 的 depths 数量 < frames，`AncientTempleRuins_Bernice` 只有 1/134 张）。
+**③ 体检**：`$PY mvp/42_check_ue_stats.py --root <...>`（417 组有 5 个 case 的 depths 数量 < frames，`AncientTempleRuins_Bernice` 只有 1/134 张）。
+
+> ⚠️ 42 号已修**两处会被坏 json 打断的地方**（2026-12-14 实测复现 + 修复）：
+> ① `blob["frames"]` 在坏 json 上抛 `TypeError` → 整个脚本 Traceback，**400+ case 一个都不体检**；
+> ② 汇总段 `min(n_frames)` 因坏行缺该字段再抛一次。
+> 现在坏 case 记一行 `FAIL`（notes 写明「顶层不是含 frames 的 dict（实际 list）」），其余照常体检，退出码仍为 1。
 
 > 52b 起跑前会自己做两项只读体检并打印：坏 `cameras.json` 清单、depths 覆盖缺口。**只报告不中断**，因为这两项都不影响传输本身。
 
 > ✅ **数据集已定案（2026-12-14 峰哥选方案 A）**：`UE-20261214-417组` 全量 416 + `UE-20261208-91组` 筛后 41 = **457 case**，划分 **423 训练 / 34 测试**。
 > 91 组不参与的部分也可上传（本地已有、体量小），但**不进训练清单**。筛选依据与逐 case 判定见 §2.8。
+
+#### 9.0a 2026-12-14 代码复查：6 个实测问题与处置
+
+> 上传期间把 40/41/42/45 与文档全过了一遍。**下面每条都是实跑复现过的**，不是读代码猜的。
+
+| # | 问题 | 实测现象 | 处置 |
+|---|---|---|---|
+| 1 | **42 号被坏 json 打死** | 单 case 跑出 `TypeError: list indices must be integers`，**整批 Traceback**，417 组 400+ case 一个都不体检 | ✅ 已修：坏 case 记 `FAIL` 行继续；汇总段 `n_frames` 缺失也保护 |
+| 2 | **文档说「40 号整批不写」是错的** | 造 2 好 + 1 坏：**好的 2 个照常写出**（12,691 / 14,816 B），坏的没写，exit 1 | ✅ 已改正文档 2 处 + 40 号汇总显式打印「其余 N 个已写出」 |
+| 3 | **41 号清单是死路径** | `--out-dir` 独立目录 + `=ue417/=ue91` 时，**2/2 行解析不到**（训练侧按清单所在目录解析相对路径），而 41 号退出码仍是 0 | ✅ 已修：自动建 tag 软链 + 写盘后逐行自检，有死路径直接退出 |
+| 4 | **41 号测试清单文件名大小写变了** | 旧产物 `ue_test_cooper_4.txt`，新代码产出 `ue_test_Cooper_4.txt`（内容逐字节相同） | ✅ 已修：文件名统一小写，旧产物可原样匹配 |
+| 5 | **45 号在无 depths 时静默交空清单** | 蓝区 91 组 `depths/` 目录存在但 **0 张 png**（当年 `--no-depths` 传的）；跑 45 号会全判 `no_depth_or_empty`，**照样写出一份空/残缺 keep 清单** | ✅ 已修：保留 0 例、或过半 case 无 depths → 硬失败且不写清单。三分支实测（1/3 缺放行、2/3 缺拦、3/3 缺拦） |
+| 6 | **蓝区 python 不在 PATH** | 蓝区 `/usr/bin/python3` 是 3.12，**无 numpy/PIL 且无 pip**；文档里的 `python mvp/40_...` 会直接 ModuleNotFoundError | ✅ 已改成 `PY=/data/00950754/envs/finesplat/bin/python` |
+
+**回归验证（改动后必跑）**：
+
+| 项 | 结果 |
+|---|---|
+| 91 组单根划分 | `ue_train_86.txt` / `ue_test_cooper_4.txt` / `ue_diag_2.txt` **sha256 全同** |
+| `ue_eval_views.json` | 4/4 case 输入帧与 target 帧**完全一致**；仅多 `sources`/`test_chars` 字段与版本号 |
+| 多根合并（独立 out-dir） | 清单 0 死路径（修前 2/2 失败） |
+| 多根合并（共同父目录） | 0 死路径 |
+| 42 号 | 2 OK + 1 WARN + 1 FAIL，**无 Traceback**，CSV 行数正确 |
+| 45 号 | 三边界符合预期 |
+
+> ⚠️ **仍未验证**：417 组本地还没跑 40 号（本地 0 个 `opencv_cameras.json`），所以 **423/34 的真实划分数字尚未跑出来**。目前只验证了 91 组单根回归 + 微型构造数据的逻辑正确性。
+> 完整链路：**传数据 → 40 号转 417 组 → 45 号筛 91 组（本机，需 depths）→ 41 号多根划分**。
 
 ### 9.1 阶段 0：解阻塞（**未完成前不得启动任何训练**）
 

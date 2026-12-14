@@ -434,6 +434,57 @@ def main() -> int:
         except OSError as e:
             sys.exit(f"❌ 无法创建 --out-dir {out_dir}: {e}")
 
+    # ---------- 清单里的相对路径必须能被下游解析 ----------
+    # 下游（FineSplat `src/datasets/scene_lists.py:resolve_scene_paths`）在 `data_path`
+    # 模式下把清单里的相对路径**相对清单文件所在目录**解析（蓝区实测）。
+    # 清单形如 `<tag>/<batch>/<case>/opencv_cameras.json`（多根）或
+    # `<batch>/<case>/opencv_cameras.json`（单根），所以 `--out-dir` 下必须真的存在
+    # 对应的一级目录，否则整份清单全是死路径。
+    # 实测：`--out-dir=<独立目录>/ue_merged` 时 2/2 行解析失败，而 41 号退出码仍是 0
+    # ——静默失败，直到训练才炸。
+    #
+    # 处理：一级目录缺失就在 out_dir 下建相对软链。这样任意 --out-dir 都能直接喂训练。
+    made_links = []
+
+    def _link(name, target_abs):
+        dst = os.path.join(out_dir, name)
+        if os.path.exists(dst) or os.path.islink(dst):
+            try:
+                same = os.path.samefile(dst, target_abs)
+            except OSError:
+                same = False
+            if not same:
+                sys.exit(f"❌ --out-dir 下已有 '{name}' 且不指向 {target_abs}：\n"
+                         f"   {dst}\n"
+                         f"   换个 --out-dir，或删掉它，或用不同的 TAG")
+            return
+        try:
+            os.symlink(target_abs, dst)
+        except OSError as e:
+            sys.exit(f"❌ 无法为 '{name}' 建软链 {dst} -> {target_abs}: {e}\n"
+                     f"   → 可选：把 --out-dir 设为各数据集的共同父目录，"
+                     f"并用真实目录名作 TAG")
+        made_links.append((name, dst, target_abs))
+
+    for path, tag, _k in roots:
+        src_abs = os.path.abspath(path)
+        if tag:
+            _link(tag, src_abs)              # 多根：一级目录 = tag
+        elif os.path.abspath(out_dir) != src_abs:
+            # 单根但输出到别处：清单一级目录是 batch，逐个建链。
+            # out_dir == root 时什么都不做（保证旧行为逐字节兼容）。
+            for batch in sorted(os.listdir(src_abs)):
+                bdir = os.path.join(src_abs, batch)
+                if os.path.isdir(bdir):
+                    _link(batch, bdir)
+    if made_links:
+        print(f"\n为让清单里的相对路径可解析，在 {out_dir} 下建立了 {len(made_links)} 个软链：")
+        for name, dst, tgt in made_links[:8]:
+            print(f"  {name} -> {tgt}")
+        if len(made_links) > 8:
+            print(f"  ...（其余 {len(made_links) - 8} 个）")
+        print("  （下游按「相对清单所在目录」解析路径，见 src/datasets/scene_lists.py）")
+
     # ---------- 扫描 ----------
     rows = []
     for path, tag, keep_file in roots:
@@ -522,13 +573,29 @@ def main() -> int:
 
     # 文件名用「实际出现在测试集里的角色」（去重、保持 --test-char 顺序），
     # 不能用 test 里的每个 case 拼接 —— 那样 N 个 case 会重复 N 次角色名。
+    # ⚠️ 小写化：v3.0 产物叫 `ue_test_cooper_4.txt`，若不转小写，同一个 test-char
+    # 在新旧版本会产出 `ue_test_Cooper_4.txt`，下游按旧名字找会「找不到却像没生效」。
     present = [c for c in test_chars if any(r["char"] == c for r in test)]
-    tag_str = "_".join(_sanitize_tag(c) for c in present) or "test"
+    tag_str = "_".join(_sanitize_tag(c).lower() for c in present) or "test"
     if len(tag_str) > 60:                      # 角色很多时避免文件名过长
         tag_str = f"{len(present)}chars"
     p_train = _write_list(f"ue_train_{len(train)}.txt", train)
     p_test = _write_list(f"ue_test_{tag_str}_{len(test)}.txt", test)
     p_diag = _write_list(f"ue_diag_{len(diag)}.txt", diag) if diag else None
+
+    # ---------- 清单可解析性自检（写盘后立刻验，别等训练才炸） ----------
+    # 下游按「相对清单所在目录」解析，这里用同一规则逐行核对文件真的存在。
+    dead = []
+    for p_, rows_ in ((p_train, train), (p_test, test)):
+        for r in rows_:
+            cand = os.path.join(out_dir, _line(r))
+            if not os.path.isfile(cand):
+                dead.append((os.path.basename(p_), _line(r)))
+    if dead:
+        sys.exit(f"❌ 写出的清单里有 {len(dead)} 行解析不到文件，训练会直接失败：\n"
+                 f"   第一行: {dead[0][1]}\n"
+                 f"   解析为: {os.path.join(out_dir, dead[0][1])}\n"
+                 f"   → 检查 --out-dir 下是否有对应的 TAG 目录（本脚本会自动建软链）")
 
     # 被排除清单（空图 / 坏 cameras / keep 之外），便于复核
     excl = [{"relpath": r["relpath"], "reason": "空图"} for r in empty]
