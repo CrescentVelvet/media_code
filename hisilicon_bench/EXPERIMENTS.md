@@ -19,6 +19,9 @@
 > | **72 号 `--scenes-glob` 少写一级 `*`** | `PLAYBOOK.md` §2.10：中文路径要跨两层 | 报「glob 没匹配到场景」，但 `ls` 同一 glob 能匹配 |
 > | **把 b003 的相机借 fs448** | `PLAYBOOK.md` §1.1 / 44 号头注释：b003 在 2Xplat 归一化系 | 画面整体错位，只剩背景 |
 > | **用 `re.match(r"(case\d+)_")` 扫 72 号产物** | 72 号 label 在前（`b003_case1_...`），要用 `re.search` | 扫出 0 例，静默不报错 |
+> | **`.to(dev).eval()` 链式调用** | `PLAYBOOK.md` §2.12：分开写、eval 后重取 model | `model.parameters()` 报 NoneType，离真因很远 |
+> | **DSL 里写上标字符** | `PLAYBOOK.md` §2.14b：微软雅黑缺 `⁰`，写 `2^10` | `Font Microsoft YaHei lacks characters: ⁰` |
+> | **FLOPs 表留空/瞎填海思** | `PLAYBOOK.md` §2.14a：标「不可测」并写脚注 | 数字不可核实 |
 
 ## 2026-12-14 五方对比（加入 B003 448²/p8/gpp64 消融 E3 80K）
 

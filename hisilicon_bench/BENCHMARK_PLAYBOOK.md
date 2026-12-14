@@ -329,31 +329,66 @@ different from other tensors on cuda:0 (when checking argument in method wrapper
 
 **正确做法**：归一化在 **CPU** 上算完，再整体 `.to(dev)`（70 号 `render_scene` 就是这么做的）。
 
-### 2.14 测 FLOPs 的口径（50 号脚本）
+### 2.14 测 FLOPs 的口径与结果（50/51 号脚本）
 
-| 项 | 口径 |
-|---|---|
-| 计数 | `torch.utils.flop_counter.FlopCounterMode`（**已含 MACs×2**） |
-| 范围 | **只算前向**，batch=1，10 视角；不含反向（训练约 3×）、不含 gsplat 光栅化 |
-| 权重 | **不灌**（FLOPs 只取决于形状，与数值无关）；四组配置形状不同、权重不能混用 |
-| 架构 | **同一架构内对比**（2Xplat）。B001 是 FineSplat 架构，跨架构比不干净 |
+**入口**：`bash hisilicon_bench/51_run_flops.sh` → `50_flops_patch_gpp.py`
+→ 落 `/mnt/d/output/results/hisilicon_bench/flops_patch_gpp.json`（PPT 直接读它，不重算）。
 
-**实测结论（2026-12-14，10 视角前向）**：
+**口径（四条，缺一不可比）**
 
-| 配置 | patch | gpp | token/视角 | 高斯总数 | 参数量 | GFLOPs | 相对 B001 |
-|---|---|---|---|---|---|---|---|
-| p4g4_448（B001 配方） | 4 | 4 | 12,544 | 501,760 | 239.14 M | **24493.21** | 100% |
-| **p8g64_448（B003 配方）** | 8 | 64 | 3,136 | 2,007,040 | 240.70 M | **5189.68** | **21.2%** |
-| p8g16_448（同高斯数对照） | 8 | 16 | 3,136 | 501,760 | 239.57 M | 5118.74 | 20.9% |
-| p4g4_224（官方原版） | 4 | 4 | 3,136 | 125,440 | 239.14 M | 5091.74 | 20.8% |
+| 项 | 口径 | 理由 |
+|---|---|---|
+| 计数 | `torch.utils.flop_counter.FlopCounterMode`（**已含 MACs×2**） | 别自己乘 2 重复计 |
+| 范围 | **只算前向**，batch=1，10 视角 | 不含反向（训练约 3×）、不含 gsplat 光栅化 |
+| 权重 | **不灌** | FLOPs 只取决于形状，与数值无关；各配置形状不同、权重不能混用 |
+| 架构 | **同一架构内对比**（2Xplat） | B001 属 FineSplat 架构，跨架构比不干净 → 在同一 2Xplat 代码上构造各配置 |
 
-**机制（已验证，不是推测）**：`gaussian_decoder` 末层 out_features 从 92 → 1472（gpp 4→64），
-该层单独 FLOPs 从 **23.63 G → 94.54 G（4 倍，与高斯数 4 倍一致）**，
-但它只占总量 **1.8%** —— 主干 transformer 才是主导。
-token 数降到 1/4 的收益（24.5 T → 5.2 T）远大于高斯头的代价。
+**实测结果（2026-12-14，10 视角前向，按 GFLOPs 升序）**
 
-> ⚠️ **gpp 放大 16 倍却几乎不影响 FLOPs**，因为 decoder 是「每 token 一条 MLP」，
-> 变宽只线性涨该层，而 token 减少是平方级作用于注意力与主干。
+| 配置 | 输入 | patch | gpp | token/视角 | 高斯总数 | 参数量 | GFLOPs | 相对 B001 |
+|---|---|---|---|---|---|---|---|---|
+| 官方原版配方 | 224² | 4 | 4 | 3,136 | 125,440 | 239.14 M | 5,091.74 | 20.8% |
+| 同高斯数对照 | 448² | 8 | 16 | 3,136 | 501,760 | 239.57 M | 5,118.74 | 20.9% |
+| **B003 配方** | 448² | 8 | 64 | 3,136 | 2,007,040 | 240.70 M | **5,189.68** | **21.2%** |
+| B001 配方 | 448² | 4 | 4 | 12,544 | 501,760 | 239.14 M | 24,493.21 | 100% |
+| B002 配方 | 896² | 4 | 4 | 50,176 | 2,007,040 | 239.14 M | 164,410.50 | 671.2% |
+
+**三条机制结论（已实测验证，不是推测）**
+
+1. **token 数主导算力，gpp 几乎不影响**：`gaussian_decoder` 末层 out_features 92→1472（gpp 4→64），
+   该层单独 FLOPs 23.63 G → 94.54 G（**4 倍，与高斯数 4 倍一致**），但只占总量 **1.8%**。
+   decoder 是「每 token 一条 MLP」，变宽只线性涨该层；token 减少是平方级作用于注意力与主干。
+2. **B002 与 B003 高斯数相同（2,007,040）但算力差 31.7 倍**：896² 的 token（50,176）是 448²/p8（3,136）的 16 倍。
+   → 「高斯数相同」**不能**推出「算力相同」，两者成因完全不同（见 §附 两条同名不同义陷阱）。
+3. **`p8/gpp16` 是关键对照组**：高斯数与 B001 相同（501,760）但 token 是 1/4，FLOPs 20.9%，
+   与 B003 的 21.2% 几乎一样 → 用来分离「token 减少」与「高斯数增加」各自的贡献。
+
+#### 2.14a 🔴 海思竞品的 FLOPs **不可测**（只有产物 PLY、无推理代码）
+
+`01_render_case.py` 的 hisi arm 就是直接读 `*_stage1_recentered.ply`，**本机没有它的推理代码**，
+两条反推路径都堵死：
+
+- **反推不出 patch/gpp**：高斯数 1,240,064 = **2^10 × 7 × 173**，**不能被 10 整除**
+  （每视角 124,006.4），无法按 `patch² × gpp × 10 视角` 分解
+- **结构也不同**：海思 PLY 是 **SH degree 3**（45 个 `f_rest_`），FineSplat 系全是 **degree 1**（9 个）
+
+**正确做法**：表格里 patch/gpp/token 标「—」，FLOPs 与参数量标「**不可测**」，
+脚注写明上面两条原因。**绝不留空、绝不瞎填**——高斯数 1,240,064 是实测值，正常填。
+
+#### 2.14b 做 FLOPs / 规格类表格页的版式（48 号 `build_flops`）
+
+- **用 `<Table>`，不要条形图**（2026-12-14 峰哥否掉条形图）：多组数值接近时条形长度无区分度，
+  却占掉多行；而 token/高斯数/参数量这些「解释机制的关键列」根本放不进条形图。
+  八列同屏 + 「相对基准」一列直接把结论摆在表里。
+- **行序按 GFLOPs 升序**，让「谁省谁贵」一眼可读；基准行与主角行各自底色高亮。
+- **第一列必须注明输入分辨率**：`p4/gpp4` 在 224²/448²/896² 三档都出现，
+  只看 patch/gpp 分不清是哪一档。
+- **数字全部从 json 现算，不写死**：重跑 50/51 号后 PPT 自动跟着变。
+  `--flops` 缺省时跳过该页、不阻断主流程。
+- DSL 写法（仓内 09 号已验证）：`<Table cells={[[{text, textStyle, cellStyle}, ...]]}>`，
+  `defaultCellStyle` 里写 border 四边；`defaultTextStyle` 设 `textAlign: 'center'`。
+- 🔴 **字体坑**：微软雅黑**缺上标字符**（`⁰` 等），写 `2¹⁰` 会报
+  `Font Microsoft YaHei lacks characters: ⁰` → 改写 `2^10`。
 
 ---
 
@@ -747,7 +782,8 @@ pip install imageio imageio-ffmpeg      # 不要加 --no-deps
 | 统计（配对检验） | `31_threeway_1b_stats.py` / `38_fourway_stats.py` / `46_fiveway_stats.py` | bootstrap CI + 配对 t |
 | 出图 | `28_make_threeway_figures.py` / `39_make_fourway_figures.py` / `47_make_fiveway_figures.py` | 折线 + 平均卡片 |
 | 静态对比带（**仅作独立举证，不进 PPT**） | `hisilicon_bench/41_make_fourway_case_strip.py` | GT + 四臂 view_00；见 §4.6 |
-| **FLOPs 实测** | `hisilicon_bench/51_run_flops.sh` → `50_flops_patch_gpp.py` | patch/gpp 四组对照，口径见 §2.14 |
+| **FLOPs 实测** | `hisilicon_bench/51_run_flops.sh` → `50_flops_patch_gpp.py` | 五组对照（B001/B002/B003/原版/同高斯数），口径见 §2.14；产物 `flops_patch_gpp.json` |
+| FLOPs 页（PPT） | `48_build_fiveway_ppt.py::build_flops()` | 表格版式见 §2.14b；`--flops` 缺省则跳过该页 |
 | PPT 构建 | `29_build_threeway_ppt.py` | 三方版 |
 | | `42_build_fourway_ppt.sh` → `40_build_fourway_ppt.py` | 四方版，一行四列（223pt） |
 | | `49_build_fiveway_ppt.sh` → `48_build_fiveway_ppt.py` | **五方版**，一行五列（179.2pt） |
