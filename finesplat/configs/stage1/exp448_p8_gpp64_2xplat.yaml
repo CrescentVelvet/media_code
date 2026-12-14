@@ -33,20 +33,50 @@
 #    `patches/2xplat_numviews10.patch` 补。
 #
 # ============================================================================
-# scale_bias 为什么是 -6.9 而不是官方的 -5.5137
+# scale_bias 为什么是 -6.9 而不是 1-b 官方的 -5.5137
 # ============================================================================
-# 官方 stage1.yaml：`scale_bias: -5.5137  # -6.9 + ln(4)`，配 gpp=4 / stride=2，
-# 即 1 个高斯覆盖 2×2 像素 cell。ln(4) = ln(2)×2 是二维各放大 2 倍的补偿。
-# 本实验 gpp=64 → side=8 / stride=1，1 个高斯覆盖 1×1 像素 cell，**不需要补偿**。
-# 两条独立证据：① 上述几何推导；② MVP 原配方（per-pixel 布局，等价于本实验的
-# 每像素一个高斯）用的就是 `scale_bias: -6.9`
-# （见 exp448_p8_10v.server.yaml 的 `scale_bias` 注释引用的 train_stage1.yaml:24）。
-# ⚠️ 这是**推导值**，B 点（迁移未训练）评测若异常，应把 -6.9 与 -5.5137 各跑一次对照。
+# 🔴 2026-12-14 核实修正（峰哥追问「为什么 -6.9 / 4.0」追到的）：
+#   FineSplat 官方**两个阶段的配方本来就不一样**，不是我们只对了一个阶段：
+#     · `app_backbone_pretrain.yaml`（1-a 预训练）：sh_degree=0 / scale_bias=-6.9     / opacity_bias=-2.0
+#     · `app_backbone_finetune.yaml`（1-b 微调）  ：sh_degree=1 / scale_bias=-5.5137  / opacity_bias=+4.0
+#   两份都在 `configs/stage1/app_backbone_*.server.yaml`（`c528207` 逐字复制的官方副本）。
 #
-# `opacity_bias: 4.0` 保持官方值：它不随 gpp 变（2Xplat 侧是
-# `opacity[...,0] += bias` 后过 SH 再 sigmoid，opacity_degree=0 时
-# 初始 α = sigmoid(0.2820948 × bias) ≈ 0.756）。**不要套用 MVP 路线的 -2.0**
-# —— 那是「bias 加在 SH DC 系数上」的另一种参数化。
+# `-5.5137 = -6.9 + ln(4)`，ln(4)=ln(2)×2 是「1 个高斯覆盖 2×2 像素 cell」的二维放大补偿。
+# 本实验 gpp=64 → side=8 / stride=1，1 个高斯覆盖 1×1 像素 cell，**不需要补偿** → 取 -6.9。
+# 三条独立证据：
+#   ① 上述几何推导（per-pixel 布局不需要 ln(4) 补偿）；
+#   ② 官方 1-a `app_backbone_pretrain.yaml` 就是 -6.9；
+#   ③ 2Xplat 官方 `src/configs/train_update_dynamic.yaml:23` 也是 -6.9（配 p4/gpp4）；
+#   ④ MVP 官方 `MVP/configs/train_stage1.yaml:24` 也是 -6.9（per-pixel 布局）。
+# ⚠️ 早先注释只写了「② MVP 原配方」，漏了 ①③④，容易被读成「我们偏离了官方」——实际官方
+#    1-a 与 2Xplat 动态版都是 -6.9。
+# ⚠️ 这是**推导值**：B 点（迁移未训练）评测若异常，应把 -6.9 与 -5.5137 各跑一次对照。
+#
+# ============================================================================
+# opacity_bias 为什么是 +4.0（不是 1-a / MVP / 2Xplat 动态版的 -2.0）
+# ============================================================================
+# 🔴 2026-12-14 核实修正：原注释写「保持官方值」「-2.0 是另一种参数化」——**两句都不准确**。
+#   · 「官方值」要指明阶段：**+4.0 是 1-b `app_backbone_finetune.yaml` 的值**；
+#     1-a `app_backbone_pretrain.yaml`、MVP `train_stage1.yaml:26`、
+#     2Xplat `train_update_dynamic.yaml:25` **都是 -2.0**。
+#   · 「另一种参数化」是错的：MVP `mvp.py:465` 与 2Xplat `model.py:553` **完全一样**，
+#     都是 `opacity[..., 0] += bias`（加在 SH DC 系数上，再过 SH）。
+#     -2.0 不是另一种参数化，它就是 **1-a 阶段的值**。
+#
+# 本实验取 **1-b 的 +4.0**（依据 `ABLATION_GPP16_SH1.md:67-70` 的「取 1-b 值」）：
+#   1-b 是微调阶段、起点是 1-a 训好的权重，高斯已成形，用更不透明的初始值让模型
+#   专注调外观而不是重新学透明度。
+#
+# 真实链路（**必须乘 C0**，与 71 号 PLY 导出漏乘 C0 是同一个坑）：
+#   alpha = sigmoid( Σ_k bases_k · coeffs_k ) = sigmoid( 0.2820948 × (dc_pred + bias) )
+# DC=0 时的初始 α：
+#   · -2.0（1-a / MVP / 2Xplat 动态版）→ 0.363
+#   · +4.0（1-b，本实验）              → 0.756
+# ⚠️ 但**真实权重里 dc_pred 不是 0**（迁移产物训过 100K+ 步），所以 step-0 的 α 分布
+#    要实测，不能靠初始值推理。
+#
+# 📌 本实验是**混合配方**：opacity_bias 跟 1-b、scale_bias 跟 1-a（MVP/per-pixel）。
+#    2026-12-14 峰哥确认 E3 已跑完且效果不错，估计这两个 bias 影响不大。
 
 model:
   class_name: src.model.model.TwoExpertModel
