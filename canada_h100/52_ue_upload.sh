@@ -14,20 +14,36 @@
 #   权重  /data/00950754/model/mvp/mvp.pt（SSD model/<algo>/ 惯例）
 #
 # ⚠️ **体积口径（2026-12-14 实测，逐文件 stat，非抽样）**
-#   417 组全量           176.2 GB  = 164.1 GiB（Windows 属性页显示 164 GB）
-#     其中 depths/       109.1 GiB  → 本脚本跳过
-#     其中 *.exr          15.7 GiB  → 本脚本跳过（见下）
-#   实际传输             **42.2 GB**
+#   417 组全量           176.24 GB = 164.14 GiB（Windows 属性页显示 164 GB）
+#     其中 images/        42.17 GB （79,944 张 2048² jpg，JPEG q50，均 0.53 MB）
+#     其中 depths/       117.15 GB = 109.11 GiB （79,796 张，单张中位 1.21 MB）
+#     其中 json           0.07 GB （834 个 cameras/info）
+#     其中 *.exr          16.85 GB = 15.69 GiB → 本脚本跳过（见下）
+#   实际传输             **159.40 GB = 148.45 GiB**（默认含 depths、不含 exr）
+#   @1.22 MB/s（2026-12-14 实测上行）≈ **36.3 h**；只传 RGB 是 42.24 GB ≈ 9.6 h。
 #   ⚠️ 别把本地目录大小直接当传输量：**Windows 属性页是 GiB、rsync 报 GB**，
 #      同一个数会差 7.4%。报"传了多少"必须说明是哪个口径。
 #
+# 两阶段上传（推荐，见 --no-depths）：
+#   ① 先 `raw --no-depths` 传 42.24 GB（9.6 h），训练立刻能开；
+#   ② 有空再 `raw`（默认含 depths）补 117.15 GB，rsync 幂等只补差异。
+#   一次传满 36.3 h 的话链路一断就得从头数，分两段更稳。
+#
 # 三段（可单独跑，默认 all 按 raw→converted→weights 顺序）：
-#   raw        原始数据：images + cameras.json + info.json。
-#              **跳过 depths/**：本轮纯 RGB，深度第二阶段用；需要时去掉 exclude 再跑一次 rsync
-#              即增量补上（rsync 只补差异，不会重传已完成的）。
-#              **跳过 *.exr**：case 根目录散落的 `FinalImage.*.exr` 是 UE 渲染残留，
-#              `cameras.json` 一个都不引用，纯冗余。417 组 10 个 case 就占 15.7 GiB；
-#              91 组当时漏排除，白传 11.8 GiB（约 6.5 h @ 500KB/s）——不要再犯。
+#   raw        原始数据：images + depths + cameras.json + info.json。
+#              **depths/ 默认上传**（2026-12-14 峰哥定：本轮纯 RGB 用不上，但第二阶段
+#              要用来做深度监督/几何约束，现在不传以后补要重排一次本次全量）。
+#              depths 编码：**24-bit 打包进 RGB 三通道**，`mm = (B<<16)|(G<<8)|R`，
+#              精度 1 mm；天空精确饱和于 1000.000 m（0x0F4240）。
+#              解码口径见 mvp/42_check_ue_stats.py:227，改编码前必须同步改读取侧。
+#              只要 --no-depths 可退回 42.24 GB 的纯 RGB 档。
+#              **跳过 *.exr**：case 根目录的 `FinalImage.*.exr` 是**同名 jpg 的无损母版**
+#              （HALF 浮点、线性色彩、ZIP、2048²、A 通道恒为 1.0 无 mask），
+#              1067 帧 100% 能在 images/ 找到对应 jpg，**不是额外帧**。
+#              实测 jpg 是它 q50 压出来的（PSNR 28~30 dB，高频能量 exr 是 jpg 的 2.3×）。
+#              但只覆盖 1067/79,944 = 1.3% 帧、仅 10/417 个 case（渲染中断残段），
+#              无法替代训练集，故默认不传（+16.85 GB）；要用 --with-exr。
+#              91 组当时漏排除白传 11.8 GiB（约 6.5 h）——别再犯。
 #   converted  40/41/42 本机产物（opencv_cameras.json + ue_*.txt + ue_eval_views.json
 #              + ue_manifest.json + ue_split_report.csv），几 MB，传进同一数据树。
 #   weights    mvp.pt 初始权重（~965MB），远端已存在且大小一致则跳过（幂等）。
@@ -57,7 +73,7 @@ WSL_KEY="$HOME/.ssh/id_ed25519_h100"
 DRY_RUN=0
 VERIFY=0
 COMPRESS=1
-WITH_DEPTHS=0
+WITH_DEPTHS=1      # 2026-12-14 峰哥定：depths 默认上传（第二阶段要用）
 WITH_EXR=0
 BW_LIMIT=""
 RETRIES=5
@@ -73,8 +89,11 @@ usage() {
   STAGE            raw | converted | weights | all（默认 all）
   --src PATH       本机源目录（默认 /mnt/d/dataset/训练数据/UE-20261214-417组/）
   --dest PATH      远端数据目录（默认 /data/sata/00950754/datasets/ue_20261214_417/）
-  --with-depths    连 depths/ 一起传（默认跳过，+109 GiB；本轮纯 RGB 不需要）
-  --with-exr       连 *.exr 一起传（默认跳过，+15.7 GiB；cameras.json 不引用，纯冗余）
+  --no-depths      跳过 depths/（默认**上传**，-117.15 GB / 省约 26.7 h）。
+                   本轮纯 RGB 训练用不上，但第二阶段要做深度监督；
+                   分两段传时第一段用它，之后不带该参数再跑一次即增量补齐。
+  --with-exr       连 *.exr 一起传（默认跳过，+16.85 GB）。exr 是同名 jpg 的无损母版，
+                   但只覆盖 1.3% 帧、10/417 个 case，替代不了训练集。
   --dry-run        只列清单不传输（首次必跑，看清单和总大小）
   --verify         只对拍不传输：跳过传输，直接报还有多少条目未同步
   --bwlimit KBPS   限速（VPN 额度紧张时用，如 --bwlimit=8000 ≈ 64 Mbps）
@@ -82,8 +101,11 @@ usage() {
   --retries N      断线自动重试次数（默认 5）
   -h, --help       显示本帮助
 
-体积参考（417 组实测）：全量 176.2 GB = 164.1 GiB；
-  跳 depths + exr 后 **42.2 GB** 是实际传输量。注意 GiB≠GB（差 7.4%）。
+体积参考（417 组实测，逐文件 stat）：
+  全量 176.24 GB = 164.14 GiB（= Windows 属性页 164 GB）
+  默认（含 depths，跳 exr）**159.40 GB = 148.45 GiB**  ≈ 36.3 h @1.22MB/s
+  --no-depths            **42.24 GB = 39.34 GiB**       ≈ 9.6 h
+  --with-exr 再加 16.85 GB。注意 GiB≠GB（差 7.4%）。
 
 退出码：0 成功；2 参数错误；3 远端空间不足；4 传输重试耗尽；5 对拍不一致。
 EOF
@@ -100,6 +122,7 @@ while [ $# -gt 0 ]; do
     --dry-run)      DRY_RUN=1; shift ;;
     --verify)       VERIFY=1; shift ;;
     --bwlimit)      BW_LIMIT="${2:?--bwlimit 需要数值}"; shift 2 ;;
+    --no-depths)    WITH_DEPTHS=0; shift ;;
     --with-depths)  WITH_DEPTHS=1; shift ;;
     --with-exr)     WITH_EXR=1; shift ;;
     --no-compress)  COMPRESS=0; shift ;;
@@ -139,30 +162,23 @@ log "目标：$REMOTE:$DEST（stage=$STAGE）"
 #    ② GNU du 的 --exclude 只匹配 basename，写 'depths' 在别的目录名含 depths 时会误伤。
 #    这里改用 find 显式 prune，规则与 RSYNC 的 --exclude 一一对应。
 measure_bytes() {
-  find "$SRC" \
-    \( -name 'depths' -type d \) -prune -o \
-    \( -name '*.exr' -type f \) -prune -o \
-    \( -name '*.npy' -type f \) -prune -o \
-    -type f -printf '%s\n' 2>/dev/null | awk '{t+=$1} END{printf "%d", t+0}'
+  # 按开关构造 prune 列表，规则与下面 rsync 的 --exclude 一一对应
+  local args=()
+  if [ "$WITH_DEPTHS" -eq 0 ]; then args+=(\( -name 'depths' -type d \) -prune -o); fi
+  if [ "$WITH_EXR"    -eq 0 ]; then args+=(\( -name '*.exr'  -type f \) -prune -o); fi
+  args+=(\( -name '*.npy' -type f \) -prune -o)
+  find "$SRC" "${args[@]}" -type f -printf '%s\n' 2>/dev/null \
+    | awk '{t+=$1} END{printf "%d", t+0}'
 }
-# 按开关放宽：--with-depths / --with-exr 时把对应项从 prune 里去掉
-# ⚠️ 这里重建函数而不是"数组模式替换"：后者对含引号的 pattern 不可靠，实测会残留空串。
-if [ "$WITH_DEPTHS" -eq 1 ] || [ "$WITH_EXR" -eq 1 ]; then
-  measure_bytes() {
-    local args=()
-    if [ "$WITH_DEPTHS" -eq 0 ]; then args+=(\( -name 'depths' -type d \) -prune -o); fi
-    if [ "$WITH_EXR"    -eq 0 ]; then args+=(\( -name '*.exr'  -type f \) -prune -o); fi
-    args+=(\( -name '*.npy' -type f \) -prune -o)
-    find "$SRC" "${args[@]}" -type f -printf '%s\n' 2>/dev/null \
-      | awk '{t+=$1} END{printf "%d", t+0}'
-  }
-fi
 
-log "正在统计源目录体积（/mnt/d 上逐文件 stat，40 GB 级需 1~3 min）..."
+log "正在统计源目录体积（/mnt/d 上逐文件 stat，160 GB 级需 2~4 min）..."
 LOCAL_BYTES=$(measure_bytes)
 [ -n "${LOCAL_BYTES:-}" ] && [ "$LOCAL_BYTES" -gt 0 ] || die "无法统计源目录大小" 2
 log "源目录：$SRC"
-log "  待传 $(numfmt --to=si --suffix=B "$LOCAL_BYTES")（已排除:$([ "$WITH_DEPTHS" -eq 0 ] && printf ' depths/' || printf '')$([ "$WITH_EXR" -eq 0 ] && printf ' *.exr' || printf '') *.npy）"
+EXCL_NOTE=" *.npy"
+[ "$WITH_DEPTHS" -eq 0 ] && EXCL_NOTE=" depths/$EXCL_NOTE"
+[ "$WITH_EXR"    -eq 0 ] && EXCL_NOTE=" *.exr$EXCL_NOTE"
+log "  待传 $(numfmt --to=si --suffix=B "$LOCAL_BYTES")（含 depths: $([ "$WITH_DEPTHS" -eq 1 ] && echo 是 || echo 否)；已排除:$EXCL_NOTE）"
 # 反向提示：被排除的量，避免"我本地明明 164 GB 怎么只传 42 GB"的困惑
 if [ "$WITH_DEPTHS" -eq 0 ] || [ "$WITH_EXR" -eq 0 ]; then
   ALL_BYTES=$(find "$SRC" -type f -printf '%s\n' 2>/dev/null | awk '{t+=$1} END{printf "%d", t+0}')
@@ -222,9 +238,9 @@ verify_stage() {
 
 RC_FINAL=0
 
-# ---------- stage: raw（原始数据，跳过 depths + exr） ----------
+# ---------- stage: raw（原始数据，默认含 depths、不含 exr） ----------
 # ⚠️ `--exclude='*.exr'` 必须在这里；91 组当时漏了，白传 11.8 GiB（约 6.5 h）。
-#    417 组的 15.7 GiB exr 同样零引用。
+#    417 组的 16.85 GB exr 是同名 jpg 的无损母版，但只覆盖 1.3% 帧、10/417 case。
 # 用显式条件构造而非数组模式替换：后者在带引号的 pattern 上不可靠。
 RAW_EXCL=()
 [ "$WITH_DEPTHS" -eq 0 ] && RAW_EXCL+=(--exclude='depths/')
@@ -239,8 +255,8 @@ if [ "$STAGE" = "raw" ] || [ "$STAGE" = "all" ]; then
 fi
 
 # ---------- stage: converted（40/41/42 产物，只传白名单小文件） ----------
-# 注意 --include='*/' 会连 depths/ 这类空目录一起建出来（本机 depths 只传目录名不传内容），
-# 加 --exclude='depths/' 且置于 include 之前，避免远端出现几百个空 depths 壳。
+# 注意 --include='*/' 会连 depths/ 这类目录也建出来。用 --no-depths 分两段传的第一段里
+# 远端还没有 depths，这里 --exclude='depths/' 置于 include 之前，可避免先建出几百个空壳目录。
 CONV_INCL=(--exclude='depths/' --exclude='*.exr' --include='*/'
            --include='opencv_cameras.json' --include='ue_*.txt'
            --include='ue_eval_views.json' --include='ue_manifest.json'
@@ -269,7 +285,7 @@ if [ "$STAGE" = "weights" ] || [ "$STAGE" = "all" ]; then
   fi
 fi
 
-# ---------- 源数据体检（只读，秒级）：拦住会让 40 号整批失败的坏 case ----------
+# ---------- 源数据体检（只读，秒级）：拦住会让 40/42 号整批失败的坏 case ----------
 # 40_convert_ue_cameras.py 遇到坏 cameras.json 会 sys.exit(1)，**整批一个都不写**。
 # 417 组实测有 1 个：cameras.json 是裸数组 [216][3][4][4]（无 dict 头），40 号报「缺顶层字段 fl_x」。
 # 这里只报告、不中断（坏 case 可以事后单独排除），但必须让人看见。
@@ -289,6 +305,27 @@ if [ "$STAGE" = "raw" ] || [ "$STAGE" = "all" ]; then
     echo "  → 传完后先跑 40 号，它会 exit 1；用 --only 跳过上面这些 case，或先剔除再转" >&2
   else
     log "  ✅ 未发现非 dict 头的 cameras.json"
+  fi
+
+  # depths 覆盖率：42 号在 with_depth 模式下会把「depths 数 < frames」判 FAIL。
+  # 417 组实测 5 个 case 不齐（差 1/3/5/6/**133**）；只提示，不中断上传。
+  if [ "$WITH_DEPTHS" -eq 1 ]; then
+    log "depths 覆盖体检（42 号 with_depth 模式会对不齐的 case 判 FAIL）..."
+    GAP=$(
+      find "$SRC" -mindepth 2 -maxdepth 2 -type d 2>/dev/null | while IFS= read -r c; do
+        [ -d "$c/images" ] || continue
+        ni=$(find "$c/images" -maxdepth 1 -type f 2>/dev/null | wc -l)
+        nd=0
+        [ -d "$c/depths" ] && nd=$(find "$c/depths" -maxdepth 1 -type f -name '*.png' 2>/dev/null | wc -l)
+        [ "$ni" -ne "$nd" ] && echo "  ⚠️ ${c#$SRC}: images=$ni depths=$nd 差$((nd-ni))"
+      done
+    )
+    if [ -n "$GAP" ]; then
+      echo "$GAP" >&2
+      echo "  → 不影响上传；跑 42 号时用 --no-depth 跳过深度校验，或对这些 case 单独处理" >&2
+    else
+      log "  ✅ depths 数量与 images 全部对齐"
+    fi
   fi
 fi
 
