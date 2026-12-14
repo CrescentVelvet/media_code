@@ -93,7 +93,7 @@ if [ "$VERIFY_ONLY" = "1" ]; then
     [ -f "$DST" ] || { echo "❌ VERIFY_ONLY=1 但产物不存在: $DST" >&2; exit 1; }
     echo
     echo "🔍 只核验（不重算）"
-    python "$MIG" --verify "$DST" --src "$SRC"
+    python "$MIG" --verify "$DST" --verify-src "$SRC"
     RC=$?
     if [ $RC -ne 0 ]; then echo "❌ 核验失败 rc=$RC" >&2; exit $RC; fi
     echo "  sha256: $(_sha256 "$DST")"
@@ -108,7 +108,7 @@ fi
 if [ -f "$DST" ] && [ "$FORCE" != "1" ]; then
     echo
     echo "⏭  目标已存在，先核验再决定是否跳过：$DST"
-    if python "$MIG" --verify "$DST" --src "$SRC" >/tmp/_91_verify.log 2>&1; then
+    if python "$MIG" --verify "$DST" --verify-src "$SRC" >/tmp/_91_verify.log 2>&1; then
         grep -E "逐位相等|齐全|形状与源一致|核验通过" /tmp/_91_verify.log | sed 's/^/    /'
         echo "  sha256: $(_sha256 "$DST")"
         echo "🎉 已存在且核验通过，跳过迁移（要重做：FORCE=1）"
@@ -138,7 +138,7 @@ echo "  ⏱  用时 $((T1-T0))s"
 # ── 迁移后核验（硬门）──────────────────────────────────────────────────────
 echo
 echo "🔍 迁移后核验（与源重算期望值逐位比）"
-python "$MIG" --verify "$DST" --src "$SRC"
+python "$MIG" --verify "$DST" --verify-src "$SRC"
 RC=$?
 if [ $RC -ne 0 ]; then
     echo "❌ 核验未通过 rc=$RC —— 产物不可用于训练，不要往下走" >&2

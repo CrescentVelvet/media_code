@@ -83,6 +83,20 @@ import numpy as np
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
+# 两仓路径的**唯一来源**（由 main 在解析 CLI 后写入；工具函数只读）
+_REPOS = {"finesplat": "", "2xplat": ""}
+
+
+def _finesplat_repo() -> str:
+    """FineSplat 仓根。评测侧预处理与 `GeometryBackbone` 都固定取这一仓。
+
+    见 `prepare_arm_inputs` 的注释：两仓同名函数不同，动态解析会踩空/类型不符。
+    """
+    if not _REPOS["finesplat"]:
+        raise RuntimeError("FineSplat 仓路径未设置（应在 main 里写入 _REPOS）")
+    return _REPOS["finesplat"]
+
+
 # 与 10 号保持一致（迁移产物的结构常量）
 PER_GAUSS = 23          # depth 1 + offset 2 + feature 12 + scale 3 + rot 4 + opacity 1
 COLOR_DIM = 12          # 3 * (sh_degree+1)^2, sh_degree=1
@@ -135,16 +149,39 @@ def _read_rgb(path: str):
 
 
 def prepare_arm_inputs(case_dir: str, files: list, resize: int, intr0: np.ndarray):
-    """返回 (images (V,3,H,W) float32, fxfycxcy (V,4))，走官方 cover 口径。"""
+    """返回 (images (V,3,H,W) float32, fxfycxcy (V,4))，走官方 cover 口径。
+
+    ## 预处理**必须固定用 FineSplat 的那一份**（不再按 sys.path 动态解析）
+
+    两仓的同名函数**签名和返回类型都不同**（已实测）：
+
+    | | FineSplat `dataset_utils.py:81` | 2Xplat `dataset_utils.py` |
+    |---|---|---|
+    | 函数名 | `_prepare_image_and_intrinsics` | **没有这个函数**（只有 `_load_frame_image_and_intrinsics`） |
+    | 返回图像 | `torch.Tensor` CHW | `PIL.Image`（`_resize_to_cover` 直接返回 PIL） |
+    | `resize_mode` | 支持 `lanczos`/`bilinear_antialias` | 无此参数 |
+
+    ⚠️ 如果按 `sys.path` 动态解析，而 2Xplat 仓已经插到最前面（`build_2xplat` 里
+    `sys.path.insert(0, repo)`），这里会 **ImportError**（2Xplat 没有该函数）；
+    即便有，返回 PIL 也会让 `torch.stack` 直接失败。
+
+    ∴ 本脚本的**评测侧预处理固定走 FineSplat**：它是官方 `Stage1Model` 的评测路径，
+    也是 §4.2 口径 5 指定的那一个（`_resize_to_cover` + `_center_square_crop`）。
+    四个臂**共用同一份预处理**，这正是 G1「同输入」的前提。
+    """
     import torch
-    from src.utils.dataset_utils import _prepare_image_and_intrinsics
+
+    fs = _finesplat_repo()
+    mod = _import_file("_fs_dataset_utils",
+                       os.path.join(fs, "src", "utils", "dataset_utils.py"))
+    _prepare = mod._prepare_image_and_intrinsics
 
     imgs, intrs = [], []
     for fn in files:
         p = os.path.join(case_dir, fn.replace("/", os.sep))
         im = _read_rgb(p)
         # square_crop=True：cover 到 >= resize 后中心裁成 resize²
-        t, k = _prepare_image_and_intrinsics(im, intr0.copy(), resize, resize, True, "lanczos")
+        t, k = _prepare(im, intr0.copy(), resize, resize, True, "lanczos")
         imgs.append(t)
         intrs.append(k)
     return torch.stack(imgs, 0).float(), torch.from_numpy(np.asarray(intrs, dtype=np.float32))
@@ -177,11 +214,30 @@ def normalize_cameras(c2w_in, c2w_tgt, scene_scale=1.0):
     数据侧已归一化过（40 号脚本不归一化，训练集由 dataset 层归一化），
     但本脚本是**离线评估**，输入的 c2w 来自源 cameras.json（未归一化），
     所以这里必须做一次——且**只此一次**，四个臂共用同一份结果。
+
+    ## ⚠️ 必须固定用 FineSplat 的实现
+
+    `_shared_scene_normalization` 是 **`GeometryBackbone` 的 staticmethod**，
+    而 2Xplat 仓**没有** `src/model/stage1.py`（它的几何类叫 `GeometryExpert`，
+    在 `src/model/model.py`）。若按 `sys.path` 动态解析，`build_2xplat` 把
+    2Xplat 插到最前后这里会 `ModuleNotFoundError: src.model.stage1`。
+
+    ∴ 固定走 FineSplat。这也是**唯一正确**的选择：它是四臂共用的同一份变换，
+    与 `prepare_arm_inputs` 同源，保证 G1「同输入、同相机系」。
     """
     import torch
-    from src.model.stage1 import GeometryBackbone
+
+    fs = _finesplat_repo()
+    # 优先用 `sys.modules` 里**已经导入过**的规范模块（build_stage1 建 T0 时就导入了），
+    # 避免 `_import_file` 生成的重复模块对象带出另一个 `GeometryBackbone` 类。
+    mod = sys.modules.get("src.model.stage1")
+    if mod is None:
+        if fs not in sys.path:
+            sys.path.insert(0, fs)
+        import importlib
+        mod = importlib.import_module("src.model.stage1")
     with torch.no_grad():
-        c, t = GeometryBackbone._shared_scene_normalization(
+        c, t = mod.GeometryBackbone._shared_scene_normalization(
             c2w_in.clone(), c2w_tgt.clone(), scene_scale=scene_scale)
     return c, t
 
@@ -276,10 +332,12 @@ def _make_stage1_noda3(repo: str):
 
 
 def build_stage1(repo: str, cfg_path: str, resize: int, patch: int, gpp: int,
-                 ckpt: str, dev, allow_head_convert: bool = False):
+                 ckpt: str, dev, allow_head_convert: bool = False,
+                 layout: str = "auto"):
     """FineSplat `Stage1Model`（T0/T1/T3 臂），不构造 DA3。"""
     import torch
     from easydict import EasyDict
+    _REPOS["finesplat"] = repo     # 供 prepare_arm_inputs / normalize_cameras 取
     os.chdir(repo)
     Model = _make_stage1_noda3(repo)
 
@@ -288,16 +346,18 @@ def build_stage1(repo: str, cfg_path: str, resize: int, patch: int, gpp: int,
     if model.pose_regressor is not None:
         raise RuntimeError("pose_regressor 未被置空 —— DA3 会占 5GB 且污染 state_dict")
     _load_weights(model, ckpt, tag=f"Stage1@{patch}/{gpp}", strict=True,
-                  allow_head_convert=allow_head_convert)
+                  allow_head_convert=allow_head_convert, layout=layout)
     return model
 
 
 
 def build_2xplat(repo: str, cfg_path: str, resize: int, patch: int, gpp: int,
-                 ckpt: str, dev, allow_head_convert: bool = False):
+                 ckpt: str, dev, allow_head_convert: bool = False,
+                 layout: str = "auto"):
     """2Xplat `KnownCameraTwoExpert`（T2 臂，= 正式训练入口）。"""
     import torch
     from easydict import EasyDict
+    _REPOS["2xplat"] = repo
     if repo not in sys.path:
         sys.path.insert(0, repo)
     os.chdir(repo)
@@ -313,30 +373,42 @@ def build_2xplat(repo: str, cfg_path: str, resize: int, patch: int, gpp: int,
     # （只在 11 号的 `_want_gaussians` 为真时挂上去），而 G2 判据要 scale/opacity 分布。
     model._want_gaussians = True
     _load_weights(model, ckpt, tag=f"TwoExpert@{patch}/{gpp}", strict=True,
-                  allow_head_convert=allow_head_convert)
+                  allow_head_convert=allow_head_convert, layout=layout)
     return model
 
 
 def _load_weights(model, ckpt: str, tag: str, strict: bool,
-                  allow_head_convert: bool = False):
+                  allow_head_convert: bool = False,
+                  layout: str = "auto"):
     """**逐键核对**装入。不接受 `strict=False` 没报错就算成功（09 号踩过的坑）。
 
-    ## 额外加一道「防静默损坏」的闸（这是 2Xplat model.py:847-861 记录的真事故）
+    ## 参数 `layout`：显式声明「这份权重的高斯头该不该被改写」
 
-    FineSplat 的 `Stage1Model.load_state_dict` 被覆写成先调 `_expand_gaussian_head`
-    （`stage1.py:1161`），而那个函数靠 **`"_image_offset_version" in state_dict`** 判断
-    布局（`stage1.py:1101`）：
+    | 取值 | 含义 | 用于 |
+    |---|---|---|
+    | `"auto"` | 不检查改写（只做深浅两级的键核对） | 不确定时 |
+    | `"may_convert"` | **允许**头被改写（旧 pixel-xyz 布局的正常转换） | T0/T1（官方 p4 权重） |
+    | `"must_identity"` | **禁止**头被改写（已是 depth+offset） | T3/T2（10 号迁移产物） |
 
-        image_offset = "_image_offset_version" in state_dict
-        if image_offset and w.shape == self.gaussian_decoder[1].weight.shape:
-            return state_dict          # ← 早退，原样返回
+    🔴 **为什么必须由调用方显式声明，而不能自动判别**：
 
-    如果源 ckpt **缺**这个 buffer 键，`image_offset` 就是 False → 走进转换分支：
-    把 `[depth, offset_x, offset_y]` 三行当成 `xyz` 求平均、offset 清零 ——
-    **形状仍然对、不报错、权重静默损坏**。
+    `_expand_gaussian_head`（`stage1.py:1094`）用 `"_image_offset_version" in state_dict`
+    判布局。缺这个键时**有两种截然不同的情形**，而权重文件本身分不出来：
 
-    本函数的闸：装之前直接断言「`_image_offset_version` 在 sd 里 且 头形状已相等」，
-    不等就报错并说明，**不给转换分支任何偷偷生效的机会**。
+    1. **旧 pixel-xyz 布局**（官方 `stage1_224res.pt` 的 p4/gpp4 形态）→ 转换是**等价**的：
+       旧布局的 `xyz` 三行只有均值有用（`dist = xyz.mean(-1).sigmoid()*max_dist`），
+       转换后 `depth = xyz.mean`、offset 清零 → `dist` **完全一致**，不丢信息。
+    2. **已是 depth+offset 布局但缺 marker**（10 号迁移产物的典型形态）→ 转换是**破坏**：
+       `[depth, off_x, off_y]` 三行被当 xyz 求平均、offset 被清零，
+       **形状不对错、不报错、权重静默损坏**（2Xplat `model.py:847-861` 记录的真事故）。
+
+    第一种**必须放行**，第二种**必须拦**。同一份「形状相等 + 无 marker」的权重
+    既可能是 1 也可能是 2 —— 所以按臂声明，不猜。
+
+    ## 另：`strict` 与 `load_state_dict(strict=...)` 是两件事
+
+    本函数用 `strict` 参数控制「缺键就 raise」；而真正调 `load_state_dict` 时必须
+    传 `strict=False`，因为训练专用键（`loss_computer.*` 66 个）在推理模型里不存在。
     """
     import torch
     ck = torch.load(ckpt, map_location="cpu", weights_only=False)
@@ -365,26 +437,42 @@ def _load_weights(model, ckpt: str, tag: str, strict: bool,
     unexp = [k for k in sd if k not in own]
     shape_bad = [k for k in own if k in sd and tuple(own[k].shape) != tuple(sd[k].shape)]
 
-    # `_image_offset_version` 是 **buffer**，不是参数：它由模型 `register_buffer` 注册
-    # （stage1.py:801），并在 `_expand_gaussian_head` 走转换时被补上（stage1.py:1155）。
-    # 所以「权重里没有它」**不是错误**——把它计入 missing 会让官方 p4 权重（真旧布局、
-    # 本来就该走转换）永远装不进去（我用假模型实测复现过这个误判）。
-    # 单独列出、只提示、不参与 strict 判定。
+    # ══════════════════════════════════════════════════════════════════════
+    # 三类「权重有、模型没有」的键**都不是错误**，必须从 unexp 里摘掉，
+    # 否则 `strict=True` 必然失败 —— 第一次真机运行就会卡在这里。
+    #
+    # ① `_image_offset_version`：**buffer**，由 `register_buffer` 注册
+    #    （stage1.py:801），走转换分支时由 `_expand_gaussian_head` 补上
+    #    （stage1.py:1155）。把它算 missing 会让官方 p4 权重（真旧布局、
+    #    本来就该走转换）永远装不进去 —— 已用假模型实测复现过。
+    #
+    # ② `loss_computer.*`（66 个键）：**只在训练模式构造**
+    #    （`stage1.py:798` / `model.py:775`：`if not self.inference_mode`）。
+    #    官方 ckpt 含它（10 号头注释：229 外观键 = ... + loss_computer 66 键），
+    #    而本脚本一律 `infer=True` 建模型 ⇒ 模型 state_dict 里根本没有它。
+    #    ⚠️ 这是**结构性不对等，不是权重问题**：用 strict=True 会得到
+    #    「66 个键多余」的假失败，且报错信息完全不指向真因。
+    #
+    # ③ 其余 `TRAIN_ONLY_PREFIXES`：同②的理由（只服务训练的前向/损失）。
+    #    保守起见只列确认过的前缀，不泛化 —— 泛化会掩盖真正的接线错误。
+    # ══════════════════════════════════════════════════════════════════════
     BUF_KEY = "_image_offset_version"
+    TRAIN_ONLY_PREFIXES = ("loss_computer.",)
+
     _buf_missing = BUF_KEY in own and BUF_KEY not in sd
+    _train_only_extra = [k for k in unexp if k.startswith(TRAIN_ONLY_PREFIXES)]
     miss = [k for k in miss if k != BUF_KEY]
-    unexp = [k for k in unexp if k != BUF_KEY]
+    unexp = [k for k in unexp
+             if k != BUF_KEY and not k.startswith(TRAIN_ONLY_PREFIXES)]
 
     # 头部形状不等时**不能**算 shape_bad：`_expand_gaussian_head` 本来就是设计来
     # 把旧布局（p4/pixel-xyz）转到当前布局的，形状不等是它的正常工作输入。
-    # 只有当「这个键本不该被转换」时才把形状不等视为配置不配套。
-    # 这里用一条判据：若模型期望 p4/gpp4（gaussian_decoder 输出 92 行），
-    # 而权重给的是别的行数，那确实配不上；其余交给转换。
-    # 简化且安全的写法：形状不等的键**打印告警**，交给 load_state_dict 的 strict 决定结果；
-    # 真正的损坏检测由「加载后比对」负责（下面 expect_identity 分支）。
+    # 形状不等的键只**打印告警**，真正的损坏检测由「加载后比对」负责。
     print(f"    [{tag}] 权重 {len(sd)} 键 | 模型参数 {len(own)} 键"
           f" | 头形状{'相等（应原样装入）' if expect_identity else '不等（走 _expand_gaussian_head 转换）'}"
-          + (f" | buffer `{BUF_KEY}` 权重无、由转换补" if _buf_missing else ""))
+          + (f" | buffer `{BUF_KEY}` 权重无、由转换补" if _buf_missing else "")
+          + (f" | 训练专用 {len(_train_only_extra)} 键（推理模型不含，已豁免）"
+             if _train_only_extra else ""))
     if miss or unexp:
         print(f"      ❌ 参数缺失 {len(miss)} / 多余 {len(unexp)}")
         for k in miss[:6]:
@@ -399,33 +487,54 @@ def _load_weights(model, ckpt: str, tag: str, strict: bool,
         for k in shape_bad[:6]:
             print(f"         {k}: 模型{tuple(own[k].shape)} vs 权重{tuple(sd[k].shape)}")
 
-    model.load_state_dict(sd, strict=True)
+    # ⚠️ 这里必须 `strict=False`：见上面②，训练专用键在推理模型里不存在，
+    # `strict=True` 会一律失败。**严格性由上方的 miss/unexp 自查承担**
+    # （缺一个就 raise），不依赖 strict 参数 —— 这与 70 号的做法一致
+    # （70_eval_abc_dl3dv.py:484 用 strict=False + 关键键硬报错）。
+    model.load_state_dict(sd, strict=False)
 
     # ── 加载后实测：头有没有被改写 ──
-    if expect_identity:
-        got = model.state_dict()[k_head].detach().float().cpu()
+    # 判据由调用方用 `layout` 声明（见函数 docstring 的表格）：
+    #   · must_identity → 被改写 = 权重损坏，必须 raise（T3/T2 迁移产物）
+    #   · may_convert   → 被改写是等价的正常转换，只打印（T0/T1 官方旧布局）
+    #   · auto          → 不判，只报告
+    got = model.state_dict()[k_head] if k_head in model.state_dict() else None
+    wrote_back = False
+    if expect_identity and got is not None:
+        got_c = got.detach().float().cpu()
         want = src_head.detach().float().cpu()
-        if got.shape != want.shape or not torch.equal(got, want):
-            d = (got - want).abs().max().item() if got.shape == want.shape else float("nan")
-            msg = (
-                f"[{tag}] **高斯头在装入过程中被改写了**（max|Δ|={d:.3e}）。\n"
-                f"    源头形状已等于模型期望，本应原样装入；被改写说明\n"
-                f"    `_expand_gaussian_head` 把它误判成旧 pixel-xyz 布局，\n"
-                f"    将 [depth, offset_x, offset_y] 当 xyz 求平均、offset 清零\n"
-                f"    （2Xplat model.py:847-861 记录的真事故：形状对、不报错、权重损坏）。\n"
-                f"    → 这是 0-e 迁移产物（p8/gpp64、已是 depth+offset 布局）的典型情形：\n"
-                f"      它缺 `_image_offset_version` 标记，于是走了转换分支。\n"
-                f"    → 修法（任选，都不要改官方仓）：\n"
-                f"      ① 在迁移产物里补 `_image_offset_version = tensor(1)`（推荐，语义正确）；\n"
-                f"      ② 确认无误要强行直通时加 `--allow-head-convert`。")
-            if allow_head_convert:
-                print(f"      ⚠️ 头被改写（max|Δ|={d:.3e}），但已按 --allow-head-convert 放行")
-            else:
-                raise RuntimeError(msg)
+        wrote_back = (got_c.shape != want.shape or not torch.equal(got_c, want))
+
+    if layout == "must_identity" and wrote_back and not allow_head_convert:
+        got_c = model.state_dict()[k_head].detach().float().cpu()
+        want = src_head.detach().float().cpu()
+        d = (got_c - want).abs().max().item() if got_c.shape == want.shape else float("nan")
+        raise RuntimeError(
+            f"[{tag}] **高斯头在装入过程中被改写了**（max|Δ|={d:.3e}）。\n"
+            f"    源头形状已等于模型期望，本臂声明必须原样装入；被改写说明\n"
+            f"    `_expand_gaussian_head` 把它误判成旧 pixel-xyz 布局，\n"
+            f"    将 [depth, offset_x, offset_y] 当 xyz 求平均、offset 清零\n"
+            f"    （2Xplat model.py:847-861 记录的真事故：形状对、不报错、权重损坏）。\n"
+            f"    → 这是 0-e 迁移产物（p8/gpp64、已是 depth+offset 布局）的典型情形：\n"
+            f"      它缺 `_image_offset_version` 标记，于是走了转换分支。\n"
+            f"    → 修法（都不要改官方仓）：\n"
+            f"      ① python finesplat/93_fix_image_offset_marker.py --ckpt <迁移产物> --apply\n"
+            f"         （给 ckpt 补 `_image_offset_version = tensor(1)`，推荐，语义正确）\n"
+            f"      ② 确认无误要强行直通时加 `--allow-head-convert`。")
+
+    if not expect_identity:
+        print(f"      ✅ 装入成功（头形状不等 ⇒ 走 _expand_gaussian_head 转换，属正常旧布局）")
+    elif wrote_back:
+        if layout == "may_convert":
+            print(f"      ✅ 装入成功；头被转换（本臂声明 may_convert，旧 pixel-xyz 布局的"
+                  f"等价转换：dist=xyz.mean 不变，不丢信息）")
+        elif allow_head_convert:
+            print(f"      ⚠️ 头被转换，但已按 --allow-head-convert 显式放行（本臂本应 must_identity）")
         else:
-            print(f"      ✅ strict=True 装入成功，且高斯头**逐位等于源值**（未被改写）")
+            print(f"      ⚠️ 装入成功，但头被转换。本臂 layout=auto，**未做判定**；"
+                  f"若这是深度+偏移布局的产物，需确认是否被损坏")
     else:
-        print(f"      ✅ strict=True 装入成功（头走了转换，形状不等属正常旧布局）")
+        print(f"      ✅ 装入成功，且高斯头**逐位等于源值**（未被改写）")
 
 
 # --------------------------------------------------------------------------- #
@@ -450,8 +559,23 @@ def run_arm(model, imgs, intr, c2w_in, c2w_tgt, score_size: int, dev):
 
     inp = {"image": imgs[None].to(dev), "fxfycxcy": intr[None].to(dev),
            "c2w": c2w_in[None].to(dev)}
-    # 内参按 score_size/resize 缩放（§4.2 第 5 条：渲染边长变化时内参同步）
-    tgt_intr = intr[:n_tgt] if intr.shape[0] >= n_tgt else intr[0][None].repeat(n_tgt, 1)
+    # 内参按 score_size/resize 缩放（§4.2 第 5 条：渲染边长变化时内参同步）。
+    # ⚠️ `intr[:n_tgt]` 取的是**前 n_tgt 个输入视角**的内参，严格说不是 target 视角的。
+    #    这在本数据上**结果正确**，因为 UE 是合成渲染、全部帧共用同一份
+    #    `fl_x/fl_y/cx/cy`（已实测 cameras.json：顶层只有一份内参，帧里无 fx/cx 字段）。
+    #    但它依赖「全帧内参相同」这个前提 —— 换数据集（如海思真实拍摄）会静默算错。
+    #    这里显式断言，避免换成异内参数据时无声失效。
+    if n_tgt > intr.shape[0]:
+        raise RuntimeError(f"target 视角数 {n_tgt} > 输入视角数 {intr.shape[0]}，无法借内参")
+    if not bool(getattr(run_arm, "_intr_uniform_checked", False)):
+        _cpu = intr.detach().float().cpu()
+        spread = float((_cpu - _cpu[0][None]).abs().max())
+        if spread > 1e-6:
+            raise RuntimeError(f"输入视角内参不一致（max|Δ|={spread:.3e}）。本函数用 "
+                               f"intr[:n_tgt] 借 target 内参，前提是全帧内参相同；"
+                               f"换数据后需改为按 target 视角读内参")
+        run_arm._intr_uniform_checked = True
+    tgt_intr = intr[:n_tgt]
     tgt = {
         "image": torch.zeros(1, n_tgt, 3, score_size, score_size, device=dev),
         "fxfycxcy": (tgt_intr * s)[None].to(dev),
@@ -504,6 +628,61 @@ def compare_renders(a: np.ndarray, b: np.ndarray):
             "p99_abs": float(np.percentile(d, 99))}
 
 
+def report_module_origins():
+    """报告 `src.*` 各模块**实际从哪个仓**加载 —— G1 独立性的诚实性检查。
+
+    ## 为什么必须有这个函数
+
+    两仓的顶层包**都叫 `src`**（`FineSplat/src/...` 与 `2Xplat/src/...`），
+    且都**没有 `__init__.py`**（namespace package）。已在临时目录实测：
+
+        sys.path = [FineSplat, 2Xplat]；先 import src.model.stage1
+        ⇒ sys.modules['src'].__path__ == [FineSplat/src, 2Xplat/src]（动态扩展）
+        ⇒ 之后 2Xplat 的 `from src.model.gaussians import ...` 拿到的是
+          **FineSplat 的那一份**（sys.modules 已缓存）
+
+    ∴ **先建 FineSplat 臂，再建 2Xplat 臂**时，2Xplat 会复用 FineSplat 的同名模块。
+    逐文件实测差异（本机 `diff`）：
+
+        gaussians.py        16 行（FineSplat 多一个 `render_mode` 参数，默认同为 "RGB"）
+        loss.py / dpt_head.py / transformer.py / prope_custom.py / sh_eval.py
+        / camera_utils.py   **0 行差异**
+
+    所以当前**数值上不影响**（唯一差异是未被使用的 `render_mode="RGB+ED"` 路径），
+    但必须如实记录：G1 证明的是「两条**外壳**（FineSplat `Stage1Model` 的
+    GT 早退 vs 2Xplat `TwoExpertModel` + 11 号薄壳）给出同一结果」，
+    **不是**「两份完全独立的代码实现给出同一结果」。
+    """
+    mods = ["src.model.gaussians", "src.model.dpt_head", "src.model.prope_custom",
+            "src.model.transformer", "src.model.sh_eval", "src.utils.camera_utils",
+            "src.model.stage1", "src.model.model"]
+    if not (_REPOS["finesplat"] and _REPOS["2xplat"]):
+        print("  🔬 `src.*` 模块来源：路径未设置，跳过（不影响判据）")
+        return
+    fs = os.path.normcase(os.path.abspath(_REPOS["finesplat"]))
+    two = os.path.normcase(os.path.abspath(_REPOS["2xplat"]))
+    print("  🔬 `src.*` 模块来源（G1 独立性检查）")
+    warns = []
+    for name in mods:
+        mod = sys.modules.get(name)
+        if mod is None:
+            print(f"     {name:28s} 未加载")
+            continue
+        f = os.path.normcase(os.path.abspath(getattr(mod, "__file__", "") or ""))
+        who = "FineSplat" if f.startswith(fs) else ("2Xplat" if f.startswith(two) else "?")
+        print(f"     {name:28s} ← {who}")
+        # stage1 只应来自 FineSplat，model 只应来自 2Xplat；其余共用可接受但需记录
+        if name == "src.model.stage1" and who != "FineSplat":
+            warns.append(f"{name} 来自 {who}（应只有 FineSplat 有 stage1.py）")
+        if name == "src.model.model" and who != "2Xplat":
+            warns.append(f"{name} 来自 {who}（应只有 2Xplat 有 model.py）")
+    for w in warns:
+        print(f"     ⚠️ {w}")
+    print("     ℹ️ 同名共用模块（gaussians/dpt_head/...）两仓实测 0~16 行差异，")
+    print("        仅 gaussians 的 `render_mode` 参数不同且默认同为 RGB → 数值不受影响；")
+    print("        G1 结论口径：**两条外壳接线一致**，非「两份独立实现一致」。")
+
+
 # --------------------------------------------------------------------------- #
 # dry-check：不跑前向，只验「键能否对上 + 结构是否如预期」
 # --------------------------------------------------------------------------- #
@@ -515,27 +694,37 @@ def dry_check(args) -> int:
     import torch
     dev = torch.device("cpu")
     cfg = args.cfg
+    # dry-check 也要能独立跑（不依赖 main 里那段赋值）
+    _REPOS.setdefault("finesplat", args.repo_finesplat)
+    _REPOS["finesplat"] = _REPOS["finesplat"] or args.repo_finesplat
+    _REPOS["2xplat"] = _REPOS["2xplat"] or args.repo_2xplat
     arms = [
-        ("T0", "stage1", 224, 4, 4, args.official),
-        ("T1", "stage1", 448, 4, 4, args.official),
-        ("T3", "stage1", 448, 8, 64, args.migrated),
-        ("T2", "2xplat", 448, 8, 64, args.migrated),
+        # 第 7 项 = layout（见 _load_weights docstring）
+        ("T0", "stage1", 224, 4, 4, args.official, "may_convert"),
+        ("T1", "stage1", 448, 4, 4, args.official, "may_convert"),
+        ("T3", "stage1", 448, 8, 64, args.migrated, "must_identity"),
+        ("T2", "2xplat", 448, 8, 64, args.migrated, "must_identity"),
     ]
     print("🔎 dry-check：只建模型 + 装权重，不跑前向\n")
     ok = True
-    for name, kind, res, p, g, ckpt in arms:
-        print(f"  臂 {name}: {kind} patch={p} gpp={g} @{res}²  ← {os.path.basename(ckpt)}")
+    for name, kind, res, p, g, ckpt, layout in arms:
+        print(f"  臂 {name}: {kind} patch={p} gpp={g} @{res}² layout={layout}"
+              f"  ← {os.path.basename(ckpt)}")
         try:
             if kind == "stage1":
                 build_stage1(args.repo_finesplat, cfg, res, p, g, ckpt, dev,
-                             allow_head_convert=args.allow_head_convert)
+                             allow_head_convert=args.allow_head_convert, layout=layout)
             else:
                 build_2xplat(args.repo_2xplat, cfg, res, p, g, ckpt, dev,
-                             allow_head_convert=args.allow_head_convert)
+                             allow_head_convert=args.allow_head_convert, layout=layout)
         except Exception as e:
             print(f"      ❌ {type(e).__name__}: {e}")
             ok = False
     print()
+    # 建完四臂后报告 `src.*` 的来源（G1 独立性口径，见 report_module_origins）
+    if ok:
+        report_module_origins()
+        print()
     if ok:
         print("🎉 dry-check 通过：四臂都能建出来并装入权重")
         print("   下一步（需 GPU）：去掉 --dry-check 正式跑，得到 T0/T1/T3/T2 的 PSNR")
@@ -576,15 +765,21 @@ def main() -> int:
     ap.add_argument("--dry-check", action="store_true", help="只验模型构建与权重装入（CPU）")
     args = ap.parse_args()
 
+    # ── 两仓路径必须在**任何工具函数被调用之前**落到 _REPOS ──
+    # `prepare_arm_inputs` / `normalize_cameras` 固定从 FineSplat 取实现
+    # （原因见那两个函数的注释），dry_check 也会用到，所以这段放在 dry-check 之前。
+    if not args.repo_finesplat:
+        args.repo_finesplat = os.environ.get("FINESPLAT_REPO", os.path.expanduser("~/repos/FineSplat"))
+    if not args.repo_2xplat:
+        args.repo_2xplat = os.environ.get("TWOXPLAT_REPO", os.path.expanduser("~/repos/2Xplat"))
+    _REPOS["finesplat"] = args.repo_finesplat
+    _REPOS["2xplat"] = args.repo_2xplat
+
     if args.dry_check:
         return dry_check(args)
 
     # ── 环境与路径 ──
     import torch
-    if not args.repo_finesplat:
-        args.repo_finesplat = os.environ.get("FINESPLAT_REPO", os.path.expanduser("~/repos/FineSplat"))
-    if not args.repo_2xplat:
-        args.repo_2xplat = os.environ.get("TWOXPLAT_REPO", os.path.expanduser("~/repos/2Xplat"))
     if not args.views:
         args.views = os.path.join(args.data_root, "ue_eval_views.json")
 
@@ -623,14 +818,20 @@ def main() -> int:
     print("🏗  建模型（四臂）")
     arms = {}
     ahc = args.allow_head_convert
+    # layout 按**权重形态**声明（见 _load_weights docstring 的表格）：
+    #   T0/T1 官方 p4/gpp4 = 旧 pixel-xyz 布局，头必须被转换 → may_convert
+    #   T3/T2 10 号迁移产物 = 已是 depth+offset，**禁止**被改写 → must_identity
     arms["T0"] = ("stage1", 224, build_stage1(args.repo_finesplat, args.cfg, 224, 4, 4,
-                                              args.official, dev, ahc))
+                                              args.official, dev, ahc, "may_convert"))
     arms["T1"] = ("stage1", 448, build_stage1(args.repo_finesplat, args.cfg, 448, 4, 4,
-                                              args.official, dev, ahc))
+                                              args.official, dev, ahc, "may_convert"))
     arms["T3"] = ("stage1", 448, build_stage1(args.repo_finesplat, args.cfg, 448, 8, 64,
-                                              args.migrated, dev, ahc))
+                                              args.migrated, dev, ahc, "must_identity"))
     arms["T2"] = ("2xplat", 448, build_2xplat(args.repo_2xplat, args.cfg, 448, 8, 64,
-                                              args.migrated, dev, ahc))
+                                              args.migrated, dev, ahc, "must_identity"))
+    print()
+    # G1 的独立性口径必须随报告落盘（见 report_module_origins 的说明）
+    report_module_origins()
     print()
 
     # ── 逐 case 跑 ──
