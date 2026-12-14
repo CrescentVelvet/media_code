@@ -263,6 +263,7 @@ HISI_B200_TARGET_SELECT=random \
 #    ⚠️ 若 batch 1 也 OOM → 单样本放不下，回报 AI（勿直接降正式 batch 硬跑）
 #    ⚠️ MIG_CKPT 指 80 号产物、CFG_SRC 指 depth3x yaml —— 缺一则 28 层随机层静默丢弃
 HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+HISI_B200_GPUS=2,3 \
 HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
 HISI_B200_MIGRATED_CKPT=~/w00950754/model/exp448/stage1_448_p8_gpp64_depth3x.pt \
 HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth3x.yaml \
@@ -271,7 +272,7 @@ HISI_B200_OUT_DIR=~/w00950754/model/exp448_smoke_e4 \
 
 # ④ 正式 85K（4 卡，有效 batch = 4×2=8，新 OUT_DIR）
 HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
-HISI_B200_BATCH=2 HISI_B200_GPUS=3,4,5,6 \
+HISI_B200_BATCH=2 HISI_B200_GPUS=0,2,3,6 \
 HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
 HISI_B200_CKPT_EVERY=2000 \
 HISI_B200_MIGRATED_CKPT=~/w00950754/model/exp448/stage1_448_p8_gpp64_depth3x.pt \
