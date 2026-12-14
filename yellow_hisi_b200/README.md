@@ -236,9 +236,13 @@ git pull                     # 拉到 80 号 + depth3x yaml + CFG_SRC override
 
 # ① 产出 42 层初始 ckpt（一次性，CPU 即可，几分钟）
 #    三项自检硬门：missing==预期新增集合、源键逐位一致、新增层非零非复制
-source _conda.sh && conda activate finesplat   # 80 号是手动 python，需 env
+# ⚠️ 别用 source _conda.sh：它**只定义 hq_* 函数、不执行 ensure**，conda activate
+#    这个 shell 函数还不存在 → 必失败（脚本内部走 hq_conda_activate 才没事）。
+#    手动步骤按峰哥 2026-12-14 实测写法：
+source ~/miniconda3/etc/profile.d/conda.sh && conda activate finesplat
+# ⚠️ --repo 是 code 子目录（CODE_ROOT=$_HISI_ROOT/code），不是 ~/w00950754/2Xplat：
 python ../finesplat/80_depth3x_init_ckpt.py \
-    --repo ~/w00950754/2Xplat \
+    --repo ~/w00950754/code/2Xplat \
     --cfg ~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth3x.yaml \
     --src ~/w00950754/model/exp448/stage1_448_p8_gpp64.pt \
     --dst ~/w00950754/model/exp448/stage1_448_p8_gpp64_depth3x.pt \
@@ -273,6 +277,42 @@ HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e4 \
 bash 16_plot_curve.sh
 ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e4/ckpt_formal bash 17_eval_abc.sh
 ```
+
+### 导出评测 ckpt（20 号：只留 EMA 的瘦身 pt，下载回本机评测）
+
+训练 ckpt 每个 5.0 GB（model 1.60 + ema 1.60 + optimizer 1.93），下载回本机评测太慢。
+20 号（内部调 `finesplat/77_export_eval_ckpt.py`）**只留 EMA → 1.43~1.54 GB（3.25×）**。
+等价性已回原文核实：70 号（`70_eval_abc_dl3dv.py:481`）与官方 `load_ckpt`
+（model.py:1265）都优先读 `ema`，导出的 state_dict 与原 ckpt **逐字节相同**，不是近似。
+
+```bash
+cd ~/w00950754/media_code/yellow_hisi_b200
+
+# 默认：源目录跟随 17 号 E3（4gpu_b2_e3），只导 80K 主点
+bash 20_export_eval_ckpt.sh
+
+# 顺带导对照点 C10K/C40K（与 17 号评测同款组合）
+EXPORT_STEPS=10000,40000,80000 bash 20_export_eval_ckpt.sh
+
+# 导 E4 的（换源目录；第一轮同理换 4gpu_b2）
+EXPORT_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e4/ckpt_formal \
+EXPORT_STEPS=10000,40000,80000 bash 20_export_eval_ckpt.sh
+
+# 覆盖已存在的导出文件（默认 0=跳过）
+EXPORT_FORCE=1 bash 20_export_eval_ckpt.sh
+```
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `EXPORT_STEPS` | `80000` | 要导的步数，逗号分隔 |
+| `EXPORT_CKPT_DIR` | `…/exp448/4gpu_b2_e3/ckpt_formal` | 源 ckpt 目录（跟随 17 号 E3 默认） |
+| `EXPORT_OUT_DIR` | `<源目录父目录>/ckpt_eval` | 输出目录；**硬保护：不得等于源目录** |
+| `EXPORT_FORCE` | `0` | 1=覆盖已存在导出文件 |
+
+🔴 红线（脚本已硬编码）：**原始 pt 不删、不改、不覆盖**；**不做 fp16/量化**（动了
+精度本地评测与服务器就不可比）；导出 pt **不能续训**（缺 optimizer），续训仍用
+`ckpt_formal` 原始 ckpt。多轮并存时会列出全部候选目录并明示本次导哪个（与 17 号
+同款防静默导错）。下载后 70/71/72/73 号可直接吃（都优先读 ema）。
 
 ### 诊断先行提醒（方案 §5）：先跑诊断再决定跑哪个
 

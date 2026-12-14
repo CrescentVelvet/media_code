@@ -44,8 +44,13 @@
 ═══════════════════════════════════════════════════════════════════
 用法（黄区，finesplat env，CPU 即可；VGG 用 MatConvNet 权重读本地缓存）
 ═══════════════════════════════════════════════════════════════════
+  # env 激活（峰哥 2026-12-14 实测写法；别用 source _conda.sh——它只定义
+  # hq_* 函数不执行 ensure，conda activate 这个 shell 函数还不存在）：
+  source ~/miniconda3/etc/profile.d/conda.sh && conda activate finesplat
+
+  # ⚠️ --repo 是 code 子目录（CODE_ROOT=$_HISI_ROOT/code），不是 ~/w00950754/2Xplat
   python finesplat/80_depth3x_init_ckpt.py \
-      --repo ~/w00950754/2Xplat \
+      --repo ~/w00950754/code/2Xplat \
       --cfg finesplat/configs/stage1/exp448_p8_gpp64_depth3x.yaml \
       --src ~/w00950754/model/exp448/stage1_448_p8_gpp64.pt \
       --dst ~/w00950754/model/exp448/stage1_448_p8_gpp64_depth3x.pt \
