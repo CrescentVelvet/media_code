@@ -575,7 +575,8 @@ FineSplat 侧完全不同：`src/utils/dataset_utils.py:45` `scale = max(th/h, t
 | `mvp/40_convert_ue_cameras.py` | UE 相机 → `opencv_cameras.json`（`w2c_out = inv(c2w_ue)`，§6.1） | ✅ 90/90 通过（det=1、dot_min=+1.000、残差 0） |
 | `mvp/41_build_ue_splits.py` | 86/4/2 划分 + `ue_eval_views.json` 冻结清单（含 sha256） | ⚠️ **需修**：内插候选漏枚举跨段/环闭合边界、`nearest_input_deg` 只比端点（§4.2）。划分（86/4/2）与身份隔离**可保留** |
 | `mvp/42_check_ue_stats.py` | 全量体检（目录级 + loader 级解码/归一化） | ✅ 13 OK / 77 WARN / 0 FAIL |
-| `canada_h100/52_ue_upload.sh` | 数据上传 NATA（跳过 depths，22G） | ✅ 已完成并验收 |
+| `canada_h100/52_ue_upload.sh` | 数据上传蓝区（**默认含 depths、跳 exr**，159.40 GB） | ✅ 91 组已验收（22G，当时跳 depths）；417 组待传 |
+| `canada_h100/52b_run_upload.sh` | **417 组上传的托管入口**（tmux 防断线 + 两段式 + 可续跑，§9.0） | 🟡 脚本已就绪（self-test 3 分支通过），待真跑 |
 
 > 这四个脚本输出的 `opencv_cameras.json` 是**标准相机格式**，FineSplat 的 loader 同样读它（与 DL3DV 布局同构）。**不需要重做数据转换、不需要重新抽测试集。**
 
@@ -822,6 +823,61 @@ FineSplat 侧完全不同：`src/utils/dataset_utils.py:45` `scale = max(th/h, t
 
 > 蓝区纪律：本机改代码 → 用户 push → 服务器用户 pull 后**只运行**，AI 不在服务器改代码。
 > slurm 已全关，全部 `torchrun` 裸跑；执行前查卡位，不打断已有任务。
+
+### 9.0 第一步：传 417 组数据（**当前待执行，其余门禁都等它**）
+
+**一条命令**（Windows 侧，不用先 `wsl` 进去）：
+
+```bash
+wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/canada_h100/52b_run_upload.sh
+```
+
+等价于在 WSL 里直接 `bash /mnt/c/code/media_code/canada_h100/52b_run_upload.sh`。**默认 `all` = 两段式**：先传 42.24 GB 纯 RGB（约 9.6 h，训练立刻能开），成功后再补 117.15 GB depths（约 26.7 h），并挂到 tmux 会话 `ue_upload_417` 下，**关掉终端/WSL 窗口不会中断**。
+
+**为什么不是直接跑 52 号**：52 号是前台脚本，`bash 52_ue_upload.sh raw` 一条命令要跑 36.3 h，期间关窗口、Windows 重启、SSH 抖动都会杀掉进程且无日志留痕。52b 只是薄壳 —— 两段拆开、tmux 托管、每段独立日志、`STATUS` 文件标 ok/failed。**rsync 语义不变，断线重跑同一条命令即续传。**
+
+| 参数 | 作用 | 体积 / 耗时 @1.22 MB/s |
+|---|---|---|
+| （默认 `all`） | 段1 RGB → 段2 补 depths | 159.40 GB / 36.3 h |
+| `rgb` | 只传段1，先让训练能开 | 42.24 GB / 9.6 h |
+| `depths` | 只补段2（段1 已传则秒过） | +117.15 GB / 26.7 h |
+| `--dry-run` | 两段都只列清单不传 | 建议首次先跑一遍 |
+
+**监控**（复制即用）：
+
+```bash
+wsl -d Ubuntu2404 -- tmux attach -t ue_upload_417          # 实时进度，Ctrl-b d 脱离
+wsl -d Ubuntu2404 -- bash -c 'cat ~/ue_upload_logs/latest/STATUS'
+wsl -d Ubuntu2404 -- bash -c 'tail -c 3000 ~/ue_upload_logs/latest/seg*.log | tr "\r" "\n" | tail -5'
+```
+
+**落点与体积口径**（2026-12-14 逐文件 stat，非抽样）：
+
+| 项 | 数值 |
+|---|---|
+| 目标目录 | `/data/sata/00950754/datasets/ue_20261214_417/` |
+| 本地全量 | **176.24 GB = 164.14 GiB**（= Windows 属性页 164 GB） |
+| 默认传输 | **159.40 GB**（含 depths、跳 exr） |
+| 其中 images | 42.17 GB（79,944 张 2048² jpg，**JPEG q50**，均 0.53 MB） |
+| 其中 depths | 117.15 GB（79,796 张，24-bit 打包，见 §6.3） |
+| 跳过的 exr | 16.85 GB / 1067 帧 / 10 个 case（**同名 jpg 的无损母版**，不传但本地保留） |
+
+> ⚠️ **depths 为什么现在传**（2026-12-14 峰哥定）：本轮 RGB-only 用不上，但第二阶段深度监督要用（§8 backlog 第 1 条）。现在不传、以后补要重排一次全量，不如一次到位。`rgb` 子命令保留纯 RGB 档，需要退回时用。
+> ⚠️ **exr 为什么不传也不删**：实测它是这 10 个 case 的 jpg 的 q50 母版（PSNR 28~30 dB、高频能量 2.3×），但只覆盖 1.3% 帧，替代不了训练集；同时它是「q50 vs 无损」唯一的现成 A/B 对照。体积仅占 D 盘可用 6.5 TB 的 0.26%，删不划算。**上传层已排除，本地保留零成本。**
+
+**传完立刻要做的三件事**（顺序不能换）：
+
+1. `python mvp/40_convert_ue_cameras.py --root <本地 417 组>` → `opencv_cameras.json`。
+   ⚠️ 417 组有 **1 个坏 `cameras.json`**（`9C48B1DF_.../AsianInspiredLivingRoomInterior_...` 是裸数组无 dict 头），40 号会 `sys.exit(1)` **整批一个都不写** → 用 `--only` 排除或先剔除。
+2. `python mvp/41_build_ue_splits.py --root <...> --expect-train 366 --expect-test 50`
+   ⚠️ 默认 `86/4` 会直接 exit，**必须显式给 366/50**。
+3. `python mvp/42_check_ue_stats.py --root <...>` 体检（417 组有 5 个 case 的 depths 数量 < frames，`AncientTempleRuins_Bernice` 只有 1/134 张）。
+
+> 52b 起跑前会自己做两项只读体检并打印：坏 `cameras.json` 清单、depths 覆盖缺口。**只报告不中断**，因为这两项都不影响传输本身。
+
+> ⛔ **数据集切换未定，本文其余章节仍按 91 组写**（2026-12-14）。
+> 417 组（416 有效）是更优的一批（§2.6 口径下 C+D 档 11.2% vs 17.5%），但**换了数据集就要重做 §3 全部划分与 §4.2 选帧**：91 组是「86 训练 + 4 Cooper 测试 + 2 诊断」，417 组按 41 号默认口径是「366 训练 + 50 测试」，**角色级零泄漏的 Cooper hold-out 不成立**（417 组含 Cooper 的 case 数与 91 组不同，需重新按 `info.json` 的角色字段隔离）。
+> 所以在正式起训前必须先回答：**本轮 F2 用 91 组还是 417 组？** 用 417 组则 §3/§4.2 要重写、0-a 要重跑；继续用 91 组则本节只是提前备数据。**不要在两套划分上混着报数。**
 
 ### 9.1 阶段 0：解阻塞（**未完成前不得启动任何训练**）
 
