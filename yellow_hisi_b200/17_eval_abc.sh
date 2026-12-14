@@ -40,13 +40,14 @@
 #   # 换卡
 #   ABC_GPUS=1 bash yellow_hisi_b200/17_eval_abc.sh
 #
-#   # 指定 C 点 ckpt（默认自动找 ckpt_formal/ 里步数最大的）
-#
-#   # 额外评 10K / 40K / 80K（2026-12-14 起 E3 默认，与 C 最大步一起 6 格对比）
+#   # 默认对比 A/B/C80K/C10K/C40K（2026-12-14 起 E3 默认：主点 80K 固定 + 额外 10K/40K）
 #   bash yellow_hisi_b200/17_eval_abc.sh
 #
+#   # 主点要最大步（84000/85000）
+#   ABC_MAIN_STEP=max bash yellow_hisi_b200/17_eval_abc.sh
+#
 #   # 改额外点的步数
-#   ABC_EXTRA_STEPS=10000,40000,80000 bash yellow_hisi_b200/17_eval_abc.sh
+#   ABC_EXTRA_STEPS=10000,40000 bash yellow_hisi_b200/17_eval_abc.sh
 #
 #   # 完全自定义额外点
 #   ABC_EXTRA="C5k=/p/ckpt_0000000000005000.pt,C10k=/p/ckpt_0000000000010000.pt" \
@@ -57,7 +58,8 @@
 #     ABC_CKPT_A / ABC_CKPT_B / ABC_CKPT_C   三个权重（见下方默认值）
 #     ABC_SCENES_FILE   测试场景清单（每行一个 opencv_cameras.json 绝对路径）
 #     ABC_GPUS          评测用卡（默认 0；训练占 3,4,5,6，与 0 号不冲突）
-#     ABC_EXTRA_STEPS   额外 C 类点的步数，逗号分隔（默认 "10000,40000,80000"）
+#     ABC_MAIN_STEP     C 主点档位（默认 80000；max=目录里最大步；ABC_CKPT_C 优先）
+#     ABC_EXTRA_STEPS   额外 C 类点的步数，逗号分隔（默认 "10000,40000"）
 #     ABC_EXTRA         完全自定义额外点："标签=路径,标签=路径"（优先于 STEPS）
 #     ABC_ONLY          只评某点：a / b / c / x0 / x1（逗号分隔；默认全评）
 #     ABC_POINT_ORDER   评测顺序（验证顺序污染用），例 "x0,x1,a,b,c"
@@ -125,20 +127,29 @@ else
     echo "  C 点目录           : $_C_DIR"
 fi
 
+# 🔴 2026-12-14 峰哥定：默认**不要最大步**，C 主点固定 80K（ckpt_80000）。
+#   最大步档（84000/85000）可能含末段退化，不作默认对比终点。
+#   要评最大步设 ABC_MAIN_STEP=max；要别的档位设 ABC_MAIN_STEP=<步数>；
+#   ABC_CKPT_C 直接指定文件优先于两者。
+ABC_MAIN_STEP="${ABC_MAIN_STEP:-80000}"
 if [ -n "${ABC_CKPT_C:-}" ]; then
     CKPT_C="$ABC_CKPT_C"
-elif [ -n "$_C_DIR" ]; then
+elif [ "$ABC_MAIN_STEP" = "max" ]; then
     # 取步数最大的（文件名 ckpt_{step:016}.pt，按名字排序即按步数）
     CKPT_C=$(find "$_C_DIR" -maxdepth 1 -name 'ckpt_*.pt' 2>/dev/null | sort | tail -1)
+elif [ -n "$_C_DIR" ]; then
+    _f=$(printf 'ckpt_%016d.pt' "$ABC_MAIN_STEP" 2>/dev/null) \
+        || die "ABC_MAIN_STEP 不是数字: $ABC_MAIN_STEP（要最大步用 max）"
+    CKPT_C="$_C_DIR/$_f"
 else
     CKPT_C=""
 fi
 
 # ── 1b. 额外的 C 类点（中间步，看训练收益曲线）──────────────────
-# 🔴 2026-12-14 峰哥定：E3 默认对比 A/B/C(最大步)/C10K/C40K/C80K → 共 6 格。
-#    （第一轮的默认是 5K/10K 早期档位；E3 85K 全程跑完，改看 10K/40K/80K 中后段。）
+# 🔴 2026-12-14 峰哥定：E3 默认对比 A/B/C80K/C10K/C40K（主点 80K 固定，不取最大步）。
+#    （第一轮的默认是 5K/10K 早期档位；E3 改看 10K/40K 中段 + 80K 终点。）
 #    它们与 C 同配置（448²/p8/gpp64），只是步数不同。
-#    ABC_EXTRA_STEPS：逗号分隔的步数（默认 "10000,40000,80000"），用 `_C_DIR` 拼路径；
+#    ABC_EXTRA_STEPS：逗号分隔的步数（默认 "10000,40000"），用 `_C_DIR` 拼路径；
 #    想完全自定义用 ABC_EXTRA="标签=路径,标签=路径"（优先）。
 EXTRA_ARGS=()
 EXTRA_LABELS=()
@@ -154,7 +165,7 @@ if [ -n "${ABC_EXTRA:-}" ]; then
     done
     IFS="$_IFS_OLD"
 else
-    ABC_EXTRA_STEPS="${ABC_EXTRA_STEPS:-10000,40000,80000}"
+    ABC_EXTRA_STEPS="${ABC_EXTRA_STEPS:-10000,40000}"
     _IFS_OLD="$IFS"; IFS=','
     for _st in $ABC_EXTRA_STEPS; do
         [ -n "$_st" ] || continue
@@ -175,7 +186,7 @@ fi
 
 echo "  A (官方 224² 基线) : $CKPT_A"
 echo "  B (迁移未训练)     : $CKPT_B"
-echo "  C (续训最大步)     : ${CKPT_C:-<未找到>}"
+echo "  C (主点 ${ABC_MAIN_STEP})   : ${CKPT_C:-<未找到>}"
 for _x in "${EXTRA_LABELS[@]}"; do
     echo "  额外点 ${_x%%=*}  : ${_x#*=}"
 done

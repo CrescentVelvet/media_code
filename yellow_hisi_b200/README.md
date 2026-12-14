@@ -212,8 +212,9 @@ HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e3 \
 bash 16_plot_curve.sh    # 按 mtime 自动找最新日志（E3 的 logs/ 最新，不用改）
 
 # 17 号默认已指向 E3 目录（4gpu_b2_e3/ckpt_formal，2026-12-14 改），裸跑即评 E3：
-#   C 主点 = 自动选最大步 ckpt；额外点 = C10K/C40K/C80K（覆盖训练中后段）。
-#   → 对比组合 6 格：A / B / C(最大步) / C10K / C40K / C80K
+#   C 主点 = **C80K 固定**（不取最大步——84000/85000 末段可能退化，不作默认终点；
+#   要最大步设 ABC_MAIN_STEP=max）；额外点 = C10K/C40K。
+#   → 对比组合 5 格：A / B / C80K / C10K / C40K
 #   要评第一轮时：ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2/ckpt_formal bash 17_eval_abc.sh
 bash 17_eval_abc.sh
 ```
