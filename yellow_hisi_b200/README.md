@@ -249,7 +249,8 @@ HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
 HISI_B200_TARGET_SELECT=random \
   bash 13_gate_checks.sh
 
-# ③ 冒烟（复测显存：42 层 activation ≈ transformer 部分 ×3；OOM 则降 batch 1 + lr 5e-6）
+# ③ 冒烟（默认 batch 1 探显存：42 层 activation ≈ transformer 部分 ×3）
+#    ⚠️ 若 batch 1 也 OOM → 单样本放不下，回报 AI（勿直接降正式 batch 硬跑）
 #    ⚠️ MIG_CKPT 指 80 号产物、CFG_SRC 指 depth3x yaml —— 缺一则 28 层随机层静默丢弃
 HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
 HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \

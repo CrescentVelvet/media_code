@@ -38,8 +38,8 @@
   {"ema": state_dict, "step": 0, "_src_ref": <源路径>,
    "_migration": {"method": "depth3x_partial_load", "old_layers": [2,4,8],
                   "new_layers": [6,12,24], "seed": N, "head": "<git>"}}
-  train.py::load_ckpt 优先读顶层 "ema"（model.py:840），EMA 由
-  train.py:42 `deepcopy(model)` 重建——与 10 号产物同款消费路径。
+  train.py 经 model.py:1241 `load_ckpt` 读顶层 "ema"（strict=False），
+  EMA 由 train.py:42 `deepcopy(model)` 重建——与 10 号产物同款消费路径。
 
 ═══════════════════════════════════════════════════════════════════
 用法（黄区，finesplat env，CPU 即可；VGG 用 MatConvNet 权重读本地缓存）
@@ -124,6 +124,13 @@ def main() -> int:
     ap.add_argument("--verify", action="store_true",
                     help="保存后 fresh 模型重载验证落盘无损")
     args = ap.parse_args()
+
+    # ⚠️ chdir 前把输入路径全部转绝对：下面 os.chdir(repo) 之后，
+    #   相对路径会相对 repo 根解析而失效（src/cfg 读不到、dst 写错目录）。
+    args.src = os.path.abspath(args.src)
+    args.cfg = os.path.abspath(args.cfg)
+    if args.dst:
+        args.dst = os.path.abspath(args.dst)
 
     log("🚀 80_depth3x_init_ckpt — 42 层初始 ckpt 生成器（迁移产物部分载）")
     try:
