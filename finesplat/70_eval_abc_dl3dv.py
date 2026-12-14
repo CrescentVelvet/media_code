@@ -165,8 +165,137 @@ A_EXPECT = {
 #    （A 必须 224，不能给 448 —— 那是外推；B/C 用 448）。
 
 
+_TTY = sys.stdout.isatty()
+_PG = None     # 当前活跃的进度条；log() 靠它避免与 \r 刷新行打架
+
+
 def log(*a):
+    # 🔴 进度条用 \r 原地刷新时，中途插入的日志必须先换行，
+    #    否则会写在进度行中间、把那一行弄花。
+    if _TTY and _PG is not None and _PG._inner is not None:
+        print("", flush=True)
     print(*a, flush=True)
+
+
+# --------------------------------------------------------------------------- #
+# 进度条（零依赖，2026-12-14 峰哥要求）
+# --------------------------------------------------------------------------- #
+# 为什么自己写而不是用 tqdm：
+#   · 70 号是**通用评测脚本**，本机 WSL / 蓝区 H100 / 黄区 B200 都要跑，
+#     引入新依赖会给每个 env 增加安装负担（黄区未必装 tqdm）。
+#   · 输出可能被重定向到日志文件 —— `\r` 刷新在非 TTY 下会变成
+#     「一行几十万个字符」的巨型行，反而更难读。所以**非 TTY 自动降级**：
+#     只在整数百分比跳变时打一行。
+_TTY = sys.stdout.isatty()
+
+
+def _fmt_eta(sec):
+    if sec is None or sec != sec or sec < 0:
+        return "--:--"
+    sec = int(sec)
+    if sec >= 3600:
+        return f"{sec // 3600:d}h{(sec % 3600) // 60:02d}m"
+    return f"{sec // 60:02d}:{sec % 60:02d}"
+
+
+class Progress:
+    """三层嵌套进度（点 → 模式 → 场景）。
+
+    用法：
+        pg = Progress(total, title="评测")
+        for ...:
+            pg.begin(item, inner_total)   # 进入子任务
+            for ...:
+                pg.step(detail="场景名")
+            pg.end()
+    """
+
+    BAR_W = 28
+
+    def __init__(self, total, title="", file=None):
+        global _PG
+        self.total = max(int(total), 1)
+        _PG = self
+        self.title = title
+        self.file = file or sys.stdout
+        self.done = 0
+        self.t0 = time.time()
+        self._inner = None
+        self._inner_total = 0
+        self._last_pct = -1
+        self._closed = False
+
+    def _bar(self, cur, tot, width=None):
+        w = width or self.BAR_W
+        if tot <= 0:
+            return " " * w
+        fill = int(w * cur / tot)
+        return "█" * fill + "░" * (w - fill)
+
+    def _render(self, extra=""):
+        el = time.time() - self.t0
+        rate = self.done / el if el > 0 and self.done else 0
+        eta = (self.total - self.done) / rate if rate > 0 else None
+        if self._inner is not None:
+            ib = self._bar(self._inner, self._inner_total, 16)
+            inner = f" │ {ib} {self._inner}/{self._inner_total}"
+        else:
+            inner = ""
+        return (f"  ⏳ {self.title} [{self._bar(self.done, self.total)}] "
+                f"{self.done}/{self.total}{inner}  "
+                f"⏱ {_fmt_eta(el)}  ETA {_fmt_eta(eta)}{extra}")
+
+    def begin(self, item, inner_total):
+        """进入一个子任务（如某个评测点），inner_total 是子任务内的步数。"""
+        self._inner = 0
+        self._inner_total = int(inner_total)
+        if _TTY:
+            print(f"\n  ▶ {item}  ({inner_total} 步)", file=self.file, flush=True)
+
+    def step(self, detail=""):
+        """子任务内推进一步。"""
+        self.done += 1
+        if self._inner is not None:
+            self._inner += 1
+        if _TTY:
+            # \r 原地刷新，尾巴补空格擦掉上一帧的残留
+            line = self._render(f"  {detail}")
+            print("\r" + line + " " * 8, end="", file=self.file, flush=True)
+        else:
+            # 非 TTY：只在 10% 跳变时打一行，避免刷爆日志
+            pct = int(100 * self.done / self.total)
+            if pct // 10 != self._last_pct // 10 or self.done == self.total:
+                self._last_pct = pct
+                el = time.time() - self.t0
+                rate = self.done / el if el > 0 and self.done else 0
+                eta = (self.total - self.done) / rate if rate > 0 else None
+                print(f"  ⏳ [{pct:3d}%] {self.done}/{self.total}  "
+                      f"⏱ {_fmt_eta(el)}  ETA {_fmt_eta(eta)}  {detail}",
+                      file=self.file, flush=True)
+
+    def end(self):
+        """结束当前子任务。"""
+        if _TTY:
+            print("", file=self.file, flush=True)   # 换行，让子任务有独立一行
+        self._inner = None
+        self._inner_total = 0
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        el = time.time() - self.t0
+        # 🔴 极快完成时（el→0）速率会是天文数字，显示成垃圾数字。
+        #    低于 1ms/步 时改报单步耗时，更可读。
+        if el >= max(self.done, 1) * 0.001:
+            perf = f"平均 {self.done / el:.2f} 步/秒"
+        elif self.done:
+            perf = f"平均 {el / self.done * 1000:.1f} ms/步"
+        else:
+            perf = "无步数"
+        print(f"  ✅ {self.title} 完成：{self.done}/{self.total} 步  "
+              f"⏱ 总耗时 {_fmt_eta(el)}  {perf}",
+              file=self.file, flush=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -841,6 +970,15 @@ def main() -> int:
     want_sheets = bool(args.sheet_dir)
     t0 = time.time()
 
+    # 🔴 2026-12-14 峰哥要求加进度条。总步数 = 点 × 模式 × 场景，
+    #    进度条覆盖整个评测（不是每个点单独一条），ETA 才准。
+    _n_p, _n_m, _n_s = len(points), len(modes), len(cam_paths)
+    pg = Progress(_n_p * _n_m * _n_s,
+                  title=f"评测 {_n_p} 点 × {_n_m} 模式 × {_n_s} 场景")
+    log(f"  📊 总步数 {_n_p}×{_n_m}×{_n_s} = {_n_p * _n_m * _n_s}"
+        f"（进度条{'实时刷新' if _TTY else '非 TTY，10% 跳变打印'}）")
+    log("")
+
     for pname, pinfo in points.items():
         log(f"─── 评测点 {pname.upper()}  ckpt={os.path.basename(pinfo['ckpt'])} ───")
         log(f"  输入 {pinfo['in_res']}² → 渲染 {args.render_res}²")
@@ -851,6 +989,7 @@ def main() -> int:
         for mode in modes:
             n_tgt = NUM_TARGET_HELDOUT if mode == "uniform" else NUM_INPUT
             per_scene = {}
+            pg.begin(f"{pname.upper()} / {mode}", _n_s)
             for cjp in cam_paths:
                 scene_dir = os.path.dirname(cjp)
                 scene_name = os.path.basename(scene_dir)
@@ -926,6 +1065,9 @@ def main() -> int:
                 except Exception as e:
                     log(f"    ⚠️ {pname} {mode} {scene_name} 失败: {type(e).__name__}: {e}")
                     per_scene[scene_name] = {"error": f"{type(e).__name__}: {e}"}
+                # 🔴 无论成功失败都推进：否则失败场景会让进度条永远停在 <100%
+                pg.step(detail=f"{pname.upper()}/{mode} {scene_name[:20]}")
+            pg.end()
             results[pname][mode] = per_scene
             ok_s = [v for v in per_scene.values() if "error" not in v]
             if ok_s:
@@ -956,6 +1098,9 @@ def main() -> int:
             torch.cuda.empty_cache()
             torch.cuda.synchronize()
         log("")
+
+    pg.close()
+    log("")
 
     # ── 视角一致性自检（排查「拼图角度错」）──
     # 🔴 2026-12-12 峰哥报 5K/10K 渲染图角度错、40K 正常。

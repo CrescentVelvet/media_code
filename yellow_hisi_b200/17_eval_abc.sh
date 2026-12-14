@@ -84,8 +84,8 @@ warn(){ echo "  ⚠️  $*"; }
 hr()  { printf '%s\n' "────────────────────────────────────────────────────────────"; }
 
 echo "════════════════════════════════════════════════════════════"
-echo "  17_eval_abc.sh —— A/B/C 三点配对评测"
-echo "  git HEAD: $(git -C "$MC_DIR" rev-parse --short HEAD 2>/dev/null || echo '?')"
+echo "  🧪 17_eval_abc.sh —— A/B/C 三点配对评测"
+echo "  🔖 git HEAD: $(git -C "$MC_DIR" rev-parse --short HEAD 2>/dev/null || echo '?')"
 echo "════════════════════════════════════════════════════════════"
 
 REPO_2X="$HISI_B200_CODE_ROOT/2Xplat"
@@ -184,11 +184,11 @@ else
     IFS="$_IFS_OLD"
 fi
 
-echo "  A (官方 224² 基线) : $CKPT_A"
-echo "  B (迁移未训练)     : $CKPT_B"
-echo "  C (主点 ${ABC_MAIN_STEP})   : ${CKPT_C:-<未找到>}"
+echo "  🅰️  A (官方 224² 基线) : $CKPT_A"
+echo "  🅱️  B (迁移未训练)     : $CKPT_B"
+echo "  🅲  C (主点 ${ABC_MAIN_STEP})   : ${CKPT_C:-<未找到>}"
 for _x in "${EXTRA_LABELS[@]}"; do
-    echo "  额外点 ${_x%%=*}  : ${_x#*=}"
+    echo "  ➕ 额外点 ${_x%%=*}  : ${_x#*=}"
 done
 [ -f "$CKPT_A" ] || die "A 点权重不存在: $CKPT_A（先跑 11 号下载，或设 ABC_CKPT_A）"
 [ -f "$CKPT_B" ] || die "B 点权重不存在: $CKPT_B（先跑 11/13 号迁移，或设 ABC_CKPT_B）"
@@ -213,7 +213,7 @@ done
 # 默认找 07 号产出的 test 清单（07 号 SUBSET 默认 train，test 要显式指定）：
 #   HISI_B200_SUBSET=test bash 07_p_convert_dl3dv.sh  → dl3dv_test.txt
 SCENES_FILE="${ABC_SCENES_FILE:-$(dirname "$HISI_B200_CODE_ROOT")/dl3dv_960_fs/dl3dv_test.txt}"
-echo "  场景清单           : $SCENES_FILE"
+echo "  📋 场景清单           : $SCENES_FILE"
 [ -f "$SCENES_FILE" ] || die "场景清单不存在: $SCENES_FILE
    → 07 号默认只转 train；test 清单要显式指定：
      HISI_B200_SUBSET=test bash 07_p_convert_dl3dv.sh
@@ -227,7 +227,7 @@ echo "  场景清单           : $SCENES_FILE"
 #    并区分「没有匹配（合法，0）」与「读取失败（空）」。
 _n_scene=$(grep -cve '^[[:space:]]*$' "$SCENES_FILE" 2>/dev/null | head -1)
 case "$_n_scene" in ''|*[!0-9]*) _n_scene=0 ;; esac
-echo "  清单行数           : $_n_scene"
+echo "  🔢 清单行数           : $_n_scene"
 [ "$_n_scene" -gt 0 ] || die "清单是空的或读不到: $SCENES_FILE"
 
 # 13 号门 3 的同款硬要求：每行必须 .json 结尾（这里提前拦，别等 70 号跑一半才炸）
@@ -254,7 +254,7 @@ ok "env: $HISI_B200_CONDA_ENV → $(command -v python)"
 # 峰哥的用法：训练占 3,4,5,6，评测固定走 0 号 → 互不干扰。
 ABC_GPUS="${ABC_GPUS:-0}"
 export CUDA_VISIBLE_DEVICES="$ABC_GPUS"
-echo "  评测用卡   : $ABC_GPUS（CUDA_VISIBLE_DEVICES 已设；70 号只认 cuda:0，靠这个映射）"
+echo "  🎮 评测用卡   : $ABC_GPUS（CUDA_VISIBLE_DEVICES 已设；70 号只认 cuda:0，靠这个映射）"
 echo "     ⚠️ 训练中跑评测仍会抢整机 CPU/IO，拖慢 s/step；"
 echo "        若只是验证脚本能跑通，用 ABC_LIMIT=3 小试即可。"
 # 用 -i 直接查这几张卡（不用行号算——多卡时 sed -n Np 会错位）
@@ -276,14 +276,19 @@ mkdir -p "$(dirname "$ABC_OUT")" "$ABC_SHEET_DIR" 2>/dev/null || true
 
 echo
 hr
-echo "## 开始评测"
-echo "  渲染分辨率 : 448²（三点统一；A 的输入 224²、B/C 的输入 448²）"
-echo "  模式       : self,heldout（self=自重建非泛化，heldout=真泛化，分开报）"
-echo "  只评       : ${ABC_ONLY:-全部点}"
-echo "  评测点数   : 3 基础 + ${#EXTRA_LABELS[@]} 额外"
-echo "  场景上限   : ${ABC_LIMIT}（0=全量）"
-echo "  结果 json  : $ABC_OUT"
-echo "  拼图目录   : $ABC_SHEET_DIR"
+echo "## 🚀 开始评测"
+echo "  🖼️  渲染分辨率 : 448²（三点统一；A 的输入 224²、B/C 的输入 448²）"
+echo "  🎯 模式       : self,heldout（self=自重建非泛化，heldout=真泛化，分开报）"
+echo "  🎚️  只评       : ${ABC_ONLY:-全部点}"
+echo "  📊 评测点数   : 3 基础 + ${#EXTRA_LABELS[@]} 额外"
+echo "  🔢 场景上限   : ${ABC_LIMIT}（0=全量）"
+echo "  💾 结果 json  : $ABC_OUT"
+echo "  🖼️  拼图目录   : $ABC_SHEET_DIR"
+# 🔴 2026-12-14 峰哥要求：70 号加了进度条（零依赖，不引入 tqdm）。
+#    终端直连 → 每步 \r 原地刷新，带 ETA；重定向到日志文件 → 自动降级为
+#    10% 跳变打一行（否则 \r 会把日志刷成几十万字符的单行）。
+echo "  ⏳ 进度条     : 终端直连=实时刷新带 ETA；重定向到日志=10% 跳变打印"
+echo "     → 贴回日志时进度行是稀疏的 10% 档，完整日志见 \$ABC_OUT 同目录或 nohup.out"
 hr
 echo
 
@@ -306,15 +311,15 @@ python "$FS_DIR/70_eval_abc_dl3dv.py" "${ARGS[@]}" || die "70 号评测失败（
 # ── 5. 汇总 ────────────────────────────────────────────────────
 echo
 hr
-echo "## ABC 汇总（把这一段贴回来）"
+echo "## 📊 ABC 汇总（把这一段贴回来）"
 hr
 if [ -f "$ABC_OUT" ]; then
-    echo "  结果 json : $ABC_OUT  ($(stat -c %s "$ABC_OUT" 2>/dev/null) 字节)"
+    echo "  💾 结果 json : $ABC_OUT  ($(stat -c %s "$ABC_OUT" 2>/dev/null) 字节)"
 else
     echo "  ❌ 结果 json 没生成: $ABC_OUT"
 fi
 _n_sheet=$(find "$ABC_SHEET_DIR" -maxdepth 1 -name '*.png' 2>/dev/null | wc -l)
-echo "  拼图      : $_n_sheet 张 → $ABC_SHEET_DIR"
+echo "  🖼️  拼图      : $_n_sheet 张 → $ABC_SHEET_DIR"
 echo
 echo "  ⚠️ 报数纪律（70 号头部口径声明，必须随数字一起写）："
 echo "     · C−A 只能读作「整套方案净收益」，**不能说「p8/gpp64 带来 X dB」**"
