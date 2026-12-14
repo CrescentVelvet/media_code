@@ -9,9 +9,9 @@
 > 推理零改动）；`DEPTH3X` = **网络层数加深×3**（depth 指 transformer depth）。两者无关，
 > 文档与 commit 里不得混用「深度」一词不加限定。
 >
-> ⚠️ **三臂命名（2026-12-14 改）**：原型方案的三臂叫 B1/B2/B3，本文改名 **D1/D2/D3**——
-> 避免与 17 号评测的 A/B/C 模型点（A=官方基线、B=迁移未训练、C=续训）混淆。
-> 「D」= Depth arms。判读公式随之变为 D2−D1、D2−D3 等。
+> ⚠️ **臂命名**：原型方案的三臂叫 B1/B2/B3，先改 D 前缀（D=Depth arms）避免与
+> 17 号评测 A/B/C 混淆；2026-12-14 晚峰哥决策**砍三臂只跑单臂 D2**，D1 改为外部对照
+> **D1ext**（峰哥其他实验的纯 UE 数据训练，条件见 §5），D3（像素置换）砍掉留注记。
 >
 > 机制原型：`mvp/DEPTH_EXPERIMENT.md`（v2，2026-12-08）——「深度不进输入、不进网络结构，
 > 只在训练期作为一项损失作用在 `dist` 上；无深度样本用掩码跳过」。本文是该机制在
@@ -23,7 +23,8 @@
 
 E3（lr 1e-5 + warmup 2000 + random target，85K 全程跑完）已闭合（来源：黄区手动执行
 2026-12-14，AI 未复核机器状态）：**PSNR 不降、FLOPs = 基线 A（224²/p4/gpp4）的 21%**
-【待核实：精确值从 17 号报告提取】。backbone（448²/p8/gpp64）定点。
+【待核实：精确值从 17 号报告提取】。**C10K/C40K/C80K 三点对比 C80K 最佳**（峰哥确认
+2026-12-14 晚），E5 起点据此固定。backbone（448²/p8/gpp64）定点。
 
 峰哥定的并行路线：
 
@@ -42,11 +43,13 @@ E3（lr 1e-5 + warmup 2000 + random target，85K 全程跑完）已闭合（来�
 | # | 分支 | 结论 | 理由 |
 |---|---|---|---|
 | 1 | **定位** | 并行改进臂：验证「GT 深度能否在 E3 backbone 上再提升几何」 | E3 已闭合但有提升空间；深度 GT 是比 random target 更强的几何锚 |
-| 2 | **与 E3 关系** | 基于 **E3 C80K ckpt 续训到 120K** | 不改结构 → 第 0 步与 E3 逐位等价（`depth_loss_weight=0` sanity check 可证）；三臂从**同一个 C80K ckpt** 出发，变量只有 depth loss 一个 |
-| 3 | **步数衔接** | `train_steps=120000` 不动，C80K 在 cosine 80K 位置续训走尾段 | 与 E4 决策②「120K 对照链不丢」同款逻辑；**D1 臂附带回答「E3 继续训到 horizon 末尾是否还有收益」** |
-| 4 | **数据集** | **待定**。BEDLAM 质量未必高；峰哥在黄区找一批 UE 渲染带深度数据，找到后报规格 | §4 的规格验收清单即核对口径；BEDLAM 留作备选 |
+| 2 | **与 E3 关系** | 基于 **E3 C80K ckpt 暖启**（峰哥确认 C80K 为 C10K/C40K/C80K 三点最佳） | 不改结构 → 第 0 步与 E3 逐位等价（`depth_loss_weight=0` sanity check 可证） |
+| 3 | **步数与 schedule**（2026-12-14 晚改） | **再训 120K 个新 step，与 E4（DEPTH3X）同款设置**：C80K 暖启（只载 model 权重，**不恢复 optimizer/EMA/step**）→ step 从 0 重新计 → warmup 2000 → cosine horizon 120K → lr 1e-5 跑满 | E4 文档已否决「stop 超 horizon」（CosineAnnealing 超 T_max 行为未验证）；「horizon 改 200K」则 80K 处 lr 与 E3 不一致且偏离 E4 设置。**E5 = C80K 暖启的完整 120K 周期**，与 E4 = from scratch 的完整 120K 周期结构对称，唯一变量是初始化 + depth loss |
+| 4 | **数据集** | **待定**。峰哥在黄区找 UE 渲染带深度数据，找到后报规格 | §4 的规格验收清单即核对口径；BEDLAM 留作备选 |
 | 5 | **混合比例 / RGB 稀释** | 悬置，依赖数据规格 | 数据视差分布决定 RGB 是否稀释；见 §9 开放问题 |
-| 6 | **成功阈值** | **a 判定 + b 报告** | 主判定 heldout PSNR（DL3DV）：D2−D1 ≥ **+0.1 dB** 有效、≥ **+0.3 dB** 值得合并（与 E4 决策 2 同门槛）；depth MAE / δ<1.25 只报告不判定，防「指标打架」重蹈 110K 教训 |
+| 6 | **成功阈值** | **a 判定 + b 报告** | 主判定 heldout PSNR（DL3DV）：D2 − 外部对照 ≥ **+0.1 dB** 有效、≥ **+0.3 dB** 值得合并（与 E4 决策 2 同门槛）；depth MAE / δ<1.25 只报告不判定，防「指标打架」重蹈 110K 教训 |
+| 7 | **消融结构**（2026-12-14 晚改） | **单臂 D2，不做三臂消融**。D1（纯 UE 数据无 depth loss）由峰哥其他实验覆盖，作**外部对照**；D3（像素置换）砍掉 | 峰哥决策：结构整洁优先。外部对照的条件一致性验收要求见 §5；遗留风险（无法排除「任意数值正则」假说）记入 §9 |
+| 8 | **depth loss 归一化**（2026-12-14 晚定） | loss 在 **归一化深度**上计算（`dist/max_dist`，等价于 L1 ÷ max_dist），weight 与数据尺度解耦 | 峰哥采纳建议。不同数据集深度分布差异被 max_dist 吸收，weight 不用随数据换；初值 0.1–1.0 待尺度验收调（§3.2） |
 
 ---
 
@@ -79,21 +82,25 @@ E3（lr 1e-5 + warmup 2000 + random target，85K 全程跑完）已闭合（来�
 ```python
 # dist_map: (b, v, h, w)，由 predict_gaussians 的 dist reshape（排布论证见 §3.1）
 # gt_depth: 同形状，已乘同一 scale_f；valid: 同形状 0/1
+# 归一化（决策 8）：两边同除 max_dist，dist_norm ∈ (0,1)，weight 与数据尺度解耦
 valid = depth_valid & (gt_depth > 0) & torch.isfinite(gt_depth)
-depth_loss = (torch.abs(dist_map - gt_depth) * valid).sum() / valid.sum().clamp(min=1)
-loss_metrics["depth_loss"] = depth_loss
-loss_metrics["depth_mae"] = (torch.abs(dist_map - gt_depth) * valid).sum() / valid.sum().clamp(min=1)  # 报告用
+dist_err = torch.abs(dist_map - gt_depth) / max_dist   # 归一化 L1
+depth_loss = (dist_err * valid).sum() / valid.sum().clamp(min=1)
+loss_metrics["depth_loss"] = depth_loss                # 归一化值，训练用
+loss_metrics["depth_mae"] = (torch.abs(dist_map - gt_depth) * valid).sum() / valid.sum().clamp(min=1)  # 原始尺度，报告用
 loss_metrics["loss"] = loss_metrics["loss"] + depth_loss_weight * depth_loss
 ```
 
 三条写死（沿用）：
 
-1. **归一化到「有深度样本的平均」**——否则混合采样时等效 λ 被稀释，两臂 λ 不可比；
+1. **归一化到「有深度样本的平均」**——否则混合采样时等效 λ 被稀释；
 2. **无深度样本 valid 全 0**，depth_loss 贡献 0（`clamp(min=1)` 防除零），不影响 RGB 主损失；
 3. **不做 ROI 加权**（与 RGB loss 一致，少一个变量）；报告时单独量化 ROI depth MAE（测量不是训练改动）。
 
-`depth_loss_weight` 初值 **0.05–0.1**（沿用 DEPTH_EXPERIMENT §5.6 建议），
-待 §3.3 尺度验收后按实际深度分布调；第一轮冒烟先固定一个值跑通。
+`depth_loss_weight` 初值 **0.1–1.0**（决策 8 归一化后的量级估算：归一化深度误差初值约
+0.03–0.1（GT 落 dist 可用区间时），与 l2_loss ~0.03 同量级——weight 取 1.0 即平衡，
+0.1 是保守起点），待 §3.3 尺度验收后按实际深度分布调；第一轮冒烟先固定一个值跑通。
+**报depth MAE 仍用原始尺度**（`depth_mae` 指标不除 max_dist，便于与 BEDLAM 历史口径对比）。
 
 ### 3.3 尺度对齐（执行前待办，最大技术风险点，与 DEPTH_EXPERIMENT §4.2 同构）
 
@@ -166,28 +173,29 @@ BEDLAM（250 序列，DEPTH_EXPERIMENT §3 已实测：相机 yaw 极差 max 18.
 
 ---
 
-## 5. 三臂消融（沿用 DEPTH_EXPERIMENT §5.2，起点改 C80K）
+## 5. 单臂 D2 + 外部对照（2026-12-14 晚峰哥决策：砍三臂，结构整洁优先）
 
 | 组 | 训练数据 | 深度 loss | 目的 |
 |---|---|---|---|
-| **D1** | DL3DV + 深度数据混合 | ❌（`depth_mode=off`） | 基线：混合采样本身增益；**附带回答「E3 C80K 续训到 120K 是否还有收益」** |
-| **D2** | 同 D1 | ✅（`depth_mode=on`） | 深度监督净增益 = D2 − D1 |
-| **D3** | 同 D2 | ✅ 但 GT **像素置换**（`depth_mode=permute`） | 分离「深度信息」与「额外梯度约束」 |
+| **D2**（本实验唯一训练臂） | DL3DV + 深度数据混合 | ✅（`depth_mode=on`） | 深度注入效果 |
+| **D1ext**（外部对照，**不在本实验跑**） | 同配方混合 | ❌ | 峰哥其他实验的「纯 UE 数据训练（无 depth loss）」复用为对照基线 |
 
-- 三臂全部从**同一个 E3 C80K ckpt** 出发（黄区
-  `~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt`），
-  变量只有 depth loss 一个。
-- **sanity check（必做）**：同一 batch 同一 seed，`depth_loss_weight=0` 时 D2 与 D1
-  loss **完全相同**（验证代码路径无副作用）。
-- D3 用像素置换（保持直方图与边缘分布、破坏空间结构），不用高斯白噪声。
+**外部对照的归因有效性条件（峰哥跑外部实验时必须满足，否则 D2 的成功无法归因）**：
 
-D3 判读表（提前约定）：
+1. **同一起点**：E3 C80K ckpt 暖启；
+2. **同一混合清单**：DL3DV + 深度数据的比例、清单文件完全一致；
+3. **同一 schedule**：warmup 2000 + cosine horizon 120K + lr 1e-5 + batch 8 + random target；
+4. **同一评测口径**：17 号 DL3DV test 20 场景、seed=777、主点档位一致。
 
-| 观测 | 解释 |
-|---|---|
-| D3 ≈ D1 | ✅ D2 增益来自**深度信息本身** |
-| D3 > D1 | ⚠️ 增益来自「额外梯度约束/正则」，D2 解释力下降 |
-| D3 < D1 | ⚠️ 噪声有害，检查尺度对齐（§3.3） |
+四项全满足时，「D2 − D1ext = depth 监督净增益」成立；缺项时判读降级为「参考对照」，
+在 EXPERIMENTS.md 标注口径差异。
+
+- **sanity check（必做）**：同一 batch 同一 seed，`depth_loss_weight=0` 时 D2 的 loss 与
+  E3 同款代码路径**完全相同**（验证新代码路径无副作用）。
+- **D3（像素置换）砍掉注记**：D3 原是防自欺设计——排除「提升来自任意数值的梯度正则
+  而非深度语义」的假说。峰哥决策砍掉（结构整洁优先），遗留风险记入 §9：
+  **若 D2 阳性，归因停留在「depth loss 有用」，不证明「深度语义有用」**；
+  日后如需论文级归因再补跑（成本 = 一个臂的 120K 步）。
 
 ---
 
@@ -195,18 +203,19 @@ D3 判读表（提前约定）：
 
 | 键 | 值 | 来源 |
 |---|---|---|
-| 起点 | E3 C80K ckpt（含 optimizer/EMA/lr 状态恢复；ema_restored 补丁已在） | 15 号验收已读 fwdbwd_pass_step/param_update_step |
-| stop_steps | 120000（C80K → 120K，续训 40K 步） | `train_steps=120000` 不动，走 cosine 尾段 |
-| lr 衔接 | C80K 处 lr 按 cosine 曲线自然衔接，衰减到 120K 近 0 | 与 E4 决策②同款「对照链不丢」 |
-| warmup | 不重做（80K >> 2000 已过） | 沿用 E3 配置 |
+| 起点 | E3 C80K ckpt **当迁移产物用**（只载 model 权重，**不恢复 optimizer/EMA/step**） | 决策 3：与 E4「from scratch 完整 120K」结构对称；15 号 `HISI_B200_RESUME=0` + `MIG_CKPT` 指向 C80K |
+| stop_steps | **120000 个新 step**（step 从 0 重新计） | 决策 3：与 E4 同款「跑满 cosine horizon 120K」 |
+| lr | **1e-5 + warmup 2000 + cosine horizon 120K**（完整新周期，非尾段衔接） | 决策 3：E4 同款设置 |
 | target 采样 | random（沿用 E3，13 号门 4 已参数化） | `HISI_B200_TARGET_SELECT=random` |
 | batch | 4 卡 × batch_size_per_gpu=2 = 8（与 E3 一致） | 冒烟实测定 |
-| checkpoint_every | 2000（沿用） | 80K→120K 新增 20 个 ckpt |
+| checkpoint_every | 2000（沿用） | 新增 60 个 ckpt（0→120K） |
 | OUT_DIR | **新目录** `~/w00950754/model/exp448/4gpu_b2_e5/` | 防覆盖 E3 产物；15 号 override 通道同款 |
 | 配方 yaml | 基于 `exp448_p8_gpp64_2xplat.yaml` 增 `depth_mode` / `depth_loss_weight` 两键 | 01g 断言同步放宽 |
 
-评测档位（17 号）：主点 **C120K**（`ABC_MAIN_STEP=120000`）+ 额外 **C100K**；
-对照 E3 的 C80K 与 C10K/C40K 基线。
+评测档位（17 号）：主点 **D120K**（`ABC_MAIN_STEP=120000`，跑满 horizon 的上限点）+
+额外 **D40K / D80K**（`ABC_EXTRA_STEPS=40000,80000`，看收敛形态与 E3/E4 对照链对齐）；
+基线对照 = **E3 C80K**（已评，17 号报告在黄区）+ 外部对照 D1ext（条件见 §5）。
+⚠️ E5 的 ckpt 是新步数口径（0→120K），与 E3 的 80K→85K 不同——档位命名用 D 前缀防混淆。
 
 ---
 
@@ -214,14 +223,15 @@ D3 判读表（提前约定）：
 
 | 榜 | 数据 | 报什么 | 角色 |
 |---|---|---|---|
-| **DL3DV heldout**（17 号 A/B/C 同款 20 场景，seed=777） | 现成 | PSNR self/heldout 分开 | **主判定**：D2−D1 ≥ **+0.1 dB** 有效；≥ **+0.3 dB** 值得与 E4 合并 |
-| **深度 held-out** | 随数据定（预留 20% 序列） | PSNR + depth MAE + δ<1.25 | **只报告不判定**（几何代理；D1 无 depth loss，臂间 MAE 对比意义有限） |
+| **DL3DV heldout**（17 号 A/B/C 同款 20 场景，seed=777） | 现成 | PSNR self/heldout 分开 | **主判定**：D2 − D1ext ≥ **+0.1 dB** 有效；≥ **+0.3 dB** 值得与 E4 合并；同时 D2 ≥ E3 C80K 才不算开倒车 |
+| **深度 held-out** | 随数据定（预留 20% 序列） | PSNR + depth MAE + δ<1.25 | **只报告不判定**（几何代理） |
 | dist 分布 | 71 号同款 hook | 分布回正情况 | 报告（几何代理，与 E4 决策 2 同款纪律） |
 | LPIPS/SSIM | 17 号报告 | 数值 | 只报告不判定（防指标打架） |
 
 失败判定：DL3DV heldout 掉点 > 0.5 dB → 判域偏移过重，回头降混合比例；
-D2−D1 < +0.1 dB → 「深度只作正则、不改前向信息量，上限本就低」是**合理结论**
+D2 − D1ext < +0.1 dB → 「深度只作正则、不改前向信息量，上限本就低」是**合理结论**
 （沿用 DEPTH_EXPERIMENT §9 风险表的诚实口径），此时不再追加投入，合并决策只看 E4。
+⚠️ D1ext 条件不齐时（§5 四项验收），判读降级为「D2 vs E3 C80K」，结论保守化。
 
 ---
 
@@ -230,11 +240,11 @@ D2−D1 < +0.1 dB → 「深度只作正则、不改前向信息量，上限本�
 1. **数据规格确认**：峰哥报规格 → 按 §4.1 清单核对 → `83_probe` 判深度语义（径向 vs Z）。
 2. 写 `81_convert_depth_data.py`（含 S1 预平移）→ `82_check_scale_alignment.py` **先验收尺度**（§3.3）。
 3. 打 patch（§3.4 六处）→ 01g 断言同步 → 13 号门 4 复核。
-4. 冒烟：三臂各 5K 步（20–30 场景），判据：loss 下降、depth MAE 收敛、无 NaN、
-   D2 的 RGB loss 不显著劣化、sanity check 通过。
-5. 全程：D1 → D2 → D3（C80K → 120K），新 OUT_DIR。
+4. 冒烟：单臂 D2 先 5K 步（20–30 场景），判据：loss 下降、depth MAE 收敛、无 NaN、
+   RGB loss 不显著劣化、sanity check 通过。
+5. 全程：D2 暖启跑满 120K 新步（step 0→120K），新 OUT_DIR `4gpu_b2_e5`。
 6. 17 号评测（`ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e5/ckpt_formal`，
-   主点 C120K + 额外 C100K），按 §7 判定。
+   主点 D120K + 额外 D40K/D80K），按 §7 判定。
 7. 结果回填 `finesplat/EXPERIMENTS.md`（标「来源：黄区手动执行」，与本机数据分行，不混算）。
 
 ---
@@ -247,16 +257,19 @@ D2−D1 < +0.1 dB → 「深度只作正则、不改前向信息量，上限本�
 | 域偏移伤害 DL3DV | heldout 掉 > 0.5 dB | 降深度数据比例 / 降 depth_loss_weight |
 | 数据质量不确定 | 峰哥找的数据未实测 | 按 §4.1 清单逐项验收；不可用回退 BEDLAM（已实测规格） |
 | RGB 稀释（近静止数据） | 视差验收近静止 | 接受稀释（少一个变量）起步；后续优化项：BEDLAM 的 orbit/tracking 目录（视差 2.4–4.2m【待核实】） |
-| 深度增益本来就小 | D2−D1 < +0.1 dB | 合理结论（§7 失败判定），转看 E4 |
+| 深度增益本来就小 | D2−D1ext < +0.1 dB | 合理结论（§7 失败判定），转看 E4 |
 | 混合比例未定 | 依赖数据规格 | 数据定后先 1:1 冒烟，超 0.5 dB 阈值降 |
+| **D3 砍掉的遗留风险**（2026-12-14 晚） | D2 阳性 | 归因停留在「depth loss 有用」，**不证明「深度语义有用」**（未排除任意数值正则假说）；需论文级归因时补跑像素置换臂（成本一个臂 120K 步） |
+| **外部对照失效**（2026-12-14 晚加） | D1ext 四项条件不齐（§5） | 判读降级为「D2 vs E3 C80K」，结论保守化；必要时本实验补跑 D1 臂 |
 
 ---
 
 ## 10. 与 E4 的合并路径
 
 - **E4 成功判据**（DEPTH3X §2 决策 2）：heldout PSNR ≥ E3 C80K + 0.3 dB。
-- **E5 成功判据**（本文 §7）：D2−D1 ≥ +0.1 dB（值得合并门槛 +0.3 dB）。
+- **E5 成功判据**（本文 §7）：D2 − D1ext ≥ +0.1 dB（值得合并门槛 +0.3 dB）。
 - **两者都成功**：合并 = 42 层 + depth loss。起点候选：E4 最佳 ckpt 续训加 depth loss
-  （结构已变，不能从 E5 的 C120K 转）——合并实验另立方案，步数口径 120K 已对齐。
+  （结构已变，不能从 E5 的 D120K 转）——合并实验另立方案，步数口径 120K 已对齐
+  （E5 决策 3 与 E4 同款完整周期）。
 - **只有 E5 成功**：depth loss 成为 E3 backbone 的长期正则，推理 FLOPs 保持 21%。
 - **只有 E4 成功**：深度注入归档，结论「该上限本就低」写入 EXPERIMENTS.md。
