@@ -154,7 +154,7 @@ def fig_curve(data, out):
               yfmt="{:.0f}")
     d.text((200, 180), "held-out target PSNR (dB)",
            font=F.font(FS_AXIS), fill=C_INK2, anchor="la")
-    d.text((1700, 870), "训练步数", font=F.font(FS_AXIS), fill=C_INK2, anchor="ra")
+    d.text((1090, 812), "累计训练步数", font=F.font(F.FS_STEP_SUB), fill=C_INK2, anchor="ra")
 
     for key, col in (("1a", C_1A), ("1b", C_1B), ("1c", C_1C)):
         r = data[key]
@@ -300,29 +300,51 @@ def fig_curve_sat(data, out):
          "1-a 25 档 · 1-b 17 档 · 1-c 2 档 —— 全部在 60K 后饱和")
 
     # 左：曲线
-    ax = Axes(d, (150, 210, 1090, 760), xlim=(0, 125), ylim=(13, 27),
-              xticks=[(0, "0"), (40, "40K"), (80, "80K"), (120, "120K")],
+    ax = Axes(d, (150, 210, 1090, 760), xlim=(0, 220), ylim=(13, 27),
+              xticks=[(0, "0"), (120, "120K"), (205, "205K")],
               yticks=[13, 17, 21, 25], yfmt="{:.0f}")
-    d.text((150, 182), "held-out target PSNR (dB)",
-           font=F.font(FS_AXIS), fill=C_INK2, anchor="la")
-    for key, col in (("1a", C_1A), ("1b", C_1B), ("1c", C_1C)):
+    d.text((150, 182), "held-out target PSNR (dB)　·　横轴为累计步数（三段续训串成一条链）",
+           font=F.font(F.FS_STEP_SUB), fill=C_INK2, anchor="la")
+    # 三段是**前后续训**关系：1-a 120K → 1-b 从 1-a 120K 出发训 85K → 1-c 从 1-b 85K 出发。
+    # 各段内部的 step 是**本段步数**，不是全局步数。故画「累计步数」轴才能连成一条线：
+    #   1-a: 0..120K      （本段 step 0..120000）
+    #   1-b: 120K..205K   （本段 step 0..85000，接在 1-a 120K 之后）
+    #   1-c: 205K..215K   （本段 step 0..10000，接在 1-b 85K 之后）
+    OFF_A = 0
+    OFF_B = 120000
+    OFF_C = 120000 + 85000
+    segs = []
+    for key, col, base in (("1a", C_1A, OFF_A), ("1b", C_1B, OFF_B),
+                           ("1c", C_1C, OFF_C)):
         r = data[key]
-        ax.line([x["step"] / 1000 for x in r], [x["tgt"] for x in r], col,
-                width=5, dot=10)
+        xs = [base / 1000 + x["step"] / 1000 for x in r]
+        ys = [x["tgt"] for x in r]
+        ax.line(xs, ys, col, width=5, dot=10)
+        segs.append((key, col, base, xs, ys))
+    # 续训衔接点：竖虚线 + 标注（证明是同一条链，不是三条独立实验）
+    for base, lab in ((OFF_B, "1-b 起点\n= 1-a 120K"), (OFF_C, "1-c 起点\n= 1-b 85K")):
+        bx = ax.px(base / 1000)
+        for yy in range(int(ax.y0), int(ax.y1), 14):
+            d.line([bx, yy, bx, min(yy + 7, ax.y1)], fill=C_SUB, width=2)
+        yoff = 60 if base == OFF_B else 240
+        for i, ln in enumerate(lab.split("\n")):
+            d.text((bx + 8, ax.y0 + yoff + i * 24), ln,
+                   font=F.font(F.FS_NOTE), fill=C_SUB, anchor="la")
     off = data["official"]["tgt"]
     y_off = ax.py(off)
     d.line([ax.x0, y_off, ax.x1, y_off], fill=C_OFF, width=4)
     d.text((ax.x1 - 8, y_off - 10), "官方 1-c 终点 %.4f" % off,
            font=F.font(F.FS_STEP_SUB, True), fill=C_OFF, anchor="rb")
-    for key, col, name in (("1a", C_1A, "1-a"), ("1b", C_1B, "1-b")):
+    for key, col, name, base in (("1a", C_1A, "1-a", OFF_A),
+                                 ("1b", C_1B, "1-b", OFF_B)):
         r = max(data[key], key=lambda x: x["tgt"])
-        d.text((ax.px(r["step"] / 1000), ax.py(r["tgt"]) - 20),
+        d.text((ax.px((base + r["step"]) / 1000), ax.py(r["tgt"]) - 20),
                "%s 峰值 %dK=%.4f" % (name, r["step"] // 1000, r["tgt"]),
                font=F.font(F.FS_STEP_SUB, True), fill=col, anchor="mb")
     r = data["1c"][-1]
-    d.text((ax.px(r["step"] / 1000) + 12, ax.py(r["tgt"]) - 12),
+    d.text((ax.px((OFF_C + r["step"]) / 1000) - 16, ax.py(r["tgt"]) + 34),
            "1-c 10K=%.4f" % r["tgt"],
-           font=F.font(F.FS_STEP_SUB, True), fill=C_1C, anchor="lb")
+           font=F.font(F.FS_STEP_SUB, True), fill=C_1C, anchor="rt")
     # 图例放右下空白区（左下会挡住 1-a 起点 13.98）
     ax.legend(760, 640, [("1-a（224 行头）", C_1A, False),
                         ("1-b（92 行头）", C_1B, False),
