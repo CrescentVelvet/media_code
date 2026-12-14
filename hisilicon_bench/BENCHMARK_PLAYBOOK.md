@@ -302,6 +302,59 @@ export CUDA_HOME=$CU PATH=$GCC:$CU/bin:$E/bin:/usr/bin:/bin CC=$GCC/gcc CXX=$GCC
 
 与 §5.2 的视频链路同构（python 与 CUDA_HOME 分属不同 env），只是多了 gcc 12.4 这条。
 
+### 2.12 🔴 `.eval()` 在 2Xplat 薄壳链上返回 None（2026-12-14 实测）
+
+构造 2Xplat 薄壳模型时**不要链式调用**：
+
+```python
+model = ModelClass(cfg).to(dev).eval()   # ❌ model 变成 None
+model = ModelClass(cfg).to(dev)           # ✅
+model.eval()
+model = model.to(dev)                     # 再取一次，防 to() 也返回 None
+```
+
+实测：`obj = ModelClass(cfg)` 正常、`obj.to(dev)` 正常，但 **`obj.to(dev).eval()` 返回 None**，
+后续 `model.parameters()` 抛 `AttributeError: 'NoneType' object has no attribute 'parameters'`。
+报错点离真因很远，容易误判成「配置不对」。
+
+### 2.13 🔴 `_build_avg_camera_frame` 有硬编码 CPU 张量
+
+`2Xplat/src/utils/dataset_utils.py:110` 里 `torch.tensor([[0,0,0,1]], dtype=torch.float32)`
+**没有 device**，所以传 GPU 张量会报：
+
+```
+RuntimeError: Expected all tensors to be on the same device, but got tensors is on cpu,
+different from other tensors on cuda:0 (when checking argument in method wrapper_CUDA_cat)
+```
+
+**正确做法**：归一化在 **CPU** 上算完，再整体 `.to(dev)`（70 号 `render_scene` 就是这么做的）。
+
+### 2.14 测 FLOPs 的口径（50 号脚本）
+
+| 项 | 口径 |
+|---|---|
+| 计数 | `torch.utils.flop_counter.FlopCounterMode`（**已含 MACs×2**） |
+| 范围 | **只算前向**，batch=1，10 视角；不含反向（训练约 3×）、不含 gsplat 光栅化 |
+| 权重 | **不灌**（FLOPs 只取决于形状，与数值无关）；四组配置形状不同、权重不能混用 |
+| 架构 | **同一架构内对比**（2Xplat）。B001 是 FineSplat 架构，跨架构比不干净 |
+
+**实测结论（2026-12-14，10 视角前向）**：
+
+| 配置 | patch | gpp | token/视角 | 高斯总数 | 参数量 | GFLOPs | 相对 B001 |
+|---|---|---|---|---|---|---|---|
+| p4g4_448（B001 配方） | 4 | 4 | 12,544 | 501,760 | 239.14 M | **24493.21** | 100% |
+| **p8g64_448（B003 配方）** | 8 | 64 | 3,136 | 2,007,040 | 240.70 M | **5189.68** | **21.2%** |
+| p8g16_448（同高斯数对照） | 8 | 16 | 3,136 | 501,760 | 239.57 M | 5118.74 | 20.9% |
+| p4g4_224（官方原版） | 4 | 4 | 3,136 | 125,440 | 239.14 M | 5091.74 | 20.8% |
+
+**机制（已验证，不是推测）**：`gaussian_decoder` 末层 out_features 从 92 → 1472（gpp 4→64），
+该层单独 FLOPs 从 **23.63 G → 94.54 G（4 倍，与高斯数 4 倍一致）**，
+但它只占总量 **1.8%** —— 主干 transformer 才是主导。
+token 数降到 1/4 的收益（24.5 T → 5.2 T）远大于高斯头的代价。
+
+> ⚠️ **gpp 放大 16 倍却几乎不影响 FLOPs**，因为 decoder 是「每 token 一条 MLP」，
+> 变宽只线性涨该层，而 token 减少是平方级作用于注意力与主干。
+
 ---
 
 ## 3. 评测口径
@@ -694,6 +747,7 @@ pip install imageio imageio-ffmpeg      # 不要加 --no-deps
 | 统计（配对检验） | `31_threeway_1b_stats.py` / `38_fourway_stats.py` / `46_fiveway_stats.py` | bootstrap CI + 配对 t |
 | 出图 | `28_make_threeway_figures.py` / `39_make_fourway_figures.py` / `47_make_fiveway_figures.py` | 折线 + 平均卡片 |
 | 静态对比带（**仅作独立举证，不进 PPT**） | `hisilicon_bench/41_make_fourway_case_strip.py` | GT + 四臂 view_00；见 §4.6 |
+| **FLOPs 实测** | `hisilicon_bench/51_run_flops.sh` → `50_flops_patch_gpp.py` | patch/gpp 四组对照，口径见 §2.14 |
 | PPT 构建 | `29_build_threeway_ppt.py` | 三方版 |
 | | `42_build_fourway_ppt.sh` → `40_build_fourway_ppt.py` | 四方版，一行四列（223pt） |
 | | `49_build_fiveway_ppt.sh` → `48_build_fiveway_ppt.py` | **五方版**，一行五列（179.2pt） |
