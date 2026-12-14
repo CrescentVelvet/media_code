@@ -36,9 +36,14 @@
 # ════════════════════════════════════════════════════════════════
 #   bash yellow_hisi_b200/14_smoke_200.sh 2>&1 | tee ~/smoke_$(date +%Y%m%d_%H%M).log
 #
+#   🎛️ 指定卡号（2026-12-14 加）：用 HISI_B200_GPUS 前缀
+#       HISI_B200_GPUS=0,1 bash yellow_hisi_b200/14_smoke_200.sh   ← 用 0,1 卡
+#       脚本会先打全卡占用表并校验卡号存在、无重复；所选卡已被占 >5 GiB
+#       会给警告（不硬拦——少量占用可能只是别人的小进程）。
+#
 #   变量（都可 export 覆盖）：
 #     HISI_B200_DATA_LIST      ⚠️ 必须（13 号门 3 已验过格式）
-#     HISI_B200_GPUS           默认 4,5   ← 卡号会变，只放这里
+#     HISI_B200_GPUS           默认 4,5   ← 指定卡号的唯一通道（卡号会变，只放这里）
 #     HISI_B200_SMOKE_STEPS    默认 200
 #     HISI_B200_SMOKE_BATCH    默认 1     ← 探显存上限时改成 2 再跑一遍
 #     HISI_B200_OUT_DIR        默认 $MODEL_DIR/exp448_smoke
@@ -82,6 +87,7 @@ DATA_LIST="$HISI_B200_DATA_LIST"
 # 🔴 2026-12-14 补（E4 加深消融）：CFG_SRC 加 override（与 15 号同通道）。
 #   误配基线 yaml + 80 号产物会把 28 层随机层静默丢弃，冒烟验证失效。
 CFG_SRC="${HISI_B200_CFG_SRC:-$FS_DIR/configs/stage1/exp448_p8_gpp64_2xplat.yaml}"
+# 卡号唯一通道：HISI_B200_GPUS 环境变量（如 `HISI_B200_GPUS=0,1 bash 14_smoke_200.sh`）
 GPUS="${HISI_B200_GPUS:-4,5}"
 STEPS="${HISI_B200_SMOKE_STEPS:-200}"
 BATCH="${HISI_B200_SMOKE_BATCH:-1}"
@@ -112,6 +118,41 @@ echo "  LR/WARMUP/TARGET: ${LR:-基线} / ${WARMUP:-基线} / ${TARGET_SELECT:-�
 echo "  OUT_DIR   : $OUT_DIR"
 echo "  CKPT_DIR  : $CKPT_DIR"
 echo "  ⚠️ 有效 batch 与官方 8 卡×[4,2,1,1] 的差异必须在报告里写明（方案 §3.2 硬伤）"
+
+# ── 卡号校验与占用检查（2026-12-14 加：4,5 被人占了的教训）──
+#   ① 格式：纯数字逗号分隔、无重复
+if ! printf '%s' "$GPUS" | grep -qE '^[0-9]+(,[0-9]+)*$'; then
+    die "卡号格式不对：'$GPUS'（应为逗号分隔的数字，如 0,1）"
+fi
+_dup=$(echo "$GPUS" | tr ',' '\n' | sort | uniq -d | wc -l)
+[ "${_dup:-0}" -gt 0 ] && die "卡号有重复：'$GPUS'"
+#   ② 卡号必须真实存在
+_all_idx=$(nvidia-smi --query-gpu=index --format=csv,noheader,nounits 2>/dev/null | tr -d ' ')
+[ -z "$_all_idx" ] && die "nvidia-smi --query-gpu=index 不可用 —— 无法校验卡号"
+_avail_list=$(echo "$_all_idx" | tr '\n' ',' | sed 's/,$//')
+_bad_gpu=0
+for _g in $(echo "$GPUS" | tr ',' ' '); do
+    if ! echo "$_all_idx" | grep -qx "$_g"; then
+        bad "卡 $_g 不存在（本机只有：$_avail_list）"
+        _bad_gpu=1
+    fi
+done
+[ "$_bad_gpu" -ne 0 ] && die "卡号超范围"
+#   ③ 占用表：全卡列出（方便换卡时挑空闲的）；所选卡已占 >5 GiB 给警告（不硬拦）
+echo "  全卡占用（index, 已用 MiB, 利用率%）："
+_occ=$(nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv,noheader,nounits 2>/dev/null)
+echo "$_occ" | sed 's/^/    /'
+_gpu_busy=0
+for _g in $(echo "$GPUS" | tr ',' ' '); do
+    _used=$(printf '%s\n' "$_occ" | awk -F',' -v g="$_g" '{i=$1; u=$2; gsub(/ /,"",i); gsub(/ /,"",u); if (i==g) print u}')
+    if [ -n "$_used" ] && [ "$_used" -gt 5120 ]; then
+        warn "卡 $_g 已被占 ${_used} MiB —— 别人在用，叠加可能 OOM；建议换空闲卡"
+        _gpu_busy=1
+    fi
+done
+if [ "$_gpu_busy" -eq 0 ]; then
+    ok "卡号合法（本机共 $(echo "$_all_idx" | wc -l) 张卡），所选卡占用均 ≤ 5 GiB"
+fi
 
 # ── 先检查输入，再建输出目录（README §4.3）
 [ -f "$REPO_2X/src/model/model.py" ] || die "缺 2Xplat 仓（先跑 05_p → 10 → 11）"

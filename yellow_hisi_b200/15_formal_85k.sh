@@ -43,6 +43,11 @@
 #   HISI_B200_DATA_LIST=/path/list.txt HISI_B200_BATCH=2 HISI_B200_GPUS=4,5 \
 #     bash yellow_hisi_b200/15_formal_85k.sh 2>&1 | tee ~/formal_$(date +%Y%m%d_%H%M).log
 #
+#   🎛️ 指定卡号（2026-12-14 加）：用 HISI_B200_GPUS 前缀
+#       HISI_B200_GPUS=0,1 bash yellow_hisi_b200/15_formal_85k.sh   ← 用 0,1 卡
+#       脚本会先打全卡占用表并校验卡号存在、无重复；所选卡已被占 >5 GiB
+#       会给警告（不硬拦——少量占用可能只是别人的小进程）。
+#
 #   ⚠️ 裸机无 Slurm/tmux/screen（实测）→ 官方建议 `nohup`。
 #     本脚本**前台**跑（便于看输出）；要长时间挂机请：
 #       nohup bash yellow_hisi_b200/15_formal_85k.sh > ~/formal.log 2>&1 &
@@ -87,6 +92,7 @@ DATA_LIST="$HISI_B200_DATA_LIST"
 #   E4 用 depth3x yaml（nlayer 6/12/24）；若误配基线 yaml（2/4/8）+ 80 号产物（42 层），
 #   strict=False 会把 28 层随机层静默丢弃 —— 训练看起来能跑，实际深度没加深。
 CFG_SRC="${HISI_B200_CFG_SRC:-$FS_DIR/configs/stage1/exp448_p8_gpp64_2xplat.yaml}"
+# 卡号唯一通道：HISI_B200_GPUS 环境变量（如 `HISI_B200_GPUS=0,1 bash 15_formal_85k.sh`）
 GPUS="${HISI_B200_GPUS:-4,5}"
 BATCH="$HISI_B200_BATCH"
 STOP_STEPS="${HISI_B200_STOP_STEPS:-85000}"
@@ -99,6 +105,41 @@ LR="${HISI_B200_LR:-}"
 WARMUP="${HISI_B200_WARMUP:-}"
 TARGET_SELECT="${HISI_B200_TARGET_SELECT:-}"
 NPROC=$(echo "$GPUS" | tr ',' '\n' | grep -c .)
+
+# ── 卡号校验与占用检查（2026-12-14 加，与 14 号同款）──
+#   ① 格式：纯数字逗号分隔、无重复
+if ! printf '%s' "$GPUS" | grep -qE '^[0-9]+(,[0-9]+)*$'; then
+    die "卡号格式不对：'$GPUS'（应为逗号分隔的数字，如 0,1）"
+fi
+_dup=$(echo "$GPUS" | tr ',' '\n' | sort | uniq -d | wc -l)
+[ "${_dup:-0}" -gt 0 ] && die "卡号有重复：'$GPUS'"
+#   ② 卡号必须真实存在
+_all_idx=$(nvidia-smi --query-gpu=index --format=csv,noheader,nounits 2>/dev/null | tr -d ' ')
+[ -z "$_all_idx" ] && die "nvidia-smi --query-gpu=index 不可用 —— 无法校验卡号"
+_avail_list=$(echo "$_all_idx" | tr '\n' ',' | sed 's/,$//')
+_bad_gpu=0
+for _g in $(echo "$GPUS" | tr ',' ' '); do
+    if ! echo "$_all_idx" | grep -qx "$_g"; then
+        bad "卡 $_g 不存在（本机只有：$_avail_list）"
+        _bad_gpu=1
+    fi
+done
+[ "$_bad_gpu" -ne 0 ] && die "卡号超范围"
+#   ③ 占用表：全卡列出（方便换卡时挑空闲的）；所选卡已占 >5 GiB 给警告（不硬拦）
+echo "  全卡占用（index, 已用 MiB, 利用率%）："
+_occ=$(nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv,noheader,nounits 2>/dev/null)
+echo "$_occ" | sed 's/^/    /'
+_gpu_busy=0
+for _g in $(echo "$GPUS" | tr ',' ' '); do
+    _used=$(printf '%s\n' "$_occ" | awk -F',' -v g="$_g" '{i=$1; u=$2; gsub(/ /,"",i); gsub(/ /,"",u); if (i==g) print u}')
+    if [ -n "$_used" ] && [ "$_used" -gt 5120 ]; then
+        warn "卡 $_g 已被占 ${_used} MiB —— 别人在用，叠加可能 OOM；建议换空闲卡"
+        _gpu_busy=1
+    fi
+done
+if [ "$_gpu_busy" -eq 0 ]; then
+    ok "卡号合法（本机共 $(echo "$_all_idx" | wc -l) 张卡），所选卡占用均 ≤ 5 GiB"
+fi
 
 # 🔴 **输出目录必须按卡数隔离**（2026-12-11 补）：
 #   原实现固定写 `$OUT_DIR/ckpt_formal` —— 2 卡与 4 卡两次跑会**互相覆盖 ckpt**，

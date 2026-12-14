@@ -64,6 +64,9 @@ bash 18_export_ply.sh         # 导出重建模型ply
 >
 > ⚠️ 若显式给 `HISI_B200_OUT_DIR`，隔离由你自己负责。
 > `nproc` 按 `HISI_B200_GPUS` 自动算，卡号只放这里、不进配置。
+> 🎛️ **换卡**（2026-12-14 加）：默认 4,5 被别人占了时用前缀
+> `HISI_B200_GPUS=0,1 bash 14_smoke_200.sh`；14/15 号启动前会打全卡占用表、
+> 校验卡号存在且无重复，所选卡已占 >5 GiB 给警告。
 >
 > ⚠️ **断点恢复时卡数与 batch 必须一致**（目录名含 `{N}gpu_b{B}`）。
 > 换卡数会指向空目录 → 报「恢复失败，拒绝启动」—— 这是有意的：
@@ -76,6 +79,7 @@ bash 18_export_ply.sh         # 导出重建模型ply
 > 装完**逐项复核**，被改动就拒绝继续（pip 的依赖解析会"顺手"换 torch）。
 >
 > ⚠️ **卡号只放 `HISI_B200_GPUS`**，不进脚本/配置（卡号会变）。
+> 默认 4,5 被别人占了就换卡：`HISI_B200_GPUS=0,1 bash 14_smoke_200.sh`。
 >
 > ⚠️ **有效 batch 口径**（官方 `train_update_dynamic.yaml:52-54` 实取）：
 >
@@ -229,6 +233,8 @@ bash 17_eval_abc.sh
 > E3 已闭合（C80K PSNR 不降 + FLOPs 21%），E4 验证加深几何收益。
 > **变量只有层数**：其余配方与 E3 完全一致（lr 1e-5 / warmup 2000 / random / batch 4卡×2）。
 > 判定：heldout PSNR ≥ E3 C80K + 0.3dB（方案 §5）。
+> 🎛️ **换卡**（2026-12-14 加）：默认 4,5 被别人占了时用 `HISI_B200_GPUS=0,1` 前缀，
+> 脚本启动前会打全卡占用表并校验卡号（14/15 号同款）。
 
 ```bash
 cd ~/w00950754/media_code/yellow_hisi_b200
@@ -1571,15 +1577,22 @@ cv2: ImportError: libGL.so.1: cannot open shared object file: No such file or di
 # 冒烟：测 s/step 与显存峰值（唯一目的就是把方案 §5.3 的宽区间钉死）
 HISI_B200_DATA_LIST=/path/list.txt bash yellow_hisi_b200/14_smoke_200.sh
 
+# 🎛️ 指定卡号（2026-12-14 加）：默认 4,5 被人占了就这样换（环境变量前缀）
+HISI_B200_DATA_LIST=/path/list.txt HISI_B200_GPUS=0,1 bash yellow_hisi_b200/14_smoke_200.sh
+
 # 正式：batch 必须显式传（不给默认值，防止没跑冒烟就跑 85K）
 HISI_B200_DATA_LIST=/path/list.txt HISI_B200_BATCH=2 HISI_B200_GPUS=4,5 \
   bash yellow_hisi_b200/15_formal_85k.sh
 ```
 
+🎛️ **卡号唯一通道 `HISI_B200_GPUS`**（2026-12-14 加强校验）。
+两个脚本启动前都会：① 校验卡号格式/无重复/真实存在；② 打印**全卡占用表**
+（index / 已用 MiB / 利用率%）方便挑空闲卡；③ 所选卡已占 > 5 GiB 给警告（不硬拦）。
+
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `HISI_B200_DATA_LIST` | ⚠️ 必须 | 相机 json 绝对路径清单（13 号门 3 已验格式） |
-| `HISI_B200_GPUS` | `4,5` | **卡号只放这里**，不进脚本/配置 |
+| `HISI_B200_GPUS` | `4,5` | **卡号唯一通道**，不进脚本/配置 |
 | `HISI_B200_BATCH` | ⚠️ 15 号必须 | 每卡 batch；由 14 号实测决定 |
 | `HISI_B200_SMOKE_STEPS` | `200` | 冒烟步数 |
 | `HISI_B200_SMOKE_BATCH` | `1` | 冒烟 batch（探显存上限时改 2 再跑一遍） |
