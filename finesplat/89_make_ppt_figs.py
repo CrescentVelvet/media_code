@@ -291,6 +291,151 @@ def fig_saturation(data, out):
     print("  ✅", os.path.basename(out))
 
 
+
+def fig_curve_sat(data, out):
+    """三段曲线 + 分段效率（合并页，替代原 fig_curve + fig_saturation）。"""
+    im = Image.new("RGB", (W, H), (255, 255, 255))
+    d = ImageDraw.Draw(im)
+    head(d, "三段训练曲线与饱和（ctx6 口径）",
+         "1-a 25 档 · 1-b 17 档 · 1-c 2 档 —— 全部在 60K 后饱和")
+
+    # 左：曲线
+    ax = Axes(d, (150, 210, 1090, 760), xlim=(0, 125), ylim=(13, 27),
+              xticks=[(0, "0"), (40, "40K"), (80, "80K"), (120, "120K")],
+              yticks=[13, 17, 21, 25], yfmt="{:.0f}")
+    d.text((150, 182), "held-out target PSNR (dB)",
+           font=F.font(FS_AXIS), fill=C_INK2, anchor="la")
+    for key, col in (("1a", C_1A), ("1b", C_1B), ("1c", C_1C)):
+        r = data[key]
+        ax.line([x["step"] / 1000 for x in r], [x["tgt"] for x in r], col,
+                width=5, dot=10)
+    off = data["official"]["tgt"]
+    y_off = ax.py(off)
+    d.line([ax.x0, y_off, ax.x1, y_off], fill=C_OFF, width=4)
+    d.text((ax.x1 - 8, y_off - 10), "官方 1-c 终点 %.4f" % off,
+           font=F.font(F.FS_STEP_SUB, True), fill=C_OFF, anchor="rb")
+    for key, col, name in (("1a", C_1A, "1-a"), ("1b", C_1B, "1-b")):
+        r = max(data[key], key=lambda x: x["tgt"])
+        d.text((ax.px(r["step"] / 1000), ax.py(r["tgt"]) - 20),
+               "%s 峰值 %dK=%.4f" % (name, r["step"] // 1000, r["tgt"]),
+               font=F.font(F.FS_STEP_SUB, True), fill=col, anchor="mb")
+    r = data["1c"][-1]
+    d.text((ax.px(r["step"] / 1000) + 12, ax.py(r["tgt"]) - 12),
+           "1-c 10K=%.4f" % r["tgt"],
+           font=F.font(F.FS_STEP_SUB, True), fill=C_1C, anchor="lb")
+    # 图例放右下空白区（左下会挡住 1-a 起点 13.98）
+    ax.legend(760, 640, [("1-a（224 行头）", C_1A, False),
+                        ("1-b（92 行头）", C_1B, False),
+                        ("1-c（联合训练）", C_1C, False)], gap=40, size=F.FS_STEP_SUB)
+
+    # 右：分段效率柱状
+    d.text((1180, 182), "末段每 5K 增益（dB）",
+           font=F.font(FS_AXIS), fill=C_INK2, anchor="la")
+    ax2 = Axes(d, (1180, 210, 1856, 760), xlim=(0, 4), ylim=(-0.1, 2.4),
+               xticks=[], yticks=[0, 1.0, 2.0], yfmt="{:.1f}")
+    bars = [(0.5, 0.0282, C_1A, "1-a", "60K→120K"),
+            (1.5, -0.0062, C_1B, "1-b", "60K→85K"),
+            (2.5, 0.1207, C_1C, "1-c", "5K→10K"),
+            (3.5, 2.2456, (16, 185, 129), "1-c", "0→5K")]
+    for x, v, col, nm, rg in bars:
+        px = ax2.px(x)
+        yv, y0 = ax2.py(v), ax2.py(0)
+        if v >= 0:
+            d.rectangle([px - 62, yv, px + 62, y0], fill=col, outline=col, width=3)
+            d.text((px, yv - 10), "%+.4f" % v, font=F.font(F.FS_STEP_SUB, True),
+                   fill=col, anchor="mb")
+        else:
+            d.rectangle([px - 62, y0, px + 62, yv], fill=col, outline=col, width=3)
+            d.text((px, yv + 10), "%+.4f" % v, font=F.font(F.FS_STEP_SUB, True),
+                   fill=col, anchor="ma")
+        d.text((px, ax2.y1 + 16), nm, font=F.font(F.FS_STEP_SUB, True),
+               fill=C_INK2, anchor="ma")
+        d.text((px, ax2.y1 + 44), rg, font=F.font(F.FS_NOTE),
+               fill=C_SUB, anchor="ma")
+
+    d.text((64, 860), "峰值与末档", font=F.font(F.FS_CARD, True), fill=C_INK, anchor="la")
+    y = 904
+    for nm, pk, pv, lk, lv, eff in [
+            ("1-a", "100K", "19.9507", "120K", "19.9215", "回落 −0.029"),
+            ("1-b", "70K", "21.1468", "85K", "21.0846", "回落 −0.062"),
+            ("1-c", "—", "—", "10K", "23.4509", "5K→10K 仅 +0.1207")]:
+        d.text((64, y), "%s　峰值 %s = %s　末档 %s = %s　%s"
+               % (nm, pk, pv, lk, lv, eff),
+               font=F.font(F.FS_STEP_SUB), fill=C_INK2, anchor="la")
+        y += 30
+    d.text((1180, 904), "1-c 首段效率是 1-b 末段的 362 倍",
+           font=F.font(F.FS_STEP, True), fill=C_BAD, anchor="la")
+    d.text((1180, 944), "→ 不是「训得慢」，是收敛到了错误的平台",
+           font=F.font(F.FS_STEP_SUB), fill=C_INK2, anchor="la")
+
+    foot(d, "口径：monitor31 · 31 场景 · 6 输入视角 · held-out target 8 · 224² · 剥 pose_regressor（非端到端）")
+    im.save(out, optimize=True)
+    print("  ✅", os.path.basename(out))
+
+
+def fig_weight_module(out):
+    """权重距离表 + 模块偏离（合并页，替代原 p06 文字页 + fig_module）。"""
+    im = Image.new("RGB", (W, H), (255, 255, 255))
+    d = ImageDraw.Draw(im)
+    head(d, "差距从何而来：权重距离的证据",
+         "逐键算 ||a−b||/||b|| 取中位数（appearance 主干 163 键）")
+
+    # 左：权重距离表
+    d.text((64, 170), "与官方 1-c 的距离", font=F.font(F.FS_CARD, True),
+           fill=C_INK, anchor="la")
+    rows = [("自训 1-c 5K vs 1-b 85K", "0.0113", "5000 步只改权重 1.13%", C_1C),
+            ("官方 1-c vs 自训 1-c 5K", "1.2691", "差 112 倍", C_BAD),
+            ("官方 1-c vs 自训 1-b 85K", "1.2674", "起点就已差这么远", C_BAD),
+            ("官方 1-c vs 自训 1-a 120K", "1.0683", "1-a 阶段距离反而更小", C_INK2),
+            ("自训 1-b 85K vs 1-a 120K", "0.6465", "1-b 阶段自身变化量", C_INK2)]
+    y = 226
+    for nm, v, mean, col in rows:
+        d.rectangle([64, y, 900, y + 84], fill=(246, 248, 251))
+        d.text((84, y + 12), nm, font=F.font(F.FS_CELL), fill=C_INK2, anchor="la")
+        d.text((84, y + 46), mean, font=F.font(F.FS_NOTE), fill=C_SUB, anchor="la")
+        d.text((880, y + 24), v, font=F.font(34, True), fill=col, anchor="ra")
+        y += 96
+
+    d.text((64, 726), "结论：2.90 dB 几乎全部继承自 1-b 起点",
+           font=F.font(F.FS_STEP, True), fill=C_1C, anchor="la")
+    d.text((64, 764), "1-c 的 lr=2e-5、warmup=0，本质是微调，起点质量被大量继承",
+           font=F.font(F.FS_NOTE), fill=C_INK2, anchor="la")
+
+    # 右：模块偏离
+    d.text((980, 170), "1-b 阶段让情况变差（按模块）",
+           font=F.font(F.FS_CARD, True), fill=C_INK, anchor="la")
+    ax = Axes(d, (980, 226, 1856, 700), xlim=(0, 8), ylim=(0, 1.5),
+              xticks=[], yticks=[0, 0.5, 1.0, 1.5], yfmt="{:.1f}")
+    mods = [("gaussian_decoder", 0.4073, 0.7849), ("dpt_head", 1.1365, 1.3509),
+            ("resize_block", 1.0495, 1.1438), ("image_tokenizer", 0.6279, 0.6806),
+            ("stage1", 0.7107, 0.7592), ("stage3", 0.8141, 0.8541),
+            ("stage2", 0.7909, 0.8206), ("merge_block", 0.7152, 0.4857)]
+    mods.sort(key=lambda r: -(r[2] - r[1]))
+    for i, (name, va, vb) in enumerate(mods):
+        x = i + 0.5
+        for j, (v, col) in enumerate(((va, C_1A), (vb, C_1B))):
+            px = ax.px(x) + (-22 if j == 0 else 22)
+            ytop = ax.py(v)
+            d.rectangle([px - 19, ytop, px + 19, ax.y1], fill=col, outline=col, width=2)
+        d.text((ax.px(x), ax.y1 + 12), name, font=F.font(F.FS_NOTE),
+               fill=C_INK2, anchor="ma")
+        delta = vb - va
+        col = C_BAD if delta > 0 else (5, 150, 105)
+        d.text((ax.px(x), ax.y1 + 40), "%+.3f" % delta,
+               font=F.font(F.FS_NOTE, True), fill=col, anchor="ma")
+    ax.legend(1000, 240, [("1-a 120K", C_1A, False), ("1-b 85K", C_1B, False)],
+              gap=36, size=F.FS_NOTE)
+
+    d.text((980, 764), "整体 1-a 1.0683 → 1-b 1.1951（+0.127 变差）",
+           font=F.font(F.FS_STEP_SUB, True), fill=C_BAD, anchor="la")
+    d.text((980, 798), "1-b 正是换头阶段（224 行 gpp16/SH0 → 92 行 gpp4/SH1）",
+           font=F.font(F.FS_NOTE), fill=C_INK2, anchor="la")
+
+    foot(d, "数据源：官方 stage1_224res.pt（914 键）· 自训 ckpt_1c / ckpt_1b / ckpt_1a 逐键比对")
+    im.save(out, optimize=True)
+    print("  ✅", os.path.basename(out))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--json", default="_all_eval.json")
@@ -301,9 +446,9 @@ def main() -> int:
     print("🚀 生成 PPT 配图 →", a.out)
     fig_overview(data, os.path.join(a.out, "three_stage_overview.png"))
     fig_curve(data, os.path.join(a.out, "three_stage_curve.png"))
-    fig_module(os.path.join(a.out, "module_drift.png"))
-    fig_saturation(data, os.path.join(a.out, "saturation.png"))
-    print("✅ 4 张图完成")
+    fig_curve_sat(data, os.path.join(a.out, "curve_sat.png"))
+    fig_weight_module(os.path.join(a.out, "weight_module.png"))
+    print("✅ 6 张图完成（含 2 张合并图）")
     return 0
 
 
