@@ -626,6 +626,7 @@ FineSplat 侧完全不同：`src/utils/dataset_utils.py:45` `scale = max(th/h, t
 2. **固定 target**：**全帧枚举**候选，对每个未入选帧取光轴最近的**两个**输入 a、b，用 `slack = angle(f,a)+angle(f,b)-angle(a,b)` 判定是否真在两者之间（slack≈0），再按分档门槛筛选（`span` / `slack` / `balance` / `y_off` / **`pitch`** / `min_target`，见 `INTERP_TIERS`）。两张 target 要求光轴夹角 ≥40° 以分散。**任何档位都凑不满 2 张就整个脚本失败**，不静默降级。
 
 3. **冻结清单**：`ue_eval_views.json` 保存完整 case ID、10 个输入、2 个 target 的文件名与顺序、target 两端输入、轨迹段/角度、**三项资格指标**（`nearest_input_deg` 必须对全 10 输入求最小）及选择理由，并计算哈希。**候选枚举必须包含环闭合 `末→首` 段与跨段边界。** 输入与 target 文件不重叠、无重复位姿；`interp_is_local` 按修正后的实测重新置位。
+   > ⚠️ **v3.1 多根模式**：case ID 带根目录 tag 前缀（`ue417/<batch>/<case>`）。评测器需按 json 里的 `sources` 字段把 tag 映射回实际根目录路径，**不能假设数据集只有一个根**。单根运行时 ID 无前缀，与旧版一致。
 4. **只前馈一次**：模型仅接收 10 张输入 RGB 与其相机，得到同一份高斯；分别渲染 10 个输入和 2 个内插 target。target RGB 只用于算分，target 相机仅用于渲染；相机归一化只用输入估计，同一变换应用到 target。
 5. **图像口径（v2.1：统一到 `_prepare_image_and_intrinsics`）**：UE 原图 RGB 2048² 用 **PIL LANCZOS 等比缩到 448×448** 作为模型输入（B001 原生输入分辨率；**不是 960×544**，那是 MVP 口径）。⚠️ **训练与评测必须用同一套预处理**：评测走 FineSplat `_prepare_image_and_intrinsics`（`_resize_to_cover` + `_center_square_crop` + 内参主点偏移），**训练侧也要移植同一套**，否则 F0 与 F2 的输入分布不一致（§4.0b）。评分 GT 从原始 RGB **独立**用 LANCZOS 缩到 **704×704**，不从已拉伸输入回采样。用按 448/2048、704/2048 分别缩放的内参渲染 704²，沿用海思的白底 alpha 合成和最终 `[0,1]` clamp，整张图全部像素评分。**F0/F2 的缩放、颜色范围、合成、clamp、渲染边长完全一致**，评分使用浮点结果而非落盘压缩图。
 6. **计算与汇总**：每视角 `PSNR = -10*log10(mean((render-GT)^2))`，MSE 覆盖全部 H×W×3。先分别平均该 case 的 10 个输入 PSNR、2 个未输入视角 PSNR，再**按角色分组、组内 case 等权、角色间再等权**平均（避免 Wallace 7 例与 Rowan 8 例按 case 数压过 Fei 6 例）；不将所有像素或两类视角混池后再算一个总 PSNR。输出逐视角、逐 case、逐角色均值、总体均值、中位数、**F2 相对 F0 的逐例差值和胜率**。
@@ -733,7 +734,7 @@ FineSplat 侧完全不同：`src/utils/dataset_utils.py:45` `scale = max(th/h, t
 | 脚本 | 作用 | 状态 |
 |---|---|---|
 | `mvp/40_convert_ue_cameras.py` | UE 相机 → `opencv_cameras.json`（`w2c_out = inv(c2w_ue)`，§6.1） | ✅ 90/90 通过（det=1、dot_min=+1.000、残差 0） |
-| `mvp/41_build_ue_splits.py` | 86/4/2 划分 + `ue_eval_views.json` 冻结清单（含 sha256） | ⚠️ **需修**：内插候选漏枚举跨段/环闭合边界、`nearest_input_deg` 只比端点（§4.2）。划分（86/4/2）与身份隔离**可保留** |
+| `mvp/41_build_ue_splits.py` | **多根合并划分** + `ue_eval_views.json` 冻结清单（含 sha256） | ✅ **v3.1 已支持多根**（`--root A=TAG --root B=TAG --keep`），单根行为逐字节兼容旧版。内插选点 v2.3 已修 |
 | `mvp/42_check_ue_stats.py` | 全量体检（目录级 + loader 级解码/归一化） | ✅ 13 OK / 77 WARN / 0 FAIL |
 | `canada_h100/52_ue_upload.sh` | 数据上传蓝区（**默认含 depths、跳 exr**，159.40 GB） | ✅ 91 组已验收（22G，当时跳 depths）；417 组待传 |
 | `canada_h100/52b_run_upload.sh` | **417 组上传的托管入口**（tmux 防断线 + 两段式 + 可续跑，§9.0） | 🟡 脚本已就绪（self-test 3 分支通过），待真跑 |
@@ -1027,12 +1028,44 @@ wsl -d Ubuntu2404 -- bash -c 'tail -c 3000 ~/ue_upload_logs/latest/seg*.log | tr
 
 **传完立刻要做的三件事**（顺序不能换）：
 
-1. `python mvp/40_convert_ue_cameras.py --root <本地 417 组>` → `opencv_cameras.json`。
-   ⚠️ 417 组有 **1 个坏 `cameras.json`**（`9C48B1DF_.../AsianInspiredLivingRoomInterior_...` 是裸数组无 dict 头），40 号会 `sys.exit(1)` **整批一个都不写** → 用 `--only` 排除或先剔除。
-2. **按方案 A 合并两批后重新划分**（§3）：不再是 41 号的 366/50 默认口径，而是**423 训练 / 34 测试**（测试 = Wallace/Fei/Zhen/Maria/Rowan 五角色）。
-   - 91 组只转**筛后 41 例**（清单见 §2.8.4），其余 49 例（37 例 r<150 + 12 例脸出画）**不参与本轮**。
-   - ⚠️ `41_build_ue_splits.py` 的 `--expect-train/--expect-test` 必须按 423/34 给，默认 `86/4` 会直接 exit。
-3. `python mvp/42_check_ue_stats.py --root <...>` 体检（417 组有 5 个 case 的 depths 数量 < frames，`AncientTempleRuins_Bernice` 只有 1/134 张）。
+**① 转换相机**：`python mvp/40_convert_ue_cameras.py --root <417 组>` → `opencv_cameras.json`。
+
+> ⚠️ 417 组有 **1 个坏 `cameras.json`**（`9C48B1DF_.../AsianInspiredLivingRoomInterior_...` 是裸数组无 dict 头），40 号会 `sys.exit(1)` **整批一个都不写** → 用 `--only` 排除，或先把它移走再跑。
+
+**② 筛选 91 组 + 两批合并划分**（`41` 号已支持多根，v3.1）：
+
+```bash
+# 2a. 先筛 91 组 → ue_keep_91.txt（41 例）
+python mvp/45_screen_ue_91.py --root "/mnt/d/dataset/训练数据/UE-20261208-91组"
+
+# 2b. 多根合并划分（423 训练 / 34 测试）
+python mvp/41_build_ue_splits.py \
+    --root /data/sata/00950754/datasets/ue_20261214_417=ue417 \
+    --root /data/sata/00950754/datasets/ue_20261208_91=ue91 \
+    --keep - \
+    --keep "/mnt/d/dataset/训练数据/UE-20261208-91组/ue_keep_91.txt" \
+    --out-dir /data/sata/00950754/datasets/ue_merged \
+    --test-char Wallace,Fei,Zhen,Maria,Rowan \
+    --expect-train 423 --expect-test 34 \
+    --skip-bad-cameras
+```
+
+**多根参数说明**（`41` 号 v3.1 新增）：
+
+| 参数 | 含义 |
+|---|---|
+| `--root DIR` 或 `--root DIR=TAG` | 可重复。每个渲染批次给一个；`=TAG` 显式指定短前缀，不写则取目录名 |
+| `--keep FILE` | 与 `--root` 一一对应。该根只取清单内的 case；**不需要过滤的根用 `-` 占位** |
+| `--out-dir DIR` | 输出目录，不存在会自动创建。默认 = 第一个 `--root` |
+| `--test-char A,B,C` | 测试角色，逗号分隔可给多个 |
+| `--expect-train/--expect-test` | **默认不检查**（旧版默认 86/4，多批次永远对不上）。给了才断言，不符即失败 |
+| `--skip-bad-cameras` | 跳过顶层不是 dict 的 `cameras.json`（否则只警告，仍在清单里，到 40 号才炸） |
+
+> **多根时清单路径带 tag 前缀**：`ue417/<batch>/<case>/opencv_cameras.json`。这解决了跨批次同名 case 冲突——实测两批共有 `AbandonedPowerPlant_and_Bryan_and_..._21_and_136_and_327_and_151` 这类完全同名目录，不带 tag 会互相覆盖。
+> **单根且不写 `=TAG` 时保持旧格式**（无前缀），v3.0 的产物可逐字节复现（已验证 91 组新旧清单 `diff` 无差异）。
+> **将来加新批次**：只需多给一个 `--root`，不用改代码。
+
+**③ 体检**：`python mvp/42_check_ue_stats.py --root <...>`（417 组有 5 个 case 的 depths 数量 < frames，`AncientTempleRuins_Bernice` 只有 1/134 张）。
 
 > 52b 起跑前会自己做两项只读体检并打印：坏 `cameras.json` 清单、depths 覆盖缺口。**只报告不中断**，因为这两项都不影响传输本身。
 
@@ -1186,7 +1219,8 @@ B001（`finesplat_448res_hr_stage1_B001.pt`，229 键，p4/gpp4）**不再是本
 
 **数据与脚本（继续复用，与基模无关）**：
 
-- `mvp/40_convert_ue_cameras.py`、`41_build_ue_splits.py`、`42` 体检 —— 已跑通（90/90、86/4/2、13 OK/77 WARN/0 FAIL）
+- `mvp/40_convert_ue_cameras.py`、`41_build_ue_splits.py`、`42` 体检 —— 已跑通（90/90、86/4/2、13 OK/77 WARN/0 FAIL）；41 号 v3.1 起支持多根合并（方案 A 用 `--root=417 --root=91`）
+- `mvp/45_screen_ue_91.py` —— 方案 A 的筛选判据（radius≥150 + 5 帧投票脸未出画），91 组实测 41/90
 - `mvp/_prep.py` + `53_check_prep_consistency.py` —— 预处理参考实现，与官方逐位一致
 - **废弃**：`finesplat/23a_prepare_ue.py`（53 资产专用）、`splatanything/38/39/40_*ue53*`（已加 DEPRECATED），见 §2.7
 

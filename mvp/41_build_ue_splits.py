@@ -1,12 +1,28 @@
 #!/usr/bin/env python3
 """生成 UE 数据集的训练/测试/诊断划分与冻结评测视角清单。
 
-输出（都写在数据集根目录，清单行相对于数据集根目录）：
-- ue_train_86.txt     训练清单（Cooper 以外全部非空 case），每行 '<batch>/<case>/opencv_cameras.json'
-- ue_test_cooper_4.txt 测试清单（Cooper 全部 case，角色级零泄漏）
-- ue_diag_2.txt       诊断清单（训练集子集：Danielle/Bernice 各 1 个，帧数最多者）
-- ue_eval_views.json  Cooper 4 case 的冻结评测清单（10 输入 + 2 内插，§4.2 口径）
-- ue_manifest.json    上述文件的 sha256 清单
+**支持多个数据集根目录**（v3.1）：一批渲染数据一个 `--root`，将来加新批次
+只需多给一个 `--root`，不用改代码。多根时清单里的路径带根目录 tag 前缀
+（`<tag>/<batch>/<case>`），避免不同批次出现同名 case 冲突。
+
+输出（默认写在 `--out-dir`，省略则为第一个根目录）：
+- ue_train_<n>.txt            训练清单，每行 '<tag>/<batch>/<case>/opencv_cameras.json'
+- ue_test_<chars>_<n>.txt     测试清单（角色级零泄漏）
+- ue_diag_<n>.txt             诊断清单（训练集子集，帧数最多的 case）
+- ue_eval_views.json          测试集的冻结评测清单（10 输入 + 2 内插，§4.2 口径）
+- ue_excluded.json           未进入划分的 case 及原因（空图 / 坏 cameras.json）
+- ue_manifest.json            上述文件的 sha256 清单
+
+典型用法（方案 A，两批合并）：
+
+    python mvp/41_build_ue_splits.py \\
+        --root /data/sata/.../ue_20261214_417=ue417 \\
+        --root /data/sata/.../ue_20261208_91=ue91 \\
+        --keep -  --keep <91组的 ue_keep_91.txt> \\
+        --out-dir /data/sata/.../ue_merged \\
+        --test-char Wallace,Fei,Zhen,Maria,Rowan \\
+        --expect-train 423 --expect-test 34 \\
+        --skip-bad-cameras
 
 评测视角选择规则（v2.3，确定性、无随机）：
 
@@ -38,6 +54,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 
 import numpy as np
@@ -69,8 +86,54 @@ def _parse_case(case: str):
     return (parts[0] if parts else "?"), (parts[1] if len(parts) > 1 else "?")
 
 
-def _scan(root: str):
-    """返回 rows: dict(relpath, batch, case, scene, char, n_images)。"""
+def _sanitize_tag(name: str) -> str:
+    """把根目录名压成可用作路径前缀的 tag（保留中英文数字，其余转 _）。"""
+    t = re.sub(r"[^\w\-]", "_", name.strip())
+    return t or "root"
+
+
+def _cameras_ok(cdir: str):
+    """检查 cameras.json 是否可用。返回 (ok, reason)。
+
+    只做「首字节必须是 {」的廉价检查：40 号要求顶层是 dict，
+    实测 417 组有 1 个裸数组 `[216][3][4][4]`，会让 40 号整批 exit。
+    在这里提前剔掉，避免它混进划分清单。
+    """
+    p = os.path.join(cdir, "cameras.json")
+    if not os.path.isfile(p):
+        return False, "缺 cameras.json"
+    try:
+        with open(p, "rb") as f:
+            head = f.read(4096)
+    except OSError as e:
+        return False, f"读取失败 {e}"
+    s = head.lstrip()
+    if not s.startswith(b"{"):
+        first = s[:1].decode("utf-8", "replace") or "<空>"
+        return False, f"顶层不是 dict（首字节 {first!r}）"
+    return True, ""
+
+
+def _read_keep(path: str):
+    """读 keep 清单：每行 `<batch>/<case>`，# 开头与空行忽略。"""
+    keep = set()
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip().replace("\\", "/")
+            if not line or line.startswith("#"):
+                continue
+            keep.add(line.rstrip("/"))
+    return keep
+
+
+def _scan_root(root: str, tag: str, keep=None):
+    """扫描单个数据集根，返回 rows。
+
+    目录结构固定为 `<root>/<batch>/<case>/`（不往更深递归）。
+    `tag` 非空时 relpath 写成 `<tag>/<batch>/<case>`，用于多根合并时区分来源；
+    为空时保持旧格式 `<batch>/<case>`（单根完全向后兼容）。
+    `keep` 是 `<batch>/<case>` 白名单（针对**未加 tag** 的路径），None = 不过滤。
+    """
     rows = []
     for batch in sorted(os.listdir(root)):
         bdir = os.path.join(root, batch)
@@ -80,11 +143,17 @@ def _scan(root: str):
             cdir = os.path.join(bdir, case)
             if not os.path.isdir(cdir):
                 continue
+            plain = f"{batch}/{case}"
+            if keep is not None and plain not in keep:
+                continue
             img = os.path.join(cdir, "images")
             n = len(os.listdir(img)) if os.path.isdir(img) else 0
             scene, char = _parse_case(case)
-            rows.append({"relpath": f"{batch}/{case}", "batch": batch, "case": case,
-                         "scene": scene, "char": char, "n_images": n, "cdir": cdir})
+            ok, why = _cameras_ok(cdir)
+            rows.append({"tag": tag, "relpath": f"{tag}/{plain}" if tag else plain,
+                         "plain": plain, "batch": batch, "case": case,
+                         "scene": scene, "char": char, "n_images": n, "cdir": cdir,
+                         "cam_ok": ok, "cam_why": why})
     return rows
 
 
@@ -284,36 +353,161 @@ def _sha256(path: str) -> str:
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--root", required=True, help="UE 数据集根目录")
-    p.add_argument("--expect-train", type=int, default=86)
-    p.add_argument("--expect-test", type=int, default=4)
-    p.add_argument("--test-char", default="Cooper")
+    p.add_argument("--root", action="append", default=None, metavar="DIR",
+                   help="UE 数据集根目录，可重复给多个（如 --root A --root B）。"
+                        "多根时输出清单里的路径会带上根目录 tag 前缀，避免同名 case 冲突")
+    p.add_argument("--root-tag", action="append", default=None, metavar="TAG",
+                   help="与 --root 一一对应的短 tag（默认取根目录名）。"
+                        "也支持 --root A=TAG 的内联写法")
+    p.add_argument("--keep", action="append", default=None, metavar="FILE",
+                   help="保留清单（每行 <batch>/<case>），与 --root 一一对应；"
+                        "该根的 case 只取清单内的。不需要过滤的根用 '-' 占位")
+    p.add_argument("--out-dir", default=None,
+                   help="输出目录（默认 = 第一个 --root）")
+    p.add_argument("--expect-train", type=int, default=None,
+                   help="训练集 case 数断言（默认不检查，给出则不符即失败）")
+    p.add_argument("--expect-test", type=int, default=None,
+                   help="测试集 case 数断言（默认不检查）")
+    p.add_argument("--test-char", default="Cooper",
+                   help="测试角色，逗号分隔可给多个（默认 Cooper）")
     p.add_argument("--diag-chars", default="Danielle,Bernice")
+    p.add_argument("--skip-bad-cameras", action="store_true",
+                   help="跳过顶层不是 dict 的 cameras.json（默认仅警告并计入 exclusions）")
+    p.add_argument("--allow-missing-test-char", action="store_true",
+                   help="某个 --test-char 在数据里 0 例时不报错（默认硬失败，防角色名拼错静默缩水）")
     p.add_argument("--strict-interp", action="store_true",
                    help="内插 target 未达局部过渡门槛即失败（默认只标记 qualified=false）")
     a = p.parse_args()
     global STRICT_INTERP
     STRICT_INTERP = a.strict_interp
 
-    rows = _scan(a.root)
-    valid = [r for r in rows if r["n_images"] > 0]
-    train = [r for r in rows if r["char"] != a.test_char and r["n_images"] > 0]
-    test = [r for r in rows if r["char"] == a.test_char and r["n_images"] > 0]
+    # ---------- 解析多个根 ----------
+    if not a.root:
+        p.error("至少需要一个 --root")
+    roots = []           # [(path, tag, keep_set_or_None)]
+    inline_tags = []
+    for r in a.root:
+        if "=" in r and os.pathsep not in r:
+            path, tag = r.rsplit("=", 1)
+            roots.append([path, tag, None])
+            inline_tags.append(True)
+        else:
+            roots.append([r, None, None])
+            inline_tags.append(False)
+
+    if a.root_tag:
+        if len(a.root_tag) != len(roots):
+            p.error(f"--root-tag 给了 {len(a.root_tag)} 个，但 --root 有 {len(roots)} 个")
+        for i, t in enumerate(a.root_tag):
+            if inline_tags[i]:
+                p.error("--root 里已用 A=TAG 内联写法，不要再给 --root-tag")
+            roots[i][1] = t
+
+    if a.keep:
+        if len(a.keep) != len(roots):
+            p.error(f"--keep 给了 {len(a.keep)} 个，但 --root 有 {len(roots)} 个；"
+                    f"不需要过滤的根用 '-' 占位")
+        for i, k in enumerate(a.keep):
+            roots[i][2] = None if k.strip() in ("", "-") else k
+
+    multi = len(roots) > 1
+    for i, (path, tag, _k) in enumerate(roots):
+        if not os.path.isdir(path):
+            sys.exit(f"❌ 根目录不存在: {path}")
+        # 单根且用户完全没指定 tag → 保持旧格式（无前缀），向后兼容
+        if not multi and tag is None:
+            roots[i][1] = ""
+        elif tag is None:
+            roots[i][1] = _sanitize_tag(os.path.basename(path.rstrip("/\\")))
+
+    # 多根时 tag 必须唯一，否则合并后会重名
+    if multi:
+        tags = [t for _p, t, _k in roots]
+        if len(set(tags)) != len(tags):
+            sys.exit(f"❌ 多根 tag 重复: {tags}；请用 --root A=TAG 或 --root-tag 指定唯一 tag")
+
+    out_dir = a.out_dir or roots[0][0]
+    if not os.path.isdir(out_dir):
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+            print(f"已创建输出目录: {out_dir}")
+        except OSError as e:
+            sys.exit(f"❌ 无法创建 --out-dir {out_dir}: {e}")
+
+    # ---------- 扫描 ----------
+    rows = []
+    for path, tag, keep_file in roots:
+        keep = _read_keep(keep_file) if keep_file else None
+        got = _scan_root(path, tag, keep)
+        label = tag if tag else "(单根)"
+        extra = f"，keep 过滤后 {len(got)}" if keep is not None else ""
+        print(f"扫描 {path} [{label}]{extra}")
+        rows += got
+
+    # 多根合并后 relpath 必须唯一
+    seen = {}
+    for r in rows:
+        if r["relpath"] in seen:
+            sys.exit(f"❌ 合并后 relpath 冲突: {r['relpath']}\n"
+                     f"   来自 {seen[r['relpath']]} 与 {r['cdir']}\n"
+                     f"   → 用 --root A=TAG 给每个根一个唯一 tag")
+        seen[r["relpath"]] = r["cdir"]
+
+    bad_cam = [r for r in rows if not r["cam_ok"]]
+    valid = [r for r in rows if r["n_images"] > 0 and r["cam_ok"]]
     empty = [r for r in rows if r["n_images"] == 0]
-    print(f"扫描: {len(rows)} case，有效 {len(valid)}，空图 {len(empty)}")
+
+    print(f"\n合计扫描 {len(rows)} case：有效 {len(valid)}，空图 {len(empty)}，"
+          f"坏 cameras.json {len(bad_cam)}")
     for r in empty:
         print(f"  ⚠️ 空图跳过: {r['relpath']}")
-    if len(train) != a.expect_train:
+    for r in bad_cam:
+        mark = "❌ 剔除" if a.skip_bad_cameras else "⚠️ 保留但 40 号会失败"
+        print(f"  {mark}: {r['relpath']} — {r['cam_why']}")
+    if bad_cam and not a.skip_bad_cameras:
+        print("  → 建议加 --skip-bad-cameras，或先修好这些 cameras.json")
+
+    test_chars = [x.strip() for x in a.test_char.split(",") if x.strip()]
+    train = [r for r in valid if r["char"] not in test_chars]
+    test = [r for r in valid if r["char"] in test_chars]
+
+    if a.expect_train is not None and len(train) != a.expect_train:
         sys.exit(f"❌ 训练集 {len(train)} ≠ 预期 {a.expect_train}")
-    if len(test) != a.expect_test:
+    if a.expect_test is not None and len(test) != a.expect_test:
         sys.exit(f"❌ 测试集 {len(test)} ≠ 预期 {a.expect_test}")
+    if not test:
+        sys.exit(f"❌ 测试集为空：角色 {test_chars} 在这些根目录里一个 case 都没有")
+
+    # 校验请求的测试角色是否都真的有 case。
+    # ⚠️ 这里不检查「测试角色出现在训练集」——训练集按 `char not in test_chars`
+    # 定义，两者天然不重叠，那个检查是死代码。真正的风险是**角色名写错/拼错**，
+    # 导致该角色 0 例却静默通过，最后以为拿了 34 例实测只有 20 例。
+    missing = [c for c in test_chars if not any(r["char"] == c for r in valid)]
+    if missing:
+        avail = sorted({r["char"] for r in valid})
+        msg = (f"❌ 测试角色 {missing} 在这些根目录里一个 case 都没有。\n"
+               f"   可用角色（{len(avail)}）: {', '.join(avail)}")
+        if a.allow_missing_test_char:
+            print(f"⚠️ {msg}\n   （--allow-missing-test-char 已指定，继续）")
+        else:
+            sys.exit(msg)
+
+    print(f"\n训练 {len(train)} / 测试 {len(test)}（测试角色: {', '.join(test_chars)}）")
+    _tc = {}
+    for r in test:
+        _tc.setdefault(r["char"], [0, 0])
+        _tc[r["char"]][0] += 1
+        _tc[r["char"]][1] += r["n_images"]
+    for ch, (n, fr) in sorted(_tc.items(), key=lambda x: -x[1][1]):
+        print(f"  {ch:<12} {n:>3} case / {fr:>6} 帧")
 
     diag = []
     for ch in a.diag_chars.split(","):
         cand = sorted([r for r in train if r["char"] == ch.strip()],
                       key=lambda r: (-r["n_images"], r["relpath"]))
         if not cand:
-            sys.exit(f"❌ 诊断角色 {ch} 在训练集中无候选")
+            print(f"  ⚠️ 诊断角色 {ch} 在训练集中无候选，跳过")
+            continue
         diag.append(cand[0])
         print(f"诊断 {ch}: {cand[0]['relpath']}（frames={cand[0]['n_images']}，规则：帧数最多者）")
 
@@ -321,21 +515,41 @@ def main() -> int:
         return f"{r['relpath']}/opencv_cameras.json"
 
     def _write_list(name, rows_):
-        path = os.path.join(a.root, name)
+        path = os.path.join(out_dir, name)
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write("\n".join(_line(r) for r in rows_) + "\n")
         return path
 
+    # 文件名用「实际出现在测试集里的角色」（去重、保持 --test-char 顺序），
+    # 不能用 test 里的每个 case 拼接 —— 那样 N 个 case 会重复 N 次角色名。
+    present = [c for c in test_chars if any(r["char"] == c for r in test)]
+    tag_str = "_".join(_sanitize_tag(c) for c in present) or "test"
+    if len(tag_str) > 60:                      # 角色很多时避免文件名过长
+        tag_str = f"{len(present)}chars"
     p_train = _write_list(f"ue_train_{len(train)}.txt", train)
-    p_test = _write_list(f"ue_test_{a.test_char.lower()}_{len(test)}.txt", test)
-    p_diag = _write_list(f"ue_diag_{len(diag)}.txt", diag)
+    p_test = _write_list(f"ue_test_{tag_str}_{len(test)}.txt", test)
+    p_diag = _write_list(f"ue_diag_{len(diag)}.txt", diag) if diag else None
+
+    # 被排除清单（空图 / 坏 cameras / keep 之外），便于复核
+    excl = [{"relpath": r["relpath"], "reason": "空图"} for r in empty]
+    excl += [{"relpath": r["relpath"], "reason": f"坏 cameras.json: {r['cam_why']}"}
+             for r in bad_cam]
+    p_excl = None
+    if excl:
+        p_excl = os.path.join(out_dir, "ue_excluded.json")
+        with open(p_excl, "w", encoding="utf-8", newline="\n") as f:
+            json.dump({"note": "未进入划分的 case 及原因", "count": len(excl),
+                       "items": excl}, f, ensure_ascii=False, indent=1)
 
     # 冻结评测清单（仅测试集）
-    eval_views = {"note": ("UE held-out eval views, frozen by 41_build_ue_splits.py (v2.3). "
+    eval_views = {"note": ("UE held-out eval views, frozen by 41_build_ue_splits.py (v3.1). "
                            "10 input views by spherical farthest-point sampling + "
                            "2 local-interpolation targets per case; "
                            "see finesplat/ADAPT_UE_PORTRAIT_448.md §4.2. 输入顺序固定为下表顺序。"),
                   "n_input": N_INPUT, "n_interp": N_INTERP, "cases": {},
+                  "sources": [{"root": os.path.basename(pth.rstrip("/\\")), "tag": tg,
+                               "keep": (os.path.basename(k) if k else None)}
+                              for pth, tg, k in roots],                  "test_chars": test_chars,
                   "interp_tiers": [{"name": n, **t} for n, t in INTERP_TIERS],
                   "interp_is_local": None}
     _all_q = []
@@ -364,24 +578,30 @@ def main() -> int:
     eval_views["interp_is_local"] = bool(_all_q) and all(_all_q)
     if not eval_views["interp_is_local"]:
         eval_views["note"] += " ⚠️ 存在未达门槛的内插 target，辅榜需降级说明。"
-    p_eval = os.path.join(a.root, "ue_eval_views.json")
+    p_eval = os.path.join(out_dir, "ue_eval_views.json")
     with open(p_eval, "w", encoding="utf-8", newline="\n") as f:
         json.dump(eval_views, f, ensure_ascii=False, indent=1)
 
-    manifest = {os.path.basename(p): _sha256(p) for p in (p_train, p_test, p_diag, p_eval)}
-    p_man = os.path.join(a.root, "ue_manifest.json")
+    outs = [x for x in (p_train, p_test, p_diag, p_eval, p_excl) if x]
+    manifest = {os.path.basename(x): _sha256(x) for x in outs}
+    p_man = os.path.join(out_dir, "ue_manifest.json")
     with open(p_man, "w", encoding="utf-8", newline="\n") as f:
         json.dump({"note": "sha256 of split lists and eval views",
-                   "root": os.path.basename(a.root.rstrip("/\\")),
+                   "out_dir": out_dir,
+                   "roots": [{"path": pth, "tag": tg} for pth, tg, _ in roots],
+                   "counts": {"train": len(train), "test": len(test),
+                              "diag": len(diag), "excluded": len(excl)},
                    "sha256": manifest}, f, ensure_ascii=False, indent=1)
 
     print("\n✅ 写出:")
-    for p_ in (p_train, p_test, p_diag, p_eval, p_man):
-        print(f"  {p_}")
+    for x in outs + [p_man]:
+        print(f"  {x}")
     print("sha256:")
     for k, v in manifest.items():
         print(f"  {k}: {v[:16]}...")
     print(f"\n训练 {len(train)} / 测试 {len(test)} / 诊断 {len(diag)}（诊断含在训练内）")
+    if excl:
+        print(f"排除 {len(excl)}（见 {os.path.basename(p_excl)}）")
     return 0
 
 
