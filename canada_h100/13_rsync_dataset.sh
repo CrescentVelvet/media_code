@@ -5,8 +5,11 @@
 #   wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/canada_h100/13_rsync_dataset.sh --dry-run
 #   wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/canada_h100/13_rsync_dataset.sh
 #
-# 落点默认 /data/00950754/datasets/ue53_portrait/（SSD，2.0 GB/s）。
-# 不要放 ~：家目录只有 51 G，装不下这批约 122 G，塞满会连 ssh 都登不上。
+# 落点默认 /data/00950754/datasets/ue_20261208_91/（SSD，2.0 GB/s）。
+# 不要放 ~：家目录只有 51 G，装不下这批，塞满会连 ssh 都登不上。
+#
+# ⚠️ 2026-12-14：默认路径从 ue53_portrait 改为 91 组。53 资产（头肩特写）已废弃，
+# 见 finesplat/ADAPT_UE_PORTRAIT_448.md §2.7。旧路径仍可用 --src/--dest 显式指定。
 #
 # 断点续传靠两件事：
 #   1. rsync 默认跳过「大小 + mtime 一致」的已完成文件 —— 中断后重跑即从断点继续；
@@ -20,8 +23,8 @@ set -uo pipefail
 HOST="${H100_HOST:-69.48.159.15}"
 USER_NAME="${H100_USER:-00950754}"
 PORT="${H100_PORT:-22}"
-DEST_DEFAULT="/data/00950754/datasets/ue53_portrait/"
-SRC_DEFAULT="/mnt/d/dataset/训练数据/第一批UE渲染数据-53组/"
+DEST_DEFAULT="/data/00950754/datasets/ue_20261208_91/"
+SRC_DEFAULT="/mnt/d/dataset/训练数据/UE-20261208-91组/"
 
 # Windows 侧私钥：WSL 里没有 ~/.ssh，直接引用 /mnt/c 会被 ssh 以「权限过松」拒绝，
 # 所以首次运行时拷一份到 WSL 家目录并 chmod 600。
@@ -43,8 +46,8 @@ usage() {
   cat <<'EOF'
 
 可选参数：
-  --src PATH         本机源目录（默认 D:\dataset\训练数据\第一批UE渲染数据-53组）
-  --dest PATH        远端目标目录（默认 /data/00950754/datasets/ue53_portrait/）
+  --src PATH         本机源目录（默认 D:\dataset\训练数据\UE-20261208-91组）
+  --dest PATH        远端目标目录（默认 /data/00950754/datasets/ue_20261208_91/）
   --dry-run          只列清单不传输（首次必跑，看清单和总大小）
   --verify           只对拍不断传：跳过传输，直接报还有多少条目未同步
   --bwlimit KBPS     限速，单位 KB/s（VPN 额度紧张时用，如 --bwlimit=8000）
@@ -116,7 +119,7 @@ log "远端可用：$(numfmt --to=si --suffix=B "$AVAIL_BYTES")"
 
 if [ "$DRY_RUN" -eq 0 ] && [ "$VERIFY" -eq 0 ] && [ "$AVAIL_BYTES" -lt "$LOCAL_BYTES" ]; then
   echo "❌ 远端空间不足：需要 $(numfmt --to=si --suffix=B "$LOCAL_BYTES")，可用 $(numfmt --to=si --suffix=B "$AVAIL_BYTES")" >&2
-  echo "   换到 /data/sata/00950754/datasets/ue53_portrait/ 用 --dest 指定（HDD，训练时会拖慢 dataloader）" >&2
+  echo "   换到 /data/sata/00950754/datasets/ue_20261208_91/ 用 --dest 指定（HDD，训练时会拖慢 dataloader）" >&2
   exit 3
 fi
 

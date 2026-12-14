@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """把 UE 渲染数据的 cameras.json 转成 MVP 官方 opencv_cameras.json（写回各 case 目录）。
 
-硬约束（UE_DATA_EXPERIMENT.md §6.1，已实测钉死）：
+硬约束（finesplat/ADAPT_UE_PORTRAIT_448.md §6.1，已实测钉死）：
 
 1. UE cameras.json 的 "w2c" 字段**实际存的是 c2w**（108 条视线最小二乘交点残差=0，
    col2 指向主体 dot≈+0.999）。MVP data/dataset.py process_frames 读 frame["w2c"]
@@ -123,7 +123,7 @@ def convert_case(relpath: str, cdir: str) -> dict:
         "scene_name": f"{batch}__{case}",
         "note": ("UE cameras.json converted for MVP; source 'w2c' field was actually c2w "
                  "(OpenCV chirality, det=1, col2 forward). Inverted to真 w2c; no axis flip, "
-                 "no normalization (loader computes it). See UE_DATA_EXPERIMENT.md §6.1."),
+                 "no normalization (loader computes it). See finesplat/ADAPT_UE_PORTRAIT_448.md §6.1."),
         "facing_dot_check": {
             "subject_point": [float(x) for x in X],
             "ray_residual": residual,

@@ -3,7 +3,7 @@
 本仓是 `github.com/Gynjn/MVP` 的官方代码，**本文件记录的改动均非上游内容**，为复现期修复的 bug。
 来源：FineSplat Stage-1 复现（`media_code/finesplat/`）期间的排错，标记 `[stage1-repro]` / `[stage1c-w5]`。
 
-> ⚠️ **本文件与下列改动必须保留**：MVP 增训实验（`media_code/mvp/UE_DATA_EXPERIMENT.md`）的 A1/A2 臂依赖其中 3 项。
+> ⚠️ **本文件与下列改动必须保留**：MVP 增训实验（`media_code/finesplat/ADAPT_UE_PORTRAIT_448.md`）的 A1/A2 臂依赖其中 3 项。
 > 详见表后「对本实验的影响」。删除或回滚会导致续训等价性失效、冒烟无法提前停止、A1 数据读不到。
 
 ## 提交基线

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """43b: 把 mvp.pt 的 ema 权重转成 train_stage3 可加载的初始化 ckpt。
 
-背景（已实测，见 UE_DATA_EXPERIMENT.md §5.3）：
+背景（已实测，见 finesplat/ADAPT_UE_PORTRAIT_448.md §5.3）：
   - /data/00950754/model/mvp/mvp.pt 顶层只有 ['ema'] 一个 key（162 个张量）
   - training_utils.auto_resume_job 硬读 checkpoint['model'] -> 直接喂会 KeyError
   - mvp.pt['ema'] 与模型 162 个非 loss 张量 100% 对齐（0 缺失 / 0 shape 不匹配）

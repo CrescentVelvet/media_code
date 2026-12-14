@@ -635,9 +635,13 @@ wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/canada_h100/13_rsync_dataset.sh
 ... 13_rsync_dataset.sh --verify
 ```
 
-默认源 `D:\dataset\训练数据\第一批UE渲染数据-53组`（约 122 G，53 包共 6.75 万文件），  
-默认落点 `/data/00950754/datasets/ue53_portrait/`（SSD）。**别改到家目录**——只有 51 G，  
+默认源 `D:\dataset\训练数据\UE-20261208-91组`（91 case，1 空 → 90 有效），  
+默认落点 `/data/00950754/datasets/ue_20261208_91/`（SSD）。**别改到家目录**——只有 51 G，  
 塞满会连 ssh 都登不上。
+
+> ⚠️ **2026-12-14 变更**：默认路径从 `ue53_portrait`（第一批UE渲染数据-53组）改为 91 组。
+> 53 资产是头肩特写口径，**已废弃**，见 `finesplat/ADAPT_UE_PORTRAIT_448.md` §2.7。
+> 需要旧数据时用 `--src` / `--dest` 显式指定。
 
 **断点续传**：rsync 跳过「大小 + mtime 一致」的已完成文件；`--partial-dir=.rsync-partial`
 把半截文件留在远端隐藏目录，重跑时对单个大文件做块级续传。脚本外层还有重试循环

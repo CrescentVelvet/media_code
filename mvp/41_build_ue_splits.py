@@ -334,7 +334,7 @@ def main() -> int:
     eval_views = {"note": ("UE held-out eval views, frozen by 41_build_ue_splits.py (v2.3). "
                            "10 input views by spherical farthest-point sampling + "
                            "2 local-interpolation targets per case; "
-                           "see UE_DATA_EXPERIMENT.md §4.2. 输入顺序固定为下表顺序。"),
+                           "see finesplat/ADAPT_UE_PORTRAIT_448.md §4.2. 输入顺序固定为下表顺序。"),
                   "n_input": N_INPUT, "n_interp": N_INTERP, "cases": {},
                   "interp_tiers": [{"name": n, **t} for n, t in INTERP_TIERS],
                   "interp_is_local": None}

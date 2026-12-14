@@ -112,12 +112,11 @@ python finesplat/19_convert_train_data.py --batch ~/output/da3_portrait_batch_v2
   --out-root ~/datasets/finesplat_human_tr --split train \
   --scene-list-out ~/datasets/finesplat_human_tr/train_scenes.txt
 #    （单场景用 --scene <dir>；官方 DL3DV 数据见 canada_h100/README §6.7 的 23_prepare_dl3dv.py）
-#    UE 批量渲染包（人像增训）用 23a_prepare_ue.py：头肩固定窗裁剪后落同一契约
-#    python finesplat/23a_prepare_ue.py --verify                      # 跨帧投影闭环自检（30/30 命中才算过）
-#    python finesplat/23a_prepare_ue.py --src /data/00950754/datasets/ue53_portrait \
-#        --out /data/sata/00950754/ue/ue53_fs --split train --limit 3
-#    为什么必须裁：2048² 原画幅人像只占 6.5~11.8%，头宽 267px；整帧缩到 224² 后头部仅 29px
-#    （五官学不到），裁到头肩后 ~87px。裁剪窗按资产固定（头心轨迹漂移 <5px），保证主点一致
+#    ⚠️ 2026-12-14：23a_prepare_ue.py 原为「53 资产（头肩特写）」写的，该批数据已废弃。
+#    当前 UE 人像增训用 UE-20261208-91组（单人全身环绕），走 mvp/40_convert_ue_cameras.py，
+#    方案见 finesplat/ADAPT_UE_PORTRAIT_448.md。
+#    23a 的两条通用结论已合入该文档 §2.7：① 448² 像素预算 = 人体占比 × 448（本批 p25=70% → 人体 314px、头部 ~42px）；
+#    ② 任何裁剪必须固定窗，逐帧裁会让主点漂移、破坏静态针孔相机假设。
 #    build_train_config.py 无需手动跑：22_train.sh（含 21 冒烟）生成配置时内部调用，
 #    env 变量见该脚本文件头；只裁桶不改架构
 FINESPLAT_REPO=~/repos/FineSplat python finesplat/20_selftest_train.py \

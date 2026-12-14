@@ -5,7 +5,7 @@
 #   bash /data/00950754/code/media_code/canada_h100/53_mvp_env_verify.sh            # CPU 部分
 #   srun --gpus=1 --pty bash .../53_mvp_env_verify.sh --gpu                          # 含 GPU 最小渲染/反向
 #
-# 检查项（对应 UE_DATA_EXPERIMENT.md §6.0a 53 行，GPT 复审问题 2 已并入）：
+# 检查项（对应 finesplat/ADAPT_UE_PORTRAIT_448.md §6.0a 53 行，GPT 复审问题 2 已并入）：
 #   1. python / torch（版本+CUDA）/ omegaconf / cv2 / easydict / einops / torchvision / lpips
 #   2. 定制 gsplat fork：rasterization 签名必须含 sh_degree_opacity（model/mvp.py:96 依赖），
 #      普通 gsplat 能 import 不代表该接口可用 → 显式断言签名

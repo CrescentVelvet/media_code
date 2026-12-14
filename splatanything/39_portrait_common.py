@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# ⚠️ DEPRECATED（2026-12-14）：本脚本依赖「第一批UE渲染数据-53组」资产（头肩特写口径），
+# 该批数据已废弃——当前实验使用 UE-20261208-91组（单人全身环绕）。
+# 脚本保留仅为可追溯，不再维护、不再作为任何实验入口。
+# 相关技术结论（448² 像素预算、固定窗不逐帧裁）已合入 finesplat/ADAPT_UE_PORTRAIT_448.md §2.7。
 """Shared, strictly source/target-separated utilities for SA portrait short runs.
 
 No SA architecture is changed. Only the existing Gaussian heads are optimized;
