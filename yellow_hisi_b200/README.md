@@ -211,10 +211,11 @@ HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e3 \
 # ④ 曲线与评测
 bash 16_plot_curve.sh    # 按 mtime 自动找最新日志（E3 的 logs/ 最新，不用改）
 
-# ⚠️ 17 号必须带 ABC_CKPT_DIR 指向 E3 目录：默认写死第一轮 4gpu_b2/ckpt_formal，
-#    第一轮目录仍在 → 裸跑会**静默评第一轮的 C**（不报错！）。
-#    17 号已加目录级 override + 多轮并存时列出候选的警告（2026-12-14 补）。
-ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal bash 17_eval_abc.sh
+# 17 号默认已指向 E3 目录（4gpu_b2_e3/ckpt_formal，2026-12-14 改），裸跑即评 E3：
+#   C 主点 = 自动选最大步 ckpt；额外点 = C10K/C40K/C80K（覆盖训练中后段）。
+#   → 对比组合 6 格：A / B / C(最大步) / C10K / C40K / C80K
+#   要评第一轮时：ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2/ckpt_formal bash 17_eval_abc.sh
+bash 17_eval_abc.sh
 ```
 
 ⚠️ E3 的 train 曲线口径：~82.3% held-out 混合（见上面重叠率），与第一轮自重建

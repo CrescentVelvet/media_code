@@ -42,11 +42,11 @@
 #
 #   # 指定 C 点 ckpt（默认自动找 ckpt_formal/ 里步数最大的）
 #
-#   # 额外评 5K / 10K（默认就是这两个，与 40K 一起 6 格对比）
+#   # 额外评 10K / 40K / 80K（2026-12-14 起 E3 默认，与 C 最大步一起 6 格对比）
 #   bash yellow_hisi_b200/17_eval_abc.sh
 #
 #   # 改额外点的步数
-#   ABC_EXTRA_STEPS=5000,10000,20000 bash yellow_hisi_b200/17_eval_abc.sh
+#   ABC_EXTRA_STEPS=10000,40000,80000 bash yellow_hisi_b200/17_eval_abc.sh
 #
 #   # 完全自定义额外点
 #   ABC_EXTRA="C5k=/p/ckpt_0000000000005000.pt,C10k=/p/ckpt_0000000000010000.pt" \
@@ -57,7 +57,7 @@
 #     ABC_CKPT_A / ABC_CKPT_B / ABC_CKPT_C   三个权重（见下方默认值）
 #     ABC_SCENES_FILE   测试场景清单（每行一个 opencv_cameras.json 绝对路径）
 #     ABC_GPUS          评测用卡（默认 0；训练占 3,4,5,6，与 0 号不冲突）
-#     ABC_EXTRA_STEPS   额外 C 类点的步数，逗号分隔（默认 "5000,10000"）
+#     ABC_EXTRA_STEPS   额外 C 类点的步数，逗号分隔（默认 "10000,40000,80000"）
 #     ABC_EXTRA         完全自定义额外点："标签=路径,标签=路径"（优先于 STEPS）
 #     ABC_ONLY          只评某点：a / b / c / x0 / x1（逗号分隔；默认全评）
 #     ABC_POINT_ORDER   评测顺序（验证顺序污染用），例 "x0,x1,a,b,c"
@@ -95,21 +95,23 @@ CKPT_B="${ABC_CKPT_B:-$HISI_B200_MODEL_DIR/exp448/stage1_448_p8_gpp64.pt}"
 
 # C 点目录：与 15 号的 `CKPT_DIR="$OUT_DIR/ckpt_formal"` 一致（15 号第 105 行）。
 # 15 号 OUT_DIR 默认 `$HISI_B200_MODEL_DIR/exp448/{N}gpu_b{B}`，
-# 峰哥这次是 4 卡 × batch 2 → `4gpu_b2`。目录名不对时用 ABC_CKPT_C 直接指定。
-# 🔴 2026-12-12/14 补（E3 训练后峰哥踩坑预警）：默认目录写死第一轮 4gpu_b2，
-#   第二轮训练（如 4gpu_b2_e3）跑完后第一轮目录**仍在** → 兜底不触发，
-#   裸跑会**静默评第一轮的 C**。现加 ABC_CKPT_DIR 目录级 override：
-#   显式指定就用指定的（不存在 die，不兜底）；未指定才用默认+兜底。
+# 本轮 E3 是 4 卡 × batch 2 → `4gpu_b2_e3`。目录名不对时用 ABC_CKPT_C 直接指定。
+# 🔴 2026-12-14 峰哥定：默认指向 E3（第二轮），第一轮 4gpu_b2 注释保留。
+#   要评第一轮设 ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2/ckpt_formal。
+#   （2026-12-12/14 踩坑：多轮并存时裸跑会静默评错对象，故默认目录随当前轮次更新，
+#     且下方有多轮警告列出全部候选。）
 if [ -n "${ABC_CKPT_DIR:-}" ]; then
     _C_DIR="$ABC_CKPT_DIR"
     [ -d "$_C_DIR" ] || die "ABC_CKPT_DIR 指定的目录不存在: $_C_DIR"
 else
-    _C_DIR="$HISI_B200_MODEL_DIR/exp448/4gpu_b2/ckpt_formal"
+    # 第一轮（uniform+uniform 自重建，已废弃）：
+    # _C_DIR="$HISI_B200_MODEL_DIR/exp448/4gpu_b2/ckpt_formal"
+    _C_DIR="$HISI_B200_MODEL_DIR/exp448/4gpu_b2_e3/ckpt_formal"
     if [ ! -d "$_C_DIR" ]; then
         # 兜底：exp448 下任意 *gpu_b*/ckpt_formal（换了卡数/batch 时）
         _C_DIR=$(find "$HISI_B200_MODEL_DIR/exp448" -maxdepth 2 -name ckpt_formal \
                  -type d 2>/dev/null | head -1)
-        [ -n "$_C_DIR" ] && warn "4gpu_b2/ckpt_formal 不存在，自动定位到：$_C_DIR"
+        [ -n "$_C_DIR" ] && warn "4gpu_b2_e3/ckpt_formal 不存在，自动定位到：$_C_DIR"
     fi
 fi
 # 多轮训练并存时防静默评错：列出所有候选目录，默认指向哪个必须显性可见
@@ -133,9 +135,10 @@ else
 fi
 
 # ── 1b. 额外的 C 类点（中间步，看训练收益曲线）──────────────────
-# 🔴 2026-12-12 峰哥要求：除了 40K，再评 5K 与 10K → 共 6 格（GT + A/B/C/C5k/C10k）。
+# 🔴 2026-12-14 峰哥定：E3 默认对比 A/B/C(最大步)/C10K/C40K/C80K → 共 6 格。
+#    （第一轮的默认是 5K/10K 早期档位；E3 85K 全程跑完，改看 10K/40K/80K 中后段。）
 #    它们与 C 同配置（448²/p8/gpp64），只是步数不同。
-#    ABC_EXTRA_STEPS：逗号分隔的步数（默认 "5000,10000"），用 `_C_DIR` 拼路径；
+#    ABC_EXTRA_STEPS：逗号分隔的步数（默认 "10000,40000,80000"），用 `_C_DIR` 拼路径；
 #    想完全自定义用 ABC_EXTRA="标签=路径,标签=路径"（优先）。
 EXTRA_ARGS=()
 EXTRA_LABELS=()
@@ -151,7 +154,7 @@ if [ -n "${ABC_EXTRA:-}" ]; then
     done
     IFS="$_IFS_OLD"
 else
-    ABC_EXTRA_STEPS="${ABC_EXTRA_STEPS:-5000,10000}"
+    ABC_EXTRA_STEPS="${ABC_EXTRA_STEPS:-10000,40000,80000}"
     _IFS_OLD="$IFS"; IFS=','
     for _st in $ABC_EXTRA_STEPS; do
         [ -n "$_st" ] || continue
