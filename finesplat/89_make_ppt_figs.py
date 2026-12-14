@@ -313,12 +313,22 @@ def fig_curve_sat(data, out):
     OFF_A = 0
     OFF_B = 120000
     OFF_C = 120000 + 85000
+    # 🔴 2026-12-14 修正：各段首档是 step=5000（不是 0），直接画会与上一段末档
+    #    留下 5K 断口（1-a 末 x=120 → 1-b 首 x=125）。必须**补上真实起点**：
+    #      1-b 的 step=0 就是 1-a 120K 的权重（19.9215）
+    #      1-c 的 step=0 就是 1-b 85K 的权重（21.0846）
+    #    补完后三段首尾相接，才是一条连续的续训链。
+    START = {"1b": (OFF_B, data["1a"][-1]["tgt"]),
+             "1c": (OFF_C, data["1b"][-1]["tgt"])}
     segs = []
     for key, col, base in (("1a", C_1A, OFF_A), ("1b", C_1B, OFF_B),
                            ("1c", C_1C, OFF_C)):
         r = data[key]
         xs = [base / 1000 + x["step"] / 1000 for x in r]
         ys = [x["tgt"] for x in r]
+        if key in START:
+            xs.insert(0, START[key][0] / 1000)
+            ys.insert(0, START[key][1])
         ax.line(xs, ys, col, width=5, dot=10)
         segs.append((key, col, base, xs, ys))
     # 续训衔接点：竖虚线 + 标注（证明是同一条链，不是三条独立实验）
@@ -342,7 +352,7 @@ def fig_curve_sat(data, out):
                "%s 峰值 %dK=%.4f" % (name, r["step"] // 1000, r["tgt"]),
                font=F.font(F.FS_STEP_SUB, True), fill=col, anchor="mb")
     r = data["1c"][-1]
-    d.text((ax.px((OFF_C + r["step"]) / 1000) - 16, ax.py(r["tgt"]) + 34),
+    d.text((ax.px((OFF_C + r["step"]) / 1000) - 16, ax.py(r["tgt"]) + 52),
            "1-c 10K=%.4f" % r["tgt"],
            font=F.font(F.FS_STEP_SUB, True), fill=C_1C, anchor="rt")
     # 图例放右下空白区（左下会挡住 1-a 起点 13.98）
