@@ -30,7 +30,8 @@
 #   变量（都可 export 覆盖）：
 #     PLOT_TARGET       formal（默认）| smoke
 #     PLOT_LOG          直接指定日志路径（优先于 PLOT_TARGET）
-#     PLOT_SMOOTH       平滑窗口（按记录数，默认 20≈400 步；0=只画原始线）
+#     PLOT_SMOOTH       平滑窗口（按记录数，默认 50≈1000 步；0=只画原始线）
+#                       ⚠️ 只影响趋势红线；原始线永远画，诊断用原始记录不受影响
 #     PLOT_FULL         1 = 额外画分项 loss / lr / s-step（默认 0 只画 loss+psnr）
 #     PLOT_DIAG         1 = 训练健康诊断（默认 1；峰值/骤降/基线/l2 占比，纯文本）
 #     PLOT_TABLE        step↔psnr 配对表每 N 条取一条（默认 200；0=不打印）
@@ -230,10 +231,14 @@ ok "matplotlib $(python -c 'import matplotlib;print(matplotlib.__version__)' 2>/
 echo
 hr
 # 🔴 2026-12-12 改（峰哥定）：py 侧的 `--step-window` 已删除（它把 85K 压成
-#    85 点、尖峰全被平均掉），换成 `--smooth`（默认 20 条记录 ≈ 400 步），
+#    85 点、尖峰全被平均掉），换成 `--smooth`（按记录数分箱求均值），
 #    且**原始线永远会画**。这里同步换参数，否则 argparse 会直接报
 #    unrecognized arguments。
-PLOT_SMOOTH="${PLOT_SMOOTH:-20}"
+# 🔴 2026-12-14 峰哥定：默认 20 → 50（约 1000 步一个点），趋势线更干净。
+#    ⚠️ 这只影响**红线（看趋势）**：原始淡蓝细线永远画全部尖峰，且
+#    `diagnose()` 用的是**原始逐条记录**（不吃平滑），所以峰值/骤降/collapse
+#    判定**不受影响**。要看清某段细节仍可 `PLOT_SMOOTH=20` 或 `0`（只画原始线）。
+PLOT_SMOOTH="${PLOT_SMOOTH:-50}"
 PLOT_FULL="${PLOT_FULL:-0}"
 # 🔴 2026-12-12：诊断默认**开**（峰哥跑完没看到峰值就是因为薄壳没传 --diag）
 PLOT_DIAG="${PLOT_DIAG:-1}"

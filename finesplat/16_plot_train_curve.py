@@ -271,11 +271,13 @@ def main():
     ap.add_argument("--out", default="", help="输出图片路径（默认 <log>.curve.png）")
     ap.add_argument("--csv", default="", help="可选：同时导出逐记录 CSV")
     # 🔴 2026-12-12 峰哥定：**每张图同时画原始 + 平滑两条线**
-    #    所以默认必须非 0（否则只剩原始线）。默认 20 条记录 ≈ 400 步
-    #    （官方 print_every=20，即每 20 步打印一次）。
-    ap.add_argument("--smooth", type=int, default=20,
-                    help="平滑窗口（按**记录数**，默认 20 ≈ 400 步）。"
-                         "设 0 则只画原始线。原始线永远会画（淡蓝细线）")
+    #    所以默认必须非 0（否则只剩原始线）。
+    # 🔴 2026-12-14 峰哥定：默认 20 → 50 条记录 ≈ 1000 步（官方 print_every=20）。
+    #    只影响趋势红线；原始线永远画全部尖峰，diagnose() 用原始逐条记录不受影响。
+    ap.add_argument("--smooth", type=int, default=50,
+                    help="平滑窗口（按**记录数**，默认 50 ≈ 1000 步）。"
+                         "设 0 则只画原始线。原始线永远会画（淡蓝细线）；"
+                         "健康诊断用原始记录，不受本参数影响")
     ap.add_argument("--full", action="store_true",
                     help="额外画分项 loss / lr / s-step（默认只画 loss + psnr 两张）")
     ap.add_argument("--diag", action="store_true",
@@ -416,6 +418,7 @@ def main():
     print(f"🖼️  曲线图: {out}")
     if args.smooth > 0:
         print(f"   淡蓝细线 = 原始逐记录（保留全部尖峰）；红线 = 平滑 n={args.smooth}（看趋势）")
+        print("   ⚠️ 平滑只影响红线；健康诊断用原始逐条记录，峰值/骤降判定不受影响")
     else:
         print("   --smooth 0 → 只画原始线（无平滑）")
     if not args.full:
