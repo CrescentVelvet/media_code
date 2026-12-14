@@ -164,23 +164,48 @@ def build_flops(fl, stats):
                 f"[{p['ci95_t'][0]:+.2f}, {p['ci95_t'][1]:+.2f}]"
                 f"{'跨零 → 统计上不可区分' if cross else '不含零 → 差异显著'}）")
 
-    # 条形图：长度按 GFLOPs 比例（以 B001 为满格 560px）
-    rows_html = []
-    bar_w = 560.0
-    mx = b1["gflops"]
+    # ── 表格（2026-12-14 峰哥要求换掉条形图）
+    # 条形图的问题：后三组 5189.7 / 5118.7 / 5091.7 G 长度几乎相同，视觉无区分度，
+    # 却占了 4 行；而 token/视角、高斯总数、参数量这几列（解释机制的关键）放不进条形图。
+    # 表格七列同屏，「相对 B001」一列直接把 21.2% / 20.9% / 20.8% 摆在表里。
+    def _cell(text, color, bold=False, bg=None, size=15):
+        st = "{ fontSize: %d, color: '%s'%s }" % (
+            size, color, ", bold: true" if bold else "")
+        bg_s = (", cellStyle: { background: { color: '%s' } }" % bg) if bg else ""
+        return "{ text: '%s', textStyle: %s%s }" % (text, st, bg_s)
+
+    BORDER = ("{ border: { left: { width: 1, color: '#E2E8F0' },"
+              " right: { width: 1, color: '#E2E8F0' },"
+              " top: { width: 1, color: '#E2E8F0' },"
+              " bottom: { width: 1, color: '#E2E8F0' } } }")
+    HEAD = ["配置", "patch", "gpp", "token/视角", "高斯总数", "参数量", "GFLOPs", "相对 B001"]
+    head = "[\n" + ",\n".join(
+        "                    " + _cell(t, "#FFFFFF", True, "#1E4FA8", 15)
+        for t in HEAD) + "\n                ]"
+
+    body_rows = [head]
     for r in fl["results"]:
-        col = "#8E44AD" if r["label"] == "p8g64_448" else (
-            "#1E965A" if r["label"] == "p4g4_448" else "#8B97A8")
-        w = bar_w * r["gflops"] / mx
-        # ⚠️ fontWeight 必须带逗号接在 color 后面（否则 DSL 报 "Expected '</', got 'ident'"）
-        bold = ", fontWeight: 'bold'" if r["label"] == "p8g64_448" else ""
-        rows_html.append(f'''        <Box style={{{{ flexDirection: 'row', alignItems: 'center', height: 30 }}}}>
-            <Text style={{{{ width: 232, fontSize: 16, color: '#1A2230'{bold} }}}}>{r["note"].split("（")[0]}</Text>
-            <Text style={{{{ width: 96, fontSize: 14, color: '#8B97A8' }}}}>p{r["patch"]}/gpp{r["gpp"]}</Text>
-            <Box style={{{{ width: {w:.1f}, height: 16, background: '{col}', borderRadius: 3 }}}} />
-            <Text style={{{{ marginLeft: 10, fontSize: 16, color: '{col}'{bold} }}}}>{r["gflops"]:,.1f} G</Text>
-        </Box>''')
-    bars = "\n".join(rows_html)
+        is_b3 = r["label"] == "p8g64_448"
+        is_b1 = r["label"] == "p4g4_448"
+        bg = "#F6F1FB" if is_b3 else ("#EFF8F2" if is_b1 else None)
+        col = "#8E44AD" if is_b3 else ("#1E965A" if is_b1 else "#1A2230")
+        bold = is_b3 or is_b1
+        name = r["note"].split("（")[0]
+        if is_b3:
+            name += " ★"
+        rel = r["gflops"] / b1["gflops"] * 100.0
+        cells = [
+            _cell(name, col, bold, bg),
+            _cell(str(r["patch"]), col, bold, bg),
+            _cell(str(r["gpp"]), col, bold, bg),
+            _cell(f"{r['tokens_per_view']:,}", col, bold, bg),
+            _cell(f"{r['n_gaussians_total']:,}", col, bold, bg),
+            _cell(f"{r['n_param']/1e6:.2f} M", col, bold, bg),
+            _cell(f"{r['gflops']:,.2f}", col, bold, bg),
+            _cell(f"{rel:.1f}%", col, bold, bg),
+        ]
+        body_rows.append("[\n" + ",\n".join("                    " + c for c in cells) + "\n                ]")
+    cells_js = ",\n                ".join(body_rows)
 
     return f'''<Slide style={{{{ width: 1280, height: 720, background: '#FFFFFF', padding: 0, position: 'relative' }}}}>
     <Box style={{{{ position: 'absolute', top: 0, left: 0, width: 1280, height: 8, background: '#1E4FA8' }}}} />
@@ -190,11 +215,18 @@ def build_flops(fl, stats):
         <Text style={{{{ fontSize: 15, color: '#4A5568', marginTop: 12 }}}}>同一 2Xplat 架构内只改 patch/gpp · 前向 10 视角 · 参数量几乎不变（{param_ratio:.1f}%）· 质量统计上不可区分</Text>
     </Box>
 
-    <Box style={{{{ position: 'absolute', top: 168, left: 60, width: 1160 }}}}>
-{bars}
+    <Box style={{{{ position: 'absolute', top: 158, left: 60, width: 1160 }}}}>
+        <Table
+            style={{{{ width: 1160, height: 176 }}}}
+            defaultTextStyle={{{{ fontSize: 15, textAlign: 'center', color: '#1A2230' }}}}
+            defaultCellStyle={{{BORDER}}}
+            cells={{[
+                {cells_js}
+            ]}}
+        />
     </Box>
 
-    <Box style={{{{ position: 'absolute', top: 322, left: 60, width: 1160, flexDirection: 'row', gap: 16 }}}}>
+    <Box style={{{{ position: 'absolute', top: 356, left: 60, width: 1160, flexDirection: 'row', gap: 16 }}}}>
         <Box style={{{{ width: 376, padding: 18, background: '#F6F1FB', borderRadius: 8 }}}}>
             <Text style={{{{ fontSize: 17, fontWeight: 'bold', color: '#8E44AD' }}}}>① 算力降到约 1/5</Text>
             <Text style={{{{ fontSize: 14, color: '#4A5568', marginTop: 8, lineHeight: 1.6 }}}}>FLOPs {b1["gflops"]:,.0f} → {b3["gflops"]:,.0f} G（{ratio:.1f}%），参数量 {b1["n_param"]/1e6:.2f} → {b3["n_param"]/1e6:.2f} M</Text>
