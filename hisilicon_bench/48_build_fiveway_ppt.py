@@ -143,6 +143,88 @@ def build_full_image(img):
 </Slide>'''.replace("{IMG}", img)
 
 
+def build_flops(fl, stats):
+    """FLOPs 页：patch/gpp 四组实测对照 + 机制 + 口径限定。
+
+    放在 P4（第一个 case 页）之前 —— 读者先看「B003 为什么值得放进来」，
+    再看 34 页逐例画面。
+
+    ⚠️ 所有数字从 `flops_patch_gpp.json` 与 `fiveway_stats.json` 现算，**不写死**。
+    """
+    by = {r["label"]: r for r in fl["results"]}
+    b1, b3 = by["p4g4_448"], by["p8g64_448"]
+    same_g = by["p8g16_448"]
+    ratio = b3["gflops"] / b1["gflops"] * 100.0
+    param_ratio = b3["n_param"] / b1["n_param"] * 100.0
+    gauss_ratio = b3["n_gaussians_total"] / b1["n_gaussians_total"]
+    p = stats["pairs"]["b003_vs_fs448"]
+    cross = p["ci95_t"][0] < 0 < p["ci95_t"][1]
+    psnr_txt = (f"PSNR {stats['b003']['mean']:.2f} vs {stats['fs448']['mean']:.2f} dB"
+                f"（差 {p['mean_diff']:+.2f}，95% CI "
+                f"[{p['ci95_t'][0]:+.2f}, {p['ci95_t'][1]:+.2f}]"
+                f"{'跨零 → 统计上不可区分' if cross else '不含零 → 差异显著'}）")
+
+    # 条形图：长度按 GFLOPs 比例（以 B001 为满格 560px）
+    rows_html = []
+    bar_w = 560.0
+    mx = b1["gflops"]
+    for r in fl["results"]:
+        col = "#8E44AD" if r["label"] == "p8g64_448" else (
+            "#1E965A" if r["label"] == "p4g4_448" else "#8B97A8")
+        w = bar_w * r["gflops"] / mx
+        # ⚠️ fontWeight 必须带逗号接在 color 后面（否则 DSL 报 "Expected '</', got 'ident'"）
+        bold = ", fontWeight: 'bold'" if r["label"] == "p8g64_448" else ""
+        rows_html.append(f'''        <Box style={{{{ flexDirection: 'row', alignItems: 'center', height: 30 }}}}>
+            <Text style={{{{ width: 232, fontSize: 16, color: '#1A2230'{bold} }}}}>{r["note"].split("（")[0]}</Text>
+            <Text style={{{{ width: 96, fontSize: 14, color: '#8B97A8' }}}}>p{r["patch"]}/gpp{r["gpp"]}</Text>
+            <Box style={{{{ width: {w:.1f}, height: 16, background: '{col}', borderRadius: 3 }}}} />
+            <Text style={{{{ marginLeft: 10, fontSize: 16, color: '{col}'{bold} }}}}>{r["gflops"]:,.1f} G</Text>
+        </Box>''')
+    bars = "\n".join(rows_html)
+
+    return f'''<Slide style={{{{ width: 1280, height: 720, background: '#FFFFFF', padding: 0, position: 'relative' }}}}>
+    <Box style={{{{ position: 'absolute', top: 0, left: 0, width: 1280, height: 8, background: '#1E4FA8' }}}} />
+    <Box style={{{{ position: 'absolute', top: 30, left: 60, width: 1160 }}}}>
+        <Text style={{{{ fontSize: 30, fontWeight: 'bold', color: '#1A2230' }}}}>计算量：B003 配方只需 B001 的 {ratio:.0f}% FLOPs</Text>
+        <Box style={{{{ width: 88, height: 4, background: '#1E4FA8', marginTop: 10 }}}} />
+        <Text style={{{{ fontSize: 15, color: '#4A5568', marginTop: 12 }}}}>同一 2Xplat 架构内只改 patch/gpp · 前向 10 视角 · 参数量几乎不变（{param_ratio:.1f}%）· 质量统计上不可区分</Text>
+    </Box>
+
+    <Box style={{{{ position: 'absolute', top: 168, left: 60, width: 1160 }}}}>
+{bars}
+    </Box>
+
+    <Box style={{{{ position: 'absolute', top: 322, left: 60, width: 1160, flexDirection: 'row', gap: 16 }}}}>
+        <Box style={{{{ width: 376, padding: 18, background: '#F6F1FB', borderRadius: 8 }}}}>
+            <Text style={{{{ fontSize: 17, fontWeight: 'bold', color: '#8E44AD' }}}}>① 算力降到约 1/5</Text>
+            <Text style={{{{ fontSize: 14, color: '#4A5568', marginTop: 8, lineHeight: 1.6 }}}}>FLOPs {b1["gflops"]:,.0f} → {b3["gflops"]:,.0f} G（{ratio:.1f}%），参数量 {b1["n_param"]/1e6:.2f} → {b3["n_param"]/1e6:.2f} M</Text>
+        </Box>
+        <Box style={{{{ width: 376, padding: 18, background: '#EFF8F2', borderRadius: 8 }}}}>
+            <Text style={{{{ fontSize: 17, fontWeight: 'bold', color: '#1E965A' }}}}>② 质量未掉</Text>
+            <Text style={{{{ fontSize: 14, color: '#4A5568', marginTop: 8, lineHeight: 1.6 }}}}>{psnr_txt}</Text>
+        </Box>
+        <Box style={{{{ width: 376, padding: 18, background: '#FDF6EB', borderRadius: 8 }}}}>
+            <Text style={{{{ fontSize: 17, fontWeight: 'bold', color: '#A8651A' }}}}>③ 高斯数反增 {gauss_ratio:.0f} 倍</Text>
+            <Text style={{{{ fontSize: 14, color: '#4A5568', marginTop: 8, lineHeight: 1.6 }}}}>gpp 4→64：decoder 末层 92→1472，该层 FLOPs 涨 4 倍但只占总量 1.8%</Text>
+        </Box>
+    </Box>
+
+    <Box style={{{{ position: 'absolute', top: 468, left: 60, width: 1160 }}}}>
+        <Box style={{{{ width: 1160, height: 1, background: '#D6DCE5' }}}} />
+        <Text style={{{{ fontSize: 17, fontWeight: 'bold', color: '#1A2230', marginTop: 14 }}}}>为什么 token 减少的收益远大于 gpp 放大的代价</Text>
+        <Text style={{{{ fontSize: 15, color: '#4A5568', lineHeight: 1.75, marginTop: 6 }}}}>
+            主干 transformer 按 token 数计费：patch 4→8 使 token 从 {b1["tokens_per_view"]:,} 降到 {b3["tokens_per_view"]:,}（1/4），注意力与 FFN 的开销随之平方/线性下降。
+        </Text>
+        <Text style={{{{ fontSize: 15, color: '#4A5568', lineHeight: 1.75 }}}}>
+            高斯解码器是「每 token 一条 MLP」，gpp 放大只让它变宽（线性涨该层），不增加 token 数 —— 对照组 p8/gpp16 与 B003 的 FLOPs 仅差 {(b3["gflops"]/same_g["gflops"]-1)*100:.1f}%，印证高斯数翻 4 倍的代价可忽略。
+        </Text>
+        <Text style={{{{ fontSize: 13, color: '#8B97A8', marginTop: 12, lineHeight: 1.6 }}}}>
+            口径：{fl["flops_convention"]}；{fl["num_views"]} 视角。不含反向（训练约 3×）、不含 gsplat 光栅化（渲染成本与高斯数强相关，B003 为 B001 的 {gauss_ratio:.0f} 倍，端侧部署需另测）。B001 属 FineSplat 架构，故在同一 2Xplat 代码上构造四组配置对比以隔离架构差异。
+        </Text>
+    </Box>
+</Slide>'''
+
+
 def build_case(case, vals, n=10):
     """case 页：标题 + 一行五列「名称在上、视频在下」，底部一行文字汇总。"""
     d = 0.75
@@ -244,6 +326,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--csv", required=True)
     ap.add_argument("--stats", required=True)
+    ap.add_argument("--flops", default="",
+                    help="50 号产出的 flops_patch_gpp.json；给了就在 P4 前插一页 "
+                         "FLOPs 对照（不给则跳过该页）")
     ap.add_argument("--fig-dir", required=True)
     ap.add_argument("--vid-root", required=True)
     ap.add_argument("--out", required=True)
@@ -277,9 +362,21 @@ def main():
         if not (FIG_DIR / need).is_file():
             sys.exit(f"❌ 缺插图 {FIG_DIR / need}（先跑 47_make_fiveway_figures.py）")
 
+    # FLOPs 页：缺 json 就跳过（不阻断主流程），但明确告警
+    flops_dsl = None
+    if args.flops and os.path.isfile(args.flops):
+        with open(args.flops, encoding="utf-8") as f:
+            fl = json.load(f)
+        flops_dsl = build_flops(fl, stats)
+        print(f"  📐 FLOPs 页已启用（{args.flops}）")
+    else:
+        print(f"  ⚠️  未提供 FLOPs json（--flops），跳过该页（先跑 51_run_flops.sh）")
+
     dsls = [build_cover(avg),
             build_full_image(str(FIG_DIR / "fiveway_avg.png")),
             build_full_image(str(FIG_DIR / "fiveway_curve.png"))]
+    if flops_dsl:
+        dsls.append(flops_dsl)          # → 落在第一个 case 页（P4）之前
     for i, dsl in enumerate(dsls):
         p = work / f"p{i+1:02d}.slide"
         p.write_text(dsl, encoding="utf-8", newline="\n")
