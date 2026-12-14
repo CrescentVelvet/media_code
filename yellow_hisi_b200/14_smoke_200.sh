@@ -79,7 +79,9 @@ export HISI_B200_EXP448_REPO="$REPO_2X"
 SRC_CKPT="$HISI_B200_MODEL_DIR/stage1_224res.pt"
 MIG_CKPT="${HISI_B200_MIGRATED_CKPT:-$HISI_B200_MODEL_DIR/exp448/stage1_448_p8_gpp64.pt}"
 DATA_LIST="$HISI_B200_DATA_LIST"
-CFG_SRC="$FS_DIR/configs/stage1/exp448_p8_gpp64_2xplat.yaml"
+# 🔴 2026-12-14 补（E4 加深消融）：CFG_SRC 加 override（与 15 号同通道）。
+#   误配基线 yaml + 80 号产物会把 28 层随机层静默丢弃，冒烟验证失效。
+CFG_SRC="${HISI_B200_CFG_SRC:-$FS_DIR/configs/stage1/exp448_p8_gpp64_2xplat.yaml}"
 GPUS="${HISI_B200_GPUS:-4,5}"
 STEPS="${HISI_B200_SMOKE_STEPS:-200}"
 BATCH="${HISI_B200_SMOKE_BATCH:-1}"

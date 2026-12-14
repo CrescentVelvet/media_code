@@ -133,6 +133,8 @@ HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e3      # E3（本轮实际�
 | `HISI_B200_WARMUP` | 空=基线 `0` | 建议 `2000`（2Xplat 原生支持，`training_utils.py:110-138`，**不需补丁**） |
 | `HISI_B200_CKPT_EVERY` | `5000` | E1 用 `2000`（第一轮峰值 6700 被 5000 档漏掉） |
 | `HISI_B200_TARGET_SELECT` | 空=基线 `uniform` | E2/E3 用 `random`（⚠️ 需先完成下面 checklist） |
+| `HISI_B200_CFG_SRC` | 基线 `exp448_p8_gpp64_2xplat.yaml` | **E4 用 depth3x yaml**（2026-12-14 新增；误配基线 + 80 号产物会把 28 层随机层静默丢弃） |
+| `HISI_B200_MIGRATED_CKPT` | `…/exp448/stage1_448_p8_gpp64.pt` | **E4 用 80 号产物** `stage1_448_p8_gpp64_depth3x.pt`（42 层初始 ckpt） |
 
 > ⚠️ **命令示例里的 OUT_DIR 为什么写字面量路径不写 `$HISI_B200_MODEL_DIR/...`**：
 > 命令行内联的 `$VAR` 是在**执行命令的 shell** 里展开的——那个 shell 没 source
@@ -221,6 +223,55 @@ bash 17_eval_abc.sh
 
 ⚠️ E3 的 train 曲线口径：~82.3% held-out 混合（见上面重叠率），与第一轮自重建
 曲线**不可逐点比**；best ckpt 判定须切 eval 指标（方案 §8 风险清单）。
+
+### E4 命令（MVP 加深×3 = 42 层，方案 ABLATION_448_P8_GPP64_DEPTH3X.md）
+
+> E3 已闭合（C80K PSNR 不降 + FLOPs 21%），E4 验证加深几何收益。
+> **变量只有层数**：其余配方与 E3 完全一致（lr 1e-5 / warmup 2000 / random / batch 4卡×2）。
+> 判定：heldout PSNR ≥ E3 C80K + 0.3dB（方案 §5）。
+
+```bash
+cd ~/w00950754/media_code/yellow_hisi_b200
+git pull                     # 拉到 80 号 + depth3x yaml + CFG_SRC override
+
+# ① 产出 42 层初始 ckpt（一次性，CPU 即可，几分钟）
+#    三项自检硬门：missing==预期新增集合、源键逐位一致、新增层非零非复制
+source _conda.sh && conda activate finesplat   # 80 号是手动 python，需 env
+python ../finesplat/80_depth3x_init_ckpt.py \
+    --repo ~/w00950754/2Xplat \
+    --cfg ~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth3x.yaml \
+    --src ~/w00950754/model/exp448/stage1_448_p8_gpp64.pt \
+    --dst ~/w00950754/model/exp448/stage1_448_p8_gpp64_depth3x.pt \
+    --seed 777 --verify
+
+# ② 四道门（与 E3 同款；门 4 验 random 采样语义，与层数无关）
+HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+HISI_B200_TARGET_SELECT=random \
+  bash 13_gate_checks.sh
+
+# ③ 冒烟（复测显存：42 层 activation ≈ transformer 部分 ×3；OOM 则降 batch 1 + lr 5e-6）
+#    ⚠️ MIG_CKPT 指 80 号产物、CFG_SRC 指 depth3x yaml —— 缺一则 28 层随机层静默丢弃
+HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
+HISI_B200_MIGRATED_CKPT=~/w00950754/model/exp448/stage1_448_p8_gpp64_depth3x.pt \
+HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth3x.yaml \
+HISI_B200_OUT_DIR=~/w00950754/model/exp448_smoke_e4 \
+  bash 14_smoke_200.sh
+
+# ④ 正式 85K（4 卡，有效 batch = 4×2=8，新 OUT_DIR）
+HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+HISI_B200_BATCH=2 HISI_B200_GPUS=3,4,5,6 \
+HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
+HISI_B200_CKPT_EVERY=2000 \
+HISI_B200_MIGRATED_CKPT=~/w00950754/model/exp448/stage1_448_p8_gpp64_depth3x.pt \
+HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth3x.yaml \
+HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e4 \
+  bash 15_formal_85k.sh
+
+# ⑤ 曲线与评测（17 号 ABC_CKPT_DIR 指 E4 目录；档位默认 C80K/C10K/C40K 与 E3 同款）
+bash 16_plot_curve.sh
+ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e4/ckpt_formal bash 17_eval_abc.sh
+```
 
 ### 诊断先行提醒（方案 §5）：先跑诊断再决定跑哪个
 

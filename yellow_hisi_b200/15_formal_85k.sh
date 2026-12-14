@@ -83,7 +83,10 @@ export HISI_B200_EXP448_REPO="$REPO_2X"
 SRC_CKPT="$HISI_B200_MODEL_DIR/stage1_224res.pt"
 MIG_CKPT="${HISI_B200_MIGRATED_CKPT:-$HISI_B200_MODEL_DIR/exp448/stage1_448_p8_gpp64.pt}"
 DATA_LIST="$HISI_B200_DATA_LIST"
-CFG_SRC="$FS_DIR/configs/stage1/exp448_p8_gpp64_2xplat.yaml"
+# 🔴 2026-12-14 补（E4 加深消融）：CFG_SRC 加 override。
+#   E4 用 depth3x yaml（nlayer 6/12/24）；若误配基线 yaml（2/4/8）+ 80 号产物（42 层），
+#   strict=False 会把 28 层随机层静默丢弃 —— 训练看起来能跑，实际深度没加深。
+CFG_SRC="${HISI_B200_CFG_SRC:-$FS_DIR/configs/stage1/exp448_p8_gpp64_2xplat.yaml}"
 GPUS="${HISI_B200_GPUS:-4,5}"
 BATCH="$HISI_B200_BATCH"
 STOP_STEPS="${HISI_B200_STOP_STEPS:-85000}"
@@ -118,6 +121,7 @@ YAML_OUT="$OUT_DIR/yaml/exp448_formal_${NPROC}gpu_b${BATCH}.yaml"
 
 echo "  REPO_2X    : $REPO_2X"
 echo "  MIG_CKPT   : $MIG_CKPT"
+echo "  CFG_SRC    : $CFG_SRC"
 echo "  DATA_LIST  : $DATA_LIST"
 echo "  GPU        : $GPUS → nproc=$NPROC"
 echo "  BATCH/gpu  : $BATCH → 有效 batch = $((NPROC * BATCH))"
