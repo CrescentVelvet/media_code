@@ -7,8 +7,9 @@
 > 结论先行，推导在后。所有数字可回原文核对；不确定处标【待核实】。
 > **焊死（不回头改，2026-12-15 峰哥拍板）**：
 > ① 接口 = **(b) 特征级联**（stage3 dpt feature → 投影注入下一段）；
-> ② 拓扑 = **三个 MVP 一步到位**（MVP₁ 冻结 + MVP₂/MVP₃ 联合训练，等效 **42 层**与 E4 depth3x 数字对齐）；
-> ③ 目的 = 网络加深提升**几何质量**；④ 资源 = 4 卡 0,2,3,6（E4 判负释放）。
+> ② 拓扑 = **三个 MVP 一步到位**（MVP₁ 冻结 + MVP₂/MVP₃ 联合训练，参数深度 3×14=42 与 E4 depth3x 数字对齐）；
+> ③ 目的 = 网络加深提升**几何质量**；④ 资源 = 4 卡 0,2,3,6（E4 判负释放）；
+> ⑤ 注入设计 = **P3**（s3 → proj(1024→512) → add 到 stage3 输入；选型讨论与同事建议澄清见 §3.2）。
 > E4 判负结果（−0.1909dB）已回填 §0/§1/§5；bug 审查记录见 §9。
 
 ═══════════════════════════════════════════════════════════════════
@@ -83,36 +84,74 @@ E 编号谱系按「一轮一个变量」：E1 lr/warmup、E2/E3 target random�
 **中间方案（follow-up 候选）**：E5 判胜后解冻 MVP₁、小 lr 联合微调（curriculum 式逐段解冻）
 ——兼顾「干净归因先行」与「联合上限后探」。
 
+### 3.2 注入设计选型记录（2026-12-15 晚讨论，峰哥拍板 P3 的推导存档）
+
+**① 文档原方案否决（源码论证）**。转正式时的注入设计是「stage3 输出 → 注入下一段
+stage1 输出后」。源码核实（`C:\code\2Xplat\src\model\model.py:396-483`）发现三个 stage 的
+token 形状互不相同：s1 per-view 3136 token（56×56，dim1=256）、s2 per-view 784 token
+（28×28，merge↓2×，dim2=512）、s3 global 混合 1960 token（14×14×10v，merge↓4×，dim3=1024）。
+原方案源 (1960, 1024, global) vs 目标 (31360, 256, per-view)——**token 16 倍差 + dim 4 倍差 +
+布局 global/per-view 语义断裂**，三重 mismatch 无法简单 add，写代码前否决。
+
+**② 三个候选**（按形状对齐难度排序）：
+
+| 候选 | 做法 | 优势 | 代价 |
+|---|---|---|---|
+| P1 同构三注入 | s1→s1、s2→s2、s3→s3 分别 add（同 dim 可零投影） | 零形状问题，最保守 | 「加深」语义弱（DenseNet 式复用，非串联） |
+| P2 额外 token 拼接 | s3 proj→dim1 拼进 stage1 token 序列 | attention 天然支持变长（成本+6%） | 位置编码缺失需设计，语义模糊 |
+| **P3 高层融合注入（焊死）** | s3 → proj(1024→512) → add 到 stage3 输入 | **形状完美**（源/目标都是 (b,1960,…)），语义清晰（底层自算、高层参考） | 等效深度 14+8 弱于严格 42 层串联（措辞已修正） |
+
+推荐当时是「P1+P3 组合冒烟」，峰哥直接拍板 **P3**（2026-12-15 20:2x）。
+
+**③ 同事建议的澄清（同日）**。同事建议「一个 MVP 的输出用神经网络转换到符合下一个 MVP
+输入的维度」。字面拆解是「输出 → 输入」，**严格说不是 P3**（P3 是高层输出 → 高层输入）：
+
+| 同事说的 | 两种解读 | 评估 |
+|---|---|---|
+| 「输出」 | ① 高斯参数（完整输出） | = 已否决的 (c) 高斯参数级联 |
+|  | ② stage3 feature（口语化） | → 注入「底层输入」= P4 上采样版：1960→31360 需 16 倍 token 扩展 + global→per-view 布局反转，adapter 必须很大，信息稀释 + 对照变量膨胀，违背消融纪律 |
+| 「用神经网络转换」 | 单投影层 vs 多层网络 | P1/P3 的 `nn.Linear` 正是该思想的最小实例；多层大 adapter 会膨胀消融变量 |
+| 「到输入维度」 | 底层（tokenizer 后） | 形状论证后唯一可行的落地是 **stage3 输入（高层）**，P3 = 同事建议在形状约束下的最干净落地 |
+
+结论：P3 与同事建议在「用神经网络转换维度」思想上完全一致，分歧只在注入位置；
+「输出=高斯还是 feature」「转换网络=单层还是多层」两点未向同事确认，但 P3 的 proj
+思想方向一致，不阻塞拍板。
+
 ## 4. 技术设计（焊死路径：特征级联三段）
 
 ### 4.1 拓扑：三段串联 + 注入点
 
 ```
-原图 ─→ [MVP₁ 冻结（E3 C80K，14 层）] ── stage3 dpt feature ──→ [proj12] ──→ 注入 MVP₂
-         │（no_grad 前向）                                        └─ add 残差到 MVP₂ stage1 输出后
-原图 ─→ [MVP₂ 训练（14 层）] ── stage3 dpt feature ──→ [proj23] ──→ 注入 MVP₃（同法）
-         │（fwd + bwd）
+原图 ─→ [MVP₁ 冻结（E3 C80K，14 层）] ── s3 feature (b,1960,1024) ─→ [proj12 Linear(1024→512)]
+         │（no_grad 前向）                                            └─ add 到 MVP₂ **stage3 输入**
+原图 ─→ [MVP₂ 训练（14 层）] ── s3 feature (b,1960,1024) ─→ [proj23 Linear(1024→512)]
+         │（fwd + bwd）                                               └─ add 到 MVP₃ **stage3 输入**（同法）
 原图 ─→ [MVP₃ 训练（14 层）] ──→ dpt_head → gaussian_decoder → 高斯 → 渲染 target → loss
 ```
 
-- **注入点（推荐，【待冒烟验证】）**：MVP₁/MVP₂ 的 **stage3 输出 feature**（进 dpt_head 前，
-  信息最全、含几何——dist 回归的输入）→ 投影 → **add 残差注入下一段 stage1 输出后**
-  （stage2 跨视角聚合前）。理由：后段 stage1 自己从原图提取底层特征，stage2 聚合时融合
-  前段高级特征——两级分工，避免 stage1 被前段特征短路。
-- **投影层**：`nn.Linear(dim→dim, bias=False)` + add 残差。全新随机初始化。
+- **注入点 = P3（已焊死，2026-12-15 20:2x 峰哥拍板）**：MVP₁/MVP₂ 的 **stage3 输出 feature**
+  （`_stage3_global_cross_view` 返回，model.py:468-483，进 dpt_head 前，信息最全、含几何——
+  dist 回归的输入）→ `proj Linear(1024→512, bias=False)` → **add 残差注入下一段 stage3 输入**
+  （`_stage2_...` 输出 x，model.py:464-466，merge_block2 后、`_stage3_global_cross_view` 调用前）。
+  **形状论证（已核实，非推测）**：源 (b, 1960, 1024)，目标 (b, 1960, 512)——token 数与布局
+  完全一致（都是 global 混合 v×196），只差 dim，一个投影解决。两级分工：MVP₂/MVP₃ 的
+  stage1/stage2 自己从原图提取底层/中层特征，stage3 融合时参考前段高层理解。
+- **投影层**：`nn.Linear(1024, 512, bias=False)` ×2（proj12/proj23）。全新随机初始化。
   81 号自检要求：非零、非单位阵、全部有限。
-- **等效深度**：3×14 = **42 层**，与 E4 depth3x 数字对齐——横向判定「级联 vs 加深」的最直接检验。
+- **等效深度语义（措辞修正）**：MVP₂/MVP₃ 各跑完整 14 层（stage1/2 自算 6 层 + stage3 融合
+  8 层），总参数深度 3×14=42，但**严格串联语义弱于 E4 单体加深**（P3 下前段只提供高层
+  feature，不是逐层串联）。横向判定「级联 vs 加深两种扩容路线」仍然成立，报告措辞据此调整。
 - **级联方向**：input 视角 feature（分支 2 焊死）；MVP₃ 负责最终重建（target 泛化）。
-- **备选注入点（留记录不采用）**：注入 stage2 输入前 / tokenizer 后当额外 token——
-  若冒烟显示推荐注入点退化异常，再启用冒烟对比【待定】。
+- **备选注入点（留记录不采用）**：P1 同构三注入（s1→s1/s2→s2/s3→s3，零形状问题但加深语义最弱）、
+  P2 额外 token 拼接（s3 拼进 stage1 序列，位置编码缺失需设计）——选型过程见 §3.2。
 
 ### 4.2 模型侧改动（2Xplat patch）
 
 | 改动 | 位置 | 说明 |
 |---|---|---|
-| 暴露中间 feature 接口 | `model.py` TwoExpertModel | 加 `forward_features()`（或 hook）返回 stage3 输出（进 dpt_head 前的 feature）【待写代码时细化精确行号】 |
-| `CascadeTwoExpert` wrapper | `model.py` 新增类 | 持有 m1/m2/m3 三个 `KnownCameraTwoExpert` + proj12/proj23；`m1.requires_grad_(False)` 且 forward 包 `torch.no_grad`；forward 顺序：m1 feature → proj12 → 注入 m2 stage1 后 → m2 feature → proj23 → 注入 m3 stage1 后 → m3 完整 forward 出高斯 |
-| 注入实现 | wrapper forward 内 | `m2_s1 = m2.stage1_forward(image); m2_s1 = m2_s1 + proj12(m1_feat)`——残差 add【形状对齐待写代码时核实：feature 与 stage1 输出同形则直接 add】 |
+| 暴露中间 feature 接口 | `model.py` TwoExpertModel | 现有 forward 已是分段方法（`_stage1_tokenize_and_encode` / `_stage2_cross_view_and_downsample` / `_stage3_global_cross_view`，model.py:403-405），wrapper 直接分段调用即可拿到 s3 feature（`x[:, num_register:]`，model.py:483）与 stage3 输入 x——**不需要新增 forward_features 接口**，改动比预想小 |
+| `CascadeTwoExpert` wrapper | `model.py` 新增类 | 持有 m1/m2/m3 三个 `KnownCameraTwoExpert` + proj12/proj23；`m1.requires_grad_(False)` 且 forward 包 `torch.no_grad`；forward 顺序：m1 跑三段拿 m1_s3 → m2 跑 `_stage1`+`_stage2` 得 x₂ → `x₂ += proj12(m1_s3)` → m2 跑 `_stage3`+decode 拿 m2_s3 → m3 同理 `x₃ += proj23(m2_s3)` → m3 完整出高斯 |
+| 注入实现 | wrapper forward 内 | `x₂ = x₂ + proj12(m1_s3)`——残差 add，**形状已核实（非待核实）**：源 (b,1960,1024) → proj → (b,1960,512)，与 x₂ 逐元素对齐，无需 reshape |
 
 ⚠️ **tokenizer/dataset 完全不动**（12 通道不变、输入只有原图+相机）——这是 (b) 相对
 渲染图方案的最大工程优势：评测链路（70/72/43/44 号）输入也不用加任何东西，
@@ -135,7 +174,7 @@ forward 内部自动跑三段。
 |---|---|---|
 | m1 | **E3 C80K**（`4gpu_b2_e3/ckpt_formal/step_...80000.pt`，ema 键） | 逐位 `torch.equal` |
 | m2 / m3 | 14 层迁移产物（`stage1_448_p8_gpp64.pt`，E3 同起点） | 逐位 `torch.equal` |
-| proj12 / proj23 | 随机初始化 | 非零、非单位阵、全部有限 |
+| proj12 / proj23 | 随机初始化 `nn.Linear(1024, 512, bias=False)`（dim3→dim2，P3 形状论证） | 非零、非单位阵、全部有限 |
 | missing 集合 | == {`proj12.*`, `proj23.*`} 精确匹配 | 硬门 |
 
 ### 4.5 改动清单与落点
@@ -143,7 +182,7 @@ forward 内部自动跑三段。
 | # | 物 | 职责 | 落点 |
 |---|---|---|---|
 | 81 | `finesplat/81_cascade_init_ckpt.py` | 三段部分载 + 投影随机 + 三项自检（§4.4） | media_code |
-| — | model patch | `forward_features` 接口 + `CascadeTwoExpert` wrapper + 注入（§4.2） | **2Xplat patch（15 号复核通道）** |
+| — | model patch | `CascadeTwoExpert` wrapper + P3 注入（§4.2；分段方法现成，无需新增接口） | **2Xplat patch（15 号复核通道）** |
 | — | train patch | optimizer/EMA 只覆盖 m2/m3/proj（§4.3） | **2Xplat patch（15 号复核通道）** |
 | — | 新 yaml | `exp448_p8_gpp64_cascade.yaml`：结构段加 cascade 配置（注入点、proj dim），nlayer 2/4/8×3 段；tokenizer 12 通道不变 | media_code |
 | — | **01g gate 同步** | tokenizer 768 断言**不变**（12 通道不动）——渲染图方案的「拦 24 通道」bug **随 (b) 拍板失效**；只需加 cascade yaml 白名单（cascade 段键 + `CascadeTwoExpert` 类名） | media_code |
@@ -162,7 +201,10 @@ forward 内部自动跑三段。
 | B | 级联架构未训练（81 号产物） | 验证「三段部分载 + 投影层随机」本身不引入退化——预期**低于** A（投影层随机、注入扰动），B→C 的爬升弧度是级联有效的第一手证据 |
 | C | 级联训练后 | C10K/C40K/C80K/C120K（17 号同款参数化） |
 
-**横向对比**：E5 C80K vs E4 C80K —— **等效 42 层的并排**，直接检验同事假设。
+**横向对比**：E5 C80K vs E4 C80K —— **「级联 vs 加深」两种扩容路线的并排**，直接检验同事假设。
+（措辞修正 2026-12-15 20:2x：P3 注入下等效深度语义弱于严格 42 层串联——MVP₂/MVP₃ 的
+stage1/2 自算、stage3 融合，前段只提供高层 feature；横向判定仍成立，但不再表述为
+「等效深度相同的并排」。）
 **E4 数字已出（2026-12-15）**：比 E3（B003）**−0.1909dB**（704² self 34 例口径），
 E4 判负归档——「加深」锚点固定在 E3 之下 0.19dB：**E5 打平 E3 即胜 E4，达 +0.3dB 即 cascade 显著优于加深**。
 ⚠️ 变量纯洁性 caveat（已大幅解除）：(b) 下 E5 输入管线与 E3/E4 **完全一致**（只有原图+相机），
@@ -192,7 +234,7 @@ E4 判负归档——「加深」锚点固定在 E3 之下 0.19dB：**E5 打平 
 | R5 变量纯洁性 | (b) 下输入管线与 E3/E4 完全一致（只有原图+相机） | 变量只剩「架构 + 投影层」；剩余 caveat：E4 B004 为 40K vs E5 锚点 80K 的步数差异（§0），报告写明 |
 | R6 E4 未判先开 | ~~E4 还在 40K→120K 途中~~ | **已解除（2026-12-15）** |
 | R7 显存 | 三段 fwd+bwd ≈ **2× 单模型**【推测】（MVP₁ `no_grad` 省 backward 激活） | 14 号冒烟实测定 batch；被迫降到 1 则有效 batch=4、lr 线性缩 5e-6，报告写明与 E3 的 batch 差异 |
-| R8 注入点未验证 | stage3→stage1 后 add 是推荐设计，未实测 | 【待冒烟验证】若退化异常，启用备选注入点（stage2 输入前 / tokenizer 后当额外 token）冒烟对比【待定】 |
+| R8 注入点 | ~~stage3→stage1 后 add 未验证~~ | **已焊死 P3（2026-12-15 20:2x）**：s3 → proj(1024→512) → add 到 stage3 输入，形状已源码核实（(b,1960,·) 完美对齐）；选型与否决论证见 §3.2。残留风险：P3 实际收益未实测，B 点退化幅度待评 |
 | R9 算力墙钟 | ≈ **2.3× s/step**【推测】（fwd×3 + bwd×2） | 120K horizon 不动；C 档早判兜底（C10K/C40K 未现爬升迹象可提前止损）；墙钟 ≈ E3×2.3 |
 
 ## 8. 执行清单 + 一页速查
@@ -234,5 +276,7 @@ E4 判负归档——「加深」锚点固定在 E3 之下 0.19dB：**E5 打平 
 > #6（渲染规模）、#8（训练-渲染同源）**随 (b) 特征级联拍板自动失效**——渲染图整条链路取消、
 > 82 号取消、dataset/tokenizer 不动。#3（01g 拦 24 通道）同步失效（tokenizer 12 通道不变，
 > 768 断言保留）。仍有效的工程约束：#4（2Xplat patch 通道）转移到 model/train patch；
-> #5/#7 已闭合。(b) 新增注意事项：注入点设计【待冒烟验证】（R8）、显存 ≈2×【推测】（R7）、
-> `forward_features` 接口与注入的形状对齐【待写代码时核实】（§4.2）。
+> #5/#7 已闭合。(b) 新增注意事项：显存 ≈2×【推测】（R7，冒烟实测定）。
+> **后续更新（2026-12-15 20:2x）**：注入点已焊死 P3（R8 更新）；形状对齐已源码核实
+> （(b,1960,·) 完美对齐，§4.2）；`forward_features` 接口不需要——现有分段方法
+> （model.py:403-405）直接可用，改动比预想小。
