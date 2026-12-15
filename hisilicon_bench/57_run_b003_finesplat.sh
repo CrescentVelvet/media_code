@@ -5,7 +5,7 @@
 #   **都不用改。** 两条路都不走：
 #   · 不改 `src/commands/inference_finesplat.py` —— 官方入口把 stage-2 refiner、
 #     DA3（1320M / 5GB）与输入=渲染分辨率焊死在一起，B003 三项都不匹配。
-#     本方案用 `57a_b003_finesplat.py` 这个**薄壳**继承官方 `Stage1Model`，
+#     本方案用 `57_b003_finesplat.py` 这个**薄壳**继承官方 `Stage1Model`，
 #     只覆盖 `_build_geometry_modules`（DA3 置 None），其余（归一化 / raymap /
 #     高斯解码 / gsplat 渲染 / PLY 导出）全部调官方实现。
 #   · 不改 `src/configs/DL3DV/eval/6v/posed.yaml` —— B003 是 p8/gpp64/448²，
@@ -95,10 +95,10 @@ SNAP_DIR="$OUT_ROOT/.snap"
 mkdir -p "$SNAP_DIR"
 SNAP="$SNAP_DIR/$(basename "$0").$$"
 cp "$SCRIPT_DIR/$(basename "$0")" "$SNAP"
-cp "$SCRIPT_DIR/57a_b003_finesplat.py" "$SNAP_DIR/57a_b003_finesplat.$$.py"
+cp "$SCRIPT_DIR/57_b003_finesplat.py" "$SNAP_DIR/57_b003_finesplat.$$.py"
 bash -n "$SNAP" || { echo "❌ 快照语法检查失败" >&2; exit 1; }
 
-"$E/bin/python" "$SNAP_DIR/57a_b003_finesplat.$$.py" \
+"$E/bin/python" "$SNAP_DIR/57_b003_finesplat.$$.py" \
     --repo "$REPO" --ckpt "$CKPT" \
     --data-root "$DATA_ROOT" --out "$OUT_ROOT" \
     --label "$LABEL" --in-res "$IN_RES" --tgt-res "$TGT_RES" \

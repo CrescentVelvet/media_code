@@ -1,7 +1,7 @@
 # B003 官方 FineSplat 一键复现说明
 
 > 交付日：2026-12-15。入口：`hisilicon_bench/57_run_b003_finesplat.sh`
-> 配套：`hisilicon_bench/57a_b003_finesplat.py`
+> 配套：`hisilicon_bench/57_b003_finesplat.py`
 > **官方 `C:\code\FineSplat` 一行不改。**
 
 ---
@@ -129,7 +129,7 @@ gcc/g++   ← flashworld  （12.4；系统 13.3 报 unsupported）
 ```
 media_code/hisilicon_bench/
 ├── 57_run_b003_finesplat.sh     ← 一键入口
-└── 57a_b003_finesplat.py        ← 薄壳（唯一需要的 py）
+└── 57_b003_finesplat.py        ← 薄壳（唯一需要的 py）
 ```
 
 **不需要**：`finesplat/70·71·72·73`、2Xplat 仓、任何 patch、`11_known_camera_two_expert.py`、

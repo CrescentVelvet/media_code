@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""57a_b003_finesplat.py —— 在**官方 FineSplat 仓**上跑 B003（448²/p8/gpp64），**官方仓一行不改**。
+"""57_b003_finesplat.py —— 在**官方 FineSplat 仓**上跑 B003（448²/p8/gpp64），**官方仓一行不改**。
 
 ═══════════════════════════════════════════════════════════════════
 为什么能跑（已实测核过，不是推测）
@@ -51,7 +51,7 @@ FineSplat `Stage1Model` 移植的（`dpt_head.py` / `transformer.py` /
    **不能**判断几何作弊（详见 B003_REPRO_HANDOFF.md §6）。
 
 用法：
-  python 57a_b003_finesplat.py --repo /mnt/c/code/FineSplat \\
+  python 57_b003_finesplat.py --repo /mnt/c/code/FineSplat \\
       --ckpt <B003 ckpt> --data-root <海思数据根> --out <输出根>
 
   --cases case1 case6      只跑指定 case（缺省自动扫 case*_nopose_recentered）

@@ -11,7 +11,7 @@
 git clone https://github.com/hyebinny/FineSplat.git ~/FineSplat
 
 # ② 两个文件（放进 media_code/hisilicon_bench/，保持仓库原有目录结构）
-#    57_run_b003_finesplat.sh   57a_b003_finesplat.py
+#    57_run_b003_finesplat.sh   57_b003_finesplat.py
 
 # ③ B003 权重（5.0 GB）放到默认路径，或用 CKPT= 指
 #    默认: /mnt/d/dataset/测试数据/前馈重建训练结果/B003-ABLATION_448_P8_GPP64_e3/ckpt_0000000000080000.pt
@@ -108,7 +108,7 @@ scale_bias = -6.9,  opacity_bias = 4.0,  sh_degree = 1,  opacity_degree = 0
 ```
 hisilicon_bench/
 ├── 57_run_b003_finesplat.sh     ← 一键入口
-├── 57a_b003_finesplat.py        ← 薄壳（唯一需要的 py）
+├── 57_b003_finesplat.py        ← 薄壳（唯一需要的 py）
 ├── B003_README_30SEC.md         ← 本文件（30 秒上手）
 ├── B003_FINESPLAT_ONESHOT.md    ← 详细说明（为什么这么写 / 实测对拍）
 └── B003_REPRO_HANDOFF.md        ← 原 2Xplat 链路交接（43+44 号，可作交叉验证）
