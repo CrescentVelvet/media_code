@@ -78,6 +78,41 @@ E3（lr 1e-5 + warmup 2000 + random target，85K 全程跑完）已闭合（来�
 且 offset 分支的 depth logits 比 MVP 的 xyz 派生更直接。**不需要重新设计机制**，
 重做的是数据管线、评测口径、尺度核算三处血肉。
 
+### 3.1b 设计依据：为什么挂 dist 不挂渲染深度（2026-12-15 同事提醒的核实与回应）
+
+同事提醒「官方默认用渲染深度 depth_pred 做监督不严谨，最好用 MVP 直出深度监督」。
+**核实结论：该前提在 2Xplat 官方代码里不成立**（全部可回原文核对）：
+
+| 核实项 | 结果 | 出处 |
+|---|---|---|
+| 官方 depth 监督 loss | **不存在**，loss 全部基于 RGB 渲染 | `gaussians.py:83` `render_mode="RGB"` 写死 |
+| `depth_pred` 变量 | **零命中** | 全仓 grep |
+| DepthAnything 模块的 `gs_renderer.py`（确有渲染 depth：`render_colors[..., -1]` 取 ED 通道） | **死代码**，`run_renderer` 全仓无调用方 | `depth_anything/da_model/utils/gs_renderer.py:156` |
+
+同事可能指的是 DepthAnything 官方代码或别的仓；但作为**对 E6 实现的预防性提醒**，
+其方向正确——E6 挂点正是 dist（模型直出），不是渲染深度。理论依据：
+
+**渲染深度（ED，expected depth = alpha 加权深度期望 Σ wᵢ·dᵢ）监督的三个问题**：
+
+1. **语义模糊**：半透明区域（边缘、薄结构、透明材质）的 ED 是多个 Gaussian 的加权平均，
+   不对应任何真实表面——监督它让模型学「虚假表面深度」。
+2. **梯度耦合**：ED 的梯度 ∝ alpha 合成权重 wᵢ——opacity 小的 Gaussian 几乎收不到深度
+   梯度；且梯度同时流向 opacity，深度 loss 会推高/压低 opacity，与 RGB loss 的 opacity
+   需求打架。
+3. **收敛冲突**：ED ≈ 真实表面的条件是 alpha 集中（hard alpha），但 RGB loss 不要求
+   hard alpha——两个 loss 在透明区域优化方向冲突。
+
+**直出 dist 监督的三个优势**（E6 挂点，`model.py:557`）：
+
+1. 每个输入像素一个明确的「沿射线距离」承诺，逐像素与 GT 对齐，语义干净；
+2. 梯度直达 depth logits（sigmoid 前），不被 opacity 调制，与 RGB loss 正交；
+3. dist 是逐输入视角的本征几何量，不存在多视角 alpha 合成不一致的问题。
+
+**辩证补充（诚实口径）**：渲染深度监督并非绝对错误——**target 视角没有 dist**
+（dist 只对输入视角有定义），若未来 UE 数据的 target 视角也有 GT 深度，rendered depth
+是 target 视角唯一的监督通道，可作后续增强选项（E6 单变量原则下不做，记入 §9 开放问题）。
+3DGS 领域用 rendered depth + DepthAnything 伪 GT 做 regularization 是主流但更不严谨的做法。
+
 ### 3.2 损失函数与半监督掩码（沿用 DEPTH_EXPERIMENT §4.3 语义）
 
 ```python
@@ -262,6 +297,7 @@ D2 − D1ext < +0.1 dB → 「深度只作正则、不改前向信息量，上�
 | 混合比例未定 | 依赖数据规格 | 数据定后先 1:1 冒烟，超 0.5 dB 阈值降 |
 | **D3 砍掉的遗留风险**（2026-12-14 晚） | D2 阳性 | 归因停留在「depth loss 有用」，**不证明「深度语义有用」**（未排除任意数值正则假说）；需论文级归因时补跑像素置换臂（成本一个臂 120K 步） |
 | **外部对照失效**（2026-12-14 晚加） | D1ext 四项条件不齐（§5） | 判读降级为「D2 vs E3 C80K」，结论保守化；必要时本实验补跑 D1 臂 |
+| **target 视角无监督通道**（2026-12-15 加，开放项） | UE 数据 target 视角也有 GT 深度时 | dist 只对输入视角有定义；target 唯一通道是 rendered depth（ED，语义弱）——列为后续增强选项，E6 单变量原则下不做（§3.1b） |
 
 ---
 
