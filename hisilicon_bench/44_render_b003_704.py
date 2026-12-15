@@ -186,16 +186,18 @@ def main():
     cases = os.environ.get("CASES", "").split()
     ply_map = {}
     if not cases:
-        for p in glob.glob(os.path.join(b003_root, "case*", "b003_*.ply")):
+        # 🔴 glob 前缀按 arm 参数化（2026-12-15 修）：原来写死 "b003_*.ply"，
+        #    B004（label=b004_e4_40k）的 PLY 会 glob 不到。
+        for p in glob.glob(os.path.join(b003_root, "case*", f"{arm}_*.ply")):
             c = case_of(os.path.basename(p))
             if c:
                 ply_map[c] = p
         cases = sorted(ply_map, key=lambda x: int(x[4:]))
     else:
         for c in cases:
-            hits = glob.glob(os.path.join(b003_root, c, "b003_*.ply"))
+            hits = glob.glob(os.path.join(b003_root, c, f"{arm}_*.ply"))
             if not hits:
-                sys.exit(f"❌ {c}: 找不到 PLY（先跑 43_batch_b003.sh）")
+                sys.exit(f"❌ {c}: 找不到 {arm}_*.ply（先跑对应臂的 43 号推理）")
             ply_map[c] = hits[0]
 
     print(f"🚀 [44] B003 PLY → {S}² gsplat 渲染 | {len(cases)} 例")

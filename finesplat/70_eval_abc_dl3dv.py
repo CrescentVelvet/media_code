@@ -485,6 +485,24 @@ def build_model(repo: str, cfg_path: str, ckpt_path: str, in_res: int,
     n_miss = len(missing)
     n_unexp = len(unexpected)
     log(f"    load_state_dict: missing={n_miss} unexpected={n_unexp}")
+    # 🔴 2026-12-15 补（E4 42 层 ckpt 评测引出）：unexpected（ckpt 有、模型没有的键）
+    #    原先**只打印个数不拦** —— 错配 yaml（如基线 14 层 yaml + depth3x 42 层 ckpt）
+    #    时 28 层键被**静默丢弃**，等于用 14 层模型跑 E4 前 14 层权重，
+    #    结果完全错还看似正常。
+    #    合法场景（A 官方 / B 迁移产物 / E3/E4 同结构 ckpt）unexpected 恒为 0，
+    #    非 0 即错配 → 按模块归类打印后硬拦。已知例外用 ABC_ALLOW_UNEXPECTED=1 放行。
+    if unexpected:
+        _unexp_by_mod = {}
+        for k in unexpected:
+            _unexp_by_mod.setdefault(k.split(".", 1)[0], []).append(k)
+        log(f"    ❌ {len(unexpected)} 个 unexpected 键将被静默丢弃（ckpt 与模型结构错配）：")
+        for _m, _ks in sorted(_unexp_by_mod.items(), key=lambda x: -len(x[1]))[:12]:
+            log(f"       {_m:26s} 弃 {len(_ks):4d} 键  例: {_ks[0]}")
+        if os.environ.get("ABC_ALLOW_UNEXPECTED", "0") != "1":
+            raise RuntimeError(
+                f"unexpected={len(unexpected)}：ckpt 与模型结构不匹配（如 42 层 depth3x "
+                f"ckpt 配基线 14 层 yaml）。模块：{sorted(_unexp_by_mod)}。"
+                f"确知要丢弃才设 ABC_ALLOW_UNEXPECTED=1")
     # 🔴 关键键缺失必须报错（否则可能静默用了随机初始化）
     # 🔴 2026-12-12 峰哥报「5K/10K 渲染图**位姿错了**」（40K 正常）。
     #    原白名单只覆盖 3 个模块，而模型有 14 个顶层模块（model.py:363-382）：

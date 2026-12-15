@@ -29,6 +29,16 @@
 #   bash 43_batch_b003.sh                    # 全部 34 例
 #   CASES="case1 case6" bash 43_batch_b003.sh
 #   FORCE=1 bash 43_batch_b003.sh            # 重跑已有结果
+#
+# B004（E4 depth3x 42 层）用法（2026-12-15 加，全部走 override，脚本本体通用）：
+#   CKPT=/mnt/d/dataset/测试数据/前馈重建训练结果/B004-ABLATION_448_P8_GPP64_DEPTH3X/ckpt_0000000000040000.pt \
+#   CONFIG=/mnt/c/code/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth3x.yaml \
+#   OUT_ROOT=/mnt/d/output/results/hisilicon_bench/b004_e4_40k \
+#   LABEL=b004_e4_40k \
+#     bash 43_batch_b003.sh
+#   ⚠️ CONFIG 必须是 depth3x yaml（6/12/24 层）——配基线 14 层 yaml 时
+#   70 号 unexpected 硬门会拦（28 层被静默丢弃，结果完全错）。
+#   渲染：ARM=b004_e4_40k python 44_render_b003_704.py
 set -o pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -56,6 +66,8 @@ OUT_ROOT="${OUT_ROOT:-/mnt/d/output/results/hisilicon_bench/b003}"
 IN_RES="${IN_RES:-448}"
 TGT_RES="${TGT_RES:-704}"
 FORCE="${FORCE:-0}"
+# label 进 metrics 文件名与 PLY 文件名前缀；B004 必须 override（2026-12-15 加）
+LABEL="${LABEL:-b003}"
 
 [ -f "$CKPT" ] || { echo "❌ 缺 ckpt: $CKPT" >&2; exit 1; }
 [ -d "$REPO" ] || { echo "❌ 缺 2Xplat 仓: $REPO" >&2; exit 1; }
@@ -66,7 +78,7 @@ if [ -z "${CASES:-}" ]; then
 fi
 N=$(echo $CASES | wc -w)
 
-echo "🚀 [43] B003 批量推理（2Xplat 链路）| $N 例"
+echo "🚀 [43] B003 批量推理（2Xplat 链路）| $N 例 | label=$LABEL"
 echo "  🏋️ ckpt   : $(basename "$CKPT")"
 echo "  📐 输入 ${IN_RES}² → 渲染 ${TGT_RES}²（与四方榜同分母）"
 echo "  📷 位姿   : cameras_mvp.json（海思端侧）"
@@ -78,7 +90,7 @@ OK=0; SKIP=0; FAIL=0; FAILED=""
 
 for CASE in $CASES; do
     OUT="$OUT_ROOT/$CASE"
-    if [ -f "$OUT/metrics_b003.json" ] && [ "$FORCE" != "1" ]; then
+    if [ -f "$OUT/metrics_${LABEL}.json" ] && [ "$FORCE" != "1" ]; then
         echo "⏭️  [$CASE] 已有结果，跳过"
         SKIP=$((SKIP+1)); continue
     fi
@@ -94,7 +106,7 @@ for CASE in $CASES; do
     fi
     "$E/bin/python" "$MC_DIR/finesplat/72_rebuild_views.py" \
         --repo "$REPO" --config "$CONFIG" \
-        --ckpt "$CKPT" --label b003 \
+        --ckpt "$CKPT" --label "$LABEL" \
         --scenes-glob "$CAM_JSON" \
         --n-scenes 1 \
         --in-res "$IN_RES" --tgt-res "$TGT_RES" \
