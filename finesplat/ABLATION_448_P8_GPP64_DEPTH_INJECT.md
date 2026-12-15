@@ -80,17 +80,19 @@ E3（lr 1e-5 + warmup 2000 + random target，85K 全程跑完）已闭合（来�
 
 ### 3.1b 设计依据：为什么挂 dist 不挂渲染深度（2026-12-15 同事提醒的核实与回应）
 
-同事提醒「官方默认用渲染深度 depth_pred 做监督不严谨，最好用 MVP 直出深度监督」。
-**核实结论：该前提在 2Xplat 官方代码里不成立**（全部可回原文核对）：
+同事提醒「官方默认用渲染深度 depth_pred 做监督不严谨，最好用 MVP 直出深度监督」（同事
+看的应该是 MVP 的 stage1.py 和 loss.py）。**核实结论：该前提在三个仓里都不成立**（2026-12-15
+二轮核实，全部可回原文核对）：
 
-| 核实项 | 结果 | 出处 |
+| 仓 | stage1.py / loss.py 的 depth 用法 | render depth 参与 loss？ |
 |---|---|---|
-| 官方 depth 监督 loss | **不存在**，loss 全部基于 RGB 渲染 | `gaussians.py:83` `render_mode="RGB"` 写死 |
-| `depth_pred` 变量 | **零命中** | 全仓 grep |
-| DepthAnything 模块的 `gs_renderer.py`（确有渲染 depth：`render_colors[..., -1]` 取 ED 通道） | **死代码**，`run_renderer` 全仓无调用方 | `depth_anything/da_model/utils/gs_renderer.py:156` |
+| **2Xplat**（`C:/code/2Xplat`） | model.py:518-557：`depth = torch.split(...)` 直出 logits → `dist = depth.sigmoid()*max_dist`；loss.py 无 depth loss；`depth_pred` 全仓零命中；`gs_renderer.py`（DepthAnything 模块，确有渲染 ED 代码）是**死代码**（`run_renderer` 无调用方，line 156） | ❌ `render_mode="RGB"` 写死（`gaussians.py:83`） |
+| **FineSplat**（`C:/code/FineSplat`） | `src/model/stage1.py:616-638`：**同款直出**（`dist = depth.sigmoid()*max_dist`，2Xplat 的挂点即源于此，model.py:353 注释「(FineSplat stage1.py)」）；`src/model/loss.py` 无 depth loss（line 134 是网络层深度） | ❌ **stage2 用 render depth 做遮挡可见性测试**（depth test：`z_c <= d_render*(1+tol)`，`stage2.py:264-295`）——是**跨视角特征聚合的可见性筛选**，不是 depth 监督 loss |
+| **MVP 官方**（`C:/code/MVP`） | **无 stage1.py**；`model/loss.py` 无 depth loss | ❌ render depth 只在 gsplat 库渲染器能力（`rendering_cuda/.../rendering.py:1857-1872` render_depth_expected/median）与 gsplat 官方示例（`examples/simple_trainer.py`），**不在 MVP 训练链路** |
 
-同事可能指的是 DepthAnything 官方代码或别的仓；但作为**对 E6 实现的预防性提醒**，
-其方向正确——E6 挂点正是 dist（模型直出），不是渲染深度。理论依据：
+**结论**：三个仓都没有 depth 监督 loss；同事看到的「渲染深度参与计算」最接近的真相是
+**FineSplat stage2 的遮挡测试**（用 ED 判可见性，不是 loss）。同事建议的方向（直出深度监督）
+**恰恰是 FineSplat/2Xplat 的官方现状**——E6 挂点与之完全一致。理论依据：
 
 **渲染深度（ED，expected depth = alpha 加权深度期望 Σ wᵢ·dᵢ）监督的三个问题**：
 
