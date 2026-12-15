@@ -99,7 +99,7 @@ token 形状互不相同：s1 per-view 3136 token（56×56，dim1=256）、s2 pe
 |---|---|---|---|
 | P1 同构三注入 | s1→s1、s2→s2、s3→s3 分别 add（同 dim 可零投影） | 零形状问题，最保守 | 「加深」语义弱（DenseNet 式复用，非串联） |
 | P2 额外 token 拼接 | s3 proj→dim1 拼进 stage1 token 序列 | attention 天然支持变长（成本+6%） | 位置编码缺失需设计，语义模糊 |
-| **P3 高层融合注入（焊死）** | s3 → proj(1024→512) → add 到 stage3 输入 | **形状完美**（源/目标都是 (b,1960,…)），语义清晰（底层自算、高层参考） | 等效深度 14+8 弱于严格 42 层串联（措辞已修正） |
+| **P3 高层融合注入（焊死）** | s3 → proj(1024→512) → add 到 stage3 输入 | **形状对齐**（patch 部分源/目标都是 per-view (196,·)×10v；⚠️ 2026-12-15 审查精确化：stage3 输入 x₂ 实为 (b,2000,512) **交错布局含 register** [v_r(4),v_p(196)]×10，注入须 per-view reshape 后 `x₂[:, reg:] += proj`，register 不动——12b 实现如此，不是简单整体 add），语义清晰（底层自算、高层参考） | 等效深度 14+8 弱于严格 42 层串联（措辞已修正） |
 
 推荐当时是「P1+P3 组合冒烟」，峰哥直接拍板 **P3**（2026-12-15 20:2x）。
 
@@ -133,8 +133,11 @@ token 形状互不相同：s1 per-view 3136 token（56×56，dim1=256）、s2 pe
   （`_stage3_global_cross_view` 返回，model.py:468-483，进 dpt_head 前，信息最全、含几何——
   dist 回归的输入）→ `proj Linear(1024→512, bias=False)` → **add 残差注入下一段 stage3 输入**
   （`_stage2_...` 输出 x，model.py:464-466，merge_block2 后、`_stage3_global_cross_view` 调用前）。
-  **形状论证（已核实，非推测）**：源 (b, 1960, 1024)，目标 (b, 1960, 512)——token 数与布局
-  完全一致（都是 global 混合 v×196），只差 dim，一个投影解决。两级分工：MVP₂/MVP₃ 的
+  **形状论证（源码核实，2026-12-15 审查精确化）**：源 m1_s3 是 per-view (b×v, 196, 1024)
+  不含 register（`_stage3_global_cross_view` 返回 `x[:, reg:]`，model.py:483）；目标 x₂ 是
+  (b, v×200, 512) **交错布局含 register** [v_r(4), v_p(196)]×10。patch 部分 token 数与布局
+  per-view 对齐（196×10v），只差 dim，一个投影解决；**register 不注入**（精确实现：
+  per-view reshape 后 `x₂[:, reg:] += proj`，12b `_inject`）。两级分工：MVP₂/MVP₃ 的
   stage1/stage2 自己从原图提取底层/中层特征，stage3 融合时参考前段高层理解。
 - **投影层**：`nn.Linear(1024, 512, bias=False)` ×2（proj12/proj23）。全新随机初始化。
   81 号自检要求：非零、非单位阵、全部有限。
@@ -150,8 +153,8 @@ token 形状互不相同：s1 per-view 3136 token（56×56，dim1=256）、s2 pe
 | 改动 | 位置 | 说明 |
 |---|---|---|
 | 暴露中间 feature 接口 | `model.py` TwoExpertModel | 现有 forward 已是分段方法（`_stage1_tokenize_and_encode` / `_stage2_cross_view_and_downsample` / `_stage3_global_cross_view`，model.py:403-405），wrapper 直接分段调用即可拿到 s3 feature（`x[:, num_register:]`，model.py:483）与 stage3 输入 x——**不需要新增 forward_features 接口**，改动比预想小 |
-| `CascadeTwoExpert` wrapper | `model.py` 新增类 | 持有 m1/m2/m3 三个 `KnownCameraTwoExpert` + proj12/proj23；`m1.requires_grad_(False)` 且 forward 包 `torch.no_grad`；forward 顺序：m1 跑三段拿 m1_s3 → m2 跑 `_stage1`+`_stage2` 得 x₂ → `x₂ += proj12(m1_s3)` → m2 跑 `_stage3`+decode 拿 m2_s3 → m3 同理 `x₃ += proj23(m2_s3)` → m3 完整出高斯 |
-| 注入实现 | wrapper forward 内 | `x₂ = x₂ + proj12(m1_s3)`——残差 add，**形状已核实（非待核实）**：源 (b,1960,1024) → proj → (b,1960,512)，与 x₂ 逐元素对齐，无需 reshape |
+| `CascadeTwoExpert` wrapper | `model.py` 新增类 | 持有 m1/m2/m3 三个 `KnownCameraTwoExpert` + proj12/proj23；`m1.requires_grad_(False)` 且 forward 包 `torch.no_grad`；forward 顺序：m1 跑三段拿 m1_s3（no_grad）→ m2 跑 `_stage1`+`_stage2` 得 x₂ → 注入 `x₂[:, reg:] += proj12(m1_s3)` → m2 跑 `_stage3` 拿 m2_s3（**不 decode**——decode 三件套冻结，§4.3）→ m3 同理 `x₃[:, reg:] += proj23(m2_s3)` → m3 完整三段 + `_decode_gaussians` 出高斯算 loss |
+| 注入实现 | wrapper forward 内 | **残差 add（2026-12-15 审查精确化）**：x₂ 是 (b, v×200, 512) **交错布局** [v_r(4), v_p(196)]×10（register 40 个 token 含在其中）；m1_s3 是 per-view (b×v, 196, 1024) 不含 register（`_stage3_global_cross_view` 返回 `x[:, reg:]`，model.py:483）。精确实现：x₂ per-view reshape `(b,v,l,d)` → `x₂[:, reg:] += proj12(m1_s3)` → reshape 回 (b, v×200, d)——**register 不注入、patch 部分 per-view 对齐**（12b `_inject`，自检冒烟验证 register 不动、patch 逐位对齐） |
 
 ⚠️ **tokenizer/dataset 完全不动**（12 通道不变、输入只有原图+相机）——这是 (b) 相对
 渲染图方案的最大工程优势：评测链路（70/72/43/44 号）输入也不用加任何东西，
@@ -173,7 +176,7 @@ forward 内部自动跑三段。
 
 | 部分 | 来源 | 自检 |
 |---|---|---|
-| m1 | **E3 C80K**（`4gpu_b2_e3/ckpt_formal/step_...80000.pt`，ema 键） | 逐位 `torch.equal` |
+| m1 | **E3 C80K**（`4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt`，ema 键；⚠️ 命名是 `ckpt_{step:016}.pt`——training_utils.py:250，README ① 曾误写 step_* 已修） | 逐位 `torch.equal` |
 | m2 / m3 | 14 层迁移产物（`stage1_448_p8_gpp64.pt`，E3 同起点） | 逐位 `torch.equal` |
 | proj12 / proj23 | 随机初始化 `nn.Linear(1024, 512, bias=False)`（dim3→dim2，P3 形状论证） | 非零、非单位阵、全部有限 |
 | missing 集合 | == {`proj12.*`, `proj23.*`} 精确匹配 | 硬门 |
@@ -236,7 +239,7 @@ E4 判负归档——「加深」锚点固定在 E3 之下 0.19dB：**E5 打平 
 | R5 变量纯洁性 | (b) 下输入管线与 E3/E4 完全一致（只有原图+相机） | 变量只剩「架构 + 投影层」；剩余 caveat：E4 B004 为 40K vs E5 锚点 80K 的步数差异（§0），报告写明 |
 | R6 E4 未判先开 | ~~E4 还在 40K→120K 途中~~ | **已解除（2026-12-15）** |
 | R7 显存 | 三段 fwd+bwd ≈ **2× 单模型**【推测】（MVP₁ `no_grad` 省 backward 激活） | 14 号冒烟实测定 batch；被迫降到 1 则有效 batch=4、lr 线性缩 5e-6，报告写明与 E3 的 batch 差异 |
-| R8 注入点 | ~~stage3→stage1 后 add 未验证~~ | **已焊死 P3（2026-12-15 20:2x）**：s3 → proj(1024→512) → add 到 stage3 输入，形状已源码核实（(b,1960,·) 完美对齐）；选型与否决论证见 §3.2。残留风险：P3 实际收益未实测，B 点退化幅度待评 |
+| R8 注入点 | ~~stage3→stage1 后 add 未验证~~ | **已焊死 P3（2026-12-15 20:2x）**：s3 → proj(1024→512) → add 到 stage3 输入 patch 部分（register 不动、per-view reshape 对齐，12b `_inject` 自检冒烟验证）；选型与否决论证见 §3.2。残留风险：P3 实际收益未实测，B 点退化幅度待评 |
 | R9 算力墙钟 | ≈ **2.3× s/step**【推测】（fwd×3 + bwd×2） | 120K horizon 不动；C 档早判兜底（C10K/C40K 未现爬升迹象可提前止损）；墙钟 ≈ E3×2.3 |
 
 ## 8. 执行清单 + 一页速查
@@ -281,5 +284,15 @@ E4 判负归档——「加深」锚点固定在 E3 之下 0.19dB：**E5 打平 
 > 768 断言保留）。仍有效的工程约束：#4（2Xplat patch 通道）转移到 model/train patch；
 > #5/#7 已闭合。(b) 新增注意事项：显存 ≈2×【推测】（R7，冒烟实测定）。
 > **后续更新（2026-12-15 20:2x）**：注入点已焊死 P3（R8 更新）；形状对齐已源码核实
-> （(b,1960,·) 完美对齐，§4.2）；`forward_features` 接口不需要——现有分段方法
-> （model.py:403-405）直接可用，改动比预想小。
+> （per-view patch 对齐 + register 不动，§4.2）；`forward_features` 接口不需要——现有
+> 分段方法（model.py:403-405）直接可用，改动比预想小。
+
+> **训练前审查（2026-12-15 21:0x，峰哥要求「审查一下是否有 bug」第二轮）**——三项新增
+> 发现全部修复：
+>
+> | # | 级别 | bug | 证据 | 处置 |
+> |---|---|---|---|---|
+> | 9 | 🔴 **致命** | `CascadeTwoExpert` 缺 `load_ckpt`：官方 `train.py:39` 调 `model.load_ckpt(config.model.mvp_weights_path)` 灌初始权重，wrapper 是独立 nn.Module 不继承 `TwoExpertModel`（model.py:1241） | E5 启动即 AttributeError | 已修：12b 加 `load_ckpt`（镜像官方 + missing/unexpected 打印），自检冒烟覆盖文件+目录分支 ✅。resume 走 `training_utils.load_checkpoint`（`model.load_state_dict`，nn.Module 自带）不受影响 ✅ |
+> | 10 | 🔴 **评测阻断** | 70 号 `build_model` line 407 注册器写死 12 号 + line 426 `class_name=dotted` 强行覆写 | 评 Cascade ckpt 构造 14 层 KC，602 个 m1./m2./m3. 键全 unexpected 被硬门拦 | 已修：70 号按 `is_a` + env `HISI_B200_ENTRY=cascade` 选注册器（A 点恒 KC、B/C 按 env），四组合逻辑验证 ✅；17/43 号头部补 E5/B005 用法 |
+> | 11 | 🟡 命名错误 | README ① `--m1-src .../step_0000000000080000.pt` | 官方 `save_checkpoint` 命名是 `ckpt_{step:016}.pt`（training_utils.py:250）——黄区跑 81 号会 FileNotFoundError | 已修（README ① + CASCADE.md §4.4） |
+> | 12 | 🟡 文档-实现不一致 | §3.2/§4.2 的注入描述「(b,1960,·) 完美对齐、无需 reshape」 | stage3 输入 x₂ 实为 (b,2000,512) **交错布局含 register** [v_r(4),v_p(196)]×10，直接整体 add 会错位；12b `_inject` 用 per-view reshape + register 不动已正确处理 | 文档 5 处表述已精确化（§3.2 两处、§4.2、R8、§9 尾注） |

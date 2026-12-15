@@ -403,8 +403,21 @@ def build_model(repo: str, cfg_path: str, ckpt_path: str, in_res: int,
         sys.path.insert(0, repo)
     os.chdir(repo)
 
-    # 薄壳注册（否则 class_name 取不到动态生成的类）
-    reg_path = os.path.join(SCRIPT_DIR, "12_register_known_camera_model.py")
+    # 薄壳注册（否则 class_name 取不到动态生成的类）。
+    # 🔴 2026-12-15 审查修（E5 评测阻断）：原先注册器写死 12 号，class_name 恒被
+    #    覆写成 KC —— E5 的 Cascade ckpt 会被构造为 14 层 KC，602 个 m1./m2./m3.
+    #    键全部 unexpected 被硬门拦，E5 训完无法评测。
+    #    改为按点选注册器：
+    #      A 点（is_a，官方 ckpt 键无前缀）→ 恒用 12 号 KC（Cascade 会全 missing）
+    #      B/C 点 → env HISI_B200_ENTRY=cascade 时用 12b（Cascade），否则 12 号
+    #    12b.register 内部已调 12 号 register（KC 共存注册），相互不覆盖。
+    _entry = os.environ.get("HISI_B200_ENTRY", "")
+    if is_a:
+        _reg_file = "12_register_known_camera_model.py"
+    else:
+        _reg_file = ("12b_register_cascade_model.py" if _entry == "cascade"
+                     else "12_register_known_camera_model.py")
+    reg_path = os.path.join(SCRIPT_DIR, _reg_file)
     import importlib.util
     spec = importlib.util.spec_from_file_location("_exp448_reg", reg_path)
     reg = importlib.util.module_from_spec(spec)

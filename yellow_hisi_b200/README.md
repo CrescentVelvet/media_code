@@ -307,8 +307,9 @@ cd ~/w00950754/media_code/yellow_hisi_b200
 source ~/miniconda3/etc/profile.d/conda.sh && conda activate finesplat
 
 # ① E5 初始 ckpt：三段部分载（m1=E3 C80K、m2/m3=迁移产物、proj 随机）
+#    ⚠️ 官方 ckpt 命名是 ckpt_{step:016}.pt（training_utils.py:250），不是 step_*
 python ../finesplat/81_cascade_init_ckpt.py \
-  --m1-src ~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/step_0000000000080000.pt \
+  --m1-src ~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt \
   --m23-src ~/w00950754/model/exp448/stage1_448_p8_gpp64.pt \
   --dst ~/w00950754/model/exp448/stage1_448_p8_gpp64_cascade.pt \
   --seed 777 --verify
@@ -338,7 +339,12 @@ HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e5 \
   bash 15_formal_85k.sh
 
 # ⑤ 曲线与评测（17 号 ABC_CKPT_DIR 指 E5 目录；主点 C80K + C120K 观察加深收敛形态）
+#    🔴 必须带 HISI_B200_ENTRY=cascade：70 号按它选 12b 注册器（Cascade），
+#    否则构造 14 层 KC 被 unexpected 硬门拦；A 点（官方 ckpt）恒用 KC 不受影响。
+#    ⚠️ B 点地址换成 81 产物（cascade 未训练，方案 §5 的 B 点定义）：
 bash 16_plot_curve.sh
+HISI_B200_ENTRY=cascade \
+ABC_CKPT_B=~/w00950754/model/exp448/stage1_448_p8_gpp64_cascade.pt \
 ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e5/ckpt_formal \
 ABC_STEPS=10000,40000,80000,120000 bash 17_eval_abc.sh
 ```

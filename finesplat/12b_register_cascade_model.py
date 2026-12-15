@@ -168,6 +168,48 @@ def _make_cascade_class(KC):
                 out["gaussians"] = gaussians
             return out
 
+        def load_ckpt(self, load_path):
+            """🔴 必需方法（2026-12-15 审查补）：官方 train.py:39 调
+            `model.load_ckpt(config.model.mvp_weights_path)` 灌初始权重——
+            wrapper 是独立 nn.Module 不继承 TwoExpertModel，缺此方法则
+            E5 训练启动即 AttributeError。
+
+            镜像 TwoExpertModel.load_ckpt（model.py:1241-1271）：
+            目录则取字典序最新的 .pt；读 checkpoint["ema"]；strict=False。
+            ⚠️ strict=False 会静默掩盖意外 missing——81 号产物应
+            missing==unexpected==0，非零即异常，打印出来供排查。
+            resume 走的是 training_utils.load_checkpoint（model.load_state_dict，
+            nn.Module 自带），不经过本方法，不受影响。
+            """
+            import os
+            import torch
+
+            if os.path.isdir(load_path):
+                ckpt_names = sorted(f for f in os.listdir(load_path)
+                                    if f.endswith(".pt"))
+                ckpt_path = os.path.join(load_path, ckpt_names[-1])
+            else:
+                ckpt_path = load_path
+            try:
+                checkpoint = torch.load(ckpt_path, map_location="cpu",
+                                        weights_only=True)
+            except Exception:
+                import traceback
+                traceback.print_exc()
+                print(f"Failed to load {ckpt_path}")
+                return None
+            result = self.load_state_dict(checkpoint["ema"], strict=False)
+            n_miss = len(result.missing_keys)
+            n_unexp = len(result.unexpected_keys)
+            print(f"Loaded cascade checkpoint {ckpt_path}: "
+                  f"missing={n_miss} unexpected={n_unexp}")
+            if n_miss or n_unexp:
+                # 与 81 号自检同款口径：81 产物应 0/0，非零打印键供排查（不拦——
+                # 官方 load_ckpt 对 DA3 等额外键本就宽松，拦了会破坏兼容）
+                print(f"  ⚠️ missing 样例: {result.missing_keys[:5]}")
+                print(f"  ⚠️ unexpected 样例: {result.unexpected_keys[:5]}")
+            return 0
+
     CascadeTwoExpert._inject = staticmethod(_inject)  # 自检冒烟用
     return CascadeTwoExpert
 
@@ -266,6 +308,21 @@ def _selfcheck(repo: str, cfg_path: str) -> int:
     pj = inject.detach().reshape(2, 10, 196, 512)
     assert torch.equal(xr[:, :, 4:], pj), "patch 部分未逐位对齐 proj 输出"
     print("  ✅ 注入形状冒烟通过（register 不动、patch 逐位对齐 proj 输出）")
+
+    # ── load_ckpt 冒烟（2026-12-15 审查补）──
+    # 官方 train.py:39 调 model.load_ckpt(mvp_weights_path) 灌初始权重——
+    # 自检必须覆盖这条路径，否则 E5 启动即 AttributeError 的回归无法发现。
+    print("  load_ckpt 冒烟：保存 {\"ema\": state_dict} 临时 ckpt 后加载…")
+    import tempfile
+    tmp_dir = tempfile.mkdtemp(prefix="cascade_selfcheck_")
+    ck_path = os.path.join(tmp_dir, "ckpt_0000000000000000.pt")
+    torch.save({"ema": m.state_dict()}, ck_path)
+    rc = m.load_ckpt(ck_path)
+    assert rc == 0, f"load_ckpt 返回 {rc}（期望 0）"
+    # 目录分支：目录取字典序最新 .pt
+    rc_dir = m.load_ckpt(tmp_dir)
+    assert rc_dir == 0, f"load_ckpt 目录分支返回 {rc_dir}（期望 0）"
+    print("  ✅ load_ckpt 冒烟通过（文件分支 + 目录分支）")
 
     print("🎉 12b 自检全过。class_name: "
           f"{ENTRY_MODULE}.{ENTRY_CLASS}")

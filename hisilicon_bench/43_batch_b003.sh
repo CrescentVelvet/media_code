@@ -38,6 +38,18 @@
 #     bash 43_batch_b003.sh
 #   ⚠️ CONFIG 必须是 depth3x yaml（6/12/24 层）——配基线 14 层 yaml 时
 #   70 号 unexpected 硬门会拦（28 层被静默丢弃，结果完全错）。
+#
+# B005（E5 cascade 三级联）用法（2026-12-15 加，全部走 override，脚本本体通用）：
+#   🔴 必须带 HISI_B200_ENTRY=cascade —— 70 号按它选 12b 注册器构造 Cascade 模型；
+#   不带则构造 14 层 KC，602 个 m1./m2./m3. 键全 unexpected 被硬门拦（结果完全错）。
+#   CKPT=<20 号导出的 E5 瘦身 pt 绝对路径> \
+#   CONFIG=/mnt/c/code/media_code/finesplat/configs/stage1/exp448_p8_gpp64_cascade.yaml \
+#   OUT_ROOT=/mnt/d/output/results/hisilicon_bench/b005_e5_<step>k \
+#   LABEL=b005_e5_<step>k \
+#   HISI_B200_ENTRY=cascade \
+#     bash 43_batch_b003.sh
+#   ⚠️ CONFIG 必须是 cascade yaml（nlayer 2/4/8 + cascade 段）——配基线/depth3x yaml
+#   都会被 70 号硬门拦（键集合对不上）。
 #   渲染：ARM=b004_e4_40k python 44_render_b003_704.py
 set -o pipefail
 
