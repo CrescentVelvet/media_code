@@ -4,7 +4,7 @@
 
 ---
 
-## 1. 前置（一次性，约 20 分钟）
+## 1. 前置（一次性）
 
 ```bash
 # ① 官方 FineSplat 仓（**不要改它**，脚本会检查你有没有偷偷改）
@@ -20,13 +20,22 @@ git clone https://github.com/hyebinny/FineSplat.git ~/FineSplat
 #    默认: /mnt/d/dataset/测试数据/海思端侧重建拍摄数据v2
 ```
 
-**环境**（脚本开头会自己检查，缺什么会直接告诉你）：
+### 环境：你自己的 finesplat env 就够（**单 env，已实测**）
 
 ```bash
-python    ← conda env finesplat
-CUDA_HOME ← conda env vggt_human   # finesplat 缺 cuda_runtime_api.h
-gcc/g++   ← conda env flashworld   # 必须 12.4，系统 13.3 报 unsupported
+CONDA_ENV=finesplat bash 57_run_b003_finesplat.sh
 ```
+
+**不需要另外配 env。** 脚本会自动探测 CUDA 头文件位置并补进 `CPATH`——这是单 env
+唯一需要额外处理的一点（原因见 §6）。实测与旧版三 env 混搭**逐位一致**（case1 都是 28.5241）。
+
+需要满足的只有：
+
+- env 里能 `import torch / gsplat / lpips / skimage / imageio`
+- env 里有 CUDA 头文件（`cuda_runtime_api.h`，conda 装 cuda-toolkit 或 pip nvidia wheel 都算）
+- 首次运行会 JIT 编译 gsplat，**约 2～3 分钟**（3090 实测 132 秒），之后有缓存
+
+env 名不是 `finesplat` 就用 `CONDA_ENV=<你的env名>`，或 `FINESPLAT_ENV=<env绝对路径>`。
 
 ---
 
@@ -57,7 +66,7 @@ cameras_mvp.json 位姿 / 仅 Stage-1 / 白底合成 / 整图 PSNR 无 mask
 
 ## 4. ⚠️ 只用于 B003，不要拿去跑 B004 / B005
 
-本脚本的配置（`57a` 里的 `MODEL_CFG`）**是为 B003 的权重形状写死的**：
+本脚本的配置（`57` 里的 `MODEL_CFG`）**是为 B003 的权重形状写死的**：
 
 ```
 patch_size = 8,  gaussians_per_patch = 64   →  image_tokenizer (256,768) / gaussian_decoder (1472,1024)
@@ -85,7 +94,7 @@ scale_bias = -6.9,  opacity_bias = 4.0,  sh_degree = 1,  opacity_degree = 0
 2. 输入分辨率 = 渲染分辨率 —— B003 要 448 输入 / **704 渲染**（与四方榜同分母）
 3. 无条件构造 DA3（1320M / 5GB）—— 已知相机下它的输出被整个丢弃
 
-所以 `57a` 用**薄壳**：继承官方 `Stage1Model`，只覆盖 `_build_geometry_modules`（DA3 置 None），
+所以 `57` 用**薄壳**：继承官方 `Stage1Model`，只覆盖 `_build_geometry_modules`（DA3 置 None），
 归一化 / raymap / 高斯解码 / gsplat 渲染 / PLY 导出**全部调官方实现**。
 
 **官方仓一行不改** —— 脚本开头会断言内容与 HEAD 一致。
@@ -96,8 +105,11 @@ scale_bias = -6.9,  opacity_bias = 4.0,  sh_degree = 1,  opacity_degree = 0
 
 | 症状 | 真因 | 正解 |
 |---|---|---|
-| `ImportError: cannot import name 'csrc' from 'gsplat'` | `CUDA_HOME` 指到缺头文件的 env | 用 vggt_human 的 |
-| 编译报 `unsupported` | 系统 gcc 13.3 | 用 flashworld 的 12.4 |
+| `fatal error: cuda_runtime_api.h: No such file` | conda env 的头文件在 `targets/x86_64-linux/include`，不在 `$CUDA_HOME/include`；torch 的 cpp_extension 只会加 `-isystem $CUDA_HOME/include` | 脚本已自动补 `CPATH`，正常不会遇到 |
+| `sh: 1: cicc: not found` | 把 `CUDA_HOME` 指到了 `targets/x86_64-linux` —— 那里的 `bin/nvcc` 只是指向 env 根的**软链**，nvcc 会在错误位置找 `cicc`（实际在 env 根的 `nvvm/bin/`） | 脚本已强制 `CUDA_HOME` 取 env 根，正常不会遇到 |
+| `ImportError: cannot import name 'csrc' from 'gsplat'` | `CUDA_HOME` 缺头文件，gsplat JIT 失败但报错极具误导性 | 脚本已自动探测；仍失败就 `CUDA_HOME=/path/to/cuda` 手动指 |
+| 编译报 `unsupported` | 系统 gcc 版本 nvcc 不支持 | `CC=/path/gcc-12 CXX=/path/g++-12 bash 57_...sh`（脚本默认不覆盖 CC/CXX） |
+| 首次运行卡住几分钟 | gsplat JIT 编译，3090 约 132 秒，**正常** | 等它；之后有缓存 |
 | `git status` 报 117 个文件被改 | Windows `autocrlf=true`，WSL 按 LF 比较，**纯换行不是真改动** | 忽略；脚本用 `autocrlf=true` 判干净 |
 | 数字偏低且无报错 | `--tgt-res` 被改成 448 | 保持 704 |
 

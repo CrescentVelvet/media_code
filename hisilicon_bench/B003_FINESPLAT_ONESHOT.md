@@ -47,7 +47,7 @@ image_tokenizer.1.weight    (256, 768)  = 12 × 8²  ← patch_size 8
 gaussian_decoder.1.weight  (1472, 1024) = 64 × 23  ← gaussians_per_patch 64
 ```
 
-配置直接写在 `57a` 的 `MODEL_CFG` 里（注释标了每项为什么是这个值）。
+配置直接写在 `57` 的 `MODEL_CFG` 里（注释标了每项为什么是这个值）。
 **不从 yaml 读反而更安全** —— 改错 yaml 不会有任何报错，只会静默出坏数字。
 
 ---
@@ -77,19 +77,33 @@ B003 `ema` 的 229 个键，模块名与形状全部对齐，**`missing=0`**。�
 
 ---
 
-## 3. 环境
+## 3. 环境：单 env 即可（已实测，与三 env 混搭逐位一致）
 
-与 `B003_REPRO_HANDOFF.md` §3 完全相同（三个 env 混搭，无单一 env 能满足）：
+**同事配好的官方 finesplat env 直接可用，不需要另外两个 env。**
 
-```bash
-python    ← finesplat   （gsplat / lpips / skimage / imageio）
-CUDA_HOME ← vggt_human  （finesplat 缺 include/cuda_runtime_api.h）
-gcc/g++   ← flashworld  （12.4；系统 13.3 报 unsupported）
-```
+实测（2026-12-15，WSL/3090）：单 finesplat env 冷启动（gsplat 从零 JIT 编译 132 秒）
+跑出 case1 = **28.5241**，与三 env 混搭**逐位一致**。
 
-`CUDA_HOME` 指错时 gsplat JIT 失败，报错伪装成
-`ImportError: cannot import name 'csrc' from 'gsplat'` —— 与真因毫无相似。
-57 号脚本开头有前置断言，不用自己判断。
+脚本自动处理唯一的一个坑：**conda env 的 CUDA 头文件位置**。
+
+| 布局 | 头文件在哪 | 脚本怎么处理 |
+|---|---|---|
+| pip 装 cuda-toolkit（旧） | `$E/include` | 直接用 |
+| conda 装 cuda-toolkit | `$E/targets/x86_64-linux/include` | 补进 `CPATH` |
+| pip `nvidia-cuda-runtime` wheel | `site-packages/nvidia/cuda_runtime/include` | 补进 `CPATH` |
+
+**两个必须分开的点（都实测踩过）：**
+
+1. `CUDA_HOME` **必须指 env 根**，不能指 `targets/x86_64-linux`。后者虽然有
+   `bin/nvcc`，但那只是指向 env 根的**软链**（`-> ../../../bin/nvcc`），nvcc 会去
+   `$CUDA_HOME/nvvm/bin` 找 `cicc`（实际在 env 根的 `nvvm/bin/`）→
+   `sh: 1: cicc: not found`。
+2. include 独立探测后补 `CPATH`。因为 torch 的 cpp_extension 只加
+   `-isystem $CUDA_HOME/include`，头文件不在那里就报
+   `fatal error: cuda_runtime_api.h: No such file or directory`。
+
+`CUDA_HOME` / `CC` / `CXX` 都可用环境变量覆盖；脚本默认**不覆盖 CC/CXX**，
+只有 nvcc 报 `unsupported` 时才需要指一个 gcc 12.x。
 
 ---
 
@@ -144,5 +158,7 @@ media_code/hisilicon_bench/
 | 症状 | 根因 | 正解 |
 |---|---|---|
 | `git status` 报 **117 个文件被改** | Windows 侧 `core.autocrlf=true` → checkout 成 CRLF，WSL 侧按 LF 比较；`update-index --refresh` 无效（stat 缓存不共享） | 判干净用 `git -c core.autocrlf=true diff --quiet HEAD --`；57 号已内置 |
-| `import torch` 缺失 | 薄壳函数内按需 import，入口未提前 import | 57a 的 `__main__` 已补 |
-| 官方入口报 stage-2 权重缺失 | `load_finesplat` 无条件挂 PTv3 refiner | 走 57a，不走官方入口 |
+| `import torch` 缺失 | 薄壳函数内按需 import，入口未提前 import | 57 的 `__main__` 已补 |
+| 官方入口报 stage-2 权重缺失 | `load_finesplat` 无条件挂 PTv3 refiner | 走 57，不走官方入口 |
+| `fatal error: cuda_runtime_api.h` | conda env 头文件在 `targets/x86_64-linux/include`，torch 只加 `-isystem $CUDA_HOME/include` | 脚本自动补 `CPATH`（见 §3） |
+| `sh: 1: cicc: not found` | `CUDA_HOME` 指到了 `targets/x86_64-linux`（那里的 nvcc 是软链，cicc 在 env 根 `nvvm/bin/`） | 脚本强制 `CUDA_HOME` 取 env 根（见 §3） |
