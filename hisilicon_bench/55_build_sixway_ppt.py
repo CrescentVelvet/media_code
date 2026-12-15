@@ -200,24 +200,44 @@ def build_flops(fl, stats):
         "                    " + _cell(t, "#FFFFFF", True, "#1E4FA8")
         for t in HEAD) + "\n                ]"
 
-    # 行序：按 GFLOPs 升序，让「谁省谁贵」一眼可读；B001 是基准单独标绿
-    rows_sorted = sorted(fl["results"], key=lambda r: r["gflops"])
+    # ── 行序：**按时间顺序**（2026-12-15 峰哥要求，不要按 GFLOPs 排）
+    # 按算力排的问题是「224² 原版 → 448² 对照 → B003 → B001 → B002」这个顺序
+    # 读不出演进关系，读者要自己去找哪行是哪一代。按时间/演进顺序排后，
+    # 与 PPT 其它页（视频页、卡片页的 hisi→fs224→fs448→b002→b003→b004）一致，
+    # 跨页对照不用重新找位置。
+    # 顺序：海思竞品 → 官方原版(224) → B001(448) → B002(896) → B003 → B004
+    #      → 人工对照组 p8/gpp16 单独放最后（它不在时间线上，只为解释 B003 而设）
+    ORDER = ["p4g4_224", "p4g4_448", "p4g4_896", "p8g64_448", "d3x_p8g64_448"]
+    CONTROL = "p8g16_448"
+    _by_label = {r["label"]: r for r in fl["results"]}
+    rows_sorted = [_by_label[k] for k in ORDER if k in _by_label]
+    # 对照组排最后；缺它不致命（老 json 可能没有）
+    if CONTROL in _by_label:
+        rows_sorted.append(_by_label[CONTROL])
+    _missing = [k for k in ORDER if k not in _by_label]
+    if _missing:
+        raise SystemExit(f"❌ flops_patch_gpp.json 缺 { _missing } —— 先重跑 51_run_flops.sh")
+
     body_rows = [head]
     for r in rows_sorted:
         is_b3 = r["label"] == "p8g64_448"
         is_b1 = r["label"] == "p4g4_448"
         is_b2 = r["label"] == "p4g4_896"
         is_b4 = r["label"] == "d3x_p8g64_448"
+        is_ctrl = r["label"] == CONTROL
         bg = ("#E8F8F9" if is_b4 else "#F6F1FB" if is_b3
               else "#EFF8F2" if is_b1 else "#FDF6EB" if is_b2 else None)
         col = ("#14A0A8" if is_b4 else "#8E44AD" if is_b3
-               else "#1E965A" if is_b1 else "#A8651A" if is_b2 else "#1A2230")
+               else "#1E965A" if is_b1 else "#A8651A" if is_b2
+               else "#8B97A8" if is_ctrl else "#1A2230")
         bold = is_b3 or is_b1 or is_b2 or is_b4
         name = f"{r['note'].split('（')[0]}（{r['in_res']}²）"
         if is_b3:
             name += " ★"
         if is_b4:
             name += " ▲"
+        if is_ctrl:
+            name += "（人工对照）"
         rel = r["gflops"] / b1["gflops"] * 100.0
         cells = [
             _cell(name, col, bold, bg),
@@ -233,7 +253,7 @@ def build_flops(fl, stats):
         body_rows.append("[\n" + ",\n".join("                    " + c for c in cells) + "\n                ]")
 
     # ── 海思竞品行：只有产物 PLY、无推理代码 → FLOPs/参数量不可测
-    # 🔴 绝不能留空或瞎填：海思高斯数 1,240,064 = 2¹⁰×7×173，**不能被 10 整除**，
+    # 🔴 绝不能留空或瞎填：海思高斯数 1,240,064 = 2^10 × 7 × 173，**不能被 10 整除**，
     #    反推不出 patch/gpp 结构；它的 PLY 是 SH degree 3（45 个 f_rest），
     #    与 FineSplat 系的 degree 1（9 个）也不同 —— 渲染侧更贵，但推理 FLOPs 无从测起。
     hisi_g = stats["n_gaussians"]["hisi"]
@@ -248,7 +268,9 @@ def build_flops(fl, stats):
         _cell("不可测", "#8B97A8", False, "#FDF2F2"),
         _cell("—", "#8B97A8", False, "#FDF2F2"),
     ]
-    body_rows.append("[\n" + ",\n".join("                    " + c for c in hisi_cells) + "\n                ]")
+    # 🔴 海思在时间线上是起点（竞品基准），**插到表头之后第一行**，
+    #    不能追加到末尾（那样时间线就断了）。
+    body_rows.insert(1, "[\n" + ",\n".join("                    " + c for c in hisi_cells) + "\n                ]")
     cells_js = ",\n                ".join(body_rows)
 
     return f'''<Slide style={{{{ width: 1280, height: 720, background: '#FFFFFF', padding: 0, position: 'relative' }}}}>
@@ -256,7 +278,7 @@ def build_flops(fl, stats):
     <Box style={{{{ position: 'absolute', top: 26, left: 60, width: 1160 }}}}>
         <Text style={{{{ fontSize: 28, fontWeight: 'bold', color: '#1A2230' }}}}>计算量：B003 省 79%，B004 depth3x 比 B003 贵 {d3x_flops_ratio:.2f}×</Text>
         <Box style={{{{ width: 88, height: 4, background: '#1E4FA8', marginTop: 10 }}}} />
-        <Text style={{{{ fontSize: 15, color: '#4A5568', marginTop: 12 }}}}>同一 2Xplat 架构内只改 patch/gpp/输入分辨率 · 前向 10 视角 · 参数量几乎不变（{param_ratio:.1f}%）· 按 GFLOPs 升序</Text>
+        <Text style={{{{ fontSize: 15, color: '#4A5568', marginTop: 12 }}}}>同一 2Xplat 架构内只改 patch/gpp/输入分辨率/层数 · 前向 10 视角 · 按演进时间顺序（与视频页 arm 顺序一致）</Text>
     </Box>
 
     <Box style={{{{ position: 'absolute', top: 148, left: 60, width: 1160 }}}}>
