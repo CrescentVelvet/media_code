@@ -495,14 +495,28 @@ def build_model(repo: str, cfg_path: str, ckpt_path: str, in_res: int,
         _unexp_by_mod = {}
         for k in unexpected:
             _unexp_by_mod.setdefault(k.split(".", 1)[0], []).append(k)
-        log(f"    ❌ {len(unexpected)} 个 unexpected 键将被静默丢弃（ckpt 与模型结构错配）：")
-        for _m, _ks in sorted(_unexp_by_mod.items(), key=lambda x: -len(x[1]))[:12]:
-            log(f"       {_m:26s} 弃 {len(_ks):4d} 键  例: {_ks[0]}")
-        if os.environ.get("ABC_ALLOW_UNEXPECTED", "0") != "1":
-            raise RuntimeError(
-                f"unexpected={len(unexpected)}：ckpt 与模型结构不匹配（如 42 层 depth3x "
-                f"ckpt 配基线 14 层 yaml）。模块：{sorted(_unexp_by_mod)}。"
-                f"确知要丢弃才设 ABC_ALLOW_UNEXPECTED=1")
+        # 🔴 2026-12-15 修：补 `loss_computer` 精确白名单（不是全局放行）。
+        #    `model.py:775-777` 只有 `if not self.inference_mode` 才构造 loss_computer，
+        #    **推理模式下模型根本不含该模块** → ckpt 里的 loss_computer.* 必然 unexpected，
+        #    这是设计使然、不是结构错配。实测 B003（E3 80K）同样是这 66 键且结果正确。
+        #    硬门注释原写「合法场景 unexpected 恒为 0」**是错的**（漏了这条）。
+        _BENIGN = {"loss_computer"}
+        _bad = {m: ks for m, ks in _unexp_by_mod.items() if m not in _BENIGN}
+        if _bad:
+            log(f"    ❌ {sum(len(v) for v in _bad.values())} 个 unexpected 键将被静默丢弃"
+                f"（ckpt 与模型结构错配）：")
+            for _m, _ks in sorted(_bad.items(), key=lambda x: -len(x[1]))[:12]:
+                log(f"       {_m:26s} 弃 {len(_ks):4d} 键  例: {_ks[0]}")
+            if os.environ.get("ABC_ALLOW_UNEXPECTED", "0") != "1":
+                raise RuntimeError(
+                    f"unexpected={sum(len(v) for v in _bad.values())}：ckpt 与模型结构不匹配"
+                    f"（如 42 层 depth3x ckpt 配基线 14 层 yaml）。模块：{sorted(_bad)}。"
+                    f"确知要丢弃才设 ABC_ALLOW_UNEXPECTED=1")
+        if _unexp_by_mod.keys() - _bad.keys():
+            _benign_n = sum(len(_unexp_by_mod[m]) for m in _BENIGN
+                            if m in _unexp_by_mod)
+            log(f"    ✅ 忽略 {_benign_n} 个 loss_computer 键"
+                f"（推理模式不构造该模块，model.py:775-777；非结构错配）")
     # 🔴 关键键缺失必须报错（否则可能静默用了随机初始化）
     # 🔴 2026-12-12 峰哥报「5K/10K 渲染图**位姿错了**」（40K 正常）。
     #    原白名单只覆盖 3 个模块，而模型有 14 个顶层模块（model.py:363-382）：

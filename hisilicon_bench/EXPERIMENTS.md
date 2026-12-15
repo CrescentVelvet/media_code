@@ -22,6 +22,8 @@
 > | **`.to(dev).eval()` 链式调用** | `PLAYBOOK.md` §2.12：分开写、eval 后重取 model | `model.parameters()` 报 NoneType，离真因很远 |
 > | **DSL 里写上标字符** | `PLAYBOOK.md` §2.14b：微软雅黑缺 `⁰`，写 `2^10` | `Font Microsoft YaHei lacks characters: ⁰` |
 > | **FLOPs 表留空/瞎填海思** | `PLAYBOOK.md` §2.14a：标「不可测」并写脚注 | 数字不可核实 |
+> | **给 depth3x ckpt 配基线 yaml** | `PLAYBOOK.md` §2.15：CONFIG 传 depth3x yaml | 70 号硬门拦（这正是防护，别用 ABC_ALLOW_UNEXPECTED=1 绕过） |
+> | **六方视频整目录 `mv b003 b004`** | `PLAYBOOK.md` §2.15 / 52 号：渲到临时目录再搬 | b003 的复用帧被一起带走，b003 变空 |
 
 ## 2026-12-14 五方对比（加入 B003 448²/p8/gpp64 消融 E3 80K）
 

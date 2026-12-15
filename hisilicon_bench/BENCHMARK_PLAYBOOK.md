@@ -392,6 +392,38 @@ different from other tensors on cuda:0 (when checking argument in method wrapper
 
 ---
 
+### 2.15 🔴 B004（depth3x）的接入要点
+
+**推理**（`43_batch_b003.sh` 全部参数可覆盖）：
+
+```bash
+CKPT=".../B004-.../ckpt_0000000000040000.pt" CONFIG="$MC_DIR/finesplat/configs/stage1/exp448_p8_gpp64_depth3x.yaml" OUT_ROOT=".../b004_e4_40k" LABEL="b004_e4_40k"   bash 43_batch_b003.sh
+```
+
+**渲染**：`B003_ROOT` 只是「PLY 根目录」env 的历史命名，**传 b004 目录即可**：
+
+```bash
+B003_ROOT=".../b004_e4_40k" ARM="b004_e4_40k" CONFIG=".../exp448_p8_gpp64_depth3x.yaml" SAVE_RENDER=1   python 44_render_b003_704.py
+```
+
+**三个必须知道的点**：
+
+1. **CONFIG 必须传 depth3x yaml**（6/12/24 层）。传错时 70 号硬门会拦，别用
+   `ABC_ALLOW_UNEXPECTED=1` 绕过 —— 那正是防护。
+2. **B004 的 ckpt 顶层只有 `ema`（453 键）、没有 `model` 键**，与 B003
+   （`model`/`ema`/`optimizer`/`lr_scheduler`）不同。`build_model` 用
+   `ck.get("ema", ck.get("model", ck))` 能正常取到，不是问题，但别按 B003 的结构去判。
+3. 🔴 **70 号的 unexpected 硬门有 bug，已修**（2026-12-15）：硬门注释写「合法场景
+   unexpected 恒为 0」，**但 `model.py:775-777` 只有 `not inference_mode` 才构造
+   `loss_computer`** → 推理模式下 ckpt 里的 `loss_computer.*`（66 键）**必然** unexpected。
+   B003 当初也是这 66 键且结果正确。已加 `loss_computer` **精确白名单**
+   （不是全局放行），其余模块仍硬拦。
+
+**相机**：B004 与 B003 同在 2Xplat 归一化系，26 号共用 `_b003_c2w_intr()`，
+但 **yaml 要用 `FLOP_CONFIG` env 覆盖成 depth3x**（否则 `scene_scale` 等键取基线值）。
+两个 yaml 的 `scene_scale` 都是 1.0、裁剪方式相同，实际不受影响，但别依赖这点。
+
+
 ## 3. 评测口径
 
 ### 3.1 PSNR 评的是「输入视角自身」，不是 held-out
@@ -787,13 +819,18 @@ pip install imageio imageio-ffmpeg      # 不要加 --no-deps
 | PPT 构建 | `29_build_threeway_ppt.py` | 三方版 |
 | | `42_build_fourway_ppt.sh` → `40_build_fourway_ppt.py` | 四方版，一行四列（223pt） |
 | | `49_build_fiveway_ppt.sh` → `48_build_fiveway_ppt.py` | **五方版**，一行五列（179.2pt） |
+| | `56_build_sixway_ppt.sh` → `55_build_sixway_ppt.py` | **六方版**（含 B004 depth3x），一行六列（148.7pt） |
+| 六方统计 / 出图 | `53_sixway_stats.py` / `54_make_sixway_figures.py` | B004 读 `b004_e4_40k` 目录 |
+| 六方视频 | `hisilicon_bench/52_batch_sixway_videos.sh` | 五臂复用 + B004 新渲；相机走 `FLOP_CONFIG` |
 
-### 主榜 / 四方榜 / 五方榜的口径差异（别混用）
+### 主榜 / 四方榜 / 五方榜 / 六方榜的口径差异（别混用）
 
 - **主榜**（`summary_hisi.csv` / `summary_fs_s1_p.csv`）：2026-12-02 定稿，`01_render_case.py` 产物
 - **四方榜**（`fourway.csv`）：`38_fourway_stats.py` 合成，hisi/fs224 读主榜 CSV，fs448/b002 读各自 `render704/psnr.json`
 - **五方榜**（`fiveway.csv`）：`46_fiveway_stats.py` 在四方榜基础上加 b003（读 `b003/<case>/render704/psnr.json`）
-- 三者**同一口径**（704² + 10 视角自一致），数字逐位吻合；但后加的 arm 的 `psnr.json`
+- **六方榜**（`sixway.csv`）：`53_sixway_stats.py` 在五方榜基础上加 b004
+  （读 **`b004_e4_40k`**/<case>/render704/psnr.json —— 目录名不是 `b004`，见 §2.15）
+- 四者**同一口径**（704² + 10 视角自一致），数字逐位吻合；但后加的 arm 的 `psnr.json`
   少存了 median/min/max，需要分位数时回主榜脚本重算
 
 ### 🔴 五方榜新增的两条「同名不同义」陷阱（2026-12-14）
@@ -811,3 +848,17 @@ pip install imageio imageio-ffmpeg      # 不要加 --no-deps
 
    fs448 是 p4/gpp4，b003 是 p8/gpp64。所以「b003 vs fs448」是**同分辨率不同配方**的对照，
    **不是**分辨率对照；b003 与 b002 才是跨分辨率。
+
+3. 🔴 **b004 与 b003 有两个变量同时变 —— 差异不能归因于深度**（2026-12-15）
+
+   | arm | patch/gpp | 层数 | 训练步数 |
+   |---|---|---|---|
+   | b003 | 448²/p8/gpp64 | 2/4/8 | **80K**（E3） |
+   | b004 | 448²/p8/gpp64（**完全相同**） | **6/12/24**（depth3x） | **40K**（E4） |
+
+   patch/gpp 与高斯数（2,007,040）**完全一样**，唯一结构差异是层数；
+   **但训练步数也差一倍**。自训曲线已知 100K 峰值后单调退化、40K 远未到峰值段，
+   所以 b004 落后 b003（−0.19 dB，2/34 胜）**更可能是训练不足，而非深度无用**。
+
+   **要判深度收益，必须同一步数对比**（例如 E4 训到 80K 再比）。
+   深度本身的代价是确定的：参数量 ×1.95、FLOPs ×1.40（50 号实测），高斯数不变。

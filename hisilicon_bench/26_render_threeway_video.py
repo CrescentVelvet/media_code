@@ -72,12 +72,13 @@ def resolve_arms(case, data_root, fs448_root, b002_ply_root=None,
         out["b002"] = (os.path.join(b002_ply_root, f"{case}_nopose_recentered_hr896.ply"),
                        fs448_cam)
     if b003_root:
-        # 43 号（72 号）导出名是 `b003_<case>_nopose_rec.ply` —— 场景名被截断到 16 字符
+        # 43 号（72 号）导出名是 `<label>_<case>_nopose_rec.ply` —— 场景名被截断到 16 字符
         # （`sname[:16]`），所以**不能硬编码完整名**，用通配取唯一匹配。
-        hits = sorted(glob.glob(os.path.join(b003_root, case, f"b003_{case}_*.ply")))
-        hits = [h for h in hits if not h.endswith("_2x2.png")]
+        # 🔴 label 不一定是 b003（B004 的 label 是 `b004_e4_40k`），所以按 `*_<case>_*.ply`
+        #    通配而不是 `b003_<case>_*.ply`（2026-12-15 修，否则 b004 找不到 PLY）。
+        hits = sorted(glob.glob(os.path.join(b003_root, case, f"*_{case}_*.ply")))
         if not hits:
-            sys.exit(f"❌ {case}: 在 {b003_root}/{case}/ 找不到 b003_{case}_*.ply"
+            sys.exit(f"❌ {case}: 在 {b003_root}/{case}/ 找不到 *_{case}_*.ply"
                      f"（先跑 43_batch_b003.sh）")
         out["b003"] = (hits[0], os.path.join(cd, "cameras_mvp.json"))
     out["_case_dir"] = cd
@@ -194,11 +195,15 @@ def arm_c2w_intr(arm, cam_json, case_dir, S):
 
 
 def _b003_c2w_intr(cam_json, S):
-    """b003 的相机：复用 73 号的 `cams_from_mvp_json()`（世界上只需一份正确实现）。
+    """b003 / b004 的相机：复用 73 号的 `cams_from_mvp_json()`（世界上只需一份正确实现）。
 
     为什么不自己写：`w2a = inv(_build_avg_camera_frame(c2w_in))` 里的
     `_build_avg_camera_frame` 用 Gram-Schmidt 建正交基，自己重写必然漂移，
     而且错了不报错、只会让画面整体错位（PLAYBOOK §1.2 同类坑）。
+
+    🔴 **yaml 必须跟着 arm 走**（2026-12-15）：B004 是 depth3x（6/12/24 层），
+    传基线 yaml 会让 `scene_scale` 等键取错值。用 `FLOP_CONFIG` env 覆盖，
+    默认仍是 B003 的基线 yaml（向后兼容）。
     """
     import importlib.util
     mc = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -206,8 +211,10 @@ def _b003_c2w_intr(cam_json, S):
     spec = importlib.util.spec_from_file_location("_s73", p)
     s73 = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(s73)
-    cfg = os.path.join(mc, "finesplat", "configs", "stage1",
-                       "exp448_p8_gpp64_2xplat.yaml")
+    cfg = os.environ.get(
+        "FLOP_CONFIG",
+        os.path.join(mc, "finesplat", "configs", "stage1",
+                     "exp448_p8_gpp64_2xplat.yaml"))
     repo = os.environ.get("REPO", "/mnt/c/code/2Xplat")
     return s73.cams_from_mvp_json(cam_json, repo, cfg)
 

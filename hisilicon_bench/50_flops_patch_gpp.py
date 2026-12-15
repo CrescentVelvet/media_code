@@ -48,15 +48,22 @@ import sys
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 MC_DIR = os.path.dirname(SCRIPT_DIR)
 
-# (标签, in_res, patch, gpp, scale_bias, 说明)
+# (标签, in_res, patch, gpp, scale_bias, 说明[, yaml 文件名])
 # scale_bias 必须跟着 gpp 变（yaml 注释：gpp=4 配 2×2 cell 需 ln4 补偿 → -5.5137；
 # gpp=64 配 1×1 cell 用 -6.9）。但**它只影响数值不影响 FLOPs**，这里按配方填。
+# 🔴 第 7 项是可选的 yaml 文件名：默认用 `--config`（基线 2/4/8 层），
+#    **B004 是 depth3x（6/12/24 层）必须换 yaml**，否则 FLOPs 算的是基线层数。
+BASE_YAML = "exp448_p8_gpp64_2xplat.yaml"
+DEPTH3X_YAML = "exp448_p8_gpp64_depth3x.yaml"
 CONFIGS = [
     ("p4g4_448",  448, 4, 4,  -5.5137, "B001 配方（448²/p4/gpp4）"),
     ("p8g64_448", 448, 8, 64, -6.9,    "B003 配方（448²/p8/gpp64）"),
     ("p8g16_448", 448, 8, 16, -6.9,    "同高斯数对照（token 1/4，高斯数与 B001 同）"),
     ("p4g4_224",  224, 4, 4,  -5.5137, "官方原版配方（224²/p4/gpp4）"),
     ("p4g4_896",  896, 4, 4,  -5.5137, "B002 配方（896²/p4/gpp4）"),
+    # B004：patch/gpp 与 B003 完全相同，**只有层数 2/4/8 → 6/12/24**
+    ("d3x_p8g64_448", 448, 8, 64, -6.9, "B004 配方（448²/p8/gpp64 + depth3x）",
+     DEPTH3X_YAML),
 ]
 
 
@@ -148,13 +155,19 @@ def main():
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     results = []
 
-    for label, res, patch, gpp, sbias, note in CONFIGS:
+    for _row in CONFIGS:
+        label, res, patch, gpp, sbias, note = _row[:6]
+        yaml_name = _row[6] if len(_row) > 6 else None
+        cfg_path = (os.path.join(os.path.dirname(args.config), yaml_name)
+                    if yaml_name else args.config)
         log(f"\n══ {label}  {note}")
+        if yaml_name:
+            log(f"  ⚙️  yaml: {yaml_name}（层数与基线不同）")
         # 🔴 FLOPs 只取决于**形状**，与权重数值无关。所以统一走无权重路径，
         #    patch/gpp 在内存里 override（**不要写临时 yaml** —— 实测 OmegaConf.save
         #    会丢注释与部分键，构造出的 model 变成 None；build_model 也不适合这里，
-        #    它必传 ckpt 且四组配置形状不同、权重不能混用）。
-        model, cfg, info = _build_no_weight(sc70, args.repo, args.config, res, dev,
+        #    它必传 ckpt 且各配置形状不同、权重不能混用）。
+        model, cfg, info = _build_no_weight(sc70, args.repo, cfg_path, res, dev,
                                             patch=patch, gpp=gpp, sbias=sbias)
         n_param = sum(p.numel() for p in model.parameters())
 
@@ -193,7 +206,12 @@ def main():
         r = {"label": label, "note": note, "in_res": res, "patch": patch,
              "gpp": gpp, "n_param": n_param, "flops": flops,
              "gflops": flops / 1e9, "n_gaussians_total": n_gauss,
-             "tokens_per_view": (res // patch) ** 2}
+             "tokens_per_view": (res // patch) ** 2,
+             # 层数写进结果：depth3x 与基线的唯一差异就是它
+             "n_layers": "%d/%d/%d" % (int(cfg.model.stage1_nlayer),
+                                       int(cfg.model.stage2_nlayer),
+                                       int(cfg.model.stage3_nlayer)),
+             "yaml": os.path.basename(cfg_path)}
         results.append(r)
         log(f"  参数量 {n_param/1e6:8.2f} M")
         log(f"  FLOPs  {flops/1e9:10.2f} G  （前向，batch=1，{V} 视角）")
