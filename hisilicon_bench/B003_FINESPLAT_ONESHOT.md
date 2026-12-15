@@ -12,10 +12,22 @@
 
 实测 case1 self PSNR@704 = **28.5241 dB**，与 2Xplat 链路逐位一致（见 §4）。
 
+### 给同事：两个脚本放进官方仓根就能跑（已实测）
+
+把 `57_run_b003_finesplat.sh` + `57_b003_finesplat.py` 拷进 FineSplat 仓根（与 `src/` 同级），然后：
+
 ```bash
-bash hisilicon_bench/57_run_b003_finesplat.sh          # 全部 34 例
-CASES="case1 case6" bash hisilicon_bench/57_run_b003_finesplat.sh
+cd /path/to/FineSplat
+CKPT=/path/to/ckpt_0000000000080000.pt \
+DATA_ROOT=/path/to/海思数据 \
+  bash 57_run_b003_finesplat.sh
 ```
+
+**只需给这两个路径。** `--repo` 自动识别为脚本所在仓根，env / CUDA 头文件自动探测，
+产物默认落 `b003_out/`（不动 `src/`）。实测全新 clone + 放入脚本 → case1 = 28.5241，
+`git status` 只有 3 个未跟踪项、已跟踪文件零改动。
+
+脚本同样支持放在 `media_code/hisilicon_bench/`（本仓用法），两种放法都实测通过。
 
 ---
 

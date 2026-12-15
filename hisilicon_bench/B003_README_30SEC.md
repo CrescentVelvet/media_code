@@ -4,56 +4,85 @@
 
 ---
 
-## 1. 前置（一次性）
+## 1. 怎么用（放进官方仓根，两条命令）
 
-```bash
-# ① 官方 FineSplat 仓（**不要改它**，脚本会检查你有没有偷偷改）
-git clone https://github.com/hyebinny/FineSplat.git ~/FineSplat
+把这两个文件**拷进你的 FineSplat 仓根**（和 `src/`、`README.md` 同级）：
 
-# ② 两个文件（放进 media_code/hisilicon_bench/，保持仓库原有目录结构）
-#    57_run_b003_finesplat.sh   57_b003_finesplat.py
-
-# ③ B003 权重（5.0 GB）放到默认路径，或用 CKPT= 指
-#    默认: /mnt/d/dataset/测试数据/前馈重建训练结果/B003-ABLATION_448_P8_GPP64_e3/ckpt_0000000000080000.pt
-
-# ④ 海思数据（34 case，每 case 含 cameras_mvp.json + images/）
-#    默认: /mnt/d/dataset/测试数据/海思端侧重建拍摄数据v2
+```
+57_run_b003_finesplat.sh   57_b003_finesplat.py
 ```
 
-### 环境：你自己的 finesplat env 就够（**单 env，已实测**）
+然后：
 
 ```bash
-CONDA_ENV=finesplat bash 57_run_b003_finesplat.sh
+cd /path/to/FineSplat
+CKPT=/path/to/ckpt_0000000000080000.pt \
+DATA_ROOT=/path/to/海思端侧重建拍摄数据v2 \
+  bash 57_run_b003_finesplat.sh
 ```
 
-**不需要另外配 env。** 脚本会自动探测 CUDA 头文件位置并补进 `CPATH`——这是单 env
-唯一需要额外处理的一点（原因见 §6）。实测与旧版三 env 混搭**逐位一致**（case1 都是 28.5241）。
+**就这两个路径需要你给。** 其余全部自动：
 
-需要满足的只有：
+- `--repo` → 自动识别为脚本所在的仓根（不用配）
+- env → 自动找 `finesplat`，CUDA 头文件三种布局自动探测
+- 输出 → 默认落在仓根的 `b003_out/`（不动 `src/`）
+
+env 名不是 `finesplat`？加 `CONDA_ENV=<你的env名>`。
+
+> 脚本也支持放在 `media_code/hisilicon_bench/`（本仓用法），此时 `--repo` 回落到
+> `REPO=` 或 `/mnt/c/code/FineSplat`。两种放法都实测通过。
+
+### 跑全部 34 例 / 其它选项
+
+```bash
+bash 57_run_b003_finesplat.sh                       # 全部 34 例（缺省）
+CASES="case1 case6" bash 57_run_b003_finesplat.sh   # 只跑两个
+FORCE=1        bash 57_run_b003_finesplat.sh        # 重跑已有结果
+PLY=1          bash 57_run_b003_finesplat.sh        # 额外导 PLY + cameras.json
+SAVE_RENDER=1  bash 57_run_b003_finesplat.sh        # 落 704 渲染图
+OUT_ROOT=/my/out bash 57_run_b003_finesplat.sh      # 换输出目录
+```
+
+**对拍基准**：case1 应该 = **28.5241**。差太多先看 §7 踩坑表。
+
+**首次运行会卡 2～3 分钟**：gsplat 要 JIT 编译 CUDA 扩展（3090 实测 132 秒），正常，等它。
+
+---
+
+## 2. 数据与权重
+
+| 路径 | 内容 |
+|---|---|
+| `CKPT` | B003 权重 `ckpt_0000000000080000.pt`（5.0 GB） |
+| `DATA_ROOT` | 海思数据根，下有 `case<N>_nopose_recentered/cameras_mvp.json` + `images/` |
+
+### 环境要求（自己的 finesplat env 就够，**单 env**）
 
 - env 里能 `import torch / gsplat / lpips / skimage / imageio`
-- env 里有 CUDA 头文件（`cuda_runtime_api.h`，conda 装 cuda-toolkit 或 pip nvidia wheel 都算）
-- 首次运行会 JIT 编译 gsplat，**约 2～3 分钟**（3090 实测 132 秒），之后有缓存
+- env 里有 CUDA 头文件（conda 装 cuda-toolkit 或 pip nvidia wheel 都算）
 
-env 名不是 `finesplat` 就用 `CONDA_ENV=<你的env名>`，或 `FINESPLAT_ENV=<env绝对路径>`。
+**不需要另外配 env。** 脚本自动探测 CUDA 头文件位置并补进 `CPATH`——这是单 env
+唯一需要额外处理的一点（原因见 §7）。实测与旧版三 env 混搭**逐位一致**。
 
 ---
 
-## 2. 跑
 
-```bash
-bash 57_run_b003_finesplat.sh                  # 全部 34 例，约 12 分钟（3090）
-CASES="case1 case6" bash 57_run_b003_finesplat.sh   # 只跑两个
-FORCE=1        bash 57_run_b003_finesplat.sh   # 重跑已有结果
-PLY=1          bash 57_run_b003_finesplat.sh   # 额外导 PLY + cameras.json
-SAVE_RENDER=1  bash 57_run_b003_finesplat.sh   # 落 704 渲染图
+## 3. 会不会弄脏官方仓
+
+**不会。** 实测把两个脚本放进全新 clone 的官方仓跑完后，`git status` 只有 3 个未跟踪项：
+
+```
+?? 57_b003_finesplat.py      ← 你放进去的
+?? 57_run_b003_finesplat.sh  ← 你放进去的
+?? b003_out/                 ← 产物
 ```
 
-**对拍基准**：case1 应该 = **28.5241**。差太多先看 `B003_REPRO_HANDOFF.md` §7 踩坑清单。
+`src/` 等已跟踪文件**零改动**。脚本开头会断言这一点（只比已跟踪文件的内容，
+未跟踪文件不算改源码，所以放脚本本身不会被拦）。
 
 ---
 
-## 3. 报数时必须写口径
+## 4. 报数时必须写口径
 
 ```
 输入 448² / 渲染 704² / 10 个输入视角自身（self，自一致，不是留出视角）
@@ -64,7 +93,7 @@ cameras_mvp.json 位姿 / 仅 Stage-1 / 白底合成 / 整图 PSNR 无 mask
 
 ---
 
-## 4. ⚠️ 只用于 B003，不要拿去跑 B004 / B005
+## 5. ⚠️ 只用于 B003，不要拿去跑 B004 / B005
 
 本脚本的配置（`57` 里的 `MODEL_CFG`）**是为 B003 的权重形状写死的**：
 
@@ -86,7 +115,7 @@ scale_bias = -6.9,  opacity_bias = 4.0,  sh_degree = 1,  opacity_degree = 0
 
 ---
 
-## 5. 为什么不用官方 `inference_finesplat.py`
+## 6. 为什么不用官方 `inference_finesplat.py`
 
 官方入口有三处焊死，B003 走不通（详见 `B003_FINESPLAT_ONESHOT.md` §1）：
 
@@ -101,7 +130,7 @@ scale_bias = -6.9,  opacity_bias = 4.0,  sh_degree = 1,  opacity_degree = 0
 
 ---
 
-## 6. 常见的坑
+## 7. 常见的坑
 
 | 症状 | 真因 | 正解 |
 |---|---|---|
@@ -115,7 +144,7 @@ scale_bias = -6.9,  opacity_bias = 4.0,  sh_degree = 1,  opacity_degree = 0
 
 ---
 
-## 7. 文件清单
+## 8. 文件清单
 
 ```
 hisilicon_bench/
