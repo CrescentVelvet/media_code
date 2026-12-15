@@ -24,6 +24,8 @@
 > | **FLOPs 表留空/瞎填海思** | `PLAYBOOK.md` §2.14a：标「不可测」并写脚注 | 数字不可核实 |
 > | **给 depth3x ckpt 配基线 yaml** | `PLAYBOOK.md` §2.15：CONFIG 传 depth3x yaml | 70 号硬门拦（这正是防护，别用 ABC_ALLOW_UNEXPECTED=1 绕过） |
 > | **六方视频整目录 `mv b003 b004`** | `PLAYBOOK.md` §2.15 / 52 号：渲到临时目录再搬 | b003 的复用帧被一起带走，b003 变空 |
+> | **对比表按数值（FLOPs/PSNR）排序** | `PLAYBOOK.md` §4.6b：按演进时间顺序，与视频页 arm 顺序一致 | 演进链断了（B001 排在自己后代后面、海思垫底），跨页对照要重新找位置 |
+> | **图内/DSL 文字用 Markdown 或 emoji** | `PLAYBOOK.md` §2.14b：星号不解析会原样显示；`⁰`/`⚠️` 微软雅黑缺字 | 页面出现 `**xxx**` 原文，或 slidep 报 `Font Microsoft YaHei lacks characters` |
 
 ## 2026-12-14 五方对比（加入 B003 448²/p8/gpp64 消融 E3 80K）
 
