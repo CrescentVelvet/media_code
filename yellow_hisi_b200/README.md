@@ -217,12 +217,16 @@ HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e3 \
 # ④ 曲线与评测
 bash 16_plot_curve.sh    # 按 mtime 自动找最新日志（E3 的 logs/ 最新，不用改）
 
-# 17 号默认已指向 E3 目录（4gpu_b2_e3/ckpt_formal，2026-12-14 改），裸跑即评 E3：
-#   C 主点 = **C80K 固定**（不取最大步——84000/85000 末段可能退化，不作默认终点；
-#   要最大步设 ABC_MAIN_STEP=max）；额外点 = C10K/C40K。
-#   → 对比组合 5 格：A / B / C80K / C10K / C40K
-#   要评第一轮时：ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2/ckpt_formal bash 17_eval_abc.sh
-bash 17_eval_abc.sh
+# 17 号默认已指向 E3 目录（4gpu_b2_e3/ckpt_formal，2026-12-14 改），裸跑即评 E3。
+# 🔴 2026-12-15 峰哥定：**取消「C 主点」概念**（写死 80K 主点会让训练中途无法评测）。
+#   所有 C 类点平权，按 ABC_STEPS 选档位：
+#     · 不设          → 自动取目录里**最新且完整**的 ckpt（跳过 0 字节 / 刚落盘 <120s）
+#     · ABC_STEPS=…   → 只评这些步数；**不存在的档位跳过并警告，不 die**
+#     · ABC_CKPT_C=…  → 指定单个权重文件（兼容旧用法，优先级最高）
+#   ⚠️ ABC_MAIN_STEP / ABC_EXTRA_STEPS 已废弃（仍可用但会打警告；max 等价「不设」）。
+#   要评第一轮时加 ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2/ckpt_formal
+bash 17_eval_abc.sh                              # 自动取最新完整 ckpt
+ABC_STEPS=10000,40000,80000 bash 17_eval_abc.sh  # 训练中途看效果：指定档位
 ```
 
 ⚠️ E3 的 train 曲线口径：~82.3% held-out 混合（见上面重叠率），与第一轮自重建
@@ -283,10 +287,10 @@ HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp6
 HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e4 \
   bash 15_formal_85k.sh
 
-# ⑤ 曲线与评测（17 号 ABC_CKPT_DIR 指 E4 目录；主点 C80K 不动，额外点加 C120K）
+# ⑤ 曲线与评测（17 号 ABC_CKPT_DIR 指 E4 目录；ABC_STEPS 列要看的档位）
 bash 16_plot_curve.sh
 ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e4/ckpt_formal \
-ABC_EXTRA_STEPS=10000,40000,120000 bash 17_eval_abc.sh
+ABC_STEPS=10000,40000,80000,120000 bash 17_eval_abc.sh
 ```
 
 ### 导出评测 ckpt（20 号：只留 EMA 的瘦身 pt，下载回本机评测）
@@ -299,7 +303,7 @@ ABC_EXTRA_STEPS=10000,40000,120000 bash 17_eval_abc.sh
 ```bash
 cd ~/w00950754/media_code/yellow_hisi_b200
 
-# 默认：源目录跟随 17 号 E3（4gpu_b2_e3），只导 80K 主点
+# 默认：源目录跟随 17 号 E3（4gpu_b2_e3），只导 80K 一档
 bash 20_export_eval_ckpt.sh
 
 # 顺带导对照点 C10K/C40K（与 17 号评测同款组合）
