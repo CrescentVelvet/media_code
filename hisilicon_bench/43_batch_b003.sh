@@ -83,10 +83,19 @@ for CASE in $CASES; do
         SKIP=$((SKIP+1)); continue
     fi
     mkdir -p "$OUT"
+    # 🔴 glob 必须从 DATA_ROOT 拼，**不能写死 `/mnt/d/dataset/*/*/`**
+    #    （2026-12-15 修：换机器/换数据根目录时写死路径会直接 glob 不到场景）。
+    #    直接用 $DATA_ROOT/$CASE_nopose_recentered/cameras_mvp.json —— 不需要通配，
+    #    因为 72 号只吃 glob 匹配到的第一个场景，给精确路径同样成立。
+    CAM_JSON="$DATA_ROOT/${CASE}_nopose_recentered/cameras_mvp.json"
+    if [ ! -f "$CAM_JSON" ]; then
+        echo "  ❌ [$CASE] 缺相机 $CAM_JSON" >&2
+        FAIL=$((FAIL+1)); FAILED="$FAILED $CASE"; continue
+    fi
     "$E/bin/python" "$MC_DIR/finesplat/72_rebuild_views.py" \
         --repo "$REPO" --config "$CONFIG" \
         --ckpt "$CKPT" --label b003 \
-        --scenes-glob "/mnt/d/dataset/*/*/${CASE}_nopose_recentered/cameras_mvp.json" \
+        --scenes-glob "$CAM_JSON" \
         --n-scenes 1 \
         --in-res "$IN_RES" --tgt-res "$TGT_RES" \
         --num-input 10 --num-target 10 \
