@@ -157,14 +157,15 @@ token 形状互不相同：s1 per-view 3136 token（56×56，dim1=256）、s2 pe
 渲染图方案的最大工程优势：评测链路（70/72/43/44 号）输入也不用加任何东西，
 forward 内部自动跑三段。
 
-### 4.3 训练侧改动（2Xplat patch）
+### 4.3 训练侧改动（源码核实后：**零 patch**）
 
-| 改动 | 位置 | 说明 |
-|---|---|---|
-| optimizer 只覆盖训练部分 | `training_utils.py` / train 入口 | 参数组 = m2 + m3 + proj12 + proj23；m1 已 `requires_grad_(False)` 自然排除 |
-| EMA 只 EMA 训练部分 | 同上 | EMA 键集合 = m2/m3/proj12/proj23；m1 冻结权重以常量随 ckpt 保存（推理需要） |
-| loss | 不变 | 只算 MVP₃ 最终输出（终段监督，不加中间监督——变量少） |
-| 显存/算力 | — | MVP₁ `no_grad` fwd 不存 backward 激活（显存小，主要是算力 +1 fwd）；MVP₂/MVP₃ 各一份 fwd+bwd。总算力 ≈ **2.3× s/step**【推测】、显存 ≈ **2× 单模型**【推测】，batch 由 14 号冒烟实测定 |
+| 项 | 结论（源码证据） |
+|---|---|
+| optimizer | **零改动**——`create_optimizer` 只收集 trainable 参数（training_utils.py:71 docstring「optimized_param_dict contains only trainable parameters」），m1 `requires_grad_(False)` 与 m2 decode 三件套自然排除 |
+| EMA | **零改动**——`ema = deepcopy(model)`（train.py:42）后 `requires_grad(ema, False)` 全关；`update_ema` 按参数名逐一 EMA，m1 值不变 → EMA(m1)=常量，无害且随 ckpt 保存（推理需要） |
+| loss | **零改动**——`_training_forward` 用 m3.loss_computer，只算 m3 最终输出（终段监督） |
+| DDP 连通性 | m1 全冻不进 buckets；**m2 的 decode 三件套（dpt_head/gaussian_decoder/loss_computer）冻结**——m2 不 decode 不算 loss，不冻结会报 unused parameters；scale_bias/opacity_bias 等是 float 构造参数（model.py:348-351）不进 state_dict；VGG 全 frozen（loss.py:142-143）。可训练参数键 287 个（12b 自检实测），全部连通 |
+| 显存/算力 | MVP₁ `no_grad` fwd 不存 backward 激活；MVP₂/MVP₃ 各一份 fwd+bwd。总算力 ≈ **2.3× s/step**【推测】、显存 ≈ **2× 单模型**【推测】（另有三份 frozen VGG ≈432M 参数冗余，B200 下可接受），batch 由 14 号冒烟实测定 |
 
 ### 4.4 初始化（81 号）
 
@@ -177,19 +178,20 @@ forward 内部自动跑三段。
 | proj12 / proj23 | 随机初始化 `nn.Linear(1024, 512, bias=False)`（dim3→dim2，P3 形状论证） | 非零、非单位阵、全部有限 |
 | missing 集合 | == {`proj12.*`, `proj23.*`} 精确匹配 | 硬门 |
 
-### 4.5 改动清单与落点
+### 4.5 改动清单与落点（2026-12-15 落地后修正：**零 2Xplat patch**）
 
-| # | 物 | 职责 | 落点 |
-|---|---|---|---|
-| 81 | `finesplat/81_cascade_init_ckpt.py` | 三段部分载 + 投影随机 + 三项自检（§4.4） | media_code |
-| — | model patch | `CascadeTwoExpert` wrapper + P3 注入（§4.2；分段方法现成，无需新增接口） | **2Xplat patch（15 号复核通道）** |
-| — | train patch | optimizer/EMA 只覆盖 m2/m3/proj（§4.3） | **2Xplat patch（15 号复核通道）** |
-| — | 新 yaml | `exp448_p8_gpp64_cascade.yaml`：结构段加 cascade 配置（注入点、proj dim），nlayer 2/4/8×3 段；tokenizer 12 通道不变 | media_code |
-| — | **01g gate 同步** | tokenizer 768 断言**不变**（12 通道不动）——渲染图方案的「拦 24 通道」bug **随 (b) 拍板失效**；只需加 cascade yaml 白名单（cascade 段键 + `CascadeTwoExpert` 类名） | media_code |
-| — | 评测链路 | 70 号 `build_model` 认 cascade yaml → 构造 wrapper；输入只有原图，forward 自动三段。**不需要渲染图**（渲染图方案的评测漏洞随 (b) 失效）；43/44 号 B005 臂 `LABEL=b005_e5_cascade` | media_code |
+| # | 物 | 职责 | 落点 | 状态 |
+|---|---|---|---|---|
+| 81 | `finesplat/81_cascade_init_ckpt.py` | 三段部分载 + 投影随机 + 三项自检（§4.4）；**纯键拼接不构造模型**（比 80 号轻），本机假 ckpt 三场景验证通过 | media_code | ✅ 已落地 |
+| 12b | `finesplat/12b_register_cascade_model.py` | `CascadeTwoExpert` wrapper（§4.2）+ 注册进 `src.commands.exp448_entry`（与 12 号 KC 共存）；自检含参数统计（602 键、可训练 357.5M/冻结 796.7M）、6 项冻结集合硬门、注入形状冒烟 | media_code | ✅ 已落地，自检全过 |
+| — | ~~model/train patch~~ | **取消（源码核实后零 patch）**：wrapper 走 12 号同款 runtime 注册机制（importlib 装进 `sys.modules`），官方仓一行不改；optimizer/EMA 见 §4.3 | — | ✅ 修正 |
+| — | 13 号入口 | `HISI_B200_ENTRY=cascade` 时加载 12b 注册器（内部已调 12 号，KC 共存）；无 env 行为与历史一致 | media_code | ✅ 已落地 |
+| — | 14/15 号 heredoc | 同一 `HISI_B200_ENTRY=cascade` env 驱动 class_name（KC→Cascade），默认 KC 向后兼容 | media_code | ✅ 已落地 |
+| — | 新 yaml | `exp448_p8_gpp64_cascade.yaml`：nlayer 2/4/8（每段 14 层）、class_name 占位注释、wandb 名区分；tokenizer 12 通道不变 | media_code | ✅ 已落地 |
+| — | **01g gate 同步** | `_CN_OK` 白名单加 `CascadeTwoExpert`；tokenizer 768 断言不变；cascade yaml **60/60 全过** | media_code | ✅ 已落地 |
+| — | 评测链路 | 70 号 `build_model` 认 cascade yaml → 构造 wrapper；输入只有原图，forward 自动三段。**不需要渲染图**（渲染图方案的评测漏洞随 (b) 失效）；43/44 号 B005 臂 `LABEL=b005_e5_cascade` | media_code | ⬜ 待执行时验证 |
 
-🔴 **黄区单向网络约束**：model/train 改动在 **2Xplat 仓**（黄区），做成 **patch 文件**走
-15 号补丁复核通道（与 E4 nan_guard 补丁同款机制），media_code 仓内放 patch 本体。
+> 注：渲染图方案的 82 号预渲染脚本、dataset 改动、训练-渲染同源风险（旧风险编号）**全部随 (b) 拍板取消**。
 
 > 注：渲染图方案的 82 号预渲染脚本、dataset 改动、训练-渲染同源风险（旧风险编号）**全部随 (b) 拍板取消**。
 
@@ -244,15 +246,16 @@ E4 判负归档——「加深」锚点固定在 E3 之下 0.19dB：**E5 打平 
 | 1 | ~~先评 E4 中途档~~ | ✅ 已闭合（2026-12-15）：E4 完整评测判负 −0.19dB，归档 |
 | 2 | ~~峰哥跟同事确认「反复堆叠」定义~~ | ✅ 已拍板 cascade（2026-12-15，§3 分支 7）；duplicate stacking 留 backlog |
 | 3 | ~~峰哥拍板 §3 其余分支~~ | ✅ 已拍板（2026-12-15 20:0x）：接口 (b) + 三段拓扑 + 4 卡，文档转正式 |
-| 4 | 写 81 号（三段部分载 + 自检）、model+train patch、**01g cascade 白名单**、新 yaml `exp448_p8_gpp64_cascade.yaml`；**82 号取消**（渲染图随 (b) 拍板消失） | ⬜ |
-| 5 | 黄区：13 门 → 14 冒烟（新 OUT_DIR、卡 0,2,3,6，**batch 实测定 + 注入点验证**）→ 15 正式 → 16/17 | ⬜ 依赖 4 |
+| 4 | ~~写 81 号、model+train patch、01g 白名单、新 yaml；82 号取消~~ | ✅ 已闭合（2026-12-15）：81 号（三场景验证过）+ **12b 注册器（自检全过，零 2Xplat patch）** + cascade yaml（01g 60/60）+ 01g 白名单 + 13/14/15 `HISI_B200_ENTRY=cascade` 开关；model/train patch 源码核实后取消（§4.3/§4.5） |
+| 5 | 黄区：81 号生成初始 ckpt → 13 门 → 14 冒烟（新 OUT_DIR、卡 2,3，**batch 实测定 + P3 注入验证**）→ 15 正式（卡 0,2,3,6 + ENTRY=cascade）→ 16/17 | ⬜ 命令段见 yellow_hisi_b200/README.md E5 段 |
 
 ```
 判定：按 §6，heldout ≥ E3 C80K + 0.3dB？且与 E4 C80K 并排谁高？
 ```
 
 > ⚠️ 与 E4 共用链路代码（13/14/15/17 号 override 通道、01g gate）都已参数化，
-> E5 的改动集中在 §4.5 的新物（81 号 + model/train patch + yaml + 01g 白名单），**不动训练链路既有代码**。
+> E5 的改动集中在 §4.5 的新物（81 号 + 12b 注册器 + yaml + 01g 白名单 + ENTRY 开关），
+> **不动训练链路既有代码、零 2Xplat patch**。
 
 ## 9. bug 审查记录（2026-12-15，峰哥要求「再审查一下 bug」的输出）
 

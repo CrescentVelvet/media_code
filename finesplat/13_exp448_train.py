@@ -60,7 +60,16 @@ import os
 import sys
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
-_REG_PATH = os.path.join(_THIS_DIR, "12_register_known_camera_model.py")
+
+# 🔴 E5 级联入口开关（2026-12-15）：HISI_B200_ENTRY=cascade 时加载 12b 注册器
+#   （内部已调 12 号 register——KC 与 CascadeTwoExpert 共存于同一 ENTRY_MODULE）。
+#   无 env 时行为与历史完全一致（只注册 12 号 KC），E3/E4 链路零影响。
+#   同一 env 也驱动 15 号 heredoc 的 class_name（见 15_formal_85k.sh）。
+_ENTRY = os.environ.get("HISI_B200_ENTRY", "")
+_REG_PATH = os.path.join(
+    _THIS_DIR,
+    "12b_register_cascade_model.py" if _ENTRY == "cascade"
+    else "12_register_known_camera_model.py")
 
 
 def _load_reg():

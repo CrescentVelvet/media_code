@@ -266,6 +266,9 @@ def main() -> int:
     _CN_OK = {
         "src.model.model.TwoExpertModel": "官方原版（仓库基线）",
         "src.commands.exp448_entry.KnownCameraTwoExpert": "已知相机薄壳（运行时）",
+        # E5 级联（2026-12-15）：12b 注册的 CascadeTwoExpert，与 KC 共存同一
+        # ENTRY_MODULE；yaml 仓库基线保留官方类名占位，运行时由 15 号改写
+        "src.commands.exp448_entry.CascadeTwoExpert": "级联三段（E5 运行时）",
     }
     c.ok(_cn in _CN_OK,
          f"class_name 是 2Xplat 路线的合法值（{_CN_OK.get(_cn, '未知')}）",

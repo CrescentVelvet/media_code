@@ -293,6 +293,56 @@ ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e4/ckpt_formal \
 ABC_STEPS=10000,40000,80000,120000 bash 17_eval_abc.sh
 ```
 
+### E5 命令（三级联 CascadeTwoExpert = 3×14 层 P3 特征注入，方案 ABLATION_448_P8_GPP64_CASCADE.md）
+
+> 🔴 E4 已判负归档（B004 −0.1909dB，未达 +0.3dB），E5 走级联路线（§3 全焊死）。
+> **新增开关 `HISI_B200_ENTRY=cascade`**：一个 env 同时驱动 13 号注册（12→12b）
+> 与 14/15 号 class_name（KC→CascadeTwoExpert）；不设则行为与 E3/E4 完全一致。
+> 初始 ckpt 由 81 号生成（m1=E3 C80K 冻结、m2/m3=迁移产物、proj 随机），
+> 12b 自检已在本机全过（602 键、6 项冻结集合、注入形状冒烟）。
+> 判定：heldout PSNR ≥ E3 C80K + 0.3dB，且与 E4 C80K 并排（方案 §6）。
+
+```bash
+cd ~/w00950754/media_code/yellow_hisi_b200
+source ~/miniconda3/etc/profile.d/conda.sh && conda activate finesplat
+
+# ① E5 初始 ckpt：三段部分载（m1=E3 C80K、m2/m3=迁移产物、proj 随机）
+python ../finesplat/81_cascade_init_ckpt.py \
+  --m1-src ~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/step_0000000000080000.pt \
+  --m23-src ~/w00950754/model/exp448/stage1_448_p8_gpp64.pt \
+  --dst ~/w00950754/model/exp448/stage1_448_p8_gpp64_cascade.pt \
+  --seed 777 --verify
+
+# ② 13 号门（与 E3/E4 同款，random target 检查走 TARGET_SELECT override）
+HISI_B200_TARGET_SELECT=random bash 13_gate_checks.sh
+
+# ③ 冒烟（探 s/step 与显存峰值——三段显存 ≈2× 单模型【推测】，batch 实测定）
+#    HISI_B200_ENTRY=cascade 让 13 号注册 12b、class_name 指向 CascadeTwoExpert
+HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+HISI_B200_GPUS=2,3 HISI_B200_ENTRY=cascade \
+HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
+HISI_B200_MIGRATED_CKPT=~/w00950754/model/exp448/stage1_448_p8_gpp64_cascade.pt \
+HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_cascade.yaml \
+HISI_B200_OUT_DIR=~/w00950754/model/exp448/exp448_smoke_e5 \
+  bash 14_smoke_200.sh
+
+# ④ 正式 120K = 跑满 cosine horizon（4 卡 batch=2 有效=8，新 OUT_DIR）
+#    ⚠️ 三段算力 ≈2.3× s/step【推测】，墙钟 ≈E3×2.3；120K → 约 60 个 ckpt 先 df -h
+HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+HISI_B200_BATCH=2 HISI_B200_GPUS=0,2,3,6 HISI_B200_ENTRY=cascade \
+HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
+HISI_B200_STOP_STEPS=120000 HISI_B200_CKPT_EVERY=2000 \
+HISI_B200_MIGRATED_CKPT=~/w00950754/model/exp448/stage1_448_p8_gpp64_cascade.pt \
+HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_cascade.yaml \
+HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e5 \
+  bash 15_formal_85k.sh
+
+# ⑤ 曲线与评测（17 号 ABC_CKPT_DIR 指 E5 目录；主点 C80K + C120K 观察加深收敛形态）
+bash 16_plot_curve.sh
+ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e5/ckpt_formal \
+ABC_STEPS=10000,40000,80000,120000 bash 17_eval_abc.sh
+```
+
 ### 导出评测 ckpt（20 号：只留 EMA 的瘦身 pt，下载回本机评测）
 
 训练 ckpt 每个 5.0 GB（model 1.60 + ema 1.60 + optimizer 1.93），下载回本机评测太慢。

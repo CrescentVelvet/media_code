@@ -194,6 +194,11 @@ echo "     两者口径不同（视角数 10 vs 6/12/24/32），**不可说「�
 for _f in 13_exp448_train.py 12_register_known_camera_model.py 11_known_camera_two_expert.py; do
     [ -f "$FS_DIR/$_f" ] || die "缺 $FS_DIR/$_f"
 done
+# 🔴 E5 级联入口（2026-12-15）：ENTRY=cascade 时 12b 注册器必须随仓到位
+if [ "${HISI_B200_ENTRY:-}" = "cascade" ]; then
+    [ -f "$FS_DIR/12b_register_cascade_model.py" ] \
+        || die "缺 $FS_DIR/12b_register_cascade_model.py（ENTRY=cascade 需要）"
+fi
 ok "输入齐"
 
 # ── 补丁复核
@@ -296,7 +301,14 @@ _akp = _os.environ.get(
 )
 txt = setk(txt, "api_key_path", f'"{_akp}"')
 print(f"  🔑 api_key_path = {_akp}")
-txt = setk(txt, "class_name", '"src.commands.exp448_entry.KnownCameraTwoExpert"')
+# 🔴 E5 级联入口开关（2026-12-15）：HISI_B200_ENTRY=cascade → class_name 指向
+#   CascadeTwoExpert（12b 注册）；无 env 保持 KnownCameraTwoExpert（E3/E4 不变）。
+#   与 13_exp448_train.py 的注册器选择共用同一 env，两边必须一致。
+_entry = _os.environ.get("HISI_B200_ENTRY", "")
+_class_name = ("src.commands.exp448_entry.CascadeTwoExpert" if _entry == "cascade"
+               else "src.commands.exp448_entry.KnownCameraTwoExpert")
+txt = setk(txt, "class_name", f'"{_class_name}"')
+print(f"  🔗 class_name = {_class_name}（HISI_B200_ENTRY={_entry or '(空)'}）")
 # ⚠️ 只改 stop_steps，**train_steps 保持 120000**（cosine horizon 决定 lr 曲线形状）
 txt = setk(txt, "stop_steps", stop_steps)
 txt = setk(txt, "checkpoint_every", ckpt_every)

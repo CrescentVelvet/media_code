@@ -164,6 +164,11 @@ for _f in 13_exp448_train.py 12_register_known_camera_model.py \
           11_known_camera_two_expert.py 10_migrate_stage1_p4_to_p8.py; do
     [ -f "$FS_DIR/$_f" ] || die "缺 $FS_DIR/$_f（media_code 仓不完整？push 前先确认已 commit）"
 done
+# 🔴 E5 级联入口（2026-12-15）：ENTRY=cascade 时 12b 注册器必须随仓到位
+if [ "${HISI_B200_ENTRY:-}" = "cascade" ]; then
+    [ -f "$FS_DIR/12b_register_cascade_model.py" ] \
+        || die "缺 $FS_DIR/12b_register_cascade_model.py（ENTRY=cascade 需要）"
+fi
 ok "输入齐"
 
 # ── 补丁复核（13 号已验，这里再确认一次：补丁掉了会静默走偏）
@@ -267,7 +272,13 @@ _akp = _os.environ.get(
 txt = setk(txt, "api_key_path", f'"{_akp}"')
 print(f"  🔑 api_key_path = {_akp}")
 # class_name 必须是注册后的薄壳（13 号会打印这个值）
-txt = setk(txt, "class_name", '"src.commands.exp448_entry.KnownCameraTwoExpert"')
+# 🔴 E5 级联入口开关（2026-12-15）：HISI_B200_ENTRY=cascade → CascadeTwoExpert
+#   （12b 注册）；无 env 保持 KnownCameraTwoExpert（E3/E4 不变）。
+#   与 13/15 号共用同一 env，两边必须一致。
+_entry = _os.environ.get("HISI_B200_ENTRY", "")
+_class_name = ("src.commands.exp448_entry.CascadeTwoExpert" if _entry == "cascade"
+               else "src.commands.exp448_entry.KnownCameraTwoExpert")
+txt = setk(txt, "class_name", f'"{_class_name}"')
 # 冒烟：stop_steps 压到 STEPS；**train_steps 保持 120000**
 # ⚠️ train_steps 是 cosine horizon，改它会改 lr 曲线形状 → 与正式训练不可比
 txt = setk(txt, "stop_steps", steps)
@@ -292,7 +303,7 @@ print(f"  ✅ 已写 {dst}")
 print(f"     data_path          = {data_list}")
 print(f"     mvp_weights_path   = {mig}")
 print(f"     checkpoint_dir     = {ckpt}")
-print(f"     class_name         = src.commands.exp448_entry.KnownCameraTwoExpert")
+print(f"     class_name         = {_class_name}  (HISI_B200_ENTRY={_entry or '(空)'})")
 print(f"     stop_steps         = {steps}   train_steps = 120000（cosine horizon 未改）")
 print(f"     batch_size_per_gpu = [{batch}]")
 if no_perc == "1":
