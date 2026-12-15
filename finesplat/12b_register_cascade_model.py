@@ -8,7 +8,10 @@ P3 注入）的训练/评测模型类：
   m1 = KnownCameraTwoExpert(cfg)  冻结（E3 C80K 已评定权重）
   m2 = KnownCameraTwoExpert(cfg)  训练（decode 三件套冻结——不连通 DDP 会报 unused）
   m3 = KnownCameraTwoExpert(cfg)  训练（完整 forward 出高斯算 loss）
-  proj12 / proj23 = nn.Linear(dim3→dim2, bias=False)  全新随机
+  proj12 / proj23 = nn.Linear(dim3→dim3, bias=False)  全新随机
+    ⚠️ 输出维度是 dim3 不是 dim2（2026-12-15 冒烟实测 bug）：注入目标 x₂（stage3 输入）
+    的 patch token 已被 resize_block2=Linear(dim2,dim3)（model.py:831）+ merge_block2
+    升维到 dim3=1024；s2 的 dim2=512 是 resize 之前取的，不能当成 x₂ 的 dim。
 
 ═══════════════════════════════════════════════════════════════════
 P3 注入的精确实现（源码核实，非推测）
@@ -112,10 +115,11 @@ def _make_cascade_class(KC):
                 if mod is not None:
                     mod.requires_grad_(False)
             self.m3 = KC(config)
-            dim2 = config.model.dim2
             dim3 = config.model.dim3
-            self.proj12 = nn.Linear(dim3, dim2, bias=False)
-            self.proj23 = nn.Linear(dim3, dim2, bias=False)
+            # 🔴 proj 输出维度 = dim3（不是 dim2）：注入目标 x₂（stage3 输入）的
+            #    patch token 已被 resize_block2/merge_block2 升维到 dim3（见文件头注释）
+            self.proj12 = nn.Linear(dim3, dim3, bias=False)
+            self.proj23 = nn.Linear(dim3, dim3, bias=False)
             self.inference_mode = hasattr(config, "inference")
             self._want_gaussians = False
 
@@ -296,16 +300,18 @@ def _selfcheck(repo: str, cfg_path: str) -> int:
 
     # ── 注入形状冒烟（mock tensor，不跑 transformer）──
     import torch
-    print("  注入形状冒烟：x₂(2,2000,512) + proj(m1_s3)(20,196,1024)→(20,196,512)")
-    x = torch.zeros(2, 2000, 512)
+    # 🔴 x₂ 的 dim = dim3=1024（resize_block2 升维后），不是 dim2=512（2026-12-15
+    #    冒烟实测 bug：黄区报 tensor a(1024) vs b(512) mismatch）
+    print("  注入形状冒烟：x₂(2,2000,1024) + proj(m1_s3)(20,196,1024)→(20,196,1024)")
+    x = torch.zeros(2, 2000, 1024)
     m1_s3 = torch.randn(20, 196, 1024)
     inject = m.proj12(m1_s3)
     out = CascadeClass._inject(x, inject, v=10, reg=4)
-    assert out.shape == (2, 2000, 512), f"注入输出形状错: {out.shape}"
+    assert out.shape == (2, 2000, 1024), f"注入输出形状错: {out.shape}"
     # register 部分应保持零（未注入），patch 部分 = proj 输出
-    xr = out.detach().reshape(2, 10, 200, 512)
+    xr = out.detach().reshape(2, 10, 200, 1024)
     assert float(xr[:, :, :4].abs().sum()) == 0.0, "register 部分被污染"
-    pj = inject.detach().reshape(2, 10, 196, 512)
+    pj = inject.detach().reshape(2, 10, 196, 1024)
     assert torch.equal(xr[:, :, 4:], pj), "patch 部分未逐位对齐 proj 输出"
     print("  ✅ 注入形状冒烟通过（register 不动、patch 逐位对齐 proj 输出）")
 

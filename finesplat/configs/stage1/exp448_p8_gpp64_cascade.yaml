@@ -21,9 +21,11 @@
 #   此处保留官方类名仅是占位（与 depth3x 同款处理）。
 #
 # P3 注入（焊死，方案 §3.2/§4.1）：m1 的 s3 feature（(b×v,196,dim3=1024)）
-#   → proj Linear(1024→512) → add 到下一段 stage3 输入的 patch 部分
-#   （x₂ (b,v×200,512) 交错布局 reshape 后 [:, reg:]，register 不动）。
-#   dim2/dim3 沿用基线（512/1024）——proj 维度由类构造时从 config.model 读。
+#   → proj Linear(1024→1024) → add 到下一段 stage3 输入的 patch 部分
+#   （x₂ (b,v×200,1024) 交错布局 reshape 后 [:, reg:]，register 不动）。
+#   ⚠️ x₂ 的 dim = dim3=1024（resize_block2=Linear(dim2,dim3) model.py:831 升维后），
+#   不是 dim2=512——proj 输出维度据此定为 dim3（2026-12-15 冒烟实测修正）。
+#   dim2/dim3 沿用基线（512/1024）——proj 维度由类构造时从 config.model.dim3 读。
 #
 # 以下注释与基线相同的部分（DA3 关闭、scale_bias 推导、实现约束三条）不再复述，
 # 以基线文件头部为准。基线的「三个必须知道的实现约束」在本配置**仍然全部适用**

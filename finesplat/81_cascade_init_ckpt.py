@@ -8,7 +8,10 @@ P3 注入）的训练起点：CascadeTwoExpert 的 state_dict =
   m1.*   = E3 C80K 全部键（MVP₁ 冻结，已评定的好权重）
   m2.*   = 迁移产物 stage1_448_p8_gpp64.pt 全部键（MVP₂ 训练起点）
   m3.*   = 同一份迁移产物全部键（MVP₃ 与 MVP₂ 同起点——§3 分支 4 焊死）
-  proj12.weight / proj23.weight = nn.Linear(dim3→dim2, bias=False) 随机初始化
+  proj12.weight / proj23.weight = nn.Linear(dim3→dim3, bias=False) 随机初始化
+    ⚠️ 输出维度是 dim3=1024 不是 dim2=512（2026-12-15 黄区冒烟实测 bug）：注入目标
+    x₂（stage3 输入）的 patch token 已被 resize_block2=Linear(dim2,dim3)
+    （2Xplat model.py:831）+ merge_block2 升维到 dim3；s2 的 dim2 是 resize 之前取的。
 
 与 80 号的差异：本脚本**纯键拼接，不构造模型、不 import 2Xplat 仓、不读 VGG**——
 两个源 ckpt 本身就是完整的 14 层 state_dict（键集合即模型结构），拼接语义即
@@ -29,7 +32,7 @@ CascadeTwoExpert 的键布局（nn.Module 组合类：子模块名前缀 m1./m2.
 保存格式（与 80 号产物同款）
 ═══════════════════════════════════════════════════════════════════
   {"ema": state_dict, "step": 0, "_src_ref": {"m1": ..., "m23": ...},
-   "_migration": {"method": "cascade_partial_load", "dim2": D2, "dim3": D3,
+   "_migration": {"method": "cascade_partial_load", "dim3": D3,
                   "seed": N, "head": "<git>"}}
   train.py 经 model.py `load_ckpt` 读顶层 "ema"（strict=False），
   EMA 由 train.py `deepcopy(model)` 重建——与 80 号产物同款消费路径。
@@ -77,9 +80,9 @@ def main() -> int:
     ap.add_argument("--dst", default="",
                     help="输出路径（默认 m23-src 同目录 stage1_448_p8_gpp64_cascade.pt）")
     ap.add_argument("--dim3", type=int, default=1024,
-                    help="proj 输入维度（yaml model.dim3）")
-    ap.add_argument("--dim2", type=int, default=512,
-                    help="proj 输出维度（yaml model.dim2）")
+                    help="proj 输入/输出维度（= s3 的 dim = stage3 输入 x₂ 的 dim；"
+                         "⚠️ 不是 dim2——x₂ 已被 resize_block2 升维到 dim3，"
+                         "2Xplat model.py:831）")
     ap.add_argument("--seed", type=int, default=777, help="proj 随机初始化 seed")
     ap.add_argument("--verify", action="store_true",
                     help="保存后重读 dst 验证落盘无损")
@@ -99,7 +102,7 @@ def main() -> int:
     log(f"  HEAD: {head}")
     log(f"  m1-src (E3 C80K): {args.m1_src}")
     log(f"  m23-src (迁移产物): {args.m23_src}")
-    log(f"  proj: Linear({args.dim3}→{args.dim2}, bias=False) ×2, seed={args.seed}")
+    log(f"  proj: Linear({args.dim3}→{args.dim3}, bias=False) ×2, seed={args.seed}")
 
     for p, name in ((args.m1_src, "m1-src"), (args.m23_src, "m23-src")):
         if not os.path.isfile(p):
@@ -137,8 +140,8 @@ def main() -> int:
     # ── 2. proj 随机初始化（seed 先设，构造顺序固定可复现）──
     log("\n## 2. proj 随机初始化")
     torch.manual_seed(args.seed)
-    proj12 = torch.nn.Linear(args.dim3, args.dim2, bias=False)
-    proj23 = torch.nn.Linear(args.dim3, args.dim2, bias=False)
+    proj12 = torch.nn.Linear(args.dim3, args.dim3, bias=False)
+    proj23 = torch.nn.Linear(args.dim3, args.dim3, bias=False)
     log(f"  proj12.weight {tuple(proj12.weight.shape)}, "
         f"proj23.weight {tuple(proj23.weight.shape)}")
 
@@ -204,7 +207,6 @@ def main() -> int:
            "_src_ref": {"m1": args.m1_src, "m23": args.m23_src},
            "_migration": {
                "method": "cascade_partial_load",
-               "dim2": args.dim2,
                "dim3": args.dim3,
                "seed": args.seed,
                "head": head,

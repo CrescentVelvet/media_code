@@ -308,6 +308,10 @@ source ~/miniconda3/etc/profile.d/conda.sh && conda activate finesplat
 
 # ① E5 初始 ckpt：三段部分载（m1=E3 C80K、m2/m3=迁移产物、proj 随机）
 #    ⚠️ 官方 ckpt 命名是 ckpt_{step:016}.pt（training_utils.py:250），不是 step_*
+#    🔴 2026-12-15 维度 bug 修复：proj 输出维度从 dim2(512) 改为 dim3(1024)
+#    （x₂ 已被 resize_block2 升维到 dim3，2Xplat model.py:831）——
+#    **若你之前已跑过 81 号，旧产物 proj weight 是 (512,1024)，与新 Linear(1024,1024)
+#    形状不匹配，必须重跑本步重新生成。**
 python ../finesplat/81_cascade_init_ckpt.py \
   --m1-src ~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt \
   --m23-src ~/w00950754/model/exp448/stage1_448_p8_gpp64.pt \

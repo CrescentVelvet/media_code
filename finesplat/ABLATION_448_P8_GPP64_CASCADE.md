@@ -9,7 +9,7 @@
 > ① 接口 = **(b) 特征级联**（stage3 dpt feature → 投影注入下一段）；
 > ② 拓扑 = **三个 MVP 一步到位**（MVP₁ 冻结 + MVP₂/MVP₃ 联合训练，参数深度 3×14=42 与 E4 depth3x 数字对齐）；
 > ③ 目的 = 网络加深提升**几何质量**；④ 资源 = 4 卡 0,2,3,6（E4 判负释放）；
-> ⑤ 注入设计 = **P3**（s3 → proj(1024→512) → add 到 stage3 输入；选型讨论与同事建议澄清见 §3.2）。
+> ⑤ 注入设计 = **P3**（s3 → proj(1024→1024) → add 到 stage3 输入；选型讨论与同事建议澄清见 §3.2）。
 > E4 判负结果（−0.1909dB）已回填 §0/§1/§5；bug 审查记录见 §9。
 
 ═══════════════════════════════════════════════════════════════════
@@ -99,7 +99,7 @@ token 形状互不相同：s1 per-view 3136 token（56×56，dim1=256）、s2 pe
 |---|---|---|---|
 | P1 同构三注入 | s1→s1、s2→s2、s3→s3 分别 add（同 dim 可零投影） | 零形状问题，最保守 | 「加深」语义弱（DenseNet 式复用，非串联） |
 | P2 额外 token 拼接 | s3 proj→dim1 拼进 stage1 token 序列 | attention 天然支持变长（成本+6%） | 位置编码缺失需设计，语义模糊 |
-| **P3 高层融合注入（焊死）** | s3 → proj(1024→512) → add 到 stage3 输入 | **形状对齐**（patch 部分源/目标都是 per-view (196,·)×10v；⚠️ 2026-12-15 审查精确化：stage3 输入 x₂ 实为 (b,2000,512) **交错布局含 register** [v_r(4),v_p(196)]×10，注入须 per-view reshape 后 `x₂[:, reg:] += proj`，register 不动——12b 实现如此，不是简单整体 add），语义清晰（底层自算、高层参考） | 等效深度 14+8 弱于严格 42 层串联（措辞已修正） |
+| **P3 高层融合注入（焊死）** | s3 → proj(1024→1024) → add 到 stage3 输入 | **形状对齐**（patch 部分源/目标都是 per-view (196,·)×10v；⚠️ 2026-12-15 审查精确化：stage3 输入 x₂ 实为 (b,2000,512) **交错布局含 register** [v_r(4),v_p(196)]×10，注入须 per-view reshape 后 `x₂[:, reg:] += proj`，register 不动——12b 实现如此，不是简单整体 add），语义清晰（底层自算、高层参考） | 等效深度 14+8 弱于严格 42 层串联（措辞已修正） |
 
 推荐当时是「P1+P3 组合冒烟」，峰哥直接拍板 **P3**（2026-12-15 20:2x）。
 
@@ -122,16 +122,16 @@ token 形状互不相同：s1 per-view 3136 token（56×56，dim1=256）、s2 pe
 ### 4.1 拓扑：三段串联 + 注入点
 
 ```
-原图 ─→ [MVP₁ 冻结（E3 C80K，14 层）] ── s3 feature (b,1960,1024) ─→ [proj12 Linear(1024→512)]
+原图 ─→ [MVP₁ 冻结（E3 C80K，14 层）] ── s3 feature (b,1960,1024) ─→ [proj12 Linear(1024→1024)]
          │（no_grad 前向）                                            └─ add 到 MVP₂ **stage3 输入**
-原图 ─→ [MVP₂ 训练（14 层）] ── s3 feature (b,1960,1024) ─→ [proj23 Linear(1024→512)]
+原图 ─→ [MVP₂ 训练（14 层）] ── s3 feature (b,1960,1024) ─→ [proj23 Linear(1024→1024)]
          │（fwd + bwd）                                               └─ add 到 MVP₃ **stage3 输入**（同法）
 原图 ─→ [MVP₃ 训练（14 层）] ──→ dpt_head → gaussian_decoder → 高斯 → 渲染 target → loss
 ```
 
 - **注入点 = P3（已焊死，2026-12-15 20:2x 峰哥拍板）**：MVP₁/MVP₂ 的 **stage3 输出 feature**
   （`_stage3_global_cross_view` 返回，model.py:468-483，进 dpt_head 前，信息最全、含几何——
-  dist 回归的输入）→ `proj Linear(1024→512, bias=False)` → **add 残差注入下一段 stage3 输入**
+  dist 回归的输入）→ `proj Linear(1024→1024, bias=False)` → **add 残差注入下一段 stage3 输入**
   （`_stage2_...` 输出 x，model.py:464-466，merge_block2 后、`_stage3_global_cross_view` 调用前）。
   **形状论证（源码核实，2026-12-15 审查精确化）**：源 m1_s3 是 per-view (b×v, 196, 1024)
   不含 register（`_stage3_global_cross_view` 返回 `x[:, reg:]`，model.py:483）；目标 x₂ 是
@@ -139,7 +139,7 @@ token 形状互不相同：s1 per-view 3136 token（56×56，dim1=256）、s2 pe
   per-view 对齐（196×10v），只差 dim，一个投影解决；**register 不注入**（精确实现：
   per-view reshape 后 `x₂[:, reg:] += proj`，12b `_inject`）。两级分工：MVP₂/MVP₃ 的
   stage1/stage2 自己从原图提取底层/中层特征，stage3 融合时参考前段高层理解。
-- **投影层**：`nn.Linear(1024, 512, bias=False)` ×2（proj12/proj23）。全新随机初始化。
+- **投影层**：`nn.Linear(1024, 1024, bias=False)` ×2（proj12/proj23）。全新随机初始化。
   81 号自检要求：非零、非单位阵、全部有限。
 - **等效深度语义（措辞修正）**：MVP₂/MVP₃ 各跑完整 14 层（stage1/2 自算 6 层 + stage3 融合
   8 层），总参数深度 3×14=42，但**严格串联语义弱于 E4 单体加深**（P3 下前段只提供高层
@@ -178,7 +178,7 @@ forward 内部自动跑三段。
 |---|---|---|
 | m1 | **E3 C80K**（`4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt`，ema 键；⚠️ 命名是 `ckpt_{step:016}.pt`——training_utils.py:250，README ① 曾误写 step_* 已修） | 逐位 `torch.equal` |
 | m2 / m3 | 14 层迁移产物（`stage1_448_p8_gpp64.pt`，E3 同起点） | 逐位 `torch.equal` |
-| proj12 / proj23 | 随机初始化 `nn.Linear(1024, 512, bias=False)`（dim3→dim2，P3 形状论证） | 非零、非单位阵、全部有限 |
+| proj12 / proj23 | 随机初始化 `nn.Linear(1024, 1024, bias=False)`（dim3→dim3，⚠️2026-12-15 冒烟实测修正：x₂ 已被 resize_block2 升维到 dim3（model.py:831），非 dim2） | 非零、非单位阵、全部有限 |
 | missing 集合 | == {`proj12.*`, `proj23.*`} 精确匹配 | 硬门 |
 
 ### 4.5 改动清单与落点（2026-12-15 落地后修正：**零 2Xplat patch**）
@@ -239,7 +239,7 @@ E4 判负归档——「加深」锚点固定在 E3 之下 0.19dB：**E5 打平 
 | R5 变量纯洁性 | (b) 下输入管线与 E3/E4 完全一致（只有原图+相机） | 变量只剩「架构 + 投影层」；剩余 caveat：E4 B004 为 40K vs E5 锚点 80K 的步数差异（§0），报告写明 |
 | R6 E4 未判先开 | ~~E4 还在 40K→120K 途中~~ | **已解除（2026-12-15）** |
 | R7 显存 | 三段 fwd+bwd ≈ **2× 单模型**【推测】（MVP₁ `no_grad` 省 backward 激活） | 14 号冒烟实测定 batch；被迫降到 1 则有效 batch=4、lr 线性缩 5e-6，报告写明与 E3 的 batch 差异 |
-| R8 注入点 | ~~stage3→stage1 后 add 未验证~~ | **已焊死 P3（2026-12-15 20:2x）**：s3 → proj(1024→512) → add 到 stage3 输入 patch 部分（register 不动、per-view reshape 对齐，12b `_inject` 自检冒烟验证）；选型与否决论证见 §3.2。残留风险：P3 实际收益未实测，B 点退化幅度待评 |
+| R8 注入点 | ~~stage3→stage1 后 add 未验证~~ | **已焊死 P3（2026-12-15 20:2x）**：s3 → proj(1024→1024) → add 到 stage3 输入 patch 部分（register 不动、per-view reshape 对齐，12b `_inject` 自检冒烟验证）；选型与否决论证见 §3.2。残留风险：P3 实际收益未实测，B 点退化幅度待评 |
 | R9 算力墙钟 | ≈ **2.3× s/step**【推测】（fwd×3 + bwd×2） | 120K horizon 不动；C 档早判兜底（C10K/C40K 未现爬升迹象可提前止损）；墙钟 ≈ E3×2.3 |
 
 ## 8. 执行清单 + 一页速查
@@ -296,3 +296,4 @@ E4 判负归档——「加深」锚点固定在 E3 之下 0.19dB：**E5 打平 
 > | 10 | 🔴 **评测阻断** | 70 号 `build_model` line 407 注册器写死 12 号 + line 426 `class_name=dotted` 强行覆写 | 评 Cascade ckpt 构造 14 层 KC，602 个 m1./m2./m3. 键全 unexpected 被硬门拦 | 已修：70 号按 `is_a` + env `HISI_B200_ENTRY=cascade` 选注册器（A 点恒 KC、B/C 按 env），四组合逻辑验证 ✅；17/43 号头部补 E5/B005 用法 |
 > | 11 | 🟡 命名错误 | README ① `--m1-src .../step_0000000000080000.pt` | 官方 `save_checkpoint` 命名是 `ckpt_{step:016}.pt`（training_utils.py:250）——黄区跑 81 号会 FileNotFoundError | 已修（README ① + CASCADE.md §4.4） |
 > | 12 | 🟡 文档-实现不一致 | §3.2/§4.2 的注入描述「(b,1960,·) 完美对齐、无需 reshape」 | stage3 输入 x₂ 实为 (b,2000,512) **交错布局含 register** [v_r(4),v_p(196)]×10，直接整体 add 会错位；12b `_inject` 用 per-view reshape + register 不动已正确处理 | 文档 5 处表述已精确化（§3.2 两处、§4.2、R8、§9 尾注） |
+> | 13 | 🔴 **维度设计错误（冒烟实测发现）** | proj 输出维度设计成 dim2=512 | 黄区 14 号冒烟报 `tensor a(1024) vs b(512) mismatch`（`_inject` line 98）：**x₂（stage3 输入）的 patch token 已被 resize_block2=Linear(dim2,dim3)（2Xplat model.py:831）+ merge_block2 升维到 dim3=1024**，而 s2 是 resize 之前取的（dim2=512）——把 s2 的 dim 误当 x₂ 的 dim 是根因 | 已修：proj = **Linear(dim3→dim3)**（12b/81/本文档同步）；12b 自检冒烟 x₂ 形状改 (2,2000,1024) 重过 ✅；81 三场景回归过（proj shape (dim3,dim3)）✅。⚠️ **黄区旧 81 产物（proj weight (512,1024)）与新 Linear(1024,1024) 形状不匹配，必须重跑 81 号重新生成** |
