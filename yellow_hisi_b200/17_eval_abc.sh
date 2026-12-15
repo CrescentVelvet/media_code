@@ -43,11 +43,12 @@
 #   # 默认对比 A/B/C80K/C10K/C40K（2026-12-14 起 E3 默认：主点 80K 固定 + 额外 10K/40K）
 #   bash yellow_hisi_b200/17_eval_abc.sh
 #
-#   # 主点要最大步（84000/85000）
-#   ABC_MAIN_STEP=max bash yellow_hisi_b200/17_eval_abc.sh
+#   # 🔴 2026-12-15 取消「主点」：所有 C 类点平权，训练中途也能评
+#   # 指定要评的档位（不存在的档位跳过并警告，不 die）
+#   ABC_STEPS=10000,50000 bash yellow_hisi_b200/17_eval_abc.sh
 #
-#   # 改额外点的步数
-#   ABC_EXTRA_STEPS=10000,40000 bash yellow_hisi_b200/17_eval_abc.sh
+#   # 什么都不设 → 自动取目录里**最新且完整**的 ckpt（跳过正在落盘的）
+#   bash yellow_hisi_b200/17_eval_abc.sh
 #
 #   # 完全自定义额外点
 #   ABC_EXTRA="C5k=/p/ckpt_0000000000005000.pt,C10k=/p/ckpt_0000000000010000.pt" \
@@ -55,10 +56,12 @@
 #   ABC_CKPT_C=/path/ckpt_0000000000040000.pt bash yellow_hisi_b200/17_eval_abc.sh
 #
 #   变量（都可 export 覆盖）：
-#     ABC_CKPT_A / ABC_CKPT_B / ABC_CKPT_C   三个权重（见下方默认值）
+#     ABC_CKPT_A / ABC_CKPT_B                A/B 权重（见下方默认值）
+#     ABC_CKPT_C                             指定单个 C 类权重文件（优先级最高）
 #     ABC_SCENES_FILE   测试场景清单（每行一个 opencv_cameras.json 绝对路径）
 #     ABC_GPUS          评测用卡（默认 0；训练占 3,4,5,6，与 0 号不冲突）
-#     ABC_MAIN_STEP     C 主点档位（默认 80000；max=目录里最大步；ABC_CKPT_C 优先）
+#     ABC_STEPS         要评的 C 类步数，逗号分隔（默认空 = 自动取最新完整 ckpt）
+#                       ⚠️ ABC_MAIN_STEP / ABC_EXTRA_STEPS 已废弃（2026-12-15）
 #     ABC_EXTRA_STEPS   额外 C 类点的步数，逗号分隔（默认 "10000,40000"）
 #     ABC_EXTRA         完全自定义额外点："标签=路径,标签=路径"（优先于 STEPS）
 #     ABC_ONLY          只评某点：a / b / c / x0 / x1（逗号分隔；默认全评）
@@ -127,80 +130,101 @@ else
     echo "  C 点目录           : $_C_DIR"
 fi
 
-# 🔴 2026-12-14 峰哥定：默认**不要最大步**，C 主点固定 80K（ckpt_80000）。
-#   最大步档（84000/85000）可能含末段退化，不作默认对比终点。
-#   要评最大步设 ABC_MAIN_STEP=max；要别的档位设 ABC_MAIN_STEP=<步数>；
-#   ABC_CKPT_C 直接指定文件优先于两者。
-ABC_MAIN_STEP="${ABC_MAIN_STEP:-80000}"
+# ── 1. C 类评测点（🔴 2026-12-15 峰哥定：取消「主点」概念）────────────
+# 为什么取消：训练中途就想看效果时，写死的 80K 主点还不存在 → 整个脚本 die。
+#   现在所有 C 类点**平权**，由 ABC_STEPS 决定评哪些档位：
+#     · ABC_STEPS 显式给   → 只评这些步数（不存在的档位跳过并警告，不 die）
+#     · ABC_STEPS 不设     → 自动取目录里**最新且完整**的 ckpt（训练中途也能跑）
+#     · ABC_CKPT_C         → 仍支持，指定单个文件（兼容旧用法；优先级最高）
+#   ⚠️ 兼容：`ABC_MAIN_STEP` / `ABC_EXTRA_STEPS` 旧变量已废弃，统一走 ABC_STEPS。
+#      仍传旧变量会打印警告并按新语义解释（MAIN_STEP 视为单点、EXTRA_STEPS 视为追加点）。
+C_POINTS=()        # "标签=路径"
 if [ -n "${ABC_CKPT_C:-}" ]; then
-    CKPT_C="$ABC_CKPT_C"
-elif [ "$ABC_MAIN_STEP" = "max" ]; then
-    # 取步数最大的（文件名 ckpt_{step:016}.pt，按名字排序即按步数）
-    CKPT_C=$(find "$_C_DIR" -maxdepth 1 -name 'ckpt_*.pt' 2>/dev/null | sort | tail -1)
-elif [ -n "$_C_DIR" ]; then
-    _f=$(printf 'ckpt_%016d.pt' "$ABC_MAIN_STEP" 2>/dev/null) \
-        || die "ABC_MAIN_STEP 不是数字: $ABC_MAIN_STEP（要最大步用 max）"
-    CKPT_C="$_C_DIR/$_f"
+    [ -f "$ABC_CKPT_C" ] || die "ABC_CKPT_C 指定的权重不存在: $ABC_CKPT_C"
+    C_POINTS+=("C=$ABC_CKPT_C")
+    echo "  🅲  C 类点：显式 ABC_CKPT_C（跳过自动选点）"
+elif [ -n "${ABC_MAIN_STEP:-}" ] || [ -n "${ABC_EXTRA_STEPS:-}" ]; then
+    warn "ABC_MAIN_STEP / ABC_EXTRA_STEPS 已废弃（2026-12-15 取消主点概念）"
+    warn "  → 改用 ABC_STEPS=<步数列表>；本次按新语义解释：MAIN_STEP 视为一个点、EXTRA_STEPS 视为追加点"
+    _steps="${ABC_MAIN_STEP:-},${ABC_EXTRA_STEPS:-}"
+    _steps=$(printf '%s' "$_steps" | sed 's/^,*//; s/,*$//; s/,,*/,/g')
+    [ -n "$_steps" ] || _steps=""
+    # max 是旧语义（取最大步），新语义下等价于「不设 → 自动取最新」
+    if [ "$_steps" = "max" ]; then
+        _steps=""
+        echo "     → ABC_MAIN_STEP=max 等价于不设 ABC_STEPS（自动取最新完整 ckpt）"
+    fi
+    # 🔴 这里**只解析成 _steps，不直接 add**——下面「ABC_STEPS 显式给定时」那一段
+    #    统一负责按步数取点。旧版这里 add 一次、下面又 add 一次 → 同一点重复两次。
 else
-    CKPT_C=""
+    _steps="${ABC_STEPS:-}"
 fi
 
-# ── 1b. 额外的 C 类点（中间步，看训练收益曲线）──────────────────
-# 🔴 2026-12-14 峰哥定：E3 默认对比 A/B/C80K/C10K/C40K（主点 80K 固定，不取最大步）。
-#    （第一轮的默认是 5K/10K 早期档位；E3 改看 10K/40K 中段 + 80K 终点。）
-#    它们与 C 同配置（448²/p8/gpp64），只是步数不同。
-#    ABC_EXTRA_STEPS：逗号分隔的步数（默认 "10000,40000"），用 `_C_DIR` 拼路径；
-#    想完全自定义用 ABC_EXTRA="标签=路径,标签=路径"（优先）。
-EXTRA_ARGS=()
-EXTRA_LABELS=()
-if [ -n "${ABC_EXTRA:-}" ]; then
-    # 自定义：标签=路径,标签=路径
+# 自动取最新且完整的 ckpt（ABC_STEPS 未设 / 旧变量解析为空时）
+# 🔴 为什么要校验完整性：训练还在跑时，`sort | tail -1` 可能拿到**正在写入**的 ckpt，
+#    torch.load 会报 `PytorchStreamReader failed reading data`（项目踩过 115K corrupted）。
+#    判据：文件非 0 字节 + mtime 距今 > 120 秒（还在写的不取）+ 逐个回退试。
+if [ -z "${ABC_CKPT_C:-}" ] && [ -z "${_steps:-}" ]; then
+    _all=$(find "$_C_DIR" -maxdepth 1 -name 'ckpt_*.pt' 2>/dev/null | sort -r)
+    [ -n "$_all" ] || die "C 点目录里没有任何 ckpt_*.pt: $_C_DIR（15 号还没开始存 ckpt？）"
+    _now=$(date +%s)
+    _picked=""
+    _n_skip=0
+    while IFS= read -r _p; do
+        [ -n "$_p" ] || continue
+        _sz=$(stat -c %s "$_p" 2>/dev/null || echo 0)
+        _mt=$(stat -c %Y "$_p" 2>/dev/null || echo 0)
+        _age=$((_now - _mt))
+        if [ "$_sz" -le 0 ]; then
+            warn "跳过 $(basename "$_p")（0 字节）"; _n_skip=$((_n_skip + 1)); continue
+        fi
+        if [ "$_age" -lt 120 ]; then
+            warn "跳过 $(basename "$_p")（${_age}s 前刚写过，可能还在落盘）"
+            _n_skip=$((_n_skip + 1)); continue
+        fi
+        _picked="$_p"; break
+    done <<EOF
+$_all
+EOF
+    [ -n "$_picked" ] || die "$_C_DIR 里没有可用的完整 ckpt（全部 0 字节或刚落盘）"
+    _bs=$(basename "$_picked" .pt); _st=${_bs#ckpt_}; _st=$((10#$_st))
+    if [ $((_st % 1000)) -eq 0 ]; then _lb="C$((_st / 1000))K"; else _lb="C${_st}"; fi
+    C_POINTS+=("$_lb=$_picked")
+    echo "  🅲  C 类点：自动取最新完整 ckpt → $_lb ($_picked)"
+    [ "$_n_skip" -gt 0 ] && warn "已跳过 $_n_skip 个不完整/刚落盘的 ckpt"
+fi
+
+# ABC_STEPS 显式给定时按步数取（不存在的跳过，不 die）
+if [ -z "${ABC_CKPT_C:-}" ] && [ -n "${_steps:-}" ]; then
     _IFS_OLD="$IFS"; IFS=','
-    for _it in $ABC_EXTRA; do
-        [ -n "$_it" ] || continue
-        _lb="${_it%%=*}"; _pth="${_it#*=}"
-        [ -f "$_pth" ] || die "ABC_EXTRA 里的权重不存在: $_pth"
-        EXTRA_ARGS+=(--ckpt-extra "$_lb=$_pth")
-        EXTRA_LABELS+=("$_lb=$_pth")
-    done
-    IFS="$_IFS_OLD"
-else
-    ABC_EXTRA_STEPS="${ABC_EXTRA_STEPS:-10000,40000}"
-    _IFS_OLD="$IFS"; IFS=','
-    for _st in $ABC_EXTRA_STEPS; do
+    for _st in $_steps; do
         [ -n "$_st" ] || continue
-        # 补成 16 位（官方写死 ckpt_{cur_step:016}.pt）
-        _f=$(printf 'ckpt_%016d.pt' "$_st" 2>/dev/null) || die "步数不是数字: $_st"
+        _f=$(printf 'ckpt_%016d.pt' "$_st" 2>/dev/null) || die "ABC_STEPS 里有非数字: $_st"
         _pth="$_C_DIR/$_f"
         if [ ! -f "$_pth" ]; then
-            warn "跳过 $_st（不存在: $_pth）"
+            warn "跳过 $_st（不存在: $_pth）—— 训练还没到这一步？"
             continue
         fi
-        # 标签：5K / 10K / 40K
         if [ $((_st % 1000)) -eq 0 ]; then _lb="C$((_st / 1000))K"; else _lb="C${_st}"; fi
-        EXTRA_ARGS+=(--ckpt-extra "$_lb=$_pth")
-        EXTRA_LABELS+=("$_lb=$_pth")
+        C_POINTS+=("$_lb=$_pth")
     done
     IFS="$_IFS_OLD"
+    [ ${#C_POINTS[@]} -gt 0 ] \
+        || die "ABC_STEPS=$_steps 里的档位在 $_C_DIR 都不存在（现有: $(ls "$_C_DIR" 2>/dev/null | grep -c '^ckpt_') 个）"
 fi
 
 echo "  🅰️  A (官方 224² 基线) : $CKPT_A"
 echo "  🅱️  B (迁移未训练)     : $CKPT_B"
-echo "  🅲  C (主点 ${ABC_MAIN_STEP})   : ${CKPT_C:-<未找到>}"
-for _x in "${EXTRA_LABELS[@]}"; do
-    echo "  ➕ 额外点 ${_x%%=*}  : ${_x#*=}"
+for _x in "${C_POINTS[@]}"; do
+    echo "  🅲  C 类点 ${_x%%=*}  : ${_x#*=}"
 done
 [ -f "$CKPT_A" ] || die "A 点权重不存在: $CKPT_A（先跑 11 号下载，或设 ABC_CKPT_A）"
 [ -f "$CKPT_B" ] || die "B 点权重不存在: $CKPT_B（先跑 11/13 号迁移，或设 ABC_CKPT_B）"
-if [ -z "$CKPT_C" ]; then
-    die "C 点权重没找到（15 号还没跑完？或设 ABC_CKPT_C=<ckpt 绝对路径>）"
-fi
-[ -f "$CKPT_C" ] || die "C 点权重不存在: $CKPT_C"
-ok "基础三点都在；额外点 ${#EXTRA_LABELS[@]} 个"
+ok "A/B 在；C 类点 ${#C_POINTS[@]} 个"
 
 # ⚠️ sha256_partial 查不出中间块损坏（项目踩过：115K corrupted 被当合格），
 #    这里只做「文件存在 + 非零」，完整性需交付前全量 sha256sum 比对。
-for _f in "$CKPT_A" "$CKPT_B" "$CKPT_C"; do
+for _f in "$CKPT_A" "$CKPT_B" "${C_POINTS[@]#*=}"; do
     _sz=$(stat -c %s "$_f" 2>/dev/null || echo 0)
     [ "$_sz" -gt 0 ] || die "权重文件是 0 字节: $_f"
 done
@@ -280,7 +304,7 @@ echo "## 🚀 开始评测"
 echo "  🖼️  渲染分辨率 : 448²（三点统一；A 的输入 224²、B/C 的输入 448²）"
 echo "  🎯 模式       : self,heldout（self=自重建非泛化，heldout=真泛化，分开报）"
 echo "  🎚️  只评       : ${ABC_ONLY:-全部点}"
-echo "  📊 评测点数   : 3 基础 + ${#EXTRA_LABELS[@]} 额外"
+echo "  📊 评测点数   : A/B 2 基础 + C 类 ${#C_POINTS[@]} 个"
 echo "  🔢 场景上限   : ${ABC_LIMIT}（0=全量）"
 echo "  💾 结果 json  : $ABC_OUT"
 echo "  🖼️  拼图目录   : $ABC_SHEET_DIR"
@@ -296,11 +320,14 @@ ARGS=(--repo "$REPO_2X"
       --scenes-file "$SCENES_FILE"
       --ckpt-a "$CKPT_A"
       --ckpt-b "$CKPT_B"
-      --ckpt-c "$CKPT_C"
       --out "$ABC_OUT"
       --sheet-dir "$ABC_SHEET_DIR")
-# 额外 C 类点（5K/10K 等），每个都是 `--ckpt-extra 标签=路径`
-[ ${#EXTRA_ARGS[@]} -gt 0 ] && ARGS+=("${EXTRA_ARGS[@]}")
+# 🔴 2026-12-15 取消主点：所有 C 类点都走 `--ckpt-extra 标签=路径`（70 号
+#    `:875` 只在 `--ckpt-c` 非空时才加 points["c"]，所以不传它就是「无主点」）。
+#    这样 70 号的「基础三点」退化成 A/B 两点 + N 个 C 类点，汇总表并列不设主次。
+for _x in "${C_POINTS[@]}"; do
+    ARGS+=(--ckpt-extra "$_x")
+done
 [ -n "$ABC_ONLY" ] && ARGS+=(--only "$ABC_ONLY")
 # 评测顺序（验证「顺序污染」用；留空 = 默认 a,b,c,x0,x1 即额外点排最后）
 [ -n "${ABC_POINT_ORDER:-}" ] && ARGS+=(--point-order "$ABC_POINT_ORDER")
