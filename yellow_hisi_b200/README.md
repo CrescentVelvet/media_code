@@ -353,6 +353,60 @@ ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e5/ckpt_formal \
 ABC_STEPS=10000,40000,80000,120000 bash 17_eval_abc.sh
 ```
 
+### E7 命令（随机背景 + alpha_dense_loss，方案 ABLATION_448_P8_GPP64_ALPHA_BG.md）
+
+> 🔵 E5 停训于 C80K 主判定档（2026-12-16 峰哥停），E7 独占卡。基座 = **E3 C80K
+> ckpt 续训微调**（21:57 拍板，与 E5 同款策略）：`mvp_weights_path` 指向 E3 存档
+> C80K（与 81 号 `--m1-src` 同一个文件），weights-only init、step 0 起 120K 全程
+> E7 语义（bg=random + alpha_dense_loss 同开，**无 warmup**——C80K 几何已成熟）。
+> **新增开关 `HISI_B200_ENTRY=alpha_bg`**（13 号选 12c 注册器）——14b/15b 内部
+> 已强制，**不用手动带**；不设则行为与 E3/E4 完全一致。
+> **与 E4/E5 不同：没有初始 ckpt 生成步骤**（无 80/81 号对应物）——state_dict
+> 与 KC 完全同构（无新增参数），直接吃 E3 存档 C80K。
+> 判定（方案 §4/§12.3）：**不是 PSNR 提升**——DL3DV heldout ≥ E3 C80K **起点**
+> −0.1dB（不劣化）+ alpha 分布向 0/1 集中 + ED 多视角自洽（辅助观察）。
+> ⚠️ 归因 caveat：微调范式下 heldout 提升无法区分 alpha 机制 vs 多训通用收益，
+> **不为 PSNR 提升背书**（对照组 = E3 白背景续训，backlog）。
+> ⚠️ lazy 吸引子监控：C80K 时半透明偷懒解已学成 80K 步；启动后前几百~2K 步
+> 按方案 §12.2 判读（photometric 跳高回落速度 + alpha_sat 响应），日志贴回 AI。
+
+```bash
+cd ~/w00950754/media_code/yellow_hisi_b200
+git pull                     # 拉到 12c + alpha_bg yaml + 14b/15b
+source ~/miniconda3/etc/profile.d/conda.sh && conda activate finesplat
+
+# ① 冒烟两档对比（定权重 + batch，方案 §7.4）
+#    14b 内部强制 ENTRY=alpha_bg；torchrun 前先跑 12c 自检硬门
+#    （rand→ones 等价 = bg 传递链路验证，含 backward 复用 ctx 的头号坑防线）
+HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+  bash 14b_smoke_alpha_bg.sh                      # ALPHA_W 默认 0.03
+HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+HISI_B200_ALPHA_W=0.1 \
+HISI_B200_OUT_DIR=~/w00950754/model/exp448_smoke_alpha_bg_w01 \
+  bash 14b_smoke_alpha_bg.sh
+#    ⚠️ 第二档必须换 OUT_DIR——14b 有硬门：ckpt 目录已有 .pt 拒绝启动
+#       （防 resume 误加载污染语义）
+# 对比两档的 alpha_mean/alpha_sat 响应速度 + s/step、显存峰值 → 贴回给 AI 定档
+
+# ② 正式 120K（E3 C80K init → 全程 E7 语义；有效 batch = 卡数×BATCH）
+#    ⚠️ E3 C80K 默认路径已内置（无需带变量，存在性+大小>100MB 检查）：
+#      ~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt
+#    ⚠️ 启动后前几百~2K 步把日志贴回给 AI（lazy 吸引子判读，方案 §12.2）
+HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+HISI_B200_BATCH=<①实测> HISI_B200_GPUS=0,2,3,6 \
+HISI_B200_ALPHA_W=<①定档> \
+  bash 15b_formal_alpha_bg.sh
+
+# ③ 曲线与评测
+#    16 号：OUT_DIR 指 15b 输出根（默认 exp448_alpha_bg；含 gpu_bN 子目录兜底搜索）
+#    🔴 70 号**不需要** ENTRY（与 E5 不同）：E7 ckpt 与 KC 同构（无新参数），
+#    走默认 KC 构造，unexpected 硬门不会触发。
+HISI_B200_OUT_DIR=~/w00950754/model/exp448_alpha_bg \
+  bash 16_plot_curve.sh
+ABC_CKPT_DIR=~/w00950754/model/exp448_alpha_bg/4gpu_b<①实测>/ckpt_formal \
+ABC_STEPS=10000,40000,80000,120000 bash 17_eval_abc.sh
+```
+
 ### 导出评测 ckpt（20 号：只留 EMA 的瘦身 pt，下载回本机评测）
 
 训练 ckpt 每个 5.0 GB（model 1.60 + ema 1.60 + optimizer 1.93），下载回本机评测太慢。
