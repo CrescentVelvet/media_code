@@ -407,7 +407,41 @@ different from other tensors on cuda:0 (when checking argument in method wrapper
 
 ---
 
-### 2.15 🔴 B004（depth3x）的接入要点
+### 2.15 🔴 B004（depth3x，已判负归档）与 E5（cascade）的接入要点
+
+#### 2.15a E5 cascade（当前有效，2026-12-16）
+
+**推理必须设 `HISI_B200_ENTRY=cascade`** —— 70 号按它选注册器（`12b_register_cascade_model.py`
+注册 `CascadeTwoExpert`，内部已调 12 号注册 KC，两者共存不覆盖）。**不设就会用 KC 构造，
+602 个 `m1./m2./m3.` 键全部 unexpected 被硬门拦**（这正是防护，别用 `ABC_ALLOW_UNEXPECTED=1` 绕过）。
+
+```bash
+HISI_B200_ENTRY="cascade" \
+CKPT=".../B004-ABLATION_448_P8_GPP64_CASCADE/ckpt_0000000000080000.pt" \
+CONFIG="$MC_DIR/finesplat/configs/stage1/exp448_p8_gpp64_cascade.yaml" \
+OUT_ROOT=".../b005_e5_80k" LABEL="b005_e5_80k" \
+  bash 43_batch_b003.sh
+```
+
+**E5 ckpt 结构**（与 B003/B004-depth3x 都不同）：顶层**只有 `ema`（689 键）**；
+`m1`/`m2`/`m3` 各 229 键（每段 2/4/8 层）+ `proj12.weight` + `proj23.weight`。
+推理 `missing=0`、unexpected=198（3×66 个 `loss_computer`，级联段前缀，70 号白名单已支持）。
+
+**50 号测 FLOPs 要传注册器类型**：CONFIGS 第 8 项 `reg_kind="cascade"` → 走 12b。
+**层数字段必须按架构区分**：cascade 的 yaml 里 `stage*_nlayer` 仍是 2/4/8（**每段**），
+直接读会写成「2/4/8」与 E3 无法区分 → 代码里按 `reg_kind` 输出「2/4/8 ×3段」。
+
+**实测（2026-12-16，34 例）**：E5 **23.6888 dB**，vs B003 **+0.1461**（t=+7.16，
+33/34 胜，CI 不含零 → 显著）。参数量 724.20 M、FLOPs 7323.38 G。
+
+> ✅ **E5 与 B003 同为 80K → 同步数对比**，差异可干净归因于级联架构
+> （depth3x 那版 B004 只有 40K，步数混淆无法归因，见 §附 第 3 条陷阱）。
+> **cascade 与 depth3x 的 FLOPs 几乎相同**（7323 vs 7290，差 0.5%），参数量 cascade 更大
+> （724.20 vs 470.39 M，1.54×），但质量 cascade 显著更好 → **等算力下级联优于简单加深**。
+
+#### 2.15b B004 depth3x（已判负归档，仅留档）
+
+
 
 **推理**（`43_batch_b003.sh` 全部参数可覆盖）：
 
@@ -863,6 +897,9 @@ pip install imageio imageio-ffmpeg      # 不要加 --no-deps
 | | `56_build_sixway_ppt.sh` → `55_build_sixway_ppt.py` | **六方版**（含 B004 depth3x），一行六列（148.7pt） |
 | 六方统计 / 出图 | `53_sixway_stats.py` / `54_make_sixway_figures.py` | B004 读 `b004_e4_40k` 目录 |
 | 六方视频 | `hisilicon_bench/52_batch_sixway_videos.sh` | 五臂复用 + B004 新渲；相机走 `FLOP_CONFIG` |
+| **E5 六方** | `57_sixway_e5_stats.py` / `59_make_sixway_e5_figures.py` | 输出 `sixway_e5.*`，**不覆盖** depth3x 版 |
+| | `hisilicon_bench/58_batch_sixway_e5_videos.sh` | 五臂复用 + E5 新渲（相机走 cascade yaml） |
+| | `61_build_sixway_e5_ppt.sh` → `60_build_sixway_e5_ppt.py` | **E5 六方 PPT**；表格剔除 depth3x 行 |
 
 ### 主榜 / 四方榜 / 五方榜 / 六方榜的口径差异（别混用）
 

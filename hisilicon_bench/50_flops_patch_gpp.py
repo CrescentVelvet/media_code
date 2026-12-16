@@ -55,6 +55,7 @@ MC_DIR = os.path.dirname(SCRIPT_DIR)
 #    **B004 是 depth3x（6/12/24 层）必须换 yaml**，否则 FLOPs 算的是基线层数。
 BASE_YAML = "exp448_p8_gpp64_2xplat.yaml"
 DEPTH3X_YAML = "exp448_p8_gpp64_depth3x.yaml"
+CASCADE_YAML = "exp448_p8_gpp64_cascade.yaml"
 CONFIGS = [
     ("p4g4_448",  448, 4, 4,  -5.5137, "B001 配方（448²/p4/gpp4）"),
     ("p8g64_448", 448, 8, 64, -6.9,    "B003 配方（448²/p8/gpp64）"),
@@ -64,6 +65,10 @@ CONFIGS = [
     # B004：patch/gpp 与 B003 完全相同，**只有层数 2/4/8 → 6/12/24**
     ("d3x_p8g64_448", 448, 8, 64, -6.9, "B004 配方（448²/p8/gpp64 + depth3x）",
      DEPTH3X_YAML),
+    # E5 cascade：三段 KC（各 2/4/8 层）+ proj12/proj23，等效 42 层但**不是简单加深**
+    # 第 8 项 = 注册器类型（cascade 走 12b）
+    ("casc_p8g64_448", 448, 8, 64, -6.9, "E5 配方（448²/p8/gpp64 + cascade 三段）",
+     CASCADE_YAML, "cascade"),
 ]
 
 
@@ -72,7 +77,7 @@ def log(m):
 
 
 def _build_no_weight(sc70, repo, cfg_path, in_res, dev, patch=None, gpp=None,
-                     sbias=None):
+                     sbias=None, reg_kind="kc"):
     """不灌权重建模型（FLOPs 只看形状）。
 
     复刻 70 号 build_model 的前半段（cwd / sys.path / 薄壳注册 / inference 注入），
@@ -88,7 +93,11 @@ def _build_no_weight(sc70, repo, cfg_path, in_res, dev, patch=None, gpp=None,
         sys.path.insert(0, repo)
     os.chdir(repo)
 
-    reg_path = os.path.join(MC_DIR, "finesplat", "12_register_known_camera_model.py")
+    # 🔴 注册器要跟着模型类走（2026-12-16）：cascade 用 12b，KC 用 12 号。
+    #    12b.register 内部已调 12 号（KC 共存注册），所以 cascade 分支也能取到 KC。
+    _reg_file = ("12b_register_cascade_model.py" if reg_kind == "cascade"
+                 else "12_register_known_camera_model.py")
+    reg_path = os.path.join(MC_DIR, "finesplat", _reg_file)
     spec = importlib.util.spec_from_file_location("_reg", reg_path)
     reg = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(reg)
@@ -158,6 +167,7 @@ def main():
     for _row in CONFIGS:
         label, res, patch, gpp, sbias, note = _row[:6]
         yaml_name = _row[6] if len(_row) > 6 else None
+        reg_kind = _row[7] if len(_row) > 7 else "kc"
         cfg_path = (os.path.join(os.path.dirname(args.config), yaml_name)
                     if yaml_name else args.config)
         log(f"\n══ {label}  {note}")
@@ -168,7 +178,8 @@ def main():
         #    会丢注释与部分键，构造出的 model 变成 None；build_model 也不适合这里，
         #    它必传 ckpt 且各配置形状不同、权重不能混用）。
         model, cfg, info = _build_no_weight(sc70, args.repo, cfg_path, res, dev,
-                                            patch=patch, gpp=gpp, sbias=sbias)
+                                            patch=patch, gpp=gpp, sbias=sbias,
+                                            reg_kind=reg_kind)
         n_param = sum(p.numel() for p in model.parameters())
 
         # 🔴 归一化工具必须在 build_model 之后 import（它才 chdir 到 repo 并设好 sys.path）
@@ -202,15 +213,21 @@ def main():
             model(inp, tgt)
         flops = flop_counter.get_total_flops()
         n_gauss = (res // patch) ** 2 * gpp * V
+        _nl = (int(cfg.model.stage1_nlayer), int(cfg.model.stage2_nlayer),
+               int(cfg.model.stage3_nlayer))
+        # 🔴 cascade 的 yaml 里 nlayer 仍是 2/4/8（**每段**），但实际是三段串联，
+        #    等效 3×14=42 层。直接读 yaml 会把 E5 写成「2/4/8」，与 E3 无法区分。
+        if reg_kind == "cascade":
+            _layers = "%d/%d/%d ×3段" % _nl
+        else:
+            _layers = "%d/%d/%d" % _nl
 
         r = {"label": label, "note": note, "in_res": res, "patch": patch,
              "gpp": gpp, "n_param": n_param, "flops": flops,
              "gflops": flops / 1e9, "n_gaussians_total": n_gauss,
              "tokens_per_view": (res // patch) ** 2,
-             # 层数写进结果：depth3x 与基线的唯一差异就是它
-             "n_layers": "%d/%d/%d" % (int(cfg.model.stage1_nlayer),
-                                       int(cfg.model.stage2_nlayer),
-                                       int(cfg.model.stage3_nlayer)),
+             "arch": reg_kind,
+             "n_layers": _layers,
              "yaml": os.path.basename(cfg_path)}
         results.append(r)
         log(f"  参数量 {n_param/1e6:8.2f} M")

@@ -23,6 +23,8 @@
 > | **DSL 里写上标字符** | `PLAYBOOK.md` §2.14b：微软雅黑缺 `⁰`，写 `2^10` | `Font Microsoft YaHei lacks characters: ⁰` |
 > | **FLOPs 表留空/瞎填海思** | `PLAYBOOK.md` §2.14a：标「不可测」并写脚注 | 数字不可核实 |
 > | **给 depth3x ckpt 配基线 yaml** | `PLAYBOOK.md` §2.15：CONFIG 传 depth3x yaml | 70 号硬门拦（这正是防护，别用 ABC_ALLOW_UNEXPECTED=1 绕过） |
+> | **E5 cascade 推理忘设 `HISI_B200_ENTRY=cascade`** | `PLAYBOOK.md` §2.15a：70 号按它选注册器 | 用 KC 构造，602 个 `m1./m2./m3.` 键全 unexpected 被硬门拦 |
+> | **cascade 层数直接读 yaml** | `PLAYBOOK.md` §2.15a：按 `reg_kind` 输出「2/4/8 ×3段」 | 写成「2/4/8」与 E3 无法区分（yaml 里 nlayer 是每段的） |
 > | **六方视频整目录 `mv b003 b004`** | `PLAYBOOK.md` §2.15 / 52 号：渲到临时目录再搬 | b003 的复用帧被一起带走，b003 变空 |
 > | **对比表按数值（FLOPs/PSNR）排序** | `PLAYBOOK.md` §4.6b：按演进时间顺序，与视频页 arm 顺序一致 | 演进链断了（B001 排在自己后代后面、海思垫底），跨页对照要重新找位置 |
 > | **图内/DSL 文字用 Markdown 或 emoji** | `PLAYBOOK.md` §2.14b：星号不解析会原样显示；`⁰`/`⚠️` 微软雅黑缺字 | 页面出现 `**xxx**` 原文，或 slidep 报 `Font Microsoft YaHei lacks characters` |
