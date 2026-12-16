@@ -46,7 +46,7 @@ E3（lr 1e-5 + warmup 2000 + random target，85K 全程跑完）已闭合（来�
 | 1 | **定位** | 并行改进臂：验证「GT 深度能否在 E3 backbone 上再提升几何」 | E3 已闭合但有提升空间；深度 GT 是比 random target 更强的几何锚 |
 | 2 | **与 E3 关系** | 基于 **E3 C80K ckpt 暖启**（峰哥确认 C80K 为 C10K/C40K/C80K 三点最佳） | 不改结构 → 第 0 步与 E3 逐位等价（`depth_loss_weight=0` sanity check 可证） |
 | 3 | **步数与 schedule**（2026-12-14 晚改） | **再训 120K 个新 step，与 E4（DEPTH3X）同款设置**：C80K 暖启（只载 model 权重，**不恢复 optimizer/EMA/step**）→ step 从 0 重新计 → warmup 2000 → cosine horizon 120K → lr 1e-5 跑满 | E4 文档已否决「stop 超 horizon」（CosineAnnealing 超 T_max 行为未验证）；「horizon 改 200K」则 80K 处 lr 与 E3 不一致且偏离 E4 设置。**E6 = C80K 暖启的完整 120K 周期**，与 E4 = from scratch 的完整 120K 周期结构对称，唯一变量是初始化 + depth loss |
-| 4 | **数据集** | **待定**。峰哥在黄区找 UE 渲染带深度数据，找到后报规格 | §4 的规格验收清单即核对口径；BEDLAM 留作备选 |
+| 4 | **数据集**（2026-12-16 定） | **已定：Hypersim**（Apple, ICCV 2021，V-Ray 合成室内，74,619 帧 / 461 场景），黄区 `~/w00950754/dataset/Hypersim` | §4.1 官方说法【文档】已核实；84 号检验 + 21 号薄壳已备好，跑完贴回 VERDICT 落为实测；BEDLAM 留作备选 |
 | 5 | **混合比例 / RGB 稀释** | 悬置，依赖数据规格 | 数据视差分布决定 RGB 是否稀释；见 §9 开放问题 |
 | 6 | **成功阈值** | **a 判定 + b 报告** | 主判定 heldout PSNR（DL3DV）：D2 − 外部对照 ≥ **+0.1 dB** 有效、≥ **+0.3 dB** 值得合并（与 E4 决策 2 同门槛）；depth MAE / δ<1.25 只报告不判定，防「指标打架」重蹈 110K 教训 |
 | 7 | **消融结构**（2026-12-14 晚改） | **单臂 D2，不做三臂消融**。D1（纯 UE 数据无 depth loss）由峰哥其他实验覆盖，作**外部对照**；D3（像素置换）砍掉 | 峰哥决策：结构整洁优先。外部对照的条件一致性验收要求见 §5；遗留风险（无法排除「任意数值正则」假说）记入 §9 |
@@ -193,23 +193,41 @@ loss_metrics["loss"] = loss_metrics["loss"] + depth_loss_weight * depth_loss
 
 ---
 
-## 4. 数据集（待定，峰哥黄区寻找中）
+## 4. 数据集（已定：Hypersim，2026-12-16 下载至黄区）
 
-**状态**：峰哥要在黄区找一批之前用 UE 渲染的带深度数据，找到后报规格。
-BEDLAM（250 序列，DEPTH_EXPERIMENT §3 已实测：相机 yaw 极差 max 18.1°、只能承担深度监督）
-留作备选。规格报到前，混合比例与 depth_loss_weight 终值不定。
+**状态**：峰哥已下载开源数据集 **Hypersim**（Apple, ICCV 2021，V-Ray 合成室内场景，
+74,619 帧 / 461 场景）到黄区 `~/w00950754/dataset/Hypersim`。BEDLAM 留作备选。
+检验脚本 `finesplat/84_inspect_hypersim.py` + 薄壳 `yellow_hisi_b200/21_inspect_hypersim.sh`
+已备好（本机 mock 端到端验证通过），黄区跑完贴回 VERDICT 后本节「官方说法」全部落为实测。
 
-### 4.1 规格验收清单（峰哥报规格时按此核对，全部数据可回原文核对）
+### 4.1 规格验收清单（官方说法【文档】已核实，84 号实测验证方式在右列）
 
-| 项 | 要求 / 判别法 | 影响 |
-|---|---|---|
-| 序列数 / 帧数分布 | 帧数 ≥ 41（2Xplat 窗口 (40,75) 下限）；给出 min/p50/max | 决定可用序列比例与混合池大小 |
-| 相机视差 | 逐序列 yaw 极差与位置极差（解包裹后全帧极差，DEPTH_EXPERIMENT §3.2 同款方法） | 判 RGB 稀释程度：视差大 → RGB 监督有效；近静止 → RGB ≈ 单图自重建 |
-| 深度语义 | 平面性检验：mask 内明显平面拟合 `1/x ~ (u,v)` 比 R²（`83_probe`）；`1/z` 线性 = Z 深度，`1/d` 线性 = 径向距离 | **决定要不要 径向→z 换算**；2Xplat dist 是沿射线距离，GT 是径向则零换算 |
-| 深度异常值 | 逐帧查 NaN / 0 / inf（BEDLAM 实测「本帧干净不能外推其他目录」同款纪律） | valid 掩码质量 |
-| 内参/外参格式 | UE 左手系+度+cm → OpenCV 右手系+米制；按轴序重写并验证（DEPTH_EXPERIMENT §7.2 教训：不能套 FLIP_GL2CV） | 位姿正确性 |
-| 分辨率与比例 | 原分辨率 → 448² 的 crop/resize 路径与畸变 | 深度 NEAREST 采样对齐 |
-| 覆盖域 | 是否含人像/多视角/静止 | 决定混合比例与 RGB 稀释处理 |
+| 项 | Hypersim 官方说法【文档，需实测验证】 | 84 号怎么验 | 影响 |
+|---|---|---|---|
+| 结构 | `ai_VVV_NNN/images/scene_cam_XX_final_hdf5/`（color.hdf5）+ `scene_cam_XX_geometry_hdf5/`（depth_meters.hdf5、position.hdf5、normal_world.hdf5）；HDF5 key=`dataset` | 目录扫描识别 OFFICIAL / 第三方 tar / 未知 | 转换脚本的数据源路径 |
+| 帧数分布 | 多轨迹（cam_00/01...，random walk 无碰撞路径），帧数分布【待实测】 | 逐轨迹统计 min/p25/med/p75/max，≥41（窗口 (40,75) 下限）占比 | 可用轨迹比例与混合池大小 |
+| 相机视差 | random walk 路径（官方），视差大概率充足【待实测】 | ⚠️ 当前 84 号未含视差项——结构/帧数达标后由转换前的 `82_check_scale_alignment` 补 yaw/位置极差（DEPTH_EXPERIMENT §3.2 同款方法） | 判 RGB 稀释程度 |
+| **深度语义** | **`depth_meters.hdf5` = 射线距离（非 z-depth）**【文档】——与 dist（沿射线距离）**天然一致**，理论上零换算 | position.hdf5 + 外参反推相机系，对比 depth 与 z_cam / r_cam 中位比值：ray≈1 → RAY_DISTANCE；z≈1 → Z_DEPTH（第三方已余弦校正）。对拍残差联合验证内/外参/尺度 | **决定要不要 z→径向换算**；ray 则零换算 |
+| 异常值 | NaN（窗户/天空）【文档】 | 采样统计 NaN/inf/≤0 占比，valid 中位数 | valid 掩码质量 |
+| 内参 | 不逐场景存，固定 1024×768 / FoV 60° / 方形像素【文档】 | fx=512/tan(30°)≈886.23 推导值代入对拍（方向依赖内参） | 448² resize 时的内参缩放 |
+| 外参 | `camera_keyframe_positions/orientations.hdf5`，OpenGL cam→world【文档】 | **OpenGL→OpenCV 右乘 diag(1,-1,-1)**（FLIP_GL2CV）后对拍 | ⚠️ **清单反转**：原 UE 假设「不套 FLIP_GL2CV」不适用于 Hypersim——它**反而需要** |
+| 尺度 | asset units（通常 inches），`metadata_scene.csv` 的 `meters_per_asset_unit`≈0.0254【文档】 | position 换算到米后对拍；深度直方图 p5/p50/p95（室内 ≤10m 为主，sigmoid 可用区间友好） | §3.3 尺度验收前奏 |
+| split | 官方 `metadata_images_split_scene_v1.csv`【文档】 | 检查存在性；缺失则 WARN（混合采样需自行划分防泄露） | 防训练/验证泄露 |
+| 分辨率 | 1024×768【文档】 | 实测 depth shape | 448² 的 crop/resize 路径与深度 NEAREST 采样对齐 |
+| 覆盖域 | 全室内合成场景【文档】 | 结构探测场景名汇总 | 混合比例与域偏移风险 |
+
+⚠️ **84 号验收判定逻辑**（本机 mock 已验证）：ray 与 z 混合 → **FAIL（MIXED）**；
+纯 ray + 对拍残差<5% → PASS；纯 z → WARN（数据没错但转换脚本需乘 1/cos(θ) 还原）；
+语义一致但对拍残差大 → WARN（内/外参/尺度可疑，人工复核）。
+
+### 4.2 混合采样原则（沿用 DEPTH_EXPERIMENT §5.1 的两条理由，数据定后量化）
+
+1. **灾难性遗忘**：只用深度域数据续训会覆盖 DL3DV 先验，17 号 DL3DV heldout 掉点；
+2. **零视差归因失真**：若深度域数据近静止，只用它训 RGB 会退化成单视角复制，
+   D2 增益会变成「防过拟合」而非「提升几何」。
+
+混合比例初值候选 **1:1 冒烟**（沿用 MVP 对齐）→ 看 17 号 DL3DV heldout 掉点，
+超 **0.5 dB** 阈值降比例（沿用 DEPTH_EXPERIMENT §5.5 门槛纪律）。
 
 ### 4.2 混合采样原则（沿用 DEPTH_EXPERIMENT §5.1 的两条理由，数据定后量化）
 
@@ -286,15 +304,19 @@ D2 − D1ext < +0.1 dB → 「深度只作正则、不改前向信息量，上�
 
 ## 8. 执行顺序
 
-1. **数据规格确认**：峰哥报规格 → 按 §4.1 清单核对 → `83_probe` 判深度语义（径向 vs Z）。
-2. 写 `81_convert_depth_data.py`（含 S1 预平移）→ `82_check_scale_alignment.py` **先验收尺度**（§3.3）。
-3. 打 patch（§3.4 六处）→ 01g 断言同步 → 13 号门 4 复核。
-4. 冒烟：单臂 D2 先 5K 步（20–30 场景），判据：loss 下降、depth MAE 收敛、无 NaN、
+0. **数据验收（已备好，2026-12-16）**：`bash yellow_hisi_b200/21_inspect_hypersim.sh`
+   → 贴回 VERDICT → §4.1「官方说法」落为实测。FAIL 时先修复再往下走。
+   （`83_probe` 的深度语义判别已由 84 号的 position+外参对拍覆盖，方法更严谨——
+   平面性检验依赖场景有平面，对拍不依赖场景假设。）
+1. 写 `81_convert_depth_data.py`（含 S1 预平移）→ `82_check_scale_alignment.py` **先验收尺度**（§3.3），
+   同时补逐轨迹 yaw/位置极差（DEPTH_EXPERIMENT §3.2 同款方法，判 RGB 稀释）。
+2. 打 patch（§3.4 六处）→ 01g 断言同步 → 13 号门 4 复核。
+3. 冒烟：单臂 D2 先 5K 步（20–30 场景），判据：loss 下降、depth MAE 收敛、无 NaN、
    RGB loss 不显著劣化、sanity check 通过。
-5. 全程：D2 暖启跑满 120K 新步（step 0→120K），新 OUT_DIR `4gpu_b2_e6`。
-6. 17 号评测（`ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e6/ckpt_formal`，
+4. 全程：D2 暖启跑满 120K 新步（step 0→120K），新 OUT_DIR `4gpu_b2_e6`。
+5. 17 号评测（`ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e6/ckpt_formal`，
    主点 D120K + 额外 D40K/D80K），按 §7 判定。
-7. 结果回填 `finesplat/EXPERIMENTS.md`（标「来源：黄区手动执行」，与本机数据分行，不混算）。
+6. 结果回填 `finesplat/EXPERIMENTS.md`（标「来源：黄区手动执行」，与本机数据分行，不混算）。
 
 ---
 
