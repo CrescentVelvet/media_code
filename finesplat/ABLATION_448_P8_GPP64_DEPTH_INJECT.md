@@ -199,6 +199,7 @@ loss_metrics["loss"] = loss_metrics["loss"] + depth_loss_weight * depth_loss
 74,619 帧 / 461 场景）到黄区 `~/w00950754/dataset/Hypersim`。BEDLAM 留作备选。
 检验脚本 `finesplat/84_inspect_hypersim.py` + 薄壳 `yellow_hisi_b200/21_inspect_hypersim.sh`
 已备好（本机 mock 端到端验证通过），黄区跑完贴回 VERDICT 后本节「官方说法」全部落为实测。
+**首轮 FAIL=84 号 KV 误读 bug（已修复 `be73dda`），重跑回执见 §4.0——验收闭环，解锁 81 转换。**
 
 ### 4.0 首轮验收回执（2026-12-16，来源：黄区手动执行）
 
@@ -220,9 +221,13 @@ loss_metrics["loss"] = loss_metrics["loss"] + depth_loss_weight * depth_loss
   11 条（min 6），本地 7 条，差的 4 条在缺下场景区——口径自洽。
 - **缺 143 场景是下载覆盖缺口不是数据缺陷**：254 train 场景（~37K 帧 released）
   对 D2 单变量结论足够；是否补齐下载待定（峰哥决策）。
-- ⚠️ 深度语义 VERDICT 未贴回；官方文档已明确 `depth_meters` = **到光心欧氏距离**
-  （"a better name would be distance_from_camera_meters"，非 planar z-depth），
-  与 dist 天然一致有文档背书，实测复核待 21 号重跑。
+- **深度语义实测闭环（2026-12-16，黄区重跑 21 号）**：`VERDICT: WARN (6/7 PASS +1WARN)
+  | depth=RAY_DISTANCE | scenes=314 tracks=483 frames≥41=99%`——官方文档说法与实测一致，
+  dist 语义天然对齐，**81 转换零换算**；唯一 WARN 是 coverage（下载缺口，已复核定性
+  非数据缺陷）。结构/帧数/语义/尺度/异常值/split 六项 PASS。对拍残差与 p50/p95 细值
+  在 JSON 报告【未贴回】。
+  附：官方文档明确 `depth_meters` = **到光心欧氏距离**
+  （"a better name would be distance_from_camera_meters"，非 planar z-depth）。
 
 ### 4.1 规格验收清单（官方说法【文档】已核实，84 号实测验证方式在右列）
 
@@ -231,7 +236,7 @@ loss_metrics["loss"] = loss_metrics["loss"] + depth_loss_weight * depth_loss
 | 结构 | `ai_VVV_NNN/images/scene_cam_XX_final_hdf5/`（color.hdf5）+ `scene_cam_XX_geometry_hdf5/`（depth_meters.hdf5、position.hdf5、normal_world.hdf5）；HDF5 key=`dataset` | 目录扫描识别 OFFICIAL / 第三方 tar / 未知 | 转换脚本的数据源路径 |
 | 帧数分布 | 多轨迹（cam_00/01...，random walk 无碰撞路径），帧数分布【待实测】 | 逐轨迹统计 min/p25/med/p75/max，≥41（窗口 (40,75) 下限）占比 | 可用轨迹比例与混合池大小 |
 | 相机视差 | random walk 路径（官方），视差大概率充足【待实测】 | ⚠️ 当前 84 号未含视差项——结构/帧数达标后由转换前的 `82_check_scale_alignment` 补 yaw/位置极差（DEPTH_EXPERIMENT §3.2 同款方法） | 判 RGB 稀释程度 |
-| **深度语义** | **`depth_meters.hdf5` = 射线距离（非 z-depth）**【文档】——与 dist（沿射线距离）**天然一致**，理论上零换算 | position.hdf5 + 外参反推相机系，对比 depth 与 z_cam / r_cam 中位比值：ray≈1 → RAY_DISTANCE；z≈1 → Z_DEPTH（第三方已余弦校正）。对拍残差联合验证内/外参/尺度 | **决定要不要 z→径向换算**；ray 则零换算 |
+| **深度语义** | **`depth_meters.hdf5` = 射线距离（非 z-depth）**✅【2026-12-16 实测确认】——与 dist（沿射线距离）**天然一致**，理论上零换算 | position.hdf5 + 外参反推相机系，对比 depth 与 z_cam / r_cam 中位比值：ray≈1 → RAY_DISTANCE；z≈1 → Z_DEPTH（第三方已余弦校正）。对拍残差联合验证内/外参/尺度 | **决定要不要 z→径向换算**；ray 则零换算 → **实测 ray ✅，零换算** |
 | 异常值 | NaN（窗户/天空）【文档】 | 采样统计 NaN/inf/≤0 占比，valid 中位数 | valid 掩码质量 |
 | 内参 | 不逐场景存，固定 1024×768 / FoV 60° / 方形像素【文档】 | fx=512/tan(30°)≈886.23 推导值代入对拍（方向依赖内参） | 448² resize 时的内参缩放 |
 | 外参 | `camera_keyframe_positions/orientations.hdf5`，OpenGL cam→world【文档】 | **OpenGL→OpenCV 右乘 diag(1,-1,-1)**（FLIP_GL2CV）后对拍 | ⚠️ **清单反转**：原 UE 假设「不套 FLIP_GL2CV」不适用于 Hypersim——它**反而需要** |
@@ -239,6 +244,10 @@ loss_metrics["loss"] = loss_metrics["loss"] + depth_loss_weight * depth_loss
 | split | 官方 `metadata_images_split_scene_v1.csv`；schema 已实测核实（`scene_name/camera_name/frame_id/included_in_public_release/exclude_reason/split_partition_name` 六列，flagged 行 split 为空，released=74,619 帧 / 公开场景=457） | 存在性 + **第 7 项 coverage**：缺场景按 split 分列、缺轨迹、flagged 污染、官方短轨迹清单 | 防泄露 + **flagged 过滤是转换硬约束** |
 | 分辨率 | 1024×768【文档】 | 实测 depth shape | 448² 的 crop/resize 路径与深度 NEAREST 采样对齐 |
 | 覆盖域 | 全室内合成场景【文档】 | 结构探测场景名汇总 | 混合比例与域偏移风险 |
+
+**2026-12-16 黄区重跑实测**（来源：黄区手动执行）：结构/帧数（99% ≥41）/深度语义
+（RAY_DISTANCE）/深度尺度/异常值/split 六项 PASS，覆盖度 WARN（§4.0 已复核定性
+为下载缺口，可训）。
 
 ⚠️ **84 号验收判定逻辑**（本机 mock 已验证）：ray 与 z 混合 → **FAIL（MIXED）**；
 纯 ray + 对拍残差<5% → PASS；纯 z → WARN（数据没错但转换脚本需乘 1/cos(θ) 还原）；
@@ -326,6 +335,8 @@ D2 − D1ext < +0.1 dB → 「深度只作正则、不改前向信息量，上�
    ⚠️ 首轮 FAIL 是 84 号读 KV 格式 CSV 的 bug（已修复 `be73dda`），非数据问题；
    重跑版新增第 7 项 coverage，自动核对缺场景/缺轨迹/flagged 污染/官方短轨迹
    （§4.0 回执）。
+   ✅ **已闭环（2026-12-16）**：VERDICT WARN（6/7 PASS +1WARN），depth=RAY_DISTANCE；
+   唯一 WARN=coverage 下载缺口，已复核定性非数据缺陷（§4.0）→ **步骤 1 解锁**。
 1. 写 `81_convert_depth_data.py`（含 S1 预平移）→ `82_check_scale_alignment.py` **先验收尺度**（§3.3），
    同时补逐轨迹 yaw/位置极差（DEPTH_EXPERIMENT §3.2 同款方法，判 RGB 稀释）。
 2. 打 patch（§3.4 六处）→ 01g 断言同步 → 13 号门 4 复核。
