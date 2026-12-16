@@ -269,6 +269,9 @@ def main() -> int:
         # E5 级联（2026-12-15）：12b 注册的 CascadeTwoExpert，与 KC 共存同一
         # ENTRY_MODULE；yaml 仓库基线保留官方类名占位，运行时由 15 号改写
         "src.commands.exp448_entry.CascadeTwoExpert": "级联三段（E5 运行时）",
+        # E7 随机背景+alpha loss（2026-12-16）：12c 注册的 AlphaBgTwoExpert，
+        # 与 KC 共存同一 ENTRY_MODULE；运行时由 14b/15b 改写
+        "src.commands.exp448_entry.AlphaBgTwoExpert": "随机背景+alpha loss（E7 运行时）",
     }
     c.ok(_cn in _CN_OK,
          f"class_name 是 2Xplat 路线的合法值（{_CN_OK.get(_cn, '未知')}）",
@@ -494,6 +497,36 @@ def main() -> int:
              f"num_views 类键没有出现在 {'/'.join(strays) or 'data/model'} 段（写在别处不生效）"
              if strays else f"{key} 只出现在 training 段（写在 data/model 段是死配置）",
              f"发现于 {strays} 段：BaseDataset 只读 config.training.*")
+
+    # ── 12.5. E7 两键（可选；存在才查，兼容基线/E5 yaml）──
+    # 12c 薄壳（AlphaBgTwoExpert）读 training.train_background 与
+    # training.alpha_dense_loss_weight，缺键回退 white/0.0（= KC 行为）。
+    # 基线/E5 yaml 无此两键 → 跳过；E7 yaml（及其 override 产物）有 → 校验。
+    print("\n## 12.5. E7 两键（可选；存在才查）")
+    _tb = g("training.train_background")
+    _adw = g("training.alpha_dense_loss_weight")
+    if _tb is None and _adw is None:
+        c.ok(True, "无 E7 两键（基线/E5 yaml，跳过——12c 薄壳走缺键回退）")
+    else:
+        c.ok(_tb is not None and _adw is not None,
+             "E7 两键成对出现（train_background 与 alpha_dense_loss_weight）",
+             f"train_background={_tb!r} alpha_dense_loss_weight={_adw!r}——"
+             f"只出现一个会让 12c 薄壳走缺键回退，机制变量不完整")
+        _tbv = _unquote(_tb).lower() if _tb is not None else "white"
+        _w = _as_num(_adw) if _adw is not None else 0.0
+        if _tb is not None:
+            c.ok(_tbv in ("white", "random", "rand"),
+                 f"train_background ∈ {{white, random, rand}}（实得 {_tb!r}）")
+        if _adw is not None:
+            c.ok(_w is not None and _w >= 0.0,
+                 f"alpha_dense_loss_weight ≥ 0（实得 {_adw!r}）")
+        # 机制变量成对开关的合理性提示（不硬拦，只警告）
+        if _tbv in ("random", "rand") and _w == 0.0:
+            print("  ⚠️ random 背景但 alpha_dense_loss_weight=0——只开杠杆不开先验，"
+                  "确认是有意的 E7a 变体")
+        if _tbv == "white" and isinstance(_w, (int, float)) and _w > 0.0:
+            print("  ⚠️ 白背景但 alpha_dense_loss_weight>0——先验没有杠杆配合，"
+                  "确认是有意的变体")
 
     # ── 13. pyyaml 交叉验证（有则做） ──
     if has_yaml:

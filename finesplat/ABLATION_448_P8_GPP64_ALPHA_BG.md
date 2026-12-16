@@ -82,23 +82,33 @@
 | 6 | **文档归属** | 独立成文（本文档），不写进 CASCADE.md——是新的消融实验，不是 cascade 内部分支 |
 | 7 | **评测链路** | 70 号零改动直接评（state_dict 与 E3 同构）；海思 v2 34 例 self 口径沿用 E5 防作弊口径 |
 
-## 5. 落地改动清单（未实施）
+## 5. 落地改动清单（✅ 已实施，2026-12-16；行号按 **2Xplat 仓**修正，见 §10）
 
-波及 5 个调用点中的 2 个，其余保持默认行为（签名兼容）：
+⚠️ **行号修正（三轮审查发现）**：本文档 §2/§3 引用的 `stage1.py`/`stage2.py` 是
+**FineSplat 仓**（同事路径 `C:\code\FineSplat`）的文件；E3/E5 训练主仓是
+**2Xplat**（`C:\code\2Xplat`），它**没有** stage1.py/stage2.py——`TwoExpertModel`
+全部实现都在 `model.py` 单文件里。映射：`stage1.py:914`→`model.py:943`
+（`_render_and_compute_loss`）、`923`→`952`（apply）、`937`→`966`（loss_computer）、
+`980`→`1022`（`_training_forward` 调用点）、`963`→`1001`（`_render_target_views`）、
+`1078`→`1148`（EPA）。**`stage2.py:674` 波及项消失**（2Xplat 无 stage2.py）。
 
-| 位置 | 改动 |
+落地形态：**零侵入注册薄壳**（与 E5 的 12b 同款纪律），官方仓一行不改：
+
+| 产物 | 内容 |
 |---|---|
-| `gaussians.py:36` `render` | 加可选参 `background=None`（None→白，`unsqueeze(0)` 成 (1,3)）与 `return_alpha=False`；`backgrounds=` 用传入值；`return_alpha=True` 时返回 `(rendering, alpha)`（alpha 取 `rasterization` 第二返回值，形状 (1,H,W,1)） |
-| `gaussians.py:94` `forward` | 加参 `background: str = "white"`；random 时采样 bg_colors 存 `ctx.bg_colors`，逐视角传 `render`；**恒定**收集 alphas 成 `(B,V,H,W,1)`、`requires_grad_()` 后作为第二输出返回——类型稳定，与 background 无关恒返回两路（白背景时 alphas 免费，rasterization 本就返回） |
-| `gaussians.py:183-192` `backward` | 读 `ctx.bg_colors`（无则白）逐视角重放；`grad_alphas is None`（alphas 未被使用时，如 E3 权重 0）只 backward rendering 单路，否则 `torch.autograd.backward([rendering, alpha], [grad_rgb, grad_alpha])` 两路 |
-| `stage1.py:923`（训练 apply） | ① 解包两路输出（renderings, alphas）② 调用加 `background` 参数，由 config 开关驱动——**无需 self.training 门控**：`_render_and_compute_loss` 是训练独占路径（仅 `stage1.py:980` `_training_forward` 调用），eval 走 `_render_target_views`(1012)/EPA(1078) 不经过这里，天然隔离 |
-| `stage1.py:937`（LossComputer 调用） | 加传 `alphas`（apply 的第二输出） |
-| `stage1.py:963/1078`、`stage2.py:691` | **不动**（默认白背景 + 不取 alpha，行为与现状一致；963/1078 均为 eval 路径：`_render_target_views` 与 EPA pose refine） |
-| `stage2.py:674` | **必须改**（二轮审查抓到的上轮遗漏）：`out = apply(...)` → `out, _ = apply(...)` 解包两路。Stage-2 不投产但代码不能炸 |
-| `loss.py:216-289` | `forward` 加可选参 `alphas=None`；按 config 模式加 `alpha_dense_loss_weight`，计入总 loss 与 edict 输出（含 `norm_alpha_dense_loss` 监控项） |
-| yaml（E7 新 config） | `alpha_dense_loss_weight` + 背景开关（从 E3 原 yaml 复制加两项，E3 yaml 落点【落地时核实】） |
-| 新增：alpha histogram 监控 | 训练侧 edict 加 alpha 统计（alpha_mean / 饱和率 = |α−0.5| 相关）；评测侧在 `stage1.py:963` 变体（`return_alpha=True`）取 alphas 出 histogram——新小工具脚本，判据「alpha 向 0/1 集中」靠它落地 |
-| 新增：两段训练入口 | §7.2 节奏的实现（见 §7.2）：第一段复用 E3 已存档 C5K ckpt【待核实 ckpt 在黄区可见且 resume 语义通】；第二段从 C5K 恢复、换 E7 yaml（bg=random + alpha loss 权重）继续到 120K。**零侵入**，不改官方 `train.py` |
+| `finesplat/12c_register_alpha_bg_model.py` | ① 独立 `GaussianRendererAlphaBg(torch.autograd.Function)`——render/forward/backward 的 E7 版，**不 patch 官方类**（无 monkey-patch 副作用）；官方 `GaussianRenderer` 在同进程继续原行为（eval 路径 `model.py:1001/1148` 不受影响）② `AlphaBgTwoExpert(KC)` 薄壳——只 override `_render_and_compute_loss`（训练独占路径，model.py:1022），解包两路 + background 参数 + alpha_dense_loss 自算 + **保留官方 opacity_loss 正则（model.py:968-976，三轮审查补的遗漏）** ③ register()——与 KC 共存同一 ENTRY_MODULE（复用 KC 类对象，`issubclass=True` 实测）④ `_selfcheck`——构造冒烟（state_dict 与 KC 同构/config 两键读取）+ rand→ones 等价自检 + 形状/梯度通路冒烟 |
+| `finesplat/configs/stage1/exp448_p8_gpp64_alpha_bg.yaml` | 从基线 2xplat.yaml 复制，仅 3 处差异：wandb_exp_name + `train_background: "white"`（占位）+ `alpha_dense_loss_weight: 0.0`（占位）；01g 63/63 项全过（含新增 §12.5 E7 两键段） |
+| `finesplat/01g_check_exp448_2xplat_config.py` | `_CN_OK` 加 `AlphaBgTwoExpert`（第三合法值）+ §12.5 E7 两键可选断言（成对出现/取值合法/机制变量开关合理性警告） |
+| `finesplat/13_exp448_train.py` | `_REG_MAP` 三选：cascade→12b、**alpha_bg→12c**、无 env→12 |
+| `yellow_hisi_b200/14b_smoke_alpha_bg.sh` | E7 冒烟：强制 ENTRY=alpha_bg；torchrun 前**先跑 12c 自检硬门**（rand→ones 等价）；`HISI_B200_ALPHA_W` 两档对比（§7.4）；bash -n 语法过 |
+| `yellow_hisi_b200/15b_formal_alpha_bg.sh` | 两段训练（§7.2 的实现）：第一段 E3 语义（bg=white w=0，与 KC 逐位等价）到 5K——`HISI_B200_E3_C5K` 有存档则 cp 复用跳过，否则从零跑；第二段 resume 换 E7 语义（bg=random w>0）到 120K。P1~P3 精简硬门；bash -n 语法过 |
+| 新增：alpha histogram 监控 | 训练侧 `loss_metrics.alpha_mean/alpha_sat` 已挂 edict（**log_to_console 是否带出【待核实】**，14b 冒烟 §5④ 会确认）；评测侧 histogram 工具脚本——未写，判据落地前补 |
+
+**自检结果（2026-12-16，本机 WSL + 2Xplat）**：构造冒烟全过（state_dict 与 KC
+同构 163 键 = 229−VGG66、config 两键读取、register 链路 `issubclass=True`、
+importlib 取类路径）；**渲染自检降级跳过**——本机 env 无 CUDA toolkit（gsplat
+disabled，`_C=None`），rand→ones 等价/形状/梯度通路**在黄区 14b 冒烟跑全量**
+（同款自检，黄区 gsplat 1.4 fork 扩展已编好）。
 
 ## 6. 风险
 
@@ -177,3 +187,24 @@
 后零侵入纪律完整；待核实 3 项均不阻塞设计、落地时现场核实。**唯一待峰哥决策项：
 排期**——E5 正训往 120K（已到 80K），E7 从零/C5K 起步 120K ≈ 同级资源，黄区
 单机卡分配怎么排（等 E5 完再上 E7，还是分卡并行）。
+
+## 10. 第三轮审查 / 落地记录（2026-12-16 21:5x，代码实施期）
+
+> 排期已闭合：峰哥停 E5，E7 独占卡。本节记录代码实施期的 5 个新发现与自检结果。
+
+| # | 发现 | 等级 | 处置 |
+|---|---|---|---|
+| 1 | **两仓差异**：`C:\code\FineSplat`（同事路径）有 stage1/stage2.py **无 model.py**；`C:\code\2Xplat`（E3/E5 训练主仓）有 model.py **无 stage1/stage2.py**——`TwoExpertModel` 全在 model.py 单文件。本文档此前的 stage1.py 行号引用实为 FineSplat 仓，2Xplat 映射见 §5 头部 | 🔴 重要修正 | §5 行号全部映射到 model.py；**`stage2.py:674` 波及项消失**（2Xplat 无 stage2.py） |
+| 2 | 🔴 **opacity_loss 遗漏**：2Xplat `model.py:968-976` 有随机方向 opacity 正则（`_spherical_harmonics` + sigmoid mean × 0.001，加进 loss）——FineSplat 的 stage1.py **没有**此项，首轮 override 漏了。E3 配方含此项，缺了变量不干净。**张力注意：本项压 opacity（稀疏化），与 alpha_dense_loss（推 α→1）方向相反**——保留是配方一致性要求 | 🔴 配方遗漏 | 12c 已补同款段（含注释标注张力）；**此项同事提案里未提，汇报时要点出** |
+| 3 | **gsplat 版本兼容**：本机 gsplat **1.5.3** 断言 `opacities==(N,)`（rendering.py:285），官方 render 传 `(N,1)` 在本机**同样炸**（实测验证）——非 12c 的 bug；黄区 1.4 fork 接受 `(N,1)`（E3 实证）。12c render 做 D=1 squeeze 到 `(N,)` 的恒等变形（两版本兼容）【理论等价，黄区对拍待核实】 | 🟡 兼容性 | 12c render 已加兼容分支（注释标注） |
+| 4 | **自检判据修正**：「229 键」是含 VGG 66 键的绝对口径；自检绕开 perceptual_loss 时期望 = KC 参考实例键集（163）——硬判据改为「与 KC 同构」，229 降为注释 | ✅ 修正 | 12c 自检已改 |
+| 5 | **register 类对象复用**：初版 `mod12.register()` 与 `kc._make_class()` 各生成一次动态类 → `issubclass(AlphaBg, KC)=False`（两个独立类对象，无害但不干净）；改为复用 ENTRY_MODULE 里已注册的 KC 类对象 → `True` | ✅ 修正 | 12c register 已改 |
+| 6 | **自检结果**：本机 WSL（finesplat env，torch 2.8.0+cu128）构造冒烟全过；渲染自检降级跳过（本机无 CUDA toolkit，`_C=None`）——rand→ones 等价/形状/梯度通路**在黄区 14b 冒烟跑全量**（同款自检硬门） | ✅ 状态 | 见 §5「自检结果」段 |
+
+**落地状态（2026-12-16 收尾）**：代码全部就绪（12c/yaml/01g/13/14b/15b），
+py_compile + bash -n + 01g 63/63 全过，本机构造冒烟全过。**未闭合项**：
+① 渲染自检全量（rand→ones 等价）在黄区 14b 跑——这是开训前的头号硬门；
+② `alpha_mean/alpha_sat` 监控是否被官方 log_to_console 带出【待核实】（14b §5④
+确认）；③ alpha histogram 评测工具脚本未写（判据「向 0/1 集中」落地前补）；
+④ `HISI_B200_E3_C5K` 指向 E3 存档 C5K ckpt 的实际路径待峰哥确认（不给则第一段
+从零跑 5K，等价复刻）；⑤ E3 C80K 的 DL3DV heldout 精确数字（判据锚点）引用待回填。

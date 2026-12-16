@@ -65,11 +65,16 @@ _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 #   （内部已调 12 号 register——KC 与 CascadeTwoExpert 共存于同一 ENTRY_MODULE）。
 #   无 env 时行为与历史完全一致（只注册 12 号 KC），E3/E4 链路零影响。
 #   同一 env 也驱动 15 号 heredoc 的 class_name（见 15_formal_85k.sh）。
+# 🔴 E7 随机背景入口（2026-12-16）：ENTRY=alpha_bg 时加载 12c 注册器
+#   （AlphaBgTwoExpert 与 KC 共存同一 ENTRY_MODULE；E3/E5 链路零影响）。
+#   同一 env 也驱动 14b/15b heredoc 的 class_name（见 yellow_hisi_b200/14b、15b）。
 _ENTRY = os.environ.get("HISI_B200_ENTRY", "")
+_REG_MAP = {
+    "cascade": "12b_register_cascade_model.py",   # E5 级联
+    "alpha_bg": "12c_register_alpha_bg_model.py",  # E7 随机背景+alpha loss
+}
 _REG_PATH = os.path.join(
-    _THIS_DIR,
-    "12b_register_cascade_model.py" if _ENTRY == "cascade"
-    else "12_register_known_camera_model.py")
+    _THIS_DIR, _REG_MAP.get(_ENTRY, "12_register_known_camera_model.py"))
 
 
 def _load_reg():
