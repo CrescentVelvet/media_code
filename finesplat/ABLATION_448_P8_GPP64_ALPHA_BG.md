@@ -88,14 +88,17 @@
 
 | 位置 | 改动 |
 |---|---|
-| `gaussians.py:36` `render` | 加可选参 `background=None`（None→白）与 `return_alpha=False`；`backgrounds=` 用传入值；`return_alpha=True` 时返回 `(rendering, alpha)`（alpha 取 `rasterization` 第二返回值，形状 (1,H,W,1)） |
-| `gaussians.py:94` `forward` | 加参 `background: str = "white"`；random 时采样 bg_colors 存 `ctx.bg_colors`，逐视角传 `render`；收集 alphas 成 `(B,V,H,W,1)`，`requires_grad_()` 后作为**第二输出**返回 |
-| `gaussians.py:183-192` `backward` | 读 `ctx.bg_colors`（无则白）逐视角重放；对 `[rendering, alpha]` 调 `torch.autograd.backward([...], [grad_rgb, grad_alpha])` 两路梯度 |
-| `stage1.py:923`（训练 apply） | 调用加 `background` 参数，由 config 开关 + `self.training` 门控（eval 永不 random） |
+| `gaussians.py:36` `render` | 加可选参 `background=None`（None→白，`unsqueeze(0)` 成 (1,3)）与 `return_alpha=False`；`backgrounds=` 用传入值；`return_alpha=True` 时返回 `(rendering, alpha)`（alpha 取 `rasterization` 第二返回值，形状 (1,H,W,1)） |
+| `gaussians.py:94` `forward` | 加参 `background: str = "white"`；random 时采样 bg_colors 存 `ctx.bg_colors`，逐视角传 `render`；**恒定**收集 alphas 成 `(B,V,H,W,1)`、`requires_grad_()` 后作为第二输出返回——类型稳定，与 background 无关恒返回两路（白背景时 alphas 免费，rasterization 本就返回） |
+| `gaussians.py:183-192` `backward` | 读 `ctx.bg_colors`（无则白）逐视角重放；`grad_alphas is None`（alphas 未被使用时，如 E3 权重 0）只 backward rendering 单路，否则 `torch.autograd.backward([rendering, alpha], [grad_rgb, grad_alpha])` 两路 |
+| `stage1.py:923`（训练 apply） | ① 解包两路输出（renderings, alphas）② 调用加 `background` 参数，由 config 开关驱动——**无需 self.training 门控**：`_render_and_compute_loss` 是训练独占路径（仅 `stage1.py:980` `_training_forward` 调用），eval 走 `_render_target_views`(1012)/EPA(1078) 不经过这里，天然隔离 |
 | `stage1.py:937`（LossComputer 调用） | 加传 `alphas`（apply 的第二输出） |
-| `stage1.py:963/1078`、`stage2.py:674/691` | **不动**（默认白背景 + 不取 alpha，行为与现状一致） |
-| `loss.py:216-289` | `forward` 加可选参 `alphas=None`；按 config 模式加 `alpha_dense_loss_weight`，计入总 loss 与 edict 输出 |
-| yaml（E7 新 config） | `alpha_dense_loss_weight` + 背景开关 |
+| `stage1.py:963/1078`、`stage2.py:691` | **不动**（默认白背景 + 不取 alpha，行为与现状一致；963/1078 均为 eval 路径：`_render_target_views` 与 EPA pose refine） |
+| `stage2.py:674` | **必须改**（二轮审查抓到的上轮遗漏）：`out = apply(...)` → `out, _ = apply(...)` 解包两路。Stage-2 不投产但代码不能炸 |
+| `loss.py:216-289` | `forward` 加可选参 `alphas=None`；按 config 模式加 `alpha_dense_loss_weight`，计入总 loss 与 edict 输出（含 `norm_alpha_dense_loss` 监控项） |
+| yaml（E7 新 config） | `alpha_dense_loss_weight` + 背景开关（从 E3 原 yaml 复制加两项，E3 yaml 落点【落地时核实】） |
+| 新增：alpha histogram 监控 | 训练侧 edict 加 alpha 统计（alpha_mean / 饱和率 = |α−0.5| 相关）；评测侧在 `stage1.py:963` 变体（`return_alpha=True`）取 alphas 出 histogram——新小工具脚本，判据「alpha 向 0/1 集中」靠它落地 |
+| 新增：两段训练入口 | §7.2 节奏的实现（见 §7.2）：第一段复用 E3 已存档 C5K ckpt【待核实 ckpt 在黄区可见且 resume 语义通】；第二段从 C5K 恢复、换 E7 yaml（bg=random + alpha loss 权重）继续到 120K。**零侵入**，不改官方 `train.py` |
 
 ## 6. 风险
 
@@ -116,13 +119,24 @@
 - 方案 B：拿 E3 C80K ckpt 续训（微调范式）。省资源，但 lazy-solution 已学成
   可能是吸引子，且与 E3 C80K 的比较混入「续训步数」变量。**否决**。
 
-### 7.2 开关节奏（warmup 与 bg 何时 random）✅ 已闭合：方案 Y，K=5K
+### 7.2 开关节奏（warmup 与 bg 何时 random）✅ 已闭合：方案 Y，K=5K；实现 = 两段训练
 
 - **方案 Y：前 5K 步完全复刻 E3（白背景、无 alpha loss），第 5K 步同时开
   random bg + alpha loss**。前 5K 段曲线与 E3 完全重合可直接对比，归因最干净；
   5K 时 lazy 解形成尚浅（PSNR 才 ~14），切换成本低。**峰哥拍板采用**。
 - 方案 X：bg 从第 0 步就 random，alpha loss 第 5K 步开。杠杆全程在，但前 5K
   与 E3 不可比。**否决**。
+- **实现方式（二轮审查定稿）**：「到步自动开」做不到零侵入——训练循环在官方
+  `src.commands.train.main()`（13 号转调，不能改），model 无 step 感知；计数器
+  hack 在 ckpt 恢复时会清零重数（真坑）。**改为两段训练**：
+  - **第一段**：直接复用 E3 已存档的 **C5K ckpt** 起步（前 5K 与 E3 逐位一致，
+    连重跑都不用；若 C5K ckpt 不在黄区，则从 E3 yaml 原样训 5K——等价复刻）。
+    【待核实：C5K ckpt 在黄区可见；官方 resume 是否恢复 dataloader shuffle 状态
+    ——若不恢复，E7 第 5K+ 步数据顺序与 E3 不同，同分布但 shuffle 不同，可比性
+    轻微受损，可接受】
+  - **第二段**：从 C5K 恢复，换 **E7 yaml**（bg=random + alpha loss 权重）继续到
+    120K。切换点精确、恢复语义干净（官方 resume 机制现成）、天然自检（第一段与
+    E3 前 5K 数字逐位一致）。
 
 ### 7.3 ED 精度判据的数据源 ✅ 已闭合：两边都无 dense GT depth，判据降级
 
@@ -144,3 +158,22 @@
 - alpha loss 的 mask 变体（只统计 α>0 像素，剔除死区常数；同事原文是全图 mean，
   变量最小原则下先用全图版）。
 - 中间监督（E5 follow-up）与 alpha loss 的相互作用。
+
+## 9. 第二轮审查记录（2026-12-16 21:3x，对照真实代码复核全链路）
+
+| # | 发现 | 等级 | 处置 |
+|---|---|---|---|
+| 1 | **`stage2.py:674` 是 `out = GaussianRenderer.apply(...)`**——forward 返回两路后这里必然被波及。上轮文档写「674 不动」是**错误** | 🔴 错误 | §5 已修正为解包两路（`out, _ = apply(...)`） |
+| 2 | **`self.training` 门控不需要**——`_render_and_compute_loss`（923 apply 所在）仅被 `_training_forward`（`stage1.py:980`）调用；eval 走 `_render_target_views`(1012)/EPA(1078)，**训练路径独占、eval 天然隔离** | ✅ 简化 | §5 已删门控，bg 开关由 config 直接驱动 |
+| 3 | **warmup「到步自动开」做不到零侵入**——训练循环在官方 `train.main()`（13 号转调，不能改），model 无 step 感知；计数器 hack 在 ckpt 恢复时清零重数（真坑） | 🔴 新发现 | §7.2 改为**两段训练**（复用 E3 C5K ckpt 起步 + 换 E7 yaml 恢复） |
+| 4 | **梯度自检方法改进**：比「固定 seed 两次 forward」更干净的自检 = random 分支里把 `rand` 强制换成 `ones`，结果须与白背景分支**逐位一致**——直接验证 bg 传递链路（含 backward 复用 ctx） | ✅ 新增 | 落地自检清单首项 |
+| 5 | **bg_colors 形状细节**：`bg_colors[ib,iv]` 是 (3,)，`backgrounds=` 需要 (1,3)——`unsqueeze(0)` | 🟡 细节 | §5 已写 |
+| 6 | **`grad_alphas` 可能为 None**（alphas 未被使用，如 E3 权重 0 时）——backward 必须处理 None 单路/两路分派 | 🟡 细节 | §5 已写 |
+| 7 | **ED 通道不受 random bg 影响**：`render_mode="RGB+ED"` 时 backgrounds 只作用 RGB 三通道，ED 通道 alpha 积分 gsplat 自动处理（`gaussians.py:77` 注释） | ✅ 无坑 | 无需处置 |
+| 8 | **DDP 各 rank rand 序列**：独立随机或巧合相同，均无害（各 rank 数据本就不同） | ✅ 无坑 | 无需处置 |
+| 9 | **E3 的 yaml 落点**未核实（E7 yaml 从它复制加两项）；**E3 C5K ckpt 在黄区是否可见**未核实（§7.2 第一段依赖）；**官方 resume 是否恢复 dataloader shuffle 状态**未核实 | 🟡 待核实 | 落地时核实，不阻塞设计 |
+
+**本轮结论**：设计无结构性错误，1 处文档错误已修；「两段训练」替代「step 钩子」
+后零侵入纪律完整；待核实 3 项均不阻塞设计、落地时现场核实。**唯一待峰哥决策项：
+排期**——E5 正训往 120K（已到 80K），E7 从零/C5K 起步 120K ≈ 同级资源，黄区
+单机卡分配怎么排（等 E5 完再上 E7，还是分卡并行）。
