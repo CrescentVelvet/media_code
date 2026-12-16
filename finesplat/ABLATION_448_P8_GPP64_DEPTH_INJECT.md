@@ -182,7 +182,7 @@ loss_metrics["loss"] = loss_metrics["loss"] + depth_loss_weight * depth_loss
 
 | 脚本 | 作用 |
 |---|---|
-| `81_convert_depth_data.py` | 数据 → 2Xplat `opencv_cameras.json` + 深度 npy（含 S1 预平移）；打印 max(abs(t))/scale_f/深度分位 |
+| `81_convert_depth_data.py` | 数据 → 2Xplat `opencv_cameras.json` + 深度 npy（含 S1 预平移）；打印 max(abs(t))/scale_f/深度分位。**过滤硬约束**（§4.0）：只取 `included_in_public_release==True` 帧（逐帧粒度）；跳过 released <41 帧的短轨迹；train/val/test 用官方场景粒度划分 |
 | `82_check_scale_alignment.py` | §3.3 验收（p5>0.2 / p95<100） |
 | `83_probe_depth_semantics.py` | 深度语义判别（平面性检验 `1/z` vs `1/d` R² 对比），判径向距离还是 Z 深度 |
 
@@ -200,6 +200,30 @@ loss_metrics["loss"] = loss_metrics["loss"] + depth_loss_weight * depth_loss
 检验脚本 `finesplat/84_inspect_hypersim.py` + 薄壳 `yellow_hisi_b200/21_inspect_hypersim.sh`
 已备好（本机 mock 端到端验证通过），黄区跑完贴回 VERDICT 后本节「官方说法」全部落为实测。
 
+### 4.0 首轮验收回执（2026-12-16，来源：黄区手动执行）
+
+- **首轮 FAIL 是脚本 bug 非数据问题**：84 号按列名读 `meters_per_asset_unit`，而官方
+  `metadata_scene.csv` 是 KV 两列（`parameter_name,parameter_value`）→ mpa 恒 None、
+  几何采样提前返回 → 三项连锁 FAIL。已修复（本机 commit `be73dda`），FAIL 文案
+  同步带出首要原因；重跑后新增第 7 项 coverage 自动产出覆盖度。
+- **覆盖度实测**（黄区 AI 对照官方 split CSV 手动分析）：官方公开 **457** 场景 vs
+  本地 **314**（缺 143：train −111 / val −17 / test −15）；已下载 314 场景帧完整
+  **46870/46870**，无缺轨迹、无多轨迹；本地 split：train 254 / val 29 / test 31；
+  **7/483 轨迹 <41 帧（min 6）是官方短轨迹**（占 1.5%，训练跳过即可）；官方标记
+  `CONTENT FLAGGED FOR REMOVAL` 的相机轨迹本地未下载（0 帧）不构成污染，但有
+  **76 场景含部分 flagged 相机** → 转换必须按 `included_in_public_release` 过滤。
+- **本机对官方 CSV 独立核实**（AI 从 apple/ml-hypersim 拉原始 CSV 逐行统计）：
+  457 = train 365 / val 46 / test 46 ✓（与黄区推断吻合）；released = 74,619 帧 ✓；
+  **flagged 行 split 为空 → 按 flag 过滤后 split 自动干净**；场景粒度一致率 100%
+  （官方文档说的场景划分，无泄露风险）；含任意 flagged 帧的公开场景 = **132**
+  （黄区报的 76 疑为本地 314 子集口径【待核实】，不影响过滤必要性）；官方短轨迹
+  11 条（min 6），本地 7 条，差的 4 条在缺下场景区——口径自洽。
+- **缺 143 场景是下载覆盖缺口不是数据缺陷**：254 train 场景（~37K 帧 released）
+  对 D2 单变量结论足够；是否补齐下载待定（峰哥决策）。
+- ⚠️ 深度语义 VERDICT 未贴回；官方文档已明确 `depth_meters` = **到光心欧氏距离**
+  （"a better name would be distance_from_camera_meters"，非 planar z-depth），
+  与 dist 天然一致有文档背书，实测复核待 21 号重跑。
+
 ### 4.1 规格验收清单（官方说法【文档】已核实，84 号实测验证方式在右列）
 
 | 项 | Hypersim 官方说法【文档，需实测验证】 | 84 号怎么验 | 影响 |
@@ -212,22 +236,13 @@ loss_metrics["loss"] = loss_metrics["loss"] + depth_loss_weight * depth_loss
 | 内参 | 不逐场景存，固定 1024×768 / FoV 60° / 方形像素【文档】 | fx=512/tan(30°)≈886.23 推导值代入对拍（方向依赖内参） | 448² resize 时的内参缩放 |
 | 外参 | `camera_keyframe_positions/orientations.hdf5`，OpenGL cam→world【文档】 | **OpenGL→OpenCV 右乘 diag(1,-1,-1)**（FLIP_GL2CV）后对拍 | ⚠️ **清单反转**：原 UE 假设「不套 FLIP_GL2CV」不适用于 Hypersim——它**反而需要** |
 | 尺度 | asset units（通常 inches），`metadata_scene.csv` 的 `meters_per_asset_unit`≈0.0254【文档】 | position 换算到米后对拍；深度直方图 p5/p50/p95（室内 ≤10m 为主，sigmoid 可用区间友好） | §3.3 尺度验收前奏 |
-| split | 官方 `metadata_images_split_scene_v1.csv`【文档】 | 检查存在性；缺失则 WARN（混合采样需自行划分防泄露） | 防训练/验证泄露 |
+| split | 官方 `metadata_images_split_scene_v1.csv`；schema 已实测核实（`scene_name/camera_name/frame_id/included_in_public_release/exclude_reason/split_partition_name` 六列，flagged 行 split 为空，released=74,619 帧 / 公开场景=457） | 存在性 + **第 7 项 coverage**：缺场景按 split 分列、缺轨迹、flagged 污染、官方短轨迹清单 | 防泄露 + **flagged 过滤是转换硬约束** |
 | 分辨率 | 1024×768【文档】 | 实测 depth shape | 448² 的 crop/resize 路径与深度 NEAREST 采样对齐 |
 | 覆盖域 | 全室内合成场景【文档】 | 结构探测场景名汇总 | 混合比例与域偏移风险 |
 
 ⚠️ **84 号验收判定逻辑**（本机 mock 已验证）：ray 与 z 混合 → **FAIL（MIXED）**；
 纯 ray + 对拍残差<5% → PASS；纯 z → WARN（数据没错但转换脚本需乘 1/cos(θ) 还原）；
 语义一致但对拍残差大 → WARN（内/外参/尺度可疑，人工复核）。
-
-### 4.2 混合采样原则（沿用 DEPTH_EXPERIMENT §5.1 的两条理由，数据定后量化）
-
-1. **灾难性遗忘**：只用深度域数据续训会覆盖 DL3DV 先验，17 号 DL3DV heldout 掉点；
-2. **零视差归因失真**：若深度域数据近静止，只用它训 RGB 会退化成单视角复制，
-   D2 增益会变成「防过拟合」而非「提升几何」。
-
-混合比例初值候选 **1:1 冒烟**（沿用 MVP 对齐）→ 看 17 号 DL3DV heldout 掉点，
-超 **0.5 dB** 阈值降比例（沿用 DEPTH_EXPERIMENT §5.5 门槛纪律）。
 
 ### 4.2 混合采样原则（沿用 DEPTH_EXPERIMENT §5.1 的两条理由，数据定后量化）
 
@@ -308,6 +323,9 @@ D2 − D1ext < +0.1 dB → 「深度只作正则、不改前向信息量，上�
    → 贴回 VERDICT → §4.1「官方说法」落为实测。FAIL 时先修复再往下走。
    （`83_probe` 的深度语义判别已由 84 号的 position+外参对拍覆盖，方法更严谨——
    平面性检验依赖场景有平面，对拍不依赖场景假设。）
+   ⚠️ 首轮 FAIL 是 84 号读 KV 格式 CSV 的 bug（已修复 `be73dda`），非数据问题；
+   重跑版新增第 7 项 coverage，自动核对缺场景/缺轨迹/flagged 污染/官方短轨迹
+   （§4.0 回执）。
 1. 写 `81_convert_depth_data.py`（含 S1 预平移）→ `82_check_scale_alignment.py` **先验收尺度**（§3.3），
    同时补逐轨迹 yaw/位置极差（DEPTH_EXPERIMENT §3.2 同款方法，判 RGB 稀释）。
 2. 打 patch（§3.4 六处）→ 01g 断言同步 → 13 号门 4 复核。

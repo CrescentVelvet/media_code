@@ -2,6 +2,8 @@
 # -*- coding: utf-8 -*-
 """84_inspect_hypersim.py — Hypersim 数据验收（E6 §4.1 七项清单实测）。
 
+（检查项：结构/帧数/深度语义/深度尺度/异常值/split/覆盖度）
+
 方案 `finesplat/ABLATION_448_P8_GPP64_DEPTH_INJECT.md` §4.1。数据不验收就进训练，
 是拿一轮训练的钱赌运气。本脚本只读不改，黄区跑完贴回 VERDICT 一行。
 
@@ -14,7 +16,10 @@
   外参   camera_keyframe_positions/orientations，OpenGL cam->world【文档】
   尺度   asset units，metadata_scene.csv 的 meters_per_asset_unit（inches≈0.0254）
   异常   NaN（窗户/天空）【文档】
-  split  metadata_images_split_scene_v1.csv（官方划分，防泄露）
+  split  metadata_images_split_scene_v1.csv（官方划分，防泄露）。schema 已实测
+         核实：scene_name,camera_name,frame_id,included_in_public_release,
+         exclude_reason,split_partition_name；flagged 行 split 为空，
+         released=74619 帧 / 公开场景=457（train365/val46/test46）
 
 验收判定：每项 PASS / WARN / FAIL，VERDICT 汇总。FAIL 项给修复建议。
 
@@ -333,6 +338,122 @@ def check_outliers(frames_report: list) -> dict:
 
 
 # ════════════════════════════════════════════════════════════════
+# 8. 覆盖度（对照官方 split CSV：缺场景/缺轨迹/flagged 污染/短轨迹）
+# ════════════════════════════════════════════════════════════════
+
+def check_coverage(scenes: list, split_csv: str, min_window: int = 41) -> dict:
+    """对照官方 metadata_images_split_scene_v1.csv 验收覆盖度。
+
+    schema（2026-12-16 从官方仓实测核实）：scene_name,camera_name,frame_id,
+    included_in_public_release,exclude_reason,split_partition_name。
+    flagged 行（include=False）的 split 为空 → 按 flag 过滤后 split 自动干净；
+    官方 split 按场景粒度划分（场景内一致，无泄露风险）。
+    """
+    if not split_csv or not os.path.isfile(split_csv):
+        return {"status": "WARN", "detail_log": [],
+                "reason": "无 split CSV——覆盖度不可核对，转换前必须补官方 "
+                          "split 或自行按场景划分防泄露"}
+    cam_rel = {}    # (scene, cam) -> released 帧数
+    cam_tot = {}    # (scene, cam) -> 总行数（含 flagged）
+    scene_split = {}
+    with open(split_csv, encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        fields = {(h or "").strip() for h in (reader.fieldnames or [])}
+        need = {"scene_name", "camera_name", "included_in_public_release",
+                "split_partition_name"}
+        if not need.issubset(fields):
+            return {"status": "WARN", "detail_log": [],
+                    "reason": f"split CSV 列名不符（缺 {sorted(need - fields)}）"
+                              "——覆盖度不可核对"}
+        for row in reader:
+            s = (row.get("scene_name") or "").strip()
+            c = (row.get("camera_name") or "").strip()
+            if not s or not c:
+                continue
+            key = (s, c)
+            cam_tot[key] = cam_tot.get(key, 0) + 1
+            if (row.get("included_in_public_release") or "").strip() == "True":
+                cam_rel[key] = cam_rel.get(key, 0) + 1
+                scene_split[s] = (row.get("split_partition_name") or "").strip()
+
+    official = sorted({s for (s, _c) in cam_rel})
+    local = {s["name"] for s in scenes}
+    official_set = set(official)
+    missing = [s for s in official if s not in local]
+    extra_scenes = sorted(local - official_set)
+    miss_by_split = {}
+    for s in missing:
+        sp = scene_split.get(s, "?")
+        miss_by_split[sp] = miss_by_split.get(sp, 0) + 1
+
+    track_missing = []   # 官方 released 但本地无轨迹
+    track_extra = []     # 本地有轨迹但非 released（全 flagged 相机被下载）
+    pollution = []       # 本地轨迹帧数 > released → 含 flagged 帧（转换必须过滤）
+    short_official = []  # 官方 released < min_window 的短轨迹（转换跳过依据）
+    n_frames_expected = sum(v for v in cam_rel.values())
+    n_frames_local = sum(t["n_frames"] for s in scenes for t in s["tracks"])
+    for (ss, c), rel in sorted(cam_rel.items()):
+        if rel < min_window:
+            short_official.append((ss, c, rel))
+    for s in scenes:
+        name = s["name"]
+        rel_cams = {c for (ss, c) in cam_rel if ss == name}
+        local_cams = {t["track"] for t in s["tracks"]}
+        for c in sorted(rel_cams - local_cams):
+            track_missing.append((name, c))
+        for c in sorted(local_cams - rel_cams):
+            track_extra.append((name, c, cam_tot.get((name, c), 0)))
+        for t in s["tracks"]:
+            rel = cam_rel.get((name, t["track"]), 0)
+            if rel > 0 and t["n_frames"] > rel:
+                pollution.append((name, t["track"], t["n_frames"] - rel))
+
+    detail = []
+    if missing:
+        by_sp = " ".join(f"{k}={v}" for k, v in sorted(miss_by_split.items()))
+        detail.append(f"缺 {len(missing)} 场景（{by_sp}）——下载不完整，"
+                      f"可训但规模缩水；示例 {missing[:5]}")
+    if extra_scenes:
+        detail.append(f"多 {len(extra_scenes)} 场景不在官方公开清单: "
+                      f"{extra_scenes[:5]}（全 flagged 场景？需排除）")
+    if track_missing:
+        detail.append(f"已下载场景缺 {len(track_missing)} 轨迹: "
+                      f"{track_missing[:5]}——下载不完整")
+    if track_extra:
+        detail.append(f"多 {len(track_extra)} 轨迹（官方全 flagged 被下载）: "
+                      f"{track_extra[:5]}——转换时按 flag 过滤即可排除")
+    if pollution:
+        n_pol = sum(p[2] for p in pollution)
+        detail.append(f"⚠️ {len(pollution)} 轨迹含 flagged 帧共 {n_pol} 帧: "
+                      f"{pollution[:5]}——转换必须按 included_in_public_release 过滤")
+    if short_official:
+        detail.append(f"{len(short_official)} 轨迹官方 released <{min_window} 帧"
+                      f"（转换跳过）: {short_official[:5]}")
+
+    clean = not (missing or extra_scenes or track_missing or pollution)
+    status = "PASS" if clean else "WARN"
+    local_split = {}
+    for name in local & official_set:
+        sp = scene_split.get(name, "?")
+        local_split[sp] = local_split.get(sp, 0) + 1
+    local_by_sp = " ".join(f"{k}={v}" for k, v in sorted(local_split.items()))
+    reason = (f"官方公开 {len(official)} 场景（released "
+              f"{n_frames_expected} 帧）vs 本地 {len(local)} 场景"
+              f"（{n_frames_local} 帧，{local_by_sp}）")
+    return {"status": status, "reason": reason, "detail_log": detail,
+            "official_scenes": len(official),
+            "official_released_frames": n_frames_expected,
+            "local_scenes": len(local), "local_frames": n_frames_local,
+            "missing_scenes": missing[:50], "miss_by_split": miss_by_split,
+            "extra_scenes": extra_scenes[:50],
+            "track_missing": track_missing[:50],
+            "track_extra": track_extra[:50],
+            "pollution": pollution[:50],
+            "short_official": short_official[:50],
+            "n_short_official": len(short_official)}
+
+
+# ════════════════════════════════════════════════════════════════
 # 汇总判定
 # ════════════════════════════════════════════════════════════════
 
@@ -508,6 +629,14 @@ def main():
     }
     icon = {"PASS": "✅", "WARN": "⚠️"}[checks["split"]["status"]]
     log(f"  {icon} split: {checks['split']['reason']}")
+
+    # ── 8 覆盖度（对照官方 split CSV）──
+    cov = check_coverage(st["scenes"], split_f, args.min_window)
+    checks["coverage"] = cov
+    icon = {"PASS": "✅", "WARN": "⚠️", "FAIL": "❌"}[cov["status"]]
+    log(f"  {icon} 覆盖度: {cov['reason']}")
+    for line in cov.get("detail_log", []):
+        log(f"      ⚠️ {line}")
 
     # ── VERDICT ──
     v = verdict(checks)
