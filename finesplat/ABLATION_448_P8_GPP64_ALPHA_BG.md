@@ -239,6 +239,7 @@ disabled，`_C=None`），rand→ones 等价/形状/梯度通路**在黄区 14b 
 | 4 | **自检判据修正**：「229 键」是含 VGG 66 键的绝对口径；自检绕开 perceptual_loss 时期望 = KC 参考实例键集（163）——硬判据改为「与 KC 同构」，229 降为注释 | ✅ 修正 | 12c 自检已改 |
 | 5 | **register 类对象复用**：初版 `mod12.register()` 与 `kc._make_class()` 各生成一次动态类 → `issubclass(AlphaBg, KC)=False`（两个独立类对象，无害但不干净）；改为复用 ENTRY_MODULE 里已注册的 KC 类对象 → `True` | ✅ 修正 | 12c register 已改 |
 | 6 | **自检结果**：本机 WSL（finesplat env，torch 2.8.0+cu128）构造冒烟全过；渲染自检降级跳过（本机无 CUDA toolkit，`_C=None`）——rand→ones 等价/形状/梯度通路**在黄区 14b 冒烟跑全量**（同款自检硬门） | ✅ 状态 | 见 §5「自检结果」段 |
+| 7 | 🔴 **自检判据假失败（黄区实测，22:2x）**：14b 自检**全过**（逐位一致），15b 同一自检**偶发失败**（opacity.grad max\|Δ\|=**5.82e-11**）。根因 = backward atomicAdd 累加顺序非确定，float32 梯度固有噪声 eps·\|grad\|≈1e-11——`torch.equal` 逐位判定必然偶发假失败（同一脚本两次运行结果不同 = 非确定性的直接证据）。真分支差异（头号坑）的 Δ=O(0.1)（bg 项完全不同），与噪声差 **9 个数量级**；且 renderings/alphas 一致已证 bg 传递自洽。盲区来源：本机渲染自检降级跳过，`torch.equal` 从未在真 GPU 上验证过 | 🔴 判据 bug | 12c 判据改 **max\|Δ\| ≤ 1e-6 容差**（比噪声大 1000 倍稳定放行、比真分歧小 5 个数量级可靠拦截）；顺手修 447 行 alphas.detach() UserWarning（黄区实测无害警告） |
 
 **落地状态（2026-12-16 收尾）**：代码全部就绪（12c/yaml/01g/13/14b/15b），
 py_compile + bash -n + 01g 63/63 全过，本机构造冒烟全过。**未闭合项**：

@@ -403,6 +403,10 @@ def _selfcheck_render(device: str) -> int:
     gsplat CUDA 扩展探测：本机 env 的扩展可能未编译（`_C=None`，JIT 失败/无
     toolchain——本机是 eval 环境非训练环境），此时渲染自检降级跳过；**黄区
     gsplat 1.4 fork 扩展已编好（训练同款环境），14b 冒烟的同款自检是全量硬门**。
+
+    判据：max|Δ| ≤ 1e-6（非逐位 torch.equal）——backward atomicAdd 累加顺序非
+    确定，float32 梯度固有噪声 ≈1e-11（黄区实测 5.82e-11），逐位判定会偶发假
+    失败；真分支差异 Δ=O(0.1)，容差区分度 5 个数量级。
     """
     scene = _make_mock_scene(device)
     try:
@@ -427,13 +431,20 @@ def _selfcheck_render(device: str) -> int:
         r_r, a_r, g_r = _run_once(scene, "random")
     finally:
         torch.rand = _orig_rand
+    # ⚠️ 判据 = max|Δ| ≤ TOL，不是 torch.equal 逐位一致（黄区实测 2026-12-16 修正）：
+    # backward 的 atomicAdd 累加顺序非确定 → float32 梯度有固有噪声 eps·|grad|
+    # ≈ 1e-11 量级（实测 5.82e-11），torch.equal 必然偶发假失败。真正的 bg 链路
+    # 分支差异（头号坑）的 Δ 是 O(0.1)（bg 项完全不同），与噪声差 9 个数量级——
+    # TOL=1e-6 比噪声大 1000 倍稳定放行、比真分歧小 5 个数量级可靠拦截。
+    TOL = 1e-6
     for name, x, y in (("renderings", r_w, r_r), ("alphas", a_w, a_r),
                        ("opacity.grad", g_w, g_r)):
-        if not torch.equal(x, y):
-            print(f"  ❌ {name} 不一致（max|Δ|={float((x - y).abs().max())}）——"
+        delta = float((x - y).abs().max())
+        if delta > TOL:
+            print(f"  ❌ {name} 不一致（max|Δ|={delta:.3e} > {TOL}）——"
                   f"bg 传递链路有分支差异，backward 复用 ctx 疑似失效")
             return 1
-    print("  ✅ renderings / alphas / opacity.grad 三者逐位一致（torch.equal）")
+        print(f"  ✅ {name} 一致（max|Δ|={delta:.3e} ≤ {TOL}，atomic 噪声容差内）")
 
     print("  [2/3] 形状冒烟：random 分支真实 rand（恢复后）…")
     renderings, alphas = GaussianRendererAlphaBg.apply(
@@ -444,9 +455,10 @@ def _selfcheck_render(device: str) -> int:
         scene["W"], scene["H"], scene["sh_degree"], 0.01, 1000000.0, "random")
     assert renderings.shape == (1, 2, 16, 16, 3), f"renderings 形状错: {renderings.shape}"
     assert alphas.shape == (1, 2, 16, 16, 1), f"alphas 形状错: {alphas.shape}"
-    assert float(alphas.min()) >= 0.0 and float(alphas.max()) <= 1.0, "alphas 超 [0,1]"
-    print(f"  ✅ 形状 (1,2,16,16,3)+(1,2,16,16,1)，alphas∈[{float(alphas.min()):.3f},"
-          f"{float(alphas.max()):.3f}]")
+    alphas_d = alphas.detach()  # 先 detach 再转 scalar，避免 UserWarning（黄区实测 447 行）
+    assert float(alphas_d.min()) >= 0.0 and float(alphas_d.max()) <= 1.0, "alphas 超 [0,1]"
+    print(f"  ✅ 形状 (1,2,16,16,3)+(1,2,16,16,1)，alphas∈[{float(alphas_d.min()):.3f},"
+          f"{float(alphas_d.max()):.3f}]")
 
     print("  [3/3] alpha 梯度通路：loss 只用 |1−α| 项，opacity.grad 应非零有限…")
     opacity = scene["opacity"].detach().requires_grad_()
