@@ -205,12 +205,24 @@ def check_geometry_sample(track: dict, scene_dir: str,
 
     mpa = None
     with open(meta_scene, encoding="utf-8") as f:
-        for row in csv.DictReader(f):
-            for k in ("meters_per_asset_unit", "MetersPerAssetUnit"):
-                if k in row and row[k]:
-                    mpa = float(row[k])
-                    break
-            if mpa:
+        reader = csv.DictReader(f)
+        fields = {(h or "").strip() for h in (reader.fieldnames or [])}
+        # 官方格式是 KV 两列：parameter_name,parameter_value
+        # （meters_per_asset_unit 是行值，不是列名）；兼容宽表格式兜底
+        wide_keys = [k for k in ("meters_per_asset_unit", "MetersPerAssetUnit")
+                     if k in fields]
+        for row in reader:
+            if wide_keys:
+                for k in wide_keys:
+                    v = (row.get(k) or "").strip()
+                    if v:
+                        mpa = float(v)
+                        break
+            else:
+                name = (row.get("parameter_name") or "").strip().lower()
+                if name == "meters_per_asset_unit":
+                    mpa = float((row.get("parameter_value") or "").strip())
+            if mpa is not None:
                 break
     if mpa is None:
         res["notes"].append("metadata_scene.csv 无 meters_per_asset_unit")
@@ -405,11 +417,13 @@ def main():
     sample_scenes = scene_pool[:args.scenes]
 
     geo_frames = []
+    geo_notes = []
     for s in sample_scenes:
         for t in s["tracks"][:args.tracks_per_scene]:
             r = check_geometry_sample(t, s["dir"], args.frames_per_track)
             for note in r["notes"]:
                 log(f"    ⚠️ [{s['name']}/{t['track']}] {note}")
+                geo_notes.append(note)
             for fr in r["frames"]:
                 fr["scene"] = s["name"]
                 fr["track"] = t["track"]
@@ -460,11 +474,19 @@ def main():
         }
         log(f"  ✅ 深度尺度: {checks['depth_scale']['reason']}")
     else:
+        # 空帧的根因必须带出来（如尺度字段读取失败），否则 FAIL 会误导成数据问题
+        top_reason = "未知原因"
+        if geo_notes:
+            cnt = {}
+            for n in geo_notes:
+                cnt[n] = cnt.get(n, 0) + 1
+            top_reason = max(cnt.items(), key=lambda kv: kv[1])[0]
         checks["depth_semantics"] = {
-            "status": "FAIL", "reason": "采样帧全部不可读/无效"}
+            "status": "FAIL",
+            "reason": f"无有效采样帧（首要原因: {top_reason}）"}
         checks["depth_scale"] = {
             "status": "FAIL", "reason": "同上"}
-        log("  ❌ 深度语义: 采样帧全部不可读")
+        log(f"  ❌ 深度语义: 无有效采样帧（{top_reason}）")
 
     # ── 4 异常值 ──
     ol = check_outliers(geo_frames)
