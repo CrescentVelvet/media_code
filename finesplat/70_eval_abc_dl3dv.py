@@ -513,22 +513,38 @@ def build_model(repo: str, cfg_path: str, ckpt_path: str, in_res: int,
         #    **推理模式下模型根本不含该模块** → ckpt 里的 loss_computer.* 必然 unexpected，
         #    这是设计使然、不是结构错配。实测 B003（E3 80K）同样是这 66 键且结果正确。
         #    硬门注释原写「合法场景 unexpected 恒为 0」**是错的**（漏了这条）。
-        _BENIGN = {"loss_computer"}
-        _bad = {m: ks for m, ks in _unexp_by_mod.items() if m not in _BENIGN}
+        #
+        # 🔴 2026-12-16 修（E5 cascade 评测被误拦）：原白名单按**顶层前缀**判
+        #    （`k.split(".",1)[0] in {"loss_computer"}`），但 E5 的 Cascade ckpt
+        #    键带段前缀 —— `m1.loss_computer.perceptual_loss_module...` 的顶层是
+        #    `m1`/`m2`/`m3` 而非 `loss_computer` → 3×66=198 个**良性**键被误判成
+        #    「结构错配」硬拦（实测 missing=0 证明结构其实对得上）。
+        #    改为**按 `loss_computer.` 子串判**，对带不带段前缀都成立。
+        def _is_benign(key):
+            return (key.startswith("loss_computer.")
+                    or ".loss_computer." in key)
+
+        _benign_keys = [k for k in unexpected if _is_benign(k)]
+        _bad_keys = [k for k in unexpected if not _is_benign(k)]
+        # 按顶层模块归类**坏键**（良性键已剔除，避免 m1/m2/m3 整段被算进坏键）
+        _bad = {}
+        for k in _bad_keys:
+            _bad.setdefault(k.split(".", 1)[0], []).append(k)
         if _bad:
-            log(f"    ❌ {sum(len(v) for v in _bad.values())} 个 unexpected 键将被静默丢弃"
+            log(f"    ❌ {len(_bad_keys)} 个 unexpected 键将被静默丢弃"
                 f"（ckpt 与模型结构错配）：")
             for _m, _ks in sorted(_bad.items(), key=lambda x: -len(x[1]))[:12]:
                 log(f"       {_m:26s} 弃 {len(_ks):4d} 键  例: {_ks[0]}")
             if os.environ.get("ABC_ALLOW_UNEXPECTED", "0") != "1":
                 raise RuntimeError(
-                    f"unexpected={sum(len(v) for v in _bad.values())}：ckpt 与模型结构不匹配"
+                    f"unexpected={len(_bad_keys)}：ckpt 与模型结构不匹配"
                     f"（如 42 层 depth3x ckpt 配基线 14 层 yaml）。模块：{sorted(_bad)}。"
                     f"确知要丢弃才设 ABC_ALLOW_UNEXPECTED=1")
-        if _unexp_by_mod.keys() - _bad.keys():
-            _benign_n = sum(len(_unexp_by_mod[m]) for m in _BENIGN
-                            if m in _unexp_by_mod)
-            log(f"    ✅ 忽略 {_benign_n} 个 loss_computer 键"
+        if _benign_keys:
+            _segs = sorted({k.split(".", 1)[0] for k in _benign_keys
+                            if not k.startswith("loss_computer.")})
+            _seg_note = f"（级联段：{'/'.join(_segs)}）" if _segs else ""
+            log(f"    ✅ 忽略 {len(_benign_keys)} 个 loss_computer 键{_seg_note}"
                 f"（推理模式不构造该模块，model.py:775-777；非结构错配）")
     # 🔴 关键键缺失必须报错（否则可能静默用了随机初始化）
     # 🔴 2026-12-12 峰哥报「5K/10K 渲染图**位姿错了**」（40K 正常）。
