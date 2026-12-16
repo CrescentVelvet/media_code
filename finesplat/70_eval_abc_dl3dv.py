@@ -519,10 +519,27 @@ def build_model(repo: str, cfg_path: str, ckpt_path: str, in_res: int,
         #    键带段前缀 —— `m1.loss_computer.perceptual_loss_module...` 的顶层是
         #    `m1`/`m2`/`m3` 而非 `loss_computer` → 3×66=198 个**良性**键被误判成
         #    「结构错配」硬拦（实测 missing=0 证明结构其实对得上）。
-        #    改为**按 `loss_computer.` 子串判**，对带不带段前缀都成立。
+        #    改为**按子串判**，对带不带段前缀都成立。
+        #
+        # 🔴 2026-12-16 再补 `pose_regressor.`（DA3）：A 点官方 `stage1_224res.pt`
+        #    自带 DA3 的 685 个参数（与 `11_known_camera_two_expert.py:28` 记的数字
+        #    精确吻合），而 11 号薄壳 `_build_geometry_modules` 置
+        #    `self.pose_regressor = None`（`:111`，**不注册为 nn.Module 故不进
+        #    state_dict**）→ 喂进来必然 685 键 unexpected。**同性质：模型侧不构造**。
+        #    12b cascade 自检也硬断言 `pose_regressor=0`（`:290-291`）。
+        #    ⚠️ E5 的 B/C 点**不该**有这些键 —— 81 号 `:135-138` 硬断言源不含
+        #    pose_regressor。所以这条只对 **A 点官方权重**生效。
+        _BENIGN = ("loss_computer.", "pose_regressor.")
+
         def _is_benign(key):
-            return (key.startswith("loss_computer.")
-                    or ".loss_computer." in key)
+            return any(key.startswith(p) or ("." + p) in key for p in _BENIGN)
+
+        def _kind(key):
+            """判良性键属于哪一类（用于显式提示，不静默）。"""
+            for p in _BENIGN:
+                if key.startswith(p) or ("." + p) in key:
+                    return p.rstrip(".")
+            return ""
 
         _benign_keys = [k for k in unexpected if _is_benign(k)]
         _bad_keys = [k for k in unexpected if not _is_benign(k)]
@@ -540,12 +557,25 @@ def build_model(repo: str, cfg_path: str, ckpt_path: str, in_res: int,
                     f"unexpected={len(_bad_keys)}：ckpt 与模型结构不匹配"
                     f"（如 42 层 depth3x ckpt 配基线 14 层 yaml）。模块：{sorted(_bad)}。"
                     f"确知要丢弃才设 ABC_ALLOW_UNEXPECTED=1")
+        # 良性键**显式分类提示**（不静默）：两类原因不同，必须分开写清。
         if _benign_keys:
-            _segs = sorted({k.split(".", 1)[0] for k in _benign_keys
-                            if not k.startswith("loss_computer.")})
-            _seg_note = f"（级联段：{'/'.join(_segs)}）" if _segs else ""
-            log(f"    ✅ 忽略 {len(_benign_keys)} 个 loss_computer 键{_seg_note}"
-                f"（推理模式不构造该模块，model.py:775-777；非结构错配）")
+            _by_kind = {}
+            for k in _benign_keys:
+                _by_kind.setdefault(_kind(k), []).append(k)
+            _n_lc = len(_by_kind.get("loss_computer", []))
+            _n_pr = len(_by_kind.get("pose_regressor", []))
+            if _n_lc:
+                _segs = sorted({k.split(".", 1)[0] for k in _by_kind["loss_computer"]
+                                if not k.startswith("loss_computer.")})
+                _seg_note = f"（级联段：{'/'.join(_segs)}）" if _segs else ""
+                log(f"    ✅ 忽略 {_n_lc} 个 loss_computer 键{_seg_note}"
+                    f"（推理模式不构造该模块，model.py:775-777；非结构错配）")
+            if _n_pr:
+                log(f"    ✅ 忽略 {_n_pr} 个 pose_regressor 键（DA3）"
+                    f"（KC 薄壳 pose_regressor=None，11 号:111 不注册为 Module；"
+                    f"A 点官方权重含 DA3 是已知情况，非结构错配）")
+                log("       ⚠️ 若这是 B/C 点，说明 ckpt 未经 10/81 号迁移（会带 DA3）"
+                    "—— 请核对，别把它当 A 点基线用")
     # 🔴 关键键缺失必须报错（否则可能静默用了随机初始化）
     # 🔴 2026-12-12 峰哥报「5K/10K 渲染图**位姿错了**」（40K 正常）。
     #    原白名单只覆盖 3 个模块，而模型有 14 个顶层模块（model.py:363-382）：
