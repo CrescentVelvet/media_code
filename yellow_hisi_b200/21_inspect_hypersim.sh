@@ -20,7 +20,7 @@ warn() { echo "⚠️ $*" >&2; }
 echo "🚀 21_inspect_hypersim — Hypersim 数据验收（E6 §4.1）"
 echo "  HEAD: $(git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null || echo '<未知>')"
 
-HYPERSIM_DIR="${HISI_B200_HYPERSIM_DIR:-~/w00950754/dataset/Hypersim}"
+HYPERSIM_DIR="${HISI_B200_HYPERSIM_DIR:-$HOME/w00950754/dataset/Hypersim}"
 OUT_JSON="${HISI_B200_INSPECT_OUT:-$HOME/hypersim_inspect_report.json}"
 SCENES="${HISI_B200_INSPECT_SCENES:-3}"
 TRACKS="${HISI_B200_INSPECT_TRACKS:-1}"
