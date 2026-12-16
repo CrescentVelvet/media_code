@@ -19,9 +19,11 @@
 # ════════════════════════════════════════════════════════════════
 #   ① 12c 自检全过（rand→ones 等价 = bg 传递链路；alpha 梯度通路）
 #   ② E7 链路 200 步不崩（两路梯度 backward、alpha loss 参与）
-#   ③ 显存峰值 / s·step（随机背景不新增常驻显存，但 backward 多一路 alpha 重放）
+#   ③ s·step（时间预估）。**显存不探**——B200 192GB 富裕（峰哥 2026-12-16 22:1x
+#     划掉）：随机背景不新增常驻显存，backward 多一路 alpha 重放也无压力。
 #   ④ alpha_mean / alpha_sat 监控在日志里可见（判据「alpha 向 0/1 集中」的落点）
-#   ⑤ 权重两档对比提示（方案 §7.4：0.03 / 0.1 各跑一遍看 alpha 直方图响应速度）
+#   ⑤ 权重对照（§7.4 已推导焊死 0.1 主档）：0.1 主跑 + 0.03 下限对照——冒烟
+#     200 步 alpha_sat 变化有限，真正响应判读在开训后前 1–2K 步（方案 §12.2）
 #
 # 用法：
 #   HISI_B200_DATA_LIST=/path/list.txt \
@@ -29,7 +31,7 @@
 #
 #   变量（都可 export 覆盖）：
 #     HISI_B200_GPUS        默认 4,5
-#     HISI_B200_ALPHA_W     默认 0.03（再跑一遍 0.1 对比 alpha 响应速度）
+#     HISI_B200_ALPHA_W     默认 0.03（下限对照档；主档 0.1 见方案 §7.4）
 #     HISI_B200_TRAIN_BG    默认 random
 #     HISI_B200_SMOKE_STEPS 默认 200
 #     HISI_B200_SMOKE_BATCH 默认 1

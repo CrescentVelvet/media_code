@@ -20,7 +20,10 @@
 #     速度与 alpha_mean/alpha_sat 响应（方案 §12 的早期信号清单）。
 #
 # ════════════════════════════════════════════════════════════════
-# ⚠️ batch 不给默认值（与 15 号同款纪律）——必须由 14b 冒烟实测决定
+# ⚠️ batch 焊死 2（2026-12-16 22:1x 峰哥拍板）：B200 192GB 显存富裕是事实，
+#    但**不构成改 batch 的理由**——E7 是消融实验，变量最小原则；batch 改变
+#    梯度噪声尺度，会破坏与 E3 C80K 起点曲线的可比性（判据锚点作废）。
+#    E3 配方本来就是 4卡×2=8 有效 batch，E7 逐字继承。
 # ════════════════════════════════════════════════════════════════
 # ════════════════════════════════════════════════════════════════
 # 判据（方案 §4，峰哥拍板；锚点随微调范式调整，见方案 §12）
@@ -33,11 +36,13 @@
 #   主判定锚定在 C80K 起点（不劣化 + alpha 改善），不为 PSNR 提升背书。
 #
 # 用法：
-#   HISI_B200_DATA_LIST=/path/list.txt HISI_B200_BATCH=1 HISI_B200_GPUS=3,4,5,6 \
+#   HISI_B200_DATA_LIST=/path/list.txt HISI_B200_GPUS=3,4,5,6 \
 #     bash yellow_hisi_b200/15b_formal_alpha_bg.sh 2>&1 | tee ~/formal_e7_$(date +%Y%m%d_%H%M).log
 #
 #   变量（都可 export 覆盖）：
-#     HISI_B200_ALPHA_W     默认 0.03（由 14b 两档冒烟定）
+#     HISI_B200_ALPHA_W     默认 0.1（方案 §7.4 推导焊死：C80K 成熟解要硬推，
+#                          与 photometric 同量级是上限；冒烟 sanity check 后定档）
+#     HISI_B200_BATCH       默认 2（E3 配方焊死，理由见头部注释）
 #     HISI_B200_STOP_STEPS  默认 120000（horizon 同值，微调全程）
 #     HISI_B200_E3_C80K     默认 $HOME/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt
 #                          （E3 存档 C80K，E5 的 81 号 --m1-src 同款路径）
@@ -74,7 +79,7 @@ export HISI_B200_ENTRY=alpha_bg
 echo
 echo "## 0. 必填变量"
 : "${HISI_B200_DATA_LIST:?❌ 请设置 HISI_B200_DATA_LIST（相机 json 绝对路径清单）}"
-: "${HISI_B200_BATCH:?❌ 请设置 HISI_B200_BATCH（每卡 batch；必须由 14b 冒烟实测决定）}"
+# batch 默认 2（E3 配方焊死，理由见头部注释）；override 须与 AI 对齐（破坏可比性）
 
 REPO_2X="$HISI_B200_CODE_ROOT/2Xplat"
 export HISI_B200_EXP448_REPO="$REPO_2X"
@@ -82,8 +87,8 @@ E3_C80K="${HISI_B200_E3_C80K:-$HOME/w00950754/model/exp448/4gpu_b2_e3/ckpt_forma
 DATA_LIST="$HISI_B200_DATA_LIST"
 CFG_SRC="${HISI_B200_CFG_SRC:-$FS_DIR/configs/stage1/exp448_p8_gpp64_alpha_bg.yaml}"
 GPUS="${HISI_B200_GPUS:-4,5}"
-BATCH="$HISI_B200_BATCH"
-ALPHA_W="${HISI_B200_ALPHA_W:-0.03}"
+BATCH="${HISI_B200_BATCH:-2}"
+ALPHA_W="${HISI_B200_ALPHA_W:-0.1}"
 TRAIN_BG="${HISI_B200_TRAIN_BG:-random}"
 TARGET_SELECT="${HISI_B200_TARGET_SELECT:-random}"
 STOP_STEPS="${HISI_B200_STOP_STEPS:-120000}"
