@@ -369,6 +369,9 @@ ABC_STEPS=10000,40000,80000,120000 bash 17_eval_abc.sh
 > **不为 PSNR 提升背书**（对照组 = E3 白背景续训，backlog）。
 > ⚠️ lazy 吸引子监控：C80K 时半透明偷懒解已学成 80K 步；启动后前几百~2K 步
 > 按方案 §12.2 判读（photometric 跳高回落速度 + alpha_sat 响应），日志贴回 AI。
+> **13 号门（四道门）不必重跑**：同机器、同数据清单、同 random target 语义，
+> E5 已验证过；14b/15b 内置关键复核（补丁标记/01g/VGG/12c 自检/输入齐）。
+> 若补丁复核报警，按脚本提示重跑 `11_fetch_repos_weights.sh`。
 
 ```bash
 cd ~/w00950754/media_code/yellow_hisi_b200
