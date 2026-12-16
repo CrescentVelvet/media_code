@@ -110,6 +110,17 @@ E3（lr 1e-5 + warmup 2000 + random target，85K 全程跑完）已闭合（来�
 2. 梯度直达 depth logits（sigmoid 前），不被 opacity 调制，与 RGB loss 正交；
 3. dist 是逐输入视角的本征几何量，不存在多视角 alpha 合成不一致的问题。
 
+**外部交叉验证（2026-12-16）**：同事独立指出 FineSplat `stage1.py:638` 的
+`dist = depth.sigmoid() * self.max_dist`，建议「深度监督就改这里、用 GT 监督 dist」——
+与 E6 挂点**第二次独立命中同一位置**（上次是方向建议「用直出深度」，这次具体到行号）。
+两点语义澄清（防止理解偏差）：
+
+- **「改这里」≠ 改 dist 的计算公式**——`dist = depth.sigmoid() * max_dist` 是模型前向，
+  保持原样（动了会破坏与迁移 ckpt 的兼容）；改的是 **dist 的暴露**（目前只用于算 xyz、
+  GaussianField 不带它）+ **在 loss 里用 GT 监督它**。
+- **动刀文件是 2Xplat `model.py`**，不是 FineSplat `stage1.py`——两处是同款代码
+  （挂点注释互指），但 E6 训练跑的是 2Xplat 仓。
+
 **辩证补充（诚实口径）**：渲染深度监督并非绝对错误——**target 视角没有 dist**
 （dist 只对输入视角有定义），若未来 UE 数据的 target 视角也有 GT 深度，rendered depth
 是 target 视角唯一的监督通道，可作后续增强选项（E6 单变量原则下不做，记入 §9 开放问题）。
