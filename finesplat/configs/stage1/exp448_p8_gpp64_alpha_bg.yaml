@@ -73,7 +73,12 @@ model:
   # DA3 彻底关掉（KnownCameraTwoExpert 覆盖 `_build_geometry_modules` →
   # pose_regressor=None）。留空字符串而不是删键，避免 getattr(..., None) 的 None 比较分支。
   da_model_weights_path: ""
-  mvp_weights_path: ""          # ← 必须由调用方 override 成迁移产物路径
+  # E7 微调范式（2026-12-16 21:57 拍板，与 E5 同款策略）：mvp_weights_path
+  #   override 指向 **E3 存档 C80K ckpt**（ckpt_0000000000080000.pt），
+  #   weights-only init（train.py:39 load_ckpt 读 ema；step 0 起、optimizer/EMA/
+  #   cosine horizon=120000 全新，非断点 resume）。AlphaBg 与 KC 的 state_dict
+  #   同构（12c 自检验证），E3 C80K（KC 产出）无缝载入。
+  mvp_weights_path: ""          # ← 必须由调用方 override 成 E3 C80K ckpt 路径
 
 data:
   data_path: ""                 # ← 必须 override：相机 json 绝对路径清单（不是 scene_id）

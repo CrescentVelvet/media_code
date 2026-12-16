@@ -19,7 +19,8 @@
     loss_metrics.loss。
   · ckpt 兼容性：薄壳新增的只是非参数属性（`_train_background`/
     `_alpha_dense_w`），state_dict 与 KC 完全同构 → **E3 存档 ckpt（KC 训的）
-    可直接 resume 进 AlphaBg 模型**（两段训练第一段依赖这一点）。
+    可直接载入 AlphaBg 模型**（E7 微调范式的 init 依赖这一点：21:57 拍板，
+    E3 C80K ckpt weights-only init 后训 120K 全程，见方案 §7.1/§12）。
 
 ═══════════════════════════════════════════════════════════════════
 🔴 头号坑防线（方案 §3，落地自检首项）

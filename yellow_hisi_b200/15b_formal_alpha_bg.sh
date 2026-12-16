@@ -1,29 +1,36 @@
 #!/usr/bin/env bash
-# 15b_formal_alpha_bg.sh —— 黄区 B200：E7（随机背景 + alpha_dense_loss）两段正式训练。
+# 15b_formal_alpha_bg.sh —— 黄区 B200：E7（随机背景 + alpha_dense_loss）正式训练。
 #
 # 🔒 AI 无法接触这台机器。峰哥手动执行，输出贴回来。
 #    实时故障排查优先在服务器上输入 `codeagent`（黄区本地 AI）。
 #
 # ════════════════════════════════════════════════════════════════
-# 两段语义（方案 ABLATION_448_P8_GPP64_ALPHA_BG.md §7.2，峰哥 2026-12-16 拍板）
+# 单段微调范式（峰哥 2026-12-16 21:57 拍板，与 E5 同款策略；方案 §7.1/§7.2 变更记录）
 # ════════════════════════════════════════════════════════════════
-#   第一段（0 → 5K）= E3 语义：train_background=white + alpha_dense_loss_weight=0。
-#     AlphaBg 类在此配置下与 KC 逐位等价（12c 自检验证），故前 5K 与 E3 曲线
-#     重合、归因干净。若 E3 存档 C5K ckpt 可见（HISI_B200_E3_C5K）或本目录已有
-#     ckpt_...5000.pt（续跑），第一段跳过直接复用——AlphaBg 与 KC 的
-#     state_dict 同构，resume 无缝。
-#   第二段（5K → 120K）= E7 语义：train_background=random + alpha_dense_loss_weight>0。
-#     resume_ckpt 指向第一段 ckpt 目录、reset_training_state=false。
+#   起点 = E3 C80K ckpt weights-only init（step 0 起）：model.mvp_weights_path
+#     指向 E3 存档 ckpt_0000000000080000.pt，train.py:39 的 model.load_ckpt()
+#     读 ema 键加载；AlphaBg 与 KC 的 state_dict 同构（12c 自检验证）无缝。
+#   全程 = 0→120K E7 语义（bg=random + alpha_dense_loss>0），cosine horizon
+#     120000 新起，optimizer/EMA 全新（微调范式，不是断点 resume）。
+#     C80K 时几何已成熟，warmup 必要性消失——原「前 5K 复刻 E3」两段案废止。
+#   事故续跑 = 本目录已有 ckpt 时 resume_ckpt 自动接管（reset_training_state=false，
+#     与 15 号同款语义）；首次启动 reset_training_state=true、步数从 0。
+#   ⚠️ lazy-solution 吸引子风险（方案 §7.1）：C80K 时半透明偷懒解已学成 80K 步，
+#     掰不掰得动是 E7 核心未知数——启动后前几百步看 photometric loss 跳高回落
+#     速度与 alpha_mean/alpha_sat 响应（方案 §12 的早期信号清单）。
 #
 # ════════════════════════════════════════════════════════════════
 # ⚠️ batch 不给默认值（与 15 号同款纪律）——必须由 14b 冒烟实测决定
 # ════════════════════════════════════════════════════════════════
 # ════════════════════════════════════════════════════════════════
-# 判据（方案 §4，峰哥拍板）
+# 判据（方案 §4，峰哥拍板；锚点随微调范式调整，见方案 §12）
 # ════════════════════════════════════════════════════════════════
-#   主判定**不是** PSNR 提升：DL3DV heldout ≥ E3 C80K −0.1dB（不劣化）
+#   主判定**不是** PSNR 提升：DL3DV heldout ≥ E3 C80K 起点 −0.1dB（不劣化）
 #   + alpha 分布向 0/1 集中 + ED 多视角自洽性（两边无 dense GT depth，降级为
 #   辅助观察）。海思 v2 34 例 self 口径沿用 E5 防作弊口径。
+#   ⚠️ 归因 caveat：微调范式下 heldout 提升无法区分「alpha 机制收益」与
+#   「多训 120K 通用收益」——严格归因需「E3 白背景续训 120K」对照（backlog）；
+#   主判定锚定在 C80K 起点（不劣化 + alpha 改善），不为 PSNR 提升背书。
 #
 # 用法：
 #   HISI_B200_DATA_LIST=/path/list.txt HISI_B200_BATCH=1 HISI_B200_GPUS=3,4,5,6 \
@@ -31,9 +38,9 @@
 #
 #   变量（都可 export 覆盖）：
 #     HISI_B200_ALPHA_W     默认 0.03（由 14b 两档冒烟定）
-#     HISI_B200_PHASE1_STEPS 默认 5000（第一段停机点 = warmup K）
-#     HISI_B200_STOP_STEPS  默认 120000
-#     HISI_B200_E3_C5K      可选：E3 存档 C5K ckpt 目录（有则第一段跳过复用）
+#     HISI_B200_STOP_STEPS  默认 120000（horizon 同值，微调全程）
+#     HISI_B200_E3_C80K     默认 $HOME/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt
+#                          （E3 存档 C80K，E5 的 81 号 --m1-src 同款路径）
 #     HISI_B200_OUT_DIR     默认 $MODEL_DIR/exp448_alpha_bg/${NPROC}gpu_b${BATCH}
 #     HISI_B200_TARGET_SELECT 默认 random（沿用 E3 口径）
 set -o pipefail
@@ -51,7 +58,7 @@ warn(){ echo "  ⚠️  $*"; }
 bad() { echo "  ❌ $*"; }
 die() { echo; echo "❌ 终止: $*"; echo "   把上面整段贴回给 AI"; exit 1; }
 
-echo "🚀 [15b] 黄区 B200 E7 两段训练（5K warmup → 120K）  $(date '+%Y-%m-%d %H:%M:%S %Z')"
+echo "🚀 [15b] 黄区 B200 E7 单段微调（E3 C80K init → 120K 全程）  $(date '+%Y-%m-%d %H:%M:%S %Z')"
 hr
 echo "  HEAD    : $(git -C "$MC_DIR" rev-parse HEAD 2>/dev/null || echo FAILED)"
 echo "  commit  : $(git -C "$MC_DIR" log --oneline -1 2>/dev/null || echo FAILED)"
@@ -71,7 +78,7 @@ echo "## 0. 必填变量"
 
 REPO_2X="$HISI_B200_CODE_ROOT/2Xplat"
 export HISI_B200_EXP448_REPO="$REPO_2X"
-MIG_CKPT="${HISI_B200_MIGRATED_CKPT:-$HISI_B200_MODEL_DIR/exp448/stage1_448_p8_gpp64.pt}"
+E3_C80K="${HISI_B200_E3_C80K:-$HOME/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt}"
 DATA_LIST="$HISI_B200_DATA_LIST"
 CFG_SRC="${HISI_B200_CFG_SRC:-$FS_DIR/configs/stage1/exp448_p8_gpp64_alpha_bg.yaml}"
 GPUS="${HISI_B200_GPUS:-4,5}"
@@ -79,10 +86,8 @@ BATCH="$HISI_B200_BATCH"
 ALPHA_W="${HISI_B200_ALPHA_W:-0.03}"
 TRAIN_BG="${HISI_B200_TRAIN_BG:-random}"
 TARGET_SELECT="${HISI_B200_TARGET_SELECT:-random}"
-PHASE1_STEPS="${HISI_B200_PHASE1_STEPS:-5000}"
 STOP_STEPS="${HISI_B200_STOP_STEPS:-120000}"
 CKPT_EVERY="${HISI_B200_CKPT_EVERY:-5000}"
-E3_C5K="${HISI_B200_E3_C5K:-}"
 NPROC=$(echo "$GPUS" | tr ',' '\n' | grep -c .)
 
 if [ -n "${HISI_B200_OUT_DIR:-}" ]; then
@@ -93,16 +98,14 @@ fi
 CKPT_DIR="$OUT_DIR/ckpt_formal"
 LOG_DIR="$OUT_DIR/logs"
 DMON_DIR="$OUT_DIR/dmon"
-YAML_A="$OUT_DIR/yaml/exp448_alpha_bg_phaseA_${NPROC}gpu_b${BATCH}.yaml"
-YAML_B="$OUT_DIR/yaml/exp448_alpha_bg_phaseB_${NPROC}gpu_b${BATCH}.yaml"
+YAML_F="$OUT_DIR/yaml/exp448_alpha_bg_formal_${NPROC}gpu_b${BATCH}.yaml"
 
 echo "  REPO_2X    : $REPO_2X"
 echo "  CFG_SRC    : $CFG_SRC"
 echo "  GPU        : $GPUS → nproc=$NPROC   BATCH/gpu=$BATCH → 有效 batch=$((NPROC * BATCH))"
-echo "  第一段     : 0→$PHASE1_STEPS（E3 语义：bg=white w=0）"
-echo "  第二段     : $PHASE1_STEPS→$STOP_STEPS（E7 语义：bg=$TRAIN_BG w=$ALPHA_W）"
+echo "  范式       : 单段微调 0→$STOP_STEPS（E7 语义：bg=$TRAIN_BG w=$ALPHA_W）"
+echo "  起点 init  : $E3_C80K"
 echo "  target     : $TARGET_SELECT（沿用 E3）"
-echo "  E3_C5K     : ${E3_C5K:-（未给——第一段从零跑 5K）}"
 echo "  OUT_DIR    : $OUT_DIR"
 
 # ── 卡号校验与占用检查（与 15 号同款）──
@@ -133,7 +136,7 @@ done
 
 # ── 先检查输入，再建输出目录 ──
 [ -f "$REPO_2X/src/model/model.py" ] || die "缺 2Xplat 仓"
-[ -f "$MIG_CKPT" ] || die "缺迁移产物 $MIG_CKPT（先跑 13）"
+[ -f "$E3_C80K" ] || die "缺 E3 C80K 存档 $E3_C80K（微调起点；可用 HISI_B200_E3_C80K override）"
 [ -f "$CFG_SRC" ] || die "缺配置 $CFG_SRC"
 [ -f "$DATA_LIST" ] || die "缺数据清单 $DATA_LIST"
 for _f in 13_exp448_train.py 12_register_known_camera_model.py \
@@ -171,7 +174,7 @@ else
     fi
 fi
 
-mkdir -p "$LOG_DIR" "$DMON_DIR" "$(dirname "$YAML_A")" "$CKPT_DIR" || die "建输出目录失败"
+mkdir -p "$LOG_DIR" "$DMON_DIR" "$(dirname "$YAML_F")" "$CKPT_DIR" || die "建输出目录失败"
 _avail=$(df -h "$CKPT_DIR" 2>/dev/null | awk 'NR==2{print $4}')
 echo "  输出盘可用: ${_avail:-?}（本次约 $((STOP_STEPS / CKPT_EVERY)) 个 ckpt × 约 2 GB）"
 
@@ -181,17 +184,18 @@ hq_conda_activate "$HISI_B200_CONDA_ENV" \
 echo "  python     : $(python -V 2>&1) @ $(command -v python)"
 
 # ════════════════════════════════════════════════════════════
-# yaml 生成（A/B 共用 heredoc；phase=A|B）
+# yaml 生成（单段；mvp_weights_path=E3 C80K weights-only init）
+# resume_mode 按本目录 ckpt 自动判定：fresh=首次（step 0）；resume=事故续跑
 # ════════════════════════════════════════════════════════════
 gen_yaml() {
-    local phase="$1" dst="$2" stop="$3" bg="$4" alpha_w="$5" resume_mode="$6"
-    python - "$CFG_SRC" "$dst" "$DATA_LIST" "$MIG_CKPT" "$CKPT_DIR" \
+    local dst="$1" stop="$2" bg="$3" alpha_w="$4"
+    python - "$CFG_SRC" "$dst" "$DATA_LIST" "$E3_C80K" "$CKPT_DIR" \
               "$stop" "$CKPT_EVERY" "$BATCH" "${NO_PERC:-0}" "$TARGET_SELECT" \
-              "$bg" "$alpha_w" "$resume_mode" <<'PY' || die "生成 $phase yaml 失败"
-import re, sys
+              "$bg" "$alpha_w" <<'PY' || die "生成 yaml 失败"
+import glob, os, re, sys
 
-(src, dst, data_list, mig, ckpt, stop_steps, ckpt_every,
- batch, no_perc, target_select, train_bg, alpha_w, resume_mode) = sys.argv[1:14]
+(src, dst, data_list, e3_c80k, ckpt, stop_steps, ckpt_every,
+ batch, no_perc, target_select, train_bg, alpha_w) = sys.argv[1:13]
 txt = open(src, encoding="utf-8").read()
 
 def setk(t, key, val):
@@ -201,19 +205,18 @@ def setk(t, key, val):
     return new
 
 txt = setk(txt, "data_path", f'"{data_list}"')
-txt = setk(txt, "mvp_weights_path", f'"{mig}"')
+txt = setk(txt, "mvp_weights_path", f'"{e3_c80k}"')   # E3 C80K weights-only init（微调范式）
 txt = setk(txt, "checkpoint_dir", f'"{ckpt}"')
-import os as _os
-_repo = _os.environ.get("HISI_B200_EXP448_REPO", "")
+_repo = os.environ.get("HISI_B200_EXP448_REPO", "")
 if not _repo:
     print("❌ HISI_B200_EXP448_REPO 未设置")
     raise SystemExit(1)
-_akp = _os.environ.get(
+_akp = os.environ.get(
     "HISI_B200_EXP448_API_KEYS",
-    _os.path.join(_repo, "src", "configs", "api_keys.yaml"),
+    os.path.join(_repo, "src", "configs", "api_keys.yaml"),
 )
 txt = setk(txt, "api_key_path", f'"{_akp}"')
-_entry = _os.environ.get("HISI_B200_ENTRY", "")
+_entry = os.environ.get("HISI_B200_ENTRY", "")
 if _entry != "alpha_bg":
     print(f"❌ HISI_B200_ENTRY={_entry!r} —— 15b 必须在 alpha_bg 入口下运行")
     raise SystemExit(1)
@@ -227,27 +230,22 @@ txt = setk(txt, "target_frame_select_type", f'"{target_select}"')
 txt = setk(txt, "train_background", f'"{train_bg}"')
 txt = setk(txt, "alpha_dense_loss_weight", alpha_w)
 
-import glob as _glob, os as _os
-_ckpts = sorted(_glob.glob(_os.path.join(ckpt, "*.pt")))
-if resume_mode == "resume":
-    if not _ckpts:
-        print(f"❌ 第二段 resume 但 {ckpt} 里没有 .pt —— 恢复失败，拒绝启动")
-        raise SystemExit(1)
-    print(f"  ♻️  断点恢复：找到 {len(_ckpts)} 个 ckpt，用最后一个 {_os.path.basename(_ckpts[-1])}")
+_ckpts = sorted(glob.glob(os.path.join(ckpt, "*.pt")))
+if _ckpts:
+    # 事故续跑：本目录已有 ckpt → resume 接管（与 15 号同款语义）
+    print(f"  ♻️  事故续跑：找到 {len(_ckpts)} 个 ckpt，用最后一个 {os.path.basename(_ckpts[-1])}")
     txt = setk(txt, "resume_ckpt", f'"{ckpt}"')
     txt = setk(txt, "reset_training_state", "false")
 else:
-    if _ckpts:
-        print(f"❌ 第一段首次启动但 {ckpt} 已有 {len(_ckpts)} 个 .pt —— 语义不清，拒绝启动")
-        raise SystemExit(1)
-    print(f"  🆕 首次启动：{ckpt} 为空，步数从 0")
+    # 首次启动：step 0 起，mvp_weights_path(E3 C80K) 做 weights-only init
+    print(f"  🆕 首次启动：{ckpt} 为空，步数从 0（init={os.path.basename(e3_c80k)}）")
     txt = setk(txt, "resume_ckpt", '""')
     txt = setk(txt, "reset_training_state", "true")
 
 open(dst, "w", encoding="utf-8", newline="\n").write(txt)
 print(f"  ✅ 已写 {dst}")
-print(f"     stop_steps={stop_steps}  train_steps=120000（horizon 未改）  bg={train_bg}  w={alpha_w}")
-print(f"     resume={resume_mode}  checkpoint_every={ckpt_every}  batch=[{batch}]  target={target_select}")
+print(f"     stop_steps={stop_steps}（horizon 同值）  bg={train_bg}  w={alpha_w}")
+print(f"     checkpoint_every={ckpt_every}  batch=[{batch}]  target={target_select}")
 PY
 }
 
@@ -278,41 +276,30 @@ run_train() {
 
 # ════════════════════════════════════════════════════════════
 echo
-echo "## 1. 第一段判定（E3 语义 0→${PHASE1_STEPS}）"
-_PHASE1_CKPT="$CKPT_DIR/ckpt_$(printf '%016d' "$PHASE1_STEPS").pt"
-if [ -f "$_PHASE1_CKPT" ]; then
-    ok "本目录已有第一段产物 $(basename "$_PHASE1_CKPT")——跳过第一段（续跑）"
-elif [ -n "$E3_C5K" ] && [ -f "$E3_C5K/ckpt_$(printf '%016d' "$PHASE1_STEPS").pt" ]; then
-    echo "  复用 E3 存档 C5K ckpt：$E3_C5K/ckpt_$(printf '%016d' "$PHASE1_STEPS").pt"
-    echo "  ⚠️ AlphaBg 与 KC 的 state_dict 同构（12c 自检验证），resume 无缝"
-    cp "$E3_C5K/ckpt_$(printf '%016d' "$PHASE1_STEPS").pt" "$_PHASE1_CKPT" \
-        || die "cp E3 C5K ckpt 失败"
-    ok "已复制 → $_PHASE1_CKPT（第一段跳过）"
-else
-    echo "  第一段从零训（0→$PHASE1_STEPS，bg=white w=0，与 KC 逐位等价）"
-    gen_yaml "phaseA" "$YAML_A" "$PHASE1_STEPS" "white" "0.0" "fresh"
-    python "$FS_DIR/01g_check_exp448_2xplat_config.py" --config "$YAML_A" --quiet \
-        || die "第一段 yaml 未过断言"
-    run_train "phaseA" "$YAML_A"
-    [ -f "$_PHASE1_CKPT" ] || die "第一段结束但没有 $_PHASE1_CKPT——训练未按预期产出 C5K"
+echo "## 1. E3 C80K init 检查（微调起点）"
+_ok_size=$(stat -c %s "$E3_C80K" 2>/dev/null || echo 0)
+if [ "$_ok_size" -lt 100000000 ]; then
+    die "E3 C80K ckpt 大小异常（${_ok_size} 字节 < 100MB）——疑似损坏或非完整 ckpt"
 fi
+ok "E3 C80K 在位（$(awk -v s="$_ok_size" 'BEGIN{printf "%.2f GB", s/1e9}')）"
+echo "  ⚠️ load_ckpt 读 ema 键；AlphaBg 与 KC（E3 产出类）state_dict 同构（12c 自检验证）"
 
 # ════════════════════════════════════════════════════════════
 echo
-echo "## 2. 🔴 12c 自检（第二段开训前的头号硬门）"
+echo "## 2. 🔴 12c 自检（开训前的头号硬门）"
 # 自检与具体 yaml 无关（渲染自检只测链路；构造冒烟验证缺键回退路径），
-# 直接用仓库基线 CFG_SRC（一定存在；第一段被跳过时 YAML_A 可能不存在）。
+# 直接用仓库基线 CFG_SRC（一定存在）。
 python "$FS_DIR/12c_register_alpha_bg_model.py" --repo "$REPO_2X" --cfg "$CFG_SRC" \
     || die "12c 自检未过 —— 把 ❌ 项贴回给 AI"
 
 # ════════════════════════════════════════════════════════════
 echo
-echo "## 3. 第二段（E7 语义 ${PHASE1_STEPS}→${STOP_STEPS}：bg=$TRAIN_BG w=$ALPHA_W）"
-gen_yaml "phaseB" "$YAML_B" "$STOP_STEPS" "$TRAIN_BG" "$ALPHA_W" "resume"
-python "$FS_DIR/01g_check_exp448_2xplat_config.py" --config "$YAML_B" --quiet \
-    || die "第二段 yaml 未过断言"
+echo "## 3. 单段训练（E7 语义 0→${STOP_STEPS}：bg=$TRAIN_BG w=$ALPHA_W，init=E3 C80K）"
+gen_yaml "$YAML_F" "$STOP_STEPS" "$TRAIN_BG" "$ALPHA_W"
+python "$FS_DIR/01g_check_exp448_2xplat_config.py" --config "$YAML_F" --quiet \
+    || die "yaml 未过断言"
 
-# 显存采样器（30 秒一采，整段第二段期间）
+# 显存采样器（30 秒一采，整段训练期间）
 DMON_CSV="$DMON_DIR/formal_e7_$(date +%Y%m%d_%H%M).csv"
 (
   while :; do
@@ -331,9 +318,9 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 _T0=$(date +%s)
-run_train "phaseB" "$YAML_B"
+run_train "formal" "$YAML_F"
 _T1=$(date +%s)
-echo "  第二段墙钟 = $((_T1 - _T0)) 秒 = $(awk -v s=$((_T1-_T0)) 'BEGIN{printf "%.2f h", s/3600}')"
+echo "  训练墙钟 = $((_T1 - _T0)) 秒 = $(awk -v s=$((_T1-_T0)) 'BEGIN{printf "%.2f h", s/3600}')"
 
 # ════════════════════════════════════════════════════════════
 echo
@@ -431,4 +418,5 @@ echo "下一步："
 echo "  · 70 号评测（state_dict 与 KC 同构，零改动直接评）：DL3DV heldout + 海思 v2 34 例 self"
 echo "  · alpha histogram 工具出「向 0/1 集中」证据（方案 §5 落地清单的监控项）"
 echo "  · 数字回填 ABLATION_448_P8_GPP64_ALPHA_BG.md，标「来源：黄区手动执行」"
-echo "  · 判据：DL3DV heldout ≥ E3 C80K −0.1dB（不劣化）+ alpha 集中（**不是** PSNR 提升）"
+echo "  · 判据：DL3DV heldout ≥ E3 C80K 起点 −0.1dB（不劣化）+ alpha 集中（**不是** PSNR 提升）"
+echo "  · 归因 caveat：heldout 提升无法区分 alpha 机制 vs 多训通用收益（对照组见 backlog）"
