@@ -167,6 +167,9 @@ disabled，`_C=None`），rand→ones 等价/形状/梯度通路**在黄区 14b 
 - alpha loss 的调度曲线（常数 vs ramp）。
 - alpha loss 的 mask 变体（只统计 α>0 像素，剔除死区常数；同事原文是全图 mean，
   变量最小原则下先用全图版）。
+- **E7b 对照（张力归因，§11.5）**：若 opacity_loss 曲线 vs E3 同阶段异常升高 /
+  σ 直方图不两极分化 / heldout 露馅劣化——做对照：移除 opacity_loss 或提权到
+  0.01，验证 floater 对冲是否真因。
 - 中间监督（E5 follow-up）与 alpha loss 的相互作用。
 
 ## 9. 第二轮审查记录（2026-12-16 21:3x，对照真实代码复核全链路）
@@ -195,7 +198,7 @@ disabled，`_C=None`），rand→ones 等价/形状/梯度通路**在黄区 14b 
 | # | 发现 | 等级 | 处置 |
 |---|---|---|---|
 | 1 | **两仓差异**：`C:\code\FineSplat`（同事路径）有 stage1/stage2.py **无 model.py**；`C:\code\2Xplat`（E3/E5 训练主仓）有 model.py **无 stage1/stage2.py**——`TwoExpertModel` 全在 model.py 单文件。本文档此前的 stage1.py 行号引用实为 FineSplat 仓，2Xplat 映射见 §5 头部 | 🔴 重要修正 | §5 行号全部映射到 model.py；**`stage2.py:674` 波及项消失**（2Xplat 无 stage2.py） |
-| 2 | 🔴 **opacity_loss 遗漏**：2Xplat `model.py:968-976` 有随机方向 opacity 正则（`_spherical_harmonics` + sigmoid mean × 0.001，加进 loss）——FineSplat 的 stage1.py **没有**此项，首轮 override 漏了。E3 配方含此项，缺了变量不干净。**张力注意：本项压 opacity（稀疏化），与 alpha_dense_loss（推 α→1）方向相反**——保留是配方一致性要求 | 🔴 配方遗漏 | 12c 已补同款段（含注释标注张力）；**此项同事提案里未提，汇报时要点出** |
+| 2 | 🔴 **opacity_loss 遗漏**：2Xplat `model.py:968-976` 有随机方向 opacity 正则（`_spherical_harmonics` + sigmoid mean × 0.001，加进 loss）——FineSplat 的 stage1.py **没有**此项，首轮 override 漏了。E3 配方含此项，缺了变量不干净。~~张力注意：方向相反~~ → **经 §11 专项分析：主体协同、局部对冲（floater），保留 0.001 不动 + 3 项监控** | 🔴 配方遗漏 | 12c 已补同款段；张力分析见 §11（同事汇报口径 §11.6） |
 | 3 | **gsplat 版本兼容**：本机 gsplat **1.5.3** 断言 `opacities==(N,)`（rendering.py:285），官方 render 传 `(N,1)` 在本机**同样炸**（实测验证）——非 12c 的 bug；黄区 1.4 fork 接受 `(N,1)`（E3 实证）。12c render 做 D=1 squeeze 到 `(N,)` 的恒等变形（两版本兼容）【理论等价，黄区对拍待核实】 | 🟡 兼容性 | 12c render 已加兼容分支（注释标注） |
 | 4 | **自检判据修正**：「229 键」是含 VGG 66 键的绝对口径；自检绕开 perceptual_loss 时期望 = KC 参考实例键集（163）——硬判据改为「与 KC 同构」，229 降为注释 | ✅ 修正 | 12c 自检已改 |
 | 5 | **register 类对象复用**：初版 `mod12.register()` 与 `kc._make_class()` 各生成一次动态类 → `issubclass(AlphaBg, KC)=False`（两个独立类对象，无害但不干净）；改为复用 ENTRY_MODULE 里已注册的 KC 类对象 → `True` | ✅ 修正 | 12c register 已改 |
@@ -208,3 +211,99 @@ py_compile + bash -n + 01g 63/63 全过，本机构造冒烟全过。**未闭合
 确认）；③ alpha histogram 评测工具脚本未写（判据「向 0/1 集中」落地前补）；
 ④ `HISI_B200_E3_C5K` 指向 E3 存档 C5K ckpt 的实际路径待峰哥确认（不给则第一段
 从零跑 5K，等价复刻）；⑤ E3 C80K 的 DL3DV heldout 精确数字（判据锚点）引用待回填。
+
+## 11. opacity_loss 与 alpha_dense_loss 的张力分析（峰哥提问专项，2026-12-16 21:5x）
+
+> 问题：§10 #2 发现 2Xplat `model.py:968-976` 的随机方向 opacity 正则（压 opacity）
+> 与同事的 alpha_dense_loss（推 α→1）方向相反——会带来什么影响，如何处理？
+> 本节给出结论：**主体是协同不是对冲，真冲突收敛在 floater 小区间且量级悬殊；
+> 保留 0.001 不动，加 3 项监控，backlog 留对照实验。**
+
+### 11.1 三项事实核查（全部源码/yaml 核实，分析前提）
+
+| # | 事实 | 来源 | 含义 |
+|---|---|---|---|
+| 1 | **正则形式**：`rand_dirs` 随机方向做 SH eval → `sigmoid().mean()` × 0.001 加进总 loss | `model.py:968-976` | 语义 = 推所有高斯的 opacity logit → 0（清空/稀疏化先验）；`mean()` 按高斯总数 N（数十万级）分摊 |
+| 2 | **`opacity_degree: 0`**（E3/E4/E5/E7 全部 yaml 一致，注释明写 "view-independent opacity"） | `exp448_p8_gpp64_alpha_bg.yaml:63` 等 | SH 只有 DC 项（(0+1)²=1 个系数）→ **`rand_dirs` 采样在数学上退化为方向无关的普通 opacity 正则**——「SH 方向分化作弊通道」（训练方向高 σ、其它方向低 σ 的双面幽灵解）**不存在**，无需担忧 |
+| 3 | **`opacity_bias: 4.0`** → 初始 σ ≈ sigmoid(4) ≈ 0.982 | `exp448_p8_gpp64_2xplat.yaml:112` | 高斯**出生即近饱和**；sigmoid 在 0.98 处梯度 ≈ 0.018，opacity_loss 对已饱和高斯的回压 ≈ 0 |
+
+### 11.2 作用对象辨析：两个 loss 不在同一层
+
+- **opacity_loss** 作用在**高斯级属性** σᵢ（单个 logit），推 → 0；N 个高斯 mean。
+- **alpha_dense_loss** 作用在**像素级 compositing 覆盖** α = Σᵢwᵢ（一条光线上
+  所有高斯的累积不透明度），推 → 1。
+- 关键洞察：α → 1 **不需要**路径上所有 σ 都大——少数 σ → 1 即可饱和。所以
+  「方向相反」是表象：**两个 loss 可以同时被满足**（少数大 σ 的饱和高斯 +
+  大量 σ → 0 的清空高斯），而且这个联合解正是双方都偏好的健康状态——
+  **稀疏的不透明表面**。
+
+### 11.3 三区分析：协同区、加速区、对冲区
+
+**a) 表面区（协同，不是对冲）**：alpha_dense 保住（甚至推大）路径上的少数 σ；
+opacity_loss 把其余高斯清向 0。单个高斯 σ → 1 对 opacity_loss 均值的增量
+≈ 1/N ≈ 0——**opacity_loss 根本不阻止个别高斯饱和**。合力指向清晰稀疏的表面。
+
+**b) 中间态 σ ∈ (0.1, 0.9) 区（张力反向，但变成加速器）**：此时 sigmoid 梯度
+不小，opacity_loss 的下压真实存在（每步每 logit ≈ 0.001×sigmoid′≈2.5e-4
+下移，120K 步累积可观）；alpha_dense 经 compositing 链 wᵢ = αᵢΠ(1−αⱼ) 上推。
+预测净效果：**σ 分布加速两极分化**——中间态被两股力分别拉向 0 和 1，半透明天国
+被双向掏空。这恰好是判据「alpha 分布向 0/1 集中」想要的形态——**此处的张力
+不是损害，是加速**。
+
+**c) floater/雾区（真对冲，量级悬殊）**：白背景 E3 里 floater 以半透明拟合
+背景色，opacity_loss 是唯一的主动清雾力量。E7 随机背景下 floater 像素的
+photometric 最优解变成「σ → 1 且不透明伪装成背景色」——与 opacity_loss 的
+清除方向纯相反，且 photometric 压力量级碾压 0.001。后果：floater 从「半透明雾」
+变成「不透明伪装色块」，**opacity_loss 的清雾能力被削弱**；几何上 floater 仍在
+原位，只是换了存在形式。heldout 风险有限：feature 的 SH degree=1 方向分化弱，
+伪装色块在新视角下颜色大体一致，不至于瞬间露馅，但仍是劣化来源。
+
+### 11.4 量级估算（数值不悬殊，梯度通路有差异）
+
+| 项 | loss 初值量级 | 梯度通路 |
+|---|---|---|
+| opacity_loss | ≈ 0.001 × 0.98 ≈ 1e-3（bias=4.0 下） | **直接** δσᵢ，1:1 不稀释 |
+| alpha_dense_loss | ≈ 0.03 × (空洞率+中间态占比) ≈ 0.01–0.02 | 经 compositing 链稀释到路径上所有高斯 |
+
+loss 值差 10–20 倍，但 **opacity_loss 的 1:1 直接梯度其实不弱**——对冲时它对小
+σ 高斯的下压有真实存在感（见 b 区）。所以不能说「alpha_dense 碾压所以
+opacity_loss 可以删」——它是清空侧唯一力量（alpha_dense 对死区像素无梯度通路，
+见 §2）。
+
+### 11.5 处理决策：保留 0.001 不动 + 3 项监控 + backlog 对照
+
+**保留不动（方案 1）**，理由三条：
+① E3 配方一致性是 E7 归因的生命线，删了变量不干净；
+② degree=0 + bias=4.0 下，实际冲突收敛在 floater 小区间，主体是协同非对冲；
+③ opacity_loss 是「清空」方向唯一的力量（alpha_dense 只有推饱和的力），删了
+全局雾失去制衡。
+
+**落地后 3 项监控**（判断是否失衡）：
+① **opacity_loss 曲线 vs E3 同阶段**：若 E7 显著高于 E3，说明 alpha_dense 把
+全局 σ 抬上去了（张力失衡信号）；
+② **σ 直方图两极分化**：随训练中间态减少 = 协同成立的直接证据（与 alpha
+histogram 判据互补，一像素一高斯两个层面）；
+③ **heldout − self PSNR 差值 vs E3**：伪装 floater 若在 heldout 露馅会在此
+现形。
+
+**backlog 新增 E7b 对照**：若监控显示失衡，做对照实验——移除 opacity_loss 或
+提权到 0.01，验证张力来源归因。
+
+### 11.6 给同事的汇报口径（一段话版）
+
+「你提的 alpha_dense_loss 和官方已有的 opacity_loss（随机方向 SH 采样 ×0.001，
+压 opacity）方向上确实相反，但核对源码后没有那么可怕：第一，opacity_degree=0，
+opacity 是方向无关的，不存在『训练视角不透明、其它视角透明』的双面幽灵通道；
+第二，两个 loss 作用层不同——一个压单个高斯的 σ，一个推像素覆盖 α，而 α 饱和
+只需要少数 σ 饱和，两者可以同时满足，联合解就是稀疏不透明表面这个健康状态；
+第三，真正的对冲只在 floater 上——随机背景下 floater 会伪装成不透明背景色块
+而不是被清掉，opacity_loss 的清雾力被削弱，但量级悬殊、影响有限。所以我们保留
+0.001 不动，跑起来后用三条监控判断是否失衡（opacity_loss 曲线异常升高 /
+σ 直方图 / heldout 露馅），失衡再做对照。」
+
+### 11.7 与既有文档的关联修正
+
+- §10 #2 的「方向相反」简述以本节为准（主体协同、局部对冲）。
+- backlog §8 补 E7b 细化条目（见下）。
+- §2 死区常数分析与本节互补：bias=4.0 下 σ 出生 0.98，alpha_dense 初值主要
+  = 空洞像素占比——监控读数时记得这个非零 baseline。
