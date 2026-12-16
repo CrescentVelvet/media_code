@@ -28,12 +28,22 @@
 # 断线续跑：直接重跑同一条命令。rsync 跳过「大小+mtime 一致」的已完成文件，
 #   --partial-dir 保留半截文件块级续传，不会从头来。
 #
+# ⚠️ **脚本快照（2026-12-15 加，血的教训）**：
+#   bash 执行脚本时是**按字节偏移边读边执行**，不是先全载入内存。若在运行期间
+#   编辑同一个 .sh 文件（行数变长/变短），读指针会落到字符串中间，报出莫名其妙
+#   的 `unexpected EOF while looking for matching '"'`。
+#   实测事故：2026-12-14 22:25 起跑，跑到 04:47 rsync 已 100% 完成、对拍也通过，
+#   却在脚本末尾报"第 340 行引号未闭合"退出码 2，害得整段被记成 failed。
+#   → 本脚本现在启动时把 52 号 **copy 到日志目录跑**，源文件之后怎么改都不影响。
+#
 # 退出码沿用 52 号：0 成功 / 2 参数错误 / 3 远端空间不足 / 4 重试耗尽 / 5 对拍不一致
 
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-UPLOAD="$SCRIPT_DIR/52_ue_upload.sh"
+# 允许外部指定 52 号的真实位置：本脚本被快照到 ~/.cache 后运行时，
+# SCRIPT_DIR 变成快照目录（里面没有 52 号），必须靠这个变量回指真实仓库。
+UPLOAD="${UE_UPLOAD_SCRIPT:-$SCRIPT_DIR/52_ue_upload.sh}"
 SESSION="ue_upload_417"
 MODE="all"
 DRY=0
@@ -70,8 +80,22 @@ if [ -z "${TMUX:-}" ] && [ "$SELF_TEST" -eq 0 ]; then
   # 把当前参数原样带到 tmux 里的自己（去掉 --attach 避免递归歧义）
   ARGS=("$MODE")
   [ "$DRY" -eq 1 ] && ARGS+=(--dry-run)
+
+  # ⚠️ tmux 里跑**本脚本的快照**，不是源文件。
+  # 原因同上：tmux 内的 52b 进程会一直阻塞在 seg_run 的 `bash "$SNAP" | tee` 上，
+  # 整个上传期间（最长 36 h）都活着；任务结束后它还要继续读自己的后续行。
+  # 若不冻结，运行期间编辑 52b 同样会读到错位的字节偏移。
+  SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+  RUNNER_DIR="$HOME/.cache/ue_upload_runner"
+  mkdir -p "$RUNNER_DIR" || { echo "❌ 无法创建 $RUNNER_DIR" >&2; exit 2; }
+  RUNNER="$RUNNER_DIR/52b_$(date '+%Y%m%d_%H%M%S').sh"
+  cp -p "$SELF" "$RUNNER" || { echo "❌ 无法创建自身快照 $RUNNER" >&2; exit 2; }
+  bash -n "$RUNNER" || { echo "❌ 自身快照语法不合法：$RUNNER" >&2; exit 2; }
+
   echo "🚀 后台启动 tmux 会话 '$SESSION'（mode=$MODE dry=$DRY）"
-  tmux new-session -d -s "$SESSION" "$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}") ${ARGS[*]}"
+  echo "   自身快照：$RUNNER"
+  tmux new-session -d -s "$SESSION" \
+    "UE_UPLOAD_SCRIPT='$UPLOAD' bash '$RUNNER' ${ARGS[*]}"
   sleep 1
   if tmux has-session -t "$SESSION" 2>/dev/null; then
     echo "   ✅ 已起。会话存在说明任务在跑（或刚结束）"
@@ -99,9 +123,21 @@ STATUS="$LOG_DIR/STATUS"
 log()  { echo "[$(date '+%m-%d %H:%M:%S')] $*" | tee -a "$LOG_DIR/run.log"; }
 set_status() { echo "$*" > "$STATUS"; }
 
+# ---------- 冻结 52 号快照 ----------
+# 必须：bash 是边读边执行，跑着的脚本被编辑会读错位（见文件头说明）。
+# copy 而非 symlink：symlink 指向的还是源文件，改动照样穿透。
+SNAP="$LOG_DIR/52_ue_upload.snapshot.sh"
+if [ "$SELF_TEST" -eq 0 ]; then
+  cp -p "$UPLOAD" "$SNAP" || { echo "❌ 无法创建脚本快照 $SNAP" >&2; exit 2; }
+  # 校验快照自身语法，避免快照半截（cp 期间被写）
+  bash -n "$SNAP" || { echo "❌ 快照语法不合法（源文件可能正在被写）：$SNAP" >&2; exit 2; }
+  chmod +x "$SNAP" 2>/dev/null || true
+fi
+
 set_status "running mode=$MODE dry=$DRY start=$RUN_TS"
 log "════ 417 组上传开始 mode=$MODE dry=$DRY ════"
 log "日志目录：$LOG_DIR"
+[ "$SELF_TEST" -eq 0 ] && log "脚本快照：$SNAP（源文件此后可安全编辑）"
 
 # 段定义：名字 | 说明 | 52 号参数
 seg_run() {
@@ -111,7 +147,7 @@ seg_run() {
   [ "$DRY" -eq 1 ] && extra+=(--dry-run)
 
   log "── 段 $name 开始：$desc"
-  log "   命令：52_ue_upload.sh ${extra[*]}"
+  log "   命令：52_ue_upload.snapshot.sh ${extra[*]}"
 
   if [ "$SELF_TEST" -eq 1 ]; then
     # self-test：用一个假命令走完全部控制流（含失败分支验证在 seg_run 外的 SELF_TEST_FAIL）
@@ -122,8 +158,9 @@ seg_run() {
     return 0
   fi
 
+  # 跑**快照**而不是 $UPLOAD：源文件在跑期间被编辑不会污染已启动的进程
   # 管道 + PIPESTATUS：tee 会吞退出码，必须取 rsync 那个
-  bash "$UPLOAD" "${extra[@]}" 2>&1 | tee -a "$logf"
+  bash "$SNAP" "${extra[@]}" 2>&1 | tee -a "$logf"
   local rc=${PIPESTATUS[0]}
   if [ "$rc" -eq 0 ]; then
     log "✅ 段 $name 完成（退出码 0）"

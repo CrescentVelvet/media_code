@@ -33,6 +33,14 @@ infinisplat_v2/_check/
 # 一次性探针/诊断脚本（约定不入库，结论一律回填 README_wsl.md / EXPERIMENTS.md）
 _tmp_view/
 
+# 一次性探针脚本与中间数据（2026-12-15 加）
+# 背景：2026-12-10 曾用 `git add finesplat/` 整目录误提交这三个文件，只能 reset 撤销。
+# 规则要精确，不能写成 `finesplat/_*` —— `_env.sh` 是被跟踪的正式文件。
+finesplat/_run_probe_*.sh
+finesplat/_probe_*.py
+finesplat/_all_eval.json
+finesplat/_stage1_diag.json
+
 # ── 权重 / 数据集 / checkpoint（2026-12-04 加，纵深防御）──
 # 约定是都放仓外（../<algo>/experiments、../../model、D:/wheel 等），但一旦在仓内
 # 建了 experiments/，`git add -A` 就会把 GB 级权重和真实人脸数据一起加进来。
