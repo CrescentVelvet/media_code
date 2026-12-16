@@ -369,7 +369,7 @@ backlog 不做（§10.3 #3）。**
 | 文献类比 | Cascade R-CNN / 级联姿态估计（每 stage 参考前级输出、独立处理输入） | RAFT 迭代光流 / 扩散多步去噪（状态全程传递） |
 | 实证状态 | ✅ **已实证**：E5 40K > E4 40K（同步数，2026-12-16） | 未检验 |
 
-**我的倾向：P3 是当前已实证的最优平衡点，P4 留作后续实验候选（编号顺延）而非现在换方向。**（编号修正 2026-12-16 20:2x：原文误写「E6 候选」——E6 已被 `ABLATION_448_P8_GPP64_DEPTH_INJECT.md` 深度注入占用；同事 opacity loss 提案占用 E7，P4 编号顺延。）理由：
+**我的倾向：P3 是当前已实证的最优平衡点，P4 留作后续实验候选（编号顺延）而非现在换方向。**（编号修正 2026-12-16 20:2x：原文误写「E6 候选」——E6 已被 `ABLATION_448_P8_GPP64_DEPTH_INJECT.md` 深度注入占用；同事 opacity loss 提案占用 E7，独立成文 `ABLATION_448_P8_GPP64_ALPHA_BG.md`，P4 编号顺延。）理由：
 
 1. **同事假说被采纳后，P3 恰恰是对「交替」更忠诚的实现**：严格串联（P4）让后段底层
    继承前段理解，形成的是「状态传递」（RNN 语义）；P3 的底层独立重算形成的是
@@ -414,95 +414,3 @@ transformer 天然支持变长序列，位置编码用可学习 embedding 解决
 高层参考注入防止错误向下传播、特征级无损接口让数据和评测链路零改动、主体权重 100%
 继承只新增 2 个轻量投影层。结果是同等资源下训练成本约为纯串联的 2/3，且 40K 同步数
 对比已优于此前的单纯加深方案（E4）。」
-
-## 12. E7：随机背景 + alpha_dense_loss（同事提案，2026-12-16 细节到位）
-
-> **状态：已分析、未落地、未训练。** 基座按同事原话是 E3（与 E5 平行的独立分支，
-> 不是 E5 叠加）。本节是与真实代码核对后的设计稿；改动未实施，实施前需再过一遍
-> §12.4 清单。
-
-### 12.1 提案原文转述（同事 2026-12-16）
-
-1. `gaussians.py` `GaussianRenderer.forward` 加随机背景分支：`background` 为
-   `"random"/"rand"` 时逐 (b,v) 采样 `torch.rand(B, V, 3)` 作为纯色背景，否则走原
-   固定背景；背景存到 `ctx` 上，逐视角调 `render` 时传入 `bg_colors[ib, iv]`，
-   并返回 alpha。
-2. `loss.py` 加 `alpha_dense_loss = |1 − alphas|.mean()`，权重大于 0 时启用。
-3. 动机：白背景训练下 alpha 缺乏监督——半透明高斯 + 白背景可以拟合任意颜色，
-   opacity 不饱和（雾化/半透明偷懒）。随机背景让 alpha<1 的区域被随机色污染、
-   被 photometric loss 罚；alpha loss 是显式正则加速。
-
-### 12.2 与真实代码的差异（核对 `C:\code\FineSplat` 2026-12-16）
-
-| # | 同事伪代码 | 真实代码 | 差异等级 |
-|---|---|---|---|
-| 1 | `render(..., return_alpha=True)` 返回 alpha | gsplat `rasterization` **没有** `return_alpha` 参数；恒定返回 `(render_colors, render_alphas, info)`（`gaussians.py:4,78`），现在 alphas 被丢弃成 `_` | 🟡 无坑——落地直接取第二返回值 |
-| 2 | `resolve_background(background, device)` | **不存在**。现状 `gaussians.py:88` 写死 `backgrounds=torch.ones(1, 3)`（白） | 🟡 需新增辅助函数 |
-| 3 | `ctx.bg_colors = bg_colors` 存背景 | autograd `ctx` 本来就允许挂任意属性（`ctx.W`/`ctx.H` 已这么用，`gaussians.py:134-138`） | ✅ 同事直觉正确，且**这是硬性要求**（见 §12.3 头号坑） |
-| 4 | `loss.py` 里 `self._weight("alpha_dense_loss")` | `_weight()` **不存在**；现有模式是 `self.config.training.xxx_weight > 0.0` 六连实例（`loss.py:243-276`） | 🟡 按 config 模式落地：yaml 加 `alpha_dense_loss_weight`，默认 0 不启用 |
-| 5 | `alphas is not None` 判空 | `LossComputer.forward` 签名只有 `(rendering, target, cam_info)`（`loss.py:216-221`）——**alphas 不在输入里**，调用点 `stage1.py:937` 要加传 | 🔴 接口要改 |
-| 6 | 伪代码只写了 forward | **backward 重放（`gaussians.py:183-192`）必须用同一份随机 bg**，否则 opacity 梯度对应另一个函数 = 系统性错误 | 🔴 **静默错误，无报错，只能靠 PSNR 异常察觉**——头号坑 |
-
-### 12.3 机制推导（为什么这个设计成立 + 边界）
-
-**合成公式**：C = Σ wᵢ·cᵢ + (1−α)·bg。bg 恒白时，α<1 的像素可以用「半透明 +
-白底」拟合任意颜色——opacity 无监督、随便偷懒。bg 随机时：
-
-- α<1 的像素混入随机色，photometric 误差方差随 (1−α) 放大；**期望最小化下只有
-  α→1 才能消掉这个方差** → 随机背景本身就是自监督的 alpha 饱和推力（杠杆）。
-- `|1−α|.mean()` 是无 GT 的**结构先验**（opacity 二值化假设），加速随机背景的
-  推力、防止偷懒策略。注意它不是「监督信号」——没有真实 alpha 可学。
-- ⚠️ **两变量耦合**：理论上纯随机背景已有饱和推力（补偿策略被方差罚），alpha
-  loss 有冗余成分。E7 单实验两变量同开，内部无法分离贡献；若要归因干净需拆
-  E7a（仅随机背景）/E7b（随机+alpha loss）。建议接受耦合、文档写明，归因拆分
-  留 backlog。
-- **死区像素**：没有高斯覆盖的像素 α=0 且无梯度通路（compositing 里只贡献 bg
-  项），|1−0|=1 是**死常数**不进梯度，只抬高 loss 显示值。解读曲线时 baseline
-  ≠ 0（≈空洞像素占比）。【推论核验】随机背景下空洞像素颜色=rand 与 GT 差大，
-  l2 loss 会推「长新高斯填补空洞」——**但本架构是前馈 per-patch 预测**
-  （opacity 是网络输出 `(B,V,N,D,1)`，无 3DGS 式 densify/prune 循环），长新
-  高斯不会发生，densify 推论在本架构**不成立**；空洞只能由既有 patch 高斯位移
-  /放大去填，容量受限。
-- **train/eval gap 分析**：训练 bg 随机、评测 bg 白。α 饱和后 bg 项≈0，评测无
-  gap ✅；训练早期 α 未饱和时监督噪声大，PSNR 爬升稍慢是**预期现象不是 bug**。
-- **DDP**：各 rank 的 `torch.rand` 随机数不同步 → 各 rank 背景不同。本来每步
-  每视角就是独立随机，无坑。
-
-### 12.4 落地改动清单（未实施）
-
-波及 5 个调用点中的 2 个，其余保持默认行为（签名兼容）：
-
-| 位置 | 改动 |
-|---|---|
-| `gaussians.py:36` `render` | 加可选参 `background=None`（None→白）与 `return_alpha=False`；`backgrounds=` 用传入值；`return_alpha=True` 时返回 `(rendering, alpha)`（alpha 取 `rasterization` 第二返回值，形状 (1,H,W,1)） |
-| `gaussians.py:94` `forward` | 加参 `background: str = "white"`；random 时采样 bg_colors 存 `ctx.bg_colors`，逐视角传 `render`；收集 alphas 成 `(B,V,H,W,1)`，`requires_grad_()` 后作为**第二输出**返回 |
-| `gaussians.py:183-192` `backward` | 读 `ctx.bg_colors`（无则白）逐视角重放；对 `[rendering, alpha]` 调 `torch.autograd.backward([...], [grad_rgb, grad_alpha])` 两路梯度 |
-| `stage1.py:923`（训练 apply） | 调用加 `background` 参数，由 config 开关 + `self.training` 门控（eval 永不 random） |
-| `stage1.py:937`（LossComputer 调用） | 加传 `alphas`（apply 的第二输出） |
-| `stage1.py:963/1078`、`stage2.py:674/691` | **不动**（默认白背景 + 不取 alpha，行为与现状一致） |
-| `loss.py:216-289` | `forward` 加可选参 `alphas=None`；按 config 模式加 `alpha_dense_loss_weight`，计入总 loss 与 edict 输出 |
-| yaml（E7 新 config） | `alpha_dense_loss_weight` + 背景开关 |
-
-⚠️ **头号坑复述**：backward 不重放同一 bg，无报错、loss 照常下降（只是错）、
-最难查。落地后第一件事用单步梯度自检（同一 batch 两次 forward 同 seed，
-比较 opacity.grad 与白背景解析解的方向一致性）。
-
-### 12.5 风险与预设判据（建议，未定）
-
-- **量级警告**：|1−α|.mean() 初始 ~0.3–0.5（含死区常数），l2_loss 初始
-  ~0.05–0.1。权重 1.0 会主导梯度 → 建议 **0.01–0.1 起步**；同事未给调度，
-  建议加 warmup（前若干 K 步不开 alpha loss，避免早期几何学习被二值先验
-  压歪）——【建议，未定，落地前与同事对齐】。
-- **主判定不应是 PSNR 提升**：α→1 强正则可能牺牲 photometric 拟合（容量被
-  拿去解释透明度），self PSNR 可能掉。建议判据：DL3DV heldout ≥ E3 C80K
-  −0.1dB（不劣化）+ alpha 分布向 0/1 集中（histogram）+ ED 精度改善。
-  与海思 self 口径的解读同 E5（防作弊口径）。
-- **与 E5 的关系**：E7 基座 E3，与 E5（cascade）平行。若 E7 成功，最终配方
-  可能需要 **E5+E7 叠加实验**收尾——backlog。
-
-### 12.6 backlog（E7 相关）
-
-- E7a/E7b 归因拆分（仅随机背景 vs 随机+alpha loss）。
-- E5+E7 叠加（cascade 基座上开随机背景 + alpha loss）。
-- alpha loss 的 warmup/调度曲线（常数 vs ramp）。
-- 中间监督（E5 follow-up）与 alpha loss 的相互作用。
