@@ -11,7 +11,10 @@
     报告指标 depth_mae_m（米制，÷scale_f）与 depth_delta1（δ<1.25）。
   · 冒烟梯度日志：HISI_B200_DEPTH_GRAD_LOG=N 时每 N 步打印 l2_loss / depth_loss 以及两者
     对 dist 的梯度范数（weight=1 口径），用于按方案 §8 步骤 3 定 depth_loss_weight。
-  · 退化：training.depth_mode≠on 或 depth_loss_weight=0 或输入无深度键 → 与 KC 路径逐位相同。
+  · 退化：data.depth_mode≠on 或 training.depth_loss_weight=0 或输入无深度键 → 与 KC 路径逐位相同。
+    ⚠️ depth_mode 在 **data** 段（与数据侧补丁、01g 12.6 同一个键，单一事实源）；
+    depth_loss_weight 在 training 段。2026-12-17 审查修：原先误读 training.depth_mode，
+    E6 yaml 下会静默回退 off → 深度 loss 永不生效。
 
 数据侧（dynamic_dataset.py 深度加载 + train.py 三键透传）走补丁
 `patches/2xplat_exp448_depth_supervision.patch`（11 号打，标记 [exp448-depth]）。
@@ -93,7 +96,7 @@ def _make_depth_class(KC):
         def __init__(self, config):
             super().__init__(config)
             try:
-                self._depth_mode = str(config.training.depth_mode).lower()
+                self._depth_mode = str(config.data.depth_mode).lower()
             except Exception:
                 self._depth_mode = "off"
             try:
@@ -159,7 +162,9 @@ def _make_depth_class(KC):
                 loss, mae, delta1, n_valid = depth_supervision(
                     dist_map, gt.squeeze(2), di["depth_valid"].float().squeeze(2), self.max_dist,
                 )
-                sf = di["depth_scale_f"].float().to(mae)                   # (B,)
+                # 数据集按视角返回 scale_f（同一窗口内各视角同值）→ collate 后 (B,V)；取每样本第一个
+                sf = di["depth_scale_f"].float()
+                sf = sf[:, 0] if sf.dim() > 1 else sf                      # (B,)
                 has = n_valid > 0
                 # 日志口径：batch 内有深度样本的平均；正式评测按样本换回米再聚合（方案 §3.2）
                 loss_metrics["depth_loss"] = loss.detach()
@@ -245,6 +250,13 @@ def _selfcheck(repo: str, cfg_path: str) -> int:
         return 1
     _n_sd = len(m.state_dict())
     print(f"✅ 构造成功：外观分支 {_n_sd} 键（perceptual=0.2 时 229；自检若 override 为 0 则 163，少的是 VGG19）")
+    # ⚠️ 开关必须真的从 yaml 读到（2026-12-17 审查：曾误读 training.depth_mode → 静默 off，实验白跑）
+    _dm_cfg = str(cfg.data.get("depth_mode", "off")).lower()
+    _dw_cfg = float(cfg.training.get("depth_loss_weight", 0.0))
+    if _dm_cfg == "on" and (m._depth_mode != "on" or m._depth_w <= 0.0):
+        print(f"❌ yaml data.depth_mode=on 但模型侧读到 mode={m._depth_mode!r} w={m._depth_w}——深度 loss 不会生效")
+        return 1
+    print(f"✅ 开关一致：data.depth_mode={m._depth_mode!r} training.depth_loss_weight={m._depth_w}")
 
     # ⓪ 静态等价：weight=0 时走的是「官方 _render_and_compute_loss 原文 + 末尾可选 depth 块」。
     #    把官方函数源码（去注释/空白、统一 F. 别名）作为子序列在覆盖版里逐行核对——
