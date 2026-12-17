@@ -465,3 +465,9 @@ C80K 时半透明偷懒解已学成 80K 步，alpha_dense 掰不掰得动是 E7 
 - §12.2 lazy 吸引子早期信号清单中「alpha_sat 应有可见上升」的预期**证伪**：
   alpha_sat 从起点就是理论上限 0.5，没有上升空间——该信号项作废，判读只看
   photometric 回落与 §13.3 的 σ 分布。
+- 监控落点补充（2026-12-17）：除 16 号 PLOT_ALPHA 外，13 号新增 tensorboard
+  桥（monkey-patch train 模块的 log_to_console/log_to_wandb，官方仓零改动），
+  train/ 下含 alpha 三键、opacity_loss、lr、grad_norm——event 写
+  checkpoint_dir 同级 tb/，本机冒烟四项验证通过（patch 命名空间/原函数存活/
+  console+wandb 节流常数区分/键齐全）。黄区 wandb offline 上行阻断，tb 是
+  本地可视化补位；tensorboard 须装到训练 env（装 base env 时 13 号降级跳过）。

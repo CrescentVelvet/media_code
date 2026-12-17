@@ -46,6 +46,7 @@ torchrun --nproc_per_node 2 \\
 |---|---|---|
 | `HISI_B200_EXP448_REPO` | ✅ | 2Xplat 仓根（注册薄壳时要 import 官方模块） |
 | `HISI_B200_EXP448_API_KEYS` | ❌ | `api_keys.yaml` 落点；缺省用 `<repo>/src/configs/api_keys.yaml` |
+| `HISI_B200_TB` | ❌ | 默认 1 开启 tensorboard 桥（未装 tensorboard 自动降级跳过）；0 关闭 |
 
 ## 与 10/11/12/13 号（yellow_hisi_b200）的关系
 
@@ -123,6 +124,87 @@ def _ensure_api_keys(repo: str) -> str:
     return path
 
 
+def _install_tb_bridge(argv_rest: list) -> None:
+    """安装 tensorboard 桥：monkey-patch train 模块的 log_to_console / log_to_wandb，
+    在原函数之外叠加 SummaryWriter 写 event 文件（官方仓零改动）。
+
+    背景：官方 logging 只有 console 文本 + wandb 两条路（training_utils.py:306/328）；
+    黄区 wandb 是 offline 且上行被阻断（sync 不可行也不该试），训练期间没有
+    本地可视化。tensorboard 读本地 event 文件不需要网络，是黄区正确补位。
+
+    ⚠️ patch 点必须是 **train 模块自己的命名空间**：train.py:16 是
+    `from src.utils.training_utils import log_to_console, log_to_wandb`（from-import），
+    名字在 train 模块里已绑定原函数——patch training_utils 不会影响 train.py:186/188
+    的调用点（from-import 的坑，patch 错位置**无报错静默无效**）。
+    ✅ rank 安全：train.py:181 `if ddp_info.is_main_process` 保护，只 rank 0 调用。
+    ✅ 频率忠实：官方节流在函数内部（training_utils.py:317/339），wrapper 外层
+    每步都被调，必须复制同一节流条件，否则 event 文件按每步一点爆炸。
+
+    tb 目录推导：从 argv 的 --config yaml 读 training.checkpoint_dir，取其同级
+    `tb/`（checkpoint_dir=OUT_DIR/ckpt_formal → tb=OUT_DIR/tb）。解析失败或
+    tensorboard 未安装时降级跳过（打印警告，绝不影响训练）。
+    """
+    if os.environ.get("HISI_B200_TB", "1") != "1":
+        print("📊 HISI_B200_TB=0 —— tensorboard 桥关闭")
+        return
+
+    # ── tb 目录：--config yaml 的 checkpoint_dir 同级 tb/ ──
+    cfg_path = None
+    for i, a in enumerate(argv_rest):
+        if a == "--config" and i + 1 < len(argv_rest):
+            cfg_path = argv_rest[i + 1]
+    if cfg_path is None:
+        print("⚠️  argv 里找不到 --config —— tensorboard 桥跳过（不影响训练）")
+        return
+    try:
+        from omegaconf import OmegaConf
+        ckpt_dir = OmegaConf.load(cfg_path).training.checkpoint_dir
+        tb_dir = os.path.join(os.path.dirname(ckpt_dir), "tb")
+    except Exception as e:
+        print(f"⚠️  解析 {cfg_path} 的 checkpoint_dir 失败（{e}）—— tb 桥跳过")
+        return
+
+    try:
+        from torch.utils.tensorboard import SummaryWriter
+    except ImportError:
+        print("⚠️  训练 env 未装 tensorboard —— tb 桥跳过（不影响训练）")
+        print("   → 装到**训练 env**：~/miniconda3/envs/<训练env>/bin/pip install tensorboard")
+        return
+
+    import src.commands.train as train_mod  # 触发顶层 from-import 绑定后再 patch
+    orig_console = train_mod.log_to_console
+    orig_wandb = train_mod.log_to_wandb
+    writer = SummaryWriter(log_dir=tb_dir, flush_secs=30)
+    print(f"📊 tensorboard 桥已装 → {tb_dir}")
+    print(f"   查看：tensorboard --logdir {tb_dir} --port 6006")
+
+    def console_wrapper(epoch, cur_step, param_step, iter_time, lr,
+                        loss_dict, print_every, start_step):
+        orig_console(epoch, cur_step, param_step, iter_time, lr,
+                     loss_dict, print_every, start_step)
+        # 复制官方节流（training_utils.py:317）：打印当且仅当
+        # cur_step % print_every == 0 或 cur_step < start_step+100
+        if cur_step % print_every != 0 and cur_step >= start_step + 100:
+            return
+        writer.add_scalar("train/lr", lr, cur_step)
+        writer.add_scalar("train/iter_time", iter_time, cur_step)
+        writer.add_scalar("train/param_update_step", param_step, cur_step)
+        for k, v in loss_dict.items():
+            writer.add_scalar("train/" + k, v, cur_step)
+
+    def wandb_wrapper(cur_step, param_step, iter_time, lr, grad_norm,
+                      loss_dict, wandb_log_every, start_step):
+        orig_wandb(cur_step, param_step, iter_time, lr, grad_norm,
+                   loss_dict, wandb_log_every, start_step)
+        # 复制官方节流（training_utils.py:339，start_step+200）
+        if cur_step % wandb_log_every != 0 and cur_step >= start_step + 200:
+            return
+        writer.add_scalar("train/grad_norm", grad_norm, cur_step)
+
+    train_mod.log_to_console = console_wrapper
+    train_mod.log_to_wandb = wandb_wrapper
+
+
 def main() -> int:
     # ── 0. 参数（先解析，因为官方 init_config 会自己再解析一次 argv）──
     ap = argparse.ArgumentParser(add_help=False)
@@ -176,6 +258,9 @@ def main() -> int:
     if known.skip_register:
         print("⏭️  --skip-register：环境准备完成，不启动训练")
         return 0
+
+    # ── 3.5 tensorboard 桥（官方 logging 之外叠加本地 event 文件；失败自动降级）──
+    _install_tb_bridge(rest)
 
     # ── 4. 转调官方 main()，argv 去掉本文件私有参数 ──
     sys.argv = [sys.argv[0]] + rest

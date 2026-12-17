@@ -428,6 +428,21 @@ ABC_STEPS=80000 ABC_OPACITY_HIST=1 bash 17_eval_abc.sh
 #    判定树（输出尾部自动判读）：中间态 <5% → σ 已两极分化、无病灶，E7 归档
 #    「机制无可整改对象」负结果；>20% → lazy 解在高斯级坐实，E7 变体应直接推
 #    高斯 σ（|1−σ| 或 bimodal 正则，与同事对齐后再改）；5–20% 边界区结合曲线判读。
+
+# ⑤ tensorboard 实时曲线（2026-12-17 新增；13 号自带桥，所有走 13 号的训练通用）
+#    机制：13 号 monkey-patch train 模块的 log_to_console/log_to_wandb，叠加
+#    SummaryWriter 写本地 event 文件（官方仓零改动；wandb offline 上行阻断，
+#    tb 是本地可视化的正确补位）。train/ 下含全部 loss 键（含 E7 alpha 三键、
+#    opacity_loss）+ lr / iter_time / grad_norm / param_update_step。
+#    ⚠️ tensorboard 必须装到**训练 env**（13 号用训练 env 的 python import）：
+#      ~/miniconda3/envs/finesplat/bin/pip install tensorboard
+#      （装到 base env 训练进程 import 不到——13 号降级跳过并打印提示，不影响训练）
+#    ⚠️ 正在跑的训练加载的是旧版 13 号，无 tb 桥——想给在跑的 E7 加 tb：
+#      停掉重跑 15b（resume 从最新 ckpt 续跑，代价仅 DDP 重启）；或等跑完再说。
+#    tb 目录 = checkpoint_dir 同级 tb/（自动推导，14b/15b 零改动）：
+tensorboard --logdir ~/w00950754/model/exp448_alpha_bg/4gpu_b2/tb --port 6006
+#    本地浏览器访问：SSH tunnel 转发（ssh -L 6006:localhost:6006 <黄区登录>）
+#    开关：HISI_B200_TB=0 显式关闭（默认 1 开，未装 tensorboard 自动降级）
 ```
 
 ### 导出评测 ckpt（20 号：只留 EMA 的瘦身 pt，下载回本机评测）
