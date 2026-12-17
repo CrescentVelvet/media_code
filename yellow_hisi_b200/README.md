@@ -411,6 +411,7 @@ HISI_B200_ALPHA_W=0.1 \
 #    🔴 70 号**不需要** ENTRY（与 E5 不同）：E7 ckpt 与 KC 同构（无新参数），
 #    走默认 KC 构造，unexpected 硬门不会触发。
 HISI_B200_OUT_DIR=~/w00950754/model/exp448_alpha_bg \
+PLOT_ALPHA=1 \
   bash 16_plot_curve.sh
 ABC_CKPT_DIR=~/w00950754/model/exp448_alpha_bg/4gpu_b2/ckpt_formal \
 ABC_STEPS=10000,40000,80000,120000 bash 17_eval_abc.sh
