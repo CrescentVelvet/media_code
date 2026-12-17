@@ -272,6 +272,9 @@ def main() -> int:
         # E7 随机背景+alpha loss（2026-12-16）：12c 注册的 AlphaBgTwoExpert，
         # 与 KC 共存同一 ENTRY_MODULE；运行时由 14b/15b 改写
         "src.commands.exp448_entry.AlphaBgTwoExpert": "随机背景+alpha loss（E7 运行时）",
+        # E6 GT 深度监督（2026-12-17）：12d 注册的 DepthSupervisedTwoExpert，
+        # 与 KC 共存同一 ENTRY_MODULE；运行时由 14/15 号（ENTRY=depth）改写
+        "src.commands.exp448_entry.DepthSupervisedTwoExpert": "GT 深度监督（E6 运行时）",
     }
     c.ok(_cn in _CN_OK,
          f"class_name 是 2Xplat 路线的合法值（{_CN_OK.get(_cn, '未知')}）",
@@ -545,17 +548,24 @@ def main() -> int:
              f"只开一侧：数据加载了深度但不算 loss，或算了 loss 但没有 GT（有效像素 0）")
         if _dmv == "on":
             # 清单首行 json 必须带 depth_path 且文件存在（只抽查第一个，避免全量 IO）
+            # ⚠️ 2026-12-17 审查修复：仓库基线 yaml 的 data_path 恒为空（override 通道给，
+            # 与 mvp_weights_path 先例一致），open("") 必抛 FileNotFoundError → 门 2 误拦。
+            # 空时跳过文件检查；运行时 YAML_OUT（14/15 号内嵌 01g）data_path 非空，抽查照常。
             _lp = _unquote(g("data.data_path") or "")
             _first = None
-            try:
-                with open(_lp, encoding="utf-8") as _f:
-                    for _line in _f:
-                        _line = _line.strip()
-                        if _line and not _line.startswith("#"):
-                            _first = _line
-                            break
-            except Exception as _e:
-                c.ok(False, f"读数据清单失败：{_lp!r}（{_e}）")
+            if not _lp:
+                c.ok(True, "data_path 为空（仓库基线，override 通道给值；"
+                           "depth_path 抽查在 14/15 号内嵌 01g 对运行时 yaml 做）")
+            else:
+                try:
+                    with open(_lp, encoding="utf-8") as _f:
+                        for _line in _f:
+                            _line = _line.strip()
+                            if _line and not _line.startswith("#"):
+                                _first = _line
+                                break
+                except Exception as _e:
+                    c.ok(False, f"读数据清单失败：{_lp!r}（{_e}）")
             if _first:
                 try:
                     import json as _json
