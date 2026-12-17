@@ -428,6 +428,15 @@ bash 16_plot_curve.sh
 ABC_CKPT_B=~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt \
 ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e6/ckpt_formal \
 ABC_STEPS=40000,80000,120000 bash 17_eval_abc.sh
+
+# ⑨ 几何评测（PSNR 对几何不敏感——窗口内插值基线小，深度错了像素几乎不动；这里直接测几何）
+#    B 点 = E3 C80K，与 D 各档位并排（ABC_STEPS 复用）
+#    90 号 Hypersim test（有 GT）：target 视角渲染深度误差 = 未被监督视角的 3D 一致性（核心证据）
+#    91 号 DL3DV test（无 GT）：跨视角 z 深度一致性 + dist 变异系数（几何能否迁移到真实数据）
+#    ⚠️ 不需要 HISI_B200_ENTRY=depth（推理路径不碰 depth 代码）；先 GEOM_LIMIT=3 小试再全量
+GEOM_LIMIT=3 bash 23_eval_e6_geometry.sh 2>&1 | tee ~/e6_geom_$(date +%Y%m%d_%H%M).log
+bash 23_eval_e6_geometry.sh 2>&1 | tee ~/e6_geom_$(date +%Y%m%d_%H%M).log
+# 贴回两个汇总表（输入 MAE / target MAE / δ<1.25 / floater / dist cv / PSNR；括号内 = 相对 B 的差）
 ```
 
 > 产物：`~/hypersim_e6_converted/{lists,jsons,depth,split_report.csv,scale_report.csv}`。

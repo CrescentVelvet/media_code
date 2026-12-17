@@ -404,6 +404,8 @@ step 0 → 0（线性 warmup）→ 2K → **1e-5**（峰值）→ 之后余弦�
 | **DL3DV heldout**（17 号 A/B/C 同款 20 场景，seed=777） | 现成 | PSNR self/heldout，D40K / D80K / D120K 三点连成曲线 | heldout 看遗忘：相对 E3 C80K 掉多少、随步数怎么变；**self 看输入视角几何被约束的代价**（dist 直接监督输入视角，§3.1b） |
 | **Hypersim test 重建**（官方 split 31 场景，81 号 lists） | 新 | self / heldout PSNR + 渲染图 | **主观察**：测试集重建效果，峰哥看图定 |
 | 深度 held-out（Hypersim test） | 同上 | depth MAE（米）+ δ<1.25 | 几何代理 + 「学到的是深度」的证据（§5）；参照 = E3 C80K 在同一 test 上的 MAE。米制口径见 §3.2 |
+| **Hypersim 几何评测**（90 号，B vs D 并排） | 官方 test 31 场景，每场景 2 窗口 | ① 输入视角 dist MAE/AbsRel/δ<1.25（被监督视角，机制验证）② **target 视角渲染深度 MAE/AbsRel/δ<1.25**（未被监督视角 = 真 3D 一致性，**命题 A 的核心证据**）③ floater 占比（偏离 GT 表面 >max(0.5 m, 10%)）④ dist p5/p50/p95 与变异系数 cv（小 = 坍缩） | 几何是否真变好。深度渲染版本无关（距离当颜色 + alpha 归一化，不依赖 gsplat `render_mode=ED`） |
+| **DL3DV 跨视角一致性**（91 号，B vs D） | 17 号同款 test 20 场景 | 输入视角反投影 → target 投影，与 target 渲染 z 深度比：AbsRel 均值 / p90；dist cv | 几何改善能否**迁移到无 GT 的真实数据**（71 号 hook 的定量版） |
 | dist 分布 | 71 号同款 hook | D0 / D40K / D80K / D120K 的 dist 直方图 | 与 E3 C80K 在 DL3DV 上的分布对照（§3.3） |
 | LPIPS / SSIM | 17 号报告 | 数值 | 只报告 |
 
@@ -418,6 +420,13 @@ DL3DV heldout 掉点说明遗忘明显，后续立混合臂（§4.2）；不掉�
 'floater' Gaussians toward the true surface"`——depth_collapse 与 floater 是同一几何问题的两面，
 71 号 hook 的 dist 直方图对照就是这个机制的直接验证（从「推断」升级为「有机制依据、待数据」）。
 更稳妥的预期是：DL3DV 几何代理改善（dist 分布）≥ DL3DV heldout 持平 ≥ heldout 提升。
+**判读纪律（第一性原理，2026-12-17 定）**：E6 要证的是两个命题——A「几何更接近真值」、B「几何更好 →
+渲染更好」。PSNR 只回答 B；A 由 90/91 号回答。即使 PSNR 持平，只要 ① 输入 dist 误差相对 B 点大幅下降
+且集中在开训前几 K 步、② target 渲染深度同步改善、③ DL3DV 一致性误差下降，三条成立，结论即可写
+「深度监督在零推理成本下把几何从坍缩修正到接近 GT，但窗口内插值口径下渲染对几何不敏感」。
+归因：RGB-only 训练拿不到 GT 深度，E3 自训 80K 仍坍缩，所以深度误差下降可归因到 depth loss，不需 D1 臂。
+失败形态：输入误差不降（机制未生效，查 §3.3 d_n）；输入降而 target 不降（学成逐视角回归）；几何好但
+DL3DV PSNR 明显掉（遗忘，转混合臂）。
 【待确认】17 号评测入口能否直接指向 Hypersim test 列表；不能则补一个评测薄壳。
 
 ---
@@ -453,6 +462,10 @@ DL3DV heldout 掉点说明遗忘明显，后续立混合臂（§4.2）；不掉�
 4. 全程：D2 暖启跑满 120K 新步（step 0→120K），新 OUT_DIR `4gpu_b2_e6`。
 5. 17 号评测（`ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e6/ckpt_formal`，
    主点 D120K + 额外 D40K/D80K），按 §7 报告（曲线 + 重建图）。
+   ✅ **几何评测已备好（2026-12-17）**：`yellow_hisi_b200/23_eval_e6_geometry.sh` → 90 号（Hypersim 有 GT：
+   输入 dist / target 渲染深度 / floater / cv）+ 91 号（DL3DV 跨视角一致性）。B=E3 C80K 与 D 并排。
+   本机验证：深度渲染在 gsplat 1.5.3 上单测通过（射线 ED=2.5 精确、z=2.5·cosθ、alpha 加权正确），
+   一致性函数三组对照通过；完整链路需黄区 GPU（本机 finesplat env 的 gsplat 无 CUDA 后端）。
 6. 结果回填 `finesplat/EXPERIMENTS.md`（标「来源：黄区手动执行」，与本机数据分行，不混算）。
 
 ---
