@@ -128,6 +128,12 @@ E3（lr 1e-5 + warmup 2000 + random target，85K 全程跑完）已闭合（来�
 是 target 视角唯一的监督通道，可作后续增强选项（E6 单变量原则下不做，记入 §9 开放问题）。
 3DGS 领域用 rendered depth + DepthAnything 伪 GT 做 regularization 是主流但更不严谨的做法。
 
+**外部依据（2026-12-17，Long-LRM arXiv 2410.12781v2 原文核对）**：Long-LRM §3.4 定义
+`D_pred = "the disparity map obtained from the predicted position of the per-pixel Gaussians"`，
+App B 写 `"We align the per-pixel Gaussians to the camera rays originated from the pixels"`——
+per-pixel 高斯对齐的是**输入视角**像素射线，其深度/视差监督天然只作用在输入视角。E6 的挂点
+与该做法同构，§3.1b 的论证由「三仓源码核实 + 推理」升级为「与前馈 GS 既有做法一致」。
+
 ### 3.2 损失函数与半监督掩码（沿用 DEPTH_EXPERIMENT §4.3 语义）
 
 ```python
@@ -158,8 +164,18 @@ loss_metrics["loss"] = loss_metrics["loss"] + depth_loss_weight * depth_loss
    置 0，避免监督混合像素。RGB 与深度必须用**同一采样格**（同一 resize/crop 参数），否则
    逐像素对齐失效。腐蚀半径固定一次，不作为扫参变量。
 
-`depth_loss_weight` **不设先验值**（2026-12-17 改；旧版 0.1–1.0 的估算把归一化误差高估了
-约 10 倍——`|dist−gt|/500` 下 1 m 误差只有 0.002）。冒烟时按 §8 步骤 3：同一 batch、
+`depth_loss_weight` **不设先验值**。量级估算必须把整条归一化链代完（2026-12-17 第三轮审查
+修正）：gt 已乘 scale_f，所以 **1 m 误差 = `scale_f / 500`**，其中 `scale_f = 1/max|t_input|`
+随窗口基线变化——基线 1 m 时 0.002，基线 5 m 时 0.0004，基线 10 m 时 0.0002。旧版「初始归一化
+误差 0.03–0.1」因此高估了约 10–100 倍（取决于基线）。两个连带结论：
+
+1. 文献里的 λ_d=0.01（Long-LRM / AsySplat）**不可搬**：它们的分母是 median/MAD 归一化后的视差
+   （量级 ~1），我们的分母是 500，等效强度差 2–3 个数量级。weight 只能按梯度范数定。
+2. **loss 以「误差 / 基线」为单位**：同一米制误差在大基线窗口里占比更小。这不是缺陷——模型
+   几何本身就在归一化场景单位里，视差 ∝ 基线/深度，相对误差才是渲染一致性关心的量；但解读
+   `depth_mae_m` 与梯度范数时要记得这一层隐式缩放（§11）。
+
+冒烟时按 §8 步骤 3：同一 batch、
 `depth_loss_weight=1`，打印 `l2_loss`、`depth_loss` 以及两者对 depth logits 的梯度范数，
 取让 depth 梯度与 RGB 梯度同量级（或为其 0.1–1 倍）的 weight，记入 EXPERIMENTS.md。
 
@@ -173,7 +189,9 @@ loss_metrics["loss"] = loss_metrics["loss"] + depth_loss_weight * depth_loss
 核实源码：`gaussian_decoder = nn.Linear(dim3, out, bias=False)`（model.py:793-796），depth
 通道**没有偏置初始化**；`-6.9` 只加在高斯 scale 上（`scale = (scale + scale_bias).clamp(...)`）。
 E3 C80K 暖启时 depth logits 的分布是训练结果，只能用 71 号 hook 实测，不能从 −6.9 推导。
-同一误读见 `mvp/DEPTH_EXPERIMENT.md` §4.2，以本节为准。
+同一误读见 `mvp/DEPTH_EXPERIMENT.md` §4.2，以本节为准。外部旁证：Long-LRM App B 原文
+`"We apply a bias −6.9 and a maximum cap −1.2 to the Gaussian scales before sending them to
+the exponential function"`——−6.9 在该谱系里就是高斯 **scale** 偏置。
 
 **归一化的真实公式**（`src/utils/dataset_utils.py:134-142`，`_normalize_poses_to_input_frame`）：
 
@@ -331,6 +349,12 @@ Hypersim 混合」后续臂，E6 本身不混。
   warmup 2000 / cosine 120K / lr 1e-5 / batch 8 + 无 depth loss」，否则只是参考值。
 - 日后要论文级归因（「深度语义有用」而非「depth loss 有用」），再补 D1 + 像素置换臂 D3
   （各一个 120K 臂）。
+- **文献口径（2026-12-17，Long-LRM 原文核对；AsySplat 据 WorkBuddy 核对）**：E6 **不是**「无
+  opacity 正则」——2Xplat 官方 `model.py:975-976` 自带 `opacity_loss = 0.001 × mean σ(SH(random
+  dir))`，E3/E6 都带着它。三方对照：Long-LRM = `|o|` L1（λ 0.1）+ depth（λ 0.01，表 6 中
+  depth 在 opacity 之上 +0.29 dB）；AsySplat = 无 opacity 正则 + depth（**但无 loss 消融**）；
+  E6 = 官方弱 opacity 正则 + depth。所以 E6 最近 AsySplat 的「depth 为唯一新增正则」形态，
+  但「单独 depth loss 有效」在文献里仍无直接消融证据——不加 Long-LRM 的 `|o|` L1（保持单变量）。
 - **D3 砍掉后的措辞纪律**：D2 有效时结论只写「**深度监督有用**」，不写「深度语义有用」
   （未排除「任意数值正则」假说）。便宜的补强：用 Hypersim test 上的 depth MAE（§7）作为
   「学到的是深度」的证据，参照 = E3 C80K 在同一 test 上的 MAE（71 号 hook 取 dist）。
@@ -387,6 +411,9 @@ DL3DV heldout 掉点说明遗忘明显，后续立混合臂（§4.2）；不掉�
 合理区间，同一 depth 头在 DL3DV 上的 dist 分布**有可能**跟着回正（单目深度线索跨域相对可迁移），
 用 71 号 hook 在 DL3DV test 上对照 E3 C80K 即可验证；但 heldout PSNR **不保证**提升——E3 的 RGB
 是在 collapsed 几何上训出来的，几何一变外观需要重新适应，且纯 Hypersim 续训有遗忘风险。
+机制依据：Long-LRM §5.2 原文 `"Depth supervision ... helps prevent gradient explosions by guiding
+'floater' Gaussians toward the true surface"`——depth_collapse 与 floater 是同一几何问题的两面，
+71 号 hook 的 dist 直方图对照就是这个机制的直接验证（从「推断」升级为「有机制依据、待数据」）。
 更稳妥的预期是：DL3DV 几何代理改善（dist 分布）≥ DL3DV heldout 持平 ≥ heldout 提升。
 【待确认】17 号评测入口能否直接指向 Hypersim test 列表；不能则补一个评测薄壳。
 
@@ -432,6 +459,8 @@ DL3DV heldout 掉点说明遗忘明显，后续立混合臂（§4.2）；不掉�
 | 风险 | 触发条件 | 退路 |
 |---|---|---|
 | 深度落在 sigmoid 低斜率区（§3.3） | valid 像素 d_n<1 占比高；或 Hypersim 与 E3/DL3DV 的 dist 分布不重叠 | 数据侧缩短窗口上界（减小基线、抬高 d_n）；不动 max_dist / 模型 |
+| 视差加权（§11 可选变体） | 上述 d_n<1 占比高、且想先试一行改动再动数据 | 冒烟级对照：`(1/dist − 1/gt)` 的 L1，`dist.clamp(min=d_floor)`，`d_floor` 取 82 号 d_n 的 p1。代价：逐像素权重 ∝ 1/d_n²，远处表面监督变弱；不进主方案 |
+| scale-invariant 归一化（§11） | 想试 Long-LRM 式 median/MAD | **先看 71 号 dist 直方图**：单峰窄峰（整图近常数）→ MAD→0，数值退化，排除；宽峰但整体偏移 → 数值上可用，但会丢弃米制绝对尺度，仍不作首选 |
 | 域偏移伤害 DL3DV（纯 Hypersim 续训） | DL3DV heldout 曲线相对 E3 C80K 明显掉点 | 后续立 DL3DV+Hypersim 混合臂（§4.2）/ 降 depth_loss_weight |
 | 数据质量不确定 | 峰哥找的数据未实测 | 按 §4.1 清单逐项验收；不可用回退 BEDLAM（已实测规格） |
 | RGB 稀释（近静止数据） | 视差验收近静止 | 接受稀释（少一个变量）起步；后续优化项：BEDLAM 的 orbit/tracking 目录（视差 2.4–4.2m【待核实】） |
@@ -455,7 +484,38 @@ DL3DV heldout 掉点说明遗忘明显，后续立混合臂（§4.2）；不掉�
 
 ---
 
-## 11. 修订记录（按日期倒序；出 bug 时先查这里）
+## 11. 外部依据与可选变体（2026-12-17 第三轮审查，防止日后重复讨论）
+
+> 来源：Long-LRM（arXiv 2410.12781v2）由本机拉原文核对；AsySplat 的「无 opacity 正则」为
+> WorkBuddy 全文 grep 的结论，本机未复核。
+
+| 方法 | 监督量 | 归一化 | loss 形式 | opacity 正则 | λ_depth |
+|---|---|---|---|---|---|
+| Long-LRM | 视差（DepthAnything 伪 GT） | 减中位数 ÷ MAD（scale-invariant） | Smooth-L1 | `\|o\|` L1，λ 0.1 | 0.01 |
+| AsySplat | 视差 | scale-invariant | Smooth-L1 | 无 | 0.01 |
+| **E6** | 射线距离 `dist`（Hypersim 米制 GT） | ÷ max_dist（**绝对尺度**） | L1 | 官方随机方向 SH 均值，0.001 | 按梯度范数定 |
+
+| 选项 | 结论 | 理由 |
+|---|---|---|
+| SmoothL1 替 L1 | **不采用** | 相对 L1，SmoothL1 只给 `\|e\|<β` 的小误差加线性衰减，离群点梯度不变（离群点相对权重反而上升）；β=0.01（归一化）= `5/scale_f` 米，基线 1–5 m 时为 5–25 m，室内像素几乎全在二次区，梯度再降一个数量级 |
+| scale-invariant 归一化 | **不作首选**；数值上能否用看 71 号直方图 | 整图近常数时 MAD→0、归一化退化；丢弃米制绝对尺度（我们的结构性优势）；其「更大梯度」等价于 λ×500，已被按梯度范数定 weight 覆盖 |
+| 视差（1/dist）加权 | **§9 退路，冒烟级对照** | 对 logit 的梯度比距离 L1 大 `500/d_n²` 倍——这是逐像素重加权（近处↑、远处↓），不是均匀增益；远处表面监督变弱；需 `dist.clamp(min=d_floor)` |
+| λ_depth=0.01 | **不搬** | 两篇的分母是量级 ~1 的归一化视差，我们分母是 500，差 2–3 个数量级 |
+| Long-LRM 的 `\|o\|` L1 | **不加** | 单变量纪律；E6 已带官方弱 opacity 正则 |
+| loss 隐式按基线加权 | **保留，非缺陷** | loss 单位 = 误差/基线，与模型几何口径一致（视差 ∝ 基线/深度）；解读 `depth_mae_m` 与梯度范数时记得这一层 |
+
+---
+
+## 12. 修订记录（按日期倒序；出 bug 时先查这里）
+
+### 2026-12-17（第三轮，WorkBuddy 论文对照 + 本机原文核对）
+
+| # | 改动 | 原因 / 排查提示 |
+|---|---|---|
+| 1 | §3.2 量级估算改为 **`scale_f/500`**（1 m 误差 = 0.0002–0.002，随基线变） | 旧句「1 m 误差只有 0.002」隐含 scale_f=1；旧版 0.1–1.0 的估算高估 10–100 倍。做量级估算必须把归一化链代完 |
+| 2 | §3.1b / §3.3 / §5 / §7 补 Long-LRM 原文依据 | 输入视角监督同构；−6.9 是高斯 scale 偏置的旁证；**E6 带官方 opacity 正则（model.py:975）**，旧「无 opacity」说法作废；depth_collapse ↔ floater 机制 |
+| 3 | 新增 §11 | 记录考虑过的 loss 变体与不采纳理由 |
+| 4 | §9 增视差加权 / scale-invariant 两行条件化退路 | 先看 82 号 d_n 占比与 71 号直方图，再决定是否试，不预先砍掉选项 |
 
 ### 2026-12-17（第二轮，峰哥逐条确认）
 
