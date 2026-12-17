@@ -353,6 +353,31 @@ ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e5/ckpt_formal \
 ABC_STEPS=10000,40000,80000,120000 bash 17_eval_abc.sh
 ```
 
+### E6 命令（Hypersim 深度注入数据转换，方案 ABLATION_448_P8_GPP64_DEPTH_INJECT.md）
+
+> 🔵 2026-12-17：数据验收已闭环（21 号 VERDICT WARN 6/7 PASS，depth=RAY_DISTANCE，
+> 唯一 WARN=下载缺口已定性），进入转换阶段。
+> 数据目录 `~/w00950754/dataset/Hypersim_incomplete`（314 场景残缺版先用；
+> 完整版下载中约一周，缺的 143 场景暂不补）。
+
+```bash
+cd ~/w00950754/media_code/yellow_hisi_b200
+git pull                     # 拉到 finesplat/81、82 + 22 号薄壳
+
+# ① 转换 + 验收（hdf5→npy + json + split_report.csv + scale_report.csv；
+#    IO 重活，预计 15-30 分钟；脚本启动时自动 cp 快照到 logs/ 防边读边改）
+bash 22_convert_hypersim.sh
+# 贴回 82 号的 VERDICT 汇总段（尺度 worst 值 + 视差 med/max + 近静止候选）
+
+# ② json/report 有改动需重建时用（不重转 npy，秒级）
+HISI_B200_CONVERT_REPORT_ONLY=1 bash 22_convert_hypersim.sh
+```
+
+> 产物：`~/hypersim_e6_converted/{lists,jsons,depth,split_report.csv,scale_report.csv}`。
+> 三条过滤硬约束已内置（只取 released 帧 / released<41 短轨迹跳过 / 官方场景粒度 split）。
+> ⚠️ json 里 file_path/depth_path 是**绝对路径**——数据集挪位置要重转（REPORT_ONLY 秒级）。
+> 下一步：打 patch（方案 §3.4 六处）→ 01g 断言同步 → 13 号门 4 复核 → 冒烟 D2。
+
 ### E7 命令（随机背景 + alpha_dense_loss，方案 ABLATION_448_P8_GPP64_ALPHA_BG.md）
 
 > 🔵 E5 停训于 C80K 主判定档（2026-12-16 峰哥停），E7 独占卡。基座 = **E3 C80K

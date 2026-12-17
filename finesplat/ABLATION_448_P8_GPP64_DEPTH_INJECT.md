@@ -46,7 +46,7 @@ E3（lr 1e-5 + warmup 2000 + random target，85K 全程跑完）已闭合（来�
 | 1 | **定位** | 并行改进臂：验证「GT 深度能否在 E3 backbone 上再提升几何」 | E3 已闭合但有提升空间；深度 GT 是比 random target 更强的几何锚 |
 | 2 | **与 E3 关系** | 基于 **E3 C80K ckpt 暖启**（峰哥确认 C80K 为 C10K/C40K/C80K 三点最佳） | 不改结构 → 第 0 步与 E3 逐位等价（`depth_loss_weight=0` sanity check 可证） |
 | 3 | **步数与 schedule**（2026-12-14 晚改） | **再训 120K 个新 step，与 E4（DEPTH3X）同款设置**：C80K 暖启（只载 model 权重，**不恢复 optimizer/EMA/step**）→ step 从 0 重新计 → warmup 2000 → cosine horizon 120K → lr 1e-5 跑满 | E4 文档已否决「stop 超 horizon」（CosineAnnealing 超 T_max 行为未验证）；「horizon 改 200K」则 80K 处 lr 与 E3 不一致且偏离 E4 设置。**E6 = C80K 暖启的完整 120K 周期**，与 E4 = from scratch 的完整 120K 周期结构对称，唯一变量是初始化 + depth loss |
-| 4 | **数据集**（2026-12-16 定） | **已定：Hypersim**（Apple, ICCV 2021，V-Ray 合成室内，74,619 帧 / 461 场景），黄区 `~/w00950754/dataset/Hypersim` | §4.1 官方说法【文档】已核实；84 号检验 + 21 号薄壳已备好，跑完贴回 VERDICT 落为实测；BEDLAM 留作备选 |
+| 4 | **数据集**（2026-12-16 定；12-17 路径改名） | **已定：Hypersim**（Apple, ICCV 2021，V-Ray 合成室内，74,619 帧 / 461 场景），黄区 `~/w00950754/dataset/Hypersim_incomplete`（314 残缺版先用；完整版下载中约一周，缺的 143 场景暂不补） | §4.1 官方说法【文档】已核实；84 号检验 + 21 号薄壳验收闭环（§4.0）；BEDLAM 留作备选 |
 | 5 | **混合比例 / RGB 稀释** | 悬置，依赖数据规格 | 数据视差分布决定 RGB 是否稀释；见 §9 开放问题 |
 | 6 | **成功阈值** | **a 判定 + b 报告** | 主判定 heldout PSNR（DL3DV）：D2 − 外部对照 ≥ **+0.1 dB** 有效、≥ **+0.3 dB** 值得合并（与 E4 决策 2 同门槛）；depth MAE / δ<1.25 只报告不判定，防「指标打架」重蹈 110K 教训 |
 | 7 | **消融结构**（2026-12-14 晚改） | **单臂 D2，不做三臂消融**。D1（纯 UE 数据无 depth loss）由峰哥其他实验覆盖，作**外部对照**；D3（像素置换）砍掉 | 峰哥决策：结构整洁优先。外部对照的条件一致性验收要求见 §5；遗留风险（无法排除「任意数值正则」假说）记入 §9 |
@@ -196,7 +196,9 @@ loss_metrics["loss"] = loss_metrics["loss"] + depth_loss_weight * depth_loss
 ## 4. 数据集（已定：Hypersim，2026-12-16 下载至黄区）
 
 **状态**：峰哥已下载开源数据集 **Hypersim**（Apple, ICCV 2021，V-Ray 合成室内场景，
-74,619 帧 / 461 场景）到黄区 `~/w00950754/dataset/Hypersim`。BEDLAM 留作备选。
+74,619 帧 / 461 场景）到黄区 `~/w00950754/dataset/Hypersim_incomplete`
+（314 场景残缺版先用，完整版下载中约一周，缺的 143 场景暂不补，2026-12-17 峰哥定）。
+BEDLAM 留作备选。
 检验脚本 `finesplat/84_inspect_hypersim.py` + 薄壳 `yellow_hisi_b200/21_inspect_hypersim.sh`
 已备好（本机 mock 端到端验证通过），黄区跑完贴回 VERDICT 后本节「官方说法」全部落为实测。
 **首轮 FAIL=84 号 KV 误读 bug（已修复 `be73dda`），重跑回执见 §4.0——验收闭环，解锁 81 转换。**
@@ -238,7 +240,7 @@ loss_metrics["loss"] = loss_metrics["loss"] + depth_loss_weight * depth_loss
 | 相机视差 | random walk 路径（官方），视差大概率充足【待实测】 | ⚠️ 当前 84 号未含视差项——结构/帧数达标后由转换前的 `82_check_scale_alignment` 补 yaw/位置极差（DEPTH_EXPERIMENT §3.2 同款方法） | 判 RGB 稀释程度 |
 | **深度语义** | **`depth_meters.hdf5` = 射线距离（非 z-depth）**✅【2026-12-16 实测确认】——与 dist（沿射线距离）**天然一致**，理论上零换算 | position.hdf5 + 外参反推相机系，对比 depth 与 z_cam / r_cam 中位比值：ray≈1 → RAY_DISTANCE；z≈1 → Z_DEPTH（第三方已余弦校正）。对拍残差联合验证内/外参/尺度 | **决定要不要 z→径向换算**；ray 则零换算 → **实测 ray ✅，零换算** |
 | 异常值 | NaN（窗户/天空）【文档】 | 采样统计 NaN/inf/≤0 占比，valid 中位数 | valid 掩码质量 |
-| 内参 | 不逐场景存，固定 1024×768 / FoV 60° / 方形像素【文档】 | fx=512/tan(30°)≈886.23 推导值代入对拍（方向依赖内参） | 448² resize 时的内参缩放 |
+| 内参 | 不逐场景存，固定 1024×768 / FoV 60° / 方形像素【文档】 | fx=512/tan(30°)≈886.81 推导值代入对拍（方向依赖内参） | 448² resize 时的内参缩放 |
 | 外参 | `camera_keyframe_positions/orientations.hdf5`，OpenGL cam→world【文档】 | **OpenGL→OpenCV 右乘 diag(1,-1,-1)**（FLIP_GL2CV）后对拍 | ⚠️ **清单反转**：原 UE 假设「不套 FLIP_GL2CV」不适用于 Hypersim——它**反而需要** |
 | 尺度 | asset units（通常 inches），`metadata_scene.csv` 的 `meters_per_asset_unit`≈0.0254【文档】 | position 换算到米后对拍；深度直方图 p5/p50/p95（室内 ≤10m 为主，sigmoid 可用区间友好） | §3.3 尺度验收前奏 |
 | split | 官方 `metadata_images_split_scene_v1.csv`；schema 已实测核实（`scene_name/camera_name/frame_id/included_in_public_release/exclude_reason/split_partition_name` 六列，flagged 行 split 为空，released=74,619 帧 / 公开场景=457） | 存在性 + **第 7 项 coverage**：缺场景按 split 分列、缺轨迹、flagged 污染、官方短轨迹清单 | 防泄露 + **flagged 过滤是转换硬约束** |
@@ -337,8 +339,13 @@ D2 − D1ext < +0.1 dB → 「深度只作正则、不改前向信息量，上�
    （§4.0 回执）。
    ✅ **已闭环（2026-12-16）**：VERDICT WARN（6/7 PASS +1WARN），depth=RAY_DISTANCE；
    唯一 WARN=coverage 下载缺口，已复核定性非数据缺陷（§4.0）→ **步骤 1 解锁**。
-1. 写 `81_convert_depth_data.py`（含 S1 预平移）→ `82_check_scale_alignment.py` **先验收尺度**（§3.3），
-   同时补逐轨迹 yaw/位置极差（DEPTH_EXPERIMENT §3.2 同款方法，判 RGB 稀释）。
+1. ✅ **已写（2026-12-17）**：`81_convert_depth_data.py`（S1 预平移 + 三条过滤硬约束 +
+   深度分位蓄水池 → `split_report.csv`）→ `82_check_scale_alignment.py`（窗口模拟尺度验收
+   §3.3 + 视差审计），薄壳 `yellow_hisi_b200/22_convert_hypersim.sh`（含长跑快照机制）。
+   本机 mock 全链路验证通过（json/npy/lists/report/位姿 det=1/NaN 保留/VERDICT PASS）。
+   ⚠️ 视差口径：Hypersim 世界系各场景任意朝向、全局 yaw 无定义——改**位置极差**
+   （max 两两距离）+ **forward 视角极差**（max 两两夹角，OpenCV z 轴=forward），
+   DEPTH_EXPERIMENT §3.2 解包裹极差同款思路。待黄区跑 22 号贴回 VERDICT。
 2. 打 patch（§3.4 六处）→ 01g 断言同步 → 13 号门 4 复核。
 3. 冒烟：单臂 D2 先 5K 步（20–30 场景），判据：loss 下降、depth MAE 收敛、无 NaN、
    RGB loss 不显著劣化、sanity check 通过。

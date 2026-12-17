@@ -5,7 +5,7 @@
 # conda 激活 + HEAD 打印 + 贴回汇总。只读数据，不写数据目录。
 #
 # 用法：
-#   bash 21_inspect_hypersim.sh                      # 默认目录 ~/w00950754/dataset/Hypersim
+#   bash 21_inspect_hypersim.sh                      # 默认目录 ~/w00950754/dataset/Hypersim_incomplete
 #   HISI_B200_HYPERSIM_DIR=<其它目录> bash 21_inspect_hypersim.sh
 #   HISI_B200_INSPECT_SCENES=5 bash 21_inspect_hypersim.sh   # 加几何采样场景数
 set -o pipefail
@@ -20,7 +20,7 @@ warn() { echo "⚠️ $*" >&2; }
 echo "🚀 21_inspect_hypersim — Hypersim 数据验收（E6 §4.1）"
 echo "  HEAD: $(git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null || echo '<未知>')"
 
-HYPERSIM_DIR="${HISI_B200_HYPERSIM_DIR:-$HOME/w00950754/dataset/Hypersim}"
+HYPERSIM_DIR="${HISI_B200_HYPERSIM_DIR:-$HOME/w00950754/dataset/Hypersim_incomplete}"
 OUT_JSON="${HISI_B200_INSPECT_OUT:-$HOME/hypersim_inspect_report.json}"
 SCENES="${HISI_B200_INSPECT_SCENES:-3}"
 TRACKS="${HISI_B200_INSPECT_TRACKS:-1}"
