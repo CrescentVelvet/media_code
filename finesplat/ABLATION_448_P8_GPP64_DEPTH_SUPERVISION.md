@@ -46,7 +46,7 @@ E3（lr 1e-5 + warmup 2000 + random target，85K 全程跑完）已闭合（来�
 |---|---|---|---|
 | 1 | **定位** | 并行改进臂：验证「GT 深度能否在 E3 backbone 上再提升几何」 | E3 已闭合但有提升空间；深度 GT 是比 random target 更强的几何锚 |
 | 2 | **与 E3 关系** | 基于 **E3 C80K ckpt 暖启**（峰哥确认 C80K 为 C10K/C40K/C80K 三点最佳） | 不改结构 → 第 0 步与 E3 逐位等价（`depth_loss_weight=0` sanity check 可证） |
-| 3 | **步数与 schedule**（2026-12-14 晚改） | **再训 120K 个新 step，与 E4（DEPTH3X）同款设置**：C80K 暖启（只载 model 权重，**不恢复 optimizer/EMA/step**）→ step 从 0 重新计 → warmup 2000 → cosine horizon 120K → lr 1e-5 跑满 | E4 文档已否决「stop 超 horizon」（CosineAnnealing 超 T_max 行为未验证）；「horizon 改 200K」则 80K 处 lr 与 E3 不一致且偏离 E4 设置。**E6 = C80K 暖启的完整 120K 周期**，与 E4 = from scratch 的完整 120K 周期结构对称，唯一变量是初始化 + depth loss |
+| 3 | **步数与 schedule**（2026-12-17 定稿：与 E5 同款） | **C80K 暖启 → 再训 120K 个新 step**：只载 model 权重（`reset_training_state: true` + `MIG_CKPT`，**不恢复 optimizer/EMA/step**）→ step 从 0 重新计 → warmup 2000 → cosine horizon 120K → lr 1e-5。lr 曲线与 E5（同为 C80K 暖启 120K）**完全相同**，E5/E6 可直接对比 | 与 E5 对齐是首要目的。与 E4（from scratch）相比差别有**两项**：初始化 + depth loss，不是单变量，不做 E4↔E6 的直接归因。具体 lr 曲线与验证点见 §6 |
 | 4 | **数据集**（2026-12-16 定；12-17 路径改名） | **已定：Hypersim**（Apple, ICCV 2021，V-Ray 合成室内，74,619 帧 / 461 场景），黄区 `~/w00950754/dataset/Hypersim_incomplete`（314 残缺版先用；完整版下载中约一周，缺的 143 场景暂不补） | §4.1 官方说法【文档】已核实；84 号检验 + 21 号薄壳验收闭环（§4.0）；BEDLAM 留作备选 |
 | 5 | **混合比例**（2026-12-17 定） | **不混合**：E6 单臂用纯 Hypersim 续训 | 暖启 ckpt 已带 DL3DV 先验；少一个变量。掉点明显再立混合臂（§4.2） |
 | 6 | **成功阈值**（2026-12-17 改） | **不设数值门槛**：跑完看 DL3DV heldout PSNR 曲线（D40K/80K/120K）+ Hypersim test 重建效果 | 峰哥决策；depth MAE / δ<1.25 / LPIPS / SSIM 只报告（§7） |
@@ -108,7 +108,8 @@ E3（lr 1e-5 + warmup 2000 + random target，85K 全程跑完）已闭合（来�
 **直出 dist 监督的三个优势**（E6 挂点，`model.py:557`）：
 
 1. 每个输入像素一个明确的「沿射线距离」承诺，逐像素与 GT 对齐，语义干净；
-2. 梯度直达 depth logits（sigmoid 前），不被 opacity 调制，与 RGB loss 正交；
+2. 梯度直达 depth logits（sigmoid 前），不经过 alpha 合成权重（opacity 不调制深度梯度）。
+   但 dist 决定 xyz、xyz 决定渲染，深度 loss 仍与 RGB loss **耦合**，不是「正交」；
 3. dist 是逐输入视角的本征几何量，不存在多视角 alpha 合成不一致的问题。
 
 **外部交叉验证（2026-12-16）**：同事独立指出 FineSplat `stage1.py:638` 的
@@ -147,11 +148,15 @@ loss_metrics["depth_delta1"] = ((torch.maximum(ratio, 1 / ratio) < 1.25) & valid
 loss_metrics["loss"] = loss_metrics["loss"] + depth_loss_weight * depth_loss
 ```
 
-三条写死（沿用）：
+四条写死（沿用）：
 
 1. **归一化到「有深度样本的平均」**——否则混合采样时等效 λ 被稀释；
 2. **无深度样本 valid 全 0**，depth_loss 贡献 0（`clamp(min=1)` 防除零），不影响 RGB 主损失；
 3. **不做 ROI 加权**（与 RGB loss 一致，少一个变量）；报告时单独量化 ROI depth MAE（测量不是训练改动）。
+4. **valid mask 在深度不连续处腐蚀 1–2 px**（2026-12-17 加）：深度从 1024×768 NEAREST 缩到
+   448² 时，边缘像素会随机落到前景或背景；按 `|∇depth|` 找不连续处，把两侧 1–2 px 的 valid
+   置 0，避免监督混合像素。RGB 与深度必须用**同一采样格**（同一 resize/crop 参数），否则
+   逐像素对齐失效。腐蚀半径固定一次，不作为扫参变量。
 
 `depth_loss_weight` **不设先验值**（2026-12-17 改；旧版 0.1–1.0 的估算把归一化误差高估了
 约 10 倍——`|dist−gt|/500` 下 1 m 误差只有 0.002）。冒烟时按 §8 步骤 3：同一 batch、
@@ -207,7 +212,7 @@ E3 C80K 暖启时 depth logits 的分布是训练结果，只能用 71 号 hook 
 
 | 文件 | 位置 | 改动 |
 |---|---|---|
-| `src/datasets/dynamic_dataset.py` | `process_frames`（194-199） | 增深度分支：深度 NEAREST 加载、与 RGB 同 resize/crop；无深度场景返回 zeros |
+| `src/datasets/dynamic_dataset.py` | `process_frames`（194-199） | 增深度分支：深度 NEAREST 加载、与 RGB 同 resize/crop（同一采样格）；深度不连续处 valid 腐蚀 1–2 px（§3.2 第 4 条）；无深度场景返回 zeros |
 | `src/datasets/dynamic_dataset.py` | 返回 dict（212-222） | 增 `input_depth`（(N,1,h,w)）+ `input_depth_valid`（标量或逐像素）+ `input_depth_scale_f`（(N,)，= 1/(scene_scale·max|t_input|)）——scale_f **只用于把 depth MAE / δ 换回米制**（§3.2），不进 loss |
 | `src/commands/train.py` | `build_input_target_dicts`（63-81） | inp dict 增 `depth` / `depth_valid` 透传 |
 | `src/model/model.py` | `predict_gaussians` 返回（571-578） | dist 存 `GaussianField`（增字段，向后兼容）或经旁路返回 |
@@ -321,10 +326,13 @@ Hypersim 混合」后续臂，E6 本身不混。
   warmup 2000 / cosine 120K / lr 1e-5 / batch 8 + 无 depth loss」，否则只是参考值。
 - 日后要论文级归因（「深度语义有用」而非「depth loss 有用」），再补 D1 + 像素置换臂 D3
   （各一个 120K 臂）。
+- **D3 砍掉后的措辞纪律**：D2 有效时结论只写「**深度监督有用**」，不写「深度语义有用」
+  （未排除「任意数值正则」假说）。便宜的补强：用 Hypersim test 上的 depth MAE（§7）作为
+  「学到的是深度」的证据，参照 = E3 C80K 在同一 test 上的 MAE（71 号 hook 取 dist）。
 
 - **sanity check（必做）**：同一 batch 同一 seed，`depth_loss_weight=0` 时 D2 与 E3 同款代码
-  路径的 loss、以及 depth logits 以外参数的梯度**逐位相同**；C80K ckpt 在 `GaussianField`
-  增字段后仍能正常加载（验证新代码路径无副作用）。
+  路径的 loss、以及 depth logits 以外参数的梯度**逐位相同**；再跑 2 步 optimizer 后参数
+  **逐位相同**；C80K ckpt 在 `GaussianField` 增字段后仍能正常加载（验证新代码路径无副作用）。
 
 ---
 
@@ -335,12 +343,20 @@ Hypersim 混合」后续臂，E6 本身不混。
 | 起点 | E3 C80K ckpt **当迁移产物用**（只载 model 权重，**不恢复 optimizer/EMA/step**） | 决策 3：与 E4「from scratch 完整 120K」结构对称；15 号 `HISI_B200_RESUME=0` + `MIG_CKPT` 指向 C80K |
 | 数据 | **纯 Hypersim_incomplete**（train 254 场景，81 号 lists），不混 DL3DV | 决策 5 / §4.2 |
 | stop_steps | **120000 个新 step**（step 从 0 重新计） | 决策 3：与 E4 同款「跑满 cosine horizon 120K」 |
-| lr | **1e-5 + warmup 2000 + cosine horizon 120K**（完整新周期，非尾段衔接） | 决策 3：E4 同款设置 |
+| lr | **1e-5 + warmup 2000 + cosine horizon 120K**（完整新周期，非尾段衔接），与 E5 相同 | 决策 3；曲线见下 |
 | target 采样 | random（沿用 E3，13 号门 4 已参数化） | `HISI_B200_TARGET_SELECT=random` |
 | batch | 4 卡 × batch_size_per_gpu=2 = 8（与 E3 一致） | 冒烟实测定 |
 | checkpoint_every | 2000（沿用） | 新增 60 个 ckpt（0→120K） |
 | OUT_DIR | **新目录** `~/w00950754/model/exp448/4gpu_b2_e6/` | 防覆盖 E3 产物；15 号 override 通道同款 |
 | 配方 yaml | 基于 `exp448_p8_gpp64_2xplat.yaml` 增 `depth_mode` / `depth_loss_weight` 两键 | 01g 断言同步放宽 |
+
+**lr 曲线（2026-12-17 核实实现）**：调度器是 HF `get_cosine_schedule_with_warmup(optimizer,
+warmup=2000, total=120000)`（`src/utils/training_utils.py:133`），无 `eta_min`，horizon 处 lr 精确到 0：
+step 0 → 0（线性 warmup）→ 2K → **1e-5**（峰值）→ 之后余弦衰减 → 40K ≈ 0.77e-5 → 80K ≈ 0.26e-5
+→ 120K → 0。`reset_training_state: true` + 只载 model，scheduler 从 step 0 重走，所以 warmup 段真实存在。
+**验证点（冒烟必查）**：日志里 step 1 的 lr ≈ 0（warmup 起点），step 2000 ≈ 1e-5；若 step 1 就是
+1e-5 或某个余弦中段值，说明 optimizer/scheduler 状态被意外恢复，训练口径与 E5 不一致，需停下排查。
+`stop_steps` 必须等于 120000（或不写），不能小于 horizon 提前停、也不能大于 horizon。
 
 评测档位（17 号）：主点 **D120K**（`ABC_MAIN_STEP=120000`，跑满 horizon 的上限点）+
 额外 **D40K / D80K**（`ABC_EXTRA_STEPS=40000,80000`，看收敛形态与 E3/E4 对照链对齐）；
@@ -353,9 +369,9 @@ Hypersim 混合」后续臂，E6 本身不混。
 
 | 榜 | 数据 | 报什么 | 用途 |
 |---|---|---|---|
-| **DL3DV heldout**（17 号 A/B/C 同款 20 场景，seed=777） | 现成 | PSNR self/heldout，D40K / D80K / D120K 三点连成曲线 | 看遗忘：相对 E3 C80K 掉多少、随步数怎么变 |
+| **DL3DV heldout**（17 号 A/B/C 同款 20 场景，seed=777） | 现成 | PSNR self/heldout，D40K / D80K / D120K 三点连成曲线 | heldout 看遗忘：相对 E3 C80K 掉多少、随步数怎么变；**self 看输入视角几何被约束的代价**（dist 直接监督输入视角，§3.1b） |
 | **Hypersim test 重建**（官方 split 31 场景，81 号 lists） | 新 | self / heldout PSNR + 渲染图 | **主观察**：测试集重建效果，峰哥看图定 |
-| 深度 held-out（Hypersim test） | 同上 | depth MAE（米）+ δ<1.25 | 几何代理，只报告（§3.2 米制口径） |
+| 深度 held-out（Hypersim test） | 同上 | depth MAE（米）+ δ<1.25 | 几何代理 + 「学到的是深度」的证据（§5）；参照 = E3 C80K 在同一 test 上的 MAE。米制口径见 §3.2 |
 | dist 分布 | 71 号同款 hook | D0 / D40K / D80K / D120K 的 dist 直方图 | 与 E3 C80K 在 DL3DV 上的分布对照（§3.3） |
 | LPIPS / SSIM | 17 号报告 | 数值 | 只报告 |
 
@@ -421,3 +437,29 @@ DL3DV heldout 掉点说明遗忘明显，后续立混合臂（§4.2）；不掉�
   （E6 决策 3 与 E4 同款完整周期）。
 - **只有 E6 成功**：depth loss 成为 E3 backbone 的长期正则，推理 FLOPs 保持 21%。
 - **只有 E4 成功**：深度监督归档，结论「该上限本就低」写入 EXPERIMENTS.md。
+
+---
+
+## 11. 修订记录（按日期倒序；出 bug 时先查这里）
+
+### 2026-12-17（第二轮，峰哥逐条确认）
+
+| # | 改动 | 原因 / 排查提示 |
+|---|---|---|
+| 1 | §2 决策 3 定稿：schedule 与 **E5 同款**（C80K 暖启 → 120K 新 step，warmup 2000 → cosine 到 0，lr 1e-5）；§6 新增 lr 曲线与验证点 | 旧文写「与 E4 对称、唯一变量是初始化 + depth loss」——与 E4 相比实际是两项差别，措辞已改。调度器为 HF cosine+warmup（`training_utils.py:133`），horizon 处 lr=0。**若日志 step 1 的 lr 不是 ≈0，说明 optimizer/scheduler 被意外恢复**（`reset_training_state` 未生效），口径与 E5 不一致 |
+| 2 | §3.2 NaN 处理：GT 先 `nan_to_num` 再算误差 | Hypersim 窗户/天空深度为 NaN，`NaN×0=NaN`，valid 掩码挡不住；**不处理则 depth_loss 全 batch 变 NaN**。必须保留 |
+| 3 | §3.2 第 4 条 + §3.4：深度不连续处 valid 腐蚀 1–2 px；RGB 与深度同一采样格 | 1024×768 → 448² NEAREST 缩放时边缘像素随机落到前景/背景，监督混合像素会污染 depth logits |
+| 4 | §3.1b：「与 RGB loss 正交」改为「不经过 alpha 合成权重，但仍耦合」 | dist 决定 xyz、xyz 决定渲染，两者必然耦合；旧措辞过强。配套看 17 号 self-reconstruction PSNR（§7） |
+| 5 | §5 sanity check 扩展：loss/梯度逐位相同 + **跑 2 步后参数逐位相同** + ckpt 加载 | 「loss 相同」不能覆盖 optimizer/EMA/调度器状态与新字段的副作用 |
+| 6 | §5 D3 措辞纪律：结论只写「深度监督有用」；用 Hypersim test depth MAE 作语义证据 | D3 像素置换臂已砍，不能声称「深度语义有用」；MAE 对照（E3 C80K vs D2）是便宜的替代证据 |
+
+### 2026-12-17（第一轮）
+
+| # | 改动 | 原因 / 排查提示 |
+|---|---|---|
+| 1 | 更名「深度注入」→「深度监督」，文件名同步 | 「注入」在本仓指把特征喂进网络，与训练期 loss 机制不符 |
+| 2 | §3.3 重写：更正 `scale_bias −6.9` 误读；按加载器真实公式（输入相机中心化 + `1/max|t_input|`）重算；新增 sigmoid 工作区表与 d_n<1 验收项 | depth 通道 `bias=False`，没有 −6.9 初值；归一化深度 = 深度/输入基线。**深度学得慢时先查 d_n<1 占比** |
+| 3 | §3.2 `depth_mae_m` 改米制（除回 scale_f），dataset 增 `input_depth_scale_f` | gt 已乘 scale_f，旧 `depth_mae` 不是米，不能与米制口径对比 |
+| 4 | §2/§7/§9/§10 删除 +0.1/+0.3/−0.5 dB 门槛，改为看曲线与重建 | 峰哥决策 |
+| 5 | §3.2/§8：`depth_loss_weight` 不设先验，冒烟按梯度范数定 | 旧 0.1–1.0 的估算把归一化误差高估约 10 倍 |
+| 6 | §4.2/§5：数据改为**纯 Hypersim**（train 254），删 D1ext，参照 = E3 C80K | 旧 D1ext 定义自相矛盾（同配方混合 vs 纯 UE）；E6 本阶段只看效果不归因，D2−E3 C80K 含「多训 120K 步」 |
