@@ -380,7 +380,7 @@ bash 11_fetch_repos_weights.sh 2>&1 | tee ~/11_e6_$(date +%Y%m%d_%H%M).log
 
 # ④ 13 号门：门 2 跑 E6 两键断言（12.6：depth_mode=on 且 weight>0、清单 json 带可读 depth_path）
 HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth_supervision.yaml \
-HISI_B200_DATA_LIST=~/hypersim_e6_converted/lists/train.txt \
+HISI_B200_DATA_LIST=~/w00950754/dataset/Hypersim_e6_converted/lists/train.txt \
 HISI_B200_TARGET_SELECT=random bash 13_gate_checks.sh
 
 # ⑤ 冒烟（5K 步；ENTRY=depth 注册 12d 薄壳 DepthSupervisedTwoExpert，class_name 自动改写）
@@ -388,7 +388,7 @@ HISI_B200_TARGET_SELECT=random bash 13_gate_checks.sh
 #    🔴 看日志里的 🧪 [E6 grad] 行：ratio = ‖∂depth_loss/∂dist‖ / ‖∂l2_loss/∂dist‖（weight=1 口径）
 #       按方案 §3.2 取让两者同量级（ratio≈1，或 0.1–1）的 HISI_B200_DEPTH_W，记入 EXPERIMENTS.md
 #    ⚠️ 看 step 1 的 lr ≈ 0、step 2000 ≈ 1e-5（方案 §6 验证点；否则 reset_training_state 未生效，停下）
-HISI_B200_DATA_LIST=~/hypersim_e6_converted/lists/train.txt \
+HISI_B200_DATA_LIST=~/w00950754/dataset/Hypersim_e6_converted/lists/train.txt \
 HISI_B200_GPUS=4,5 HISI_B200_ENTRY=depth \
 HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
 HISI_B200_SMOKE_STEPS=5000 \
@@ -399,7 +399,7 @@ HISI_B200_OUT_DIR=~/w00950754/model/exp448/exp448_smoke_e6 \
 
 # ⑥ 正式 120K = 跑满 cosine horizon（与 E5 同款 schedule；E3 C80K 只载权重、step 从 0）
 #    🔴 HISI_B200_DEPTH_W 按 ⑤ 冒烟结果填（不要沿用 1.0）；batch 与 E3 一致 = 2/卡
-HISI_B200_DATA_LIST=~/hypersim_e6_converted/lists/train.txt \
+HISI_B200_DATA_LIST=~/w00950754/dataset/Hypersim_e6_converted/lists/train.txt \
 HISI_B200_BATCH=2 HISI_B200_GPUS=0,2,3,6 HISI_B200_ENTRY=depth \
 HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
 HISI_B200_STOP_STEPS=120000 HISI_B200_CKPT_EVERY=2000 \
@@ -439,7 +439,8 @@ bash 23_eval_e6_geometry.sh 2>&1 | tee ~/e6_geom_$(date +%Y%m%d_%H%M).log
 # 贴回两个汇总表（输入 MAE / target MAE / δ<1.25 / floater / dist cv / PSNR；括号内 = 相对 B 的差）
 ```
 
-> 产物：`~/hypersim_e6_converted/{lists,jsons,depth,split_report.csv,scale_report.csv}`。
+> 产物：`~/w00950754/dataset/Hypersim_e6_converted/{lists,jsons,depth,split_report.csv,scale_report.csv}`
+> （与原始数据 `Hypersim_incomplete` 并排；2026-12-17 前默认在 `~/hypersim_e6_converted`，旧产物可直接删掉重跑）。
 > 三条过滤硬约束已内置（只取 released 帧 / released<41 短轨迹跳过 / 官方场景粒度 split）。
 > ⚠️ json 里 file_path/depth_path 是**绝对路径**——数据集挪位置要重转（REPORT_ONLY 秒级）。
 > 训练入口复用 14/15 号薄壳（`HISI_B200_ENTRY=depth`），没有新编号脚本；模型侧 = 12d 注册器

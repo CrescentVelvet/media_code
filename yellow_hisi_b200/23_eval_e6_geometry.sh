@@ -23,7 +23,7 @@
 #   HISI_B200_E6_OUT_DIR       默认 ~/w00950754/model/exp448/4gpu_b2_e6（ckpt 在其 ckpt_formal/）
 #   HISI_B200_E3_C80K          默认 ~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt
 #   ABC_STEPS                  要评的 E6 档位，逗号分隔（默认 40000,80000,120000；缺的档位自动跳过）
-#   HISI_B200_HYPERSIM_TEST    默认 ~/hypersim_e6_converted/lists/test.txt（81 号产物）
+#   HISI_B200_HYPERSIM_TEST    默认 ~/w00950754/dataset/Hypersim_e6_converted/lists/test.txt（81 号产物）
 #   ABC_SCENES_FILE            DL3DV test 清单（默认与 17 号同款 dl3dv_test.txt）
 #   ABC_GPUS                   评测用卡（默认 0）
 #   GEOM_LIMIT                 每边只评前 N 个场景（默认 0 = 全量；先小试再全量）
@@ -53,7 +53,7 @@ E6_DIR="${HISI_B200_E6_OUT_DIR:-$HISI_B200_MODEL_DIR/exp448/4gpu_b2_e6}"
 CKPT_DIR="$E6_DIR/ckpt_formal"
 E3_C80K="${HISI_B200_E3_C80K:-$HOME/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt}"
 STEPS="${ABC_STEPS:-40000,80000,120000}"
-HYP_LIST="${HISI_B200_HYPERSIM_TEST:-$HOME/hypersim_e6_converted/lists/test.txt}"
+HYP_LIST="${HISI_B200_HYPERSIM_TEST:-$HOME/w00950754/dataset/Hypersim_e6_converted/lists/test.txt}"
 DL3DV_LIST="${ABC_SCENES_FILE:-$(dirname "$HISI_B200_CODE_ROOT")/dl3dv_960_fs/dl3dv_test.txt}"
 GPUS="${ABC_GPUS:-0}"
 LIMIT="${GEOM_LIMIT:-0}"

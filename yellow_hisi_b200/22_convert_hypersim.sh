@@ -8,6 +8,8 @@
 # 用法：
 #   bash 22_convert_hypersim.sh                      # 默认数据目录 + 输出目录
 #   HISI_B200_HYPERSIM_DIR=<数据目录> HISI_B200_E6_OUT=<输出目录> bash 22_convert_hypersim.sh
+#   默认输出 = 原始数据目录的旁边：~/w00950754/dataset/Hypersim_e6_converted（2026-12-17 峰哥定，
+#   原先放 ~/hypersim_e6_converted 不符合黄区「数据都在 dataset 下」的布局）
 #   HISI_B200_CONVERT_REPORT_ONLY=1 bash 22_convert_hypersim.sh   # 只重建 json+report（不重转 npy）
 set -o pipefail
 
@@ -26,7 +28,7 @@ die()  { echo "❌ 终止: $*" >&2; exit 1; }
 warn() { echo "⚠️ $*" >&2; }
 
 HYPERSIM_DIR="${HISI_B200_HYPERSIM_DIR:-$HOME/w00950754/dataset/Hypersim_incomplete}"
-OUT_DIR="${HISI_B200_E6_OUT:-$HOME/hypersim_e6_converted}"
+OUT_DIR="${HISI_B200_E6_OUT:-$(dirname "$HYPERSIM_DIR")/Hypersim_e6_converted}"
 REPORT_ONLY="${HISI_B200_CONVERT_REPORT_ONLY:-0}"
 
 # 长跑快照机制（AGENTS.md §3 教训：bash 按字节偏移边读边执行，运行中改文件会炸）

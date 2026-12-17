@@ -18,7 +18,7 @@
 exit code：FAIL 时 1，否则 0（与 84 号一致）。
 
 用法：
-  python finesplat/82_check_scale_alignment.py --out ~/hypersim_e6_converted \
+  python finesplat/82_check_scale_alignment.py --out ~/w00950754/dataset/Hypersim_e6_converted \
       [--windows 30] [--seed 777]
 """
 from __future__ import annotations

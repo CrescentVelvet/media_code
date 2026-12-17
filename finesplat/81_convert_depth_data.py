@@ -32,7 +32,7 @@ E6 §8 步骤 1。依据：§3.3（尺度对齐/S1 预平移）、§3.4（编排
 用法：
   python finesplat/81_convert_depth_data.py \
       --dataset-root ~/w00950754/dataset/Hypersim_incomplete \
-      --out ~/hypersim_e6_converted [--min-frames 41] [--seed 777] \
+      --out ~/w00950754/dataset/Hypersim_e6_converted [--min-frames 41] [--seed 777] \
       [--report-only]（跳过 hdf5 读取与 npy 写出，只重建 json+report）
 """
 from __future__ import annotations
