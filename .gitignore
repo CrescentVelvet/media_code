@@ -59,6 +59,10 @@ experiments/
 checkpoint-*/
 **/checkpoints/
 
+# 2Xplat perceptual loss 按需下载的 VGG19 mat（510MB 二进制，2026-12-17 自检副作用）
+# 定位：官方代码用相对路径 pretrained_weights/，cwd 落在仓根时就会下到这里。不入库。
+pretrained_weights/
+
 renderbus_project-master
 renderbus-project-anomaly-detection
 renderbus-project-refactor-v2-data-plane
