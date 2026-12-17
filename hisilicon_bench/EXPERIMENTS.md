@@ -30,6 +30,77 @@
 > | **图内/DSL 文字用 Markdown 或 emoji** | `PLAYBOOK.md` §2.14b：星号不解析会原样显示；`⁰`/`⚠️` 微软雅黑缺字 | 页面出现 `**xxx**` 原文，或 slidep 报 `Font Microsoft YaHei lacks characters` |
 > | **用「跑完 N 例总墙钟 ÷ N」当时延** | `PLAYBOOK.md` §2.14c：看 50 号的 `fwd_sec`（纯前向） | 43 号每例起独立进程，48 s 加载把 0.2 s 差异完全摊平 → B003 与 E5 看起来一样快 |
 
+## 2026-12-17 六方对比 E7 版（第六臂 E5 cascade → E7 opacity loss）
+
+用户诉求：拿到 E7 权重
+`D:\dataset\测试数据\前馈重建训练结果\B004-ABLATION_448_P8_GPP64_ALPHA_BG\ckpt_0000000000080000.pt`
+（见 `finesplat/ABLATION_448_P8_GPP64_ALPHA_BG.md`），复制
+`D:\ppt\20261216-海思vsFineSplat六方对比E5.pptx`，删掉 E5 cascade、换成 E7，
+其余规格不变；加一页口径页。
+
+### 权重身份与接入
+
+- 1.54 GB 训练 ckpt，**推理结构与 B003 逐键相同**（E7 只改训练侧：随机背景 +
+  alpha_dense_loss w=0.1，由 B003/E3 C80K 权重续训 80K）。所以走 B003 同一条链路：
+  `43_batch_b003.sh`（override CKPT/CONFIG/OUT_ROOT/LABEL）→ `44_render_b003_704.py`，
+  **不需要 `HISI_B200_ENTRY`**（无新模型类）。
+- CONFIG 传 `exp448_p8_gpp64_alpha_bg.yaml`：与基线 2xplat yaml 的结构键（层数 /
+  scene_scale 等）完全一致，只多两个训练键，推理等价。
+- 70 号硬门：`missing=0 unexpected=66`（白名单内的 `loss_computer`，与 B003 相同）。
+
+### 链路（新脚本 62–65，全部从 E5 版 57–61 复制改写）
+
+| 步骤 | 命令 / 脚本 | 产物 |
+|---|---|---|
+| 推理 34 例 | `CKPT=<E7 pt> CONFIG=<alpha_bg.yaml> OUT_ROOT=.../e7_alpha_bg_80k LABEL=e7_alpha_bg_80k bash 43_batch_b003.sh` | `e7_alpha_bg_80k/<case>/*.ply`（2,007,040 高斯/例） |
+| 渲 704 | `B003_ROOT=.../e7_alpha_bg_80k ARM=e7_alpha_bg_80k CONFIG=<alpha_bg.yaml> SAVE_RENDER=1 python 44_render_b003_704.py` | `summary_e7_alpha_bg_80k_704.json` |
+| 统计 | `62_sixway_e7_stats.py` | `sixway_e7.csv` / `sixway_e7_stats.json` |
+| 出图 | `63_make_sixway_e7_figures.py`（胜负数/显著性从 stats 现算，脚注支持两行） | `figures_sixway_e7/sixway_e7_{avg,curve}.png` |
+| 视频 | `64_batch_sixway_e7_videos.sh`（五臂复用 fiveway_video，只新渲 E7 臂） | `sixway_e7_video/<case>/b004/` |
+| PPT | `65_patch_e5_to_e7_ppt.py`（Windows 侧，python-pptx） | `D:\ppt\20261217-海思vsFineSplat六方对比E7.pptx` |
+
+### 结果（34 例 · 704² · 输入 10 视角自一致）
+
+| arm | 均值 dB | 备注 |
+|---|---|---|
+| 海思竞品 | 24.5923 | 基准 |
+| FineSplat 原版 224 | 22.0583 | |
+| 448 增训 B001 | 23.7765 | |
+| 896 增训 B002 | 24.2129 | |
+| B003（E3 80K） | 23.5427 | E7 的基座 |
+| **E7 opacity loss** | **23.7448** | alpha 均值 0.9979 |
+
+- **E7 vs B003：+0.2020 dB**，配对 t=+4.41，t-CI [+0.109, +0.295]，boot-CI [+0.114, +0.291]，**29/34 胜** → 显著。
+- E7 vs 448 增训 B001：−0.0317（CI 跨零，13/34 胜）→ 统计上持平。
+- E7 vs 896 B002：−0.4681（CI 不含零，7/34 胜）；E7 vs 海思：−0.8476（5/34 胜）。
+- E7 vs 原版 224：+1.6864（33/34 胜）。
+
+⚠️ **归因 caveat（汇报必带）**：E7 由 B003 权重续训 80K 得到，与 B003 **不是同步数**，
++0.20 dB 同时包含「随机背景 + alpha loss 机制」与「多训 80K」两部分，不能单独归因；
+严格归因需补「E3 C80K + 白背景续训 80K」对照组（ABLATION 文档 §12.3）。
+E7 的训练目标是 opacity 饱和，本榜只评 RGB 自一致 PSNR，不直接评 alpha 分布。
+
+### 规格表的 E7 行怎么填
+
+E7 推理结构与 B003 相同，FLOPs / 参数量 / 时延 / 显存 **逐项等于 B003 行**
+（240.70 M / 5,189.7 G / 0.276 s / 2.04 GiB），50 号未单独重测；表里直接写 B003
+实测值并在表下注明「继承 B003 实测」，不另造数字。
+
+### PPT 构建方式变更：slidep 在 WorkBuddy 会话外不可用
+
+- 60 号的 `slidep page append` 依赖 WorkBuddy 本地文档服务（127.0.0.1:39099），
+  凭证 `CODEBUDDY_DOCUMENT_TOKEN` 只注入 WorkBuddy 会话内的子进程；会话外调用
+  报 `HTTP 401 Unauthorized`（旧会话记录里的 pipe 名对应上一次启动，已失效）。
+- 改为**复制 E5 pptx 后用 python-pptx 原地改**（65 号）：文字改 run、整页插图换
+  图片部件字节、34 个 case 页最右一列换 mp4 + 封面帧的媒体部件字节
+  （`a:videoFile r:link` 与 `p14:media r:embed` 指向同一媒体部件，两处都要换），
+  `p:timing` 的形状 id 不变，播放行为与 E5 版一致；口径页用 python-pptx 的
+  roundRect + 文本框按 DSL 坐标 ×0.75 复刻。
+- 踩坑：E5 文本框是 `wrap="none"` 的固定宽度，换文案超长会被右侧卡片盖住
+  （结论页卡片①、规格页卡片①标题、结论第 3 条都缩过一次）；python-pptx
+  `prs.slides[4:38]` 切片返回 sldId 列表，要 `list(prs.slides)[4:38]`。
+- 校验用 PowerPoint COM `Slide.Export` 导 PNG（slidep screenshot 不画视频形状）。
+
 ## 2026-12-14 五方对比（加入 B003 448²/p8/gpp64 消融 E3 80K）
 
 用户诉求：加入新权重

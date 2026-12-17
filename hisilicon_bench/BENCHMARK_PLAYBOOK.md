@@ -943,6 +943,9 @@ pip install imageio imageio-ffmpeg      # 不要加 --no-deps
 | **E5 六方** | `57_sixway_e5_stats.py` / `59_make_sixway_e5_figures.py` | 输出 `sixway_e5.*`，**不覆盖** depth3x 版 |
 | | `hisilicon_bench/58_batch_sixway_e5_videos.sh` | 五臂复用 + E5 新渲（相机走 cascade yaml） |
 | | `61_build_sixway_e5_ppt.sh` → `60_build_sixway_e5_ppt.py` | **E5 六方 PPT**；表格剔除 depth3x 行 |
+| **E7 六方**（第六臂 = E7 opacity loss，结构同 B003） | `62_sixway_e7_stats.py` / `63_make_sixway_e7_figures.py` | 输出 `sixway_e7.*`，不覆盖 E5 版；胜负/显著性从 stats 现算 |
+| | `64_batch_sixway_e7_videos.sh` | 五臂复用 + E7 新渲（PLY 根目录 `e7_alpha_bg_80k`，yaml 传 alpha_bg） |
+| | `65_patch_e5_to_e7_ppt.py` | **复制 E5 pptx 原地改**（python-pptx，Windows 侧）；slidep 在 WorkBuddy 会话外 401 时的替代路线，见 `EXPERIMENTS.md` 2026-12-17 |
 
 ### 主榜 / 四方榜 / 五方榜 / 六方榜的口径差异（别混用）
 
