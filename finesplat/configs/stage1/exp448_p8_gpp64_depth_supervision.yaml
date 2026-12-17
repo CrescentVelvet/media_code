@@ -5,7 +5,7 @@
 # 训练期 depth loss，推理零改动。**本文件是机器无关的**，路径一律由调用方用
 # `key=value` CLI override 传入（2Xplat `init_config` 支持，见
 # `src/utils/init_utils.py::init_config` 的 `OmegaConf.from_cli`）。
-# 黄区入口见 `yellow_hisi_b200/05_smoke_200.sh` / `06_formal_85k.sh`。
+# 黄区入口见 `yellow_hisi_b200/14_smoke_200.sh` / `15_formal_85k.sh`（ENTRY=depth）。
 #
 # ============================================================================
 # 与 exp448_p8_10v.server.yaml 的关系：**不是同一路线，不要混用**
