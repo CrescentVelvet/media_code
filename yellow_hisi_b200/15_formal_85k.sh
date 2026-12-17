@@ -292,8 +292,26 @@ echo "  python     : $(python -V 2>&1) @ $(command -v python)"
 if [ "${HISI_B200_ENTRY:-}" = "depth" ]; then
     echo
     echo "## 0b. 🔴 12d 自检（E6 开训前的硬门：dist 反推 / NaN 掩码 / 米制口径 / 梯度回传）"
-    python "$FS_DIR/12d_register_depth_supervision_model.py" --repo "$REPO_2X" --cfg "$CFG_SRC" \
-        || die "12d 自检未过 —— 把 ❌ 项贴回给 AI"
+# 🔴 2026-12-17 黄区踩坑：自检构造的模型会按**相对路径** pretrained_weights/… 读 VGG19
+#    （loss.py:107），必须在 2Xplat 仓根下运行，否则找不到文件 → 触发隐式 wget → 半截文件 →
+#    「Mat file appears to be truncated」。先验 loadmat，再在仓根下跑自检。
+VGG_MAT="$REPO_2X/pretrained_weights/imagenet-vgg-verydeep-19.mat"
+python - "$VGG_MAT" <<'PY' || die "VGG19 .mat 不可读（$VGG_MAT）——删掉它后重跑本脚本（会从 dataset/ 手动副本自动归位），或检查手动副本是否完整（官方 534,904,783 字节）"
+import os, sys
+p = sys.argv[1]
+sz = os.path.getsize(p) if os.path.exists(p) else 0
+print(f"  VGG19 .mat: {sz} 字节（官方 534,904,783）")
+if sz < 534_000_000:
+    print("  ❌ 大小不足，疑似未下完"); raise SystemExit(1)
+import scipy.io
+try:
+    scipy.io.loadmat(p)
+except Exception as e:
+    print(f"  ❌ loadmat 失败: {type(e).__name__}: {e}"); raise SystemExit(1)
+print("  ✅ loadmat 通过")
+PY
+(cd "$REPO_2X" && python "$FS_DIR/12d_register_depth_supervision_model.py" --repo "$REPO_2X" --cfg "$CFG_SRC") \
+    || die "12d 自检未过 —— 把 ❌ 项贴回给 AI"
     # lr 曲线验证点（方案 §6）：step 1 应 ≈0（warmup 起点）；若为峰值/余弦中段 → 状态被意外恢复
     echo "  ⚠️ 开训后看日志：step 1 的 lr 应 ≈ 0、step 2000 ≈ 1e-5；否则 reset_training_state 未生效，停下排查"
 fi

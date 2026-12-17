@@ -240,6 +240,9 @@ def _selfcheck(repo: str, cfg_path: str) -> int:
     from omegaconf import OmegaConf
     from types import SimpleNamespace
 
+    # 官方 PerceptualLoss 按相对路径 pretrained_weights/… 读 VGG19（loss.py:107），cwd 必须是仓根；
+    # 否则会触发隐式 wget 留下半截文件（2026-12-17 黄区 15 号踩坑）。
+    os.chdir(repo)
     cfg = OmegaConf.load(cfg_path)
     cfg.data.resize_h = cfg.data.resize_w = 448
     cfg.model.patch_size = 8

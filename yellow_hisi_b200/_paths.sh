@@ -70,9 +70,10 @@ hq_ensure_vgg19() {
     local staged="${HISI_B200_VGG19_SRC:-$HISI_B200_STAGE_SRC/imagenet-vgg-verydeep-19.mat}"
     local sz ssz
     sz=$(stat -c %s "$mat" 2>/dev/null || echo 0)
-    if [ "${sz:-0}" -gt 500000000 ]; then printf '%s\n' "$mat"; return 0; fi
+    # 官方文件 534,904,783 字节；门槛设 534,000,000，差一点视为未下完（半截文件 loadmat 会报 truncated）
+    if [ "${sz:-0}" -gt 534000000 ]; then printf '%s\n' "$mat"; return 0; fi
     ssz=$(stat -c %s "$staged" 2>/dev/null || echo 0)
-    if [ "${ssz:-0}" -gt 500000000 ]; then
+    if [ "${ssz:-0}" -gt 534000000 ]; then
         mkdir -p "$(dirname "$mat")" || return 1
         rm -f "$mat"      # 可能是上次 wget 挂掉留下的坏文件
         cp "$staged" "$mat" || return 1

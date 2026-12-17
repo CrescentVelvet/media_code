@@ -387,6 +387,8 @@ HISI_B200_CONVERT_REPORT_ONLY=1 bash 22_convert_hypersim.sh
 #    以 data.depth_mode=on 为开关，E3/E5/E7 的 yaml 不含该键 → 数据路径与原版逐键相同
 #    ⚠️ VGG19 .mat（548MB）黄区直连 vlfeat.org 极慢：手动下到 ~/w00950754/dataset/ 后，
 #       11/14/15 号会自动复制到 2Xplat/pretrained_weights/（仓内已有完整文件则不动）
+#    ⚠️ 若之前在 yellow_hisi_b200/ 目录下误触发过隐式 wget，删掉残留：
+#       rm -rf ~/w00950754/media_code/yellow_hisi_b200/pretrained_weights
 bash 11_fetch_repos_weights.sh 2>&1 | tee ~/11_e6_$(date +%Y%m%d_%H%M).log
 # 贴回补丁段：应看到「2xplat_exp448_depth_supervision.patch 已打过/已打（2/2 个标记）」
 
