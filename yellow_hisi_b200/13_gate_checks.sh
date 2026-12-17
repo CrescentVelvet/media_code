@@ -45,7 +45,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/_paths.sh"
 MC_DIR="$(dirname "$SCRIPT_DIR")"
 FS_DIR="$MC_DIR/finesplat"
-CFG="$FS_DIR/configs/stage1/exp448_p8_gpp64_2xplat.yaml"
+# E6（2026-12-17）：可用 HISI_B200_CFG_SRC 指向 depth_supervision yaml，让门 2 跑 12.6 深度两键断言
+CFG="${HISI_B200_CFG_SRC:-$FS_DIR/configs/stage1/exp448_p8_gpp64_2xplat.yaml}"
 
 hr()  { printf '%s\n' "────────────────────────────────────────────────────────────"; }
 ok()  { echo "  ✅ $*"; }

@@ -295,6 +295,12 @@ apply_patch "2xplat_stage1_resume.patch"   \
 apply_patch "2xplat_exp448_loadckpt.patch" \
     "src/model/model.py" "exp448-loadckpt"
 
+# 🔴 E6 深度监督数据侧补丁（2026-12-17）：dynamic_dataset 深度加载 + train.py 三键透传。
+#   只改数据路径、以 data.depth_mode=on 为开关（off 时与原版逐键相同）；放在 nan_guard 之前。
+apply_patch "2xplat_exp448_depth_supervision.patch" \
+    "src/datasets/dynamic_dataset.py" "[exp448-depth] E6 深度监督：仅 data.depth_mode=on" \
+    "src/commands/train.py" "[exp448-depth] E6 深度监督三键透传"
+
 # 🔴 [2026-12-11 审查项 1/2/3/6] 非有限值守卫。
 #   ⚠️ **必须最后打**：它改的 `clip_and_step` 与训练循环是其它补丁之后才稳定的锚点。
 apply_patch "2xplat_exp448_nan_guard.patch" \

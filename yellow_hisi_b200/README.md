@@ -371,12 +371,67 @@ bash 22_convert_hypersim.sh
 
 # ② json/report 有改动需重建时用（不重转 npy，秒级）
 HISI_B200_CONVERT_REPORT_ONLY=1 bash 22_convert_hypersim.sh
+
+# ③ 重跑 11 号打 E6 数据侧补丁（幂等：已打过会显示「已打过」）
+#    补丁 = patches/2xplat_exp448_depth_supervision.patch：dynamic_dataset 深度加载 + train.py 三键透传
+#    以 data.depth_mode=on 为开关，E3/E5/E7 的 yaml 不含该键 → 数据路径与原版逐键相同
+bash 11_fetch_repos_weights.sh 2>&1 | tee ~/11_e6_$(date +%Y%m%d_%H%M).log
+# 贴回补丁段：应看到「2xplat_exp448_depth_supervision.patch 已打过/已打（2/2 个标记）」
+
+# ④ 13 号门：门 2 跑 E6 两键断言（12.6：depth_mode=on 且 weight>0、清单 json 带可读 depth_path）
+HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth_supervision.yaml \
+HISI_B200_DATA_LIST=~/hypersim_e6_converted/lists/train.txt \
+HISI_B200_TARGET_SELECT=random bash 13_gate_checks.sh
+
+# ⑤ 冒烟（5K 步；ENTRY=depth 注册 12d 薄壳 DepthSupervisedTwoExpert，class_name 自动改写）
+#    开训前 14/15 号会跑 12d 自检（dist 反推 / NaN 掩码 / 米制 / 梯度回传），不过就停。
+#    🔴 看日志里的 🧪 [E6 grad] 行：ratio = ‖∂depth_loss/∂dist‖ / ‖∂l2_loss/∂dist‖（weight=1 口径）
+#       按方案 §3.2 取让两者同量级（ratio≈1，或 0.1–1）的 HISI_B200_DEPTH_W，记入 EXPERIMENTS.md
+#    ⚠️ 看 step 1 的 lr ≈ 0、step 2000 ≈ 1e-5（方案 §6 验证点；否则 reset_training_state 未生效，停下）
+HISI_B200_DATA_LIST=~/hypersim_e6_converted/lists/train.txt \
+HISI_B200_GPUS=4,5 HISI_B200_ENTRY=depth \
+HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
+HISI_B200_SMOKE_STEPS=5000 \
+HISI_B200_MIGRATED_CKPT=~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt \
+HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth_supervision.yaml \
+HISI_B200_OUT_DIR=~/w00950754/model/exp448/exp448_smoke_e6 \
+  bash 14_smoke_200.sh
+
+# ⑥ 正式 120K = 跑满 cosine horizon（与 E5 同款 schedule；E3 C80K 只载权重、step 从 0）
+#    🔴 HISI_B200_DEPTH_W 按 ⑤ 冒烟结果填（不要沿用 1.0）；batch 与 E3 一致 = 2/卡
+HISI_B200_DATA_LIST=~/hypersim_e6_converted/lists/train.txt \
+HISI_B200_BATCH=2 HISI_B200_GPUS=0,2,3,6 HISI_B200_ENTRY=depth \
+HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
+HISI_B200_STOP_STEPS=120000 HISI_B200_CKPT_EVERY=2000 \
+HISI_B200_DEPTH_W=<冒烟定值> \
+HISI_B200_MIGRATED_CKPT=~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt \
+HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth_supervision.yaml \
+HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e6 \
+  bash 15_formal_85k.sh 2>&1 | tee ~/formal_e6_$(date +%Y%m%d_%H%M).log
+
+# ⑦ TensorBoard（13 号桥默认开，event 落在 OUT_DIR/tb；黄区本机浏览器打开 http://localhost:6006）
+tensorboard --logdir ~/w00950754/model/exp448/4gpu_b2_e6/tb --port 6006
+#    多 run 叠加对比（目录有 tb 才列；某 run 无 tb 目录就去掉）
+tensorboard --logdir_spec E5:~/w00950754/model/exp448/4gpu_b2_e5/tb,E6:~/w00950754/model/exp448/4gpu_b2_e6/tb --port 6006
+#    训练期间后台常驻
+nohup tensorboard --logdir ~/w00950754/model/exp448/4gpu_b2_e6/tb --port 6006 > ~/tb_e6.log 2>&1 &
+#    曲线：train/lr（step1≈0 → step2000≈1e-5）、train/l2_loss、train/psnr、
+#          train/depth_loss、train/depth_mae_m（米）、train/depth_delta1、train/depth_valid_frac；
+#          冒烟另有 train/depth_grad_norm / train/l2_grad_norm_at_dist（每 20 步一点）
+#    ⚠️ 训练 env 没装 tensorboard → 桥自动跳过（日志 ⚠️）：
+#       ~/miniconda3/envs/finesplat/bin/pip install tensorboard   然后重跑
+
+# ⑧ 曲线 + 17 号评测（DL3DV heldout 20 场景；D40K/80K/120K 三点看遗忘；Hypersim test 重建另评）
+bash 16_plot_curve.sh
+ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e6/ckpt_formal \
+ABC_STEPS=40000,80000,120000 bash 17_eval_abc.sh
 ```
 
 > 产物：`~/hypersim_e6_converted/{lists,jsons,depth,split_report.csv,scale_report.csv}`。
 > 三条过滤硬约束已内置（只取 released 帧 / released<41 短轨迹跳过 / 官方场景粒度 split）。
 > ⚠️ json 里 file_path/depth_path 是**绝对路径**——数据集挪位置要重转（REPORT_ONLY 秒级）。
-> 下一步：打 patch（方案 §3.4 六处）→ 01g 断言同步 → 13 号门 4 复核 → 冒烟 D2。
+> 训练入口复用 14/15 号薄壳（`HISI_B200_ENTRY=depth`），没有新编号脚本；模型侧 = 12d 注册器
+> （`DepthSupervisedTwoExpert`，官方 model.py 不改，dist 从 xyz 反推），数据侧 = 11 号补丁。
 
 ### E7 命令（随机背景 + alpha_dense_loss，方案 ABLATION_448_P8_GPP64_ALPHA_BG.md）
 

@@ -131,7 +131,7 @@ E3（lr 1e-5 + warmup 2000 + random target，85K 全程跑完）已闭合（来�
 ### 3.2 损失函数与半监督掩码（沿用 DEPTH_EXPERIMENT §4.3 语义）
 
 ```python
-# dist_map: (b, v, h, w)，由 predict_gaussians 的 dist reshape（排布论证见 §3.1）
+# dist_map: (b, v, h, w)，实现上从 gaussians.xyz 反推 ‖xyz − 光心‖（§3.4；排布论证见 §3.1）
 # gt_depth: 同形状，米制 GT × 同一 scale_f（归一化场景单位）；valid: 同形状 0/1
 # scale_f: (b,)，每样本 = 1/(scene_scale × max|t_input|)，只用于把报告指标换回米制
 # 归一化（决策 8）：两边同除 max_dist，dist_norm ∈ (0,1)，weight 与数据尺度解耦
@@ -208,16 +208,21 @@ E3 C80K 暖启时 depth logits 的分布是训练结果，只能用 71 号 hook 
 
 ### 3.4 改动清单
 
-官方 2Xplat 仓（黄区 `$HISI_B200_CODE_ROOT/2Xplat`），patch 走 11 号同款机制：
+**2026-12-17 落地后的实际分工**：官方 2Xplat 仓只改**数据路径**（一个补丁
+`patches/2xplat_exp448_depth_supervision.patch`，11 号打，标记 `[exp448-depth]`，以
+`data.depth_mode=on` 为开关，off 时与原版逐键相同）；**模型侧不改官方 model.py**，走 finesplat
+子类 `12d_register_depth_supervision_model.py`（与 E7 的 12c 同款机制）。dist 不从
+`predict_gaussians` 往外传，而是在 loss 处从 xyz 反推：`xyz = ray_o + dist·ray_d`，`ray_d` 是
+单位向量（model.py:618-621），所以 `dist = ‖xyz − 光心‖` 精确成立，梯度链与直接取 dist 相同。
 
 | 文件 | 位置 | 改动 |
 |---|---|---|
-| `src/datasets/dynamic_dataset.py` | `process_frames`（194-199） | 增深度分支：深度 NEAREST 加载、与 RGB 同 resize/crop（同一采样格）；深度不连续处 valid 腐蚀 1–2 px（§3.2 第 4 条）；无深度场景返回 zeros |
-| `src/datasets/dynamic_dataset.py` | 返回 dict（212-222） | 增 `input_depth`（(N,1,h,w)）+ `input_depth_valid`（标量或逐像素）+ `input_depth_scale_f`（(N,)，= 1/(scene_scale·max|t_input|)）——scale_f **只用于把 depth MAE / δ 换回米制**（§3.2），不进 loss |
-| `src/commands/train.py` | `build_input_target_dicts`（63-81） | inp dict 增 `depth` / `depth_valid` 透传 |
-| `src/model/model.py` | `predict_gaussians` 返回（571-578） | dist 存 `GaussianField`（增字段，向后兼容）或经旁路返回 |
-| `src/model/model.py` | `_render_and_compute_loss`（966-977） | `loss_computer` 调用后追加 depth_loss（opacity_loss 同款先例 975-976），`loss_metrics` 增 `depth_loss`/`depth_mae_m`/`depth_delta1`，`loss` 加 `depth_loss_weight * depth_loss`；GT 先 `nan_to_num`（§3.2） |
-| `src/commands/train.py` | 日志段（182-188） | loss_dict 已自动含新指标（`loss_metrics.items()` 遍历）；**冒烟模式**额外打印 `l2_loss`、`depth_loss` 及两者对 depth logits 的梯度范数（§8 步骤 3，用于定 weight） |
+| 补丁 → `src/datasets/dynamic_dataset.py` | 新增 `_load_depth_stack` + `__getitem__` 深度分支 | 深度 NEAREST 加载、复刻官方 cover-resize + 中心方形裁切（同一采样格）；NaN/≤0 无效；深度不连续处 valid 腐蚀 2 px（§3.2 第 4 条）；`scale_f` 在 `_normalize_poses_to_input_frame` 之前按同口径算；返回 `input_depth`（米×scale_f）/`input_depth_valid`/`input_depth_scale_f` |
+| 补丁 → `src/commands/train.py` | `build_input_target_dicts` | 三键透传为 `depth`/`depth_valid`/`depth_scale_f`（无深度键时行为不变） |
+| `finesplat/12d_register_depth_supervision_model.py` | 子类 `DepthSupervisedTwoExpert(KnownCameraTwoExpert)` | `forward` 暂存深度三键；覆盖 `_render_and_compute_loss`（官方同款 + 追加 depth loss）；`recover_dist_map` 从 xyz 反推 dist；`depth_supervision` 实现 §3.2（nan_to_num、归一化 L1、米制 MAE、δ<1.25）；冒烟 `HISI_B200_DEPTH_GRAD_LOG=N` 每 N 步打印 l2/depth 对 dist 的梯度范数（weight=1 口径）；自带 CPU 自检 |
+| `finesplat/configs/stage1/exp448_p8_gpp64_depth_supervision.yaml` | 由基线 yaml 派生 | `data.depth_mode: on`、`training.depth_loss_weight`（冒烟起点 1.0，正式值由 `HISI_B200_DEPTH_W` 定）；lr 1e-5 / warmup 2000 / horizon=stop=120K / ckpt 2000 |
+| `finesplat/01g_check_exp448_2xplat_config.py` | 12.6 节 | 两键成对断言 + 清单首行 json 的 `depth_path` 可读、npy 为 2D |
+| `yellow_hisi_b200/` 11 / 13 / 14 / 15 号 | — | 11 号打补丁；13 号 `HISI_B200_ENTRY=depth` 选 12d 注册器；14/15 号 `ENTRY=depth` → class_name `DepthSupervisedTwoExpert` + 补丁标记复核 + `HISI_B200_DEPTH_W` override；15 号开训前跑 12d 自检 |
 
 编排层（`C:/code/media_code/finesplat/`，编号顺延）：
 
@@ -399,7 +404,11 @@ DL3DV heldout 掉点说明遗忘明显，后续立混合臂（§4.2）；不掉�
    ⚠️ 视差口径：Hypersim 世界系各场景任意朝向、全局 yaw 无定义——改**位置极差**
    （max 两两距离）+ **forward 视角极差**（max 两两夹角，OpenCV z 轴=forward），
    DEPTH_EXPERIMENT §3.2 解包裹极差同款思路。待黄区跑 22 号贴回 VERDICT。
-2. 打 patch（§3.4 六处）→ 01g 断言同步 → 13 号门 4 复核。
+2. ✅ **已写（2026-12-17）**：数据侧补丁 + 12d 注册器 + E6 yaml + 01g 12.6 + 11/13/14/15 号接线
+   （`HISI_B200_ENTRY=depth`），README E6 ③–⑧ 命令就位（含 TensorBoard）。本机验证：12d 自检三项
+   全过（dist 反推误差 5e-7、NaN/掩码/米制口径、梯度回传到 xyz）；补丁 `git apply --check` 干净；
+   合成数据跑 `DynamicInputDataset`：off 无深度键、on 深度 (10,1,448,448)、米制换回 3.0000、
+   边缘列腐蚀生效。黄区按 README E6 ③（11 号）→ ④（13 号门）→ ⑤（冒烟）执行。
 3. 冒烟：单臂 D2 先 5K 步（20–30 场景）。**先定权重**（§3.2）：同一 batch、
    `depth_loss_weight=1`，打印 `l2_loss`、`depth_loss`、`‖∂l2_loss/∂depth_logits‖`、
    `‖∂depth_loss/∂depth_logits‖`（各卡取平均后记日志），取让两者同量级（或 depth 梯度为

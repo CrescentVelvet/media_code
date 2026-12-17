@@ -104,6 +104,9 @@ RESUME="${HISI_B200_RESUME:-0}"
 LR="${HISI_B200_LR:-}"
 WARMUP="${HISI_B200_WARMUP:-}"
 TARGET_SELECT="${HISI_B200_TARGET_SELECT:-}"
+# ── E6 深度监督 override（2026-12-17）：HISI_B200_ENTRY=depth 时写 training.depth_loss_weight。
+#   空 = 用 yaml 值（冒烟起点 1.0）；正式训练按冒烟梯度日志定值后显式给。
+DEPTH_W="${HISI_B200_DEPTH_W:-}"
 NPROC=$(echo "$GPUS" | tr ',' '\n' | grep -c .)
 
 # ── 卡号校验与占用检查（2026-12-14 加，与 14 号同款）──
@@ -169,7 +172,7 @@ echo "  BATCH/gpu  : $BATCH → 有效 batch = $((NPROC * BATCH))"
 echo "  STOP_STEPS : $STOP_STEPS  （cosine horizon 固定 120000，不改）"
 echo "  CKPT_EVERY : $CKPT_EVERY  → 约 $((STOP_STEPS / CKPT_EVERY)) 个 ckpt"
 echo "  RESUME     : $RESUME  （0=首次启动 / 1=断点恢复）"
-echo "  LR         : ${LR:-（基线 0.00002）}   WARMUP: ${WARMUP:-（基线 0）}   TARGET: ${TARGET_SELECT:-（基线 uniform）}"
+echo "  LR         : ${LR:-（基线 0.00002）}   WARMUP: ${WARMUP:-（基线 0）}   TARGET: ${TARGET_SELECT:-（基线 uniform）}   DEPTH_W: ${DEPTH_W:-（yaml 值）}"
 if [ -n "$LR" ] || [ -n "$WARMUP" ] || [ -n "$TARGET_SELECT" ]; then
     warn "第二轮 override 生效中 —— 必须确认 OUT_DIR 是新的，不与第一轮混"
 fi
@@ -199,6 +202,11 @@ if [ "${HISI_B200_ENTRY:-}" = "cascade" ]; then
     [ -f "$FS_DIR/12b_register_cascade_model.py" ] \
         || die "缺 $FS_DIR/12b_register_cascade_model.py（ENTRY=cascade 需要）"
 fi
+# 🔴 E6 深度监督入口（2026-12-17）：ENTRY=depth 时 12d 注册器必须随仓到位
+if [ "${HISI_B200_ENTRY:-}" = "depth" ]; then
+    [ -f "$FS_DIR/12d_register_depth_supervision_model.py" ] \
+        || die "缺 $FS_DIR/12d_register_depth_supervision_model.py（ENTRY=depth 需要）"
+fi
 ok "输入齐"
 
 # ── 补丁复核
@@ -223,6 +231,16 @@ for _pair in "src/model/model.py|[stage1c]|offset 布局" \
     grep -qF "$_m" "$REPO_2X/$_f" 2>/dev/null \
         || die "补丁未打：$_label（$_f）。重跑 11"
 done
+# E6 数据侧补丁（两处标记）；只在 ENTRY=depth 时硬要求，E3/E5/E7 链路不受影响
+if [ "${HISI_B200_ENTRY:-}" = "depth" ]; then
+    for _pair in "src/datasets/dynamic_dataset.py|[exp448-depth] E6 深度监督：仅 data.depth_mode=on|深度加载" \
+                 "src/commands/train.py|[exp448-depth] E6 深度监督三键透传|深度透传"; do
+        _f="${_pair%%|*}"; _rest="${_pair#*|}"; _m="${_rest%%|*}"; _label="${_rest#*|}"
+        grep -qF "$_m" "$REPO_2X/$_f" 2>/dev/null \
+            || die "补丁未打：$_label（$_f）。重跑 11（2xplat_exp448_depth_supervision.patch）"
+    done
+    ok "E6 深度监督补丁两处标记在位"
+fi
 if grep -qE '^\s+state_dict = self\._expand_gaussian_head\(state_dict\)\s*$' \
         "$REPO_2X/src/model/model.py"; then
     die "构造期仍调 _expand_gaussian_head —— 迁移产物会被静默损坏。重跑 11"
@@ -263,15 +281,23 @@ hq_conda_activate "$HISI_B200_CONDA_ENV" \
 echo "  python     : $(python -V 2>&1) @ $(command -v python)"
 
 # ════════════════════════════════════════════════════════════
+if [ "${HISI_B200_ENTRY:-}" = "depth" ]; then
+    echo
+    echo "## 0b. 🔴 12d 自检（E6 开训前的硬门：dist 反推 / NaN 掩码 / 米制口径 / 梯度回传）"
+    python "$FS_DIR/12d_register_depth_supervision_model.py" --repo "$REPO_2X" --cfg "$CFG_SRC" \
+        || die "12d 自检未过 —— 把 ❌ 项贴回给 AI"
+    # lr 曲线验证点（方案 §6）：step 1 应 ≈0（warmup 起点）；若为峰值/余弦中段 → 状态被意外恢复
+    echo "  ⚠️ 开训后看日志：step 1 的 lr 应 ≈ 0、step 2000 ≈ 1e-5；否则 reset_training_state 未生效，停下排查"
+fi
 echo
 echo "## 1. 生成正式 yaml"
 python - "$CFG_SRC" "$YAML_OUT" "$DATA_LIST" "$MIG_CKPT" "$CKPT_DIR" \
           "$STOP_STEPS" "$CKPT_EVERY" "$BATCH" "$RESUME" "${NO_PERC:-0}" \
-          "$LR" "$WARMUP" "$TARGET_SELECT" <<'PY' || die "生成正式 yaml 失败"
+          "$LR" "$WARMUP" "$TARGET_SELECT" "$DEPTH_W" <<'PY' || die "生成正式 yaml 失败"
 import re, sys
 
 (src, dst, data_list, mig, ckpt, stop_steps, ckpt_every,
- batch, resume, no_perc, lr, warmup, target_select) = sys.argv[1:14]
+ batch, resume, no_perc, lr, warmup, target_select, depth_w) = sys.argv[1:15]
 txt = open(src, encoding="utf-8").read()
 
 def setk(t, key, val):
@@ -305,8 +331,10 @@ print(f"  🔑 api_key_path = {_akp}")
 #   CascadeTwoExpert（12b 注册）；无 env 保持 KnownCameraTwoExpert（E3/E4 不变）。
 #   与 13_exp448_train.py 的注册器选择共用同一 env，两边必须一致。
 _entry = _os.environ.get("HISI_B200_ENTRY", "")
-_class_name = ("src.commands.exp448_entry.CascadeTwoExpert" if _entry == "cascade"
-               else "src.commands.exp448_entry.KnownCameraTwoExpert")
+_class_name = {
+    "cascade": "src.commands.exp448_entry.CascadeTwoExpert",
+    "depth":   "src.commands.exp448_entry.DepthSupervisedTwoExpert",   # E6（12d 注册）
+}.get(_entry, "src.commands.exp448_entry.KnownCameraTwoExpert")
 txt = setk(txt, "class_name", f'"{_class_name}"')
 print(f"  🔗 class_name = {_class_name}（HISI_B200_ENTRY={_entry or '(空)'}）")
 # ⚠️ 只改 stop_steps，**train_steps 保持 120000**（cosine horizon 决定 lr 曲线形状）
@@ -328,6 +356,10 @@ if warmup:
 if target_select:
     txt = setk(txt, "target_frame_select_type", f'"{target_select}"')
     _overridden.append(f"target_frame_select_type={target_select}")
+if depth_w:
+    # E6：仅 depth_supervision yaml 有此键；基线 yaml 给了会报「键出现 0 次」→ 正确失败
+    txt = setk(txt, "depth_loss_weight", depth_w)
+    _overridden.append(f"depth_loss_weight={depth_w}")
 
 # 🔴 2026-12-11 审查指出、已用源码核实的坑：
 #    官方 train.py:250 是 `ckpt_load_path = resume_ckpt or checkpoint_dir`

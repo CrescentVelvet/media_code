@@ -97,6 +97,12 @@ BATCH="${HISI_B200_SMOKE_BATCH:-1}"
 LR="${HISI_B200_LR:-}"
 WARMUP="${HISI_B200_WARMUP:-}"
 TARGET_SELECT="${HISI_B200_TARGET_SELECT:-}"
+# ── E6 深度监督（2026-12-17）：DEPTH_W 写 training.depth_loss_weight；GRAD_LOG 控制梯度日志频率
+DEPTH_W="${HISI_B200_DEPTH_W:-}"
+if [ "${HISI_B200_ENTRY:-}" = "depth" ]; then
+    # 冒烟默认每 20 步打一次 l2/depth 对 dist 的梯度范数（方案 §8 步骤 3 定权重用）
+    export HISI_B200_DEPTH_GRAD_LOG="${HISI_B200_DEPTH_GRAD_LOG:-20}"
+fi
 OUT_DIR="${HISI_B200_OUT_DIR:-$HISI_B200_MODEL_DIR/exp448_smoke}"
 CKPT_DIR="${HISI_B200_SMOKE_CKPT_DIR:-$OUT_DIR/ckpt_smoke}"
 LOG_DIR="$OUT_DIR/logs"
@@ -169,6 +175,17 @@ if [ "${HISI_B200_ENTRY:-}" = "cascade" ]; then
     [ -f "$FS_DIR/12b_register_cascade_model.py" ] \
         || die "缺 $FS_DIR/12b_register_cascade_model.py（ENTRY=cascade 需要）"
 fi
+# 🔴 E6 深度监督入口（2026-12-17）：ENTRY=depth 时 12d 注册器 + 数据侧补丁必须到位
+if [ "${HISI_B200_ENTRY:-}" = "depth" ]; then
+    [ -f "$FS_DIR/12d_register_depth_supervision_model.py" ] \
+        || die "缺 $FS_DIR/12d_register_depth_supervision_model.py（ENTRY=depth 需要）"
+    for _pair in "src/datasets/dynamic_dataset.py|[exp448-depth] E6 深度监督：仅 data.depth_mode=on|深度加载" \
+                 "src/commands/train.py|[exp448-depth] E6 深度监督三键透传|深度透传"; do
+        _f="${_pair%%|*}"; _rest="${_pair#*|}"; _m="${_rest%%|*}"; _label="${_rest#*|}"
+        grep -qF "$_m" "$REPO_2X/$_f" 2>/dev/null \
+            || die "补丁未打：$_label（$_f）。重跑 11（2xplat_exp448_depth_supervision.patch）"
+    done
+fi
 ok "输入齐"
 
 # ── 补丁复核（13 号已验，这里再确认一次：补丁掉了会静默走偏）
@@ -236,11 +253,11 @@ fi
 ok "冒烟 ckpt 目录为空（首次启动语义干净）"
 
 python - "$CFG_SRC" "$YAML_OUT" "$DATA_LIST" "$MIG_CKPT" "$CKPT_DIR" "$STEPS" "$BATCH" \
-          "${NO_PERC:-0}" "$LR" "$WARMUP" "$TARGET_SELECT" <<'PY' || die "生成冒烟 yaml 失败"
+          "${NO_PERC:-0}" "$LR" "$WARMUP" "$TARGET_SELECT" "$DEPTH_W" <<'PY' || die "生成冒烟 yaml 失败"
 import re, sys
 
 (src, dst, data_list, mig, ckpt, steps, batch,
- no_perc, lr, warmup, target_select) = sys.argv[1:12]
+ no_perc, lr, warmup, target_select, depth_w) = sys.argv[1:13]
 txt = open(src, encoding="utf-8").read()
 
 def setk(t, key, val):
@@ -276,8 +293,10 @@ print(f"  🔑 api_key_path = {_akp}")
 #   （12b 注册）；无 env 保持 KnownCameraTwoExpert（E3/E4 不变）。
 #   与 13/15 号共用同一 env，两边必须一致。
 _entry = _os.environ.get("HISI_B200_ENTRY", "")
-_class_name = ("src.commands.exp448_entry.CascadeTwoExpert" if _entry == "cascade"
-               else "src.commands.exp448_entry.KnownCameraTwoExpert")
+_class_name = {
+    "cascade": "src.commands.exp448_entry.CascadeTwoExpert",
+    "depth":   "src.commands.exp448_entry.DepthSupervisedTwoExpert",   # E6（12d 注册）
+}.get(_entry, "src.commands.exp448_entry.KnownCameraTwoExpert")
 txt = setk(txt, "class_name", f'"{_class_name}"')
 # 冒烟：stop_steps 压到 STEPS；**train_steps 保持 120000**
 # ⚠️ train_steps 是 cosine horizon，改它会改 lr 曲线形状 → 与正式训练不可比
@@ -297,6 +316,10 @@ if warmup:
 if target_select:
     txt = setk(txt, "target_frame_select_type", f'"{target_select}"')
     _overridden.append(f"target_frame_select_type={target_select}")
+if depth_w:
+    # E6：仅 depth_supervision yaml 有此键；基线 yaml 给了会报「键出现 0 次」→ 正确失败
+    txt = setk(txt, "depth_loss_weight", depth_w)
+    _overridden.append(f"depth_loss_weight={depth_w}")
 
 open(dst, "w", encoding="utf-8", newline="\n").write(txt)
 print(f"  ✅ 已写 {dst}")

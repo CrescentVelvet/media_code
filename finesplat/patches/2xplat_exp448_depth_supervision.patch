@@ -1,0 +1,134 @@
+diff --git a/src/commands/train.py b/src/commands/train.py
+index 7ad6891..811f984 100644
+--- a/src/commands/train.py
++++ b/src/commands/train.py
+@@ -78,6 +78,10 @@ def build_input_target_dicts(
+         "c2w": tensors["target_c2w"],
+         "image_indices": tensors["target_indices"],
+     }
++    # [exp448-depth] E6 深度监督三键透传（无深度数据集不含这些键 → 行为与原版逐位相同）
++    for _k in ("input_depth", "input_depth_valid", "input_depth_scale_f"):
++        if _k in tensors:
++            input_dict[_k[len("input_"):]] = tensors[_k]
+     return input_dict, target_dict
+ 
+ 
+diff --git a/src/datasets/dynamic_dataset.py b/src/datasets/dynamic_dataset.py
+index 9aed462..3264165 100644
+--- a/src/datasets/dynamic_dataset.py
++++ b/src/datasets/dynamic_dataset.py
+@@ -2,9 +2,11 @@ import os
+ import json
+ import torch
+ import numpy as np
++import PIL.Image as Image
+ 
+ from src.datasets.base_dataset import BaseDataset
+ from src.utils.dataset_utils import (
++    _build_avg_camera_frame,
+     _load_frame_image_and_intrinsics,
+     _w2c_stack_to_c2w,
+     _validate_poses,
+@@ -90,6 +92,71 @@ class DynamicInputDataset(BaseDataset):
+             paths = [line.strip() for line in f if line.strip()]
+         return [p if p.startswith("/") else os.path.join(data_folder, p) for p in paths]
+ 
++    def _load_depth_stack(self, frames, image_base_dir, target_h, target_w):
++        """[exp448-depth] E6 深度监督：按 RGB 同一几何（cover-resize + 中心方形裁切）加载 GT 深度。
++
++        返回 (depth_m (N,1,h,w) 米制, valid (N,1,h,w) 0/1)。深度用 NEAREST（不插值出不存在
++        的深度）；valid = 有限且 >0，再在深度不连续处腐蚀 2 px（前景/背景混合像素不监督）。
++        无 depth_path 或文件缺失的帧：depth=0、valid=0（loss 按有深度像素归一化，自动跳过）。
++        """
++        square_crop = self.config.data.square_crop
++        crop_size = min(target_h, target_w)
++        depths, valids = [], []
++        for frame in frames:
++            rel = frame.get("depth_path", "") or ""
++            path = os.path.join(image_base_dir, rel) if rel else ""
++            if not rel or not os.path.isfile(path):
++                depths.append(torch.zeros(1, target_h, target_w))
++                valids.append(torch.zeros(1, target_h, target_w))
++                continue
++            arr = np.load(path).astype(np.float32)
++            if arr.ndim == 3:
++                arr = arr[..., 0]
++            ok = np.isfinite(arr) & (arr > 0)
++            arr = np.where(ok, arr, 0.0).astype(np.float32)
++            # 与 dataset_utils._resize_to_cover 同款取整：scale=max(target/orig)，round
++            orig_h, orig_w = arr.shape
++            scale = max(target_h / orig_h, target_w / orig_w)
++            scaled_h, scaled_w = round(orig_h * scale), round(orig_w * scale)
++            d = np.array(
++                Image.fromarray(arr, mode="F").resize((scaled_w, scaled_h), Image.NEAREST),
++                dtype=np.float32,
++            )
++            v = np.array(
++                Image.fromarray((ok * 255).astype(np.uint8), mode="L").resize(
++                    (scaled_w, scaled_h), Image.NEAREST
++                )
++            ) > 127
++            if square_crop:
++                # 与 _center_square_crop 同款：中心方形裁切
++                start_h = (scaled_h - crop_size) // 2
++                start_w = (scaled_w - crop_size) // 2
++                d = d[start_h:start_h + crop_size, start_w:start_w + crop_size]
++                v = v[start_h:start_h + crop_size, start_w:start_w + crop_size]
++            d_t = torch.from_numpy(np.ascontiguousarray(d))
++            v_t = torch.from_numpy(np.ascontiguousarray(v))
++            # 深度不连续处腐蚀 2 px：邻差 > max(0.1 m, 2% 深度) 视为边缘，边缘两侧不监督
++            if v_t.any():
++                dd = torch.where(v_t, d_t, torch.zeros_like(d_t))
++                both_x = v_t[..., 1:] & v_t[..., :-1]
++                both_y = v_t[..., 1:, :] & v_t[..., :-1, :]
++                thr_x = torch.clamp(0.02 * torch.minimum(dd[..., 1:], dd[..., :-1]), min=0.1)
++                thr_y = torch.clamp(0.02 * torch.minimum(dd[..., 1:, :], dd[..., :-1, :]), min=0.1)
++                edge_x = ((dd[..., 1:] - dd[..., :-1]).abs() > thr_x) & both_x
++                edge_y = ((dd[..., 1:, :] - dd[..., :-1, :]).abs() > thr_y) & both_y
++                big = torch.zeros_like(v_t)
++                big[..., 1:] |= edge_x
++                big[..., :-1] |= edge_x
++                big[..., 1:, :] |= edge_y
++                big[..., :-1, :] |= edge_y
++                big = torch.nn.functional.max_pool2d(
++                    big[None].float(), kernel_size=5, stride=1, padding=2
++                )[0] > 0.5
++                v_t = v_t & ~big
++            depths.append(d_t.unsqueeze(0))
++            valids.append(v_t.unsqueeze(0).float())
++        return torch.stack(depths), torch.stack(valids)
++
+     def process_frames(
+         self,
+         frames: list[dict],
+@@ -198,6 +265,24 @@ class DynamicInputDataset(BaseDataset):
+             [frames[i] for i in input_frame_idx], image_base_dir, target_h, target_w
+         )
+ 
++        # [exp448-depth] E6 深度监督：仅 data.depth_mode=on 时生效，否则 dict 与原版逐键相同。
++        # scale_f 必须在 _normalize_poses_to_input_frame 之前按同一口径算（输入相机中心化后
++        # |t| 分量最大值），GT 深度（米）× scale_f 后才与 dist（归一化场景单位）同尺度。
++        _depth_on = str(self.config.data.get("depth_mode", "off")).lower() == "on"
++        _depth_extra = {}
++        if _depth_on:
++            _avg = _build_avg_camera_frame(input_c2ws)
++            _t = torch.matmul(torch.inverse(_avg).unsqueeze(0), input_c2ws)[:, :3, 3]
++            _sf = 1.0 / (scene_scale_factor * _t.abs().max().clamp(min=1e-12))
++            input_depth_m, input_depth_valid = self._load_depth_stack(
++                [frames[i] for i in input_frame_idx], image_base_dir, target_h, target_w
++            )
++            _depth_extra = {
++                "input_depth": input_depth_m * _sf,
++                "input_depth_valid": input_depth_valid,
++                "input_depth_scale_f": torch.full((input_depth_m.shape[0],), float(_sf)),
++            }
++
+         _validate_poses(target_c2ws, "target")
+         _validate_poses(input_c2ws, "input")
+ 
+@@ -219,4 +304,5 @@ class DynamicInputDataset(BaseDataset):
+             "input_indices": torch.tensor(input_frame_idx).long().unsqueeze(-1),
+             "target_indices": torch.tensor(target_frame_idx).long().unsqueeze(-1),
+             "scene_name": scene_name,
++            **_depth_extra,
+         }

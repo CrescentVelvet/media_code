@@ -69,10 +69,14 @@ _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 # 🔴 E7 随机背景入口（2026-12-16）：ENTRY=alpha_bg 时加载 12c 注册器
 #   （AlphaBgTwoExpert 与 KC 共存同一 ENTRY_MODULE；E3/E5 链路零影响）。
 #   同一 env 也驱动 14b/15b heredoc 的 class_name（见 yellow_hisi_b200/14b、15b）。
+# 🔴 E6 深度监督入口（2026-12-17）：ENTRY=depth 时加载 12d 注册器
+#   （DepthSupervisedTwoExpert 与 KC 共存同一 ENTRY_MODULE；E3/E5/E7 链路零影响）。
+#   同一 env 也驱动 14/15 号 heredoc 的 class_name。
 _ENTRY = os.environ.get("HISI_B200_ENTRY", "")
 _REG_MAP = {
     "cascade": "12b_register_cascade_model.py",   # E5 级联
     "alpha_bg": "12c_register_alpha_bg_model.py",  # E7 随机背景+alpha loss
+    "depth": "12d_register_depth_supervision_model.py",  # E6 GT 深度监督
 }
 _REG_PATH = os.path.join(
     _THIS_DIR, _REG_MAP.get(_ENTRY, "12_register_known_camera_model.py"))

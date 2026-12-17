@@ -528,6 +528,57 @@ def main() -> int:
             print("  ⚠️ 白背景但 alpha_dense_loss_weight>0——先验没有杠杆配合，"
                   "确认是有意的变体")
 
+    # ── 12.6. E6 深度监督两键（可选；存在才查，兼容基线/E5/E7 yaml）──
+    # 数据侧 data.depth_mode（补丁 [exp448-depth] 的 dataset 读）与模型侧
+    # training.depth_loss_weight（12d 薄壳读）必须成对：只开一侧 = 机制不完整。
+    print("\n## 12.6. E6 深度监督两键（可选；存在才查）")
+    _dm = g("data.depth_mode")
+    _dw = g("training.depth_loss_weight")
+    _dmv = _unquote(_dm).lower() if _dm is not None else "off"
+    _dwv = _as_num(_dw) if _dw is not None else 0.0
+    if _dmv == "off" and not _dwv:
+        c.ok(True, "无 E6 深度监督键（基线/E5/E7 yaml，跳过）")
+    else:
+        c.ok(_dmv == "on" and _dwv is not None and _dwv > 0.0,
+             "E6 两键成对开启（data.depth_mode=on 且 training.depth_loss_weight>0）",
+             f"data.depth_mode={_dm!r} training.depth_loss_weight={_dw!r}——"
+             f"只开一侧：数据加载了深度但不算 loss，或算了 loss 但没有 GT（有效像素 0）")
+        if _dmv == "on":
+            # 清单首行 json 必须带 depth_path 且文件存在（只抽查第一个，避免全量 IO）
+            _lp = _unquote(g("data.data_path") or "")
+            _first = None
+            try:
+                with open(_lp, encoding="utf-8") as _f:
+                    for _line in _f:
+                        _line = _line.strip()
+                        if _line and not _line.startswith("#"):
+                            _first = _line
+                            break
+            except Exception as _e:
+                c.ok(False, f"读数据清单失败：{_lp!r}（{_e}）")
+            if _first:
+                try:
+                    import json as _json
+                    import os as _os
+                    with open(_first, encoding="utf-8") as _f:
+                        _fr = _json.load(_f)["frames"]
+                    _dp = [fr.get("depth_path", "") for fr in _fr]
+                    _have = sum(1 for p in _dp if p and _os.path.isfile(p))
+                    c.ok(_have == len(_fr) and _have > 0,
+                         f"清单首行 json 的 frames 均带可读 depth_path（{_have}/{len(_fr)}）",
+                         f"缺深度文件的帧在训练中 valid=0（不算 loss）；json={_first}")
+                    if _have:
+                        try:
+                            import numpy as _np
+                            _arr = _np.load(_dp[0])
+                            c.ok(_arr.ndim == 2 and _arr.shape[0] > 0 and _arr.shape[1] > 0,
+                                 f"深度 npy 为单通道 2D（shape={_arr.shape}，米制）",
+                                 "3D/空数组说明 81 号产物不对")
+                        except Exception as _e:
+                            c.ok(False, f"读深度 npy 失败：{_dp[0]!r}（{_e}）")
+                except Exception as _e:
+                    c.ok(False, f"读 json 失败：{_first!r}（{_e}）")
+
     # ── 13. pyyaml 交叉验证（有则做） ──
     if has_yaml:
         print("\n## 13. pyyaml 交叉验证")
