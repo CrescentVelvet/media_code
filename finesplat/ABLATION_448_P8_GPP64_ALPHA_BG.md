@@ -1,7 +1,7 @@
 # ABLATION_448_P8_GPP64_ALPHA_BG.md — E7：随机背景 + alpha_dense_loss（同事提案）
 
-> 独立消融实验文档（2026-12-16 立项）。编号占用：E6 = DEPTH_INJECT（深度注入，
-> 见 `ABLATION_448_P8_GPP64_DEPTH_INJECT.md`）；**E7 = 本文档**；E5 cascade 见
+> 独立消融实验文档（2026-12-16 立项）。编号占用：E6 = DEPTH_SUPERVISION（深度监督，
+> 见 `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md`，2026-12-17 由「深度注入」更名）；**E7 = 本文档**；E5 cascade 见
 > `ABLATION_448_P8_GPP64_CASCADE.md`，P4 等后续候选编号顺延。
 
 ## 0. 状态速查

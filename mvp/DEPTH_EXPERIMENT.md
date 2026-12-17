@@ -1,7 +1,7 @@
 # MVP 深度监督实验设计（BEDLAM GT 深度 · 半监督）
 
 > ⚠️ **2026-12-14 状态更新：本文档已归档为「机制原型」，现行方案在
-> `finesplat/ABLATION_448_P8_GPP64_DEPTH_INJECT.md`（E6）**。机制设计（dist 挂点、
+> `finesplat/ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md`（E6，原名「深度注入」）**。机制设计（dist 挂点、
 > 半监督掩码、像素置换、混合采样）已平移到 2Xplat 并逐条核实源码；本文保留作为
 > MVP 架构下的历史推导档案（尺度推导、BEDLAM 视差统计），**不再更新**。
 > 三臂命名 B1/B2/B3 在 E6 中已改名 D1/D2/D3（避免与 17 号评测 A/B/C 混淆）。
@@ -192,7 +192,10 @@ GT 深度归一化后 = `d_m × scene_scale`，其中 `scene_scale = 1/max|t|`�
 - 深度归一化后约 **0.03–1.2**
 - 要 `dist` 取到 0.03，需 `sigmoid → 6e-5`，即 logit ≈ **−9.7**
 
-官方 `scale_bias: -6.9` 暗示初始 logit 在 −6.9 附近（`sigmoid(−6.9)=0.001` → `dist≈0.5`）。**推到 −9.7 已贴 sigmoid 饱和区，没有余量。**
+~~官方 `scale_bias: -6.9` 暗示初始 logit 在 −6.9 附近（`sigmoid(−6.9)=0.001` → `dist≈0.5`）。~~
+**【2026-12-17 勘误】此推导作废**：`scale_bias` 只加在高斯 scale 上，depth 通道是 `bias=False`
+的线性输出，没有 −6.9 初值；且 2Xplat 加载器已以输入相机为中心，归一化深度 = 深度/输入基线。
+正确的尺度分析见 `finesplat/ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md` §3.3。
 
 **解法（已定 S1）**：转换阶段把 BEDLAM 平移为**以输入相机质心为原点**，让 `max|t|` 由相机间距决定（约 0.5 m 量级）→ `scene_scale ≈ 2` → 深度落到 **1–30**，与 `dist` 的可用区间重合。
 

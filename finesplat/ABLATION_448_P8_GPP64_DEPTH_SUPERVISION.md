@@ -1,4 +1,4 @@
-# ABLATION_448_P8_GPP64_DEPTH_INJECT.md — GT 深度注入消融方案（E6）
+# ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md — GT 深度监督消融方案（E6）
 
 > 立项 2026-12-14，**原编号 E5，2026-12-15 改名 E6**：`ABLATION_448_P8_GPP64_CASCADE.md`
 > （级联架构，2026-12-15 立项）已占用 E5。承接 `ABLATION_448_P8_GPP64.md`（第一轮改线）、
@@ -6,13 +6,14 @@
 > （E4，网络层数加深）是**并行方向**，测试有效果后合并。
 > 结论先行，推导在后。所有数字可回原文核对；不确定处标【待核实】。
 >
-> ⚠️ **命名区分（易混淆）**：本文的「深度注入」= **GT depth supervision**（训练期深度损失，
-> 推理零改动）；`DEPTH3X` = **网络层数加深×3**（depth 指 transformer depth）。两者无关，
-> 文档与 commit 里不得混用「深度」一词不加限定。
+> ⚠️ **命名区分**：本文的「深度监督」= **GT depth supervision**（训练期 depth loss，推理零
+> 改动）；`DEPTH3X` = **网络层数加深×3**（depth 指 transformer depth）。两者无关，文档与
+> commit 里不得混用「深度」一词不加限定。2026-12-17 由「深度注入」更名：本仓「注入」指把
+> 特征喂进网络（如 vggt_human 06e 近景注入），与本文机制不符，且掩盖了「推理零改动」的卖点。
 >
 > ⚠️ **臂命名**：原型方案的三臂叫 B1/B2/B3，先改 D 前缀（D=Depth arms）避免与
-> 17 号评测 A/B/C 混淆；2026-12-14 晚峰哥决策**砍三臂只跑单臂 D2**，D1 改为外部对照
-> **D1ext**（峰哥其他实验的纯 UE 数据训练，条件见 §5），D3（像素置换）砍掉留注记。
+> 17 号评测 A/B/C 混淆；2026-12-14 晚峰哥决策**砍三臂只跑单臂 D2**；2026-12-17 定
+> D1 / D3（像素置换）都不跑，参照 = E3 C80K（§5）。
 >
 > 机制原型：`mvp/DEPTH_EXPERIMENT.md`（v2，2026-12-08）——「深度不进输入、不进网络结构，
 > 只在训练期作为一项损失作用在 `dist` 上；无深度样本用掩码跳过」。本文是该机制在
@@ -32,7 +33,7 @@ E3（lr 1e-5 + warmup 2000 + random target，85K 全程跑完）已闭合（来�
 | 方向 | 方案文档 | 改动 | FLOPs 影响 | 状态 |
 |---|---|---|---|---|
 | **E4** 层数加深 | `ABLATION_448_P8_GPP64_DEPTH3X.md` | 6/12/24 = 42 层，从头 120K | 涨 ≈63%【推导值】仍低于 A | 方案已定，未跑 |
-| **E6** 深度注入（本文） | 本文 | 训练期 depth loss，推理零改动 | **保持 21% 不变** | 方案阶段 |
+| **E6** 深度监督（本文） | 本文 | 训练期 depth loss，推理零改动 | **保持 21% 不变** | 方案阶段 |
 
 **合并卖点**：E4 涨 FLOPs 换几何上限，E6 零 FLOPs 成本加几何锚——两者互补，
 合并后 FLOPs 介于 21%–63% 之间，由合并时的产品预算决定。
@@ -47,9 +48,9 @@ E3（lr 1e-5 + warmup 2000 + random target，85K 全程跑完）已闭合（来�
 | 2 | **与 E3 关系** | 基于 **E3 C80K ckpt 暖启**（峰哥确认 C80K 为 C10K/C40K/C80K 三点最佳） | 不改结构 → 第 0 步与 E3 逐位等价（`depth_loss_weight=0` sanity check 可证） |
 | 3 | **步数与 schedule**（2026-12-14 晚改） | **再训 120K 个新 step，与 E4（DEPTH3X）同款设置**：C80K 暖启（只载 model 权重，**不恢复 optimizer/EMA/step**）→ step 从 0 重新计 → warmup 2000 → cosine horizon 120K → lr 1e-5 跑满 | E4 文档已否决「stop 超 horizon」（CosineAnnealing 超 T_max 行为未验证）；「horizon 改 200K」则 80K 处 lr 与 E3 不一致且偏离 E4 设置。**E6 = C80K 暖启的完整 120K 周期**，与 E4 = from scratch 的完整 120K 周期结构对称，唯一变量是初始化 + depth loss |
 | 4 | **数据集**（2026-12-16 定；12-17 路径改名） | **已定：Hypersim**（Apple, ICCV 2021，V-Ray 合成室内，74,619 帧 / 461 场景），黄区 `~/w00950754/dataset/Hypersim_incomplete`（314 残缺版先用；完整版下载中约一周，缺的 143 场景暂不补） | §4.1 官方说法【文档】已核实；84 号检验 + 21 号薄壳验收闭环（§4.0）；BEDLAM 留作备选 |
-| 5 | **混合比例 / RGB 稀释** | 悬置，依赖数据规格 | 数据视差分布决定 RGB 是否稀释；见 §9 开放问题 |
-| 6 | **成功阈值** | **a 判定 + b 报告** | 主判定 heldout PSNR（DL3DV）：D2 − 外部对照 ≥ **+0.1 dB** 有效、≥ **+0.3 dB** 值得合并（与 E4 决策 2 同门槛）；depth MAE / δ<1.25 只报告不判定，防「指标打架」重蹈 110K 教训 |
-| 7 | **消融结构**（2026-12-14 晚改） | **单臂 D2，不做三臂消融**。D1（纯 UE 数据无 depth loss）由峰哥其他实验覆盖，作**外部对照**；D3（像素置换）砍掉 | 峰哥决策：结构整洁优先。外部对照的条件一致性验收要求见 §5；遗留风险（无法排除「任意数值正则」假说）记入 §9 |
+| 5 | **混合比例**（2026-12-17 定） | **不混合**：E6 单臂用纯 Hypersim 续训 | 暖启 ckpt 已带 DL3DV 先验；少一个变量。掉点明显再立混合臂（§4.2） |
+| 6 | **成功阈值**（2026-12-17 改） | **不设数值门槛**：跑完看 DL3DV heldout PSNR 曲线（D40K/80K/120K）+ Hypersim test 重建效果 | 峰哥决策；depth MAE / δ<1.25 / LPIPS / SSIM 只报告（§7） |
+| 7 | **消融结构**（2026-12-17 改） | **单臂 D2**（E3 C80K 暖启 → 纯 Hypersim + depth loss）。参照 = E3 C80K；D1（同数据无 depth loss）/ D3（像素置换）都不跑 | 峰哥只看效果、本阶段不归因；需要归因时再补（§5、§9） |
 | 8 | **depth loss 归一化**（2026-12-14 晚定） | loss 在 **归一化深度**上计算（`dist/max_dist`，等价于 L1 ÷ max_dist），weight 与数据尺度解耦 | 峰哥采纳建议。不同数据集深度分布差异被 max_dist 吸收，weight 不用随数据换；初值 0.1–1.0 待尺度验收调（§3.2） |
 
 ---
@@ -64,15 +65,15 @@ E3（lr 1e-5 + warmup 2000 + random target，85K 全程跑完）已闭合（来�
 | 逐像素排布 | `rearrange("b (v hh ww) (ph pw d) -> b (v hh ph ww pw) d")`（`mvp.py:447-453`） | **同款 rearrange**（`model.py:508-514`） | 「dist reshape 成 (b,v,h,w) 后与输入视角 GT 逐像素对齐」的论证**原样成立** |
 | 逐像素射线 | `rayo_gs, rayd_gs`（`mvp.py:461-462`） | 同款（`model.py:618-619`），offset 分支 `_compute_offset_rays`（model.py:580-621）含 sub-cell 偏移 | dist 语义 = 沿输入视角射线的距离，与 GT 深度同构前提不变 |
 | dist 是否入返回 | 否（DEPTH_EXPERIMENT §6.1 要补传） | 否（`GaussianField` 只返回 xyz/feature/scale/rotation/opacity/opacity_precompute，model.py:571-578） | **改法同款**：存 dist 或 loss 处传参 |
-| 归一化路径 | `dataset.py:204-224`：input 均值平移 + Gram-Schmidt 旋转 + `scene_scale = 1/max|t|`（只用 input 算，target 同变换） | `dynamic_dataset.py:204-206` `_normalize_poses_to_input_frame(input_c2ws, target_c2ws, scene_scale_factor)` | **尺度对齐推导要按 2Xplat 路径重算**（§3.3）；深度 GT 落盘存米制、乘同一 scale_f |
+| 归一化路径 | `dataset.py:204-224`：input 均值平移 + Gram-Schmidt 旋转 + `scene_scale = 1/max|t|`（只用 input 算，target 同变换） | `dynamic_dataset.py:204-206` `_normalize_poses_to_input_frame(input_c2ws, target_c2ws, scene_scale_factor)` | 尺度对齐已按 2Xplat 路径重算（§3.3，2026-12-17 重写）；深度 GT 落盘存米制，训练时乘同一 scale_f |
 | 数据管线 | `dataset.py`：process_frames + random_crop_ratio | `dynamic_dataset.py`：窗口 `_pick_frame_window`（10v → 补丁内插 (40,75)）+ uniform/random 采样 + `reverse_input_prob` | 深度加载要挂在 `process_frames`（dynamic_dataset.py:194-199）与返回 dict（line 212-222） |
 | 损失组装 | `model/loss.py` `LossComputer.forward`（line 147-203） | `model.py:966` `loss_computer(renderings, target_images, cam_info)` + 975-976 `opacity_loss` 追加先例 | 深度损失挂 `_render_and_compute_loss` 内、`loss_computer` 调用后追加（opacity_loss 同款先例），`loss_metrics["loss"] += depth_loss` |
 | 喂模型链路 | `train.py` 直接 | `train.py:63` `build_input_target_dicts`：dataset dict → inp/tgt dicts（input_image line 70） | dataset dict 增 `input_depth`/`input_depth_valid` → build_input_target_dicts 传入 inp dict |
-| 评测 | 海思 34 例榜（MVP 25.394）+ BEDLAM held-out + DL3DV held-out | **无海思基线**；现成口径 17 号 A/B/C（DL3DV test 20 场景，self/heldout 分开，seed=777） | 三榜变两榜：DL3DV heldout（主判定）+ 深度 held-out（辅助报告，随数据定） |
+| 评测 | 海思 34 例榜（MVP 25.394）+ BEDLAM held-out + DL3DV held-out | **无海思基线**；现成口径 17 号 A/B/C（DL3DV test 20 场景，self/heldout 分开，seed=777） | 三榜变两榜：DL3DV heldout（看遗忘）+ Hypersim test 重建（主观察，§7） |
 | 分辨率/格式 | 960×544（16:9，resize_h=544 经 patch 取整） | **448² square** | 深度 GT 与 RGB 同 crop/resize，NEAREST 采样（DEPTH_EXPERIMENT §6.1 同款纪律） |
 | 视角配方 | 训练 16 输入 + 6 target | 10 输入 uniform + 10 target random | 深度监督只作用在**输入视角**（输入一定有 GT）；target 无 GT 照常只算 RGB |
 | max_dist | 500（`configs/train_stage3.yaml:30`） | **500.0**（`exp448_p8_gpp64_2xplat.yaml:114`） | 数值相同，尺度框架可平移 |
-| scale_bias | −6.9 | **−6.9**（yaml:110） | DEPTH_EXPERIMENT §4.2「初始 logit −6.9 → sigmoid=0.001 → dist≈0.5」推导同款，尺度风险点同构 |
+| scale_bias | −6.9 | **−6.9**（yaml:110） | ⚠️ **只加在高斯 scale 上**（`scale = (scale + scale_bias).clamp(...)`），**不是 depth logit 初值**——旧版「初始 logit −6.9」推导作废，见 §3.3 |
 
 **结论**：机制层（训练期罚 dist + 半监督掩码 + 推理零改动）在 2Xplat 上有逐字同款的挂点，
 且 offset 分支的 depth logits 比 MVP 的 xyz 派生更直接。**不需要重新设计机制**，
@@ -130,13 +131,19 @@ E3（lr 1e-5 + warmup 2000 + random target，85K 全程跑完）已闭合（来�
 
 ```python
 # dist_map: (b, v, h, w)，由 predict_gaussians 的 dist reshape（排布论证见 §3.1）
-# gt_depth: 同形状，已乘同一 scale_f；valid: 同形状 0/1
+# gt_depth: 同形状，米制 GT × 同一 scale_f（归一化场景单位）；valid: 同形状 0/1
+# scale_f: (b,)，每样本 = 1/(scene_scale × max|t_input|)，只用于把报告指标换回米制
 # 归一化（决策 8）：两边同除 max_dist，dist_norm ∈ (0,1)，weight 与数据尺度解耦
 valid = depth_valid & (gt_depth > 0) & torch.isfinite(gt_depth)
+# Hypersim 窗户/天空处 GT 为 NaN；NaN*0 仍是 NaN，乘 valid 掩码挡不住，必须先清零
+gt_depth = torch.nan_to_num(gt_depth, nan=0.0, posinf=0.0, neginf=0.0)
 dist_err = torch.abs(dist_map - gt_depth) / max_dist   # 归一化 L1
 depth_loss = (dist_err * valid).sum() / valid.sum().clamp(min=1)
 loss_metrics["depth_loss"] = depth_loss                # 归一化值，训练用
-loss_metrics["depth_mae"] = (torch.abs(dist_map - gt_depth) * valid).sum() / valid.sum().clamp(min=1)  # 原始尺度，报告用
+abs_err = (torch.abs(dist_map - gt_depth) * valid).sum() / valid.sum().clamp(min=1)   # 归一化场景单位
+loss_metrics["depth_mae_m"] = abs_err / scale_f.mean()  # 换回米制：除以本 batch 平均 scale_f
+ratio = dist_map.clamp(min=1e-6) / gt_depth.clamp(min=1e-6)
+loss_metrics["depth_delta1"] = ((torch.maximum(ratio, 1 / ratio) < 1.25) & valid).sum() / valid.sum().clamp(min=1)
 loss_metrics["loss"] = loss_metrics["loss"] + depth_loss_weight * depth_loss
 ```
 
@@ -146,24 +153,53 @@ loss_metrics["loss"] = loss_metrics["loss"] + depth_loss_weight * depth_loss
 2. **无深度样本 valid 全 0**，depth_loss 贡献 0（`clamp(min=1)` 防除零），不影响 RGB 主损失；
 3. **不做 ROI 加权**（与 RGB loss 一致，少一个变量）；报告时单独量化 ROI depth MAE（测量不是训练改动）。
 
-`depth_loss_weight` 初值 **0.1–1.0**（决策 8 归一化后的量级估算：归一化深度误差初值约
-0.03–0.1（GT 落 dist 可用区间时），与 l2_loss ~0.03 同量级——weight 取 1.0 即平衡，
-0.1 是保守起点），待 §3.3 尺度验收后按实际深度分布调；第一轮冒烟先固定一个值跑通。
-**报depth MAE 仍用原始尺度**（`depth_mae` 指标不除 max_dist，便于与 BEDLAM 历史口径对比）。
+`depth_loss_weight` **不设先验值**（2026-12-17 改；旧版 0.1–1.0 的估算把归一化误差高估了
+约 10 倍——`|dist−gt|/500` 下 1 m 误差只有 0.002）。冒烟时按 §8 步骤 3：同一 batch、
+`depth_loss_weight=1`，打印 `l2_loss`、`depth_loss` 以及两者对 depth logits 的梯度范数，
+取让 depth 梯度与 RGB 梯度同量级（或为其 0.1–1 倍）的 weight，记入 EXPERIMENTS.md。
 
-### 3.3 尺度对齐（执行前待办，最大技术风险点，与 DEPTH_EXPERIMENT §4.2 同构）
+**报告口径用米制**：`gt_depth` 已乘 scale_f（归一化场景单位，不是米），所以 `depth_mae_m`
+要除回 scale_f；δ<1.25 是比值，不受尺度影响。scale_f 随每个窗口的输入基线变化
+（§3.3），训练日志按 batch 平均 scale_f 近似换算；正式评测按样本换回米制后再聚合。
 
-- `dist = depth.sigmoid() * max_dist`，输出域 (0, 500)；GT 深度归一化后 = `d_m × scale_f`。
-- `scale_f` 由相机绝对位置量级决定（2Xplat `_normalize_poses_to_input_frame`，
-  dynamic_dataset.py:204-206），与视差大小无关。
-- scale_bias −6.9 暗示初始 logit −6.9 附近（sigmoid(−6.9)=0.001 → dist≈0.5）。
-  **若归一化深度落点 << 0.5，需 logit 推到 −9 以下贴 sigmoid 饱和区，没有余量。**
-- 解法沿用 **S1：转换阶段预平移**（以输入相机质心为原点），让 max|t| 由相机间距决定，
-  深度落到 dist 可用区间。只改数据，不碰模型/权重/max_dist。
-- **验收（转换脚本必打）**：每序列 `max(abs(t))`、`scale_f`、归一化深度 p5/p50/p95 →
-  `split_report.csv`，确认 **p95 < 100 且 p5 > 0.2**。
-- 与 2Xplat 归一化的同位点：预平移必须在 `_normalize_poses_to_input_frame` 求 scale_f
-  **之前**完成（数据侧 baked-in），否则二次缩放。
+### 3.3 尺度对齐（2026-12-17 重写：更正 scale_bias 误读，按加载器真实公式重算）
+
+**更正**：旧版把 `scale_bias: -6.9`（yaml:110）当作 depth logit 初值，推出「初始 dist≈0.5」。
+核实源码：`gaussian_decoder = nn.Linear(dim3, out, bias=False)`（model.py:793-796），depth
+通道**没有偏置初始化**；`-6.9` 只加在高斯 scale 上（`scale = (scale + scale_bias).clamp(...)`）。
+E3 C80K 暖启时 depth logits 的分布是训练结果，只能用 71 号 hook 实测，不能从 −6.9 推导。
+同一误读见 `mvp/DEPTH_EXPERIMENT.md` §4.2，以本节为准。
+
+**归一化的真实公式**（`src/utils/dataset_utils.py:134-142`，`_normalize_poses_to_input_frame`）：
+
+1. 以**输入相机平均位姿**为中心（`_build_avg_camera_frame`），input / target 同一变换；
+2. `scale_f = 1 / (scene_scale × max|t_input|)`，其中 `scene_scale = 1.0`（yaml:141）。
+
+所以归一化深度 `d_n = 深度(米) / max|t_input|(米)`，即**深度与输入基线之比**，与世界坐标的
+绝对位置无关。加载器已经自带「以输入相机为中心」，81 号的 S1 预平移只是报告口径，对训练
+没有影响，也不再是「解法」。旧版「scale_f 由相机绝对位置量级决定、与视差无关」的说法不成立
+——中心化之后 scale_f 恰恰由输入相机散布（视差）决定。
+
+**sigmoid 工作区**：`dist = 500 · σ(logit)`，反解 `logit ≈ ln(d_n / (500 − d_n))`：
+
+| d_n | 0.2 | 0.5 | 1 | 2 | 5 | 20 |
+|---|---|---|---|---|---|---|
+| logit | −7.8 | −6.9 | −6.2 | −5.5 | −4.6 | −3.2 |
+| σ′(logit) | 0.0004 | 0.001 | 0.002 | 0.004 | 0.010 | 0.039 |
+
+风险点：**d_n ≲ 1 时 sigmoid 斜率只有中段的 1/100 量级**，depth loss 对 logit 的梯度小、
+学得慢；窗口越长（基线越大）d_n 越小，越吃亏。不是旧版写的「d_n << 0.5 贴 0 饱和」。
+
+**验收（82 号）**：旧判据 p5 > 0.2 / p95 < 100 按上表对室内数据几乎必过，区分不了真实风险。
+改为报告三项：
+
+1. 每轨迹 d_n 的 p5 / p50 / p95（82 号已有，逐窗口最坏值）；
+2. **valid 像素中 d_n < 1 的占比**（新增，主指标；82 号待加）；
+3. **与 E3 C80K 在 DL3DV 上的 dist 分布对照**（71 号 hook）——两域分布是否重叠。不重叠时
+   深度监督会把 dist 推到 DL3DV 从未用过的区间，这是 §4.2 遗忘风险的几何来源。
+
+退路（d_n < 1 占比高时）：数据侧**缩短窗口上界**（减小基线、抬高 d_n），作为 81/82 号的
+一个可调参数；不动 max_dist、不碰模型，避免破坏暖启。
 
 ### 3.4 改动清单
 
@@ -172,18 +208,18 @@ loss_metrics["loss"] = loss_metrics["loss"] + depth_loss_weight * depth_loss
 | 文件 | 位置 | 改动 |
 |---|---|---|
 | `src/datasets/dynamic_dataset.py` | `process_frames`（194-199） | 增深度分支：深度 NEAREST 加载、与 RGB 同 resize/crop；无深度场景返回 zeros |
-| `src/datasets/dynamic_dataset.py` | 返回 dict（212-222） | 增 `input_depth`（(N,1,h,w)）+ `input_depth_valid`（标量或逐像素） |
+| `src/datasets/dynamic_dataset.py` | 返回 dict（212-222） | 增 `input_depth`（(N,1,h,w)）+ `input_depth_valid`（标量或逐像素）+ `input_depth_scale_f`（(N,)，= 1/(scene_scale·max|t_input|)）——scale_f **只用于把 depth MAE / δ 换回米制**（§3.2），不进 loss |
 | `src/commands/train.py` | `build_input_target_dicts`（63-81） | inp dict 增 `depth` / `depth_valid` 透传 |
 | `src/model/model.py` | `predict_gaussians` 返回（571-578） | dist 存 `GaussianField`（增字段，向后兼容）或经旁路返回 |
-| `src/model/model.py` | `_render_and_compute_loss`（966-977） | `loss_computer` 调用后追加 depth_loss（opacity_loss 同款先例 975-976），`loss_metrics` 增 `depth_loss`/`depth_mae`/`depth_delta1`，`loss` 加 `depth_loss_weight * depth_loss` |
-| `src/commands/train.py` | 日志段（182-188） | loss_dict 已自动含新指标（`loss_metrics.items()` 遍历），确认 console 打印不溢出即可 |
+| `src/model/model.py` | `_render_and_compute_loss`（966-977） | `loss_computer` 调用后追加 depth_loss（opacity_loss 同款先例 975-976），`loss_metrics` 增 `depth_loss`/`depth_mae_m`/`depth_delta1`，`loss` 加 `depth_loss_weight * depth_loss`；GT 先 `nan_to_num`（§3.2） |
+| `src/commands/train.py` | 日志段（182-188） | loss_dict 已自动含新指标（`loss_metrics.items()` 遍历）；**冒烟模式**额外打印 `l2_loss`、`depth_loss` 及两者对 depth logits 的梯度范数（§8 步骤 3，用于定 weight） |
 
 编排层（`C:/code/media_code/finesplat/`，编号顺延）：
 
 | 脚本 | 作用 |
 |---|---|
-| `81_convert_depth_data.py` | 数据 → 2Xplat `opencv_cameras.json` + 深度 npy（含 S1 预平移）；打印 max(abs(t))/scale_f/深度分位。**过滤硬约束**（§4.0）：只取 `included_in_public_release==True` 帧（逐帧粒度）；跳过 released <41 帧的短轨迹；train/val/test 用官方场景粒度划分 |
-| `82_check_scale_alignment.py` | §3.3 验收（p5>0.2 / p95<100） |
+| `81_convert_depth_data.py` | 数据 → 2Xplat `opencv_cameras.json` + 深度 npy；打印 max(abs(t))/scale_f/深度分位（S1 预平移仅报告口径，加载器已自带中心化，§3.3）。**过滤硬约束**（§4.0）：只取 `included_in_public_release==True` 帧（逐帧粒度）；跳过 released <41 帧的短轨迹；train/val/test 用官方场景粒度划分 |
+| `82_check_scale_alignment.py` | §3.3 验收：逐窗口 d_n 分位（p5/p50/p95）+ 视差审计；**待加** valid 像素 d_n<1 占比（§3.3 主指标）。旧判据 p5>0.2 / p95<100 只作参考 |
 | `83_probe_depth_semantics.py` | 深度语义判别（平面性检验 `1/z` vs `1/d` R² 对比），判径向距离还是 Z 深度 |
 
 **绝对不能动**（沿用 DEPTH_EXPERIMENT §6.3 精神）：image_tokenizer、渲染调用
@@ -255,40 +291,40 @@ BEDLAM 留作备选。
 纯 ray + 对拍残差<5% → PASS；纯 z → WARN（数据没错但转换脚本需乘 1/cos(θ) 还原）；
 语义一致但对拍残差大 → WARN（内/外参/尺度可疑，人工复核）。
 
-### 4.2 混合采样原则（沿用 DEPTH_EXPERIMENT §5.1 的两条理由，数据定后量化）
+### 4.2 数据配方：E6 单臂用纯 Hypersim（2026-12-17 定）
 
-1. **灾难性遗忘**：只用深度域数据续训会覆盖 DL3DV 先验，17 号 DL3DV heldout 掉点；
-2. **零视差归因失真**：若深度域数据近静止，只用它训 RGB 会退化成单视角复制，
-   D2 增益会变成「防过拟合」而非「提升几何」。
+**E6 = E3 C80K 暖启 → 纯 `Hypersim_incomplete`（train 254 场景）+ depth loss，不混 DL3DV。**
+理由：暖启 ckpt 已带 DL3DV 先验；不引入「混合比例」这个额外变量；Hypersim 是随机游走轨迹，
+视差充足（82 号实测位置极差 / forward 夹角极差），不存在「近静止数据把 RGB 退化成单视角复制」
+的问题（DEPTH_EXPERIMENT §5.1 第 2 条）。
 
-混合比例初值候选 **1:1 冒烟**（沿用 MVP 对齐）→ 看 17 号 DL3DV heldout 掉点，
-超 **0.5 dB** 阈值降比例（沿用 DEPTH_EXPERIMENT §5.5 门槛纪律）。
+DEPTH_EXPERIMENT §5.1 第 1 条（灾难性遗忘）保留为**观察项**：纯 Hypersim 续训可能让 17 号
+DL3DV heldout 掉点——看 D40K / D80K / D120K 的 PSNR 曲线（§7）。掉点明显再立「DL3DV +
+Hypersim 混合」后续臂，E6 本身不混。
 
 ---
 
-## 5. 单臂 D2 + 外部对照（2026-12-14 晚峰哥决策：砍三臂，结构整洁优先）
+## 5. 单臂 D2 + 参照（2026-12-17 重写：纯 Hypersim，去掉 D1ext）
 
-| 组 | 训练数据 | 深度 loss | 目的 |
-|---|---|---|---|
-| **D2**（本实验唯一训练臂） | DL3DV + 深度数据混合 | ✅（`depth_mode=on`） | 深度注入效果 |
-| **D1ext**（外部对照，**不在本实验跑**） | 同配方混合 | ❌ | 峰哥其他实验的「纯 UE 数据训练（无 depth loss）」复用为对照基线 |
+| 组 | 起点 | 训练数据 | 深度 loss | 角色 |
+|---|---|---|---|---|
+| **D2**（本实验唯一训练臂） | E3 C80K（只载 model） | 纯 Hypersim_incomplete train 254 场景 | ✅（`depth_mode=on`） | 深度监督效果 |
+| E3 C80K | — | DL3DV | ❌ | **参照**：DL3DV heldout 同口径 PSNR 的起点值（17 号已评） |
+| D1（可选，不跑） | E3 C80K | 纯 Hypersim，同 schedule | ❌ | 仅当需要把增益归因到 depth loss 时补跑 |
 
-**外部对照的归因有效性条件（峰哥跑外部实验时必须满足，否则 D2 的成功无法归因）**：
+**归因口径（诚实写明）**：
 
-1. **同一起点**：E3 C80K ckpt 暖启；
-2. **同一混合清单**：DL3DV + 深度数据的比例、清单文件完全一致；
-3. **同一 schedule**：warmup 2000 + cosine horizon 120K + lr 1e-5 + batch 8 + random target；
-4. **同一评测口径**：17 号 DL3DV test 20 场景、seed=777、主点档位一致。
+- D2 − E3 C80K 的差异 = depth loss + 多训 120K 步（Hypersim 域）两项之和。E6 阶段**只看
+  效果、不归因**（峰哥看 PSNR 曲线与测试集重建，决策 6），所以不跑 D1。
+- 旧版「D1ext = 同配方混合 / 纯 UE 数据训练」两处写法互相矛盾，已作废。峰哥其他实验的
+  「纯 UE 数据训练」**不能**直接当 E6 对照：除非它恰好是「E3 C80K 暖启 + 纯 Hypersim +
+  warmup 2000 / cosine 120K / lr 1e-5 / batch 8 + 无 depth loss」，否则只是参考值。
+- 日后要论文级归因（「深度语义有用」而非「depth loss 有用」），再补 D1 + 像素置换臂 D3
+  （各一个 120K 臂）。
 
-四项全满足时，「D2 − D1ext = depth 监督净增益」成立；缺项时判读降级为「参考对照」，
-在 EXPERIMENTS.md 标注口径差异。
-
-- **sanity check（必做）**：同一 batch 同一 seed，`depth_loss_weight=0` 时 D2 的 loss 与
-  E3 同款代码路径**完全相同**（验证新代码路径无副作用）。
-- **D3（像素置换）砍掉注记**：D3 原是防自欺设计——排除「提升来自任意数值的梯度正则
-  而非深度语义」的假说。峰哥决策砍掉（结构整洁优先），遗留风险记入 §9：
-  **若 D2 阳性，归因停留在「depth loss 有用」，不证明「深度语义有用」**；
-  日后如需论文级归因再补跑（成本 = 一个臂的 120K 步）。
+- **sanity check（必做）**：同一 batch 同一 seed，`depth_loss_weight=0` 时 D2 与 E3 同款代码
+  路径的 loss、以及 depth logits 以外参数的梯度**逐位相同**；C80K ckpt 在 `GaussianField`
+  增字段后仍能正常加载（验证新代码路径无副作用）。
 
 ---
 
@@ -297,6 +333,7 @@ BEDLAM 留作备选。
 | 键 | 值 | 来源 |
 |---|---|---|
 | 起点 | E3 C80K ckpt **当迁移产物用**（只载 model 权重，**不恢复 optimizer/EMA/step**） | 决策 3：与 E4「from scratch 完整 120K」结构对称；15 号 `HISI_B200_RESUME=0` + `MIG_CKPT` 指向 C80K |
+| 数据 | **纯 Hypersim_incomplete**（train 254 场景，81 号 lists），不混 DL3DV | 决策 5 / §4.2 |
 | stop_steps | **120000 个新 step**（step 从 0 重新计） | 决策 3：与 E4 同款「跑满 cosine horizon 120K」 |
 | lr | **1e-5 + warmup 2000 + cosine horizon 120K**（完整新周期，非尾段衔接） | 决策 3：E4 同款设置 |
 | target 采样 | random（沿用 E3，13 号门 4 已参数化） | `HISI_B200_TARGET_SELECT=random` |
@@ -307,24 +344,24 @@ BEDLAM 留作备选。
 
 评测档位（17 号）：主点 **D120K**（`ABC_MAIN_STEP=120000`，跑满 horizon 的上限点）+
 额外 **D40K / D80K**（`ABC_EXTRA_STEPS=40000,80000`，看收敛形态与 E3/E4 对照链对齐）；
-基线对照 = **E3 C80K**（已评，17 号报告在黄区）+ 外部对照 D1ext（条件见 §5）。
+参照 = **E3 C80K**（已评，17 号报告在黄区）；不设 D1ext（§5）。
 ⚠️ E6 的 ckpt 是新步数口径（0→120K），与 E3 的 80K→85K 不同——档位命名用 D 前缀防混淆。
 
 ---
 
-## 7. 评测口径与成功阈值（决策 6，已焊死）
+## 7. 评测口径（2026-12-17 改：不设数值门槛，看曲线与重建）
 
-| 榜 | 数据 | 报什么 | 角色 |
+| 榜 | 数据 | 报什么 | 用途 |
 |---|---|---|---|
-| **DL3DV heldout**（17 号 A/B/C 同款 20 场景，seed=777） | 现成 | PSNR self/heldout 分开 | **主判定**：D2 − D1ext ≥ **+0.1 dB** 有效；≥ **+0.3 dB** 值得与 E4 合并；同时 D2 ≥ E3 C80K 才不算开倒车 |
-| **深度 held-out** | 随数据定（预留 20% 序列） | PSNR + depth MAE + δ<1.25 | **只报告不判定**（几何代理） |
-| dist 分布 | 71 号同款 hook | 分布回正情况 | 报告（几何代理，与 E4 决策 2 同款纪律） |
-| LPIPS/SSIM | 17 号报告 | 数值 | 只报告不判定（防指标打架） |
+| **DL3DV heldout**（17 号 A/B/C 同款 20 场景，seed=777） | 现成 | PSNR self/heldout，D40K / D80K / D120K 三点连成曲线 | 看遗忘：相对 E3 C80K 掉多少、随步数怎么变 |
+| **Hypersim test 重建**（官方 split 31 场景，81 号 lists） | 新 | self / heldout PSNR + 渲染图 | **主观察**：测试集重建效果，峰哥看图定 |
+| 深度 held-out（Hypersim test） | 同上 | depth MAE（米）+ δ<1.25 | 几何代理，只报告（§3.2 米制口径） |
+| dist 分布 | 71 号同款 hook | D0 / D40K / D80K / D120K 的 dist 直方图 | 与 E3 C80K 在 DL3DV 上的分布对照（§3.3） |
+| LPIPS / SSIM | 17 号报告 | 数值 | 只报告 |
 
-失败判定：DL3DV heldout 掉点 > 0.5 dB → 判域偏移过重，回头降混合比例；
-D2 − D1ext < +0.1 dB → 「深度只作正则、不改前向信息量，上限本就低」是**合理结论**
-（沿用 DEPTH_EXPERIMENT §9 风险表的诚实口径），此时不再追加投入，合并决策只看 E4。
-⚠️ D1ext 条件不齐时（§5 四项验收），判读降级为「D2 vs E3 C80K」，结论保守化。
+判读方式：跑完看 DL3DV heldout 曲线 + Hypersim test 重建图，由峰哥决定 E6 是否进入合并（§10）。
+DL3DV heldout 掉点说明遗忘明显，后续立混合臂（§4.2）；不掉点且 Hypersim 重建改善，则 E6 成立。
+【待确认】17 号评测入口能否直接指向 Hypersim test 列表；不能则补一个评测薄壳。
 
 ---
 
@@ -347,11 +384,14 @@ D2 − D1ext < +0.1 dB → 「深度只作正则、不改前向信息量，上�
    （max 两两距离）+ **forward 视角极差**（max 两两夹角，OpenCV z 轴=forward），
    DEPTH_EXPERIMENT §3.2 解包裹极差同款思路。待黄区跑 22 号贴回 VERDICT。
 2. 打 patch（§3.4 六处）→ 01g 断言同步 → 13 号门 4 复核。
-3. 冒烟：单臂 D2 先 5K 步（20–30 场景），判据：loss 下降、depth MAE 收敛、无 NaN、
-   RGB loss 不显著劣化、sanity check 通过。
+3. 冒烟：单臂 D2 先 5K 步（20–30 场景）。**先定权重**（§3.2）：同一 batch、
+   `depth_loss_weight=1`，打印 `l2_loss`、`depth_loss`、`‖∂l2_loss/∂depth_logits‖`、
+   `‖∂depth_loss/∂depth_logits‖`（各卡取平均后记日志），取让两者同量级（或 depth 梯度为
+   RGB 的 0.1–1 倍）的 weight，记入 EXPERIMENTS.md；**不预设 0.1–1.0**。冒烟判据：loss 下降、
+   depth MAE（米）收敛、无 NaN、RGB loss 不显著劣化、sanity check 通过。
 4. 全程：D2 暖启跑满 120K 新步（step 0→120K），新 OUT_DIR `4gpu_b2_e6`。
 5. 17 号评测（`ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e6/ckpt_formal`，
-   主点 D120K + 额外 D40K/D80K），按 §7 判定。
+   主点 D120K + 额外 D40K/D80K），按 §7 报告（曲线 + 重建图）。
 6. 结果回填 `finesplat/EXPERIMENTS.md`（标「来源：黄区手动执行」，与本机数据分行，不混算）。
 
 ---
@@ -360,14 +400,14 @@ D2 − D1ext < +0.1 dB → 「深度只作正则、不改前向信息量，上�
 
 | 风险 | 触发条件 | 退路 |
 |---|---|---|
-| 尺度不匹配（§3.3） | p95 > 100 或 p5 < 0.2 | 调 S1 预平移基准；最后手段改 max_dist（破坏暖启，不采用） |
-| 域偏移伤害 DL3DV | heldout 掉 > 0.5 dB | 降深度数据比例 / 降 depth_loss_weight |
+| 深度落在 sigmoid 低斜率区（§3.3） | valid 像素 d_n<1 占比高；或 Hypersim 与 E3/DL3DV 的 dist 分布不重叠 | 数据侧缩短窗口上界（减小基线、抬高 d_n）；不动 max_dist / 模型 |
+| 域偏移伤害 DL3DV（纯 Hypersim 续训） | DL3DV heldout 曲线相对 E3 C80K 明显掉点 | 后续立 DL3DV+Hypersim 混合臂（§4.2）/ 降 depth_loss_weight |
 | 数据质量不确定 | 峰哥找的数据未实测 | 按 §4.1 清单逐项验收；不可用回退 BEDLAM（已实测规格） |
 | RGB 稀释（近静止数据） | 视差验收近静止 | 接受稀释（少一个变量）起步；后续优化项：BEDLAM 的 orbit/tracking 目录（视差 2.4–4.2m【待核实】） |
-| 深度增益本来就小 | D2−D1ext < +0.1 dB | 合理结论（§7 失败判定），转看 E4 |
-| 混合比例未定 | 依赖数据规格 | 数据定后先 1:1 冒烟，超 0.5 dB 阈值降 |
+| 深度增益本来就小 | Hypersim 重建与 E3 C80K 比无明显改善 | 合理结论，转看 E4 |
+| 混合比例（仅后续混合臂） | E6 掉点后立混合臂时 | 届时再定，先 1:1 冒烟 |
 | **D3 砍掉的遗留风险**（2026-12-14 晚） | D2 阳性 | 归因停留在「depth loss 有用」，**不证明「深度语义有用」**（未排除任意数值正则假说）；需论文级归因时补跑像素置换臂（成本一个臂 120K 步） |
-| **外部对照失效**（2026-12-14 晚加） | D1ext 四项条件不齐（§5） | 判读降级为「D2 vs E3 C80K」，结论保守化；必要时本实验补跑 D1 臂 |
+| **归因不成立**（2026-12-17 改） | 需要把增益归因到 depth loss 而非多训 120K 步 | 补跑 D1（同数据、同 schedule、无 depth loss）；D3 像素置换另计 |
 | **target 视角无监督通道**（2026-12-15 加，开放项） | UE 数据 target 视角也有 GT 深度时 | dist 只对输入视角有定义；target 唯一通道是 rendered depth（ED，语义弱）——列为后续增强选项，E6 单变量原则下不做（§3.1b） |
 
 ---
@@ -375,9 +415,9 @@ D2 − D1ext < +0.1 dB → 「深度只作正则、不改前向信息量，上�
 ## 10. 与 E4 的合并路径
 
 - **E4 成功判据**（DEPTH3X §2 决策 2）：heldout PSNR ≥ E3 C80K + 0.3 dB。
-- **E6 成功判据**（本文 §7）：D2 − D1ext ≥ +0.1 dB（值得合并门槛 +0.3 dB）。
+- **E6 是否成立**（本文 §7）：看 DL3DV heldout 曲线 + Hypersim test 重建效果，峰哥定；不设数值门槛。
 - **两者都成功**：合并 = 42 层 + depth loss。起点候选：E4 最佳 ckpt 续训加 depth loss
   （结构已变，不能从 E6 的 D120K 转）——合并实验另立方案，步数口径 120K 已对齐
   （E6 决策 3 与 E4 同款完整周期）。
 - **只有 E6 成功**：depth loss 成为 E3 backbone 的长期正则，推理 FLOPs 保持 21%。
-- **只有 E4 成功**：深度注入归档，结论「该上限本就低」写入 EXPERIMENTS.md。
+- **只有 E4 成功**：深度监督归档，结论「该上限本就低」写入 EXPERIMENTS.md。

@@ -4,7 +4,7 @@
 
 （检查项：结构/帧数/深度语义/深度尺度/异常值/split/覆盖度）
 
-方案 `finesplat/ABLATION_448_P8_GPP64_DEPTH_INJECT.md` §4.1。数据不验收就进训练，
+方案 `finesplat/ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md` §4.1。数据不验收就进训练，
 是拿一轮训练的钱赌运气。本脚本只读不改，黄区跑完贴回 VERDICT 一行。
 
 核实到的官方事实（来源：apple/ml-hypersim README、Ultralytics 数据集文档、
