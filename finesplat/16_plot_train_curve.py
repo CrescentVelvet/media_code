@@ -234,8 +234,9 @@ SYS_KEYS = ["lr", "iter_s"]
 #     alpha_sat         |α-0.5|.mean()（**越大越接近二值化**，E7 核心判据）
 #   ⚠️ `parse()` 用 `_KV.findall` **动态收所有 `键: 值`**（`:90`），所以数据早就在
 #   rows 里了，缺的只是「绘图没把它们列进 panels」——不是解析问题。
-#   ⚠️ alpha_dense_loss 与 alpha_mean/alpha_sat **量纲不同**（前者是 loss 项、
-#   后两者是 α 统计量），所以**分两张图**，别挤一张。
+#   ⚠️ 三键**并成第三栏**（峰哥 2026-12-17 定：与 loss/psnr 上下三栏对齐着看），
+#   不单独出图。量纲不同（dense_loss 是 loss 项、mean/sat 是 α 统计量）但同属
+#   alpha 语义，放一栏便于对照趋势；要看细节用 --csv 导出的数值。
 ALPHA_LOSS_KEYS = ["alpha_dense_loss"]
 ALPHA_STAT_KEYS = ["alpha_mean", "alpha_sat"]
 
@@ -388,29 +389,28 @@ def main():
             (PSNR_KEYS, "psnr  (higher=better)", False),
         ]
 
-    # 🔴 2026-12-17 E7 alpha 图组（--alpha）。
-    #   只在日志**确实有这些键**时才加图 —— E3 基线（alpha_dense_loss_weight=0）
+    # 🔴 2026-12-17 E7 alpha 图组（--alpha）：**与 loss/psnr 同一张图，上中下三栏**
+    #   （峰哥定：不要单独出图，alpha 要和 loss/psnr 一起对着看趋势）
+    #   只在日志**确实有这些键**时才加第三栏 —— E3 基线（alpha_dense_loss_weight=0）
     #   的日志里没有 alpha_dense_loss（12c:310 的 `if self._alpha_dense_w > 0.0` 门），
     #   硬加会得到空子图。alpha_mean/alpha_sat 在白背景下也可能缺。
     if args.alpha:
         _has = {k for k in (ALPHA_LOSS_KEYS + ALPHA_STAT_KEYS) if k in all_keys}
         if not _has:
             print("⚠️ --alpha 指定了，但日志里没有 alpha_* 键 —— "
-                  "这是 E3/白背景基线日志（alpha_dense_loss_weight=0），跳过 alpha 图")
+                  "这是 E3/白背景基线日志（alpha_dense_loss_weight=0），跳过 alpha 栏")
         else:
             _miss = [k for k in (ALPHA_LOSS_KEYS + ALPHA_STAT_KEYS) if k not in _has]
             if _miss:
                 print(f"ℹ️  alpha 键缺失（跳过）：{_miss}")
-            # loss 项与 α 统计量**量纲不同** → 分两张图，别挤一张
+            # 三键并成**一栏**（第三栏），与 loss / psnr 上下对齐。
             # 🔴 标题**只用 ASCII**：matplotlib 默认字体不含中文，实测「更二值化」
             #    与箭头渲染成方框（豆腐块）。同理不用 →/↑。
-            if any(k in _has for k in ALPHA_LOSS_KEYS):
-                panels.append((ALPHA_LOSS_KEYS,
-                               "alpha_dense_loss  |1-a|.mean()  (lower=better)", False))
-            if any(k in _has for k in ALPHA_STAT_KEYS):
-                panels.append((ALPHA_STAT_KEYS,
-                               "alpha stats  (mean->1, sat up = more binarized)", False))
-            print(f"✅ alpha 图组已加（{sorted(_has)}）")
+            panels.append(([k for k in (ALPHA_LOSS_KEYS + ALPHA_STAT_KEYS)
+                            if k in _has],
+                           "alpha  (dense_loss lower=better / mean->1 / sat up)",
+                           False))
+            print(f"✅ alpha 栏已加（第三栏，{sorted(_has)}）")
 
     n_plot = len(panels)
     fig, axes = plt.subplots(n_plot, 1, figsize=(13, 4.0 * n_plot))

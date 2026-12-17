@@ -33,8 +33,9 @@
 #     PLOT_SMOOTH       平滑窗口（按记录数，默认 50≈1000 步；0=只画原始线）
 #                       ⚠️ 只影响趋势红线；原始线永远画，诊断用原始记录不受影响
 #     PLOT_FULL         1 = 额外画分项 loss / lr / s-step（默认 0 只画 loss+psnr）
-#     PLOT_ALPHA        1 = 额外画 E7 alpha 图组（alpha_dense_loss / alpha_mean /
-#                       alpha_sat）；日志无 alpha_* 键时自动跳过（E3 基线）
+#     PLOT_ALPHA        1 = 加第三栏 E7 alpha（alpha_dense_loss / alpha_mean /
+#                       alpha_sat），与 loss/psnr **上中下三栏**同图；
+#                       默认 0 不画；日志无 alpha_* 键时自动跳过（E3 基线）
 #     PLOT_DIAG         1 = 训练健康诊断（默认 1；峰值/骤降/基线/l2 占比，纯文本）
 #     PLOT_TABLE        step↔psnr 配对表每 N 条取一条（默认 200；0=不打印）
 #     PLOT_BASELINE     均值填充基线 psnr（默认 13.45）
@@ -256,7 +257,7 @@ echo "## 绘图"
 echo "  日志     : $PLOT_LOG"
 echo "  平滑窗口 : smooth=$PLOT_SMOOTH 条记录（≈ $((PLOT_SMOOTH * 20)) 步）；原始线总是会画"
 echo "  图内容   : loss + psnr 两张$([ "$PLOT_FULL" = "1" ] && echo '（+ 分项/lr/s-step）' || echo '')"
-echo "  alpha 图 : $([ "$PLOT_ALPHA" = "1" ] && echo "开（alpha_dense_loss / alpha_mean / alpha_sat；日志无键则自动跳过）" || echo 关)"
+echo "  alpha 栏 : $([ "$PLOT_ALPHA" = "1" ] && echo "开（第三栏：alpha_dense_loss/alpha_mean/alpha_sat，与 loss/psnr 三栏同图；日志无键则自动跳过）" || echo "关（默认）")"
 echo "  健康诊断 : $([ "$PLOT_DIAG" = "1" ] && echo "开（峰值/骤降/基线/l2 占比）" || echo 关)"
 echo "  配对表   : $([ "${PLOT_TABLE:-0}" -gt 0 ] 2>/dev/null && echo "每 $PLOT_TABLE 条" || echo 关)"
 echo "  基线     : $PLOT_BASELINE dB（均值填充）"
