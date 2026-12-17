@@ -12,6 +12,13 @@
 set -o pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# 🔴 2026-12-17 黄区实测踩坑：下面的快照机制会把本脚本 cp 到 $OUT_DIR/logs 再 exec，
+#    快照里的 BASH_SOURCE 指向 logs/，SCRIPT_DIR 随之变成 logs/ → _paths.sh/_conda.sh
+#    source 失败（静默）→ 表现为「conda 激活失败（env=）」。首轮把真实目录经 env 传入。
+SCRIPT_DIR="${HISI_22_SCRIPT_DIR:-$SCRIPT_DIR}"
+for _f in _paths.sh _conda.sh; do
+    [ -f "$SCRIPT_DIR/$_f" ] || { echo "❌ 终止: 缺 $SCRIPT_DIR/$_f（SCRIPT_DIR 解析错了？）" >&2; exit 1; }
+done
 source "$SCRIPT_DIR/_paths.sh"
 source "$SCRIPT_DIR/_conda.sh"
 
@@ -29,11 +36,12 @@ if [ -z "${HISI_22_SNAPSHOT_DONE:-}" ]; then
     cp "${BASH_SOURCE[0]}" "$SNAP" || die "快照 cp 失败: $SNAP"
     bash -n "$SNAP" || die "快照语法校验失败: $SNAP"
     echo "📸 快照: $SNAP"
-    HISI_22_SNAPSHOT_DONE=1 exec bash "$SNAP" "$@"
+    HISI_22_SNAPSHOT_DONE=1 HISI_22_SCRIPT_DIR="$SCRIPT_DIR" exec bash "$SNAP" "$@"
 fi
 
 echo "🚀 22_convert_hypersim — Hypersim → 2Xplat 转换（E6 §8 步骤1）"
 echo "  HEAD: $(git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null || echo '<未知>')"
+echo "  📂 脚本目录: $SCRIPT_DIR   conda env: ${HISI_B200_CONDA_ENV:-<空>}"
 echo "  📁 数据目录: $HYPERSIM_DIR"
 echo "  💾 输出目录: $OUT_DIR"
 [ "$REPORT_ONLY" = "1" ] && echo "  📝 REPORT_ONLY 模式（不重转 npy）"
