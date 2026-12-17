@@ -254,6 +254,8 @@ def convert_track(scene, cam, geo_dir, scene_dir, frame_ids, mpa,
             "file_path": os.path.abspath(prev_file),
             "depth_path": os.path.abspath(
                 os.path.join(depth_dir, f"frame.{fid:04d}.npy")),
+            # 与 DL3DV json（23c）schema 对齐：h/w 加载器不读，仅供门 3 分辨率提示
+            "w": int(W0), "h": int(H0),
             "fx": FX, "fy": FY, "cx": CX, "cy": CY,
             "w2c": w2c.tolist(),
         })

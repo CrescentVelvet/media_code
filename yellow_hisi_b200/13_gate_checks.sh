@@ -253,7 +253,9 @@ print(f"  绝对路径 {n_abs} / 相对路径 {len(lines)-n_abs}（相对路径�
 import random
 random.seed(0)
 sample = random.sample(lines, min(n_s, len(lines)))
-need_keys = {"file_path", "w2c", "h", "w", "fx", "fy", "cx", "cy"}
+# h/w 可选（2026-12-17）：2Xplat 加载器只读 file_path/w2c/fx/fy/cx/cy（+E6 的 depth_path），
+# h/w 仅用于下面的分辨率提示；81 号 Hypersim json 不写它们，不该拦。
+need_keys = {"file_path", "w2c", "fx", "fy", "cx", "cy"}
 for p in sample:
     full = p if p.startswith("/") else os.path.join(base, p)
     if not os.path.isfile(full):
@@ -298,8 +300,9 @@ for p in sample:
         raise SystemExit(1)
     # 分辨率应为 960×540（scale=4 口径），但只警告不硬退：
     # 少数场景的 960P zip 只有 480×270（公开文档提到约 4%）
-    w0, h0 = frames[0]["w"], frames[0]["h"]
-    tag = "" if (w0, h0) == (960, 540) else "  ⚠️ 非 960×540"
+    w0, h0 = frames[0].get("w", "?"), frames[0].get("h", "?")
+    tag = ("  （json 无 h/w，加载器不读）" if w0 == "?"
+           else "" if (w0, h0) == (960, 540) else "  ⚠️ 非 960×540")
     print(f"  ✅ {os.path.basename(idir)[:28]:28s} frames={len(frames):4d} "
           f"{w0}×{h0}{tag}")
 print(f"  🎉 抽样 {len(sample)} 个场景结构与首帧图片全部 OK")
