@@ -234,9 +234,12 @@ SYS_KEYS = ["lr", "iter_s"]
 #     alpha_sat         |α-0.5|.mean()（**越大越接近二值化**，E7 核心判据）
 #   ⚠️ `parse()` 用 `_KV.findall` **动态收所有 `键: 值`**（`:90`），所以数据早就在
 #   rows 里了，缺的只是「绘图没把它们列进 panels」——不是解析问题。
-#   ⚠️ 三键**拆两栏**（stat 一栏 mean/sat、dense_loss 独立一栏）——共享 y 轴时
-#   autoscale 被 mean≈1 撑满 [0,1.05]，dense_loss 的 0.001 量级波动被压扁
-#   （2026-12-17 峰哥实测发现的绘图误读）。要看绝对数值用 --csv 导出。
+#   ⚠️ **dense_loss 独立栏 + log y 轴**（默认）：共享 y 轴时 autoscale 被 mean≈1
+#   撑满 [0,1.05]，dense_loss 的 0.001 量级波动被压扁；偶发 0.05 尖峰又会把
+#   线性轴撑大 20 倍让基线波动与平滑斜率不可见——log 轴同时解决两者。
+#   ⚠️ mean/sat 默认**不画**（--alpha-stat 加回）：稳态无波动且信息冗余——
+#   alpha_mean = 1 − alpha_dense_loss 严格镜像；sat 在两端分布下恒定 0.5。
+#   数值以控制台摘要输出（mean/min/max），要看绝对数值用 --csv 导出。
 ALPHA_LOSS_KEYS = ["alpha_dense_loss"]
 ALPHA_STAT_KEYS = ["alpha_mean", "alpha_sat"]
 
@@ -293,8 +296,13 @@ def main():
     ap.add_argument("--full", action="store_true",
                     help="额外画分项 loss / lr / s-step（默认只画 loss + psnr 两张）")
     ap.add_argument("--alpha", action="store_true",
-                    help="额外画 E7 alpha 图组（alpha_dense_loss / alpha_mean / "
-                         "alpha_sat）。日志里没有这些键时自动跳过（E3 基线无 alpha）")
+                    help="额外画 E7 alpha 图组（alpha_dense_loss 独立栏，log y 轴）。"
+                         "日志里没有这些键时自动跳过（E3 基线无 alpha）")
+    ap.add_argument("--alpha-stat", action="store_true",
+                    help="在 --alpha 基础上追加 alpha_mean/alpha_sat 栏。"
+                         "默认关（2026-12-17 峰哥实测：稳态下无波动，且信息冗余——"
+                         "alpha_mean = 1 − alpha_dense_loss 严格镜像；"
+                         "sat≈0.5 在两端分布下恒定）")
     ap.add_argument("--diag", action="store_true",
                     help="只跑健康诊断（纯文本，不出图、不依赖 matplotlib）")
     ap.add_argument("--baseline", type=float, default=13.45,
@@ -403,24 +411,37 @@ def main():
             _miss = [k for k in (ALPHA_LOSS_KEYS + ALPHA_STAT_KEYS) if k not in _has]
             if _miss:
                 print(f"ℹ️  alpha 键缺失（跳过）：{_miss}")
-            # 🔴 2026-12-17 修订：三键**拆两栏**，不再共享 y 轴。
-            #    共享轴 autoscale 会被 alpha_mean(≈1)/alpha_sat(≈0.5) 撑到 [0,1.05]，
-            #    alpha_dense_loss（0.001–0.0025 量级）被压成贴 x 轴的线 ——
-            #    峰哥实测疑问「图上恒 0.0 是数据还是绘图问题？」证实为**绘图问题**。
-            #    dense_loss 独立成栏后 autoscale 独立作用，0.001 量级波动可见。
+            # 🔴 2026-12-17 二次修订（峰哥实测反馈）：
+            #    ① stat 默认**不画**——稳态下无波动且信息冗余（mean=1−dense_loss
+            #    严格镜像，sat 在两端分布下恒定 0.5），改控制台摘要输出；
+            #    ② dense_loss 用 **log y 轴**——真实日志偶发 0.05 尖峰（≈5% 像素
+            #    空洞的场景 batch），线性轴 autoscale 被尖峰撑大 20 倍后基线波动
+            #    （0.001–0.0025）又不可见、平滑斜率被尖峰主导；log 轴下基线波动
+            #    与尖峰同图可见（dense_loss 全为正，无 log(0) 问题）。
             # 🔴 标题**只用 ASCII**：matplotlib 默认字体不含中文，实测「更二值化」
             #    与箭头渲染成方框（豆腐块）。同理不用 →/↑。
             _stat = [k for k in ALPHA_STAT_KEYS if k in _has]
             _loss = [k for k in ALPHA_LOSS_KEYS if k in _has]
-            if _stat:
-                panels.append((_stat,
-                               "alpha stat  (mean->1 / sat up, binary=0.5)",
-                               False))
             if _loss:
                 panels.append((_loss,
-                               "alpha dense loss  (lower=better, own scale)",
-                               False))
-            print(f"✅ alpha 栏已加（拆两栏：stat={_stat} loss={_loss}）")
+                               "alpha dense loss  (lower=better, log scale)",
+                               True))
+            if _stat:
+                # 文本摘要：哨兵指标不画图但数值不丢（均值/范围/最大偏离）
+                for k in _stat:
+                    vals = [r["vals"][k] for r in rows if k in r["vals"]]
+                    if vals:
+                        print(f"  ℹ️ {k}: mean={sum(vals)/len(vals):.6f} "
+                              f"min={min(vals):.6f} max={max(vals):.6f}")
+                if args.alpha_stat:
+                    panels.append((_stat,
+                                   "alpha stat  (mean->1 / sat up, binary=0.5)",
+                                   False))
+                    print(f"✅ alpha stat 栏追加（--alpha-stat）：{_stat}")
+                else:
+                    print(f"  ℹ️ alpha_mean/alpha_sat 默认不画（信息冗余，见上摘要；"
+                          f"--alpha-stat 可加回）")
+            print(f"✅ alpha 栏已加（dense_loss 独立 log 轴：{_loss}）")
 
     n_plot = len(panels)
     fig, axes = plt.subplots(n_plot, 1, figsize=(13, 4.0 * n_plot))

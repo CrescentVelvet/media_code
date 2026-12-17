@@ -410,6 +410,9 @@ HISI_B200_ALPHA_W=0.1 \
 #    16 号：OUT_DIR 指 15b 输出根（默认 exp448_alpha_bg；含 gpu_bN 子目录兜底搜索）
 #    🔴 70 号**不需要** ENTRY（与 E5 不同）：E7 ckpt 与 KC 同构（无新参数），
 #    走默认 KC 构造，unexpected 硬门不会触发。
+#    PLOT_ALPHA=1 的语义（2026-12-17 二次修订）：只画 alpha_dense_loss 独立栏
+#    （log y 轴，偶发 0.05 尖峰不压扁基线波动）；mean/sat 默认不画只打摘要
+#    （稳态无波动且信息冗余：mean=1−dense_loss 严格镜像）；PLOT_ALPHA_STAT=1 加回。
 HISI_B200_OUT_DIR=~/w00950754/model/exp448_alpha_bg \
 PLOT_ALPHA=1 \
   bash 16_plot_curve.sh

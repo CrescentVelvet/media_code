@@ -33,9 +33,10 @@
 #     PLOT_SMOOTH       平滑窗口（按记录数，默认 50≈1000 步；0=只画原始线）
 #                       ⚠️ 只影响趋势红线；原始线永远画，诊断用原始记录不受影响
 #     PLOT_FULL         1 = 额外画分项 loss / lr / s-step（默认 0 只画 loss+psnr）
-#     PLOT_ALPHA        1 = 加第三栏 E7 alpha（alpha_dense_loss / alpha_mean /
-#                       alpha_sat），与 loss/psnr **上中下三栏**同图；
+#     PLOT_ALPHA        1 = 加 E7 alpha 栏（alpha_dense_loss 独立栏 + log y 轴；
+#                       mean/sat 默认不画只打摘要——稳态无波动且信息冗余）；
 #                       默认 0 不画；日志无 alpha_* 键时自动跳过（E3 基线）
+#     PLOT_ALPHA_STAT   1 = 在 PLOT_ALPHA 基础上加回 mean/sat 栏（默认 0 不画）
 #     PLOT_DIAG         1 = 训练健康诊断（默认 1；峰值/骤降/基线/l2 占比，纯文本）
 #     PLOT_TABLE        step↔psnr 配对表每 N 条取一条（默认 200；0=不打印）
 #     PLOT_BASELINE     均值填充基线 psnr（默认 13.45）
@@ -245,6 +246,7 @@ PLOT_SMOOTH="${PLOT_SMOOTH:-50}"
 PLOT_FULL="${PLOT_FULL:-0}"
 # 🔴 2026-12-17 E7：alpha 图组开关（alpha_dense_loss_weight>0 的日志才有这些键）
 PLOT_ALPHA="${PLOT_ALPHA:-0}"
+PLOT_ALPHA_STAT="${PLOT_ALPHA_STAT:-0}"
 # 🔴 2026-12-12：诊断默认**开**（峰哥跑完没看到峰值就是因为薄壳没传 --diag）
 PLOT_DIAG="${PLOT_DIAG:-1}"
 PLOT_TABLE="${PLOT_TABLE:-200}"
@@ -257,7 +259,7 @@ echo "## 绘图"
 echo "  日志     : $PLOT_LOG"
 echo "  平滑窗口 : smooth=$PLOT_SMOOTH 条记录（≈ $((PLOT_SMOOTH * 20)) 步）；原始线总是会画"
 echo "  图内容   : loss + psnr 两张$([ "$PLOT_FULL" = "1" ] && echo '（+ 分项/lr/s-step）' || echo '')"
-echo "  alpha 栏 : $([ "$PLOT_ALPHA" = "1" ] && echo "开（拆两栏：mean/sat 一栏 + alpha_dense_loss 独立一栏——共享轴会压扁 0.001 量级波动；日志无键则自动跳过）" || echo "关（默认）")"
+echo "  alpha 栏 : $([ "$PLOT_ALPHA" = "1" ] && echo "开（alpha_dense_loss 独立 log 轴——偶发尖峰不再压扁基线波动；mean/sat 摘要打印不画图，PLOT_ALPHA_STAT=1 可加回）" || echo "关（默认）")"
 echo "  健康诊断 : $([ "$PLOT_DIAG" = "1" ] && echo "开（峰值/骤降/基线/l2 占比）" || echo 关)"
 echo "  配对表   : $([ "${PLOT_TABLE:-0}" -gt 0 ] 2>/dev/null && echo "每 $PLOT_TABLE 条" || echo 关)"
 echo "  基线     : $PLOT_BASELINE dB（均值填充）"
@@ -268,6 +270,7 @@ echo
 _ARGS=(--out "$PLOT_OUT" --csv "$PLOT_CSV" --smooth "$PLOT_SMOOTH")
 [ "$PLOT_FULL" = "1" ] && _ARGS+=(--full)
 [ "$PLOT_ALPHA" = "1" ] && _ARGS+=(--alpha)
+[ "$PLOT_ALPHA_STAT" = "1" ] && _ARGS+=(--alpha-stat)
 # 🔴 诊断与配对表：纯文本，缺 matplotlib 也能跑（--diag 不 import matplotlib）
 [ "$PLOT_DIAG" = "1" ] && _ARGS+=(--diag)
 [ "${PLOT_TABLE:-0}" -gt 0 ] 2>/dev/null && _ARGS+=(--table "$PLOT_TABLE")
