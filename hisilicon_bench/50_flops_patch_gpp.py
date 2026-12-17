@@ -44,6 +44,7 @@ import argparse
 import json
 import os
 import sys
+import time
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 MC_DIR = os.path.dirname(SCRIPT_DIR)
@@ -56,6 +57,8 @@ MC_DIR = os.path.dirname(SCRIPT_DIR)
 BASE_YAML = "exp448_p8_gpp64_2xplat.yaml"
 DEPTH3X_YAML = "exp448_p8_gpp64_depth3x.yaml"
 CASCADE_YAML = "exp448_p8_gpp64_cascade.yaml"
+# 计时口径：预热 1 次后跑 N 次取平均（见主循环注释）
+TIMING_REPEAT = 3
 CONFIGS = [
     ("p4g4_448",  448, 4, 4,  -5.5137, "B001 配方（448²/p4/gpp4）"),
     ("p8g64_448", 448, 8, 64, -6.9,    "B003 配方（448²/p8/gpp64）"),
@@ -212,6 +215,23 @@ def main():
         with torch.no_grad(), flop_counter:
             model(inp, tgt)
         flops = flop_counter.get_total_flops()
+
+        # ── 计时 + 显存峰值（2026-12-17 峰哥要求，供 PPT 规格表用）
+        # 🔴 口径必须固定，否则跨配置不可比：
+        #    · 只算**纯前向**，不含建模型/灌权重（那是一次性的 48 s，会把差异完全掩盖）
+        #    · **预热 1 次**后再测（首次含 CUDA kernel JIT / autotune）
+        #    · 跑 3 次取平均，且每次前后 `torch.cuda.synchronize()`（否则测的是排队时间）
+        #    · 显存用 `max_memory_allocated`（不含缓存池），每配置测完 `reset_peak_memory_stats`
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        _t0 = time.time()
+        for _ in range(TIMING_REPEAT):
+            with torch.no_grad():
+                model(inp, tgt)
+        torch.cuda.synchronize()
+        t_fwd = (time.time() - _t0) / TIMING_REPEAT
+        mem_gib = torch.cuda.max_memory_allocated() / 2 ** 30
+
         n_gauss = (res // patch) ** 2 * gpp * V
         _nl = (int(cfg.model.stage1_nlayer), int(cfg.model.stage2_nlayer),
                int(cfg.model.stage3_nlayer))
@@ -228,29 +248,39 @@ def main():
              "tokens_per_view": (res // patch) ** 2,
              "arch": reg_kind,
              "n_layers": _layers,
-             "yaml": os.path.basename(cfg_path)}
+             "yaml": os.path.basename(cfg_path),
+             # 纯前向时延（秒）与显存峰值（GiB），口径见上方注释
+             "fwd_sec": t_fwd,
+             "mem_gib": mem_gib,
+             "timing_repeat": TIMING_REPEAT}
         results.append(r)
         log(f"  参数量 {n_param/1e6:8.2f} M")
         log(f"  FLOPs  {flops/1e9:10.2f} G  （前向，batch=1，{V} 视角）")
+        log(f"  时延   {t_fwd:10.3f} s  （纯前向，预热后 {TIMING_REPEAT} 次平均）")
+        log(f"  显存   {mem_gib:10.2f} GiB（峰值 allocated）")
         log(f"  token/视角 {(res//patch)**2:7d}   高斯总数 {n_gauss:,}")
 
         del model
         torch.cuda.empty_cache()
 
     log("\n" + "=" * 86)
-    log(f"{'配置':12s} {'patch':>6s} {'gpp':>5s} {'token/视角':>11s} "
-        f"{'高斯总数':>12s} {'参数量(M)':>10s} {'GFLOPs':>10s}")
+    log(f"{'配置':16s} {'patch':>6s} {'gpp':>5s} {'token/视角':>11s} "
+        f"{'高斯总数':>12s} {'参数量(M)':>10s} {'GFLOPs':>10s} "
+        f"{'时延(s)':>9s} {'显存GiB':>8s}")
     for r in results:
-        log(f"{r['label']:12s} {r['patch']:6d} {r['gpp']:5d} "
+        log(f"{r['label']:16s} {r['patch']:6d} {r['gpp']:5d} "
             f"{r['tokens_per_view']:11,d} {r['n_gaussians_total']:12,d} "
-            f"{r['n_param']/1e6:10.2f} {r['gflops']:10.2f}")
+            f"{r['n_param']/1e6:10.2f} {r['gflops']:10.2f} "
+            f"{r['fwd_sec']:9.3f} {r['mem_gib']:8.2f}")
 
     base = next(r for r in results if r["label"] == "p4g4_448")
     b003 = next(r for r in results if r["label"] == "p8g64_448")
     same_g = next(r for r in results if r["label"] == "p8g16_448")
     log("\n── 相对 B001 配方（p4g4_448）")
     for r in results:
-        log(f"  {r['label']:12s} FLOPs {r['gflops']/base['gflops']*100:6.1f}%  "
+        log(f"  {r['label']:16s} FLOPs {r['gflops']/base['gflops']*100:6.1f}%  "
+            f"时延 {r['fwd_sec']/base['fwd_sec']*100:6.1f}%  "
+            f"显存 {r['mem_gib']/base['mem_gib']*100:6.1f}%  "
             f"参数量 {r['n_param']/base['n_param']*100:6.1f}%  "
             f"高斯数 {r['n_gaussians_total']/base['n_gaussians_total']*100:6.1f}%")
     log(f"\n  B003 配方 vs B001 配方：FLOPs {b003['gflops']/base['gflops']*100:.1f}%"
@@ -262,6 +292,11 @@ def main():
         with open(args.out, "w", encoding="utf-8", newline="\n") as f:
             json.dump({"num_views": args.num_views, "flops_convention":
                        "FlopCounterMode total (MACs x 2), forward only, batch=1",
+                       "timing_convention":
+                       f"pure forward, 1 warmup + {TIMING_REPEAT} runs averaged, "
+                       f"cuda.synchronize() before/after; excludes model build & "
+                       f"weight load (~48 s, one-off)",
+                       "mem_convention": "torch.cuda.max_memory_allocated() peak, GiB",
                        "results": results}, f, ensure_ascii=False, indent=2)
         log(f"\n💾 {args.out}")
 

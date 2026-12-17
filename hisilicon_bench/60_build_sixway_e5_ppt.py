@@ -184,7 +184,7 @@ def build_flops(fl, stats):
     # 条形图的问题：后三组 5189.7 / 5118.7 / 5091.7 G 长度几乎相同，视觉无区分度，
     # 却占了 4 行；而 token/视角、高斯总数、参数量这几列（解释机制的关键）放不进条形图。
     # 表格八列同屏，「相对 B001」一列直接把 21.2% / 20.9% / 20.8% 摆在表里。
-    def _cell(text, color, bold=False, bg=None, size=13):
+    def _cell(text, color, bold=False, bg=None, size=12):
         st = "{ fontSize: %d, color: '%s'%s }" % (
             size, color, ", bold: true" if bold else "")
         bg_s = (", cellStyle: { background: { color: '%s' } }" % bg) if bg else ""
@@ -197,7 +197,7 @@ def build_flops(fl, stats):
     # 第一列注明分辨率（峰哥 2026-12-14 要求）：p4/gpp4 出现在 224/448/896 三档，
     # 只看 patch/gpp 分不清是哪一档。
     HEAD = ["配置（输入分辨率）", "层数", "patch", "gpp", "token/视角",
-            "高斯总数", "参数量", "GFLOPs", "相对 B001"]
+            "高斯总数", "参数量", "GFLOPs", "时延(s)", "显存GiB", "相对 B001"]
     head = "[\n" + ",\n".join(
         "                    " + _cell(t, "#FFFFFF", True, "#1E4FA8")
         for t in HEAD) + "\n                ]"
@@ -250,6 +250,8 @@ def build_flops(fl, stats):
             _cell(f"{r['n_gaussians_total']:,}", col, bold, bg),
             _cell(f"{r['n_param']/1e6:.2f} M", col, bold, bg),
             _cell(f"{r['gflops']:,.1f}", col, bold, bg),
+            _cell(f"{r.get('fwd_sec', float('nan')):.3f}", col, bold, bg),
+            _cell(f"{r.get('mem_gib', float('nan')):.2f}", col, bold, bg),
             _cell(f"{rel:.1f}%", col, bold, bg),
         ]
         body_rows.append("[\n" + ",\n".join("                    " + c for c in cells) + "\n                ]")
@@ -266,6 +268,8 @@ def build_flops(fl, stats):
         _cell("—", "#8B97A8", False, "#FDF2F2"),
         _cell("—", "#8B97A8", False, "#FDF2F2"),
         _cell(f"{hisi_g:,}", "#D9534F", True, "#FDF2F2"),
+        _cell("不可测", "#8B97A8", False, "#FDF2F2"),
+        _cell("不可测", "#8B97A8", False, "#FDF2F2"),
         _cell("不可测", "#8B97A8", False, "#FDF2F2"),
         _cell("不可测", "#8B97A8", False, "#FDF2F2"),
         _cell("—", "#8B97A8", False, "#FDF2F2"),
@@ -286,7 +290,7 @@ def build_flops(fl, stats):
     <Box style={{{{ position: 'absolute', top: 148, left: 60, width: 1160 }}}}>
         <Table
             style={{{{ width: 1160, height: 244 }}}}
-            defaultTextStyle={{{{ fontSize: 13, textAlign: 'center', color: '#1A2230' }}}}
+            defaultTextStyle={{{{ fontSize: 12, textAlign: 'center', color: '#1A2230' }}}}
             defaultCellStyle={{{BORDER}}}
             cells={{[
                 {cells_js}
@@ -440,6 +444,8 @@ def build_conclusion(avg, rows, stats, fl):
         </Text>
         <Text style={{{{ fontSize: 14, color: '#4A5568', lineHeight: 1.72 }}}}>
             7. 海思每 case 仅 10 帧，2Xplat 的 strict 真留出不可用（需 ≥19 帧），故 B003/B004 只能给输入视角自一致数字，不能判几何作弊。
+            8. 时延口径：**纯前向**、预热 1 次后 3 次平均、CUDA synchronize 前后各一次，**不含建模型与灌权重**（那是一次性约 48 s，会把差异完全掩盖）；显存为 max_memory_allocated 峰值。实测于单卡 3090、10 视角。
+            9. 时延只取决于形状，与权重数值无关，故 B001/B002 用同一 2Xplat 架构构造实测（它们的 pt 权重已不在），与 FLOPs 表同口径。
         </Text>
     </Box>
 </Slide>'''
