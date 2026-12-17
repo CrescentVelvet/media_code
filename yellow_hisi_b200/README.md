@@ -353,7 +353,7 @@ ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e5/ckpt_formal \
 ABC_STEPS=10000,40000,80000,120000 bash 17_eval_abc.sh
 ```
 
-### E6 命令（Hypersim 深度监督数据转换，方案 ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md）
+### E6 命令（Hypersim 数据转换 + 深度监督训练，方案 ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md）
 
 > 🔵 2026-12-17：数据验收已闭环（21 号 VERDICT WARN 6/7 PASS，depth=RAY_DISTANCE，
 > 唯一 WARN=下载缺口已定性），进入转换阶段。
