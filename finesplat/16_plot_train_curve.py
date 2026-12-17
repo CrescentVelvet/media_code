@@ -227,6 +227,17 @@ PSNR_KEYS = ["psnr"]
 AUX_KEYS = ["lpips_loss", "perceptual_loss", "trans_loss", "rot_loss", "intrinsics_loss"]
 # 第三张图：lr 与 s/step
 SYS_KEYS = ["lr", "iter_s"]
+# 🔴 2026-12-17 E7 alpha 图组（峰哥要求，--alpha 开关）。
+#   三个键由 `12c_register_alpha_bg_model.py` 写进 loss_metrics（`:315/317/318`）：
+#     alpha_dense_loss  |1-α|.mean()（**仅 alpha_dense_loss_weight>0 时才有**，E3 语义下缺）
+#     alpha_mean        α 均值（E7 判据「alpha 向 1 饱和」的落点）
+#     alpha_sat         |α-0.5|.mean()（**越大越接近二值化**，E7 核心判据）
+#   ⚠️ `parse()` 用 `_KV.findall` **动态收所有 `键: 值`**（`:90`），所以数据早就在
+#   rows 里了，缺的只是「绘图没把它们列进 panels」——不是解析问题。
+#   ⚠️ alpha_dense_loss 与 alpha_mean/alpha_sat **量纲不同**（前者是 loss 项、
+#   后两者是 α 统计量），所以**分两张图**，别挤一张。
+ALPHA_LOSS_KEYS = ["alpha_dense_loss"]
+ALPHA_STAT_KEYS = ["alpha_mean", "alpha_sat"]
 
 
 def smooth(rows, key, window, step_window):
@@ -280,6 +291,9 @@ def main():
                          "健康诊断用原始记录，不受本参数影响")
     ap.add_argument("--full", action="store_true",
                     help="额外画分项 loss / lr / s-step（默认只画 loss + psnr 两张）")
+    ap.add_argument("--alpha", action="store_true",
+                    help="额外画 E7 alpha 图组（alpha_dense_loss / alpha_mean / "
+                         "alpha_sat）。日志里没有这些键时自动跳过（E3 基线无 alpha）")
     ap.add_argument("--diag", action="store_true",
                     help="只跑健康诊断（纯文本，不出图、不依赖 matplotlib）")
     ap.add_argument("--baseline", type=float, default=13.45,
@@ -373,6 +387,30 @@ def main():
             (MAIN_KEYS, "loss  (lower=better)", True),
             (PSNR_KEYS, "psnr  (higher=better)", False),
         ]
+
+    # 🔴 2026-12-17 E7 alpha 图组（--alpha）。
+    #   只在日志**确实有这些键**时才加图 —— E3 基线（alpha_dense_loss_weight=0）
+    #   的日志里没有 alpha_dense_loss（12c:310 的 `if self._alpha_dense_w > 0.0` 门），
+    #   硬加会得到空子图。alpha_mean/alpha_sat 在白背景下也可能缺。
+    if args.alpha:
+        _has = {k for k in (ALPHA_LOSS_KEYS + ALPHA_STAT_KEYS) if k in all_keys}
+        if not _has:
+            print("⚠️ --alpha 指定了，但日志里没有 alpha_* 键 —— "
+                  "这是 E3/白背景基线日志（alpha_dense_loss_weight=0），跳过 alpha 图")
+        else:
+            _miss = [k for k in (ALPHA_LOSS_KEYS + ALPHA_STAT_KEYS) if k not in _has]
+            if _miss:
+                print(f"ℹ️  alpha 键缺失（跳过）：{_miss}")
+            # loss 项与 α 统计量**量纲不同** → 分两张图，别挤一张
+            # 🔴 标题**只用 ASCII**：matplotlib 默认字体不含中文，实测「更二值化」
+            #    与箭头渲染成方框（豆腐块）。同理不用 →/↑。
+            if any(k in _has for k in ALPHA_LOSS_KEYS):
+                panels.append((ALPHA_LOSS_KEYS,
+                               "alpha_dense_loss  |1-a|.mean()  (lower=better)", False))
+            if any(k in _has for k in ALPHA_STAT_KEYS):
+                panels.append((ALPHA_STAT_KEYS,
+                               "alpha stats  (mean->1, sat up = more binarized)", False))
+            print(f"✅ alpha 图组已加（{sorted(_has)}）")
 
     n_plot = len(panels)
     fig, axes = plt.subplots(n_plot, 1, figsize=(13, 4.0 * n_plot))
