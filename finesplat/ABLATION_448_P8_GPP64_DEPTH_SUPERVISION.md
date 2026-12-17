@@ -382,6 +382,12 @@ step 0 → 0（线性 warmup）→ 2K → **1e-5**（峰值）→ 之后余弦�
 
 判读方式：跑完看 DL3DV heldout 曲线 + Hypersim test 重建图，由峰哥决定 E6 是否进入合并（§10）。
 DL3DV heldout 掉点说明遗忘明显，后续立混合臂（§4.2）；不掉点且 Hypersim 重建改善，则 E6 成立。
+**对 DL3DV 几何的预期（2026-12-17 推断，非结论）**：深度监督只作用在 Hypersim 输入视角，DL3DV 没有
+深度 GT，17 号只能看 PSNR。E3 已命中 depth_collapse（71 号诊断），E6 若在 Hypersim 上把 dist 拉回
+合理区间，同一 depth 头在 DL3DV 上的 dist 分布**有可能**跟着回正（单目深度线索跨域相对可迁移），
+用 71 号 hook 在 DL3DV test 上对照 E3 C80K 即可验证；但 heldout PSNR **不保证**提升——E3 的 RGB
+是在 collapsed 几何上训出来的，几何一变外观需要重新适应，且纯 Hypersim 续训有遗忘风险。
+更稳妥的预期是：DL3DV 几何代理改善（dist 分布）≥ DL3DV heldout 持平 ≥ heldout 提升。
 【待确认】17 号评测入口能否直接指向 Hypersim test 列表；不能则补一个评测薄壳。
 
 ---

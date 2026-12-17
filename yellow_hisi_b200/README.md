@@ -422,7 +422,10 @@ nohup tensorboard --logdir ~/w00950754/model/exp448/4gpu_b2_e6/tb --port 6006 > 
 #       ~/miniconda3/envs/finesplat/bin/pip install tensorboard   然后重跑
 
 # ⑧ 曲线 + 17 号评测（DL3DV heldout 20 场景；D40K/80K/120K 三点看遗忘；Hypersim test 重建另评）
+#    E6 ckpt 与 KC 同构、推理不走 depth 代码 → 17 号**不需要** HISI_B200_ENTRY=depth。
+#    B 点显式指 E3 C80K，和 C 点并排就能直接读出「相对起点的遗忘/变化」。
 bash 16_plot_curve.sh
+ABC_CKPT_B=~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt \
 ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e6/ckpt_formal \
 ABC_STEPS=40000,80000,120000 bash 17_eval_abc.sh
 ```

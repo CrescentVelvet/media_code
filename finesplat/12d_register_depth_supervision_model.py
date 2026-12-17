@@ -149,39 +149,51 @@ def _make_depth_class(KC):
         def _add_depth_loss(self, loss_metrics, gaussians, cameras):
             """方案 §3.2：dist 来自 xyz 反推；GT 归一化场景单位；报告指标换回米制。"""
             di = self._depth_input
-            gt = di["depth"].float()
-            h, w = gt.shape[-2:]
-            dist_map = recover_dist_map(gaussians.xyz, cameras.pred_i_c2w, h, w)
-            loss, mae, delta1, n_valid = depth_supervision(
-                dist_map, gt.squeeze(2), di["depth_valid"].float().squeeze(2), self.max_dist,
-            )
-            sf = di["depth_scale_f"].float().to(mae)                   # (B,)
-            has = n_valid > 0
-            # 日志口径：batch 内有深度样本的平均；正式评测按样本换回米再聚合（方案 §3.2）
-            loss_metrics["depth_loss"] = loss.detach()
-            loss_metrics["depth_mae_m"] = ((mae / sf.clamp(min=1e-12)) * has).sum() / has.sum().clamp(min=1)
-            loss_metrics["depth_delta1"] = ((delta1 * has).sum() / has.sum().clamp(min=1)).detach()
-            loss_metrics["depth_valid_frac"] = (n_valid / max(1, h * w * gt.shape[1])).mean().detach()
+            # 与官方渲染/SH 同款：深度链路强制 fp32（外层若是 bf16 autocast，norm/abs 会被提升，这里显式关掉更稳）
+            with torch.autocast(device_type="cuda", enabled=False):
+                gt = di["depth"].float()
+                h, w = gt.shape[-2:]
+                dist_map = recover_dist_map(gaussians.xyz, cameras.pred_i_c2w, h, w)
+                loss, mae, delta1, n_valid = depth_supervision(
+                    dist_map, gt.squeeze(2), di["depth_valid"].float().squeeze(2), self.max_dist,
+                )
+                sf = di["depth_scale_f"].float().to(mae)                   # (B,)
+                has = n_valid > 0
+                # 日志口径：batch 内有深度样本的平均；正式评测按样本换回米再聚合（方案 §3.2）
+                loss_metrics["depth_loss"] = loss.detach()
+                loss_metrics["depth_mae_m"] = (
+                    ((mae / sf.clamp(min=1e-12)) * has).sum() / has.sum().clamp(min=1)
+                ).detach()
+                loss_metrics["depth_delta1"] = ((delta1 * has).sum() / has.sum().clamp(min=1)).detach()
+                loss_metrics["depth_valid_frac"] = (
+                    n_valid / max(1, h * w * gt.shape[1])
+                ).mean().detach()
 
-            # 冒烟：l2_loss / depth_loss 对 dist 的梯度范数（weight=1 口径）
-            self._depth_step += 1
-            if (
-                self._grad_log_every > 0
-                and self._depth_step % self._grad_log_every == 0
-                and dist_map.requires_grad
-            ):
-                g_d = torch.autograd.grad(loss, dist_map, retain_graph=True, allow_unused=True)[0]
-                g_r = torch.autograd.grad(
-                    loss_metrics["l2_loss"], dist_map, retain_graph=True, allow_unused=True)[0]
-                gn_d = g_d.norm().detach() if g_d is not None else dist_map.new_zeros(())
-                gn_r = g_r.norm().detach() if g_r is not None else dist_map.new_zeros(())
-                loss_metrics["depth_grad_norm"] = gn_d
-                loss_metrics["l2_grad_norm_at_dist"] = gn_r
-                if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
-                    print(f"🧪 [E6 grad] step={self._depth_step} l2_loss={float(loss_metrics['l2_loss']):.5f} "
-                          f"depth_loss(w=1)={float(loss):.6f} "
-                          f"‖∂l2/∂dist‖={float(gn_r):.4e} ‖∂depth/∂dist‖={float(gn_d):.4e} "
-                          f"ratio={float(gn_d) / max(float(gn_r), 1e-12):.3f}")
+                # 冒烟：l2_loss / depth_loss 对 dist 的梯度范数（weight=1 口径）
+                # 只在冒烟开（HISI_B200_DEPTH_GRAD_LOG）；autograd.grad 在 DDP/梯度检查点下若报错，
+                # 打一次警告后自动关闭，绝不让它中断训练。
+                self._depth_step += 1
+                if (
+                    self._grad_log_every > 0
+                    and self._depth_step % self._grad_log_every == 0
+                    and dist_map.requires_grad
+                ):
+                    try:
+                        g_d = torch.autograd.grad(loss, dist_map, retain_graph=True, allow_unused=True)[0]
+                        g_r = torch.autograd.grad(
+                            loss_metrics["l2_loss"], dist_map, retain_graph=True, allow_unused=True)[0]
+                        gn_d = g_d.norm().detach() if g_d is not None else dist_map.new_zeros(())
+                        gn_r = g_r.norm().detach() if g_r is not None else dist_map.new_zeros(())
+                        loss_metrics["depth_grad_norm"] = gn_d
+                        loss_metrics["l2_grad_norm_at_dist"] = gn_r
+                        if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+                            print(f"🧪 [E6 grad] step={self._depth_step} l2_loss={float(loss_metrics['l2_loss']):.5f} "
+                                  f"depth_loss(w=1)={float(loss):.6f} "
+                                  f"‖∂l2/∂dist‖={float(gn_r):.4e} ‖∂depth/∂dist‖={float(gn_d):.4e} "
+                                  f"ratio={float(gn_d) / max(float(gn_r), 1e-12):.3f}")
+                    except Exception as _e:  # noqa: BLE001
+                        print(f"⚠️ [E6 grad] 梯度日志失败（{_e.__class__.__name__}: {_e}），已自动关闭")
+                        self._grad_log_every = 0
 
             loss_metrics["loss"] = loss_metrics["loss"] + self._depth_w * loss
             return loss_metrics

@@ -84,7 +84,9 @@ def check_track(json_path, rep_row, rng, n_windows):
     fwd = fwd / np.linalg.norm(fwd, axis=1, keepdims=True)
     N = len(frames)
 
-    max_abs_t_full = float(np.linalg.norm(C - C.mean(axis=0), axis=1).max())
+    # ⚠️ 与加载器同口径（dataset_utils.py:140）：`input_c2ws[:, :3, 3].abs().max()` 是
+    #    **分量绝对值最大**，不是 L2 范数最大（两者最大差 √3 倍）。2026-12-17 审查修正。
+    max_abs_t_full = float(np.abs(C - C.mean(axis=0)).max())
     scale_f_full = 1.0 / max(max_abs_t_full, 1e-9)
 
     # 窗口模拟（复刻运行时：连续窗口 + input 10 帧 linspace）
@@ -97,7 +99,7 @@ def check_track(json_path, rep_row, rng, n_windows):
         win = np.arange(start, start + dist + 1)
         inp = win[np.linspace(0, dist, N_INPUT, dtype=int)]
         P = C[inp]
-        mt = float(np.linalg.norm(P - P.mean(axis=0), axis=1).max())
+        mt = float(np.abs(P - P.mean(axis=0)).max())   # 同上：分量绝对值最大
         sf_w.append(1.0 / max(mt, 1e-9))
     sf_min, sf_max = float(min(sf_w)), float(max(sf_w))
 
