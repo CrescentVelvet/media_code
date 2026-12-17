@@ -176,28 +176,31 @@ def _make_depth_class(KC):
                     n_valid / max(1, h * w * gt.shape[1])
                 ).mean().detach()
 
-                # 冒烟：l2_loss / depth_loss 对 dist 的梯度范数（weight=1 口径）
-                # 只在冒烟开（HISI_B200_DEPTH_GRAD_LOG）；autograd.grad 在 DDP/梯度检查点下若报错，
-                # 打一次警告后自动关闭，绝不让它中断训练。
+                # 冒烟：l2_loss / depth_loss 的梯度范数（weight=1 口径），**在 xyz 节点测**。
+                # 🔴 2026-12-17 黄区首跑踩坑：原先对 dist_map 测 l2 梯度，但 dist_map 是 xyz 的
+                #    下游（反推量），渲染路径不经过它 → l2 对 dist_map 无依赖 → 恒为 0，ratio 无意义。
+                #    depth loss 仍算在 dist_map 上，但梯度按链式法则也在 xyz 处取：‖∂depth/∂xyz‖。
+                #    dist→xyz 是单位向量映射（保范），两路在 xyz 上比较公平。
                 self._depth_step += 1
                 if (
                     self._grad_log_every > 0
                     and self._depth_step % self._grad_log_every == 0
-                    and dist_map.requires_grad
+                    and gaussians.xyz.requires_grad
                 ):
                     try:
-                        g_d = torch.autograd.grad(loss, dist_map, retain_graph=True, allow_unused=True)[0]
+                        _xyz = gaussians.xyz
+                        g_d = torch.autograd.grad(loss, _xyz, retain_graph=True, allow_unused=True)[0]
                         g_r = torch.autograd.grad(
-                            loss_metrics["l2_loss"], dist_map, retain_graph=True, allow_unused=True)[0]
-                        gn_d = g_d.norm().detach() if g_d is not None else dist_map.new_zeros(())
-                        gn_r = g_r.norm().detach() if g_r is not None else dist_map.new_zeros(())
+                            loss_metrics["l2_loss"], _xyz, retain_graph=True, allow_unused=True)[0]
+                        gn_d = g_d.norm().detach() if g_d is not None else _xyz.new_zeros(())
+                        gn_r = g_r.norm().detach() if g_r is not None else _xyz.new_zeros(())
                         loss_metrics["depth_grad_norm"] = gn_d
-                        loss_metrics["l2_grad_norm_at_dist"] = gn_r
+                        loss_metrics["l2_grad_norm_at_xyz"] = gn_r
                         if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
                             print(f"🧪 [E6 grad] step={self._depth_step} l2_loss={float(loss_metrics['l2_loss']):.5f} "
                                   f"depth_loss(w=1)={float(loss):.6f} "
-                                  f"‖∂l2/∂dist‖={float(gn_r):.4e} ‖∂depth/∂dist‖={float(gn_d):.4e} "
-                                  f"ratio={float(gn_d) / max(float(gn_r), 1e-12):.3f}")
+                                  f"‖∂l2/∂xyz‖={float(gn_r):.4e} ‖∂depth/∂xyz‖={float(gn_d):.4e} "
+                                  f"ratio={float(gn_d) / max(float(gn_r), 1e-12):.4f}")
                     except Exception as _e:  # noqa: BLE001
                         print(f"⚠️ [E6 grad] 梯度日志失败（{_e.__class__.__name__}: {_e}），已自动关闭")
                         self._grad_log_every = 0

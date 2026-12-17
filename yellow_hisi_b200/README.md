@@ -396,7 +396,8 @@ HISI_B200_TARGET_SELECT=random bash 13_gate_checks.sh
 # ⑤ 冒烟（5K 步；ENTRY=depth 注册 12d 薄壳 DepthSupervisedTwoExpert，class_name 自动改写）
 #    开训前 14/15 号会跑 12d 自检（dist 反推 / NaN 掩码 / 米制 / 梯度回传），不过就停。
 #    🔴 看日志里的 🧪 [E6 grad] 行：ratio = ‖∂depth_loss/∂dist‖ / ‖∂l2_loss/∂dist‖（weight=1 口径）
-#       按方案 §3.2 取让两者同量级（ratio≈1，或 0.1–1）的 HISI_B200_DEPTH_W，记入 EXPERIMENTS.md
+#       ratio 是 xyz 节点上深度梯度 / RGB 梯度的范数比（weight=1）。取 DEPTH_W ≈ (0.1–0.3)/ratio
+#       ——深度梯度为 RGB 的 0.1–0.3 倍即可，同量级会在 grad clip=1.0 下挤占 RGB。记入 EXPERIMENTS.md
 #    ⚠️ 看 step 1 的 lr ≈ 0、step 2000 ≈ 1e-5（方案 §6 验证点；否则 reset_training_state 未生效，停下）
 #    ⚠️ opacity_bias 保持 +4（方案 §12）：step 0 的 alpha_mean/alpha_sat 应与 E3 C80K 一致，不一致 = 暖启被扰动
 HISI_B200_DATA_LIST=~/w00950754/dataset/Hypersim_e6_converted/lists/train.txt \
@@ -428,7 +429,7 @@ tensorboard --logdir_spec E5:~/w00950754/model/exp448/4gpu_b2_e5/tb,E6:~/w009507
 nohup tensorboard --logdir ~/w00950754/model/exp448/4gpu_b2_e6/tb --port 6006 > ~/tb_e6.log 2>&1 &
 #    曲线：train/lr（step1≈0 → step2000≈1e-5）、train/l2_loss、train/psnr、
 #          train/depth_loss、train/depth_mae_m（米）、train/depth_delta1、train/depth_valid_frac；
-#          冒烟另有 train/depth_grad_norm / train/l2_grad_norm_at_dist（每 20 步一点）
+#          冒烟另有 train/depth_grad_norm / train/l2_grad_norm_at_xyz（每 20 步一点）
 #    ⚠️ 训练 env 没装 tensorboard → 桥自动跳过（日志 ⚠️）：
 #       ~/miniconda3/envs/finesplat/bin/pip install tensorboard   然后重跑
 
