@@ -398,6 +398,7 @@ HISI_B200_TARGET_SELECT=random bash 13_gate_checks.sh
 #    🔴 看日志里的 🧪 [E6 grad] 行：ratio = ‖∂depth_loss/∂dist‖ / ‖∂l2_loss/∂dist‖（weight=1 口径）
 #       ratio 是 xyz 节点上深度梯度 / RGB 梯度的范数比（weight=1）。取 DEPTH_W ≈ (0.1–0.3)/ratio
 #       ——深度梯度为 RGB 的 0.1–0.3 倍即可，同量级会在 grad clip=1.0 下挤占 RGB。记入 EXPERIMENTS.md
+#    ✅ 2026-12-17 黄区 200 步短冒烟实测：ratio=1e-4～4e-4 → **DEPTH_W=1000**（深度梯度≈RGB 的 0.1–0.4 倍）
 #    ⚠️ 看 step 1 的 lr ≈ 0、step 2000 ≈ 1e-5（方案 §6 验证点；否则 reset_training_state 未生效，停下）
 #    ⚠️ opacity_bias 保持 +4（方案 §12）：step 0 的 alpha_mean/alpha_sat 应与 E3 C80K 一致，不一致 = 暖启被扰动
 HISI_B200_DATA_LIST=~/w00950754/dataset/Hypersim_e6_converted/lists/train.txt \

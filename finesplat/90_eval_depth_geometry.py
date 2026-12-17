@@ -234,6 +234,28 @@ def depth_metrics(pred, gt, valid, floater_min_scene):
     }
 
 
+def depth_buckets(pred, gt, valid, scale_m):
+    """按 GT 米制深度分三档（近 <2m / 中 2–5m / 远 >5m）各报 MAE（米）与 δ<1.25。
+
+    用途：回答「距离 L1 的 σ′ 不平衡是否让近处落后于远处」——若近档明显差，才需要视差加权
+    （§11）；三档同步下降则说明 weight 已足够。scale_m = 1/scale_f（场景单位 → 米）。
+    """
+    valid = valid.bool() & torch.isfinite(gt) & (gt > 0)
+    out = {}
+    gm = gt * scale_m
+    for name, lo, hi in (("near", 0.0, 2.0), ("mid", 2.0, 5.0), ("far", 5.0, float("inf"))):
+        m = valid & (gm >= lo) & (gm < hi)
+        n = int(m.sum())
+        if n == 0:
+            continue
+        err = (pred[m] - gt[m]).abs() * scale_m
+        r = torch.maximum(pred[m] / gt[m], gt[m] / pred[m].clamp(min=1e-9))
+        out[f"{name}_n"] = n
+        out[f"{name}_mae_m"] = float(err.mean())
+        out[f"{name}_delta1"] = float((r < 1.25).float().mean())
+    return out
+
+
 def dist_stats(dist, valid):
     v = dist[valid.bool() & torch.isfinite(dist)]
     if v.numel() == 0:
@@ -250,7 +272,8 @@ def psnr_of(render, gt):
 
 def summarize(rows):
     keys = ["in_mae_m", "in_absrel", "in_delta1", "in_floater",
-            "tgt_mae_m", "tgt_absrel", "tgt_delta1", "tgt_floater", "tgt_cov", "psnr", "dist_cv"]
+            "tgt_mae_m", "tgt_absrel", "tgt_delta1", "tgt_floater", "tgt_cov", "psnr", "dist_cv",
+            "tgt_near_mae_m", "tgt_mid_mae_m", "tgt_far_mae_m"]
     out = {}
     for k in keys:
         vals = [r[k] for r in rows if r.get(k) is not None]
@@ -273,6 +296,7 @@ def evaluate_ckpt(model, cfg, frames, scene_dir, in_idx, out_idx, res, dev, near
     if m:
         rec.update(in_mae_m=m["mae"] / scale, in_absrel=m["absrel"], in_delta1=m["delta1"],
                    in_floater=m["floater_frac"])
+    rec.update({f"in_{k}": v for k, v in depth_buckets(dist_in, gt_in, v_in.squeeze(1).to(dev), 1.0 / scale).items()})
     ds = dist_stats(dist_in, v_in.squeeze(1).to(dev))
     if ds:
         rec.update(dist_p5_m=ds["p5"] / scale, dist_p50_m=ds["p50"] / scale,
@@ -289,6 +313,8 @@ def evaluate_ckpt(model, cfg, frames, scene_dir, in_idx, out_idx, res, dev, near
     if m:
         rec.update(tgt_mae_m=m["mae"] / scale, tgt_absrel=m["absrel"], tgt_delta1=m["delta1"],
                    tgt_floater=m["floater_frac"])
+    rec.update({f"tgt_{k}": v for k, v in
+                depth_buckets(ed, gt_t, v_t.squeeze(1).to(dev) & conf, 1.0 / scale).items()})
     rec["tgt_cov"] = float((conf & v_t.squeeze(1).to(dev).bool()).float().mean())
     rec["psnr"] = psnr_of(render, gt_img)
     return rec
@@ -367,7 +393,9 @@ def main():
     ref_label = ckpts[0][0]
     ref = result["ckpts"][ref_label]["summary"]
     cols = [("in_mae_m", "输入MAE(m)"), ("tgt_mae_m", "target MAE(m)"), ("tgt_absrel", "target AbsRel"),
-            ("tgt_delta1", "target δ<1.25"), ("tgt_floater", "target floater"), ("dist_cv", "dist cv"), ("psnr", "PSNR")]
+            ("tgt_delta1", "target δ<1.25"), ("tgt_floater", "target floater"), ("dist_cv", "dist cv"),
+            ("tgt_near_mae_m", "target近<2m"), ("tgt_mid_mae_m", "target中2-5m"), ("tgt_far_mae_m", "target远>5m"),
+            ("psnr", "PSNR")]
     head = "指标".ljust(16) + "".join(l.rjust(18) for l, _ in ckpts)
     log(head)
     for k, name in cols:
