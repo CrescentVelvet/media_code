@@ -172,7 +172,7 @@ echo "  BATCH/gpu  : $BATCH → 有效 batch = $((NPROC * BATCH))"
 echo "  STOP_STEPS : $STOP_STEPS  （cosine horizon 固定 120000，不改）"
 echo "  CKPT_EVERY : $CKPT_EVERY  → 约 $((STOP_STEPS / CKPT_EVERY)) 个 ckpt"
 echo "  RESUME     : $RESUME  （0=首次启动 / 1=断点恢复）"
-echo "  LR         : ${LR:-（基线 0.00002）}   WARMUP: ${WARMUP:-（基线 0）}   TARGET: ${TARGET_SELECT:-（基线 uniform）}   DEPTH_W: ${DEPTH_W:-（yaml 值）}"
+echo "  LR         : ${LR:-（CFG_SRC 里的值，E6 yaml 为 1e-5）}   WARMUP: ${WARMUP:-（CFG_SRC 里的值）}   TARGET: ${TARGET_SELECT:-（CFG_SRC 里的值）}   DEPTH_W: ${DEPTH_W:-（CFG_SRC 里的值）}"
 if [ -n "$LR" ] || [ -n "$WARMUP" ] || [ -n "$TARGET_SELECT" ]; then
     warn "第二轮 override 生效中 —— 必须确认 OUT_DIR 是新的，不与第一轮混"
 fi

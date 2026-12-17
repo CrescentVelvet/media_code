@@ -109,7 +109,7 @@ def _make_depth_class(KC):
 
         def _render_and_compute_loss(self, gaussians, cameras, target_images):
             """与官方 model.py:943-978 同款，仅当深度监督开启时在末尾追加 depth loss。"""
-            from easydict import EasyDict as edict
+            import torch.nn.functional as F
             from src.model.gaussians import GaussianRenderer
             from src.model.sh_eval import _spherical_harmonics
 
@@ -132,8 +132,7 @@ def _make_depth_class(KC):
             loss_metrics = self.loss_computer(renderings, target_images, cam_info)
 
             with torch.autocast(device_type="cuda", enabled=False):
-                rand_dirs = torch.nn.functional.normalize(
-                    torch.randn_like(gaussians.xyz), p=2, dim=-1)
+                rand_dirs = F.normalize(torch.randn_like(gaussians.xyz), p=2, dim=-1)
                 opacity_random = _spherical_harmonics(
                     self.opacity_degree, rand_dirs, gaussians.opacity,
                 )
@@ -241,7 +240,43 @@ def _selfcheck(repo: str, cfg_path: str) -> int:
     if n_pose:
         print("❌ pose_regressor 未被排除")
         return 1
-    print(f"✅ 构造成功：外观分支 {len(m.state_dict())} 键（应为 229）")
+    _n_sd = len(m.state_dict())
+    print(f"✅ 构造成功：外观分支 {_n_sd} 键（perceptual=0.2 时 229；自检若 override 为 0 则 163，少的是 VGG19）")
+
+    # ⓪ 静态等价：weight=0 时走的是「官方 _render_and_compute_loss 原文 + 末尾可选 depth 块」。
+    #    把官方函数源码（去注释/空白、统一 F. 别名）作为子序列在覆盖版里逐行核对——
+    #    官方仓升级导致两边漂移时立刻报，比「文档里写 sanity check 必做」可靠。
+    import inspect
+    import re as _re
+    from src.model.model import TwoExpertModel
+
+    def _norm_src(fn):
+        out = []
+        _started = False   # 跳过多行 def 签名与 docstring，从函数体第一行开始比
+        for _line in inspect.getsource(fn).splitlines():
+            if not _started:
+                if _line.lstrip().startswith('"""'):
+                    _started = True
+                continue
+            _line = _re.sub(r"\s+#.*$", "", _line).replace("torch.nn.functional.", "F.").strip()
+            if _line:
+                out.append(_line)
+        return out
+
+    _off, _sub = _norm_src(TwoExpertModel._render_and_compute_loss), _norm_src(Model._render_and_compute_loss)
+    _it = iter(_sub)
+    _missing = None
+    for _l in _off:
+        if not any(_l == _s for _s in _it):
+            _missing = _l
+            break
+    _is_subseq = _missing is None
+    if not _is_subseq:
+        print(f"❌ 覆盖版 _render_and_compute_loss 与官方原文不一致（weight=0 的逐位等价前提被破坏）")
+        print(f"   首个未匹配的官方行：{_missing!r}")
+        return 1
+    print(f"✅ 静态等价：官方 _render_and_compute_loss 函数体 {len(_off)} 行均为覆盖版子序列"
+          f"（覆盖版 {len(_sub)} 行，多出的 {len(_sub) - len(_off)} 行 = import + depth 块）")
 
     # ① ray 数学：xyz = rayo + 2.5·rayd → recover == 2.5
     h = w = 448

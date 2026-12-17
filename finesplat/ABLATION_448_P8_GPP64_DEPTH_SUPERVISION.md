@@ -361,7 +361,10 @@ Hypersim 混合」后续臂，E6 本身不混。
 
 - **sanity check（必做）**：同一 batch 同一 seed，`depth_loss_weight=0` 时 D2 与 E3 同款代码
   路径的 loss、以及 depth logits 以外参数的梯度**逐位相同**；再跑 2 步 optimizer 后参数
-  **逐位相同**；C80K ckpt 在 `GaussianField` 增字段后仍能正常加载（验证新代码路径无副作用）。
+  **逐位相同**；C80K ckpt 在 `DepthSupervisedTwoExpert` 下正常加载（与 KC 同构、无新参数，12d 自检已验构造）。
+  **自动化现状**：12d 自检含「静态等价」——官方 `_render_and_compute_loss` 函数体逐行是覆盖版的
+  子序列（weight=0 时的逐位等价前提），每次 14/15 号开训前自动跑；loss/梯度/2 步参数的 GPU 逐位
+  对比仍需在冒烟时手动做一次（需 gsplat），未写成脚本。
 
 ---
 
