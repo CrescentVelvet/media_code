@@ -375,6 +375,9 @@ bash 22_convert_hypersim.sh
 #      python ../finesplat/82_check_scale_alignment.py --out ~/w00950754/dataset/Hypersim_e6_converted \
 #        --window-min 10 --window-max 30
 #      选定后把同值写进 E6 yaml 的 data.window_min_dist / window_max_dist（取消注释）
+#    ✅ 2026-12-17 决定：两种窗口都测过（40–75：d_n 中位 1.53 / 占比 0.20；10–30：2.10 / 0.09 但 p95 冲到
+#      1280 > max_dist），**E6 保持 40–75**，不启用 window_* 键；4 条 FAIL 轨迹（<1%）不处理。
+#      GT ≥ 0.95·max_dist 的像素已在 loss 中判无效（12d）。
 
 # ② json/report 有改动需重建时用（不重转 npy，秒级）
 HISI_B200_CONVERT_REPORT_ONLY=1 bash 22_convert_hypersim.sh

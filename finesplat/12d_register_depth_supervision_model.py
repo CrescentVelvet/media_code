@@ -69,7 +69,10 @@ def depth_supervision(dist_map, gt_depth, valid, max_dist):
     · NaN/Inf/≤0 像素一律无效；先 nan_to_num —— NaN×0 仍是 NaN，掩码挡不住。
     · mae_per_sample / delta1 为逐样本（B,），正式评测再按 scale_f 换回米。
     """
-    valid = valid.to(torch.bool) & torch.isfinite(gt_depth) & (gt_depth > 0)
+    # GT 落在 dist 可表示区间之外（≥0.95·max_dist）的像素判无效：dist=500·σ(logit) 上限 500，
+    # 这类像素若参与 L1，会把 logit 推向顶部饱和区且永远差一截（2026-12-17 黄区 82 号实测：
+    # 近静止窗口 p95 可达 1280；默认窗口最坏 493.5 已贴上限）。
+    valid = valid.to(torch.bool) & torch.isfinite(gt_depth) & (gt_depth > 0) & (gt_depth < 0.95 * max_dist)
     gt_depth = torch.nan_to_num(gt_depth, nan=0.0, posinf=0.0, neginf=0.0)
     abs_err = (dist_map - gt_depth).abs()
     n_valid = valid.sum(dim=tuple(range(1, valid.dim())))              # (B,)
@@ -301,13 +304,14 @@ def _selfcheck(repo: str, cfg_path: str) -> int:
     gt[0, 0, 0, 0, 0] = float("nan")
     gt[0, 0, 0, 0, 1] = 0.0
     gt[0, 1, 0, 3, 3] = 4.0
+    gt[0, 1, 0, 2, 2] = 600.0                                                   # ≥0.95·max_dist → 无效
     loss, mae, d1, n_valid = depth_supervision(dist_map, gt.squeeze(2), valid.squeeze(2), 500.0)
-    exp_loss = (1.0 / 30) / 500.0          # B=1：30 个有效像素（32−2），1 个像素错 1.0
-    ok2 = torch.isfinite(loss) and abs(loss.item() - exp_loss) < 1e-9 and n_valid.tolist() == [30]
+    exp_loss = (1.0 / 29) / 500.0          # B=1：29 个有效像素（32−3：NaN、0、超上限），1 个像素错 1.0
+    ok2 = torch.isfinite(loss) and abs(loss.item() - exp_loss) < 1e-9 and n_valid.tolist() == [29]
     print(f"  depth_loss={loss.item():.8f}（期望 {exp_loss:.8f}） n_valid={n_valid.tolist()} "
           f"mae={mae.tolist()} delta1={d1.tolist()}")
     # float32 精度 ~1e-7，容差放 1e-5
-    ok2 = ok2 and abs(mae[0].item() - 1.0 / 30) < 1e-5 and abs(d1[0].item() - 29.0 / 30) < 1e-5
+    ok2 = ok2 and abs(mae[0].item() - 1.0 / 29) < 1e-5 and abs(d1[0].item() - 28.0 / 29) < 1e-5
     if not ok2:
         print("❌ depth loss 数值/掩码口径不对")
         return 1
