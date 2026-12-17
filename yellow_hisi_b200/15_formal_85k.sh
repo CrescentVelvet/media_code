@@ -251,9 +251,16 @@ ok "八个补丁标记在位（含 nan_guard / 梯度有限性 / >= 停止 / EMA
 # ── VGG19
 MAT="$REPO_2X/pretrained_weights/imagenet-vgg-verydeep-19.mat"
 NO_PERC=0
-if [ -f "$MAT" ] && [ "$(stat -c %s "$MAT" 2>/dev/null || echo 0)" -gt 100000000 ]; then
-    ok "VGG19 权重在位"
+# 2026-12-17：仓内缺失/不完整时，从 dataset/ 的手动副本自动复制（黄区直连 vlfeat.org 极慢）
+if _m="$(hq_ensure_vgg19 "$REPO_2X")"; then
+    MAT="$_m"
+    ok "VGG19 权重在位 ($(( $(stat -c %s "$MAT") / 1024 / 1024 )) MiB)"
+elif [ -f "$MAT" ] && [ "$(stat -c %s "$MAT" 2>/dev/null || echo 0)" -gt 100000000 ]; then
+    ok "VGG19 权重在位（<500MB，疑似不完整；若 loadmat 报错请重下）"
 else
+    warn "仓内无完整 VGG19，且 ${HISI_B200_VGG19_SRC:-$HISI_B200_STAGE_SRC} 下也无手动副本"
+fi
+if ! [ -f "$MAT" ] || ! [ "$(stat -c %s "$MAT" 2>/dev/null || echo 0)" -gt 100000000 ]; then
     if [ "${HISI_B200_NO_PERCEPTUAL:-0}" = "1" ]; then
         warn "HISI_B200_NO_PERCEPTUAL=1 → perceptual_loss_weight=0（**偏离官方 0.2，报告必须写明**）"
         NO_PERC=1

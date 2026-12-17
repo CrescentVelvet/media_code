@@ -454,6 +454,10 @@ MAT_URL="https://www.vlfeat.org/matconvnet/models/imagenet-vgg-verydeep-19.mat"
 #    于是 PATCH_ONLY 时仍跑 `python - "$MAT"` → 黄区无 `python`（只有 python3）
 #    → 「python: command not found」→ 误报「VGG19 .mat 校验失败」。
 _VGG_SKIP=0
+# 2026-12-17：优先用仓内已有或 dataset/ 下的手动副本，避免再去 vlfeat.org 慢速下载
+if _m="$(hq_ensure_vgg19 "$REPO_2X")"; then
+    ok "VGG19 .mat 已落位 $MAT（仓内已有，或已从 ${HISI_B200_VGG19_SRC:-$HISI_B200_STAGE_SRC} 复制）"
+fi
 if [ "${PATCH_ONLY:-0}" = "1" ]; then
     warn "PATCH_ONLY=1 → 跳过 VGG19 整段（10 号并行模式；05_p_stage 已归位则无需重下）"
     _VGG_SKIP=1

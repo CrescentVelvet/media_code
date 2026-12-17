@@ -207,6 +207,11 @@ ok "四个补丁在位"
 # ── VGG19 权重（perceptual_loss_weight=0.2 的隐式依赖，11 号已预置）
 MAT="$REPO_2X/pretrained_weights/imagenet-vgg-verydeep-19.mat"
 NO_PERC=0
+# 2026-12-17：仓内缺失/不完整时，从 dataset/ 的手动副本自动复制（黄区直连 vlfeat.org 极慢）
+if _m="$(hq_ensure_vgg19 "$REPO_2X")"; then
+    MAT="$_m"
+    ok "VGG19 权重在位 ($(( $(stat -c %s "$MAT") / 1024 / 1024 )) MiB)"
+fi
 if [ -f "$MAT" ]; then
     _msz=$(stat -c %s "$MAT" 2>/dev/null || echo 0)
     if [ "$_msz" -gt 100000000 ]; then

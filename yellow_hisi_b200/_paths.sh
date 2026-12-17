@@ -59,4 +59,26 @@ export HISI_B200_GSPLAT_SRC="${HISI_B200_GSPLAT_SRC:-$HISI_B200_CODE_ROOT/_src/g
 #     非绝对路径会拼到「清单文件所在目录」下）。
 export HISI_B200_DATA_LIST="${HISI_B200_DATA_LIST:-$(dirname "$HISI_B200_CODE_ROOT")/dl3dv_960_fs/dl3dv_train.txt}"
 
+# hq_ensure_vgg19 <2Xplat 仓根> —— VGG19 .mat 落位（11/14/15 号共用）。
+#   仓内 pretrained_weights/imagenet-vgg-verydeep-19.mat 完整（>500MB，官方 534,904,783 字节）→ 直接用；
+#   否则从**手动下载目录**复制：$HISI_B200_VGG19_SRC 或 $HISI_B200_STAGE_SRC（默认 ~/w00950754/dataset）。
+#   2026-12-17 峰哥实测黄区直连 vlfeat.org 极慢，改为手动下载放到 dataset 目录；这里自动归位。
+#   两处都没有 → 返回 1，由调用方决定下载/报错。成功时把仓内路径打到 stdout。
+hq_ensure_vgg19() {
+    local repo="$1"
+    local mat="$repo/pretrained_weights/imagenet-vgg-verydeep-19.mat"
+    local staged="${HISI_B200_VGG19_SRC:-$HISI_B200_STAGE_SRC/imagenet-vgg-verydeep-19.mat}"
+    local sz ssz
+    sz=$(stat -c %s "$mat" 2>/dev/null || echo 0)
+    if [ "${sz:-0}" -gt 500000000 ]; then printf '%s\n' "$mat"; return 0; fi
+    ssz=$(stat -c %s "$staged" 2>/dev/null || echo 0)
+    if [ "${ssz:-0}" -gt 500000000 ]; then
+        mkdir -p "$(dirname "$mat")" || return 1
+        rm -f "$mat"      # 可能是上次 wget 挂掉留下的坏文件
+        cp "$staged" "$mat" || return 1
+        printf '%s\n' "$mat"; return 0
+    fi
+    return 1
+}
+
 unset _HISI_ROOT
