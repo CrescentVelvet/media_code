@@ -368,6 +368,13 @@ git pull                     # 拉到 finesplat/81、82 + 22 号薄壳
 #    IO 重活，预计 15-30 分钟；脚本启动时自动 cp 快照到 logs/ 防边读边改）
 bash 22_convert_hypersim.sh
 # 贴回 82 号的 VERDICT 汇总段（尺度 worst 值 + 视差 med/max + 近静止候选）
+#    🔴 82 号主判据（2026-12-17 改）= d_n<1 占比（≥0.9 FAIL / ≥0.5 WARN）；旧 p5/p95 只作参考。
+#    黄区首跑实测：位置极差 med 8.9 m（40–75 帧窗口基线 ≈9 m）→ d_n 整体偏低，属 §3.3 已知风险。
+#    处置顺序：先按现窗口冒烟看 depth_mae_m 是否下降；不降再缩短窗口：
+#      窗口只是训练期采样参数，不影响 81 的 json/npy → 直接用 82 复验（秒级）：
+#      python ../finesplat/82_check_scale_alignment.py --out ~/w00950754/dataset/Hypersim_e6_converted \
+#        --window-min 10 --window-max 30
+#      选定后把同值写进 E6 yaml 的 data.window_min_dist / window_max_dist（取消注释）
 
 # ② json/report 有改动需重建时用（不重转 npy，秒级）
 HISI_B200_CONVERT_REPORT_ONLY=1 bash 22_convert_hypersim.sh

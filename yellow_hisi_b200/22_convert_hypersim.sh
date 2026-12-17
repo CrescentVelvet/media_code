@@ -72,7 +72,10 @@ echo "▶ 步骤 1/2: 81 转换（hdf5→npy + json + split_report.csv）"
 python "$PY_CONVERT" --dataset-root "$HYPERSIM_DIR" --out "$OUT_DIR" $EXTRA || die "81 转换失败"
 
 echo "▶ 步骤 2/2: 82 尺度验收 + 视差审计"
-python "$PY_CHECK" --out "$OUT_DIR"
+WIN_ARGS=""
+[ -n "${HISI_B200_WINDOW_MIN:-}" ] && WIN_ARGS="$WIN_ARGS --window-min $HISI_B200_WINDOW_MIN"
+[ -n "${HISI_B200_WINDOW_MAX:-}" ] && WIN_ARGS="$WIN_ARGS --window-max $HISI_B200_WINDOW_MAX"
+python "$PY_CHECK" --out "$OUT_DIR" $WIN_ARGS
 rc=$?
 
 echo ""

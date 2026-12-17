@@ -300,6 +300,8 @@ apply_patch "2xplat_exp448_loadckpt.patch" \
 apply_patch "2xplat_exp448_depth_supervision.patch" \
     "src/datasets/dynamic_dataset.py" "[exp448-depth] E6 深度监督：仅 data.depth_mode=on" \
     "src/commands/train.py" "[exp448-depth] E6 深度监督三键透传"
+apply_patch "2xplat_exp448_window_cfg.patch" \
+    "src/datasets/dynamic_dataset.py" "[exp448-window] E6 §3.3 退路"
 
 # 🔴 [2026-12-11 审查项 1/2/3/6] 非有限值守卫。
 #   ⚠️ **必须最后打**：它改的 `clip_and_step` 与训练循环是其它补丁之后才稳定的锚点。

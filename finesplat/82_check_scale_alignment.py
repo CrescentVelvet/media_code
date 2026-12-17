@@ -6,15 +6,15 @@
 验收口径：
   - 尺度（§3.3）：运行时 `translation_scale = 1/(scene_scale × max|t|)`（2Xplat
     dataset_utils.py:140，scene_scale=1）。归一化 GT 深度 = 原始深度 × scale_f。
-    **dist 可用区间判据：norm_p5 > 0.2（防 sigmoid 贴 0 饱和）且 norm_p95 < 100**
-    （sigmoid ≤0.2 余量）。窗口模拟：按训练采样口径（dist∈[40,75] 连续窗口、
-    input 10 帧均匀取样，dynamic_dataset.py:24-32/151-183）逐窗口算 scale_f，
-    取 min/max 得最坏 p5 / 最坏 p95。
+    **主判据（2026-12-17 黄区实测后改）：d_n<1 的有效像素占比**（d_n=深度×scale_f；
+    d_n<1 ⇒ logit<−6.2 ⇒ σ′<中段的 1/100，深度 loss 学得慢）。≥0.9 FAIL / ≥0.5 WARN。
+    旧判据 norm_p5>0.2 / norm_p95<100 降为参考打印。窗口模拟：按训练采样口径
+    （帧距 [window_min, window_max] 连续窗口、input 10 帧均匀取样）逐窗口算 scale_f。
   - 视差（DEPTH_EXPERIMENT §3.2 同款思路，判定 RGB 稀释风险）：Hypersim 世界系
     各场景任意朝向，全局 yaw 无定义——改用**位置极差**（max 两两距离）+
     **forward 向量视角极差**（max 两两夹角，OpenCV z 轴=forward）。
   - 深度抽查：每轨迹抽 2 帧 npy，valid 占比>0 且 p50 与 81 报告容差比对。
-判定：FAIL（任一轨迹越界）/ WARN（越界 1.2 倍余量内或抽查异常）/ PASS。
+判定：FAIL（某轨迹 d_n<1 占比 ≥0.9）/ WARN（≥0.5、p95 顶部饱和或抽查异常）/ PASS。
 exit code：FAIL 时 1，否则 0（与 84 号一致）。
 
 用法：
@@ -116,7 +116,10 @@ def check_track(json_path, rep_row, rng, n_windows):
     norm_p5_min = p5 * sf_min if p5 is not None else None
     norm_p95_max = p95 * sf_max if p95 is not None else None
 
-    # 深度抽查：2 帧 npy
+    # 深度抽查：2 帧 npy；同时算 d_n<1 占比（§3.3 主指标，2026-12-17 黄区实测后改）
+    #   d_n = 深度 × scale_f；取窗口 scale_f 的几何中点作「典型窗口」，占比 = 有效像素中 d_n<1 的比例。
+    #   d_n<1 ⇒ logit<−6.2 ⇒ σ′<0.002（中段的 1/100），深度 loss 在这些像素上学得慢。
+    dn_lt1_fracs = []
     audit = "OK"
     try:
         picks = rng.choice(len(frames), size=min(2, len(frames)), replace=False)
@@ -126,6 +129,8 @@ def check_track(json_path, rep_row, rng, n_windows):
             if not v.any():
                 audit = "帧全无效"
                 break
+            sf_geo = float(np.sqrt(max(sf_min, 1e-9) * max(sf_max, 1e-9)))
+            dn_lt1_fracs.append(float((d[v].astype(np.float32) * sf_geo < 1.0).mean()))
             if p95 is not None:
                 med = float(np.median(d[v].astype(np.float32)))
                 p50 = _f("depth_p50")
@@ -135,16 +140,26 @@ def check_track(json_path, rep_row, rng, n_windows):
     except Exception as e:  # noqa: BLE001 - 审计脚本不挑剔
         audit = f"读取异常: {type(e).__name__}"
 
-    # 判定
-    if norm_p5_min is None or norm_p95_max is None:
-        verdict = "WARN"
-        reason = "report-only 模式无深度分位"
-    elif norm_p5_min < P5_MIN or norm_p95_max > P95_MAX:
+    dn_lt1 = float(np.mean(dn_lt1_fracs)) if dn_lt1_fracs else None
+    norm_p50 = (_f("depth_p50") or 0) * float(np.sqrt(max(sf_min, 1e-9) * max(sf_max, 1e-9))) \
+        if _f("depth_p50") is not None else None
+
+    # 判定（2026-12-17 改）：主判据 = d_n<1 占比（sigmoid 低斜率区）。
+    #   旧判据 p5>0.2 / p95<100 对 Hypersim 这种宽基线数据几乎必 FAIL 且区分不了真实风险，降为参考。
+    #   ≥0.9 → FAIL（几乎全部像素在低斜率区，深度 loss 基本学不动，先缩短窗口）；
+    #   ≥0.5 → WARN（主体在低斜率区，可跑但预期收敛慢，冒烟重点看 depth_mae_m 下降速度）。
+    if dn_lt1 is not None and dn_lt1 >= 0.9:
         verdict = "FAIL"
-        reason = f"norm_p5_min={norm_p5_min:.3f}（>0.2）/ norm_p95_max={norm_p95_max:.1f}（<100）越界"
-    elif norm_p5_min < P5_MIN * MARGIN or norm_p95_max > P95_MAX / MARGIN:
+        reason = f"d_n<1 占比 {dn_lt1:.2f}（≥0.9，几乎全在 sigmoid 低斜率区）"
+    elif dn_lt1 is not None and dn_lt1 >= 0.5:
         verdict = "WARN"
-        reason = f"norm_p5_min={norm_p5_min:.3f} / norm_p95_max={norm_p95_max:.1f} 在余量带内"
+        reason = f"d_n<1 占比 {dn_lt1:.2f}（0.5–0.9，主体在低斜率区，预期收敛慢）"
+    elif norm_p5_min is None or norm_p95_max is None:
+        verdict = "WARN"
+        reason = "report-only 模式无深度分位（主判据 d_n<1 占比已由抽查帧算出）"
+    elif norm_p95_max is not None and norm_p95_max > 490:
+        verdict = "WARN"
+        reason = f"norm_p95_max={norm_p95_max:.1f} 接近 max_dist=500（近静止窗口，顶部饱和）"
     else:
         verdict = "PASS"
         reason = ""
@@ -160,6 +175,8 @@ def check_track(json_path, rep_row, rng, n_windows):
         "depth_p5": p5, "depth_p50": _f("depth_p50"), "depth_p95": p95,
         "norm_p5_min": None if norm_p5_min is None else round(norm_p5_min, 4),
         "norm_p95_max": None if norm_p95_max is None else round(norm_p95_max, 4),
+        "norm_p50": None if norm_p50 is None else round(norm_p50, 4),
+        "dn_lt1_frac": None if dn_lt1 is None else round(dn_lt1, 4),
         "pos_range_m": round(pos_range, 3),
         "fwd_angle_deg": round(fwd_angle, 2),
         "depth_audit": audit, "verdict": verdict, "reason": reason,
@@ -167,13 +184,20 @@ def check_track(json_path, rep_row, rng, n_windows):
 
 
 def main():
+    global MIN_DIST, MAX_DIST
     ap = argparse.ArgumentParser(description="E6 §3.3 尺度验收 + 视差审计")
     ap.add_argument("--out", required=True, help="81 号输出根目录")
     ap.add_argument("--windows", type=int, default=30, help="每轨迹窗口模拟数")
     ap.add_argument("--seed", type=int, default=777)
+    ap.add_argument("--window-min", type=int, default=MIN_DIST,
+                    help="训练窗口帧距下界（须与 yaml data.window_min_dist 一致；默认 40）")
+    ap.add_argument("--window-max", type=int, default=MAX_DIST,
+                    help="训练窗口帧距上界（须与 yaml data.window_max_dist 一致；默认 75）")
     args = ap.parse_args()
+    MIN_DIST, MAX_DIST = args.window_min, args.window_max
 
     log("🧪 82_check_scale_alignment — 尺度验收 + 视差审计（E6 §3.3）")
+    log(f"  窗口模拟：帧距 [{MIN_DIST}, {MAX_DIST}]（须与训练 yaml 一致；缩短窗口用 --window-min/--window-max 复验）")
     head = _git_head()
     if head:
         log(f"  HEAD: {head}")
@@ -197,7 +221,7 @@ def main():
 
     cols = ["scene", "cam", "split", "n_frames", "max_abs_t_full", "scale_f_full",
             "win_sf_min", "win_sf_max", "depth_p5", "depth_p50", "depth_p95",
-            "norm_p5_min", "norm_p95_max", "pos_range_m", "fwd_angle_deg",
+            "norm_p5_min", "norm_p50", "norm_p95_max", "dn_lt1_frac", "pos_range_m", "fwd_angle_deg",
             "depth_audit", "verdict", "reason"]
     out_csv = os.path.join(args.out, "scale_report.csv")
     with open(out_csv, "w", encoding="utf-8", newline="\n") as f:
@@ -217,7 +241,11 @@ def main():
     log("─" * 78)
     log(f"📊 VERDICT: {'FAIL' if n_fail else 'WARN' if n_warn else 'PASS'} "
         f"（{n_pass}/{len(rows)} PASS +{n_warn}WARN -{n_fail}FAIL）")
-    log(f"    尺度（§3.3 判据 p5>0.2 / p95<100）：worst norm_p5_min="
+    _dn = sorted(r["dn_lt1_frac"] for r in rows if r["dn_lt1_frac"] is not None)
+    _p50 = sorted(r["norm_p50"] for r in rows if r["norm_p50"] is not None)
+    log(f"    尺度主指标：d_n<1 占比 med={_dn[len(_dn)//2]:.2f} / max={_dn[-1]:.2f}；"
+        f"d_n 中位 med={_p50[len(_p50)//2]:.2f}（§3.3：<1 即 sigmoid 低斜率区）")
+    log(f"    参考（旧判据 p5>0.2 / p95<100，不再判定）：worst norm_p5_min="
         f"{min(r['norm_p5_min'] or 9e9 for r in rows):.3f}，worst norm_p95_max="
         f"{max(r['norm_p95_max'] or 0 for r in rows):.1f}")
     log(f"    视差：位置极差 med={med(pos):.2f}m / max={pos[-1]:.2f}m；"
@@ -227,7 +255,8 @@ def main():
             f"RGB 稀释风险示例 {[r['scene'] for r in static[:5]]}")
     if n_fail:
         log(f"    ❌ FAIL 轨迹 {[ (r['scene'], r['reason']) for r in rows if r['verdict']=='FAIL'][:5]}")
-        log("    → 退路（§9）：调 S1 预平移基准；不得改 max_dist（破坏暖启）")
+        log("    → 退路（§3.3/§9）：缩短训练窗口——yaml 加 data.window_min_dist/window_max_dist，"
+            "再用 --window-min/--window-max 复验本脚本；不得改 max_dist / 归一化（破坏暖启）")
     log(f"    📄 报告: {out_csv}")
     log("─" * 78)
     sys.exit(1 if n_fail else 0)

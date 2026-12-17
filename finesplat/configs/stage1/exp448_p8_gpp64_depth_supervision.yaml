@@ -143,6 +143,12 @@ data:
   # ---- E6 深度监督（数据侧；补丁 [exp448-depth] 读此键，off 时 dataset 行为与原版逐键相同）----
   # ⚠️ 机制变量：改值 = 新实验，必须换 OUT_DIR。
   depth_mode: "on"          # on：输入视角加载 GT 深度（json 的 depth_path，npy 米制）
+  # ---- 窗口帧距（§3.3 退路；补丁 [exp448-window] 读）----
+  # 缺键 = 原表 (40, 75)。Hypersim 基线 ≈9 m 时 d_n 落到 sigmoid 低斜率区；
+  # 若 82 号报 d_n<1 占比高，缩短窗口（例 10–30）再跑 22 号复验，并在此处同步改。
+  # ⚠️ 改窗口 = 改变输入视角分布（偏离 E3 配方），报告必须写明。
+  # window_min_dist: 40
+  # window_max_dist: 75
   seed: 777
   resize_h: 448
   resize_w: 448

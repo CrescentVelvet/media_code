@@ -234,7 +234,8 @@ done
 # E6 数据侧补丁（两处标记）；只在 ENTRY=depth 时硬要求，E3/E5/E7 链路不受影响
 if [ "${HISI_B200_ENTRY:-}" = "depth" ]; then
     for _pair in "src/datasets/dynamic_dataset.py|[exp448-depth] E6 深度监督：仅 data.depth_mode=on|深度加载" \
-                 "src/commands/train.py|[exp448-depth] E6 深度监督三键透传|深度透传"; do
+                 "src/commands/train.py|[exp448-depth] E6 深度监督三键透传|深度透传" \
+                 "src/datasets/dynamic_dataset.py|[exp448-window] E6 §3.3 退路|窗口可配置"; do
         _f="${_pair%%|*}"; _rest="${_pair#*|}"; _m="${_rest%%|*}"; _label="${_rest#*|}"
         grep -qF "$_m" "$REPO_2X/$_f" 2>/dev/null \
             || die "补丁未打：$_label（$_f）。重跑 11（2xplat_exp448_depth_supervision.patch）"

@@ -1,0 +1,20 @@
+diff --git a/src/datasets/dynamic_dataset.py b/src/datasets/dynamic_dataset.py
+index 3264165..a588e16 100644
+--- a/src/datasets/dynamic_dataset.py
++++ b/src/datasets/dynamic_dataset.py
+@@ -230,6 +230,15 @@ class DynamicInputDataset(BaseDataset):
+         uniform_every = self.config.data.get("target_uniform_every", 8)
+ 
+         min_dist, max_dist = _frame_dist_bounds(num_views_to_input)
++        # [exp448-window] E6 §3.3 退路（2026-12-17）：允许 yaml 覆盖窗口帧距
++        # （data.window_min_dist / data.window_max_dist）。缺键 = 原表，E3/E5/E7 行为不变。
++        # 动机：Hypersim 相机约 0.15 m/帧，40–75 帧窗口基线 ≈ 9 m，归一化深度 d_n = 深度/基线
++        # 落到 0.05–1（sigmoid 低斜率区，σ′ 只有中段的 1/50–1/1000）；缩短窗口可直接抬高 d_n。
++        _wmin = self.config.data.get("window_min_dist", None)
++        _wmax = self.config.data.get("window_max_dist", None)
++        if _wmin is not None or _wmax is not None:
++            min_dist = int(_wmin) if _wmin is not None else min_dist
++            max_dist = int(_wmax) if _wmax is not None else max_dist
+         min_dist = min(min_dist, len(frames) - 1)
+         max_dist = min(max_dist, len(frames) - 1)
+         assert min_dist <= max_dist
