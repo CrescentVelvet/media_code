@@ -234,9 +234,9 @@ SYS_KEYS = ["lr", "iter_s"]
 #     alpha_sat         |α-0.5|.mean()（**越大越接近二值化**，E7 核心判据）
 #   ⚠️ `parse()` 用 `_KV.findall` **动态收所有 `键: 值`**（`:90`），所以数据早就在
 #   rows 里了，缺的只是「绘图没把它们列进 panels」——不是解析问题。
-#   ⚠️ 三键**并成第三栏**（峰哥 2026-12-17 定：与 loss/psnr 上下三栏对齐着看），
-#   不单独出图。量纲不同（dense_loss 是 loss 项、mean/sat 是 α 统计量）但同属
-#   alpha 语义，放一栏便于对照趋势；要看细节用 --csv 导出的数值。
+#   ⚠️ 三键**拆两栏**（stat 一栏 mean/sat、dense_loss 独立一栏）——共享 y 轴时
+#   autoscale 被 mean≈1 撑满 [0,1.05]，dense_loss 的 0.001 量级波动被压扁
+#   （2026-12-17 峰哥实测发现的绘图误读）。要看绝对数值用 --csv 导出。
 ALPHA_LOSS_KEYS = ["alpha_dense_loss"]
 ALPHA_STAT_KEYS = ["alpha_mean", "alpha_sat"]
 
@@ -403,14 +403,24 @@ def main():
             _miss = [k for k in (ALPHA_LOSS_KEYS + ALPHA_STAT_KEYS) if k not in _has]
             if _miss:
                 print(f"ℹ️  alpha 键缺失（跳过）：{_miss}")
-            # 三键并成**一栏**（第三栏），与 loss / psnr 上下对齐。
+            # 🔴 2026-12-17 修订：三键**拆两栏**，不再共享 y 轴。
+            #    共享轴 autoscale 会被 alpha_mean(≈1)/alpha_sat(≈0.5) 撑到 [0,1.05]，
+            #    alpha_dense_loss（0.001–0.0025 量级）被压成贴 x 轴的线 ——
+            #    峰哥实测疑问「图上恒 0.0 是数据还是绘图问题？」证实为**绘图问题**。
+            #    dense_loss 独立成栏后 autoscale 独立作用，0.001 量级波动可见。
             # 🔴 标题**只用 ASCII**：matplotlib 默认字体不含中文，实测「更二值化」
             #    与箭头渲染成方框（豆腐块）。同理不用 →/↑。
-            panels.append(([k for k in (ALPHA_LOSS_KEYS + ALPHA_STAT_KEYS)
-                            if k in _has],
-                           "alpha  (dense_loss lower=better / mean->1 / sat up)",
-                           False))
-            print(f"✅ alpha 栏已加（第三栏，{sorted(_has)}）")
+            _stat = [k for k in ALPHA_STAT_KEYS if k in _has]
+            _loss = [k for k in ALPHA_LOSS_KEYS if k in _has]
+            if _stat:
+                panels.append((_stat,
+                               "alpha stat  (mean->1 / sat up, binary=0.5)",
+                               False))
+            if _loss:
+                panels.append((_loss,
+                               "alpha dense loss  (lower=better, own scale)",
+                               False))
+            print(f"✅ alpha 栏已加（拆两栏：stat={_stat} loss={_loss}）")
 
     n_plot = len(panels)
     fig, axes = plt.subplots(n_plot, 1, figsize=(13, 4.0 * n_plot))
