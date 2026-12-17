@@ -398,6 +398,7 @@ HISI_B200_TARGET_SELECT=random bash 13_gate_checks.sh
 #    🔴 看日志里的 🧪 [E6 grad] 行：ratio = ‖∂depth_loss/∂dist‖ / ‖∂l2_loss/∂dist‖（weight=1 口径）
 #       按方案 §3.2 取让两者同量级（ratio≈1，或 0.1–1）的 HISI_B200_DEPTH_W，记入 EXPERIMENTS.md
 #    ⚠️ 看 step 1 的 lr ≈ 0、step 2000 ≈ 1e-5（方案 §6 验证点；否则 reset_training_state 未生效，停下）
+#    ⚠️ opacity_bias 保持 +4（方案 §12）：step 0 的 alpha_mean/alpha_sat 应与 E3 C80K 一致，不一致 = 暖启被扰动
 HISI_B200_DATA_LIST=~/w00950754/dataset/Hypersim_e6_converted/lists/train.txt \
 HISI_B200_GPUS=4,5 HISI_B200_ENTRY=depth \
 HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
