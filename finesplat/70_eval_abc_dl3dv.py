@@ -608,6 +608,29 @@ def build_model(repo: str, cfg_path: str, ckpt_path: str, in_res: int,
             if k.startswith(("image_tokenizer.", "gaussian_decoder.", "stage1."))]
     if crit:
         raise RuntimeError(f"关键权重缺失 {len(crit)} 个（前 5）：{crit[:5]}")
+
+    # 🔴 ABC_OPACITY_HIST=1（2026-12-17 E7 专项）：捕获**高斯级** σ 分布。
+    #    背景：E7 微调 60K 后 alpha_mean≈1.0 / alpha_sat≈0.5 / alpha_dense_loss≈0
+    #    三指标全程水平——像素级 α（compositing 累积覆盖率）从 C80K 起点就饱和；
+    #    但 α_pixel 是累积量（多个半透明 σ 堆叠同样出 α≈1），lazy 解若存在只能
+    #    藏在**高斯级 σ**（单个 opacity logit），像素级监控不可见。
+    #    GaussianField.opacity 存原始 logits（含 bias，inference 下也保留，
+    #    model.py:571-578；precompute 才是 None），hook `_render_target_views`
+    #    即可捕获；统计挂 model._op_hist，eval 尾部汇总打印。
+    if os.environ.get("ABC_OPACITY_HIST", "0") == "1":
+        model._op_hist = []
+        _orig_rtv = model._render_target_views
+
+        def _capture_rtv(gaussians, *args, **kwargs):
+            op = getattr(gaussians, "opacity", None)
+            if op is not None:
+                model._op_hist.append(op.detach())
+            return _orig_rtv(gaussians, *args, **kwargs)
+
+        model._render_target_views = _capture_rtv
+        log("    📊 ABC_OPACITY_HIST=1：捕获高斯级 σ（hook _render_target_views，"
+            "eval 尾部汇总）")
+
     return model, cfg, {"missing": n_miss, "unexpected": n_unexp,
                         "missing_by_mod": {m: len(v) for m, v in _miss_by_mod.items()}}
 
@@ -1168,6 +1191,30 @@ def main() -> int:
                     f"({len(ok_s)}/{len(per_scene)} 场景)")
             else:
                 log(f"    {mode:8s} ❌ 全部场景失败")
+
+        # ── 高斯级 σ 分布汇总（ABC_OPACITY_HIST=1 时捕获；2026-12-17 E7 病灶定位）──
+        _op_hist = getattr(model, "_op_hist", None)
+        if _op_hist:
+            _sig = torch.cat([x.flatten().float() for x in _op_hist]).sigmoid()
+            _n = _sig.numel()
+            _lo = float((_sig < 0.1).float().mean())
+            _mid = float(((_sig >= 0.1) & (_sig <= 0.9)).float().mean())
+            _hi = float((_sig > 0.9).float().mean())
+            _hist = torch.histc(_sig, bins=10, min=0.0, max=1.0)
+            log("    📊 高斯级 σ=sigmoid(opacity) 分布（E7 病灶定位；"
+                "N 为全部场景×全部视角的高斯总数）：")
+            log(f"       N={_n}  mean={float(_sig.mean()):.4f}  "
+                f"σ<0.1 {_lo:.1%} / 中间态(0.1~0.9) {_mid:.1%} / σ>0.9 {_hi:.1%}")
+            log(f"       10 桶直方图: {[int(x) for x in _hist.tolist()]}")
+            if _mid < 0.05:
+                log("       → 中间态 <5%：σ 已两极分化，C80K 解本就是稀疏不透明表面，")
+                log("         「lazy 病灶」在高斯级不成立——像素级饱和是真饱和，E7 无病灶")
+            elif _mid > 0.20:
+                log("       → 中间态 >20%：lazy 解在高斯级坐实（半透明 σ 堆叠出饱和 α），")
+                log("         alpha_dense_loss 打在错误层面——E7 变体应直接推高斯 σ（|1−σ| 或 bimodal 正则）")
+            else:
+                log("       → 中间态 5–20%：边界区，结合训练曲线与 E3 C80K 对比判读")
+
         # 🔴 2026-12-12 强化清理（峰哥观察：5K/10K 排在 40K 之后才出错）。
         #    原来只有 `del model` + `empty_cache()` —— 但：
         #      · `cfg` 是 EasyDict，可能被模型/回调持有引用

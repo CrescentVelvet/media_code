@@ -415,6 +415,19 @@ PLOT_ALPHA=1 \
   bash 16_plot_curve.sh
 ABC_CKPT_DIR=~/w00950754/model/exp448_alpha_bg/4gpu_b2/ckpt_formal \
 ABC_STEPS=10000,40000,80000,120000 bash 17_eval_abc.sh
+
+# ④ 高斯级 σ 分布验证（E7 病灶定位，2026-12-17 新增；方案 §13）
+#    背景：60K 后 alpha_mean≈1.0/alpha_sat≈0.5/alpha_dense_loss≈0 三指标全程水平
+#    —— 像素级 α（累积覆盖）从 C80K 起点就饱和；但 lazy 解可能藏在**高斯级 σ**
+#    （半透明 σ 堆叠同样出饱和 α，像素级监控不可见）。70 号加开关捕获 σ 分布：
+ABC_CKPT_DIR=~/w00950754/model/exp448_alpha_bg/4gpu_b2/ckpt_formal \
+ABC_STEPS=60000 ABC_OPACITY_HIST=1 bash 17_eval_abc.sh
+#    再对 E3 C80K ckpt 跑一次——病灶是「起点存量」还是「E7 训出来的」，两边对比：
+ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal \
+ABC_STEPS=80000 ABC_OPACITY_HIST=1 bash 17_eval_abc.sh
+#    判定树（输出尾部自动判读）：中间态 <5% → σ 已两极分化、无病灶，E7 归档
+#    「机制无可整改对象」负结果；>20% → lazy 解在高斯级坐实，E7 变体应直接推
+#    高斯 σ（|1−σ| 或 bimodal 正则，与同事对齐后再改）；5–20% 边界区结合曲线判读。
 ```
 
 ### 导出评测 ckpt（20 号：只留 EMA 的瘦身 pt，下载回本机评测）
