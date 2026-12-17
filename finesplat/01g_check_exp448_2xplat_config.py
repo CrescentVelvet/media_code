@@ -557,12 +557,18 @@ def main() -> int:
                 c.ok(True, "data_path 为空（仓库基线，override 通道给值；"
                            "depth_path 抽查在 14/15 号内嵌 01g 对运行时 yaml 做）")
             else:
+                # ⚠️ 清单行可能是相对路径（81 号写 ../jsons/x.json），基准 = 清单所在目录，
+                #    与 2Xplat `_load_scene_paths` / 13 号门 3 同款；直接 open 会按 cwd 找而失败
+                #    （2026-12-17 黄区冒烟踩到）。
+                import os as _os0
+                _lp_dir = _os0.path.dirname(_os0.path.abspath(_lp))
                 try:
                     with open(_lp, encoding="utf-8") as _f:
                         for _line in _f:
                             _line = _line.strip()
                             if _line and not _line.startswith("#"):
-                                _first = _line
+                                _first = _line if _os0.path.isabs(_line) \
+                                    else _os0.path.normpath(_os0.path.join(_lp_dir, _line))
                                 break
                 except Exception as _e:
                     c.ok(False, f"读数据清单失败：{_lp!r}（{_e}）")
