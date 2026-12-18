@@ -151,6 +151,8 @@ def main():
         fig, axes = plt.subplots(nrows, ncols, figsize=(3.0 * ncols, 2.7 * nrows), squeeze=False,
                                  constrained_layout=True)
         for li, l in enumerate(labels):
+            # 第一个 ckpt（B = 初始权重）即「训练前」baseline：行标签写明，对照在行方向（B 行 vs D 行）
+            _row_tag = f"{l} = baseline (before)" if li == 0 else f"{l} (after)"
             for ri, kind in enumerate(("input", "target")):
                 p = results[ji][l][kind]
                 r = 2 * li + ri
@@ -158,7 +160,7 @@ def main():
                 pr_d = np.ma.masked_where(~p["valid"], p["pred_depth"])
                 err = np.ma.masked_where(~p["valid"], np.abs(p["pred_depth"] - p["gt_depth"]))
                 axes[r, 0].imshow(p["gt_rgb"]); axes[r, 0].set_ylabel(
-                    f"{l}\n{'input (supervised)' if kind == 'input' else 'target (unsupervised)'}", fontsize=9)
+                    f"{_row_tag}\n{'input (supervised)' if kind == 'input' else 'target (unsupervised)'}", fontsize=9)
                 axes[r, 1].imshow(p["render_rgb"])
                 axes[r, 1].set_title(f"render  PSNR {p['psnr']:.2f} dB", fontsize=8)
                 im2 = axes[r, 2].imshow(gt_d, cmap="turbo_r", vmin=0, vmax=vmax)
@@ -172,8 +174,8 @@ def main():
         fig.colorbar(im2, ax=axes[:, 2:4].ravel().tolist(), shrink=0.7, label="depth (m)")
         fig.colorbar(im4, ax=axes[:, 4].ravel().tolist(), shrink=0.7, label="error (m)")
         scene = os.path.basename(sj).replace(".json", "")
-        fig.suptitle(f"{scene}  window#{wi}  target#{args.target_idx}  ckpts: {', '.join(labels)}"
-                     f"  (first = reference B)", fontsize=10)
+        fig.suptitle(f"{scene}  window#{wi}  target#{args.target_idx}   rows: first ckpt = baseline (before training),"
+                     f" others = after; compare pred-depth / |pred-GT| columns row by row", fontsize=10)
         out_png = os.path.join(args.out_dir, f"{scene}__w{wi}.png")
         fig.savefig(out_png, dpi=110); plt.close(fig)
         log(f"  🖼️ {out_png}")

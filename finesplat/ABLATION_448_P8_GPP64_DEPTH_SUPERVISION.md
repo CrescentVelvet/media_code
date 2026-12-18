@@ -405,6 +405,9 @@ DL3DV 一致性保持相对 B 点的改善。
   warmup 2000 / cosine 120K / lr 1e-5 / batch 8 + 无 depth loss」，否则只是参考值。
 - 日后要论文级归因（「深度语义有用」而非「depth loss 有用」），再补 D1 + 像素置换臂 D3
   （各一个 120K 臂）。
+- **2026-12-18 峰哥决定：不跑 D1，B vs D 作为「配方整体有效」的证据。** 已知风险写明：Hypersim 基线比
+  DL3DV 宽约 10 倍，RGB 多视角一致性本身对几何约束更强，D − B 的几何收益中有一部分可能来自「在宽基线
+  数据上多训」而非深度 loss；本实验不对二者分开归因，结论措辞限定为「含深度监督的配方有效」。
 - **文献口径（2026-12-17，Long-LRM 原文核对；AsySplat 据 WorkBuddy 核对）**：E6 **不是**「无
   opacity 正则」——2Xplat 官方 `model.py:975-976` 自带 `opacity_loss = 0.001 × mean σ(SH(random
   dir))`，E3/E6 都带着它。三方对照：Long-LRM = `|o|` L1（λ 0.1）+ depth（λ 0.01，表 6 中
