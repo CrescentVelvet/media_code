@@ -10,7 +10,7 @@
 > 它跑在黄区内部，能直接读这台机器的实时状态、日志和环境，比"贴回来再由外部 AI 判断"快得多。
 > 本目录文档是给人和外部 AI 看的约定，**实时故障排查优先找 `codeagent`**。
 
-## 常用命令
+## E1命令（常用命令）
 
 ```bash
 cd ~/w00950754/media_code/yellow_hisi_b200
@@ -18,35 +18,37 @@ git pull                     # 拉最新脚本
 tmux new -t finesplat        # 创建 tmux
 tmux attach -t finesplat     # 进入 tmux
 
-bash 00_p_precheck.sh        # 全量自检 11 段，上机第一件事
-bash 01_p_probe.sh           # 紧凑探针，贴回 VERDICT 一行
-bash 02_p_probe2.sh          # GPU 可见性 / conda / 可用源
-bash 03_p_conda_cuda.sh      # conda 能否装 CUDA ≥ 12.8
-bash 04_p_gaps.sh            # pypi / vlfeat / github / gcc 四项
-bash 05_p_stage.sh           # 手动资源归位，贴回 STAGE 一行
-bash 06_p_transforms.sh      # 判 DL3DV 坐标系口径，贴回 TFM 一行（会写 verdict 文件）
-bash 07_p_convert_dl3dv.sh   # 数据转换，贴回CONVERT 汇总，自动读 06 的 verdict
-bash 08_p_env_probe.sh       # 探已有 env
+♻️bash 00_p_precheck.sh        # 全量自检 11 段，上机第一件事
+♻️bash 01_p_probe.sh           # 紧凑探针，贴回 VERDICT 一行
+♻️bash 02_p_probe2.sh          # GPU 可见性 / conda / 可用源
+♻️bash 03_p_conda_cuda.sh      # conda 能否装 CUDA ≥ 12.8
+♻️bash 04_p_gaps.sh            # pypi / vlfeat / github / gcc 四项
+♻️bash 05_p_stage.sh           # 手动资源归位，贴回 STAGE 一行
+♻️bash 06_p_transforms.sh      # 判 DL3DV 坐标系口径，贴回 TFM 一行（会写 verdict 文件）
+♻️bash 07_p_convert_dl3dv.sh   # 数据转换，贴回CONVERT 汇总，自动读 06 的 verdict
+♻️bash 08_p_env_probe.sh       # 探已有 env
 
-bash 10_setup_env_2xplat.sh      # 复用 finesplat env + 补 3 个依赖，不编 gsplat
-bash 11_fetch_repos_weights.sh   # 打补丁 + 补权重 + VGG19 校验
-bash 12_verify_env.sh            # 真跑 sm_100 kernel + 薄壳注册自检（占 GPU）
-bash 13_gate_checks.sh           # 起训前四道硬门（占 GPU，门 4 读真 batch）
-bash 14_smoke_200.sh             # 200 步冒烟，测 s/step 与显存峰值 → 定 batch
+♻️bash 10_setup_env_2xplat.sh      # 复用 finesplat env + 补 3 个依赖，不编 gsplat
+♻️bash 11_fetch_repos_weights.sh   # 打补丁 + 补权重 + VGG19 校验
+♻️bash 12_verify_env.sh            # 真跑 sm_100 kernel + 薄壳注册自检（占 GPU）
+♻️bash 13_gate_checks.sh           # 起训前四道硬门（占 GPU，门 4 读真 batch）
+🚀bash 14_smoke_200.sh             # 200 步冒烟，测 s/step 与显存峰值 → 定 batch
 
 # 正式 85K 训练 2 卡（有效 batch = 2 × BATCH）
-HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
-HISI_B200_BATCH=2 HISI_B200_GPUS=4,5 \
-  bash 15_formal_85k.sh
+🚀HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+HISI_B200_BATCH=2 \
+HISI_B200_GPUS=4,5 \
+bash 15_formal_85k.sh
 
 # 正式 85K 训练 4 卡（有效 batch = 4 × BATCH）
-HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
-HISI_B200_BATCH=2 HISI_B200_GPUS=3,4,5,6 \
-  bash 15_formal_85k.sh
+🚀HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+HISI_B200_BATCH=2 \
+HISI_B200_GPUS=3,4,5,6 \
+bash 15_formal_85k.sh
 
-bash 16_plot_curve.sh         # 画训练曲线（自动找最新日志；训练中也能跑）
-bash 17_eval_abc.sh           # 画重建模型渲染图像对比（默认占用0卡）
-bash 18_export_ply.sh         # 导出重建模型ply
+🔍bash 16_plot_curve.sh         # 画训练曲线（自动找最新日志；训练中也能跑）
+🔍bash 17_eval_abc.sh           # 画重建模型渲染图像对比（默认占用0卡）
+🔍bash 18_export_ply.sh         # 导出重建模型ply
 ```
 
 > ✅ **输出按卡数与 batch 自动隔离**（2026-12-11 补）：
@@ -97,7 +99,7 @@ bash 18_export_ply.sh         # 导出重建模型ply
 > 🔴 旧文档写的「官方 `batch_size_per_gpu: 8`（8 卡 = 64）」**是错的** ——
 > 官方没有 `8` 这个值，最大是 4（6 视角桶）。已纠正。
 
-## 第二轮对照实验常用命令（2026-12-12）
+## E2命令（第二轮对照实验常用命令）
 
 > 方案：`finesplat/ABLATION_448_P8_GPP64_NEXT_ROUND.md`。第一轮 4gpu_b2
 > （85K，lr 2e-5 / warmup 0 / ckpt 5000 / uniform target）已跑完且确认 **8K 达最小后一路上升崩盘**。
@@ -186,7 +188,7 @@ N∈[41,76]）无放回抽 10 帧，与 uniform input 重叠期望 = 100/N ≈ *
 31.0%、2 帧 31.1%、3 帧 18.1%、4 帧 5.7%。⚠️ `(40,75)` 是内插设定非官方实测值。
 这是预期行为，不是采样 bug。
 
-### E3 命令（本轮实际决策走这个；先完成上面 checklist 再跑）
+## E3 命令（本轮实际决策走这个；先完成上面 checklist 再跑）
 
 ```bash
 cd ~/w00950754/media_code/yellow_hisi_b200
@@ -232,7 +234,7 @@ bash 15_formal_85k.sh
 ⚠️ E3 的 train 曲线口径：~82.3% held-out 混合（见上面重叠率），与第一轮自重建
 曲线**不可逐点比**；best ckpt 判定须切 eval 指标（方案 §8 风险清单）。
 
-### E4 命令（MVP 加深×3 = 42 层，方案 ABLATION_448_P8_GPP64_DEPTH3X.md）
+## E4 命令（MVP 加深×3 = 42 层，方案 ABLATION_448_P8_GPP64_DEPTH3X.md）
 
 > E3 已闭合（C80K PSNR 不降 + FLOPs 21%），E4 验证加深几何收益。
 > **变量只有层数**：其余配方与 E3 完全一致（lr 1e-5 / warmup 2000 / random / batch 4卡×2）。
@@ -294,7 +296,7 @@ ABC_STEPS=10000,40000,80000,120000 \
 bash 17_eval_abc.sh
 ```
 
-### E5 命令（三级联 CascadeTwoExpert = 3×14 层 P3 特征注入，方案 ABLATION_448_P8_GPP64_CASCADE.md）
+## E5 命令（三级联 CascadeTwoExpert = 3×14 层 P3 特征注入，方案 ABLATION_448_P8_GPP64_CASCADE.md）
 
 > 🔴 E4 已判负归档（B004 −0.1909dB，未达 +0.3dB），E5 走级联路线（§3 全焊死）。
 > **新增开关 `HISI_B200_ENTRY=cascade`**：一个 env 同时驱动 13 号注册（12→12b）
@@ -355,7 +357,7 @@ ABC_STEPS=10000,40000,80000,120000 \
 bash 17_eval_abc.sh
 ```
 
-### E6 命令（Hypersim 数据转换 + 深度监督训练，方案 ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md）
+## E6 命令（Hypersim 数据转换 + 深度监督训练，方案 ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md）
 
 > 🔵 2026-12-17：数据验收已闭环（21 号 VERDICT WARN 6/7 PASS，depth=RAY_DISTANCE，
 > 唯一 WARN=下载缺口已定性），进入转换阶段。
@@ -484,7 +486,7 @@ HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e6mix \
 # ⑪ 深度可视化（93 号）：挑几个 test 场景，每个窗口一张图——行 = B 与 E6 各档位并排，
 #    每 ckpt 两行（输入视角=被监督 / target 视角=未监督），列 = GT 图 | 渲染图 | GT 深度 | 预测深度 | 预测−GT |，默认评 e6mix 目录、前 4 个场景
 🔍HISI_B200_E6_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e6 \
-ABC_STEPS=400000 \
+ABC_STEPS=40000 \
 HISI_B200_HYPERSIM_TEST=~/w00950754/dataset/Hypersim_e6_converted/lists/test.txt \
 VIS_LIMIT=4 \
 bash 24_vis_depth.sh 2>&1 | tee ~/e6_vis_$(date +%Y%m%d_%H%M).log
@@ -498,7 +500,7 @@ bash 24_vis_depth.sh 2>&1 | tee ~/e6_vis_$(date +%Y%m%d_%H%M).log
 > 训练入口复用 14/15 号薄壳（`HISI_B200_ENTRY=depth`），没有新编号脚本；模型侧 = 12d 注册器
 > （`DepthSupervisedTwoExpert`，官方 model.py 不改，dist 从 xyz 反推），数据侧 = 11 号补丁。
 
-### E7 命令（随机背景 + alpha_dense_loss，方案 ABLATION_448_P8_GPP64_ALPHA_BG.md）
+## E7 命令（随机背景 + alpha_dense_loss，方案 ABLATION_448_P8_GPP64_ALPHA_BG.md）
 
 > 🔵 E5 停训于 C80K 主判定档（2026-12-16 峰哥停），E7 独占卡。基座 = **E3 C80K
 > ckpt 续训微调**（21:57 拍板，与 E5 同款策略）：`mvp_weights_path` 指向 E3 存档
@@ -596,7 +598,7 @@ bash 17_eval_abc.sh
 #    开关：HISI_B200_TB=0 显式关闭（默认 1 开，未装 tensorboard 自动降级）
 ```
 
-### 导出评测 ckpt（20 号：只留 EMA 的瘦身 pt，下载回本机评测）
+## 导出评测 ckpt（20 号：只留 EMA 的瘦身 pt，下载回本机评测）
 
 训练 ckpt 每个 5.0 GB（model 1.60 + ema 1.60 + optimizer 1.93），下载回本机评测太慢。
 20 号（内部调 `finesplat/77_export_eval_ckpt.py`）**只留 EMA → 1.43~1.54 GB（3.25×）**。
@@ -632,7 +634,7 @@ EXPORT_FORCE=1 bash 20_export_eval_ckpt.sh
 `ckpt_formal` 原始 ckpt。多轮并存时会列出全部候选目录并明示本次导哪个（与 17 号
 同款防静默导错）。下载后 70/71/72/73 号可直接吃（都优先读 ema）。
 
-### 诊断先行提醒（方案 §5）：先跑诊断再决定跑哪个
+## 诊断先行提醒（方案 §5）：先跑诊断再决定跑哪个
 
 第二轮跑哪个（E1/E2/E3）应由**阶段 0 诊断**判定（不花训练钱，
 用第一轮 5K~46K ckpt 时间轴 + 训练日志）。
