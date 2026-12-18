@@ -300,6 +300,8 @@ apply_patch "2xplat_exp448_loadckpt.patch" \
 apply_patch "2xplat_exp448_depth_supervision.patch" \
     "src/datasets/dynamic_dataset.py" "[exp448-depth] E6 深度监督：仅 data.depth_mode=on" \
     "src/commands/train.py" "[exp448-depth] E6 深度监督三键透传"
+apply_patch "2xplat_exp448_depth_erosion2.patch" \
+    "src/datasets/dynamic_dataset.py" "[exp448-depth-erosion2] E6 §3.2 第 4 条修订"
 apply_patch "2xplat_exp448_window_cfg.patch" \
     "src/datasets/dynamic_dataset.py" "[exp448-window] E6 §3.3 退路"
 

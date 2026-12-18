@@ -181,6 +181,7 @@ if [ "${HISI_B200_ENTRY:-}" = "depth" ]; then
         || die "缺 $FS_DIR/12d_register_depth_supervision_model.py（ENTRY=depth 需要）"
     for _pair in "src/datasets/dynamic_dataset.py|[exp448-depth] E6 深度监督：仅 data.depth_mode=on|深度加载" \
                  "src/commands/train.py|[exp448-depth] E6 深度监督三键透传|深度透传" \
+                 "src/datasets/dynamic_dataset.py|[exp448-depth-erosion2] E6 §3.2 第 4 条修订|单侧腐蚀" \
                  "src/datasets/dynamic_dataset.py|[exp448-window] E6 §3.3 退路|窗口可配置"; do
         _f="${_pair%%|*}"; _rest="${_pair#*|}"; _m="${_rest%%|*}"; _label="${_rest#*|}"
         grep -qF "$_m" "$REPO_2X/$_f" 2>/dev/null \

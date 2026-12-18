@@ -1,0 +1,54 @@
+diff --git a/src/datasets/dynamic_dataset.py b/src/datasets/dynamic_dataset.py
+index a588e16..c1ed85d 100644
+--- a/src/datasets/dynamic_dataset.py
++++ b/src/datasets/dynamic_dataset.py
+@@ -135,7 +135,12 @@ class DynamicInputDataset(BaseDataset):
+                 v = v[start_h:start_h + crop_size, start_w:start_w + crop_size]
+             d_t = torch.from_numpy(np.ascontiguousarray(d))
+             v_t = torch.from_numpy(np.ascontiguousarray(v))
+-            # 深度不连续处腐蚀 2 px：邻差 > max(0.1 m, 2% 深度) 视为边缘，边缘两侧不监督
++            # 深度不连续处腐蚀 2 px：邻差 > max(0.1 m, 2% 深度) 视为边缘。
++            # [exp448-depth-erosion2] E6 §3.2 第 4 条修订（2026-12-18）：**单侧腐蚀**——只腐蚀边缘的
++            #   远侧（背景侧）并向背景方向扩 2 px，近侧（物体侧）一律保留。
++            #   原双侧腐蚀会把 448² 下宽度 ≤4 px 的细长物体（灯管/椅腿/手指/镜框）整条排除出深度监督，
++            #   预测深度里这些物体直接消失（黄区可视化实测）。标签噪声主要来自背景侧的混合像素
++            #   （NEAREST 可能取到前景深度），物体侧像素 RGB 以前景为主、标签基本一致，无需腐蚀。
+             if v_t.any():
+                 dd = torch.where(v_t, d_t, torch.zeros_like(d_t))
+                 both_x = v_t[..., 1:] & v_t[..., :-1]
+@@ -144,14 +149,28 @@ class DynamicInputDataset(BaseDataset):
+                 thr_y = torch.clamp(0.02 * torch.minimum(dd[..., 1:, :], dd[..., :-1, :]), min=0.1)
+                 edge_x = ((dd[..., 1:] - dd[..., :-1]).abs() > thr_x) & both_x
+                 edge_y = ((dd[..., 1:, :] - dd[..., :-1, :]).abs() > thr_y) & both_y
++                # 远侧判定：x 方向相邻对 (i, i+1)，深的一侧为背景侧
++                far_r = edge_x & (dd[..., 1:] > dd[..., :-1])   # i+1 侧远
++                far_l = edge_x & (dd[..., :-1] > dd[..., 1:])   # i   侧远
++                far_d = edge_y & (dd[..., 1:, :] > dd[..., :-1, :])   # j+1 侧远
++                far_u = edge_y & (dd[..., :-1, :] > dd[..., 1:, :])   # j   侧远
+                 big = torch.zeros_like(v_t)
+-                big[..., 1:] |= edge_x
+-                big[..., :-1] |= edge_x
+-                big[..., 1:, :] |= edge_y
+-                big[..., :-1, :] |= edge_y
+-                big = torch.nn.functional.max_pool2d(
+-                    big[None].float(), kernel_size=5, stride=1, padding=2
+-                )[0] > 0.5
++                # 向背景方向扩 n px（不对称膨胀：不回头腐蚀物体侧）。
++                # n = data.depth_erode_px，默认 1（2026-12-18 峰哥定）：单侧后噪声只在背景侧，
++                # 1 px 已覆盖 NEAREST 的取值抖动；边缘旁背景像素对 floater/鬼影更重要。
++                # 若差异图在背景边缘出现高频误差，改回 2 重跑即可，不必改补丁。
++                _n_px = int(self.config.data.get("depth_erode_px", 1))
++                for _s in range(1 + max(0, _n_px)):                   # 位移 0..n
++                    if _s == 0:
++                        big[..., 1:] |= far_r
++                        big[..., :-1] |= far_l
++                        big[..., 1:, :] |= far_d
++                        big[..., :-1, :] |= far_u
++                    else:
++                        big[..., 1 + _s:] |= far_r[..., :far_r.shape[-1] - _s]
++                        big[..., :-(1 + _s)] |= far_l[..., _s:]
++                        big[..., 1 + _s:, :] |= far_d[:far_d.shape[-2] - _s, :]
++                        big[..., :-(1 + _s), :] |= far_u[_s:, :]
+                 v_t = v_t & ~big
+             depths.append(d_t.unsqueeze(0))
+             valids.append(v_t.unsqueeze(0).float())

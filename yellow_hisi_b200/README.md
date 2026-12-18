@@ -394,6 +394,8 @@ git pull                     # 拉到 finesplat/81、82 + 22 号薄壳
 #    ⚠️ 若之前在 yellow_hisi_b200/ 目录下误触发过隐式 wget，删掉残留：
 #       rm -rf ~/w00950754/media_code/yellow_hisi_b200/pretrained_weights
 ♻️bash 11_fetch_repos_weights.sh 2>&1 | tee ~/11_e6_$(date +%Y%m%d_%H%M).log
+#    ⚠️ 2026-12-18：11 号新增补丁 [exp448-depth-erosion2]（深度边缘单侧腐蚀，默认 1 px，方案 §11.2）。
+#       重跑 e6mix 之前**必须**重跑 11 号；14/15 号会检查该标记。
 # 贴回补丁段：应看到「2xplat_exp448_depth_supervision.patch 已打过/已打（2/2 个标记）」
 
 # ④ 13 号门：门 2 跑 E6 两键断言（12.6：depth_mode=on 且 weight>0、清单 json 带可读 depth_path）
@@ -479,9 +481,10 @@ HISI_B200_STOP_STEPS=120000 HISI_B200_CKPT_EVERY=2000 \
 HISI_B200_DEPTH_W=1000 \
 HISI_B200_MIGRATED_CKPT=~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt \
 HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth_supervision.yaml \
-HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e6mix \
+#    ⚠️ 2026-12-18 重跑用新目录 e6mix2（首轮 e6mix 是双侧腐蚀版；15 号见旧目录有 ckpt 会自动续跑，别复用）
+HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e6mix2 \
 🔍bash 15_formal_85k.sh 2>&1 | tee ~/formal_e6mix_$(date +%Y%m%d_%H%M).log
-#    评测同 ⑧⑨：ABC_CKPT_DIR 指 e6mix 目录；23 号 HISI_B200_E6_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e6mix
+#    评测同 ⑧⑨：ABC_CKPT_DIR 指 e6mix2 目录；23/24 号 HISI_B200_E6_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e6mix2
 
 # ⑪ 深度可视化（93 号）：挑几个 test 场景，每个窗口一张图——行 = B 与 E6 各档位并排，
 #    每 ckpt 两行（输入视角=被监督 / target 视角=未监督），列 = GT 图 | 渲染图 | GT 深度 | 预测深度 | 预测−GT |，默认评 e6mix 目录、前 4 个场景

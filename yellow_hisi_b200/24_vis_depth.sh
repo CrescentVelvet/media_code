@@ -8,7 +8,7 @@
 # 用法：
 #   bash yellow_hisi_b200/24_vis_depth.sh 2>&1 | tee ~/e6_vis_$(date +%Y%m%d_%H%M).log
 # 变量（都可 export 覆盖）：
-#   HISI_B200_E6_OUT_DIR   默认 ~/w00950754/model/exp448/4gpu_b2_e6mix（ckpt 在其 ckpt_formal/）
+#   HISI_B200_E6_OUT_DIR   默认 ~/w00950754/model/exp448/4gpu_b2_e6mix2（ckpt 在其 ckpt_formal/）
 #   ABC_STEPS              要画的 E6 档位（默认 40000,80000,120000；缺的自动跳过）
 #   HISI_B200_E3_C80K      B 点
 #   HISI_B200_HYPERSIM_TEST 默认 ~/w00950754/dataset/Hypersim_e6_converted/lists/test.txt
@@ -33,7 +33,7 @@ echo "  HEAD    : $(git -C "$MC_DIR" rev-parse HEAD 2>/dev/null || echo FAILED)"
 hr
 
 REPO_2X="$HISI_B200_CODE_ROOT/2Xplat"
-E6_DIR="${HISI_B200_E6_OUT_DIR:-$HISI_B200_MODEL_DIR/exp448/4gpu_b2_e6mix}"
+E6_DIR="${HISI_B200_E6_OUT_DIR:-$HISI_B200_MODEL_DIR/exp448/4gpu_b2_e6mix2}"
 CKPT_DIR="$E6_DIR/ckpt_formal"
 E3_C80K="${HISI_B200_E3_C80K:-$HOME/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt}"
 STEPS="${ABC_STEPS:-40000,80000,120000}"
