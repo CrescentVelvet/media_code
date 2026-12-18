@@ -309,13 +309,15 @@ def evaluate_ckpt(model, cfg, frames, scene_dir, in_idx, out_idx, res, dev, near
     ed, al = render_depth_views(g.xyz[0], g.rotation[0], g.scale[0], g.opacity[0],
                                 tgt["c2w"][0], tgt["fxfycxcy"][0], h, w, degree, near, far, mode="ray")
     conf = al > 0.5
-    m = depth_metrics(ed, gt_t, v_t.squeeze(1).to(dev) & conf, floater_min_scene=0.5 * scale)
+    # 数据集返回的 valid 是 float；与 bool 做 & 前必须转 bool（CUDA 上 float 按位与未实现）
+    valid_t = v_t.squeeze(1).to(dev).to(torch.bool) & conf
+    m = depth_metrics(ed, gt_t, valid_t, floater_min_scene=0.5 * scale)
     if m:
         rec.update(tgt_mae_m=m["mae"] / scale, tgt_absrel=m["absrel"], tgt_delta1=m["delta1"],
                    tgt_floater=m["floater_frac"])
     rec.update({f"tgt_{k}": v for k, v in
-                depth_buckets(ed, gt_t, v_t.squeeze(1).to(dev) & conf, 1.0 / scale).items()})
-    rec["tgt_cov"] = float((conf & v_t.squeeze(1).to(dev).bool()).float().mean())
+                depth_buckets(ed, gt_t, valid_t, 1.0 / scale).items()})
+    rec["tgt_cov"] = float(valid_t.float().mean())
     rec["psnr"] = psnr_of(render, gt_img)
     return rec
 
