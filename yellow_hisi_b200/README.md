@@ -195,27 +195,27 @@ git pull                     # 拉到改完 gate 的最新代码
 # ① 四道门（必须重跑；⚠️ 必须带 TARGET_SELECT=random —— 13 号门 4 按它参数化：
 #    不带时默认跑 uniform 模式（验证基线 yaml 自重建语义），带了才 override cfg
 #    验证 random 真实采样：target ⊆ 窗口 + 交集 <10 + 交集帧内容一致）
-HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+♻️HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
 HISI_B200_TARGET_SELECT=random \
-  bash 13_gate_checks.sh
+bash 13_gate_checks.sh
 
 # ② 冒烟（建议重跑：lr/warmup/random 三重变化下 200 步验证不崩）
 #    ⚠️ 新 OUT_DIR（exp448_smoke_e3），14 号空目录防护会拦旧目录
-HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+🚀HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
 HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
 HISI_B200_OUT_DIR=~/w00950754/model/exp448_smoke_e3 \
-  bash 14_smoke_200.sh
+bash 14_smoke_200.sh
 
 # ③ 正式 85K（4 卡，有效 batch = 4×2=8，新 OUT_DIR）
-HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+🚀HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
 HISI_B200_BATCH=2 HISI_B200_GPUS=3,4,5,6 \
 HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
 HISI_B200_CKPT_EVERY=2000 \
 HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e3 \
-  bash 15_formal_85k.sh
+bash 15_formal_85k.sh
 
 # ④ 曲线与评测
-bash 16_plot_curve.sh    # 按 mtime 自动找最新日志（E3 的 logs/ 最新，不用改）
+🔍bash 16_plot_curve.sh    # 按 mtime 自动找最新日志（E3 的 logs/ 最新，不用改）
 
 # 17 号默认已指向 E3 目录（4gpu_b2_e3/ckpt_formal，2026-12-14 改），裸跑即评 E3。
 # 🔴 2026-12-15 峰哥定：**取消「C 主点」概念**（写死 80K 主点会让训练中途无法评测）。
@@ -225,8 +225,8 @@ bash 16_plot_curve.sh    # 按 mtime 自动找最新日志（E3 的 logs/ 最新
 #     · ABC_CKPT_C=…  → 指定单个权重文件（兼容旧用法，优先级最高）
 #   ⚠️ ABC_MAIN_STEP / ABC_EXTRA_STEPS 已废弃（仍可用但会打警告；max 等价「不设」）。
 #   要评第一轮时加 ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2/ckpt_formal
-bash 17_eval_abc.sh                              # 自动取最新完整 ckpt
-ABC_STEPS=10000,40000,80000 bash 17_eval_abc.sh  # 训练中途看效果：指定档位
+🔍bash 17_eval_abc.sh                              # 自动取最新完整 ckpt
+🔍ABC_STEPS=10000,40000,80000 bash 17_eval_abc.sh  # 训练中途看效果：指定档位
 ```
 
 ⚠️ E3 的 train 曲线口径：~82.3% held-out 混合（见上面重叠率），与第一轮自重建
@@ -251,9 +251,9 @@ git pull                     # 拉到 80 号 + depth3x yaml + CFG_SRC override
 # ⚠️ 别用 source _conda.sh：它**只定义 hq_* 函数、不执行 ensure**，conda activate
 #    这个 shell 函数还不存在 → 必失败（脚本内部走 hq_conda_activate 才没事）。
 #    手动步骤按峰哥 2026-12-14 实测写法：
-source ~/miniconda3/etc/profile.d/conda.sh && conda activate finesplat
+♻️source ~/miniconda3/etc/profile.d/conda.sh && conda activate finesplat
 # ⚠️ --repo 是 code 子目录（CODE_ROOT=$_HISI_ROOT/code），不是 ~/w00950754/2Xplat：
-python ../finesplat/80_depth3x_init_ckpt.py \
+♻️python ../finesplat/80_depth3x_init_ckpt.py \
     --repo ~/w00950754/code/2Xplat \
     --cfg ~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth3x.yaml \
     --src ~/w00950754/model/exp448/stage1_448_p8_gpp64.pt \
@@ -261,36 +261,37 @@ python ../finesplat/80_depth3x_init_ckpt.py \
     --seed 777 --verify
 
 # ② 四道门（与 E3 同款；门 4 验 random 采样语义，与层数无关）
-HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+♻️HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
 HISI_B200_TARGET_SELECT=random \
-  bash 13_gate_checks.sh
+bash 13_gate_checks.sh
 
 # ③ 冒烟（默认 batch 1 探显存：42 层 activation ≈ transformer 部分 ×3）
 #    ⚠️ 若 batch 1 也 OOM → 单样本放不下，回报 AI（勿直接降正式 batch 硬跑）
 #    ⚠️ MIG_CKPT 指 80 号产物、CFG_SRC 指 depth3x yaml —— 缺一则 28 层随机层静默丢弃
-HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+🚀HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
 HISI_B200_GPUS=2,3 \
 HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
 HISI_B200_MIGRATED_CKPT=~/w00950754/model/exp448/stage1_448_p8_gpp64_depth3x.pt \
 HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth3x.yaml \
 HISI_B200_OUT_DIR=~/w00950754/model/exp448_smoke_e4 \
-  bash 14_smoke_200.sh
+bash 14_smoke_200.sh
 
 # ④ 正式 120K = 跑满 cosine horizon（4 卡，有效 batch = 4×2=8，新 OUT_DIR）
 #    ⚠️ 120K → 约 60 个 ckpt（42 层单个比 E3 的 5.0 GB 更大），先 df -h 确认输出盘
-HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+🚀HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
 HISI_B200_BATCH=2 HISI_B200_GPUS=0,2,3,6 \
 HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
 HISI_B200_STOP_STEPS=120000 HISI_B200_CKPT_EVERY=2000 \
 HISI_B200_MIGRATED_CKPT=~/w00950754/model/exp448/stage1_448_p8_gpp64_depth3x.pt \
 HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth3x.yaml \
 HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e4 \
-  bash 15_formal_85k.sh
+bash 15_formal_85k.sh
 
 # ⑤ 曲线与评测（17 号 ABC_CKPT_DIR 指 E4 目录；ABC_STEPS 列要看的档位）
-bash 16_plot_curve.sh
-ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e4/ckpt_formal \
-ABC_STEPS=10000,40000,80000,120000 bash 17_eval_abc.sh
+🔍bash 16_plot_curve.sh
+🔍ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e4/ckpt_formal \
+ABC_STEPS=10000,40000,80000,120000 \
+bash 17_eval_abc.sh
 ```
 
 ### E5 命令（三级联 CascadeTwoExpert = 3×14 层 P3 特征注入，方案 ABLATION_448_P8_GPP64_CASCADE.md）
@@ -312,45 +313,46 @@ source ~/miniconda3/etc/profile.d/conda.sh && conda activate finesplat
 #    （x₂ 已被 resize_block2 升维到 dim3，2Xplat model.py:831）——
 #    **若你之前已跑过 81 号，旧产物 proj weight 是 (512,1024)，与新 Linear(1024,1024)
 #    形状不匹配，必须重跑本步重新生成。**
-python ../finesplat/81_cascade_init_ckpt.py \
+♻️python ../finesplat/81_cascade_init_ckpt.py \
   --m1-src ~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt \
   --m23-src ~/w00950754/model/exp448/stage1_448_p8_gpp64.pt \
   --dst ~/w00950754/model/exp448/stage1_448_p8_gpp64_cascade.pt \
   --seed 777 --verify
 
 # ② 13 号门（与 E3/E4 同款，random target 检查走 TARGET_SELECT override）
-HISI_B200_TARGET_SELECT=random bash 13_gate_checks.sh
+♻️HISI_B200_TARGET_SELECT=random bash 13_gate_checks.sh
 
 # ③ 冒烟（探 s/step 与显存峰值——三段显存 ≈2× 单模型【推测】，batch 实测定）
 #    HISI_B200_ENTRY=cascade 让 13 号注册 12b、class_name 指向 CascadeTwoExpert
-HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+🚀HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
 HISI_B200_GPUS=2,3 HISI_B200_ENTRY=cascade \
 HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
 HISI_B200_MIGRATED_CKPT=~/w00950754/model/exp448/stage1_448_p8_gpp64_cascade.pt \
 HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_cascade.yaml \
 HISI_B200_OUT_DIR=~/w00950754/model/exp448/exp448_smoke_e5 \
-  bash 14_smoke_200.sh
+bash 14_smoke_200.sh
 
 # ④ 正式 120K = 跑满 cosine horizon（4 卡 batch=2 有效=8，新 OUT_DIR）
 #    ⚠️ 三段算力 ≈2.3× s/step【推测】，墙钟 ≈E3×2.3；120K → 约 60 个 ckpt 先 df -h
-HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+🚀HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
 HISI_B200_BATCH=2 HISI_B200_GPUS=0,2,3,6 HISI_B200_ENTRY=cascade \
 HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
 HISI_B200_STOP_STEPS=120000 HISI_B200_CKPT_EVERY=2000 \
 HISI_B200_MIGRATED_CKPT=~/w00950754/model/exp448/stage1_448_p8_gpp64_cascade.pt \
 HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_cascade.yaml \
 HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e5 \
-  bash 15_formal_85k.sh
+bash 15_formal_85k.sh
 
 # ⑤ 曲线与评测（17 号 ABC_CKPT_DIR 指 E5 目录；主点 C80K + C120K 观察加深收敛形态）
 #    🔴 必须带 HISI_B200_ENTRY=cascade：70 号按它选 12b 注册器（Cascade），
 #    否则构造 14 层 KC 被 unexpected 硬门拦；A 点（官方 ckpt）恒用 KC 不受影响。
 #    ⚠️ B 点地址换成 81 产物（cascade 未训练，方案 §5 的 B 点定义）：
-bash 16_plot_curve.sh
-HISI_B200_ENTRY=cascade \
+🔍bash 16_plot_curve.sh
+🔍HISI_B200_ENTRY=cascade \
 ABC_CKPT_B=~/w00950754/model/exp448/stage1_448_p8_gpp64_cascade.pt \
 ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e5/ckpt_formal \
-ABC_STEPS=10000,40000,80000,120000 bash 17_eval_abc.sh
+ABC_STEPS=10000,40000,80000,120000 \
+bash 17_eval_abc.sh
 ```
 
 ### E6 命令（Hypersim 数据转换 + 深度监督训练，方案 ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md）
@@ -366,7 +368,7 @@ git pull                     # 拉到 finesplat/81、82 + 22 号薄壳
 
 # ① 转换 + 验收（hdf5→npy + json + split_report.csv + scale_report.csv；
 #    IO 重活，预计 15-30 分钟；脚本启动时自动 cp 快照到 logs/ 防边读边改）
-bash 22_convert_hypersim.sh
+♻️bash 22_convert_hypersim.sh
 # 贴回 82 号的 VERDICT 汇总段（尺度 worst 值 + 视差 med/max + 近静止候选）
 #    🔴 82 号主判据（2026-12-17 改）= d_n<1 占比（≥0.9 FAIL / ≥0.5 WARN）；旧 p5/p95 只作参考。
 #    黄区首跑实测：位置极差 med 8.9 m（40–75 帧窗口基线 ≈9 m）→ d_n 整体偏低，属 §3.3 已知风险。
@@ -380,7 +382,7 @@ bash 22_convert_hypersim.sh
 #      GT ≥ 0.95·max_dist 的像素已在 loss 中判无效（12d）。
 
 # ② json/report 有改动需重建时用（不重转 npy，秒级）
-HISI_B200_CONVERT_REPORT_ONLY=1 bash 22_convert_hypersim.sh
+♻️HISI_B200_CONVERT_REPORT_ONLY=1 bash 22_convert_hypersim.sh
 
 # ③ 重跑 11 号打 E6 数据侧补丁（幂等：已打过会显示「已打过」）
 #    补丁 = patches/2xplat_exp448_depth_supervision.patch：dynamic_dataset 深度加载 + train.py 三键透传
@@ -389,13 +391,14 @@ HISI_B200_CONVERT_REPORT_ONLY=1 bash 22_convert_hypersim.sh
 #       11/14/15 号会自动复制到 2Xplat/pretrained_weights/（仓内已有完整文件则不动）
 #    ⚠️ 若之前在 yellow_hisi_b200/ 目录下误触发过隐式 wget，删掉残留：
 #       rm -rf ~/w00950754/media_code/yellow_hisi_b200/pretrained_weights
-bash 11_fetch_repos_weights.sh 2>&1 | tee ~/11_e6_$(date +%Y%m%d_%H%M).log
+♻️bash 11_fetch_repos_weights.sh 2>&1 | tee ~/11_e6_$(date +%Y%m%d_%H%M).log
 # 贴回补丁段：应看到「2xplat_exp448_depth_supervision.patch 已打过/已打（2/2 个标记）」
 
 # ④ 13 号门：门 2 跑 E6 两键断言（12.6：depth_mode=on 且 weight>0、清单 json 带可读 depth_path）
-HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth_supervision.yaml \
+♻️HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth_supervision.yaml \
 HISI_B200_DATA_LIST=~/w00950754/dataset/Hypersim_e6_converted/lists/train.txt \
-HISI_B200_TARGET_SELECT=random bash 13_gate_checks.sh
+HISI_B200_TARGET_SELECT=random \
+bash 13_gate_checks.sh
 
 # ⑤ 冒烟（5K 步；ENTRY=depth 注册 12d 薄壳 DepthSupervisedTwoExpert，class_name 自动改写）
 #    开训前 14/15 号会跑 12d 自检（dist 反推 / NaN 掩码 / 米制 / 梯度回传），不过就停。
@@ -405,18 +408,18 @@ HISI_B200_TARGET_SELECT=random bash 13_gate_checks.sh
 #    ✅ 2026-12-17 黄区 200 步短冒烟实测：ratio=1e-4～4e-4 → **DEPTH_W=1000**（深度梯度≈RGB 的 0.1–0.4 倍）
 #    ⚠️ 看 step 1 的 lr ≈ 0、step 2000 ≈ 1e-5（方案 §6 验证点；否则 reset_training_state 未生效，停下）
 #    ⚠️ opacity_bias 保持 +4（方案 §12）：step 0 的 alpha_mean/alpha_sat 应与 E3 C80K 一致，不一致 = 暖启被扰动
-HISI_B200_DATA_LIST=~/w00950754/dataset/Hypersim_e6_converted/lists/train.txt \
+🚀HISI_B200_DATA_LIST=~/w00950754/dataset/Hypersim_e6_converted/lists/train.txt \
 HISI_B200_GPUS=4,5 HISI_B200_ENTRY=depth \
 HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
 HISI_B200_SMOKE_STEPS=5000 \
 HISI_B200_MIGRATED_CKPT=~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt \
 HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth_supervision.yaml \
 HISI_B200_OUT_DIR=~/w00950754/model/exp448/exp448_smoke_e6 \
-  bash 14_smoke_200.sh
+bash 14_smoke_200.sh
 
 # ⑥ 正式 120K = 跑满 cosine horizon（与 E5 同款 schedule；E3 C80K 只载权重、step 从 0）
 #    🔴 HISI_B200_DEPTH_W 按 ⑤ 冒烟结果填（不要沿用 1.0）；batch 与 E3 一致 = 2/卡
-HISI_B200_DATA_LIST=~/w00950754/dataset/Hypersim_e6_converted/lists/train.txt \
+🚀HISI_B200_DATA_LIST=~/w00950754/dataset/Hypersim_e6_converted/lists/train.txt \
 HISI_B200_BATCH=2 HISI_B200_GPUS=0,2,3,6 HISI_B200_ENTRY=depth \
 HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
 HISI_B200_STOP_STEPS=120000 HISI_B200_CKPT_EVERY=2000 \
@@ -424,14 +427,10 @@ HISI_B200_DEPTH_W=1000 \
 HISI_B200_MIGRATED_CKPT=~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt \
 HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth_supervision.yaml \
 HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e6 \
-  bash 15_formal_85k.sh 2>&1 | tee ~/formal_e6_$(date +%Y%m%d_%H%M).log
+bash 15_formal_85k.sh 2>&1 | tee ~/formal_e6_$(date +%Y%m%d_%H%M).log
 
 # ⑦ TensorBoard（13 号桥默认开，event 落在 OUT_DIR/tb；黄区本机浏览器打开 http://localhost:6006）
-tensorboard --logdir ~/w00950754/model/exp448/4gpu_b2_e6/tb --port 6006
-#    多 run 叠加对比（目录有 tb 才列；某 run 无 tb 目录就去掉）
-tensorboard --logdir_spec E5:~/w00950754/model/exp448/4gpu_b2_e5/tb,E6:~/w00950754/model/exp448/4gpu_b2_e6/tb --port 6006
-#    训练期间后台常驻
-nohup tensorboard --logdir ~/w00950754/model/exp448/4gpu_b2_e6/tb --port 6006 > ~/tb_e6.log 2>&1 &
+🔍tensorboard --logdir ~/w00950754/model/exp448/4gpu_b2_e6/tb --port 6006
 #    曲线：train/lr（step1≈0 → step2000≈1e-5）、train/l2_loss、train/psnr、
 #          train/depth_loss、train/depth_mae_m（米）、train/depth_delta1、train/depth_valid_frac；
 #          冒烟另有 train/depth_grad_norm / train/l2_grad_norm_at_xyz（每 20 步一点）
@@ -441,34 +440,37 @@ nohup tensorboard --logdir ~/w00950754/model/exp448/4gpu_b2_e6/tb --port 6006 > 
 # ⑧ 曲线 + 17 号评测（DL3DV heldout 20 场景；D40K/80K/120K 三点看遗忘；Hypersim test 重建另评）
 #    E6 ckpt 与 KC 同构、推理不走 depth 代码 → 17 号**不需要** HISI_B200_ENTRY=depth。
 #    B 点显式指 E3 C80K，和 C 点并排就能直接读出「相对起点的遗忘/变化」。
-bash 16_plot_curve.sh
-ABC_CKPT_B=~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt \
+🔍bash 16_plot_curve.sh
+🔍ABC_CKPT_B=~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt \
 ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e6/ckpt_formal \
-ABC_STEPS=40000,80000,120000 bash 17_eval_abc.sh
+ABC_STEPS=40000,80000,120000 \
+bash 17_eval_abc.sh
 
 # ⑨ 几何评测（PSNR 对几何不敏感——窗口内插值基线小，深度错了像素几乎不动；这里直接测几何）
 #    B 点 = E3 C80K，与 D 各档位并排（ABC_STEPS 复用）
 #    90 号 Hypersim test（有 GT）：target 视角渲染深度误差 = 未被监督视角的 3D 一致性（核心证据）
 #    91 号 DL3DV test（无 GT）：跨视角 z 深度一致性 + dist 变异系数（几何能否迁移到真实数据）
 #    ⚠️ 不需要 HISI_B200_ENTRY=depth（推理路径不碰 depth 代码）；先 GEOM_LIMIT=3 小试再全量
-GEOM_LIMIT=3 bash 23_eval_e6_geometry.sh 2>&1 | tee ~/e6_geom_$(date +%Y%m%d_%H%M).log
-bash 23_eval_e6_geometry.sh 2>&1 | tee ~/e6_geom_$(date +%Y%m%d_%H%M).log
+🔍GEOM_LIMIT=3 bash 23_eval_e6_geometry.sh 2>&1 | tee ~/e6_geom_$(date +%Y%m%d_%H%M).log
+🔍bash 23_eval_e6_geometry.sh 2>&1 | tee ~/e6_geom_$(date +%Y%m%d_%H%M).log
 # 贴回两个汇总表（输入 MAE / target MAE / δ<1.25 / floater / dist cv / PSNR；括号内 = 相对 B 的差）
 
 # ⑩ 混合臂 E6-mix（2026-12-18 黄区全量结果：E6-pure 几何改善[target 深度 −33%、DL3DV 一致性 −32%]
 #    但 DL3DV PSNR −2.6 dB，Hypersim PSNR 持平 → 按方案 §4.2 转混合；E6-pure 的 ckpt 保留作记录）
 #    DL3DV 样本无 depth_path → valid=0 → 深度 loss 只作用在 Hypersim 那一半；其余配方与 ⑥ 完全相同。
 #    1) 合并清单：Hypersim 占比 0.5（较小一方重复采样；行数比 = 样本比）
-python ../finesplat/92_build_mix_list.py \
+♻️python ../finesplat/92_build_mix_list.py \
   --dl3dv ~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
   --hypersim ~/w00950754/dataset/Hypersim_e6_converted/lists/train.txt \
-  --out ~/w00950754/dataset/Hypersim_e6_converted/lists/train_mix.txt --hs-frac 0.5
+  --out ~/w00950754/dataset/Hypersim_e6_converted/lists/train_mix.txt \
+  --hs-frac 0.5
 #    2) 13 号门（CFG_SRC=E6 yaml，DATA_LIST=混合清单；01g 12.6 会自动找第一个带深度的 json 抽查）
-HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth_supervision.yaml \
+♻️HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth_supervision.yaml \
 HISI_B200_DATA_LIST=~/w00950754/dataset/Hypersim_e6_converted/lists/train_mix.txt \
-HISI_B200_TARGET_SELECT=random bash 13_gate_checks.sh
+HISI_B200_TARGET_SELECT=random \
+bash 13_gate_checks.sh
 #    3) 正式 120K（新 OUT_DIR；DEPTH_W 沿用 1000；先 HISI_B200_SMOKE_STEPS=200 冒烟看 ratio 与 depth 键）
-HISI_B200_DATA_LIST=~/w00950754/dataset/Hypersim_e6_converted/lists/train_mix.txt \
+🚀HISI_B200_DATA_LIST=~/w00950754/dataset/Hypersim_e6_converted/lists/train_mix.txt \
 HISI_B200_BATCH=2 HISI_B200_GPUS=0,2,3,6 HISI_B200_ENTRY=depth \
 HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
 HISI_B200_STOP_STEPS=120000 HISI_B200_CKPT_EVERY=2000 \
@@ -476,12 +478,15 @@ HISI_B200_DEPTH_W=1000 \
 HISI_B200_MIGRATED_CKPT=~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt \
 HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth_supervision.yaml \
 HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e6mix \
-  bash 15_formal_85k.sh 2>&1 | tee ~/formal_e6mix_$(date +%Y%m%d_%H%M).log
+🔍bash 15_formal_85k.sh 2>&1 | tee ~/formal_e6mix_$(date +%Y%m%d_%H%M).log
 #    评测同 ⑧⑨：ABC_CKPT_DIR 指 e6mix 目录；23 号 HISI_B200_E6_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e6mix
 
 # ⑪ 深度可视化（93 号）：挑几个 test 场景，每个窗口一张图——行 = B 与 E6 各档位并排，
-#    每 ckpt 两行（输入视角=被监督 / target 视角=未监督），列 = GT 图 | 渲染图 | GT 深度 | 预测深度 | |预测−GT|
-#    默认评 e6mix 目录、前 4 个场景；E6-pure 用 HISI_B200_E6_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e6
+#    每 ckpt 两行（输入视角=被监督 / target 视角=未监督），列 = GT 图 | 渲染图 | GT 深度 | 预测深度 | 预测−GT |，默认评 e6mix 目录、前 4 个场景
+🔍HISI_B200_E6_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e6 \
+ABC_STEPS=400000 \
+HISI_B200_HYPERSIM_TEST=~/w00950754/dataset/Hypersim_e6_converted/lists/test.txt \
+VIS_LIMIT=4 \
 bash 24_vis_depth.sh 2>&1 | tee ~/e6_vis_$(date +%Y%m%d_%H%M).log
 # 图在 $HISI_B200_E6_OUT_DIR/vis_depth/，把 2–3 张 png 拉回本机看
 ```
@@ -523,13 +528,13 @@ source ~/miniconda3/etc/profile.d/conda.sh && conda activate finesplat
 #    12c 自检硬门（rand→ones 等价，头号坑防线）+ 链路 200 步不崩 +
 #    photometric 跳高回落 sanity check + alpha_mean/alpha_sat 日志可见性。
 #    ⚠️ 冒烟不指望出 alpha 响应结论（200 步太短），真正判读在 ②开训后前 1–2K 步
-HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+🚀HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
 HISI_B200_ALPHA_W=0.1 \
-  bash 14b_smoke_alpha_bg.sh                      # 主档 0.1
-HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+bash 14b_smoke_alpha_bg.sh                      # 主档 0.1
+🚀HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
 HISI_B200_ALPHA_W=0.03 \
 HISI_B200_OUT_DIR=~/w00950754/model/exp448_smoke_alpha_bg_w003 \
-  bash 14b_smoke_alpha_bg.sh                      # 下限对照 0.03
+bash 14b_smoke_alpha_bg.sh                      # 下限对照 0.03
 #    ⚠️ 第二档必须换 OUT_DIR——14b 有硬门：ckpt 目录已有 .pt 拒绝启动
 #       （防 resume 误加载污染语义）
 #    判读：主档 photometric 跳高后几百步内回落大半 = 正常，直接定 0.1；
@@ -541,10 +546,10 @@ HISI_B200_OUT_DIR=~/w00950754/model/exp448_smoke_alpha_bg_w003 \
 #    ⚠️ E3 C80K 默认路径已内置（无需带变量，存在性+大小>100MB 检查）：
 #      ~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt
 #    ⚠️ 启动后前几百~2K 步把日志贴回给 AI（lazy 吸引子判读，方案 §12.2）
-HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+🚀HISI_B200_DATA_LIST=~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
 HISI_B200_GPUS=0,2,3,6 \
 HISI_B200_ALPHA_W=0.1 \
-  bash 15b_formal_alpha_bg.sh
+bash 15b_formal_alpha_bg.sh
 
 # ③ 曲线与评测
 #    16 号：OUT_DIR 指 15b 输出根（默认 exp448_alpha_bg；含 gpu_bN 子目录兜底搜索）
@@ -553,21 +558,24 @@ HISI_B200_ALPHA_W=0.1 \
 #    PLOT_ALPHA=1 的语义（2026-12-17 二次修订）：只画 alpha_dense_loss 独立栏
 #    （log y 轴，偶发 0.05 尖峰不压扁基线波动）；mean/sat 默认不画只打摘要
 #    （稳态无波动且信息冗余：mean=1−dense_loss 严格镜像）；PLOT_ALPHA_STAT=1 加回。
-HISI_B200_OUT_DIR=~/w00950754/model/exp448_alpha_bg \
+🔍HISI_B200_OUT_DIR=~/w00950754/model/exp448_alpha_bg \
 PLOT_ALPHA=1 \
-  bash 16_plot_curve.sh
-ABC_CKPT_DIR=~/w00950754/model/exp448_alpha_bg/4gpu_b2/ckpt_formal \
-ABC_STEPS=10000,40000,80000,120000 bash 17_eval_abc.sh
+bash 16_plot_curve.sh
+🔍ABC_CKPT_DIR=~/w00950754/model/exp448_alpha_bg/4gpu_b2/ckpt_formal \
+ABC_STEPS=10000,40000,80000,120000 \
+bash 17_eval_abc.sh
 
 # ④ 高斯级 σ 分布验证（E7 病灶定位，2026-12-17 新增；方案 §13）
 #    背景：60K 后 alpha_mean≈1.0/alpha_sat≈0.5/alpha_dense_loss≈0 三指标全程水平
 #    —— 像素级 α（累积覆盖）从 C80K 起点就饱和；但 lazy 解可能藏在**高斯级 σ**
 #    （半透明 σ 堆叠同样出饱和 α，像素级监控不可见）。70 号加开关捕获 σ 分布：
-ABC_CKPT_DIR=~/w00950754/model/exp448_alpha_bg/4gpu_b2/ckpt_formal \
-ABC_STEPS=60000 ABC_OPACITY_HIST=1 bash 17_eval_abc.sh
+🔍ABC_CKPT_DIR=~/w00950754/model/exp448_alpha_bg/4gpu_b2/ckpt_formal \
+ABC_STEPS=60000 ABC_OPACITY_HIST=1 \
+bash 17_eval_abc.sh
 #    再对 E3 C80K ckpt 跑一次——病灶是「起点存量」还是「E7 训出来的」，两边对比：
-ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal \
-ABC_STEPS=80000 ABC_OPACITY_HIST=1 bash 17_eval_abc.sh
+🔍ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal \
+ABC_STEPS=80000 ABC_OPACITY_HIST=1 \
+bash 17_eval_abc.sh
 #    判定树（输出尾部自动判读）：中间态 <5% → σ 已两极分化、无病灶，E7 归档
 #    「机制无可整改对象」负结果；>20% → lazy 解在高斯级坐实，E7 变体应直接推
 #    高斯 σ（|1−σ| 或 bimodal 正则，与同事对齐后再改）；5–20% 边界区结合曲线判读。
@@ -583,7 +591,7 @@ ABC_STEPS=80000 ABC_OPACITY_HIST=1 bash 17_eval_abc.sh
 #    ⚠️ 正在跑的训练加载的是旧版 13 号，无 tb 桥——想给在跑的 E7 加 tb：
 #      停掉重跑 15b（resume 从最新 ckpt 续跑，代价仅 DDP 重启）；或等跑完再说。
 #    tb 目录 = checkpoint_dir 同级 tb/（自动推导，14b/15b 零改动）：
-tensorboard --logdir ~/w00950754/model/exp448_alpha_bg/4gpu_b2/tb --port 6006
+🔍tensorboard --logdir ~/w00950754/model/exp448_alpha_bg/4gpu_b2/tb --port 6006
 #    本地浏览器访问：SSH tunnel 转发（ssh -L 6006:localhost:6006 <黄区登录>）
 #    开关：HISI_B200_TB=0 显式关闭（默认 1 开，未装 tensorboard 自动降级）
 ```
