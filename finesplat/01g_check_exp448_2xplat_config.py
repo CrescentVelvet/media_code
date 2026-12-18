@@ -572,6 +572,36 @@ def main() -> int:
                                 break
                 except Exception as _e:
                     c.ok(False, f"读数据清单失败：{_lp!r}（{_e}）")
+            # 混合清单（E6 混合臂，2026-12-18）：DL3DV 行没有 depth_path，Hypersim 行才有。
+            # 在前 200 行里找第一个「带 depth_path 的 json」做抽查；一个都没有 → 配置与清单不配。
+            _first = None
+            if _lp:
+                try:
+                    import json as _json
+                    import os as _os
+                    _cands = []
+                    with open(_lp, encoding="utf-8") as _f:
+                        for _line in _f:
+                            _line = _line.strip()
+                            if _line and not _line.startswith("#"):
+                                _cands.append(_line if _os.path.isabs(_line)
+                                              else _os.path.normpath(_os.path.join(_lp_dir, _line)))
+                            if len(_cands) >= 200:
+                                break
+                    for _c in _cands:
+                        try:
+                            with open(_c, encoding="utf-8") as _f:
+                                _fr0 = _json.load(_f)["frames"]
+                        except Exception:
+                            continue
+                        if any(fr.get("depth_path") for fr in _fr0):
+                            _first = _c
+                            break
+                    if _first is None:
+                        c.ok(False, f"清单前 {len(_cands)} 行没有任何带 depth_path 的 json"
+                             f"（data.depth_mode=on 却给了纯 DL3DV 清单？）")
+                except Exception as _e:
+                    c.ok(False, f"读清单失败：{_lp!r}（{_e}）")
             if _first:
                 try:
                     import json as _json
@@ -581,7 +611,7 @@ def main() -> int:
                     _dp = [fr.get("depth_path", "") for fr in _fr]
                     _have = sum(1 for p in _dp if p and _os.path.isfile(p))
                     c.ok(_have == len(_fr) and _have > 0,
-                         f"清单首行 json 的 frames 均带可读 depth_path（{_have}/{len(_fr)}）",
+                         f"首个带深度的 json：frames 均带可读 depth_path（{_have}/{len(_fr)}）",
                          f"缺深度文件的帧在训练中 valid=0（不算 loss）；json={_first}")
                     if _have:
                         try:

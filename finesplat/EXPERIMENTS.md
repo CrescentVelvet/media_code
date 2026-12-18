@@ -2,6 +2,26 @@
 
 按日期倒序。所有数字都标了口径；**没跑过的就写「未跑」，不填估计值**。
 
+## 2026-12-18 · E6 深度监督（纯 Hypersim 续训，D40K）几何改善成立、DL3DV 渲染 −2.6 dB（来源：黄区手动执行）
+
+**一句话结论：GT 深度监督（距离 L1，w=1000，仅输入视角）让几何变好——Hypersim 未监督 target 视角的
+渲染深度误差 −33%、DL3DV 跨视角深度一致性 −32%——但纯 Hypersim 续训 40K 步让 DL3DV PSNR 掉 2.6 dB，
+Hypersim 自身 PSNR 持平（+0.09）。几何命题成立，渲染命题不成立；按方案转 DL3DV+Hypersim 混合臂。**
+
+评测：23 号（90 号 Hypersim test 31 场景×2 窗口 + 91 号 DL3DV test 20 场景），B=E3 C80K，C=D40K。
+AI 未复核机器状态；完整表见 `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md` §7。
+
+| 指标 | B | D40K |
+|---|---|---|
+| Hypersim target 渲染深度 MAE | 1.53 m | 1.03 m |
+| Hypersim target δ<1.25 | 0.766 | 0.847 |
+| Hypersim target PSNR | 19.72 | 19.80 |
+| DL3DV 跨视角一致性 AbsRel | 0.310 | 0.212 |
+| DL3DV PSNR | 24.85 | 22.25 |
+
+配方：E3 C80K 暖启，纯 Hypersim（254 train 轨迹），lr 1e-5 / warmup 2000 / cosine 120K，
+batch 4×2，`depth_loss_weight=1000`（冒烟 ratio 1e-4～4e-4 定），`depth_mode=on`，opacity_bias +4 不动。
+
 ## 2026-12-04 凌晨 · 干预实验否决「渲染参数是瓶颈」，模糊归因训练量
 
 **一句话结论：opacity、scale、scale 上界这三个渲染自由度全部用因果干预排除——
