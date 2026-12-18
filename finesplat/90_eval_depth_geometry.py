@@ -360,8 +360,11 @@ def main():
     t0 = time.time()
     for label, path in ckpts:
         log(f"\n🏋️ 载入 {label}: {path}")
-        model = mod70.build_model(args.repo, args.cfg, path, args.res, False, dev)
+        # build_model 返回 (model, cfg, loadinfo)；cfg 已注入 inference 段，后续 scene 构造沿用它
+        model, cfg, loadinfo = mod70.build_model(args.repo, args.cfg, path, args.res, False, dev)
         model.eval()   # ⚠️ 官方 train() 重写未 return self，.eval() 不能链式取值（model.py:918）
+        log(f"    load_state_dict: missing={loadinfo.get('missing')} unexpected={loadinfo.get('unexpected')}"
+            + ("  ⚠️ unexpected≠0：ckpt 与 yaml 结构不匹配，结果不可信" if loadinfo.get("unexpected") else ""))
         rows = []
         for si, sj in enumerate(scenes):
             frames = mod70.load_frames(sj)
