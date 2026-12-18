@@ -543,6 +543,9 @@ E6-mix（DL3DV+Hypersim 各半，深度 loss 只作用于 Hypersim 样本）。�
    输入 dist / target 渲染深度 / floater / cv）+ 91 号（DL3DV 跨视角一致性）。B=E3 C80K 与 D 并排。
    本机验证：深度渲染在 gsplat 1.5.3 上单测通过（射线 ED=2.5 精确、z=2.5·cosθ、alpha 加权正确），
    一致性函数三组对照通过；完整链路需黄区 GPU（本机 finesplat env 的 gsplat 无 CUDA 后端）。
+   **可视化已备好（2026-12-18）**：`24_vis_depth.sh` → 93 号，每个 test 窗口一张图（行 = B 与 E6 各档位，
+   列 = GT 图/渲染图/GT 深度/预测深度/|预测−GT|，输入视角与 target 视角各一行），图在
+   `$OUT_DIR/vis_depth/`。本机用随机权重在 GPU 上跑通完整路径（mvp env + addict 桩），版式已核。
 6. 结果回填 `finesplat/EXPERIMENTS.md`（标「来源：黄区手动执行」，与本机数据分行，不混算）。
 
 ---

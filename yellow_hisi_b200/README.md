@@ -478,6 +478,12 @@ HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp6
 HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e6mix \
   bash 15_formal_85k.sh 2>&1 | tee ~/formal_e6mix_$(date +%Y%m%d_%H%M).log
 #    评测同 ⑧⑨：ABC_CKPT_DIR 指 e6mix 目录；23 号 HISI_B200_E6_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e6mix
+
+# ⑪ 深度可视化（93 号）：挑几个 test 场景，每个窗口一张图——行 = B 与 E6 各档位并排，
+#    每 ckpt 两行（输入视角=被监督 / target 视角=未监督），列 = GT 图 | 渲染图 | GT 深度 | 预测深度 | |预测−GT|
+#    默认评 e6mix 目录、前 4 个场景；E6-pure 用 HISI_B200_E6_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e6
+bash 24_vis_depth.sh 2>&1 | tee ~/e6_vis_$(date +%Y%m%d_%H%M).log
+# 图在 $HISI_B200_E6_OUT_DIR/vis_depth/，把 2–3 张 png 拉回本机看
 ```
 
 > 产物：`~/w00950754/dataset/Hypersim_e6_converted/{lists,jsons,depth,split_report.csv,scale_report.csv}`
