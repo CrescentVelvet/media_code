@@ -471,10 +471,10 @@ bash 17_eval_abc.sh
 #
 # ── 1) 混合清单（已生成过则跳过；Hypersim 占比 0.5，行数比 = 样本比）──
 ♻️python ../finesplat/92_build_mix_list.py \
-  --dl3dv ~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
-  --hypersim ~/w00950754/dataset/Hypersim_e6_converted/lists/train.txt \
-  --out ~/w00950754/dataset/Hypersim_e6_converted/lists/train_mix.txt \
-  --hs-frac 0.5
+--dl3dv ~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
+--hypersim ~/w00950754/dataset/Hypersim_e6_converted/lists/train.txt \
+--out ~/w00950754/dataset/Hypersim_e6_converted/lists/train_mix.txt \
+--hs-frac 0.5
 #    期望输出：DL3DV 7880 行，Hypersim 395 行×20 → 15780 行，Hypersim 占比 0.501
 #
 # ── 2) 13 号门（CFG_SRC=E6 yaml，DATA_LIST=混合清单；门 2 的 01g 12.6 会找第一个带深度的 json）──
@@ -491,9 +491,10 @@ HISI_B200_SMOKE_STEPS=200 HISI_B200_DEPTH_W=1000 \
 HISI_B200_MIGRATED_CKPT=~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt \
 HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth_supervision.yaml \
 HISI_B200_OUT_DIR=~/w00950754/model/exp448/exp448_smoke_e6mix2 \
-  bash 14_smoke_200.sh 2>&1 | tee ~/smoke_e6mix2_$(date +%Y%m%d_%H%M).log
+bash 14_smoke_200.sh 2>&1 | tee ~/smoke_e6mix2_$(date +%Y%m%d_%H%M).log
 #
 # ── 4) 正式 120K（e6mix2；DEPTH_W=1000；depth_erode_px=1 在 yaml 里）──
+#    ⚠️ 2026-12-18 重跑用新目录 e6mix2（首轮 e6mix 是双侧腐蚀版；15 号见旧目录有 ckpt 会自动续跑，别复用）
 🚀HISI_B200_DATA_LIST=~/w00950754/dataset/Hypersim_e6_converted/lists/train_mix.txt \
 HISI_B200_BATCH=2 HISI_B200_GPUS=0,2,3,6 HISI_B200_ENTRY=depth \
 HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
@@ -502,7 +503,7 @@ HISI_B200_DEPTH_W=1000 \
 HISI_B200_MIGRATED_CKPT=~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt \
 HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth_supervision.yaml \
 HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e6mix2 \
-  nohup bash 15_formal_85k.sh > ~/formal_e6mix2_$(date +%Y%m%d_%H%M).log 2>&1 &
+nohup bash 15_formal_85k.sh > ~/formal_e6mix2_$(date +%Y%m%d_%H%M).log 2>&1 &
 #    TensorBoard：tensorboard --logdir ~/w00950754/model/exp448/4gpu_b2_e6mix2/tb --port 6006
 #
 # ── 5) 评测（D40K 出来即可先评；通过条件：DL3DV PSNR 回到 E3 C80K ±0.3 dB，且几何改善保持）──
