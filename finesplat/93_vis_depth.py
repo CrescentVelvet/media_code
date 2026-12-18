@@ -27,6 +27,8 @@ _spec = importlib.util.spec_from_file_location("_e90", os.path.join(SCRIPT_DIR, 
 e90 = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(e90)
 log = e90.log
+_cmap_depth = None   # 在 main 里初始化（需要先 import matplotlib）：无效像素统一灰色
+_cmap_err = None
 
 
 def to_u8(img):
@@ -54,13 +56,19 @@ def run_ckpt_panel(model, cfg, frames, scene_dir, in_idx, out_idx, res, dev, nea
     def _panel(k, gt_rgb, render_rgb):
         """第 k 个渲染视角的面板；深度指标换回米制。"""
         gt_d_m = gt_t_m[k, 0].numpy()
-        valid = (v_t[k, 0].to(dev).to(torch.bool) & (al[k] > 0.5)).cpu().numpy() & (gt_d_m > 0)
+        # 三种掩码分开：
+        #   gt_full    = GT 本身有效（NaN/≤0 除外）——腐蚀只影响指标，不遮盖 GT 深度面板
+        #   pred_full  = 渲染置信 alpha>0.5 —— 预测深度面板只在没渲染到处置灰
+        #   valid      = 训练/指标口径（腐蚀后 & GT 有效 & alpha）——只用于差异图与指标
+        gt_full = gt_d_m > 0
+        pred_full = (al[k] > 0.5).cpu().numpy()
+        valid = pred_full & v_t[k, 0].to(dev).to(torch.bool).cpu().numpy() & gt_full
         m = e90.depth_metrics(ed[k], (gt_t_m[k, 0] * scale).to(dev), torch.from_numpy(valid).to(dev),
                               floater_min_scene=0.5 * scale) or {}
         return {
             "gt_rgb": gt_rgb, "render_rgb": render_rgb,
             "gt_depth": gt_d_m, "pred_depth": (ed[k] / scale).detach().cpu().numpy(),
-            "valid": valid,
+            "valid": valid, "gt_full": gt_full, "pred_full": pred_full,
             "mae_m": m.get("mae", float("nan")) / scale if m else float("nan"),
             "absrel": m.get("absrel", float("nan")), "delta1": m.get("delta1", float("nan")),
             "floater": m.get("floater_frac", float("nan")),
@@ -95,6 +103,11 @@ def main():
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from omegaconf import OmegaConf
+    global _cmap_depth, _cmap_err
+    _cmap_depth = plt.cm.turbo_r.copy()
+    _cmap_depth.set_bad("#b0b0b0")
+    _cmap_err = plt.cm.magma.copy()
+    _cmap_err.set_bad("#b0b0b0")
 
     dev = torch.device("cuda")
     cfg0 = OmegaConf.load(args.cfg)
@@ -156,18 +169,19 @@ def main():
             for ri, kind in enumerate(("input", "target")):
                 p = results[ji][l][kind]
                 r = 2 * li + ri
-                gt_d = np.ma.masked_where(~p["valid"], p["gt_depth"])
-                pr_d = np.ma.masked_where(~p["valid"], p["pred_depth"])
+                # GT/预测深度显示完整图（无效处灰色），差异图才按指标掩码排除（灰色=不计入指标）
+                gt_d = np.ma.masked_where(~p["gt_full"], p["gt_depth"])
+                pr_d = np.ma.masked_where(~p["pred_full"], p["pred_depth"])
                 err = np.ma.masked_where(~p["valid"], np.abs(p["pred_depth"] - p["gt_depth"]))
                 axes[r, 0].imshow(p["gt_rgb"]); axes[r, 0].set_ylabel(
                     f"{_row_tag}\n{'input (supervised)' if kind == 'input' else 'target (unsupervised)'}", fontsize=9)
                 axes[r, 1].imshow(p["render_rgb"])
                 axes[r, 1].set_title(f"render  PSNR {p['psnr']:.2f} dB", fontsize=8)
-                im2 = axes[r, 2].imshow(gt_d, cmap="turbo_r", vmin=0, vmax=vmax)
+                im2 = axes[r, 2].imshow(gt_d, cmap=_cmap_depth, vmin=0, vmax=vmax)
                 axes[r, 2].set_title(f"GT depth  p98={vmax:.1f} m", fontsize=8)
-                axes[r, 3].imshow(pr_d, cmap="turbo_r", vmin=0, vmax=vmax)
+                axes[r, 3].imshow(pr_d, cmap=_cmap_depth, vmin=0, vmax=vmax)
                 axes[r, 3].set_title(f"pred depth  MAE={p['mae_m']:.3f} m  d1={p['delta1']:.2f}", fontsize=8)
-                im4 = axes[r, 4].imshow(err, cmap="magma", vmin=0, vmax=args.err_clamp)
+                im4 = axes[r, 4].imshow(err, cmap=_cmap_err, vmin=0, vmax=args.err_clamp)
                 axes[r, 4].set_title(f"|pred - GT|  <= {args.err_clamp:.1f} m", fontsize=8)
                 for c in range(ncols):
                     axes[r, c].set_xticks([]); axes[r, c].set_yticks([])
