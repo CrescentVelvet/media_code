@@ -459,21 +459,41 @@ bash 17_eval_abc.sh
 🔍bash 23_eval_e6_geometry.sh 2>&1 | tee ~/e6_geom_$(date +%Y%m%d_%H%M).log
 # 贴回两个汇总表（输入 MAE / target MAE / δ<1.25 / floater / dist cv / PSNR；括号内 = 相对 B 的差）
 
-# ⑩ 混合臂 E6-mix（2026-12-18 黄区全量结果：E6-pure 几何改善[target 深度 −33%、DL3DV 一致性 −32%]
-#    但 DL3DV PSNR −2.6 dB，Hypersim PSNR 持平 → 按方案 §4.2 转混合；E6-pure 的 ckpt 保留作记录）
-#    DL3DV 样本无 depth_path → valid=0 → 深度 loss 只作用在 Hypersim 那一半；其余配方与 ⑥ 完全相同。
-#    1) 合并清单：Hypersim 占比 0.5（较小一方重复采样；行数比 = 样本比）
+# ⑩ 混合臂 E6-mix → **e6mix2 重跑**（2026-12-18）
+#    背景：E6-pure（纯 Hypersim）几何改善[target 深度 −33%、DL3DV 一致性 −32%] 但 DL3DV PSNR −2.6 dB → 转混合；
+#    首轮 e6mix 用的是旧的双侧腐蚀（细长物体被整条排除监督），停掉，改单侧腐蚀后重跑为 e6mix2。
+#    配方：E3 C80K 暖启 + DL3DV/Hypersim 各半 + 深度 loss（w=1000，只作用于 Hypersim 样本）+ 其余同 ⑥。
+#    ⚠️ OUT_DIR 必须是新目录 e6mix2：15 号见旧目录有 ckpt 会自动续跑，不能复用 4gpu_b2_e6mix。
+#
+# ── 0) 重打补丁（必做：11 号新增 [exp448-depth-erosion2] 单侧腐蚀；14/15 号会检查标记）──
+♻️bash 11_fetch_repos_weights.sh 2>&1 | tee ~/11_e6mix2_$(date +%Y%m%d_%H%M).log
+#    贴回补丁段：应看到 2xplat_exp448_depth_erosion2.patch「已打（1/1 个标记）」
+#
+# ── 1) 混合清单（已生成过则跳过；Hypersim 占比 0.5，行数比 = 样本比）──
 ♻️python ../finesplat/92_build_mix_list.py \
   --dl3dv ~/w00950754/dl3dv_960_fs/dl3dv_train.txt \
   --hypersim ~/w00950754/dataset/Hypersim_e6_converted/lists/train.txt \
   --out ~/w00950754/dataset/Hypersim_e6_converted/lists/train_mix.txt \
   --hs-frac 0.5
-#    2) 13 号门（CFG_SRC=E6 yaml，DATA_LIST=混合清单；01g 12.6 会自动找第一个带深度的 json 抽查）
+#    期望输出：DL3DV 7880 行，Hypersim 395 行×20 → 15780 行，Hypersim 占比 0.501
+#
+# ── 2) 13 号门（CFG_SRC=E6 yaml，DATA_LIST=混合清单；门 2 的 01g 12.6 会找第一个带深度的 json）──
 ♻️HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth_supervision.yaml \
 HISI_B200_DATA_LIST=~/w00950754/dataset/Hypersim_e6_converted/lists/train_mix.txt \
 HISI_B200_TARGET_SELECT=random \
 bash 13_gate_checks.sh
-#    3) 正式 120K（新 OUT_DIR；DEPTH_W 沿用 1000；先 HISI_B200_SMOKE_STEPS=200 冒烟看 ratio 与 depth 键）
+#
+# ── 3) 短冒烟 200 步（可选但建议：确认四个 depth 键、ratio 量级、s/step；新 OUT_DIR）──
+🚀HISI_B200_DATA_LIST=~/w00950754/dataset/Hypersim_e6_converted/lists/train_mix.txt \
+HISI_B200_GPUS=0,2,3,6 HISI_B200_ENTRY=depth \
+HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
+HISI_B200_SMOKE_STEPS=200 HISI_B200_DEPTH_W=1000 \
+HISI_B200_MIGRATED_CKPT=~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt \
+HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth_supervision.yaml \
+HISI_B200_OUT_DIR=~/w00950754/model/exp448/exp448_smoke_e6mix2 \
+  bash 14_smoke_200.sh 2>&1 | tee ~/smoke_e6mix2_$(date +%Y%m%d_%H%M).log
+#
+# ── 4) 正式 120K（e6mix2；DEPTH_W=1000；depth_erode_px=1 在 yaml 里）──
 🚀HISI_B200_DATA_LIST=~/w00950754/dataset/Hypersim_e6_converted/lists/train_mix.txt \
 HISI_B200_BATCH=2 HISI_B200_GPUS=0,2,3,6 HISI_B200_ENTRY=depth \
 HISI_B200_LR=1e-5 HISI_B200_WARMUP=2000 HISI_B200_TARGET_SELECT=random \
@@ -481,10 +501,18 @@ HISI_B200_STOP_STEPS=120000 HISI_B200_CKPT_EVERY=2000 \
 HISI_B200_DEPTH_W=1000 \
 HISI_B200_MIGRATED_CKPT=~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt \
 HISI_B200_CFG_SRC=~/w00950754/media_code/finesplat/configs/stage1/exp448_p8_gpp64_depth_supervision.yaml \
-#    ⚠️ 2026-12-18 重跑用新目录 e6mix2（首轮 e6mix 是双侧腐蚀版；15 号见旧目录有 ckpt 会自动续跑，别复用）
 HISI_B200_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e6mix2 \
-🔍bash 15_formal_85k.sh 2>&1 | tee ~/formal_e6mix_$(date +%Y%m%d_%H%M).log
-#    评测同 ⑧⑨：ABC_CKPT_DIR 指 e6mix2 目录；23/24 号 HISI_B200_E6_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e6mix2
+  nohup bash 15_formal_85k.sh > ~/formal_e6mix2_$(date +%Y%m%d_%H%M).log 2>&1 &
+#    TensorBoard：tensorboard --logdir ~/w00950754/model/exp448/4gpu_b2_e6mix2/tb --port 6006
+#
+# ── 5) 评测（D40K 出来即可先评；通过条件：DL3DV PSNR 回到 E3 C80K ±0.3 dB，且几何改善保持）──
+🔍ABC_CKPT_B=~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt \
+ABC_CKPT_DIR=~/w00950754/model/exp448/4gpu_b2_e6mix2/ckpt_formal \
+ABC_STEPS=40000,80000,120000 bash 17_eval_abc.sh
+🔍HISI_B200_E6_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e6mix2 \
+ABC_STEPS=40000,80000,120000 bash 23_eval_e6_geometry.sh 2>&1 | tee ~/e6mix2_geom_$(date +%Y%m%d_%H%M).log
+🔍HISI_B200_E6_OUT_DIR=~/w00950754/model/exp448/4gpu_b2_e6mix2 \
+ABC_STEPS=40000,80000,120000 bash 24_vis_depth.sh 2>&1 | tee ~/e6mix2_vis_$(date +%Y%m%d_%H%M).log
 
 # ⑪ 深度可视化（93 号）：挑几个 test 场景，每个窗口一张图——行 = B 与 E6 各档位并排，
 #    每 ckpt 两行（输入视角=被监督 / target 视角=未监督），列 = GT 图 | 渲染图 | GT 深度 | 预测深度 | 预测−GT |，默认评 e6mix 目录、前 4 个场景
