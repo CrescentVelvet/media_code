@@ -19,8 +19,12 @@ AI 未复核机器状态；完整表见 `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION
 | DL3DV 跨视角一致性 AbsRel | 0.310 | 0.212 |
 | DL3DV PSNR | 24.85 | 22.25 |
 
-配方：E3 C80K 暖启，纯 Hypersim（254 train 轨迹），lr 1e-5 / warmup 2000 / cosine 120K，
+配方：E3 C80K 暖启，纯 Hypersim（254 train 场景 / 395 条相机轨迹），lr 1e-5 / warmup 2000 / cosine 120K，
 batch 4×2，`depth_loss_weight=1000`（冒烟 ratio 1e-4～4e-4 定），`depth_mode=on`，opacity_bias +4 不动。
+
+**后续：混合臂 E6-mix（2026-12-18 启动）**——DL3DV 7,880 行 + Hypersim 395 行×20 = 15,780 行，
+Hypersim 占比 0.501；其余配方同上，OUT_DIR `4gpu_b2_e6mix`。通过条件：D40K 时 DL3DV PSNR 回到
+E3 C80K ±0.3 dB，且几何改善保持。结果待回填。
 
 ## 2026-12-04 凌晨 · 干预实验否决「渲染参数是瓶颈」，模糊归因训练量
 

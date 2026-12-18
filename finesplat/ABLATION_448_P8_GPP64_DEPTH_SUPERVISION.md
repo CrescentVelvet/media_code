@@ -362,6 +362,30 @@ DEPTH_EXPERIMENT §5.1 第 1 条（灾难性遗忘）保留为**观察项**：�
 DL3DV heldout 掉点——看 D40K / D80K / D120K 的 PSNR 曲线（§7）。掉点明显再立「DL3DV +
 Hypersim 混合」后续臂，E6 本身不混。
 
+**混合臂 E6-mix（2026-12-18 立，E6-pure 全量结果后的处置，README E6 ⑩）**
+
+E6-pure 实测 DL3DV PSNR −2.6 dB（§7），遗忘坐实 → 转混合。配方与 E6-pure **只差清单**：
+`92_build_mix_list.py` 合并 DL3DV train + Hypersim train，Hypersim 占比 0.5（样本占比 = 清单行数比，
+较小一方重复采样），固定种子 777 打乱。DL3DV 样本无 `depth_path` → valid 全 0 → 深度 loss 只作用在
+Hypersim 样本（§3.2「无深度样本跳过」），RGB loss 两边都算。
+
+| 项 | 值 |
+|---|---|
+| DL3DV train | 7,880 行（场景） |
+| Hypersim train | 395 行（轨迹，81 号 lists/train.txt） |
+| 重复采样 | Hypersim ×20 → 7,900 行 |
+| 混合清单 | 15,780 行，Hypersim 实际占比 **0.501** |
+| 清单路径 | `~/w00950754/dataset/Hypersim_e6_converted/lists/train_mix.txt` |
+| OUT_DIR | `~/w00950754/model/exp448/4gpu_b2_e6mix` |
+| 其余 | E3 C80K 暖启、lr 1e-5 / warmup 2000 / cosine 120K、batch 4×2、`DEPTH_W=1000`、opacity_bias +4 |
+
+⚠️ 口径说明：20× 重复是**采样加权**（每条 Hypersim 轨迹被抽中的概率 ×20），不是复制数据；Hypersim
+只有 395 条轨迹，每条一个 epoch 内平均被抽 ~20 次，对训练场景的拟合风险比纯臂更集中（§7 已记
+0.62 m vs 0.1 m 的差距），混合臂继续观察。占比是混合臂唯一的旋钮：DL3DV 仍掉点 → 降到 0.3；
+几何收益消失 → 升到 0.7。
+通过条件（D40K 用 17 号 + 23 号评）：DL3DV PSNR 回到 B 点 ±0.3 dB，且 Hypersim target 深度 MAE、
+DL3DV 一致性保持相对 B 点的改善。
+
 ---
 
 ## 5. 单臂 D2 + 参照（2026-12-17 重写：纯 Hypersim，去掉 D1ext）
