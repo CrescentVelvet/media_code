@@ -70,6 +70,9 @@
 #
 #   变量（都可 export 覆盖）：
 #     ABC_CKPT_A / ABC_CKPT_B                A/B 权重（见下方默认值）
+#       🔴 B 点 = 本实验的**起点**，随实验而变（2026-12-19 峰哥确认）：
+#         E3/E4 → 迁移产物 stage1_448_p8_gpp64.pt（默认）；E5 → 81 号级联初始 ckpt；
+#         **E6 / e6mix2 → E3 C80K**（E6 是从它续训的，用迁移产物当 B 会把 E3 的 80K 步算进 E6 的提升）
 #     ABC_CKPT_C                             指定单个 C 类权重文件（优先级最高）
 #     ABC_SCENES_FILE   测试场景清单（每行一个 opencv_cameras.json 绝对路径）
 #     ABC_GPUS          评测用卡（默认 0；训练占 3,4,5,6，与 0 号不冲突）
@@ -233,6 +236,13 @@ for _x in "${C_POINTS[@]}"; do
 done
 [ -f "$CKPT_A" ] || die "A 点权重不存在: $CKPT_A（先跑 11 号下载，或设 ABC_CKPT_A）"
 [ -f "$CKPT_B" ] || die "B 点权重不存在: $CKPT_B（先跑 11/13 号迁移，或设 ABC_CKPT_B）"
+# 防呆（2026-12-19）：评 E6/e6mix 却用了默认 B（迁移产物）→ D−B 会虚高，警告不拦
+case "${ABC_CKPT_DIR:-}" in
+  *e6*) case "$CKPT_B" in *stage1_448_p8_gpp64.pt)
+        warn "ABC_CKPT_DIR 含 e6 但 B 点是迁移产物（E6 的起点不是它）——E6/e6mix 的 B 应为 E3 C80K："
+        warn "  ABC_CKPT_B=~/w00950754/model/exp448/4gpu_b2_e3/ckpt_formal/ckpt_0000000000080000.pt";;
+      esac;;
+esac
 ok "A/B 在；C 类点 ${#C_POINTS[@]} 个"
 
 # ⚠️ sha256_partial 查不出中间块损坏（项目踩过：115K corrupted 被当合格），
