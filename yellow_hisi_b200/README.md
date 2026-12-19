@@ -459,6 +459,8 @@ bash 17_eval_abc.sh
 🔍bash 23_eval_e6_geometry.sh 2>&1 | tee ~/e6_geom_$(date +%Y%m%d_%H%M).log
 # 贴回两个汇总表（输入 MAE / target MAE / δ<1.25 / floater / dist cv / PSNR；括号内 = 相对 B 的差）
 
+# -----------------------------------------------------------------------------------
+
 # ⑩ 混合臂 E6-mix → **e6mix2 重跑**（2026-12-18）
 #    背景：E6-pure（纯 Hypersim）几何改善[target 深度 −33%、DL3DV 一致性 −32%] 但 DL3DV PSNR −2.6 dB → 转混合；
 #    首轮 e6mix 用的是旧的双侧腐蚀（细长物体被整条排除监督），停掉，改单侧腐蚀后重跑为 e6mix2。
