@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""DL3DV-ALL 下载器（480P / 960P）：断点续传 + 多线程并发 + 实时进度条。
+"""DL3DV-ALL 下载器（480P / 960P / 2K / 4K）：断点续传 + 多线程并发 + 实时进度条。
 
 数据集: https://huggingface.co/datasets/DL3DV/DL3DV-ALL-480P
         https://huggingface.co/datasets/DL3DV/DL3DV-ALL-960P
+        https://huggingface.co/datasets/DL3DV/DL3DV-ALL-2K
+        https://huggingface.co/datasets/DL3DV/DL3DV-ALL-4K
         gated(auto) —— 必须先在网页点 "Agree and access repository"，再带 HF token 下。
-        两个 repo 都是 10,581 个 zip / 11 个分卷目录（1K…11K）：
+        各 repo 都是 10,581 个 zip / 11 个分卷目录（1K…11K）：
           480P =  810.8 GB ( 755.1 GiB)     960P = 3015.0 GB (2807.9 GiB)
+          2K   = 11347.4 GB (10568.1 GiB)   4K   = 约 40 TB（--list 实测 39.9 TiB）
+        ⚠️ 每个 repo 都要**单独**点一次 Agree：2K 点过之前 resolve 返回 403。
 
-⚠️ 两套数据的文件名完全相同（场景 hash，如 1K/001dccbc….zip），只是内容不同
+⚠️ 各分辨率的文件名完全相同（场景 hash，如 1K/001dccbc….zip），只是内容不同
    （同一场景 56.5 MB vs 210.5 MB）。指向同一目录会静默覆盖对方，因此：
      1) 输出目录按 repo 名自动推导，不让人手写错
      2) 目标目录 _manifest.json 记录的 repo 不一致时直接拒跑（见 check_out_repo）
@@ -21,13 +25,15 @@
   export HF_TOKEN=hf_xxxxxx
   ./14_download_dl3dv.py --list                       # 看 480P 分卷（默认）
   ./14_download_dl3dv.py --repo 960P --list           # 看 960P 分卷
+  ./14_download_dl3dv.py --repo 2K --list             # 看 2K 分卷
   ./14_download_dl3dv.py --limit 3                    # 冒烟 3 个文件
   ./14_download_dl3dv.py --repo 960P --jobs 8         # 全量 960P（默认落 /data/sata）
-  ./14_download_dl3dv.py --repo 960P --volumes 1K 2K  # 只下两个分卷
+  ./14_download_dl3dv.py --repo 2K --jobs 8           # 全量 2K（10.3 TiB，约 26h @120MB/s）
+  ./14_download_dl3dv.py --repo 2K --volumes 1K 2K    # 只下两个分卷
   ./14_download_dl3dv.py --endpoint https://hf-mirror.com
   ./14_download_dl3dv.py --dry-run                    # 只统计不下
 
-  --repo 接受分辨率短名（480P / 960P）或完整 repo id（DL3DV/DL3DV-ALL-960P）。
+  --repo 接受分辨率短名（480P / 960P / 2K / 4K）或完整 repo id（DL3DV/DL3DV-ALL-2K）。
 
 设计要点:
   - 每个文件先写 <name>.part，中断后按 HTTP Range 续传；下完 atomically rename 成正式名
@@ -58,10 +64,12 @@ from urllib.request import (
 )
 
 DEFAULT_REPO = "DL3DV/DL3DV-ALL-480P"
-# 已核实存在的两套分辨率。--repo 也可直接给完整 repo id，走任何 DL3DV-ALL-* 变体。
+# 已核实的四套分辨率。--repo 也可直接给完整 repo id，走任何 DL3DV-ALL-* 变体。
 KNOWN_RES = {
     "480p": "DL3DV/DL3DV-ALL-480P",
     "960p": "DL3DV/DL3DV-ALL-960P",
+    "2k": "DL3DV/DL3DV-ALL-2K",
+    "4k": "DL3DV/DL3DV-ALL-4K",
 }
 REPO = DEFAULT_REPO  # 运行时由 --repo 覆盖（单进程 CLI，下载前设定，无需线程同步）
 MANIFEST = "_manifest.json"
@@ -70,7 +78,7 @@ REDIRECT_CODES = (301, 302, 303, 307, 308)
 
 
 def resolve_repo(s):
-    """把 '960P' / 'dl3dv/deliver-960p' 之类的写法归一到完整 repo id。"""
+    """把 '2K' / 'dl3dv/deliver-2k' 之类的写法归一到完整 repo id。"""
     if not s:
         return DEFAULT_REPO
     t = s.strip().strip("/")
@@ -82,8 +90,8 @@ def resolve_repo(s):
 def default_out_for(repo):
     """输出目录从 repo 名推导，绝不与另一分辨率共用。
 
-    两套 zip 文件名完全相同（场景 hash），共用目录会互相覆盖，所以这里不接受手写。
-    服务器落 SATA：/data 只剩 733 GiB，连 480P 的 755 GiB 都装不下，更别说 960P 的 2.7 TiB。
+    各分辨率 zip 文件名完全相同（场景 hash），共用目录会互相覆盖，所以这里不接受手写。
+    服务器落 SATA：/data 只剩 733 GiB，连 480P 的 755 GiB 都装不下，更别说 960P/2K/4K。
     这块盘是 HDD（~179 MB/s 写），全量写盘不是瓶颈——下载才 30～120 MB/s。
     """
     name = repo.rsplit("/", 1)[-1]
@@ -93,7 +101,7 @@ def default_out_for(repo):
 def check_out_repo(out, repo):
     """目标目录若已属于另一数据集，立刻停手。
 
-    文件名在 480P/960P 之间完全撞车，混放 = 静默覆盖已下好的数据，且事后无法分辨。
+    文件名在 480P/960P/2K/4K 之间完全撞车，混放 = 静默覆盖已下好的数据，且事后无法分辨。
     _manifest.json 是唯一可靠的归属凭据，所以它不一致就直接拒跑，不做"自动迁移"。
     """
     path = os.path.join(out, MANIFEST)
@@ -117,7 +125,7 @@ def check_out_repo(out, repo):
             f"❌ 目录归属冲突：{out}\n"
             f"   该目录的清单记录 repo = {have}\n"
             f"   本次要下     repo = {repo}\n"
-            f"   两套数据文件名完全相同，混放会覆盖已下好的文件。\n"
+            f"   各分辨率数据文件名完全相同，混放会覆盖已下好的文件。\n"
             f"   请换 --out，或先备份并删掉该目录。"
         )
 
@@ -671,15 +679,15 @@ def main():
     global REPO  # --repo 解析后覆盖，供 HF/清单/下载全链路使用
     setup_stdout()
     p = argparse.ArgumentParser(
-        description="DL3DV-ALL 断点续传下载器（480P / 960P）",
+        description="DL3DV-ALL 断点续传下载器（480P / 960P / 2K / 4K）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument(
         "--repo",
         default=DEFAULT_REPO,
-        help=f"数据集：分辨率短名（480P/960P）或完整 repo id（默认 {DEFAULT_REPO}）",
+        help=f"数据集：分辨率短名（480P/960P/2K/4K）或完整 repo id（默认 {DEFAULT_REPO}）",
     )
-    p.add_argument("--out", help="输出目录（默认按 repo 名推导，两套分辨率必须分开）")
+    p.add_argument("--out", help="输出目录（默认按 repo 名推导，各分辨率必须分开）")
     p.add_argument("--volumes", nargs="*", help="只下这些分卷，如: 1K 2K 3K")
     p.add_argument("--limit", type=int, help="最多下这么多文件（冒烟用）")
     p.add_argument("--jobs", type=int, default=4, help="并发文件数（默认 4）")
