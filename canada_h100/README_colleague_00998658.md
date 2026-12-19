@@ -4,6 +4,18 @@
 > 只读权限由 `00950754` 通过 ACL 授予，**可随时撤销**。
 > 配套文档：`HANDOVER_448_P8_GPP64_H100.md`（FineSplat 448/p8/gpp64 Stage-1 交接，与本文无关但同目录）
 
+## 🔴 开工前必读：当前**跑不了训练**
+
+2026-12-19 实测两个阻塞，**都与权限无关**：
+
+| 阻塞 | 状态 | 详见 |
+|---|---|---|
+| **Slurm 已关闭** | `sinfo` / `squeue` 全部报错，`12_sa_train.sh start` 失效 | §3 |
+| **8 张卡全被占满** | 每张 68.5/81.5 GB、利用率 92–99%（`00950754` 的训练已跑 2 天 9 小时） | §3.1 |
+
+**现在能做的**：读代码、改脚本、配环境、看监控（`11_gpu_monitor.py --once` 实测可用）、`--dry-run` 验参数。
+**要正式训练**：等 Slurm 恢复 **且** 有空闲卡。
+
 ---
 
 ## 0. 先跑这三条确认权限通了
@@ -70,31 +82,64 @@ grep -n "00950754/logs\|00950754/runs" 12_sa_train.sh 10_sa_train_job.bash
 
 ---
 
-## 3. ⚠️ Slurm 当前不可用（实测）
+## 3. 🔴 Slurm 已关闭 —— 当前**无法提交训练作业**
 
-`12_sa_train.sh:31 slurm_ok()` 用 `timeout 15 sinfo` 探测。**2026-12-19 实测 Slurm 不可用**：
+**管理员已关闭 Slurm**（2026-12-19 确认）。`12_sa_train.sh:31 slurm_ok()` 用 `timeout 15 sinfo` 探测，
+实测报错：
 
 ```
-squeue: error: resolve_ctls_from_dns_srv: res_nsearch error: Unknown host
-squeue: fatal: Could not establish a configuration source
+sinfo: error: resolve_ctls_from_dns_srv: res_nsearch error: Unknown host
+sinfo: error: fetch_config: DNS SRV lookup failed
+sinfo: fatal: Could not establish a configuration source
 ```
 
-脚本会**自动降级**（`12_sa_train.sh:74-75`）到 `12a_sa_train_noslurm.sh` 直接 torchrun。
-但那条路要求**在管理员允许直接训练的节点上**——登录节点没有 GPU。
+**影响**：`12_sa_train.sh start` / `ls` / `stop` / `tail` / `metrics` **全部失效**（都依赖 slurm）。
+`start` 会自动降级（`12_sa_train.sh:74-75`）到 `12a_sa_train_noslurm.sh` 直接 torchrun。
 
-**开工前先确认**：
+### 3.1 🔴 降级路径当前也跑不了：8 张卡全被占满
+
+实测（2026-12-19）登录节点 `nvidia-smi`：
+
+| 卡 | 已用 / 总量 | 利用率 |
+|---|---|---|
+| 0–7（全部） | **68.5 GB / 81.5 GB** | **92–99%** |
+
+8 个进程全部属于 `00950754`，是**已跑了 2 天 9 小时的 SplatAnything 全参训练**
+（`10_sa_train.py --res 504 --n-views 8 --rotate-every 500`）。
+
+→ **即使 Slurm 恢复或有空闲卡，也要先等这批训练结束或腾出卡。**
+冒烟可以先做（`--gpus 0 --iters 100`），但需要至少 1 张空闲卡。
+
+### 3.2 开工前先确认这两件事
+
 ```bash
-sinfo                      # 有输出 = Slurm 恢复
-nvidia-smi                 # 登录节点能看到卡吗
+sinfo                                  # 有输出 = Slurm 恢复；报错 = 仍关闭
+nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv
+                                       # 找空闲卡（memory.used 接近 0 的）
 ```
+
+**不要在别人占满的卡上叠加启动** —— 68.5/81.5 GB 只剩 13 GB，11 GB 的权重加载会 OOM。
+
+### 3.3 Slurm 恢复前能做什么
+
+| 能做 | 不能做 |
+|---|---|
+| 读代码 / 改脚本 / 配环境 | `12_sa_train.sh start`（slurm 挂） |
+| `python3 11_gpu_monitor.py` 看卡 | 正式训练（无空闲卡） |
+| 准备数据 / 核对权重 | `12_sa_train.sh ls` / `stop` / `tail`（全依赖 slurm） |
+| `--dry-run` 验参数（`12a_sa_train_noslurm.sh --dry-run`） | |
 
 ---
 
 ## 4. 常用命令
 
+> 🔴 **当前 Slurm 已关闭 + 8 卡全被占**（见 §3）——下面带 `start` / `ls` / `stop` 的命令**暂时都跑不了**，
+> 只有监控和 `--dry-run` 可用。
+
 ```bash
 cd /data/00950754/colleague_00998658/    # 改好的脚本副本
 
+# ⛔ 以下依赖 Slurm，关闭期间全部失效：
 ./12_sa_train.sh start                  # 8 卡 / 168h / 全参 / 25 万步
 ./12_sa_train.sh start 4 168h           # 4 卡
 ./12_sa_train.sh start 8 168h gshead    # 只训解码头（冒烟）
@@ -104,11 +149,32 @@ cd /data/00950754/colleague_00998658/    # 改好的脚本副本
 ./12_sa_train.sh metrics [RUNDIR]       # 汇总各 rank 指标
 ./12_sa_train.sh stop [JOBID]           # 停止（不给 ID 就停全部）
 
-# 监控（DCGM 主源）
+# ✅ 监控：实测可用（2026-12-19 实跑通过）
 python3 11_gpu_monitor.py               # 常驻，Ctrl-C 是唯一退出方式
+python3 11_gpu_monitor.py --once        # 单帧，立刻出结果
 python3 11_gpu_monitor.py --no-dcgm     # DCGM 拉不到时降级到纯 srun 采样
-python3 11_gpu_monitor.py --once        # 单帧
+
+# ✅ 无 Slurm 入口（需要空闲卡 + 允许直接训练的节点）
+./12a_sa_train_noslurm.sh --gpus 0,1 --iters 100 --dry-run   # 只验参数，不启动
 ```
+
+### 4.1 监控脚本实测状态（2026-12-19 跑通）
+
+```
+[2026-12-19 15:21:31] h100a011 · 无作业（GPU 表照常刷新）
+数据来源: dcgm-exporter @ h100a011
+合计  8 卡 · 显存 535.3G/633.4G (85%) · 平均 UTIL 99% · 功耗 2317W
+  0    H100 80G   98%  84%  66.9/79.2 GiB  60C  287W
+  ...
+```
+
+- ✅ **DCGM 可达**：`curl http://localhost:9835/metrics` 实测 `HTTP 200`，不用加 `--no-dcgm`
+- ✅ **NVML 可用**：`pynvml.nvmlInit()` 实测成功（8 卡）
+  > ⚠️ 脚本头部注释写「登录节点没有 NVML」是**旧环境结论，现在不成立**。
+  > 但 `PROCS` 进程表为空是正常的——DCGM 没有 PID 级指标，进程表走 `srun` 采样，
+  > **Slurm 关闭时进程表自然留空**，GPU 表照常刷新。
+- ⚠️ 用 `splatanything` env 里的 python（`/data/00950754/envs/splatanything/bin/python3`），
+  里面装了 `pynvml`。系统 python 可能没装。
 
 **环境变量**（`10_sa_train_job.bash:19-27` 有完整列表）：
 
