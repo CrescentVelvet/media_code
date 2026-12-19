@@ -26,8 +26,15 @@ ls    /data/00950754/code/media_code/canada_h100/12_sa_train.sh    # 训练入�
 ls -la /data/00950754/models/splatanything/                        # 权重（11 GB + 5 GB）
 ```
 
-`ls /data/00950754/` 会 **Permission denied** —— 这是**故意的**，根目录只给了穿透权限（`--x`），
-列不出里面有什么。你能访问的路径见 §1。
+`ls /data/00950754/` 现在**可以正常列出**（2026-12-19 已从 `--x` 改为 `r-x`）。
+**但列出来不代表能进** —— 下面这些目录**你进不去**（`other::---`，无 ACL）：
+
+```
+logs  runs  model  weights  datasets  output  tmp  conda_pkgs  .ssh  .torch_extensions_fs
+```
+
+进去会 `Permission denied`，这是**故意的**（别人的实验产物 / 密钥 / 备份）。
+你能访问的路径见 §1。
 
 ---
 
@@ -43,9 +50,12 @@ ls -la /data/00950754/models/splatanything/                        # 权重（11
 | `/data/00950754/models/splatanything/` | r-x | 权重（递归） |
 | `/data/00950754/envs/` | r-x | conda env（递归，40359 文件） |
 | `/data/00950754/.pip_cache` `.torch_extensions` | **rwx** | 缓存，需要写 |
-| `/data/00950754/` 本身 | **--x** | 只能穿透，**不能列目录** |
+| `/data/00950754/` 本身 | **r-x** | 可列目录、可穿透；**但未授权的子目录仍进不去** |
 
 **只读区域不要试图写入**（会 Permission denied，且会污染别人的实验产物）。
+
+> ⚠️ 注意 `model`（单数）和 `models`（复数）是**两个不同目录**：
+> 训练用的是 **`models/splatanything`**（已授权），`model/`（单数）是旧目录，你进不去。
 
 ---
 
@@ -214,13 +224,22 @@ if [ ! -f /data/00950754/models/splatanything/SplatAnything.ckpt ]; then
 
 ```bash
 U=00998658
+# 递归撤销
 setfacl -R -x u:$U /data/00950754/repos/SplatAnything
 setfacl -R -x u:$U /data/00950754/repos/glm_src
 setfacl -R -x u:$U /data/00950754/models/splatanything
 setfacl -R -x u:$U /data/00950754/envs
 setfacl -R -x u:$U /data/00950754/code/media_code/canada_h100
+setfacl -R -x u:$U /data/00950754/handover
+# 单层撤销（含根目录 —— 撤销后他连 ls 都不行）
 setfacl -x u:$U /data/00950754/code /data/00950754/code/media_code \
   /data/00950754/repos /data/00950754/models /data/00950754/handover \
   /data/00950754/.pip_cache /data/00950754/.torch_extensions \
   /data/00950754/colleague_$U /data/00950754
+
+# 验证已撤干净（应无任何 user:00998658 行）
+getfacl /data/00950754 | grep $U
 ```
+
+> ⚠️ **只撤根目录不够**：`handover/` 等子目录有自己的 ACL 条目，必须 `-R` 递归撤销。
+> 撤销后 `colleague_00998658/` 目录**本身仍存在**（只是他进不去），要彻底清掉用 `rm -rf`。
