@@ -888,7 +888,9 @@ HF **下载**实测（2026-11-30）：单流 29.9 MB/s、4 并发合计 ~120 MB/
 #       ⚠️ 必须用训练 env 的 python（twoxplat，PIL 10.0.1）跑，否则 PIL 版本不同就不再逐位等价
 #    🔴 test 保持原生 1920×1080：A'=E3@448 要从原生图缩放评测，和 E3 口径一致
 #    ⚠️ 下载没完也能转：23 号只认已改名的 *.zip，.part 自动忽略；下载完再跑一遍补齐（已完成场景自动 skip）
-#    ⚠️ workers 要实测（≥8 分钟窗口、Dirty 不持续涨）：960P 原生是 w2 最优；预缩后写量小，w4/w8 可能更快
+#    ✅ 实测（2026-12-20，与下载并行，各 60 场景）：w4 13.6 s/场景、w8 5.1、w16 4.8（12.5 场景/min，下载不受影响）、
+#       w32 3.1（19/min，但下载速率 100→39 MB/s，盘争抢）。瓶颈是单盘读带宽 ~210 MB/s，不是 CPU。
+#       → 下载期间 --workers 16，全量 10347 场景 ≈ 14 h；下载完成后可重测 w32（≈9 h）再切换
 cd /data/00950754/code/media_code/finesplat
 PY2X=/data/00950754/envs/twoxplat/bin/python   # 预缩用（训练 env）
 PYGEN=/data/00950754/envs/mvp/bin/python       # 原生 test 用（系统 python3 没有 numpy）
@@ -897,11 +899,11 @@ TRAIN_IDS=/data/sata/00950754/dl3dv/dl3dv_960_fs/train_scenes.txt     # 10347 = 
 
 # 1) test 140 场景，原生（约 1 小时）
 $PYGEN 23b_prepare_dl3dv_960.py --2k --subset test --scenes-file $TEST_IDS --workers 2
-# 2) train 预缩 768：先 30 个场景计时（看 s/场景 + 下载速率掉多少），再全量
-$PY2X 23b_prepare_dl3dv_960.py --2k --subset train --preresize 768 --scenes-file $TRAIN_IDS --limit 30 --workers 4
-$PY2X 23b_prepare_dl3dv_960.py --2k --subset train --preresize 768 --scenes-file $TRAIN_IDS --workers 4
+# 2) train 预缩 768，全量（w16；下载完成后重跑同一条补齐剩余场景，已完成的自动 skip）
+$PY2X 23b_prepare_dl3dv_960.py --2k --subset train --preresize 768 --scenes-file $TRAIN_IDS --workers 16
+head -1 $TRAIN_IDS > /tmp/e8_s1.txt                  # ⚠️ --scenes-file 要真实文件，进程替换 <(...) 传不到子进程
 # 3) 预缩 vs 原生逐位对拍（把 1 个 train 场景按原生也转一份到临时目录，再对拍）
-$PYGEN 23b_prepare_dl3dv_960.py --2k --subset train --scenes-file <(head -1 $TRAIN_IDS) \
+$PYGEN 23b_prepare_dl3dv_960.py --2k --subset train --scenes-file /tmp/e8_s1.txt \
     --out /data/sata/00950754/dl3dv/_native_probe --workers 1
 $PY2X 23d_check_preresize_parity.py --loader-repo /data/00950754/repos/2Xplat \
     --native-root /data/sata/00950754/dl3dv/_native_probe/train \
