@@ -208,8 +208,20 @@ E7 取消 warmup 的前提是「C80K 几何成熟且**结构不变**」。E8 两
 
 ### 4.3 解码与 IO
 
-2K 整帧解码 ≈ 4× 960P；`num_workers 4 / prefetch 2` 可能 IO-bound。冒烟看 GPU 利用率，
-< 80% 则 workers 提到 6–8（内存估算：768² 样本 float32 ≈ 141 MB，16 个在飞 ≈ 2.3 GB，无压力）。
+**决定（2026-12-20）：train 集在转换时预缩到 768²（`23b --2k --preresize 768`），test 集保持原生。**
+
+- 动机：原生 2K 全量转换每场景读 1 GB + 写 1 GB，H100 所在 SATA 单盘实测吞吐下约 4–5 天，不可接受。
+- 等价性：23 号 `--preresize` 直接 import 训练 loader 的 `_resize_to_cover` / `_center_square_crop`
+  做同两步，json 写换算后的 fx/fy/cx/cy 与 h/w=768，PNG 无损重编码。loader 之后拿到的图是 768×768：
+  `_resize_to_cover` 同尺寸 → 像素逐位相同；`_center_square_crop` 起点 0 → 内参逐位相同（H100 实测两者均 True）。
+  `23d_check_preresize_parity.py` 对同一场景的原生 / 预缩产物走 loader 路径做逐位对拍（像素、内参、json 三项），
+  本机合成 1920×1080 场景 5 帧全部相等；H100 上首场景必跑。
+  ⚠️ 转换必须用训练 env（twoxplat，PIL 10.0.1）的 python，PIL 版本不同就不再逐位等价。
+- 收益：写盘量 1/4（~10 TB → ~2.4 TB），每场景 IO −38%；训练期每帧解码从 1080p 变 768²，且省掉 loader 内 resize，
+  dataloader CPU 开销约 1/4。实际转换墙钟【待 30 场景计时回填】，预期 1.5–3 天。
+- 代价：train 产物是 **768 专用**，以后换分辨率需重转（用户已接受）。test 保持原生是为了 A'=E3@448 的评测口径与 E3 一致；
+  C'@768 在原生 test 上走 loader 缩放，与训练预处理逐位相同。
+- `num_workers 4 / prefetch 2` 维持 E3 配方；预缩后 IO-bound 风险基本消除，冒烟仍看 GPU 利用率。
 
 ---
 
@@ -341,7 +353,7 @@ E8 = E3 C80K + **768 数据 + 再训 120K 步**。E3 自己 85K→120K 的对照
 
 | # | 项 | 核实方式 |
 |---|---|---|
-| 1 | 2K 包的目录布局、图像目录名、实际像素 | 23c `--probe` |
+| 1 | 2K 包的目录布局、图像目录名、实际像素 | ✅ 2026-12-20 实测：`images_2/`、PNG 1920×1080、scale=2.0；场景 ID 与 960P 一致 |
 | 2 | 2K 是否覆盖 E3 的全部 train scene_id 与 20 个 test scene | 清单对拍 |
 | 3 | `scale_bias` −5.5137 vs −6.9 的 B' 点 heldout | 70 号两档各跑一次 |
 | 4 | s/step、峰值显存、GPU 利用率（batch 2） | 14 号冒烟 200 步 |
@@ -349,7 +361,7 @@ E8 = E3 C80K + **768 数据 + 再训 120K 步**。E3 自己 85K→120K 的对照
 | 6 | 单 ckpt 大小、60 档总量 | 黄区 `du` |
 | 7 | E3 C80K 的 70 号 heldout 精确值 | 与 E8 同批重评 |
 | 8 | 前 200 步 loss 是否有 > 2× 跳变（决定 warmup 2000 还是 0） | 14 号冒烟 |
-| 9 | 23c 的 `images_dir` 是否已参数化 | 读 23c 参数表 |
+| 9 | 预缩转换的 s/场景 与 workers 最优值；H100 首场景 23d 对拍 | `23b --2k --preresize 768 --limit 30`（w4 / w8 各 ≥8 分钟）+ `23d` |
 | 10 | E3 `dl3dv_train.txt` 实际行数 | `wc -l` |
 
 ---

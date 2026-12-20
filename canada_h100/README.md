@@ -877,25 +877,40 @@ HF **下载**实测（2026-11-30）：单流 29.9 MB/s、4 并发合计 ~120 MB/
 |---|---|---|---|
 | **E3 C80K 权重**（含 `ema` 键） | `/data/sata/00950754/model/exp448/e3_c80k/ckpt_0000000000080000.pt` | 本机 `D:\dataset\测试数据\前馈重建训练结果\B003-ABLATION_448_P8_GPP64_e3\` 用 **65 号**传上去（4.66 GiB，约 1–1.5 h）。**不用同事在 H100 训的 448 版本** | 65 号两端 sha256 对拍；61 号门 1：10b 转成 gpp16 起点 + 01i 同形状加载核验 |
 | **2Xplat 仓 + 全部补丁** | `/data/00950754/repos/2Xplat` | 已有；60 号幂等复核补丁（与黄区 11 号同清单同顺序） | 60 号输出「已打过 n/n」 |
-| **DL3DV-2K 训练 / 测试清单** | `/data/sata/00950754/dl3dv/dl3dv_2k_fs/dl3dv_train_2k.txt` / `dl3dv_test_2k.txt`（每行一个 `opencv_cameras.json` 绝对路径） | 23b `--2k` 转换 + 一行 sed 生成 json 清单，见下 | 61 号门 3：首帧分辨率 1920×1080、推导 scale、横向视野 ≈ 56% |
+| **DL3DV-2K 训练清单（预缩 768²）** | `/data/sata/00950754/dl3dv/dl3dv_2k_fs_768/dl3dv_train_2k.txt`（每行一个 `opencv_cameras.json` 绝对路径） | 23b `--2k --preresize 768`（训练 env 的 python），见下 | 61 号门 3：json `preresize=768`、h/w=768；可选 23d 与原生逐位对拍 |
+| **DL3DV-2K 测试清单（原生）** | `/data/sata/00950754/dl3dv/dl3dv_2k_fs/dl3dv_test_2k.txt` | 23b `--2k --subset test`，**保持原生 1920×1080**（A'=E3@448 要从原生缩放评测） | 同上 |
 
 ```bash
-# ── 2K 数据（10.3 TiB zip 落 SATA；下载见 6.6 的 14 号；转换 = 23b --2k，e7225f0 已在 H100 实测）──
+# ── 2K 数据（10.3 TiB zip 落 SATA；下载见 6.6 的 14 号；转换 = 23b --2k）──
 #    2K 实测：zip 内 images_2/、PNG 1920×1080、transforms 声明 3840×2160 → scale=2.0；场景 ID 与 960P 完全一致
-#    train 清单 = 960P 的 train_scenes.txt（10347，即 E3 的训练集合）；test = 官方 140
-#    ⚠️ workers=2 是实测最优（单盘 HDD，w4 只有 w2 的 37%）；2K 每场景读 1 GB + 写 1 GB，全量约 4–5 天
+#    🔴 train 用 --preresize 768：转换时直接按训练 loader 的同款函数缩放+中心裁成 768²，
+#       写盘量 1/4（10 TB → 2.4 TB）、训练期解码开销 1/4；与 loader 现场缩放逐位等价（23d 对拍，61 号门可自动跑）
+#       ⚠️ 必须用训练 env 的 python（twoxplat，PIL 10.0.1）跑，否则 PIL 版本不同就不再逐位等价
+#    🔴 test 保持原生 1920×1080：A'=E3@448 要从原生图缩放评测，和 E3 口径一致
+#    ⚠️ 下载没完也能转：23 号只认已改名的 *.zip，.part 自动忽略；下载完再跑一遍补齐（已完成场景自动 skip）
+#    ⚠️ workers 要实测（≥8 分钟窗口、Dirty 不持续涨）：960P 原生是 w2 最优；预缩后写量小，w4/w8 可能更快
 cd /data/00950754/code/media_code/finesplat
-PY=/data/00950754/envs/mvp/bin/python            # ⚠️ 系统 python3 没有 numpy
-$PY 23b_prepare_dl3dv_960.py --2k --subset train --limit 5 --dry     # 小试：看 s/场景
-$PY 23b_prepare_dl3dv_960.py --2k --subset test \
-    --scenes-file /data/00950754/repos/FineSplat/src/data/DL3DV/test_scenes.txt --workers 2
-$PY 23b_prepare_dl3dv_960.py --2k --subset train \
-    --scenes-file /data/sata/00950754/dl3dv/dl3dv_960_fs/train_scenes.txt --workers 2
-# 23b 产出的是 scene_id 清单（train_scenes.txt）；E8 要的是 json 路径清单，一行生成：
-FS2K=/data/sata/00950754/dl3dv/dl3dv_2k_fs
-sed "s#^\#$FS2K/train/&#; s#\$#/opencv_cameras.json#" $FS2K/train_scenes.txt > $FS2K/dl3dv_train_2k.txt
-for s in $(cat /data/00950754/repos/FineSplat/src/data/DL3DV/test_scenes.txt); do echo "$FS2K/test/$s/opencv_cameras.json"; done > $FS2K/dl3dv_test_2k.txt
-# 输出：$FS2K/dl3dv_train_2k.txt（10347 行）、dl3dv_test_2k.txt（140 行）—— 即 61/62/63 号的 E8_DATA_LIST / E8_TEST_LIST
+PY2X=/data/00950754/envs/twoxplat/bin/python   # 预缩用（训练 env）
+PYGEN=/data/00950754/envs/mvp/bin/python       # 原生 test 用（系统 python3 没有 numpy）
+TEST_IDS=/data/00950754/repos/FineSplat/src/data/DL3DV/test_scenes.txt
+TRAIN_IDS=/data/sata/00950754/dl3dv/dl3dv_960_fs/train_scenes.txt     # 10347 = E3 的训练集合
+
+# 1) test 140 场景，原生（约 1 小时）
+$PYGEN 23b_prepare_dl3dv_960.py --2k --subset test --scenes-file $TEST_IDS --workers 2
+# 2) train 预缩 768：先 30 个场景计时（看 s/场景 + 下载速率掉多少），再全量
+$PY2X 23b_prepare_dl3dv_960.py --2k --subset train --preresize 768 --scenes-file $TRAIN_IDS --limit 30 --workers 4
+$PY2X 23b_prepare_dl3dv_960.py --2k --subset train --preresize 768 --scenes-file $TRAIN_IDS --workers 4
+# 3) 预缩 vs 原生逐位对拍（把 1 个 train 场景按原生也转一份到临时目录，再对拍）
+$PYGEN 23b_prepare_dl3dv_960.py --2k --subset train --scenes-file <(head -1 $TRAIN_IDS) \
+    --out /data/sata/00950754/dl3dv/_native_probe --workers 1
+$PY2X 23d_check_preresize_parity.py --loader-repo /data/00950754/repos/2Xplat \
+    --native-root /data/sata/00950754/dl3dv/_native_probe/train \
+    --pre-root /data/sata/00950754/dl3dv/dl3dv_2k_fs_768/train --scene $(head -1 $TRAIN_IDS)
+# 4) 生成 json 路径清单（23b 产出的是 scene_id 清单）
+FS2K=/data/sata/00950754/dl3dv/dl3dv_2k_fs; FS768=/data/sata/00950754/dl3dv/dl3dv_2k_fs_768
+sed "s#^\#$FS768/train/&#; s#\$#/opencv_cameras.json#" $FS768/train_scenes.txt > $FS768/dl3dv_train_2k.txt
+for s in $(cat $TEST_IDS); do echo "$FS2K/test/$s/opencv_cameras.json"; done > $FS2K/dl3dv_test_2k.txt
+# 输出：$FS768/dl3dv_train_2k.txt（10347 行）= E8_DATA_LIST；$FS2K/dl3dv_test_2k.txt（140 行）= E8_TEST_LIST
 ```
 
 ### 执行顺序（登录节点）
@@ -903,7 +918,7 @@ for s in $(cat /data/00950754/repos/FineSplat/src/data/DL3DV/test_scenes.txt); d
 ```bash
 cd /data/00950754/code/media_code && git pull --ff-only
 export E8_E3_CKPT=/data/sata/00950754/model/exp448/e3_c80k/ckpt_0000000000080000.pt
-export E8_DATA_LIST=/data/sata/00950754/dl3dv/dl3dv_2k_fs/dl3dv_train_2k.txt
+export E8_DATA_LIST=/data/sata/00950754/dl3dv/dl3dv_2k_fs_768/dl3dv_train_2k.txt
 export E8_TEST_LIST=/data/sata/00950754/dl3dv/dl3dv_2k_fs/dl3dv_test_2k.txt
 
 # ⓪ 传 E3 权重（在本机 WSL 跑，不在 H100 上；断线重跑同一条即续传，传完自动两端 sha256 对拍）
@@ -919,6 +934,7 @@ wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/canada_h100/65_e8_upload_e3_ckp
 🔍sbatch --export=ALL canada_h100/61_e8_gate_job.bash
 # 日志：/data/sata/00950754/stage1_e8/logs/gate_<jobid>.out
 # 必须看到：10b 的 Converted pretrained ... 64 -> 16、01i「模型头 (368, 1024) 与起点逐位相同」、opacity_bias=4.0、E8_GATE_DONE
+# 可选：E8_NATIVE_ROOT=/data/sata/00950754/dl3dv/_native_probe/train E8_PRE_ROOT=/data/sata/00950754/dl3dv/dl3dv_2k_fs_768/train → 门 3 加跑 23d 逐位对拍
 
 # ③ 冒烟 200 步（8 卡，≤2h）：测显存峰值与 s/step；不产出权重
 🚀sbatch --export=ALL,E8_SMOKE_BATCH=1 canada_h100/62_e8_smoke_job.bash
@@ -951,8 +967,8 @@ sbatch --export=ALL,E8_LIMIT=3 canada_h100/64_e8_eval_job.bash
   与 yaml 是运行时读取的，训练期间**不要改** `finesplat/` 里的训练入口。
 - ⚠️ 2Xplat 仓 `/data/00950754/repos/2Xplat` 已带历史实验补丁；60 号只做「缺哪个补哪个」，不会回滚。
   若 `git apply --check` 失败，先看该仓 `git status/diff`，不要强行重打。
-- ⚠️ 2K 整帧解码是 960P 的 4×，`num_workers 4` 可能 IO-bound：冒烟看 GPU 利用率，<80% 把 yaml 的
-  `num_workers` 提到 6–8（仅此一处允许偏离 E3 配方，回填方案 §4.3）。
+- ℹ️ train 集已预缩到 768²（§6.8 数据步骤 2），训练期解码开销与 960P 同量级，`num_workers 4` 维持 E3 配方；
+  冒烟仍看 GPU 利用率。<80% 再考虑提 workers（回填方案 §4.3）。
 - ⚠️ 所有脚本默认路径可被 `E8_REPO_2X / E8_PY / E8_BASE / E8_CFG_SRC` 覆盖；路径写法与黄区不同（Slurm +
   `/data/sata/00950754/stage1_e8`），**不要**把黄区 14/15 号拷过来改路径。
 

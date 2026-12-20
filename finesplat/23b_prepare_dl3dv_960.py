@@ -169,6 +169,11 @@ def main() -> int:
     ap.add_argument("--verify-n", type=int, default=3)
     ap.add_argument("--no-manifest", action="store_true",
                     help="跳过转换后的清单核对")
+    ap.add_argument("--preresize", type=int, default=0,
+                    help=">0：转换时按训练 loader 同款函数预缩成 N×N（E8 train 用 768；test 保持原生）。"
+                         "⚠️ 必须用训练 env 的 python（twoxplat）跑，PIL 版本要与训练一致")
+    ap.add_argument("--loader-repo", default="/data/00950754/repos/2Xplat")
+    ap.add_argument("--png-level", type=int, default=1)
     args = ap.parse_args()
 
     if not os.path.isfile(PREP):
@@ -178,6 +183,7 @@ def main() -> int:
     recipe = "2K" if args.use_2k else "960P"
     scale = 2.0 if args.use_2k else 4.0
     images_dir = "images_2" if args.use_2k else "images_4"
+    out_images_dir = f"images_{args.preresize}" if args.preresize else images_dir
     src = args.src or (D2K if args.use_2k else D960)
     out = args.out or (O2K if args.use_2k else O960)
 
@@ -198,6 +204,9 @@ def main() -> int:
         return 1
 
     cmd = base + ["--subset", args.subset, "--workers", str(args.workers)]
+    if args.preresize:
+        cmd += ["--preresize", str(args.preresize), "--loader-repo", args.loader_repo,
+                "--png-level", str(args.png_level)]
     if args.scenes_file:
         cmd += ["--scenes-file", args.scenes_file]
     if args.limit:
@@ -207,7 +216,11 @@ def main() -> int:
 
     print(f"🚀 [{recipe}/{args.subset}] 转调 23 号")
     print(f"  📁 源: {src}")
-    print(f"  💾 出: {out}/{args.subset}/  ({images_dir}, SCALE={scale})")
+    print(f"  💾 出: {out}/{args.subset}/  ({out_images_dir}, SCALE={scale}"
+          f"{f', 预缩 {args.preresize}²' if args.preresize else ', 原生'})")
+    if args.preresize and "twoxplat" not in sys.executable:
+        print(f"  ⚠️  当前 python 是 {sys.executable}，不是训练 env（twoxplat）——"
+              f"预缩要求 PIL 与训练一致，否则 loader 侧不再逐位等价")
     rc = subprocess.call(cmd)
     if rc != 0:
         print(f"❌ 23 号返回 {rc}")
@@ -215,7 +228,7 @@ def main() -> int:
 
     if not args.dry and not args.no_manifest:
         rc2 = check_manifest(out, args.subset, args.scenes_file,
-                             images_dir=images_dir, scale=scale, recipe=recipe)
+                             images_dir=out_images_dir, scale=scale, recipe=recipe)
         check_disjoint(out)   # 只在两套都在时才报，否则静默
         return rc2
     return 0

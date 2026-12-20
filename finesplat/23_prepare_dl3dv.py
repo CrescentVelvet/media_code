@@ -118,14 +118,48 @@ def frames_from_transforms(t: dict, scale: float = SCALE,
     return out
 
 
+def _preresize_one_frame(png_bytes: bytes, frame: dict, size: int, loader_repo: str,
+                         png_level: int) -> tuple[bytes, dict]:
+    """把一帧原生 PNG 按 **训练 loader 的同一套函数** 预缩到 size×size。
+
+    为什么能逐位等价（2026-12-20 H100 实测）：loader 对每帧做
+      `_resize_to_cover(im, size, size)` → `_center_square_crop(im, K, size)`，
+    其中 K = [fx,fy,cx,cy]·[sw/ow, sh/oh, sw/ow, sh/oh] 再减裁剪起点。
+    这里直接 import 2Xplat 的这两个函数做同样两步，写出 size×size PNG 与换算后的 K。
+    loader 之后拿到的图是 size×size：`_resize_to_cover` 同尺寸 → 像素逐位相同，
+    `_center_square_crop` 起点为 0 → 内参逐位相同（两者均实测 True）。
+    ⚠️ 必须用训练 env 的 python 跑（PIL 版本一致）；--loader-repo 指向训练用的 2Xplat 仓。
+    PNG 无损，不多引入误差；compress_level=1 换编码速度（6→1：259ms→~50ms/帧）。
+    """
+    import io
+    from PIL import Image
+    if loader_repo not in sys.path:
+        sys.path.insert(0, loader_repo)
+    from src.utils.dataset_utils import _resize_to_cover, _center_square_crop
+    im = Image.open(io.BytesIO(png_bytes))
+    im.load()
+    im, ow, oh, sw, sh = _resize_to_cover(im, size, size)
+    K = np.array([frame["fx"], frame["fy"], frame["cx"], frame["cy"]], dtype=np.float64)
+    K = K * np.array([sw / ow, sh / oh, sw / ow, sh / oh])
+    im, K = _center_square_crop(im, K, size)
+    buf = io.BytesIO()
+    im.save(buf, format="PNG", compress_level=png_level)   # 保留原 mode（RGB/RGBA），与 loader 看到的一致
+    new = dict(frame)
+    new.update({"h": int(im.size[1]), "w": int(im.size[0]),
+                "fx": float(K[0]), "fy": float(K[1]), "cx": float(K[2]), "cy": float(K[3])})
+    return buf.getvalue(), new
+
 def convert_one(zip_path: str, out_root: str, dry: bool = False,
                 subset: str = "train", scale: float = SCALE,
-                images_dir: str = IMAGES_DIR) -> tuple[str, str, str]:
+                images_dir: str = IMAGES_DIR, preresize: int = 0,
+                loader_repo: str = "", png_level: int = 1) -> tuple[str, str, str]:
     """转换单个 zip 到 <out_root>/<subset>/<scene_id>/。返回 (scene_id, status, detail)。
     status: ok/skip/fail。subset=test 用于评测数据（官方 root/split 约定）。
-    scale/images_dir 显式入参（不靠全局），因为本函数跑在子进程里。"""
+    scale/images_dir 显式入参（不靠全局），因为本函数跑在子进程里。
+    preresize>0：输出目录名改为 images_<size>/，帧图与内参按 loader 同款函数预缩（见 _preresize_one_frame）。"""
     scene_id = os.path.splitext(os.path.basename(zip_path))[0]
     sdir = os.path.join(out_root, subset, scene_id)
+    out_images_dir = f"images_{preresize}" if preresize else images_dir
     jp = os.path.join(sdir, "opencv_cameras.json")
 
     try:
@@ -140,6 +174,8 @@ def convert_one(zip_path: str, out_root: str, dry: bool = False,
         try:
             t = json.loads(zf.read(tf_names[0]))
             frames = frames_from_transforms(t, scale, images_dir)
+            for fr in frames:   # 输出目录名（预缩时不是 zip 内的原目录名）
+                fr["file_path"] = f"{out_images_dir}/{os.path.basename(fr['file_path'])}"
         except Exception as e:
             return scene_id, "fail", f"transforms: {e}"
 
@@ -150,9 +186,11 @@ def convert_one(zip_path: str, out_root: str, dry: bool = False,
             try:
                 with open(jp, encoding="utf-8") as f:
                     old = json.load(f)
-                if len(old.get("frames", [])) == len(frames):
+                # 预缩档位也必须一致：同一目录里旧的原生产物不能被当成「已完成」
+                if (len(old.get("frames", [])) == len(frames)
+                        and int(old.get("preresize", 0) or 0) == preresize):
                     ids = {os.path.basename(fr["file_path"]) for fr in frames}
-                    idir = os.path.join(sdir, images_dir)
+                    idir = os.path.join(sdir, out_images_dir)
                     have = set(os.listdir(idir)) if os.path.isdir(idir) else set()
                     if ids <= have:
                         return scene_id, "skip", f"{len(frames)} frames"
@@ -169,16 +207,40 @@ def convert_one(zip_path: str, out_root: str, dry: bool = False,
         if dry:
             return scene_id, "ok", f"dry {len(frames)} frames"
 
-        os.makedirs(os.path.join(sdir, images_dir), exist_ok=True)
-        # json 先写 tmp 再原子替换，防中断留半截
+        os.makedirs(os.path.join(sdir, out_images_dir), exist_ok=True)
+        out_json = {"scene_name": scene_id, "frames": frames}
+        pngs: list[tuple[str, bytes]] = []   # 预缩模式：(basename, 重编码后的 PNG 字节)
+        if preresize:
+            # 预缩：先把全部帧在内存里转好、内参定稿，再写 json 与 png ——
+            # 这样中断在任何时刻都不会留下「json 已标 preresize 但内参/图是原生」的半成品
+            by_name = {os.path.basename(f["file_path"]): f for f in frames}
+            for n in sorted(names):
+                if f"/{images_dir}/" in "/" + n and n.endswith(".png"):
+                    bn = os.path.basename(n)
+                    raw, fr_new = _preresize_one_frame(zf.read(n), by_name[bn], preresize,
+                                                       loader_repo, png_level)
+                    by_name[bn].update(fr_new)
+                    pngs.append((bn, raw))
+            out_json["preresize"] = preresize
+            out_json["preresize_source"] = {"images_dir": images_dir, "scale": scale,
+                                            "loader_repo": os.path.abspath(loader_repo)}
+            # json 先写 tmp 再原子替换，防中断留半截（此时内参已定稿）
+            tmp = jp + ".tmp"
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                json.dump(out_json, f)
+            os.replace(tmp, jp)
+            for bn, raw in pngs:
+                with open(os.path.join(sdir, out_images_dir, bn), "wb") as w:
+                    w.write(raw)
+            return scene_id, "ok", f"{len(frames)} frames preresize={preresize}"
+        # ── 原生路径（480P 已 md5 对拍 = 不解码不转码；960P/2K 同样不解码）—— 与旧版逐位一致 ──
         tmp = jp + ".tmp"
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            json.dump({"scene_name": scene_id, "frames": frames}, f)
+            json.dump(out_json, f)
         os.replace(tmp, jp)
-        # png 原样复制（480P 已 md5 对拍 = 不解码不转码；960P 同样不解码）
         for n in sorted(names):
             if f"/{images_dir}/" in "/" + n and n.endswith(".png"):
-                dst = os.path.join(sdir, images_dir, os.path.basename(n))
+                dst = os.path.join(sdir, out_images_dir, os.path.basename(n))
                 if os.path.isfile(dst) and os.path.getsize(dst) == zf.getinfo(n).file_size:
                     continue
                 with open(dst, "wb") as w:
@@ -392,6 +454,15 @@ def main() -> int:
                     help="960P/2K 用：对同一 zip 验 w2c 与分辨率无关、内参恰为整数倍")
     ap.add_argument("--verify-n", type=int, default=3,
                     help="--verify-cross-scale 抽几个 zip")
+    ap.add_argument("--preresize", type=int, default=0,
+                    help=">0：转换时按训练 loader 同款函数把每帧预缩成 N×N（E8 用 768），"
+                         "输出目录名 images_<N>/，json 写换算后的内参与 preresize 标记。"
+                         "必须用训练 env 的 python 跑（PIL 版本一致），见 --loader-repo")
+    ap.add_argument("--loader-repo", default="/data/00950754/repos/2Xplat",
+                    help="--preresize 时 import `_resize_to_cover/_center_square_crop` 的 2Xplat 仓根"
+                         "（必须是训练实际用的那份）")
+    ap.add_argument("--png-level", type=int, default=1,
+                    help="预缩 PNG 的 compress_level（默认 1；6 会让编码耗时 5×，CPU 成瓶颈）")
     args = ap.parse_args()
 
     if args.use_960 and args.use_2k:
@@ -445,6 +516,18 @@ def main() -> int:
         return verify_cross_scale(args.src, args.verify_n, scale, images_dir)
 
     print(f"📋 配置: scale={scale} images_dir={images_dir} ({recipe_name})")
+    if args.preresize:
+        if args.preresize < 64:
+            print("❌ --preresize 太小"); return 1
+        if not os.path.isfile(os.path.join(args.loader_repo, "src", "utils", "dataset_utils.py")):
+            print(f"❌ --loader-repo {args.loader_repo} 下没有 src/utils/dataset_utils.py"); return 1
+        try:
+            import PIL
+            from PIL import Image  # noqa: F401
+        except ImportError:
+            print("❌ 当前 python 没有 PIL —— 预缩必须用训练 env（twoxplat）的 python 跑"); return 1
+        print(f"📋 预缩: {args.preresize}×{args.preresize}，loader={args.loader_repo}，"
+              f"PIL {PIL.__version__}（必须与训练 env 一致），PNG level={args.png_level}")
     print(f"📋 扫描分卷: {args.volumes}（不代表官方全量，需与官方清单核对覆盖）")
     if not args.scenes_file:
         print("⚠️ 未提供 --scenes-file：转换清单可能含官方 test 场景，不可直接用于正式训练")
@@ -476,7 +559,7 @@ def main() -> int:
     n_ok = n_skip = 0
     with ProcessPoolExecutor(max_workers=args.workers) as ex:
         futs = {ex.submit(convert_one, zp, args.out, args.dry, args.subset,
-                          scale, images_dir): zp
+                          scale, images_dir, args.preresize, args.loader_repo, args.png_level): zp
                 for zp in zips}
         done = 0
         for fu in as_completed(futs):

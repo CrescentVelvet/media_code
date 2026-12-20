@@ -114,21 +114,40 @@ if not lines[0].endswith(".json"):
 bad = [p for p in lines if not os.path.isfile(p)]
 if bad:
     raise SystemExit(f"{len(bad)} 条 json 不存在，首条：{bad[0]}")
-res = {}
+pre = {}
 for p in lines[:50]:
-    fr = json.load(open(p))["frames"][0]
-    res[(fr["h"], fr["w"])] = res.get((fr["h"], fr["w"]), 0) + 1
-print(f"  前 50 个场景的首帧分辨率分布：{dict(res)}")
-(h, w), _ = max(res.items(), key=lambda kv: kv[1])
-scale = max(768 / h, 768 / w)
-sw, sh_ = round(w * scale), round(h * scale)
-print(f"  → 768 档：scale={scale:.4f} → {sw}×{sh_} → 中心裁 768²，横向视野 {768/sw:.1%}（E3 为 56%）")
-if max(h, w) < 1900:
-    raise SystemExit(f"源分辨率 {w}×{h} 不是 2K —— 768 会是上采样（方案 §1.4），拒绝对 960P 跑 E8")
-if abs(768 / sw - 0.562) > 0.02:
-    print("  ⚠️  横向视野与 E3（56%）偏差 >2 个百分点，核对 23c 的 --scale")
+    j = json.load(open(p))
+    fr = j["frames"][0]
+    key = (j.get("preresize", 0), fr["h"], fr["w"])
+    pre[key] = pre.get(key, 0) + 1
+print(f"  前 50 个场景的 (preresize, h, w) 分布：{pre}")
+if len(pre) != 1:
+    raise SystemExit(f"清单内分辨率/预缩档位不统一：{pre}")
+(pz, h, w), _ = max(pre.items(), key=lambda kv: kv[1])
+if pz:
+    # 预缩产物（23 号 --preresize）：json 已是 loader 同款缩放+裁剪后的 768² 与内参
+    if pz != 768 or (h, w) != (768, 768):
+        raise SystemExit(f"预缩档位 {pz} / 尺寸 {w}×{h} 不是 768²")
+    src = json.load(open(lines[0])).get("preresize_source", {})
+    print(f"  ✅ 预缩 768² 产物（源 {src.get('images_dir')} scale={src.get('scale')}，"
+          f"loader={src.get('loader_repo')}）；横向视野由 23 号按 loader 同款裁剪固定为 56%")
+else:
+    scale = max(768 / h, 768 / w)
+    sw, sh_ = round(w * scale), round(h * scale)
+    print(f"  → 原生 {w}×{h}：768 档 scale={scale:.4f} → {sw}×{sh_} → 中心裁 768²，横向视野 {768/sw:.1%}（E3 为 56%）")
+    if max(h, w) < 1900:
+        raise SystemExit(f"源分辨率 {w}×{h} 不是 2K —— 768 会是上采样（方案 §1.4），拒绝对 960P 跑 E8")
+    if abs(768 / sw - 0.562) > 0.02:
+        print("  ⚠️  横向视野与 E3（56%）偏差 >2 个百分点，核对 23b 的 --2k / scale")
 print("  ✅ 门 3 通过")
 PY
+if [ -n "${E8_NATIVE_ROOT:-}" ] && [ -n "${E8_PRE_ROOT:-}" ]; then
+    echo "  预缩 vs 原生 逐位对拍（23d，抽第 1 个场景 6 帧）…"
+    FIRST_ID=$(basename "$(dirname "$(grep -m1 . "$E8_DATA_LIST")")")
+    (cd "$REPO_2X" && "$PY2X" "$FS/23d_check_preresize_parity.py" --loader-repo "$REPO_2X" \
+        --native-root "$E8_NATIVE_ROOT" --pre-root "$E8_PRE_ROOT" --scene "$FIRST_ID") \
+        || die "23d 对拍未过 —— 预缩产物与训练 loader 口径不一致，E8 不能用"
+fi
 if [ -n "${E8_TEST_LIST:-}" ]; then
     n=$(grep -c . "$E8_TEST_LIST" 2>/dev/null || echo 0)
     [ "$n" -ge 20 ] && ok "测试清单 $E8_TEST_LIST（$n 行）" || warn "测试清单 $E8_TEST_LIST 只有 $n 行（期望 ≥20）"
