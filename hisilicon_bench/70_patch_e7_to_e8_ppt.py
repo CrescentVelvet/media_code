@@ -67,7 +67,13 @@ def sp_set_text(sp, text, color=None):
     ts = sp.xpath(".//a:t")
     ts[0].text = text
     for t in ts[1:]:
-        t.getparent().remove(t)
+        # 🔴 删多余的 a:t 必须连 run（a:r）一起删，留下 <a:r><a:rPr/></a:r> 是非法 XML
+        #    （实测 PowerPoint 直接拒绝打开整份文件，python-pptx 却能正常读写）。
+        r = t.getparent()
+        if r.tag.endswith("}r"):
+            r.getparent().remove(r)
+        else:
+            r.remove(t)
     if color:
         for clr in sp.xpath(".//a:srgbClr"):
             clr.set("val", color)
@@ -191,9 +197,11 @@ def rebuild_case_slide(slide, case, vals, vid_root):
         _set_xfrm(cols[old]["movie"], XS5[new], W5, W5)
 
     # 3) 新增 E8 两列：文本框深拷贝 B003 列，视频 add_movie
-    max_id = max(int(e.get("id")) for e in spTree.xpath(".//p:cNvPr"))
     b003_labels = sorted(cols[4]["labels"], key=lambda s: s.top)
     for new, arm in ((3, "e8_768_6k"), (4, "e8_768_6k_4k")):
+        # 🔴 每列重新取最大 id：add_movie 会自己分配 shape id，沿用旧计数器会撞 id
+        #    （首版实测 id=895 重复 → PowerPoint 拒绝打开）。
+        max_id = max(int(e.get("id")) for e in spTree.xpath(".//p:cNvPr"))
         cx = XS5[new] + W5 / 2
         for sh, txt in zip(b003_labels, (NAMES[arm], SUBS[arm], f"PSNR {vals[arm]:.2f}")):
             el = copy.deepcopy(sh._element)
@@ -261,13 +269,15 @@ def main():
     ap.add_argument("--fig-dir", default="D:/output/results/hisilicon_bench/figures_fiveway_e8")
     ap.add_argument("--vid-root", default="D:/output/results/hisilicon_bench/fiveway_e8_video")
     ap.add_argument("--out", default="D:/ppt/20261221-海思vsFineSplat五方对比E8.pptx")
+    ap.add_argument("--allow-partial", action="store_true",
+                    help="干跑：允许 csv 不足 34 例（只重建 csv 里有的 case 页，其余 case 页原样保留）")
     ap.add_argument("--no-videos", action="store_true",
                     help="不挂视频：删除 34 个 case 视频页，只保留封面/口径/平均图/折线图/规格表/结论")
     a = ap.parse_args()
 
     rows = list(csv.DictReader(open(a.csv, encoding="utf-8")))
-    if len(rows) != 34:
-        sys.exit(f"❌ 期望 34 例，实得 {len(rows)}")
+    if len(rows) != 34 and not a.allow_partial:
+        sys.exit(f"❌ 期望 34 例，实得 {len(rows)}（干跑可加 --allow-partial）")
     by_case = {r["case"]: r for r in rows}
     st = json.load(open(a.stats, encoding="utf-8"))
     fl = json.load(open(a.flops, encoding="utf-8"))
@@ -377,6 +387,8 @@ def main():
             title = next(sh.text_frame.text for sh in s.shapes
                          if sh.has_text_frame and "六方内插轨迹视频" in sh.text_frame.text)
             case = title.split("\u3000")[0].strip()
+            if case not in by_case:
+                continue
             r = by_case[case]
             rebuild_case_slide(s, case, {k: float(r[k]) for k in ARMS}, a.vid_root)
         print("✅ case 页 34 个（五列重排 + E8 两列新挂视频）")

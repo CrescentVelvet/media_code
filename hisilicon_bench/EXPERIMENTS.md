@@ -71,7 +71,7 @@
 | 渲 704 | `B003_ROOT=<dir> ARM=<label> CONFIG=<b005_eval.yaml> SAVE_RENDER=1 python 44_render_b003_704.py` | `summary_e8_768_{6k,6k_4k}_704.json` |
 | 统计 / 出图 | `67_fiveway_e8_stats.py` / `68_make_fiveway_e8_figures.py` | `fiveway_e8.csv`、`fiveway_e8_stats.json`、`figures_fiveway_e8/` |
 | 视频 | `69_batch_fiveway_e8_videos.sh`（hisi/fs448/b003 复用 fiveway_video，E8 两臂新渲） | `fiveway_e8_video/<case>/<arm>/` |
-| PPT | `70_patch_e7_to_e8_ppt.py --no-videos`（复制 E7 pptx，六列→五列，python-pptx） | `D:\ppt\20261221-海思vsFineSplat五方对比E8.pptx`（**6 页静态版**：视频页按用户 2026-12-21 要求先不跑；去掉 `--no-videos` 即挂 34 个五列视频页） |
+| PPT | `70_patch_e7_to_e8_ppt.py --no-videos`（复制 E7 pptx，六列→五列，python-pptx） | `D:\ppt\20261221-海思vsFineSplat五方对比E8.pptx`（40 页完整版：6 静态页 + 34 个五列视频页，796 MB；`--no-videos` 可出 6 页静态版） |
 
 ### 结果（34 例 · 704² · 输入 10 视角自一致）
 
@@ -105,6 +105,10 @@ E8 的起训口径（scale_bias -6.9 / opacity_bias -2.0）与设计文档不同
   896 配置时延异常到 119.7 s，所以 json 里旧 7 组的时延/显存沿用 2026-12-17 实测值，
   每行带 `timing_source` 字段。
 - 🔴 规格表删行要按行首文字匹配，不能按索引（首版按索引删错了，把 B001 行删掉了）。
+- 🔴 两个会让 PowerPoint **拒绝打开整份文件**的坑（python-pptx 都能正常读写，只有 PowerPoint 报错）：
+  ① `add_movie` 自己分配 shape id，深拷贝文本框若沿用旧的最大 id 计数器会撞 id（实测 id=895 重复）→
+  每列深拷贝前重新取 spTree 最大 id；② 删多余 `a:t` 时只删节点会留下 `<a:r><a:rPr/></a:r>`（run 没有
+  文本，非法）→ 要连 `a:r` 一起删。定位方法：按步骤逐步保存 + PowerPoint COM 逐个打开二分。
 
 ## 2026-12-17 六方对比 E7 版（第六臂 E5 cascade → E7 opacity loss）
 
