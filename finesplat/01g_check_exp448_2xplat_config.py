@@ -75,7 +75,10 @@ DEFAULT = os.path.join(SCRIPT_DIR, "configs", "stage1", "exp448_p8_gpp64_2xplat.
 SRC_TOK = (256, 192)          # 官方 stage1_224res.pt 的 image_tokenizer.1.weight
 SRC_HEAD = (92, 1024)         # 官方 stage1_224res.pt 的 gaussian_decoder.1.weight
 DST_TOK_IN = 768              # 12 × 8²
-DST_HEAD_ROWS = 1472          # 64 × 23
+# 期望分辨率 / gpp 由 --expect-res / --expect-gpp 给出（默认 = E3 的 448 / 64，E3–E7 行为不变）。
+# E8（768² / gpp16）用 `--expect-res 768 --expect-gpp 16`（方案 ABLATION_768_P8_GPP16.md §2.4 #1）。
+EXPECT_RES = 448
+EXPECT_GPP = 64
 EXPECT_APP_KEYS = 229         # 11 号薄壳自检的期望值
 
 
@@ -224,10 +227,17 @@ def _as_pair_list(v: str) -> list[list[int]] | None:
 # --------------------------------------------------------------------------- #
 
 def main() -> int:
+    global EXPECT_RES, EXPECT_GPP  # 由 --expect-res / --expect-gpp 覆写（必须在首次使用前声明）
     ap = argparse.ArgumentParser(description="exp448 2Xplat 配置语义断言")
     ap.add_argument("--config", default=DEFAULT)
     ap.add_argument("--quiet", action="store_true", help="只打印失败项")
+    ap.add_argument("--expect-res", type=int, default=EXPECT_RES,
+                    help="期望训练分辨率（res_dict[0] 与 resize_h/w），默认 448")
+    ap.add_argument("--expect-gpp", type=int, default=EXPECT_GPP,
+                    help="期望 gaussians_per_patch，默认 64；高斯头行数 = gpp × 23")
     args = ap.parse_args()
+    EXPECT_RES, EXPECT_GPP = args.expect_res, args.expect_gpp
+    dst_head_rows = EXPECT_GPP * 23
 
     if not os.path.isfile(args.config):
         print(f"❌ 配置不存在: {args.config}")
@@ -311,12 +321,13 @@ def main() -> int:
     per_gaussian = 1 + 2 + color_dim + 3 + 4 + opacity_dim
     c.eq(per_gaussian, 23, "per_gaussian = 1+2+color+3+4+opacity = 23")
     head_rows = int(gpp) * per_gaussian
-    c.eq(head_rows, DST_HEAD_ROWS,
-         f"head 行数 = {int(gpp)}×{per_gaussian} = {DST_HEAD_ROWS}（与 10 号产物一致）")
+    c.eq(head_rows, dst_head_rows,
+         f"head 行数 = {int(gpp)}×{per_gaussian} = {dst_head_rows}（--expect-gpp {EXPECT_GPP}）")
     tok_in = int(inch) * int(patch) ** 2
     c.eq(tok_in, DST_TOK_IN,
          f"tokenizer 输入 = {int(inch)}×{int(patch)}² = {DST_TOK_IN}（与 10 号产物一致）")
-    c.eq((int(patch), int(gpp)), (8, 64), "本实验自变量 patch=8 / gpp=64")
+    c.eq((int(patch), int(gpp)), (8, EXPECT_GPP),
+         f"本实验自变量 patch=8 / gpp={EXPECT_GPP}")
 
     # ── 3. 训练入口硬依赖 ──
     print("\n## 3. 训练入口硬依赖（缺了会 AttributeError）")
@@ -348,7 +359,7 @@ def main() -> int:
     c.eq(len(nv), len(rd), "num_views 与 res_dict 长度一致")
     c.eq(nv[0], 10, "num_views[0] == 10（本实验视角数）")
     c.eq(tv[0], 10, "target_views[0] == 10（自重建：target 与 input 同数）")
-    c.eq(rd[0], [448, 448], "res_dict[0] == [448, 448]")
+    c.eq(rd[0], [EXPECT_RES, EXPECT_RES], f"res_dict[0] == [{EXPECT_RES}, {EXPECT_RES}]")
 
     # ── 6. 分辨率一致性 ──
     print("\n## 6. 分辨率（实际走 res_dict；resize_h/w 只影响模型 width/height）")
@@ -643,12 +654,12 @@ def main() -> int:
                  "四个桶键在 yaml 里确实是 list（不是标量）")
             c.eq(y_nv, [10], "yaml num_views == [10]")
             c.eq(y_tv, [10], "yaml target_views == [10]")
-            c.eq(y_rd, [[448, 448]], "yaml res_dict == [[448,448]]")
+            c.eq(y_rd, [[EXPECT_RES, EXPECT_RES]], f"yaml res_dict == [[{EXPECT_RES},{EXPECT_RES}]]")
             c.eq(len(y_nv), len(y_rd), "yaml 桶长度一致")
             y_head = d["model"]["gaussians_per_patch"] * (
                 1 + 2 + 3 * (d["model"]["gaussians"]["sh_degree"] + 1) ** 2
                 + 3 + 4 + 1 * (d["model"]["gaussians"]["opacity_degree"] + 1) ** 2)
-            c.eq(y_head, DST_HEAD_ROWS, "yaml 复算 head 行数 == 1472")
+            c.eq(y_head, dst_head_rows, f"yaml 复算 head 行数 == {dst_head_rows}")
             # resume_ckpt 必须**存在且是字符串**（不是 None）。
             # yaml 里 `resume_ckpt:` 后无值会被 safe_load 成 None，
             # 而官方 `config.training.get("resume_ckpt", "") or checkpoint_dir`
