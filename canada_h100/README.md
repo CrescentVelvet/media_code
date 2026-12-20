@@ -876,7 +876,7 @@ HF **下载**实测（2026-11-30）：单流 29.9 MB/s、4 并发合计 ~120 MB/
 | 东西 | 落点 | 怎么来 | 核验 |
 |---|---|---|---|
 | **E3 C80K 权重**（含 `ema` 键） | `/data/sata/00950754/model/exp448/e3_c80k/ckpt_0000000000080000.pt` | 本机 `D:\dataset\测试数据\前馈重建训练结果\B003-ABLATION_448_P8_GPP64_e3\` 用 **65 号**传上去（4.66 GiB，约 1–1.5 h）。**不用同事在 H100 训的 448 版本** | 65 号两端 sha256 对拍；61 号门 1：10b 转成 gpp16 起点 + 01i 同形状加载核验 |
-| **2Xplat 仓 + 全部补丁** | `/data/00950754/repos/2Xplat` | 已有；60 号幂等复核补丁（与黄区 11 号同清单同顺序） | 60 号输出「已打过 n/n」 |
+| **2Xplat 仓 + 全部补丁** | `/data/00950754/repos/2Xplat_e8`（**干净 worktree @ 40e7a22**，2026-12-20 已建） | 共享仓 `/data/00950754/repos/2Xplat` 带 1-c 时代的 4 处改动，exp448 的 stop / resume / nan_guard 补丁在它上面 `git apply --check` **失败**（锚点对不上 train.py）；8 个补丁在干净 40e7a22 上已实测按序全部可打、标记齐全、py_compile 通过。60 号默认指向 worktree，只需跑一次把补丁打上 | 60 号输出「已打 2xplat_*.patch」×8；复跑应显示「已打过 n/n」 |
 | **DL3DV-2K 训练清单（预缩 768²）** | `/data/sata/00950754/dl3dv/dl3dv_2k_fs_768/dl3dv_train_2k.txt`（每行一个 `opencv_cameras.json` 绝对路径） | 23b `--2k --preresize 768`（训练 env 的 python），见下 | 61 号门 3：json `preresize=768`、h/w=768；可选 23d 与原生逐位对拍 |
 | **DL3DV-2K 测试清单（原生）** | `/data/sata/00950754/dl3dv/dl3dv_2k_fs/dl3dv_test_2k.txt` | 23b `--2k --subset test`，**保持原生 1920×1080**（A'=E3@448 要从原生缩放评测） | 同上 |
 
@@ -928,14 +928,17 @@ wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/canada_h100/65_e8_upload_e3_ckp
 wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/canada_h100/65_e8_upload_e3_ckpt.sh              # 正式传，约 1–1.5 h
 
 # ① 准备（不占 GPU）：补丁幂等复核 + VGG19 归位 + env import 自检
+#    ⚠️ 首次会把 8 个补丁全部打上（不是「已打过」）；复跑应全部显示「已打过 n/n」
 🔧bash canada_h100/60_e8_prepare.sh
-# 贴回：每个补丁「已打过 n/n」、VGG19 534904783 字节、import 全 ✅
+# 贴回：8 个「已打」、VGG19 534904783 字节、import 全 ✅
 
 # ② 四道门（CPU 作业，~10 分钟）：10b 把 E3 头 1472 行均值池化成 gpp16 的 368 行 → 01i 真构造模型核加载
 #    / 01g 断言 / 2K 清单 / 权重指纹。产物：/data/sata/00950754/stage1_e8/init/e3c80k_gpp16.pt（62/63 号的起点）
 🔍sbatch --export=ALL canada_h100/61_e8_gate_job.bash
 # 日志：/data/sata/00950754/stage1_e8/logs/gate_<jobid>.out
 # 必须看到：10b 的 Converted pretrained ... 64 -> 16、01i「模型头 (368, 1024) 与起点逐位相同」、opacity_bias=4.0、E8_GATE_DONE
+# ✅ 2026-12-20 已在登录节点手动预跑过这一段（占位清单）：10b 产出 init/e3c80k_gpp16.pt（1.53 GB，
+#    head sha256[:16]=236175e7bb5bb821）、01g 62/62、01i 通过。61 号会复用该起点文件，只重跑门 2–4。
 # 可选：E8_NATIVE_ROOT=/data/sata/00950754/dl3dv/_native_probe/train E8_PRE_ROOT=/data/sata/00950754/dl3dv/dl3dv_2k_fs_768/train → 门 3 加跑 23d 逐位对拍
 
 # ③ 冒烟 200 步（8 卡，≤2h）：测显存峰值与 s/step；不产出权重
@@ -967,8 +970,14 @@ sbatch --export=ALL,E8_LIMIT=3 canada_h100/64_e8_eval_job.bash
   跨分辨率配对脚本（**未编写**），在那之前 G2/G3 的口径①判定做不了。
 - ⚠️ 63 号的 `sbatch` 会快照脚本本体，运行期间改 `.bash` 不影响在跑作业；但 `finesplat/13_exp448_train.py`
   与 yaml 是运行时读取的，训练期间**不要改** `finesplat/` 里的训练入口。
-- ⚠️ 2Xplat 仓 `/data/00950754/repos/2Xplat` 已带历史实验补丁；60 号只做「缺哪个补哪个」，不会回滚。
-  若 `git apply --check` 失败，先看该仓 `git status/diff`，不要强行重打。
+- ⚠️ **不要把 `E8_REPO_2X` 指回共享仓 `/data/00950754/repos/2Xplat`**：它有 1-c 时代的改动，exp448 补丁打不上。
+  E8 用干净 worktree `/data/00950754/repos/2Xplat_e8`（`git -C /data/00950754/repos/2Xplat worktree add --detach ../2Xplat_e8 40e7a22` 建的）。
+- ⚠️ **2K train 预缩实测进度（2026-12-20 09:52）**：06:41 启动的 w16 转换已到 1002/8955，约 5.3 场景/min
+  （与 SplatAnything 训练抢盘，低于无争抢时的 12.5/min）→ 全量约 28 h；且 **9K 分卷目录尚不存在**，
+  `train_scenes.txt` 10347 个里只有 8955 个在转；失败率约 2%（19/950）。下载完成后**重跑同一条 23b 命令**：
+  已完成场景自动 skip，补齐 9K 与失败场景（7344b3d 已修掉多余 PNG 的 KeyError）。
+- ⚠️ **GPU 占用**：SplatAnything 8 卡训练在跑，2026-12-20 09:52 时 226.6K/250K 步，约 7.7 h 后结束；
+  62/63 号要 8 卡，须等它结束。
 - ℹ️ train 集已预缩到 768²（§6.8 数据步骤 2），训练期解码开销与 960P 同量级，`num_workers 4` 维持 E3 配方；
   冒烟仍看 GPU 利用率。<80% 再考虑提 workers（回填方案 §4.3）。
 - ⚠️ 所有脚本默认路径可被 `E8_REPO_2X / E8_PY / E8_BASE / E8_CFG_SRC` 覆盖；路径写法与黄区不同（Slurm +

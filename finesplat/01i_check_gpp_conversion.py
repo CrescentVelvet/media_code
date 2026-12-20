@@ -104,7 +104,6 @@ def main() -> int:
             print("  | " + line.strip())
     if "[exp448-loadckpt] head" in log:
         fails.append("构造期出现形状不符打印 —— 起点未经 10b 转换")
-    dc_scale = float("nan")
     if model is not None:
         if rc != 0:
             fails.append(f"load_ckpt 返回 {rc}（应为 0）")
@@ -126,8 +125,10 @@ def main() -> int:
             fails.append(f"模型有 {n_bad} 个张量含 NaN/Inf")
         # 头输出行布局 (ph, pw, d)：[depth, off_x, off_y, color…, scale(3), rot(4), opacity]，opacity 是最后一行。
         # dc_pred = dc_w · LN(f)，LN 后每 token 范数 ≈ sqrt(dim3)，只能给量级；精确 α 分布看 19/52 号诊断。
-        dc_scale = float(w_model.float().reshape(side_new, side_new, per_g, dim3)[..., per_g - 1, :]
-                         .norm(dim=-1).mean()) * math.sqrt(dim3)
+        dc_norm = float(w_model.float().reshape(side_new, side_new, per_g, dim3)[..., per_g - 1, :]
+                        .norm(dim=-1).mean())
+        print(f"  opacity DC 行权重范数均值 = {dc_norm:.3f}（仅记录；真实 α 分布取决于 LN 后特征，"
+              f"要看 19/52 号诊断的前向统计）")
     if int(cfg.data.resize_h) % patch or int(cfg.data.resize_w) % patch:
         fails.append("resize_h/w 不能被 patch_size 整除")
     rd = cfg.training.res_dict[0]
@@ -136,9 +137,7 @@ def main() -> int:
     if a.expect_opacity_bias and abs(bias - float(a.expect_opacity_bias)) > 1e-6:
         fails.append(f"opacity_bias={bias}，期望 {a.expect_opacity_bias}（续训谱系须与 E3 一致）")
     sig = lambda x: 1 / (1 + math.exp(-0.2820948 * x))
-    if not math.isnan(dc_scale):
-        print(f"  step-0 α 量级：dc=0 → {sig(bias):.3f}；|dc_pred|≈{dc_scale:.2f} 时 "
-              f"∈ [{sig(-dc_scale + bias):.3f}, {sig(dc_scale + bias):.3f}]")
+    print(f"  step-0 α（dc_pred=0 时）= {sig(bias):.3f}（opacity_bias={bias}；与 E3 同 bias ⇒ 同起点）")
 
     result = {"init_ckpt": init_path, "init_rows": list(w_init.shape), "gpp_new": gpp_new,
               "opacity_bias": bias, "scale_bias": float(cfg.model.gaussians.scale_bias),

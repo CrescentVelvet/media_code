@@ -15,7 +15,7 @@ set -o pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MC="$(dirname "$SCRIPT_DIR")"
 FS="$MC/finesplat"
-REPO_2X="${E8_REPO_2X:-/data/00950754/repos/2Xplat}"
+REPO_2X="${E8_REPO_2X:-/data/00950754/repos/2Xplat_e8}"   # 干净 worktree@40e7a22；共享仓有历史改动，exp448 补丁锚点对不上
 PY2X="${E8_PY:-/data/00950754/envs/twoxplat/bin/python}"
 VGG_SRC="${E8_VGG19_SRC:-/data/00950754/repos/FineSplat/pretrained_weights/imagenet-vgg-verydeep-19.mat}"
 VGG_DST="$REPO_2X/pretrained_weights/imagenet-vgg-verydeep-19.mat"
