@@ -946,6 +946,9 @@ pip install imageio imageio-ffmpeg      # 不要加 --no-deps
 | **E7 六方**（第六臂 = E7 opacity loss，结构同 B003） | `62_sixway_e7_stats.py` / `63_make_sixway_e7_figures.py` | 输出 `sixway_e7.*`，不覆盖 E5 版；胜负/显著性从 stats 现算 |
 | | `64_batch_sixway_e7_videos.sh` | 五臂复用 + E7 新渲（PLY 根目录 `e7_alpha_bg_80k`，yaml 传 alpha_bg） |
 | | `65_patch_e5_to_e7_ppt.py` | **复制 E5 pptx 原地改**（python-pptx，Windows 侧）；slidep 在 WorkBuddy 会话外 401 时的替代路线，见 `EXPERIMENTS.md` 2026-12-17 |
+| **E8 五方**（768²/p8/gpp16 的 6K / 10K 两个 ckpt） | `67_fiveway_e8_stats.py` / `68_make_fiveway_e8_figures.py` | 输出 `fiveway_e8.*`；推理走 43 号 override（`IN_RES=768` + `exp768_p8_gpp16_b005_eval.yaml`），渲染走 44 号 |
+| | `69_batch_fiveway_e8_videos.sh` | 三臂复用 + E8 两臂新渲（视频页按需，`70 --no-videos` 可跳过） |
+| | `70_patch_e7_to_e8_ppt.py` | **复制 E7 pptx 改五方**（六列→五列，python-pptx）；`--no-videos` 只留 6 页静态版 |
 
 ### 主榜 / 四方榜 / 五方榜 / 六方榜的口径差异（别混用）
 

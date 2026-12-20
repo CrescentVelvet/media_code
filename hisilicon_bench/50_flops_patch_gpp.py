@@ -57,6 +57,7 @@ MC_DIR = os.path.dirname(SCRIPT_DIR)
 BASE_YAML = "exp448_p8_gpp64_2xplat.yaml"
 DEPTH3X_YAML = "exp448_p8_gpp64_depth3x.yaml"
 CASCADE_YAML = "exp448_p8_gpp64_cascade.yaml"
+E768_YAML = "exp768_p8_gpp16_2xplat.yaml"   # 768 档：resize_h/w 与 res_dict 都要是 768（ABLATION_768 §2.4 #3）
 # 计时口径：预热 1 次后跑 N 次取平均（见主循环注释）
 TIMING_REPEAT = 3
 CONFIGS = [
@@ -72,6 +73,8 @@ CONFIGS = [
     # 第 8 项 = 注册器类型（cascade 走 12b）
     ("casc_p8g64_448", 448, 8, 64, -6.9, "E5 配方（448²/p8/gpp64 + cascade 三段）",
      CASCADE_YAML, "cascade"),
+    # E8（B005）：768²/p8/gpp16，结构 = KC 14 层，只有分辨率与 gpp 变；scale_bias 取实际起训值 -6.9
+    ("p8g16_768", 768, 8, 16, -6.9, "E8 配方（768²/p8/gpp16）", E768_YAML),
 ]
 
 

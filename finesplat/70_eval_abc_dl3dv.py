@@ -530,15 +530,24 @@ def build_model(repo: str, cfg_path: str, ckpt_path: str, in_res: int,
         #    ⚠️ E5 的 B/C 点**不该**有这些键 —— 81 号 `:135-138` 硬断言源不含
         #    pose_regressor。所以这条只对 **A 点官方权重**生效。
         _BENIGN = ("loss_computer.", "pose_regressor.")
+        # 🔴 2026-12-21 补 PRoPE 预计算系数（E8 768/p8/gpp16 的 B005 ckpt 被误拦）：
+        #    `prope_custom.py:369-376` 把 `coeffs_{x,y}[_single]_[01]` 注册为
+        #    `persistent=False` buffer，注释写明「初始化按 patch 网格现算，不得从 ckpt 加载
+        #    （相机数会变）」。黄区训练侧的 2Xplat 版本仍把它们写进了 ckpt（attention2/3
+        #    各 8 键 = 16 键），评测侧模型不含 → unexpected。按**精确键名**放行，不是全局放行。
+        _PROPE_RE = _re.compile(r"^(?:m\d+\.)?attention[23]\.coeffs_(?:x|y)(?:_single)?_[01]$")
 
         def _is_benign(key):
-            return any(key.startswith(p) or ("." + p) in key for p in _BENIGN)
+            return (any(key.startswith(p) or ("." + p) in key for p in _BENIGN)
+                    or bool(_PROPE_RE.match(key)))
 
         def _kind(key):
             """判良性键属于哪一类（用于显式提示，不静默）。"""
             for p in _BENIGN:
                 if key.startswith(p) or ("." + p) in key:
                     return p.rstrip(".")
+            if _PROPE_RE.match(key):
+                return "prope_coeffs"
             return ""
 
         _benign_keys = [k for k in unexpected if _is_benign(k)]
@@ -564,6 +573,10 @@ def build_model(repo: str, cfg_path: str, ckpt_path: str, in_res: int,
                 _by_kind.setdefault(_kind(k), []).append(k)
             _n_lc = len(_by_kind.get("loss_computer", []))
             _n_pr = len(_by_kind.get("pose_regressor", []))
+            _n_pp = len(_by_kind.get("prope_coeffs", []))
+            if _n_pp:
+                log(f"    ✅ 忽略 {_n_pp} 个 PRoPE 预计算系数键（attention2/3.coeffs_*）"
+                    f"（prope_custom.py:369-376 persistent=False，按 patch 网格现算，不从 ckpt 加载；非结构错配）")
             if _n_lc:
                 _segs = sorted({k.split(".", 1)[0] for k in _by_kind["loss_computer"]
                                 if not k.startswith("loss_computer.")})

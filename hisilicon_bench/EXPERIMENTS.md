@@ -30,6 +30,82 @@
 > | **图内/DSL 文字用 Markdown 或 emoji** | `PLAYBOOK.md` §2.14b：星号不解析会原样显示；`⁰`/`⚠️` 微软雅黑缺字 | 页面出现 `**xxx**` 原文，或 slidep 报 `Font Microsoft YaHei lacks characters` |
 > | **用「跑完 N 例总墙钟 ÷ N」当时延** | `PLAYBOOK.md` §2.14c：看 50 号的 `fwd_sec`（纯前向） | 43 号每例起独立进程，48 s 加载把 0.2 s 差异完全摊平 → B003 与 E5 看起来一样快 |
 
+## 2026-12-21 五方对比 E8 版（E8 768²/p8/gpp16 的 6K 与 6K+4K 两个 ckpt）
+
+用户诉求：评测两个新权重，复制 `D:\ppt\20261217-海思vsFineSplat六方对比E7.pptx`，
+删掉 FineSplat 原版 224、896 增训 B002、E7 三臂，加入这两个，做五方 PPT。
+
+- `B005-ABLATION_768_P8_GPP16_6k\ckpt_0000000000006000.pt`（step 6000）
+- `B005-ABLATION_768_P8_GPP16_6k_4k\stage1_768b_p8g16_step_0004000_6k_4k.pt`（step 4000，从 6k 续训 → 累计 10K）
+
+实验设计见 `finesplat/ABLATION_768_P8_GPP16.md`（E8：E3 C80K 权重在 DL3DV-2K 上按
+768²/p8/gpp16 续训；gpp 64→16 走官方均值池化转换；每视角高斯 147,456 = (768/8)²×16）。
+
+### 权重身份与两处「文档设计值 ≠ 实际起训值」（必须记录）
+
+- 两个都是 4.4 GB 完整训练 ckpt（顶层 `ema/raw/step/epoch/optimizer`），高斯头 **368 行**
+  （gpp16），tokenizer (256, 768)，结构 = 2Xplat KC 2/4/8 层，**不需要 `HISI_B200_ENTRY`**。
+- 70 号硬门首轮被拦：`unexpected=16`，全是 `attention2/attention3.coeffs_*`（PRoPE 预计算
+  系数）。`prope_custom.py:369-376` 把它们注册为 `persistent=False` 并注明「按 patch 网格
+  现算、不得从 ckpt 加载」，黄区训练侧却写进了 ckpt。已在 70 号加**精确键名**白名单
+  （正则 `^(m\d+\.)?attention[23]\.coeffs_(x|y)(_single)?_[01]$`），不是全局放行。
+- 🔴 **评测 yaml 不能用训练设计值。** 用 `exp768_p8_gpp16_2xplat.yaml`（scale_bias -5.5137 /
+  opacity_bias +4.0）评 case1 只有 **12.44 dB**（构图对但极糊）。四组合探针：
+
+  | scale_bias | opacity_bias | case1 self PSNR@704 |
+  |---|---|---|
+  | -5.5137 | -2.0 | 12.44 |
+  | -5.5137 | +4.0 | 11.75 |
+  | -6.9 | +4.0 | 22.45 |
+  | **-6.9** | **-2.0** | **28.66** |
+
+  → 这批 ckpt 实际按 **E3 的 scale_bias -6.9** 和 **opacity_bias -2.0**（文档 §12 记录的偏离）
+  起训。评测专用 yaml：`finesplat/configs/stage1/exp768_p8_gpp16_b005_eval.yaml`
+  （其余键与训练 yaml 逐字相同）。6K+4K 用同一 yaml 在 case1 得 28.88，口径一致。
+
+### 链路（新脚本 67–70，从 E7 版 62–65 改写）
+
+| 步骤 | 命令 / 脚本 | 产物 |
+|---|---|---|
+| 推理 34 例 ×2 | `CKPT=<pt> CONFIG=<b005_eval.yaml> IN_RES=768 OUT_ROOT=.../e8_768_{6k,6k_4k} LABEL=e8_768_{6k,6k_4k} bash 43_batch_b003.sh` | `e8_768_6k/`、`e8_768_6k_4k/`（每例 1,474,560 高斯） |
+| 渲 704 | `B003_ROOT=<dir> ARM=<label> CONFIG=<b005_eval.yaml> SAVE_RENDER=1 python 44_render_b003_704.py` | `summary_e8_768_{6k,6k_4k}_704.json` |
+| 统计 / 出图 | `67_fiveway_e8_stats.py` / `68_make_fiveway_e8_figures.py` | `fiveway_e8.csv`、`fiveway_e8_stats.json`、`figures_fiveway_e8/` |
+| 视频 | `69_batch_fiveway_e8_videos.sh`（hisi/fs448/b003 复用 fiveway_video，E8 两臂新渲） | `fiveway_e8_video/<case>/<arm>/` |
+| PPT | `70_patch_e7_to_e8_ppt.py --no-videos`（复制 E7 pptx，六列→五列，python-pptx） | `D:\ppt\20261221-海思vsFineSplat五方对比E8.pptx`（**6 页静态版**：视频页按用户 2026-12-21 要求先不跑；去掉 `--no-videos` 即挂 34 个五列视频页） |
+
+### 结果（34 例 · 704² · 输入 10 视角自一致）
+
+| arm | 输入 | 均值 dB | alpha 均值 |
+|---|---|---|---|
+| 海思竞品 | 704 | 24.5923 | — |
+| **E8 10K（6K+4K）** | **768** | **24.5418** | 0.9990 |
+| **E8 6K** | **768** | **24.4402** | 0.9988 |
+| 448 增训 B001 | 448 | 23.7765 | — |
+| B003（E3 80K） | 448 | 23.5427 | — |
+
+- E8 10K vs 海思：**−0.05 dB，CI [−0.22, +0.12] 跨零，14/34 胜 → 统计上持平**。
+- E8 10K vs E8 6K：**+0.10 dB**，CI [+0.05, +0.16]，28/34 胜 → 显著（同配方多训 4K）。
+- E8 10K vs B003：**+1.00 dB**，CI [+0.72, +1.28]，32/34 胜；E8 6K vs B003：+0.90。
+- E8 10K vs 448 增训：+0.77 dB（33/34 胜）。
+
+⚠️ **归因 caveat（汇报必带）**：E8 = E3 C80K 权重 + 768 数据 + 再训，与 B003 **非同步数**，
++1.0 dB 不能单独归因于「分辨率」（文档 §7.3）；E8 两臂之间（6K vs 10K）才是同步数对照。
+另外 E8 输入 768²、渲染 704² 是下采样渲染，B003 的 448→704 是上采样渲染，像素统计不完全对称。
+E8 的起训口径（scale_bias -6.9 / opacity_bias -2.0）与设计文档不同，已在 PPT 口径页注明。
+
+### PPT 改造要点（70 号）
+
+- 六列 → 五列：删 fs224 / b002 / E7 三列的文本框、视频形状及 `p:timing` 对应 `p:video` 节点；
+  hisi / fs448 / b003 三列按五列坐标（W=179.2，XS=[14, 201.2, 388.4, 575.6, 762.8]）重排放大；
+  E8 两列的文本框深拷贝 B003 列（换 shape id / 文字 / 颜色），视频用 `add_movie` 新挂。
+- 规格表删 224 / 896 两行，E7 行改为 E8 行（两个 ckpt 同结构合一行）；FLOPs 由 50 号新增的
+  `p8g16_768` 配置实测。
+- 50 号新增 `p8g16_768` 配置实测：239.57 M / 16,997.2 GFLOPs / 0.988 s / 4.10 GiB（token 9,216，
+  高斯 1,474,560；相对 B001 69.4%）。⚠️ 该轮重跑时 GPU 被其它进程占用（nvidia-smi 24% / 2 GB），
+  896 配置时延异常到 119.7 s，所以 json 里旧 7 组的时延/显存沿用 2026-12-17 实测值，
+  每行带 `timing_source` 字段。
+- 🔴 规格表删行要按行首文字匹配，不能按索引（首版按索引删错了，把 B001 行删掉了）。
+
 ## 2026-12-17 六方对比 E7 版（第六臂 E5 cascade → E7 opacity loss）
 
 用户诉求：拿到 E7 权重
