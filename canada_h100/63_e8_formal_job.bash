@@ -202,8 +202,14 @@ if [ "$FINISHED" = "1" ] && [ "$RC" = "0" ]; then
 fi
 if [ "${E8_AUTO_RESUME:-1}" = "1" ] && [ "$RC" = "0" -o "$RC" = "124" -o "$RC" = "143" -o "$RC" = "137" ]; then
     SELF="${SLURM_SUBMIT_DIR:-$SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
-    echo "♻️  未跑满（finished=$FINISHED rc=$RC），以 E8_RESUME=1 重新提交：$SELF"
-    sbatch --export=ALL,E8_RESUME=1 "$SELF" || die "自动续提失败 —— 手动：sbatch --export=ALL,E8_RESUME=1 $SELF"
+    echo "♻️  未跑满（finished=$FINISHED rc=$RC），以 E8_RESUME=1 重新启动：$SELF"
+    if [ "${E8_DIRECT:-0}" = "1" ]; then
+        # 直跑模式（本节点 Slurm 不可用时）：nohup 重新拉起自己，日志追加到 OUT_DIR/direct_resume_*.log
+        nohup env E8_DIRECT=1 E8_RESUME=1 bash "$SELF" > "$OUT/direct_resume_$(date +%Y%m%d_%H%M%S).log" 2>&1 &
+        echo "   已 nohup 拉起（pid $!），看 $OUT/direct_resume_*.log"
+    else
+        sbatch --export=ALL,E8_RESUME=1 "$SELF" || die "自动续提失败 —— 手动：sbatch --export=ALL,E8_RESUME=1 $SELF"
+    fi
     exit 0
 fi
 die "训练异常结束（finished=$FINISHED rc=$RC）—— 看日志尾部后决定是否 RESUME=1 续跑"

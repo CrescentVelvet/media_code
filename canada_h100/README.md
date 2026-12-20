@@ -917,6 +917,11 @@ for s in $(cat $TEST_IDS); do echo "$FS2K/test/$s/opencv_cameras.json"; done > $
 
 ### 执行顺序（登录节点）
 
+> ℹ️ **本节点 Slurm 常常不可用**（`sbatch` 报 `DNS SRV lookup failed / Could not establish a configuration source`），
+> SplatAnything 就是在节点上 nohup 直跑的。E8 同理：把下文的 `sbatch --export=ALL[,VAR=…] canada_h100/6X_….bash`
+> 换成 `VAR=… bash canada_h100/66_e8_direct.sh gate|smoke|formal`，脚本本体不变（66 号只是 nohup 包装，
+> 日志落 `$E8_BASE/logs/direct_<stage>_*.log`；63 号直跑模式下超时/中断用 nohup 自动续跑）。
+
 ```bash
 cd /data/00950754/code/media_code && git pull --ff-only
 export E8_E3_CKPT=/data/sata/00950754/model/exp448/e3_c80k/ckpt_0000000000080000.pt
@@ -931,6 +936,7 @@ wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/canada_h100/65_e8_upload_e3_ckp
 #    ⚠️ 首次会把 8 个补丁全部打上（不是「已打过」）；复跑应全部显示「已打过 n/n」
 🔧bash canada_h100/60_e8_prepare.sh
 # 贴回：8 个「已打」、VGG19 534904783 字节、import 全 ✅
+# ✅ 2026-12-20 10:02 已在 /data/00950754/repos/2Xplat_e8 上完成：8 个补丁全部打上，复跑全部「已打过 n/n」
 
 # ② 四道门（CPU 作业，~10 分钟）：10b 把 E3 头 1472 行均值池化成 gpp16 的 368 行 → 01i 真构造模型核加载
 #    / 01g 断言 / 2K 清单 / 权重指纹。产物：/data/sata/00950754/stage1_e8/init/e3c80k_gpp16.pt（62/63 号的起点）
@@ -939,6 +945,7 @@ wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/canada_h100/65_e8_upload_e3_ckp
 # 必须看到：10b 的 Converted pretrained ... 64 -> 16、01i「模型头 (368, 1024) 与起点逐位相同」、opacity_bias=4.0、E8_GATE_DONE
 # ✅ 2026-12-20 已在登录节点手动预跑过这一段（占位清单）：10b 产出 init/e3c80k_gpp16.pt（1.53 GB，
 #    head sha256[:16]=236175e7bb5bb821）、01g 62/62、01i 通过。61 号会复用该起点文件，只重跑门 2–4。
+# ✅ 2026-12-20 10:08 直跑 61 号（临时清单 1037 个已预缩场景）：四道门全过，E8_GATE_DONE。
 # 可选：E8_NATIVE_ROOT=/data/sata/00950754/dl3dv/_native_probe/train E8_PRE_ROOT=/data/sata/00950754/dl3dv/dl3dv_2k_fs_768/train → 门 3 加跑 23d 逐位对拍
 
 # ③ 冒烟 200 步（8 卡，≤2h）：测显存峰值与 s/step；不产出权重
@@ -1007,6 +1014,7 @@ sbatch --export=ALL,E8_LIMIT=3 canada_h100/64_e8_eval_job.bash
 | `62_e8_smoke_job.bash` | **E8 冒烟**（8 卡 200 步）：显存峰值 + s/step → `run_status_smoke.txt`                   |
 | `63_e8_formal_job.bash`| **E8 正式 120K**（8 卡，96h 一段，自动续提）；收尾 P1/P1b/P3 硬门                        |
 | `64_e8_eval_job.bash`  | **E8 评测**（1 卡）：A'=E3@448、C'=E8@768 两份原生 json（跨分辨率配对待 94 号）              |
+| `66_e8_direct.sh`      | **Slurm 不可用时的 nohup 直跑包装**：`66_e8_direct.sh gate\|smoke\|formal`，脚本本体不改          |
 | `65_e8_upload_e3_ckpt.sh` | **本机 → H100 传 E3 C80K 权重**（WSL 跑，调 13 号 rsync 续传 + 两端 sha256 对拍；见 6.8 ⓪）     |
 | `STORAGE.md`           | 存储策略详解                                                           |
 | `README.md`            | 本文件                                                              |
