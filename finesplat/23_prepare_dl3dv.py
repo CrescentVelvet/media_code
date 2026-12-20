@@ -217,6 +217,9 @@ def convert_one(zip_path: str, out_root: str, dry: bool = False,
             for n in sorted(names):
                 if f"/{images_dir}/" in "/" + n and n.endswith(".png"):
                     bn = os.path.basename(n)
+                    # zip 里可能有不带相机参数的多余帧（transforms 未引用）；它们进不了训练，跳过
+                    if bn not in by_name:
+                        continue
                     raw, fr_new = _preresize_one_frame(zf.read(n), by_name[bn], preresize,
                                                        loader_repo, png_level)
                     by_name[bn].update(fr_new)
