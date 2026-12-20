@@ -865,6 +865,95 @@ HF 直连可用（0.069 s），**不需要镜像**。GitHub 直连 0.034 s。
 HF **下载**实测（2026-11-30）：单流 29.9 MB/s、4 并发合计 ~120 MB/s；`hf-mirror.com` 26.6 MB/s 单流，  
 跟直连一个水平但没有任何优势，直接下官方源即可。
 
+## 6.8 E8：768² / p8 / gpp16，E3 C80K 续训 120K（DL3DV-2K）—— 60–64 号
+
+方案：[`finesplat/ABLATION_768_P8_GPP16.md`](../finesplat/ABLATION_768_P8_GPP16.md)。与黄区 E6/E7 同一条链
+（2Xplat + 补丁 + `finesplat/13_exp448_train.py`），只是换成 Slurm 提交。分工按 AGENTS.md：
+训练主体 / yaml 生成 / 门在 `finesplat/`，本目录只放提交薄壳。
+
+### 起训前三样东西必须先在 H100 上就位
+
+| 东西 | 落点 | 怎么来 | 核验 |
+|---|---|---|---|
+| **E3 C80K 权重**（含 `ema` 键） | `/data/sata/00950754/model/exp448/e3_c80k/ckpt_0000000000080000.pt` | 本机 `D:\dataset\测试数据\前馈重建训练结果\B003-ABLATION_448_P8_GPP64_e3\` 用 **65 号**传上去（4.66 GiB，约 1–1.5 h）。**不用同事在 H100 训的 448 版本** | 65 号两端 sha256 对拍；61 号门 1：10b 转成 gpp16 起点 + 01i 同形状加载核验 |
+| **2Xplat 仓 + 全部补丁** | `/data/00950754/repos/2Xplat` | 已有；60 号幂等复核补丁（与黄区 11 号同清单同顺序） | 60 号输出「已打过 n/n」 |
+| **DL3DV-2K 训练 / 测试清单** | `/data/sata/00950754/dl3dv/dl3dv_2k_fs/dl3dv_train_2k.txt` / `dl3dv_test_2k.txt` | 见下 | 61 号门 3：首帧分辨率 ≥ 1920、推导 scale、横向视野 ≈ 56% |
+
+```bash
+# ── 2K 数据（10.3 TiB，落 SATA；下载见 6.6 的 14 号）──
+#    清单必须覆盖 E3 训练用的同一组 scene_id（960P 的 dl3dv_train.txt 对应集合【待核实行数】）
+#    23c 默认软链不复制；--scale / --images-dir 先 --probe 实测再填；train / test 各跑一次
+python3 /data/00950754/envs/finesplat/bin/python finesplat/23c_prepare_dl3dv_dir.py \
+    --probe --src /data/sata/00950754/dl3dv/DL3DV-ALL-2K
+python3 /data/00950754/envs/finesplat/bin/python finesplat/23c_prepare_dl3dv_dir.py \
+    --src /data/sata/00950754/dl3dv/DL3DV-ALL-2K \
+    --out /data/sata/00950754/dl3dv/dl3dv_2k_fs --scale <probe 值> --images-dir <probe 值> \
+    --subset train --scenes-file <E3 的 scene_id 清单>
+python3 /data/00950754/envs/finesplat/bin/python finesplat/23c_prepare_dl3dv_dir.py \
+    --src /data/sata/00950754/dl3dv/DL3DV-ALL-2K \
+    --out /data/sata/00950754/dl3dv/dl3dv_2k_fs --scale <probe 值> --images-dir <probe 值> \
+    --subset test
+# 输出：/data/sata/00950754/dl3dv/dl3dv_2k_fs/ 下的 train / test 清单（每行一个 opencv_cameras.json）
+```
+
+### 执行顺序（登录节点）
+
+```bash
+cd /data/00950754/code/media_code && git pull --ff-only
+export E8_E3_CKPT=/data/sata/00950754/model/exp448/e3_c80k/ckpt_0000000000080000.pt
+export E8_DATA_LIST=/data/sata/00950754/dl3dv/dl3dv_2k_fs/dl3dv_train_2k.txt
+export E8_TEST_LIST=/data/sata/00950754/dl3dv/dl3dv_2k_fs/dl3dv_test_2k.txt
+
+# ⓪ 传 E3 权重（在本机 WSL 跑，不在 H100 上；断线重跑同一条即续传，传完自动两端 sha256 对拍）
+wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/canada_h100/65_e8_upload_e3_ckpt.sh --dry-run   # 先看清单
+wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/canada_h100/65_e8_upload_e3_ckpt.sh              # 正式传，约 1–1.5 h
+
+# ① 准备（不占 GPU）：补丁幂等复核 + VGG19 归位 + env import 自检
+🔧bash canada_h100/60_e8_prepare.sh
+# 贴回：每个补丁「已打过 n/n」、VGG19 534904783 字节、import 全 ✅
+
+# ② 四道门（CPU 作业，~10 分钟）：10b 把 E3 头 1472 行均值池化成 gpp16 的 368 行 → 01i 真构造模型核加载
+#    / 01g 断言 / 2K 清单 / 权重指纹。产物：/data/sata/00950754/stage1_e8/init/e3c80k_gpp16.pt（62/63 号的起点）
+🔍sbatch --export=ALL canada_h100/61_e8_gate_job.bash
+# 日志：/data/sata/00950754/stage1_e8/logs/gate_<jobid>.out
+# 必须看到：10b 的 Converted pretrained ... 64 -> 16、01i「模型头 (368, 1024) 与起点逐位相同」、opacity_bias=4.0、E8_GATE_DONE
+
+# ③ 冒烟 200 步（8 卡，≤2h）：测显存峰值与 s/step；不产出权重
+🚀sbatch --export=ALL,E8_SMOKE_BATCH=1 canada_h100/62_e8_smoke_job.bash
+# 产出：/data/sata/00950754/stage1_e8/smoke_b1_<jobid>/run_status_smoke.txt（status=ok 才能提 ④）
+# ⚠️ 有效 batch = 8 卡 × 1 = 8，与 E3（4 卡 × 2）对齐。不要为了用满 80GB 把 batch 拉到 2
+
+# ④ 正式 120K（8 卡，96h 一段；到点自动以 RESUME=1 续提，直到跑满）
+🏋️sbatch --export=ALL canada_h100/63_e8_formal_job.bash
+# 产物：/data/sata/00950754/stage1_e8/formal_8gpu_b1/ckpt_formal/ckpt_%016d.pt（每 2000 步，约 60 档 × ~5 GB）
+# 看进度：tail -f /data/sata/00950754/stage1_e8/formal_8gpu_b1/formal_*.log；squeue -u $USER
+# 断了手动续：sbatch --export=ALL,E8_RESUME=1 canada_h100/63_e8_formal_job.bash
+# tb 曲线：tensorboard --logdir /data/sata/00950754/stage1_e8/formal_8gpu_b1/tb（训练 env 装了 tensorboard 才有）
+
+# ⑤ 评测（1 卡）：A' = E3 C80K@448，C' = E8 某档@768；先 E8_LIMIT=3 小试
+🔍E8_EVAL_CKPT=/data/sata/00950754/stage1_e8/formal_8gpu_b1/ckpt_formal/ckpt_0000000000010000.pt \
+sbatch --export=ALL,E8_LIMIT=3 canada_h100/64_e8_eval_job.bash
+# 输出：/data/sata/00950754/stage1_e8/eval/A_e3c80k_448.json、C_10000_768.json（self + heldout）
+```
+
+### 要点与坑
+
+- 🔴 **`opacity_bias` 必须 +4.0**（E3 训练值，续训谱系不改）。61/62/63 号都带 `--expect-opacity-bias 4.0`，
+  yaml 被改成 -2 会直接拒跑。-2.0 只属于从零训练。`scale_bias` 同理锁 -5.5137（stride 2 的几何值）。
+- 🔴 **起点必须先经 10b 转换**：2Xplat 打了 `exp448-loadckpt` 补丁后没有任何路径会做 64→16 转换，
+  直接把 E3 原文件填进 `mvp_weights_path` 会在构造期 shape 不匹配崩掉。62/63 号见到 `[exp448-loadckpt] head`
+  打印会直接判失败。
+- 🔴 **跨分辨率不能直接比 PSNR**：64 号产出的 A'@448 与 C'@768 不可相减。方案 §6.2 的口径①②需要 94 号
+  跨分辨率配对脚本（**未编写**），在那之前 G2/G3 的口径①判定做不了。
+- ⚠️ 63 号的 `sbatch` 会快照脚本本体，运行期间改 `.bash` 不影响在跑作业；但 `finesplat/13_exp448_train.py`
+  与 yaml 是运行时读取的，训练期间**不要改** `finesplat/` 里的训练入口。
+- ⚠️ 2Xplat 仓 `/data/00950754/repos/2Xplat` 已带历史实验补丁；60 号只做「缺哪个补哪个」，不会回滚。
+  若 `git apply --check` 失败，先看该仓 `git status/diff`，不要强行重打。
+- ⚠️ 2K 整帧解码是 960P 的 4×，`num_workers 4` 可能 IO-bound：冒烟看 GPU 利用率，<80% 把 yaml 的
+  `num_workers` 提到 6–8（仅此一处允许偏离 E3 配方，回填方案 §4.3）。
+- ⚠️ 所有脚本默认路径可被 `E8_REPO_2X / E8_PY / E8_BASE / E8_CFG_SRC` 覆盖；路径写法与黄区不同（Slurm +
+  `/data/sata/00950754/stage1_e8`），**不要**把黄区 14/15 号拷过来改路径。
+
 ## 八、文件清单
 
 | 文件                     | 用途                                                               |
@@ -884,5 +973,11 @@ HF **下载**实测（2026-11-30）：单流 29.9 MB/s、4 并发合计 ~120 MB/
 | `16_setup_finesplat_env.sh` | **FineSplat 建环境**（-p 到 /data/00950754/envs/finesplat，torch cu126 + nvcc 12.6 + gsplat，见 6.7） |
 | `17_finesplat_train.sh`  | **FineSplat 训练入口**（smoke / start stage2\|e2e / ls / tail / stop，薄壳调 `../finesplat/22_train.sh`） |
 | `17_finesplat_job.bash`  | FineSplat 的 Slurm 作业本体（由 17_finesplat_train.sh 提交，别直接 sbatch）        |
+| `60_e8_prepare.sh`     | **E8 登录节点准备**：2Xplat 补丁幂等复核 + VGG19 归位 + env import 自检（见 6.8）        |
+| `61_e8_gate_job.bash`  | **E8 四道门**（CPU 作业）：01i 转换核验 / 01g 断言 / 2K 清单 / 权重指纹                  |
+| `62_e8_smoke_job.bash` | **E8 冒烟**（8 卡 200 步）：显存峰值 + s/step → `run_status_smoke.txt`                   |
+| `63_e8_formal_job.bash`| **E8 正式 120K**（8 卡，96h 一段，自动续提）；收尾 P1/P1b/P3 硬门                        |
+| `64_e8_eval_job.bash`  | **E8 评测**（1 卡）：A'=E3@448、C'=E8@768 两份原生 json（跨分辨率配对待 94 号）              |
+| `65_e8_upload_e3_ckpt.sh` | **本机 → H100 传 E3 C80K 权重**（WSL 跑，调 13 号 rsync 续传 + 两端 sha256 对拍；见 6.8 ⓪）     |
 | `STORAGE.md`           | 存储策略详解                                                           |
 | `README.md`            | 本文件                                                              |
