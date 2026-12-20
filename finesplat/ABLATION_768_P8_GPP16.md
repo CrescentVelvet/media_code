@@ -397,3 +397,20 @@ E8 = E3 C80K + **768 数据 + 再训 120K 步**。E3 自己 85K→120K 的对照
   本节上面的 -2.0 记录只对应此前那次起训，其 ckpt 不作为 E8 主结果。
   `scale_bias` 仍按 §2.3：stride 2 的几何值 -5.5137 为主档，不照搬 E3 的 -6.9。
 - 待回填（+4.0 正式跑）：训练进度、`scale_bias` 定档结果、G0–G3 各门数字。
+
+### 2026-12-21 — 海思 34 例评测回填（6K 与 6K+4K 两个 ckpt）
+
+- 评测对象：`B005-ABLATION_768_P8_GPP16_6k/ckpt_0000000000006000.pt`（6K）与
+  `B005-ABLATION_768_P8_GPP16_6k_4k/stage1_768b_p8g16_step_0004000_6k_4k.pt`（6K 续 4K = 10K）。
+  口径：海思端侧 34 例，输入 768²、渲染 704²、10 输入视角自一致 PSNR（`hisilicon_bench/EXPERIMENTS.md` 2026-12-21）。
+- 🔴 **实际起训口径核实**：用本文设计 yaml（scale_bias -5.5137 / opacity_bias +4.0）评 case1 只有
+  12.44 dB（构图对但极糊）；四组合探针只有 **scale_bias -6.9 + opacity_bias -2.0** 给出 28.66 dB
+  （其余 11.7～22.5 dB）。即这批 ckpt 沿用了 E3 的 scale_bias，opacity_bias 为 -2.0。
+  评测 yaml：`exp768_p8_gpp16_b005_eval.yaml`（只改这两键）。
+- ckpt 里带 16 个 `attention2/3.coeffs_*`（PRoPE 预计算系数，模型侧 `persistent=False`），
+  70 号硬门原先误拦，已加精确键名白名单。
+- 结果：E8 6K **24.44 dB**，E8 10K **24.54 dB**；海思 24.59、448 增训 23.78、B003 23.54。
+  10K vs 海思 −0.05 dB（CI 跨零，统计持平）；10K vs 6K +0.10 dB（显著）；10K vs B003 +1.00 dB
+  （非同步数，含 768 数据 + 再训，归因 caveat 同 §7.3）。
+- 算力（50 号，3090）：239.57 M / 16,997 GFLOPs / 0.988 s / 4.10 GiB，相对 B001 69.4%。
+- 五方 PPT：`D:\ppt\20261221-海思vsFineSplat五方对比E8.pptx`（静态 6 页，视频页未跑）。
