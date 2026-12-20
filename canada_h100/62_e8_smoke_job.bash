@@ -145,7 +145,8 @@ echo
 echo "===== [62] 结果 $(date -Is) ====="
 LASTSTEP=$(grep -aoE "Forward step: +[0-9]+" "$LOG" | grep -oE "[0-9]+" | sort -n | tail -1)
 OOM=$(grep -aci "out of memory" "$LOG" || true); NAN=$(grep -acE "NaN or Inf loss|loss[=:] *(nan|inf)" "$LOG" || true)
-ITERS=$(grep -aoE "Iter time: [0-9.]+" "$LOG" | grep -oE "[0-9.]+$" | sort -n)
+# 官方 log_to_console 把数值打在下一行："| Iter time: \n3.55s | LR: 0.000001"（H100 实测），按值所在的行取
+ITERS=$(grep -aoE "^\s*[0-9]+\.[0-9]+s \| LR" "$LOG" | grep -oE "^\s*[0-9.]+" | tr -d ' ' | sort -n)
 NIT=$(echo "$ITERS" | grep -c . || true)
 MED=""; P90=""
 if [ "${NIT:-0}" -gt 0 ]; then
