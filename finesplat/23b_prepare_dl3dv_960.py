@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
-"""23b_prepare_dl3dv_960.py — DL3DV-ALL-960P 转换薄壳（train + test 两套）。
+"""23b_prepare_dl3dv_960.py — DL3DV-ALL 960P / 2K 转换薄壳（train + test 两套）。
 
-**本文件不含转换逻辑**，只做三件 960P 特有的事，然后转调 23 号：
+**本文件不含转换逻辑**，只做三件高分辨率档特有的事，然后转调 23 号：
 
-  1. 缺省参数改为 960P 一档（`--960`）：`SCALE=4.0`、zip 内 `images_4/`、
-     `--src DL3DV-ALL-960P`、`--out dl3dv_960_fs`、全量 11 卷
+  1. 缺省参数改为对应档（`--960` 或 `--2k`）：960P → `SCALE=4.0`、`images_4/`、
+     `--src DL3DV-ALL-960P`、`--out dl3dv_960_fs`；2K → `SCALE=2.0`、`images_2/`、
+     `--src DL3DV-ALL-2K`、`--out dl3dv_2k_fs`；两者都默认全量 11 卷
   2. **强制要求 `--subset`**（train/test 必须分别跑）。理由见下。
   3. 转换结束后做**场景清单核对**：train/test 不得有交集、清单覆盖要与
      `--scenes-file` 对齐，并把结果写进 `<out>/_manifest_<subset>.json`。
+
+⚠️ **2K 档（2026-12-20 新增，实测）**：`DL3DV-ALL-2K` 的 zip 内图像在
+   `images_2/`，实测 1920×1080，而 `transforms.json` 仍写 `w=3840 h=2160`
+   → `scale=2.0`（k=4 相对 480P）。**注意 w/h 不统一**：抽样 270 个 zip 里
+   95.2% 声明 3840×2160、4.8% 声明 1920×1080（产物 960×540）、极少数 640×360。
+   所以「实际像素 == 声明/scale」这条约束对 2K 不能硬断言在 3840 上，见 23 号
+   `--verify-cross-scale` 的口径（它对的是 w2c 与倍数关系，不假设单一名义分辨率）。
 
 ## 为什么必须分 train / test 两次跑（这是 50 号评测的前提）
 
@@ -78,9 +86,14 @@ PREP = os.path.join(SCRIPT_DIR, "23_prepare_dl3dv.py")
 
 D960 = "/data/sata/00950754/dl3dv/DL3DV-ALL-960P"
 O960 = "/data/sata/00950754/dl3dv/dl3dv_960_fs"
+# 2K 档（2026-12-20 实测：images_2 / 1920×1080 / scale=2.0）
+D2K = "/data/sata/00950754/dl3dv/DL3DV-ALL-2K"
+O2K = "/data/sata/00950754/dl3dv/dl3dv_2k_fs"
 
 
-def check_manifest(out_root: str, subset: str, want_path: str) -> int:
+def check_manifest(out_root: str, subset: str, want_path: str,
+                   images_dir: str = "images_4", scale: float = 4.0,
+                   recipe: str = "960P") -> int:
     """核对转换产物 vs 期望清单；写 _manifest_<subset>.json。"""
     sdir = os.path.join(out_root, subset)
     have = set()
@@ -99,8 +112,9 @@ def check_manifest(out_root: str, subset: str, want_path: str) -> int:
            "n_have": len(have), "n_want": len(want),
            "n_gap": len(gaps), "n_extra": len(extra),
            "gap_sample": gaps[:20], "extra_sample": extra[:20],
-           "images_dir": "images_4", "scale": 4.0,
-           "note": "960P：SCALE=4.0 / images_4；与 480P 的场景 ID 相同但目录不同"}
+           "images_dir": images_dir, "scale": scale,
+           "recipe": recipe,
+           "note": f"{recipe}：SCALE={scale} / {images_dir}；与 480P 的场景 ID 相同但目录不同"}
     mp = os.path.join(out_root, f"_manifest_{subset}.json")
     os.makedirs(out_root, exist_ok=True)
     with open(mp, "w", encoding="utf-8", newline="\n") as f:
@@ -137,19 +151,21 @@ def check_disjoint(out_root: str) -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="960P 转换薄壳（转调 23 号）")
+    ap = argparse.ArgumentParser(description="960P / 2K 转换薄壳（转调 23 号）")
     ap.add_argument("--subset", choices=["train", "test"], default="",
                     help="必填（除了 --verify-cross-scale 之外）。train/test 必须分别跑")
     ap.add_argument("--scenes-file", default="", help="scene_id 清单（一行一个）")
-    ap.add_argument("--src", default=D960)
-    ap.add_argument("--out", default=O960)
+    ap.add_argument("--2k", dest="use_2k", action="store_true",
+                    help="切 2K 档（scale=2.0 / images_2），默认路径改 DL3DV-ALL-2K / dl3dv_2k_fs")
+    ap.add_argument("--src", default="")
+    ap.add_argument("--out", default="")
     ap.add_argument("--workers", type=int, default=2,
                     help="默认 2（实测最优）；>2 会在单盘上互相打断寻道，见模块 docstring")
     ap.add_argument("--volumes", default="", help="默认全量 1K..11K")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--dry", action="store_true")
     ap.add_argument("--verify-cross-scale", dest="verify_cross", action="store_true",
-                    help="只做 960P 跨档自洽性检查（w2c 与分辨率无关）")
+                    help="只做跨档自洽性检查（w2c 与分辨率无关）")
     ap.add_argument("--verify-n", type=int, default=3)
     ap.add_argument("--no-manifest", action="store_true",
                     help="跳过转换后的清单核对")
@@ -159,13 +175,20 @@ def main() -> int:
         print(f"❌ 找不到 {PREP}")
         return 1
 
-    base = [sys.executable, PREP, "--960", "--src", args.src, "--out", args.out]
+    recipe = "2K" if args.use_2k else "960P"
+    scale = 2.0 if args.use_2k else 4.0
+    images_dir = "images_2" if args.use_2k else "images_4"
+    src = args.src or (D2K if args.use_2k else D960)
+    out = args.out or (O2K if args.use_2k else O960)
+
+    base = [sys.executable, PREP, "--2k" if args.use_2k else "--960",
+            "--src", src, "--out", out]
     if args.volumes:
         base += ["--volumes", args.volumes]
 
     if args.verify_cross:
         cmd = base + ["--verify-cross-scale", "--verify-n", str(args.verify_n)]
-        print("🚀 960P 跨档自洽性检查（不需要全量数据）")
+        print(f"🚀 {recipe} 跨档自洽性检查（不需要全量数据）")
         return subprocess.call(cmd)
 
     if not args.subset:
@@ -182,17 +205,18 @@ def main() -> int:
     if args.dry:
         cmd += ["--dry"]
 
-    print(f"🚀 [960P/{args.subset}] 转调 23 号")
-    print(f"  📁 源: {args.src}")
-    print(f"  💾 出: {args.out}/{args.subset}/  (images_4, SCALE=4.0)")
+    print(f"🚀 [{recipe}/{args.subset}] 转调 23 号")
+    print(f"  📁 源: {src}")
+    print(f"  💾 出: {out}/{args.subset}/  ({images_dir}, SCALE={scale})")
     rc = subprocess.call(cmd)
     if rc != 0:
         print(f"❌ 23 号返回 {rc}")
         return rc
 
     if not args.dry and not args.no_manifest:
-        rc2 = check_manifest(args.out, args.subset, args.scenes_file)
-        check_disjoint(args.out)   # 只在两套都在时才报，否则静默
+        rc2 = check_manifest(out, args.subset, args.scenes_file,
+                             images_dir=images_dir, scale=scale, recipe=recipe)
+        check_disjoint(out)   # 只在两套都在时才报，否则静默
         return rc2
     return 0
 

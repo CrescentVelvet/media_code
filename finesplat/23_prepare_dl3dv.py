@@ -81,6 +81,7 @@ C_FLIP = np.diag([1.0, -1.0, -1.0, 1.0])
 RECIPES = {
     "480p": (8.0, "images_8"),   # 3840×2160 -> 480×270
     "960p": (4.0, "images_4"),   # 3840×2160 -> 960×540
+    "2k":   (2.0, "images_2"),   # 3840×2160 -> 1920×1080（2026-12-20 实测）
 }
 VOLS = ["1K", "2K", "3K", "4K", "5K", "6K", "7K", "8K", "9K", "10K", "11K"]
 SCALE = 8.0   # 兼容旧引用；实际以 convert_one 的 scale 参数为准
@@ -292,30 +293,37 @@ def verify(out_root: str, src_480: str = "") -> int:
     return 0
 
 
-def verify_cross_scale(src_960: str, n: int = 3) -> int:
-    """960P 没有官方 fixture → 用「位姿与分辨率无关」这个不变量间接验证。
+def verify_cross_scale(src: str, n: int = 3, scale: float = 4.0,
+                       images_dir: str = "images_4") -> int:
+    """非 480P 档没有官方 fixture → 用「位姿与分辨率无关」这个不变量间接验证。
 
-    对同一份 transforms.json 分别按 SCALE=8 / SCALE=4 走 frames_from_transforms：
+    对同一份 transforms.json 分别按 480P 基线（SCALE=8 / images_8）与目标档
+    （scale / images_dir，960P=4.0/images_4、2K=2.0/images_2）各算一次：
       - w2c 必须**逐位相同**（位姿只依赖 transform_matrix，与分辨率无关）
-      - 内参与 w/h 必须**恰好 2 倍关系**（480×270 → 960×540）
-      - zip 里必须真有 images_4/ 目录且文件名能对上
-    任一不成立，说明 960P 的 SCALE 或 images_dir 用错了。
+      - 内参与 w/h 必须**恰好 k 倍关系**（k = 8/scale；960P k=2、2K k=4）
+      - zip 里必须真有 <images_dir>/ 目录且文件名能对上
+    任一不成立，说明该档的 SCALE 或 images_dir 用错了。
     """
-    if not os.path.isdir(src_960):
-        print(f"❌ 无目录 {src_960}")
+    if not os.path.isdir(src):
+        print(f"❌ 无目录 {src}")
         return 1
     zips = []
     for v in VOLS:
-        d = os.path.join(src_960, v)
+        d = os.path.join(src, v)
         if os.path.isdir(d):
             zips += [os.path.join(d, f) for f in sorted(os.listdir(d)) if f.endswith(".zip")]
         if len(zips) >= n:
             break
     if not zips:
-        print(f"❌ {src_960} 下没找到 zip")
+        print(f"❌ {src} 下没找到 zip")
         return 1
     zips = zips[:n]
-    print(f"🔍 跨档自洽性检查（{len(zips)} 个 zip）")
+    k = 8.0 / scale
+    if abs(k - round(k)) > 1e-9 or k < 1:
+        print(f"❌ scale={scale} 相对 480P 基线倍率 k={k} 不是整数（档位配方有问题）")
+        return 1
+    k = int(round(k))
+    print(f"🔍 跨档自洽性检查（{len(zips)} 个 zip；基线 8.0/images_8 ↔ {scale}/{images_dir}，k={k}）")
     for zp in zips:
         sid = os.path.splitext(os.path.basename(zp))[0][:12]
         with zipfile.ZipFile(zp) as zf:
@@ -324,35 +332,32 @@ def verify_cross_scale(src_960: str, n: int = 3) -> int:
                 print(f"  ⚠️ {sid} 无 transforms.json")
                 continue
             t = json.loads(zf.read(tf[0]))
-            names4 = {os.path.basename(x) for x in zf.namelist() if "/images_4/" in ("/" + x)}
+            names = {os.path.basename(x) for x in zf.namelist()
+                     if f"/{images_dir}/" in ("/" + x)}
         try:
             f480 = frames_from_transforms(t, 8.0, "images_8")
-            f960 = frames_from_transforms(t, 4.0, "images_4")
+            ftgt = frames_from_transforms(t, scale, images_dir)
         except Exception as e:
             print(f"  ❌ {sid} 转换抛错: {e}")
             return 1
-        if len(f480) != len(f960):
+        if len(f480) != len(ftgt):
             print(f"  ❌ {sid} 帧数不一致")
             return 1
         wr = 0.0
-        wa = 0.0
-        for a, b in zip(f480, f960):
+        for a, b in zip(f480, ftgt):
             wr = max(wr, float(np.abs(np.array(a["w2c"]) - np.array(b["w2c"])).max()))
-            wa = max(wa, float(np.abs(np.array(a["w2c"])[:3, :3]
-                                    @ np.array(b["w2c"])[:3, :3].T
-                                    - np.eye(3)).max()))
-        wh_ok = all(b["w"] == 2 * a["w"] and b["h"] == 2 * a["h"]
-                    for a, b in zip(f480, f960))
-        intr_ok = all(abs(b["fx"] - 2 * a["fx"]) <= 1e-9 * abs(b["fx"])
-                      and abs(b["cx"] - 2 * a["cx"]) <= 1e-9 * abs(b["cx"])
-                      for a, b in zip(f480, f960))
-        dir_ok = names4 >= {os.path.basename(fr["file_path"]) for fr in f960[:5]}
-        print(f"  {sid}: frames={len(f960)} w2c_max={wr:.2e} wh_2x={wh_ok} "
-              f"intr_2x={intr_ok} images_4={dir_ok}")
+        wh_ok = all(b["w"] == k * a["w"] and b["h"] == k * a["h"]
+                    for a, b in zip(f480, ftgt))
+        intr_ok = all(abs(b["fx"] - k * a["fx"]) <= 1e-9 * abs(b["fx"])
+                      and abs(b["cx"] - k * a["cx"]) <= 1e-9 * abs(b["cx"])
+                      for a, b in zip(f480, ftgt))
+        dir_ok = names >= {os.path.basename(fr["file_path"]) for fr in ftgt[:5]}
+        print(f"  {sid}: frames={len(ftgt)} w2c_max={wr:.2e} wh_{k}x={wh_ok} "
+              f"intr_{k}x={intr_ok} {images_dir}={dir_ok}")
         if wr > 1e-12 or not wh_ok or not intr_ok or not dir_ok:
             print("  ❌ 跨档自洽性不成立")
             return 1
-    print("✅ 跨档自洽性通过：w2c 逐位相同、内参/wh 恰 2 倍、images_4 存在")
+    print(f"✅ 跨档自洽性通过：w2c 逐位相同、内参/wh 恰 {k} 倍、{images_dir} 存在")
     return 0
 
 
@@ -375,48 +380,71 @@ def main() -> int:
     # ---- 960P 档（2026-12-10）----
     ap.add_argument("--960", dest="use_960", action="store_true",
                     help="切 960P 配方（SCALE=4.0 / images_4），并改默认 src/out")
+    # ---- 2K 档（2026-12-20，实测 images_2 / 1920×1080，scale=2.0）----
+    ap.add_argument("--2k", dest="use_2k", action="store_true",
+                    help="切 2K 配方（SCALE=2.0 / images_2），并改默认 src/out")
     ap.add_argument("--scale", type=float, default=None,
-                    help="显式指定降采样倍率；不填则由 --960 决定（8.0 / 4.0）")
+                    help="显式指定降采样倍率；不填则由 --960/--2k 决定（8.0 / 4.0 / 2.0）")
     ap.add_argument("--images-dir", default="",
-                    help="zip 内图像目录名；不填则由 --960 决定（images_8 / images_4）")
+                    help="zip 内图像目录名；不填则由 --960/--2k 决定（images_8 / images_4 / images_2）")
     ap.add_argument("--verify-cross-scale", dest="verify_cross",
                     action="store_true",
-                    help="960P 用：对同一 zip 验 w2c 与分辨率无关、内参恰 2 倍")
+                    help="960P/2K 用：对同一 zip 验 w2c 与分辨率无关、内参恰为整数倍")
     ap.add_argument("--verify-n", type=int, default=3,
                     help="--verify-cross-scale 抽几个 zip")
     args = ap.parse_args()
 
-    # 960P 默认路径（显式 --src/--out 仍优先，靠 argparse 默认值区分）
+    if args.use_960 and args.use_2k:
+        print("❌ --960 与 --2k 只能选一个")
+        return 1
+
+    # 各档默认路径（显式 --src/--out 仍优先，靠 argparse 默认值区分）
     D480 = "/data/sata/00950754/dl3dv/DL3DV-ALL-480P"
     O480 = "/data/sata/00950754/dl3dv/dl3dv_480_fs"
     D960 = "/data/sata/00950754/dl3dv/DL3DV-ALL-960P"
     O960 = "/data/sata/00950754/dl3dv/dl3dv_960_fs"
-    if args.use_960:
+    D2K = "/data/sata/00950754/dl3dv/DL3DV-ALL-2K"
+    O2K = "/data/sata/00950754/dl3dv/dl3dv_2k_fs"
+    if args.use_960 or args.use_2k:
         if args.src == D480:
-            args.src = D960
+            args.src = D960 if args.use_960 else D2K
         if args.out == O480:
-            args.out = O960
+            args.out = O960 if args.use_960 else O2K
         if not args.volumes or args.volumes == "1K,4K,8K":
             args.volumes = ",".join(VOLS)
 
-    scale = args.scale if args.scale else (4.0 if args.use_960 else 8.0)
-    images_dir = args.images_dir or ("images_4" if args.use_960 else "images_8")
+    if args.scale:
+        scale = args.scale
+    elif args.use_960:
+        scale = 4.0
+    elif args.use_2k:
+        scale = 2.0
+    else:
+        scale = 8.0
+    if args.images_dir:
+        images_dir = args.images_dir
+    elif args.use_960:
+        images_dir = "images_4"
+    elif args.use_2k:
+        images_dir = "images_2"
+    else:
+        images_dir = "images_8"
+    recipe_name = "960P" if args.use_960 else ("2K" if args.use_2k else "480P")
     # 只做一致性提醒，不阻止（允许非标准组合，由 verify 兜底）
     for name, (sc, idir) in RECIPES.items():
         if sc == scale and idir != images_dir:
             print(f"⚠️ scale={scale} 通常配 {idir}，你指定了 {images_dir}（{name} 配方不匹配）")
 
     if args.verify:
-        if args.use_960:
+        if args.use_960 or args.use_2k:
             print("❌ --verify 只用于 480P（官方 fixture 只有 dl3dv_480 一档）。")
-            print("   960P 请用 --verify-cross-scale（验 w2c 与分辨率无关、内参恰 2 倍）。")
+            print(f"   {recipe_name} 请用 --verify-cross-scale（验 w2c 与分辨率无关、内参恰为整数倍）。")
             return 1
         return verify(args.out, args.src)
     if args.verify_cross:
-        return verify_cross_scale(args.src, args.verify_n)
+        return verify_cross_scale(args.src, args.verify_n, scale, images_dir)
 
-    print(f"📋 配置: scale={scale} images_dir={images_dir} "
-          f"({'960P' if args.use_960 else '480P'})")
+    print(f"📋 配置: scale={scale} images_dir={images_dir} ({recipe_name})")
     print(f"📋 扫描分卷: {args.volumes}（不代表官方全量，需与官方清单核对覆盖）")
     if not args.scenes_file:
         print("⚠️ 未提供 --scenes-file：转换清单可能含官方 test 场景，不可直接用于正式训练")

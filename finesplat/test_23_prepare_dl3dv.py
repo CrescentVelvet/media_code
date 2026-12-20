@@ -56,7 +56,7 @@ def _png_bytes(w: int, h: int) -> bytes:
 
 
 def make_fake_zip(path: str, n_frames: int = 4, w: int = 3840, h: int = 2160,
-                  images_dirs=("images_8", "images_4")) -> None:
+                  images_dirs=("images_8", "images_4", "images_2")) -> None:
     """写一个迷你场景 zip。
 
     `transforms.json` 里的 w/h 用**真实 DL3DV 的 3840×2160**（必须能被 8 整除，
@@ -121,12 +121,24 @@ def test_recipes() -> int:
 
     f480 = prep23.frames_from_transforms(t, 8.0, "images_8")
     f960 = prep23.frames_from_transforms(t, 4.0, "images_4")
+    f2k = prep23.frames_from_transforms(t, 2.0, "images_2")
 
-    c.ok(len(f480) == 3 and len(f960) == 3, "帧数应为 3")
+    c.ok(len(f480) == 3 and len(f960) == 3 and len(f2k) == 3, "帧数应为 3")
     c.ok(f480[0]["file_path"].startswith("images_8/"),
          f"480P file_path 前缀错: {f480[0]['file_path']}")
     c.ok(f960[0]["file_path"].startswith("images_4/"),
          f"960P file_path 前缀错: {f960[0]['file_path']}")
+    c.ok(f2k[0]["file_path"].startswith("images_2/"),
+         f"2K file_path 前缀错: {f2k[0]['file_path']}")
+    c.ok(f2k[0]["w"] == 4 * f480[0]["w"] and f2k[0]["h"] == 4 * f480[0]["h"],
+         f"2K w/h 应恰为 480P 的 4 倍: {f480[0]['w']}x{f480[0]['h']} -> "
+         f"{f2k[0]['w']}x{f2k[0]['h']}")
+    for k in ("fx", "fy", "cx", "cy"):
+        c.ok(abs(f2k[0][k] - 4 * f480[0][k]) < 1e-12,
+             f"2K {k} 应恰为 480P 的 4 倍: {f480[0][k]} -> {f2k[0][k]}")
+    for i, (a, b) in enumerate(zip(f480, f2k)):
+        Wa, Wb = np.array(a["w2c"]), np.array(b["w2c"])
+        c.ok(np.array_equal(Wa, Wb), f"2K 第 {i} 帧 w2c 与 480P 不逐位相同，max={np.abs(Wa - Wb).max():.3e}")
     c.ok(f960[0]["w"] == 2 * f480[0]["w"] and f960[0]["h"] == 2 * f480[0]["h"],
          f"w/h 应恰为 2 倍: {f480[0]['w']}x{f480[0]['h']} -> "
          f"{f960[0]['w']}x{f960[0]['h']}")
