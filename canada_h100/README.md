@@ -877,23 +877,25 @@ HF **下载**实测（2026-11-30）：单流 29.9 MB/s、4 并发合计 ~120 MB/
 |---|---|---|---|
 | **E3 C80K 权重**（含 `ema` 键） | `/data/sata/00950754/model/exp448/e3_c80k/ckpt_0000000000080000.pt` | 本机 `D:\dataset\测试数据\前馈重建训练结果\B003-ABLATION_448_P8_GPP64_e3\` 用 **65 号**传上去（4.66 GiB，约 1–1.5 h）。**不用同事在 H100 训的 448 版本** | 65 号两端 sha256 对拍；61 号门 1：10b 转成 gpp16 起点 + 01i 同形状加载核验 |
 | **2Xplat 仓 + 全部补丁** | `/data/00950754/repos/2Xplat` | 已有；60 号幂等复核补丁（与黄区 11 号同清单同顺序） | 60 号输出「已打过 n/n」 |
-| **DL3DV-2K 训练 / 测试清单** | `/data/sata/00950754/dl3dv/dl3dv_2k_fs/dl3dv_train_2k.txt` / `dl3dv_test_2k.txt` | 见下 | 61 号门 3：首帧分辨率 ≥ 1920、推导 scale、横向视野 ≈ 56% |
+| **DL3DV-2K 训练 / 测试清单** | `/data/sata/00950754/dl3dv/dl3dv_2k_fs/dl3dv_train_2k.txt` / `dl3dv_test_2k.txt`（每行一个 `opencv_cameras.json` 绝对路径） | 23b `--2k` 转换 + 一行 sed 生成 json 清单，见下 | 61 号门 3：首帧分辨率 1920×1080、推导 scale、横向视野 ≈ 56% |
 
 ```bash
-# ── 2K 数据（10.3 TiB，落 SATA；下载见 6.6 的 14 号）──
-#    清单必须覆盖 E3 训练用的同一组 scene_id（960P 的 dl3dv_train.txt 对应集合【待核实行数】）
-#    23c 默认软链不复制；--scale / --images-dir 先 --probe 实测再填；train / test 各跑一次
-python3 /data/00950754/envs/finesplat/bin/python finesplat/23c_prepare_dl3dv_dir.py \
-    --probe --src /data/sata/00950754/dl3dv/DL3DV-ALL-2K
-python3 /data/00950754/envs/finesplat/bin/python finesplat/23c_prepare_dl3dv_dir.py \
-    --src /data/sata/00950754/dl3dv/DL3DV-ALL-2K \
-    --out /data/sata/00950754/dl3dv/dl3dv_2k_fs --scale <probe 值> --images-dir <probe 值> \
-    --subset train --scenes-file <E3 的 scene_id 清单>
-python3 /data/00950754/envs/finesplat/bin/python finesplat/23c_prepare_dl3dv_dir.py \
-    --src /data/sata/00950754/dl3dv/DL3DV-ALL-2K \
-    --out /data/sata/00950754/dl3dv/dl3dv_2k_fs --scale <probe 值> --images-dir <probe 值> \
-    --subset test
-# 输出：/data/sata/00950754/dl3dv/dl3dv_2k_fs/ 下的 train / test 清单（每行一个 opencv_cameras.json）
+# ── 2K 数据（10.3 TiB zip 落 SATA；下载见 6.6 的 14 号；转换 = 23b --2k，e7225f0 已在 H100 实测）──
+#    2K 实测：zip 内 images_2/、PNG 1920×1080、transforms 声明 3840×2160 → scale=2.0；场景 ID 与 960P 完全一致
+#    train 清单 = 960P 的 train_scenes.txt（10347，即 E3 的训练集合）；test = 官方 140
+#    ⚠️ workers=2 是实测最优（单盘 HDD，w4 只有 w2 的 37%）；2K 每场景读 1 GB + 写 1 GB，全量约 4–5 天
+cd /data/00950754/code/media_code/finesplat
+PY=/data/00950754/envs/mvp/bin/python            # ⚠️ 系统 python3 没有 numpy
+$PY 23b_prepare_dl3dv_960.py --2k --subset train --limit 5 --dry     # 小试：看 s/场景
+$PY 23b_prepare_dl3dv_960.py --2k --subset test \
+    --scenes-file /data/00950754/repos/FineSplat/src/data/DL3DV/test_scenes.txt --workers 2
+$PY 23b_prepare_dl3dv_960.py --2k --subset train \
+    --scenes-file /data/sata/00950754/dl3dv/dl3dv_960_fs/train_scenes.txt --workers 2
+# 23b 产出的是 scene_id 清单（train_scenes.txt）；E8 要的是 json 路径清单，一行生成：
+FS2K=/data/sata/00950754/dl3dv/dl3dv_2k_fs
+sed "s#^\#$FS2K/train/&#; s#\$#/opencv_cameras.json#" $FS2K/train_scenes.txt > $FS2K/dl3dv_train_2k.txt
+for s in $(cat /data/00950754/repos/FineSplat/src/data/DL3DV/test_scenes.txt); do echo "$FS2K/test/$s/opencv_cameras.json"; done > $FS2K/dl3dv_test_2k.txt
+# 输出：$FS2K/dl3dv_train_2k.txt（10347 行）、dl3dv_test_2k.txt（140 行）—— 即 61/62/63 号的 E8_DATA_LIST / E8_TEST_LIST
 ```
 
 ### 执行顺序（登录节点）
