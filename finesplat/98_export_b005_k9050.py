@@ -661,12 +661,14 @@ def main() -> None:
     wrap1 = K9050Appearance(model, R, R, 1).to(dev)
     for p in wrap1.parameters():
         p.requires_grad_(False)
-    fx1, c2w1 = fxfycxcy[0][:1], c2w[0][:1]
     for name, method, ins10, out10 in [
+        # stage1 虽逐视角独立，但 [10,4,1028,1028] 打分矩阵（即使分块）超第三方 ION 配额；单视角模型循环 10 次
+        ("p0_tok_s1_v1", "p0_tokenize_stage1", [image[0], fxfycxcy[0], c2w[0]], [produced["x1"], produced["s1"]]),
         ("p4_dpt_a_v1", "p4_dpt_a", [produced["s2"], produced["s3"]], None),
         ("p5_dpt_b_v1", "p5_dpt_b_decode", [produced["r2out"], produced["s1"], fxfycxcy[0], c2w[0]], out),
     ]:
-        in_names = ["s2", "s3"] if name.startswith("p4") else ["r2out", "s1", "fxfycxcy", "c2w"]
+        in_names = (["image", "fxfycxcy", "c2w"] if name.startswith("p0") else ["s2", "s3"] if name.startswith("p4")
+                    else ["r2out", "s1", "fxfycxcy", "c2w"])
         part = Part(wrap1, getattr(wrap1, method))
         v = 3  # 用第 3 个视角做等价性检查
         ins_v = [(t[v:v + 1] if t.shape[0] == V else t) for t in ins10]
@@ -683,8 +685,9 @@ def main() -> None:
         if worst < 0.9999:
             sys.exit(f"❌ {name} 单视角与 10 视角结果不一致 min cos={worst}")
         path = os.path.join(args.out, f"b005_k9050_v{V}_r{R}_{name}.onnx")
-        torch.onnx.export(part, tuple(ins_v), path, input_names=in_names, output_names=["r2out"] if out10 is None else
-                          ["xyz", "feature", "scale", "rotation", "opacity"], opset_version=args.opset, dynamo=False, do_constant_folding=True)
+        out_names_v = (["x1", "s1"] if name.startswith("p0") else ["r2out"] if out10 is None else
+                       ["xyz", "feature", "scale", "rotation", "opacity"])
+        torch.onnx.export(part, tuple(ins_v), path, input_names=in_names, output_names=out_names_v, opset_version=args.opset, dynamo=False, do_constant_folding=True)
         om = onnx.load(path)
         L.smart_fold_constants(om, tmp_dir=args.out)
         L.prune_dead(om)
