@@ -178,7 +178,9 @@ def add_vis_slides(prs, vis_dir):
         sys.exit(f"❌ {vis_dir} 下没有 png")
     for i, png in enumerate(pngs, start=2):
         s = _blank(prs)
-        _tb(s, 45, 14, 870, 20, f"附 {i} · 深度可视化：{png.stem}", 15, "1A2230", True, 1.2)
+        _tb(s, 45, 14, 870, 20,
+            f"附 {i} · 海思 34 例预测深度对比（无 GT）：{png.stem} — 行 1 B003 / 行 2 E6 / 行 3 |Δz|",
+            13, "1A2230", True, 1.2)
         # 原图由 93 号生成（约 1650×~700，行 = ckpt×视角类型）；等比放到 960×485 内
         from PIL import Image
         w, h = Image.open(png).size
