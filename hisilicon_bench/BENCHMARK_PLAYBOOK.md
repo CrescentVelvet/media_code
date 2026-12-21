@@ -949,6 +949,7 @@ pip install imageio imageio-ffmpeg      # 不要加 --no-deps
 | **E8 五方**（768²/p8/gpp16 的 6K / 10K 两个 ckpt） | `67_fiveway_e8_stats.py` / `68_make_fiveway_e8_figures.py` | 输出 `fiveway_e8.*`；推理走 43 号 override（`IN_RES=768` + `exp768_p8_gpp16_b005_eval.yaml`），渲染走 44 号 |
 | | `69_batch_fiveway_e8_videos.sh` | 三臂复用 + E8 两臂新渲（视频页按需，`70 --no-videos` 可跳过） |
 | | `70_patch_e7_to_e8_ppt.py` | **复制 E7 pptx 改五方**（六列→五列，python-pptx）；`--no-videos` 只留 6 页静态版 |
+| **新位姿（v3_accpose）** | `71_build_accpose_dataset.sh` | 同事重估的位姿（只有 6/34 例实质变化）硬链接成 v3 副本 + 重生成 `cameras_mvp.json`；给需要新位姿的臂传 `DATA_ROOT=<v3>`。海思 PLY 是旧位姿重建的，**不能**换新位姿渲（case12 23→14 dB） |
 
 ### 主榜 / 四方榜 / 五方榜 / 六方榜的口径差异（别混用）
 

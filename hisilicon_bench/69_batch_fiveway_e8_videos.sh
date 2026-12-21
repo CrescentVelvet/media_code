@@ -14,6 +14,7 @@
 #
 # 用法：
 #   bash 69_batch_fiveway_e8_videos.sh
+#   DATA_ROOT=<v3_accpose> NEW_ARMS=e8_768_26k_accpose bash 69_batch_fiveway_e8_videos.sh   # 只渲新位姿臂
 #   CASES="case1 case6" bash 69_batch_fiveway_e8_videos.sh
 set -o pipefail
 
@@ -39,6 +40,7 @@ B003_ROOT="${B003_ROOT:-/mnt/d/output/results/hisilicon_bench/b003}"
 B002_PLY_ROOT="${B002_PLY_ROOT:-/mnt/d/dataset/测试数据/前馈重建训练结果/ply_448_896_B001_46k}"
 E8_6K_ROOT="${E8_6K_ROOT:-/mnt/d/output/results/hisilicon_bench/e8_768_6k}"
 E8_26K_ROOT="${E8_26K_ROOT:-/mnt/d/output/results/hisilicon_bench/e8_768_26k}"
+E8_ACCPOSE_ROOT="${E8_ACCPOSE_ROOT:-/mnt/d/output/results/hisilicon_bench/e8_768_26k_accpose}"
 OUT_ROOT="${OUT_ROOT:-/mnt/d/output/results/hisilicon_bench/fiveway_e8_video}"
 REUSE_FROM="${REUSE_FROM:-/mnt/d/output/results/hisilicon_bench/fiveway_video}"
 export FLOP_CONFIG="${FLOP_CONFIG:-$MC_DIR/finesplat/configs/stage1/exp768_p8_gpp16_b005_eval.yaml}"
@@ -106,7 +108,12 @@ for case in $CASES; do
     done
     # NEW_ARMS 可只渲其中一臂（例：26K 换臂时 NEW_ARMS=e8_768_26k，6K 的帧已存在）
     for arm in ${NEW_ARMS:-e8_768_6k e8_768_26k}; do
-        root="$E8_6K_ROOT"; [ "$arm" = "e8_768_26k" ] && root="$E8_26K_ROOT"
+        case "$arm" in
+            e8_768_6k) root="$E8_6K_ROOT" ;;
+            e8_768_26k) root="$E8_26K_ROOT" ;;
+            e8_768_26k_accpose) root="$E8_ACCPOSE_ROOT" ;;   # 位姿来自 DATA_ROOT=v3_accpose
+            *) echo "  ❌ 未知 arm $arm" >&2; continue 2 ;;
+        esac
         render_arm "$case" "$arm" "$root" || { FAIL=$((FAIL+1)); continue 2; }
     done
     # 复用的三臂重编码（帧已硬链接过来）

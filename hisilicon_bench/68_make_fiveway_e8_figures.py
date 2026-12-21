@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""68_make_fiveway_e8_figures.py — 五方逐样例 PSNR 折线图 + 平均 PSNR 卡片图（E8 768/p8/gpp16 的 6K / 26K）。
+"""68_make_fiveway_e8_figures.py — 五方逐样例 PSNR 折线图 + 平均 PSNR 卡片图（E8 26K 的旧位姿 / 新位姿）。
 
 由 63 号（E7 六方版）改写：去掉 224 原版、896 B002、E7，加入 E8 两个 ckpt；胜负数/显著性从 stats 现算。
 
@@ -54,8 +54,8 @@ ARMS = [
     ("hisi", C_HISI, "circle", "solid", "海思竞品（704）"),
     ("fs448", C_448, "triangle", "dash", "FineSplat-448 增训（448）"),
     ("b003", C_003, "cross", "dot", "B003 消融（448² p8/gpp64）"),
-    ("e8_768_6k", C_004, "star", "dashdot2", "E8 6K（768² p8/gpp16）"),
-    ("e8_768_26k", C_005, "diamond", "dashdot", "E8 26K = 6K+20K（768² p8/gpp16）"),
+    ("e8_768_26k", C_004, "star", "dashdot2", "E8 26K 旧位姿（768² p8/gpp16）"),
+    ("e8_768_26k_accpose", C_005, "diamond", "dashdot", "E8 26K 新位姿（768² p8/gpp16）"),
 ]
 
 
@@ -259,11 +259,11 @@ def fig_avg(avgs, n, out, st=None):
     canvas = Image.new("RGB", (W, H), BG)
     d = ImageDraw.Draw(canvas)
     p = st["pairs"] if st else None
-    t10, b3 = avgs["e8_768_26k"], avgs["b003"]
+    t10, b3 = avgs["e8_768_26k_accpose"], avgs["b003"]
     if p is not None:
         q = p["e8_26k_vs_b003"]
         sig = "显著" if not (q["ci95_t"][0] < 0 < q["ci95_t"][1]) else "CI 跨零"
-        title = f"平均 PSNR：E8 26K 比 B003 {t10 - b3:+.2f} dB（{q['wins']}/{n} 胜，{sig}）"
+        title = f"平均 PSNR：E8 26K 新位姿 比 B003 {t10 - b3:+.2f} dB（{q['wins']}/{n} 胜，{sig}）"
     else:
         title = "平均 PSNR：五方对比（E8 768²/p8/gpp16 加入）"
     header(d, title, f"{n} 个真实拍摄场景 · 统一 704×704 渲染 · 输入 10 视角自一致 PSNR 取均值")
@@ -277,10 +277,10 @@ def fig_avg(avgs, n, out, st=None):
          (239, 248, 242), (201, 230, 212), note("fs448", "hisi", "海思")),
         ("B003 消融", "448² · p8/gpp64 · 2/4/8 层", "2,007,040 高斯 · 80K",
          avgs["b003"], C_003, (246, 241, 251), (221, 206, 236), note("b003", "fs448", "448")),
-        ("E8 6K", "768² · p8/gpp16 · 2/4/8 层", "1,474,560 高斯 · 续训 6K",
-         avgs["e8_768_6k"], C_004, (232, 248, 249), (190, 228, 230), note("e8_768_6k", "b003", "B003")),
-        ("E8 26K（6K+20K）", "768² · p8/gpp16 · 2/4/8 层", "1,474,560 高斯 · 续训 26K",
-         avgs["e8_768_26k"], C_005, (251, 238, 244), (232, 196, 210), note("e8_768_26k", "b003", "B003")),
+        ("E8 26K 旧位姿", "768² · p8/gpp16 · 2/4/8 层", "1,474,560 高斯 · 位姿 v2",
+         avgs["e8_768_26k"], C_004, (232, 248, 249), (190, 228, 230), note("e8_768_26k", "b003", "B003")),
+        ("E8 26K 新位姿", "768² · p8/gpp16 · 2/4/8 层", "1,474,560 高斯 · 位姿 v3",
+         avgs["e8_768_26k_accpose"], C_005, (251, 238, 244), (232, 196, 210), note("e8_768_26k_accpose", "b003", "B003")),
     ]
     cw, gap = 320, 24
     x0 = (W - (cw * 5 + gap * 4)) // 2
@@ -307,9 +307,9 @@ def fig_avg(avgs, n, out, st=None):
         sig = "CI 跨零 · 不显著" if q["ci95_t"][0] < 0 < q["ci95_t"][1] else "CI 不含零 · 显著"
         return f"{q['wins']}/{n} 胜 · {sig}{base}"
     stats = [
-        ("E8 26K vs E8 6K", f"{t10 - avgs['e8_768_6k']:+.2f} dB", sub("e8_26k_vs_e8_6k", " · 同配方多训 20K"), C_005),
-        ("E8 26K vs B003", f"{t10 - b3:+.2f} dB", sub("e8_26k_vs_b003", " · 非同步数"), C_004),
-        ("E8 26K vs 海思", f"{t10 - avgs['hisi']:+.2f} dB", sub("e8_26k_vs_hisi", ""), C_HISI),
+        ("新位姿 vs 旧位姿", f"{t10 - avgs['e8_768_26k']:+.2f} dB", sub("e8_accpose_vs_e8_26k", " · 同权重"), C_005),
+        ("E8 26K 新位姿 vs B003", f"{t10 - b3:+.2f} dB", sub("e8_accpose_vs_b003", " · 非同步数"), C_004),
+        ("E8 26K 新位姿 vs 海思", f"{t10 - avgs['hisi']:+.2f} dB", sub("e8_accpose_vs_hisi", ""), C_HISI),
     ]
     sw = (W - M * 2) // 3
     for i, (lbl, val, sb, col) in enumerate(stats):
@@ -319,7 +319,7 @@ def fig_avg(avgs, n, out, st=None):
         d.text((x, y + 152), sb, font=font(22), fill=MUTED)
 
     footer(d, "注：E8 = B003（E3 C80K）权重在 DL3DV-2K 上按 768²/p8/gpp16 续训；输入 768²、渲染仍统一 704²。\n"
-              "E8 与 B003 不是同步数（含 768 数据 + 再训），差异不能单独归因于分辨率；E8 两臂之间（6K / 26K）才是同步数对照。")
+              "E8 与 B003 不是同步数（含 768 数据 + 再训），差异不能单独归因于分辨率；E8 26K 两臂权重相同，差异只来自位姿文件（v2 vs v3_accpose）。")
     canvas.save(out, optimize=True)
     print(f"✅ {out}")
 
@@ -343,8 +343,8 @@ def main():
 
     if st is not None:
         for tag, lbl in (("b003_vs_fs448", "b003 vs fs448"),
-                         ("e8_26k_vs_e8_6k", "E8 26K vs 6K"),
-                         ("e8_26k_vs_b003", "E8 26K vs b003")):
+                         ("e8_accpose_vs_e8_26k", "新位姿 vs 旧位姿"),
+                         ("e8_accpose_vs_b003", "E8 26K 新位姿 vs b003")):
             p = st["pairs"][tag]
             cross = p["ci95_t"][0] < 0 < p["ci95_t"][1]
             print(f"  {lbl}: {p['mean_diff']:+.4f}  "
