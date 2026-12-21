@@ -4,7 +4,7 @@
 # 由 64 号（E7 六方版）改写。五臂：
 #   hisi / fs448 / b003        ← 复用 fiveway_video 的帧（只重编码）
 #   e8_768_6k                   ← 43 号 LABEL=e8_768_6k 的 PLY（768²/p8/gpp16，续训 6K）
-#   e8_768_6k_4k                ← 43 号 LABEL=e8_768_6k_4k 的 PLY（同配方，再续 4K）
+#   e8_768_26k                ← 43 号 LABEL=e8_768_26k 的 PLY（同配方，再续 20K）
 #
 # 🔴 E8 与 B003 同在 2Xplat 归一化系，相机走 cameras_mvp.json，26 号里共用
 #    `_b003_c2w_intr()`；FLOP_CONFIG 传 E8 的评测 yaml（结构键与 768 训练 yaml 相同，
@@ -38,7 +38,7 @@ FS448_ROOT="${FS448_ROOT:-/mnt/d/output/results/hisilicon_bench/fs448}"
 B003_ROOT="${B003_ROOT:-/mnt/d/output/results/hisilicon_bench/b003}"
 B002_PLY_ROOT="${B002_PLY_ROOT:-/mnt/d/dataset/测试数据/前馈重建训练结果/ply_448_896_B001_46k}"
 E8_6K_ROOT="${E8_6K_ROOT:-/mnt/d/output/results/hisilicon_bench/e8_768_6k}"
-E8_10K_ROOT="${E8_10K_ROOT:-/mnt/d/output/results/hisilicon_bench/e8_768_6k_4k}"
+E8_26K_ROOT="${E8_26K_ROOT:-/mnt/d/output/results/hisilicon_bench/e8_768_26k}"
 OUT_ROOT="${OUT_ROOT:-/mnt/d/output/results/hisilicon_bench/fiveway_e8_video}"
 REUSE_FROM="${REUSE_FROM:-/mnt/d/output/results/hisilicon_bench/fiveway_video}"
 export FLOP_CONFIG="${FLOP_CONFIG:-$MC_DIR/finesplat/configs/stage1/exp768_p8_gpp16_b005_eval.yaml}"
@@ -58,7 +58,7 @@ N=$(echo $CASES | wc -w)
 echo "🚀 [69] 五方轨迹视频（E8）| $N case"
 echo "  📁 输出     : $OUT_ROOT"
 echo "  ♻️  复用源   : $REUSE_FROM（三臂只重编码）"
-echo "  🆕 新渲     : e8_768_6k ← $E8_6K_ROOT ；e8_768_6k_4k ← $E8_10K_ROOT"
+echo "  🆕 新渲     : e8_768_6k ← $E8_6K_ROOT ；e8_768_26k ← $E8_26K_ROOT"
 echo "  ⚙️  CONFIG   : $(basename "$FLOP_CONFIG")"
 echo "  🎥 ${SIZE}² @ ${FPS}fps，${FPS_PER_SEG} 帧/段，CRF $CRF"
 
@@ -104,8 +104,11 @@ for case in $CASES; do
             fi
         fi
     done
-    render_arm "$case" "e8_768_6k" "$E8_6K_ROOT" || { FAIL=$((FAIL+1)); continue; }
-    render_arm "$case" "e8_768_6k_4k" "$E8_10K_ROOT" || { FAIL=$((FAIL+1)); continue; }
+    # NEW_ARMS 可只渲其中一臂（例：26K 换臂时 NEW_ARMS=e8_768_26k，6K 的帧已存在）
+    for arm in ${NEW_ARMS:-e8_768_6k e8_768_26k}; do
+        root="$E8_6K_ROOT"; [ "$arm" = "e8_768_26k" ] && root="$E8_26K_ROOT"
+        render_arm "$case" "$arm" "$root" || { FAIL=$((FAIL+1)); continue 2; }
+    done
     # 复用的三臂重编码（帧已硬链接过来）
     "$E/bin/python" - "$OUT_ROOT/$case" "$OLD_ARMS" "$FPS" "$CRF" <<'PYEOF' || true
 import sys

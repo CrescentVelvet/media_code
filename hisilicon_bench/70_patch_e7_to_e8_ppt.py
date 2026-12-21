@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """70_patch_e7_to_e8_ppt.py — 复制 E7 六方 PPT，改成五方 E8 版（本机 Windows 侧，python-pptx）。
 
-## 改动（峰哥 2026-12-21：复制 E7 版，删原版 224 / 896 B002 / E7，加 E8 的 6K 与 6K+4K）
+## 改动（峰哥 2026-12-21：复制 E7 版，删原版 224 / 896 B002 / E7，加 E8 的 6K 与 6K+20K）
   版式沿用：一行 N 列、名称在上视频在下、底部一行汇总；口径页、规格表、结论页结构不变。
   1. case 页：六列 → 五列。删掉第 2/4/6 列（fs224 / b002 / E7）的 3 个文本框 + 视频形状
      + `p:timing` 里对应的 `p:video` 节点；剩下的 hisi / fs448 / b003 三列按五列坐标
@@ -32,11 +32,11 @@ from pptx.enum.text import MSO_AUTO_SIZE
 from pptx.oxml.ns import qn
 from pptx.util import Emu, Pt
 
-ARMS = ("hisi", "fs448", "b003", "e8_768_6k", "e8_768_6k_4k")
+ARMS = ("hisi", "fs448", "b003", "e8_768_6k", "e8_768_26k")
 NAMES = {"hisi": "海思竞品", "fs448": "448 增训 B001", "b003": "B003 消融",
-         "e8_768_6k": "E8 768 6K", "e8_768_6k_4k": "E8 768 10K"}
-SUBS = {"e8_768_6k": "768² p8/gpp16 · 2/4/8 层", "e8_768_6k_4k": "768² p8/gpp16 · 6K+4K"}
-COLORS = {"e8_768_6k": "14A0A8", "e8_768_6k_4k": "C43C6E"}
+         "e8_768_6k": "E8 768 6K", "e8_768_26k": "E8 768 26K"}
+SUBS = {"e8_768_6k": "768² p8/gpp16 · 2/4/8 层", "e8_768_26k": "768² p8/gpp16 · 6K+20K"}
+COLORS = {"e8_768_6k": "14A0A8", "e8_768_26k": "C43C6E"}
 FONT = "Microsoft YaHei"
 
 # 六列（E7 版）与五列（本版）的几何，单位 pt（与 60 / 48 号 DSL 坐标 ×0.75 一致）
@@ -198,7 +198,7 @@ def rebuild_case_slide(slide, case, vals, vid_root):
 
     # 3) 新增 E8 两列：文本框深拷贝 B003 列，视频 add_movie
     b003_labels = sorted(cols[4]["labels"], key=lambda s: s.top)
-    for new, arm in ((3, "e8_768_6k"), (4, "e8_768_6k_4k")):
+    for new, arm in ((3, "e8_768_6k"), (4, "e8_768_26k")):
         # 🔴 每列重新取最大 id：add_movie 会自己分配 shape id，沿用旧计数器会撞 id
         #    （首版实测 id=895 重复 → PowerPoint 拒绝打开）。
         max_id = max(int(e.get("id")) for e in spTree.xpath(".//p:cNvPr"))
@@ -250,7 +250,7 @@ def edit_protocol(slide):
                          "不能归因于模型。")
         elif t.startswith("基座 = B003（E3 C80K）权重"):
             set_text(sh, "基座 = B003（E3 C80K）权重，在 DL3DV-2K 上按 768²/p8/gpp16 续训；"
-                         "评测 6K 与 6K+4K（=10K）两个 ckpt。起训口径 scale_bias -6.9 / opacity_bias -2.0"
+                         "评测 6K 与 6K+20K（=26K）两个 ckpt。起训口径 scale_bias -6.9 / opacity_bias -2.0"
                          "（与设计值不同，评测 yaml 已对齐）。与 B003 非同步数。")
         elif t.startswith("E7 配方"):
             set_text(sh, "E8 配方 · B003 续训 768²/p8/gpp16")
@@ -307,11 +307,11 @@ def main():
     s0 = prs.slides[0]
     set_text(by_id(s0, 265), "2026-12-21")
     set_text(by_id(s0, 266), "海思竞品 · 448 增训 B001 · B003 消融 · E8 768² 消融")
-    set_text(by_id(s0, 267), "E8 768²/p8/gpp16（6K / 10K）加入 · 五方渲染质量对比")
+    set_text(by_id(s0, 267), "E8 768²/p8/gpp16（6K / 26K）加入 · 五方渲染质量对比")
     set_text(by_id(s0, 269), "Five-way Render Quality Benchmark across 34 Real Captures")
     set_text(by_id(s0, 275),
              f"海思 {avg['hisi']:.2f} | 448 {avg['fs448']:.2f} | B003 {avg['b003']:.2f} "
-             f"| E8 6K {avg['e8_768_6k']:.2f} | E8 10K {avg['e8_768_6k_4k']:.2f} dB")
+             f"| E8 6K {avg['e8_768_6k']:.2f} | E8 26K {avg['e8_768_26k']:.2f} dB")
     print("✅ 封面")
 
     # ── P02 口径页
@@ -348,7 +348,7 @@ def main():
         e8_txt = (f"token {tok_ratio:.2f}×、高斯 {g_ratio:.2f}×；FLOPs {b3['gflops']/1e3:,.1f}→{e8['gflops']/1e3:,.1f} T"
                   f"（{e8['gflops']/b3['gflops']:.1f}×），时延 {b3.get('fwd_sec', 0):.2f}→{e8.get('fwd_sec', float('nan')):.2f} s，"
                   f"显存 {b3.get('mem_gib', 0):.1f}→{e8.get('mem_gib', float('nan')):.1f} GiB（对 B003）")
-        e8_foot = "▲ E8 行为 50 号实测（768²/p8/gpp16，结构 = KC 2/4/8 层）；E8 6K 与 10K 两个 ckpt 结构相同，共用此行。"
+        e8_foot = "▲ E8 行为 50 号实测（768²/p8/gpp16，结构 = KC 2/4/8 层）；E8 6K 与 26K 两个 ckpt 结构相同，共用此行。"
     else:
         vals = ["E8 配方（768²） ▲", "2/4/8", "8", "16", "9,216", "1,474,560",
                 "未测", "未测", "未测", "未测", "未测"]
@@ -395,20 +395,20 @@ def main():
 
     # ── 结论
     s39 = prs.slides[39] if not a.no_videos else prs.slides[5]
-    q66, q6b, q0b, q0h = (P["e8_10k_vs_e8_6k"], P["e8_6k_vs_b003"],
-                          P["e8_10k_vs_b003"], P["e8_10k_vs_hisi"])
-    set_text(by_id(s39, 810), "① E8 10K vs E8 6K")
+    q66, q6b, q0b, q0h = (P["e8_26k_vs_e8_6k"], P["e8_6k_vs_b003"],
+                          P["e8_26k_vs_b003"], P["e8_26k_vs_hisi"])
+    set_text(by_id(s39, 810), "① E8 26K vs E8 6K")
     set_text(by_id(s39, 811), f"{q66['mean_diff']:+.2f} dB")
     set_text(by_id(s39, 812), f"{q66['wins']}/{n} 例胜出；{'CI 不含零 → 显著' if not (q66['ci95_t'][0] < 0 < q66['ci95_t'][1]) else 'CI 跨零'}")
-    set_text(by_id(s39, 814), "② E8 10K vs B003")
+    set_text(by_id(s39, 814), "② E8 26K vs B003")
     set_text(by_id(s39, 815), f"{q0b['mean_diff']:+.2f} dB")
     set_text(by_id(s39, 816), f"{sig(q0b)}；{q0b['wins']}/{n} 例胜出；非同步数")
     set_text(by_id(s39, 818), "③ B003 vs 448")
     set_text(by_id(s39, 819), f"{P['b003_vs_fs448']['mean_diff']:+.2f} dB")
     set_text(by_id(s39, 820), f"{sig(P['b003_vs_fs448'])}；{P['b003_vs_fs448']['wins']}/{n} 例胜出")
-    set_text(by_id(s39, 822), "④ E8 10K vs 海思")
+    set_text(by_id(s39, 822), "④ E8 26K vs 海思")
     set_text(by_id(s39, 823), f"{q0h['mean_diff']:+.2f} dB")
-    set_text(by_id(s39, 824), f"{q0h['wins']}/{n} 例胜出")
+    set_text(by_id(s39, 824), f"{q0h['wins']}/{n} 例胜出；{sig(q0h)}")
     set_text(by_id(s39, 826), "⑤ E8 6K vs B003")
     set_text(by_id(s39, 827), f"{q6b['mean_diff']:+.2f} dB")
     set_text(by_id(s39, 828), f"{sig(q6b).replace(' → ', '→')}；{q6b['wins']}/{n} 胜")
@@ -421,8 +421,8 @@ def main():
              "2. E8 = B003（E3 C80K）权重在 DL3DV-2K 上按 768²/p8/gpp16 续训；每视角高斯 147,456（B003 为 200,704）。"
              "E8 的 768→704 是下采样渲染，B003 的 448→704 是上采样渲染。")
     set_text(by_id(s39, 833),
-             f"3. E8 与 B003 非同步数：10K vs B003 {q0b['mean_diff']:+.2f} dB（{q0b['wins']}/{n} 胜）同时包含"
-             "「768 数据 + 再训」两部分，不能单独归因于分辨率；E8 两臂之间（6K vs 10K）才是同步数对照。")
+             f"3. E8 与 B003 非同步数：26K vs B003 {q0b['mean_diff']:+.2f} dB（{q0b['wins']}/{n} 胜）同时包含"
+             "「768 数据 + 再训」两部分，不能单独归因于分辨率；E8 两臂之间（6K vs 26K）才是同步数对照。")
     set_text(by_id(s39, 834),
              "4. E8 实际起训口径与设计文档不同（scale_bias -6.9 / opacity_bias -2.0，见 ABLATION_768 §12）；"
              "评测 yaml 按实际值对齐，用设计值评 case1 仅 12.4 dB。")
