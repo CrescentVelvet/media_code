@@ -182,7 +182,13 @@ def add_geom_slide(prs, geom_json, cons_json):
 
 
 def add_vis_slides(prs, vis_dir, start=1):
-    pngs = sorted(Path(vis_dir).glob("*.png"))
+    import re
+
+    def _case_key(p):
+        m = re.search(r"case(\d+)", p.stem)
+        return (int(m.group(1)) if m else 10**6, p.stem)
+
+    pngs = sorted(Path(vis_dir).glob("*.png"), key=_case_key)   # case1, case2, … case34（自然序）
     if not pngs:
         sys.exit(f"❌ {vis_dir} 下没有 png")
     for i, png in enumerate(pngs, start=start):
