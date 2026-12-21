@@ -363,7 +363,7 @@ class K9050Appearance(nn.Module):
         q, k, v = (t.view(B, L, nh, a.head_dim).transpose(1, 2) for t in qkv.unbind(2))  # 各 [B,nh,L,dh]
         q, k = a.q_norm(q), a.k_norm(k)
         if stage == 1:
-            o = F.scaled_dot_product_attention(q, k, v)
+            o = manual_sdpa(q, k, v)  # 融合 SDPA 核在真机上算错（stage1 cos=0.19），统一用手写 MatMul→Softmax→MatMul
         elif prope:
             fn = info["attn2"] if stage == 2 else info["attn3"]
             o = fn(q, k, v, viewmats=info["w2c"], Ks=info["Ks"])
