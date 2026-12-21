@@ -268,11 +268,21 @@ def tiled_projmat(feats, matrix):
     return out.reshape(B, L, H, Fdim).permute(0, 2, 1, 3)
 
 
-def manual_sdpa(q, k, v):
+def manual_sdpa(q, k, v, q_chunk: int = 0):
     """显式注意力：MatMul → Clip → Softmax → MatMul。
     PRoPE 变换后 |q| 可达 ~3258、|k| ~12，q·kᵀ/√d 达 3e5，超过 FP16 上限 65504 → NPU 的 SDPA 核在
     softmax 前就溢出成 Inf（真机输出 ±32432）。打分 > 6e4 时 softmax 本就是 one-hot，夹到 ±6e4 误差可忽略。"""
-    s = torch.matmul(q * (q.shape[-1] ** -0.5), k.transpose(-1, -2))
+    scale = q.shape[-1] ** -0.5
+    L = q.shape[-2]
+    if q_chunk and L > q_chunk:
+        # 按 query 分块：stage1 的打分矩阵 [10,4,1028,1028] 一次要申请 657 MB 特征图，超过第三方应用 ION 配额；
+        # 分块后每块 [10,4,256,1028] 约 21 MB
+        outs = []
+        for i in range(0, L, q_chunk):
+            s = torch.matmul(q[..., i:i + q_chunk, :] * scale, k.transpose(-1, -2))
+            outs.append(torch.matmul(torch.softmax(s.clamp(-60000.0, 60000.0), dim=-1), v))
+        return torch.cat(outs, dim=-2)
+    s = torch.matmul(q * scale, k.transpose(-1, -2))
     s = s.clamp(-60000.0, 60000.0)
     return torch.matmul(torch.softmax(s, dim=-1), v)
 
@@ -363,7 +373,7 @@ class K9050Appearance(nn.Module):
         q, k, v = (t.view(B, L, nh, a.head_dim).transpose(1, 2) for t in qkv.unbind(2))  # 各 [B,nh,L,dh]
         q, k = a.q_norm(q), a.k_norm(k)
         if stage == 1:
-            o = manual_sdpa(q, k, v)  # 融合 SDPA 核在真机上算错（stage1 cos=0.19），统一用手写 MatMul→Softmax→MatMul
+            o = manual_sdpa(q, k, v, q_chunk=256)  # 融合 SDPA 核在真机上算错（stage1 cos=0.19），统一用手写 MatMul→Softmax→MatMul
         elif prope:
             fn = info["attn2"] if stage == 2 else info["attn3"]
             o = fn(q, k, v, viewmats=info["w2c"], Ks=info["Ks"])
