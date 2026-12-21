@@ -64,7 +64,7 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 规模 | 1006 场景；默认包（DSLR 2MP + iPhone + mesh/语义）1.5 TB；DSLR 2MP 单独 371 GB；mesh/语义 132 GB |
 | 划分 | `split/nvs_sem_train.txt` 856 · `nvs_sem_val.txt` 50 · `nvs_test.txt` 50 · `nvs_test_iphone.txt` 12 |
 | 训练用源 | `data/<scene>/dslr/resized_undistorted_images/`（去畸变 2 MP JPG）+ `dslr/nerfstudio/transforms.json`（**OpenGL 约定**，`frames` / `test_frames`）；iPhone 为 60 FPS `rgb.mkv`，需官方脚本解码，暂不用 |
-| 下载 | 目标目录 `datasets/scannetpp_raw`；只下 DSLR + 元数据（约 400 GB）；薄壳脚本 `65_scannetpp_download.sh`（**待写**，需先拿到官方脚本的 `--help`） |
+| 下载 | 目标目录 `datasets/scannetpp_raw`；只下 DSLR + 元数据（约 400 GB）；薄壳脚本 `66_scannetpp_download.sh`（**待写**，需先拿到官方脚本的 `--help`） |
 | 转换 | `finesplat/23f_prepare_scannetpp.py`（**待写**）→ 训练格式 `train/<scene>/opencv_cameras.json`，支持 `--preresize`；位姿换算需与官方 DSLR `colmap/images.txt` 对拍 |
 | 评测 | 官方协议用 HF `HwasikJeong/FineSplat_Datasets` 的 `scannetpp/`（`.torch` chunk，iPhone 图，YoNoSplat 索引）——复用 `14_download_dl3dv.py` 加 `--include scannetpp/`（**待改**） |
 

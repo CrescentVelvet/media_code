@@ -12,7 +12,7 @@
 ### 当前主线：E8（768² / p8 / gpp16，E3 C80K 续训）→ 见 6.8
 
 ```bash
-# 60 准备 → 61 门 → 62 冒烟 → 63 正式 → 64 评测；Slurm 不可用时用 66 号直跑包装
+# 60 准备 → 61 门 → 62 冒烟 → 63 正式 → 64 评测；Slurm 不可用时用 65 号直跑包装
 ```
 
 > 1-a / 1-b / 1-c 复现与 448 MVP 路线均已完成并归档结论（`finesplat/EXPERIMENTS.md`、`STAGE1_REPRO_AUDIT.md`），
@@ -925,7 +925,7 @@ for s in $(cat $TEST_IDS); do echo "$FS2K/test/$s/opencv_cameras.json"; done > $
 
 > ℹ️ **本节点 Slurm 常常不可用**（`sbatch` 报 `DNS SRV lookup failed / Could not establish a configuration source`），
 > SplatAnything 就是在节点上 nohup 直跑的。E8 同理：把下文的 `sbatch --export=ALL[,VAR=…] canada_h100/6X_….bash`
-> 换成 `VAR=… bash canada_h100/66_e8_direct.sh gate|smoke|formal`，脚本本体不变（66 号只是 nohup 包装，
+> 换成 `VAR=… bash canada_h100/65_e8_direct.sh gate|smoke|formal`，脚本本体不变（65 号只是 nohup 包装，
 > 日志落 `$E8_BASE/logs/direct_<stage>_*.log`；63 号直跑模式下超时/中断用 nohup 自动续跑）。
 
 ```bash
@@ -1039,7 +1039,7 @@ ssh -N -L 6006:localhost:6006 加研H100服务器
 | `62_e8_smoke_job.bash` | **E8 冒烟**（8 卡 200 步）：显存峰值 + s/step → `run_status_smoke.txt`                   |
 | `63_e8_formal_job.bash`| **E8 正式 120K**（8 卡，96h 一段，自动续提）；收尾 P1/P1b/P3 硬门                        |
 | `64_e8_eval_job.bash`  | **E8 评测**（1 卡）：A'=E3@448、C'=E8@768 两份原生 json（跨分辨率配对待 94 号）              |
-| `66_e8_direct.sh`      | **Slurm 不可用时的 nohup 直跑包装**：`66_e8_direct.sh gate\|smoke\|formal`，脚本本体不改          |
+| `65_e8_direct.sh`      | **Slurm 不可用时的 nohup 直跑包装**：`65_e8_direct.sh gate\|smoke\|formal`，脚本本体不改          |
 | `15_download_bedlam.py` | H100 上直接下 BEDLAM 数据集（同 14 号的断点续传框架）                              |
 | `server_precheck.sh`   | 登录节点只读预检（连接 / 配额 / 工具）                                              |
 | `STORAGE.md`           | 存储策略详解                                                           |

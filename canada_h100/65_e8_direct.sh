@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# 66 号：Slurm 不可用时（`sbatch` 报 DNS SRV / Could not establish a configuration source），
+# 65 号：Slurm 不可用时（`sbatch` 报 DNS SRV / Could not establish a configuration source），
 # 在本 GPU 节点上**直接**以 nohup 跑 61 / 62 / 63 号。脚本本体不改：它们对 $SLURM_JOB_ID 都有
 # `:-manual` 兜底，日志统一落 $E8_BASE/logs/direct_<stage>_<时间>.log。
 #
 # 用法（节点上；环境变量与 sbatch --export=ALL 同一套）：
-#   bash canada_h100/66_e8_direct.sh gate     # 61 号（CPU）
-#   E8_SMOKE_BATCH=1 bash canada_h100/66_e8_direct.sh smoke   # 62 号（8 卡）
-#   bash canada_h100/66_e8_direct.sh formal   # 63 号（8 卡；E8_DIRECT=1 → 超时/中断用 nohup 自动续跑）
+#   bash canada_h100/65_e8_direct.sh gate     # 61 号（CPU）
+#   E8_SMOKE_BATCH=1 bash canada_h100/65_e8_direct.sh smoke   # 62 号（8 卡）
+#   bash canada_h100/65_e8_direct.sh formal   # 63 号（8 卡；E8_DIRECT=1 → 超时/中断用 nohup 自动续跑）
 # 看进度：tail -f /data/sata/00950754/stage1_e8/logs/direct_<stage>_*.log；停：pkill -f 13_exp448_train.py
 set -o pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
