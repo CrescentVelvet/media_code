@@ -242,8 +242,11 @@ def plucker_raymap(image, fxfycxcy, c2w, pix_x, pix_y, views):
     h, w = pix_x.shape[-2:]
     # 网格先 expand 到 [V,1,h,w] 再与 [V,1,1,1] 的内参运算：NPU 不支持两侧同时广播
     px, py = pix_x, pix_y  # 已是 [V,1,h,w]；与 [V,1,1,1] 的内参运算是单侧广播
-    x = ((px - fxfycxcy[:, 2:3, None, None]) / fxfycxcy[:, 0:1, None, None]).reshape(V, 1, h * w)
-    y = ((py - fxfycxcy[:, 3:4, None, None]) / fxfycxcy[:, 1:2, None, None]).reshape(V, 1, h * w)
+    # 用乘倒数代替按通道广播的除法：单视角 shape 下 executor_real_div_ch_broadcast_half_nd 核真机报 0x56060020
+    inv_fx = 1.0 / fxfycxcy[:, 0:1, None, None]
+    inv_fy = 1.0 / fxfycxcy[:, 1:2, None, None]
+    x = ((px - fxfycxcy[:, 2:3, None, None]) * inv_fx).reshape(V, 1, h * w)
+    y = ((py - fxfycxcy[:, 3:4, None, None]) * inv_fy).reshape(V, 1, h * w)
     ray_d = torch.cat([x, y, torch.ones_like(x)], dim=1)                        # [v,3,h*w]
     ray_d = torch.bmm(c2w[:, :3, :3], ray_d)
     ray_d = l2_normalize(ray_d, dim=1).reshape(V, 3, h, w)
