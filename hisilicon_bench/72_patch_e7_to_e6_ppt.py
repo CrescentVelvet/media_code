@@ -204,6 +204,29 @@ def add_vis_slides(prs, vis_dir, start=1):
     print(f"✅ 附页可视化 {len(pngs)} 张")
 
 
+def add_combo_slides(prs, combo_dir):
+    """73c 号合成图（16:9：左深度对比 / 右斜侧点云），每 case 一页，整页铺图 + 顶部标题条。"""
+    import re
+
+    def _case_key(p):
+        m = re.search(r"case(\d+)", p.stem)
+        return (int(m.group(1)) if m else 10**6, p.stem)
+
+    pngs = sorted(Path(combo_dir).glob("*_combo.png"), key=_case_key)
+    if not pngs:
+        sys.exit(f"❌ {combo_dir} 下没有 *_combo.png")
+    from PIL import Image
+    for i, png in enumerate(pngs, start=1):
+        s = _blank(prs)
+        _tb(s, 30, 10, 900, 22,
+            f"附 {i} · {png.stem.replace('_combo', '')} · 预测深度（左，B003 / E6 / |Δz|）与斜侧点云（右）— 无 GT，看结构差异",
+            12, "1A2230", True, 1.2)
+        w, h = Image.open(png).size
+        scale = min(930 / w, 490 / h)
+        s.shapes.add_picture(str(png), Pt((960 - w * scale) / 2), Pt(40), Pt(w * scale), Pt(h * scale))
+    print(f"✅ 附页合成图（深度 + 点云）{len(pngs)} 张")
+
+
 # ---------- 主流程 ----------
 def main():
     ap = argparse.ArgumentParser()
@@ -217,6 +240,7 @@ def main():
     ap.add_argument("--geom-json", default="", help="23 号 90 号 hypersim_geom_*.json（附页 1）")
     ap.add_argument("--cons-json", default="", help="23 号 91 号 dl3dv_consistency_*.json（附页 1）")
     ap.add_argument("--vis-dir", default="", help="24 号 vis_depth 目录（附页 2+）")
+    ap.add_argument("--combo-dir", default="", help="73c 号 vis_combo_hisi 目录（每 case 一页：深度 + 点云）")
     ap.add_argument("--date", default="2026-12-22")
     a = ap.parse_args()
 
@@ -354,6 +378,8 @@ def main():
         add_geom_slide(prs, a.geom_json, a.cons_json)
     if a.vis_dir:
         add_vis_slides(prs, a.vis_dir, start=2 if a.geom_json else 1)
+    if a.combo_dir:
+        add_combo_slides(prs, a.combo_dir)
 
     prs.save(str(out))
     print(f"🎉 {len(prs.slides)} 页 → {out}  ({out.stat().st_size / 1e6:.0f} MB)")
