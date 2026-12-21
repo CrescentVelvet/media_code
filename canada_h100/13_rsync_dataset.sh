@@ -37,6 +37,7 @@ EXCLUDE_LOGS=0
 COMPRESS=1
 BW_LIMIT=""
 RETRIES=5
+SHA256=0
 SRC="$SRC_DEFAULT"
 DEST="$DEST_DEFAULT"
 
@@ -54,9 +55,10 @@ usage() {
   --exclude-logs     跳过 console.log / ue.log / verify_out（省 30 M，调试时别加）
   --no-compress      关闭 -z（PNG 已压缩，CPU 换不来带宽时用）
   --retries N        断线自动重试次数（默认 5）
+  --sha256           传完后对源目录下的每个文件做两端全量 sha256 对拍（大文件慢；权重等关键文件用）
   -h, --help         显示本帮助
 
-退出码：0 成功；2 参数错误；3 远端空间不足；4 传输重试耗尽；5 对拍不一致。
+退出码：0 成功；2 参数错误；3 远端空间不足；4 传输重试耗尽；5 对拍不一致；6 sha256 不一致。
 EOF
 }
 
@@ -73,6 +75,7 @@ while [ $# -gt 0 ]; do
     --exclude-logs) EXCLUDE_LOGS=1; shift ;;
     --no-compress)  COMPRESS=0; shift ;;
     --retries)      RETRIES="${2:?--retries 需要数值}"; shift 2 ;;
+    --sha256)       SHA256=1; shift ;;
     -h|--help)      usage; exit 0 ;;
     *)              echo "未知参数：$1" >&2; usage >&2; exit 2 ;;
   esac
@@ -169,6 +172,22 @@ LEFT=$(rsync "${RSYNC_OPTS[@]}" --dry-run --itemize-changes -e "$SSH_CMD" \
 REMOTE_DU=$($SSH_CMD "$REMOTE" "du -sh '$DEST' 2>/dev/null | cut -f1" 2>/dev/null)
 if [ "$LEFT" -eq 0 ]; then
   log "✅ 同步完成，远端 $DEST 共 $REMOTE_DU，无待传文件"
+  if [ "$SHA256" -eq 1 ]; then
+    # 大小/mtime 一致不代表内容一致（项目踩过中间块损坏），关键文件两端全量 sha256 对拍
+    SHA_FAIL=0
+    while IFS= read -r f; do
+      b=$(basename "$f")
+      l=$(sha256sum "$f" | awk '{print $1}')
+      r=$($SSH_CMD "$REMOTE" "sha256sum '$DEST$b'" 2>/dev/null | awk '{print $1}')
+      if [ -n "$l" ] && [ "$l" = "$r" ]; then
+        log "sha256 ✅ $b  ${l:0:16}…"
+      else
+        echo "❌ sha256 不一致：$b  local=${l:0:16}… remote=${r:0:16}… —— 删远端后重跑" >&2
+        SHA_FAIL=1
+      fi
+    done < <(find "$SRC" -maxdepth 1 -type f ! -name 'Thumbs.db' ! -name '.DS_Store' | sort)
+    [ "$SHA_FAIL" -eq 0 ] || exit 6
+  fi
   exit 0
 else
   echo "⚠️  仍有 $LEFT 个条目未同步，重跑本脚本继续续传" >&2

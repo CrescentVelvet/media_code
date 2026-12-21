@@ -9,13 +9,14 @@
 
 ## ⭐ 最常用命令（先看这里）
 
-### 看一眼 1-a 训练到哪了（最高频，只读、不占 GPU）
+### 当前主线：E8（768² / p8 / gpp16，E3 C80K 续训）→ 见 6.8
 
 ```bash
-bash /data/00950754/code/media_code/canada_h100/36_stage1_1a_report.sh
-bash /data/00950754/code/media_code/canada_h100/39_stage1_1b_report.sh
-bash /data/00950754/code/media_code/canada_h100/41_stage1_1c_report.sh
+# 60 准备 → 61 门 → 62 冒烟 → 63 正式 → 64 评测；Slurm 不可用时用 66 号直跑包装
 ```
+
+> 1-a / 1-b / 1-c 复现与 448 MVP 路线均已完成并归档结论（`finesplat/EXPERIMENTS.md`、`STAGE1_REPRO_AUDIT.md`），
+> 对应的一次性作业脚本已从本目录移除（git 历史可查，见文末「已移除的历史脚本」）。
 
 ### 试一下八卡训练脚本能否跑通
 
@@ -633,6 +634,9 @@ wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/canada_h100/13_rsync_dataset.sh
 
 # 4. 传完对拍（应报「无待传文件」）
 ... 13_rsync_dataset.sh --verify
+
+# 5. 关键文件（权重等）传完后做两端全量 sha256 对拍（大小/mtime 一致 ≠ 内容一致）
+... 13_rsync_dataset.sh --src "<本机目录>/" --dest "<远端目录>/" --no-compress --sha256
 ```
 
 默认源 `D:\dataset\训练数据\UE-20261208-91组`（91 case，1 空 → 90 有效），  
@@ -875,7 +879,7 @@ HF **下载**实测（2026-11-30）：单流 29.9 MB/s、4 并发合计 ~120 MB/
 
 | 东西 | 落点 | 怎么来 | 核验 |
 |---|---|---|---|
-| **E3 C80K 权重**（含 `ema` 键） | `/data/sata/00950754/model/exp448/e3_c80k/ckpt_0000000000080000.pt` | 本机 `D:\dataset\测试数据\前馈重建训练结果\B003-ABLATION_448_P8_GPP64_e3\` 用 **65 号**传上去（4.66 GiB，约 1–1.5 h）。**不用同事在 H100 训的 448 版本** | 65 号两端 sha256 对拍；61 号门 1：10b 转成 gpp16 起点 + 01i 同形状加载核验 |
+| **E3 C80K 权重**（含 `ema` 键） | `/data/sata/00950754/model/exp448/e3_c80k/ckpt_0000000000080000.pt` | 本机 `D:\dataset\测试数据\前馈重建训练结果\B003-ABLATION_448_P8_GPP64_e3\` 用 **13 号 `--sha256`** 传上去（4.66 GiB，约 1–1.5 h）。**不用同事在 H100 训的 448 版本** | 13 号两端 sha256 对拍；61 号门 1：10b 转成 gpp16 起点 + 01i 同形状加载核验 |
 | **2Xplat 仓 + 全部补丁** | `/data/00950754/repos/2Xplat_e8`（**干净 worktree @ 40e7a22**，2026-12-20 已建） | 共享仓 `/data/00950754/repos/2Xplat` 带 1-c 时代的 4 处改动，exp448 的 stop / resume / nan_guard 补丁在它上面 `git apply --check` **失败**（锚点对不上 train.py）；8 个补丁在干净 40e7a22 上已实测按序全部可打、标记齐全、py_compile 通过。60 号默认指向 worktree，只需跑一次把补丁打上 | 60 号输出「已打 2xplat_*.patch」×8；复跑应显示「已打过 n/n」 |
 | **DL3DV-2K 训练清单（预缩 768²）** | `/data/sata/00950754/dl3dv/dl3dv_2k_fs_768/dl3dv_train_2k.txt`（每行一个 `opencv_cameras.json` 绝对路径） | 23b `--2k --preresize 768`（训练 env 的 python），见下 | 61 号门 3：json `preresize=768`、h/w=768；可选 23d 与原生逐位对拍 |
 | **DL3DV-2K 测试清单（原生）** | `/data/sata/00950754/dl3dv/dl3dv_2k_fs/dl3dv_test_2k.txt` | 23b `--2k --subset test`，**保持原生 1920×1080**（A'=E3@448 要从原生缩放评测） | 同上 |
@@ -930,9 +934,13 @@ export E8_E3_CKPT=/data/sata/00950754/model/exp448/e3_c80k/ckpt_0000000000080000
 export E8_DATA_LIST=/data/sata/00950754/dl3dv/dl3dv_2k_fs_768/dl3dv_train_2k.txt
 export E8_TEST_LIST=/data/sata/00950754/dl3dv/dl3dv_2k_fs/dl3dv_test_2k.txt
 
-# ⓪ 传 E3 权重（在本机 WSL 跑，不在 H100 上；断线重跑同一条即续传，传完自动两端 sha256 对拍）
-wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/canada_h100/65_e8_upload_e3_ckpt.sh --dry-run   # 先看清单
-wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/canada_h100/65_e8_upload_e3_ckpt.sh              # 正式传，约 1–1.5 h
+# ⓪ 传 E3 权重（在本机 WSL 跑，不在 H100 上；断线重跑同一条即续传，--sha256 传完两端全量对拍）
+wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/canada_h100/13_rsync_dataset.sh --dry-run \
+    --src "/mnt/d/dataset/测试数据/前馈重建训练结果/B003-ABLATION_448_P8_GPP64_e3/" \
+    --dest /data/sata/00950754/model/exp448/e3_c80k/ --no-compress --sha256     # 先看清单
+wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/canada_h100/13_rsync_dataset.sh \
+    --src "/mnt/d/dataset/测试数据/前馈重建训练结果/B003-ABLATION_448_P8_GPP64_e3/" \
+    --dest /data/sata/00950754/model/exp448/e3_c80k/ --no-compress --sha256     # 正式传，约 1–1.5 h
 
 # ① 准备（不占 GPU）：补丁幂等复核 + VGG19 归位 + env import 自检
 #    ⚠️ 首次会把 8 个补丁全部打上（不是「已打过」）；复跑应全部显示「已打过 n/n」
@@ -1032,6 +1040,32 @@ ssh -N -L 6006:localhost:6006 加研H100服务器
 | `63_e8_formal_job.bash`| **E8 正式 120K**（8 卡，96h 一段，自动续提）；收尾 P1/P1b/P3 硬门                        |
 | `64_e8_eval_job.bash`  | **E8 评测**（1 卡）：A'=E3@448、C'=E8@768 两份原生 json（跨分辨率配对待 94 号）              |
 | `66_e8_direct.sh`      | **Slurm 不可用时的 nohup 直跑包装**：`66_e8_direct.sh gate\|smoke\|formal`，脚本本体不改          |
-| `65_e8_upload_e3_ckpt.sh` | **本机 → H100 传 E3 C80K 权重**（WSL 跑，调 13 号 rsync 续传 + 两端 sha256 对拍；见 6.8 ⓪）     |
+| `15_download_bedlam.py` | H100 上直接下 BEDLAM 数据集（同 14 号的断点续传框架）                              |
+| `server_precheck.sh`   | 登录节点只读预检（连接 / 配额 / 工具）                                              |
 | `STORAGE.md`           | 存储策略详解                                                           |
 | `README.md`            | 本文件                                                              |
+
+### 已移除的历史作业脚本（2026-12-21 整理）
+
+原则：本目录只放**现在还会执行**的薄壳；算法逻辑在 `finesplat/`，跑完的一次性作业脚本不堆在这里。
+下面这些已从工作区删除，需要时用 `git show 82c1fa4:canada_h100/<文件名>` 取回（提交号取删除前的任一版本）。
+历史文档里若写 `canada_h100/<n>_…`，对应下表。
+
+| 编号 | 用途 | 结论 / 替代 |
+|---|---|---|
+| 18–23 | Stage-1 复现前的步速 / 显存 / 初始化 / 扩卷探针 | `finesplat/STAGE1_REPRO_AUDIT.md` |
+| 24（+ `parse_8card_smoke.py` / `stat_8card_times.py`） | 1-a 8 卡冒烟与分桶步速 | `finesplat/TRAINING_REVIEW.md` §4 |
+| 25–26 | 960P test 转换 / Stage-1 原生评测旧入口 | `finesplat/23b` + `70_eval_abc_dl3dv.py` |
+| 27 | gsplat fork 编译与 GPU 冒烟 | `16_setup_finesplat_env.sh` 已内置 |
+| 28–32 | 停步补丁 / 续训等价 / 三阶段链路 / 冻结重建 | `finesplat/STAGE1_EXECUTION_PLAN.md` |
+| 33–34 | 2Xplat 8 卡恢复验收 / 确定性探针 | `finesplat/compare_2xplat_8card_resume.py` |
+| 35–37 | 1-a 正式 120K / 报表 / 续训 / 原生评测 | 1-a 已完成；`finesplat/stage1_curve.py` |
+| 38–39 | 1-b 正式与报表 | 1-b 已完成 |
+| 40–41 | 1-c 正式与报表 | 1-c 已完成 |
+| 43–46 | 448²/p8 **MVP 路线**（`train_stage3.py`）冒烟 / 正式 / 报表 / 评测 | 路线弃用；E 系列走 `finesplat/13_exp448_train.py` |
+| 47 / 51 / 53 | 下载后自动转换守护 / ctx-fit 全量作业 / MVP env 体检 | 23b 手动流程 / `finesplat/50_eval_context_fit.py` / `01_verify_env.py` |
+| 65 | E3 权重上传薄壳 | 并入 13 号 `--sha256` |
+| `check_test_coverage.bash` / `verify_ema_patch.sh` | 旧测试覆盖 / EMA 补丁标记检查 | 已并入 61 号门 |
+
+仍在目录里、但属于一次性任务的脚本：`52_ue_upload.sh` / `52b_run_upload.sh`（UE 417 组待传，见 `finesplat/ADAPT_UE_PORTRAIT_448.md`）、
+`57_finesplat_b001_upload.sh`（B001 权重上传）——任务完成后一并删除。
