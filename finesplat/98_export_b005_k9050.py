@@ -197,7 +197,8 @@ def invert_SE3(T):
 
 def l2_normalize(x, dim):
     # NPU 没有 Rsqrt/Reciprocal(fp32)：用 x / sqrt(Σx²)
-    return x / ((x * x).sum(dim=dim, keepdim=True).clamp_min(1e-12)).sqrt()
+    # 但按通道广播的 Div 在真机走 executor_real_div_ch_broadcast_half_nd 会报错，改成乘倒数（Div 的左操作数是标量）
+    return x * (1.0 / ((x * x).sum(dim=dim, keepdim=True).clamp_min(1e-12)).sqrt())
 
 
 def tanh_(x):
