@@ -665,15 +665,36 @@ def main() -> None:
     wrap1 = K9050Appearance(model, R, R, 1).to(dev)
     for p in wrap1.parameters():
         p.requires_grad_(False)
+    class P0FromRaymap(nn.Module):
+        """raymap（CPU 侧算好）→ 卷积 tokenizer → stage1。单视角 NPU 模型。
+        raymap 的按通道广播乘除在 [1,1,256,256] 形状下走 executor_*_ch_broadcast_half_nd 核，真机报 0x56060020。"""
+        def __init__(self):
+            super().__init__()
+            self.w = wrap1
+        def forward(self, raymap):
+            m = model; p = 8; nr = 4; h1 = R // p; Vv = 1
+            x = F.conv2d(raymap, self.w.tok_w, stride=p)
+            x = m.image_tokenizer[2](x.permute(0, 2, 3, 1)).reshape(Vv, h1 * h1, m.dim1)
+            reg = m.register_token_init.reshape(nr, m.dim1)[None].expand(Vv, nr, m.dim1)
+            x = torch.cat([reg, x], dim=1)
+            for blk in m.stage1:
+                x = self.w.block(blk, x, 1, False, None)
+            s1 = x[:, nr:]
+            r = m.resize_block1(x[:, :nr])
+            itok = m.merge_block1(s1.permute(0, 2, 1).reshape(Vv, m.dim1, h1, h1))
+            itok = itok.reshape(Vv, m.dim2, (h1 // 2) * (h1 // 2)).permute(0, 2, 1)
+            return torch.cat([r, itok], dim=1), s1
+
+    rm1 = m98.plucker_raymap(image[0][:1], fxfycxcy[0][:1], c2w[0][:1], wrap1.pix_x, wrap1.pix_y, 1)
     for name, method, ins10, out10 in [
-        # stage1 虽逐视角独立，但 [10,4,1028,1028] 打分矩阵（即使分块）超第三方 ION 配额；单视角模型循环 10 次
-        ("p0_tok_s1_v1", "p0_tokenize_stage1", [image[0], fxfycxcy[0], c2w[0]], [produced["x1"], produced["s1"]]),
+        # stage1 单视角模型（10 视角打分矩阵超 ION 配额），raymap 由 App 的 C++ 侧算好作为输入
+        ("p0_tok_s1_v1", "p0_from_raymap", [rm1], [produced["x1"], produced["s1"]]),
         ("p4_dpt_a_v1", "p4_dpt_a", [produced["s2"], produced["s3"]], None),
         ("p5_dpt_b_v1", "p5_dpt_b_decode", [produced["r2out"], produced["s1"], fxfycxcy[0], c2w[0]], out),
     ]:
-        in_names = (["image", "fxfycxcy", "c2w"] if name.startswith("p0") else ["s2", "s3"] if name.startswith("p4")
+        in_names = (["raymap"] if name.startswith("p0") else ["s2", "s3"] if name.startswith("p4")
                     else ["r2out", "s1", "fxfycxcy", "c2w"])
-        part = Part(wrap1, getattr(wrap1, method))
+        part = P0FromRaymap() if name.startswith("p0") else Part(wrap1, getattr(wrap1, method))
         v = 3  # 用第 3 个视角做等价性检查
         ins_v = [(t[v:v + 1] if t.shape[0] == V else t) for t in ins10]
         with torch.no_grad():
