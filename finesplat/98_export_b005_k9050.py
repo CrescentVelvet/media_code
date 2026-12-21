@@ -685,7 +685,8 @@ def main() -> None:
             itok = itok.reshape(Vv, m.dim2, (h1 // 2) * (h1 // 2)).permute(0, 2, 1)
             return torch.cat([r, itok], dim=1), s1
 
-    rm1 = plucker_raymap(image[0][:1], fxfycxcy[0][:1], c2w[0][:1], wrap1.pix_x, wrap1.pix_y, 1)
+    v = 3  # 用第 3 个视角做等价性检查（raymap 也必须是同一视角）
+    rm1 = plucker_raymap(image[0][v:v + 1], fxfycxcy[0][v:v + 1], c2w[0][v:v + 1], wrap1.pix_x, wrap1.pix_y, 1)
     for name, method, ins10, out10 in [
         # stage1 单视角模型（10 视角打分矩阵超 ION 配额），raymap 由 App 的 C++ 侧算好作为输入
         ("p0_tok_s1_v1", "p0_from_raymap", [rm1], [produced["x1"], produced["s1"]]),
@@ -695,7 +696,6 @@ def main() -> None:
         in_names = (["raymap"] if name.startswith("p0") else ["s2", "s3"] if name.startswith("p4")
                     else ["r2out", "s1", "fxfycxcy", "c2w"])
         part = P0FromRaymap() if name.startswith("p0") else Part(wrap1, getattr(wrap1, method))
-        v = 3  # 用第 3 个视角做等价性检查
         ins_v = [(t[v:v + 1] if t.shape[0] == V else t) for t in ins10]
         with torch.no_grad():
             t_v = part(*ins_v)
