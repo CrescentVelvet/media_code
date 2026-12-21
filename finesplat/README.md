@@ -14,6 +14,10 @@ sibling（服务器 `../FineSplat`，WSL `~/repos/FineSplat`）。
 > **代码怎么读**：[训练代码整体分析](TRAINING_OVERVIEW.md)（主线：目标→入口→配置→网络→
 > 优化器→调度→损失→训练流程→推理，含 MVP / 2Xplat / FineSplat 三仓相同点与不同点）→
 > [细节附录](TRAINING_CODE_ANALYSIS.md)（逐条坑位推导与 `file:line` 索引）。**先看前者**。
+>
+> **端侧部署（Kirin 9050 / HarmonyOS）**：自训 B005 拆 8 段 .omc 在 Mate 90 Pro Max 上跑通，
+> 导出 / 编译 / 装机 / 对拍全流程与 NPU 硬约束见 [README_k9050_deploy.md](README_k9050_deploy.md)，
+> 结果见 [EXPERIMENTS.md](EXPERIMENTS.md) 2026-12-22。
 
 一句话：把 patch 从 14×14 缩到 4×4、每 patch 出 4 个有界子像素高斯，再用「Stage 1 视角分组 +
 Stage 2 三维空间序列化分组」两级局部性把注意力成本压回来，并靠渲染误差图迭代 4 步。

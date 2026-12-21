@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# 101 号（WSL）：B005 → Kirin 9050 端侧产物。98 导出 8 段 ONNX → omg 编译 .omc → 拷进 App bundle + 写 manifest.tsv。
+#
+# 用法（WSL Ubuntu2404，需 conda env finesplat + CANN Kit omg，见 README_k9050_deploy.md）：
+#   bash finesplat/101_compile_b005_omc.sh                 # 导出 + 编译 + 入 bundle
+#   SKIP_EXPORT=1 bash finesplat/101_compile_b005_omc.sh   # 只重新编译已有 ONNX
+#   B005_DISABLE_PROPE=0 bash finesplat/101_compile_b005_omc.sh   # 打开 PRoPE（⚠ 真机算错，仅用于排错）
+#
+# 环境变量：
+#   B005_CKPT          checkpoint（默认 B005 6k_20）
+#   B005_RES           分辨率，默认 256
+#   B005_DISABLE_PROPE 1=绕开 PRoPE（默认 1，见 98 号注释）
+#   B005_VIEWS         视角数，默认 10
+#   B005_ONNX_DIR      ONNX 输出目录，默认 ~/b005_onnx（omg 不接受中文路径，必须在 Linux fs）
+#   B005_OMC_DIR       omc 输出目录，默认 ~/b005_omc_parts
+#   B005_APP_DIR       App 工程根（ASCII 路径），默认 /mnt/c/code/LoopGS-BA-ondevice-harmonyos
+#   B005_OMG_ENV       omg 环境脚本，默认 $B005_APP_DIR/tools/omc_toolchain/omg_env.sh
+#   B005_SUFFIX        omc 文件名后缀，默认 _rope / _prope
+set -o pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export B005_CKPT="${B005_CKPT:-/mnt/d/dataset/测试数据/前馈重建训练结果/B005-ABLATION_768_P8_GPP16_6k_20k/stage1_768b_p8g16_step_0020000_6k_20.pt}"
+export B005_RES="${B005_RES:-256}"
+export B005_VIEWS="${B005_VIEWS:-10}"
+export B005_DISABLE_PROPE="${B005_DISABLE_PROPE:-1}"
+B005_ONNX_DIR="${B005_ONNX_DIR:-$HOME/b005_onnx}"
+B005_OMC_DIR="${B005_OMC_DIR:-$HOME/b005_omc_parts}"
+B005_APP_DIR="${B005_APP_DIR:-/mnt/c/code/LoopGS-BA-ondevice-harmonyos}"
+B005_OMG_ENV="${B005_OMG_ENV:-$B005_APP_DIR/tools/omc_toolchain/omg_env.sh}"
+B005_SUFFIX="${B005_SUFFIX:-$([ "$B005_DISABLE_PROPE" = "1" ] && echo _rope || echo _prope)}"
+export TWOXPLAT_REPO="${TWOXPLAT_REPO:-/mnt/c/code/2Xplat}"
+
+REPO_DIR="$(dirname "$SCRIPT_DIR")"
+PARTS="p0_tok_s1_v1 p1_s2 p2_s3a p3_s3b p3b_s3c p3c_s3d p4_dpt_a_v1 p5_dpt_b_v1"
+STEM="b005_k9050_v${B005_VIEWS}_r${B005_RES}"
+
+source ~/miniconda3/etc/profile.d/conda.sh
+conda activate finesplat || { echo "❌ ERROR: conda env finesplat 不存在" >&2; exit 1; }
+[ -f "$B005_CKPT" ] || { echo "❌ ERROR: ckpt 不存在 $B005_CKPT" >&2; exit 1; }
+[ -f "$B005_OMG_ENV" ] || { echo "❌ ERROR: omg 环境脚本不存在 $B005_OMG_ENV" >&2; exit 1; }
+mkdir -p "$B005_ONNX_DIR" "$B005_OMC_DIR"
+# IO 类型参数必须用 finesplat 环境的 python 算（下面 source omg_env 后 python 会变成 omg 自带环境，没有 onnx）
+PY="$(command -v python)"
+
+# ── 1) 导出 8 段 ONNX（98 号，含与 PyTorch 的对拍）──
+if [ "${SKIP_EXPORT:-0}" != "1" ]; then
+  echo "🚀 [101] 98 导出 res=${B005_RES} views=${B005_VIEWS} disable_prope=${B005_DISABLE_PROPE}"
+  echo "  🏋️ ckpt: $B005_CKPT"
+  echo "  💾 onnx: $B005_ONNX_DIR"
+  ( cd "$REPO_DIR" && python "$SCRIPT_DIR/98_export_b005_k9050.py" --res "$B005_RES" --ckpt "$B005_CKPT" \
+      --views "$B005_VIEWS" --out "$B005_ONNX_DIR" ) > "$B005_ONNX_DIR/k9050_r${B005_RES}.log" 2>&1
+  rc=$?
+  grep -nE '^\[98\]|Error|error:|Traceback' "$B005_ONNX_DIR/k9050_r${B005_RES}.log" | grep -v "site-packages/torch/onnx" | tail -40
+  [ $rc -eq 0 ] || { echo "❌ FAILED: 98 导出 rc=$rc，日志 $B005_ONNX_DIR/k9050_r${B005_RES}.log" >&2; exit 1; }
+fi
+
+# ── 2) omg 编译 8 段（IO 显式 FP32；priority 保持 5，15 会编出坏核）──
+echo "🚀 [101] omg 编译 8 段 → $B005_OMC_DIR"
+declare -A IO_ARGS
+for n in $PARTS; do
+  f="$B005_ONNX_DIR/${STEM}_${n}.onnx"
+  [ -f "$f" ] || { echo "❌ ERROR: 缺 ONNX $f" >&2; exit 1; }
+  IO_ARGS[$n]="$("$PY" -c "import onnx; m=onnx.load('$f'); print('--input_type=' + ';'.join(i.name+':FP32' for i in m.graph.input), '--output_type=' + ';'.join(o.name+':FP32' for o in m.graph.output))")"
+  [ -n "${IO_ARGS[$n]}" ] || { echo "❌ ERROR: 读取 $n 的 IO 失败" >&2; exit 1; }
+done
+export PY
+(
+  set +e +u
+  source "$B005_OMG_ENV" >/dev/null 2>&1
+  for n in $PARTS; do
+    f="$B005_ONNX_DIR/${STEM}_${n}.onnx"
+    T0=$(date +%s)
+    timeout 1800 "$OMG_BIN" --model="$f" --framework=5 --platform=kirin9050 --target=omc \
+      --weight_data_type=FP16 --enable_multi_core=true ${IO_ARGS[$n]} \
+      --output="$B005_OMC_DIR/${STEM}_${n}_omc${B005_SUFFIX}" > "$B005_OMC_DIR/${n}${B005_SUFFIX}.log" 2>&1
+    rc=$?
+    part=$(grep -oE 'partition type [NPU]+:[0-9]+, CPU:[0-9]+' "$B005_OMC_DIR/${n}${B005_SUFFIX}.log" | sort | uniq -c | tr '\n' ';')
+    sz=$(stat -c %s "$B005_OMC_DIR/${STEM}_${n}_omc${B005_SUFFIX}.omc" 2>/dev/null || echo 0)
+    # 单个 .omc 鉴权上限 ≈192 MiB，超过在真机加载阶段才失败，这里提前拦
+    [ "$sz" -le $((192 * 1048576)) ] || echo "❌ ERROR: $n 超过 192 MiB ($sz)，必须再拆" >&2
+    echo "  ✅ $n rc=$rc $(( $(date +%s) - T0 ))s omc=$((sz / 1048576))MiB partitions=[$part]"
+  done
+)
+
+# ── 3) 入 bundle + manifest.tsv（src 相对 rawfile/，dst 相对 files/，第三列字节数只做校验）──
+echo "🚀 [101] 拷进 App bundle $B005_APP_DIR"
+BUNDLE="$B005_APP_DIR/entry/src/main/resources/rawfile/bundle"
+MANIFEST="$BUNDLE/manifest.tsv"
+# 保持原顺序：表头 → 8 段模型 → b005/ 测试向量等其它行
+VER="${STEM}${B005_SUFFIX}_$(date +%m%d%H%M)"
+{
+  echo "# bundleVersion=$VER"
+  for n in $PARTS; do
+    printf 'bundle/models/%s\tmodels/%s\t%s\n' "${STEM}_${n}_omc.omc" "${STEM}_${n}_omc.omc" "$(stat -c %s "$BUNDLE/models/${STEM}_${n}_omc.omc")"
+  done
+  [ -f "$MANIFEST" ] && grep -vE '^#|^bundle/models/' "$MANIFEST" || true
+} > "$MANIFEST.tmp"
+mv "$MANIFEST.tmp" "$MANIFEST"
+for n in $PARTS; do
+  src="$B005_OMC_DIR/${STEM}_${n}_omc${B005_SUFFIX}.omc"
+  dst="$BUNDLE/models/${STEM}_${n}_omc.omc"
+  cp "$src" "$dst" || { echo "❌ FAILED: 拷贝 $n" >&2; exit 1; }
+  [ "$(stat -c %s "$src")" = "$(stat -c %s "$dst")" ] || { echo "❌ FAILED: 大小不一致 $n" >&2; exit 1; }
+  echo "  ✅ models/${STEM}_${n}_omc.omc $(stat -c %s "$dst")"
+done
+echo "  ✅ manifest: $MANIFEST (bundleVersion=$VER)"
+echo "🎉 Done. 下一步：Windows 侧 pwsh finesplat/103_deploy_b005_hap.ps1 -Target B005_BENCH"
