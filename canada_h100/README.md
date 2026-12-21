@@ -960,13 +960,28 @@ wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/canada_h100/65_e8_upload_e3_ckp
 # 产物：/data/sata/00950754/stage1_e8/formal_8gpu_b1/ckpt_formal/ckpt_%016d.pt（每 2000 步，约 60 档 × ~5 GB）
 # 看进度：tail -f /data/sata/00950754/stage1_e8/formal_8gpu_b1/formal_*.log；squeue -u $USER
 # 断了手动续：sbatch --export=ALL,E8_RESUME=1 canada_h100/63_e8_formal_job.bash
-# tb 曲线：tensorboard --logdir /data/sata/00950754/stage1_e8/formal_8gpu_b1/tb（训练 env 装了 tensorboard 才有）
+# tb 曲线：twoxplat env 已装 tensorboard 2.22（2026-12-20）；节点上已常驻一个实例（见下方「本机看曲线」）
 
 # ⑤ 评测（1 卡）：A' = E3 C80K@448，C' = E8 某档@768；先 E8_LIMIT=3 小试
 🔍E8_EVAL_CKPT=/data/sata/00950754/stage1_e8/formal_8gpu_b1/ckpt_formal/ckpt_0000000000010000.pt \
 sbatch --export=ALL,E8_LIMIT=3 canada_h100/64_e8_eval_job.bash
 # 输出：/data/sata/00950754/stage1_e8/eval/A_e3c80k_448.json、C_10000_768.json（self + heldout）
 ```
+
+### 本机看 loss 曲线（端口转发）
+
+节点上 tensorboard 已作为常驻进程跑着（`--logdir /data/sata/00950754/stage1_e8 --host 127.0.0.1 --port 6006`，
+每 30 s 重扫，起训练后自动出现 `formal_8gpu_b1/tb` 的曲线；日志 `$E8_BASE/logs/tensorboard.log`）。
+它只监听节点本机，本机要看就用 ssh 把 6006 映射过来（PowerShell，窗口保持开着）：
+
+```powershell
+ssh -N -L 6006:localhost:6006 加研H100服务器
+# 另开窗口/浏览器：http://localhost:6006
+```
+
+若节点上没在跑（重启后），在节点上重新拉起：
+`nohup /data/00950754/envs/twoxplat/bin/tensorboard serve --logdir /data/sata/00950754/stage1_e8 --host 127.0.0.1 --port 6006 --reload_interval 30 > /data/sata/00950754/stage1_e8/logs/tensorboard.log 2>&1 &`
+（tensorboard 2.22 的 CLI 是 `tensorboard serve --host …`，老写法 `--bind` 会报错。）
 
 ### 要点与坑
 
