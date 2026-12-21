@@ -18,7 +18,9 @@
 | `dl3dv_2k_fs_768` | **E8（768²）训练**，预缩产物 | ⏳ 转换中（6979 / 10347） | `/data/sata/00950754/dl3dv/dl3dv_2k_fs_768` |
 | `dl3dv_2k_fs` | E8 评测 test（原生 2K） | ⏳ 排队（主转换后自动跑 140 场景） | `/data/sata/00950754/dl3dv/dl3dv_2k_fs` |
 | UE 渲染数据 91 组 / 417 组 | 人像前馈重建 | ✅ | `/data/sata/00950754/datasets/ue_20261208_91`、`ue_20261214_417` |
-| ScanNet++（原始） | 计划：训练 | 📋 方案已定，待注册账号拿官方下载脚本 | 目标 `/data/sata/00950754/datasets/scannetpp_raw` |
+| Hypersim（原始） | E6 深度监督（蓝区） / 几何评测 | ⏳ 已排队：2K 数据就位后自动全量下载（3 场景链路已验证） | `/data/sata/00950754/datasets/hypersim_raw` |
+| ScanNet++（原始） | 计划：训练 | ⏳ **申请审核中**；通过后拿官方下载脚本再写 66 号 | 目标 `/data/sata/00950754/datasets/scannetpp_raw` |
+| WildRGB-D（原始） | 计划：训练 | 📋 待确认官方分发方式与体积 | 目标 `/data/sata/00950754/datasets/wildrgbd_raw` |
 | FineSplat_Datasets `scannetpp/`（官方 test 包） | 计划：ScanNet++ 官方协议评测 | 📋 复用 14 号 + `--include` | 目标 `/data/sata/00950754/datasets/scannetpp` |
 
 ## 1. DL3DV（原始 zip）
@@ -56,7 +58,20 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | `datasets/ue_20261208_91` | UE 渲染人像，RGB jpg 2048² + depth + cameras/info json | 91 组（1 空 → 90 有效） | 每组 `images/`、`cameras.json`、`info.json` | 有【字段待核实】 | 上传 `13_rsync_dataset.sh`；`finesplat/ADAPT_UE_PORTrait_448.md` |
 | `datasets/ue_20261214_417` | 同上，第二批 | 417 组（159.4 GB 实传，不含 exr） | 同上 | 同上 | `52_ue_upload.sh`（已删，git 可查） |
 
-## 4. ScanNet++（计划中）
+## 4. Hypersim（Apple ml-hypersim，合成室内，带 GT 深度）
+
+| 项 | 内容 |
+|---|---|
+| 来源 | 官方 zip 直接放 Apple CDN（`docs-assets.developer.apple.com/ml-research/datasets/hypersim/v1/scenes/ai_VVV_NNN.zip`），**公开、无需注册**，CC BY-SA 3.0；URL 清单内嵌在 `apple/ml-hypersim` 的 `code/python/tools/dataset_download_images.py` |
+| 规模 | 公开 **457 场景**（论文 461，4 个未公开）、74,619 帧；zip 共 ~1.9 TB；解压后约 1.7 TB（实测 3 场景 11 GB） |
+| 划分 | 官方 `metadata_images_split_scene_v1.csv`（随 repo，不在 zip 里）：train 365 / val 46 / test 46 场景 |
+| 每场景结构 | `ai_VVV_NNN/images/scene_cam_XX_final_hdf5/frame.NNNN.color.hdf5`（HDR 线性，需 tone map）+ `scene_cam_XX_geometry_hdf5/frame.NNNN.depth_meters.hdf5`（**射线距离**，非 z-depth）+ `_detail/{cam_00（相机关键帧位姿）, metadata_cameras.csv, metadata_nodes.csv, mesh}` |
+| 位姿 / 内参 | 位姿：`_detail/cam_00/` 关键帧 OpenGL cam→world（资产单位，`metadata_scene.csv` 的 meters_per_asset_unit 换算）；内参：1024×768、FoV 60°、方形像素，**个别场景有 tilt-shift，投影矩阵略有不同**（官方 contrib/mikeroberts3000） |
+| 下载 | `67_hypersim_download.sh --jobs 8`（并行 curl 续传 + python zipfile 解压，节点无 unzip）；实测 CDN 单流 23 MB/s、3 流 72 MB/s；全量 3–5 h（盘空闲时） |
+| 验收 / 转换 | `finesplat/84_inspect_hypersim.py --root <scenes>` 七项验收 → `finesplat/81_convert_depth_data.py`（E6 格式，黄区 81/82 号已验证的路径）→ `82_check_scale_alignment.py` |
+| 状态 | 2026-12-21：3 场景链路验证通过；全量已挂队列，等 `dl3dv_2k_fs_768/_PREP_DONE` 后自动开跑（避免与 2K 转换抢同一块盘） |
+
+## 5. ScanNet++（申请审核中）
 
 | 项 | 内容 |
 |---|---|
@@ -64,11 +79,18 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 规模 | 1006 场景；默认包（DSLR 2MP + iPhone + mesh/语义）1.5 TB；DSLR 2MP 单独 371 GB；mesh/语义 132 GB |
 | 划分 | `split/nvs_sem_train.txt` 856 · `nvs_sem_val.txt` 50 · `nvs_test.txt` 50 · `nvs_test_iphone.txt` 12 |
 | 训练用源 | `data/<scene>/dslr/resized_undistorted_images/`（去畸变 2 MP JPG）+ `dslr/nerfstudio/transforms.json`（**OpenGL 约定**，`frames` / `test_frames`）；iPhone 为 60 FPS `rgb.mkv`，需官方脚本解码，暂不用 |
+| 状态 | **2026-12-21 已提交申请，等待 TUM 审核通过**；通过后 dashboard 下载带 token 的官方脚本 |
 | 下载 | 目标目录 `datasets/scannetpp_raw`；只下 DSLR + 元数据（约 400 GB）；薄壳脚本 `66_scannetpp_download.sh`（**待写**，需先拿到官方脚本的 `--help`） |
 | 转换 | `finesplat/23f_prepare_scannetpp.py`（**待写**）→ 训练格式 `train/<scene>/opencv_cameras.json`，支持 `--preresize`；位姿换算需与官方 DSLR `colmap/images.txt` 对拍 |
 | 评测 | 官方协议用 HF `HwasikJeong/FineSplat_Datasets` 的 `scannetpp/`（`.torch` chunk，iPhone 图，YoNoSplat 索引）——复用 `14_download_dl3dv.py` 加 `--include scannetpp/`（**待改**） |
 
-## 5. 待核实清单
+## 6. WildRGB-D（计划中）
+
+| 项 | 内容 |
+|---|---|
+| 状态 | 待确认官方分发方式（是否需注册 / 体积 / 目录结构 / 位姿与深度格式）后再定下载脚本编号 |
+
+## 7. 待核实清单
 
 | # | 项 | 怎么核 |
 |---|---|---|
@@ -77,3 +99,5 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 3 | `dl3dv_2k_fs_768` 最终场景数 / 失败数 / 产物总量 | 转换结束后 `ls train | wc -l`、日志末尾 fails、`du -sh` |
 | 4 | UE 两组的 json 字段（位姿约定、内参是否归一化） | 抽一组读 `cameras.json` / `info.json` |
 | 5 | DL3DV-ALL-4K 是否还要下（40 TB，占 sata 一半） | 决策项 |
+| 6 | WildRGB-D 官方下载方式与体积 | 看官网（当前没拿到有效链接） |
+| 7 | Hypersim 全量下载耗时与总量 | 67 号跑完后看 `logs/download_*.log` 与 `du -sh` |

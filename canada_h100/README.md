@@ -1044,6 +1044,7 @@ ssh -N -L 6006:localhost:6006 加研H100服务器
 | `server_precheck.sh`   | 登录节点只读预检（连接 / 配额 / 工具）                                              |
 | `STORAGE.md`           | 存储策略详解                                                           |
 | `DATASETS.md`          | **数据集清单**：位置 / 格式 / 数量 / 分辨率 / 位姿内参 / 产出脚本 / 待核实项   |
+| `67_hypersim_download.sh` | **Hypersim 公开 zip → H100**：并行续传 + python 解压，457 场景 ~1.9 TB（见 DATASETS.md §4） |
 | `README.md`            | 本文件                                                              |
 
 ### 已移除的历史作业脚本（2026-12-21 整理）
