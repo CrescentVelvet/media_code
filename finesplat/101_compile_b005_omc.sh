@@ -67,6 +67,7 @@ export PY
 (
   set +e +u
   source "$B005_OMG_ENV" >/dev/null 2>&1
+  cd "$B005_OMC_DIR" || exit 1  # omg 会在 cwd 留 kernel_meta_temp_，别污染仓库
   for n in $PARTS; do
     f="$B005_ONNX_DIR/${STEM}_${n}.onnx"
     T0=$(date +%s)
