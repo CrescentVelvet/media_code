@@ -118,6 +118,15 @@ def _blank(prs):
     return s
 
 
+def drop_tail_slides(prs, start):
+    """删掉 start 之后（含）的页：E7 deck 末尾 5 页是 opacity/E7/E8 叙事，与 E6 无关。"""
+    lst = prs.slides._sldIdLst
+    for sld in list(lst)[start:]:
+        rId = sld.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id")
+        prs.part.drop_rel(rId)
+        lst.remove(sld)
+
+
 def add_geom_slide(prs, geom_json, cons_json):
     g = json.load(open(geom_json, encoding="utf-8"))
     labels = list(g["ckpts"].keys())
@@ -172,11 +181,11 @@ def add_geom_slide(prs, geom_json, cons_json):
     print("✅ 附 1 几何指标表")
 
 
-def add_vis_slides(prs, vis_dir):
+def add_vis_slides(prs, vis_dir, start=1):
     pngs = sorted(Path(vis_dir).glob("*.png"))
     if not pngs:
         sys.exit(f"❌ {vis_dir} 下没有 png")
-    for i, png in enumerate(pngs, start=2):
+    for i, png in enumerate(pngs, start=start):
         s = _blank(prs)
         _tb(s, 45, 14, 870, 20,
             f"附 {i} · 海思 34 例预测深度对比（无 GT）：{png.stem} — 行 1 B003 / 行 2 E6 / 行 3 |Δz|",
@@ -226,13 +235,15 @@ def main():
     if out.resolve() != src.resolve():
         shutil.copyfile(src, out)
     prs = Presentation(str(out))
-    if len(prs.slides) != 40:
-        sys.exit(f"❌ E7 模板应为 40 页，实得 {len(prs.slides)}")
+    # E7 deck 2026-12-21 版 45 页：0 封面 / 1 口径 / 2-3 图 / 4 规格表 / 5-38 case / 39 结论 / 40-44 E7 叙事
+    if len(prs.slides) < 40:
+        sys.exit(f"❌ E7 模板至少 40 页，实得 {len(prs.slides)}")
 
     # ── P01 封面
     s0 = prs.slides[0]
     set_text(by_id(s0, 265), a.date)
     set_text(by_id(s0, 267), "E6 深度监督加入 · 六方渲染质量对比")
+    set_text(by_id(s0, 266), "海思竞品 · FineSplat 原版 · 448 / 896 增训 · B003 消融 · E6 深度监督")
     set_text(by_id(s0, 275), f"海思 {avg['hisi']:.2f} | 224 {avg['fs224']:.2f} | 448 {avg['fs448']:.2f} "
                              f"| 896 {avg['b002']:.2f} | B003 {avg['b003']:.2f} | E6 {avg['b004']:.2f} dB")
     print("✅ 封面")
@@ -326,11 +337,17 @@ def main():
     # ── 口径页改配方
     edit_protocol_slide(prs)
 
+    # ── 删 E7 专属叙事页（opacity 解释 / E7→E8 故事 / 下一步）
+    if len(prs.slides) > 40:
+        n_tail = len(prs.slides) - 40
+        drop_tail_slides(prs, 40)
+        print(f"✅ 删除 E7 专属叙事页 {n_tail} 页")
+
     # ── 附页：几何评测（可选）
     if a.geom_json:
         add_geom_slide(prs, a.geom_json, a.cons_json)
     if a.vis_dir:
-        add_vis_slides(prs, a.vis_dir)
+        add_vis_slides(prs, a.vis_dir, start=2 if a.geom_json else 1)
 
     prs.save(str(out))
     print(f"🎉 {len(prs.slides)} 页 → {out}  ({out.stat().st_size / 1e6:.0f} MB)")
