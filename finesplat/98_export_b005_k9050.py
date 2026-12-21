@@ -117,6 +117,44 @@ def expand_to_tile(model) -> int:
 # k9050 友好的基本算子
 # ---------------------------------------------------------------------------
 
+def patch_rmsnorm_fp16_safe() -> None:
+    """官方 RMSNorm 在 FP32 下算 `x·rsqrt(mean(x²)+eps)`；omg 转 FP16 后 x² 在 |x|>256 时溢出
+    （真机实测 stage3 输出饱和到 ±65504）。改成数学等价的两步缩放：先除以每 token 的 max|x|（|y|≤1），
+    再算 y 的均方根。eps 只在 x≈0 时起作用，保留同样写法即可。"""
+    import src.model.transformer as tf
+
+    def forward(self, x):
+        m = x.abs().amax(dim=-1, keepdim=True).clamp_min(1e-6)
+        y = x / m
+        rms = (y * y).mean(-1, keepdim=True) + self.eps
+        return y / rms.sqrt() * self.weight.type_as(x)
+
+    tf.RMSNorm.forward = forward
+
+
+def patch_layernorm_fp16_safe() -> None:
+    """nn.LayerNorm 的 (x-mean)² 在 FP16 下 |x|>256 即溢出（真机：stage3 输入 |x|≈900 → 输出 ±52320）。
+    等价改写：z = (x-mean)/max|x-mean|，var(z)=mean(z²)，y = z / sqrt(var(z) + eps/m²)。
+    eps/m² 在 m 大时下溢为 0，正是正确的极限；m→0 时 z=0，结果为 0。"""
+    eps_orig = nn.LayerNorm.forward
+
+    def forward(self, x):
+        mu = x.mean(-1, keepdim=True)
+        xc = x - mu
+        m = xc.abs().amax(dim=-1, keepdim=True).clamp_min(1e-6)
+        z = xc / m
+        var = (z * z).mean(-1, keepdim=True)
+        y = z / (var + self.eps / m / m).sqrt()
+        if self.weight is not None:
+            y = y * self.weight.type_as(x)
+        if self.bias is not None:
+            y = y + self.bias.type_as(x)
+        return y
+
+    nn.LayerNorm.forward = forward
+    return eps_orig
+
+
 def _stack33(rows):
     """由三行 [.., 3] 拼出 [.., 3, 3]，避免 K[...]=x 索引赋值。"""
     return torch.stack(rows, dim=-2)
@@ -211,13 +249,27 @@ def plucker_raymap(image, fxfycxcy, c2w, pix_x, pix_y, views):
 
 def tiled_projmat(feats, matrix):
     """PRoPE 逐相机投影（替代 6 维 einsum "bcij,bncpkj->bncpki"）。
-    feats [B,H,L,F]，matrix [B,C,4,4]，L = C·P：out[...,k,i] = Σ_j matrix[i,j]·feats[...,k,j]。"""
+    feats [B,H,L,F]，matrix [B,C,4,4]，L = C·P：out[...,k,i] = Σ_j matrix[i,j]·feats[...,k,j]。
+    不用批量 MatMul：真机实测 [B,L,256,4]@[B,L,4,4] 的 BatchMatMulV2 结果错误（k' 幅值翻倍 → 后续爆炸），
+    改成 4 次 Mul + Add 的逐元素实现（与 LoopGS 文档"消除全图小矩阵 MatMul"一致）。"""
     B, H, L, Fdim = feats.shape
     C = matrix.shape[1]
     m = matrix.reshape(B, C, 1, 16).repeat(1, 1, L // C, 1).reshape(B, L, 4, 4)  # Tile 代替 Expand
     f = feats.permute(0, 2, 1, 3).reshape(B, L, H * (Fdim // 4), 4)
-    out = torch.matmul(f, m.transpose(-1, -2))   # [B,L,H·F/4,4]
+    out = None
+    for j in range(4):  # out[...,i] = Σ_j m[...,i,j] * f[...,j]
+        term = m[:, :, :, j][:, :, None, :] * f[:, :, :, j:j + 1]  # [B,L,1,4] * [B,L,H·F/4,1] → [B,L,H·F/4,4]
+        out = term if out is None else out + term
     return out.reshape(B, L, H, Fdim).permute(0, 2, 1, 3)
+
+
+def manual_sdpa(q, k, v):
+    """显式注意力：MatMul → Clip → Softmax → MatMul。
+    PRoPE 变换后 |q| 可达 ~3258、|k| ~12，q·kᵀ/√d 达 3e5，超过 FP16 上限 65504 → NPU 的 SDPA 核在
+    softmax 前就溢出成 Inf（真机输出 ±32432）。打分 > 6e4 时 softmax 本就是 one-hot，夹到 ±6e4 误差可忽略。"""
+    s = torch.matmul(q * (q.shape[-1] ** -0.5), k.transpose(-1, -2))
+    s = s.clamp(-60000.0, 60000.0)
+    return torch.matmul(torch.softmax(s, dim=-1), v)
 
 
 def block_diag(feats, funcs):
@@ -249,7 +301,7 @@ class K9050Prope(nn.Module):
             cx = (attn.coeffs_x_single_0, attn.coeffs_x_single_1)
             cy = (attn.coeffs_y_single_0, attn.coeffs_y_single_1)
             rope = [(self._rope_fns(cx), hd // 2), (self._rope_fns(cy), hd // 2)]
-            return F.scaled_dot_product_attention(block_diag(q, rope), block_diag(k, rope), v)
+            return manual_sdpa(block_diag(q, rope), block_diag(k, rope), v)
 
         # Ks_norm：内参归一到 [-0.5,0.5] 像平面
         K = build_K(Ks[..., 0, 0] / attn.image_width, Ks[..., 1, 1] / attn.image_height,
@@ -266,7 +318,7 @@ class K9050Prope(nn.Module):
         tq = [(lambda t: tiled_projmat(t, P_T), hd // 2), (self._rope_fns(cx), hd // 4), (self._rope_fns(cy), hd // 4)]
         tkv = [(lambda t: tiled_projmat(t, P_inv), hd // 2), (self._rope_fns(cx), hd // 4), (self._rope_fns(cy), hd // 4)]
         to = [(lambda t: tiled_projmat(t, P), hd // 2), (self._rope_fns(cx, True), hd // 4), (self._rope_fns(cy, True), hd // 4)]
-        out = F.scaled_dot_product_attention(block_diag(q, tq), block_diag(k, tkv), block_diag(v, tkv))
+        out = manual_sdpa(block_diag(q, tq), block_diag(k, tkv), block_diag(v, tkv))
         return block_diag(out, to)
 
 
@@ -319,80 +371,163 @@ class K9050Appearance(nn.Module):
         x = x + blk.mlp(blk.ln2(x))
         return x
 
-    def forward(self, image, fxfycxcy, c2w):
-        ae, m = self.ae, self.m
-        V, H, W = self.views, self.h, self.w  # 全部用构造时的静态值，不让导出器从 Shape 推
-        p, nr, g = self.patch, self.nreg, self.gsize
-        h1, w1 = H // p, W // p
-        raymap = plucker_raymap(image, fxfycxcy, c2w, self.pix_x, self.pix_y, self.views)  # [V,12,H,W]
-        Ks = build_K(fxfycxcy[:, 0], fxfycxcy[:, 1], fxfycxcy[:, 2], fxfycxcy[:, 3])  # [V,3,3]
-        i_w2c = invert_SE3(c2w[None])[0]                                           # [V,4,4]
+    # ------------------------------------------------------------------
+    # 分段前向：手机端单 .omc 鉴权上限 ≈192 MiB（实测 192 过 / 200 MiB 失败），
+    # 整图 505 MB 必须拆成 6 段，段间由 CPU 拷贝中间张量。每段对应一个 Part 导出。
+    # ------------------------------------------------------------------
+    def _cameras(self, fxfycxcy, c2w):
+        Ks = build_K(fxfycxcy[:, 0], fxfycxcy[:, 1], fxfycxcy[:, 2], fxfycxcy[:, 3])
+        return Ks, invert_SE3(c2w[None])[0]
 
-        # ---- tokenizer：等价卷积 + LayerNorm（通道放最后一维）----
-        x = F.conv2d(raymap, self.tok_w, stride=p)                                # [V,d1,h1,w1]
+    def _stage3(self, x, fxfycxcy, c2w, layers, strip_reg):
+        """stage3 若干层；prope 层需要相机。strip_reg=True 时返回去掉 register token 的 patch token。"""
+        m = self.m
+        V = self.views
+        Ks, i_w2c = self._cameras(fxfycxcy, c2w)
+        info3 = {"num_input_views": V, "attn3": self.p3, "w2c": i_w2c[None], "Ks": Ks[None]}
+        for i in layers:
+            blk = m.stage3[i]
+            if i % 2 == 1:
+                x = self.block(blk, x.reshape(1, V * x.shape[1], m.dim3), 3, True, info3).reshape(V, -1, m.dim3)
+            else:
+                x = self.block(blk, x, 3, False, info3)
+        return x[:, self.nreg:] if strip_reg else x
+
+    def p0_tokenize_stage1(self, image, fxfycxcy, c2w):
+        """image/fxfycxcy/c2w → (x1 [V,nr+L2,d2], s1 [V,L1,d1])"""
+        ae, m = self.ae, self.m
+        V, H, W, p, nr = self.views, self.h, self.w, self.patch, self.nreg
+        h1, w1 = H // p, W // p
+        raymap = plucker_raymap(image, fxfycxcy, c2w, self.pix_x, self.pix_y, V)
+        x = F.conv2d(raymap, self.tok_w, stride=p)
         x = m.image_tokenizer[2](x.permute(0, 2, 3, 1)).reshape(V, h1 * w1, m.dim1)
         reg = m.register_token_init.reshape(nr, m.dim1)[None].expand(V, nr, m.dim1)
-        x = torch.cat([reg, x], dim=1)                                             # [V,nr+L1,d1]
+        x = torch.cat([reg, x], dim=1)
         for blk in m.stage1:
             x = self.block(blk, x, 1, False, None)
-        s1 = x[:, nr:]                                                             # [V,L1,d1]
-        r = m.resize_block1(x[:, :nr])                                             # [V,nr,d2]
+        s1 = x[:, nr:]
+        r = m.resize_block1(x[:, :nr])
         L2 = (h1 // 2) * (w1 // 2)
-        itok = m.merge_block1(s1.permute(0, 2, 1).reshape(V, m.dim1, h1, w1))      # [V,d2,h1/2,w1/2]
+        itok = m.merge_block1(s1.permute(0, 2, 1).reshape(V, m.dim1, h1, w1))
         itok = itok.reshape(V, m.dim2, L2).permute(0, 2, 1)
-        x = torch.cat([r, itok], dim=1)                                            # [V,nr+L2,d2]
+        return torch.cat([r, itok], dim=1), s1
+
+    def p1_stage2(self, x, fxfycxcy, c2w):
+        """x1 → (x2 [V,nr+L3,d3], s2 [V,L2,d2])"""
+        m = self.m
+        V, nr, g = self.views, self.nreg, self.gsize
+        h2, w2 = self.h // self.patch // 2, self.w // self.patch // 2
+        Ks, i_w2c = self._cameras(fxfycxcy, c2w)
         gN = V // g
-        x = x.reshape(gN, g, -1, m.dim2).reshape(gN * g, -1, m.dim2)              # 不改变顺序，只是分组视图
-        info2 = {"num_input_views": V, "attn2": self.p2,
-                 "w2c": i_w2c.reshape(gN, g, 4, 4), "Ks": Ks.reshape(gN, g, 3, 3)}
+        info2 = {"num_input_views": V, "attn2": self.p2, "w2c": i_w2c.reshape(gN, g, 4, 4), "Ks": Ks.reshape(gN, g, 3, 3)}
         for i, blk in enumerate(m.stage2):
-            prope = (i % 2 == 1)
-            if prope:
+            if i % 2 == 1:
                 xg = x.reshape(gN, g, -1, m.dim2).reshape(gN, g * x.shape[1], m.dim2)
                 xg = self.block(blk, xg, 2, True, info2)
                 x = xg.reshape(gN, g, -1, m.dim2).reshape(gN * g, -1, m.dim2)
             else:
                 x = self.block(blk, x, 2, False, info2)
-        s2 = x[:, nr:]                                                             # [V,L2,d2]
-        r = m.resize_block2(x[:, :nr])                                             # [V,nr,d3]
-        h2, w2 = h1 // 2, w1 // 2
+        s2 = x[:, nr:]
+        r = m.resize_block2(x[:, :nr])
         itok = m.merge_block2(s2.permute(0, 2, 1).reshape(V, m.dim2, h2, w2))
-        itok = itok.reshape(V, m.dim3, h2 // 2 * (w2 // 2)).permute(0, 2, 1)
-        x = torch.cat([r, itok], dim=1)                                            # [V,nr+L3,d3]
-        info3 = {"num_input_views": V, "attn3": self.p3, "w2c": i_w2c[None], "Ks": Ks[None]}
-        for i, blk in enumerate(m.stage3):
-            prope = (i % 2 == 1)
-            if prope:
-                x = self.block(blk, x.reshape(1, V * x.shape[1], m.dim3), 3, True, info3).reshape(V, -1, m.dim3)
-            else:
-                x = self.block(blk, x, 3, False, info3)
-        s3 = x[:, nr:]                                                             # [V,L3,d3]
+        itok = itok.reshape(V, m.dim3, (h2 // 2) * (w2 // 2)).permute(0, 2, 1)
+        return torch.cat([r, itok], dim=1), s2
 
-        out = m.dpt_head([s1, s2, s3], [H, W], p)                                  # [V,L1,d3]
-        g_out = m.gaussian_decoder(out)                                            # [V,L1,16*23]
+    def p2_stage3a(self, x, fxfycxcy, c2w):
+        return (self._stage3(x, fxfycxcy, c2w, range(0, 2), strip_reg=False),)
+
+    def p3_stage3b(self, x, fxfycxcy, c2w):
+        return (self._stage3(x, fxfycxcy, c2w, range(2, 4), strip_reg=False),)
+
+    def p3b_stage3c(self, x, fxfycxcy, c2w):
+        return (self._stage3(x, fxfycxcy, c2w, range(4, 6), strip_reg=False),)
+
+    def p3c_stage3d(self, x, fxfycxcy, c2w):
+        return (self._stage3(x, fxfycxcy, c2w, range(6, 8), strip_reg=True),)
+
+    def _dpt_tokens(self, s, h, w, norm):
+        x = norm(s).permute(0, 2, 1).reshape(self.views, self.m.dim3 if s.shape[-1] == self.m.dim3 else s.shape[-1], h, w)
+        return self.m.dpt_head._apply_pos_embed(x, self.w, self.h)
+
+    def p4_dpt_a(self, s2, s3):
+        """三尺度 token → refinenet2 输出 r2out [V,d3,h1,w1]"""
+        d = self.m.dpt_head
+        h1 = self.h // self.patch
+        x2 = self._dpt_tokens(s2, h1 // 2, h1 // 2, d.norm2)
+        x3 = self._dpt_tokens(s3, h1 // 4, h1 // 4, d.norm3)
+        l2, l3 = d.scratch.layer2_rn(x2), d.scratch.layer3_rn(x3)
+        out = d.scratch.refinenet3(l3, size=l2.shape[2:])
+        out = d.scratch.refinenet2(out, l2, size=(h1, h1))  # 原版只借 layer_1_rn 的形状，残差值在 p5 用
+        return (out,)
+
+    def p5_dpt_b_decode(self, r2out, s1, fxfycxcy, c2w):
+        """r2out + s1 → GaussianField 五元组（与整图 forward 尾部一致）"""
+        ae, m = self.ae, self.m
+        d = m.dpt_head
+        V, H, W, p = self.views, self.h, self.w, self.patch
+        h1 = H // p
+        x1 = self._dpt_tokens(s1, h1, h1, d.norm1)
+        l1 = d.scratch.layer1_rn(x1)
+        out = d.scratch.refinenet1(r2out, l1)
+        out = d.scratch.output_conv1(out)
+        out = d._apply_pos_embed(out, W, H)
+        out = out.permute(0, 2, 3, 1).reshape(V, h1 * h1, m.dim3)  # "b c h w -> b (h w) c"
+        g_out = m.gaussian_decoder(out)
         gs = ae.gaussian_side
-        ph, pw, d = gs, gs, g_out.shape[-1] // (gs * gs)
-        # "b (v hh ww) (ph pw d) -> b (v hh ph ww pw) d" 的 ≤4 维等价重排
-        g_out = g_out.reshape(V * h1, w1, ph, pw * d).transpose(1, 2).reshape(V * h1 * ph, w1, pw * d)
-        g_out = g_out.reshape(V, h1 * ph * w1 * pw, d)                            # [V,N,d]
-        depth, off, feat, scale, rot, opa = torch.split(
-            g_out, [1, 2, ae.color_dim, 3, 4, ae.opacity_dim], dim=-1)
-        # 深度 + 偏移 → 世界坐标（复刻 _compute_offset_rays，b=1）
+        ph, pw, dd = gs, gs, g_out.shape[-1] // (gs * gs)
+        g_out = g_out.reshape(V * h1, h1, ph, pw * dd).transpose(1, 2).reshape(V * h1 * ph, h1, pw * dd)
+        g_out = g_out.reshape(V, h1 * ph * h1 * pw, dd)
+        depth, off, feat, scale, rot, opa = torch.split(g_out, [1, 2, ae.color_dim, 3, 4, ae.opacity_dim], dim=-1)
         gh, gw = H // ae.gaussian_stride, W // ae.gaussian_stride
         off_px = (0.5 * ae.gaussian_stride * tanh_(off)).reshape(V, gh * gw, 2)
         ix = self.gix.reshape(V, gh * gw)
         iy = self.giy.reshape(V, gh * gw)
         rx = ((ix + off_px[..., 0] - fxfycxcy[:, 2:3]) / fxfycxcy[:, 0:1])[..., None]
         ry = ((iy + off_px[..., 1] - fxfycxcy[:, 3:4]) / fxfycxcy[:, 1:2])[..., None]
-        ray_d = torch.cat([rx, ry, torch.ones_like(rx)], dim=-1)                  # [V,N,3]
+        ray_d = torch.cat([rx, ry, torch.ones_like(rx)], dim=-1)
         ray_d = l2_normalize(torch.bmm(c2w[:, :3, :3], ray_d.transpose(1, 2)).transpose(1, 2), dim=-1)
         ray_o = c2w[:, None, :3, 3].repeat(1, gh * gw, 1)
         scale = (scale + ae.scale_bias).clamp_max(ae.scale_max)
-        opa = opa + torch.tensor([ae.opacity_bias], device=x.device, dtype=x.dtype)
+        opa = opa + torch.tensor([ae.opacity_bias], device=g_out.device, dtype=g_out.dtype)
         xyz = depth.sigmoid() * ae.max_dist * ray_d + ray_o
-        feat = feat.reshape(V, gh * gw, 3, -1).permute(0, 1, 3, 2)                 # "b n (c d) -> b n d c", c=3
+        feat = feat.reshape(V, gh * gw, 3, -1).permute(0, 1, 3, 2)
         opa = opa.reshape(V, gh * gw, 1, 1)
         return xyz, feat, scale, rot, opa
+
+    def forward(self, image, fxfycxcy, c2w):
+        x1, s1 = self.p0_tokenize_stage1(image, fxfycxcy, c2w)
+        x2, s2 = self.p1_stage2(x1, fxfycxcy, c2w)
+        x3 = self.p3_stage3b(self.p2_stage3a(x2, fxfycxcy, c2w)[0], fxfycxcy, c2w)[0]
+        s3 = self.p3c_stage3d(self.p3b_stage3c(x3, fxfycxcy, c2w)[0], fxfycxcy, c2w)[0]
+        r2 = self.p4_dpt_a(s2, s3)[0]
+        return self.p5_dpt_b_decode(r2, s1, fxfycxcy, c2w)
+
+
+class Part(nn.Module):
+    """把 K9050Appearance 的某一段包成独立可导出模块（持有整个 model 以注册权重）。"""
+
+    def __init__(self, parent: "K9050Appearance", fn):
+        super().__init__()
+        self.parent = parent
+        self.fn = fn
+
+    def forward(self, *args):
+        out = self.fn(*args)
+        return out if isinstance(out, tuple) else (out,)
+
+
+# 6 段定义：(名称, 方法名, 输入名, 输出名, 额外输入来源)
+#   'ext' = 外部输入（image/fxfycxcy/c2w），'p<k>:<j>' = 第 k 段第 j 个输出
+PART_SPECS = [
+    ("p0_tok_s1", "p0_tokenize_stage1", ["image", "fxfycxcy", "c2w"], ["x1", "s1"], None),
+    ("p1_s2", "p1_stage2", ["x1", "fxfycxcy", "c2w"], ["x2", "s2"], None),
+    ("p2_s3a", "p2_stage3a", ["x2", "fxfycxcy", "c2w"], ["x3a"], None),
+    ("p3_s3b", "p3_stage3b", ["x3a", "fxfycxcy", "c2w"], ["x3"], None),
+    ("p3b_s3c", "p3b_stage3c", ["x3", "fxfycxcy", "c2w"], ["x3b"], None),
+    ("p3c_s3d", "p3c_stage3d", ["x3b", "fxfycxcy", "c2w"], ["s3"], None),
+    ("p4_dpt_a", "p4_dpt_a", ["s2", "s3"], ["r2out"], None),
+    ("p5_dpt_b", "p5_dpt_b_decode", ["r2out", "s1", "fxfycxcy", "c2w"], ["xyz", "feature", "scale", "rotation", "opacity"], None),
+]
 
 
 def main() -> None:
@@ -422,6 +557,8 @@ def main() -> None:
     ref = [t.reshape(t.shape[0] * t.shape[1], *t.shape[2:]) if t.dim() > 2 else t for t in ref]
     import src.model.dpt_head as dh
     dh.custom_interpolate = matmul_interpolate  # Resize → 常量插值矩阵 MatMul
+    patch_rmsnorm_fp16_safe()  # RMSNorm 改成 FP16 安全写法（数学等价，参考值已在上面用原版算过）
+    patch_layernorm_fp16_safe()  # LayerNorm 同理（stage3 输入 |x|≈900 时 (x-mean)² 在 FP16 下溢出）
 
     wrap = K9050Appearance(model, R, R, V)
     wrap = wrap.to(dev)
@@ -442,66 +579,115 @@ def main() -> None:
         sys.exit(f"❌ 与原始前向不一致 min cos={worst}")
     log("✅ 与原始 PyTorch 前向对拍通过")
 
-    onnx_path = os.path.join(args.out, f"b005_k9050_v{V}_r{R}.onnx")
-    log(f"导出 ONNX → {onnx_path}")
-    t0 = time.time()
-    torch.onnx.export(wrap, (image[0], fxfycxcy[0], c2w[0]), onnx_path,
-                      input_names=["image", "fxfycxcy", "c2w"],
-                      output_names=["xyz", "feature", "scale", "rotation", "opacity"],
-                      opset_version=args.opset, dynamo=False, do_constant_folding=True)
-    log(f"ONNX 导出完成 {time.time()-t0:.1f}s, {os.path.getsize(onnx_path)/2**20:.1f} MiB")
-
-    # ---- 后处理：折叠 Shape/Where/ConstantOfShape 等常量子图 → 改写 DPT 残留的 Einsum → ORT 复核 ----
+    # ---- 按 PART_SPECS 逐段导出：用真实中间张量作为各段输入，逐段 ORT 对拍 ----
     import onnx
     from onnx import shape_inference
     sys.path.insert(0, os.environ.get("LOOPGS_TOOLCHAIN", "/mnt/d/dataset/测试数据/前馈重建训练结果/LoopGS-BA-ondevice-harmonyos/tools/omc_toolchain"))
     import k9050_legalize as L  # noqa: E402
     m97 = _load("97_legalize_b005_onnx")
-    om = onnx.load(onnx_path)
-    n_before = len(om.graph.node)
-    folded, _ = L.smart_fold_constants(om, tmp_dir=args.out)
-    pruned, _ = L.prune_dead(om)
-    n_tile = expand_to_tile(om)
-    st = m97.rewrite(om.graph)
-    n_rec = rewrite_reciprocal(om.graph)
-    om = shape_inference.infer_shapes(om, check_type=False, strict_mode=False)
-    onnx.save(om, onnx_path)
-    log(f"后处理: 折叠 {folded} 个常量节点, 剪枝 {pruned}, Expand→Tile {n_tile}, Einsum→{dict(st)}, Reciprocal→Div {n_rec}; 节点 {n_before} → {len(om.graph.node)}")
     import onnxruntime as ort
-    feeds = {"image": image[0].cpu().numpy(), "fxfycxcy": fxfycxcy[0].cpu().numpy(), "c2w": c2w[0].cpu().numpy()}
-    o2 = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"]).run(None, feeds)
-    worst = 1.0
-    for n, t, o in zip(["xyz", "feature", "scale", "rotation", "opacity"], out, o2):
-        a, b = t.float().cpu().numpy().ravel(), o.ravel()
-        cos = float((a @ b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
-        worst = min(worst, cos)
-        log(f"  ORT vs torch {n}: cos={cos:.7f} mae={np.abs(a - b).mean():.3e}")
-    if worst < 0.9999:
-        sys.exit(f"❌ ORT 对拍不一致 min cos={worst}")
-    log("✅ 后处理 ONNX 的 ORT 对拍通过")
-    # 留一份测试向量：上机后用同一组输入跑 .omc，与 torch 参考输出比对
-    np.savez(os.path.join(args.out, f"b005_k9050_v{V}_r{R}_ref.npz"),
-             **feeds, **{f"ref_{n}": t.float().cpu().numpy() for n, t in zip(
-                 ["xyz", "feature", "scale", "rotation", "opacity"], out)})
-    log("参考向量已保存 (输入 + torch 输出)")
 
-    # 统计最大维数，确认 ≤4
-    om = shape_inference.infer_shapes(onnx.load(onnx_path), check_type=False, strict_mode=False)
-    ranks = {}
-    for vi in list(om.graph.value_info) + list(om.graph.input) + list(om.graph.output):
-        ranks[vi.name] = len(vi.type.tensor_type.shape.dim)
-    for init in om.graph.initializer:
-        ranks[init.name] = len(init.dims)
-    mx = max(ranks.values())
-    over = sorted(k for k, r in ranks.items() if r > 4)
-    log(f"张量最大维数 = {mx}; >4 维的张量 {len(over)} 个" + (f"，例: {over[:8]}" if over else ""))
-    ops = {}
-    for n in om.graph.node:
-        ops[n.op_type] = ops.get(n.op_type, 0) + 1
-    log(f"算子统计: {dict(sorted(ops.items(), key=lambda kv: -kv[1]))}")
-    with open(os.path.join(args.out, f"k9050_v{V}_r{R}_meta.json"), "w", encoding="utf-8") as f:
-        json.dump({"res": R, "views": V, "max_rank": mx, "ops": ops, "onnx": os.path.basename(onnx_path)}, f, indent=2)
+    ext = {"image": image[0], "fxfycxcy": fxfycxcy[0], "c2w": c2w[0]}
+    produced: dict[str, torch.Tensor] = {}
+    part_meta = []
+    for k, (name, method, in_names, out_names, _) in enumerate(PART_SPECS):
+        part = Part(wrap, getattr(wrap, method))
+        for p in part.parameters():
+            p.requires_grad_(False)
+        ins = [ext[n] if n in ext else produced[n] for n in in_names]
+        with torch.no_grad():
+            t_out = part(*ins)
+        path = os.path.join(args.out, f"b005_k9050_v{V}_r{R}_{name}.onnx")
+        log(f"[{k + 1}/{len(PART_SPECS)}] 导出 {name}: in={[tuple(t.shape) for t in ins]} out={[tuple(t.shape) for t in t_out]}")
+        torch.onnx.export(part, tuple(ins), path, input_names=in_names, output_names=out_names,
+                          opset_version=args.opset, dynamo=False, do_constant_folding=True)
+        om = onnx.load(path)
+        n_before = len(om.graph.node)
+        folded, _ = L.smart_fold_constants(om, tmp_dir=args.out)
+        L.prune_dead(om)
+        n_tile = expand_to_tile(om)
+        st = m97.rewrite(om.graph)
+        n_rec = rewrite_reciprocal(om.graph)
+        om = shape_inference.infer_shapes(om, check_type=False, strict_mode=False)
+        onnx.save(om, path)
+        o2 = ort.InferenceSession(path, providers=["CPUExecutionProvider"]).run(
+            None, {n: t.detach().cpu().numpy() for n, t in zip(in_names, ins)})
+        worst = 1.0
+        for n, t, o in zip(out_names, t_out, o2):
+            a, b = t.float().cpu().numpy().ravel(), o.ravel()
+            cos = float((a @ b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
+            worst = min(worst, cos)
+        if worst < 0.9999:
+            sys.exit(f"❌ {name} ORT 对拍不一致 min cos={worst}")
+        ranks = [len(v.type.tensor_type.shape.dim) for v in list(om.graph.value_info) + list(om.graph.input) + list(om.graph.output)]
+        ranks += [len(i.dims) for i in om.graph.initializer]
+        mx = max(ranks)
+        size_mib = os.path.getsize(path) / 2**20
+        log(f"    节点 {n_before}→{len(om.graph.node)}, fold {folded}, Tile {n_tile}, Einsum {dict(st)}, Recip {n_rec}; "
+            f"ORT cos>={worst:.6f}; max_rank={mx}; fp32 {size_mib:.1f} MiB (fp16 omc 约 {size_mib/2:.0f} MiB)")
+        for n, t in zip(out_names, t_out):
+            produced[n] = t
+        part_meta.append({"name": name, "inputs": in_names, "outputs": out_names,
+                          "in_shapes": [list(t.shape) for t in ins], "out_shapes": [list(t.shape) for t in t_out],
+                          "onnx": os.path.basename(path), "ort_cos": worst, "max_rank": mx, "fp32_mib": size_mib})
+    log(f"✅ {len(PART_SPECS)} 段全部导出并逐段 ORT 对拍通过")
+
+    # ---- DPT 两段按单视角再导一份：DPT/高斯头逐视角独立，V=10 的特征图 [10,1024,32,32] 在手机上分配失败 ----
+    wrap1 = K9050Appearance(model, R, R, 1).to(dev)
+    for p in wrap1.parameters():
+        p.requires_grad_(False)
+    fx1, c2w1 = fxfycxcy[0][:1], c2w[0][:1]
+    for name, method, ins10, out10 in [
+        ("p4_dpt_a_v1", "p4_dpt_a", [produced["s2"], produced["s3"]], None),
+        ("p5_dpt_b_v1", "p5_dpt_b_decode", [produced["r2out"], produced["s1"], fxfycxcy[0], c2w[0]], out),
+    ]:
+        in_names = ["s2", "s3"] if name.startswith("p4") else ["r2out", "s1", "fxfycxcy", "c2w"]
+        part = Part(wrap1, getattr(wrap1, method))
+        v = 3  # 用第 3 个视角做等价性检查
+        ins_v = [(t[v:v + 1] if t.shape[0] == V else t) for t in ins10]
+        with torch.no_grad():
+            t_v = part(*ins_v)
+        if out10 is None:
+            ref_v = [produced["r2out"][v:v + 1]]
+        else:
+            ref_v = [t[v:v + 1] for t in out10]
+        worst = 1.0
+        for a, b in zip(ref_v, t_v):
+            a, b = a.float().reshape(-1), b.float().reshape(-1)
+            worst = min(worst, float((a @ b) / (a.norm() * b.norm() + 1e-12)))
+        if worst < 0.9999:
+            sys.exit(f"❌ {name} 单视角与 10 视角结果不一致 min cos={worst}")
+        path = os.path.join(args.out, f"b005_k9050_v{V}_r{R}_{name}.onnx")
+        torch.onnx.export(part, tuple(ins_v), path, input_names=in_names, output_names=["r2out"] if out10 is None else
+                          ["xyz", "feature", "scale", "rotation", "opacity"], opset_version=args.opset, dynamo=False, do_constant_folding=True)
+        om = onnx.load(path)
+        L.smart_fold_constants(om, tmp_dir=args.out)
+        L.prune_dead(om)
+        expand_to_tile(om)
+        m97.rewrite(om.graph)
+        rewrite_reciprocal(om.graph)
+        om = shape_inference.infer_shapes(om, check_type=False, strict_mode=False)
+        onnx.save(om, path)
+        o2 = ort.InferenceSession(path, providers=["CPUExecutionProvider"]).run(
+            None, {n: t.detach().cpu().numpy() for n, t in zip(in_names, ins_v)})
+        worst = 1.0
+        for t, o in zip(t_v, o2):
+            a, b = t.float().cpu().numpy().ravel(), o.ravel()
+            worst = min(worst, float((a @ b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12)))
+        if worst < 0.9999:
+            sys.exit(f"❌ {name} ORT 对拍不一致 min cos={worst}")
+        log(f"[v1] {name}: in={[list(t.shape) for t in ins_v]} 与 10 视角切片一致 cos>= {worst:.6f}; {os.path.getsize(path)/2**20:.0f} MiB(fp32)")
+        part_meta.append({"name": name, "inputs": in_names, "per_view": True,
+                          "in_shapes": [list(t.shape) for t in ins_v], "onnx": os.path.basename(path)})
+    np.savez(os.path.join(args.out, f"b005_k9050_v{V}_r{R}_ref.npz"),
+             **{k: v.cpu().numpy() for k, v in ext.items()},
+             **{f"ref_{n}": t.float().cpu().numpy() for n, t in zip(["xyz", "feature", "scale", "rotation", "opacity"], out)})
+    log("参考向量已保存 (外部输入 + torch 最终输出)")
+    with open(os.path.join(args.out, f"k9050_v{V}_r{R}_parts.json"), "w", encoding="utf-8") as f:
+        json.dump({"res": R, "views": V, "parts": part_meta}, f, indent=2, ensure_ascii=False)
+    log(f"🎉 Done. 段清单 → k9050_v{V}_r{R}_parts.json")
 
 
 if __name__ == "__main__":
     main()
+
