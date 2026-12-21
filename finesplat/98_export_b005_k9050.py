@@ -47,6 +47,11 @@ def log(msg: str) -> None:
     print(f"[98] {msg}", flush=True)
 
 
+# 调试开关：PRoPE 相机投影在 Kirin 9050 上算错（见 tiled_projmat 注释），置 1 时跨视角注意力退化为纯 RoPE，
+# 先把 8 段链路/耗时/后半段数值跑通。相机输入仍以 ×0 的形式留在图里，保持各段 IO 签名不变。
+DISABLE_PROPE = os.environ.get("B005_DISABLE_PROPE", "0") == "1"
+
+
 def _load(name: str):
     spec = importlib.util.spec_from_file_location(name, os.path.join(SCRIPT_DIR, f"{name}.py"))
     mod = importlib.util.module_from_spec(spec)
@@ -297,6 +302,8 @@ class K9050Prope(nn.Module):
         attn = self.attn
         hd = attn.head_dim
         B, _, L, _ = q.shape
+        if DISABLE_PROPE:
+            viewmats, Ks = None, None
         if viewmats is None:
             cx = (attn.coeffs_x_single_0, attn.coeffs_x_single_1)
             cy = (attn.coeffs_y_single_0, attn.coeffs_y_single_1)
@@ -383,6 +390,8 @@ class K9050Appearance(nn.Module):
         """stage3 若干层；prope 层需要相机。strip_reg=True 时返回去掉 register token 的 patch token。"""
         m = self.m
         V = self.views
+        if DISABLE_PROPE:
+            x = x + c2w[:, :1, :1].sum() * 0.0 + fxfycxcy[:, :1].sum() * 0.0  # 保留输入签名
         Ks, i_w2c = self._cameras(fxfycxcy, c2w)
         info3 = {"num_input_views": V, "attn3": self.p3, "w2c": i_w2c[None], "Ks": Ks[None]}
         for i in layers:
@@ -416,6 +425,8 @@ class K9050Appearance(nn.Module):
         """x1 → (x2 [V,nr+L3,d3], s2 [V,L2,d2])"""
         m = self.m
         V, nr, g = self.views, self.nreg, self.gsize
+        if DISABLE_PROPE:
+            x = x + c2w[:, :1, :1].sum() * 0.0 + fxfycxcy[:, :1].sum() * 0.0  # 保留输入签名
         h2, w2 = self.h // self.patch // 2, self.w // self.patch // 2
         Ks, i_w2c = self._cameras(fxfycxcy, c2w)
         gN = V // g
@@ -484,8 +495,11 @@ class K9050Appearance(nn.Module):
         iy = self.giy.reshape(V, gh * gw)
         rx = ((ix + off_px[..., 0] - fxfycxcy[:, 2:3]) / fxfycxcy[:, 0:1])[..., None]
         ry = ((iy + off_px[..., 1] - fxfycxcy[:, 3:4]) / fxfycxcy[:, 1:2])[..., None]
-        ray_d = torch.cat([rx, ry, torch.ones_like(rx)], dim=-1)
-        ray_d = l2_normalize(torch.bmm(c2w[:, :3, :3], ray_d.transpose(1, 2)).transpose(1, 2), dim=-1)
+        # 不用 Concat 拼射线（真机 executor_concat_nd 报 0x56060020），也不用 bmm：
+        # 直接按列展开 R @ [x,y,1]ᵀ = x·R[:,0] + y·R[:,1] + R[:,2]，全是运行时张量的 Mul+Add
+        R = c2w[:, None, :3, :3]                                                  # [V,1,3,3]
+        ray_d = rx[..., None] * R[:, :, :, 0:1] + ry[..., None] * R[:, :, :, 1:2] + R[:, :, :, 2:3]  # [V,N,3,1]
+        ray_d = l2_normalize(ray_d.squeeze(-1), dim=-1)
         ray_o = c2w[:, None, :3, 3].repeat(1, gh * gw, 1)
         scale = (scale + ae.scale_bias).clamp_max(ae.scale_max)
         opa = opa + torch.tensor([ae.opacity_bias], device=g_out.device, dtype=g_out.dtype)
@@ -575,9 +589,10 @@ def main() -> None:
         cos = float((a @ b) / (a.norm() * b.norm() + 1e-12))
         worst = min(worst, cos)
         log(f"  vs 原始前向 {n}: cos={cos:.7f} max|Δ|={(a - b).abs().max():.3e}")
-    if worst < 0.9999:
+    if worst < 0.9999 and not DISABLE_PROPE:
         sys.exit(f"❌ 与原始前向不一致 min cos={worst}")
-    log("✅ 与原始 PyTorch 前向对拍通过")
+    log("✅ 与原始 PyTorch 前向对拍通过" if not DISABLE_PROPE else
+        f"⚠️ PRoPE 已关闭：与原始前向 min cos={worst:.4f}（预期下降，仅作记录）")
 
     # ---- 按 PART_SPECS 逐段导出：用真实中间张量作为各段输入，逐段 ORT 对拍 ----
     import onnx
@@ -617,7 +632,7 @@ def main() -> None:
             a, b = t.float().cpu().numpy().ravel(), o.ravel()
             cos = float((a @ b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
             worst = min(worst, cos)
-        if worst < 0.9999:
+        if worst < 0.9999 and not DISABLE_PROPE:
             sys.exit(f"❌ {name} ORT 对拍不一致 min cos={worst}")
         ranks = [len(v.type.tensor_type.shape.dim) for v in list(om.graph.value_info) + list(om.graph.input) + list(om.graph.output)]
         ranks += [len(i.dims) for i in om.graph.initializer]
