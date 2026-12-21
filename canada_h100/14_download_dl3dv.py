@@ -48,6 +48,7 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import threading
@@ -72,6 +73,7 @@ KNOWN_RES = {
     "4k": "DL3DV/DL3DV-ALL-4K",
 }
 REPO = DEFAULT_REPO  # 运行时由 --repo 覆盖（单进程 CLI，下载前设定，无需线程同步）
+REPO_TYPE = "dataset"  # HF repo 类型：dataset → /api/datasets/、/datasets/<repo>/resolve/；model → /api/models/、/<repo>/resolve/
 MANIFEST = "_manifest.json"
 CHUNK = 1 << 20  # 1 MiB
 REDIRECT_CODES = (301, 302, 303, 307, 308)
@@ -95,6 +97,9 @@ def default_out_for(repo):
     这块盘是 HDD（~179 MB/s 写），全量写盘不是瓶颈——下载才 30～120 MB/s。
     """
     name = repo.rsplit("/", 1)[-1]
+    if not name.startswith("DL3DV-ALL-"):
+        # 非 DL3DV 的 HF 仓（如 FineSplat_Datasets 的 scannetpp/、hongchi/wildrgbd）统一落 datasets/<name>
+        return f"D:\\dataset\\训练数据\\{name}" if os.name == "nt" else f"/data/sata/00950754/datasets/{name}"
     return f"D:\\dataset\\训练数据\\{name}" if os.name == "nt" else f"/data/sata/00950754/dl3dv/{name}"
 
 
@@ -293,7 +298,7 @@ class HF:
 
     def _tree_page(self, path):
         """列一层目录，处理 Link: rel="next" 分页。返回 (items, pages)。"""
-        url = f"{self.endpoint}/api/datasets/{REPO}/tree/main" + (f"/{path}" if path else "")
+        url = f"{self.endpoint}/api/{REPO_TYPE}s/{REPO}/tree/main" + (f"/{path}" if path else "")
         items, pages = [], 0
         while url:
             data, link = self._get_json(url)
@@ -305,20 +310,20 @@ class HF:
         return items, pages
 
     def api_tree(self):
-        """逐目录列文件。
+        """逐目录列文件（递归到叶子；DL3DV 只有一层分卷目录，其他仓可以任意深）。
 
         用逐目录而不是 ?recursive=true：recursive 会把根目录的目录项混进结果，
         需要额外过滤；逐目录每页 1000 条，语义更干净。两者 size 字段一致。
         """
         files, pages = [], 0
-        top, p = self._tree_page("")
-        pages += p
-        dirs = [it["path"] for it in top if it.get("type") == "directory"]
-        groups = [[it for it in top if it.get("type") == "file"]]
-        for d in dirs:
-            items, p = self._tree_page(quote(d, safe="/"))
+        groups = []
+        pending = [""]
+        while pending:
+            cur = pending.pop(0)
+            items, p = self._tree_page(quote(cur, safe="/") if cur else "")
             pages += p
             groups.append([it for it in items if it.get("type") == "file"])
+            pending.extend(it["path"] for it in items if it.get("type") == "directory")
 
         for group in groups:
             for it in group:
@@ -336,6 +341,8 @@ class HF:
         return files, pages
 
     def resolve_url(self, rel):
+        if REPO_TYPE == "model":
+            return f"{self.endpoint}/{REPO}/resolve/main/{quote(rel, safe='/')}"
         return f"{self.endpoint}/datasets/{REPO}/resolve/main/{quote(rel, safe='/')}"
 
     def stream(self, rel, offset):
@@ -677,6 +684,7 @@ def print_volumes(files):
 
 def main():
     global REPO  # --repo 解析后覆盖，供 HF/清单/下载全链路使用
+    global REPO_TYPE
     setup_stdout()
     p = argparse.ArgumentParser(
         description="DL3DV-ALL 断点续传下载器（480P / 960P / 2K / 4K）",
@@ -688,6 +696,10 @@ def main():
         help=f"数据集：分辨率短名（480P/960P/2K/4K）或完整 repo id（默认 {DEFAULT_REPO}）",
     )
     p.add_argument("--out", help="输出目录（默认按 repo 名推导，各分辨率必须分开）")
+    p.add_argument("--repo-type", choices=["dataset", "model"], default="dataset",
+                   help="HF 仓类型。hongchi/wildrgbd 是 model 仓，要传 --repo-type model")
+    p.add_argument("--include", default="",
+                   help="只下路径匹配该正则的文件（其他仓用，如 'scannetpp/' 或 '^bottle'）")
     p.add_argument("--volumes", nargs="*", help="只下这些分卷，如: 1K 2K 3K")
     p.add_argument("--limit", type=int, help="最多下这么多文件（冒烟用）")
     p.add_argument("--jobs", type=int, default=4, help="并发文件数（默认 4）")
@@ -705,6 +717,7 @@ def main():
     args = p.parse_args()
 
     REPO = resolve_repo(args.repo)
+    REPO_TYPE = args.repo_type
     out = os.path.abspath(args.out or default_out_for(REPO))
     check_out_repo(out, REPO)
 
@@ -725,6 +738,12 @@ def main():
     except (URLError, HTTPError, OSError) as e:
         sys.exit(f"❌ 拉取清单失败: {e}\n   网络不通时可试 --endpoint https://hf-mirror.com 或 --proxy http://127.0.0.1:10808")
 
+    if args.include:
+        rx = re.compile(args.include)
+        files = [f for f in files if rx.search(f["path"])]
+        if not files:
+            sys.exit(f"❌ --include {args.include!r} 没有匹配到任何文件")
+        print(f"[过滤] --include {args.include!r} → {len(files)} 个文件")
     if args.list:
         print_volumes(files)
         return 0

@@ -1030,7 +1030,7 @@ ssh -N -L 6006:localhost:6006 加研H100服务器
 | `12a_sa_train_noslurm.py` | 无 Slurm 的直接 torchrun 启动器（参数检查、真实 DDP 训练、前台日志、续训） |
 | `12a_sa_train_noslurm.sh` | 无 Slurm 入口薄壳；须获节点使用许可，不复制训练逻辑 |
 | `13_rsync_dataset.sh`  | **本机→H100 数据集上传**（WSL 里跑，进度条、断点续传、自动重试）                          |
-| `14_download_dl3dv.py` | **H100 上直接下 DL3DV-ALL 数据集**（480P/960P/2K/4K，HF gated，断点续传 + 进度条，见 6.6） |
+| `14_download_dl3dv.py` | **H100 上直接下 DL3DV-ALL 数据集**（480P/960P/2K/4K，HF gated，断点续传 + 进度条，见 6.6）；`--repo-type model --include <正则>` 可下任意 HF 仓（WildRGB-D、FineSplat_Datasets），见 DATASETS.md |
 | `16_setup_finesplat_env.sh` | **FineSplat 建环境**（-p 到 /data/00950754/envs/finesplat，torch cu126 + nvcc 12.6 + gsplat，见 6.7） |
 | `17_finesplat_train.sh`  | **FineSplat 训练入口**（smoke / start stage2\|e2e / ls / tail / stop，薄壳调 `../finesplat/22_train.sh`） |
 | `17_finesplat_job.bash`  | FineSplat 的 Slurm 作业本体（由 17_finesplat_train.sh 提交，别直接 sbatch）        |
@@ -1045,6 +1045,7 @@ ssh -N -L 6006:localhost:6006 加研H100服务器
 | `STORAGE.md`           | 存储策略详解                                                           |
 | `DATASETS.md`          | **数据集清单**：位置 / 格式 / 数量 / 分辨率 / 位姿内参 / 产出脚本 / 待核实项   |
 | `67_hypersim_download.sh` | **Hypersim 公开 zip → H100**：并行续传 + python 解压，457 场景 ~1.9 TB（见 DATASETS.md §4） |
+| `68_wildrgbd_extract.sh` | **WildRGB-D 分卷 zip 拼接 + python 解压**（节点无 zip/unzip），配合 14 号 `--repo-type model` 下载（见 DATASETS.md §6） |
 | `README.md`            | 本文件                                                              |
 
 ### 已移除的历史作业脚本（2026-12-21 整理）

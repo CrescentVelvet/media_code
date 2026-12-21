@@ -20,7 +20,7 @@
 | UE 渲染数据 91 组 / 417 组 | 人像前馈重建 | ✅ | `/data/sata/00950754/datasets/ue_20261208_91`、`ue_20261214_417` |
 | Hypersim（原始） | E6 深度监督（蓝区） / 几何评测 | ⏳ 已排队：2K 数据就位后自动全量下载（3 场景链路已验证） | `/data/sata/00950754/datasets/hypersim_raw` |
 | ScanNet++（原始） | 计划：训练 | ⏳ **申请审核中**；通过后拿官方下载脚本再写 66 号 | 目标 `/data/sata/00950754/datasets/scannetpp_raw` |
-| WildRGB-D（原始） | 计划：训练 | 📋 待确认官方分发方式与体积 | 目标 `/data/sata/00950754/datasets/wildrgbd_raw` |
+| WildRGB-D（原始） | 计划：训练（物体级 RGB-D 视频，带位姿/深度） | 📋 下载方式已定（14 号 + `--repo-type model`），**未开始**（3.4 TB，待排期） | 目标 `/data/sata/00950754/datasets/wildrgbd` |
 | FineSplat_Datasets `scannetpp/`（官方 test 包） | 计划：ScanNet++ 官方协议评测 | 📋 复用 14 号 + `--include` | 目标 `/data/sata/00950754/datasets/scannetpp` |
 
 ## 1. DL3DV（原始 zip）
@@ -84,11 +84,17 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 转换 | `finesplat/23f_prepare_scannetpp.py`（**待写**）→ 训练格式 `train/<scene>/opencv_cameras.json`，支持 `--preresize`；位姿换算需与官方 DSLR `colmap/images.txt` 对拍 |
 | 评测 | 官方协议用 HF `HwasikJeong/FineSplat_Datasets` 的 `scannetpp/`（`.torch` chunk，iPhone 图，YoNoSplat 索引）——复用 `14_download_dl3dv.py` 加 `--include scannetpp/`（**待改**） |
 
-## 6. WildRGB-D（计划中）
+## 6. WildRGB-D（CVPR 2024，物体级 RGB-D 视频，带位姿与深度）
 
 | 项 | 内容 |
 |---|---|
-| 状态 | 待确认官方分发方式（是否需注册 / 体积 / 目录结构 / 位姿与深度格式）后再定下载脚本编号 |
+| 来源 | **Hugging Face model 仓 `hongchi/wildrgbd`**（非 dataset 仓；14 号要带 `--repo-type model`），公开无需注册；官方下载脚本是 `wget` 分卷 + `zip -F` + `unzip`，节点没有 zip/unzip |
+| 规模 | 46 个类别（bottle、cup、book…car、plane），每类别一个分卷 zip（`.z01 .z02 … .zip`）；共 93 个文件 **3.37 TB**，解压后约 **4 TB**（8.5K 段视频） |
+| 每类别结构 | `<cat>/scenes/scenes_<id>/{rgb/<frame>.png, depth/<frame>.png（uint16，mm，÷1000 得米）, mask?/, metadata（w、h、K）, cam_poses.txt}`；`cam_poses.txt` 每行 `<frame_id> + 展平的 4×4 **OpenCV 约定 c2w**`；类别级 `types.json`（single / multi / hand）、`nvs_list.json`（NVS train/val 划分）、`camera_eval_list.json` |
+| 下载 | `python3 canada_h100/14_download_dl3dv.py --repo hongchi/wildrgbd --repo-type model --out …/wildrgbd/parts --jobs 4 [--include '^bottle']`（已实测清单 93 文件 3.4 TB；`--include` 过滤可用） |
+| 解压 | `68_wildrgbd_extract.sh [cat …]`：按序拼接分卷 → python `zipfile`（含 CRC 校验）→ 核对 `<cat>/scenes` → 删分卷；按类别逐个处理，峰值 ≈ 类别 ×2 |
+| 预计 | 下载 3.37 TB @ ~115 MB/s ≈ 8 h；解压 HDD 写 bound，约 10–15 h。⚠️ 与 2K 转换 / Hypersim 同盘，必须排队 |
+| 状态 | 2026-12-21：14 号已支持 model 仓 + `--include` + 递归列目录（`--list` 实测通过）；68 号已写未实跑；**下载未开始，等排期** |
 
 ## 7. 待核实清单
 
@@ -99,5 +105,5 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 3 | `dl3dv_2k_fs_768` 最终场景数 / 失败数 / 产物总量 | 转换结束后 `ls train | wc -l`、日志末尾 fails、`du -sh` |
 | 4 | UE 两组的 json 字段（位姿约定、内参是否归一化） | 抽一组读 `cameras.json` / `info.json` |
 | 5 | DL3DV-ALL-4K 是否还要下（40 TB，占 sata 一半） | 决策项 |
-| 6 | WildRGB-D 官方下载方式与体积 | 看官网（当前没拿到有效链接） |
+| 6 | WildRGB-D 分卷拼接 + python 解压是否通过 CRC | 先下最小的一个多分卷类别（如 razor）实跑 68 号 |
 | 7 | Hypersim 全量下载耗时与总量 | 67 号跑完后看 `logs/download_*.log` 与 `du -sh` |
