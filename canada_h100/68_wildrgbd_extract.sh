@@ -2,8 +2,8 @@
 # 68 号：WildRGB-D 分卷 zip（.z01 .z02 … .zip）→ 合并 → 解压 → 删分卷。
 #
 # 官方 download.py 用 `zip -F` + `unzip`；节点没有这两个工具（无 sudo），这里用
-# 「按序拼接 + python zipfile」：zip -s 产生的分卷中央目录偏移以归档起点为基准，
-# 按 .z01…zNN、.zip 顺序 cat 成单文件即是合法 zip（官方 zip -F 做的也是这件事）。
+# 68b（按序拼接 + 清掉 zip64 EOCD locator 的多卷标记）+ python zipfile。
+# ⚠️ 直接 cat 不行：locator 里盘号≠0，zipfile 报 "zipfiles that span multiple disks"（razor 实测）。
 #
 # 前置：先用 14 号把分卷下到 $ROOT/parts/：
 #   python3 canada_h100/14_download_dl3dv.py --repo hongchi/wildrgbd --repo-type model \
@@ -31,7 +31,8 @@ for cat in $cats; do
   parts=$(ls "$cat".z[0-9][0-9] "$cat".zip 2>/dev/null | sort)
   log "合并 $cat：$(echo "$parts" | wc -l) 个分卷 → $cat-full.zip"
   rm -f "$cat-full.zip"
-  cat $parts > "$cat-full.zip" || { log "❌ 拼接失败 $cat"; continue; }
+  python3 "$(dirname "$0")/68b_merge_split_zip.py" --out "$cat-full.zip" $parts \
+    || { log "❌ 合并失败 $cat"; rm -f "$cat-full.zip"; continue; }
   t0=$(date +%s)
   if python3 - "$cat-full.zip" "$OUT" "$cat" <<'PY'
 import sys, zipfile, os
