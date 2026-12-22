@@ -62,6 +62,8 @@ def main() -> int:
     ap.add_argument("--lr", default="", help="覆写 training.lr（空=保持源值）")
     ap.add_argument("--warmup", default="", help="覆写 training.warmup（空=保持源值）")
     ap.add_argument("--target-select", default="", help="覆写 data.target_frame_select_type")
+    ap.add_argument("--train-steps", default="", help="覆写 training.train_steps（cosine horizon；E6-2 分段 60K 用。空=保持源值）")
+    ap.add_argument("--depth-w", default="", help="覆写 training.depth_loss_weight（E6 深度监督；空=保持源值）")
     ap.add_argument("--no-perceptual", action="store_true",
                     help="perceptual_loss_weight=0（偏离官方 0.2，报告必须写明）")
     ap.add_argument("--class-name", default="src.commands.exp448_entry.KnownCameraTwoExpert")
@@ -126,6 +128,10 @@ def main() -> int:
     if a.target_select:
         txt = _setk(txt, "target_frame_select_type", f'"{a.target_select}"')
         overridden.append(f"target_frame_select_type={a.target_select}")
+    if a.train_steps:
+        txt = _setk(txt, "train_steps", a.train_steps); overridden.append(f"train_steps={a.train_steps}")
+    if a.depth_w:
+        txt = _setk(txt, "depth_loss_weight", a.depth_w); overridden.append(f"depth_loss_weight={a.depth_w}")
     if a.no_perceptual:
         txt = _setk(txt, "perceptual_loss_weight", "0.0")
         overridden.append("perceptual_loss_weight=0.0（⚠️ 偏离官方 0.2）")

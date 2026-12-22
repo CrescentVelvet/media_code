@@ -1017,6 +1017,66 @@ ssh -N -L 6006:localhost:6006 加研H100服务器
 - ⚠️ 所有脚本默认路径可被 `E8_REPO_2X / E8_PY / E8_BASE / E8_CFG_SRC` 覆盖；路径写法与黄区不同（Slurm +
   `/data/sata/00950754/stage1_e8`），**不要**把黄区 14/15 号拷过来改路径。
 
+## 6.9 E6-2：分两段深度监督（448² / p8 / gpp64）—— 70–73 号
+
+方案：`finesplat/ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md`（v3）。A 段 60K 多源深度学几何 →
+B 段 60K 产品域学外观 + 15% 深度锚。与黄区 E6-1 的区别：**在蓝区 H100 跑**，薄壳全部在本目录，
+不要把 `yellow_hisi_b200/14/15` 号拷过来改路径。
+
+| 复用 | 说明 |
+|---|---|
+| 2Xplat 仓 | `/data/00950754/repos/2Xplat_e8`（60 号已把 8 个补丁全打上，**含 E6 深度监督两个**；gpp 由 yaml 决定，448/gpp64 与 768/gpp16 共用代码）。E8 作业在跑时不要改这个仓 |
+| 训练入口 | `finesplat/13_exp448_train.py` + `13b_build_run_yaml.py`（本次给 13b 加了 `--train-steps` / `--depth-w` 两个可选覆写，默认空 = 行为不变） |
+| 深度模型 | `HISI_B200_ENTRY=depth` → 12d 注册 `DepthSupervisedTwoExpert`（变量名沿用黄区） |
+| 配置源 | `finesplat/configs/stage1/exp448_p8_gpp64_depth_supervision.yaml`（data.depth_mode=on、单侧腐蚀 1 px、max_dist 500、scale_bias −6.9） |
+
+### 执行顺序
+
+```bash
+# 公共变量（每条 sbatch 都要 --export=ALL 带上）
+export E6_2_E3_CKPT=/data/sata/00950754/model/exp448/e3_c80k/<E3 C80K 文件>   # 先 ls 确认文件名
+export E6_2_DATA_LIST_A=</A 段清单（92 号多份合并）>
+export E6_2_DATA_LIST_B=</B 段清单>
+
+# ① 准备 + 门（登录节点，CPU）：复用 60 号补丁/VGG/env，核对深度补丁标记，
+#    为 A/B 各生成门用 yaml 并跑 01g（含清单 depth_path 抽查）
+bash canada_h100/70_e6_2_prepare.sh
+
+# ② A 段冒烟（8 卡，200 步）：12d 自检硬门、s/step、显存、深度/RGB 梯度比（w=1 口径，E6-1 为 1e-4～4e-4）
+sbatch --export=ALL,E6_2_STAGE=A canada_h100/71_e6_2_smoke_job.bash
+# 产出：/data/sata/00950754/stage1_e6_2/smoke_A_b1_<jobid>/run_status_smoke.txt（status=ok）
+
+# ③ A 段正式（8 卡，60K = horizon，每 2000 步一档；到时限自动 RESUME 续提）
+sbatch --export=ALL,E6_2_STAGE=A canada_h100/72_e6_2_formal_job.bash
+# 产物：/data/sata/00950754/stage1_e6_2/formal_A_8gpu_b1/ckpt_formal/ckpt_%016d.pt
+
+# ④ 闸门 1（1 卡）：A 段 ckpt 的 71 号 dist 直方图，对照 E3 C80K（ref 目录放 E3 单档）
+E6_2_REF_CKPT_DIR=/data/sata/00950754/model/exp448/e3_c80k \
+sbatch --export=ALL,E6_2_STAGE=A,E6_2_CKPTS=40000,60000 canada_h100/73_e6_2_monitor_job.bash
+# 判读：输入 dist 分布应明显离开 E3 的坍缩分布；另在 Hypersim test 上跑 23 号几何（test 集就位后）
+
+# ⑤ B 段：冒烟（默认起点 = A 段 60K ckpt）→ 正式
+sbatch --export=ALL,E6_2_STAGE=B canada_h100/71_e6_2_smoke_job.bash
+sbatch --export=ALL,E6_2_STAGE=B canada_h100/72_e6_2_formal_job.bash
+
+# ⑥ 闸门 2：B 段每出一档就跑一次 73 号（B20/40/60K），分布不得向 E3 坍缩分布退
+sbatch --export=ALL,E6_2_STAGE=B,E6_2_CKPTS=20000,40000,60000 canada_h100/73_e6_2_monitor_job.bash
+```
+
+### 要点与坑
+
+- 🔴 `E6_2_STAGE=A|B` 必填：决定清单 / lr（A 1e-5、B 5e-6）/ warmup（2000 / 1000）/ 起点与 OUT_DIR。
+  B 段默认要求 A 段 `run_status_formal.txt` 里 `finished=1`，用中间档要显式 `E6_2_INIT_CKPT`。
+- 🔴 深度补丁缺标记时 70/71/72 直接拒跑：`data.depth_mode=on` 在没补丁的仓里会**静默回退 off**，
+  训练看似正常但深度 loss 永不生效（E6 §13 2026-12-17 P0）。
+- 🔴 `opacity_bias` 锁 4.0、`scale_bias` 锁 −6.9（gpp64 / stride 1 的几何值；E8 的 −5.5137 是 stride 2 的，别混）。
+- ⚠️ 有效 batch = 8 卡 × 1 = 8（E3 为 4 × 2）；不要为用满 80 GB 把 batch 拉到 2。
+- ⚠️ 73 号诊断走 KC 前向（`70_eval_abc_dl3dv.build_model` 只注册 KC / cascade），与 E3 当初的诊断口径一致；
+  深度子类只改 loss 路径，前向同构。
+- ⚠️ 数据清单由 92 号在 H100 上生成（`--part name=list:frac` 多份合并）；深度源清单行需带 `depth_path`，
+  Hypersim / WildRGB-D 的转换产物就位前 A 段可用「Hypersim 退路」配比（方案 §1.1）。
+- ⚠️ 训练期间不要改 `finesplat/13_exp448_train.py`、`12d` 与 yaml；`.bash` 本体由 sbatch 快照。
+
 ## 八、文件清单
 
 | 文件                     | 用途                                                               |
@@ -1042,6 +1102,10 @@ ssh -N -L 6006:localhost:6006 加研H100服务器
 | `63_e8_formal_job.bash`| **E8 正式 120K**（8 卡，96h 一段，自动续提）；收尾 P1/P1b/P3 硬门                        |
 | `64_e8_eval_job.bash`  | **E8 评测**（1 卡）：A'=E3@448、C'=E8@768 两份原生 json（跨分辨率配对待 94 号）              |
 | `65_e8_direct.sh`      | **Slurm 不可用时的 nohup 直跑包装**：`65_e8_direct.sh gate\|smoke\|formal`，脚本本体不改          |
+| `70_e6_2_prepare.sh`   | **E6-2 登录节点准备 + 门**：复用 60 号补丁/VGG/env，核对深度补丁标记，A/B 两段门用 yaml + 01g（见 6.9） |
+| `71_e6_2_smoke_job.bash` | **E6-2 冒烟**（8 卡 200 步，`E6_2_STAGE=A\|B`）：12d 自检硬门、s/step、显存、深度/RGB 梯度比 → `run_status_smoke.txt` |
+| `72_e6_2_formal_job.bash` | **E6-2 正式 60K / 段**（8 卡，`E6_2_STAGE=A\|B`，自动续提）；收尾 P1/P1b/P3 硬门 |
+| `73_e6_2_monitor_job.bash` | **E6-2 几何监控**（1 卡）：71 号 dist 直方图，闸门 1（A vs E3）/ 闸门 2（B 段回塌）共用 |
 | `15_download_bedlam.py` | H100 上直接下 BEDLAM 数据集（同 14 号的断点续传框架）                              |
 | `server_precheck.sh`   | 登录节点只读预检（连接 / 配额 / 工具）                                              |
 | `STORAGE.md`           | 存储策略详解                                                           |
