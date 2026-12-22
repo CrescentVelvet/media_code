@@ -113,8 +113,9 @@ App 内新增 `runB005Recon(modelsDir, filesDir, workDir, sceneDir, sceneName)`�
 → 面积滤波到 256²、内参按 256/504 缩放、位姿按 2Xplat `_normalize_poses_to_input_frame` 归一化（平均相机系 + 单位平移）
 → 8 段链 → 转成 App 的 `GaussianSplat`（f_rest 按 INRIA 62 维布局）→ `scenes/<id>/scene.ply` + `cameras.json`。
 
-手机上两种用法：
-- **重建页**：把「重建引擎」切到 **B005**，点「开始 B005 自训模型重建」。需要先在采集页/一站式完成位姿解算（10 视角）。
+手机上两种用法（本安装包只带 B005 模型，两个页面的「重建引擎」默认都是 B005；切回 LoopGS 会因为没有它的 17 段模型而失败）：
+- **一站式页**：拍一段、松手，位姿解算完成后自动用 B005 重建并进入结果页（「参数配置」里可切换引擎）。
+- **重建页**：先在采集页完成位姿解算（10 视角），再点「开始 B005 自训模型重建」。
 - **自动化**：`pwsh finesplat/103_deploy_b005_hap.ps1 -Target B005_RECON`，自动取最近一个已解算位姿的采集目录重建并切到查看页。
 
 重建后把 `work_tmp/<id>/{frontend_poses.bin,raw/}` 和 `scenes/<id>/` 拉回，用 107 + 108 在 PC 上做 FP32 对照：
