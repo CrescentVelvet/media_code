@@ -57,6 +57,10 @@ fi
 
 # ── 2) omg 编译 8 段（IO 显式 FP32；priority 保持 5，15 会编出坏核）──
 echo "🚀 [101] omg 编译 8 段 → $B005_OMC_DIR"
+# 编译环境未修复（omg 包装脚本无补丁）时先跑 105 号：否则 ascendC 内核库的进程内 Python 起不来
+_omg_wrap="${CANN_HOME:-$HOME/Ascend/cann-9.2.0}/omg/tools/tools_omg/omg"
+[ -f "$_omg_wrap" ] && ! grep -q OMG_FORCE_CANN_LOADER "$_omg_wrap" && bash "$SCRIPT_DIR/105_setup_omg_env.sh"
+unset _omg_wrap
 declare -A IO_ARGS
 for n in $PARTS; do
   f="$B005_ONNX_DIR/${STEM}_${n}.onnx"

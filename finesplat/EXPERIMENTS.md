@@ -2,6 +2,29 @@
 
 按日期倒序。所有数字都标了口径；**没跑过的就写「未跑」，不填估计值**。
 
+## 2026-12-22（下午）· 按同事提示修 omg 编译环境：ascendC 内核库的进程内 Python 已能初始化
+
+**一句话结论：我们的 omg 一直在系统 glibc 2.39 loader 下跑，厂商工具链自带的 ascendC 内核库（TE 融合库
+`libai_npucore_tefusion.so` 进程内 `Py_Initialize` 做算子代码生成）从未初始化成功。按同事的规则修好后
+（CANN 2.35 loader + libpython + 依赖同源），TE 融合库正常工作（fusion pass 日志出现，p1 编译 1.5 s → 8.5 s），
+但 p1 的分区仍是 NPU:5 / CPU:4、产物大小几乎不变——CPU 子图来自我们图里的算子形状限制（「双广播超两维」等），
+不是环境问题；同事的 NPU-only + 原生 FlashAttention 来自他导出图的写法，需要另做。**
+
+修了四件事（`105_setup_omg_env.sh` 可重复执行）：
+1. 官方 `set_ascendc_env.sh` / `omg` 包装脚本在「系统 glibc ≥ 自带 2.35」时把 `/tmp/ld-linux-x86-64-2.35.so.2`
+   指向系统 loader；给包装脚本打补丁 `OMG_FORCE_CANN_LOADER=1` 强制走 CANN loader。
+2. `ascendc_config.json` 指的 `ops/impl/ascendc` 在本工具包里不存在（实际在 `opp/.../ops_legacy/ascendc`），补软链接。
+3. libpython：工具包 Python 代码是 cpython-310，用 conda env `omg` 的 libpython3.10；它的 `libutil.so.1` 必须与
+   glibc 2.35 兼容（系统 2.39 的需要 GLIBC_2.36），取 Ubuntu 22.04 的包。glibc 目录**不能**进 `LD_LIBRARY_PATH`
+   （实测包装脚本的 `chmod`、`sh -c "python -V"` 子进程直接 stack smashing），只通过 RUNPATH 注入到 libpython 副本
+   （放 `ddk/tbe/lib64`）和 `lib-dynload/*.so`（patchelf）。
+4. 包装脚本固定 `LD_LIBRARY_PATH = master/lib64 : ddk/tbe/lib64 : ddk/ascendcpp/lib64`，TE 融合库要求
+   `python3-config` 报告的 lib 目录在其中 → 补丁 `OMG_EXTRA_LD_PATH` 追加 conda env 的 lib（不追加系统目录）。
+
+定位手段：`LD_DEBUG=libs` 看 dlopen libpython 时 `libpthread/libdl` 落到系统 2.39 → `GLIBC_2.36 not found`；
+反汇编 `LaunchDynamicLib` 看 `Python install path … invalid` 的校验分支；调试级日志看 TE 的 Python traceback。
+附带确认：这份 CANN Kit（CANN-Kit-tools 7.0.1.1）的 Python 字节码是 cpython-310，同事说的 libpython 3.8 对应他的 DDK510 版本。
+
 ## 2026-12-22（下午）· 对照同事的 TwinSplat768 fa_v2.omc（单 OMC、原生 FlashAttention）
 
 同事用 DDK510 把同结构（p8 g16，输入 image[10,3,768,768]+fxfycxcy+c2w，输出 xyz/feature/scale/rotation/opacity）

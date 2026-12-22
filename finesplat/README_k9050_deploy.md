@@ -28,6 +28,7 @@ B005 ckpt ──98(WSL, 2Xplat)──▶ 8 段 ONNX(≤4 维) ──omg(CANN Kit
 | [99_probe_b005_npu.py](99_probe_b005_npu.py) | WSL | 从 98 切最小子图做算子探针（定位 NPU 坏核） |
 | [100_build_b005_device_inputs.py](100_build_b005_device_inputs.py) | WSL | 真实场景 → `bundle/b005/` 测试向量 + 参考输出 |
 | [104_probe_projmat.py](104_probe_projmat.py) | WSL | PRoPE 逐算子探针：整层注意力 / 相机矩阵 / SDPA 拆开上机对拍 |
+| [105_setup_omg_env.sh](105_setup_omg_env.sh) | WSL | 修 omg 编译环境（CANN 2.35 loader、ascendC 内核库的 Python 运行时），重装 CANN 后重跑 |
 | [101_compile_b005_omc.sh](101_compile_b005_omc.sh) | WSL | 98 导出 → omg 编译 8 段 → 拷进 bundle + 写 manifest.tsv |
 | [102_localize_b005_device.py](102_localize_b005_device.py) | WSL | 用真机各段 dump 逐段定位算错的段 |
 | [103_deploy_b005_hap.ps1](103_deploy_b005_hap.ps1) | Windows | 打 HAP → 装机 → 自动跑基准 → 取日志 / dump |
@@ -40,9 +41,11 @@ P / P_inv 在 C++ 侧 CPU 构建（NPU 上算 P 会出错，见约束 10）。
 
 1. **WSL（Ubuntu2404）**：conda env `finesplat`（torch 2.8 / onnx / onnxruntime，见 `00a_setup_env.sh`）；
    2Xplat 仓在 `/mnt/c/code/2Xplat`（`TWOXPLAT_REPO` 可覆盖）。
-2. **CANN Kit**（含 omg 编译器）：WSL 内 `~/Ascend/cann-9.2.0`，环境脚本
-   `LoopGS-BA-ondevice-harmonyos/tools/omc_toolchain/omg_env.sh`（机器相关，不入库；它设置 `OMG_BIN`，
-   并把 `ascendc_config.json` 的 priority 设为 5）。
+2. **CANN Kit**（含 omg 编译器）：WSL 内 `~/Ascend/cann-9.2.0`（`Ascend-cann-toolkit_9.2.0` + `CANN-Kit-tools-7.0.1.1` +
+   `kirin9050.run`），conda env `omg`（python 3.10，`pip install patchelf`）。然后跑一次 `bash finesplat/105_setup_omg_env.sh`
+   修编译环境（厂商工具链在 glibc ≥ 2.35 的系统上会用系统 loader，导致 ascendC 内核库的进程内 Python 起不来；
+   105 号打包装脚本补丁、接 ascendC 算子目录、配 libpython，可重复执行）。编译时 source
+   `LoopGS-BA-ondevice-harmonyos/tools/omc_toolchain/omg_env.sh`（机器相关，不入库，101 号会自动 source）。
 3. **App 工程**（ASCII 路径，hvigor 不接受中文）：`C:\code\LoopGS-BA-ondevice-harmonyos`，
    原始副本在 `D:\dataset\测试数据\前馈重建训练结果\LoopGS-BA-ondevice-harmonyos`。
    包名 `com.loopgs.b005bench`，签名在 DevEco 里用开发者账号自动生成（`build-profile.json5`，勿提交）。
@@ -97,6 +100,7 @@ App 里「B005 基准」按钮等同于 `B005_BENCH`；`PROBE` 目标按 `bundle
 | 9 | 单视角形状下按通道广播的 Mul/Div、`Concat` 走 `executor_*` 核报错 | raymap 改 C++ CPU 构建；用 R 列 Mul+Add 构造射线 |
 | 10 | PRoPE 的相机矩阵 P / P_inv（10 相机的 3×3 求逆、SE(3) 求逆、4×4 乘）在 NPU 上算错（cos 0.70 / 0.26）；逐 token 投影本身 4 种写法都对 | `B005_CPU_PROJMATS=1`（默认）：P / P_inv 由 C++ 在 CPU 上算，作为 p1–p3c 的输入 |
 | 11 | bundle 解包按「文件大小相同即跳过」，换内容不换大小的文件（如参考输出）不会更新 | 103 号启动前删除参考文件强制重解 |
+| 12 | omg 必须用 CANN 自带 glibc 2.35 loader 启动；glibc 目录不能进 `LD_LIBRARY_PATH`（包装脚本的子进程会崩），只能通过 RUNPATH 注入；ascendC 内核库需要 cpython-310 的 libpython，其 libutil 要与 glibc 2.35 兼容 | 105 号一键修复，详见脚本头注释 |
 
 ## 产物归档
 
