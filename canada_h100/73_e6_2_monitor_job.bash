@@ -78,4 +78,6 @@ echo
 echo "📋 判读（方案 §5）：把 $DIAG 下各 json 的 dist 分位 / cv 并排——"
 echo "   闸门 1：A 段 vs ref（E3 C80K）输入 dist 分布应明显不同、cv 不再接近坍缩"
 echo "   闸门 2：B20/40/60K 的分布应停留在 A-60K 附近；向 E3 的坍缩分布退 = 几何回塌，提前收手"
+echo "   辅助（不作判据）：同一次前向的 opacity 分布（σ<0.1 占比 / 中位数）可作交叉参考；E3 的 94% 高斯关着是"
+echo "   槽位结构造成的，先在 E6-1 ckpt 上验证它与几何改善是否同向（E6-2 §7.11）"
 echo "🎉 E6_2_MONITOR_DONE 段 $E6_2_STAGE"
