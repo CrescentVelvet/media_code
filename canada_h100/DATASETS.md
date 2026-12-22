@@ -22,6 +22,8 @@
 | ScanNet++（原始） | 计划：训练 | ⏳ **申请审核中**；通过后拿官方下载脚本再写 66 号 | 目标 `/data/sata/00950754/datasets/scannetpp_raw` |
 | WildRGB-D（原始） | 计划：训练（物体级 RGB-D 视频，带位姿/深度） | 📋 下载方式已定（14 号 + `--repo-type model`），**未开始**（3.4 TB，待排期） | 目标 `/data/sata/00950754/datasets/wildrgbd` |
 | MVHumanNet++（原始） | 候选：多视角人体（16 机位、1024²、带 mask/相机/SMPL-X/深度/法线） | 📋 **需先填表 + ModelScope 账号授权**（匿名访问 API 返回 dataset not found）；体积【待授权后查】 | 目标 `/data/sata/00950754/datasets/mvhumannet_pp` |
+| BlendedMVS / + / ++（原始） | 候选：真实场景 MVS，带深度图（Hypersim 之外的真实域几何监督） | ✅ **可直接下**（GitHub Releases，公开，CC BY 4.0） | 目标 `/data/sata/00950754/datasets/blendedmvs` |
+| G-Objaverse 280K（原始） | 候选：物体级 G-buffer 渲染（40 视角、深度/法线/反照率） | ✅ **可直接下**（阿里云 OSS，公开）；6.5 TB，迪拜单流仅 ~5 MB/s，需多流 | 目标 `/data/sata/00950754/datasets/gobjaverse` |
 | FineSplat_Datasets `scannetpp/`（官方 test 包） | 计划：ScanNet++ 官方协议评测 | 📋 复用 14 号 + `--include` | 目标 `/data/sata/00950754/datasets/scannetpp` |
 
 ## 1. DL3DV（原始 zip）
@@ -109,6 +111,27 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 用途匹配 | 对前馈人体/人像重建相关（与 UE 人像、Hypersim 几何监督同类），但时间采样稀（25 帧间隔）只适合跨机位 NVS，不适合时序；进入训练格式需要新转换器（相机约定、mask 背景、深度） |
 | 状态 | 2026-12-22 评估：**可下，但前置是表单 + ModelScope 授权**；体积未核实；下载脚本编号 69（待授权后看到文件清单再写） |
 
+## 6c. BlendedMVS / BlendedMVS+ / BlendedMVS++（YoYo000，真实场景多视角立体）
+
+| 项 | 内容 |
+|---|---|
+| 来源 | **GitHub Releases** `YoYo000/BlendedMVS`（公开、无需注册，CC BY 4.0）。H100 实测单流 ~30 MB/s；分卷为 `.z01…z42 + .zip`（每卷 ~2 GB），合并用 68b |
+| 规模 | BlendedMVS：113 场景（`v1.0.0/BlendedMVS.zip` 281 MB【与 README「low-res 27.5 GB」不符，待核实内容是否含深度】）；BlendedMVS+：508 场景，`v1.0.1` 42 卷 ≈ 81.5 GB（768×576）；BlendedMVS++：`v1.0.2` 42 卷【体积待核实】；高分辨率 2048×1536：`v1.0.3` 四组共 80 卷 ≈ 156 GB；纹理网格 `v1.0.4/dataset_textured_meshes`、补充包 `BlendedMVS_supp` |
+| 结构 | 每场景多视角图 + 对应深度图 + 相机（BlendedMVS 原始格式：`blended_images/`、`rendered_depth_maps/`、`cams/`）；字段约定【待下 1 个场景核实】 |
+| 用途匹配 | 真实拍摄场景 + 融合深度，可做 Hypersim 之外的真实域深度监督 / NVS 训练；分辨率 768×576 正好对 768 档 |
+| 状态 | 2026-12-22 评估：可直接下；脚本编号 69（待写，复用 67 号的并行 curl + 68b 合并） |
+
+## 6d. G-Objaverse 280K（阿里 RichDreamer，物体级 G-buffer 渲染）
+
+| 项 | 内容 |
+|---|---|
+| 来源 | 阿里云 OSS 公开桶 `virutalbuy-public.oss-cn-hangzhou.aliyuncs.com/share/aigc3d/`，无需注册；官方脚本在 `modelscope/richdreamer/dataset/gobjaverse/`（项目页 aigc3d/gobjaverse） |
+| 规模 | 265,232 个物体（索引 `gobjaverse_280k.json`，3.5 MB）；每物体 40 个视角（`campos_512_v4`），每视角 `.json` 相机 + `.png` 渲染 + `_albedo.png` + `_hdr.exr` + `_mr.png` + `_nd.exr`（法线/深度）+ `_ng.exr`；**总量 6.5 TB**；压缩版每物体一个 tar（`objaverse_tar/<id>.tar`，首例 16.8 MB） |
+| 位姿 / 内参 | 每视角 `.json`（约定【待下 1 个物体核实】）；深度在 `_nd.exr`，需 OpenEXR |
+| 用途匹配 | 物体级前馈重建的标准训练源（LRM/GRM 一类），与人像/场景方向不同；按类别可筛（官方 10 类标注，Human-Shape 41,557 个） |
+| 速度 | H100（迪拜）→ 杭州 OSS 单流 ~4.8 MB/s；多流能到多少【待测】；6.5 TB 若 50 MB/s ≈ 1.5 天 |
+| 状态 | 2026-12-22 评估：可直接下；脚本编号 70（待写，并行 curl + 断点 + 按 tar 校验） |
+
 ## 7. 待核实清单
 
 | # | 项 | 怎么核 |
@@ -121,3 +144,5 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 6 | WildRGB-D 分卷拼接 + python 解压是否通过 CRC | 先下最小的一个多分卷类别（如 razor）实跑 68 号 |
 | 7 | Hypersim 全量下载耗时与总量 | 67 号跑完后看 `logs/download_*.log` 与 `du -sh` |
 | 8 | MVHumanNet++ 体积、`camera.npz` 字段约定、ModelScope 从迪拜的下载速度 | 授权后看 ModelScope 文件清单；下 1 个序列探速与读 npz |
+| 9 | BlendedMVS.zip 281 MB 与「low-res 27.5 GB」的差异；BlendedMVS++ 体积；场景目录字段 | 下一组看目录 |
+| 10 | G-Objaverse 多流总带宽；`.json` 相机约定 | 16 流试 100 个 tar；读 1 个 json |
