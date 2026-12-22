@@ -47,9 +47,11 @@ def log(msg: str) -> None:
     print(f"[98] {msg}", flush=True)
 
 
-# 调试开关：PRoPE 相机投影在 Kirin 9050 上算错（见 tiled_projmat 注释），置 1 时跨视角注意力退化为纯 RoPE，
-# 先把 8 段链路/耗时/后半段数值跑通。相机输入仍以 ×0 的形式留在图里，保持各段 IO 签名不变。
+# 调试开关：置 1 时跨视角注意力退化为纯 RoPE（排错/对照用；正常部署用 PRoPE + CPU_PROJMATS）。
 DISABLE_PROPE = os.environ.get("B005_DISABLE_PROPE", "0") == "1"
+# 相机投影矩阵 P / P_inv 改由 CPU 计算、作为分段输入喂给 NPU（104 号探针实测：NPU 上算 P 的几个小矩阵运算出错，
+# 喂正确的 P 后整层 PRoPE 注意力 cos=0.999996）。打开后 p1–p3c 的相机输入从 fxfycxcy/c2w 变成 P/P_inv。
+CPU_PROJMATS = os.environ.get("B005_CPU_PROJMATS", "0") == "1"
 
 
 def _load(name: str):
@@ -195,6 +197,16 @@ def invert_SE3(T):
     return torch.cat([top, bot], dim=2)
 
 
+def proj_mats(Ks, viewmats, image_width, image_height):
+    """PRoPE 的相机投影矩阵（与 K9050Prope.forward 内一致）：Ks [...,3,3]、viewmats [...,4,4]（w2c）→ P、P_inv [...,4,4]。
+    CPU_PROJMATS 模式下由 PC/C++ 侧调用，结果作为分段输入。"""
+    K = build_K(Ks[..., 0, 0] / image_width, Ks[..., 1, 1] / image_height,
+                Ks[..., 0, 2] / image_width - 0.5, Ks[..., 1, 2] / image_height - 0.5)
+    P = torch.matmul(lift_K(K), viewmats)
+    P_inv = torch.matmul(invert_SE3(viewmats), lift_K(invert_K(K)))
+    return P, P_inv
+
+
 def l2_normalize(x, dim):
     # NPU 没有 Rsqrt/Reciprocal(fp32)：用 x / sqrt(Σx²)
     # 但按通道广播的 Div 在真机走 executor_real_div_ch_broadcast_half_nd 会报错，改成乘倒数（Div 的左操作数是标量）
@@ -259,8 +271,8 @@ def plucker_raymap(image, fxfycxcy, c2w, pix_x, pix_y, views):
 def tiled_projmat(feats, matrix):
     """PRoPE 逐相机投影（替代 6 维 einsum "bcij,bncpkj->bncpki"）。
     feats [B,H,L,F]，matrix [B,C,4,4]，L = C·P：out[...,k,i] = Σ_j matrix[i,j]·feats[...,k,j]。
-    不用批量 MatMul：真机实测 [B,L,256,4]@[B,L,4,4] 的 BatchMatMulV2 结果错误（k' 幅值翻倍 → 后续爆炸），
-    改成 4 次 Mul + Add 的逐元素实现（与 LoopGS 文档"消除全图小矩阵 MatMul"一致）。"""
+    104 号探针实测：4D BatchMatMul（f @ mᵀ）、本函数的 Mul+Add、3D 合并 batch 三种写法在真机上都是对的
+（cos 0.999996）；此前"投影算错"其实是输入的相机矩阵 P 在 NPU 上算错，已改为 CPU 侧计算（CPU_PROJMATS）。"""
     B, H, L, Fdim = feats.shape
     C = matrix.shape[1]
     m = matrix.reshape(B, C, 1, 16).repeat(1, 1, L // C, 1).reshape(B, L, 4, 4)  # Tile 代替 Expand
@@ -329,6 +341,13 @@ class K9050Prope(nn.Module):
                     Ks[..., 0, 2] / attn.image_width - 0.5, Ks[..., 1, 2] / attn.image_height - 0.5)
         P = torch.matmul(lift_K(K), viewmats)
         P_inv = torch.matmul(invert_SE3(viewmats), lift_K(invert_K(K)))
+        return self.forward_with_P(q, k, v, P, P_inv)
+
+    def forward_with_P(self, q, k, v, P, P_inv):
+        """PRoPE 注意力，相机投影矩阵 P / P_inv 由调用方给出（可来自 CPU，见 104 号探针：NPU 上算 P 会出错）。"""
+        attn = self.attn
+        hd = attn.head_dim
+        B, _, L, _ = q.shape
         P_T = P.transpose(-1, -2)
 
         def rep(c, n):  # 系数按每相机一份，重复到整段序列
@@ -380,7 +399,10 @@ class K9050Appearance(nn.Module):
             o = manual_sdpa(q, k, v, q_chunk=256)  # 融合 SDPA 核在真机上算错（stage1 cos=0.19），统一用手写 MatMul→Softmax→MatMul
         elif prope:
             fn = info["attn2"] if stage == 2 else info["attn3"]
-            o = fn(q, k, v, viewmats=info["w2c"], Ks=info["Ks"])
+            if "P" in info:
+                o = fn.forward_with_P(q, k, v, info["P"], info["Pinv"])
+            else:
+                o = fn(q, k, v, viewmats=info["w2c"], Ks=info["Ks"])
         else:
             fn = info["attn2"] if stage == 2 else info["attn3"]
             o = fn(q, k, v, viewmats=None, Ks=None)
@@ -406,8 +428,11 @@ class K9050Appearance(nn.Module):
         V = self.views
         if DISABLE_PROPE:
             x = x + c2w[:, :1, :1].sum() * 0.0 + fxfycxcy[:, :1].sum() * 0.0  # 保留输入签名
-        Ks, i_w2c = self._cameras(fxfycxcy, c2w)
-        info3 = {"num_input_views": V, "attn3": self.p3, "w2c": i_w2c[None], "Ks": Ks[None]}
+        if CPU_PROJMATS:  # 两个槽位此时装的是 P / P_inv [1,V,4,4]
+            info3 = {"num_input_views": V, "attn3": self.p3, "P": fxfycxcy, "Pinv": c2w}
+        else:
+            Ks, i_w2c = self._cameras(fxfycxcy, c2w)
+            info3 = {"num_input_views": V, "attn3": self.p3, "w2c": i_w2c[None], "Ks": Ks[None]}
         for i in layers:
             blk = m.stage3[i]
             if i % 2 == 1:
@@ -442,9 +467,12 @@ class K9050Appearance(nn.Module):
         if DISABLE_PROPE:
             x = x + c2w[:, :1, :1].sum() * 0.0 + fxfycxcy[:, :1].sum() * 0.0  # 保留输入签名
         h2, w2 = self.h // self.patch // 2, self.w // self.patch // 2
-        Ks, i_w2c = self._cameras(fxfycxcy, c2w)
         gN = V // g
-        info2 = {"num_input_views": V, "attn2": self.p2, "w2c": i_w2c.reshape(gN, g, 4, 4), "Ks": Ks.reshape(gN, g, 3, 3)}
+        if CPU_PROJMATS:  # 两个槽位此时装的是 P / P_inv [gN,g,4,4]
+            info2 = {"num_input_views": V, "attn2": self.p2, "P": fxfycxcy, "Pinv": c2w}
+        else:
+            Ks, i_w2c = self._cameras(fxfycxcy, c2w)
+            info2 = {"num_input_views": V, "attn2": self.p2, "w2c": i_w2c.reshape(gN, g, 4, 4), "Ks": Ks.reshape(gN, g, 3, 3)}
         for i, blk in enumerate(m.stage2):
             if i % 2 == 1:
                 xg = x.reshape(gN, g, -1, m.dim2).reshape(gN, g * x.shape[1], m.dim2)
@@ -524,11 +552,29 @@ class K9050Appearance(nn.Module):
 
     def forward(self, image, fxfycxcy, c2w):
         x1, s1 = self.p0_tokenize_stage1(image, fxfycxcy, c2w)
-        x2, s2 = self.p1_stage2(x1, fxfycxcy, c2w)
-        x3 = self.p3_stage3b(self.p2_stage3a(x2, fxfycxcy, c2w)[0], fxfycxcy, c2w)[0]
-        s3 = self.p3c_stage3d(self.p3b_stage3c(x3, fxfycxcy, c2w)[0], fxfycxcy, c2w)[0]
+        if CPU_PROJMATS:
+            (P2, Pi2), (P3, Pi3) = self.proj_inputs(fxfycxcy, c2w)
+        else:
+            P2 = Pi2 = P3 = Pi3 = None
+        x2, s2 = self.p1_stage2(x1, P2 if CPU_PROJMATS else fxfycxcy, Pi2 if CPU_PROJMATS else c2w)
+        x3 = self.p3_stage3b(self.p2_stage3a(x2, P3 if CPU_PROJMATS else fxfycxcy, Pi3 if CPU_PROJMATS else c2w)[0],
+                             P3 if CPU_PROJMATS else fxfycxcy, Pi3 if CPU_PROJMATS else c2w)[0]
+        s3 = self.p3c_stage3d(self.p3b_stage3c(x3, P3 if CPU_PROJMATS else fxfycxcy, Pi3 if CPU_PROJMATS else c2w)[0],
+                              P3 if CPU_PROJMATS else fxfycxcy, Pi3 if CPU_PROJMATS else c2w)[0]
         r2 = self.p4_dpt_a(s2, s3)[0]
         return self.p5_dpt_b_decode(r2, s1, fxfycxcy, c2w)
+
+    def proj_inputs(self, fxfycxcy, c2w):
+        """CPU_PROJMATS：由 fxfycxcy/c2w 算出 stage2（分组 [gN,g,4,4]）与 stage3（[1,V,4,4]）的 P / P_inv。"""
+        V, g = self.views, self.gsize
+        Ks, w2c = self._cameras(fxfycxcy, c2w)
+        a2, a3 = self.p2.attn, self.p3.attn
+        assert a2.image_width == self.w and a2.image_height == self.h and a3.image_width == self.w, \
+            f"attention.image_width/height ({a2.image_width}x{a2.image_height}) 与输入分辨率 {self.w} 不一致"
+        gN = V // g
+        P2, Pi2 = proj_mats(Ks.reshape(gN, g, 3, 3), w2c.reshape(gN, g, 4, 4), a2.image_width, a2.image_height)
+        P3, Pi3 = proj_mats(Ks[None], w2c[None], a3.image_width, a3.image_height)
+        return (P2, Pi2), (P3, Pi3)
 
 
 class Part(nn.Module):
@@ -546,13 +592,18 @@ class Part(nn.Module):
 
 # 6 段定义：(名称, 方法名, 输入名, 输出名, 额外输入来源)
 #   'ext' = 外部输入（image/fxfycxcy/c2w），'p<k>:<j>' = 第 k 段第 j 个输出
+def part_cam_inputs(stage: int):
+    """带 PRoPE 的分段相机输入名：CPU_PROJMATS 时为 P/P_inv，否则为 fxfycxcy/c2w。"""
+    return [f"P{stage}", f"Pinv{stage}"] if CPU_PROJMATS else ["fxfycxcy", "c2w"]
+
+
 PART_SPECS = [
     ("p0_tok_s1", "p0_tokenize_stage1", ["image", "fxfycxcy", "c2w"], ["x1", "s1"], None),
-    ("p1_s2", "p1_stage2", ["x1", "fxfycxcy", "c2w"], ["x2", "s2"], None),
-    ("p2_s3a", "p2_stage3a", ["x2", "fxfycxcy", "c2w"], ["x3a"], None),
-    ("p3_s3b", "p3_stage3b", ["x3a", "fxfycxcy", "c2w"], ["x3"], None),
-    ("p3b_s3c", "p3b_stage3c", ["x3", "fxfycxcy", "c2w"], ["x3b"], None),
-    ("p3c_s3d", "p3c_stage3d", ["x3b", "fxfycxcy", "c2w"], ["s3"], None),
+    ("p1_s2", "p1_stage2", ["x1"] + part_cam_inputs(2), ["x2", "s2"], None),
+    ("p2_s3a", "p2_stage3a", ["x2"] + part_cam_inputs(3), ["x3a"], None),
+    ("p3_s3b", "p3_stage3b", ["x3a"] + part_cam_inputs(3), ["x3"], None),
+    ("p3b_s3c", "p3b_stage3c", ["x3"] + part_cam_inputs(3), ["x3b"], None),
+    ("p3c_s3d", "p3c_stage3d", ["x3b"] + part_cam_inputs(3), ["s3"], None),
     ("p4_dpt_a", "p4_dpt_a", ["s2", "s3"], ["r2out"], None),
     ("p5_dpt_b", "p5_dpt_b_decode", ["r2out", "s1", "fxfycxcy", "c2w"], ["xyz", "feature", "scale", "rotation", "opacity"], None),
 ]
@@ -617,6 +668,10 @@ def main() -> None:
     import onnxruntime as ort
 
     ext = {"image": image[0], "fxfycxcy": fxfycxcy[0], "c2w": c2w[0]}
+    if CPU_PROJMATS:
+        (P2, Pi2), (P3, Pi3) = wrap.proj_inputs(fxfycxcy[0], c2w[0])
+        ext.update({"P2": P2, "Pinv2": Pi2, "P3": P3, "Pinv3": Pi3})
+        log(f"CPU_PROJMATS: P2 {tuple(P2.shape)} P3 {tuple(P3.shape)}（相机矩阵由 CPU 计算，NPU 段不再含相机运算）")
     produced: dict[str, torch.Tensor] = {}
     part_meta = []
     for k, (name, method, in_names, out_names, _) in enumerate(PART_SPECS):

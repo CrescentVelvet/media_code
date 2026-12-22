@@ -4,12 +4,12 @@
 # 用法（WSL Ubuntu2404，需 conda env finesplat + CANN Kit omg，见 README_k9050_deploy.md）：
 #   bash finesplat/101_compile_b005_omc.sh                 # 导出 + 编译 + 入 bundle
 #   SKIP_EXPORT=1 bash finesplat/101_compile_b005_omc.sh   # 只重新编译已有 ONNX
-#   B005_DISABLE_PROPE=0 bash finesplat/101_compile_b005_omc.sh   # 打开 PRoPE（⚠ 真机算错，仅用于排错）
+#   B005_DISABLE_PROPE=1 bash finesplat/101_compile_b005_omc.sh   # 退化为纯 RoPE（排错用）
 #
 # 环境变量：
 #   B005_CKPT          checkpoint（默认 B005 6k_20）
 #   B005_RES           分辨率，默认 256
-#   B005_DISABLE_PROPE 1=绕开 PRoPE（默认 1，见 98 号注释）
+#   B005_DISABLE_PROPE 1=绕开 PRoPE 退化为纯 RoPE（默认 0；仅排错用）
 #   B005_VIEWS         视角数，默认 10
 #   B005_ONNX_DIR      ONNX 输出目录，默认 ~/b005_onnx（omg 不接受中文路径，必须在 Linux fs）
 #   B005_OMC_DIR       omc 输出目录，默认 ~/b005_omc_parts
@@ -22,7 +22,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export B005_CKPT="${B005_CKPT:-/mnt/d/dataset/测试数据/前馈重建训练结果/B005-ABLATION_768_P8_GPP16_6k_20k/stage1_768b_p8g16_step_0020000_6k_20.pt}"
 export B005_RES="${B005_RES:-256}"
 export B005_VIEWS="${B005_VIEWS:-10}"
-export B005_DISABLE_PROPE="${B005_DISABLE_PROPE:-1}"
+export B005_DISABLE_PROPE="${B005_DISABLE_PROPE:-0}"
+export B005_CPU_PROJMATS="${B005_CPU_PROJMATS:-1}"   # 1 = PRoPE 相机矩阵由 CPU 算（NPU 上算会错），分段 IO 随之变化
 B005_ONNX_DIR="${B005_ONNX_DIR:-$HOME/b005_onnx}"
 B005_OMC_DIR="${B005_OMC_DIR:-$HOME/b005_omc_parts}"
 B005_APP_DIR="${B005_APP_DIR:-/mnt/c/code/LoopGS-BA-ondevice-harmonyos}"
@@ -87,16 +88,6 @@ export PY
 echo "🚀 [101] 拷进 App bundle $B005_APP_DIR"
 BUNDLE="$B005_APP_DIR/entry/src/main/resources/rawfile/bundle"
 MANIFEST="$BUNDLE/manifest.tsv"
-# 保持原顺序：表头 → 8 段模型 → b005/ 测试向量等其它行
-VER="${STEM}${B005_SUFFIX}_$(date +%m%d%H%M)"
-{
-  echo "# bundleVersion=$VER"
-  for n in $PARTS; do
-    printf 'bundle/models/%s\tmodels/%s\t%s\n' "${STEM}_${n}_omc.omc" "${STEM}_${n}_omc.omc" "$(stat -c %s "$BUNDLE/models/${STEM}_${n}_omc.omc")"
-  done
-  [ -f "$MANIFEST" ] && grep -vE '^#|^bundle/models/' "$MANIFEST" || true
-} > "$MANIFEST.tmp"
-mv "$MANIFEST.tmp" "$MANIFEST"
 for n in $PARTS; do
   src="$B005_OMC_DIR/${STEM}_${n}_omc${B005_SUFFIX}.omc"
   dst="$BUNDLE/models/${STEM}_${n}_omc.omc"
@@ -104,5 +95,15 @@ for n in $PARTS; do
   [ "$(stat -c %s "$src")" = "$(stat -c %s "$dst")" ] || { echo "❌ FAILED: 大小不一致 $n" >&2; exit 1; }
   echo "  ✅ models/${STEM}_${n}_omc.omc $(stat -c %s "$dst")"
 done
+# manifest 必须在拷贝之后写（字节数取自拷好的文件）；保持原顺序：表头 → 8 段模型 → 其它行（探针/测试向量）
+VER="${STEM}${B005_SUFFIX}_$(date +%m%d%H%M)"
+{
+  echo "# bundleVersion=$VER"
+  for n in $PARTS; do
+    printf 'bundle/models/%s\tmodels/%s\t%s\n' "${STEM}_${n}_omc.omc" "${STEM}_${n}_omc.omc" "$(stat -c %s "$BUNDLE/models/${STEM}_${n}_omc.omc")"
+  done
+  [ -f "$MANIFEST" ] && grep -vE "^#|^bundle/models/${STEM}_" "$MANIFEST" || true  # 去掉旧的 8 段行（含历史重复行），保留探针等其它模型行
+} > "$MANIFEST.tmp"
+mv "$MANIFEST.tmp" "$MANIFEST"
 echo "  ✅ manifest: $MANIFEST (bundleVersion=$VER)"
 echo "🎉 Done. 下一步：Windows 侧 pwsh finesplat/103_deploy_b005_hap.ps1 -Target B005_BENCH"

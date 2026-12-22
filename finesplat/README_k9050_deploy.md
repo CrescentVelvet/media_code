@@ -4,16 +4,16 @@
 NPU 上运行，拿端到端耗时并与 PyTorch FP32 对拍。App 壳子复用 LoopGS-BA-ondevice-harmonyos 的
 NNRt 执行器（逐段加载 → 执行 → CPU 中转 → 卸载），模型拆分、导出、编译在本目录 96～103 号脚本。
 
-> 当前状态（2026-12-22）：**256² / 10 视角 / 8 段 RoPE-only 链路真机跑通**，5 个输出与 RoPE-only 参考
-> cos ≥ 0.999；PRoPE（跨视角相机投影注意力）在 NPU 上算错，用 `B005_DISABLE_PROPE=1` 绕开，详见
-> [EXPERIMENTS.md](EXPERIMENTS.md) 2026-12-22 条目。
+> 当前状态（2026-12-22）：**256² / 10 视角 / 8 段、带 PRoPE 的完整模型真机跑通**，5 个输出与 FP32 参考
+> cos 0.9997–0.99998，端到端 8.9 s。PRoPE 的相机投影矩阵 P / P_inv 在 NPU 上会算错，已改为 C++ 在 CPU 上
+> 计算后作为分段输入（`B005_CPU_PROJMATS=1`，默认）。纯 RoPE 对照版 6.9 s。详见 [EXPERIMENTS.md](EXPERIMENTS.md)。
 
 ## 流程
 
 ```
 B005 ckpt ──98(WSL, 2Xplat)──▶ 8 段 ONNX(≤4 维) ──omg(CANN Kit)──▶ 8 段 .omc(各 ≤140 MiB)
                                                                         │
-海思 case ──100(WSL)──▶ 测试向量 b005/*.f32 + RoPE-only 参考 ───────────────┤ bundle/manifest.tsv
+海思 case ──100(WSL)──▶ 测试向量 b005/*.f32 + FP32 参考输出 ──────────────┤ bundle/manifest.tsv
                                                                         ▼
                        103(Windows) hvigor 打 HAP → hdc 装机 → aa start 自动跑 → bench_latest.log
                                                                         │
@@ -27,12 +27,14 @@ B005 ckpt ──98(WSL, 2Xplat)──▶ 8 段 ONNX(≤4 维) ──omg(CANN Kit
 | [98_export_b005_k9050.py](98_export_b005_k9050.py) | WSL | **主导出**：重写前向使张量 ≤4 维，拆 8 段，FP16 安全 Norm/注意力，与 PyTorch 对拍 |
 | [99_probe_b005_npu.py](99_probe_b005_npu.py) | WSL | 从 98 切最小子图做算子探针（定位 NPU 坏核） |
 | [100_build_b005_device_inputs.py](100_build_b005_device_inputs.py) | WSL | 真实场景 → `bundle/b005/` 测试向量 + 参考输出 |
+| [104_probe_projmat.py](104_probe_projmat.py) | WSL | PRoPE 逐算子探针：整层注意力 / 相机矩阵 / SDPA 拆开上机对拍 |
 | [101_compile_b005_omc.sh](101_compile_b005_omc.sh) | WSL | 98 导出 → omg 编译 8 段 → 拷进 bundle + 写 manifest.tsv |
 | [102_localize_b005_device.py](102_localize_b005_device.py) | WSL | 用真机各段 dump 逐段定位算错的段 |
 | [103_deploy_b005_hap.ps1](103_deploy_b005_hap.ps1) | Windows | 打 HAP → 装机 → 自动跑基准 → 取日志 / dump |
 
 8 段划分（256²，10 视角）：p0 单视角 tokenizer+stage1（循环 10 次）→ p1 stage2 → p2/p3/p3b/p3c stage3 四层
-→ p4 DPT 编码（单视角）→ p5 DPT 解码出高斯参数（单视角，循环 10 次）。raymap 在 C++ 侧 CPU 构建。
+→ p4 DPT 编码（单视角）→ p5 DPT 解码出高斯参数（单视角，循环 10 次）。raymap 与 PRoPE 的相机矩阵
+P / P_inv 在 C++ 侧 CPU 构建（NPU 上算 P 会出错，见约束 10）。
 
 ## 首次准备
 
@@ -93,10 +95,12 @@ App 里「B005 基准」按钮等同于 `B005_BENCH`；`PROBE` 目标按 `bundle
 | 7 | 融合 SDPA 核真机算错（cos 0.19） | 手写 `MatMul→Clip→Softmax→MatMul`（`manual_sdpa`） |
 | 8 | 第三方应用 ION 内存配额有限，多段不能同时常驻 | 逐段加载/执行/卸载；stage1 `[10,4,1028,1028]` 超配额 → 单视角循环 |
 | 9 | 单视角形状下按通道广播的 Mul/Div、`Concat` 走 `executor_*` 核报错 | raymap 改 C++ CPU 构建；用 R 列 Mul+Add 构造射线 |
-| 10 | PRoPE 的 `tiled_projmat`（批量 4×4 小矩阵乘）真机结果错误，**未解决** | `B005_DISABLE_PROPE=1` 退化为纯 RoPE |
+| 10 | PRoPE 的相机矩阵 P / P_inv（10 相机的 3×3 求逆、SE(3) 求逆、4×4 乘）在 NPU 上算错（cos 0.70 / 0.26）；逐 token 投影本身 4 种写法都对 | `B005_CPU_PROJMATS=1`（默认）：P / P_inv 由 C++ 在 CPU 上算，作为 p1–p3c 的输入 |
+| 11 | bundle 解包按「文件大小相同即跳过」，换内容不换大小的文件（如参考输出）不会更新 | 103 号启动前删除参考文件强制重解 |
 
 ## 产物归档
 
 `D:\dataset\测试数据\前馈重建训练结果\B005-ABLATION_768_P8_GPP16_6k_20k\k9050_deploy_r256\`：
-`omc_parts_rope/`（最终 8 段 + 编译日志）、`bench_latest_rope8_p0rm.log`（最终基准）、`device_dump/`（各段真机输出）、
+`omc_parts_prope/`（带 PRoPE 的 8 段 + 编译日志）、`bench_latest_prope8.log`（最终基准）、`omc_parts_rope/` +
+`bench_latest_rope8_p0rm.log`（纯 RoPE 对照版）、`device_dump/`（各段真机输出）、`probe_out_pm*/`（PRoPE 探针输出）、
 `b005_k9050_v10_r256.onnx`（529 MB 整图，超鉴权上限，仅作对照）。

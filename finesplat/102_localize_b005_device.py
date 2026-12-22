@@ -50,11 +50,13 @@ def main() -> None:
     ap.add_argument("--views", type=int, default=10)
     ap.add_argument("--repo", default=os.environ.get("TWOXPLAT_REPO", "/mnt/c/code/2Xplat"))
     ap.add_argument("--cfg", default=os.path.join(SCRIPT_DIR, "configs", "stage1", "exp768_p8_gpp16_b005_eval.yaml"))
-    ap.add_argument("--disable-prope", type=int, default=int(os.environ.get("B005_DISABLE_PROPE", "1") == "1"))
+    ap.add_argument("--disable-prope", type=int, default=int(os.environ.get("B005_DISABLE_PROPE", "0") == "1"),
+                    help="1 = RoPE-only 版分段（旧），0 = PRoPE 版（相机矩阵由 CPU 算，对应 98 号 B005_CPU_PROJMATS=1）")
     args = ap.parse_args()
 
     # 必须在 import 98 之前设置：98 在 import 时读取该开关
     os.environ["B005_DISABLE_PROPE"] = str(args.disable_prope)
+    os.environ["B005_CPU_PROJMATS"] = "0" if args.disable_prope else "1"
     sys.path.insert(0, args.repo)
     m98 = _load("98_export_b005_k9050")
     m96 = _load("96_export_b005_onnx")
@@ -74,6 +76,10 @@ def main() -> None:
     d = np.load(os.path.join(args.bundle_b005, "b005_ref.npz"))
     fx = torch.from_numpy(d["fxfycxcy"]).to(dev)
     c2w = torch.from_numpy(d["c2w"]).to(dev)
+    cam2, cam3 = (fx, c2w), (fx, c2w)
+    if not args.disable_prope:
+        (P2, Pi2), (P3, Pi3) = wrap.proj_inputs(fx, c2w)
+        cam2, cam3 = (P2, Pi2), (P3, Pi3)
 
     def ld(name: str, shape) -> torch.Tensor:
         return torch.from_numpy(np.fromfile(os.path.join(args.dump_dir, f"dump_{name}.f32"), np.float32).reshape(shape)).to(dev)
@@ -84,11 +90,11 @@ def main() -> None:
         x3ad, x3d, x3bd = (ld(k, (args.views, t2 + 4, 1024)) for k in ("x3a", "x3", "x3b"))
         s3d = ld("s3", (args.views, t2, 1024))
         r2d = ld("r2out", (args.views, 1024, dpt, dpt))
-        x2, s2 = wrap.p1_stage2(x1d, fx, c2w); _report("p1.s2", s2d, s2); _report("p1.x2", x2d, x2)
-        _report("p2.x3a", x3ad, wrap.p2_stage3a(x2d, fx, c2w)[0])
-        _report("p3.x3", x3d, wrap.p3_stage3b(x3ad, fx, c2w)[0])
-        _report("p3b.x3b", x3bd, wrap.p3b_stage3c(x3d, fx, c2w)[0])
-        _report("p3c.s3", s3d, wrap.p3c_stage3d(x3bd, fx, c2w)[0])
+        x2, s2 = wrap.p1_stage2(x1d, *cam2); _report("p1.s2", s2d, s2); _report("p1.x2", x2d, x2)
+        _report("p2.x3a", x3ad, wrap.p2_stage3a(x2d, *cam3)[0])
+        _report("p3.x3", x3d, wrap.p3_stage3b(x3ad, *cam3)[0])
+        _report("p3b.x3b", x3bd, wrap.p3b_stage3c(x3d, *cam3)[0])
+        _report("p3c.s3", s3d, wrap.p3c_stage3d(x3bd, *cam3)[0])
         _report("p4.r2out", r2d, wrap.p4_dpt_a(s2d, s3d)[0])
         out = wrap.p5_dpt_b_decode(r2d, s1d, fx, c2w)
         shapes = [(args.views, n, 3), (args.views, n, 4, 3), (args.views, n, 3), (args.views, n, 4), (args.views, n, 1, 1)]

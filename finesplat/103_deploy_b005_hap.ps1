@@ -57,6 +57,8 @@ if (-not $SkipInstall) {
 
 Write-Host "🎯 [103] 启动 $Target (warmup=$Warmup times=$Times)"
 & $hdc -t $Serial shell "aa force-stop $Bundle" | Out-Null
+# bundle 解包按"文件大小相同即跳过"，参考输出换内容不换大小时会被跳过 → 先删掉强制重解
+& $hdc -t $Serial shell "rm -f $filesDir/b005/b005_ref_outputs.f32 $filesDir/b005/b005_ref.npz" | Out-Null
 & $hdc -t $Serial shell "aa start -a EntryAbility -b $Bundle --ps autoModel $Target --pi warmup $Warmup --pi times $Times"
 
 $log = Join-Path $OutDir "bench_latest.log"
@@ -69,7 +71,18 @@ do {
     if (((Get-Date) - $t0).TotalSeconds -gt $TimeoutSec) { throw "❌ 超时 ${TimeoutSec}s，未见 [AUTO_DONE]；用 hdc hilog -x | Select-String B005Bench 看现场" }
 } until ($done)
 
-$json = (Get-Content $log | Where-Object { $_ -like '{"ok"*' } | Select-Object -Last 1) | ConvertFrom-Json
+$jsonLine = Get-Content $log | Where-Object { $_ -like '{"ok"*' } | Select-Object -Last 1
+if ($Target -eq "PROBE") {
+    # PROBE 的日志是逐探针的文本行，输出在 files/b005/probe_out/<name>/out_0.bin，由 PC 侧与 ref 比 cos
+    Get-Content $log | Where-Object { $_ -match "PROBE|error|Error" } | Select-Object -Last 12 | ForEach-Object { Write-Host $_ }
+    $po = Join-Path $OutDir "probe_out"
+    & $hdc -t $Serial file recv "$filesDir/b005/probe_out" "$po" | Out-Null
+    Write-Host "✅ probe_out → $po"
+    Write-Host "🎉 Done. 日志: $log"
+    return
+}
+if (-not $jsonLine) { throw "❌ 日志里没有结果 JSON: $log" }
+$json = $jsonLine | ConvertFrom-Json
 if (-not $json.ok) { throw "❌ 真机返回失败: $json" }
 Write-Host "⏱️ runsMs: $($json.runsMs -join ', ')  mean=$($json.meanMs) ms"
 Write-Host "⏱️ lastPartMs(NPU 计算合计 $([math]::Round(($json.lastPartMs | Measure-Object -Sum).Sum)) ms): $($json.lastPartMs -join ', ')"
@@ -81,10 +94,11 @@ if ($FetchDump) {
     $dumpDir = Join-Path $OutDir "device_dump"
     New-Item -ItemType Directory -Force -Path $dumpDir | Out-Null
     Get-ChildItem $dumpDir -Filter "dump_*.f32" | Remove-Item -Force
-    # hdc file recv <目录> 会在目标下再建一层 b005/，把 dump_*.f32 提到 device_dump/ 根（102 号按此路径读）
-    & $hdc -t $Serial file recv "$filesDir/b005" "$dumpDir\_recv" | Out-Null
-    Get-ChildItem "$dumpDir\_recv\b005" -Filter "dump_*.f32" | Move-Item -Destination $dumpDir -Force
-    Remove-Item "$dumpDir\_recv" -Recurse -Force
+    # 逐个拉 dump_*.f32 到 device_dump/ 根（102 号按此路径读）
+    & $hdc -t $Serial shell "ls $filesDir/b005" | ForEach-Object {
+        $f = $_.ToString().Trim()
+        if ($f -like "dump_*.f32") { & $hdc -t $Serial file recv "$filesDir/b005/$f" "$dumpDir\$f" | Out-Null }
+    }
     Write-Host "✅ dump → $dumpDir（下一步：WSL python finesplat/102_localize_b005_device.py --dump-dir ...）"
 }
 Write-Host "🎉 Done. 日志: $log"
