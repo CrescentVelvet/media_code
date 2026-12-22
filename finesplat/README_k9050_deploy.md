@@ -29,6 +29,7 @@ B005 ckpt ──98(WSL, 2Xplat)──▶ 8 段 ONNX(≤4 维) ──omg(CANN Kit
 | [100_build_b005_device_inputs.py](100_build_b005_device_inputs.py) | WSL | 真实场景 → `bundle/b005/` 测试向量 + 参考输出 |
 | [104_probe_projmat.py](104_probe_projmat.py) | WSL | PRoPE 逐算子探针：整层注意力 / 相机矩阵 / SDPA 拆开上机对拍 |
 | [105_setup_omg_env.sh](105_setup_omg_env.sh) | WSL | 修 omg 编译环境（CANN 2.35 loader、ascendC 内核库的 Python 运行时），重装 CANN 后重跑 |
+| [106_probe_fa.py](106_probe_fa.py) | WSL | 原生 FlashAttention 探针：三处注意力的真实 q/k/v，多种图案上机对拍（目前均未触发融合） |
 | [101_compile_b005_omc.sh](101_compile_b005_omc.sh) | WSL | 98 导出 → omg 编译 8 段 → 拷进 bundle + 写 manifest.tsv |
 | [102_localize_b005_device.py](102_localize_b005_device.py) | WSL | 用真机各段 dump 逐段定位算错的段 |
 | [103_deploy_b005_hap.ps1](103_deploy_b005_hap.ps1) | Windows | 打 HAP → 装机 → 自动跑基准 → 取日志 / dump |

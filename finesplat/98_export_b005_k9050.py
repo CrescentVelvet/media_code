@@ -52,6 +52,10 @@ DISABLE_PROPE = os.environ.get("B005_DISABLE_PROPE", "0") == "1"
 # 相机投影矩阵 P / P_inv 改由 CPU 计算、作为分段输入喂给 NPU（104 号探针实测：NPU 上算 P 的几个小矩阵运算出错，
 # 喂正确的 P 后整层 PRoPE 注意力 cos=0.999996）。打开后 p1–p3c 的相机输入从 fxfycxcy/c2w 变成 P/P_inv。
 CPU_PROJMATS = os.environ.get("B005_CPU_PROJMATS", "0") == "1"
+# 原生 FlashAttention：注意力处把 (N,H) 折成 (1,N·H)，用不带 Clip 的 MatMul→Softmax→MatMul 图案让 omg 融合成
+# LmFlashAttentionFp16（同事做法：折叠规避 qN>1 的跨批/头混叠）。融合不依赖 Clip，FA 核内部不物化打分矩阵。
+USE_FA = os.environ.get("B005_FA", "0") == "1"
+FA_FOLD = os.environ.get("B005_FA_FOLD", "1") == "1"   # 0 = 不折叠 (N,H)，用于确认融合是否触发
 
 
 def _load(name: str):
@@ -290,6 +294,15 @@ def manual_sdpa(q, k, v, q_chunk: int = 0):
     softmax 前就溢出成 Inf（真机输出 ±32432）。打分 > 6e4 时 softmax 本就是 one-hot，夹到 ±6e4 误差可忽略。"""
     scale = q.shape[-1] ** -0.5
     L = q.shape[-2]
+    if USE_FA:
+        # SdAttentionBmmFusionPass 的图案：bmm0(q,kᵀ) → Mul(1/√d) → Softmax → bmm1(v)；无 Clip、无分块。
+        # 同事布局：可把 (N,H) 折成 (1,N·H)（B005_FA_FOLD=0 则不折叠，用于确认融合是否触发）
+        N, H, Lq, D = q.shape
+        if FA_FOLD:
+            q, k, v = q.reshape(1, N * H, Lq, D), k.reshape(1, N * H, Lq, D), v.reshape(1, N * H, Lq, D)
+        s = torch.matmul(q, k.transpose(-1, -2)) * scale
+        o = torch.matmul(torch.softmax(s, dim=-1), v)
+        return o.reshape(N, H, Lq, D) if FA_FOLD else o
     if q_chunk and L > q_chunk:
         # 按 query 分块：stage1 的打分矩阵 [10,4,1028,1028] 一次要申请 657 MB 特征图，超过第三方应用 ION 配额；
         # 分块后每块 [10,4,256,1028] 约 21 MB
@@ -654,7 +667,7 @@ def main() -> None:
         cos = float((a @ b) / (a.norm() * b.norm() + 1e-12))
         worst = min(worst, cos)
         log(f"  vs 原始前向 {n}: cos={cos:.7f} max|Δ|={(a - b).abs().max():.3e}")
-    if worst < 0.9999 and not DISABLE_PROPE:
+    if worst < 0.9999 and not DISABLE_PROPE and not USE_FA:  # USE_FA：FP16 注意力在 PC 上会溢出，数值以真机 FA 核为准
         sys.exit(f"❌ 与原始前向不一致 min cos={worst}")
     log("✅ 与原始 PyTorch 前向对拍通过" if not DISABLE_PROPE else
         f"⚠️ PRoPE 已关闭：与原始前向 min cos={worst:.4f}（预期下降，仅作记录）")
@@ -701,7 +714,7 @@ def main() -> None:
             a, b = t.float().cpu().numpy().ravel(), o.ravel()
             cos = float((a @ b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
             worst = min(worst, cos)
-        if worst < 0.9999 and not DISABLE_PROPE:
+        if worst < 0.9999 and not DISABLE_PROPE and not USE_FA:  # USE_FA：FP16 注意力在 PC 上会溢出，数值以真机 FA 核为准
             sys.exit(f"❌ {name} ORT 对拍不一致 min cos={worst}")
         ranks = [len(v.type.tensor_type.shape.dim) for v in list(om.graph.value_info) + list(om.graph.input) + list(om.graph.output)]
         ranks += [len(i.dims) for i in om.graph.initializer]

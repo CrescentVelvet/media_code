@@ -2,6 +2,23 @@
 
 按日期倒序。所有数字都标了口径；**没跑过的就写「未跑」，不填估计值**。
 
+## 2026-12-22（晚）· 原生 FlashAttention 尝试：6 种图案 + 完整分段均未触发融合（待同事的导出片段）
+
+**一句话结论：按同事的布局（(N,H)→(1,N·H) 折叠、无 Clip）和我们从融合库里读出的图案
+（`SdAttentionBmmFusionPass`：bmm0 → Mul(1/√d) → Softmax → bmm1，约束 head_dim∈{32,64}、K%32==0、N≤3968），
+在探针（q/k/v 直接作输入）和完整分段（Linear→Reshape→Transpose 链存在）里各试了多种写法，omg 都没有生成
+`LmFlashAttentionFp16` / `SdAttentionOp1`，分区与产物不变。融合的触发条件还不清楚，需要同事的注意力导出片段
+（算子序列 + 属性）对照。部署仍为已验证的手写 MatMul→Clip→Softmax→MatMul 版本（`B005_FA=0`，默认）。**
+
+试过的写法（106 号，三处真实 q/k/v：stage1 [1,4,1028,64]、stage2 分组 PRoPE [5,8,520,64]、stage3 PRoPE [1,16,680,64]）：
+manual（现有）、fa（折叠+q 预缩放）、fa2（折叠、缩放预折进输入）、fa3（折叠+k 预转置）、fa4（折叠+bmm 后 Mul(1/√d)）、
+fa5（fa4 不折叠）；完整分段：折叠 / 不折叠 × {q 预缩放, bmm 后 Mul} × {FP32, 显式 FP16 Cast}。omc 里均只有
+BatchMatMulV2 + SoftmaxV2。pass 日志只有 `DefinePatterns`，没有 `DoFusion*`。
+
+线索：pass 源码路径 `ascendc_lib/graph_fusion/transformer/sd_attention_batchmatmul_fusion_pass.cpp`，图案输入名
+`bmm0 / mul / mul_1 / add / bmm1`，报错串含「get permute order invalid」「mulWeight size should be 1」「batch must equal」。
+下一步：① 要同事的注意力导出代码/ONNX 片段；② 按 npufix 思路排查 CPU 子图里的 int64/bool 算子（Split/Gather 索引）。
+
 ## 2026-12-22（下午）· 按同事提示修 omg 编译环境：ascendC 内核库的进程内 Python 已能初始化
 
 **一句话结论：我们的 omg 一直在系统 glibc 2.39 loader 下跑，厂商工具链自带的 ascendC 内核库（TE 融合库
