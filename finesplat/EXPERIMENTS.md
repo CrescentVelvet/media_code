@@ -23,6 +23,26 @@
 | **E9-1** | 768² 输出 / 448² 几何分支（p8/gpp64，E3 C80K 冻结）+ 768² 外观分支：特征注入路线（HD-VGGT 式） | `ABLATION_768_DUAL_BRANCH.md` | 高分辨率卷积特征按高斯源像素采样，与 detach 的 token 拼接过零初始化残差头；渲染器不动。3090 实测：E8-1 一步 ≈1.87 s / 主干激活 13.2 GB；E9-1 推算 ≈1.32 s / 4.9 GB，+VGG 缓存 ≈1.10 s。前置诊断（尺度头 768 校准，不编号）→ E9-1；解冻 / opacity 门控为 E9-1 的触发式变体；几何分支 gpp 待 E8-2 结论 | 🟪 方案完成（含 3090 profile 与 WorkBuddy 评审处置），待黄区 profile 与前置诊断 |
 | **E9-2** | 768² 输出 / 逐高斯纹理图：纹理图路线（LGTM 式） | 同上 §1.2 | 投影纹理 + 定制 gsplat 纹理采样；在特征注入之上文献收益仅 ΔLPIPS −0.01 | ⬜ 预留，E9-1 显示纹理仍是瓶颈且目标走向 2K+ 时立项 |
 
+## 2026-12-22 · E6 海思深度图与逐例外推视角对比 PPT（34 例）
+
+**交付：`D:\ppt\20261222-E6深度监督-海思深度图与外推视角渲染对比.pptx`（36 页：封面 + 读图说明 + 34 例）。**
+每例一页：左侧四列、上下两行 B003 / E6，依次为输入视角 0 的预测深度、输入视角 0 渲染、外推左、外推右；
+最右上为相机位姿分布俯视图，右下为输入视角 0 的 GT。深度差与 alpha 图已按评审意见删除，六张图等宽。
+
+**外推相机口径（`hisilicon_bench/74_render_ply_virtual_views.py`）**：海思每例 10 帧全部用于重建，无留出 GT，
+因此外推只比画面、不算 PSNR。逐例用 B003 视角 0 的预测深度估计场景中心；取 10 个输入相机相对中心的水平方位角，
+去掉最大空隙得到输入覆盖范围；左右端点外各扩展输入跨度的 7.5%（总跨度 +15%），保持端点半径/高度并朝向中心。
+接近整圈环绕的 case24（289.1°）/ case31（282.9°）按未覆盖空隙上限封顶，左右各外扩 17.7° / 19.3°。
+
+**合成与出图**：`hisilicon_bench/75_compose_depth_virtual.py` 生成
+`D:\output\results\hisilicon_bench\vis_virtual_range\page_caseN.jpg`；深度面板裁自 73b 的
+`vis_depth_hisi/caseN_v0.png`；相机位姿小图的数据来自 74 号的 `cam_meta.json`（输入/外推方位、位姿归一化坐标）。
+`finesplat/99_build_depth_extrap_ppt.py` 负责套六方 E6 模板生成 PPT。已用 PowerPoint COM 导出 36 页 PNG 自检
+（`D:\ppt\_verify\e6_hisi_depth_extrap\`），34 张案例页主图尺寸一致（12.92 × 6.06 in）。
+
+**限定**：海思深度无米制 GT，外推视角无留出 GT；本 PPT 只用于看两臂结构差异与外推失真形态，定量结论仍以
+Hypersim / DL3DV 评测为准。
+
 ## 2026-12-22（夜）· 同事指导包核对：公开版 omg 不会生成 FlashAttention；App 内 768² 要走 GPU 注意力或主机侧分块
 
 指导包：`D:\dataset\测试数据\前馈重建训练结果\TwinSplat768_FA_v2\kirin9050_ondevice_guidance_kit`（5 问答复 + 5 个参考文件）。
