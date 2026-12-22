@@ -726,6 +726,11 @@ C. **深度梯度挤占外观学习**（证据弱）：E6-pure 域内 PSNR 持�
 | 2 | DET-GS §IV-E | patch size **随机采样**自 [5, 20]，原文：「varying the patch size yields comparable results ... the model is not highly sensitive to this parameter」 | 若日后采纳 C 类，patch size 不必扫参，直接随机化 |
 | 3 | PM-Loss 表 5 / 表 7 | 45.9 万点下 Chamfer **64.1 ms** + Umeyama **0.9 ms** = 65.0 ms/iter；显存 +6.1 GB | B 类成本核算基线。E6 若走对称 Chamfer（双向 min），耗时约翻倍 → ~130 ms/iter |
 
+**B 类（点图 / Chamfer）已立为 E6-3**（2026-12-22）：`ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_3_CHAMFER.md`。
+只搬 PM-Loss 的「3D 最近邻重新匹配」，不引入点图伪真值与 Umeyama；以 E6-2 数据配方为底，唯一变量 =
+匹配方式。三处源码更正见该文 §2（无 target 视角高斯；不解决 sigmoid 低斜率区；细长物体收益相对单侧
+1 px 现状有限）。
+
 **四篇文献共同的盲区（E6 的原创点）**：四篇的 noise model 都是「**深度本身不可信**」（传感器噪声 / 单目估计误差 / 深度图固有跳变）。E6 的成因是「**RGB 与深度两条重采样管线不一致导致的语义错配**」——Hypersim 合成 + 精确 GT + LANCZOS/NEAREST 管线不一致，**这个 noise model 在四篇中均无先例**。A 类判据可借、D 类治本但无人做过消融。建议 §9 加一条开放项：E6 若报出细杆消失，是该 noise model 下的首个实测证据。
 **E 类 · 不重采样（原分辨率训练）**（2026-12-18 峰哥提出，本节新增）：
 
