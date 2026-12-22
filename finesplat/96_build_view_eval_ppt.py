@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""96_build_view_eval_ppt.py — E6 深度监督「输入 / 内插 / 外推视角」渲染收益评测 PPT（本机 Windows，python-pptx）。
+"""96_build_view_eval_ppt.py — E6 深度监督「输入 / 内插 / 外推视角」渲染收益评测 PPT + 海思 34 例三视角点云附页
+（本机 Windows，python-pptx）。
 
 以六方 E6 PPT 为模板：保留封面版式（只换文字），其余页删掉后用同款空白页（白底 + 蓝顶条）新建 8 页。
-配图来自 95 号（figs/），点云示例来自 hisilicon_bench 73d 号。
+正文 8 页配图来自 95 号（figs/）；附页 = 1 页读图说明 + 34 页三视角点云（hisilicon_bench 73d 号，caseN_cloud3.png）。
 
 用法（python-pptx 1.0）：
   python 96_build_view_eval_ppt.py [--template D:/ppt/20261222-海思vsFineSplat六方对比E6.pptx]
       [--fig-dir D:/output/results/finesplat_results/extrap_eval/figs]
-      [--cloud D:/output/results/hisilicon_bench/vis_cloud3_hisi/case6_cloud3.png]
+      [--cloud-dir D:/output/results/hisilicon_bench/vis_cloud3_hisi]
       [--out D:/ppt/20261222-E6深度监督-输入内插外推视角渲染收益.pptx]
 """
 from __future__ import annotations
@@ -188,13 +189,16 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--template", default="D:/ppt/20261222-海思vsFineSplat六方对比E6.pptx")
     ap.add_argument("--fig-dir", default="D:/output/results/finesplat_results/extrap_eval/figs")
-    ap.add_argument("--cloud", default="D:/output/results/hisilicon_bench/vis_cloud3_hisi/case6_cloud3.png")
+    ap.add_argument("--cloud-dir", default="D:/output/results/hisilicon_bench/vis_cloud3_hisi")
     ap.add_argument("--out", default="D:/ppt/20261222-E6深度监督-输入内插外推视角渲染收益.pptx")
     ap.add_argument("--date", default="2026-12-22")
     ap.add_argument("--upto", type=int, default=99, help="调试：只生成到第 N 页（含封面）")
     a = ap.parse_args()
     fig = lambda n: Path(a.fig_dir) / f"fig_{n}.png"
-    for p in (fig("protocol"), fig("self"), fig("interp"), fig("extrap"), fig("floor"), Path(a.cloud)):
+    clouds = {int(re.search(r"case(\d+)", p.stem).group(1)): p for p in Path(a.cloud_dir).glob("*_cloud3.png")}
+    if len(clouds) != 34:
+        raise SystemExit(f"❌ 三视角点云应有 34 张，实得 {len(clouds)}")
+    for p in (fig("protocol"), fig("self"), fig("interp"), fig("extrap"), fig("floor"), clouds[6]):
         if not p.is_file():
             raise SystemExit(f"❌ 缺图 {p}")
     out = Path(a.out)
@@ -346,7 +350,7 @@ def main():
     table(s, 45, 78, [300, 75, 75], rows, row_h=25, size=11)
     tb(s, 45, 258, 450, 40, [("表为 E6-pure D40K 的结果；e6mix2 的 target 深度 MAE −33% 与一致性 −32% 保持。target 视角未被深度监督。", 9, MUTED, False)],
        spacing=1.15)
-    pic(s, a.cloud, 500, 76, 440, 248)
+    pic(s, clouds[6], 500, 76, 440, 248)
     tb(s, 500, 330, 440, 60, [("海思 case6 高斯中心点云（无 GT），上 B003、下 E6。B003 在相机与物体之间有连片的浮点（俯视图的细长条带、左斜侧的扇形），E6 没有这些结构。",
                               9, INK2, False)], spacing=1.15)
     tb(s, 45, 306, 440, 22, [("为什么几何变好而 PSNR 不升", 12.5, INK, True)], spacing=1.0)
@@ -356,7 +360,7 @@ def main():
          "几何变对，捷径带来的分数随之丢失。", 11.5, INK2, False),
         ("3. 外推视角本应由几何决定，但两臂都塌到 10.8 dB，差异被地板压平。", 11.5, INK2, False),
     ], spacing=1.25, space_after=7)
-    footer(s, "来源：E6 方案文档 §7（黄区 23 号：90 号 Hypersim test 31 场景 × 2 窗口，91 号 DL3DV test 20 场景）；点云：hisilicon_bench 73d 号，三视角逐例对比见六方 E6 PPT 附页。")
+    footer(s, "来源：E6 方案文档 §7（黄区 23 号：90 号 Hypersim test 31 场景 × 2 窗口，91 号 DL3DV test 20 场景）；点云：hisilicon_bench 73d 号，34 例三视角点云见本 PPT 附页。")
     notes(s, "表格证明几何真的变好：连未被监督的 target 视角也改善，说明学到的是 3D 一致性。右边点云是同一现象在真实数据上的样子：B003 的浮点在 E6 里消失。"
              "但同一个模型在三种渲染口径上都没有加分，原因见左下三条。")
 
@@ -392,6 +396,36 @@ def main():
     footer(s, "来源：finesplat/EXPERIMENTS.md E 编号索引与 2026-12-22 条目；ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md §7；E6-2 / E6-3 方案文档；E8-1 六方 PPT（2026-12-21）。")
     notes(s, "这是产品定义问题，实验回答不了。两条路的实验侧动作不同：左边继续 E6-2 并以几何 KPI 验收，右边停掉 E6 并把算力给 E8。"
              "无论选哪条，温和外推那一步都值得跑，因为它决定外推结论的可信度。")
+
+    # ── 附：三视角点云读图说明 + 34 例
+    s = blank(prs)
+    title(s, "附：海思 34 例三视角点云，看 E6 对几何结构的改变")
+    tb(s, 45, 80, 450, 400, [
+        ("怎么看", 13, INK, True),
+        ("每例一页，上排 B003（E3 C80K），下排 E6（e6mix2 120K）。三列是同一场景的三个虚拟相机：右斜侧 40°、左斜侧 40°、俯视 65°。",
+         11.5, INK2, False),
+        ("同一列两臂共用相机与色标，颜色是沿该视角光轴的深度（近红远蓝）。红三角是 10 个输入相机，点是不透明度 ≥ 0.1 的高斯中心。",
+         11.5, INK2, False),
+        ("看什么", 13, INK, True),
+        ("相机与物体之间的浮点（B003 的 depth_collapse 表现）：俯视图里的细长条带、斜侧图里贴近相机的扇形。",
+         11.5, INK2, False),
+        ("表面厚度与细长物体：E6 的点云更紧凑、贴合物体轮廓。行标题给了每臂可见高斯数。", 11.5, INK2, False),
+        ("限定", 13, RED, True),
+        ("海思数据没有 GT，这些图说明两臂结构不同，不直接说明谁更正确。正确性证据是第 8 页的 Hypersim 几何指标。",
+         11.5, INK2, False),
+    ], spacing=1.25, space_after=8)
+    pic(s, clouds[6], 520, 80, 400, 225)
+    tb(s, 520, 312, 400, 60, [("示例 case6：B003 俯视图里有一条从相机连到物体的浮点条带，左斜侧是一整片贴近相机的扇形，E6 没有这些结构。", 10, INK2, False)],
+       spacing=1.2)
+    footer(s, "点云：hisilicon_bench/73d_vis_cloud3_hisi.py（只读 PLY 与 cameras_mvp.json，不跑模型）。")
+    notes(s, "先讲读图方式，再用 case6 举例。强调无 GT 的限定。")
+    for k in range(1, 35):
+        s = blank(prs)
+        tb(s, 30, 10, 900, 22,
+           f"附 {k} · case{k} · 三视角高斯中心点云：右斜侧 / 左斜侧 / 俯视 — 上 B003 / 下 E6，"
+           "同一列共用相机与色标，红三角为输入相机；无 GT", 12, INK, True)
+        pic(s, clouds[k], 15, 40, 930, 490)
+        notes(s, f"case{k} 三视角点云。")
 
     prs.save(str(out))
     md = out.with_name(out.stem + "_讲稿.md")
