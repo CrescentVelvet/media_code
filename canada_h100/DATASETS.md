@@ -12,7 +12,8 @@
 
 | 数据集 | 用途 | 状态（2026-12-21） | 位置 |
 |---|---|---|---|
-| DL3DV-ALL-480P / 960P / 2K（原始 zip） | 转换源 | ✅ 各 10581 zip 齐（4K 目录为空） | `/data/sata/00950754/dl3dv/DL3DV-ALL-*` |
+| DL3DV-ALL-480P / 960P / 2K（原始 zip） | 转换源 | ✅ 各 10581 zip 齐 | `/data/sata/00950754/dl3dv/DL3DV-ALL-*` |
+| DL3DV-ALL-4K（原始 zip） | 备用：日后 2K 以上分辨率实验 | 🅿️ **暂缓**（39.9 TiB，下载 ≈4 天、转换 ≈6 天；目录现只有 `_manifest.json`） | 目标 `/data/sata/00950754/dl3dv/DL3DV-ALL-4K` |
 | `dl3dv_480_fs` | 1-a/1-b/MVP 路线训练 | ✅ 10385 train / 134 test | `/data/sata/00950754/dl3dv/dl3dv_480_fs` |
 | `dl3dv_960_fs` | E1–E7（448²）训练 / 评测 | ✅ 10347 train / 134 test | `/data/sata/00950754/dl3dv/dl3dv_960_fs` |
 | `dl3dv_2k_fs_768` | **E8（768²）训练**，预缩产物 | ⏳ 转换中（6979 / 10347） | `/data/sata/00950754/dl3dv/dl3dv_2k_fs_768` |
@@ -33,8 +34,8 @@
 | HF repo | `DL3DV/DL3DV-ALL-480P` | `DL3DV/DL3DV-ALL-960P` | `DL3DV/DL3DV-ALL-2K` | `DL3DV/DL3DV-ALL-4K` |
 | zip 数 | 10581 | 10581 | 10581 | 0（目录只有 `_manifest.json`） |
 | 分卷 | 1K…11K | 同 | 同 | — |
-| 体积 | 755 GiB | 2.8 TiB | 10.3 TiB（11,347 GB） | 约 40 TB【待核实，未下】 |
-| zip 内图像 | `images_8/` 480×270 | `images_4/` 960×540 | `images_2/` 1920×1080 | 【待核实】 |
+| 体积 | 755 GiB | 2.8 TiB | 10.3 TiB（11,347 GB） | **约 39.9 TiB**（14 号 `--list` 实测）；🅿️ **暂缓，等空闲再下** |
+| zip 内图像 | `images_8/` 480×270 | `images_4/` 960×540 | `images_2/` 1920×1080 | `images_1/` 3840×2160【待核实目录名】 |
 | 位姿 / 内参 | `transforms.json`：`transform_matrix`（NeRF/OpenGL 约定）+ `fl_x/fl_y/cx/cy`，声明 `w=3840 h=2160` | 同 | 同；4.8% 场景声明 1920×1080、极少数竖构图，**统一 scale=2.0 即可** | — |
 | 下载 | `14_download_dl3dv.py --repo <480P\|960P\|2K\|4K> --jobs 8`（HF gated，每个 repo 要先在网页 Agree；断点续传靠 `.part` + `_manifest.json`） | | | |
 | 场景集合 | 三档 zip id 完全一致；官方 train 10347、test 140、交集 0 | | | |
@@ -141,7 +142,7 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 2 | `dl3dv_960_fs` test 134 < 官方 140：缺哪 6 个、原因 | 同上 |
 | 3 | `dl3dv_2k_fs_768` 最终场景数 / 失败数 / 产物总量 | 转换结束后 `ls train | wc -l`、日志末尾 fails、`du -sh` |
 | 4 | UE 两组的 json 字段（位姿约定、内参是否归一化） | 抽一组读 `cameras.json` / `info.json` |
-| 5 | DL3DV-ALL-4K 是否还要下（40 TB，占 sata 一半） | 决策项 |
+| 5 | DL3DV-ALL-4K 何时下：2026-12-22 决定**暂缓**，等 Hypersim / WildRGB-D / BlendedMVS / G-Objaverse 落定、盘与带宽空闲时再排期（39.9 TiB；HF 要对 4K repo 单独 Agree；`14 号 --repo 4K --jobs 8` 下载 ≈4 天，预缩转换读 ~4 GB/场景 ≈2K 的 4 倍） | 排期时先 `14 号 --repo 4K --list` 核体积与 Agree 状态 |
 | 6 | WildRGB-D 分卷拼接 + python 解压是否通过 CRC | 先下最小的一个多分卷类别（如 razor）实跑 68 号 |
 | 7 | Hypersim 全量下载耗时与总量 | 67 号跑完后看 `logs/download_*.log` 与 `du -sh` |
 | 8 | MVHumanNet++ 体积、`camera.npz` 字段约定、ModelScope 从迪拜的下载速度 | 授权后看 ModelScope 文件清单；下 1 个序列探速与读 npz |
