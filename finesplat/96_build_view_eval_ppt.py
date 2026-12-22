@@ -141,6 +141,13 @@ def pic(slide, path, x, y, max_w, max_h):
     return slide.shapes.add_picture(str(path), Pt(x), Pt(y), Pt(w * sc), Pt(h * sc))
 
 
+def pic_c(slide, path, y, max_w, max_h):
+    """水平居中放图。"""
+    w, h = Image.open(path).size
+    sc = min(max_w / w, max_h / h)
+    return slide.shapes.add_picture(str(path), Pt((960 - w * sc) / 2), Pt(y), Pt(w * sc), Pt(h * sc))
+
+
 def notes(slide, text):
     """模板的 notes master 没有任何占位符，带备注页的文件会被 PowerPoint 判为损坏（实测 0x80070570）。
     讲稿改为写到 PPT 同目录的 *_讲稿.md。"""
@@ -190,6 +197,8 @@ def main():
     ap.add_argument("--template", default="D:/ppt/20261222-海思vsFineSplat六方对比E6.pptx")
     ap.add_argument("--fig-dir", default="D:/output/results/finesplat_results/extrap_eval/figs")
     ap.add_argument("--cloud-dir", default="D:/output/results/hisilicon_bench/vis_cloud3_hisi")
+    ap.add_argument("--views-dir", default="D:/output/results/finesplat_results/extrap_eval/views_near",
+                    help="97/98 号产物（grid_<key>.jpg + grid_index.json），缺省则不加外推渲染附页")
     ap.add_argument("--out", default="D:/ppt/20261222-E6深度监督-输入内插外推视角渲染收益.pptx")
     ap.add_argument("--date", default="2026-12-22")
     ap.add_argument("--upto", type=int, default=99, help="调试：只生成到第 N 页（含封面）")
@@ -217,7 +226,7 @@ def main():
     set_text(by_id(s0, 274), "")
     nums = by_id(s0, 275)
     nums.left, nums.top, nums.width = Emu(Pt(45)), Emu(Pt(500)), Emu(Pt(870))
-    set_text(nums, "自一致 −1.01 dB | 内插 −0.54 dB | 外推 +0.01 dB | target 深度 MAE −33% | 跨视角一致性 −32%")
+    set_text(nums, "自一致 −1.01 dB | 内插 −0.54 dB | 外推 ≥1.5× +0.01 dB · 1.0–1.3× −0.07 dB | target 深度 MAE −33% | 一致性 −32%")
     notes(s0, "开场：E6 用 GT 深度监督改善几何，这份评测回答一个问题：几何变好之后，输入视角、内插视角和外推视角的渲染 PSNR 有没有跟着变好。"
               "结论先讲：几何指标全面改善，三种渲染口径都没有收益。")
 
@@ -236,7 +245,7 @@ def main():
     cards = [
         ("① 输入视角自一致", "−1.01 dB", "海思 34 例 · 1/34 例 E6 更高", "neg"),
         ("② 内插视角", "−0.54 dB", "DL3DV 119 例 · 0 例 E6 更高", "warn"),
-        ("③ 外推视角", "+0.01 dB", "DL3DV 119 例 · 中位差 ≈ 0", "flat"),
+        ("③ 外推视角", "+0.01 dB", "≥1.5× 半径，119 例；温和外推 1.0–1.3× 为 −0.07 dB", "flat"),
         ("④ target 深度 MAE", "−33%", "Hypersim 有 GT · 未监督视角", "pos"),
         ("⑤ 跨视角一致性", "−32%", "DL3DV test 20 例 · 无 GT", "pos"),
     ]
@@ -249,10 +258,11 @@ def main():
          "没有任何视角的 PSNR 因几何改善而上升。", 13.5, INK2, False),
         ("3. ①②③ 含数据域代价：e6mix2 的训练集一半是合成室内场景 Hypersim。纯 Hypersim 臂 DL3DV −2.60 dB，"
          "混合臂 −1.01 dB，降幅随 Hypersim 占比接近线性变化。", 13.5, INK2, False),
-        ("4. 外推评测两臂都只有 10.8 dB，指标接近地板。1.1–1.4× 的温和外推尚未评测，是最后一个值得做的检查。", 13.5, RED, False),
+        ("4. 1.5× 以外的外推两臂都只有 10.8 dB，指标接近地板。补评的温和外推（1.0–1.3×，134 例，B 15.6 dB）画面可辨认，"
+         "E6 −0.07 dB，仍然不可区分。", 13.5, INK2, False),
     ], spacing=1.3, space_after=12)
-    footer(s, "来源：sixway_e6.csv / sixway_e6_stats.json（海思 34 例，704² 输入视角自一致）；94 号外推评测 extrap_20261222_0717.json"
-              "（蓝区 H100，DL3DV 960P test，448²）；E6 方案文档 §7（黄区 23 号几何评测，Hypersim test 31 场景 × 2 窗口）。")
+    footer(s, "来源：sixway_e6.csv / sixway_e6_stats.json（海思 34 例，704² 输入视角自一致）；94 号外推评测 extrap_20261222_0717.json 与 "
+              "extrap_band_10_13.json（蓝区 H100，DL3DV 960P test，448²）；E6 方案文档 §7（黄区 23 号几何评测，Hypersim test 31 场景 × 2 窗口）。")
     notes(s, "先讲右边两张绿卡：几何确实变好。再讲前三张卡：三类渲染口径都没有收益。第 3 条是归因限定：渲染差值里混着数据域代价。"
              "第 4 条是外推评测本身的限定，下一页开始逐项展开。")
 
@@ -314,9 +324,19 @@ def main():
     if a.upto == 6:
         save(); return
 
+    # ── 6b 温和外推
+    s = blank(prs)
+    title(s, "温和外推（1.0–1.3×）：画面可辨认，两臂仍然一致")
+    pic(s, fig("extrap_mild"), 45, 76, 870, 420)
+    footer(s, "外推目标限制在到输入质心 1.0–1.3× 输入半径的帧（均值 1.14×），每场景随机 10 帧，134 例全部可评。"
+              "B 15.61 vs E6 15.54 dB（−0.07，中位 −0.125），118/134 例差值在 ±0.5 dB 内，8 例 E6 高出 0.5 dB 以上、8 例低 0.5 dB 以上。"
+              "来源：94 号 --extrap-ratio 1.0 --extrap-max-ratio 1.3，extrap_band_10_13.json。")
+    notes(s, "这是对「外推指标接近地板」这条限定的回应：把外推距离压到包围圈外侧 30% 以内，PSNR 从 10.8 升到 15.6 dB，"
+             "画面已经能认出场景，两臂的差值仍然集中在 0 附近。")
+
     # ── 7 地板
     s = blank(prs)
-    title(s, "外推指标接近地板：119 例中 86 例的 B 低于 12 dB")
+    title(s, "1.5× 以外的外推指标接近地板：119 例中 86 例的 B 低于 12 dB")
     pic(s, fig("floor"), 45, 76, 870, 312)
     bins = [("1.5–2.0× · 50 例", "+0.06 dB"), ("2–3× · 54 例", "−0.03 dB"), ("3–5× · 15 例", "−0.01 dB")]
     for i, (lab, val) in enumerate(bins):
@@ -325,8 +345,8 @@ def main():
         ("内插 25.9 dB，外推 10.8 dB。10 个输入视角对 2 倍半径以外的外推本身就极难，两臂都塌到同一水平，几何差异被压平。", 10, INK2, False),
     ], spacing=1.15)
     tb(s, 45, 462, 870, 44, [
-        ("待做检查：用 --extrap-ratio 1.1 复跑温和外推（约 25 分钟），确认 1.1–1.4× 区间是否仍不可区分。"
-         "这一步决定「外推持平」能否作为否定几何渲染价值的证据。", 10.5, RED, False),
+        ("温和外推已补评（上一页）：指标脱离地板后两臂仍不可区分，所以「外推持平」不能只归因于地板效应。"
+         "随外推距离从 1.1× 增加到 2× 以上，两臂的 PSNR 同步下滑，差值始终在 0 附近。", 10.5, INK2, False),
     ], spacing=1.15)
     footer(s, "按外推距离分组的配对差（E6 − B）：左三张卡。来源：94 号外推评测 JSON；E6 方案文档 §7「外推视角评测」。")
     notes(s, "两臂的直方图几乎重合，大部分场景在 10–12 dB。这个口径的区分力有限，所以外推持平不能直接读成「几何对外推无用」，"
@@ -358,7 +378,7 @@ def main():
         ("1. 自一致与内插视角的基线小，深度错了像素也几乎不动，PSNR 对几何不敏感。", 11.5, INK2, False),
         ("2. RGB-only 训练可以用相机前的半透明高斯复现视角相关效果（depth_collapse，即右图 B003 的浮点）。深度监督堵住这条捷径，"
          "几何变对，捷径带来的分数随之丢失。", 11.5, INK2, False),
-        ("3. 外推视角本应由几何决定，但两臂都塌到 10.8 dB，差异被地板压平。", 11.5, INK2, False),
+        ("3. 外推视角本应由几何决定。1.5× 以外两臂都塌到 10.8 dB；紧贴包围圈的温和外推（15.6 dB）也不分高下。", 11.5, INK2, False),
     ], spacing=1.25, space_after=7)
     footer(s, "来源：E6 方案文档 §7（黄区 23 号：90 号 Hypersim test 31 场景 × 2 窗口，91 号 DL3DV test 20 场景）；点云：hisilicon_bench 73d 号，34 例三视角点云见本 PPT 附页。")
     notes(s, "表格证明几何真的变好：连未被监督的 target 视角也改善，说明学到的是 3D 一致性。右边点云是同一现象在真实数据上的样子：B003 的浮点在 E6 里消失。"
@@ -389,7 +409,7 @@ def main():
         tb(s, x + 16, 150, 393, 120, [(t, 11.5, INK2, False) for t in items], spacing=1.2, space_after=6)
     tb(s, 45, 298, 870, 22, [("实验侧还能补的一步", 12.5, INK, True)], spacing=1.0)
     tb(s, 45, 326, 870, 120, [
-        ("1.1× 温和外推（蓝区，约 25 分钟）：排除「外推指标接近地板」这一限定，其余评测不必再补。", 12, INK2, False),
+        ("温和外推已补评（1.0–1.3×，134 例，−0.07 dB），外推这条线可以收口。", 12, INK2, False),
         ("E6-pure 的外推评测可以把数据域代价与几何收益分开，但该 ckpt 只在黄区，需手动执行。", 12, INK2, False),
         ("17 号 self / heldout 拆分同样待黄区执行，可进一步区分数据域偏移与自一致口径的影响。", 12, INK2, False),
     ], spacing=1.2, space_after=8)
@@ -397,9 +417,40 @@ def main():
     notes(s, "这是产品定义问题，实验回答不了。两条路的实验侧动作不同：左边继续 E6-2 并以几何 KPI 验收，右边停掉 E6 并把算力给 E8。"
              "无论选哪条，温和外推那一步都值得跑，因为它决定外推结论的可信度。")
 
-    # ── 附：三视角点云读图说明 + 34 例
+    # ── 附 A：外推视角渲染对比（97/98 号）
+    views_dir = Path(a.views_dir)
+    gidx_p = views_dir / "grid_index.json"
+    if gidx_p.is_file():
+        import json
+        gidx = json.load(open(gidx_p, encoding="utf-8"))
+        s = blank(prs)
+        title(s, "附 A：外推视角渲染对比（紧贴输入包围圈），13 例的 GT / B / E6")
+        tb(s, 45, 80, 870, 60, [
+            ("每例一页：行 = GT、B（E3 C80K）、E6（e6mix2 120K）；列 = 1 个内插目标 + 3 个外推目标。外推帧取输入包围圈外最近的 10% 候选里均匀三帧（距离 1.0–1.3× 半径），"
+             "这是画面还能辨认的最温和外推；1.5× 以外的帧两臂都只剩一团平均色，没有放进对比图。"
+             "格下标 PSNR，E6 行括号里是与 B 的差；列标题的距离 = 该帧到输入相机质心的距离 / 输入半径，页标题的 PSNR 是本页 3 个外推帧的均值。", 11.5, INK2, False),
+        ], spacing=1.25)
+        keys = sorted(gidx, key=lambda k: -gidx[k]["extrap_B"])
+        grid = lambda k: next(p for e in (".png", ".jpg") if (p := views_dir / f"grid_{k}{e}").is_file())
+        pic_c(s, grid(keys[0]), 146, 870, 330)
+        tb(s, 45, 494, 870, 16, [("13 例按 B 的外推 PSNR 从高到低排列。448² 渲染；两臂的画面几乎逐像素相同，包括同样的涂抹和拖影。", 9.5, MUTED, False)],
+           spacing=1.0)
+        notes(s, "先说明读图方式。13 例覆盖 B 外推 PSNR 5.6–12.9 dB，含离群例。")
+        for n, k in enumerate(keys, start=1):
+            g = gidx[k]
+            s = blank(prs)
+            tb(s, 30, 10, 900, 22,
+               f"附 A-{n} · {k[:8]} · 外推 PSNR：B {g['extrap_B']:.2f} / E6 {g['extrap_E6']:.2f}"
+               f"（{g['extrap_E6'] - g['extrap_B']:+.2f}）· 外推距离 {g['ratio'][0]:.1f}–{g['ratio'][1]:.1f}× · "
+               f"内插 B {g['interp_B']:.2f} / E6 {g['interp_E6']:.2f}", 12, INK, True)
+            pic_c(s, grid(k), 38, 930, 495)
+            notes(s, f"外推渲染对比 {k}。")
+    elif a.views_dir:
+        print(f"⚠️ 未找到 {gidx_p}，跳过外推渲染附页")
+
+    # ── 附 B：三视角点云读图说明 + 34 例
     s = blank(prs)
-    title(s, "附：海思 34 例三视角点云，看 E6 对几何结构的改变")
+    title(s, "附 B：海思 34 例三视角点云，看 E6 对几何结构的改变")
     tb(s, 45, 80, 450, 400, [
         ("怎么看", 13, INK, True),
         ("每例一页，上排 B003（E3 C80K），下排 E6（e6mix2 120K）。三列是同一场景的三个虚拟相机：右斜侧 40°、左斜侧 40°、俯视 65°。",
@@ -422,7 +473,7 @@ def main():
     for k in range(1, 35):
         s = blank(prs)
         tb(s, 30, 10, 900, 22,
-           f"附 {k} · case{k} · 三视角高斯中心点云：右斜侧 / 左斜侧 / 俯视 — 上 B003 / 下 E6，"
+           f"附 B-{k} · case{k} · 三视角高斯中心点云：右斜侧 / 左斜侧 / 俯视 — 上 B003 / 下 E6，"
            "同一列共用相机与色标，红三角为输入相机；无 GT", 12, INK, True)
         pic(s, clouds[k], 15, 40, 930, 490)
         notes(s, f"case{k} 三视角点云。")

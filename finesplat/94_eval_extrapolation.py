@@ -50,6 +50,8 @@ def main():
     ap.add_argument("--cfg", default=os.path.join(_FS, "configs/stage1/exp448_p8_gpp64_2xplat.yaml"))
     ap.add_argument("--window", type=int, default=60, help="输入窗口帧数（轨迹前段）")
     ap.add_argument("--extrap-ratio", type=float, default=1.5, help="外推：到输入质心距离 / 输入半径 的阈值")
+    ap.add_argument("--extrap-max-ratio", type=float, default=0.0,
+                    help="外推距离上限（>0 生效）：只用 (ratio, max_ratio] 区间内的帧，做「温和外推」分段评测")
     ap.add_argument("--num-input", type=int, default=10)
     ap.add_argument("--num-target", type=int, default=10)
     ap.add_argument("--res", type=int, default=448)
@@ -92,7 +94,8 @@ def main():
         r_in = float(np.linalg.norm(t_in, axis=1).max()) * scale
         P_all = cam_positions(frames, list(range(n)))
         d_all = np.linalg.norm((P_all - c) * scale, axis=1)
-        extrap_cand = np.where(d_all > args.extrap_ratio * r_in)[0]
+        hi = args.extrap_max_ratio if args.extrap_max_ratio > 0 else np.inf
+        extrap_cand = np.where((d_all > args.extrap_ratio * r_in) & (d_all <= hi * r_in))[0]
         interp_cand = np.array([i for i in win if i not in set(inp)])
         if len(extrap_cand) < 3:
             log(f"  ⚭ {os.path.basename(sj)} 外推候选仅 {len(extrap_cand)} 帧（运动太小），跳过")
@@ -105,6 +108,7 @@ def main():
         f"{np.median([s[5] for s in splits]):.2f}")
 
     result = {"scenes_file": args.scenes_file, "window": args.window, "extrap_ratio": args.extrap_ratio,
+              "extrap_max_ratio": args.extrap_max_ratio,
               "res": args.res, "seed": args.seed, "splits": [
                   {"scene": os.path.basename(s[0]), "n_extrap_cand": s[6], "extrap_dist_ratio": round(s[5], 3)}
                   for s in splits], "ckpts": {}}

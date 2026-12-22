@@ -52,6 +52,16 @@ CB, CE = "#1E4FA8", "#E07B1A"      # B = 蓝，E6 = 橙
 INK, INK2, GRID = "#1A2230", "#4A5568", "#D6DCE5"
 
 
+def load_extrap(path):
+    """任意一份 94 号 JSON → (xb, xe, ratio, n)。"""
+    g = json.load(open(path, encoding="utf-8"))
+    B = {r["scene"]: r for r in g["ckpts"]["B"]["rows"]}
+    E = {r["scene"]: r for r in g["ckpts"]["E6"]["rows"]}
+    ks = [k for k in sorted(B) if "extrap_psnr" in B[k] and "extrap_psnr" in E.get(k, {})]
+    return (np.array([B[k]["extrap_psnr"] for k in ks]), np.array([E[k]["extrap_psnr"] for k in ks]),
+            np.array([B[k]["extrap_dist_ratio"] for k in ks]), len(ks))
+
+
 def load():
     rows = list(csv.DictReader(open(SIXWAY_CSV, encoding="utf-8")))
     self_b = np.array([float(r["b003"]) for r in rows])
@@ -180,6 +190,14 @@ def main():
                 note=f"{int((np.abs(d) < 0.5).sum())}/119 例在 ±0.5 dB 内（灰带）")
     fig_floor(ex)
     fig_protocol()
+    mild = _p(os.environ.get("MILD_JSON", ""))
+    if mild and os.path.isfile(mild):
+        mx = load_extrap(mild)
+        dm = mx[1] - mx[0]
+        fig_scatter(mx, "extrap_mild", f"温和外推（距离 {mx[2].min():.1f}–{mx[2].max():.1f}× 半径，{mx[3]} 例）：散点仍贴着等值线",
+                    (6, 32), f"配对差：均值 {dm.mean():+.2f} dB，中位 {np.median(dm):+.3f} dB",
+                    note=f"{int((np.abs(dm) < 0.5).sum())}/{mx[3]} 例在 ±0.5 dB 内（灰带）")
+        print("mild:", mx[0].mean().round(3), mx[1].mean().round(3), np.median(dm).round(3), mx[2].mean().round(3))
     print("✅ figs →", OUT_DIR, "| splits", n_split)
 
 
