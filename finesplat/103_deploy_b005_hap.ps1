@@ -26,6 +26,10 @@ param(
 $ErrorActionPreference = "Stop"
 
 $hdc = Join-Path $DevEco "sdk\default\openharmony\toolchains\hdc.exe"
+# hvigor 要用 DevEco 自带的 node（系统 PATH 里的 node 版本不同，会 MODULE_NOT_FOUND）
+$node = Join-Path $DevEco "tools\node\node.exe"
+if (-not (Test-Path $node)) { $node = "node" }
+$hvigorw = Join-Path $DevEco "tools\hvigor\bin\hvigorw.js"
 $hap = Join-Path $AppDir "entry\build\default\outputs\default\entry-default-signed.hap"
 $filesDir = "/data/app/el2/100/base/$Bundle/haps/entry/files"
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -34,10 +38,10 @@ if (-not $SkipBuild) {
     Write-Host "🚀 [103] hvigor assembleHap"
     $env:DEVECO_SDK_HOME = Join-Path $DevEco "sdk"
     $env:JAVA_HOME = Join-Path $DevEco "jbr"
-    $env:Path = "$(Join-Path $DevEco 'jbr\bin');$env:Path"
+    $env:Path = "$(Join-Path $DevEco 'jbr\bin');$(Split-Path $node);$env:Path"
     Push-Location $AppDir
     try {
-        & node tools\hvigor\bin\hvigorw.js assembleHap --mode module -p product=default --no-daemon 2>&1 |
+        & $node $hvigorw assembleHap --mode module -p product=default --no-daemon 2>&1 |
             Tee-Object -FilePath (Join-Path $OutDir "hvigor_build.log") | Select-Object -Last 15
         if ($LASTEXITCODE -ne 0) { throw "❌ hvigor 失败 rc=$LASTEXITCODE" }
     } finally { Pop-Location }
@@ -70,6 +74,7 @@ if (-not $json.ok) { throw "❌ 真机返回失败: $json" }
 Write-Host "⏱️ runsMs: $($json.runsMs -join ', ')  mean=$($json.meanMs) ms"
 Write-Host "⏱️ lastPartMs(NPU 计算合计 $([math]::Round(($json.lastPartMs | Measure-Object -Sum).Sum)) ms): $($json.lastPartMs -join ', ')"
 Write-Host "⏱️ lastLoadMs(加载合计 $([math]::Round(($json.lastLoadMs | Measure-Object -Sum).Sum)) ms): $($json.lastLoadMs -join ', ')"
+if ($json.lastIoMs) { Write-Host "⏱️ lastIoMs(CPU 搬运合计 $([math]::Round(($json.lastIoMs | Measure-Object -Sum).Sum)) ms): $($json.lastIoMs -join ', ')" }
 foreach ($s in $json.outStats) { Write-Host ("🎯 {0,-9} cos={1} mae={2} nans={3}" -f $s.name, $s.cos, $s.mae, $s.nans) }
 
 if ($FetchDump) {
