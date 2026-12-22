@@ -22,8 +22,8 @@
 | ScanNet++（原始） | 计划：训练 | ⏳ **申请审核中**；通过后拿官方下载脚本再写 66 号 | 目标 `/data/sata/00950754/datasets/scannetpp_raw` |
 | WildRGB-D（原始） | 计划：训练（物体级 RGB-D 视频，带位姿/深度） | 📋 下载方式已定（14 号 + `--repo-type model`），**未开始**（3.4 TB，待排期） | 目标 `/data/sata/00950754/datasets/wildrgbd` |
 | MVHumanNet++（原始） | 候选：多视角人体（16 机位、1024²、带 mask/相机/SMPL-X/深度/法线） | 📋 **需先填表 + ModelScope 账号授权**（匿名访问 API 返回 dataset not found）；体积【待授权后查】 | 目标 `/data/sata/00950754/datasets/mvhumannet_pp` |
-| BlendedMVS / + / ++（原始） | 候选：真实场景 MVS，带深度图（Hypersim 之外的真实域几何监督） | ✅ **可直接下**（GitHub Releases，公开，CC BY 4.0） | 目标 `/data/sata/00950754/datasets/blendedmvs` |
-| G-Objaverse 280K（原始） | 候选：物体级 G-buffer 渲染（40 视角、深度/法线/反照率） | ✅ **可直接下**（阿里云 OSS，公开）；6.5 TB，迪拜单流仅 ~5 MB/s，需多流 | 目标 `/data/sata/00950754/datasets/gobjaverse` |
+| BlendedMVS / + / ++（原始） | 候选：真实场景 MVS，带深度图（Hypersim 之外的真实域几何监督） | ⏳ **下载中**（69 号，base + plus，ionice 空闲类） | `/data/sata/00950754/datasets/blendedmvs` |
+| G-Objaverse 280K（原始） | 候选：物体级 G-buffer 渲染（40 视角、深度/法线/反照率） | ⏳ **只下 Human-Shape**（70 号：10,324 物体 ≈ 175 GB，OSS 限速 ~14 MB/s，约 6–7 h，含解压） | `/data/sata/00950754/datasets/gobjaverse` |
 | FineSplat_Datasets `scannetpp/`（官方 test 包） | 计划：ScanNet++ 官方协议评测 | 📋 复用 14 号 + `--include` | 目标 `/data/sata/00950754/datasets/scannetpp` |
 
 ## 1. DL3DV（原始 zip）
@@ -119,7 +119,7 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 规模 | BlendedMVS：113 场景（`v1.0.0/BlendedMVS.zip` 281 MB【与 README「low-res 27.5 GB」不符，待核实内容是否含深度】）；BlendedMVS+：508 场景，`v1.0.1` 42 卷 ≈ 81.5 GB（768×576）；BlendedMVS++：`v1.0.2` 42 卷【体积待核实】；高分辨率 2048×1536：`v1.0.3` 四组共 80 卷 ≈ 156 GB；纹理网格 `v1.0.4/dataset_textured_meshes`、补充包 `BlendedMVS_supp` |
 | 结构 | 每场景多视角图 + 对应深度图 + 相机（BlendedMVS 原始格式：`blended_images/`、`rendered_depth_maps/`、`cams/`）；字段约定【待下 1 个场景核实】 |
 | 用途匹配 | 真实拍摄场景 + 融合深度，可做 Hypersim 之外的真实域深度监督 / NVS 训练；分辨率 768×576 正好对 768 档 |
-| 状态 | 2026-12-22 评估：可直接下；脚本编号 69（待写，复用 67 号的并行 curl + 68b 合并） |
+| 状态 | 2026-12-22：69 号已写并在 H100 启动 base + plus（jobs 3，ionice -c3）；其他套用 `--sets hires-0-29 …` 追加 |
 
 ## 6d. G-Objaverse 280K（阿里 RichDreamer，物体级 G-buffer 渲染）
 
@@ -130,7 +130,8 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 位姿 / 内参 | 每视角 `.json`（约定【待下 1 个物体核实】）；深度在 `_nd.exr`，需 OpenEXR |
 | 用途匹配 | 物体级前馈重建的标准训练源（LRM/GRM 一类），与人像/场景方向不同；按类别可筛（官方 10 类标注，Human-Shape 41,557 个） |
 | 速度 | H100（迪拜）→ 杭州 OSS 单流 ~4.8 MB/s；多流能到多少【待测】；6.5 TB 若 50 MB/s ≈ 1.5 天 |
-| 状态 | 2026-12-22 评估：可直接下；脚本编号 70（待写，并行 curl + 断点 + 按 tar 校验） |
+| 筛选 | `70_gobjaverse_download.sh --cat Human-Shape`：三份索引（280k 列表 → objaverse uid 映射 → 10 类标注）链式匹配，**Human-Shape 41,558 个物体中只有 10,324 个在渲染集里** |
+| 状态 | 2026-12-22：全量 6.5 TB 不下（OSS 对单 IP 限速，16 流实测 14 MB/s，要 5 天以上）；只下 Human-Shape ≈ 175 GB，70 号已在 H100 启动（jobs 16，ionice -c3，下完自动解压到 `data/<item>/`） |
 
 ## 7. 待核实清单
 
