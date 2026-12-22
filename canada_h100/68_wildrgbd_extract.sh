@@ -31,8 +31,14 @@ for cat in $cats; do
   parts=$(ls "$cat".z[0-9][0-9] "$cat".zip 2>/dev/null | sort)
   log "合并 $cat：$(echo "$parts" | wc -l) 个分卷 → $cat-full.zip"
   rm -f "$cat-full.zip"
-  python3 "$(dirname "$0")/68b_merge_split_zip.py" --out "$cat-full.zip" $parts \
-    || { log "❌ 合并失败 $cat"; rm -f "$cat-full.zip"; continue; }
+  # 合并文件已在（上次清标记失败）→ 只清标记，不重复几十 GB 的拼接
+  if [ -f "$cat-full.zip" ]; then
+    python3 "$(dirname "$0")/68b_merge_split_zip.py" --out "$cat-full.zip" --patch-only \
+      || { log "❌ 清标记失败 $cat（合并文件保留，可重试）"; continue; }
+  else
+    python3 "$(dirname "$0")/68b_merge_split_zip.py" --out "$cat-full.zip" $parts \
+      || { log "❌ 合并失败 $cat"; rm -f "$cat-full.zip"; continue; }
+  fi
   t0=$(date +%s)
   if python3 - "$cat-full.zip" "$OUT" "$cat" <<'PY'
 import sys, zipfile, os

@@ -33,7 +33,7 @@ log() { echo "[$(date '+%F %T')] $*"; }
 # 套名 → (release tag, 文件名列表)。分卷数来自官方 README（hires 四组 46/9/13/12）。
 files_of() {
   case "$1" in
-    base)      echo "v1.0.0  0" ;;
+    base)      echo "v1.0.0 BASE 0" ;;
     plus)      echo "v1.0.1 BlendedMVS1 42" ;;
     plusplus)  echo "v1.0.2 BlendedMVS2 42" ;;
     hires-0-29)   echo "v1.0.3 dataset_full_res_0-29 46" ;;
@@ -49,7 +49,9 @@ dl_one() {  # $1=url $2=dest
   url="$1"; final="$2"; part="$final.part"
   want=$(curl -sIL --max-time 30 "$url" | grep -i '^content-length' | tail -1 | tr -dc '0-9')
   if [ -f "$final" ] && [ -n "$want" ] && [ "$(stat -c %s "$final")" = "$want" ]; then echo "skip $(basename "$final")"; return 0; fi
-  curl -sL -C - --retry 8 --retry-delay 15 --retry-all-errors -o "$part" "$url" || { echo "FAIL $(basename "$final")"; return 1; }
+  # -f：HTTP 4xx/5xx 直接失败，不把 "Not Found" 页面当文件收下（base 曾下成 9 字节的 0.zip）
+  curl -sfL -C - --retry 8 --retry-delay 15 --retry-all-errors -o "$part" "$url" || { echo "FAIL $(basename "$final")"; return 1; }
+  [ "$(stat -c %s "$part")" -gt 1024 ] || { echo "FAIL(tiny) $(basename "$final")"; rm -f "$part"; return 1; }
   if [ -n "$want" ] && [ "$(stat -c %s "$part")" != "$want" ]; then echo "FAIL(size) $(basename "$final")"; return 1; fi
   mv -f "$part" "$final" && echo "ok $(basename "$final")"
 }
@@ -60,7 +62,7 @@ for s in "${SETS[@]}"; do
   read -r -a spec <<< "$(files_of "$s")"   # 按空白拆成 tag name nparts
   tag="${spec[0]}"; name="${spec[1]:-}"; nparts="${spec[2]:-0}"
   urls=()
-  if [ "${nparts:-0}" = "0" ]; then urls+=("$BASE/$tag/BlendedMVS.zip")
+  if [ "${nparts:-0}" = "0" ] || [ "$name" = "BASE" ]; then name=""; urls+=("$BASE/$tag/BlendedMVS.zip")
   else for i in $(seq -w 1 "$nparts"); do urls+=("$BASE/$tag/$name.z$i"); done; urls+=("$BASE/$tag/$name.zip"); fi
   [ "$LIST" = "1" ] && { echo "$s: ${#urls[@]} 个文件  tag=$tag name=${name:-BlendedMVS.zip}"; continue; }
   log "== $s：${#urls[@]} 个文件 → $PARTS/$s"
