@@ -513,6 +513,34 @@ E6-mix（DL3DV+Hypersim 各半，深度 loss 只作用于 Hypersim 样本）。�
 ⚠️ 训练日志 depth_mae_m≈0.1 m 而测试输入 MAE 0.62 m：口径不同（腐蚀后 batch 均值 vs 含宽基线/近静止
 轨迹的测试集），也提示对训练场景有拟合，混合臂继续观察。
 
+**E6-mix2（混合臂 120K，单侧腐蚀 1 px）海思 34 例结果（2026-12-22，本机 hisilicon_bench 43/44/62b 号，
+E6 = `E6-ABLATION_448_P8_GPP64_DEPTH_SUPERVISION/ckpt_0000000000120000.pt`，704² · 10 输入视角自一致）**
+
+| 臂 | 34 例均值 PSNR@704 |
+|---|---|
+| 海思竞品 | 24.59 |
+| 896 增训 B002 | 24.21 |
+| E7 alpha loss | 23.75 |
+| **B003（E3 80K，E6 起点）** | **23.54** |
+| 448 增训 B001 | 23.78 |
+| **E6-mix2** | **22.54** |
+
+E6 − B003 = **−1.01 dB**（配对 t CI [−1.24, −0.78]，1/34 例胜）；对海思 −2.06 dB。分布：31/34 例下降，
+中位 −0.95，仅 3 例在 ±0.3 内；**B003 分数越高的案例掉得越多**（corr −0.28；case1 28.5→−2.08、
+case6 24.4→−2.54），B003 本来 19–21 dB 的难例几乎不变。
+
+**原因分析（三条，按证据强弱）**：
+A. **数据域偏移**（证据最强）：50% 样本是合成室内（无噪点、宽基线 9 m / 视角变化 150°），外观分支
+   适应合成图统计；剂量关系支持——纯 Hypersim 掉 2.6 dB，混合 50% 掉 1.0 dB，接近随占比线性。
+B. **自一致 PSNR 不奖励正确几何**：海思榜评的是输入视角自一致，RGB-only 可用「相机前的半透明高斯
+   当滤镜」复现视角相关效果拿高分（floater / lens filter，71 号 depth_collapse 即此）；深度监督堵住捷径，
+   几何变对但捷径分丢失。解释了「B003 高分案例掉最多、难例不变」，也解释了 Hypersim 域内 target PSNR
+   仅 +0.09 而深度误差 −33%。
+C. **深度梯度挤占外观学习**（证据弱）：E6-pure 域内 PSNR 持平，说明 RGB 学习未被明显干扰。
+待补：17 号 self/heldout 两栏（heldout 掉得少 → B 占比大；两者同掉 → A 为主）。本机无 DL3DV 测试集，
+需在黄区跑 17 号（`ABC_CKPT_DIR=…/4gpu_b2_e6mix2/ckpt_formal`）或在蓝区 H100 评。
+处置：转 E6-2（降 Hypersim 占比 + 加 UE 人像 RGB 域），方案见 `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md`。
+
 ---
 
 ## 8. 执行顺序
@@ -671,15 +699,43 @@ E6-mix（DL3DV+Hypersim 各半，深度 loss 只作用于 Hypersim 样本）。�
 
 ### 11.3 文献四类边缘/尺度处理方案与 E6 的取舍（2026-12-18，WorkBuddy 文献梳理后讨论）
 
-> 文献由 WorkBuddy 检索（Zhang & Gong 2025 深度可靠性掩码；DET-GS arXiv 2508.04099；PM-Loss arXiv 2506.05327；
-> JBU Kopf et al. 2007），本节只做与 E6 设置的对照分析，未逐篇核原文。
+> **2026-12-18 更新：四篇已逐篇回原文核对**（arXiv HTML v1 全文 + 官方 PDF 摘要页），下表「原文出处」列给到
+> 章节/公式/表号级。核对中发现**两处此前归类错误**，已在「核对更正」小节记录。
+> 检索源：Zhang & Gong 2025（J. Phys. Conf. Ser. 3135 / IOP 全文）；DET-GS arXiv 2508.04099v1；
+> PM-Loss arXiv 2506.05327v1；JBU Kopf et al. 2007 + NCJBU（Multimedia Tools Appl. 77(12)）。
 
-| 类别 | 代表 | 核心 | 与 E6 的关系 | 结论 |
+| 类别 | 代表（原文出处） | 核心机制（原文级） | 与 E6 的关系 | 结论 |
 |---|---|---|---|---|
-| A 边缘掩码 | Zhang & Gong 2025；DET-GS | 剔除不可信边缘像素的深度 loss | **同族**。差别在噪声来源：文献对付传感器噪声（掩码宽，Sobel/多尺度或 RGB Canny 全边缘剔除）；E6 对付重采样不一致（Hypersim 无传感器噪声），掩码可窄到单侧背景 1–2 px | **保持**（单侧 n=1）。文献「背景边缘掩码贡献最大」与只腐蚀背景侧互证 |
-| B 点图 / Chamfer | PM-Loss | 监督 3D 点集而非逐像素深度，边界像素不再需要「二选一」 | 换 loss 形式。E6 有 GT，无需 teacher 点图与 Umeyama 对齐：GT 深度按内参/位姿反投影成点云，与输入视角高斯中心做**对称、截断 Chamfer**（对称项抗空洞）。约 100 行：反投影、随机下采样 2–5 万点、分块 cdist、新 loss 项；数据管线不动 | **最值得试**：绕开「哪个像素该掩码」，细长物体不再依赖腐蚀策略。作为 E6c 在 e6mix2 后做冒烟级对照 |
-| C scale-invariant / 排序 | Long-LRM、DepthSplat、DET-GS | 逐视角 median/MAD 或 patch 内归一化，或只约束序 | 与 E6 的多视角设置冲突。⚠️ 先澄清：E6 的「绝对尺度」实为**基线相对尺度** `d_n = 深度 / max|t_input|`，与加载器归一化同口径，DL3DV 的 COLMAP 无尺度位姿也成立 | **不采纳**。① SI 逐视角归一化允许各输入视角各自满足尺度，3D 里却要求同一尺度——单目模型可用，多视角高斯不可用；Long-LRM 靠多视角 RGB 兜底尺度，而 RGB 兜底正是 E6 认为不够的地方。② 有 GT 却扔掉尺度信息。③ 偏离 E3 暖启的尺度约定，加剧两域不一致。排序损失更弱，同理 |
-| D 联合双边上采样 | JBU 及后续 | RGB 引导深度上采样，深度边随颜色边 | 治本，但 E6 深度与 RGB 同分辨率，只是采样方式不一致；单侧 1 px 后剩余收益仅背景侧 1–2 px 标签质量。代价：数据管线实现引导滤波 + 空间/颜色 sigma 两个超参 + GT 深度图被改写（评测口径随之变）；低对比度边界会「渗」深度 | **低优先级**：RGB 混合度掩码（§11.2 下一步）不够时再考虑 |
+| **A 边缘掩码** | Zhang & Gong 2025, *Robust 3DGS via Depth Reliability Masking and Edge-Aware Optimization*, J. Phys. Conf. Ser. **3135** 012005（IOP 全文 §3.1–3.2） | 三重掩码 `M_edge`+`M_reliability`+`M_valid`。**边缘判据**：`D_norm=(D−min)/(max−min)` 后，多尺度 3×3 滑动窗取局部最大值加权融合 `d*_max=Σᵢωᵢd^(nᵢ)_max`，与 `D_norm` 之差超 `T_diff` 得 `M_diff`（式 1–3）；再配 **Sobel** 梯度 `M_grad`（式 4）。原文动机句：「Depth jumps frequently occur at object edges in depth maps **due to sensor noise**」 | **同族但 noise model 不同**：文献对付**传感器噪声**（TUM-RGBD 实采），E6 对付**重采样管线不一致**（Hypersim 合成，无传感器噪声）。判据不能照搬 | **保持**（单侧 n=1）。文献消融（表 2，9 个 TUM-RGBD 序列）结论「**Background Edge Mask 贡献最大**、Depth Reliability Mask 次之、isotropic loss 最小」与 E6「只腐蚀背景侧」互证 |
+| **B 点图 / Chamfer** | PM-Loss, arXiv **2506.05327v1**（Monash + MBZUAI + 浙大 + GigaAI）。损失式 (8)、超参式 (9)、消融表 3/5/7 | `L_PM(X_3DGS, X'_PM) = (1/N) Σ_{μ∈X_3DGS} min_{p'∈X'_PM} ‖μ−p'‖²₂`（**单向** Chamfer，式 8）。VGGT-1B 出 pointmap 作伪 GT，**Umeyama 对齐**（表 5：0.9 ms，对比 ICP 250 ms，快 278×）。关键设计原文：「re-compute the nearest neighbors in 3D space, **rather than directly relying on the natural one-to-one pixel correspondence, which degenerates to a depth loss**」。`λ_PM=0.005`，`L_total=L_render+λ_PM·L_PM`（式 9） | E6 有**精确 GT**，无需 teacher 点图与 Umeyama：GT 深度按内参/位姿反投影成点云，与输入视角高斯中心做对称+截断 Chamfer。约 100 行 | **最值得试**。表 3 实证 3D 最近邻（Overall 0.106）优于 2D 逐像素 depth loss（0.114）。**⚠️ 硬件硬约束**：表 7 显存 51.79→**57.88 GB(+6.1)**，E6 推理已 22 GB / 3090 是 24 GB → **直接 OOM，须降采样点云或换卡** |
+| **C scale-invariant / 排序** | Long-LRM arXiv 2410.12781v2 §3.4；DepthSplat CVPR 2025；DET-GS arXiv **2508.04099v1** §III-B | Long-LRM：`(d−median)/MAD`。DET-GS **patch 归一化** `D_patch(x)=(D(x)−μ_P)/(σ_P+δ)`（式 5）+ 全局 `D_image=(D(x)−μ_P)/σ_I`（式 6），`L_depth=γ‖D_patch−D̃_patch‖²+η‖D_image−D̃_image‖²`（式 7），**γ=0.1 / η=1 / β=0.1 / ϕ=0.8** | 与 E6 多视角设置冲突。E6「绝对尺度」实为**基线相对尺度** `d_n=深度/max|t_input|`，与加载器归一化同口径 | **不采纳**。① SI 逐视角归一化允许各输入视角各自满足尺度，3D 里却要求同一尺度；Long-LRM 靠多视角 RGB 兜底尺度，而 RGB 兜底正是 E6 认为不够的地方。② 有 GT 却扔尺度信息。③ 偏离 E3 暖启尺度约定。排序损失更弱，同理 |
+| **D 联合双边上采样** | JBU, Kopf et al. 2007, *Joint bilateral upsampling*, ACM TOG 26；NCJBU, Lu et al. 2018, *Multimedia Tools and Applications* **77**(12):15521-15544 | RGB 引导深度上采样，深度边随颜色边。NCJBU 摘要原句：「Blurring depth edges and texture copy artifacts ... are caused by the **inconsistency between depth edges and corresponding color edges**」 | 治本，但 E6 深度与 RGB **同分辨率**，只是采样方式不一致（LANCZOS vs NEAREST）；单侧 1 px 后剩余收益仅背景侧 1–2 px 标签质量。代价：实现引导滤波 + 空间/颜色双 sigma 超参 + **GT 深度图被改写（评测口径随之变）**；低对比度边界会「渗」深度 | **低优先级**：RGB 混合度掩码（§11.2 下一步）不够时再考虑 |
+
+#### 核对更正（2026-12-18，回原文后修正两处归类）
+
+| # | 此前说法 | 原文核实结果 | 影响 |
+|---|---|---|---|
+| 1 | 「DET-GS 用 Canny 掩码**排除**边缘像素的深度 loss」 | **错**。Canny 掩码 `m(x)=1 if E(x)=0`（式 9）只作用在 **$\mathcal{L}_{edge}$ 平滑正则**（式 11：`L_edge=(1/P)Σ m(xᵢ)·|D(xᵢ)−D̄(xᵢ)|²`），即**边缘处不加平滑**以保护锐边；**主深度监督 `L_depth`（式 7）是全图无掩码的** | DET-GS 不能归入 A 类「掩码剔除」，它是「边缘豁免平滑」。**分层归一化（式 5/6）才是它对边缘的实际处理** —— patch 内减均值除标准差，属**被动稀释**而非主动剔除 |
+| 2 | 「PM-Loss 提升 ≥2 dB PSNR」 | **口径漏标**。表 1 是 **view extrapolation** 设定（2 context views，target 选在覆盖区**外**），原文：「This setup often results in target views near scene or object boundaries」 | E6 是 10 输入 + 10 target random（非外推），增益会**显著小于** 2 dB。引用必须带口径 |
+
+**新核实的三条可操作细节**（原文级，可直接用于实现）：
+
+| # | 出处 | 内容 | 对 E6 的用法 |
+|---|---|---|---|
+| 1 | DET-GS §IV-B | 「The proposed Hierarchical Geometric Depth Supervision is **invoked every 5 iterations**」——深度监督**降频** | 纯收益候选：省时 + 减小白噪；E6 的 loss 已按有深度像素归一化，降频不改口径。⚠️ 但这是**新变量**，单变量纪律下应记入 §9 而非主臂 |
+| 2 | DET-GS §IV-E | patch size **随机采样**自 [5, 20]，原文：「varying the patch size yields comparable results ... the model is not highly sensitive to this parameter」 | 若日后采纳 C 类，patch size 不必扫参，直接随机化 |
+| 3 | PM-Loss 表 5 / 表 7 | 45.9 万点下 Chamfer **64.1 ms** + Umeyama **0.9 ms** = 65.0 ms/iter；显存 +6.1 GB | B 类成本核算基线。E6 若走对称 Chamfer（双向 min），耗时约翻倍 → ~130 ms/iter |
+
+**四篇文献共同的盲区（E6 的原创点）**：四篇的 noise model 都是「**深度本身不可信**」（传感器噪声 / 单目估计误差 / 深度图固有跳变）。E6 的成因是「**RGB 与深度两条重采样管线不一致导致的语义错配**」——Hypersim 合成 + 精确 GT + LANCZOS/NEAREST 管线不一致，**这个 noise model 在四篇中均无先例**。A 类判据可借、D 类治本但无人做过消融。建议 §9 加一条开放项：E6 若报出细杆消失，是该 noise model 下的首个实测证据。
+**E 类 · 不重采样（原分辨率训练）**（2026-12-18 峰哥提出，本节新增）：
+
+| 项 | 内容 |
+|---|---|
+| 思路 | RGB 与深度**都不重采样**，两条管线天然对齐，错位问题从根源消失，腐蚀补丁整个不需要 |
+| 可行性（已核实源码） | ✅ **架构支持**：DINOv2 backbone 有 `interpolate_pos_encoding(x, w, h)`（`src/model/depth_anything/da_model/dinov2/vision_transformer.py:220,269`），位置编码可插值到任意分辨率；`dpt_head.py:359` 的 `forward` 收 `image_sizes` 参数。⚠️ **但 patch_size=8 / gpp=64 的高斯数随分辨率平方涨**（见下表） |
+| 代价（手算，patch 8 / gpp 64 / 10 视角） | 448² 当前：56×56 token = 200,704 高斯/视角 → 200.7 万；**768² 原生：96×96 = 589,824 → 589.8 万（2.94×）**；**1024×768 原生：96×128 = 786,432 → 786.4 万（3.92×）**；512² 折中：64×64 = 262,144 → 262.1 万（1.31×） |
+| 硬约束 | E6 推理 22 GB @448²、3090 是 24 GB。**768² 的 2.94× 高斯数必然 OOM**；且 `exp448_p8_gpp64_depth_supervision.yaml:170` 的 `image_size: [448, 448]` 是 E3 配方的一部分，改它 = 改 backbone 定点，**不是单变量** |
+| 结论 | **不进 E6 主臂**。理由三条：① 显存硬约束（2.94×–3.92× 必 OOM）；② 改分辨率 = 改 E3 定点，破坏「C80K 暖启第 0 步与 E3 等价」；③ 修的是「管线错位」，而 E6 的核心命题是「深度监督能否提升几何」，分辨率是另一个变量。<br>**但可作为独立方向 E6-res**：若要验证「不重采样彻底消除错位」，最小可行版本是 **512²（1.31× 高斯，显存压力可控）** + `depth_erode_px=0`（关掉腐蚀），与 E6 主臂对照「错位是否真的是细杆消失的主因」。⚠️ 512² 仍是 1.31× 缩放（1024→512 是 2×，768→512 是 1.5×），**不是零重采样**；真正零重采样需 768×1024 原生（3.92×，单卡不可行） |
 
 **顺带否定的简化方案**：把深度也用 LANCZOS（NaN 加权）缩放，让混合像素得到「混合深度」。这会让 3 px 灯管
 在深度图里变成约 4 m 的模糊条——对细物体是毁灭性的，比掩码更差。混合像素没有「正确深度」，要么剔除、
@@ -754,6 +810,17 @@ E3 本身是从 224 迁移 ckpt 续训（性质 = 微调），所以 E3/E6 用 1
 ---
 
 ## 13. 修订记录（按日期倒序；出 bug 时先查这里）
+
+### 2026-12-18（§11.3 文献逐篇回原文核对 + 新增 E 类）
+
+| # | 改动 | 原因 / 排查提示 |
+|---|---|---|
+| 1 | §11.3 表头由「未逐篇核原文」改为**已核对**，A–D 四类补「原文出处」列到章节/公式/表号级 | 峰哥要求注明详细来源以便后续参考。已核：Zhang & Gong 2025（IOP 全文 §3.1–3.2、式 1–4、表 2）；DET-GS arXiv 2508.04099v1（式 5/6/7/9/11、§III-B/III-C/III-E/IV-B/IV-E、表 IV）；PM-Loss arXiv 2506.05327v1（式 8/9、表 1/3/5/7）；NCJBU 摘要 |
+| 2 | **更正归类错误**：DET-GS 的 Canny 掩码只作用在 `L_edge` 平滑正则（式 11），主深度监督 `L_depth`（式 7）全图无掩码 | 此前误归入 A 类「掩码剔除」。实际它是「边缘豁免平滑」+ 分层归一化被动稀释 |
+| 3 | **补 PM-Loss 口径**：表 1 的 +2 dB 是 **view extrapolation**（2 context views，target 在覆盖区外），非常规插值 | E6 是 10 输入 + 10 target random，增益会显著小于 2 dB。引用必须带口径 |
+| 4 | 新增「三条可操作细节」表：DET-GS 深度监督**每 5 iter 调一次**（§IV-B）、patch size 随机采样 [5,20]（§IV-E）、PM-Loss 65.0 ms/iter + 显存 +6.1 GB（表 5/7） | 均为原文级、可直接用于实现 |
+| 5 | 新增 **E 类「不重采样（原分辨率训练）」** | 峰哥提出。已核实 DINOv2 `interpolate_pos_encoding`（`vision_transformer.py:220,269`）支持变分辨率；但 patch8/gpp64 下高斯数随分辨率平方涨：768²=2.94×、1024×768=3.92× → 22 GB @448² 的 3090 **必 OOM**。结论不进主臂（显存 + 破坏 E3 定点 + 非单变量），最小可行版本是 512²+`depth_erode_px=0` 作独立方向 E6-res |
+| 6 | 记录「四篇共同盲区」：四篇 noise model 均为「深度本身不可信」，E6 的「RGB/深度重采样管线不一致」无先例 | E6 若报出细杆消失，是该 noise model 下首个实测证据，建议 §9 补开放项 |
 
 ### 2026-12-18（深度腐蚀改单侧，e6mix 重跑）
 
