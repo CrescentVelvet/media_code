@@ -32,7 +32,9 @@ B005_SUFFIX="${B005_SUFFIX:-$([ "$B005_DISABLE_PROPE" = "1" ] && echo _rope || e
 export TWOXPLAT_REPO="${TWOXPLAT_REPO:-/mnt/c/code/2Xplat}"
 
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
-PARTS="p0_tok_s1_v1 p1_s2 p2_s3a p3_s3b p3b_s3c p3c_s3d p4_dpt_a_v1 p5_dpt_b_v1"
+# ≥384² 时 stage2 拆成 p1a/p1b/p1c（与 98 号一致）
+if [ "${B005_RES:-256}" -ge 384 ]; then PARTS="p0_tok_s1_v1 p1a_s2 p1b_s2 p1c_s2 p1d_s2 p2_s3a p3_s3b p3b_s3c p3c_s3d p4_dpt_a_v1 p5_dpt_b_v1";
+else PARTS="p0_tok_s1_v1 p1_s2 p2_s3a p3_s3b p3b_s3c p3c_s3d p4_dpt_a_v1 p5_dpt_b_v1"; fi
 STEM="b005_k9050_v${B005_VIEWS}_r${B005_RES}"
 
 source ~/miniconda3/etc/profile.d/conda.sh

@@ -56,6 +56,7 @@ CPU_PROJMATS = os.environ.get("B005_CPU_PROJMATS", "0") == "1"
 # LmFlashAttentionFp16（同事做法：折叠规避 qN>1 的跨批/头混叠）。融合不依赖 Clip，FA 核内部不物化打分矩阵。
 USE_FA = os.environ.get("B005_FA", "0") == "1"
 FA_FOLD = os.environ.get("B005_FA_FOLD", "1") == "1"   # 0 = 不折叠 (N,H)，用于确认融合是否触发
+Q_CHUNK = int(os.environ.get("B005_QCHUNK", "256"))    # 注意力按 Query 分块的大小（stage1 固定分块；stage2/3 序列长 >1200 时分块）
 
 
 def _load(name: str):
@@ -98,6 +99,21 @@ def expand_to_tile(model) -> int:
             for a in node.attribute:
                 if a.name == "value" and a.t.data_type == TensorProto.INT64:
                     init_map[node.output[0]] = list(numpy_helper.to_array(a.t).ravel())
+                elif a.name == "value_ints":  # 导出器也会用 value_ints 存 shape（768² 下 RoPE 系数 Expand 的 ConstantOfShape 输入）
+                    init_map[node.output[0]] = [int(v) for v in a.ints]
+    # shape 为 ConstantOfShape(Shape(y)) 且 y 的形状静态已知时，等价于常量 shape（768² 下 RoPE 系数常量的 Expand 走这条路）
+    shape_of = {n.input[0]: n.output[0] for n in g.node if n.op_type == "Shape"}
+    for node in g.node:
+        if node.op_type == "ConstantOfShape" and node.input[0] in init_map:
+            init_map[node.output[0]] = list(init_map[node.input[0]])
+            # 导出器 repeat = Expand(x, ones) + Tile：ones 由 ConstantOfShape(shape=[n], value=1) 生成，等价于全 1 的 shape 向量
+            for a in node.attribute:
+                if a.name == "value" and a.t.data_type == TensorProto.INT64 and len(a.t.dims) <= 1:
+                    init_map[node.output[0]] = [int(numpy_helper.to_array(a.t).reshape(-1)[0])] * int(init_map[node.input[0]][0])
+        if node.op_type == "ConstantOfShape" and node.input[0] in shape_of.values():
+            src_name = next(k for k, v in shape_of.items() if v == node.input[0])
+            if src_name in shapes and all(isinstance(d, int) and d > 0 for d in shapes[src_name]):
+                init_map[node.output[0]] = list(shapes[src_name])
     new, n, k = [], 0, 0
     bypass: dict[str, str] = {}  # 导出器 repeat = Expand(x, 全 1) + Tile，前者是恒等，直接短路
     for node in g.node:
@@ -286,6 +302,7 @@ def tiled_projmat(feats, matrix):
 
 
 def manual_sdpa(q, k, v, q_chunk: int = 0):
+    q_chunk = Q_CHUNK if q_chunk else 0
     """显式注意力：MatMul → Clip → Softmax → MatMul。
     PRoPE 变换后 |q| 可达 ~3258、|k| ~12，q·kᵀ/√d 达 3e5，超过 FP16 上限 65504 → NPU 的 SDPA 核在
     softmax 前就溢出成 Inf（真机输出 ±32432）。打分 > 6e4 时 softmax 本就是 one-hot，夹到 ±6e4 误差可忽略。"""
@@ -334,7 +351,7 @@ class K9050Prope(nn.Module):
             return _rope_apply_coeffs(t, (cos, sin), inverse=inverse)
         return f
 
-    def forward(self, q, k, v, viewmats=None, Ks=None, **kw):
+    def forward(self, q, k, v, viewmats=None, Ks=None, q_chunk=0, **kw):
         attn = self.attn
         hd = attn.head_dim
         B, _, L, _ = q.shape
@@ -344,16 +361,16 @@ class K9050Prope(nn.Module):
             cx = (attn.coeffs_x_single_0, attn.coeffs_x_single_1)
             cy = (attn.coeffs_y_single_0, attn.coeffs_y_single_1)
             rope = [(self._rope_fns(cx), hd // 2), (self._rope_fns(cy), hd // 2)]
-            return manual_sdpa(block_diag(q, rope), block_diag(k, rope), v)
+            return manual_sdpa(block_diag(q, rope), block_diag(k, rope), v, q_chunk)
 
         # Ks_norm：内参归一到 [-0.5,0.5] 像平面
         K = build_K(Ks[..., 0, 0] / attn.image_width, Ks[..., 1, 1] / attn.image_height,
                     Ks[..., 0, 2] / attn.image_width - 0.5, Ks[..., 1, 2] / attn.image_height - 0.5)
         P = torch.matmul(lift_K(K), viewmats)
         P_inv = torch.matmul(invert_SE3(viewmats), lift_K(invert_K(K)))
-        return self.forward_with_P(q, k, v, P, P_inv)
+        return self.forward_with_P(q, k, v, P, P_inv, q_chunk)
 
-    def forward_with_P(self, q, k, v, P, P_inv):
+    def forward_with_P(self, q, k, v, P, P_inv, q_chunk=0):
         """PRoPE 注意力，相机投影矩阵 P / P_inv 由调用方给出（可来自 CPU，见 104 号探针：NPU 上算 P 会出错）。"""
         attn = self.attn
         hd = attn.head_dim
@@ -368,7 +385,7 @@ class K9050Prope(nn.Module):
         tq = [(lambda t: tiled_projmat(t, P_T), hd // 2), (self._rope_fns(cx), hd // 4), (self._rope_fns(cy), hd // 4)]
         tkv = [(lambda t: tiled_projmat(t, P_inv), hd // 2), (self._rope_fns(cx), hd // 4), (self._rope_fns(cy), hd // 4)]
         to = [(lambda t: tiled_projmat(t, P), hd // 2), (self._rope_fns(cx, True), hd // 4), (self._rope_fns(cy, True), hd // 4)]
-        out = manual_sdpa(block_diag(q, tq), block_diag(k, tkv), block_diag(v, tkv))
+        out = manual_sdpa(block_diag(q, tq), block_diag(k, tkv), block_diag(v, tkv), q_chunk)
         return block_diag(out, to)
 
 
@@ -410,12 +427,13 @@ class K9050Appearance(nn.Module):
         elif prope:
             fn = info["attn2"] if stage == 2 else info["attn3"]
             if "P" in info:
-                o = fn.forward_with_P(q, k, v, info["P"], info["Pinv"])
+                # 768² 下 stage2 序列长 2308，整块打分 [5,8,2308,2308] ≈ 850 MB 超第三方 ION 配额 → 按 Query 分块
+                o = fn.forward_with_P(q, k, v, info["P"], info["Pinv"], q_chunk=256 if L > 1200 else 0)
             else:
-                o = fn(q, k, v, viewmats=info["w2c"], Ks=info["Ks"])
+                o = fn(q, k, v, viewmats=info["w2c"], Ks=info["Ks"], q_chunk=256 if L > 1200 else 0)
         else:
             fn = info["attn2"] if stage == 2 else info["attn3"]
-            o = fn(q, k, v, viewmats=None, Ks=None)
+            o = fn(q, k, v, viewmats=None, Ks=None, q_chunk=256 if L > 1200 else 0)
         o = o.transpose(1, 2).reshape(B, L, nh * a.head_dim)
         return a.c_proj(o)
 
@@ -472,10 +490,26 @@ class K9050Appearance(nn.Module):
 
     def p1_stage2(self, x, fxfycxcy, c2w):
         """x1 → (x2 [V,nr+L3,d3], s2 [V,L2,d2])"""
+        return self._stage2(x, fxfycxcy, c2w, range(len(self.m.stage2)), last=True)
+
+    # stage2 共 4 块，≥384² 时按块拆成 4 段：整段 4 块的 NPU 内存估算超第三方配额（384² 实测 423 MB 加载失败）
+    def p1a_stage2(self, x, fxfycxcy, c2w):
+        return self._stage2(x, fxfycxcy, c2w, range(0, 1), last=False)
+
+    def p1b_stage2(self, x, fxfycxcy, c2w):
+        return self._stage2(x, fxfycxcy, c2w, range(1, 2), last=False)
+
+    def p1c_stage2(self, x, fxfycxcy, c2w):
+        return self._stage2(x, fxfycxcy, c2w, range(2, 3), last=False)
+
+    def p1d_stage2(self, x, fxfycxcy, c2w):
+        return self._stage2(x, fxfycxcy, c2w, range(3, 4), last=True)
+
+    def _stage2(self, x, fxfycxcy, c2w, layers, last: bool):
         m = self.m
         V, nr, g = self.views, self.nreg, self.gsize
-        if DISABLE_PROPE:
-            x = x + c2w[:, :1, :1].sum() * 0.0 + fxfycxcy[:, :1].sum() * 0.0  # 保留输入签名
+        # 保留输入签名：纯 RoPE 块不消费相机输入，拆段导出时会被剪掉导致各段 IO 不一致
+        x = x + c2w.sum() * 0.0 + fxfycxcy.sum() * 0.0
         h2, w2 = self.h // self.patch // 2, self.w // self.patch // 2
         gN = V // g
         if CPU_PROJMATS:  # 两个槽位此时装的是 P / P_inv [gN,g,4,4]
@@ -483,13 +517,16 @@ class K9050Appearance(nn.Module):
         else:
             Ks, i_w2c = self._cameras(fxfycxcy, c2w)
             info2 = {"num_input_views": V, "attn2": self.p2, "w2c": i_w2c.reshape(gN, g, 4, 4), "Ks": Ks.reshape(gN, g, 3, 3)}
-        for i, blk in enumerate(m.stage2):
+        for i in layers:
+            blk = m.stage2[i]
             if i % 2 == 1:
                 xg = x.reshape(gN, g, -1, m.dim2).reshape(gN, g * x.shape[1], m.dim2)
                 xg = self.block(blk, xg, 2, True, info2)
                 x = xg.reshape(gN, g, -1, m.dim2).reshape(gN * g, -1, m.dim2)
             else:
                 x = self.block(blk, x, 2, False, info2)
+        if not last:
+            return (x,)
         s2 = x[:, nr:]
         r = m.resize_block2(x[:, :nr])
         itok = m.merge_block2(s2.permute(0, 2, 1).reshape(V, m.dim2, h2, w2))
@@ -619,7 +656,14 @@ PART_SPECS = [
     ("p4_dpt_a", "p4_dpt_a", ["s2", "s3"], ["r2out"], None),
     ("p5_dpt_b", "p5_dpt_b_decode", ["r2out", "s1", "fxfycxcy", "c2w"], ["xyz", "feature", "scale", "rotation", "opacity"], None),
 ]
-
+# ≥384² 时 stage2 整段 6 块的 NPU 内存估算超第三方配额（384² 实测 423 MB 加载失败）→ 拆成 3 段，每段 2 块
+PART_SPECS_SPLIT_S2 = [
+    PART_SPECS[0],
+    ("p1a_s2", "p1a_stage2", ["x1"] + part_cam_inputs(2), ["x2a"], None),
+    ("p1b_s2", "p1b_stage2", ["x2a"] + part_cam_inputs(2), ["x2b"], None),
+    ("p1c_s2", "p1c_stage2", ["x2b"] + part_cam_inputs(2), ["x2c"], None),
+    ("p1d_s2", "p1d_stage2", ["x2c"] + part_cam_inputs(2), ["x2", "s2"], None),
+] + PART_SPECS[2:]
 
 def main() -> None:
     ap = argparse.ArgumentParser()
@@ -672,6 +716,7 @@ def main() -> None:
         f"⚠️ PRoPE 已关闭：与原始前向 min cos={worst:.4f}（预期下降，仅作记录）")
 
     # ---- 按 PART_SPECS 逐段导出：用真实中间张量作为各段输入，逐段 ORT 对拍 ----
+    parts = PART_SPECS_SPLIT_S2[:] if R >= 384 else PART_SPECS[:]
     import onnx
     from onnx import shape_inference
     sys.path.insert(0, os.environ.get("LOOPGS_TOOLCHAIN", "/mnt/d/dataset/测试数据/前馈重建训练结果/LoopGS-BA-ondevice-harmonyos/tools/omc_toolchain"))
@@ -686,7 +731,7 @@ def main() -> None:
         log(f"CPU_PROJMATS: P2 {tuple(P2.shape)} P3 {tuple(P3.shape)}（相机矩阵由 CPU 计算，NPU 段不再含相机运算）")
     produced: dict[str, torch.Tensor] = {}
     part_meta = []
-    for k, (name, method, in_names, out_names, _) in enumerate(PART_SPECS):
+    for k, (name, method, in_names, out_names, _) in enumerate(parts):
         part = Part(wrap, getattr(wrap, method))
         for p in part.parameters():
             p.requires_grad_(False)
@@ -694,7 +739,7 @@ def main() -> None:
         with torch.no_grad():
             t_out = part(*ins)
         path = os.path.join(args.out, f"b005_k9050_v{V}_r{R}_{name}.onnx")
-        log(f"[{k + 1}/{len(PART_SPECS)}] 导出 {name}: in={[tuple(t.shape) for t in ins]} out={[tuple(t.shape) for t in t_out]}")
+        log(f"[{k + 1}/{len(parts)}] 导出 {name}: in={[tuple(t.shape) for t in ins]} out={[tuple(t.shape) for t in t_out]}")
         torch.onnx.export(part, tuple(ins), path, input_names=in_names, output_names=out_names,
                           opset_version=args.opset, dynamo=False, do_constant_folding=True)
         om = onnx.load(path)
@@ -706,8 +751,10 @@ def main() -> None:
         n_rec = rewrite_reciprocal(om.graph)
         om = shape_inference.infer_shapes(om, check_type=False, strict_mode=False)
         onnx.save(om, path)
+        # 纯 RoPE 块不消费相机输入，导出器会把它从图输入里剪掉 → 按实际图输入喂
+        g_in = [i.name for i in om.graph.input]
         o2 = ort.InferenceSession(path, providers=["CPUExecutionProvider"]).run(
-            None, {n: t.detach().cpu().numpy() for n, t in zip(in_names, ins)})
+            None, {n: t.detach().cpu().numpy() for n, t in zip(in_names, ins) if n in g_in})
         worst = 1.0
         for n, t, o in zip(out_names, t_out, o2):
             a, b = t.float().cpu().numpy().ravel(), o.ravel()
@@ -726,7 +773,7 @@ def main() -> None:
         part_meta.append({"name": name, "inputs": in_names, "outputs": out_names,
                           "in_shapes": [list(t.shape) for t in ins], "out_shapes": [list(t.shape) for t in t_out],
                           "onnx": os.path.basename(path), "ort_cos": worst, "max_rank": mx, "fp32_mib": size_mib})
-    log(f"✅ {len(PART_SPECS)} 段全部导出并逐段 ORT 对拍通过")
+    log(f"✅ {len(parts)} 段全部导出并逐段 ORT 对拍通过")
 
     # ---- DPT 两段按单视角再导一份：DPT/高斯头逐视角独立，V=10 的特征图 [10,1024,32,32] 在手机上分配失败 ----
     wrap1 = K9050Appearance(model, R, R, 1).to(dev)

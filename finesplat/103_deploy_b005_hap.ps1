@@ -13,7 +13,7 @@ param(
     [string]$DevEco = "D:\Program Files\Huawei\DevEco Studio",
     [string]$Serial = "9BH0226B24000407",
     [string]$Bundle = "com.loopgs.b005bench",
-    [ValidateSet("B005_BENCH", "B005_DUMP", "B005_RECON", "PROBE")]
+    [ValidateSet("B005_BENCH", "B005_BENCH768", "B005_BENCH384", "B005_DUMP", "B005_RECON", "PROBE")]
     [string]$Target = "B005_BENCH",
     [int]$Warmup = 1,
     [int]$Times = 5,
@@ -58,7 +58,7 @@ if (-not $SkipInstall) {
 Write-Host "🎯 [103] 启动 $Target (warmup=$Warmup times=$Times)"
 & $hdc -t $Serial shell "aa force-stop $Bundle" | Out-Null
 # bundle 解包按"文件大小相同即跳过"，参考输出换内容不换大小时会被跳过 → 先删掉强制重解
-& $hdc -t $Serial shell "rm -f $filesDir/b005/b005_ref_outputs.f32 $filesDir/b005/b005_ref.npz" | Out-Null
+& $hdc -t $Serial shell "rm -f $filesDir/b005/b005_ref_outputs.f32 $filesDir/b005/b005_ref.npz $filesDir/b005_768/b005_ref_outputs.f32 $filesDir/b005_768/b005_ref.npz" | Out-Null
 & $hdc -t $Serial shell "aa start -a EntryAbility -b $Bundle --ps autoModel $Target --pi warmup $Warmup --pi times $Times"
 
 $log = Join-Path $OutDir "bench_latest.log"
