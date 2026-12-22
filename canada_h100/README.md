@@ -1070,6 +1070,11 @@ sbatch --export=ALL,E6_2_STAGE=B,E6_2_CKPTS=20000,40000,60000 canada_h100/73_e6_
 - 🔴 深度补丁缺标记时 70/71/72 直接拒跑：`data.depth_mode=on` 在没补丁的仓里会**静默回退 off**，
   训练看似正常但深度 loss 永不生效（E6 §13 2026-12-17 P0）。
 - 🔴 `opacity_bias` 锁 4.0、`scale_bias` 锁 −6.9（gpp64 / stride 1 的几何值；E8 的 −5.5137 是 stride 2 的，别混）。
+- 🔴 **多实验共用一个 2Xplat 仓的规则（2026-12-22 定）**：flag 放在**配置层**（`data.depth_mode`、`HISI_B200_ENTRY`、
+  `class_name`；缺键 / off 时与原版逐键相同），**补丁层不切换**。补丁集是叠加的超集（`2Xplat_e8` 的 8 个同时服务
+  E8 与 E6-2）；补丁集要分叉时另开 worktree（`git worktree add --detach ../2Xplat_<名> <commit>`），不在原仓上
+  又打又撤。有作业（含等待自动续提的）指向某个 worktree 时，该 worktree 视为只读——续提的新进程会重新 import。
+  71/72 号的 `run_status_*.txt` 记 `repo_fp=<HEAD>/<diff sha256 前 16 位>`，同一实验各次运行应一致，变了先查仓。
 - ⚠️ 有效 batch = 8 卡 × 1 = 8（E3 为 4 × 2）；不要为用满 80 GB 把 batch 拉到 2。
 - ⚠️ 73 号诊断走 KC 前向（`70_eval_abc_dl3dv.build_model` 只注册 KC / cascade），与 E3 当初的诊断口径一致；
   深度子类只改 loss 路径，前向同构。

@@ -209,12 +209,16 @@ P1B_RC=$?
 grep -qE 'Traceback \(most recent call last\)' "$LOG" && { echo "  ❌ 日志有 Traceback:"; grep -nA8 'Traceback' "$LOG" | head -20; RC=1; }
 OOM=$(grep -aci "out of memory" "$LOG" || true); NAN=$(grep -acE "NaN or Inf loss|loss[=:] *(nan|inf)" "$LOG" || true)
 echo "  OOM=$OOM  NaN 跳步=$NAN"
+# 2Xplat 仓指纹（同 71 号）：同一实验各次运行 / 自动续提之间应一致；变了 = 续跑之间仓被改过
+REPO_FP="$(git -C "$REPO_2X" rev-parse --short HEAD 2>/dev/null || echo na)/$(git -C "$REPO_2X" diff 2>/dev/null | sha256sum | cut -c1-16)"
+echo "  repo_fp : $REPO_FP"
 
 cat > "$OUT/run_status_formal.txt" <<EOF
 stage=$E6_2_STAGE job=${SLURM_JOB_ID:-unknown} rc=$RC finished=$FINISHED latest=${LAST:-none} ckpts=$NCK
 batch_per_gpu=$BATCH nproc=$NP eff_batch=$((BATCH * NP)) resume=$RESUME stop=$STEPS depth_w=$DEPTH_W lr=$LR warmup=$WARM
 oom=${OOM:-0} nan=${NAN:-0}
 init=$INIT list=$LIST
+repo_fp=$REPO_FP
 yaml=$YAML
 log=$LOG
 EOF

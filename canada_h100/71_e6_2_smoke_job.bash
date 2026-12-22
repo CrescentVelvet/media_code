@@ -164,6 +164,9 @@ MEM=$(awk -F',' 'NF>=2{v=$2; gsub(/[ \t]/,"",v); if (v ~ /^[0-9]+$/ && v+0>m) m=
 # 12d 梯度日志（w=1 口径）：ratio = ‖∂depth/∂xyz‖ / ‖∂l2/∂xyz‖，E6-1 黄区实测 1e-4～4e-4 → ×1000 后 0.1–0.4
 GRAD=$(grep -aoE "ratio=[0-9.e+-]+" "$LOG" | tail -3 | tr '\n' ' ')
 STATUS=fail
+# 2Xplat 仓指纹 = HEAD 短 hash / 工作区 diff（补丁）的 sha256 前 16 位；同一实验各次运行应一致，
+# 变了说明续跑之间有人动过仓（README §6.9）
+REPO_FP="$(git -C "$REPO_2X" rev-parse --short HEAD 2>/dev/null || echo na)/$(git -C "$REPO_2X" diff 2>/dev/null | sha256sum | cut -c1-16)"
 [ "$RC" = "0" ] && [ "$OOM" = "0" ] && [ "$NAN" = "0" ] && [ -n "$SPS" ] && [ "${LASTSTEP:-0}" -ge "$SMOKE_STEPS" ] && STATUS=ok
 cat > "$OUT/run_status_smoke.txt" <<EOF
 stage=$E6_2_STAGE status=$STATUS job=${SLURM_JOB_ID:-manual} rc=$RC steps=$SMOKE_STEPS
@@ -171,6 +174,7 @@ batch_per_gpu=$BATCH nproc=$NP eff_batch=$((BATCH * NP)) sec_per_step_med=${SPS:
 oom=${OOM:-0} nan=${NAN:-0} depth_w=$DEPTH_W lr=$LR warmup=$WARM horizon=$STEPS
 init=$INIT list=$LIST
 last_step=${LASTSTEP:-0} grad_ratio_w1_tail=${GRAD:-na}
+repo_fp=${REPO_FP:-na}
 yaml=$YAML
 log=$LOG
 EOF
