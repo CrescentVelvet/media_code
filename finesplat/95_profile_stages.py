@@ -296,7 +296,7 @@ def _fb(fn, zero_grad=None):
 
 
 class AppearanceBranch(torch.nn.Module):
-    """轻量 CNN（768 → 192²×64）+ 逐高斯双线性采样 + 零初始化残差头。
+    """pixel_unshuffle(4) 下采样 + 两层 3×3 卷积 @192²（E9-1 定稿形态）+ 逐高斯双线性采样 + 零初始化残差头。
 
     token 按 patch 投影一次（N/gpp 个）再广播到该 patch 的高斯，避免逐高斯拼 1024 维。
     """
@@ -304,8 +304,8 @@ class AppearanceBranch(torch.nn.Module):
     def __init__(self, in_dim: int, color_dim: int):
         super().__init__()
         self.stem = torch.nn.Sequential(
-            torch.nn.Conv2d(3, 32, 3, stride=2, padding=1), torch.nn.GELU(),
-            torch.nn.Conv2d(32, 64, 3, stride=2, padding=1), torch.nn.GELU(),
+            torch.nn.Conv2d(3 * 16, 64, 3, stride=1, padding=1), torch.nn.GELU(),
+            torch.nn.Conv2d(64, 64, 3, stride=1, padding=1), torch.nn.GELU(),
         )
         self.tok_proj = torch.nn.Linear(in_dim, 64)
         self.head = torch.nn.Sequential(
@@ -317,7 +317,8 @@ class AppearanceBranch(torch.nn.Module):
 
     def forward(self, img_hr: torch.Tensor, tok: torch.Tensor, uv: torch.Tensor, gpp: int):
         # img_hr (1,V,3,H,W)；uv (N,2) 源图像素坐标；tok (N/gpp,C)；每个高斯属于一个视角（按 N/V 分块）
-        feat = self.stem(img_hr[0].contiguous())                 # (V,64,H/4,W/4)
+        # 768²×3 → 192²×48：像素块原样搬进通道，无损、零计算（与 2Xplat tokenizer 同一做法）
+        feat = self.stem(F.pixel_unshuffle(img_hr[0].contiguous(), 4))   # (V,64,H/4,W/4)
         v = feat.shape[0]
         n = uv.shape[0]
         per = n // v
