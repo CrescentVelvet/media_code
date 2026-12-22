@@ -914,11 +914,13 @@ $PYGEN 23b_prepare_dl3dv_960.py --2k --subset train --scenes-file /tmp/e8_s1.txt
 $PY2X 23d_check_preresize_parity.py --loader-repo /data/00950754/repos/2Xplat \
     --native-root /data/sata/00950754/dl3dv/_native_probe/train \
     --pre-root /data/sata/00950754/dl3dv/dl3dv_2k_fs_768/train --scene $(head -1 $TRAIN_IDS)
-# 4) 生成 json 路径清单（23b 产出的是 scene_id 清单）
+# 4) 生成 json 路径清单（只收 json 真实存在的场景；不要用 sed 拼——路径里的 / 和 # 会把表达式搞坏）
 FS2K=/data/sata/00950754/dl3dv/dl3dv_2k_fs; FS768=/data/sata/00950754/dl3dv/dl3dv_2k_fs_768
-sed "s#^\#$FS768/train/&#; s#\$#/opencv_cameras.json#" $FS768/train_scenes.txt > $FS768/dl3dv_train_2k.txt
-for s in $(cat $TEST_IDS); do echo "$FS2K/test/$s/opencv_cameras.json"; done > $FS2K/dl3dv_test_2k.txt
-# 输出：$FS768/dl3dv_train_2k.txt（10347 行）= E8_DATA_LIST；$FS2K/dl3dv_test_2k.txt（140 行）= E8_TEST_LIST
+: > $FS768/dl3dv_train_2k.txt; while read s; do [ -f "$FS768/train/$s/opencv_cameras.json" ] && echo "$FS768/train/$s/opencv_cameras.json" >> $FS768/dl3dv_train_2k.txt; done < $TRAIN_IDS
+: > $FS2K/dl3dv_test_2k.txt;    while read s; do [ -f "$FS2K/test/$s/opencv_cameras.json" ]    && echo "$FS2K/test/$s/opencv_cameras.json"    >> $FS2K/dl3dv_test_2k.txt; done < $TEST_IDS
+# 输出（2026-12-22 实测）：train 10340 行（10347 − 7 个官方 2K 坏包）、test 134 行（140 − 6 个坏包）
+#   坏包 = HF 清单里大小就是 148 B～462 MB 的残件（正常约 1 GB），重下无用；960P 包里同名场景正常。
+#   train 少 7 个（0.07%）按方案 §4.2「缺的列出来，不用别的补」接受；test 清单给 70 号时按需再裁到 20 个。
 ```
 
 ### 执行顺序（登录节点）
