@@ -394,9 +394,9 @@ def main():
         (GREEN_L, GREEN, "产品交付物包含几何", "以几何 KPI 继续 E6 系列",
          ["验收用几何指标：target 深度 MAE、跨视角一致性、floater 占比。",
           "增加约束：渲染 PSNR 不低于 B。E6-2 把 Hypersim 降到 25% 并加入 UE 人像 RGB 域，就是为了满足这条约束。",
-          "E6-3（Chamfer 匹配）在 E6-2 之后按几何 KPI 决定。"]),
+          "E6-3（Chamfer 匹配）已并入 E6-2，由 5K 冒烟决定是否启用，不单独做消融。"]),
         (RED_L, RED, "产品 KPI 是渲染 PSNR", "停止 E6 系列，资源回到 E8",
-         ["E6-2 最多把掉点拉回基线；E6-3 改善的是几何，而几何改善已经证明不换 PSNR。",
+         ["E6-2（分两段 + 多数据集）最多把掉点拉回基线；Chamfer 匹配改善的是几何，而几何改善已经证明不换 PSNR。",
           "E8 直接提升分辨率：E8-1（768² / p8 / gpp16）26K 海思自一致 24.67 dB，已追平竞品 24.59 dB。",
           "深度监督保留为几何工具，在需要几何交付物的项目里再启用。"]),
     ]):
@@ -413,7 +413,7 @@ def main():
         ("E6-pure 的外推评测可以把数据域代价与几何收益分开，但该 ckpt 只在黄区，需手动执行。", 12, INK2, False),
         ("17 号 self / heldout 拆分同样待黄区执行，可进一步区分数据域偏移与自一致口径的影响。", 12, INK2, False),
     ], spacing=1.2, space_after=8)
-    footer(s, "来源：finesplat/EXPERIMENTS.md E 编号索引与 2026-12-22 条目；ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md §7；E6-2 / E6-3 方案文档；E8-1 六方 PPT（2026-12-21）。")
+    footer(s, "来源：finesplat/EXPERIMENTS.md E 编号索引与 2026-12-22 条目；ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md §7；E6-2 方案文档（含 Chamfer 附录 A）；E8-1 六方 PPT（2026-12-21）。")
     notes(s, "这是产品定义问题，实验回答不了。两条路的实验侧动作不同：左边继续 E6-2 并以几何 KPI 验收，右边停掉 E6 并把算力给 E8。"
              "无论选哪条，温和外推那一步都值得跑，因为它决定外推结论的可信度。")
 

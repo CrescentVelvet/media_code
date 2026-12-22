@@ -4,7 +4,7 @@
 
 ## E 编号 → 方案文档索引（2026-12-22 加；文件名保持 `ABLATION_<配方>_<主题>.md`，编号只在此表与文档首行）
 
-状态图例：✅ 已闭合 / 已出结论　🟦 已跑、结论待回填　🟨 方案、待跑　🟪 调研完成、待决策　⬜ 预留、未立项　❌ 判负归档
+状态图例：✅ 已闭合 / 已出结论　🟦 已跑、结论待回填　🟨 方案、待跑　🟪 调研完成、待决策　⬜ 预留、未立项　❌ 判负归档　🔁 并入其他臂、不单独跑
 
 | 编号 | 主题 | 方案文档 | 配方 / 改动 | 状态 |
 |---|---|---|---|---|
@@ -14,8 +14,8 @@
 | E4 | 网络加深 ×3（42 层） | `ABLATION_448_P8_GPP64_DEPTH3X.md` | 6/12/24 层，from scratch 120K | ❌ 判负归档（海思 B004 −0.19 dB） |
 | E5 | 三级联 CascadeTwoExpert | `ABLATION_448_P8_GPP64_CASCADE.md` | 3×14 层，E3 C80K + 迁移产物 + proj 随机 | 🟦 已训 80K，六方评测见 `hisilicon_bench/sixway_e5`（结论待回填本文件） |
 | **E6-1** | GT 深度监督（距离 L1，仅输入视角） | `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md` | Hypersim 米制 GT，w=1000，单侧腐蚀 1 px；纯臂 → DL3DV+Hypersim 各半混合臂 | ✅ 已出结论：几何改善（target 深度 −33%），海思自一致 −1.01 dB（见 2026-12-18 / 12-22 条目） |
-| **E6-2** | 降合成占比 + UE 人像 RGB 域 | `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md` | DL3DV 50 / Hypersim 25 / UE 25（UE 无米制深度，只做 RGB） | 🟨 方案，待跑 |
-| **E6-3** | 3D 最近邻（Chamfer）匹配 | `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_3_CHAMFER.md` | L1-Chamfer，去掩码，邻域 + 全局候选；以 E6-2 数据为底 | 🟨 方案，待 E6-2 后决定 |
+| **E6-2** | 分两段训练 + 多数据集（v3）：A 段几何 → B 段产品域外观 | `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md` | A 段 60K：WildRGB-D 25 / Hypersim 20 / BlendedMVS 10 / DL3DV 30 / UE 15（深度样本 45%，1e-5）→ B 段 60K：DL3DV 60 / UE 25 / 深度锚 15%（5e-6）；不做混训对照；两道闸门（A-60K 几何、B 段 71 号 dist 直方图） | 🟨 方案 v3，待跑（数据准备中：WildRGB-D 未下载、ScanNet++ 审核中、BlendedMVS 待转） |
+| **E6-3** | 3D 最近邻（Chamfer）匹配 | 同上 §1.6 + 附录 A（原独立文档已删除） | L1-Chamfer，去掩码，邻域 + 全局候选；不单独做 120K 消融——200 步梯度标定 + 5K 步 pixel L1 vs Chamfer 四项判据决定是否直接启用；A 段前 2K 步保留 pixel L1 | 🔁 并入 E6-2，由 5K 冒烟决定是否启用 |
 | E7 | 随机背景 + alpha_dense_loss | `ABLATION_448_P8_GPP64_ALPHA_BG.md` | 训练期随机背景 + alpha 饱和先验，E3 C80K 续训 80K | ✅ 已跑并分析，六方 PPT（2026-12-21）；σ 分布见文档 §14 |
 | **E8-1** | 768² / p8 / gpp16 | `ABLATION_768_P8_GPP16.md` | E3 C80K 续训（DL3DV-2K），实际 bias −2.0 / scale_bias −6.9（§12）；蓝区 H100 流水线 `canada_h100/60–65` | ✅ 已跑 6K / 26K，五方 PPT（2026-12-21）；σ 分布见 §13 |
 | **E8-2** | 768² / p8 / gpp4（位置数同 E8-1，碎片减到 1/4） | `ABLATION_768_P8_GPP4.md` | 只变 gpp，bias / scale_bias / 步数沿用 E8-1 实际口径，26K 单段；验证每位置碎片数对活高斯比例的独立作用（原设想 gpp8 因完全平方数断言不可行） | 🟨 方案，待跑 |
