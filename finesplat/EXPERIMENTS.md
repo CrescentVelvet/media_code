@@ -23,6 +23,31 @@
 | **E9-1** | 768² 输出 / 448² 几何分支（p8/gpp64，E3 C80K 冻结）+ 768² 外观分支：特征注入路线（HD-VGGT 式） | `ABLATION_768_DUAL_BRANCH.md` | 高分辨率卷积特征按高斯源像素采样，与 detach 的 token 拼接过零初始化残差头；渲染器不动。3090 实测：E8-1 一步 ≈1.87 s / 主干激活 13.2 GB；E9-1 推算 ≈1.32 s / 4.9 GB，+VGG 缓存 ≈1.10 s。前置诊断（尺度头 768 校准，不编号）→ E9-1；解冻 / opacity 门控为 E9-1 的触发式变体；几何分支 gpp 待 E8-2 结论 | 🟪 方案完成（含 3090 profile 与 WorkBuddy 评审处置），待黄区 profile 与前置诊断 |
 | **E9-2** | 768² 输出 / 逐高斯纹理图：纹理图路线（LGTM 式） | 同上 §1.2 | 投影纹理 + 定制 gsplat 纹理采样；在特征注入之上文献收益仅 ΔLPIPS −0.01 | ⬜ 预留，E9-1 显示纹理仍是瓶颈且目标走向 2K+ 时立项 |
 
+## 2026-12-22（夜）· 同事指导包核对：公开版 omg 不会生成 FlashAttention；App 内 768² 要走 GPU 注意力或主机侧分块
+
+指导包：`D:\dataset\测试数据\前馈重建训练结果\TwinSplat768_FA_v2\kirin9050_ondevice_guidance_kit`（5 问答复 + 5 个参考文件）。
+
+**一句话结论：同事确认公开版 CANN 9.2.0 的 omg（他和我用的是同一套）不会把注意力融成 `LmFlashAttentionFp16`，
+他的 fa_v2.omc 用的是内部 DDK；他在 App 内跑 768²/896² 的做法是「拆 18–25 段（单段 ≤60 MB）+ 严格串行 +
+长序列注意力放到 Maleoon GPU Vulkan Compute FlashAttention-2」。相机矩阵他同样放 CPU。我们的 256² 链路与他的做法一致，
+768² 的差距只在注意力这一层。**
+
+逐条核对：
+- Q1 FA 融合：他们试了 16+ 种 ONNX 写法都不触发，日志有 `llmConfigNode not find` / `LmFlashAttentionFp16 ... not find`，
+  公开版缺该算子的格式配置表 → 我前面 6 种写法不触发是工具链限制，不是导出问题。
+- Q2 编译：同一套 toolkit 9.2.0 + CANN-Kit-tools 7.0.1.0；他建议 `--use_origin_format=true` + FP16 I/O。
+  我实测 FP16 I/O 对内存估算无影响（384² p1b 仍 422 MB）。
+- Q3 运行：`model_run_tool_internal` 是内部工具，零售机 hdc 直接跑会被拦（rc=126）→ 之前提议的工具进程实验不可行。
+- Q4 App 内拆分：rc=1 多为鉴权/能力校验（553 MB 单模型即此类，与我们一致），rc=3 才是内存；建议单段 ≤60 MB、
+  单 executor、GPU 注意力、小 batch。我实测：384² p1b（422 MB）在干净进程里单独加载仍在 Executor_Construct 失败，
+  p1a（216 MB）可过 → 我们这台机器的 App 配额在 216–422 MB，与他「429 MB 可过」的说法不一致，以本机实测为准。
+- Q5 相机矩阵：100% CPU FP64 算好打包喂入，与我们 `B005_CPU_PROJMATS` 完全一致。
+- 其它可借鉴的避坑：避免 `permute(0,2,1,3)`、大通道 1×1 Conv、DepthToSpace、Erf GELU。
+
+下一步二选一（可并行）：A. 主机侧按 Query 分块（每块单独调 NPU，无权重注意力模型 + pre/post 拆块），
+  复用 NNRt，风险低，768² 预计 20–40 s；B. 按同事方案把注意力放到 GPU Vulkan Compute FA-2（他测 16 头 × 7880² 约 410 ms），
+  速度快但要在 App 里新引入 Vulkan Compute。若能拿到内部 DDK，则 NPU 原生 FA + 细拆即可。
+
 ## 2026-12-22（夜）· 768² / 384² 导出：被 omg 的内存估算卡住，需要把注意力分块搬到 C++ 侧
 
 **一句话结论：768² 与 384² 的 8 段都能导出、编译、PRoPE 五段 NPU-only，但真机加载失败——omg 对图内「按 Query 分块」
