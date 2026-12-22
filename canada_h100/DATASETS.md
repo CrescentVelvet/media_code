@@ -21,6 +21,7 @@
 | Hypersim（原始） | E6 深度监督（蓝区） / 几何评测 | ⏳ 已排队：2K 数据就位后自动全量下载（3 场景链路已验证） | `/data/sata/00950754/datasets/hypersim_raw` |
 | ScanNet++（原始） | 计划：训练 | ⏳ **申请审核中**；通过后拿官方下载脚本再写 66 号 | 目标 `/data/sata/00950754/datasets/scannetpp_raw` |
 | WildRGB-D（原始） | 计划：训练（物体级 RGB-D 视频，带位姿/深度） | 📋 下载方式已定（14 号 + `--repo-type model`），**未开始**（3.4 TB，待排期） | 目标 `/data/sata/00950754/datasets/wildrgbd` |
+| MVHumanNet++（原始） | 候选：多视角人体（16 机位、1024²、带 mask/相机/SMPL-X/深度/法线） | 📋 **需先填表 + ModelScope 账号授权**（匿名访问 API 返回 dataset not found）；体积【待授权后查】 | 目标 `/data/sata/00950754/datasets/mvhumannet_pp` |
 | FineSplat_Datasets `scannetpp/`（官方 test 包） | 计划：ScanNet++ 官方协议评测 | 📋 复用 14 号 + `--include` | 目标 `/data/sata/00950754/datasets/scannetpp` |
 
 ## 1. DL3DV（原始 zip）
@@ -96,6 +97,18 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 预计 | 下载 3.37 TB @ ~115 MB/s ≈ 8 h；解压 HDD 写 bound，约 10–15 h。⚠️ 与 2K 转换 / Hypersim 同盘，必须排队 |
 | 状态 | 2026-12-21：14 号已支持 model 仓 + `--include` + 递归列目录（`--list` 实测通过）；68 号已写未实跑；**下载未开始，等排期** |
 
+## 6b. MVHumanNet++（GAP-Lab CUHK-SZ，多视角日常着装人体，2025）
+
+| 项 | 内容 |
+|---|---|
+| 来源 | ModelScope 数据集 `GAP-Lab/MVHumanNet_plusplus`（**不在 HF**）。流程：阅读 Terms of Use（非商业研究）→ 填 Google 表单 → ModelScope 账号获得访问 → 用 ModelScope SDK/CLI 下载。2026-12-22 从 H100 匿名调 API 返回 `dataset not found`，说明按账号授权 |
+| 内容 | MVHumanNet 的扩展版：4,500 身份 / 9,000 套服装 / 60,000 动作序列的基础上去掉约 7,000 套；每套只用**同高度的 16 个机位**，图像**每 25 帧采样一次**（原视频 60 帧，通常 0025…1500 + 一张 A-pose） |
+| 结构 | `main_data/{train,test}/<id>/{images/cam_00…15/<frame>.jpg（1024²）, masks/cam_xx/, cameras/cam_xx/camera.npz, openpose/, smplx_params.npz}`；`absdepth/<id>/depths/cam_xx/<frame>.exr`；`normal/<id>/normal/cam_xx/<frame>.jpg` |
+| 打包 | `main_data_part*.tar.gz`（6 卷，`cat` 后解）、`absdepth_part*.tar.gz`、normal |
+| 位姿 / 内参 | 每机位一个 `camera.npz`（字段约定【待下载一个序列后核实】）；深度为 exr 绝对深度，需 OpenEXR 读取 |
+| 用途匹配 | 对前馈人体/人像重建相关（与 UE 人像、Hypersim 几何监督同类），但时间采样稀（25 帧间隔）只适合跨机位 NVS，不适合时序；进入训练格式需要新转换器（相机约定、mask 背景、深度） |
+| 状态 | 2026-12-22 评估：**可下，但前置是表单 + ModelScope 授权**；体积未核实；下载脚本编号 69（待授权后看到文件清单再写） |
+
 ## 7. 待核实清单
 
 | # | 项 | 怎么核 |
@@ -107,3 +120,4 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 5 | DL3DV-ALL-4K 是否还要下（40 TB，占 sata 一半） | 决策项 |
 | 6 | WildRGB-D 分卷拼接 + python 解压是否通过 CRC | 先下最小的一个多分卷类别（如 razor）实跑 68 号 |
 | 7 | Hypersim 全量下载耗时与总量 | 67 号跑完后看 `logs/download_*.log` 与 `du -sh` |
+| 8 | MVHumanNet++ 体积、`camera.npz` 字段约定、ModelScope 从迪拜的下载速度 | 授权后看 ModelScope 文件清单；下 1 个序列探速与读 npz |
