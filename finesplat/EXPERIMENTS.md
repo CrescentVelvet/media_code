@@ -4,18 +4,55 @@
 
 ## E 编号 → 方案文档索引（2026-12-22 加；文件名保持 `ABLATION_<配方>_<主题>.md`，编号只在此表与文档首行）
 
+状态图例：✅ 已闭合 / 已出结论　🟦 已跑、结论待回填　🟨 方案、待跑　🟪 调研完成、待决策　⬜ 预留、未立项　❌ 判负归档
+
 | 编号 | 主题 | 方案文档 | 配方 / 改动 | 状态 |
 |---|---|---|---|---|
-| 第一轮 | 448²/p8/gpp64 改线 | `ABLATION_448_P8_GPP64.md` | MVP₁ → 2Xplat TwoExpert（KC 薄壳），448² 自重建 | 已闭合 |
-| E1 | lr 1e-5 + warmup 2000 | `ABLATION_448_P8_GPP64_NEXT_ROUND.md` | 只改优化参数 | 已闭合 |
-| E2 / E3 | target random 采样 | 同上 | E3 = E1 + random target，85K 跑完，C80K 最佳 | 已闭合；C80K 为后续各臂暖启起点 |
-| E4 | 网络加深 ×3（42 层） | `ABLATION_448_P8_GPP64_DEPTH3X.md` | 6/12/24 层，from scratch 120K | 判负归档（海思 B004 −0.19 dB） |
-| E5 | 三级联 CascadeTwoExpert | `ABLATION_448_P8_GPP64_CASCADE.md` | 3×14 层，E3 C80K + 迁移产物 + proj 随机 | 已训 80K，六方评测见 `hisilicon_bench/sixway_e5`（结论待回填本文件） |
-| **E6-1** | GT 深度监督（距离 L1，仅输入视角） | `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md` | Hypersim 米制 GT，w=1000，单侧腐蚀 1 px；纯臂 → DL3DV+Hypersim 各半混合臂 | 已跑：几何改善（target 深度 −33%），海思自一致 −1.01 dB（见 2026-12-18 / 12-22 条目） |
-| **E6-2** | 降合成占比 + UE 人像 RGB 域 | `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md` | DL3DV 50 / Hypersim 25 / UE 25（UE 无米制深度，只做 RGB） | 方案，待跑 |
-| **E6-3** | 3D 最近邻（Chamfer）匹配 | `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_3_CHAMFER.md` | L1-Chamfer，去掩码，邻域 + 全局候选；以 E6-2 数据为底 | 方案，待 E6-2 后决定 |
-| E7 | 随机背景 + alpha_dense_loss | `ABLATION_448_P8_GPP64_ALPHA_BG.md` | 训练期随机背景 + alpha 饱和先验，E3 C80K 续训 80K | 已跑，六方 PPT（2026-12-21） |
-| E8 | 768² / p8 / gpp16 | `ABLATION_768_P8_GPP16.md` | E3 C80K 续训 120K（DL3DV-2K），蓝区 H100 流水线 `canada_h100/60–65` | 已跑 6K / 26K，五方 PPT（2026-12-21） |
+| 第一轮 | 448²/p8/gpp64 改线 | `ABLATION_448_P8_GPP64.md` | MVP₁ → 2Xplat TwoExpert（KC 薄壳），448² 自重建 | ✅ 已闭合 |
+| E1 | lr 1e-5 + warmup 2000 | `ABLATION_448_P8_GPP64_NEXT_ROUND.md` | 只改优化参数 | ✅ 已闭合 |
+| E2 / E3 | target random 采样 | 同上 | E3 = E1 + random target，85K 跑完，C80K 最佳 | ✅ 已闭合；C80K 为后续各臂暖启起点 |
+| E4 | 网络加深 ×3（42 层） | `ABLATION_448_P8_GPP64_DEPTH3X.md` | 6/12/24 层，from scratch 120K | ❌ 判负归档（海思 B004 −0.19 dB） |
+| E5 | 三级联 CascadeTwoExpert | `ABLATION_448_P8_GPP64_CASCADE.md` | 3×14 层，E3 C80K + 迁移产物 + proj 随机 | 🟦 已训 80K，六方评测见 `hisilicon_bench/sixway_e5`（结论待回填本文件） |
+| **E6-1** | GT 深度监督（距离 L1，仅输入视角） | `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md` | Hypersim 米制 GT，w=1000，单侧腐蚀 1 px；纯臂 → DL3DV+Hypersim 各半混合臂 | ✅ 已出结论：几何改善（target 深度 −33%），海思自一致 −1.01 dB（见 2026-12-18 / 12-22 条目） |
+| **E6-2** | 降合成占比 + UE 人像 RGB 域 | `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md` | DL3DV 50 / Hypersim 25 / UE 25（UE 无米制深度，只做 RGB） | 🟨 方案，待跑 |
+| **E6-3** | 3D 最近邻（Chamfer）匹配 | `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_3_CHAMFER.md` | L1-Chamfer，去掩码，邻域 + 全局候选；以 E6-2 数据为底 | 🟨 方案，待 E6-2 后决定 |
+| E7 | 随机背景 + alpha_dense_loss | `ABLATION_448_P8_GPP64_ALPHA_BG.md` | 训练期随机背景 + alpha 饱和先验，E3 C80K 续训 80K | ✅ 已跑并分析，六方 PPT（2026-12-21）；σ 分布见文档 §14 |
+| **E8-1** | 768² / p8 / gpp16 | `ABLATION_768_P8_GPP16.md` | E3 C80K 续训（DL3DV-2K），实际 bias −2.0 / scale_bias −6.9（§12）；蓝区 H100 流水线 `canada_h100/60–65` | ✅ 已跑 6K / 26K，五方 PPT（2026-12-21）；σ 分布见 §13 |
+| **E8-2** | 768² / p8 / gpp4（位置数同 E8-1，碎片减到 1/4） | `ABLATION_768_P8_GPP4.md` | 只变 gpp，bias / scale_bias / 步数沿用 E8-1 实际口径，26K 单段；验证每位置碎片数对活高斯比例的独立作用（原设想 gpp8 因完全平方数断言不可行） | 🟨 方案，待跑 |
+| E8-3（预留） | 768² / p8 / gpp64 | — | 对 B003 隔离位置数、对 E8-1 隔离 gpp，一次补齐两条对照（E8-1 文档 §1.3 的 E8b） | ⬜ 预留，未立项 |
+| **E9** | 768² 后降算力：双分支（448 几何 + 768 外观）调研与方案 | `RESEARCH_768_EFFICIENCY_DUAL_BRANCH.md` | 高分辨率图像只走轻量卷积、按高斯位置注入解码器；先 profile 再做 stage1 窗口注意力 / VGG 缓存；后续子臂记 E9-1 / E9-2 | 🟪 调研完成，方案待 profile |
+
+## 2026-12-22 · 高斯级 σ 分布三方对比：死高斯由容量分配决定，E8-1 改结构活高斯 6%→25%
+
+**一句话结论：像素级 α≈1 不代表碎片（高斯）用得好。E3 94% 的高斯 σ<0.1（关着），竞品只有 11%；
+E7 用 loss 推了 80K 只到 90%，E8-1 改结构 6K 步就到 76%。opacity 的杠杆在结构（位置数 × 每位置碎片数），
+不在像素级 loss。** 数据来自 34 例导出 PLY（σ = sigmoid(opacity logit)，全部高斯，34 例合并），
+文件 `hisilicon_bench/opacity_hist_{b003_vs_e7_80k,hisi,e8_vs_others}.json`，详见
+`ABLATION_448_P8_GPP64_ALPHA_BG.md` §14、`ABLATION_768_P8_GPP16.md` §13。
+
+| | B003（E3） | E7 | E8-1 6K | E8-1 26K | 海思竞品 |
+|---|---|---|---|---|---|
+| σ<0.1（关着） | 93.8% | 90.0% | 76.1% | **74.6%** | **11.3%** |
+| σ∈0.1–0.9 | 6.2% | 9.9% | 23.8% | 25.0% | 82.9% |
+| σ≥0.9 | 0.00% | 0.07% | 0.12% | 0.33% | 5.8% |
+| mean σ | 0.030 | 0.042 | 0.085 | 0.093 | 0.415 |
+| 活高斯 / 例 | ~12 万 | ~19 万 | ~35 万 | ~37 万 | ~110 万 |
+| 整体关着的位置 | 53% | 42% | — | 40% | 1.8% |
+| 海思 self PSNR | 23.54 | 23.74 | 24.44 | 24.67 | 24.59 |
+
+读法与修正：
+1. 「半透明 = 偷懒解」不成立——竞品 83% 的高斯是半透明、可见高斯 σ 中位数 0.45，却是六方最强。
+   E7 文档 §13.3「中间态 >20% → 推 σ→1」分支作废。
+2. E7 的 +0.20 dB 与 alpha 改善无关（α 增益 >0.02 的 14 例 +0.19，其余 +0.21，r=+0.34），主体是续训收益；
+   像素级 α 在训练分布上从第 0 步起≈1，`|1−α|` 与随机背景的梯度≈0，白底续训对照仍未跑。
+3. E8-1 用 25% 活追平竞品 self PSNR：opacity 分布是容量使用的指纹，不直接决定 self PSNR。
+   E8-1 6K→26K 活比例 24%→25% 不变，说明该配置下再训不会更活，要变只能改配置 → 立项 E8-2（gpp4）。
+4. 竞品 PLY 结构：1,240,064 = 155,008 × 8、死高斯为 −10000 哨兵且按 8 成组 → 固定槽位前馈结构，
+   位置密度约 0.31/像素（我们 p8 下 0.016），约 20×；mean logit −34 由哨兵主导，不可作指标。
+
+口径：σ 直方图在海思 34 例（跨域、推理态）上算，不是 DL3DV 训练场景；E8-1 实际 bias −2.0 与设计 +4.0 不同，
+E8-1 同时改了分辨率 / gpp / bias，增益不能单独归因；给领导看的 PPT 图用线性纵轴，技术版对数轴。
+汇报：`D:\ppt\20261217-海思vsFineSplat六方对比E7.pptx` 第 41–45 页（原 40 页未改，备份在 `D:\ppt\_backup\`）。
 
 ## 2026-12-22（晚）· App 相机接入打通：采集 → B005 → 查看页，手机输出 vs FP32 cos ≥ 0.9998
 

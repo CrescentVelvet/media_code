@@ -1,8 +1,8 @@
-# ABLATION_768_P8_GPP16.md — E8：768² / patch=8 / gpp=16，E3 C80K 续训 120K（DL3DV-2K）
+# ABLATION_768_P8_GPP16.md — E8-1：768² / patch=8 / gpp=16，E3 C80K 续训 120K（DL3DV-2K）
 
 > 立项 2026-12-19。**状态：E8 改在蓝区 H100 跑（`canada_h100/60–64 号`，README §6.8）；黄区那次 -2.0 的起训不作主结果，见 §12。**
 > 编号占用：E1–E3 见 `ABLATION_448_P8_GPP64_NEXT_ROUND.md`，E4 `…_DEPTH3X.md`，E5 `…_CASCADE.md`，
-> E6 `…_DEPTH_SUPERVISION.md`，E7 `…_ALPHA_BG.md`，**E8 = 本文档**。
+> E6 `…_DEPTH_SUPERVISION.md`，E7 `…_ALPHA_BG.md`，**E8-1 = 本文档**（E8-2 = gpp4 子臂 `ABLATION_768_P8_GPP4.md`，E8-3 预留 gpp64@768）。
 > 训练与评测在黄区 B200 手动执行；本文所有【待实测】【待核实】项以首轮回填为准。
 > 结论先行，推导在后。行号按本机 `C:\code\2Xplat` 与 `finesplat/` 当前文件。
 
@@ -477,6 +477,10 @@ E8-26K 整体关着的位置降到 40%，存活位置平均用 ~7/16；竞品 98
 ① E8 续到 120K 并补 DL3DV 留出 + ED 多视角一致性；② 白底续训对照；③ 测算 patch 8→4；
 ④ 稀疏上下文 batch 让随机背景 / α loss 在空洞处有作用对象。self PSNR 对 opacity 不敏感，
 后续以留出视角为主判据。
+
+**拆解实验已立项**：`ABLATION_768_P8_GPP4.md`（E8-2，768²/p8/gpp4，位置数与本实验相同、碎片数减到
+1/4），单独验证「每位置碎片数」对活高斯比例的作用。原设想 gpp8 因 `model.py:721-723` 的完全平方数
+断言不可行，按 gpp4 设计。
 
 ### 13.5 汇报材料
 
