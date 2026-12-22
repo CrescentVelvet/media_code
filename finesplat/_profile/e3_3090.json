@@ -1,0 +1,268 @@
+{
+  "device": "NVIDIA GeForce RTX 3090",
+  "torch": "2.4.1+cu121",
+  "ckpt": "/mnt/d/dataset/测试数据/前馈重建训练结果/B003-ABLATION_448_P8_GPP64_e3/ckpt_0000000000080000.pt",
+  "cfg": "/mnt/c/code/media_code/finesplat/configs/stage1/exp448_p8_gpp64_2xplat.yaml",
+  "views": 10,
+  "targets": 10,
+  "iters": 5,
+  "resolutions": [
+    {
+      "res": 448,
+      "views": 10,
+      "targets": 10,
+      "n_gaussians": 2007040,
+      "forward_no_grad": {
+        "raymap": {
+          "ms": 0.99,
+          "peak_gb": 1.86,
+          "act_gb": 0.17
+        },
+        "stage1_tokenize_encode": {
+          "ms": 9.17,
+          "peak_gb": 2.0,
+          "act_gb": 0.26
+        },
+        "stage2_group_cross_view": {
+          "ms": 14.59,
+          "peak_gb": 1.93,
+          "act_gb": 0.15
+        },
+        "stage3_global_cross_view": {
+          "ms": 18.81,
+          "peak_gb": 2.06,
+          "act_gb": 0.07
+        },
+        "dpt_decode": {
+          "ms": 74.52,
+          "peak_gb": 3.72,
+          "act_gb": 1.22
+        },
+        "render_inference_seq": {
+          "ms": 46.64,
+          "peak_gb": 2.78,
+          "act_gb": 0.28
+        }
+      },
+      "train_step": {
+        "backbone_fwd_grad": {
+          "ms": 115.72,
+          "peak_gb": 7.05,
+          "act_gb": 4.86
+        },
+        "render_fwd_grad": {
+          "ms": 52.72,
+          "peak_gb": 2.37,
+          "act_gb": 0.26
+        },
+        "loss_l2_fwd_bwd": {
+          "ms": 0.18,
+          "peak_gb": 2.19,
+          "act_gb": 0.05
+        },
+        "loss_perceptual_fwd_bwd": {
+          "ms": 74.46,
+          "peak_gb": 4.56,
+          "act_gb": 2.42
+        },
+        "loss_lpips": {
+          "ms": null,
+          "note": "weight=0, not built"
+        },
+        "render_plus_loss_bwd": {
+          "ms": 350.36,
+          "peak_gb": 5.06,
+          "act_gb": 2.65
+        },
+        "perceptual_pred_only_fwd_bwd": {
+          "ms": 47.02,
+          "peak_gb": 3.13,
+          "act_gb": 1.38
+        },
+        "perceptual_target_only_no_grad": {
+          "ms": 35.7,
+          "peak_gb": 2.81,
+          "act_gb": 1.05
+        },
+        "backbone_fwd_bwd": {
+          "ms": 343.89,
+          "peak_gb": 7.08,
+          "act_gb": 3.88
+        },
+        "backbone_bwd_only_est": {
+          "ms": 228.17
+        }
+      }
+    },
+    {
+      "res": 768,
+      "views": 10,
+      "targets": 10,
+      "n_gaussians": 5898240,
+      "forward_no_grad": {
+        "raymap": {
+          "ms": 2.73,
+          "peak_gb": 2.48,
+          "act_gb": 0.5
+        },
+        "stage1_tokenize_encode": {
+          "ms": 42.62,
+          "peak_gb": 2.86,
+          "act_gb": 0.76
+        },
+        "stage2_group_cross_view": {
+          "ms": 39.14,
+          "peak_gb": 2.6,
+          "act_gb": 0.43
+        },
+        "stage3_global_cross_view": {
+          "ms": 48.11,
+          "peak_gb": 2.6,
+          "act_gb": 0.21
+        },
+        "dpt_decode": {
+          "ms": 205.5,
+          "peak_gb": 6.99,
+          "act_gb": 3.58
+        },
+        "render_inference_seq": {
+          "ms": 144.74,
+          "peak_gb": 4.33,
+          "act_gb": 0.91
+        }
+      },
+      "train_step": {
+        "backbone_fwd_grad": {
+          "ms": 332.95,
+          "peak_gb": 16.62,
+          "act_gb": 14.14
+        },
+        "render_fwd_grad": {
+          "ms": 150.26,
+          "peak_gb": 4.07,
+          "act_gb": 0.86
+        },
+        "loss_l2_fwd_bwd": {
+          "ms": 0.49,
+          "peak_gb": 3.43,
+          "act_gb": 0.14
+        },
+        "loss_perceptual_fwd_bwd": {
+          "ms": 23788.71,
+          "peak_gb": 10.32,
+          "act_gb": 7.03
+        },
+        "loss_lpips": {
+          "ms": null,
+          "note": "weight=0, not built"
+        },
+        "render_plus_loss_bwd": {
+          "ms": 31558.4,
+          "peak_gb": 11.76,
+          "act_gb": 7.72
+        },
+        "perceptual_pred_only_fwd_bwd": {
+          "ms": 355.94,
+          "peak_gb": 6.11,
+          "act_gb": 3.99
+        },
+        "perceptual_target_only_no_grad": {
+          "ms": 216.82,
+          "peak_gb": 5.22,
+          "act_gb": 3.09
+        },
+        "backbone_fwd_bwd": {
+          "ms": 1118.75,
+          "peak_gb": 16.74,
+          "act_gb": 13.15
+        },
+        "backbone_bwd_only_est": {
+          "ms": 785.8
+        }
+      }
+    }
+  ],
+  "dual_branch": {
+    "geometry_448_fwd_grad": {
+      "ms": 114.07,
+      "peak_gb": 7.1,
+      "act_gb": 4.86
+    },
+    "appearance_branch_fwd_bwd": {
+      "ms": 87.82,
+      "peak_gb": 7.48,
+      "act_gb": 4.96
+    },
+    "render768_200k_fwd_bwd": {
+      "ms": 312.75,
+      "peak_gb": 3.5,
+      "act_gb": 0.72
+    }
+  },
+  "attention_bench": {
+    "448": {
+      "L": 3140,
+      "d": 256,
+      "full": {
+        "ms": 1.11,
+        "peak_gb": 1.6,
+        "act_gb": 0.01
+      },
+      "window_32x32": {
+        "ms": 1.03,
+        "peak_gb": 1.63,
+        "act_gb": 0.03
+      }
+    },
+    "768": {
+      "L": 9220,
+      "d": 256,
+      "full": {
+        "ms": 6.04,
+        "peak_gb": 1.67,
+        "act_gb": 0.04
+      },
+      "window_32x32": {
+        "ms": 1.5,
+        "peak_gb": 1.75,
+        "act_gb": 0.06
+      }
+    }
+  },
+  "dpt_bench": {
+    "448": {
+      "features_1024": {
+        "ms": 200.18,
+        "peak_gb": 3.25,
+        "act_gb": 0.34,
+        "params_m": 123.5
+      },
+      "features_256": {
+        "ms": 21.92,
+        "peak_gb": 3.26,
+        "act_gb": 0.23,
+        "params_m": 10.8
+      }
+    },
+    "768": {
+      "features_1024": {
+        "ms": 598.43,
+        "peak_gb": 5.07,
+        "act_gb": 1.94,
+        "params_m": 123.5
+      },
+      "features_256": {
+        "ms": 59.2,
+        "peak_gb": 4.0,
+        "act_gb": 0.75,
+        "params_m": 10.8
+      }
+    }
+  },
+  "render768_gpp16_fwd_bwd": {
+    "ms": 178.67,
+    "peak_gb": 3.39,
+    "act_gb": 0.53
+  },
+  "n_gaussians_gpp16": 1474560
+}
