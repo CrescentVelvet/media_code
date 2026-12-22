@@ -2,6 +2,23 @@
 
 按日期倒序。所有数字都标了口径；**没跑过的就写「未跑」，不填估计值**。
 
+## 2026-12-22（下午）· 对照同事的 TwinSplat768 fa_v2.omc（单 OMC、原生 FlashAttention）
+
+同事用 DDK510 把同结构（p8 g16，输入 image[10,3,768,768]+fxfycxcy+c2w，输出 xyz/feature/scale/rotation/opacity）
+的 768 模型编成**单个 553 MiB OMC**，`NPU:1, CPU:0`，精度 rel L2 0.1–0.5%，在他的手机上用系统工具进程
+`model_run_tool_internal` 跑 5.7 s（768²）。对我们的意义：
+
+1. **单 OMC 路线在第三方 App 里走不通**：把 fa_v2.omc 打进 HAP 上机，`Compilation_Build` 直接 rc=1（与此前
+   200 MiB 失败一致，App 侧鉴权/配额上限 ≈192 MiB）。拆段仍必要。
+2. **原生 FlashAttention 可用**：`strings` 看到 14 个 `LmFlashAttentionFp16`，他的做法是把注意力的 (N,H) 折成
+   (1,N·H) 再送 FA 核，规避 qN>1 时跨批/头混叠。我们当初融合 SDPA 算错（stage1 cos 0.19）很可能就是同一个
+   混叠问题——值得按他的布局重试，替换掉手写 MatMul→Softmax（p1/p7 的大头）。
+3. **他的编译器认更多算子**：omc 里有 466 个 BatchMatMulV2、ResizeBilinearV2、Reciprocal、Tanh 均落 NPU，
+   而我们的 omg（CANN Kit 9.2.0 + CANN-Kit-tools 7.0.1.1）需要改写这些算子，PRoPE 段还有 2–4 个子图落 CPU。
+   下一步问清 DDK510 的 omg 版本/下载与编译参数，换编译器重编我们的 8 段。
+4. 他的精度口径（rel L2 0.1–0.5%，cos 0.99999）与我们整链 cos 0.9997–0.99998 相当；他 768² 用时 5.7 s
+   是系统工具进程口径，与我们的 App 内 256² 8.9 s 不能直接比，但说明还有明显提速空间。
+
 ## 2026-12-22（下午）· PRoPE 在 Kirin 9050 上跑通：元凶是相机矩阵，改 CPU 计算后整链 cos ≥ 0.9997
 
 **一句话结论：PRoPE 并非"算子不支持"。逐算子探针（104 号）证明逐 token 投影的 4 种写法、RoPE、SDPA 在真机上
