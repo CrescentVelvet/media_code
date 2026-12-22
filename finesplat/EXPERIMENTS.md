@@ -17,6 +17,26 @@
 | E7 | 随机背景 + alpha_dense_loss | `ABLATION_448_P8_GPP64_ALPHA_BG.md` | 训练期随机背景 + alpha 饱和先验，E3 C80K 续训 80K | 已跑，六方 PPT（2026-12-21） |
 | E8 | 768² / p8 / gpp16 | `ABLATION_768_P8_GPP16.md` | E3 C80K 续训 120K（DL3DV-2K），蓝区 H100 流水线 `canada_h100/60–65` | 已跑 6K / 26K，五方 PPT（2026-12-21） |
 
+## 2026-12-22（晚）· App 相机接入打通：采集 → B005 → 查看页，手机输出 vs FP32 cos ≥ 0.9998
+
+**一句话结论：App 里新增 `runB005Recon`（采集产物 → 预处理 → 8 段链 → scene.ply），重建页可切换「B005」引擎。
+用同事之前采集的桌面场景（10 视角，AR-SfM 位姿）实测：整次 7.7 s，163,840 个高斯；把手机实际喂给模型的输入
+落盘拉回，在 PC 上用同一组输入跑 FP32，六个字段 cos 0.99983–0.99994，gsplat 渲染 PSNR 27–30 dB。**
+
+预处理（与 100 号 `build_b005_device_inputs` 同口径）：`imgs_01.bin` 或原始帧 `raw/raw_XXXX.rgb`（1008² RGB，按前端
+`srcIndices` 取视角）→ 面积滤波 256²；K504 × 256/504；位姿按 2Xplat `_normalize_poses_to_input_frame` 归一化。
+输出映射：xyz 直通；scale → log_scale（截断 ±12/8）；rotation 直通（渲染时归一化）；opacity 直通；feature [N,4,3] →
++f_dc + f_rest（App 写入器按 INRIA 62 维布局：R 一阶项在 0–2、G 15–17、B 30–32）。
+
+踩坑：① 第一版 C++ 的 `world_to_avg` 把平均相机旋转写成了 R 而不是 Rᵀ，手机 c2w 是参考的转置（xyz cos 掉到 0.954、
+f_rest 0.31）；把手机实际输入落盘逐项对比后定位（内参/图片一致、c2w 最大差 0.32），修正后全部恢复。
+② 核对脚本最初按 f_rest_0..8 读 PLY，实际写入器按 INRIA 布局分散存放，读到 0 导致误判。
+③ finesplat env 的 gsplat JIT 不可用，渲染对照改在 vggt_human env 跑（108 号）。
+
+画质：256² 模型重建画面模糊（能看出桌面/绿垫/白面的颜色分布，蓝色小物件糊成一片），FP32 渲染同样模糊，
+属于模型在 256² 的表现，不是部署误差；要提升画质需要 768² 导出（分段大小与内存需重估）。
+查看页默认从输入相机位姿取景，画面与 PC 渲染一致。
+
 ## 2026-12-22（晚）· npufix 排查 CPU 子图：PRoPE 五段全部 NPU-only，端到端 8.9 s → 7.6 s
 
 **一句话结论：p1–p3c 五段落 CPU 的算子全是 `tiled_projmat` 的「双广播」Mul（[B,L,1,4] × [B,L,256,1]，ascendC 不支持

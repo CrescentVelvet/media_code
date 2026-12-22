@@ -13,7 +13,7 @@ param(
     [string]$DevEco = "D:\Program Files\Huawei\DevEco Studio",
     [string]$Serial = "9BH0226B24000407",
     [string]$Bundle = "com.loopgs.b005bench",
-    [ValidateSet("B005_BENCH", "B005_DUMP", "PROBE")]
+    [ValidateSet("B005_BENCH", "B005_DUMP", "B005_RECON", "PROBE")]
     [string]$Target = "B005_BENCH",
     [int]$Warmup = 1,
     [int]$Times = 5,
@@ -72,6 +72,11 @@ do {
 } until ($done)
 
 $jsonLine = Get-Content $log | Where-Object { $_ -like '{"ok"*' } | Select-Object -Last 1
+if ($Target -eq "B005_RECON") {
+    Get-Content $log | Where-Object { $_ -match "B005_RECON|error" } | Select-Object -Last 4 | ForEach-Object { Write-Host $_.Substring(0, [Math]::Min(400, $_.Length)) }
+    Write-Host "🎉 Done. 日志: $log"
+    return
+}
 if ($Target -eq "PROBE") {
     # PROBE 的日志是逐探针的文本行，输出在 files/b005/probe_out/<name>/out_0.bin，由 PC 侧与 ref 比 cos
     Get-Content $log | Where-Object { $_ -match "PROBE|error|Error" } | Select-Object -Last 12 | ForEach-Object { Write-Host $_ }

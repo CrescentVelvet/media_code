@@ -30,6 +30,8 @@ B005 ckpt ──98(WSL, 2Xplat)──▶ 8 段 ONNX(≤4 维) ──omg(CANN Kit
 | [104_probe_projmat.py](104_probe_projmat.py) | WSL | PRoPE 逐算子探针：整层注意力 / 相机矩阵 / SDPA 拆开上机对拍 |
 | [105_setup_omg_env.sh](105_setup_omg_env.sh) | WSL | 修 omg 编译环境（CANN 2.35 loader、ascendC 内核库的 Python 运行时），重装 CANN 后重跑 |
 | [106_probe_fa.py](106_probe_fa.py) | WSL | 原生 FlashAttention 探针：三处注意力的真实 q/k/v，多种图案上机对拍（目前均未触发融合） |
+| [107_check_camera_recon.py](107_check_camera_recon.py) | WSL | 相机接入核对：用手机采集目录在 PC 复现预处理并跑 FP32，与手机 scene.ply 逐字段比 cos |
+| [108_render_camera_recon.py](108_render_camera_recon.py) | WSL（gsplat 可用的 env） | 把 107 的 FP32 输出与手机 PLY 渲染成「输入 / FP32 / 手机」对照图 |
 | [101_compile_b005_omc.sh](101_compile_b005_omc.sh) | WSL | 98 导出 → omg 编译 8 段 → 拷进 bundle + 写 manifest.tsv |
 | [102_localize_b005_device.py](102_localize_b005_device.py) | WSL | 用真机各段 dump 逐段定位算错的段 |
 | [103_deploy_b005_hap.ps1](103_deploy_b005_hap.ps1) | Windows | 打 HAP → 装机 → 自动跑基准 → 取日志 / dump |
@@ -103,6 +105,26 @@ App 里「B005 基准」按钮等同于 `B005_BENCH`；`PROBE` 目标按 `bundle
 | 11 | bundle 解包按「文件大小相同即跳过」，换内容不换大小的文件（如参考输出）不会更新 | 103 号启动前删除参考文件强制重解 |
 | 12 | omg 必须用 CANN 自带 glibc 2.35 loader 启动；glibc 目录不能进 `LD_LIBRARY_PATH`（包装脚本的子进程会崩），只能通过 RUNPATH 注入；ascendC 内核库需要 cpython-310 的 libpython，其 libutil 要与 glibc 2.35 兼容 | 105 号一键修复，详见脚本头注释 |
 | 13 | ascendC 不支持一次在两个维度上广播的 Mul（`[B,L,1,4] × [B,L,256,1]`），会整段落 CPU；`expand` 出来的 BroadcastTo 也不支持 | 改成 MatMul / 显式 Tile；排查方法：调试级 omg 日志里搜 `check support succ[0]` |
+
+## 相机接入（拍一段 → B005 重建 → 查看页）
+
+App 内新增 `runB005Recon(modelsDir, filesDir, workDir, sceneDir, sceneName)`（`napi_b005_bench.cpp`）：
+读采集前端的 `frontend_poses.bin`（10 视角 c2w，OpenCV 约定；K504）和 `imgs_01.bin` 或原始帧 `raw/raw_XXXX.rgb`
+→ 面积滤波到 256²、内参按 256/504 缩放、位姿按 2Xplat `_normalize_poses_to_input_frame` 归一化（平均相机系 + 单位平移）
+→ 8 段链 → 转成 App 的 `GaussianSplat`（f_rest 按 INRIA 62 维布局）→ `scenes/<id>/scene.ply` + `cameras.json`。
+
+手机上两种用法：
+- **重建页**：把「重建引擎」切到 **B005**，点「开始 B005 自训模型重建」。需要先在采集页/一站式完成位姿解算（10 视角）。
+- **自动化**：`pwsh finesplat/103_deploy_b005_hap.ps1 -Target B005_RECON`，自动取最近一个已解算位姿的采集目录重建并切到查看页。
+
+重建后把 `work_tmp/<id>/{frontend_poses.bin,raw/}` 和 `scenes/<id>/` 拉回，用 107 + 108 在 PC 上做 FP32 对照：
+```bash
+python finesplat/107_check_camera_recon.py --case <拉回目录> --ckpt "$B005_CKPT" --out <目录>/check --no_render
+# gsplat 可用的 env（finesplat env 的 gsplat JIT 不可用）：
+python finesplat/108_render_camera_recon.py --check_dir <目录>/check --scene_root <目录>/scene
+```
+2026-12-22 实测（同事采集的桌面场景）：手机 PLY vs FP32 六个字段 cos 0.99983–0.99994，渲染 PSNR 27–30 dB；
+整次重建 7.7 s（预处理 0.18 s）。重建画面本身较模糊（256² 模型的表现，FP32 渲染同样模糊）。
 
 ## 产物归档
 
