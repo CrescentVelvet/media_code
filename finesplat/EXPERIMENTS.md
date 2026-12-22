@@ -2,6 +2,42 @@
 
 按日期倒序。所有数字都标了口径；**没跑过的就写「未跑」，不填估计值**。
 
+## E 编号 → 方案文档索引（2026-12-22 加；文件名保持 `ABLATION_<配方>_<主题>.md`，编号只在此表与文档首行）
+
+| 编号 | 主题 | 方案文档 | 配方 / 改动 | 状态 |
+|---|---|---|---|---|
+| 第一轮 | 448²/p8/gpp64 改线 | `ABLATION_448_P8_GPP64.md` | MVP₁ → 2Xplat TwoExpert（KC 薄壳），448² 自重建 | 已闭合 |
+| E1 | lr 1e-5 + warmup 2000 | `ABLATION_448_P8_GPP64_NEXT_ROUND.md` | 只改优化参数 | 已闭合 |
+| E2 / E3 | target random 采样 | 同上 | E3 = E1 + random target，85K 跑完，C80K 最佳 | 已闭合；C80K 为后续各臂暖启起点 |
+| E4 | 网络加深 ×3（42 层） | `ABLATION_448_P8_GPP64_DEPTH3X.md` | 6/12/24 层，from scratch 120K | 判负归档（海思 B004 −0.19 dB） |
+| E5 | 三级联 CascadeTwoExpert | `ABLATION_448_P8_GPP64_CASCADE.md` | 3×14 层，E3 C80K + 迁移产物 + proj 随机 | 已训 80K，六方评测见 `hisilicon_bench/sixway_e5`（结论待回填本文件） |
+| **E6-1** | GT 深度监督（距离 L1，仅输入视角） | `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md` | Hypersim 米制 GT，w=1000，单侧腐蚀 1 px；纯臂 → DL3DV+Hypersim 各半混合臂 | 已跑：几何改善（target 深度 −33%），海思自一致 −1.01 dB（见 2026-12-18 / 12-22 条目） |
+| **E6-2** | 降合成占比 + UE 人像 RGB 域 | `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md` | DL3DV 50 / Hypersim 25 / UE 25（UE 无米制深度，只做 RGB） | 方案，待跑 |
+| **E6-3** | 3D 最近邻（Chamfer）匹配 | `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_3_CHAMFER.md` | L1-Chamfer，去掩码，邻域 + 全局候选；以 E6-2 数据为底 | 方案，待 E6-2 后决定 |
+| E7 | 随机背景 + alpha_dense_loss | `ABLATION_448_P8_GPP64_ALPHA_BG.md` | 训练期随机背景 + alpha 饱和先验，E3 C80K 续训 80K | 已跑，六方 PPT（2026-12-21） |
+| E8 | 768² / p8 / gpp16 | `ABLATION_768_P8_GPP16.md` | E3 C80K 续训 120K（DL3DV-2K），蓝区 H100 流水线 `canada_h100/60–65` | 已跑 6K / 26K，五方 PPT（2026-12-21） |
+
+## 2026-12-22（晚）· npufix 排查 CPU 子图：PRoPE 五段全部 NPU-only，端到端 8.9 s → 7.6 s
+
+**一句话结论：p1–p3c 五段落 CPU 的算子全是 `tiled_projmat` 的「双广播」Mul（[B,L,1,4] × [B,L,256,1]，ascendC 不支持
+一次在两个维度上广播）。104 号已证明 `f @ mᵀ` 的 4D BatchMatMul 在真机正确，改回 MatMul 写法后五段全部
+NPU:1/CPU:0；整链 cos 不变（0.99972–0.99998），端到端 7.53–7.72 s（原 8.9 s），NPU 计算 5.3 s（原 6.8 s）。**
+
+排查方法（可复用）：调试级 omg 日志里 `Node[name=…,type=…] check support succ[0] in ascendc_lib` 列出每个未获支持的算子，
+其前一行 `AscendCElewiseOpBuilder … not support double broadcast of more than two dims` 是原因；`partition type NPU:x, CPU:y`
+给出分区数。
+
+| 段 | 改前分区 | 改后分区 | 改前耗时 | 改后耗时 |
+|---|---|---|---|---|
+| p1 stage2 | NPU:5 / CPU:4 | NPU:1 / CPU:0 | 1.98 s | 1.17 s |
+| p2–p3c stage3 | NPU:3 / CPU:2 | NPU:1 / CPU:0 | 0.40–0.52 s | 0.29–0.32 s |
+| p5 DPT 解码 | NPU:2 / CPU:1 | 同左（见下） | 1.80 s | 1.72 s |
+
+p5 剩下的 CPU 子图是 `rx[...,None] × R[:,:, :,0:1]` 两个同类 Mul。试过把 R 用 `expand` 展开到每个 token 再乘，
+结果 expand 变成 BroadcastTo 本身落 CPU，且 p5 从 1.72 s 变慢到 2.06 s，已回退。要消掉它需要另一种写法
+（例如把 R 列mul 改成 BatchMatMul，或让 97 号的 expand→Tile 转换覆盖这个节点）。
+其余"int64/bool 折叠"类问题在本次日志里没有出现（未支持的算子只有 Mul/BroadcastTo）。
+
 ## 2026-12-22（晚）· 原生 FlashAttention 尝试：6 种图案 + 完整分段均未触发融合（待同事的导出片段）
 
 **一句话结论：按同事的布局（(N,H)→(1,N·H) 折叠、无 Clip）和我们从融合库里读出的图案
