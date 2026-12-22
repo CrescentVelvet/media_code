@@ -275,16 +275,13 @@ def plucker_raymap(image, fxfycxcy, c2w, pix_x, pix_y, views):
 def tiled_projmat(feats, matrix):
     """PRoPE 逐相机投影（替代 6 维 einsum "bcij,bncpkj->bncpki"）。
     feats [B,H,L,F]，matrix [B,C,4,4]，L = C·P：out[...,k,i] = Σ_j matrix[i,j]·feats[...,k,j]。
-    104 号探针实测：4D BatchMatMul（f @ mᵀ）、本函数的 Mul+Add、3D 合并 batch 三种写法在真机上都是对的
-（cos 0.999996）；此前"投影算错"其实是输入的相机矩阵 P 在 NPU 上算错，已改为 CPU 侧计算（CPU_PROJMATS）。"""
+    用 4D BatchMatMul（f @ mᵀ）：104 号探针实测真机 cos 0.999996；原来的 Mul+Add 逐元素写法是一次在两个维度上
+    广播（[B,L,1,4] × [B,L,256,1]），ascendC 库不支持"双广播"，32 个 Mul 全部落 CPU（2026-12-22 排查）。"""
     B, H, L, Fdim = feats.shape
     C = matrix.shape[1]
     m = matrix.reshape(B, C, 1, 16).repeat(1, 1, L // C, 1).reshape(B, L, 4, 4)  # Tile 代替 Expand
     f = feats.permute(0, 2, 1, 3).reshape(B, L, H * (Fdim // 4), 4)
-    out = None
-    for j in range(4):  # out[...,i] = Σ_j m[...,i,j] * f[...,j]
-        term = m[:, :, :, j][:, :, None, :] * f[:, :, :, j:j + 1]  # [B,L,1,4] * [B,L,H·F/4,1] → [B,L,H·F/4,4]
-        out = term if out is None else out + term
+    out = torch.matmul(f, m.transpose(-1, -2))  # out[...,k,i] = Σ_j f[...,k,j]·m[i,j]
     return out.reshape(B, L, H, Fdim).permute(0, 2, 1, 3)
 
 
@@ -553,6 +550,8 @@ class K9050Appearance(nn.Module):
         # 不用 Concat 拼射线（真机 executor_concat_nd 报 0x56060020），也不用 bmm：
         # 直接按列展开 R @ [x,y,1]ᵀ = x·R[:,0] + y·R[:,1] + R[:,2]，全是运行时张量的 Mul+Add
         R = c2w[:, None, :3, :3]                                                  # [V,1,3,3]
+        # 注：[V,N,1,1] × [V,1,3,1] 是双广播，ascendC 不支持 → 这两个 Mul 落 CPU；试过把 R 用 expand 展开到每个 token，
+        # 结果 expand 本身变 BroadcastTo 落 CPU 且 p5 更慢（1.72→2.06 s），故保留原写法
         ray_d = rx[..., None] * R[:, :, :, 0:1] + ry[..., None] * R[:, :, :, 1:2] + R[:, :, :, 2:3]  # [V,N,3,1]
         ray_d = l2_normalize(ray_d.squeeze(-1), dim=-1)
         ray_o = c2w[:, None, :3, 3].repeat(1, gh * gw, 1)

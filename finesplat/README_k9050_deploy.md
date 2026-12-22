@@ -5,7 +5,7 @@ NPU 上运行，拿端到端耗时并与 PyTorch FP32 对拍。App 壳子复用 
 NNRt 执行器（逐段加载 → 执行 → CPU 中转 → 卸载），模型拆分、导出、编译在本目录 96～103 号脚本。
 
 > 当前状态（2026-12-22）：**256² / 10 视角 / 8 段、带 PRoPE 的完整模型真机跑通**，5 个输出与 FP32 参考
-> cos 0.9997–0.99998，端到端 8.9 s。PRoPE 的相机投影矩阵 P / P_inv 在 NPU 上会算错，已改为 C++ 在 CPU 上
+> cos 0.9997–0.99998，端到端 7.6 s（PRoPE 五段 NPU-only）。PRoPE 的相机投影矩阵 P / P_inv 在 NPU 上会算错，已改为 C++ 在 CPU 上
 > 计算后作为分段输入（`B005_CPU_PROJMATS=1`，默认）。纯 RoPE 对照版 6.9 s。详见 [EXPERIMENTS.md](EXPERIMENTS.md)。
 
 ## 流程
@@ -102,6 +102,7 @@ App 里「B005 基准」按钮等同于 `B005_BENCH`；`PROBE` 目标按 `bundle
 | 10 | PRoPE 的相机矩阵 P / P_inv（10 相机的 3×3 求逆、SE(3) 求逆、4×4 乘）在 NPU 上算错（cos 0.70 / 0.26）；逐 token 投影本身 4 种写法都对 | `B005_CPU_PROJMATS=1`（默认）：P / P_inv 由 C++ 在 CPU 上算，作为 p1–p3c 的输入 |
 | 11 | bundle 解包按「文件大小相同即跳过」，换内容不换大小的文件（如参考输出）不会更新 | 103 号启动前删除参考文件强制重解 |
 | 12 | omg 必须用 CANN 自带 glibc 2.35 loader 启动；glibc 目录不能进 `LD_LIBRARY_PATH`（包装脚本的子进程会崩），只能通过 RUNPATH 注入；ascendC 内核库需要 cpython-310 的 libpython，其 libutil 要与 glibc 2.35 兼容 | 105 号一键修复，详见脚本头注释 |
+| 13 | ascendC 不支持一次在两个维度上广播的 Mul（`[B,L,1,4] × [B,L,256,1]`），会整段落 CPU；`expand` 出来的 BroadcastTo 也不支持 | 改成 MatMul / 显式 Tile；排查方法：调试级 omg 日志里搜 `check support succ[0]` |
 
 ## 产物归档
 
