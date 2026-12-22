@@ -5,7 +5,7 @@
 
 ## 工程纪律（最常用）
 
-- 中文 commit：`<项目名>: <简短描述>`，标题一行 + 正文 ≤3 行，完成即提交；只 add 具体文件并核对 staged diff。**AI 不 push、不改远端**。
+- 中文 commit：`<项目名>: <简短描述>`，标题一行 + 正文 ≤3 行。**改完必须同一轮内收尾（AGENTS §8.0 四步）：验 → commit 主改动（只 add 自己的文件、核对 staged diff）→ 按 §13.1 模板写当日日志并用 `memory: …` 单独 commit → 回复里报 hash。不问「要不要 commit」。** AI 不 push、不改远端。
 - **代码只在本机 `C:\code\media_code` 改、只在本机 commit**；用户手动 push → 服务器手动 pull 后只运行。
 - 脚本落点：通用训练脚本进各自 `<algo>/`；只在蓝区 H100 跑的（sbatch/squeue/保活/8 卡 DDP/集群路径）进 `canada_h100/`（薄壳，不复制训练代码）。例外 `canada_h100/12_sa_train.py` 不迁移。黄区脚本进 `yellow_hisi_b200/`（黄区+海思+B200，**一台机器一个目录**），**不得含 ssh/scp 主机名、分区名、蓝区路径**；单向网络（能 pull 不能 push）；**B200 是 sm_100，别拿 H100 sm_90 经验平移**（CUDA≥12.4/驱动≥550，扩展可能需现场编译）。
 - 删除先判 `is_symlink()`；`bash` 里 `rm -rf` 可能被沙箱拦（退出码仍 0），要确认结果。产物与一次性脚本不入库。JSON 显式 UTF-8/LF。
