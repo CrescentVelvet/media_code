@@ -506,7 +506,7 @@ E8 实际跑出了**两条谱系**，它们同时差两个 bias，评测时 yaml
 | 编号 | 起训 | 机器 | `scale_bias` / `opacity_bias` | 训练 | 本机存档（`D:\dataset\测试数据\前馈重建训练结果\`） | 评测 yaml |
 |---|---|---|---|---|---|---|
 | **E8-1-A1** | 2026-12-19 | 黄区 B200 | **−6.9 / −2.0**（偏离 §1.1 设计：scale 沿用 E3，opacity 用 1-a 值，见 §12） | 6K → 续 4K → 续 20K，分段续训（optimizer/EMA 重置） | `B005-ABLATION_768_P8_GPP16_E8-1-A1_6k\`（6K、4K 续）、`…_E8-1-A1_6k_20k\`（累计 26K；含 Kirin 部署产物） | `exp768_p8_gpp16_b005_eval.yaml` |
-| **E8-1-A2** | 2026-12-22 | 蓝区 H100 | **−5.5137 / +4.0**（§1.1 / §2.3 设计值，文档主档） | 一段跑完，120K 进行中；已取 26K / 40K | `B005-ABLATION_768_P8_GPP16_E8-1-A2_26k\`（26K，EMA 版）、`…_E8-1-A2_40k\`（40K，EMA 版） | `exp768_p8_gpp16_2xplat.yaml`（训练 yaml） |
+| **E8-1-A2** | 2026-12-22 | 蓝区 H100 | **−5.5137 / +4.0**（§1.1 / §2.3 设计值，文档主档） | 单段 120K；**2026-12-23 停于 50K**（让 8 卡给 E6），`ckpt_0000000000050000.pt` 完整（50000/50000，无 NaN，含 optimizer/scheduler，可续） | `B005-ABLATION_768_P8_GPP16_E8-1-A2_26k\`（26K，EMA 版）、`…_E8-1-A2_40k\`（40K，EMA 版） | `exp768_p8_gpp16_2xplat.yaml`（训练 yaml） |
 
 规则：
 - 以后凡引用 E8 权重，必须写到臂号（E8-1-A1 / E8-1-A2 / E8-2 …），存档目录名带编号；结构变体用 E8-<n>，
@@ -515,3 +515,8 @@ E8 实际跑出了**两条谱系**，它们同时差两个 bias，评测时 yaml
   （0.999 vs 0.982）；高斯头权重几乎相同（opacity 行 cos 0.991），分歧集中在 scale / offset 行
   （`finesplat/EXPERIMENTS.md` 2026-12-23 条）。两臂同时差两个 bias，**不能**把差异归到单个 bias。
 - E8-1-A2 的 26K 与 E8-1-A1 的 26K 同步数配对是下一步（`hisilicon_bench`），用于去掉「步数 / 分段续训」混淆。
+- **E8-1-A2 续训**（GPU 空出来后，节点上）：
+  `E8_RESUME=1 bash canada_h100/65_e8_direct.sh formal`（63 号从 `ckpt_formal` 最新 ckpt 恢复
+  model/optimizer/scheduler/EMA 与步数，cosine horizon 不变；起点权重不再参与）。
+  停训方法：先 `pkill -9 -f 63_e8_formal_job.bash`（包装进程会按 `E8_AUTO_RESUME` 自动续跑），再 TERM 训练进程；
+  尽量等 ckpt 落盘（每 2000 步）再停，本次停在 50K 整。
