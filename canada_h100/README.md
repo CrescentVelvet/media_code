@@ -978,6 +978,20 @@ sbatch --export=ALL,E8_LIMIT=3 canada_h100/64_e8_eval_job.bash
 # 输出：/data/sata/00950754/stage1_e8/eval/A_e3c80k_448.json、C_10000_768.json（self + heldout）
 ```
 
+### 中途取 ckpt 回本机评测（70 号导出 + 65 号下载）
+
+```bash
+# 节点上：只留 EMA 的评测版（4.98 GB → 1.43 GB，逐字节等价；不能续训）
+EXPORT_STEPS=40000 bash canada_h100/70_export_eval_ckpt.sh
+# 输出：/data/sata/00950754/stage1_e8/formal_8gpu_b1/ckpt_eval/ckpt_0000000000040000.pt + sha256_40000.txt
+```
+```powershell
+# 本机 WSL：分块下载（脚本末尾会打印同款命令），下完用 certutil -hashfile 核对 sha256
+wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/finesplat/65_pull_ckpt.sh `
+  /data/sata/00950754/stage1_e8/formal_8gpu_b1/ckpt_eval/ckpt_0000000000040000.pt `
+  ckpt_0000000000040000_ema.pt 2097152 48 "/mnt/d/dataset/测试数据/前馈重建训练结果/B005-ABLATION_768_P8_GPP16_40k"
+```
+
 ### 本机看 loss 曲线（端口转发）
 
 节点上 tensorboard 已作为常驻进程跑着（`--logdir /data/sata/00950754/stage1_e8 --host 127.0.0.1 --port 6006`，
@@ -1107,6 +1121,7 @@ sbatch --export=ALL,E6_2_STAGE=B,E6_2_CKPTS=20000,40000,60000 canada_h100/73_e6_
 | `63_e8_formal_job.bash`| **E8 正式 120K**（8 卡，96h 一段，自动续提）；收尾 P1/P1b/P3 硬门                        |
 | `64_e8_eval_job.bash`  | **E8 评测**（1 卡）：A'=E3@448、C'=E8@768 两份原生 json（跨分辨率配对待 94 号）              |
 | `65_e8_direct.sh`      | **Slurm 不可用时的 nohup 直跑包装**：`65_e8_direct.sh gate\|smoke\|formal`，脚本本体不改          |
+| `70_export_eval_ckpt.sh` | **导出仅评测 ckpt（只留 EMA）**：`EXPORT_STEPS=… ` 调 `finesplat/77_export_eval_ckpt.py`，附 sha256 与下载命令 |
 | `70_e6_2_prepare.sh`   | **E6-2 登录节点准备 + 门**：复用 60 号补丁/VGG/env，核对深度补丁标记，A/B 两段门用 yaml + 01g（见 6.9） |
 | `71_e6_2_smoke_job.bash` | **E6-2 冒烟**（8 卡 200 步，`E6_2_STAGE=A\|B`）：12d 自检硬门、s/step、显存、深度/RGB 梯度比 → `run_status_smoke.txt` |
 | `72_e6_2_formal_job.bash` | **E6-2 正式 60K / 段**（8 卡，`E6_2_STAGE=A\|B`，自动续提）；收尾 P1/P1b/P3 硬门 |
