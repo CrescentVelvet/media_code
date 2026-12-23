@@ -156,3 +156,4 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 8 | MVHumanNet++ 体积、`camera.npz` 字段约定、ModelScope 从迪拜的下载速度 | 授权后看 ModelScope 文件清单；下 1 个序列探速与读 npz |
 | 9 | BlendedMVS.zip 281 MB 与「low-res 27.5 GB」的差异；BlendedMVS++ 体积；场景目录字段 | 下一组看目录 |
 | 10 | G-Objaverse 多流总带宽；`.json` 相机约定 | 16 流试 100 个 tar；读 1 个 json |
+| 11 | ⚠️ **sata 盘出现读 I/O 错误**（2026-12-23）：`BlendedMVS1.z27` 持续 `Errno 5`（已删重下）；G-Objaverse 两个 tar 瞬时 EIO、重读正常。高负载下 HDD 偶发命令超时还是坏道，需有 root 时看 `dmesg`/SMART | 有 root 时 `smartctl -a /dev/sdc`、`dmesg \| grep -i -E "sdc\|ata"`；若同一文件重下后仍 EIO → 坏道，联系运维 |
