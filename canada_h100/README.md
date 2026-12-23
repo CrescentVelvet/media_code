@@ -1102,6 +1102,11 @@ export E6_2_RES=768                                                             
 
 **数据转换期间就能做的事**（按顺序，都不依赖完整清单）：
 
+> **G-Objaverse 转换完成后一键开训**（直跑）：`bash canada_h100/76_e6_2_r0_launch.sh`
+> （93 号补键 → 92 号出四源 A 清单 → 70 号门 → nohup 启动 72 号 A2 正式 60K；先加 `E6_2_LAUNCH_DRY=1` 可只做前三步）。
+> ⚠️ Hypersim 的 `hypersim_fs/lists/all.txt` 合并把分片相对路径拼错（解析到不存在的 `hypersim_fs/jsons/`），
+> 76 号改用 4 个 `part*/lists/train.txt`；正式清单不要用 `all.txt`，除非转换侧重写它。
+
 | # | 做什么 | 命令 | 看什么 |
 |---|---|---|---|
 | 1 | 补丁 / VGG / env 核对（含 random-view） | `bash canada_h100/60_e8_prepare.sh` | 9 个补丁全部「已打过」；缺 random-view 说明仓还没打新补丁 |

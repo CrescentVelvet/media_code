@@ -247,7 +247,13 @@ fi
 if [ "${E6_2_AUTO_RESUME:-1}" = "1" ] && [ "$RC" = "0" -o "$RC" = "124" -o "$RC" = "143" -o "$RC" = "137" ]; then
     SELF="${SLURM_SUBMIT_DIR:-$SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
     echo "♻️  未跑满（finished=$FINISHED rc=$RC），以 E6_2_RESUME=1 重新提交：$SELF"
-    sbatch --export=ALL,E6_2_RESUME=1 "$SELF" || die "自动续提失败 —— 手动：sbatch --export=ALL,E6_2_RESUME=1 $SELF"
+    if [ "${E6_2_DIRECT:-0}" = "1" ]; then
+        # 直跑模式（登录节点 Slurm 不可用，README §6.8/§6.9）：nohup 重新拉起自己
+        nohup env E6_2_DIRECT=1 E6_2_RESUME=1 bash "$SELF" > "$OUT/direct_resume_$(date +%Y%m%d_%H%M%S).log" 2>&1 &
+        echo "   已 nohup 拉起（pid $!），看 $OUT/direct_resume_*.log"
+    else
+        sbatch --export=ALL,E6_2_RESUME=1 "$SELF" || die "自动续提失败 —— 手动：sbatch --export=ALL,E6_2_RESUME=1 $SELF"
+    fi
     exit 0
 fi
 die "训练异常结束（finished=$FINISHED rc=$RC）—— 看日志尾部后决定是否 E6_2_RESUME=1 续跑"
