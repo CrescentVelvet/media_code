@@ -43,23 +43,33 @@ for cat in $cats; do
   if python3 - "$cat-full.zip" "$OUT" "$cat" <<'PY'
 import sys, zipfile, os
 zp, out, cat = sys.argv[1:4]
+import os
+# 不用 testzip()：它对分卷包里的目录条目也做 CRC，而目录无数据、CRC 可能非 0，会误报（razor 实测）。
+# 改为逐文件解压——zipfile 读每个文件时自动校验 CRC，只有文件级错误才算失败。
+n = f = 0; bad = []
 with zipfile.ZipFile(zp) as zf:
-    names = zf.namelist()
-    bad = zf.testzip()  # 读一遍 CRC，拼接错/分卷缺会在这里暴露
-    if bad is not None:
-        raise SystemExit(f"CRC 失败于 {bad}（分卷缺失或顺序错）")
-    zf.extractall(out)
+    for i in zf.infolist():
+        if i.is_dir():
+            os.makedirs(os.path.join(out, i.filename), exist_ok=True)
+            continue
+        try:
+            zf.extract(i, out); n += 1
+        except Exception as e:
+            f += 1; bad.append((i.filename, str(e)[:80]))
+print(f"  files ok={n} failed={f}")
+for b in bad[:5]:
+    print("   BAD", b)
+if f:
+    raise SystemExit(f"{f} 个文件解压/CRC 失败")
 if not os.path.isdir(os.path.join(out, cat, "scenes")):
     raise SystemExit(f"解压后缺 {cat}/scenes/")
-print(f"  ok {len(names)} entries")
 PY
   then
     log "✅ $cat 解压完成 $(( $(date +%s) - t0 ))s → $OUT/$cat"
     rm -f "$cat-full.zip"
     [ "${KEEP_PARTS:-0}" = "1" ] || rm -f $parts
   else
-    log "❌ $cat 解压失败，分卷保留在 $PARTS（重跑 14 号可校验/补下）"
-    rm -f "$cat-full.zip"
+    log "❌ $cat 解压失败，分卷与合并文件都保留（修好后 --patch-only 或重跑解压，不重拼）"
   fi
 done
 log "🎉 68 号结束：已解压类别 $(ls -d "$OUT"/*/ 2>/dev/null | wc -l) / 46"

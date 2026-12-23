@@ -63,7 +63,8 @@ for s in "${SETS[@]}"; do
   tag="${spec[0]}"; name="${spec[1]:-}"; nparts="${spec[2]:-0}"
   urls=()
   if [ "${nparts:-0}" = "0" ] || [ "$name" = "BASE" ]; then name=""; urls+=("$BASE/$tag/BlendedMVS.zip")
-  else for i in $(seq -w 1 "$nparts"); do urls+=("$BASE/$tag/$name.z$i"); done; urls+=("$BASE/$tag/$name.zip"); fi
+  # 分卷号固定两位（seq -w 在 nparts<10 时不补零，supp 曾拼成 .z1 而 404）
+  else for i in $(seq -f "%02g" 1 "$nparts"); do urls+=("$BASE/$tag/$name.z$i"); done; urls+=("$BASE/$tag/$name.zip"); fi
   [ "$LIST" = "1" ] && { echo "$s: ${#urls[@]} 个文件  tag=$tag name=${name:-BlendedMVS.zip}"; continue; }
   log "== $s：${#urls[@]} 个文件 → $PARTS/$s"
   mkdir -p "$PARTS/$s"
@@ -76,20 +77,31 @@ for s in "${SETS[@]}"; do
   full="$PARTS/$s/${name:-BlendedMVS}-full.zip"
   log "合并 $s → $(basename "$full")"
   if [ "$nparts" = "0" ]; then cp "$PARTS/$s/BlendedMVS.zip" "$full"; else
-    python3 "$HERE/68b_merge_split_zip.py" --out "$full" $(ls "$PARTS/$s/$name".z* "$PARTS/$s/$name.zip" | sort) \
+    # ⚠️ 通配必须是 .z[0-9][0-9]：.z* 会连 .zip 一起匹配，末卷被拼两次 → 中央目录偏移错位（2026-12-23 实测）
+    python3 "$HERE/68b_merge_split_zip.py" --out "$full" $(ls "$PARTS/$s/$name".z[0-9][0-9] "$PARTS/$s/$name.zip" | sort) \
       || { log "❌ $s 合并失败"; total_status=1; continue; }
   fi
   mkdir -p "$OUT/$s"
   if python3 - "$full" "$OUT/$s" <<'PY'
 import sys, zipfile
 zp, out = sys.argv[1:3]
+import os
+# 同 68 号：不用 testzip()（目录条目 CRC 误报），逐文件解压时由 zipfile 校验 CRC
+n = f = 0; bad = []
 with zipfile.ZipFile(zp) as zf:
-    bad = zf.testzip()
-    if bad is not None: raise SystemExit(f"CRC 失败于 {bad}")
-    zf.extractall(out); print(f"  entries {len(zf.namelist())}")
+    for i in zf.infolist():
+        if i.is_dir():
+            os.makedirs(os.path.join(out, i.filename), exist_ok=True); continue
+        try:
+            zf.extract(i, out); n += 1
+        except Exception as e:
+            f += 1; bad.append((i.filename, str(e)[:80]))
+print(f"  files ok={n} failed={f}")
+for b in bad[:5]: print("   BAD", b)
+if f: raise SystemExit(f"{f} 个文件解压/CRC 失败")
 PY
   then log "✅ $s 解压完成 → $OUT/$s"; rm -f "$full"; [ "$KEEP" = "1" ] || rm -rf "$PARTS/$s"
-  else log "❌ $s 解压失败，分卷保留"; rm -f "$full"; total_status=1; fi
+  else log "❌ $s 解压失败，分卷与合并文件都保留（不重拼）"; total_status=1; fi
 done
 log "🎉 69 号结束 status=$total_status：$(ls "$OUT" 2>/dev/null | tr '\n' ' ')"
 exit $total_status
