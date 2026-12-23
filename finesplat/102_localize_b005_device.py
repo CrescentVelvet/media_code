@@ -113,7 +113,7 @@ def main() -> None:
             img = torch.from_numpy(np.fromfile(os.path.join(args.bundle_b005, "b005_in_image.f32"), np.float32).reshape(V, 3, R, R)).to(dev)
             x0 = torch.cat([wrap1.g_s1_tok(m98.plucker_raymap(img[v:v + 1], fx[v:v + 1], c2w[v:v + 1], wrap1.pix_x, wrap1.pix_y, 1))[0] for v in range(V)])
             _report("g_s1_tok.x0", x0d, x0)
-            x1d, s1d = ld(5, "x1", (V, t1, 512)), ld(5, "s1", (V, 1024, R))
+            x1d, s1d = ld(5, "x1", (V, t1, 512)), ld(5, "s1", (V, (R // 8) ** 2, 256))
             outs = []
             for v in range(V):
                 xv = x0d[v:v + 1]
@@ -166,7 +166,7 @@ def main() -> None:
                 _report(f"s2 mid{i}.x FP16复算", xd, x16)
                 print(f"[102]   attn-branch |br| max={br.abs().max():.2f}; x_prev max={xp.abs().max():.2f}; mlp max={model.stage2[i-1].mlp(model.stage2[i-1].ln2(xp + br)).abs().max():.2f}")
             x2, s2 = wrap.g_s2_end(ctx, x, P2, Pi2)
-            _report("g_s2.x2", ld(14, "x2", (V, l3, 1024)), x2); _report("g_s2.s2", ld(14, "s2", (V, R, 512)), s2)
+            _report("g_s2.x2", ld(14, "x2", (V, l3, 1024)), x2); _report("g_s2.s2", ld(14, "s2", (V, (R // 16) ** 2, 512)), s2)
             x2d = ld(14, "x2", (V, l3, 1024))
             q, k, vv = wrap.g_s3_pre0(x2d, P3, Pi3); ctx = emu(q, k, vv); x = x2d
             gpu_step(15, 16, l3, V, "s3 blk0 RoPE")
@@ -177,7 +177,7 @@ def main() -> None:
             s3d = ld(31, "s3", (V, t2, 1024))
             _report("g_s3.s3", s3d, wrap.g_s3_end(ctx, x, P3, Pi3)[0])
             r2d = ld(32, "r2out", (V, 1024, dpt, dpt))
-            _report("p4.r2out", r2d, wrap.p4_dpt_a(ld(14, "s2", (V, R, 512)), s3d)[0])
+            _report("p4.r2out", r2d, wrap.p4_dpt_a(ld(14, "s2", (V, (R // 16) ** 2, 512)), s3d)[0])
             out = wrap.p5_dpt_b_decode(r2d, s1d, fx, c2w)
             n = (R // 2) ** 2
             shapes = [(V, n, 3), (V, n, 4, 3), (V, n, 3), (V, n, 4), (V, n, 1, 1)]

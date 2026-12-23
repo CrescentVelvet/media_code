@@ -83,7 +83,7 @@ def main() -> None:
     wrap._dpt_tokens = lambda s, h, w, norm: f_tok(s.half(), h, w, norm)   # DPT 内部全程 half
     wrap.p4_dpt_a = lambda s2, s3: f_p4(s2.half(), s3.half())
     wrap.p5_dpt_b_decode = lambda *a: tuple(t.float() for t in f_p5(*[t.half() for t in a]))
-    run("DPT 头 + 解码器 FP16（其余 FP32）", orig)
+    run("DPT 头 + 解码器 FP16（其余 FP32）", orig)  # 报错时看 traceback 定位是哪个模块收到 float 输入
 
 
 if __name__ == "__main__":

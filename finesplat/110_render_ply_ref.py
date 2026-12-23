@@ -34,24 +34,44 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--res", type=int, default=768)
     ap.add_argument("--views", type=int, default=10)
+    ap.add_argument("--npz", default="", help="直接渲染模型原始输出的 npz（xyz/feature/scale/rotation/opacity/fxfycxcy/c2w），不经 PLY")
+    ap.add_argument("--npz-opacity-is-logit", action="store_true", help="npz 里的 opacity 已是 logit（含 C0）；默认按模型原始输出处理，乘 SH 常数 C0")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     import gsplat
-    ply = _load("107_check_camera_recon").load_ply(os.path.join(args.scene, "scene.ply"))
-    N = ply["x"].shape[0]
     dev = "cuda"
-    means = torch.tensor(np.stack([ply["x"], ply["y"], ply["z"]], 1), dtype=torch.float32, device=dev)
-    # PLY 里的 scale/opacity 已是 logit/log（App 写法与 INRIA 一致）
-    scales = torch.exp(torch.tensor(np.stack([ply["scale_0"], ply["scale_1"], ply["scale_2"]], 1), dtype=torch.float32, device=dev))
-    quats = torch.tensor(np.stack([ply["rot_0"], ply["rot_1"], ply["rot_2"], ply["rot_3"]], 1), dtype=torch.float32, device=dev)
+    if args.npz:
+        w = np.load(args.npz)
+        means = torch.tensor(w["xyz"].reshape(-1, 3), dtype=torch.float32, device=dev)
+        scales = torch.exp(torch.tensor(w["scale"].reshape(-1, 3), dtype=torch.float32, device=dev))
+        quats = torch.tensor(w["rotation"].reshape(-1, 4), dtype=torch.float32, device=dev)
+        _op = w["opacity"].reshape(-1).astype(np.float32)
+        if not args.npz_opacity_is_logit:
+            _op = _op * 0.28209479177387814   # 模型输出是 0 阶球谐系数，官方渲染先乘 C0 再 sigmoid
+        opac = torch.sigmoid(torch.tensor(_op, dtype=torch.float32, device=dev))
+        feat = torch.tensor(w["feature"].reshape(-1, 4, 3), dtype=torch.float32, device=dev)   # [N, dc+3rest, 3]
+        shs = feat
+        cams = [{"c2w": w["c2w"][i].tolist(), "K": np.array([[w["fxfycxcy"][i][0], 0, w["fxfycxcy"][i][2]], [0, w["fxfycxcy"][i][1], w["fxfycxcy"][i][3]], [0, 0, 1]]).tolist()} for i in range(args.views)]
+    else:
+        ply = _load("107_check_camera_recon").load_ply(os.path.join(args.scene, "scene.ply"))
+        means = torch.tensor(np.stack([ply["x"], ply["y"], ply["z"]], 1), dtype=torch.float32, device=dev)
+        # PLY 里的 scale/opacity 已是 logit/log（App 写法与 INRIA 一致）
+        scales = torch.exp(torch.tensor(np.stack([ply["scale_0"], ply["scale_1"], ply["scale_2"]], 1), dtype=torch.float32, device=dev))
+        quats = torch.tensor(np.stack([ply["rot_0"], ply["rot_1"], ply["rot_2"], ply["rot_3"]], 1), dtype=torch.float32, device=dev)
+        opac = torch.sigmoid(torch.tensor(ply["opacity"], dtype=torch.float32, device=dev))
+        dc = torch.tensor(np.stack([ply["f_dc_0"], ply["f_dc_1"], ply["f_dc_2"]], 1), dtype=torch.float32, device=dev)[:, None, :]
+        n_rest = sum(1 for k in ply if k.startswith("f_rest_"))
+        if n_rest == 9:   # 官方导出：dc + 3 阶/通道（一阶 SH），rest 按通道存放 [R1,R2,R3,G1,...]
+            rest = torch.tensor(np.stack([ply[f"f_rest_{i}"] for i in range(9)], 1), dtype=torch.float32, device=dev)
+            shs = torch.cat([dc, rest.reshape(means.shape[0], 3, 3).transpose(1, 2)], dim=1)
+        else:
+            rest = torch.tensor(np.stack([ply[f"f_rest_{i}"] for i in range(45)], 1), dtype=torch.float32, device=dev)
+            # 107 号对拍结论：App 写出的 f_rest 是「系数优先」[R1,G1,B1,R2,G2,B2,...] → [N,15,3]
+            shs = torch.cat([dc, rest.reshape(means.shape[0], 15, 3)], dim=1)
+    N = means.shape[0]
     quats = quats / (quats.norm(dim=-1, keepdim=True) + 1e-9)
-    opac = torch.sigmoid(torch.tensor(ply["opacity"], dtype=torch.float32, device=dev))
-    dc = torch.tensor(np.stack([ply["f_dc_0"], ply["f_dc_1"], ply["f_dc_2"]], 1), dtype=torch.float32, device=dev)[:, None, :]
-    rest = torch.tensor(np.stack([ply[f"f_rest_{i}"] for i in range(45)], 1), dtype=torch.float32, device=dev)
-    # 107 号对拍结论：App 写出的 f_rest 是「系数优先」[R1,G1,B1,R2,G2,B2,...] → [N,15,3]
-    rest = rest.reshape(N, 15, 3)
-    shs = torch.cat([dc, rest], dim=1)
-    cams = json.load(open(os.path.join(args.scene, "cameras.json"), encoding="utf-8"))["cameras"]
+    if not args.npz:
+        cams = json.load(open(os.path.join(args.scene, "cameras.json"), encoding="utf-8"))["cameras"]
     img_files = sorted(os.listdir(args.images))[: args.views]
     tiles = []
     for v in range(args.views):
@@ -60,7 +80,7 @@ def main() -> None:
         K = torch.tensor(cams[v]["K"], dtype=torch.float32, device=dev).reshape(1, 3, 3)
         # 归一化位姿系是「平均输入相机系 + 单位尺度」，与训练/100 号一致；模型输出的 max_dist 远平面足够远
         out, alpha, _ = gsplat.rasterization(means, quats, scales, opac, shs, w2c, K, args.res, args.res,
-                                             sh_degree=3, near_plane=0.01, far_plane=100.0, render_mode="RGB")
+                                             sh_degree=int(round(shs.shape[1] ** 0.5)) - 1, near_plane=0.01, far_plane=100.0, render_mode="RGB")
         img = out[0].clamp(0, 1).cpu().numpy()
         if img.shape[0] == 3:   # gsplat 版本差异：有的返回 [C,H,W]
             img = img.transpose(1, 2, 0)

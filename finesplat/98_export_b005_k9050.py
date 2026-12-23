@@ -669,7 +669,12 @@ class K9050Appearance(nn.Module):
             ray_d = l2_normalize(ray_d.squeeze(-1), dim=-1)
             ray_o = c2w[:, None, :3, 3].repeat(1, gh * gw, 1)
         scale = (scale + ae.scale_bias).clamp_max(ae.scale_max)
-        opa = opa + torch.tensor([ae.opacity_bias], device=g_out.device, dtype=g_out.dtype)
+        # 🔴 opacity 是 0 阶球谐系数：官方渲染链路是 opacity → _spherical_harmonics(degree=0) → sigmoid，
+        # 0 阶基函数带常数 C0 = 1/(2√π) ≈ 0.28209（sh_eval.py:33）。真正的 logit 是 C0·(opacity + bias)。
+        # 之前直接 sigmoid(opacity + bias)，logit 被放大 3.5 倍，alpha 从 ~2% 掉到 ~1e-5，
+        # 只剩少数大高斯可见 → 重建「糊成一片」（case1 14.6 dB vs 修正后 29.2 dB，113 号 2026-12-23）。
+        # 这里把 C0 折进导出的 logit，PLY / App 查看器 / PC 渲染器都直接 sigmoid 即可。
+        opa = (opa + torch.tensor([ae.opacity_bias], device=g_out.device, dtype=g_out.dtype)) * 0.28209479177387814
         xyz = depth.sigmoid() * ae.max_dist * ray_d + ray_o
         feat = feat.reshape(V, gh * gw, 3, -1).permute(0, 1, 3, 2)
         opa = opa.reshape(V, gh * gw, 1, 1)
