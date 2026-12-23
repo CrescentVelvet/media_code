@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""93_fix_scene_json_keys.py — 修补已转换场景 json 的契约键（幂等）。
+"""117_fix_scene_json_keys.py — 修补已转换场景 json 的契约键（幂等）。
 
 背景（2026-12-23）：23g / 23h 首版把加载器要读的 `scene_name` 写成了 `scene`，23g 还漏写
 `frame_window_mode: random`。H100 上 23g / 23h 的全量转换若用首版跑，转完后不必重转，用本脚本
@@ -8,7 +8,7 @@
 不碰 frames / npy。
 
 用法：
-  python finesplat/93_fix_scene_json_keys.py --root <out 根目录> [--random-view] [--dry]
+  python finesplat/117_fix_scene_json_keys.py --root <out 根目录> [--random-view] [--dry]
   例：BlendedMVS：--root datasets/blendedmvs_fs --random-view
       G-Objaverse：--root datasets/gobjaverse_fs
 """
