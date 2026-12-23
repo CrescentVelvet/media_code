@@ -372,6 +372,29 @@ def _selfcheck(repo: str, cfg_path: str) -> int:
     if not _ok:
         return 1
 
+    # ①c 整合用例（2026-12-23）：用真实模型的 stride 走一遍 _add_depth_loss 的路径
+    #     （downsample_gt_to_cells → recover_dist_map → depth_supervision），GT 由已知 dist 按 cell 复制到像素级，
+    #     loss 应 ≈0；再挖掉一个 cell，n_valid 应少 1。①只验 ray 数学，①b 只验纯函数，这里验三者接起来。
+    _h = _w = 32 * stride
+    _gh, _gw = _h // stride, _w // stride
+    _rayo, _rayd = m.appearance_expert._compute_offset_rays(
+        fx, c2w, _h, _w, torch.zeros(1, _gh * _gw, 2))
+    _d = 1.0 + 2.0 * torch.rand(1, _gh * _gw, 1)                  # (1, N, 1) ∈ (1,3)
+    _xyz = _rayo + _d * _rayd                                       # (1, N, 3)
+    _gt_pix = _d.view(1, 1, _gh, _gw).repeat_interleave(stride, -2).repeat_interleave(stride, -1)  # (1,1,H,W)
+    _gt_pix = _gt_pix[:, :, None]                                   # (1,1,1,H,W)
+    _va_pix = torch.ones_like(_gt_pix)
+    _va_pix[..., :stride, :stride] = 0.0                            # 挖掉左上角一个 cell
+    _g, _v = downsample_gt_to_cells(_gt_pix, _va_pix, stride)
+    _dm = recover_dist_map(_xyz, c2w, _h // stride, _w // stride)
+    _loss, _mae, _d1, _nv = depth_supervision(_dm, _g.squeeze(2), _v.squeeze(2), 500.0)
+    _ok = bool((_dm - _d.view(1, 1, _gh, _gw)).abs().max() < 1e-4) and abs(float(_loss)) < 1e-5 \
+        and int(_nv) == _gh * _gw - 1
+    print(f"  整合用例（stride={stride}, {_h}²）：dist 最大误差 {float((_dm - _d.view(1, 1, _gh, _gw)).abs().max()):.2e}，"
+          f"loss={float(_loss):.2e}，n_valid={int(_nv)}/{_gh * _gw}：{'✅' if _ok else '❌'}")
+    if not _ok:
+        return 1
+
     # ② depth loss：NaN / ≤0 像素无效，边缘外 1 个像素错 1.0
     dist_map = torch.full((1, 2, 4, 4), 3.0, requires_grad=True)
     gt = torch.full((1, 2, 1, 4, 4), 3.0)

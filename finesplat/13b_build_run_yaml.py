@@ -140,6 +140,26 @@ def main() -> int:
     with open(a.dst, "w", encoding="utf-8", newline="\n") as f:
         f.write(txt)
     print(f"  ✅ 已写 {a.dst}")
+
+    # ── 起点 ckpt 与 yaml 的 gpp 一致性（2026-12-23）：防止「448/gpp64 配置 + 768/gpp16 起点」这类错配。
+    #    解码器权重行数 = gpp × 23（每高斯 depth 1 + offset 2 + feature 12 + scale 3 + rot 4 + opacity 1），
+    #    与分辩率无关，所以只能查 gpp；分辩率错配靠调用方显式 export E6_2_CFG_SRC 并在 01g 的 --expect-res 看。
+    if not a.skip_01g:
+        import torch
+        ck = torch.load(a.init_ckpt, map_location="cpu", weights_only=False)
+        sd = ck.get("ema") if isinstance(ck.get("ema"), dict) else ck.get("model", {})
+        rows = next((v.shape[0] for k, v in sd.items() if k.endswith("gaussian_decoder.1.weight")), None)
+        if rows is None:
+            raise SystemExit(f"❌ 起点 ckpt 里找不到 gaussian_decoder.1.weight：{a.init_ckpt}")
+        gpp_ckpt = rows // 23
+        gpp_yaml = int(float(_getk(txt, "gaussians_per_patch")))
+        print(f"  🔎 起点 ckpt 解码器 {rows} 行 → gpp={gpp_ckpt}；yaml gpp={gpp_yaml}")
+        if rows % 23 or gpp_ckpt != gpp_yaml:
+            raise SystemExit(
+                f"❌ 起点 ckpt gpp={gpp_ckpt}（{rows} 行）与 yaml gpp={gpp_yaml} 不一致 —— 配置源选错了"
+                f"（r0 应为 exp768_p8_gpp16_e6_2_depth.yaml）"
+            )
+        print("  ✅ 起点 ckpt 与 yaml 的 gpp 一致")
     print(f"     res={res} gpp={gpp} stop_steps={a.stop_steps} ckpt_every={a.ckpt_every} "
           f"batch=[{a.batch}] resume={a.resume}")
     if overridden:
