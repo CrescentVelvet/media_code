@@ -59,8 +59,16 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 
 | 目录 | 内容 | 数量 | 格式 | 位姿 / 内参 | 相关 |
 |---|---|---|---|---|---|
-| `datasets/ue_20261208_91` | UE 渲染人像，RGB jpg 2048² + depth + cameras/info json | 91 组（1 空 → 90 有效） | 每组 `images/`、`cameras.json`、`info.json` | 有【字段待核实】 | 上传 `13_rsync_dataset.sh`；`finesplat/ADAPT_UE_PORTrait_448.md` |
+| `datasets/ue_20261208_91` | UE 渲染人像，RGB jpg 2048² + 深度 png + cameras/info json | 91 组（1 空 → 90 有效） | `<archive>/<case>/{images/rgb_NNN.jpg, depths/depth_NNN.png, cameras.json, info.json}`；每组 ~270 帧环绕拍摄 | **cameras.json**：`w,h,fl_x,fl_y,cx,cy,k1,k2,p1,p2`（OPENCV，无畸变）+ `frames[{rgb_path, depth_path, mask_path, w2c(4×4 OpenCV w2c，字串或 list)}]` | 上传 `13_rsync_dataset.sh`；`finesplat/ADAPT_UE_PORTrait_448.md` |
 | `datasets/ue_20261214_417` | 同上，第二批 | 417 组（159.4 GB 实传，不含 exr） | 同上 | 同上 | `52_ue_upload.sh`（已删，git 可查） |
+
+**UE 深度图怎么用（2026-12-23 H100 实测核实）**
+
+- 编码：`depths/depth_NNN.png` 是 2048² 的 **RGB 8-bit PNG，24-bit 打包**，`mm = (B<<16)|(G<<8)|R`（B 高位；PIL 读后先转 uint32 再移位）。单帧实测 32,913 个不同深度值（R/G/B 通道 unique 256/153/2）——是度量深度，不是伪彩；分辨率 1 mm。
+- **语义：OpenCV 相机系的平面 z（视图空间 +Z），不是射线距离。** 判据：静态场景相邻帧重投影，按 z 解释的深度相对误差中位数 0.000（4 个 case），按径向解释 0.8%–2.1%。
+  → 当模型 `dist`（射线长度）的监督用时必须换算：`dist = z · ‖K⁻¹[u,v,1]‖`（f≈1800、cx=1024 时四角系数 ≈1.4，中心 ≈1.0）。Hypersim 的 `depth_meters` 是射线距离，两者语义不同，别混用。
+- 无效值：远背景/天空 = **1,000,000 mm（1000 m）**，单帧占 10%–50% 像素，必须按 `z < 999 m` 掩掉，不能截断后当有效深度。
+- 尺度：人物主体 p50 ≈ 1.4–1.5 m，与相机半径 1.5 m 一致。
 
 ## 4. Hypersim（Apple ml-hypersim，合成室内，带 GT 深度）
 
@@ -141,7 +149,7 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 1 | `dl3dv_480_fs` train 10385 > 官方 10347：多出的 38 个是否含 test 场景 | `comm` 对比 `train_scenes.txt` 与官方 `test_scenes.txt` |
 | 2 | `dl3dv_960_fs` test 134 < 官方 140：缺哪 6 个、原因 | 同上 |
 | 3 | `dl3dv_2k_fs_768` 最终场景数 / 失败数 / 产物总量 | 转换结束后 `ls train | wc -l`、日志末尾 fails、`du -sh` |
-| 4 | UE 两组的 json 字段（位姿约定、内参是否归一化） | 抽一组读 `cameras.json` / `info.json` |
+| 4 | ✅ 2026-12-23 已核实：OPENCV 内参（像素单位）、4×4 w2c；深度 24-bit 打包、平面 z、1000 m 为远背景（见 §3） |
 | 5 | DL3DV-ALL-4K 何时下：2026-12-22 决定**暂缓**，等 Hypersim / WildRGB-D / BlendedMVS / G-Objaverse 落定、盘与带宽空闲时再排期（39.9 TiB；HF 要对 4K repo 单独 Agree；`14 号 --repo 4K --jobs 8` 下载 ≈4 天，预缩转换读 ~4 GB/场景 ≈2K 的 4 倍） | 排期时先 `14 号 --repo 4K --list` 核体积与 Agree 状态 |
 | 6 | WildRGB-D 分卷拼接 + python 解压是否通过 CRC | 先下最小的一个多分卷类别（如 razor）实跑 68 号 |
 | 7 | Hypersim 全量下载耗时与总量 | 67 号跑完后看 `logs/download_*.log` 与 `du -sh` |
