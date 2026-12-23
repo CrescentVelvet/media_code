@@ -141,7 +141,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="G-Objaverse Human-Shape → E6-2 训练契约（含背景合成）")
     ap.add_argument("--src", required=True, help="gobjaverse/data")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--bg-glob", required=True, help="DL3DV 背景帧 glob，如 .../dl3dv_960_fs/train/*/images_8/*.jpg")
+    ap.add_argument("--bg-glob", default="", help="背景帧 glob（小范围用；全盘 glob 在 HDD 上很慢）")
+    ap.add_argument("--bg-root", default="", help="DL3DV train 根目录（推荐）：按场景目录抽样，每场景取 images_4 的第一帧")
     ap.add_argument("--bg-count", type=int, default=2000, help="从 glob 结果里随机抽多少帧作背景池")
     ap.add_argument("--limit", type=int, default=0, help="每个分片只取前 N 个物体（0 = 全量）；配合 --shards 做小样")
     ap.add_argument("--shards", default="", help="逗号分隔的分片名")
@@ -149,9 +150,20 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=777)
     a = ap.parse_args()
     rng = random.Random(a.seed)
-    bg_all = sorted(glob.glob(a.bg_glob, recursive=True))
+    if a.bg_root:
+        scene_dirs = sorted(d for d in glob.glob(os.path.join(a.bg_root, "*", "")))
+        rng.shuffle(scene_dirs)
+        bg_all = []
+        for sd in scene_dirs:
+            first = sorted(glob.glob(os.path.join(sd, "images_4", "*.png")))[:1]
+            if first:
+                bg_all.append(first[0])
+            if len(bg_all) >= a.bg_count:
+                break
+    else:
+        bg_all = sorted(glob.glob(a.bg_glob, recursive=True))
     if not bg_all:
-        sys.exit(f"❌ 背景池为空: {a.bg_glob}")
+        sys.exit(f"❌ 背景池为空: {a.bg_root or a.bg_glob}")
     bg_pool = rng.sample(bg_all, min(a.bg_count, len(bg_all)))
     shards = sorted(glob.glob(os.path.join(a.src, "*", "")))
     if a.shards:

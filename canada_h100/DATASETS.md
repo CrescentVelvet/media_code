@@ -157,8 +157,8 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 数据集 | 数据状态 | 转换器 | 能否开始 | 转换要点 | 前置 / 待办 | 进度 |
 |---|---|---|---|---|---|---|
 | DL3DV | ✅ `dl3dv_960_fs` 10347 train | 23c | — | — | — | ✅ 完成 |
-| BlendedMVS | ✅ plus 194 目录 | `finesplat/23g_prepare_blendedmvs.py` | **可以，优先** | PFM float32 → z→射线距离（相机同尺度，不重标）；背景深度 0；远侧腐蚀 1 px；图像直接引用源路径不复制 | 训练清单需 random-view 采样补丁（无序视角，E6-2 §1.4 ⑤） | ⬜ 待跑 3 场景对拍 |
-| G-Objaverse Human-Shape | ✅ 10,324 物体 | `finesplat/23h_prepare_gobjaverse.py` | **可以** | `_nd.exr` ch3 z→射线距离；相机 Blender→OpenCV（`R_c2w=[x,−y,−z]`，`fx≈710`，bbox 中心投影对拍）；valid = alpha>0 & depth>0；**转换时合成背景**：从 DL3DV 随机抽帧 cover-resize 到 512² 按 alpha 合成，json 记 `bg_path`（2026-12-23 峰哥定） | 读 EXR 需 `OPENCV_IO_ENABLE_OPENEXR=1`；random-view 采样补丁同上；全量用 CPU 作业并行 | ⬜ 待跑 3 物体对拍 |
+| BlendedMVS | ✅ plus 194 目录 | `finesplat/23g_prepare_blendedmvs.py` | **可以，优先** | PFM float32 → z→射线距离（相机同尺度，不重标）；背景深度 0；远侧腐蚀 1 px；图像直接引用源路径不复制 | 训练清单需 random-view 采样补丁（无序视角，E6-2 §1.4 ⑤） | 🟦 3 场景对拍通过；**全量转换中**（12-23 启动，登录节点后台 nohup，输出 `datasets/blendedmvs_fs`，日志 `_convert_tmp/23g_full.log`） |
+| G-Objaverse Human-Shape | ✅ 10,324 物体 | `finesplat/23h_prepare_gobjaverse.py` | **可以** | `_nd.exr` ch3 z→射线距离；相机 Blender→OpenCV（`R_c2w=[x,−y,−z]`，`fx≈710`，bbox 中心投影对拍）；valid = alpha>0 & depth>0；**转换时合成背景**：从 DL3DV 随机抽帧 cover-resize 到 512² 按 alpha 合成，json 记 `bg_path`（2026-12-23 峰哥定） | 读 EXR 需 `OPENCV_IO_ENABLE_OPENEXR=1`；random-view 采样补丁同上 | 🟦 3 物体对拍通过（合成样图正常）；**全量转换中**（12-23 启动，8 组按分片并行，输出 `datasets/gobjaverse_fs/group{0..7}`，日志 `_convert_tmp/23h_group*.log`；完成后合并 8 份 `lists/train.txt`） |
 | UE 人像 | RGB ✅；**depths ❌ 未传**（417 组 117 GB，52 号默认跳过） | `finesplat/23i_prepare_ue_depth.py`（待写，在 23a 契约上加深度） | 先传 depths 再转 | 24-bit 打包 `mm=(B<<16)\|(G<<8)\|R` → z→射线距离；1000 m 远景置 0；是否沿用 23a 头肩裁剪待定（E6-2 §7.3） | 补传 depths；23i 待写 | ⬜ |
 | Hypersim | 黄区已转（`Hypersim_incomplete` 314 场景，81 号）；蓝区 raw ⏳ 排队 | 81 | 蓝区等 raw 到位 | 米制 GT 已是射线距离（81 号 RAY_DISTANCE，零换算） | 蓝区 raw 下载完成 | 🟦 黄区完成 |
 | WildRGB-D | ❌ 未下载（3.37 TB / 93 文件） | 待写（建议 `23j_prepare_wildrgbd.py`） | 不能 | uint16 mm → z→射线距离；mask；**LiDAR 原分辨率上做腐蚀 ≥1 px**；噪声审计（E6-2 §1.4 ④） | 14 号 `--repo-type model` + 68 号解压，排期 | ⬜ |
