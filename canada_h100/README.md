@@ -1103,7 +1103,7 @@ export E6_2_RES=768                                                             
 **数据转换期间就能做的事**（按顺序，都不依赖完整清单）：
 
 > **G-Objaverse 转换完成后一键开训**（直跑）：`bash canada_h100/76_e6_2_r0_launch.sh`
-> （93 号补键 → 92 号出四源 A 清单 → 70 号门 → nohup 启动 72 号 A2 正式 60K；先加 `E6_2_LAUNCH_DRY=1` 可只做前三步）。
+> （117 号补键 → 92 号出四源 A 清单 → 70 号门 → nohup 启动 72 号 A2 正式 60K；先加 `E6_2_LAUNCH_DRY=1` 可只做前三步）。
 > ⚠️ Hypersim 的 `hypersim_fs/lists/all.txt` 合并把分片相对路径拼错（解析到不存在的 `hypersim_fs/jsons/`），
 > 76 号改用 4 个 `part*/lists/train.txt`；正式清单不要用 `all.txt`，除非转换侧重写它。
 
@@ -1113,7 +1113,7 @@ export E6_2_RES=768                                                             
 | 2 | **开训前自检**（1 卡） | `sbatch --export=ALL[,E6_2_E3_CKPT=<起点 ckpt>] canada_h100/75_e6_2_selfcheck_job.bash` | 12d 自检过；`depth_only=off` 的护栏按预期拒绝；给了起点 ckpt 就有 step-0 的 dist / opacity 基线 json（A2 对照用） |
 | 3 | **纯 DL3DV 冒烟**（8 卡，现在就能跑） | `E6_2_DATA_LIST_A=<dl3dv_2k_fs_768 清单> E6_2_DATA_LIST_B=<同> sbatch --export=ALL,E6_2_STAGE=A2 canada_h100/71_e6_2_smoke_job.bash` | 768² 配置 + bias 断言 + 起点 ckpt 载入 + DDP + 显存峰值 + s/step + `depth_only=1`；此时深度路径没有有效像素，只验链路 |
 | 4 | **带深度的冒烟**（任一深度源转出 ≥20 个场景后） | 用 92 号把那 ≥20 个 json 拼成小清单，重复第 3 步 | 768² 下的梯度比日志（`ratio=`，w=1 口径）、`depth_mae_m` 是否下降、无 NaN——这才真正走到 stride 2 的深度路径 |
-| 5 | **已转场景的契约修补（必须在 70 号之前）** | `python finesplat/93_fix_scene_json_keys.py --root <blendedmvs_fs> --random-view --dry` 看数量，去掉 `--dry` 写入；G-Objaverse 同理不加 `--random-view` | BlendedMVS / G-Objaverse 的全量转换在改键之前启动，落盘 json 是旧键 `scene`（DATASETS §6e）；不补键 70 号会按预期 die，跳过 70 直接训则首样本 KeyError |
+| 5 | **已转场景的契约修补（必须在 70 号之前）** | `python finesplat/117_fix_scene_json_keys.py --root <blendedmvs_fs> --random-view --dry` 看数量，去掉 `--dry` 写入；G-Objaverse 同理不加 `--random-view` | BlendedMVS / G-Objaverse 的全量转换在改键之前启动，落盘 json 是旧键 `scene`（DATASETS §6e）；不补键 70 号会按预期 die，跳过 70 直接训则首样本 KeyError |
 | 6 | 逐源尺度验收 | 82 号 `--out <源转换目录>` | d_n 分位、`d_n<1` 占比；G-Objaverse 预期 d_n≈0.45（低斜率区），看它是否属实 |
 | 7 | 配置源与起点的 gpp 对拍（自动） | 13b 在生成 yaml 时读起点 ckpt 的解码器行数（= gpp×23）与 yaml 比对，不一致直接拒跑 | 防止漏 export `E6_2_CFG_SRC` 导致「448/gpp64 配置 + 768/gpp16 起点」；分辨率错配仍靠 01g 的 `--expect-res` 与人工核对 CFG_SRC |
 | 8 | 盘与配额 | `df -h /data/sata`；有 root 则 `dmesg`/`smartctl` 看 sata 读错误 | ≥ 400 GB 空闲；训练 ckpt 不要落在报错盘上还不知道 |

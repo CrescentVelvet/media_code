@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 76 号：E6-2 **r0 一键开训**（登录节点直跑，2026-12-23）。G-Objaverse 转换完成后只需这一条：
-#   ① 93 号补键（G-Objaverse / BlendedMVS 幂等）      ② 92 号出 A 段清单（四源配比，Hypersim 用 4 个分片清单）
+#   ① 117 号补键（G-Objaverse / BlendedMVS 幂等）      ② 92 号出 A 段清单（四源配比，Hypersim 用 4 个分片清单）
 #   ③ 70 号门（补丁标记 / 门用 yaml+01g / 清单契约抽查） ④ 72 号 A2 正式 60K（nohup 直跑，8 卡）
 # 前置：权重已到位（sha256 已对拍）、75 号自检与 71 号冒烟已过（12-23 均已完成）。
 # 用法：bash canada_h100/76_e6_2_r0_launch.sh          # 跑 ①②③ 后开训
@@ -26,9 +26,9 @@ echo "🚀 [76] E6-2 r0 开训 $(date -Is)  HEAD=$(git -C "$MC" rev-parse --shor
 for root in "$DS/gobjaverse_fs" "$DS/blendedmvs_fs"; do
     [ -d "$root" ] || die "缺 $root（G-Objaverse 未转完？）"
     extra=""; [ "$root" = "$DS/blendedmvs_fs" ] && extra="--random-view"
-    "$PY2X" "$FS/93_fix_scene_json_keys.py" --root "$root" $extra | tail -n 2 || die "补键失败 $root"
+    "$PY2X" "$FS/117_fix_scene_json_keys.py" --root "$root" $extra | tail -n 2 || die "补键失败 $root"
 done
-pgrep -f 23h_prepare_gobjaverse >/dev/null && echo "  ⚠️ 23h 仍在运行：新增场景的 json 可能又是旧键，开训前需再跑一次 93 号" 
+pgrep -f 23h_prepare_gobjaverse >/dev/null && echo "  ⚠️ 23h 仍在运行：新增场景的 json 可能又是旧键，开训前需再跑一次 117 号" 
 
 # ② A 段清单：Hypersim 25 / G-Objaverse 15 / BlendedMVS 10 / DL3DV 20（归一化 35.7/21.4/14.3/28.6）
 A="$E6_2_BASE/lists/train_mix_e6_2A.txt"

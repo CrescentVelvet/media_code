@@ -36,6 +36,8 @@ def main() -> None:
     ap.add_argument("--views", type=int, default=10)
     ap.add_argument("--npz", default="", help="直接渲染模型原始输出的 npz（xyz/feature/scale/rotation/opacity/fxfycxcy/c2w），不经 PLY")
     ap.add_argument("--npz-opacity-is-logit", action="store_true", help="npz 里的 opacity 已是 logit（含 C0）；默认按模型原始输出处理，乘 SH 常数 C0")
+    ap.add_argument("--rest-layout", choices=["inria", "app"], default="inria",
+                    help="PLY 的 f_rest 排列：inria=通道分块 index=通道*15+(系数-1)（标准，2026-12-24 修正后的 App 写法）；app=系数分块 index=(系数-1)*15+通道（修正前 App 把系数/通道转置时的产物）")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     import gsplat
@@ -66,8 +68,15 @@ def main() -> None:
             shs = torch.cat([dc, rest.reshape(means.shape[0], 3, 3).transpose(1, 2)], dim=1)
         else:
             rest = torch.tensor(np.stack([ply[f"f_rest_{i}"] for i in range(45)], 1), dtype=torch.float32, device=dev)
-            # 107 号对拍结论：App 写出的 f_rest 是「系数优先」[R1,G1,B1,R2,G2,B2,...] → [N,15,3]
-            shs = torch.cat([dc, rest.reshape(means.shape[0], 15, 3)], dim=1)
+            # 🔴 App 写出的 PLY 只有 9 个非零 f_rest：下标 0-2 / 15-17 / 30-32。修正前（2026-12-24 之前装机）的 App 把模型的
+            # feature[系数,通道] 转置写进 f_rest，这 9 个数实际是「系数 1/2/3 的 RGB」(app 布局)；修正后是标准的 INRIA 通道分块。
+            # 读错布局会把 29.2 dB 算成 20.4 / 14 dB，手机 vs PC 对比前必须先确认 PLY 来自哪一版 App。
+            n_rest = rest.shape[1] // 15
+            if args.rest_layout == "app":
+                rest = rest.reshape(means.shape[0], n_rest, 15)[:, :, :3]   # [N, 系数, 通道]
+            else:
+                rest = rest.reshape(means.shape[0], 3, 15).transpose(1, 2)[:, :3, :]   # [N, 系数, 通道]
+            shs = torch.cat([dc, rest], dim=1)
     N = means.shape[0]
     quats = quats / (quats.norm(dim=-1, keepdim=True) + 1e-9)
     if not args.npz:
