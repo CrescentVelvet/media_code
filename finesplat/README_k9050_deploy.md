@@ -111,6 +111,12 @@ App 里「B005 基准」按钮等同于 `B005_BENCH`；`PROBE` 目标按 `bundle
 | 17 | 图内按 Query 分块对 omg 内存估算**无帮助**（分块间不复用，估算 = 所有分块之和） | 不要用图内分块解决内存 |
 | 18 | 导出避坑（同事）：LayerNorm 用 opset-17 原生 `LayerNormalization(axis=-1)`（碎算子版 FP16 掉 8.5 dB）；C≥512 的线性层用 `[1,L_pad16,C]` BatchMatMul 不用 1×1 Conv；禁 `permute(0,2,1,3)`；上采样用 ConvTranspose2d(k=2,s=2) 或 ResizeBilinearV2Inner（手写双线性被 CANN 误编译 cos=0.018）；Erf GELU 改 tanh 近似 | 编译走 `atc --framework=5 --use_origin_format=true` + FP16 I/O |
 | 19 | `model_run_tool_internal` 是内部工具，零售机 hdc 直接跑被拦（rc=126）；不要指望用它在手机上做对照 | 对照一律用签名测试 HAP |
+| 20 | **GPU 注意力链（`B005_GPU_ATTN=1`）**：每个 Transformer 块拆成 NPU pre（ln1→to_qkv→q/k norm→RoPE/PRoPE，输出 q,k,v `[B,C,L]`，C=H·64）→ Maleoon Vulkan FA2 → NPU post；相邻 post_{i-1}+pre_i 合成一段 `g_*_mid`，同时输出残差流 x。256² 共 20 段，最大工作区 26 MiB（NPU 整段链 768² 时注意力工作区是 GB 级） | `wsl_gpu_export.sh`/`101 B005_GPU_ATTN=1`/`103 -Target B005_BENCH_GPU`；各段 omc 名含 `g_` |
+| 21 | **`RunAttentionGroupFp16(C, L, views)` 的 views 是「拼成一条长序列做跨视角注意力」，不是 batch**（内部 `L_total = L·views`）。RoPE 块 10 个视角必须逐视角调用（views=1），否则互相 attend（ctx cos 掉到 0.73）；只有 stage3 PRoPE 整批 `[1,10L,C]` 才传 views=1 + 长 L；stage2 PRoPE 分组 `[5,2L,C]` 是 5 次独立调用 | App `runPart` 的 GPU 分支已按序列逐条调用 |
+| 22 | **段输出与被同段后续算子消费的张量不能是同一个节点**：`g_*_mid` 的残差流 x 既要输出又喂给下一段的 ln1，omg 会把输出旁路写坏（真机 x cos 0.89，PRoPE 块 0.40；同一算子单独做探针却正确）。输出改成独立节点 `x + 0·sum(x)`（不可折叠、数值不变）后 cos 1.000000 | 98 号 `_tap()`；同事的 `[B,C,1,L]` FP16 输出布局是另一种绕法 |
+| 23 | **拆分 pre/post 的两个等价性陷阱**（段内 ORT 自洽、链路全错）：① `[B,nh,L,dh]`→`[B,C,L]` 必须先 `permute(0,1,3,2)` 再合并 (nh,dh)，直接 `reshape` 按内存硬重排；② PRoPE 的 v 也要过 `tkv` 变换（与 `forward_with_P` 的 `block_diag(v, tkv)` 一致） | 98 号末尾「链路对拍」：GPU 模拟链 vs 整网前向 x2/s2/s3 cos 必须 ≥0.9999 |
+| 24 | 分段 ORT 对拍只证明 ONNX≡torch 函数，证明不了链路拼接；真机定位用 `103 -Target B005_DUMP_GPU -FetchDump` + `102 --gpu`（按段号落盘 q/k/v/ctx/x，用手机上一级输出喂 PC 下一级逐级比） | 102/107 号 |
+| 25 | bundle 的 `manifest.tsv` 第三列字节数过期 → 真机解压报 `Rawfile size mismatch`，整条基准跑不起来（任何脚本改了 bundle 里的非模型文件都会触发）。101 号已改为按实际文件重算；新增 bundle 文件的脚本要照做 | `101`/`107_compile_probe.sh` |
 
 ## 相机接入（拍一段 → B005 重建 → 查看页）
 
