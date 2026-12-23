@@ -16,7 +16,7 @@ import struct
 import sys
 import zipfile
 
-EOCD = b"PK\x05\x06"      # 经典 EOCD：+34 盘号(2) +36 中央目录盘号(2)
+EOCD = b"PK\x05\x06"      # 经典 EOCD（22 字节）：+4 盘号(2) +6 中央目录盘号(2)
 EOCD64 = b"PK\x06\x06"    # zip64 EOCD：+16 盘号(4) +20 中央目录盘号(4)
 LOC64 = b"PK\x06\x07"     # zip64 EOCD locator：+4 盘号(4)  +16 总卷数(4)  ← zipfile 的判定点
 
@@ -48,7 +48,7 @@ def patch_disk_numbers(path):
         base = tail_start + i
         if i + 22 > len(tail):
             raise SystemExit("❌ EOCD 记录被截断（分卷不完整？）")
-        for off in (34, 36):
+        for off in (4, 6):   # 盘号 / 中央目录所在盘号（记录仅 22 字节，之前误写 +34/+36 已越界）
             if struct.unpack("<H", tail[i + off:i + off + 2])[0] != 0:
                 f.seek(base + off); f.write(struct.pack("<H", 0)); n += 1
         # locator 固定紧挨在经典 EOCD 之前（20 字节）

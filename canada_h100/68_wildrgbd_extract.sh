@@ -37,7 +37,7 @@ for cat in $cats; do
       || { log "❌ 清标记失败 $cat（合并文件保留，可重试）"; continue; }
   else
     python3 "$(dirname "$0")/68b_merge_split_zip.py" --out "$cat-full.zip" $parts \
-      || { log "❌ 合并失败 $cat"; rm -f "$cat-full.zip"; continue; }
+      || { log "❌ 合并失败 $cat（合并文件保留，修好后 --patch-only 重试，不再重拼）"; continue; }
   fi
   t0=$(date +%s)
   if python3 - "$cat-full.zip" "$OUT" "$cat" <<'PY'
