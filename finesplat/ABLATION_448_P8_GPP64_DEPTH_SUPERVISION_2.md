@@ -73,7 +73,7 @@ G-Objaverse 18% / WildRGB-D 12% / Hypersim 8% / BlendedMVS 6%。E6-2 是从 E3 C
 | Hypersim | 合成室内，精确米制 GT | ✅ | 8% | **25%**（审计通过后回到 20%） | 40% | **7.5%**（深度锚） |
 | BlendedMVS | 多视角 MVS，CC BY 4.0 可商用 | ❌（深度尺度【待核实】，§1.2） | 6% | **10%** | 10% | 0 |
 | ScanNet++ | 真实室内，iPhone LiDAR 深度 | ⚠️ 仅 iPhone（§1.2） | — | 0（审核中）；到位后入 A 段，接替 Hypersim 的一部分 | — | 0 |
-| G-Objaverse | 物体渲染，40 视角/对象 | 渲染深度【待核实】 | 18% | 0（不在 H100）；到位后入 A 段 | — | 0 |
+| G-Objaverse | 物体渲染，40 视角/对象 | ✅ 每视角 `_nd.exr`（法线/深度，exr）+ 相机 json；**深度语义（z / 距离、单位）【待核实】** | 18% | 0（**Human-Shape 子集已到 H100**，10324 物体；需写转换器并核深度语义后再定入训） | — | 0 |
 | MVHumanNet++ | 人体多视角视频 | ❌ | 20% | 0（不在 H100） | — | 到位后与 UE 分摊 25% |
 
 - **深度样本占比**（UE 深度可用后重算）：A 段 **60%**（Hypersim 25 + WildRGB-D 20 + UE 15；退路 55%），
@@ -131,12 +131,12 @@ WildRGB-D 来自噪声未审计的源（§1.4 ④），因此闸门 1 除了看�
 | 数据集 | H100 现状 | 规模 / 下载 | 深度格式 | 入训要点 |
 |---|---|---|---|---|
 | DL3DV | ✅ `dl3dv_960_fs` 10347 train | 已转 | 无 | 沿用 |
-| Hypersim | 黄区 `Hypersim_incomplete` 已转（81 号）；蓝区 raw 排队中 | 461 场景 | 米制 GT，已接 12d | 沿用 |
-| UE | ✅ `ue_20261208_91` / `ue_20261214_417` | 508 case（417 组中 5 个 case 的 depths 缺文件，体检时剔除） | **24-bit 打包毫米值**：`mm = (B<<16)\|(G<<8)\|R`（B 高位，PIL 读后先转 uint32 再移位），2048² 平面 z 深度，1 mm 分辨率，1000 m = 远景背景 | 23c 转换 RGB；深度按 §1.4 ① z→dist、1000 m 判无效、§6.3 字节序核对；417 组 depths 117 GB 待传（52 号默认跳过） |
-| BlendedMVS | ❌ 未下载 | 113 场景 / ~17K 图，低清 27.5 GB，直下 | MVSNet 格式，**疑非米制**【待核实：抽 3 场景读 depth 与 mesh 尺度对拍】 | RGB-only；**COLMAP 无序视角**，不能用帧窗口（§1.4 ⑤） |
-| WildRGB-D | ❌ 下载未开始 | 46 类 / 8.5K 段，3.37 TB（下载 ≈8 h，解压 ≈10–15 h） | `depth/<frame>.png` uint16 **mm**，OpenCV c2w，带 mask | 14 号 `--repo-type model` + 68 号解压；物体级 360° 环绕 |
+| Hypersim | ✅ **蓝区 raw 已全量到齐**（457/457 场景，`/data/sata/00950754/datasets/hypersim_raw/scenes`，67 号，12-23 完成）；黄区 `Hypersim_incomplete` 已转（81 号） | 457 公开场景（论文 461），~1.7 TB | 米制 GT（射线距离），已接 12d | 蓝区先跑 `84_inspect_hypersim.py` 七项验收，再用 81 号转 E6 格式（通用脚本，路径见 DATASETS.md §4） |
+| UE | ✅ `ue_20261208_91` / `ue_20261214_417`（含 depths，159 GB） | 508 case（417 组中 5 个 case 的 depths 缺文件，体检时剔除） | **24-bit 打包毫米值**：`mm = (B<<16)\|(G<<8)\|R`（B 高位，PIL 读后先转 uint32 再移位），2048² **平面 z 深度（12-23 跨帧重投影实测判定，非射线距离）**，1 mm 分辨率，1000 m = 远景背景（单帧 10–50% 像素） | 23c 转换 RGB；深度按 §1.4 ① **z→dist 必须换算** `dist = z·‖K⁻¹[u,v,1]‖`（四角 ≈1.4）、1000 m 判无效、§6.3 字节序核对 |
+| BlendedMVS | ✅ **已到 H100**（69 号，12-23）：`base` 113 场景 + `plus` 508 场景（104 GB）+ `supp`；`++` / 高清 / 网格未下 | 低清 768×576；plus ≈ 81.5 GB 压缩 | MVSNet 格式（`blended_images/`、`rendered_depth_maps/`、`cams/`），**深度尺度【待核实：抽 3 场景读 depth 与 mesh 尺度对拍】** | RGB-only；**COLMAP 无序视角**，不能用帧窗口（§1.4 ⑤）；目录 `/data/sata/00950754/datasets/blendedmvs/data/{base,plus,supp}` |
+| WildRGB-D | ⏳ **分卷拼接链路已验证**（`razor` 88.8 GB：14 号 `--repo-type model` 下载 → `zip -s 0` 合并 → unzip，12-23）；**全量 3.37 TB 未开始**（HF 到迪拜仅 ~27 MB/s，约 1.5–2 天；等训练对盘压力小再放） | 46 类 / 8.5K 段，3.37 TB 压缩、~4 TB 解压 | `depth/<frame>.png` uint16 **mm**（÷1000 得米），OpenCV c2w，带 mask；`nvs_list.json` 划分 | 14 号 `--repo-type model` + 68/68b（`zip -s 0`，节点 `envs/zipenv`）；物体级 360° 环绕 |
 | ScanNet++ | ⏳ 申请审核中（12-21 提交） | 1006 场景，DSLR+元数据 ≈400 GB | **仅 iPhone 有 LiDAR 深度**，DSLR 需 mesh 渲染 | 入训用 iPhone RGB + iPhone 深度（同设备），不用 DSLR；23f 待写 |
-| G-Objaverse / MVHumanNet++ | ❌ 不在 H100 | G-Objaverse 渲染包整包 ~6.5 TB【待核实】 | — | 向同事取；到位前按 §1.1 暂代 |
+| G-Objaverse / MVHumanNet++ | G-Objaverse：✅ **Human-Shape 子集已到 H100**（70 号，10,324 物体 / 265K 全集的渲染子集，~175 GB tar + 解压，`datasets/gobjaverse/data`）；MVHumanNet++：⏳ 申请审核中 | G-Objaverse 全集 265,232 物体 6.5 TB（阿里 OSS 对单 IP 限速 ~14 MB/s，不全下）；MVHumanNet++ 体积【待授权后查】 | G-Objaverse 每视角 `_nd.exr` + 相机 json，**语义/单位待核**；MVHumanNet++ exr 绝对深度 + `camera.npz` | 两者都需新转换器；G-Objaverse 先读 1 个物体核深度语义，MVHumanNet++ 等授权 |
 
 许可：BlendedMVS CC BY 4.0 可商用；Hypersim CC BY-SA 3.0（传染性，只作训练不作再分发）；
 ScanNet++ / MVHumanNet++ / WildRGB-D 的商用条款【待核实】，见 `FEEDFORWARD_HUMAN_DATASETS.md` 许可红线。

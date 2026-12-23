@@ -10,7 +10,7 @@
 
 ## 0. 一页速查
 
-| 数据集 | 用途 | 状态（2026-12-21） | 位置 |
+| 数据集 | 用途 | 状态（2026-12-23） | 位置 |
 |---|---|---|---|
 | DL3DV-ALL-480P / 960P / 2K（原始 zip） | 转换源 | ✅ 各 10581 zip 齐 | `/data/sata/00950754/dl3dv/DL3DV-ALL-*` |
 | DL3DV-ALL-4K（原始 zip） | 备用：日后 2K 以上分辨率实验 | 🅿️ **暂缓**（39.9 TiB，下载 ≈4 天、转换 ≈6 天；目录现只有 `_manifest.json`） | 目标 `/data/sata/00950754/dl3dv/DL3DV-ALL-4K` |
@@ -19,12 +19,12 @@
 | `dl3dv_2k_fs_768` | **E8（768²）训练**，预缩产物 | ⏳ 转换中（6979 / 10347） | `/data/sata/00950754/dl3dv/dl3dv_2k_fs_768` |
 | `dl3dv_2k_fs` | E8 评测 test（原生 2K） | ⏳ 排队（主转换后自动跑 140 场景） | `/data/sata/00950754/dl3dv/dl3dv_2k_fs` |
 | UE 渲染数据 91 组 / 417 组 | 人像前馈重建 | ✅ | `/data/sata/00950754/datasets/ue_20261208_91`、`ue_20261214_417` |
-| Hypersim（原始） | E6 深度监督（蓝区） / 几何评测 | ⏳ 已排队：2K 数据就位后自动全量下载（3 场景链路已验证） | `/data/sata/00950754/datasets/hypersim_raw` |
+| Hypersim（原始） | E6 深度监督（蓝区） / 几何评测 | ✅ **457/457 场景解压完成**（67 号，12-23） | `/data/sata/00950754/datasets/hypersim_raw/scenes` |
 | ScanNet++（原始） | 计划：训练 | ⏳ **申请审核中**；通过后拿官方下载脚本再写 66 号 | 目标 `/data/sata/00950754/datasets/scannetpp_raw` |
-| WildRGB-D（原始） | 计划：训练（物体级 RGB-D 视频，带位姿/深度） | 📋 下载方式已定（14 号 + `--repo-type model`），**未开始**（3.4 TB，待排期） | 目标 `/data/sata/00950754/datasets/wildrgbd` |
+| WildRGB-D（原始） | 计划：训练（物体级 RGB-D 视频，带位姿/深度） | ⏳ 分卷链路已验证（`razor` 88.8 GB 走通：14 号 → `zip -s 0` → unzip，12-23）；**全量 3.37 TB 未开始**（HF 到迪拜 ~27 MB/s，1.5–2 天） | `/data/sata/00950754/datasets/wildrgbd` |
 | MVHumanNet++（原始） | 候选：多视角人体（16 机位、1024²、带 mask/相机/SMPL-X/深度/法线） | 📋 **需先填表 + ModelScope 账号授权**（匿名访问 API 返回 dataset not found）；体积【待授权后查】 | 目标 `/data/sata/00950754/datasets/mvhumannet_pp` |
-| BlendedMVS / + / ++（原始） | 候选：真实场景 MVS，带深度图（Hypersim 之外的真实域几何监督） | ⏳ **下载中**（69 号，base + plus，ionice 空闲类） | `/data/sata/00950754/datasets/blendedmvs` |
-| G-Objaverse 280K（原始） | 候选：物体级 G-buffer 渲染（40 视角、深度/法线/反照率） | ⏳ **只下 Human-Shape**（70 号：10,324 物体 ≈ 175 GB，OSS 限速 ~14 MB/s，约 6–7 h，含解压） | `/data/sata/00950754/datasets/gobjaverse` |
+| BlendedMVS / +（原始） | 候选：真实场景 MVS，带深度图（Hypersim 之外的真实域几何监督） | ✅ **base 113 + plus 508 场景 + supp 已解压**（69 号，12-23；plus 104 GB）；++ / 高清 / 网格未下 | `/data/sata/00950754/datasets/blendedmvs/data/{base,plus,supp}` |
+| G-Objaverse 280K（原始） | 候选：物体级 G-buffer 渲染（40 视角、深度/法线/反照率） | ✅ **Human-Shape 子集 10,324 物体已解压**（70 号，12-23）；全集 6.5 TB 不下 | `/data/sata/00950754/datasets/gobjaverse/data` |
 | FineSplat_Datasets `scannetpp/`（官方 test 包） | 计划：ScanNet++ 官方协议评测 | 📋 复用 14 号 + `--include` | 目标 `/data/sata/00950754/datasets/scannetpp` |
 
 ## 1. DL3DV（原始 zip）
@@ -81,7 +81,7 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 位姿 / 内参 | 位姿：`_detail/cam_00/` 关键帧 OpenGL cam→world（资产单位，`metadata_scene.csv` 的 meters_per_asset_unit 换算）；内参：1024×768、FoV 60°、方形像素，**个别场景有 tilt-shift，投影矩阵略有不同**（官方 contrib/mikeroberts3000） |
 | 下载 | `67_hypersim_download.sh --jobs 8`（并行 curl 续传 + python zipfile 解压，节点无 unzip）；实测 CDN 单流 23 MB/s、3 流 72 MB/s；全量 3–5 h（盘空闲时） |
 | 验收 / 转换 | `finesplat/84_inspect_hypersim.py --root <scenes>` 七项验收 → `finesplat/81_convert_depth_data.py`（E6 格式，黄区 81/82 号已验证的路径）→ `82_check_scale_alignment.py` |
-| 状态 | 2026-12-21：3 场景链路验证通过；全量已挂队列，等 `dl3dv_2k_fs_768/_PREP_DONE` 后自动开跑（避免与 2K 转换抢同一块盘） |
+| 状态 | ✅ 2026-12-23 全量完成：457/457 场景解压（`scenes/ai_VVV_NNN/`），zips 已删；下一步 `84_inspect_hypersim.py --root <scenes>` 验收 → 81 号转 E6 格式 |
 
 ## 5. ScanNet++（申请审核中）
 
@@ -104,9 +104,9 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 规模 | 46 个类别（bottle、cup、book…car、plane），每类别一个分卷 zip（`.z01 .z02 … .zip`）；共 93 个文件 **3.37 TB**，解压后约 **4 TB**（8.5K 段视频） |
 | 每类别结构 | `<cat>/scenes/scenes_<id>/{rgb/<frame>.png, depth/<frame>.png（uint16，mm，÷1000 得米）, mask?/, metadata（w、h、K）, cam_poses.txt}`；`cam_poses.txt` 每行 `<frame_id> + 展平的 4×4 **OpenCV 约定 c2w**`；类别级 `types.json`（single / multi / hand）、`nvs_list.json`（NVS train/val 划分）、`camera_eval_list.json` |
 | 下载 | `python3 canada_h100/14_download_dl3dv.py --repo hongchi/wildrgbd --repo-type model --out …/wildrgbd/parts --jobs 4 [--include '^bottle']`（已实测清单 93 文件 3.4 TB；`--include` 过滤可用） |
-| 解压 | `68_wildrgbd_extract.sh [cat …]`：按序拼接分卷 → python `zipfile`（含 CRC 校验）→ 核对 `<cat>/scenes` → 删分卷；按类别逐个处理，峰值 ≈ 类别 ×2 |
+| 解压 | `68_wildrgbd_extract.sh [cat …]`：`zip -s 0`（conda-forge zip 装在 `envs/zipenv`，无需 root）合并分卷 → `unzip` → 核对 `<cat>/scenes` → 删分卷；按类别逐个处理，峰值 ≈ 类别 ×2。🔴 不能用「cat 拼接 + 清多卷标记」：Info-ZIP 分卷的中央目录偏移不是拼接后的绝对位置，清标记后仍读错（12-23 实测）；68b 在无 zip 时才退回 python |
 | 预计 | 下载 3.37 TB @ ~115 MB/s ≈ 8 h；解压 HDD 写 bound，约 10–15 h。⚠️ 与 2K 转换 / Hypersim 同盘，必须排队 |
-| 状态 | 2026-12-21：14 号已支持 model 仓 + `--include` + 递归列目录（`--list` 实测通过）；68 号已写未实跑；**下载未开始，等排期** |
+| 状态 | 2026-12-23：`razor`（88.8 GB）全链走通——下载 1h22m（~18 MB/s）、`zip -s 0` 合并、unzip；**全量 3.37 TB 未开始**，HF 到迪拜仅 ~27 MB/s，约 1.5–2 天，等训练对盘压力小时放 |
 
 ## 6b. MVHumanNet++（GAP-Lab CUHK-SZ，多视角日常着装人体，2025）
 
@@ -128,7 +128,7 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 规模 | BlendedMVS：113 场景（`v1.0.0/BlendedMVS.zip` 281 MB【与 README「low-res 27.5 GB」不符，待核实内容是否含深度】）；BlendedMVS+：508 场景，`v1.0.1` 42 卷 ≈ 81.5 GB（768×576）；BlendedMVS++：`v1.0.2` 42 卷【体积待核实】；高分辨率 2048×1536：`v1.0.3` 四组共 80 卷 ≈ 156 GB；纹理网格 `v1.0.4/dataset_textured_meshes`、补充包 `BlendedMVS_supp` |
 | 结构 | 每场景多视角图 + 对应深度图 + 相机（BlendedMVS 原始格式：`blended_images/`、`rendered_depth_maps/`、`cams/`）；字段约定【待下 1 个场景核实】 |
 | 用途匹配 | 真实拍摄场景 + 融合深度，可做 Hypersim 之外的真实域深度监督 / NVS 训练；分辨率 768×576 正好对 768 档 |
-| 状态 | 2026-12-22：69 号已写并在 H100 启动 base + plus（jobs 3，ionice -c3）；其他套用 `--sets hires-0-29 …` 追加 |
+| 状态 | ✅ 2026-12-23：base（113）+ plus（508，194 个顶层目录 / 104 GB）+ supp 已解压到 `data/{base,plus,supp}`；其他套 `--sets plusplus hires-0-29 …` 追加。⚠️ 盘上 `BlendedMVS1.z27` 曾持续读失败（坏块），重下后正常 |
 
 ## 6d. G-Objaverse 280K（阿里 RichDreamer，物体级 G-buffer 渲染）
 
@@ -140,7 +140,7 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 用途匹配 | 物体级前馈重建的标准训练源（LRM/GRM 一类），与人像/场景方向不同；按类别可筛（官方 10 类标注，Human-Shape 41,557 个） |
 | 速度 | H100（迪拜）→ 杭州 OSS 单流 ~4.8 MB/s；多流能到多少【待测】；6.5 TB 若 50 MB/s ≈ 1.5 天 |
 | 筛选 | `70_gobjaverse_download.sh --cat Human-Shape`：三份索引（280k 列表 → objaverse uid 映射 → 10 类标注）链式匹配，**Human-Shape 41,558 个物体中只有 10,324 个在渲染集里** |
-| 状态 | 2026-12-22：全量 6.5 TB 不下（OSS 对单 IP 限速，16 流实测 14 MB/s，要 5 天以上）；只下 Human-Shape ≈ 175 GB，70 号已在 H100 启动（jobs 16，ionice -c3，下完自动解压到 `data/<item>/`） |
+| 状态 | ✅ 2026-12-23：Human-Shape 10,324 物体 tar 3.7 h 下完、解压完成（`data/<item>/`，40 视角）；全集 6.5 TB 不下（OSS 对单 IP 限速）。**待核**：每视角 `_nd.exr` 的深度语义（z / 距离、单位）与相机 json 约定 |
 
 ## 7. 待核实清单
 
