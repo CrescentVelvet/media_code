@@ -421,9 +421,11 @@ def _selfcheck(repo: str, cfg_path: str) -> int:
 
     # ③ _add_depth_loss 端到端（假 gaussians：dist 恒 3.0；假 cameras）
     m._depth_mode, m._depth_w = "on", 1.0
+    # 输入深度是**像素级**（与输入图同尺寸），_add_depth_loss 内部按 stride 降到高斯网格 (gh, gw)；
+    # GT 恒 2.0，降采样不改变期望值。stride 1 时与原用例逐位相同。
     m._depth_input = {
-        "depth": torch.full((1, 1, 1, gh, gw), 2.0),
-        "depth_valid": torch.ones(1, 1, 1, gh, gw),
+        "depth": torch.full((1, 1, 1, gh * stride, gw * stride), 2.0),
+        "depth_valid": torch.ones(1, 1, 1, gh * stride, gw * stride),
         "depth_scale_f": torch.tensor([0.5]),
     }
     xyz2 = (rayo + 3.0 * rayd).detach().requires_grad_(True)
