@@ -105,6 +105,12 @@ App 里「B005 基准」按钮等同于 `B005_BENCH`；`PROBE` 目标按 `bundle
 | 11 | bundle 解包按「文件大小相同即跳过」，换内容不换大小的文件（如参考输出）不会更新 | 103 号启动前删除参考文件强制重解 |
 | 12 | omg 必须用 CANN 自带 glibc 2.35 loader 启动；glibc 目录不能进 `LD_LIBRARY_PATH`（包装脚本的子进程会崩），只能通过 RUNPATH 注入；ascendC 内核库需要 cpython-310 的 libpython，其 libutil 要与 glibc 2.35 兼容 | 105 号一键修复，详见脚本头注释 |
 | 13 | ascendC 不支持一次在两个维度上广播的 Mul（`[B,L,1,4] × [B,L,256,1]`），会整段落 CPU；`expand` 出来的 BroadcastTo 也不支持 | 改成 MatMul / 显式 Tile；排查方法：调试级 omg 日志里搜 `check support succ[0]` |
+| 14 | **不要开 NNRt `SetPerformanceMode` / `SetBandMode` hints**：同事实测开 hints 慢约 1.8×；我们 256² 实测 NPU 计算 5.2 s → 3.3 s（关），数值不变。执行器默认关（`g_nnPerfHints`），`103 -Perf extreme` 可开 | 已默认关闭 |
+| 15 | **公开版 CANN 9.2.0 的 omg 100% 融不出 `LmFlashAttentionFp16`**（同事拆 `libai_npucore_ascendc.so` 确认无融合表；他的 fa_v2.omc 是内部 DDK510 编的）。别再试 ONNX 写法 | 长序列注意力走 GPU Vulkan FA2（同事路线）或自研 AscendC CubeV2（L≤1024） |
+| 16 | **App 内单段 NPU 工作区控制在 ≤145 MiB**：实测 216 MB 可加载，422 MB 在 `Executor_Construct` 返回空（运行期 ION/工作区分配失败）；`Compilation_Build rc=1` 则是体积鉴权（553 MB 单模型即此类），两道门不同 | 384²/768² 必须把注意力搬出 NPU 并细拆 |
+| 17 | 图内按 Query 分块对 omg 内存估算**无帮助**（分块间不复用，估算 = 所有分块之和） | 不要用图内分块解决内存 |
+| 18 | 导出避坑（同事）：LayerNorm 用 opset-17 原生 `LayerNormalization(axis=-1)`（碎算子版 FP16 掉 8.5 dB）；C≥512 的线性层用 `[1,L_pad16,C]` BatchMatMul 不用 1×1 Conv；禁 `permute(0,2,1,3)`；上采样用 ConvTranspose2d(k=2,s=2) 或 ResizeBilinearV2Inner（手写双线性被 CANN 误编译 cos=0.018）；Erf GELU 改 tanh 近似 | 编译走 `atc --framework=5 --use_origin_format=true` + FP16 I/O |
+| 19 | `model_run_tool_internal` 是内部工具，零售机 hdc 直接跑被拦（rc=126）；不要指望用它在手机上做对照 | 对照一律用签名测试 HAP |
 
 ## 相机接入（拍一段 → B005 重建 → 查看页）
 

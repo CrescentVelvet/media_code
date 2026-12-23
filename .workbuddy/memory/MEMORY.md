@@ -11,6 +11,14 @@
 - 删除先判 `is_symlink()`；`bash` 里 `rm -rf` 可能被沙箱拦（退出码仍 0），要确认结果。产物与一次性脚本不入库。JSON 显式 UTF-8/LF。
 - D 盘前读 `D:\ppt\README.md` + AGENTS.md §15。成品 `D:\ppt\YYYYMMDD-标题.pptx`，源码 `_src\同名前缀\`，配图 `figures\<项目>\`，产物 `D:\output\results\<algo>_results\`。
 
+
+## Kirin 9050 端侧部署（B005，2026-12-21 起）
+
+- **硬约束唯一来源：`finesplat/README_k9050_deploy.md` 的约束表（19 条）**，动手前先读；流程/脚本：98 导出、101 编译、103 装机、105 omg 环境、107/108 相机接入核对。
+- 已跑通：256² PRoPE 8 段（整链 cos 0.9997+，NPU 3.3 s / 端到端约 5.5 s，perf hints 关）；相机拍摄→重建→查看。
+- 未解决：768²/384² 在 App 内加载失败（注意力工作区 GB 级，App 配额 216–422 MB）。**定案走同事路线：NPU 主干 + Maleoon 955 GPU Vulkan FA2**，公开版 omg 融不出 `LmFlashAttentionFp16`（别再试）。
+- 数据集目录已重组：`D:\dataset\测试数据\前馈重建训练结果\端侧部署\` 下放 App 工程、归档 `k9050_deploy_r256`、同事两个答复包（`kirin9050_full_open_kit_20261223` 含全部源码）。
+- 工具坑：PowerShell 内联 bash 吞 `$var`（涉及 rm 必须写脚本文件）；bundle 解包按大小判重；App 源码改动要同步到数据集副本。
 ## U-MVP（2026-12-04）
 
 - 入口 `umvp/README.md`（环境/硬约束）+ `EXPERIMENTS.md`（实测）。官方仓 `~/repos/UMVP`，env **`umvp`**（py3.11+torch2.9.1+cu130+gcc12）。**不能 clone mvp env**（torch 2.4.1 vs 2.9.1，CUDA 扩展按 ABI 编）。权重 `D:\wheel\umvp\umvp_960x540.pt`。
