@@ -197,7 +197,7 @@ batch 波动，**ratio = 1e-4～4e-4**（几何均值 ≈2.3e-4）→ 取 w=1000
 | ⑤ | 视角采样 | BlendedMVS 为无序视角：补丁给 `_pick_frame_window` 加 random-view 模式（按清单标记）；WildRGB-D 单段帧数【待核实】，不足 40 帧的段按实际帧数取窗口 | 2Xplat 加载器默认按视频帧距 (40,75) 取窗口，对无序 / 短序列会取空 |
 | ⑥ | 尺度验收 | 每个新深度源跑 82 号：d_n 分位与 `d_n<1` 占比。**d_n 只有一个定义**：`d_n = 深度 × scale_f = 深度 / max\|t_input\|`（输入基线归一化），模型 `dist` 也在同一归一化场景单位里，所以 `d_n = dist_n`；`÷500` 只用于反解 sigmoid 的 logit 位置（§1.8 表 C） | WildRGB-D 物体环绕：深度 1–2 m，输入基线【82 号实测——整段环绕时 `max\|t_input\|` 可能接近直径而非半径】→ d_n 预期 0.5–2，大概率落在 sigmoid 中段（优于 Hypersim）；ScanNet++ 室内与 Hypersim 同类。以实测为准 |
 | ⑦ | BlendedMVS 的尺度（2026-12-23 核实） | 深度 PFM 与相机同一场景坐标系但**非米制**（各场景 SfM 任意尺度）。转换时深度×scale_f 与位姿同口径归一化，**不做**中位数/MAD 重标；valid = `depth>0`；相机解析跳过 `extrinsic`/`intrinsic` 标签行，K 取 3 数行、外参取 4 数行的前三行（world→cam）。该源的 `depth_mae_m` 按基线单位报或从米制聚合中剔除 | E6 的损失是基线相对的：深度与位姿同乘常数 c，`d_n = 深度/max\|t\|` 不变，绝对单位在归一化里自然约掉。这与 E6 §11.3 否决的 scale-invariant（按中位数重标、各视角独立）不是一回事，没有丢任何相对信息。**米制不是 E6 的前提**：E6 所说「绝对尺度」的实际含义是「同一场景内跨视角一致」 |
-| ⑧ | G-Objaverse Human-Shape 的转换（2026-12-23 核实） | ① `_nd.exr` ch3 是 Blender Z pass（沿光轴 z），按 ① 转射线距离；② 相机 Blender→OpenCV：`R_c2w = [x, −y, −z]`（列），`t = origin`，`fx = fy = 256/tan(x_fov/2) ≈ 710`，`cx = cy = 256`，用 bbox 中心投影落在图像中心做对拍；③ RGBA 合成背景（E7 随机背景），valid = alpha>0 & depth>0；④ 读 EXR 需 `OPENCV_IO_ENABLE_OPENEXR=1`（环境无 OpenEXR 模块） | 尺度是规范化的（物体包围盒对角线 ≈1、相机距离 ≈1.7），**跨物体一致**，比 BlendedMVS 的逐场景尺度更整齐，同样直接可用。⚠️ 完整环绕的 10 输入视角 `max\|t\|` ≈ 直径 3.4，d_n≈0.45 落在 sigmoid 低斜率区（logit ≈ −6.1，与 Hypersim 中位 1.5 的 −5.8 相近），82 号分源验收；若学习偏慢，可把 10 个输入限制在部分弧线（target 仍可环绕）。性质：静态人形资产，非真人；底层 Objaverse 资产许可各异，保留物体 ID 以便署名 |
+| ⑧ | G-Objaverse Human-Shape 的转换（2026-12-23 核实） | ① `_nd.exr` ch3 是 Blender Z pass（沿光轴 z），按 ① 转射线距离；② 相机 Blender→OpenCV：`R_c2w = [x, −y, −z]`（列），`t = origin`，`fx = fy = 256/tan(x_fov/2) ≈ 710`，`cx = cy = 256`，用 bbox 中心投影落在图像中心做对拍；③ 转换时从 DL3DV 随机抽帧 cover-resize 到 512² 按 alpha 合成背景（2026-12-23 峰哥定，23h 号实现，json 记 bg_path），valid = alpha>0 & depth>0；④ 读 EXR 需 `OPENCV_IO_ENABLE_OPENEXR=1`（环境无 OpenEXR 模块） | 尺度是规范化的（物体包围盒对角线 ≈1、相机距离 ≈1.7），**跨物体一致**，比 BlendedMVS 的逐场景尺度更整齐，同样直接可用。⚠️ 完整环绕的 10 输入视角 `max\|t\|` ≈ 直径 3.4，d_n≈0.45 落在 sigmoid 低斜率区（logit ≈ −6.1，与 Hypersim 中位 1.5 的 −5.8 相近），82 号分源验收；若学习偏慢，可把 10 个输入限制在部分弧线（target 仍可环绕）。性质：静态人形资产，非真人；底层 Objaverse 资产许可各异，保留物体 ID 以便署名 |
 
 **相对 E6-1 不变**：E3 C80K 暖启、lr 1e-5 / warmup 2000 / cosine 120K、batch 8、opacity_bias +4、
 距离 L1 + w=1000、Hypersim 单侧腐蚀 1 px、12d 模型子类。差异只来自清单、分两段与数据转换。
@@ -454,9 +454,10 @@ python finesplat/92_build_mix_list.py \
 
 两段用不同 `OUT_DIR`（15 号会从旧 OUT_DIR 自动续跑，不能复用目录）；B 段开训前跑 12d 自检并打印
 α 直方图，应与 A 段 60K 一致（暖启未受扰动）。深度 loss 对无 `depth_path` 的样本（只有 DL3DV）自动为 0；
-其余五源清单行都带 `depth_path`。各清单由对应转换脚本产出：DL3DV 现成、Hypersim 81；UE、BlendedMVS、WildRGB-D、
-G-Objaverse **待写编号脚本**（建议 `23g_prepare_blendedmvs.py` / `23h_prepare_wildrgbd.py` / `23i_prepare_gobjaverse.py` /
-UE 在 23c 基础上加深度），深度处理按 §1.4 ①–⑧。01g 的「清单首行必须有 depth_path」检查改为「任一行有」。
+其余五源清单行都带 `depth_path`。各清单由对应转换脚本产出（进度表见 `canada_h100/DATASETS.md` §6e）：DL3DV 现成、
+Hypersim 81；BlendedMVS = `23g_prepare_blendedmvs.py`（已写，待 3 场景对拍）；G-Objaverse = `23h_prepare_gobjaverse.py`
+（已写，含 DL3DV 背景合成，待 3 物体对拍）；UE = `23i_prepare_ue_depth.py`（待写，先补传 depths）；WildRGB-D = `23j`（待写）。
+深度处理按 §1.4 ①–⑧。01g 的「清单首行必须有 depth_path」检查改为「任一行有」。
 
 ## 5. 评测与通过条件
 
