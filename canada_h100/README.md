@@ -1104,6 +1104,9 @@ export E6_2_RES=768                                                             
 
 > **G-Objaverse 转换完成后一键开训**（直跑）：`bash canada_h100/76_e6_2_r0_launch.sh`
 > （117 号补键 → 92 号出四源 A 清单 → 70 号门 → nohup 启动 72 号 A2 正式 60K；先加 `E6_2_LAUNCH_DRY=1` 可只做前三步）。
+> **自动衔接**：77 号在登录节点后台等 G-Objaverse 转换完成（8 份日志 Done + 产物数 = ok+warn + fail=0 三条件），再自动调 76 号；
+> 状态看 `/data/sata/00950754/stage1_e6_2_r0/logs/watcher_status.txt`（WAITING → CONVERT_DONE → LAUNCHING → LAUNCHED）。
+> ⚠️ 12-23 把 76 / 117 / 77 与新版 72 直接放进了 H100 仓的工作区（未提交），下次 `git pull` 前先 `git checkout -- canada_h100/72_e6_2_formal_job.bash`，否则 pull 会因本地改动拒绝。
 > ⚠️ Hypersim 的 `hypersim_fs/lists/all.txt` 合并把分片相对路径拼错（解析到不存在的 `hypersim_fs/jsons/`），
 > 76 号改用 4 个 `part*/lists/train.txt`；正式清单不要用 `all.txt`，除非转换侧重写它。
 
