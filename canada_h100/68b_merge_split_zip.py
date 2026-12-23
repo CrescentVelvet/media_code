@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
-"""68b_merge_split_zip.py — 把 `zip -s` 分卷（.z01 .z02 … .zip）合并成单个可被 python zipfile 打开的 zip。
+"""68b_merge_split_zip.py — 把 `zip -s` 分卷（.z01 .z02 … .zip）合并成单个完整 zip。
 
-为什么不能直接 cat：python zipfile 的判定在 **zip64 EOCD locator**（`PK\x06\x07`，CPython `_EndRecData64`）：
-`diskno != 0 or disks > 1` 就报 `BadZipFile: zipfiles that span multiple disks are not supported`
-（H100 razor 实测）。`zip -s` 分卷的最后一卷里 locator 的盘号 = 末卷序号、总卷数 = N。
-官方 `zip -F` 做的事就是重算偏移并清掉这些多卷标记；分卷按序拼接后偏移本来就是对的，
-所以只需把 locator 的盘号清 0、总卷数置 1（顺带清掉 zip64 EOCD / 经典 EOCD 里的盘号字段）。
+🔴 2026-12-23 结论：**分卷不能靠「拼接 + 清标记」修好。** Info-ZIP 分卷中央目录里的 header_offset
+不是按 z01→zip 拼接后的绝对位置写的（实测 CD 偏移 = 其余分卷总长 + 条目在本卷内位置 − 30），
+清掉多卷标记后 zipfile 虽能打开，但绝大多数条目报 "Bad magic number for file header"。
+正确做法就是官方的 `zip -s 0 <末卷>.zip --out <合并>`（或 `zip -FF`）：它重算全部偏移。
+H100 上用 conda-forge 的 zip 装在 /data/00950754/envs/zipenv（无需 root）：
+  conda create -y -p /data/00950754/envs/zipenv -c conda-forge zip unzip
+本脚本：有 zip → 用 zip -s 0（8 GB 实测 6 s）；没有 → 退回 python 拼接 + 清标记（**只适用于 zipfile
+能读的条目，不保证正确**，并给出警告）。
 
 用法：python3 68b_merge_split_zip.py --out t.zip t.z01 t.z02 t.zip
       python3 68b_merge_split_zip.py --out t.zip --patch-only   # 合并文件已存在，只清标记（重试用）
+环境变量 ZIP_BIN / UNZIP_BIN 可覆盖默认路径。
 """
 import argparse
 import os
+import shutil
 import struct
+import subprocess
 import sys
 import zipfile
 
@@ -72,6 +78,24 @@ def main():
     ap.add_argument("--patch-only", action="store_true", help="跳过合并，只对已存在的 --out 清标记")
     ap.add_argument("parts", nargs="*")
     a = ap.parse_args()
+    zip_bin = os.environ.get("ZIP_BIN", "/data/00950754/envs/zipenv/bin/zip")
+    if not a.patch_only and os.path.isfile(zip_bin) and a.parts:
+        # zip 自己按 .z01…zNN 读取同目录的分卷；--out 必须是另一个文件名
+        last = [p for p in a.parts if p.endswith(".zip")]
+        if last:
+            if os.path.abspath(last[0]) == os.path.abspath(a.out):
+                raise SystemExit("❌ --out 不能与末卷 .zip 同名")
+            if os.path.exists(a.out):
+                os.remove(a.out)
+            r = subprocess.run([zip_bin, "-s", "0", last[0], "--out", a.out], capture_output=True, text=True)
+            if r.returncode != 0:
+                raise SystemExit(f"❌ zip -s 0 失败 rc={r.returncode}: {r.stderr[-300:]}")
+            with zipfile.ZipFile(a.out) as zf:
+                n = len(zf.namelist())
+            print(f"✅ zip -s 0 合并 {len(a.parts)} 卷 → {a.out}  {os.path.getsize(a.out)/1e9:.1f} GB  条目 {n}")
+            return 0
+    if not a.patch_only:
+        print("⚠️  未找到 zip 二进制，退回 python 拼接 + 清标记：分卷偏移不会重算，解压很可能失败（见 docstring）", file=sys.stderr)
     if not a.patch_only:
         if not a.parts:
             raise SystemExit("❌ 需要 parts（或 --patch-only）")

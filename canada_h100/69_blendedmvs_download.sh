@@ -82,7 +82,10 @@ for s in "${SETS[@]}"; do
       || { log "❌ $s 合并失败"; total_status=1; continue; }
   fi
   mkdir -p "$OUT/$s"
-  if python3 - "$full" "$OUT/$s" <<'PY'
+  UNZIP_BIN="${UNZIP_BIN:-/data/00950754/envs/zipenv/bin/unzip}"
+  if [ -x "$UNZIP_BIN" ]; then
+    ionice -c2 -n6 "$UNZIP_BIN" -q -o "$full" -d "$OUT/$s" && [ -n "$(ls -A "$OUT/$s")" ] && echo "  unzip ok" || { echo "  unzip FAILED"; false; }
+  elif python3 - "$full" "$OUT/$s" <<'PY'
 import sys, zipfile
 zp, out = sys.argv[1:3]
 import os

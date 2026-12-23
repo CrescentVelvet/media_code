@@ -40,7 +40,11 @@ for cat in $cats; do
       || { log "❌ 合并失败 $cat（合并文件保留，修好后 --patch-only 重试，不再重拼）"; continue; }
   fi
   t0=$(date +%s)
-  if python3 - "$cat-full.zip" "$OUT" "$cat" <<'PY'
+  UNZIP_BIN="${UNZIP_BIN:-/data/00950754/envs/zipenv/bin/unzip}"
+  if [ -x "$UNZIP_BIN" ]; then
+    # 有真 unzip 就用它（zip -s 0 产物 + unzip 是官方组合；python zipfile 兜底见下）
+    ionice -c2 -n6 "$UNZIP_BIN" -q -o "$cat-full.zip" -d "$OUT/$cat" && [ -d "$OUT/$cat/scenes" ] && echo "  unzip ok" || { echo "  unzip FAILED"; false; }
+  elif python3 - "$cat-full.zip" "$OUT" "$cat" <<'PY'
 import sys, zipfile, os
 zp, out, cat = sys.argv[1:4]
 import os
