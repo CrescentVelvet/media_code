@@ -72,7 +72,21 @@ declare -A IO_ARGS
 for n in $PARTS; do
   f="$B005_ONNX_DIR/${STEM}_${n}.onnx"
   [ -f "$f" ] || { echo "❌ ERROR: 缺 ONNX $f" >&2; exit 1; }
-  IO_ARGS[$n]="$("$PY" -c "import onnx; m=onnx.load('$f'); print('--input_type=' + ';'.join(i.name+':FP32' for i in m.graph.input), '--output_type=' + ';'.join(o.name+':FP32' for o in m.graph.output))")"
+  # GPU 链 g_* 段的中间 I/O 用 FP16：768² 下 q/k/v/x 各 47 MB（FP32），加输入近 300 MB ION，真机「Output tensor alloc failed」；
+  # FP16 减半且省掉 CPU 侧 fp32↔fp16 转换。相机矩阵 P/P_inv（每段最后两个输入 in2/in3）与 raymap 保持 FP32；DPT p4/p5 保持 FP32
+  IO_ARGS[$n]="$("$PY" - "$f" "$n" <<'PYEOF'
+import onnx, sys
+m = onnx.load(sys.argv[1]); n = sys.argv[2]
+g = n.startswith("g_")
+def ti(i):
+    last2 = {x.name for x in m.graph.input[-2:]} if (n.startswith(("g_s2", "g_s3")) and len(m.graph.input) >= 3) else set()  # pre0 是 RoPE 块，图里只剩 x 一个输入
+    if not g or n == "g_s1_tok" or i.name in last2:
+        return "FP32"
+    return "FP16"
+print("--input_type=" + ";".join(i.name + ":" + ti(i) for i in m.graph.input),
+      "--output_type=" + ";".join(o.name + (":FP16" if g else ":FP32") for o in m.graph.output))
+PYEOF
+)"
   [ -n "${IO_ARGS[$n]}" ] || { echo "❌ ERROR: 读取 $n 的 IO 失败" >&2; exit 1; }
 done
 export PY

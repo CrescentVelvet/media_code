@@ -13,7 +13,7 @@ param(
     [string]$DevEco = "D:\Program Files\Huawei\DevEco Studio",
     [string]$Serial = "9BH0226B24000407",
     [string]$Bundle = "com.loopgs.b005bench",
-    [ValidateSet("B005_BENCH", "B005_BENCH_GPU", "B005_BENCH768", "B005_BENCH384", "B005_DUMP", "B005_DUMP_GPU", "B005_RECON", "PROBE")]
+    [ValidateSet("B005_BENCH", "B005_BENCH_GPU", "B005_BENCH768", "B005_BENCH384", "B005_DUMP", "B005_DUMP_GPU", "B005_BENCH_GPU768", "B005_RECON", "PROBE")]
     [string]$Target = "B005_BENCH",
     [int]$Warmup = 1,
     [int]$Times = 5,
