@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """70_patch_e7_to_e8_ppt.py — 复制 E7 六方 PPT，改成五方 E8 版（本机 Windows 侧，python-pptx）。
 
-## 改动（峰哥 2026-12-21：复制 E7 版，删原版 224 / 896 B002 / E7，加 E8 的 6K 与 6K+20K）
+## 改动（峰哥 2026-12-21：复制 E7 版，删原版 224 / 896 B002 / E7，加 E8 的 6K 与 40K）
   版式沿用：一行 N 列、名称在上视频在下、底部一行汇总；口径页、规格表、结论页结构不变。
   1. case 页：六列 → 五列。删掉第 2/4/6 列（fs224 / b002 / E7）的 3 个文本框 + 视频形状
      + `p:timing` 里对应的 `p:video` 节点；剩下的 hisi / fs448 / b003 三列按五列坐标
@@ -32,11 +32,11 @@ from pptx.enum.text import MSO_AUTO_SIZE
 from pptx.oxml.ns import qn
 from pptx.util import Emu, Pt
 
-ARMS = ("hisi", "fs448", "b003", "e8_768_26k", "e8_768_26k_accpose")
+ARMS = ("hisi", "fs448", "b003", "e8_768_40k", "e8_768_40k_accpose")
 NAMES = {"hisi": "海思竞品", "fs448": "448 增训 B001", "b003": "B003 消融",
-         "e8_768_26k": "E8 26K 旧位姿", "e8_768_26k_accpose": "E8 26K 新位姿"}
-SUBS = {"e8_768_26k": "768² p8/gpp16 · 位姿 v2", "e8_768_26k_accpose": "768² p8/gpp16 · 位姿 v3（新）"}
-COLORS = {"e8_768_26k": "14A0A8", "e8_768_26k_accpose": "C43C6E"}
+         "e8_768_40k": "E8 40K 旧位姿", "e8_768_40k_accpose": "E8 40K 新位姿"}
+SUBS = {"e8_768_40k": "768² p8/gpp16 · 位姿 v2", "e8_768_40k_accpose": "768² p8/gpp16 · 位姿 v3（新）"}
+COLORS = {"e8_768_40k": "14A0A8", "e8_768_40k_accpose": "C43C6E"}
 FONT = "Microsoft YaHei"
 
 # 六列（E7 版）与五列（本版）的几何，单位 pt（与 60 / 48 号 DSL 坐标 ×0.75 一致）
@@ -198,7 +198,7 @@ def rebuild_case_slide(slide, case, vals, vid_root):
 
     # 3) 新增 E8 两列：文本框深拷贝 B003 列，视频 add_movie
     b003_labels = sorted(cols[4]["labels"], key=lambda s: s.top)
-    for new, arm in ((3, "e8_768_26k"), (4, "e8_768_26k_accpose")):
+    for new, arm in ((3, "e8_768_40k"), (4, "e8_768_40k_accpose")):
         # 🔴 每列重新取最大 id：add_movie 会自己分配 shape id，沿用旧计数器会撞 id
         #    （首版实测 id=895 重复 → PowerPoint 拒绝打开）。
         max_id = max(int(e.get("id")) for e in spTree.xpath(".//p:cNvPr"))
@@ -235,7 +235,7 @@ def rebuild_case_slide(slide, case, vals, vid_root):
 
 
 def relabel_case_slide_e8(slide, case, vals, vid_root):
-    """以 E8 五方 pptx（已是一行五列）为底：第 4 列 → E8 26K 旧位姿，第 5 列 → E8 26K 新位姿。
+    """以 E8 五方 pptx（已是一行五列）为底：第 4 列 → E8 40K 旧位姿，第 5 列 → E8 40K 新位姿。
     只改这两列的文字与视频媒体，其余三列不动。"""
     shapes = list(slide.shapes)
     labels = [sh for sh in shapes if sh.has_text_frame and 70 <= Emu(sh.top).pt <= 112]
@@ -249,7 +249,7 @@ def relabel_case_slide_e8(slide, case, vals, vid_root):
     for el in movies:
         j = min(range(5), key=lambda k: abs(_x_of(el) / 12700 - XS5[k]))
         cols[j]["movie"] = el
-    for j, arm in ((3, "e8_768_26k"), (4, "e8_768_26k_accpose")):
+    for j, arm in ((3, "e8_768_40k"), (4, "e8_768_40k_accpose")):
         lb = sorted(cols[j]["labels"], key=lambda s: s.top)
         if len(lb) != 3 or cols[j]["movie"] is None:
             sys.exit(f"❌ {case}: 第 {j} 列结构不完整")
@@ -285,13 +285,13 @@ def edit_protocol(slide):
                          "推理后一律渲到 704×704 再算 PSNR——同一份 PLY 从 224² 渲到 704² 会掉约 7 dB，"
                          "不同分辨率的 PSNR 不可比。")
         elif t.startswith(("六个 arm 全部用海思端侧", "五个 arm 全部用海思端侧", "五个 arm 都喂海思端侧")):
-            set_text(sh, "五个 arm 都喂海思端侧 cameras_mvp.json（gt_pose_gt_intr）：四个臂用 v2 旧位姿，E8 26K 新位姿臂用同事重估的 v3_accpose（34 例中 6 例有实质修正，最大 4.8°）。"
+            set_text(sh, "五个 arm 都喂海思端侧 cameras_mvp.json（gt_pose_gt_intr）：四个臂用 v2 旧位姿，E8 40K 新位姿臂用同事重估的 v3_accpose（34 例中 6 例有实质修正，最大 4.8°）。"
                          "若让各家自估位姿，差距里会混进位姿估计质量（自估比竞品位姿低 0.4～1.3 dB），"
                          "不能归因于模型。")
         elif t.startswith("基座 = B003（E3 C80K）权重"):
             set_text(sh, "基座 = B003（E3 C80K）权重，在 DL3DV-2K 上按 768²/p8/gpp16 续训；"
-                         "续训 26K 的同一个 ckpt，只换推理位姿（v2 旧 / v3 新）。起训口径 scale_bias -6.9 / opacity_bias -2.0"
-                         "（与设计值不同，评测 yaml 已对齐）。与 B003 非同步数。")
+                         "从 E3 C80K 按设计值（scale_bias -5.5137 / opacity_bias +4.0）独立起训 40K 的同一个 ckpt，"
+                         "只换推理位姿（v2 旧 / v3 新）。与 B003 非同步数。")
         elif t.startswith("E7 配方"):
             set_text(sh, "E8 配方 · B003 续训 768²/p8/gpp16 · 同权重换位姿")
         elif t.startswith("统计 · 34 例配对检验"):
@@ -310,7 +310,7 @@ def main():
     ap.add_argument("--vid-root", default="D:/output/results/hisilicon_bench/fiveway_e8_video")
     ap.add_argument("--out", default="D:/ppt/20261221-海思vsFineSplat五方对比E8.pptx")
     ap.add_argument("--src-e8", default="",
-                    help="以 E8 五方 pptx（40 页）为底而不是 E7 六方：最后两列直接换臂（6K→26K 旧位姿，26K→新位姿）")
+                    help="以 E8 五方 pptx（40 页）为底而不是 E7 六方：最后两列直接换臂（6K→40K 旧位姿，40K→新位姿）")
     ap.add_argument("--allow-partial", action="store_true",
                     help="干跑：允许 csv 不足 34 例（只重建 csv 里有的 case 页，其余 case 页原样保留）")
     ap.add_argument("--no-videos", action="store_true",
@@ -347,13 +347,22 @@ def main():
 
     # ── P01 封面
     s0 = prs.slides[0]
-    set_text(by_id(s0, 265), "2026-12-21")
+    set_text(by_id(s0, 265), "2026-12-23")
     set_text(by_id(s0, 266), "海思竞品 · 448 增训 B001 · B003 消融 · E8 768² 消融")
-    set_text(by_id(s0, 267), "E8 768²/p8/gpp16 26K 加入 · 旧位姿 / 新位姿五方对比")
+    set_text(by_id(s0, 267), "E8 768²/p8/gpp16 40K 加入 · 旧位姿 / 新位姿五方对比")
     set_text(by_id(s0, 269), "Five-way Render Quality Benchmark across 34 Real Captures")
+    # 峰哥 2026-12-23：封面单独加一行注明 40K 的训练/评测口径（原副标题行不改动，另起一行）
+    import copy as _copy
+    _sub = by_id(s0, 270)._element
+    _el = _copy.deepcopy(_sub)
+    _maxid = max(int(e.get("id")) for e in s0._element.xpath(".//p:cNvPr")) + 1
+    _el.xpath("./p:nvSpPr/p:cNvPr")[0].set("id", str(_maxid))
+    _el.xpath("./p:spPr/a:xfrm/a:off")[0].set("y", str(int(362 * 12700)))
+    s0._element.xpath("./p:cSld/p:spTree")[0].append(_el)
+    sp_set_text(_el, "E8 40K 训练/评测口径：scale_bias −5.5137 / opacity_bias +4.0（与 6K / 26K 谱系的 −6.9 / −2.0 不同）", "1E965A")
     set_text(by_id(s0, 275),
              f"海思 {avg['hisi']:.2f} | 448 {avg['fs448']:.2f} | B003 {avg['b003']:.2f} "
-             f"| E8 26K 旧位姿 {avg['e8_768_26k']:.2f} | 新位姿 {avg['e8_768_26k_accpose']:.2f} dB")
+             f"| E8 40K 旧位姿 {avg['e8_768_40k']:.2f} | 新位姿 {avg['e8_768_40k_accpose']:.2f} dB")
     print("✅ 封面")
 
     # ── P02 口径页
@@ -445,21 +454,21 @@ def main():
 
     # ── 结论
     s39 = prs.slides[39] if not a.no_videos else prs.slides[5]
-    q66, q6b, q0b, q0h = (P["e8_accpose_vs_e8_26k"], P["e8_26k_vs_b003"],
+    q66, q6b, q0b, q0h = (P["e8_accpose_vs_e8_40k"], P["e8_40k_vs_b003"],
                           P["e8_accpose_vs_b003"], P["e8_accpose_vs_hisi"])
     set_text(by_id(s39, 810), "① 新位姿 vs 旧位姿")
     set_text(by_id(s39, 811), f"{q66['mean_diff']:+.2f} dB")
     set_text(by_id(s39, 812), f"{q66['wins']}/{n} 例胜出；{'CI 不含零 → 显著' if not (q66['ci95_t'][0] < 0 < q66['ci95_t'][1]) else 'CI 跨零'}")
-    set_text(by_id(s39, 814), "② E8 26K 新位姿 vs B003")
+    set_text(by_id(s39, 814), "② E8 40K 新位姿 vs B003")
     set_text(by_id(s39, 815), f"{q0b['mean_diff']:+.2f} dB")
     set_text(by_id(s39, 816), f"{sig(q0b)}；{q0b['wins']}/{n} 例胜出；非同步数")
     set_text(by_id(s39, 818), "③ B003 vs 448")
     set_text(by_id(s39, 819), f"{P['b003_vs_fs448']['mean_diff']:+.2f} dB")
     set_text(by_id(s39, 820), f"{sig(P['b003_vs_fs448'])}；{P['b003_vs_fs448']['wins']}/{n} 例胜出")
-    set_text(by_id(s39, 822), "④ E8 26K 新位姿 vs 海思")
+    set_text(by_id(s39, 822), "④ E8 40K 新位姿 vs 海思")
     set_text(by_id(s39, 823), f"{q0h['mean_diff']:+.2f} dB")
     set_text(by_id(s39, 824), f"{q0h['wins']}/{n} 例胜出；{sig(q0h)}")
-    set_text(by_id(s39, 826), "⑤ E8 26K 旧位姿 vs B003")
+    set_text(by_id(s39, 826), "⑤ E8 40K 旧位姿 vs B003")
     set_text(by_id(s39, 827), f"{q6b['mean_diff']:+.2f} dB")
     set_text(by_id(s39, 828), f"{sig(q6b).replace(' → ', '→')}；{q6b['wins']}/{n} 胜")
     set_color(by_id(s39, 826), "C43C6E")
@@ -468,14 +477,14 @@ def main():
     set_text(by_id(s39, 831),
              "1. 五方输入分辨率各自原生（704 / 448 / 448 / 768 / 768），渲染统一 704×704；PSNR 评的是输入的 10 视角自身，非留出视角。")
     set_text(by_id(s39, 832),
-             "2. E8 = B003（E3 C80K）权重在 DL3DV-2K 上按 768²/p8/gpp16 续训 26K；每视角高斯 147,456（B003 为 200,704）。"
+             "2. E8 = B003（E3 C80K）权重在 DL3DV-2K 上按 768²/p8/gpp16 续训 40K；每视角高斯 147,456（B003 为 200,704）。"
              "E8 的 768→704 是下采样渲染，B003 的 448→704 是上采样渲染。")
     set_text(by_id(s39, 833),
              f"3. E8 与 B003 非同步数：新位姿 vs B003 {q0b['mean_diff']:+.2f} dB（{q0b['wins']}/{n} 胜）同时包含"
              "「768 数据 + 再训」两部分，不能单独归因于分辨率；两个 E8 臂权重相同，差异只来自位姿文件。")
     set_text(by_id(s39, 834),
-             "4. E8 实际起训口径与设计文档不同（scale_bias -6.9 / opacity_bias -2.0，见 ABLATION_768 §12）；"
-             "评测 yaml 按实际值对齐，用设计值评 case1 仅 12.4 dB。")
+             "4. 40K 按文档设计值训练（scale_bias -5.5137 / opacity_bias +4.0），评测直接用训练 yaml；此前的 6K / 26K"
+             "谱系是 -6.9 / -2.0，40K 不是它们的续训，不构成同步数对照。")
     set_text(by_id(s39, 835),
              "5. 高斯数成因：E8 每视角 (768/8)²×16 = 147,456，B003 (448/8)²×64 = 200,704；"
              "E8 同视野下高斯格数为 B003 的 0.86×，容量是主风险（文档 §1.2）。")

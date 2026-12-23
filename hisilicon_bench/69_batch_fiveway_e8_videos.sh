@@ -14,7 +14,7 @@
 #
 # 用法：
 #   bash 69_batch_fiveway_e8_videos.sh
-#   DATA_ROOT=<v3_accpose> NEW_ARMS=e8_768_26k_accpose bash 69_batch_fiveway_e8_videos.sh   # 只渲新位姿臂
+#   NEW_ARMS="e8_768_40k e8_768_40k_accpose" bash 69_batch_fiveway_e8_videos.sh   # 只渲指定臂（位姿根按臂自动选）
 #   CASES="case1 case6" bash 69_batch_fiveway_e8_videos.sh
 set -o pipefail
 
@@ -39,8 +39,9 @@ FS448_ROOT="${FS448_ROOT:-/mnt/d/output/results/hisilicon_bench/fs448}"
 B003_ROOT="${B003_ROOT:-/mnt/d/output/results/hisilicon_bench/b003}"
 B002_PLY_ROOT="${B002_PLY_ROOT:-/mnt/d/dataset/测试数据/前馈重建训练结果/ply_448_896_B001_46k}"
 E8_6K_ROOT="${E8_6K_ROOT:-/mnt/d/output/results/hisilicon_bench/e8_768_6k}"
-E8_26K_ROOT="${E8_26K_ROOT:-/mnt/d/output/results/hisilicon_bench/e8_768_26k}"
-E8_ACCPOSE_ROOT="${E8_ACCPOSE_ROOT:-/mnt/d/output/results/hisilicon_bench/e8_768_26k_accpose}"
+E8_40K_ROOT="${E8_40K_ROOT:-/mnt/d/output/results/hisilicon_bench/e8_768_40k}"
+E8_40K_ACCPOSE_ROOT="${E8_40K_ACCPOSE_ROOT:-/mnt/d/output/results/hisilicon_bench/e8_768_40k_accpose}"
+DATA_ROOT_ACCPOSE="${DATA_ROOT_ACCPOSE:-/mnt/d/dataset/测试数据/海思端侧重建拍摄数据v3_accpose}"
 OUT_ROOT="${OUT_ROOT:-/mnt/d/output/results/hisilicon_bench/fiveway_e8_video}"
 REUSE_FROM="${REUSE_FROM:-/mnt/d/output/results/hisilicon_bench/fiveway_video}"
 export FLOP_CONFIG="${FLOP_CONFIG:-$MC_DIR/finesplat/configs/stage1/exp768_p8_gpp16_b005_eval.yaml}"
@@ -60,7 +61,7 @@ N=$(echo $CASES | wc -w)
 echo "🚀 [69] 五方轨迹视频（E8）| $N case"
 echo "  📁 输出     : $OUT_ROOT"
 echo "  ♻️  复用源   : $REUSE_FROM（三臂只重编码）"
-echo "  🆕 新渲     : e8_768_6k ← $E8_6K_ROOT ；e8_768_26k ← $E8_26K_ROOT"
+echo "  🆕 新渲     : ${NEW_ARMS:-e8_768_6k e8_768_40k}（位姿根：v2=$DATA_ROOT ；v3=$DATA_ROOT_ACCPOSE）"
 echo "  ⚙️  CONFIG   : $(basename "$FLOP_CONFIG")"
 echo "  🎥 ${SIZE}² @ ${FPS}fps，${FPS_PER_SEG} 帧/段，CRF $CRF"
 
@@ -73,7 +74,7 @@ render_arm() {
     local tmp="$OUT_ROOT/$case/.$arm.tmp"
     rm -rf "$tmp"
     "$E/bin/python" "$SCRIPT_DIR/26_render_threeway_video.py" \
-        --case "$case" --out "$tmp" --data-root "$DATA_ROOT" \
+        --case "$case" --out "$tmp" --data-root "$droot" \
         --fs448-root "$FS448_ROOT" --b002-ply-root "$B002_PLY_ROOT" \
         --b003-root "$root" \
         --size "$SIZE" --fps "$FPS" --frames-per-seg "$FPS_PER_SEG" \
@@ -106,12 +107,14 @@ for case in $CASES; do
             fi
         fi
     done
-    # NEW_ARMS 可只渲其中一臂（例：26K 换臂时 NEW_ARMS=e8_768_26k，6K 的帧已存在）
-    for arm in ${NEW_ARMS:-e8_768_6k e8_768_26k}; do
+    # NEW_ARMS 可只渲其中一臂（例：换臂时只渲新臂，旧臂的帧已存在）
+    for arm in ${NEW_ARMS:-e8_768_6k e8_768_40k}; do
+        # 位姿根目录按臂选：*_accpose 臂用 v3_accpose，其余用 v2（26 号 --data-root）
+        droot="$DATA_ROOT"; case "$arm" in *_accpose) droot="$DATA_ROOT_ACCPOSE" ;; esac
         case "$arm" in
             e8_768_6k) root="$E8_6K_ROOT" ;;
-            e8_768_26k) root="$E8_26K_ROOT" ;;
-            e8_768_26k_accpose) root="$E8_ACCPOSE_ROOT" ;;   # 位姿来自 DATA_ROOT=v3_accpose
+            e8_768_40k) root="$E8_40K_ROOT" ;;
+            e8_768_40k_accpose) root="$E8_40K_ACCPOSE_ROOT" ;;
             *) echo "  ❌ 未知 arm $arm" >&2; continue 2 ;;
         esac
         render_arm "$case" "$arm" "$root" || { FAIL=$((FAIL+1)); continue 2; }
