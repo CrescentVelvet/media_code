@@ -29,7 +29,7 @@ EXP_OP="${E6_2_EXPECT_OPACITY_BIAS:-4.0}"
 EXP_SC="${E6_2_EXPECT_SCALE_BIAS:--6.9}"
 API_KEYS="${E6_2_API_KEYS:-$REPO_2X/src/configs/api_keys.yaml}"
 STEPS="${E6_2_STAGE_STEPS:-60000}"          # 每段步数 = horizon = stop
-: "${E6_2_E3_CKPT:?❌ 请设置 E6_2_E3_CKPT（E3 C80K 权重，gpp64 原始 ckpt）}"
+: "${E6_2_E3_CKPT:?❌ 请设置 E6_2_E3_CKPT（起点权重；r0 为 E8-1-A1 768/gpp16 ckpt）}"
 : "${E6_2_DATA_LIST_A:?❌ 请设置 E6_2_DATA_LIST_A（A 段清单，92 号多份合并产物）}"
 : "${E6_2_DATA_LIST_B:?❌ 请设置 E6_2_DATA_LIST_B（B 段清单）}"
 export E6_2_E3_CKPT E6_2_DATA_LIST_A E6_2_DATA_LIST_B
@@ -70,7 +70,12 @@ ok "深度补丁标记齐全（加载 / 单侧腐蚀 / 三键透传）"
 [ -f "$FS/12d_register_depth_supervision_model.py" ] || die "缺 12d 注册器"
 [ -f "$FS/13_exp448_train.py" ] || die "缺 13_exp448_train.py"
 
-# ── ③ 两段门用 yaml + 01g ──
+# ── ③ 两段门用 yaml + 01g（E6_2_SKIP_LISTS=1 时跳过 ③/③b：数据转换期间先跑 ①②）──
+if [ "${E6_2_SKIP_LISTS:-0}" = "1" ]; then
+    echo "⏭️  E6_2_SKIP_LISTS=1：跳过清单门（③ / ③b），只做了补丁 / VGG / env 与深度标记核对"
+    echo "🎉 70 号（部分）完成。清单就绪后去掉该变量重跑。"
+    exit 0
+fi
 CLASS="src.commands.exp448_entry.DepthSupervisedTwoExpert"
 gen() {  # gen <stage> <list> <lr> <warmup>
     local st="$1" list="$2" lr="$3" warm="$4"
