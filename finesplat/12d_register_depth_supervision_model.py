@@ -112,7 +112,15 @@ def _make_depth_class(KC):
             self._depth_only = os.environ.get(DEPTH_ONLY_ENV, "0") == "1"
             self._depth_step = 0
             if self._depth_only:
+                # A2 的总损失只有深度项：depth_mode 没开或 w=0 时 loss 恒为 xyz.sum()*0，训练会静默空转，
+                # 所以在构造期就拒绝，而不是等 60K 步后从日志发现。
+                if self._depth_mode != "on" or self._depth_w <= 0.0:
+                    raise SystemExit(
+                        f"❌ [E6-2-A2] {DEPTH_ONLY_ENV}=1 但 depth_mode={self._depth_mode!r} / "
+                        f"depth_loss_weight={self._depth_w}：总损失将为 0，拒绝启动"
+                    )
                 print(f"🧪 [E6-2-A2] depth-only 模式：RGB / perceptual / opacity 正则不进总损失（{DEPTH_ONLY_ENV}=1）")
+            self._warned_no_depth = False
 
         def forward(self, input_data_dict: dict, target_data_dict: dict):
             # 官方 forward 不接收深度；这里旁路暂存，供 _render_and_compute_loss 取用
@@ -158,6 +166,10 @@ def _make_depth_class(KC):
                 # batch（DL3DV 20%） backward 仍有计算图；随后由 _add_depth_loss 加上深度项。
                 loss_metrics["rgb_excluded"] = loss_metrics["loss"].detach()
                 loss_metrics["loss"] = gaussians.xyz.sum() * 0.0
+                if not self._depth_input and not self._warned_no_depth:
+                    self._warned_no_depth = True
+                    print("⚠️ [E6-2-A2] 本 batch 输入里没有 depth 三键（不是 valid=0，是键缺失）——"
+                          "若持续出现，说明数据补丁/清单有误，A2 会在零损失上空转")
 
             if self._depth_mode == "on" and self._depth_w > 0.0 and self._depth_input:
                 loss_metrics = self._add_depth_loss(loss_metrics, gaussians, cameras)
