@@ -23,6 +23,8 @@
 
 ## 1. 背景与动机
 
+> 三代关系一页看懂（E6 → E6-1 → E6-2）见 `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md` §0。
+
 E3（lr 1e-5 + warmup 2000 + random target，85K 全程跑完）已闭合（来源：黄区手动执行
 2026-12-14，AI 未复核机器状态）：**PSNR 不降、FLOPs = 基线 A（224²/p4/gpp4）的 21%**
 【待核实：精确值从 17 号报告提取】。**C10K/C40K/C80K 三点对比 C80K 最佳**（峰哥确认
