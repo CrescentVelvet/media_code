@@ -94,15 +94,22 @@ def main() -> int:
         parts = [("DL3DV", dl, 1 - args.hs_frac), ("Hypersim", hs, args.hs_frac)]
         print(f"📋 DL3DV {len(dl)} 行，Hypersim {len(hs)} 行；目标 Hypersim 占比 {args.hs_frac:.2f}")
 
-    # ── 只重复、不抽样：取公共单位 U = max_i(n_i / f_i)，每份至少出现一次，再按占比补齐 ──
-    #     这样小清单（如 Hypersim 254 行 vs DL3DV 10k 行）会被重复多遍，大清单不重复。
+    # ── 覆盖优先的过采样：公共单位 U = max_i(n_i / f_i)，每份目标 target_i = f_i·U ≥ n_i ──
+    #     整数部分 = 整倍重复；小数部分 = 按种子随机追加该比例的行（覆盖不变：每行至少出现一次，
+    #     追加行相当于权重 2）。这样占比误差从「每份清单 1 行的量化」降到 ≈0，又不需要对大清单抽样。
+    rng_rep = random.Random(args.seed + 1)
     unit = max(len(r) / f for _, r, f in parts)
     scaled = []
     for name, rows, f in parts:
         target = f * unit
-        reps = max(1, -(-int(round(target)) // len(rows)))     # ceil
-        scaled.append((name, rows * reps, reps))
-        print(f"   {name:10s} {len(rows):>6} 行 × {reps} → {len(rows) * reps} 行（目标 ≈{int(round(target))}）")
+        reps = max(1.0, target / len(rows))
+        full = int(reps)
+        frac = reps - full
+        extra = rng_rep.sample(rows, int(round(frac * len(rows)))) if frac > 1e-9 else []
+        out_rows = rows * full + extra
+        scaled.append((name, out_rows, reps))
+        print(f"   {name:10s} {len(rows):>6} 行 × {reps:.2f} → {len(out_rows)} 行"
+              f"（整倍 {full} + 追加 {len(extra)}；目标 ≈{int(round(target))}）")
     total = sum(len(r) for _, r, _ in scaled)
     for name, r, _ in scaled:
         print(f"   实际 {name} 占比 {len(r) / total:.3f}")
