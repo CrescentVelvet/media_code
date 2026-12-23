@@ -254,7 +254,7 @@ def main() -> None:
             f.write(",".join(f"/data/storage/el2/base/haps/entry/files/b005/{p}" for p in files))
     import onnx
     from onnx import shape_inference
-    sys.path.insert(0, os.environ.get("LOOPGS_TOOLCHAIN", "/mnt/d/dataset/测试数据/前馈重建训练结果/LoopGS-BA-ondevice-harmonyos/tools/omc_toolchain"))
+    sys.path.insert(0, os.environ.get("LOOPGS_TOOLCHAIN", "/mnt/d/dataset/测试数据/前馈重建训练结果/端侧部署/LoopGS-BA-ondevice-harmonyos/tools/omc_toolchain"))
     import k9050_legalize as L
     import onnxruntime as ort
     meta = {}
