@@ -16,6 +16,16 @@ DL3DV 样本无 depth_path → valid 全 0 → 深度 loss 只作用在 Hypersim
     --dl3dv $(dirname "$HISI_B200_CODE_ROOT")/dl3dv_960_fs/dl3dv_train.txt \
     --hypersim ~/w00950754/dataset/Hypersim_e6_converted/lists/train.txt \
     --out ~/w00950754/dataset/Hypersim_e6_converted/lists/train_mix.txt --hs-frac 0.5
+
+多份清单（E6-2 v3，2026-12-23）：每份清单一个 --part，格式 name=list路径:占比（占比不必和为 1，自动归一化；
+只重复、不抽样——每份清单的行至少出现一次，小清单按比例多重复几遍）：
+  python finesplat/92_build_mix_list.py \
+    --part dl3dv=dl3dv_960_fs/dl3dv_train.txt:0.70 \
+    --part ue=ue_fs/lists/train.txt:0.15 \
+    --part hypersim=hypersim_fs/lists/train.txt:0.075 \
+    --part wildrgbd=wildrgbd_fs/lists/train.txt:0.075 \
+    --out lists/train_mix_e6_2B.txt
+  输出每份清单的重复倍数与实际占比；--check 抽查前 N 行 json 是否存在。
 """
 import argparse
 import os
@@ -36,40 +46,69 @@ def read_list(path: str) -> list:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="E6 混合臂清单：DL3DV + Hypersim")
-    ap.add_argument("--dl3dv", required=True, help="DL3DV train 清单（相机 json 绝对路径，无深度）")
-    ap.add_argument("--hypersim", required=True, help="81 号 lists/train.txt（相对路径自动转绝对）")
+    ap = argparse.ArgumentParser(description="E6 混合清单：两源（旧接口）或多源 --part（E6-2 v3）")
+    ap.add_argument("--dl3dv", default="", help="[旧接口] DL3DV train 清单（相机 json 绝对路径，无深度）")
+    ap.add_argument("--hypersim", default="", help="[旧接口] 81 号 lists/train.txt（相对路径自动转绝对）")
     ap.add_argument("--out", required=True)
     ap.add_argument("--hs-frac", type=float, default=0.5, help="Hypersim 行占比（=样本占比），默认 0.5")
     ap.add_argument("--seed", type=int, default=777)
     ap.add_argument("--check", type=int, default=20, help="抽查前 N 行 json 是否存在（0 关闭）")
+    ap.add_argument("--part", action="append", default=[], metavar="NAME=LIST:FRAC",
+                    help="多源模式：每份清单一个，可重复；占比自动归一化。给了 --part 时忽略 --dl3dv/--hypersim/--hs-frac")
     args = ap.parse_args()
 
-    dl = read_list(args.dl3dv)
-    hs = read_list(args.hypersim)
-    print(f"📋 DL3DV {len(dl)} 行，Hypersim {len(hs)} 行；目标 Hypersim 占比 {args.hs_frac:.2f}")
-    if not dl or not hs:
-        print("❌ 有一份清单为空"); return 1
-    if not (0.0 < args.hs_frac < 1.0):
-        print("❌ --hs-frac 必须在 (0,1)"); return 1
-
-    # 重复较小一方，使行数比达到目标比例
-    # 目标：n_hs / (n_hs + n_dl) = f  →  n_hs = f/(1-f) * n_dl
-    if len(hs) / (len(hs) + len(dl)) < args.hs_frac:
-        target_hs = int(round(args.hs_frac / (1 - args.hs_frac) * len(dl)))
-        reps = max(1, -(-target_hs // len(hs)))        # ceil
-        hs = hs * reps
-        print(f"   Hypersim 重复 {reps}× → {len(hs)} 行")
+    # ── 解析成统一的 (name, rows, frac) 列表：旧接口两源 / 新接口多源 ──
+    parts = []          # [(name, rows, frac)]
+    if args.part:
+        names = set()
+        for spec in args.part:
+            try:
+                name, rest = spec.split("=", 1)
+                path, frac_s = rest.rsplit(":", 1)
+                frac = float(frac_s)
+            except ValueError:
+                print(f"❌ --part 格式应为 name=list:frac，收到 {spec!r}"); return 1
+            if not name or name in names:
+                print(f"❌ --part 名称为空或重复：{spec!r}"); return 1
+            names.add(name)
+            if not os.path.isfile(path):
+                print(f"❌ 清单不存在：{path}"); return 1
+            rows = read_list(path)
+            if not rows:
+                print(f"❌ 清单为空：{path}"); return 1
+            if frac <= 0:
+                print(f"❌ --part 占比必须 > 0：{spec!r}"); return 1
+            parts.append((name, rows, frac))
+        total_f = sum(f for _, _, f in parts)
+        parts = [(n, r, f / total_f) for n, r, f in parts]
+        print("📋 多源模式：" + "，".join(f"{n} {len(r)} 行@{f:.3f}" for n, r, f in parts))
     else:
-        target_dl = int(round((1 - args.hs_frac) / args.hs_frac * len(hs)))
-        reps = max(1, -(-target_dl // len(dl)))
-        dl = dl * reps
-        print(f"   DL3DV 重复 {reps}× → {len(dl)} 行")
-    frac = len(hs) / (len(hs) + len(dl))
-    print(f"   实际 Hypersim 占比 {frac:.3f}（{len(hs)}/{len(hs) + len(dl)}）")
+        if not (args.dl3dv and args.hypersim):
+            print("❌ 旧接口需要 --dl3dv 与 --hypersim；多源请用 --part name=list:frac"); return 1
+        if not (0.0 < args.hs_frac < 1.0):
+            print("❌ --hs-frac 必须在 (0,1)"); return 1
+        dl = read_list(args.dl3dv)
+        hs = read_list(args.hypersim)
+        if not dl or not hs:
+            print("❌ 有一份清单为空"); return 1
+        parts = [("DL3DV", dl, 1 - args.hs_frac), ("Hypersim", hs, args.hs_frac)]
+        print(f"📋 DL3DV {len(dl)} 行，Hypersim {len(hs)} 行；目标 Hypersim 占比 {args.hs_frac:.2f}")
+
+    # ── 只重复、不抽样：取公共单位 U = max_i(n_i / f_i)，每份至少出现一次，再按占比补齐 ──
+    #     这样小清单（如 Hypersim 254 行 vs DL3DV 10k 行）会被重复多遍，大清单不重复。
+    unit = max(len(r) / f for _, r, f in parts)
+    scaled = []
+    for name, rows, f in parts:
+        target = f * unit
+        reps = max(1, -(-int(round(target)) // len(rows)))     # ceil
+        scaled.append((name, rows * reps, reps))
+        print(f"   {name:10s} {len(rows):>6} 行 × {reps} → {len(rows) * reps} 行（目标 ≈{int(round(target))}）")
+    total = sum(len(r) for _, r, _ in scaled)
+    for name, r, _ in scaled:
+        print(f"   实际 {name} 占比 {len(r) / total:.3f}")
 
     rng = random.Random(args.seed)
-    mix = hs + dl
+    mix = [line for _, r, _ in scaled for line in r]
     rng.shuffle(mix)
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "w", encoding="utf-8", newline="\n") as f:
