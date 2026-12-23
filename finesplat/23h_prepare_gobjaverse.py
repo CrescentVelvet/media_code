@@ -75,7 +75,7 @@ def cover_resize(img, size=512):
     return img[top:top + size, left:left + size]
 
 
-def convert_object(obj_view_dir: str, out_root: str, bg_paths, erode_px: int, rng) -> dict:
+def convert_object(obj_view_dir: str, out_root: str, bg_paths, erode_px: int, rng, depth_size: int = 256) -> dict:
     oid = os.path.basename(os.path.dirname(os.path.dirname(obj_view_dir.rstrip("/"))))
     views = sorted(d for d in glob.glob(os.path.join(obj_view_dir, "*")) if os.path.isdir(d))
     if len(views) < 2:
@@ -104,6 +104,10 @@ def convert_object(obj_view_dir: str, out_root: str, bg_paths, erode_px: int, rn
             z = erode_far_side(z, erode_px)
             ray = z_to_ray(z, fx, fy, 256.0, 256.0)
             ray[ray <= 0] = 0.0
+            if depth_size != 512:
+                # 写入量是转换瓶颈（共享盘写回节流）：深度按 NEAREST 缩到 depth_size 存盘。
+                # 加载器按 npy 自身形状 cover-resize 到训练分辨率，不要求与图像同尺寸。
+                ray = cv2.resize(ray, (depth_size, depth_size), interpolation=cv2.INTER_NEAREST)
             npy = os.path.join(od, "depth", f"frame.{int(vid):08d}.npy")
             np.save(npy, ray.astype(np.float16))
             bg_path = rng.choice(bg_paths)
@@ -147,6 +151,7 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=0, help="每个分片只取前 N 个物体（0 = 全量）；配合 --shards 做小样")
     ap.add_argument("--shards", default="", help="逗号分隔的分片名")
     ap.add_argument("--erode-px", type=int, default=1)
+    ap.add_argument("--depth-size", type=int, default=256, help="深度 npy 边长（512 = 原生；256 写入量降至 1/4）")
     ap.add_argument("--seed", type=int, default=777)
     a = ap.parse_args()
     rng = random.Random(a.seed)
@@ -178,7 +183,7 @@ def main() -> int:
     rows, ok_list, t0 = [], [], time.time()
     for i, o in enumerate(objs, 1):
         try:
-            r = convert_object(o, a.out, bg_pool, a.erode_px, rng)
+            r = convert_object(o, a.out, bg_pool, a.erode_px, rng, a.depth_size)
         except Exception as e:  # noqa: BLE001
             r = {"object": os.path.basename(os.path.dirname(os.path.dirname(o))), "status": "fail", "reason": f"{type(e).__name__}: {e}"}
         rows.append(r)
