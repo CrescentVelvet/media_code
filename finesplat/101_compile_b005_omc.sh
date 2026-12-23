@@ -16,6 +16,7 @@
 #   B005_APP_DIR       App 工程根（ASCII 路径），默认 /mnt/c/code/LoopGS-BA-ondevice-harmonyos
 #   B005_OMG_ENV       omg 环境脚本，默认 $B005_APP_DIR/tools/omc_toolchain/omg_env.sh
 #   B005_SUFFIX        omc 文件名后缀，默认 _rope / _prope
+#   B005_COMPILE_ATC    1 = 走同事的 atc 入口（--use_origin_format=true），默认 0 = omg 直编；两者图审计一致
 set -o pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -75,8 +76,9 @@ for n in $PARTS; do
   # GPU 链 g_* 段的中间 I/O 用 FP16：768² 下 q/k/v/x 各 47 MB（FP32），加输入近 300 MB ION，真机「Output tensor alloc failed」；
   # FP16 减半且省掉 CPU 侧 fp32↔fp16 转换。相机矩阵 P/P_inv（每段最后两个输入 in2/in3）与 raymap 保持 FP32；DPT p4/p5 保持 FP32
   IO_ARGS[$n]="$("$PY" - "$f" "$n" <<'PYEOF'
-import onnx, sys
+import onnx, os, sys
 m = onnx.load(sys.argv[1]); n = sys.argv[2]
+atc = os.environ.get("B005_COMPILE_ATC", "0") == "1"   # atc 的 --output_type 只接受单一类型（不能按输出名指定）
 g = n.startswith("g_")
 def ti(i):
     last2 = {x.name for x in m.graph.input[-2:]} if (n.startswith(("g_s2", "g_s3")) and len(m.graph.input) >= 3) else set()  # pre0 是 RoPE 块，图里只剩 x 一个输入
@@ -84,7 +86,7 @@ def ti(i):
         return "FP32"
     return "FP16"
 print("--input_type=" + ";".join(i.name + ":" + ti(i) for i in m.graph.input),
-      "--output_type=" + ";".join(o.name + (":FP16" if g else ":FP32") for o in m.graph.output))
+      "--output_type=" + (("FP16" if g else "FP32") if atc else ";".join(o.name + (":FP16" if g else ":FP32") for o in m.graph.output)))
 PYEOF
 )"
   [ -n "${IO_ARGS[$n]}" ] || { echo "❌ ERROR: 读取 $n 的 IO 失败" >&2; exit 1; }
@@ -97,9 +99,19 @@ export PY
   for n in $PARTS; do
     f="$B005_ONNX_DIR/${STEM}_${n}.onnx"
     T0=$(date +%s)
+    if [ "${B005_COMPILE_ATC:-0}" = "1" ]; then
+      # 同事的编译路径：atc 入口（内部 atc_ext.bin → main_graph.air → omg --framework=1 --use_origin_format=true）。
+      # atc_ext.bin 需要 x86_64-linux/devlib（omg_env 把 LD_LIBRARY_PATH 过滤成只剩 master/lib64）和 CANN 自带的 tbe Python 包
+      _C="${CANN_HOME:-$HOME/Ascend/cann-9.2.0}"
+      export LD_LIBRARY_PATH="$_C/x86_64-linux/devlib:$_C/x86_64-linux/devlib/linux/x86_64:$_C/x86_64-linux/lib64:$_C/lib64:${LD_LIBRARY_PATH:-}"
+      export PYTHONPATH="$_C/python/site-packages:$_C/omg/tools/tools_ascendc/package/python:${PYTHONPATH:-}"
+      timeout 1800 atc --framework=5 --model="$f" --output="$B005_OMC_DIR/${STEM}_${n}_omc${B005_SUFFIX}" --soc_version=Kirin9050 --target=omc \
+        --use_origin_format=true --weight_data_type=FP16 ${IO_ARGS[$n]} > "$B005_OMC_DIR/${n}${B005_SUFFIX}.log" 2>&1
+    else
     timeout 1800 "$OMG_BIN" --model="$f" --framework=5 --platform=kirin9050 --target=omc \
       --weight_data_type=FP16 --enable_multi_core=true ${IO_ARGS[$n]} \
       --output="$B005_OMC_DIR/${STEM}_${n}_omc${B005_SUFFIX}" > "$B005_OMC_DIR/${n}${B005_SUFFIX}.log" 2>&1
+    fi
     rc=$?
     part=$(grep -oE 'partition type [NPU]+:[0-9]+, CPU:[0-9]+' "$B005_OMC_DIR/${n}${B005_SUFFIX}.log" | sort | uniq -c | tr '\n' ';')
     sz=$(stat -c %s "$B005_OMC_DIR/${STEM}_${n}_omc${B005_SUFFIX}.omc" 2>/dev/null || echo 0)
