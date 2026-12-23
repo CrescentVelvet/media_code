@@ -10,8 +10,8 @@
 #SBATCH --output=/data/sata/00950754/stage1_e6_2/logs/formal_%j.out
 
 # 72 号：E6-2 **正式训练**（8 卡），一段一个作业，按 E6_2_STAGE 切换：
-#   A 段：E3 C80K 暖启 → 深度密集清单（深度样本 45%），lr 1e-5 / warmup 2000，60K
-#   B 段：A 段 60K ckpt 暖启 → 产品域清单 + 15% 深度锚，lr 5e-6 / warmup 1000，60K
+#   A 段：E3 C80K 暖启 → 深度密集清单（深度样本 80%，按深度质量加权），lr 1e-5 / warmup 2000，60K
+#   B 段：A 段 60K ckpt 暖启 → 产品域清单 + 30% 深度样本（UE 15% + 锚 15%），lr 5e-6 / warmup 1000，60K
 # 两段 horizon = stop = 60000（cosine 到段末归零），ckpt 每 2000 步（30 档 / 段）。
 #
 # 方案：finesplat/ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md §1.3 / §1.5 / §5
