@@ -23,6 +23,28 @@
 | **E9-1** | 768² 输出 / 448² 几何分支（p8/gpp64，E3 C80K 冻结）+ 768² 外观分支：特征注入路线（HD-VGGT 式） | `ABLATION_768_DUAL_BRANCH.md` | 高分辨率卷积特征按高斯源像素采样，与 detach 的 token 拼接过零初始化残差头；渲染器不动。3090 实测：E8-1 一步 ≈1.87 s / 主干激活 13.2 GB；E9-1 推算 ≈1.32 s / 4.9 GB，+VGG 缓存 ≈1.10 s。前置诊断（尺度头 768 校准，不编号）→ E9-1；解冻 / opacity 门控为 E9-1 的触发式变体；几何分支 gpp 待 E8-2 结论 | 🟪 方案完成（含 3090 profile 与 WorkBuddy 评审处置），待黄区 profile 与前置诊断 |
 | **E9-2** | 768² 输出 / 逐高斯纹理图：纹理图路线（LGTM 式） | 同上 §1.2 | 投影纹理 + 定制 gsplat 纹理采样；在特征注入之上文献收益仅 ΔLPIPS −0.01 | ⬜ 预留，E9-1 显示纹理仍是瓶颈且目标走向 2K+ 时立项 |
 
+## 2026-12-23 · 同事「零保留」答复包：fa_v2 的 FA 来自内部 DDK510；他的 App 内路线是 NPU 主干 + GPU Vulkan FA2；perf hints 实测让我们慢 1.6×
+
+答复包 `D:\dataset\测试数据\前馈重建训练结果\端侧部署\kirin9050_full_open_kit_20261223`（完整源码：Vulkan FA2 v2 shader + C++ runner、
+自研 AscendC `Fa2Fp16CubeV2` DelegateOp、NNRt 串行运行时、18/25 段 896² 分段表、工具链 SHA-256）。
+
+**一句话结论：同事明确——公开版 CANN 9.2.0 的 omg 100% 融不出 `LmFlashAttentionFp16`，他的 fa_v2.omc 是内部 DDK510
+编的参考包；他在零售机上跑通 896² 靠的是「NPU 跑 QKV/投影/MLP/DPT + Maleoon 955 GPU Vulkan Compute FP16 FA2 跑注意力」
+（18 段，冷启动 13.8–14.4 s），短序列另有自研 AscendC Cube FA2（`1×16×788×64` 35.6 ms，L≥3000 时 2.8 s 太慢）。
+我们按他的建议关掉 NNRt performance/band hints，256² 的 NPU 计算从 5.2 s 降到 3.3–3.7 s，数值不变。**
+
+- 768² 失败定位一致：公开版 omg 下长序列注意力工作区 1.2–3.8 GiB；我们 422 MB 段失败在 `Executor_Construct`
+  （运行期 ION/工作区分配），他建议单段工作区控制在 ≤145 MiB。
+- 他的工具链与我们的差别只有 CANN-Kit-tools 7.0.1.0 vs 7.0.1.1；编译走 `atc --framework=5`（内部 atc_ext.bin 出 air，
+  再 omg `--framework=1 --use_origin_format=true`），FP16 I/O，无隐藏参数。
+- 他的 5 条导出避坑：LayerNorm 用 opset-17 原生 `LayerNormalization`（碎算子版 FP16 掉 8.5 dB）；C≥512 的线性层用
+  `[1,L_pad16,C]` BatchMatMul 不用 1×1 Conv；禁 `permute(0,2,1,3)`；上采样用 ConvTranspose2d 或 ResizeBilinearV2Inner
+  （手写双线性被 CANN 误编译 cos=0.018）；DPT 可用 DOPT INT8-8。
+- hints A/B（256²，5 轮）：关 NPU 计算 3.28 / 3.68 s，开 5.19 s；cos 不变。执行器改为默认关（`g_nnPerfHints`），
+  `runB005Bench` 第 8 参 / 103 `-Perf` 可开。
+- 下一步（768²）：按他的路线把注意力搬到 GPU Vulkan FA2——每块拆 NPU pre（ln+qkv+RoPE/PRoPE）/ GPU attention / NPU post，
+  q/k/v 以 FP16 `[C,L]` 交接；stage1 L=9220、stage2 L=2308 必须走 GPU，stage3 L=580 可用 CubeV2 或同样走 GPU。
+
 ## 2026-12-22 · E6 海思深度图与逐例外推视角对比 PPT（34 例）
 
 **交付：`D:\ppt\20261222-E6深度监督-海思深度图与外推视角渲染对比.pptx`（36 页：封面 + 读图说明 + 34 例）。**

@@ -21,7 +21,9 @@ param(
     [string]$OutDir = "D:\dataset\测试数据\前馈重建训练结果\B005-ABLATION_768_P8_GPP16_6k_20k\k9050_deploy_r256",
     [switch]$SkipBuild,
     [switch]$SkipInstall,
-    [switch]$FetchDump
+    [switch]$FetchDump,
+    [ValidateSet("extreme", "default")]
+    [string]$Perf = "extreme"
 )
 $ErrorActionPreference = "Stop"
 
@@ -59,7 +61,7 @@ Write-Host "🎯 [103] 启动 $Target (warmup=$Warmup times=$Times)"
 & $hdc -t $Serial shell "aa force-stop $Bundle" | Out-Null
 # bundle 解包按"文件大小相同即跳过"，参考输出换内容不换大小时会被跳过 → 先删掉强制重解
 & $hdc -t $Serial shell "rm -f $filesDir/b005/b005_ref_outputs.f32 $filesDir/b005/b005_ref.npz $filesDir/b005_768/b005_ref_outputs.f32 $filesDir/b005_768/b005_ref.npz" | Out-Null
-& $hdc -t $Serial shell "aa start -a EntryAbility -b $Bundle --ps autoModel $Target --pi warmup $Warmup --pi times $Times"
+& $hdc -t $Serial shell "aa start -a EntryAbility -b $Bundle --ps autoModel $Target --ps perf $Perf --pi warmup $Warmup --pi times $Times"
 
 $log = Join-Path $OutDir "bench_latest.log"
 $t0 = Get-Date
