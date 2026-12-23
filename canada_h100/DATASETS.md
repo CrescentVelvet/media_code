@@ -16,8 +16,8 @@
 | DL3DV-ALL-4K（原始 zip） | 备用：日后 2K 以上分辨率实验 | 🅿️ **暂缓**（39.9 TiB，下载 ≈4 天、转换 ≈6 天；目录现只有 `_manifest.json`） | 目标 `/data/sata/00950754/dl3dv/DL3DV-ALL-4K` |
 | `dl3dv_480_fs` | 1-a/1-b/MVP 路线训练 | ✅ 10385 train / 134 test | `/data/sata/00950754/dl3dv/dl3dv_480_fs` |
 | `dl3dv_960_fs` | E1–E7（448²）训练 / 评测 | ✅ 10347 train / 134 test | `/data/sata/00950754/dl3dv/dl3dv_960_fs` |
-| `dl3dv_2k_fs_768` | **E8（768²）训练**，预缩产物 | ⏳ 转换中（6979 / 10347） | `/data/sata/00950754/dl3dv/dl3dv_2k_fs_768` |
-| `dl3dv_2k_fs` | E8 评测 test（原生 2K） | ⏳ 排队（主转换后自动跑 140 场景） | `/data/sata/00950754/dl3dv/dl3dv_2k_fs` |
+| `dl3dv_2k_fs_768` | **E8（768²）训练**，预缩产物 | ✅ **转换完成**（12-23 核实：`_PREP_DONE` 标记在，train 清单 10,340 场景；2K 官方包 9 个坏 zip 对应的场景不在内） | `/data/sata/00950754/dl3dv/dl3dv_2k_fs_768` |
+| `dl3dv_2k_fs` | E8 评测 test（原生 2K） | ✅ test 134 场景（train/test 互斥已核，12-23） | `/data/sata/00950754/dl3dv/dl3dv_2k_fs` |
 | UE 渲染数据 91 组 / 417 组 | 人像前馈重建 | ✅ | `/data/sata/00950754/datasets/ue_20261208_91`、`ue_20261214_417` |
 | Hypersim（原始） | E6 深度监督（蓝区） / 几何评测 | ✅ **457/457 场景解压完成**（67 号，12-23） | `/data/sata/00950754/datasets/hypersim_raw/scenes` |
 | ScanNet++（原始） | 计划：训练 | ⏳ **申请审核中**；通过后拿官方下载脚本再写 66 号 | 目标 `/data/sata/00950754/datasets/scannetpp_raw` |
@@ -50,8 +50,8 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 |---|---|---|---|---|---|---|---|
 | `dl3dv_480_fs` | 480×270 / `images_8` | 10385 | 134 | 有 / 有（scale 8） | `finesplat/23_prepare_dl3dv.py`（默认档） | `train_scenes.txt` | 与官方处理包 dl3dv_480 逐项对拍过（fixture `e883bd3e…`）；train 比官方 10347 多 38 个【待核实：含 test 泄漏？】 |
 | `dl3dv_960_fs` | 960×540 / `images_4` | 10347 | 134 | 有 / 有（scale 4） | `23b_prepare_dl3dv_960.py --960` | `train_scenes.txt` | E1–E7 的训练源（loader 内 `_resize_to_cover` → 796×448 → 中心裁 448²）；test 比官方 140 少 6【待核实哪 6 个、为何】 |
-| `dl3dv_2k_fs_768` | **768×768** / `images_768` | 10347（进行中） | — | 有 / 有（loader 同款缩放+裁剪后的值） | `23b --2k --preresize 768`（twoxplat env 的 python） | `train_scenes.txt`（结束时重写）、`dl3dv_train_2k.txt`（队列脚本生成） | json 带 `preresize: 768` 与 `preresize_source`；与原生走 loader 逐位等价（`23d` 对拍）；横向视野 56%，与 E3 同 |
-| `dl3dv_2k_fs` | 1920×1080 / `images_2` | — | 140（排队） | 有 / 有（scale 2） | `23b --2k --subset test`（mvp env 的 python） | `dl3dv_test_2k.txt`（队列脚本生成） | 只做 E8 评测 test（A'=E3@448 要从原生缩放） |
+| `dl3dv_2k_fs_768` | **768×768** / `images_768` | **10340**（train 清单，12-23 完成） | — | 有 / 有（loader 同款缩放+裁剪后的值） | `23b --2k --preresize 768`（twoxplat env 的 python） | `train_scenes.txt`（结束时重写）、`dl3dv_train_2k.txt`（队列脚本生成） | json 带 `preresize: 768` 与 `preresize_source`；与原生走 loader 逐位等价（`23d` 对拍）；横向视野 56%，与 E3 同 |
+| `dl3dv_2k_fs` | 1920×1080 / `images_2` | — | **134**（test，已完成） | 有 / 有（scale 2） | `23b --2k --subset test`（mvp env 的 python） | `dl3dv_test_2k.txt`（队列脚本生成） | 只做 E8 评测 test（A'=E3@448 要从原生缩放） |
 
 **训练清单怎么给**：2Xplat 训练 yaml 的 `data_path` 要的是**每行一个 `opencv_cameras.json` 绝对路径**，不是 `train_scenes.txt` 的 scene_id——用一行 `sed` 转换（README §6.8 第 4 步）。
 
