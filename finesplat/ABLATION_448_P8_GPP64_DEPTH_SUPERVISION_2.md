@@ -274,7 +274,8 @@ B 段从 A 段 ckpt 暖启，几何已在表面附近，直接用 Chamfer。
 
 **结果处置**：
 
-- 四项全过 → E6-2 两段都用 `chamfer_3d`，`depth_erode_px: 0`（A 段前 2K 步除外）；闸门 1（§5）同时检验
+- 四项全过 → E6-2 两段都用 `chamfer_3d`，腐蚀置零 `depth_erode_px: -1`（A 段前 2K 步除外；**现有补丁的 0 不等于零掩码**，
+  仍会剔掉边缘远侧 1 px，真零掩码需新补丁分支，见附录 A.1 注）；闸门 1（§5）同时检验
   分步与 Chamfer，不过时无法区分是哪一项的问题——这是并入的代价，接受。
 - 任一项不过 → E6-2 保持 pixel L1 + 单侧腐蚀，5K 数据记入本节，Chamfer 路线按数据关闭或留待
   E6 §7.1 的「厘米级几何」条件成立后再议。
@@ -532,7 +533,13 @@ UE 在 23c 基础上加深度），深度处理按 §1.4 ①–⑧。01g 的「�
 逐像素 L1 要求「像素 (u,v) 的 dist = 像素 (u,v) 的 GT 深度」。RGB 用 LANCZOS 缩放（混合多个源像素）、
 深度用 NEAREST（取单一源像素），边缘像素的 RGB 是混合色、深度标签只对应其中一种成分——语义错配，
 只能靠腐蚀剔除，这是 E6 §11.2 细长物体问题的根源。3D 最近邻只要求「高斯中心离 GT 表面点云最近」：
-边缘像素的高斯匹配到隔壁像素的 GT 点完全合法，**不需要判断像素该不该掩**，`depth_erode_px` 可置 0。
+边缘像素的高斯匹配到隔壁像素的 GT 点完全合法，**不需要判断像素该不该掩**，腐蚀应整体关闭。
+
+> ⚠️ **`depth_erode_px: 0` 不是零掩码**（2026-12-23 WorkBuddy 核补丁发现）。`2xplat_exp448_depth_erosion2.patch:40-52` 的循环是
+> `for _s in range(1 + max(0, _n_px))`，`_n_px=0` 时仍跑 `_s=0` 这一轮，把边缘**远侧那一格**标进 `big` 后从 valid 剔除——
+> 即「单侧 1 px、不向背景扩」，比默认值 1 少的只是向背景方向再扩的那一排。要真正零掩码，须加分支：`_n_px < 0` 时跳过整个
+> `if v_t.any()` 块（建议新补丁 `2xplat_exp448_depth_erosion3.patch`，标记 `[exp448-depth-erosion3]`，附录 A.4）。
+> 补丁落地前，Chamfer 冒烟里两边都带远侧 1 px 剔除，只能测「匹配方式」的差，测不出「零掩码」这条收益。
 
 **不搬的部分**：PM-Loss 的点图伪真值与 Umeyama 对齐在 E6 上都是降级或无用（E6 有米制 GT、位姿同源）；
 唯一有价值的是「3D 最近邻重新匹配」机制。
@@ -552,7 +559,8 @@ UE 在 23c 基础上加深度），深度处理按 §1.4 ①–⑧。01g 的「�
 对每个样本的每个输入视角 j、每个有效像素 (u,v)：`p = o_j + d_j,u,v · r_j,u,v`，d = GT 深度 × scale_f
 （归一化场景单位），o_j 为归一化后的光心，r 为单位射线——**必须与模型 `_compute_offset_rays`
 （model.py:580-621）同源**（同一内参缩放、同一 sub-cell 网格）。有效点判据沿用 E6：
-`depth_valid & gt>0 & isfinite & gt<0.95·max_dist`；`nan_to_num` 保留。去掉腐蚀。
+`depth_valid & gt>0 & isfinite & gt<0.95·max_dist`；`nan_to_num` 保留。腐蚀整体关闭：`depth_erode_px: -1`（需补丁分支；
+现有补丁写 0 仍剔远侧 1 px，见 A.1 注）。
 
 全量 Chamfer 201 万 × 201 万不可行；PM-Loss 45.9 万点单向 Chamfer 为 64.1 ms/step，线性外推约 280 ms【待实测】。
 利用暖启后的先验（高斯通常离正确位置几个像素内）：
@@ -577,10 +585,11 @@ GT 点；除以 `max_dist` 一次，保持与 E6 的 weight 框架可比。
 | 层 | 文件 | 改动 |
 |---|---|---|
 | 模型 | `finesplat/12d_register_depth_supervision_model.py` | 新增 `chamfer_depth_supervision()`；`recover_dist_map` 保留（评测仍需 dist MAE）；`depth_match_mode` 开关，默认 `pixel_l1`；`depth_chamfer_switch_step`（A 段前 N 步用 pixel L1） |
-| 配置 | `configs/stage1/exp448_p8_gpp64_depth_supervision.yaml` | `data.depth_match_mode: pixel_l1 \| chamfer_3d`；chamfer 模式下 `depth_erode_px: 0`；`training.depth_chamfer_weight`、`training.depth_chamfer_switch_step` |
+| 数据补丁 | `finesplat/patches/2xplat_exp448_depth_erosion3.patch`（**新增**） | `dynamic_dataset.py` 腐蚀块加 `_n_px < 0 → 跳过整块` 分支，标记 `[exp448-depth-erosion3]`；缺键 / 0 / 1 行为不变。落地时 `canada_h100/60_e8_prepare.sh` 与 `70_e6_2_prepare.sh` 的标记清单同步加一行 |
+| 配置 | `configs/stage1/exp448_p8_gpp64_depth_supervision.yaml` | `data.depth_match_mode: pixel_l1 \| chamfer_3d`；chamfer 模式下 `depth_erode_px: -1`（真零掩码，需上面的补丁）；`training.depth_chamfer_weight`、`training.depth_chamfer_switch_step` |
 | 自检 | 12d 自检 | 单高斯解析用例（已知偏移 → 最近邻距离精确）、GT 点云与 `recover_dist_map` 口径对拍、NaN 处理、切换步前后 loss 有限 |
 | 断言 | `01g_check_exp448_2xplat_config.py` | 新键成对断言（12.6 同款） |
-| 数据补丁 | — | **无需改动**（GT 点云由已有 `input_depth` + 位姿现算） |
+| GT 点云 | — | 无需新增数据：由已有 `input_depth` + 位姿现算（数据侧只需上面那一个「零掩码分支」补丁） |
 
 ### A.5 失败形态与退路
 
