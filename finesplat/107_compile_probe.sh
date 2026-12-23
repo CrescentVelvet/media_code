@@ -10,8 +10,8 @@ BUNDLE=$APP/entry/src/main/resources/rawfile/bundle
 source ~/miniconda3/etc/profile.d/conda.sh; conda activate finesplat
 cd /mnt/c/code/media_code || exit 1
 export TWOXPLAT_REPO=/mnt/c/code/2Xplat
-python finesplat/107_probe_gpu_post.py --dump-dir "/mnt/d/dataset/测试数据/前馈重建训练结果/B005-ABLATION_768_P8_GPP16_E8-1-A1_6k_20k/k9050_deploy_r256/device_dump" \
-  --bundle-b005 $BUNDLE/b005 --ckpt '/mnt/d/dataset/测试数据/前馈重建训练结果/B005-ABLATION_768_P8_GPP16_E8-1-A1_6k_20k/stage1_768b_p8g16_step_0020000_6k_20.pt' --out $OUT $EXTRA || exit 1
+python finesplat/107_probe_gpu_post.py --dump-dir "/mnt/d/dataset/测试数据/前馈重建训练结果/E8-1-A1-ABLATION_768_P8_GPP16_6k_20k/k9050_deploy_r256/device_dump" \
+  --bundle-b005 $BUNDLE/b005 --ckpt '$(ls /mnt/d/dataset/测试数据/前馈重建训练结果/*/stage1_768b_p8g16_step_0020000_6k_20.pt 2>/dev/null | head -1)' --out $OUT $EXTRA || exit 1
 PY="$(command -v python)"
 (
   set +e +u

@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""110 号（WSL）：PC 端参考渲染——用 gsplat 从场景的输入相机渲染 App 写出的 scene.ply，与输入原图并排。
+
+用途：区分「重建模块」和「渲染模块」的问题。手机 PLY 已与 FP32 模型输出逐字段对拍（107 号），这里再看同一 PLY 在
+PC 参考渲染器里长什么样；若 PC 渲染正常而手机查看器异常，问题在查看器（相机/尺度/SH 解码）。
+用法:
+  python 110_render_ply_ref.py --scene <scene 目录（scene.ply + cameras.json）> --images <输入图目录> --out <输出目录>
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+
+import numpy as np
+import PIL.Image as Image
+import torch
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load(name: str):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(SCRIPT_DIR, f"{name}.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scene", required=True)
+    ap.add_argument("--images", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--res", type=int, default=768)
+    ap.add_argument("--views", type=int, default=10)
+    args = ap.parse_args()
+    os.makedirs(args.out, exist_ok=True)
+    import gsplat
+    ply = _load("107_check_camera_recon").load_ply(os.path.join(args.scene, "scene.ply"))
+    N = ply["x"].shape[0]
+    dev = "cuda"
+    means = torch.tensor(np.stack([ply["x"], ply["y"], ply["z"]], 1), dtype=torch.float32, device=dev)
+    # PLY 里的 scale/opacity 已是 logit/log（App 写法与 INRIA 一致）
+    scales = torch.exp(torch.tensor(np.stack([ply["scale_0"], ply["scale_1"], ply["scale_2"]], 1), dtype=torch.float32, device=dev))
+    quats = torch.tensor(np.stack([ply["rot_0"], ply["rot_1"], ply["rot_2"], ply["rot_3"]], 1), dtype=torch.float32, device=dev)
+    quats = quats / (quats.norm(dim=-1, keepdim=True) + 1e-9)
+    opac = torch.sigmoid(torch.tensor(ply["opacity"], dtype=torch.float32, device=dev))
+    dc = torch.tensor(np.stack([ply["f_dc_0"], ply["f_dc_1"], ply["f_dc_2"]], 1), dtype=torch.float32, device=dev)[:, None, :]
+    rest = torch.tensor(np.stack([ply[f"f_rest_{i}"] for i in range(45)], 1), dtype=torch.float32, device=dev)
+    # 107 号对拍结论：App 写出的 f_rest 是「系数优先」[R1,G1,B1,R2,G2,B2,...] → [N,15,3]
+    rest = rest.reshape(N, 15, 3)
+    shs = torch.cat([dc, rest], dim=1)
+    cams = json.load(open(os.path.join(args.scene, "cameras.json"), encoding="utf-8"))["cameras"]
+    img_files = sorted(os.listdir(args.images))[: args.views]
+    tiles = []
+    for v in range(args.views):
+        c2w = torch.tensor(cams[v]["c2w"], dtype=torch.float32, device=dev).reshape(4, 4)
+        w2c = torch.linalg.inv(c2w)[None]
+        K = torch.tensor(cams[v]["K"], dtype=torch.float32, device=dev).reshape(1, 3, 3)
+        # 归一化位姿系是「平均输入相机系 + 单位尺度」，与训练/100 号一致；模型输出的 max_dist 远平面足够远
+        out, alpha, _ = gsplat.rasterization(means, quats, scales, opac, shs, w2c, K, args.res, args.res,
+                                             sh_degree=3, near_plane=0.01, far_plane=100.0, render_mode="RGB")
+        img = out[0].clamp(0, 1).cpu().numpy()
+        if img.shape[0] == 3:   # gsplat 版本差异：有的返回 [C,H,W]
+            img = img.transpose(1, 2, 0)
+        rgb = (img * 255).astype(np.uint8)
+        Image.fromarray(rgb).save(os.path.join(args.out, f"render_{v:02d}.png"))
+        gt = Image.open(os.path.join(args.images, img_files[v])).convert("RGB").resize((args.res, args.res), Image.LANCZOS)
+        pair = Image.new("RGB", (args.res * 2, args.res))
+        pair.paste(gt, (0, 0))
+        pair.paste(Image.fromarray(rgb), (args.res, 0))
+        tiles.append(pair.resize((args.res, args.res // 2)))
+    sheet = Image.new("RGB", (args.res * 2, args.res // 2 * ((len(tiles) + 1) // 2)))
+    for i, t in enumerate(tiles):
+        sheet.paste(t, ((i % 2) * args.res, (i // 2) * (args.res // 2)))
+    sheet.save(os.path.join(args.out, "compare_sheet.jpg"), quality=88)
+    print(f"[110] rendered {len(tiles)} views -> {args.out} (左=输入图 右=PC 渲染)")
+
+
+if __name__ == "__main__":
+    main()

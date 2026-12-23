@@ -5,7 +5,7 @@ APP=/mnt/c/code/LoopGS-BA-ondevice-harmonyos; BUNDLE=$APP/entry/src/main/resourc
 source ~/miniconda3/etc/profile.d/conda.sh; conda activate finesplat
 cd /mnt/c/code/media_code || exit 1
 export TWOXPLAT_REPO=/mnt/c/code/2Xplat
-python finesplat/108_probe_dpt.py --bundle-b005 $BUNDLE/b005 --ckpt '/mnt/d/dataset/测试数据/前馈重建训练结果/B005-ABLATION_768_P8_GPP16_E8-1-A1_6k_20k/stage1_768b_p8g16_step_0020000_6k_20.pt' --out $OUT $1 2>&1 | grep -E '^\[108\]|Error|Traceback' || exit 1
+python finesplat/108_probe_dpt.py --bundle-b005 $BUNDLE/b005 --ckpt '$(ls /mnt/d/dataset/测试数据/前馈重建训练结果/*/stage1_768b_p8g16_step_0020000_6k_20.pt 2>/dev/null | head -1)' --out $OUT $1 2>&1 | grep -E '^\[108\]|Error|Traceback' || exit 1
 PY=/home/velvet/miniconda3/envs/finesplat/bin/python
 NAMES="dpt_conv1k dpt_rfu dpt_tok_ln dpt_tok_ln17"; [ "$1" = "--pieces" ] && NAMES="dptC_ray dptC3_ray_rowmajor"
 ( set +e +u; source $APP/tools/omc_toolchain/omg_env.sh >/dev/null 2>&1

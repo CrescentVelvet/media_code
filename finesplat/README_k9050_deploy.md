@@ -80,7 +80,7 @@ pwsh finesplat/103_deploy_b005_hap.ps1
 ```bash
 # WSL 逐段定位（cos 掉的那一段就是在 NPU 上算错的段）
 python finesplat/102_localize_b005_device.py \
-  --dump-dir "/mnt/d/dataset/测试数据/前馈重建训练结果/B005-ABLATION_768_P8_GPP16_E8-1-A1_6k_20k/k9050_deploy_r256/device_dump" \
+  --dump-dir "/mnt/d/dataset/测试数据/前馈重建训练结果/端侧部署/k9050_deploy_r256/device_dump" \
   --bundle-b005 /mnt/c/code/LoopGS-BA-ondevice-harmonyos/entry/src/main/resources/rawfile/bundle/b005 \
   --ckpt "$B005_CKPT"
 ```
@@ -120,6 +120,9 @@ App 里「B005 基准」按钮等同于 `B005_BENCH`；`PROBE` 目标按 `bundle
 | 26 | bundle 的 `manifest.tsv` 第三列字节数过期 → 真机解压报 `Rawfile size mismatch`，整条基准跑不起来（任何脚本改了 bundle 里的非模型文件都会触发）。101 号已改为按实际文件重算；新增 bundle 文件的脚本要照做 | `101`/`107_compile_probe.sh` |
 | 27 | **768² GPU 链的 I/O 必须 FP16**：g_* 段 FP32 I/O 下 `g_s2_mid1` 真机 `Output tensor alloc failed`（q/k/v/x 各 47 MB + 输入近 300 MB ION，再加 200 MB 工作区）；101 号把 g_* 段中间 I/O 编成 FP16（P/P_inv、raymap、p4/p5 保持 FP32），App 的 store 按实际 dtype 存取、GPU 步直接吃 FP16。**性能待办**：NPU 侧 36 s，段内仍有 `executor_permute_0213_single_col_loop_twobyte`、four2five/five2four 格式转换，编译路径已对齐同事的 atc 入口（`B005_COMPILE_ATC=1`，101 号）：20 段图审计与 omg 直编一致，真机 43.3 s vs 44.2 s，**编译路径不是瓶颈**；对齐 atc 后每轮 stage1 4.2 s / stage2 10.4 s / stage3 10.7 s / DPT 18 s；DPT 按清单优化后见 28 | 101 号 IO 规则；App `storeF16`/`srcBytes` dtype 转换 |
 | 28 | **DPT 头按同事清单逐条对（768²，p4+p5 18 s → 8.9 s，整链 43.3 → 36.9 s）**：① norm1/2/3 与 gaussian_decoder 开头的 LayerNorm 改 opset-17 原生 `LayerNormalization`——碎算子版真机 454 ms vs 原生 57 ms（108 号探针），98 号 `NATIVE_DPT_LN`；② 射线/xyz 改行主序写法 `[V,3,N]` + 归一化前置（`RAY_ROWMAJOR`），p5 9.2 → 7.7 s；③ 卷积本身不是瓶颈：1024→1024 3×3 @96² 单层 61 ms（约 25 TFLOPS）；④ 像素重排里的 `permute_0213`（5 MB 量级）与 INT8 量化（同事用内部 DOPT 工具，我们的 CANN 没带）未做。剩余 p5 ≈ 0.77 s/视角，主要是射线段（Concat 无 NPU 转换落 CPU；Tile 写法真机 RunSync rc=1） | 108 号探针脚本；`B005_DPT_NATIVE_LN=0`/`B005_RAY_ROWMAJOR=0` 可回退 |
+| 29 | **数据集相机的约定**：`*_stage1_cameras.json` 的 `rotation3x3`+`position` 是 OpenGL 约定，评测用的是转换后的 `cameras_mvp.json`（OpenCV w2c）。直接拿 stage1 相机当 OpenCV c2w 喂模型，重建是一团巨大高斯（case1 PC 渲染 10 dB）；改用 cameras_mvp 后 PC 上 FP32 结果与官方评测一致（72 号 29.27 dB）。109 号负责把 case 打包成手机的采集目录（走 bundle manifest 进 `work_tmp/ds_<name>`，hdc 不能直接写 App 沙盒） | 109 / 110 / 111 号 |
+| 30 | **亮屏时一站式重建失败（g_s2_mid2 Output tensor alloc failed）**：`IonTotalUsed` 是 `/proc/meminfo` 的全系统数字，亮屏基线就 1.1 GB（显示/GPU），熄屏时只有 150 MB——独立入口「跑通」是熄屏假象。768² 链每段工作区最大 226 MB + 几十 MB I/O 张量 + Vulkan 常驻缓冲，在亮屏余量下 stage2 分配失败。试过无效：停 AR 预览、跳过 T0 预览、ArOverlapDrainAndReleaseAllModels、按阶段重建 FA2 运行器。**正解是把 stage2/3 改成逐视角/逐组执行（像 stage1），每段压到同事的 ≤145 MiB** | 待做 |
+| 31 | **端侧结果偏糊（case1 手机 PLY 的 PC 渲染 13.75 dB，官方评测 29.27 dB）**：手机输出与 PC FP32 逐字段 cos 0.998+，但 PC 上 FP32 走 GPU（cudnn TF32 默认开）也会糊、关掉 TF32 即恢复（距离中位数 1.24 → 2.03）；注意力的 q/k/v/输出舍入到 FP16 **不**影响（111 号）。敏感的是 DPT 卷积在低精度下的计算（真机 FP16），下一步用 111 号把 DPT 头单独 FP16 化复现并定位 | 111 号 |
 
 ## 相机接入（拍一段 → B005 重建 → 查看页）
 
@@ -134,7 +137,7 @@ cos：xyz 0.9987、颜色 0.9997、尺度 0.9997、旋转 0.9997、opacity 0.998
 - 拉回场景做 PC 对照：`hdc file recv .../scenes/<id>` + `.../work_tmp/<id>`，然后 `107_check_camera_recon.py --case <目录> --res 768`。
 ## 产物归档
 
-`D:\dataset\测试数据\前馈重建训练结果\B005-ABLATION_768_P8_GPP16_E8-1-A1_6k_20k\k9050_deploy_r256\`：
+`D:\dataset\测试数据\前馈重建训练结果\E8-1-A1-ABLATION_768_P8_GPP16_6k_20k\k9050_deploy_r256\`：
 `omc_parts_prope/`（带 PRoPE 的 8 段 + 编译日志）、`bench_latest_prope8.log`（最终基准）、`omc_parts_rope/` +
 `bench_latest_rope8_p0rm.log`（纯 RoPE 对照版）、`device_dump/`（各段真机输出）、`probe_out_pm*/`（PRoPE 探针输出）、
 `b005_k9050_v10_r256.onnx`（529 MB 整图，超鉴权上限，仅作对照）。
