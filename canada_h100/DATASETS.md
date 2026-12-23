@@ -24,7 +24,7 @@
 | WildRGB-D（原始） | 计划：训练（物体级 RGB-D 视频，带位姿/深度） | ⏳ 分卷链路已验证（`razor` 88.8 GB 走通：14 号 → `zip -s 0` → unzip，12-23）；**全量 3.37 TB 未开始**（HF 到迪拜 ~27 MB/s，1.5–2 天） | `/data/sata/00950754/datasets/wildrgbd` |
 | MVHumanNet++（原始） | 候选：多视角人体（16 机位、1024²、带 mask/相机/SMPL-X/深度/法线） | 📋 **需先填表 + ModelScope 账号授权**（匿名访问 API 返回 dataset not found）；体积【待授权后查】 | 目标 `/data/sata/00950754/datasets/mvhumannet_pp` |
 | BlendedMVS / +（原始） | 候选：真实场景 MVS，带深度图（Hypersim 之外的真实域几何监督） | ✅ **plus 已解压**（194 个顶层目录 / 104 GB，69 号，12-23）；⚠️ `data/base` 为空（281 MB 包解压后无场景，待查）；++ / 高清 / 网格未下。**深度尺度已核实（12-23）：非米制、每场景任意尺度，但场景内深度与相机同尺度 → 可用于 E6 基线相对损失，见 §6c** | `/data/sata/00950754/datasets/blendedmvs/data/{base,plus,supp}` |
-| G-Objaverse 280K（原始） | 候选：物体级 G-buffer 渲染（40 视角、深度/法线/反照率） | ✅ **Human-Shape 子集 10,324 物体已解压**（70 号，12-23）；全集 6.5 TB 不下 | `/data/sata/00950754/datasets/gobjaverse/data` |
+| G-Objaverse 280K（原始） | 候选：物体级 G-buffer 渲染（40 视角、深度/法线/反照率） | ✅ **Human-Shape 子集 10,324 物体已解压**（70 号，12-23）；全集 6.5 TB 不下。**深度已核实（12-23）**：`_nd.exr` ch3 = z 深度，规范化单位、跨物体一致 → 可作 E6 深度监督，见 §6d | `/data/sata/00950754/datasets/gobjaverse/data` |
 | FineSplat_Datasets `scannetpp/`（官方 test 包） | 计划：ScanNet++ 官方协议评测 | 📋 复用 14 号 + `--include` | 目标 `/data/sata/00950754/datasets/scannetpp` |
 
 ## 1. DL3DV（原始 zip）
@@ -137,11 +137,13 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 |---|---|
 | 来源 | 阿里云 OSS 公开桶 `virutalbuy-public.oss-cn-hangzhou.aliyuncs.com/share/aigc3d/`，无需注册；官方脚本在 `modelscope/richdreamer/dataset/gobjaverse/`（项目页 aigc3d/gobjaverse） |
 | 规模 | 265,232 个物体（索引 `gobjaverse_280k.json`，3.5 MB）；每物体 40 个视角（`campos_512_v4`），每视角 `.json` 相机 + `.png` 渲染 + `_albedo.png` + `_hdr.exr` + `_mr.png` + `_nd.exr`（法线/深度）+ `_ng.exr`；**总量 6.5 TB**；压缩版每物体一个 tar（`objaverse_tar/<id>.tar`，首例 16.8 MB） |
-| 位姿 / 内参 | 每视角 `.json`（约定【待下 1 个物体核实】）；深度在 `_nd.exr`，需 OpenEXR |
+| 位姿 / 内参 | 每视角 `.json`：`origin`（相机位置）、`x`/`y`/`z`（相机三轴在世界系的方向，**Blender 约定**：+x 右、+y 上、−z 前）、`x_fov`/`y_fov`（弧度，样本 0.691）、`bbox`、`max_depth` 5.0、物体归一化的 `scale`/`offset`。→ OpenCV：`R_c2w = [x, −y, −z]`（列），`t = origin`，`fx = fy = 256/tan(x_fov/2) ≈ 710`，`cx = cy = 256`【待对拍：bbox 中心投影应落在图像中心】 |
+| 深度 | `_nd.exr` 4 通道 float32 512²：ch0–2 法线，**ch3 = z 深度**（Blender Z pass，沿光轴；背景 0）。读法：cv2 需 `OPENCV_IO_ENABLE_OPENEXR=1`（环境无 OpenEXR 模块）。**规范化单位、跨物体一致**（30 物体实测）：包围盒对角线 1.0–1.5，相机距离 1.51–1.96，深度中位 1.28–1.87，深度/相机距离 ≈ 0.94。非米制，但 E6 损失是基线相对的，可直接用（需 z→dist，E6-2 §1.4 ⑧）。⚠️ 完整环绕下 10 输入视角的 `max\|t\|` ≈ 直径 3.4 → d_n≈0.45，sigmoid 低斜率区，82 号分源验收 |
+| 图像 | `NNNNN.png` 512² RGBA uint8；人物 alpha 覆盖约 10%（样本），背景透明——入训需合成背景（E7 随机背景可用），深度 valid = alpha>0 & depth>0 |
 | 用途匹配 | 物体级前馈重建的标准训练源（LRM/GRM 一类），与人像/场景方向不同；按类别可筛（官方 10 类标注，Human-Shape 41,557 个） |
 | 速度 | H100（迪拜）→ 杭州 OSS 单流 ~4.8 MB/s；多流能到多少【待测】；6.5 TB 若 50 MB/s ≈ 1.5 天 |
 | 筛选 | `70_gobjaverse_download.sh --cat Human-Shape`：三份索引（280k 列表 → objaverse uid 映射 → 10 类标注）链式匹配，**Human-Shape 41,558 个物体中只有 10,324 个在渲染集里** |
-| 状态 | ✅ 2026-12-23：Human-Shape 10,324 物体 tar 3.7 h 下完、解压完成（`data/<item>/`，40 视角）；全集 6.5 TB 不下（OSS 对单 IP 限速）。**待核**：每视角 `_nd.exr` 的深度语义（z / 距离、单位）与相机 json 约定 |
+| 状态 | ✅ 2026-12-23：Human-Shape 10,324 物体 tar 3.7 h 下完、解压完成（`data/<分片>/<id>/<id>/campos_512_v4/<00–39>/`，152 个分片）；全集 6.5 TB 不下（OSS 对单 IP 限速）。✅ 同日核实深度语义与相机约定（上三行）。⚠️ 底层 Objaverse 资产许可各异（CC-BY / CC0 混合），入训保留物体 ID 以便署名；Human-Shape 是静态人形资产，不是真人 |
 
 ## 7. 待核实清单
 

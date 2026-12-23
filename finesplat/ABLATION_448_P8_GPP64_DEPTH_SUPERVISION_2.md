@@ -73,7 +73,7 @@ G-Objaverse 18% / WildRGB-D 12% / Hypersim 8% / BlendedMVS 6%。E6-2 是从 E3 C
 | Hypersim | 合成室内，精确米制 GT | ✅ | 8% | **25%**（审计通过后回到 20%） | 40% | **7.5%**（深度锚） |
 | BlendedMVS | 多视角 MVS，CC BY 4.0 可商用 | ✅ **可用（2026-12-23 核实）**：PFM float32，**非米制、每场景任意尺度**，但场景内深度与相机同尺度——E6 的损失是基线相对的，绝对单位约掉（§1.4 ⑦）；`depth_mae_m` 对它无意义 | 6% | **10%**（深度样本 +10%） | 10% | 0 |
 | ScanNet++ | 真实室内，iPhone LiDAR 深度 | ⚠️ 仅 iPhone（§1.2） | — | 0（审核中）；到位后入 A 段，接替 Hypersim 的一部分 | — | 0 |
-| G-Objaverse | 物体渲染，40 视角/对象 | ✅ 每视角 `_nd.exr`（法线/深度，exr）+ 相机 json；**深度语义（z / 距离、单位）【待核实】** | 18% | 0（**Human-Shape 子集已到 H100**，10324 物体；需写转换器并核深度语义后再定入训） | — | 0 |
+| G-Objaverse Human-Shape | 静态人形资产渲染，40 视角完整环绕（10,324 物体，已在 H100） | ✅ **可用（2026-12-23 核实）**：`_nd.exr` ch3 = z 深度，规范化单位、**跨物体一致**（§1.4 ⑧） | 18% | **【待定】**：五源已满 100%，加入需从 Hypersim / WildRGB-D / BlendedMVS / DL3DV 挤份额（候选 20 / 15 / 7 / 25 + G-Objaverse 18，深度样本 75%，DL3DV+UE 降至 40%） | — | 0 |
 | MVHumanNet++ | 人体多视角视频 | ❌ | 20% | 0（不在 H100） | — | 到位后与 UE 分摊 25% |
 
 - **深度样本占比**（UE 与 BlendedMVS 深度可用后重算）：A 段 **70%**（Hypersim 25 + WildRGB-D 20 + UE 15 + BlendedMVS 10；
@@ -137,7 +137,7 @@ WildRGB-D 来自噪声未审计的源（§1.4 ④），因此闸门 1 除了看�
 | BlendedMVS | ✅ plus 已解压（194 目录 / 104 GB）；`base` 目录为空（待查，DATASETS.md §6c） | plus 508 场景，768×576 | `rendered_depth_maps/*.pfm` float32，背景 0；**非米制**（40 场景深度中位 0.87–242），场景内自洽（深度/基线中位 0.79） | **可做深度监督**（§1.4 ⑦）；**COLMAP 无序视角**，需 random-view 采样（§1.4 ⑤）；目录 `/data/sata/00950754/datasets/blendedmvs/data/{plus,supp}` |
 | WildRGB-D | ⏳ **分卷拼接链路已验证**（`razor` 88.8 GB：14 号 `--repo-type model` 下载 → `zip -s 0` 合并 → unzip，12-23）；**全量 3.37 TB 未开始**（HF 到迪拜仅 ~27 MB/s，约 1.5–2 天；等训练对盘压力小再放） | 46 类 / 8.5K 段，3.37 TB 压缩、~4 TB 解压 | `depth/<frame>.png` uint16 **mm**（÷1000 得米），OpenCV c2w，带 mask；`nvs_list.json` 划分 | 14 号 `--repo-type model` + 68/68b（`zip -s 0`，节点 `envs/zipenv`）；物体级 360° 环绕 |
 | ScanNet++ | ⏳ 申请审核中（12-21 提交） | 1006 场景，DSLR+元数据 ≈400 GB | **仅 iPhone 有 LiDAR 深度**，DSLR 需 mesh 渲染 | 入训用 iPhone RGB + iPhone 深度（同设备），不用 DSLR；23f 待写 |
-| G-Objaverse / MVHumanNet++ | G-Objaverse：✅ **Human-Shape 子集已到 H100**（70 号，10,324 物体 / 265K 全集的渲染子集，~175 GB tar + 解压，`datasets/gobjaverse/data`）；MVHumanNet++：⏳ 申请审核中 | G-Objaverse 全集 265,232 物体 6.5 TB（阿里 OSS 对单 IP 限速 ~14 MB/s，不全下）；MVHumanNet++ 体积【待授权后查】 | G-Objaverse 每视角 `_nd.exr` + 相机 json，**语义/单位待核**；MVHumanNet++ exr 绝对深度 + `camera.npz` | 两者都需新转换器；G-Objaverse 先读 1 个物体核深度语义，MVHumanNet++ 等授权 |
+| G-Objaverse / MVHumanNet++ | G-Objaverse：✅ **Human-Shape 子集已到 H100**（70 号，10,324 物体，152 分片，`datasets/gobjaverse/data/<分片>/<id>/<id>/campos_512_v4/`）；MVHumanNet++：⏳ 申请审核中 | G-Objaverse 全集 265,232 物体 6.5 TB（不全下）；MVHumanNet++ 体积【待授权后查】 | G-Objaverse `_nd.exr` 4 通道（ch0–2 法线，**ch3 = z 深度**），规范化单位、跨物体一致（30 物体：深度中位 1.28–1.87，相机距离 1.51–1.96）；相机 json 为 Blender 约定；512² RGBA，人物 alpha 约 10%。MVHumanNet++ exr 绝对深度 + `camera.npz` | G-Objaverse **可做深度监督**，转换要点见 §1.4 ⑧，配比【待定】；MVHumanNet++ 等授权 |
 
 许可：BlendedMVS CC BY 4.0 可商用；Hypersim CC BY-SA 3.0（传染性，只作训练不作再分发）；
 ScanNet++ / MVHumanNet++ / WildRGB-D 的商用条款【待核实】，见 `FEEDFORWARD_HUMAN_DATASETS.md` 许可红线。
@@ -169,6 +169,7 @@ ScanNet++ / MVHumanNet++ / WildRGB-D 的商用条款【待核实】，见 `FEEDF
 | ⑤ | 视角采样 | BlendedMVS 为无序视角：补丁给 `_pick_frame_window` 加 random-view 模式（按清单标记）；WildRGB-D 单段帧数【待核实】，不足 40 帧的段按实际帧数取窗口 | 2Xplat 加载器默认按视频帧距 (40,75) 取窗口，对无序 / 短序列会取空 |
 | ⑥ | 尺度验收 | 每个新深度源跑 82 号：d_n 分位与 `d_n<1` 占比。**d_n 只有一个定义**：`d_n = 深度 × scale_f = 深度 / max\|t_input\|`（输入基线归一化），模型 `dist` 也在同一归一化场景单位里，所以 `d_n = dist_n`；`÷500` 只用于反解 sigmoid 的 logit 位置（§1.8 表 C） | WildRGB-D 物体环绕：深度 1–2 m，输入基线【82 号实测——整段环绕时 `max\|t_input\|` 可能接近直径而非半径】→ d_n 预期 0.5–2，大概率落在 sigmoid 中段（优于 Hypersim）；ScanNet++ 室内与 Hypersim 同类。以实测为准 |
 | ⑦ | BlendedMVS 的尺度（2026-12-23 核实） | 深度 PFM 与相机同一场景坐标系但**非米制**（各场景 SfM 任意尺度）。转换时深度×scale_f 与位姿同口径归一化，**不做**中位数/MAD 重标；valid = `depth>0`；相机解析跳过 `extrinsic`/`intrinsic` 标签行，K 取 3 数行、外参取 4 数行的前三行（world→cam）。该源的 `depth_mae_m` 按基线单位报或从米制聚合中剔除 | E6 的损失是基线相对的：深度与位姿同乘常数 c，`d_n = 深度/max\|t\|` 不变，绝对单位在归一化里自然约掉。这与 E6 §11.3 否决的 scale-invariant（按中位数重标、各视角独立）不是一回事，没有丢任何相对信息。**米制不是 E6 的前提**：E6 所说「绝对尺度」的实际含义是「同一场景内跨视角一致」 |
+| ⑧ | G-Objaverse Human-Shape 的转换（2026-12-23 核实） | ① `_nd.exr` ch3 是 Blender Z pass（沿光轴 z），按 ① 转射线距离；② 相机 Blender→OpenCV：`R_c2w = [x, −y, −z]`（列），`t = origin`，`fx = fy = 256/tan(x_fov/2) ≈ 710`，`cx = cy = 256`，用 bbox 中心投影落在图像中心做对拍；③ RGBA 合成背景（E7 随机背景），valid = alpha>0 & depth>0；④ 读 EXR 需 `OPENCV_IO_ENABLE_OPENEXR=1`（环境无 OpenEXR 模块） | 尺度是规范化的（物体包围盒对角线 ≈1、相机距离 ≈1.7），**跨物体一致**，比 BlendedMVS 的逐场景尺度更整齐，同样直接可用。⚠️ 完整环绕的 10 输入视角 `max\|t\|` ≈ 直径 3.4，d_n≈0.45 落在 sigmoid 低斜率区（logit ≈ −6.1，与 Hypersim 中位 1.5 的 −5.8 相近），82 号分源验收；若学习偏慢，可把 10 个输入限制在部分弧线（target 仍可环绕）。性质：静态人形资产，非真人；底层 Objaverse 资产许可各异，保留物体 ID 以便署名 |
 
 **相对 E6-1 不变**：E3 C80K 暖启、lr 1e-5 / warmup 2000 / cosine 120K、batch 8、opacity_bias +4、
 距离 L1 + w=1000、Hypersim 单侧腐蚀 1 px、12d 模型子类。差异只来自清单、分两段与数据转换。
@@ -496,6 +497,7 @@ BlendedMVS 不产深度）。01g 的「清单首行必须有 depth_path」检查
 
 | 日期 | 改动 | 原因 |
 |---|---|---|
+| 2026-12-23（G-Objaverse 核实） | §1.1 G-Objaverse 行改为「✅ 可用，配比待定」；§1.2 行更新格式与尺度；§1.4 新增 ⑧（Blender→OpenCV 相机、z→dist、RGBA 合成、d_n≈0.45 提示）；DATASETS.md §6d 同步 | 峰哥告知 Human-Shape 子集 10,324 物体已到 H100。只读抽样 30 物体：`_nd.exr` ch3 为 z 深度，深度中位 1.28–1.87、相机距离 1.51–1.96、比值 0.94，跨物体一致的规范化单位。配比需峰哥定（五源已满 100%） |
 | 2026-12-23（BlendedMVS 核实） | §1.1 BlendedMVS 行由「❌ 尺度待核实」改为「✅ 可用」；§1.2 行更新格式与状态；§1.4 新增 ⑦（非米制但场景内自洽，E6 基线相对损失可直接用，相机解析口径）；§7.4 关闭 | 峰哥告知 BlendedMVS 下载完成。只读登录 H100 实测 plus 前 40 场景：PFM float32、深度中位 0.87–242、基线 0.45–875、深度/基线中位 0.79。顺带发现 `data/base` 为空，DATASETS.md 已更正 |
 | 2026-12-23（调研评审） | §1.5 订正冻结几何的否决理由（GeometryExpert 只管相机，深度在 AppearanceExpert 内共享 backbone）；B 段变体改为「token 冻结、解码器含 depth 列可训」，删「深度列置零 lr」的自相矛盾写法；§1.6 加 V1（RGB 侧 detach 位置通路）为 5K 冒烟候选，附两条 xyz 分离的实现约束与 91 号判据 | 评审 `DEPTH_SUPERVISION_SURVEY.md`：其 §6.2 源码核实正确（model.py:104-111 / 12d L161），采纳；V3「深度也不能学」与「只训解码器」自相矛盾，订正；V1 漏写「无深度样本几何梯度归零」的风险，补判据。调研文档的其余错误见其文末「评审修正」 |
 | 2026-12-23（评审小修） | §7.11 补 opacity 验证成本（71 号在两个已有 ckpt 上各跑一次，无训练）；§1.7 表 A Lyra 行口径闭环（median 中心化 = scale-invariant 前半步，是否除 MAD 待核实） | WorkBuddy 两条小建议：避免读者误以为要重训；调研文档两处口径其实不矛盾，统一表述 |
