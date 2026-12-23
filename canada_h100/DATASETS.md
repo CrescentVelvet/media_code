@@ -23,7 +23,7 @@
 | ScanNet++（原始） | 计划：训练 | ⏳ **申请审核中**；通过后拿官方下载脚本再写 66 号 | 目标 `/data/sata/00950754/datasets/scannetpp_raw` |
 | WildRGB-D（原始） | 计划：训练（物体级 RGB-D 视频，带位姿/深度） | ⏳ 分卷链路已验证（`razor` 88.8 GB 走通：14 号 → `zip -s 0` → unzip，12-23）；**全量 3.37 TB 未开始**（HF 到迪拜 ~27 MB/s，1.5–2 天） | `/data/sata/00950754/datasets/wildrgbd` |
 | MVHumanNet++（原始） | 候选：多视角人体（16 机位、1024²、带 mask/相机/SMPL-X/深度/法线） | 📋 **需先填表 + ModelScope 账号授权**（匿名访问 API 返回 dataset not found）；体积【待授权后查】 | 目标 `/data/sata/00950754/datasets/mvhumannet_pp` |
-| BlendedMVS / +（原始） | 候选：真实场景 MVS，带深度图（Hypersim 之外的真实域几何监督） | ✅ **base 113 + plus 508 场景 + supp 已解压**（69 号，12-23；plus 104 GB）；++ / 高清 / 网格未下 | `/data/sata/00950754/datasets/blendedmvs/data/{base,plus,supp}` |
+| BlendedMVS / +（原始） | 候选：真实场景 MVS，带深度图（Hypersim 之外的真实域几何监督） | ✅ **plus 已解压**（194 个顶层目录 / 104 GB，69 号，12-23）；⚠️ `data/base` 为空（281 MB 包解压后无场景，待查）；++ / 高清 / 网格未下。**深度尺度已核实（12-23）：非米制、每场景任意尺度，但场景内深度与相机同尺度 → 可用于 E6 基线相对损失，见 §6c** | `/data/sata/00950754/datasets/blendedmvs/data/{base,plus,supp}` |
 | G-Objaverse 280K（原始） | 候选：物体级 G-buffer 渲染（40 视角、深度/法线/反照率） | ✅ **Human-Shape 子集 10,324 物体已解压**（70 号，12-23）；全集 6.5 TB 不下 | `/data/sata/00950754/datasets/gobjaverse/data` |
 | FineSplat_Datasets `scannetpp/`（官方 test 包） | 计划：ScanNet++ 官方协议评测 | 📋 复用 14 号 + `--include` | 目标 `/data/sata/00950754/datasets/scannetpp` |
 
@@ -126,9 +126,10 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 |---|---|
 | 来源 | **GitHub Releases** `YoYo000/BlendedMVS`（公开、无需注册，CC BY 4.0）。H100 实测单流 ~30 MB/s；分卷为 `.z01…z42 + .zip`（每卷 ~2 GB），合并用 68b |
 | 规模 | BlendedMVS：113 场景（`v1.0.0/BlendedMVS.zip` 281 MB【与 README「low-res 27.5 GB」不符，待核实内容是否含深度】）；BlendedMVS+：508 场景，`v1.0.1` 42 卷 ≈ 81.5 GB（768×576）；BlendedMVS++：`v1.0.2` 42 卷【体积待核实】；高分辨率 2048×1536：`v1.0.3` 四组共 80 卷 ≈ 156 GB；纹理网格 `v1.0.4/dataset_textured_meshes`、补充包 `BlendedMVS_supp` |
-| 结构 | 每场景多视角图 + 对应深度图 + 相机（BlendedMVS 原始格式：`blended_images/`、`rendered_depth_maps/`、`cams/`）；字段约定【待下 1 个场景核实】 |
+| 结构 | 每场景 `blended_images/`（JPG 768×576，含 `_masked` 变体）、`rendered_depth_maps/*.pfm`（**float32 PFM**，与图同分辨率，背景 = 0，`depth>0` 即 valid）、`cams/*_cam.txt`（`extrinsic` 3×4 world→cam OpenCV 约定 + `intrinsic` 3×3 + 末行 4 个深度范围参数）。✅ 2026-12-23 实测（plus 前 40 场景） |
+| **深度尺度** | **非米制**：40 场景深度中位数 0.87–242、相机基线 0.45–875，各场景为独立 SfM 任意尺度；**但场景内一致**（深度/基线中位 0.79，范围 0.14–3.1）。E6 的损失是基线相对的（`d_n = 深度/输入基线`，深度与位姿同乘常数 d_n 不变），因此可直接作深度监督；`depth_mae_m` 对该源无意义（按基线单位报）。与 scale-invariant 归一化不同：不按中位数重标、不丢相对信息。⚠️ 部分场景 d_n≈0.14 落在 sigmoid 低斜率区，82 号分源验收 |
 | 用途匹配 | 真实拍摄场景 + 融合深度，可做 Hypersim 之外的真实域深度监督 / NVS 训练；分辨率 768×576 正好对 768 档 |
-| 状态 | ✅ 2026-12-23：base（113）+ plus（508，194 个顶层目录 / 104 GB）+ supp 已解压到 `data/{base,plus,supp}`；其他套 `--sets plusplus hires-0-29 …` 追加。⚠️ 盘上 `BlendedMVS1.z27` 曾持续读失败（坏块），重下后正常 |
+| 状态 | ✅ 2026-12-23：plus（194 个顶层目录 / 104 GB）+ supp 已解压到 `data/{plus,supp}`；⚠️ `data/base` 为空——281 MB 的 `v1.0.0/BlendedMVS.zip` 解压后无场景目录，需查包内容（可能只是 README/索引）；其他套 `--sets plusplus hires-0-29 …` 追加。⚠️ 盘上 `BlendedMVS1.z27` 曾持续读失败（坏块），重下后正常 |
 
 ## 6d. G-Objaverse 280K（阿里 RichDreamer，物体级 G-buffer 渲染）
 
