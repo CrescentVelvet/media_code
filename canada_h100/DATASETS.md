@@ -22,7 +22,7 @@
 | Hypersim（原始） | E6 深度监督（蓝区） / 几何评测 | ✅ **457/457 场景解压完成**（67 号，12-23） | `/data/sata/00950754/datasets/hypersim_raw/scenes` |
 | ScanNet++（原始） | 计划：训练 | ⏳ **申请审核中**；通过后拿官方下载脚本再写 66 号 | 目标 `/data/sata/00950754/datasets/scannetpp_raw` |
 | WildRGB-D（原始） | 计划：训练（物体级 RGB-D 视频，带位姿/深度） | ⏳ 分卷链路已验证（`razor` 88.8 GB 走通：14 号 → `zip -s 0` → unzip，12-23）；**全量 3.37 TB 未开始**（HF 到迪拜 ~27 MB/s，1.5–2 天） | `/data/sata/00950754/datasets/wildrgbd` |
-| MVHumanNet++（原始） | 候选：多视角人体（16 机位、1024²、带 mask/相机/SMPL-X/深度/法线） | 📋 **需先填表 + ModelScope 账号授权**（匿名访问 API 返回 dataset not found）；体积【待授权后查】 | 目标 `/data/sata/00950754/datasets/mvhumannet_pp` |
+| MVHumanNet++（原始） | 候选：多视角人体（16 机位、1024²、带 mask/相机/SMPL-X/深度/法线） | ⏳ **申请已通过，`main/` 下载中**（66 号，1.11 TB，迪拜→ModelScope ~12 MB/s ≈ 26 h）；depth/normal 0.67 TB 待排 | `/data/sata/00950754/datasets/mvhumannet_pp/raw/{main,depth,normal}` |
 | BlendedMVS / +（原始） | 候选：真实场景 MVS，带深度图（Hypersim 之外的真实域几何监督） | ✅ **plus 已解压**（194 个顶层目录 / 104 GB，69 号，12-23）；⚠️ `data/base` 为空（281 MB 包解压后无场景，待查）；++ / 高清 / 网格未下。**深度尺度已核实（12-23）：非米制、每场景任意尺度，但场景内深度与相机同尺度 → 可用于 E6 基线相对损失，见 §6c** | `/data/sata/00950754/datasets/blendedmvs/data/{base,plus,supp}` |
 | G-Objaverse 280K（原始） | 候选：物体级 G-buffer 渲染（40 视角、深度/法线/反照率） | ✅ **Human-Shape 子集 10,324 物体已解压**（70 号，12-23）；全集 6.5 TB 不下。**深度已核实（12-23）**：`_nd.exr` ch3 = z 深度，规范化单位、跨物体一致 → 可作 E6 深度监督，见 §6d | `/data/sata/00950754/datasets/gobjaverse/data` |
 | FineSplat_Datasets `scannetpp/`（官方 test 包） | 计划：ScanNet++ 官方协议评测 | 📋 复用 14 号 + `--include` | 目标 `/data/sata/00950754/datasets/scannetpp` |
@@ -92,7 +92,7 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 划分 | `split/nvs_sem_train.txt` 856 · `nvs_sem_val.txt` 50 · `nvs_test.txt` 50 · `nvs_test_iphone.txt` 12 |
 | 训练用源 | `data/<scene>/dslr/resized_undistorted_images/`（去畸变 2 MP JPG）+ `dslr/nerfstudio/transforms.json`（**OpenGL 约定**，`frames` / `test_frames`）；iPhone 为 60 FPS `rgb.mkv`，需官方脚本解码，暂不用 |
 | 状态 | **2026-12-21 已提交申请，等待 TUM 审核通过**；通过后 dashboard 下载带 token 的官方脚本 |
-| 下载 | 目标目录 `datasets/scannetpp_raw`；只下 DSLR + 元数据（约 400 GB）；薄壳脚本 `66_scannetpp_download.sh`（**待写**，需先拿到官方脚本的 `--help`） |
+| 下载 | 目标目录 `datasets/scannetpp_raw`；只下 DSLR + 元数据（约 400 GB）；薄壳脚本改占 **71 号**（66 号已给 MVHumanNet++） |
 | 转换 | `finesplat/23f_prepare_scannetpp.py`（**待写**）→ 训练格式 `train/<scene>/opencv_cameras.json`，支持 `--preresize`；位姿换算需与官方 DSLR `colmap/images.txt` 对拍 |
 | 评测 | 官方协议用 HF `HwasikJeong/FineSplat_Datasets` 的 `scannetpp/`（`.torch` chunk，iPhone 图，YoNoSplat 索引）——复用 `14_download_dl3dv.py` 加 `--include scannetpp/`（**待改**） |
 
@@ -115,10 +115,12 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 来源 | ModelScope 数据集 `GAP-Lab/MVHumanNet_plusplus`（**不在 HF**）。流程：阅读 Terms of Use（非商业研究）→ 填 Google 表单 → ModelScope 账号获得访问 → 用 ModelScope SDK/CLI 下载。2026-12-22 从 H100 匿名调 API 返回 `dataset not found`，说明按账号授权 |
 | 内容 | MVHumanNet 的扩展版：4,500 身份 / 9,000 套服装 / 60,000 动作序列的基础上去掉约 7,000 套；每套只用**同高度的 16 个机位**，图像**每 25 帧采样一次**（原视频 60 帧，通常 0025…1500 + 一张 A-pose） |
 | 结构 | `main_data/{train,test}/<id>/{images/cam_00…15/<frame>.jpg（1024²）, masks/cam_xx/, cameras/cam_xx/camera.npz, openpose/, smplx_params.npz}`；`absdepth/<id>/depths/cam_xx/<frame>.exr`；`normal/<id>/normal/cam_xx/<frame>.jpg` |
-| 打包 | `main_data_part*.tar.gz`（6 卷，`cat` 后解）、`absdepth_part*.tar.gz`、normal |
+| 打包 | **ModelScope 实际清单（12-23 令牌实测）**：`main/main_data.tar.gz.part_000…023`（24 卷 1.11 TB）、`depth/absdepth.tar.gz.part_000…009`（10 卷 0.45 TB）、`normal/normal_unit8.tar.gz.part_000…004`（5 卷 0.22 TB），合计 44 个文件 **1.83 TB**；每套是单个 tar.gz 的分卷，按序 cat 后 tarfile 解压（官方 README 写的 6 卷已过时） |
 | 位姿 / 内参 | 每机位一个 `camera.npz`（字段约定【待下载一个序列后核实】）；深度为 exr 绝对深度，需 OpenEXR 读取 |
 | 用途匹配 | 对前馈人体/人像重建相关（与 UE 人像、Hypersim 几何监督同类），但时间采样稀（25 帧间隔）只适合跨机位 NVS，不适合时序；进入训练格式需要新转换器（相机约定、mask 背景、深度） |
-| 状态 | 2026-12-22 评估：**可下，但前置是表单 + ModelScope 授权**；体积未核实；下载脚本编号 69（待授权后看到文件清单再写） |
+| 授权 / 令牌 | 按账号授权：填表 → GAP-Lab 通过 → ModelScope 账号的**访问令牌**（网页 → 头像 → 访问令牌）。匿名访问 API 返回 `dataset not found`，带令牌即可列清单。令牌只放服务器 `/data/sata/00950754/.ms_token`（chmod 600）或环境变量 `MODELSCOPE_API_TOKEN`，**不入仓** |
+| 下载 | `66_mvhumannet_download.sh --sets main --jobs 4 [--extract]`（SDK 在独立 env `/data/00950754/envs/msenv`，CLI 用 `--max-workers`）；实测迪拜→ModelScope ≈ 12 MB/s：main 1.11 TB ≈ 26 h，全量 1.83 TB ≈ 43 h |
+| 状态 | 2026-12-23：申请通过、令牌有效、`--list` 通过；`main/` 已在 H100 以 ionice -c3 开下（08:43） |
 
 ## 6c. BlendedMVS / BlendedMVS+ / BlendedMVS++（YoYo000，真实场景多视角立体）
 
