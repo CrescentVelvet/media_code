@@ -57,6 +57,9 @@ CPU_PROJMATS = os.environ.get("B005_CPU_PROJMATS", "0") == "1"
 USE_FA = os.environ.get("B005_FA", "0") == "1"
 FA_FOLD = os.environ.get("B005_FA_FOLD", "1") == "1"   # 0 = 不折叠 (N,H)，用于确认融合是否触发
 Q_CHUNK = int(os.environ.get("B005_QCHUNK", "256"))    # 注意力按 Query 分块的大小（stage1 固定分块；stage2/3 序列长 >1200 时分块）
+# GPU 注意力模式（同事路线）：注意力不在 NPU 图里。每个块拆成 NPU pre（Norm+QKV+RoPE/PRoPE 变换）→ GPU Vulkan FA2 →
+# NPU post（输出投影+MLP）。公开版 omg 融不出 LmFlashAttentionFp16，手写注意力在 768² 下工作区 GB 级超 App 配额。
+GPU_ATTN = os.environ.get("B005_GPU_ATTN", "0") == "1"
 
 
 def _load(name: str):
@@ -388,6 +391,47 @@ class K9050Prope(nn.Module):
         out = manual_sdpa(block_diag(q, tq), block_diag(k, tkv), block_diag(v, tkv), q_chunk)
         return block_diag(out, to)
 
+    # ---- GPU 注意力模式：把 forward_with_P 拆成 q/k 变换与输出变换两半，中间的 SDPA 由 GPU 做 ----
+    def qkv_transform(self, q, k, v, P, P_inv):
+        """PRoPE 层：返回 (q', k', v)，各 [B,H,L,D]；GPU 做注意力。"""
+        attn = self.attn
+        hd = attn.head_dim
+        B, _, L, _ = q.shape
+        P_T = P.transpose(-1, -2)
+
+        def rep(c, n):
+            return tuple(t.repeat(1, 1, n, 1) if t.shape[2] != L else t for t in c)
+
+        cx = rep((attn.coeffs_x_0, attn.coeffs_x_1), L // attn.coeffs_x_0.shape[2])
+        cy = rep((attn.coeffs_y_0, attn.coeffs_y_1), L // attn.coeffs_y_0.shape[2])
+        tq = [(lambda t: tiled_projmat(t, P_T), hd // 2), (self._rope_fns(cx), hd // 4), (self._rope_fns(cy), hd // 4)]
+        tkv = [(lambda t: tiled_projmat(t, P_inv), hd // 2), (self._rope_fns(cx), hd // 4), (self._rope_fns(cy), hd // 4)]
+        # v 同样要过 tkv（投影 + RoPE），与 forward_with_P 的 block_diag(v, tkv) 一致
+        return block_diag(q, tq), block_diag(k, tkv), block_diag(v, tkv)
+
+    def out_transform(self, o, P):
+        """PRoPE 层：注意力输出乘 P（与 forward_with_P 的 to 相同）。"""
+        attn = self.attn
+        hd = attn.head_dim
+        B, _, L, _ = o.shape
+
+        def rep(c, n):
+            return tuple(t.repeat(1, 1, n, 1) if t.shape[2] != L else t for t in c)
+
+        cx = rep((attn.coeffs_x_0, attn.coeffs_x_1), L // attn.coeffs_x_0.shape[2])
+        cy = rep((attn.coeffs_y_0, attn.coeffs_y_1), L // attn.coeffs_y_0.shape[2])
+        to = [(lambda t: tiled_projmat(t, P), hd // 2), (self._rope_fns(cx, True), hd // 4), (self._rope_fns(cy, True), hd // 4)]
+        return block_diag(o, to)
+
+    def qkv_transform_rope(self, q, k, v):
+        """纯 RoPE 层：返回 (q', k', v)。"""
+        attn = self.attn
+        hd = attn.head_dim
+        cx = (attn.coeffs_x_single_0, attn.coeffs_x_single_1)
+        cy = (attn.coeffs_y_single_0, attn.coeffs_y_single_1)
+        rope = [(self._rope_fns(cx), hd // 2), (self._rope_fns(cy), hd // 2)]
+        return block_diag(q, rope), block_diag(k, rope), v
+
 
 class K9050Appearance(nn.Module):
     """复用 TwoExpertModel 权重的外观分支，前向全部 ≤4 维。"""
@@ -527,6 +571,12 @@ class K9050Appearance(nn.Module):
                 x = self.block(blk, x, 2, False, info2)
         if not last:
             return (x,)
+        return self._s2_tail(x)
+
+    def _s2_tail(self, x):
+        m = self.m
+        V, nr = self.views, self.nreg
+        h2, w2 = self.h // self.patch // 2, self.w // self.patch // 2
         s2 = x[:, nr:]
         r = m.resize_block2(x[:, :nr])
         itok = m.merge_block2(s2.permute(0, 2, 1).reshape(V, m.dim2, h2, w2))
@@ -599,6 +649,141 @@ class K9050Appearance(nn.Module):
         opa = opa.reshape(V, gh * gw, 1, 1)
         return xyz, feat, scale, rot, opa
 
+    # ------------------------------------------------------------------
+    # GPU 注意力模式（B005_GPU_ATTN=1）：每个 Transformer 块 = NPU pre → GPU FA2 → NPU post。
+    #   pre : ln1 → to_qkv → q/k norm → RoPE/PRoPE 变换 → 输出 q,k,v 各 [B, C, L]（C = H·64，GPU 直接消费）
+    #   post: ctx [B, L, C]（CPU 把 GPU 输出 [C,L] 转成 token 优先）→ PRoPE 输出变换 → c_proj → 残差 → ln2 → MLP → 残差
+    #   相邻的 post_{i-1} 与 pre_i 合并成一个 NPU 段（减少加载次数），该段同时输出残差流 x_i 供 post_i 使用。
+    # ------------------------------------------------------------------
+    def _attn_pre(self, blk, x, stage, prope, info):
+        a = blk.attn
+        B, L, _ = x.shape
+        nh, hd = a.dim // a.head_dim, a.head_dim
+        qkv = a.to_qkv(blk.ln1(x)).view(B, L, 3, nh * hd)
+        q, k, v = (t.view(B, L, nh, hd).transpose(1, 2) for t in qkv.unbind(2))
+        q, k = a.q_norm(q), a.k_norm(k)
+        fn = (info["attn2"] if "attn2" in info else info["attn3"]) if info is not None else (self.p2 if stage == 2 else self.p3)
+        if prope:
+            assert "P" in info, "GPU 注意力模式需要 CPU_PROJMATS（相机矩阵由 CPU 算）"
+            q, k, v = fn.qkv_transform(q, k, v, info["P"], info["Pinv"])
+        elif stage != 1:
+            q, k, v = fn.qkv_transform_rope(q, k, v)
+        # stage1 与原 attn() 一致：不做 RoPE，直接送注意力
+        # t 是 [B,nh,L,dh]（transpose 后非连续）：必须先换到 [B,nh,dh,L] 再合并 (nh,dh)，
+        # 直接 reshape 会按内存顺序硬重排，得到错误的通道布局（段内 ORT 自洽但链路拼接错）
+        cl = lambda t: t.permute(0, 1, 3, 2).reshape(B, nh * hd, L).contiguous()
+        return cl(q), cl(k), cl(v)
+
+    def _attn_post(self, blk, x, ctx, info):
+        """info=None 为纯 RoPE 块；否则为含 attn2/attn3 + P 的字典（PRoPE 输出变换）。"""
+        a = blk.attn
+        B, L, _ = x.shape
+        nh, hd = a.dim // a.head_dim, a.head_dim
+        o = ctx.reshape(B, L, nh, hd).transpose(1, 2)  # [B,nh,L,dh]
+        if info is not None:
+            fn = info["attn2"] if "attn2" in info else info["attn3"]
+            o = fn.out_transform(o, info["P"])
+        o = o.transpose(1, 2).reshape(B, L, nh * hd)
+        x = x + a.c_proj(o)
+        return x + blk.mlp(blk.ln2(x))
+
+    # ---- stage1（单视角模型 p0：每个视角独立）----
+    def g_s1_tok(self, raymap):
+        m = self.m
+        V, H, W, p, nr = self.views, self.h, self.w, self.patch, self.nreg
+        h1, w1 = H // p, W // p
+        x = F.conv2d(raymap, self.tok_w, stride=p)
+        x = m.image_tokenizer[2](x.permute(0, 2, 3, 1)).reshape(V, h1 * w1, m.dim1)
+        reg = m.register_token_init.reshape(nr, m.dim1)[None].expand(V, nr, m.dim1)
+        return (torch.cat([reg, x], dim=1),)
+
+    def g_s1_pre(self, i):
+        def f(x):
+            q, k, v = self._attn_pre(self.m.stage1[i], x, 1, False, None)
+            return q, k, v
+        return f
+
+    def g_s1_mid(self, i):
+        """post_{i-1} + pre_i：输入 (ctx_{i-1}, x_{i-1})，输出 q_i, k_i, v_i, x_i"""
+        def f(ctx, x):
+            x = self._attn_post(self.m.stage1[i - 1], x, ctx, None)
+            return (*self._attn_pre(self.m.stage1[i], _tap(x), 1, False, None), _tap(x))
+        return f
+
+    def g_s1_end(self, ctx, x):
+        m = self.m
+        nr = self.nreg
+        x = self._attn_post(m.stage1[len(m.stage1) - 1], x, ctx, None)
+        s1 = x[:, nr:]
+        r = m.resize_block1(x[:, :nr])
+        h1 = self.h // self.patch
+        itok = m.merge_block1(s1.permute(0, 2, 1).reshape(self.views, m.dim1, h1, h1))
+        itok = itok.reshape(self.views, m.dim2, (h1 // 2) * (h1 // 2)).permute(0, 2, 1)
+        return torch.cat([r, itok], dim=1), s1
+
+    # ---- stage2（4 块：偶数 RoPE 按视角 [10,L,512]；奇数 PRoPE 分组 [5,2L,512]）----
+    def _s2_info(self, fxfycxcy, c2w):
+        return {"num_input_views": self.views, "attn2": self.p2, "P": fxfycxcy, "Pinv": c2w}
+
+    def _s2_pre(self, i, x, cam):
+        blk = self.m.stage2[i]
+        if i % 2 == 1:
+            gN, g = self.views // self.gsize, self.gsize
+            xg = x.reshape(gN, g, -1, self.m.dim2).reshape(gN, g * x.shape[1], self.m.dim2)
+            return self._attn_pre(blk, xg, 2, True, self._s2_info(*cam))
+        return self._attn_pre(blk, x, 2, False, None)
+
+    def _s2_post(self, i, x, ctx, cam):
+        blk = self.m.stage2[i]
+        if i % 2 == 1:
+            gN, g = self.views // self.gsize, self.gsize
+            xg = x.reshape(gN, g, -1, self.m.dim2).reshape(gN, g * x.shape[1], self.m.dim2)
+            xo = self._attn_post(blk, xg, ctx, self._s2_info(*cam))
+            return xo.reshape(gN, g, -1, self.m.dim2).reshape(gN * g, -1, self.m.dim2)
+        return self._attn_post(blk, x, ctx, None)
+
+    def g_s2_pre0(self, x, P, Pinv):
+        return self._s2_pre(0, x, (P, Pinv))
+
+    def g_s2_mid(self, i):
+        def f(ctx, x, P, Pinv):
+            x = self._s2_post(i - 1, x, ctx, (P, Pinv))
+            return (*self._s2_pre(i, _tap(x), (P, Pinv)), _tap(x))
+        return f
+
+    def g_s2_end(self, ctx, x, P, Pinv):
+        x = self._s2_post(len(self.m.stage2) - 1, x, ctx, (P, Pinv))
+        return self._s2_tail(x)
+
+    # ---- stage3（6 块：偶数 RoPE 按视角 [10,L,1024]；奇数 PRoPE 整批 [1,10L,1024]）----
+    def _s3_pre(self, i, x, cam):
+        blk = self.m.stage3[i]
+        if i % 2 == 1:
+            xg = x.reshape(1, self.views * x.shape[1], self.m.dim3)
+            return self._attn_pre(blk, xg, 3, True, {"attn3": self.p3, "P": cam[0], "Pinv": cam[1]})
+        return self._attn_pre(blk, x, 3, False, None)
+
+    def _s3_post(self, i, x, ctx, cam):
+        blk = self.m.stage3[i]
+        if i % 2 == 1:
+            xg = x.reshape(1, self.views * x.shape[1], self.m.dim3)
+            xo = self._attn_post(blk, xg, ctx, {"attn3": self.p3, "P": cam[0], "Pinv": cam[1]})
+            return xo.reshape(self.views, -1, self.m.dim3)
+        return self._attn_post(blk, x, ctx, None)
+
+    def g_s3_pre0(self, x, P, Pinv):
+        return self._s3_pre(0, x, (P, Pinv))
+
+    def g_s3_mid(self, i):
+        def f(ctx, x, P, Pinv):
+            x = self._s3_post(i - 1, x, ctx, (P, Pinv))
+            return (*self._s3_pre(i, _tap(x), (P, Pinv)), _tap(x))
+        return f
+
+    def g_s3_end(self, ctx, x, P, Pinv):
+        x = self._s3_post(len(self.m.stage3) - 1, x, ctx, (P, Pinv))
+        return (x[:, self.nreg:],)
+
     def forward(self, image, fxfycxcy, c2w):
         x1, s1 = self.p0_tokenize_stage1(image, fxfycxcy, c2w)
         if CPU_PROJMATS:
@@ -635,12 +820,35 @@ class Part(nn.Module):
         self.fn = fn
 
     def forward(self, *args):
+        if GPU_ATTN:
+            # GPU 模式各段输入按位置喂给 NPU：用 ×0 保住全部输入签名，防导出器剪掉未用输入（如 PRoPE 后段不用 P_inv）
+            args = tuple(t + t.flatten()[0] * 0.0 for t in args)
         out = self.fn(*args)
         return out if isinstance(out, tuple) else (out,)
 
 
 # 6 段定义：(名称, 方法名, 输入名, 输出名, 额外输入来源)
 #   'ext' = 外部输入（image/fxfycxcy/c2w），'p<k>:<j>' = 第 k 段第 j 个输出
+def _tap(x):
+    """段输出「旁路」：残差流 x 既要作为段的输出，又要喂给同段下一层的 LayerNorm 时，omg 会把输出旁路写坏
+    （真机实测 x cos 0.89，PRoPE 块更差；单独跑 post 则正确）。让输出走一个独立节点 x + 0·sum(x)（不可折叠、数值不变），
+    与被消费的 x 在图里分离后真机 cos 1.000000（107 号探针 gpu_fix_outsum）。
+    注意 x 若是分组张量 reshape 出来的别名视图（PRoPE 块 [5,2L,C]→[10,L,C]），消费者必须读 _tap(x) 这个新缓冲、`n    输出读另一个 _tap(x)：两边都读别名时 LayerNorm 原地写回会一起污染（真机实测 cos 0.395 不变）。"""
+    return x + x.sum() * 0.0
+
+
+def gpu_emulate(q, k, v, scale=0.125):
+    """导出时模拟 GPU FA2：q,k,v [B,C,L]（C=H·64）→ ctx [B,L,C]（token 优先，与 C++ 回灌布局一致）。
+    与 Vulkan 核同口径：softmax((q·kᵀ)·scale)·v，无 Clip。"""
+    B, C, L = q.shape
+    H = C // 64
+    qh = q.reshape(B, H, 64, L).permute(0, 1, 3, 2)
+    kh = k.reshape(B, H, 64, L).permute(0, 1, 3, 2)
+    vh = v.reshape(B, H, 64, L).permute(0, 1, 3, 2)
+    o = manual_sdpa(qh, kh, vh)  # 已含 1/√d 缩放（= scale）
+    return o.permute(0, 2, 1, 3).reshape(B, L, C).contiguous()
+
+
 def part_cam_inputs(stage: int):
     """带 PRoPE 的分段相机输入名：CPU_PROJMATS 时为 P/P_inv，否则为 fxfycxcy/c2w。"""
     return [f"P{stage}", f"Pinv{stage}"] if CPU_PROJMATS else ["fxfycxcy", "c2w"]
@@ -664,6 +872,29 @@ PART_SPECS_SPLIT_S2 = [
     ("p1c_s2", "p1c_stage2", ["x2b"] + part_cam_inputs(2), ["x2c"], None),
     ("p1d_s2", "p1d_stage2", ["x2c"] + part_cam_inputs(2), ["x2", "s2"], None),
 ] + PART_SPECS[2:]
+
+
+def part_specs_gpu(wrap, wrap1=None):
+    """GPU 注意力模式的分段表：(名称, 可调用, 输入名, 输出名, 是否 pre 段)。pre 段输出 q,k,v 后由 GPU 做注意力。"""
+    w1 = wrap1 if wrap1 is not None else wrap
+    S = []
+    S.append(("g_s1_tok", w1.g_s1_tok, ["raymap"], ["x0"], False))
+    S.append(("g_s1_pre0", w1.g_s1_pre(0), ["x0"], ["q", "k", "v"], True))
+    for i in range(1, len(wrap.m.stage1)):
+        S.append((f"g_s1_mid{i}", w1.g_s1_mid(i), ["ctx", "x"], ["q", "k", "v", "x"], True))
+    S.append(("g_s1_end", w1.g_s1_end, ["ctx", "x"], ["x1", "s1"], False))
+    S.append(("g_s2_pre0", wrap.g_s2_pre0, ["x1", "P2", "Pinv2"], ["q", "k", "v"], True))
+    for i in range(1, len(wrap.m.stage2)):
+        S.append((f"g_s2_mid{i}", wrap.g_s2_mid(i), ["ctx", "x", "P2", "Pinv2"], ["q", "k", "v", "x"], True))
+    S.append(("g_s2_end", wrap.g_s2_end, ["ctx", "x", "P2", "Pinv2"], ["x2", "s2"], False))
+    S.append(("g_s3_pre0", wrap.g_s3_pre0, ["x2", "P3", "Pinv3"], ["q", "k", "v"], True))
+    for i in range(1, len(wrap.m.stage3)):
+        S.append((f"g_s3_mid{i}", wrap.g_s3_mid(i), ["ctx", "x", "P3", "Pinv3"], ["q", "k", "v", "x"], True))
+    S.append(("g_s3_end", wrap.g_s3_end, ["ctx", "x", "P3", "Pinv3"], ["s3"], False))
+    S.append(("p4_dpt_a", "p4_dpt_a", ["s2", "s3"], ["r2out"], False))
+    S.append(("p5_dpt_b", "p5_dpt_b_decode", ["r2out", "s1", "fxfycxcy", "c2w"],
+              ["xyz", "feature", "scale", "rotation", "opacity"], False))
+    return S
 
 def main() -> None:
     ap = argparse.ArgumentParser()
@@ -717,9 +948,15 @@ def main() -> None:
 
     # ---- 按 PART_SPECS 逐段导出：用真实中间张量作为各段输入，逐段 ORT 对拍 ----
     parts = PART_SPECS_SPLIT_S2[:] if R >= 384 else PART_SPECS[:]
+    if GPU_ATTN:
+        # stage1 各段按单视角导出（真机逐视角循环），其余段整批
+        wrap1 = K9050Appearance(model, R, R, 1).to(dev)
+        for p in wrap1.parameters():
+            p.requires_grad_(False)
+        parts = part_specs_gpu(wrap, wrap1)
     import onnx
     from onnx import shape_inference
-    sys.path.insert(0, os.environ.get("LOOPGS_TOOLCHAIN", "/mnt/d/dataset/测试数据/前馈重建训练结果/LoopGS-BA-ondevice-harmonyos/tools/omc_toolchain"))
+    sys.path.insert(0, os.environ.get("LOOPGS_TOOLCHAIN", "/mnt/d/dataset/测试数据/前馈重建训练结果/端侧部署/LoopGS-BA-ondevice-harmonyos/tools/omc_toolchain"))
     import k9050_legalize as L  # noqa: E402
     m97 = _load("97_legalize_b005_onnx")
     import onnxruntime as ort
@@ -729,18 +966,34 @@ def main() -> None:
         (P2, Pi2), (P3, Pi3) = wrap.proj_inputs(fxfycxcy[0], c2w[0])
         ext.update({"P2": P2, "Pinv2": Pi2, "P3": P3, "Pinv3": Pi3})
         log(f"CPU_PROJMATS: P2 {tuple(P2.shape)} P3 {tuple(P3.shape)}（相机矩阵由 CPU 计算，NPU 段不再含相机运算）")
+    if GPU_ATTN:
+        # stage1 段按单视角导出，其输入取第 0 个视角；stage2/DPT 段仍整批，输入用 10 视角的真实中间量
+        with torch.no_grad():
+            x1_10, s1_10 = wrap.p0_tokenize_stage1(image[0], fxfycxcy[0], c2w[0])
+            rm1 = plucker_raymap(image[0][:1], fxfycxcy[0][:1], c2w[0][:1], wrap1.pix_x, wrap1.pix_y, 1)
+        ext.update({"raymap": rm1, "x1": x1_10, "s1": s1_10})
     produced: dict[str, torch.Tensor] = {}
     part_meta = []
-    for k, (name, method, in_names, out_names, _) in enumerate(parts):
-        part = Part(wrap, getattr(wrap, method))
+    for k, (name, method, in_names, out_names, is_pre) in enumerate(parts):
+        part = Part(wrap, method if callable(method) else getattr(wrap, method))
         for p in part.parameters():
             p.requires_grad_(False)
         ins = [ext[n] if n in ext else produced[n] for n in in_names]
         with torch.no_grad():
             t_out = part(*ins)
+        if GPU_ATTN and is_pre:
+            # 导出流程里用 FP32 模拟 GPU 注意力，给下一段提供 ctx（真机由 Vulkan FA2 产生）
+            with torch.no_grad():
+                produced["ctx"] = gpu_emulate(t_out[0], t_out[1], t_out[2])
+            if name.endswith("pre0"):
+                produced["x"] = ins[0]  # 各 stage 的 mid1 残差输入 = 该 stage 的输入 x
+            sc = (t_out[0].reshape(-1, 64, t_out[0].shape[-1]).permute(0, 2, 1) @
+                  t_out[1].reshape(-1, 64, t_out[1].shape[-1])).abs().max().item() * 0.125
+            log(f"    GPU 注意力 q·kᵀ·scale max={sc:.0f}（FP16 上限 65504）")
         path = os.path.join(args.out, f"b005_k9050_v{V}_r{R}_{name}.onnx")
         log(f"[{k + 1}/{len(parts)}] 导出 {name}: in={[tuple(t.shape) for t in ins]} out={[tuple(t.shape) for t in t_out]}")
-        torch.onnx.export(part, tuple(ins), path, input_names=in_names, output_names=out_names,
+        torch.onnx.export(part, tuple(ins), path, input_names=([f"in{i}" for i in range(len(ins))] if GPU_ATTN else in_names),
+                          output_names=out_names,
                           opset_version=args.opset, dynamo=False, do_constant_folding=True)
         om = onnx.load(path)
         n_before = len(om.graph.node)
@@ -753,8 +1006,12 @@ def main() -> None:
         onnx.save(om, path)
         # 纯 RoPE 块不消费相机输入，导出器会把它从图输入里剪掉 → 按实际图输入喂
         g_in = [i.name for i in om.graph.input]
+        # 导出器会给重名输入改名（如 x.3）：图输入与 ins 按位置一一对应时按位置喂，否则按名字
+        # 纯 RoPE 块不消费相机输入（×0 保签名也会被 prune_dead 剪掉）→ 图输入是 ins 的前缀，按位置喂
+        feed = dict(zip(g_in, ins[:len(g_in)])) if GPU_ATTN else (
+            dict(zip(g_in, ins)) if len(g_in) == len(ins) else {n: t for n, t in zip(in_names, ins) if n in g_in})
         o2 = ort.InferenceSession(path, providers=["CPUExecutionProvider"]).run(
-            None, {n: t.detach().cpu().numpy() for n, t in zip(in_names, ins) if n in g_in})
+            None, {n: t.detach().cpu().numpy() for n, t in feed.items()})
         worst = 1.0
         for n, t, o in zip(out_names, t_out, o2):
             a, b = t.float().cpu().numpy().ravel(), o.ravel()
@@ -774,6 +1031,22 @@ def main() -> None:
                           "in_shapes": [list(t.shape) for t in ins], "out_shapes": [list(t.shape) for t in t_out],
                           "onnx": os.path.basename(path), "ort_cos": worst, "max_rank": mx, "fp32_mib": size_mib})
     log(f"✅ {len(parts)} 段全部导出并逐段 ORT 对拍通过")
+    if GPU_ATTN:
+        # 段内 ORT 对拍只证明 ONNX≡torch 函数，证明不了 pre/GPU/post 拆分后拼起来等于整网。
+        # 踩坑：q,k,v 的 [B,nh,L,dh]→[B,C,L] 布局、PRoPE 的 v 也要过 tkv，都是段内自洽但链路错（p5 cos 0.38）
+        (P2, Pi2), (P3, Pi3) = wrap.proj_inputs(fxfycxcy[0], c2w[0])
+        x2r, s2r = wrap.p1_stage2(ext["x1"], P2, Pi2)
+        x3 = wrap.p3_stage3b(wrap.p2_stage3a(x2r, P3, Pi3)[0], P3, Pi3)[0]
+        s3r = wrap.p3c_stage3d(wrap.p3b_stage3c(x3, P3, Pi3)[0], P3, Pi3)[0]
+        worst = 1.0
+        for n, a, b in [("x2", produced["x2"], x2r), ("s2", produced["s2"], s2r), ("s3", produced["s3"], s3r)]:
+            a, b = a.float().flatten(), b.float().flatten()
+            c = float((a @ b) / (a.norm() * b.norm() + 1e-12))
+            worst = min(worst, c)
+            log(f"    链路对拍 {n}: GPU 模拟链 vs 整网前向 cos={c:.6f}")
+        if worst < 0.9999:
+            sys.exit(f"❌ GPU 注意力链路与整网前向不一致 min cos={worst}")
+        log("✅ GPU 注意力链路（pre→模拟 FA2→post）与整网前向对拍通过")
 
     # ---- DPT 两段按单视角再导一份：DPT/高斯头逐视角独立，V=10 的特征图 [10,1024,32,32] 在手机上分配失败 ----
     wrap1 = K9050Appearance(model, R, R, 1).to(dev)
@@ -799,13 +1072,16 @@ def main() -> None:
             itok = itok.reshape(Vv, m.dim2, (h1 // 2) * (h1 // 2)).permute(0, 2, 1)
             return torch.cat([r, itok], dim=1), s1
 
+    # GPU 模式下 produced["x1"/"s1"] 是单视角（g_s1_tok 的输出），10 视角参考取 ext 里的整份
+    x1_10, s1_10 = (ext["x1"], ext["s1"]) if GPU_ATTN else (produced["x1"], produced["s1"])
     v = 3  # 用第 3 个视角做等价性检查（raymap 也必须是同一视角）
     rm1 = plucker_raymap(image[0][v:v + 1], fxfycxcy[0][v:v + 1], c2w[0][v:v + 1], wrap1.pix_x, wrap1.pix_y, 1)
     for name, method, ins10, out10 in [
         # stage1 单视角模型（10 视角打分矩阵超 ION 配额），raymap 由 App 的 C++ 侧算好作为输入
-        ("p0_tok_s1_v1", "p0_from_raymap", [rm1], [produced["x1"], produced["s1"]]),
-        ("p4_dpt_a_v1", "p4_dpt_a", [produced["s2"], produced["s3"]], None),
-        ("p5_dpt_b_v1", "p5_dpt_b_decode", [produced["r2out"], produced["s1"], fxfycxcy[0], c2w[0]], out),
+        ("p0_tok_s1_v1", "p0_from_raymap", [rm1], [x1_10, s1_10]),
+        ("p4_dpt_a_v1", "p4_dpt_a", [ext["s2"] if GPU_ATTN and "s2" in ext else produced["s2"],
+                                    ext["s3"] if GPU_ATTN and "s3" in ext else produced["s3"]], None),
+        ("p5_dpt_b_v1", "p5_dpt_b_decode", [produced["r2out"], s1_10, fxfycxcy[0], c2w[0]], out),
     ]:
         in_names = (["raymap"] if name.startswith("p0") else ["s2", "s3"] if name.startswith("p4")
                     else ["r2out", "s1", "fxfycxcy", "c2w"])
