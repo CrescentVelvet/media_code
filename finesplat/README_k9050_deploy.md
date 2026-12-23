@@ -123,25 +123,15 @@ App 里「B005 基准」按钮等同于 `B005_BENCH`；`PROBE` 目标按 `bundle
 
 ## 相机接入（拍一段 → B005 重建 → 查看页）
 
-App 内新增 `runB005Recon(modelsDir, filesDir, workDir, sceneDir, sceneName)`（`napi_b005_bench.cpp`）：
-读采集前端的 `frontend_poses.bin`（10 视角 c2w，OpenCV 约定；K504）和 `imgs_01.bin` 或原始帧 `raw/raw_XXXX.rgb`
-→ 面积滤波到 256²、内参按 256/504 缩放、位姿按 2Xplat `_normalize_poses_to_input_frame` 归一化（平均相机系 + 单位平移）
-→ 8 段链 → 转成 App 的 `GaussianSplat`（f_rest 按 INRIA 62 维布局）→ `scenes/<id>/scene.ply` + `cameras.json`。
+**2026-12-23 起重建默认走 768² GPU 注意力链**（`runB005Recon` 默认 `res=768, gpuAttn=true`；传 `256, false` 可退回 NPU 整段链）。
+手机一站式/采集页拍摄 → 「开始端侧GS重建」→ 20 段 NPU + Vulkan FA2 → `scenes/<id>/scene.ply` → 查看页。
+实测（一站式采集 case）：1,474,560 个高斯，PLY 366 MB，重建 40 s；与 PC 上 FP32 模型对同一组输入的输出比
+cos：xyz 0.9987、颜色 0.9997、尺度 0.9997、旋转 0.9997、opacity 0.998。
 
-手机上两种用法（本安装包只带 B005 模型，两个页面的「重建引擎」默认都是 B005；切回 LoopGS 会因为没有它的 17 段模型而失败）：
-- **一站式页**：拍一段、松手，位姿解算完成后自动用 B005 重建并进入结果页（「参数配置」里可切换引擎）。
-- **重建页**：先在采集页完成位姿解算（10 视角），再点「开始 B005 自训模型重建」。
-- **自动化**：`pwsh finesplat/103_deploy_b005_hap.ps1 -Target B005_RECON`，自动取最近一个已解算位姿的采集目录重建并切到查看页。
-
-重建后把 `work_tmp/<id>/{frontend_poses.bin,raw/}` 和 `scenes/<id>/` 拉回，用 107 + 108 在 PC 上做 FP32 对照：
-```bash
-python finesplat/107_check_camera_recon.py --case <拉回目录> --ckpt "$B005_CKPT" --out <目录>/check --no_render
-# gsplat 可用的 env（finesplat env 的 gsplat JIT 不可用）：
-python finesplat/108_render_camera_recon.py --check_dir <目录>/check --scene_root <目录>/scene
-```
-2026-12-22 实测（同事采集的桌面场景）：手机 PLY vs FP32 六个字段 cos 0.99983–0.99994，渲染 PSNR 27–30 dB；
-整次重建 7.7 s（预处理 0.18 s）。重建画面本身较模糊（256² 模型的表现，FP32 渲染同样模糊）。
-
+- 预处理：采集帧（504² 或 1008² raw）重采样到 768²，内参按比例缩放，位姿按 2Xplat `_normalize_poses_to_input_frame` 归一。
+  注意 504² 的 `imgs_01.bin` 路径是双线性上采样到 768²（没有更多细节，但与模型训练尺度一致）。
+- 查看页 FOV 由内参主点推算参考边长（`gs_renderer.cpp`），原写死 504/1008 两档，768 会被当成 504 算窄，已改为 `2·max(cx,cy)`。
+- 拉回场景做 PC 对照：`hdc file recv .../scenes/<id>` + `.../work_tmp/<id>`，然后 `107_check_camera_recon.py --case <目录> --res 768`。
 ## 产物归档
 
 `D:\dataset\测试数据\前馈重建训练结果\B005-ABLATION_768_P8_GPP16_E8-1-A1_6k_20k\k9050_deploy_r256\`：
