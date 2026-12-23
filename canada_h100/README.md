@@ -989,7 +989,7 @@ EXPORT_STEPS=40000 bash canada_h100/70_export_eval_ckpt.sh
 # 本机 WSL：分块下载（脚本末尾会打印同款命令），下完用 certutil -hashfile 核对 sha256
 wsl -d Ubuntu2404 -- bash /mnt/c/code/media_code/finesplat/65_pull_ckpt.sh `
   /data/sata/00950754/stage1_e8/formal_8gpu_b1/ckpt_eval/ckpt_0000000000040000.pt `
-  ckpt_0000000000040000_ema.pt 2097152 48 "/mnt/d/dataset/测试数据/前馈重建训练结果/B005-ABLATION_768_P8_GPP16_40k"
+  ckpt_0000000000040000_ema.pt 2097152 48 "/mnt/d/dataset/测试数据/前馈重建训练结果/B005-ABLATION_768_P8_GPP16_E8-1-A2_40k"
 ```
 
 ### 本机看 loss 曲线（端口转发）

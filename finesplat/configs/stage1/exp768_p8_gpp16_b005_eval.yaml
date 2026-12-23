@@ -1,4 +1,4 @@
-# 评测专用副本（2026-12-21）：B005-ABLATION_768_P8_GPP16_6k / _6k_4k 两个 ckpt 的推理配置。
+# 评测专用副本（2026-12-21）：B005-ABLATION_768_P8_GPP16_E8-1-A1_6k / _6k_4k 两个 ckpt 的推理配置。
 # 与训练 yaml 的两处差异都是**对齐实际起训值**（不是设计值）：scale_bias=-6.9（沿用 E3）、
 # opacity_bias=-2.0（ABLATION_768_P8_GPP16.md §12）。case1 探针四组合里只有这组给出 28.66 dB，
 # 其余三组 11.7～22.5 dB。不要用它训练；训练仍用 exp768_p8_gpp16_2xplat.yaml。

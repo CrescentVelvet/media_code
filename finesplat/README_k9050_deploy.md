@@ -80,7 +80,7 @@ pwsh finesplat/103_deploy_b005_hap.ps1
 ```bash
 # WSL 逐段定位（cos 掉的那一段就是在 NPU 上算错的段）
 python finesplat/102_localize_b005_device.py \
-  --dump-dir "/mnt/d/dataset/测试数据/前馈重建训练结果/B005-ABLATION_768_P8_GPP16_6k_20k/k9050_deploy_r256/device_dump" \
+  --dump-dir "/mnt/d/dataset/测试数据/前馈重建训练结果/B005-ABLATION_768_P8_GPP16_E8-1-A1_6k_20k/k9050_deploy_r256/device_dump" \
   --bundle-b005 /mnt/c/code/LoopGS-BA-ondevice-harmonyos/entry/src/main/resources/rawfile/bundle/b005 \
   --ckpt "$B005_CKPT"
 ```
@@ -144,7 +144,7 @@ python finesplat/108_render_camera_recon.py --check_dir <目录>/check --scene_r
 
 ## 产物归档
 
-`D:\dataset\测试数据\前馈重建训练结果\B005-ABLATION_768_P8_GPP16_6k_20k\k9050_deploy_r256\`：
+`D:\dataset\测试数据\前馈重建训练结果\B005-ABLATION_768_P8_GPP16_E8-1-A1_6k_20k\k9050_deploy_r256\`：
 `omc_parts_prope/`（带 PRoPE 的 8 段 + 编译日志）、`bench_latest_prope8.log`（最终基准）、`omc_parts_rope/` +
 `bench_latest_rope8_p0rm.log`（纯 RoPE 对照版）、`device_dump/`（各段真机输出）、`probe_out_pm*/`（PRoPE 探针输出）、
 `b005_k9050_v10_r256.onnx`（529 MB 整图，超鉴权上限，仅作对照）。

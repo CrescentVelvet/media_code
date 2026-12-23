@@ -18,7 +18,7 @@ param(
     [int]$Warmup = 1,
     [int]$Times = 5,
     [int]$TimeoutSec = 900,
-    [string]$OutDir = "D:\dataset\测试数据\前馈重建训练结果\B005-ABLATION_768_P8_GPP16_6k_20k\k9050_deploy_r256",
+    [string]$OutDir = "D:\dataset\测试数据\前馈重建训练结果\B005-ABLATION_768_P8_GPP16_E8-1-A1_6k_20k\k9050_deploy_r256",
     [switch]$SkipBuild,
     [switch]$SkipInstall,
     [switch]$FetchDump,

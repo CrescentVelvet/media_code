@@ -35,8 +35,8 @@
 用户诉求：评测两个新权重，复制 `D:\ppt\20261217-海思vsFineSplat六方对比E7.pptx`，
 删掉 FineSplat 原版 224、896 增训 B002、E7 三臂，加入这两个，做五方 PPT。
 
-- `B005-ABLATION_768_P8_GPP16_6k\ckpt_0000000000006000.pt`（step 6000）
-- `B005-ABLATION_768_P8_GPP16_6k_4k\stage1_768b_p8g16_step_0004000_6k_4k.pt`（step 4000，从 6k 续训 → 累计 10K）
+- `B005-ABLATION_768_P8_GPP16_E8-1-A1_6k\ckpt_0000000000006000.pt`（step 6000）
+- `B005-ABLATION_768_P8_GPP16_E8-1-A1_6k_4k\stage1_768b_p8g16_step_0004000_6k_4k.pt`（step 4000，从 6k 续训 → 累计 10K）
 
 实验设计见 `finesplat/ABLATION_768_P8_GPP16.md`（E8：E3 C80K 权重在 DL3DV-2K 上按
 768²/p8/gpp16 续训；gpp 64→16 走官方均值池化转换；每视角高斯 147,456 = (768/8)²×16）。
@@ -112,7 +112,7 @@ E8 的起训口径（scale_bias -6.9 / opacity_bias -2.0）与设计文档不同
 
 ### 2026-12-21（续）第六臂换成 E8 26K（6K 再续 20K）
 
-用户拿到 `B005-ABLATION_768_P8_GPP16_6k_20k\stage1_768b_p8g16_step_0020000_6k_20.pt`
+用户拿到 `B005-ABLATION_768_P8_GPP16_E8-1-A1_6k_20k\stage1_768b_p8g16_step_0020000_6k_20.pt`
 （step 20000，从 6k 续训 → 累计 26K），要求把 PPT 里的 6K+4K 臂换成它。67–70 号已把该臂
 改名为 `e8_768_26k`（视频脚本 `NEW_ARMS=e8_768_26k` 只渲新臂，6K 帧复用）。
 
@@ -177,7 +177,7 @@ E8 的起训口径（scale_bias -6.9 / opacity_bias -2.0）与设计文档不同
 
 ### 2026-12-23 E8 40K（按设计值独立起训）替换 26K，五方 = 海思 / 448 / B003 / E8 40K 旧位姿 / E8 40K 新位姿
 
-- 权重：`B005-ABLATION_768_P8_GPP16_40k\ckpt_0000000000040000_ema.pt`（1.5 GB，`{ema, fwdbwd_pass_step}`，
+- 权重：`B005-ABLATION_768_P8_GPP16_E8-1-A2_40k\ckpt_0000000000040000_ema.pt`（1.5 GB，`{ema, fwdbwd_pass_step}`，
   229 键）。**与 26K 不是同一次训练**：40K 按文档设计值 scale_bias **-5.5137** / opacity_bias **+4.0**
   从 E3 C80K 起训；26K 谱系是 -6.9 / -2.0。
 - 🔴 评测 yaml 必须用**训练 yaml** `exp768_p8_gpp16_2xplat.yaml`。用 26K 谱系的 `b005_eval.yaml` 评 40K

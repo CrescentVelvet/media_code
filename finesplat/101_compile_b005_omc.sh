@@ -20,7 +20,7 @@
 set -o pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export B005_CKPT="${B005_CKPT:-/mnt/d/dataset/测试数据/前馈重建训练结果/B005-ABLATION_768_P8_GPP16_6k_20k/stage1_768b_p8g16_step_0020000_6k_20.pt}"
+export B005_CKPT="${B005_CKPT:-/mnt/d/dataset/测试数据/前馈重建训练结果/B005-ABLATION_768_P8_GPP16_E8-1-A1_6k_20k/stage1_768b_p8g16_step_0020000_6k_20.pt}"
 export B005_RES="${B005_RES:-256}"
 export B005_VIEWS="${B005_VIEWS:-10}"
 export B005_DISABLE_PROPE="${B005_DISABLE_PROPE:-0}"
