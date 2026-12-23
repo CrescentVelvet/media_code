@@ -126,6 +126,16 @@ B 段学外观，按**产品域**加权——DL3DV 为主，深度锚保几何�
   | 机器 / 目录 | 蓝区 H100 8 卡；`E6_2_BASE=/data/sata/00950754/stage1_e6_2_r0`，OUT_DIR `formal_A2_8gpu_b1` | 整轮隔离，六源版用默认目录 |
   | 入口 | 70 号门 → 71 号冒烟 `E6_2_STAGE=A2` → 72 号 `A2` → 73 号监控 `E6_2_RES=768`；bias 断言 `E6_2_EXPECT_OPACITY_BIAS=-2.0 E6_2_EXPECT_SCALE_BIAS=-6.9` | 环境变量清单见 README §6.9 |
 
+  **r0 开训前实测（2026-12-23，H100 登录节点直跑，来源：AI 经 SSH 执行并读日志）**：
+
+  | 项 | 结果 |
+  |---|---|
+  | 60 号补丁 / VGG / env | ✅ 9 个补丁在位（random-view 新打），env import 全过 |
+  | 75 号自检 | ✅ 12d 自检在 stride 2 下全过（整合用例 + 端到端；为此修了两处自检盲区：强制 gpp64、③ 用例按 stride 1 喂深度）；A2 护栏按预期拒绝 `depth_mode=off` |
+  | 起点 ckpt 基线（E8-1-A1 50K，DL3DV test 4 场景） | α<0.1 的高斯占 94–97%（−2.0 谱系 + E3 血统的预期），depth_z 中位 ≈1.1 场景单位；作为 A2 的 step-0 参照（`selfcheck/init_diag.json`） |
+  | 71 号 A2 冒烟（DL3DV 768 + Hypersim 0.7/0.3，200 步，8 卡） | ✅ status=ok，0.55 s/step，峰值显存 36.7 GB/卡，无 OOM/NaN；有深度样本的步 `depth_valid_frac` 0.90–0.99（Hypersim），`depth_delta1` 起步 ≈0.8；**深度/RGB 梯度比 `ratio=1.6e-4`（w=1 口径），与 448² 的 1e-4～4e-4 同量级 → `DEPTH_W=1000` 在 768/gpp16 下不需重标**；60K 外推 ≈9.2 h |
+  | 数据 | BlendedMVS 200 个 json 已用 93 号补键（旧键 `scene` → `scene_name` + `frame_window_mode`）；Hypersim 蓝区 758 轨迹就位，但 `lists/all.txt` 路径拼错，清单须用 `part*/lists/train.txt`；G-Objaverse 转换中，76 号开训脚本会在开训前再补一次键 |
+
 **「深度样本占比」要拆成两个指标**（2026-12-22，WorkBuddy 建议修正版）：「A 段深度样本 80%」把两件
 不同的事装进了一个数——深度监督的曝光量，与合成域的域代价。E6-1 的剂量关系（§7 原因 A）测的是**Hypersim 合成域
 占比**（「外观分支适应合成图统计」），与深度监督本身无关。按现配比拆开：
