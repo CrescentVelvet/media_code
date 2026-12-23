@@ -110,6 +110,22 @@ B 段学外观，按**产品域**加权——DL3DV 为主，深度锚保几何�
   bias 按起点谱系定稿：**scale_bias −6.9 / opacity_bias −2.0**（E8-1-A1 为 12-19 黄区起训，偏离 E8 §1.1 设计但谱系
   永久绑定，E8 §12：不得在已有 ckpt 上改回 +4 续训；配置与 71/72 号断言均已按此设置）。768² 下有效 batch 仍为 8×1。
 
+  **r0 配置表**（开训口径，以本表为准；脚本入口见 `canada_h100/README.md` §6.9）：
+
+  | 项 | r0 设定 | 备注 |
+  |---|---|---|
+  | 臂 | **E6-2-A2**（depth-only 对照臂：`HISI_B200_DEPTH_ONLY=1`，RGB / perceptual / opacity 正则不进总损失，只训 depth） | A1（RGB+depth）另行排期；A3 = 六源版 |
+  | 起点 ckpt | E8-1-A1 `stage1_768b_p8g16_step_0050000.pt`（50K 步；本机 `D:\dataset\测试数据\前馈重建训练结果\E8-1-A1-ABLATION_768_P8_GPP16\`，峰哥传 H100） | 只载权重（`reset_training_state: true`），步数从 0；变量名沿用 `E6_2_E3_CKPT` |
+  | 结构 / 分辨率 | 768² / patch 8 / **gpp16**（stride 2，一个高斯管 2×2 像素）/ 10 输入 + 10 target | 与 E6 全系（448²/gpp64）不同；12d 已 stride 感知 |
+  | `scale_bias` / `opacity_bias` | **−6.9 / −2.0** | 起点 E8-1-A1 的训练谱系（12-19 黄区起训），永久绑定，不得改回 +4 / −5.5137 |
+  | 配置文件 | `configs/stage1/exp768_p8_gpp16_e6_2_depth.yaml` | E8 yaml + 深度三键（`depth_mode: on` / `depth_erode_px: 1` / `depth_loss_weight`），bias 已按上行定稿 |
+  | 清单 / 配比 | 四源 r0：Hypersim 25 / G-Objaverse 15 / BlendedMVS 10 / DL3DV 20 → 归一化 35.7 / 21.4 / 14.3 / 28.6；DL3DV 用 `dl3dv_2k_fs_768`（已转完） | 92 号 `--part` 生成；深度样本 71%；BlendedMVS 需 random-view 补丁（已写） |
+  | lr / 步数 | 1e-5，warmup 2000，cosine horizon = stop = **60K** | 与 A 段同款曲线 |
+  | `DEPTH_W` | 1000（71 号冒烟在 768² 下重印梯度比后确认） | 不重标（§1.8） |
+  | 有效 batch | 8 卡 × 1 = 8 | 同 E3 口径 |
+  | 机器 / 目录 | 蓝区 H100 8 卡；`E6_2_BASE=/data/sata/00950754/stage1_e6_2_r0`，OUT_DIR `formal_A2_8gpu_b1` | 整轮隔离，六源版用默认目录 |
+  | 入口 | 70 号门 → 71 号冒烟 `E6_2_STAGE=A2` → 72 号 `A2` → 73 号监控 `E6_2_RES=768`；bias 断言 `E6_2_EXPECT_OPACITY_BIAS=-2.0 E6_2_EXPECT_SCALE_BIAS=-6.9` | 环境变量清单见 README §6.9 |
+
 **「深度样本占比」要拆成两个指标**（2026-12-22，WorkBuddy 建议修正版）：「A 段深度样本 80%」把两件
 不同的事装进了一个数——深度监督的曝光量，与合成域的域代价。E6-1 的剂量关系（§7 原因 A）测的是**Hypersim 合成域
 占比**（「外观分支适应合成图统计」），与深度监督本身无关。按现配比拆开：
