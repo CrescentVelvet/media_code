@@ -1,0 +1,535 @@
+# 深度监督 × 前馈重建：业界思路与消融调研
+
+> 撰写 2026-12-22 · 面向 E6 系列（`media_code/finesplat`）的选型参考
+> **所有数字标注出处，可回原文核对；不确定处标【待核实】。结论先行，推导在后。**
+
+---
+
+## 0. 结论先行
+
+**一句话**：深度监督在前馈重建里的价值**高度依赖「视角数」与「监督源质量」两个变量**，
+业界消融数据高度一致地指向同一个规律 —— **视角越少、深度监督越关键；视角多到一定程度，
+深度监督的边际收益趋近于零甚至转负**。
+
+三条可直接用于 E6 决策的判断：
+
+1. **E6 是 10 输入视角，属于「深度监督收益已大幅衰减」区间**。ParticleSplat 的消融给出了
+   业界最直接的量化证据：单视图去掉深度监督 PSNR 25.35 → **19.63（崩，−5.72 dB）**，
+   多视图去掉后 28.38（**几乎不掉**）。E6 的 E6-pure 实测（DL3DV PSNR −2.60 dB）也印证了
+   「多视角下深度监督的渲染收益可能为负」。
+2. **不要照搬任何论文的权重**。业界的 λ_depth 跨 **5 个数量级**（0.005 ~ 1000），差异根源是
+   **分母的归一化口径**而非方法本身。E6 的 `DEPTH_W=1000` 是「÷ max_dist 归一化 L1」口径，
+   与 Gesplat 的 `λ_depth=0.1`（渲染深度 L1）不可直接比较。
+3. **E6 已经走在业界前面的一点**：多数方法的深度监督用的是**单目伪 GT**（Depth Anything / VGGT），
+   E6 用的是 **Hypersim 合成米制 GT**（RAY_DISTANCE，零换算）。这让 E6 免于「伪深度误差污染几何」
+   这个业界最普遍的问题（PM-Loss 附录 Figure A、AnySplat 的 30% 置信度筛选都是为此）。
+
+---
+
+## 1. 业界方法的五条技术路线
+
+### 1.1 路线总览
+
+| 路线 | 核心机制 | 代表 | 监督源 | 归一化口径 | λ |
+|---|---|---|---|---|---|
+| **A. 单目伪 GT + scale-invariant** | 减中位数 ÷ MAD，容忍单目深度的尺度/偏移未知 | Long-LRM、AsySplat、Lyra | Depth Anything / ViPE | scale-invariant | 0.01 / 0.05 |
+| **B. 单目伪 GT + 置信度筛选** | 只用高置信像素，避开边界与不确定区域 | AnySplat | VGGT | 逐项 | — |
+| **C. 分层 patch 归一化** | patch 内减均值 ÷ patch 标准差 + 全图标准差，双尺度 | DET-GS | Depth Anything V2 | 双尺度 | γ=0.1 |
+| **D. 点图 / 3D 最近邻** | 3D 空间重新匹配，不绑逐像素对应 | PM-Loss | VGGT / Fast3R 点图 | 3D 平方距离 | 0.005 |
+| **E. 渲染深度监督** | 监督光栅化出的深度（含 alpha 合成），而非网络直出 | Gesplat、Stipple、SHARP | 光流对极三角化 / 锚帧深度 | 直接 L1 或逆深度 | 0.1 / 1.0 |
+| **F. 逐视角位置直接监督** | 直接罚高斯中心位置（L2） | EVA-Gaussian | GT 位置 | — | 1.0 |
+| **G. 深度监督降频** | 每 5 iter 才调一次深度损失 | DET-GS | — | — | — |
+
+### 1.2 逐条路线详解
+
+#### A. scale-invariant 单目伪 GT（最主流）
+
+**Long-LRM**（arXiv 2410.12781v2，ICCV 2025，§3.4）是这条路线的源头，几乎所有后续工作都引它：
+
+```
+L_depth = (1/M) Σ Smooth-L1(D_ida, D_ipred)
+归一化：减中位数 t(d_i) 再除以平均绝对偏差 (1/HW)Σ|d_i − t(d_i)|
+λ_depth = 0.01, λ_opacity = 0.1, λ_perceptual = 0.5
+```
+
+论文给出的动机原文（§3.4）值得逐字记住，因为它解释了**为什么深度监督在渲染指标之外还有价值**：
+
+> *"训练不稳定是大规模训练的一个众所周知的难题。在我们的任务中，我们观察到不稳定性来自于
+> 优化高斯位置时的困难。仅使用渲染损失时，模型会产生被称为'浮动体'的不适定高斯，它们并不位于
+> 实际的 3D 表面上。"*
+
+机制可概括为：**深度监督 = 把 floater 拉回真实表面 + 防梯度爆炸**。
+
+**AsySplat**（arXiv 2607.10995）直接照搬，并只加了一处改动 —— 按 `p_c/p_f = 2` 下采样监督分辨率。
+注意其笔记已核实：论文只写 "normalized" 未给公式，溯源才知是 Long-LRM 的 median/MAD。
+
+**Lyra**（arXiv 2509.23541）用 `L_depth` 权重 **0.05**，GT 来自 **ViPE 估计的一致视频深度**，
+median 中心化后 smooth-L1（`loss.py:39-42,55-67`）。
+
+#### B. 置信度筛选（AnySplat 的做法）
+
+AnySplat（arXiv 2505.23716）的深度监督有一个值得注意的设计：**几何一致性损失仅使用置信度最高
+的 30% 深度像素**。理由是 VGGT 在物体边界等低置信区域误差大，全量监督会把噪声灌进几何。
+
+这是对「伪 GT 质量不稳定」这个问题的**最直接工程解**。E6 用合成 GT，不存在这个问题，
+但反过来也说明：**如果哪天 E6 要扩到真实数据（UE 人像 / DL3DV 无 GT），置信度筛选是必备组件**。
+
+#### C. 分层 patch 归一化（DET-GS）
+
+DET-GS（arXiv 2508.04099v1，**逐场景优化 30k iter，不是前馈**）提出双尺度归一化：
+
+```
+D_patch(x) = (D(x) − μ_P) / (σ_P + δ)      # patch 内均值/标准差（式 5）
+D_image(x) = (D(x) − μ_P) / σ_I             # patch 均值 + 全图标准差（式 6）
+L_depth = γ‖D_patch(D) − D_patch(D^e)‖ + η‖D_image(D) − D_image(D^e)‖
+γ=0.1, η=1, β=0.1, φ=0.8
+```
+
+**动机**：论文明确批评「non-local depth regularization」—— 全局逐像素匹配对深度估计噪声高度敏感，
+会产出 bumpy 表面与错位边缘。patch 归一化让模型先学**局部相对几何**（椅子曲率、墙面纹理），
+再用全图标准差维持场景整体一致性。
+
+> ⚠️ **口径提醒**：E6 主文档 §11.3 把 DET-GS 归入 C 类「scale-invariant / 排序」，
+> 但需补充两点：① DET-GS 是**逐场景优化**（官方 3DGS 框架，30k iter），不是前馈 —— 它的结论
+> 不能直接迁移到前馈设定；② 它的 Canny 掩码 `m(x)=1 if E(x)=0`（式 9）只作用在 `L_edge` 平滑正则
+> （式 11），**主深度监督 `L_depth`（式 7）是全图无掩码的** —— 即「边缘豁免平滑」而非「边缘剔除」。
+> 这两点 E6 文档已记录第 ② 条，第 ① 条建议补上。
+
+#### D. 3D 最近邻 / 点图（PM-Loss）
+
+已在 E6-3 方案中详述（`ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_3_CHAMFER.md`）。核心数字：
+3D NN 的 Overall Med. 0.106 vs 2D 逐像素 0.114（Table 3，DTU 2-view）。
+
+#### E. 渲染深度监督（与 E6 的 `dist` 监督是**两条不同路径**）
+
+这条路线监督的是**光栅化输出的深度**，含 alpha 合成，不是网络直出的逐高斯深度：
+
+- **Gesplat**（arXiv 2510.14136）：`L_depth = L1(D̂, D)`，D 来自**光流 + 对极三角化**，
+  **2000 iter 后才启用**（λ 从 0 跳到 0.1）。
+- **Stipple**（arXiv 2608.00931，实时 SLAM+3DGS）：`L_depth = ‖1/D − 1/E[D̂]‖_1`（**逆深度 L1**），
+  **仅锚帧**（约 10% 关键帧）。
+- **SHARP**（arXiv 2512.10685）：深度监督只作用于**第一层**（主可见表面）且**只在输入视角**；
+  第二层（遮挡/视角相关效应）不直接监督，靠 TV 正则保持平滑。
+
+> **对 E6 的意义**：E6 §3.1b 已经详细论证过为什么挂 `dist` 而非渲染深度（渲染深度 = alpha 加权
+> 期望，三个问题：多视角 alpha 合成不一致、梯度被 alpha 稀释、floater 自我强化）。
+> 业界的 E 类路线恰好说明这两条路径**并存且各有适用面**：Gesplat/Stipple 是逐场景优化或 SLAM，
+> 高斯数少、alpha 合成相对干净；E6 是前馈 200 万高斯，合成更稠密，E6 的选择是对的。
+
+#### F. 逐视角位置直接监督（EVA-Gaussian）
+
+EVA-Gaussian（arXiv 2410.01425）用 `L_depth = ‖P_i − P_i^gt‖_2`，权重 **1.0** —— 直接罚高斯中心
+位置的 L2 距离，不经过深度标量。这是「位置监督」而非「深度监督」，适合有 GT 位姿的场景。
+
+#### G. 深度监督降频（DET-GS 的工程技巧）
+
+DET-GS §IV-B 原文：*"The proposed Hierarchical Geometric Depth Supervision is **invoked every
+5 iterations**"* —— 深度监督每 5 iter 才调一次。
+
+**这是纯收益候选**：省时 + 减小白噪，且不改变 loss 口径。E6 的 loss 已按有深度像素归一化
+（`valid.sum()` 归一），降频不改口径。⚠️ 但这是**新变量**，单变量纪律下应记入开放项而非主臂。
+
+---
+
+## 2. 消融实验：业界数据汇总
+
+### 2.1 「去掉深度监督会掉多少」—— 核心消融表
+
+| 方法 | 设定 | 完整模型 | 去掉深度监督 | Δ | 出处 |
+|---|---|---|---|---|---|
+| **ParticleSplat** | RLBench **单视图** 1×RGB-D | 25.35 | **19.63** | **−5.72 dB（崩）** | 表 8 |
+| **ParticleSplat** | RLBench **多视图** | 28.77 | 28.38 | **−0.39（几乎不掉）** | 表 8 |
+| **Lyra** | RE10K | 24.74 | 24.31 | −0.46 | 表（损失消融） |
+| **AnySplat** | Hypersim，去**蒸馏损失**（含深度蒸馏） | 18.25 | **7.28** | **−10.97 dB（崩）** | 消融表 |
+| **AnySplat** | Hypersim，去**几何一致性损失** | 18.25 | 18.20 | −0.05 | 消融表 |
+| **SHARP** | ScanNet++ DISTS | 0.063 | 0.229 | **DISTS 崩 3.6×** | 表 8/9 |
+| **SHARP** | Tanks DISTS | 0.126 | 0.301 | **DISTS 崩 2.4×** | 表 8/9 |
+| **Long-LRM** | DL3DV | — | — | 深度监督**提高 PSNR 并稳定训练** | §5.2 |
+| **FineSplat** | DL3DV 24v（**全程无深度监督**） | 27.325 | — | 仅 RGB 即达 SOTA | — |
+| **ZipSplat** | 深度损失权重**默认 0**（可选 GT 深度 ℓ1 默认关闭） | — | — | 视为主流路线的对照组 | `gaussian_head.py:382-399` |
+
+### 2.2 三条规律
+
+**规律一：视角数是决定性变量。**
+ParticleSplat 的单视图 −5.72 dB vs 多视图 −0.39 dB 是最干净的对照（同模型、同数据集、同 loss）。
+AnySplat 的「去蒸馏损失 → 7.28」看似更极端，但它去掉的是**深度蒸馏 + 位姿正则两者的合体**，
+不能单独归因给深度。
+
+**规律二：深度监督的收益常体现在几何与稳定性，而非 PSNR。**
+- Lyra 的 −0.46 dB 是六项消融里中等偏小的（LPIPS −1.03、多视角融合 −7.04 更致命），
+  但论文 Figure 11 显示无深度监督会出现**扁平几何**。
+- Long-LRM 的表述最直接：深度监督「提高 PSNR **并稳定训练**」—— 稳定性收益不体现在单点 PSNR 上。
+- **E6-pure 的实测完全符合这条**：Hypersim target 渲染深度 MAE −33%、DL3DV 跨视角一致性 −32%、
+  floater 占比 33%→23%，但 Hypersim target PSNR 仅 +0.09（命题 B 不成立）。
+
+**规律三：「无深度监督」在前馈路线里完全可以成立，且可能更强。**
+FineSplat（arXiv 2610.25011）全程**零深度监督**，DL3DV 24 视角 27.233 dB（较 2Xplat 24.354
+**+2.88**），且高斯数只有 301K vs 1.2M。ZipSplat 把深度损失权重**默认设为 0**。
+这说明前馈路线的「深度监督」并非必需品 —— 取决于 backbone 是否已有几何基座。
+
+### 2.3 深度权重消融（Gesplat 的完整扫描）
+
+Gesplat 表 4（LLFF trex 场景，PSNR/SSIM/LPIPS）：
+
+| λ_depth | PSNR | SSIM | LPIPS |
+|---|---|---|---|
+| **0.1**（选用） | **19.532** | **0.649** | **0.318** |
+| 0.2 | 19.102 | 0.623 | 0.360 |
+| 0.3 | 17.173 | 0.570 | 0.392 |
+
+**单调恶化** —— 论文归因「过强深度正则过平滑纹理细节」。这是**逐场景优化**设定，
+但「深度权重过大 → 纹理过平滑」这个风险在前馈设定下同样存在，
+E6 的 `DEPTH_W=1000` 需要注意（E6 §3.3 是按梯度范数定的，机制不同）。
+
+---
+
+## 3. 归一化口径与权重对照表（**最容易踩的坑**）
+
+业界的 λ 跨 5 个数量级，根源是**分母口径**：
+
+| 方法 | loss 形式 | 归一化 | λ | 分母量级 |
+|---|---|---|---|---|
+| PM-Loss | 3D 平方距离 | 无（米²/归一化单位²） | 0.005 | 平方距离，量级大 |
+| Long-LRM / AsySplat | Smooth-L1 | scale-invariant（减中位数 ÷ MAD） | 0.01 | 归一化后 ≈O(1) |
+| Lyra | Smooth-L1 | median 中心化 | 0.05 | ≈O(1) |
+| DET-GS | L2 | patch 双尺度归一化 | γ=0.1, η=1 | ≈O(1) |
+| Gesplat | L1（渲染深度） | 无 | 0.1 | 米制，量级 ~O(1-10) |
+| EVA-Gaussian | 位置 L2 | 无 | 1.0 | 位置 L2 |
+| SHARP | 多项 | — | 1.0 | — |
+| **E6** | **L1（dist）** | **÷ max_dist（=500）** | **1000** | **归一化后 ∈(0,1)** |
+
+> ⚠️ **E6 的 `DEPTH_W=1000` 不「异常」**：它是在「÷500 归一化 + sigmoid 低斜率区」双重压缩下
+> 标定出来的（E6 §3.3：200 步冒烟实测 `‖∂depth/∂xyz‖/‖∂l2/∂xyz‖` = 1e-4～4e-4，
+> 取 1000 后深度梯度为 RGB 的 0.1–0.4 倍）。**不能与 Gesplat 的 0.1 或 Long-LRM 的 0.01 直接比较。**
+> 任何跨方法的权重引用都必须带归一化口径。
+
+---
+
+## 4. 对 E6 的可操作结论
+
+### 4.1 E6 相对业界的位置
+
+| 维度 | E6 | 业界主流 | 判断 |
+|---|---|---|---|
+| 监督源 | Hypersim **合成米制 GT**（RAY_DISTANCE 零换算） | 单目伪 GT（Depth Anything / VGGT / ViPE） | ✅ **E6 更强**，免于伪深度污染 |
+| 监督对象 | `dist`（网络直出逐高斯深度） | `dist`（Long-LRM/AsySplat/Lyra）或渲染深度（Gesplat/Stipple/SHARP） | ✅ 与 A 类同路 |
+| 归一化 | ÷ max_dist（绝对尺度） | scale-invariant（Long-LRM 系） | ✅ **E6 更严**，保留米制绝对尺度 |
+| 权重标定 | 按梯度范数实测（1000） | 直接给常数（0.01~0.1） | ✅ E6 方法更严谨 |
+| 视角数 | 10 输入 | 单视图（SHARP/ParticleSplat）到 32（Long-LRM） | ⚠️ **E6 在收益衰减区** |
+
+### 4.2 值得从业界借鉴的三件事
+
+1. **【高】深度监督降频**（DET-GS §IV-B，每 5 iter 一次）。
+   纯收益：省时 + 减小白噪，E6 的 loss 已按有深度像素归一化，降频不改口径。
+   ⚠️ 是新变量，应作独立消融（E6-pure 已有 −2.6 dB 的教训，单变量纪律重要）。
+
+2. **【高】置信度筛选**（AnySplat，仅用最高 30% 置信像素）。
+   E6 用合成 GT 暂时不需要；但**一旦扩到 UE 人像 / DL3DV 无 GT 域**，这是必备组件。
+   建议现在就把它写进数据侧的预留接口（`input_depth_valid` 已经是 0/1 掩码，改成权重是低成本改造）。
+
+3. **【中】patch 双尺度归一化**（DET-GS 式 5/6）。
+   E6 §9 已把 scale-invariant 列为开放项，且已定「先看 71 号 dist 直方图」的前置条件。
+   DET-GS 的 patch 版比 Long-LRM 的全图 median/MAD **更适合 E6**：E6 保留米制绝对尺度，
+   而 patch 归一化不丢全局尺度（用全图 σ_I 而非 patch σ_P 做第二项）。
+
+### 4.3 不建议借鉴的三件事
+
+| 项 | 理由 |
+|---|---|
+| ❌ scale-invariant（减中位数 ÷ MAD） | E6 有米制 GT，scale-invariant 会**主动丢弃绝对尺度**。E6 §9 已定：仅当 dist 直方图「宽峰但整体偏移」时才数值可用，且仍不作首选 |
+| ❌ 照搬任何论文的 λ | 归一化口径不同，跨 5 个数量级（§3） |
+| ❌ 渲染深度监督 | E6 §3.1b 已论证三个问题（alpha 合成不一致、梯度被 alpha 稀释、floater 自我强化）；200 万高斯下比逐场景优化更严重 |
+
+### 4.4 一个需要警惕的对照
+
+**E6-pure 的 DL3DV PSNR −2.60 dB** 与业界「深度监督稳定训练」的正面叙事相反。可能的解释：
+
+- 域偏移（纯 Hypersim 续训的遗忘）—— E6 §4.2 已识别，已转混合臂 E6-mix。
+- **深度梯度挤占外观梯度** —— E6 §7 的归因 caveat 已写明「−2.6 dB 中『换数据』与『深度梯度挤占外观』
+  的份额需 D1 臂才能分开」。
+- 视角数在收益衰减区（10 输入）—— 本次调研的规律一。
+
+> 建议：E6-mix 跑完后，若 DL3DV PSNR 仍低于 E3 C80K，则按 Gesplat 的权重扫描思路
+> **做一次 λ_depth 三点扫描**（1000 / 300 / 100），确认「深度梯度挤占」是否是主因。
+> Gesplat 的扫描显示 λ 从 0.1→0.3 时 PSNR 从 19.53 掉到 17.17（−2.36 dB），
+> 与 E6 的 −2.60 dB 同量级 —— 这条线索值得追。
+
+---
+
+## 5. 库内笔记索引（可回原文核对）
+
+| 笔记 | 深度监督相关要点 |
+|---|---|
+| `3D-20250605-PM-Loss.html` | 3D 最近邻 vs 逐像素对应（Table 3）；点图来源可替换（Table 4） |
+| `3D-20250923-Lyra.html` | scale-invariant 深度损失 λ=0.05；消融 −0.46 dB；Figure 11 扁平几何 |
+| `3D-20251011-Gesplat.html` | 渲染深度 L1，2000 iter 后启用；λ_depth 三点扫描单调恶化 |
+| `3D-20251113-Depth-Anything-3.html` | 带置信度尺度不变 ℓ1；120k 步后切 teacher 标签；表 6 证明 depth+ray 优于 point map |
+| `3D-20251211-SHARP.html` | 双层深度（第一层监督/第二层 TV）；深度调整模块吸收尺度歧义 |
+| `3D-20260713-AsySplat.html` | 深度监督逐条溯源到 Long-LRM §3.4；只加了 p_c/p_f 下采样 |
+| `3D-20260802-Stipple.html` | 逆深度 L1，仅锚帧 |
+| `3D-20261018-FineSplat.html` | **零深度监督**路线；§9.4 论证为什么不需要深度损失 |
+| `3D-20261014-InfiniSplat-v2.html` | 冻结几何分支 + opacity 几何一致性诊断（Hypersim GT 深度） |
+| `3D-20261015-前馈式高斯重建2026下半年调研.html` | ParticleSplat 单/多视图深度监督消融（19.63 vs 28.38） |
+| `3D-20260603-ZipSplat.html` | 深度损失权重默认 0 |
+| `3D-20241002-EVA-Gaussian.html` | 位置 L2 直接监督，λ=1.0 |
+| `3D-20250918-FMGS-Avatar.html` | **选择性梯度停止**（§7 详述）；多模态损失争抢同一高斯参数 |
+
+---
+
+## 6. 对 E6-2 的算法改进建议（2026-12-23 核实版）
+
+### 6.0 问题：E6-2 的算法改进只有 Chamfer 一项
+
+E6-2 v3 的「一页看懂」表（§0）列出的改动是：**怎么训**（分两段）、**用什么数据**（多源含产品域深度）、
+**在哪跑**（蓝区 H100）+ Chamfer 匹配可选。**算法侧只有 Chamfer**。
+
+原因是 E6-1 的失败被归因为数据问题（§7 原因 A 域偏移 + 原因 B 自一致 PSNR 对深度失明），
+所以改进都投在数据上。但 E6-2 §1.5 自己写下的一句话暴露了算法侧的真问题：
+
+> 「深度不是独立分支，而是同一 token 过线性层展开的 64 个输出之一，**冻结解码器的 depth 列也挡不住**
+> （backbone 一变 token 就变）」
+
+这句话描述的正是**深度梯度与外观梯度在共享 backbone 上争抢**——业界对这个问题有一条成熟路线，
+而 E6-2 **全文档未讨论**（`梯度路径` 0 处、`detach` 0 处、`梯度隔离` 0 处、`只更新` 0 处）。
+
+### 6.1 业界机制：FMGS-Avatar 的 selective gradient stopping
+
+**出处**：arXiv 2509.14739v1（2025-09-18，Journal: Pattern Recognition；杭州电子科技大学 / 深圳职业技术大学 /
+武汉大学；Jinlong Fan 等 5 人）。**本节所有数字已回 arXiv HTML v1 全文核对。**
+
+**机制原文（§4.5 Coordinated Training Strategy，逐字）**：
+
+> "Multi-field distillation faces conflicting optimization requirements where **Depth estimation is primarily
+> sensitive to Gaussian positions, surface normals depend critically on Gaussian orientations, and semantic
+> information requires cluster consistency**. To resolve these competing objectives targeting the same Gaussian
+> parameters, we implement **selective gradient stopping**: (1) **depth losses block gradients to Gaussian
+> rotation parameters**, focusing optimization on positional updates; (2) **normal losses block gradients to
+> Gaussian position parameters**, concentrating on orientation refinement; and (3) semantic losses block
+> gradients to both position and rotation parameters."
+
+**措辞订正**：论文正文的机制名是 **selective gradient stopping**（摘要与 §1 用 "selective gradient
+isolation"，§4.5 与 §1 的第二处用 "gradient stopping"，§5.3 用 "selective gradient blocking"）。
+三种说法指同一机制。库内笔记 `3D-20250918-FMGS-Avatar.html` 记的是「选择性梯度隔离」，
+与摘要一致，但**实施层的准确说法是 gradient stopping**。
+
+**⚠️ 关键发现：梯度隔离本身没有量化消融。**
+
+论文 §5.3 的 Table 3 消融的是**四个损失项的有无**（Subject 377, ZJU-MoCap），不是梯度隔离的有无：
+
+| ℒ_d | ℒ_sn | ℒ_n | ℒ_s | PSNR↑ | SSIM↑ | LPIPS↓ |
+|---|---|---|---|---|---|---|
+| · | · | · | · | 29.98 | 0.938 | 29.53 |
+| ✓ | · | · | · | 30.31 | 0.958 | 28.23 |
+| ✓ | ✓ | · | · | 30.73 | 0.963 | 28.01 |
+| ✓ | ✓ | ✓ | · | 31.09 | 0.975 | 27.42 |
+| ✓ | ✓ | ✓ | ✓ | **31.22** | **0.978** | **26.53** |
+
+论文对各行的解读（§5.3 原文）：基线 29.98 dB；加深度监督 **+0.33 dB**；加自一致法线 **+0.42 dB**；
+加法线监督 **+0.36 dB**；加语义监督达到 31.22 dB。
+
+**梯度隔离的效果只在 Fig.5 定性展示**，论文原文（§5.3）：
+
+> "Fig. 5 demonstrates the critical importance of our proposed Coordinated Training Strategy. **Without
+> selective gradient blocking**, multi-modal losses compete for the same Gaussian parameters, leading to
+> notable artifacts in both semantic and normal fields, evident as **black holes in semantic maps and
+> incorrect normals at the head and legs**."
+
+Fig.5 是单张对比图（`2509.14739v1/cts.png`），caption 仅 "Effectiveness of Coordinated Training Strategy"，
+**无数字**。
+
+> **结论**：FMGS-Avatar 提供了**机制与定性证据**，但**没有「开/关梯度隔离」的 PSNR 对比**。
+> 因此「梯度隔离能带来多少 dB」这一问题**无原文答案**，不能拿它当立项的量化依据。
+> Table 3 里深度监督的 +0.33 dB 是「有无深度损失」的增益，与 E6 的深度监督收益同类，不构成隔离机制的证据。
+
+### 6.2 2Xplat 的架构事实（2026-12-23 源码核实，修正一处旧结论）
+
+E6-2 §1.5 曾写「InfiniSplat v2 冻结几何分支 ❌ 结构上不可行，原因是 **2Xplat 没有独立的几何分支**」。
+**源码核实：该理由不准确**——2Xplat 确实有两个专家类，但分工与 InfiniSplat 不同：
+
+| | InfiniSplat v2 | 2Xplat（`C:/code/2Xplat/src/model/model.py`） |
+|---|---|---|
+| 几何分支 | 输出**深度 + 相机**，深度决定高斯位置 | `class GeometryExpert`（L104）——docstring 原文「**Predicts camera poses and intrinsics for all views using DA3**」，只管相机位姿与内参（`pose_regressor: DepthAnything3`，L111） |
+| 外观分支 | 只学 opacity / scale / rotation / color | `class AppearanceExpert`（L319）——**独占 stage1/2/3 + `gaussian_decoder`，含 depth 列**（L363-375 持非拥有引用） |
+
+**结论方向对、理由错**：2Xplat 有几何分支，但**几何分支不管深度**——深度在 AppearanceExpert 内，
+与外观共享全部 backbone。**冻结 `GeometryExpert` 对深度零作用**。
+
+**decoder 结构（`model.py:793-796`）**：
+
+```python
+self.gaussian_decoder = nn.Sequential(
+    nn.LayerNorm(self.dim3, bias=False),
+    nn.Linear(self.dim3, decoder_out_dim, bias=False),
+)
+```
+
+**精确维度**（`exp448_p8_gpp64_2xplat.yaml`：`sh_degree=1` / `opacity_degree=0` / `gpp=64` / `dim3=1024`）：
+
+```
+color_dim   = 3 × (sh_degree + 1)²     = 3 × 4 = 12
+opacity_dim = 1 × (opacity_degree + 1)² = 1
+每高斯维度   = 1(depth) + 2(image_offset) + 12(feature) + 3(scale) + 4(rot) + 1(opacity) = 23
+decoder_out_dim = 64 × 23 = 1472      → Linear(1024, 1472)，权重矩阵 1472 × 1024
+```
+
+`torch.split(gaussians, [1, 2, 12, 3, 4, 1], dim=-1)`（L518-520）后 depth 是每高斯的第 0 列
+→ 1472 行权重中 **depth 相关只有 64 行**（每高斯 1 行），其余 1408 行服务 offset/feature/scale/rot/opacity。
+
+**depth → 位置的链路**（L557 / L560）：
+
+```python
+dist = depth.sigmoid() * self.max_dist        # max_dist = 500.0
+xyz  = dist * rayd_gs + rayo_gs                # rayd_gs 单位向量
+```
+
+所以深度 loss 的梯度**物理上只流向 depth logits → dist → xyz → 渲染**，不直接碰 scale/rotation/opacity。
+E6 §3.1b 已论证这一层，但诚实补了一句：「但 dist 决定 xyz、xyz 决定渲染，深度 loss 仍与 RGB loss
+**耦合**，不是「正交」」——**耦合发生在共享 backbone**：`LayerNorm(dim3)` 与 stage1/2/3 是共享的，
+深度梯度改 token 就改了全部 1472 维输出。这就是 E6-2 §1.5 说的「backbone 一变 token 就变」。
+
+### 6.3 「不改模型」是软约束：放宽后各方向的真实可行性
+
+峰哥 2026-12-23 明确：**「不改模型其实是软约束：不轻易改模型。如果确认改动有效，也是可以改的，
+主要看有哪些改动有效」**。E6-2 §1 标题的「不改模型与 loss」实际只出现 1 次，约束比执行松得多。
+
+按此口径重新核实各方向（**注意：以下判断与「不改模型」无关，只看机制是否成立**）：
+
+| 方向 | 机制是否成立 | 实现成本 | 结论 |
+|---|---|---|---|
+| **V1 · RGB 侧 detach 位置通路** | ✅ 成立 | **需改 12d**（见下） | **【最高】值得冒烟** |
+| **V3 · B 段冻结 backbone 只训 decoder** | ✅ 成立 | `TwoExpertModel` 里对 stage1/2/3 + tokenizer 设 `requires_grad=False` | **【高】A/B 分段配合** |
+| **V2 · 深度侧只更新 depth 列** | ⚠️ **只能部分隔离** | 需改架构 + 权重迁移 | 记为「需架构改动」，非永久否决 |
+| 深度权重 warmup | ✅ 成立 | 12d 内 `depth_w * min(1, step/N)` | **【中】可选试探** |
+| InfiniSplat 式冻结 GeometryExpert | ❌ **不成立** | — | 2Xplat 的 GeometryExpert 只管相机（§6.2） |
+
+#### V1 · RGB 侧 detach 位置通路（最高优先级）
+
+**机制**：渲染用的 xyz 由 `dist.detach()` 算，RGB loss 无法改 depth logits；深度 loss 走原路径仍监督 dist。
+直接切断 E3 几何坍缩的机制路径——E6 §7 原因 B 描述的正是「RGB-only 可用相机前的半透明高斯当滤镜
+复现视角相关效果拿高分」，而 `xyz = dist * rayd_gs + rayo_gs`（L560）是唯一的位置来源。
+
+**⚠️ 关键实现约束（2026-12-23 核实，V1 落地的真正门槛）**：
+
+E6 的 12d **不是从 depth logits 取 dist，而是从 `gaussians.xyz` 反推**：
+
+```python
+# 12d_register_depth_supervision_model.py:161
+dist_map = recover_dist_map(gaussians.xyz, cameras.pred_i_c2w, h, w)
+# L54-64：dist = ‖xyz − 光心‖，依据 xyz = ray_o + dist·ray_d
+```
+
+**因此 V1 若只把 `gaussians.xyz` 换成 detach 版，深度 loss 会失去梯度**（`recover_dist_map` 拿到的
+xyz 已 detach，对 depth logits 无依赖）。**V1 必须同时改 12d**，让深度 loss 走**未 detach 的 dist**：
+
+| 改动点 | 现状 | V1 需要 |
+|---|---|---|
+| 渲染用 xyz | `dist * rayd_gs + rayo_gs` | `dist.detach() * rayd_gs + rayo_gs` |
+| 深度 loss 的 dist 来源 | `recover_dist_map(gaussians.xyz, ...)` | **需改为直接取未 detach 的 dist**（要 12d 从 `predict_gaussians` 拿到 dist，或在 loss 处重算 `‖xyz_nodetach − 光心‖`） |
+| 梯度范数探针 | `torch.autograd.grad(loss, gaussians.xyz)`（L192） | 探针节点要跟着改成未 detach 的分支 |
+
+> **这条约束是 V1 的真实成本**——不是「单点 detach 几行」，而是**渲染路径与监督路径要分成两条 xyz**。
+> 12d 现有注释已记录过一次同类踩坑（L180-182：「原先对 dist_map 测 l2 梯度，但 dist_map 是 xyz 的
+> 下游（反推量），渲染路径不经过它 → l2 对 dist_map 无依赖 → 恒为 0」），**V1 是同一类问题的另一面**。
+
+**风险（必须写进冒烟判据）**：E3 的 RGB 是在坍缩几何上训出来的，若 RGB 完全不能改位置，外观适应只能靠
+scale/rotation/opacity/color，**PSNR 可能掉得比 E6-1（−1.01 dB）更狠**。所以 V1 的冒烟**必须加 PSNR 判据**，
+不能只看几何指标。
+
+#### V3 · B 段冻结 backbone 只训 decoder（E6-2 §1.5 已有候选，理由需订正）
+
+E6-2 §1.5 L202 已把它列为「⚠️ 结构上可行、未验证」，理由是「token 固定则深度不再被 RGB loss 牵动」。
+核实后的实现：`AppearanceExpert` 的 13 个组件（image_tokenizer / stage1-3 / merge_block1-2 /
+resize_block1-2 / attention2-3 / dpt_head / gaussian_decoder / register_token_init）全部由
+`TwoExpertModel._build_appearance_modules` 构建并注册（L781-799），`AppearanceExpert` 只持非拥有引用
+（L359-361 注释）。**冻结 = 对 stage1/2/3 + image_tokenizer 设 `requires_grad=False`，只留
+`gaussian_decoder`（单层 Linear）可训。**
+
+**V1 与 V3 的关系（关键）**：
+- V1 = RGB 不能改位置，但**深度仍可学** → **A 段可用**
+- V3 = 深度也不能学（backbone 冻住） → **只在 B 段可用**
+- **V1 是 V3 的超集**：B 段若冻结 backbone，深度本来就不学，V1 在 B 段无额外作用
+
+**所以正确形态是分段配合，不是二选一**：**A 段用 V1（深度仍可学），B 段用 V3（深度锁死，只适应外观）**。
+
+**风险**：E6-2 §1.5 L202 已提出——「外观适应只剩一个线性层的容量，能否吸收 Hypersim→DL3DV 的外观域差
+未知」。⚠️ **【推测】** 这一点未验证。
+
+#### V2 · 深度侧只更新 depth 列 —— 放宽后仍不成立
+
+`gaussian_decoder` 是**单层** `Sequential(LayerNorm(dim3, bias=False), Linear(dim3, 1472, bias=False))`：
+
+- 深度梯度回传**只经过 Linear 权重矩阵的 depth 对应 64 行**（每高斯 1 行）→ **不碰其余 1408 行**（这一层天然隔离）
+- **但 `LayerNorm(dim3)` 与 stage1/2/3 是共享的** → 深度梯度仍会改 token，改 token 就改了全部 1472 维输出
+
+**所以 V2 在当前架构下无法真正隔离。** 要真隔离需改架构（depth 用独立小 MLP，不共享 token），
+且 `model.py:1168-1236` 已有 `gaussian_decoder.1.weight` 的迁移逻辑可参照——**不是几行能做完的**，
+但也不是永久否决：若 V1 有效（说明梯度路径确实是瓶颈），V2 就值得立项。
+
+### 6.4 为什么 V1 比 Chamfer 更值得优先
+
+| 维度 | Chamfer（E6-2 现方案唯一算法改进） | V1（本文建议） |
+|---|---|---|
+| 解决什么 | 边缘语义错配 → 可去掉腐蚀 | **深度与外观在共享 backbone 上争抢** |
+| 对应 E6 证据 | E6 §11.2 细长物体消失——但 E6-2 附录 A.2 第 3 条已承认「**收益有限**」（E6-mix2 单侧 1 px 后细长物体已保留） | E6-2 §1.5「backbone 一变 token 就变」+ §1.5「B 段会把几何训回去」 |
+| 成本 | 邻域窗口 + 全局候选，实现复杂度中等 | 12d 内**两条 xyz 分离**（渲染 detach / 监督不 detach）+ 探针节点跟着改 |
+| 与闸门 2 的关系 | 无关 | **直接相关**——闸门 2 监控的「B 段几何回塌」机制正是 RGB loss 拉回几何。V1 是**切断路径**，现方案是**强度对抗**（锚 40% × w=1000） |
+| 业界证据强度 | PM-Loss Table 3（5/6 项改善，但 Acc Median 变差） | FMGS-Avatar **仅 Fig.5 定性**，无量化消融（§6.1） |
+
+**核心判断**：E6-2 现在的做法是「**用深度锚拉住几何**」（持续消耗），V1 是「**让 RGB loss 不再推几何**」
+（一次性切断）。§1.5 已承认前者的机制风险需要闸门 2 持续监控。**但 V1 的业界证据弱于 Chamfer**——
+只有定性图，且 V1 自身有「PSNR 可能掉更狠」的真实风险。
+
+### 6.5 深度权重 warmup（可选试探）
+
+E6-2 §1.6 已有一个**局部的课程化**：「A 段前 2K 步用 pixel L1 把高斯拉到表面附近，再切 Chamfer」
+（`depth_chamfer_switch_step: 2000`），理由是「邻域匹配隐含『暖启后高斯离正确位置只有几个像素』，
+而 A 段起点 E3 C80K 是 depth_collapse 状态」。
+
+**可推广到权重本身**：E3 C80K 是坍缩几何，此时深度梯度与 RGB 梯度方向冲突最大（RGB 想让高斯留在坍缩
+位置，深度想把它拉到表面）。深度权重从 0 渐进升到 1000（如前 2K 步线性 warmup），让模型先接受
+「几何要变」这件事。
+
+- 这与 lr warmup（已用 2000 步）是**同构但不同对象**：lr warmup 缩放两侧，深度 warmup 只缩放深度侧
+- **它是 §1.8 表 D「lr 不是相对旋钮」的正面利用**：深度权重才是相对旋钮，给它加 warmup 合理
+- 成本：12d 内 `depth_w * min(1, step/2000)`，几行
+- ⚠️ **【推测】** E6-pure 从 E3 C80K 暖启时没做深度 warmup 却仍达 −33%，说明 **warmup 不是必要条件**——
+  它是「可能减少训练初期冲突」的便宜试探，不是缺口
+
+### 6.6 建议（按优先级）
+
+| 优先级 | 建议 | 成本 | 依据 |
+|---|---|---|---|
+| **【高】** | **在 E6-2 §1.5 的业界表补一行「FMGS-Avatar selective gradient stopping」**，明确标注「**仅有 Fig.5 定性证据，无量化消融**」；同时**订正该表 L201 的否决理由**（「2Xplat 无独立几何分支」→「GeometryExpert 只管相机位姿（model.py:104-106），深度在 AppearanceExpert 内共享 backbone，冻结 GeometryExpert 对深度零作用」） | 文档 1 行 | FMGS-Avatar §4.5 原文；2Xplat 源码核实 |
+| **【高】** | **V1 进 §1.6 的 5K 冒烟**（与 Chamfer 并列，四项判据复用），**必须加一条 PSNR 判据**（V1 的风险是 PSNR 而非几何）；实现要点是**渲染与监督两条 xyz 分离**（§6.3） | 5K × 1 + 12d 改动 | §6.3 的实现约束；E6 §7 原因 B |
+| **【中】** | **V3（B 段冻结 backbone）升级为「A 段 V1 / B 段 V3 的分段配合」**，说明 V1 是 V3 的超集 | 5K × 1 | E6-2 §1.5 L202 已列候选；§6.3 |
+| **【中】** | 深度权重 warmup 作为**可选试探**，与 `depth_chamfer_switch_step` 同构 | 12d 几行 | §1.6 已有「前 2K 步用 pixel L1」的成功先例 |
+| **【低】** | V2 记为「**单层 Linear 下只能隔离同层输出列（depth 的 64 行 vs 其余 1408 行），不能隔离共享 LayerNorm + stage1/2/3**；真隔离需独立 depth 头 + 权重迁移（可参照 `model.py:1168-1236`）」 | 文档 | model.py:793-796 + 配置核实 |
+
+### 6.7 本节的不确定与待核实
+
+- ⚠️ **【已核实为无量化数据】** FMGS-Avatar 的梯度隔离**没有开关对比的 PSNR**（Table 3 只消融损失项有无）。
+  「梯度隔离能带来多少 dB」无原文答案——这是 V1 立项的最大不确定性。
+- ⚠️ **【推测】** V1 会削弱 RGB 表达能力，PSNR 可能掉得比 E6-1 更狠（E3 的 RGB 是在坍缩几何上训出来的）。
+  **必须冒烟验证，不能只看几何指标。**
+- ⚠️ **【已核实为部分隔离】** V2 在 2Xplat 单层 Linear 结构下只能隔离同层输出列
+  （`LayerNorm(dim3)` + stage1/2/3 共享），无法真正隔离。
+- ⚠️ **【已核实为实现门槛】** V1 不是「单点 detach」：12d 的 `recover_dist_map` 从 `gaussians.xyz`
+  反推 dist（`12d_register_depth_supervision_model.py:161`），只 detach 渲染路径会让深度 loss 失去梯度。
+  **必须让渲染与监督走两条 xyz。**
+- ⚠️ **【待核实】** FMGS-Avatar 是单目人体 avatar（Mesh-Guided 2DGS + SMPL + Sapiens），
+  与 E6 的前馈多视角 3DGS 设定差异大；梯度停止机制虽与 backbone 无关，但**收益量级不可迁移**。
+- ⚠️ **【推测】** V3（B 段冻结 backbone）后 `gaussian_decoder` 单层 Linear 能否吸收
+  Hypersim→DL3DV 的外观域差**未知**（E6-2 §1.5 L202 已提出此疑问）。
+
+---
+
+## 7. 不确定与待核实
+
+- ⚠️ **【待核实】** ParticleSplat 的「多视图去掉深度监督 28.38」—— 原文表述是「多视图下影响很小」，
+  但 28.77→28.38 的基线是 2×RGB-D 设置，本笔记按库内调研记录引用，未回原文表 8 逐格核对。
+- ⚠️ **【待核实】** AnySplat「去蒸馏损失 → 7.28」中深度蒸馏与位姿正则的**各自份额**未知，
+  不能单独归因给深度监督。
+- ⚠️ **【待核实】** DET-GS 的 γ/η/β/φ 四个超参在**前馈设定**下是否仍适用 —— DET-GS 是
+  逐场景优化 30k iter，前馈训练的 loss 平衡条件不同。
+- ⚠️ **【待核实】** E6 的步速未在文档中给出精确值，深度监督降频（每 5 iter）的实际收益
+  需冒烟实测。
