@@ -31,6 +31,7 @@ REPO_2X="${E6_2_REPO_2X:-/data/00950754/repos/2Xplat_e8}"
 PY2X="${E6_2_PY:-/data/00950754/envs/twoxplat/bin/python}"
 DATA_LIST="${E6_2_DATA_LIST:-/data/sata/00950754/dl3dv/dl3dv_960_fs/dl3dv_test.txt}"
 SCENES="${E6_2_SCENES:-4}"
+RES="${E6_2_RES:-448}"    # r0 从 E8-1（768²）续训时设 768
 : "${E6_2_STAGE:?❌ 请设置 E6_2_STAGE=A|B}"
 
 ok()   { echo "  ✅ $*"; }
@@ -63,7 +64,7 @@ run() {  # run <ckpt_dir> <tag>
     local json="$DIAG/diag_${tag}_$(date +%Y%m%d_%H%M%S).json"
     "$PY2X" "$FS/71_diag_gaussian_health.py" \
         --repo "$REPO_2X" --ckpt-dir "$dir" --config "$CFG" --data-list "$DATA_LIST" \
-        --ckpts "$steps" --scenes "$SCENES" --in-res 448 --tgt-res 448 --out "$json" \
+ --ckpts "$steps" --scenes "$SCENES" --in-res "$RES" --tgt-res "$RES" --out "$json" \
         || die "71 号诊断失败（$tag）"
     ok "$tag → $json"
 }

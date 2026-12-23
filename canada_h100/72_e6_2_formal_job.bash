@@ -36,6 +36,8 @@ BASE="${E6_2_BASE:-/data/sata/00950754/stage1_e6_2}"
 REPO_2X="${E6_2_REPO_2X:-/data/00950754/repos/2Xplat_e8}"
 PY2X="${E6_2_PY:-/data/00950754/envs/twoxplat/bin/python}"
 CFG_SRC="${E6_2_CFG_SRC:-$FS/configs/stage1/exp448_p8_gpp64_depth_supervision.yaml}"
+EXP_OP="${E6_2_EXPECT_OPACITY_BIAS:-4.0}"     # 须与起点 ckpt 谱系一致（r0 从 E8-1-A1 续训时按其训练值设置）
+EXP_SC="${E6_2_EXPECT_SCALE_BIAS:--6.9}"
 API_KEYS="${E6_2_API_KEYS:-$REPO_2X/src/configs/api_keys.yaml}"
 STEPS="${E6_2_STAGE_STEPS:-60000}"
 DEPTH_W="${E6_2_DEPTH_W:-1000}"
@@ -114,7 +116,7 @@ echo "  输出盘可用: ${avail:-?}（本段约 30 档 × ~5 GB）"
     --stop-steps "$STEPS" --ckpt-every "$CKPT_EVERY" --batch "$BATCH" --resume "$RESUME" \
     --lr "$LR" --warmup "$WARM" --train-steps "$STEPS" --depth-w "$DEPTH_W" \
     --class-name src.commands.exp448_entry.DepthSupervisedTwoExpert \
-    --expect-opacity-bias 4.0 --expect-scale-bias -6.9 \
+ --expect-opacity-bias "$EXP_OP" --expect-scale-bias "$EXP_SC" \
     || die "yaml 生成 / 01g 失败"
 echo "## 0b. 🔴 12d 自检"
 (cd "$REPO_2X" && "$PY2X" "$FS/12d_register_depth_supervision_model.py" --repo "$REPO_2X" --cfg "$YAML") \

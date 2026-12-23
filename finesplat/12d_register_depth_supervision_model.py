@@ -55,9 +55,11 @@ def _load_file(name: str, path: str):
 
 
 def recover_dist_map(xyz: torch.Tensor, i_c2w: torch.Tensor, h: int, w: int) -> torch.Tensor:
-    """从高斯中心反推逐输入像素的沿射线距离 dist，返回 (B, V, H, W)。
+    """从高斯中心反推逐输入 cell 的沿射线距离 dist，返回 (B, V, H, W)。
 
     xyz 形状 (B, V·H·W, 3)，N 维排列为 (v, y, x)（model.py:508-514 的 rearrange 顺序）。
+    这里的 H/W 是**高斯网格**的尺寸 = 图像尺寸 ÷ gaussian_stride（gpp64/stride 1 时等于图像尺寸；
+    gpp16/stride 2 时是 H/2 × W/2，一个高斯管 2×2 像素）。调用方负责把 GT 按 stride 降采样到同一网格。
     """
     b, n, _ = xyz.shape
     v = i_c2w.shape[1]
@@ -66,6 +68,19 @@ def recover_dist_map(xyz: torch.Tensor, i_c2w: torch.Tensor, h: int, w: int) -> 
     cam = i_c2w[:, :, :3, 3].to(xyz.dtype)                      # (B, V, 3) 光心
     rel = xyz.view(b, v, h, w, 3) - cam[:, :, None, None, :]
     return rel.norm(dim=-1)
+
+
+def downsample_gt_to_cells(gt: torch.Tensor, valid: torch.Tensor, stride: int):
+    """把逐像素 GT / valid 降到高斯网格：取每个 stride×stride cell 的**中心像素**（NEAREST）。
+
+    高斯 j 的射线起点在连续坐标 (j+0.5)·stride（model.py `_compute_offset_rays`，可学习偏移限制在 cell 内），
+    对应像素索引 j·stride + stride//2。stride=1 时原样返回（E6 全系口径不变）。
+    """
+    s = int(stride)
+    if s <= 1:
+        return gt, valid
+    o = s // 2
+    return gt[..., o::s, o::s], valid[..., o::s, o::s]
 
 
 def depth_supervision(dist_map, gt_depth, valid, max_dist):
@@ -181,10 +196,16 @@ def _make_depth_class(KC):
             # 与官方渲染/SH 同款：深度链路强制 fp32（外层若是 bf16 autocast，norm/abs 会被提升，这里显式关掉更稳）
             with torch.autocast(device_type="cuda", enabled=False):
                 gt = di["depth"].float()
+                valid = di["depth_valid"].float()
+                h, w = gt.shape[-2:]
+                # stride 感知（2026-12-23，E6-2 r0 从 E8-1 768²/gpp16 续训）：gpp16 下一个高斯管 2×2 像素，
+                # N = V·(H/2)·(W/2)，dist_map 与 GT 都要落到高斯网格上；gpp64 时 stride=1，行为与此前逐位相同。
+                _stride = int(getattr(self.appearance_expert, "gaussian_stride", 1) or 1)
+                gt, valid = downsample_gt_to_cells(gt, valid, _stride)
                 h, w = gt.shape[-2:]
                 dist_map = recover_dist_map(gaussians.xyz, cameras.pred_i_c2w, h, w)
                 loss, mae, delta1, n_valid = depth_supervision(
-                    dist_map, gt.squeeze(2), di["depth_valid"].float().squeeze(2), self.max_dist,
+                    dist_map, gt.squeeze(2), valid.squeeze(2), self.max_dist,
                 )
                 # 数据集按视角返回 scale_f（同一窗口内各视角同值）→ collate 后 (B,V)；取每样本第一个
                 sf = di["depth_scale_f"].float()
@@ -337,6 +358,18 @@ def _selfcheck(repo: str, cfg_path: str) -> int:
     print(f"  dist 反推误差 = {err:.2e}（应 ~1e-6）")
     if err > 1e-4:
         print("❌ dist 反推与 ray 数学不一致")
+        return 1
+
+    # ①b stride 降采样：gpp16（stride 2）时取 cell 中心像素；用像素索引当值，核对取到的是 2g+1
+    _gt = torch.arange(8).float()[None, None, None, :].expand(1, 1, 1, 8, 8).contiguous()
+    _vd = torch.ones_like(_gt)
+    _g2, _v2 = downsample_gt_to_cells(_gt, _vd, 2)
+    _ok = _g2.shape[-2:] == (4, 4) and bool((_g2[..., 0, :] == torch.tensor([1., 3., 5., 7.])).all())
+    _ok = _ok and _v2.shape == _g2.shape
+    _g1, _ = downsample_gt_to_cells(_gt, _vd, 1)
+    _ok = _ok and _g1.shape == _gt.shape and bool((_g1 == _gt).all())
+    print(f"  GT→cell 降采样（stride 2 取中心像素 2g+1；stride 1 原样）：{'✅' if _ok else '❌'}（当前模型 stride={stride}）")
+    if not _ok:
         return 1
 
     # ② depth loss：NaN / ≤0 像素无效，边缘外 1 个像素错 1.0

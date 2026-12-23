@@ -1083,6 +1083,22 @@ sbatch --export=ALL,E6_2_STAGE=B,E6_2_CKPTS=20000,40000,60000 canada_h100/73_e6_
 （A1 = `E6_2_STAGE=A`，A2 = `A2`），六源版 **E6-2-A3** 用默认目录 + `E6_2_STAGE=A3`（设置同 A，OUT_DIR `formal_A3_*`，
 B 段 `E6_2_B_FROM=A3`）。r0 的 B 段没有 UE，只作管线验证，不作产品判据。
 
+**r0 的实际规格（2026-12-23 峰哥定）**：先跑 **A2（depth-only）**，从 **E8-1-A1**（768²/p8/gpp16，
+`stage1_768b_p8g16_step_0050000.pt`）续训 60K，四源清单（DL3DV 用 `dl3dv_2k_fs_768`）。与默认脚本的差异全靠环境变量：
+
+```bash
+export E6_2_BASE=/data/sata/00950754/stage1_e6_2_r0
+export E6_2_CFG_SRC=$MC/finesplat/configs/stage1/exp768_p8_gpp16_e6_2_depth.yaml   # E8 配置 + 深度三键
+export E6_2_E3_CKPT=<E8-1-A1 的 stage1_768b_p8g16_step_0050000.pt 在 H100 的路径>   # 变量名沿用，含义是「起点 ckpt」
+# bias 断言须与起点谱系一致：若该 ckpt 来自 12-19 的 −2.0 起训，还要同时改 yaml 并 export：
+#   E6_2_EXPECT_OPACITY_BIAS=-2.0 E6_2_EXPECT_SCALE_BIAS=-6.9
+export E6_2_RES=768                                                                  # 73 号诊断分辨率
+# 之后：70 号 → 71 号 E6_2_STAGE=A2 → 72 号 E6_2_STAGE=A2 → 73 号 E6_2_STAGE=A2
+```
+
+12d 已做成 stride 感知（gpp16 下 GT 按 2×2 cell 中心降采样），自检含该用例；768² 下 `DEPTH_W` 的梯度比
+由 71 号冒烟重新打印，正式值按 §1.8 的口径确认。
+
 - 🔴 `E6_2_STAGE=A|A2|A3|B` 必填：决定清单 / lr（A 系 1e-5、B 5e-6）/ warmup（2000 / 1000）/ 起点与 OUT_DIR。
   B 段默认要求 A 段 `run_status_formal.txt` 里 `finished=1`，用中间档要显式 `E6_2_INIT_CKPT`。
 - 🔴 深度补丁缺标记时 70/71/72 直接拒跑：`data.depth_mode=on` 在没补丁的仓里会**静默回退 off**，

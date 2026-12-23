@@ -24,6 +24,9 @@ BASE="${E6_2_BASE:-/data/sata/00950754/stage1_e6_2}"
 REPO_2X="${E6_2_REPO_2X:-/data/00950754/repos/2Xplat_e8}"
 PY2X="${E6_2_PY:-/data/00950754/envs/twoxplat/bin/python}"
 CFG_SRC="${E6_2_CFG_SRC:-$FS/configs/stage1/exp448_p8_gpp64_depth_supervision.yaml}"
+# bias 断言必须与起点 ckpt 谱系一致（E8 文档 §12）：r0 从 E8-1-A1 续训时按其训练值设置
+EXP_OP="${E6_2_EXPECT_OPACITY_BIAS:-4.0}"
+EXP_SC="${E6_2_EXPECT_SCALE_BIAS:--6.9}"
 API_KEYS="${E6_2_API_KEYS:-$REPO_2X/src/configs/api_keys.yaml}"
 STEPS="${E6_2_STAGE_STEPS:-60000}"          # 每段步数 = horizon = stop
 : "${E6_2_E3_CKPT:?❌ 请设置 E6_2_E3_CKPT（E3 C80K 权重，gpp64 原始 ckpt）}"
@@ -79,7 +82,7 @@ gen() {  # gen <stage> <list> <lr> <warmup>
         --ckpt-dir "$BASE/gate/ckpt_${st}" --api-keys "$API_KEYS" \
         --stop-steps "$STEPS" --ckpt-every 2000 --batch 1 --resume 0 \
         --lr "$lr" --warmup "$warm" --train-steps "$STEPS" --depth-w 1000 \
-        --class-name "$CLASS" --expect-opacity-bias 4.0 --expect-scale-bias -6.9 \
+ --class-name "$CLASS" --expect-opacity-bias "$EXP_OP" --expect-scale-bias "$EXP_SC" \
         || die "13b / 01g 未过（段 $st）"
     ok "段 $st 门用 yaml + 01g：$dst"
 }
