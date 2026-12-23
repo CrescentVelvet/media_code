@@ -1105,7 +1105,7 @@ export E6_2_RES=768                                                             
 | # | 做什么 | 命令 | 看什么 |
 |---|---|---|---|
 | 1 | 补丁 / VGG / env 核对（含 random-view） | `bash canada_h100/60_e8_prepare.sh` | 9 个补丁全部「已打过」；缺 random-view 说明仓还没打新补丁 |
-| 2 | **开训前自检**（1 卡） | `sbatch --export=ALL[,E6_2_E3_CKPT=<起点 ckpt>] canada_h100/74_e6_2_selfcheck_job.bash` | 12d 自检过；`depth_only=off` 的护栏按预期拒绝；给了起点 ckpt 就有 step-0 的 dist / opacity 基线 json（A2 对照用） |
+| 2 | **开训前自检**（1 卡） | `sbatch --export=ALL[,E6_2_E3_CKPT=<起点 ckpt>] canada_h100/75_e6_2_selfcheck_job.bash` | 12d 自检过；`depth_only=off` 的护栏按预期拒绝；给了起点 ckpt 就有 step-0 的 dist / opacity 基线 json（A2 对照用） |
 | 3 | **纯 DL3DV 冒烟**（8 卡，现在就能跑） | `E6_2_DATA_LIST_A=<dl3dv_2k_fs_768 清单> E6_2_DATA_LIST_B=<同> sbatch --export=ALL,E6_2_STAGE=A2 canada_h100/71_e6_2_smoke_job.bash` | 768² 配置 + bias 断言 + 起点 ckpt 载入 + DDP + 显存峰值 + s/step + `depth_only=1`；此时深度路径没有有效像素，只验链路 |
 | 4 | **带深度的冒烟**（任一深度源转出 ≥20 个场景后） | 用 92 号把那 ≥20 个 json 拼成小清单，重复第 3 步 | 768² 下的梯度比日志（`ratio=`，w=1 口径）、`depth_mae_m` 是否下降、无 NaN——这才真正走到 stride 2 的深度路径 |
 | 5 | 已转场景的契约修补 | `python finesplat/93_fix_scene_json_keys.py --root <blendedmvs_fs> --random-view` / `--root <gobjaverse_fs>` | 首版转换器把 `scene_name` 写成 `scene`，此脚本幂等修补；跑完再执行第 4 步 |
@@ -1162,7 +1162,7 @@ export E6_2_RES=768                                                             
 | `71_e6_2_smoke_job.bash` | **E6-2 冒烟**（8 卡 200 步，`E6_2_STAGE=A\|B`）：12d 自检硬门、s/step、显存、深度/RGB 梯度比 → `run_status_smoke.txt` |
 | `72_e6_2_formal_job.bash` | **E6-2 正式 60K / 段**（8 卡，`E6_2_STAGE=A\|B`，自动续提）；收尾 P1/P1b/P3 硬门 |
 | `73_e6_2_monitor_job.bash` | **E6-2 几何监控**（1 卡）：71 号 dist 直方图，闸门 1（A vs E3）/ 闸门 2（B 段回塌）共用 |
-| `74_e6_2_selfcheck_job.bash` | **E6-2 开训前自检**（1 卡，不依赖训练清单）：60 号补丁核对 → 12d 自检 → A2 护栏（depth_only 关着必须拒绝）→ 可选起点 ckpt 基线诊断 |
+| `75_e6_2_selfcheck_job.bash` | **E6-2 开训前自检**（1 卡，不依赖训练清单）：60 号补丁核对 → 12d 自检 → A2 护栏（depth_only 关着必须拒绝）→ 可选起点 ckpt 基线诊断 |
 | `15_download_bedlam.py` | H100 上直接下 BEDLAM 数据集（同 14 号的断点续传框架）                              |
 | `server_precheck.sh`   | 登录节点只读预检（连接 / 配额 / 工具）                                              |
 | `STORAGE.md`           | 存储策略详解                                                           |

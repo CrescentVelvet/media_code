@@ -9,7 +9,7 @@
 #SBATCH --time=00:30:00
 #SBATCH --output=/data/sata/00950754/stage1_e6_2_r0/logs/selfcheck_%j.out
 
-# 74 号：E6-2 **开训前自检**（1 卡，<30 分钟）——数据转换期间就能跑，不依赖训练清单。
+# 75 号：E6-2 **开训前自检**（1 卡，<30 分钟）——数据转换期间就能跑，不依赖训练清单。
 #   ① 60 号：2Xplat 补丁幂等复核（含 random-view）+ VGG19 + env import
 #   ② 12d 自检（r0 配置）：静态等价 / ray 数学 / GT→cell 降采样 / NaN 掩码
 #   ③ A2 护栏：DEPTH_ONLY=1 + depth_mode=off 必须被拒绝；DEPTH_ONLY=1 + 原配置必须通过
@@ -28,7 +28,7 @@ RES="${E6_2_RES:-768}"
 mkdir -p "$BASE/logs" "$BASE/selfcheck"
 ok() { echo "  ✅ $*"; }
 die() { echo "❌ SELFCHECK_FAIL: $*"; exit 1; }
-echo "🚀 [74] E6-2 开训前自检 $(date -Is)  job=${SLURM_JOB_ID:-manual}"
+echo "🚀 [75] E6-2 开训前自检 $(date -Is)  job=${SLURM_JOB_ID:-manual}"
 echo "  HEAD   : $(git -C "$MC" rev-parse HEAD 2>/dev/null || echo FAILED)"
 echo "  CFG    : $CFG_SRC"; echo "  REPO   : $REPO_2X"
 [ -f "$CFG_SRC" ] || die "缺 $CFG_SRC"
