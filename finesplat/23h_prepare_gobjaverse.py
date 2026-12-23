@@ -135,7 +135,8 @@ def convert_object(obj_view_dir: str, out_root: str, bg_paths, erode_px: int, rn
     if len(frames) < 2:
         return {"object": oid, "status": "skip", "reason": "可用视角不足", "frames": len(frames), "warn": "; ".join(warns)[:300]}
     with open(os.path.join(od, "opencv_cameras.json"), "w", encoding="utf-8") as f:
-        json.dump({"scene": oid, "frames": frames}, f, indent=1)
+        # 加载器读 data_json["scene_name"]（与 81 号契约一致；此前写成 "scene" 会在首样本 KeyError）。
+        json.dump({"scene_name": oid, "frames": frames}, f, indent=1)
     return {"object": oid, "status": "ok" if not warns else "warn", "frames": len(frames),
             "valid_frac": float(np.mean(vfr)), "depth_p50": float(np.median(p50)) if p50 else float("nan"),
             "warn": "; ".join(warns)[:300]}

@@ -1079,7 +1079,11 @@ sbatch --export=ALL,E6_2_STAGE=B,E6_2_CKPTS=20000,40000,60000 canada_h100/73_e6_
 
 ### 要点与坑
 
-- 🔴 `E6_2_STAGE=A|B` 必填：决定清单 / lr（A 1e-5、B 5e-6）/ warmup（2000 / 1000）/ 起点与 OUT_DIR。
+**分轮**（2026-12-23）：四源先行版 **r0** 用 `E6_2_BASE=/data/sata/00950754/stage1_e6_2_r0` 隔离整轮产物
+（A1 = `E6_2_STAGE=A`，A2 = `A2`），六源版 **E6-2-A3** 用默认目录 + `E6_2_STAGE=A3`（设置同 A，OUT_DIR `formal_A3_*`，
+B 段 `E6_2_B_FROM=A3`）。r0 的 B 段没有 UE，只作管线验证，不作产品判据。
+
+- 🔴 `E6_2_STAGE=A|A2|A3|B` 必填：决定清单 / lr（A 系 1e-5、B 5e-6）/ warmup（2000 / 1000）/ 起点与 OUT_DIR。
   B 段默认要求 A 段 `run_status_formal.txt` 里 `finished=1`，用中间档要显式 `E6_2_INIT_CKPT`。
 - 🔴 深度补丁缺标记时 70/71/72 直接拒跑：`data.depth_mode=on` 在没补丁的仓里会**静默回退 off**，
   训练看似正常但深度 loss 永不生效（E6 §13 2026-12-17 P0）。

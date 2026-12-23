@@ -1,0 +1,31 @@
+diff --git a/src/datasets/dynamic_dataset.py b/src/datasets/dynamic_dataset.py
+--- a/src/datasets/dynamic_dataset.py
++++ b/src/datasets/dynamic_dataset.py
+@@ -258,5 +258,16 @@ class DynamicInputDataset(BaseDataset):
+             min_dist = int(_wmin) if _wmin is not None else min_dist
+             max_dist = int(_wmax) if _wmax is not None else max_dist
++        # [exp448-random-view] E6-2 §1.4 ⑤（2026-12-23）：无序视角数据（BlendedMVS 等 COLMAP 场景）
++        # 没有「帧距」概念，按视频窗口取候选会取空或被窗口长度断言拦下（场景常只有 20–60 张图）。
++        # **场景级开关**：opencv_cameras.json 顶层 "frame_window_mode": "random"（转换器写入），
++        # 同一清单里可与视频场景混训；缺键 = video（原行为，E3/E5/E7/E8 不受影响）。
++        # random 时：把窗口参数设成「刚好够选」以通过下面的断言，候选在 _pick_frame_window 之后
++        # 整体替换为全部帧，其余（target/input 选择、排序、深度）不变。
++        _window_mode = str(data_json.get("frame_window_mode", "video")).lower()
++        if _window_mode == "random":
++            _need = (max(num_views_to_input, num_views_to_target) if target_has_input
++                     else num_views_to_input + num_views_to_target)
++            min_dist = max_dist = _need
+         min_dist = min(min_dist, len(frames) - 1)
+         max_dist = min(max_dist, len(frames) - 1)
+         assert min_dist <= max_dist
+@@ -270,6 +283,10 @@ class DynamicInputDataset(BaseDataset):
+
+         candidate_indices = _pick_frame_window(len(frames), min_dist, max_dist)
+ 
++        if _window_mode == "random":
++            # 候选 = 全部帧；下方 _select_target_frames / _select_input_frames 按既有类型（random / uniform）选。
++            candidate_indices = list(range(len(frames)))
++
+         target_frame_idx = sorted(_select_target_frames(
+             candidate_indices, target_select_type, num_views_to_target, uniform_every,
+         ))

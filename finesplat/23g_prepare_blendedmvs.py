@@ -136,7 +136,9 @@ def convert_scene(scene_dir: str, out_root: str, erode_px: int) -> dict:
             "w2c": w2c.tolist(),
         })
     with open(os.path.join(od, "opencv_cameras.json"), "w", encoding="utf-8") as f:
-        json.dump({"scene": sid, "frames": frames}, f, indent=1)
+        # 加载器读 data_json["scene_name"]（与 81 号契约一致；此前写成 "scene" 会在首样本 KeyError）。
+        # frame_window_mode=random：无序视角场景级开关，2Xplat 补丁 [exp448-random-view] 读取。
+        json.dump({"scene_name": sid, "frame_window_mode": "random", "frames": frames}, f, indent=1)
     C = np.array(centers)
     # d_n 粗估：深度中位 / 全帧两两最大距离。82 号按真实 10 输入窗口重算为准。
     baseline = float(np.max(np.linalg.norm(C[:, None] - C[None], axis=-1))) if len(C) > 1 else float("nan")

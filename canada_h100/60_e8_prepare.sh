@@ -75,6 +75,8 @@ apply_patch 2xplat_exp448_depth_erosion2.patch \
     "src/datasets/dynamic_dataset.py" "[exp448-depth-erosion2] E6 §3.2 第 4 条修订"
 apply_patch 2xplat_exp448_window_cfg.patch \
     "src/datasets/dynamic_dataset.py" "[exp448-window] E6 §3.3 退路"
+apply_patch 2xplat_exp448_random_view.patch \
+    "src/datasets/dynamic_dataset.py" "[exp448-random-view] E6-2 §1.4 ⑤"
 apply_patch 2xplat_exp448_nan_guard.patch \
     "src/commands/train.py" "[exp448-nan] 2026-12-11 审查项 1" \
     "src/commands/train.py" "if not (math.isfinite(grad_norm)" \

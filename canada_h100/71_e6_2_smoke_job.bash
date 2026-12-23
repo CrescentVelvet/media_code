@@ -49,13 +49,13 @@ warn() { echo "  ⚠️  $*"; }
 die()  { echo "❌ SMOKE_FAIL: $*"; exit 1; }
 
 case "$E6_2_STAGE" in
-    A) LIST="$E6_2_DATA_LIST_A"; LR=1e-5; WARM=2000; INIT="${E6_2_INIT_CKPT:-$E6_2_E3_CKPT}" ;;
+    A|A3) LIST="$E6_2_DATA_LIST_A"; LR=1e-5; WARM=2000; INIT="${E6_2_INIT_CKPT:-$E6_2_E3_CKPT}" ;;   # A3 = 六源版 A 段，设置同 A，仅 OUT_DIR 区分
     A2) LIST="$E6_2_DATA_LIST_A"; LR=1e-5; WARM=2000; INIT="${E6_2_INIT_CKPT:-$E6_2_E3_CKPT}"
         export HISI_B200_DEPTH_ONLY=1
         echo "🧪 [E6-2-A2] depth-only 对照臂：RGB / perceptual / opacity 正则不进总损失" ;;
     B) LIST="$E6_2_DATA_LIST_B"; LR=5e-6; WARM=1000
        INIT="${E6_2_INIT_CKPT:-$(ls -1 "$BASE"/formal_A_8gpu_b*/ckpt_formal/ckpt_*.pt 2>/dev/null | sort | tail -1)}" ;;
-    *) die "E6_2_STAGE 只能是 A / A2 / B（当前 '$E6_2_STAGE'）" ;;
+    *) die "E6_2_STAGE 只能是 A / A2 / A3 / B（当前 '$E6_2_STAGE'）" ;;
 esac
 [ "$E6_2_STAGE" = "A2" ] || unset HISI_B200_DEPTH_ONLY   # 防止从 A2 作业 --export=ALL 继承到 A / B 冒烟
 

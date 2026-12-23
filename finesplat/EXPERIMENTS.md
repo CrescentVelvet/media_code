@@ -17,6 +17,10 @@
 | **E6-2** | 分两段训练 + 多数据集（v3）：A 段几何 → B 段产品域外观 | `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md` | A 段 60K：Hypersim 25 / UE 20 / G-Objaverse 15 / BlendedMVS 10 / WildRGB-D 10 / DL3DV 20（深度样本 80%，按深度质量加权；1e-5）→ B 段 60K：DL3DV 70 / UE 15 / 深度锚 15%（深度样本 30%；5e-6）；不做混训对照；两道闸门（A 段 A20/40/60K 趋势、B 段 71 号 dist 直方图）；Chamfer / V1 由 5K 冒烟决定 | 🟨 方案 v3，待跑（蓝区 H100 薄壳 70–73 号就绪；数据准备中：G-Objaverse / WildRGB-D 未下载、UE depths 待传、ScanNet++ 审核中、BlendedMVS 待转） |
 | **E6-3** | 3D 最近邻（Chamfer）匹配 | 同上 §1.6 + 附录 A（原独立文档已删除） | L1-Chamfer，去掩码，邻域 + 全局候选；不单独做 120K 消融——200 步梯度标定 + 5K 步 pixel L1 vs Chamfer 四项判据决定是否直接启用；A 段前 2K 步保留 pixel L1 | 🔁 并入 E6-2，由 5K 冒烟决定是否启用 |
 | **E6-2-A2** | E6-2 A 段对照臂：depth-only（关 RGB / perceptual / opacity 正则） | 同上 §1.5 决策记录 | 与 A1 同清单 / lr / 起点 / DEPTH_W=1000，唯一变量 `HISI_B200_DEPTH_ONLY=1`；A-60K 判据：深度源几何不劣于 A1 且 DL3DV 一致性不明显更差 → 才跑 B2（`E6_2_B_FROM=A2`） | 🟨 对照臂，待跑（71/72 号 `E6_2_STAGE=A2`） |
+| **E6-2-A3** | 六源完整配比版 A 段（UE + WildRGB-D 到位后） | 同上 §1.1 | Hypersim 25 / UE 20 / G-Objaverse 15 / BlendedMVS 10 / WildRGB-D 10 / DL3DV 20，深度样本 80%；设置同 A，OUT_DIR `formal_A3_*` | ⬜ 等数据（UE depths、WildRGB-D） |
+
+> 分轮（2026-12-23）：四源先行版 **r0** = E6-2-A1 / A2（Hypersim 35.7 / G-Objaverse 21.4 / BlendedMVS 14.3 / DL3DV 28.6，深度 71%，
+> `E6_2_BASE=…/stage1_e6_2_r0`），定位为管线验证 + 闸门 1 几何信号 + A1/A2 对照，B 段无 UE、不作产品判据；六源版为 A3。
 | E7 | 随机背景 + alpha_dense_loss | `ABLATION_448_P8_GPP64_ALPHA_BG.md` | 训练期随机背景 + alpha 饱和先验，E3 C80K 续训 80K | ✅ 已跑并分析，六方 PPT（2026-12-21）；σ 分布见文档 §14 |
 | **E8-1-A1** | 768² / p8 / gpp16（gpp16 子实验的第一臂） | `ABLATION_768_P8_GPP16.md` | E3 C80K 续训（DL3DV-2K），黄区 B200，实际 bias −2.0 / scale_bias −6.9（§12）；存档 `…_E8-1-A1_6k` / `…_E8-1-A1_6k_20k` | ✅ 已跑 6K / 26K，五方 PPT（2026-12-21）；σ 分布见 §13 |
 | **E8-2** | 768² / p8 / gpp4（位置数同 E8-1，碎片减到 1/4） | `ABLATION_768_P8_GPP4.md` | 只变 gpp，bias / scale_bias / 步数沿用 E8-1 实际口径，26K 单段；验证每位置碎片数对活高斯比例的独立作用（原设想 gpp8 因完全平方数断言不可行） | 🟨 方案，待跑 |

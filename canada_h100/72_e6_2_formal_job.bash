@@ -14,6 +14,8 @@
 #   B 段：A 段 60K ckpt 暖启 → 产品域清单 + 30% 深度样本（UE 15% + 锚 15%），lr 5e-6 / warmup 1000，60K
 #   A2 段（对照臂 E6-2-A2，2026-12-23）：与 A 段同清单 / 同 lr / 同起点 / 同 DEPTH_W，唯一变量是
 #     HISI_B200_DEPTH_ONLY=1（RGB / perceptual / opacity 正则不进总损失）。B 段从 A2 起跑时用 E6_2_B_FROM=A2。
+#   A3 段（E6-2-A3，2026-12-23）：六源版 A 段，设置与 A 完全相同，只是清单不同；OUT_DIR formal_A3_*，
+#     与四源版（A / A2）分开。B 段从 A3 起跑时用 E6_2_B_FROM=A3。
 # 两段 horizon = stop = 60000（cosine 到段末归零），ckpt 每 2000 步（30 档 / 段）。
 #
 # 方案：finesplat/ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md §1.3 / §1.5 / §5
@@ -53,7 +55,7 @@ warn() { echo "  ⚠️  $*"; }
 die()  { echo "❌ FORMAL_FAIL: $*"; exit 1; }
 
 case "$E6_2_STAGE" in
-    A) LIST="$E6_2_DATA_LIST_A"; LR=1e-5; WARM=2000; INIT="${E6_2_INIT_CKPT:-$E6_2_E3_CKPT}" ;;
+    A|A3) LIST="$E6_2_DATA_LIST_A"; LR=1e-5; WARM=2000; INIT="${E6_2_INIT_CKPT:-$E6_2_E3_CKPT}" ;;
     A2) LIST="$E6_2_DATA_LIST_A"; LR=1e-5; WARM=2000; INIT="${E6_2_INIT_CKPT:-$E6_2_E3_CKPT}"
         export HISI_B200_DEPTH_ONLY=1
         echo "🧪 [E6-2-A2] depth-only 对照臂：RGB / perceptual / opacity 正则不进总损失，DEPTH_W 保持 1000" ;;
@@ -67,7 +69,7 @@ case "$E6_2_STAGE" in
        else
            INIT="$E6_2_INIT_CKPT"
        fi ;;
-    *) die "E6_2_STAGE 只能是 A / A2 / B（当前 '$E6_2_STAGE'）" ;;
+    *) die "E6_2_STAGE 只能是 A / A2 / A3 / B（当前 '$E6_2_STAGE'）" ;;
 esac
 [ "$E6_2_STAGE" = "A2" ] || unset HISI_B200_DEPTH_ONLY   # 防止从 A2 作业 --export=ALL 继承到 A / B
 

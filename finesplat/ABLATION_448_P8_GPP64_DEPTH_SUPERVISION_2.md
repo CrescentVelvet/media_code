@@ -97,7 +97,13 @@ B 段学外观，按**产品域**加权——DL3DV 为主，深度锚保几何�
   「收敛快」仍是预期不是实测，够不够由 §5 闸门 1 的**趋势判据**判定（A20/40/60K 三点），不引用 D40K。
 - **分源曝光**（步）：Hypersim 19.5K（A 15K + B 4.5K）、UE 21K（A 12K + B 9K）、G-Objaverse 9K、BlendedMVS 6K、
   WildRGB-D 10.5K（A 6K + B 4.5K）。
-- BlendedMVS 的无序视角采样未实现（§1.4 ⑤）时，A 段按 0% 跑，其 10% 并入 DL3DV（30%）。
+- BlendedMVS 的无序视角采样补丁已写（§1.4 ⑤，`2xplat_exp448_random_view.patch`，60/70 号已接入），本轮可用；
+  若 70 号门上报标记缺失，A 段临时按 0% 跑，其 10% 并入 DL3DV。
+- **分轮编号（2026-12-23 峰哥定）**：四源先行版（DL3DV / Hypersim / BlendedMVS / G-Objaverse，UE 与 WildRGB-D 未到位）
+  为 **r0**，臂编号 **E6-2-A1**（现方案）/ **E6-2-A2**（depth-only 对照），归一化配比 Hypersim 35.7 / G-Objaverse 21.4 /
+  BlendedMVS 14.3 / DL3DV 28.6，深度样本 71%，用 `E6_2_BASE=…/stage1_e6_2_r0` 隔离；六源完整配比版为 **E6-2-A3**
+  （`E6_2_STAGE=A3`，设置同 A，OUT_DIR `formal_A3_*`），数据齐后跑。r0 的定位是管线验证 + 闸门 1 几何信号 +
+  A1/A2 对照，B 段无 UE、不作产品判据。
 
 **「深度样本占比」要拆成两个指标**（2026-12-22，WorkBuddy 建议修正版）：「A 段深度样本 80%」把两件
 不同的事装进了一个数——深度监督的曝光量，与合成域的域代价。E6-1 的剂量关系（§7 原因 A）测的是**Hypersim 合成域
@@ -198,7 +204,7 @@ batch 波动，**ratio = 1e-4～4e-4**（几何均值 ≈2.3e-4）→ 取 w=1000
 | ② | 腐蚀在转换阶段做 | LiDAR 深度分辨率低（WildRGB-D 256×192【待核实】→ 448² NEAREST 放大 ≈1.75×），输出网格上的 1 px 单侧腐蚀不足 1 个 LiDAR 像素。转换时在 LiDAR 原分辨率上做单侧腐蚀 ≥1 px，与 `depth>0`、前景 mask 合成 valid 写入 npy | 加载器 `data.depth_erode_px` 是全局值，对 Hypersim 保持 1；LiDAR 源若也用 1，边缘混合像素基本没被剔除（E6 §11.2 的语义错配在 LiDAR 上更宽） |
 | ③ | valid 判据 | `depth>0 & isfinite & fg_mask（WildRGB-D）& gt<0.95·max_dist`；NaN 处理沿用 `nan_to_num` | 物体级场景的背景常超出 LiDAR 量程，深度不可靠；12d 已对 `gt<0.95·max_dist` 判无效 |
 | ④ | 噪声：先审计，不先筛（2026-12-22 改） | **转换后跑 LiDAR 噪声审计**（每类抽段）：hole 占比、mask 与深度一致性、**同一表面相邻帧深度的帧间重复误差**（噪声的直接量度，不依赖拟合假设）、平面残差直方图（只统计不筛选）。同时查发布包是否含 ARKit 逐像素置信度图（`ARDepthData.confidenceMap`）【待核实】——有则直接作 valid。审计通过前 A 段 WildRGB-D 20%（§1.1）。`DEPTH_W` 沿用 1000，冒烟按梯度范数复核 | 旧文「≈1% 距离可用」是未实测的估计。噪声不构成瓶颈的理由是**量级**而非归一化（2026-12-22 修正：按 valid 归一化只解决样本间量级，不消除样本内噪声）：E6-1 用精确 GT 训练 MAE 仍 0.1 m、测试 0.62 m，LiDAR 内部表面噪声 1–2 cm【待审计】比模型误差小 1–2 个数量级，L1 对离群不敏感；真正伤训练的是**边缘混合像素**，由 ② 的 LiDAR 原分辨率腐蚀处理。噪声是否拖慢学习由 §7.10 分源 MAE 直接检验。**不采纳**「局部平面拟合残差筛点」：残差大的除深度跳变外还有真实曲面与细结构（WildRGB-D 主体是瓶、杯），会误杀——与 E6 §11.2 双侧腐蚀删灯管是同类错误。**不采纳** AnySplat「只用置信度最高 30%」：那是给尺度未知的 VGGT 伪深度用的，米制 LiDAR 扔 70% 标签不划算 |
-| ⑤ | 视角采样 | BlendedMVS 为无序视角：补丁给 `_pick_frame_window` 加 random-view 模式（按清单标记）；WildRGB-D 单段帧数【待核实】，不足 40 帧的段按实际帧数取窗口 | 2Xplat 加载器默认按视频帧距 (40,75) 取窗口，对无序 / 短序列会取空 |
+| ⑤ | 视角采样 | **已实现**（2026-12-23）：`patches/2xplat_exp448_random_view.patch`，**场景级开关** `opencv_cameras.json` 顶层 `"frame_window_mode": "random"`（23g 写入；同一清单可与视频场景混训），加载器把候选替换为全部帧，其余 target/input 选择不变；缺键 = 原视频窗口。60 号幂等接入、70 号核对标记 `[exp448-random-view]`。WildRGB-D 单段帧数【待核实】，不足 40 帧的段仍按视频窗口处理（如需也标 random） | 2Xplat 加载器默认按视频帧距 (40,75) 取窗口，对无序 / 短序列会取空；开关放 yaml 会让混训清单里的视频场景一起变成随机采样，所以必须是场景级 |
 | ⑥ | 尺度验收 | 每个新深度源跑 82 号：d_n 分位与 `d_n<1` 占比。**d_n 只有一个定义**：`d_n = 深度 × scale_f = 深度 / max\|t_input\|`（输入基线归一化），模型 `dist` 也在同一归一化场景单位里，所以 `d_n = dist_n`；`÷500` 只用于反解 sigmoid 的 logit 位置（§1.8 表 C） | WildRGB-D 物体环绕：深度 1–2 m，输入基线【82 号实测——整段环绕时 `max\|t_input\|` 可能接近直径而非半径】→ d_n 预期 0.5–2，大概率落在 sigmoid 中段（优于 Hypersim）；ScanNet++ 室内与 Hypersim 同类。以实测为准 |
 | ⑦ | BlendedMVS 的尺度（2026-12-23 核实） | 深度 PFM 与相机同一场景坐标系但**非米制**（各场景 SfM 任意尺度）。转换时深度×scale_f 与位姿同口径归一化，**不做**中位数/MAD 重标；valid = `depth>0`；相机解析跳过 `extrinsic`/`intrinsic` 标签行，K 取 3 数行、外参取 4 数行的前三行（world→cam）。该源的 `depth_mae_m` 按基线单位报或从米制聚合中剔除 | E6 的损失是基线相对的：深度与位姿同乘常数 c，`d_n = 深度/max\|t\|` 不变，绝对单位在归一化里自然约掉。这与 E6 §11.3 否决的 scale-invariant（按中位数重标、各视角独立）不是一回事，没有丢任何相对信息。**米制不是 E6 的前提**：E6 所说「绝对尺度」的实际含义是「同一场景内跨视角一致」 |
 | ⑧ | G-Objaverse Human-Shape 的转换（2026-12-23 核实） | ① `_nd.exr` ch3 是 Blender Z pass（沿光轴 z），按 ① 转射线距离；② 相机 Blender→OpenCV：`R_c2w = [x, −y, −z]`（列），`t = origin`，`fx = fy = 256/tan(x_fov/2) ≈ 710`，`cx = cy = 256`，用 bbox 中心投影落在图像中心做对拍；③ 转换时从 DL3DV 随机抽帧 cover-resize 到 512² 按 alpha 合成背景（2026-12-23 峰哥定，23h 号实现，json 记 bg_path），valid = alpha>0 & depth>0；④ 读 EXR 需 `OPENCV_IO_ENABLE_OPENEXR=1`（环境无 OpenEXR 模块） | 尺度是规范化的（物体包围盒对角线 ≈1、相机距离 ≈1.7），**跨物体一致**，比 BlendedMVS 的逐场景尺度更整齐，同样直接可用。⚠️ 完整环绕的 10 输入视角 `max\|t\|` ≈ 直径 3.4，d_n≈0.45 落在 sigmoid 低斜率区（logit ≈ −6.1，与 Hypersim 中位 1.5 的 −5.8 相近），82 号分源验收；若学习偏慢，可把 10 个输入限制在部分弧线（target 仍可环绕）。性质：静态人形资产，非真人；底层 Objaverse 资产许可各异，保留物体 ID 以便署名 |
@@ -575,6 +581,7 @@ Hypersim 81；BlendedMVS = `23g_prepare_blendedmvs.py`（已写，待 3 场景�
 
 | 日期 | 改动 | 原因 |
 |---|---|---|
+| 2026-12-23（r0 / A3） | 分轮编号：四源先行版 r0 = A1/A2，六源版 = A3；§1.4 ⑤ 改为已实现（random-view 场景级补丁）；23g/23h 的 `scene_name` 键名修正 | 峰哥定：先训四源版，六源编号 A3；BlendedMVS 本轮打补丁。核补丁时发现 23g/23h 把契约键 `scene_name` 写成 `scene`（加载器首样本 KeyError），顺手修正；70 号加清单契约抽查 |
 | 2026-12-23（A2 对照臂） | §1.5 决策记录改为「不作主方案、立对照臂 E6-2-A2」，附设计（DEPTH_W 不重标、opacity 正则关、DL3DV 20% 空转、可证伪预测、分两步与判据）；12d 加 `HISI_B200_DEPTH_ONLY`；71 / 72 号加 A2 分支与 `E6_2_B_FROM` | 同事建议 A 段跑 depth-only 对照，峰哥确认。对照能把「B 段能否训回」从推测变成数据；为不干扰主方案，A2 只在 A 段判据通过时才跑 B2 |
 | 2026-12-23（权重口径） | §1.3 新增「两段的 loss 完全相同」表（l2 1.0 / perceptual 0.2 / lpips 0 / depth 1000 / 相机三项 0 / opacity ×0.001，逐项标两段同值）与 `DEPTH_W=1000` 标定来源段（ratio 1e-4～4e-4 → 深度梯度 ≈ RGB 的 0.1–0.4 倍，附两条读法提醒）；PPT 第 4 页同步加 loss 口径条 | 峰哥要求把「depth loss ×1000、相对 RGB 0.1–0.4 倍」写入 PPT 与方案。此前该信息只在 E6 主文档 §3.3 与本文件 §1.8 表 A，§1.3 两段配方表里没有，容易被读成「两段 loss 不同」或「深度权重是 RGB 的 1000 倍」 |
  §1.5 加决策记录「A 段只开深度 loss、关闭 RGB：不采纳」，四条理由 + 动机不成立 + 有约束版本的前提 | 峰哥问为何不考虑 A 段关 RGB。WorkBuddy 分析基本正确；codex 核对后修正一处：opacity 正则对 100% 的步无条件生效（`model.py:975`），不只是无深度的 20% 步；「B 段接不回来」标为推测 |

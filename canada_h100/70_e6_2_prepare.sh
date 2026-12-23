@@ -58,6 +58,7 @@ E8_REPO_2X="$REPO_2X" E8_PY="$PY2X" bash "$SCRIPT_DIR/60_e8_prepare.sh" || die "
 for _pair in \
     "src/datasets/dynamic_dataset.py|[exp448-depth] E6 深度监督：仅 data.depth_mode=on|深度加载" \
     "src/datasets/dynamic_dataset.py|[exp448-depth-erosion2] E6 §3.2 第 4 条修订|单侧腐蚀" \
+    "src/datasets/dynamic_dataset.py|[exp448-random-view] E6-2 §1.4 ⑤|无序视角采样（BlendedMVS）" \
     "src/commands/train.py|[exp448-depth] E6 深度监督三键透传|三键透传"; do
     _f="${_pair%%|*}"; _rest="${_pair#*|}"; _m="${_rest%%|*}"; _what="${_rest#*|}"
     grep -qF -- "$_m" "$REPO_2X/$_f" || die "2Xplat 仓缺 $_what 标记（$_f: $_m）—— depth_mode=on 会静默回退 off"
@@ -84,6 +85,36 @@ gen() {  # gen <stage> <list> <lr> <warmup>
 }
 gen A "$E6_2_DATA_LIST_A" 1e-5 2000
 gen B "$E6_2_DATA_LIST_B" 5e-6 1000
+
+# ── ③b 清单契约抽查（CPU）：每份清单抽 20 个 json，核 scene_name / frames / depth_path 与 npy 尺寸 ──
+#    背景：23g/23h 曾把 scene_name 写成 scene，加载器首样本即 KeyError；这类错误在门上拦最便宜。
+for _lst in "$E6_2_DATA_LIST_A" "$E6_2_DATA_LIST_B"; do
+    "$PY2X" - "$_lst" <<'PY' || die "清单契约抽查未过（$_lst）"
+import json, os, sys, random
+import numpy as np
+lst = sys.argv[1]
+rows = [l.strip() for l in open(lst, encoding="utf-8") if l.strip()]
+random.Random(777).shuffle(rows)
+bad, n_depth = [], 0
+for p in rows[:20]:
+    try:
+        d = json.load(open(p, encoding="utf-8"))
+        assert "scene_name" in d and d["frames"], "缺 scene_name / frames"
+        for fr in d["frames"][:3]:
+            assert os.path.isfile(fr["file_path"]), f"图不存在 {fr['file_path']}"
+            dp = fr.get("depth_path")
+            if dp:
+                n_depth += 1
+                a = np.load(dp, mmap_mode="r")
+                assert a.shape == (fr["h"], fr["w"]), f"npy {a.shape} != ({fr['h']},{fr['w']})"
+    except Exception as e:
+        bad.append((p, f"{type(e).__name__}: {e}"))
+for p, e in bad[:5]:
+    print(f"  ❌ {p}: {e}")
+assert not bad, f"{len(bad)}/20 个 json 不合契约"
+print(f"  ✅ {os.path.basename(lst)}：20 个 json 契约通过（含 {n_depth} 个深度 npy 尺寸核对）")
+PY
+done
 
 echo
 echo "🎉 70 号完成。下一步："
