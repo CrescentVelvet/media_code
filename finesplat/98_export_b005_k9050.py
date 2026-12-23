@@ -60,6 +60,8 @@ Q_CHUNK = int(os.environ.get("B005_QCHUNK", "256"))    # 注意力按 Query 分�
 # GPU 注意力模式（同事路线）：注意力不在 NPU 图里。每个块拆成 NPU pre（Norm+QKV+RoPE/PRoPE 变换）→ GPU Vulkan FA2 →
 # NPU post（输出投影+MLP）。公开版 omg 融不出 LmFlashAttentionFp16，手写注意力在 768² 下工作区 GB 级超 App 配额。
 GPU_ATTN = os.environ.get("B005_GPU_ATTN", "0") == "1"
+NATIVE_DPT_LN = os.environ.get("B005_DPT_NATIVE_LN", "1") == "1"
+RAY_ROWMAJOR = os.environ.get("B005_RAY_ROWMAJOR", "1") == "1"
 
 
 def _load(name: str):
@@ -596,7 +598,13 @@ class K9050Appearance(nn.Module):
         return (self._stage3(x, fxfycxcy, c2w, range(6, 8), strip_reg=True),)
 
     def _dpt_tokens(self, s, h, w, norm):
-        x = norm(s).permute(0, 2, 1).reshape(self.views, self.m.dim3 if s.shape[-1] == self.m.dim3 else s.shape[-1], h, w)
+        # DPT 的 norm1/2/3 用 opset-17 原生 LayerNormalization（同事清单第 1 条）：96 号的 FP16 安全写法把 LayerNorm 拆成
+        # 10 个碎算子，真机 [1,9216,256] 一次 454 ms，原生 LayerNormV4 只要 57 ms（108 号探针）。Transformer 块里的 LN
+        # 输入幅值到 ±1300，仍保留 FP16 安全写法；DPT 这几处数值由整链 cos 把关
+        if NATIVE_DPT_LN:
+            x = F.layer_norm(s, norm.normalized_shape, norm.weight, norm.bias, norm.eps).permute(0, 2, 1).reshape(self.views, self.m.dim3 if s.shape[-1] == self.m.dim3 else s.shape[-1], h, w)
+        else:
+            x = norm(s).permute(0, 2, 1).reshape(self.views, self.m.dim3 if s.shape[-1] == self.m.dim3 else s.shape[-1], h, w)
         return self.m.dpt_head._apply_pos_embed(x, self.w, self.h)
 
     def p4_dpt_a(self, s2, s3):
@@ -622,7 +630,13 @@ class K9050Appearance(nn.Module):
         out = d.scratch.output_conv1(out)
         out = d._apply_pos_embed(out, W, H)
         out = out.permute(0, 2, 3, 1).reshape(V, h1 * h1, m.dim3)  # "b c h w -> b (h w) c"
-        g_out = m.gaussian_decoder(out)
+        dec = m.gaussian_decoder
+        if NATIVE_DPT_LN and isinstance(dec[0], nn.LayerNorm):
+            # decoder 开头的 LayerNorm 同样走原生算子（真机 92 → 45 ms）
+            out = F.layer_norm(out, dec[0].normalized_shape, dec[0].weight, dec[0].bias, dec[0].eps)
+            g_out = dec[1:](out)
+        else:
+            g_out = dec(out)
         gs = ae.gaussian_side
         ph, pw, dd = gs, gs, g_out.shape[-1] // (gs * gs)
         g_out = g_out.reshape(V * h1, h1, ph, pw * dd).transpose(1, 2).reshape(V * h1 * ph, h1, pw * dd)
@@ -634,14 +648,26 @@ class K9050Appearance(nn.Module):
         iy = self.giy.reshape(V, gh * gw)
         rx = ((ix + off_px[..., 0] - fxfycxcy[:, 2:3]) / fxfycxcy[:, 0:1])[..., None]
         ry = ((iy + off_px[..., 1] - fxfycxcy[:, 3:4]) / fxfycxcy[:, 1:2])[..., None]
-        # 不用 Concat 拼射线（真机 executor_concat_nd 报 0x56060020），也不用 bmm：
-        # 直接按列展开 R @ [x,y,1]ᵀ = x·R[:,0] + y·R[:,1] + R[:,2]，全是运行时张量的 Mul+Add
         R = c2w[:, None, :3, :3]                                                  # [V,1,3,3]
-        # 注：[V,N,1,1] × [V,1,3,1] 是双广播，ascendC 不支持 → 这两个 Mul 落 CPU；试过把 R 用 expand 展开到每个 token，
-        # 结果 expand 本身变 BroadcastTo 落 CPU 且 p5 更慢（1.72→2.06 s），故保留原写法
-        ray_d = rx[..., None] * R[:, :, :, 0:1] + ry[..., None] * R[:, :, :, 1:2] + R[:, :, :, 2:3]  # [V,N,3,1]
-        ray_d = l2_normalize(ray_d.squeeze(-1), dim=-1)
-        ray_o = c2w[:, None, :3, 3].repeat(1, gh * gw, 1)
+        if RAY_ROWMAJOR:
+            # 行主序写法：逐元素运算全部落在 [V,3,N] 的长行上（NPU 向量核不擅长 [V,N,3] 这种内维=3 的布局），
+            # 射线方向用 BatchMatMul R[V,3,3] @ [rx,ry,1][V,3,N]；旋转矩阵正交，模长不变 → 归一化提前到 MatMul 前（长行上的 Sqrt/Div）
+            r0 = (ix + 0.5 * ae.gaussian_stride * tanh_(off[..., 0]) - fxfycxcy[:, 2:3]) / fxfycxcy[:, 0:1]   # [V,N]
+            r1 = (iy + 0.5 * ae.gaussian_stride * tanh_(off[..., 1]) - fxfycxcy[:, 3:4]) / fxfycxcy[:, 1:2]
+            nrm = torch.sqrt(r0 * r0 + r1 * r1 + 1.0)
+            # stack → Concat 在 omg 里没有 NPU 转换，这一段（及后面的 MatMul）落 CPU 子图；试过改成 R 三列 Tile 成 [V,3,N] 做单侧广播，
+            # NPU 上 RunSync rc=1（N=147456 的 Tile 跑不起来），故保留 stack 写法（整链实测 p5 9.2 → 7.7 s）
+            uv = torch.stack([r0 / nrm, r1 / nrm, 1.0 / nrm], dim=1)           # [V,3,N]
+            ray_d = torch.matmul(R[:, 0], uv).transpose(1, 2)                   # [V,N,3]
+            ray_o = c2w[:, None, :3, 3].repeat(1, gh * gw, 1)
+        else:
+            # 不用 Concat 拼射线（真机 executor_concat_nd 报 0x56060020），也不用 bmm：
+            # 直接按列展开 R @ [x,y,1]ᵀ = x·R[:,0] + y·R[:,1] + R[:,2]，全是运行时张量的 Mul+Add
+            # 注：[V,N,1,1] × [V,1,3,1] 是双广播，ascendC 不支持 → 这两个 Mul 落 CPU；试过把 R 用 expand 展开到每个 token，
+            # 结果 expand 本身变 BroadcastTo 落 CPU 且 p5 更慢（1.72→2.06 s），故保留原写法
+            ray_d = rx[..., None] * R[:, :, :, 0:1] + ry[..., None] * R[:, :, :, 1:2] + R[:, :, :, 2:3]  # [V,N,3,1]
+            ray_d = l2_normalize(ray_d.squeeze(-1), dim=-1)
+            ray_o = c2w[:, None, :3, 3].repeat(1, gh * gw, 1)
         scale = (scale + ae.scale_bias).clamp_max(ae.scale_max)
         opa = opa + torch.tensor([ae.opacity_bias], device=g_out.device, dtype=g_out.dtype)
         xyz = depth.sigmoid() * ae.max_dist * ray_d + ray_o
