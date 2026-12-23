@@ -291,7 +291,8 @@ def _selfcheck(repo: str, cfg_path: str) -> int:
     cfg = OmegaConf.load(cfg_path)
     cfg.data.resize_h = cfg.data.resize_w = 448
     cfg.model.patch_size = 8
-    cfg.model.gaussians_per_patch = 64
+    # 2026-12-23：不再把 gpp 强制成 64——那会让 stride 2（gpp16，E8-1 / E6-2 r0）的整合路径永远走不到。
+    # 自检用配置里的 gpp 构造，整合用例按真实 stride 跑；448² 下 gpp16 比 gpp64 更省。
     dotted = register(repo, verbose=True)
     Model = sys.modules[ENTRY_MODULE].DepthSupervisedTwoExpert
     m = Model(cfg)
