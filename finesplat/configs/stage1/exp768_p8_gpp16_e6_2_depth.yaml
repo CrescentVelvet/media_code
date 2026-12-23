@@ -3,10 +3,10 @@
 # 2026-12-23 由 exp768_p8_gpp16_2xplat.yaml 派生（E8 配置原样保留），只加 E6 深度监督三键：
 #   data.depth_mode: on / data.depth_erode_px: 1 / training.depth_loss_weight（冒烟起点 1.0，正式 1000 由 13b --depth-w 覆写）。
 # 与 E6 的 448/gpp64 配置相比：stride 2 → 一个高斯管 2×2 像素，12d 按 cell 中心降采样 GT（stride 感知，2026-12-23）。
-# 🔴 bias 必须与起点 ckpt 的训练谱系一致（E8 文档 §12：不得在已有 ckpt 上改 opacity_bias 续训）：
-#   `stage1_768b_p8g16_step_0050000.pt` 的谱系值以峰哥确认为准——若来自 12-19 的 −2.0 起训，则 opacity_bias 须改 −2.0、
-#   scale_bias −6.9；若是 +4.0 正式跑则保持本文件（+4.0 / −5.5137）。71/72 号用 E6_2_EXPECT_OPACITY_BIAS /
-#   E6_2_EXPECT_SCALE_BIAS 断言，两者必须与此处一致。
+# 🔴 bias 已按起点谱系定稿（2026-12-23 峰哥确认）：E8-1-A1 = 2026-12-19 黄区起训，scale_bias −6.9 / opacity_bias −2.0
+#   （偏离 E8 §1.1 设计，但谱系永久绑定，E8 §12：不得在已有 ckpt 上改回 +4 续训）。本文件 model 段已改为
+#   −6.9 / −2.0（与下方 E8 原注释的 +4.0 / −5.5137 不同，以本段为准）。71/72 号断言须设
+#   E6_2_EXPECT_OPACITY_BIAS=-2.0 E6_2_EXPECT_SCALE_BIAS=-6.9。
 #
 # ↓↓↓ 以下为 E8 原注释（保留作出处） ↓↓↓
 # 768² / patch=8 / gpp=16 / 10 视角 —— E8：E3 C80K 续训 120K（DL3DV-2K），**2Xplat 入口**
@@ -73,9 +73,9 @@ model:
     opacity_degree: 0
     near_plane: 0.01
     far_plane: 1000000.0
-    scale_bias: -5.5137
+    scale_bias: -6.9            # [E6-2 r0] 起点谱系值（E8-1-A1 实际训练用 −6.9，非 E8 设计的 −5.5137）
     scale_max: -1.2
-    opacity_bias: 4.0
+    opacity_bias: -2.0          # [E6-2 r0] 起点谱系值（E8-1-A1 实际训练用 −2.0，非 E3/E6 的 +4.0）
     align_to_pixel: true
     max_dist: 500.0
 

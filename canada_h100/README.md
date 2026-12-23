@@ -1090,8 +1090,9 @@ B 段 `E6_2_B_FROM=A3`）。r0 的 B 段没有 UE，只作管线验证，不作�
 export E6_2_BASE=/data/sata/00950754/stage1_e6_2_r0
 export E6_2_CFG_SRC=$MC/finesplat/configs/stage1/exp768_p8_gpp16_e6_2_depth.yaml   # E8 配置 + 深度三键
 export E6_2_E3_CKPT=<E8-1-A1 的 stage1_768b_p8g16_step_0050000.pt 在 H100 的路径>   # 变量名沿用，含义是「起点 ckpt」
-# bias 断言须与起点谱系一致：若该 ckpt 来自 12-19 的 −2.0 起训，还要同时改 yaml 并 export：
-#   E6_2_EXPECT_OPACITY_BIAS=-2.0 E6_2_EXPECT_SCALE_BIAS=-6.9
+# bias 断言与起点谱系一致（E8-1-A1 = 12-19 黄区起训：scale −6.9 / opacity −2.0，yaml 已按此定稿）
+export E6_2_EXPECT_OPACITY_BIAS=-2.0
+export E6_2_EXPECT_SCALE_BIAS=-6.9
 export E6_2_RES=768                                                                  # 73 号诊断分辨率
 # 之后：70 号 → 71 号 E6_2_STAGE=A2 → 72 号 E6_2_STAGE=A2 → 73 号 E6_2_STAGE=A2
 ```
