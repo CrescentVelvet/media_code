@@ -29,11 +29,16 @@ B005_OMC_DIR="${B005_OMC_DIR:-$HOME/b005_omc_parts}"
 B005_APP_DIR="${B005_APP_DIR:-/mnt/c/code/LoopGS-BA-ondevice-harmonyos}"
 B005_OMG_ENV="${B005_OMG_ENV:-$B005_APP_DIR/tools/omc_toolchain/omg_env.sh}"
 B005_SUFFIX="${B005_SUFFIX:-$([ "$B005_DISABLE_PROPE" = "1" ] && echo _rope || echo _prope)}"
+[ "${B005_GPU_ATTN:-0}" = "1" ] && B005_SUFFIX="${B005_SUFFIX}_gpu"
 export TWOXPLAT_REPO="${TWOXPLAT_REPO:-/mnt/c/code/2Xplat}"
 
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
 # ≥384² 时 stage2 拆成 p1a/p1b/p1c（与 98 号一致）
-if [ "${B005_RES:-256}" -ge 384 ]; then PARTS="p0_tok_s1_v1 p1a_s2 p1b_s2 p1c_s2 p1d_s2 p2_s3a p3_s3b p3b_s3c p3c_s3d p4_dpt_a_v1 p5_dpt_b_v1";
+if [ "${B005_GPU_ATTN:-0}" = "1" ]; then
+  # GPU 注意力模式（98 号 part_specs_gpu）：各段不含注意力，名字带 g_
+  # stage1 2 块、stage2 4 块、stage3 8 块（与 98 号 part_specs_gpu 一致：首块 pre0，中间每块一个 mid，末块 end）
+  PARTS="g_s1_tok g_s1_pre0 g_s1_mid1 g_s1_end g_s2_pre0 g_s2_mid1 g_s2_mid2 g_s2_mid3 g_s2_end g_s3_pre0 g_s3_mid1 g_s3_mid2 g_s3_mid3 g_s3_mid4 g_s3_mid5 g_s3_mid6 g_s3_mid7 g_s3_end p4_dpt_a_v1 p5_dpt_b_v1"
+elif [ "${B005_RES:-256}" -ge 384 ]; then PARTS="p0_tok_s1_v1 p1a_s2 p1b_s2 p1c_s2 p1d_s2 p2_s3a p3_s3b p3b_s3c p3c_s3d p4_dpt_a_v1 p5_dpt_b_v1";
 else PARTS="p0_tok_s1_v1 p1_s2 p2_s3a p3_s3b p3b_s3c p3c_s3d p4_dpt_a_v1 p5_dpt_b_v1"; fi
 STEM="b005_k9050_v${B005_VIEWS}_r${B005_RES}"
 
@@ -108,7 +113,11 @@ VER="${STEM}${B005_SUFFIX}_$(date +%m%d%H%M)"
   for n in $PARTS; do
     printf 'bundle/models/%s\tmodels/%s\t%s\n' "${STEM}_${n}_omc.omc" "${STEM}_${n}_omc.omc" "$(stat -c %s "$BUNDLE/models/${STEM}_${n}_omc.omc")"
   done
-  [ -f "$MANIFEST" ] && grep -vE "^#|^bundle/models/${STEM}_" "$MANIFEST" || true  # 去掉旧的 8 段行（含历史重复行），保留探针等其它模型行
+  # 去掉旧的模型行（含历史重复行），保留其它行；字节数按 bundle 里的实际文件重算
+  # （踩坑：探针/输入文件被别的脚本改了而 manifest 字节数没更新 → 真机解压报 Rawfile size mismatch，整条基准跑不起来）
+  [ -f "$MANIFEST" ] && grep -vE "^#|^bundle/models/${STEM}_" "$MANIFEST" | while IFS=$'\t' read -r src dst _sz; do
+    [ -f "$BUNDLE/$dst" ] && printf '%s\t%s\t%s\n' "$src" "$dst" "$(stat -c %s "$BUNDLE/$dst")"
+  done || true
 } > "$MANIFEST.tmp"
 mv "$MANIFEST.tmp" "$MANIFEST"
 echo "  ✅ manifest: $MANIFEST (bundleVersion=$VER)"
