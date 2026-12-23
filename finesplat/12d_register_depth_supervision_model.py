@@ -34,6 +34,9 @@ ENTRY_MODULE = "src.commands.exp448_entry"
 ENTRY_CLASS = "DepthSupervisedTwoExpert"
 DEPTH_KEYS = ("depth", "depth_valid", "depth_scale_f")
 GRAD_LOG_ENV = "HISI_B200_DEPTH_GRAD_LOG"
+# E6-2-A2 对照臂（2026-12-23）：=1 时 RGB / perceptual / opacity 正则全部不进总损失，只保留 depth loss。
+# 仍渲染并跑 loss_computer，是为了保留日志里的 psnr / l2 等键（训练循环按 .items() 全量写 tb）。
+DEPTH_ONLY_ENV = "HISI_B200_DEPTH_ONLY"
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 _12_PATH = os.path.join(SCRIPT_DIR, "12_register_known_camera_model.py")
@@ -106,7 +109,10 @@ def _make_depth_class(KC):
             self._depth_input = {}
             # 冒烟梯度日志：每 N 步一次（weight=1 口径），0=关
             self._grad_log_every = int(os.environ.get(GRAD_LOG_ENV, "0") or 0)
+            self._depth_only = os.environ.get(DEPTH_ONLY_ENV, "0") == "1"
             self._depth_step = 0
+            if self._depth_only:
+                print(f"🧪 [E6-2-A2] depth-only 模式：RGB / perceptual / opacity 正则不进总损失（{DEPTH_ONLY_ENV}=1）")
 
         def forward(self, input_data_dict: dict, target_data_dict: dict):
             # 官方 forward 不接收深度；这里旁路暂存，供 _render_and_compute_loss 取用
@@ -137,15 +143,21 @@ def _make_depth_class(KC):
             }
             loss_metrics = self.loss_computer(renderings, target_images, cam_info)
 
-            with torch.autocast(device_type="cuda", enabled=False):
-                rand_dirs = F.normalize(torch.randn_like(gaussians.xyz), p=2, dim=-1)
-                opacity_random = _spherical_harmonics(
-                    self.opacity_degree, rand_dirs, gaussians.opacity,
-                )
-                opacity_random = opacity_random.sigmoid().mean()
+            if not self._depth_only:
+                with torch.autocast(device_type="cuda", enabled=False):
+                    rand_dirs = F.normalize(torch.randn_like(gaussians.xyz), p=2, dim=-1)
+                    opacity_random = _spherical_harmonics(
+                        self.opacity_degree, rand_dirs, gaussians.opacity,
+                    )
+                    opacity_random = opacity_random.sigmoid().mean()
 
-            loss_metrics["opacity_loss"] = opacity_random * 0.001
-            loss_metrics["loss"] = loss_metrics["loss"] + loss_metrics["opacity_loss"]
+                loss_metrics["opacity_loss"] = opacity_random * 0.001
+                loss_metrics["loss"] = loss_metrics["loss"] + loss_metrics["opacity_loss"]
+            else:
+                # A2：RGB 各项只留作日志，不进总损失。总损失先置为与 xyz 相连的 0，保证无深度样本的
+                # batch（DL3DV 20%） backward 仍有计算图；随后由 _add_depth_loss 加上深度项。
+                loss_metrics["rgb_excluded"] = loss_metrics["loss"].detach()
+                loss_metrics["loss"] = gaussians.xyz.sum() * 0.0
 
             if self._depth_mode == "on" and self._depth_w > 0.0 and self._depth_input:
                 loss_metrics = self._add_depth_loss(loss_metrics, gaussians, cameras)

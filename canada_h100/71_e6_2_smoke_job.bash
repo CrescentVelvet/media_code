@@ -10,6 +10,8 @@
 #SBATCH --output=/data/sata/00950754/stage1_e6_2/logs/smoke_%j.out
 
 # 71 号：E6-2 **冒烟**（8 卡，默认 200 步）。按 E6_2_STAGE=A|B 选清单 / lr / warmup / 起点。
+#   E6_2_STAGE=A2：A 段对照臂（depth-only：RGB / perceptual / opacity 正则不进总损失，HISI_B200_DEPTH_ONLY=1），
+#   清单 / lr / 起点与 A 完全相同，唯一变量是 RGB 开关；DEPTH_W 保持 1000（几何更新量与 A 一致，不重标）。
 # 目的：① 显存峰值与 s/step 中位（72 号据此估墙钟）② 12d 自检硬门 ③ 深度梯度与 RGB 梯度范数比
 # （HISI_B200_DEPTH_GRAD_LOG=20，weight=1000 口径下应为 RGB 的 0.1–0.4 倍，E6-1 黄区实测）
 # ④ 链路：起点载入、无 optimizer 恢复、步数从 1 起、无 OOM/NaN。**不产出可交付权重**。
@@ -48,10 +50,14 @@ die()  { echo "❌ SMOKE_FAIL: $*"; exit 1; }
 
 case "$E6_2_STAGE" in
     A) LIST="$E6_2_DATA_LIST_A"; LR=1e-5; WARM=2000; INIT="${E6_2_INIT_CKPT:-$E6_2_E3_CKPT}" ;;
+    A2) LIST="$E6_2_DATA_LIST_A"; LR=1e-5; WARM=2000; INIT="${E6_2_INIT_CKPT:-$E6_2_E3_CKPT}"
+        export HISI_B200_DEPTH_ONLY=1
+        echo "🧪 [E6-2-A2] depth-only 对照臂：RGB / perceptual / opacity 正则不进总损失" ;;
     B) LIST="$E6_2_DATA_LIST_B"; LR=5e-6; WARM=1000
        INIT="${E6_2_INIT_CKPT:-$(ls -1 "$BASE"/formal_A_8gpu_b*/ckpt_formal/ckpt_*.pt 2>/dev/null | sort | tail -1)}" ;;
-    *) die "E6_2_STAGE 只能是 A 或 B（当前 '$E6_2_STAGE'）" ;;
+    *) die "E6_2_STAGE 只能是 A / A2 / B（当前 '$E6_2_STAGE'）" ;;
 esac
+[ "$E6_2_STAGE" = "A2" ] || unset HISI_B200_DEPTH_ONLY   # 防止从 A2 作业 --export=ALL 继承到 A / B 冒烟
 
 OUT="$BASE/smoke_${E6_2_STAGE}_b${BATCH}_${SLURM_JOB_ID:-manual}"
 CK="$OUT/ckpt_smoke"
@@ -169,7 +175,7 @@ STATUS=fail
 REPO_FP="$(git -C "$REPO_2X" rev-parse --short HEAD 2>/dev/null || echo na)/$(git -C "$REPO_2X" diff 2>/dev/null | sha256sum | cut -c1-16)"
 [ "$RC" = "0" ] && [ "$OOM" = "0" ] && [ "$NAN" = "0" ] && [ -n "$SPS" ] && [ "${LASTSTEP:-0}" -ge "$SMOKE_STEPS" ] && STATUS=ok
 cat > "$OUT/run_status_smoke.txt" <<EOF
-stage=$E6_2_STAGE status=$STATUS job=${SLURM_JOB_ID:-manual} rc=$RC steps=$SMOKE_STEPS
+stage=$E6_2_STAGE depth_only=${HISI_B200_DEPTH_ONLY:-0} status=$STATUS job=${SLURM_JOB_ID:-manual} rc=$RC steps=$SMOKE_STEPS
 batch_per_gpu=$BATCH nproc=$NP eff_batch=$((BATCH * NP)) sec_per_step_med=${SPS:-na} peak_mem_mib=${MEM:-na}
 oom=${OOM:-0} nan=${NAN:-0} depth_w=$DEPTH_W lr=$LR warmup=$WARM horizon=$STEPS
 init=$INIT list=$LIST

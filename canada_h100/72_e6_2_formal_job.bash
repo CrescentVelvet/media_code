@@ -12,6 +12,8 @@
 # 72 号：E6-2 **正式训练**（8 卡），一段一个作业，按 E6_2_STAGE 切换：
 #   A 段：E3 C80K 暖启 → 深度密集清单（深度样本 80%，按深度质量加权），lr 1e-5 / warmup 2000，60K
 #   B 段：A 段 60K ckpt 暖启 → 产品域清单 + 30% 深度样本（UE 15% + 锚 15%），lr 5e-6 / warmup 1000，60K
+#   A2 段（对照臂 E6-2-A2，2026-12-23）：与 A 段同清单 / 同 lr / 同起点 / 同 DEPTH_W，唯一变量是
+#     HISI_B200_DEPTH_ONLY=1（RGB / perceptual / opacity 正则不进总损失）。B 段从 A2 起跑时用 E6_2_B_FROM=A2。
 # 两段 horizon = stop = 60000（cosine 到段末归零），ckpt 每 2000 步（30 档 / 段）。
 #
 # 方案：finesplat/ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md §1.3 / §1.5 / §5
@@ -52,18 +54,22 @@ die()  { echo "❌ FORMAL_FAIL: $*"; exit 1; }
 
 case "$E6_2_STAGE" in
     A) LIST="$E6_2_DATA_LIST_A"; LR=1e-5; WARM=2000; INIT="${E6_2_INIT_CKPT:-$E6_2_E3_CKPT}" ;;
+    A2) LIST="$E6_2_DATA_LIST_A"; LR=1e-5; WARM=2000; INIT="${E6_2_INIT_CKPT:-$E6_2_E3_CKPT}"
+        export HISI_B200_DEPTH_ONLY=1
+        echo "🧪 [E6-2-A2] depth-only 对照臂：RGB / perceptual / opacity 正则不进总损失，DEPTH_W 保持 1000" ;;
     B) LIST="$E6_2_DATA_LIST_B"; LR=5e-6; WARM=1000
-       A_OUT=$(ls -1d "$BASE"/formal_A_8gpu_b* 2>/dev/null | tail -1)
+       A_OUT=$(ls -1d "$BASE"/formal_${E6_2_B_FROM:-A}_8gpu_b* 2>/dev/null | tail -1)
        if [ -z "${E6_2_INIT_CKPT:-}" ]; then
-           [ -n "$A_OUT" ] || die "B 段需要 A 段产物（\$BASE/formal_A_8gpu_b*），或显式给 E6_2_INIT_CKPT"
+            [ -n "$A_OUT" ] || die "B 段需要 A 段产物（\$BASE/formal_${E6_2_B_FROM:-A}_8gpu_b*），或显式给 E6_2_INIT_CKPT"
            grep -q "finished=1" "$A_OUT/run_status_formal.txt" 2>/dev/null \
                || die "A 段未跑满（$A_OUT/run_status_formal.txt 无 finished=1）；要用中间档请显式给 E6_2_INIT_CKPT"
            INIT="$A_OUT/ckpt_formal/ckpt_$(printf '%016d' "$STEPS").pt"
        else
            INIT="$E6_2_INIT_CKPT"
        fi ;;
-    *) die "E6_2_STAGE 只能是 A 或 B（当前 '$E6_2_STAGE'）" ;;
+    *) die "E6_2_STAGE 只能是 A / A2 / B（当前 '$E6_2_STAGE'）" ;;
 esac
+[ "$E6_2_STAGE" = "A2" ] || unset HISI_B200_DEPTH_ONLY   # 防止从 A2 作业 --export=ALL 继承到 A / B
 
 mkdir -p "$BASE/logs"
 echo "🚀 [72] E6-2 正式训练 段=$E6_2_STAGE $(date -Is)  job=${SLURM_JOB_ID:-manual}"
@@ -214,7 +220,7 @@ REPO_FP="$(git -C "$REPO_2X" rev-parse --short HEAD 2>/dev/null || echo na)/$(gi
 echo "  repo_fp : $REPO_FP"
 
 cat > "$OUT/run_status_formal.txt" <<EOF
-stage=$E6_2_STAGE job=${SLURM_JOB_ID:-unknown} rc=$RC finished=$FINISHED latest=${LAST:-none} ckpts=$NCK
+stage=$E6_2_STAGE depth_only=${HISI_B200_DEPTH_ONLY:-0} job=${SLURM_JOB_ID:-unknown} rc=$RC finished=$FINISHED latest=${LAST:-none} ckpts=$NCK
 batch_per_gpu=$BATCH nproc=$NP eff_batch=$((BATCH * NP)) resume=$RESUME stop=$STEPS depth_w=$DEPTH_W lr=$LR warmup=$WARM
 oom=${OOM:-0} nan=${NAN:-0}
 init=$INIT list=$LIST

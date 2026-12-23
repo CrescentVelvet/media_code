@@ -1095,6 +1095,9 @@ sbatch --export=ALL,E6_2_STAGE=B,E6_2_CKPTS=20000,40000,60000 canada_h100/73_e6_
 - ⚠️ 数据清单由 92 号在 H100 上生成（`--part name=list:frac` 多份合并）；深度源清单行需带 `depth_path`，
   Hypersim / WildRGB-D 的转换产物就位前 A 段可用「Hypersim 退路」配比（方案 §1.1）。
 - ⚠️ 训练期间不要改 `finesplat/13_exp448_train.py`、`12d` 与 yaml；`.bash` 本体由 sbatch 快照。
+- ⚠️ **对照臂 E6-2-A2**（A 段 depth-only）：`E6_2_STAGE=A2`，与 A 同清单 / lr / 起点 / `DEPTH_W`，12d 由
+  `HISI_B200_DEPTH_ONLY=1` 把 RGB / perceptual / opacity 正则剔出总损失（仍渲染，保留日志键）。A2 判据通过后才从它起 B 段：
+  `E6_2_STAGE=B E6_2_B_FROM=A2`。71 / 72 号在非 A2 分支显式 unset 该变量，`--export=ALL` 不会串到 A / B。
 
 ## 八、文件清单
 
