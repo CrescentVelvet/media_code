@@ -198,8 +198,8 @@ ScanNet++ / MVHumanNet++ / WildRGB-D 的商用条款【待核实】，见 `FEEDF
 
 | 方法 | 机制 | 对 E6-2 的适用性 |
 |---|---|---|
-| InfiniSplat v2 Stage II（arXiv 2610.20341） | 冻结几何分支，只学 opacity / scale / rotation / color，高斯中心固定在反投影点上【细节待核原文；仓内摘要见 `DEPTH_SUPERVISION_SURVEY.md` §附录】 | **❌ 结构上不可行，但原因不是「续训」**。InfiniSplat 的 Stage II 本身就是从 Stage I 续训 + 冻结几何，续训正是冻结适用的场景；「深度头需可学」只对 A 段成立，B 段的目标本来就是不改编几何（锚即为此）。不可行的原因是 2Xplat **没有独立的几何分支**：深度是同一 token 过线性层展开的 64 个输出之一，冻结解码器的 depth 列挡不住 token 变化；冻结 backbone 会把颜色 / opacity 依赖的同一批 token 一起冻住，外观也无法适应 |
-| B 段变体（由上条派生，**候选**） | 冻结 tokenizer + stage1 transformer，只训 `gaussian_decoder`（线性层，含 color / opacity / scale / rotation），深度列置零 lr 或交给锚 | **⚠️ 结构上可行、未验证**：token 固定则深度不再被 RGB loss 牵动，外观适应只剩一个线性层的容量，能否吸收 Hypersim→DL3DV 的外观域差未知。与现方案（锚 + 低 lr）二选一，不在本轮做；若闸门 2 回塌可作下一轮的结构性退路。【需核实 TwoExpert 中 appearance / geometry expert 的参数划分后再定冻结范围】 |
+| InfiniSplat v2 Stage II（arXiv 2610.20341） | 冻结几何分支，只学 opacity / scale / rotation / color，高斯中心固定在反投影点上【细节待核原文；仓内摘要见 `DEPTH_SUPERVISION_SURVEY.md` §附录】 | **❌ 结构上不可行，但原因不是「续训」**。InfiniSplat 的 Stage II 本身就是从 Stage I 续训 + 冻结几何，续训正是冻结适用的场景；「深度头需可学」只对 A 段成立，B 段的目标本来就是不改编几何（锚即为此）。不可行的原因是**2Xplat 的几何分支不管深度**（2026-12-23 源码订正，`model.py:104-111`）：`GeometryExpert` 只预测相机位姿与内参（DA3；KC 配置下位姿已知，`pose_regressor` 本就不用），深度在 `AppearanceExpert` 内、与颜色共享 stage1-3 与 token，是 `gaussian_decoder` 线性层输出的 64 列之一。冻结 GeometryExpert 对深度零作用；冻结解码器的 depth 列挡不住 token 变化；冻结 backbone 会把颜色 / opacity 依赖的同一批 token 一起冻住 |
+| B 段变体（由上条派生，**候选**） | 冻结 `image_tokenizer` + stage1/2/3（token 固定），只训 `gaussian_decoder`（Linear 1024→1472，含 color / opacity / scale / rotation / depth 各列） | **⚠️ 结构上可行、未验证**。token 固定后 RGB loss 不再能经 token 牵动几何；**深度仍可学**——解码器的 64 个 depth 行可训，深度锚在 B 段继续起作用，只是深度变成 token 的线性函数、容量受限（2026-12-23 订正：此前写「深度列置零 lr 或交给锚」与「只训解码器」并列，自相矛盾）。外观适应只剩一个线性层的容量，能否吸收 Hypersim→DL3DV 的域差未知。与现方案（锚 + 低 lr）二选一，不在本轮做；若闸门 2 回塌可作下一轮的结构性退路。冻结范围已按 `TwoExpertModel._build_appearance_modules` 核实 |
 | SHARP（arXiv 2512.10685） | 双层深度：只监督第一层（主可见表面）且只在输入视角；第二层（遮挡 / 视角相关）不直接监督，靠 TV 正则保持平滑 | **⚠️ 概念可借、本轮无动作**。E6 是单层 dist（每像素一个高斯），没有「第二层」可对应；最接近的对应物是表面后方低 opacity 的高斯，E6 对它们本就不加深度监督，且带官方弱 opacity 正则（E6 §5）。SHARP 表 8/9 还显示去深度监督后 DISTS 崩 2.4–3.6×，是「深度监督对感知质量重要」的旁证，与其机制无关 |
 | InfiniSplat v2 的 opacity 诊断（**诊断，不是解法**） | 纯重建监督学出的 opacity 给几何不一致点打低分：0.01 阈值剪掉 51.8% 不一致点、只伤 7.5% 总点数【数字来源：WorkBuddy 转述，本机未核原文】 | **⚠️ 只作闸门 2 的辅助读数，不作判据**（§7.11）。该诊断成立于「纯重建监督 + 几何冻结」的设定；本仓 E3 有 94% 高斯 σ<0.1、E7 用 loss 推 80K 只到 90%，opacity 关着主要是槽位结构造成的，与几何不一致没有稳定对应。73 号的同一次前向已输出 opacity 分布，加入读数零成本；先在 E6-1 D40K / D80K 上验证它与几何改善是否同向，不同向则撤掉 |
 | **E6-2 实际采用** | B 段 40% 深度样本（UE 25% 产品域深度 + 15% 锚，`DEPTH_W` 1000）+ lr 5e-6 + 71 号 dist 直方图监控（闸门 2） | **✅ 本轮方案**。深度锚给几何一个持续的拉力，低 lr 减慢漂移速度，直方图在 B20/40/60K 每档检查；回塌的止损是提前收手取该档 ckpt（§5、§6） |
@@ -235,7 +235,7 @@ stage 2（高分辨率续训）同构，且深度留在 448² 做更划算（768
    `recover_dist_map` 口径对拍、NaN 处理；
 2. 黄区 200 步：Chamfer 梯度与 RGB 梯度范数之比定 `depth_chamfer_weight`（不沿用 1000，匹配方式变了
    量级不同），记录 s/step 与峰值显存；
-3. 同一份清单、同一起点（E3 C80K），`pixel_l1` 与 `chamfer_3d` 各跑 **5K 步**，比较下表指标。
+3. 同一份清单、同一起点（E3 C80K），`pixel_l1`、`chamfer_3d`（以及可选的 `rgb_detach_xyz`，见下）各跑 **5K 步**，比较下表指标。
 
 5K 足以分辨：深度项在前几 K 步明显下降（E6-pure），边缘/细结构差异在该尺度已可见；它不是完整验证，
 只做「并入 / 不并入」的决定。
@@ -246,6 +246,16 @@ stage 2（高分辨率续训）同构，且深度留在 448² 做更划算（768
 | target 渲染深度 MAE | Chamfer **优于** pixel L1（换匹配方式的全部目的） |
 | floater 占比 / 背景侧边缘误差（24/93 号可视化） | 不劣于 pixel L1 |
 | s/step 增量、显存、NaN | s/step +≤15%，显存增量可忽略，无 NaN |
+| **V1 专用**：91 号 DL3DV 跨视角一致性；23 号 self PSNR | 一致性不劣于 `pixel_l1`；self PSNR 不劣于 `pixel_l1` 同期 0.3 dB 以上（V1 关掉了无深度样本的几何梯度，这是它最大的风险，见下） |
+
+**V1 · RGB 侧 detach 位置通路（候选，2026-12-23，源自 `DEPTH_SUPERVISION_SURVEY.md` §6.3 的评审）**：
+渲染用 `xyz_render = dist.detach()·ray_d + ray_o`，RGB loss 无法再改 depth logits；深度 loss 走原路径仍监督 dist。
+它针对的是 §1.5 的结构性风险本身（RGB loss 把几何拉回去），与 Chamfer（边缘语义错配）正交。
+**实现约束（已核实 12d L161）**：12d 的 `recover_dist_map` 从 `gaussians.xyz` 反推 dist，若只把渲染路径的 xyz
+detach，深度 loss 会随之失去梯度——必须让渲染与监督走**两条 xyz**（监督路径直接取未 detach 的 dist），梯度探针节点同步改。
+**V1 的代价**：无深度样本（DL3DV 在 A 段 30% / B 段 60%）对几何的梯度归零，多视角 RGB 一致性这个「免费几何教师」
+（E6 §7.1 ③）被整体关掉，DL3DV 场景的几何只能靠从深度源跨域迁移——所以冒烟判据除 PSNR 外必须加 91 号一致性。
+V1 与 V3（冻结 backbone）的区别是 token 可不可训，不是深度可不可学；若 V1 冒烟通过，B 段可考虑「V1 + 锚」或 V3。
 
 **A 段起点的特殊问题与处理**：邻域匹配（附录 A.3）隐含「暖启后的高斯离正确位置只有几个像素」。
 A 段起点 E3 C80K 是 depth_collapse 状态，高斯可能离 GT 表面很远，局部窗口早期会匹配到错误的点，只剩
@@ -484,6 +494,7 @@ BlendedMVS 不产深度）。01g 的「清单首行必须有 depth_path」检查
 
 | 日期 | 改动 | 原因 |
 |---|---|---|
+| 2026-12-23（调研评审） | §1.5 订正冻结几何的否决理由（GeometryExpert 只管相机，深度在 AppearanceExpert 内共享 backbone）；B 段变体改为「token 冻结、解码器含 depth 列可训」，删「深度列置零 lr」的自相矛盾写法；§1.6 加 V1（RGB 侧 detach 位置通路）为 5K 冒烟候选，附两条 xyz 分离的实现约束与 91 号判据 | 评审 `DEPTH_SUPERVISION_SURVEY.md`：其 §6.2 源码核实正确（model.py:104-111 / 12d L161），采纳；V3「深度也不能学」与「只训解码器」自相矛盾，订正；V1 漏写「无深度样本几何梯度归零」的风险，补判据。调研文档的其余错误见其文末「评审修正」 |
 | 2026-12-23（评审小修） | §7.11 补 opacity 验证成本（71 号在两个已有 ckpt 上各跑一次，无训练）；§1.7 表 A Lyra 行口径闭环（median 中心化 = scale-invariant 前半步，是否除 MAD 待核实） | WorkBuddy 两条小建议：避免读者误以为要重训；调研文档两处口径其实不矛盾，统一表述 |
 | 2026-12-23（UE 深度更正） | §1.1 UE 行改为深度源（24-bit 毫米 z 深度）；深度样本占比 A 45→60% / B 15→40%，两指标表加「产品域深度」行；曝光 A 36K + B 24K = 60K（追平 E6-1），分源含金量加 UE 24K；§1.2 / §1.3 / §1.5 / §1.7 / §1.8（B 段相对强度 30%→80%）/ §5 / §6 / §7.1 / §7.8 同步；§2 UE 深度事实更正 | 峰哥更正：UE 深度是无损 24-bit 度量值，可直接用。此前 §2「8-bit 三通道彩色化、无米制」是误读——32,913 个不同值正是 24-bit 打包的表现；DATASETS.md §3 与 ADAPT_UE_PORTRAIT_448.md §6.3 已有正确解码口径 |
 | 2026-12-22 深夜（权重） | 新增 §1.8（标定链核对 / DEPTH_W=300 对照不跑 / d_n 口径澄清 / B 段锚相对强度 30% 与旋钮换算）；§1.4 ⑥ 加 d_n 定义；§6 闸门 2 退路改为提高深度相对强度（w 优先），删「lr 5e-6→3e-6」 | 峰哥要求核对 WorkBuddy 的权重分析。修正：d_n 全文只有一个定义，原文漏乘 scale_f（Hypersim 0.002–0.01 应为 0.1–0.55）；lr 同等缩放两侧，不能乘进深度相对强度（15% 应为 30%）；回塌对策应是提高深度强度；「梯度范数标定是原创」改为「过程入档可复现」 |
