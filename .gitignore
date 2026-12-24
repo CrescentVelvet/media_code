@@ -68,3 +68,5 @@ renderbus-project-anomaly-detection
 renderbus-project-refactor-v2-data-plane
 # 本地 PPT 构建目录（artifact-tool 临时产物）
 .codex-deck-*/
+# PPT 图表数据快照的临时目录（每次生成图表 mkdtemp 一个，含 candidate.pptx 中间产物）
+.chart-data-*/
