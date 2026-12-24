@@ -168,6 +168,7 @@ DATA_SATA="${DATA_SATA:?请设置，例如 /data/sata/hq-gsced-sc/hq_gsced_sc_qm
 | `06_e6_2_monitor_job.bash` | 73 | 1 卡作业 | 几何监控：对若干档 ckpt 跑 71 号 dist 直方图（闸门 1 / 2） |
 | `07_e6_2_launch.sh` | 76 | 登录节点 | 一键：117 补键 → 92 出 A 段清单 → 02 门 → 提交 05（A2 段） |
 | `08_e6_2_wait_convert_launch.sh` | 77 | 登录节点后台 | 等 G-Objaverse 转换完成并核对产物后调 07 |
+| `09_fix_migrated_paths.py` | — | 登录节点 | 一次性运维：把数据 json / 清单 / yaml 里迁移前的旧绝对路径批量改为新目录（默认 dry-run，`--apply` 前自动备份原件） |
 
 `canada_h100/` 里的 13 / 52 / 57 / 74（上传）、10～12（SA 训练）、66～69（数据下载）、60～65（E8）**没有迁**，
 用到时再按同样方式在本目录重写。
@@ -192,12 +193,41 @@ cd "$E6_2_BASE/logs" && sbatch --export=ALL,E6_2_STAGE=A2,E6_2_DATA_LIST_A=<A �
 
 迁移遗留（2026-12-24 已处理，记在这里备查）：
 
+- **数据文件里的旧绝对路径**：转换产物的 json（`file_path` / `depth_path` / `bg_path`）、训练清单、yaml 里写的是
+  `/data/[sata/]00950754/...`，加载器按绝对路径读文件会报不存在。已用 `09` 号改写 G-Objaverse、DL3DV、Hypersim、
+  BlendedMVS 共约 2.2 万个文本文件，原件备份在 `$DATA_SATA/_path_fix_backup_20261224/`。以后若有迁移前的旧产物
+  （旧 yaml、旧清单）要复用，先对它所在目录跑一遍 09 号（先 dry-run 看数字）。
 - **2Xplat_e8 worktree 链接**：目录迁移后 `repos/2Xplat_e8/.git` 与主仓 `.git/worktrees/2Xplat_e8/gitdir` 互相指向旧路径，
   已改成当前路径。`01` 号开头会检查这一对链接，再失效时按它打印的两行修。
 - **服务器拉代码**：`~/.ssh/config` 里 GitHub 私钥指向旧路径，已改为 `~/.ssh/id_ed25519_github`。
   流程：本机 push → 服务器 `cd /data/hq-gsced-sc/hq_gsced_sc_qm54ret4/code/media_code && git pull --ff-only`。
 - **提交作业必须带 `--time`**：不带会被拒。本目录的 `.bash` 都写了 `#SBATCH --time`；临时手写 sbatch 脚本时别忘了。
   `sbatch --test-only` 在这个集群上会误报 `Unable to contact slurm controller (connect failure)`，不要拿它判断能否提交。
+
+### 3.6 数据下载与转换现状（2026-12-24 核对）
+
+| 数据集 | 原始数据 | 转换产物 | 状态 |
+|---|---|---|---|
+| DL3DV-2K 768 | 齐 | `dl3dv/dl3dv_2k_fs_768/`，清单 `dl3dv_train_2k.txt` | ✅ 路径已改写 |
+| DL3DV 960P | 齐 | `dl3dv/dl3dv_960_fs/`（test 清单供 06 号诊断） | ✅ |
+| Hypersim | 457 场景 | `datasets/hypersim_fs/part0..3`，四份清单 139/143/161/162 条 | ✅ 路径已改写；758/769 轨迹（11 条短轨迹跳过） |
+| BlendedMVS | 齐 | `datasets/blendedmvs_fs/`，清单 194 条 | ✅ 路径已改写，契约键已补 |
+| G-Objaverse Human-Shape | 10324 物体、152 分片 | `datasets/gobjaverse_fs/group0..7` | 🟡 7 组完成；group2（分片 1,5,26,34,42,57,64,71,79,86,93,106,113,120,129,136,143,150,158）停在被终止时的 1327/1352，**剩 25 个物体** |
+| UE / WildRGBD / MVHumanNet | 齐 | 已有产物 | ✅ 无旧路径 |
+
+G-Objaverse 补跑（`23h` 的 `--skip-existing` 只处理剩余物体，约 20 s/个）：
+
+```bash
+cd /data/hq-gsced-sc/hq_gsced_sc_qm54ret4/code/media_code
+B=/data/sata/hq-gsced-sc/hq_gsced_sc_qm54ret4
+nohup /data/hq-gsced-sc/hq_gsced_sc_qm54ret4/envs/twoxplat/bin/python finesplat/23h_prepare_gobjaverse.py \
+  --src "$B/datasets/gobjaverse/data" --out "$B/datasets/gobjaverse_fs/group2" \
+  --shards 1,5,26,34,42,57,64,71,79,86,93,106,113,120,129,136,143,150,158 \
+  --bg-root "$B/dl3dv/dl3dv_960_fs/train" --bg-count 300 --depth-size 256 --skip-existing \
+  > "$B/datasets/_convert_tmp/23h_group2.log" 2>&1 &
+```
+
+补完后 `08` 号的三个条件（8 份日志都有 Done、无 fail、产物数 = ok+warn）才成立；之后 07 号开训。
 
 ## 4. 排错
 

@@ -22,6 +22,8 @@
 #       --out /data/sata/00950754/datasets/gobjaverse_fs \
 #       --bg-glob '/data/sata/00950754/dl3dv/dl3dv_960_fs/train/*/images_8/*.jpg' --limit 3
 #   可选：--shards <逗号分隔分片>  --erode-px 1  --bg-count 2000  --seed 777
+#   断点续跑：--skip-existing —— <out>/<id>/opencv_cameras.json 已存在的物体不再转换（它是每个物体最后写出的文件，
+#   存在即完整），但仍计入清单与报告（reason=existing）。进程被杀后用同一命令加该选项重跑即可只补剩余物体。
 from __future__ import annotations
 
 import os
@@ -154,6 +156,7 @@ def main() -> int:
     ap.add_argument("--erode-px", type=int, default=1)
     ap.add_argument("--depth-size", type=int, default=256, help="深度 npy 边长（512 = 原生；256 写入量降至 1/4）")
     ap.add_argument("--seed", type=int, default=777)
+    ap.add_argument("--skip-existing", action="store_true", help="跳过 <out>/<id>/opencv_cameras.json 已存在的物体（断点续跑）")
     a = ap.parse_args()
     rng = random.Random(a.seed)
     if a.bg_root:
@@ -182,7 +185,25 @@ def main() -> int:
     os.makedirs(os.path.join(a.out, "lists"), exist_ok=True)
     print(f"🚀 [23h] G-Objaverse → {a.out}  分片 {len(shards)}  物体 {len(objs)}  背景池 {len(bg_pool)}  腐蚀 {a.erode_px} px")
     rows, ok_list, t0 = [], [], time.time()
+
+    def progress(i: int) -> None:
+        if i % 100 == 0 or i == len(objs):
+            print(f"  [{i}/{len(objs)}] ok={sum(x['status']=='ok' for x in rows)} warn={sum(x['status']=='warn' for x in rows)} "
+                  f"skip={sum(x['status']=='skip' for x in rows)} fail={sum(x['status']=='fail' for x in rows)}  {time.time()-t0:.0f}s")
+
     for i, o in enumerate(objs, 1):
+        oid = os.path.basename(os.path.dirname(os.path.dirname(o)))
+        existing = os.path.join(a.out, oid, "opencv_cameras.json")
+        if a.skip_existing and os.path.isfile(existing):
+            try:
+                with open(existing, encoding="utf-8") as f:
+                    nfr = len(json.load(f)["frames"])
+            except Exception:  # noqa: BLE001
+                nfr = -1
+            rows.append({"object": oid, "status": "ok", "frames": nfr, "reason": "existing"})
+            ok_list.append(os.path.abspath(existing))
+            progress(i)
+            continue
         try:
             r = convert_object(o, a.out, bg_pool, a.erode_px, rng, a.depth_size)
         except Exception as e:  # noqa: BLE001
@@ -190,9 +211,7 @@ def main() -> int:
         rows.append(r)
         if r["status"] in ("ok", "warn"):
             ok_list.append(os.path.abspath(os.path.join(a.out, r["object"], "opencv_cameras.json")))
-        if i % 100 == 0 or i == len(objs):
-            print(f"  [{i}/{len(objs)}] ok={sum(x['status']=='ok' for x in rows)} warn={sum(x['status']=='warn' for x in rows)} "
-                  f"skip={sum(x['status']=='skip' for x in rows)} fail={sum(x['status']=='fail' for x in rows)}  {time.time()-t0:.0f}s")
+        progress(i)
     with open(os.path.join(a.out, "lists", "train.txt"), "w", encoding="utf-8") as f:
         f.write("\n".join(ok_list) + ("\n" if ok_list else ""))
     keys = ["object", "status", "frames", "valid_frac", "depth_p50", "reason", "warn"]
