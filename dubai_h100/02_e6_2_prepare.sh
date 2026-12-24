@@ -86,33 +86,43 @@ gen() {  # gen <stage> <list> <lr> <warmup>
 gen A "$E6_2_DATA_LIST_A" 1e-5 2000
 gen B "$E6_2_DATA_LIST_B" 5e-6 1000
 
-# ── ④ 清单契约抽查（CPU）：每份清单抽 20 个 json，核 scene_name / frames / depth_path 与 npy 尺寸 ──
+# ── ④ 清单契约抽查（CPU）：每份清单抽 20 个 json，核 scene_name / frames / 图片与深度文件可达、深度 npy 为单通道 2D ──
 #    23g/23h 曾把 scene_name 写成 scene，加载器首样本即 KeyError；这类错误在门上拦最便宜。
+#    口径与加载器一致（2026-12-24 修正）：DL3DV 的 file_path / depth_path 是相对 json 目录的路径；
+#    深度 npy 允许与画面不同尺寸（G-Objaverse 存 256²，DL3DV 存裁剪前的 576×768），加载器按自身形状重采样。
 for _lst in "$E6_2_DATA_LIST_A" "$E6_2_DATA_LIST_B"; do
     "$PY2X" - "$_lst" <<'PY' || die "清单契约抽查未过（$_lst）"
 import json, os, sys, random
 import numpy as np
 lst = sys.argv[1]
-rows = [l.strip() for l in open(lst, encoding="utf-8") if l.strip()]
+list_dir = os.path.dirname(os.path.abspath(lst))
+rows = [os.path.normpath(os.path.join(list_dir, l.strip())) if not os.path.isabs(l.strip()) else l.strip()
+        for l in open(lst, encoding="utf-8") if l.strip()]
 random.Random(777).shuffle(rows)
 bad, n_depth = [], 0
 for p in rows[:20]:
     try:
         d = json.load(open(p, encoding="utf-8"))
         assert "scene_name" in d and d["frames"], "缺 scene_name / frames"
+        base = os.path.dirname(p)
         for fr in d["frames"][:3]:
-            assert os.path.isfile(fr["file_path"]), f"图不存在 {fr['file_path']}"
+            fp = fr["file_path"]
+            fp = fp if os.path.isabs(fp) else os.path.join(base, fp)
+            assert os.path.isfile(fp), f"图不存在 {fr['file_path']}"
             dp = fr.get("depth_path")
             if dp:
                 n_depth += 1
+                dp = dp if os.path.isabs(dp) else os.path.join(base, dp)
                 a = np.load(dp, mmap_mode="r")
-                assert a.shape == (fr["h"], fr["w"]), f"npy {a.shape} != ({fr['h']},{fr['w']})"
+                assert a.ndim == 2, f"深度 npy 不是单通道 2D: {a.shape}"
+                for n, m in zip(a.shape, (fr["h"], fr["w"])):
+                    assert 1 / 8 <= n / m <= 8, f"深度 npy {a.shape} 与画面 ({fr['h']},{fr['w']}) 比例失衡"
     except Exception as e:
         bad.append((p, f"{type(e).__name__}: {e}"))
 for p, e in bad[:5]:
     print(f"  ❌ {p}: {e}")
 assert not bad, f"{len(bad)}/20 个 json 不合契约"
-print(f"  ✅ {os.path.basename(lst)}：20 个 json 契约通过（含 {n_depth} 个深度 npy 尺寸核对）")
+print(f"  ✅ {os.path.basename(lst)}：20 个 json 契约通过（含 {n_depth} 个深度 npy 核对）")
 PY
 done
 

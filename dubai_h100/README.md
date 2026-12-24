@@ -239,6 +239,7 @@ nohup /data/hq-gsced-sc/hq_gsced_sc_qm54ret4/envs/twoxplat/bin/python finesplat/
 | `ssh h100` / `ssh 加研H100服务器` 报 `Permission denied (publickey)` | 旧账号 `00950754` 已停用 | 改用 `hq_h100` |
 | `ssh hq_jump` 要密码 | VPS 上没有本机公钥 | 按 2.3 末尾的命令重装 |
 | `ssh` 提示 `UNPROTECTED PRIVATE KEY FILE` | 私钥权限过开 | 按 2.1 执行 `icacls` |
+| `ssh hq_jump` / `ssh hq_h100` 报 `Not allowed at this time` 或握手阶段 `Connection closed` | 跳板机 sshd 9.9 默认开启来源惩罚（PerSourcePenalties）：本机出口 IP 有过「超过登录宽限时间」的连接后被临时拒绝，上限约 10 分钟 | 等几分钟再连，期间不要连续重试；长任务用 `nohup … &` 启动后隔段时间查日志，减少新建连接 |
 
 ## 5. 与 `canada_h100/` 的关系
 
