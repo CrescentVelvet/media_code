@@ -44,25 +44,23 @@ echo "  我的作业:"; squeue -u "$USER" -o "    %i %j %T %M %R" 2>&1 | head -6
 ACCT=$(sacctmgr -n -P show assoc where user="$USER" format=account 2>/dev/null | cut -d'|' -f1 | sort -u | tr '\n' ' ')
 ALLOW=$(scontrol show partition "$SLURM_PARTITION" 2>/dev/null | grep -oE "AllowAccounts=[^ ]+" | cut -d= -f2 | tr ',' ' ')
 echo "  Slurm 账号: ${ACCT:-未知}   分区 $SLURM_PARTITION 允许: ${ALLOW:-未知}"
-if [ -z "$ACCT" ]; then
-    warn "slurmdb 里查不到本用户的账号关联（sacctmgr 无输出）—— sbatch 会被拒；需管理员为 $USER 添加 Slurm 账号关联（分区允许：${ALLOW:-?}）"
-elif [ -n "$ALLOW" ]; then
+if [ -n "$ACCT" ] && [ -n "$ALLOW" ]; then
     allowed=0
     for a in $ACCT; do for x in $ALLOW; do [ "$a" = "$x" ] && allowed=1; done; done
     if [ "$allowed" = "1" ]; then ok "Slurm 账号在分区允许列表里"; else warn "Slurm 账号不在分区允许列表里 —— 提交会被拒，需管理员把账号 $ACCT 加到分区 $SLURM_PARTITION 的 AllowAccounts"; fi
 fi
-# --test-only 只做调度器侧的可行性检查，不入队
+# ⚠️ 本集群 sbatch 必须带 --time（不带会被拒）；且 `--test-only` 会误报「Unable to contact slurm controller」，不可信。
+# 所以用真实提交验证：1 核 / 1 分钟 / sleep 1，立即结束，不占 GPU。
 TMP_SB="$(mktemp -d)"; cat > "$TMP_SB/t.sh" <<EOF
 #!/bin/bash
 #SBATCH --partition=$SLURM_PARTITION
 #SBATCH --job-name=dubai_h100_test
 #SBATCH --nodes=1
-#SBATCH --ntasks-per-node=8
-#SBATCH --gres=gpu:8
 #SBATCH --time=00:01:00
-sleep 0
+#SBATCH --ntasks=1
+sleep 1
 EOF
-if sbatch --test-only "$TMP_SB/t.sh" >/dev/null 2>"$TMP_SB/err"; then ok "sbatch --test-only 通过（本账号可提交 8 卡作业）"; else warn "sbatch --test-only 未通过: $(tr '\n' ' ' < "$TMP_SB/err")"; fi
+JID=$(sbatch --parsable "$TMP_SB/t.sh" 2>"$TMP_SB/err") && ok "sbatch 可用（测试作业 $JID，1 核 1 分钟；排到即结束）" || warn "sbatch 被拒: $(tr '\n' ' ' < "$TMP_SB/err")"
 rm -rf "$TMP_SB"
 if nvidia-smi -L >/dev/null 2>&1; then ok "登录节点 nvidia-smi 可用"; else warn "登录节点 nvidia-smi 不可用（直跑模式 E6_2_DIRECT=1 不能用，走 sbatch）"; fi
 

@@ -190,13 +190,14 @@ cd "$E6_2_BASE/logs" && sbatch --export=ALL,E6_2_STAGE=A2,E6_2_DATA_LIST_A=<A �
 
 作业输出 `%x_%j.out` 落在提交时所在目录，所以统一在 `$E6_2_BASE/logs` 下提交。
 
-⚠️ **迁移遗留、开训前必须先清的两项**（`00` 号会报）：
+迁移遗留（2026-12-24 已处理，记在这里备查）：
 
-1. **2Xplat_e8 worktree 链接失效**：目录迁移后 `repos/2Xplat_e8/.git` 仍指向 `/data/00950754/...`。按 `01` 号打印的
-   两行改回当前路径即可（两个文件都只有一行路径，不是代码改动）。
-2. **本账号没有 Slurm 账号关联**：`sbatch` 报 `Unable to contact slurm controller (connect failure)`，实际是
-   slurmdb 里查不到 `hq_gsced_sc_qm54ret4` 的关联，分区 `uae-dubai-0` 只放行 `ca-erc-gtl,hq-gsced-ve,hq-gsced-sc`。
-   需管理员添加关联；在此之前本目录的作业脚本都无法提交。
+- **2Xplat_e8 worktree 链接**：目录迁移后 `repos/2Xplat_e8/.git` 与主仓 `.git/worktrees/2Xplat_e8/gitdir` 互相指向旧路径，
+  已改成当前路径。`01` 号开头会检查这一对链接，再失效时按它打印的两行修。
+- **服务器拉代码**：`~/.ssh/config` 里 GitHub 私钥指向旧路径，已改为 `~/.ssh/id_ed25519_github`。
+  流程：本机 push → 服务器 `cd /data/hq-gsced-sc/hq_gsced_sc_qm54ret4/code/media_code && git pull --ff-only`。
+- **提交作业必须带 `--time`**：不带会被拒。本目录的 `.bash` 都写了 `#SBATCH --time`；临时手写 sbatch 脚本时别忘了。
+  `sbatch --test-only` 在这个集群上会误报 `Unable to contact slurm controller (connect failure)`，不要拿它判断能否提交。
 
 ## 4. 排错
 
