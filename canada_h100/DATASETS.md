@@ -24,7 +24,7 @@
 | `dl3dv_960_fs` | E1–E7（448²）训练 / 评测 | ✅ 10347 train / 134 test | `/data/sata/00950754/dl3dv/dl3dv_960_fs` |
 | `dl3dv_2k_fs_768` | **E8（768²）训练**，预缩产物 | ✅ **转换完成**（12-23 核实：`_PREP_DONE` 标记在，train 清单 10,340 场景；2K 官方包 9 个坏 zip 对应的场景不在内） | `/data/sata/00950754/dl3dv/dl3dv_2k_fs_768` |
 | `dl3dv_2k_fs` | E8 评测 test（原生 2K） | ✅ test 134 场景（train/test 互斥已核，12-23） | `/data/sata/00950754/dl3dv/dl3dv_2k_fs` |
-| UE 渲染数据 91 组 / 417 组 | 人像前馈重建 + 深度监督（24-bit 米制） | 🟡 RGB ✅；**depths ❌ 未上传**（本机 `D:\dataset\训练数据\UE-20261214-417组` 有 79,796 张 depth png ≈109 GiB；服务器 `depths/` 为空），见 §6f | `/data/sata/00950754/datasets/ue_20261208_91`、`ue_20261214_417` |
+| UE 渲染数据 91 组 / 417 组 | 人像前馈重建 + 深度监督（24-bit 米制） | ✅ RGB + **depths 都在服务器**（12-24 更正：417 组 79,796 张 depth png 在 `<archive>/<case>/depths/`，与本机逐张数一致；此前「未上传」是盘点时少看了一层目录）。**缺口是转换**：417 组尚无 `opencv_cameras.json`（91 组有 90 个），需用 23a/23i 按带深度契约转换 | `/data/sata/00950754/datasets/ue_20261208_91`、`ue_20261214_417` |
 | Hypersim（原始） | E6 深度监督（蓝区） / 几何评测 | ✅ **457/457 场景解压完成**（67 号，12-23） | `/data/sata/00950754/datasets/hypersim_raw/scenes` |
 | ScanNet++（原始） | 计划：训练（iPhone LiDAR 深度） | ⏳ **审核已通过，下载脚本与 token 已拿到**（12-24，脚本在本机 `D:\dataset\模型数据\ScanNet++下载脚本`，token 不入库）；**服务器上尚未下载**，见 §6f | 目标 `/data/sata/00950754/datasets/scannetpp_raw` |
 | WildRGB-D（原始） | 计划：训练（物体级 RGB-D 视频，带位姿/深度） | ⏳ **只下了 1/46 类**：`razor` 三卷 ≈178 GiB（已解压 `data/razor`），12-23 为让出磁盘停掉；**其余 45 类 ≈3.2 TB 未下载**（HF 到迪拜 ~27 MB/s，约 1.5 天），见 §6f | `/data/sata/00950754/datasets/wildrgbd` |
@@ -178,7 +178,7 @@ SATA 盘 110 T 已用 26%，**空间不是约束**；约束是**下载链路单�
 
 | 优先 | 数据集 | 服务器现状 | 还缺什么 | 体量 / 预计耗时 | 怎么续（脚本待在 `dubai_h100/` 重写） |
 |---|---|---|---|---|---|
-| ① | **UE depths**（417 组） | `ue_20261214_417/*/depths/` 为空（0 张）；RGB 已在 | 本机 `D:\dataset\训练数据\UE-20261214-417组` 的 79,796 张 `depth_*.png` | 109 GiB（磁盘 117 GB）。链路实测 0.2～2 MB/s，按 1.2 MB/s 均 **≈25 h**；WSL 侧 rsync 需先配跳板密钥 | 旧 52 / 74 号写死旧账号，需按 `hq_h100` 重写（rsync `--partial --append-verify` + sha256 对拍）。E6-2 的 UE 深度源（A 段 20%）靠它 |
+| ① | **UE 417 转换**（depths 已在服务器） | ✅ 79,796 张 depth png 在 `ue_20261214_417/<archive>/<case>/depths/`（12-24 核实，与本机一致；此前「未上传」是盘点时少看一层目录的误判。`dubai_h100/11_ue_depths_upload.ps1` 实测可用但无需再跑） | 转换：417 组没有 `opencv_cameras.json`，需按带深度契约转（23a 的头肩裁剪 + 24-bit 深度解码 → 射线距离 npy，即原计划的 23i） | CPU 任务，体量与 Hypersim 同量级，预计数小时 | 在 `dubai_h100/` 写转换薄壳调 finesplat 的 23a/23i；E6-2 的 UE 深度源（A 段 20%）靠它 |
 | ② | **ScanNet++** | 无目录 | 全部（审核已过） | 默认包 DSLR+ iPhone + 元数据 ≈1.5 TB（iPhone 深度 256×192 在 `iphone/depth`，E6 用它）。下载走 TUM 带 token 的直链，速度【待实测】，按 10 MB/s 估 ≈1.7 天 | **`dubai_h100/12_scannetpp_download.ps1` 已写**（Status 模式已实测）：`$env:SCANNETPP_TOKEN=<token>; .\12_scannetpp_download.ps1 Upload` 把脚本传上去并在服务器生成 600 权限的 yml（token 不入库、日志过滤成 `<TOKEN>`）；再 `Run`（nohup + ionice）与 `Status`。只下 nvs_dslr + iphone、三个 nvs 划分 |
 | ③ | **MVHumanNet++** | `raw/main/` 18 个 `.incomplete` 分卷，224 GiB | 其余分卷 + 合并解压；总量【待核实：modelscope `GAP-Lab/MVHumanNet_plusplus` 的 main 集】 | 已下部分可续传（modelscope `--continue-on-error` 续传）。E6-2 当前配方里它是 0%，**不阻塞训练**，排在 ScanNet++ 之后 | 旧 66 号 `/tmp/66_mvhumannet_download.sh` 已随迁移失效，按新路径重写 |
 | ④ | **WildRGB-D** | `parts/` 只有 `razor` 三卷（≈178 GiB）+ `data/razor`；其余 45 类未下 | 45 类 ≈3.2 TB（93 个分卷中的 90 个） | HF 到迪拜 ~27 MB/s ≈1.5 天；解压后 ≈4 TB，SATA 够 | 旧 14 号 `--repo-type model` + 68 号解压需按新路径重写；E6-2 的 WildRGB-D（A 段 10%）靠它，**不阻塞当前 A2 训练**（清单未含） |
