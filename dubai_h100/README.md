@@ -171,6 +171,8 @@ DATA_SATA="${DATA_SATA:?请设置，例如 /data/sata/hq-gsced-sc/hq_gsced_sc_qm
 | `13_e6_2_a1_launch.sh` | — | 登录节点后台 | **A1 对照臂**（全 loss 正常，与 A2 同清单 / 起点 / 步数）：提 04 冒烟 `e6_2_A1_smoke` → 轮询 ok → 提 05 正式 `e6_2_A1_formal`；作业号记 `logs/runs_index.txt` |
 | `09_fix_migrated_paths.py` | — | 登录节点 | 一次性运维：把数据 json / 清单 / yaml 里迁移前的旧绝对路径批量改为新目录（默认 dry-run，`--apply` 前自动备份原件） |
 | `10_tensorboard.sh` | — | 登录节点 | 后台启动 TensorBoard（127.0.0.1:6006，默认最新一次 formal 运行）并打印本机端口转发命令 |
+| `11_ue_depths_upload.ps1` | 52 / 74 | **本机 PowerShell 7.4+** | UE 417 组 depths（79,796 张 ≈109 GiB）上传：按 case 用 `tar \| ssh.exe` 流式传（WSL 的 ssh 当前不通），每 case 传完核对张数并打 `_UPLOAD_DONE` 标记，重跑按 case 续传；实测 0.94 MB/s ≈33 h。`-Plan` / `-Verify` / `-MaxCases N` |
+| `12_scannetpp_download.ps1` | 66～70（未迁） | **本机 PowerShell** | ScanNet++ 下载薄壳：`Upload`（token 从环境变量 `SCANNETPP_TOKEN` 经 stdin 写入服务器 yml，600 权限，不入库）/ `Run`（服务器 nohup + ionice -c3，日志把 token 过滤成 `<TOKEN>`）/ `Status`。只下 nvs_dslr + iphone，三个 nvs 划分 |
 
 `canada_h100/` 里的 13 / 52 / 57 / 74（上传）、10～12（SA 训练）、66～69（数据下载）、60～65（E8）**没有迁**，
 用到时再按同样方式在本目录重写。
