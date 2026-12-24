@@ -354,7 +354,7 @@ class K9050Prope(nn.Module):
         out = t*cos2 + swap(t)*sin2（swap = 前后半互换），算子数降到约 1/3，数学上逐项等价（导出时与整网前向对拍）。
         B005_ROPE_ORIG=1 退回官方写法做对照。"""
         cos, sin = coeffs
-        if os.environ.get("B005_ROPE_ORIG", "0") != "1":
+        if os.environ.get("B005_ROPE_FUSED", "0") == "1":   # 2026-12-24 真机实测：整块写法在 NPU 上反而慢 25–40%（Concat 代价高），默认用官方写法
             def f(t):
                 if cos.shape[2] != t.shape[2]:
                     n = t.shape[2] // cos.shape[2]
