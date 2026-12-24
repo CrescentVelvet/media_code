@@ -815,6 +815,67 @@ class K9050Appearance(nn.Module):
         x = self._s3_post(len(self.m.stage3) - 1, x, ctx, (P, Pinv))
         return (x[:, self.nreg:],)
 
+    # ---- stage2/3 的单视角 NPU 段（views=1 的 wrap；GPU 注意力步仍按整批/分组做）----
+    # 整批 NPU 段的工作区在 768² 下最大 226 MB，亮屏一站式流程里内存不够（README 约束 30）。
+    # pre/post 里的 LN、qkv 投影、PRoPE 的 P/P_inv 变换、c_proj、MLP 全是逐 token 运算，按视角切开数学等价：
+    # 奇数 PRoPE 块原来把 x reshape 成 [组, 组内视角·L, C] 只是为了让注意力跨视角，NPU 段本身不跨 token。
+    # 调用方喂第 v 个视角的切片与本视角的 P_v/Pinv_v（[1,1,4,4]）。
+    def _v_info(self, stage, P, Pinv):
+        return {"num_input_views": 1, "attn2" if stage == 2 else "attn3": self.p2 if stage == 2 else self.p3,
+                "P": P, "Pinv": Pinv}
+
+    def _sv_pre(self, stage, i, x, P, Pinv):
+        blk = (self.m.stage2 if stage == 2 else self.m.stage3)[i]
+        if i % 2 == 1:
+            return self._attn_pre(blk, x, stage, True, self._v_info(stage, P, Pinv))
+        return self._attn_pre(blk, x, stage, False, None)
+
+    def _sv_post(self, stage, i, x, ctx, P, Pinv):
+        blk = (self.m.stage2 if stage == 2 else self.m.stage3)[i]
+        if i % 2 == 1:
+            return self._attn_post(blk, x, ctx, self._v_info(stage, P, Pinv))
+        return self._attn_post(blk, x, ctx, None)
+
+    def g_s2v_pre0(self, x, P, Pinv):
+        return self._sv_pre(2, 0, x, P, Pinv)
+
+    def g_s2v_mid(self, i):
+        def f(ctx, x, P, Pinv):
+            x = self._sv_post(2, i - 1, x, ctx, P, Pinv)
+            return (*self._sv_pre(2, i, _tap(x), P, Pinv), _tap2(x))
+        return f
+
+    # post / pre 再拆成两个独立段：合并成一个段时，post 的输出 x 同时作为段输出和下一块 LayerNorm 的输入，
+    # 真机上 RoPE 前半段会把这块缓冲原地改写（实测 x cos 0.35，换双旁路也无效）。拆开后 x 经 store 中转。
+    def g_s2v_post(self, i):
+        return lambda ctx, x, P, Pinv: (self._sv_post(2, i - 1, x, ctx, P, Pinv),)
+
+    def g_s2v_pre(self, i):
+        return lambda x, P, Pinv: self._sv_pre(2, i, x, P, Pinv)
+
+    def g_s2v_end(self, ctx, x, P, Pinv):
+        x = self._sv_post(2, len(self.m.stage2) - 1, x, ctx, P, Pinv)
+        return self._s2_tail(x)
+
+    def g_s3v_pre0(self, x, P, Pinv):
+        return self._sv_pre(3, 0, x, P, Pinv)
+
+    def g_s3v_mid(self, i):
+        def f(ctx, x, P, Pinv):
+            x = self._sv_post(3, i - 1, x, ctx, P, Pinv)
+            return (*self._sv_pre(3, i, _tap(x), P, Pinv), _tap2(x))
+        return f
+
+    def g_s3v_post(self, i):
+        return lambda ctx, x, P, Pinv: (self._sv_post(3, i - 1, x, ctx, P, Pinv),)
+
+    def g_s3v_pre(self, i):
+        return lambda x, P, Pinv: self._sv_pre(3, i, x, P, Pinv)
+
+    def g_s3v_end(self, ctx, x, P, Pinv):
+        x = self._sv_post(3, len(self.m.stage3) - 1, x, ctx, P, Pinv)
+        return (x[:, self.nreg:],)
+
     def forward(self, image, fxfycxcy, c2w):
         x1, s1 = self.p0_tokenize_stage1(image, fxfycxcy, c2w)
         if CPU_PROJMATS:
@@ -866,6 +927,13 @@ def _tap(x):
     与被消费的 x 在图里分离后真机 cos 1.000000（107 号探针 gpu_fix_outsum）。
     注意 x 若是分组张量 reshape 出来的别名视图（PRoPE 块 [5,2L,C]→[10,L,C]），消费者必须读 _tap(x) 这个新缓冲、`n    输出读另一个 _tap(x)：两边都读别名时 LayerNorm 原地写回会一起污染（真机实测 cos 0.395 不变）。"""
     return x + x.sum() * 0.0
+
+
+def _tap2(x):
+    """第二个旁路：与 _tap 数值相同但用 Mean 做 0 系数，避免两个旁路被 CSE 合并成一个节点。
+    单视角 mid 段（g_s2v/g_s3v_mid）实测：两个相同的 _tap(x) 在图里只剩一个 ReduceSum，RoPE 前半段的 LayerNorm
+    原地写回把输出 x 一起污染（真机 cos 0.35）。消费者读 _tap(x)，输出读 _tap2(x)。"""
+    return x + x.mean() * 0.0
 
 
 def gpu_emulate(q, k, v, scale=0.125):
@@ -1004,6 +1072,7 @@ def main() -> None:
             rm1 = plucker_raymap(image[0][:1], fxfycxcy[0][:1], c2w[0][:1], wrap1.pix_x, wrap1.pix_y, 1)
         ext.update({"raymap": rm1, "x1": x1_10, "s1": s1_10})
     produced: dict[str, torch.Tensor] = {}
+    g_ref: dict = {}   # GPU 链 stage2/3 整批段的输入/输出，供单视角导出做切片对拍
     part_meta = []
     for k, (name, method, in_names, out_names, is_pre) in enumerate(parts):
         part = Part(wrap, method if callable(method) else getattr(wrap, method))
@@ -1058,6 +1127,8 @@ def main() -> None:
             f"ORT cos>={worst:.6f}; max_rank={mx}; fp32 {size_mib:.1f} MiB (fp16 omc 约 {size_mib/2:.0f} MiB)")
         for n, t in zip(out_names, t_out):
             produced[n] = t
+        if GPU_ATTN and (name.startswith("g_s2") or name.startswith("g_s3")):
+            g_ref[name] = (ins, t_out)   # 整批段的输入/输出，供下面导出单视角段时切出第 v 个视角做等价性检查
         part_meta.append({"name": name, "inputs": in_names, "outputs": out_names,
                           "in_shapes": [list(t.shape) for t in ins], "out_shapes": [list(t.shape) for t in t_out],
                           "onnx": os.path.basename(path), "ort_cos": worst, "max_rank": mx, "fp32_mib": size_mib})
@@ -1083,6 +1154,99 @@ def main() -> None:
     wrap1 = K9050Appearance(model, R, R, 1).to(dev)
     for p in wrap1.parameters():
         p.requires_grad_(False)
+
+    # ---- GPU 链 stage2/3 的 NPU 段按单视角再导一份（g_s2v_* / g_s3v_*）----
+    # 真机逐视角循环 10 次喂入；每段工作区约为整批的 1/10，解决亮屏一站式流程的内存不足（README 约束 30）。
+    # 第 v 个视角的输入 = 整批输入的切片（ctx/x 按视角，P/P_inv 取本视角），参考输出 = 整批输出的对应切片。
+    if GPU_ATTN:
+        vv = 3   # 等价性检查用第 3 个视角
+
+        def _tok(t, odd, g):    # token 优先张量 [V,L,C] 或 [组, g·L, C] → 本视角 [1,L,C]
+            if not odd:
+                return t[vv:vv + 1]
+            return t[vv // g:(vv // g) + 1, (vv % g) * (t.shape[1] // g):(vv % g + 1) * (t.shape[1] // g)]
+
+        def _ch(t, odd, g):     # 通道优先张量 [V,C,L] 或 [组, C, g·L] → 本视角 [1,C,L]
+            if not odd:
+                return t[vv:vv + 1]
+            Lg = t.shape[2] // g
+            return t[vv // g:(vv // g) + 1, :, (vv % g) * Lg:(vv % g + 1) * Lg]
+
+        def _pm(t):             # P / P_inv：stage2 [组,组内,4,4]、stage3 [1,V,4,4] → [1,1,4,4]
+            return t.reshape(V, 4, 4)[vv:vv + 1][:, None]
+
+        # (单视角段名, 可调用, 对应整批段名, stage, 类型)；post{i}/pre{i} 是整批 mid{i} 的两半
+        v_specs = [("g_s2v_pre0", wrap1.g_s2v_pre0, "g_s2_pre0", 2, "pre0")]
+        for stage, pre0, end in ((2, "g_s2v_pre0", "g_s2v_end"), (3, "g_s3v_pre0", "g_s3v_end")):
+            if stage == 3:
+                v_specs.append(("g_s3v_pre0", wrap1.g_s3v_pre0, "g_s3_pre0", 3, "pre0"))
+            nblk = len(wrap.m.stage2 if stage == 2 else wrap.m.stage3)
+            for i in range(1, nblk):
+                v_specs.append((f"g_s{stage}v_post{i}", getattr(wrap1, f"g_s{stage}v_post")(i), f"g_s{stage}_mid{i}", stage, "post"))
+                v_specs.append((f"g_s{stage}v_pre{i}", getattr(wrap1, f"g_s{stage}v_pre")(i), f"g_s{stage}_mid{i}", stage, "pre"))
+            if stage == 2:
+                v_specs.append(("g_s2v_end", wrap1.g_s2v_end, "g_s2_end", 2, "end"))
+        v_specs.append(("g_s3v_end", wrap1.g_s3v_end, "g_s3_end", 3, "end"))
+        for vname, fn, bname, stage, kind in v_specs:
+            ins_b, out_b = g_ref[bname]
+            nblk = len(wrap.m.stage2 if stage == 2 else wrap.m.stage3)
+            # post{i} 是第 i-1 块的 post，pre{i} 是第 i 块的 pre，end 是最后一块的 post + tail
+            if kind == "pre0":
+                blk_i = 0
+            elif kind == "end":
+                blk_i = nblk - 1
+            else:
+                blk_i = int(vname[-1]) - (1 if kind == "post" else 0)
+            odd = blk_i % 2 == 1
+            g = (wrap.gsize if stage == 2 else V) if odd else 1
+            P, Pi = (P2, Pi2) if stage == 2 else (P3, Pi3)
+            # 整批段输入顺序：pre0=[x]；mid/end=[ctx, x, P, Pinv]（纯 RoPE 块导出时 P 被剪掉，这里仍按签名喂）
+            if kind == "pre0":
+                ins_v = [_tok(ins_b[0], False, 1), _pm(P), _pm(Pi)]
+                ref_v = [_ch(out_b[0], False, 1), _ch(out_b[1], False, 1), _ch(out_b[2], False, 1)]
+            elif kind == "end":
+                ins_v = [_tok(ins_b[0], odd, g), _tok(ins_b[1], False, 1), _pm(P), _pm(Pi)]
+                ref_v = [_tok(t, False, 1) for t in out_b]
+            elif kind == "post":
+                ins_v = [_tok(ins_b[0], odd, g), _tok(ins_b[1], False, 1), _pm(P), _pm(Pi)]
+                ref_v = [_tok(out_b[3], False, 1)]
+            else:   # pre：输入是本块 post 的输出 x（整批 mid 的第 4 个输出）
+                ins_v = [_tok(out_b[3], False, 1), _pm(P), _pm(Pi)]
+                ref_v = [_ch(out_b[0], odd, g), _ch(out_b[1], odd, g), _ch(out_b[2], odd, g)]
+            part = Part(wrap1, fn)
+            with torch.no_grad():
+                t_v = part(*ins_v)
+            worst = 1.0
+            for a, b in zip(ref_v, t_v):
+                a, b = a.float().reshape(-1), b.float().reshape(-1)
+                worst = min(worst, float((a @ b) / (a.norm() * b.norm() + 1e-12)))
+            if worst < 0.9999:
+                sys.exit(f"❌ {vname} 单视角与整批 {bname} 的第 {vv} 视角切片不一致 min cos={worst}")
+            path = os.path.join(args.out, f"b005_k9050_v{V}_r{R}_{vname}.onnx")
+            in_names_v = [f"in{i}" for i in range(len(ins_v))]
+            torch.onnx.export(part, tuple(ins_v), path, input_names=in_names_v, output_names=[f"out{i}" for i in range(len(t_v))],
+                              opset_version=args.opset, dynamo=False, do_constant_folding=True)
+            om = onnx.load(path)
+            L.smart_fold_constants(om, tmp_dir=args.out)
+            L.prune_dead(om)
+            expand_to_tile(om)
+            m97.rewrite(om.graph)
+            rewrite_reciprocal(om.graph)
+            om = shape_inference.infer_shapes(om, check_type=False, strict_mode=False)
+            onnx.save(om, path)
+            g_in = [i.name for i in om.graph.input]
+            o2 = ort.InferenceSession(path, providers=["CPUExecutionProvider"]).run(
+                None, {n: t.detach().cpu().numpy() for n, t in zip(g_in, ins_v[:len(g_in)])})
+            worst = 1.0
+            for t, o in zip(t_v, o2):
+                a, b = t.float().cpu().numpy().ravel(), o.ravel()
+                worst = min(worst, float((a @ b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12)))
+            if worst < 0.9999:
+                sys.exit(f"❌ {vname} ORT 对拍不一致 min cos={worst}")
+            out_names_v = ["x2", "s2"] if vname == "g_s2v_end" else ["s3"] if vname == "g_s3v_end" else ["x"] if kind == "post" else ["q", "k", "v"]
+            log(f"[v1] {vname}: in={[list(t.shape) for t in ins_v]} 与整批切片一致 cos>={worst:.6f}; {os.path.getsize(path)/2**20:.0f} MiB(fp32)")
+            part_meta.append({"name": vname, "inputs": in_names_v, "outputs": out_names_v, "per_view": True,
+                              "in_shapes": [list(t.shape) for t in ins_v], "onnx": os.path.basename(path)})
     class P0FromRaymap(nn.Module):
         """raymap（CPU 侧算好）→ 卷积 tokenizer → stage1。单视角 NPU 模型。
         raymap 的按通道广播乘除在 [1,1,256,256] 形状下走 executor_*_ch_broadcast_half_nd 核，真机报 0x56060020。"""
