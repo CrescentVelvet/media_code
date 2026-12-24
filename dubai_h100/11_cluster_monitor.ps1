@@ -80,6 +80,7 @@ function Out-Table($rows, [string[]]$cols) {   # 按显示宽度手动对齐：�
         foreach ($c in $cols) { $v = "$($r.$c)"; $cell = $v + (' ' * ($w[$c] - (Get-DispWidth $v) + 2)); Write-Host $cell -NoNewline }
         Write-Host ''
     }
+    $line = ''; foreach ($c in $cols) { $line += ('-' * $w[$c]) + '  ' }; Write-Host $line -ForegroundColor DarkGray   # 表尾分隔线
 }
 function Format-Hours([double]$h) { if ($h -ge 48) { '{0:0.0} 天' -f ($h / 24) } elseif ($h -ge 1) { '{0:0.0} h' -f $h } else { '{0:0} min' -f ($h * 60) } }
 function To-Hours([string]$d) {   # 把 Slurm 时长（DAYS-HH:MM:SS 或 HH:MM:SS）换成小时
