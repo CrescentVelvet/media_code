@@ -14,6 +14,7 @@ Code used for work in the blue zone.
 
 ## 集群运维
 - [`canada_h100/`](canada_h100/) — **H100 集群（ca-uae 迪拜，`ssh 加研H100服务器`）专用脚本**：建个人 conda 环境、环境体检、8 卡保活占卡 + 链式续期、显卡实时监控、存储三层策略。只放「这台机器本身」的知识（分区/隐藏队列/登录节点无 GPU），**具体算法复现脚本放各自算法目录**。See its [README](canada_h100/README.md).
+- [`dubai_h100/`](dubai_h100/) — **蓝区 H100（迪拜）经温哥华 VPS 跳板的连接与使用**（`ssh hq_h100`，账号 `hq_gsced_sc_qm54ret4`，2026-12-24 起）：跳板机与密钥配置、Slurm 分区与机器信息、排错表；**这台机器的新脚本放这里**。See its [README](dubai_h100/README.md).
 
 ## Algorithms
 - [`depth_pro_2/`](depth_pro_2/) — Apple Depth Pro 2 H+ 三帧联合深度、已知相机 PCD/splat/PCD depth 视频、SfM 单位标定及未截断跨帧一致性评估。⚠️ 权重限非商业科研。See its [README](depth_pro_2/README.md).
