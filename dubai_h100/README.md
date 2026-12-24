@@ -253,14 +253,16 @@ nohup /data/hq-gsced-sc/hq_gsced_sc_qm54ret4/envs/twoxplat/bin/python finesplat/
 
 - **最省事：本机 PowerShell 运行 `.\dubai_h100\11_cluster_monitor.ps1`**（加 `-Watch` 持续刷新，`-History 3` 看最近 3 小时历史）。
   一条 ssh 连接取回节点、作业、排队与训练进度，并按当前步速估算排队作业多久能开跑。
-  不需要在 WSL 里运行。Windows 自带的 PowerShell 默认禁止运行本地脚本，第一次会报「在此系统上禁止运行脚本」，
-  二选一处理（推荐第一种，只对当前用户生效，允许运行本地脚本）：
+  不需要在 WSL 里运行。Windows 自带的 PowerShell 默认禁止运行本地脚本，第一次会报「在此系统上禁止运行脚本」。
+  执行一次下面这条即可（只对当前用户生效）：
 
   ```powershell
-  Set-ExecutionPolicy -Scope CurrentUser RemoteSigned      # 一次即可；之后 .\dubai_h100\11_cluster_monitor.ps1 直接运行
-  powershell -ExecutionPolicy Bypass -File .\dubai_h100\11_cluster_monitor.ps1   # 或每次临时放行，不改系统设置
+  Set-ExecutionPolicy -Scope CurrentUser Bypass            # 一次即可；之后 .\dubai_h100\11_cluster_monitor.ps1 直接运行
   ```
 
+  ⚠️ 这里不能用 `RemoteSigned`：本机把 `C:\code\media_code` 这个目录判成了 Internet 区域（同级其它目录正常，原因未查明，
+  注册表和文件标记里都没找到对应条目），`RemoteSigned` 会要求该目录下的脚本有数字签名，报「未对文件进行数字签名」。
+  临时放行而不改设置的写法：`powershell -ExecutionPolicy Bypass -File .\dubai_h100\11_cluster_monitor.ps1`。
   ⚠️ 本目录的 `.ps1` 必须带 UTF-8 BOM 保存：Windows PowerShell 5.1 读无 BOM 的 UTF-8 会按本地编码解析，
   中文注释被读乱后直接报语法错误（PowerShell 7 不受影响，所以容易漏测）。
 - **手动查时的两个坑**：① 本账号的作业在 Slurm 里**可能显示为 `00950754`，也可能显示为 `hq_gsced_sc_qm54ret4`**
