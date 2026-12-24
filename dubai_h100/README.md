@@ -210,6 +210,11 @@ DUBAI_DIR=$PWD/dubai_h100 nohup bash dubai_h100/13_e6_2_a1_launch.sh >/dev/null 
 `run_status_formal.txt` 的 `stage=A depth_only=0` vs `stage=A2 depth_only=1`；`logs/runs_index.txt` 记所有作业号。
 ⚠️ 本账号 `sacct` 无记录，查作业只能用 `squeue`（见 §4.1）；冒烟可能因 8 卡资源排队，13 号默认最多等 48 h。
 
+**A1 的监控**：本机运行 `.\dubai_h100\11_cluster_monitor.ps1 -Watch`，界面里有一行「A1 启动器（13 号）」，显示启动器后台进程
+是否还在、`logs/a1_launch_status.txt` 的最近一条状态；A1 的冒烟 / 正式作业会带 `*` 出现在作业表里（`e6_2_A1_smoke` / `e6_2_A1_formal`）。
+⚠️ **同一时间只保留一个 13 号启动器**：每个启动器都会在看到冒烟 `status=ok` 后提交一次正式作业，开两个就会提交两个 A1 正式训练。
+启动新的之前先 `pgrep -fa 13_e6_2_a1_launch`，把旧的（包括早期放在 `/tmp` 下的副本）停掉。
+
 迁移遗留（2026-12-24 已处理，记在这里备查）：
 
 - **数据文件里的旧绝对路径**：转换产物的 json（`file_path` / `depth_path` / `bg_path`）、训练清单、yaml 里写的是

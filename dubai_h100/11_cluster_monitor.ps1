@@ -60,6 +60,9 @@ frame() {
     fi
     echo "$name|${step:-?}|$nck|$(basename "${ck:-none}")|${age}s|${st:-running/none}|$se|$tot|$(date +%s)"
   done
+  echo "##LAUNCH"
+  [ -f "$BASE/logs/a1_launch_status.txt" ] && tail -1 "$BASE/logs/a1_launch_status.txt"
+  echo "alive=$(pgrep -fc 13_e6_2_a1_launch 2>/dev/null || echo 0)"
   echo "##END"
 }
 if [ "$ONCE" = "1" ]; then frame; else while true; do frame; sleep "$INTERVAL"; done; fi
@@ -90,7 +93,7 @@ function To-Hours([string]$d) {   # 把 Slurm 时长（DAYS-HH:MM:SS 或 HH:MM:S
 }
 
 function Show-Frame([string[]]$lines) {
-    $sec = ''; $rows = @{ SUMMARY = @(); NODES = @(); JOBS = @(); HIST = @(); TRAIN = @() }
+    $sec = ''; $rows = @{ SUMMARY = @(); NODES = @(); JOBS = @(); HIST = @(); TRAIN = @(); LAUNCH = @() }
     foreach ($l in $lines) {
         if ($l -match '^##(\w+)') { $sec = $Matches[1]; if ($sec -eq 'SUMMARY' -and $l -match '\|(.+)$') { $script:stamp = $Matches[1] }; continue }
         if ($l -and $sec) { $rows[$sec] += ,($l -split '\|') }
@@ -147,6 +150,15 @@ function Show-Frame([string[]]$lines) {
         if ($cands) { $e = $cands | Sort-Object 剩余小时 | Select-Object -First 1
             Write-Host ("   ⏳ 我的 {0} 个 8 卡作业在排队；现在没有整机空闲，最早可能在约 {1} 小时后随作业 {2}（{3}，{4}估算）结束而开跑；若他人作业排在前面的会更久" -f $need8.Count, $e.剩余小时, $e.作业, $e.名称, $e.依据) -ForegroundColor DarkYellow }
     } elseif ($need8.Count -gt 0) { Write-Host "   ✅ 现在有空闲整机，我的排队作业应很快被调度" -ForegroundColor Green }
+
+    # ── A1 启动器（13 号）状态 ──
+    if ($rows.LAUNCH.Count -gt 0) {
+        $aliveLine = $rows.LAUNCH | Where-Object { $_[0] -match '^alive=' } | Select-Object -First 1
+        $alive = if ($aliveLine) { ($aliveLine[0] -replace 'alive=', '') } else { '?' }
+        $last = ($rows.LAUNCH | Where-Object { $_[0] -notmatch '^alive=' } | Select-Object -Last 1) -join ' '
+        $color = if ($alive -ne '0') { 'Green' } else { 'DarkYellow' }
+        Write-Host ("🧪 A1 启动器（13 号）：后台进程 {0} 个   最近状态：{1}" -f $alive, $last) -ForegroundColor $color
+    }
 
     # ── 训练进度 ──
     if ($rows.TRAIN.Count -gt 0) {
