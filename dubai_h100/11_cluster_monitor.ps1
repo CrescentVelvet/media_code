@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   迪拜 H100（经 VPS 跳板）集群监控：本机 PowerShell 运行，经 ssh hq_h100 查 Slurm 与训练进度。
 .EXAMPLE
