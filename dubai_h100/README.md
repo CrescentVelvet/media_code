@@ -240,6 +240,8 @@ nohup /data/hq-gsced-sc/hq_gsced_sc_qm54ret4/envs/twoxplat/bin/python finesplat/
 | `ssh hq_jump` 要密码 | VPS 上没有本机公钥 | 按 2.3 末尾的命令重装 |
 | `ssh` 提示 `UNPROTECTED PRIVATE KEY FILE` | 私钥权限过开 | 按 2.1 执行 `icacls` |
 | `ssh hq_jump` / `ssh hq_h100` 报 `Not allowed at this time` 或握手阶段 `Connection closed` | 跳板机 sshd 9.9 默认开启来源惩罚（PerSourcePenalties）：本机出口 IP 有过「超过登录宽限时间」的连接后被临时拒绝，上限约 10 分钟 | 等几分钟再连，期间不要连续重试；长任务用 `nohup … &` 启动后隔段时间查日志，减少新建连接 |
+| `squeue -u $USER` 为空，但作业明明在跑 | Slurm 里本账号的用户名是 `00950754`（文件系统账号才是 `hq_gsced_sc_qm54ret4`） | 用 `squeue -u 00950754`，或 `squeue -h -t R -o "%i %u %j %M %N" \| grep e6_2` |
+| `squeue -j <作业号>` 报 `Invalid job id specified` | 作业在隐藏分区里，按作业号查不到，不代表作业已结束 | 以作业输出文件（`$E6_2_BASE/logs/*.out`）和训练进程为准 |
 
 ## 5. 与 `canada_h100/` 的关系
 

@@ -20,7 +20,9 @@
 # 参照：E6_2_REF_CKPT_DIR=<含起点单档的目录> 时，同口径再跑一遍作对照（输出 diag_ref_*.json）。
 set -o pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# sbatch 执行的是 spool 目录里的副本，按脚本自身位置找不到 _env.sh；提交方（07 号）导出 DUBAI_DIR 指回本目录
+SCRIPT_DIR="${DUBAI_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+[ -f "$SCRIPT_DIR/_env.sh" ] || { echo "❌ 找不到 _env.sh（SCRIPT_DIR=$SCRIPT_DIR）；请经 07 号提交，或导出 DUBAI_DIR=<仓>/dubai_h100" >&2; exit 1; }
 REPO_DIR="${DUBAI_MC:-$(dirname "$SCRIPT_DIR")}"
 source "$SCRIPT_DIR/_env.sh"
 FS="$REPO_DIR/finesplat"

@@ -25,7 +25,9 @@
 # ⚠️ sbatch 提交时快照脚本本体；直跑模式由 07 号先 cp 快照。训练期间不要改 finesplat/13_exp448_train.py、12d 与 yaml。
 set -o pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# sbatch 执行的是 spool 目录里的副本，按脚本自身位置找不到 _env.sh；提交方（07 号）导出 DUBAI_DIR 指回本目录
+SCRIPT_DIR="${DUBAI_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+[ -f "$SCRIPT_DIR/_env.sh" ] || { echo "❌ 找不到 _env.sh（SCRIPT_DIR=$SCRIPT_DIR）；请经 07 号提交，或导出 DUBAI_DIR=<仓>/dubai_h100" >&2; exit 1; }
 REPO_DIR="${DUBAI_MC:-$(dirname "$SCRIPT_DIR")}"
 source "$SCRIPT_DIR/_env.sh"
 MC="$REPO_DIR"; FS="$MC/finesplat"

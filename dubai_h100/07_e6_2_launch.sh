@@ -11,7 +11,7 @@ set -o pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="${DUBAI_MC:-$(dirname "$SCRIPT_DIR")}"
 source "$SCRIPT_DIR/_env.sh"
-export DUBAI_MC="$REPO_DIR"
+export DUBAI_MC="$REPO_DIR" DUBAI_DIR="$SCRIPT_DIR"   # 作业脚本在 spool 里靠这两个变量找回购和本目录
 FS="$REPO_DIR/finesplat"
 DS="$DATASETS_DIR"
 DL="$DL3DV_768_TRAIN_2K"

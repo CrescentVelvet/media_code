@@ -18,7 +18,9 @@
 # 产出：$E6_2_BASE/smoke_<stage>_b<BATCH>_<jobid>/run_status_smoke.txt（05 号读它，status=ok 才放行）
 # 提交：cd "$E6_2_BASE/logs" && sbatch --export=ALL,E6_2_STAGE=A2,E6_2_DATA_LIST_A=...,E6_2_DATA_LIST_B=... <本脚本>
 set -o pipefail
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# sbatch 执行的是 spool 目录里的副本，按脚本自身位置找不到 _env.sh；提交方（07 号）导出 DUBAI_DIR 指回本目录
+SCRIPT_DIR="${DUBAI_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+[ -f "$SCRIPT_DIR/_env.sh" ] || { echo "❌ 找不到 _env.sh（SCRIPT_DIR=$SCRIPT_DIR）；请经 07 号提交，或导出 DUBAI_DIR=<仓>/dubai_h100" >&2; exit 1; }
 REPO_DIR="${DUBAI_MC:-$(dirname "$SCRIPT_DIR")}"
 source "$SCRIPT_DIR/_env.sh"
 FS="$REPO_DIR/finesplat"
