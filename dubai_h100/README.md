@@ -111,9 +111,10 @@ scp hq_h100:~/remote_file .
 
 ```bash
 sinfo -s                         # 分区与节点
-squeue -u 00950754 -o "%.10i %.14j %.3t %.10M %R"   # 我的作业（Slurm 用户名不是登录名，见 §4.1）
+squeue -h -t R,PD -o "%i|%u|%j|%T|%M|%N|%r" | grep -E "00950754|hq_gsced"   # 我的作业（两个用户名都要查，见 §4.1）
+sinfo -N -o "%N %T %C %m"                      # 节点状态
 srun -p uae-dubai-0 --gres=gpu:1 --pty bash   # 交互式开一张卡
-sacct -u 00950754 -S $(date +%F) -X -o JobID,JobName%30,State,Elapsed   # 今日作业历史
+sacct -u 00950754 -S $(date +%F) -X -o JobID,JobName%30,State,Elapsed; sacct -u hq_gsced_sc_qm54ret4 -S $(date +%F) -X -o JobID,JobName%30,State,Elapsed   # 今日作业历史（sacct 一次只认一个名字）
 ```
 
 ### 3.3 写脚本的规定
@@ -171,6 +172,7 @@ DATA_SATA="${DATA_SATA:?请设置，例如 /data/sata/hq-gsced-sc/hq_gsced_sc_qm
 | `13_e6_2_a1_launch.sh` | — | 登录节点后台 | **A1 对照臂**（全 loss 正常，与 A2 同清单 / 起点 / 步数）：提 04 冒烟 `e6_2_A1_smoke` → 轮询 ok → 提 05 正式 `e6_2_A1_formal`；作业号记 `logs/runs_index.txt` |
 | `09_fix_migrated_paths.py` | — | 登录节点 | 一次性运维：把数据 json / 清单 / yaml 里迁移前的旧绝对路径批量改为新目录（默认 dry-run，`--apply` 前自动备份原件） |
 | `10_tensorboard.sh` | — | 登录节点 | 后台启动 TensorBoard（127.0.0.1:6006，默认最新一次 formal 运行）并打印本机端口转发命令 |
+| `11_cluster_monitor.ps1` | 11_gpu_monitor.py | **本机 PowerShell** | 集群监控：节点 GPU/CPU/内存占用、全部作业与排队原因、我的作业、训练进度、排队等待估算；`-Watch` 持续刷新 |
 | `11_ue_depths_upload.ps1` | 52 / 74 | **本机 PowerShell 7.4+** | UE 417 组 depths（79,796 张 ≈109 GiB）上传：按 case 用 `tar \| ssh.exe` 流式传（WSL 的 ssh 当前不通），每 case 传完核对张数并打 `_UPLOAD_DONE` 标记，重跑按 case 续传；实测 0.94 MB/s ≈33 h。`-Plan` / `-Verify` / `-MaxCases N` |
 | `12_scannetpp_download.ps1` | 66～70（未迁） | **本机 PowerShell** | ScanNet++ 下载薄壳：`Upload`（token 从环境变量 `SCANNETPP_TOKEN` 经 stdin 写入服务器 yml，600 权限，不入库）/ `Run`（服务器 nohup + ionice -c3，日志把 token 过滤成 `<TOKEN>`）/ `Status`。只下 nvs_dslr + iphone，三个 nvs 划分 |
 
@@ -249,17 +251,19 @@ nohup /data/hq-gsced-sc/hq_gsced_sc_qm54ret4/envs/twoxplat/bin/python finesplat/
 
 ### 4.1 查作业：用户名不是登录名，作业在隐藏分区
 
-- **Slurm 里本账号的用户名是 `00950754`**，文件系统账号才是 `hq_gsced_sc_qm54ret4`。
-  `squeue -u hq_gsced_sc_qm54ret4` 永远为空，`sacctmgr show user where name=hq_…` 也查不到。要看自己的作业：
+- **最省事：本机 PowerShell 运行 `.\dubai_h100\11_cluster_monitor.ps1`**（加 `-Watch` 持续刷新，`-History 3` 看最近 3 小时历史）。
+  一条 ssh 连接取回节点、作业、排队与训练进度，并按当前步速估算排队作业多久能开跑。
+- **手动查时的两个坑**：① 本账号的作业在 Slurm 里**可能显示为 `00950754`，也可能显示为 `hq_gsced_sc_qm54ret4`**
+  （12-24 两个名字都出现过），所以两个都要查；② 作业在隐藏分区，`squeue -j <作业号>` 会报
+  `Invalid job id specified`，这不代表作业结束；`sacctmgr` 对新名字也查不到。要看自己的作业：
 
   ```bash
-  squeue -u 00950754 -o "%.10i %.14j %.3t %.10M %.10l %R"
-  squeue -h -t R -o "%i %u %j %M %N" | grep e6_2      # 不依赖用户名的写法
-  sacct -u 00950754 -S $(date +%F) -X -o JobID,JobName%20,State,Elapsed,ExitCode
+  squeue -h -t R,PD -o "%i|%u|%j|%T|%M|%l|%b|%N|%r" | grep -E "00950754|hq_gsced"   # 我的运行 + 排队作业
+  squeue -u 00950754 -o "%.10i %.14j %.3t %.10M %.10l %R"; squeue -u hq_gsced_sc_qm54ret4 -o "%.10i %.14j %.3t %.10M %.10l %R"
+  for u in 00950754 hq_gsced_sc_qm54ret4; do sacct -u $u -S $(date +%F) -X -o JobID,JobName%20,State,Elapsed,ExitCode; done   # sacct 一次只认一个名字
   ```
 
-- **`squeue -j <作业号>` 会报 `Invalid job id specified`**，因为作业在隐藏分区里。这不代表作业结束。
-  判断作业是否活着，看作业输出文件是否在更新、训练进程是否存在：
+- 判断作业是否活着，看作业输出文件是否在更新、训练进程是否存在：
 
   ```bash
   ls -t $E6_2_BASE/logs/e6_2_formal_*.out | head -1 | xargs tail -3
@@ -338,7 +342,7 @@ ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -L 6006:127.0.0.1:6
 | `ssh hq_jump` 要密码 | VPS 上没有本机公钥 | 按 2.3 末尾的命令重装 |
 | `ssh` 提示 `UNPROTECTED PRIVATE KEY FILE` | 私钥权限过开 | 按 2.1 执行 `icacls` |
 | `ssh hq_jump` / `ssh hq_h100` 报 `Not allowed at this time` 或握手阶段 `Connection closed` | 跳板机 sshd 9.9 默认开启来源惩罚（PerSourcePenalties）：本机出口 IP 有过「超过登录宽限时间」的连接后被临时拒绝，上限约 10 分钟 | 等几分钟再连，期间不要连续重试；长任务用 `nohup … &` 启动后隔段时间查日志，减少新建连接 |
-| `squeue -u $USER` 为空，但作业明明在跑 | Slurm 里本账号的用户名是 `00950754`（文件系统账号才是 `hq_gsced_sc_qm54ret4`） | 用 `squeue -u 00950754`，或 `squeue -h -t R -o "%i %u %j %M %N" \| grep e6_2` |
+| `squeue -u $USER` 为空，但作业明明在跑 | 作业在 Slurm 里显示的用户名可能是 `00950754` 或 `hq_gsced_sc_qm54ret4` | 用 11 号监控脚本，或两个名字都查一遍 |
 | `squeue -j <作业号>` 报 `Invalid job id specified` | 作业在隐藏分区里，按作业号查不到，不代表作业已结束 | 以作业输出文件（`$E6_2_BASE/logs/*.out`）和训练进程为准 |
 
 ## 6. 与 `canada_h100/` 的关系
