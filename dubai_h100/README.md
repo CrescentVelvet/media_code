@@ -168,6 +168,7 @@ DATA_SATA="${DATA_SATA:?请设置，例如 /data/sata/hq-gsced-sc/hq_gsced_sc_qm
 | `06_e6_2_monitor_job.bash` | 73 | 1 卡作业 | 几何监控：对若干档 ckpt 跑 71 号 dist 直方图（闸门 1 / 2） |
 | `07_e6_2_launch.sh` | 76 | 登录节点 | 一键：117 补键 → 92 出 A 段清单 → 02 门 → 提交 05（A2 段） |
 | `08_e6_2_wait_convert_launch.sh` | 77 | 登录节点后台 | 等 G-Objaverse 转换完成并核对产物后调 07 |
+| `13_e6_2_a1_launch.sh` | — | 登录节点后台 | **A1 对照臂**（全 loss 正常，与 A2 同清单 / 起点 / 步数）：提 04 冒烟 `e6_2_A1_smoke` → 轮询 ok → 提 05 正式 `e6_2_A1_formal`；作业号记 `logs/runs_index.txt` |
 | `09_fix_migrated_paths.py` | — | 登录节点 | 一次性运维：把数据 json / 清单 / yaml 里迁移前的旧绝对路径批量改为新目录（默认 dry-run，`--apply` 前自动备份原件） |
 | `10_tensorboard.sh` | — | 登录节点 | 后台启动 TensorBoard（127.0.0.1:6006，默认最新一次 formal 运行）并打印本机端口转发命令 |
 
@@ -191,6 +192,18 @@ cd "$E6_2_BASE/logs" && sbatch --export=ALL,E6_2_STAGE=A2,E6_2_DATA_LIST_A=<A �
 ```
 
 作业输出 `%x_%j.out` 落在提交时所在目录，所以统一在 `$E6_2_BASE/logs` 下提交。
+
+**A1 对照臂**（2026-12-24 加）：A2 是 depth-only，A1 是全部 loss 正常，两臂同清单 / 同起点 / 同 lr / 同 `DEPTH_W`，
+唯一变量 RGB 开关。提交用 13 号（冒烟 ok 后自动提正式；冒烟已提交可用 `E6_2_A1_SMOKE_JOB=<id>` 只等结果）：
+
+```bash
+cd /data/hq-gsced-sc/hq_gsced_sc_qm54ret4/code/media_code && git pull --ff-only
+DUBAI_DIR=$PWD/dubai_h100 nohup bash dubai_h100/13_e6_2_a1_launch.sh >/dev/null 2>&1 &
+```
+
+两臂的区分：作业名后缀 `_A1_` / A2 沿用 `e6_2_formal`；输出目录 `formal_A_8gpu_b1` vs `formal_A2_8gpu_b1`；
+`run_status_formal.txt` 的 `stage=A depth_only=0` vs `stage=A2 depth_only=1`；`logs/runs_index.txt` 记所有作业号。
+⚠️ 本账号 `sacct` 无记录，查作业只能用 `squeue`（见 §4.1）；冒烟可能因 8 卡资源排队，13 号默认最多等 48 h。
 
 迁移遗留（2026-12-24 已处理，记在这里备查）：
 

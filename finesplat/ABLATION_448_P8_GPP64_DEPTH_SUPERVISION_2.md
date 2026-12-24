@@ -146,6 +146,7 @@ B 段学外观，按**产品域**加权——DL3DV 为主，深度锚保几何�
   | 清单 | ✅ `train_mix_e6_2A.txt` 50,476 行：DL3DV 768 14,421（28.6%）/ Hypersim 18,028（35.7%）/ G-Objaverse 10,816（21.4%）/ BlendedMVS 7,211（14.3%），与 r0 归一化配比一致；2Xplat_e8 仓 9 个补丁标记齐全（含 random-view） |
   | 运行 | 05:05 开训，06:26 至 step 5,680；iter 中位 **0.46 s**（60K 外推 ≈ 7.7 h）；OOM 0 / NaN 0 / Traceback 0；已存 `ckpt_0000000000004000.pt`；日志行中有深度样本占 74.5%（预期 ≈71%）；`depth_mae_m` 自起步 ≈1.6 m 降至 0.08–0.46 m（逐样本波动大，趋势以 73 号 / 23 号为准） |
   | 监控 | tensorboard 已在新机起（`stage1_e6_2_r0/logs/tensorboard_6006.log`，端口 6006，经跳板转发）；闸门 1：73 号 `E6_2_STAGE=A2 E6_2_RES=768 E6_2_CKPTS=20000,40000,60000` |
+  | **A1 对照臂已排队**（2026-12-24 06:59） | 峰哥决定同时跑 A1（全部 loss 正常；与 A2 同清单 `train_mix_e6_2A.txt`、同起点、同 lr / `DEPTH_W` / 60K，唯一变量 RGB 开关）。冒烟作业 `134239495`（`e6_2_A1_smoke`，PD 等 8 卡），ok 后由 `dubai_h100/13_e6_2_a1_launch.sh` 自动提正式（`e6_2_A1_formal` → `formal_A_8gpu_b1`，`depth_only=0`）。两臂以作业名后缀、输出目录、`run_status` 的 `stage/depth_only` 区分，作业号记 `stage1_e6_2_r0/logs/runs_index.txt`。A1 的 04 号冒烟同时是 768² 下带 perceptual（VGG19）的首次显存实测。判读按 §1.5 对照臂设计：A-60K 比几何（Hypersim target 深度 MAE、留出深度 MAE）与 DL3DV 一致性（91 号），A2 的可证伪预测见该节 |
 
 **「深度样本占比」要拆成两个指标**（2026-12-22，WorkBuddy 建议修正版）：「A 段深度样本 80%」把两件
 不同的事装进了一个数——深度监督的曝光量，与合成域的域代价。E6-1 的剂量关系（§7 原因 A）测的是**Hypersim 合成域
