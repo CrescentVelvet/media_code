@@ -53,7 +53,12 @@ frame() {
     ck=$(ls -1 "$d"/ckpt_formal/ckpt_*.pt 2>/dev/null | sort | tail -1)
     age=$(( $(date +%s) - $(stat -c %Y "$log" 2>/dev/null || echo 0) ))
     st=$(grep -oE "finished=[01]|rc=[0-9]+" "$d"/run_status_formal.txt 2>/dev/null | tr '\n' ' ')
-    echo "$name|${step:-?}|$nck|$(basename "${ck:-none}")|${age}s|${st:-running/none}"
+    tot=$(grep -m1 -oE "^ *stop_steps: *[0-9]+" "$d"/e6_2_formal_*.yaml 2>/dev/null | grep -oE "[0-9]+$"); tot=${tot:-60000}
+    se=0; b=$(basename "$log" 2>/dev/null); ts=${b#formal_}     # 日志名 formal_YYYYMMDD_HHMMSS.log → 开训时刻
+    if [[ "$ts" =~ ^([0-9]{8})_([0-9]{4}) ]]; then
+      se=$(date -d "${BASH_REMATCH[1]:0:4}-${BASH_REMATCH[1]:4:2}-${BASH_REMATCH[1]:6:2} ${BASH_REMATCH[2]:0:2}:${BASH_REMATCH[2]:2:2}" +%s 2>/dev/null || echo 0)
+    fi
+    echo "$name|${step:-?}|$nck|$(basename "${ck:-none}")|${age}s|${st:-running/none}|$se|$tot|$(date +%s)"
   done
   echo "##END"
 }
@@ -62,6 +67,21 @@ if [ "$ONCE" = "1" ]; then frame; else while true; do frame; sleep "$INTERVAL"; 
 $remote = $remote.Replace('__ONCE__', $frames).Replace('__INTERVAL__', $Interval).Replace('__HISTORY__', $History).Replace('__MY__', $myUsers)
 
 function Convert-GpuCount([string]$s) { if ($s -match 'gres/gpu:?\w*:(\d+)') { [int]$Matches[1] } elseif ($s -match 'gpu[:\w]*:(\d+)') { [int]$Matches[1] } else { 0 } }
+function Get-DispWidth([string]$s) {   # 控制台里 CJK 字符占 2 格；Format-Table 不处理这一点，所以自己算宽度对齐
+    $w = 0; foreach ($ch in $s.ToCharArray()) { $c = [int]$ch; if ($c -ge 0x1100 -and -not ($c -ge 0xFF61 -and $c -le 0xFF9F)) { $w += 2 } else { $w += 1 } }; $w
+}
+function Out-Table($rows, [string[]]$cols) {   # 按显示宽度手动对齐：表头、分隔线、各行右补空格
+    if (-not $rows -or $rows.Count -eq 0) { return }
+    $w = @{}; foreach ($c in $cols) { $w[$c] = Get-DispWidth $c; foreach ($r in $rows) { $v = "$($r.$c)"; if ((Get-DispWidth $v) -gt $w[$c]) { $w[$c] = Get-DispWidth $v } } }
+    $line = ''; foreach ($c in $cols) { $line += $c + (' ' * ($w[$c] - (Get-DispWidth $c) + 2)) }; Write-Host $line
+    $line = ''; foreach ($c in $cols) { $line += ('-' * $w[$c]) + '  ' }; Write-Host $line -ForegroundColor DarkGray
+    foreach ($r in $rows) {
+        $line = ''; $first = $true
+        foreach ($c in $cols) { $v = "$($r.$c)"; $cell = $v + (' ' * ($w[$c] - (Get-DispWidth $v) + 2)); Write-Host $cell -NoNewline }
+        Write-Host ''
+    }
+}
+function Format-Hours([double]$h) { if ($h -ge 48) { '{0:0.0} 天' -f ($h / 24) } elseif ($h -ge 1) { '{0:0.0} h' -f $h } else { '{0:0} min' -f ($h * 60) } }
 function To-Hours([string]$d) {   # 把 Slurm 时长（DAYS-HH:MM:SS 或 HH:MM:SS）换成小时
     if ($d -match '^(\d+)-(\d+):(\d+):(\d+)$') { return [int]$Matches[1]*24 + [int]$Matches[2] + [int]$Matches[3]/60 }
     if ($d -match '^(\d+):(\d+):(\d+)$') { return [int]$Matches[1] + [int]$Matches[2]/60 }
@@ -92,7 +112,7 @@ function Show-Frame([string[]]$lines) {
         }
     }
     Write-Host "`n📦 节点" -ForegroundColor Yellow
-    $nodeObjs | Format-Table -AutoSize | Out-String -Width 160 | Write-Host
+    Out-Table $nodeObjs @('节点', '状态', 'GPU已用', 'CPU已用', '内存已用G', '空闲内存G', '总内存G')
     $freeFull = @($nodeObjs | Where-Object { $_.'GPU已用' -eq '0/8' }).Count
 
     # ── 作业 ──
@@ -107,7 +127,7 @@ function Show-Frame([string[]]$lines) {
     $running = @($jobObjs | Where-Object 状态 -eq 'RUNNING'); $pending = @($jobObjs | Where-Object 状态 -eq 'PENDING')
     $myRun = @($running | Where-Object 我 -eq '*'); $myPend = @($pending | Where-Object 我 -eq '*')
     Write-Host ("📋 作业：运行 {0}（我的 {1}）   排队 {2}（我的 {3}）   整机 8 卡空闲节点：{4}" -f $running.Count, $myRun.Count, $pending.Count, $myPend.Count, $freeFull) -ForegroundColor Yellow
-    if ($jobObjs) { $jobObjs | Sort-Object 状态, 我 -Descending | Format-Table -AutoSize | Out-String -Width 200 | Write-Host }
+    if ($jobObjs) { Out-Table ($jobObjs | Sort-Object 状态, 我 -Descending) @('我', '作业号', '用户', '名称', '状态', '已运行', '时限', 'GPU', '节点或原因') }
     # 训练步速：最新步 / 已运行时长 → 剩余时间（60K 步）；只对能在 TRAIN 里对上的 formal 作业使用
     $stepOf = @{}
     foreach ($t in $rows.TRAIN) { if ($t[1] -match '^\d+$') { $stepOf[$t[0]] = [int]$t[1] } }
@@ -130,10 +150,26 @@ function Show-Frame([string[]]$lines) {
     # ── 训练进度 ──
     if ($rows.TRAIN.Count -gt 0) {
         Write-Host "🏋️  训练进度（E6_2_BASE 下的 formal_* 运行）" -ForegroundColor Yellow
-        $trainObjs = foreach ($t in $rows.TRAIN) {
-            [pscustomobject]@{ 运行 = $t[0]; 最新步 = $t[1]; 'ckpt数' = $t[2]; 最新ckpt = $t[3]; '日志距今' = $t[4]; 状态 = $t[5] }
+        $barLen = 40
+        foreach ($t in $rows.TRAIN) {
+            $name = $t[0]; $step = 0; [void][int]::TryParse("$($t[1])", [ref]$step)
+            $total = 60000; [void][int]::TryParse("$($t[7])", [ref]$total)
+            $start = 0L; [void][long]::TryParse("$($t[6])", [ref]$start); $now = 0L; [void][long]::TryParse("$($t[8])", [ref]$now)
+            $pct = if ($total -gt 0) { [math]::Min(1.0, $step / $total) } else { 0 }
+            $filled = [int][math]::Floor($pct * $barLen); $bar = ('#' * $filled) + ('-' * ($barLen - $filled))
+            Write-Host ("   {0}" -f $name) -NoNewline -ForegroundColor White
+            Write-Host ("  [{0}] {1,5:0.0}%  {2}/{3}" -f $bar, ($pct * 100), $step, $total)
+            $line = "      "
+            if ($start -gt 0 -and $step -gt 50) {
+                $elapsedH = ($now - $start) / 3600.0
+                $sps = ($now - $start) / $step
+                $remainH = ($total - $step) * $sps / 3600.0
+                $eta = [DateTimeOffset]::FromUnixTimeSeconds($now + [long](($total - $step) * $sps)).LocalDateTime
+                $line += ("已耗时 {0}   每步 {1:0.00} s   预计还需 {2}   预计完成 {3:MM-dd HH:mm}（本机时间）" -f (Format-Hours $elapsedH), $sps, (Format-Hours $remainH), $eta)
+            } else { $line += "刚启动，步数太少，暂不估算" }
+            Write-Host $line -ForegroundColor Green
+            Write-Host ("      权重 {0} 档，最新 {1}   日志 {2} 前更新   状态 {3}" -f $t[2], $t[3], $t[4], $t[5]) -ForegroundColor DarkGray
         }
-        $trainObjs | Format-Table -AutoSize | Out-String -Width 160 | Write-Host
     }
     if ($rows.HIST.Count -gt 0) {
         Write-Host "🕓 最近 $History 小时作业历史" -ForegroundColor Yellow
