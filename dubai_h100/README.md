@@ -176,6 +176,8 @@ DATA_SATA="${DATA_SATA:?请设置，例如 /data/sata/hq-gsced-sc/hq_gsced_sc_qm
 | `11_ue_depths_upload.ps1` | 52 / 74 | **本机 PowerShell 7.4+** | UE 417 组 depths（79,796 张 ≈109 GiB）上传：按 case 用 `tar \| ssh.exe` 流式传（WSL 的 ssh 当前不通），每 case 传完核对张数并打 `_UPLOAD_DONE` 标记，重跑按 case 续传；实测 0.94 MB/s ≈33 h。`-Plan` / `-Verify` / `-MaxCases N` |
 | `12_scannetpp_download.ps1` | 66～70（未迁） | **本机 PowerShell** | ScanNet++ 下载薄壳：`Upload`（token 从环境变量 `SCANNETPP_TOKEN` 经 stdin 写入服务器 yml，600 权限，不入库）/ `Run`（服务器 nohup + ionice -c3，日志把 token 过滤成 `<TOKEN>`）/ `Status`。只下 nvs_dslr + iphone，三个 nvs 划分 |
 | `14_ue_convert.sh` | 23i | 登录节点 | UE 417 组（含 24-bit 深度）→ E6-2 训练契约：`run`（6 archive × `UE_SHARDS`=2 份并行 nohup，自带 `--skip-existing`，重跑只补失败 case）/ `status` / `merge`（全部 Done 后合并清单到 `ue_417_fs/lists/train.txt`，写 `_PREP_DONE`）。产物口径见 `canada_h100/DATASETS.md` §3 |
+| `15_mvhumannet_download.sh` | 66（未迁） | 登录节点 | MVHumanNet++ 下载薄壳（ModelScope，接替 66 号）：`run`（nohup + ionice，`MVH_SETS` 选 main/depth/normal，`MVH_JOBS` 并发，SDK 续传 .incomplete，外层重试）/ `status` / `list`。⚠️ 直接调 `envs/msenv/bin/modelscope` 会因旧 shebang 失败，脚本用 `$MS_PY -c …run_cmd()` 绕开 |
+| `16_wildrgbd_download.sh` | 14 / 68（未迁） | 登录节点 | WildRGB-D 下载薄壳：复用 `canada_h100/14_download_dl3dv.py`（Range 续传 + 校验），`run`（nohup，默认 `WR_INCLUDE='^(?!razor)'` 排除已下类别，`WR_JOBS` 并发）/ `status`。用系统 `python3`（twoxplat env 缺 CA）。解压仍用 68 号 |
 
 `canada_h100/` 里的 13 / 52 / 57 / 74（上传）、10～12（SA 训练）、66～69（数据下载）、60～65（E8）**没有迁**，
 用到时再按同样方式在本目录重写。

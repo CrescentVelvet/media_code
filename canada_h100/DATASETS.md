@@ -3,7 +3,7 @@
 > 🔴 **2026-12-24 账号与路径变更**：数据已整体迁到新账号，连接改走 `ssh hq_h100`（见 `dubai_h100/README.md`）。
 > 下文所有 `/data/sata/00950754/...` 读作 `/data/sata/hq-gsced-sc/hq_gsced_sc_qm54ret4/...`，
 > `/data/00950754/...` 读作 `/data/hq-gsced-sc/hq_gsced_sc_qm54ret4/...`。本文只做**数据盘点**；
-> 新脚本一律写在 `dubai_h100/`：已有 11 号（UE depths 上传）、12 号（ScanNet++ 下载）、14 号（UE 转换）；
+> 新脚本一律写在 `dubai_h100/`：已有 11 号（UE depths 上传）、12 号（ScanNet++ 下载）、14 号（UE 转换）、15 号（MVHumanNet++ 下载）、16 号（WildRGB-D 下载）；
 > 其余下载 / 上传脚本（13 / 52 / 57 / 66～70 / 74）尚未迁移。**各数据集下载 / 解压 / 转换进度见 §0 表与 §6f（12-24 盘点）。**
 > **下载待办见 §6f（2026-12-24 盘点）。**
 
@@ -32,8 +32,8 @@
 | `blendedmvs_fs` | **E6-2 深度源**（A 段 14.3%） | ✅ **转换完成**：194 场景、48,978 帧、42 GB，清单 `lists/train.txt` | `/data/sata/00950754/datasets/blendedmvs_fs` |
 | `ue_417_fs` | **E6-2 深度源**（计划 A 段 20%，尚未入清单） | ✅ **转换完成**（12-24）：416 case / 79,728 帧 / 158 GB，清单 `lists/train.txt`；待 82 号尺度验收、92 号并入清单 | `/data/sata/00950754/datasets/ue_417_fs` |
 | ScanNet++（原始） | 计划：训练（iPhone LiDAR 深度） | ⏳ **下载中**（12 号，12-24 07:19 起 nohup）：12-24 09:30 已到 **53 个场景 / 51 GB**（每场景 dslr + iphone），实测 ≈6.7 MB/s；默认包 ≈1.5 TB，按此速度约 **2.5 天**。中断后重跑 `12 号 Run` 续传。解压 / 转换（23f）未开始，见 §6f ② | 目标 `/data/sata/00950754/datasets/scannetpp_raw`（已建：`data/`、`metadata/`、`splits/`） |
-| WildRGB-D（原始） | 计划：训练（物体级 RGB-D 视频，带位姿/深度） | ⏳ **只下了 1/46 类**：`razor` 三卷 ≈178 GiB（已解压 `data/razor`），12-23 为让出磁盘停掉；**其余 45 类 ≈3.2 TB 未下载**（HF 到迪拜 ~27 MB/s，约 1.5 天），见 §6f | `/data/sata/00950754/datasets/wildrgbd` |
-| MVHumanNet++（原始） | 候选：多视角人体（16 机位、1024²、带 mask/相机/SMPL-X/深度/法线） | 🅿️ **下载已暂停**（12-24，给数据转换让路；当前配方里占 0%，不阻塞训练）：`main/` 18 个分卷中 15 个 `.incomplete`，共 224 GiB；depth / normal 0.67 TB 未开始。恢复时用 modelscope `--continue-on-error` 续传，脚本待在 `dubai_h100/` 重写（旧 66 号已失效） | `/data/sata/00950754/datasets/mvhumannet_pp/raw/main` |
+| WildRGB-D（原始） | 计划：训练（物体级 RGB-D 视频，带位姿/深度） | ⏳ **下载中**（`dubai_h100/16_wildrgbd_download.sh`，12-24 09:45 起 nohup，复用 14 号下载器、排除已完成的 razor）：三路并行时实测 ≈120 MB/s，3.3 TB / 91 文件 ETA ≈8 h；下完用 68 号解压（分卷 zip 拼接） | `/data/sata/00950754/datasets/wildrgbd` |
+| MVHumanNet++（原始） | 候选：多视角人体（16 机位、1024²、带 mask/相机/SMPL-X/深度/法线） | ⏳ **下载中**（`dubai_h100/15_mvhumannet_download.sh`，12-24 09:45 起 nohup，先下 main 24 卷，续传已有 3 卷）：实测 ≈100 MB/s（4 并发），main 剩余 ≈870 GB 约 2.5 h；depth / normal 待 main 完成后 `MVH_SETS="depth normal"` 再起。匿名即可下载（授权问题已不存在） | `/data/sata/00950754/datasets/mvhumannet_pp/raw/main` |
 | BlendedMVS / +（原始） | 候选：真实场景 MVS，带深度图（Hypersim 之外的真实域几何监督） | ✅ **plus 已解压**（194 个顶层目录 / 104 GB，69 号，12-23）；⚠️ `data/base` 为空（281 MB 包解压后无场景，待查）；++ / 高清 / 网格未下。**深度尺度已核实（12-23）：非米制、每场景任意尺度，但场景内深度与相机同尺度 → 可用于 E6 深度监督，见 §6c**。**转换 ✅ 完成**（23g，12-23）：`datasets/blendedmvs_fs`，194/194 场景、48,978 帧、42 GB，json 键与 random-view 标记已核对（12-24） | `/data/sata/00950754/datasets/blendedmvs/data/{base,plus,supp}` |
 | G-Objaverse 280K（原始） | 候选：物体级 G-buffer 渲染（40 视角、深度/法线/反照率） | ✅ **Human-Shape 子集 10,324 物体已解压**（70 号，12-23）；全集 6.5 TB 不下。**深度已核实（12-23）**：`_nd.exr` ch3 = z 深度，规范化单位、跨物体一致 → 可作 E6 深度监督，见 §6d。**转换 ✅ 完成**（23h，12-23；12-24 收尾）：`datasets/gobjaverse_fs`，10,323 物体、88 GB，清单 `gobjaverse_fs/lists/train.txt`，json 键已用 117 号复核（10,334/10,334 正确） | `/data/sata/00950754/datasets/gobjaverse/data` |
 | FineSplat_Datasets `scannetpp/`（官方 test 包） | 计划：ScanNet++ 官方协议评测 | 📋 复用 14 号 + `--include` | 目标 `/data/sata/00950754/datasets/scannetpp` |
@@ -188,7 +188,7 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 
 现状一句话（**2026-12-24 09:30 实测**）：**训练这一波用的四源（DL3DV / Hypersim / BlendedMVS / G-Objaverse）已全部就位且转换完成**，
 UE 417 带深度转换也已完成（416 case）。还在路上的只有两类：**正在下载的 ScanNet++**（53 场景 / 51 GB，约 2.5 天）、
-**暂停 / 未开始的 MVHumanNet++ 与 WildRGB-D**（当前配方里分别占 0% / 10%，WildRGB-D 未进当前 A2 清单）。
+**MVHumanNet++ 与 WildRGB-D 已于 12-24 09:45 起并行下载**（分别 ≈100 / ≈120 MB/s；当前配方里占 0% / 10%）。链路总入口实测 284 MB/s，瓶颈是各源端限速而非带宽。
 SATA 盘 110 T 已用 26%，**空间不是约束**；约束是**下载链路单流 5～7 MB/s**（实测，与训练 dataloader 共享阵列时会更低）。
 
 | 数据集 | 下载 | 解压 | 转换 | 一句话 |
@@ -199,16 +199,16 @@ SATA 盘 110 T 已用 26%，**空间不是约束**；约束是**下载链路单�
 | BlendedMVS plus | ✅ 194 目录 | ✅ 104 GB | ✅ `blendedmvs_fs` 194 场景（42 GB） | A 段 14.3% 已在训 |
 | UE 417 | ✅ RGB + depths | — | ✅ `ue_417_fs` 416 case（158 GB） | 待 82 号验收、92 号并入清单 |
 | ScanNet++ | ⏳ 53 场景 / 51 GB | ⬜ | ⬜（23f 待写） | 约 2.5 天下完 |
-| MVHumanNet++ | 🅿️ 224 GiB（15/18 分卷未完） | ⬜ | ⬜ | 已暂停，配方占 0% |
-| WildRGB-D | ⏳ 1/46 类（razor 178 GB） | ✅ razor | ⬜（23j 待写） | 其余 45 类 ≈3.2 TB 未下 |
+| MVHumanNet++ | ⏳ 下载中（15 号，09:45 起）：main 3/24 卷完成、15 卷续传中，≈100 MB/s | ⬜ | ⬜ | main 约 2.5 h；之后 `MVH_SETS="depth normal" bash 15 run` |
+| WildRGB-D | ⏳ 下载中（16 号，09:45 起）：razor 已齐，其余 45 类 ≈3.2 TB，≈120 MB/s，ETA ≈8 h | ✅ razor；其余待 68 号 | ⬜（23j 待写） | 下完逐类解压（峰值 ≈ 该类 ×2 空间） |
 
 
 | 优先 | 数据集 | 服务器现状 | 还缺什么 | 体量 / 预计耗时 | 怎么续（脚本待在 `dubai_h100/` 重写） |
 |---|---|---|---|---|---|
 | ① | **UE 417 转换** | ✅ 完成（12-24）：416 case / 79,728 帧 / 158 GB，清单 `datasets/ue_417_fs/lists/train.txt` | 82 号尺度验收；92 号并入 E6-2 清单（UE 尚未进当前 A2 训练清单） | — | `dubai_h100/14_ue_convert.sh status` 可复查；口径见 §3 |
 | ② | **ScanNet++** | ⏳ **下载中**：53 场景 / 51 GB（12-24 09:30，07:19 启动，≈6.7 MB/s） | 其余场景（默认包 ≈1.5 TB）；解压；23f 转换 | 按当前速度约 **2.5 天**下完；转换 CPU 任务待估 | 中断后重跑 `dubai_h100/12_scannetpp_download.ps1 Run` 续传；`Status` 看进度。日志 `scannetpp_logs/scannetpp_20261224_071911.log` |
-| ③ | **MVHumanNet++** | 🅿️ **已暂停**（12-24，让路给数据转换）：`raw/main/` 224 GiB，18 个分卷中 15 个 `.incomplete`，无进程在跑 | 其余分卷 + 合并解压；depth / normal 0.67 TB 未开始 | 总量【待核实】；当前配方占 0%，**不阻塞训练** | 恢复时按新路径重写下载脚本（旧 66 号已失效），modelscope `--continue-on-error` 续传 |
-| ④ | **WildRGB-D** | `parts/` 只有 `razor` 三卷（≈178 GiB）+ `data/razor`；其余 45 类未下 | 45 类 ≈3.2 TB（93 个分卷中的 90 个） | HF 到迪拜 ~27 MB/s ≈1.5 天；解压后 ≈4 TB，SATA 够 | 旧 14 号 `--repo-type model` + 68 号解压需按新路径重写；E6-2 的 WildRGB-D（A 段 10%）靠它，**不阻塞当前 A2 训练**（清单未含） |
+| ③ | **MVHumanNet++** | ⏳ **下载中**（15 号，12-24 09:45 起）：`raw/main/` 3/24 卷完成、15 卷续传中，≈100 MB/s | 其余分卷 + 合并解压；depth / normal 0.67 TB 在 main 之后起 | main 剩余 ≈870 GB ≈2.5 h；总量 1.83 TB | `bash dubai_h100/15_mvhumannet_download.sh status`；main 完成后 `MVH_SETS="depth normal" bash … run`；重跑 `run` 续传 |
+| ④ | **WildRGB-D** | ⏳ **下载中**（16 号，12-24 09:45 起）：razor 已齐，其余 45 类 91 文件 ≈3.2 TB，实测 ≈120 MB/s | 全部分卷 | 3.3 TB 压缩，ETA ≈8 h；解压后 ≈4 TB | `bash dubai_h100/16_wildrgbd_download.sh status`；下完 `bash canada_h100/68_wildrgbd_extract.sh`（需按新路径改 WR_ROOT）；E6-2 的 WildRGB-D（A 段 10%）靠它 |
 
 不下的：DL3DV-ALL-4K（39.9 TiB，§7 第 5 条）、G-Objaverse 全集 6.5 TB、BlendedMVS++ / 高清 / 网格包。
 ScanNet++ 官方 test 包（`FineSplat_Datasets scannetpp/`）只在做官方协议评测时再下。
