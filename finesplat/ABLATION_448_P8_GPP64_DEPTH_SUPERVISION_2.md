@@ -136,6 +136,17 @@ B 段学外观，按**产品域**加权——DL3DV 为主，深度锚保几何�
   | 71 号 A2 冒烟（DL3DV 768 + Hypersim 0.7/0.3，200 步，8 卡） | ✅ status=ok，0.55 s/step，峰值显存 36.7 GB/卡，无 OOM/NaN；有深度样本的步 `depth_valid_frac` 0.90–0.99（Hypersim），`depth_delta1` 起步 ≈0.8；**深度/RGB 梯度比 `ratio=1.6e-4`（w=1 口径），与 448² 的 1e-4～4e-4 同量级 → `DEPTH_W=1000` 在 768/gpp16 下不需重标**；60K 外推 ≈9.2 h |
   | 数据 | BlendedMVS 200 个 json 已用 117 号补键（旧键 `scene` → `scene_name` + `frame_window_mode`）；Hypersim 蓝区 758 轨迹就位，但 `lists/all.txt` 路径拼错，清单须用 `part*/lists/train.txt`；G-Objaverse 转换中，76 号开训脚本会在开训前再补一次键 |
 
+  **r0 正式开训核对（2026-12-24 06:26，迪拜 H100 `hq_h100`，Slurm 作业 `134239455`；来源：AI 经 SSH 读进程环境 / 运行 yaml / 训练日志，机器与路径见 `dubai_h100/README.md`）**：
+
+  | 项 | 核对结果 |
+  |---|---|
+  | 臂 | ✅ **E6-2-A2 depth-only**：进程环境 `HISI_B200_DEPTH_ONLY=1`、`HISI_B200_ENTRY=depth`；yaml `class_name = DepthSupervisedTwoExpert`、`depth_mode: on`、`depth_loss_weight: 1000`；训练日志每个 rank 打印「depth-only 模式：RGB / perceptual / opacity 正则不进总损失」。yaml 里 `l2_loss_weight 1.0 / perceptual 0.2` 仍在，但由 12d 在运行时剔出总损失（日志 `rgb_excluded` 只作记录） |
+  | 结构 / bias / 起点 | ✅ 768² / p8 / gpp16；`scale_bias −6.9 / opacity_bias −2.0`（E8-1-A1 谱系）；起点 `e8_1_a1_50k/stage1_768b_p8g16_step_0050000.pt`，`reset_training_state: true`、`resume_ckpt: ""`（只取权重，步数从 0） |
+  | 配方 | ✅ lr 1e-5 / warmup 2000 / horizon = stop = 60K / ckpt 每 2000 / 8 卡 × batch 1 |
+  | 清单 | ✅ `train_mix_e6_2A.txt` 50,476 行：DL3DV 768 14,421（28.6%）/ Hypersim 18,028（35.7%）/ G-Objaverse 10,816（21.4%）/ BlendedMVS 7,211（14.3%），与 r0 归一化配比一致；2Xplat_e8 仓 9 个补丁标记齐全（含 random-view） |
+  | 运行 | 05:05 开训，06:26 至 step 5,680；iter 中位 **0.46 s**（60K 外推 ≈ 7.7 h）；OOM 0 / NaN 0 / Traceback 0；已存 `ckpt_0000000000004000.pt`；日志行中有深度样本占 74.5%（预期 ≈71%）；`depth_mae_m` 自起步 ≈1.6 m 降至 0.08–0.46 m（逐样本波动大，趋势以 73 号 / 23 号为准） |
+  | 监控 | tensorboard 已在新机起（`stage1_e6_2_r0/logs/tensorboard_6006.log`，端口 6006，经跳板转发）；闸门 1：73 号 `E6_2_STAGE=A2 E6_2_RES=768 E6_2_CKPTS=20000,40000,60000` |
+
 **「深度样本占比」要拆成两个指标**（2026-12-22，WorkBuddy 建议修正版）：「A 段深度样本 80%」把两件
 不同的事装进了一个数——深度监督的曝光量，与合成域的域代价。E6-1 的剂量关系（§7 原因 A）测的是**Hypersim 合成域
 占比**（「外观分支适应合成图统计」），与深度监督本身无关。按现配比拆开：
