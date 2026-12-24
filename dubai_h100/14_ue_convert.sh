@@ -4,7 +4,7 @@
 # 前置：原始包在 $DATASETS_DIR/ue_20261214_417/<archive>/<case>/（DATASETS.md §3，depths 已在服务器）。
 #
 # 用法：
-#   bash dubai_h100/13_ue_convert.sh run         # 按 archive × UE_SHARDS 份并行（默认 6×2=12），nohup 后台；日志 $DATASETS_DIR/_convert_tmp/23i_*.log
+#   bash dubai_h100/13_ue_convert.sh run         # 按 archive × UE_SHARDS 份并行（默认 6×4=24；SATA 是共享阵列，单请求延迟高，并发多一点才跑得动），nohup 后台；日志 $DATASETS_DIR/_convert_tmp/23i_*.log
 #   bash dubai_h100/13_ue_convert.sh status      # 各份进度 + 是否仍在跑
 #   bash dubai_h100/13_ue_convert.sh merge       # 全部结束后合并清单 → $UE_OUT/lists/train.txt，写 _PREP_DONE
 #   UE_LIMIT=3 bash dubai_h100/13_ue_convert.sh run   # 每份只转前 3 个 case（对拍）
@@ -18,14 +18,23 @@ UE_SRC="${UE_SRC:-$DATASETS_DIR/ue_20261214_417}"
 UE_OUT="${UE_OUT:-$DATASETS_DIR/ue_417_fs}"
 UE_CROP="${UE_CROP:-0}"
 UE_DEPTH_SIZE="${UE_DEPTH_SIZE:-1024}"
-UE_SHARDS="${UE_SHARDS:-2}"
+UE_SHARDS="${UE_SHARDS:-4}"
 UE_LIMIT="${UE_LIMIT:-0}"
 LOGD="$DATASETS_DIR/_convert_tmp"; mkdir -p "$LOGD" "$UE_OUT/lists"
 REPO="${REPO_DIR:-$(dirname "$SCRIPT_DIR")}"
 cmd="${1:-run}"
 
+# 正在跑的 23i python 进程数（只认 comm=python：pgrep -f 会被同一命令行里的字面量误匹配，比如 ssh bash -c 里带 23i 路径）
+running_23i() {
+    local n=0 p
+    for p in $(pgrep -f "[2]3i_prepare_ue_depth.py" || true); do
+        [ "$(cat "/proc/$p/comm" 2>/dev/null)" = "python" ] && n=$((n + 1))
+    done
+    echo "$n"
+}
+
 if [ "$cmd" = "status" ]; then
-    running=$(pgrep -f "[2]3i_prepare_ue_depth.py" | wc -l || true)
+    running=$(running_23i)
     echo "🔍 [14] 23i 进程数：$running"
     done_n=$(cat "$UE_OUT"/part_*/split_report.csv 2>/dev/null | awk -F, 'NR>1' | wc -l)
     fail_n=$(cat "$UE_OUT"/part_*/split_report.csv 2>/dev/null | awk -F, '$2=="fail"' | wc -l)
@@ -40,11 +49,28 @@ if [ "$cmd" = "status" ]; then
 fi
 
 if [ "$cmd" = "merge" ]; then
-    if [ "$(pgrep -f "[2]3i_prepare_ue_depth.py" | wc -l || true)" != "0" ]; then die "23i 仍在运行，先等它结束"; fi
+    if [ "$(running_23i)" != "0" ]; then die "23i 仍在运行，先等它结束"; fi
     for log in "$LOGD"/23i_*_archive*.log; do
         grep -q "🎉 \[23i\] Done" "$log" 2>/dev/null || die "$log 没有 Done 标记"
     done
-    cat "$UE_OUT"/part_*/lists/train.txt | sort -u > "$UE_OUT/lists/train.txt"
+    # 按 scene_name 去重：尾段加速时正反进程可能在汇合点各转一份到不同 part 目录（内容相同）。
+    # skip-existing 的分片清单会记录别的 part 目录里的路径，若那份重复产物后来被删，路径悬空 → 跳过并计数
+    cat "$UE_OUT"/part_*/lists/train.txt | sort -u | "$E6_2_PY" -c '
+import json, os, sys
+seen = set()
+missing = 0
+for line in sys.stdin:
+    p = line.strip()
+    if not p:
+        continue
+    if not os.path.isfile(p):
+        missing += 1
+        continue
+    s = json.load(open(p, encoding="utf-8"))["scene_name"]
+    if s not in seen:
+        seen.add(s); print(p)
+print(f"   （悬空路径 {missing} 条已跳过）", file=sys.stderr)
+' > "$UE_OUT/lists/train.txt"
     n=$(wc -l < "$UE_OUT/lists/train.txt")
     fail=$(cat "$UE_OUT"/part_*/split_report.csv | awk -F, '$2=="fail"' | wc -l)
     echo "✅ [14] 合并 $n case → $UE_OUT/lists/train.txt；split_report 中 fail $fail（重跑 run --skip-existing 可补）"

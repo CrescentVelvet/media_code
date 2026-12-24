@@ -181,19 +181,23 @@ def convert_case(case_dir: str, archive: str, out_root: str, crop: int, depth_si
             "reason": "; ".join(notes)[:200]}
 
 
-def case_done(case_dir: str, archive: str, out_root: str) -> bool:
-    """--skip-existing：json 在且帧数与源一致、深度 npy 都在 → 跳过（重跑只补失败/中断的 case）。"""
-    od = os.path.join(out_root, f"{archive}__{os.path.basename(case_dir.rstrip('/'))}")
+def existing_json(case_dir: str, archive: str, out_root: str) -> str:
+    """--skip-existing：json 在且帧数与源一致、深度 npy 都在 → 跳过（重跑只补失败/中断的 case）。
+    产物可以落在 out_root 或它的兄弟分片目录（<ue_out>/part_*/<sid>）——重跑时换分片数不必重转已完成的 case。"""
+    sid = f"{archive}__{os.path.basename(case_dir.rstrip('/'))}"
+    cands = [os.path.join(out_root, sid)] + glob.glob(os.path.join(os.path.dirname(out_root.rstrip("/")), "part_*", glob.escape(sid)))
+    od = next((c for c in cands if os.path.isfile(os.path.join(c, "opencv_cameras.json"))), cands[0])
     jp = os.path.join(od, "opencv_cameras.json")
     if not os.path.isfile(jp):
-        return False
+        return ""
     try:
         n_src = len(json.load(open(os.path.join(case_dir, "cameras.json"), encoding="utf-8"))["frames"])
         d = json.load(open(jp, encoding="utf-8"))
-        return len(d["frames"]) == n_src and all(
+        ok = len(d["frames"]) == n_src and all(
             (not fr.get("depth_path")) or os.path.isfile(os.path.join(od, fr["depth_path"])) for fr in d["frames"])
+        return jp if ok else ""
     except Exception:  # noqa: BLE001 — 残缺 json 视为未完成
-        return False
+        return ""
 
 
 def main() -> int:
@@ -202,6 +206,7 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--archives", default="", help="逗号分隔的 archive 目录名（分份并行用）")
     ap.add_argument("--shard", default="", help="k/n：本进程只转 cases[k::n]（archive 内再分片并行）")
+    ap.add_argument("--reverse", action="store_true", help="倒序处理（尾段加速：与正向进程在同一分片上相向而行，靠 --skip-existing 汇合）")
     ap.add_argument("--limit", type=int, default=0, help="只转前 N 个 case（0 = 全量）")
     ap.add_argument("--crop-size", type=int, default=0, help="底部居中方窗边长；0 = 不裁（默认，同 91 组全幅）")
     ap.add_argument("--depth-size", type=int, default=1024, help="深度 npy 边长（NEAREST 缩存）；0 = 原生 2048")
@@ -224,6 +229,8 @@ def main() -> int:
     if a.shard:
         k, n = (int(x) for x in a.shard.split("/"))
         cases = cases[k::n]
+    if a.reverse:
+        cases = cases[::-1]
     if a.limit:
         cases = cases[: a.limit]
     os.makedirs(os.path.join(a.out, "lists"), exist_ok=True)
@@ -232,7 +239,8 @@ def main() -> int:
     rows, ok_list, t0 = [], [], time.time()
     for i, (arch, c) in enumerate(cases, 1):
         sid = f"{arch}__{os.path.basename(c.rstrip('/'))}"
-        if a.skip_existing and case_done(c, arch, a.out):
+        done_json = existing_json(c, arch, a.out) if a.skip_existing else ""
+        if done_json:
             r = {"scene": sid, "status": "skip", "reason": "已存在且完好，跳过（计入清单）"}
         else:
             try:
@@ -243,8 +251,10 @@ def main() -> int:
             r.setdefault(k, "")
         rows.append(r)
         # skip-existing 跳过的 case 已在上次运行成功，同样计入清单；真 skip（帧数不足等）没有 json，不计
-        if r["status"] in ("ok", "warn") or (r["status"] == "skip" and case_done(c, arch, a.out)):
+        if r["status"] in ("ok", "warn"):
             ok_list.append(os.path.abspath(os.path.join(a.out, sid, "opencv_cameras.json")))
+        elif r["status"] == "skip" and done_json:
+            ok_list.append(os.path.abspath(done_json))
         if i % 5 == 0 or i == len(cases):
             cnt = {s: sum(x["status"] == s for x in rows) for s in ("ok", "warn", "skip", "fail")}
             print(f"  [{i}/{len(cases)}] ok={cnt['ok']} warn={cnt['warn']} skip={cnt['skip']} fail={cnt['fail']}  {time.time()-t0:.0f}s")

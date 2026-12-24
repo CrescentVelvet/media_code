@@ -192,7 +192,7 @@ BlendedMVS 6K / WildRGB-D 10.5K），此处不再重复数字以免两处漂移�
 |---|---|---|---|---|
 | DL3DV | ✅ `dl3dv_960_fs` 10347 train | 已转 | 无 | 沿用 |
 | Hypersim | ✅ **蓝区 raw 已全量到齐**（457/457 场景，`/data/sata/00950754/datasets/hypersim_raw/scenes`，67 号，12-23 完成）；黄区 `Hypersim_incomplete` 已转（81 号） | 457 公开场景（论文 461），~1.7 TB | 米制 GT（射线距离），已接 12d | 蓝区先跑 `84_inspect_hypersim.py` 七项验收，再用 81 号转 E6 格式（通用脚本，路径见 DATASETS.md §4） |
-| UE | ✅ `ue_20261208_91` / `ue_20261214_417`（含 depths，159 GB） | 508 case（417 组中 5 个 case 的 depths 缺文件，体检时剔除） | **24-bit 打包毫米值**：`mm = (B<<16)\|(G<<8)\|R`（B 高位，PIL 读后先转 uint32 再移位），2048² **平面 z 深度（12-23 跨帧重投影实测判定，非射线距离）**，1 mm 分辨率，1000 m = 远景背景（单帧 10–50% 像素） | **✅ 417 组带深度转换已实现并于 12-24 启动全量**（`23i` + `dubai_h100/14_ue_convert.sh`，产物 `ue_417_fs`）：§1.4 ① z→dist 换算、1000 m 判无效、源分辨率远侧腐蚀 2 px、深度 NEAREST 缩存 1024²；**不裁剪**（同 91 组全幅，loader cover-resize；23a 头肩裁剪是 224 时代样本的结论，417 组人物在下半部居中，不适用）。RGB/深度叠加目检轮廓贴合，跨帧视线汇聚 0.2–0.3 m。91 组的 41 case 仍走 23a（无深度，RGB-only） |
+| UE | ✅ `ue_20261208_91` / `ue_20261214_417`（含 depths，159 GB） | 508 case（417 组中 5 个 case 的 depths 缺文件，体检时剔除） | **24-bit 打包毫米值**：`mm = (B<<16)\|(G<<8)\|R`（B 高位，PIL 读后先转 uint32 再移位），2048² **平面 z 深度（12-23 跨帧重投影实测判定，非射线距离）**，1 mm 分辨率，1000 m = 远景背景（单帧 10–50% 像素） | **✅ 417 组带深度转换 12-24 完成**（`23i` + `dubai_h100/14_ue_convert.sh`，产物 `ue_417_fs`：416 case / 79,728 帧，1 个坏 cameras.json 跳过，5 case 共 148 帧源数据缺深度）：§1.4 ① z→dist 换算、1000 m 判无效、源分辨率远侧腐蚀 2 px、深度 NEAREST 缩存 1024²；**不裁剪**（同 91 组全幅，loader cover-resize；23a 头肩裁剪是 224 时代样本的结论，417 组人物在下半部居中，不适用）。RGB/深度叠加目检轮廓贴合，跨帧视线汇聚 0.2–0.3 m。91 组的 41 case 仍走 23a（无深度，RGB-only） |
 | BlendedMVS | ✅ plus 已解压（194 目录 / 104 GB）；`base` 目录为空（待查，DATASETS.md §6c） | plus 508 场景，768×576 | `rendered_depth_maps/*.pfm` float32，背景 0；**非米制**（40 场景深度中位 0.87–242），场景内自洽（深度/基线中位 0.79） | **可做深度监督**（§1.4 ⑦）；**COLMAP 无序视角**，需 random-view 采样（§1.4 ⑤）；目录 `/data/sata/00950754/datasets/blendedmvs/data/{plus,supp}` |
 | WildRGB-D | ⏳ **分卷拼接链路已验证**（`razor` 88.8 GB：14 号 `--repo-type model` 下载 → `zip -s 0` 合并 → unzip，12-23）；**全量 3.37 TB 未开始**（HF 到迪拜仅 ~27 MB/s，约 1.5–2 天；等训练对盘压力小再放） | 46 类 / 8.5K 段，3.37 TB 压缩、~4 TB 解压 | `depth/<frame>.png` uint16 **mm**（÷1000 得米），OpenCV c2w，带 mask；`nvs_list.json` 划分 | 14 号 `--repo-type model` + 68/68b（`zip -s 0`，节点 `envs/zipenv`）；物体级 360° 环绕 |
 | ScanNet++ | ⏳ 申请审核中（12-21 提交） | 1006 场景，DSLR+元数据 ≈400 GB | **仅 iPhone 有 LiDAR 深度**，DSLR 需 mesh 渲染 | 入训用 iPhone RGB + iPhone 深度（同设备），不用 DSLR；23f 待写 |
@@ -497,7 +497,7 @@ LiDAR 源的 valid 做概率抽稀实现等效降权（不优雅但无侵入）�
   功劳。本轮目的是**产品配方**（找到不掉点且保几何的配比），不做逐数据集归因；本方案唯一的内部
   对照是 B-120K vs A-60K（§1.5）。如需归因，再补单数据集剔除臂。
 - **UE 清单口径**：沿用 `ADAPT_UE_PORTRAIT_448.md` v3.1 的筛选（417 全量 + 91 筛后 41 = 457 case），
-  417 组用 23i 转为带深度契约（`ue_417_fs/lists/train.txt`，12-24 转换中），91 组的 41 case 沿用 23a 产物（无深度）；
+  417 组用 23i 转为带深度契约（`ue_417_fs/lists/train.txt`，12-24 已完成 416 case），91 组的 41 case 沿用 23a 产物（无深度）；
   两者都是全幅 2048，cover-resize 由 loader 做。
   帧窗口：UE 单例 270 帧环绕，用与 DL3DV 相同的 (40,75) 窗口与 10 输入 / random target。
 
