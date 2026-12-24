@@ -11,6 +11,9 @@
 //   p5: r2out,s1,fxfycxcy,c2w   -> xyz, feature, scale, rotation, opacity（未激活）
 // 测试向量由 98 号写出（raw fp32），通过 rawfile/bundle 解压到 files/b005/。
 #include <unistd.h>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
 #include "gs_npu_common.h"
 #include "gs_ar_capture.h"  // ArOverlapDrainAndReleaseAllModels（释放前端/采集 worker 持有的 NPU 模型）
 #include "gs_frontend.h"   // ReadFrontendPosesPayload（采集前端的 10 视角位姿 + K504）
@@ -106,6 +109,71 @@ static inline float F16ToF32(uint16_t h) {
     return f;
 }
 
+// ---- 大块内存多线程 memcpy（同事 nnrt_segment.cpp 的 MemcpyPool 思路：ION 张量 >= 2 MiB 的拷入/拷出用 4 路并行，
+// 单线程 memcpy 到 ION 只有几百 MB/s，整链搬运要 2.6 s；并行后约 0.5 s）。小块仍走 std::memcpy（线程同步开销不划算）。
+class MemcpyPool {
+public:
+    static MemcpyPool &Instance() {
+        static MemcpyPool inst;
+        return inst;
+    }
+    void Copy(void *dst, const void *src, size_t n) {
+        if (n < kMinBytes) {
+            std::memcpy(dst, src, n);
+            return;
+        }
+        EnsureWorkers();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            dst_ = static_cast<uint8_t *>(dst);
+            src_ = static_cast<const uint8_t *>(src);
+            bytes_ = n;
+            chunk_ = (n + kWorkers - 1) / kWorkers;
+            done_ = 0;
+            gen_++;
+        }
+        cv_.notify_all();
+        RunChunk(0);   // 调用线程自己干一份
+        std::unique_lock<std::mutex> lk(mu_);
+        doneCv_.wait(lk, [this] { return done_ == kWorkers - 1; });
+    }
+
+private:
+    static constexpr size_t kMinBytes = 2u << 20;
+    static constexpr size_t kWorkers = 4;
+    void RunChunk(size_t w) {
+        const size_t off = w * chunk_;
+        if (off < bytes_) std::memcpy(dst_ + off, src_ + off, std::min(chunk_, bytes_ - off));
+    }
+    void Worker(size_t w) {
+        uint64_t seen = 0;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return gen_ != seen; });
+                seen = gen_;
+                RunChunk(w);
+                ++done_;
+                doneCv_.notify_all();
+            }
+        }
+    }
+    void EnsureWorkers() {
+        if (ready_) return;
+        for (size_t w = 1; w < kWorkers; ++w) std::thread(&MemcpyPool::Worker, this, w).detach();
+        ready_ = true;
+    }
+    std::mutex mu_;
+    std::condition_variable cv_, doneCv_;
+    uint8_t *dst_ = nullptr;
+    const uint8_t *src_ = nullptr;
+    size_t bytes_ = 0, chunk_ = 0, done_ = 0;
+    uint64_t gen_ = 0;
+    bool ready_ = false;
+};
+
+// 2026-12-24 实测：4 线程并行拷 ION 张量比单线程 memcpy 更慢（搬运 2.6 s → 4.4 s），先退回单线程，线程池代码保留
+static inline void MemcpyMt(void *dst, const void *src, size_t n) { std::memcpy(dst, src, n); }
 const Src FX = {SRC_FILE, "b005_in_fxfycxcy.f32", -1, -1, 1};
 const Src C2W = {SRC_FILE, "b005_in_c2w.f32", -1, -1, 1};
 const Src FXV = {SRC_FILE_SLICE, "b005_in_fxfycxcy.f32", -1, -1, 10};
@@ -852,7 +920,8 @@ void Execute(napi_env env, void *data) {
                     uint16_t *dst = ctxp + nv * vi + (l % Lv) * C;
                     for (size_t c = 0; c < C; ++c) dst[c] = c16[n * gi + c * L + l];
                 }
-            }            if (ctx->dump) {   // GPU 步：落盘输入 q/k/v 与输出 ctx，PC 侧与 gpu_emulate 逐点比
+            }
+            if (ctx->dump) {   // GPU 步：落盘输入 q/k/v 与输出 ctx，PC 侧与 gpu_emulate 逐点比
                 const char *names[4] = {"q", "k", "v", "ctx"};
                 const std::vector<uint8_t> *bufs[4] = {&store["q"], &store["k"], &store["v"], &store["ctx"]};
                 for (int i = 0; i < 4; ++i) {
@@ -920,7 +989,7 @@ void Execute(napi_env env, void *data) {
             for (size_t i = 0; i < runner.inCount; ++i) {
                 const uint8_t *p = nullptr;
                 if (!srcBytes(chain[k].inputs[i], v, runner.inBytes[i], p, runner.inF16[i])) { fail(err); return false; }
-                std::memcpy(runner.inPtrs[i], p, runner.inBytes[i]);
+                MemcpyMt(runner.inPtrs[i], p, runner.inBytes[i]);
             }
             if (v == 0) {
                 // 输出存储：整批 = 一块；逐视角 = V 块拼接（此时输入已拷进 NPU 张量）；按张量实际 dtype 记录
@@ -940,7 +1009,7 @@ void Execute(napi_env env, void *data) {
             }
             if (!runner.RunOnce(ms, err)) { fail(chain[k].omc + (": run " + err)); return false; }
             for (size_t i = 0; i < runner.outCount; ++i) {
-                std::memcpy(store[chain[k].outNames[i]].data() + runner.outBytes[i] * static_cast<size_t>(v),
+                MemcpyMt(store[chain[k].outNames[i]].data() + runner.outBytes[i] * static_cast<size_t>(v),
                             runner.outPtrs[i], runner.outBytes[i]);
             }
             ioMs[k] += MonoNowMs() - t0 - ms;
