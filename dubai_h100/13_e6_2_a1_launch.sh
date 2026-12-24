@@ -7,7 +7,7 @@
 # 区分：作业名后缀 A1/A2；输出目录 formal_A_8gpu_b1 vs formal_A2_8gpu_b1；run_status 的 stage / depth_only；
 #       两个作业号追加到 $E6_2_BASE/logs/runs_index.txt。本脚本自身状态写 logs/a1_launch_status.txt。
 # 用法（后台）：DUBAI_DIR=<仓>/dubai_h100 nohup bash dubai_h100/13_e6_2_a1_launch.sh >/dev/null 2>&1 &
-#       可选：E6_2_A1_WAIT_H（默认 48）
+#       可选：E6_2_A1_WAIT_H（默认 48）；E6_2_A1_SMOKE_JOB=<作业号> = 冒烟已提交，跳过 ① 只做 ②③
 set -o pipefail
 DUBAI_DIR="${DUBAI_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 REPO_DIR="${DUBAI_MC:-$(dirname "$DUBAI_DIR")}"
@@ -27,11 +27,15 @@ log "A1_LAUNCH_START HEAD=$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/nul
 export E6_2_STAGE=A E6_2_DATA_LIST_A="$A" E6_2_DATA_LIST_B="$A"
 T0=$(date +%s)
 
-# ① 冒烟
-JS=$(cd "$E6_2_BASE/logs" && sbatch --job-name=e6_2_A1_smoke --export=ALL "$DUBAI_DIR/04_e6_2_smoke_job.bash" 2>&1) \
-    || { log "A1_LAUNCH_FAIL sbatch 冒烟失败：$JS"; exit 1; }
-log "A1_SMOKE_SUBMITTED job=$JS"
-echo "$(date '+%F %T') A1 smoke job=$JS list=$A HEAD=$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null)" >> "$IDX"
+# ① 冒烟（已提交过则跳过）
+if [ -n "${E6_2_A1_SMOKE_JOB:-}" ]; then
+    JS="$E6_2_A1_SMOKE_JOB"; log "A1_SMOKE_REUSE job=$JS"
+else
+    JS=$(cd "$E6_2_BASE/logs" && sbatch --job-name=e6_2_A1_smoke --export=ALL "$DUBAI_DIR/04_e6_2_smoke_job.bash" 2>&1) \
+        || { log "A1_LAUNCH_FAIL sbatch 冒烟失败：$JS"; exit 1; }
+    log "A1_SMOKE_SUBMITTED job=$JS"
+    echo "$(date '+%F %T') A1 smoke job=$JS list=$A HEAD=$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null)" >> "$IDX"
+fi
 
 # ② 等冒烟（只认本次提交之后生成的 smoke_A_b* 目录）
 SM=""
