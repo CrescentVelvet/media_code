@@ -349,6 +349,24 @@ class K9050Prope(nn.Module):
         self.attn = attn
 
     def _rope_fns(self, coeffs, inverse=False):
+        """RoPE 系数应用。默认用等价的整块写法（2026-12-24）：官方 _rope_apply_coeffs 按维度对分块切片再拼接，
+        一个 pre 段里有 150+ 个 Slice/Transpose/Mul 小算子，NPU 上时间主要耗在核启动；整块写法只有
+        out = t*cos2 + swap(t)*sin2（swap = 前后半互换），算子数降到约 1/3，数学上逐项等价（导出时与整网前向对拍）。
+        B005_ROPE_ORIG=1 退回官方写法做对照。"""
+        cos, sin = coeffs
+        if os.environ.get("B005_ROPE_ORIG", "0") != "1":
+            def f(t):
+                if cos.shape[2] != t.shape[2]:
+                    n = t.shape[2] // cos.shape[2]
+                    cos_t, sin_t = cos.repeat(1, 1, n, 1), sin.repeat(1, 1, n, 1)
+                else:
+                    cos_t, sin_t = cos, sin
+                half = t.shape[-1] // 2
+                swap = torch.cat((t[..., half:], t[..., :half]), dim=-1)
+                cos2 = torch.cat((cos_t, cos_t), dim=-1)
+                sin2 = torch.cat((sin_t, -sin_t), dim=-1) if not inverse else torch.cat((-sin_t, sin_t), dim=-1)
+                return t * cos2 + swap * sin2
+            return f
         from src.model.prope_custom import _rope_apply_coeffs
         cos, sin = coeffs
 
