@@ -125,6 +125,32 @@ sacct -u $USER -S $(date +%F) -X -o JobID,JobName%30,State,Elapsed   # 今日作
 - 远端路径不写死账号名，用 `$USER` 或 `~` 展开。
 - 提交作业前先 `git rev-parse HEAD` 打印版本，日志里才能对应代码。
 
+### 3.4 数据目录（2026-12-23 由管理员从旧账号迁入）
+
+旧账号的 `/data/00950754` 与 `/data/sata/00950754` 已整体搬到下面两个目录，目录结构不变：
+
+| 新路径 | 盘 | 放什么 |
+|---|---|---|
+| `/data/hq-gsced-sc/hq_gsced_sc_qm54ret4/` | SSD（`/data`，3.5 TB，已用 93%） | `code/`（media_code 仓）、`repos/`、`envs/`（conda 环境）、`model/`、`runs/`、`output/`、`logs/`、`weights/` |
+| `/data/sata/hq-gsced-sc/hq_gsced_sc_qm54ret4/` | SATA（`/data/sata`，110 TB，已用 26%） | `datasets/`、`dl3dv/`、`stage1_*/` 训练输出、`ctx_fit_*/`、`model/` |
+
+脚本里用变量引用，不要写死：
+
+```bash
+DATA_SSD="${DATA_SSD:?请设置，例如 /data/hq-gsced-sc/hq_gsced_sc_qm54ret4}"
+DATA_SATA="${DATA_SATA:?请设置，例如 /data/sata/hq-gsced-sc/hq_gsced_sc_qm54ret4}"
+```
+
+⚠️ **迁移后旧路径失效，重启任何旧脚本前先处理这一点。** 实测（2026-12-24）：
+
+- 服务器上 media_code 仓里 107 个 `.sh` / `.py` / `.yaml` 仍写着 `/data/00950754/...` 或 `/data/sata/00950754/...`；
+  已产出的 `run_status_*.txt`、yaml、日志里记录的也是旧路径。
+- conda 环境随目录一起搬了：`envs/*/bin/python` 能启动（`twoxplat`、`finesplat`、`mvp` 三个环境 import torch 正常），
+  但 `pip`、`torchrun` 等入口脚本的 shebang 仍指向 `/data/00950754/envs/...`，直接运行会报找不到解释器。
+- 最省事的修法是请管理员建两个软链接（`/data` 归 root，本人建不了）：
+  `/data/00950754 -> /data/hq-gsced-sc/hq_gsced_sc_qm54ret4`、`/data/sata/00950754 -> /data/sata/hq-gsced-sc/hq_gsced_sc_qm54ret4`。
+  建好前，旧脚本一律不要重跑；需要新跑的任务在本目录用新路径重写。
+
 ## 4. 排错
 
 | 现象 | 原因 | 处理 |
@@ -142,4 +168,5 @@ sacct -u $USER -S $(date +%F) -X -o JobID,JobName%30,State,Elapsed   # 今日作
   `sacct -u 00950754` 报 `Invalid user id`，`/home/00950754`、`/data/00950754` 均不存在。
 - 因此 `canada_h100/13`、`52`、`57`、`74` 号上传脚本（写死旧账号、直连地址、`/data/00950754/...` 目标）**不能直接用**。
   需要它们的功能时，在本目录按新路径重写，不要在旧目录里改路径凑合。
-- 旧机器上的数据、作业和权重是否保留，需向管理员确认，本目录无法查看。
+- 旧账号的数据与权重已于 2026-12-23 迁到本机（见 3.4）；迁移时正在运行的进程已被终止，
+  旧脚本需按 3.4 处理路径后才能续跑。
