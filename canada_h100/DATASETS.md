@@ -24,7 +24,7 @@
 | `dl3dv_960_fs` | E1–E7（448²）训练 / 评测 | ✅ 10347 train / 134 test | `/data/sata/00950754/dl3dv/dl3dv_960_fs` |
 | `dl3dv_2k_fs_768` | **E8（768²）训练**，预缩产物 | ✅ **转换完成**（12-23 核实：`_PREP_DONE` 标记在，train 清单 10,340 场景；2K 官方包 9 个坏 zip 对应的场景不在内） | `/data/sata/00950754/dl3dv/dl3dv_2k_fs_768` |
 | `dl3dv_2k_fs` | E8 评测 test（原生 2K） | ✅ test 134 场景（train/test 互斥已核，12-23） | `/data/sata/00950754/dl3dv/dl3dv_2k_fs` |
-| UE 渲染数据 91 组 / 417 组 | 人像前馈重建 + 深度监督（24-bit 米制） | ✅ RGB + **depths 都在服务器**（12-24 更正：417 组 79,796 张 depth png 在 `<archive>/<case>/depths/`，与本机逐张数一致；此前「未上传」是盘点时少看了一层目录）。**缺口是转换**：417 组尚无 `opencv_cameras.json`（91 组有 90 个），需用 23a/23i 按带深度契约转换 | `/data/sata/00950754/datasets/ue_20261208_91`、`ue_20261214_417` |
+| UE 渲染数据 91 组 / 417 组 | 人像前馈重建 + 深度监督（24-bit 米制） | ✅ RGB + depths 都在服务器（原始包 `datasets/ue_20261214_417/<archive>/<case>/`，depths 在 `<case>/depths/`，不搬家）。**417 组带深度转换 12-24 启动**（`finesplat/23i` + `dubai_h100/14_ue_convert.sh`）：产物 `datasets/ue_417_fs/part_<archive>_s{0,1}/<archive>__<case>/{opencv_cameras.json, depth/*.npy}`，全幅 2048 不裁（同 91 组），深度 1024² 射线距离，合并后清单 `ue_417_fs/lists/train.txt`（见 §3、§6） | `/data/sata/00950754/datasets/ue_20261208_91`、`ue_20261214_417`、`ue_417_fs` |
 | Hypersim（原始） | E6 深度监督（蓝区） / 几何评测 | ✅ **457/457 场景解压完成**（67 号，12-23） | `/data/sata/00950754/datasets/hypersim_raw/scenes` |
 | ScanNet++（原始） | 计划：训练（iPhone LiDAR 深度） | ⏳ **审核已通过，下载脚本与 token 已拿到**（12-24，脚本在本机 `D:\dataset\模型数据\ScanNet++下载脚本`，token 不入库）；**服务器上尚未下载**，见 §6f | 目标 `/data/sata/00950754/datasets/scannetpp_raw` |
 | WildRGB-D（原始） | 计划：训练（物体级 RGB-D 视频，带位姿/深度） | ⏳ **只下了 1/46 类**：`razor` 三卷 ≈178 GiB（已解压 `data/razor`），12-23 为让出磁盘停掉；**其余 45 类 ≈3.2 TB 未下载**（HF 到迪拜 ~27 MB/s，约 1.5 天），见 §6f | `/data/sata/00950754/datasets/wildrgbd` |
@@ -66,7 +66,16 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 目录 | 内容 | 数量 | 格式 | 位姿 / 内参 | 相关 |
 |---|---|---|---|---|---|
 | `datasets/ue_20261208_91` | UE 渲染人像，RGB jpg 2048² + 深度 png + cameras/info json | 91 组（1 空 → 90 有效） | `<archive>/<case>/{images/rgb_NNN.jpg, depths/depth_NNN.png, cameras.json, info.json}`；每组 ~270 帧环绕拍摄 | **cameras.json**：`w,h,fl_x,fl_y,cx,cy,k1,k2,p1,p2`（OPENCV，无畸变）+ `frames[{rgb_path, depth_path, mask_path, w2c(4×4 OpenCV w2c，字串或 list)}]` | 上传 `13_rsync_dataset.sh`；`finesplat/ADAPT_UE_PORTrait_448.md` |
-| `datasets/ue_20261214_417` | 同上，第二批 | 417 组（159.4 GB 实传，不含 exr） | 同上 | 同上 | `52_ue_upload.sh`（已删，git 可查） |
+| `datasets/ue_20261214_417` | 同上，第二批 | 417 组（159.4 GB 实传，不含 exr） | 同上 | 同上（注意：417 组 `fl_x` 实测 1884.16，与 91 组的 2048 不同，以各自 cameras.json 为准） | `52_ue_upload.sh`（已删，git 可查）；带深度转换见下方「417 组转换」 |
+
+**417 组带深度转换（2026-12-24，`finesplat/23i_prepare_ue_depth.py` + `dubai_h100/14_ue_convert.sh`）**
+
+- **原始包不搬家**：109 GB depths 留在 `ue_20261214_417/<archive>/<case>/depths/`（搬一次要重写 HDD，且 91 组已有产物的路径会失效）。「找不到」的问题靠**转换器直接吃 archive 布局 + 产物拍平**解决：`datasets/ue_417_fs/part_<archive>_s{0,1}/<archive>__<case>/`，RGB 在 json 里写**源 jpg 绝对路径**（不复制，同 23g），深度写 `depth/frame.XXXXX.npy`。
+- 口径：`cameras.json` 的 `w2c` 实为 c2w，取逆；24-bit mm → 平面 z → 射线距离；`≥0.95·max_dist`（1000 m 远景）置 0；源分辨率远侧腐蚀 2 px；深度 NEAREST 缩存 1024²（loader 自己再 NEAREST 到训练网格，存 2048 无信息增益却 ×4 写入量）。跨帧视线汇聚诊断写在 `split_report.csv` 的 `center_spread_m` 列，只作报告（镜头大幅运动的 case 会被远景干扰）。
+- **不裁剪**：与 91 组同契约（全幅 2048，loader cover-resize；768² 下人物约 375 px 高）。23a 的「顶部头肩方窗」是 224 时代另一批样本的结论（头顶 y≈113），417 组目检人物在下半部居中（头顶 y≈1040），顶部裁剪会把人物裁掉——12-24 已目检 RGB/深度叠加，轮廓贴合。
+- 帧窗口：默认 video（E6-2 §7 定 UE 用与 DL3DV 相同的 (40,75) 窗口）；需要无序采样时 `--frame-window-mode random`。
+- 已知坑：SATA 上单个 depth png 读失败（`BDD7EB6A…Second_Line_4_and_35…/depths/depth_068.png`，raw read Errno 5）。处理：本机文件完好 → 删远端坏文件后单文件 scp 覆盖；23i 对单帧深度读失败降级为「该帧无深度 + warn」，不再废整个 case。
+- 跑法（登录节点）：`bash dubai_h100/14_ue_convert.sh run | status | merge`；`run` 自带 `--skip-existing`，重跑只补失败 case；`merge` 在全部 Done 后合并清单并写 `_PREP_DONE`。
 
 **UE 深度图怎么用（2026-12-23 H100 实测核实）**
 
@@ -165,7 +174,7 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | DL3DV | ✅ `dl3dv_960_fs` 10347 train | 23c | — | — | — | ✅ 完成 |
 | BlendedMVS | ✅ plus 194 目录 | `finesplat/23g_prepare_blendedmvs.py` | **可以，优先** | PFM float32 → z→射线距离（相机同尺度，不重标）；背景深度 0；远侧腐蚀 1 px；图像直接引用源路径不复制 | random-view 采样补丁**已就位**（`daad675`，场景级开关：json 顶层 `frame_window_mode: random`，2Xplat_e8 已打、60/70 号已接入；BlendedMVS 产物已带该键） | 🟦 3 场景对拍通过；**全量转换中**（12-23 启动，登录节点后台 nohup，输出 `datasets/blendedmvs_fs/part{0..3}`，日志 `_convert_tmp/23g_part*.log`；12-23 停掉 WildRGB-D / MVHumanNet++ 下载让出磁盘后改 4 份并行）。**✅ 12-23 完成**：194/194 场景、48,978 帧、有效像素 96%；清单已合并到 `blendedmvs_fs/lists/train.txt`。⚠️ d_n 粗估中位 0.33、86% 场景 <0.5（口径为深度/全帧最大基线，偏低的下界），82 号按真实窗口重算。⚠️ **产物为旧键**：全量转换在 21:01 改键（daad675）之前启动，落盘 json 顶层是 `scene` 而非加载器要的 `scene_name`、也无 `frame_window_mode`——开训前先跑 `finesplat/117_fix_scene_json_keys.py --root <blendedmvs_fs> --random-view`，再过 70 号契约抽查 |
 | G-Objaverse Human-Shape | ✅ 10,324 物体 | `finesplat/23h_prepare_gobjaverse.py` | **可以** | `_nd.exr` ch3 z→射线距离；相机 Blender→OpenCV（`R_c2w=[x,−y,−z]`，`fx≈710`，bbox 中心投影对拍）；valid = alpha>0 & depth>0；**转换时合成背景**：从 DL3DV 随机抽帧 cover-resize 到 512² 按 alpha 合成，json 记 `bg_path`（2026-12-23 峰哥定） | 读 EXR 需 `OPENCV_IO_ENABLE_OPENEXR=1`；40 视角环绕按有序窗口取即可，不需要 random 模式。⚠️ H100 上在跑的 23h 是旧版，json 键写成 `scene`（加载器读 `scene_name`）：12-23 已对已产出 json 批量改键，**转换全部结束后需再跑一遍**（对 group*/*/opencv_cameras.json 把 `scene` 改名 `scene_name`） | 🟦 3 物体对拍通过（合成样图正常）；**全量转换中**（12-23 启动，8 组按分片并行，输出 `datasets/gobjaverse_fs/group{0..7}`，日志 `_convert_tmp/23h_group*.log`；深度 npy 改存 256²（`--depth-size 256`，写入量降至 1/4，加载器按自身形状重采样）；完成后合并 8 份 `lists/train.txt`）。⚠️ 若进程在 21:01 改键前启动，产物同为旧键，合并清单后先跑 `117_fix_scene_json_keys.py --root <gobjaverse_fs>` |
-| UE 人像 | RGB ✅；**depths ❌ 未传**（417 组 117 GB，52 号默认跳过） | `finesplat/23i_prepare_ue_depth.py`（待写，在 23a 契约上加深度） | 先传 depths 再转 | 24-bit 打包 `mm=(B<<16)\|(G<<8)\|R` → z→射线距离；1000 m 远景置 0；是否沿用 23a 头肩裁剪待定（E6-2 §7.3） | 补传 depths；23i 待写 | ⬜ |
+| UE 人像 | ✅ RGB + depths 都在服务器（12-24 更正） | `finesplat/23i_prepare_ue_depth.py` + `dubai_h100/14_ue_convert.sh` | **可以，转换中** | 24-bit `mm=(B<<16)\|(G<<8)\|R` → z→射线距离；1000 m 远景置 0；源分辨率远侧腐蚀 2 px；深度 NEAREST 缩存 1024²；**不裁剪**（同 91 组全幅；23a 头肩裁剪不适用于 417 组，人物在下半部）；RGB 引用源路径 | 1 个坏 depth png 已补传；23i 对单帧读失败降级为无深度 | 🟦 **全量转换中**（12-24 启动，6 archive × 2 分片 = 12 份并行，输出 `ue_417_fs/part_<archive>_s{0,1}`，日志 `_convert_tmp/23i_*_archive_s*.log`；约 6–7 case/min，预计 1 h；完成后 `14_ue_convert.sh merge` → 70/02 号契约抽查 → 82 号尺度验收） |
 | Hypersim | 黄区已转（`Hypersim_incomplete` 314 场景，81 号）；蓝区 raw ⏳ 排队 | 81 | 蓝区等 raw 到位 | 米制 GT 已是射线距离（81 号 RAY_DISTANCE，零换算） | 蓝区 raw 457 场景已到（12-23）；**蓝区 81 号转换中**（12-23 启动，按场景分 4 份并行，输出 `datasets/hypersim_fs/part{0..3}`，日志 `_convert_tmp/81_part*.log`；⚠️ 81 要求场景目录直接在 `--dataset-root` 下，H100 用 `hypersim_raw/views/part*` 软链接视图；split CSV 已从 ml-hypersim 仓库补到根目录；twoxplat env 补装了 `h5py`） | 🟦 黄区完成；**✅ 蓝区完成（12-23）**：758/769 轨迹（11 条官方短轨迹因有效帧 <41 跳过），清单已按 split 合并并转绝对路径：`hypersim_fs/lists/{train,val,test}.txt`（605 / 75 / 78；早先的 `all.txt` 把分片相对路径 `../jsons/…` 原样拼接、解析不到，已作废，12-23 修）；待 82 号验收 |
 | WildRGB-D | ❌ 未下载（3.37 TB / 93 文件） | 待写（建议 `23j_prepare_wildrgbd.py`） | 不能 | uint16 mm → z→射线距离；mask；**LiDAR 原分辨率上做腐蚀 ≥1 px**；噪声审计（E6-2 §1.4 ④） | 14 号 `--repo-type model` + 68 号解压，排期 | ⬜ |
 | ScanNet++ | ⏳ 申请审核中 | 待写（原计划 23f） | 不能 | 仅 iPhone 有 LiDAR 深度，入训用 iPhone RGB + 深度 | 审核通过、下载 | ⬜ |
@@ -173,12 +182,12 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 ## 6f. 下载待办盘点（2026-12-24，经 `hq_h100` 实测；训练 A2 段已在跑，step 4K+）
 
 现状一句话：**训练这一波用的四源（DL3DV / Hypersim / BlendedMVS / G-Objaverse）已全部就位**；还缺的四个数据集
-分三类——服务器上有半截的（WildRGB-D、MVHumanNet++）、本机有但没传的（UE depths）、脚本到手还没下的（ScanNet++）。
+分三类——服务器上有半截的（WildRGB-D、MVHumanNet++）、服务器已有但要转换的（UE 417，12-24 已启动转换）、脚本到手还没下的（ScanNet++）。
 SATA 盘 110 T 已用 26%，**空间不是约束**；约束是**下载链路单流 5～30 MB/s**，三件事并行会互相拖慢，建议按下表顺序。
 
 | 优先 | 数据集 | 服务器现状 | 还缺什么 | 体量 / 预计耗时 | 怎么续（脚本待在 `dubai_h100/` 重写） |
 |---|---|---|---|---|---|
-| ① | **UE 417 转换**（depths 已在服务器） | ✅ 79,796 张 depth png 在 `ue_20261214_417/<archive>/<case>/depths/`（12-24 核实，与本机一致；此前「未上传」是盘点时少看一层目录的误判。`dubai_h100/11_ue_depths_upload.ps1` 实测可用但无需再跑） | 转换：417 组没有 `opencv_cameras.json`，需按带深度契约转（23a 的头肩裁剪 + 24-bit 深度解码 → 射线距离 npy，即原计划的 23i） | CPU 任务，体量与 Hypersim 同量级，预计数小时 | 在 `dubai_h100/` 写转换薄壳调 finesplat 的 23a/23i；E6-2 的 UE 深度源（A 段 20%）靠它 |
+| ① | **UE 417 转换**（depths 已在服务器） | ✅ 79,796 张 depth png 在 `ue_20261214_417/<archive>/<case>/depths/`（12-24 核实，与本机一致；此前「未上传」是盘点时少看一层目录的误判。`dubai_h100/11_ue_depths_upload.ps1` 实测可用但无需再跑；1 个 SATA 坏文件已单文件补传） | **12-24 已启动全量转换**（23i + `dubai_h100/14_ue_convert.sh`，口径见 §3） | CPU 任务，≈135 GB 产物，预计 1 h | `bash dubai_h100/14_ue_convert.sh status` 看进度；全 Done 后 `merge` 合并清单；E6-2 的 UE 深度源（A 段 20%）靠它 |
 | ② | **ScanNet++** | 无目录 | 全部（审核已过） | 默认包 DSLR+ iPhone + 元数据 ≈1.5 TB（iPhone 深度 256×192 在 `iphone/depth`，E6 用它）。下载走 TUM 带 token 的直链，速度【待实测】，按 10 MB/s 估 ≈1.7 天 | **`dubai_h100/12_scannetpp_download.ps1` 已写**（Status 模式已实测）：`$env:SCANNETPP_TOKEN=<token>; .\12_scannetpp_download.ps1 Upload` 把脚本传上去并在服务器生成 600 权限的 yml（token 不入库、日志过滤成 `<TOKEN>`）；再 `Run`（nohup + ionice）与 `Status`。只下 nvs_dslr + iphone、三个 nvs 划分 |
 | ③ | **MVHumanNet++** | `raw/main/` 18 个 `.incomplete` 分卷，224 GiB | 其余分卷 + 合并解压；总量【待核实：modelscope `GAP-Lab/MVHumanNet_plusplus` 的 main 集】 | 已下部分可续传（modelscope `--continue-on-error` 续传）。E6-2 当前配方里它是 0%，**不阻塞训练**，排在 ScanNet++ 之后 | 旧 66 号 `/tmp/66_mvhumannet_download.sh` 已随迁移失效，按新路径重写 |
 | ④ | **WildRGB-D** | `parts/` 只有 `razor` 三卷（≈178 GiB）+ `data/razor`；其余 45 类未下 | 45 类 ≈3.2 TB（93 个分卷中的 90 个） | HF 到迪拜 ~27 MB/s ≈1.5 天；解压后 ≈4 TB，SATA 够 | 旧 14 号 `--repo-type model` + 68 号解压需按新路径重写；E6-2 的 WildRGB-D（A 段 10%）靠它，**不阻塞当前 A2 训练**（清单未含） |
