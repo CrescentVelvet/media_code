@@ -188,6 +188,17 @@ E8 的起训口径（scale_bias -6.9 / opacity_bias -2.0）与设计文档不同
 - PPT：`D:\ppt\20261223-海思vsFineSplat五方对比E8-40K新旧位姿.pptx`（40 页；复制 `…E8-新旧位姿.pptx`，最后两列换成 40K 旧/新位姿）；
   封面加一行注明 `scale_bias −5.5137 / opacity_bias +4.0`（峰哥 2026-12-23 要求）。
 
+### 2026-12-23 新拍临时数据 + E8-1-A1 50K：只出 PLY
+
+- 数据 `临时端侧重建拍摄数据v1/<时间戳>/`（App 直出：`images/*.jpg` 720×960 + `stage1_views.json`，
+  c2w/w2c 已是 OpenCV 约定、K704 对应 cover 缩放 + 中心裁 704²）。新增 `72_convert_tmp_capture.py`
+  转成评测集格式（`tmp_v1_eval/<ts>_nopose_recentered/{images,cameras_mvp.json}`，原始数据只读）。
+- 🔴 E8-1-A1 50K 谱系探针（场景 14_26_15）：−6.9/−2.0 → **23.82**；−6.9/+4.0 → 19.0；
+  −5.5137/+4.0 → 11.6；−5.5137/−2.0 → 12.2。即与 26K 同谱系（**scale_bias −6.9 / opacity_bias −2.0**），
+  评测用 `exp768_p8_gpp16_b005_eval.yaml`。两个场景 self PSNR@704：23.82 / 30.90。
+- ⚠️ 72 号把带下划线的时间戳 case 名截断了（PLY 名 `e8a1_50k_2026-12-23_14_26.ply`），
+  以后要用 44/26 号渲这批数据时先处理 case 名解析。
+
 ## 2026-12-17 六方对比 E7 版（第六臂 E5 cascade → E7 opacity loss）
 
 用户诉求：拿到 E7 权重
