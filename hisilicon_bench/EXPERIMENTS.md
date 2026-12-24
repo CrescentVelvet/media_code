@@ -30,6 +30,44 @@
 > | **图内/DSL 文字用 Markdown 或 emoji** | `PLAYBOOK.md` §2.14b：星号不解析会原样显示；`⁰`/`⚠️` 微软雅黑缺字 | 页面出现 `**xxx**` 原文，或 slidep 报 `Font Microsoft YaHei lacks characters` |
 > | **用「跑完 N 例总墙钟 ÷ N」当时延** | `PLAYBOOK.md` §2.14c：看 50 号的 `fwd_sec`（纯前向） | 43 号每例起独立进程，48 s 加载把 0.2 s 差异完全摊平 → B003 与 E5 看起来一样快 |
 
+## 2026-12-24 E6-2-A2 20K（depth-only 对照臂）海思 34 例：只看点云
+
+权重 `D:\dataset\测试数据\前馈重建训练结果\E6-2-A2-ABLATION_768_P8_GPP16\ckpt_0000000000020000.pt`
+（77 号导出的 EMA-only pt，sha256 与 `.sha256` 一致；768²/p8/gpp16，起点谱系 bias −6.9 / −2.0；
+训练只开 depth loss，RGB 头未训）。链路与 E8-1-A1 完全相同（43 号 → 72 号，`cameras_mvp.json`，
+输入 768 → 渲染 704，10 输入视角自一致），CONFIG 用训练同款 `exp768_p8_gpp16_e6_2_depth.yaml`。
+70 号硬门 missing=0 / unexpected=66（全是 `loss_computer`，白名单内）。
+
+```bash
+CKPT=<pt> CONFIG=$MC/finesplat/configs/stage1/exp768_p8_gpp16_e6_2_depth.yaml \
+IN_RES=768 OUT_ROOT=/mnt/d/output/results/hisilicon_bench/e6_2_a2_20k \
+LABEL=e6_2_a2_20k bash 43_batch_b003.sh
+# 点云三视角对照（上 = 起点谱系 E8-1-A1 26K，下 = A2 20K）
+B003_ROOT=.../e8_768_26k B003_ARM=e8_768_26k B003_LABEL="E8-1-A1 26K (RGB only, no depth loss)" \
+E6_ROOT=.../e6_2_a2_20k E6_ARM=e6_2_a2_20k E6_LABEL="E6-2-A2 20K (depth-only)" \
+CONFIG=<同上 yaml> OUT_DIR=.../vis_cloud3_hisi_e6_2_a2_20k python 73d_vis_cloud3_hisi.py
+```
+
+| 项 | E8-1-A1 26K（起点谱系，RGB 训练、无深度 loss） | **E6-2-A2 20K（depth-only）** |
+|---|---|---|
+| 自一致 PSNR@704（34 例均值） | 24.665 | **17.514**（11.56–20.19；RGB 未训，仅作「没坏」参考） |
+| 高斯数 / 例 | 1,474,560 | 1,474,560 |
+| 高斯 opacity 均值 / ≥0.1 占比 | 0.093 / 25.3% | 0.075 / 23.2% |
+| 可见高斯到中位点 r90（均值，场景单位） | 33.9 | 22.6（更紧凑；起点臂的 r90 含大量远端 floater） |
+| 点云中位点相对起点臂的位移（均值） | — | 2.12（case2 1.3 / case6 10.6 / case26 1.3 / case33 1.0，其余多 <0.7） |
+| 视角 0 到可见高斯的中位距离，A2 ÷ 起点 | 1 | 中位 **0.92**，但跨度 0.20（case1）～5.4（case31）；<0.7 的 6 例、>1.1 的 4 例 |
+
+判读（无深度 GT，只能看结构）：depth-only 让点云整体更紧凑（远端 floater 少），但**预测距离的尺度在案例间
+不稳定**——case1 / 17 / 33 / 12 / 22 / 14 的中位距离只有起点臂的 0.2～0.67 倍，case31 / 32 为 5.4 / 1.7 倍，
+这与 PSNR 掉幅（case1 29.3→17.5、case31 18.7→11.6）一致。海思 10 帧无 GT 深度，**不能据此判哪一臂的几何更对**；
+几何对错以 Hypersim / DL3DV 深度评测（23 / 90 / 91 号）为准，这里只回答「点云长什么样、在哪」。
+起点臂用的是 E8-1-A1 26K（本机没有 50K 的 34 例 PLY，仅 2 个临时场景），谱系相同但步数不同。
+
+产物：`e6_2_a2_20k/caseN/e6_2_a2_20k_caseN_nopose_rec.ply`（点云）、`..._2x2.png`（GT/self/official 拼图）、
+`metrics_e6_2_a2_20k.json`；汇总 `e6_2_a2_20k/summary_e6_2_a2_20k.json`、逐例 `pointcloud_stats.csv`；
+三视角对照图 `vis_cloud3_hisi_e6_2_a2_20k/caseN_cloud3.png`（73d 号新增 `B003_ARM / B003_LABEL / E6_LABEL`）。
+耗时：43 号约 15 s/例（34 例 8.5 分钟）；未跑 44 号重渲与轨迹视频。
+
 ## 2026-12-21 五方对比 E8 版（E8 768²/p8/gpp16 的 6K 与 6K+4K 两个 ckpt）
 
 用户诉求：评测两个新权重，复制 `D:\ppt\20261217-海思vsFineSplat六方对比E7.pptx`，

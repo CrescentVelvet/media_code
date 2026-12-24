@@ -13,6 +13,8 @@
 
 Env（同 73c）：DATA_ROOT / B003_ROOT / E6_ROOT / E6_ARM / REPO / CONFIG / CASES / OUT_DIR
   OUT_DIR 默认 /mnt/d/output/results/hisilicon_bench/vis_cloud3_hisi
+  B003_ARM / B003_LABEL / E6_LABEL（2026-12-24 加）：上面一行的臂与两行的图注可换，
+  默认仍是 B003 vs E6；用于「起点谱系 vs 新臂」的点云对照（如 E8-1-A1 26K vs E6-2-A2 20K）。
 """
 import glob
 import importlib.util
@@ -103,8 +105,11 @@ def frame_lim(pts_list, q=99.0):
 def main():
     data_root = os.environ.get("DATA_ROOT", "/mnt/d/dataset/测试数据/海思端侧重建拍摄数据v2")
     b003_root = os.environ.get("B003_ROOT", "/mnt/d/output/results/hisilicon_bench/b003")
+    b003_arm = os.environ.get("B003_ARM", "b003")
     e6_root = os.environ.get("E6_ROOT", "/mnt/d/output/results/hisilicon_bench/e6_depthsup_120k")
     e6_arm = os.environ.get("E6_ARM", "e6_depthsup_120k")
+    names = (os.environ.get("B003_LABEL", "B003 (E3 80K)"),
+             os.environ.get("E6_LABEL", "E6 depth supervision (120K)"))
     repo = os.environ.get("REPO", "/mnt/c/code/2Xplat")
     cfg = os.environ.get("CONFIG", os.path.join(os.path.dirname(HERE), "finesplat/configs/stage1/exp448_p8_gpp64_depth_supervision.yaml"))
     out_dir = os.environ.get("OUT_DIR", "/mnt/d/output/results/hisilicon_bench/vis_cloud3_hisi")
@@ -126,7 +131,6 @@ def main():
         return hits[0]
 
     s73 = c73.b73._load_73()
-    names = ("B003 (E3 80K)", "E6 depth supervision (120K)")
     for case in cases:
         png = os.path.join(out_dir, f"{case}_cloud3.png")
         if os.path.isfile(png) and os.environ.get("FORCE", "0") != "1":
@@ -134,7 +138,7 @@ def main():
             continue
         cam_json = os.path.join(data_root, f"{case}_nopose_recentered", "cameras_mvp.json")
         c2ws, _, _, _ = s73.cams_from_mvp_json(cam_json, repo, cfg)
-        mB, _, _, oB, _, _ = load_ply(find_ply(b003_root, case, "b003"))
+        mB, _, _, oB, _, _ = load_ply(find_ply(b003_root, case, b003_arm))
         mE, _, _, oE, _, _ = load_ply(find_ply(e6_root, case, e6_arm))
         w = oB.astype(np.float64)
         order = np.argsort(mB[:, 1])
