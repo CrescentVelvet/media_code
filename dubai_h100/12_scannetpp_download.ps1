@@ -56,20 +56,32 @@ switch ($Mode) {
         & $Scp (Join-Path $LocalTools "download_scannetpp.py") (Join-Path $LocalTools "scene_release.py") `
             (Join-Path $LocalTools "download_scannetpp.yml") "${Host_}:$ScTools/"
         if ($LASTEXITCODE -ne 0) { throw "scp 失败" }
-        $yml = @"
-token: $tok
-data_root: $ScRoot
-root_url: https://scannetpp.mlsg.cit.tum.de/scannetpp/download/v2?version=v1&token=TOKEN&file=FILEPATH
-metadata_only: false
-dry_run: false
-verbose: false
-download_splits: [nvs_sem_train, nvs_sem_val, nvs_test]
-download_assets: [nvs_dslr, iphone]
+        # 以官方 yml 为底，只覆盖 4 项（官方脚本还需要 meta_files / exclude_assets / zipped_assets 等字段）。
+        # token 经 stdin 交给远端 python，由它写 local.yml（600），token 不进命令行。
+        $py = @"
+import os, sys, yaml
+tok = sys.stdin.readline().strip()
+d = yaml.safe_load(open('$ScTools/download_scannetpp.yml'))
+d['token'] = tok
+d['data_root'] = '$ScRoot'
+d['download_splits'] = ['nvs_sem_train', 'nvs_sem_val', 'nvs_test']
+d['download_options'] = ['nvs_dslr', 'iphone']   # 资源组（option_assets 的键）；download_assets 是逐项资产名，不能填组名
+d.pop('download_assets', None)
+d.pop('download_scenes', None)
+p = '$ScTools/download_scannetpp.local.yml'
+with open(p, 'w') as f:
+    yaml.safe_dump(d, f, sort_keys=False)
+os.chmod(p, 0o600)
+assert os.path.getsize(p) > 1000, 'yml 写入为空'
+print('yml-ok')
 "@
-        # token 只经 stdin 写入远端文件；远端 umask 077 + chmod 600
+        $py | & $Ssh -o ConnectTimeout=30 $Host_ "cat > '$ScTools/_gen_yml.py' && echo gen-ok"
+        if ($LASTEXITCODE -ne 0) { throw "写生成脚本失败" }
+        $tok | & $Ssh -o ConnectTimeout=30 $Host_ "'$ScPy' '$ScTools/_gen_yml.py' && rm -f '$ScTools/_gen_yml.py' && chmod 600 '$ScTools/download_scannetpp.local.yml'"
+        if ($LASTEXITCODE -ne 0) { throw "生成服务器 yml 失败" }        # token 只经 stdin 写入远端文件；远端 umask 077 + chmod 600
         $yml | & $Ssh -o ConnectTimeout=30 $Host_ "umask 077 && cat > '$ScTools/download_scannetpp.local.yml' && chmod 600 '$ScTools/download_scannetpp.local.yml' && echo yml-ok"
         if ($LASTEXITCODE -ne 0) { throw "写服务器 yml 失败" }
-        RemoteBash "grep -c '^token: .' '$ScTools/download_scannetpp.local.yml' | sed 's/^/  yml token 行数: /'; ls -la '$ScTools' | awk 'NR>3{print \"  \", `$1, `$5, `$9}'"
+        RemoteBash "echo `"  yml token 行数: `$(grep -c '^token: .' '$ScTools/download_scannetpp.local.yml')`"; echo '  文件:'; ls -l --time-style=+ '$ScTools' | tail -n +2 | awk '{print `"    `", `$1, `$5, `$7}'"
         Log "✅ 上传完成。下一步：.\12_scannetpp_download.ps1 Run"
     }
     "Run" {
@@ -84,7 +96,9 @@ mkdir -p '$ScLogD' '$ScRoot'
 L='$ScLogD'/scannetpp_`$(date +%Y%m%d_%H%M%S).log
 # 官方脚本会把 token 打印到 stdout；过滤器从 yml 读 token 做替换，token 不进任何命令行
 export SC_TOKEN_FILTER=`$(awk '/^token: /{print `$2}' '$ScTools/download_scannetpp.local.yml')
-nohup ionice -c3 '$ScPy' '$ScTools/download_scannetpp.py' '$ScTools/download_scannetpp.local.yml' 2>&1 \
+# msenv 的 OpenSSL 默认证书路径仍指向迁移前的旧账号目录（目录搬家后为空），显式用系统证书
+export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+echo y | nohup ionice -c3 '$ScPy' '$ScTools/download_scannetpp.py' '$ScTools/download_scannetpp.local.yml' 2>&1 \
   | '$ScPy' -c 'import sys,os
 t=os.environ.get("SC_TOKEN_FILTER","")
 for l in sys.stdin:
