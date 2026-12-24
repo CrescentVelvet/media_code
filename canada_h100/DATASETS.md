@@ -1,5 +1,11 @@
 # DATASETS.md — 蓝区 H100 上的数据集清单
 
+> 🔴 **2026-12-24 账号与路径变更**：数据已整体迁到新账号，连接改走 `ssh hq_h100`（见 `dubai_h100/README.md`）。
+> 下文所有 `/data/sata/00950754/...` 读作 `/data/sata/hq-gsced-sc/hq_gsced_sc_qm54ret4/...`，
+> `/data/00950754/...` 读作 `/data/hq-gsced-sc/hq_gsced_sc_qm54ret4/...`。本文只做**数据盘点**；
+> 新脚本一律写在 `dubai_h100/`，下载 / 上传脚本（13 / 52 / 57 / 66～70 / 74）尚未迁移。
+> **下载待办见 §6f（2026-12-24 盘点）。**
+
 > 记录**这台机器**上有哪些数据、放在哪、什么格式、多少量、带不带位姿/内参、由哪个脚本产出。
 > 新增 / 转换 / 删除数据集后必须同步本表（一次 commit 只改一行也行）。
 > 原则：数字来自实测（`ls | wc -l`、`df -h`、json 抽样），没核实的写【待核实】，不要凭记忆填。
@@ -18,10 +24,10 @@
 | `dl3dv_960_fs` | E1–E7（448²）训练 / 评测 | ✅ 10347 train / 134 test | `/data/sata/00950754/dl3dv/dl3dv_960_fs` |
 | `dl3dv_2k_fs_768` | **E8（768²）训练**，预缩产物 | ✅ **转换完成**（12-23 核实：`_PREP_DONE` 标记在，train 清单 10,340 场景；2K 官方包 9 个坏 zip 对应的场景不在内） | `/data/sata/00950754/dl3dv/dl3dv_2k_fs_768` |
 | `dl3dv_2k_fs` | E8 评测 test（原生 2K） | ✅ test 134 场景（train/test 互斥已核，12-23） | `/data/sata/00950754/dl3dv/dl3dv_2k_fs` |
-| UE 渲染数据 91 组 / 417 组 | 人像前馈重建 | ✅ | `/data/sata/00950754/datasets/ue_20261208_91`、`ue_20261214_417` |
+| UE 渲染数据 91 组 / 417 组 | 人像前馈重建 + 深度监督（24-bit 米制） | 🟡 RGB ✅；**depths ❌ 未上传**（本机 `D:\dataset\训练数据\UE-20261214-417组` 有 79,796 张 depth png ≈109 GiB；服务器 `depths/` 为空），见 §6f | `/data/sata/00950754/datasets/ue_20261208_91`、`ue_20261214_417` |
 | Hypersim（原始） | E6 深度监督（蓝区） / 几何评测 | ✅ **457/457 场景解压完成**（67 号，12-23） | `/data/sata/00950754/datasets/hypersim_raw/scenes` |
-| ScanNet++（原始） | 计划：训练 | ⏳ **申请审核中**；通过后拿官方下载脚本再写 66 号 | 目标 `/data/sata/00950754/datasets/scannetpp_raw` |
-| WildRGB-D（原始） | 计划：训练（物体级 RGB-D 视频，带位姿/深度） | ⏳ 分卷链路已验证（`razor` 88.8 GB 走通：14 号 → `zip -s 0` → unzip，12-23）；**全量 3.37 TB 未开始**（HF 到迪拜 ~27 MB/s，1.5–2 天） | `/data/sata/00950754/datasets/wildrgbd` |
+| ScanNet++（原始） | 计划：训练（iPhone LiDAR 深度） | ⏳ **审核已通过，下载脚本与 token 已拿到**（12-24，脚本在本机 `D:\dataset\模型数据\ScanNet++下载脚本`，token 不入库）；**服务器上尚未下载**，见 §6f | 目标 `/data/sata/00950754/datasets/scannetpp_raw` |
+| WildRGB-D（原始） | 计划：训练（物体级 RGB-D 视频，带位姿/深度） | ⏳ **只下了 1/46 类**：`razor` 三卷 ≈178 GiB（已解压 `data/razor`），12-23 为让出磁盘停掉；**其余 45 类 ≈3.2 TB 未下载**（HF 到迪拜 ~27 MB/s，约 1.5 天），见 §6f | `/data/sata/00950754/datasets/wildrgbd` |
 | MVHumanNet++（原始） | 候选：多视角人体（16 机位、1024²、带 mask/相机/SMPL-X/深度/法线） | ⏳ **申请已通过，`main/` 下载中**（66 号，1.11 TB，迪拜→ModelScope ~12 MB/s ≈ 26 h）；depth/normal 0.67 TB 待排 | `/data/sata/00950754/datasets/mvhumannet_pp/raw/{main,depth,normal}` |
 | BlendedMVS / +（原始） | 候选：真实场景 MVS，带深度图（Hypersim 之外的真实域几何监督） | ✅ **plus 已解压**（194 个顶层目录 / 104 GB，69 号，12-23）；⚠️ `data/base` 为空（281 MB 包解压后无场景，待查）；++ / 高清 / 网格未下。**深度尺度已核实（12-23）：非米制、每场景任意尺度，但场景内深度与相机同尺度 → 可用于 E6 基线相对损失，见 §6c** | `/data/sata/00950754/datasets/blendedmvs/data/{base,plus,supp}` |
 | G-Objaverse 280K（原始） | 候选：物体级 G-buffer 渲染（40 视角、深度/法线/反照率） | ✅ **Human-Shape 子集 10,324 物体已解压**（70 号，12-23）；全集 6.5 TB 不下。**深度已核实（12-23）**：`_nd.exr` ch3 = z 深度，规范化单位、跨物体一致 → 可作 E6 深度监督，见 §6d | `/data/sata/00950754/datasets/gobjaverse/data` |
@@ -163,6 +169,25 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | Hypersim | 黄区已转（`Hypersim_incomplete` 314 场景，81 号）；蓝区 raw ⏳ 排队 | 81 | 蓝区等 raw 到位 | 米制 GT 已是射线距离（81 号 RAY_DISTANCE，零换算） | 蓝区 raw 457 场景已到（12-23）；**蓝区 81 号转换中**（12-23 启动，按场景分 4 份并行，输出 `datasets/hypersim_fs/part{0..3}`，日志 `_convert_tmp/81_part*.log`；⚠️ 81 要求场景目录直接在 `--dataset-root` 下，H100 用 `hypersim_raw/views/part*` 软链接视图；split CSV 已从 ml-hypersim 仓库补到根目录；twoxplat env 补装了 `h5py`） | 🟦 黄区完成；**✅ 蓝区完成（12-23）**：758/769 轨迹（11 条官方短轨迹因有效帧 <41 跳过），清单已按 split 合并并转绝对路径：`hypersim_fs/lists/{train,val,test}.txt`（605 / 75 / 78；早先的 `all.txt` 把分片相对路径 `../jsons/…` 原样拼接、解析不到，已作废，12-23 修）；待 82 号验收 |
 | WildRGB-D | ❌ 未下载（3.37 TB / 93 文件） | 待写（建议 `23j_prepare_wildrgbd.py`） | 不能 | uint16 mm → z→射线距离；mask；**LiDAR 原分辨率上做腐蚀 ≥1 px**；噪声审计（E6-2 §1.4 ④） | 14 号 `--repo-type model` + 68 号解压，排期 | ⬜ |
 | ScanNet++ | ⏳ 申请审核中 | 待写（原计划 23f） | 不能 | 仅 iPhone 有 LiDAR 深度，入训用 iPhone RGB + 深度 | 审核通过、下载 | ⬜ |
+
+## 6f. 下载待办盘点（2026-12-24，经 `hq_h100` 实测；训练 A2 段已在跑，step 4K+）
+
+现状一句话：**训练这一波用的四源（DL3DV / Hypersim / BlendedMVS / G-Objaverse）已全部就位**；还缺的四个数据集
+分三类——服务器上有半截的（WildRGB-D、MVHumanNet++）、本机有但没传的（UE depths）、脚本到手还没下的（ScanNet++）。
+SATA 盘 110 T 已用 26%，**空间不是约束**；约束是**下载链路单流 5～30 MB/s**，三件事并行会互相拖慢，建议按下表顺序。
+
+| 优先 | 数据集 | 服务器现状 | 还缺什么 | 体量 / 预计耗时 | 怎么续（脚本待在 `dubai_h100/` 重写） |
+|---|---|---|---|---|---|
+| ① | **UE depths**（417 组） | `ue_20261214_417/*/depths/` 为空（0 张）；RGB 已在 | 本机 `D:\dataset\训练数据\UE-20261214-417组` 的 79,796 张 `depth_*.png` | 109 GiB（磁盘 117 GB）。链路实测 0.2～2 MB/s，按 1.2 MB/s 均 **≈25 h**；WSL 侧 rsync 需先配跳板密钥 | 旧 52 / 74 号写死旧账号，需按 `hq_h100` 重写（rsync `--partial --append-verify` + sha256 对拍）。E6-2 的 UE 深度源（A 段 20%）靠它 |
+| ② | **ScanNet++** | 无目录 | 全部（审核已过） | 默认包 DSLR+ iPhone + 元数据 ≈1.5 TB（iPhone 深度 256×192 在 `iphone/depth`，E6 用它）。下载走 TUM 带 token 的直链，速度【待实测】，按 10 MB/s 估 ≈1.7 天 | 把本机脚本目录传到服务器，`download_scannetpp.yml` 里填 **token**（只在服务器本机文件里填，**不入库、不进日志**），`data_root` 指向 `$DATA_SATA/datasets/scannetpp_raw`；`download_assets` 先只选 `dslr` + `iphone`（ResaleDialogs / mesh 按需）。只下 `nvs_sem_train/val/test` 划分 |
+| ③ | **MVHumanNet++** | `raw/main/` 18 个 `.incomplete` 分卷，224 GiB | 其余分卷 + 合并解压；总量【待核实：modelscope `GAP-Lab/MVHumanNet_plusplus` 的 main 集】 | 已下部分可续传（modelscope `--continue-on-error` 续传）。E6-2 当前配方里它是 0%，**不阻塞训练**，排在 ScanNet++ 之后 | 旧 66 号 `/tmp/66_mvhumannet_download.sh` 已随迁移失效，按新路径重写 |
+| ④ | **WildRGB-D** | `parts/` 只有 `razor` 三卷（≈178 GiB）+ `data/razor`；其余 45 类未下 | 45 类 ≈3.2 TB（93 个分卷中的 90 个） | HF 到迪拜 ~27 MB/s ≈1.5 天；解压后 ≈4 TB，SATA 够 | 旧 14 号 `--repo-type model` + 68 号解压需按新路径重写；E6-2 的 WildRGB-D（A 段 10%）靠它，**不阻塞当前 A2 训练**（清单未含） |
+
+不下的：DL3DV-ALL-4K（39.9 TiB，§7 第 5 条）、G-Objaverse 全集 6.5 TB、BlendedMVS++ / 高清 / 网格包。
+ScanNet++ 官方 test 包（`FineSplat_Datasets scannetpp/`）只在做官方协议评测时再下。
+
+**下载与训练共用 SATA 盘**：A2 训练在读 5.2 万行清单 + 写 ckpt，下载请用 `ionice -c3` 或限速，避免拖慢训练
+（12-23 转换时被下载挤到 1/3 速度的教训，反向同理）。
 
 ## 7. 待核实清单
 
