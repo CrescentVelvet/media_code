@@ -122,7 +122,7 @@ sacct -u $USER -S $(date +%F) -X -o JobID,JobName%30,State,Elapsed   # 今日作
 本目录额外约定：
 
 - 远端一律用别名 `hq_h100`，不在脚本里写 IP、用户名或 `-J`，这些都在 `~/.ssh/config` 里。
-- 远端路径不写死账号名，用 `$USER` 或 `~` 展开。
+- 远端路径一律取自 `_env.sh` 的变量（`DATA_SSD` / `DATA_SATA` / `E6_2_*`），脚本里不写 `/data/...` 字面量，也不写账号名。
 - 提交作业前先 `git rev-parse HEAD` 打印版本，日志里才能对应代码。
 
 ### 3.4 数据目录（2026-12-23 由管理员从旧账号迁入）
@@ -150,6 +150,53 @@ DATA_SATA="${DATA_SATA:?请设置，例如 /data/sata/hq-gsced-sc/hq_gsced_sc_qm
 - 最省事的修法是请管理员建两个软链接（`/data` 归 root，本人建不了）：
   `/data/00950754 -> /data/hq-gsced-sc/hq_gsced_sc_qm54ret4`、`/data/sata/00950754 -> /data/sata/hq-gsced-sc/hq_gsced_sc_qm54ret4`。
   建好前，旧脚本一律不要重跑；需要新跑的任务在本目录用新路径重写。
+
+### 3.5 脚本一览（E6-2 主线，2026-12-24 从 `canada_h100/` 迁入并重新编号）
+
+算法本体都在 `finesplat/`（`13_exp448_train.py`、`13b`、`12d`、`71_diag`、`92`、`117`），本目录只放调用它们的
+服务器脚本。所有路径来自 `_env.sh`，脚本里不出现 `/data/...` 字面量；`.bash` 是 Slurm 作业，`.sh` 在登录节点跑。
+
+| 新编号 | 原编号（canada_h100） | 在哪跑 | 作用 |
+|---|---|---|---|
+| `_env.sh` | — | 被 source | 两个数据盘、训练 env、2Xplat 仓、清单、E6-2 r0 默认值、Slurm 分区、`ok/warn/die`、快照函数 |
+| `00_check_env.sh` | — | 登录节点 | 体检：路径、env import、2Xplat 仓与 worktree 链接、VGG19、Slurm 账号与分区、磁盘 |
+| `01_prepare_2xplat.sh` | 60 | 登录节点 | 2Xplat 补丁幂等复核、VGG19 归位、env import；先拦 worktree 链接失效 |
+| `02_e6_2_prepare.sh` | 70 | 登录节点 | 门：深度补丁标记、两段门用 yaml + 01g、清单契约抽查（`E6_2_SKIP_LISTS=1` 只做前两项） |
+| `03_e6_2_selfcheck_job.bash` | 75 | 1 卡作业 | 12d 自检、A2 护栏、起点 ckpt 基线诊断 |
+| `04_e6_2_smoke_job.bash` | 71 | 8 卡作业 | 冒烟 200 步：显存 / 步速 / 梯度比 / 起点载入链路，产出 `run_status_smoke.txt` |
+| `05_e6_2_formal_job.bash` | 72 | 8 卡作业 | 正式 60K：按 `E6_2_STAGE` 分段，收尾硬门，未跑满自动续提 |
+| `06_e6_2_monitor_job.bash` | 73 | 1 卡作业 | 几何监控：对若干档 ckpt 跑 71 号 dist 直方图（闸门 1 / 2） |
+| `07_e6_2_launch.sh` | 76 | 登录节点 | 一键：117 补键 → 92 出 A 段清单 → 02 门 → 提交 05（A2 段） |
+| `08_e6_2_wait_convert_launch.sh` | 77 | 登录节点后台 | 等 G-Objaverse 转换完成并核对产物后调 07 |
+
+`canada_h100/` 里的 13 / 52 / 57 / 74（上传）、10～12（SA 训练）、66～69（数据下载）、60～65（E8）**没有迁**，
+用到时再按同样方式在本目录重写。
+
+开训顺序：
+
+```bash
+cd /data/hq-gsced-sc/hq_gsced_sc_qm54ret4/code/media_code && git pull   # 服务器代码只从这里更新
+bash dubai_h100/00_check_env.sh            # 先体检，❌ / ⚠️ 项清掉再往下
+bash dubai_h100/07_e6_2_launch.sh          # 一键：补键 → 清单 → 门 → 提交 05 号 A2 段
+E6_2_LAUNCH_DRY=1 bash dubai_h100/07_e6_2_launch.sh   # 只做前三步，不开训
+```
+
+05 号提交前会核对本段 04 号冒烟 `status=ok`；冒烟没有就先单独提交 04 号：
+
+```bash
+cd "$E6_2_BASE/logs" && sbatch --export=ALL,E6_2_STAGE=A2,E6_2_DATA_LIST_A=<A 段清单>,E6_2_DATA_LIST_B=<B 段清单> \
+  "$REPO_DIR/dubai_h100/04_e6_2_smoke_job.bash"
+```
+
+作业输出 `%x_%j.out` 落在提交时所在目录，所以统一在 `$E6_2_BASE/logs` 下提交。
+
+⚠️ **迁移遗留、开训前必须先清的两项**（`00` 号会报）：
+
+1. **2Xplat_e8 worktree 链接失效**：目录迁移后 `repos/2Xplat_e8/.git` 仍指向 `/data/00950754/...`。按 `01` 号打印的
+   两行改回当前路径即可（两个文件都只有一行路径，不是代码改动）。
+2. **本账号没有 Slurm 账号关联**：`sbatch` 报 `Unable to contact slurm controller (connect failure)`，实际是
+   slurmdb 里查不到 `hq_gsced_sc_qm54ret4` 的关联，分区 `uae-dubai-0` 只放行 `ca-erc-gtl,hq-gsced-ve,hq-gsced-sc`。
+   需管理员添加关联；在此之前本目录的作业脚本都无法提交。
 
 ## 4. 排错
 
