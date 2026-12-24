@@ -1,0 +1,93 @@
+# App 侧改动清单（LoopGS-BA-ondevice-harmonyos → B005 自训模型）
+
+App 工程不在 git 里（工作副本 `C:\code\LoopGS-BA-ondevice-harmonyos`，备份副本
+`D:\dataset\测试数据\前馈重建训练结果\端侧部署\LoopGS-BA-ondevice-harmonyos`，两边应保持一致）。
+本文件记录为了跑通 B005 对 App 做的全部改动：改了哪里、为什么、怎么验证的。重建 App 工作副本时按此清单逐条核对。
+
+- 我们自己新增的源文件整份保存在 [`app_src/napi_b005_bench.cpp`](app_src/napi_b005_bench.cpp)（每次改动后同步覆盖）。
+- 其余改动是对原作者文件的局部修改，下面给出文件、函数和代码片段。
+- 行号会漂移，一律按「函数名 / 锚点字符串」查找。
+
+## 1. B005 推理与相机接入（新增）
+
+| 文件 | 改动 |
+|---|---|
+| `entry/src/main/cpp/napi_b005_bench.cpp` | 新增。`MakeChainGpu`（768² GPU 注意力链，stage1 单视角 4 段 + stage2/3 逐视角 post/pre 段 + GPU 注意力步 + DPT 两段）、`MakeChain`（256 整段 NPU 链）、`runB005Bench`、`runB005Recon`（采集产物 → scene.ply + cameras.json）、dump/探针支持。整份源码见 `app_src/` |
+| `entry/src/main/cpp/CMakeLists.txt` | 源文件列表加 `napi_b005_bench.cpp` |
+| `entry/src/main/cpp/napi_bench.cpp` | 顶部声明 `napi_value RunB005Recon(...)`；napi 属性表注册 `runB005Recon`（`runB005Bench` 在本文件内注册） |
+| `entry/src/main/cpp/types/libentry/Index.d.ts` | 声明 `runB005Bench(...)`、`runB005Recon(...)` |
+| `entry/src/main/ets/pages/Index.ets` | 自动化目标 `B005_BENCH / B005_BENCH_GPU / B005_BENCH768 / B005_BENCH_GPU768 / B005_DUMP / B005_DUMP_GPU / B005_RECON / PROBE` |
+| `entry/src/main/resources/rawfile/bundle/` | 模型与测试向量（`manifest.tsv`，由 101 号生成） |
+
+## 2. 高斯颜色系数的排列（已修，否则查看器颜色错、PLY 非标准）
+
+`napi_b005_bench.cpp` 的 `WriteB005Scene`：模型输出 `feature[N,4,3]` 是 `[系数, 通道]`，App 的 `f_rest[9]`
+是通道优先 `[R1..R3, G1..G3, B1..B3]`：
+
+```cpp
+g.f_rest[0 * 3 + k] = feat[i * 12 + 3 + k * 3 + 0];   // R 的 3 个高阶项
+g.f_rest[1 * 3 + k] = feat[i * 12 + 3 + k * 3 + 1];   // G
+g.f_rest[2 * 3 + k] = feat[i * 12 + 3 + k * 3 + 2];   // B
+```
+
+## 3. 查看器取景与原图对齐（cameras.json 增加 width/height）
+
+| 文件 | 函数 / 锚点 | 改动 |
+|---|---|---|
+| `gs_ply.h` | `struct CameraPose` | 增加 `float width = 0.0f; float height = 0.0f;` |
+| `gs_ply.cpp` | `WriteSceneJson` | 每个相机在 `K` 之后写 `"width"`、`"height"`（仅当 >0） |
+| `gs_ply.cpp` | `LoadCamerasJson` | 解析标量 `width` / `height`（用 `strtof`；`ParseJsonFloatArray` 只认 `[..]`） |
+| `gs_renderer.cpp` | `ApplyCameraFromPose` | `p.width/p.height > 1` 时 `kRefW/kRefH` 直接取它们；否则退回 `2*max(cx,cy)` 估算 |
+| `napi_b005_bench.cpp` | `WriteB005Scene` | `cams[v].width = cams[v].height = ctx->res` |
+
+原因：查看器用 `2×max(cx,cy)` 反推边长，case1 得 763.2（真实 768），焦距偏大 0.6%，截图与 PC 渲染只有 24.3 dB；修后 29.65 dB。
+
+## 4. 拍摄阶段内存释放
+
+| 文件 | 函数 / 锚点 | 改动 |
+|---|---|---|
+| `gs_pipeline.cpp` | 文件末尾、`namespace loopgs` 内 | 新增 `void PipelineEvictAllCachedModels() { GetPipelineModelCache().EvictAllIdle(); }` |
+| `gs_pipeline.h` | `namespace loopgs` 末尾 | 声明 `PipelineEvictAllCachedModels()` |
+| `gs_ar_capture.cpp` | `ArOverlapDrainAndReleaseAllModels()` | 停 worker 之后追加 `PipelineEvictAllCachedModels(); GetCaptureOverlapCache().Clear();`（需 `#include "gs_pipeline.h"`） |
+
+效果有限：实测只释放约 22 MB。一站式里进程仍有约 0.9 GB 图形内存来源未定位（README 约束 30）。保留改动，无害。
+
+## 5. 一站式流程（`ets/components/OneStopTab.ets`）
+
+| 锚点 | 改动 | 原因 |
+|---|---|---|
+| `runZeroTouchPipeline`，`this.pipeProgress = 100; this.phase = 'result';` 之前 | B005 成功后显式 `await benchNapi.viewerLoadScene(res.plyPath, `${res.sceneDir}/cameras.json`, this.displayMaxSplats)`，并把加载耗时写进 `resultToast` | 原流程假定场景已经 T0/T1/T2 热替换进查看器，B005 没有这一步，结果页停在占位图、拖动无响应 |
+| `syncReconProgressFromNative` 开头 | `if (this.b005Engine)` 分支：`eventReadyMs` 借用作百分比（0-100），更新 `pipeProgress/pipeLabel/pipeDetail` 后 `return` | B005 的进度来自 native 逐段回调，`getReconstructProgress()` 是 LoopGS 的 |
+| `build()` 里 `if (this.pendingDeleteScenes.length > 0)` 之前 | `if (this.phase === 'processing' \|\| (this.minimalHandingOff && 0 < pipeProgress < 100)) this.buildProcessingView();` | 极简取景页在管线运行期间原本没有任何提示，松手后约 40 秒全黑 |
+| B005 加载场景之前 | `pipeProgress = 97; pipeLabel = '③ 加载场景到查看器...'` | 加载阶段的提示 |
+| `@State b005DetachSurface` 与四处 XComponent 条件 | 保留但**不再置 true** | 曾想在重建期间摘掉取景 XComponent 省内存，实测没用且造成全黑 |
+| `runB005Recon` 调用之前 | `arPreviewStopAsync()` + `viewerSetPaused(true)` | 停 AR 预览 |
+
+native 侧进度回调（`napi_b005_bench.cpp` 的 `runPart`，GPU 步与 NPU 段各一处）：
+
+```cpp
+ViewerNotifyTierReady(1, static_cast<double>(k + 1) * 100.0 / static_cast<double>(chain.size()),
+                      (std::string("第 ") + std::to_string(k + 1) + "/" + std::to_string(chain.size()) + " 段").c_str());
+```
+
+## 6. 调试开关
+
+- `files/b005/dump_on` 存在时，`runB005Recon` 也逐段落盘 `files/b005/dump_<段号>_<名>.f32`（与 `B005_DUMP_GPU` 相同）。
+  注意 shell 用户无法在 App 沙盒里 `touch`，这个开关实际只在 App 自己创建时生效；需要落盘时用 `B005_DUMP_GPU` 目标。
+- `B005_RECON` 目标用的是 `work_tmp` 下**最新一个带 `frontend_poses.bin` 的采集目录**，不是固定的数据集目录。
+
+## 7. 取文件的办法
+
+`hdc file recv` 读 App 沙盒会被拒，用 shell 先拷出来：
+
+```bash
+hdc shell "mkdir -p /data/local/tmp/x && cp /data/app/el2/100/base/com.loopgs.b005bench/haps/entry/files/scenes/<id>/scene.ply /data/local/tmp/x/ && chmod 644 /data/local/tmp/x/*"
+hdc file recv /data/local/tmp/x/scene.ply <本地路径>
+```
+
+## 8. 同步与验证
+
+- 改完 App 后把改动的文件同步到备份副本，并覆盖 `app_src/napi_b005_bench.cpp`。
+- 回归：`pwsh finesplat/103_deploy_b005_hap.ps1 -Target B005_BENCH_GPU768`（xyz cos 应 ≥ 0.9996）、
+  `-Target B005_RECON`（case1 手机 PLY 用 110 号渲染应 ≈ 29.2 dB）。
+- 一站式流程（拍摄 → 重建 → 查看）只能手持手机验证。
