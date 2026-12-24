@@ -111,9 +111,9 @@ scp hq_h100:~/remote_file .
 
 ```bash
 sinfo -s                         # 分区与节点
-squeue -u $USER                  # 我的作业
+squeue -u 00950754 -o "%.10i %.14j %.3t %.10M %R"   # 我的作业（Slurm 用户名不是登录名，见 §4.1）
 srun -p uae-dubai-0 --gres=gpu:1 --pty bash   # 交互式开一张卡
-sacct -u $USER -S $(date +%F) -X -o JobID,JobName%30,State,Elapsed   # 今日作业历史
+sacct -u 00950754 -S $(date +%F) -X -o JobID,JobName%30,State,Elapsed   # 今日作业历史
 ```
 
 ### 3.3 写脚本的规定
@@ -169,6 +169,7 @@ DATA_SATA="${DATA_SATA:?请设置，例如 /data/sata/hq-gsced-sc/hq_gsced_sc_qm
 | `07_e6_2_launch.sh` | 76 | 登录节点 | 一键：117 补键 → 92 出 A 段清单 → 02 门 → 提交 05（A2 段） |
 | `08_e6_2_wait_convert_launch.sh` | 77 | 登录节点后台 | 等 G-Objaverse 转换完成并核对产物后调 07 |
 | `09_fix_migrated_paths.py` | — | 登录节点 | 一次性运维：把数据 json / 清单 / yaml 里迁移前的旧绝对路径批量改为新目录（默认 dry-run，`--apply` 前自动备份原件） |
+| `10_tensorboard.sh` | — | 登录节点 | 后台启动 TensorBoard（127.0.0.1:6006，默认最新一次 formal 运行）并打印本机端口转发命令 |
 
 `canada_h100/` 里的 13 / 52 / 57 / 74（上传）、10～12（SA 训练）、66～69（数据下载）、60～65（E8）**没有迁**，
 用到时再按同样方式在本目录重写。
@@ -229,7 +230,89 @@ nohup /data/hq-gsced-sc/hq_gsced_sc_qm54ret4/envs/twoxplat/bin/python finesplat/
 
 补完后 `08` 号的三个条件（8 份日志都有 Done、无 fail、产物数 = ok+warn）才成立；之后 07 号开训。
 
-## 4. 排错
+## 4. 训练注意事项（都是 2026-12-24 实际踩过的坑）
+
+### 4.1 查作业：用户名不是登录名，作业在隐藏分区
+
+- **Slurm 里本账号的用户名是 `00950754`**，文件系统账号才是 `hq_gsced_sc_qm54ret4`。
+  `squeue -u hq_gsced_sc_qm54ret4` 永远为空，`sacctmgr show user where name=hq_…` 也查不到。要看自己的作业：
+
+  ```bash
+  squeue -u 00950754 -o "%.10i %.14j %.3t %.10M %.10l %R"
+  squeue -h -t R -o "%i %u %j %M %N" | grep e6_2      # 不依赖用户名的写法
+  sacct -u 00950754 -S $(date +%F) -X -o JobID,JobName%20,State,Elapsed,ExitCode
+  ```
+
+- **`squeue -j <作业号>` 会报 `Invalid job id specified`**，因为作业在隐藏分区里。这不代表作业结束。
+  判断作业是否活着，看作业输出文件是否在更新、训练进程是否存在：
+
+  ```bash
+  ls -t $E6_2_BASE/logs/e6_2_formal_*.out | head -1 | xargs tail -3
+  pgrep -fc 13_exp448_train.py
+  ```
+
+### 4.2 提交作业
+
+- **一律经 `07` 号提交**，或手动提交时带上两个定位变量，否则作业脚本在 Slurm 的 spool 副本里找不到 `_env.sh`，
+  `ok / warn / die` 三个函数未定义（日志出现 `ok: command not found`，出错时不会停）：
+
+  ```bash
+  cd "$E6_2_BASE/logs" && sbatch --export=ALL,DUBAI_MC=/data/hq-gsced-sc/hq_gsced_sc_qm54ret4/code/media_code,DUBAI_DIR=/data/hq-gsced-sc/hq_gsced_sc_qm54ret4/code/media_code/dubai_h100 "$DUBAI_DIR/05_e6_2_formal_job.bash"
+  ```
+
+- **必须带 `--time`**（本目录 `.bash` 都已写好），不带会被拒。`sbatch --test-only` 在这个集群固定误报
+  `Unable to contact slurm controller`，不能用它判断能否提交。
+- 作业输出 `%x_%j.out` 落在**提交时所在目录**，所以在 `$E6_2_BASE/logs` 下提交。
+- 集群节点常被占满，但提交后是否排队取决于当时有没有整节点空闲的 8 卡；12-24 这次提交即运行。
+
+### 4.3 训练进行中
+
+- **不要改** `finesplat/13_exp448_train.py`、`12d`、训练用的 yaml，以及本目录脚本。sbatch 用的是提交时的副本，
+  改了不影响当前作业，但会让自动续提的下一段用上不同的代码；`repo_fp` 变化就是这种信号。
+- 日志：`$E6_2_BASE/formal_<段>_8gpu_b<BATCH>/formal_<时间>.log`；权重每 2000 步一档在同级 `ckpt_formal/`。
+  作业脚本每 30 分钟打印一次最新 step，日志超过 15 分钟没更新会给出警告。
+- 作业未跑满且以正常方式中断（到时限、被 `scancel`）时，脚本会自动以 `E6_2_RESUME=1` 续提。手动续跑：
+
+  ```bash
+  cd "$E6_2_BASE/logs" && sbatch --export=ALL,E6_2_STAGE=A2,E6_2_RESUME=1,DUBAI_MC=...,DUBAI_DIR=... "$DUBAI_DIR/05_e6_2_formal_job.bash"
+  ```
+
+  续跑前先看 `formal_*/run_status_formal.txt` 里的 `finished` 和 `latest`。
+- 登录节点 `nvidia-smi` 不可用，**不要用 `E6_2_DIRECT=1`**（登录节点直跑模式），07 号会直接拒绝。
+- 连接：跳板机对来源 IP 有惩罚机制，几次握手超时后会被拒约 10 分钟。盯训练用 `nohup … &` 加隔段时间查日志，
+  不要高频新建 ssh 连接。
+
+### 4.4 用 TensorBoard 看曲线
+
+训练把事件写在 `$E6_2_BASE/formal_<段>_8gpu_b<BATCH>/tb/`。环境里的 `tensorboard` 启动脚本指向迁移前的路径，
+要用环境的 python 直接运行它（服务器上只监听本机回环地址，再从本机转发端口）：
+
+最省事的做法是在服务器上运行 `bash dubai_h100/10_tensorboard.sh`（`TB_DIR=` / `PORT=` 可改），它会在后台启动并打印
+本机要执行的转发命令。手动步骤如下：
+
+```bash
+# ① 服务器上启动（登录节点，后台）
+E=/data/hq-gsced-sc/hq_gsced_sc_qm54ret4/envs/twoxplat
+O=/data/sata/hq-gsced-sc/hq_gsced_sc_qm54ret4/stage1_e6_2_r0/formal_A2_8gpu_b1
+nohup $E/bin/python $E/bin/tensorboard --logdir "$O/tb" --host 127.0.0.1 --port 6006 \
+  > /data/sata/hq-gsced-sc/hq_gsced_sc_qm54ret4/stage1_e6_2_r0/logs/tensorboard_6006.log 2>&1 &
+```
+
+```powershell
+# ② 本机 PowerShell：经 hq_h100（自动走跳板）把本机 6006 转到服务器 6006，窗口保持运行
+ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -L 6006:127.0.0.1:6006 hq_h100
+```
+
+然后浏览器打开 `http://127.0.0.1:6006`。看完后 Ctrl+C 关掉本机的转发，并在服务器上 `pkill -f "tensorboard.*6006"`。
+
+### 4.5 读日志时注意
+
+- A2 段是 depth-only 对照臂，日志里 `loss` 的构成与 A 段不同，不要跨段直接比总损失。
+- 四源清单里 G-Objaverse 的深度是规范化尺度、Hypersim / DL3DV 是米制，`depth_mae_m` 可能混合了两种口径
+  （12-24 A2 日志约 5.27，而只含 DL3DV 的冒烟为 0）。**这个解释尚未核实**，用该指标下结论前先确认统计方式。
+- 复用迁移前的旧产物（旧 yaml、旧清单、旧 json）前，先对它所在目录跑一遍 `09` 号，否则里面的绝对路径找不到文件。
+
+## 5. 排错
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
@@ -243,7 +326,7 @@ nohup /data/hq-gsced-sc/hq_gsced_sc_qm54ret4/envs/twoxplat/bin/python finesplat/
 | `squeue -u $USER` 为空，但作业明明在跑 | Slurm 里本账号的用户名是 `00950754`（文件系统账号才是 `hq_gsced_sc_qm54ret4`） | 用 `squeue -u 00950754`，或 `squeue -h -t R -o "%i %u %j %M %N" \| grep e6_2` |
 | `squeue -j <作业号>` 报 `Invalid job id specified` | 作业在隐藏分区里，按作业号查不到，不代表作业已结束 | 以作业输出文件（`$E6_2_BASE/logs/*.out`）和训练进程为准 |
 
-## 5. 与 `canada_h100/` 的关系
+## 6. 与 `canada_h100/` 的关系
 
 - `canada_h100/` 记录的是旧账号 `00950754` 那台机器的用法。2026-12-24 实测：在这台机器上
   `sacct -u 00950754` 报 `Invalid user id`，`/home/00950754`、`/data/00950754` 均不存在。
