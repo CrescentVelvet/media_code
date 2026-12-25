@@ -115,6 +115,7 @@ B 段学外观，按**产品域**加权——DL3DV 为主，深度锚保几何�
   | 项 | r0 设定 | 备注 |
   |---|---|---|
   | 臂 | **E6-2-A2**（depth-only 对照臂：`HISI_B200_DEPTH_ONLY=1`，RGB / perceptual / opacity 正则不进总损失，只训 depth） | A1（RGB+depth）另行排期；A3 = 六源版 |
+  | 深度匹配方式 | **pixel L1 + 单侧腐蚀 1 px**（`depth_erode_px: 1`） | Chamfer / V1 未实现、未启用（§1.6 实况）；A1 / A2 此项相同 |
   | 起点 ckpt | E8-1-A1 `stage1_768b_p8g16_step_0050000.pt`（50K 步；本机 `D:\dataset\测试数据\前馈重建训练结果\E8-1-A1-ABLATION_768_P8_GPP16\`，峰哥传 H100） | 只载权重（`reset_training_state: true`），步数从 0；变量名沿用 `E6_2_E3_CKPT` |
   | 结构 / 分辨率 | 768² / patch 8 / **gpp16**（stride 2，一个高斯管 2×2 像素）/ 10 输入 + 10 target | 与 E6 全系（448²/gpp64）不同；12d 已 stride 感知 |
   | `scale_bias` / `opacity_bias` | **−6.9 / −2.0** | 起点 E8-1-A1 的训练谱系（12-19 黄区起训），永久绑定，不得改回 +4 / −5.5137 |
