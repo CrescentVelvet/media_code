@@ -302,13 +302,15 @@ nohup /data/hq-gsced-sc/hq_gsced_sc_qm54ret4/envs/twoxplat/bin/python finesplat/
 - **必须带 `--time`**（本目录 `.bash` 都已写好），不带会被拒。`sbatch --test-only` 在这个集群固定误报
   `Unable to contact slurm controller`，不能用它判断能否提交。
 - 作业输出 `%x_%j.out` 落在**提交时所在目录**，所以在 `$E6_2_BASE/logs` 下提交。
-- 🔴 **等待中的作业会被判 FAILED，作业必须在有空卡的瞬间提交**（2026-12-25 实测，管理员确认看到的是 FAILED 而非被杀）：
-  A2 正式作业提交后 24 s 即启动所以成功；之后 1 卡 / 8 卡 / 甚至不带 GPU 的探针，只要提交时没有空卡，
-  都在 1 分钟内消失（无 `.out`，`sacct` 对本账号无记录）。提交插件会把未指定 GPU 的作业强制改为 `gres/gpu:1`，
-  所以「CPU-only 作业」也逃不掉；`--qos=training` 被拒（「Only an administrator may promote a pending job」）。
-  **做法**：用 `_env.sh` 的 `free_gpu_max` 轮询各节点空闲 GPU（按 `AllocTRES` 反推），凑够的那一刻再 `sbatch`
-  （`13` 号 `E6_2_A1_WAIT_IDLE=1`、`15` 号闸门 1 都是这个逻辑）。`--export=NONE` 会得到
-  `user env retrieval failed requeued held`，不要用。
+- 🔴 **2026-12-25 作业 FAILED 事件（管理员已定位并修复：账号未绑定 Data/SATA 文件系统）**：当天提交的探针、
+  A1 冒烟、闸门 1 全部在启动后失败、无 `.out`，管理员给出的原因是执行节点上访问不到 `/data` 与 `/data/sata`
+  （找不到 2Xplat 仓 / Python / 日志目录，SATA 报文件系统故障），属于账号绑定问题，已修复。
+  之前写的「等待中的作业会被判 FAILED」是误判，已删除。两点纪律保留：
+  ① 提交时把定位变量**显式写进 `--export` 列表**（`DUBAI_MC`、`DUBAI_DIR`、`E6_2_STAGE` 等），不要只靠
+  `--export=ALL` 继承 shell 环境——134241006 就是因为作业里拿不到 `DUBAI_DIR` 而找不到 `_env.sh`；
+  ② `--export=NONE` 会得到 `user env retrieval failed requeued held`，不要用。
+  `free_gpu_max`（`_env.sh`）与 `13` 号的 `E6_2_A1_WAIT_IDLE=1`、`15` 号保留为「等空卡再提交」的可选工具，
+  **不是必需**（峰哥 12-25 决定不默认使用，避免频繁提交）。
 
 ### 4.3 训练进行中
 

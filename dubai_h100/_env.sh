@@ -54,10 +54,9 @@ snapshot_scripts() {
     done
 }
 
-# 本集群普通账号的排队作业会被清掉（2026-12-25 实测：PD 作业数十分钟到数秒内消失，training QoS 被拒
-# 「Only an administrator may promote a pending job」），所以作业必须在**有空闲 GPU 的那一刻**提交才能启动。
-# free_gpu_max：打印当前单个节点上最多的空闲 GPU 数（按 scontrol 的 AllocTRES gres/gpu 反推）。
-# 用法：[ "$(free_gpu_max)" -ge 8 ] && sbatch ...
+# free_gpu_max：打印当前单个节点上最多的空闲 GPU 数（按 scontrol 的 AllocTRES gres/gpu 反推；无空卡输出 0）。
+# 可选工具：想在「有空卡的瞬间」提交时用它轮询（13 号 E6_2_A1_WAIT_IDLE / 15 号）。2026-12-25 的作业 FAILED
+# 事件已由管理员定位为账号未绑定文件系统（已修复），与本函数无关；排队本身是否允许以管理员答复为准。
 free_gpu_max() {
     scontrol show nodes -o 2>/dev/null | awk -v cfg="${SLURM_GPUS_PER_NODE:-8}" '
     {

@@ -8,7 +8,8 @@
 #       两个作业号追加到 $E6_2_BASE/logs/runs_index.txt。本脚本自身状态写 logs/a1_launch_status.txt。
 # 用法（后台）：DUBAI_DIR=<仓>/dubai_h100 nohup bash dubai_h100/13_e6_2_a1_launch.sh >/dev/null 2>&1 &
 #       可选：E6_2_A1_WAIT_H（默认 48）；E6_2_A1_SMOKE_JOB=<作业号> = 冒烟已提交，跳过 ① 只做 ②③；
-#             E6_2_A1_WAIT_IDLE=1 = 先等有 ≥8 卡空闲的节点再提交（本集群排队作业会被清，见 _env.sh free_gpu_max）
+#             E6_2_A1_WAIT_IDLE=1 = 先等有 ≥8 卡空闲的节点再提交（可选；2026-12-25 作业 FAILED 事件已由管理员
+#             定位为账号未绑定文件系统并修复，排队本身并非不可用）
 set -o pipefail
 DUBAI_DIR="${DUBAI_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 REPO_DIR="${DUBAI_MC:-$(dirname "$DUBAI_DIR")}"
@@ -27,8 +28,8 @@ WAIT_H="${E6_2_A1_WAIT_H:-48}"
 log "A1_LAUNCH_START HEAD=$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo na) list=$A"
 export E6_2_STAGE=A E6_2_DATA_LIST_A="$A" E6_2_DATA_LIST_B="$A"
 
-# ⓪ 等空闲：2026-12-24 实测，A2 在跑时提交的 A1 冒烟两次在排队中消失（无 sacct / 无 out，原因不可查），
-#    所以默认等 A2 结束、队列为空再提交。
+# ⓪ 等空闲（可选）：2026-12-24/25 的 A1 冒烟多次 FAILED，管理员定位为执行节点访问不到文件系统（账号绑定，
+#    已修复）；此模式只是「等空卡再提交」的保守选项，默认不启用。
 if [ "${E6_2_A1_WAIT_IDLE:-0}" = "1" ]; then
     # 2026-12-25：本集群排队作业会被清，必须等有整节点（8 卡）空闲的瞬间提交
     while [ "$(free_gpu_max)" -lt 8 ]; do
@@ -43,7 +44,9 @@ T0=$(date +%s)
 if [ -n "${E6_2_A1_SMOKE_JOB:-}" ]; then
     JS="$E6_2_A1_SMOKE_JOB"; log "A1_SMOKE_REUSE job=$JS"
 else
-    JS=$(cd "$E6_2_BASE/logs" && sbatch --job-name=e6_2_A1_smoke --export=ALL "$DUBAI_DIR/04_e6_2_smoke_job.bash" 2>&1) \
+    JS=$(cd "$E6_2_BASE/logs" && sbatch --job-name=e6_2_A1_smoke \
+        --export=ALL,DUBAI_MC="$REPO_DIR",DUBAI_DIR="$DUBAI_DIR",E6_2_STAGE=A,E6_2_DATA_LIST_A="$A",E6_2_DATA_LIST_B="$A" \
+        "$DUBAI_DIR/04_e6_2_smoke_job.bash" 2>&1) \
         || { log "A1_LAUNCH_FAIL sbatch 冒烟失败：$JS"; exit 1; }
     log "A1_SMOKE_SUBMITTED job=$JS"
     echo "$(date '+%F %T') A1 smoke job=$JS list=$A HEAD=$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null)" >> "$IDX"
@@ -66,7 +69,9 @@ log "A1_SMOKE_OK $SM ($(grep -oE 'sec_per_step_med=[0-9.]+|peak_mem_mib=[0-9]+' 
 
 # ③ 正式
 unset HISI_B200_DEPTH_ONLY
-JF=$(cd "$E6_2_BASE/logs" && sbatch --job-name=e6_2_A1_formal --export=ALL "$DUBAI_DIR/05_e6_2_formal_job.bash" 2>&1) \
+JF=$(cd "$E6_2_BASE/logs" && sbatch --job-name=e6_2_A1_formal \
+    --export=ALL,DUBAI_MC="$REPO_DIR",DUBAI_DIR="$DUBAI_DIR",E6_2_STAGE=A,E6_2_DATA_LIST_A="$A",E6_2_DATA_LIST_B="$A" \
+    "$DUBAI_DIR/05_e6_2_formal_job.bash" 2>&1) \
     || { log "A1_LAUNCH_FAIL sbatch 正式失败：$JF"; exit 1; }
 log "A1_FORMAL_SUBMITTED job=$JF → $E6_2_BASE/formal_A_8gpu_b1"
 echo "$(date '+%F %T') A1 formal job=$JF out=$E6_2_BASE/formal_A_8gpu_b1" >> "$IDX"
