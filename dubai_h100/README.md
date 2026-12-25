@@ -78,6 +78,9 @@ type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh root@65.49.231.154 "mkdir -p ~/.
 
 ## 3. 日常使用
 
+> 调度规则、查任务的命令、排错对照表、B300 限制，以及我们按规则核对脚本与数据目录的结果，见 [SLURM_RULES.md](SLURM_RULES.md)
+> （管理员 2026-12-24/25 提供）。提交作业前先看它的第 2 节和第 6 节。
+
 ### 3.1 执行命令与传文件
 
 ```powershell
