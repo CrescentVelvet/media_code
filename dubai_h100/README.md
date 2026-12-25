@@ -135,6 +135,21 @@ sacct -u 00950754 -S $(date +%F) -X -o JobID,JobName%30,State,Elapsed; sacct -u 
 | `/data/hq-gsced-sc/hq_gsced_sc_qm54ret4/` | SSD（`/data`，3.5 TB，已用 93%） | `code/`（media_code 仓）、`repos/`、`envs/`（conda 环境）、`model/`、`runs/`、`output/`、`logs/`、`weights/` |
 | `/data/sata/hq-gsced-sc/hq_gsced_sc_qm54ret4/` | SATA（`/data/sata`，110 TB，已用 26%） | `datasets/`、`dl3dv/`、`stage1_*/` 训练输出、`ctx_fit_*/`、`model/` |
 
+🔴 **这两块盘是节点本地存储，不是共享存储**（管理员 2026-12-25 确认）。Slurm 不会在节点间同步代码、Python 环境、
+模型、数据和输出。上面的目录只存在于登录节点 **h100a011** 的本地盘上，所以：
+
+- 只有落在 h100a011 的作业能找到 `_env.sh` / Python / 数据并写出日志（A2 正式 `134239455`、A1 冒烟 `134241030` 都在 a011）；
+  落到其他节点的作业表现为「`_env.sh: No such file`、`mkdir /formal_…: Permission denied`」或「连 `.out` 都没有」
+  （`134241039 / 058 / 060`、1 卡探针、闸门 1 都是）。这曾被误判为「排队即 FAILED」和「环境变量没传」，均不对。
+- 普通账号**不能指定或排除节点**：`--nodelist=h100a011` 被提交插件拒绝（「Request a node count, not a node list or
+  exclusions」），`--exclude` 同理。节点准入由管理员的 `hi-region.lua` 按账号配置（`region.excluded`）。
+- **当前可行做法**：等 h100a011 有空卡时提交（1 卡作业可直接排，8 卡作业要等整节点空闲）；作业脚本把定位变量
+  写进脚本内部（`stage1_e6_2_r0/logs/job_wrappers/*.sh`，shebang + `#SBATCH` 头 + `export DUBAI_*` + `exec`），
+  不依赖 `--export=ALL` 的环境继承。
+- **根治**：请管理员二选一——① 把本账号的节点准入限定为 h100a011（有数据的那台）；② 提供共享存储路径与配额，
+  把 `code/ envs/ model/ datasets/` 迁过去（管理员提醒：训练 I/O 走共享存储会有瓶颈，输出仍应写节点本地盘）。
+- ⚠️ `/data` 已用 95%（剩 192 GB），env / code / model 都在上面，再放大文件前先清。
+
 脚本里用变量引用，不要写死：
 
 ```bash
@@ -305,17 +320,15 @@ nohup /data/hq-gsced-sc/hq_gsced_sc_qm54ret4/envs/twoxplat/bin/python finesplat/
 - **必须带 `--time`**（本目录 `.bash` 都已写好），不带会被拒。`sbatch --test-only` 在这个集群固定误报
   `Unable to contact slurm controller`，不能用它判断能否提交。
 - 作业输出 `%x_%j.out` 落在**提交时所在目录**，所以在 `$E6_2_BASE/logs` 下提交。
-- 🔴 **2026-12-25 作业 FAILED 事件（管理员已定位并修复：账号未绑定 Data/SATA 文件系统）**：当天提交的探针、
-  A1 冒烟、闸门 1 全部在启动后失败、无 `.out`，管理员给出的原因是执行节点上访问不到 `/data` 与 `/data/sata`
-  （找不到 2Xplat 仓 / Python / 日志目录，SATA 报文件系统故障），属于账号绑定问题，已修复。
-  之前写的「等待中的作业会被判 FAILED」是误判，已删除。两点纪律保留：
-  ① **只用纯 `--export=ALL`，定位变量靠提交 shell 里 `export` 继承**（`07` 号就是这么做的）。不要写
-  `--export=ALL,VAR=val`：2026-12-25 探针实测，`--export=ALL` 的作业正常启动，`--export=ALL,FOO=bar` 被 Held
-  「user env retrieval failed requeued held」；134241006 当时是提交 shell 没 export `DUBAI_DIR`。
-  ② `--export=NONE` 同样被 Held，不要用。
-  ③ a059 节点 2026-12-25 因数据盘硬件故障排空（供应商处理中），落到它上面的作业会因 `/data/sata` 不可用而失败。
-  `free_gpu_max`（`_env.sh`）与 `13` 号的 `E6_2_A1_WAIT_IDLE=1`、`15` 号保留为「等空卡再提交」的可选工具，
-  **不是必需**（峰哥 12-25 决定不默认使用，避免频繁提交）。
+- 🔴 **2026-12-25 作业 FAILED 事件，根因见 §3.4：`/data` 与 `/data/sata` 是节点本地盘，作业落到 h100a011 以外的
+  节点就找不到代码 / Python / 数据、写不出日志。** 当天的探针、A1 正式、闸门 1 全因此失败；落在 a011 的
+  A2 正式与 A1 冒烟正常。此前两种解释（「排队即 FAILED」、「环境变量没传」）都是误判，已删除。
+  保留的纪律：
+  ① 作业脚本自带定位变量（`stage1_e6_2_r0/logs/job_wrappers/*.sh`：shebang + `#SBATCH` 头 + `export DUBAI_*` + `exec`），
+  不依赖 `--export=ALL` 的环境继承；`--export=ALL,VAR=val` 与 `--export=NONE` 在本集群会被 Held，不要用。
+  ② 普通账号不能 `--nodelist` / `--exclude`（插件拒绝）；在共享存储到位前，只能在 h100a011 有空卡时提交。
+  ③ a059 节点 2026-12-25 因数据盘硬件故障排空（供应商处理中）。
+  `free_gpu_max`（`_env.sh`）与 `13` 号的 `E6_2_A1_WAIT_IDLE=1`、`15` 号是「等空卡再提交」的可选工具，默认不用。
 
 ### 4.3 训练进行中
 
