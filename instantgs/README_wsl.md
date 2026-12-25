@@ -175,3 +175,33 @@ InstantGS 对输入的额外硬约束（已写进脚本校验）：
 2. **仓库极新**：2026-12-22 initial commit，至今 3 个 commit，最后一次（`e2a14b9`）
    还在改 SH 内存布局。编译/运行踩坑概率高。
 3. 手写 kernel 未在 sm_86 上验证过，**编译是第一道关**。
+
+## ⚠️ PLY 不是标准 3DGS 格式（SuperSplat 打不开）
+
+峰哥 2026-12-25 实测：SuperSplat 打开是**彩色雪花**。原因（已回官方源码核对）：
+
+| | 标准 3DGS | InstantGS |
+|---|---|---|
+| `f_rest_0..44` | `float` | **`char`（int8 量化码）** |
+| `f_rest_exponent` element | 无 | **有**（每 32 个高斯一块的 SH 块指数） |
+
+SuperSplat 按 float 读 char 字段 → **字节错位** → 颜色/协方差全乱。
+
+**解决**：`09_ply_to_standard.sh` 转成标准 PLY（原文件保留不动）：
+
+```bash
+bash instantgs/09_ply_to_standard.sh hisi/case1_nopose_recentered   # 单个
+bash instantgs/09_ply_to_standard.sh all                            # 全部
+```
+
+产物：`point_cloud/iteration_1000/point_cloud_standard.ply`（约 2.3× 原大小）。
+
+**反量化公式**（`09_ply_to_standard.py` 文件头有完整推导）：
+- `value = int8_code × 2^exponent`，高斯 `g` 用第 `g // 32` 块的 exponent
+- 依据：`gaussian_model.cpp:66-68`（exponent 的 45 列 = `[channel=3, coefficient=15]` 展平）、
+  `quantization.cuh:146-152`（量化 `code = floor(value × 2^(-e))`）、
+  `formats.h:29`（`kExponentBlockGaussians = 32`）
+- 验证：case1 `f_rest_exponent count = 3399 = ceil(108758/32)` ✅；
+  反量化后 f_rest mean|v| = 0.057，与 f_dc（-2.1~2.9）同阶 ✅
+
+**顺带**：官方自带 Vulkan viewer `instantgs-viewer -m <模型目录>` 可直接看（读私有格式）。
