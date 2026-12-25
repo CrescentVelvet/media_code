@@ -44,9 +44,10 @@ T0=$(date +%s)
 if [ -n "${E6_2_A1_SMOKE_JOB:-}" ]; then
     JS="$E6_2_A1_SMOKE_JOB"; log "A1_SMOKE_REUSE job=$JS"
 else
-    JS=$(cd "$E6_2_BASE/logs" && sbatch --job-name=e6_2_A1_smoke \
-        --export=ALL,DUBAI_MC="$REPO_DIR",DUBAI_DIR="$DUBAI_DIR",E6_2_STAGE=A,E6_2_DATA_LIST_A="$A",E6_2_DATA_LIST_B="$A" \
-        "$DUBAI_DIR/04_e6_2_smoke_job.bash" 2>&1) \
+    # ⚠️ 只能用纯 --export=ALL：本集群 --export=ALL,VAR=val 混合写法会触发「user env retrieval failed requeued held」
+    #    （2026-12-25 探针：ALL 正常启动，ALL,FOO=bar 被 Held）。变量靠下面的 export 继承。
+    export DUBAI_MC="$REPO_DIR" DUBAI_DIR E6_2_STAGE=A E6_2_DATA_LIST_A="$A" E6_2_DATA_LIST_B="$A"
+    JS=$(cd "$E6_2_BASE/logs" && sbatch --job-name=e6_2_A1_smoke --export=ALL "$DUBAI_DIR/04_e6_2_smoke_job.bash" 2>&1) \
         || { log "A1_LAUNCH_FAIL sbatch 冒烟失败：$JS"; exit 1; }
     log "A1_SMOKE_SUBMITTED job=$JS"
     echo "$(date '+%F %T') A1 smoke job=$JS list=$A HEAD=$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null)" >> "$IDX"
@@ -69,9 +70,8 @@ log "A1_SMOKE_OK $SM ($(grep -oE 'sec_per_step_med=[0-9.]+|peak_mem_mib=[0-9]+' 
 
 # ③ 正式
 unset HISI_B200_DEPTH_ONLY
-JF=$(cd "$E6_2_BASE/logs" && sbatch --job-name=e6_2_A1_formal \
-    --export=ALL,DUBAI_MC="$REPO_DIR",DUBAI_DIR="$DUBAI_DIR",E6_2_STAGE=A,E6_2_DATA_LIST_A="$A",E6_2_DATA_LIST_B="$A" \
-    "$DUBAI_DIR/05_e6_2_formal_job.bash" 2>&1) \
+export DUBAI_MC="$REPO_DIR" DUBAI_DIR E6_2_STAGE=A E6_2_DATA_LIST_A="$A" E6_2_DATA_LIST_B="$A"
+JF=$(cd "$E6_2_BASE/logs" && sbatch --job-name=e6_2_A1_formal --export=ALL "$DUBAI_DIR/05_e6_2_formal_job.bash" 2>&1) \
     || { log "A1_LAUNCH_FAIL sbatch 正式失败：$JF"; exit 1; }
 log "A1_FORMAL_SUBMITTED job=$JF → $E6_2_BASE/formal_A_8gpu_b1"
 echo "$(date '+%F %T') A1 formal job=$JF out=$E6_2_BASE/formal_A_8gpu_b1" >> "$IDX"

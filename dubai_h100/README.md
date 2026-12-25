@@ -292,11 +292,14 @@ nohup /data/hq-gsced-sc/hq_gsced_sc_qm54ret4/envs/twoxplat/bin/python finesplat/
 
 ### 4.2 提交作业
 
-- **一律经 `07` 号提交**，或手动提交时带上两个定位变量，否则作业脚本在 Slurm 的 spool 副本里找不到 `_env.sh`，
-  `ok / warn / die` 三个函数未定义（日志出现 `ok: command not found`，出错时不会停）：
+- **一律经 `07` 号提交**，或手动提交前先 `export` 两个定位变量，否则作业脚本在 Slurm 的 spool 副本里找不到
+  `_env.sh`，`ok / warn / die` 三个函数未定义（日志出现 `ok: command not found`，出错时不会停）。
+  ⚠️ 变量只能在 shell 里 `export`、`sbatch` 用纯 `--export=ALL`；`--export=ALL,DUBAI_DIR=...` 这种写法在本集群
+  会被 Held（见下方 ①）：
 
   ```bash
-  cd "$E6_2_BASE/logs" && sbatch --export=ALL,DUBAI_MC=/data/hq-gsced-sc/hq_gsced_sc_qm54ret4/code/media_code,DUBAI_DIR=/data/hq-gsced-sc/hq_gsced_sc_qm54ret4/code/media_code/dubai_h100 "$DUBAI_DIR/05_e6_2_formal_job.bash"
+  cd "$E6_2_BASE/logs" && export DUBAI_MC=/data/hq-gsced-sc/hq_gsced_sc_qm54ret4/code/media_code DUBAI_DIR=/data/hq-gsced-sc/hq_gsced_sc_qm54ret4/code/media_code/dubai_h100 \
+    && sbatch --export=ALL "$DUBAI_DIR/05_e6_2_formal_job.bash"
   ```
 
 - **必须带 `--time`**（本目录 `.bash` 都已写好），不带会被拒。`sbatch --test-only` 在这个集群固定误报
@@ -306,9 +309,11 @@ nohup /data/hq-gsced-sc/hq_gsced_sc_qm54ret4/envs/twoxplat/bin/python finesplat/
   A1 冒烟、闸门 1 全部在启动后失败、无 `.out`，管理员给出的原因是执行节点上访问不到 `/data` 与 `/data/sata`
   （找不到 2Xplat 仓 / Python / 日志目录，SATA 报文件系统故障），属于账号绑定问题，已修复。
   之前写的「等待中的作业会被判 FAILED」是误判，已删除。两点纪律保留：
-  ① 提交时把定位变量**显式写进 `--export` 列表**（`DUBAI_MC`、`DUBAI_DIR`、`E6_2_STAGE` 等），不要只靠
-  `--export=ALL` 继承 shell 环境——134241006 就是因为作业里拿不到 `DUBAI_DIR` 而找不到 `_env.sh`；
-  ② `--export=NONE` 会得到 `user env retrieval failed requeued held`，不要用。
+  ① **只用纯 `--export=ALL`，定位变量靠提交 shell 里 `export` 继承**（`07` 号就是这么做的）。不要写
+  `--export=ALL,VAR=val`：2026-12-25 探针实测，`--export=ALL` 的作业正常启动，`--export=ALL,FOO=bar` 被 Held
+  「user env retrieval failed requeued held」；134241006 当时是提交 shell 没 export `DUBAI_DIR`。
+  ② `--export=NONE` 同样被 Held，不要用。
+  ③ a059 节点 2026-12-25 因数据盘硬件故障排空（供应商处理中），落到它上面的作业会因 `/data/sata` 不可用而失败。
   `free_gpu_max`（`_env.sh`）与 `13` 号的 `E6_2_A1_WAIT_IDLE=1`、`15` 号保留为「等空卡再提交」的可选工具，
   **不是必需**（峰哥 12-25 决定不默认使用，避免频繁提交）。
 
