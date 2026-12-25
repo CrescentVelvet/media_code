@@ -290,14 +290,19 @@ def evaluate_ckpt(model, cfg, frames, scene_dir, in_idx, out_idx, res, dev, near
 
     # ---- 输入视角：dist（xyz 反推）vs GT ----
     gt_in_m, v_in = load_gt_depth(frames, scene_dir, in_idx, res, cfg.data.get("square_crop", True))
-    dist_in = mod12d.recover_dist_map(g.xyz, inp["c2w"], h, w)[0]          # (V,H,W)
-    gt_in = (gt_in_m * scale).squeeze(1).to(dev)
-    m = depth_metrics(dist_in, gt_in, v_in.squeeze(1).to(dev), floater_min_scene=0.5 * scale)
+    # stride 感知（2026-12-25）：gpp16/stride 2 下高斯网格是 (H/2, W/2)，dist 与 GT/valid 都要落到同一网格
+    # （与 12d._add_depth_loss 同口径：GT 取 2×2 cell 中心像素）；gpp64 时 s=1，与原版逐位相同。
+    s = int(getattr(model.appearance_expert, "gaussian_stride", 1) or 1)
+    dist_in = mod12d.recover_dist_map(g.xyz, inp["c2w"], h // s, w // s)[0]   # (V,H/s,W/s)
+    gt4, v4 = mod12d.downsample_gt_to_cells(gt_in_m * scale, v_in, s)
+    gt_in = gt4.squeeze(1).to(dev)
+    v_in_d = v4.squeeze(1).to(dev)
+    m = depth_metrics(dist_in, gt_in, v_in_d, floater_min_scene=0.5 * scale)
     if m:
         rec.update(in_mae_m=m["mae"] / scale, in_absrel=m["absrel"], in_delta1=m["delta1"],
                    in_floater=m["floater_frac"])
-    rec.update({f"in_{k}": v for k, v in depth_buckets(dist_in, gt_in, v_in.squeeze(1).to(dev), 1.0 / scale).items()})
-    ds = dist_stats(dist_in, v_in.squeeze(1).to(dev))
+    rec.update({f"in_{k}": v for k, v in depth_buckets(dist_in, gt_in, v_in_d, 1.0 / scale).items()})
+    ds = dist_stats(dist_in, v_in_d)
     if ds:
         rec.update(dist_p5_m=ds["p5"] / scale, dist_p50_m=ds["p50"] / scale,
                    dist_p95_m=ds["p95"] / scale, dist_cv=ds["cv"])

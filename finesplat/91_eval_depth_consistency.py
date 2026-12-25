@@ -76,7 +76,9 @@ def evaluate_ckpt_no_gt(model, cfg, frames, scene_dir, in_idx, out_idx, res, dev
     h = w = res
     rec = {}
     # 输入视角 dist 诊断（无 GT，只看分布形态）
-    dist_in = e90.mod12d.recover_dist_map(g.xyz, inp["c2w"], h, w)[0]
+    # stride 感知（2026-12-25）：gpp16 下高斯网格为 (H/2, W/2)，与 90 号 / 12d 同口径
+    _s = int(getattr(model.appearance_expert, "gaussian_stride", 1) or 1)
+    dist_in = e90.mod12d.recover_dist_map(g.xyz, inp["c2w"], h // _s, w // _s)[0]
     ds = e90.dist_stats(dist_in, torch.ones_like(dist_in, dtype=torch.bool))
     if ds:
         rec.update(dist_p5=ds["p5"], dist_p50=ds["p50"], dist_p95=ds["p95"], dist_cv=ds["cv"])
