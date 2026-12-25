@@ -27,6 +27,7 @@ $script:stamp = ''
 $remote = @'
 ONCE="__ONCE__"; INTERVAL="__INTERVAL__"; HISTORY="__HISTORY__"; MY="__MY__"
 BASE="${E6_2_BASE:-/data/sata/hq-gsced-sc/hq_gsced_sc_qm54ret4/stage1_e6_2_r0}"
+SHARE="${SHARE_ROOT:-/share_data/hq-gsced-sc/hq_gsced_sc_qm54ret4}"
 frame() {
   echo "##SUMMARY|$(date -u +%F' '%T) UTC"
   sinfo -s -h -o "%P|%a|%l|%D|%T" | sed 's/\*//'
@@ -63,6 +64,16 @@ frame() {
   echo "##LAUNCH"
   [ -f "$BASE/logs/a1_launch_status.txt" ] && tail -1 "$BASE/logs/a1_launch_status.txt"
   echo "alive=$(pgrep -fc 13_e6_2_a1_launch 2>/dev/null || echo 0)"
+  echo "##MIGRATE"
+  for t in tier1 tier2; do
+    s="$SHARE/_migrate/$t.status"; [ -f "$s" ] || continue
+    run=$(ps -eo args | grep -cE "^bash .*(tmp_migrate_t1|15_migrate_to_share)\.sh $t")
+    echo "sum|$t|$(grep -c ' DONE ' "$s")|$(grep -c ' FAIL' "$s")|$(grep -c ' END ' "$s")|$run"
+    for f in "$SHARE/_migrate/$t"/*.log; do
+      p=$(tail -c 600 "$f" | tr '\r' '\n' | grep -oE '[0-9]+%' | tail -1 | tr -d %)
+      [ -n "$p" ] && [ "$p" -gt 0 ] && [ "$p" -lt 100 ] && echo "ent|$t|$p|$(basename "$f" .log)"   # 0% 多为已完成条目的残留读数，不显示
+    done
+  done
   echo "##END"
 }
 if [ "$ONCE" = "1" ]; then frame; else while true; do frame; sleep "$INTERVAL"; done; fi
@@ -93,7 +104,7 @@ function To-Hours([string]$d) {   # 把 Slurm 时长（DAYS-HH:MM:SS 或 HH:MM:S
 }
 
 function Show-Frame([string[]]$lines) {
-    $sec = ''; $rows = @{ SUMMARY = @(); NODES = @(); JOBS = @(); HIST = @(); TRAIN = @(); LAUNCH = @() }
+    $sec = ''; $rows = @{ SUMMARY = @(); NODES = @(); JOBS = @(); HIST = @(); TRAIN = @(); LAUNCH = @(); MIGRATE = @() }
     foreach ($l in $lines) {
         if ($l -match '^##(\w+)') { $sec = $Matches[1]; if ($sec -eq 'SUMMARY' -and $l -match '\|(.+)$') { $script:stamp = $Matches[1] }; continue }
         if ($l -and $sec) { $rows[$sec] += ,($l -split '\|') }
@@ -158,6 +169,20 @@ function Show-Frame([string[]]$lines) {
         $last = ($rows.LAUNCH | Where-Object { $_[0] -notmatch '^alive=' } | Select-Object -Last 1) -join ' '
         $color = if ($alive -ne '0') { 'Green' } else { 'DarkYellow' }
         Write-Host ("🧪 A1 启动器（13 号）：后台进程 {0} 个   最近状态：{1}" -f $alive, $last) -ForegroundColor $color
+    }
+
+    # ── 迁移到共享目录（15 号）进度 ──
+    if ($rows.MIGRATE.Count -gt 0) {
+        Write-Host "📦 迁移到共享目录" -ForegroundColor Yellow
+        # 注意：不能把 $rows.MIGRATE 直接送进管道再 Where-Object——管道会把「数组的数组」拆成单个字符串
+        foreach ($m in $rows.MIGRATE) {
+            if ($m[0] -ne 'sum') { continue }
+            $tier = $m[1]; $state = if ([int]$m[5] -ge 1) { '复制中' } elseif ($m[4] -ne '0') { '已结束' } else { '未在运行' }
+            Write-Host ("   {0}：{1}；完成标记 {2} 次、失败标记 {3} 次（重启过会重复计数）" -f $tier, $state, $m[2], $m[3]) -NoNewline
+            $ents = @(); foreach ($e in $rows.MIGRATE) { if ($e[0] -eq 'ent' -and $e[1] -eq $tier) { $ents += ,$e } }
+            if ($ents.Count -gt 0) { $txt = ''; foreach ($e in $ents) { $txt += "$($e[3]) $($e[2])%，" }; Write-Host ("   进行中：" + $txt.TrimEnd('，')) } else { Write-Host '' }
+        }
+        Write-Host "   共享目录下 _migrate/<tier>.status 是状态文件，_migrate/<tier>/*.log 是各条目的 rsync 日志" -ForegroundColor DarkGray
     }
 
     # ── 训练进度 ──
