@@ -53,3 +53,19 @@ snapshot_scripts() {
         cp "$f" "$dst/$(basename "$f")" && bash -n "$dst/$(basename "$f")" || { echo "❌ 快照失败: $f" >&2; return 1; }
     done
 }
+
+# 本集群普通账号的排队作业会被清掉（2026-12-25 实测：PD 作业数十分钟到数秒内消失，training QoS 被拒
+# 「Only an administrator may promote a pending job」），所以作业必须在**有空闲 GPU 的那一刻**提交才能启动。
+# free_gpu_max：打印当前单个节点上最多的空闲 GPU 数（按 scontrol 的 AllocTRES gres/gpu 反推）。
+# 用法：[ "$(free_gpu_max)" -ge 8 ] && sbatch ...
+free_gpu_max() {
+    scontrol show nodes -o 2>/dev/null | awk -v cfg="${SLURM_GPUS_PER_NODE:-8}" '
+    {
+        alloc = 0
+        if (match($0, /AllocTRES=[^ ]*/)) {
+            a = substr($0, RSTART, RLENGTH)
+            if (match(a, /gres\/gpu=[0-9]+/)) alloc = substr(a, RSTART+9, RLENGTH-9) + 0
+        }
+        print (alloc < cfg) ? cfg - alloc : 0
+    }' | sort -n | tail -n 1
+}

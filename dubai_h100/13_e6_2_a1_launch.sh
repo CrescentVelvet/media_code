@@ -8,7 +8,7 @@
 #       两个作业号追加到 $E6_2_BASE/logs/runs_index.txt。本脚本自身状态写 logs/a1_launch_status.txt。
 # 用法（后台）：DUBAI_DIR=<仓>/dubai_h100 nohup bash dubai_h100/13_e6_2_a1_launch.sh >/dev/null 2>&1 &
 #       可选：E6_2_A1_WAIT_H（默认 48）；E6_2_A1_SMOKE_JOB=<作业号> = 冒烟已提交，跳过 ① 只做 ②③；
-#             E6_2_A1_WAIT_IDLE=1 = 先等本账号没有 e6_2_ 作业在队列（A2 跑完）再提交
+#             E6_2_A1_WAIT_IDLE=1 = 先等有 ≥8 卡空闲的节点再提交（本集群排队作业会被清，见 _env.sh free_gpu_max）
 set -o pipefail
 DUBAI_DIR="${DUBAI_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 REPO_DIR="${DUBAI_MC:-$(dirname "$DUBAI_DIR")}"
@@ -30,11 +30,12 @@ export E6_2_STAGE=A E6_2_DATA_LIST_A="$A" E6_2_DATA_LIST_B="$A"
 # ⓪ 等空闲：2026-12-24 实测，A2 在跑时提交的 A1 冒烟两次在排队中消失（无 sacct / 无 out，原因不可查），
 #    所以默认等 A2 结束、队列为空再提交。
 if [ "${E6_2_A1_WAIT_IDLE:-0}" = "1" ]; then
-    while squeue -h -o '%j' 2>/dev/null | grep -q '^e6_2_'; do
-        log "A1_WAIT_IDLE 队列中仍有 e6_2_ 作业（$(squeue -h -o '%j %T' | grep '^e6_2_' | tr '\n' ';')）"
-        sleep 600
+    # 2026-12-25：本集群排队作业会被清，必须等有整节点（8 卡）空闲的瞬间提交
+    while [ "$(free_gpu_max)" -lt 8 ]; do
+        log "A1_WAIT_IDLE 最大单节点空闲 GPU=$(free_gpu_max) < 8"
+        sleep 60
     done
-    log "A1_IDLE 队列已空，开始提交"
+    log "A1_IDLE 有节点空出 ≥8 卡，立即提交"
 fi
 T0=$(date +%s)
 

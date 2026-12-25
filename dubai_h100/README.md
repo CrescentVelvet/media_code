@@ -302,7 +302,13 @@ nohup /data/hq-gsced-sc/hq_gsced_sc_qm54ret4/envs/twoxplat/bin/python finesplat/
 - **必须带 `--time`**（本目录 `.bash` 都已写好），不带会被拒。`sbatch --test-only` 在这个集群固定误报
   `Unable to contact slurm controller`，不能用它判断能否提交。
 - 作业输出 `%x_%j.out` 落在**提交时所在目录**，所以在 `$E6_2_BASE/logs` 下提交。
-- 集群节点常被占满，但提交后是否排队取决于当时有没有整节点空闲的 8 卡；12-24 这次提交即运行。
+- 🔴 **等待中的作业会被判 FAILED，作业必须在有空卡的瞬间提交**（2026-12-25 实测，管理员确认看到的是 FAILED 而非被杀）：
+  A2 正式作业提交后 24 s 即启动所以成功；之后 1 卡 / 8 卡 / 甚至不带 GPU 的探针，只要提交时没有空卡，
+  都在 1 分钟内消失（无 `.out`，`sacct` 对本账号无记录）。提交插件会把未指定 GPU 的作业强制改为 `gres/gpu:1`，
+  所以「CPU-only 作业」也逃不掉；`--qos=training` 被拒（「Only an administrator may promote a pending job」）。
+  **做法**：用 `_env.sh` 的 `free_gpu_max` 轮询各节点空闲 GPU（按 `AllocTRES` 反推），凑够的那一刻再 `sbatch`
+  （`13` 号 `E6_2_A1_WAIT_IDLE=1`、`15` 号闸门 1 都是这个逻辑）。`--export=NONE` 会得到
+  `user env retrieval failed requeued held`，不要用。
 
 ### 4.3 训练进行中
 
