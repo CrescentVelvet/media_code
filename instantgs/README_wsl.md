@@ -1,0 +1,177 @@
+# InstantGS 复现（WSL 本机）
+
+> 论文：*InstantGS: Redesigning 3D Gaussian Splatting for Subsecond Training*
+> arXiv [2612.29510](https://arxiv.org/abs/2612.29510) · SNU（Jongyoon Kim, Jungdam Won）· 2026-12-17
+> 官方仓：<https://github.com/jonggul2/InstantGS>（Apache-2.0）· 项目页 <https://jonggul2.github.io/instantgs/>
+
+## ⚠️ 先说清定位：它不是 FineSplat 的替代品
+
+| | FineSplat | InstantGS |
+|---|---|---|
+| 范式 | **前馈**，一次前向出高斯 | **逐场景优化**（明确不用预训练重建模型） |
+| 预训练权重 | 必需 | 无 |
+| 输入 | 10 视角、无位姿 | **COLMAP 位姿 + 稀疏点云** |
+| 输出规模 | 256² PRoPE、8 段（端侧） | 0.8–1.5M 高斯 |
+| 落地形态 | Kirin 9050 NPU 已跑通 | 纯手写 CUDA kernel，x86 Linux |
+
+所以它**不解决** FineSplat 的痛点（10 视角稀疏、端侧算力），也走不了 Kirin 路线。
+它的真实价值：COLMAP 之后**秒级**出高斯（原版 3DGS 几十分钟）。适合当快速基线，或
+放在数字人链路里替代"原版 3DGS 慢速优化"这一环。
+
+## 官方数字（RTX 5090，本机 3090 必然不同）
+
+| 方法 | 数据集 | 时间 (s) | PSNR | SSIM | LPIPS | FPS | N |
+|---|---|---|---|---|---|---|---|
+| InstantGS | Mip-NeRF360 | 0.60 | 27.32 | 0.822 | 0.217 | 6765 | 1.5M |
+| | Tanks&Temples | 0.53 | 23.58 | 0.857 | 0.172 | 6810 | 0.8M |
+| | Deep Blending | 0.31 | 30.22 | 0.910 | 0.252 | 11214 | 0.8M |
+| InstantGS (Quality) | Mip-NeRF360 | 2.41 | 28.17 | 0.834 | 0.195 | 3683 | 3.3M |
+| | Tanks&Temples | 1.91 | 24.66 | 0.874 | 0.146 | 3671 | 1.8M |
+| | Deep Blending | 1.07 | 30.45 | 0.914 | 0.233 | 7567 | 1.6M |
+
+⚠️ 引用口径三条：
+1. 全部数字来自 **RTX 5090**，作者 Limitations 明写 "evaluation is limited to a single GPU platform"。
+2. 训练时间**不含** structure tensor 预计算（`train.py` 单独报 `structure_tensor_time_sec`）。
+3. 默认档（1000 步）在 Mip-NeRF360 / T&T 上 **PSNR 低于原版 3DGS**，只是 SSIM 最好；
+   Quality 档（1600 步）才三项全优，但已不是亚秒。
+
+## 本机环境（已核查满足官方硬约束）
+
+| 项 | 官方要求 | 本机实测 | |
+|---|---|---|---|
+| OS | Linux | WSL2 Ubuntu 2404（6.18.33） | ✅ |
+| compute capability | ≥ 8.0（Ampere+） | RTX 3090 = **8.6** | ✅ |
+| 驱动 | ≥ 575 | **595.95** | ✅ |
+| CUDA / PyTorch | 12.9 / 2.8 | conda env 自带，**无需系统 toolkit** | ✅ |
+| Blackwell 专有指令 | — | grep 未见 `sm_100`/`tcgen05`/`wgmma`；`e4m3` 是自实现量化（`quantization.cuh` 自己 packExponent），非硬件 MXFP8 指令 | ✅ |
+
+env 名 `instantgs`，**不要 clone 其它 env**：cuda-12.9 + torch 2.8 与 finesplat/mvp/umvp 的 ABI 不兼容。
+
+## 脚本
+
+| 脚本 | 作用 |
+|---|---|
+| `_env.sh` | 共享环境（代理/CA/conda/路径） |
+| `00a_setup_env.sh` | WSL 从零建 env + 编译 CUDA 扩展与 viewer，含驱动/算力自检 |
+| `01_download_data.sh` | 官方基准数据（`minimal` = tandt_db 682MB；`full` = 全量 17GB） |
+| `03_convert_capture.sh` / `.py` | **自有 Remy 采集包 → InstantGS COLMAP 场景** |
+| `02_train_single.sh` | 单场景训练 + 渲染，官方基准参数；`custom` 走自有数据 |
+| `04_sweep_iters.sh` | 扫迭代数（定位收敛点用） |
+| `05_convert_hisi.py` | **海思端侧数据 → InstantGS 场景**（OPENCV→PINHOLE + COLMAP 稀疏点） |
+| `06_batch_hisi.sh` | 海思 34 case 批量，同时算 train/test 双口径 |
+
+## ✅ 已跑通（2026-12-25，RTX 3090 / sm_86）
+
+编译通过（`_instantgs` + `instantgs` 均可导入），**手写 kernel 在 sm_86 上无 Blackwell 依赖**。
+
+### Remy 自有人像数据（40 帧，1439×1919）
+
+| 指标 | 值 |
+|---|---|
+| test PSNR | **24.077 dB**（逐视角 24.13/26.78/24.59/21.81/23.07） |
+| SSIM / LPIPS | 0.7731 / 0.1551 |
+| train_time_sec | 2.972 s（不含 structure tensor 0.026 s） |
+| 高斯数 / 显存 | 1,056,524 / 3.01 GiB |
+
+### 海思端侧数据 v2（32 case，10 张 704²，COLMAP 位姿）
+
+| 指标 | 均值 | 范围 |
+|---|---|---|
+| **train PSNR**（8 张训练视角） | **40.671** | 29.153 – 48.762 |
+| **test PSNR**（2 张留出视角） | **14.777** | 8.457 – 19.405 |
+| train_time_sec | 0.798 | 0.466 – 1.686 |
+| 高斯数 | — | 108K – 784K |
+
+**核心结论：train 40.67 / test 14.78 dB，差 26 dB —— 严重过拟合，零泛化。**
+8 张训练视角能过拟合到 40 dB，留出视角只有 14.8 dB。
+**逐场景优化在 10 视角稀疏输入下没有泛化能力**，这是方法范式决定的，调参救不了。
+
+FineSplat 同数据集基线（`_batch_quad_summary.csv`）：`case1 s1_np 26.37 / s2_np 27.82 / s1_p 28.09 / s2_p 30.62 dB`。
+
+### ⚠️ 对比口径（不写清会误判）
+
+| | FineSplat 基线 | InstantGS |
+|---|---|---|
+| 输入视角 | 10 张全用 | 8 训练 + 2 测试 |
+| 位姿 | **无位姿自估**（np 档） | **COLMAP 真值位姿** |
+| 点云 | 模型预测 | COLMAP 604–2728 稀疏点 |
+| 评测 | 输入视角自身 | 留出视角（官方）/ 输入视角（对齐后） |
+
+**即使给 InstantGS 真值位姿，它在留出视角上仍远不如 FineSplat 的无位姿结果。**
+→ **InstantGS 不适合 10 视角稀疏场景**，它的战场是 COLMAP 之后有充分覆盖的场景。
+
+点云口径：**只用 COLMAP 自己的稀疏点**，不用 `*_stage1_recentered.ply`（307MB，
+那是 FineSplat Stage-1 产物，拿它初始化等于让 InstantGS 吃对手的几何先验）。
+
+## ⛔ 自伤事故：`rotmat2qvec` 只有对角项（2026-12-25）
+
+**症状**：Remy 数据 PSNR 仅 15.89 dB，渲染糊成一片；加步数（1000→15000）**无效**。
+
+**根因**：`rotmat2qvec` 的特征向量矩阵 K **只填了对角项，缺 6 个非对角项** →
+`np.linalg.eigh` 拿到退化矩阵 → 所有非单位旋转都算成轴对齐伪四元数
+（`images.txt` 里全是 `(0,0,0,1)`）。t 完全正确，只有 q 坏了，所以早期自检看不出来。
+
+**⚠️ 这个 bug 源自 `som_human/01_convert_capture.py:41-52`，那份脚本有同样问题，
+som_human 的 COLMAP 位姿产物需要复核。**
+
+**修复后**：投影覆盖率 0–5% → 80–90%；PSNR **15.89 → 24.08 dB（+8.19）**。
+
+**教训**：转换器的自检必须**从下游实际读取的产物回读**，不能用脚本自己的中间变量。
+原自检用脚本自己的 w2c 矩阵算投影，位姿写错也照样 "depth>0 1.000" 全过 —— 这类自检是假的。
+`03_convert_capture.py` / `05_convert_hisi.py` 已改为用 InstantGS 自己的
+`read_extrinsics_binary` + `qvec2rotmat` 回读，并加四元数退化检测。
+
+## 用自有数据（推荐路径，不下 13GB 官方集）
+
+采集包（Remy 标准包）→ `03_convert_capture.sh`：
+
+```
+RAW_DIR/{transforms.json, image/*.heic, pcd.ply}
+```
+
+**为什么不能直接用 `som_human/01_convert_capture.py`**：那个输出 COLMAP **txt**
+（D-3DGS 读 txt），而 InstantGS 的 `utils/colmap.py` **只有 `read_*_binary`**，
+且 `sparse_directory()` 明确找 `sparse/0/images.bin`（`utils/colmap.py:27-30`）。
+所以 `03_convert_capture.py` 沿用同一套去畸变/位姿逻辑，末尾多一步
+`colmap model_converter --output_type BIN`。
+
+位姿约定（沿用 2026-10-13 实测判定）：`transform_matrix` = **c2w，OpenGL 相机系**
+→ OpenCV w2c = `inv(M @ diag(1,-1,-1,1))`，COLMAP 存的正是这个 w2c。
+
+```bash
+# 1) 转换（HEIC→去畸变 PNG + COLMAP 二进制）
+bash instantgs/03_convert_capture.sh \
+  "/mnt/d/dataset/测试数据/稠密重建人像测试数据-含佳佳-55组/<case>" \
+  remy_case1 40
+
+# 2) 训练（默认 1000 步）
+CUSTOM_SCENE=~/data/instantgs/custom/remy_case1 \
+  bash instantgs/02_train_single.sh custom
+
+# 3) Quality 档（1600 步）
+PRESET=quality CUSTOM_SCENE=~/data/instantgs/custom/remy_case1 \
+  bash instantgs/02_train_single.sh custom
+```
+
+InstantGS 对输入的额外硬约束（已写进脚本校验）：
+- 相机只支持 **PINHOLE / SIMPLE_PINHOLE**（`utils/colmap.py:39-40` 显式报错）→ 脚本去畸变后写 PINHOLE
+- 图像名必须是**纯文件名**，不能带子目录（`check_flat_image_name`）
+- image stem 必须唯一
+- 每 8 张留 1 张做测试（`dataset_readers.py` 的 `rows[::8]`）→ **至少 9 帧**
+
+## 网络坑（2026-12-25 实测）
+
+- `repo-sam.inria.fr` **直连仅 12 KB/s**，走 v2rayN `10808` 代理 **226 KB/s**（快 18 倍）
+  → `01_download_data.sh` 里 tandt_db 强制走代理
+- `storage.googleapis.com` 直连正常；`360_v2.zip` 12.5GB / `360_extra_scenes.zip` 4.5GB
+  （HEAD 无响应，要用 range GET 探测）
+- 10809 不监听，只有 10808（与 2026-10-28 结论一致）
+- conda 拉 3.5GB 包时有 `ConnectionResetError` 重试，但能自恢复
+
+## 已知风险
+
+1. **速度数字不可平移**：全部来自 RTX 5090。第三方 KIRI 在 4090 上测到 0.7 s（1000 步）。
+   3090 预期 1–2 s 量级属【推测】，无实测依据。
+2. **仓库极新**：2026-12-22 initial commit，至今 3 个 commit，最后一次（`e2a14b9`）
+   还在改 SH 内存布局。编译/运行踩坑概率高。
+3. 手写 kernel 未在 sm_86 上验证过，**编译是第一道关**。
