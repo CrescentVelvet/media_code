@@ -30,18 +30,39 @@ import numpy as np
 
 
 def rotmat2qvec(R):
-    """旋转矩阵 → COLMAP 四元数 (qw,qx,qy,qz)。与 read_write_model.rotmat2qvec 同口径。"""
-    rxx, ryx, rzx, rxy, ryy, rzy, rxz, ryz, rzz = R.flat
+    """旋转矩阵 → COLMAP 四元数 (qw,qx,qy,qz)。
+
+    ⛔ 2026-12-25 修复：早先版本只填了 K 的对角项，缺 6 个非对角项，
+    导致 np.linalg.eigh 拿到退化矩阵，**所有非单位旋转都被算成轴对齐的伪四元数**。
+
+    实测（150 帧 Remy 包，往返误差 ||R - R(q(R))||_F）：
+      旧版 0.38 ~ 2.01（旋转完全错，10 帧抽查里 4 帧退化成 (0,0,0,1)/(0,1,0,0)）
+      本版 ~1e-15（机器精度）
+    t 向量当时是对的，只有 q 坏 —— 所以「投影正深度率」自检全过，
+    **自检必须做四元数往返验证才抓得到**（本函数下方已加）。
+
+    下面是 COLMAP 官方 read_write_model.rotmat2qvec 的完整实现，勿再简化。
+    """
+    Rxx, Ryx, Rzx, Rxy, Ryy, Rzy, Rxz, Ryz, Rzz = R.flat
     K = np.array([
-        [rxx - ryy - rzz, 0, 0, 0],
-        [0, ryy - rxx - rzz, 0, 0],
-        [0, 0, rzz - rxx - ryy, 0],
-        [0, 0, 0, rxx + ryy + rzz]]) / 3.0
+        [Rxx - Ryy - Rzz, Rxy + Ryx, Rxz + Rzx, Ryz - Rzy],
+        [Rxy + Ryx, Ryy - Rxx - Rzz, Ryz + Rzy, Rzx - Rxz],
+        [Rxz + Rzx, Ryz + Rzy, Rzz - Rxx - Ryy, Rxy - Ryx],
+        [Ryz - Rzy, Rzx - Rxz, Rxy - Ryx, Rxx + Ryy + Rzz]]) / 3.0
     eigvals, eigvecs = np.linalg.eigh(K)
     qvec = eigvecs[[3, 0, 1, 2], np.argmax(eigvals)]
     if qvec[0] < 0:
         qvec = -qvec
     return qvec
+
+
+def qvec2rotmat(qvec):
+    """COLMAP 四元数 → 旋转矩阵（往返自检用）。"""
+    w, x, y, z = qvec
+    return np.array([
+        [1 - 2 * y * y - 2 * z * z, 2 * x * y - 2 * w * z, 2 * z * x + 2 * w * y],
+        [2 * x * y + 2 * w * z, 1 - 2 * x * x - 2 * z * z, 2 * y * z - 2 * w * x],
+        [2 * z * x - 2 * w * y, 2 * y * z + 2 * w * x, 1 - 2 * x * x - 2 * y * y]])
 
 
 def main():
@@ -107,6 +128,7 @@ def main():
     sparse_dir = os.path.join(out, "sparse", "0")
     os.makedirs(sparse_dir, exist_ok=True)
     cam_positions = []
+    max_roundtrip_err = 0.0
     with open(os.path.join(sparse_dir, "cameras.txt"), "w") as fc, \
             open(os.path.join(sparse_dir, "images.txt"), "w") as fi:
         fc.write("# Camera list with one line of data per camera:\n")
@@ -119,11 +141,21 @@ def main():
             M_w2c = np.linalg.inv(M_cv)
             R, t = M_w2c[:3, :3], M_w2c[:3, 3]
             q = rotmat2qvec(R)
+            # ⛔ 四元数往返自检（2026-12-25 加）：R → q → R' 必须还原 R。
+            # 原先只有「投影正深度率」自检，t 正确而 q 坏时照样全过，
+            # 导致整段轨迹的旋转被写成轴对齐伪四元数而无人察觉。
+            max_roundtrip_err = max(max_roundtrip_err,
+                                    float(np.linalg.norm(R - qvec2rotmat(q))))
             cam_positions.append(M_cv[:3, 3])
             fi.write("%d %.9f %.9f %.9f %.9f %.9f %.9f %.9f 1 %05d.png\n"
                      % (i + 1, q[0], q[1], q[2], q[3], t[0], t[1], t[2], i))
             fi.write("\n")  # 空 points2D 行
     cam_positions = np.array(cam_positions)
+    print("[01] 四元数往返误差 max ||R - R(q(R))||_F = %.3e" % max_roundtrip_err)
+    if max_roundtrip_err > 1e-6:
+        print("ERROR: 四元数往返误差过大（应 < 1e-6），rotmat2qvec 有 bug，不要进训练",
+              file=sys.stderr)
+        sys.exit(1)
 
     # ── 点云：读 pcd.ply → 离群点过滤 → points3D.txt ──────────────────────
     v = PlyData.read(os.path.join(raw, "pcd.ply"))["vertex"]
