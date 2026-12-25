@@ -12,7 +12,8 @@
 |---|---|---|---|---|
 | 第一轮 | 448² / p8 / gpp64 改线 | MVP₁ → 2Xplat TwoExpert（KC 薄壳），448² 自重建 | ✅ 已闭合 | `ABLATION_448_P8_GPP64.md` |
 | E1 | lr 1e-5 + warmup 2000 | 只改优化参数 | ✅ 已闭合 | `ABLATION_448_P8_GPP64_NEXT_ROUND.md` |
-| E2 / E3 | target random 采样 | E3 = E1 + random target | ✅ 已闭合；85K 跑完，C80K 最佳，为后续各臂暖启起点 | 同上 |
+| E2 | target random 采样 | lr 2e-5 + warmup 2000 + random target | ✅ 已闭合；E3 跑完，C80K 最佳，为后续各臂暖启起点 | `ABLATION_448_P8_GPP64_NEXT_ROUND.md` |
+| E3 | lr 1e-5 + warmup 2000 + random target | E1 + random target | ✅ 已闭合；85K 跑完，C80K 最佳，为后续各臂暖启起点 | 同上 |
 | E4 | 网络加深 ×3（42 层） | 6 / 12 / 24 层，from scratch 120K | ❌ 判负归档（海思 B004 −0.19 dB） | `ABLATION_448_P8_GPP64_DEPTH3X.md` |
 | E5 | 三级联 CascadeTwoExpert | 3×14 层，E3 C80K + 迁移产物 + proj 随机 | 🟦 已训 80K；六方评测见 `hisilicon_bench/sixway_e5`，结论待回填本文件 | `ABLATION_448_P8_GPP64_CASCADE.md` |
 | E6-1 | GT 深度监督（距离 L1，仅输入视角） | Hypersim 米制 GT，w=1000，单侧腐蚀 1 px；纯臂 → DL3DV + Hypersim 各半混合臂 | ✅ 已出结论：几何改善（target 深度 −33%），海思自一致 −1.01 dB（见 2026-12-18 / 12-22 条目） | `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md` |
