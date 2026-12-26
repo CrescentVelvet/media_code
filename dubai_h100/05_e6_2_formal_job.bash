@@ -57,9 +57,11 @@ case "$E6_2_STAGE" in
         export HISI_B200_DEPTH_ONLY=1
         echo "🧪 [E6-2-A2] depth-only 对照臂：RGB / perceptual / opacity 正则不进总损失，DEPTH_W 保持 1000" ;;
     B) LIST="$E6_2_DATA_LIST_B"; LR=5e-6; WARM=1000
-       A_OUT=$(ls -1d "$BASE"/formal_${E6_2_B_FROM:-A}_8gpu_b* 2>/dev/null | tail -1)
+       # B 段按起点臂区分（2026-12-25）：B1 = 从 A1 起，B2 = 从 A2 起；不再默认 A，避免 B1 / B2 撞目录
+       : "${E6_2_B_FROM:?❌ B 段必须给 E6_2_B_FROM=A1|A2（B1 / B2 的起点臂）}"
+       A_OUT=$(ls -1d "$BASE"/formal_${E6_2_B_FROM}_8gpu_b* 2>/dev/null | tail -1)
        if [ -z "${E6_2_INIT_CKPT:-}" ]; then
-            [ -n "$A_OUT" ] || die "B 段需要 A 段产物（\$BASE/formal_${E6_2_B_FROM:-A}_8gpu_b*），或显式给 E6_2_INIT_CKPT"
+            [ -n "$A_OUT" ] || die "B 段需要 A 段产物（\$BASE/formal_${E6_2_B_FROM}_8gpu_b*），或显式给 E6_2_INIT_CKPT"
            grep -q "finished=1" "$A_OUT/run_status_formal.txt" 2>/dev/null \
                || die "A 段未跑满（$A_OUT/run_status_formal.txt 无 finished=1）；要用中间档请显式给 E6_2_INIT_CKPT"
            INIT="$A_OUT/ckpt_formal/ckpt_$(printf '%016d' "$STEPS").pt"
@@ -68,6 +70,11 @@ case "$E6_2_STAGE" in
        fi ;;
     *) die "E6_2_STAGE 只能是 A / A2 / A3 / B（当前 '$E6_2_STAGE'）" ;;
 esac
+# 臂标签与 B 段专属开关：B1 / B2 都开 V1；只有 B2（从 A2 起）开颜色列零初始化（E6-2 §1.3 / §1.6）
+ARM="${E6_2_STAGE}"; TAG="${E6_2_STAGE}"
+if [ "$E6_2_STAGE" = "B" ]; then ARM="$E6_2_B_FROM"; TAG="B_${E6_2_B_FROM}"; export HISI_B200_RENDER_XYZ_DETACH=1; fi
+if [ "$E6_2_STAGE" = "B" ] && [ "$E6_2_B_FROM" = "A2" ]; then export HISI_B200_COLOR_ZERO_INIT=1; fi
+if [ "$E6_2_STAGE" != "B" ]; then unset HISI_B200_RENDER_XYZ_DETACH HISI_B200_COLOR_ZERO_INIT; fi
 [ "$E6_2_STAGE" = "A2" ] || unset HISI_B200_DEPTH_ONLY   # 防止从 A2 作业 --export=ALL 继承到 A / B
 
 mkdir -p "$BASE/logs"
@@ -78,8 +85,8 @@ echo "  LIST    : $LIST"
 echo "  lr/warm : $LR / $WARM   DEPTH_W: $DEPTH_W   horizon=stop=$STEPS   ckpt_every $CKPT_EVERY"
 
 # ── 0. 前置：本段冒烟 + 12d 自检 ──
-SMOKE_ST=$(ls -t "$BASE"/smoke_${E6_2_STAGE}_b*/run_status_smoke.txt 2>/dev/null | head -1)
-[ -n "$SMOKE_ST" ] || die "未见本段（$E6_2_STAGE）04 号冒烟产物 —— 先跑 04 号"
+SMOKE_ST=$(ls -t "$BASE"/smoke_${TAG}_b*/run_status_smoke.txt 2>/dev/null | head -1)
+[ -n "$SMOKE_ST" ] || die "未见本段（$TAG）04 号冒烟产物 —— 先跑 04 号"
 grep -q "status=ok" "$SMOKE_ST" || die "04 号冒烟未通过：$SMOKE_ST"
 SMOKE_BATCH=$(grep -oE "batch_per_gpu=[0-9]+" "$SMOKE_ST" | cut -d= -f2)
 SPS=$(grep -oE "sec_per_step_med=[0-9.]+" "$SMOKE_ST" | cut -d= -f2)
@@ -88,9 +95,9 @@ BATCH="${E6_2_BATCH:-$SMOKE_BATCH}"
 ok "冒烟：$SMOKE_ST（${SPS:-?} s/step，batch $SMOKE_BATCH → 正式用 $BATCH）"
 [ "$((BATCH * NP))" = "8" ] || warn "有效 batch = $((BATCH * NP))，与 E3 的 8 不同 —— 报告必须写明"
 
-OUT="$BASE/formal_${E6_2_STAGE}_8gpu_b${BATCH}"
+OUT="$BASE/formal_${TAG}_8gpu_b${BATCH}"
 CK="$OUT/ckpt_formal"
-YAML="$OUT/e6_2_formal_${E6_2_STAGE}.yaml"
+YAML="$OUT/e6_2_formal_${TAG}.yaml"
 LOG="$OUT/formal_$(date +%Y%m%d_%H%M%S).log"
 DMON="$OUT/mem_$(date +%Y%m%d_%H%M%S).csv"
 mkdir -p "$OUT" "$CK"
@@ -216,7 +223,7 @@ REPO_FP="$(git -C "$REPO_2X" rev-parse --short HEAD 2>/dev/null || echo na)/$(gi
 echo "  repo_fp : $REPO_FP"
 
 cat > "$OUT/run_status_formal.txt" <<EOF
-stage=$E6_2_STAGE depth_only=${HISI_B200_DEPTH_ONLY:-0} job=${SLURM_JOB_ID:-unknown} rc=$RC finished=$FINISHED latest=${LAST:-none} ckpts=$NCK
+stage=$E6_2_STAGE arm=$ARM v1=${HISI_B200_RENDER_XYZ_DETACH:-0} color_zero=${HISI_B200_COLOR_ZERO_INIT:-0} depth_only=${HISI_B200_DEPTH_ONLY:-0} job=${SLURM_JOB_ID:-unknown} rc=$RC finished=$FINISHED latest=${LAST:-none} ckpts=$NCK
 batch_per_gpu=$BATCH nproc=$NP eff_batch=$((BATCH * NP)) resume=$RESUME stop=$STEPS depth_w=$DEPTH_W lr=$LR warmup=$WARM
 oom=${OOM:-0} nan=${NAN:-0}
 init=$INIT list=$LIST

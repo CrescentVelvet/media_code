@@ -49,12 +49,19 @@ case "$E6_2_STAGE" in
         export HISI_B200_DEPTH_ONLY=1
         echo "🧪 [E6-2-A2] depth-only 对照臂：RGB / perceptual / opacity 正则不进总损失" ;;
     B) LIST="$E6_2_DATA_LIST_B"; LR=5e-6; WARM=1000
-       INIT="${E6_2_INIT_CKPT:-$(ls -1 "$BASE"/formal_A_8gpu_b*/ckpt_formal/ckpt_*.pt 2>/dev/null | sort | tail -1)}" ;;
+       # B 段按起点臂区分（2026-12-25）：B1 = 从 A1 起，B2 = 从 A2 起；目录 / 冒烟产物都带臂后缀
+       : "${E6_2_B_FROM:?❌ B 段必须给 E6_2_B_FROM=A1|A2（B1 / B2 的起点臂）}"
+       INIT="${E6_2_INIT_CKPT:-$(ls -1 "$BASE"/formal_${E6_2_B_FROM}_8gpu_b*/ckpt_formal/ckpt_*.pt 2>/dev/null | sort | tail -1)}" ;;
     *) die "E6_2_STAGE 只能是 A / A2 / A3 / B（当前 '$E6_2_STAGE'）" ;;
 esac
+# 臂标签与 B 段专属开关：B1 / B2 都开 V1（渲染侧 xyz detach）；只有 B2（从 A2 起）开颜色列零初始化
+ARM="${E6_2_STAGE}"; TAG="${E6_2_STAGE}"
+if [ "$E6_2_STAGE" = "B" ]; then ARM="$E6_2_B_FROM"; TAG="B_${E6_2_B_FROM}"; export HISI_B200_RENDER_XYZ_DETACH=1; fi
+if [ "$E6_2_STAGE" = "B" ] && [ "$E6_2_B_FROM" = "A2" ]; then export HISI_B200_COLOR_ZERO_INIT=1; fi
+if [ "$E6_2_STAGE" != "B" ]; then unset HISI_B200_RENDER_XYZ_DETACH HISI_B200_COLOR_ZERO_INIT; fi
 [ "$E6_2_STAGE" = "A2" ] || unset HISI_B200_DEPTH_ONLY   # 防止从 A2 作业 --export=ALL 继承到 A / B 冒烟
 
-OUT="$BASE/smoke_${E6_2_STAGE}_b${BATCH}_${SLURM_JOB_ID:-manual}"
+OUT="$BASE/smoke_${TAG}_b${BATCH}_${SLURM_JOB_ID:-manual}"
 CK="$OUT/ckpt_smoke"
 YAML="$OUT/e6_2_smoke.yaml"
 LOG="$OUT/smoke.log"
@@ -165,7 +172,7 @@ STATUS=fail
 REPO_FP="$(git -C "$REPO_2X" rev-parse --short HEAD 2>/dev/null || echo na)/$(git -C "$REPO_2X" diff 2>/dev/null | sha256sum | cut -c1-16)"
 [ "$RC" = "0" ] && [ "$OOM" = "0" ] && [ "$NAN" = "0" ] && [ -n "$SPS" ] && [ "${LASTSTEP:-0}" -ge "$SMOKE_STEPS" ] && STATUS=ok
 cat > "$OUT/run_status_smoke.txt" <<EOF
-stage=$E6_2_STAGE depth_only=${HISI_B200_DEPTH_ONLY:-0} status=$STATUS job=${SLURM_JOB_ID:-manual} rc=$RC steps=$SMOKE_STEPS
+stage=$E6_2_STAGE arm=$ARM v1=${HISI_B200_RENDER_XYZ_DETACH:-0} color_zero=${HISI_B200_COLOR_ZERO_INIT:-0} depth_only=${HISI_B200_DEPTH_ONLY:-0} status=$STATUS job=${SLURM_JOB_ID:-manual} rc=$RC steps=$SMOKE_STEPS
 batch_per_gpu=$BATCH nproc=$NP eff_batch=$((BATCH * NP)) sec_per_step_med=${SPS:-na} peak_mem_mib=${MEM:-na}
 oom=${OOM:-0} nan=${NAN:-0} depth_w=$DEPTH_W lr=$LR warmup=$WARM horizon=$STEPS
 init=$INIT list=$LIST

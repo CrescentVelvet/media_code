@@ -37,6 +37,12 @@ GRAD_LOG_ENV = "HISI_B200_DEPTH_GRAD_LOG"
 # E6-2-A2 对照臂（2026-12-23）：=1 时 RGB / perceptual / opacity 正则全部不进总损失，只保留 depth loss。
 # 仍渲染并跑 loss_computer，是为了保留日志里的 psnr / l2 等键（训练循环按 .items() 全量写 tb）。
 DEPTH_ONLY_ENV = "HISI_B200_DEPTH_ONLY"
+# V1（E6-2 §1.6，B1 / B2 都开）：渲染器拿到的 xyz 是 detach 副本，RGB / perceptual / opacity 正则对位置零梯度；
+# 深度监督仍走原 xyz（recover_dist_map 用的是 gaussians.xyz，不是渲染副本）。
+RENDER_DETACH_ENV = "HISI_B200_RENDER_XYZ_DETACH"
+# B2 专属（E6-2 §1.3）：load_ckpt 之后把 gaussian_decoder 里颜色 SH 各列的权重行清零（解码器 bias=False，无偏置可清）。
+# 必须在 load_ckpt 之后做——train.py 顺序是 Model(config) → load_ckpt → deepcopy(ema)，写在 __init__ 会被权重覆盖。
+COLOR_ZERO_INIT_ENV = "HISI_B200_COLOR_ZERO_INIT"
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 _12_PATH = os.path.join(SCRIPT_DIR, "12_register_known_camera_model.py")
@@ -125,7 +131,13 @@ def _make_depth_class(KC):
             # 冒烟梯度日志：每 N 步一次（weight=1 口径），0=关
             self._grad_log_every = int(os.environ.get(GRAD_LOG_ENV, "0") or 0)
             self._depth_only = os.environ.get(DEPTH_ONLY_ENV, "0") == "1"
+            self._render_detach = os.environ.get(RENDER_DETACH_ENV, "0") == "1"
+            self._color_zero_init = os.environ.get(COLOR_ZERO_INIT_ENV, "0") == "1"
             self._depth_step = 0
+            if self._render_detach:
+                print(f"🧪 [E6-2 V1] 渲染侧 xyz detach 已开（{RENDER_DETACH_ENV}=1）：RGB 对位置零梯度，深度仍训几何")
+            if self._color_zero_init:
+                print(f"🧪 [E6-2-B2] 颜色列零初始化已开（{COLOR_ZERO_INIT_ENV}=1）：load_ckpt 之后清零 gaussian_decoder 颜色行")
             if self._depth_only:
                 # A2 的总损失只有深度项：depth_mode 没开或 w=0 时 loss 恒为 xyz.sum()*0，训练会静默空转，
                 # 所以在构造期就拒绝，而不是等 60K 步后从日志发现。
@@ -136,6 +148,45 @@ def _make_depth_class(KC):
                     )
                 print(f"🧪 [E6-2-A2] depth-only 模式：RGB / perceptual / opacity 正则不进总损失（{DEPTH_ONLY_ENV}=1）")
             self._warned_no_depth = False
+
+        def load_ckpt(self, load_path: str):
+            """B2：super().load_ckpt 载入 A2 权重后再清颜色行（顺序见 train.py:38-42，ema 在此之后 deepcopy）。"""
+            rc = super().load_ckpt(load_path)
+            if rc == 0 and self._color_zero_init:
+                self._zero_color_rows()
+            return rc
+
+        def _zero_color_rows(self) -> int:
+            """把 gaussian_decoder 输出里 feature（颜色 SH）各列对应的权重行清零，返回清零行数。
+
+            解码器输出按 (ph pw d) 排布、每高斯 23 行 = depth 1 + offset 2 + feature 12 + scale 3 + rot 4 + opacity 1
+            （feature 列数由 shape 反推，不写死 12）。行号 = (ph·side + pw)·23 + d，d ∈ [3, 3+feature)。
+            """
+            import torch as _t
+            w = None
+            for n, p in self.named_parameters():
+                if n.endswith("gaussian_decoder.1.weight"):
+                    w = p
+            if w is None:
+                raise SystemExit("❌ [E6-2-B2] 找不到 gaussian_decoder.1.weight，无法零初始化")
+            side = int(self.appearance_expert.gaussian_side)
+            per = w.shape[0] // (side * side)
+            if w.shape[0] != side * side * per or per <= 11:
+                raise SystemExit(f"❌ [E6-2-B2] 解码器行数 {w.shape[0]} 与 side={side} 不符")
+            feat = per - 11
+            rows = [(ph * side + pw) * per + d for ph in range(side) for pw in range(side) for d in range(3, 3 + feat)]
+            with _t.no_grad():
+                w[rows, :] = 0.0
+            print(f"🧪 [E6-2-B2] 颜色列零初始化：清零 {len(rows)} 行（side={side}, feature={feat} 列/高斯），"
+                  f"其余 {w.shape[0] - len(rows)} 行保留 A2 权重")
+            return len(rows)
+
+        def _render_field(self, gaussians):
+            """V1：返回交给光栅化器的 GaussianField——xyz 为 detach 副本，其余字段原样。"""
+            if not self._render_detach:
+                return gaussians
+            from dataclasses import replace
+            return replace(gaussians, xyz=gaussians.xyz.detach())
 
         def forward(self, input_data_dict: dict, target_data_dict: dict):
             # 官方 forward 不接收深度；这里旁路暂存，供 _render_and_compute_loss 取用
@@ -150,9 +201,10 @@ def _make_depth_class(KC):
 
             h, w = target_images.shape[-2:]
             with torch.autocast(device_type="cuda", enabled=False):
+                _g = self._render_field(gaussians)
                 renderings = GaussianRenderer.apply(
-                    gaussians.xyz, gaussians.feature, gaussians.scale,
-                    gaussians.rotation, gaussians.opacity_precompute,
+                    _g.xyz, _g.feature, _g.scale,
+                    _g.rotation, _g.opacity_precompute,
                     cameras.pred_t_c2w, cameras.pred_t_fxfycxcy, w, h,
                     self.sh_degree, self.near_plane, self.far_plane,
                 )
@@ -242,10 +294,17 @@ def _make_depth_class(KC):
                         loss_metrics["depth_grad_norm"] = gn_d
                         loss_metrics["l2_grad_norm_at_xyz"] = gn_r
                         if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
-                            print(f"🧪 [E6 grad] step={self._depth_step} l2_loss={float(loss_metrics['l2_loss']):.5f} "
-                                  f"depth_loss(w=1)={float(loss):.6f} "
-                                  f"‖∂l2/∂xyz‖={float(gn_r):.4e} ‖∂depth/∂xyz‖={float(gn_d):.4e} "
-                                  f"ratio={float(gn_d) / max(float(gn_r), 1e-12):.4f}")
+                            if self._render_detach:
+                                # V1 下 l2 与 xyz 断开：g_r 为 None 或 0 是「V1 已生效」的证据，不再打 ratio
+                                v1_ok = (g_r is None) or float(gn_r) == 0.0
+                                print(f"🧪 [E6 grad] step={self._depth_step} l2_loss={float(loss_metrics['l2_loss']):.5f} "
+                                      f"depth_loss(w=1)={float(loss):.6f} ‖∂depth/∂xyz‖={float(gn_d):.4e} "
+                                      f"V1={'OK' if v1_ok else 'NOT_OK'}（‖∂l2/∂xyz‖={float(gn_r):.3e}，应为 0）")
+                            else:
+                                print(f"🧪 [E6 grad] step={self._depth_step} l2_loss={float(loss_metrics['l2_loss']):.5f} "
+                                      f"depth_loss(w=1)={float(loss):.6f} "
+                                      f"‖∂l2/∂xyz‖={float(gn_r):.4e} ‖∂depth/∂xyz‖={float(gn_d):.4e} "
+                                      f"ratio={float(gn_d) / max(float(gn_r), 1e-12):.4f}")
                     except Exception as _e:  # noqa: BLE001
                         print(f"⚠️ [E6 grad] 梯度日志失败（{_e.__class__.__name__}: {_e}），已自动关闭")
                         self._grad_log_every = 0
@@ -325,7 +384,8 @@ def _selfcheck(repo: str, cfg_path: str) -> int:
                 if _line.lstrip().startswith('"""'):
                     _started = True
                 continue
-            _line = _re.sub(r"\s+#.*$", "", _line).replace("torch.nn.functional.", "F.").strip()
+            # V1 把渲染入参改成 `_g.xxx`（V1 关时 _g is gaussians，语义与官方逐位相同），比对时还原成官方写法
+            _line = _re.sub(r"\s+#.*$", "", _line).replace("torch.nn.functional.", "F.").replace("_g.", "gaussians.").strip()
             if _line:
                 out.append(_line)
         return out
@@ -393,6 +453,40 @@ def _selfcheck(repo: str, cfg_path: str) -> int:
         and int(_nv) == _gh * _gw - 1
     print(f"  整合用例（stride={stride}, {_h}²）：dist 最大误差 {float((_dm - _d.view(1, 1, _gh, _gw)).abs().max()):.2e}，"
           f"loss={float(_loss):.2e}，n_valid={int(_nv)}/{_gh * _gw}：{'✅' if _ok else '❌'}")
+    if not _ok:
+        return 1
+
+    # ①d V1：渲染副本的 xyz 不带梯度，深度路径仍用原 xyz（recover_dist_map 的输入）
+    from src.model.gaussians import GaussianField as _GF
+    _gauss = _GF(xyz=torch.randn(1, 8, 3, requires_grad=True), feature=torch.zeros(1, 8, 12, 3),
+                 scale=torch.zeros(1, 8, 3), rotation=torch.zeros(1, 8, 4), opacity=torch.zeros(1, 8, 1, 1),
+                 opacity_precompute=None)
+    m._render_detach = True
+    _rf = m._render_field(_gauss)
+    # detach() 与原 xyz 共享存储（data_ptr 相同）是正常的；判据是「渲染副本无梯度、原 xyz 有梯度、其余字段原对象」
+    _ok = (not _rf.xyz.requires_grad) and _gauss.xyz.requires_grad and _rf.feature is _gauss.feature
+    m._render_detach = False
+    _ok = _ok and m._render_field(_gauss) is _gauss
+    print(f"  V1 渲染副本：xyz 无梯度 / 原 xyz 有梯度 / V1 关时原样返回：{'✅' if _ok else '❌'}")
+    if not _ok:
+        return 1
+
+    # ①e B2 颜色列零初始化：在全新模型上清行，颜色行全 0、其余行不全 0、行数 = side²·feature
+    _w = next(p for n, p in m.named_parameters() if n.endswith("gaussian_decoder.1.weight"))
+    _side = int(m.appearance_expert.gaussian_side)
+    _per = _w.shape[0] // (_side * _side)
+    _feat = _per - 11
+    _before = _w.detach().clone()
+    m._color_zero_init = True
+    _n = m._zero_color_rows()
+    _rows = [(ph * _side + pw) * _per + d for ph in range(_side) for pw in range(_side) for d in range(3, 3 + _feat)]
+    _other = [i for i in range(_w.shape[0]) if i not in set(_rows)]
+    _ok = (_n == _side * _side * _feat) and bool((_w[_rows] == 0).all()) \
+        and bool((_w[_other] - _before[_other]).abs().max() == 0) and bool((_before[_rows].abs().sum()) > 0)
+    m._color_zero_init = False
+    with torch.no_grad():
+        _w.copy_(_before)
+    print(f"  B2 颜色列零初始化：清零 {_n} 行 = side²·feature（{_side}²·{_feat}），其余行未动：{'✅' if _ok else '❌'}")
     if not _ok:
         return 1
 

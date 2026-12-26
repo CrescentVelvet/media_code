@@ -230,6 +230,20 @@ DUBAI_DIR=$PWD/dubai_h100 nohup bash dubai_h100/13_e6_2_a1_launch.sh >/dev/null 
 两臂的区分：作业名后缀 `_A1_` / A2 沿用 `e6_2_formal`；输出目录 `formal_A_8gpu_b1` vs `formal_A2_8gpu_b1`；
 `run_status_formal.txt` 的 `stage=A depth_only=0` vs `stage=A2 depth_only=1`；`logs/runs_index.txt` 记所有作业号。
 ⚠️ 本账号 `sacct` 无记录，查作业只能用 `squeue`（见 §4.1）；冒烟可能因 8 卡资源排队，13 号默认最多等 48 h。
+**B 段（外观，60K，lr 5e-6）：B1 = 从 A1 起，B2 = 从 A2 起**（2026-12-25 加）。两臂都开 V1（渲染侧 xyz detach，
+`HISI_B200_RENDER_XYZ_DETACH=1`）；只有 B2 开颜色列零初始化（`HISI_B200_COLOR_ZERO_INIT=1`）。04 / 05 / 06 号按
+`E6_2_B_FROM` 分目录与冒烟产物（`formal_B_A1_8gpu_b1` / `formal_B_A2_8gpu_b1`，`smoke_B_A1_b1_<jobid>` / `smoke_B_A2_…`），
+`E6_2_B_FROM` 对 B 段是必填，不给直接退出：
+
+```bash
+cd "$E6_2_BASE/logs"
+# B2 冒烟 → 正式（B1 把 A2 换成 A1；两臂的 B 清单同一份）
+sbatch --job-name=e6_2_B2_smoke  --export=ALL,E6_2_STAGE=B,E6_2_B_FROM=A2,E6_2_DATA_LIST_B=<$E6_2_BASE/lists/train_mix_e6_2B.txt> "$REPO_DIR/dubai_h100/04_e6_2_smoke_job.bash"
+sbatch --job-name=e6_2_B2_formal --export=ALL,E6_2_STAGE=B,E6_2_B_FROM=A2,E6_2_DATA_LIST_B=<同上> "$REPO_DIR/dubai_h100/05_e6_2_formal_job.bash"
+# 闸门 2：06 号 E6_2_STAGE=B E6_2_B_FROM=A2 E6_2_CKPTS=20000,40000,60000
+```
+
+冒烟日志里核两件事：`🧪 [E6-2 V1]` 与（B2）`[E6-2-B2] 颜色列零初始化：清零 192 行` 已打印；梯度日志出现 `V1=OK`。
 
 **A1 的监控**：本机运行 `.\dubai_h100\11_cluster_monitor.ps1 -Watch`，界面里有一行「A1 启动器（13 号）」，显示启动器后台进程
 是否还在、`logs/a1_launch_status.txt` 的最近一条状态；A1 的冒烟 / 正式作业会带 `*` 出现在作业表里（`e6_2_A1_smoke` / `e6_2_A1_formal`）。
