@@ -2,7 +2,7 @@
 
 按日期倒序。所有数字都标了口径；**没跑过的就写「未跑」，不填估计值**。
 
-## E 编号 → 方案文档索引（2026-12-22 加；文件名保持 EABLATION_<配方>_<主题>.mdE，编号只在此表与文档首行）
+## E 编号 → 方案文档索引（2026-12-22 加；文件名保持 `ABLATION_<配方>_<主题>.md`，编号只在此表与文档首行）
 
 状态图例：✅ 已闭合 / 已出结论　🟦 已跑、结论待回填　🟨 方案、待跑　🟪 调研完成、待决策　⏸ 暂停（可续跑）　⬜ 预留 / 等数据，未开跑　❌ 判负归档　🔁 并入其他臂、不单独跑
 
@@ -10,31 +10,31 @@
 
 | 编号 | 主题 | 配方 / 改动 | 状态与结论 | 方案文档 |
 |---|---|---|---|---|
-| 第一轮 | 448² / p8 / gpp64 改线 | MVP₁ → 2Xplat TwoExpert（KC 薄壳），448² 自重建 | ✅ 已闭合 | EABLATION_448_P8_GPP64.mdE |
-| E1 | lr 1e-5 + warmup 2000 | 只改优化参数 | ✅ 已闭合 | EABLATION_448_P8_GPP64_NEXT_ROUND.mdE |
-| E2 | target random 采样 | lr 2e-5 + warmup 2000 + random target | ✅ 已闭合；E3 跑完，C80K 最佳，为后续各臂暖启起点 | EABLATION_448_P8_GPP64_NEXT_ROUND.mdE |
+| 第一轮 | 448² / p8 / gpp64 改线 | MVP₁ → 2Xplat TwoExpert（KC 薄壳），448² 自重建 | ✅ 已闭合 | `ABLATION_448_P8_GPP64.md` |
+| E1 | lr 1e-5 + warmup 2000 | 只改优化参数 | ✅ 已闭合 | `ABLATION_448_P8_GPP64_NEXT_ROUND.md` |
+| E2 | target random 采样 | lr 2e-5 + warmup 2000 + random target | ✅ 已闭合；E3 跑完，C80K 最佳，为后续各臂暖启起点 | `ABLATION_448_P8_GPP64_NEXT_ROUND.md` |
 | E3 | lr 1e-5 + warmup 2000 + random target | E1 + random target | ✅ 已闭合；85K 跑完，C80K 最佳，为后续各臂暖启起点 | 同上 |
-| E4 | 网络加深 ×3（42 层） | 6 / 12 / 24 层，from scratch 120K | ❌ 判负归档（海思 B004 −0.19 dB） | EABLATION_448_P8_GPP64_DEPTH3X.mdE |
-| E5 | 三级联 CascadeTwoExpert | 3×14 层，E3 C80K + 迁移产物 + proj 随机 | ✅ 已出结论、归档（2026-12-26 回填；704² self 34 例）：E5 23.689 vs E3/B003 23.543，**+0.146 dB**（33/34 胜，CI95 [0.105, 0.188]，显著）；对海思 −0.90、对 fs448 −0.09（CI 跨零）。**未达 +0.3 dB 主判定阈值**（CASCADE §6）；heldout（17 号）与 E4 一样未评。横向：级联（E5）> 加深（E4 40K 23.352），但增益小、代价 ≈2.3× s/step【推测】，不进产品配方 | EABLATION_448_P8_GPP64_CASCADE.mdE §0 |
-| E6-1 | GT 深度监督（距离 L1，仅输入视角） | Hypersim 米制 GT，w=1000，单侧腐蚀 1 px；纯臂 → DL3DV + Hypersim 各半混合臂 | ✅ 已出结论：几何改善（target 深度 −33%），海思自一致 −1.01 dB（见 2026-12-18 / 12-22 条目） | EABLATION_448_P8_GPP64_DEPTH_SUPERVISION.mdE |
-| E6-2-A1 | 分两段训练 + 多数据集（v3，全 loss 正常臂）：A 段几何 → B 段产品域外观 | **r0 实际（四源版）**：A 段 60K，数据 Hypersim 35.7 / G-Objaverse 21.4 / BlendedMVS 14.3 / DL3DV 28.6（UE / WildRGB-D 未到位，归一化配比），深度样本 71%，lr 1e-5；B 段 60K 设计 DL3DV 70 / UE 15 / 深度锚 15%，深度样本 30%，lr 5e-6（r0 无 UE、不作产品判据）。不做混训对照；两道闸门（A 段 A20/40/60K 趋势、B 段 71 号 dist 直方图）；**Chamfer 未实现、r0 未启用**（12d 无 chamfer 代码，erosion3 补丁不存在；两臂都是 pixel L1 + 单侧腐蚀 1 px）；V1 是 B 段项（A 段不开），见 E6-2-B1 / B2。六源完整配比（Hypersim 25 / UE 20 / G-Objaverse 15 / BlendedMVS 10 / WildRGB-D 10 / DL3DV 20，深度 80%）为 **E6-2-A3** | 🟦 r0 四源版（768²/p8/gpp16，起点 E8-1-A1 50K，bias −6.9/−2.0）：A2（depth-only）已训完 60K，34 例 PLY 已出；**A1（全 loss）冒烟通过（0.86 s/step，36.6 GB）、正式 60K 未跑**（134241039 排队中消失；2026-12-25 卡在迪拜 H100 节点准入，待管理员共享存储）；六源 A3 待数据 | EABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.mdE |
-| E6-2-A2 | E6-2 A 段对照臂：depth-only（关 RGB / perceptual / opacity 正则） | 与 A1 同清单 / lr / 起点 / EDEPTH_W=1000E，唯一变量 EHISI_B200_DEPTH_ONLY=1E | 🟦 **A2 已训完 60K**（2026-12-24/25，作业 134239455，rc=0、30 档 ckpt、无 OOM/NaN，7.7 h）；34 例 PLY（20/40/60K）已出；self PSNR 无参考意义（RGB 未训）；闸门 1 待评（71 / 72 号 EE6_2_STAGE=A2E）。A-60K 判据：深度源几何不劣于 A1 且 DL3DV 一致性不明显更差 → 才跑 B2（EE6_2_B_FROM=A2E） | 同上 §1.5 决策记录 |
-| E6-2-A3 | 六源完整配比版 A 段 + Chamfer 匹配（**合并原 E6-3**） | 数据：Hypersim 25 / UE 20 / G-Objaverse 15 / BlendedMVS 10 / WildRGB-D 10 / DL3DV 20，深度样本 80%；**匹配方式：3D 最近邻 L1-Chamfer（去掩码，邻域 + 全局候选），A 段前 2K 步保留 pixel L1**（Edepth_chamfer_switch_step: 2000E）；设置同 A，OUT_DIR Eformal_A3_*E | ⬜ 等数据（UE depths、WildRGB-D）；**Chamfer 未实现**（12d 无 Edepth_match_modeE 代码，erosion3 补丁不存在；V1 属 B 段，见 E6-2-B1 / B2）；实现后先 200 步梯度标定 + 5K 步 pixel L1 vs Chamfer 四项判据（§1.6）决定是否启用；r0 的 A1 / A2 不含 Chamfer | 同上 §1.1 + §1.6 + 附录 A |
-| **E6-2-B1** | E6-2 B 段主方案：产品域外观适应（**A1** 几何 → B 外观） | **A1** 60K ckpt 暖启（只载 model、重新 warmup，外观列保留 A1 值，EE6_2_STAGE=B E6_2_B_FROM=AE）；清单 DL3DV 70 / UE 15 / 深度锚 15（WildRGB-D 缺位时锚只剩 Hypersim 7.5% → 深度样本 30%→22.5%，EDEPTH_WE 1000→1500）；lr 5e-6 / warmup 1000 / cosine 60K；loss 项与权重同 A 段；**V1：渲染侧 xyz detach，RGB / perceptual 不许动几何**，几何只由深度锚更新（A 段不开 V1） | ⬜ 待跑（等 A1 跑满 + 闸门 1 通过；r0 无 UE → 不作产品判据）；**V1 未实现**（12d 需两条 xyz + Eopacity_precomputeE 用 detach 版重算 + 200 步梯度自检，开 B 前必须做）；闸门 2 = 71 号 DL3DV test dist 直方图（B20/40/60K），回退先查 detach 实现再谈锚强度；判据：海思 34 例 ≥ B003 − 0.3 dB、几何收益保留 ≥ 一半 | 同上 §1.3 + §1.6 V1 + §5 闸门 2 + §6 决策树 |
-| **E6-2-B2** | E6-2 B 段对照：**A2**（depth-only）几何 → B 外观，**颜色列零初始化** | **A2** 60K ckpt 暖启（EE6_2_STAGE=B E6_2_B_FROM=A2E）；清单 / lr / warmup / 步数 / EDEPTH_WE / **V1 与 B1 完全相同**；唯一差异 = 起点 + **Egaussian_decoderE 颜色 SH（feature）各列的权重行与偏置清零**（depth / image_offset / scale / rotation / opacity 列保留 A2 值）。动机：A2 外观 60K 步无监督，B2 起点直接渲染则 RGB 残差大；颜色一致时 RGB 对位置的梯度≈0，随颜色分化自然恢复 | ⬜ 待跑（仅 A2 判据通过才跑：深度源几何不劣于 A1 且 DL3DV 一致性不明显更差）；开训前用 71 / 73 号记 A2-60K 在 DL3DV / Hypersim 的 step-0 PSNR（与 A1-60K 同口径，只作参照）；可证伪预测：几何≈B1（同一锚、RGB 不碰位置），PSNR 追不上 B1 则说明 A2 的 60K 外观空转有代价 | 同上 §1.3 + §1.5 决策记录；**V1 / 颜色列零初始化已于 12-25 实现（12d 开关，自检通过），B 清单待 92 号生成、B 段未冒烟** |
-| E6-3 | 深度梯度正则（DepthSplat β 项）—— 靶子 ②：深度连续性 / 边缘平滑 | 在 12d 的 E_add_depth_lossE 里对 Edist_mapE（高斯网格）做相邻差分：Eβ·mean(abs(∂x dist)+abs(∂y dist))E，掩码与 L1 用**同一套**细化 valid（Evalid & isfinite & >0 & <0.95·max_distE），量纲同 ÷max_dist；β 按梯度范数标定（与 EDEPTH_WE 同款，不照搬 DepthSplat 的 20——逆深度空间不可比）；不动模型 / 光栅器 / 数据 | 🟨 方案，待跑（启动条件 = E6-2 闸门 1 通过：先有正确深度再平滑）；先 200 步标定 β → 5K 冒烟（β=0 vs β>0）→ 过则 60K | EABLATION_768_P8_GPP16_DEPTH_GRAD.mdE |
-| E6-4 | token 级深度矩监督（领导建议：像素级 → token 内均值 + 方差） | r0 配方（768² / p8 / gpp16，一个 token = 16 高斯 ↔ 64 GT 像素）上三臂对照：**R 替换**（关像素 L1，token μ / σ 的 L1，÷max_dist 绝对尺度）、**S 补充**（像素 L1 不动 + 仅边缘 token 的方差项）、对照 = E6-2-A1；可选 Rd 在 A2 depth-only 上重复 R。矩权重按梯度范数重标；GT 矩用腐蚀前 valid；E6-3 β=0。新增边缘指标：边缘带 MAE / 边缘带坏点率 / 物体侧边缘召回 | 🟨 方案，未实现（12d 加 Etoken_moment_lossE + 三模式 + 守卫；自检含「置换不变」用例）；6K 冒烟 ×3 ≈ 4.5 h；R 须边缘指标改善 ≥10% 且像素 MAE 不劣 5%、PSNR 不掉 0.3 dB 才成立；60K 升格以 E6-2 闸门 1 为前置 | EABLATION_768_P8_GPP16_DEPTH_TOKEN_MOMENT.mdE |
-| E7 | 随机背景 + alpha_dense_loss | 训练期随机背景 + alpha 饱和先验，E3 C80K 续训 80K | ✅ 已跑并分析；六方 PPT（2026-12-21）；σ 分布见文档 §14 | EABLATION_448_P8_GPP64_ALPHA_BG.mdE |
-| E8-1-A1 | 768² / p8 / gpp16（gpp16 子实验第一臂） | E3 C80K 续训（DL3DV-2K），黄区 B200；实际 bias −2.0 / scale_bias −6.9（§12）；存档 E…_E8-1-A1_6kE / E…_E8-1-A1_6k_20kE | ✅ 已跑 6K / 26K；五方 PPT（2026-12-21）；σ 分布见 §13 | EABLATION_768_P8_GPP16.mdE |
-| E8-1-A2 | 同 E8-1-A1 结构（768² / p8 / gpp16），bias 回到设计值 | 相对 E8-1-A1 只改 Escale_bias −6.9→−5.5137E、Eopacity_bias −2.0→+4.0E；蓝区 H100 单段 120K（Ecanada_h100/60–65E）；存档 E…_E8-1-A2_26kE / E…_E8-1-A2_40kE | ⏸ 2026-12-23 停于 50K 让卡给 E6，ckpt 完整可续（§14）。40K 已评：与 E8-1-A1 26K 同旧位姿 −0.048 dB（CI 跨零），像素 α 0.982 vs 0.999 | EABLATION_768_P8_GPP16.mdE §14 |
-| E8-2 | 768² / p8 / gpp4（位置数同 E8-1，碎片减到 1/4） | 只变 gpp，bias / scale_bias / 步数沿用 E8-1 实际口径，26K 单段；验证每位置碎片数对活高斯比例的独立作用（原设想 gpp8 因完全平方数断言不可行） | 🟨 方案，待跑 | EABLATION_768_P8_GPP4.mdE |
+| E4 | 网络加深 ×3（42 层） | 6 / 12 / 24 层，from scratch 120K | ❌ 判负归档（海思 B004 −0.19 dB） | `ABLATION_448_P8_GPP64_DEPTH3X.md` |
+| E5 | 三级联 CascadeTwoExpert | 3×14 层，E3 C80K + 迁移产物 + proj 随机 | ✅ 已出结论、归档（2026-12-26 回填；704² self 34 例）：E5 23.689 vs E3/B003 23.543，**+0.146 dB**（33/34 胜，CI95 [0.105, 0.188]，显著）；对海思 −0.90、对 fs448 −0.09（CI 跨零）。**未达 +0.3 dB 主判定阈值**（CASCADE §6）；heldout（17 号）与 E4 一样未评。横向：级联（E5）> 加深（E4 40K 23.352），但增益小、代价 ≈2.3× s/step【推测】，不进产品配方 | `ABLATION_448_P8_GPP64_CASCADE.md` §0 |
+| E6-1 | GT 深度监督（距离 L1，仅输入视角） | Hypersim 米制 GT，w=1000，单侧腐蚀 1 px；纯臂 → DL3DV + Hypersim 各半混合臂 | ✅ 已出结论：几何改善（target 深度 −33%），海思自一致 −1.01 dB（见 2026-12-18 / 12-22 条目） | `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md` |
+| E6-2-A1 | 分两段训练 + 多数据集（v3，全 loss 正常臂）：A 段几何 → B 段产品域外观 | **r0 实际（四源版）**：A 段 60K，数据 Hypersim 35.7 / G-Objaverse 21.4 / BlendedMVS 14.3 / DL3DV 28.6（UE / WildRGB-D 未到位，归一化配比），深度样本 71%，lr 1e-5；B 段 60K 设计 DL3DV 70 / UE 15 / 深度锚 15%，深度样本 30%，lr 5e-6（r0 无 UE、不作产品判据）。不做混训对照；两道闸门（A 段 A20/40/60K 趋势、B 段 71 号 dist 直方图）；**Chamfer 未实现、r0 未启用**（12d 无 chamfer 代码，erosion3 补丁不存在；两臂都是 pixel L1 + 单侧腐蚀 1 px）；V1 是 B 段项（A 段不开），见 E6-2-B1 / B2。六源完整配比（Hypersim 25 / UE 20 / G-Objaverse 15 / BlendedMVS 10 / WildRGB-D 10 / DL3DV 20，深度 80%）为 **E6-2-A3** | 🟦 r0 四源版（768²/p8/gpp16，起点 E8-1-A1 50K，bias −6.9/−2.0）：A2（depth-only）已训完 60K，34 例 PLY 已出；**A1（全 loss）冒烟通过（0.86 s/step，36.6 GB）、正式 60K 未跑**（134241039 排队中消失；2026-12-25 卡在迪拜 H100 节点准入，待管理员共享存储）；六源 A3 待数据 | `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md` |
+| E6-2-A2 | E6-2 A 段对照臂：depth-only（关 RGB / perceptual / opacity 正则） | 与 A1 同清单 / lr / 起点 / `DEPTH_W=1000`，唯一变量 `HISI_B200_DEPTH_ONLY=1` | 🟦 **A2 已训完 60K**（2026-12-24/25，作业 134239455，rc=0、30 档 ckpt、无 OOM/NaN，7.7 h）；34 例 PLY（20/40/60K）已出；self PSNR 无参考意义（RGB 未训）；闸门 1 待评（71 / 72 号 `E6_2_STAGE=A2`）。A-60K 判据：深度源几何不劣于 A1 且 DL3DV 一致性不明显更差 → 才跑 B2（`E6_2_B_FROM=A2`） | 同上 §1.5 决策记录 |
+| E6-2-A3 | 六源完整配比版 A 段 + Chamfer 匹配（**合并原 E6-3**） | 数据：Hypersim 25 / UE 20 / G-Objaverse 15 / BlendedMVS 10 / WildRGB-D 10 / DL3DV 20，深度样本 80%；**匹配方式：3D 最近邻 L1-Chamfer（去掩码，邻域 + 全局候选），A 段前 2K 步保留 pixel L1**（`depth_chamfer_switch_step: 2000`）；设置同 A，OUT_DIR `formal_A3_*` | ⬜ 等数据（UE depths、WildRGB-D）；**Chamfer 未实现**（12d 无 `depth_match_mode` 代码，erosion3 补丁不存在；V1 属 B 段，见 E6-2-B1 / B2）；实现后先 200 步梯度标定 + 5K 步 pixel L1 vs Chamfer 四项判据（§1.6）决定是否启用；r0 的 A1 / A2 不含 Chamfer | 同上 §1.1 + §1.6 + 附录 A |
+| **E6-2-B1** | E6-2 B 段主方案：产品域外观适应（**A1** 几何 → B 外观） | **A1** 60K ckpt 暖启（只载 model、重新 warmup，外观列保留 A1 值，`E6_2_STAGE=B E6_2_B_FROM=A1`）；清单 DL3DV 70 / UE 15 / 深度锚 15（WildRGB-D 缺位时锚只剩 Hypersim 7.5% → 深度样本 30%→22.5%，`DEPTH_W` 1000→1500）；lr 5e-6 / warmup 1000 / cosine 60K；loss 项与权重同 A 段；**V1：渲染侧 xyz detach，RGB / perceptual 不许动几何**，几何只由深度锚更新（A 段不开 V1） | ⬜ 待跑（等 A1 跑满 + 闸门 1 通过；r0 无 UE → 不作产品判据）；**V1 已实现**（2026-12-25，12d `HISI_B200_RENDER_XYZ_DETACH=1`；r0 `opacity_degree=0` 故 `opacity_precompute` 不依赖 xyz，无需重算）；**B 段未冒烟**；闸门 2 = 71 号 DL3DV test dist 直方图（B20/40/60K），回退先查 detach 实现再谈锚强度；判据：海思 34 例 ≥ B003 − 0.3 dB、几何收益保留 ≥ 一半 | 同上 §1.3 + §1.6 V1 + §5 闸门 2 + §6 决策树 |
+| **E6-2-B2** | E6-2 B 段对照：**A2**（depth-only）几何 → B 外观，**颜色列零初始化** | **A2** 60K ckpt 暖启（`E6_2_STAGE=B E6_2_B_FROM=A2`）；清单 / lr / warmup / 步数 / `DEPTH_W` / **V1 与 B1 完全相同**；唯一差异 = 起点 + **`gaussian_decoder` 颜色 SH（feature）各列的权重行清零**（解码器 `bias=False`，无偏置可清；depth / image_offset / scale / rotation / opacity 列保留 A2 值）。动机：A2 外观 60K 步无监督，B2 起点直接渲染则 RGB 残差大；颜色一致时 RGB 对位置的梯度≈0，随颜色分化自然恢复 | ⬜ 待跑（仅 A2 判据通过才跑：深度源几何不劣于 A1 且 DL3DV 一致性不明显更差）；开训前用 71 / 73 号记 A2-60K 在 DL3DV / Hypersim 的 step-0 PSNR（与 A1-60K 同口径，只作参照）；可证伪预测：几何≈B1（同一锚、RGB 不碰位置），PSNR 追不上 B1 则说明 A2 的 60K 外观空转有代价 | 同上 §1.3 + §1.5 决策记录；**V1 / 颜色列零初始化已于 12-25 实现（12d 开关，自检通过），B 清单待 92 号生成、B 段未冒烟** |
+| E6-3 | 深度梯度正则（DepthSplat β 项）—— 靶子 ②：深度连续性 / 边缘平滑 | 在 12d 的 `_add_depth_loss` 里对 `dist_map`（高斯网格）做相邻差分：`β·mean(abs(∂x dist)+abs(∂y dist))`，掩码与 L1 用**同一套**细化 valid（`valid & isfinite & >0 & <0.95·max_dist`），量纲同 ÷max_dist；β 按梯度范数标定（与 `DEPTH_W` 同款，不照搬 DepthSplat 的 20——逆深度空间不可比）；不动模型 / 光栅器 / 数据 | 🟨 方案，待跑（启动条件 = E6-2 闸门 1 通过：先有正确深度再平滑）；先 200 步标定 β → 5K 冒烟（β=0 vs β>0）→ 过则 60K | `ABLATION_768_P8_GPP16_DEPTH_GRAD.md` |
+| E6-4 | token 级深度矩监督（领导建议：像素级 → token 内均值 + 方差） | r0 配方（768² / p8 / gpp16，一个 token = 16 高斯 ↔ 64 GT 像素）上三臂对照：**R 替换**（关像素 L1，token μ / σ 的 L1，÷max_dist 绝对尺度）、**S 补充**（像素 L1 不动 + 仅边缘 token 的方差项）、对照 = E6-2-A1；可选 Rd 在 A2 depth-only 上重复 R。矩权重按梯度范数重标；GT 矩用腐蚀前 valid；E6-3 β=0。新增边缘指标：边缘带 MAE / 边缘带坏点率 / 物体侧边缘召回 | 🟨 方案，未实现（12d 加 `token_moment_loss` + 三模式 + 守卫；自检含「置换不变」用例）；6K 冒烟 ×3 ≈ 4.5 h；R 须边缘指标改善 ≥10% 且像素 MAE 不劣 5%、PSNR 不掉 0.3 dB 才成立；60K 升格以 E6-2 闸门 1 为前置 | `ABLATION_768_P8_GPP16_DEPTH_TOKEN_MOMENT.md` |
+| E7 | 随机背景 + alpha_dense_loss | 训练期随机背景 + alpha 饱和先验，E3 C80K 续训 80K | ✅ 已跑并分析；六方 PPT（2026-12-21）；σ 分布见文档 §14 | `ABLATION_448_P8_GPP64_ALPHA_BG.md` |
+| E8-1-A1 | 768² / p8 / gpp16（gpp16 子实验第一臂） | E3 C80K 续训（DL3DV-2K），黄区 B200；实际 bias −2.0 / scale_bias −6.9（§12）；存档 `…_E8-1-A1_6k` / `…_E8-1-A1_6k_20k` | ✅ 已跑 6K / 26K；五方 PPT（2026-12-21）；σ 分布见 §13 | `ABLATION_768_P8_GPP16.md` |
+| E8-1-A2 | 同 E8-1-A1 结构（768² / p8 / gpp16），bias 回到设计值 | 相对 E8-1-A1 只改 `scale_bias −6.9→−5.5137`、`opacity_bias −2.0→+4.0`；蓝区 H100 单段 120K（`canada_h100/60–65`）；存档 `…_E8-1-A2_26k` / `…_E8-1-A2_40k` | ⏸ 2026-12-23 停于 50K 让卡给 E6，ckpt 完整可续（§14）。40K 已评：与 E8-1-A1 26K 同旧位姿 −0.048 dB（CI 跨零），像素 α 0.982 vs 0.999 | `ABLATION_768_P8_GPP16.md` §14 |
+| E8-2 | 768² / p8 / gpp4（位置数同 E8-1，碎片减到 1/4） | 只变 gpp，bias / scale_bias / 步数沿用 E8-1 实际口径，26K 单段；验证每位置碎片数对活高斯比例的独立作用（原设想 gpp8 因完全平方数断言不可行） | 🟨 方案，待跑 | `ABLATION_768_P8_GPP4.md` |
 | E8-3（预留） | 768² / p8 / gpp64 | 对 B003 隔离位置数、对 E8-1 隔离 gpp，一次补齐两条对照（E8-1 文档 §1.3 的 E8b） | ⬜ 预留，未立项 | — |
-| E9-1 | 768² 输出 / 448² 几何分支（p8 / gpp64，E3 C80K 冻结）+ 768² 外观分支：特征注入路线（HD-VGGT 式） | 高分辨率卷积特征按高斯源像素采样，与 detach 的 token 拼接过零初始化残差头；渲染器不动。前置诊断（尺度头 768 校准，不编号）→ E9-1；解冻 / opacity 门控为 E9-1 的触发式变体；几何分支 gpp 待 E8-2 结论 | 🟪 方案完成（含 3090 profile：E8-1 一步 ≈1.87 s / 主干激活 13.2 GB，E9-1 推算 ≈1.32 s / 4.9 GB，+VGG 缓存 ≈1.10 s；含 WorkBuddy 评审处置），待黄区 profile 与前置诊断 | EABLATION_768_DUAL_BRANCH.mdE |
+| E9-1 | 768² 输出 / 448² 几何分支（p8 / gpp64，E3 C80K 冻结）+ 768² 外观分支：特征注入路线（HD-VGGT 式） | 高分辨率卷积特征按高斯源像素采样，与 detach 的 token 拼接过零初始化残差头；渲染器不动。前置诊断（尺度头 768 校准，不编号）→ E9-1；解冻 / opacity 门控为 E9-1 的触发式变体；几何分支 gpp 待 E8-2 结论 | 🟪 方案完成（含 3090 profile：E8-1 一步 ≈1.87 s / 主干激活 13.2 GB，E9-1 推算 ≈1.32 s / 4.9 GB，+VGG 缓存 ≈1.10 s；含 WorkBuddy 评审处置），待黄区 profile 与前置诊断 | `ABLATION_768_DUAL_BRANCH.md` |
 | E9-2 | 768² 输出 / 逐高斯纹理图：纹理图路线（LGTM 式） | 投影纹理 + 定制 gsplat 纹理采样；在特征注入之上文献收益仅 ΔLPIPS −0.01 | ⬜ 预留；E9-1 显示纹理仍是瓶颈且目标走向 2K+ 时立项 | 同上 §1.2 |
-| E10 | HK896-Fast v1.4（华为港研，B001-448 主干）优化点拆解与消融 | 对方仓内无分模块消融，分三层由浅入深：E10-0 评测级（4 个里程碑权重分解 + 推理期逐个关闭模块，不训练）→ E10-1 微调级（Stage B 配方 3,600 步，单变量关损失 / 蒸馏 / SRA-2）→ E10-2 重训级（Stage A 配方 40K 步，单变量关结构，按前两层结果裁剪臂）。口径沿用对方 Val-60 + 场景级配对 bootstrap，并在产品人像域复评 | 🟨 方案，未跑（权重与数据在 ModelScope 私有仓 Ehkrc-spatialE，需对方授权；本机只有代码） | EABLATION_HK896_FAST_V14.mdE |
+| E10 | HK896-Fast v1.4（华为港研，B001-448 主干）优化点拆解与消融 | 对方仓内无分模块消融，分三层由浅入深：E10-0 评测级（4 个里程碑权重分解 + 推理期逐个关闭模块，不训练）→ E10-1 微调级（Stage B 配方 3,600 步，单变量关损失 / 蒸馏 / SRA-2）→ E10-2 重训级（Stage A 配方 40K 步，单变量关结构，按前两层结果裁剪臂）。口径沿用对方 Val-60 + 场景级配对 bootstrap，并在产品人像域复评 | 🟨 方案，未跑（权重与数据在 ModelScope 私有仓 `hkrc-spatial`，需对方授权；本机只有代码） | `ABLATION_HK896_FAST_V14.md` |
 
 > 分轮（2026-12-23）：四源先行版 **r0** = E6-2-A1 / A2（Hypersim 35.7 / G-Objaverse 21.4 / BlendedMVS 14.3 / DL3DV 28.6，深度 71%，
-> EE6_2_BASE=…/stage1_e6_2_r0E），定位为管线验证 + 闸门 1 几何信号 + A1/A2 对照，B 段（**E6-2-B1 从 A1 起 / E6-2-B2 从 A2 起**，
+> `E6_2_BASE=…/stage1_e6_2_r0`），定位为管线验证 + 闸门 1 几何信号 + A1/A2 对照，B 段（**E6-2-B1 从 A1 起 / E6-2-B2 从 A2 起**，
 > 2026-12-25 拆开编号、不合并；两者都开 V1、RGB 不动几何，B2 另加颜色列零初始化）无 UE、不作产品判据；六源版为 A3。
 > 编号变更（2026-12-25）：原 **E6-3（Chamfer 匹配）取消编号**，并入 E6-2-A3（E6-2-A3 原本只改数据集、改动量太小）；
 > 原 **E6-4（深度梯度正则）改号 E6-3**。
@@ -42,66 +42,66 @@
 
 ## 2026-12-23 · 同事「零保留」答复包：fa_v2 的 FA 来自内部 DDK510；他的 App 内路线是 NPU 主干 + GPU Vulkan FA2；perf hints 实测让我们慢 1.6×
 
-答复包 ED:\dataset\测试数据\前馈重建训练结果\端侧部署\kirin9050_full_open_kit_20261223E（完整源码：Vulkan FA2 v2 shader + C++ runner、
-自研 AscendC EFa2Fp16CubeV2E DelegateOp、NNRt 串行运行时、18/25 段 896² 分段表、工具链 SHA-256）。
+答复包 `D:\dataset\测试数据\前馈重建训练结果\端侧部署\kirin9050_full_open_kit_20261223`（完整源码：Vulkan FA2 v2 shader + C++ runner、
+自研 AscendC `Fa2Fp16CubeV2` DelegateOp、NNRt 串行运行时、18/25 段 896² 分段表、工具链 SHA-256）。
 
-**一句话结论：同事明确——公开版 CANN 9.2.0 的 omg 100% 融不出 ELmFlashAttentionFp16E，他的 fa_v2.omc 是内部 DDK510
+**一句话结论：同事明确——公开版 CANN 9.2.0 的 omg 100% 融不出 `LmFlashAttentionFp16`，他的 fa_v2.omc 是内部 DDK510
 编的参考包；他在零售机上跑通 896² 靠的是「NPU 跑 QKV/投影/MLP/DPT + Maleoon 955 GPU Vulkan Compute FP16 FA2 跑注意力」
-（18 段，冷启动 13.8–14.4 s），短序列另有自研 AscendC Cube FA2（E1×16×788×64E 35.6 ms，L≥3000 时 2.8 s 太慢）。
+（18 段，冷启动 13.8–14.4 s），短序列另有自研 AscendC Cube FA2（`1×16×788×64` 35.6 ms，L≥3000 时 2.8 s 太慢）。
 我们按他的建议关掉 NNRt performance/band hints，256² 的 NPU 计算从 5.2 s 降到 3.3–3.7 s，数值不变。**
 
-- 768² 失败定位一致：公开版 omg 下长序列注意力工作区 1.2–3.8 GiB；我们 422 MB 段失败在 EExecutor_ConstructE
+- 768² 失败定位一致：公开版 omg 下长序列注意力工作区 1.2–3.8 GiB；我们 422 MB 段失败在 `Executor_Construct`
   （运行期 ION/工作区分配），他建议单段工作区控制在 ≤145 MiB。
-- 他的工具链与我们的差别只有 CANN-Kit-tools 7.0.1.0 vs 7.0.1.1；编译走 Eatc --framework=5E（内部 atc_ext.bin 出 air，
-  再 omg E--framework=1 --use_origin_format=trueE），FP16 I/O，无隐藏参数。
-- 他的 5 条导出避坑：LayerNorm 用 opset-17 原生 ELayerNormalizationE（碎算子版 FP16 掉 8.5 dB）；C≥512 的线性层用
-  E[1,L_pad16,C]E BatchMatMul 不用 1×1 Conv；禁 Epermute(0,2,1,3)E；上采样用 ConvTranspose2d 或 ResizeBilinearV2Inner
+- 他的工具链与我们的差别只有 CANN-Kit-tools 7.0.1.0 vs 7.0.1.1；编译走 `atc --framework=5`（内部 atc_ext.bin 出 air，
+  再 omg `--framework=1 --use_origin_format=true`），FP16 I/O，无隐藏参数。
+- 他的 5 条导出避坑：LayerNorm 用 opset-17 原生 `LayerNormalization`（碎算子版 FP16 掉 8.5 dB）；C≥512 的线性层用
+  `[1,L_pad16,C]` BatchMatMul 不用 1×1 Conv；禁 `permute(0,2,1,3)`；上采样用 ConvTranspose2d 或 ResizeBilinearV2Inner
   （手写双线性被 CANN 误编译 cos=0.018）；DPT 可用 DOPT INT8-8。
-- hints A/B（256²，5 轮）：关 NPU 计算 3.28 / 3.68 s，开 5.19 s；cos 不变。执行器改为默认关（Eg_nnPerfHintsE），
-  ErunB005BenchE 第 8 参 / 103 E-PerfE 可开。
+- hints A/B（256²，5 轮）：关 NPU 计算 3.28 / 3.68 s，开 5.19 s；cos 不变。执行器改为默认关（`g_nnPerfHints`），
+  `runB005Bench` 第 8 参 / 103 `-Perf` 可开。
 - 下一步（768²）：按他的路线把注意力搬到 GPU Vulkan FA2——每块拆 NPU pre（ln+qkv+RoPE/PRoPE）/ GPU attention / NPU post，
-  q/k/v 以 FP16 E[C,L]E 交接；stage1 L=9220、stage2 L=2308 必须走 GPU，stage3 L=580 可用 CubeV2 或同样走 GPU。
+  q/k/v 以 FP16 `[C,L]` 交接；stage1 L=9220、stage2 L=2308 必须走 GPU，stage3 L=580 可用 CubeV2 或同样走 GPU。
 
 ## 2026-12-22 · E6 海思深度图与逐例外推视角对比 PPT（34 例）
 
-**交付：ED:\ppt\20261222-E6深度监督-海思深度图与外推视角渲染对比.pptxE（36 页：封面 + 读图说明 + 34 例）。**
+**交付：`D:\ppt\20261222-E6深度监督-海思深度图与外推视角渲染对比.pptx`（36 页：封面 + 读图说明 + 34 例）。**
 每例一页：左侧四列、上下两行 B003 / E6，依次为输入视角 0 的预测深度、输入视角 0 渲染、外推左、外推右；
 最右上为相机位姿分布俯视图，右下为输入视角 0 的 GT。深度差与 alpha 图已按评审意见删除，六张图等宽。
 
-**外推相机口径（Ehisilicon_bench/74_render_ply_virtual_views.pyE）**：海思每例 10 帧全部用于重建，无留出 GT，
+**外推相机口径（`hisilicon_bench/74_render_ply_virtual_views.py`）**：海思每例 10 帧全部用于重建，无留出 GT，
 因此外推只比画面、不算 PSNR。逐例用 B003 视角 0 的预测深度估计场景中心；取 10 个输入相机相对中心的水平方位角，
 去掉最大空隙得到输入覆盖范围；左右端点外各扩展输入跨度的 7.5%（总跨度 +15%），保持端点半径/高度并朝向中心。
 接近整圈环绕的 case24（289.1°）/ case31（282.9°）按未覆盖空隙上限封顶，左右各外扩 17.7° / 19.3°。
 
-**合成与出图**：Ehisilicon_bench/75_compose_depth_virtual.pyE 生成
-ED:\output\results\hisilicon_bench\vis_virtual_range\page_caseN.jpgE；深度面板裁自 73b 的
-Evis_depth_hisi/caseN_v0.pngE；相机位姿小图的数据来自 74 号的 Ecam_meta.jsonE（输入/外推方位、位姿归一化坐标）。
-Efinesplat/99_build_depth_extrap_ppt.pyE 负责套六方 E6 模板生成 PPT。已用 PowerPoint COM 导出 36 页 PNG 自检
-（ED:\ppt\_verify\e6_hisi_depth_extrap\E），34 张案例页主图尺寸一致（12.92 × 6.06 in）。
+**合成与出图**：`hisilicon_bench/75_compose_depth_virtual.py` 生成
+`D:\output\results\hisilicon_bench\vis_virtual_range\page_caseN.jpg`；深度面板裁自 73b 的
+`vis_depth_hisi/caseN_v0.png`；相机位姿小图的数据来自 74 号的 `cam_meta.json`（输入/外推方位、位姿归一化坐标）。
+`finesplat/99_build_depth_extrap_ppt.py` 负责套六方 E6 模板生成 PPT。已用 PowerPoint COM 导出 36 页 PNG 自检
+（`D:\ppt\_verify\e6_hisi_depth_extrap\`），34 张案例页主图尺寸一致（12.92 × 6.06 in）。
 
 **限定**：海思深度无米制 GT，外推视角无留出 GT；本 PPT 只用于看两臂结构差异与外推失真形态，定量结论仍以
 Hypersim / DL3DV 评测为准。
 
 ## 2026-12-22（夜）· 同事指导包核对：公开版 omg 不会生成 FlashAttention；App 内 768² 要走 GPU 注意力或主机侧分块
 
-指导包：ED:\dataset\测试数据\前馈重建训练结果\TwinSplat768_FA_v2\kirin9050_ondevice_guidance_kitE（5 问答复 + 5 个参考文件）。
+指导包：`D:\dataset\测试数据\前馈重建训练结果\TwinSplat768_FA_v2\kirin9050_ondevice_guidance_kit`（5 问答复 + 5 个参考文件）。
 
-**一句话结论：同事确认公开版 CANN 9.2.0 的 omg（他和我用的是同一套）不会把注意力融成 ELmFlashAttentionFp16E，
+**一句话结论：同事确认公开版 CANN 9.2.0 的 omg（他和我用的是同一套）不会把注意力融成 `LmFlashAttentionFp16`，
 他的 fa_v2.omc 用的是内部 DDK；他在 App 内跑 768²/896² 的做法是「拆 18–25 段（单段 ≤60 MB）+ 严格串行 +
 长序列注意力放到 Maleoon GPU Vulkan Compute FlashAttention-2」。相机矩阵他同样放 CPU。我们的 256² 链路与他的做法一致，
 768² 的差距只在注意力这一层。**
 
 逐条核对：
-- Q1 FA 融合：他们试了 16+ 种 ONNX 写法都不触发，日志有 EllmConfigNode not findE / ELmFlashAttentionFp16 ... not findE，
+- Q1 FA 融合：他们试了 16+ 种 ONNX 写法都不触发，日志有 `llmConfigNode not find` / `LmFlashAttentionFp16 ... not find`，
   公开版缺该算子的格式配置表 → 我前面 6 种写法不触发是工具链限制，不是导出问题。
-- Q2 编译：同一套 toolkit 9.2.0 + CANN-Kit-tools 7.0.1.0；他建议 E--use_origin_format=trueE + FP16 I/O。
+- Q2 编译：同一套 toolkit 9.2.0 + CANN-Kit-tools 7.0.1.0；他建议 `--use_origin_format=true` + FP16 I/O。
   我实测 FP16 I/O 对内存估算无影响（384² p1b 仍 422 MB）。
-- Q3 运行：Emodel_run_tool_internalE 是内部工具，零售机 hdc 直接跑会被拦（rc=126）→ 之前提议的工具进程实验不可行。
+- Q3 运行：`model_run_tool_internal` 是内部工具，零售机 hdc 直接跑会被拦（rc=126）→ 之前提议的工具进程实验不可行。
 - Q4 App 内拆分：rc=1 多为鉴权/能力校验（553 MB 单模型即此类，与我们一致），rc=3 才是内存；建议单段 ≤60 MB、
   单 executor、GPU 注意力、小 batch。我实测：384² p1b（422 MB）在干净进程里单独加载仍在 Executor_Construct 失败，
   p1a（216 MB）可过 → 我们这台机器的 App 配额在 216–422 MB，与他「429 MB 可过」的说法不一致，以本机实测为准。
-- Q5 相机矩阵：100% CPU FP64 算好打包喂入，与我们 EB005_CPU_PROJMATSE 完全一致。
-- 其它可借鉴的避坑：避免 Epermute(0,2,1,3)E、大通道 1×1 Conv、DepthToSpace、Erf GELU。
+- Q5 相机矩阵：100% CPU FP64 算好打包喂入，与我们 `B005_CPU_PROJMATS` 完全一致。
+- 其它可借鉴的避坑：避免 `permute(0,2,1,3)`、大通道 1×1 Conv、DepthToSpace、Erf GELU。
 
 下一步二选一（可并行）：A. 主机侧按 Query 分块（每块单独调 NPU，无权重注意力模型 + pre/post 拆块），
   复用 NNRt，风险低，768² 预计 20–40 s；B. 按同事方案把注意力放到 GPU Vulkan Compute FA-2（他测 16 头 × 7880² 约 410 ms），
@@ -119,12 +119,12 @@ Hypersim / DL3DV 评测为准。
 | 384² | 185 MB ✅ | 423 MB ❌ | 216 MB ✅ | 422 MB ❌ | 95 MB | ❌ p1b 加载失败 |
 | 768² | 2684 MB ❌ | 3586 MB ❌ | – | – | 1140 MB ❌ | ❌ p0 加载失败 |
 
-- 本轮改动：98 号 stage2 支持 ≥384² 拆成 p1a–p1d 四段（每段 1 块，与 C++ EMakeChain(R)E 一致）；EB005_QCHUNKE 环境变量；
-  stage2/3 序列长 >1200 时按 Query 分块（图内分块对内存无帮助，仅保留）；Eexpand_to_tileE 补两类 Expand 的识别
-  （EConstantOfShape(Constant[n], value=1)E 的全 1 shape、Evalue_intsE），768² 下 p1–p3c 的 BroadcastTo CPU 子图清零。
-  C++ 执行器按分辨率参数化（omc 文件名、raymap/相机矩阵归一化尺寸、测试向量目录），ErunB005BenchE 增加可选
-  EinDir, resE，ArkTS/103 增加 EB005_BENCH384 / B005_BENCH768E。
-- 384² 测试：p0 加载 146 ms 成功；p1a（RoPE）成功；p1b（PRoPE）EOH_NNExecutor_ConstructE 失败。
+- 本轮改动：98 号 stage2 支持 ≥384² 拆成 p1a–p1d 四段（每段 1 块，与 C++ `MakeChain(R)` 一致）；`B005_QCHUNK` 环境变量；
+  stage2/3 序列长 >1200 时按 Query 分块（图内分块对内存无帮助，仅保留）；`expand_to_tile` 补两类 Expand 的识别
+  （`ConstantOfShape(Constant[n], value=1)` 的全 1 shape、`value_ints`），768² 下 p1–p3c 的 BroadcastTo CPU 子图清零。
+  C++ 执行器按分辨率参数化（omc 文件名、raymap/相机矩阵归一化尺寸、测试向量目录），`runB005Bench` 增加可选
+  `inDir, res`，ArkTS/103 增加 `B005_BENCH384 / B005_BENCH768`。
+- 384² 测试：p0 加载 146 ms 成功；p1a（RoPE）成功；p1b（PRoPE）`OH_NNExecutor_Construct` 失败。
 - 下一步（需要做）：把注意力分块搬到 C++ 侧——每个 Transformer 块拆成 pre（ln+qkv+PRoPE/RoPE）/ attn（无权重 SDPA，
   按 Query 分块多次调用）/ post（proj+MLP）三个模型，分块在主机循环里完成，每次调用的工作区可复用。stage1 8 块、
   stage2 4 块、stage3 6 块 → 18 组小模型常驻（各 ~8 MB），每块每视角 36 次分块调用；预计 768² 端到端 20–40 s。
@@ -136,8 +136,8 @@ Hypersim / DL3DV 评测为准。
 **一句话结论：像素级 α≈1 不代表碎片（高斯）用得好。E3 94% 的高斯 σ<0.1（关着），竞品只有 11%；
 E7 用 loss 推了 80K 只到 90%，E8-1 改结构 6K 步就到 76%。opacity 的杠杆在结构（位置数 × 每位置碎片数），
 不在像素级 loss。** 数据来自 34 例导出 PLY（σ = sigmoid(opacity logit)，全部高斯，34 例合并），
-文件 Ehisilicon_bench/opacity_hist_{b003_vs_e7_80k,hisi,e8_vs_others}.jsonE，详见
-EABLATION_448_P8_GPP64_ALPHA_BG.mdE §14、EABLATION_768_P8_GPP16.mdE §13。
+文件 `hisilicon_bench/opacity_hist_{b003_vs_e7_80k,hisi,e8_vs_others}.json`，详见
+`ABLATION_448_P8_GPP64_ALPHA_BG.md` §14、`ABLATION_768_P8_GPP16.md` §13。
 
 | | B003（E3） | E7 | E8-1 6K | E8-1 26K | 海思竞品 |
 |---|---|---|---|---|---|
@@ -153,7 +153,7 @@ EABLATION_448_P8_GPP64_ALPHA_BG.mdE §14、EABLATION_768_P8_GPP16.mdE §13。
 1. 「半透明 = 偷懒解」不成立——竞品 83% 的高斯是半透明、可见高斯 σ 中位数 0.45，却是六方最强。
    E7 文档 §13.3「中间态 >20% → 推 σ→1」分支作废。
 2. E7 的 +0.20 dB 与 alpha 改善无关（α 增益 >0.02 的 14 例 +0.19，其余 +0.21，r=+0.34），主体是续训收益；
-   像素级 α 在训练分布上从第 0 步起≈1，E|1−α|E 与随机背景的梯度≈0，白底续训对照仍未跑。
+   像素级 α 在训练分布上从第 0 步起≈1，`|1−α|` 与随机背景的梯度≈0，白底续训对照仍未跑。
 3. E8-1 用 25% 活追平竞品 self PSNR：opacity 分布是容量使用的指纹，不直接决定 self PSNR。
    E8-1 6K→26K 活比例 24%→25% 不变，说明该配置下再训不会更活，要变只能改配置 → 立项 E8-2（gpp4）。
 4. 竞品 PLY 结构：1,240,064 = 155,008 × 8、死高斯为 −10000 哨兵且按 8 成组 → 固定槽位前馈结构，
@@ -161,20 +161,20 @@ EABLATION_448_P8_GPP64_ALPHA_BG.mdE §14、EABLATION_768_P8_GPP16.mdE §13。
 
 口径：σ 直方图在海思 34 例（跨域、推理态）上算，不是 DL3DV 训练场景；E8-1 实际 bias −2.0 与设计 +4.0 不同，
 E8-1 同时改了分辨率 / gpp / bias，增益不能单独归因；给领导看的 PPT 图用线性纵轴，技术版对数轴。
-汇报：ED:\ppt\20261217-海思vsFineSplat六方对比E7.pptxE 第 41–45 页（原 40 页未改，备份在 ED:\ppt\_backup\E）。
+汇报：`D:\ppt\20261217-海思vsFineSplat六方对比E7.pptx` 第 41–45 页（原 40 页未改，备份在 `D:\ppt\_backup\`）。
 
 ## 2026-12-22（晚）· App 相机接入打通：采集 → B005 → 查看页，手机输出 vs FP32 cos ≥ 0.9998
 
-**一句话结论：App 里新增 ErunB005ReconE（采集产物 → 预处理 → 8 段链 → scene.ply），重建页可切换「B005」引擎。
+**一句话结论：App 里新增 `runB005Recon`（采集产物 → 预处理 → 8 段链 → scene.ply），重建页可切换「B005」引擎。
 用同事之前采集的桌面场景（10 视角，AR-SfM 位姿）实测：整次 7.7 s，163,840 个高斯；把手机实际喂给模型的输入
 落盘拉回，在 PC 上用同一组输入跑 FP32，六个字段 cos 0.99983–0.99994，gsplat 渲染 PSNR 27–30 dB。**
 
-预处理（与 100 号 Ebuild_b005_device_inputsE 同口径）：Eimgs_01.binE 或原始帧 Eraw/raw_XXXX.rgbE（1008² RGB，按前端
-EsrcIndicesE 取视角）→ 面积滤波 256²；K504 × 256/504；位姿按 2Xplat E_normalize_poses_to_input_frameE 归一化。
+预处理（与 100 号 `build_b005_device_inputs` 同口径）：`imgs_01.bin` 或原始帧 `raw/raw_XXXX.rgb`（1008² RGB，按前端
+`srcIndices` 取视角）→ 面积滤波 256²；K504 × 256/504；位姿按 2Xplat `_normalize_poses_to_input_frame` 归一化。
 输出映射：xyz 直通；scale → log_scale（截断 ±12/8）；rotation 直通（渲染时归一化）；opacity 直通；feature [N,4,3] →
 +f_dc + f_rest（App 写入器按 INRIA 62 维布局：R 一阶项在 0–2、G 15–17、B 30–32）。
 
-踩坑：① 第一版 C++ 的 Eworld_to_avgE 把平均相机旋转写成了 R 而不是 Rᵀ，手机 c2w 是参考的转置（xyz cos 掉到 0.954、
+踩坑：① 第一版 C++ 的 `world_to_avg` 把平均相机旋转写成了 R 而不是 Rᵀ，手机 c2w 是参考的转置（xyz cos 掉到 0.954、
 f_rest 0.31）；把手机实际输入落盘逐项对比后定位（内参/图片一致、c2w 最大差 0.32），修正后全部恢复。
 ② 核对脚本最初按 f_rest_0..8 读 PLY，实际写入器按 INRIA 布局分散存放，读到 0 导致误判。
 ③ finesplat env 的 gsplat JIT 不可用，渲染对照改在 vggt_human env 跑（108 号）。
@@ -185,12 +185,12 @@ f_rest 0.31）；把手机实际输入落盘逐项对比后定位（内参/图�
 
 ## 2026-12-22（晚）· npufix 排查 CPU 子图：PRoPE 五段全部 NPU-only，端到端 8.9 s → 7.6 s
 
-**一句话结论：p1–p3c 五段落 CPU 的算子全是 Etiled_projmatE 的「双广播」Mul（[B,L,1,4] × [B,L,256,1]，ascendC 不支持
-一次在两个维度上广播）。104 号已证明 Ef @ mᵀE 的 4D BatchMatMul 在真机正确，改回 MatMul 写法后五段全部
+**一句话结论：p1–p3c 五段落 CPU 的算子全是 `tiled_projmat` 的「双广播」Mul（[B,L,1,4] × [B,L,256,1]，ascendC 不支持
+一次在两个维度上广播）。104 号已证明 `f @ mᵀ` 的 4D BatchMatMul 在真机正确，改回 MatMul 写法后五段全部
 NPU:1/CPU:0；整链 cos 不变（0.99972–0.99998），端到端 7.53–7.72 s（原 8.9 s），NPU 计算 5.3 s（原 6.8 s）。**
 
-排查方法（可复用）：调试级 omg 日志里 ENode[name=…,type=…] check support succ[0] in ascendc_libE 列出每个未获支持的算子，
-其前一行 EAscendCElewiseOpBuilder … not support double broadcast of more than two dimsE 是原因；Epartition type NPU:x, CPU:yE
+排查方法（可复用）：调试级 omg 日志里 `Node[name=…,type=…] check support succ[0] in ascendc_lib` 列出每个未获支持的算子，
+其前一行 `AscendCElewiseOpBuilder … not support double broadcast of more than two dims` 是原因；`partition type NPU:x, CPU:y`
 给出分区数。
 
 | 段 | 改前分区 | 改后分区 | 改前耗时 | 改后耗时 |
@@ -199,7 +199,7 @@ NPU:1/CPU:0；整链 cos 不变（0.99972–0.99998），端到端 7.53–7.72 s
 | p2–p3c stage3 | NPU:3 / CPU:2 | NPU:1 / CPU:0 | 0.40–0.52 s | 0.29–0.32 s |
 | p5 DPT 解码 | NPU:2 / CPU:1 | 同左（见下） | 1.80 s | 1.72 s |
 
-p5 剩下的 CPU 子图是 Erx[...,None] × R[:,:, :,0:1]E 两个同类 Mul。试过把 R 用 EexpandE 展开到每个 token 再乘，
+p5 剩下的 CPU 子图是 `rx[...,None] × R[:,:, :,0:1]` 两个同类 Mul。试过把 R 用 `expand` 展开到每个 token 再乘，
 结果 expand 变成 BroadcastTo 本身落 CPU，且 p5 从 1.72 s 变慢到 2.06 s，已回退。要消掉它需要另一种写法
 （例如把 R 列mul 改成 BatchMatMul，或让 97 号的 expand→Tile 转换覆盖这个节点）。
 其余"int64/bool 折叠"类问题在本次日志里没有出现（未支持的算子只有 Mul/BroadcastTo）。
@@ -207,52 +207,52 @@ p5 剩下的 CPU 子图是 Erx[...,None] × R[:,:, :,0:1]E 两个同类 Mul。�
 ## 2026-12-22（晚）· 原生 FlashAttention 尝试：6 种图案 + 完整分段均未触发融合（待同事的导出片段）
 
 **一句话结论：按同事的布局（(N,H)→(1,N·H) 折叠、无 Clip）和我们从融合库里读出的图案
-（ESdAttentionBmmFusionPassE：bmm0 → Mul(1/√d) → Softmax → bmm1，约束 head_dim∈{32,64}、K%32==0、N≤3968），
+（`SdAttentionBmmFusionPass`：bmm0 → Mul(1/√d) → Softmax → bmm1，约束 head_dim∈{32,64}、K%32==0、N≤3968），
 在探针（q/k/v 直接作输入）和完整分段（Linear→Reshape→Transpose 链存在）里各试了多种写法，omg 都没有生成
-ELmFlashAttentionFp16E / ESdAttentionOp1E，分区与产物不变。融合的触发条件还不清楚，需要同事的注意力导出片段
-（算子序列 + 属性）对照。部署仍为已验证的手写 MatMul→Clip→Softmax→MatMul 版本（EB005_FA=0E，默认）。**
+`LmFlashAttentionFp16` / `SdAttentionOp1`，分区与产物不变。融合的触发条件还不清楚，需要同事的注意力导出片段
+（算子序列 + 属性）对照。部署仍为已验证的手写 MatMul→Clip→Softmax→MatMul 版本（`B005_FA=0`，默认）。**
 
 试过的写法（106 号，三处真实 q/k/v：stage1 [1,4,1028,64]、stage2 分组 PRoPE [5,8,520,64]、stage3 PRoPE [1,16,680,64]）：
 manual（现有）、fa（折叠+q 预缩放）、fa2（折叠、缩放预折进输入）、fa3（折叠+k 预转置）、fa4（折叠+bmm 后 Mul(1/√d)）、
 fa5（fa4 不折叠）；完整分段：折叠 / 不折叠 × {q 预缩放, bmm 后 Mul} × {FP32, 显式 FP16 Cast}。omc 里均只有
-BatchMatMulV2 + SoftmaxV2。pass 日志只有 EDefinePatternsE，没有 EDoFusion*E。
+BatchMatMulV2 + SoftmaxV2。pass 日志只有 `DefinePatterns`，没有 `DoFusion*`。
 
-线索：pass 源码路径 Eascendc_lib/graph_fusion/transformer/sd_attention_batchmatmul_fusion_pass.cppE，图案输入名
-Ebmm0 / mul / mul_1 / add / bmm1E，报错串含「get permute order invalid」「mulWeight size should be 1」「batch must equal」。
+线索：pass 源码路径 `ascendc_lib/graph_fusion/transformer/sd_attention_batchmatmul_fusion_pass.cpp`，图案输入名
+`bmm0 / mul / mul_1 / add / bmm1`，报错串含「get permute order invalid」「mulWeight size should be 1」「batch must equal」。
 下一步：① 要同事的注意力导出代码/ONNX 片段；② 按 npufix 思路排查 CPU 子图里的 int64/bool 算子（Split/Gather 索引）。
 
 ## 2026-12-22（下午）· 按同事提示修 omg 编译环境：ascendC 内核库的进程内 Python 已能初始化
 
 **一句话结论：我们的 omg 一直在系统 glibc 2.39 loader 下跑，厂商工具链自带的 ascendC 内核库（TE 融合库
-Elibai_npucore_tefusion.soE 进程内 EPy_InitializeE 做算子代码生成）从未初始化成功。按同事的规则修好后
+`libai_npucore_tefusion.so` 进程内 `Py_Initialize` 做算子代码生成）从未初始化成功。按同事的规则修好后
 （CANN 2.35 loader + libpython + 依赖同源），TE 融合库正常工作（fusion pass 日志出现，p1 编译 1.5 s → 8.5 s），
 但 p1 的分区仍是 NPU:5 / CPU:4、产物大小几乎不变——CPU 子图来自我们图里的算子形状限制（「双广播超两维」等），
 不是环境问题；同事的 NPU-only + 原生 FlashAttention 来自他导出图的写法，需要另做。**
 
-修了四件事（E105_setup_omg_env.shE 可重复执行）：
-1. 官方 Eset_ascendc_env.shE / EomgE 包装脚本在「系统 glibc ≥ 自带 2.35」时把 E/tmp/ld-linux-x86-64-2.35.so.2E
-   指向系统 loader；给包装脚本打补丁 EOMG_FORCE_CANN_LOADER=1E 强制走 CANN loader。
-2. Eascendc_config.jsonE 指的 Eops/impl/ascendcE 在本工具包里不存在（实际在 Eopp/.../ops_legacy/ascendcE），补软链接。
-3. libpython：工具包 Python 代码是 cpython-310，用 conda env EomgE 的 libpython3.10；它的 Elibutil.so.1E 必须与
-   glibc 2.35 兼容（系统 2.39 的需要 GLIBC_2.36），取 Ubuntu 22.04 的包。glibc 目录**不能**进 ELD_LIBRARY_PATHE
-   （实测包装脚本的 EchmodE、Esh -c "python -V"E 子进程直接 stack smashing），只通过 RUNPATH 注入到 libpython 副本
-   （放 Eddk/tbe/lib64E）和 Elib-dynload/*.soE（patchelf）。
-4. 包装脚本固定 ELD_LIBRARY_PATH = master/lib64 : ddk/tbe/lib64 : ddk/ascendcpp/lib64E，TE 融合库要求
-   Epython3-configE 报告的 lib 目录在其中 → 补丁 EOMG_EXTRA_LD_PATHE 追加 conda env 的 lib（不追加系统目录）。
+修了四件事（`105_setup_omg_env.sh` 可重复执行）：
+1. 官方 `set_ascendc_env.sh` / `omg` 包装脚本在「系统 glibc ≥ 自带 2.35」时把 `/tmp/ld-linux-x86-64-2.35.so.2`
+   指向系统 loader；给包装脚本打补丁 `OMG_FORCE_CANN_LOADER=1` 强制走 CANN loader。
+2. `ascendc_config.json` 指的 `ops/impl/ascendc` 在本工具包里不存在（实际在 `opp/.../ops_legacy/ascendc`），补软链接。
+3. libpython：工具包 Python 代码是 cpython-310，用 conda env `omg` 的 libpython3.10；它的 `libutil.so.1` 必须与
+   glibc 2.35 兼容（系统 2.39 的需要 GLIBC_2.36），取 Ubuntu 22.04 的包。glibc 目录**不能**进 `LD_LIBRARY_PATH`
+   （实测包装脚本的 `chmod`、`sh -c "python -V"` 子进程直接 stack smashing），只通过 RUNPATH 注入到 libpython 副本
+   （放 `ddk/tbe/lib64`）和 `lib-dynload/*.so`（patchelf）。
+4. 包装脚本固定 `LD_LIBRARY_PATH = master/lib64 : ddk/tbe/lib64 : ddk/ascendcpp/lib64`，TE 融合库要求
+   `python3-config` 报告的 lib 目录在其中 → 补丁 `OMG_EXTRA_LD_PATH` 追加 conda env 的 lib（不追加系统目录）。
 
-定位手段：ELD_DEBUG=libsE 看 dlopen libpython 时 Elibpthread/libdlE 落到系统 2.39 → EGLIBC_2.36 not foundE；
-反汇编 ELaunchDynamicLibE 看 EPython install path … invalidE 的校验分支；调试级日志看 TE 的 Python traceback。
+定位手段：`LD_DEBUG=libs` 看 dlopen libpython 时 `libpthread/libdl` 落到系统 2.39 → `GLIBC_2.36 not found`；
+反汇编 `LaunchDynamicLib` 看 `Python install path … invalid` 的校验分支；调试级日志看 TE 的 Python traceback。
 附带确认：这份 CANN Kit（CANN-Kit-tools 7.0.1.1）的 Python 字节码是 cpython-310，同事说的 libpython 3.8 对应他的 DDK510 版本。
 
 ## 2026-12-22（下午）· 对照同事的 TwinSplat768 fa_v2.omc（单 OMC、原生 FlashAttention）
 
 同事用 DDK510 把同结构（p8 g16，输入 image[10,3,768,768]+fxfycxcy+c2w，输出 xyz/feature/scale/rotation/opacity）
-的 768 模型编成**单个 553 MiB OMC**，ENPU:1, CPU:0E，精度 rel L2 0.1–0.5%，在他的手机上用系统工具进程
-Emodel_run_tool_internalE 跑 5.7 s（768²）。对我们的意义：
+的 768 模型编成**单个 553 MiB OMC**，`NPU:1, CPU:0`，精度 rel L2 0.1–0.5%，在他的手机上用系统工具进程
+`model_run_tool_internal` 跑 5.7 s（768²）。对我们的意义：
 
-1. **单 OMC 路线在第三方 App 里走不通**：把 fa_v2.omc 打进 HAP 上机，ECompilation_BuildE 直接 rc=1（与此前
+1. **单 OMC 路线在第三方 App 里走不通**：把 fa_v2.omc 打进 HAP 上机，`Compilation_Build` 直接 rc=1（与此前
    200 MiB 失败一致，App 侧鉴权/配额上限 ≈192 MiB）。拆段仍必要。
-2. **原生 FlashAttention 可用**：EstringsE 看到 14 个 ELmFlashAttentionFp16E，他的做法是把注意力的 (N,H) 折成
+2. **原生 FlashAttention 可用**：`strings` 看到 14 个 `LmFlashAttentionFp16`，他的做法是把注意力的 (N,H) 折成
    (1,N·H) 再送 FA 核，规避 qN>1 时跨批/头混叠。我们当初融合 SDPA 算错（stage1 cos 0.19）很可能就是同一个
    混叠问题——值得按他的布局重试，替换掉手写 MatMul→Softmax（p1/p7 的大头）。
 3. **他的编译器认更多算子**：omc 里有 466 个 BatchMatMulV2、ResizeBilinearV2、Reciprocal、Tanh 均落 NPU，
@@ -296,7 +296,7 @@ CPU（omg 分区 NPU:5/CPU:4 等），是后续提速对象。
 导致一轮 cos 只有 0.73–0.94 的误判；103 号现在启动前删参考文件强制重解。③ 101 号 manifest 过滤旧行的正则
 曾漏掉段名，旧大小的重复行会让解包报 size mismatch，已修。
 
-默认配置已切到 PRoPE 版（101 号 EB005_DISABLE_PROPE=0 B005_CPU_PROJMATS=1E）。逐段数值（102 号）：8 段 cos 全部 1.00000。
+默认配置已切到 PRoPE 版（101 号 `B005_DISABLE_PROPE=0 B005_CPU_PROJMATS=1`）。逐段数值（102 号）：8 段 cos 全部 1.00000。
 
 ## 2026-12-22 · B005 部署 Kirin 9050：RoPE-only 8 段链路真机跑通（256² / 10 视角）
 
@@ -305,9 +305,9 @@ CPU（omg 分区 NPU:5/CPU:4 等），是后续提速对象。
 RoPE-only FP32 参考 cos ≥ 0.999。PRoPE 跨视角相机投影在 NPU 上算错未解决，本轮用纯 RoPE 绕开，
 因此这是「降级版精度对拍」，不代表完整模型精度。** 流程与命令见 [README_k9050_deploy.md](README_k9050_deploy.md)。
 
-口径：海思 case1 真实场景 10 视角，256²，输入向量与参考由 100 号生成（EB005_DISABLE_PROPE=1E，
+口径：海思 case1 真实场景 10 视角，256²，输入向量与参考由 100 号生成（`B005_DISABLE_PROPE=1`，
 FP32 PyTorch）；真机 8 段 omc 权重 FP16 / IO FP32，逐段加载→执行→卸载，p0/p4/p5 按单视角循环。
-耗时取自同一进程 warmup 1 + 5 轮，墙钟计时（Ebench_latest.logE）。
+耗时取自同一进程 warmup 1 + 5 轮，墙钟计时（`bench_latest.log`）。
 
 | 输出 | cos vs 参考 | MAE | min / max |
 |---|---|---|---|
@@ -321,8 +321,8 @@ FP32 PyTorch）；真机 8 段 omc 权重 FP16 / IO FP32，逐段加载→执行
 |---|---|---|
 | 整链 | 6862 / 6777 / 6885 / 6717 / 7096 | NPU 计算 4616（p0 774 / p1 750 / p2–p5 各≈198 / p6 490 / p7 1811）+ 模型加载 1339 + 段间搬运 201 + 其余 CPU 侧 ≈710（raymap、清零、统计） |
 
-⚠️ 更正：早先版本记录的「7.3 s → 12.9 s 越跑越慢、加载 3.4→7.2 s」是计时 bug——ELoad()E 与搬运计时用 E+=E
-累加而每轮未清零，ErunsMsE 把前面各轮的加载/搬运时间都算进来了。拆解加载（Build / 建 Executor / 分配张量）
+⚠️ 更正：早先版本记录的「7.3 s → 12.9 s 越跑越慢、加载 3.4→7.2 s」是计时 bug——`Load()` 与搬运计时用 `+=`
+累加而每轮未清零，`runsMs` 把前面各轮的加载/搬运时间都算进来了。拆解加载（Build / 建 Executor / 分配张量）
 后确认每段加载稳定在 84–245 ms，不随轮数变化。
 
 分段数值（102 号方法，真机上游喂 FP32 下游）：p1–p7 cos = 1.00000；p0 修正后与 FP32 一致
@@ -331,9 +331,9 @@ FP32 PyTorch）；真机 8 段 omc 权重 FP16 / IO FP32，逐段加载→执行
 关键踩坑（已固化为代码，换模型时对照 README 硬约束表）：
 1. 单 omc 鉴权上限 ≈192 MiB → 拆 8 段；第三方 ION 配额 → 不能多段常驻。
 2. 融合 SDPA 核真机算错（cos 0.19）→ 手写 MatMul/Clip/Softmax。
-3. Epriority=15E 编出坏核；RMSNorm/LayerNorm FP16 溢出 → 先除 max 再算。
-4. 单视角形状下通道广播 Mul/Div、Concat 报 Eexecutor_*E 错 → raymap 改 C++ CPU。
-5. PRoPE Etiled_projmatE（批量 4×4 小矩阵乘）三种实现真机均错（stage2 ±46k）→ 未解决，绕开。
+3. `priority=15` 编出坏核；RMSNorm/LayerNorm FP16 溢出 → 先除 max 再算。
+4. 单视角形状下通道广播 Mul/Div、Concat 报 `executor_*` 错 → raymap 改 C++ CPU。
+5. PRoPE `tiled_projmat`（批量 4×4 小矩阵乘）三种实现真机均错（stage2 ±46k）→ 未解决，绕开。
 
 耗时大头是 NPU 计算（67%），其中 p7 DPT 解码 1.8 s、p1 stage2 与 p0 各 0.75 s。后续优化方向：
 ① NPU 侧：p7/p1 的算子分区与精度模式；② 加载 1.3 s 可通过常驻小段（p0–p5 合计 ~250 MB，仅换入 p6/p7）消除；
@@ -347,7 +347,7 @@ FP32 PyTorch）；真机 8 段 omc 权重 FP16 / IO FP32，逐段加载→执行
 Hypersim 自身 PSNR 持平（+0.09）。几何命题成立，渲染命题不成立；按方案转 DL3DV+Hypersim 混合臂。**
 
 评测：23 号（90 号 Hypersim test 31 场景×2 窗口 + 91 号 DL3DV test 20 场景），B=E3 C80K，C=D40K。
-AI 未复核机器状态；完整表见 EABLATION_448_P8_GPP64_DEPTH_SUPERVISION.mdE §7。
+AI 未复核机器状态；完整表见 `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md` §7。
 
 | 指标 | B | D40K |
 |---|---|---|
@@ -358,10 +358,10 @@ AI 未复核机器状态；完整表见 EABLATION_448_P8_GPP64_DEPTH_SUPERVISION
 | DL3DV PSNR | 24.85 | 22.25 |
 
 配方：E3 C80K 暖启，纯 Hypersim（254 train 场景 / 395 条相机轨迹），lr 1e-5 / warmup 2000 / cosine 120K，
-batch 4×2，Edepth_loss_weight=1000E（冒烟 ratio 1e-4～4e-4 定），Edepth_mode=onE，opacity_bias +4 不动。
+batch 4×2，`depth_loss_weight=1000`（冒烟 ratio 1e-4～4e-4 定），`depth_mode=on`，opacity_bias +4 不动。
 
 **后续：混合臂 E6-mix（2026-12-18 启动）**——DL3DV 7,880 行 + Hypersim 395 行×20 = 15,780 行，
-Hypersim 占比 0.501；其余配方同上，OUT_DIR E4gpu_b2_e6mixE。通过条件：D40K 时 DL3DV PSNR 回到
+Hypersim 占比 0.501；其余配方同上，OUT_DIR `4gpu_b2_e6mix`。通过条件：D40K 时 DL3DV PSNR 回到
 E3 C80K ±0.3 dB，且几何改善保持。结果待回填。
 
 **E6-mix2 回填（2026-12-22，来源：本机 hisilicon_bench 评测；ckpt 由峰哥从黄区取回）**：海思 34 例
@@ -375,25 +375,25 @@ B003 高分案例掉最多。深度改善保持（黄区 23 号：target 深度 
 外推目标在输入包围圈 1.5× 半径之外（中位 2.25×）。**外推 PSNR：B 10.83 vs E6 10.84（+0.01，不可区分）**；
 内插 25.90 vs 25.36（−0.54）。几何改善在自一致、内插、外推三种口径上均未转化为渲染收益。
 深度监督的已证价值仅限几何指标本身（深度误差 −33%、一致性 −32%）；是否继续取决于几何是否为产品交付物。
-汇报：ED:\ppt\20261222-E6深度监督-输入内插外推视角渲染收益.pptxE（44 页 = 正文 9 页 + 附页 35 页，配图 Efinesplat/95E 号、
-构建 E96E 号）。附页为海思 34 例三视角高斯中心点云（右斜侧 / 左斜侧 / 俯视 × B003 / E6，Ehisilicon_bench/73dE 号画图，无 GT）。
+汇报：`D:\ppt\20261222-E6深度监督-输入内插外推视角渲染收益.pptx`（44 页 = 正文 9 页 + 附页 35 页，配图 `finesplat/95` 号、
+构建 `96` 号）。附页为海思 34 例三视角高斯中心点云（右斜侧 / 左斜侧 / 俯视 × B003 / E6，`hisilicon_bench/73d` 号画图，无 GT）。
 
-**温和外推补评（2026-12-22 晚，蓝区 H100 GPU1，94 号加 E--extrap-max-ratioE）**：外推目标限制在到输入质心 1.0–1.3× 输入半径
+**温和外推补评（2026-12-22 晚，蓝区 H100 GPU1，94 号加 `--extrap-max-ratio`）**：外推目标限制在到输入质心 1.0–1.3× 输入半径
 （均值 1.14×），DL3DV 960P test 134 例全部可评。**外推 PSNR：B 15.61 vs E6 15.54（−0.07，中位 −0.125，118/134 例 |Δ|<0.5，
 8 例 E6 高 >0.5、8 例低 >0.5）**，内插 −0.53 同前。另一组 ≥1.1×（均值 1.98×，132 例）：11.55 vs 11.54（−0.01）。
 判读：指标脱离地板（10.8 → 15.6 dB，画面可辨认）后两臂仍不可区分，外推持平不能只归因于地板效应；「到质心距离 / 输入半径」
 与视角难度的关系很弱（同为 1.1× 候选，有的 1.2× 帧 19.5 dB，有的 1.9× 帧一片灰），所以展示图用包围圈外最近的 10% 候选
-（97 号 E--pick-mode nearestE，98 号拼图）。原始 JSON：ED:\output\results\finesplat_results\extrap_eval\extrap_{r11,band_10_13}.jsonE。
+（97 号 `--pick-mode nearest`，98 号拼图）。原始 JSON：`D:\output\results\finesplat_results\extrap_eval\extrap_{r11,band_10_13}.json`。
 外推这条线收口；E6 渲染无收益的结论在温和外推上同样成立。汇报 PPT 已更新为 59 页（新增温和外推页 + 13 例外推渲染对比附页）。
 
 ## 2026-12-04 凌晨 · 干预实验否决「渲染参数是瓶颈」，模糊归因训练量
 
 **一句话结论：opacity、scale、scale 上界这三个渲染自由度全部用因果干预排除——
 改了只会更差或最多好 0.7 dB。瓶颈在 appearance backbone 产出的高斯内容本身，
-不在渲染参数。当前 25K / 210K = 12%，应续训，**不要**动 Eopacity_biasE /
-Escale_biasE / Escale_maxE。**
+不在渲染参数。当前 25K / 210K = 12%，应续训，**不要**动 `opacity_bias` /
+`scale_bias` / `scale_max`。**
 
-详见 Efinesplat/VERIFY_OPACITY_COLLAPSE.mdE（完整过程与每步数据）。
+详见 `finesplat/VERIFY_OPACITY_COLLAPSE.md`（完整过程与每步数据）。
 
 ### 干预结果汇总（25K 权重，5 场景 × 6 视角，非训练模式）
 
@@ -408,7 +408,7 @@ Escale_biasE / Escale_maxE。**
 
 ### 一处必须纠正的上一轮判断
 
-上一轮（E54_gauss_stats.pyE）看到 opacity 均值 −37（sigmoid≈1e−16）
+上一轮（`54_gauss_stats.py`）看到 opacity 均值 −37（sigmoid≈1e−16）
 就断言「所有高斯全透明 → 渲染无内容 → 致命病灶」，**这个推断是错的**。
 V2 干预证明：抬高 opacity 会让 PSNR 从 17.474 掉到 11.2，说明当前状态是
 **优化后的平衡态**而非意外塌陷。alpha 合成对 30 万个高斯是累加的，单点
@@ -448,13 +448,13 @@ V2 干预证明：抬高 opacity 会让 PSNR 从 17.474 掉到 11.2，说明当�
 
 ### 口径
 
-- 作业 Ecanada_h100/51_stage1_ctxfit_all_job.bashE（Slurm E201395017E），1 卡，
+- 作业 `canada_h100/51_stage1_ctxfit_all_job.bash`（Slurm `201395017`），1 卡，
   6 ckpt × monitor31 全 31 场景 × 6 视角，每 ckpt 约 66～80 s。
-- 评测器 Efinesplat/50_eval_context_fit.pyE（sha256 E97227cf0…E）、配置
-  Eapp_backbone_pretrain.server.yamlE（sha256 E3ac3ca91…E），身份已落
-  Ectx_fit_all/eval_identity.txtE。
-- ctx = 模型输入视角（自一致性），tgt = held-out 视角；两者都用官方 E_save_metricsE。
-- 训练侧 Ecurve.csvE 是**训练集** PSNR，与下面测试集不同口径，不可混比。
+- 评测器 `finesplat/50_eval_context_fit.py`（sha256 `97227cf0…`）、配置
+  `app_backbone_pretrain.server.yaml`（sha256 `3ac3ca91…`），身份已落
+  `ctx_fit_all/eval_identity.txt`。
+- ctx = 模型输入视角（自一致性），tgt = held-out 视角；两者都用官方 `_save_metrics`。
+- 训练侧 `curve.csv` 是**训练集** PSNR，与下面测试集不同口径，不可混比。
 
 ### 主结果（monitor31 / 6v，同一参数量协议）
 
@@ -475,7 +475,7 @@ V2 干预证明：抬高 opacity 会让 PSNR 从 17.474 掉到 11.2，说明当�
 - 15K 的 ctx−tgt 一度 +0.374 dB，是全组唯一的正差，但同一步 PSNR 整体回落
   （14.399 < 12K 的 14.926），属于该区间训练本身不稳，不能当「跨视角开始起作用」。
 
-### 图形质量诊断（Efinesplat/52_diag_render_quality.pyE）
+### 图形质量诊断（`finesplat/52_diag_render_quality.py`）
 
 | 指标 | 5K | 15K | 20K | 25K | GT |
 |---|---:|---:|---:|---:|---:|
@@ -498,18 +498,18 @@ V2 干预证明：抬高 opacity 会让 PSNR 从 17.474 掉到 11.2，说明当�
 - 「继续训到 120K 也不会变清楚」这个假设**被否决**：6 个点呈单调改善，且改善幅度
   在加速（5K→10K +0.6 dB，20K→25K +1.68 dB）。按此趋势，210K 有实质改善空间。
 - 但也要说清边界：**25K 仍是官方 210K 的 12%**，此刻的绝对质量（17.6 dB）远不
-  能当成品，Ege 0.17E 也只是 GT 的五分之一。任何「已经够用」的判断都不成立。
+  能当成品，`ge 0.17` 也只是 GT 的五分之一。任何「已经够用」的判断都不成立。
 - 若还要进一步压缩时间，可考虑的不是「改链路」，而是「按官方 cosine 计划跑完 +
-  中途每 5K 用本套脚本抽查一次」，用本表作为进度基线（Ectx_fit_all/curve.jsonE）。
+  中途每 5K 用本套脚本抽查一次」，用本表作为进度基线（`ctx_fit_all/curve.json`）。
 
 ### 口径
 
-- 作业 Ecanada_h100/51_stage1_ctxfit_all_job.bashE（Slurm E201395017E），1 卡，
+- 作业 `canada_h100/51_stage1_ctxfit_all_job.bash`（Slurm `201395017`），1 卡，
   6 ckpt × monitor31 全 31 场景 × 6 视角，每 ckpt 约 66～80 s。
-- 评测器 Efinesplat/50_eval_context_fit.pyE，配置 Eapp_backbone_pretrain.server.yamlE，
-  身份落 Ectx_fit_all/eval_identity.txtE。
-- ctx = 模型输入视角（自一致性），tgt = held-out 视角；两者都用官方 E_save_metricsE。
-- 训练侧 Ecurve.csvE 是**训练集** PSNR，与测试集不同口径，不可混比。
+- 评测器 `finesplat/50_eval_context_fit.py`，配置 `app_backbone_pretrain.server.yaml`，
+  身份落 `ctx_fit_all/eval_identity.txt`。
+- ctx = 模型输入视角（自一致性），tgt = held-out 视角；两者都用官方 `_save_metrics`。
+- 训练侧 `curve.csv` 是**训练集** PSNR，与测试集不同口径，不可混比。
 
 
 ## 2026-12-03 · DL3DV 位姿约定核实与归因否决：转换正确，不影响训练、不重训
@@ -520,7 +520,7 @@ DL3DV 重训会严重模糊重影」成立；但我们的转换产物和训练�
 
 ### 机制分层（本次调查最重要的认识）
 
-正确转换：Eopencv_w2c = inv(A4 @ T @ C_FLIP)E。两层出错后果完全不同：
+正确转换：`opencv_w2c = inv(A4 @ T @ C_FLIP)`。两层出错后果完全不同：
 
 | 层 | 作用 | 漏掉的后果 | 实测 |
 |---|---|---|---|
@@ -529,23 +529,23 @@ DL3DV 重训会严重模糊重影」成立；但我们的转换产物和训练�
 
 ### 三条独立判据（24_audit_dl3dv_pose.py，commit a7c6286）
 
-- **P1** 原始 zip Etransforms.jsonE：朝向判据中位 **−0.874**（10/10 场景），确为 OpenGL
-  c2w；10/10 顶层带 Eapplied_transformE。
-- **P2** 现网 Eopencv_cameras.jsonE：**10/10 逐位等于 Einv(A4@T@C_FLIP)E**（rot/trans
+- **P1** 原始 zip `transforms.json`：朝向判据中位 **−0.874**（10/10 场景），确为 OpenGL
+  c2w；10/10 顶层带 `applied_transform`。
+- **P2** 现网 `opencv_cameras.json`：**10/10 逐位等于 `inv(A4@T@C_FLIP)`**（rot/trans
   误差 0.0e+00），0/10 等于漏 C 式（rot 差 2.0、trans 差 4～13）。
-- **P3** 官方 E_normalize_poses_to_input_frameE 吸收性验证：漏 A4 → 旋转差 0.0000°；
+- **P3** 官方 `_normalize_poses_to_input_frame` 吸收性验证：漏 A4 → 旋转差 0.0000°；
   漏 C → 180.0000°。
 
 ### 归因否决（commit 271b5c0）
 
-- 直接核对**训练实际读取的清单** EMVP/data/dl3dv_train.txtE（10,347 条，被
-  E1a_r1_12000.yaml:46E 的 Edata.data_pathE 引用），seed=9381 抽 20 场景 6,624 帧：
-  **20/20 逐位 = Einv(A4@T@C)E**，漏 C 式误差 6.0～17。
+- 直接核对**训练实际读取的清单** `MVP/data/dl3dv_train.txt`（10,347 条，被
+  `1a_r1_12000.yaml:46` 的 `data.data_path` 引用），seed=9381 抽 20 场景 6,624 帧：
+  **20/20 逐位 = `inv(A4@T@C)`**，漏 C 式误差 6.0～17。
 - Codex 独立复审同结论：服务器清单随机 30 场景 9,962 帧 + monitor31 全量 10,734 帧，
   原始 ZIP→落盘 JSON 与带 C 公式最大差均 0。
 - **边界**：训练集是抽样核对（20+30 场景），不是 10,347 条逐帧认证；「位姿正确」
   排除的是位姿这一类原因，不等于 12K 模糊已归因（见上条 context 自拟合）。
-- 判据教训：Edot(cam_+z, 相机→质心)E 在前进式拍摄趋近 0，判别力弱（200 场景批量
+- 判据教训：`dot(cam_+z, 相机→质心)` 在前进式拍摄趋近 0，判别力弱（200 场景批量
   57/200 落灰区），降级为「仅参考」；可靠做法是原始 poses 与产物**逐位对拍**。
 - 文档落点：NOTES.md 坑 46、TRAINING_REVIEW §1.5、TRAINING_CODE_ANALYSIS ②段。
 
@@ -557,18 +557,18 @@ DL3DV 重训会严重模糊重影」成立；但我们的转换产物和训练�
 
 ### 判别设计与口径
 
-原评测器（Eevaluate_stage1_native.pyE）只评 held-out target，无法区分两种可能：
+原评测器（`evaluate_stage1_native.py`）只评 held-out target，无法区分两种可能：
 
 - **A** 模型连看过的 context 视角都重建不出 → 链路/学习问题
 - **B** context 能重建清楚，只有 target 糊 → 跨视角几何/泛化问题
 
-新增 E50_eval_context_fit.pyE：**同一份权重、同一预处理、同一前向**，分别把
+新增 `50_eval_context_fit.py`：**同一份权重、同一预处理、同一前向**，分别把
 context 视角与 target 视角喂成待渲染相机，各算一遍官方指标。口径未改：
-官方 E_load_frame_image_and_intrinsicsE（lanczos + square_crop 224）、
+官方 `_load_frame_image_and_intrinsics`（lanczos + square_crop 224）、
 逐行等价位姿归一化、raw 未 clamp 进 PSNR、EMA 权重。
 
-环境：本机 WSL2 / RTX 3090，EmvpE env（torch 2.4.1+cu121，Emvp_cudaE + MVP 版 gsplat）。
-协议：monitor31 全 31 场景、官方 Eeval_ctx6_tgt8.jsonE、每场景 6 ctx + 8 tgt。
+环境：本机 WSL2 / RTX 3090，`mvp` env（torch 2.4.1+cu121，`mvp_cuda` + MVP 版 gsplat）。
+协议：monitor31 全 31 场景、官方 `eval_ctx6_tgt8.json`、每场景 6 ctx + 8 tgt。
 
 ### 5K ckpt 实测（31/31 场景，0 skip）
 
@@ -578,11 +578,11 @@ context 视角与 target 视角喂成待渲染相机，各算一遍官方指标�
 | **tgt**（held-out） | **13.942** | **+0.488** | 0.0402 |
 | ctx − tgt | **−0.033** | | |
 
-- EctxE 只比「每视角填充自身通道均值」的平坦基线高 **0.431 dB**，与 ckpt 的
+- `ctx` 只比「每视角填充自身通道均值」的平坦基线高 **0.431 dB**，与 ckpt 的
   target 增益（+0.488）同量级。
-- EctxE 与 EtgtE **差距 0.033 dB，在噪声内**。即模型对「见过的视角」与「没见过的
+- `ctx` 与 `tgt` **差距 0.033 dB，在噪声内**。即模型对「见过的视角」与「没见过的
   视角」重建质量完全一样 —— 它并没有把输入图像"记住"并投影回这些视角。
-- 逐场景 Ectx − tgtE 全部落在 **−0.29 ～ +0.39 dB**，无一例超过 1 dB。
+- 逐场景 `ctx − tgt` 全部落在 **−0.29 ～ +0.39 dB**，无一例超过 1 dB。
 
 ### 为什么这个结果是决定性的
 
@@ -594,7 +594,7 @@ appearance backbone 的预测、高斯属性、或 5K 步的欠拟合。
 ### 边界（不许扩大）
 
 - 这是 **5K ckpt**（本机当时只有 5K 的 EMA 导出；12K/15K/20K/25K 在服务器，
-  本机 E.pieces_*E 目录是拉取中断残留）。**未测 12K**，不能把这组数当成 12K 的结论。
+  本机 `.pieces_*` 目录是拉取中断残留）。**未测 12K**，不能把这组数当成 12K 的结论。
   趋势判断需要补 12K 同协议一轮。
 - 本机 31 场景各只有 **14 帧**（为 6v 协议拉取），**24v/12v 协议跑不了**
   （分别需 150/99 帧）。所以只有 6v 一组数。
@@ -608,15 +608,15 @@ appearance backbone 的预测、高斯属性、或 5K 步的欠拟合。
    则「继续训练到 120K 会自然变清楚」这个假设基本不成立，应先查链路。
 2. 若确认是链路问题，按「context 也糊」这条线索优先查：
    appearance backbone 输出高斯的实际分布（数量/尺度/不透明度直方图）、
-   渲染是否几何落在相机背后、Escale_biasE/Eopacity_biasE 是否与实际配置一致。
+   渲染是否几何落在相机背后、`scale_bias`/`opacity_bias` 是否与实际配置一致。
 
 
 ## 2026-12-03 · 全量31场景图复核：结构缺失普遍，优先检查几何与投影
 
-来源：ED:/output/results/finesplat_results/figures_1a_12k/all_scenes/E，
-Efig1_manifest.jsonE按12K场景平均PSNR从低到高排序。看完31场景总览，并逐视角放大
+来源：`D:/output/results/finesplat_results/figures_1a_12k/all_scenes/`，
+`fig1_manifest.json`按12K场景平均PSNR从低到高排序。看完31场景总览，并逐视角放大
 检查#01花坛、#17建筑、#19餐桌、#24拖拉机展品、#31车站各8个target。另用本地
-Erenders_1a/E三档全部31×8张原图做数值/身份核对，不把缩小的总览当原始分辨率。
+`renders_1a/`三档全部31×8张原图做数值/身份核对，不把缩小的总览当原始分辨率。
 
 - **全量总览没有显示出清晰重建的场景**。最差花坛13.001dB与最高分车站18.041dB
   都严重模糊；车站黄色垃圾桶和柱子、餐桌杯盘、拖拉机轮廓均未得到清楚重建。
@@ -635,7 +635,7 @@ Erenders_1a/E三档全部31×8张原图做数值/身份核对，不把缩小的�
   | 10K | 0.0327 | 0.0622 | 0.1553 | 31/31 |
   | 12K | 0.0372 | 0.0713 | 0.1842 | 31/31 |
 
-  定义为每scene八视角的Emean(abs(diff_x))+mean(abs(diff_y))E，render/GT相除。
+  定义为每scene八视角的`mean(abs(diff_x))+mean(abs(diff_y))`，render/GT相除。
   另外逐像素跨8视角方差比的scene中位数为0.0435/0.0829/0.1085；受模糊、色彩和
   相机运动共同影响，不可称“仅学到10.8%的视差”。支持输出并非完全静止/复制，
   不证明遮挡关系、深度或多视图几何正确。
@@ -648,20 +648,20 @@ Erenders_1a/E三档全部31×8张原图做数值/身份核对，不把缩小的�
 
 ## 2026-12-03 · 1-a 12K 模糊/退色复核：PSNR改善与外观缺陷同时存在
 
-用户指出汇报包 ED:/output/results/finesplat_results/figures_1a_12k/fig1_render_grid.pngE
+用户指出汇报包 `D:/output/results/finesplat_results/figures_1a_12k/fig1_render_grid.png`
 明显模糊、5K有颜色而10K/12K偏灰。直接看图确认严重细节缺失；随后只读分析服务器
 原始PNG，不从拼图、缩略图或文字推测颜色。未修改或停止正在运行的训练。
 
 **实测协议与来源**：monitor31 v1，6ctx/8target，224²；每份checkpoint读取全部
 31×8=248张RGB PNG，按scene与target文件名对应，三份GT统计相同。产物根为
-E/data/00950754/output/stage1_eval_native_v2/6v/E，三份报告目录依次为：
+`/data/00950754/output/stage1_eval_native_v2/6v/`，三份报告目录依次为：
 
-- Eckpt_0000000000005000/run_20261203_045056_846179_5da2756a/E
-- Eckpt_0000000000010000/run_20261203_045129_846472_0196c8e3/E
-- Eckpt_0000000000012000/run_20261203_045203_846782_ca37c659/E
+- `ckpt_0000000000005000/run_20261203_045056_846179_5da2756a/`
+- `ckpt_0000000000010000/run_20261203_045129_846472_0196c8e3/`
+- `ckpt_0000000000012000/run_20261203_045203_846782_ca37c659/`
 
-PNG解码float/255；饱和度为逐像素HSV的S=E(max(RGB)-min(RGB))/max(RGB)E，黑像素取0，
-对所有像素求均值。RGB通道差为Emean(max(RGB)-min(RGB))E。这是颜色描述量，不是质量
+PNG解码float/255；饱和度为逐像素HSV的S=`(max(RGB)-min(RGB))/max(RGB)`，黑像素取0，
+对所有像素求均值。RGB通道差为`mean(max(RGB)-min(RGB))`。这是颜色描述量，不是质量
 评分，不能把饱和度越高当越正确，也不能与感知清晰度百分比混用。
 
 | 权重 | 平均饱和度S | 平均RGB通道差 | RGB MSE | RGB共同分量误差 | 去共同分量色差 |
@@ -671,8 +671,8 @@ PNG解码float/255；饱和度为逐像素HSV的S=E(max(RGB)-min(RGB))/max(RGB)E
 | 12K | 0.138974 | 0.062178 | 0.032863 | 0.028878 | 0.003985 |
 | GT | 0.259303 | 0.123197 | — | — | — |
 
-误差分解：令Ee=render-GTE、Em=mean_RGB(e)E，共同分量为Emean(m²)E，色差为
-Emean((e-m)²)E，二者之和等于RGB MSE；这是等权RGB正交分解，**不是标准Y亮度/色度
+误差分解：令`e=render-GT`、`m=mean_RGB(e)`，共同分量为`mean(m²)`，色差为
+`mean((e-m)²)`，二者之和等于RGB MSE；这是等权RGB正交分解，**不是标准Y亮度/色度
 空间**。5K→12K MSE下降约93.1%来自共同明暗分量。本表基于8bit PNG，不能替代官方
 raw浮点逐视角PSNR；只用于解释误差来源。
 
@@ -709,7 +709,7 @@ raw浮点逐视角PSNR；只用于解释误差来源。
    更不能用诊断训练覆盖正式checkpoint。固定batch成功也仅证明局部可学习，不证明
    完整官方复现。
 
-**汇报材料待纠正**：同目录E20261203_stage1_1a_12k_report_for_ppt.mdE仍写“锐度只有GT
+**汇报材料待纠正**：同目录`20261203_stage1_1a_12k_report_for_ppt.md`仍写“锐度只有GT
 的8%”“方向已确认无误”“corr饱和说明位置对上”等，和其边界章节自相矛盾；撤回这些
 强结论。0.032dB不能未经重复测量就称“远小于噪声”，±0.05只是人为持平带。patch4
 的224通道对应每token 4×4个像素各一高斯，不是“每像素16个高斯”；形态描述也应纠正。
@@ -737,17 +737,17 @@ raw浮点逐视角PSNR；只用于解释误差来源。
 ### 公平性设计（改动此项前必读）
 
 1. **分母固定 6 视角**。两臂都只渲这 6 个；不用「10 图渲 10 视角」的旧口径，否则分母不同不可比。
-2. **6 视角均匀抽，不是「前 6 张」**。Eext_dataset._evenly_spaced(10,6)E → 下标 [0,2,4,5,7,9]
+2. **6 视角均匀抽，不是「前 6 张」**。`ext_dataset._evenly_spaced(10,6)` → 下标 [0,2,4,5,7,9]
    （source 000/006/012/015/021/027），保住完整弧段。只取前 6 会把基线截到 59%，那是
    「更差的小子集」不是「6 图配置」。
 3. **位姿固定竞品位姿**。DA3 自预测在不同视角数下会给出不同位姿，会把位姿质量混进变量。
 4. 两臂同一批 GT、同一份相机 JSON 切片，唯一变量是 context 视角数。
-5. 脚本自带 Ecam10_ctx6_tgt.jsonE：context 10 / target 6 —— 这正是「10 图输入、6 视角评估」。
+5. 脚本自带 `cam10_ctx6_tgt.json`：context 10 / target 6 —— 这正是「10 图输入、6 视角评估」。
 
-高斯数 6 图 PLY 7.8 MB / 10 图 13.0 MB，比例正好 6:10，与 E12544×VE 一致。
+高斯数 6 图 PLY 7.8 MB / 10 图 13.0 MB，比例正好 6:10，与 `12544×V` 一致。
 
-脚本：E19_ablation_viewcount.shE（ECASES=... POSE=s1_pE）。
-结果：ED:\output\results\hisilicon_bench\vcount_ablation\vcount_summary.mdE。
+脚本：`19_ablation_viewcount.sh`（`CASES=... POSE=s1_p`）。
+结果：`D:\output\results\hisilicon_bench\vcount_ablation\vcount_summary.md`。
 
 > ⚠️ 单卡 3090、Stage-1 only、224²、self-consistent（输入即 target）。
 > 未测 12/16/24 图；未测 held-out 新视角。上游「视角越多越好」的官方结论（6v→12v +1.76 dB）
@@ -755,11 +755,11 @@ raw浮点逐视角PSNR；只用于解释误差来源。
 
 ### 同一实验的 704 口径抽样复测（2026-12-02 补，10 例）
 
-上面那组是 **224²** 网络内推理得分，与主榜 Ehisilicon_benchE 的 **704 原生 PLY 渲染**不是同一口径，
+上面那组是 **224²** 网络内推理得分，与主榜 `hisilicon_bench` 的 **704 原生 PLY 渲染**不是同一口径，
 绝对数值不可比（例：case6 s1_p 224 下 27.9 dB、704 下 16.99 dB，差 11 dB —— 224 下细节被平滑掉、
 alpha 更高）。所以另做一组：把两臂产出的 PLY 用主榜同一渲染器渲到 704，重算 PSNR。
 
-脚本 Ehisilicon_bench/20_render_ablation_704.pyE（复用 E01_render_case.pyE 的 PLY 解析与 PSNR，
+脚本 `hisilicon_bench/20_render_ablation_704.py`（复用 `01_render_case.py` 的 PLY 解析与 PSNR，
 避免两份实现漂移）。抽 10 例，覆盖典型 / 最大收益 / 唯一明显回落 / 单视角崩溃 / 最低分：
 
 | case | 10 图 | 6 图 | Δ(6−10) | alpha 6/10 |
@@ -785,20 +785,20 @@ alpha 更高）。所以另做一组：把两臂产出的 PLY 用主榜同一渲
 交叉校验：本组 v10（10 图 context / 6 视角 target）与主榜 s1_p（10 图 / 10 视角）最大差 0.79 dB，
 差异来自分母（6 vs 10 视角），口径可信。case6 的 704 值 16.99 与主榜 16.990 一致。
 
-环境坑：Evggt_humanE env 的 gsplat 1.5.3 E.soE 缓存仍在，但 Ebash -lcE 不激活 conda 时
-ECUDA_HOMEE/EnvccE/EgccE 都不在 PATH，gsplat 报 ENo CUDA toolkit foundE 后 E_C=NoneE，最终
-EAttributeError: 'NoneType' has no attribute 'CameraModelType'E。解法：
-Eexport CUDA_HOME=$HOME/miniconda3/envs/vggt_humanE、ECC/CXXE 指向该 env 的
-Ex86_64-conda-linux-gnu-gcc/g++E（系统无 gcc，sudo 要密码装不了）、PATH 去掉 Windows 段。
+环境坑：`vggt_human` env 的 gsplat 1.5.3 `.so` 缓存仍在，但 `bash -lc` 不激活 conda 时
+`CUDA_HOME`/`nvcc`/`gcc` 都不在 PATH，gsplat 报 `No CUDA toolkit found` 后 `_C=None`，最终
+`AttributeError: 'NoneType' has no attribute 'CameraModelType'`。解法：
+`export CUDA_HOME=$HOME/miniconda3/envs/vggt_human`、`CC/CXX` 指向该 env 的
+`x86_64-conda-linux-gnu-gcc/g++`（系统无 gcc，sudo 要密码装不了）、PATH 去掉 Windows 段。
 
-> 本页已进 PPT：ED:\ppt\20261202-海思vsFineSplat渲染质量对比.pptxE P45（46 页版）。
+> 本页已进 PPT：`D:\ppt\20261202-海思vsFineSplat渲染质量对比.pptx` P45（46 页版）。
 
 ## 2026-12-02 · 34 例视角夹角普查：SfM 只缺 case5/case6 的几何原因
 
-用竞品位姿 E*_stage1_cameras.jsonE 的 EpositionE / Erotation3x3E 量化每个 case 的
+用竞品位姿 `*_stage1_cameras.json` 的 `position` / `rotation3x3` 量化每个 case 的
 **光轴夹角**（c2w 第三列取负，两两 arccos）、**基线/相机分散半径**、**共面性**
-（相机中心协方差最小/最大奇异值）。原脚本 E_probe_view_angles.pyE 只查了 7 例，
-结论回填于此，脚本已按 E_E 前缀约定清理。
+（相机中心协方差最小/最大奇异值）。原脚本 `_probe_view_angles.py` 只查了 7 例，
+结论回填于此，脚本已按 `_` 前缀约定清理。
 
 | case | 夹角中位 | 夹角最小 | 基线比 | 共面性 |
 |---|---|---|---|---|
@@ -839,8 +839,8 @@ Ex86_64-conda-linux-gnu-gcc/g++E（系统无 gcc，sudo 要密码装不了）、
 
 - 全体 34 例中位夹角 0.49°～87.27°（集合中位 15.73°）。**中位 <2° 只有 case5 / case6**，
   这就是 COLMAP 在这两例只注册 2/10 与 9/10 帧的几何原因：SIFT 能匹配（画面几乎一样），
-  但 Einit_min_tri_angle=16E 对纯旋转拍摄过严，建不出三角化。据此在
-  Einfinisplat_v2/run_colmap_sfm.pyE 加了 ETRI_ANGLE_FALLBACKE（16→8→4→2 逐个降档，
+  但 `init_min_tri_angle=16` 对纯旋转拍摄过严，建不出三角化。据此在
+  `infinisplat_v2/run_colmap_sfm.py` 加了 `TRI_ANGLE_FALLBACK`（16→8→4→2 逐个降档，
   取注册帧最多的模型，不降档时行为与旧版完全一致）。
 - ⚠️ **case34 中位夹角 4.90° 却 SfM 注册成功**，说明「夹角小」是必要非充分条件；
   不能只凭夹角预测 SfM 会不会失败。case31 基线比 0.420（唯一 <1，相机几乎不动、
@@ -850,18 +850,18 @@ Ex86_64-conda-linux-gnu-gcc/g++E（系统无 gcc，sudo 要密码装不了）、
 
 ### 附：SfM npz 与 images 目录的视角顺序核对（保住 s1_sfm 那列的前提）
 
-E11a_convert_sfm_cameras.pyE 按 Ecameras.npzE 的 EnamesE 写位姿。若 npz 顺序与
-Eimages/E 自然序不一致，s1_sfm 会把位姿套到错误的图上，整列数字作废。逐例核对（37 个目录）：
+`11a_convert_sfm_cameras.py` 按 `cameras.npz` 的 `names` 写位姿。若 npz 顺序与
+`images/` 自然序不一致，s1_sfm 会把位姿套到错误的图上，整列数字作废。逐例核对（37 个目录）：
 
 | 结果 | 数量 | 说明 |
 |---|---|---|
-| 无 Ecameras.npzE | 3 | 不属于 34 例 benchmark 范围 |
-| 顺序**完全一致** | 32 | Enpz names == images 自然序E |
+| 无 `cameras.npz` | 3 | 不属于 34 例 benchmark 范围 |
+| 顺序**完全一致** | 32 | `npz names == images 自然序` |
 | 顺序不同 | 2 | **均为单调子集，只缺帧不乱序** |
-| 名字不在 Eimages/E 里 | 0 | — |
+| 名字不在 `images/` 里 | 0 | — |
 
-两个「顺序不同」的 case 展开：case14 的 sfm→dir 位置 E[0,1,2,3,4,5,6,8,9]E（注册 9/10，
-缺第 7 帧）、case6 为 E[0,4]E（注册 2/10）。两者都严格递增，与「只注册了部分帧」的
+两个「顺序不同」的 case 展开：case14 的 sfm→dir 位置 `[0,1,2,3,4,5,6,8,9]`（注册 9/10，
+缺第 7 帧）、case6 为 `[0,4]`（注册 2/10）。两者都严格递增，与「只注册了部分帧」的
 预期一致，**不是排列错乱**。这同时也独立复现了 s1_sfm 缺位两例的注册数（9/10、2/10）。
 
 ## 2026-11-30 · 环境、静态审计、数据适配
@@ -870,10 +870,10 @@ Eimages/E 自然序不一致，s1_sfm 会把位姿套到错误的图上，整列
 
 | 项 | 官方目标 | 本机实测 | 影响 |
 |---|---|---|---|
-| Python | 3.12 | 3.11（clone EzipsplatE env） | 无 API 差异 |
-| torch | 2.10.0+cu130 | 2.8.0+cu128 | 未触发 EcompileE/新 API |
-| gsplat | QitaoZhao fork 源码 | 1.5.3（PyPI） | Erender_modeE/Erasterize_modeE/Esh_degree=NoneE 均在，无需改装 |
-| spconv | 官方 requirements **未写** | 2.3.8（Espconv-cu126E，无 cu128 轮子） | 仅 import 与关闭态；xCPE 默认关闭（EPTV3_SPCONV_ALGO=nativeE） |
+| Python | 3.12 | 3.11（clone `zipsplat` env） | 无 API 差异 |
+| torch | 2.10.0+cu130 | 2.8.0+cu128 | 未触发 `compile`/新 API |
+| gsplat | QitaoZhao fork 源码 | 1.5.3（PyPI） | `render_mode`/`rasterize_mode`/`sh_degree=None` 均在，无需改装 |
+| spconv | 官方 requirements **未写** | 2.3.8（`spconv-cu126`，无 cu128 轮子） | 仅 import 与关闭态；xCPE 默认关闭（`PTV3_SPCONV_ALGO=native`） |
 | GPU | B200（训练） | 3090 24 GB，driver 595.95 / CUDA 13.2 | 只跑推理 |
 
 > 版本差意味着本机 PSNR **不能**直接与论文表 1 对表；本目录用于验证链路与架构认知，
@@ -881,55 +881,55 @@ Eimages/E 自然序不一致，s1_sfm 会把位姿套到错误的图上，整列
 
 ### 官方 requirements 漏项（实测撞到）
 
-1. EspconvE —— Esrc/model/ptv3/ptv3.py:14E 是硬 Eimport spconv.pytorchE，缺了连
-   Esrc.model.stage2E 都导入不了（E00a_setup_env.shE 自检第一步就挂）。
-2. EpyyamlE / EplyfileE —— 代码实际用到但不在 requirements 里。
+1. `spconv` —— `src/model/ptv3/ptv3.py:14` 是硬 `import spconv.pytorch`，缺了连
+   `src.model.stage2` 都导入不了（`00a_setup_env.sh` 自检第一步就挂）。
+2. `pyyaml` / `plyfile` —— 代码实际用到但不在 requirements 里。
 
-两条已写进 E00a_setup_env.shE / E00_setup_env.shE。
+两条已写进 `00a_setup_env.sh` / `00_setup_env.sh`。
 
-### 静态审计（E04_audit_repro.pyE，30 项全过）
+### 静态审计（`04_audit_repro.py`，30 项全过）
 
 把论文与调研笔记里的关键数字逐条对回官方 yaml / 源码，主要结论：
 
-- patch 4 / 每 patch 4 高斯 → 每视角 E56×56×4 = 12,544E；6v/12v/24v = 75,264 / 150,528 / 301,056
+- patch 4 / 每 patch 4 高斯 → 每视角 `56×56×4 = 12,544`；6v/12v/24v = 75,264 / 150,528 / 301,056
   （与论文表 1 的 75K / 151K / 301K 一致）；剪枝预算 10,368/视角 → 62,208 ≈ 「62K」。
-- Escale_bias = -5.5137 = -6.9 + ln 4E，Escale_max = -1.2E，Eopacity_bias = 4.0E，Emax_dist = 500E。
-- Stage 2：窗口 Enetwork.patch_size = 8E（但代码 Edefault_confE 写 **1024**，读源码不读 yaml 必踩）；
-  Eattn_channels=256 / num_heads=16E → head dim **16**（不是论文 A.1 那句 64）；体素 384³；ε=0.15。
-- 误差图渲染 Ewith_grad=False, render_mode="RGB+ED"E，同 step 另开一次可微渲染（双渲染）。
-- 官方数据集按 Emax|t|E 归一化位姿（Edataset_utils.py:188E）→ 位姿-free 的自有数据必须绕过，
-  这正是 Eext_dataset.pyE 存在的理由。
+- `scale_bias = -5.5137 = -6.9 + ln 4`，`scale_max = -1.2`，`opacity_bias = 4.0`，`max_dist = 500`。
+- Stage 2：窗口 `network.patch_size = 8`（但代码 `default_conf` 写 **1024**，读源码不读 yaml 必踩）；
+  `attn_channels=256 / num_heads=16` → head dim **16**（不是论文 A.1 那句 64）；体素 384³；ε=0.15。
+- 误差图渲染 `with_grad=False, render_mode="RGB+ED"`，同 step 另开一次可微渲染（双渲染）。
+- 官方数据集按 `max|t|` 归一化位姿（`dataset_utils.py:188`）→ 位姿-free 的自有数据必须绕过，
+  这正是 `ext_dataset.py` 存在的理由。
 
 #### 一处数字纠错：每高斯 23 维，不是 27 维
 
 调研笔记 §3.1 写「SH degree 1 → 16 维」「每高斯 27 维 = 1+2+16+3+4+1」。源码：
-Ecolor_dim = 3 * (sh_degree + 1) ** 2E（Estage1.pyE），degree 1 → 每通道 4 系数 × 3 通道 = **12**，
+`color_dim = 3 * (sh_degree + 1) ** 2`（`stage1.py`），degree 1 → 每通道 4 系数 × 3 通道 = **12**，
 每高斯 = 1(深度) + 2(偏移) + 12(颜色) + 3(尺度) + 4(四元数) + 1(不透明度) = **23**。
-E05_inspect_ckpt.pyE 的高斯头维度断言按 23 写，跑权重时会再复核一次。
+`05_inspect_ckpt.py` 的高斯头维度断言按 23 写，跑权重时会再复核一次。
 
-### 数据适配自检（E06_selftest_dataset.pyE，12 条全过）
+### 数据适配自检（`06_selftest_dataset.py`，12 条全过）
 
-用随机小图验证 EPoseFreeDatasetE 的契约：先 context 后 target 的拼接顺序、占位单位位姿、
+用随机小图验证 `PoseFreeDataset` 的契约：先 context 后 target 的拼接顺序、占位单位位姿、
 自然序（frame2 在 frame10 前）、视角数超限报错。改适配层后先跑它，不用上 GPU。
 
 ### 权重下载
 
-- Ehuggingface.coE 本机直连 **000**（不通）；Ehf-mirror.comE 通，但单连接 ~0.5 MB/s。
-- Efinesplat_224res.ptE = 5,634,106,639 B（5.63 GB，Efull_stateE，含 DA3-Giant + Stage 1 + Stage 2）。
-- 改用 E01a_hf_chunk_download.py --workers 20 --chunk-mb 16E：起始 ~1.5 MB/s，末段 ~3.5 MB/s，
+- `huggingface.co` 本机直连 **000**（不通）；`hf-mirror.com` 通，但单连接 ~0.5 MB/s。
+- `finesplat_224res.pt` = 5,634,106,639 B（5.63 GB，`full_state`，含 DA3-Giant + Stage 1 + Stage 2）。
+- 改用 `01a_hf_chunk_download.py --workers 20 --chunk-mb 16`：起始 ~1.5 MB/s，末段 ~3.5 MB/s，
   5.63 GB 一次拉完，可断点续传。单连接 0.5 MB/s 要 3 小时，这么拉是十几到几十分钟量级。
-- 镜像踩坑：EContent-LengthE 在 307 那一跳是重定向桩的短长度（README.md 报 238 / 真值 1455），
-  真值在 EX-Linked-SizeE；ERange: bytes=0-0E 在小文件上会退回 200 整份返回。
+- 镜像踩坑：`Content-Length` 在 307 那一跳是重定向桩的短长度（README.md 报 238 / 真值 1455），
+  真值在 `X-Linked-Size`；`Range: bytes=0-0` 在小文件上会退回 200 整份返回。
 
 ### 单场景推理 / 剪枝 / 留出视角（实测）
 
-数据同一段：Eda3_portrait_batch_v2/3a8b3cc7…/imagesE（218 帧，224² 中心方裁 + Lanczos，
-Escene_scale=1.0E）；权重 Efinesplat_224res.ptE（EMA / Efull_stateE，step 10000）；
-位姿全部来自 DA3-Giant（位姿-free，Ecamera_mode=pred_pose_pred_intrE）。
-A 与 B 的 Econtext c2wE 在 Ecameras.jsonE 里**逐位相同**，差别只在 target 与后处理。
+数据同一段：`da3_portrait_batch_v2/3a8b3cc7…/images`（218 帧，224² 中心方裁 + Lanczos，
+`scene_scale=1.0`）；权重 `finesplat_224res.pt`（EMA / `full_state`，step 10000）；
+位姿全部来自 DA3-Giant（位姿-free，`camera_mode=pred_pose_pred_intr`）。
+A 与 B 的 `context c2w` 在 `cameras.json` 里**逐位相同**，差别只在 target 与后处理。
 
-口径：Esummary.csvE / Emetrics.jsonE 的列序是 **psnr, lpips, ssim**；日志那行 EAverage: 26.787,…E
-没有表头，按 Epsnr,ssim,lpipsE 读就会把 0.895 当成 LPIPS。下表统一 PSNR↑ / SSIM↑ / LPIPS↓。
+口径：`summary.csv` / `metrics.json` 的列序是 **psnr, lpips, ssim**；日志那行 `Average: 26.787,…`
+没有表头，按 `psnr,ssim,lpips` 读就会把 0.895 当成 LPIPS。下表统一 PSNR↑ / SSIM↑ / LPIPS↓。
 
 | 组 | target | 高斯数 | PSNR↑ | SSIM↑ | LPIPS↓ | WALL | 峰值 RSS |
 |---|---|---|---|---|---|---|---|
@@ -939,14 +939,14 @@ A 与 B 的 Econtext c2wE 在 Ecameras.jsonE 里**逐位相同**，差别只在 
 | B′ B + 剪枝 | 同上 | 62,208 | 21.997 | 0.7752 | 0.2148 | 17.65 s | 6.24 GiB |
 | B″ B + EPA（200 步） | 同上 | 75,264 | 23.825 | 0.8104 | 0.2012 | 24.27 s | 6.24 GiB |
 
-- EWALLE 是 E/usr/bin/timeE 的整进程时间，含 Python 启动 + 5.63 GB 权重加载；峰值 RSS 同理，
+- `WALL` 是 `/usr/bin/time` 的整进程时间，含 Python 启动 + 5.63 GB 权重加载；峰值 RSS 同理，
   大头是权重而不是高斯，**不能当显存/算力占用读**。单次测量，没做 warm-up 与多次取中位。
-- 复现性：A / A′ / B 各重跑一次，指标**逐位相同**（E26.7871150970459E / E26.721797943115234E /
-  E21.998279571533203E）——推理确定性（bf16、无 dropout、EPA 关）够了，可以直接当回归基线。
-- PLY 7.5 MB（75,264 高斯，23 维/高斯）；Egs_count.jsonE =
-  E{"num_gaussians": 62208, "num_gaussians_unpruned": 75264, "mode": "contribution", "level": 10368}E。
-- Stage 2 只吃 context 的 token：Eflat PTv3 (token): 18816 points/sceneE（E6×3136E），
-  Eattention window 8, 4 step(s)E，另有 Etokens visible in 2.67 views on averageE ——
+- 复现性：A / A′ / B 各重跑一次，指标**逐位相同**（`26.7871150970459` / `26.721797943115234` /
+  `21.998279571533203`）——推理确定性（bf16、无 dropout、EPA 关）够了，可以直接当回归基线。
+- PLY 7.5 MB（75,264 高斯，23 维/高斯）；`gs_count.json` =
+  `{"num_gaussians": 62208, "num_gaussians_unpruned": 75264, "mode": "contribution", "level": 10368}`。
+- Stage 2 只吃 context 的 token：`flat PTv3 (token): 18816 points/scene`（`6×3136`），
+  `attention window 8, 4 step(s)`，另有 `tokens visible in 2.67 views on average` ——
   6 个视角的可见重叠本来就很稀，这是下面留出视角掉分的前提。
 
 #### 这张表能得出的三件事
@@ -961,7 +961,7 @@ A 与 B 的 Econtext c2wE 在 Ecameras.jsonE 里**逐位相同**，差别只在 
 
 #### 逐视角：一个孤立失败点
 
-B 的 8 个 target。列标题是 Emetrics.jsonE 里的 EviewE 序号，括号内是该 target 在原序列的帧号：
+B 的 8 个 target。列标题是 `metrics.json` 里的 `view` 序号，括号内是该 target 在原序列的帧号：
 
 | view（原帧） | 6 (1) | 7 (31) | 8 (61) | 9 (91) | 10 (123) | 11 (153) | 12 (183) | 13 (216) |
 |---|---|---|---|---|---|---|---|---|
@@ -971,12 +971,12 @@ B 的 8 个 target。列标题是 Emetrics.jsonE 里的 EviewE 序号，括号�
 
 - 去掉 view 8：B 均值 23.26，B″ 均值 25.04 —— 8 个视角里 1 个坏点就吃掉 1.3 dB。
 - view 8（frame 61）的现象：渲染相对 target 整体**偏小且上移**，左侧背景大面积黑色涂抹，
-  头部几乎不可辨；该视角预测相机 E|C| = 1.163E 是 target 组第二远（组内 0.54–1.19），
+  头部几乎不可辨；该视角预测相机 `|C| = 1.163` 是 target 组第二远（组内 0.54–1.19），
   与前一 target 朝向差 59.5°。EPA 只把它抬到 15.30，且 LPIPS 反向变差（0.406 → 0.512，
   PSNR 变好但更「歪」）。**判为预测位姿/尺度误差为主，叠加背光与暗背景；没有 GT 相机，
   未定位到单一原因**，也不写成「覆盖不足」—— 那个方向上没有证据。
 - 其余 7 个 target 上 EPA 增益 +0.4～+3.9 dB（中位 +1.6），说明「错位/重影」主要是位姿配准问题，与
-  ENOTES.mdE §5 的判据一致（错位 = 位姿；糊但不偏 = 尺度/数量）。
+  `NOTES.md` §5 的判据一致（错位 = 位姿；糊但不偏 = 尺度/数量）。
 
 #### 视角数扩展（自一致，224²，同一 218 帧采集）
 
@@ -986,35 +986,35 @@ B 的 8 个 target。列标题是 Emetrics.jsonE 里的 EviewE 序号，括号�
 | 12 | 150,528 | 124,416 | 37,632 | 4.79 | **28.547** | 0.9219 | 0.0879 | 28.502 | 20.93 s |
 | 24 | 301,056 | 248,832 | 75,264 | 9.13 | 27.563 | 0.9084 | 0.0874 | 27.551 | 24.58 s |
 
-- 三档的高斯数与剪枝后数目（62,208 / 124,416 / 248,832）与 E04_audit_repro.pyE 由配置推导的
-  75,264 / 150,528 / 301,056、E10368×VE **逐项吻合** —— 审计脚本的算术在真跑上闭环，
+- 三档的高斯数与剪枝后数目（62,208 / 124,416 / 248,832）与 `04_audit_repro.py` 由配置推导的
+  75,264 / 150,528 / 301,056、`10368×V` **逐项吻合** —— 审计脚本的算术在真跑上闭环，
   论文表 1 的 75K/151K/301K 也落在同一量级（数字不可比：数据、分辨率、库版本都不同）。
 - 6→12 有实质提升（+1.76 dB），12→24 回落 0.98 dB，LPIPS 却持平（0.0879→0.0874）。
   这是**自一致**指标，视角越密理论上只会更好；回落更像 DA3 的位姿一致性在 24 视角下变差
-  （Etokens visibleE 2.67→4.79→9.13，说明视角挤在一起、基线变小，三角化条件变差），
+  （`tokens visible` 2.67→4.79→9.13，说明视角挤在一起、基线变小，三角化条件变差），
   不是模型容量问题。**没有 GT 位姿，此处不定论**，要判必须换 GT 位姿数据重跑。
 - 耗时近似随视角线性（19.5 / 20.9 / 24.6 s），峰值 RSS 不变（6.24 GiB，权重主导）。
 
-#### 相机轨迹内插重渲（E07_render_path.pyE）
+#### 相机轨迹内插重渲（`07_render_path.py`）
 
 把 6 个 context 相机串成闭环（位置 Catmull-Rom + 朝向逐段 SLERP + smoothstep 缓动），
 在段间插出 144 帧、按 448² 重渲，得到一段 6 秒环视视频。
 
 | 项 | 值 |
 |---|---|
-| 输出 | E~/output/finesplat_results/portrait6v/orbit/orbit.mp4E（144 帧 / 24 fps / 448² / 6.0 MB）+ Eframes/*.pngE |
-| 每段帧数 | 24（E--frames-per-segE），段内第 0 帧正好落在 context 机位上 |
+| 输出 | `~/output/finesplat_results/portrait6v/orbit/orbit.mp4`（144 帧 / 24 fps / 448² / 6.0 MB）+ `frames/*.png` |
+| 每段帧数 | 24（`--frames-per-seg`），段内第 0 帧正好落在 context 机位上 |
 | 耗时 | 渲染 144 帧 + 编码，单卡 3090 约 1 分钟量级 |
-| 复用 | 官方 Eply_io.gaussians_from_plyE + EGaussianRenderer.renderE，**没有第二套光栅化** |
+| 复用 | 官方 `ply_io.gaussians_from_ply` + `GaussianRenderer.render`，**没有第二套光栅化** |
 
-- 之所以不需要任何 Sim(3) 换算：Esrc/utils/ply_io.pyE 头注释写明 PLY 与 Ecameras.jsonE
+- 之所以不需要任何 Sim(3) 换算：`src/utils/ply_io.py` 头注释写明 PLY 与 `cameras.json`
   **同处归一化场景坐标系**，读回的 GaussianField 与 c2w 天然同帧。
 - 踩到两处必须按官方写法走的地方（都写在脚本注释里）：
-  1. EGaussianRenderer.renderE 的 opacity 要 E(N, D, 1)E，且官方**先过一次 SH 求值**
-     （E_spherical_harmonics(0, dir, opacity)E，把 PLY 里 EC0·coeffE 还原成 EC0·coeffE 再 sigmoid）
-     才会 Esqueeze(-1)E 成 E(N,)E；直接传 E(N,1,1)E 会撞 gsplat 的 Eopacities.shapeE 断言。
-  2. Etorch.tensor([np.float64, ...])E 会得到 **float64** 张量 → gsplat 报
-     Eexpected scalar type Float but found DoubleE；内参必须先 Efloat()E。
+  1. `GaussianRenderer.render` 的 opacity 要 `(N, D, 1)`，且官方**先过一次 SH 求值**
+     （`_spherical_harmonics(0, dir, opacity)`，把 PLY 里 `C0·coeff` 还原成 `C0·coeff` 再 sigmoid）
+     才会 `squeeze(-1)` 成 `(N,)`；直接传 `(N,1,1)` 会撞 gsplat 的 `opacities.shape` 断言。
+  2. `torch.tensor([np.float64, ...])` 会得到 **float64** 张量 → gsplat 报
+     `expected scalar type Float but found Double`；内参必须先 `float()`。
 - 口径：这是**已有高斯换机位重渲**，不是新视角生成；448² 只是更高采样（模型拟合在 224²），
   帧数多不代表信息多。抽查各段中点无破洞，侧后视角背景略有涂抹（与 224² 评测量级一致）。
 
@@ -1037,17 +1037,17 @@ B 的 8 个 target。列标题是 Emetrics.jsonE 里的 EviewE 序号，括号�
 
 ## 2026-11-30 · 推理口径消融：Stage-2 步数 × 位姿来源 × EPA
 
-先把「官方到底有几档」对清楚（Esrc/model/stage2.py:752E、Esrc/model/stage1.py:1040E、
-Esrc/model/stage1.py:297-318E）：
+先把「官方到底有几档」对清楚（`src/model/stage2.py:752`、`src/model/stage1.py:1040`、
+`src/model/stage1.py:297-318`）：
 
 | 口径 | 开关 | 性质 |
 |---|---|---|
-| Stage 1 纯前馈 | ESTAGE1_ONLY=1E（空 Stage-2 头，零初始化） | 一次 forward，无迭代 |
-| Stage 2 精修 4 步 | 官方默认（Estage2.num_steps=4E） | **网络内部展开 4 步**：渲 context → 误差图 → PTv3 → token 残差 → 重解码；推理期无梯度 |
-| EPA 200 步 | EPOSE_OPT=1E | **唯一的测试时梯度优化**，但只动 target 位姿，高斯全部 Edetach()E |
-| 位姿给定 | ECAMERA_MODE=gt_pose_gt_intrE + EPOSES_JSONE | 完全跳过 DA3 与归一化 |
+| Stage 1 纯前馈 | `STAGE1_ONLY=1`（空 Stage-2 头，零初始化） | 一次 forward，无迭代 |
+| Stage 2 精修 4 步 | 官方默认（`stage2.num_steps=4`） | **网络内部展开 4 步**：渲 context → 误差图 → PTv3 → token 残差 → 重解码；推理期无梯度 |
+| EPA 200 步 | `POSE_OPT=1` | **唯一的测试时梯度优化**，但只动 target 位姿，高斯全部 `detach()` |
+| 位姿给定 | `CAMERA_MODE=gt_pose_gt_intr` + `POSES_JSON` | 完全跳过 DA3 与归一化 |
 
-复现入口：E09_make_stage1_ckpt.pyE（抽 Stage-1 权重）+ E10_ablation_matrix.shE（一把跑完）。
+复现入口：`09_make_stage1_ckpt.py`（抽 Stage-1 权重）+ `10_ablation_matrix.sh`（一把跑完）。
 
 ### 主表（留出 8 视角 / 6 context / 224² / 权重 step 10000）
 
@@ -1065,7 +1065,7 @@ Esrc/model/stage1.py:297-318E）：
 | D2 | C0 + 2° | 75,264 | 17.897 | 0.5379 | 0.3477 |
 | D5 | C0 + 5° | 75,264 | 16.618 | 0.4575 | 0.4453 |
 
-（EAverageE 行顺序是 psnr,lpips,ssim，上表已按 psnr/ssim/lpips 重排，见 NOTES §6。）
+（`Average` 行顺序是 psnr,lpips,ssim，上表已按 psnr/ssim/lpips 重排，见 NOTES §6。）
 
 ### 五条结论
 
@@ -1076,10 +1076,10 @@ Esrc/model/stage1.py:297-318E）：
    含权重加载），差异在测量噪声内 —— 每步只是 6 次 56×56 context 渲染 + 18.8K 点 PTv3。
    既然免费，默认留着。
 3. **EPA 是唯一有量级收益的开关：+1.83 dB**（21.998 → 23.825，SSIM +0.035），代价 +5.7 s
-   （25.05 s）。但它把 target 图当监督（EMSE(render, target)E），**没有 target 真图就没有这个开关**——
+   （25.05 s）。但它把 target 图当监督（`MSE(render, target)`），**没有 target 真图就没有这个开关**——
    自由视角渲染场景用不了，只能用于「有参考实拍」的对齐或评测。
-4. **给定位姿 ≡ 预测位姿**：把同一次运行导出的 Ecameras.jsonE 回灌成 GT，Ecameras.jsonE
-   的 context/target Ec2wE 与位姿-free 运行**逐位相同**（最大差 0.0），指标也逐位相同
+4. **给定位姿 ≡ 预测位姿**：把同一次运行导出的 `cameras.json` 回灌成 GT，`cameras.json`
+   的 context/target `c2w` 与位姿-free 运行**逐位相同**（最大差 0.0），指标也逐位相同
    （21.998 / 0.7754 / 0.1992）。说明位姿-free 推理链路本身不丢东西，posed 与 unposed 的
    差距**全部来自位姿精度**，不是来自「有没有走 DA3」。
 5. **位姿精度极敏感**：只给 context 加旋转扰动（target 保持），0.5° → −1.61 dB、1° → −3.14、
@@ -1088,8 +1088,8 @@ Esrc/model/stage1.py:297-318E）：
 
 ### 3 视角（产品的真实场景）
 
-官方 Egroup_size=2E 要求视角数为偶数，3 视角直接在 Estage1.py:454E 的 ErearrangeE 里除不尽
-（E(b g v) -> (b g)(v l)E，v=3 无法按 2 分组）。把 Emodel.group_size=1E 打开可以跑通，但已不是
+官方 `group_size=2` 要求视角数为偶数，3 视角直接在 `stage1.py:454` 的 `rearrange` 里除不尽
+（`(b g v) -> (b g)(v l)`，v=3 无法按 2 分组）。把 `model.group_size=1` 打开可以跑通，但已不是
 训练口径，只作内部横比：
 
 | 组 | 配置 | PSNR↑ | SSIM↑ | LPIPS↓ |
@@ -1108,14 +1108,14 @@ Stage-2 增益在 3 视角是 +0.29 dB、EPA +1.87 dB —— 与 6 视角几乎�
 - 扰动只加在 context、只有旋转、只有 4 个幅度；未扫平移扰动，也未做「target 与 context 同时偏」。
 - posed 组会差到第 4 位小数（同配置重跑 21.9945 / 21.9983），EPA 组差到第 6 位（Adam 累加顺序），
   不影响结论；Stage-1/Stage-2 位姿-free 组则逐位可复现。
-- 3 视角组改了 Egroup_sizeE，数字不可与 6 视角表并列。
+- 3 视角组改了 `group_size`，数字不可与 6 视角表并列。
 
 ## 2026-11-30 · 端侧样例 case1：10 图 / 704² / 四模式
 
 换一份**外部真实样例**验证同一套 2×2，而不是只在自己人像采集上跑。
 
-数据：E海思端侧重建拍摄数据v2/case1_nopose_recenteredE，10 张 704×704 PNG（等间隔抽自 30 帧），
-位姿来自端侧旧管线的 Ecase1_nopose_stage1_cameras.jsonE（**不是 GT**，是那套管线的估计值）。
+数据：`海思端侧重建拍摄数据v2/case1_nopose_recentered`，10 张 704×704 PNG（等间隔抽自 30 帧），
+位姿来自端侧旧管线的 `case1_nopose_stage1_cameras.json`（**不是 GT**，是那套管线的估计值）。
 全部走自一致评测（10 张既是 context 也是 target），224²。
 
 | 模式 | 位姿来源 | PSNR↑ | SSIM↑ | LPIPS↓ | 耗时 |
@@ -1125,7 +1125,7 @@ Stage-2 增益在 3 视角是 +0.29 dB、EPA +1.87 dB —— 与 6 视角几乎�
 | Stage-1+2 | DA3 自预测 | **27.818** | **0.9195** | **0.0708** | 19.3 s |
 | Stage-1+2 | 端侧 JSON | 23.805 | 0.8289 | 0.2422 | 18.9 s |
 
-（EAverageE 行列序为 Epsnr, lpips, ssimE，此处已按列名重排。）
+（`Average` 行列序为 `psnr, lpips, ssim`，此处已按列名重排。）
 
 ### 关键读数
 
@@ -1133,12 +1133,12 @@ Stage-2 增益在 3 视角是 +0.29 dB、EPA +1.87 dB —— 与 6 视角几乎�
    10 视角 = 31,360 个 token，误差图能覆盖更多重叠区域；但这只是相关性，未做单变量拆分。
 2. **位姿来源造成 4.01 dB 落差**，且**方向与直觉相反**：给外部位姿反而更差。三个独立证据锁定
    原因不是链路而是位姿精度——
-   - 把 DA3 自己预测的位姿回灌成 EPOSES_JSONE，指标**逐位复原** 27.818470001220703
+   - 把 DA3 自己预测的位姿回灌成 `POSES_JSON`，指标**逐位复原** 27.818470001220703
      （连 LPIPS 0.07080078125 都一样），证明 posed 分支本身无损。
    - 两套相机的 **相对旋转** 平均差 0.38°、单帧最大 1.42°；与上一轮「1° 扰动掉 3.1 dB」的斜率高
      度一致，4 dB 的落差量级对得上。
    - 目检：给位姿的两格在轮廓处出现双影，且双影沿相机基线方向；无位姿两格干净。
-3. **Etokens visibleE 是位姿一致性的廉价体检**：位姿翻转错误时它从 5.7 掉到 1.7，而 PSNR 只掉
+3. **`tokens visible` 是位姿一致性的廉价体检**：位姿翻转错误时它从 5.7 掉到 1.7，而 PSNR 只掉
    11 dB——光看 PSNR 容易误判成"模型不行"。
 
 > ⚠️ **后续修正（见 case2 一节）**：这里第 2 条的因果关系要改口径——**不要拿 PSNR 裁决位姿好坏**。
@@ -1148,16 +1148,16 @@ Stage-2 增益在 3 视角是 +0.29 dB、EPA +1.87 dB —— 与 6 视角几乎�
 
 ### 踩到的坑：OpenGL → OpenCV
 
-端侧 JSON 的 Erotation3x3E 是 **OpenGL 约定的 c2w**（相机 +z 朝后）。我第一版直接拿它当 OpenCV
-用，渲染整体反 180°，得 15.48 dB。判据是 Edot(R[:,2], C/|C|)E：
+端侧 JSON 的 `rotation3x3` 是 **OpenGL 约定的 c2w**（相机 +z 朝后）。我第一版直接拿它当 OpenCV
+用，渲染整体反 180°，得 15.48 dB。判据是 `dot(R[:,2], C/|C|)`：
 
 | 来源 | 点积 | 含义 |
 |---|---|---|
 | 端侧 JSON 原样 | +0.96 ～ +1.00 | +z 背离物体 = OpenGL |
-| FineSplat 官方 Ecameras.jsonE | −0.71 ～ −0.96 | +z 指向物体 = OpenCV |
+| FineSplat 官方 `cameras.json` | −0.71 ～ −0.96 | +z 指向物体 = OpenCV |
 
-仓库里 Esplatanything/36_extract_hisilicon.py:135-137E 早已把变量命名为 Ec2w_glE 并 E@ FLIP_CVE；
-Eda3_human/46_audit_stage1_cameras.py:70-71E 则直接用（它只画位置轨迹，不渲染）。转换脚本已内置
+仓库里 `splatanything/36_extract_hisilicon.py:135-137` 早已把变量命名为 `c2w_gl` 并 `@ FLIP_CV`；
+`da3_human/46_audit_stage1_cameras.py:70-71` 则直接用（它只画位置轨迹，不渲染）。转换脚本已内置
 这个翻转和断言，点积为正会直接退出。
 
 ### 本组边界
@@ -1165,27 +1165,27 @@ Eda3_human/46_audit_stage1_cameras.py:70-71E 则直接用（它只画位置轨�
 - 「有 pose」用的是端侧旧管线估计，**不是真 GT**；所以这组能说明"这份位姿不够准"，不能说明
   "给真 GT 能到多少"。要裁决后者得换 DL3DV/RE10K 这类带真值相机的数据。
 - 自一致口径，不给新视角泛化数字。
-- 单场景、单次；未扫 EKEEP_PER_VIEWE、未跑 EPA（EPA 在自一致下等于直接拟合 target，会虚高）。
+- 单场景、单次；未扫 `KEEP_PER_VIEW`、未跑 EPA（EPA 在自一致下等于直接拟合 target，会虚高）。
 
 ## 2026-11-30 · 端侧样例 case2：真人在格子间，四模式复测（结论部分反转）
 
-同一套 2×2 换到 Ecase2_nopose_recenteredE，用来回答「case1 的现象是不是特例」。答案是：
+同一套 2×2 换到 `case2_nopose_recentered`，用来回答「case1 的现象是不是特例」。答案是：
 **Stage-2 的收益普适（4/4 为正）；「给外部位姿更差」不普适——它是分机位的，而 PSNR 恰好把
 这件事平均掉了。** case2 给外部位姿聚合 +0.42 dB，但那是 6 个机位赢、4 个机位输的结果；
 LPIPS 在两份样例里一致差一倍。所以这组真正的产出是**换裁判**：位姿好坏不能用 PSNR/SSIM 判，
 要用 LPIPS + 逐视角目检 + 锐度。
 
-数据：10 张 704² PNG（同一端侧管线，EsourceIndices 0,3,…,29E），位姿同样来自
-Ecase2_nopose_stage1_cameras.jsonE（**不是 GT**）。自一致评测，224²。
+数据：10 张 704² PNG（同一端侧管线，`sourceIndices 0,3,…,29`），位姿同样来自
+`case2_nopose_stage1_cameras.json`（**不是 GT**）。自一致评测，224²。
 
 一条命令跑完（转换 + 四跑 + 汇总都串好了，产物落在样例自己的目录里）：
 
-EEEbash
+```bash
 CASE_DIR=/mnt/d/dataset/测试数据/海思端侧重建拍摄数据v2/case2_nopose_recentered \
   bash finesplat/13_case_quad.sh
 # → <case>/finesplat/{s1_np,s2_np,s1_p,s2_p}/ + logs/ + quad_summary.{md,csv}
 #   + quad_compare.png（5 行 × 4 视角）+ case2_quad.mp4（同轨迹 2×2）+ zoom_view{0,3,8}.png
-EEE
+```
 
 | 模式 | 位姿来源 | PSNR↑ | SSIM↑ | LPIPS↓ | 耗时 |
 |---|---|---|---|---|---|
@@ -1212,7 +1212,7 @@ EEE
    这比「增益多大」更值得记——增益随场景浮动，符号不浮动。
 2. **PSNR/SSIM 的符号在案例间翻转**：给外部位姿，case1 的 PSNR 掉 **4.01 dB**、case2 反而涨
    **0.42 dB**（SSIM 同向小幅变好）。逐视角拆开看，case2 是 **6 赢 4 输**：v0 +2.49、v1 +0.78、
-   v2 −1.13、v3 −2.96、v4 −1.25、v5 −1.37、v6 +1.95、v7 +1.45、v8 +3.30、v9 +0.96（Ec2_delta.pngE）；
+   v2 −1.13、v3 −2.96、v4 −1.25、v5 −1.37、v6 +1.95、v7 +1.45、v8 +3.30、v9 +0.96（`c2_delta.png`）；
    case1 则是 10/10 全输。**同一个聚合数字下藏着两种相反的机位。**
 3. **LPIPS 的符号不翻**：给外部位姿两份样例都稳定在 **0.23 附近**（case1 0.238/0.242，
    case2 0.232/0.227），无位姿是 **0.07～0.13**。差 2～3 倍。
@@ -1224,8 +1224,8 @@ EEE
    | v0 | 23.33 → **25.83** | 更「锐」但脸被拉歪、右侧背景糊成一片——细节搬了家，PSNR 反而涨 |
    | v3 | 25.11 → 21.53 | 明显碎裂：地面、百叶窗、侧脸被拉成条纹，眼镜几乎化开 |
 
-   证据图：Efinesplat/zoom_view{0,3,8}.pngE（target / 无位姿 / 给位姿 三联放大）、
-   Equad_compare.pngE（5 行 × 4 视角）、Ecase2_quad.mp4E（同轨迹 2×2）。
+   证据图：`finesplat/zoom_view{0,3,8}.png`（target / 无位姿 / 给位姿 三联放大）、
+   `quad_compare.png`（5 行 × 4 视角）、`case2_quad.mp4`（同轨迹 2×2）。
    锐度比（拉普拉斯方差比，渲染/原图，全视角平均）同向下降：
 
      | 锐度比 | case1 | case2 |
@@ -1240,12 +1240,12 @@ EEE
    MSE 上互相抵消（所以 PSNR 稳甚至涨），LPIPS 在 VGG 特征上直接罚它。
 5. **两套位姿的分歧量级在两份样例里几乎相同**，所以「位姿差多少」不是解释 4 dB 的钥匙，
    「哪套自洽于图像」才是。方法：帧间相对旋转差（与全局坐标系无关）+ Umeyama Sim(3) 对齐后看残差。
-   这些数都由 E14_audit_pose_choice.pyE 现算，复现只需给两个 run 目录：
+   这些数都由 `14_audit_pose_choice.py` 现算，复现只需给两个 run 目录：
 
-   EEEbash
+   ```bash
    python finesplat/14_audit_pose_choice.py \
        --run-a <无位姿 run 目录> --run-b <给位姿 run 目录>   # 差值按 b−a 报
-   EEE
+   ```
 
    | 量 | case1 | case2 |
    |---|---|---|
@@ -1258,8 +1258,8 @@ EEE
    注意最后一行：端侧管线的 world frame 与 DA3 差约 180°。**这对渲染无害**（高斯与相机在同一
    坐标系里），但**直接比相机中心差向量会得到 94° 这种无意义的数**——必须先对齐。
    case2 的内参差更大（1.49% vs 0.48%）却仍然不亏，进一步说明「姿态误差大小」不是胜负手。
-6. **控制组照旧通过**：把 DA3 自己导出的 Ecameras.jsonE 回灌 EPOSES_JSONE 跑 posed 分支，   指标**逐位复原** 23.898466110229492 / LPIPS 0.10693359375 / SSIM 0.8101047873497009
-   （Efinesplat/ctl_selfpose/E）。posed 链路本身无损，差异只能来自位姿集合本身。
+6. **控制组照旧通过**：把 DA3 自己导出的 `cameras.json` 回灌 `POSES_JSON` 跑 posed 分支，   指标**逐位复原** 23.898466110229492 / LPIPS 0.10693359375 / SSIM 0.8101047873497009
+   （`finesplat/ctl_selfpose/`）。posed 链路本身无损，差异只能来自位姿集合本身。
 7. **绝对数字不可跨样例比**：case1 是哑光低频的毛绒玩具，case2 是真人 + 百叶窗/键盘/纸箱文字
    的高频细节、大景深、还有厚镜片反光，差 3～4 dB 属场景难度，不是模型退化。跨样例只比
    「同向还是反向」这类趋势。
@@ -1269,12 +1269,12 @@ EEE
 - 同样是**自一致**口径（10 图既 context 又 target），不给新视角泛化；同样没有真 GT 位姿。
 - 想知道「给真 GT 位姿能到多少」，必须换 DL3DV/RE10K 这类带真值相机的数据——两份外部样例
   互相印证不了这件事。
-- 单场景、单次；未扫 EKEEP_PER_VIEWE、未跑 EPA。
+- 单场景、单次；未扫 `KEEP_PER_VIEW`、未跑 EPA。
 - 锐度比只是「糊不糊」的代理（对噪声/对比度也敏感），不能当几何精度的度量；要判几何得靠
   真值深度或独立网格，这两份样例都没有。
 - **以后报位姿对比必须给逐视角**：case2 的 6 赢 4 输说明全视角均值会把两种相反效应平均成
   「差不多」，而 case1 的全输又会让单场景结论显得很硬。样例目录里留了
-  Ezoom_view{0,3,8}.pngE（target / 无位姿 / 给位姿 三联）就是给逐视角复核用的。
+  `zoom_view{0,3,8}.png`（target / 无位姿 / 给位姿 三联）就是给逐视角复核用的。
 
 ## 2026-11-30 · 分辨率不是旋钮：224 已经是官方口径，抬高到 336/448/616 直接崩
 
@@ -1283,20 +1283,20 @@ EEE
 
 ### 事实一：704 是原图，模型从来没见过 704
 
-Ecase2_nopose_recentered/images/*.pngE 是 704×704，但送进网络前走
-Eext_dataset.pyE 的 **Lanczos + 中心方形裁剪到 224×224**（Edata.resize_h/w=224E，
-Eresize_mode=lanczosE，Esquare_crop=trueE）。判据三条，都能自查：
+`case2_nopose_recentered/images/*.png` 是 704×704，但送进网络前走
+`ext_dataset.py` 的 **Lanczos + 中心方形裁剪到 224×224**（`data.resize_h/w=224`，
+`resize_mode=lanczos`，`square_crop=true`）。判据三条，都能自查：
 
-- Es2_np/run_config.yamlE 里 Eresize_h: 224 / resize_w: 224E；
-- 日志 E🔧 camera_mode=... resize=224E，权重名 Efinesplat_224res.ptE；
-- Es2_np/000001_case2/{rendering,target}/*.pngE 实测尺寸就是 E(224, 224)E。
+- `s2_np/run_config.yaml` 里 `resize_h: 224 / resize_w: 224`；
+- 日志 `🔧 camera_mode=... resize=224`，权重名 `finesplat_224res.pt`；
+- `s2_np/000001_case2/{rendering,target}/*.png` 实测尺寸就是 `(224, 224)`。
 
 所以「改成 224」不是改进项，而是**现状**——这一步没有任何可换的余量。
 
-### 事实二：那往上抬呢（同一份 224 权重，只改 ERESIZEE）
+### 事实二：那往上抬呢（同一份 224 权重，只改 `RESIZE`）
 
-用 ESTAGE1_ONLY=1 + STAGE2_STEPS=0E 走纯 Stage-1 出口（补丁见
-Efinesplat/patches/stage2_numsteps0.mdE，4 步零初始化头的数字与之逐位相同，可互相校验）。
+用 `STAGE1_ONLY=1 + STAGE2_STEPS=0` 走纯 Stage-1 出口（补丁见
+`finesplat/patches/stage2_numsteps0.md`，4 步零初始化头的数字与之逐位相同，可互相校验）。
 四个分辨率都取 14 与 4 的公倍数，保证 DA3（patch 14）与 stage1（patch 4）都能整除：
 
 | resize | 每场景高斯 | PSNR | LPIPS | SSIM |
@@ -1311,25 +1311,25 @@ Efinesplat/patches/stage2_numsteps0.mdE，4 步零初始化头的数字与之逐
 
 ### 为什么抬不动：三处硬绑定
 
-1. **高斯尺度先验绑在像素尺度上**：Estage1.pyE 的 Escale_bias=-5.5137E 与 Epatch_size=4E
+1. **高斯尺度先验绑在像素尺度上**：`stage1.py` 的 `scale_bias=-5.5137` 与 `patch_size=4`
    是配套的——一个 4×4 像素块对应多大世界尺度，是 224 训练时学出来的。换分辨率后图像内容
    变了尺度，高斯还是按老先验铺，于是要么糊成一片、要么碎成点。
-2. **DA3 骨干要求边长是 14 的倍数**：E704 = 14 × 50.28E 不是整数，直接 CUDA assert
-   （Estage1.py:225E Epose_regressorE 内部）。所以 704 连位姿都出不来，这也是为什么表里
-   只扫到 616（E14×44E，同时 E4×154E）。
-3. **Stage-2 的网格在构造时和 Eimage_sizeE 绑死**：Eself.side = image_size // patchE，
-   EErrorLifterE 的稀疏采样用 Eself.image_sizeE 做边界。>224 时 E_sample_sparseE 索引越界
-   （Estage2.py:296E 处报 device-side assert，真实越界在它上一行的 gather）。所以
-   ERESIZE=336/448/616E 配 Enum_steps>=1E 是**根本跑不起来**，必须先用 0 步绕开。
+2. **DA3 骨干要求边长是 14 的倍数**：`704 = 14 × 50.28` 不是整数，直接 CUDA assert
+   （`stage1.py:225` `pose_regressor` 内部）。所以 704 连位姿都出不来，这也是为什么表里
+   只扫到 616（`14×44`，同时 `4×154`）。
+3. **Stage-2 的网格在构造时和 `image_size` 绑死**：`self.side = image_size // patch`，
+   `ErrorLifter` 的稀疏采样用 `self.image_size` 做边界。>224 时 `_sample_sparse` 索引越界
+   （`stage2.py:296` 处报 device-side assert，真实越界在它上一行的 gather）。所以
+   `RESIZE=336/448/616` 配 `num_steps>=1` 是**根本跑不起来**，必须先用 0 步绕开。
 
 结论：**换分辨率等于重训**，不是推理期开关。真要 448，得在 448 上微调 Stage-1 的高斯头
-（至少 Escale_biasE 与归一化统计要跟着数据走），而不是改一个 yaml 字段。
+（至少 `scale_bias` 与归一化统计要跟着数据走），而不是改一个 yaml 字段。
 
 ### 顺带查出来的事：自一致口径里 4 dB 是「两路相机不一致」造成的
 
 做 0 步兜底渲染时发现一个反常：同一份高斯（PLY 的 md5 完全相同：
-Ea0891ddb6cebc445abf3a1ae10b76886E），渲出来的图却有 4 dB 差距。追下去是**相机分支**：
-官方 Eout["render"]E 用 target 分支的 Epred_t_c2wE + Epred_t_fxfycxcyE 渲 target 图；
+`a0891ddb6cebc445abf3a1ae10b76886`），渲出来的图却有 4 dB 差距。追下去是**相机分支**：
+官方 `out["render"]` 用 target 分支的 `pred_t_c2w` + `pred_t_fxfycxcy` 渲 target 图；
 而自一致评测里 target 图就是 context 图，context 分支也有一套自己的预测。两套不是同一组数：
 
 | 外参 | 内参 | PSNR | 说明 |
@@ -1339,14 +1339,14 @@ Ea0891ddb6cebc445abf3a1ae10b76886E），渲出来的图却有 4 dB 差距。追�
 | context | target | 23.703 | 只换内参 |
 | **target** | **target** | **23.404** | 官方口径 |
 
-两路预测的实际差异（Ecameras.jsonE 的 EcontextE / EtargetE 两块直接比）：
+两路预测的实际差异（`cameras.json` 的 `context` / `target` 两块直接比）：
 
-- EfxE 215.18 vs 217.68 → 差 **2.50 px（1.16%）**，Ecx/cyE 都是 112.0，完全一致；
+- `fx` 215.18 vs 217.68 → 差 **2.50 px（1.16%）**，`cx/cy` 都是 112.0，完全一致；
 - 旋转平均差 **0.335°**（单帧最大 1.324°），平移差 0.52%（相对相机半径）。
 
 所以这 4.06 dB 的拆分是：**内参 3.30 dB + 外参 0.77 dB**，成因是「同一批图，DA3 在两条
 分支上给出的焦距差 1.16%」。这不是官方 bug——正常用法里 target 是留出视角，本来就该用
-Epred_tE；但在**自一致评测**这个用法下，它意味着任何「模型侧改进」都在和一个 1.16% 的
+`pred_t`；但在**自一致评测**这个用法下，它意味着任何「模型侧改进」都在和一个 1.16% 的
 焦距误差赛跑，量级恰好就是 3～4 dB。这与前面两节「位姿是瓶颈」的结论同向，只是把
 「位姿」细化到了「内参焦距」。
 
@@ -1356,14 +1356,14 @@ Epred_tE；但在**自一致评测**这个用法下，它意味着任何「模�
 把 TT 的渲染图**绕主点缩放 s 倍**再算 PSNR，扫 s。若最佳 s≠1 且曲线在 s 上成尖峰，那这个
 差就是焦距（径向尺度）；若能靠平移救回来，就是位姿偏了。
 
-Efinesplat/15_probe_camera_scale.pyE（边缘复制填充，全图口径，与官方 metrics 可比）：
+`finesplat/15_probe_camera_scale.py`（边缘复制填充，全图口径，与官方 metrics 可比）：
 
 | 组 | s=1.000 | 最佳 s | 最佳处 PSNR | 平移 2 px 对照 |
 |---|---|---|---|---|
 | II（context 内外参） | **27.464** | 1.000 | 27.464 | 19.895（−7.57） |
 | TT（target 内外参） | 23.403 | **0.988** | **26.460（+3.06）** | 19.860（−3.54） |
 
-- 最佳 s = **0.988**，而 Efx_ctx / fx_tgt = 215.18 / 217.68 = 0.9885E —— 两个独立来源对上了。
+- 最佳 s = **0.988**，而 `fx_ctx / fx_tgt = 215.18 / 217.68 = 0.9885` —— 两个独立来源对上了。
 - 曲线是尖峰：0.984→25.98、0.988→26.46、0.992→25.83、1.000→23.40；平移一律更差。
   所以不是「平移错位」，是**渲染整体大了一号**（绕主点外扩 1.2%）。
 - 于是 4.06 dB 拆成 **3.06（焦距）+ 1.00（外参 0.335° 与透视/重采样）**。
@@ -1377,14 +1377,14 @@ Efinesplat/15_probe_camera_scale.pyE（边缘复制填充，全图口径，与�
 - 单场景（case2）、单次、Stage-1 出口、自一致口径、224 评测；没跑 Stage-2（>224 跑不起来）。
 - 表里的 PSNR 是**各自分辨率上**算的，跨行不可严格比（GT 的高频含量不同）。但 6 dB 的落差
   远超口径差异，方向可信。
-- 相机组合那组只在 224 上验过；换分辨率后 Epred_iE 与 Epred_tE 的差是否同量级，未测。
-- 「内参 1.16% → 3.3 dB」是相关性，不是受控实验：真要定量，得固定其余变量只扰动 EfxE。
+- 相机组合那组只在 224 上验过；换分辨率后 `pred_i` 与 `pred_t` 的差是否同量级，未测。
+- 「内参 1.16% → 3.3 dB」是相关性，不是受控实验：真要定量，得固定其余变量只扰动 `fx`。
 
-产物：Ecase2_nopose_recentered/finesplat/res_scan/E
-（Er336_tt / r448_tt / r616_ttE 三档 + Emix_{ii,ti,it,tt}E 四种相机组合；每档含
-Erun_config.yamlE、Emetrics.jsonE、Erendering/E、Etarget/E、Epoint_cloud.plyE）。
-同目录下 Er{224,336,448,616}_s1rawE 是更早一版兜底渲染（EFS_RENDER_MIX=iiE）跑的，已被
-E*_ttE 取代，只作对照留档，**引用数字一律用 E*_ttE**。
+产物：`case2_nopose_recentered/finesplat/res_scan/`
+（`r336_tt / r448_tt / r616_tt` 三档 + `mix_{ii,ti,it,tt}` 四种相机组合；每档含
+`run_config.yaml`、`metrics.json`、`rendering/`、`target/`、`point_cloud.ply`）。
+同目录下 `r{224,336,448,616}_s1raw` 是更早一版兜底渲染（`FS_RENDER_MIX=ii`）跑的，已被
+`*_tt` 取代，只作对照留档，**引用数字一律用 `*_tt`**。
 
 
 ## 2026-11-30 · 更正：给定位姿掉的那 5～6 dB 是**代码 bug**，不是位姿差
@@ -1394,21 +1394,21 @@ case3 −6.5 dB。按「谁的结果更可能错」先查自己的代码，查�
 
 ### 病灶
 
-Esrc/model/stage1.py:131-138E：Ecamera_mode=gt_pose_gt_intrE 直接早退，返回 GT 位姿，
-**E_shared_scene_normalizationE 一步都不执行**。而位姿-free 分支（E_forward_and_normalizeE）
-对 DA3 预测位姿做三步（Estage1.py:236-258E）：
+`src/model/stage1.py:131-138`：`camera_mode=gt_pose_gt_intr` 直接早退，返回 GT 位姿，
+**`_shared_scene_normalization` 一步都不执行**。而位姿-free 分支（`_forward_and_normalize`）
+对 DA3 预测位姿做三步（`stage1.py:236-258`）：
 
 1. 按 context 相机中心的**均值**平移；
 2. 转到「平均 forward / 平均 down / cross」构成的**平均相机系**；
-3. 再除以 Emax|t|E（Escene_scaleE）。
+3. 再除以 `max|t|`（`scene_scale`）。
 
-我在 E11_convert_hisilicon_cameras.pyE 里只补了第 3 步的等价物（Emax|C|E 归一），
-前两步完全没做。端侧 JSON 的原点是**物体中心**（ErecenterOffsetE 已应用），DA3 的原点在
+我在 `11_convert_hisilicon_cameras.py` 里只补了第 3 步的等价物（`max|C|` 归一），
+前两步完全没做。端侧 JSON 的原点是**物体中心**（`recenterOffset` 已应用），DA3 的原点在
 相机阵附近，两者世界朝向还差约 180°——于是模型收到一组训练分布外的绝对相机位置。
 
 ### 症状：不偏，只糊
 
-- E15_probe_camera_scale.pyE 扫缩放：最佳 s=**1.000**（21.65 一点没动），平移 3 px 更差（19.85）；
+- `15_probe_camera_scale.py` 扫缩放：最佳 s=**1.000**（21.65 一点没动），平移 3 px 更差（19.85）；
 - 拉普拉斯方差 0.80×，LPIPS 0.085 → 0.289；
 - 逐视角 PSNR 全体下降 4.6～10.3 dB（不是个别机位），均值 −6.47。
 
@@ -1428,7 +1428,7 @@ Esrc/model/stage1.py:131-138E：Ecamera_mode=gt_pose_gt_intrE 直接早退，返
 
 ### 修复与效果
 
-EPosedDatasetE 直接调用官方 EGeometryBackbone._shared_scene_normalizationE（不重写）。
+`PosedDataset` 直接调用官方 `GeometryBackbone._shared_scene_normalization`（不重写）。
 
 | 例 | s2_np（无位姿） | s2_p 修前 | s2_p 修后 | 修后−修前 | 修后−np |
 |---|---|---|---|---|---|
@@ -1436,7 +1436,7 @@ EPosedDatasetE 直接调用官方 EGeometryBackbone._shared_scene_normalizationE
 | case2 | 23.90 | 24.32 | **29.24** | +4.92 | **+5.34** |
 | case3 | 28.12 | 21.65 | **27.00** | +5.35 | −1.12 |
 
-34 例全量跑完（E16_batch_quad_cases.shE，每例 136 段产物齐备）：
+34 例全量跑完（`16_batch_quad_cases.sh`，每例 136 段产物齐备）：
 
 | 模式 | PSNR | SSIM | LPIPS |
 |---|---|---|---|
@@ -1477,37 +1477,37 @@ EPosedDatasetE 直接调用官方 EGeometryBackbone._shared_scene_normalizationE
 
 ### 数据与自检
 
-- 自有 DA3 场景 55 个全部通过 19 号转换（npz EextrinsicsE 即 w2c 直接存、内参按
+- 自有 DA3 场景 55 个全部通过 19 号转换（npz `extrinsics` 即 w2c 直接存、内参按
   1440/378=1920/504=3.8095 还原到原图分辨率、不做归一化——归一化是数据集/模型侧的活）。
-- 32 帧场景在官方 E_FRAME_DIST_BY_NUM_INPUTSE 下只能进 [2,6,12,24] 桶（32 桶
+- 32 帧场景在官方 `_FRAME_DIST_BY_NUM_INPUTS` 下只能进 [2,6,12,24] 桶（32 桶
   min_required=31+1>32 判不可用），配置生成器自动裁桶。
-- 20 号七段自检全绿；其中 S2 用 06b 与官方 E_shared_scene_normalizationE 做 200 组
+- 20 号七段自检全绿；其中 S2 用 06b 与官方 `_shared_scene_normalization` 做 200 组
   对拍，逐元素差 **0.000e+00**（针对上次 PosedDataset 漏归一化的点名错误）。
-- 用官方 EDynamicInputDataset._get_viewsE 实读转换产物：max|t_ctx|=1、无 NaN、
+- 用官方 `DynamicInputDataset._get_views` 实读转换产物：max|t_ctx|=1、无 NaN、
   224 口径下主点=112、fx≈219。
 
 ### 四轮冒烟（单卡 3090，Stage-1 底座暂用 09 号剥离版）
 
 | 轮次 | 配置 | 结果 |
 |---|---|---|
-| Stage-2-only | 20 步，纯 MSE | ✅ 13.22M trainable、0.65 s/step、ckpt 161MB / 150 tensor / stage2 13.01M（剔 Emodel.*E 属官方设计） |
+| Stage-2-only | 20 步，纯 MSE | ✅ 13.22M trainable、0.65 s/step、ckpt 161MB / 150 tensor / stage2 13.01M（剔 `model.*` 属官方设计） |
 | E2E | 5 步 + grad_ckpt | ✅ 1407.75M trainable（梯度穿透 Stage-1）、**显存顶满 24242/24576 MiB**、123–134 s/step、ckpt 22.5GB / 998 tensor（含 model.pose_regressor 1155.40M） |
-| 感知分支 | E.matE 534MB 就位 | ✅ loss 含 perc 0.32、~1–3.8 s/step、官方口径 perceptual_weight=0.2 |
-| unposed_ratio=1.0 | 5 步，stage2 配置 | ✅ 每步走 DA3 Epred_pose_pred_intrE 联合 pass（train_finesplat.py:406-408 逐步切 camera_mode）、2.0–4.5 s/step、RC=0 |
+| 感知分支 | `.mat` 534MB 就位 | ✅ loss 含 perc 0.32、~1–3.8 s/step、官方口径 perceptual_weight=0.2 |
+| unposed_ratio=1.0 | 5 步，stage2 配置 | ✅ 每步走 DA3 `pred_pose_pred_intr` 联合 pass（train_finesplat.py:406-408 逐步切 camera_mode）、2.0–4.5 s/step、RC=0 |
 
 ### 冒烟里踩到的脚本坑（都已修）
 
-- E${UNPOSED_RATIO:+UNPOSED_RATIO="..."}E 作为命令前缀展开后**不会被 bash 认作赋值**，
-  被当成命令名报 Ecommand not foundE 且 python 没跑——上一轮"通过"是假的，改 EexportE。
-  修复后重跑，确认生成的配置里有 Eunposed_ratio: 1.0E（此前配置文件里根本没这个键）。
-- E.matE 用 Ewget -cE 断点续传时半截文件骗过 E[ -f ]E，改按大小 >500MB 判就绪。
-- e2e 缺 Etrain/stage2_224res.ptE 时 Etorch.loadE 直接 FileNotFoundError，
+- `${UNPOSED_RATIO:+UNPOSED_RATIO="..."}` 作为命令前缀展开后**不会被 bash 认作赋值**，
+  被当成命令名报 `command not found` 且 python 没跑——上一轮"通过"是假的，改 `export`。
+  修复后重跑，确认生成的配置里有 `unposed_ratio: 1.0`（此前配置文件里根本没这个键）。
+- `.mat` 用 `wget -c` 断点续传时半截文件骗过 `[ -f ]`，改按大小 >500MB 判就绪。
+- e2e 缺 `train/stage2_224res.pt` 时 `torch.load` 直接 FileNotFoundError，
   冒烟脚本改为整键置 null 冷启动。
 
 ### 待办（正式训练前）
 
-- Etrain/stage1_224res.ptE（6.15GB）+ Etrain/stage2_224res.ptE（55.65MB）从 hf-mirror
-  下载中（~4MB/s，约 30 分钟）；下完后跑 E20 --require-assetsE 与 E22_train.sh DRY=1E
+- `train/stage1_224res.pt`（6.15GB）+ `train/stage2_224res.pt`（55.65MB）从 hf-mirror
+  下载中（~4MB/s，约 30 分钟）；下完后跑 `20 --require-assets` 与 `22_train.sh DRY=1`
   做开跑前总关。
 - E2E 在 3090 上显存顶满且 ~130 s/step，55 场景正式 e2e 建议只在 H100 跑或减 batch；
   Stage-2-only（0.65 s/step）在 3090 完全可行。

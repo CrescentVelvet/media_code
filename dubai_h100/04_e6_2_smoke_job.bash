@@ -34,8 +34,7 @@ API_KEYS="${E6_2_API_KEYS:-$REPO_2X/src/configs/api_keys.yaml}"
 STEPS="${E6_2_STAGE_STEPS:-60000}"
 DEPTH_W="${E6_2_DEPTH_W:-1000}"
 : "${E6_2_STAGE:?❌ 请设置 E6_2_STAGE=A1|A2|A3|B}（A1 = 全 loss 四源版，旧名 A 已废弃）"
-: "${E6_2_DATA_LIST_A:?❌ 请设置 E6_2_DATA_LIST_A}"
-: "${E6_2_DATA_LIST_B:?❌ 请设置 E6_2_DATA_LIST_B}"
+if [ "$E6_2_STAGE" = "B" ]; then : "${E6_2_DATA_LIST_B:?❌ B 段请设置 E6_2_DATA_LIST_B}"; else : "${E6_2_DATA_LIST_A:?❌ 请设置 E6_2_DATA_LIST_A}"; fi
 export E6_2_E3_CKPT E6_2_DATA_LIST_A E6_2_DATA_LIST_B
 export HISI_B200_EXP448_REPO="$REPO_2X"
 export HISI_B200_ENTRY=depth                 # 13_exp448_train 据此加载 12d 注册器
@@ -52,7 +51,7 @@ case "$E6_2_STAGE" in
        # B 段按起点臂区分（2026-12-25）：B1 = 从 A1 起，B2 = 从 A2 起；目录 / 冒烟产物都带臂后缀
        : "${E6_2_B_FROM:?❌ B 段必须给 E6_2_B_FROM=A1|A2（B1 从 A1 起 = 目录 formal_A1_*，B2 从 A2 起 = formal_A2_*）}"
        INIT="${E6_2_INIT_CKPT:-$(ls -1 "$BASE"/formal_${E6_2_B_FROM}_8gpu_b*/ckpt_formal/ckpt_*.pt 2>/dev/null | sort | tail -1)}" ;;
-    *) die "E6_2_STAGE 只能是 A / A2 / A3 / B（当前 '$E6_2_STAGE'）" ;;
+    *) die "E6_2_STAGE 只能是 A1 / A2 / A3 / B（当前 '$E6_2_STAGE'）" ;;
 esac
 # 臂标签与 B 段专属开关：B1 / B2 都开 V1（渲染侧 xyz detach）；只有 B2（从 A2 起）开颜色列零初始化
 ARM="${E6_2_STAGE}"; TAG="${E6_2_STAGE}"
@@ -168,13 +167,14 @@ NIT=$(echo "$ITERS" | grep -c . || true)
 SPS=""; [ "${NIT:-0}" -gt 0 ] && SPS=$(echo "$ITERS" | awk '{a[NR]=$1} END{print a[int((NR+1)/2)]}')
 MEM=$(awk -F',' 'NF>=2{v=$2; gsub(/[ \t]/,"",v); if (v ~ /^[0-9]+$/ && v+0>m) m=v+0} END{if(m>0) print m}' "$DMON")
 GRAD=$(grep -aoE "ratio=[0-9.e+-]+" "$LOG" | tail -3 | tr '\n' ' ')
+V1OK=$(grep -acE "V1=OK" "$LOG" || true)   # V1 生效证据（B 段；A 段为 0）
 STATUS=fail
 REPO_FP="$(git -C "$REPO_2X" rev-parse --short HEAD 2>/dev/null || echo na)/$(git -C "$REPO_2X" diff 2>/dev/null | sha256sum | cut -c1-16)"
 [ "$RC" = "0" ] && [ "$OOM" = "0" ] && [ "$NAN" = "0" ] && [ -n "$SPS" ] && [ "${LASTSTEP:-0}" -ge "$SMOKE_STEPS" ] && STATUS=ok
 cat > "$OUT/run_status_smoke.txt" <<EOF
 stage=$E6_2_STAGE arm=$ARM v1=${HISI_B200_RENDER_XYZ_DETACH:-0} color_zero=${HISI_B200_COLOR_ZERO_INIT:-0} depth_only=${HISI_B200_DEPTH_ONLY:-0} status=$STATUS job=${SLURM_JOB_ID:-manual} rc=$RC steps=$SMOKE_STEPS
 batch_per_gpu=$BATCH nproc=$NP eff_batch=$((BATCH * NP)) sec_per_step_med=${SPS:-na} peak_mem_mib=${MEM:-na}
-oom=${OOM:-0} nan=${NAN:-0} depth_w=$DEPTH_W lr=$LR warmup=$WARM horizon=$STEPS
+oom=${OOM:-0} nan=${NAN:-0} v1_ok_lines=${V1OK:-0} depth_w=$DEPTH_W lr=$LR warmup=$WARM horizon=$STEPS
 init=$INIT list=$LIST
 last_step=${LASTSTEP:-0} grad_ratio_w1_tail=${GRAD:-na}
 repo_fp=${REPO_FP:-na}

@@ -42,8 +42,7 @@ STEPS="${E6_2_STAGE_STEPS:-60000}"
 DEPTH_W="${E6_2_DEPTH_W:-1000}"
 CKPT_EVERY="${E6_2_CKPT_EVERY:-2000}"
 : "${E6_2_STAGE:?❌ 请设置 E6_2_STAGE=A1|A2|A3|B}（A1 = 全 loss 四源版，旧名 A 已废弃）"
-: "${E6_2_DATA_LIST_A:?❌ 请设置 E6_2_DATA_LIST_A}"
-: "${E6_2_DATA_LIST_B:?❌ 请设置 E6_2_DATA_LIST_B}"
+if [ "$E6_2_STAGE" = "B" ]; then : "${E6_2_DATA_LIST_B:?❌ B 段请设置 E6_2_DATA_LIST_B}"; else : "${E6_2_DATA_LIST_A:?❌ 请设置 E6_2_DATA_LIST_A}"; fi
 export E6_2_E3_CKPT E6_2_DATA_LIST_A E6_2_DATA_LIST_B
 export HISI_B200_EXP448_REPO="$REPO_2X"
 export HISI_B200_ENTRY=depth
@@ -68,7 +67,7 @@ case "$E6_2_STAGE" in
        else
            INIT="$E6_2_INIT_CKPT"
        fi ;;
-    *) die "E6_2_STAGE 只能是 A / A2 / A3 / B（当前 '$E6_2_STAGE'）" ;;
+    *) die "E6_2_STAGE 只能是 A1 / A2 / A3 / B（当前 '$E6_2_STAGE'）" ;;
 esac
 # 臂标签与 B 段专属开关：B1 / B2 都开 V1；只有 B2（从 A2 起）开颜色列零初始化（E6-2 §1.3 / §1.6）
 ARM="${E6_2_STAGE}"; TAG="${E6_2_STAGE}"
@@ -235,7 +234,7 @@ cat "$OUT/run_status_formal.txt"
 
 if [ "$FINISHED" = "1" ] && [ "$RC" = "0" ]; then
     echo "🎉 E6_2_FORMAL_DONE 段 $E6_2_STAGE $(date -Is)"
-    if [ "$E6_2_STAGE" = "A" ]; then
+    if [ "$E6_2_STAGE" = "A1" ]; then
         echo "   下一步（方案 §5 闸门 1）：06 号对 A 段 ckpt 跑 71 号 dist 直方图 + 23 号几何（Hypersim test）；"
         echo "   几何相对起点改善 → 04 号 B 段冒烟，再提 05 号 B 段"
     else
@@ -249,7 +248,8 @@ if [ "${E6_2_AUTO_RESUME:-1}" = "1" ] && [ "$RC" = "0" -o "$RC" = "124" -o "$RC"
         nohup env E6_2_DIRECT=1 E6_2_RESUME=1 DUBAI_MC="$MC" bash "$SELF" > "$OUT/direct_resume_$(date +%Y%m%d_%H%M%S).log" 2>&1 &
         echo "   已 nohup 拉起（pid $!），看 $OUT/direct_resume_*.log"
     else
-        sbatch --export=ALL,E6_2_RESUME=1 "$SELF" || die "自动续提失败 —— 手动：sbatch --export=ALL,E6_2_RESUME=1 $SELF"
+        # ⚠️ 本集群 --export=ALL,VAR=val 混合写法会被 Held（README §4.2）；必须 export 后纯 --export=ALL
+        ( export E6_2_RESUME=1; sbatch --export=ALL "$SELF" ) || die "自动续提失败 —— 手动：export E6_2_RESUME=1 && sbatch --export=ALL $SELF"
     fi
     exit 0
 fi
