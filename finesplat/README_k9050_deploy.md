@@ -25,6 +25,7 @@ B005 ckpt ──98(WSL, 2Xplat)──▶ 8 段 ONNX(≤4 维) ──omg(CANN Kit
 | [96_export_b005_onnx.py](96_export_b005_onnx.py) | WSL | 通用 ONNX 导出 + 与 PyTorch 对拍（omg 上 0 子图落 NPU，仅作对照） |
 | [97_legalize_b005_onnx.py](97_legalize_b005_onnx.py) | WSL | 通用图的 Einsum 等改写 |
 | [98_export_b005_k9050.py](98_export_b005_k9050.py) | WSL | **主导出**：重写前向使张量 ≤4 维，拆 8 段，FP16 安全 Norm/注意力，与 PyTorch 对拍 |
+| [137_export_b005_batch.py](137_export_b005_batch.py) | WSL | GPU 链批量导出：Stage-2 每批 2 视角（5 批）、Stage-3 每批 5 视角（2 批），逐段与整链对拍 |
 | [99_probe_b005_npu.py](99_probe_b005_npu.py) | WSL | 从 98 切最小子图做算子探针（定位 NPU 坏核） |
 | [100_build_b005_device_inputs.py](100_build_b005_device_inputs.py) | WSL | 真实场景 → `bundle/b005/` 测试向量 + 参考输出 |
 | [104_probe_projmat.py](104_probe_projmat.py) | WSL | PRoPE 逐算子探针：整层注意力 / 相机矩阵 / SDPA 拆开上机对拍 |
@@ -32,7 +33,7 @@ B005 ckpt ──98(WSL, 2Xplat)──▶ 8 段 ONNX(≤4 维) ──omg(CANN Kit
 | [106_probe_fa.py](106_probe_fa.py) | WSL | 原生 FlashAttention 探针：三处注意力的真实 q/k/v，多种图案上机对拍（目前均未触发融合） |
 | [107_check_camera_recon.py](107_check_camera_recon.py) | WSL | 相机接入核对：用手机采集目录在 PC 复现预处理并跑 FP32，与手机 scene.ply 逐字段比 cos |
 | [108_render_camera_recon.py](108_render_camera_recon.py) | WSL（gsplat 可用的 env） | 把 107 的 FP32 输出与手机 PLY 渲染成「输入 / FP32 / 手机」对照图 |
-| [101_compile_b005_omc.sh](101_compile_b005_omc.sh) | WSL | 98 导出 → omg 编译 8 段 → 拷进 bundle + 写 manifest.tsv |
+| [101_compile_b005_omc.sh](101_compile_b005_omc.sh) | WSL | 98/137 导出 → omg 编译 → 拷进 bundle + 写 manifest.tsv（GPU+768 默认沿用已有 INT8 DPT） |
 | [102_localize_b005_device.py](102_localize_b005_device.py) | WSL | 用真机各段 dump 逐段定位算错的段 |
 | [103_deploy_b005_hap.ps1](103_deploy_b005_hap.ps1) | Windows | 打 HAP → 装机 → 自动跑基准 → 取日志 / dump |
 
@@ -138,6 +139,7 @@ App 里「B005 基准」按钮等同于 `B005_BENCH`；`PROBE` 目标按 `bundle
 | 44 | **查看器转动卡顿的原因（2026-12-26）**：是「视角移动触发的逐帧 CPU 排序/整理」，不是 GPU 渲染功耗。依据：同一个 B005 场景 147 万高斯，相机静止时查看器表头显示约 400 FPS（静止不排序）；`[VIEWER_CAP_SWITCH]` 在 30 万高斯下 `sort_ms=8.68 render_ms=3.63`——绘制本身很便宜，排序是渲染的 2.4 倍；相机一动查看器就把全部可见高斯按深度重排（6 线程基数排序，`kSortWorkers=6`），134 万可见高斯约为 30 万的 4.5 倍 → 每帧排序 35–40 ms，再加整理，转动时只有 20–25 FPS。**缓解**：① 查看页「工具 → 切换显示密度」降到 30–50 万立刻见效；② App 侧给 B005 场景默认设显示密度上限（如 60 万）或加载时按不透明度剔除——但本场景 alpha>0.05 的高斯仍占 72.8%，剔除收益有限，显示密度上限更有效；③ 排序隔帧/增量排序可再做，收益中等 | APP_VIEWER_SMOKE 日志 |
 | 45 | **约束 44 的更正：卡顿不在 CPU 排序，在拖动时每帧的 GPU 渲染（2026-12-26，`BATCH2_VIEWER_SNAP` + `test_touch` 实测）**。134 万高斯拖动时：`sortMeanMs=9.9 compMeanMs=0.25 drawMeanMs=1.6 renderMeanMs=115.9 → 8.6 FPS`。同事查看器的排序本身已是「异步排序线程 + 拖动不等待 + 转动 >2.5° 才重排」，9 ms 不是瓶颈。GPU 每帧时间随渲染分辨率变化（1008²→116 ms、706²→66 ms、504²→43 ms），**与高斯数量关系不大**（限到 70 万/50 万仍 101/92 ms），`eps2d` 调大也不减少绘制数——说明主要是每像素的固定开销（全屏后处理/合成通道），不是高斯覆盖。**已做**：B005 场景加载后 `viewerSetRenderOptions(mode, scale, 0.1, 1, dragScale=0.5, 3, false)`，拖动时 50% 分辨率（≈23 FPS），松手恢复全分辨率；待用户手持确认。**待查**：`gpuProjMs/gpuCompactMs/gpuDrawMs/gpuPresentMs` 统计均为 0（未启用 GPU 计时），需打开后才能确定是哪一段通道耗时 | APP_VIEWER_SMOKE / BATCH2_VIEWER_SNAP |
 | 46 | **约束 45 的更正：打开 `profile_gpu` 后，GPU 耗时几乎全在绘制高斯的 draw pass（填充率），不是全屏后处理（2026-12-26，`--pb profile_gpu true`）**。134 万高斯拖动 100% 分辨率：`gpuProj 6.6 / compact 5.6 / draw 102.3 / present 4.5 ms`。按 PLY 估算该视角平均每像素被 **~130 层**高斯叠画（quad 总面积 1.35 亿像素），片元着色器每层都做高斯衰减+混合，所以时间随分辨率线性变、不随高斯数量变。**已做（原生层 `gs_renderer.cpp`）**：`isDragActive`（拖动+惯性）期间把 σ×`dragSplatScale`（默认 0.7，面积×0.49，仍按 3σ 截断所以边缘平滑），松手恢复；新增 `viewerSetRenderOptions` 第 9 个参数（napi `argc/argv` 必须同步改成 9，否则 ArkTS 传 9 个参数会直接 SIGSEGV——本次踩坑）。实测整帧：100% 116 ms → 50% 47 ms → 50%+σ0.7 35 ms → **40%+σ0.7 29 ms（35 FPS）**，App 一站式已用 0.4/0.7。再往下收益递减，剩余是排序 ~15 ms 与 134 万实例的顶点固定开销。**沙盒路径**：`aa start --ps inputs` 要用 `/data/storage/el2/base/haps/entry/files/...`（App 内看不到 `/data/app/el2/...`），报告用宿主路径 `cat /data/app/el2/100/base/com.loopgs.b005bench/haps/entry/files/<outDir>/viewer_snap_report.json` 读 | BATCH2_VIEWER_SNAP |
+| 47 | **Stage-2 每批 2 视角、Stage-3 每批 5 视角批量导出（2026-12-27）**：137 号导出 24 个批量段（`g_s2b_*` / `g_s3b_*`），768² OMC 全部 `NPU:1, CPU:0`、最大 19 MiB；PC 逐段与整链对拍 cos≈1，真机输出无 NaN（xyz 0.9961、feature 0.99976、scale 0.99991、rotation 0.99875、opacity 0.99960）。真机 1 次预热 + 2 次计时：**40.36 s**（40.51 / 40.22），Stage-2 NPU 7.14 s（原 7.52）、Stage-3 NPU 7.30 s（原 7.62）、加载 3.04 s、搬运 1.88 s；整链与逐视角基线 40.14 s 基本持平，说明减少 NPU 调用次数只省下约 0.8 s 计算，未改变总耗时，瓶颈仍在 NPU 算子吞吐、GPU 注意力与 CPU 重排。101 号 GPU+768 默认 `B005_SKIP_DPT=1`，沿用已有 INT8 p4/p5；旧 `g_s2v_*` / `g_s3v_*` 会自动从 bundle 清理 | 137 / 101 / App `napi_b005_bench.cpp` |
 
 
 ## 相机接入（拍一段 → B005 重建 → 查看页）

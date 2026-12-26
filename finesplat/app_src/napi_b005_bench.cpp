@@ -58,11 +58,16 @@ struct PartSpec {
     std::vector<Src> inputs;
     std::vector<const char *> outNames;
     bool perView = false;
+    // 批量 NPU 段（Stage-2=2、Stage-3=5）：一次调用处理 batchViews 个视角，共 kViews/batchViews 次。
+    // 与 perView 互斥；0 表示整批/单次。
+    int batchViews = 0;
     // GPU 注意力步（omc 为空）：取 store 里的 q,k,v（[views,C,L] fp32，C=heads·64）→ Vulkan FA2 → ctx（[views,L,C] fp32）
     bool gpu = false;
     int gpuHeads = 0;
     int gpuL = 0;
     int gpuViews = 0;
+    // q/k/v 在 store 中每块已拼好的视角数：1=逐视角 [10,C,Lv]；2=Stage-2 PRoPE [5,C,2Lv]；5=Stage-3 PRoPE [2,C,5Lv]
+    int gpuPack = 1;
     // CPU 高斯解码步（omc 为空）：store["g_raw"]（DPT raw [views,h1²,368] fp32）→ 五元组
     // （像素重排 + tanh/射线/scale/opacity；替代旧 p5 图内的 0213 permute 与 CPU 子图）
     bool dptDecode = false;
@@ -210,15 +215,24 @@ static std::vector<PartSpec> MakeChainGpu(int R) {
    auto bt = [&](const std::string &n, std::vector<Src> in, std::vector<const char *> out) {
        return add(PartSpec{s + n + "_omc.omc", in, out, false});
    };
-   auto gpu = [&](int heads, int L, int views) {
+    auto gpu = [&](int heads, int L, int views, int pack = 1) {
        PartSpec g;
        g.gpu = true;
        g.gpuHeads = heads;
        g.gpuL = L;
        g.gpuViews = views;
+        g.gpuPack = pack;
        g.outNames = {"ctx"};   // srcBytes 按输出名取 store；不填会在 mid 段喂输入时越界（真机 SIGSEGV）
        return add(g);
    };
+    auto bv = [&](int batch, const std::string &n, std::vector<Src> in, std::vector<const char *> out) {
+        PartSpec p;
+        p.omc = s + n + "_omc.omc";
+        p.inputs = std::move(in);
+        p.outNames = std::move(out);
+        p.batchViews = batch;
+        return add(std::move(p));
+    };
    auto sl = [](int part, int out) { return Src{SRC_PREV_SLICE, nullptr, part, out, 10}; };   // 逐视角切片
    auto whole = [](int part, int out) { return Src{SRC_PREV, nullptr, part, out, 1}; };
    // ---- stage1（2 块）：tok → pre0 → [GPU] → mid1（接 GPU）→ end ----
@@ -236,43 +250,45 @@ static std::vector<PartSpec> MakeChainGpu(int R) {
    }
    const int s1 = pv("g_s1_end", {sl(g, 0), sl(xPrev, 3)}, {"x1", "s1"});
    (void)s1;
-    // ---- stage2：4 块（偶 RoPE 逐视角 10 × L2；奇 PRoPE 分组 5 × 2L2）----
-    // NPU 段（g_s2v_*/g_s3v_*）全部是单视角模型，逐视角循环 10 次（README 约束 30：整批段工作区在亮屏一站式流程里放不下）。
-    // q/k/v/x/ctx 在 store 里按 [10 视角, ...] 连续存放；GPU 注意力步的输入按序列分组（PRoPE 块 2 个或 10 个视角拼一条序列），
-    // 输出 ctx 再按视角拆回。相机矩阵 P/P_inv 每视角 16 个 float。
+     // ---- stage2：4 块（偶 RoPE 10 条单视角序列；奇 PRoPE 5 条 2 视角序列）----
+     // NPU 段按 2 视角批量跑（5 批）：偶数 RoPE 块输出 [2,C,L]；奇数 PRoPE 块输出 [1,C,2L]，
+     // 5 批在 store 里拼成 [5,C,2L]，正好是 GPU 的 5 条分组序列（gpuPack=2），不用再重排。
+     // 相机矩阵 P/P_inv 每视角 16 个 float，批量段按连续 2/5 个视角切片。
     const Src PMv = {SRC_STORE, "Pm", -1, -1, 10}, PIMv = {SRC_STORE, "Pim", -1, -1, 10};
    const int x1w = s1;  // x1 整批在 store["x1"]
-    const int pre2 = add(PartSpec{s + "g_s2v_pre0_omc.omc", {sl(x1w, 0), PMv, PIMv}, {"q", "k", "v"}, true});
+     const int pre2 = bv(2, "g_s2b_pre0", {sl(x1w, 0), PMv, PIMv}, {"q", "k", "v"});
    (void)pre2;
-   g = gpu(8, L2 + 4, 10);
+    g = gpu(8, L2 + 4, 10, 1);
        // 每个 Transformer 块 = post 段（上一块注意力的输出变换 + MLP，输出残差 x）→ pre 段（本块 LN + qkv + RoPE/PRoPE）→ GPU 注意力。
     // post 与 pre 分成两个 omc：合并时 post 的输出 x 同时被当作段输出和 pre 的 LayerNorm 输入，真机会被原地改写（x cos 0.35）
-    // 残差 x 的来源（段号, 输出下标）。post 段的输出键按奇偶交替用 xa/xb：逐视角循环里，第 0 个视角会先把本段输出缓冲
-    // 重新分配清零，若输出与「上一段的 x」同名，第 1 个视角起读到的就是这块被清零的缓冲（整批段只跑一次，之前没暴露）
+     // 残差 x 的来源（段号, 输出下标）。post 段的输出键按奇偶交替用 xa/xb：批量循环里第 0 批先分配输出缓冲，
+     // 若输出与「上一段的 x」同名，下一批会读到被重新分配清零的缓冲。
     int xp = x1w, xo = 0;
     for (int i = 1; i < 4; ++i) {
-        const int post = add(PartSpec{s + "g_s2v_post" + std::to_string(i) + "_omc.omc", {sl(g, 0), sl(xp, xo), PMv, PIMv}, {i % 2 == 1 ? "xa" : "xb"}, true});
-        add(PartSpec{s + "g_s2v_pre" + std::to_string(i) + "_omc.omc", {sl(post, 0), PMv, PIMv}, {"q", "k", "v"}, true});
+         const int post = bv(2, "g_s2b_post" + std::to_string(i), {sl(g, 0), sl(xp, xo), PMv, PIMv}, {i % 2 == 1 ? "xa" : "xb"});
+         bv(2, "g_s2b_pre" + std::to_string(i), {sl(post, 0), PMv, PIMv}, {"q", "k", "v"});
         xp = post;
         xo = 0;
-        g = (i % 2 == 1) ? gpu(8, 2 * (L2 + 4), 5) : gpu(8, L2 + 4, 10);
+         g = (i % 2 == 1) ? gpu(8, 2 * (L2 + 4), 5, 2) : gpu(8, L2 + 4, 10, 1);
     }
-    const int x2 = add(PartSpec{s + "g_s2v_end_omc.omc", {sl(g, 0), sl(xp, xo), PMv, PIMv}, {"x2", "s2"}, true});
+    const int x2 = bv(2, "g_s2b_end", {sl(g, 0), sl(xp, xo), PMv, PIMv}, {"x2", "s2"});
     (void)x2;
-   // ---- stage3：8 块（偶 RoPE 逐视角 10 × (L3+4)；奇 PRoPE 整批 1 × 10(L3+4)）----
+   // ---- stage3：8 块（偶 RoPE 10 条单视角序列；奇 PRoPE 1 条 10 视角序列）----
+   // NPU 段按 5 视角批量跑（2 批）：偶数 RoPE 输出 [5,C,L]；奇数 PRoPE 输出 [1,C,5L]，
+   // 两批在 store 里是 [2,C,5L]，GPU 步按通道拼成 1 条 [1,C,10L]（gpuPack=5）。
    const int L3n = L3 + 4;
-    add(PartSpec{s + "g_s3v_pre0_omc.omc", {sl(x2, 0), PMv, PIMv}, {"q", "k", "v"}, true});
-   g = gpu(16, L3n, 10);
+     bv(5, "g_s3b_pre0", {sl(x2, 0), PMv, PIMv}, {"q", "k", "v"});
+    g = gpu(16, L3n, 10, 1);
        xp = x2;
     xo = 0;
     for (int i = 1; i < 8; ++i) {
-        const int post = add(PartSpec{s + "g_s3v_post" + std::to_string(i) + "_omc.omc", {sl(g, 0), sl(xp, xo), PMv, PIMv}, {i % 2 == 1 ? "xa" : "xb"}, true});
-        add(PartSpec{s + "g_s3v_pre" + std::to_string(i) + "_omc.omc", {sl(post, 0), PMv, PIMv}, {"q", "k", "v"}, true});
+         const int post = bv(5, "g_s3b_post" + std::to_string(i), {sl(g, 0), sl(xp, xo), PMv, PIMv}, {i % 2 == 1 ? "xa" : "xb"});
+         bv(5, "g_s3b_pre" + std::to_string(i), {sl(post, 0), PMv, PIMv}, {"q", "k", "v"});
         xp = post;
         xo = 0;
-        g = (i % 2 == 1) ? gpu(16, 10 * L3n, 1) : gpu(16, L3n, 10);
+         g = (i % 2 == 1) ? gpu(16, 10 * L3n, 1, 5) : gpu(16, L3n, 10, 1);
     }
-    const int s3 = add(PartSpec{s + "g_s3v_end_omc.omc", {sl(g, 0), sl(xp, xo), PMv, PIMv}, {"s3"}, true});
+    const int s3 = bv(5, "g_s3b_end", {sl(g, 0), sl(xp, xo), PMv, PIMv}, {"s3"});
     (void)s3;
    // ---- DPT（单视角循环，与 NPU 链相同）----
    const int p4 = add(PartSpec{s + "p4_dpt_a_v1_omc.omc", {sl(x2, 1), sl(s3, 0)}, {"r2out"}, true});  // DPT 单视角模型：输入按视角切片
@@ -862,8 +878,8 @@ void Execute(napi_env env, void *data) {
         OH_LOG_INFO(LOG_APP, "B005 projmats built on CPU: P[0]=%.4f %.4f %.4f %.4f", pm[0], pm[1], pm[2], pm[3]);
     }
 
-    auto srcBytes = [&](const Src &s, int v, size_t bytes, const uint8_t *&p, bool dstF16) -> bool {
-        // 返回第 v 个视角（或整块）的源指针；bytes = 目标 tensor 字节数
+    auto srcBytes = [&](const Src &s, int v, int batch, size_t bytes, const uint8_t *&p, bool dstF16) -> bool {
+        // 返回第 v 个视角/第 v 批（batch 个连续视角）的源指针；bytes = 目标 tensor 字节数
         const std::vector<uint8_t> *buf = nullptr;
         size_t off = 0;
         if (s.type == SRC_STORE) {
@@ -885,13 +901,20 @@ void Execute(napi_env env, void *data) {
         if (s.type == SRC_STORE) srcF16 = storeF16[s.file];
         else if (s.type == SRC_PREV || s.type == SRC_PREV_SLICE) srcF16 = storeF16[chain[s.prevPart].outNames[s.prevOut]];
         const size_t srcEs = srcF16 ? 2u : 4u, dstEs = dstF16 ? 2u : 4u;
-        if (bytes % dstEs != 0) { err = "tensor bytes not multiple of dtype"; return false; }
-        const size_t elems = bytes / dstEs;                       // 本视角（或整块）的元素数
+        if (batch < 1 || bytes % (dstEs * static_cast<size_t>(batch)) != 0) {
+            err = "tensor bytes not multiple of dtype*batch";
+            return false;
+        }
+        const size_t elems = bytes / dstEs;                       // 本次调用（batch 个视角或整块）的元素数
+        const size_t perElems = elems / static_cast<size_t>(batch);  // 单视角元素数
         // SRC_STORE 带 views>1：按视角切（相机矩阵 P/P_inv 是 [V,4,4] 连续存放，第 v 个视角 = 偏移 v·64 字节）
         if (s.type == SRC_FILE_SLICE || s.type == SRC_PREV_SLICE || (s.type == SRC_STORE && s.views > 1)) {
-            if (buf->size() != elems * srcEs * NV) { err = "slice size mismatch store " + std::to_string(buf->size()) + " vs " + std::to_string(elems * srcEs * NV); return false; }
-            off = elems * srcEs * static_cast<size_t>(v);
-        } else if (buf->size() != elems * srcEs) {
+            if (buf->size() != perElems * srcEs * NV) {
+                err = "slice size mismatch store " + std::to_string(buf->size()) + " vs " + std::to_string(perElems * srcEs * NV);
+                return false;
+            }
+            off = perElems * srcEs * static_cast<size_t>(v * batch);
+        } else if (batch != 1 || buf->size() != elems * srcEs) {
             err = "size mismatch: store " + std::to_string(buf->size()) + " vs tensor " + std::to_string(elems * srcEs);
             return false;
         }
@@ -969,11 +992,13 @@ void Execute(napi_env env, void *data) {
                 fa2Raw = rawNow;
                 OH_LOG_INFO(LOG_APP, "B005 Vulkan FA2 ready");
             }
-            // store 里的 q/k/v 来自单视角 NPU 段（g_s2v_*/g_s3v_*），按 [10 视角, C, Lv] 连续存放（FP16 或旧 omc 的 FP32）。
+            // store 里的 q/k/v 来自批量 NPU 段：每块已拼好 gpuPack 个视角（1=逐视角、2=Stage-2 PRoPE、5=Stage-3 PRoPE）。
             // GPU 注意力步按「序列」工作：RoPE 块每序列 1 个视角（Vw=10），PRoPE 块每序列 grp 个视角拼成一条长序列
-            // （stage2 两组视角 Vw=5、stage3 整批 Vw=1），所以输入要先按序列分组重排。
+            // （stage2 两组视角 Vw=5、stage3 整批 Vw=1）。gpuPack==grp 时直接使用，否则把 chunksPerSeq 块按通道拼接。
             const int NVi = static_cast<int>(NV);
             const int grp = NVi / Vw;               // 每条序列包含的视角数
+            const int pack = chain[k].gpuPack;      // store 每块已拼好的视角数
+            if (pack < 1 || grp % pack != 0) { fail("GPU attn: invalid gpuPack"); return false; }
             const size_t Lv = n / C / static_cast<size_t>(grp);   // 单视角 token 数（L 是整条序列的长度 = grp·Lv）
             const size_t nv = n / static_cast<size_t>(grp);         // 单视角的 [C, Lv] 元素数：store 里每个视角占这么多
             const size_t esz = storeF16["q"] ? 2u : 4u;
@@ -995,18 +1020,23 @@ void Execute(napi_env env, void *data) {
                 for (size_t i = 0; i < nv * NV; ++i) { q16[i] = F32ToF16(qp[i]); k16[i] = F32ToF16(kp[i]); v16[i] = F32ToF16(vp[i]); }
                 qs = q16.data(); ks = k16.data(); vs = v16.data();
             }
-            if (grp == 1) {
+            if (pack == grp) {
+                // 每块正好是一条 GPU 序列（RoPE 逐视角 pack=1=grp；Stage-2 PRoPE pack=2=grp），直接拷贝
                 qg.assign(qs, qs + nv * NV); kg.assign(ks, ks + nv * NV); vg.assign(vs, vs + nv * NV);
             } else {
-                // 序列 gi（grp 个视角）：out[gi, c, j·Lv + l] = in[gi·grp + j, c, l]
+                // 序列 gi 由 chunksPerSeq 个存储块拼成（Stage-3 PRoPE：2 块 × 5 视角 → 1 条 10 视角序列）
+                const int chunksPerSeq = grp / pack;
+                const size_t chunkElems = C * static_cast<size_t>(pack) * Lv;
                 qg.resize(n * Vw); kg.resize(n * Vw); vg.resize(n * Vw);
                 for (int gi = 0; gi < Vw; ++gi) {
-                    for (int j = 0; j < grp; ++j) {
-                        const size_t vi = static_cast<size_t>(gi) * grp + j;
+                    for (int j = 0; j < chunksPerSeq; ++j) {
+                        const size_t chunk = static_cast<size_t>(gi) * chunksPerSeq + j;
                         for (size_t c = 0; c < C; ++c) {
-                            std::memcpy(qg.data() + n * gi + c * static_cast<size_t>(L) + static_cast<size_t>(j) * Lv, qs + nv * vi + c * Lv, Lv * sizeof(uint16_t));
-                            std::memcpy(kg.data() + n * gi + c * static_cast<size_t>(L) + static_cast<size_t>(j) * Lv, ks + nv * vi + c * Lv, Lv * sizeof(uint16_t));
-                            std::memcpy(vg.data() + n * gi + c * static_cast<size_t>(L) + static_cast<size_t>(j) * Lv, vs + nv * vi + c * Lv, Lv * sizeof(uint16_t));
+                            const size_t so = chunk * chunkElems + c * static_cast<size_t>(pack) * Lv;
+                            const size_t dofs = n * gi + c * static_cast<size_t>(L) + static_cast<size_t>(j) * pack * Lv;
+                            std::memcpy(qg.data() + dofs, qs + so, static_cast<size_t>(pack) * Lv * sizeof(uint16_t));
+                            std::memcpy(kg.data() + dofs, ks + so, static_cast<size_t>(pack) * Lv * sizeof(uint16_t));
+                            std::memcpy(vg.data() + dofs, vs + so, static_cast<size_t>(pack) * Lv * sizeof(uint16_t));
                         }
                     }
                 }
@@ -1031,15 +1061,15 @@ void Execute(napi_env env, void *data) {
                 subCopyIn += sub.copy_in_ms; subGpu += sub.gpu_ms; subCopyOut += sub.copy_out_ms;
                 gpuMs += ms;
             }
-            // ctx：GPU 的每条序列 [C, grp·Lv]（通道优先）→ store 的 [10 视角, Lv, C]（token 优先，逐视角连续）。
-            // 序列内第 l 个 token 属于视角 gi·grp + l/Lv
-            store["ctx"].assign(nv * NV * 2, 0);
+            // ctx：GPU 的每条序列 [C, grp·Lv]（通道优先）→ store 的 [Vw, grp·Lv, C]（token 优先，按序列连续）。
+            // RoPE 块 = [10, Lv, C]；Stage-2 PRoPE = [5, 2Lv, C]；Stage-3 PRoPE = [1, 10Lv, C]。
+            // 下一段批量 post 按 batch 切片：Stage-2 取 [b:b+1]；Stage-3 取前/后 5Lv 个 token。
+            store["ctx"].assign(n * Vw * 2, 0);
             storeF16["ctx"] = true;
             uint16_t *ctxp = reinterpret_cast<uint16_t *>(store["ctx"].data());
             for (int gi = 0; gi < Vw; ++gi) {
                 for (size_t l = 0; l < L; ++l) {
-                    const size_t vi = static_cast<size_t>(gi) * grp + l / Lv;
-                    uint16_t *dst = ctxp + nv * vi + (l % Lv) * C;
+                    uint16_t *dst = ctxp + n * gi + l * C;
                     for (size_t c = 0; c < C; ++c) dst[c] = c16[n * gi + c * L + l];
                 }
             }
@@ -1106,18 +1136,20 @@ void Execute(napi_env env, void *data) {
         }
         // 输出缓冲在第 0 次输入拷贝之后再分配（见循环内）：GPU 链的 mid 段输入与输出同名（都是 x），
         // 先 assign 清零会把还没喂进去的输入抹掉（真机实测 p10 in[1] 全 0 → post 算错，cos 0.40）
-        const int reps = chain[k].perView ? kViews : 1;
+        const int batch = chain[k].batchViews > 0 ? chain[k].batchViews : 1;
+        const int reps = chain[k].perView ? kViews : (chain[k].batchViews > 0 ? kViews / chain[k].batchViews : 1);
+        if (kViews % batch != 0) { fail("batchViews must divide kViews"); return false; }
         for (int v = 0; v < reps; ++v) {
             double t0 = MonoNowMs();
             for (size_t i = 0; i < runner.inCount; ++i) {
                 const uint8_t *p = nullptr;
-                if (!srcBytes(chain[k].inputs[i], v, runner.inBytes[i], p, runner.inF16[i])) { fail(err); return false; }
+                if (!srcBytes(chain[k].inputs[i], v, batch, runner.inBytes[i], p, runner.inF16[i])) { fail(err); return false; }
                 MemcpyMt(runner.inPtrs[i], p, runner.inBytes[i]);
             }
             if (v == 0) {
-                // 输出存储：整批 = 一块；逐视角 = V 块拼接（此时输入已拷进 NPU 张量）；按张量实际 dtype 记录
+                // 输出存储：整批 = 一块；逐视角/批量 = reps 块拼接（此时输入已拷进 NPU 张量）；按张量实际 dtype 记录
                 for (size_t i = 0; i < runner.outCount; ++i) {
-                    store[chain[k].outNames[i]].assign(runner.outBytes[i] * (chain[k].perView ? NV : 1), 0);
+                    store[chain[k].outNames[i]].assign(runner.outBytes[i] * static_cast<size_t>(reps), 0);
                     storeF16[chain[k].outNames[i]] = runner.outF16[i];
                 }
             }

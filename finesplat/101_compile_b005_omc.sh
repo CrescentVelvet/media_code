@@ -17,6 +17,7 @@
 #   B005_OMG_ENV       omg 环境脚本，默认 $B005_APP_DIR/tools/omc_toolchain/omg_env.sh
 #   B005_SUFFIX        omc 文件名后缀，默认 _rope / _prope
 #   B005_COMPILE_ATC    1 = 走同事的 atc 入口（--use_origin_format=true），默认 0 = omg 直编；两者图审计一致
+#   B005_SKIP_DPT      GPU 模式 R>=768 默认 1：沿用 bundle 里已有的 INT8 p4/p5，不重导/不覆盖
 set -o pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -25,22 +26,26 @@ export B005_RES="${B005_RES:-256}"
 export B005_VIEWS="${B005_VIEWS:-10}"
 export B005_DISABLE_PROPE="${B005_DISABLE_PROPE:-0}"
 export B005_CPU_PROJMATS="${B005_CPU_PROJMATS:-1}"   # 1 = PRoPE 相机矩阵由 CPU 算（NPU 上算会错），分段 IO 随之变化
+export B005_GPU_ATTN="${B005_GPU_ATTN:-0}"
 B005_ONNX_DIR="${B005_ONNX_DIR:-$HOME/b005_onnx}"
 B005_OMC_DIR="${B005_OMC_DIR:-$HOME/b005_omc_parts}"
 B005_APP_DIR="${B005_APP_DIR:-/mnt/c/code/LoopGS-BA-ondevice-harmonyos}"
 B005_OMG_ENV="${B005_OMG_ENV:-$B005_APP_DIR/tools/omc_toolchain/omg_env.sh}"
 B005_SUFFIX="${B005_SUFFIX:-$([ "$B005_DISABLE_PROPE" = "1" ] && echo _rope || echo _prope)}"
 [ "${B005_GPU_ATTN:-0}" = "1" ] && B005_SUFFIX="${B005_SUFFIX}_gpu"
+B005_SKIP_DPT="${B005_SKIP_DPT:-$([ "${B005_GPU_ATTN:-0}" = "1" ] && [ "${B005_RES:-256}" -ge 768 ] && echo 1 || echo 0)}"
 export TWOXPLAT_REPO="${TWOXPLAT_REPO:-/mnt/c/code/2Xplat}"
 
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
 # ≥384² 时 stage2 拆成 p1a/p1b/p1c（与 98 号一致）
 if [ "${B005_GPU_ATTN:-0}" = "1" ]; then
-  # GPU 注意力模式（98 号 part_specs_gpu）：各段不含注意力，名字带 g_
-  # stage1 2 块、stage2 4 块、stage3 8 块（与 98 号 part_specs_gpu 一致：首块 pre0，中间每块一个 mid，末块 end）
-  PARTS="g_s1_tok g_s1_pre0 g_s1_mid1 g_s1_end g_s2v_pre0 g_s2v_post1 g_s2v_pre1 g_s2v_post2 g_s2v_pre2 g_s2v_post3 g_s2v_pre3 g_s2v_end g_s3v_pre0 g_s3v_post1 g_s3v_pre1 g_s3v_post2 g_s3v_pre2 g_s3v_post3 g_s3v_pre3 g_s3v_post4 g_s3v_pre4 g_s3v_post5 g_s3v_pre5 g_s3v_post6 g_s3v_pre6 g_s3v_post7 g_s3v_pre7 g_s3v_end p4_dpt_a_v1 p5_dpt_b_v1"
-elif [ "${B005_RES:-256}" -ge 384 ]; then PARTS="p0_tok_s1_v1 p1a_s2 p1b_s2 p1c_s2 p1d_s2 p2_s3a p3_s3b p3b_s3c p3c_s3d p4_dpt_a_v1 p5_dpt_b_v1";
-else PARTS="p0_tok_s1_v1 p1_s2 p2_s3a p3_s3b p3b_s3c p3c_s3d p4_dpt_a_v1 p5_dpt_b_v1"; fi
+  # GPU 注意力模式（137 号批量导出）：stage1 单视角；stage2 按 2 视角批量（5 批）；stage3 按 5 视角批量（2 批）
+  G_PARTS="g_s1_tok g_s1_pre0 g_s1_mid1 g_s1_end g_s2b_pre0 g_s2b_post1 g_s2b_pre1 g_s2b_post2 g_s2b_pre2 g_s2b_post3 g_s2b_pre3 g_s2b_end g_s3b_pre0 g_s3b_post1 g_s3b_pre1 g_s3b_post2 g_s3b_pre2 g_s3b_post3 g_s3b_pre3 g_s3b_post4 g_s3b_pre4 g_s3b_post5 g_s3b_pre5 g_s3b_post6 g_s3b_pre6 g_s3b_post7 g_s3b_pre7 g_s3b_end"
+  if [ "${B005_RES:-256}" -ge 768 ]; then DPT_PARTS="p4_dpt_a_v1 p5_dpt_raw_v1"; else DPT_PARTS="p4_dpt_a_v1 p5_dpt_b_v1"; fi
+  PARTS="$G_PARTS $DPT_PARTS"
+  if [ "$B005_SKIP_DPT" = "1" ]; then COMPILE_PARTS="$G_PARTS"; else COMPILE_PARTS="$PARTS"; fi
+elif [ "${B005_RES:-256}" -ge 384 ]; then PARTS="p0_tok_s1_v1 p1a_s2 p1b_s2 p1c_s2 p1d_s2 p2_s3a p3_s3b p3b_s3c p3c_s3d p4_dpt_a_v1 p5_dpt_b_v1"; COMPILE_PARTS="$PARTS";
+else PARTS="p0_tok_s1_v1 p1_s2 p2_s3a p3_s3b p3b_s3c p3c_s3d p4_dpt_a_v1 p5_dpt_b_v1"; COMPILE_PARTS="$PARTS"; fi
 STEM="b005_k9050_v${B005_VIEWS}_r${B005_RES}"
 
 source ~/miniconda3/etc/profile.d/conda.sh
@@ -51,16 +56,26 @@ mkdir -p "$B005_ONNX_DIR" "$B005_OMC_DIR"
 # IO 类型参数必须用 finesplat 环境的 python 算（下面 source omg_env 后 python 会变成 omg 自带环境，没有 onnx）
 PY="$(command -v python)"
 
-# ── 1) 导出 8 段 ONNX（98 号，含与 PyTorch 的对拍）──
+# ── 1) 导出 ONNX（GPU 模式走 137 批量导出；普通模式走 98）──
 if [ "${SKIP_EXPORT:-0}" != "1" ]; then
-  echo "🚀 [101] 98 导出 res=${B005_RES} views=${B005_VIEWS} disable_prope=${B005_DISABLE_PROPE}"
+  echo "🚀 [101] 导出 ONNX res=${B005_RES} views=${B005_VIEWS} gpu_attn=${B005_GPU_ATTN} skip_dpt=${B005_SKIP_DPT}"
   echo "  🏋️ ckpt: $B005_CKPT"
   echo "  💾 onnx: $B005_ONNX_DIR"
-  ( cd "$REPO_DIR" && python "$SCRIPT_DIR/98_export_b005_k9050.py" --res "$B005_RES" --ckpt "$B005_CKPT" \
-      --views "$B005_VIEWS" --out "$B005_ONNX_DIR" ) > "$B005_ONNX_DIR/k9050_r${B005_RES}.log" 2>&1
-  rc=$?
-  grep -nE '^\[98\]|Error|error:|Traceback' "$B005_ONNX_DIR/k9050_r${B005_RES}.log" | grep -v "site-packages/torch/onnx" | tail -40
-  [ $rc -eq 0 ] || { echo "❌ FAILED: 98 导出 rc=$rc，日志 $B005_ONNX_DIR/k9050_r${B005_RES}.log" >&2; exit 1; }
+  if [ "${B005_GPU_ATTN:-0}" = "1" ]; then
+    _skip_dpt_arg=""; [ "$B005_SKIP_DPT" = "1" ] && _skip_dpt_arg="--skip-dpt"
+    ( cd "$REPO_DIR" && B005_GPU_ATTN=1 B005_CPU_PROJMATS="$B005_CPU_PROJMATS" B005_DISABLE_PROPE="$B005_DISABLE_PROPE" \
+        python "$SCRIPT_DIR/137_export_b005_batch.py" --res "$B005_RES" --ckpt "$B005_CKPT" \
+        --views "$B005_VIEWS" --out "$B005_ONNX_DIR" $_skip_dpt_arg ) > "$B005_ONNX_DIR/k9050_r${B005_RES}_batch.log" 2>&1
+    rc=$?
+    _log="$B005_ONNX_DIR/k9050_r${B005_RES}_batch.log"; _tag='^\[137\]'
+  else
+    ( cd "$REPO_DIR" && python "$SCRIPT_DIR/98_export_b005_k9050.py" --res "$B005_RES" --ckpt "$B005_CKPT" \
+        --views "$B005_VIEWS" --out "$B005_ONNX_DIR" ) > "$B005_ONNX_DIR/k9050_r${B005_RES}.log" 2>&1
+    rc=$?
+    _log="$B005_ONNX_DIR/k9050_r${B005_RES}.log"; _tag='^\[98\]'
+  fi
+  grep -nE "${_tag}|Error|error:|Traceback" "$_log" | grep -v "site-packages/torch/onnx" | tail -40
+  [ $rc -eq 0 ] || { echo "❌ FAILED: ONNX 导出 rc=$rc，日志 $_log" >&2; exit 1; }
 fi
 
 # ── 2) omg 编译 8 段（IO 显式 FP32；priority 保持 5，15 会编出坏核）──
@@ -70,7 +85,7 @@ _omg_wrap="${CANN_HOME:-$HOME/Ascend/cann-9.2.0}/omg/tools/tools_omg/omg"
 [ -f "$_omg_wrap" ] && ! grep -q OMG_FORCE_CANN_LOADER "$_omg_wrap" && bash "$SCRIPT_DIR/105_setup_omg_env.sh"
 unset _omg_wrap
 declare -A IO_ARGS
-for n in $PARTS; do
+for n in $COMPILE_PARTS; do
   f="$B005_ONNX_DIR/${STEM}_${n}.onnx"
   [ -f "$f" ] || { echo "❌ ERROR: 缺 ONNX $f" >&2; exit 1; }
   # GPU 链 g_* 段的中间 I/O 用 FP16：768² 下 q/k/v/x 各 47 MB（FP32），加输入近 300 MB ION，真机「Output tensor alloc failed」；
@@ -100,7 +115,7 @@ export PY
   set +e +u
   source "$B005_OMG_ENV" >/dev/null 2>&1
   cd "$B005_OMC_DIR" || exit 1  # omg 会在 cwd 留 kernel_meta_temp_，别污染仓库
-  for n in $PARTS; do
+  for n in $COMPILE_PARTS; do
     f="$B005_ONNX_DIR/${STEM}_${n}.onnx"
     # B005_COMPILE_ONLY：只编译名字匹配（grep -E）的段，其余沿用 B005_OMC_DIR 里已有的 omc（增量编译用）
     if [ -n "${B005_COMPILE_ONLY:-}" ] && ! echo "$n" | grep -Eq "${B005_COMPILE_ONLY}"; then
@@ -137,10 +152,18 @@ MANIFEST="$BUNDLE/manifest.tsv"
 for n in $PARTS; do
   src="$B005_OMC_DIR/${STEM}_${n}_omc${B005_SUFFIX}.omc"
   dst="$BUNDLE/models/${STEM}_${n}_omc.omc"
+  if [ "$B005_SKIP_DPT" = "1" ] && { [ "$n" = "p4_dpt_a_v1" ] || [ "$n" = "p5_dpt_raw_v1" ]; }; then
+    [ -f "$dst" ] || { echo "❌ ERROR: B005_SKIP_DPT=1 但 bundle 缺已有 INT8 $dst" >&2; exit 1; }
+    echo "  ⏭️  models/${STEM}_${n}_omc.omc（沿用已有 INT8，$(stat -c %s "$dst")）"
+    continue
+  fi
   cp "$src" "$dst" || { echo "❌ FAILED: 拷贝 $n" >&2; exit 1; }
   [ "$(stat -c %s "$src")" = "$(stat -c %s "$dst")" ] || { echo "❌ FAILED: 大小不一致 $n" >&2; exit 1; }
   echo "  ✅ models/${STEM}_${n}_omc.omc $(stat -c %s "$dst")"
 done
+if [ "${B005_GPU_ATTN:-0}" = "1" ]; then
+  rm -f "$BUNDLE/models/${STEM}_g_s2v_"*.omc "$BUNDLE/models/${STEM}_g_s3v_"*.omc
+fi
 # manifest 必须在拷贝之后写（字节数取自拷好的文件）；保持原顺序：表头 → 8 段模型 → 其它行（探针/测试向量）
 VER="${STEM}${B005_SUFFIX}_$(date +%m%d%H%M)"
 {

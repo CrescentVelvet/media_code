@@ -908,6 +908,60 @@ class K9050Appearance(nn.Module):
         x = self._sv_post(3, len(self.m.stage3) - 1, x, ctx, P, Pinv)
         return (x[:, self.nreg:],)
 
+    # ---- stage2/3 的批量 NPU 段（stage2 2 视角、stage3 5 视角；GPU 注意力仍按整批/分组做）----
+    # 偶数 RoPE 块本身就是逐视角独立的，B 个视角直接作为 batch 维；奇数 PRoPE 块在 NPU 内把 B 个视角
+    # 拼成一条长序列 [1, B·L, C] 做 QKV 投影与 PRoPE 变换，输出保持序列布局：
+    #   - q/k/v：[1, C, B·L]（stage2 的 5 个 batch 拼起来就是 [5, C, 2L]；stage3 的 2 个 batch 是 [2, C, 5L]）
+    #   - x/ctx：[B, L, C]（post 把 [1, B·L, C] reshape 回 [B, L, C]；GPU ctx 以 [Vw, grp·L, C] 存放）
+    # 这样 NPU 段内不需要做跨 C 与视角的 transpose，App 侧只需按 batch 连续切片。
+    def _b_pre(self, stage, i, x, P, Pinv):
+        blk = (self.m.stage2 if stage == 2 else self.m.stage3)[i]
+        if i % 2 == 1:
+            B, L, C = x.shape
+            xg = x.reshape(1, B * L, C)
+            if stage == 2:
+                return self._attn_pre(blk, xg, 2, True, self._s2_info(P, Pinv))
+            return self._attn_pre(blk, xg, 3, True, {"attn3": self.p3, "P": P, "Pinv": Pinv})
+        return self._attn_pre(blk, x, stage, False, None)
+
+    def _b_post(self, stage, i, x, ctx, P, Pinv):
+        blk = (self.m.stage2 if stage == 2 else self.m.stage3)[i]
+        if i % 2 == 1:
+            B, L, C = x.shape
+            xg = x.reshape(1, B * L, C)
+            if stage == 2:
+                xo = self._attn_post(blk, xg, ctx, self._s2_info(P, Pinv))
+            else:
+                xo = self._attn_post(blk, xg, ctx, {"attn3": self.p3, "P": P, "Pinv": Pinv})
+            return xo.reshape(B, L, C)
+        return self._attn_post(blk, x, ctx, None)
+
+    def g_s2b_pre0(self, x, P, Pinv):
+        return self._b_pre(2, 0, x, P, Pinv)
+
+    def g_s2b_post(self, i):
+        return lambda ctx, x, P, Pinv: (self._b_post(2, i - 1, x, ctx, P, Pinv),)
+
+    def g_s2b_pre(self, i):
+        return lambda x, P, Pinv: self._b_pre(2, i, x, P, Pinv)
+
+    def g_s2b_end(self, ctx, x, P, Pinv):
+        x = self._b_post(2, len(self.m.stage2) - 1, x, ctx, P, Pinv)
+        return self._s2_tail(x)
+
+    def g_s3b_pre0(self, x, P, Pinv):
+        return self._b_pre(3, 0, x, P, Pinv)
+
+    def g_s3b_post(self, i):
+        return lambda ctx, x, P, Pinv: (self._b_post(3, i - 1, x, ctx, P, Pinv),)
+
+    def g_s3b_pre(self, i):
+        return lambda x, P, Pinv: self._b_pre(3, i, x, P, Pinv)
+
+    def g_s3b_end(self, ctx, x, P, Pinv):
+        x = self._b_post(3, len(self.m.stage3) - 1, x, ctx, P, Pinv)
+        return (x[:, self.nreg:],)
+
     def forward(self, image, fxfycxcy, c2w):
         x1, s1 = self.p0_tokenize_stage1(image, fxfycxcy, c2w)
         if CPU_PROJMATS:

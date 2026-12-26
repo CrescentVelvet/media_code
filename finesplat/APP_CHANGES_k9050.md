@@ -97,3 +97,15 @@ hdc file recv /data/local/tmp/x/scene.ply <本地路径>
 | `gs_renderer.cpp`：`g_viewer.dragSplatScale`（默认 0.7）；渲染线程在 `isDragActive` 时 `locSplatScale *= dragSplatScale`；`ViewerSetRenderOptions` 增加 argv[8]，`argc/argv` 8→9；stats JSON 加 `dragSplatScale` | 拖动/惯性期间收缩高斯 σ（面积×0.49）降低填充率；传 9 个参数而 argc 仍为 8 会 SIGSEGV（README 约束 46） |
 | `Index.ets`（BATCH2_VIEWER_SNAP）+ `EntryAbility.ets`：新增 `--ps drag_splat_scale`（`autoDragSplatScale`），传给 `viewerSetRenderOptions` 第 9 参 | 量化不同 σ 缩放的拖动帧率 |
 | `OneStopTab.ets`：删除「加载后切到离加载前相机最近的输入视角」的 `eyeBefore` 块 | 该切换会被随后的默认视角覆盖，表现为重建完成时视角「变过去又变回来」 |
+
+## 9. Stage-2/3 批量 NPU 段（2026-12-27）
+
+| 文件 / 锚点 | 改动 | 原因 |
+|---|---|---|
+| `napi_b005_bench.cpp`：`PartSpec`、`MakeChainGpu` | 新增 `batchViews`、`gpuPack`；Stage-2 改用 `g_s2b_*`（每批 2 视角、5 批），Stage-3 改用 `g_s3b_*`（每批 5 视角、2 批） | 减少 NPU 调用次数与模型加载次数，同时保留原跨视角 GPU 注意力分组 |
+| `napi_b005_bench.cpp`：`srcBytes`、NPU 执行循环 | 输入按 `batchViews` 连续切片，P/P_inv 同批切片；每批输出按 `runner.outBytes * reps` 拼入 store | 批量 OMC 的 batch 维在 App 侧一次喂入多个视角 |
+| `napi_b005_bench.cpp`：GPU 注意力步 | `gpuPack` 记录 store 每块已拼好的视角数；Stage-2 PRoPE（pack=2）直接复用，Stage-3 PRoPE（pack=5）按通道拼成 10 视角长序列；`ctx` 按 `[Vw, L, C]` 存回供下一批 post 切片 | 与 `137_export_b005_batch.py` 的批量输出布局一致 |
+
+验证：768² 24 个批量段全部编译为纯 NPU，PC 逐段/整链 cos≈1；真机 `B005_BENCH_GPU768` 输出无 NaN，
+cos 为 xyz 0.9961 / feature 0.99976 / scale 0.99991 / rotation 0.99875 / opacity 0.99960。
+1 次预热 + 2 次计时均值 40.36 s（Stage-2 NPU 7.14 s、Stage-3 NPU 7.30 s），与逐视角基线 40.14 s 基本持平。
