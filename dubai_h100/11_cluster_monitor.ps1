@@ -26,7 +26,7 @@ $script:stamp = ''
 # 远端脚本：只读查询，输出「块名 + 竖线分隔」的文本，由下面的 PowerShell 解析成表格。
 $remote = @'
 ONCE="__ONCE__"; INTERVAL="__INTERVAL__"; HISTORY="__HISTORY__"; MY="__MY__"
-BASE="${E6_2_BASE:-/data/sata/hq-gsced-sc/hq_gsced_sc_qm54ret4/stage1_e6_2_r0}"
+BASE="${E6_2_BASE:-/share_data/hq-gsced-sc/hq_gsced_sc_qm54ret4/stage1_e6_2_r0}"   # 2026-12-26 起训练输出在共享目录
 SHARE="${SHARE_ROOT:-/share_data/hq-gsced-sc/hq_gsced_sc_qm54ret4}"
 frame() {
   echo "##SUMMARY|$(date -u +%F' '%T) UTC"
@@ -164,9 +164,9 @@ function Show-Frame([string[]]$lines) {
 
     # ── A1 启动器（13 号）状态 ──
     if ($rows.LAUNCH.Count -gt 0) {
-        $aliveLine = $rows.LAUNCH | Where-Object { $_[0] -match '^alive=' } | Select-Object -First 1
-        $alive = if ($aliveLine) { ($aliveLine[0] -replace 'alive=', '') } else { '?' }
-        $last = ($rows.LAUNCH | Where-Object { $_[0] -notmatch '^alive=' } | Select-Object -Last 1) -join ' '
+        # 同样不能过管道（数组的数组会被拆散），直接遍历
+        $alive = '?'; $last = ''
+        foreach ($e in $rows.LAUNCH) { if ($e[0] -match '^alive=') { $alive = $e[0] -replace 'alive=', '' } else { $last = $e -join ' ' } }
         $color = if ($alive -ne '0') { 'Green' } else { 'DarkYellow' }
         Write-Host ("🧪 A1 启动器（13 号）：后台进程 {0} 个   最近状态：{1}" -f $alive, $last) -ForegroundColor $color
     }
@@ -197,8 +197,10 @@ function Show-Frame([string[]]$lines) {
             $filled = [int][math]::Floor($pct * $barLen); $bar = ('#' * $filled) + ('-' * ($barLen - $filled))
             Write-Host ("   {0}" -f $name) -NoNewline -ForegroundColor White
             Write-Host ("  [{0}] {1,5:0.0}%  {2}/{3}" -f $bar, ($pct * 100), $step, $total)
-            $line = "      "
-            if ($start -gt 0 -and $step -gt 50) {
+            $line = "      "; $finished = ("$($t[5])" -match 'finished=1')
+            if ($finished) {
+                $line += ("已完成（{0}）   每步 {1:0.00} s   总耗时 {2}" -f $t[5], (($now - $start) / [math]::Max($step, 1)), (Format-Hours (($now - $start) / 3600.0)))
+            } elseif ($start -gt 0 -and $step -gt 50) {
                 $elapsedH = ($now - $start) / 3600.0
                 $sps = ($now - $start) / $step
                 $remainH = ($total - $step) * $sps / 3600.0
