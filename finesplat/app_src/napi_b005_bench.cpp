@@ -27,7 +27,10 @@
 #include <algorithm>
 #include <cmath>
 #include <ctime>
+#include <deque>
 #include <cstdio>
+#include <functional>
+#include <memory>
 #include <sys/stat.h>
 #include <cstring>
 #include <fstream>
@@ -182,6 +185,164 @@ private:
 
 // 2026-12-24 实测：4 线程并行拷 ION 张量比单线程 memcpy 更慢（搬运 2.6 s → 4.4 s），先退回单线程，线程池代码保留
 static inline void MemcpyMt(void *dst, const void *src, size_t n) { std::memcpy(dst, src, n); }
+
+// NPU/GPU 流水：NNRt 只能由主线程串行调用，Vulkan runner 则由独立线程独占。
+// 主线程在 NPU 跑下一视角/下一组时把已算好的 q/k/v 指针交给这里，GPU 完成后直接写回
+// store["ctx"] 的不重叠切片；依赖该切片的 NPU 段在运行前等待对应 job。
+class AsyncGpuAttentionWorker {
+public:
+    struct Job {
+        size_t C = 0;
+        size_t L = 0;
+        float scale = 0.125f;
+        const uint16_t *q = nullptr;
+        const uint16_t *k = nullptr;
+        const uint16_t *v = nullptr;
+        uint16_t *ctx = nullptr;          // [L, C] FP16，写入调用方预分配的 ctx 切片
+        std::vector<uint16_t> qbuf;       // 仅 Stage-3 PRoPE 拼接时拥有
+        std::vector<uint16_t> kbuf;
+        std::vector<uint16_t> vbuf;
+        size_t resizeHint = 0;            // 当前 GPU 步的 n·Vw·2，用于进入下一阶段时释放大缓冲
+        double ms = 0.0;
+        double copyInMs = 0.0;
+        double gpuMs = 0.0;
+        double copyOutMs = 0.0;
+        bool done = false;
+        bool ok = false;
+        std::string err;
+    };
+    using JobPtr = std::shared_ptr<Job>;
+
+    AsyncGpuAttentionWorker() {
+        thread_ = std::thread([this] { WorkerLoop(); });
+    }
+    ~AsyncGpuAttentionWorker() { Stop(); }
+
+    JobPtr Submit(JobPtr job) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stop_ || !job) return nullptr;
+            queue_.push_back(job);
+        }
+        cv_.notify_one();
+        return job;
+    }
+
+    bool Wait(const JobPtr &job, std::string &err) {
+        std::unique_lock<std::mutex> lk(mu_);
+        doneCv_.wait(lk, [&] { return job->done || stop_; });
+        if (!job->done) { err = "GPU worker stopped"; return false; }
+        err = job->err;
+        return job->ok;
+    }
+
+    bool WaitAll(std::string &err) {
+        std::unique_lock<std::mutex> lk(mu_);
+        doneCv_.wait(lk, [&] { return queue_.empty() && !busy_; });
+        if (!lastErr_.empty()) { err = lastErr_; return false; }
+        return true;
+    }
+
+    void Stop() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stop_) return;
+            stop_ = true;
+        }
+        cv_.notify_all();
+        doneCv_.notify_all();
+        if (thread_.joinable()) thread_.join();
+    }
+
+private:
+    void WorkerLoop() {
+        for (;;) {
+            JobPtr job;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
+                if (stop_) break;
+                job = std::move(queue_.front());
+                queue_.pop_front();
+                busy_ = true;
+            }
+            RunJob(*job);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                job->done = true;
+                busy_ = false;
+                if (!job->ok && lastErr_.empty()) lastErr_ = job->err;
+            }
+            doneCv_.notify_all();
+        }
+        fa2_.Shutdown();
+        ready_ = false;
+    }
+
+    void RunJob(Job &job) {
+        const double wall0 = MonoNowMs();
+        std::string e;
+        const bool shrink = ready_ && job.resizeHint > 0 && job.resizeHint < capHint_;
+        if (shrink) {
+            fa2_.Shutdown();
+            ready_ = false;
+        }
+        if (!ready_) {
+            if (!fa2_.Init(e)) {
+                job.ok = false;
+                job.err = "Vulkan FA2 init: " + e;
+                job.ms = MonoNowMs() - wall0;
+                return;
+            }
+            ready_ = true;
+            capHint_ = job.resizeHint;
+            OH_LOG_INFO(LOG_APP, "B005 Vulkan FA2 ready (pipeline resizeHint=%{public}zu MB)",
+                        capHint_ >> 20);
+        } else if (job.resizeHint > capHint_) {
+            capHint_ = job.resizeHint;
+        }
+        const size_t elems = job.C * job.L;
+        if (tmp_.size() < elems) tmp_.resize(elems);
+        std::vector<const uint16_t *> qp = {job.q};
+        std::vector<const uint16_t *> kp = {job.k};
+        std::vector<const uint16_t *> vp = {job.v};
+        std::vector<uint16_t *> cp = {tmp_.data()};
+        double ms = 0.0;
+        prism_studio::VulkanFlashAttnRunner::SubTimings sub;
+        if (!fa2_.RunAttentionGroupFp16(job.C, job.L, 1, job.scale, qp, kp, vp, cp, &ms, e, &sub)) {
+            job.ok = false;
+            job.err = e;
+            job.ms = MonoNowMs() - wall0;
+            return;
+        }
+        // Vulkan runner 输出 [C, L]，store 的 ctx 需要 [L, C]。
+        // 转置放在 GPU 工作线程里，和主线程下一段 NPU 计算重叠。
+        const size_t C = job.C, L = job.L;
+        for (size_t l = 0; l < L; ++l) {
+            uint16_t *dst = job.ctx + l * C;
+            for (size_t c = 0; c < C; ++c) dst[c] = tmp_[c * L + l];
+        }
+        job.ok = true;
+        job.err.clear();
+        job.ms = MonoNowMs() - wall0;
+        job.copyInMs = sub.copy_in_ms;
+        job.gpuMs = sub.gpu_ms;
+        job.copyOutMs = sub.copy_out_ms;
+    }
+
+    prism_studio::VulkanFlashAttnRunner fa2_;
+    std::thread thread_;
+    std::mutex mu_;
+    std::condition_variable cv_, doneCv_;
+    std::deque<JobPtr> queue_;
+    bool stop_ = false;
+    bool busy_ = false;
+    bool ready_ = false;
+    size_t capHint_ = 0;
+    std::vector<uint16_t> tmp_;
+    std::string lastErr_;
+};
+
 const Src FX = {SRC_FILE, "b005_in_fxfycxcy.f32", -1, -1, 1};
 const Src C2W = {SRC_FILE, "b005_in_c2w.f32", -1, -1, 1};
 const Src FXV = {SRC_FILE_SLICE, "b005_in_fxfycxcy.f32", -1, -1, 10};
@@ -769,6 +930,9 @@ void Execute(napi_env env, void *data) {
     std::vector<uint8_t> cvtBuf;              // srcBytes 的 dtype 转换缓冲
     std::vector<double> loadMs(NP, 0.0), partMs(NP, 0.0), ioMs(NP, 0.0);
     NpuModelRunner runner;
+    std::unique_ptr<AsyncGpuAttentionWorker> gpuWorker;
+    if (ctx->gpuAttn) gpuWorker.reset(new AsyncGpuAttentionWorker());
+    double lastGpuWaitMs = 0.0, lastGpuJobMs = 0.0, lastOverlapMs = 0.0;
     js << "{\"ok\":true,\"parts\":[";
     std::vector<std::string> partJson(NP);
 
@@ -931,6 +1095,151 @@ void Execute(napi_env env, void *data) {
             for (size_t i = 0; i < elems; ++i) h[i] = F32ToF16(f[i]);
         }
         p = cvtBuf.data();
+        return true;
+    };
+
+    // 加载第 k 个 NPU 段一次，按整批/逐视角/逐组执行 reps 次。
+    // beforeUnit/afterUnit 是流水钩子：例如 Stage-1 pre0 每算完一个视角就提交 GPU 任务，
+    // 下一段 mid1 在写该视角前先等待它的 GPU 结果；reuseQkv=true 时 q/k/v 写入调用方
+    // 预分配好的整块 store，避免 assign 清零/重分配把仍在排队的 GPU 输入覆盖掉。
+    auto runNpuPart = [&](size_t k,
+                          const std::function<bool(int)> &beforeUnit,
+                          const std::function<bool(int)> &afterUnit,
+                          bool reuseQkv) -> bool {
+        const std::string path = ctx->modelsDir + "/" + chain[k].omc;
+        loadMs[k] = 0;
+        ioMs[k] = 0;
+        partMs[k] = 0;
+        const std::string ionBefore = IonSummary();
+        if (!runner.Load(path, devId, OH_NN_PERFORMANCE_EXTREME, /*disableFallback=*/false, loadMs[k], err)) {
+            fail(std::string("load ") + chain[k].omc + ": " + err);
+            return false;
+        }
+        std::ostringstream pj;
+        pj << "{\"name\":\"" << chain[k].omc << "\",\"loadMs\":" << loadMs[k] << ",\"inputs\":[";
+        for (size_t i = 0; i < runner.inCount; ++i) {
+            NN_TensorDesc *d = OH_NNExecutor_CreateInputTensorDesc(runner.exec, i);
+            OH_NN_DataType dt = OH_NN_UNKNOWN;
+            if (d) OH_NNTensorDesc_GetDataType(d, &dt);
+            pj << (i ? "," : "") << "{\"dtype\":" << static_cast<int>(dt) << ",\"shape\":" << ShapeJson(d)
+               << ",\"bytes\":" << runner.inBytes[i] << "}";
+            if (d) OH_NNTensorDesc_Destroy(&d);
+        }
+        pj << "],\"outputs\":[";
+        for (size_t i = 0; i < runner.outCount; ++i) {
+            NN_TensorDesc *d = OH_NNExecutor_CreateOutputTensorDesc(runner.exec, i);
+            OH_NN_DataType dt = OH_NN_UNKNOWN;
+            if (d) OH_NNTensorDesc_GetDataType(d, &dt);
+            pj << (i ? "," : "") << "{\"name\":\"" << chain[k].outNames[i] << "\",\"dtype\":" << static_cast<int>(dt)
+               << ",\"shape\":" << ShapeJson(d) << ",\"bytes\":" << runner.outBytes[i] << "}";
+            if (d) OH_NNTensorDesc_Destroy(&d);
+        }
+        pj << "]}";
+        partJson[k] = pj.str();
+        OH_LOG_INFO(LOG_APP,
+                    "B005 p%{public}zu load=%{public}.0fms (build=%{public}.0f exec=%{public}.0f tensor=%{public}.0f) %{public}s",
+                    k, loadMs[k], runner.tBuildMs, runner.tExecMs, runner.tTensorMs, ionBefore.c_str());
+        // GPU 模式下纯 RoPE 段不消费相机输入（导出时被剪掉），图输入是 spec 输入的前缀；只校验不多不少
+        if (runner.inCount > chain[k].inputs.size() || chain[k].outNames.size() != runner.outCount) {
+            fail(std::string("io count mismatch in ") + chain[k].omc);
+            runner.Destroy();
+            return false;
+        }
+        // 输出缓冲在第 0 次输入拷贝之后再分配（见循环内）：GPU 链的 mid 段输入与输出同名（都是 x），
+        // 先 assign 清零会把还没喂进去的输入抹掉（真机实测 p10 in[1] 全 0 → post 算错，cos 0.40）
+        const int batch = chain[k].batchViews > 0 ? chain[k].batchViews : 1;
+        const int reps = chain[k].perView ? kViews : (chain[k].batchViews > 0 ? kViews / chain[k].batchViews : 1);
+        if (kViews % batch != 0) {
+            fail("batchViews must divide kViews");
+            runner.Destroy();
+            return false;
+        }
+        for (int v = 0; v < reps; ++v) {
+            if (beforeUnit && !beforeUnit(v)) {
+                runner.Destroy();
+                return false;
+            }
+            double t0 = MonoNowMs();
+            for (size_t i = 0; i < runner.inCount; ++i) {
+                const uint8_t *p = nullptr;
+                if (!srcBytes(chain[k].inputs[i], v, batch, runner.inBytes[i], p, runner.inF16[i])) {
+                    fail(err);
+                    runner.Destroy();
+                    return false;
+                }
+                MemcpyMt(runner.inPtrs[i], p, runner.inBytes[i]);
+            }
+            if (v == 0) {
+                for (size_t i = 0; i < runner.outCount; ++i) {
+                    const char *nm = chain[k].outNames[i];
+                    const bool reuse = reuseQkv &&
+                                       (std::strcmp(nm, "q") == 0 || std::strcmp(nm, "k") == 0 ||
+                                        std::strcmp(nm, "v") == 0);
+                    const size_t need = runner.outBytes[i] * static_cast<size_t>(reps);
+                    if (reuse) {
+                        if (store[nm].size() != need || !storeF16[nm]) {
+                            fail(std::string("pipeline reuse buffer mismatch: ") + nm + " got=" +
+                                 std::to_string(store[nm].size()) + " need=" + std::to_string(need));
+                            runner.Destroy();
+                            return false;
+                        }
+                    } else {
+                        store[nm].assign(need, 0);
+                        storeF16[nm] = runner.outF16[i];
+                    }
+                }
+            }
+            double ms = 0;
+            if (v == 0) {
+                for (size_t i = 0; i < runner.inCount; ++i) {
+                    if (runner.inF16[i]) continue;
+                    OutStats st = Analyze(static_cast<const float *>(runner.inPtrs[i]), runner.inBytes[i] / sizeof(float), nullptr);
+                    OH_LOG_INFO(LOG_APP, "B005 p%{public}zu in[%{public}zu]: nans=%{public}zu min=%{public}.3f max=%{public}.3f mean=%{public}.4f",
+                                k, i, st.nans, st.vmin, st.vmax, st.mean);
+                }
+            }
+            if (!runner.RunOnce(ms, err)) {
+                fail(chain[k].omc + (": run " + err));
+                runner.Destroy();
+                return false;
+            }
+            for (size_t i = 0; i < runner.outCount; ++i) {
+                MemcpyMt(store[chain[k].outNames[i]].data() + runner.outBytes[i] * static_cast<size_t>(v),
+                         runner.outPtrs[i], runner.outBytes[i]);
+            }
+            ioMs[k] += MonoNowMs() - t0 - ms;
+            partMs[k] += ms;
+            if (afterUnit && !afterUnit(v)) {
+                runner.Destroy();
+                return false;
+            }
+        }
+        for (size_t i = 0; i < runner.outCount; ++i) {
+            if (runner.outF16[i]) continue;
+            OutStats st = Analyze(reinterpret_cast<const float *>(store[chain[k].outNames[i]].data()),
+                                  store[chain[k].outNames[i]].size() / sizeof(float), nullptr);
+            OH_LOG_INFO(LOG_APP, "B005 p%{public}zu out %{public}s: n=%{public}zu nans=%{public}zu min=%{public}.3f max=%{public}.3f mean=%{public}.4f",
+                        k, chain[k].outNames[i], st.n, st.nans, st.vmin, st.vmax, st.mean);
+        }
+        ViewerNotifyTierReady(1, static_cast<double>(k + 1) * 100.0 / static_cast<double>(chain.size()),
+                              (std::string("第 ") + std::to_string(k + 1) + "/" + std::to_string(chain.size()) + " 段").c_str());
+        runner.Destroy();
+        if (ctx->dump) {
+            for (size_t i = 0; i < chain[k].outNames.size(); ++i) {
+                const std::string p = ctx->filesDir + "/b005/dump_" + (ctx->gpuAttn ? std::to_string(k) + "_" : "") + chain[k].outNames[i] + ".f32";
+                const std::vector<uint8_t> &sb = store[chain[k].outNames[i]];
+                std::vector<float> tmp;
+                const void *dp = sb.data(); size_t dn = sb.size() / 4;
+                if (storeF16[chain[k].outNames[i]]) {
+                    const uint16_t *h = reinterpret_cast<const uint16_t *>(sb.data());
+                    tmp.resize(sb.size() / 2);
+                    for (size_t j = 0; j < tmp.size(); ++j) tmp[j] = F16ToF32(h[j]);
+                    dp = tmp.data(); dn = tmp.size();
+                }
+                FILE *fp = std::fopen(p.c_str(), "wb");
+                if (fp) { std::fwrite(dp, 4, dn, fp); std::fclose(fp); }
+            }
+        }
         return true;
     };
 
@@ -1099,105 +1408,298 @@ void Execute(napi_env env, void *data) {
             partJson[k] = "{\"name\":\"gpu_attn\",\"loadMs\":0,\"inputs\":[],\"outputs\":[]}";
             return true;
         }
-        const std::string ionBefore = IonSummary();
-        if (!runner.Load(path, devId, OH_NN_PERFORMANCE_EXTREME, /*disableFallback=*/false, loadMs[k], err)) {
-            fail(std::string("load ") + chain[k].omc + ": " + err);
-            return false;
+        return runNpuPart(k, {}, {}, false);
+    };
+
+    auto partHas = [&](size_t i, const char *needle) -> bool {
+        return i < NP && chain[i].omc.find(needle) != std::string::npos;
+    };
+    const bool gpuPipelineSupported =
+        ctx->gpuAttn && NP >= 42 &&
+        partHas(0, "g_s1_tok") && partHas(1, "g_s1_pre0") && chain[2].gpu &&
+        partHas(3, "g_s1_mid1") && chain[4].gpu && partHas(5, "g_s1_end") &&
+        partHas(6, "g_s2b_pre0") && chain[7].gpu && partHas(17, "g_s2b_end") &&
+        partHas(18, "g_s3b_pre0") && chain[19].gpu && partHas(41, "g_s3b_end");
+
+    // NPU/GPU 流水调度：
+    //   Stage-1：逐视角提交 GPU，mid1 每视角等完上一块 GPU 后立刻跑并提交下一块 GPU；
+    //   Stage-2：每 2 视角一组，pre 组完成后提交，post 组运行前只等待本组；
+    //   Stage-3：每 5 视角一组，RoPE 按视角提交；PRoPE 需两组拼成 10 视角长序列，只提交一次。
+    // NNRt 始终只由当前线程串行调用；Vulkan 由 gpuWorker 的独立线程独占。
+    auto runGpuPipeline = [&](bool allowRetry) -> bool {
+        for (size_t k = 0; k < NP; ++k) {
+            loadMs[k] = 0.0;
+            partMs[k] = 0.0;
+            ioMs[k] = 0.0;
+            if (chain[k].gpu) partJson[k] = "{\"name\":\"gpu_attn\",\"loadMs\":0,\"inputs\":[],\"outputs\":[]}";
         }
-        std::ostringstream pj;
-        pj << "{\"name\":\"" << chain[k].omc << "\",\"loadMs\":" << loadMs[k] << ",\"inputs\":[";
-        for (size_t i = 0; i < runner.inCount; ++i) {
-            NN_TensorDesc *d = OH_NNExecutor_CreateInputTensorDesc(runner.exec, i);
-            OH_NN_DataType dt = OH_NN_UNKNOWN;
-            if (d) OH_NNTensorDesc_GetDataType(d, &dt);
-            pj << (i ? "," : "") << "{\"dtype\":" << static_cast<int>(dt) << ",\"shape\":" << ShapeJson(d)
-               << ",\"bytes\":" << runner.inBytes[i] << "}";
-            if (d) OH_NNTensorDesc_Destroy(&d);
-        }
-        pj << "],\"outputs\":[";
-        for (size_t i = 0; i < runner.outCount; ++i) {
-            NN_TensorDesc *d = OH_NNExecutor_CreateOutputTensorDesc(runner.exec, i);
-            OH_NN_DataType dt = OH_NN_UNKNOWN;
-            if (d) OH_NNTensorDesc_GetDataType(d, &dt);
-            pj << (i ? "," : "") << "{\"name\":\"" << chain[k].outNames[i] << "\",\"dtype\":" << static_cast<int>(dt)
-               << ",\"shape\":" << ShapeJson(d) << ",\"bytes\":" << runner.outBytes[i] << "}";
-            if (d) OH_NNTensorDesc_Destroy(&d);
-        }
-        pj << "]}";
-        partJson[k] = pj.str();
-        // 加载耗时拆解 + 加载前的 ION 池状态（定位"越跑加载越慢"）
-        OH_LOG_INFO(LOG_APP,
-                    "B005 p%{public}zu load=%{public}.0fms (build=%{public}.0f exec=%{public}.0f tensor=%{public}.0f) %{public}s",
-                    k, loadMs[k], runner.tBuildMs, runner.tExecMs, runner.tTensorMs, ionBefore.c_str());
-        // GPU 模式下纯 RoPE 段不消费相机输入（导出时被剪掉），图输入是 spec 输入的前缀；只校验不多不少
-        if (runner.inCount > chain[k].inputs.size() || chain[k].outNames.size() != runner.outCount) {
-            fail(std::string("io count mismatch in ") + chain[k].omc);
-            return false;
-        }
-        // 输出缓冲在第 0 次输入拷贝之后再分配（见循环内）：GPU 链的 mid 段输入与输出同名（都是 x），
-        // 先 assign 清零会把还没喂进去的输入抹掉（真机实测 p10 in[1] 全 0 → post 算错，cos 0.40）
-        const int batch = chain[k].batchViews > 0 ? chain[k].batchViews : 1;
-        const int reps = chain[k].perView ? kViews : (chain[k].batchViews > 0 ? kViews / chain[k].batchViews : 1);
-        if (kViews % batch != 0) { fail("batchViews must divide kViews"); return false; }
-        for (int v = 0; v < reps; ++v) {
-            double t0 = MonoNowMs();
-            for (size_t i = 0; i < runner.inCount; ++i) {
-                const uint8_t *p = nullptr;
-                if (!srcBytes(chain[k].inputs[i], v, batch, runner.inBytes[i], p, runner.inF16[i])) { fail(err); return false; }
-                MemcpyMt(runner.inPtrs[i], p, runner.inBytes[i]);
+        double gpuWaitMs = 0.0;
+        using JobPtr = AsyncGpuAttentionWorker::JobPtr;
+        std::vector<std::vector<JobPtr>> partJobs(NP);
+        std::vector<std::vector<std::vector<JobPtr>>> unitJobs(NP);
+
+        auto clearGpuJobs = [&](int g) {
+            if (g < 0) return;
+            partJobs[static_cast<size_t>(g)].clear();
+            unitJobs[static_cast<size_t>(g)].clear();
+        };
+        auto waitJob = [&](const JobPtr &job) -> bool {
+            if (!job) return true;
+            const double t0 = MonoNowMs();
+            std::string e;
+            const bool ok = gpuWorker->Wait(job, e);
+            gpuWaitMs += MonoNowMs() - t0;
+            if (!ok) { fail("GPU attn: " + e); return false; }
+            return true;
+        };
+        auto waitJobs = [&](const std::vector<JobPtr> &jobs) -> bool {
+            for (const JobPtr &job : jobs) if (!waitJob(job)) return false;
+            return true;
+        };
+        auto waitAllGpu = [&]() -> bool {
+            const double t0 = MonoNowMs();
+            std::string e;
+            const bool ok = gpuWorker->WaitAll(e);
+            gpuWaitMs += MonoNowMs() - t0;
+            if (!ok) { fail("GPU attn: " + e); return false; }
+            return true;
+        };
+
+        // 每个阶段开始时等上一阶段 GPU 全部结束，再一次性准备 q/k/v/ctx 整块缓冲。
+        // 同一阶段内各 NPU 段按单元原位覆盖切片，不再 assign/重分配，避免覆盖仍在排队的 GPU 输入。
+        auto prepareStage = [&](int gpuK) -> bool {
+            if (!waitAllGpu()) return false;
+            const PartSpec &g = chain[static_cast<size_t>(gpuK)];
+            const size_t C = static_cast<size_t>(g.gpuHeads) * 64u;
+            const size_t total = C * static_cast<size_t>(g.gpuL) * static_cast<size_t>(g.gpuViews) * 2u;
+            for (const char *nm : {"q", "k", "v", "ctx"}) {
+                store[nm].resize(total);
+                storeF16[nm] = true;
             }
-            if (v == 0) {
-                // 输出存储：整批 = 一块；逐视角/批量 = reps 块拼接（此时输入已拷进 NPU 张量）；按张量实际 dtype 记录
-                for (size_t i = 0; i < runner.outCount; ++i) {
-                    store[chain[k].outNames[i]].assign(runner.outBytes[i] * static_cast<size_t>(reps), 0);
-                    storeF16[chain[k].outNames[i]] = runner.outF16[i];
+            OH_LOG_INFO(LOG_APP, "B005 pipeline stage buffers: q/k/v/ctx each %{public}zu MB",
+                        total >> 20);
+            return true;
+        };
+
+        auto submitUnitJobs = [&](int preK, int gpuK, int unit) -> bool {
+            const PartSpec &pre = chain[static_cast<size_t>(preK)];
+            const PartSpec &gp = chain[static_cast<size_t>(gpuK)];
+            const int batch = pre.batchViews > 0 ? pre.batchViews : 1;
+            const int preReps = pre.perView ? kViews : kViews / batch;
+            if (unitJobs[static_cast<size_t>(gpuK)].empty()) {
+                unitJobs[static_cast<size_t>(gpuK)].resize(static_cast<size_t>(preReps));
+            }
+            if (!storeF16["q"] || !storeF16["k"] || !storeF16["v"]) {
+                fail("GPU pipeline expects FP16 q/k/v");
+                return false;
+            }
+            const size_t C = static_cast<size_t>(gp.gpuHeads) * 64u;
+            const int Vw = gp.gpuViews;
+            const int grp = kViews / Vw;
+            const int pack = gp.gpuPack;
+            const size_t L = static_cast<size_t>(gp.gpuL);
+            if (Vw <= 0 || grp <= 0 || pack <= 0 || pack > grp || (L % static_cast<size_t>(grp)) != 0) {
+                fail("GPU pipeline: invalid gpuPack/Vw/L");
+                return false;
+            }
+            const size_t Lv = L / static_cast<size_t>(grp);
+            const size_t n = C * L;
+            const size_t viewElems = C * Lv;
+            const size_t totalElems = n * static_cast<size_t>(Vw);
+            const uint16_t *qBase = reinterpret_cast<const uint16_t *>(store["q"].data());
+            const uint16_t *kBase = reinterpret_cast<const uint16_t *>(store["k"].data());
+            const uint16_t *vBase = reinterpret_cast<const uint16_t *>(store["v"].data());
+            uint16_t *ctxBase = reinterpret_cast<uint16_t *>(store["ctx"].data());
+            if (store["q"].size() < totalElems * 2u || store["k"].size() < totalElems * 2u ||
+                store["v"].size() < totalElems * 2u || store["ctx"].size() < totalElems * 2u) {
+                fail("GPU pipeline: stage buffer size mismatch");
+                return false;
+            }
+            const size_t resizeHint = n * static_cast<size_t>(Vw) * 2u;
+            auto makeJob = [&]() -> JobPtr {
+                auto job = std::make_shared<AsyncGpuAttentionWorker::Job>();
+                job->C = C;
+                job->L = L;
+                job->scale = 0.125f;
+                job->resizeHint = resizeHint;
+                return job;
+            };
+            auto submit = [&](const JobPtr &job, int attachFrom, int attachTo) -> bool {
+                if (!gpuWorker->Submit(job)) {
+                    fail("GPU pipeline: submit failed");
+                    return false;
                 }
-            }
-            double ms = 0;
-            if (v == 0) {
-                for (size_t i = 0; i < runner.inCount; ++i) {
-                    if (runner.inF16[i]) continue;   // FP16 输入不按 float 统计
-                    OutStats st = Analyze(static_cast<const float *>(runner.inPtrs[i]), runner.inBytes[i] / sizeof(float), nullptr);
-                    OH_LOG_INFO(LOG_APP, "B005 p%{public}zu in[%{public}zu]: nans=%{public}zu min=%{public}.3f max=%{public}.3f mean=%{public}.4f",
-                                k, i, st.nans, st.vmin, st.vmax, st.mean);
+                partJobs[static_cast<size_t>(gpuK)].push_back(job);
+                for (int u = attachFrom; u <= attachTo; ++u) {
+                    if (u >= 0 && u < static_cast<int>(unitJobs[static_cast<size_t>(gpuK)].size()))
+                        unitJobs[static_cast<size_t>(gpuK)][static_cast<size_t>(u)].push_back(job);
                 }
-            }
-            if (!runner.RunOnce(ms, err)) { fail(chain[k].omc + (": run " + err)); return false; }
-            for (size_t i = 0; i < runner.outCount; ++i) {
-                MemcpyMt(store[chain[k].outNames[i]].data() + runner.outBytes[i] * static_cast<size_t>(v),
-                            runner.outPtrs[i], runner.outBytes[i]);
-            }
-            ioMs[k] += MonoNowMs() - t0 - ms;
-            partMs[k] += ms;
-        }
-        for (size_t i = 0; i < runner.outCount; ++i) {  // Destroy 之前已拷到 store；这里看 NaN/Inf/幅值
-            if (runner.outF16[i]) continue;   // FP16 输出不在这里统计
-            OutStats st = Analyze(reinterpret_cast<const float *>(store[chain[k].outNames[i]].data()),
-                                  store[chain[k].outNames[i]].size() / sizeof(float), nullptr);
-            OH_LOG_INFO(LOG_APP, "B005 p%{public}zu out %{public}s: n=%{public}zu nans=%{public}zu min=%{public}.3f max=%{public}.3f mean=%{public}.4f",
-                        k, chain[k].outNames[i], st.n, st.nans, st.vmin, st.vmax, st.mean);
-        }
-        ViewerNotifyTierReady(1, static_cast<double>(k + 1) * 100.0 / static_cast<double>(chain.size()),
-                              (std::string("第 ") + std::to_string(k + 1) + "/" + std::to_string(chain.size()) + " 段").c_str());
-        runner.Destroy();  // 立即释放 NPU 权重/特征图内存
-        if (ctx->dump) {
-            for (size_t i = 0; i < chain[k].outNames.size(); ++i) {
-                // GPU 链按段号落盘（q/k/v/x 每段重名，只留最后一份没法逐级定位）
-                const std::string p = ctx->filesDir + "/b005/dump_" + (ctx->gpuAttn ? std::to_string(k) + "_" : "") + chain[k].outNames[i] + ".f32";
-                // dump 统一落 FP32（102 号按 f32 读）；store 里的 FP16 在这里展开
-                const std::vector<uint8_t> &sb = store[chain[k].outNames[i]];
-                std::vector<float> tmp;
-                const void *dp = sb.data(); size_t dn = sb.size() / 4;
-                if (storeF16[chain[k].outNames[i]]) {
-                    const uint16_t *h = reinterpret_cast<const uint16_t *>(sb.data());
-                    tmp.resize(sb.size() / 2);
-                    for (size_t j = 0; j < tmp.size(); ++j) tmp[j] = F16ToF32(h[j]);
-                    dp = tmp.data(); dn = tmp.size();
+                return true;
+            };
+            if (pack == grp) {
+                if (batch % pack != 0) { fail("GPU pipeline: batch not divisible by pack"); return false; }
+                const int seqsPerUnit = batch / pack;
+                for (int j = 0; j < seqsPerUnit; ++j) {
+                    const size_t seqIdx = static_cast<size_t>(unit * seqsPerUnit + j);
+                    const size_t off = (static_cast<size_t>(unit * batch) + static_cast<size_t>(j * pack)) * viewElems;
+                    if (seqIdx >= static_cast<size_t>(Vw) || off + n > totalElems) {
+                        fail("GPU pipeline: sequence slice out of range");
+                        return false;
+                    }
+                    JobPtr job = makeJob();
+                    job->q = qBase + off;
+                    job->k = kBase + off;
+                    job->v = vBase + off;
+                    job->ctx = ctxBase + seqIdx * n;
+                    if (!submit(job, unit, unit)) return false;
                 }
-                FILE *fp = std::fopen(p.c_str(), "wb");
-                if (fp) { std::fwrite(dp, 4, dn, fp); std::fclose(fp); }
+            } else {
+                if (grp % pack != 0 || batch % pack != 0 || grp % batch != 0) {
+                    fail("GPU pipeline: incompatible grp/pack/batch");
+                    return false;
+                }
+                const int chunksPerSeq = grp / pack;
+                const int unitsPerSeq = grp / batch;
+                if ((unit + 1) % unitsPerSeq != 0) return true;
+                const int seqIdx = unit / unitsPerSeq;
+                if (seqIdx < 0 || seqIdx >= Vw) { fail("GPU pipeline: seqIdx out of range"); return false; }
+                const size_t chunkElems = C * static_cast<size_t>(pack) * Lv;
+                JobPtr job = makeJob();
+                job->qbuf.resize(n);
+                job->kbuf.resize(n);
+                job->vbuf.resize(n);
+                for (int j = 0; j < chunksPerSeq; ++j) {
+                    const size_t chunk = static_cast<size_t>(seqIdx * chunksPerSeq + j);
+                    for (size_t c = 0; c < C; ++c) {
+                        const size_t so = chunk * chunkElems + c * static_cast<size_t>(pack) * Lv;
+                        const size_t dofs = c * L + static_cast<size_t>(j) * static_cast<size_t>(pack) * Lv;
+                        std::memcpy(job->qbuf.data() + dofs, qBase + so, static_cast<size_t>(pack) * Lv * sizeof(uint16_t));
+                        std::memcpy(job->kbuf.data() + dofs, kBase + so, static_cast<size_t>(pack) * Lv * sizeof(uint16_t));
+                        std::memcpy(job->vbuf.data() + dofs, vBase + so, static_cast<size_t>(pack) * Lv * sizeof(uint16_t));
+                    }
+                }
+                job->q = job->qbuf.data();
+                job->k = job->kbuf.data();
+                job->v = job->vbuf.data();
+                job->ctx = ctxBase + static_cast<size_t>(seqIdx) * n;
+                const int attachFrom = seqIdx * unitsPerSeq;
+                const int attachTo = (seqIdx + 1) * unitsPerSeq - 1;
+                if (!submit(job, attachFrom, attachTo)) return false;
+            }
+            return true;
+        };
+
+        auto notifyGpuPart = [&](int gpuK) {
+            ViewerNotifyTierReady(1, static_cast<double>(gpuK + 1) * 100.0 / static_cast<double>(NP),
+                                  (std::string("第 ") + std::to_string(gpuK + 1) + "/" + std::to_string(NP) + " 段").c_str());
+        };
+
+        auto runNpuRetry = [&](size_t k, int clearGpuK,
+                               const std::function<bool(int)> &before,
+                               const std::function<bool(int)> &after,
+                               bool reuseQkv) -> bool {
+            if (runNpuPart(k, before, after, reuseQkv)) return true;
+            if (!allowRetry) return false;
+            OH_LOG_WARN(LOG_APP, "B005 pipeline retry p%{public}zu after %{public}s", k, err.c_str());
+            if (!waitAllGpu()) return false;
+            ctx->error.clear();
+            err.clear();
+            clearGpuJobs(clearGpuK);
+            return runNpuPart(k, before, after, reuseQkv);
+        };
+
+        // ---- Stage-1：逐视角（10 条独立序列）----
+        const int s1Tok = 0, s1Pre0 = 1, s1Gpu0 = 2, s1Mid1 = 3, s1Gpu1 = 4, s1End = 5;
+        if (!runNpuRetry(static_cast<size_t>(s1Tok), -1, {}, {}, false)) return false;
+        if (!prepareStage(s1Gpu0)) return false;
+        if (!runNpuRetry(static_cast<size_t>(s1Pre0), s1Gpu0, {},
+                         [&](int u) { return submitUnitJobs(s1Pre0, s1Gpu0, u); }, true)) return false;
+        notifyGpuPart(s1Gpu0);
+        if (!runNpuRetry(static_cast<size_t>(s1Mid1), s1Gpu1,
+                         [&](int u) { return waitJobs(unitJobs[static_cast<size_t>(s1Gpu0)][static_cast<size_t>(u)]); },
+                         [&](int u) { return submitUnitJobs(s1Mid1, s1Gpu1, u); }, true)) return false;
+        notifyGpuPart(s1Gpu1);
+        if (!runNpuRetry(static_cast<size_t>(s1End), -1,
+                         [&](int u) { return waitJobs(unitJobs[static_cast<size_t>(s1Gpu1)][static_cast<size_t>(u)]); },
+                         {}, false)) return false;
+
+        // ---- Stage-2：每 2 视角一组（5 组）----
+        const int s2Pre0 = 6, s2Gpu0 = 7, s2End = 17;
+        if (!prepareStage(s2Gpu0)) return false;
+        if (!runNpuRetry(static_cast<size_t>(s2Pre0), s2Gpu0, {},
+                         [&](int u) { return submitUnitJobs(s2Pre0, s2Gpu0, u); }, true)) return false;
+        notifyGpuPart(s2Gpu0);
+        int prevGpu = s2Gpu0;
+        for (int i = 1; i <= 3; ++i) {
+            const int post = 8 + 3 * (i - 1);
+            const int pre = 9 + 3 * (i - 1);
+            const int gpu = 10 + 3 * (i - 1);
+            if (!runNpuRetry(static_cast<size_t>(post), -1,
+                             [&](int u) { return waitJobs(unitJobs[static_cast<size_t>(prevGpu)][static_cast<size_t>(u)]); },
+                             {}, false)) return false;
+            if (!waitAllGpu()) return false;
+            if (!runNpuRetry(static_cast<size_t>(pre), gpu, {},
+                             [&](int u) { return submitUnitJobs(pre, gpu, u); }, true)) return false;
+            notifyGpuPart(gpu);
+            prevGpu = gpu;
+        }
+        if (!runNpuRetry(static_cast<size_t>(s2End), -1,
+                         [&](int u) { return waitJobs(unitJobs[static_cast<size_t>(prevGpu)][static_cast<size_t>(u)]); },
+                         {}, false)) return false;
+
+        // ---- Stage-3：每 5 视角一组（2 组）；奇数块 PRoPE 需两组拼 10 视角长序列 ----
+        const int s3Pre0 = 18, s3Gpu0 = 19, s3End = 41;
+        if (!prepareStage(s3Gpu0)) return false;
+        if (!runNpuRetry(static_cast<size_t>(s3Pre0), s3Gpu0, {},
+                         [&](int u) { return submitUnitJobs(s3Pre0, s3Gpu0, u); }, true)) return false;
+        notifyGpuPart(s3Gpu0);
+        prevGpu = s3Gpu0;
+        for (int i = 1; i <= 7; ++i) {
+            const int post = 20 + 3 * (i - 1);
+            const int pre = 21 + 3 * (i - 1);
+            const int gpu = 22 + 3 * (i - 1);
+            if (!runNpuRetry(static_cast<size_t>(post), -1,
+                             [&](int u) { return waitJobs(unitJobs[static_cast<size_t>(prevGpu)][static_cast<size_t>(u)]); },
+                             {}, false)) return false;
+            if (!waitAllGpu()) return false;
+            if (!runNpuRetry(static_cast<size_t>(pre), gpu, {},
+                             [&](int u) { return submitUnitJobs(pre, gpu, u); }, true)) return false;
+            notifyGpuPart(gpu);
+            prevGpu = gpu;
+        }
+        if (!runNpuRetry(static_cast<size_t>(s3End), -1,
+                         [&](int u) { return waitJobs(unitJobs[static_cast<size_t>(prevGpu)][static_cast<size_t>(u)]); },
+                         {}, false)) return false;
+
+        // ---- DPT / 高斯解码 ----
+        for (size_t k = 42; k < NP; ++k) {
+            if (!runPart(k)) {
+                if (!allowRetry) return false;
+                OH_LOG_WARN(LOG_APP, "B005 pipeline retry p%{public}zu after %{public}s", k, err.c_str());
+                ctx->error.clear();
+                err.clear();
+                if (!runPart(k)) return false;
             }
         }
+        if (!waitAllGpu()) return false;
+
+        double gpuTotal = 0.0;
+        for (size_t k = 0; k < NP; ++k) {
+            if (!chain[k].gpu) continue;
+            double sum = 0.0, ci = 0.0, cg = 0.0, co = 0.0;
+            for (const JobPtr &job : partJobs[k]) {
+                sum += job->ms;
+                ci += job->copyInMs;
+                cg += job->gpuMs;
+                co += job->copyOutMs;
+            }
+            partMs[k] = sum;
+            gpuTotal += sum;
+            OH_LOG_INFO(LOG_APP, "B005 pipeline gpu p%{public}zu: jobs=%{public}zu total=%{public}.1f ms (copyIn=%{public}.1f kernel=%{public}.1f copyOut=%{public}.1f)",
+                        k, partJobs[k].size(), sum, ci, cg, co);
+        }
+        lastGpuWaitMs = gpuWaitMs;
+        lastGpuJobMs = gpuTotal;
         return true;
     };
 
@@ -1206,16 +1708,33 @@ void Execute(napi_env env, void *data) {
     auto runChain = [&](double &totalMs, bool allowRetry) -> bool {
         totalMs = 0;
         const double wall0 = MonoNowMs();
-        for (size_t k = 0; k < NP; ++k) {
-            if (!runPart(k)) {
-                if (!allowRetry) return false;
-                OH_LOG_WARN(LOG_APP, "B005 retry p%{public}zu after %{public}s", k, err.c_str());
-                ctx->error.clear();
-                if (!runPart(k)) return false;
+        if (gpuPipelineSupported) {
+            if (!runGpuPipeline(allowRetry)) return false;
+        } else {
+            for (size_t k = 0; k < NP; ++k) {
+                if (!runPart(k)) {
+                    if (!allowRetry) return false;
+                    OH_LOG_WARN(LOG_APP, "B005 retry p%{public}zu after %{public}s", k, err.c_str());
+                    ctx->error.clear();
+                    if (!runPart(k)) return false;
+                }
+                totalMs += loadMs[k] + partMs[k] + ioMs[k];
             }
-            totalMs += loadMs[k] + partMs[k] + ioMs[k];
         }
         totalMs = MonoNowMs() - wall0;  // 以墙钟为准；分项之和只用于拆解
+        if (gpuPipelineSupported) {
+            double npuSum = 0.0, gpuSum = 0.0, loadSum = 0.0, ioSum = 0.0;
+            for (size_t k = 0; k < NP; ++k) {
+                if (chain[k].gpu) gpuSum += partMs[k]; else npuSum += partMs[k];
+                loadSum += loadMs[k];
+                ioSum += ioMs[k];
+            }
+            lastGpuJobMs = gpuSum;
+            lastOverlapMs = std::max(0.0, npuSum + gpuSum + loadSum + ioSum - totalMs);
+            OH_LOG_INFO(LOG_APP,
+                        "B005 pipeline: wall=%{public}.1f ms npu=%{public}.1f gpu=%{public}.1f load=%{public}.1f io=%{public}.1f gpuWait=%{public}.1f overlap=%{public}.1f",
+                        totalMs, npuSum, gpuSum, loadSum, ioSum, lastGpuWaitMs, lastOverlapMs);
+        }
         return true;
     };
 
@@ -1260,7 +1779,9 @@ void Execute(napi_env env, void *data) {
     for (size_t k = 0; k < NP; ++k) js << (k ? "," : "") << loadMs[k];
     js << "],\"lastIoMs\":[";
     for (size_t k = 0; k < NP; ++k) js << (k ? "," : "") << ioMs[k];
-    js << "]";
+    js << "],\"lastGpuWaitMs\":" << lastGpuWaitMs
+       << ",\"lastGpuJobMs\":" << lastGpuJobMs
+       << ",\"lastOverlapMs\":" << lastOverlapMs;
 
     // ---- 最终输出统计 + cos ----
     std::vector<uint8_t> refBuf;

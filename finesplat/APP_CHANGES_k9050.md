@@ -109,3 +109,20 @@ hdc file recv /data/local/tmp/x/scene.ply <本地路径>
 验证：768² 24 个批量段全部编译为纯 NPU，PC 逐段/整链 cos≈1；真机 `B005_BENCH_GPU768` 输出无 NaN，
 cos 为 xyz 0.9961 / feature 0.99976 / scale 0.99991 / rotation 0.99875 / opacity 0.99960。
 1 次预热 + 2 次计时均值 40.36 s（Stage-2 NPU 7.14 s、Stage-3 NPU 7.30 s），与逐视角基线 40.14 s 基本持平。
+
+## 10. NPU/GPU 逐视角逐组流水重叠（2026-12-27）
+
+| 文件 / 锚点 | 改动 | 原因 |
+|---|---|---|
+| `napi_b005_bench.cpp`：`AsyncGpuAttentionWorker` | 独立 Vulkan 工作线程独占 `VulkanFlashAttnRunner`；主线程提交 job、等依赖，不直接调用 Vulkan；job 内完成 `RunAttentionGroupFp16` 并把 `[C,L]` 转置写入 `[L,C]` 的 `ctx` 切片 | 让 GPU 注意力与下一段 NPU 计算并行；NNRt 仍由主线程串行调用 |
+| `napi_b005_bench.cpp`：`runNpuPart` | 从 `runPart` 抽出 NPU 段执行，支持 `beforeUnit` / `afterUnit` 钩子与 `reuseQkv`（阶段内复用预分配 q/k/v，不再 `assign()` 清零/重分配） | 逐视角/逐组提交和等待 GPU；避免异步 GPU 读取的 q/k/v 被覆盖 |
+| `napi_b005_bench.cpp`：`runGpuPipeline` | Stage-1 逐视角 10 条；Stage-2 每 2 视角一组（RoPE 每组 2 条独立序列，PRoPE 每组 1 条 2 视角长序列）；Stage-3 每 5 视角一组（RoPE 每组 5 条，PRoPE 等两组完成拼 1 条 10 视角长序列）；阶段边界先等 GPU 完成再重建缓冲；`gpuPipelineSupported` 守卫固定段号 | 流水重叠，同时保持跨视角注意力语义（`views>1` 是长序列拼接，不是 batch） |
+| `napi_b005_bench.cpp`：指标 | 新增 `lastGpuWaitMs` / `lastGpuJobMs` / `lastOverlapMs` 并写入结果 JSON | 量化显式等待与重叠收益 |
+
+验证（Kirin 9050，768²，1 次预热 + 2 次计时）：
+
+- 优化前基线均值 40.36 s（40.51 / 40.22）。
+- 优化后首轮 32.12 s（32.12 / 32.11），复测 32.28 s（32.25 / 32.30），省 8.1–8.25 s（约 20%）。
+- 复测拆解：墙钟 32.28 s、NPU 18.56 s、GPU job 14.00 s、加载 3.24 s、搬运 2.17 s、显式等 GPU 6.42 s、估算重叠 5.67 s。
+- 输出无 NaN，cos 与优化前一致：xyz 0.996113 / feature 0.999761 / scale 0.999912 / rotation 0.998751 / opacity 0.999595。
+- `B005_RECON` 回归成功：32.76 s，1,474,560 高斯，PLY 365,692,412 B；日志 `D:\dataset\测试数据\前馈重建训练结果\端侧部署\k9050_deploy_r256\bench_pipeline_768.log`。
