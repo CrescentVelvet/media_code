@@ -7,14 +7,13 @@
 逐 token 运算，按 5 视角拆成 2 批数学等价，GPU 注意力仍按原来的 10 视角/分组做。
 
 段名与 IO 约定（App 侧 napi_b005_bench.cpp 的 MakeChainGpu 同步）：
-  Stage-2 batch=2（5 批）：
-    g_s2b_pre0, g_s2b_post1, g_s2b_pre1, g_s2b_post2, g_s2b_pre2,
-    g_s2b_post3, g_s2b_pre3, g_s2b_end
-  Stage-3 batch=5（2 批）：
-    g_s3b_pre0, g_s3b_post1, g_s3b_pre1, ..., g_s3b_post7, g_s3b_pre7, g_s3b_end
+  Stage-1 单视角：g_s1_tok_pre0（tok+pre0 合并）, g_s1_mid1（post0+pre1）, g_s1_end
+  Stage-2 batch=2（5 批）：g_s2b_pre0, g_s2b_mid1..3（post(i-1)+pre(i)）, g_s2b_end
+  Stage-3 batch=5（2 批）：g_s3b_pre0, g_s3b_mid1..7（post(i-1)+pre(i)）, g_s3b_end
   - RoPE 块 q/k/v 为 [B, C, L]，PRoPE 块为 [1, C, B·L]（保持序列布局，避免 transpose）
   - ctx 统一为 [Vw, L, C]：RoPE [10, L, C]，Stage-2 PRoPE [5, 2L, C]，Stage-3 PRoPE [1, 10L, C]
   - x / x2 / s2 / s3 为每视角布局 [B, ...]，5 批/2 批拼起来即 [10, ...]
+  - 融合段输出 q,k,v,x：x 是残差流（post 输出），走 _tap2 独立旁路，下一段直接原地读回
 
 用法（WSL finesplat env）：
   python finesplat/137_export_b005_batch.py \
@@ -215,8 +214,8 @@ def main() -> None:
         if cos_sim(x1v.cpu().numpy(), x1[0:1].cpu().numpy()) < 0.9999 or \
            cos_sim(s1v.cpu().numpy(), s1[0:1].cpu().numpy()) < 0.9999:
             sys.exit("❌ Stage-1 单视角链与 10 视角参考不一致")
-        export_seg("g_s1_tok", w1, w1.g_s1_tok, [rm0], ["raymap"], ["x0"], [x0], check_chain=False)
-        export_seg("g_s1_pre0", w1, w1.g_s1_pre(0), [x0], ["x0"], ["q", "k", "v"], [q0, k0, v0], check_chain=False)
+        export_seg("g_s1_tok_pre0", w1, w1.g_s1_tok_pre0, [rm0], ["raymap"], ["q", "k", "v", "x"],
+                   [q0, k0, v0, x0], check_chain=False)
         export_seg("g_s1_mid1", w1, w1.g_s1_mid(1), [ctx0, x0], ["ctx", "x"], ["q", "k", "v", "x"],
                    [q1, k1, v1, x1s], check_chain=False)
         export_seg("g_s1_end", w1, w1.g_s1_end, [ctx1, x1s], ["ctx", "x"], ["x1", "s1"],
@@ -255,44 +254,29 @@ def main() -> None:
     for i in range(1, nblk2):
         bi = i - 1
         odd_post = (bi % 2 == 1)
-        # post{i} = block bi 的 post
+        odd_pre = (i % 2 == 1)
         ctx_full = s2_ref["ctx"][bi]
         xin_full = s2_ref["x_in"][bi]
         xout_full = s2_ref["x_out"][bi]
-        ins_list = []
-        refs = []
+        q_full, k_full, v_full = s2_ref["qkv"][i]
+        ins_list, refs = [], []
         for b in range(nb2):
             ctx_b = ctx_full[s2_batch_group(b)] if odd_post else ctx_full[s2_batch_view(b)]
             ins_list.append([ctx_b, xin_full[s2_batch_view(b)], P2[b:b + 1], Pi2[b:b + 1]])
-            refs.append([xout_full[s2_batch_view(b)]])
-        export_seg(f"g_s2b_post{i}", w2, w2.g_s2b_post(i), ins_list[0],
-                   ["ctx", "x", "P2", "Pinv2"], ["x"], refs[0])
-        with torch.no_grad():
-            for b in range(1, nb2):
-                out = m98.Part(w2, w2.g_s2b_post(i))(*ins_list[b])
-                if cos_sim(refs[b][0].cpu().numpy(), out[0].cpu().numpy()) < 0.9999:
-                    sys.exit(f"❌ g_s2b_post{i} batch {b} 不一致")
-
-        # pre{i} = block i 的 pre
-        odd_pre = (i % 2 == 1)
-        xin_full = s2_ref["x_in"][i]
-        q_full, k_full, v_full = s2_ref["qkv"][i]
-        ins_list = []
-        refs = []
-        for b in range(nb2):
-            ins_list.append([xin_full[s2_batch_view(b)], P2[b:b + 1], Pi2[b:b + 1]])
             if odd_pre:
-                refs.append([q_full[s2_batch_group(b)], k_full[s2_batch_group(b)], v_full[s2_batch_group(b)]])
+                refs.append([q_full[s2_batch_group(b)], k_full[s2_batch_group(b)], v_full[s2_batch_group(b)],
+                             xout_full[s2_batch_view(b)]])
             else:
-                refs.append([q_full[s2_batch_view(b)], k_full[s2_batch_view(b)], v_full[s2_batch_view(b)]])
-        export_seg(f"g_s2b_pre{i}", w2, w2.g_s2b_pre(i), ins_list[0],
-                   ["x", "P2", "Pinv2"], ["q", "k", "v"], refs[0])
+                refs.append([q_full[s2_batch_view(b)], k_full[s2_batch_view(b)], v_full[s2_batch_view(b)],
+                             xout_full[s2_batch_view(b)]])
+        export_seg(f"g_s2b_mid{i}", w2, w2.g_s2b_mid(i), ins_list[0],
+                   ["ctx", "x", "P2", "Pinv2"], ["q", "k", "v", "x"], refs[0])
         with torch.no_grad():
             for b in range(1, nb2):
-                out = m98.Part(w2, w2.g_s2b_pre(i))(*ins_list[b])
+                out = m98.Part(w2, w2.g_s2b_mid(i))(*ins_list[b])
                 for r, t in zip(refs[b], out):
                     if cos_sim(r.cpu().numpy(), t.cpu().numpy()) < 0.9999:
-                        sys.exit(f"❌ g_s2b_pre{i} batch {b} 不一致")
+                        sys.exit(f"❌ g_s2b_mid{i} batch {b} 不一致")
 
     # end（block 3 奇数 PRoPE + tail）
     bi = nblk2 - 1
@@ -348,40 +332,29 @@ def main() -> None:
     for i in range(1, nblk3):
         bi = i - 1
         odd_post = (bi % 2 == 1)
+        odd_pre = (i % 2 == 1)
         ctx_full = s3_ref["ctx"][bi]
         xin_full = s3_ref["x_in"][bi]
         xout_full = s3_ref["x_out"][bi]
+        q_full, k_full, v_full = s3_ref["qkv"][i]
         ins_list, refs = [], []
         for b in range(nb5):
             ctx_b = s3_odd_ctx(ctx_full, b) if odd_post else ctx_full[s3_batch_view(b)]
             ins_list.append([ctx_b, xin_full[s3_batch_view(b)], P3[:, s3_batch_view(b)], Pi3[:, s3_batch_view(b)]])
-            refs.append([xout_full[s3_batch_view(b)]])
-        export_seg(f"g_s3b_post{i}", w5, w5.g_s3b_post(i), ins_list[0],
-                   ["ctx", "x", "P3", "Pinv3"], ["x"], refs[0])
-        with torch.no_grad():
-            for b in range(1, nb5):
-                out = m98.Part(w5, w5.g_s3b_post(i))(*ins_list[b])
-                if cos_sim(refs[b][0].cpu().numpy(), out[0].cpu().numpy()) < 0.9999:
-                    sys.exit(f"❌ g_s3b_post{i} batch {b} 不一致")
-
-        odd_pre = (i % 2 == 1)
-        xin_full = s3_ref["x_in"][i]
-        q_full, k_full, v_full = s3_ref["qkv"][i]
-        ins_list, refs = [], []
-        for b in range(nb5):
-            ins_list.append([xin_full[s3_batch_view(b)], P3[:, s3_batch_view(b)], Pi3[:, s3_batch_view(b)]])
             if odd_pre:
-                refs.append([s3_odd_qkv(q_full, b), s3_odd_qkv(k_full, b), s3_odd_qkv(v_full, b)])
+                refs.append([s3_odd_qkv(q_full, b), s3_odd_qkv(k_full, b), s3_odd_qkv(v_full, b),
+                             xout_full[s3_batch_view(b)]])
             else:
-                refs.append([q_full[s3_batch_view(b)], k_full[s3_batch_view(b)], v_full[s3_batch_view(b)]])
-        export_seg(f"g_s3b_pre{i}", w5, w5.g_s3b_pre(i), ins_list[0],
-                   ["x", "P3", "Pinv3"], ["q", "k", "v"], refs[0])
+                refs.append([q_full[s3_batch_view(b)], k_full[s3_batch_view(b)], v_full[s3_batch_view(b)],
+                             xout_full[s3_batch_view(b)]])
+        export_seg(f"g_s3b_mid{i}", w5, w5.g_s3b_mid(i), ins_list[0],
+                   ["ctx", "x", "P3", "Pinv3"], ["q", "k", "v", "x"], refs[0])
         with torch.no_grad():
             for b in range(1, nb5):
-                out = m98.Part(w5, w5.g_s3b_pre(i))(*ins_list[b])
+                out = m98.Part(w5, w5.g_s3b_mid(i))(*ins_list[b])
                 for r, t in zip(refs[b], out):
                     if cos_sim(r.cpu().numpy(), t.cpu().numpy()) < 0.9999:
-                        sys.exit(f"❌ g_s3b_pre{i} batch {b} 不一致")
+                        sys.exit(f"❌ g_s3b_mid{i} batch {b} 不一致")
 
     bi = nblk3 - 1
     ctx_full = s3_ref["ctx"][bi]
@@ -412,15 +385,13 @@ def main() -> None:
         for i in range(1, nblk2):
             bi = i - 1
             odd_post = (bi % 2 == 1)
-            x_outs = []
+            x_outs, qs, ks, vs = [], [], [], []
             for b in range(nb2):
                 ctx_b = ctx[s2_batch_group(b)] if odd_post else ctx[s2_batch_view(b)]
-                x_outs.append(m98.Part(w2, w2.g_s2b_post(i))(ctx_b, x[s2_batch_view(b)], P2[b:b + 1], Pi2[b:b + 1])[0])
+                q, k, v, xo = m98.Part(w2, w2.g_s2b_mid(i))(ctx_b, x[s2_batch_view(b)],
+                                                            P2[b:b + 1], Pi2[b:b + 1])
+                x_outs.append(xo); qs.append(q); ks.append(k); vs.append(v)
             x = torch.cat(x_outs)  # [10,L,C]
-            qs, ks, vs = [], [], []
-            for b in range(nb2):
-                q, k, v = m98.Part(w2, w2.g_s2b_pre(i))(x[s2_batch_view(b)], P2[b:b + 1], Pi2[b:b + 1])
-                qs.append(q); ks.append(k); vs.append(v)
             if i % 2 == 1:
                 q_cat, k_cat, v_cat = torch.cat(qs), torch.cat(ks), torch.cat(vs)  # [5,C,2L]
                 ctx = m98.gpu_emulate(q_cat, k_cat, v_cat)                         # [5,2L,C]
@@ -445,20 +416,16 @@ def main() -> None:
         for i in range(1, nblk3):
             bi = i - 1
             odd_post = (bi % 2 == 1)
-            x_outs = []
+            x_outs, qs, ks, vs = [], [], [], []
             for b in range(nb5):
                 if odd_post:
-                    Ltot = ctx.shape[1]
                     ctx_b = ctx[:, b * B5 * L3v:(b + 1) * B5 * L3v, :]
                 else:
                     ctx_b = ctx[s3_batch_view(b)]
-                x_outs.append(m98.Part(w5, w5.g_s3b_post(i))(ctx_b, x[s3_batch_view(b)],
-                                                             P3[:, s3_batch_view(b)], Pi3[:, s3_batch_view(b)])[0])
+                q, k, v, xo = m98.Part(w5, w5.g_s3b_mid(i))(ctx_b, x[s3_batch_view(b)],
+                                                            P3[:, s3_batch_view(b)], Pi3[:, s3_batch_view(b)])
+                x_outs.append(xo); qs.append(q); ks.append(k); vs.append(v)
             x = torch.cat(x_outs)  # [10,L,C]
-            qs, ks, vs = [], [], []
-            for b in range(nb5):
-                q, k, v = m98.Part(w5, w5.g_s3b_pre(i))(x[s3_batch_view(b)], P3[:, s3_batch_view(b)], Pi3[:, s3_batch_view(b)])
-                qs.append(q); ks.append(k); vs.append(v)
             if i % 2 == 1:
                 # 每个 batch [1,C,5L]；按通道拼成 [1,C,10L]
                 q_cat = torch.cat(qs, dim=2); k_cat = torch.cat(ks, dim=2); v_cat = torch.cat(vs, dim=2)

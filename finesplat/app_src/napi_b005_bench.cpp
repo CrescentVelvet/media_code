@@ -361,8 +361,10 @@ const Src X3B = {SRC_PREV, nullptr, 4, 0, 1};
 const Src S3V = {SRC_PREV_SLICE, nullptr, 5, 0, 10};
 const Src R2 = {SRC_PREV_SLICE, nullptr, 6, 0, 10};
 
-// GPU 注意力模式的链（与 98 号 part_specs_gpu 一致）。stage1 各段按单视角模型逐视角跑，GPU 步在整批视角上做；
-// stage2/3 整批。GPU 步的 store 键固定为 q/k/v → ctx。
+// GPU 注意力模式的链（与 137 号批量导出一致）。相邻 post(i-1)+pre(i) 合并为 mid 段（输出 q/k/v/x），
+// stage1 逐视角，stage2 每批 2 视角、stage3 每批 5 视角；GPU 步在整批/分组视角上做。
+// 链共 31 个注意力段 + DPT：Stage-1 5 项（0..4）、Stage-2 9 项（5..13）、Stage-3 17 项（14..30）、DPT 31+。
+// GPU 步的 store 键固定为 q/k/v → ctx；x 为阶段内预分配的残差流缓冲，mid 段按单元原地读写。
 static std::vector<PartSpec> MakeChainGpu(int R) {
    const std::string s = "b005_k9050_v10_r" + std::to_string(R) + "_";
    const int L1 = 4 + (R / 8) * (R / 8);     // stage1 序列长（register + patch token）
@@ -396,20 +398,12 @@ static std::vector<PartSpec> MakeChainGpu(int R) {
     };
    auto sl = [](int part, int out) { return Src{SRC_PREV_SLICE, nullptr, part, out, 10}; };   // 逐视角切片
    auto whole = [](int part, int out) { return Src{SRC_PREV, nullptr, part, out, 1}; };
-   // ---- stage1（2 块）：tok → pre0 → [GPU] → mid1（接 GPU）→ end ----
-   const int x0 = pv("g_s1_tok", {{SRC_FILE_SLICE, "raymap", -1, -1, 10}}, {"x0"});
-   int g = -1;
-   {
-       const int pre0 = pv("g_s1_pre0", {sl(x0, 0)}, {"q", "k", "v"});
-       (void)pre0;
-       g = gpu(4, L1, 10);
-   }
-   int xPrev = x0;
-   for (int i = 1; i < 2; ++i) {
-       xPrev = pv("g_s1_mid" + std::to_string(i), {sl(g, 0), sl(xPrev, i == 1 ? 0 : 3)}, {"q", "k", "v", "x"});
-       g = gpu(4, L1, 10);
-   }
-   const int s1 = pv("g_s1_end", {sl(g, 0), sl(xPrev, 3)}, {"x1", "s1"});
+   // ---- stage1（2 块）：tok+pre0 → [GPU] → mid1（post0+pre1）→ [GPU] → end ----
+   const int x0 = pv("g_s1_tok_pre0", {{SRC_FILE_SLICE, "raymap", -1, -1, 10}}, {"q", "k", "v", "x"});
+   int g = gpu(4, L1, 10);
+   const int s1Mid1 = pv("g_s1_mid1", {sl(g, 0), sl(x0, 3)}, {"q", "k", "v", "x"});
+   g = gpu(4, L1, 10);
+   const int s1 = pv("g_s1_end", {sl(g, 0), sl(s1Mid1, 3)}, {"x1", "s1"});
    (void)s1;
      // ---- stage2：4 块（偶 RoPE 10 条单视角序列；奇 PRoPE 5 条 2 视角序列）----
      // NPU 段按 2 视角批量跑（5 批）：偶数 RoPE 块输出 [2,C,L]；奇数 PRoPE 块输出 [1,C,2L]，
@@ -420,16 +414,14 @@ static std::vector<PartSpec> MakeChainGpu(int R) {
      const int pre2 = bv(2, "g_s2b_pre0", {sl(x1w, 0), PMv, PIMv}, {"q", "k", "v"});
    (void)pre2;
     g = gpu(8, L2 + 4, 10, 1);
-       // 每个 Transformer 块 = post 段（上一块注意力的输出变换 + MLP，输出残差 x）→ pre 段（本块 LN + qkv + RoPE/PRoPE）→ GPU 注意力。
-    // post 与 pre 分成两个 omc：合并时 post 的输出 x 同时被当作段输出和 pre 的 LayerNorm 输入，真机会被原地改写（x cos 0.35）
-     // 残差 x 的来源（段号, 输出下标）。post 段的输出键按奇偶交替用 xa/xb：批量循环里第 0 批先分配输出缓冲，
-     // 若输出与「上一段的 x」同名，下一批会读到被重新分配清零的缓冲。
+     // 每个 Transformer 块 = mid 段（post(i-1)+pre(i) 合并，输出 q/k/v/x）→ GPU 注意力。
+     // x 消费者与输出走 _tap/_tap2 两个独立旁路，避免真机 LayerNorm 原地写回污染输出；
+     // 阶段开始时预分配 store["x"]，每个 batch 先读 x 切片再写回同一片，省掉 xa/xb 交替。
     int xp = x1w, xo = 0;
     for (int i = 1; i < 4; ++i) {
-         const int post = bv(2, "g_s2b_post" + std::to_string(i), {sl(g, 0), sl(xp, xo), PMv, PIMv}, {i % 2 == 1 ? "xa" : "xb"});
-         bv(2, "g_s2b_pre" + std::to_string(i), {sl(post, 0), PMv, PIMv}, {"q", "k", "v"});
-        xp = post;
-        xo = 0;
+         const int mid = bv(2, "g_s2b_mid" + std::to_string(i), {sl(g, 0), sl(xp, xo), PMv, PIMv}, {"q", "k", "v", "x"});
+        xp = mid;
+        xo = 3;
          g = (i % 2 == 1) ? gpu(8, 2 * (L2 + 4), 5, 2) : gpu(8, L2 + 4, 10, 1);
     }
     const int x2 = bv(2, "g_s2b_end", {sl(g, 0), sl(xp, xo), PMv, PIMv}, {"x2", "s2"});
@@ -443,10 +435,9 @@ static std::vector<PartSpec> MakeChainGpu(int R) {
        xp = x2;
     xo = 0;
     for (int i = 1; i < 8; ++i) {
-         const int post = bv(5, "g_s3b_post" + std::to_string(i), {sl(g, 0), sl(xp, xo), PMv, PIMv}, {i % 2 == 1 ? "xa" : "xb"});
-         bv(5, "g_s3b_pre" + std::to_string(i), {sl(post, 0), PMv, PIMv}, {"q", "k", "v"});
-        xp = post;
-        xo = 0;
+         const int mid = bv(5, "g_s3b_mid" + std::to_string(i), {sl(g, 0), sl(xp, xo), PMv, PIMv}, {"q", "k", "v", "x"});
+        xp = mid;
+        xo = 3;
          g = (i % 2 == 1) ? gpu(16, 10 * L3n, 1, 5) : gpu(16, L3n, 10, 1);
     }
     const int s3 = bv(5, "g_s3b_end", {sl(g, 0), sl(xp, xo), PMv, PIMv}, {"s3"});
@@ -1099,9 +1090,9 @@ void Execute(napi_env env, void *data) {
     };
 
     // 加载第 k 个 NPU 段一次，按整批/逐视角/逐组执行 reps 次。
-    // beforeUnit/afterUnit 是流水钩子：例如 Stage-1 pre0 每算完一个视角就提交 GPU 任务，
-    // 下一段 mid1 在写该视角前先等待它的 GPU 结果；reuseQkv=true 时 q/k/v 写入调用方
-    // 预分配好的整块 store，避免 assign 清零/重分配把仍在排队的 GPU 输入覆盖掉。
+    // beforeUnit/afterUnit 是流水钩子：每算完一个视角/批就提交 GPU 任务，下一段 mid 在写该单元前
+    // 先等待上一 GPU 步完成；reuseQkv=true 时 q/k/v/x 写入 prepareStage 预分配的整块 store，
+    // 避免 assign 清零/重分配把仍在排队的 GPU 输入或尚未消费的 x 切片覆盖掉。
     auto runNpuPart = [&](size_t k,
                           const std::function<bool(int)> &beforeUnit,
                           const std::function<bool(int)> &afterUnit,
@@ -1145,8 +1136,9 @@ void Execute(napi_env env, void *data) {
             runner.Destroy();
             return false;
         }
-        // 输出缓冲在第 0 次输入拷贝之后再分配（见循环内）：GPU 链的 mid 段输入与输出同名（都是 x），
-        // 先 assign 清零会把还没喂进去的输入抹掉（真机实测 p10 in[1] 全 0 → post 算错，cos 0.40）
+        // q/k/v/x 由 prepareStage 预分配，逐单元复用；其余输出在第 0 次输入拷贝之后再分配。
+        // mid 段的输入 x 与输出 x 同名同片：先 memcpy 输入到 NPU 张量，RunOnce 后再写回该切片，
+        // 因此同一缓冲原地读写是顺序安全的（真机旧写法先 assign 清零会把后续切片抹掉）。
         const int batch = chain[k].batchViews > 0 ? chain[k].batchViews : 1;
         const int reps = chain[k].perView ? kViews : (chain[k].batchViews > 0 ? kViews / chain[k].batchViews : 1);
         if (kViews % batch != 0) {
@@ -1174,7 +1166,7 @@ void Execute(napi_env env, void *data) {
                     const char *nm = chain[k].outNames[i];
                     const bool reuse = reuseQkv &&
                                        (std::strcmp(nm, "q") == 0 || std::strcmp(nm, "k") == 0 ||
-                                        std::strcmp(nm, "v") == 0);
+                                        std::strcmp(nm, "v") == 0 || std::strcmp(nm, "x") == 0);
                     const size_t need = runner.outBytes[i] * static_cast<size_t>(reps);
                     if (reuse) {
                         if (store[nm].size() != need || !storeF16[nm]) {
@@ -1415,15 +1407,15 @@ void Execute(napi_env env, void *data) {
         return i < NP && chain[i].omc.find(needle) != std::string::npos;
     };
     const bool gpuPipelineSupported =
-        ctx->gpuAttn && NP >= 42 &&
-        partHas(0, "g_s1_tok") && partHas(1, "g_s1_pre0") && chain[2].gpu &&
-        partHas(3, "g_s1_mid1") && chain[4].gpu && partHas(5, "g_s1_end") &&
-        partHas(6, "g_s2b_pre0") && chain[7].gpu && partHas(17, "g_s2b_end") &&
-        partHas(18, "g_s3b_pre0") && chain[19].gpu && partHas(41, "g_s3b_end");
+        ctx->gpuAttn && NP >= 31 &&
+        partHas(0, "g_s1_tok_pre0") && chain[1].gpu &&
+        partHas(2, "g_s1_mid1") && chain[3].gpu && partHas(4, "g_s1_end") &&
+        partHas(5, "g_s2b_pre0") && chain[6].gpu && partHas(13, "g_s2b_end") &&
+        partHas(14, "g_s3b_pre0") && chain[15].gpu && partHas(30, "g_s3b_end");
 
     // NPU/GPU 流水调度：
-    //   Stage-1：逐视角提交 GPU，mid1 每视角等完上一块 GPU 后立刻跑并提交下一块 GPU；
-    //   Stage-2：每 2 视角一组，pre 组完成后提交，post 组运行前只等待本组；
+    //   Stage-1：逐视角提交 GPU，tok_pre0 / mid1 每视角跑完立刻提交下一块 GPU；
+    //   Stage-2：每 2 视角一组，mid 段每组先等上一 GPU 步的对应组，再算 post+pre 并提交下一 GPU 步；
     //   Stage-3：每 5 视角一组，RoPE 按视角提交；PRoPE 需两组拼成 10 视角长序列，只提交一次。
     // NNRt 始终只由当前线程串行调用；Vulkan 由 gpuWorker 的独立线程独占。
     auto runGpuPipeline = [&](bool allowRetry) -> bool {
@@ -1465,18 +1457,18 @@ void Execute(napi_env env, void *data) {
             return true;
         };
 
-        // 每个阶段开始时等上一阶段 GPU 全部结束，再一次性准备 q/k/v/ctx 整块缓冲。
+        // 每个阶段开始时等上一阶段 GPU 全部结束，再一次性准备 q/k/v/ctx/x 整块缓冲。
         // 同一阶段内各 NPU 段按单元原位覆盖切片，不再 assign/重分配，避免覆盖仍在排队的 GPU 输入。
         auto prepareStage = [&](int gpuK) -> bool {
             if (!waitAllGpu()) return false;
             const PartSpec &g = chain[static_cast<size_t>(gpuK)];
             const size_t C = static_cast<size_t>(g.gpuHeads) * 64u;
             const size_t total = C * static_cast<size_t>(g.gpuL) * static_cast<size_t>(g.gpuViews) * 2u;
-            for (const char *nm : {"q", "k", "v", "ctx"}) {
-                store[nm].resize(total);
+            for (const char *nm : {"q", "k", "v", "ctx", "x"}) {
+                store[nm].assign(total, 0);
                 storeF16[nm] = true;
             }
-            OH_LOG_INFO(LOG_APP, "B005 pipeline stage buffers: q/k/v/ctx each %{public}zu MB",
+            OH_LOG_INFO(LOG_APP, "B005 pipeline stage buffers: q/k/v/ctx/x each %{public}zu MB",
                         total >> 20);
             return true;
         };
@@ -1597,9 +1589,19 @@ void Execute(napi_env env, void *data) {
         auto runNpuRetry = [&](size_t k, int clearGpuK,
                                const std::function<bool(int)> &before,
                                const std::function<bool(int)> &after,
-                               bool reuseQkv) -> bool {
-            if (runNpuPart(k, before, after, reuseQkv)) return true;
+                               bool reuseQkv, bool inPlaceX = false) -> bool {
+            int started = -1;
+            auto trackBefore = [&](int u) {
+                started = u;
+                return before ? before(u) : true;
+            };
+            if (runNpuPart(k, trackBefore, after, reuseQkv)) return true;
             if (!allowRetry) return false;
+            // mid 段的 x 是原地读写：失败在 unit>0 时前几片已被 post 结果覆盖，重跑会把 post 再算一次
+            if (inPlaceX && started > 0) {
+                fail(std::string("pipeline retry unsafe after partial in-place x p") + std::to_string(k));
+                return false;
+            }
             OH_LOG_WARN(LOG_APP, "B005 pipeline retry p%{public}zu after %{public}s", k, err.c_str());
             if (!waitAllGpu()) return false;
             ctx->error.clear();
@@ -1609,37 +1611,32 @@ void Execute(napi_env env, void *data) {
         };
 
         // ---- Stage-1：逐视角（10 条独立序列）----
-        const int s1Tok = 0, s1Pre0 = 1, s1Gpu0 = 2, s1Mid1 = 3, s1Gpu1 = 4, s1End = 5;
-        if (!runNpuRetry(static_cast<size_t>(s1Tok), -1, {}, {}, false)) return false;
+        const int s1TokPre0 = 0, s1Gpu0 = 1, s1Mid1 = 2, s1Gpu1 = 3, s1End = 4;
         if (!prepareStage(s1Gpu0)) return false;
-        if (!runNpuRetry(static_cast<size_t>(s1Pre0), s1Gpu0, {},
-                         [&](int u) { return submitUnitJobs(s1Pre0, s1Gpu0, u); }, true)) return false;
+        if (!runNpuRetry(static_cast<size_t>(s1TokPre0), s1Gpu0, {},
+                         [&](int u) { return submitUnitJobs(s1TokPre0, s1Gpu0, u); }, true)) return false;
         notifyGpuPart(s1Gpu0);
         if (!runNpuRetry(static_cast<size_t>(s1Mid1), s1Gpu1,
                          [&](int u) { return waitJobs(unitJobs[static_cast<size_t>(s1Gpu0)][static_cast<size_t>(u)]); },
-                         [&](int u) { return submitUnitJobs(s1Mid1, s1Gpu1, u); }, true)) return false;
+                         [&](int u) { return submitUnitJobs(s1Mid1, s1Gpu1, u); }, true, true)) return false;
         notifyGpuPart(s1Gpu1);
         if (!runNpuRetry(static_cast<size_t>(s1End), -1,
                          [&](int u) { return waitJobs(unitJobs[static_cast<size_t>(s1Gpu1)][static_cast<size_t>(u)]); },
                          {}, false)) return false;
 
         // ---- Stage-2：每 2 视角一组（5 组）----
-        const int s2Pre0 = 6, s2Gpu0 = 7, s2End = 17;
+        const int s2Pre0 = 5, s2Gpu0 = 6, s2End = 13;
         if (!prepareStage(s2Gpu0)) return false;
         if (!runNpuRetry(static_cast<size_t>(s2Pre0), s2Gpu0, {},
                          [&](int u) { return submitUnitJobs(s2Pre0, s2Gpu0, u); }, true)) return false;
         notifyGpuPart(s2Gpu0);
         int prevGpu = s2Gpu0;
         for (int i = 1; i <= 3; ++i) {
-            const int post = 8 + 3 * (i - 1);
-            const int pre = 9 + 3 * (i - 1);
-            const int gpu = 10 + 3 * (i - 1);
-            if (!runNpuRetry(static_cast<size_t>(post), -1,
+            const int mid = 7 + 2 * (i - 1);
+            const int gpu = 8 + 2 * (i - 1);
+            if (!runNpuRetry(static_cast<size_t>(mid), gpu,
                              [&](int u) { return waitJobs(unitJobs[static_cast<size_t>(prevGpu)][static_cast<size_t>(u)]); },
-                             {}, false)) return false;
-            if (!waitAllGpu()) return false;
-            if (!runNpuRetry(static_cast<size_t>(pre), gpu, {},
-                             [&](int u) { return submitUnitJobs(pre, gpu, u); }, true)) return false;
+                             [&](int u) { return submitUnitJobs(mid, gpu, u); }, true, true)) return false;
             notifyGpuPart(gpu);
             prevGpu = gpu;
         }
@@ -1648,22 +1645,18 @@ void Execute(napi_env env, void *data) {
                          {}, false)) return false;
 
         // ---- Stage-3：每 5 视角一组（2 组）；奇数块 PRoPE 需两组拼 10 视角长序列 ----
-        const int s3Pre0 = 18, s3Gpu0 = 19, s3End = 41;
+        const int s3Pre0 = 14, s3Gpu0 = 15, s3End = 30;
         if (!prepareStage(s3Gpu0)) return false;
         if (!runNpuRetry(static_cast<size_t>(s3Pre0), s3Gpu0, {},
                          [&](int u) { return submitUnitJobs(s3Pre0, s3Gpu0, u); }, true)) return false;
         notifyGpuPart(s3Gpu0);
         prevGpu = s3Gpu0;
         for (int i = 1; i <= 7; ++i) {
-            const int post = 20 + 3 * (i - 1);
-            const int pre = 21 + 3 * (i - 1);
-            const int gpu = 22 + 3 * (i - 1);
-            if (!runNpuRetry(static_cast<size_t>(post), -1,
+            const int mid = 16 + 2 * (i - 1);
+            const int gpu = 17 + 2 * (i - 1);
+            if (!runNpuRetry(static_cast<size_t>(mid), gpu,
                              [&](int u) { return waitJobs(unitJobs[static_cast<size_t>(prevGpu)][static_cast<size_t>(u)]); },
-                             {}, false)) return false;
-            if (!waitAllGpu()) return false;
-            if (!runNpuRetry(static_cast<size_t>(pre), gpu, {},
-                             [&](int u) { return submitUnitJobs(pre, gpu, u); }, true)) return false;
+                             [&](int u) { return submitUnitJobs(mid, gpu, u); }, true, true)) return false;
             notifyGpuPart(gpu);
             prevGpu = gpu;
         }
@@ -1672,7 +1665,7 @@ void Execute(napi_env env, void *data) {
                          {}, false)) return false;
 
         // ---- DPT / 高斯解码 ----
-        for (size_t k = 42; k < NP; ++k) {
+        for (size_t k = 31; k < NP; ++k) {
             if (!runPart(k)) {
                 if (!allowRetry) return false;
                 OH_LOG_WARN(LOG_APP, "B005 pipeline retry p%{public}zu after %{public}s", k, err.c_str());
@@ -1880,7 +1873,7 @@ napi_value RunB005Recon(napi_env env, napi_callback_info info) {
     }
     auto *ctx = new B005Ctx();
     ctx->recon = true;
-    // 默认 768² + GPU 注意力链（同事架构：20 段 NPU + Vulkan FA2）；传 res=256, gpuAttn=false 可退回 NPU 整段链
+    // 默认 768² + GPU 注意力链（同事架构：19 段 NPU + Vulkan FA2）；传 res=256, gpuAttn=false 可退回 NPU 整段链
     ctx->res = 768;
     ctx->gpuAttn = true;
     ctx->dump = true;   // 重建时总是落盘实际输入（image/fx/c2w），供 PC 侧对拍

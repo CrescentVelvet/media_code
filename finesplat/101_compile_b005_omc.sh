@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 101 号（WSL）：B005 → Kirin 9050 端侧产物。98 导出 8 段 ONNX → omg 编译 .omc → 拷进 App bundle + 写 manifest.tsv。
+# 101 号（WSL）：B005 → Kirin 9050 端侧产物。98/137 导出 ONNX → omg 编译 .omc → 拷进 App bundle + 写 manifest.tsv。
 #
 # 用法（WSL Ubuntu2404，需 conda env finesplat + CANN Kit omg，见 README_k9050_deploy.md）：
 #   bash finesplat/101_compile_b005_omc.sh                 # 导出 + 编译 + 入 bundle
@@ -39,8 +39,9 @@ export TWOXPLAT_REPO="${TWOXPLAT_REPO:-/mnt/c/code/2Xplat}"
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
 # ≥384² 时 stage2 拆成 p1a/p1b/p1c（与 98 号一致）
 if [ "${B005_GPU_ATTN:-0}" = "1" ]; then
-  # GPU 注意力模式（137 号批量导出）：stage1 单视角；stage2 按 2 视角批量（5 批）；stage3 按 5 视角批量（2 批）
-  G_PARTS="g_s1_tok g_s1_pre0 g_s1_mid1 g_s1_end g_s2b_pre0 g_s2b_post1 g_s2b_pre1 g_s2b_post2 g_s2b_pre2 g_s2b_post3 g_s2b_pre3 g_s2b_end g_s3b_pre0 g_s3b_post1 g_s3b_pre1 g_s3b_post2 g_s3b_pre2 g_s3b_post3 g_s3b_pre3 g_s3b_post4 g_s3b_pre4 g_s3b_post5 g_s3b_pre5 g_s3b_post6 g_s3b_pre6 g_s3b_post7 g_s3b_pre7 g_s3b_end"
+  # GPU 注意力模式（137 号）：相邻 post(i-1)+pre(i) 合并为 mid 段，Stage-2 每批 2 视角、Stage-3 每批 5 视角
+  # 19 段 = stage1 3 + stage2 5 + stage3 9 + DPT 2；链上另有 14 个 GPU 注意力步 + 1 个 CPU 解码步
+  G_PARTS="g_s1_tok_pre0 g_s1_mid1 g_s1_end g_s2b_pre0 g_s2b_mid1 g_s2b_mid2 g_s2b_mid3 g_s2b_end g_s3b_pre0 g_s3b_mid1 g_s3b_mid2 g_s3b_mid3 g_s3b_mid4 g_s3b_mid5 g_s3b_mid6 g_s3b_mid7 g_s3b_end"
   if [ "${B005_RES:-256}" -ge 768 ]; then DPT_PARTS="p4_dpt_a_v1 p5_dpt_raw_v1"; else DPT_PARTS="p4_dpt_a_v1 p5_dpt_b_v1"; fi
   PARTS="$G_PARTS $DPT_PARTS"
   if [ "$B005_SKIP_DPT" = "1" ]; then COMPILE_PARTS="$G_PARTS"; else COMPILE_PARTS="$PARTS"; fi
@@ -78,8 +79,8 @@ if [ "${SKIP_EXPORT:-0}" != "1" ]; then
   [ $rc -eq 0 ] || { echo "❌ FAILED: ONNX 导出 rc=$rc，日志 $_log" >&2; exit 1; }
 fi
 
-# ── 2) omg 编译 8 段（IO 显式 FP32；priority 保持 5，15 会编出坏核）──
-echo "🚀 [101] omg 编译 8 段 → $B005_OMC_DIR"
+# ── 2) omg 编译（IO 显式 FP32/FP16；priority 保持 5，15 会编出坏核）──
+echo "🚀 [101] omg 编译 → $B005_OMC_DIR"
 # 编译环境未修复（omg 包装脚本无补丁）时先跑 105 号：否则 ascendC 内核库的进程内 Python 起不来
 _omg_wrap="${CANN_HOME:-$HOME/Ascend/cann-9.2.0}/omg/tools/tools_omg/omg"
 [ -f "$_omg_wrap" ] && ! grep -q OMG_FORCE_CANN_LOADER "$_omg_wrap" && bash "$SCRIPT_DIR/105_setup_omg_env.sh"
@@ -101,7 +102,7 @@ def ti(i):
         d = [dd.dim_value if dd.HasField("dim_value") else -1 for dd in x.type.tensor_type.shape.dim]
         return len(d) == 4 and d[-1] == 4 and d[-2] == 4
     last2 = {x.name for x in m.graph.input if is_mat(x)}
-    if not g or n == "g_s1_tok" or i.name in last2:
+    if not g or n == "g_s1_tok_pre0" or i.name in last2:
         return "FP32"
     return "FP16"
 print("--input_type=" + ";".join(i.name + ":" + ti(i) for i in m.graph.input),
@@ -162,7 +163,20 @@ for n in $PARTS; do
   echo "  ✅ models/${STEM}_${n}_omc.omc $(stat -c %s "$dst")"
 done
 if [ "${B005_GPU_ATTN:-0}" = "1" ]; then
-  rm -f "$BUNDLE/models/${STEM}_g_s2v_"*.omc "$BUNDLE/models/${STEM}_g_s3v_"*.omc
+  # 合并 post+pre 后旧段不再使用；清掉 bundle 里不在 G_PARTS 中的 g_* omc（含历史 g_s2v/g_s3v/g_s2_mid 等）
+  for f in "$BUNDLE/models/${STEM}_g_"*_omc.omc; do
+    [ -e "$f" ] || continue
+    base="$(basename "$f")"
+    name="${base#${STEM}_}"; name="${name%_omc.omc}"
+    keep=0
+    for n in $G_PARTS; do
+      if [ "$n" = "$name" ]; then keep=1; break; fi
+    done
+    if [ "$keep" != "1" ]; then
+      rm -f "$f"
+      echo "  🧹 清理旧段 $base"
+    fi
+  done
 fi
 # manifest 必须在拷贝之后写（字节数取自拷好的文件）；保持原顺序：表头 → 8 段模型 → 其它行（探针/测试向量）
 VER="${STEM}${B005_SUFFIX}_$(date +%m%d%H%M)"

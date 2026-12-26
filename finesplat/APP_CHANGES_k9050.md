@@ -126,3 +126,21 @@ cos 为 xyz 0.9961 / feature 0.99976 / scale 0.99991 / rotation 0.99875 / opacit
 - 复测拆解：墙钟 32.28 s、NPU 18.56 s、GPU job 14.00 s、加载 3.24 s、搬运 2.17 s、显式等 GPU 6.42 s、估算重叠 5.67 s。
 - 输出无 NaN，cos 与优化前一致：xyz 0.996113 / feature 0.999761 / scale 0.999912 / rotation 0.998751 / opacity 0.999595。
 - `B005_RECON` 回归成功：32.76 s，1,474,560 高斯，PLY 365,692,412 B；日志 `D:\dataset\测试数据\前馈重建训练结果\端侧部署\k9050_deploy_r256\bench_pipeline_768.log`。
+
+## 11. 合并 post/pre 段（2026-12-27）
+
+| 文件 / 锚点 | 改动 | 原因 |
+|---|---|---|
+| `98_export_b005_k9050.py`：`g_s1_tok_pre0`、`g_s2b_mid`、`g_s3b_mid` | 新增合并段：`tok+pre0`、`post(i-1)+pre(i)`，输出 `q,k,v,x`；`g_s1_mid` 输出改走 `_tap2(x)` | 相邻 NPU 段合并后链从 45 项降到 34 项，NPU OMC 30 → 19 段；LN 消费者与输出 x 用独立旁路避免原地写回污染 |
+| `137_export_b005_batch.py` | 导出 17 个新段（Stage-1 3、Stage-2 5、Stage-3 9），逐段与整链对拍改为调用 `mid` 段 | 去掉 post→pre 中转与 `xa/xb` 交替；768² 逐段 PyTorch/ORT cos≈1.000000，整链 x2/s2/s3 cos=1.0000000 |
+| `101_compile_b005_omc.sh` | `G_PARTS` 更新为 17 段；`g_s1_tok_pre0` 的 raymap 保持 FP32；bundle 自动清理不在 `G_PARTS` 中的旧 `g_*` omc | 避免旧 `g_s1_tok`/`g_s1_pre0`/`g_s2b_post*`/`g_s2b_pre1..3` 等残留；17 段 OMC 全部 `NPU:1, CPU:0` |
+| `napi_b005_bench.cpp`：`MakeChainGpu` | 链定义改为 Stage-1 5 项（0..4）、Stage-2 9 项（5..13）、Stage-3 17 项（14..30）、DPT 31+；`mid` 段输入 `ctx,x,P,Pinv`，输出 `q,k,v,x` | 与 137 号新段名/IO 对齐 |
+| `napi_b005_bench.cpp`：`prepareStage`、`runNpuPart` | 阶段开始时预分配 `store["x"]`（`q/k/v/ctx/x` 同尺寸）；`reuseQkv` 时把 `x` 一并纳入复用，不再 `assign` 清零 | 每个 batch 先拷 x 切片到 NPU 再写回同一片，省掉 `xa/xb` 交替与整块清零；失败重试若已写过 `x` 则拒绝重跑，避免 post 重复作用 |
+| `napi_b005_bench.cpp`：`gpuPipelineSupported`、`runGpuPipeline` | 守卫和调度改为新段号；Stage-2/3 的 mid 段直接接 GPU 步（每单元先等上一 GPU 步对应单元，再跑 mid 并提交下一 GPU 步）；DPT 从 31 开始 | 保持逐视角/逐组流水重叠，同时让每个 mid 单元的计算与上一 GPU 步重叠 |
+
+验证（Kirin 9050，768²，1 次预热 + 2 次计时）：
+
+- 真机 30.66 s（30.81 / 30.51），较上一版 32.28 s 省 1.62 s。
+- 拆解：NPU 18.46 s、GPU job 13.93 s、加载 2.56 s、搬运 1.97 s、显式等 GPU 5.84 s、估算重叠 6.42 s。
+- 输出无 NaN，cos：xyz 0.996984 / feature 0.999764 / scale 0.999913 / rotation 0.998758 / opacity 0.999595。
+- `B005_RECON` 回归成功：31.35 s，1,474,560 高斯，PLY 365,692,412 B；日志 `bench_pipeline_merged_768.log`。

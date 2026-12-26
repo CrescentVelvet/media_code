@@ -766,11 +766,18 @@ class K9050Appearance(nn.Module):
             return q, k, v
         return f
 
+    def g_s1_tok_pre0(self, raymap):
+        """tok + pre0 合并：输入 raymap，输出 q, k, v, x0。"""
+        x0 = self.g_s1_tok(raymap)[0]
+        q, k, v = self._attn_pre(self.m.stage1[0], _tap(x0), 1, False, None)
+        return q, k, v, _tap2(x0)
+
     def g_s1_mid(self, i):
         """post_{i-1} + pre_i：输入 (ctx_{i-1}, x_{i-1})，输出 q_i, k_i, v_i, x_i"""
         def f(ctx, x):
             x = self._attn_post(self.m.stage1[i - 1], x, ctx, None)
-            return (*self._attn_pre(self.m.stage1[i], _tap(x), 1, False, None), _tap(x))
+            # 消费者与输出走两个独立旁路（_tap / _tap2），避免真机 LayerNorm 原地写回污染输出 x
+            return (*self._attn_pre(self.m.stage1[i], _tap(x), 1, False, None), _tap2(x))
         return f
 
     def g_s1_end(self, ctx, x):
@@ -939,6 +946,14 @@ class K9050Appearance(nn.Module):
     def g_s2b_pre0(self, x, P, Pinv):
         return self._b_pre(2, 0, x, P, Pinv)
 
+    def g_s2b_mid(self, i):
+        """post_{i-1} + pre_i（批量）：输入 ctx, x, P, Pinv，输出 q, k, v, x。
+        x 走两个独立旁路（消费者 _tap、输出 _tap2），避免真机 LayerNorm 原地写回污染输出。"""
+        def f(ctx, x, P, Pinv):
+            x = self._b_post(2, i - 1, x, ctx, P, Pinv)
+            return (*self._b_pre(2, i, _tap(x), P, Pinv), _tap2(x))
+        return f
+
     def g_s2b_post(self, i):
         return lambda ctx, x, P, Pinv: (self._b_post(2, i - 1, x, ctx, P, Pinv),)
 
@@ -951,6 +966,12 @@ class K9050Appearance(nn.Module):
 
     def g_s3b_pre0(self, x, P, Pinv):
         return self._b_pre(3, 0, x, P, Pinv)
+
+    def g_s3b_mid(self, i):
+        def f(ctx, x, P, Pinv):
+            x = self._b_post(3, i - 1, x, ctx, P, Pinv)
+            return (*self._b_pre(3, i, _tap(x), P, Pinv), _tap2(x))
+        return f
 
     def g_s3b_post(self, i):
         return lambda ctx, x, P, Pinv: (self._b_post(3, i - 1, x, ctx, P, Pinv),)
