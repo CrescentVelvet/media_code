@@ -392,6 +392,7 @@ ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -L 6006:127.0.0.1:6
 | `ssh hq_jump` 要密码 | VPS 上没有本机公钥 | 按 2.3 末尾的命令重装 |
 | `ssh` 提示 `UNPROTECTED PRIVATE KEY FILE` | 私钥权限过开 | 按 2.1 执行 `icacls` |
 | `ssh hq_jump` / `ssh hq_h100` 报 `Not allowed at this time` 或握手阶段 `Connection closed` | 跳板机 sshd 9.9 默认开启来源惩罚（PerSourcePenalties）：本机出口 IP 有过「超过登录宽限时间」的连接后被临时拒绝，上限约 10 分钟 | 等几分钟再连，期间不要连续重试；长任务用 `nohup … &` 启动后隔段时间查日志，减少新建连接 |
+| `ssh -v` 显示 `SSH2_MSG_KEXINIT sent` 后 `Connection timed out`，`ping` 正常 | 本机到跳板机的路径 MTU 变小（2026-12-26 实测：1400 字节能通、1500 字节被丢），跳板机发回的握手大包过不去。会连带触发上一条的来源惩罚 | 管理员 PowerShell 执行 `netsh interface ipv4 set subinterface "WLAN 2" mtu=1400 store=persistent`（已设置过；换网络或网卡后若再出现同样现象，先 `ping -f -l 1472 65.49.231.154` 和 `ping -f -l 1400 …` 对比确认），再等惩罚期过后重连 |
 | `squeue -u $USER` 为空，但作业明明在跑 | 作业在 Slurm 里显示的用户名可能是 `00950754` 或 `hq_gsced_sc_qm54ret4` | 用 11 号监控脚本，或两个名字都查一遍 |
 | `squeue -j <作业号>` 报 `Invalid job id specified` | 作业在隐藏分区里，按作业号查不到，不代表作业已结束 | 以作业输出文件（`$E6_2_BASE/logs/*.out`）和训练进程为准 |
 
