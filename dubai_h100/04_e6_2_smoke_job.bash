@@ -10,7 +10,7 @@
 #SBATCH --output=%x_%j.out
 
 # 04 号：E6-2 **冒烟**（8 卡，默认 200 步）。原 canada_h100/71_e6_2_smoke_job.bash。
-# 按 E6_2_STAGE=A|A2|A3|B 选清单 / lr / warmup / 起点。A2 = depth-only 对照臂（HISI_B200_DEPTH_ONLY=1）。
+# 按 E6_2_STAGE=A1|A2|A3|B 选清单 / lr / warmup / 起点。A2 = depth-only 对照臂（HISI_B200_DEPTH_ONLY=1）。
 # 目的：① 显存峰值与 s/step 中位（05 号据此估墙钟）② 12d 自检硬门 ③ 深度/RGB 梯度范数比
 #       ④ 链路：起点载入、无 optimizer 恢复、步数从 1 起、无 OOM/NaN。**不产出可交付权重**。
 # 前置：02 号通过。必填：E6_2_STAGE、E6_2_DATA_LIST_A/B（起点用 _env.sh 的 E6_2_E3_CKPT）。
@@ -33,7 +33,7 @@ EXP_SC="$E6_2_EXPECT_SCALE_BIAS"
 API_KEYS="${E6_2_API_KEYS:-$REPO_2X/src/configs/api_keys.yaml}"
 STEPS="${E6_2_STAGE_STEPS:-60000}"
 DEPTH_W="${E6_2_DEPTH_W:-1000}"
-: "${E6_2_STAGE:?❌ 请设置 E6_2_STAGE=A|A2|A3|B}"
+: "${E6_2_STAGE:?❌ 请设置 E6_2_STAGE=A1|A2|A3|B}（A1 = 全 loss 四源版，旧名 A 已废弃）"
 : "${E6_2_DATA_LIST_A:?❌ 请设置 E6_2_DATA_LIST_A}"
 : "${E6_2_DATA_LIST_B:?❌ 请设置 E6_2_DATA_LIST_B}"
 export E6_2_E3_CKPT E6_2_DATA_LIST_A E6_2_DATA_LIST_B
@@ -44,13 +44,13 @@ BATCH="${E6_2_SMOKE_BATCH:-1}"
 SMOKE_STEPS="${E6_2_SMOKE_STEPS:-200}"
 
 case "$E6_2_STAGE" in
-    A|A3) LIST="$E6_2_DATA_LIST_A"; LR=1e-5; WARM=2000; INIT="${E6_2_INIT_CKPT:-$E6_2_E3_CKPT}" ;;   # A3 = 六源版 A 段，设置同 A，仅 OUT_DIR 区分
+    A1|A3) LIST="$E6_2_DATA_LIST_A"; LR=1e-5; WARM=2000; INIT="${E6_2_INIT_CKPT:-$E6_2_E3_CKPT}" ;;   # A3 = 六源版 A 段，设置同 A，仅 OUT_DIR 区分
     A2) LIST="$E6_2_DATA_LIST_A"; LR=1e-5; WARM=2000; INIT="${E6_2_INIT_CKPT:-$E6_2_E3_CKPT}"
         export HISI_B200_DEPTH_ONLY=1
         echo "🧪 [E6-2-A2] depth-only 对照臂：RGB / perceptual / opacity 正则不进总损失" ;;
     B) LIST="$E6_2_DATA_LIST_B"; LR=5e-6; WARM=1000
        # B 段按起点臂区分（2026-12-25）：B1 = 从 A1 起，B2 = 从 A2 起；目录 / 冒烟产物都带臂后缀
-       : "${E6_2_B_FROM:?❌ B 段必须给 E6_2_B_FROM=A|A2（B1 从 A1 起 = 目录 formal_A_*，B2 从 A2 起 = formal_A2_*）}"
+       : "${E6_2_B_FROM:?❌ B 段必须给 E6_2_B_FROM=A1|A2（B1 从 A1 起 = 目录 formal_A1_*，B2 从 A2 起 = formal_A2_*）}"
        INIT="${E6_2_INIT_CKPT:-$(ls -1 "$BASE"/formal_${E6_2_B_FROM}_8gpu_b*/ckpt_formal/ckpt_*.pt 2>/dev/null | sort | tail -1)}" ;;
     *) die "E6_2_STAGE 只能是 A / A2 / A3 / B（当前 '$E6_2_STAGE'）" ;;
 esac

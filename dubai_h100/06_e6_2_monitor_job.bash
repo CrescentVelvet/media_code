@@ -15,7 +15,7 @@
 #   闸门 1（A-60K）：与起点的报告对照，几何是否学进去
 #   闸门 2（B20/40/60K）：分布是否停留在 A-60K 附近、不向起点的坍缩分布退
 #
-# 必填：E6_2_STAGE=A|A2|A3|B。可选：E6_2_CKPTS=20000,40000,60000（默认全部档）、
+# 必填：E6_2_STAGE=A1|A2|A3|B。可选：E6_2_CKPTS=20000,40000,60000（默认全部档）、
 #       E6_2_DATA_LIST（默认 DL3DV 960P test 清单）、E6_2_SCENES（默认 4）、E6_2_RES（默认取 _env.sh，r0=768）。
 # 参照：E6_2_REF_CKPT_DIR=<含起点单档的目录> 时，同口径再跑一遍作对照（输出 diag_ref_*.json）。
 set -o pipefail
@@ -32,8 +32,8 @@ PY2X="$E6_2_PY"
 DATA_LIST="${E6_2_DATA_LIST:-$DL3DV_960_TEST}"
 SCENES="${E6_2_SCENES:-4}"
 RES="$E6_2_RES"
-: "${E6_2_STAGE:?❌ 请设置 E6_2_STAGE=A|A2|A3|B}"
-TAG="$E6_2_STAGE"; [ "$E6_2_STAGE" = "B" ] && { : "${E6_2_B_FROM:?❌ B 段监控必须给 E6_2_B_FROM=A|A2}"; TAG="B_${E6_2_B_FROM}"; }
+: "${E6_2_STAGE:?❌ 请设置 E6_2_STAGE=A1|A2|A3|B}"
+TAG="$E6_2_STAGE"; [ "$E6_2_STAGE" = "B" ] && { : "${E6_2_B_FROM:?❌ B 段监控必须给 E6_2_B_FROM=A1|A2}"; TAG="B_${E6_2_B_FROM}"; }
 
 OUT=$(ls -1d "$BASE"/formal_${TAG}_8gpu_b* 2>/dev/null | tail -1)
 [ -n "$OUT" ] || die "未见 formal_${TAG}_8gpu_b* —— 该段还没开训"

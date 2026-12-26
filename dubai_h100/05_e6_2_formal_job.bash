@@ -41,7 +41,7 @@ API_KEYS="${E6_2_API_KEYS:-$REPO_2X/src/configs/api_keys.yaml}"
 STEPS="${E6_2_STAGE_STEPS:-60000}"
 DEPTH_W="${E6_2_DEPTH_W:-1000}"
 CKPT_EVERY="${E6_2_CKPT_EVERY:-2000}"
-: "${E6_2_STAGE:?❌ 请设置 E6_2_STAGE=A|A2|A3|B}"
+: "${E6_2_STAGE:?❌ 请设置 E6_2_STAGE=A1|A2|A3|B}（A1 = 全 loss 四源版，旧名 A 已废弃）"
 : "${E6_2_DATA_LIST_A:?❌ 请设置 E6_2_DATA_LIST_A}"
 : "${E6_2_DATA_LIST_B:?❌ 请设置 E6_2_DATA_LIST_B}"
 export E6_2_E3_CKPT E6_2_DATA_LIST_A E6_2_DATA_LIST_B
@@ -52,13 +52,13 @@ NP=8
 SELF="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
 
 case "$E6_2_STAGE" in
-    A|A3) LIST="$E6_2_DATA_LIST_A"; LR=1e-5; WARM=2000; INIT="${E6_2_INIT_CKPT:-$E6_2_E3_CKPT}" ;;
+    A1|A3) LIST="$E6_2_DATA_LIST_A"; LR=1e-5; WARM=2000; INIT="${E6_2_INIT_CKPT:-$E6_2_E3_CKPT}" ;;
     A2) LIST="$E6_2_DATA_LIST_A"; LR=1e-5; WARM=2000; INIT="${E6_2_INIT_CKPT:-$E6_2_E3_CKPT}"
         export HISI_B200_DEPTH_ONLY=1
         echo "🧪 [E6-2-A2] depth-only 对照臂：RGB / perceptual / opacity 正则不进总损失，DEPTH_W 保持 1000" ;;
     B) LIST="$E6_2_DATA_LIST_B"; LR=5e-6; WARM=1000
        # B 段按起点臂区分（2026-12-25）：B1 = 从 A1 起，B2 = 从 A2 起；不再默认 A，避免 B1 / B2 撞目录
-       : "${E6_2_B_FROM:?❌ B 段必须给 E6_2_B_FROM=A|A2（B1 从 A1 起 = 目录 formal_A_*，B2 从 A2 起 = formal_A2_*）}"
+       : "${E6_2_B_FROM:?❌ B 段必须给 E6_2_B_FROM=A1|A2（B1 从 A1 起 = 目录 formal_A1_*，B2 从 A2 起 = formal_A2_*）}"
        A_OUT=$(ls -1d "$BASE"/formal_${E6_2_B_FROM}_8gpu_b* 2>/dev/null | tail -1)
        if [ -z "${E6_2_INIT_CKPT:-}" ]; then
             [ -n "$A_OUT" ] || die "B 段需要 A 段产物（\$BASE/formal_${E6_2_B_FROM}_8gpu_b*），或显式给 E6_2_INIT_CKPT"

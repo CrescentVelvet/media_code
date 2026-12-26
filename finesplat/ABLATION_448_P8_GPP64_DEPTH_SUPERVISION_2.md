@@ -152,7 +152,7 @@ B 段学外观，按**产品域**加权——DL3DV 为主，深度锚保几何�
   | 清单 | ✅ `train_mix_e6_2A.txt` 50,476 行：DL3DV 768 14,421（28.6%）/ Hypersim 18,028（35.7%）/ G-Objaverse 10,816（21.4%）/ BlendedMVS 7,211（14.3%），与 r0 归一化配比一致；2Xplat_e8 仓 9 个补丁标记齐全（含 random-view） |
   | 运行 | 05:05 开训，06:26 至 step 5,680；iter 中位 **0.46 s**（60K 外推 ≈ 7.7 h）；OOM 0 / NaN 0 / Traceback 0；已存 `ckpt_0000000000004000.pt`；日志行中有深度样本占 74.5%（预期 ≈71%）；`depth_mae_m` 自起步 ≈1.6 m 降至 0.08–0.46 m（逐样本波动大，趋势以 73 号 / 23 号为准） |
   | 监控 | tensorboard 已在新机起（`stage1_e6_2_r0/logs/tensorboard_6006.log`，端口 6006，经跳板转发）；闸门 1：73 号 `E6_2_STAGE=A2 E6_2_RES=768 E6_2_CKPTS=20000,40000,60000` |
-  | **A1 对照臂状态（2026-12-25 更新）**：冒烟 134241030 于 02:51 通过（0.86 s/step，36.6 GB/卡），正式 134241039 随即提交但**再次从队列消失，未开训**（无 ormal_A_8gpu_b1）；此前两次冒烟同样消失，待管理员。原记录（2026-12-24 06:59） | 峰哥决定同时跑 A1（全部 loss 正常；与 A2 同清单 `train_mix_e6_2A.txt`、同起点、同 lr / `DEPTH_W` / 60K，唯一变量 RGB 开关）。冒烟作业 `134239495`（`e6_2_A1_smoke`，PD 等 8 卡），ok 后由 `dubai_h100/13_e6_2_a1_launch.sh` 自动提正式（`e6_2_A1_formal` → `formal_A_8gpu_b1`，`depth_only=0`）。两臂以作业名后缀、输出目录、`run_status` 的 `stage/depth_only` 区分，作业号记 `stage1_e6_2_r0/logs/runs_index.txt`。A1 的 04 号冒烟同时是 768² 下带 perceptual（VGG19）的首次显存实测。判读按 §1.5 对照臂设计：A-60K 比几何（Hypersim target 深度 MAE、留出深度 MAE）与 DL3DV 一致性（91 号），A2 的可证伪预测见该节 |
+  | **A1 对照臂状态（2026-12-25 更新）**：冒烟 134241030 于 02:51 通过（0.86 s/step，36.6 GB/卡），正式 134241039 随即提交但**再次从队列消失，未开训**（无 formal_A1_8gpu_b1）；此前两次冒烟同样消失，待管理员。原记录（2026-12-24 06:59） | 峰哥决定同时跑 A1（全部 loss 正常；与 A2 同清单 `train_mix_e6_2A.txt`、同起点、同 lr / `DEPTH_W` / 60K，唯一变量 RGB 开关）。冒烟作业 `134239495`（`e6_2_A1_smoke`，PD 等 8 卡），ok 后由 `dubai_h100/13_e6_2_a1_launch.sh` 自动提正式（`e6_2_A1_formal` → `formal_A_8gpu_b1`，`depth_only=0`）。两臂以作业名后缀、输出目录、`run_status` 的 `stage/depth_only` 区分，作业号记 `stage1_e6_2_r0/logs/runs_index.txt`。A1 的 04 号冒烟同时是 768² 下带 perceptual（VGG19）的首次显存实测。判读按 §1.5 对照臂设计：A-60K 比几何（Hypersim target 深度 MAE、留出深度 MAE）与 DL3DV 一致性（91 号），A2 的可证伪预测见该节 |
   | **A2 收尾 / A1 重提**（2026-12-25 01:27） | A2 正式跑完：`rc=0 finished=1`，30 档 ckpt，`ckpt_0000000000060000.pt`，OOM 0 / NaN 0。A1 冒烟此前三次在排队中消失（134239493 / 495 / 502，均无 out、无 sacct，原因待管理员答复）；A2 结束后重提 **冒烟 `134241002`**（`e6_2_A1_smoke`），PD(Resources)——集群 9 个节点 8/8 GPU 均被占，需等空节点；13 号守候进程在，冒烟 ok 后自动提正式 |
   | **A2 step 20K 的 EMA 导出**（2026-12-24 11:08） | `77_export_eval_ckpt.py` 从 `formal_A2_8gpu_b1/ckpt_formal/ckpt_0000000000020000.pt` 导出仅评测用 pt（只留 `ema` + 步数，1.43 GB，无 optimizer，**不能续训**；评测读到的 state_dict 与原 ckpt 逐字节相同）。sha256 `8f791aa58149b44f2cfeabf40e7048c1858d08ca7c1311ef7ae56f4a5c3103aa`。本机落点 `D:\dataset\测试数据\前馈重建训练结果\E6-2-A2-ABLATION_768_P8_GPP16\`（`ckpt_0000000000020000.pt` + `.sha256` + `README.txt`，目录命名沿用 E8-1-A1 存档的 `<编号>-ABLATION_<配方>` 格式）。⚠️ 这是 depth-only 训出的权重，RGB 头未经训练，本机评测的外观指标不代表 A 段最终结果，几何指标（dist / 一致性）才是观察项 |
   | **A2 训完 60K**（2026-12-25 01:22，Slurm 134239455） | `run_status`：`finished=1 rc=0 ckpts=30 oom=0 nan=0`，iter 中位 ≈0.46 s（60K ≈7.7 h）。step 40K / 60K 的 EMA 已用 77 号导出并下载到同一目录 `E6-2-A2-ABLATION_768_P8_GPP16\`（40K sha256 `721ba254…f715`，60K `8ab32b83…5066`，本机对拍 OK；目录内 `SHA256SUMS` + `README.txt` 记三档）。下一步按 §5 闸门 1：73 号对 A20/40/60K 看 dist 直方图趋势 + 23 号几何（Hypersim target 深度 MAE）；A1 对照臂仍未起（冒烟排队三次消失，待管理员） |
@@ -372,7 +372,7 @@ E6-1 的证据也表明合成数据伤的是外观、不是几何（§1.5 表：
 
 ### 1.6 深度匹配方式：Chamfer 并入条件与 5K 判据（2026-12-22 峰哥定）
 
-> **实况（2026-12-25 更新）**：**V1 已实现**（12d `HISI_B200_RENDER_XYZ_DETACH=1`：渲染器拿 `xyz.detach()` 副本，深度仍用原 xyz；梯度日志在 V1 下打 `V1=OK`；自检 ①d 通过）。04 / 05 / 06 号已按 B 段起点臂分目录（`formal_B_A1_*` / `formal_B_A2_*`），B 段两臂都开 V1，只有 `B_FROM=A2` 开颜色列零初始化；**尚未做 B 段冒烟**（B 清单待 92 号生成，数据迁移中）。Chamfer 仍未实现（无 depth_match_mode，erosion3 补丁不存在），
+> **实况（2026-12-25 更新）**：**V1 已实现**（12d `HISI_B200_RENDER_XYZ_DETACH=1`：渲染器拿 `xyz.detach()` 副本，深度仍用原 xyz；梯度日志在 V1 下打 `V1=OK`；自检 ①d 通过）。04 / 05 / 06 号已按 B 段起点臂分目录（`formal_B_A_*`（B1）/ `formal_B_A2_*`（B2）），B 段两臂都开 V1，只有 `B_FROM=A2` 开颜色列零初始化；**尚未做 B 段冒烟**（B 清单待 92 号生成，数据迁移中）。Chamfer 仍未实现（无 depth_match_mode，erosion3 补丁不存在），
 > 5K 冒烟未做。r0 的 A2 与 A1 都以 **pixel L1 + 单侧腐蚀 1 px** 训练。**同日峰哥定：V1 不再是候选，B1 / B2 默认启用**
 > （开 B 段前必须实现，§1.3 两条硬规则）；Chamfer 的 5K 判据保留，只对 A3 生效。
 
@@ -580,7 +580,7 @@ Hypersim 81；BlendedMVS = `23g_prepare_blendedmvs.py`（已写，待 3 场景�
 ## 5. 评测与通过条件
 
 **执行环境：蓝区 H100**（与 E6-1 的黄区 B200 不同）。薄壳在 `canada_h100/`，流程见其 README §6.9：
-70 号准备 + 门（登录节点）→ 71 号冒烟（`E6_2_STAGE=A|B`）→ 72 号正式（同参数，一段一作业，自动续提）
+70 号准备 + 门（登录节点）→ 71 号冒烟（`E6_2_STAGE=A1|A2|B`）→ 72 号正式（同参数，一段一作业，自动续提）
 → 73 号几何监控（71 号 dist 直方图，闸门 1 / 闸门 2 共用）。2Xplat 仓复用 `/data/00950754/repos/2Xplat_e8`
 （补丁已全，含 E6 深度两个）；`13b` 新增 `--train-steps` / `--depth-w` 覆写用于分段 horizon 与深度权重。
 
