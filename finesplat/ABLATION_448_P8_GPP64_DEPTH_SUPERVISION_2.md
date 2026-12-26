@@ -558,13 +558,17 @@ python finesplat/92_build_mix_list.py \
   --part wildrgbd=wildrgbd_fs/lists/train.txt:0.10 \
   --out lists/train_mix_e6_2A.txt
 
-# B 段（按产品域加权；从 A 段 60K ckpt 暖启）
+# B 段（2026-12-26 口径 A 定稿：UE 到位、WildRGB-D 缺位 → DL3DV 70 / UE 15 / Hypersim 7.5；
+#   归一化 75.7 / 16.2 / 8.1、深度样本 24.3%；04 / 05 另设 `E6_2_DEPTH_W=1500`（§1.1 缺位处置））
+# ⚠️ dl3dv_train_2k.txt 内是 /data/sata 路径，计算节点用 /share_data：先转前缀再喂 92 号
+#   （先 `source dubai_h100/_env.sh` 拿 $SHARE_ROOT / $E6_2_BASE）
+sed 's#^/data/sata/#/share_data/#' "$SHARE_ROOT/dl3dv/dl3dv_2k_fs_768/dl3dv_train_2k.txt" \
+  > "$SHARE_ROOT/dl3dv/dl3dv_2k_fs_768/dl3dv_train_2k_share.txt"
 python finesplat/92_build_mix_list.py \
-  --part dl3dv=dl3dv_960_fs/dl3dv_train.txt:0.70 \
-  --part ue=ue_20261214_417/lists/train.txt:0.15 \
-  --part hypersim=Hypersim_e6_converted/lists/train.txt:0.075 \
-  --part wildrgbd=wildrgbd_fs/lists/train.txt:0.075 \
-  --out lists/train_mix_e6_2B.txt
+  --part dl3dv="$SHARE_ROOT/dl3dv/dl3dv_2k_fs_768/dl3dv_train_2k_share.txt":0.70 \
+  --part ue="$SHARE_ROOT/datasets/ue_417_fs/lists/train.txt":0.15 \
+  --part hypersim="$SHARE_ROOT/datasets/hypersim_fs/lists/train.txt":0.075 \
+  --out "$E6_2_BASE/lists/train_mix_e6_2B.txt"
 ```
 
 两段用不同 `OUT_DIR`（15 号会从旧 OUT_DIR 自动续跑，不能复用目录）；B 段开训前跑 12d 自检并打印
@@ -683,6 +687,7 @@ Hypersim 81；BlendedMVS = `23g_prepare_blendedmvs.py`（已写，待 3 场景�
 | 2026-12-22 深夜（评审） | WorkBuddy 三条建议的处理：① A 段 WildRGB-D 25→20 / Hypersim 20→25（审计后恢复），§1.4 ④ 改为「先审计不先筛」，不采纳平面拟合筛点与 AnySplat 30% 筛选；② 闸门 1 改为 A20/40/60K 趋势判据，「曝光不足」分支前移到 A 段，§1.1 删掉「D40K 证明收敛快」的反向依据；③ opacity 作闸门 2 辅助读数（不作判据，先在 E6-1 ckpt 验证）；DET-GS 误差容忍带不采纳 | 峰哥要求逐条分析：采纳的注明理由，不采纳的写清结论以免重复讨论。核心事实：E6-pure 只有 40K/80K/120K 三个评测点，「收敛快」无实测；E6 瓶颈不在标签噪声而在边缘混合与精度上限；E3 的 opacity 关着是结构性的 |
 | 2026-12-25（编号变更） | 原 E6-3（Chamfer 匹配）**取消编号、并入 E6-2-A3**；原 E6-4（深度梯度正则）改号 **E6-3**（文档 `ABLATION_768_P8_GPP16_DEPTH_GRAD.md`）。`EXPERIMENTS.md` 索引同步：删原 E6-3 行、A3 加 Chamfer、新增 E6-2-B 行、E6-4→E6-3 | 峰哥定：Chamfer 未落入 E6-2-A2（r0 两臂都是 pixel L1），而 E6-2-A3 原本只改数据集、改动量太小，故合并 |
 | 2026-12-25（B 段定稿） | ① §1.3 加「深度监督口径（像素级）」标注块；② B 段拆为 **E6-2-B1**（从 A1 起）/ **E6-2-B2**（从 A2 起，**颜色列零初始化**），§0 表、§1.3 表、§1.5 A2 设计、§5 闸门 2 同步；③ **V1 由候选改为 B1 / B2 默认**（A 段不开），§1.6 补实现约束（两条 xyz、`opacity_precompute` 用 detach 版重算、200 步梯度自检），闸门 2 / §1.8 表 D 的读法随之改为「先查 detach 再谈锚强度」；`EXPERIMENTS.md` 索引拆 B1 / B2 两行 | 峰哥定：深度是像素级要标注出来；B2 用颜色列零初始化避免 RGB 起步高 bias；B1 / B2 都 detach，不许动几何；文档与索引里 B1 / B2 分开写，不合并成 B |
+| 2026-12-26（B2 口径 A 定稿） | §4 B 段清单命令改为三源（DL3DV 70 / UE 15 / Hypersim 7.5，归一化 75.7 / 16.2 / 8.1、深度样本 24.3%，`E6_2_DEPTH_W=1500`），并注明 dl3dv_train_2k.txt 的 `/data/sata` 前缀须转 `/share_data`；§1.1 缺位处置即此配比 | 峰哥定：B2 按现行口径 A 跑（V1 + 颜色零初始化 + B 清单含 UE/锚，几何由深度锚推动、不冻结）；UE 已到位（416 行，23i 深度含 z→dist），WildRGB-D 未到位 |
 | 2026-12-26（B2 顺序） | §1.5 去掉「A2 不劣于 A1 才跑 B2」的前置判据：B2 不等 A1，A2 60K 后直接进 B2；A1 / B1 推迟到 B2 之后，两条线无先后依赖；A2-60K 评测降为记录 / 事后归因；`EXPERIMENTS.md` B1 / B2 状态列同步 | 峰哥定：先把 B2 跑完，再跑 A1 和 B1，两条线不要先后关系 |
 | 2026-12-22 深夜（补） | 新增 §1.6「Chamfer 并入条件与 5K 判据」与附录 A（整合自原 E6-3 文档）；删除 `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_3_CHAMFER.md`；§1.5 / §6 / §7 的 E6-3 引用改向 | 峰哥决定：Chamfer 若确认有利直接并入 E6-2，不单独做 120K 消融。确认方式 = 200 步梯度标定 + 5K 步 pixel L1 vs Chamfer 对照（四项判据）；A 段前 2K 步保留 pixel L1 以应对坍缩起点 |
 | 2026-12-22 深夜 | **v3：改为分两段训练**。§1.1 配比表改为 A 段 / 退路 / B 段三列；§1.3 改为两段训练配方（A 1e-5/60K，B 5e-6/60K，B 带 15% 深度锚）；新增 §1.5 训练方式取舍；§3 混淆、§4 两份清单命令、§5 两道闸门、§6 决策树、§7 开放问题同步；标题同步 | 峰哥评估「混训 vs 分步」后决定：没有时间跑两次，直接分步。分步的收益是最终分布落在产品域、合成数据被 B 段洗掉；风险是 B 段几何回塌，靠锚 + 低 lr + 71 号监控 |
