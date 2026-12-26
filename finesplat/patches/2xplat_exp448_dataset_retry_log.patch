@@ -1,0 +1,15 @@
+diff --git a/src/datasets/base_dataset.py b/src/datasets/base_dataset.py
+index 98961a3..d25a3a8 100644
+--- a/src/datasets/base_dataset.py
++++ b/src/datasets/base_dataset.py
+@@ -140,7 +140,9 @@ class BaseDataset:
+         for _ in range(self.max_num_retries + 1):
+             try:
+                 return self._getitem_fn(idx)
+-            except Exception:
++            except Exception as e:  # [exp448-retry-log] 2026-12-26：A1 正式在 step 1220 因连续 11 次加载失败退出，
++                # 日志里却没有任何原因——这里把异常打出来，否则 NFS 瞬断 / 坏文件都无法诊断。
++                print(f"⚠️ [dataset] sample load failed ({type(e).__name__}: {str(e)[:160]}); retrying with another index", flush=True)
+                 if isinstance(idx, tuple):
+                     idx_list = list(idx)
+                     idx_list[0] = np.random.randint(0, len(self))
