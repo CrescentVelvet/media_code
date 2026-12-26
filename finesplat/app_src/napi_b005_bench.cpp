@@ -899,14 +899,16 @@ void Execute(napi_env env, void *data) {
                 vv.push_back(vg.data() + n * v);
                 cv.push_back(c16.data() + n * v);
             }
-            double gpuMs = 0;
+            double gpuMs = 0, subCopyIn = 0, subGpu = 0, subCopyOut = 0;
             std::string e;
             // 每条序列单独调用（序列之间不互相 attend）
             for (int v = 0; v < Vw; ++v) {
                 double ms = 0;
                 std::vector<const uint16_t *> q1 = {qv[static_cast<size_t>(v)]}, k1 = {kv[static_cast<size_t>(v)]}, v1 = {vv[static_cast<size_t>(v)]};
                 std::vector<uint16_t *> c1 = {cv[static_cast<size_t>(v)]};
-                if (!fa2.RunAttentionGroupFp16(C, L, 1, 0.125f, q1, k1, v1, c1, &ms, e)) { fail("GPU attn: " + e); return false; }
+                prism_studio::VulkanFlashAttnRunner::SubTimings sub;
+                if (!fa2.RunAttentionGroupFp16(C, L, 1, 0.125f, q1, k1, v1, c1, &ms, e, &sub)) { fail("GPU attn: " + e); return false; }
+                subCopyIn += sub.copy_in_ms; subGpu += sub.gpu_ms; subCopyOut += sub.copy_out_ms;
                 gpuMs += ms;
             }
             // ctx：GPU 的每条序列 [C, grp·Lv]（通道优先）→ store 的 [10 视角, Lv, C]（token 优先，逐视角连续）。
@@ -943,6 +945,7 @@ void Execute(napi_env env, void *data) {
             ViewerNotifyTierReady(1, static_cast<double>(k + 1) * 100.0 / static_cast<double>(chain.size()),
                                   (std::string("第 ") + std::to_string(k + 1) + "/" + std::to_string(chain.size()) + " 段").c_str());
             OH_LOG_INFO(LOG_APP, "B005 gpu attn: H=%{public}d L=%{public}d views=%{public}d gpu=%{public}.1f ms", H, L, Vw, gpuMs);
+            OH_LOG_INFO(LOG_APP, "B005 gpu attn sub: copyIn=%{public}.1f ms gpuKernel=%{public}.1f ms copyOut=%{public}.1f ms", subCopyIn, subGpu, subCopyOut);
             partJson[k] = "{\"name\":\"gpu_attn\",\"loadMs\":0,\"inputs\":[],\"outputs\":[]}";
             return true;
         }
