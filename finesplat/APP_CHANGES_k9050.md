@@ -60,6 +60,7 @@ g.f_rest[2 * 3 + k] = feat[i * 12 + 3 + k * 3 + 2];   // B
 | `syncReconProgressFromNative` 开头 | `if (this.b005Engine)` 分支：`eventReadyMs` 借用作百分比（0-100），更新 `pipeProgress/pipeLabel/pipeDetail` 后 `return` | B005 的进度来自 native 逐段回调，`getReconstructProgress()` 是 LoopGS 的 |
 | `buildMinimalResultView()` 的 `else` 分支里 `if (this.viewerTierReady < 2) { Button('✕') ... }` 之后 | `if (this.b005Engine)` 时在画面中央显示 `` `${pipeProgress}%` ``（44 号字）、`pipeLabel`、已用秒数与「约 40 秒」说明 | **这才是重建期间实际渲染的分支**（2026-12-24 用 `uitest dumpLayout` 确认：界面树只有 XComponent + ✕）。原流程在前端完成后就 `phase = 'result'`，靠 T0 预览盖住查看器；B005 没有预览，查看器全黑。前面几轮把进度加在 `processing` 视图里全都不生效。另外在 `buildMinimalProcessingView`（转圈）里也加了百分比文本，处理中分支同样可见 |
 | B005 加载场景之前 | `pipeProgress = 97; pipeLabel = '③ 加载场景到查看器...'` | 加载阶段的提示 |
+| B005 显式加载场景的前后 | 加载前 `viewerGetCameraPose()` 记下 `eye`；加载后读 cameras.json，选 `c2w` 平移离 `eye` 最近的输入视角，`viewerCamPresetIdx = idx` 并 `viewerSetCameraPreset(idx)` | 新场景加载后查看器会把相机重置为默认视角（`SetDefaultCameraFromScene`），与加载前光幕预览所在视角不同，重建完成瞬间画面会跳一下（2026-12-26） |
 | `@State b005DetachSurface` 与四处 XComponent 条件 | 保留但**不再置 true** | 曾想在重建期间摘掉取景 XComponent 省内存，实测没用且造成全黑 |
 | `runB005Recon` 调用之前 | `arPreviewStopAsync()` + `viewerSetPaused(!isTabActive \|\| isDisposed)`（**不再无条件暂停**）+ 等 1.2 s | 停 AR 预览。查看器必须继续渲染：拍摄结束时推进去的那道「光幕」预览（`rgb_shimmer`）靠查看器逐帧渲染才会流动，之前这里 `viewerSetPaused(true)` 让光效卡在一帧（同事流程的查看器在重建期间一直运行） |
 
