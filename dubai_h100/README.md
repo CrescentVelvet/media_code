@@ -261,6 +261,13 @@ sbatch --job-name=e6_2_B2_formal --export=ALL "$DUBAI_DIR/05_e6_2_formal_job.bas
   `/data/[sata/]00950754/...`，加载器按绝对路径读文件会报不存在。已用 `09` 号改写 G-Objaverse、DL3DV、Hypersim、
   BlendedMVS 共约 2.2 万个文本文件，原件备份在 `$DATA_SATA/_path_fix_backup_20261224/`。以后若有迁移前的旧产物
   （旧 yaml、旧清单）要复用，先对它所在目录跑一遍 09 号（先 dry-run 看数字）。
+- **迁到 `/share_data` 后要再改一遍（2026-12-26 实测踩坑）**：复制到共享目录的是 12-24 改写后的副本，但 ① `datasets/hypersim_raw/views/part*/<scene>`
+  是软链接，复制后仍指向 h100a011 本地盘 `/data/sata/...`（457 个，已改指 `$SHARE_ROOT/datasets/hypersim_raw/scenes/<scene>`）；
+  ② 共享副本里 G-Objaverse / BlendedMVS / Hypersim / DL3DV-768 的 json 仍含 `/data/...` 路径（上次 09 号改在登录节点本地副本上），
+  已用 `09 --map "/data/sata/hq-gsced-sc/hq_gsced_sc_qm54ret4/=$SHARE_ROOT/" --map "/data/hq-gsced-sc/hq_gsced_sc_qm54ret4/=$SHARE_ROOT/"` 改写，
+  备份在 `$SHARE_ROOT/_path_fix_backup_share/`。**登录节点至今仍能读到 `/data/sata` 旧副本，在登录节点抽查「文件存在 / 路径正确」会误判通过**，
+  迁移后的核对一律看共享路径本身（`readlink`、json 里的字串），最终以计算节点上的冒烟 `sample load failed = 0` 为准。
+  另：对 `$SHARE_ROOT/dl3dv` 整棵跑 09 号会遍历 `DL3DV-ALL-*` 原始数据（几十万张图，十几分钟不出结果），只对 `dl3dv_*_fs*` 转换产物目录跑。
 - **2Xplat_e8 worktree 链接**：目录迁移后 `repos/2Xplat_e8/.git` 与主仓 `.git/worktrees/2Xplat_e8/gitdir` 互相指向旧路径，
   已改成当前路径。`01` 号开头会检查这一对链接，再失效时按它打印的两行修。
 - **服务器拉代码**：`~/.ssh/config` 里 GitHub 私钥指向旧路径，已改为 `~/.ssh/id_ed25519_github`。
