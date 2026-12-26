@@ -6,11 +6,12 @@
 #
 # 路径只在这一个文件里出现账号名；脚本里一律引用下面的变量，不再写 /data/... 字面量。
 
-# 两块数据盘（2026-12-23 由管理员从旧账号迁入，见 README §3.4）
-export DATA_SSD="${DATA_SSD:-/data/hq-gsced-sc/hq_gsced_sc_qm54ret4}"
-export DATA_SATA="${DATA_SATA:-/data/sata/hq-gsced-sc/hq_gsced_sc_qm54ret4}"
 # 迪拜各调度节点共享的 NFS 目录（只有它在其它节点可见；本地盘只在 h100a011 上），见 SLURM_RULES.md §3
 export SHARE_ROOT="${SHARE_ROOT:-/share_data/hq-gsced-sc/hq_gsced_sc_qm54ret4}"
+# 2026-12-26 起数据、环境、代码的默认位置改为共享目录（两块本地盘已复制到这里，目录结构不变）。
+# 要引用仍只在本地盘上的东西时，显式覆盖：DATA_SSD=/data/hq-gsced-sc/hq_gsced_sc_qm54ret4 DATA_SATA=/data/sata/hq-gsced-sc/hq_gsced_sc_qm54ret4
+export DATA_SSD="${DATA_SSD:-$SHARE_ROOT}"
+export DATA_SATA="${DATA_SATA:-$SHARE_ROOT}"
 
 # 远端登录别名（~/.ssh/config：hq_h100，ProxyJump hq_jump）。只在本机发起 ssh 时用到。
 export H100_SSH="${H100_SSH:-hq_h100}"

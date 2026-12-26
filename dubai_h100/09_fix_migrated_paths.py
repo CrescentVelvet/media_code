@@ -8,6 +8,9 @@
 用法（服务器登录节点）：
   python dubai_h100/09_fix_migrated_paths.py --root "$DATA_SATA/datasets" --root "$DATA_SATA/dl3dv"            # dry-run：只统计
   python dubai_h100/09_fix_migrated_paths.py --root ... --apply --backup-dir "$DATA_SATA/_path_fix_backup_$(date +%Y%m%d)"
+  # 迁到共享目录后，对共享目录里的副本改路径（可多次 --map；先写更长的前缀）：
+  python dubai_h100/09_fix_migrated_paths.py --root "$SHARE_ROOT/datasets" \
+      --map "/data/sata/hq-gsced-sc/hq_gsced_sc_qm54ret4/=$SHARE_ROOT/" --map "/data/hq-gsced-sc/hq_gsced_sc_qm54ret4/=$SHARE_ROOT/" --apply --backup-dir "$SHARE_ROOT/_path_fix_backup"
 
 Env（与 _env.sh 同名，未设则用本机默认）：
   DATA_SSD, DATA_SATA
@@ -20,11 +23,6 @@ import time
 
 DATA_SSD = os.environ.get("DATA_SSD", "/data/hq-gsced-sc/hq_gsced_sc_qm54ret4")
 DATA_SATA = os.environ.get("DATA_SATA", "/data/sata/hq-gsced-sc/hq_gsced_sc_qm54ret4")
-# 先替换更长的 sata 前缀，再替换 ssd 前缀；两者互不为子串，顺序只是保险
-RULES = [
-    (b"/data/sata/00950754/", DATA_SATA.rstrip("/").encode() + b"/"),
-    (b"/data/00950754/", DATA_SSD.rstrip("/").encode() + b"/"),
-]
 EXTS = (".json", ".txt", ".yaml", ".yml", ".csv")
 
 
@@ -33,9 +31,24 @@ def main() -> int:
     ap.add_argument("--root", action="append", required=True, help="要扫描的目录，可重复")
     ap.add_argument("--apply", action="store_true", help="真正改写；默认只统计")
     ap.add_argument("--backup-dir", default="", help="--apply 时必填：被改文件的原件按相对路径复制到这里")
+    ap.add_argument("--map", action="append", default=[], help="OLD=NEW 路径前缀映射，可重复；给了就不再用默认的两条规则")
     a = ap.parse_args()
     if a.apply and not a.backup_dir:
         sys.exit("❌ --apply 必须同时给 --backup-dir")
+    if a.map:
+        RULES = []
+        for m in a.map:
+            if "=" not in m:
+                sys.exit(f"❌ --map 要写成 OLD=NEW：{m}")
+            old, new = m.split("=", 1)
+            RULES.append((old.rstrip("/").encode() + b"/", new.rstrip("/").encode() + b"/"))
+        RULES.sort(key=lambda r: -len(r[0]))   # 先替换更长的前缀，避免前缀互相吞并
+    else:
+        # 默认规则：迁移前旧账号目录 → 迁移后的本地目录；先替换更长的 sata 前缀
+        RULES = [
+            (b"/data/sata/00950754/", DATA_SATA.rstrip("/").encode() + b"/"),
+            (b"/data/00950754/", DATA_SSD.rstrip("/").encode() + b"/"),
+        ]
     if a.apply and not os.path.isdir(a.backup_dir):
         os.makedirs(a.backup_dir, exist_ok=True)
 
