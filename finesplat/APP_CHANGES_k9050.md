@@ -93,4 +93,7 @@ hdc file recv /data/local/tmp/x/scene.ply <本地路径>
   `-Target B005_RECON`（case1 手机 PLY 用 110 号渲染应 ≈ 29.2 dB）。
 - 一站式流程（拍摄 → 重建 → 查看）只能手持手机验证。
 
-| B005 显式加载场景成功后 | `viewerSetRenderOptions(viewerRenderMode, viewerSplatScale, 0.1, 1, 0.5, 3, false)` | 拖动时渲染分辨率降到 50%（`dragScale` 第 5 个参数），松手恢复全分辨率；实测拖动帧率 8.6 → 23 FPS（README 约束 45） |
+| B005 显式加载场景成功后 | `viewerSetRenderOptions(viewerRenderMode, viewerSplatScale, 0.1, 1, 0.5, 3, false)` | 拖动时渲染分辨率降到 40%（`dragScale` 第 5 个参数），松手恢复全分辨率（README 约束 45/46） |
+| `gs_renderer.cpp`：`g_viewer.dragSplatScale`（默认 0.7）；渲染线程在 `isDragActive` 时 `locSplatScale *= dragSplatScale`；`ViewerSetRenderOptions` 增加 argv[8]，`argc/argv` 8→9；stats JSON 加 `dragSplatScale` | 拖动/惯性期间收缩高斯 σ（面积×0.49）降低填充率；传 9 个参数而 argc 仍为 8 会 SIGSEGV（README 约束 46） |
+| `Index.ets`（BATCH2_VIEWER_SNAP）+ `EntryAbility.ets`：新增 `--ps drag_splat_scale`（`autoDragSplatScale`），传给 `viewerSetRenderOptions` 第 9 参 | 量化不同 σ 缩放的拖动帧率 |
+| `OneStopTab.ets`：删除「加载后切到离加载前相机最近的输入视角」的 `eyeBefore` 块 | 该切换会被随后的默认视角覆盖，表现为重建完成时视角「变过去又变回来」 |
