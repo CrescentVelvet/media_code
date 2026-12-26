@@ -4,9 +4,11 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=8
 #SBATCH --cpus-per-task=12
-#SBATCH --gres=gpu:8
+#SBATCH --gres=gpu:h100:8
 #SBATCH --mem=600G
 #SBATCH --time=96:00:00
+#SBATCH --requeue
+#SBATCH --open-mode=append
 #SBATCH --output=%x_%j.out
 
 # 05 号：E6-2 **正式训练**（8 卡），一段一个作业，按 E6_2_STAGE 切换。原 canada_h100/72_e6_2_formal_job.bash。
@@ -30,6 +32,12 @@ SCRIPT_DIR="${DUBAI_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 [ -f "$SCRIPT_DIR/_env.sh" ] || { echo "❌ 找不到 _env.sh（SCRIPT_DIR=$SCRIPT_DIR）；请经 07 号提交，或导出 DUBAI_DIR=<仓>/dubai_h100" >&2; exit 1; }
 REPO_DIR="${DUBAI_MC:-$(dirname "$SCRIPT_DIR")}"
 source "$SCRIPT_DIR/_env.sh"
+# SLURM_RULES §7：被抢占后 --requeue 让作业从头重跑本脚本；此时必须走断点续跑，否则会从起点重新训练。
+# 只在调用方没显式给 E6_2_RESUME 时生效。
+if [ "${SLURM_RESTART_COUNT:-0}" -gt 0 ] && [ -z "${E6_2_RESUME:-}" ]; then
+    export E6_2_RESUME=1
+    echo "♻️  SLURM_RESTART_COUNT=$SLURM_RESTART_COUNT → 自动 E6_2_RESUME=1（从 checkpoint_dir 最新 ckpt 续跑）"
+fi
 MC="$REPO_DIR"; FS="$MC/finesplat"
 BASE="$E6_2_BASE"
 REPO_2X="$E6_2_REPO_2X"
@@ -72,7 +80,8 @@ esac
 # 臂标签与 B 段专属开关：B1 / B2 都开 V1；只有 B2（从 A2 起）开颜色列零初始化（E6-2 §1.3 / §1.6）
 ARM="${E6_2_STAGE}"; TAG="${E6_2_STAGE}"
 if [ "$E6_2_STAGE" = "B" ]; then ARM="$E6_2_B_FROM"; TAG="B_${E6_2_B_FROM}"; export HISI_B200_RENDER_XYZ_DETACH=1; fi
-if [ "$E6_2_STAGE" = "B" ] && [ "$E6_2_B_FROM" = "A2" ]; then export HISI_B200_COLOR_ZERO_INIT=1; fi
+# 颜色零初始化只在首次启动做；--requeue / RESUME=1 续跑时若再次 load_ckpt，清零会把已训的颜色归零
+if [ "$E6_2_STAGE" = "B" ] && [ "$E6_2_B_FROM" = "A2" ] && [ "${E6_2_RESUME:-0}" != "1" ]; then export HISI_B200_COLOR_ZERO_INIT=1; fi
 if [ "$E6_2_STAGE" != "B" ]; then unset HISI_B200_RENDER_XYZ_DETACH HISI_B200_COLOR_ZERO_INIT; fi
 [ "$E6_2_STAGE" = "A2" ] || unset HISI_B200_DEPTH_ONLY   # 防止从 A2 作业 --export=ALL 继承到 A / B
 
