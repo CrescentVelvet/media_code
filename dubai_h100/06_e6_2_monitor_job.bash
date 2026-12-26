@@ -33,7 +33,7 @@ DATA_LIST="${E6_2_DATA_LIST:-$DL3DV_960_TEST}"
 SCENES="${E6_2_SCENES:-4}"
 RES="$E6_2_RES"
 : "${E6_2_STAGE:?❌ 请设置 E6_2_STAGE=A|A2|A3|B}"
-TAG="$E6_2_STAGE"; [ "$E6_2_STAGE" = "B" ] && { : "${E6_2_B_FROM:?❌ B 段监控必须给 E6_2_B_FROM=A1|A2}"; TAG="B_${E6_2_B_FROM}"; }
+TAG="$E6_2_STAGE"; [ "$E6_2_STAGE" = "B" ] && { : "${E6_2_B_FROM:?❌ B 段监控必须给 E6_2_B_FROM=A|A2}"; TAG="B_${E6_2_B_FROM}"; }
 
 OUT=$(ls -1d "$BASE"/formal_${TAG}_8gpu_b* 2>/dev/null | tail -1)
 [ -n "$OUT" ] || die "未见 formal_${TAG}_8gpu_b* —— 该段还没开训"

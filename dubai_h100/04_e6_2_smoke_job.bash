@@ -50,7 +50,7 @@ case "$E6_2_STAGE" in
         echo "🧪 [E6-2-A2] depth-only 对照臂：RGB / perceptual / opacity 正则不进总损失" ;;
     B) LIST="$E6_2_DATA_LIST_B"; LR=5e-6; WARM=1000
        # B 段按起点臂区分（2026-12-25）：B1 = 从 A1 起，B2 = 从 A2 起；目录 / 冒烟产物都带臂后缀
-       : "${E6_2_B_FROM:?❌ B 段必须给 E6_2_B_FROM=A1|A2（B1 / B2 的起点臂）}"
+       : "${E6_2_B_FROM:?❌ B 段必须给 E6_2_B_FROM=A|A2（B1 从 A1 起 = 目录 formal_A_*，B2 从 A2 起 = formal_A2_*）}"
        INIT="${E6_2_INIT_CKPT:-$(ls -1 "$BASE"/formal_${E6_2_B_FROM}_8gpu_b*/ckpt_formal/ckpt_*.pt 2>/dev/null | sort | tail -1)}" ;;
     *) die "E6_2_STAGE 只能是 A / A2 / A3 / B（当前 '$E6_2_STAGE'）" ;;
 esac
