@@ -63,6 +63,9 @@ struct PartSpec {
     int gpuHeads = 0;
     int gpuL = 0;
     int gpuViews = 0;
+    // CPU 高斯解码步（omc 为空）：store["g_raw"]（DPT raw [views,h1²,368] fp32）→ 五元组
+    // （像素重排 + tanh/射线/scale/opacity；替代旧 p5 图内的 0213 permute 与 CPU 子图）
+    bool dptDecode = false;
 };
 
 // ---- FP32 ↔ FP16（round-to-nearest-even），GPU 注意力步的 CPU 侧转换 ----
@@ -274,8 +277,18 @@ static std::vector<PartSpec> MakeChainGpu(int R) {
    // ---- DPT（单视角循环，与 NPU 链相同）----
    const int p4 = add(PartSpec{s + "p4_dpt_a_v1_omc.omc", {sl(x2, 1), sl(s3, 0)}, {"r2out"}, true});  // DPT 单视角模型：输入按视角切片
    (void)p4;
-   add(PartSpec{s + "p5_dpt_b_v1_omc.omc", {sl(p4, 0), sl(s1, 1), {SRC_FILE_SLICE, "b005_in_fxfycxcy.f32", -1, -1, 10}, {SRC_FILE_SLICE, "b005_in_c2w.f32", -1, -1, 10}},
-                     {"xyz", "feature", "scale", "rotation", "opacity"}, true});
+   if (R >= 768) {
+       // 768²：p5 用 136 号截断的纯 DPT raw 段（INT8 编译，无相机输入、无 0213 permute），
+       // 像素重排 + 相机/高斯解码在 CPU（dptDecode 步）。
+       add(PartSpec{s + "p5_dpt_raw_v1_omc.omc", {sl(p4, 0), sl(s1, 1)}, {"g_raw"}, true});
+       PartSpec dec;
+       dec.dptDecode = true;
+       dec.outNames = {"xyz", "feature", "scale", "rotation", "opacity"};
+       add(dec);
+   } else {
+       add(PartSpec{s + "p5_dpt_b_v1_omc.omc", {sl(p4, 0), sl(s1, 1), {SRC_FILE_SLICE, "b005_in_fxfycxcy.f32", -1, -1, 10}, {SRC_FILE_SLICE, "b005_in_c2w.f32", -1, -1, 10}},
+                         {"xyz", "feature", "scale", "rotation", "opacity"}, true});
+   }
    return c;
 }
 std::vector<PartSpec> MakeChain(int R) {
@@ -305,7 +318,15 @@ std::vector<PartSpec> MakeChain(int R) {
     const Src S3Vn = {SRC_PREV_SLICE, nullptr, x2Part + 4, 0, 10};
     const Src R2n = {SRC_PREV_SLICE, nullptr, x2Part + 5, 0, 10};
     c.push_back({stem + "p4_dpt_a_v1_omc.omc", {S2V, S3Vn}, {"r2out"}, true});
-    c.push_back({stem + "p5_dpt_b_v1_omc.omc", {R2n, S1V, FXV, C2WV}, {"xyz", "feature", "scale", "rotation", "opacity"}, true});
+    if (R >= 768) {
+        c.push_back({stem + "p5_dpt_raw_v1_omc.omc", {R2n, S1V}, {"g_raw"}, true});
+        PartSpec dec;
+        dec.dptDecode = true;
+        dec.outNames = {"xyz", "feature", "scale", "rotation", "opacity"};
+        c.push_back(dec);
+    } else {
+        c.push_back({stem + "p5_dpt_b_v1_omc.omc", {R2n, S1V, FXV, C2WV}, {"xyz", "feature", "scale", "rotation", "opacity"}, true});
+    }
     return c;
 }
 const char *kRefFile = "b005_ref_outputs.f32";
@@ -637,6 +658,76 @@ bool WriteB005Scene(B005Ctx *ctx, std::map<std::string, std::vector<uint8_t>> &s
     return true;
 }
 
+// ---- 768² DPT raw → 五元组（复刻 98 号 p5_dpt_b_decode 的像素重排与解码；136 号 numpy 版已对拍 cos=1.0）----
+//   g_raw: [V, h1*h1, 368] fp32，通道 = (ph=4, pw=4, 23)，23 = depth(1) off(2) feat(12) scale(3) rot(4) opa(1)
+//   B005 常量：patch=8 → h1=R/8；gaussian_side=4；gaussian_stride=2 → gh=R/2 = h1*4
+static void DecodeDptRaw(const float *gRaw, int R, int views, const float *fx, const float *c2w,
+                         std::vector<uint8_t> &xyzOut, std::vector<uint8_t> &featOut,
+                         std::vector<uint8_t> &scaleOut, std::vector<uint8_t> &rotOut,
+                         std::vector<uint8_t> &opaOut) {
+    constexpr int kGs = 4, kDd = 23, kStride = 2, kRawCh = kGs * kGs * kDd;   // 368
+    constexpr float kScaleBias = -6.9f, kScaleMax = -1.2f;
+    constexpr float kOpacityBias = -2.0f, kC0 = 0.28209479177387814f, kMaxDist = 500.0f;
+    const int h1 = R / 8, gh = h1 * kGs, N = gh * gh, rawStride = h1 * h1 * kRawCh;
+    xyzOut.assign(static_cast<size_t>(views) * N * 3 * sizeof(float), 0);
+    featOut.assign(static_cast<size_t>(views) * N * 12 * sizeof(float), 0);
+    scaleOut.assign(static_cast<size_t>(views) * N * 3 * sizeof(float), 0);
+    rotOut.assign(static_cast<size_t>(views) * N * 4 * sizeof(float), 0);
+    opaOut.assign(static_cast<size_t>(views) * N * sizeof(float), 0);
+    float *xyz = reinterpret_cast<float *>(xyzOut.data());
+    float *feat = reinterpret_cast<float *>(featOut.data());
+    float *scl = reinterpret_cast<float *>(scaleOut.data());
+    float *rot = reinterpret_cast<float *>(rotOut.data());
+    float *opa = reinterpret_cast<float *>(opaOut.data());
+    for (int v = 0; v < views; ++v) {
+        const float *rawV = gRaw + static_cast<size_t>(v) * rawStride;
+        const float fx0 = fx[v * 4], fy0 = fx[v * 4 + 1], cx0 = fx[v * 4 + 2], cy0 = fx[v * 4 + 3];
+        const float *T = c2w + v * 16;
+        const float ox = T[3], oy = T[7], oz = T[11];
+        float *xyzV = xyz + static_cast<size_t>(v) * N * 3;
+        float *featV = feat + static_cast<size_t>(v) * N * 12;
+        float *sclV = scl + static_cast<size_t>(v) * N * 3;
+        float *rotV = rot + static_cast<size_t>(v) * N * 4;
+        float *opaV = opa + static_cast<size_t>(v) * N;
+        for (int r = 0; r < h1; ++r) {
+            for (int c = 0; c < h1; ++c) {
+                const float *tok = rawV + static_cast<size_t>(r * h1 + c) * kRawCh;
+                for (int ph = 0; ph < kGs; ++ph) {
+                    for (int pw = 0; pw < kGs; ++pw) {
+                        const size_t i = static_cast<size_t>(r * kGs + ph) * gh + (c * kGs + pw);
+                        const float *a = tok + (ph * kGs + pw) * kDd;
+                        const float depth = a[0];
+                        const float ix = (static_cast<float>(c * kGs + pw) + 0.5f) * kStride;
+                        const float iy = (static_cast<float>(r * kGs + ph) + 0.5f) * kStride;
+                        const float r0 = (ix + 0.5f * kStride * std::tanh(a[1]) - cx0) / fx0;
+                        const float r1 = (iy + 0.5f * kStride * std::tanh(a[2]) - cy0) / fy0;
+                        const float invN = 1.0f / std::sqrt(r0 * r0 + r1 * r1 + 1.0f);
+                        const float ux = r0 * invN, uy = r1 * invN, uz = invN;
+                        // ray_d = R @ u（c2w 行主序 R = T[0..2;4..6;8..10]）
+                        const float dx = T[0] * ux + T[1] * uy + T[2] * uz;
+                        const float dy = T[4] * ux + T[5] * uy + T[6] * uz;
+                        const float dz = T[8] * ux + T[9] * uy + T[10] * uz;
+                        const float ds = (1.0f / (1.0f + std::exp(-depth))) * kMaxDist;
+                        xyzV[i * 3 + 0] = ds * dx + ox;
+                        xyzV[i * 3 + 1] = ds * dy + oy;
+                        xyzV[i * 3 + 2] = ds * dz + oz;
+                        for (int k = 0; k < 3; ++k) {
+                            const float s = a[15 + k] + kScaleBias;
+                            sclV[i * 3 + k] = s < kScaleMax ? s : kScaleMax;
+                        }
+                        for (int k = 0; k < 4; ++k) rotV[i * 4 + k] = a[18 + k];
+                        opaV[i] = (a[22] + kOpacityBias) * kC0;
+                        // raw feat 为 [c=3, k=4]（通道优先），App 侧 feature 为 [k=4, c=3]
+                        for (int k = 0; k < 4; ++k)
+                            for (int ch = 0; ch < 3; ++ch)
+                                featV[i * 12 + k * 3 + ch] = a[3 + ch * 4 + k];
+                    }
+                }
+            }
+        }
+    }
+}
+
 void Execute(napi_env env, void *data) {
     auto *ctx = static_cast<WorkWrap *>(data)->ctx;
     std::ostringstream js;
@@ -827,6 +918,35 @@ void Execute(napi_env env, void *data) {
         loadMs[k] = 0;
         ioMs[k] = 0;
         partMs[k] = 0;   // 同理：partMs 也是 += 累加，不清零会把多轮算进"最后一轮"（实测 4 轮合计被当成单轮）
+        if (chain[k].dptDecode) {   // ---- CPU 高斯解码：g_raw → xyz/feature/scale/rotation/opacity ----
+            const int R = ctx->res;
+            const int h1 = R / 8;
+            const size_t need = static_cast<size_t>(NV) * h1 * h1 * 368u * sizeof(float);
+            auto it = store.find("g_raw");
+            if (it == store.end() || it->second.size() != need) {
+                fail("dpt decode: g_raw size mismatch");
+                return false;
+            }
+            const double t0 = MonoNowMs();
+            const float *gRaw = reinterpret_cast<const float *>(it->second.data());
+            const float *fxp = reinterpret_cast<const float *>(fxbuf.data());
+            const float *cwp = reinterpret_cast<const float *>(c2wbuf.data());
+            DecodeDptRaw(gRaw, R, static_cast<int>(NV), fxp, cwp,
+                         store["xyz"], store["feature"], store["scale"], store["rotation"], store["opacity"]);
+            for (const char *n : chain[k].outNames) storeF16[n] = false;
+            partMs[k] = MonoNowMs() - t0;
+            if (ctx->dump) {
+                for (const char *n : chain[k].outNames) {
+                    FILE *fp = std::fopen((ctx->filesDir + "/b005/dump_" + std::to_string(k) + "_" + n + ".f32").c_str(), "wb");
+                    if (fp) { std::fwrite(store[n].data(), 1, store[n].size(), fp); std::fclose(fp); }
+                }
+            }
+            ViewerNotifyTierReady(1, static_cast<double>(k + 1) * 100.0 / static_cast<double>(chain.size()),
+                                  (std::string("第 ") + std::to_string(k + 1) + "/" + std::to_string(chain.size()) + " 段").c_str());
+            OH_LOG_INFO(LOG_APP, "B005 dpt decode: views=%d h1=%d N=%d %.1f ms", static_cast<int>(NV), h1, (h1 * 4) * (h1 * 4), partMs[k]);
+            partJson[k] = "{\"name\":\"dpt_decode\",\"loadMs\":0,\"inputs\":[],\"outputs\":[]}";
+            return true;
+        }
         if (chain[k].gpu) {   // ---- GPU 注意力步：store q/k/v（[views,C,L] fp32）→ Vulkan FA2 → ctx（[views,L,C] fp32）----
             const int H = chain[k].gpuHeads, L = chain[k].gpuL, Vw = chain[k].gpuViews;
             const size_t C = static_cast<size_t>(H) * 64u, n = C * static_cast<size_t>(L);

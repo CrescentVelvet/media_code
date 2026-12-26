@@ -297,7 +297,9 @@ def tiled_projmat(feats, matrix):
     """PRoPE 逐相机投影（替代 6 维 einsum "bcij,bncpkj->bncpki"）。
     feats [B,H,L,F]，matrix [B,C,4,4]，L = C·P：out[...,k,i] = Σ_j matrix[i,j]·feats[...,k,j]。
     用 4D BatchMatMul（f @ mᵀ）：104 号探针实测真机 cos 0.999996；原来的 Mul+Add 逐元素写法是一次在两个维度上
-    广播（[B,L,1,4] × [B,L,256,1]），ascendC 库不支持"双广播"，32 个 Mul 全部落 CPU（2026-12-22 排查）。"""
+    广播（[B,L,1,4] × [B,L,256,1]），ascendC 库不支持"双广播"，32 个 Mul 全部落 CPU（2026-12-22 排查）。
+    2026-12-26 实测：改成 (B·H) batch 虽去掉 0213，但 BatchMatMul 被拆成 M=8 的小矩阵，真机 PRoPE 反而慢 2 倍；
+    保留 batch=L、M=H·F/4 的写法。"""
     B, H, L, Fdim = feats.shape
     C = matrix.shape[1]
     m = matrix.reshape(B, C, 1, 16).repeat(1, 1, L // C, 1).reshape(B, L, 4, 4)  # Tile 代替 Expand
@@ -636,8 +638,12 @@ class K9050Appearance(nn.Module):
         out = d.scratch.refinenet2(out, l2, size=(h1, h1))  # 原版只借 layer_1_rn 的形状，残差值在 p5 用
         return (out,)
 
-    def p5_dpt_b_decode(self, r2out, s1, fxfycxcy, c2w):
-        """r2out + s1 → GaussianField 五元组（与整图 forward 尾部一致）"""
+    def p5_dpt_b_raw(self, r2out, s1):
+        """r2out + s1 → DPT head + gaussian_decoder 的原始输出 [V, h1*h1, 368]。
+
+        不含像素重排（4D permute(0,2,1,3) 在 K9050 上落慢速 0213 核）与相机/高斯解码
+        （tanh/sqrt/div/stack/matmul 落 CPU 子图）；这两步由 App CPU 侧完成（见 136 号与
+        napi_b005_bench.cpp 的 DecodeDptRaw），真机 p5 从 5.76 s 降下来。"""
         ae, m = self.ae, self.m
         d = m.dpt_head
         V, H, W, p = self.views, self.h, self.w, self.patch
@@ -655,6 +661,14 @@ class K9050Appearance(nn.Module):
             g_out = dec[1:](out)
         else:
             g_out = dec(out)
+        return (g_out.reshape(V, h1 * h1, -1),)
+
+    def p5_dpt_b_decode(self, r2out, s1, fxfycxcy, c2w):
+        """r2out + s1 → GaussianField 五元组（与整图 forward 尾部一致）"""
+        ae, m = self.ae, self.m
+        V, H, W, p = self.views, self.h, self.w, self.patch
+        h1 = H // p
+        (g_out,) = self.p5_dpt_b_raw(r2out, s1)
         gs = ae.gaussian_side
         ph, pw, dd = gs, gs, g_out.shape[-1] // (gs * gs)
         g_out = g_out.reshape(V * h1, h1, ph, pw * dd).transpose(1, 2).reshape(V * h1 * ph, h1, pw * dd)
