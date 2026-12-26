@@ -92,3 +92,5 @@ hdc file recv /data/local/tmp/x/scene.ply <本地路径>
 - 回归：`pwsh finesplat/103_deploy_b005_hap.ps1 -Target B005_BENCH_GPU768`（xyz cos 应 ≥ 0.9996）、
   `-Target B005_RECON`（case1 手机 PLY 用 110 号渲染应 ≈ 29.2 dB）。
 - 一站式流程（拍摄 → 重建 → 查看）只能手持手机验证。
+
+| B005 显式加载场景成功后 | `viewerSetRenderOptions(viewerRenderMode, viewerSplatScale, 0.1, 1, 0.5, 3, false)` | 拖动时渲染分辨率降到 50%（`dragScale` 第 5 个参数），松手恢复全分辨率；实测拖动帧率 8.6 → 23 FPS（README 约束 45） |
