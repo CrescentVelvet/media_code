@@ -316,6 +316,31 @@ nohup /data/hq-gsced-sc/hq_gsced_sc_qm54ret4/envs/twoxplat/bin/python finesplat/
 
 补完后 `08` 号的三个条件（8 份日志都有 Done、无 fail、产物数 = ok+warn）才成立；之后 07 号开训。
 
+### 3.7 原始数据集补下（2026-12-27，全部写入共享盘）
+
+迁移到共享盘后，未下完的原始数据统一补到 `$SHARE_ROOT/datasets` / `$SHARE_ROOT/dl3dv`，都在登录节点后台跑
+（`ionice -c3`，让位给训练 IO）。四个任务 12-27 17:30 起同时在跑：
+
+| 数据集 | 落点 | 起法 | 12-27 起点与实测 | 预计 |
+|---|---|---|---|---|
+| **ScanNet++**（nvs_dslr + iphone，956 场景） | `datasets/scannetpp_raw/data` | 12 号 Run 的服务器段（官方脚本 + `_tools/download_scannetpp.local.yml`，`data_root` 已是共享盘） | 迁入 64 场景；TUM 单连接约 15–20 s/资产 | 体积【待实测】，官方默认包 1.5 TB |
+| **MVHumanNet++**（main 续传 + depth + normal） | `datasets/mvhumannet_pp/raw` | `MVH_SETS="main depth normal" MVH_JOBS=4 bash dubai_h100/15_mvhumannet_download.sh run`，令牌读 `$HOME/.ms_token` | main 24 卷只有 0.36 TB（应为 1.11 TB），续传；单文件 40–78 MB/s | 剩余 ≈1.5 TB，约 6–10 h |
+| **WildRGB-D**（剩余 10 类） | `datasets/wildrgbd/parts` | `WR_JOBS=4 bash dubai_h100/16_wildrgbd_download.sh run` | 36/46 类已齐，2.2/3.3 TB；实测 123 MB/s | ETA ≈ 2.5 h |
+| **DL3DV-ALL-4K**（原始 zip，10,581 个） | `dl3dv/DL3DV-ALL-4K` | `14_download_dl3dv.py --repo 4K --out … --jobs 8`，外层 30 次重试（日志 `dl3dv/_logs/dl4k_*.log`） | HF 令牌在 `~/.cache/huggingface/token`，4K 仓已 Agree；39.9 TB | 按 120 MB/s ≈ 4 天 |
+
+查进度：ScanNet++ 看 `datasets/scannetpp_logs/` 最新日志尾部与 `ls datasets/scannetpp_raw/data | wc -l`；
+MVHumanNet++ `bash dubai_h100/15_mvhumannet_download.sh status`；WildRGB-D `bash dubai_h100/16_wildrgbd_download.sh status`；
+4K 看日志里的 `[总]` 进度行。下完后的解压：MVHumanNet++ 分卷 `cat` 后 tarfile 解压（脚本待写），
+WildRGB-D 用 `canada_h100/68` 号（`zip -s 0`，`envs/zipenv`），4K 若要转 768 预缩用 `finesplat/23b --2k` 同款路径（4K 档脚本待改）。
+
+⚠️ **两个坑（12-27 实测）**：
+
+- **后台进程会继承 ssh 的 stdin**：经 `ssh hq_h100 'bash -s'` 启动的脚本，若里面的下载命令用 `nohup … &` 起且没接管 stdin，
+  子进程会把**脚本剩下的内容当输入吃掉**——MVHumanNet++ 起来后，同一脚本后面的 WildRGB-D / 4K 两段根本没执行，ssh 还挂着不返回。
+  后台命令一律 `</dev/null`（需要喂 y 的用 `bash -c "echo y | exec …"` 包一层）。
+- **半截 zip 不会被官方脚本重下**：ScanNet++ 官方脚本按文件名判断「已存在」就跳过，迁入的
+  `data/1a8e0d78c0/iphone/depth.zip`（150 MB，有 `PK` 头但没有中央目录）直接让 `zipfile` 报 `File is not a zip file`。
+  处置：删掉坏文件重跑；以后迁移中断的下载目录，先用 `zipfile.ZipFile(p).testzip()` 抽检。
 ## 4. 训练注意事项（都是 2026-12-24 实际踩过的坑）
 
 ### 4.1 查作业：用户名不是登录名，作业在隐藏分区
