@@ -144,3 +144,19 @@ cos 为 xyz 0.9961 / feature 0.99976 / scale 0.99991 / rotation 0.99875 / opacit
 - 拆解：NPU 18.46 s、GPU job 13.93 s、加载 2.56 s、搬运 1.97 s、显式等 GPU 5.84 s、估算重叠 6.42 s。
 - 输出无 NaN，cos：xyz 0.996984 / feature 0.999764 / scale 0.999913 / rotation 0.998758 / opacity 0.999595。
 - `B005_RECON` 回归成功：31.35 s，1,474,560 高斯，PLY 365,692,412 B；日志 `bench_pipeline_merged_768.log`。
+
+## 12. Stage-1 token-major 输出与按范围 flush（2026-12-27）
+
+| 文件 / 锚点 | 改动 | 原因 |
+|---|---|---|
+| `vk_fa2/flash_attn_transpose_out_token.comp`（新增） | 把 FA2 输出 `[H, L_pad, 64]` 一次写成 token-major `[L, H*64]`；每 lane 用 `uint` 搬两个 FP16，32 lane 覆盖 64 维 | 去掉 worker 里 `tmp_[C,L]→ctx[L,C]` 的 CPU 双层转置；shader 的 dispatch 必须是 `(1, ceil(L/8), H)` |
+| `vk_fa2/vk_flash_attn.h/.cpp` | 新增 `pipe_tout_token_` / descriptor set；`RunAttentionGroupFp16` 增加 `token_major_out` 参数，`RunBatchedAttentionFp16` 直接写 token-major；`FlushRange` / `InvalidateRange` 按实际写入字节数做 `vkFlushMappedMemoryRanges` / `vkInvalidateMappedMemoryRanges`，不再每次刷新 `VK_WHOLE_SIZE` 的 47 MB 输入缓冲；host-visible buffer 按 `nonCoherentAtomSize` 对齐 | 减少 CPU 转置与不必要的映射刷新；`nonCoherentAtomSize` 从 `VkPhysicalDeviceProperties2::limits` 读取，不能从 `VkPhysicalDeviceMemoryProperties` 读取 |
+| `napi_b005_bench.cpp`：`AsyncGpuAttentionWorker`、`runGpuPipeline` | 删除 `tmp_` 和 CPU 转置；单视角调用传 `token_major_out=true`，Stage-1 每 2 视角合批调用 `RunBatchedAttentionFp16`；恢复 `kStage1GpuBatch=2` | 2 视角一批既提高 occupancy 又保留与下一段 NPU 的重叠；`batch=10` 会让流水退化（32.89 s） |
+
+验证（Kirin 9050，768²，1 次预热 + 2 次计时）：
+
+- 基线 30.729 s → token-major 30.644 s → 按范围 flush 30.617 s（30.523 / 30.711，差异在噪声内）。
+- GPU job 含 CPU 转置从 14.078 s 降到 13.124 s；显式等 GPU 5.61 s、估算重叠 5.81 s。
+- 输出无 NaN，cos 与基线一致：xyz 0.996984 / feature 0.999764 / scale 0.999913 / rotation 0.998758 / opacity 0.999595。
+- 日志：`bench_stage1_batch2_tokenmajor_20261227.log`、`bench_stage1_batch2_rangeflush_20261227.log`。
+- 同事资料核对：其运行时实际仍创建/使用 `kSpv_flash_attn_d64_fp16` / `_v1_rect`（与我们 SPIR-V 哈希一致），v2 的 `BK=32` 在该 GPU 上出现过 occupancy cliff（10.38→19.39 s）；同事 896² Stage-1 是 SRA2 矩形注意力（Q 12548 / KV 3140），B005 是每视角 9220² 完整注意力（单头 pair 数约 2.16×），不能直接拿 415 ms / 6.8 s 作同算力基准。

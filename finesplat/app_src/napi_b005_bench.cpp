@@ -199,6 +199,11 @@ public:
         const uint16_t *k = nullptr;
         const uint16_t *v = nullptr;
         uint16_t *ctx = nullptr;          // [L, C] FP16，写入调用方预分配的 ctx 切片
+        size_t batchViews = 1;            // >1: independent views packed as extra heads
+        std::vector<const uint16_t *> qs;
+        std::vector<const uint16_t *> ks;
+        std::vector<const uint16_t *> vs;
+        std::vector<uint16_t *> ctxs;
         std::vector<uint16_t> qbuf;       // 仅 Stage-3 PRoPE 拼接时拥有
         std::vector<uint16_t> kbuf;
         std::vector<uint16_t> vbuf;
@@ -301,26 +306,39 @@ private:
         } else if (job.resizeHint > capHint_) {
             capHint_ = job.resizeHint;
         }
-        const size_t elems = job.C * job.L;
-        if (tmp_.size() < elems) tmp_.resize(elems);
-        std::vector<const uint16_t *> qp = {job.q};
-        std::vector<const uint16_t *> kp = {job.k};
-        std::vector<const uint16_t *> vp = {job.v};
-        std::vector<uint16_t *> cp = {tmp_.data()};
+        const size_t batch = job.batchViews > 0 ? job.batchViews : 1;
         double ms = 0.0;
         prism_studio::VulkanFlashAttnRunner::SubTimings sub;
-        if (!fa2_.RunAttentionGroupFp16(job.C, job.L, 1, job.scale, qp, kp, vp, cp, &ms, e, &sub)) {
-            job.ok = false;
-            job.err = e;
-            job.ms = MonoNowMs() - wall0;
-            return;
-        }
-        // Vulkan runner 输出 [C, L]，store 的 ctx 需要 [L, C]。
-        // 转置放在 GPU 工作线程里，和主线程下一段 NPU 计算重叠。
-        const size_t C = job.C, L = job.L;
-        for (size_t l = 0; l < L; ++l) {
-            uint16_t *dst = job.ctx + l * C;
-            for (size_t c = 0; c < C; ++c) dst[c] = tmp_[c * L + l];
+        if (batch > 1) {
+            if (job.qs.size() != batch || job.ks.size() != batch ||
+                job.vs.size() != batch || job.ctxs.size() != batch) {
+                job.ok = false;
+                job.err = "Batched GPU job pointer count mismatch";
+                job.ms = MonoNowMs() - wall0;
+                return;
+            }
+            std::vector<uint16_t *> cp(batch);
+            for (size_t v = 0; v < batch; ++v) cp[v] = job.ctxs[v];
+            if (!fa2_.RunBatchedAttentionFp16(job.C, job.L, batch, job.scale,
+                                              job.qs, job.ks, job.vs, cp,
+                                              &ms, e, &sub)) {
+                job.ok = false;
+                job.err = e;
+                job.ms = MonoNowMs() - wall0;
+                return;
+            }
+        } else {
+            std::vector<const uint16_t *> qp = {job.q};
+            std::vector<const uint16_t *> kp = {job.k};
+            std::vector<const uint16_t *> vp = {job.v};
+            std::vector<uint16_t *> cp = {job.ctx};
+            if (!fa2_.RunAttentionGroupFp16(job.C, job.L, 1, job.scale, qp, kp, vp, cp,
+                                            &ms, e, &sub, false, true)) {
+                job.ok = false;
+                job.err = e;
+                job.ms = MonoNowMs() - wall0;
+                return;
+            }
         }
         job.ok = true;
         job.err.clear();
@@ -339,7 +357,6 @@ private:
     bool busy_ = false;
     bool ready_ = false;
     size_t capHint_ = 0;
-    std::vector<uint16_t> tmp_;
     std::string lastErr_;
 };
 
@@ -1581,6 +1598,56 @@ void Execute(napi_env env, void *data) {
             return true;
         };
 
+        // Stage-1 的 10 个视角彼此独立。把每 kStage1GpuBatch 个视角当作额外
+        // head 打包进一次 FA2 dispatch，提高 GPU occupancy 并减少提交次数；
+        // 每个视角仍只 attend 自己的 L 个 token。
+        constexpr int kStage1GpuBatch = 2;
+        auto submitStage1Batched = [&](int gpuK, int unit) -> bool {
+            if ((unit + 1) % kStage1GpuBatch != 0) return true;
+            const PartSpec &gp = chain[static_cast<size_t>(gpuK)];
+            const size_t C = static_cast<size_t>(gp.gpuHeads) * 64u;
+            const size_t L = static_cast<size_t>(gp.gpuL);
+            const int Vw = gp.gpuViews;
+            const size_t n = C * L;
+            const size_t totalElems = n * static_cast<size_t>(Vw);
+            if (Vw != kViews || C == 0 || L == 0 ||
+                store["q"].size() < totalElems * 2u ||
+                store["k"].size() < totalElems * 2u ||
+                store["v"].size() < totalElems * 2u ||
+                store["ctx"].size() < totalElems * 2u) {
+                fail("GPU pipeline: invalid Stage-1 batch buffers");
+                return false;
+            }
+            if (unitJobs[static_cast<size_t>(gpuK)].empty())
+                unitJobs[static_cast<size_t>(gpuK)].resize(static_cast<size_t>(kViews));
+            const uint16_t *qBase = reinterpret_cast<const uint16_t *>(store["q"].data());
+            const uint16_t *kBase = reinterpret_cast<const uint16_t *>(store["k"].data());
+            const uint16_t *vBase = reinterpret_cast<const uint16_t *>(store["v"].data());
+            uint16_t *ctxBase = reinterpret_cast<uint16_t *>(store["ctx"].data());
+            JobPtr job = std::make_shared<AsyncGpuAttentionWorker::Job>();
+            job->C = C;
+            job->L = L;
+            job->scale = 0.125f;
+            job->batchViews = static_cast<size_t>(kStage1GpuBatch);
+            job->resizeHint = n * static_cast<size_t>(Vw) * 2u;
+            const int first = unit + 1 - kStage1GpuBatch;
+            for (int j = 0; j < kStage1GpuBatch; ++j) {
+                const size_t off = static_cast<size_t>(first + j) * n;
+                job->qs.push_back(qBase + off);
+                job->ks.push_back(kBase + off);
+                job->vs.push_back(vBase + off);
+                job->ctxs.push_back(ctxBase + off);
+            }
+            if (!gpuWorker->Submit(job)) {
+                fail("GPU pipeline: Stage-1 batch submit failed");
+                return false;
+            }
+            partJobs[static_cast<size_t>(gpuK)].push_back(job);
+            for (int u = first; u <= unit; ++u)
+                unitJobs[static_cast<size_t>(gpuK)][static_cast<size_t>(u)].push_back(job);
+            return true;
+        };
+
         auto notifyGpuPart = [&](int gpuK) {
             ViewerNotifyTierReady(1, static_cast<double>(gpuK + 1) * 100.0 / static_cast<double>(NP),
                                   (std::string("第 ") + std::to_string(gpuK + 1) + "/" + std::to_string(NP) + " 段").c_str());
@@ -1614,11 +1681,11 @@ void Execute(napi_env env, void *data) {
         const int s1TokPre0 = 0, s1Gpu0 = 1, s1Mid1 = 2, s1Gpu1 = 3, s1End = 4;
         if (!prepareStage(s1Gpu0)) return false;
         if (!runNpuRetry(static_cast<size_t>(s1TokPre0), s1Gpu0, {},
-                         [&](int u) { return submitUnitJobs(s1TokPre0, s1Gpu0, u); }, true)) return false;
+                         [&](int u) { return submitStage1Batched(s1Gpu0, u); }, true)) return false;
         notifyGpuPart(s1Gpu0);
         if (!runNpuRetry(static_cast<size_t>(s1Mid1), s1Gpu1,
                          [&](int u) { return waitJobs(unitJobs[static_cast<size_t>(s1Gpu0)][static_cast<size_t>(u)]); },
-                         [&](int u) { return submitUnitJobs(s1Mid1, s1Gpu1, u); }, true, true)) return false;
+                         [&](int u) { return submitStage1Batched(s1Gpu1, u); }, true, true)) return false;
         notifyGpuPart(s1Gpu1);
         if (!runNpuRetry(static_cast<size_t>(s1End), -1,
                          [&](int u) { return waitJobs(unitJobs[static_cast<size_t>(s1Gpu1)][static_cast<size_t>(u)]); },
