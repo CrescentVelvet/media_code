@@ -255,6 +255,22 @@ sbatch --job-name=e6_2_B2_formal --export=ALL "$DUBAI_DIR/05_e6_2_formal_job.bas
 ⚠️ **同一时间只保留一个 13 号启动器**：每个启动器都会在看到冒烟 `status=ok` 后提交一次正式作业，开两个就会提交两个 A1 正式训练。
 启动新的之前先 `pgrep -fa 13_e6_2_a1_launch`，把旧的（包括早期放在 `/tmp` 下的副本）停掉。
 
+<a id="b3"></a>
+
+**18 号 · E6-2-B3 颜色训练 + 成功后自动单卡配对评测**（[方案与判据](../finesplat/E6_2_B3_COLOR_ONLY.md)）。在共享盘 media_code 仓根运行，默认读取 A2-60K、原 B2 两源清单和 DL3DV test，创建独立输出目录。每次提交用全新目录，避免重复提交。
+
+```bash
+source dubai_h100/_env.sh
+# 输入 $E6_2_BASE/formal_A2_8gpu_b1/ckpt_formal/ckpt_0000000000060000.pt
+# 清单 $E6_2_BASE/lists/train_mix_e6_2B.txt 与 $DL3DV_960_TEST
+export B3_OUT="$E6_2_BASE/formal_B3_color_$(date +%Y%m%d_%H%M%S)"
+B3_STEPS=12000 B3_LR=0.0001 B3_EVAL=1 bash dubai_h100/18_e6_2_b3_color.sh
+# 作业开始后查看
+tail -n 15 "$B3_OUT"/train_*.log
+```
+
+训练日志看 `geometry_max_abs=0`、`remaining_h` 和 `B3_DONE`。输出目录含 `snapshot/`、`validation.jsonl`、`resume.pt`、`ckpt_*.pt`。默认评测作业依赖训练成功，耗时另计，完成看 `eval_*.log` 的 `B3_EVAL_DONE` 及 `paired.json`。仅训练可设 `B3_EVAL=0`。重排复用原快照和恢复文件，手动重跑入口会新建实验。
+
 迁移遗留（2026-12-24 已处理，记在这里备查）：
 
 - **数据文件里的旧绝对路径**：转换产物的 json（`file_path` / `depth_path` / `bg_path`）、训练清单、yaml 里写的是
