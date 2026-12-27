@@ -60,6 +60,10 @@ Q_CHUNK = int(os.environ.get("B005_QCHUNK", "256"))    # 注意力按 Query 分�
 # GPU 注意力模式（同事路线）：注意力不在 NPU 图里。每个块拆成 NPU pre（Norm+QKV+RoPE/PRoPE 变换）→ GPU Vulkan FA2 →
 # NPU post（输出投影+MLP）。公开版 omg 融不出 LmFlashAttentionFp16，手写注意力在 768² 下工作区 GB 级超 App 配额。
 GPU_ATTN = os.environ.get("B005_GPU_ATTN", "0") == "1"
+# GPU 注意力链的 NPU 段内部布局：1 = 全程 token-major [B,L,H·64]（配合 Vulkan token-major 输入
+# shader，省掉 PRoPE/pre/post 里的 [B,H,L,F]↔[B,L,H,F] 和 [B,H,L,64]→[B,C,L] Transpose）；
+# 0 = 旧 head-major [B,C,L]（回退对照用）。
+GPU_TOKEN_MAJOR = os.environ.get("B005_GPU_TOKEN_MAJOR", "1") == "1"
 NATIVE_DPT_LN = os.environ.get("B005_DPT_NATIVE_LN", "1") == "1"
 RAY_ROWMAJOR = os.environ.get("B005_RAY_ROWMAJOR", "1") == "1"
 
@@ -308,6 +312,28 @@ def tiled_projmat(feats, matrix):
     return out.reshape(B, L, H, Fdim).permute(0, 2, 1, 3)
 
 
+def tiled_projmat_tok(feats, matrix):
+    """token-major 版 tiled_projmat：feats [B,L,H,F]，matrix [B,C,4,4]。
+    与 tiled_projmat 逐项等价，但 feats 已经是 [B,L,H,F]，不需要前后两次 permute；
+    相机矩阵先在 [B,C,4,4] 小张量上转置再 tile，避免对大张量 [B,L,4,4] 做 transpose(-1,-2)。"""
+    B, L, H, Fdim = feats.shape
+    C = matrix.shape[1]
+    mT = matrix.transpose(-1, -2).reshape(B, C, 1, 16).repeat(1, 1, L // C, 1).reshape(B, L, 4, 4)
+    f = feats.reshape(B, L, H * (Fdim // 4), 4)
+    out = torch.matmul(f, mT)
+    return out.reshape(B, L, H, Fdim)
+
+
+def _rope_apply_tok(feats, coeffs, inverse=False):
+    """token-major RoPE：feats [B,L,H,F]，coeffs 的 cos/sin 为 [1,L,1,F/2] 常量（已按序列重复）。"""
+    cos, sin = coeffs
+    half = feats.shape[-1] // 2
+    x_in, y_in = feats[..., :half], feats[..., half:]
+    if inverse:
+        return torch.cat((cos * x_in - sin * y_in, sin * x_in + cos * y_in), dim=-1)
+    return torch.cat((cos * x_in + sin * y_in, -sin * x_in + cos * y_in), dim=-1)
+
+
 def manual_sdpa(q, k, v, q_chunk: int = 0):
     q_chunk = Q_CHUNK if q_chunk else 0
     """显式注意力：MatMul → Clip → Softmax → MatMul。
@@ -349,6 +375,12 @@ class K9050Prope(nn.Module):
     def __init__(self, attn):
         super().__init__()
         self.attn = attn
+        if GPU_TOKEN_MAJOR:
+            # token-major 路径直接使用 [1,Lc,1,F] 常量，避免导出图里先 Tile 再 Transpose。
+            for name in ("coeffs_x_0", "coeffs_x_1", "coeffs_y_0", "coeffs_y_1",
+                         "coeffs_x_single_0", "coeffs_x_single_1",
+                         "coeffs_y_single_0", "coeffs_y_single_1"):
+                self.register_buffer("tok_" + name, getattr(attn, name).detach().transpose(1, 2).contiguous())
 
     def _rope_fns(self, coeffs, inverse=False):
         """RoPE 系数应用。默认用等价的整块写法（2026-12-24）：官方 _rope_apply_coeffs 按维度对分块切片再拼接，
@@ -452,6 +484,54 @@ class K9050Prope(nn.Module):
         cx = (attn.coeffs_x_single_0, attn.coeffs_x_single_1)
         cy = (attn.coeffs_y_single_0, attn.coeffs_y_single_1)
         rope = [(self._rope_fns(cx), hd // 2), (self._rope_fns(cy), hd // 2)]
+        return block_diag(q, rope), block_diag(k, rope), v
+
+    # ---- token-major 版本（GPU_TOKEN_MAJOR=1）：输入/输出均为 [B,L,H,hd] ----
+    def _rope_tok_fns(self, coeffs, inverse=False):
+        """应用已预转成 [1,L,1,F] 的 cos/sin 常量，沿 batch/head 广播。"""
+        cos, sin = coeffs
+        return lambda t: _rope_apply_tok(t, (cos, sin), inverse=inverse)
+
+    def _tok_coeffs(self, which, L):
+        """取预转置常量 [1,Lc,1,F]，沿序列维重复到 L。"""
+        def rep(c):
+            return tuple(t.repeat(1, L // t.shape[1], 1, 1) if t.shape[1] != L else t for t in c)
+        return rep((getattr(self, f"tok_coeffs_{which}_0"), getattr(self, f"tok_coeffs_{which}_1")))
+
+    def qkv_transform_tok(self, q, k, v, P, P_inv):
+        """token-major PRoPE 层：输入/输出 [B,L,H,hd]。"""
+        attn = self.attn
+        hd = attn.head_dim
+        B, L, H, _ = q.shape
+        P_T = P.transpose(-1, -2)
+
+        cx = self._tok_coeffs("x", L)
+        cy = self._tok_coeffs("y", L)
+        tq = [(lambda t: tiled_projmat_tok(t, P_T), hd // 2),
+              (self._rope_tok_fns(cx), hd // 4), (self._rope_tok_fns(cy), hd // 4)]
+        tkv = [(lambda t: tiled_projmat_tok(t, P_inv), hd // 2),
+               (self._rope_tok_fns(cx), hd // 4), (self._rope_tok_fns(cy), hd // 4)]
+        return block_diag(q, tq), block_diag(k, tkv), block_diag(v, tkv)
+
+    def out_transform_tok(self, o, P):
+        """token-major PRoPE 输出变换：输入/输出 [B,L,H,hd]。"""
+        attn = self.attn
+        hd = attn.head_dim
+        B, L, H, _ = o.shape
+
+        cx = self._tok_coeffs("x", L)
+        cy = self._tok_coeffs("y", L)
+        to = [(lambda t: tiled_projmat_tok(t, P), hd // 2),
+              (self._rope_tok_fns(cx, True), hd // 4), (self._rope_tok_fns(cy, True), hd // 4)]
+        return block_diag(o, to)
+
+    def qkv_transform_rope_tok(self, q, k, v):
+        """token-major 纯 RoPE 层：输入/输出 [B,L,H,hd]。"""
+        attn = self.attn
+        hd = attn.head_dim
+        cx = (self.tok_coeffs_x_single_0, self.tok_coeffs_x_single_1)
+        cy = (self.tok_coeffs_y_single_0, self.tok_coeffs_y_single_1)
+        rope = [(self._rope_tok_fns(cx), hd // 2), (self._rope_tok_fns(cy), hd // 2)]
         return block_diag(q, rope), block_diag(k, rope), v
 
 
@@ -722,6 +802,22 @@ class K9050Appearance(nn.Module):
         a = blk.attn
         B, L, _ = x.shape
         nh, hd = a.dim // a.head_dim, a.head_dim
+        if GPU_TOKEN_MAJOR:
+            # token-major：q/k/v 全程 [B,L,nh,hd] → 输出 [B,L,C]，省掉首尾 5 次 Transpose。
+            # 不要 view(B,L,3,nh,hd)+unbind(2)：会留下 rank-5 Split，OMG 只支持 ≤4 维。
+            qkv = a.to_qkv(blk.ln1(x))
+            q, k, v = torch.split(qkv, a.dim, dim=-1)
+            q = q.reshape(B, L, nh, hd)
+            k = k.reshape(B, L, nh, hd)
+            v = v.reshape(B, L, nh, hd)
+            q, k = a.q_norm(q), a.k_norm(k)
+            fn = (info["attn2"] if "attn2" in info else info["attn3"]) if info is not None else (self.p2 if stage == 2 else self.p3)
+            if prope:
+                assert "P" in info, "GPU 注意力模式需要 CPU_PROJMATS（相机矩阵由 CPU 算）"
+                q, k, v = fn.qkv_transform_tok(q, k, v, info["P"], info["Pinv"])
+            elif stage != 1:
+                q, k, v = fn.qkv_transform_rope_tok(q, k, v)
+            return q.reshape(B, L, nh * hd), k.reshape(B, L, nh * hd), v.reshape(B, L, nh * hd)
         qkv = a.to_qkv(blk.ln1(x)).view(B, L, 3, nh * hd)
         q, k, v = (t.view(B, L, nh, hd).transpose(1, 2) for t in qkv.unbind(2))
         q, k = a.q_norm(q), a.k_norm(k)
@@ -742,6 +838,15 @@ class K9050Appearance(nn.Module):
         a = blk.attn
         B, L, _ = x.shape
         nh, hd = a.dim // a.head_dim, a.head_dim
+        if GPU_TOKEN_MAJOR:
+            # ctx 已是 token-major [B,L,C]；out_transform 全程 token-major，不做首尾 Transpose。
+            o = ctx.reshape(B, L, nh, hd)
+            if info is not None:
+                fn = info["attn2"] if "attn2" in info else info["attn3"]
+                o = fn.out_transform_tok(o, info["P"])
+            o = o.reshape(B, L, nh * hd)
+            x = x + a.c_proj(o)
+            return x + blk.mlp(blk.ln2(x))
         o = ctx.reshape(B, L, nh, hd).transpose(1, 2)  # [B,nh,L,dh]
         if info is not None:
             fn = info["attn2"] if "attn2" in info else info["attn3"]
@@ -1044,8 +1149,16 @@ def _tap2(x):
 
 
 def gpu_emulate(q, k, v, scale=0.125):
-    """导出时模拟 GPU FA2：q,k,v [B,C,L]（C=H·64）→ ctx [B,L,C]（token 优先，与 C++ 回灌布局一致）。
+    """导出时模拟 GPU FA2：q,k,v [B,C,L] 或 token-major [B,L,C]（C=H·64）→ ctx [B,L,C]（token 优先）。
     与 Vulkan 核同口径：softmax((q·kᵀ)·scale)·v，无 Clip。"""
+    if GPU_TOKEN_MAJOR:
+        B, L, C = q.shape
+        H = C // 64
+        qh = q.reshape(B, L, H, 64).permute(0, 2, 1, 3)
+        kh = k.reshape(B, L, H, 64).permute(0, 2, 1, 3)
+        vh = v.reshape(B, L, H, 64).permute(0, 2, 1, 3)
+        o = manual_sdpa(qh, kh, vh)
+        return o.permute(0, 2, 1, 3).reshape(B, L, C).contiguous()
     B, C, L = q.shape
     H = C // 64
     qh = q.reshape(B, H, 64, L).permute(0, 1, 3, 2)
@@ -1194,8 +1307,15 @@ def main() -> None:
                 produced["ctx"] = gpu_emulate(t_out[0], t_out[1], t_out[2])
             if name.endswith("pre0"):
                 produced["x"] = ins[0]  # 各 stage 的 mid1 残差输入 = 该 stage 的输入 x
-            sc = (t_out[0].reshape(-1, 64, t_out[0].shape[-1]).permute(0, 2, 1) @
-                  t_out[1].reshape(-1, 64, t_out[1].shape[-1])).abs().max().item() * 0.125
+            if GPU_TOKEN_MAJOR:
+                Bq, Lq, Cq = t_out[0].shape
+                Hq = Cq // 64
+                qh = t_out[0].reshape(Bq, Lq, Hq, 64).permute(0, 2, 1, 3).reshape(-1, Lq, 64)
+                kh = t_out[1].reshape(Bq, Lq, Hq, 64).permute(0, 2, 1, 3).reshape(-1, 64, Lq)
+                sc = (qh @ kh).abs().max().item() * 0.125
+            else:
+                sc = (t_out[0].reshape(-1, 64, t_out[0].shape[-1]).permute(0, 2, 1) @
+                      t_out[1].reshape(-1, 64, t_out[1].shape[-1])).abs().max().item() * 0.125
             log(f"    GPU 注意力 q·kᵀ·scale max={sc:.0f}（FP16 上限 65504）")
         path = os.path.join(args.out, f"b005_k9050_v{V}_r{R}_{name}.onnx")
         log(f"[{k + 1}/{len(parts)}] 导出 {name}: in={[tuple(t.shape) for t in ins]} out={[tuple(t.shape) for t in t_out]}")
@@ -1274,6 +1394,8 @@ def main() -> None:
             return t[vv // g:(vv // g) + 1, (vv % g) * (t.shape[1] // g):(vv % g + 1) * (t.shape[1] // g)]
 
         def _ch(t, odd, g):     # 通道优先张量 [V,C,L] 或 [组, C, g·L] → 本视角 [1,C,L]
+            if GPU_TOKEN_MAJOR:  # token-major 下与 _tok 同一套切片
+                return _tok(t, odd, g)
             if not odd:
                 return t[vv:vv + 1]
             Lg = t.shape[2] // g

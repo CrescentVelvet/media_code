@@ -160,3 +160,25 @@ cos 为 xyz 0.9961 / feature 0.99976 / scale 0.99991 / rotation 0.99875 / opacit
 - 输出无 NaN，cos 与基线一致：xyz 0.996984 / feature 0.999764 / scale 0.999913 / rotation 0.998758 / opacity 0.999595。
 - 日志：`bench_stage1_batch2_tokenmajor_20261227.log`、`bench_stage1_batch2_rangeflush_20261227.log`。
 - 同事资料核对：其运行时实际仍创建/使用 `kSpv_flash_attn_d64_fp16` / `_v1_rect`（与我们 SPIR-V 哈希一致），v2 的 `BK=32` 在该 GPU 上出现过 occupancy cliff（10.38→19.39 s）；同事 896² Stage-1 是 SRA2 矩形注意力（Q 12548 / KV 3140），B005 是每视角 9220² 完整注意力（单头 pair 数约 2.16×），不能直接拿 415 ms / 6.8 s 作同算力基准。
+
+## 13. GPU 链全程 token-major 布局（2026-12-27）
+
+| 文件 / 锚点 | 改动 | 原因 |
+|---|---|---|
+| `98_export_b005_k9050.py`：`GPU_TOKEN_MAJOR`、`tiled_projmat_tok`、`_rope_apply_tok`、`K9050Prope.*_tok`、`K9050Appearance._attn_pre/_attn_post` | 新增 `B005_GPU_TOKEN_MAJOR`（默认 1）：Stage-1/2/3 的 q/k/v 在 NPU 段内全程保持 `[B,L,H·64]` token-major，PRoPE/RoPE 直接做 4D BatchMatMul，输出 `ctx` 也保持 `[B,L,C]`；`_attn_pre` 用 `torch.split(...).reshape(...)` 取 q/k/v | 省掉 head-major ↔ token-major 的首尾 `Transpose` 与 PRoPE 里的大张量重排；`view(B,L,3,nh,hd)+unbind(2)` 会留下 OMG 不接受的 rank-5 `Split`，必须用 split+reshape |
+| `98_export_b005_k9050.py`：`K9050Prope.__init__` | 预注册 `[1,Lc,1,F]` 的 token-major RoPE cos/sin buffer（`tok_coeffs_*`） | 导出图里直接吃常量，避免先 `Tile` 再 `Transpose` |
+| `137_export_b005_batch.py`：`s3_odd_qkv`、Stage-3 PRoPE 拼接 | token-major 时按序列维 `dim=1` 拼接两个 5 视角块为 `[1,10L,C]`，逐段/整链对拍改走 `mid` 段 | 与 App 侧 Stage-3 PRoPE 的 10 视角长序列布局一致 |
+| `vk_fa2/flash_attn_transpose_in_token.comp`（新增） | `[L,H·64]` FP16 → `[H,L_pad,64]` FP16（零填充 `L..L_pad-1`）；32 lane 各搬一个 `uint32`（2 个 FP16）覆盖 64 维，dispatch 必须是 `(1, ceil(L_pad/8), H)` | token-major 输入的 64 维在行内连续，等价于合并行拷贝，无需 shared-memory 转置；dispatch 与旧 `(L_pad/16,4,H)` 不同，传错只覆盖部分行 |
+| `vk_fa2/vk_flash_attn.h/.cpp` | 新增 `pipe_tin_token_`、`ds_tin_token_[3]`、`ds_tin_token_batch_[3][kMaxBatchViews]`，descriptor pool 扩到 256/128；`RunAttentionGroupFp16(..., token_major_out, token_major_in)`、`RunBatchedAttentionFp16(..., token_major_in)` 支持 token-major 输入（`token_major_in` 要求 `views==1`、非 head_major） | GPU 注意力直接消费 NPU token-major 输出，不再在 worker 里把 `[L,C]` 转成 `[C,L]` |
+| `napi_b005_bench.cpp`：`AsyncGpuAttentionWorker`、`runGpuPipeline`、非流水 `runPart` | 所有 GPU 路径传 `token_major_in=true`；Stage-3 PRoPE 两个 5 视角块按连续 token 行 `memcpy` 成 10 视角序列；`ctx` 由 shader 直写 token-major，worker 不再 `assign` 清零也不做 CPU 转置；fallback 路径同样 token-major 直写 `ctx` | 删除 worker 中每视角的 `[L,C]→[C,L]` 输入重排与 `[C,L]→[L,C]` 输出转置；Stage-3 拼接从按通道逐段拷贝简化为整块连续拷贝 |
+
+验证（Kirin 9050，768²，1 次预热 + 2 次计时）：
+
+- PC 对拍：17 个 `g_*` 段全部 `max_rank=4`，PyTorch/ORT 逐段 cos ≥ 1.000000；整链 x2 cos 1.0000000（max|Δ| 2.44e-4）、s2 cos 1.0000000（7.63e-5）、s3 cos 1.0000000（1.34e-4）；批量 PRoPE `mid` 段的 `Transpose` 从 10–16 个降到 1 个（仅剩相机 4×4 小矩阵）。
+- 17 个 `g_*` OMC 全部 `NPU:1, CPU:0`，最大 26 MiB；DPT INT8 p4/p5 保持原文件（p4 77,415,979 B、p5 75,609,572 B）；bundle manifest 更新为 `b005_k9050_v10_r768_prope_gpu_12271437`。
+- 真机均值 **29.425 s**（29.162 / 29.688），较基线 30.455 s（30.330 / 30.580）省 **1.03 s（约 3.4%）**；拆解：NPU 18.968 → 17.615 s、GPU job 13.194 → 13.091 s、加载 2.509 → 2.444 s、CPU 搬运 1.926 → 2.009 s、显式等 GPU 5.550 → 5.965 s。
+- NPU 段收益示例：`g_s1_tok_pre0` 774.6 → 624.2 ms、`g_s1_mid1` 937.2 → 856.9 ms、`g_s2b_mid1` 2055.2 → 1920.5 ms、`g_s2b_mid2` 1649.3 → 1474.9 ms、`g_s2b_mid3` 2061.4 → 1862.3 ms、`g_s3b_mid1/3/5/7` 各降约 30–90 ms、`g_s3b_end` 386.4 → 337.0 ms。
+- 输出无 NaN，五项 cos 与基线逐位一致：xyz 0.996984 / feature 0.999764 / scale 0.999913 / rotation 0.998758 / opacity 0.999595。
+- `B005_RECON` 回归成功：30.0416 s，1,474,560 高斯，PLY 365,692,412 B。
+- 日志：`D:\dataset\测试数据\前馈重建训练结果\端侧部署\k9050_deploy_r256\bench_tokenmajor_20261227.log`、`bench_tokenmajor_recon_20261227.log`。
+- 当前剩余瓶颈：GPU job 约 13.1 s（Stage-1 `p1/p3` 各约 3.5 s）、显式等 GPU 约 6.0 s、Stage-2/3 NPU `mid` 仍约 0.75–1.92 s。

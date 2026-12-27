@@ -305,7 +305,9 @@ def main() -> None:
         return slice(b * B5, (b + 1) * B5)
 
     def s3_odd_qkv(t_full, b):
-        # q/k/v: [1, C, V*Lv] → 第 b 批 [1, C, 5Lv]
+        # 旧 head-major [1, C, V*Lv] → [1, C, 5Lv]；token-major [1, V*Lv, C] → [1, 5Lv, C]
+        if m98.GPU_TOKEN_MAJOR:
+            return t_full[:, b * B5 * L3v:(b + 1) * B5 * L3v, :]
         return t_full[:, :, b * B5 * L3v:(b + 1) * B5 * L3v]
 
     def s3_odd_ctx(t_full, b):
@@ -427,8 +429,9 @@ def main() -> None:
                 x_outs.append(xo); qs.append(q); ks.append(k); vs.append(v)
             x = torch.cat(x_outs)  # [10,L,C]
             if i % 2 == 1:
-                # 每个 batch [1,C,5L]；按通道拼成 [1,C,10L]
-                q_cat = torch.cat(qs, dim=2); k_cat = torch.cat(ks, dim=2); v_cat = torch.cat(vs, dim=2)
+                # 每个 batch [1,C,5L]（旧）或 [1,5L,C]（token-major）；沿序列维拼成 10L
+                cat_dim = 1 if m98.GPU_TOKEN_MAJOR else 2
+                q_cat = torch.cat(qs, dim=cat_dim); k_cat = torch.cat(ks, dim=cat_dim); v_cat = torch.cat(vs, dim=cat_dim)
                 ctx = m98.gpu_emulate(q_cat, k_cat, v_cat)  # [1,10L,C]
             else:
                 q_cat, k_cat, v_cat = torch.cat(qs), torch.cat(ks), torch.cat(vs)

@@ -1,0 +1,25 @@
+#version 450
+
+// [L, H*64] FP16 -> [H, L_pad, 64] FP16, zero-padding rows L..L_pad-1.
+// Both layouts keep the 64-wide head dimension contiguous, so this is a
+// coalesced row copy rather than a shared-memory transpose.
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint H;
+    uint L;
+    uint L_pad;
+    uint _pad;
+} pc;
+
+layout(std430, binding = 0) readonly buffer InBuf  { uint src[]; };
+layout(std430, binding = 1) writeonly buffer OutBuf { uint dst[]; };
+
+void main() {
+    uint h = gl_WorkGroupID.z;
+    uint l = gl_WorkGroupID.y * 8u + gl_LocalInvocationID.y;
+    uint d = gl_LocalInvocationID.x;  // one uint32 = two FP16; 32 lanes cover 64 dims
+    if (h >= pc.H || l >= pc.L_pad) return;
+    dst[(h * pc.L_pad + l) * 32u + d] =
+        (l < pc.L) ? src[(l * pc.H + h) * 32u + d] : 0u;
+}

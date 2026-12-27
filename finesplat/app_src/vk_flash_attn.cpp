@@ -113,6 +113,7 @@ void VulkanFlashAttnRunner::Shutdown() {
     cached_kv_L_ = 0;
     cached_kv_gen_ = 0;
     for (auto &v : ds_tin_batch_) v.clear();
+    for (auto &v : ds_tin_token_batch_) v.clear();
     ds_tout_batch_.clear();
     ds_tout_token_batch_.clear();
     if (device_ != VK_NULL_HANDLE) {
@@ -122,6 +123,7 @@ void VulkanFlashAttnRunner::Shutdown() {
         cap_raw_ = 0;
         cap_trans_ = 0;
         DestroyPipeline(pipe_tin_);
+        DestroyPipeline(pipe_tin_token_);
         DestroyPipeline(pipe_attn_);
         DestroyPipeline(pipe_attn_rect_);
         DestroyPipeline(pipe_tout_);
@@ -334,6 +336,12 @@ void VulkanFlashAttnRunner::BindBatchBuffers(size_t C, size_t L, size_t batch_vi
         BindBufferRange(ds_tin_batch_[1][v], 1, k_t_,   to, trans_view);
         BindBufferRange(ds_tin_batch_[2][v], 0, v_raw_, ro, raw_view);
         BindBufferRange(ds_tin_batch_[2][v], 1, v_t_,   to, trans_view);
+        BindBufferRange(ds_tin_token_batch_[0][v], 0, q_raw_, ro, raw_view);
+        BindBufferRange(ds_tin_token_batch_[0][v], 1, q_t_,   to, trans_view);
+        BindBufferRange(ds_tin_token_batch_[1][v], 0, k_raw_, ro, raw_view);
+        BindBufferRange(ds_tin_token_batch_[1][v], 1, k_t_,   to, trans_view);
+        BindBufferRange(ds_tin_token_batch_[2][v], 0, v_raw_, ro, raw_view);
+        BindBufferRange(ds_tin_token_batch_[2][v], 1, v_t_,   to, trans_view);
         BindBufferRange(ds_tout_batch_[v],   0, o_t_,   to, trans_view);
         BindBufferRange(ds_tout_batch_[v],   1, o_raw_, ro, raw_view);
         BindBufferRange(ds_tout_token_batch_[v], 0, o_t_,   to, trans_view);
@@ -478,6 +486,8 @@ bool VulkanFlashAttnRunner::Init(std::string& err_out) {
 
     if (!CreatePipeline(kSpv_flash_attn_transpose_in, kSpv_flash_attn_transpose_in_Bytes,
                         2, sizeof(PushTranspose), pipe_tin_, err_out) ||
+        !CreatePipeline(kSpv_flash_attn_transpose_in_token, kSpv_flash_attn_transpose_in_token_Bytes,
+                        2, sizeof(PushTranspose), pipe_tin_token_, err_out) ||
         // 2026-12-24 实测：同样的调用方式下 v2 核比 v1 慢 2–5 倍（stage3 5800 段 230 ms → 1115 ms），已退回 v1；同事的 v2 应配合 head_major 布局/其运行时使用，见 README 约束 37
         !CreatePipeline(kSpv_flash_attn_d64_fp16, kSpv_flash_attn_d64_fp16_Bytes,
                         4, sizeof(PushFlashAttn), pipe_attn_, err_out) ||
@@ -493,10 +503,10 @@ bool VulkanFlashAttnRunner::Init(std::string& err_out) {
 
     VkDescriptorPoolSize dps{};
     dps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    dps.descriptorCount = 128;
+    dps.descriptorCount = 256;
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = 64;
+    dpci.maxSets = 128;
     dpci.poolSizeCount = 1;
     dpci.pPoolSizes = &dps;
     if (vkCreateDescriptorPool(device_, &dpci, nullptr, &desc_pool_) != VK_SUCCESS) {
@@ -529,6 +539,24 @@ bool VulkanFlashAttnRunner::Init(std::string& err_out) {
     ds_heads_ = sets[6];
     ds_tout_token_ = sets[7];
 
+    VkDescriptorSetLayout tin_token_layouts[3] = {
+        pipe_tin_token_.dsl, pipe_tin_token_.dsl, pipe_tin_token_.dsl
+    };
+    VkDescriptorSet tin_token_sets[3] = {};
+    VkDescriptorSetAllocateInfo ttai{};
+    ttai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ttai.descriptorPool = desc_pool_;
+    ttai.descriptorSetCount = 3;
+    ttai.pSetLayouts = tin_token_layouts;
+    if (vkAllocateDescriptorSets(device_, &ttai, tin_token_sets) != VK_SUCCESS) {
+        err_out = "vkAllocateDescriptorSets(tin token) failed";
+        Shutdown();
+        return false;
+    }
+    ds_tin_token_[0] = tin_token_sets[0];
+    ds_tin_token_[1] = tin_token_sets[1];
+    ds_tin_token_[2] = tin_token_sets[2];
+
     // Per-view transpose descriptor sets for RunBatchedAttentionFp16. Each set
     // binds a subrange of q_raw_/q_t_ so views stay independent while sharing
     // one FA2 dispatch (H_total = views * H).
@@ -547,6 +575,21 @@ bool VulkanFlashAttnRunner::Init(std::string& err_out) {
             return false;
         }
         ds_tin_batch_[b].assign(batch_sets, batch_sets + kMaxBatchViews);
+    }
+    VkDescriptorSetLayout batch_tin_token_layouts[kMaxBatchViews];
+    for (size_t i = 0; i < kMaxBatchViews; ++i) batch_tin_token_layouts[i] = pipe_tin_token_.dsl;
+    for (size_t b = 0; b < 3; ++b) {
+        VkDescriptorSetAllocateInfo bai{};
+        bai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        bai.descriptorPool = desc_pool_;
+        bai.descriptorSetCount = static_cast<uint32_t>(kMaxBatchViews);
+        bai.pSetLayouts = batch_tin_token_layouts;
+        if (vkAllocateDescriptorSets(device_, &bai, batch_sets) != VK_SUCCESS) {
+            err_out = "vkAllocateDescriptorSets(batch tin token) failed";
+            Shutdown();
+            return false;
+        }
+        ds_tin_token_batch_[b].assign(batch_sets, batch_sets + kMaxBatchViews);
     }
     VkDescriptorSetLayout batch_tout_layouts[kMaxBatchViews];
     for (size_t i = 0; i < kMaxBatchViews; ++i) batch_tout_layouts[i] = pipe_tout_.dsl;
@@ -615,6 +658,9 @@ bool VulkanFlashAttnRunner::EnsureCapacity(VkDeviceSize raw_bytes, VkDeviceSize 
     BindBuffers(ds_tin_[0], {&q_raw_, &q_t_});
     BindBuffers(ds_tin_[1], {&k_raw_, &k_t_});
     BindBuffers(ds_tin_[2], {&v_raw_, &v_t_});
+    BindBuffers(ds_tin_token_[0], {&q_raw_, &q_t_});
+    BindBuffers(ds_tin_token_[1], {&k_raw_, &k_t_});
+    BindBuffers(ds_tin_token_[2], {&v_raw_, &v_t_});
     BindBuffers(ds_attn_,      {&q_t_, &k_t_, &v_t_, &o_t_});
     BindBuffers(ds_attn_rect_, {&q_t_, &k_t_, &v_t_, &o_t_});
     BindBuffers(ds_tout_,      {&o_t_, &o_raw_});
@@ -658,8 +704,10 @@ bool VulkanFlashAttnRunner::RunAttentionGroupFp16(
     std::string& err_out,
     SubTimings* out_sub,
     bool head_major,
-    bool token_major_out) {
+    bool token_major_out,
+    bool token_major_in) {
     if (!ready_ || !C || (C % 64u) != 0 || !L_per_view || !views ||
+        (token_major_in && (head_major || views != 1)) ||
         L_per_view > (UINT32_MAX-63u)/views ||
         C > UINT32_MAX/((L_per_view*views+63u)&~size_t(63)) ||
         q_ptrs.size()!=views || k_ptrs.size()!=views || v_ptrs.size()!=views ||
@@ -726,17 +774,21 @@ bool VulkanFlashAttnRunner::RunAttentionGroupFp16(
     const PushTranspose pc_t{H, L, L_pad, 0u};
     const uint32_t t_gx = (L_pad + 15u) / 16u;
     const uint32_t t_gy = 4u;  // 64 / 16
+    const Pipe &tin = token_major_in ? pipe_tin_token_ : pipe_tin_;
+    const uint32_t tin_gx = token_major_in ? 1u : t_gx;
+    const uint32_t tin_gy = token_major_in ? (L_pad + 7u) / 8u : t_gy;
 
     VkMemoryBarrier bar{};
     bar.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     bar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     if (!head_major) {
-        vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_tin_.pipe);
-        vkCmdPushConstants(cmd_buf_, pipe_tin_.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_t), &pc_t);
+        vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, tin.pipe);
+        vkCmdPushConstants(cmd_buf_, tin.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_t), &pc_t);
         for (int i = 0; i < 3; ++i) {
-            vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_tin_.pl, 0, 1, &ds_tin_[i], 0, nullptr);
-            vkCmdDispatch(cmd_buf_, t_gx, t_gy, H);
+            const VkDescriptorSet ds = token_major_in ? ds_tin_token_[i] : ds_tin_[i];
+            vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, tin.pl, 0, 1, &ds, 0, nullptr);
+            vkCmdDispatch(cmd_buf_, tin_gx, tin_gy, H);
         }
 
         vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -831,7 +883,8 @@ bool VulkanFlashAttnRunner::RunBatchedAttentionFp16(
     const std::vector<uint16_t*>& ctx_ptrs,
     double* out_gpu_ms,
     std::string& err_out,
-    SubTimings* out_sub) {
+    SubTimings* out_sub,
+    bool token_major_in) {
     if (!ready_ || !C || (C % 64u) != 0 || !L || !batch_views ||
         batch_views > kMaxBatchViews ||
         q_ptrs.size() != batch_views || k_ptrs.size() != batch_views ||
@@ -888,14 +941,19 @@ bool VulkanFlashAttnRunner::RunBatchedAttentionFp16(
     bar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
 
-    vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_tin_.pipe);
-    vkCmdPushConstants(cmd_buf_, pipe_tin_.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_t), &pc_t);
+    const Pipe &tin = token_major_in ? pipe_tin_token_ : pipe_tin_;
+    const uint32_t tin_gx = token_major_in ? 1u : t_gx;
+    const uint32_t tin_gy = token_major_in ? static_cast<uint32_t>((L_pad + 7u) / 8u) : t_gy;
+    vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, tin.pipe);
+    vkCmdPushConstants(cmd_buf_, tin.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_t), &pc_t);
     for (size_t v = 0; v < batch_views; ++v) {
         for (int i = 0; i < 3; ++i) {
-            VkDescriptorSet ds = ds_tin_batch_[static_cast<size_t>(i)][v];
-            vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_tin_.pl,
+            VkDescriptorSet ds = token_major_in
+                ? ds_tin_token_batch_[static_cast<size_t>(i)][v]
+                : ds_tin_batch_[static_cast<size_t>(i)][v];
+            vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, tin.pl,
                                     0, 1, &ds, 0, nullptr);
-            vkCmdDispatch(cmd_buf_, t_gx, t_gy, static_cast<uint32_t>(H));
+            vkCmdDispatch(cmd_buf_, tin_gx, tin_gy, static_cast<uint32_t>(H));
         }
     }
     vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,

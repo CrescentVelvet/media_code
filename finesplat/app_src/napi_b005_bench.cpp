@@ -64,12 +64,12 @@ struct PartSpec {
     // 批量 NPU 段（Stage-2=2、Stage-3=5）：一次调用处理 batchViews 个视角，共 kViews/batchViews 次。
     // 与 perView 互斥；0 表示整批/单次。
     int batchViews = 0;
-    // GPU 注意力步（omc 为空）：取 store 里的 q,k,v（[views,C,L] fp32，C=heads·64）→ Vulkan FA2 → ctx（[views,L,C] fp32）
+    // GPU 注意力步（omc 为空）：取 store 里的 q,k,v（token-major [views,L,C] FP16，C=heads·64）→ Vulkan FA2 → ctx（[views,L,C] FP16）
     bool gpu = false;
     int gpuHeads = 0;
     int gpuL = 0;
     int gpuViews = 0;
-    // q/k/v 在 store 中每块已拼好的视角数：1=逐视角 [10,C,Lv]；2=Stage-2 PRoPE [5,C,2Lv]；5=Stage-3 PRoPE [2,C,5Lv]
+    // q/k/v 在 store 中每块已拼好的视角数：1=逐视角 [10,Lv,C]；2=Stage-2 PRoPE [5,2Lv,C]；5=Stage-3 PRoPE [2,5Lv,C]
     int gpuPack = 1;
     // CPU 高斯解码步（omc 为空）：store["g_raw"]（DPT raw [views,h1²,368] fp32）→ 五元组
     // （像素重排 + tanh/射线/scale/opacity；替代旧 p5 图内的 0213 permute 与 CPU 子图）
@@ -321,7 +321,7 @@ private:
             for (size_t v = 0; v < batch; ++v) cp[v] = job.ctxs[v];
             if (!fa2_.RunBatchedAttentionFp16(job.C, job.L, batch, job.scale,
                                               job.qs, job.ks, job.vs, cp,
-                                              &ms, e, &sub)) {
+                                              &ms, e, &sub, /*token_major_in=*/true)) {
                 job.ok = false;
                 job.err = e;
                 job.ms = MonoNowMs() - wall0;
@@ -333,7 +333,7 @@ private:
             std::vector<const uint16_t *> vp = {job.v};
             std::vector<uint16_t *> cp = {job.ctx};
             if (!fa2_.RunAttentionGroupFp16(job.C, job.L, 1, job.scale, qp, kp, vp, cp,
-                                            &ms, e, &sub, false, true)) {
+                                            &ms, e, &sub, false, true, true)) {
                 job.ok = false;
                 job.err = e;
                 job.ms = MonoNowMs() - wall0;
@@ -423,8 +423,8 @@ static std::vector<PartSpec> MakeChainGpu(int R) {
    const int s1 = pv("g_s1_end", {sl(g, 0), sl(s1Mid1, 3)}, {"x1", "s1"});
    (void)s1;
      // ---- stage2：4 块（偶 RoPE 10 条单视角序列；奇 PRoPE 5 条 2 视角序列）----
-     // NPU 段按 2 视角批量跑（5 批）：偶数 RoPE 块输出 [2,C,L]；奇数 PRoPE 块输出 [1,C,2L]，
-     // 5 批在 store 里拼成 [5,C,2L]，正好是 GPU 的 5 条分组序列（gpuPack=2），不用再重排。
+     // NPU 段按 2 视角批量跑（5 批），token-major 输出 [2,L,C] 或 [1,2L,C]；
+     // 5 批在 store 里拼成 [10,L,C] 或 [5,2L,C]，正好是 GPU 的序列（gpuPack=2），不用再重排。
      // 相机矩阵 P/P_inv 每视角 16 个 float，批量段按连续 2/5 个视角切片。
     const Src PMv = {SRC_STORE, "Pm", -1, -1, 10}, PIMv = {SRC_STORE, "Pim", -1, -1, 10};
    const int x1w = s1;  // x1 整批在 store["x1"]
@@ -443,9 +443,9 @@ static std::vector<PartSpec> MakeChainGpu(int R) {
     }
     const int x2 = bv(2, "g_s2b_end", {sl(g, 0), sl(xp, xo), PMv, PIMv}, {"x2", "s2"});
     (void)x2;
-   // ---- stage3：8 块（偶 RoPE 10 条单视角序列；奇 PRoPE 1 条 10 视角序列）----
-   // NPU 段按 5 视角批量跑（2 批）：偶数 RoPE 输出 [5,C,L]；奇数 PRoPE 输出 [1,C,5L]，
-   // 两批在 store 里是 [2,C,5L]，GPU 步按通道拼成 1 条 [1,C,10L]（gpuPack=5）。
+    // ---- stage3：8 块（偶 RoPE 10 条单视角序列；奇 PRoPE 1 条 10 视角序列）----
+    // NPU 段按 5 视角批量跑（2 批），token-major 输出 [5,L,C] 或 [1,5L,C]；
+    // 两批在 store 里是 [2,5L,C]，GPU 步沿 token 维拼成 1 条 [10L,C]（gpuPack=5）。
    const int L3n = L3 + 4;
      bv(5, "g_s3b_pre0", {sl(x2, 0), PMv, PIMv}, {"q", "k", "v"});
     g = gpu(16, L3n, 10, 1);
@@ -1288,7 +1288,7 @@ void Execute(napi_env env, void *data) {
             partJson[k] = "{\"name\":\"dpt_decode\",\"loadMs\":0,\"inputs\":[],\"outputs\":[]}";
             return true;
         }
-        if (chain[k].gpu) {   // ---- GPU 注意力步：store q/k/v（[views,C,L] fp32）→ Vulkan FA2 → ctx（[views,L,C] fp32）----
+        if (chain[k].gpu) {   // ---- GPU 注意力步：store q/k/v（token-major [views,L,C] FP16）→ Vulkan FA2 → ctx（[views,L,C] FP16）----
             const int H = chain[k].gpuHeads, L = chain[k].gpuL, Vw = chain[k].gpuViews;
             const size_t C = static_cast<size_t>(H) * 64u, n = C * static_cast<size_t>(L);
             static prism_studio::VulkanFlashAttnRunner fa2;
@@ -1310,9 +1310,9 @@ void Execute(napi_env env, void *data) {
                 fa2Raw = rawNow;
                 OH_LOG_INFO(LOG_APP, "B005 Vulkan FA2 ready");
             }
-            // store 里的 q/k/v 来自批量 NPU 段：每块已拼好 gpuPack 个视角（1=逐视角、2=Stage-2 PRoPE、5=Stage-3 PRoPE）。
+            // store 里的 q/k/v 来自 token-major 批量 NPU 段：每块已拼好 gpuPack 个视角（1=逐视角、2=Stage-2 PRoPE、5=Stage-3 PRoPE）。
             // GPU 注意力步按「序列」工作：RoPE 块每序列 1 个视角（Vw=10），PRoPE 块每序列 grp 个视角拼成一条长序列
-            // （stage2 两组视角 Vw=5、stage3 整批 Vw=1）。gpuPack==grp 时直接使用，否则把 chunksPerSeq 块按通道拼接。
+            // （stage2 两组视角 Vw=5、stage3 整批 Vw=1）。gpuPack==grp 时直接使用，否则沿 token 维拼接 chunksPerSeq 块。
             const int NVi = static_cast<int>(NV);
             const int grp = NVi / Vw;               // 每条序列包含的视角数
             const int pack = chain[k].gpuPack;      // store 每块已拼好的视角数
@@ -1342,20 +1342,17 @@ void Execute(napi_env env, void *data) {
                 // 每块正好是一条 GPU 序列（RoPE 逐视角 pack=1=grp；Stage-2 PRoPE pack=2=grp），直接拷贝
                 qg.assign(qs, qs + nv * NV); kg.assign(ks, ks + nv * NV); vg.assign(vs, vs + nv * NV);
             } else {
-                // 序列 gi 由 chunksPerSeq 个存储块拼成（Stage-3 PRoPE：2 块 × 5 视角 → 1 条 10 视角序列）
+                // token-major 下每个存储块已是连续 [pack·Lv, C]，直接按 token 行拼成 [grp·Lv, C]。
                 const int chunksPerSeq = grp / pack;
                 const size_t chunkElems = C * static_cast<size_t>(pack) * Lv;
                 qg.resize(n * Vw); kg.resize(n * Vw); vg.resize(n * Vw);
                 for (int gi = 0; gi < Vw; ++gi) {
                     for (int j = 0; j < chunksPerSeq; ++j) {
                         const size_t chunk = static_cast<size_t>(gi) * chunksPerSeq + j;
-                        for (size_t c = 0; c < C; ++c) {
-                            const size_t so = chunk * chunkElems + c * static_cast<size_t>(pack) * Lv;
-                            const size_t dofs = n * gi + c * static_cast<size_t>(L) + static_cast<size_t>(j) * pack * Lv;
-                            std::memcpy(qg.data() + dofs, qs + so, static_cast<size_t>(pack) * Lv * sizeof(uint16_t));
-                            std::memcpy(kg.data() + dofs, ks + so, static_cast<size_t>(pack) * Lv * sizeof(uint16_t));
-                            std::memcpy(vg.data() + dofs, vs + so, static_cast<size_t>(pack) * Lv * sizeof(uint16_t));
-                        }
+                        const size_t dofs = n * gi + static_cast<size_t>(j) * chunkElems;
+                        std::memcpy(qg.data() + dofs, qs + chunk * chunkElems, chunkElems * sizeof(uint16_t));
+                        std::memcpy(kg.data() + dofs, ks + chunk * chunkElems, chunkElems * sizeof(uint16_t));
+                        std::memcpy(vg.data() + dofs, vs + chunk * chunkElems, chunkElems * sizeof(uint16_t));
                     }
                 }
             }
@@ -1375,22 +1372,18 @@ void Execute(napi_env env, void *data) {
                 std::vector<const uint16_t *> q1 = {qv[static_cast<size_t>(v)]}, k1 = {kv[static_cast<size_t>(v)]}, v1 = {vv[static_cast<size_t>(v)]};
                 std::vector<uint16_t *> c1 = {cv[static_cast<size_t>(v)]};
                 prism_studio::VulkanFlashAttnRunner::SubTimings sub;
-                if (!fa2.RunAttentionGroupFp16(C, L, 1, 0.125f, q1, k1, v1, c1, &ms, e, &sub)) { fail("GPU attn: " + e); return false; }
+                if (!fa2.RunAttentionGroupFp16(C, L, 1, 0.125f, q1, k1, v1, c1, &ms, e, &sub,
+                                               false, /*token_major_out=*/true, /*token_major_in=*/true)) {
+                    fail("GPU attn: " + e);
+                    return false;
+                }
                 subCopyIn += sub.copy_in_ms; subGpu += sub.gpu_ms; subCopyOut += sub.copy_out_ms;
                 gpuMs += ms;
             }
-            // ctx：GPU 的每条序列 [C, grp·Lv]（通道优先）→ store 的 [Vw, grp·Lv, C]（token 优先，按序列连续）。
-            // RoPE 块 = [10, Lv, C]；Stage-2 PRoPE = [5, 2Lv, C]；Stage-3 PRoPE = [1, 10Lv, C]。
-            // 下一段批量 post 按 batch 切片：Stage-2 取 [b:b+1]；Stage-3 取前/后 5Lv 个 token。
-            store["ctx"].assign(n * Vw * 2, 0);
+            // ctx 已由 shader 直接写成 token-major [Vw, grp·Lv, C]，无需 CPU 转置。
+            store["ctx"].resize(n * Vw * 2);
             storeF16["ctx"] = true;
-            uint16_t *ctxp = reinterpret_cast<uint16_t *>(store["ctx"].data());
-            for (int gi = 0; gi < Vw; ++gi) {
-                for (size_t l = 0; l < L; ++l) {
-                    uint16_t *dst = ctxp + n * gi + l * C;
-                    for (size_t c = 0; c < C; ++c) dst[c] = c16[n * gi + c * L + l];
-                }
-            }
+            std::memcpy(store["ctx"].data(), c16.data(), n * Vw * sizeof(uint16_t));
             if (ctx->dump) {   // GPU 步：落盘输入 q/k/v 与输出 ctx，PC 侧与 gpu_emulate 逐点比
                 const char *names[4] = {"q", "k", "v", "ctx"};
                 const std::vector<uint8_t> *bufs[4] = {&store["q"], &store["k"], &store["v"], &store["ctx"]};
@@ -1579,13 +1572,10 @@ void Execute(napi_env env, void *data) {
                 job->vbuf.resize(n);
                 for (int j = 0; j < chunksPerSeq; ++j) {
                     const size_t chunk = static_cast<size_t>(seqIdx * chunksPerSeq + j);
-                    for (size_t c = 0; c < C; ++c) {
-                        const size_t so = chunk * chunkElems + c * static_cast<size_t>(pack) * Lv;
-                        const size_t dofs = c * L + static_cast<size_t>(j) * static_cast<size_t>(pack) * Lv;
-                        std::memcpy(job->qbuf.data() + dofs, qBase + so, static_cast<size_t>(pack) * Lv * sizeof(uint16_t));
-                        std::memcpy(job->kbuf.data() + dofs, kBase + so, static_cast<size_t>(pack) * Lv * sizeof(uint16_t));
-                        std::memcpy(job->vbuf.data() + dofs, vBase + so, static_cast<size_t>(pack) * Lv * sizeof(uint16_t));
-                    }
+                    const size_t dofs = static_cast<size_t>(j) * chunkElems;
+                    std::memcpy(job->qbuf.data() + dofs, qBase + chunk * chunkElems, chunkElems * sizeof(uint16_t));
+                    std::memcpy(job->kbuf.data() + dofs, kBase + chunk * chunkElems, chunkElems * sizeof(uint16_t));
+                    std::memcpy(job->vbuf.data() + dofs, vBase + chunk * chunkElems, chunkElems * sizeof(uint16_t));
                 }
                 job->q = job->qbuf.data();
                 job->k = job->kbuf.data();

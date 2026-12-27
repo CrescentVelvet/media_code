@@ -34,7 +34,8 @@ public:
 
     // Exclusive use after Init. Mappings remain valid until resize/shutdown.
     // Submit as one view of identical dimensions with the same head_major flag.
-    // Default: [C,L]. head_major: [C/64,roundUp(L,64),64]. Padding is ignored.
+    // Default input: [C,L]. token_major_in: [L,C] (views == 1).
+    // head_major: [C/64,roundUp(L,64),64]. Padding is ignored.
     // A new map or a non-mapped call ends the lease. The caller may touch
     // them again only after RunAttentionGroupFp16 returns success (fenced).
     bool MapAttentionFp16(size_t C, size_t L, uint16_t*& q, uint16_t*& k,
@@ -42,7 +43,8 @@ public:
                           bool head_major = false);
 
     // Runs multi-view attention group directly on Maleoon GPU (supports views == 1 or views > 1).
-    // Except for head-major mappings, each pointer in q_ptrs/k_ptrs/v_ptrs/ctx_ptrs has layout [C, L_per_view] FP16 (C = H * 64).
+    // Except for head-major mappings, each pointer in q_ptrs/k_ptrs/v_ptrs/ctx_ptrs has layout [C, L_per_view] FP16
+    // by default, or [L_per_view, C] when token_major_in is true (token_major_in requires views == 1).
     // Safe to call sequentially from a single worker thread after Init() completes.
     bool RunAttentionGroupFp16(
         size_t C,
@@ -57,11 +59,13 @@ public:
         std::string& err_out,
         SubTimings* out_sub = nullptr,
         bool head_major = false,
-        bool token_major_out = false);
+        bool token_major_out = false,
+        bool token_major_in = false);
 
     // Independent views packed as extra heads: each view is [C, L] FP16 and
     // attends only within its own L tokens. This raises GPU occupancy for
     // Stage-1 (10 independent views) without changing cross-view semantics.
+    // Input views default to [C,L], or [L,C] when token_major_in is true.
     // Each output view is token-major [L, C] FP16, ready for the next NPU post.
     bool RunBatchedAttentionFp16(
         size_t C,
@@ -74,7 +78,8 @@ public:
         const std::vector<uint16_t*>& ctx_ptrs,
         double* out_gpu_ms,
         std::string& err_out,
-        SubTimings* out_sub = nullptr);
+        SubTimings* out_sub = nullptr,
+        bool token_major_in = false);
 
     bool RunRectAttentionGroupFp16(
         size_t C,
@@ -158,6 +163,7 @@ private:
     VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
 
     Pipe pipe_tin_;
+    Pipe pipe_tin_token_;
     Pipe pipe_attn_;
     Pipe pipe_attn_rect_;
     Pipe pipe_tout_;
@@ -166,8 +172,10 @@ private:
     // Pre-allocated descriptor sets for the 5 dispatches in one command buffer:
     //   0: tin(q), 1: tin(k), 2: tin(v), 3: attn(qt,kt,vt->ot), 4: tout(ot->o_raw)
     VkDescriptorSet ds_tin_[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkDescriptorSet ds_tin_token_[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     static constexpr size_t kMaxBatchViews = 10;
     std::array<std::vector<VkDescriptorSet>, 3> ds_tin_batch_;
+    std::array<std::vector<VkDescriptorSet>, 3> ds_tin_token_batch_;
     std::vector<VkDescriptorSet> ds_tout_batch_;
     VkDescriptorSet ds_attn_ = VK_NULL_HANDLE;
     // Same pipeline and push constants, directly bound to host-visible Q/K/V/O.
