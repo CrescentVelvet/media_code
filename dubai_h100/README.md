@@ -284,6 +284,8 @@ tail -n 15 "$B3_OUT"/train_*.log
   备份在 `$SHARE_ROOT/_path_fix_backup_share/`。**登录节点至今仍能读到 `/data/sata` 旧副本，在登录节点抽查「文件存在 / 路径正确」会误判通过**，
   迁移后的核对一律看共享路径本身（`readlink`、json 里的字串），最终以计算节点上的冒烟 `sample load failed = 0` 为准。
   另：对 `$SHARE_ROOT/dl3dv` 整棵跑 09 号会遍历 `DL3DV-ALL-*` 原始数据（几十万张图，十几分钟不出结果），只对 `dl3dv_*_fs*` 转换产物目录跑。
+  **12-27 补漏**：`dl3dv_960_fs/dl3dv_test.txt`（B3 / 06 号用的 DL3DV test 清单）当时仍是旧路径，导致 B3 首次提交在验证场景加载时退出；已改写。
+  开训前对每个要读的清单做一次 `grep -c '/data/'`，应为 0。
 - **2Xplat_e8 worktree 链接**：目录迁移后 `repos/2Xplat_e8/.git` 与主仓 `.git/worktrees/2Xplat_e8/gitdir` 互相指向旧路径，
   已改成当前路径。`01` 号开头会检查这一对链接，再失效时按它打印的两行修。
 - **服务器拉代码**：`~/.ssh/config` 里 GitHub 私钥指向旧路径，已改为 `~/.ssh/id_ed25519_github`。
