@@ -3,7 +3,11 @@
 > 编号：**E6-1** = 已跑的混合臂（DL3DV + Hypersim 各半，`ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md`）；
 > **E6-2** = 本文。承接 E6-1 的结论：几何改善真实（target 深度 −33%、DL3DV 一致性 −32%），但海思 34 例
 > 自一致 PSNR −1.01 dB，归因以数据域偏移为主（E6-1 §7）。E6-2 的目标是**把掉点压回基线附近，同时保住几何收益**。
-> 状态：方案阶段，未跑。
+> **2026-12-28 复核**：r0 的 A1、A2、B2 各完成 60K。实跑为 E8-1-A1 50K 起、768²/p8/gpp16，
+> A1 和 A2 平行，B2 从 A2 的 60K EMA 起。B2 使用两源清单（DL3DV 92% / Hypersim 8%，无 UE），
+> §4 含 UE 的三源配方尚未验证。下文保留各版设计与历史记录，实跑数据和建议见 [实验记录](EXPERIMENTS.md) 2026-12-28 条目。
+> **判读更正**：下文「RGB 不动几何」仅指 V1 截断 RGB 经渲染位置的直接梯度。共享主干仍会更新，
+> 后续预测的 xyz 可以变化。「深度样本占比」按样本统计，不能直接当作 8 卡全局步数占比。
 > **2026-12-22 晚 v2**：峰哥提议加入开源多视角数据集，参考同事配比（DL3DV 36 / MVHumanNet++ 20 /
 > G-Objaverse 18 / WildRGB-D 12 / Hypersim 8 / BlendedMVS 6）混训。动机见 E6 主文档 §7.1：E6 几何仍在
 > 米级，未达渲染所需厘米级，需要更多带真实深度的多视角数据。
@@ -409,7 +413,9 @@ E6-1 的证据也表明合成数据伤的是外观、不是几何（§1.5 表：
 **V1 · RGB 侧 detach 位置通路（2026-12-23 自 `DEPTH_SUPERVISION_SURVEY.md` §6.3 评审引入；2026-12-25 峰哥定为 B1 / B2 默认）**：
 渲染用 `xyz_render = gaussians.xyz.detach()`（等价于 `dist.detach()·ray_d.detach() + ray_o`，连 `image_offset` 对射线方向的
 贡献一起截断），RGB / perceptual loss 无法再改 depth logits、offset 与位置；深度 loss 走原路径仍监督未 detach 的 dist。
-它针对的是 §1.5 的结构性风险本身（RGB loss 把几何拉回去），与 Chamfer（边缘语义错配）正交。
+这里的截断只对当前计算图中经 xyz 回传的路径成立。颜色等分支与位置共用 token，更新后即使换回同一输入，
+深度和偏移也可能漂移。又因射线方向已归一化，`‖xyz − 光心‖ = dist`，距离项无法直接校正 cell 内的偏移方向。
+因此 V1 的梯度检查通过后，仍需检验固定输入下的几何变化和留出视角质量。
 **实现约束**：① 12d 的 `recover_dist_map` 从 `gaussians.xyz` 反推 dist，若直接把 `gaussians.xyz` 整体 detach，
 深度 loss 会随之失去梯度——必须让渲染与监督走**两条 xyz**（监督路径取未 detach 的 `gaussians.xyz`），梯度探针节点同步改。
 ② `opacity_precompute` 在官方 `predict_gaussians` 里由 `xyz − t_c2w` 求 SH 方向，12d 要用 detach 版 xyz 重算后再喂渲染器，
@@ -586,6 +592,10 @@ Hypersim 81；BlendedMVS = `23g_prepare_blendedmvs.py`（已写，待 3 场景�
 > 0.333/0.278/0.222/0.167、B 段三源 0.757/0.162/0.081，与归一化目标一致。旧的 `--dl3dv/--hypersim/--hs-frac` 两源接口保留。
 
 ## 5. 评测与通过条件
+
+> **r0 复核建议（2026-12-28）**：下面保留原验收线。评估本轮增益时以实际暖启点 E8-1-A1 50K 为主对照，
+> B003 仅作历史参考。B2 增评 2/4/6K，联看留出 RGB、渲染深度和覆盖率。蓝区现用入口见
+> [迪拜 H100 说明](../dubai_h100/README.md) 及 14 号脚本，训练结束状态与评测通过分开记录。
 
 **执行环境：蓝区 H100**（与 E6-1 的黄区 B200 不同）。薄壳在 `canada_h100/`，流程见其 README §6.9：
 70 号准备 + 门（登录节点）→ 71 号冒烟（`E6_2_STAGE=A1|A2|B`）→ 72 号正式（同参数，一段一作业，自动续提）
