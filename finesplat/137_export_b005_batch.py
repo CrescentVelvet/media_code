@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""137 号：B005 GPU 注意力链的 Stage-2 2 视角 / Stage-3 5 视角批量导出。
+"""137 号：B005 GPU 注意力链的 Stage-2 2 视角 / Stage-3 每批 V/2 视角导出（V=4 或 10）。
 
 背景：单视角 NPU 段（g_s2v_*/g_s3v_*）每段要 RunSync 10 次，768² 下仅 Stage-2/3 就有
 240 次调用。Stage-2 的奇数 PRoPE 块本来就按 2 视角分组；Stage-3 的 NPU pre/post 全是
-逐 token 运算，按 5 视角拆成 2 批数学等价，GPU 注意力仍按原来的 10 视角/分组做。
+逐 token 运算，拆成 2 批数学等价，GPU 注意力仍按 V 视角/分组做。
 
 段名与 IO 约定（App 侧 napi_b005_bench.cpp 的 MakeChainGpu 同步）：
   Stage-1 单视角：g_s1_tok_pre0（tok+pre0 合并）, g_s1_mid1（post0+pre1）, g_s1_end
-  Stage-2 batch=2（5 批）：g_s2b_pre0, g_s2b_mid1..3（post(i-1)+pre(i)）, g_s2b_end
-  Stage-3 batch=5（2 批）：g_s3b_pre0, g_s3b_mid1..7（post(i-1)+pre(i)）, g_s3b_end
-  - RoPE 块 q/k/v 为 [B, C, L]，PRoPE 块为 [1, C, B·L]（保持序列布局，避免 transpose）
-  - ctx 统一为 [Vw, L, C]：RoPE [10, L, C]，Stage-2 PRoPE [5, 2L, C]，Stage-3 PRoPE [1, 10L, C]
-  - x / x2 / s2 / s3 为每视角布局 [B, ...]，5 批/2 批拼起来即 [10, ...]
+  Stage-2 batch=2（V/2 批）：g_s2b_pre0, g_s2b_mid1..3（post(i-1)+pre(i)）, g_s2b_end
+  Stage-3 batch=V/2（2 批）：g_s3b_pre0, g_s3b_mid1..7（post(i-1)+pre(i)）, g_s3b_end
+  - token-major 模式的 q/k/v 与 ctx 使用相同布局
+  - RoPE [V, L, C]，Stage-2 PRoPE [V/2, 2L, C]，Stage-3 PRoPE [1, V·L, C]
   - 融合段输出 q,k,v,x：x 是残差流（post 输出），走 _tap2 独立旁路，下一段直接原地读回
 
 用法（WSL finesplat env）：
@@ -54,7 +53,10 @@ def _load(name: str):
 def cos_sim(a, b) -> float:
     a = np.asarray(a, dtype=np.float64).reshape(-1)
     b = np.asarray(b, dtype=np.float64).reshape(-1)
-    return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
+    value = float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
+    if not np.isfinite(value):
+        raise ValueError("对拍余弦相似度非有限值")
+    return value
 
 
 def main() -> None:
@@ -72,7 +74,9 @@ def main() -> None:
     os.makedirs(args.out, exist_ok=True)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     V, R = args.views, args.res
-    assert V % 2 == 0 and V % 5 == 0, "views 必须同时能被 2 和 5 整除"
+    if V not in (4, 10):
+        sys.exit("❌ App 仅支持 4 或 10 视角 GPU 链")
+    B3 = V // 2
 
     m98 = _load("98_export_b005_k9050")
     m96 = m98._load("96_export_b005_onnx")
@@ -85,12 +89,16 @@ def main() -> None:
     dh.custom_interpolate = m98.matmul_interpolate
     m98.patch_rmsnorm_fp16_safe()
     m98.patch_layernorm_fp16_safe()
-    fxfycxcy, c2w = m96.synthetic_cameras(V, R, dev)  # [1,V,4] / [1,V,4,4]
+    # 直接构造四台等距环绕相机时平均朝向接近零，归一化退化。与手机相同，先归一化十台再抽取。
+    fxfycxcy, c2w = m96.synthetic_cameras(10, R, dev)
+    if V == 4:
+        fxfycxcy = fxfycxcy[:, ::3].contiguous()
+        c2w = c2w[:, ::3].contiguous()
     torch.manual_seed(0)
     image = torch.rand(1, V, 3, R, R, device=dev)
 
     wraps = {}
-    for v in (V, 2, 5, 1):
+    for v in (V, 2, B3, 1):
         if v in wraps:
             continue
         w = m98.K9050Appearance(model, R, R, v).to(dev)
@@ -98,43 +106,43 @@ def main() -> None:
             p.requires_grad_(False)
         w.eval()
         wraps[v] = w
-    w10, w2, w5, w1 = wraps[V], wraps[2], wraps[5], wraps[1]
+    w_all, w2, w3, w1 = wraps[V], wraps[2], wraps[B3], wraps[1]
     nblk2, nblk3 = len(model.stage2), len(model.stage3)
-    nr = w10.nreg
+    nr = w_all.nreg
     dim2, dim3 = model.dim2, model.dim3
 
-    # ---------------- 10 视角参考链（与 App 链同口径：NPU pre/post + FP32 模拟 GPU 注意力） ----------------
+    # ---------------- 全视角参考链（与 App 链同口径：NPU pre/post + FP32 模拟 GPU 注意力） ----------------
     t0 = time.time()
     with torch.no_grad():
-        x1, s1 = w10.p0_tokenize_stage1(image[0], fxfycxcy[0], c2w[0])
-        (P2, Pi2), (P3, Pi3) = w10.proj_inputs(fxfycxcy[0], c2w[0])
+        x1, s1 = w_all.p0_tokenize_stage1(image[0], fxfycxcy[0], c2w[0])
+        (P2, Pi2), (P3, Pi3) = w_all.proj_inputs(fxfycxcy[0], c2w[0])
 
         s2_ref = {"x_in": [], "qkv": [], "ctx": [], "x_out": []}
         x = x1
         for i in range(nblk2):
             x_in = x
-            q, k, v = w10._s2_pre(i, x, (P2, Pi2))
+            q, k, v = w_all._s2_pre(i, x, (P2, Pi2))
             ctx = m98.gpu_emulate(q, k, v)
-            x = w10._s2_post(i, x, ctx, (P2, Pi2))
+            x = w_all._s2_post(i, x, ctx, (P2, Pi2))
             s2_ref["x_in"].append(x_in)
             s2_ref["qkv"].append((q, k, v))
             s2_ref["ctx"].append(ctx)
             s2_ref["x_out"].append(x)
-        x2_ref, s2_ref_out = w10._s2_tail(x)
+        x2_ref, s2_ref_out = w_all._s2_tail(x)
 
         s3_ref = {"x_in": [], "qkv": [], "ctx": [], "x_out": []}
         x = x2_ref
         for i in range(nblk3):
             x_in = x
-            q, k, v = w10._s3_pre(i, x, (P3, Pi3))
+            q, k, v = w_all._s3_pre(i, x, (P3, Pi3))
             ctx = m98.gpu_emulate(q, k, v)
-            x = w10._s3_post(i, x, ctx, (P3, Pi3))
+            x = w_all._s3_post(i, x, ctx, (P3, Pi3))
             s3_ref["x_in"].append(x_in)
             s3_ref["qkv"].append((q, k, v))
             s3_ref["ctx"].append(ctx)
             s3_ref["x_out"].append(x)
         s3_ref_out = x[:, nr:]
-    log(f"10 视角参考链完成 {time.time() - t0:.1f}s: x1{tuple(x1.shape)} x2{tuple(x2_ref.shape)} s2{tuple(s2_ref_out.shape)} s3{tuple(s3_ref_out.shape)}")
+    log(f"全视角参考链完成 {time.time() - t0:.1f}s: x1{tuple(x1.shape)} x2{tuple(x2_ref.shape)} s2{tuple(s2_ref_out.shape)} s3{tuple(s3_ref_out.shape)}")
 
     import onnx
     from onnx import shape_inference
@@ -161,10 +169,10 @@ def main() -> None:
             c = cos_sim(r.detach().float().cpu().numpy(), t.detach().float().cpu().numpy())
             worst = min(worst, c)
         if check_chain and worst < 0.9999:
-            sys.exit(f"❌ {name} 与 10 视角参考链不一致 min cos={worst}")
+            sys.exit(f"❌ {name} 与 全视角参考链不一致 min cos={worst}")
         path = os.path.join(args.out, f"b005_k9050_v{V}_r{R}_{name}.onnx")
         torch.onnx.export(part, tuple(ins), path,
-                          input_names=[f"in{i}" for i in range(len(ins))],
+                          input_names=in_names if name.startswith(("p4_", "p5_")) else [f"in{i}" for i in range(len(ins))],
                           output_names=list(out_names),
                           opset_version=args.opset, dynamo=False, do_constant_folding=True)
         om = onnx.load(path)
@@ -213,7 +221,7 @@ def main() -> None:
             x1v, s1v = w1.g_s1_end(ctx1, x1s)
         if cos_sim(x1v.cpu().numpy(), x1[0:1].cpu().numpy()) < 0.9999 or \
            cos_sim(s1v.cpu().numpy(), s1[0:1].cpu().numpy()) < 0.9999:
-            sys.exit("❌ Stage-1 单视角链与 10 视角参考不一致")
+            sys.exit("❌ Stage-1 单视角链与 全视角参考不一致")
         export_seg("g_s1_tok_pre0", w1, w1.g_s1_tok_pre0, [rm0], ["raymap"], ["q", "k", "v", "x"],
                    [q0, k0, v0, x0], check_chain=False)
         export_seg("g_s1_mid1", w1, w1.g_s1_mid(1), [ctx0, x0], ["ctx", "x"], ["q", "k", "v", "x"],
@@ -221,8 +229,8 @@ def main() -> None:
         export_seg("g_s1_end", w1, w1.g_s1_end, [ctx1, x1s], ["ctx", "x"], ["x1", "s1"],
                    [x1v, s1v], check_chain=False)
 
-    # ---------------- Stage-2：batch=2（5 批） ----------------
-    log("导出 Stage-2 batch=2 段（g_s2b_*，5 批 × 2 视角）")
+    # ---------------- Stage-2：batch=2（V/2 批） ----------------
+    log(f"导出 Stage-2 batch=2 段（g_s2b_*，{V // 2} 批 × 2 视角）")
     B2 = 2
     nb2 = V // B2
     L2v = x1.shape[1]
@@ -243,7 +251,7 @@ def main() -> None:
         refs.append([q[s2_batch_view(b)], k[s2_batch_view(b)], v[s2_batch_view(b)]])
     export_seg("g_s2b_pre0", w2, w2.g_s2b_pre0, [ins_pre0[0], ins_p[0], ins_pi[0]],
                ["x", "P2", "Pinv2"], ["q", "k", "v"], refs[0])
-    # 检查其余 4 批与参考一致
+    # 检查其余批次与参考一致
     with torch.no_grad():
         for b in range(1, nb2):
             out = m98.Part(w2, w2.g_s2b_pre0)(ins_pre0[b], ins_p[b], ins_pi[b])
@@ -295,38 +303,37 @@ def main() -> None:
                 if cos_sim(r.cpu().numpy(), t.cpu().numpy()) < 0.9999:
                     sys.exit(f"❌ g_s2b_end batch {b} 不一致")
 
-    # ---------------- Stage-3：batch=5（2 批） ----------------
-    log("导出 Stage-3 batch=5 段（g_s3b_*，2 批 × 5 视角）")
-    B5 = 5
-    nb5 = V // B5
+    # ---------------- Stage-3：batch=V/2（2 批） ----------------
+    log(f"导出 Stage-3 batch={B3} 段（g_s3b_*，2 批 × {B3} 视角）")
+    nb3 = V // B3
     L3v = x2_ref.shape[1]
 
     def s3_batch_view(b):
-        return slice(b * B5, (b + 1) * B5)
+        return slice(b * B3, (b + 1) * B3)
 
     def s3_odd_qkv(t_full, b):
         # 旧 head-major [1, C, V*Lv] → [1, C, 5Lv]；token-major [1, V*Lv, C] → [1, 5Lv, C]
         if m98.GPU_TOKEN_MAJOR:
-            return t_full[:, b * B5 * L3v:(b + 1) * B5 * L3v, :]
-        return t_full[:, :, b * B5 * L3v:(b + 1) * B5 * L3v]
+            return t_full[:, b * B3 * L3v:(b + 1) * B3 * L3v, :]
+        return t_full[:, :, b * B3 * L3v:(b + 1) * B3 * L3v]
 
     def s3_odd_ctx(t_full, b):
         # ctx: [1, V*Lv, C] → 第 b 批 [1, 5Lv, C]
-        return t_full[:, b * B5 * L3v:(b + 1) * B5 * L3v, :]
+        return t_full[:, b * B3 * L3v:(b + 1) * B3 * L3v, :]
 
     # pre0（block 0 偶数 RoPE）
     ins_list, p3_list, pi3_list, refs = [], [], [], []
     q_full, k_full, v_full = s3_ref["qkv"][0]
-    for b in range(nb5):
+    for b in range(nb3):
         ins_list.append(x2_ref[s3_batch_view(b)])
         p3_list.append(P3[:, s3_batch_view(b)])
         pi3_list.append(Pi3[:, s3_batch_view(b)])
         refs.append([q_full[s3_batch_view(b)], k_full[s3_batch_view(b)], v_full[s3_batch_view(b)]])
-    export_seg("g_s3b_pre0", w5, w5.g_s3b_pre0, [ins_list[0], p3_list[0], pi3_list[0]],
+    export_seg("g_s3b_pre0", w3, w3.g_s3b_pre0, [ins_list[0], p3_list[0], pi3_list[0]],
                ["x", "P3", "Pinv3"], ["q", "k", "v"], refs[0])
     with torch.no_grad():
-        for b in range(1, nb5):
-            out = m98.Part(w5, w5.g_s3b_pre0)(ins_list[b], p3_list[b], pi3_list[b])
+        for b in range(1, nb3):
+            out = m98.Part(w3, w3.g_s3b_pre0)(ins_list[b], p3_list[b], pi3_list[b])
             for r, t in zip(refs[b], out):
                 if cos_sim(r.cpu().numpy(), t.cpu().numpy()) < 0.9999:
                     sys.exit(f"❌ g_s3b_pre0 batch {b} 不一致")
@@ -340,7 +347,7 @@ def main() -> None:
         xout_full = s3_ref["x_out"][bi]
         q_full, k_full, v_full = s3_ref["qkv"][i]
         ins_list, refs = [], []
-        for b in range(nb5):
+        for b in range(nb3):
             ctx_b = s3_odd_ctx(ctx_full, b) if odd_post else ctx_full[s3_batch_view(b)]
             ins_list.append([ctx_b, xin_full[s3_batch_view(b)], P3[:, s3_batch_view(b)], Pi3[:, s3_batch_view(b)]])
             if odd_pre:
@@ -349,11 +356,11 @@ def main() -> None:
             else:
                 refs.append([q_full[s3_batch_view(b)], k_full[s3_batch_view(b)], v_full[s3_batch_view(b)],
                              xout_full[s3_batch_view(b)]])
-        export_seg(f"g_s3b_mid{i}", w5, w5.g_s3b_mid(i), ins_list[0],
+        export_seg(f"g_s3b_mid{i}", w3, w3.g_s3b_mid(i), ins_list[0],
                    ["ctx", "x", "P3", "Pinv3"], ["q", "k", "v", "x"], refs[0])
         with torch.no_grad():
-            for b in range(1, nb5):
-                out = m98.Part(w5, w5.g_s3b_mid(i))(*ins_list[b])
+            for b in range(1, nb3):
+                out = m98.Part(w3, w3.g_s3b_mid(i))(*ins_list[b])
                 for r, t in zip(refs[b], out):
                     if cos_sim(r.cpu().numpy(), t.cpu().numpy()) < 0.9999:
                         sys.exit(f"❌ g_s3b_mid{i} batch {b} 不一致")
@@ -362,19 +369,19 @@ def main() -> None:
     ctx_full = s3_ref["ctx"][bi]
     xin_full = s3_ref["x_in"][bi]
     ins_list, refs = [], []
-    for b in range(nb5):
+    for b in range(nb3):
         ins_list.append([s3_odd_ctx(ctx_full, b), xin_full[s3_batch_view(b)], P3[:, s3_batch_view(b)], Pi3[:, s3_batch_view(b)]])
         refs.append([s3_ref_out[s3_batch_view(b)]])
-    export_seg("g_s3b_end", w5, w5.g_s3b_end, ins_list[0],
+    export_seg("g_s3b_end", w3, w3.g_s3b_end, ins_list[0],
                ["ctx", "x", "P3", "Pinv3"], ["s3"], refs[0])
     with torch.no_grad():
-        for b in range(1, nb5):
-            out = m98.Part(w5, w5.g_s3b_end)(*ins_list[b])
+        for b in range(1, nb3):
+            out = m98.Part(w3, w3.g_s3b_end)(*ins_list[b])
             if cos_sim(refs[b][0].cpu().numpy(), out[0].cpu().numpy()) < 0.9999:
                 sys.exit(f"❌ g_s3b_end batch {b} 不一致")
 
-    # ---------------- 用 batch 段完整重放 App 链，确认拼起来等于 10 视角参考 ----------------
-    log("重放 batch 链（NPU batch 段 + GPU 注意力）与 10 视角参考对拍")
+    # ---------------- 用 batch 段完整重放 App 链，确认拼起来等于 全视角参考 ----------------
+    log("重放 batch 链（NPU batch 段 + GPU 注意力）与 全视角参考对拍")
     with torch.no_grad():
         # Stage-2
         x = x1
@@ -410,8 +417,8 @@ def main() -> None:
         # Stage-3
         x = x2_b
         qs, ks, vs = [], [], []
-        for b in range(nb5):
-            q, k, v = m98.Part(w5, w5.g_s3b_pre0)(x[s3_batch_view(b)], P3[:, s3_batch_view(b)], Pi3[:, s3_batch_view(b)])
+        for b in range(nb3):
+            q, k, v = m98.Part(w3, w3.g_s3b_pre0)(x[s3_batch_view(b)], P3[:, s3_batch_view(b)], Pi3[:, s3_batch_view(b)])
             qs.append(q); ks.append(k); vs.append(v)
         q_cat, k_cat, v_cat = torch.cat(qs), torch.cat(ks), torch.cat(vs)  # [10,C,L]
         ctx = m98.gpu_emulate(q_cat, k_cat, v_cat)                         # [10,L,C]
@@ -419,12 +426,12 @@ def main() -> None:
             bi = i - 1
             odd_post = (bi % 2 == 1)
             x_outs, qs, ks, vs = [], [], [], []
-            for b in range(nb5):
+            for b in range(nb3):
                 if odd_post:
-                    ctx_b = ctx[:, b * B5 * L3v:(b + 1) * B5 * L3v, :]
+                    ctx_b = ctx[:, b * B3 * L3v:(b + 1) * B3 * L3v, :]
                 else:
                     ctx_b = ctx[s3_batch_view(b)]
-                q, k, v, xo = m98.Part(w5, w5.g_s3b_mid(i))(ctx_b, x[s3_batch_view(b)],
+                q, k, v, xo = m98.Part(w3, w3.g_s3b_mid(i))(ctx_b, x[s3_batch_view(b)],
                                                             P3[:, s3_batch_view(b)], Pi3[:, s3_batch_view(b)])
                 x_outs.append(xo); qs.append(q); ks.append(k); vs.append(v)
             x = torch.cat(x_outs)  # [10,L,C]
@@ -437,9 +444,9 @@ def main() -> None:
                 q_cat, k_cat, v_cat = torch.cat(qs), torch.cat(ks), torch.cat(vs)
                 ctx = m98.gpu_emulate(q_cat, k_cat, v_cat)  # [10,L,C]
         s3_outs = []
-        for b in range(nb5):
-            ctx_b = ctx[:, b * B5 * L3v:(b + 1) * B5 * L3v, :]
-            s3_outs.append(m98.Part(w5, w5.g_s3b_end)(ctx_b, x[s3_batch_view(b)],
+        for b in range(nb3):
+            ctx_b = ctx[:, b * B3 * L3v:(b + 1) * B3 * L3v, :]
+            s3_outs.append(m98.Part(w3, w3.g_s3b_end)(ctx_b, x[s3_batch_view(b)],
                                                       P3[:, s3_batch_view(b)], Pi3[:, s3_batch_view(b)])[0])
         s3_b = torch.cat(s3_outs)
     worst = 1.0
@@ -448,15 +455,15 @@ def main() -> None:
         worst = min(worst, c)
         log(f"  batch 链 {nm}: cos={c:.7f} max|Δ|={float((a - b).abs().max()):.3e}")
     if worst < 0.9999:
-        sys.exit(f"❌ batch 链与 10 视角参考不一致 min cos={worst}")
-    log("✅ Stage-2 batch2 / Stage-3 batch5 全链与 10 视角参考一致")
+        sys.exit(f"❌ batch 链与 全视角参考不一致 min cos={worst}")
+    log("✅ Stage-2 batch2 / Stage-3 双批次 全链与 全视角参考一致")
 
     # ---------------- DPT p4/p5（默认导出；768 已用 INT8 产物时可 --skip-dpt） ----------------
     if not args.skip_dpt:
         log("导出 DPT 单视角段（p4_dpt_a_v1 / p5_dpt_b_v1）")
         with torch.no_grad():
-            r2_10 = w10.p4_dpt_a(s2_ref_out, s3_ref_out)[0]
-            out10 = w10.p5_dpt_b_decode(r2_10, s1, fxfycxcy[0], c2w[0])
+            r2_10 = w_all.p4_dpt_a(s2_ref_out, s3_ref_out)[0]
+            out10 = w_all.p5_dpt_b_decode(r2_10, s1, fxfycxcy[0], c2w[0])
         vv = 0
         with torch.no_grad():
             r2_v = w1.p4_dpt_a(s2_ref_out[vv:vv + 1], s3_ref_out[vv:vv + 1])[0]
@@ -476,7 +483,7 @@ def main() -> None:
              x2=x2_ref.cpu().numpy(), s2=s2_ref_out.cpu().numpy(), s3=s3_ref_out.cpu().numpy(),
              P2=P2.cpu().numpy(), Pi2=Pi2.cpu().numpy(), P3=P3.cpu().numpy(), Pi3=Pi3.cpu().numpy())
     with open(os.path.join(args.out, f"k9050_v{V}_r{R}_batch_parts.json"), "w", encoding="utf-8") as f:
-        json.dump({"res": R, "views": V, "stage2_batch": 2, "stage3_batch": 5,
+        json.dump({"res": R, "views": V, "stage2_batch": 2, "stage3_batch": B3,
                    "parts": part_meta}, f, indent=2, ensure_ascii=False)
     log(f"🎉 Done. 段清单 → k9050_v{V}_r{R}_batch_parts.json")
 

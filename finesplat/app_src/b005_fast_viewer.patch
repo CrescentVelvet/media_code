@@ -1,0 +1,275 @@
+--- a/entry/src/main/cpp/gs_renderer.cpp
++++ b/entry/src/main/cpp/gs_renderer.cpp
+@@ -970,7 +970,8 @@
+     }
+     vec2 v2 = vec2(-v1.y, v1.x);
+
+-    float opF = clamp(opacity, 0.0, 1.0);
++    // Compensate part of the lost Gaussian mass during interactive rendering only.
++    float opF = clamp(opacity * (uAlphaCutoff > 0.01 ? 1.45 : 1.0), 0.0, 1.0);
+     if (opF < uAlphaCutoff) {
+         return false;
+     }
+@@ -2300,6 +2301,7 @@
+ };
+
+ struct SceneGpuData {
++    int b005Side = 0;  // derived on load, including .lgsc cache hits
+     uint64_t geometryGen = 0;
+     int rawSplats = 0;
+     int numSplats = 0;
+@@ -5349,8 +5351,13 @@
+         const bool isDragActive = (locTouchActive || locSettleGrace) && (effRenderMode == 0);
+         // 拖动期间收缩高斯 σ：填充率瓶颈是每像素被 ~130 层高斯重复覆盖（134 万高斯场景 GPU draw 102 ms/帧），
+         // σ×0.7 → 面积×0.49；仍按 3σ 截断所以边缘平滑，松手后自动恢复（2026-12-26）
++        const int dragSide = isDragActive && curScene ? curScene->b005Side : 0;
+         if (isDragActive) {
+-            locSplatScale *= locDragSplatScale;
++            if (dragSide) {
++                locDragResScale = std::min(locDragResScale, dragSide == 640 ? 0.60f : 0.40f);
++                locPrimMode = 2;
++            }
++            locSplatScale *= dragSide == 640 ? 0.86f : locDragSplatScale;
+         }
+         g_viewer.statsInteractiveMode.store(false);
+
+@@ -5770,7 +5777,8 @@
+                 const int useSh1 = (curScene && curScene->hasSh1 &&
+                                     (effRenderMode == 0 || effRenderMode == 2)) ? 1 : 0;
+                 const float sh1Scale = curScene ? curScene->sh1Scale : 1.0f;
+-                const float alphaCutoff = kLosslessOpacityMin;
++                // Cull faint tails before rasterization. Projection and vertex exponent must use the same cutoff.
++                const float alphaCutoff = dragSide == 640 ? 0.018f : (dragSide == 768 ? 0.065f : kLosslessOpacityMin);
+                 const float dragOnlyScale = (baseW > 0) ? (static_cast<float>(effW) / static_cast<float>(baseW)) : 1.0f;
+                 const float minMinorRad = (effRenderMode == 0) ? (0.70f * dragOnlyScale) : 0.0f;
+
+@@ -5822,7 +5830,7 @@
+                 // V6: Cache texSplatF16 during 320 ms contourFadeActive crossfade when scene & camera
+                 // are unchanged — skips full 3.2M compute+compact+draw and composites cached FBO (~0.3 ms/frame).
+                 const bool canReuseSplatF16 =
+-                    contourFadeActive &&
++                    contourFadeActive && !isDragActive &&
+                     !locProfileGpu &&
+                     useSplatF16 && !useDragFbo && !usePullPush &&
+                     texSplatF16 != 0 &&
+@@ -8882,6 +8890,11 @@
+     const int rawN = scene ? scene->rawSplats : 0;
+     const int activeN = scene ? scene->numSplats : 0;
+     const size_t numCams = cams.size();
++    // B005 exports 16 splats per 8x8 patch. Detect both cached and newly packed scenes.
++    if (scene && numCams == 10 && (cams[0].width == 640.f || cams[0].width == 768.f) &&
++        cams[0].height == cams[0].width && rawN == (cams[0].width == 640.f ? 4 : 10) * cams[0].width * cams[0].width / 4) {
++        scene->b005Side = static_cast<int>(cams[0].width);
++    }
+     if (!cacheHit && ctx->maxSplats <= 0 && scene && scene->numSplats > 0) {
+         std::shared_ptr<const SceneGpuData> scCopy = scene;
+         std::string plyCopy = ctx->plyPath;
+--- a/entry/src/main/ets/components/OneStopTab.ets
++++ b/entry/src/main/ets/components/OneStopTab.ets
+@@ -282,8 +282,21 @@
+   @State featureMode: string = 'xfeat_raco';
+   @State baSolver: string = 'ar_prior_schur';
+   @State refitEnabled: boolean = false;
+-  // 重建引擎：true = 自训 B005（FineSplat 外观分支，256²，8 段 .omc）；本安装包只带 B005 模型，默认开
++  // 重建引擎：true = 自训 B005（FineSplat 外观分支，快速 640² / 高清 768²）；本安装包只带 B005 模型，默认开
+   @State b005Engine: boolean = true;
++  @State b005Resolution: number = 640;
++
++  @Builder
++  b005PresetButton() {
++    Button(this.b005Resolution === 640 ? '快速 640² · 4 帧' : '高清 768² · 10 帧')
++      .height(28)
++      .fontSize(12)
++      .fontColor('#FFFFFF')
++      .backgroundColor('#155E75')
++      .onClick(() => {
++        this.b005Resolution = this.b005Resolution === 640 ? 768 : 640;
++      })
++  }
+   @State refitThreads: number = 6;
+   @State backgroundShellEnabled: boolean = true;
+   @StorageLink('viewerConstrainView') constrainViewAngles: boolean = true;
+@@ -2261,7 +2274,7 @@
+             if (eventReadyMs >= 0) {
+               this.pipeProgress = Math.max(4, Math.min(96, Math.round(4 + eventReadyMs * 0.92)));
+               this.pipeLabel = `② B005 重建 · ${eventLabel}`;
+-              this.pipeDetail = '768² · 10 视角 · 约 40 秒';
++              this.pipeDetail = `${this.b005Resolution}² · ${this.b005Resolution === 640 ? 4 : 10} 视角`;
+             }
+             return;
+           }
+@@ -2357,10 +2370,12 @@
+         // 不再摘掉取景 XComponent：实测释放不了多少内存，反而让极简页面在重建期间全黑（2026-12-24 复测）；进度改为叠加层
+         // 不暂停查看器：T0「光幕」预览靠查看器持续渲染才会流动（同事流程如此）；此前这里暂停导致光效卡住（2026-12-26）
+         benchNapi.viewerSetPaused(!this.isTabActive || this.isDisposed);
+-        await new Promise<void>((resolve) => setTimeout(resolve, 1200));
++        if (this.b005Resolution === 768) {
++          await new Promise<void>((resolve) => setTimeout(resolve, 1200));
++        }
+       }
+       const reconPromise: Promise<string> = this.b005Engine
+-        ? benchNapi.runB005Recon(modelsDir, this.filesDir, workDir, sceneDir, cleanName).then((s: string) => {
++        ? benchNapi.runB005Recon(modelsDir, this.filesDir, workDir, sceneDir, cleanName, this.b005Resolution, true).then((s: string) => {
+         this.b005DetachSurface = false;
+           // runB005Recon 只返回核心字段，补齐 ReconstructResult 其余字段（与 LoopGS 结果页共用）
+           const r = JSON.parse(s) as ReconstructResult;
+@@ -2412,7 +2427,7 @@
+         this.viewerEngine === 'native_gles',
+       );
+       if (this.b005Engine) {
+-        this.pipeDetail = 'B005 自训模型重建中 · 20 段 NPU + GPU 注意力（768² · 10 视角）...';
++        this.pipeDetail = `B005 重建中 · ${this.b005Resolution}² · ${this.b005Resolution === 640 ? 4 : 10} 视角`;
+       }
+       // Overlap thumbnail JPEG packing concurrently behind NPU Stage A/B/C reconstruction.
+       const thumbCount = (this.minimalMode && this.cameraDemoMode) ? 1 : 10;
+@@ -2643,18 +2658,15 @@
+       // B005 不走 T0/T1/T2 热替换：上面的流程假定场景已在重建期间进查看器，B005 只写出了 scene.ply，
+       // 结果页会停在占位图、拖动无响应（2026-12-24）。这里显式把场景加载进查看器。
+       if (this.b005Engine && res.ok && (res.plyPath ?? '').length > 0) {
+-        this.pipeProgress = 97;         this.pipeLabel = '③ 加载场景到查看器...';         this.pipeDetail = '147 万个高斯 · 约 1 秒';
++        this.pipeProgress = 97;         this.pipeLabel = '③ 加载场景到查看器...';         this.pipeDetail = SceneStore.formatSplatsCount(res.numSplats ?? 0) + ' 个高斯';
+         const camPathB005 = `${res.sceneDir}/cameras.json`;
+         try {
+           const loadStr = await benchNapi.viewerLoadScene(res.plyPath ?? '', camPathB005, this.displayMaxSplats);
+           const loadObj = JSON.parse(loadStr) as LoadSceneReply;
+           if (loadObj.ok) {
+             this.resultLoadMs = loadObj.loadMs ?? 0;
+-            // 拖动降速的两处对策（松手后都恢复）：① 渲染分辨率降到 40%；② 原生层在拖动/惯性期间把高斯 σ×0.7（面积×0.49）。
+-            // 实测 134 万高斯场景（模拟拖动，profile_gpu）：GPU draw 102 ms/帧，瓶颈是每像素约 130 层高斯叠画（填充率）。
+-            // 整帧：100%分辨率 116 ms → 50% 47 ms → 50%+σ0.7 35 ms → 40%+σ0.7 29 ms（35 FPS）。再往下收益递减，
+-            // 剩余是排序 ~15 ms 与顶点固定开销（2026-12-26）
+-            benchNapi.viewerSetRenderOptions(this.viewerRenderMode, this.viewerSplatScale, 0.1, 1, 0.4, 3, false, true, 0.7);
++            // 交互时由渲染器按场景分辨率限制绘制开销，松手恢复全分辨率。
++            benchNapi.viewerSetRenderOptions(this.viewerRenderMode, this.viewerSplatScale, 0.1, 1, 1.0, 3, false, true, 0.7);
+             this.resultToast = `B005 重建完成 · ${SceneStore.formatSplatsCount(loadObj.numSplats ?? 0)} Splats · 加载 ${((loadObj.loadMs ?? 0) / 1000.0).toFixed(1)}s`;
+           } else {
+             this.resultToast = `场景加载失败: ${loadObj.error ?? ''}`;
+@@ -2665,7 +2677,9 @@
+         if (this.isDisposed) {
+           return false;
+         }
+-      }      this.pipeProgress = 100;
++        this.resultTotalMs = Date.now() - tAll0;
++      }
++      this.pipeProgress = 100;
+       this.phase = 'result';
+       const pauseViewer = !this.isTabActive || this.isDisposed || this.viewerEngine === 'spatial_recon' || this.showResultLightbox;
+       benchNapi.viewerSetPaused(pauseViewer);
+@@ -3145,7 +3159,10 @@
+       Scroll() {
+         Column({ space: 10 }) {
+           Row({ space: 8 }) {
+-            Text(this.b005Engine ? '重建引擎: B005 自训模型 (768²)' : '重建引擎: LoopGS 基线')
++            if (this.b005Engine) {
++              this.b005PresetButton()
++            }
++            Text(this.b005Engine ? 'B005 自训模型' : 'LoopGS 基线')
+               .fontSize(12)
+               .fontColor('#94A3B8')
+             Blank()
+@@ -4518,7 +4535,10 @@
+             .borderRadius(16)
+           } else {
+             Row({ space: 8 }) {
+-              Text('Gaussian Splatting · GaSC Lab')
++              if (this.b005Engine) {
++                this.b005PresetButton()
++              }
++              Text(this.b005Engine ? 'GaSC Lab' : 'Gaussian Splatting · GaSC Lab')
+                 .fontSize(14)
+                 .fontWeight(FontWeight.Medium)
+                 .letterSpacing(1.2)
+@@ -4844 +4864 @@
+-  Text('768² · 10 视角 · 约 40 秒')
++  Text(`${this.b005Resolution}² · ${this.b005Resolution === 640 ? 4 : 10} 视角`)
+@@ -4968,7 +4988,7 @@
+             Text(this.pipeLabel)
+               .fontSize(13)
+               .fontColor('#BAE6FD')
+-            Text(`已用 ${this.pipeElapsedSec}s · 768² · 10 视角 · 约 40 秒`)
++            Text(`已用 ${this.pipeElapsedSec}s · ${this.b005Resolution}² · ${this.b005Resolution === 640 ? 4 : 10} 视角`)
+               .fontSize(11)
+               .fontColor('#94A3B8')
+           }
+--- a/entry/src/main/ets/pages/Index.ets
++++ b/entry/src/main/ets/pages/Index.ets
+@@ -821,11 +821,21 @@
+       const drawArr: number[] = [];
+       const renArr: number[] = [];
+       let lastSt = JSON.parse(benchNapi.viewerGetStats()) as ViewerStats;
+-      for (let i = 0; i < 10; ++i) {
++      const frames = testTouch ? Math.min(240, Math.max(10, AppStorage.get<number>('autoTimes') ?? 10)) : 10;
++      const intervals: number[] = [];
++      let prevTime = Date.now();
++      for (let i = 0; i < frames; ++i) {
+         const prevF = lastSt.frameCount;
++        if (frames > 10) {
++          const delta = Math.sin(i * Math.PI / 24) - Math.sin((i - 1) * Math.PI / 24);
++          benchNapi.viewerStepCamera(0.15 * delta, 0.04 * delta, 1.0);
++        }
+         benchNapi.viewerSetRenderOptions(0, 1.0, Number.isFinite(eps2d) ? eps2d : 0.10, impMode, dragScale, primMode, profileGpu, true, dragSplatScale);
+         const stI = await this.waitNextViewerFrame(prevF, 500);
+         lastSt = stI;
++        const now = Date.now();
++        if (i >= 2) intervals.push(now - prevTime);
++        prevTime = now;
+         if (i >= 2) {
+           sortArr.push(stI.sortMs);
+           compArr.push(stI.computeMs ?? 0);
+@@ -875,6 +885,10 @@
+         sortMeanMs: this.meanNum(sortArr),
+         compMeanMs: this.meanNum(compArr),
+         drawMeanMs: this.meanNum(drawArr),
++        frames,
++        intervalP95: this.p95Num(intervals),
++        wallFps: 1000 / Math.max(1, this.meanNum(intervals)),
++        renderP95Ms: this.p95Num(renArr),
+         renderMeanMs: this.meanNum(renArr),
+         instFps: 1000.0 / Math.max(0.1, this.meanNum(renArr)),
+         glError: lastSt.glError,
+@@ -1547,7 +1561,7 @@
+             return `B005_DUMP_GPU error: ${JSON.stringify(e)}`;
+           }
+         });
+-      } else if (target === 'B005_RECON') {
++      } else if (target === 'B005_RECON' || target === 'B005_RECON_FAST') {
+         // 自动化：用最近一个已解算位姿的采集目录（work_tmp/*/frontend_poses.bin）跑 B005 重建，完成后切到查看页
+         await this.runWithPowerTelemetry(`B005_RECON`, async (): Promise<string> => {
+           try {
+@@ -1565,7 +1579,10 @@
+             }
+             if (workDir.length === 0) { return 'B005_RECON error: 没有已解算位姿的采集目录'; }
+             const sceneDir = `${this.filesDir}/scenes/b005_${Date.now()}`;
+-            const resStr = await benchNapi.runB005Recon(this.modelsDir, this.filesDir, workDir, sceneDir, `B005 ${new Date().toLocaleTimeString()}`);
++            const resStart = Date.now();
++            const resStr = await benchNapi.runB005Recon(this.modelsDir, this.filesDir, workDir, sceneDir, `B005 ${new Date().toLocaleTimeString()}`,
++              target === 'B005_RECON_FAST' ? 640 : 768, true);
++            this.appendLog(`[B005_WALL] ${Date.now() - resStart} ms`);
+             const res = JSON.parse(resStr) as Record<string, Object>;
+             if (res.ok === true) {
+               this.scenes = SceneStore.listScenes(this.filesDir);
+@@ -1611,11 +1628,11 @@
+         });
+       } else if (target === 'B005_BENCH_GPU768') {
+         // 768² GPU 注意力链：测试向量在 files/b005_r768/，omc 文件名含 r768
+-        await this.runWithPowerTelemetry(`B005_BENCH_GPU768 [warmup=${warmup} times=${times}]`, async (): Promise<string> => {
++        await this.runWithPowerTelemetry(`${target} [warmup=${warmup} times=${times}]`, async (): Promise<string> => {
+           try {
+             return await benchNapi.runB005Bench(this.modelsDir, this.filesDir, warmup, times, false, 'b005_r768', 768, false, true);
+           } catch (e) {
+-            return `B005_BENCH_GPU768 error: ${JSON.stringify(e)}`;
++            return `${target} error: ${JSON.stringify(e)}`;
+           }
+         });
+       } else if (target === 'B005_BENCH768' || target === 'B005_BENCH384') {
+--- a/entry/src/main/cpp/types/libentry/Index.d.ts
++++ b/entry/src/main/cpp/types/libentry/Index.d.ts
+@@ -425,6 +425,8 @@
+   dragResScale?: number,
+   primMode?: number,
+   profileGpu?: boolean,
++  useSsboSrc?: boolean,
++  dragSplatScale?: number,
+ ) => void;
+
+ export const setRefitOverrides: (

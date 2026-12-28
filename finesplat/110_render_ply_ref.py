@@ -30,7 +30,9 @@ def _load(name: str):
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--scene", required=True)
-    ap.add_argument("--images", required=True)
+    inputs = ap.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--images")
+    inputs.add_argument("--imgs-bin", help="手机 imgs_01.bin，float32 [V,3,res,res]，按原始精度计算逐视角整图 PSNR")
     ap.add_argument("--out", required=True)
     ap.add_argument("--res", type=int, default=768)
     ap.add_argument("--views", type=int, default=10)
@@ -81,12 +83,27 @@ def main() -> None:
     quats = quats / (quats.norm(dim=-1, keepdim=True) + 1e-9)
     if not args.npz:
         cams = json.load(open(os.path.join(args.scene, "cameras.json"), encoding="utf-8"))["cameras"]
-    img_files = sorted(os.listdir(args.images))[: args.views]
+    if args.views < 1 or args.views > len(cams) or args.res < 1:
+        ap.error("视角数或分辨率无效")
+    if args.imgs_bin:
+        gt_data = np.fromfile(args.imgs_bin, dtype=np.float32)
+        if gt_data.size != args.views * 3 * args.res**2:
+            ap.error("imgs_01.bin 字节数与 --views、--res 不符")
+        if not np.isfinite(gt_data).all() or gt_data.min() < 0 or gt_data.max() > 1:
+            ap.error("imgs_01.bin 必须为 [0,1] 的有限浮点值")
+        gt_data = gt_data.reshape(args.views, 3, args.res, args.res).transpose(0, 2, 3, 1)
+    else:
+        img_files = sorted(os.listdir(args.images))[: args.views]
+    scores = []
     tiles = []
     for v in range(args.views):
         c2w = torch.tensor(cams[v]["c2w"], dtype=torch.float32, device=dev).reshape(4, 4)
         w2c = torch.linalg.inv(c2w)[None]
         K = torch.tensor(cams[v]["K"], dtype=torch.float32, device=dev).reshape(1, 3, 3)
+        # 相机内参对应模型分辨率，手机前端的原图通常为 504²。
+        if "width" in cams[v] and "height" in cams[v]:
+            K[:, 0] *= args.res / cams[v]["width"]
+            K[:, 1] *= args.res / cams[v]["height"]
         # 归一化位姿系是「平均输入相机系 + 单位尺度」，与训练/100 号一致；模型输出的 max_dist 远平面足够远
         out, alpha, _ = gsplat.rasterization(means, quats, scales, opac, shs, w2c, K, args.res, args.res,
                                              sh_degree=int(round(shs.shape[1] ** 0.5)) - 1, near_plane=0.01, far_plane=100.0, render_mode="RGB")
@@ -95,7 +112,14 @@ def main() -> None:
             img = img.transpose(1, 2, 0)
         rgb = (img * 255).astype(np.uint8)
         Image.fromarray(rgb).save(os.path.join(args.out, f"render_{v:02d}.png"))
-        gt = Image.open(os.path.join(args.images, img_files[v])).convert("RGB").resize((args.res, args.res), Image.LANCZOS)
+        if args.imgs_bin:
+            mse = float(np.mean((img - gt_data[v]) ** 2))
+            if not np.isfinite(mse):
+                raise ValueError(f"视角 {v} 渲染异常")
+            scores.append(-10 * np.log10(max(mse, 1e-12)))
+            gt = Image.fromarray((gt_data[v] * 255).astype(np.uint8))
+        else:
+            gt = Image.open(os.path.join(args.images, img_files[v])).convert("RGB").resize((args.res, args.res), Image.LANCZOS)
         pair = Image.new("RGB", (args.res * 2, args.res))
         pair.paste(gt, (0, 0))
         pair.paste(Image.fromarray(rgb), (args.res, 0))
@@ -104,6 +128,11 @@ def main() -> None:
     for i, t in enumerate(tiles):
         sheet.paste(t, ((i % 2) * args.res, (i // 2) * (args.res // 2)))
     sheet.save(os.path.join(args.out, "compare_sheet.jpg"), quality=88)
+    if scores:
+        metrics = {"psnr_db": scores, "mean_psnr_db": float(np.mean(scores)), "res": args.res}
+        with open(os.path.join(args.out, "psnr.json"), "w", encoding="utf-8") as f:
+            json.dump(metrics, f, indent=2)
+        print(f"[110] 整图 PSNR 均值 {metrics['mean_psnr_db']:.4f} dB")
     print(f"[110] rendered {len(tiles)} views -> {args.out} (左=输入图 右=PC 渲染)")
 
 

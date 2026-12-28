@@ -57,14 +57,18 @@ def main() -> None:
             raise SystemExit(f"missing ONNX: {model}")
         output = out_dir / f"{part}_int8.onnx"
         compress = out_dir / f"{part}_conf"
+        import onnx
+        graph = onnx.load(str(model), load_external_data=False).graph
+        shapes = {x.name: [d.dim_value for d in x.type.tensor_type.shape.dim] for x in graph.input}
+        if any(d <= 0 for dims in shapes.values() for d in dims):
+            raise SystemExit(f"❌ expected static shapes: {shapes}")
+        input_shape = ";".join(f"{k}:" + ",".join(map(str, v)) for k, v in shapes.items())
+        del graph
         if part == "p4":
-            input_shape = "s2:1,2304,512;s3:1,576,1024"
             out_nodes = "r2out"
         elif args.p5_raw:
-            input_shape = "r2out:1,1024,96,96;s1:1,9216,256"
             out_nodes = "g_raw"
         else:
-            input_shape = "r2out:1,1024,96,96;s1:1,9216,256;fxfycxcy:1,4;c2w:1,4,4"
             out_nodes = "xyz;feature;scale;rotation;opacity"
 
         argv = [

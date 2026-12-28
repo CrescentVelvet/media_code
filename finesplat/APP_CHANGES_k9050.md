@@ -182,3 +182,37 @@ cos 为 xyz 0.9961 / feature 0.99976 / scale 0.99991 / rotation 0.99875 / opacit
 - `B005_RECON` 回归成功：30.0416 s，1,474,560 高斯，PLY 365,692,412 B。
 - 日志：`D:\dataset\测试数据\前馈重建训练结果\端侧部署\k9050_deploy_r256\bench_tokenmajor_20261227.log`、`bench_tokenmajor_recon_20261227.log`。
 - 当前剩余瓶颈：GPU job 约 13.1 s（Stage-1 `p1/p3` 各约 3.5 s）、显式等 GPU 约 6.0 s、Stage-2/3 NPU `mid` 仍约 0.75–1.92 s。
+
+<a id="fast640"></a>
+
+## 14. 快速档与交互渲染（2026-12-28）
+
+**一站式默认快速档 640² / 4 视角**。在首页顶部点击档位可切回 768² / 10 视角，已在手机上验证两个方向的切换。继续用同一个 768 B005 checkpoint，无需重新训练。快速档以减少输入视角和分辨率换取耗时，适合快速预览。细线、轮廓或较大视角跨度优先用高清档。
+
+### 真机结果及计时范围
+
+Mate 90 Pro Max，Kirin 9050，使用手机已有的橙子桌面采集。将 60 帧 raw 和 ar_frames_meta.bin 复制到独立目录，逐次重启 App，用 APP_ONESTOP_DEMO 回放。位姿前端使用已有 AR 先验，30 个注册帧，输出 10 个候选视角。下表为从一站式流程开始到 viewerLoadScene 返回的墙钟时间，涵盖前端、缩略图、重建、写盘和场景加载。不计拍摄、App 启动、首次安装解包和显示器实际呈现首帧。未测现场重新拍摄、多场景分布或持续发热。
+
+| 回放 | 前端 ms | 重建 ms | 加载 ms | 总时间 s |
+|---|---:|---:|---:|---:|
+| 1 | 402.6 | 6577.5 | 65.8 | 7.965 |
+| 2 | 406.6 | 6328.7 | 82.3 | 7.676 |
+| 3 | 452.8 | 6502.7 | 71.9 | 7.867 |
+
+- 三次均成功加载，glError=0，平均 **7.836 s**。前三列为局部耗时，总时间还包括其余流程开销。每次 409,600 高斯，PLY 101,582,331 B，三次 PLY 与独立重建的文件哈希一致。保留一份手机样例 Auto_1228_093119。
+- 独立 B005_RECON_FAST 读取已有位姿，最终包单次链 6.936 s，原生重建 7.163 s，ArkTS 调用至返回 7.254 s。B005_RECON 仍为高清。高清 B005_BENCH_GPU768 单次链 30.091 / 30.299 s，五项 cos 与 §13 一致，无 NaN。
+- PC 用 110 号和 gsplat 读手机 PLY，以 504² 输入图整图逐帧算 PSNR 再平均。快速档实际输入 0/3/6/9 共四帧 **23.53 dB**，其余六帧 **18.81 dB**，十帧合计 **20.70 dB**。高清档同一组十帧全部参与推理，均值 **23.56 dB**。快速档中间视角橙子边缘和线缆存在重影。六帧参与了前端选帧与坐标归一化，不能作为独立测试集。此处衡量重建质量，手机交互画质另看实机截图。
+
+### 查看器
+
+- gs_renderer.cpp 通过相机尺寸、相机数和原始高斯数识别两档，包括 .lgsc 缓存命中。仅交互和松手过渡期限制绘制分辨率，切换图元、提高透明度剔除阈值并补偿覆盖率，避免复用旧视角缓存。静止恢复原有画质。没有裁剪导出的 PLY。
+- 同一个旧高清场景，固定相机开启触摸标记和 GPU profiling，10 帧去掉前两帧，403² 平均渲染耗时 **51.45 → 23.50 ms**，折合 **19.4 → 42.6 FPS**。这是同口径优化前后对比。
+- 最终包 BATCH2_VIEWER_SNAP 开启 test_touch，times=144，逐帧改变 yaw/pitch，GPU profiling 关闭。丢弃前两帧，按应用观察到的帧间隔计算。快速 **605² / 43.6 FPS / P95 28 ms**，高清 **403² / 45.8 FPS / P95 29 ms**，glError 均为 0。由程序驱动相机，未测真实手势输入延迟。运动时细节会变软。静止恢复 **1008²**，快速档强制反复重绘约 100 ms/帧，静止指标不代表交互帧率。
+
+### 代码、复现和证据
+
+1. 以 §13 已集成的工程为基线，覆盖 app_src/napi_b005_bench.cpp 到 entry/src/main/cpp。其余四个文件的增量见 [b005_fast_viewer.patch](app_src/b005_fast_viewer.patch)。从外部工程根目录对 LF 源码先做 `git apply --check --unidiff-zero ../media_code/finesplat/app_src/b005_fast_viewer.patch`，检查通过后去掉 --check 应用。已对改动前副本应用并逐文件比对。本机工作工程和 D 盘备份已同步，无需再次应用。
+2. [编译和安装](README_k9050_deploy.md) 使用 138、103。137 号 Stage 2 每批 2 视角，Stage 3 每批 V/2，保留跨视角注意力。133–136 号按实际维度校准、截取 raw、量化 DPT，并修复 opacity 对拍广播。101 号防止编译异常后的残留文件入包。四视角对拍也先生成十个相机再取 0/3/6/9，规避四台对称环绕时平均朝向退化。修正后 x2/s2/s3 最大绝对误差为 1.221e-4 / 3.815e-5 / 6.580e-5，19 个 ONNX 与原导出逐字节一致。安装的 bundle 版本 b005_v4_r640_gpu_int8_1228，快速档 19 个模型，共 405,887,811 B。装机模型由各步骤分步生成。另在独立目录验证 138，omg 一段返回 139 后增量重编成功，101 后续增加单次重试并实测增量编译。
+3. 原生保留十个相机预设，按相同索引抽取图像、内参和位姿。快速档复用 Vulkan 缓冲，去掉固定等待 1200 ms。从 Stage 2 开始异步加载下一段，RunSync 保持串行，加载失败回退单段。第一次回放在 Stage 1 双段共存耗尽 ION，加载等待达 2334 ms，总计 10.119 s 另加 78 ms 加载。调整后模型等待 376–525 ms。
+4. 回放只向临时工作副本写入。使用 hdc 将 raw 和 ar_frames_meta.bin 放在应用沙箱独立目录，然后 aa start 传 `--ps autoModel APP_ONESTOP_DEMO --ps inputs /data/storage/el2/base/haps/entry/files/opt_replay2 --ps viewer_engine native_gles`。检查 bench_latest.log 的 APP_ONESTOP_DEMO_DONE、viewerLoaded、glError 和 totalMs。测运动时换用 `--ps autoModel BATCH2_VIEWER_SNAP --ps inputs /data/storage/el2/base/haps/entry/files/scenes/os_1798421479072 --ps outputDir /data/storage/el2/base/haps/entry/files/opt_motion --pi cam_preset 0 --pi prim_mode 3 --ps drag_scale 1 --ps drag_splat_scale 0.7 --pb test_touch true --pb profile_gpu false --pi times 144 --pi pause_snap_ms 500`。读取输出目录的 viewer_snap_report.json。
+5. 本机归档 `D:\dataset\测试数据\前馈重建训练结果\端侧部署\k9050_deploy_r256\fast640_20261228`。finalreplay1–3.log 为一站式，v5_bench_latest.log 为快速独立重建，regress 和 regress2 为高清回归。orig.json、hdprofile.json 为固定相机前后对比，finalmove.json、finalhd.json 为运动测试，finalstatic.jpeg 是静止截图。quality_final640 和 quality_orig 各有 compare_sheet.jpg、psnr.json。用 110 号传 `--scene final640 --imgs-bin inputs.bin --res 504 --views 10 --rest-layout inria --out quality_final640` 可从归档重算快速档。归档内 entry-default-signed.hap 为最终包，original.hap 为改动前备份。模型、HAP 和采集数据均留本地。

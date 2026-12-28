@@ -4,9 +4,30 @@
 NPU 上运行，拿端到端耗时并与 PyTorch FP32 对拍。App 壳子复用 LoopGS-BA-ondevice-harmonyos 的
 NNRt 执行器（逐段加载 → 执行 → CPU 中转 → 卸载），模型拆分、导出、编译在本目录 96～103 号脚本。
 
-> 当前状态（2026-12-22）：**256² / 10 视角 / 8 段、带 PRoPE 的完整模型真机跑通**，5 个输出与 FP32 参考
+> 早期基线（2026-12-22）：**256² / 10 视角 / 8 段、带 PRoPE 的完整模型真机跑通**，5 个输出与 FP32 参考
 > cos 0.9997–0.99998，端到端 7.6 s（PRoPE 五段 NPU-only）。PRoPE 的相机投影矩阵 P / P_inv 在 NPU 上会算错，已改为 C++ 在 CPU 上
 > 计算后作为分段输入（`B005_CPU_PROJMATS=1`，默认）。纯 RoPE 对照版 6.9 s。详见 [EXPERIMENTS.md](EXPERIMENTS.md)。
+
+## 一站式快速重建（2026-12-28）
+
+首页顶部点 **快速 640² · 4 帧** 可切到 **高清 768² · 10 帧**。两档均正常采集和解算位姿。快速档在一段已有 60 帧采集上回放三次，含场景加载用时 7.68–7.97 s，高清档推理约 30 s。切换仅当前页面有效。画质对比、查看器测试口径及外部工程补丁见 [App 改动清单 §14](APP_CHANGES_k9050.md#fast640)。
+
+已有本机 App 工程和 bundle 可直接运行下面的 PowerShell 命令。103 会覆盖安装、使用手机最近一次已有位姿的采集数据并新建场景。此入口跳过前端，测完整一站式用时请按 §14 做回放。
+
+```powershell
+pwsh -File finesplat/103_deploy_b005_hap.ps1 -AppDir ..\LoopGS-BA-ondevice-harmonyos -Target B005_RECON_FAST -OutDir ..\finesplat_results\fast640
+```
+
+只在需要重编快速档模型时先运行下列 WSL 命令。依赖本机 finesplat、mvp 两个环境及已配置的 CANN / omg。请使用绝对路径，脚本会切换到输出目录，生成 19 段模型并写入 App bundle。保留原 768² 模型以支持切档。
+
+```bash
+cd /mnt/c/code/media_code
+B005_CKPT=/mnt/d/dataset/测试数据/前馈重建训练结果/E8-1-A1-ABLATION_768_P8_GPP16/stage1_768b_p8g16_step_0020000_6k_20.pt \
+B005_CALIB_CASE=/mnt/d/dataset/测试数据/海思端侧重建拍摄数据v2/case1_nopose_recentered \
+B005_APP_DIR=/mnt/c/code/LoopGS-BA-ondevice-harmonyos \
+B005_FAST_DIR="$HOME/b005_fast640" \
+bash finesplat/138_compile_b005_fast.sh
+```
 
 ## 流程
 
@@ -148,9 +169,9 @@ App 里「B005 基准」按钮等同于 `B005_BENCH`；`PROBE` 目标按 `bundle
 
 ## 相机接入（拍一段 → B005 重建 → 查看页）
 
-**2026-12-23 起重建默认走 768² GPU 注意力链**（`runB005Recon` 默认 `res=768, gpuAttn=true`；传 `256, false` 可退回 NPU 整段链）。
+**以下为 2026-12-23 的 768² 高清档流程**（`runB005Recon` 默认 `res=768, gpuAttn=true`；传 `256, false` 可退回 NPU 整段链）。
 手机一站式/采集页拍摄 → 「开始端侧GS重建」→ 19 段 NPU + Vulkan FA2 → `scenes/<id>/scene.ply` → 查看页。
-实测（一站式采集 case）：1,474,560 个高斯，PLY 366 MB，重建 40 s；与 PC 上 FP32 模型对同一组输入的输出比
+当时实测（一站式采集 case）：1,474,560 个高斯，PLY 366 MB，重建 40 s；与 PC 上 FP32 模型对同一组输入的输出比
 cos：xyz 0.9987、颜色 0.9997、尺度 0.9997、旋转 0.9997、opacity 0.998。
 
 - 预处理：采集帧（504² 或 1008² raw）重采样到 768²，内参按比例缩放，位姿按 2Xplat `_normalize_poses_to_input_frame` 归一。

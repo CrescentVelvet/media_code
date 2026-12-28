@@ -13,7 +13,7 @@ param(
     [string]$DevEco = "D:\Program Files\Huawei\DevEco Studio",
     [string]$Serial = "9BH0226B24000407",
     [string]$Bundle = "com.loopgs.b005bench",
-    [ValidateSet("B005_BENCH", "B005_BENCH_GPU", "B005_BENCH768", "B005_BENCH384", "B005_DUMP", "B005_DUMP_GPU", "B005_BENCH_GPU768", "B005_RECON", "PROBE")]
+    [ValidateSet("B005_BENCH", "B005_BENCH_GPU", "B005_BENCH768", "B005_BENCH384", "B005_DUMP", "B005_DUMP_GPU", "B005_BENCH_GPU768", "B005_RECON", "B005_RECON_FAST", "PROBE")]
     [string]$Target = "B005_BENCH",
     [int]$Warmup = 1,
     [int]$Times = 5,
@@ -26,6 +26,8 @@ param(
     [string]$Perf = "extreme"
 )
 $ErrorActionPreference = "Stop"
+# Push-Location 后也要写到调用者指定的日志目录。
+$OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
 
 $hdc = Join-Path $DevEco "sdk\default\openharmony\toolchains\hdc.exe"
 # hvigor 要用 DevEco 自带的 node（系统 PATH 里的 node 版本不同，会 MODULE_NOT_FOUND）
@@ -59,23 +61,36 @@ if (-not $SkipInstall) {
 
 Write-Host "🎯 [103] 启动 $Target (warmup=$Warmup times=$Times)"
 & $hdc -t $Serial shell "aa force-stop $Bundle" | Out-Null
+# file recv 会刷新本机 mtime。先记下设备侧时间，避免误读上一次的 AUTO_DONE。
+$previousStamp = & $hdc -t $Serial shell "stat -c %y $filesDir/bench_latest.log 2>/dev/null"
 # bundle 解包按"文件大小相同即跳过"，参考输出换内容不换大小时会被跳过 → 先删掉强制重解
 & $hdc -t $Serial shell "rm -f $filesDir/b005/b005_ref_outputs.f32 $filesDir/b005/b005_ref.npz $filesDir/b005_768/b005_ref_outputs.f32 $filesDir/b005_768/b005_ref.npz" | Out-Null
 & $hdc -t $Serial shell "aa start -a EntryAbility -b $Bundle --ps autoModel $Target --ps perf $Perf --pi warmup $Warmup --pi times $Times"
 
 $log = Join-Path $OutDir "bench_latest.log"
+$isRecon = $Target -in @("B005_RECON", "B005_RECON_FAST")
 $t0 = Get-Date
 do {
     Start-Sleep -Seconds 10
+    $done = $false
+    if (((Get-Date) - $t0).TotalSeconds -gt $TimeoutSec) { throw "❌ 超时 ${TimeoutSec}s，未见新 [AUTO_DONE]；用 hdc hilog -x | Select-String B005Bench 看现场" }
+    $stamp = & $hdc -t $Serial shell "stat -c %y $filesDir/bench_latest.log 2>/dev/null"
+    if (-not $stamp -or $stamp -eq $previousStamp) { continue }
     & $hdc -t $Serial file recv "$filesDir/bench_latest.log" $log 2>$null | Out-Null
-    $done = (Test-Path $log) -and ((Get-Content $log -Raw) -match "\[AUTO_DONE\]") -and
-            ((Get-Item $log).LastWriteTime -gt $t0.AddSeconds(-5))
-    if (((Get-Date) - $t0).TotalSeconds -gt $TimeoutSec) { throw "❌ 超时 ${TimeoutSec}s，未见 [AUTO_DONE]；用 hdc hilog -x | Select-String B005Bench 看现场" }
+    $done = ($LASTEXITCODE -eq 0) -and (Test-Path $log) -and ((Get-Content $log -Raw) -match "\[AUTO_DONE\]")
+    if ($done -and $isRecon) {
+        $done = (Get-Content $log -Raw) -match ">>> START B005_RECON"
+    }
 } until ($done)
 
 $jsonLine = Get-Content $log | Where-Object { $_ -like '{"ok"*' } | Select-Object -Last 1
-if ($Target -eq "B005_RECON") {
-    Get-Content $log | Where-Object { $_ -match "B005_RECON|error" } | Select-Object -Last 4 | ForEach-Object { Write-Host $_.Substring(0, [Math]::Min(400, $_.Length)) }
+if ($isRecon) {
+    Get-Content $log | Where-Object { $_ -match "B005_RECON|B005_WALL|error" } | Select-Object -Last 4 | ForEach-Object { Write-Host $_.Substring(0, [Math]::Min(400, $_.Length)) }
+    $result = Get-Content $log | Where-Object { $_ -match '^B005_RECON \{' } | Select-Object -Last 1
+    if (-not $result) { throw "❌ 重建失败，见 $log" }
+    $scene = ($result -replace '^B005_RECON ', '') | ConvertFrom-Json
+    $expected = if ($Target -eq "B005_RECON_FAST") { 640 } else { 768 }
+    if (-not $scene.ok -or $scene.resolution -ne $expected) { throw "❌ 重建失败或档位不匹配，见 $log" }
     Write-Host "🎉 Done. 日志: $log"
     return
 }
@@ -92,7 +107,7 @@ if (-not $jsonLine) { throw "❌ 日志里没有结果 JSON: $log" }
 $json = $jsonLine | ConvertFrom-Json
 if (-not $json.ok) { throw "❌ 真机返回失败: $json" }
 Write-Host "⏱️ runsMs: $($json.runsMs -join ', ')  mean=$($json.meanMs) ms"
-Write-Host "⏱️ lastPartMs(NPU 计算合计 $([math]::Round(($json.lastPartMs | Measure-Object -Sum).Sum)) ms): $($json.lastPartMs -join ', ')"
+Write-Host "⏱️ lastPartMs(各段合计，含重叠 $([math]::Round(($json.lastPartMs | Measure-Object -Sum).Sum)) ms): $($json.lastPartMs -join ', ')"
 Write-Host "⏱️ lastLoadMs(加载合计 $([math]::Round(($json.lastLoadMs | Measure-Object -Sum).Sum)) ms): $($json.lastLoadMs -join ', ')"
 if ($json.lastIoMs) { Write-Host "⏱️ lastIoMs(CPU 搬运合计 $([math]::Round(($json.lastIoMs | Measure-Object -Sum).Sum)) ms): $($json.lastIoMs -join ', ')" }
 foreach ($s in $json.outStats) { Write-Host ("🎯 {0,-9} cos={1} mae={2} nans={3}" -f $s.name, $s.cos, $s.mae, $s.nans) }

@@ -164,6 +164,7 @@ def main() -> None:
         dump_bin(p, arr)
     write_config(os.path.join(args.out, "p4_config.prototxt"), p4_inputs)
     write_config(os.path.join(args.out, "p5_config.prototxt"), p5_inputs)
+    write_config(os.path.join(args.out, "p5_raw_config.prototxt"), p5_inputs[:2])
     np.savez(
         os.path.join(args.out, "dpt_ref.npz"), **tensors,
         **{f"ref_{n}": np32(t) for n, t in zip(["xyz", "feature", "scale", "rotation", "opacity"], out)},

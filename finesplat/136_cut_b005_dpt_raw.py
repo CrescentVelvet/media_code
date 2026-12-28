@@ -133,7 +133,10 @@ def main() -> None:
         nodes.append(nn)
     inits = [i for i in g.initializer if i.name in need_init]
     inputs = [i for i in g.input if i.name in need_in]
-    out_vi = helper.make_tensor_value_info("g_raw", TensorProto.FLOAT, [1, 9216, 368])
+    side = feeds["r2out"].shape[-1]
+    if feeds["r2out"].shape[-2] != side or feeds["s1"].shape[1:] != (side * side, 256):
+        sys.exit("❌ p5 calibration shapes disagree")
+    out_vi = helper.make_tensor_value_info("g_raw", TensorProto.FLOAT, [1, side * side, 368])
     new_g = helper.make_graph(nodes, g.name, inputs, [out_vi], initializer=inits)
     new_m = helper.make_model(new_g, opset_imports=m.opset_import)
     new_m.ir_version = m.ir_version
@@ -154,9 +157,12 @@ def main() -> None:
 
     fx4 = z["fxfycxcy"][v].astype(np.float32)
     c2w = z["c2w"][v].astype(np.float32)
-    dec = decode_numpy(got[0], fx4, c2w)
+    dec = decode_numpy(got[0], fx4, c2w, h1=side)
     for name, a in zip(["xyz", "feature", "scale", "rotation", "opacity"], dec):
-        b = z[f"ref_{name}"][v]
+        # opacity 的参考多一个尾维，直接相减会广播成 N×N。
+        b = z[f"ref_{name}"][v].reshape(a.shape)
+        if not cos(a, b) >= 0.9999:
+            sys.exit(f"❌ p5 raw decode mismatch: {name}")
         print(f"  numpy decode {name}: cos={cos(a, b):.7f} max|Δ|={np.abs(a - b).max():.3e}")
     print(f"🎉 [136] 写出 {args.out}")
 

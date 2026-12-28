@@ -30,6 +30,7 @@
 #include <deque>
 #include <cstdio>
 #include <functional>
+#include <future>
 #include <memory>
 #include <sys/stat.h>
 #include <cstring>
@@ -379,11 +380,13 @@ const Src S3V = {SRC_PREV_SLICE, nullptr, 5, 0, 10};
 const Src R2 = {SRC_PREV_SLICE, nullptr, 6, 0, 10};
 
 // GPU 注意力模式的链（与 137 号批量导出一致）。相邻 post(i-1)+pre(i) 合并为 mid 段（输出 q/k/v/x），
-// stage1 逐视角，stage2 每批 2 视角、stage3 每批 5 视角；GPU 步在整批/分组视角上做。
+constexpr int kFastSide = 640;
+// stage1 逐视角，stage2 每批 2 视角、stage3 每批 V/2 视角；GPU 步在整批/分组视角上做。
 // 链共 31 个注意力段 + DPT：Stage-1 5 项（0..4）、Stage-2 9 项（5..13）、Stage-3 17 项（14..30）、DPT 31+。
 // GPU 步的 store 键固定为 q/k/v → ctx；x 为阶段内预分配的残差流缓冲，mid 段按单元原地读写。
-static std::vector<PartSpec> MakeChainGpu(int R) {
-   const std::string s = "b005_k9050_v10_r" + std::to_string(R) + "_";
+static std::vector<PartSpec> MakeChainGpu(int R, int views) {
+   const int batch3 = views / 2;
+   const std::string s = "b005_k9050_v" + std::to_string(views) + "_r" + std::to_string(R) + "_";
    const int L1 = 4 + (R / 8) * (R / 8);     // stage1 序列长（register + patch token）
    const int L2 = (R / 16) * (R / 16);       // stage2 每视角 token 数
    const int L3 = (R / 32) * (R / 32);       // stage3 每视角 token 数
@@ -413,24 +416,21 @@ static std::vector<PartSpec> MakeChainGpu(int R) {
         p.batchViews = batch;
         return add(std::move(p));
     };
-   auto sl = [](int part, int out) { return Src{SRC_PREV_SLICE, nullptr, part, out, 10}; };   // 逐视角切片
+   auto sl = [views](int part, int out) { return Src{SRC_PREV_SLICE, nullptr, part, out, views}; };   // 逐视角切片
    auto whole = [](int part, int out) { return Src{SRC_PREV, nullptr, part, out, 1}; };
    // ---- stage1（2 块）：tok+pre0 → [GPU] → mid1（post0+pre1）→ [GPU] → end ----
-   const int x0 = pv("g_s1_tok_pre0", {{SRC_FILE_SLICE, "raymap", -1, -1, 10}}, {"q", "k", "v", "x"});
-   int g = gpu(4, L1, 10);
+   const int x0 = pv("g_s1_tok_pre0", {{SRC_FILE_SLICE, "raymap", -1, -1, views}}, {"q", "k", "v", "x"});
+   int g = gpu(4, L1, views);
    const int s1Mid1 = pv("g_s1_mid1", {sl(g, 0), sl(x0, 3)}, {"q", "k", "v", "x"});
-   g = gpu(4, L1, 10);
+   g = gpu(4, L1, views);
    const int s1 = pv("g_s1_end", {sl(g, 0), sl(s1Mid1, 3)}, {"x1", "s1"});
    (void)s1;
-     // ---- stage2：4 块（偶 RoPE 10 条单视角序列；奇 PRoPE 5 条 2 视角序列）----
-     // NPU 段按 2 视角批量跑（5 批），token-major 输出 [2,L,C] 或 [1,2L,C]；
-     // 5 批在 store 里拼成 [10,L,C] 或 [5,2L,C]，正好是 GPU 的序列（gpuPack=2），不用再重排。
-     // 相机矩阵 P/P_inv 每视角 16 个 float，批量段按连续 2/5 个视角切片。
-    const Src PMv = {SRC_STORE, "Pm", -1, -1, 10}, PIMv = {SRC_STORE, "Pim", -1, -1, 10};
+    // Stage 2 以 2 视角为一批，交替处理 V 条单视角序列和 V/2 条双视角序列。
+    const Src PMv = {SRC_STORE, "Pm", -1, -1, views}, PIMv = {SRC_STORE, "Pim", -1, -1, views};
    const int x1w = s1;  // x1 整批在 store["x1"]
      const int pre2 = bv(2, "g_s2b_pre0", {sl(x1w, 0), PMv, PIMv}, {"q", "k", "v"});
    (void)pre2;
-    g = gpu(8, L2 + 4, 10, 1);
+    g = gpu(8, L2 + 4, views, 1);
      // 每个 Transformer 块 = mid 段（post(i-1)+pre(i) 合并，输出 q/k/v/x）→ GPU 注意力。
      // x 消费者与输出走 _tap/_tap2 两个独立旁路，避免真机 LayerNorm 原地写回污染输出；
      // 阶段开始时预分配 store["x"]，每个 batch 先读 x 切片再写回同一片，省掉 xa/xb 交替。
@@ -439,31 +439,29 @@ static std::vector<PartSpec> MakeChainGpu(int R) {
          const int mid = bv(2, "g_s2b_mid" + std::to_string(i), {sl(g, 0), sl(xp, xo), PMv, PIMv}, {"q", "k", "v", "x"});
         xp = mid;
         xo = 3;
-         g = (i % 2 == 1) ? gpu(8, 2 * (L2 + 4), 5, 2) : gpu(8, L2 + 4, 10, 1);
+         g = (i % 2 == 1) ? gpu(8, 2 * (L2 + 4), views / 2, 2) : gpu(8, L2 + 4, views, 1);
     }
     const int x2 = bv(2, "g_s2b_end", {sl(g, 0), sl(xp, xo), PMv, PIMv}, {"x2", "s2"});
     (void)x2;
-    // ---- stage3：8 块（偶 RoPE 10 条单视角序列；奇 PRoPE 1 条 10 视角序列）----
-    // NPU 段按 5 视角批量跑（2 批），token-major 输出 [5,L,C] 或 [1,5L,C]；
-    // 两批在 store 里是 [2,5L,C]，GPU 步沿 token 维拼成 1 条 [10L,C]（gpuPack=5）。
+    // Stage 3 以 V/2 视角为一批，全局注意力时拼成一条 V*L3n 序列。
    const int L3n = L3 + 4;
-     bv(5, "g_s3b_pre0", {sl(x2, 0), PMv, PIMv}, {"q", "k", "v"});
-    g = gpu(16, L3n, 10, 1);
+     bv(batch3, "g_s3b_pre0", {sl(x2, 0), PMv, PIMv}, {"q", "k", "v"});
+    g = gpu(16, L3n, views, 1);
        xp = x2;
     xo = 0;
     for (int i = 1; i < 8; ++i) {
-         const int mid = bv(5, "g_s3b_mid" + std::to_string(i), {sl(g, 0), sl(xp, xo), PMv, PIMv}, {"q", "k", "v", "x"});
+         const int mid = bv(batch3, "g_s3b_mid" + std::to_string(i), {sl(g, 0), sl(xp, xo), PMv, PIMv}, {"q", "k", "v", "x"});
         xp = mid;
         xo = 3;
-         g = (i % 2 == 1) ? gpu(16, 10 * L3n, 1, 5) : gpu(16, L3n, 10, 1);
+         g = (i % 2 == 1) ? gpu(16, views * L3n, 1, batch3) : gpu(16, L3n, views, 1);
     }
-    const int s3 = bv(5, "g_s3b_end", {sl(g, 0), sl(xp, xo), PMv, PIMv}, {"s3"});
+    const int s3 = bv(batch3, "g_s3b_end", {sl(g, 0), sl(xp, xo), PMv, PIMv}, {"s3"});
     (void)s3;
    // ---- DPT（单视角循环，与 NPU 链相同）----
    const int p4 = add(PartSpec{s + "p4_dpt_a_v1_omc.omc", {sl(x2, 1), sl(s3, 0)}, {"r2out"}, true});  // DPT 单视角模型：输入按视角切片
    (void)p4;
-   if (R >= 768) {
-       // 768²：p5 用 136 号截断的纯 DPT raw 段（INT8 编译，无相机输入、无 0213 permute），
+   if (R == kFastSide || R >= 768) {
+       // 快速和高清档：p5 用 136 号截断的纯 DPT raw 段（INT8 编译，无相机输入、无 0213 permute），
        // 像素重排 + 相机/高斯解码在 CPU（dptDecode 步）。
        add(PartSpec{s + "p5_dpt_raw_v1_omc.omc", {sl(p4, 0), sl(s1, 1)}, {"g_raw"}, true});
        PartSpec dec;
@@ -471,7 +469,7 @@ static std::vector<PartSpec> MakeChainGpu(int R) {
        dec.outNames = {"xyz", "feature", "scale", "rotation", "opacity"};
        add(dec);
    } else {
-       add(PartSpec{s + "p5_dpt_b_v1_omc.omc", {sl(p4, 0), sl(s1, 1), {SRC_FILE_SLICE, "b005_in_fxfycxcy.f32", -1, -1, 10}, {SRC_FILE_SLICE, "b005_in_c2w.f32", -1, -1, 10}},
+       add(PartSpec{s + "p5_dpt_b_v1_omc.omc", {sl(p4, 0), sl(s1, 1), {SRC_FILE_SLICE, "b005_in_fxfycxcy.f32", -1, -1, views}, {SRC_FILE_SLICE, "b005_in_c2w.f32", -1, -1, views}},
                          {"xyz", "feature", "scale", "rotation", "opacity"}, true});
    }
    return c;
@@ -515,7 +513,11 @@ std::vector<PartSpec> MakeChain(int R) {
     return c;
 }
 const char *kRefFile = "b005_ref_outputs.f32";
-constexpr int kViews = 10;
+constexpr int kViews = 10;  // 前端与查看器始终用完整的十个相机
+constexpr int kFastViews = 4;
+
+static int InferenceViews(int res) { return res == kFastSide ? kFastViews : kViews; }
+static int SourceView(int res, int v) { return res == kFastSide ? 3 * v : v; }
 
 struct B005Ctx {
     std::string modelsDir;
@@ -532,6 +534,7 @@ struct B005Ctx {
     int res = 256;            // 模型分辨率（决定 omc 文件名、raymap/相机矩阵的归一化尺寸）
     std::string inDir;        // 测试向量目录（相对 filesDir），默认 b005
     double preprocMs = 0.0;
+    double startedMs = 0.0;
     std::string result;
     std::string error;
 };
@@ -656,7 +659,7 @@ bool LoadSceneInputs(B005Ctx *ctx, std::map<std::string, std::vector<uint8_t>> &
     for (int v = 0; v < kViews; ++v) {
         if (!pl.poseMask[v]) { err = "第 " + std::to_string(v + 1) + " 个视角没有位姿"; return false; }
     }
-    store["image"].assign(static_cast<size_t>(kViews) * 3 * R * R * sizeof(float), 0);
+    store["image"].assign(static_cast<size_t>(InferenceViews(R)) * 3 * R * R * sizeof(float), 0);
     float *out = reinterpret_cast<float *>(store["image"].data());
     int W = pl.width > 0 ? pl.width : 504;
     int H = pl.height > 0 ? pl.height : 504;
@@ -665,9 +668,9 @@ bool LoadSceneInputs(B005Ctx *ctx, std::map<std::string, std::vector<uint8_t>> &
                          imgBytes.size() == static_cast<size_t>(kViews) * 3 * W * H * sizeof(float);
     if (!hasImgs) {
         // 回退：原始帧 raw/raw_%04d.rgb（16 字节头 magic,w,h,ch；RGB uint8；按 frontend 的 srcIndices 取视角）→ 面积滤波到 256²
-        for (int v = 0; v < kViews; ++v) {
+        for (int v = 0; v < InferenceViews(R); ++v) {
             char fn[64];
-            std::snprintf(fn, sizeof(fn), "/raw/raw_%04d.rgb", pl.srcIndices[v]);
+            std::snprintf(fn, sizeof(fn), "/raw/raw_%04d.rgb", pl.srcIndices[SourceView(R, v)]);
             FILE *fp = std::fopen((ctx->workDir + fn).c_str(), "rb");
             if (!fp) { err = std::string("缺少原始帧：") + fn; return false; }
             struct { uint32_t magic, w, h, ch; } hdr{};
@@ -686,9 +689,9 @@ bool LoadSceneInputs(B005Ctx *ctx, std::map<std::string, std::vector<uint8_t>> &
         // imgs_01.bin [10,3,W,W] fp32 [0,1]：双线性缩放 W×W → R×R（像素中心对齐）
         const float *img = reinterpret_cast<const float *>(imgBytes.data());
         const float scale = static_cast<float>(W) / static_cast<float>(R);
-        for (int v = 0; v < kViews; ++v) {
+        for (int v = 0; v < InferenceViews(R); ++v) {
         for (int c = 0; c < 3; ++c) {
-            const float *src = img + (static_cast<size_t>(v) * 3 + c) * W * H;
+            const float *src = img + (static_cast<size_t>(SourceView(R, v)) * 3 + c) * W * H;
             float *dst = out + (static_cast<size_t>(v) * 3 + c) * R * R;
             for (int y = 0; y < R; ++y) {
                 const float fy = std::min((y + 0.5f) * scale - 0.5f, static_cast<float>(H - 1));
@@ -774,6 +777,12 @@ bool WriteB005Scene(B005Ctx *ctx, std::map<std::string, std::vector<uint8_t>> &s
     const float *rot = reinterpret_cast<const float *>(store["rotation"].data());
     const float *opa = reinterpret_cast<const float *>(store["opacity"].data());
     const size_t N = store["xyz"].size() / (sizeof(float) * 3);
+    if (N != static_cast<size_t>(InferenceViews(ctx->res)) * ctx->res * ctx->res / 4 ||
+        store["feature"].size() != N * 12 * sizeof(float) || store["scale"].size() != N * 3 * sizeof(float) ||
+        store["rotation"].size() != N * 4 * sizeof(float) || store["opacity"].size() != N * sizeof(float)) {
+        err = "B005 output size mismatch";
+        return false;
+    }
     std::vector<GaussianSplat> splats(N);
     for (size_t i = 0; i < N; ++i) {
         GaussianSplat &g = splats[i];
@@ -794,6 +803,14 @@ bool WriteB005Scene(B005Ctx *ctx, std::map<std::string, std::vector<uint8_t>> &s
         g.rot[0] = rot[i * 4];  g.rot[1] = rot[i * 4 + 1];  g.rot[2] = rot[i * 4 + 2];  g.rot[3] = rot[i * 4 + 3];
         g.opacity_logit = opa[i];
     }
+    for (const char *key : {"xyz", "feature", "scale", "rotation", "opacity"}) {
+        const auto &buf = store[key];
+        const auto *p = reinterpret_cast<const float *>(buf.data());
+        if (!std::all_of(p, p + buf.size() / sizeof(float), [](float f) { return std::isfinite(f); })) {
+            err = std::string("non-finite Gaussian ") + key;
+            return false;
+        }
+    }
     mkdir(ctx->sceneDir.c_str(), 0755);
     const std::string plyPath = ctx->sceneDir + "/scene.ply";
     uint64_t plyBytes = 0;
@@ -803,13 +820,10 @@ bool WriteB005Scene(B005Ctx *ctx, std::map<std::string, std::vector<uint8_t>> &s
     meta.id = slash == std::string::npos ? ctx->sceneDir : ctx->sceneDir.substr(slash + 1);
     meta.name = ctx->sceneName.empty() ? meta.id : ctx->sceneName;
     meta.createdAtMs = static_cast<int64_t>(std::time(nullptr)) * 1000LL;
-    meta.numInputViews = kViews;
+    meta.numInputViews = InferenceViews(ctx->res);
     meta.numSplats = static_cast<int>(N);
     meta.plyBytes = plyBytes;
     meta.preset = ctx->gpuAttn ? "b005_" + std::to_string(ctx->res) + "_gpu" : "b005_" + std::to_string(ctx->res);
-    meta.totalMs = totalMs;
-    meta.hostMs = ctx->preprocMs;
-    meta.stageCMs = totalMs - ctx->preprocMs;
     // 相机（归一化坐标系，K 为 res² 下的内参）：供查看页取景
     std::vector<CameraPose> cams(kViews);
     const float *fxp = reinterpret_cast<const float *>(fxbuf.data());
@@ -832,11 +846,15 @@ bool WriteB005Scene(B005Ctx *ctx, std::map<std::string, std::vector<uint8_t>> &s
         meta.boundsMin[1] = q(ys, 0.05f); meta.centroid[1] = q(ys, 0.5f); meta.boundsMax[1] = q(ys, 0.95f);
         meta.boundsMin[2] = q(zs, 0.05f); meta.centroid[2] = q(zs, 0.5f); meta.boundsMax[2] = q(zs, 0.95f);
     }
+    meta.totalMs = MonoNowMs() - ctx->startedMs;
+    meta.hostMs = meta.totalMs - totalMs;
+    meta.stageCMs = totalMs;
     if (!WriteSceneJson(ctx->sceneDir, meta, cams, err)) return false;
     std::ostringstream js;
     js << "{\"ok\":true,\"plyPath\":\"" << JsonEscapeCommon(plyPath) << "\",\"camPath\":\"" << JsonEscapeCommon(ctx->sceneDir + "/cameras.json")
        << "\",\"sceneDir\":\"" << JsonEscapeCommon(ctx->sceneDir) << "\",\"numSplats\":" << N << ",\"plyBytes\":" << plyBytes
-       << ",\"totalMs\":" << totalMs << ",\"preprocMs\":" << ctx->preprocMs << "}";
+       << ",\"resolution\":" << ctx->res << ",\"chainMs\":" << totalMs
+       << ",\"totalMs\":" << (MonoNowMs() - ctx->startedMs) << ",\"preprocMs\":" << ctx->preprocMs << "}";
     ctx->result = js.str();
     OH_LOG_INFO(LOG_APP, "B005 scene written: %s (%zu splats, %llu bytes, %.0f ms)", plyPath.c_str(), N,
                 static_cast<unsigned long long>(plyBytes), totalMs);
@@ -928,16 +946,21 @@ void Execute(napi_env env, void *data) {
         ArOverlapDrainAndReleaseAllModels();
         OH_LOG_INFO(LOG_APP, "B005 recon: ION after ArOverlapDrain: %{public}s", IonSummary().c_str());
     }
-    auto chain = ctx->gpuAttn ? MakeChainGpu(ctx->res) : MakeChain(ctx->res);
+    const int views = InferenceViews(ctx->res);
+    auto chain = ctx->gpuAttn ? MakeChainGpu(ctx->res, views) : MakeChain(ctx->res);
     const size_t NP = chain.size();
-    const size_t NV = static_cast<size_t>(kViews);
+    const size_t NV = static_cast<size_t>(views);
     // NPU 权重内存有进程级预算（实测 4 段常驻 252 MB 后再加载 140 MB 失败），
-    // 所以任何时刻只常驻一段：加载 → 跑 → 结果存 CPU → 卸载。中间张量放 store。
+    // 高清档只常驻一段；快速档工作区较小，允许预加载下一段。
     std::map<std::string, std::vector<uint8_t>> store;
     std::map<std::string, bool> storeF16;     // store 里各张量是否 FP16（g_* 段的 FP16 输出、GPU 的 ctx）
     std::vector<uint8_t> cvtBuf;              // srcBytes 的 dtype 转换缓冲
     std::vector<double> loadMs(NP, 0.0), partMs(NP, 0.0), ioMs(NP, 0.0);
-    NpuModelRunner runner;
+    // 640² 每次最多保留相邻两段。工作线程只加载，RunSync 始终在当前线程串行执行。
+    using Model = std::unique_ptr<NpuModelRunner>;
+    std::future<Model> preload;
+    size_t pending = NP;
+    bool prefetch = ctx->gpuAttn && ctx->res == kFastSide;
     std::unique_ptr<AsyncGpuAttentionWorker> gpuWorker;
     if (ctx->gpuAttn) gpuWorker.reset(new AsyncGpuAttentionWorker());
     double lastGpuWaitMs = 0.0, lastGpuJobMs = 0.0, lastOverlapMs = 0.0;
@@ -951,11 +974,24 @@ void Execute(napi_env env, void *data) {
         js << ",\"ok\":false,\"error\":\"" << JsonEscapeCommon(msg) << "\"}";
         ctx->result = js.str();
     };
+    if (ctx->res == kFastSide && !ctx->gpuAttn) { fail("640 requires GPU attention"); return; }
     if (!ResolveNpuDeviceCommon(devId, err)) { fail(err); return; }
 
-    std::vector<uint8_t> fxbuf, c2wbuf;
+    std::vector<uint8_t> fxbuf, c2wbuf, allFx, allC2w;
     if (ctx->recon) {
         if (!LoadSceneInputs(ctx, store, fxbuf, c2wbuf, ctx->preprocMs, err)) { fail(err); return; }
+        // 先在十视角下归一化，保留十个相机用于预设。推理的 RGB、内参、位姿用同一索引。
+        if (views != kViews) {
+            allFx = fxbuf;
+            allC2w = c2wbuf;
+            fxbuf.resize(NV * 4 * sizeof(float));
+            c2wbuf.resize(NV * 16 * sizeof(float));
+            for (int v = 0; v < views; ++v) {
+                const int src = SourceView(ctx->res, v);
+                std::memcpy(fxbuf.data() + v * 16, allFx.data() + src * 16, 16);
+                std::memcpy(c2wbuf.data() + v * 64, allC2w.data() + src * 64, 64);
+            }
+        }
     } else {
         ReadFileBytes(ctx->filesDir + "/" + ctx->inDir + "/b005_in_fxfycxcy.f32", fxbuf);
         ReadFileBytes(ctx->filesDir + "/" + ctx->inDir + "/b005_in_c2w.f32", c2wbuf);
@@ -964,14 +1000,19 @@ void Execute(napi_env env, void *data) {
         store["fxfycxcy"] = fxbuf;
         store["c2w"] = c2wbuf;
     }
+    if (fxbuf.size() != NV * 4 * sizeof(float) || c2wbuf.size() != NV * 16 * sizeof(float) ||
+        store["image"].size() != NV * 3 * ctx->res * ctx->res * sizeof(float)) {
+        fail("B005 input size mismatch");
+        return;
+    }
     {   // ---- CPU 侧构建 raymap [ray_o(3), ray_d(3), ray_o×ray_d(3), image*2-1(3)]，与 98 号 plucker_raymap 一致 ----
         const int R = ctx->res, C = 12;
         const float *img = reinterpret_cast<const float *>(store["image"].data());
         const float *fxp = reinterpret_cast<const float *>(fxbuf.data());
         const float *cw = reinterpret_cast<const float *>(c2wbuf.data());
-        store["raymap"].assign(static_cast<size_t>(kViews) * C * R * R * sizeof(float), 0);
+        store["raymap"].assign(static_cast<size_t>(views) * C * R * R * sizeof(float), 0);
         float *rm = reinterpret_cast<float *>(store["raymap"].data());
-        for (int v = 0; v < kViews; ++v) {
+        for (int v = 0; v < views; ++v) {
             const float fx = fxp[v * 4], fy = fxp[v * 4 + 1], cx = fxp[v * 4 + 2], cy = fxp[v * 4 + 3];
             const float *T = cw + v * 16;  // 行主序 c2w
             const float *im = img + static_cast<size_t>(v) * 3 * R * R;
@@ -1011,13 +1052,13 @@ void Execute(napi_env env, void *data) {
                     c[i * 4 + j] = s;
                 }
         };
-        store["Pm"].assign(static_cast<size_t>(kViews) * 16 * sizeof(float), 0);
-        store["Pim"].assign(static_cast<size_t>(kViews) * 16 * sizeof(float), 0);
+        store["Pm"].assign(static_cast<size_t>(views) * 16 * sizeof(float), 0);
+        store["Pim"].assign(static_cast<size_t>(views) * 16 * sizeof(float), 0);
         const float *fxp2 = reinterpret_cast<const float *>(fxbuf.data());
         const float *cw2 = reinterpret_cast<const float *>(c2wbuf.data());
         float *pm = reinterpret_cast<float *>(store["Pm"].data());
         float *pim = reinterpret_cast<float *>(store["Pim"].data());
-        for (int v = 0; v < kViews; ++v) {
+        for (int v = 0; v < views; ++v) {
             const float fx = fxp2[v * 4] / W, fy = fxp2[v * 4 + 1] / H;
             const float cx = fxp2[v * 4 + 2] / W - 0.5f, cy = fxp2[v * 4 + 3] / H - 0.5f;
             const float *T = cw2 + v * 16;  // c2w 行主序
@@ -1119,9 +1160,39 @@ void Execute(napi_env env, void *data) {
         ioMs[k] = 0;
         partMs[k] = 0;
         const std::string ionBefore = IonSummary();
-        if (!runner.Load(path, devId, OH_NN_PERFORMANCE_EXTREME, /*disableFallback=*/false, loadMs[k], err)) {
-            fail(std::string("load ") + chain[k].omc + ": " + err);
-            return false;
+        const double loadStart = MonoNowMs();
+        Model model;
+        if (preload.valid()) {
+            auto ready = preload.get();
+            if (pending == k) model = std::move(ready);
+            // 配额不足、模型加载失败或重试时，退回单段串行路径。
+            if (!model) prefetch = false;
+        }
+        if (!model) {
+            model = std::make_unique<NpuModelRunner>();
+            if (!model->Load(path, devId, OH_NN_PERFORMANCE_EXTREME, false, loadMs[k], err)) {
+                fail(std::string("load ") + chain[k].omc + ": " + err);
+                return false;
+            }
+        }
+        loadMs[k] = MonoNowMs() - loadStart;
+        auto &runner = *model;
+        size_t next = k + 1;
+        while (next < NP && chain[next].gpu) ++next;
+        // 采集后 Stage 1 的工作区与下一段同时驻留会耗尽 ION，Stage 2 起才预取。
+        if (prefetch && k >= 5 && next < NP && !chain[next].dptDecode) {
+            pending = next;
+            const std::string nextPath = ctx->modelsDir + "/" + chain[next].omc;
+            preload = std::async(std::launch::async, [nextPath, devId]() -> Model {
+                Model staged = std::make_unique<NpuModelRunner>();
+                double ms = 0.0;
+                std::string error;
+                if (!staged->Load(nextPath, devId, OH_NN_PERFORMANCE_EXTREME, false, ms, error)) {
+                    OH_LOG_WARN(LOG_APP, "B005 prefetch fallback: %{public}s", error.c_str());
+                    return nullptr;
+                }
+                return staged;
+            });
         }
         std::ostringstream pj;
         pj << "{\"name\":\"" << chain[k].omc << "\",\"loadMs\":" << loadMs[k] << ",\"inputs\":[";
@@ -1157,9 +1228,9 @@ void Execute(napi_env env, void *data) {
         // mid 段的输入 x 与输出 x 同名同片：先 memcpy 输入到 NPU 张量，RunOnce 后再写回该切片，
         // 因此同一缓冲原地读写是顺序安全的（真机旧写法先 assign 清零会把后续切片抹掉）。
         const int batch = chain[k].batchViews > 0 ? chain[k].batchViews : 1;
-        const int reps = chain[k].perView ? kViews : (chain[k].batchViews > 0 ? kViews / chain[k].batchViews : 1);
-        if (kViews % batch != 0) {
-            fail("batchViews must divide kViews");
+        const int reps = chain[k].perView ? views : (chain[k].batchViews > 0 ? views / chain[k].batchViews : 1);
+        if (views % batch != 0) {
+            fail("batchViews must divide views");
             runner.Destroy();
             return false;
         }
@@ -1199,7 +1270,7 @@ void Execute(napi_env env, void *data) {
                 }
             }
             double ms = 0;
-            if (v == 0) {
+            if (v == 0 && (!ctx->recon || ctx->dump)) {
                 for (size_t i = 0; i < runner.inCount; ++i) {
                     if (runner.inF16[i]) continue;
                     OutStats st = Analyze(static_cast<const float *>(runner.inPtrs[i]), runner.inBytes[i] / sizeof(float), nullptr);
@@ -1224,7 +1295,7 @@ void Execute(napi_env env, void *data) {
             }
         }
         for (size_t i = 0; i < runner.outCount; ++i) {
-            if (runner.outF16[i]) continue;
+            if (runner.outF16[i] || (ctx->recon && !ctx->dump)) continue;
             OutStats st = Analyze(reinterpret_cast<const float *>(store[chain[k].outNames[i]].data()),
                                   store[chain[k].outNames[i]].size() / sizeof(float), nullptr);
             OH_LOG_INFO(LOG_APP, "B005 p%{public}zu out %{public}s: n=%{public}zu nans=%{public}zu min=%{public}.3f max=%{public}.3f mean=%{public}.4f",
@@ -1487,7 +1558,7 @@ void Execute(napi_env env, void *data) {
             const PartSpec &pre = chain[static_cast<size_t>(preK)];
             const PartSpec &gp = chain[static_cast<size_t>(gpuK)];
             const int batch = pre.batchViews > 0 ? pre.batchViews : 1;
-            const int preReps = pre.perView ? kViews : kViews / batch;
+            const int preReps = pre.perView ? views : views / batch;
             if (unitJobs[static_cast<size_t>(gpuK)].empty()) {
                 unitJobs[static_cast<size_t>(gpuK)].resize(static_cast<size_t>(preReps));
             }
@@ -1497,7 +1568,7 @@ void Execute(napi_env env, void *data) {
             }
             const size_t C = static_cast<size_t>(gp.gpuHeads) * 64u;
             const int Vw = gp.gpuViews;
-            const int grp = kViews / Vw;
+            const int grp = views / Vw;
             const int pack = gp.gpuPack;
             const size_t L = static_cast<size_t>(gp.gpuL);
             if (Vw <= 0 || grp <= 0 || pack <= 0 || pack > grp || (L % static_cast<size_t>(grp)) != 0) {
@@ -1523,7 +1594,7 @@ void Execute(napi_env env, void *data) {
                 job->C = C;
                 job->L = L;
                 job->scale = 0.125f;
-                job->resizeHint = resizeHint;
+                job->resizeHint = ctx->res == kFastSide ? 0 : resizeHint;
                 return job;
             };
             auto submit = [&](const JobPtr &job, int attachFrom, int attachTo) -> bool {
@@ -1600,7 +1671,7 @@ void Execute(napi_env env, void *data) {
             const int Vw = gp.gpuViews;
             const size_t n = C * L;
             const size_t totalElems = n * static_cast<size_t>(Vw);
-            if (Vw != kViews || C == 0 || L == 0 ||
+            if (Vw != views || C == 0 || L == 0 ||
                 store["q"].size() < totalElems * 2u ||
                 store["k"].size() < totalElems * 2u ||
                 store["v"].size() < totalElems * 2u ||
@@ -1609,7 +1680,7 @@ void Execute(napi_env env, void *data) {
                 return false;
             }
             if (unitJobs[static_cast<size_t>(gpuK)].empty())
-                unitJobs[static_cast<size_t>(gpuK)].resize(static_cast<size_t>(kViews));
+                unitJobs[static_cast<size_t>(gpuK)].resize(static_cast<size_t>(views));
             const uint16_t *qBase = reinterpret_cast<const uint16_t *>(store["q"].data());
             const uint16_t *kBase = reinterpret_cast<const uint16_t *>(store["k"].data());
             const uint16_t *vBase = reinterpret_cast<const uint16_t *>(store["v"].data());
@@ -1791,7 +1862,7 @@ void Execute(napi_env env, void *data) {
     double total = 0, firstMs = 0;
     if (ctx->recon) {   // 相机接入：只跑一次（允许首跑重试），结果写成场景
         if (!runChain(total, /*allowRetry=*/true)) return;
-        if (!WriteB005Scene(ctx, store, fxbuf, c2wbuf, total, err)) { fail(err); return; }
+        if (!WriteB005Scene(ctx, store, allFx.empty() ? fxbuf : allFx, allC2w.empty() ? c2wbuf : allC2w, total, err)) { fail(err); return; }
         if (ctx->dump) {   // 落盘实际喂给模型的输入，供 PC 侧复现对拍
             auto dumpF = [&](const char *name, const std::vector<uint8_t> &buf) {
                 FILE *fp = std::fopen((ctx->filesDir + "/b005/dump_" + name + ".f32").c_str(), "wb");
@@ -1930,6 +2001,7 @@ napi_value RunB005Recon(napi_env env, napi_callback_info info) {
     }
     auto *ctx = new B005Ctx();
     ctx->recon = true;
+    ctx->startedMs = MonoNowMs();
     // 默认 768² + GPU 注意力链（同事架构：19 段 NPU + Vulkan FA2）；传 res=256, gpuAttn=false 可退回 NPU 整段链
     ctx->res = 768;
     ctx->gpuAttn = true;
