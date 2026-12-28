@@ -2,7 +2,7 @@
 
 按日期倒序。所有数字都标了口径；**没跑过的就写「未跑」，不填估计值**。
 
-> **E6-2 r0 进度（2026-12-28）**　B3、[B4](E6_2_B4_COLOR_ONLY_FROM_A1.md) 均实现严格冻结。B4 比 A1 的 DL3DV 留出只高 0.0048 dB，仍低于 E8 0.6812 dB。保留 E8 作画质基线、A1 作几何起点。先评 B1 已有权重，B5 仅为建议。见 [当前路线图](ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md)。
+> **E6-2 r0 进度（2026-12-28）**　B3、[B4](E6_2_B4_COLOR_ONLY_FROM_A1.md) 均实现严格冻结。B4 比 A1 的 DL3DV 留出只高 0.0048 dB，仍低于 E8 0.6812 dB。保留 E8 作画质基线、A1 作几何起点。B1 已有权重可独立评测。[B5 方案](E6_2_B5_COLOR_ONLY_FIXED_ARCH.md)不改结构，首组为 B5a，未训练。见 [当前路线图](ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md)。
 
 ## E 编号 → 方案文档索引（2026-12-22 加；文件名保持 `ABLATION_<配方>_<主题>.md`，编号只在此表与文档首行）
 
@@ -26,7 +26,7 @@
 | **E6-2-B2** | A2 起，颜色行清零，主干可训 | V1 开，lr 5e-6，warmup 1000，深度权重 1500，60K | ✅ 4K → 60K 的 DL3DV 留出 21.12 → 16.86，Hypersim 17.16 → 18.40，几何也有变化 | 同上 §1.1 实况 |
 | **E6-2-B3** | A2 起，冻结几何，保留颜色初值 | 只训 192 行 SH 颜色，lr 1e-4，12K | ✅ 选 10K。相对 A2 留出 +2.76 / +0.83 dB，但覆盖率仍为 0.808 | [结果](E6_2_B3_COLOR_ONLY.md) |
 | **E6-2-B4** | A1 起，冻结几何，保留颜色初值 | 同 B3 配方，12K | ✅ 选 8K。相对 A1 留出 +0.0048 / +0.0063 dB，几何不变，未达替换要求 | [结果](E6_2_B4_COLOR_ONLY_FROM_A1.md) |
-| E6-2-B5 | 候选，检验非线性颜色映射 | A1 起，B4 加独立 SH 残差头，继续严格冻结几何 | ⬜ 需改结构，未实现、未提交 | [建议](E6_2_B4_COLOR_ONLY_FROM_A1.md) |
+| E6-2-B5 | 固定 A1 几何和网络结构，调整颜色监督 | 各组从 A1 60K 独立起训。B5a 只去掉 VGG，B5b 用 MSE 和 5+5 视角，B5c 为条件对照 | ⬜ 仅方案，先 B5a，未实现、未训练 | [B5 方案](E6_2_B5_COLOR_ONLY_FIXED_ARCH.md) |
 | E6-3 | 深度梯度正则（DepthSplat β 项）—— 靶子 ②：深度连续性 / 边缘平滑 | 在 12d 的 `_add_depth_loss` 里对 `dist_map`（高斯网格）做相邻差分：`β·mean(abs(∂x dist)+abs(∂y dist))`，掩码与 L1 用**同一套**细化 valid（`valid & isfinite & >0 & <0.95·max_dist`），量纲同 ÷max_dist；β 按梯度范数标定（与 `DEPTH_W` 同款，不照搬 DepthSplat 的 20——逆深度空间不可比）；不动模型 / 光栅器 / 数据 | 🟨 方案，待跑（启动条件 = E6-2 闸门 1 通过：先有正确深度再平滑）；先 200 步标定 β → 5K 冒烟（β=0 vs β>0）→ 过则 60K | `ABLATION_768_P8_GPP16_DEPTH_GRAD.md` |
 | E6-4 | token 级深度矩监督（领导建议：像素级 → token 内均值 + 方差） | r0 配方（768² / p8 / gpp16，一个 token = 16 高斯 ↔ 64 GT 像素）上三臂对照：**R 替换**（关像素 L1，token μ / σ 的 L1，÷max_dist 绝对尺度）、**S 补充**（像素 L1 不动 + 仅边缘 token 的方差项）、对照 = E6-2-A1；可选 Rd 在 A2 depth-only 上重复 R。矩权重按梯度范数重标；GT 矩用腐蚀前 valid；E6-3 β=0。新增边缘指标：边缘带 MAE / 边缘带坏点率 / 物体侧边缘召回 | 🟨 方案，未实现（12d 加 `token_moment_loss` + 三模式 + 守卫；自检含「置换不变」用例）；6K 冒烟 ×3 ≈ 4.5 h；R 须边缘指标改善 ≥10% 且像素 MAE 不劣 5%、PSNR 不掉 0.3 dB 才成立；60K 升格以 E6-2 闸门 1 为前置 | `ABLATION_768_P8_GPP16_DEPTH_TOKEN_MOMENT.md` |
 | E7 | 随机背景 + alpha_dense_loss | 训练期随机背景 + alpha 饱和先验，E3 C80K 续训 80K | ✅ 已跑并分析；六方 PPT（2026-12-21）；σ 分布见文档 §14 | `ABLATION_448_P8_GPP64_ALPHA_BG.md` |
