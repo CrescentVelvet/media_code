@@ -302,7 +302,7 @@
 | [finesplat/141_train_dual_forward.py](141_train_dual_forward.py) | E6-5-2 训练与 preflight：A1 双路径、共享 refinenet1、独立 C 卷积/SH 行；8 卡同步、统一裁剪、EMA、checkpoint/resume；200 步短测入口 |
 | [finesplat/142_eval_dual_forward_ckpt.py](142_eval_dual_forward_ckpt.py) | 独立重载 200 步 EMA、完整双路径对拍、几何/hook/alpha/ED 验收、resume 200→201 验证、报告生成 |
 | [dubai_h100/21_e6_5_2_short.sh](../dubai_h100/21_e6_5_2_short.sh) | 蓝区 H100 8 卡入口：默认 short = preflight → 200 步 train → 独立 eval；正式 12K 必须显式 E6_5_2_MODE=formal |
-| [finesplat/143_eval_e6_5_2.py](143_eval_e6_5_2.py) | 正式 36 场景选档与配对评测：读取 validation.jsonl 自动选档，只评测选中档/12K 末档；核对 B4 固定窗口、E6-5-1 参照与 A1 场散列，输出 selection/paired/summary/acceptance/timing |
+| [finesplat/143_eval_e6_5_2.py](143_eval_e6_5_2.py) | 正式 36 场景选档与配对评测：读取 validation.jsonl 自动选档，只评测选中档/12K 末档；核对 B4 固定窗口、E6-5-1 参照与同进程原始 A1 场逐位一致性，输出 selection/paired/summary/acceptance/timing |
 | [dubai_h100/22_e6_5_2_eval.sh](../dubai_h100/22_e6_5_2_eval.sh) | 蓝区 H100 单卡评测入口：快照 143/141/142/140/70/90/91/71/11/12/12d + config/train/val，默认读正式 12K 输出与 E6-5-1 参照，完成标记 E6_5_2_EVAL_DONE |
 
 复现命令（本机 WSL 单 case）：`CASES=1 OUT=/mnt/d/output/results/hisilicon_bench/e6_5_1_case1_check bash hisilicon_bench/80_batch_e6_5_1.sh`。80 号通过环境变量 `CASES` 选例，`CASES=1,2` 只跑两例，留空才是全量。每次指定新输出目录，裸位置参数 `1` 会被转交给 140 号。H100 正式运行（服务器仓根，须先有 paired 文件）：`bash dubai_h100/20_e6_5_1_eval.sh`，环境变量 `E6_5_1_DOMAINS` / `E6_5_1_OUT` / `E6_5_1_PLY_SCENES` / `E6_5_1_PLY_COMBOS` 可覆盖默认。

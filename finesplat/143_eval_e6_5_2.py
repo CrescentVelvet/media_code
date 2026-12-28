@@ -421,19 +421,22 @@ def load_reference_data(ref_dir: Path, paired_ctx: dict):
     return refs, a1_baselines, crosscheck, fs
 
 
-def _check_g_matches_a1(snap, baseline: dict, label: str) -> dict:
-    bf = baseline.get("field_sha256") or {}
+def _check_g_matches_raw_a1(g_snap, raw_snap, label: str) -> dict:
+    """同一进程内，共享前段 G 必须逐位复现原始 full_model_field(A1)。"""
     for k in m140.ALL_FIELDS:
-        _require(k in bf, f"{label} A1 baseline 缺 field_sha256.{k}")
-        _require(snap.sha256.get(k) == bf.get(k),
-                 f"{label} G.{k} sha256 与 E6-5-1 A1 原始基线不一致")
-    _require(snap.opacity_precompute_sha256 == baseline.get("opacity_precompute_sha256"),
-             f"{label} G.opacity_precompute sha256 与 E6-5-1 A1 基线不一致")
+        m140._require_equal(getattr(g_snap, k), getattr(raw_snap, k),
+                            f"{label} shared-prefix G.{k} vs same-process raw A1")
+        _require(g_snap.sha256.get(k) == raw_snap.sha256.get(k),
+                 f"{label} G.{k} sha256 与同进程原始 A1 不一致")
+    _require(g_snap.opacity_precompute_sha256 == raw_snap.opacity_precompute_sha256,
+             f"{label} G.opacity_precompute sha256 与同进程原始 A1 不一致")
     return {
-        "source": "E6-5-1 geometry_freeze.json baselines[A1]",
+        "source": "same-process full_model_field(A1) raw baseline",
         "geometry_and_feature_hashes_equal": True,
-        "field_sha256": dict(snap.sha256),
-        "opacity_precompute_sha256": snap.opacity_precompute_sha256,
+        "field_sha256": dict(g_snap.sha256),
+        "raw_a1_field_sha256": dict(raw_snap.sha256),
+        "opacity_precompute_sha256": g_snap.opacity_precompute_sha256,
+        "note": "跨不同 H100 节点的 E6-5-1 存档哈希不用于硬判；E6-5-1 仅复用窗口与指标参照。",
     }
 
 
@@ -657,8 +660,9 @@ def _write_summary_md(path: Path, report: dict):
     L.append(f"- 渲染 alpha / 期望深度 ED / ED alpha max_abs 全局最大："
              f"**{acc['max_alpha_max_abs']:.3g} / {acc['max_ed_max_abs']:.3g} / "
              f"{acc['max_ed_alpha_max_abs']:.3g}**。")
-    L.append(f"- G 共享前段场与 E6-5-1 A1 原始基线逐字段散列：**{acc['a1_hash_match_checks']}** 组，"
-             f"全部一致：**{acc['a1_hash_all_equal']}**。")
+    L.append(f"- G 共享前段场与**同进程**原始 A1 `full_model_field` 逐字段散列："
+             f"**{acc['a1_hash_match_checks']}** 组，全部一致：**{acc['a1_hash_all_equal']}**。")
+    L.append("  - E6-5-1 存档来自不同 H100 节点，其场哈希不用于硬判；本轮只复用其固定窗口和 per_scene 指标参照。")
     L.append(f"- 训练侧 validation（选中档/末档）`opacity_precompute_max_abs` 最大："
              f"**{acc['validation_opacity_precompute_max_abs']:.3g}**；"
              f"训练侧 hook/ED 逐项亦为 0，见 `selection.json`。")
@@ -754,7 +758,7 @@ def _percentile_stats(vals: list[float]) -> dict:
 
 
 def _eval_scene_candidates(task: dict, model, cfg, branches: dict[int, tuple[object, dict]],
-                           device: torch.device, a1_baseline: dict,
+                           device: torch.device,
                            w: int, h: int, degree: int, near: float, far: float,
                            out_dir: Path):
     """单场景：共享前段一次，G 基线一次，随后对选中/末档各解码并渲染。"""
@@ -785,13 +789,21 @@ def _eval_scene_candidates(task: dict, model, cfg, branches: dict[int, tuple[obj
 
     g_field = meta["g_field"]
     g_snap = m140.snapshot_field(g_field)
-    g_base_info = _check_g_matches_a1(g_snap, a1_baseline, label0)
+    # 独立基准必须在本进程、本卡、本输入上再走一次原始 A1 前向；跨节点存档
+    # 哈希不用于硬判（不同 H100 节点可因规约顺序产生极小的 float 位差）。
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    _raw_cameras, raw_field = m141.full_model_field(model, inp, tgt, amp=False)
+    torch.cuda.synchronize()
+    timing["raw_a1_forward_s"] = time.perf_counter() - t0
+    raw_snap = m140.snapshot_field(raw_field)
+    g_base_info = _check_g_matches_raw_a1(g_snap, raw_snap, label0)
 
     torch.cuda.synchronize()
     t0 = time.perf_counter()
     rg_p, _hg_p, ag_p = m140.render_field(
-        model, g_snap, tgt["c2w"], tgt["fxfycxcy"], w, h,
-        expect_field=g_snap, capture_alpha=True, label=f"{label0} A1 heldout",
+        model, raw_snap, tgt["c2w"], tgt["fxfycxcy"], w, h,
+        expect_field=raw_snap, capture_alpha=True, label=f"{label0} A1 heldout",
     )
     torch.cuda.synchronize()
     timing["a1_render_heldout_s"] = time.perf_counter() - t0
@@ -799,15 +811,15 @@ def _eval_scene_candidates(task: dict, model, cfg, branches: dict[int, tuple[obj
     torch.cuda.synchronize()
     t0 = time.perf_counter()
     rg_s, _hg_s, ag_s = m140.render_field(
-        model, g_snap, self_tgt["c2w"], self_tgt["fxfycxcy"], w, h,
-        expect_field=g_snap, capture_alpha=True, label=f"{label0} A1 self",
+        model, raw_snap, self_tgt["c2w"], self_tgt["fxfycxcy"], w, h,
+        expect_field=raw_snap, capture_alpha=True, label=f"{label0} A1 self",
     )
     torch.cuda.synchronize()
     timing["a1_render_self_s"] = time.perf_counter() - t0
 
     torch.cuda.synchronize()
     t0 = time.perf_counter()
-    ed_g, eda_g = m140._ed_of(model, g_snap, tgt["c2w"], tgt["fxfycxcy"],
+    ed_g, eda_g = m140._ed_of(model, raw_snap, tgt["c2w"], tgt["fxfycxcy"],
                                w, h, degree, near, far)
     torch.cuda.synchronize()
     timing["a1_ed_s"] = time.perf_counter() - t0
@@ -973,7 +985,7 @@ def _eval_scene_candidates(task: dict, model, cfg, branches: dict[int, tuple[obj
 
     timing["scene_peak_allocated_gib"] = torch.cuda.max_memory_allocated() / float(2 ** 30)
     timing["scene_peak_reserved_gib"] = torch.cuda.max_memory_reserved() / float(2 ** 30)
-    del meta, g_field, g_snap, rg_p, rg_s, ed_g, eda_g, gt_img, self_gt, inp, tgt, self_tgt
+    del meta, g_field, g_snap, raw_snap, rg_p, rg_s, ed_g, eda_g, gt_img, self_gt, inp, tgt, self_tgt
     torch.cuda.empty_cache()
     return records, timing
 
@@ -1066,7 +1078,7 @@ def main() -> int:
     log(f"🎯 自动选档: selected={sel_step} ({sel_label}), last={last_step} ({last_label})")
     log(f"   selected dev heldout_viewavg={selection['selected']['validation_heldout_viewavg']:.5f} dB")
 
-    refs, a1_baselines, ref_crosscheck, e651_summary = load_reference_data(
+    refs, _a1_archive_baselines, ref_crosscheck, e651_summary = load_reference_data(
         Path(args.ref_dir), paired_ctx,
     )
     log(f"✅ E6-5-1 参照窗口/历史对拍通过: {ref_crosscheck['n_items']} 项，"
@@ -1150,7 +1162,7 @@ def main() -> int:
             log(f"[{dom} {ti}/{len(tasks)}] {scene}")
             recs, tinfo = _eval_scene_candidates(
                 task, model, model_cfg, branches, dev,
-                a1_baselines[(dom, scene)], int(task["tgt_res"]), int(task["tgt_res"]),
+                int(task["tgt_res"]), int(task["tgt_res"]),
                 int(model.opacity_degree), float(model.near_plane), float(model.far_plane),
                 out,
             )
@@ -1216,7 +1228,7 @@ def main() -> int:
                 f"{dom}/{scene} 冻结验收非零: geom={max_g} hook={max_hook} "
                 f"alpha={max_alpha} ed={max_ed}/{max_eda}",
             )
-            _require(a1_hash_ok, f"{dom}/{scene} G 与 E6-5-1 A1 基线散列不一致")
+            _require(a1_hash_ok, f"{dom}/{scene} G 与同进程原始 A1 基线不一致")
             tinfo.update({
                 "domain": dom, "scene": scene,
                 "geom_max_abs": max_g, "hook_max_abs": max_hook,
@@ -1402,9 +1414,9 @@ def main() -> int:
         "aggregate": {
             k: _percentile_stats([float(r[k]) for r in timing_rows if r.get(k) is not None])
             for k in (
-                "shared_forward_s", "a1_render_heldout_s", "a1_render_self_s",
-                "a1_ed_s", "geom_metrics_s", "scene_peak_allocated_gib",
-                "scene_peak_reserved_gib",
+                "shared_forward_s", "raw_a1_forward_s", "a1_render_heldout_s",
+                "a1_render_self_s", "a1_ed_s", "geom_metrics_s",
+                "scene_peak_allocated_gib", "scene_peak_reserved_gib",
             )
         },
         "candidate_aggregate": {
@@ -1456,7 +1468,8 @@ def main() -> int:
             "geometry_source": "E6-2-A1 60K EMA frozen via shared refinenet1 prefix",
             "color_source": "independent output_conv1 + 192 SH rows (EMA checkpoint)",
             "checks": "merged geometry 5 fields vs independent G snapshot; rasterization hook fields; "
-                      "alpha; expected depth ED; G hash vs E6-5-1 A1 baseline; validation opacity_precompute",
+                      "alpha; expected depth ED; shared-prefix G vs same-process raw A1 full_model_field; "
+                      "validation opacity_precompute",
             "tolerance": "all geometry/alpha/ED max_abs must be exactly 0",
         },
         "summary": acc_summary,
@@ -1468,7 +1481,7 @@ def main() -> int:
         f"- 场景×候选检查：{n_checks} 组，失败：{n_fail} 组。\n",
         f"- 合并场几何 max_abs：{max_geom:.3g}；渲染器 hook 几何 max_abs：{max_hook:.3g}。\n",
         f"- alpha / ED / ED alpha max_abs：{max_alpha:.3g} / {max_ed:.3g} / {max_eda:.3g}。\n",
-        f"- G vs E6-5-1 A1 基线哈希：{sum(1 for c in acceptance_checks if c['a1_hash_equal'])}/{n_checks} 一致。\n",
+        f"- G vs 同进程原始 A1 基线哈希：{sum(1 for c in acceptance_checks if c['a1_hash_equal'])}/{n_checks} 一致。\n",
         f"- 训练 validation `opacity_precompute_max_abs`：{val_op_max:.3g}。\n\n",
         "| 域 | 场景 | 档 | geom | hook | alpha | ED | ED alpha | G hash | color changed |\n",
         "|---|---|---|---:|---:|---:|---:|---:|:---:|:---:|\n",
