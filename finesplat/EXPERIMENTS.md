@@ -3,6 +3,8 @@
 按日期倒序。所有数字都标了口径；**没跑过的就写「未跑」，不填估计值**。
 
 > **E6-2 r0 进度（2026-12-28）**　B3、[B4](E6_2_B4_COLOR_ONLY_FROM_A1.md) 均实现严格冻结。B4 比 A1 的 DL3DV 留出只高 0.0048 dB，仍低于 E8 0.6812 dB。保留 E8 作画质基线、A1 作几何起点。B1 已有权重可独立评测。[B5 方案](E6_2_B5_COLOR_ONLY_FIXED_ARCH.md)不改结构，首组为 B5a，未训练。见 [当前路线图](ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md)。
+>
+> **[E6-5 双前向](ABLATION_768_P8_GPP16_DUAL_FORWARD.md) 单独编号**。先做 E6-5-1 无训练换色评测，再做 E6-5-2 颜色侧 DPT 末层微调。两组均未跑，不依赖 E6-2-B5 的结果。
 
 ## E 编号 → 方案文档索引（2026-12-22 加；文件名保持 `ABLATION_<配方>_<主题>.md`，编号只在此表与文档首行）
 
@@ -29,6 +31,10 @@
 | E6-2-B5 | 固定 A1 几何和网络结构，调整颜色监督 | 各组从 A1 60K 独立起训。B5a 只去掉 VGG，B5b 用 MSE 和 5+5 视角，B5c 为条件对照 | ⬜ 仅方案，先 B5a，未实现、未训练 | [B5 方案](E6_2_B5_COLOR_ONLY_FIXED_ARCH.md) |
 | E6-3 | 深度梯度正则（DepthSplat β 项）—— 靶子 ②：深度连续性 / 边缘平滑 | 在 12d 的 `_add_depth_loss` 里对 `dist_map`（高斯网格）做相邻差分：`β·mean(abs(∂x dist)+abs(∂y dist))`，掩码与 L1 用**同一套**细化 valid（`valid & isfinite & >0 & <0.95·max_dist`），量纲同 ÷max_dist；β 按梯度范数标定（与 `DEPTH_W` 同款，不照搬 DepthSplat 的 20——逆深度空间不可比）；不动模型 / 光栅器 / 数据 | 🟨 方案，待跑（启动条件 = E6-2 闸门 1 通过：先有正确深度再平滑）；先 200 步标定 β → 5K 冒烟（β=0 vs β>0）→ 过则 60K | `ABLATION_768_P8_GPP16_DEPTH_GRAD.md` |
 | E6-4 | token 级深度矩监督（领导建议：像素级 → token 内均值 + 方差） | r0 配方（768² / p8 / gpp16，一个 token = 16 高斯 ↔ 64 GT 像素）上三臂对照：**R 替换**（关像素 L1，token μ / σ 的 L1，÷max_dist 绝对尺度）、**S 补充**（像素 L1 不动 + 仅边缘 token 的方差项）、对照 = E6-2-A1；可选 Rd 在 A2 depth-only 上重复 R。矩权重按梯度范数重标；GT 矩用腐蚀前 valid；E6-3 β=0。新增边缘指标：边缘带 MAE / 边缘带坏点率 / 物体侧边缘召回 | 🟨 方案，未实现（12d 加 `token_moment_loss` + 三模式 + 守卫；自检含「置换不变」用例）；6K 冒烟 ×3 ≈ 4.5 h；R 须边缘指标改善 ≥10% 且像素 MAE 不劣 5%、PSNR 不掉 0.3 dB 才成立；60K 升格以 E6-2 闸门 1 为前置 | `ABLATION_768_P8_GPP16_DEPTH_TOKEN_MOMENT.md` |
+| **E6-5-1** | 双前向，交叉组合几何与颜色 | E8、A1、A2 同源回放，再做 A1/E8、A2/E8、E8/A1（几何/颜色）。只换 SH，逐高斯核验 | 🟨 优先评测，无需训练，未跑 | [交叉评测 §3](ABLATION_768_P8_GPP16_DUAL_FORWARD.md) |
+| **E6-5-2** | 双前向，固定 A1 几何，训练颜色侧末层卷积 | A1 60K 起，共享至 refinenet1，颜色侧训练独立 output_conv1 和 192 行 SH。12K，对照 E6-2-B4 | 🟨 首个训练实验，未实现、未跑 | [训练与冻结 §4–5](ABLATION_768_P8_GPP16_DUAL_FORWARD.md) |
+| E6-5-3 | 扩大颜色侧高分辨率特征融合范围 | 在 E6-5-2 的可训范围上增加 refinenet1，独立从 A1 起 | ⬜ 条件预留 | [路线 §1](ABLATION_768_P8_GPP16_DUAL_FORWARD.md) |
+| E6-5-4 | 颜色侧完整 DPT | A1 起，颜色侧开放完整 DPT 和 SH 颜色行，Transformer 冻结 | ⬜ 条件预留 | [路线 §1](ABLATION_768_P8_GPP16_DUAL_FORWARD.md) |
 | E7 | 随机背景 + alpha_dense_loss | 训练期随机背景 + alpha 饱和先验，E3 C80K 续训 80K | ✅ 已跑并分析；六方 PPT（2026-12-21）；σ 分布见文档 §14 | `ABLATION_448_P8_GPP64_ALPHA_BG.md` |
 | E8-1-A1 | 768² / p8 / gpp16（gpp16 子实验第一臂） | E3 C80K 续训（DL3DV-2K），黄区 B200；实际 bias −2.0 / scale_bias −6.9（§12）；存档 `…_E8-1-A1_6k` / `…_E8-1-A1_6k_20k` | ✅ 已跑 6K / 26K；五方 PPT（2026-12-21）；σ 分布见 §13 | `ABLATION_768_P8_GPP16.md` |
 | E8-1-A2 | 同 E8-1-A1 结构（768² / p8 / gpp16），bias 回到设计值 | 相对 E8-1-A1 只改 `scale_bias −6.9→−5.5137`、`opacity_bias −2.0→+4.0`；蓝区 H100 单段 120K（`canada_h100/60–65`）；存档 `…_E8-1-A2_26k` / `…_E8-1-A2_40k` | ⏸ 2026-12-23 停于 50K 让卡给 E6，ckpt 完整可续（§14）。40K 已评：与 E8-1-A1 26K 同旧位姿 −0.048 dB（CI 跨零），像素 α 0.982 vs 0.999 | `ABLATION_768_P8_GPP16.md` §14 |
