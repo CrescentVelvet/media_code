@@ -200,6 +200,7 @@ DATA_SATA="${DATA_SATA:?请设置，例如 /data/sata/hq-gsced-sc/hq_gsced_sc_qm
 | `16_wildrgbd_download.sh` | 14 / 68（未迁） | 登录节点 | WildRGB-D 下载薄壳：复用 `canada_h100/14_download_dl3dv.py`（Range 续传 + 校验），`run`（nohup，默认 `WR_INCLUDE='^(?!razor)'` 排除已下类别，`WR_JOBS` 并发）/ `status`。用系统 `python3`（twoxplat env 缺 CA）。解压仍用 68 号 |
 | `17_wildrgbd_extract.sh` | 68 / 68b（未迁） | 登录节点 | WildRGB-D 分卷 zip 解压薄壳：复用 `canada_h100/68_wildrgbd_extract.sh`（拼接 + python zipfile 逐文件 CRC，成功后删分卷），`run`（WR_WORKERS=4 个 nohup worker 按类别并行）/ `status`。⚠️ `<cat>-full.zip` 是 68 的中间文件，不是类别 |
 | `18_wildrgbd_convert.sh` | 23j | 登录节点 | WildRGB-D → E6-2 契约：`run`（WR_SHARDS=16 份 nohup，自带 skip-existing，只转已解压类别）/ `status` / `merge`（合并 lists/train_*.txt → train.txt，写 `_PREP_DONE`）。口径见 `finesplat/23j_prepare_wildrgbd.py` 头注释 |
+| `20_e6_5_1_eval.sh` | — | 登录节点提交 + 1 卡作业 | E6-5-1 双前向几何/颜色交叉评测：快照 140/70/90/91/71/11/12/12d + config，提交 1 卡（80G / 4 h），自动从 `paired-b4` 加 B4_8K / B4_12K 单模型参照；输出 `summary.md/json`、`acceptance/`、`figures/`、`per_scene/`、`ply/`、`timing.json`，完成标记 `E6_5_1_DUAL_FORWARD_DONE`。见下方段落 |
 
 `canada_h100/` 里的 13 / 52 / 57 / 74（上传）、10～12（SA 训练）、66～69（数据下载）、60～65（E8）**没有迁**，
 用到时再按同样方式在本目录重写。
@@ -288,6 +289,20 @@ B3_TAG=B4 B3_STEPS=12000 B3_LR=0.0001 B3_EVAL=1 bash dubai_h100/18_e6_2_b3_color
 ```
 
 评测完成后 DL3DV test 清单若再报缺帧，先用 17 号 `--list $DL3DV_960_TEST --apply` 剔除再只重提评测。
+
+<a id="e6-5-1"></a>
+
+**20 号 · E6-5-1 双前向几何/颜色交叉组合评测**（[方案 §3](../finesplat/E6_5_DUAL_FORWARD.md)，2026-12-28 已跑，作业 134243781）。无训练，1 卡 H100 约 8 分钟（36 场景 × 6 组合 + 2 个 B4 单模型参照）。默认读 `$E6_2_BASE/formal_B4_color_20261228_022640/paired.json`（B4）与 `formal_B3_color_20261227_175203/paired.json`（B3），权重按其中 `source` 路径；B4_8K / B4_12K 自动从 paired-b4 的 `B4_val` / `B4_last` 加入作为单模型参照。每次提交新建输出目录（`e6_5_1_dual_forward_<时间>`）：
+
+```bash
+cd <仓根> && source dubai_h100/_env.sh
+bash dubai_h100/20_e6_5_1_eval.sh
+# 可选覆盖：E6_5_1_DOMAINS=dl3dv,hypersim  E6_5_1_PLY_SCENES=2
+#           E6_5_1_PLY_COMBOS="E8/E8,A1/E8,ref:B4_12K"  E6_5_1_OUT=<新目录>
+# 看进度：tail -f <输出目录>/eval_<jobid>.log；完成标记 E6_5_1_DUAL_FORWARD_DONE
+```
+
+输出目录必须有 `summary.md` / `summary.json` / `acceptance/geometry_freeze.{md,json}` / `figures/`（每场景 4 张：输入+留出各 7 联图与误差图）/ `per_scene/`（每场景 6 组合 + 参照各 1 份 JSON）/ `ply/`（每域 2 个代表场景 × `E8/E8,A1/E8,ref:B4_12K`）/ `timing.json`。首次运行时若 Hypersim 有深度空桶，汇总会整列剔除该次级指标并在 `metrics_dropped_nonfinite` 记录（作业 134243765 因此被验收拦下后修复重提）。结果与本机交付见 [EXPERIMENTS 2026-12-28 条目](../finesplat/EXPERIMENTS.md)、`D:\dataset\实验结果\E6-5-1-双前向几何颜色交叉组合评测\`。本机 WSL 海思 34 例入口是 `hisilicon_bench/80_batch_e6_5_1.sh`（遗留全量）。
 
 迁移遗留（2026-12-24 已处理，记在这里备查）：
 
