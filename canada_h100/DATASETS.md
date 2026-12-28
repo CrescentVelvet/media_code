@@ -12,15 +12,15 @@
 > 原则：数字来自实测（`ls | wc -l`、`df -h`、json 抽样），没核实的写【待核实】，不要凭记忆填。
 > 机器无关的算法侧细节（转换逻辑、位姿换算）在 `finesplat/` 对应脚本的 docstring 里，这里只放索引。
 >
-> 盘：`/data/sata/00950754`（HDD 110 T，放原始包与转换产物）· `/data/00950754`（SSD 3.5 T，放 env / 代码 / 热数据，**已用 93%**）。
+> 盘：旧账号 `/data/sata/00950754`（HDD）· `/data/00950754`（SSD）。**2026-12-26～27 已整体迁到迪拜共享盘** `/share_data/hq-gsced-sc/hq_gsced_sc_qm54ret4/`（NFS 150 T，目录结构不变，下文路径一律把前缀换成它；旧账号已停用，见 `dubai_h100/README.md` §3.4/§3.7）。迁移 12-27 19:54 全部结束，此后新下载全部写入共享盘。
 > 容量口径：Windows 属性页是 GiB、`du`/`df` 的 `G` 也是 GiB，`rsync` 报的是 GB——写数字时注明。
 
 ## 0. 一页速查
 
-| 数据集 | 用途 | 状态（2026-12-24 09:30 实测） | 位置 |
+| 数据集 | 用途 | 状态（2026-12-28 02:30 实测） | 位置（前缀 `/share_data/hq-gsced-sc/hq_gsced_sc_qm54ret4/`） |
 |---|---|---|---|
 | DL3DV-ALL-480P / 960P / 2K（原始 zip） | 转换源 | ✅ 各 10581 zip 齐 | `/data/sata/00950754/dl3dv/DL3DV-ALL-*` |
-| DL3DV-ALL-4K（原始 zip） | 备用：日后 2K 以上分辨率实验 | 🅿️ **暂缓**（39.9 TiB，下载 ≈4 天、转换 ≈6 天；目录现只有 `_manifest.json`） | 目标 `/data/sata/00950754/dl3dv/DL3DV-ALL-4K` |
+| DL3DV-ALL-4K（原始 zip） | 备用：日后 2K 以上分辨率实验 | ⏳ **下载中**（12-27 17:30 起，14 号 `--repo 4K --jobs 24`，HF 已 Agree）：12-28 02:30 **16.4%（6.5/39.9 TB）**，24 路实测 656 MB/s，ETA ≈15 h；日志 `dl3dv/_logs/dl4k_*.log`。转换（转 768 预缩）脚本待改 4K 档，按 2K 经验约 4 倍耗时 | `dl3dv/DL3DV-ALL-4K` |
 | `dl3dv_480_fs` | 1-a/1-b/MVP 路线训练 | ✅ 10385 train / 134 test | `/data/sata/00950754/dl3dv/dl3dv_480_fs` |
 | `dl3dv_960_fs` | E1–E7（448²）训练 / 评测 | ✅ 10347 train / 134 test | `/data/sata/00950754/dl3dv/dl3dv_960_fs` |
 | `dl3dv_2k_fs_768` | **E8（768²）训练**，预缩产物 | ✅ **转换完成**（12-23 核实：`_PREP_DONE` 标记在，train 清单 10,340 场景；2K 官方包 9 个坏 zip 对应的场景不在内） | `/data/sata/00950754/dl3dv/dl3dv_2k_fs_768` |
@@ -31,9 +31,9 @@
 | `gobjaverse_fs` | **E6-2 深度源**（A 段 21.4%） | ✅ **转换完成**：10,323 物体、88 GB，清单 `lists/train.txt`（12-24 合并） | `/data/sata/00950754/datasets/gobjaverse_fs` |
 | `blendedmvs_fs` | **E6-2 深度源**（A 段 14.3%） | ✅ **转换完成**：194 场景、48,978 帧、42 GB，清单 `lists/train.txt` | `/data/sata/00950754/datasets/blendedmvs_fs` |
 | `ue_417_fs` | **E6-2 深度源**（计划 A 段 20%，尚未入清单） | ✅ **转换完成**（12-24）：416 case / 79,728 帧 / 158 GB，清单 `lists/train.txt`；待 82 号尺度验收、92 号并入清单 | `/data/sata/00950754/datasets/ue_417_fs` |
-| ScanNet++（原始） | 计划：训练（iPhone LiDAR 深度） | ⏳ **下载中**（12 号，12-24 07:19 起 nohup）：12-24 09:30 已到 **53 个场景 / 51 GB**（每场景 dslr + iphone），实测 ≈6.7 MB/s；默认包 ≈1.5 TB，按此速度约 **2.5 天**。中断后重跑 `12 号 Run` 续传。解压 / 转换（23f）未开始，见 §6f ② | 目标 `/data/sata/00950754/datasets/scannetpp_raw`（已建：`data/`、`metadata/`、`splits/`） |
+| ScanNet++（原始） | 计划：训练（iPhone LiDAR 深度） | ⏳ **下载中，已拉满**：12-24 起单连接（≈6.7 MB/s）到 12-27 共 289 场景 / 407 GB；迁移后一个半截 zip（`1a8e0d78c0/iphone/depth.zip`）让官方脚本启动即崩，已删重下。**12-28 01:41 起按 `download_scenes` 分 5 路并行**（nvs_sem_train 856 切 4 块各 214 + val/test 100；`_tools/chunk_*.yml`），日志 `datasets/scannetpp_logs/scannetpp_chunk_*.log`。默认包 ≈1.5 TB，按每场景 ≈1.4 GB 估剩余 ≈950 GB。解压 / 转换（23f）未开始，见 §6f ② | `datasets/scannetpp_raw`（`data/`、`metadata/`、`splits/`、`_tools/`） |
 | WildRGB-D（原始） | 计划：训练（物体级 RGB-D 视频，带位姿/深度） | ✅ **下载完成**（12-25，93 分卷 3.5 TB，大小全部与清单一致）；⏳ **解压中**（`dubai_h100/17_wildrgbd_extract.sh`，12-28 02:19 起 4 worker；已解压 razor）；`ball.z01` 在 4.6 GB 处有 SATA 坏块，已删并补下中（16 号）。转换器 `finesplat/23j` 已写并在 razor 上跑通（见 §6） | `/data/sata/00950754/datasets/wildrgbd` |
-| MVHumanNet++（原始） | 候选：多视角人体（16 机位、1024²、带 mask/相机/SMPL-X/深度/法线） | ⏳ **下载中**（`dubai_h100/15_mvhumannet_download.sh`，12-24 09:45 起 nohup，先下 main 24 卷，续传已有 3 卷）：实测 ≈100 MB/s（4 并发），main 剩余 ≈870 GB 约 2.5 h；depth / normal 待 main 完成后 `MVH_SETS="depth normal"` 再起。匿名即可下载（授权问题已不存在） | `/data/sata/00950754/datasets/mvhumannet_pp/raw/main` |
+| MVHumanNet++（原始） | 候选：多视角人体（16 机位、1024²、带 mask/相机/SMPL-X/深度/法线） | ⏳ **下载中，已拉满**：12-24 起 4 路断续下载，12-28 01:30 迁移后核对 main 24 卷只有 0.36 TB（应为 1.11 TB，未完）；已改 **12 路**一次下 `main depth normal`（`MVH_SETS="main depth normal" MVH_JOBS=12`），单文件 40–78 MB/s，SDK 自带续传，外层重试 40 次。解压脚本待写（分卷 `cat` 后 tarfile） | `datasets/mvhumannet_pp/raw/{main,depth,normal}` |
 | BlendedMVS / +（原始） | 候选：真实场景 MVS，带深度图（Hypersim 之外的真实域几何监督） | ✅ **plus 已解压**（194 个顶层目录 / 104 GB，69 号，12-23）；⚠️ `data/base` 为空（281 MB 包解压后无场景，待查）；++ / 高清 / 网格未下。**深度尺度已核实（12-23）：非米制、每场景任意尺度，但场景内深度与相机同尺度 → 可用于 E6 深度监督，见 §6c**。**转换 ✅ 完成**（23g，12-23）：`datasets/blendedmvs_fs`，194/194 场景、48,978 帧、42 GB，json 键与 random-view 标记已核对（12-24） | `/data/sata/00950754/datasets/blendedmvs/data/{base,plus,supp}` |
 | G-Objaverse 280K（原始） | 候选：物体级 G-buffer 渲染（40 视角、深度/法线/反照率） | ✅ **Human-Shape 子集 10,324 物体已解压**（70 号，12-23）；全集 6.5 TB 不下。**深度已核实（12-23）**：`_nd.exr` ch3 = z 深度，规范化单位、跨物体一致 → 可作 E6 深度监督，见 §6d。**转换 ✅ 完成**（23h，12-23；12-24 收尾）：`datasets/gobjaverse_fs`，10,323 物体、88 GB，清单 `gobjaverse_fs/lists/train.txt`，json 键已用 117 号复核（10,334/10,334 正确） | `/data/sata/00950754/datasets/gobjaverse/data` |
 | FineSplat_Datasets `scannetpp/`（官方 test 包） | 计划：ScanNet++ 官方协议评测 | 📋 复用 14 号 + `--include` | 目标 `/data/sata/00950754/datasets/scannetpp` |
@@ -111,7 +111,7 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 规模 | 1006 场景；默认包（DSLR 2MP + iPhone + mesh/语义）1.5 TB；DSLR 2MP 单独 371 GB；mesh/语义 132 GB |
 | 划分 | `split/nvs_sem_train.txt` 856 · `nvs_sem_val.txt` 50 · `nvs_test.txt` 50 · `nvs_test_iphone.txt` 12 |
 | 训练用源 | `data/<scene>/dslr/resized_undistorted_images/`（去畸变 2 MP JPG）+ `dslr/nerfstudio/transforms.json`（**OpenGL 约定**，`frames` / `test_frames`）；iPhone 为 60 FPS `rgb.mkv`，需官方脚本解码，暂不用 |
-| 状态 | **2026-12-21 已提交申请，等待 TUM 审核通过**；通过后 dashboard 下载带 token 的官方脚本 |
+| 状态 | ✅ 申请 12-24 通过；官方脚本 + 个人 token 的 yml 在 `_tools/`（token 不入库）。下载进度见 §0 速查表 |
 | 下载 | 目标目录 `datasets/scannetpp_raw`；只下 DSLR + 元数据（约 400 GB）；薄壳脚本改占 **71 号**（66 号已给 MVHumanNet++） |
 | 转换 | `finesplat/23f_prepare_scannetpp.py`（**待写**）→ 训练格式 `train/<scene>/opencv_cameras.json`，支持 `--preresize`；位姿换算需与官方 DSLR `colmap/images.txt` 对拍 |
 | 评测 | 官方协议用 HF `HwasikJeong/FineSplat_Datasets` 的 `scannetpp/`（`.torch` chunk，iPhone 图，YoNoSplat 索引）——复用 `14_download_dl3dv.py` 加 `--include scannetpp/`（**待改**） |
@@ -161,7 +161,7 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 用途匹配 | 对前馈人体/人像重建相关（与 UE 人像、Hypersim 几何监督同类），但时间采样稀（25 帧间隔）只适合跨机位 NVS，不适合时序；进入训练格式需要新转换器（相机约定、mask 背景、深度） |
 | 授权 / 令牌 | 按账号授权：填表 → GAP-Lab 通过 → ModelScope 账号的**访问令牌**（网页 → 头像 → 访问令牌）。匿名访问 API 返回 `dataset not found`，带令牌即可列清单。令牌只放服务器 `/data/sata/00950754/.ms_token`（chmod 600）或环境变量 `MODELSCOPE_API_TOKEN`，**不入仓** |
 | 下载 | `66_mvhumannet_download.sh --sets main --jobs 4 [--extract]`（SDK 在独立 env `/data/00950754/envs/msenv`，CLI 用 `--max-workers`）；实测迪拜→ModelScope ≈ 12 MB/s：main 1.11 TB ≈ 26 h，全量 1.83 TB ≈ 43 h |
-| 状态 | 2026-12-23：申请通过、令牌有效、`--list` 通过；`main/` 已在 H100 以 ionice -c3 开下（08:43） |
+| 状态 | 2026-12-23 申请通过并开下；2026-12-28 迁移后核对 main 未完（0.36/1.11 TB），已以 12 路续传 main + depth + normal（进度见 §0）。匿名即可下载，令牌放 `$HOME/.ms_token`（600），**不要放共享目录** |
 
 ## 6c. BlendedMVS / BlendedMVS+ / BlendedMVS++（YoYo000，真实场景多视角立体）
 
