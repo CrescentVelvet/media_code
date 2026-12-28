@@ -5,6 +5,7 @@
 # 用法（登录节点）：
 #   bash dubai_h100/17_wildrgbd_extract.sh run       # WR_WORKERS=4 个 nohup worker，日志 $WR_ROOT/logs/extract_w*.log
 #   bash dubai_h100/17_wildrgbd_extract.sh status    # 已解压类别 / 待解压类别 / 体积 / 进程
+#   bash dubai_h100/17_wildrgbd_extract.sh repair    # 对日志里「合并失败」的类别做分卷读测试，删坏块并调 16 号补下
 #   可选：WR_WORKERS=4  KEEP_PARTS=1（解压后保留分卷，默认删）
 # 产物：$WR_ROOT/data/<cat>/<cat>/scenes/scene_XXX/{rgb,masks,depth}/NNNNN.png + cam_poses.txt + metadata；顶层 nvs_list.json / types.json
 # ⚠️ 68 号用系统 python3 解压（节点无 unzip）；每类峰值空间 ≈ 分卷 + 合并 zip + 产物 ≈ 2.3×该类分卷，4 worker 约 600 GB 瞬时。
@@ -37,6 +38,34 @@ if [ "$cmd" = "status" ]; then
     exit 0
 fi
 
+# repair：解压报「合并失败 <cat>」的类别，分卷里多半有 SATA 坏块（大小与清单一致、读失败）。
+#   逐个分卷读测试 → 删掉读失败的 → 调 16 号补下（14 号按大小跳过其余文件）→ 补下完成后重跑 run 解压。
+if [ "$cmd" = "repair" ]; then
+    failed=$(grep -hoE "合并失败 [A-Za-z_]+" "$LOGD"/extract_w*.log 2>/dev/null | awk '{print $2}' | sort -u)
+    [ -n "$failed" ] || { echo "✅ 日志里没有合并失败的类别"; exit 0; }
+    echo "🔧 [17] 读测试失败类别的分卷：$failed"
+    bad=()
+    for c in $failed; do
+        for f in "$PARTS"/"$c".z* "$PARTS"/"$c".zip; do
+            [ -f "$f" ] || continue
+            if python3 -c '
+import sys
+try:
+    with open(sys.argv[1], "rb") as r:
+        while r.read(256 << 20):
+            pass
+    sys.exit(0)
+except OSError as e:
+    print("   ❌", sys.argv[1].split("/")[-1], e); sys.exit(1)
+' "$f"; then echo "   ✅ $(basename "$f")"; else rm -f "$f"; bad+=("$(basename "$f")"); fi
+        done
+    done
+    if [ ${#bad[@]} -gt 0 ]; then
+        echo "   已删坏分卷：${bad[*]} → 调 16 号补下"
+        bash "$SCRIPT_DIR/16_wildrgbd_download.sh" run | tail -1
+    fi
+    exit 0
+fi
 [ "$cmd" = "run" ] || die "未知子命令 $cmd（run | status）"
 [ -f "$DL68" ] || die "缺 $DL68"
 [ -d "$PARTS" ] || die "缺 $PARTS"
