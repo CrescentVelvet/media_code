@@ -201,6 +201,7 @@ DATA_SATA="${DATA_SATA:?请设置，例如 /data/sata/hq-gsced-sc/hq_gsced_sc_qm
 | `17_wildrgbd_extract.sh` | 68 / 68b（未迁） | 登录节点 | WildRGB-D 分卷 zip 解压薄壳：复用 `canada_h100/68_wildrgbd_extract.sh`（拼接 + python zipfile 逐文件 CRC，成功后删分卷），`run`（WR_WORKERS=4 个 nohup worker 按类别并行）/ `status`。⚠️ `<cat>-full.zip` 是 68 的中间文件，不是类别 |
 | `18_wildrgbd_convert.sh` | 23j | 登录节点 | WildRGB-D → E6-2 契约：`run`（WR_SHARDS=16 份 nohup，自带 skip-existing，只转已解压类别）/ `status` / `merge`（合并 lists/train_*.txt → train.txt，写 `_PREP_DONE`）。口径见 `finesplat/23j_prepare_wildrgbd.py` 头注释 |
 | `20_e6_5_1_eval.sh` | — | 登录节点提交 + 1 卡作业 | E6-5-1 双前向几何/颜色交叉评测：快照 140/70/90/91/71/11/12/12d + config，提交 1 卡（80G / 4 h），自动从 `paired-b4` 加 B4_8K / B4_12K 单模型参照；输出 `summary.md/json`、`acceptance/`、`figures/`、`per_scene/`、`ply/`、`timing.json`，完成标记 `E6_5_1_DUAL_FORWARD_DONE`。见下方段落 |
+| 21_e6_5_2_short.sh | — | 登录节点提交 + 8 卡作业 | E6-5-2 双前向颜色适配：preflight（step0 / 完整双路径 / 单批次对照 / 8 卡同步）→ 200 步短测（12K 调度只停 200）→ 独立重载与恢复验收；默认 short，E6_5_2_MODE=formal 才进入 12K 正式入口（不自动启动） |
 
 `canada_h100/` 里的 13 / 52 / 57 / 74（上传）、10～12（SA 训练）、66～69（数据下载）、60～65（E8）**没有迁**，
 用到时再按同样方式在本目录重写。
@@ -303,6 +304,24 @@ bash dubai_h100/20_e6_5_1_eval.sh
 ```
 
 输出目录必须有 `summary.md` / `summary.json` / `acceptance/geometry_freeze.{md,json}` / `figures/`（每场景 4 张：输入+留出各 7 联图与误差图）/ `per_scene/`（每场景 6 组合 + 参照各 1 份 JSON）/ `ply/`（每域 2 个代表场景 × `E8/E8,A1/E8,ref:B4_12K`）/ `timing.json`。首次运行时若 Hypersim 有深度空桶，汇总会整列剔除该次级指标并在 `metrics_dropped_nonfinite` 记录（作业 134243765 因此被验收拦下后修复重提）。结果与本机交付见 [EXPERIMENTS 2026-12-28 条目](../finesplat/EXPERIMENTS.md)、`D:\dataset\实验结果\E6-5-1-双前向几何颜色交叉组合评测\`。本机 WSL 海思 34 例入口是 `hisilicon_bench/80_batch_e6_5_1.sh`（遗留全量）。
+
+<a id="e6-5-2"></a>
+
+**21 号 · E6-5-2 双前向颜色适配（代码已实现，短测入口）**（[方案](../finesplat/E6_5_DUAL_FORWARD.md) §3.5/§4/§5）。从 A1 60K EMA 独立启动；G 全部冻结，共享到 refinenet1 输出，C 侧独立 output_conv1（lr 5e-6）和 192 行 SH（lr 1e-4），合计 9,634,816 可训练参数。默认提交 8 卡短测，必须先跑 preflight，再用 12K 调度只停 200 步，最后新进程重载 EMA 与恢复一步：
+
+~~~bash
+cd /data/hq-gsced-sc/hq_gsced_sc_qm54ret4/code/media_code && git pull --ff-only
+source dubai_h100/_env.sh
+bash dubai_h100/21_e6_5_2_short.sh
+# 输出目录默认：$E6_2_BASE/e6_5_2_short_<时间戳>/
+# 完成标记：E6_5_2_DONE；核心报告：short_test_report.md / reload_report.json
+~~~
+
+正式 12K 训练本轮不自动启动；确认短测后再显式执行：
+
+~~~bash
+E6_5_2_MODE=formal E6_5_2_STOP_STEPS=12000 bash dubai_h100/21_e6_5_2_short.sh
+~~~
 
 迁移遗留（2026-12-24 已处理，记在这里备查）：
 
