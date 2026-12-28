@@ -202,7 +202,7 @@ DATA_SATA="${DATA_SATA:?请设置，例如 /data/sata/hq-gsced-sc/hq_gsced_sc_qm
 | `18_wildrgbd_convert.sh` | 23j | 登录节点 | WildRGB-D → E6-2 契约：`run`（WR_SHARDS=16 份 nohup，自带 skip-existing，只转已解压类别）/ `status` / `merge`（合并 lists/train_*.txt → train.txt，写 `_PREP_DONE`）。口径见 `finesplat/23j_prepare_wildrgbd.py` 头注释 |
 | `20_e6_5_1_eval.sh` | — | 登录节点提交 + 1 卡作业 | E6-5-1 双前向几何/颜色交叉评测：快照 140/70/90/91/71/11/12/12d + config，提交 1 卡（80G / 4 h），自动从 `paired-b4` 加 B4_8K / B4_12K 单模型参照；输出 `summary.md/json`、`acceptance/`、`figures/`、`per_scene/`、`ply/`、`timing.json`，完成标记 `E6_5_1_DUAL_FORWARD_DONE`。见下方段落 |
 | 21_e6_5_2_short.sh | — | 登录节点提交 + 8 卡作业 | E6-5-2 双前向颜色适配：preflight（step0 / 完整双路径 / 单批次对照 / 8 卡同步）→ 200 步短测（12K 调度只停 200）→ 独立重载与恢复验收；默认 short，E6_5_2_MODE=formal 为正式 12K 入口（已完成） |
-| 22_e6_5_2_eval.sh | — | 登录节点提交 + 1 卡作业 | E6-5-2 正式 36 场景选档与配对评测：143 读取 validation.jsonl 自动选档，仅评选中档/12K 末档，复用 E6-5-1 参照并硬验收几何冻结；输出 selection/paired/summary/acceptance/timing |
+| 22_e6_5_2_eval.sh | — | 登录节点提交 + 1 卡作业 | E6-5-2 正式 36 场景选档与配对评测（2026-12-28 作业 134244095 已完成）：143 读取 validation.jsonl 自动选档，仅评选中档/12K 末档，复用 E6-5-1 参照并硬验收几何冻结；输出 selection/paired/summary/acceptance/timing |
 | `22_e6_2_a4.sh` | — | 登录节点提交 + 8 卡作业 | E6-2-A4 五源深度训练：默认 short（preflight → 200 步 60K 调度 → 独立重载/200→201 恢复）；`E6_2_A4_MODE=formal` 仅在短测 acceptance + calibration 存在时提交 60K，从原 E8 50K EMA 独立启动。缺 UE 掩码/WildRGB-D 或 manifest 不通过时拒绝提交，不自动启动颜色训练 |
 | `23_e6_2_a4_eval.sh` | — | 登录节点提交 + 1 卡作业 | E6-2-A4 开发/最终评测：UE 人脸覆盖、深度、前后分向、F 逐贡献、鼻/眼/嘴/轮廓，Hypersim/WildRGB-D 与 DL3DV 遗忘；权重显式传 `A4_EVAL_CKPTS='E8_50K=...;A1_60K=...;A2_60K=...'` |
 
@@ -310,7 +310,7 @@ bash dubai_h100/20_e6_5_1_eval.sh
 
 <a id="e6-5-2"></a>
 
-**21 号 · E6-5-2 双前向颜色适配（短测/正式 12K 入口）**（[方案](../finesplat/E6_5_DUAL_FORWARD.md) §3.5/§4/§5）。从 A1 60K EMA 独立启动；G 全部冻结，共享到 refinenet1 输出，C 侧独立 output_conv1（lr 5e-6）和 192 行 SH（lr 1e-4），合计 9,634,816 可训练参数。默认提交 8 卡短测，必须先跑 preflight，再用 12K 调度只停 200 步，最后新进程重载 EMA 与恢复一步： **2026-12-28 短测已通过：作业 134243934（COMPLETED，23 分 20 秒，h100a011），输出 stage1_e6_2_r0/e6_5_2_short_20261228_120136/；正式 12K 已完成：作业 134243963（COMPLETED，02:49:41，exit 0），输出 stage1_e6_2_r0/e6_5_2_formal_20261228_125854/，开发集选中 step 8000。36 场景正式选档评测入口为 22 号。**
+**21 号 · E6-5-2 双前向颜色适配（短测/正式 12K 入口）**（[方案](../finesplat/E6_5_DUAL_FORWARD.md) §3.5/§4/§5）。从 A1 60K EMA 独立启动；G 全部冻结，共享到 refinenet1 输出，C 侧独立 output_conv1（lr 5e-6）和 192 行 SH（lr 1e-4），合计 9,634,816 可训练参数。默认提交 8 卡短测，必须先跑 preflight，再用 12K 调度只停 200 步，最后新进程重载 EMA 与恢复一步： **2026-12-28 短测已通过：作业 134243934（COMPLETED，23 分 20 秒，h100a011），输出 stage1_e6_2_r0/e6_5_2_short_20261228_120136/；正式 12K 已完成：作业 134243963（COMPLETED，02:49:41，exit 0），输出 stage1_e6_2_r0/e6_5_2_formal_20261228_125854/，开发集选中 step 8000；36 场景正式选档评测已完成：作业 134244095（COMPLETED，2 分 35 秒，h100a048），72 组几何/alpha/ED 全 0，但相对 B4_8K 的 DL3DV/Hypersim 留出仅 +0.0030/+0.0018 dB，未达 0.10 dB 建议门槛。**
 
 ~~~bash
 cd /data/hq-gsced-sc/hq_gsced_sc_qm54ret4/code/media_code && git pull --ff-only
@@ -334,6 +334,8 @@ bash dubai_h100/22_e6_5_2_eval.sh
 # 检查：selection.json / summary.md / paired.json / acceptance/geometry_freeze.md
 # 完成标记：E6_5_2_EVAL_DONE
 ~~~
+
+**22 号结果（2026-12-28，作业 134244095，COMPLETED，2 分 35 秒，h100a048）**：输出 `stage1_e6_2_r0/e6_5_2_eval_20261228_172127/`（summary / selection / paired / acceptance / per_scene / timing）。72 组冻结验收全 0，G 与同进程原始 A1 72/72 逐位；选中 step 8000，8K−B4_8K DL3DV 留出 +0.0030 dB（19/24）、Hypersim 留出 +0.0018 dB（7/12），H100 门槛 false；详见 `summary.md` / [E6_5_DUAL_FORWARD.md](../finesplat/E6_5_DUAL_FORWARD.md) §4.3。
 
 迁移遗留（2026-12-24 已处理，记在这里备查）：
 
