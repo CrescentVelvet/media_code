@@ -90,6 +90,8 @@ MIN_YUNET_SCORE = 0.50
 MIN_FACE_FRAC = 0.20
 MIN_SKIN_FRAC = 0.06
 MIN_PART_FRAC = 0.012       # 鼻/眼/嘴/眉总面积 / bbox；假脸（石头/树皮）通常接近 0
+MIN_FACE_FRAC_RELAX = 0.35  # 侧面/暗肤色 BiSeNet 常只分 skin；靠时域一致性过滤孤立假脸
+MIN_SKIN_FRAC_RELAX = 0.25
 MIN_BBOX_PX = 16
 MAX_BBOX_FRAC = 0.35        # 脸高超过画面 35% 视为异常大框（UE 这些镜头没有特写）
 TEMPORAL_RADIUS = 3         # 邻域 ±3 个抽帧
@@ -208,6 +210,15 @@ def build_masks_from_classes(cls768: np.ndarray, lm_polys: dict[str, np.ndarray]
         out.setdefault(k, reg)
     out["_subregion_source"] = np.array([sub_src], dtype=np.uint8)
     return out
+
+
+def passes_face_filter(m: dict[str, float]) -> bool:
+    """正脸按鼻/眼/嘴证据；侧面/暗肤色允许 skin+时域兜底（见 scene_annotate/temporal_support）。"""
+    if m["face_frac"] < MIN_FACE_FRAC or m["skin_frac"] < MIN_SKIN_FRAC:
+        return False
+    if m["part_frac"] >= MIN_PART_FRAC:
+        return True
+    return m["face_frac"] >= MIN_FACE_FRAC_RELAX and m["skin_frac"] >= MIN_SKIN_FRAC_RELAX
 
 
 def cell_metrics(cls512: np.ndarray, bbox512: tuple[int, int, int, int]) -> dict[str, float]:
@@ -587,8 +598,7 @@ def scene_annotate(scene_path: Path, args, models, qc_overlay_dir: Path) -> tupl
                 if c.get("reject"):
                     parsed.append(c); continue
                 m = c["metrics"]
-                c["basic_ok"] = bool(m["face_frac"] >= MIN_FACE_FRAC and m["skin_frac"] >= MIN_SKIN_FRAC
-                                     and m["part_frac"] >= MIN_PART_FRAC)
+                c["basic_ok"] = passes_face_filter(m)
                 c["score"] = 3.0 * m["face_frac"] + 6.0 * m["part_frac"] + (0.15 if c["lm_ok"] else 0.0)
                 parsed.append(c)
             good = [c for c in parsed if c.get("basic_ok")]
@@ -700,6 +710,8 @@ def scene_annotate(scene_path: Path, args, models, qc_overlay_dir: Path) -> tupl
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "params": {"min_yunet_score": MIN_YUNET_SCORE, "min_face_frac": MIN_FACE_FRAC,
                    "min_skin_frac": MIN_SKIN_FRAC, "min_part_frac": MIN_PART_FRAC,
+                   "min_face_frac_relax": MIN_FACE_FRAC_RELAX,
+                   "min_skin_frac_relax": MIN_SKIN_FRAC_RELAX,
                    "temporal_radius": TEMPORAL_RADIUS},
     }
     _write_json(scene_dir / "face_annotation.json", summary)
