@@ -68,6 +68,21 @@ def _take_uniform(scenes: list[str], n: int, rng: random.Random) -> list[str]:
     return out
 
 
+def _take_category_balanced(scenes: list[str], n: int, rng: random.Random) -> list[str]:
+    groups: dict[str, list[str]] = {}
+    for p in scenes:
+        cat = Path(p).parts[-3] if len(Path(p).parts) >= 3 else "unknown"
+        groups.setdefault(cat, []).append(p)
+    cats = sorted(groups)
+    if not cats:
+        return []
+    base, rem = divmod(n, len(cats))
+    out: list[str] = []
+    for i, cat in enumerate(cats):
+        out.extend(_take_uniform(groups[cat], base + (1 if i < rem else 0), rng))
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--a2-list", required=True)
@@ -121,7 +136,10 @@ def main() -> int:
     counts["hypersim"] += diff
     selected = []
     for k in ("hypersim", "ue", "gobjaverse", "blendedmvs", "wildrgbd", "dl3dv"):
-        selected.extend(_take_uniform(clean[k], counts[k], rng))
+        if k == "wildrgbd":
+            selected.extend(_take_category_balanced(clean[k], counts[k], rng))
+        else:
+            selected.extend(_take_uniform(clean[k], counts[k], rng))
     rng.shuffle(selected)
     out = Path(args.out_list)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -135,6 +153,9 @@ def main() -> int:
         "source_counts": {k: len(clean[k]) for k in clean}, "audit_rejected": bad,
         "wildrgbd_categories": wild_cats,
         "actual_source_counts": dict(Counter(_source_from_path(p) for p in selected)),
+        "selected_wildrgbd_categories": dict(Counter(
+            Path(p).parts[-3] for p in selected if "/wildrgbd_fs/" in p
+        )),
     }
     rp = Path(args.out_report) if args.out_report else out.with_suffix(".report.json")
     rp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
