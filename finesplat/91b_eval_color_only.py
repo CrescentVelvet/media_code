@@ -100,11 +100,12 @@ def main():
     selected = select(out)
     check_frozen(a.init, selected)
     refs = [(label, Path(path).resolve()) for label, path in (s.split("=", 1) for s in a.ref)]
-    refs.extend([("A2", a.init.resolve()), ("B3_val", selected)])
+    tag = os.getenv("B3_TAG", "B3")          # B3 = 从 A2 起；B4 = 从 A1 起，同一冻结配方
+    refs.extend([(os.getenv("B3_INIT_LABEL", "A2"), a.init.resolve()), (f"{tag}_val", selected)])
     last = sorted(out.glob("ckpt_*.pt"))[-1]
     if last != selected:
         check_frozen(a.init, last)
-        refs.append(("B3_last", last))
+        refs.append((f"{tag}_last", last))
     cases = {"DL3DV": windows(a.dl, a.n_dl, False), "Hypersim": windows(a.hs, a.n_hs, True)}
     validation = {s["scene"] for line in (out / "validation.jsonl").read_text().splitlines()
                   for s in json.loads(line)["scenes"]}
@@ -130,7 +131,7 @@ def main():
     tmp = out / "paired.json.part"
     tmp.write_text(json.dumps(results, indent=2, allow_nan=False), encoding="utf-8")
     tmp.replace(out / "paired.json")
-    print(f"🎉 B3_EVAL_DONE selected={selected.name}", flush=True)
+    print(f"🎉 {os.getenv('B3_TAG', 'B3')}_EVAL_DONE selected={selected.name}", flush=True)
 
 
 if __name__ == "__main__":

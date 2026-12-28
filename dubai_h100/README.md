@@ -271,6 +271,17 @@ tail -n 15 "$B3_OUT"/train_*.log
 
 训练日志看 `geometry_max_abs=0`、`remaining_h` 和 `B3_DONE`。输出目录含 `snapshot/`、`validation.jsonl`、`resume.pt`、`ckpt_*.pt`。默认评测作业依赖训练成功，耗时另计，完成看 `eval_*.log` 的 `B3_EVAL_DONE` 及 `paired.json`。仅训练可设 `B3_EVAL=0`。重排复用原快照和恢复文件，手动重跑入口会新建实验。
 
+**B4（从 A1 60K 起，同配方）**：同一入口加三个变量即可，输出目录与作业名自动改为 B4：
+
+```bash
+source dubai_h100/_env.sh
+export B3_INIT="$E6_2_BASE/formal_A1_8gpu_b1/ckpt_formal/ckpt_0000000000060000.pt" B3_INIT_LABEL=A1_init
+export B3_REF_EXTRA="B3_10K=$E6_2_BASE/formal_B3_color_20261227_175203/ckpt_0000000000010000.pt"
+B3_TAG=B4 B3_STEPS=12000 B3_LR=0.0001 B3_EVAL=1 bash dubai_h100/18_e6_2_b3_color.sh
+```
+
+评测完成后 DL3DV test 清单若再报缺帧，先用 17 号 `--list $DL3DV_960_TEST --apply` 剔除再只重提评测。
+
 迁移遗留（2026-12-24 已处理，记在这里备查）：
 
 - **数据文件里的旧绝对路径**：转换产物的 json（`file_path` / `depth_path` / `bg_path`）、训练清单、yaml 里写的是
