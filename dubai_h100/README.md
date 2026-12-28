@@ -321,7 +321,7 @@ nohup /data/hq-gsced-sc/hq_gsced_sc_qm54ret4/envs/twoxplat/bin/python finesplat/
 ### 3.7 原始数据集补下（2026-12-27，全部写入共享盘）
 
 迁移到共享盘后，未下完的原始数据统一补到 `$SHARE_ROOT/datasets` / `$SHARE_ROOT/dl3dv`，都在登录节点后台跑
-（`ionice -c3`，让位给训练 IO）。四个任务 12-27 17:30 起同时在跑：
+（`ionice -c3`，让位给训练 IO）。四个任务 12-27 17:30 起同时在跑；**迁移 12-27 19:54 全部结束后已拉满**（WildRGB-D 当晚下完；4K 24 路 656 MB/s、ETA ≈15 h；MVHumanNet++ 12 路；ScanNet++ 按训练集 4 块 + val/test 共 5 路并行，yml 为 `_tools/chunk_*.yml`；整机入站实测 712 MB/s）：
 
 | 数据集 | 落点 | 起法 | 12-27 起点与实测 | 预计 |
 |---|---|---|---|---|

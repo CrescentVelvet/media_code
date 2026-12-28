@@ -49,5 +49,5 @@ for i in $(seq 1 '"$WR_RETRIES"'); do
         --jobs '"$WR_JOBS"' --include "'"$WR_INCLUDE"'" && { echo "[$(date "+%F %T")] ✅ 下载完成"; exit 0; }
     echo "[$(date "+%F %T")] ⚠️ 第 $i 次中断，$((i * 30))s 后续传"; sleep $((i * 30))
 done
-echo "❌ 重试耗尽，重跑 run 续传"; exit 1' >> "$log" 2>&1 &
+echo "❌ 重试耗尽，重跑 run 续传"; exit 1' </dev/null >> "$log" 2>&1 &
 echo "   pid $!"

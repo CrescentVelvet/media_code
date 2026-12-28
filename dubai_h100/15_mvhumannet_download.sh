@@ -75,5 +75,5 @@ for i in $(seq 1 '"$MVH_RETRIES"'); do
         --max-workers '"$MVH_JOBS"' --continue-on-error && { echo "[$(date "+%F %T")] ✅ 下载完成"; exit 0; }
     echo "[$(date "+%F %T")] ⚠️ 第 $i 次中断，$((i * 30))s 后续传"; sleep $((i * 30))
 done
-echo "❌ 重试耗尽，重跑 run 续传"; exit 1' 2>&1 | sed -u -E "s/(token|Token|Signature|Credential|security-token|AccessKeyId)=[^& \"]+/\1=<TOKEN>/g" >> "$log" &
+echo "❌ 重试耗尽，重跑 run 续传"; exit 1' </dev/null 2>&1 | sed -u -E "s/(token|Token|Signature|Credential|security-token|AccessKeyId)=[^& \"]+/\1=<TOKEN>/g" >> "$log" &
 echo "   pid $!"
