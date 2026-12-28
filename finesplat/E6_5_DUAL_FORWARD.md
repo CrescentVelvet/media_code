@@ -1,13 +1,13 @@
 # E6-5 · 双前向分离几何和颜色
 
-**E6-5-2 已实现并通过 H100 200 步短测（2026-12-28，作业 134243934，COMPLETED）；正式 12K 已于 2026-12-28 启动（作业 134243963，运行中，preflight 已通过）。** 第 0/1/200 步几何全 0，step 200 self/heldout 27.1292/25.6746 dB，独立重载与 200→201 恢复验证均通过；详见 §4.3。
+**E6-5-2 已实现并通过 H100 200 步短测与正式 12K（2026-12-28，作业 134243934 / 134243963，均 COMPLETED）。** 开发集已按固定 8 场景自动选中 **step 8000**，末档 step 12000；正式 36 场景选档/配对评测入口 **143 + 22** 已实现，待 H100 执行。详见 §4.3。
 
 ## 1. 编号与路线
 
 | 正式编号 | 讨论时的称呼 | 只改变什么 | 回答的问题 | 状态 |
 |---|---|---|---|---|
 | **E6-5-1** | B6-0 | 固定已有模型，在渲染前交换 SH 颜色 | E8 的颜色能否直接用于 A1 或 A2 的几何？ | ✅ 已评测（2026-12-28）：几何/feature/hook 全 0，同源回放 108/108 逐位；A1/E8 留出 −0.10（DL3DV）/ −0.33（Hypersim），A2/E8 +1.73 / +0.50，见 §3.3 |
-| **E6-5-2** | B6-1 | 相对 E6-2-B4，额外训练颜色侧的 DPT 最后一个 3×3 卷积 | 允许颜色特征适配 A1 几何，能否超过只训颜色行？ | ✅ 200 步短测（2026-12-28，作业 134243934）：9,634,816 参数；几何/重载全 0；self/heldout 27.1292/25.6746；正式 12K 已启动（作业 134243963，运行中），见 §4.3 |
+| **E6-5-2** | B6-1 | 相对 E6-2-B4，额外训练颜色侧的 DPT 最后一个 3×3 卷积 | 允许颜色特征适配 A1 几何，能否超过只训颜色行？ | ✅ 200 步短测（134243934）+ 正式 12K（134243963）完成；9,634,816 参数；几何/重载全 0；开发集选中 8K，末档 12K；36 场景正式评测待 143/22 执行，见 §4.3 |
 | E6-5-3 | B6-2 | 颜色侧再开放 `scratch.refinenet1` | 更早的高分辨率特征融合能否改善细节？ | 条件预留 |
 | E6-5-4 | B6-3 | 颜色侧开放完整 DPT，Transformer 仍冻结 | 多尺度融合是否限制画质？ | 条件预留 |
 
@@ -190,7 +190,7 @@
 
 ## 4.3 H100 200 步短测结果（2026-12-28，作业 134243934）
 
-**范围**：8 卡 H100（h100a011）短测，作业 COMPLETED，23 分 20 秒；输出目录 <code>stage1_e6_2_r0/e6_5_2_short_20261228_120136/</code>。运行快照代码 <code>ebffc4bd…-dirty</code>，其中 141 sha256 <code>1ad97ee7…</code>、142 sha256 <code>3a7077ff…</code>；工作区 dirty 来自服务器既有未跟踪文件，实际运行脚本由 snapshot 固定。A1 60K EMA 权重 sha256 <code>258a7f87…</code>，B4 snapshot config/train/val 散列见 <code>short_test_report.md</code>。正式 12K 已于 2026-12-28 启动（作业 134243963，h100a011，运行中，preflight/step0/step1 已通过；输出 e6_5_2_formal_20261228_125854/），从 A1 60K EMA 重新开始，短测权重不继承。
+**范围**：8 卡 H100（h100a011）短测，作业 COMPLETED，23 分 20 秒；输出目录 <code>stage1_e6_2_r0/e6_5_2_short_20261228_120136/</code>。运行快照代码 <code>ebffc4bd…-dirty</code>，其中 141 sha256 <code>1ad97ee7…</code>、142 sha256 <code>3a7077ff…</code>；工作区 dirty 来自服务器既有未跟踪文件，实际运行脚本由 snapshot 固定。A1 60K EMA 权重 sha256 <code>258a7f87…</code>，B4 snapshot config/train/val 散列见 <code>short_test_report.md</code>。正式 12K 已于 2026-12-28 完成（作业 134243963，h100a011，COMPLETED，exit 0，02:49:41；输出 e6_5_2_formal_20261228_125854/），从 A1 60K EMA 重新开始，短测权重不继承。
 
 ### 可训练参数与结构隔离
 
@@ -232,7 +232,16 @@
 
 - 报告聚合步速 0.7916 s/step（含每 rank step1 的聚合口径）；按 <code>timing.json</code> 的各 rank 原始时间剔除各自 step1 重算为 **0.7832 s/step**，最慢 rank 均值 0.7862 s/step。
 - 12K 预计约 **2.61 h**（按重算均值；最慢 rank 2.62 h），峰值 allocated / reserved 37.63 / 69.92 GiB。
-- 正式训练已启动（作业 134243963，运行中）；入口：<code>E6_5_2_MODE=formal E6_5_2_STOP_STEPS=12000 bash dubai_h100/21_e6_5_2_short.sh</code>。
+- 正式 12K 已完成（作业 134243963，COMPLETED，02:49:41；实测 12K 步速 0.7972 s/step，峰值 allocated / reserved 37.63 / 69.92 GiB）；入口：<code>E6_5_2_MODE=formal E6_5_2_STOP_STEPS=12000 bash dubai_h100/21_e6_5_2_short.sh</code>。
+
+### 正式 12K 结果与开发集选档（2026-12-28，作业 134243963）
+
+**范围**：8 卡 H100（h100a011），正式 12K 作业 COMPLETED，耗时 **02:49:41**，输出 <code>stage1_e6_2_r0/e6_5_2_formal_20261228_125854/</code>。完成标记 <code>E6_5_2_TRAIN_DONE step=12000</code> / <code>E6_5_2_EVAL_DONE</code>；ckpt 200、1K、2K、4K、6K、8K、10K、12K 均已导出。
+
+- 末档 step 12000 固定 8 场景 EMA：self/heldout **27.1490 / 25.6863 dB**，perceptual **0.148223 / 0.175445**；geometry / opacity_precompute / hook / alpha / ED max_abs 全 **0**；SH max_abs vs A1 **7.31463**，heldout RGB max_abs vs A1 **0.03212**。
+- 独立重载：world=8，8 场景 metric abs diff 0、几何/hook/alpha/ED 全 0；训练后完整双路径 vs 共享路径 geometry/feature/render 全 0。恢复验证在 12000 步跳过（已到 schedule 终点），200→201 恢复已在短测中通过。
+- 开发集选档（`validation.jsonl` 固定 8 场景，`means.heldout` 逐视角 PSNR 均值；step 0 + 已导出 ckpt，平分取早档）：step 0 25.67309、200 25.67466、1K 25.67763、2K 25.68167、4K 25.67940、6K 25.68042、**8K 25.68707（选中）**、10K 25.68582、12K 25.68629；step 9000 的 validation 25.68868 更高但未导出 checkpoint，不参与选档。
+- 正式 36 场景选档/配对评测脚本已实现：[143 号](143_eval_e6_5_2.py) 自动选档并只评测选中档 + 末档，严格对齐 B4 固定窗口与 E6-5-1 per_scene 参照，复用 A1/E8_50K/A1_E8/B4_8K/B4_12K；[22 号](../dubai_h100/22_e6_5_2_eval.sh) 为单卡 H100 入口。**本轮只交付并验证评测实现，36 场景正式选档评测尚未执行。**
 
 ## 5. 如何保证几何完全不变
 
@@ -293,10 +302,12 @@
 | [finesplat/141_train_dual_forward.py](141_train_dual_forward.py) | E6-5-2 训练与 preflight：A1 双路径、共享 refinenet1、独立 C 卷积/SH 行；8 卡同步、统一裁剪、EMA、checkpoint/resume；200 步短测入口 |
 | [finesplat/142_eval_dual_forward_ckpt.py](142_eval_dual_forward_ckpt.py) | 独立重载 200 步 EMA、完整双路径对拍、几何/hook/alpha/ED 验收、resume 200→201 验证、报告生成 |
 | [dubai_h100/21_e6_5_2_short.sh](../dubai_h100/21_e6_5_2_short.sh) | 蓝区 H100 8 卡入口：默认 short = preflight → 200 步 train → 独立 eval；正式 12K 必须显式 E6_5_2_MODE=formal |
+| [finesplat/143_eval_e6_5_2.py](143_eval_e6_5_2.py) | 正式 36 场景选档与配对评测：读取 validation.jsonl 自动选档，只评测选中档/12K 末档；核对 B4 固定窗口、E6-5-1 参照与 A1 场散列，输出 selection/paired/summary/acceptance/timing |
+| [dubai_h100/22_e6_5_2_eval.sh](../dubai_h100/22_e6_5_2_eval.sh) | 蓝区 H100 单卡评测入口：快照 143/141/142/140/70/90/91/71/11/12/12d + config/train/val，默认读正式 12K 输出与 E6-5-1 参照，完成标记 E6_5_2_EVAL_DONE |
 
 复现命令（本机 WSL 单 case）：`CASES=1 OUT=/mnt/d/output/results/hisilicon_bench/e6_5_1_case1_check bash hisilicon_bench/80_batch_e6_5_1.sh`。80 号通过环境变量 `CASES` 选例，`CASES=1,2` 只跑两例，留空才是全量。每次指定新输出目录，裸位置参数 `1` 会被转交给 140 号。H100 正式运行（服务器仓根，须先有 paired 文件）：`bash dubai_h100/20_e6_5_1_eval.sh`，环境变量 `E6_5_1_DOMAINS` / `E6_5_1_OUT` / `E6_5_1_PLY_SCENES` / `E6_5_1_PLY_COMBOS` 可覆盖默认。
 
 | 编号 | 权重与输入记录 | 冻结验收 | 画质与代价 | 状态 |
 |---|---|---|---|---|
 | E6-5-1 | 三个来源 + 两个 B4 单模型参照的路径与 sha256、36 场景、10/10 窗口、代码 `ecb9f5e6…` | 216 组 0 失败：几何/feature/hook/ED/alpha max_abs 全 0，同源回放 108/108 逐位；历史 paired 840 项 abs_diff 0 | 六组分域结果与配对差见 §3.3；海思 34 例全量与覆盖分区误差拆分遗留；耗时/显存见 §3.3 | ✅ 已评测（2026-12-28，作业 134243781） |
-| E6-5-2 | 作业 134243934，H100 23m20s；snapshot 141/142 sha256 见 §4.3；A1 258a7f87… | 8 场景 step 0/1/200 几何全 0，独立新进程重载 8 场景 hash 全一致，resume 200→201 通过；完整双路径/共享路径全 0 | self/heldout 27.1292/25.6746（仅短测，不能当选中档）；2.61–2.64 h/12K，峰值 37.63 GiB；正式 12K 已启动（作业 134243963，运行中） | ✅ 200 步短测（2026-12-28） |
+| E6-5-2 | 作业 134243934（短测）+ 134243963（正式 12K）；snapshot 141/142 sha256 见 §4.3；A1 258a7f87… | 短测 8 场景几何/重载全 0；正式 12K 独立重载 8 场景 geometry/hook/alpha/ED 全 0，完整双路径/共享路径全 0 | 200 步 self/heldout 27.1292/25.6746；开发集选中 8K（25.68707），末档 12K 25.68629；12K 实测 2h50m，峰值 37.63 / 69.92 GiB；36 场景正式评测待 143/22 执行 | ✅ 训练完成（2026-12-28） |
