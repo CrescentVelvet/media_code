@@ -1,0 +1,99 @@
+# E6-2-A5：A2 60K EMA 暖启，网络不变，六源联合 RGB + 深度 + 覆盖 + 可见表面 Chamfer。
+# 数据清单与 checkpoint 路径由 24 号作业和 13b 在运行目录中生成，本文件保持机器无关。
+
+model:
+  class_name: src.commands.exp448_entry.A5TwoExpert
+  dim1: 256
+  dim2: 512
+  dim3: 1024
+  num_register_tokens: 4
+  head_dim: 64
+  inter_multi: 4
+  qk_norm: true
+  stage1_nlayer: 2
+  stage2_nlayer: 4
+  stage3_nlayer: 8
+  group_size: 2
+  patch_size: 8
+  gaussians_per_patch: 16
+  in_channels: 12
+  gaussians:
+    sh_degree: 1
+    opacity_degree: 0
+    near_plane: 0.01
+    far_plane: 1000000.0
+    scale_bias: -6.9
+    scale_max: -1.2
+    opacity_bias: -2.0
+    align_to_pixel: true
+    max_dist: 500.0
+  da_model_name: da3-giant
+  da_model_weights_path: ""
+  mvp_weights_path: ""
+
+data:
+  data_path: ""
+  input_frame_select_type: uniform
+  target_frame_select_type: random
+  target_has_input: false
+  shuffle_input_prob: 0.0
+  reverse_input_prob: 0.5
+  square_crop: true
+  scene_scale: 1.0
+  seed: 777
+  resize_h: 768
+  resize_w: 768
+  depth_mode: "on"
+  depth_erode_px: 1
+
+training:
+  use_amp: true
+  use_tf32: true
+  amp_dtype: bf16
+  api_key_path: ""
+  num_views: [10]
+  target_views: [10]
+  res_dict:
+    - [768, 768]
+  batch_size_per_gpu: [1]
+  warmup: 1000
+  weight_decay: 0.05
+  beta1: 0.9
+  beta2: 0.95
+  lr: 0.000003
+  train_steps: 60000
+  stop_steps: 60000
+  depth_loss_weight: 1.0
+  resume_ckpt: ""
+  reset_training_state: true
+  checkpoint_dir: ""
+  checkpoint_every: 2000
+  grad_accum_steps: 1
+  grad_checkpoint_every: 1
+  grad_clip_norm: 1.0
+  l2_loss_weight: 1.0
+  lpips_loss_weight: 0.0
+  perceptual_loss_weight: 0.2
+  trans_loss_weight: 0.0
+  rot_loss_weight: 0.0
+  intrinsics_loss_weight: 0.0
+  num_threads: 8
+  num_workers: 4
+  prefetch_factor: 2
+  print_every: 20
+  wandb_entity: stage1_repro
+  wandb_project: finesplat_stage1
+  wandb_group: e6_2_a5
+  wandb_exp_name: exp768_p8_gpp16_e6_2_a5
+  wandb_log_every: 50
+  a5_input_distance_weight: 1000.0
+  a5_target_depth_weight: 500.0
+  a5_target_coverage_weight: 0.4
+  a5_chamfer_weight: 200.0
+  a5_coverage_goal: 0.90
+  a5_depth_alpha_min: 0.05
+  a5_depth_smooth_beta: 0.001
+  a5_chamfer_start_step: 2000
+  a5_chamfer_ramp_end: 3000
+  a5_chamfer_grid_side: 24
+  a5_chamfer_max_normalized: 0.20

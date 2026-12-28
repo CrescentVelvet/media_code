@@ -1,0 +1,41 @@
+diff --git a/src/commands/train.py b/src/commands/train.py
+index 0000000..1111111 100644
+--- a/src/commands/train.py
++++ b/src/commands/train.py
+@@ -81,5 +81,9 @@ def build_input_target_dicts(
+     # [exp448-depth] E6 深度监督三键透传（无深度数据集不含这些键 → 行为与原版逐位相同）
+     for _k in ("input_depth", "input_depth_valid", "input_depth_scale_f"):
+         if _k in tensors:
+             input_dict[_k[len("input_"):]] = tensors[_k]
++    # [exp448-a5-target-depth] A5 needs visible target GT for depth and coverage.
++    for _k in ("target_depth", "target_depth_valid"):
++        if _k in tensors:
++            target_dict[_k[len("target_"):]] = tensors[_k]
+     return input_dict, target_dict
+@@ -157,3 +161,6 @@ def training_loop(
+             step_start_time = time.time()
+             input_dict, target_dict = build_input_target_dicts(batch_data, ddp_info.device)
++            # Optional model hook used by A5's 2K-to-3K Chamfer ramp. Other models ignore it.
++            if hasattr(model.module, "set_training_step"):
++                model.module.set_training_step(cur_step + 1)
+             model_output = forward_step(model, input_dict, target_dict, amp_context)
+diff --git a/src/datasets/dynamic_dataset.py b/src/datasets/dynamic_dataset.py
+index 0000000..2222222 100644
+--- a/src/datasets/dynamic_dataset.py
++++ b/src/datasets/dynamic_dataset.py
+@@ -305,8 +312,14 @@ class DynamicInputDataset(torch.utils.data.Dataset):
+             input_depth_m, input_depth_valid = self._load_depth_stack(
+                 [frames[i] for i in input_frame_idx], image_base_dir, target_h, target_w
+             )
++            target_depth_m, target_depth_valid = self._load_depth_stack(
++                [frames[i] for i in target_frame_idx], image_base_dir, target_h, target_w
++            )
+             _depth_extra = {
+                 "input_depth": input_depth_m * _sf,
+                 "input_depth_valid": input_depth_valid,
+                 "input_depth_scale_f": torch.full((input_depth_m.shape[0],), float(_sf)),
++                # [exp448-a5-target-depth] Target GT for visible geometry.
++                "target_depth": target_depth_m * _sf,
++                "target_depth_valid": target_depth_valid,
+             }
+         _validate_poses(target_c2ws, "target")

@@ -285,6 +285,7 @@ def main() -> int:
         # E6 GT 深度监督（2026-12-17）：12d 注册的 DepthSupervisedTwoExpert，
         # 与 KC 共存同一 ENTRY_MODULE；运行时由 14/15 号（ENTRY=depth）改写
         "src.commands.exp448_entry.DepthSupervisedTwoExpert": "GT 深度监督（E6 运行时）",
+        "src.commands.exp448_entry.A5TwoExpert": "A5 六源 RGB+深度+覆盖+Chamfer（运行时）",
     }
     c.ok(_cn in _CN_OK,
          f"class_name 是 2Xplat 路线的合法值（{_CN_OK.get(_cn, '未知')}）",
@@ -461,8 +462,9 @@ def main() -> int:
     else:
         c.ok(False, f"target_frame_select_type ∈ {{uniform, random}}",
              f"实得 {tst!r}（只允许 uniform 或 random）")
-    c.eq(_as_bool(g("data.target_has_input", "")), True,
-         "target_has_input == true（否则 target 帧被剔出候选池）")
+    _expect_tgt_has_input = _cn != "src.commands.exp448_entry.A5TwoExpert"
+    c.eq(_as_bool(g("data.target_has_input", "")), _expect_tgt_has_input,
+         "target_has_input 与路线匹配（A1/A2/A3 为 true；A5 的 RGB/几何目标均为非输入视角）")
     sc = _as_bool(g("data.square_crop", ""))
     c.eq(sc, True, "square_crop == true（否则 960×540 直接拉伸、宽高比压扁）")
 
@@ -619,15 +621,18 @@ def main() -> int:
                     import os as _os
                     with open(_first, encoding="utf-8") as _f:
                         _fr = _json.load(_f)["frames"]
+                    _base = _os.path.dirname(_first)
                     _dp = [fr.get("depth_path", "") for fr in _fr]
-                    _have = sum(1 for p in _dp if p and _os.path.isfile(p))
+                    _dpa = [p if (not p or _os.path.isabs(p)) else _os.path.normpath(_os.path.join(_base, p))
+                            for p in _dp]
+                    _have = sum(1 for p in _dpa if p and _os.path.isfile(p))
                     c.ok(_have == len(_fr) and _have > 0,
                          f"首个带深度的 json：frames 均带可读 depth_path（{_have}/{len(_fr)}）",
                          f"缺深度文件的帧在训练中 valid=0（不算 loss）；json={_first}")
                     if _have:
                         try:
                             import numpy as _np
-                            _arr = _np.load(_dp[0])
+                            _arr = _np.load(_dpa[0])
                             c.ok(_arr.ndim == 2 and _arr.shape[0] > 0 and _arr.shape[1] > 0,
                                  f"深度 npy 为单通道 2D（shape={_arr.shape}，米制）",
                                  "3D/空数组说明 81 号产物不对")
