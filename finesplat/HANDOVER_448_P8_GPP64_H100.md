@@ -76,16 +76,16 @@ side=56 / patch=8 / G=64 / 可训 1409.31M）：
 ## 1.5 ⚠️ 这条路线已经做过哪些实验（**做改进前必读，避免重复踩坑**）
 
 目标是「基于这份基线做改进训练」。**下面这些路线已经跑过并有结论**，
-请先确认你的改进点是否与之重叠（数据来源：本仓 `finesplat/ABLATION_448_P8_GPP64*.md` 系列）：
+请先确认你的改进点是否与之重叠（数据来源：本仓 [FineSplat 实验表](EXPERIMENTS.md) 的第一轮及 448² 方案）：
 
 | 编号 | 改什么 | 结论 | 出处 |
 |---|---|---|---|
-| **第一轮** | `uniform+uniform` 自重建 + lr 2e-5 + warmup 0 | 🔴 **崩盘**（峰值 40.14@6700 → 谷 4.59@17460 → 末 15.27@46280） | `ABLATION_448_P8_GPP64.md` |
-| **E3** | **random target + lr 1e-5 + warmup 2000** | ✅ **当前最好基线**，E4/E5/E6/E7 都以它为锚点 | `ABLATION_448_P8_GPP64_NEXT_ROUND.md` |
-| **E4** | 网络加深 ×3（nlayer 6/12/24 = 42 层） | 🔴 **判负归档**：比 E3 **−0.1909 dB**（704² self 34 例，t=−7.82，2/34 胜，CI 不含零）。代价：参数 **1.95×**（240.70M→470.39M）、FLOPs **1.40×**（5189.68→7290.30 G）。**「算力换不到质量」** | `ABLATION_448_P8_GPP64_DEPTH3X.md` |
-| **E5** | 级联（cascade，三段 MVP 特征级联） | ⏳ 训练中（2026-12-16：40K 已优于 E4 40K 同步数对比，具体数字【待回填】） | `ABLATION_448_P8_GPP64_CASCADE.md` |
-| **E6** | GT 深度监督（depth loss，推理零改动） | ⚠️ **E6-pure（纯 Hypersim 续训）实测 DL3DV PSNR −2.6 dB，灾难性遗忘坐实** → 已转混合臂 E6-mix | `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md` |
-| **E7** | 随机背景 + alpha_dense_loss | 方案阶段（不改模型结构，state_dict 与 E3 同构） | `ABLATION_448_P8_GPP64_ALPHA_BG.md` |
+| **第一轮** | `uniform+uniform` 自重建 + lr 2e-5 + warmup 0 | 🔴 **崩盘**（峰值 40.14@6700 → 谷 4.59@17460 → 末 15.27@46280） | `E0_2_448_P8_GPP64.md` |
+| **E3** | **random target + lr 1e-5 + warmup 2000** | ✅ **当前最好基线**，E4/E5/E6/E7 都以它为锚点 | `E1_E2_E3_TRAINING_CONTROLS.md` |
+| **E4** | 网络加深 ×3（nlayer 6/12/24 = 42 层） | 🔴 **判负归档**：比 E3 **−0.1909 dB**（704² self 34 例，t=−7.82，2/34 胜，CI 不含零）。代价：参数 **1.95×**（240.70M→470.39M）、FLOPs **1.40×**（5189.68→7290.30 G）。**「算力换不到质量」** | `E4_DEPTH3X.md` |
+| **E5** | 级联（cascade，三段 MVP 特征级联） | ⏳ 训练中（2026-12-16：40K 已优于 E4 40K 同步数对比，具体数字【待回填】） | `E5_CASCADE.md` |
+| **E6** | GT 深度监督（depth loss，推理零改动） | ⚠️ **E6-pure（纯 Hypersim 续训）实测 DL3DV PSNR −2.6 dB，灾难性遗忘坐实** → 已转混合臂 E6-mix | `E6_1_DEPTH_SUPERVISION.md` |
+| **E7** | 随机背景 + alpha_dense_loss | 方案阶段（不改模型结构，state_dict 与 E3 同构） | `E7_ALPHA_BG.md` |
 
 **三条最该记住的教训：**
 
@@ -314,7 +314,7 @@ inference:
 | **第一轮（基线 yaml）** | `uniform+uniform`（严格自重建） | `2e-5` | `0` | 🔴 **已崩盘**，见下 |
 | **E3（当前最好基线）** | **`random`** | **`1e-5`** | **`2000`** | ✅ **已跑完，效果不错，E4/E5 都以它为锚点** |
 
-**第一轮（uniform+uniform + lr 2e-5 + warmup 0）实测崩盘**（`ABLATION_448_P8_GPP64_NEXT_ROUND.md` §1）：
+**第一轮（uniform+uniform + lr 2e-5 + warmup 0）实测崩盘**（`E1_E2_E3_TRAINING_CONTROLS.md` §1）：
 
 | 指标 | 值 |
 |---|---|
@@ -354,7 +354,7 @@ training:
    **不能与第一轮的自重建曲线逐点比较**。
 2. **best ckpt 判定要换指标**：`uniform`（自重建）下用 train loss 即可；
    `random` 下 train loss 是混合口径，**best 判定须改用 eval/heldout 指标**。
-3. **评测必须 self / heldout 分开报**（`ABLATION_448_P8_GPP64.md` §2.1 明写
+3. **评测必须 self / heldout 分开报**（`E0_2_448_P8_GPP64.md` §2.1 明写
    「位姿已知 ≠ target 必须等于 context」——自重建与未输入视角重建是**两个任务**）。
 
 **其余采样键的说明：**
@@ -678,7 +678,7 @@ python -m src.commands.inference_finesplat \
    否则 `load_ckpt` 形状不匹配。
 3. **PSNR 必须说清是 self（输入视角）还是 heldout（留出视角），两个数分开报。**
    官方 `metric_utils.py` 评 target。**E3 用 random target，self/heldout 是两个不同口径**，
-   混着报等于没报。参考 `ABLATION_448_P8_GPP64.md` §2.1：
+   混着报等于没报。参考 `E0_2_448_P8_GPP64.md` §2.1：
    「位姿已知 ≠ target 必须等于 context」，自重建与未输入视角重建是**两个任务**。
 
 ---

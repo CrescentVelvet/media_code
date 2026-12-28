@@ -18,7 +18,7 @@
 #     与四源版（A / A2）分开。B 段从 A3 起跑时用 E6_2_B_FROM=A3。
 # 两段 horizon = stop = 60000（cosine 到段末归零），ckpt 每 2000 步（30 档 / 段）。
 #
-# 方案：finesplat/ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md §1.3 / §1.5 / §5
+# 方案：finesplat/E6_2_TWO_STAGE_TRAINING.md §1.3 / §1.5 / §5
 # 前置：70 号通过；本段 71 号冒烟 status=ok。
 # 必填：E6_2_STAGE、E6_2_DATA_LIST_A/B、E6_2_E3_CKPT（A 段起点；B 段默认取 A 段 ckpt_…0060000.pt）
 # 可选：E6_2_BATCH（默认取冒烟 batch）、E6_2_DEPTH_W（默认 1000）、E6_2_INIT_CKPT（覆盖起点）、

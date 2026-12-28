@@ -76,7 +76,7 @@ CONFIG=<同上 yaml> OUT_DIR=.../vis_cloud3_hisi_e6_2_a2_20k python 73d_vis_clou
 - `B005-ABLATION_768_P8_GPP16_E8-1-A1_6k\ckpt_0000000000006000.pt`（step 6000）
 - `B005-ABLATION_768_P8_GPP16_E8-1-A1_6k_4k\stage1_768b_p8g16_step_0004000_6k_4k.pt`（step 4000，从 6k 续训 → 累计 10K）
 
-实验设计见 `finesplat/ABLATION_768_P8_GPP16.md`（E8：E3 C80K 权重在 DL3DV-2K 上按
+实验设计见 `finesplat/E8_1_768_P8_GPP16.md`（E8：E3 C80K 权重在 DL3DV-2K 上按
 768²/p8/gpp16 续训；gpp 64→16 走官方均值池化转换；每视角高斯 147,456 = (768/8)²×16）。
 
 ### 权重身份与两处「文档设计值 ≠ 实际起训值」（必须记录）
@@ -241,7 +241,7 @@ E8 的起训口径（scale_bias -6.9 / opacity_bias -2.0）与设计文档不同
 
 用户诉求：拿到 E7 权重
 `D:\dataset\测试数据\前馈重建训练结果\B004-ABLATION_448_P8_GPP64_ALPHA_BG\ckpt_0000000000080000.pt`
-（见 `finesplat/ABLATION_448_P8_GPP64_ALPHA_BG.md`），复制
+（见 `finesplat/E7_ALPHA_BG.md`），复制
 `D:\ppt\20261216-海思vsFineSplat六方对比E5.pptx`，删掉 E5 cascade、换成 E7，
 其余规格不变；加一页口径页。
 

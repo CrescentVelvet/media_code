@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """mvp_pt_to_p8_op0.py — 把 `mvp.pt`（opacity SH2，9 系数）转成 opacity_degree=0（1 系数）。
 
-方案：`finesplat/ABLATION_448_P8_GPP64.md` §2.5 / §6.1 / §8.1 序 9。
+方案：`finesplat/E0_2_448_P8_GPP64.md` §2.5 / §6.1 / §8.1 序 9。
 
 ## 为什么要单独一个脚本（而不是塞在 01e 里）
 

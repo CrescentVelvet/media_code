@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 02 号：E6-2（分两段深度监督）**登录节点**准备 + 门，不占 GPU。原 canada_h100/70_e6_2_prepare.sh。
 #
-# 方案：finesplat/ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md（v3：A 段几何 60K → B 段产品域外观 60K）。
+# 方案：finesplat/E6_2_TWO_STAGE_TRAINING.md（v3：A 段几何 60K → B 段产品域外观 60K）。
 # 做四件事，可反复跑：
 #   ① 01 号：2Xplat 补丁幂等复核（含 E6 深度监督两个补丁）+ VGG19 归位 + env import 自检
 #   ② 显式核对深度补丁标记（缺了 depth_mode=on 会静默回退 off）

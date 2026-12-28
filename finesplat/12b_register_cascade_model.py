@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """12b_register_cascade_model.py —— E5 级联模型 CascadeTwoExpert 的动态注册器。
 
-方案 `finesplat/ABLATION_448_P8_GPP64_CASCADE.md` §4.2。E5（三个 MVP 特征级联，
+方案 `finesplat/E5_CASCADE.md` §4.2。E5（三个 MVP 特征级联，
 P3 注入）的训练/评测模型类：
 
   m1 = KnownCameraTwoExpert(cfg)  冻结（E3 C80K 已评定权重）

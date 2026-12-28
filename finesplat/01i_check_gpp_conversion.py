@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """01i_check_gpp_conversion.py — 续训起点门：gpp16 起点权重 → 模型加载核验。
 
-方案 ABLATION_768_P8_GPP16.md §2.2 / §2.4 #2（2026-12-19 审查后改写）。
+方案 E8_1_768_P8_GPP16.md §2.2 / §2.4 #2（2026-12-19 审查后改写）。
 背景：2Xplat 打了 exp448-loadckpt 补丁后**没有任何路径会做 64→16 转换**（构造期的调用被删，
 `load_ckpt` 只做 `load_state_dict`），shape 不匹配会直接 RuntimeError。所以 E8 的起点必须先经
 `10b_migrate_gpp64_to_gpp16.py` 离线转成 368 行头，本脚本核的就是这份**转换后**的起点：

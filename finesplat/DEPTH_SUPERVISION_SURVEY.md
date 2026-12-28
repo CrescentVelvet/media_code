@@ -135,12 +135,12 @@ L_depth = γ‖D_patch(D) − D_patch(D^e)‖² + η‖D_image(D) − D_image(D^
 
 #### D. 3D 最近邻 / 点图（PM-Loss）
 
-已在 E6-2 方案中详述（`ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md` **§1.6 并入条件 + 附录 A 实现要点**；
+已在 E6-2 方案中详述（`E6_2_TWO_STAGE_TRAINING.md` **§1.6 并入条件 + 附录 A 实现要点**；
 原 `…_DEPTH_SUPERVISION_3_CHAMFER.md` 已删除并整合）。核心数字：
 3D NN 的 Overall Med. 0.106 vs 2D 逐像素 0.114（Table 3，DTU 2-view）。
 
 > ⚠️ **引用已按 §8.2 第 6 条更新**：原文引用的 E6-3 文档已不存在（该编号 2026-12-25 已取消，
-> Chamfer 并入 E6-2-A3；现 E6-3 = 深度梯度正则，见 `ABLATION_768_P8_GPP16_DEPTH_GRAD.md`）。
+> Chamfer 并入 E6-2-A3；现 E6-3 = 深度梯度正则，见 `E6_3_DEPTH_GRAD.md`）。
 
 #### E. 渲染深度监督（与 E6 的 `dist` 监督是**两条不同路径**）
 
@@ -1128,7 +1128,7 @@ A 类里除了本文 §1 已覆盖的 PM-Loss / DepthSplat，有两个真新增�
 - **对 E6**：⚠️ 它的法线项需要「渲染法线图」，2Xplat 拿不到（§10.2）；
   但「**edge-aware** 法线一致性」（在深度不连续处降权）这个思想可以直接借 —— 见 §13.6 建议。
 
-**PaveSplat**（2611.26045，**摘要级**；本仓 `ABLATION_768_DUAL_BRANCH.md:258` 已引）
+**PaveSplat**（2611.26045，**摘要级**；本仓 `E9_DUAL_BRANCH.md:258` 已引）
 
 - 指出「**低分辨率预测、高分辨率渲染会出洞**」——这正是 E9-1 双分支（448 几何 + 768 外观）的
   诊断依据 D-a 的来源。**与深度监督无关，但与 r0 的 768 分辨率直接相关**：E6-2 r0 从 448 升到 768，
@@ -1197,7 +1197,7 @@ A 类里除了本文 §1 已覆盖的 PM-Loss / DepthSplat，有两个真新增�
 | **ReMemSplat**（2612.17335） | **流式**：token 记忆检索，2803 视角不 OOM | TartanAir 2803v 24.37 dB / 2.87M 高斯；512v 高斯数是离线 ZipSplat 的 0.44× |
 | **ZipSplat**（2606.05102，本地笔记） | scene token 绑源 patch（不是可学习 query）+ cone loss + GeoCE | DL3DV 64v **+8.40 dB**（vs 共享 DA3 骨干的 DA3），高斯数 **1/24** |
 | **QuerySplat**（2608.01186，本地笔记） | 几何/外观**双查询解耦** + VGM 先验 | DL3DV pose-free +2.30 dB |
-| 4K4World / PivotSplat / VS-Splat | 残差更新 / 粗到细 / 全局场景 token | 见 `ABLATION_768_DUAL_BRANCH.md:362-366` 表 |
+| 4K4World / PivotSplat / VS-Splat | 残差更新 / 粗到细 / 全局场景 token | 见 `E9_DUAL_BRANCH.md:362-366` 表 |
 
 **为什么这对 E6 重要（最该记住的一条）**：
 
@@ -1296,14 +1296,14 @@ C 类是从「表示端」修（合并重复）。
 ## 14. 落位：七靶子 + 业界方法 → E6-2 / E6-3 / 别的编号（2026-12-25 晚）
 
 > 峰哥问：§9.1 的七个靶子与 §13 的业界方法，哪些能用在 E6-2 方案上，是优化 E6-2 还是新开臂。
-> 本节是**决策表**，不改方案文档 `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md`。
+> 本节是**决策表**，不改方案文档 `E6_2_TWO_STAGE_TRAINING.md`。
 
 ### 14.1 先纠两个编号/时点事实
 
 | 事实 | 依据 |
 |---|---|
 | **「优化 E6-2」的窗口已关** | r0 已开跑：E6-2-A2（depth-only）60K 跑完（12-24 起、12-25 收尾），A1 冒烟 ok（0.86 s/step、36.6 GB）。模型 / loss / `DEPTH_W` / 腐蚀都不能再改。剩的可动项只有方案已写明的三件：**A3 六源配比**（等数据）、**§7.10 按源分桶 `depth_mae_m`**、**§1.6 冒烟池**（`pixel_l1` / `chamfer_3d` / `V1`）——都不是新工作 |
-| **编号已定（2026-12-25 峰哥定）** | 原「3D 最近邻 Chamfer」的 E6-3 编号**取消**，并入 **E6-2-A3**（A3 原本只改数据集、改动量太小；r0 的 A1/A2 都是 pixel L1，Chamfer 没落进去）；原 **E6-4 顺位改号 E6-3**（文档 `ABLATION_768_P8_GPP16_DEPTH_GRAD.md`） |
+| **编号已定（2026-12-25 峰哥定）** | 原「3D 最近邻 Chamfer」的 E6-3 编号**取消**，并入 **E6-2-A3**（A3 原本只改数据集、改动量太小；r0 的 A1/A2 都是 pixel L1，Chamfer 没落进去）；原 **E6-4 顺位改号 E6-3**（文档 `E6_3_DEPTH_GRAD.md`） |
 
 ### 14.2 七个靶子的落位（核心表）
 

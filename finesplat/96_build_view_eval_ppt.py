@@ -413,7 +413,7 @@ def main():
         ("E6-pure 的外推评测可以把数据域代价与几何收益分开，但该 ckpt 只在黄区，需手动执行。", 12, INK2, False),
         ("17 号 self / heldout 拆分同样待黄区执行，可进一步区分数据域偏移与自一致口径的影响。", 12, INK2, False),
     ], spacing=1.2, space_after=8)
-    footer(s, "来源：finesplat/EXPERIMENTS.md E 编号索引与 2026-12-22 条目；ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md §7；E6-2 方案文档（含 Chamfer 附录 A）；E8-1 六方 PPT（2026-12-21）。")
+    footer(s, "来源：finesplat/EXPERIMENTS.md E 编号索引与 2026-12-22 条目；E6_1_DEPTH_SUPERVISION.md §7；E6-2 方案文档（含 Chamfer 附录 A）；E8-1 六方 PPT（2026-12-21）。")
     notes(s, "这是产品定义问题，实验回答不了。两条路的实验侧动作不同：左边继续 E6-2 并以几何 KPI 验收，右边停掉 E6 并把算力给 E8。"
              "无论选哪条，温和外推那一步都值得跑，因为它决定外推结论的可信度。")
 

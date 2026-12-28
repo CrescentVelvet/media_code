@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """12d_register_depth_supervision_model.py —— E6 深度监督（GT depth supervision）的模型注册器。
 
-方案：finesplat/ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md §3。模型类 = DepthSupervisedTwoExpert
+方案：finesplat/E6_1_DEPTH_SUPERVISION.md §3。模型类 = DepthSupervisedTwoExpert
 （继承 KnownCameraTwoExpert 薄壳，E3 C80K state_dict 同构、可直接暖启）。官方仓 model.py 一行不改：
 
   · dist 暴露：不修改 predict_gaussians / GaussianField，而是在 loss 处从 xyz 反推

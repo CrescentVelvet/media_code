@@ -17,7 +17,7 @@
 即文档设计值；这批 40K 是按设计值从 E3 C80K 起训的独立一次训练，**不是** 26K 的续训——26K 谱系是
 -6.9 / -2.0，用那套 yaml 评 40K 的 case1 只有 7.2 dB）。两个 40K 臂是**同一个 ckpt**，只换位姿
 （v2 / v3_accpose）。与 B003 非同步数（E8 = E3 C80K + 768 数据 + 再训 40K），归因 caveat 见
-ABLATION_768_P8_GPP16.md §7.3。
+E8_1_768_P8_GPP16.md §7.3。
 
 用法：
   python 67_fiveway_e8_stats.py [--out /mnt/d/output/results/hisilicon_bench]

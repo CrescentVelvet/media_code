@@ -1,8 +1,8 @@
-# ABLATION_768_P8_GPP16_DEPTH_GRAD.md — E6-3：深度梯度正则（DepthSplat β 项，靶子 ②）
+# E6-3 · 深度梯度正则（DepthSplat β 项，靶子 ②）
 
 > 编号：**E6-3**（2026-12-25 改号：原 E6-3；原 E6-3「Chamfer 匹配」已取消编号并入 E6-2-A3）。
 > 变体编号相应为 **E6-3b**（深度法线 cos / edge-aware 加权）。
-> 本文档 2026-12-25 立，**方案阶段，未实现、未跑**。先读 `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md`（E6-2）
+> 本文档 2026-12-25 立，**方案阶段，未实现、未跑**。先读 `E6_2_TWO_STAGE_TRAINING.md`（E6-2）
 > 与 `DEPTH_SUPERVISION_SURVEY.md` §9.1 / §9.4 / §12。
 > 结论先行，推导在后；凡本机核算的数字标「本机核算」，凡需上机实测的标【待实测】。
 

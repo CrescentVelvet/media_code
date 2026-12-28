@@ -1,6 +1,6 @@
 # E6-2-B3 · A2 几何完全固定后，只学习颜色
 
-**B3 已完成，12K 步中选 10K。** A2 的几何保持不变，颜色部分恢复。改从 A1 起的 [B4](E6_2_B4_COLOR_ONLY_FROM_A1.md) 已完成，B1 训练中。见 [E6-2 路线图](ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md)。
+**B3 已完成，12K 步中选 10K。** A2 的几何保持不变，颜色部分恢复。改从 A1 起的 [B4](E6_2_B4_COLOR_ONLY_FROM_A1.md) 已完成，B1 训练中。见 [E6-2 路线图](E6_2_TWO_STAGE_TRAINING.md)。
 
 ## B3 相对原 B2 改了什么
 

@@ -422,6 +422,6 @@ echo
 echo "下一步："
 echo "  · 70 号评测（state_dict 与 KC 同构，零改动直接评）：DL3DV heldout + 海思 v2 34 例 self"
 echo "  · alpha histogram 工具出「向 0/1 集中」证据（方案 §5 落地清单的监控项）"
-echo "  · 数字回填 ABLATION_448_P8_GPP64_ALPHA_BG.md，标「来源：黄区手动执行」"
+echo "  · 数字回填 E7_ALPHA_BG.md，标「来源：黄区手动执行」"
 echo "  · 判据：DL3DV heldout ≥ E3 C80K 起点 −0.1dB（不劣化）+ alpha 集中（**不是** PSNR 提升）"
 echo "  · 归因 caveat：heldout 提升无法区分 alpha 机制 vs 多训通用收益（对照组见 backlog）"

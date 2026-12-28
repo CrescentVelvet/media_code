@@ -17,7 +17,7 @@
 ⚠️ **本脚本的 b004 = E7 alpha_bg**（随机背景 + alpha_dense_loss w=0.1），
    从 B003（E3 C80K）权重续训 80K。推理结构与 B003 完全相同（2/4/8 层，
    高斯数都 2,007,040），差异 = alpha 机制的微调 **+ 多训的 80K 步**，
-   两者无法分离（ABLATION_448_P8_GPP64_ALPHA_BG.md §12.3 归因 caveat）。
+   两者无法分离（E7_ALPHA_BG.md §12.3 归因 caveat）。
    **不是同步数对比**，汇报时必须带上这句。
    输出 `sixway_e7.csv` / `sixway_e7_stats.json`，**不覆盖** E5 版 / depth3x 版。
 

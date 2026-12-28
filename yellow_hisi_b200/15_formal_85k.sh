@@ -98,7 +98,7 @@ BATCH="$HISI_B200_BATCH"
 STOP_STEPS="${HISI_B200_STOP_STEPS:-85000}"
 CKPT_EVERY="${HISI_B200_CKPT_EVERY:-5000}"
 RESUME="${HISI_B200_RESUME:-0}"
-# ── 第二轮对照实验 override（2026-12-12 方案 ABLATION_448_P8_GPP64_NEXT_ROUND.md）──
+# ── 第二轮对照实验 override（2026-12-12 方案 E1_E2_E3_TRAINING_CONTROLS.md）──
 #   空 = 用基线 yaml 值，第一轮实验语义不变（可复现性保持）；
 #   显式给 = 在生成正式 yaml 时覆写对应键。三键都是「机制变量」，改值必须换新 OUT_DIR。
 LR="${HISI_B200_LR:-}"

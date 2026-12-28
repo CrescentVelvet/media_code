@@ -192,7 +192,7 @@ def fig_mechanism(out):
            "82.3% target 是新视角", 20, color=F.INK2)
 
     F.footer(d, "代码依据：patches/2xplat_stage1c_offset.patch:99-103（dist=sigmoid(depth)×max_dist=500，"
-                "xyz=dist×rayd_gs+rayo_gs）；重叠率来源 finesplat/ABLATION_448_P8_GPP64_NEXT_ROUND.md §6.4")
+                "xyz=dist×rayd_gs+rayo_gs）；重叠率来源 finesplat/E1_E2_E3_TRAINING_CONTROLS.md §6.4")
     im.save(out, optimize=True)
     log(f"  ✅ {out}")
 

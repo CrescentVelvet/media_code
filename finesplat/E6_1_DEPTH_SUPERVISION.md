@@ -1,8 +1,8 @@
-# ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md — GT 深度监督消融方案（E6）
+# E6-1 · GT 深度监督消融方案（原 E6）
 
-> 立项 2026-12-14，**原编号 E5，2026-12-15 改名 E6**：`ABLATION_448_P8_GPP64_CASCADE.md`
-> （级联架构，2026-12-15 立项）已占用 E5。承接 `ABLATION_448_P8_GPP64.md`（第一轮改线）、
-> `ABLATION_448_P8_GPP64_NEXT_ROUND.md`（E3 已闭合）。与 `ABLATION_448_P8_GPP64_DEPTH3X.md`
+> 立项 2026-12-14，**原编号 E5，2026-12-15 改名 E6**：`E5_CASCADE.md`
+> （级联架构，2026-12-15 立项）已占用 E5。承接 `E0_2_448_P8_GPP64.md`（第一轮改线）、
+> `E1_E2_E3_TRAINING_CONTROLS.md`（E3 已闭合）。与 `E4_DEPTH3X.md`
 > （E4，网络层数加深）是**并行方向**，测试有效果后合并。
 > 结论先行，推导在后。所有数字可回原文核对；不确定处标【待核实】。
 >
@@ -23,7 +23,7 @@
 
 ## 1. 背景与动机
 
-> 三代关系一页看懂（E6 → E6-1 → E6-2）见 `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md` §0。
+> 三代关系一页看懂（E6 → E6-1 → E6-2）见 `E6_2_TWO_STAGE_TRAINING.md` §0。
 
 E3（lr 1e-5 + warmup 2000 + random target，85K 全程跑完）已闭合（来源：黄区手动执行
 2026-12-14，AI 未复核机器状态）：**PSNR 不降、FLOPs = 基线 A（224²/p4/gpp4）的 21%**
@@ -34,7 +34,7 @@ E3（lr 1e-5 + warmup 2000 + random target，85K 全程跑完）已闭合（来�
 
 | 方向 | 方案文档 | 改动 | FLOPs 影响 | 状态 |
 |---|---|---|---|---|
-| **E4** 层数加深 | `ABLATION_448_P8_GPP64_DEPTH3X.md` | 6/12/24 = 42 层，从头 120K | 涨 ≈63%【推导值】仍低于 A | 方案已定，未跑 |
+| **E4** 层数加深 | `E4_DEPTH3X.md` | 6/12/24 = 42 层，从头 120K | 涨 ≈63%【推导值】仍低于 A | 方案已定，未跑 |
 | **E6** 深度监督（本文） | 本文 | 训练期 depth loss，推理零改动 | **保持 21% 不变** | 方案阶段 |
 
 **合并卖点**：E4 涨 FLOPs 换几何上限，E6 零 FLOPs 成本加几何锚——两者互补，
@@ -543,7 +543,7 @@ B. **自一致 PSNR 不奖励正确几何**：海思榜评的是输入视角自�
 C. **深度梯度挤占外观学习**（证据弱）：E6-pure 域内 PSNR 持平，说明 RGB 学习未被明显干扰。
 待补：17 号 self/heldout 两栏（heldout 掉得少 → B 占比大；两者同掉 → A 为主）。本机无 DL3DV 测试集，
 需在黄区跑 17 号（`ABC_CKPT_DIR=…/4gpu_b2_e6mix2/ckpt_formal`）或在蓝区 H100 评。
-处置：转 E6-2（降 Hypersim 占比 + 加 UE 人像 RGB 域），方案见 `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md`。
+处置：转 E6-2（降 Hypersim 占比 + 加 UE 人像 RGB 域），方案见 `E6_2_TWO_STAGE_TRAINING.md`。
 
 **外推视角评测（2026-12-22，蓝区 H100 GPU1，`finesplat/94_eval_extrapolation.py` + `canada_h100/69_extrap_eval_job.bash`；
 DL3DV 960P test 134 场景，120 可评；输入 = 轨迹前 60 帧均匀 10 帧，外推目标 = 到输入质心距离 > 1.5× 输入半径
@@ -626,7 +626,7 @@ DL3DV 上还有域代价（内插 −0.54）。外推持平不说明几何无用
 **对后续路线的含义**：若 KPI 是 10 视角内插/自一致 PSNR，深度监督的边际价值接近零，E6 的产出定位为
 「几何作为交付物」（点云、网格、编辑）；若要让几何兑现成渲染，需要厘米级几何——target 视角也要有约束
 （E6-2 附录 A 的全 GT 点云 Chamfer 或 target 渲染深度）、更高权重、更长训练让外观重新适应，且需先把域代价压下去。
-配方侧的处置（多数据集、分两段训练）见 E6-2 v3：`ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md` §1。
+配方侧的处置（多数据集、分两段训练）见 E6-2 v3：`E6_2_TWO_STAGE_TRAINING.md` §1。
 
 ---
 
@@ -817,7 +817,7 @@ DL3DV 上还有域代价（内插 −0.54）。外推持平不说明几何无用
 **B 类（点图 / Chamfer）已并入 E6-2**（2026-12-22 深夜；原独立方案 E6-3 文档已删除；
 2026-12-25 峰哥定：该编号取消，Chamfer 并入 **E6-2-A3**，原 E6-4 改号 E6-3）：
 只搬 PM-Loss 的「3D 最近邻重新匹配」，不引入点图伪真值与 Umeyama。**不单独做 120K 消融臂**——由 5K 冒烟
-（pixel L1 vs Chamfer，四项判据）决定是否直接启用，判据见 `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md`
+（pixel L1 vs Chamfer，四项判据）决定是否直接启用，判据见 `E6_2_TWO_STAGE_TRAINING.md`
 §1.6，实现要点见其附录 A。三处源码更正（无 target 视角高斯；不解决 sigmoid 低斜率区；细长物体收益相对
 单侧 1 px 现状有限）见附录 A.2。
 
@@ -965,7 +965,7 @@ MVP 同款），再过 SH、sigmoid。真实链路要乘 DC 基 **C0 = 0.28209**
 | −2.0 | **0.363** | 偏透明起步 |
 | +4.0 | **0.756** | 偏不透明起步 |
 
-⚠️ 旧文档 `ABLATION_GPP16_SH1.md` 写「sigmoid(+4)≈0.98 近不透明」**漏乘了 C0**，实际是 0.756 vs 0.363。
+⚠️ 旧文档 `E0_1_GPP16_SH1.md` 写「sigmoid(+4)≈0.98 近不透明」**漏乘了 C0**，实际是 0.756 vs 0.363。
 bias 不只是初值：它是永久偏置，网络要让某高斯透明，DC 须学出 `−logit/C0 − bias`——+4 让「透明」
 在参数空间更贵，模型整体偏向不透明。
 

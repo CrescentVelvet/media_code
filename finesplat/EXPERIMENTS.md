@@ -2,47 +2,50 @@
 
 按日期倒序。所有数字都标了口径；**没跑过的就写「未跑」，不填估计值**。
 
-> **E6-2 r0 进度（2026-12-28）**　B3、[B4](E6_2_B4_COLOR_ONLY_FROM_A1.md) 均实现严格冻结。B4 比 A1 的 DL3DV 留出只高 0.0048 dB，仍低于 E8 0.6812 dB。保留 E8 作画质基线、A1 作几何起点。B1 已有权重可独立评测。[B5 方案](E6_2_B5_COLOR_ONLY_FIXED_ARCH.md)不改结构，首组为 B5a，未训练。见 [当前路线图](ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md)。
+> **E6-2 r0 进度（2026-12-28）**　B3、[B4](E6_2_B4_COLOR_ONLY_FROM_A1.md) 均实现严格冻结。B4 比 A1 的 DL3DV 留出只高 0.0048 dB，仍低于 E8 0.6812 dB。保留 E8 作画质基线、A1 作几何起点。B1 已有权重可独立评测。[B5 方案](E6_2_B5_COLOR_ONLY_FIXED_ARCH.md)不改结构，首组为 B5a，未训练。见 [当前路线图](E6_2_TWO_STAGE_TRAINING.md)。
 >
-> **[E6-5 双前向](ABLATION_768_P8_GPP16_DUAL_FORWARD.md) 单独编号**。先做 E6-5-1 无训练换色评测，再做 E6-5-2 颜色侧 DPT 末层微调。两组均未跑，不依赖 E6-2-B5 的结果。
+> **[E6-5 双前向](E6_5_DUAL_FORWARD.md) 单独编号**。先做 E6-5-1 无训练换色评测，再做 E6-5-2 颜色侧 DPT 末层微调。两组均未跑，不依赖 E6-2-B5 的结果。
 
-## E 编号 → 方案文档索引（2026-12-22 加；文件名保持 `ABLATION_<配方>_<主题>.md`，编号只在此表与文档首行）
+## E 编号与方案文档索引
+
+文件名沿用 `E6_2_B4` 的写法，下划线对应编号中的连字符。E0-1、E0-2 是两份早期方案的归档编号。E1 至 E3 共用一份文档，E6-5、E9、E10 的子实验各按系列合卷。既有训练产物目录名保持不变。
 
 状态图例：✅ 已闭合 / 已出结论　🟦 已跑、结论待回填　🟨 方案、待跑　🟪 调研完成、待决策　⏸ 暂停（可续跑）　⬜ 预留 / 等数据，未开跑　❌ 判负归档　🔁 并入其他臂、不单独跑
 
-行序：448² / gpp64 改线（第一轮、E1–E7）→ 768² 线（E8、E9）→ 外部方案拆解（E10）。「配方 / 改动」只写做了什么，结果与下一步统一放「状态与结论」。
+按实验编号排列。点击「方案文档」列可打开对应方案，预留实验沿用所属系列的文档。
 
 | 编号 | 主题 | 配方 / 改动 | 状态与结论 | 方案文档 |
 |---|---|---|---|---|
-| 第一轮 | 448² / p8 / gpp64 改线 | MVP₁ → 2Xplat TwoExpert（KC 薄壳），448² 自重建 | ✅ 已闭合 | `ABLATION_448_P8_GPP64.md` |
-| E1 | lr 1e-5 + warmup 2000 | 只改优化参数 | ✅ 已闭合 | `ABLATION_448_P8_GPP64_NEXT_ROUND.md` |
-| E2 | target random 采样 | lr 2e-5 + warmup 2000 + random target | ✅ 已闭合；E3 跑完，C80K 最佳，为后续各臂暖启起点 | `ABLATION_448_P8_GPP64_NEXT_ROUND.md` |
-| E3 | lr 1e-5 + warmup 2000 + random target | E1 + random target | ✅ 已闭合；85K 跑完，C80K 最佳，为后续各臂暖启起点 | 同上 |
-| E4 | 网络加深 ×3（42 层） | 6 / 12 / 24 层，from scratch 120K | ❌ 判负归档（海思 B004 −0.19 dB） | `ABLATION_448_P8_GPP64_DEPTH3X.md` |
-| E5 | 三级联 CascadeTwoExpert | 3×14 层，E3 C80K + 迁移产物 + proj 随机 | ✅ 已出结论、归档（2026-12-26 回填；704² self 34 例）：E5 23.689 vs E3/B003 23.543，**+0.146 dB**（33/34 胜，CI95 [0.105, 0.188]，显著）；对海思 −0.90、对 fs448 −0.09（CI 跨零）。**未达 +0.3 dB 主判定阈值**（CASCADE §6）；heldout（17 号）与 E4 一样未评。横向：级联（E5）> 加深（E4 40K 23.352），但增益小、代价 ≈2.3× s/step【推测】，不进产品配方 | `ABLATION_448_P8_GPP64_CASCADE.md` §0 |
-| E6-1 | GT 深度监督（距离 L1，仅输入视角） | Hypersim 米制 GT，w=1000，单侧腐蚀 1 px；纯臂 → DL3DV + Hypersim 各半混合臂 | ✅ 已出结论：几何改善（target 深度 −33%），海思自一致 −1.01 dB（见 2026-12-18 / 12-22 条目） | `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md` |
-| E6-2-A1 | 四源联合训练（r0 主方案） | E8-1-A1 50K 起，768²/p8/gpp16，深度 L1 + RGB + perceptual + opacity 正则，深度样本约 71.4%，w=1000 | ✅ 已评：DL3DV 留出 25.52（−0.69 dB vs E8），Hypersim +0.22（n.s.）；留出深度 MAE −0.57 m、漂浮点 −0.11、覆盖率不变，**几何收益成立**。见 2026-12-28 B3 结果条目 | `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md` |
-| E6-2-A2 | 四源仅深度（r0 对照） | 同 A1 起点、清单、学习率，关闭 RGB、perceptual 和 opacity 正则 | ✅ 已评：输入 MAE 最低（0.556 m）但留出覆盖率 0.944 → 0.808，留出 MAE 下降不成立为改善；DL3DV 留出 16.01（−10.20 dB） | 同上 §1.5 |
-| E6-2-A3 | 六源完整配比版 A 段 + Chamfer 匹配（**合并原 E6-3**） | 数据：Hypersim 25 / UE 20 / G-Objaverse 15 / BlendedMVS 10 / WildRGB-D 10 / DL3DV 20，深度样本 80%；**匹配方式：3D 最近邻 L1-Chamfer（去掩码，邻域 + 全局候选），A 段前 2K 步保留 pixel L1**（`depth_chamfer_switch_step: 2000`）；设置同 A，OUT_DIR `formal_A3_*` | ⬜ 等数据（UE depths、WildRGB-D）；**Chamfer 未实现**（12d 无 `depth_match_mode` 代码，erosion3 补丁不存在；V1 属 B 段，见 E6-2-B1 / B2）；实现后先 200 步梯度标定 + 5K 步 pixel L1 vs Chamfer 四项判据（§1.6）决定是否启用；r0 的 A1 / A2 不含 Chamfer | 同上 §1.1 + §1.6 + 附录 A |
-| **E6-2-B1** | A1 起，保留颜色行，主干可训 | V1 开，lr 5e-6，warmup 1000，深度权重 1500，60K | 🟨 正式训练 134243610，已保存至 8K（12-28 06:26 UTC 快照），先评 4K / 8K 的画质与几何变化 | 同上 §1.3 |
-| **E6-2-B2** | A2 起，颜色行清零，主干可训 | V1 开，lr 5e-6，warmup 1000，深度权重 1500，60K | ✅ 4K → 60K 的 DL3DV 留出 21.12 → 16.86，Hypersim 17.16 → 18.40，几何也有变化 | 同上 §1.1 实况 |
+| E0-1 | 早期 gpp16 + SH1 | 224² / p4，在 1-b 基础上取消高斯降采样 | ⬜ 早期方案归档，未据此判定训练结果 | [E0_1_GPP16_SH1.md](E0_1_GPP16_SH1.md) |
+| E0-2（第一轮） | 448² / p8 / gpp64 改线 | MVP₁ → 2Xplat TwoExpert（KC 薄壳），448² 自重建 | ✅ 已闭合 | [E0_2_448_P8_GPP64.md](E0_2_448_P8_GPP64.md) |
+| E1 | lr 1e-5 + warmup 2000 | 只改优化参数 | ✅ 已闭合 | [E1_E2_E3_TRAINING_CONTROLS.md](E1_E2_E3_TRAINING_CONTROLS.md) |
+| E2 | target random 采样 | lr 2e-5 + warmup 2000 + random target | ✅ 已闭合；E3 跑完，C80K 最佳，为后续各臂暖启起点 | [E1_E2_E3_TRAINING_CONTROLS.md](E1_E2_E3_TRAINING_CONTROLS.md) |
+| E3 | lr 1e-5 + warmup 2000 + random target | E1 + random target | ✅ 已闭合；85K 跑完，C80K 最佳，为后续各臂暖启起点 | [E1_E2_E3_TRAINING_CONTROLS.md](E1_E2_E3_TRAINING_CONTROLS.md) |
+| E4 | 网络加深 ×3（42 层） | 6 / 12 / 24 层，from scratch 120K | ❌ 判负归档（海思 B004 −0.19 dB） | [E4_DEPTH3X.md](E4_DEPTH3X.md) |
+| E5 | 三级联 CascadeTwoExpert | 3×14 层，E3 C80K + 迁移产物 + proj 随机 | ✅ 已出结论、归档（2026-12-26 回填；704² self 34 例）：E5 23.689 vs E3/B003 23.543，**+0.146 dB**（33/34 胜，CI95 [0.105, 0.188]，显著）；对海思 −0.90、对 fs448 −0.09（CI 跨零）。**未达 +0.3 dB 主判定阈值**（CASCADE §6）；heldout（17 号）与 E4 一样未评。横向：级联（E5）> 加深（E4 40K 23.352），但增益小、代价 ≈2.3× s/step【推测】，不进产品配方 | [E5_CASCADE.md](E5_CASCADE.md) §0 |
+| E6-1 | GT 深度监督（距离 L1，仅输入视角） | Hypersim 米制 GT，w=1000，单侧腐蚀 1 px；纯臂 → DL3DV + Hypersim 各半混合臂 | ✅ 已出结论：几何改善（target 深度 −33%），海思自一致 −1.01 dB（见 2026-12-18 / 12-22 条目） | [E6_1_DEPTH_SUPERVISION.md](E6_1_DEPTH_SUPERVISION.md) |
+| E6-2-A1 | 四源联合训练（r0 主方案） | E8-1-A1 50K 起，768²/p8/gpp16，深度 L1 + RGB + perceptual + opacity 正则，深度样本约 71.4%，w=1000 | ✅ 已评：DL3DV 留出 25.52（−0.69 dB vs E8），Hypersim +0.22（n.s.）；留出深度 MAE −0.57 m、漂浮点 −0.11、覆盖率不变，**几何收益成立**。见 2026-12-28 B3 结果条目 | [E6_2_TWO_STAGE_TRAINING.md](E6_2_TWO_STAGE_TRAINING.md) |
+| E6-2-A2 | 四源仅深度（r0 对照） | 同 A1 起点、清单、学习率，关闭 RGB、perceptual 和 opacity 正则 | ✅ 已评：输入 MAE 最低（0.556 m）但留出覆盖率 0.944 → 0.808，留出 MAE 下降不成立为改善；DL3DV 留出 16.01（−10.20 dB） | [E6_2_TWO_STAGE_TRAINING.md](E6_2_TWO_STAGE_TRAINING.md) §1.5 |
+| E6-2-A3 | 六源完整配比版 A 段 + Chamfer 匹配（**合并原 E6-3**） | 数据：Hypersim 25 / UE 20 / G-Objaverse 15 / BlendedMVS 10 / WildRGB-D 10 / DL3DV 20，深度样本 80%；**匹配方式：3D 最近邻 L1-Chamfer（去掩码，邻域 + 全局候选），A 段前 2K 步保留 pixel L1**（`depth_chamfer_switch_step: 2000`）；设置同 A，OUT_DIR `formal_A3_*` | ⬜ 等数据（UE depths、WildRGB-D）；**Chamfer 未实现**（12d 无 `depth_match_mode` 代码，erosion3 补丁不存在；V1 属 B 段，见 E6-2-B1 / B2）；实现后先 200 步梯度标定 + 5K 步 pixel L1 vs Chamfer 四项判据（§1.6）决定是否启用；r0 的 A1 / A2 不含 Chamfer | [E6_2_TWO_STAGE_TRAINING.md](E6_2_TWO_STAGE_TRAINING.md) §1.1 + §1.6 + 附录 A |
+| **E6-2-B1** | A1 起，保留颜色行，主干可训 | V1 开，lr 5e-6，warmup 1000，深度权重 1500，60K | 🟨 正式训练 134243610，已保存至 8K（12-28 06:26 UTC 快照），先评 4K / 8K 的画质与几何变化 | [E6_2_TWO_STAGE_TRAINING.md](E6_2_TWO_STAGE_TRAINING.md) §1.3 |
+| **E6-2-B2** | A2 起，颜色行清零，主干可训 | V1 开，lr 5e-6，warmup 1000，深度权重 1500，60K | ✅ 4K → 60K 的 DL3DV 留出 21.12 → 16.86，Hypersim 17.16 → 18.40，几何也有变化 | [E6_2_TWO_STAGE_TRAINING.md](E6_2_TWO_STAGE_TRAINING.md) §1.1 实况 |
 | **E6-2-B3** | A2 起，冻结几何，保留颜色初值 | 只训 192 行 SH 颜色，lr 1e-4，12K | ✅ 选 10K。相对 A2 留出 +2.76 / +0.83 dB，但覆盖率仍为 0.808 | [结果](E6_2_B3_COLOR_ONLY.md) |
 | **E6-2-B4** | A1 起，冻结几何，保留颜色初值 | 同 B3 配方，12K | ✅ 选 8K。相对 A1 留出 +0.0048 / +0.0063 dB，几何不变，未达替换要求 | [结果](E6_2_B4_COLOR_ONLY_FROM_A1.md) |
 | E6-2-B5 | 固定 A1 几何和网络结构，调整颜色监督 | 各组从 A1 60K 独立起训。B5a 只去掉 VGG，B5b 用 MSE 和 5+5 视角，B5c 为条件对照 | ⬜ 仅方案，先 B5a，未实现、未训练 | [B5 方案](E6_2_B5_COLOR_ONLY_FIXED_ARCH.md) |
-| E6-3 | 深度梯度正则（DepthSplat β 项）—— 靶子 ②：深度连续性 / 边缘平滑 | 在 12d 的 `_add_depth_loss` 里对 `dist_map`（高斯网格）做相邻差分：`β·mean(abs(∂x dist)+abs(∂y dist))`，掩码与 L1 用**同一套**细化 valid（`valid & isfinite & >0 & <0.95·max_dist`），量纲同 ÷max_dist；β 按梯度范数标定（与 `DEPTH_W` 同款，不照搬 DepthSplat 的 20——逆深度空间不可比）；不动模型 / 光栅器 / 数据 | 🟨 方案，待跑（启动条件 = E6-2 闸门 1 通过：先有正确深度再平滑）；先 200 步标定 β → 5K 冒烟（β=0 vs β>0）→ 过则 60K | `ABLATION_768_P8_GPP16_DEPTH_GRAD.md` |
-| E6-4 | token 级深度矩监督（领导建议：像素级 → token 内均值 + 方差） | r0 配方（768² / p8 / gpp16，一个 token = 16 高斯 ↔ 64 GT 像素）上三臂对照：**R 替换**（关像素 L1，token μ / σ 的 L1，÷max_dist 绝对尺度）、**S 补充**（像素 L1 不动 + 仅边缘 token 的方差项）、对照 = E6-2-A1；可选 Rd 在 A2 depth-only 上重复 R。矩权重按梯度范数重标；GT 矩用腐蚀前 valid；E6-3 β=0。新增边缘指标：边缘带 MAE / 边缘带坏点率 / 物体侧边缘召回 | 🟨 方案，未实现（12d 加 `token_moment_loss` + 三模式 + 守卫；自检含「置换不变」用例）；6K 冒烟 ×3 ≈ 4.5 h；R 须边缘指标改善 ≥10% 且像素 MAE 不劣 5%、PSNR 不掉 0.3 dB 才成立；60K 升格以 E6-2 闸门 1 为前置 | `ABLATION_768_P8_GPP16_DEPTH_TOKEN_MOMENT.md` |
-| **E6-5-1** | 双前向，交叉组合几何与颜色 | E8、A1、A2 同源回放，再做 A1/E8、A2/E8、E8/A1（几何/颜色）。只换 SH，逐高斯核验 | 🟨 优先评测，无需训练，未跑 | [交叉评测 §3](ABLATION_768_P8_GPP16_DUAL_FORWARD.md) |
-| **E6-5-2** | 双前向，固定 A1 几何，训练颜色侧末层卷积 | A1 60K 起，共享至 refinenet1，颜色侧训练独立 output_conv1 和 192 行 SH。12K，对照 E6-2-B4 | 🟨 首个训练实验，未实现、未跑 | [训练与冻结 §4–5](ABLATION_768_P8_GPP16_DUAL_FORWARD.md) |
-| E6-5-3 | 扩大颜色侧高分辨率特征融合范围 | 在 E6-5-2 的可训范围上增加 refinenet1，独立从 A1 起 | ⬜ 条件预留 | [路线 §1](ABLATION_768_P8_GPP16_DUAL_FORWARD.md) |
-| E6-5-4 | 颜色侧完整 DPT | A1 起，颜色侧开放完整 DPT 和 SH 颜色行，Transformer 冻结 | ⬜ 条件预留 | [路线 §1](ABLATION_768_P8_GPP16_DUAL_FORWARD.md) |
-| E7 | 随机背景 + alpha_dense_loss | 训练期随机背景 + alpha 饱和先验，E3 C80K 续训 80K | ✅ 已跑并分析；六方 PPT（2026-12-21）；σ 分布见文档 §14 | `ABLATION_448_P8_GPP64_ALPHA_BG.md` |
-| E8-1-A1 | 768² / p8 / gpp16（gpp16 子实验第一臂） | E3 C80K 续训（DL3DV-2K），黄区 B200；实际 bias −2.0 / scale_bias −6.9（§12）；存档 `…_E8-1-A1_6k` / `…_E8-1-A1_6k_20k` | ✅ 已跑 6K / 26K；五方 PPT（2026-12-21）；σ 分布见 §13 | `ABLATION_768_P8_GPP16.md` |
-| E8-1-A2 | 同 E8-1-A1 结构（768² / p8 / gpp16），bias 回到设计值 | 相对 E8-1-A1 只改 `scale_bias −6.9→−5.5137`、`opacity_bias −2.0→+4.0`；蓝区 H100 单段 120K（`canada_h100/60–65`）；存档 `…_E8-1-A2_26k` / `…_E8-1-A2_40k` | ⏸ 2026-12-23 停于 50K 让卡给 E6，ckpt 完整可续（§14）。40K 已评：与 E8-1-A1 26K 同旧位姿 −0.048 dB（CI 跨零），像素 α 0.982 vs 0.999 | `ABLATION_768_P8_GPP16.md` §14 |
-| E8-2 | 768² / p8 / gpp4（位置数同 E8-1，碎片减到 1/4） | 只变 gpp，bias / scale_bias / 步数沿用 E8-1 实际口径，26K 单段；验证每位置碎片数对活高斯比例的独立作用（原设想 gpp8 因完全平方数断言不可行） | 🟨 方案，待跑 | `ABLATION_768_P8_GPP4.md` |
+| E6-3 | 深度梯度正则（DepthSplat β 项）—— 靶子 ②：深度连续性 / 边缘平滑 | 在 12d 的 `_add_depth_loss` 里对 `dist_map`（高斯网格）做相邻差分：`β·mean(abs(∂x dist)+abs(∂y dist))`，掩码与 L1 用**同一套**细化 valid（`valid & isfinite & >0 & <0.95·max_dist`），量纲同 ÷max_dist；β 按梯度范数标定（与 `DEPTH_W` 同款，不照搬 DepthSplat 的 20——逆深度空间不可比）；不动模型 / 光栅器 / 数据 | 🟨 方案，待跑（启动条件 = E6-2 闸门 1 通过：先有正确深度再平滑）；先 200 步标定 β → 5K 冒烟（β=0 vs β>0）→ 过则 60K | [E6_3_DEPTH_GRAD.md](E6_3_DEPTH_GRAD.md) |
+| E6-4 | token 级深度矩监督（领导建议：像素级 → token 内均值 + 方差） | r0 配方（768² / p8 / gpp16，一个 token = 16 高斯 ↔ 64 GT 像素）上三臂对照：**R 替换**（关像素 L1，token μ / σ 的 L1，÷max_dist 绝对尺度）、**S 补充**（像素 L1 不动 + 仅边缘 token 的方差项）、对照 = E6-2-A1；可选 Rd 在 A2 depth-only 上重复 R。矩权重按梯度范数重标；GT 矩用腐蚀前 valid；E6-3 β=0。新增边缘指标：边缘带 MAE / 边缘带坏点率 / 物体侧边缘召回 | 🟨 方案，未实现（12d 加 `token_moment_loss` + 三模式 + 守卫；自检含「置换不变」用例）；6K 冒烟 ×3 ≈ 4.5 h；R 须边缘指标改善 ≥10% 且像素 MAE 不劣 5%、PSNR 不掉 0.3 dB 才成立；60K 升格以 E6-2 闸门 1 为前置 | [E6_4_DEPTH_TOKEN_MOMENT.md](E6_4_DEPTH_TOKEN_MOMENT.md) |
+| **E6-5-1** | 双前向，交叉组合几何与颜色 | E8、A1、A2 同源回放，再做 A1/E8、A2/E8、E8/A1（几何/颜色）。只换 SH，逐高斯核验 | 🟨 优先评测，无需训练，未跑 | [交叉评测 §3](E6_5_DUAL_FORWARD.md) |
+| **E6-5-2** | 双前向，固定 A1 几何，训练颜色侧末层卷积 | A1 60K 起，共享至 refinenet1，颜色侧训练独立 output_conv1 和 192 行 SH。12K，对照 E6-2-B4 | 🟨 首个训练实验，未实现、未跑 | [训练与冻结 §4–5](E6_5_DUAL_FORWARD.md) |
+| E6-5-3 | 扩大颜色侧高分辨率特征融合范围 | 在 E6-5-2 的可训范围上增加 refinenet1，独立从 A1 起 | ⬜ 条件预留 | [路线 §1](E6_5_DUAL_FORWARD.md) |
+| E6-5-4 | 颜色侧完整 DPT | A1 起，颜色侧开放完整 DPT 和 SH 颜色行，Transformer 冻结 | ⬜ 条件预留 | [路线 §1](E6_5_DUAL_FORWARD.md) |
+| E7 | 随机背景 + alpha_dense_loss | 训练期随机背景 + alpha 饱和先验，E3 C80K 续训 80K | ✅ 已跑并分析；六方 PPT（2026-12-21）；σ 分布见文档 §14 | [E7_ALPHA_BG.md](E7_ALPHA_BG.md) |
+| E8-1-A1 | 768² / p8 / gpp16（gpp16 子实验第一臂） | E3 C80K 续训（DL3DV-2K），黄区 B200；实际 bias −2.0 / scale_bias −6.9（§12）；存档 `…_E8-1-A1_6k` / `…_E8-1-A1_6k_20k` | ✅ 已跑 6K / 26K；五方 PPT（2026-12-21）；σ 分布见 §13 | [E8_1_768_P8_GPP16.md](E8_1_768_P8_GPP16.md) |
+| E8-1-A2 | 同 E8-1-A1 结构（768² / p8 / gpp16），bias 回到设计值 | 相对 E8-1-A1 只改 `scale_bias −6.9→−5.5137`、`opacity_bias −2.0→+4.0`；蓝区 H100 单段 120K（`canada_h100/60–65`）；存档 `…_E8-1-A2_26k` / `…_E8-1-A2_40k` | ⏸ 2026-12-23 停于 50K 让卡给 E6，ckpt 完整可续（§14）。40K 已评：与 E8-1-A1 26K 同旧位姿 −0.048 dB（CI 跨零），像素 α 0.982 vs 0.999 | [E8_1_768_P8_GPP16.md](E8_1_768_P8_GPP16.md) §14 |
+| E8-2 | 768² / p8 / gpp4（位置数同 E8-1，碎片减到 1/4） | 只变 gpp，bias / scale_bias / 步数沿用 E8-1 实际口径，26K 单段；验证每位置碎片数对活高斯比例的独立作用（原设想 gpp8 因完全平方数断言不可行） | 🟨 方案，待跑 | [E8_2_768_P8_GPP4.md](E8_2_768_P8_GPP4.md) |
 | E8-3（预留） | 768² / p8 / gpp64 | 对 B003 隔离位置数、对 E8-1 隔离 gpp，一次补齐两条对照（E8-1 文档 §1.3 的 E8b） | ⬜ 预留，未立项 | — |
-| E9-1 | 768² 输出 / 448² 几何分支（p8 / gpp64，E3 C80K 冻结）+ 768² 外观分支：特征注入路线（HD-VGGT 式） | 高分辨率卷积特征按高斯源像素采样，与 detach 的 token 拼接过零初始化残差头；渲染器不动。前置诊断（尺度头 768 校准，不编号）→ E9-1；解冻 / opacity 门控为 E9-1 的触发式变体；几何分支 gpp 待 E8-2 结论 | 🟪 方案完成（含 3090 profile：E8-1 一步 ≈1.87 s / 主干激活 13.2 GB，E9-1 推算 ≈1.32 s / 4.9 GB，+VGG 缓存 ≈1.10 s；含 WorkBuddy 评审处置），待黄区 profile 与前置诊断 | `ABLATION_768_DUAL_BRANCH.md` |
-| E9-2 | 768² 输出 / 逐高斯纹理图：纹理图路线（LGTM 式） | 投影纹理 + 定制 gsplat 纹理采样；在特征注入之上文献收益仅 ΔLPIPS −0.01 | ⬜ 预留；E9-1 显示纹理仍是瓶颈且目标走向 2K+ 时立项 | 同上 §1.2 |
-| E10 | HK896-Fast v1.4（华为港研，B001-448 主干）优化点拆解与消融 | 对方仓内无分模块消融，分三层由浅入深：E10-0 评测级（4 个里程碑权重分解 + 推理期逐个关闭模块，不训练）→ E10-1 微调级（Stage B 配方 3,600 步，单变量关损失 / 蒸馏 / SRA-2）→ E10-2 重训级（Stage A 配方 40K 步，单变量关结构，按前两层结果裁剪臂）。口径沿用对方 Val-60 + 场景级配对 bootstrap，并在产品人像域复评 | 🟨 方案，未跑（权重与数据在 ModelScope 私有仓 `hkrc-spatial`，需对方授权；本机只有代码） | `ABLATION_HK896_FAST_V14.md` |
+| E9-1 | 768² 输出 / 448² 几何分支（p8 / gpp64，E3 C80K 冻结）+ 768² 外观分支：特征注入路线（HD-VGGT 式） | 高分辨率卷积特征按高斯源像素采样，与 detach 的 token 拼接过零初始化残差头；渲染器不动。前置诊断（尺度头 768 校准，不编号）→ E9-1；解冻 / opacity 门控为 E9-1 的触发式变体；几何分支 gpp 待 E8-2 结论 | 🟪 方案完成（含 3090 profile：E8-1 一步 ≈1.87 s / 主干激活 13.2 GB，E9-1 推算 ≈1.32 s / 4.9 GB，+VGG 缓存 ≈1.10 s；含 WorkBuddy 评审处置），待黄区 profile 与前置诊断 | [E9_DUAL_BRANCH.md](E9_DUAL_BRANCH.md) |
+| E9-2 | 768² 输出 / 逐高斯纹理图：纹理图路线（LGTM 式） | 投影纹理 + 定制 gsplat 纹理采样；在特征注入之上文献收益仅 ΔLPIPS −0.01 | ⬜ 预留；E9-1 显示纹理仍是瓶颈且目标走向 2K+ 时立项 | [E9_DUAL_BRANCH.md](E9_DUAL_BRANCH.md) §1.2 |
+| E10 | HK896-Fast v1.4（华为港研，B001-448 主干）优化点拆解与消融 | 对方仓内无分模块消融，分三层由浅入深：E10-0 评测级（4 个里程碑权重分解 + 推理期逐个关闭模块，不训练）→ E10-1 微调级（Stage B 配方 3,600 步，单变量关损失 / 蒸馏 / SRA-2）→ E10-2 重训级（Stage A 配方 40K 步，单变量关结构，按前两层结果裁剪臂）。口径沿用对方 Val-60 + 场景级配对 bootstrap，并在产品人像域复评 | 🟨 方案，未跑（权重与数据在 ModelScope 私有仓 `hkrc-spatial`，需对方授权；本机只有代码） | [E10_HK896_FAST_V14.md](E10_HK896_FAST_V14.md) |
 
 > 分轮（2026-12-23）：四源先行版 **r0** = E6-2-A1 / A2（Hypersim 35.7 / G-Objaverse 21.4 / BlendedMVS 14.3 / DL3DV 28.6，深度 71%，
 > `E6_2_BASE=…/stage1_e6_2_r0`），用于验证管线、几何信号和 A1/A2 差异。第二阶段已启动四支，A1 → B1 / B4，A2 → B2 / B3。
@@ -121,7 +124,7 @@ A2 的一致性改善没有转化为留出画质提升。91 号比较同一模�
 
 ## 2026-12-28 · E6-2 r0 训练复核与评测建议
 
-> 以下保留早期诊断建议。当前顺序以 [路线图](ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md) 为准。下方拆分 B2 退化原因的单变量实验留作后续选项。
+> 以下保留早期诊断建议。当前顺序以 [路线图](E6_2_TWO_STAGE_TRAINING.md) 为准。下方拆分 B2 退化原因的单变量实验留作后续选项。
 
 **优先评 A1 和 B2 早期档。** 三个作业均完成，尚无同口径留出评测证明重建质量超过起点。
 来源为蓝区 H100 只读核对 `stage1_e6_2_r0` 下的正式状态、清单、配置、训练日志及采样器，另复算本机海思逐例 JSON。
@@ -241,7 +244,7 @@ Hypersim / DL3DV 评测为准。
 E7 用 loss 推了 80K 只到 90%，E8-1 改结构 6K 步就到 76%。opacity 的杠杆在结构（位置数 × 每位置碎片数），
 不在像素级 loss。** 数据来自 34 例导出 PLY（σ = sigmoid(opacity logit)，全部高斯，34 例合并），
 文件 `hisilicon_bench/opacity_hist_{b003_vs_e7_80k,hisi,e8_vs_others}.json`，详见
-`ABLATION_448_P8_GPP64_ALPHA_BG.md` §14、`ABLATION_768_P8_GPP16.md` §13。
+`E7_ALPHA_BG.md` §14、`E8_1_768_P8_GPP16.md` §13。
 
 | | B003（E3） | E7 | E8-1 6K | E8-1 26K | 海思竞品 |
 |---|---|---|---|---|---|
@@ -451,7 +454,7 @@ FP32 PyTorch）；真机 8 段 omc 权重 FP16 / IO FP32，逐段加载→执行
 Hypersim 自身 PSNR 持平（+0.09）。几何命题成立，渲染命题不成立；按方案转 DL3DV+Hypersim 混合臂。**
 
 评测：23 号（90 号 Hypersim test 31 场景×2 窗口 + 91 号 DL3DV test 20 场景），B=E3 C80K，C=D40K。
-AI 未复核机器状态；完整表见 `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md` §7。
+AI 未复核机器状态；完整表见 `E6_1_DEPTH_SUPERVISION.md` §7。
 
 | 指标 | B | D40K |
 |---|---|---|

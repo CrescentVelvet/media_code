@@ -894,7 +894,7 @@ HF **下载**实测（2026-11-30）：单流 29.9 MB/s、4 并发合计 ~120 MB/
 
 ## 6.8 E8：768² / p8 / gpp16，E3 C80K 续训 120K（DL3DV-2K）—— 60–64 号
 
-方案：[`finesplat/ABLATION_768_P8_GPP16.md`](../finesplat/ABLATION_768_P8_GPP16.md)。与黄区 E6/E7 同一条链
+方案：[`finesplat/E8_1_768_P8_GPP16.md`](../finesplat/E8_1_768_P8_GPP16.md)。与黄区 E6/E7 同一条链
 （2Xplat + 补丁 + `finesplat/13_exp448_train.py`），只是换成 Slurm 提交。分工按 AGENTS.md：
 训练主体 / yaml 生成 / 门在 `finesplat/`，本目录只放提交薄壳。
 
@@ -1056,7 +1056,7 @@ ssh -N -L 6006:localhost:6006 加研H100服务器
 
 ## 6.9 E6-2：分两段深度监督（448² / p8 / gpp64）—— 70–73 号
 
-方案：`finesplat/ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md`（v3）。A 段 60K 多源深度学几何 →
+方案：`finesplat/E6_2_TWO_STAGE_TRAINING.md`（v3）。A 段 60K 多源深度学几何 →
 B 段 60K 产品域学外观 + 30% 深度样本（UE 15% + 锚 15%）。与黄区 E6-1 的区别：**在蓝区 H100 跑**，薄壳全部在本目录，
 不要把 `yellow_hisi_b200/14/15` 号拷过来改路径。
 

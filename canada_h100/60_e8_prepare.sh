@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 60 号：E8（768²/p8/gpp16，DL3DV-2K，E3 C80K 续训）**登录节点**准备，不占 GPU。
 #
-# 方案：finesplat/ABLATION_768_P8_GPP16.md。对应黄区 11 号里与 2Xplat 补丁相关的部分：
+# 方案：finesplat/E8_1_768_P8_GPP16.md。对应黄区 11 号里与 2Xplat 补丁相关的部分：
 #   ① 2Xplat 仓补丁幂等复核（标记全命中 = 已打过；否则 git apply --check 后再打）
 #   ② VGG19 .mat 归位到 2Xplat 仓（感知损失的相对路径读取点）
 #   ③ 训练 env（twoxplat）import 自检

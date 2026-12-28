@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """71_diag_gaussian_health.py — 阶段 0 诊断：判定 R1/R2/R3，决定第二轮跑 E1/E2/E3。
 
-方案 `finesplat/ABLATION_448_P8_GPP64_NEXT_ROUND.md` §5。诊断**不花训练钱**：
+方案 `finesplat/E1_E2_E3_TRAINING_CONTROLS.md` §5。诊断**不花训练钱**：
 用第一轮（448/p8/gpp64/10v，4gpu_b2）已有的 ckpt 时间轴 + 训练日志，判定退化机制。
 
 判定框架（先给结论，推导见方案 §5）

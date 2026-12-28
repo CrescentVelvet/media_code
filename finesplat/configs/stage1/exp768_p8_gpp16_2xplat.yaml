@@ -1,6 +1,6 @@
 # 768² / patch=8 / gpp=16 / 10 视角 —— E8：E3 C80K 续训 120K（DL3DV-2K），**2Xplat 入口**
 #
-# 方案：finesplat/ABLATION_768_P8_GPP16.md（§1.1 对照表、§2.3 scale_bias、§3 训练配方）
+# 方案：finesplat/E8_1_768_P8_GPP16.md（§1.1 对照表、§2.3 scale_bias、§3 训练配方）
 # 立项 2026-12-19。**本文件是机器无关的**，路径一律由调用方 override
 # （黄区 yellow_hisi_b200/14、15 号；蓝区 canada_h100/61–63 号）。
 # 由 exp448_p8_gpp64_2xplat.yaml 复制，只改以下各项，其余逐字一致：

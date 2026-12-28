@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """12c_register_alpha_bg_model.py —— E7 随机背景 + alpha_dense_loss 的模型注册器。
 
-方案 `finesplat/ABLATION_448_P8_GPP64_ALPHA_BG.md`（2026-12-16 立项，独立消融，
+方案 `finesplat/E7_ALPHA_BG.md`（2026-12-16 立项，独立消融，
 基座 E3 与 E5 平行）。模型类 = AlphaBgTwoExpert（继承 KnownCameraTwoExpert 薄壳，
 只改训练渲染路径：随机背景 + 返回 alphas + alpha_dense_loss）。
 

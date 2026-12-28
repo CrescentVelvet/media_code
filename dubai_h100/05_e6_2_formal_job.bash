@@ -18,7 +18,7 @@
 #   A3 段：六源版 A 段，设置与 A 相同，只是清单不同
 # 两段 horizon = stop = 60000（cosine 到段末归零），ckpt 每 2000 步。
 #
-# 方案：finesplat/ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md §1.3 / §1.5 / §5
+# 方案：finesplat/E6_2_TWO_STAGE_TRAINING.md §1.3 / §1.5 / §5
 # 前置：02 号通过；本段 04 号冒烟 status=ok。
 # 必填：E6_2_STAGE、E6_2_DATA_LIST_A/B（起点与 bias 断言来自 _env.sh）
 # 可选：E6_2_BATCH、E6_2_DEPTH_W（1000）、E6_2_INIT_CKPT（覆盖起点）、E6_2_RESUME=1（断点恢复）、E6_2_AUTO_RESUME（默认 1）

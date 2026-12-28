@@ -1,8 +1,8 @@
-# ABLATION_448_P8_GPP64_ALPHA_BG.md — E7：随机背景 + alpha_dense_loss（同事提案）
+# E7 · 随机背景 + alpha_dense_loss（同事提案）
 
 > 独立消融实验文档（2026-12-16 立项）。编号占用：E6 = DEPTH_SUPERVISION（深度监督，
-> 见 `ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md`，2026-12-17 由「深度注入」更名）；**E7 = 本文档**；E5 cascade 见
-> `ABLATION_448_P8_GPP64_CASCADE.md`，P4 等后续候选编号顺延。
+> 见 `E6_1_DEPTH_SUPERVISION.md`，2026-12-17 由「深度注入」更名）；**E7 = 本文档**；E5 cascade 见
+> `E5_CASCADE.md`，P4 等后续候选编号顺延。
 
 ## 0. 状态速查
 
@@ -620,7 +620,7 @@ E3 最高 case28 19.6%，E7 最高 case6 35.9%。
   贡献数惩罚需改 kernel，暂缓。
 - 判据：DL3DV heldout（新视角）+ ED 多视角一致性 + 海思 self，配白底续训
   对照；self PSNR 对 opacity 变化不敏感，不能再作主判据。
-- **E8 验证（2026-12-21，见 `ABLATION_768_P8_GPP16.md` §13）**：768²/p8/gpp16（位置
+- **E8 验证（2026-12-21，见 `E8_1_768_P8_GPP16.md` §13）**：768²/p8/gpp16（位置
   3,136→9,216，每位置 64→16）从 E3 C80K 续训 26K，活高斯 6%→25%（约 12 万→37 万/例），
   mean σ 0.030→0.093，海思 self 23.54→24.67（追平竞品 24.59）。结构改动做到了 loss
   推不动的事，§14.3 的「token 多、gpp 少」判断成立；剩余差距在位置密度（竞品约 20×）。

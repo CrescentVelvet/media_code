@@ -15,7 +15,7 @@
 
 **为什么单列。** [E6-2-B4](E6_2_B4_COLOR_ONLY_FROM_A1.md) 和 [E6-2-B5](E6_2_B5_COLOR_ONLY_FIXED_ARCH.md) 保持单次前向。B4 锁住 A1 几何后，DL3DV 留出从 25.5200 到 25.5248 dB，距 E8 仍差 0.6812 dB。B5 通过损失和视角采样检验现有颜色行还能学到多少。E6-5 保留原网络层、SH 阶数和高斯格式，允许几何与颜色使用不同权重，**训练和推理都改变执行路径**，需要额外存储和计算。B5 无需先跑完。
 
-本文简称 E8 = E8-1-A1 50K，A1 / A2 = E6-2-A1 / A2 60K，B4 = E6-2-B4。权重均取 EMA。完整分支见 [路线图](ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md) 与 [实验表](EXPERIMENTS.md)。
+本文简称 E8 = E8-1-A1 50K，A1 / A2 = E6-2-A1 / A2 60K，B4 = E6-2-B4。权重均取 EMA。完整分支见 [路线图](E6_2_TWO_STAGE_TRAINING.md) 与 [实验表](EXPERIMENTS.md)。
 
 ## 2. 两组实验共用的合并规则
 

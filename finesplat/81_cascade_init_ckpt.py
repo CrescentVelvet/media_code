@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """81_cascade_init_ckpt.py — E5 级联（cascade）初始 ckpt 生成器（三段部分载）。
 
-方案 `finesplat/ABLATION_448_P8_GPP64_CASCADE.md` §4.4。E5（三个 MVP 特征级联，
+方案 `finesplat/E5_CASCADE.md` §4.4。E5（三个 MVP 特征级联，
 P3 注入）的训练起点：CascadeTwoExpert 的 state_dict =
 
   m1.*   = E3 C80K 全部键（MVP₁ 冻结，已评定的好权重）

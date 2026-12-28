@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """80_depth3x_init_ckpt.py — 42 层初始 ckpt 生成器（迁移产物部分载）。
 
-方案 `finesplat/ABLATION_448_P8_GPP64_DEPTH3X.md` §3.2。E4（MVP 加深×3）的
+方案 `finesplat/E4_DEPTH3X.md` §3.2。E4（MVP 加深×3）的
 训练起点：层数 2/4/8 → 6/12/24 后旧 ckpt 形状不兼容，**不能整载**，本脚本
 产出 42 层初始 ckpt。
 

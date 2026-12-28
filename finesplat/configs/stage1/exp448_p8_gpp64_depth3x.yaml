@@ -1,8 +1,8 @@
 # 448² / patch=8 / gpp=64 / 10 视角 / **MVP 加深×3（6/12/24 = 42 层）** —— E4 消融配置
 #
-# 方案：finesplat/ABLATION_448_P8_GPP64_DEPTH3X.md（E4，立项 2026-12-14）
-# 承接：finesplat/ABLATION_448_P8_GPP64.md（第一轮改线）与
-#        finesplat/ABLATION_448_P8_GPP64_NEXT_ROUND.md（E3 已闭合）
+# 方案：finesplat/E4_DEPTH3X.md（E4，立项 2026-12-14）
+# 承接：finesplat/E0_2_448_P8_GPP64.md（第一轮改线）与
+#        finesplat/E1_E2_E3_TRAINING_CONTROLS.md（E3 已闭合）
 #
 # ============================================================================
 # 与基线 exp448_p8_gpp64_2xplat.yaml 的差异：**只有 4 处，其余逐行一致**

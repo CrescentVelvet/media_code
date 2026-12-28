@@ -1,6 +1,6 @@
 # E6-2-B4 · 从 A1 60K 起，几何严格冻结，只学习颜色
 
-**已完成，选中 8K。** 保留 A1 的几何，DL3DV 留出比 A1 高 0.0048 dB，比 E8 低 0.6812 dB。B4 通过冻结检查，未达到替换 E8 的画质要求。当前先评 B1 的已有权重，后续[B5 方案](E6_2_B5_COLOR_ONLY_FIXED_ARCH.md)保持网络结构不变。见 [路线图](ABLATION_448_P8_GPP64_DEPTH_SUPERVISION_2.md)。
+**已完成，选中 8K。** 保留 A1 的几何，DL3DV 留出比 A1 高 0.0048 dB，比 E8 低 0.6812 dB。B4 通过冻结检查，未达到替换 E8 的画质要求。当前先评 B1 的已有权重，后续[B5 方案](E6_2_B5_COLOR_ONLY_FIXED_ARCH.md)保持网络结构不变。见 [路线图](E6_2_TWO_STAGE_TRAINING.md)。
 
 ## 为什么要有 B4，与 B1 的区别
 

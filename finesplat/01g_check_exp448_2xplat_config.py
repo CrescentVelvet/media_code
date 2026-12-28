@@ -44,7 +44,7 @@ PSNR 口径可解释 —— 是**有意的历史设计**。2026-12-12 黄区诊�
 按 checklist 放宽断言 15 为「input 恒 uniform、target ∈ {uniform, random}」。
 放宽后：uniform（E1）仍断言索引等价；random（E2/E3）打警告并断言组合合法；
 其它值（kmeans/json_target 等）判失败。详见
-`finesplat/ABLATION_448_P8_GPP64_NEXT_ROUND.md` §5.3/§7。
+`finesplat/E1_E2_E3_TRAINING_CONTROLS.md` §5.3/§7。
 
 ## 断言 12 的放宽（2026-12-14 晚）
 
@@ -52,7 +52,7 @@ PSNR 口径可解释 —— 是**有意的历史设计**。2026-12-12 黄区诊�
 E4（MVP 加深×3）决定 stop=120000=train_steps=120000「跑满 horizon」：horizon 本身
 没动，lr 曲线形状不变（前 80K 与 E3 完全一致），属**有意设计** → 该硬门降级为打印
 ⚠️ 提示后放行。`stop_steps <= train_steps` 硬门保留（补丁会 raise）。
-详见 `finesplat/ABLATION_448_P8_GPP64_DEPTH3X.md` §2 步数变更记录。
+详见 `finesplat/E4_DEPTH3X.md` §2 步数变更记录。
 
 ## 用法
 
@@ -76,7 +76,7 @@ SRC_TOK = (256, 192)          # 官方 stage1_224res.pt 的 image_tokenizer.1.we
 SRC_HEAD = (92, 1024)         # 官方 stage1_224res.pt 的 gaussian_decoder.1.weight
 DST_TOK_IN = 768              # 12 × 8²
 # 期望分辨率 / gpp 由 --expect-res / --expect-gpp 给出（默认 = E3 的 448 / 64，E3–E7 行为不变）。
-# E8（768² / gpp16）用 `--expect-res 768 --expect-gpp 16`（方案 ABLATION_768_P8_GPP16.md §2.4 #1）。
+# E8（768² / gpp16）用 `--expect-res 768 --expect-gpp 16`（方案 E8_1_768_P8_GPP16.md §2.4 #1）。
 EXPECT_RES = 448
 EXPECT_GPP = 64
 EXPECT_APP_KEYS = 229         # 11 号薄壳自检的期望值

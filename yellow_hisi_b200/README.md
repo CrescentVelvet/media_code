@@ -101,7 +101,7 @@ bash 15_formal_85k.sh
 
 ## E2命令（第二轮对照实验常用命令）
 
-> 方案：`finesplat/ABLATION_448_P8_GPP64_NEXT_ROUND.md`。第一轮 4gpu_b2
+> 方案：`finesplat/E1_E2_E3_TRAINING_CONTROLS.md`。第一轮 4gpu_b2
 > （85K，lr 2e-5 / warmup 0 / ckpt 5000 / uniform target）已跑完且确认 **8K 达最小后一路上升崩盘**。
 > 第二轮改「机制变量」：lr / warmup / ckpt 频率（E1），或加 target 采样（E2/E3）。
 > **环境、数据、权重、补丁全没变 → 大部分脚本不需要重跑。**
@@ -234,7 +234,7 @@ bash 15_formal_85k.sh
 ⚠️ E3 的 train 曲线口径：~82.3% held-out 混合（见上面重叠率），与第一轮自重建
 曲线**不可逐点比**；best ckpt 判定须切 eval 指标（方案 §8 风险清单）。
 
-## E4 命令（MVP 加深×3 = 42 层，方案 ABLATION_448_P8_GPP64_DEPTH3X.md）
+## E4 命令（MVP 加深×3 = 42 层，方案 E4_DEPTH3X.md）
 
 > E3 已闭合（C80K PSNR 不降 + FLOPs 21%），E4 验证加深几何收益。
 > **变量只有层数**：其余配方与 E3 完全一致（lr 1e-5 / warmup 2000 / random / batch 4卡×2）。
@@ -296,7 +296,7 @@ ABC_STEPS=10000,40000,80000,120000 \
 bash 17_eval_abc.sh
 ```
 
-## E5 命令（三级联 CascadeTwoExpert = 3×14 层 P3 特征注入，方案 ABLATION_448_P8_GPP64_CASCADE.md）
+## E5 命令（三级联 CascadeTwoExpert = 3×14 层 P3 特征注入，方案 E5_CASCADE.md）
 
 > 🔴 E4 已判负归档（B004 −0.1909dB，未达 +0.3dB），E5 走级联路线（§3 全焊死）。
 > **新增开关 `HISI_B200_ENTRY=cascade`**：一个 env 同时驱动 13 号注册（12→12b）
@@ -357,7 +357,7 @@ ABC_STEPS=10000,40000,80000,120000 \
 bash 17_eval_abc.sh
 ```
 
-## E6 命令（Hypersim 数据转换 + 深度监督训练，方案 ABLATION_448_P8_GPP64_DEPTH_SUPERVISION.md）
+## E6 命令（Hypersim 数据转换 + 深度监督训练，方案 E6_1_DEPTH_SUPERVISION.md）
 
 > 🔵 2026-12-17：数据验收已闭环（21 号 VERDICT WARN 6/7 PASS，depth=RAY_DISTANCE，
 > 唯一 WARN=下载缺口已定性），进入转换阶段。
@@ -534,7 +534,7 @@ bash 24_vis_depth.sh 2>&1 | tee ~/e6_vis_$(date +%Y%m%d_%H%M).log
 > 训练入口复用 14/15 号薄壳（`HISI_B200_ENTRY=depth`），没有新编号脚本；模型侧 = 12d 注册器
 > （`DepthSupervisedTwoExpert`，官方 model.py 不改，dist 从 xyz 反推），数据侧 = 11 号补丁。
 
-## E7 命令（随机背景 + alpha_dense_loss，方案 ABLATION_448_P8_GPP64_ALPHA_BG.md）
+## E7 命令（随机背景 + alpha_dense_loss，方案 E7_ALPHA_BG.md）
 
 > 🔵 E5 停训于 C80K 主判定档（2026-12-16 峰哥停），E7 独占卡。基座 = **E3 C80K
 > ckpt 续训微调**（21:57 拍板，与 E5 同款策略）：`mvp_weights_path` 指向 E3 存档

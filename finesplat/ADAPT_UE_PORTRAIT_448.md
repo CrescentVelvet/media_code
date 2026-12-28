@@ -2,7 +2,7 @@
 
 > 状态：2026-12-14 **v3.1**（数据集改为**方案 A：417 组全量 + 91 组筛后 41 例**，共 **457 case / 87,354 帧**，见 §2.8）。**实验未跑，方案阶段。**
 > v3.0 完成改线（MVP/B001 → FineSplat 官方 Stage-1）；v3.1 只改**数据规模与划分**，不改配方与网络结构。
-> 承接 `finesplat/ABLATION_448_P8_GPP64.md` 与 `ABLATION_448_P8_GPP64_NEXT_ROUND.md` 的 **448²/patch=8/gpp=64/10v** 路线；主入口 `finesplat/STAGE1_EXECUTION_PLAN.md`。
+> 承接 `finesplat/E0_2_448_P8_GPP64.md` 与 `E1_E2_E3_TRAINING_CONTROLS.md` 的 **448²/patch=8/gpp=64/10v** 路线；主入口 `finesplat/STAGE1_EXECUTION_PLAN.md`。
 
 ## 实验目的（本文件唯一目标，2026-12-14 峰哥定）
 
@@ -1266,8 +1266,8 @@ B001（`finesplat_448res_hr_stage1_B001.pt`，229 键，p4/gpp4）**不再是本
 
 | 文档 | 关系 |
 |---|---|
-| [`ABLATION_448_P8_GPP64.md`](ABLATION_448_P8_GPP64.md) | **路线来源**。448²/p8/gpp64/10v 的目标布局、A/B/C 三点评测口径都来自这里；本文只替换训练数据（DL3DV → UE 人像） |
-| [`ABLATION_448_P8_GPP64_NEXT_ROUND.md`](ABLATION_448_P8_GPP64_NEXT_ROUND.md) | **收敛判据来源**。H1（优化失稳）/H2（作弊几何）的区分方法、`71_diag_gaussian_health.py` 的 R1/R2/R3 判定，直接成为本文 §1 的 C2/C3 |
+| [`E0_2_448_P8_GPP64.md`](E0_2_448_P8_GPP64.md) | **路线来源**。448²/p8/gpp64/10v 的目标布局、A/B/C 三点评测口径都来自这里；本文只替换训练数据（DL3DV → UE 人像） |
+| [`E1_E2_E3_TRAINING_CONTROLS.md`](E1_E2_E3_TRAINING_CONTROLS.md) | **收敛判据来源**。H1（优化失稳）/H2（作弊几何）的区分方法、`71_diag_gaussian_health.py` 的 R1/R2/R3 判定，直接成为本文 §1 的 C2/C3 |
 | [`STAGE1_EXECUTION_PLAN.md`](STAGE1_EXECUTION_PLAN.md) | **主入口**。1-a/1-b/1-c 三段，配方与硬约束以它为准 |
 | [`10_migrate_stage1_p4_to_p8.py`](10_migrate_stage1_p4_to_p8.py) | **起点准备**（0-e）。p4/gpp4 → p8/gpp64，只重排 2 个张量 |
 | [`11_known_camera_two_expert.py`](11_known_camera_two_expert.py) | **训练入口**。`TwoExpertModel` 薄壳 + GT 相机，彻底关 DA3 |

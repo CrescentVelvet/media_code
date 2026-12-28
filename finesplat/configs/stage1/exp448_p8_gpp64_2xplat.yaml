@@ -1,6 +1,6 @@
 # 448² / patch=8 / gpp=64 / 10 视角自重建 —— **2Xplat 入口**（FineSplat Stage-1 起点）
 #
-# 方案：finesplat/ABLATION_448_P8_GPP64.md（v4 改线后）
+# 方案：finesplat/E0_2_448_P8_GPP64.md（v4 改线后）
 # 立项 2026-12-11。**本文件是机器无关的基线**，路径一律由调用方用
 # `key=value` CLI override 传入（2Xplat `init_config` 支持，见
 # `src/utils/init_utils.py::init_config` 的 `OmegaConf.from_cli`）。
@@ -63,7 +63,7 @@
 #     都是 `opacity[..., 0] += bias`（加在 SH DC 系数上，再过 SH）。
 #     -2.0 不是另一种参数化，它就是 **1-a 阶段的值**。
 #
-# 本实验取 **1-b 的 +4.0**（依据 `ABLATION_GPP16_SH1.md:67-70` 的「取 1-b 值」）：
+# 本实验取 **1-b 的 +4.0**（依据 `E0_1_GPP16_SH1.md:67-70` 的「取 1-b 值」）：
 #   1-b 是微调阶段、起点是 1-a 训好的权重，高斯已成形，用更不透明的初始值让模型
 #   专注调外观而不是重新学透明度。
 #

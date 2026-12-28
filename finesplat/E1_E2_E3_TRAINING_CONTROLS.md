@@ -1,6 +1,6 @@
-# ABLATION_448_P8_GPP64_NEXT_ROUND.md — 下一轮对照实验方案（448/p8/gpp64/10v，2Xplat 入口）
+# E1 / E2 / E3 · 学习率、预热和目标视角采样对照（448² / p8 / gpp64 / 10v）
 
-> 立项 2026-12-12。本文件是 `finesplat/ABLATION_448_P8_GPP64.md`（v4 改线后）的**下一轮对照实验方案**，
+> 立项 2026-12-12。本文件是 `finesplat/E0_2_448_P8_GPP64.md`（v4 改线后）的**下一轮对照实验方案**，
 > 承接其 448²/patch=8/gpp=64/10v 路线与 A/B/C 评测口径；主入口文档 `finesplat/STAGE1_EXECUTION_PLAN.md`。
 > 结论先行，推导在后。所有数字可回原文核对；不确定处标【待核实】。
 

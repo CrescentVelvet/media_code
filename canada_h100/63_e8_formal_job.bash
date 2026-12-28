@@ -11,7 +11,7 @@
 
 # 63 号：E8 **正式 120K 训练**（8 卡）。E3 C80K 暖启 → 768² / p8 / gpp16 / DL3DV-2K。
 #
-# 方案：finesplat/ABLATION_768_P8_GPP16.md §3（lr 1e-5 / warmup 2000 / cosine 120K = stop）
+# 方案：finesplat/E8_1_768_P8_GPP16.md §3（lr 1e-5 / warmup 2000 / cosine 120K = stop）
 # 前置（缺一不可）：60 号准备 ✅  61 号门 ✅  62 号冒烟 status=ok ✅
 #   batch 默认取 62 号实测的 batch（E8_BATCH 可覆盖，但有效 batch 应保持 8 = E3 口径）
 #

@@ -1,6 +1,6 @@
 # 448² / patch=8 / gpp=64 / 10 视角 / **AlphaBgTwoExpert（随机背景 + alpha_dense_loss）** —— E7 消融配置
 #
-# 方案：finesplat/ABLATION_448_P8_GPP64_ALPHA_BG.md（E7，2026-12-16 立项，独立消融）
+# 方案：finesplat/E7_ALPHA_BG.md（E7，2026-12-16 立项，独立消融）
 # 基座：E3 配方（与 E5 cascade 平行）；承接 CASCADE.md §10.5 的编号分配。
 #
 # ============================================================================

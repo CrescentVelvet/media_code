@@ -4,7 +4,7 @@
 >
 > **作废原因**：2026-12-11 领导指示改从 **FineSplat 官方 Stage-1 224 权重**
 > 初始化外观分支。主线已改为「继承 FineSplat Stage-1 + 已知相机 + 448²/p8/gpp64」，
-> 见 `ABLATION_448_P8_GPP64.md`。
+> 见 `E0_2_448_P8_GPP64.md`。
 >
 > 保留本档的理由：其中对 **MVP 相关实现**的实测结论仍然有效（`mvp.pt` 只有 `ema`
 > 键、`loss_computer` 66 键的行为、`mvp_offset._expand_gaussian_head` 的能力边界等），
