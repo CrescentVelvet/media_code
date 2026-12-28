@@ -3,7 +3,7 @@
 > 🔴 **2026-12-24 账号与路径变更**：数据已整体迁到新账号，连接改走 `ssh hq_h100`（见 `dubai_h100/README.md`）。
 > 下文所有 `/data/sata/00950754/...` 读作 `/data/sata/hq-gsced-sc/hq_gsced_sc_qm54ret4/...`，
 > `/data/00950754/...` 读作 `/data/hq-gsced-sc/hq_gsced_sc_qm54ret4/...`。本文只做**数据盘点**；
-> 新脚本一律写在 `dubai_h100/`：已有 11 号（UE depths 上传）、12 号（ScanNet++ 下载）、14 号（UE 转换）、15 号（MVHumanNet++ 下载）、16 号（WildRGB-D 下载）；
+> 新脚本一律写在 `dubai_h100/`：已有 11 号（UE depths 上传）、12 号（ScanNet++ 下载）、14 号（UE 转换）、15 号（MVHumanNet++ 下载）、16 号（WildRGB-D 下载）、17 号（WildRGB-D 解压）、18 号（WildRGB-D 转换）；
 > 其余下载 / 上传脚本（13 / 52 / 57 / 66～70 / 74）尚未迁移。**各数据集下载 / 解压 / 转换进度见 §0 表与 §6f（12-24 盘点）。**
 > **下载待办见 §6f（2026-12-24 盘点）。**
 
@@ -126,7 +126,28 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 下载 | `python3 canada_h100/14_download_dl3dv.py --repo hongchi/wildrgbd --repo-type model --out …/wildrgbd/parts --jobs 4 [--include '^bottle']`（已实测清单 93 文件 3.4 TB；`--include` 过滤可用） |
 | 解压 | `68_wildrgbd_extract.sh [cat …]`：`zip -s 0`（conda-forge zip 装在 `envs/zipenv`，无需 root）合并分卷 → `unzip` → 核对 `<cat>/scenes` → 删分卷；按类别逐个处理，峰值 ≈ 类别 ×2。🔴 不能用「cat 拼接 + 清多卷标记」：Info-ZIP 分卷的中央目录偏移不是拼接后的绝对位置，清标记后仍读错（12-23 实测）；68b 在无 zip 时才退回 python |
 | 预计 | 下载 3.37 TB @ ~115 MB/s ≈ 8 h；解压 HDD 写 bound，约 10–15 h。⚠️ 与 2K 转换 / Hypersim 同盘，必须排队 |
-| 状态 | 2026-12-23：`razor`（88.8 GB）全链走通——下载 1h22m（~18 MB/s）、`zip -s 0` 合并、unzip；**全量 3.37 TB 未开始**，HF 到迪拜仅 ~27 MB/s，约 1.5–2 天，等训练对盘压力小时放 |
+| 状态 | ✅ **下载完成**（12-25：93 分卷 3.5 TB，大小全部与 HF 清单一致）；⏳ **解压中**（`dubai_h100/17_wildrgbd_extract.sh`，12-28 02:19 起 4 worker；已解压 razor）；🟦 **转换中**（`finesplat/23j` + `dubai_h100/18_wildrgbd_convert.sh`，razor 594 场景先行）。见下方「转换为 E6-2 训练格式」 |
+
+**转换为 E6-2 训练格式（2026-12-28，`finesplat/23j_prepare_wildrgbd.py` + `dubai_h100/18_wildrgbd_convert.sh`）**
+
+产物 `datasets/wildrgbd_fs/<cat>/<scene>/{opencv_cameras.json, depth/frame.XXXXX.npy}`，清单 `wildrgbd_fs/lists/{train,val}.txt`（按官方 `nvs_list.json` 划分），与 81 / 23g / 23h / 23i 同契约。
+
+| 项 | 实测 | 转换口径 |
+|---|---|---|
+| 目录（17 号解压产物） | `data/<cat>/<cat>/scenes/scene_XXX/{rgb,depth,masks}/NNNNN.png` + `cam_poses.txt` + `metadata`；类别级 `nvs_list.json` / `types.json` / `camera_eval_list.json` | scene_name = `wildrgbd__<cat>__<scene>`；RGB 写源 png 绝对路径，不复制 |
+| 画面 / 帧数 | 480×640 竖幅；每场景 355 帧（razor 594 场景） | loader 自己 cover-resize 到 768² 并中心裁；物体质心落在 (445, 530) 框内。**抽帧 stride 3**（355 → 118 帧/场景）：loader 的 (40,75) 视频窗口对应 120–225 个源帧，跨度更合理；全帧保留会让深度 npy 从 ≈1.9 TB 涨到 5.8 TB |
+| 内参 | `metadata` JSON `{fps,w:480,h:640,K}`，K 行主序；razor fx=fy=600.93、cx=240.57、cy=317.59 | 直接写入 json（逐场景读各自的 metadata） |
+| 位姿 | `cam_poses.txt` 每行「帧号 + 16 个数」 | 按 **c2w（OpenCV 手性）** 解释，写 `w2c = inv(c2w)`。判定（12-28）：用静态背景点投影到另一帧深度图算 2 cm 内点率，4 种组合穷举——OpenGL 手性两种在 15 帧后归零（排除）；c2w 比 w2c 在 4/4 场景的 (0,5) 帧对略高、主平面法 3/4 场景明显更高（scene_100：0.36 vs 0.07）。⚠️ ARKit 里程计漂移让远帧对绝对内点率只有 0.25–0.36，判据不算锐；**若 82 号 / 冒烟出现系统性几何偏差，第一个复核点就是这里** |
+| 深度 | int32 PNG，毫米，0 = 无效；是**平面 z**（按射线解释内点率 ≈0，已排除） | z → 射线距离 `dist = z·‖K⁻¹[u,v,1]‖`，float16 npy（无效 = 0），XXXXX 保留源帧号 |
+| 前景 mask | `masks/` 0/255 | valid = 前景 mask & z>0 & z<0.95·max_dist；物体只占画面 1.5–2.7%，所以每帧有效深度像素 ≈1.6%（768² 下约 9k 像素） |
+| 腐蚀 | LiDAR 原分辨率 256×192 被放大到 480×640（≈1.9×） | 远侧腐蚀 2 px（≈1 个 LiDAR 像素），在 480×640 上做（E6-2 §1.4 ②）；loader 再在训练网格上腐蚀 2 px |
+| 不做 | — | 平面拟合残差筛点、置信度 top-30% 筛选（§1.4 ④ 已否决） |
+
+**噪声审计（`23j --audit 4`，razor 4 个场景，12-28）**：前景缺深度 0.3–2.1%；相邻帧前景点投到下一帧的深度重复误差中位 **0.6–1.1%**、p90 1.8–5.0%；前景 RANSAC 平面残差中位 3–4 mm；发布包**无**逐像素置信度图。E6-2 §1.4 ④ 的「LiDAR ≈1%【待核实】」坐实，结论不变：噪声不构成瓶颈。
+
+**跑法（登录节点，CPU）**：`bash dubai_h100/18_wildrgbd_convert.sh run | status | merge`。`run` 按 `WR_SHARDS`（默认 16）分片并行、自带 `--skip-existing`，只转已解压的类别（`WR_STRIDE` / `WR_ERODE` 可调）；分片各写 `lists/train_kofn.txt`，`merge` 合并去重并写 `_PREP_DONE`。每类解压完重跑一次 `run` 即纳入。
+
+**解压侧的坑（12-28）**：① `<cat>-full.zip` 是 68 号拼接分卷的中间文件，不是类别（17 号已排除）；② SATA 坏块：`ball.z01`（4.6 GB 处）、`bottle` 分卷读失败（大小与清单一致，Errno 5）——处理：`bash dubai_h100/17_wildrgbd_extract.sh repair` 对日志里「合并失败」的类别做分卷读测试、删坏块、调 16 号补下，再重跑 `17 run`。一夜两处坏块都在 12-24/25 新写入的文件上，建议管理员查阵列。
 
 ## 6b. MVHumanNet++（GAP-Lab CUHK-SZ，多视角日常着装人体，2025）
 
@@ -208,7 +229,7 @@ SATA 盘 110 T 已用 26%，**空间不是约束**；约束是**下载链路单�
 | ① | **UE 417 转换** | ✅ 完成（12-24）：416 case / 79,728 帧 / 158 GB，清单 `datasets/ue_417_fs/lists/train.txt` | 82 号尺度验收；92 号并入 E6-2 清单（UE 尚未进当前 A2 训练清单） | — | `dubai_h100/14_ue_convert.sh status` 可复查；口径见 §3 |
 | ② | **ScanNet++** | ⏳ **下载中**：53 场景 / 51 GB（12-24 09:30，07:19 启动，≈6.7 MB/s） | 其余场景（默认包 ≈1.5 TB）；解压；23f 转换 | 按当前速度约 **2.5 天**下完；转换 CPU 任务待估 | 中断后重跑 `dubai_h100/12_scannetpp_download.ps1 Run` 续传；`Status` 看进度。日志 `scannetpp_logs/scannetpp_20261224_071911.log` |
 | ③ | **MVHumanNet++** | ⏳ **下载中**（15 号，12-24 09:45 起）：`raw/main/` 3/24 卷完成、15 卷续传中，≈100 MB/s | 其余分卷 + 合并解压；depth / normal 0.67 TB 在 main 之后起 | main 剩余 ≈870 GB ≈2.5 h；总量 1.83 TB | `bash dubai_h100/15_mvhumannet_download.sh status`；main 完成后 `MVH_SETS="depth normal" bash … run`；重跑 `run` 续传 |
-| ④ | **WildRGB-D** | ⏳ **下载中**（16 号，12-24 09:45 起）：razor 已齐，其余 45 类 91 文件 ≈3.2 TB，实测 ≈120 MB/s | 全部分卷 | 3.3 TB 压缩，ETA ≈8 h；解压后 ≈4 TB | `bash dubai_h100/16_wildrgbd_download.sh status`；下完 `bash canada_h100/68_wildrgbd_extract.sh`（需按新路径改 WR_ROOT）；E6-2 的 WildRGB-D（A 段 10%）靠它 |
+| ④ | **WildRGB-D** | ✅ 93 分卷 3.5 TB（12-25）；`ball.z01` 坏块补下中 | ⏳ 解压中（17 号，4 worker；已解压 razor，其余 45 类进行中；坏块用 `17 repair`） | 🟦 23j 已写，razor 转换中（594 场景）；每类解压完重跑 `18 run` 纳入，最后 `18 merge` | 解压后 ≈4 TB + 深度 npy ≈1.9 TB；解压 + 转换预计 1–2 天（SATA 与训练共享） | `bash dubai_h100/17_wildrgbd_extract.sh status` / `bash dubai_h100/18_wildrgbd_convert.sh status`；口径见 §6「转换为 E6-2 训练格式」 |
 
 不下的：DL3DV-ALL-4K（39.9 TiB，§7 第 5 条）、G-Objaverse 全集 6.5 TB、BlendedMVS++ / 高清 / 网格包。
 ScanNet++ 官方 test 包（`FineSplat_Datasets scannetpp/`）只在做官方协议评测时再下。
@@ -225,7 +246,7 @@ ScanNet++ 官方 test 包（`FineSplat_Datasets scannetpp/`）只在做官方协
 | 3 | `dl3dv_2k_fs_768` 最终场景数 / 失败数 / 产物总量 | 转换结束后 `ls train | wc -l`、日志末尾 fails、`du -sh` |
 | 4 | ✅ 2026-12-23 已核实：OPENCV 内参（像素单位）、4×4 w2c；深度 24-bit 打包、平面 z、1000 m 为远背景（见 §3） |
 | 5 | DL3DV-ALL-4K 何时下：2026-12-22 决定**暂缓**，等 Hypersim / WildRGB-D / BlendedMVS / G-Objaverse 落定、盘与带宽空闲时再排期（39.9 TiB；HF 要对 4K repo 单独 Agree；`14 号 --repo 4K --jobs 8` 下载 ≈4 天，预缩转换读 ~4 GB/场景 ≈2K 的 4 倍） | 排期时先 `14 号 --repo 4K --list` 核体积与 Agree 状态 |
-| 6 | WildRGB-D 分卷拼接 + python 解压是否通过 CRC | 先下最小的一个多分卷类别（如 razor）实跑 68 号 |
+| 6 | ~~WildRGB-D 分卷拼接 + python 解压是否通过 CRC~~ ✅ 已闭环（12-23 razor 实跑通过；12-28 全量解压中，坏块用 `17 repair`） | — |
 | 7 | Hypersim 全量下载耗时与总量 | 67 号跑完后看 `logs/download_*.log` 与 `du -sh` |
 | 8 | MVHumanNet++ 体积、`camera.npz` 字段约定、ModelScope 从迪拜的下载速度 | 授权后看 ModelScope 文件清单；下 1 个序列探速与读 npz |
 | 9 | BlendedMVS.zip 281 MB 与「low-res 27.5 GB」的差异；BlendedMVS++ 体积；场景目录字段 | 下一组看目录 |
