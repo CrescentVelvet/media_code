@@ -6,7 +6,7 @@
 >
 > **[E6-2-A4 人脸几何](E6_2_A4_FACE_GEOMETRY.md)** 与 A2 同从 E8-1-A1 50K EMA 起训。固定 S1/S2，五源深度训练 60K，只更新 S3（含输入适配）、DPT 和几何头。DL3DV 仅评测。冻结验证见 §3.3，图像域遗忘见 §4.5，WorkBuddy 指令见 §9。
 >
-> **[E6-5 双前向](E6_5_DUAL_FORWARD.md)** 独立推进。E6-5-1 已通过 H100 36 场景验收，直接换色未改善 A1。E6-5-2 已有实现和本地检查记录，H100 200 步短测待回填。
+> **[E6-5 双前向](E6_5_DUAL_FORWARD.md)** 独立推进。E6-5-1 已通过 H100 36 场景验收，直接换色未改善 A1。E6-5-2 已完成 H100 200 步短测（作业 134243934，几何/重载全 0；self/heldout 27.1292/25.6746），正式 12K 未启动；见 §4.3。
 
 ## E 编号与方案文档索引
 
@@ -38,7 +38,7 @@
 | E6-3 | 深度梯度正则（DepthSplat β 项）—— 靶子 ②：深度连续性 / 边缘平滑 | 在 12d 的 `_add_depth_loss` 里对 `dist_map`（高斯网格）做相邻差分：`β·mean(abs(∂x dist)+abs(∂y dist))`，掩码与 L1 用**同一套**细化 valid（`valid & isfinite & >0 & <0.95·max_dist`），量纲同 ÷max_dist；β 按梯度范数标定（与 `DEPTH_W` 同款，不照搬 DepthSplat 的 20——逆深度空间不可比）；不动模型 / 光栅器 / 数据 | 🟨 方案，待跑（启动条件 = E6-2 闸门 1 通过：先有正确深度再平滑）；先 200 步标定 β → 5K 冒烟（β=0 vs β>0）→ 过则 60K | [E6_3_DEPTH_GRAD.md](E6_3_DEPTH_GRAD.md) |
 | E6-4 | token 级深度矩监督（领导建议：像素级 → token 内均值 + 方差） | r0 配方（768² / p8 / gpp16，一个 token = 16 高斯 ↔ 64 GT 像素）上三臂对照：**R 替换**（关像素 L1，token μ / σ 的 L1，÷max_dist 绝对尺度）、**S 补充**（像素 L1 不动 + 仅边缘 token 的方差项）、对照 = E6-2-A1；可选 Rd 在 A2 depth-only 上重复 R。矩权重按梯度范数重标；GT 矩用腐蚀前 valid；E6-3 β=0。新增边缘指标：边缘带 MAE / 边缘带坏点率 / 物体侧边缘召回 | 🟨 方案，未实现（12d 加 `token_moment_loss` + 三模式 + 守卫；自检含「置换不变」用例）；6K 冒烟 ×3 ≈ 4.5 h；R 须边缘指标改善 ≥10% 且像素 MAE 不劣 5%、PSNR 不掉 0.3 dB 才成立；60K 升格以 E6-2 闸门 1 为前置 | [E6_4_DEPTH_TOKEN_MOMENT.md](E6_4_DEPTH_TOKEN_MOMENT.md) |
 | **E6-5-1** | 双前向，交叉组合几何与颜色 | E8、A1、A2 同源回放，再做 A1/E8、A2/E8、E8/A1（几何/颜色）。只换 SH，逐高斯核验 | ✅ 已评（2026-12-28）：216 组 0 失败、几何/hook/ED 全 0、同源回放 108/108 逐位、历史 paired 840 项 abs_diff 0。A1/E8 留出 25.42 / 18.86（比 A1 −0.10 / −0.33 dB，3/24、2/12 胜），A2/E8 17.74 / 13.71（+1.73 / +0.50），E8/A1 25.76 / 18.88；B4_8K 参照 25.5248 / 19.2043 与历史一致。海思 34 例全量遗留 | [交叉评测 §3.3](E6_5_DUAL_FORWARD.md) |
-| **E6-5-2** | 双前向，固定 A1 几何，训练颜色侧末层卷积 | A1 60K 起，共享至 refinenet1，颜色侧训练独立 output_conv1 和 192 行 SH。12K，对照 E6-2-B4 | 🟨 已实现并做本地检查（0d4d5fc0），H100 200 步与独立重载待回填 | [WorkBuddy 交接 §3.5](E6_5_DUAL_FORWARD.md) |
+| **E6-5-2** | 双前向，固定 A1 几何，训练颜色侧末层卷积 | A1 60K 起，共享至 refinenet1，颜色侧训练独立 output_conv1 和 192 行 SH。12K，对照 E6-2-B4 | 🟦 H100 200 步短测通过（2026-12-28，作业 134243934）：9,634,816 参数；几何/重载全 0；self/heldout 27.1292/25.6746；正式 12K 未启动 | [结果 §4.3](E6_5_DUAL_FORWARD.md) |
 | E6-5-3 | 扩大颜色侧高分辨率特征融合范围 | 在 E6-5-2 的可训范围上增加 refinenet1，独立从 A1 起 | ⬜ 条件预留 | [路线 §1](E6_5_DUAL_FORWARD.md) |
 | E6-5-4 | 颜色侧完整 DPT | A1 起，颜色侧开放完整 DPT 和 SH 颜色行，Transformer 冻结 | ⬜ 条件预留 | [路线 §1](E6_5_DUAL_FORWARD.md) |
 | E7 | 随机背景 + alpha_dense_loss | 训练期随机背景 + alpha 饱和先验，E3 C80K 续训 80K | ✅ 已跑并分析；六方 PPT（2026-12-21）；σ 分布见文档 §14 | [E7_ALPHA_BG.md](E7_ALPHA_BG.md) |
@@ -56,6 +56,18 @@
 > 编号变更（2026-12-25）：原 **E6-3（Chamfer 匹配）取消编号**，并入 E6-2-A3 备选。2026-12-28 确定首轮关闭 Chamfer。
 > 原 **E6-4（深度梯度正则）改号 E6-3**。
 > 编号复用（2026-12-26）：**E6-4 重新启用为「token 级深度矩监督」**（领导建议的替换 / 补充两臂对照），与原深度梯度正则无关。
+
+## 2026-12-28 · E6-5-2 双前向颜色适配 200 步 H100 短测
+
+**来源：蓝区 H100 作业 134243934（COMPLETED，23 分 20 秒，h100a011），输出目录 stage1_e6_2_r0/e6_5_2_short_20261228_120136/。** 快照代码版本 ebffc4bd…-dirty（dirty 来自服务器既有未跟踪文件；141/142 snapshot sha256 分别为 1ad97ee7… / 3a7077ff…），A1 60K EMA sha256 258a7f87…，200 步 EMA checkpoint sha256 516b2b52…。
+
+- **配方与参数**：G 全部冻结，共享到 dpt_head.scratch.refinenet1 输出；C 独立 output_conv1（9,438,208 参数，lr 5e-6）和 192 行 SH（196,608，lr 1e-4），合计 **9,634,816** 可训练参数；损失为合并渲染 MSE + 0.2×VGG，深度关闭；沿用 B4 10 输入/10 目标与清单。200 步短测使用 12K 调度（warmup 300 → cosine 12000），step 200 lr = 3.33e-6 / 6.67e-5。
+- **preflight（8 卡）**：8 场景 step 0 的几何、渲染器实际输入、RGB alpha、期望深度/深度 alpha max_abs 全为 0；完整双模型 vs A1 的 geometry/feature/render 全 0；G/C refinenet1 共享输出 max_abs 0。B4 仅颜色行控制组 vs 双路径冻结卷积的 loss diff 0、rows grad norm diff 0、rows update l2 diff 6.07e-12（颜色行 grad tensor hash 不同，数值等价，记录为图布局/累加顺序差异）。开放卷积 preflight conv/rows grad norm = 0.018589 / 0.394931。preflight step1 与训练 step1/2/200 的 8 卡 post-sync grad hash、step 后 param hash 均唯一；clip_scale 全为 1.0（未触发裁剪）。
+- **第 0 / 1 / 200 步画质（8 场景 EMA）**：self/heldout PSNR = 27.1272/25.6731 → 27.1272/25.6731 → 27.1292/25.6746；perceptual = 0.148619/0.175688 → 0.148619/0.175688 → 0.148614/0.175673；step 200 SH max_abs 0.114431、heldout RGB max_abs 0.006014、geometry max_abs **0**。
+- **两组梯度与更新**：step1 conv/rows grad norm 0.005598/0.078866，update l2 4.6428e-5/1.4559e-4；step200 conv/rows grad norm 0.007538/0.138568，update l2 1.7490e-3/4.6615e-3；两组均非零。
+- **保存、重载、恢复**：保存 ckpt_1、ckpt_200、resume.pt；新进程 8 卡重载 200 步 EMA，8 场景 metric abs diff 0、几何/hook/alpha/ED max_abs 0、每场景 8 个张量 hash 全一致；完整 C 模型 vs 共享路径 geometry/feature/render 全 0；resume 200→201 Adam step [200,200,200]→[201,201,201]，conv/rows grad norm 0.015177/0.283133，几何 0。
+- **耗时/显存**：报告聚合步速 0.7916 s/step；按 timing.json 各 rank 剔除自身 step1 重算 0.7832 s/step（最慢 rank 0.7862），12K 预计约 **2.61 h**（最慢 2.62 h）；峰值 allocated/reserved 37.63 / 69.92 GiB。
+- **状态**：短测仅用于验证实现，不作为与 B4 的画质结论；正式 12K 尚未启动，后续从 A1 60K EMA 重新开始。正式命令：E6_5_2_MODE=formal E6_5_2_STOP_STEPS=12000 bash dubai_h100/21_e6_5_2_short.sh。
 
 ## 2026-12-28 · E6-2-A4 立项与 A3 分工
 

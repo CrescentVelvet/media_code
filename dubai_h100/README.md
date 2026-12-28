@@ -307,7 +307,7 @@ bash dubai_h100/20_e6_5_1_eval.sh
 
 <a id="e6-5-2"></a>
 
-**21 号 · E6-5-2 双前向颜色适配（代码已实现，短测入口）**（[方案](../finesplat/E6_5_DUAL_FORWARD.md) §3.5/§4/§5）。从 A1 60K EMA 独立启动；G 全部冻结，共享到 refinenet1 输出，C 侧独立 output_conv1（lr 5e-6）和 192 行 SH（lr 1e-4），合计 9,634,816 可训练参数。默认提交 8 卡短测，必须先跑 preflight，再用 12K 调度只停 200 步，最后新进程重载 EMA 与恢复一步：
+**21 号 · E6-5-2 双前向颜色适配（代码已实现，短测入口）**（[方案](../finesplat/E6_5_DUAL_FORWARD.md) §3.5/§4/§5）。从 A1 60K EMA 独立启动；G 全部冻结，共享到 refinenet1 输出，C 侧独立 output_conv1（lr 5e-6）和 192 行 SH（lr 1e-4），合计 9,634,816 可训练参数。默认提交 8 卡短测，必须先跑 preflight，再用 12K 调度只停 200 步，最后新进程重载 EMA 与恢复一步： **2026-12-28 短测已通过：作业 134243934（COMPLETED，23 分 20 秒，h100a011），输出 stage1_e6_2_r0/e6_5_2_short_20261228_120136/，报告 short_test_report.md / reload_report.json；正式 12K 尚未启动。**
 
 ~~~bash
 cd /data/hq-gsced-sc/hq_gsced_sc_qm54ret4/code/media_code && git pull --ff-only

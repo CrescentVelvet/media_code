@@ -1,13 +1,13 @@
 # E6-5 · 双前向分离几何和颜色
 
-**E6-5-2 已有[训练实现](141_train_dual_forward.py)和[独立重载验收](142_eval_dual_forward_ckpt.py)（0d4d5fc0），下一步按 §3.5 核对 H100 200 步短测。** 本地检查不能代替正式短测。E6-5-1 已完成 H100 的 36 场景评测，海思只验证了 case1。本轮固定 A1，与 [E6-2-A4](E6_2_A4_FACE_GEOMETRY.md) 的几何训练独立。
+**E6-5-2 已实现并通过 H100 200 步短测（2026-12-28，作业 134243934，COMPLETED）；正式 12K 尚未启动。** 第 0/1/200 步几何全 0，step 200 self/heldout 27.1292/25.6746 dB，独立重载与 200→201 恢复验证均通过；详见 §4.3。
 
 ## 1. 编号与路线
 
 | 正式编号 | 讨论时的称呼 | 只改变什么 | 回答的问题 | 状态 |
 |---|---|---|---|---|
 | **E6-5-1** | B6-0 | 固定已有模型，在渲染前交换 SH 颜色 | E8 的颜色能否直接用于 A1 或 A2 的几何？ | ✅ 已评测（2026-12-28）：几何/feature/hook 全 0，同源回放 108/108 逐位；A1/E8 留出 −0.10（DL3DV）/ −0.33（Hypersim），A2/E8 +1.73 / +0.50，见 §3.3 |
-| **E6-5-2** | B6-1 | 相对 E6-2-B4，额外训练颜色侧的 DPT 最后一个 3×3 卷积 | 允许颜色特征适配 A1 几何，能否超过只训颜色行？ | 下一项，先做 §3.5 短测，未跑 |
+| **E6-5-2** | B6-1 | 相对 E6-2-B4，额外训练颜色侧的 DPT 最后一个 3×3 卷积 | 允许颜色特征适配 A1 几何，能否超过只训颜色行？ | ✅ 200 步短测（2026-12-28，作业 134243934）：9,634,816 参数；几何/重载全 0；self/heldout 27.1292/25.6746；正式 12K 未启动，见 §4.3 |
 | E6-5-3 | B6-2 | 颜色侧再开放 `scratch.refinenet1` | 更早的高分辨率特征融合能否改善细节？ | 条件预留 |
 | E6-5-4 | B6-3 | 颜色侧开放完整 DPT，Transformer 仍冻结 | 多尺度融合是否限制画质？ | 条件预留 |
 
@@ -188,6 +188,52 @@
 
 **排除双路径本身的影响。** 短测时另做同批次对照，把 C 侧卷积也冻结，只更新颜色行。先核对这条路径与 B4 原路径的初始输出、损失和颜色行梯度，再允许卷积更新。若新旧训练环境或采样无法对齐，记录差异，必要时补同环境的仅颜色行对照。
 
+## 4.3 H100 200 步短测结果（2026-12-28，作业 134243934）
+
+**范围**：8 卡 H100（h100a011）短测，作业 COMPLETED，23 分 20 秒；输出目录 <code>stage1_e6_2_r0/e6_5_2_short_20261228_120136/</code>。运行快照代码 <code>ebffc4bd…-dirty</code>，其中 141 sha256 <code>1ad97ee7…</code>、142 sha256 <code>3a7077ff…</code>；工作区 dirty 来自服务器既有未跟踪文件，实际运行脚本由 snapshot 固定。A1 60K EMA 权重 sha256 <code>258a7f87…</code>，B4 snapshot config/train/val 散列见 <code>short_test_report.md</code>。正式 12K 未启动，短测权重不继承到正式训练。
+
+### 可训练参数与结构隔离
+
+- 实际可训练参数 **9,634,816**：独立 <code>output_conv1.weight</code> 9,437,184 + bias 1,024（lr 5e-6）；颜色行 192×1024 = 196,608（lr 1e-4）。
+- G/共享前段全部冻结；C conv、C 颜色行与 G 的存储指针均不同（preflight 已断言）。
+- 训练损失：合并场全图 MSE + 0.2 × VGG；关闭深度损失；沿用 B4 的 10 输入/10 目标、清单与采样配置。
+
+### 单批次 preflight（8 卡）
+
+- 固定 8 场景的 step 0：几何、渲染器实际输入、RGB alpha、期望深度/深度 alpha 的 max_abs 均为 **0**。
+- 完整双模型路径 vs A1：geometry 全 0、feature max_abs 0、render max_abs 0；G/C 两份完整 A1 的 refinenet1 共享输出 max_abs 0。
+- B4 仅颜色行控制组 vs 双路径冻结卷积：loss diff 0、rows grad norm diff 0、rows update l2 diff 6.07e-12；颜色行梯度张量 hash 不同（数值等价，记录为训练图内存布局/累加顺序差异，见 <code>preflight.json</code>）。
+- 双路径开放卷积：preflight conv grad norm 0.018589、rows grad norm 0.394931，两者均非零。
+- 跨卡同步：preflight step1 以及 training step1/2/200 的 8 卡 post-sync grad hash 均唯一，step 后 param hash 均唯一；无梯度裁剪触发（<code>clip_scale=1.0</code>）。
+
+### 第 0 / 1 / 200 步画质（固定 8 场景，EMA）
+
+| step | self PSNR | heldout PSNR | self perceptual | heldout perceptual | SH max_abs vs A1 | heldout RGB max_abs | geometry max_abs |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 27.1272 | 25.6731 | 0.148619 | 0.175688 | 0.000000 | 0.000000 | 0.000000 |
+| 1 | 27.1272 | 25.6731 | 0.148619 | 0.175688 | 0.000031 | 0.000002 | 0.000000 |
+| 200 | 27.1292 | 25.6746 | 0.148614 | 0.175673 | 0.114431 | 0.006014 | 0.000000 |
+
+### 两组梯度、学习率与参数更新
+
+| step | conv grad norm | rows grad norm | total clip norm | conv update l2 / max | rows update l2 / max | lr conv / rows |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 0.005598 | 0.078866 | 0.079064 | 4.6428e-5 / 2.98e-8 | 1.4559e-4 / 3.58e-7 | 1.67e-8 / 3.33e-7 |
+| 200 | 0.007538 | 0.138568 | 0.138773 | 1.7490e-3 / 2.68e-6 | 4.6615e-3 / 4.80e-5 | 3.33e-6 / 6.67e-5 |
+
+### 保存、独立重载与恢复
+
+- 保存 <code>ckpt_0000000000000001.pt</code>、<code>ckpt_0000000000000200.pt</code>、<code>resume.pt</code>；200 步 EMA checkpoint sha256 <code>516b2b52…</code>。
+- 新进程 8 卡重载 200 步 EMA：8 场景的 metric abs diff 0；几何/hook/alpha/ED max_abs 全 0；每场景 8 个张量 hash 全一致。
+- 训练后完整 C 模型 vs 共享前段路径：geometry/feature/render max_abs 全 0。
+- <code>resume.pt</code> 独立加载后固定 batch 200→201：Adam step [200,200,200] → [201,201,201]，conv/rows grad norm 0.015177/0.283133，几何 max_abs 0。
+
+### 耗时与显存
+
+- 报告聚合步速 0.7916 s/step（含每 rank step1 的聚合口径）；按 <code>timing.json</code> 的各 rank 原始时间剔除各自 step1 重算为 **0.7832 s/step**，最慢 rank 均值 0.7862 s/step。
+- 12K 预计约 **2.61 h**（按重算均值；最慢 rank 2.62 h），峰值 allocated / reserved 37.63 / 69.92 GiB。
+- 正式训练入口（本轮未执行）：<code>E6_5_2_MODE=formal E6_5_2_STOP_STEPS=12000 bash dubai_h100/21_e6_5_2_short.sh</code>。
+
 ## 5. 如何保证几何完全不变
 
 **保证来自固定数据路径。** 给定同一输入、相机和数值环境，最终场的几何字段直接来自固定 G。颜色参数没有写入 G 的路径。E6-5-1 的参照随矩阵的行变化，E6-5-2 始终与原始 A1 比较。不要求 C 独立预测的几何保持不变，也不允许它参与最终输出。
@@ -240,9 +286,17 @@
 | [hisilicon_bench/80_batch_e6_5_1.sh](../hisilicon_bench/80_batch_e6_5_1.sh) | 本机 WSL 海思 34 例入口（遗留全量）：权重默认 `_e6_2_ckpts/{B_start,A1_60000,A2_60000}.pt`，默认 `REFS="B4_12K=<本机 12K ckpt>"`（`REFS=""` 关闭），`CASES` 支持 `1,2`；本地已冒烟 case1 |
 | [hisilicon_bench/79_batch_e6_2_b4_ply.sh](../hisilicon_bench/79_batch_e6_2_b4_ply.sh) | B4 本机 12K 海思 34 例 PLY + self PSNR 批量（结果见 [B4 文档](E6_2_B4_COLOR_ONLY_FROM_A1.md)） |
 
+**E6-5-2 已实现脚本（2026-12-28）。**
+
+| 脚本 | 作用 |
+|---|---|
+| [finesplat/141_train_dual_forward.py](141_train_dual_forward.py) | E6-5-2 训练与 preflight：A1 双路径、共享 refinenet1、独立 C 卷积/SH 行；8 卡同步、统一裁剪、EMA、checkpoint/resume；200 步短测入口 |
+| [finesplat/142_eval_dual_forward_ckpt.py](142_eval_dual_forward_ckpt.py) | 独立重载 200 步 EMA、完整双路径对拍、几何/hook/alpha/ED 验收、resume 200→201 验证、报告生成 |
+| [dubai_h100/21_e6_5_2_short.sh](../dubai_h100/21_e6_5_2_short.sh) | 蓝区 H100 8 卡入口：默认 short = preflight → 200 步 train → 独立 eval；正式 12K 必须显式 E6_5_2_MODE=formal |
+
 复现命令（本机 WSL 单 case）：`CASES=1 OUT=/mnt/d/output/results/hisilicon_bench/e6_5_1_case1_check bash hisilicon_bench/80_batch_e6_5_1.sh`。80 号通过环境变量 `CASES` 选例，`CASES=1,2` 只跑两例，留空才是全量。每次指定新输出目录，裸位置参数 `1` 会被转交给 140 号。H100 正式运行（服务器仓根，须先有 paired 文件）：`bash dubai_h100/20_e6_5_1_eval.sh`，环境变量 `E6_5_1_DOMAINS` / `E6_5_1_OUT` / `E6_5_1_PLY_SCENES` / `E6_5_1_PLY_COMBOS` 可覆盖默认。
 
 | 编号 | 权重与输入记录 | 冻结验收 | 画质与代价 | 状态 |
 |---|---|---|---|---|
 | E6-5-1 | 三个来源 + 两个 B4 单模型参照的路径与 sha256、36 场景、10/10 窗口、代码 `ecb9f5e6…` | 216 组 0 失败：几何/feature/hook/ED/alpha max_abs 全 0，同源回放 108/108 逐位；历史 paired 840 项 abs_diff 0 | 六组分域结果与配对差见 §3.3；海思 34 例全量与覆盖分区误差拆分遗留；耗时/显存见 §3.3 | ✅ 已评测（2026-12-28，作业 134243781） |
-| E6-5-2 | 作业、快照、种子、选中档和末档 | 第 0 步、训练中、独立重载、导出 | 对 B4 / A1 / E8 / A1/E8 的配对差和资源开销 | 未训练 |
+| E6-5-2 | 作业 134243934，H100 23m20s；snapshot 141/142 sha256 见 §4.3；A1 258a7f87… | 8 场景 step 0/1/200 几何全 0，独立新进程重载 8 场景 hash 全一致，resume 200→201 通过；完整双路径/共享路径全 0 | self/heldout 27.1292/25.6746（仅短测，不能当选中档）；2.61–2.64 h/12K，峰值 37.63 GiB；正式 12K 未启动 | ✅ 200 步短测（2026-12-28） |
