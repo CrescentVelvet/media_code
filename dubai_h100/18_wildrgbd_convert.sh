@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 18 号：WildRGB-D → E6-2 训练契约（调 finesplat/23j_prepare_wildrgbd.py），新路径薄壳。登录节点 CPU，按场景分片并行。
-# 前置：dubai_h100/17 号解压出 $WR_ROOT/data/<cat>/<cat>/scenes/scene_*（已解压的类别会自动纳入；未解压的类别本次不转，
+# 前置：WildRGB-D 解压出 $WR_ROOT/data/<cat>/scenes/scene_* 或旧 $WR_ROOT/data/<cat>/<cat>/scenes/scene_*（已解压类别自动纳入，WR_CATS 可筛选）
 #   解压完成后重跑 run --skip-existing 即补上）。
 #
 # 用法：
@@ -29,7 +29,10 @@ if [ "$cmd" = "status" ]; then
 fi
 if [ "$cmd" = "merge" ]; then
     [ "$(running_23j)" = "0" ] || die "23j 仍在运行，先等它结束"
-    for log in "$LOGD"/23j_s*.log; do [ -f "$log" ] && { grep -q "✅ 清单" "$log" || die "$log 没有 ✅ 清单标记"; }; done
+    want_logs=$(ls "$LOGD"/23j_s*.log 2>/dev/null | wc -l)
+    [ "$want_logs" -gt 0 ] || die "找不到 $LOGD/23j_s*.log"
+    ok_logs=$(grep -l "✅ 清单" "$LOGD"/23j_s*.log 2>/dev/null | wc -l)
+    [ "$ok_logs" = "$want_logs" ] || die "分片未全部完成（含 ✅ 清单 $ok_logs/$want_logs）"
     for name in train val; do
         cat "$WR_FS"/lists/${name}_*of*.txt 2>/dev/null | sort -u > "$WR_FS/lists/$name.txt"
         echo "   lists/$name.txt: $(wc -l < "$WR_FS/lists/$name.txt") 行"
@@ -40,7 +43,18 @@ if [ "$cmd" = "merge" ]; then
 fi
 [ "$cmd" = "run" ] || die "未知子命令 $cmd（run | status | merge）"
 [ -d "$WR_ROOT/data" ] || die "缺 $WR_ROOT/data（先跑 17 号解压）"
-cats=$(ls -d "$WR_ROOT"/data/*/*/scenes 2>/dev/null | awk -F/ '{print $(NF-1)}' | sort -u | tr '\n' ',' | sed 's/,$//')
+cats=""
+for d in "$WR_ROOT"/data/*/*/scenes "$WR_ROOT"/data/*/scenes; do
+    [ -d "$d" ] || continue
+    c="$(basename "$(dirname "$d")")"
+    cats="$cats,$c"
+done
+cats="$(printf '%s\n' "$cats" | tr ',' '\n' | awk 'NF' | sort -u | paste -sd, -)"
+if [ -n "$WR_CATS" ]; then
+    out=""; IFS=',' read -ra want <<< "$WR_CATS"
+    for w in "${want[@]}"; do case ",$cats," in *",$w,"*) out="$out,$w";; esac; done
+    cats="${out#,}"
+fi
 [ -n "$cats" ] || die "没有已解压的类别"
 echo "🚀 [18] WildRGB-D → $WR_FS  cats=[$cats]  shards=$WR_SHARDS  stride=$WR_STRIDE  erode=$WR_ERODE  HEAD=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo na)"
 export PYTHONUNBUFFERED=1

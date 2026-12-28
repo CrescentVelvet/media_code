@@ -49,6 +49,33 @@ _spec.loader.exec_module(_p23g)
 z_to_ray, erode_far_side = _p23g.z_to_ray, _p23g.erode_far_side
 
 
+def cat_scenes_dir(src: str, cat: str) -> str:
+    """WildRGB-D 两种解压布局：旧 <cat>/<cat>/scenes 与新版 <cat>/scenes。"""
+    for cand in (os.path.join(src, cat, cat, "scenes"), os.path.join(src, cat, "scenes")):
+        if os.path.isdir(cand):
+            return cand
+    return ""
+
+
+def cat_split_file(src: str, cat: str) -> str:
+    """官方划分文件：nvs_list.json 或新版 camera_eval_list.json。"""
+    for cand in (os.path.join(src, cat, cat, "nvs_list.json"),
+                 os.path.join(src, cat, "nvs_list.json"),
+                 os.path.join(src, cat, "camera_eval_list.json"),
+                 os.path.join(src, cat, cat, "camera_eval_list.json")):
+        if os.path.isfile(cand):
+            return cand
+    return ""
+
+
+def discover_categories(src: str) -> list:
+    out = []
+    for cat in sorted(os.listdir(src)):
+        if os.path.isdir(os.path.join(src, cat)) and cat_scenes_dir(src, cat):
+            out.append(cat)
+    return out
+
+
 def load_scene(scene_dir: str):
     md = json.load(open(os.path.join(scene_dir, "metadata"), encoding="utf-8"))
     K = np.array(md["K"], dtype=np.float64).reshape(3, 3)
@@ -194,7 +221,7 @@ def existing_json(scene_dir: str, cat: str, out_root: str) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="WildRGB-D → E6-2 训练契约")
-    ap.add_argument("--src", required=True, help="datasets/wildrgbd/data（含 <cat>/<cat>/scenes）")
+    ap.add_argument("--src", required=True, help="datasets/wildrgbd/data（<cat>/scenes 或 <cat>/<cat>/scenes）")
     ap.add_argument("--out", required=True)
     ap.add_argument("--cats", default="", help="逗号分隔的类别（默认全部已解压）")
     ap.add_argument("--limit", type=int, default=0)
@@ -209,9 +236,9 @@ def main() -> int:
     a = ap.parse_args()
     if not os.path.isdir(a.src):
         sys.exit(f"❌ --src 不存在: {a.src}")
-    all_cats = sorted({p.split(os.sep)[-3] for p in glob.glob(os.path.join(a.src, "*", "*", "scenes", "scene_*"))})
+    all_cats = discover_categories(a.src)
     cats = [c for c in all_cats if not a.cats or c in set(a.cats.split(","))]
-    scenes = [(c, s.rstrip("/")) for c in cats for s in sorted(glob.glob(os.path.join(a.src, c, c, "scenes", "scene_*")))]
+    scenes = [(c, s.rstrip("/")) for c in cats for s in sorted(glob.glob(os.path.join(cat_scenes_dir(a.src, c), "scene_*")))]
     if a.shard:
         k, n = (int(x) for x in a.shard.split("/"))
         scenes = scenes[k::n]
@@ -226,7 +253,7 @@ def main() -> int:
         rnd = np.random.RandomState(0)
         rows = []
         for c in cats:
-            ss = sorted(glob.glob(os.path.join(a.src, c, c, "scenes", "scene_*")))
+            ss = sorted(glob.glob(os.path.join(cat_scenes_dir(a.src, c), "scene_*")))
             pick = [ss[i] for i in sorted(rnd.choice(len(ss), min(a.audit, len(ss)), replace=False))] if ss else []
             for s in pick:
                 K, W, H, c2w, ids = load_scene(s)
@@ -261,12 +288,13 @@ def main() -> int:
         rows.append(r)
         jp = done or os.path.abspath(os.path.join(a.out, c, os.path.basename(s), "opencv_cameras.json"))
         if r["status"] in ("ok", "warn") or (r["status"] == "skip" and done):
-            # 官方 nvs 划分：val 场景进 val.txt，其余进 train.txt
-            nv = os.path.join(a.src, c, c, "nvs_list.json")
+            # 官方划分：val 场景进 val.txt，其余进 train.txt（兼容两种布局/两种划分文件）
+            nv = cat_split_file(a.src, c)
             split = "train"
-            if os.path.isfile(nv):
-                d = json.load(open(nv))
-                if f"scenes/{os.path.basename(s)}" in d.get("val", []):
+            if nv:
+                d = json.load(open(nv, encoding="utf-8"))
+                sc = os.path.basename(s)
+                if f"scenes/{sc}" in d.get("val", []) or sc in d.get("val", []):
                     split = "val"
             (val if split == "val" else train).append(jp)
         if i % 10 == 0 or i == len(scenes):

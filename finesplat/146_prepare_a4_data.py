@@ -72,8 +72,37 @@ def _norm_identity(s: Any) -> str:
     return txt or "unknown"
 
 
+def _identity_from_source_info(sjson: dict) -> tuple[str, str] | None:
+    """UE 原始 info.json 的角色名最可靠：char_asset 或 character.char_path。"""
+    src = str(sjson.get("source") or "").strip()
+    if not src:
+        return None
+    info = Path(src) / "info.json"
+    if not info.is_file():
+        return None
+    try:
+        d = json.loads(info.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    raw = d.get("char_asset") or d.get("character")
+    src_tag = "info.json.char_asset"
+    if isinstance(raw, dict):
+        raw = raw.get("char_path") or raw.get("name")
+        src_tag = "info.json.character.char_path"
+    if not raw:
+        return None
+    nm = str(raw).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].strip()
+    if nm.startswith("BP_"):
+        nm = nm[3:]
+    if nm.endswith(" MH"):
+        nm = nm[:-3]
+    if not nm:
+        return None
+    return _norm_identity(nm), src_tag
+
+
 def infer_identity(scene_path: Path, sjson: dict, identity_map: dict | None) -> tuple[str, str]:
-    """优先显式 identity/映射；否则只从已知最终身份或规范化 scene_name 推。"""
+    """优先显式 identity/映射 → info.json 角色 → 已知最终身份 → scene_name fallback。"""
     keys = (str(scene_path), str(scene_path.resolve()), scene_path.name, scene_path.parent.name)
     if identity_map:
         for k in keys:
@@ -83,6 +112,9 @@ def infer_identity(scene_path: Path, sjson: dict, identity_map: dict | None) -> 
         v = sjson.get(k)
         if v:
             return _norm_identity(v), f"json.{k}"
+    info_id = _identity_from_source_info(sjson)
+    if info_id is not None:
+        return info_id
     hay = " ".join([str(scene_path), str(sjson.get("scene_name", "")), str(sjson.get("source", ""))]).lower()
     for name in a4.FINAL_TEST_IDENTITIES:
         if re.search(r"(?<![a-z0-9])" + re.escape(name.lower()) + r"(?![a-z0-9])", hay):
@@ -144,27 +176,42 @@ def audit_scene(scene_path: Path, source: str, identity_map: dict | None = None,
     scene_dir = scene_path.parent
     n_rgb = n_depth = n_depth_valid = n_face = n_face_nonempty = n_region = 0
     sample_depth_checks = []
+    mask_dirs = (scene_dir / "face_masks", scene_dir / "face_masks" / "inner")
+    reg_dirs = (scene_dir / "face_masks" / "regions", scene_dir / "face_regions")
+    has_mask_dir = any(d.is_dir() for d in mask_dirs)
+    has_reg_dir = any(d.is_dir() for d in reg_dirs)
+    if source == "ue" and not audit_files:
+        # 快速模式只做清单级快速计数；正式 strict 禁止 skip-file-audit，必须逐帧验文件。
+        n_face = len(frames) if has_mask_dir else 0
+        n_region = len(frames) if has_reg_dir else 0
     for i, fr in enumerate(frames):
         fp = fr.get("file_path")
         if fp:
-            p = Path(fp) if Path(fp).is_absolute() else scene_dir / fp
-            if p.is_file():
+            if not audit_files:
                 n_rgb += 1
-            elif audit_files:
-                rec["reasons"].append(f"missing_rgb:{i}")
+            else:
+                p = Path(fp) if Path(fp).is_absolute() else scene_dir / fp
+                if p.is_file():
+                    n_rgb += 1
+                else:
+                    rec["reasons"].append(f"missing_rgb:{i}")
         dp = fr.get("depth_path") or ""
         if dp:
-            p = Path(dp) if Path(dp).is_absolute() else scene_dir / dp
-            if p.is_file():
+            if not audit_files:
                 n_depth += 1
-                if i in (0, len(frames) // 2, len(frames) - 1) or len(sample_depth_checks) < 3:
-                    okd, info = _probe_depth(p)
-                    sample_depth_checks.append({"frame": i, "ok": okd, **info})
-                    n_depth_valid += int(okd)
-            elif audit_files:
-                rec["reasons"].append(f"missing_depth:{i}")
-        if source == "ue":
-            mp = m144._mask_path_for(fr, scene_dir, sjson, i)
+            else:
+                p = Path(dp) if Path(dp).is_absolute() else scene_dir / dp
+                if p.is_file():
+                    n_depth += 1
+                    if i in (0, len(frames) // 2, len(frames) - 1) or len(sample_depth_checks) < 3:
+                        okd, info = _probe_depth(p)
+                        sample_depth_checks.append({"frame": i, "ok": okd, **info})
+                        n_depth_valid += int(okd)
+                else:
+                    rec["reasons"].append(f"missing_depth:{i}")
+        if source == "ue" and audit_files:
+            explicit_mask = any(fr.get(k) for k in ("face_mask_path", "face_inner_mask_path"))
+            mp = m144._mask_path_for(fr, scene_dir, sjson, i) if (explicit_mask or has_mask_dir) else None
             if mp is not None:
                 n_face += 1
                 if i in (0, len(frames) // 2, len(frames) - 1) or n_face <= 2:
@@ -176,7 +223,8 @@ def audit_scene(scene_path: Path, source: str, identity_map: dict | None = None,
                             rec["face_mask_example"] = str(mp)
                     except Exception:
                         pass
-            rp = m144._region_path_for(fr, scene_dir, sjson, i)
+            explicit_reg = any(fr.get(k) for k in ("face_regions_path", "regions_path"))
+            rp = m144._region_path_for(fr, scene_dir, sjson, i) if (explicit_reg or has_reg_dir) else None
             if rp is not None:
                 n_region += 1
     rec.update({
@@ -188,13 +236,14 @@ def audit_scene(scene_path: Path, source: str, identity_map: dict | None = None,
         "face_mask_present": n_face, "face_mask_nonempty_samples": n_face_nonempty,
         "face_mask_complete": bool(len(frames) > 0 and n_face == len(frames)),
         "region_present": n_region, "region_complete": bool(len(frames) > 0 and n_region == len(frames)),
+        "fast_audit": bool(source == "ue" and not audit_files),
     })
     if len(frames) and n_rgb < len(frames):
         rec["reasons"].append(f"rgb_incomplete({n_rgb}/{len(frames)})")
     if source != "dl3dv":
         if n_depth == 0:
             rec["reasons"].append("no_depth")
-        elif not any(x.get("ok") for x in sample_depth_checks):
+        elif audit_files and not any(x.get("ok") for x in sample_depth_checks):
             rec["reasons"].append("depth_samples_no_valid")
     rec["ok"] = len(rec["reasons"]) == 0
     return rec
@@ -256,6 +305,9 @@ def _original_dl3dv_id(scene_path: Path) -> str:
 def prepare(args) -> int:
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
+    if args.strict and (args.audit_limit or args.skip_file_audit):
+        log("❌ 严格门禁止 --audit-limit / --skip-file-audit；必须完整审计全部场景和文件")
+        return 1
     identity_map = {}
     if args.ue_identity_map:
         p = Path(args.ue_identity_map).resolve()
@@ -439,6 +491,7 @@ def prepare(args) -> int:
             "wildrgbd_categories": wr_cats,
             "dl3dv_train_count": dl_train_count,
             "dl3dv_dev_scenes": len(dl_dev), "dl3dv_test_scenes": len(dl_test),
+            "complete_audit": bool(not args.audit_limit and not args.skip_file_audit),
         },
         "list_sha256": list_hashes,
     }
@@ -481,6 +534,10 @@ def verify_manifest(args) -> int:
                 errs.append("UE 无 face mask（audit.ue_face_mask_frames=0）")
             if int((m.get("audit") or {}).get("ue_face_mask_complete_scenes", 0)) < int((m.get("audit") or {}).get("ue_scenes", 1)):
                 errs.append("UE 脸区掩码不完整")
+            if args.strict and int((m.get("audit") or {}).get("ue_region_complete_scenes", 0)) < int((m.get("audit") or {}).get("ue_scenes", 1)):
+                errs.append("UE 人脸子区（鼻/眼/嘴/轮廓）标注不完整")
+            if args.strict and not bool((m.get("audit") or {}).get("complete_audit", False)):
+                errs.append("manifest 来自不完整审计（audit_limit/skip_file_audit），strict 不接受")
             if not ent.get("test_list") or len(_read_list(Path(ent["test_list"]))) == 0:
                 errs.append("UE 最终测试清单为空")
         if src == "wildrgbd":

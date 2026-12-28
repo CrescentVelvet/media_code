@@ -94,6 +94,12 @@
 
 - **H100 只读审计结果（未提交训练）**。`ue_417_fs/lists/train.txt` 416 行、转换目录 80,421 个 npy / 419 个 json，但未发现实际 face mask 文件，UE 原始 cameras.json 无可用非空 `mask_path`；WildRGB-D 共享盘 `wildrgbd/data` 与节点本地 `wildrgbd_fs` 仅 `razor`，本地 `lists/train.txt` 3 行、缺 `val.txt`、无 `_PREP_DONE`、共享盘无 `wildrgbd_fs`；预期 DL3DV 清单 `/dl3dv/dl3dv_2k_fs_768/dl3dv_train.txt` 不存在。Hypersim train/val 605/75、G-Objaverse 10,323、BlendedMVS 194 行已确认。按 §9 缺源/缺掩码门禁不通过，因此**未提交 200 步短测或 60K，无作业号、训练日志或评测结果**；需先补 UE 脸区标注与 WildRGB-D 共享转换清单并锁定 DL3DV 开发清单。
 
+- **数据阻塞处理（2026-12-28 晚）**。
+  - **WildRGB-D 共享转换完成**：H100 登录节点按 23j 契约把已解压的 `cellphone/cake/carrot/apple`（4 类）转换到共享 `datasets/wildrgbd_fs`（12 分片，stride=3，erode=2px）；merge 后 `lists/train.txt` 1459 行、`lists/val.txt` 50 行，5 个类别（另有既有 razor）各 10 个 val，train/val 无重叠，`_PREP_DONE` 已写。`23j` 与 `18` 号同时支持新旧解压布局与 `camera_eval_list.json`，`WR_CATS` 生效。
+  - **DL3DV 开发/测试隔离清单**：`datasets/dl3dv_a4_lists/dev24.txt`（从剩余 110 个官方 test 场景 seed=777 抽 24 个）与 `test24.txt`（E6-5-1 最终 24 个场景 ID 的 2K 路径）已生成，24 个原始场景 ID 无重叠；`e651_final_ids.json` 保留原始 ID。
+  - **UE 身份与脸区标注**：`ue_417_fs` 的原始 `info.json.char_asset` 解析出 38 个角色（五最终身份 Wallace/Fei/Zhen/Maria/Rowan 共 34 场景）；[146](146_prepare_a4_data.py) 改为优先读该字段。新增 [146b](146b_annotate_a4_ue_face.py)（YuNet + SegFormer face-parsing + 可选 MediaPipe 478 关键点，输出 768² 脸内区/鼻/眼/嘴/轮廓 npz，含时域一致性与 QC overlay）及 `dubai_h100/25_e6_2_a4_ue_face.sh`（16 分片）。2 个 Ada 场景冒烟确认 mask/regions/overlay 可写出且替换 loader 可读；该两场景 768² 脸高全部 <64px（UE 为远景人脸），大脸档若不足须按 §2.2 披露或另做裁切版本。全量 416 场景标注与 strict manifest 尚未完成，**仍未提交 A4 短测/60K**。
+  - **严格门加固**：[146](146_prepare_a4_data.py) 的 strict 禁止 `--audit-limit` / `--skip-file-audit`，校验 `complete_audit=true` 与 UE 鼻/眼/嘴/轮廓子区完整；快速模式不逐帧 stat 缺失 mask 目录。
+
 ## 2026-12-28 · E6-5-1 双前向几何/颜色交叉组合评测
 
 **来源：蓝区 H100 作业 134243781（COMPLETED，7 分 37 秒），`stage1_e6_2_r0/e6_5_1_dual_forward_20261228_082827/`；本机交付 `D:\dataset\实验结果\E6-5-1-双前向几何颜色交叉组合评测\`（summary / acceptance / figures 144 张 / per_scene 288 份 / ply 12 份）。** 脚本 [140 号](140_eval_dual_forward.py)（运行快照 sha256 `ecb9f5e6…`，运行后仅修报告展示两行，当前仓库 `b0edcde4…`），提交入口 `dubai_h100/20_e6_5_1_eval.sh`，配置 sha256 `d9b297f0…`；代码版本 `c6a8126d…-dirty`（服务器工作区另有 18 号 / 91b 未提交改动）。口径：DL3DV 24 + Hypersim 12 场景，10 输入 / 10 留出同窗口，768 输入，整组 MSE→PSNR、场景等权；权重取 paired.json source（E8 `41b77f73…`、A1 `258a7f87…`、A2 `05e1152e…`），另从 paired-b4 自动加两个单模型参照 B4_8K（`d66f5230…`）/ B4_12K（`e8b4c27b…`），只做单模型前向不做组合验收。
