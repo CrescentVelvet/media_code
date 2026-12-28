@@ -27,7 +27,6 @@ $script:stamp = ''
 $remote = @'
 ONCE="__ONCE__"; INTERVAL="__INTERVAL__"; HISTORY="__HISTORY__"; MY="__MY__"
 BASE="${E6_2_BASE:-/share_data/hq-gsced-sc/hq_gsced_sc_qm54ret4/stage1_e6_2_r0}"   # 2026-12-26 起训练输出在共享目录
-SHARE="${SHARE_ROOT:-/share_data/hq-gsced-sc/hq_gsced_sc_qm54ret4}"
 frame() {
   echo "##SUMMARY|$(date -u +%F' '%T) UTC"
   sinfo -s -h -o "%P|%a|%l|%D|%T" | sed 's/\*//'
@@ -64,31 +63,6 @@ frame() {
   echo "##LAUNCH"
   [ -f "$BASE/logs/a1_launch_status.txt" ] && tail -1 "$BASE/logs/a1_launch_status.txt"
   echo "alive=$(pgrep -fc 13_e6_2_a1_launch 2>/dev/null || echo 0)"
-  echo "##MIGRATE"
-  nrs=$(pgrep -xc rsync 2>/dev/null || true); nrs=${nrs:-0}
-  for t in tier1 tier2; do
-    s="$SHARE/_migrate/$t.status"; [ -f "$s" ] || continue
-    run=$(ps -eo args | grep -cE "^bash .*(tmp_migrate_t1|15_migrate_to_share)\.sh $t")
-    echo "sum|$t|$(grep -c ' DONE ' "$s")|$(grep -c ' FAIL' "$s")|$(grep -c ' END ' "$s")|$run|$nrs"
-    # 只有「该 tier 的迁移脚本在跑 + 系统里有 rsync + 日志 5 分钟内还在写」才算进行中；
-    # 否则日志末端的百分比是上次被 SIGTERM 打断的残值（任务已交给 prio 切块补拷或早已完成），不能当进度显示
-    [ "$run" -ge 1 ] && [ "$nrs" -ge 1 ] || continue
-    now=$(date +%s)
-    for f in "$SHARE/_migrate/$t"/*.log; do
-      [ -f "$f" ] || continue
-      age=$(( now - $(stat -c %Y "$f" 2>/dev/null || echo 0) ))
-      [ "$age" -le 300 ] || continue
-      p=$(tail -c 600 "$f" | tr '\r' '\n' | grep -oE '[0-9]+%' | tail -1 | tr -d %)
-      [ -n "$p" ] && [ "$p" -gt 0 ] && [ "$p" -lt 100 ] && echo "ent|$t|$p|$(basename "$f" .log)"
-    done
-  done
-  # 尾段切块补拷（prio）不在 tier1/tier2.status 里，单独报一行，否则「迁移结束」在监控里看不到尽头
-  ps="$SHARE/_migrate/prio.status"
-  if [ -f "$ps" ]; then
-    last=$(tail -1 "$ps")
-    if echo "$last" | grep -qE ' END ' && [ "$nrs" -eq 0 ]; then pst=done; else pst=running; fi
-    echo "prio|$pst|$last"
-  fi
   echo "##END"
 }
 if [ "$ONCE" = "1" ]; then frame; else while true; do frame; sleep "$INTERVAL"; done; fi
@@ -158,7 +132,7 @@ function To-Hours([string]$d) {   # 把 Slurm 时长（DAYS-HH:MM:SS 或 HH:MM:S
 }
 
 function Show-Frame([string[]]$lines) {
-    $sec = ''; $rows = @{ SUMMARY = @(); NODES = @(); JOBS = @(); HIST = @(); TRAIN = @(); LAUNCH = @(); MIGRATE = @() }
+    $sec = ''; $rows = @{ SUMMARY = @(); NODES = @(); JOBS = @(); HIST = @(); TRAIN = @(); LAUNCH = @() }
     foreach ($l in $lines) {
         if ($l -match '^##(\w+)') { $sec = $Matches[1]; if ($sec -eq 'SUMMARY' -and $l -match '\|(.+)$') { $script:stamp = $Matches[1] }; continue }
         if ($l -and $sec) { $rows[$sec] += ,($l -split '\|') }
@@ -223,34 +197,6 @@ function Show-Frame([string[]]$lines) {
         foreach ($e in $rows.LAUNCH) { if ($e[0] -match '^alive=') { $alive = $e[0] -replace 'alive=', '' } else { $last = $e -join ' ' } }
         $color = if ($alive -ne '0') { 'Green' } else { 'DarkYellow' }
         Write-Host ("🧪 A1 启动器（13 号）：后台进程 {0} 个   最近状态：{1}" -f $alive, $last) -ForegroundColor $color
-    }
-
-    # ── 迁移到共享目录（15 号）进度 ──
-    if ($rows.MIGRATE.Count -gt 0) {
-        Write-Host "📦 迁移到共享目录" -ForegroundColor Yellow
-        # 注意：不能把 $rows.MIGRATE 直接送进管道再 Where-Object——管道会把「数组的数组」拆成单个字符串
-        foreach ($m in $rows.MIGRATE) {
-            if ($m[0] -ne 'sum') { continue }
-            $tier = $m[1]; $state = if ([int]$m[5] -ge 1) { '复制中' } elseif ($m[4] -ne '0') { '已结束' } else { '未在运行' }
-            $stateColor = if ($state -eq '复制中') { 'Green' } else { 'DarkGray' }
-            Write-Host ("   {0}：{1}；完成标记 {2} 次、失败标记 {3} 次（重启过会重复计数）" -f $tier, $state, $m[2], $m[3]) -ForegroundColor $stateColor
-            $ents = @(); foreach ($e in $rows.MIGRATE) { if ($e[0] -eq 'ent' -and $e[1] -eq $tier) { $ents += ,$e } }
-            if ($ents.Count -gt 0) {
-                $labelW = [math]::Max(10, [math]::Min(34, [int](($ents | ForEach-Object { Get-DispWidth $_[3] } | Measure-Object -Maximum).Maximum)))
-                foreach ($e in ($ents | Select-Object -First 8)) {
-                    $p = 0.0; [void][double]::TryParse("$($e[2])", [ref]$p)
-                    Write-TqdmBar -Label (Get-FittedLabel $e[3] $labelW) -LabelWidth $labelW -Pct ($p / 100.0) -Width 30 -BarColor 'Green'
-                }
-                if ($ents.Count -gt 8) { Write-Host ("     … 还有 {0} 个条目进行中" -f ($ents.Count - 8)) -ForegroundColor DarkGray }
-            }
-        }
-        foreach ($pr in $rows.MIGRATE) {
-            if ($pr[0] -ne 'prio') { continue }
-            $pst = if ($pr[1] -eq 'done') { '已结束' } else { '进行中' }
-            $pColor = if ($pr[1] -eq 'done') { 'DarkGray' } else { 'Green' }
-            Write-Host ("   尾段切块补拷（prio）：{0}   最后记录 {1}" -f $pst, $pr[2]) -ForegroundColor $pColor
-        }
-        Write-Host "   共享目录下 _migrate/<tier>.status 是状态文件，_migrate/<tier>/*.log 与 _migrate/prio/*.log 是各条目的 rsync 日志" -ForegroundColor DarkGray
     }
 
     # ── 训练进度 ──
