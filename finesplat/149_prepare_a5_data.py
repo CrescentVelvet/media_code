@@ -79,6 +79,8 @@ def main() -> int:
     ap.add_argument("--new-root", default="/share_data/hq-gsced-sc/hq_gsced_sc_qm54ret4")
     ap.add_argument("--rows", type=int, default=20000)
     ap.add_argument("--seed", type=int, default=777)
+    ap.add_argument("--min-wild-categories", type=int, default=0,
+                    help="WildRGB-D 最少类别数；正式 60K 应设 3")
     args = ap.parse_args()
     rng = random.Random(args.seed)
     sources = {k: [] for k in TARGET_WEIGHTS}
@@ -106,6 +108,13 @@ def main() -> int:
     bad = {k: len(sources[k]) - len(clean[k]) for k in sources}
     if any(not v for v in clean.values()):
         raise SystemExit(f"❌ 可用场景为空: {[k for k,v in clean.items() if not v]}")
+    wild_cats = sorted({Path(p).parts[-3] if len(Path(p).parts) >= 3 else "unknown"
+                        for p in clean["wildrgbd"]})
+    if len(wild_cats) < int(args.min_wild_categories):
+        raise SystemExit(
+            f"❌ WildRGB-D 仅 {len(wild_cats)} 类 {wild_cats}，正式要求至少 "
+            f"{args.min_wild_categories} 类"
+        )
     rows = args.rows
     counts = {k: int(round(rows * TARGET_WEIGHTS[k])) for k in TARGET_WEIGHTS}
     diff = rows - sum(counts.values())
@@ -124,6 +133,7 @@ def main() -> int:
         "format": "E6-2-A5-six-source-list-v1", "list": str(out), "sha256": digest,
         "rows": len(selected), "target_weights": TARGET_WEIGHTS, "selected_counts": counts,
         "source_counts": {k: len(clean[k]) for k in clean}, "audit_rejected": bad,
+        "wildrgbd_categories": wild_cats,
         "actual_source_counts": dict(Counter(_source_from_path(p) for p in selected)),
     }
     rp = Path(args.out_report) if args.out_report else out.with_suffix(".report.json")

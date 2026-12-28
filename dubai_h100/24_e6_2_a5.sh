@@ -99,10 +99,12 @@ if [ "${A5_SKIP_GIT_GATE:-0}" != "1" ] && [ -n "$(git -C "$REPO_DIR" status --po
 fi
 WILD_LIST="${WILD_LIST:-$SHARE_ROOT/datasets/wildrgbd_fs/lists/train.txt}"
 [ -f "$WILD_LIST" ] || die "缺 WildRGB-D 转换清单 $WILD_LIST；先完成 18 号转换，禁止缺源提交"
+if [ "$E6_2_A5_MODE" = formal ]; then WILD_MIN_CATS=3; else WILD_MIN_CATS="${A5_WILD_MIN_CATS:-1}"; fi
 "$E6_2_PY" "$FS/149_prepare_a5_data.py" \
     --a2-list "$E6_2_BASE/lists/train_mix_e6_2A.txt" \
     --ue-list "$SHARE_ROOT/datasets/ue_417_fs/lists/train.txt" \
-    --wild-list "$WILD_LIST" --out-list "$A5_DATA_LIST" || die "A5 六源清单生成失败"
+    --wild-list "$WILD_LIST" --out-list "$A5_DATA_LIST" --min-wild-categories "$WILD_MIN_CATS" \
+    || die "A5 六源清单生成失败"
 export A5_OUT="${A5_OUT:-$E6_2_BASE/e6_2_a5_${E6_2_A5_MODE}_$(date +%Y%m%d_%H%M%S)}"
 [ "${A5_OUT:0:1}" = "/" ] || die "A5_OUT 须为绝对路径"
 mkdir "$A5_OUT" || die "输出目录已存在: $A5_OUT"
