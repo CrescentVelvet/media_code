@@ -45,20 +45,36 @@ frame() {
     done
   fi
   echo "##TRAIN"
-  for d in "$BASE"/formal_*_8gpu_b*; do
+  for d in "$BASE"/formal_*; do
     [ -d "$d" ] || continue
-    name=$(basename "$d"); log=$(ls -t "$d"/formal_*.log 2>/dev/null | head -1)
-    step=$(grep -aoE "Forward step: +[0-9]+" "$log" 2>/dev/null | tail -1 | grep -oE "[0-9]+")
-    nck=$(ls -1 "$d"/ckpt_formal/ckpt_*.pt 2>/dev/null | wc -l)
-    ck=$(ls -1 "$d"/ckpt_formal/ckpt_*.pt 2>/dev/null | sort | tail -1)
-    age=$(( $(date +%s) - $(stat -c %Y "$log" 2>/dev/null || echo 0) ))
-    st=$(grep -oE "finished=[01]|rc=[0-9]+" "$d"/run_status_formal.txt 2>/dev/null | tr '\n' ' ')
-    tot=$(grep -m1 -oE "^ *stop_steps: *[0-9]+" "$d"/e6_2_formal_*.yaml 2>/dev/null | grep -oE "[0-9]+$"); tot=${tot:-60000}
-    se=0; b=$(basename "$log" 2>/dev/null); ts=${b#formal_}     # 日志名 formal_YYYYMMDD_HHMMSS.log → 开训时刻
-    if [[ "$ts" =~ ^([0-9]{8})_([0-9]{4}) ]]; then
-      se=$(date -d "${BASH_REMATCH[1]:0:4}-${BASH_REMATCH[1]:4:2}-${BASH_REMATCH[1]:6:2} ${BASH_REMATCH[2]:0:2}:${BASH_REMATCH[2]:2:2}" +%s 2>/dev/null || echo 0)
+    name=$(basename "$d")
+    # 新布局（18 号，B3 起）：train_<jobid>.log，行内 step=N/总步数、s/step=，权重在目录根；
+    # 旧布局（13 号，A1/A2/B2）：formal_YYYYMMDD_HHMMSS.log，Forward step: +N，总步数在 yaml，权重在 ckpt_formal/
+    log=$(ls -t "$d"/train_*.log "$d"/formal_*.log 2>/dev/null | head -1)
+    [ -n "$log" ] || continue
+    now=$(date +%s); mt=$(stat -c %Y "$log" 2>/dev/null || echo 0); age=$(( now - mt ))
+    pair=$(grep -aoE 'step=[0-9]+/[0-9]+' "$log" 2>/dev/null | tail -1)
+    if [ -n "$pair" ]; then
+      step=${pair#step=}; step=${step%%/*}; tot=${pair##*/}
+      sps=$(grep -aoE 's/step=[0-9.]+' "$log" 2>/dev/null | tail -1 | cut -d= -f2)
+      se=$(awk -v n="$now" -v s="$step" -v p="${sps:-0}" 'BEGIN{printf "%d", n - s*p}')
+    else
+      step=$(grep -aoE "Forward step: +[0-9]+" "$log" 2>/dev/null | tail -1 | grep -oE "[0-9]+")
+      tot=$(grep -m1 -oE "^ *stop_steps: *[0-9]+" "$d"/e6_2_formal_*.yaml 2>/dev/null | grep -oE "[0-9]+$"); tot=${tot:-60000}
+      se=0; b=$(basename "$log" 2>/dev/null); ts=${b#formal_}     # 日志名 formal_YYYYMMDD_HHMMSS.log → 开训时刻
+      if [[ "$ts" =~ ^([0-9]{8})_([0-9]{4}) ]]; then
+        se=$(date -d "${BASH_REMATCH[1]:0:4}-${BASH_REMATCH[1]:4:2}-${BASH_REMATCH[1]:6:2} ${BASH_REMATCH[2]:0:2}:${BASH_REMATCH[2]:2:2}" +%s 2>/dev/null || echo 0)
+      fi
     fi
-    echo "$name|${step:-?}|$nck|$(basename "${ck:-none}")|${age}s|${st:-running/none}|$se|$tot|$(date +%s)"
+    [ -n "$step" ] || continue     # 一启动就崩的尝试（没有任何步数输出）不显示
+    ckdir="$d"; [ -d "$d/ckpt_formal" ] && ckdir="$d/ckpt_formal"
+    nck=$(ls -1 "$ckdir"/ckpt_*.pt 2>/dev/null | wc -l)
+    ck=$(ls -1 "$ckdir"/ckpt_*.pt 2>/dev/null | sort | tail -1)
+    st=$(grep -oE "finished=[01]|rc=[0-9]+" "$d"/run_status_formal.txt 2>/dev/null | tr '\n' ' ')
+    if [ -z "$st" ]; then   # 新布局没有 run_status：日志有 _DONE 标记或步数跑满即完成
+      if grep -aqE '_DONE' "$log" 2>/dev/null || { [ -n "$tot" ] && [ "$step" -ge "$tot" ]; }; then st="finished=1"; else st="running/none"; fi
+    fi
+    echo "$name|$step|$nck|$(basename "${ck:-none}")|${age}s|${st:-running/none}|$se|$tot|$now"
   done
   echo "##LAUNCH"
   [ -f "$BASE/logs/a1_launch_status.txt" ] && tail -1 "$BASE/logs/a1_launch_status.txt"
@@ -202,9 +218,9 @@ function Show-Frame([string[]]$lines) {
     # ── 训练进度 ──
     if ($rows.TRAIN.Count -gt 0) {
         Write-Host "🏋️  训练进度（E6_2_BASE 下的 formal_* 运行）" -ForegroundColor Yellow
-        $labelW = [math]::Max(8, [math]::Min(28, [int](($rows.TRAIN | ForEach-Object { Get-DispWidth $_[0] } | Measure-Object -Maximum).Maximum)))
+        $labelW = [math]::Max(8, [math]::Min(28, [int](($rows.TRAIN | ForEach-Object { Get-DispWidth ("$($_[0])" -replace '^formal_', '') } | Measure-Object -Maximum).Maximum)))
         foreach ($t in $rows.TRAIN) {
-            $name = $t[0]; $step = 0; [void][int]::TryParse("$($t[1])", [ref]$step)
+            $name = ("$($t[0])" -replace '^formal_', ''); $step = 0; [void][int]::TryParse("$($t[1])", [ref]$step)
             $total = 60000; [void][int]::TryParse("$($t[7])", [ref]$total)
             $start = 0L; [void][long]::TryParse("$($t[6])", [ref]$start); $now = 0L; [void][long]::TryParse("$($t[8])", [ref]$now)
             $pct = if ($total -gt 0) { [math]::Min(1.0, $step / [double]$total) } else { 0 }
