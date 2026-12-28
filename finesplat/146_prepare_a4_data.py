@@ -184,6 +184,19 @@ def audit_scene(scene_path: Path, source: str, identity_map: dict | None = None,
         # 快速模式只做清单级快速计数；正式 strict 禁止 skip-file-audit，必须逐帧验文件。
         n_face = len(frames) if has_mask_dir else 0
         n_region = len(frames) if has_reg_dir else 0
+
+    # 同一目录只 listdir 一次（NFS 上逐帧 stat 太慢）；文件是否齐全仍逐帧按文件名核对。
+    dir_cache: dict[Path, set[str]] = {}
+
+    def _names(d: Path) -> set[str]:
+        d = Path(d)
+        if d not in dir_cache:
+            try:
+                dir_cache[d] = set(os.listdir(d)) if d.is_dir() else set()
+            except OSError:
+                dir_cache[d] = set()
+        return dir_cache[d]
+
     for i, fr in enumerate(frames):
         fp = fr.get("file_path")
         if fp:
@@ -191,7 +204,7 @@ def audit_scene(scene_path: Path, source: str, identity_map: dict | None = None,
                 n_rgb += 1
             else:
                 p = Path(fp) if Path(fp).is_absolute() else scene_dir / fp
-                if p.is_file():
+                if p.name in _names(p.parent):
                     n_rgb += 1
                 else:
                     rec["reasons"].append(f"missing_rgb:{i}")
@@ -201,20 +214,33 @@ def audit_scene(scene_path: Path, source: str, identity_map: dict | None = None,
                 n_depth += 1
             else:
                 p = Path(dp) if Path(dp).is_absolute() else scene_dir / dp
-                if p.is_file():
+                if p.name in _names(p.parent):
                     n_depth += 1
-                    if i in (0, len(frames) // 2, len(frames) - 1) or len(sample_depth_checks) < 3:
+                    if i in (0, len(frames) // 2, len(frames) - 1):
                         okd, info = _probe_depth(p)
                         sample_depth_checks.append({"frame": i, "ok": okd, **info})
                         n_depth_valid += int(okd)
                 else:
                     rec["reasons"].append(f"missing_depth:{i}")
         if source == "ue" and audit_files:
+            stem = Path(str(fr.get("file_path", ""))).stem
             explicit_mask = any(fr.get(k) for k in ("face_mask_path", "face_inner_mask_path"))
-            mp = m144._mask_path_for(fr, scene_dir, sjson, i) if (explicit_mask or has_mask_dir) else None
+            mp = None
+            if explicit_mask:
+                mp = m144._mask_path_for(fr, scene_dir, sjson, i)
+            elif has_mask_dir:
+                for d in mask_dirs:
+                    for ext in (".png", ".jpg", ".npy"):
+                        if stem + ext in _names(d):
+                            mp = d / (stem + ext)
+                            break
+                    if mp is not None:
+                        break
+                if mp is None:
+                    mp = m144._mask_path_for(fr, scene_dir, sjson, i)
             if mp is not None:
                 n_face += 1
-                if i in (0, len(frames) // 2, len(frames) - 1) or n_face <= 2:
+                if i in (0, len(frames) // 2, len(frames) - 1):
                     try:
                         from PIL import Image
                         arr = np.asarray(Image.open(mp).convert("L"))
@@ -224,7 +250,19 @@ def audit_scene(scene_path: Path, source: str, identity_map: dict | None = None,
                     except Exception:
                         pass
             explicit_reg = any(fr.get(k) for k in ("face_regions_path", "regions_path"))
-            rp = m144._region_path_for(fr, scene_dir, sjson, i) if (explicit_reg or has_reg_dir) else None
+            rp = None
+            if explicit_reg:
+                rp = m144._region_path_for(fr, scene_dir, sjson, i)
+            elif has_reg_dir:
+                for d in reg_dirs:
+                    for ext in (".npz", ".npy"):
+                        if stem + ext in _names(d):
+                            rp = d / (stem + ext)
+                            break
+                    if rp is not None:
+                        break
+                if rp is None:
+                    rp = m144._region_path_for(fr, scene_dir, sjson, i)
             if rp is not None:
                 n_region += 1
     rec.update({
@@ -256,17 +294,40 @@ def audit_scene(scene_path: Path, source: str, identity_map: dict | None = None,
 
 def _audit_rows(rows: list[Path], source: str, identity_map: dict | None = None,
                 wildrgb_root: Path | None = None, audit_files: bool = True,
-                limit: int = 0) -> list[dict]:
+                limit: int = 0, audit_workers: int = 8) -> list[dict]:
     if limit > 0:
         rows = rows[:limit]
-    out = []
+    n = len(rows)
     t0 = time.time()
-    for i, p in enumerate(rows, 1):
+
+    def _one(ip):
+        i, p = ip
         rec = audit_scene(p.resolve(), source, identity_map, wildrgb_root, audit_files)
-        rec["list_index"] = i - 1
+        rec["list_index"] = i
+        return rec
+
+    if n == 0:
+        return []
+    if audit_workers > 1 and n > 1:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        out: list[dict | None] = [None] * n
+        with ThreadPoolExecutor(max_workers=min(int(audit_workers), n)) as ex:
+            futs = [ex.submit(_one, (i, p)) for i, p in enumerate(rows)]
+            done = 0
+            for fut in as_completed(futs):
+                rec = fut.result()
+                out[int(rec["list_index"])] = rec
+                done += 1
+                if done % 200 == 0 or done == n:
+                    ok_n = sum(1 for x in out if x is not None and x["ok"])
+                    log(f"  [{source}] {done}/{n} 通过 {ok_n}  {time.time()-t0:.1f}s")
+        return [x for x in out if x is not None]
+    out = []
+    for i, p in enumerate(rows):
+        rec = _one((i, p))
         out.append(rec)
-        if i % 200 == 0 or i == len(rows):
-            log(f"  [{source}] {i}/{len(rows)} 通过 {sum(x['ok'] for x in out)}  {time.time()-t0:.1f}s")
+        if (i + 1) % 200 == 0 or i + 1 == n:
+            log(f"  [{source}] {i+1}/{n} 通过 {sum(x['ok'] for x in out)}  {time.time()-t0:.1f}s")
     return out
 
 
@@ -336,7 +397,8 @@ def prepare(args) -> int:
         log(f"🔍 审计 {src} train：{len(rows)} 场景")
         source_rows[src] = _audit_rows(rows, src, identity_map,
                                        wildrgb_root=Path(args.wildrgbd_root).resolve() if args.wildrgbd_root else None,
-                                       audit_files=not args.skip_file_audit, limit=args.audit_limit)
+                                       audit_files=not args.skip_file_audit, limit=args.audit_limit,
+                                       audit_workers=args.audit_workers)
     # UE 身份隔离：先锁 5 个最终测试身份，再 seed=777 抽 3 个开发身份，其余训练。
     ue_rows = source_rows.get("ue", [])
     by_identity: dict[str, list[Path]] = defaultdict(list)
@@ -383,7 +445,7 @@ def prepare(args) -> int:
                 blockers.append(f"{src} 所有场景审计失败: {dict(Counter(x for r in bad for x in r.get('reasons', [])))}")
     # Hypersim val：12 个开发场景（严格门至少 12）。
     hs_val = _read_list(Path(args.hypersim_val).resolve()) if args.hypersim_val else []
-    hs_val_audit = _audit_rows(hs_val, "hypersim", audit_files=not args.skip_file_audit, limit=args.audit_limit) if hs_val else []
+    hs_val_audit = _audit_rows(hs_val, "hypersim", audit_files=not args.skip_file_audit, limit=args.audit_limit, audit_workers=args.audit_workers) if hs_val else []
     if not hs_val:
         blockers.append("缺 Hypersim val 清单（开发基线/画质窗口）")
     elif len(hs_val) < 12:
@@ -393,7 +455,7 @@ def prepare(args) -> int:
     # WildRGB-D：共享转换产物、至少 3 个类别、train/val 与类别均衡审计。
     wr_val = _read_list(Path(args.wildrgbd_val).resolve()) if args.wildrgbd_val else []
     wr_val_audit = _audit_rows(wr_val, "wildrgbd", wildrgb_root=Path(args.wildrgbd_root).resolve() if args.wildrgbd_root else None,
-                               audit_files=not args.skip_file_audit, limit=args.audit_limit) if wr_val else []
+                               audit_files=not args.skip_file_audit, limit=args.audit_limit, audit_workers=args.audit_workers) if wr_val else []
     wr_cats = sorted({str(r.get("category")) for r in source_rows.get("wildrgbd", []) if r.get("category") not in (None, "", "unknown")})
     if not wr_val:
         blockers.append("缺 WildRGB-D 官方 val 清单")
@@ -576,6 +638,7 @@ def main() -> int:
     ap.add_argument("--dl3dv-test", default="")
     ap.add_argument("--dl3dv-e651-test", default="")
     ap.add_argument("--audit-limit", type=int, default=0)
+    ap.add_argument("--audit-workers", type=int, default=8)
     ap.add_argument("--skip-file-audit", action="store_true")
     ap.add_argument("--require-regions", action="store_true")
     ap.add_argument("--strict", action="store_true")
