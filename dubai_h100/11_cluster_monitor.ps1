@@ -65,15 +65,30 @@ frame() {
   [ -f "$BASE/logs/a1_launch_status.txt" ] && tail -1 "$BASE/logs/a1_launch_status.txt"
   echo "alive=$(pgrep -fc 13_e6_2_a1_launch 2>/dev/null || echo 0)"
   echo "##MIGRATE"
+  nrs=$(pgrep -xc rsync 2>/dev/null || true); nrs=${nrs:-0}
   for t in tier1 tier2; do
     s="$SHARE/_migrate/$t.status"; [ -f "$s" ] || continue
     run=$(ps -eo args | grep -cE "^bash .*(tmp_migrate_t1|15_migrate_to_share)\.sh $t")
-    echo "sum|$t|$(grep -c ' DONE ' "$s")|$(grep -c ' FAIL' "$s")|$(grep -c ' END ' "$s")|$run"
+    echo "sum|$t|$(grep -c ' DONE ' "$s")|$(grep -c ' FAIL' "$s")|$(grep -c ' END ' "$s")|$run|$nrs"
+    # 只有「该 tier 的迁移脚本在跑 + 系统里有 rsync + 日志 5 分钟内还在写」才算进行中；
+    # 否则日志末端的百分比是上次被 SIGTERM 打断的残值（任务已交给 prio 切块补拷或早已完成），不能当进度显示
+    [ "$run" -ge 1 ] && [ "$nrs" -ge 1 ] || continue
+    now=$(date +%s)
     for f in "$SHARE/_migrate/$t"/*.log; do
+      [ -f "$f" ] || continue
+      age=$(( now - $(stat -c %Y "$f" 2>/dev/null || echo 0) ))
+      [ "$age" -le 300 ] || continue
       p=$(tail -c 600 "$f" | tr '\r' '\n' | grep -oE '[0-9]+%' | tail -1 | tr -d %)
-      [ -n "$p" ] && [ "$p" -gt 0 ] && [ "$p" -lt 100 ] && echo "ent|$t|$p|$(basename "$f" .log)"   # 0% 多为已完成条目的残留读数，不显示
+      [ -n "$p" ] && [ "$p" -gt 0 ] && [ "$p" -lt 100 ] && echo "ent|$t|$p|$(basename "$f" .log)"
     done
   done
+  # 尾段切块补拷（prio）不在 tier1/tier2.status 里，单独报一行，否则「迁移结束」在监控里看不到尽头
+  ps="$SHARE/_migrate/prio.status"
+  if [ -f "$ps" ]; then
+    last=$(tail -1 "$ps")
+    if echo "$last" | grep -qE ' END ' && [ "$nrs" -eq 0 ]; then pst=done; else pst=running; fi
+    echo "prio|$pst|$last"
+  fi
   echo "##END"
 }
 if [ "$ONCE" = "1" ]; then frame; else while true; do frame; sleep "$INTERVAL"; done; fi
@@ -229,7 +244,13 @@ function Show-Frame([string[]]$lines) {
                 if ($ents.Count -gt 8) { Write-Host ("     … 还有 {0} 个条目进行中" -f ($ents.Count - 8)) -ForegroundColor DarkGray }
             }
         }
-        Write-Host "   共享目录下 _migrate/<tier>.status 是状态文件，_migrate/<tier>/*.log 是各条目的 rsync 日志" -ForegroundColor DarkGray
+        foreach ($pr in $rows.MIGRATE) {
+            if ($pr[0] -ne 'prio') { continue }
+            $pst = if ($pr[1] -eq 'done') { '已结束' } else { '进行中' }
+            $pColor = if ($pr[1] -eq 'done') { 'DarkGray' } else { 'Green' }
+            Write-Host ("   尾段切块补拷（prio）：{0}   最后记录 {1}" -f $pst, $pr[2]) -ForegroundColor $pColor
+        }
+        Write-Host "   共享目录下 _migrate/<tier>.status 是状态文件，_migrate/<tier>/*.log 与 _migrate/prio/*.log 是各条目的 rsync 日志" -ForegroundColor DarkGray
     }
 
     # ── 训练进度 ──
