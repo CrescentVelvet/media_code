@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""CPU 逻辑测试：A4 五源清单/sampler、窗口加载、collate、输入距离反传。"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import torch
+from omegaconf import OmegaConf
+from PIL import Image
+
+HERE = Path(__file__).resolve().parent
+REPO = (HERE.parent.parent / "2Xplat").resolve()
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+a4 = load("_a4_core", HERE / "143_a4_geometry_core.py")
+m144 = load("_a4_144", HERE / "144_train_a4.py")
+m146 = load("_a4_146", HERE / "146_prepare_a4_data.py")
+kc = load("_a4_kc", HERE / "11_known_camera_two_expert.py")
+
+
+def make_assets(root: Path):
+    root.mkdir(parents=True, exist_ok=True)
+    img = root / "rgb.png"; dep = root / "depth.npy"; mask = root / "face.png"
+    Image.fromarray(np.full((64, 64, 3), 128, dtype=np.uint8)).save(img)
+    np.save(dep, np.full((64, 64), 2.0, dtype=np.float32))
+    m = np.zeros((64, 64), dtype=np.uint8); m[16:48, 16:48] = 255
+    Image.fromarray(m).save(mask)
+    return img, dep, mask
+
+
+def make_scene(path: Path, name: str, img: Path, dep: Path | None, mask: Path | None,
+               n_frames: int = 16, identity: str | None = None, random_mode: bool = False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    frames = []
+    for i in range(n_frames):
+        ang = 2 * np.pi * i / n_frames
+        c2w = np.eye(4, dtype=np.float32)
+        c2w[0, 3] = 0.1 * np.cos(ang); c2w[1, 3] = 0.1 * np.sin(ang)
+        w2c = np.linalg.inv(c2w)
+        fr = {"file_path": str(img), "depth_path": str(dep) if dep else "",
+              "w": 64, "h": 64, "fx": 48.0, "fy": 48.0, "cx": 32.0, "cy": 32.0,
+              "w2c": w2c.tolist()}
+        if mask is not None:
+            fr["face_mask_path"] = str(mask)
+        frames.append(fr)
+    obj = {"scene_name": name, "frames": frames}
+    if identity:
+        obj["identity"] = identity
+    if random_mode:
+        obj["frame_window_mode"] = "random"
+    path.write_text(json.dumps(obj), encoding="utf-8")
+    return path
+
+
+def write_list(path: Path, paths: list[Path]):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(str(p.resolve()) for p in paths) + "\n", encoding="utf-8")
+
+
+def tiny_cfg():
+    return OmegaConf.create({"data": {"resize_h": 64, "resize_w": 64, "square_crop": True,
+                                      "depth_mode": "on", "depth_erode_px": 1, "scene_scale": 1.0},
+                             "training": {"num_views": [10], "target_views": [2], "batch_size_per_gpu": [1]}})
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="a4_unit_") as td:
+        root = Path(td)
+        img, dep, mask = make_assets(root / "assets")
+        # 五源最小场景
+        ue_final = [make_scene(root / "ue" / f"ue_final_{i}" / "opencv_cameras.json", f"ue_final_{i}", img, dep, mask,
+                               identity=name) for i, name in enumerate(["Wallace", "Fei", "Zhen", "Maria", "Rowan"])]
+        ue_dev = [make_scene(root / "ue" / f"ue_dev_{i}" / "opencv_cameras.json", f"ue_dev_{i}", img, dep, mask,
+                             identity=f"DevRole{i}") for i in range(3)]
+        ue_train = [make_scene(root / "ue" / "ue_train_0" / "opencv_cameras.json", "ue_train_0", img, dep, mask,
+                               identity="TrainRole0")]
+        ue_all = ue_final + ue_dev + ue_train
+        hs_train = [make_scene(root / "hs" / f"hs_train_{i}" / "opencv_cameras.json", f"hs_train_{i}", img, dep, None)
+                    for i in range(2)]
+        hs_val = [make_scene(root / "hs" / f"hs_val_{i}" / "opencv_cameras.json", f"hs_val_{i}", img, dep, None)
+                  for i in range(12)]
+        go = [make_scene(root / "go" / f"go_{i}" / "opencv_cameras.json", f"go_{i}", img, dep, None) for i in range(2)]
+        bm = [make_scene(root / "bm" / "bm_0" / "opencv_cameras.json", "bm_0", img, dep, None, random_mode=True)]
+        wr_train = [make_scene(root / "wr" / c / f"scene_{i}" / "opencv_cameras.json", f"wr_{c}_{i}", img, dep, None)
+                    for i, c in enumerate(["apple", "bowl", "cup"])]
+        wr_val = [make_scene(root / "wr" / c / f"val_scene_{i}" / "opencv_cameras.json", f"wr_val_{c}_{i}", img, dep, None)
+                  for i, c in enumerate(["apple", "bowl", "cup"])]
+        dl_dev = [make_scene(root / "dl3dv" / f"dl_dev_{i}" / "opencv_cameras.json", f"dl_dev_{i}", img, None, None)
+                  for i in range(24)]
+        dl_test = [make_scene(root / "dl3dv" / f"dl_test_{i}" / "opencv_cameras.json", f"dl_test_{i}", img, None, None)
+                   for i in range(4)]
+        lists = root / "lists"
+        write_list(lists / "ue.txt", ue_all)
+        write_list(lists / "hs_train.txt", hs_train); write_list(lists / "hs_val.txt", hs_val)
+        write_list(lists / "go.txt", go); write_list(lists / "bm.txt", bm)
+        write_list(lists / "wr_train.txt", wr_train); write_list(lists / "wr_val.txt", wr_val)
+        write_list(lists / "dl_dev.txt", dl_dev); write_list(lists / "dl_test.txt", dl_test)
+        # 用 146 构建 manifest（strict 应通过；未要求区域的 ocr）
+        ns = type("A", (), {})()
+        ns.out = str(root / "manifest")
+        ns.ue_list = str(lists / "ue.txt"); ns.ue_identity_map = ""
+        ns.hypersim_train = str(lists / "hs_train.txt"); ns.hypersim_val = str(lists / "hs_val.txt")
+        ns.gobjaverse_train = str(lists / "go.txt"); ns.blendedmvs_train = str(lists / "bm.txt")
+        ns.wildrgbd_train = str(lists / "wr_train.txt"); ns.wildrgbd_val = str(lists / "wr_val.txt")
+        ns.wildrgbd_root = str(root / "wr"); ns.wildrgbd_prep_done = ""
+        ns.dl3dv_dev = str(lists / "dl_dev.txt"); ns.dl3dv_test = str(lists / "dl_test.txt"); ns.dl3dv_e651_test = ""
+        ns.audit_limit = 0; ns.skip_file_audit = False; ns.require_regions = False; ns.strict = True
+        assert m146.prepare(ns) == 0
+        vns = type("VA", (), {})(); vns.verify_manifest = str(root / "manifest" / "a4_manifest.json"); vns.strict = True
+        assert m146.verify_manifest(vns) == 0
+        m = m144.load_manifest(Path(ns.out) / "a4_manifest.json")
+        assert m["status"] == "ok" and m["dl3dv_train_count"] == 0
+        assert m["sources"]["wildrgbd"]["categories"] and len(m["sources"]["wildrgbd"]["categories"]) >= 3
+        assert m["audit"]["ue_face_mask_complete_scenes"] == len(ue_all)
+        # 声明五个源各一个固定窗
+        m144._ensure_imports(REPO)
+        cfg = tiny_cfg()
+        dataset = m144.A4WindowDataset(m, cfg, REPO, max_attempts=4)
+        for src in a4.SOURCES:
+            desc = dataset.fixed_descriptor(src, seed=a4.TRAIN_SEED + 100 + a4.SOURCES.index(src))
+            s = dataset.load_descriptor(desc, load_target_images=False, eval_mode=True)
+            assert s["source"] == src
+            assert tuple(s["input_image"].shape) == (10, 3, 64, 64)
+            assert tuple(s["input_depth"].shape) == (10, 64, 64)
+            assert bool(s["input_depth_valid"].any())
+            b = m144.collate_a4(s)
+            assert tuple(b["input_image"].shape) == (1, 10, 3, 64, 64)
+            assert isinstance(b["source"], list)
+            if src == "ue":
+                assert bool(b["input_face_mask"].any()) and int(b["target_face_mask"].sum()) > 0
+        # sampler：8 卡 × 16 步 = 128 个样本，恰 8 个 16-slot 块，源计数精确。
+        counts = {}
+        for r in range(8):
+            ss = m144.A4StepSampler(dataset, world=8, rank=r, start_step=0, stop_steps=16)
+            for d in ss:
+                counts[d["source"]] = counts.get(d["source"], 0) + 1
+        assert counts == {"ue": 32, "hypersim": 40, "gobjaverse": 24, "blendedmvs": 16, "wildrgbd": 16}, counts
+        # DataLoader 单样本 collate 检查
+        loader = m144._make_loader(dataset, cfg, world=1, rank=0, start_step=0, stop_steps=1, workers=0)
+        one = next(iter(loader))
+        assert torch.is_tensor(one["input_image"]) and tuple(one["input_image"].shape) == (1, 10, 3, 64, 64)
+        assert isinstance(one["source"], list) and one["source"][0] in a4.SOURCES
+        # 非目标源的输入距离项必须对 g.xyz 有梯度
+        s = dataset.load_descriptor(dataset.fixed_descriptor("gobjaverse", seed=888), eval_mode=True)
+        b = m144.collate_a4(s)
+        model = kc._make_class(str(REPO))(OmegaConf.create({
+            "model": {"class_name": "x", "dim1": 32, "dim2": 64, "dim3": 128,
+                      "num_register_tokens": 1, "head_dim": 16, "inter_multi": 2, "qk_norm": True,
+                      "stage1_nlayer": 1, "stage2_nlayer": 2, "stage3_nlayer": 2, "group_size": 2,
+                      "patch_size": 8, "gaussians_per_patch": 16, "in_channels": 12,
+                      "gaussians": {"sh_degree": 1, "opacity_degree": 0, "near_plane": .01,
+                                    "far_plane": 1e6, "scale_bias": -6.9, "scale_max": -1.2,
+                                    "opacity_bias": -2.0, "align_to_pixel": True, "max_dist": 500.0},
+                      "da_model_name": "da3", "da_model_weights_path": "", "mvp_weights_path": ""},
+            "data": {"resize_h": 64, "resize_w": 64, "scene_scale": 1.0, "square_crop": True},
+            "training": {"num_views": [10], "target_views": [2], "batch_size_per_gpu": [1],
+                         "l2_loss_weight": 0, "lpips_loss_weight": 0, "perceptual_loss_weight": 0,
+                         "trans_loss_weight": 0, "rot_loss_weight": 0, "intrinsics_loss_weight": 0,
+                         "depth_loss_weight": 1000, "grad_clip_norm": 1.0}}))
+        model.eval()
+        inp = {"image": b["input_image"], "fxfycxcy": b["input_fxfycxcy"], "c2w": b["input_c2w"]}
+        tgt = {"fxfycxcy": b["target_fxfycxcy"], "c2w": b["target_c2w"]}
+        g, cams, _ = a4.a4_forward(model, inp, tgt, amp=False, train_modes=False)
+        terms = a4.geometry_loss_terms(model, g, cams, b, coefficients={"input_distance": 1000}, step=None)
+        assert float(terms["raw"]["input_distance"].detach()) > 0
+        g.xyz.retain_grad()
+        terms["raw"]["input_distance"].backward()
+        assert g.xyz.grad is not None and torch.isfinite(g.xyz.grad).all() and g.xyz.grad.abs().sum() > 0
+
+        # 目标深度/覆盖项的可微数值路径（CPU 用假 rasterizer，仅验形状/权重/反传；真实 gsplat 由 preflight）。
+        hs_desc = dataset.fixed_descriptor("hypersim", seed=999)
+        hs_sample = dataset.load_descriptor(hs_desc, eval_mode=True)
+        hb = m144.collate_a4(hs_sample)
+        model.zero_grad(set_to_none=True)
+        orig_raster = a4.rasterize_depth_or_z
+        def fake_raster(g, c2w, fxfy, h, w, near, far, opacity_degree=0, mode="ray", return_meta=False):
+            T = int(c2w.shape[1])
+            base = g.xyz[0, :, 2].mean()
+            ed = (base + torch.zeros(T, h, w)).expand(T, h, w)
+            al = (g.opacity[0, :, 0, 0].mean().sigmoid() + torch.zeros(T, h, w)).expand(T, h, w)
+            return ed, al, ([{} for _ in range(T)] if return_meta else None)
+        a4.rasterize_depth_or_z = fake_raster
+        try:
+            g2, cams2, _ = a4.a4_forward(model,
+                {"image": hb["input_image"], "fxfycxcy": hb["input_fxfycxcy"], "c2w": hb["input_c2w"]},
+                {"fxfycxcy": hb["target_fxfycxcy"], "c2w": hb["target_c2w"]}, amp=False, train_modes=False)
+            t2 = a4.geometry_loss_terms(model, g2, cams2, hb, coefficients={"target_depth": 1.0, "target_coverage": 1.0}, step=2000)
+            assert torch.isfinite(t2["raw"]["target_depth"]) and torch.isfinite(t2["raw"]["target_coverage"])
+            g2.xyz.retain_grad(); g2.opacity.retain_grad()
+            t2["raw"]["target_depth"].backward(retain_graph=True)
+            assert g2.xyz.grad is not None and g2.xyz.grad.abs().sum() > 0
+            t2["raw"]["target_coverage"].backward()
+            assert g2.opacity.grad is not None and g2.opacity.grad.abs().sum() > 0
+        finally:
+            a4.rasterize_depth_or_z = orig_raster
+
+        print("✅ CPU A4 五源数据/采样/输入距离反传逻辑测试通过")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -29,7 +29,7 @@
 | E6-2-A1 | 四源联合训练（r0 主方案） | E8-1-A1 50K 起，768²/p8/gpp16，深度 L1 + RGB + perceptual + opacity 正则，深度样本约 71.4%，w=1000 | ✅ 已评：DL3DV 留出 25.52（−0.69 dB vs E8），Hypersim +0.22（n.s.）；留出深度 MAE −0.57 m、漂浮点 −0.11、覆盖率不变，**几何收益成立**。见 2026-12-28 B3 结果条目 | [E6_2_TWO_STAGE_TRAINING.md](E6_2_TWO_STAGE_TRAINING.md) |
 | E6-2-A2 | 四源仅深度（r0 对照） | 同 A1 起点、清单、学习率，关闭 RGB、perceptual 和 opacity 正则 | ✅ 已评：输入 MAE 最低（0.556 m）但留出覆盖率 0.944 → 0.808，留出 MAE 下降不成立为改善；DL3DV 留出 16.01（−10.20 dB） | [E6_2_TWO_STAGE_TRAINING.md](E6_2_TWO_STAGE_TRAINING.md) §1.5 |
 | E6-2-A3 | 六源数据驱动联合训练，单前向 | 从 E8 50K 按 A1 配方训 60K。Hypersim / UE / G-Objaverse / BlendedMVS / WildRGB-D / DL3DV = 25 / 20 / 15 / 10 / 10 / 20。首轮沿用输入距离 L1，Chamfer 仅保留为可选项 | ⬜ 原 A4-5 并入此处。待六源与身份隔离验收，对照 A1 | [路线图](E6_2_TWO_STAGE_TRAINING.md) |
-| **E6-2-A4** | **冻结 S1/S2，五源人脸几何** | E8-1-A1 50K EMA 起，60K。Hypersim / UE / G-Objaverse / BlendedMVS / WildRGB-D = 31.25 / 25 / 18.75 / 12.5 / 12.5。只训练 S3（含输入适配）、DPT、几何头，SH 行固定 | 🟨 未实现、未跑。五源验收 → 200 步冻结与重载验证 → 正式 60K。几何对 A2，真实域对 E8 | [训练、冻结、遗忘与 WorkBuddy 指令](E6_2_A4_FACE_GEOMETRY.md) |
+| **E6-2-A4** | **冻结 S1/S2，五源人脸几何** | E8-1-A1 50K EMA 起，60K。Hypersim / UE / G-Objaverse / BlendedMVS / WildRGB-D = 31.25 / 25 / 18.75 / 12.5 / 12.5。只训练 S3（含输入适配）、DPT、几何头，SH 行固定 | ⬜ 代码已实现、CPU 自检通过；H100 五源门禁阻塞，200 步短测与 60K 未提交。作业号/日志：无；评测：未跑 | [训练、冻结、遗忘与 WorkBuddy 指令](E6_2_A4_FACE_GEOMETRY.md) |
 | **E6-2-B1** | A1 起，保留颜色行，主干可训 | V1 开，lr 5e-6，warmup 1000，深度权重 1500，60K | 🟨 正式训练 134243610，已保存至 8K（12-28 06:26 UTC 快照），先评 4K / 8K 的画质与几何变化 | [E6_2_TWO_STAGE_TRAINING.md](E6_2_TWO_STAGE_TRAINING.md) §1.3 |
 | **E6-2-B2** | A2 起，颜色行清零，主干可训 | V1 开，lr 5e-6，warmup 1000，深度权重 1500，60K | ✅ 4K → 60K 的 DL3DV 留出 21.12 → 16.86，Hypersim 17.16 → 18.40，几何也有变化 | [E6_2_TWO_STAGE_TRAINING.md](E6_2_TWO_STAGE_TRAINING.md) §1.1 实况 |
 | **E6-2-B3** | A2 起，冻结几何，保留颜色初值 | 只训 192 行 SH 颜色，lr 1e-4，12K | ✅ 选 10K。相对 A2 留出 +2.76 / +0.83 dB，但覆盖率仍为 0.808 | [结果](E6_2_B3_COLOR_ONLY.md) |
@@ -75,6 +75,10 @@
 
 - **复核已有权重**。本机海思 34 例 PLY 逐点比较，A2 60K 与 B3 12K、A1 60K 与 B4 12K 两组的位置、尺度、旋转、不透明度均逐位相等，每例 SH 均有变化。冻结会保留先前存在的离面点。A2 40K → 60K 的一致性 AbsRel 从 0.3868 到 0.3904，只有 10/34 例改善，尚不能断言完全收敛。
 - **计划**。取消独立 A4-1 / 2，原 A4-3 / 4 合并为 A4，原 A4-5 并入 A3。A4 只评一条训练曲线，报告组合收益。A3 先用原距离 L1 验证联合训练配方，保留历史 Chamfer 设计。E6-5-2 仍从 A1 起。数据、方法与判据见 [A4 §1–6，十点复盘 §7](E6_2_A4_FACE_GEOMETRY.md)。
+
+- **实现与门禁（2026-12-28）**。已加入 [143 核心](143_a4_geometry_core.py)、[144 训练/预检/重载](144_train_a4.py)、[145 评测](145_eval_a4.py)、[146 五源审计](146_prepare_a4_data.py) 与 H100 薄壳 `dubai_h100/22_e6_2_a4.sh` / `23_e6_2_a4_eval.sh`。CPU 自检确认 176 几何行 / 192 SH 行、E8 起点导出严格一致、S1/S2/SH/buffer 逐位冻结、F 的 ED=2m / F=0.4 小图对拍、五源采样比例与输入/目标损失反传；实际可训练参数量 224,880,128（S3 适配 530,432；stage3 100,680,704；DPT 123,487,744；decoder LN 1,024；几何 176 行 180,224）。torchrun 入口在短测前强制 preflight；200 步固定 60K 调度（stop=200，schedule=60000），正式 60K 需短测 acceptance 与锁定标定且从原 E8 启动；不自动启动颜色训练。
+
+- **H100 只读审计结果（未提交训练）**。`ue_417_fs/lists/train.txt` 416 行、转换目录 80,421 个 npy / 419 个 json，但未发现实际 face mask 文件，UE 原始 cameras.json 无可用非空 `mask_path`；WildRGB-D 共享盘 `wildrgbd/data` 与节点本地 `wildrgbd_fs` 仅 `razor`，本地 `lists/train.txt` 3 行、缺 `val.txt`、无 `_PREP_DONE`、共享盘无 `wildrgbd_fs`；预期 DL3DV 清单 `/dl3dv/dl3dv_2k_fs_768/dl3dv_train.txt` 不存在。Hypersim train/val 605/75、G-Objaverse 10,323、BlendedMVS 194 行已确认。按 §9 缺源/缺掩码门禁不通过，因此**未提交 200 步短测或 60K，无作业号、训练日志或评测结果**；需先补 UE 脸区标注与 WildRGB-D 共享转换清单并锁定 DL3DV 开发清单。
 
 ## 2026-12-28 · E6-5-1 双前向几何/颜色交叉组合评测
 

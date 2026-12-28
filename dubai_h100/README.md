@@ -202,6 +202,8 @@ DATA_SATA="${DATA_SATA:?请设置，例如 /data/sata/hq-gsced-sc/hq_gsced_sc_qm
 | `18_wildrgbd_convert.sh` | 23j | 登录节点 | WildRGB-D → E6-2 契约：`run`（WR_SHARDS=16 份 nohup，自带 skip-existing，只转已解压类别）/ `status` / `merge`（合并 lists/train_*.txt → train.txt，写 `_PREP_DONE`）。口径见 `finesplat/23j_prepare_wildrgbd.py` 头注释 |
 | `20_e6_5_1_eval.sh` | — | 登录节点提交 + 1 卡作业 | E6-5-1 双前向几何/颜色交叉评测：快照 140/70/90/91/71/11/12/12d + config，提交 1 卡（80G / 4 h），自动从 `paired-b4` 加 B4_8K / B4_12K 单模型参照；输出 `summary.md/json`、`acceptance/`、`figures/`、`per_scene/`、`ply/`、`timing.json`，完成标记 `E6_5_1_DUAL_FORWARD_DONE`。见下方段落 |
 | 21_e6_5_2_short.sh | — | 登录节点提交 + 8 卡作业 | E6-5-2 双前向颜色适配：preflight（step0 / 完整双路径 / 单批次对照 / 8 卡同步）→ 200 步短测（12K 调度只停 200）→ 独立重载与恢复验收；默认 short，E6_5_2_MODE=formal 才进入 12K 正式入口（不自动启动） |
+| `22_e6_2_a4.sh` | — | 登录节点提交 + 8 卡作业 | E6-2-A4 五源深度训练：默认 short（preflight → 200 步 60K 调度 → 独立重载/200→201 恢复）；`E6_2_A4_MODE=formal` 仅在短测 acceptance + calibration 存在时提交 60K，从原 E8 50K EMA 独立启动。缺 UE 掩码/WildRGB-D 或 manifest 不通过时拒绝提交，不自动启动颜色训练 |
+| `23_e6_2_a4_eval.sh` | — | 登录节点提交 + 1 卡作业 | E6-2-A4 开发/最终评测：UE 人脸覆盖、深度、前后分向、F 逐贡献、鼻/眼/嘴/轮廓，Hypersim/WildRGB-D 与 DL3DV 遗忘；权重显式传 `A4_EVAL_CKPTS='E8_50K=...;A1_60K=...;A2_60K=...'` |
 
 `canada_h100/` 里的 13 / 52 / 57 / 74（上传）、10～12（SA 训练）、66～69（数据下载）、60～65（E8）**没有迁**，
 用到时再按同样方式在本目录重写。
