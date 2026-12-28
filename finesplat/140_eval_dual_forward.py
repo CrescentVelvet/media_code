@@ -1859,15 +1859,24 @@ def write_markdown(path, state, summary, acceptance_digest, timing_summary, run_
     L.append("- 期望深度 ED/alpha 检查：{} 组；max_abs 最大 = {:.3g} / {:.3g}".format(
         acceptance_digest["n_ed_checks"], acceptance_digest["max_ed_max_abs"],
         acceptance_digest["max_ed_alpha_max_abs"]))
-    if acceptance_digest.get("historical") is not None:
-        hc = acceptance_digest["historical"]
-        if hc.get("performed"):
-            L.append("- 同源回放 vs 历史 paired.json：PSNR 最大差 **{:.3e} dB**，"
-                     "几何指标最大差 **{:.3e}**；超阈值 {} 项".format(
-                         hc["max_abs_diff_psnr"], hc["max_abs_diff_geom"],
-                         len(hc.get("violations", []))))
-        else:
-            L.append("- 同源回放 vs 历史 paired.json：未提供（仅本地海思冒烟）")
+    hist = acceptance_digest.get("historical")
+    if isinstance(hist, dict) and "performed" in hist:
+        hist_entries = [hist]
+    elif isinstance(hist, dict):
+        hist_entries = list(hist.values())
+    else:
+        hist_entries = []
+    performed = [h for h in hist_entries if isinstance(h, dict) and h.get("performed")]
+    if performed:
+        max_psnr = max(h.get("max_abs_diff_psnr", 0.0) for h in performed)
+        max_geom = max(h.get("max_abs_diff_geom", 0.0) for h in performed)
+        n_viol = sum(len(h.get("violations", [])) for h in performed)
+        n_items = sum(len(h.get("items", [])) for h in performed)
+        L.append("- 同源回放 vs 历史 paired.json：{} 项，PSNR 最大差 **{:.3e} dB**，"
+                 "几何指标最大差 **{:.3e}**；超阈值 {} 项".format(
+                     n_items, max_psnr, max_geom, n_viol))
+    elif hist_entries:
+        L.append("- 同源回放 vs 历史 paired.json：未提供（仅本地海思冒烟）")
     L.append("")
 
     L.append("## 权重与配置")
@@ -1971,7 +1980,7 @@ def write_markdown(path, state, summary, acceptance_digest, timing_summary, run_
         L.append("| {} | {} | {:.4f} | {:.4f} | {:.4f} |".format(
             key, st["n"], st["median"], st["min"], st["max"]))
     L.append("")
-    L.append("峰值显存（torch.cuda.max_memory_allocated，含常驻模型）：全局最大 **{:.2f} GiB**；"
+    L.append("峰值显存（torch.cuda.max_memory_allocated，含常驻模型）：分阶段最大值中的最大 **{:.2f} GiB**；"
              "按阶段中位：{}".format(
                  timing_summary["global_peak_gib"],
                  ", ".join("{}={:.2f}GiB".format(k, v["median"])
@@ -2268,8 +2277,7 @@ def main():
         f.write("\n完整逐视角统计见 `geometry_freeze.json`。\n")
 
     # ---- 耗时与峰值显存 ----
-    timing_summary = {"timing_s": {}, "peak_gib": {}, "global_peak_gib": float(
-        torch.cuda.max_memory_allocated() / float(2 ** 30))}
+    timing_summary = {"timing_s": {}, "peak_gib": {}, "global_peak_gib": 0.0}
     for k, vals in state["timing_lists"].items():
         a = np.array(vals, dtype=np.float64)
         timing_summary["timing_s"][k] = {
@@ -2282,6 +2290,11 @@ def main():
             "n": int(len(a)), "mean": float(a.mean()), "median": float(np.median(a)),
             "min": float(a.min()), "max": float(a.max()),
         }
+    timing_summary["peak_gib_max_by_stage"] = {
+        k: float(max(v)) for k, v in state["peak_lists"].items() if len(v)}
+    if timing_summary["peak_gib_max_by_stage"]:
+        timing_summary["global_peak_gib"] = float(
+            max(timing_summary["peak_gib_max_by_stage"].values()))
     timing_summary["models_build_s"] = {s: models[s]["build_s"] for s in SOURCE_LABELS}
     timing_summary["ref_models_build_s"] = {
         lab: models["extra_refs"][lab]["build_s"] for lab in models.get("extra_refs", {})}
