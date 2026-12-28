@@ -94,6 +94,7 @@ scp hq_h100:~/remote_file .
 ```
 
 `rsync -e ssh ... hq_h100:path` 同样会读 `~/.ssh/config`，不需要额外加 `-J`。
+**训练权重下载到本机的固定位置（2026-12-28 峰哥定）：`D:\dataset\模型结果\<实验编号>-<规格>\`**（如 `E6-2-B4-ABLATION_768_P8_GPP16\`），目录里放仅评测用的 pt、`README.txt`（来源作业、配方、sha256）和 `SHA256SUMS`；旧的 `D:\dataset\测试数据\前馈重建训练结果\` 已停用（内容已复制过去）。大文件（>1 GB）不要用单流 `scp` / `ssh cat`：经温哥华跳板只有 0.3～1.7 MB/s，且跳板机会周期性关闭 SSH 连接（放行约 25 min、拦截 25～30 min），单流会卡死、多路并发会互相截断同一文件。可靠做法：服务器端先 `sha256sum` 出校验文件，本机按 256 MB 分块 `ssh hq_h100 "tail -c +<off> <file> | head -c <len>"` 逐块校验长度后追加，失败每 2 min 重试并断点续传，完成后比对 sha256。Windows 版 `scp` 不能直接写带中文的目标路径。
 **WSL 里的 ssh 不读 Windows 的 config 和密钥**，要在 WSL 跑 rsync 时，须先把两把私钥和 config 复制进 WSL 的
 `~/.ssh/`（权限 600），这一步尚未配置。
 
