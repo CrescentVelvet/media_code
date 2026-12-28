@@ -3,7 +3,7 @@
 @@ -970,7 +970,8 @@
      }
      vec2 v2 = vec2(-v1.y, v1.x);
-
+ 
 -    float opF = clamp(opacity, 0.0, 1.0);
 +    // Compensate part of the lost Gaussian mass during interactive rendering only.
 +    float opF = clamp(opacity * (uAlphaCutoff > 0.01 ? 1.45 : 1.0), 0.0, 1.0);
@@ -12,38 +12,40 @@
      }
 @@ -2300,6 +2301,7 @@
  };
-
+ 
  struct SceneGpuData {
 +    int b005Side = 0;  // derived on load, including .lgsc cache hits
      uint64_t geometryGen = 0;
      int rawSplats = 0;
      int numSplats = 0;
-@@ -5349,8 +5351,13 @@
+@@ -5349,8 +5351,15 @@
          const bool isDragActive = (locTouchActive || locSettleGrace) && (effRenderMode == 0);
          // 拖动期间收缩高斯 σ：填充率瓶颈是每像素被 ~130 层高斯重复覆盖（134 万高斯场景 GPU draw 102 ms/帧），
          // σ×0.7 → 面积×0.49；仍按 3σ 截断所以边缘平滑，松手后自动恢复（2026-12-26）
 +        const int dragSide = isDragActive && curScene ? curScene->b005Side : 0;
++        // 640² 十视角约 95 万可见高斯，拖动时的瓶颈是排序而不是填充；数量接近高清档时沿用高清档的拖动参数
++        const int dragSideEff = (dragSide == 640 && curScene->numSplats > 600000) ? 768 : dragSide;
          if (isDragActive) {
 -            locSplatScale *= locDragSplatScale;
 +            if (dragSide) {
-+                locDragResScale = std::min(locDragResScale, dragSide == 640 ? 0.60f : 0.40f);
++                locDragResScale = std::min(locDragResScale, dragSideEff == 640 ? 0.60f : 0.40f);
 +                locPrimMode = 2;
 +            }
-+            locSplatScale *= dragSide == 640 ? 0.86f : locDragSplatScale;
++            locSplatScale *= dragSideEff == 640 ? 0.86f : locDragSplatScale;
          }
          g_viewer.statsInteractiveMode.store(false);
-
-@@ -5770,7 +5777,8 @@
+ 
+@@ -5770,7 +5779,8 @@
                  const int useSh1 = (curScene && curScene->hasSh1 &&
                                      (effRenderMode == 0 || effRenderMode == 2)) ? 1 : 0;
                  const float sh1Scale = curScene ? curScene->sh1Scale : 1.0f;
 -                const float alphaCutoff = kLosslessOpacityMin;
 +                // Cull faint tails before rasterization. Projection and vertex exponent must use the same cutoff.
-+                const float alphaCutoff = dragSide == 640 ? 0.018f : (dragSide == 768 ? 0.065f : kLosslessOpacityMin);
++                const float alphaCutoff = dragSideEff == 640 ? 0.018f : (dragSideEff == 768 ? 0.065f : kLosslessOpacityMin);
                  const float dragOnlyScale = (baseW > 0) ? (static_cast<float>(effW) / static_cast<float>(baseW)) : 1.0f;
                  const float minMinorRad = (effRenderMode == 0) ? (0.70f * dragOnlyScale) : 0.0f;
-
-@@ -5822,7 +5830,7 @@
+ 
+@@ -5822,7 +5832,7 @@
                  // V6: Cache texSplatF16 during 320 ms contourFadeActive crossfade when scene & camera
                  // are unchanged — skips full 3.2M compute+compact+draw and composites cached FBO (~0.3 ms/frame).
                  const bool canReuseSplatF16 =
@@ -52,13 +54,14 @@
                      !locProfileGpu &&
                      useSplatF16 && !useDragFbo && !usePullPush &&
                      texSplatF16 != 0 &&
-@@ -8882,6 +8890,11 @@
+@@ -8882,6 +8892,12 @@
      const int rawN = scene ? scene->rawSplats : 0;
      const int activeN = scene ? scene->numSplats : 0;
      const size_t numCams = cams.size();
 +    // B005 exports 16 splats per 8x8 patch. Detect both cached and newly packed scenes.
++    // Both B005 tiers use ten views; only the resolution differs.
 +    if (scene && numCams == 10 && (cams[0].width == 640.f || cams[0].width == 768.f) &&
-+        cams[0].height == cams[0].width && rawN == (cams[0].width == 640.f ? 4 : 10) * cams[0].width * cams[0].width / 4) {
++        cams[0].height == cams[0].width && rawN == 10 * cams[0].width * cams[0].width / 4) {
 +        scene->b005Side = static_cast<int>(cams[0].width);
 +    }
      if (!cacheHit && ctx->maxSplats <= 0 && scene && scene->numSplats > 0) {
@@ -77,7 +80,7 @@
 +
 +  @Builder
 +  b005PresetButton() {
-+    Button(this.b005Resolution === 640 ? '快速 640² · 4 帧' : '高清 768² · 10 帧')
++    Button(this.b005Resolution === 640 ? '快速 640² · 10 帧' : '高清 768² · 10 帧')
 +      .height(28)
 +      .fontSize(12)
 +      .fontColor('#FFFFFF')
@@ -94,7 +97,7 @@
                this.pipeProgress = Math.max(4, Math.min(96, Math.round(4 + eventReadyMs * 0.92)));
                this.pipeLabel = `② B005 重建 · ${eventLabel}`;
 -              this.pipeDetail = '768² · 10 视角 · 约 40 秒';
-+              this.pipeDetail = `${this.b005Resolution}² · ${this.b005Resolution === 640 ? 4 : 10} 视角`;
++              this.pipeDetail = `${this.b005Resolution}² · 10 视角`;
              }
              return;
            }
@@ -118,7 +121,7 @@
        );
        if (this.b005Engine) {
 -        this.pipeDetail = 'B005 自训模型重建中 · 20 段 NPU + GPU 注意力（768² · 10 视角）...';
-+        this.pipeDetail = `B005 重建中 · ${this.b005Resolution}² · ${this.b005Resolution === 640 ? 4 : 10} 视角`;
++        this.pipeDetail = `B005 重建中 · ${this.b005Resolution}² · 10 视角`;
        }
        // Overlap thumbnail JPEG packing concurrently behind NPU Stage A/B/C reconstruction.
        const thumbCount = (this.minimalMode && this.cameraDemoMode) ? 1 : 10;
@@ -179,15 +182,21 @@
                  .fontSize(14)
                  .fontWeight(FontWeight.Medium)
                  .letterSpacing(1.2)
-@@ -4844 +4864 @@
+@@ -4841,7 +4861,7 @@
+       
+     .margin({ top: 6 })
+       
 -  Text('768² · 10 视角 · 约 40 秒')
-+  Text(`${this.b005Resolution}² · ${this.b005Resolution === 640 ? 4 : 10} 视角`)
++  Text(`${this.b005Resolution}² · 10 视角`)
+       
+     .fontSize(11)
+       
 @@ -4968,7 +4988,7 @@
              Text(this.pipeLabel)
                .fontSize(13)
                .fontColor('#BAE6FD')
 -            Text(`已用 ${this.pipeElapsedSec}s · 768² · 10 视角 · 约 40 秒`)
-+            Text(`已用 ${this.pipeElapsedSec}s · ${this.b005Resolution}² · ${this.b005Resolution === 640 ? 4 : 10} 视角`)
++            Text(`已用 ${this.pipeElapsedSec}s · ${this.b005Resolution}² · 10 视角`)
                .fontSize(11)
                .fontColor('#94A3B8')
            }
@@ -271,5 +280,5 @@
 +  useSsboSrc?: boolean,
 +  dragSplatScale?: number,
  ) => void;
-
+ 
  export const setRefitOverrides: (

@@ -91,7 +91,7 @@ def main() -> None:
         for vstr in args.views:
             idx = [int(s) for s in vstr.split(",")]
             image = np.stack([resize_bilinear_app(imgs[v], r) for v in idx])   # [V,3,R,R]
-            wrap = m98.K9050Appearance(model, r, r, v).to(dev)
+            wrap = m98.K9050Appearance(model, r, r, len(idx)).to(dev)
             t0 = time.time()
             with torch.no_grad():
                 out = wrap(torch.from_numpy(image).to(dev),

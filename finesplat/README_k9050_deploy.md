@@ -10,7 +10,7 @@ NNRt 执行器（逐段加载 → 执行 → CPU 中转 → 卸载），模型�
 
 ## 一站式快速重建（2026-12-28）
 
-首页顶部点 **快速 640² · 4 帧** 可切到 **高清 768² · 10 帧**。两档均正常采集和解算位姿。快速档在一段已有 60 帧采集上回放三次，含场景加载用时 7.68–7.97 s，高清档推理约 30 s。切换仅当前页面有效。快速档十帧 PSNR 20.70 dB，高清档 23.56 dB，差距来自 4 视角和 640² 的输入，属预期代价，归因见 [App 改动清单 §15](APP_CHANGES_k9050.md#fast_quality)；两档对比、查看器测试口径及外部工程补丁见 [§14](APP_CHANGES_k9050.md#fast640)。全部改动的时间线见 [§0 改进总览](APP_CHANGES_k9050.md#summary)。
+首页顶部点 **快速 640² · 10 帧** 可切到 **高清 768² · 10 帧**。两档都用十个输入视角，只差分辨率。在一段已有 60 帧采集上回放，快速档一站式 17.73 / 17.82 s，高清档推理链约 27.4 s。切换仅当前页面有效。同一段采集的十帧 PSNR：快速 24.81 dB，高清 28.70 dB；分辨率的影响随场景在 1.1 到 4.1 dB 之间，视角数不能减，归因见 [App 改动清单 §15](APP_CHANGES_k9050.md#fast_quality)；快速档与高清档预加载的实现和实测见 [§16](APP_CHANGES_k9050.md#fast640v10)，旧的 4 视角快速档见 [§14](APP_CHANGES_k9050.md#fast640)。全部改动的时间线见 [§0 改进总览](APP_CHANGES_k9050.md#summary)。
 
 已有本机 App 工程和 bundle 可直接运行下面的 PowerShell 命令。103 会覆盖安装、使用手机最近一次已有位姿的采集数据并新建场景。此入口跳过前端，测完整一站式用时请按 §14 做回放。
 
@@ -18,14 +18,15 @@ NNRt 执行器（逐段加载 → 执行 → CPU 中转 → 卸载），模型�
 pwsh -File finesplat/103_deploy_b005_hap.ps1 -AppDir ..\LoopGS-BA-ondevice-harmonyos -Target B005_RECON_FAST -OutDir ..\finesplat_results\fast640
 ```
 
-只在需要重编快速档模型时先运行下列 WSL 命令。依赖本机 finesplat、mvp 两个环境及已配置的 CANN / omg。请使用绝对路径，脚本会切换到输出目录，生成 19 段模型并写入 App bundle。保留原 768² 模型以支持切档。
+只在需要重编快速档模型时先运行下列 WSL 命令。依赖本机 finesplat、mvp 两个环境及已配置的 CANN / omg。请使用绝对路径，脚本会切换到输出目录，生成 19 段 640² / 10 视角模型并写入 App bundle（`B005_FAST_VIEWS=4` 可导出旧的 4 视角版）。保留原 768² 模型以支持切档。DPT 段逐视角运行，`B005_FAST_REUSE_INT8` 指向已有的 640² INT8 目录时可跳过校准与量化。
 
 ```bash
 cd /mnt/c/code/media_code
 B005_CKPT=/mnt/d/dataset/测试数据/前馈重建训练结果/E8-1-A1-ABLATION_768_P8_GPP16/stage1_768b_p8g16_step_0020000_6k_20.pt \
 B005_CALIB_CASE=/mnt/d/dataset/测试数据/海思端侧重建拍摄数据v2/case1_nopose_recentered \
 B005_APP_DIR=/mnt/c/code/LoopGS-BA-ondevice-harmonyos \
-B005_FAST_DIR="$HOME/b005_fast640" \
+B005_FAST_DIR="$HOME/b005_fast640_v10" \
+B005_FAST_REUSE_INT8="$HOME/b005_138_check/int8" \
 bash finesplat/138_compile_b005_fast.sh
 ```
 

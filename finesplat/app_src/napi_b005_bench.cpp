@@ -514,10 +514,10 @@ std::vector<PartSpec> MakeChain(int R) {
 }
 const char *kRefFile = "b005_ref_outputs.f32";
 constexpr int kViews = 10;  // 前端与查看器始终用完整的十个相机
-constexpr int kFastViews = 4;
+constexpr int kFastViews = 10;   // 快速档只降分辨率，不减视角：4 视角会让未输入的中间视角掉约 4 dB（APP_CHANGES §15）
 
 static int InferenceViews(int res) { return res == kFastSide ? kFastViews : kViews; }
-static int SourceView(int res, int v) { return res == kFastSide ? 3 * v : v; }
+static int SourceView(int res, int v) { return res == kFastSide ? (kViews / kFastViews) * v : v; }
 
 struct B005Ctx {
     std::string modelsDir;
@@ -951,16 +951,16 @@ void Execute(napi_env env, void *data) {
     const size_t NP = chain.size();
     const size_t NV = static_cast<size_t>(views);
     // NPU 权重内存有进程级预算（实测 4 段常驻 252 MB 后再加载 140 MB 失败），
-    // 高清档只常驻一段；快速档工作区较小，允许预加载下一段。
+    // 最多相邻两段共存；加载失败时回退为单段。
     std::map<std::string, std::vector<uint8_t>> store;
     std::map<std::string, bool> storeF16;     // store 里各张量是否 FP16（g_* 段的 FP16 输出、GPU 的 ctx）
     std::vector<uint8_t> cvtBuf;              // srcBytes 的 dtype 转换缓冲
     std::vector<double> loadMs(NP, 0.0), partMs(NP, 0.0), ioMs(NP, 0.0);
-    // 640² 每次最多保留相邻两段。工作线程只加载，RunSync 始终在当前线程串行执行。
+    // 每次最多保留相邻两段。工作线程只加载，RunSync 始终在当前线程串行执行。
     using Model = std::unique_ptr<NpuModelRunner>;
     std::future<Model> preload;
     size_t pending = NP;
-    bool prefetch = ctx->gpuAttn && ctx->res == kFastSide;
+    bool prefetch = ctx->gpuAttn;   // 768² 从 Stage 2 起同样预加载下一段（Stage 1 两段共存会耗尽 ION，k >= 5 才开始）
     std::unique_ptr<AsyncGpuAttentionWorker> gpuWorker;
     if (ctx->gpuAttn) gpuWorker.reset(new AsyncGpuAttentionWorker());
     double lastGpuWaitMs = 0.0, lastGpuJobMs = 0.0, lastOverlapMs = 0.0;

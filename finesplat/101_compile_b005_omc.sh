@@ -43,12 +43,12 @@ if [ "${B005_GPU_ATTN:-0}" = "1" ]; then
   # 19 段 = stage1 3 + stage2 5 + stage3 9 + DPT 2；链上另有 14 个 GPU 注意力步 + 1 个 CPU 解码步
   G_PARTS="g_s1_tok_pre0 g_s1_mid1 g_s1_end g_s2b_pre0 g_s2b_mid1 g_s2b_mid2 g_s2b_mid3 g_s2b_end g_s3b_pre0 g_s3b_mid1 g_s3b_mid2 g_s3b_mid3 g_s3b_mid4 g_s3b_mid5 g_s3b_mid6 g_s3b_mid7 g_s3b_end"
   if [ "$B005_RES" = 640 ]; then
-    [ "$B005_VIEWS" = 4 ] && [ "$B005_SKIP_DPT" = 1 ] && [ -n "$B005_DPT_OMC_DIR" ] || {
+    { [ "$B005_VIEWS" = 4 ] || [ "$B005_VIEWS" = 10 ]; } && [ "$B005_SKIP_DPT" = 1 ] && [ -n "$B005_DPT_OMC_DIR" ] || {
       echo "❌ 640² 快速档请运行 138_compile_b005_fast.sh" >&2
       exit 1
     }
   elif [ "$B005_VIEWS" != 10 ]; then
-    echo "❌ App 仅 640² 快速档支持 4 视角" >&2
+    echo "❌ 640² 快速档仅支持 4 / 10 视角，其它分辨率固定 10 视角" >&2
     exit 1
   fi
   if [ "$B005_RES" = 640 ] || [ "$B005_RES" -ge 768 ]; then DPT_PARTS="p4_dpt_a_v1 p5_dpt_raw_v1"; else DPT_PARTS="p4_dpt_a_v1 p5_dpt_b_v1"; fi
