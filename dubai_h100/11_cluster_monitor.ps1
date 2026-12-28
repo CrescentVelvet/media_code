@@ -97,6 +97,45 @@ function Out-Table($rows, [string[]]$cols) {   # 按显示宽度手动对齐：�
     $line = ''; foreach ($c in $cols) { $line += ('-' * $w[$c]) + '  ' }; Write-Host $line -ForegroundColor DarkGray   # 表尾分隔线
 }
 function Format-Hours([double]$h) { if ($h -ge 48) { '{0:0.0} 天' -f ($h / 24) } elseif ($h -ge 1) { '{0:0.0} h' -f $h } else { '{0:0} min' -f ($h * 60) } }
+function Format-TqdmClock([double]$sec) {   # tqdm 式计时：>=1h 用 H:MM:SS，否则 MM:SS
+    if ($sec -lt 0 -or [double]::IsNaN($sec)) { return '?' }
+    $s = [int][math]::Round($sec); $h = [int]($s / 3600); $m = [int](($s % 3600) / 60); $ss = $s % 60
+    if ($h -gt 0) { '{0}:{1:00}:{2:00}' -f $h, $m, $ss } else { '{0:00}:{1:00}' -f $m, $ss }
+}
+function Get-FittedLabel([string]$s, [int]$max) {   # 按显示宽度截断，超长补省略号（CJK 占 2 格）
+    if ((Get-DispWidth $s) -le $max) { return $s }
+    $out = ''
+    foreach ($ch in $s.ToCharArray()) {
+        if ((Get-DispWidth ($out + $ch + '…')) -gt $max) { break }
+        $out += $ch
+    }
+    return $out + '…'
+}
+function Write-TqdmBar {   # tqdm 风格进度条： label 27%|██████▍░░░░░░░░░| 16200/60000 [1:23:45<3:42:10, 1.08it/s]
+    param(
+        [string]$Label = '', [int]$LabelWidth = 0,
+        [double]$Pct = 0, [int]$Width = 30,
+        [string]$Stats = '',
+        [string]$BarColor = 'Green'
+    )
+    $Pct = [math]::Max(0.0, [math]::Min(1.0, $Pct))
+    $eighths = ' ▏▎▍▌▋▊▉█'
+    $eighthsTotal = [int][math]::Floor($Pct * $Width * 8)
+    $full = [math]::Min($Width, [int][math]::Floor($eighthsTotal / 8))
+    $part = if ($full -lt $Width) { $eighthsTotal % 8 } else { 0 }
+    $fill = ('█' * $full)
+    $emptyN = $Width - $full
+    if ($part -gt 0) { $fill += $eighths[$part]; $emptyN -= 1 }
+    $empty = ('░' * [math]::Max(0, $emptyN))
+    if ($LabelWidth -gt 0) { $pad = ' ' * [math]::Max(0, $LabelWidth - (Get-DispWidth $Label) + 2) } else { $pad = '  ' }
+    Write-Host ("   " + $Label + $pad) -NoNewline -ForegroundColor White
+    Write-Host ("{0,3:0}%|" -f ($Pct * 100)) -NoNewline -ForegroundColor Cyan
+    Write-Host $fill -NoNewline -ForegroundColor $BarColor
+    Write-Host $empty -NoNewline -ForegroundColor DarkGray
+    Write-Host '|' -NoNewline -ForegroundColor Cyan
+    if ($Stats) { Write-Host (" " + $Stats) -NoNewline -ForegroundColor Gray }
+    Write-Host ''
+}
 function To-Hours([string]$d) {   # 把 Slurm 时长（DAYS-HH:MM:SS 或 HH:MM:SS）换成小时
     if ($d -match '^(\d+)-(\d+):(\d+):(\d+)$') { return [int]$Matches[1]*24 + [int]$Matches[2] + [int]$Matches[3]/60 }
     if ($d -match '^(\d+):(\d+):(\d+)$') { return [int]$Matches[1] + [int]$Matches[2]/60 }
@@ -178,9 +217,17 @@ function Show-Frame([string[]]$lines) {
         foreach ($m in $rows.MIGRATE) {
             if ($m[0] -ne 'sum') { continue }
             $tier = $m[1]; $state = if ([int]$m[5] -ge 1) { '复制中' } elseif ($m[4] -ne '0') { '已结束' } else { '未在运行' }
-            Write-Host ("   {0}：{1}；完成标记 {2} 次、失败标记 {3} 次（重启过会重复计数）" -f $tier, $state, $m[2], $m[3]) -NoNewline
+            $stateColor = if ($state -eq '复制中') { 'Green' } else { 'DarkGray' }
+            Write-Host ("   {0}：{1}；完成标记 {2} 次、失败标记 {3} 次（重启过会重复计数）" -f $tier, $state, $m[2], $m[3]) -ForegroundColor $stateColor
             $ents = @(); foreach ($e in $rows.MIGRATE) { if ($e[0] -eq 'ent' -and $e[1] -eq $tier) { $ents += ,$e } }
-            if ($ents.Count -gt 0) { $txt = ''; foreach ($e in $ents) { $txt += "$($e[3]) $($e[2])%，" }; Write-Host ("   进行中：" + $txt.TrimEnd('，')) } else { Write-Host '' }
+            if ($ents.Count -gt 0) {
+                $labelW = [math]::Max(10, [math]::Min(34, [int](($ents | ForEach-Object { Get-DispWidth $_[3] } | Measure-Object -Maximum).Maximum)))
+                foreach ($e in ($ents | Select-Object -First 8)) {
+                    $p = 0.0; [void][double]::TryParse("$($e[2])", [ref]$p)
+                    Write-TqdmBar -Label (Get-FittedLabel $e[3] $labelW) -LabelWidth $labelW -Pct ($p / 100.0) -Width 30 -BarColor 'Green'
+                }
+                if ($ents.Count -gt 8) { Write-Host ("     … 还有 {0} 个条目进行中" -f ($ents.Count - 8)) -ForegroundColor DarkGray }
+            }
         }
         Write-Host "   共享目录下 _migrate/<tier>.status 是状态文件，_migrate/<tier>/*.log 是各条目的 rsync 日志" -ForegroundColor DarkGray
     }
@@ -188,16 +235,24 @@ function Show-Frame([string[]]$lines) {
     # ── 训练进度 ──
     if ($rows.TRAIN.Count -gt 0) {
         Write-Host "🏋️  训练进度（E6_2_BASE 下的 formal_* 运行）" -ForegroundColor Yellow
-        $barLen = 40
+        $labelW = [math]::Max(8, [math]::Min(28, [int](($rows.TRAIN | ForEach-Object { Get-DispWidth $_[0] } | Measure-Object -Maximum).Maximum)))
         foreach ($t in $rows.TRAIN) {
             $name = $t[0]; $step = 0; [void][int]::TryParse("$($t[1])", [ref]$step)
             $total = 60000; [void][int]::TryParse("$($t[7])", [ref]$total)
             $start = 0L; [void][long]::TryParse("$($t[6])", [ref]$start); $now = 0L; [void][long]::TryParse("$($t[8])", [ref]$now)
-            $pct = if ($total -gt 0) { [math]::Min(1.0, $step / $total) } else { 0 }
-            $filled = [int][math]::Floor($pct * $barLen); $bar = ('#' * $filled) + ('-' * ($barLen - $filled))
-            Write-Host ("   {0}" -f $name) -NoNewline -ForegroundColor White
-            Write-Host ("  [{0}] {1,5:0.0}%  {2}/{3}" -f $bar, ($pct * 100), $step, $total)
-            $line = "      "; $finished = ("$($t[5])" -match 'finished=1')
+            $pct = if ($total -gt 0) { [math]::Min(1.0, $step / [double]$total) } else { 0 }
+            $finished = ("$($t[5])" -match 'finished=1')
+            $elapsed = if ($start -gt 0 -and $now -gt $start) { $now - $start } else { 0 }
+            $rate = if ($elapsed -gt 0 -and $step -gt 0) { $step / $elapsed } else { 0 }
+            $rateTxt = if ($rate -ge 1) { '{0:0.00}it/s' -f $rate } elseif ($rate -gt 0) { '{0:0.00}s/it' -f (1.0 / $rate) } else { '' }
+            $stats = ''
+            if ($finished) {
+                $stats = if ($elapsed -gt 0) { '{0}/{1} [{2}, {3}]' -f $step, $total, (Format-TqdmClock $elapsed), $rateTxt } else { '{0}/{1}' -f $step, $total }
+            } elseif ($start -gt 0 -and $step -gt 50 -and $rate -gt 0) {
+                $stats = '{0}/{1} [{2}<{3}, {4}]' -f $step, $total, (Format-TqdmClock $elapsed), (Format-TqdmClock (($total - $step) / $rate)), $rateTxt
+            }
+            Write-TqdmBar -Label (Get-FittedLabel $name $labelW) -LabelWidth $labelW -Pct $pct -Width 30 -Stats $stats -BarColor $(if ($finished) { 'Green' } else { 'Cyan' })
+            $line = "      "
             if ($finished) {
                 $line += ("已完成（{0}）   每步 {1:0.00} s   总耗时 {2}" -f $t[5], (($now - $start) / [math]::Max($step, 1)), (Format-Hours (($now - $start) / 3600.0)))
             } elseif ($start -gt 0 -and $step -gt 50) {
