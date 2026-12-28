@@ -49,15 +49,23 @@ def log(*args: Any) -> None:
 
 
 def _read_list(path: Path) -> list[Path]:
+    """快速读列表：绝对路径不逐行 realpath（NFS 上 1 万行 resolve 会拖慢数分钟）。"""
     if not path.is_file():
         return []
-    return a4.read_list(path)
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        p = Path(line)
+        out.append(p if p.is_absolute() else Path(os.path.abspath(str(path.parent / p))))
+    return out
 
 
 def _write_list(path: Path, rows: list[Path]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".part")
-    tmp.write_text("\n".join(str(p.resolve()) for p in rows) + ("\n" if rows else ""), encoding="utf-8", newline="\n")
+    tmp.write_text("\n".join(os.path.abspath(str(p)) for p in rows) + ("\n" if rows else ""), encoding="utf-8", newline="\n")
     os.replace(tmp, path)
 
 
@@ -158,7 +166,7 @@ def _probe_depth(path: Path) -> tuple[bool, dict]:
 
 def audit_scene(scene_path: Path, source: str, identity_map: dict | None = None,
                 wildrgb_root: Path | None = None, audit_files: bool = True) -> dict[str, Any]:
-    rec: dict[str, Any] = {"scene_path": str(scene_path.resolve()), "source": source, "ok": False, "reasons": []}
+    rec: dict[str, Any] = {"scene_path": os.path.abspath(str(scene_path)), "source": source, "ok": False, "reasons": []}
     if not scene_path.is_file():
         rec["reasons"].append("scene_json_missing")
         return rec
@@ -302,7 +310,7 @@ def _audit_rows(rows: list[Path], source: str, identity_map: dict | None = None,
 
     def _one(ip):
         i, p = ip
-        rec = audit_scene(p.resolve(), source, identity_map, wildrgb_root, audit_files)
+        rec = audit_scene(Path(os.path.abspath(str(p))), source, identity_map, wildrgb_root, audit_files)
         rec["list_index"] = i
         return rec
 
@@ -384,6 +392,7 @@ def prepare(args) -> int:
     blockers: list[str] = []
     source_rows: dict[str, list[dict]] = {}
     source_lists: dict[str, list[Path]] = {}
+    dropped_scenes: dict[str, list[str]] = {}
     list_hashes: dict[str, str] = {}
     for src, lp in start_files.items():
         if lp is None or not lp.is_file():
@@ -399,10 +408,19 @@ def prepare(args) -> int:
                                        wildrgb_root=Path(args.wildrgbd_root).resolve() if args.wildrgbd_root else None,
                                        audit_files=not args.skip_file_audit, limit=args.audit_limit,
                                        audit_workers=args.audit_workers)
+        if args.strict and not args.audit_limit:
+            bad = [r for r in source_rows[src] if not r.get("ok")]
+            if bad:
+                bad_set = {os.path.abspath(str(r["scene_path"])) for r in bad}
+                source_lists[src] = [p for p in source_lists[src] if os.path.abspath(str(p)) not in bad_set]
+                dropped_scenes[src] = sorted(bad_set)
+                log(f"⚠️ strict: {src} 训练清单剔除 {len(bad)} 个审计失败场景")
     # UE 身份隔离：先锁 5 个最终测试身份，再 seed=777 抽 3 个开发身份，其余训练。
     ue_rows = source_rows.get("ue", [])
     by_identity: dict[str, list[Path]] = defaultdict(list)
     for r in ue_rows:
+        if not r.get("ok"):
+            continue
         by_identity[str(r.get("identity") or "unknown")].append(Path(r["scene_path"]))
     final_ids = sorted([i for i in by_identity if i in FINAL_LOWER])
     remaining = sorted([i for i in by_identity if i not in FINAL_LOWER])
@@ -446,6 +464,13 @@ def prepare(args) -> int:
     # Hypersim val：12 个开发场景（严格门至少 12）。
     hs_val = _read_list(Path(args.hypersim_val).resolve()) if args.hypersim_val else []
     hs_val_audit = _audit_rows(hs_val, "hypersim", audit_files=not args.skip_file_audit, limit=args.audit_limit, audit_workers=args.audit_workers) if hs_val else []
+    if args.strict and not args.audit_limit and hs_val_audit:
+        ok_set = {os.path.abspath(str(r["scene_path"])) for r in hs_val_audit if r.get("ok")}
+        dropped = sorted(os.path.abspath(str(p)) for p in hs_val if os.path.abspath(str(p)) not in ok_set)
+        if dropped:
+            dropped_scenes["hypersim_val"] = dropped
+            hs_val = [p for p in hs_val if os.path.abspath(str(p)) in ok_set]
+            log(f"⚠️ strict: hypersim_val 剔除 {len(dropped)} 个审计失败场景")
     if not hs_val:
         blockers.append("缺 Hypersim val 清单（开发基线/画质窗口）")
     elif len(hs_val) < 12:
@@ -456,13 +481,20 @@ def prepare(args) -> int:
     wr_val = _read_list(Path(args.wildrgbd_val).resolve()) if args.wildrgbd_val else []
     wr_val_audit = _audit_rows(wr_val, "wildrgbd", wildrgb_root=Path(args.wildrgbd_root).resolve() if args.wildrgbd_root else None,
                                audit_files=not args.skip_file_audit, limit=args.audit_limit, audit_workers=args.audit_workers) if wr_val else []
+    if args.strict and not args.audit_limit and wr_val_audit:
+        ok_set = {os.path.abspath(str(r["scene_path"])) for r in wr_val_audit if r.get("ok")}
+        dropped = sorted(os.path.abspath(str(p)) for p in wr_val if os.path.abspath(str(p)) not in ok_set)
+        if dropped:
+            dropped_scenes["wildrgbd_val"] = dropped
+            wr_val = [p for p in wr_val if os.path.abspath(str(p)) in ok_set]
+            log(f"⚠️ strict: wildrgbd_val 剔除 {len(dropped)} 个审计失败场景")
     wr_cats = sorted({str(r.get("category")) for r in source_rows.get("wildrgbd", []) if r.get("category") not in (None, "", "unknown")})
     if not wr_val:
         blockers.append("缺 WildRGB-D 官方 val 清单")
     if len(wr_cats) < 3:
         blockers.append(f"WildRGB-D 已验收类别不足 3: {wr_cats}")
-    wr_train_set = {str(p.resolve()) for p in source_lists.get("wildrgbd", [])}
-    wr_val_set = {str(p.resolve()) for p in wr_val}
+    wr_train_set = {os.path.abspath(str(p)) for p in source_lists.get("wildrgbd", [])}
+    wr_val_set = {os.path.abspath(str(p)) for p in wr_val}
     if wr_train_set & wr_val_set:
         blockers.append("WildRGB-D train/val 场景重叠")
     if args.wildrgbd_prep_done and not Path(args.wildrgbd_prep_done).is_file():
@@ -510,14 +542,17 @@ def prepare(args) -> int:
     scene_meta = {}
     for src, rows in source_rows.items():
         for r in rows:
-            scene_meta[str(Path(r["scene_path"]).resolve())] = {
+            scene_meta[os.path.abspath(str(r["scene_path"]))] = {
                 "source": src, "identity": r.get("identity"), "identity_source": r.get("identity_source"),
                 "category": r.get("category"), "scene_name": r.get("scene_name"),
             }
+    final_test_set = {os.path.abspath(str(x)) for x in ue_splits["final_test"]}
+    dev_set = {os.path.abspath(str(x)) for x in ue_splits["dev"]}
     for r in ue_rows:
-        scene_meta[str(Path(r["scene_path"]).resolve())]["ue_split"] = (
-            "final_test" if str(Path(r["scene_path"]).resolve()) in {str(x.resolve()) for x in ue_splits["final_test"]}
-            else "dev" if str(Path(r["scene_path"]).resolve()) in {str(x.resolve()) for x in ue_splits["dev"]}
+        sp_abs = os.path.abspath(str(r["scene_path"]))
+        scene_meta[sp_abs]["ue_split"] = (
+            "final_test" if sp_abs in final_test_set
+            else "dev" if sp_abs in dev_set
             else "train")
     manifest = {
         "format": "E6-2-A4-manifest-v1",
@@ -538,6 +573,7 @@ def prepare(args) -> int:
                        "test_scene_ids": dl_test_ids, "e651_test_scene_ids": dl_e651_ids},
         },
         "dl3dv_train_count": dl_train_count,
+        "dropped_failed_scenes": dropped_scenes,
         "source_weights": a4.SOURCE_WEIGHTS,
         "source_slots_16": list(a4.SOURCE_SLOTS_16),
         "expected_sample_counts_60k": EXPECTED_SAMPLE_COUNTS,
@@ -613,6 +649,32 @@ def verify_manifest(args) -> int:
             errs.append("DL3DV dev 清单缺失/为空")
         elif len(_read_list(Path(dl["dev_list"]))) < 24:
             errs.append(f"DL3DV dev 场景不足 24: {len(_read_list(Path(dl['dev_list'])))}")
+        if not dl.get("test_list") or not Path(dl["test_list"]).is_file() or len(_read_list(Path(dl["test_list"]))) < 24:
+            errs.append("DL3DV test 清单缺失/不足 24")
+        if len(dl.get("e651_test_scene_ids") or []) < 24:
+            errs.append(f"DL3DV E6-5-1 test ID 不足 24: {len(dl.get('e651_test_scene_ids') or [])}")
+        ue = (m.get("sources") or {}).get("ue", {})
+        sets = {}
+        for k in ("train_list", "dev_list", "test_list"):
+            lp = ue.get(k)
+            sets[k] = {str(x) for x in _read_list(Path(lp))} if lp and Path(lp).is_file() else set()
+        if sets["train_list"] & sets["dev_list"] or sets["train_list"] & sets["test_list"] or sets["dev_list"] & sets["test_list"]:
+            errs.append("UE train/dev/final_test 场景重叠")
+        ids_by = {}
+        for k, key in (("train_list", "train_identities"), ("dev_list", "dev_identities"), ("test_list", "final_test_identities")):
+            ids_by[k] = set(ue.get(key) or [])
+        if ids_by["train_list"] & ids_by["dev_list"] or ids_by["train_list"] & ids_by["test_list"] or ids_by["dev_list"] & ids_by["test_list"]:
+            errs.append("UE train/dev/final_test 身份重叠")
+        dropped = {str(x) for arr in (m.get("dropped_failed_scenes") or {}).values() for x in arr}
+        if dropped:
+            for src in list(a4.SOURCES) + ["hypersim_val", "wildrgbd_val"]:
+                ent = (m.get("sources") or {}).get(src, {})
+                for lk in ("train_list", "val_list", "dev_list", "test_list"):
+                    lp = ent.get(lk)
+                    if lp and Path(lp).is_file():
+                        hit = dropped & {str(x) for x in _read_list(Path(lp))}
+                        if hit:
+                            errs.append(f"{src}.{lk} 仍含审计失败场景 {len(hit)} 个")
     if errs:
         for e in errs:
             log(f"❌ manifest gate: {e}")

@@ -9,6 +9,14 @@
   * 鼻/眼周/嘴部按关键点建子区，关键点缺失时退化为分割类并记录；
   * 缺失/低置信帧写空 mask 并记录，不静默当零误差。
 
+默认流程（--parser-backend bisenet_onnx，20 分片约 20-30 分钟）：
+  1) OpenCV YuNet 在原始 2048² 上检脸；
+  2) BiSeNet ONNX（faceparser.onnx，CelebAMask-HQ 19 类）512² 裁剪分割；
+  3) ONNX MediaPipe face_landmarks_detector（478 点）256² 紧裁剪生成鼻/眼周/嘴子区；
+  4) 解析门 + 时域一致性筛孤立误检；缺失/被筛帧仍写空 mask 并记录。
+线程说明：OpenCV DNN 默认建 192 线程池，必须 A4_FACE_CV_THREADS=2（脚本内已 setNumThreads）；
+ONNX Runtime 用 A4_FACE_ORT_THREADS=4。--parser-backend segformer 保留旧 SegFormer+MediaPipe 兜底。
+
 输出：
   <scene_dir>/face_masks/<stem>.png             # face_inner，未腐蚀；loader 会在 768 内收 2px
   <scene_dir>/face_masks/regions/<stem>.npz     # face/face_inner/nose/eyes/mouth/contour (+ extras)
@@ -795,9 +803,11 @@ def merge_qc(args) -> int:
         e = by_id[s["identity"]]
         e["scenes"] += 1; e["frames"] += s["n_frames"]; e["accepted"] += s["n_accepted"]
     acc_rows = [r for r in rows if str(r.get("accepted")) == "1"]
+    methods = sorted({str(s.get("method")) for s in scenes if s.get("method")})
     summary = {
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "method": MODEL_METHOD,
+        "method": methods[0] if len(methods) == 1 else "mixed:" + ",".join(methods),
+        "methods": methods,
         "n_scenes": len(scenes), "n_frames": len(rows), "n_accepted_frames": len(acc_rows),
         "accepted_frac": round(len(acc_rows) / max(1, len(rows)), 4),
         "n_scenes_with_any_face": int(sum(1 for s in scenes if s.get("n_accepted", 0) > 0)),
@@ -815,12 +825,16 @@ def merge_qc(args) -> int:
         },
     }
     _write_json(qc / "annotation_summary.json", summary)
+    final_ids = {"wallace", "fei", "zhen", "maria", "rowan"}
     review = [r for r in rows if str(r.get("accepted")) == "1" and
               (str(r.get("lm_ok")) != "1" or str(r.get("subregion_source")) in ("2", "3"))]
-    with open(qc / "manual_review_frames.txt", "w", encoding="utf-8") as f:
-        for r in review:
-            f.write(f"{r['scene']}\t{r['stem']}\tid={r['identity']}\tlm={r.get('lm_ok')}\t"
-                    f"sub={r.get('subregion_source')}\tsupport={r.get('temporal_support')}\n")
+    for name, rows_out in (("manual_review_frames.txt", review),
+                           ("manual_review_final_test.txt",
+                            [r for r in review if str(r.get("identity")) in final_ids])):
+        with open(qc / name, "w", encoding="utf-8") as f:
+            for r in rows_out:
+                f.write(f"{r['scene']}\t{r['stem']}\tid={r['identity']}\tlm={r.get('lm_ok')}\t"
+                        f"sub={r.get('subregion_source')}\tsupport={r.get('temporal_support')}\n")
     (qc / "_UE_FACE_DONE").write_text(time.strftime("%Y-%m-%dT%H:%M:%S%z") + "\n", encoding="utf-8")
     log(f"✅ merge: scenes={len(scenes)} frames={len(rows)} accepted={len(acc_rows)} "
         f"({summary['accepted_frac']:.1%}) review_rows={len(review)} → {qc}")
