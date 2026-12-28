@@ -98,54 +98,48 @@ def _install_c_into_full_model(model_c, branch, ckpt):
         model_c.gaussian_decoder[1].weight[ids] = ema["gaussian_decoder_color_rows"].to(ids.device)
 
 
-def _full_dual_trained_check(model, model_class, cfg, base_state, branch, ckpt, device, pair, baseline):
-    model_c = m.build_model(model_class, cfg, base_state, device, freeze=True)
-    try:
-        _install_c_into_full_model(model_c, branch, ckpt)
-        inp, tgt = pair[0], pair[1]
-        with torch.no_grad():
-            cam_g, g_field = m.full_model_field(model, inp, tgt, amp=False)
-            cam_c, c_field = m.full_model_field(model_c, inp, tgt, amp=False)
-            full_merged = m.merge_with_color(g_field, c_field.feature)
-            shared_meta = m.shared_prefix_and_g_field(model, inp, tgt)
-            shared_feature = branch.decode_feature_from_shared(
-                shared_meta["shared"], model.dpt_head, model.gaussian_decoder[0],
-                h=shared_meta["h"], w=shared_meta["w"], patch=model.patch_size, v=shared_meta["v"],
-            )
-            shared_merged = m.merge_with_color(shared_meta["g_field"], shared_feature)
-            full_render, full_losses, full_hook = m.render_and_capture(
-                model, full_merged, cam_g, tgt["image"], expect_geom=baseline["geom"],
-            )
-            shared_render, shared_losses, shared_hook = m.render_and_capture(
-                model, shared_merged, shared_meta["cameras"], tgt["image"], expect_geom=baseline["geom"],
-            )
-        geom = {k: m._max_abs(getattr(full_merged, k), baseline["geom"][k]) for k in m.GEOM_FIELDS}
-        feat_vs_shared = m._max_abs(full_merged.feature, shared_merged.feature)
-        render_vs_shared = m._max_abs(full_render, shared_render)
-        geom_max = max(list(geom.values()) + [feat_vs_shared, render_vs_shared])
-        _require(geom_max == 0.0, f"训练后完整双路径 vs 共享路径非零差: geom={geom} feat={feat_vs_shared} render={render_vs_shared}")
-        _require(full_hook["max_abs"]["feature_arg"] == 0.0 and shared_hook["max_abs"]["feature_arg"] == 0.0,
-                 "训练后渲染器 feature 与合并场不一致")
-        _require(max(full_hook["max_abs"][k] for k in ("xyz", "rotation", "scale", "opacity")) == 0.0,
-                 "完整双路径渲染器几何输入非零")
-        _require(max(shared_hook["max_abs"][k] for k in ("xyz", "rotation", "scale", "opacity")) == 0.0,
-                 "共享路径渲染器几何输入非零")
-        return {
-            "geometry_max_abs": {k: float(v) for k, v in geom.items()},
-            "feature_full_vs_shared_max_abs": float(feat_vs_shared),
-            "render_full_vs_shared_max_abs": float(render_vs_shared),
-            "full_loss_l2": float(full_losses["l2_loss"].detach()),
-            "shared_loss_l2": float(shared_losses["l2_loss"].detach()),
-            "full_render_sha256": m.tensor_sha256(full_render),
-            "shared_render_sha256": m.tensor_sha256(shared_render),
-            "full_geom_hash": {k: m.tensor_sha256(getattr(full_merged, k)) for k in m.GEOM_FIELDS},
-            "hook_target": m._compare_hook(full_hook),
-            "hook_self_unused": None,
-        }
-    finally:
-        del model_c
-        torch.cuda.empty_cache()
-
+def _full_dual_trained_check(model, model_c, branch, ckpt, pair, baseline):
+    """完整 C 模型（model_c 已由所有 rank 同步构造）对拍共享前段路径。"""
+    _install_c_into_full_model(model_c, branch, ckpt)
+    inp, tgt = pair[0], pair[1]
+    with torch.no_grad():
+        cam_g, g_field = m.full_model_field(model, inp, tgt, amp=False)
+        cam_c, c_field = m.full_model_field(model_c, inp, tgt, amp=False)
+        full_merged = m.merge_with_color(g_field, c_field.feature)
+        shared_meta = m.shared_prefix_and_g_field(model, inp, tgt)
+        shared_feature = branch.decode_feature_from_shared(
+            shared_meta["shared"], model.dpt_head, model.gaussian_decoder[0],
+            h=shared_meta["h"], w=shared_meta["w"], patch=model.patch_size, v=shared_meta["v"],
+        )
+        shared_merged = m.merge_with_color(shared_meta["g_field"], shared_feature)
+        full_render, full_losses, full_hook = m.render_and_capture(
+            model, full_merged, cam_g, tgt["image"], expect_geom=baseline["geom"],
+        )
+        shared_render, shared_losses, shared_hook = m.render_and_capture(
+            model, shared_merged, shared_meta["cameras"], tgt["image"], expect_geom=baseline["geom"],
+        )
+    geom = {k: m._max_abs(getattr(full_merged, k), baseline["geom"][k]) for k in m.GEOM_FIELDS}
+    feat_vs_shared = m._max_abs(full_merged.feature, shared_merged.feature)
+    render_vs_shared = m._max_abs(full_render, shared_render)
+    geom_max = max(list(geom.values()) + [feat_vs_shared, render_vs_shared])
+    _require(geom_max == 0.0, f"训练后完整双路径 vs 共享路径非零差: geom={geom} feat={feat_vs_shared} render={render_vs_shared}")
+    _require(full_hook["max_abs"]["feature_arg"] == 0.0 and shared_hook["max_abs"]["feature_arg"] == 0.0,
+             "训练后渲染器 feature 与合并场不一致")
+    _require(max(full_hook["max_abs"][k] for k in ("xyz", "rotation", "scale", "opacity")) == 0.0,
+             "完整双路径渲染器几何输入非零")
+    _require(max(shared_hook["max_abs"][k] for k in ("xyz", "rotation", "scale", "opacity")) == 0.0,
+             "共享路径渲染器几何输入非零")
+    return {
+        "geometry_max_abs": {k: float(v) for k, v in geom.items()},
+        "feature_full_vs_shared_max_abs": float(feat_vs_shared),
+        "render_full_vs_shared_max_abs": float(render_vs_shared),
+        "full_loss_l2": float(full_losses["l2_loss"].detach()),
+        "shared_loss_l2": float(shared_losses["l2_loss"].detach()),
+        "full_render_sha256": m.tensor_sha256(full_render),
+        "shared_render_sha256": m.tensor_sha256(shared_render),
+        "full_geom_hash": {k: m.tensor_sha256(getattr(full_merged, k)) for k in m.GEOM_FIELDS},
+        "hook_target": m._compare_hook(full_hook),
+    }
 
 def _optimizer_steps(opt) -> list[int]:
     sd = opt.state_dict()
@@ -425,11 +419,20 @@ def main() -> int:
     cmp = _compare_expectations(compact, scenes[rank], f"reload rank={rank} scene={compact['scene']}")
 
     full_check = None
-    if rank == 0:
-        full_check = _full_dual_trained_check(
-            model, model_class, cfg, base_state, branch, ckpt, device, val_pair, baseline,
-        )
-        log(f"✅ 训练后完整双路径 vs 共享路径全部逐位一致: {full_check}")
+    # PerceptualLoss.__init__ 内含 dist.barrier；第二份完整模型必须所有 rank 一起构造，
+    # 否则 rank0 与其余 rank 的 collective 序列会错位。
+    model_c = m.build_model(model_class, cfg, base_state, device, freeze=True)
+    try:
+        if rank == 0:
+            full_check = _full_dual_trained_check(
+                model, model_c, branch, ckpt, val_pair, baseline,
+            )
+            log(f"✅ 训练后完整双路径 vs 共享路径全部逐位一致: {full_check}")
+    finally:
+        del model_c
+        torch.cuda.empty_cache()
+    if dist.is_initialized():
+        dist.barrier()
 
     # 恢复验证：所有 rank 同时加载 resume、走同一固定 batch 的一步，核对 Adam step
     # 和同步后的参数哈希；验证完不写回任何 checkpoint。

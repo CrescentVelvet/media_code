@@ -1341,46 +1341,43 @@ def _precomputed_train_meta(model, inp, tgt):
     return meta, render0, losses0
 
 
-def _full_dual_check(model, model_class, cfg, base_state, device, pair, baseline, train_inp, train_tgt):
-    """完整双模型路径验证：G/C 两份完整 A1 独立前向，再与共享前段单次前向对照。"""
-    model_c = build_model(model_class, cfg, base_state, device, freeze=True)
-    try:
-        inp, tgt = pair[0], pair[1]
-        with torch.no_grad():
-            cam_g, g_field = full_model_field(model, inp, tgt, amp=False)
-            cam_c, c_field = full_model_field(model_c, inp, tgt, amp=False)
-            full_merged = merge_with_color(g_field, c_field.feature)
-            full_render, full_losses, full_hook = render_and_capture(
-                model, full_merged, cam_g, tgt["image"], expect_geom=baseline["geom"],
-            )
-        geom = {k: _max_abs(getattr(full_merged, k), baseline["geom"][k]) for k in GEOM_FIELDS}
-        if full_merged.opacity_precompute is not None:
-            geom["opacity_precompute"] = _max_abs(full_merged.opacity_precompute, baseline["opacity_precompute"])
-        feat_max = _max_abs(full_merged.feature, baseline["feature"])
-        render_max = _max_abs(full_render, baseline["render_t"])
-        if max(list(geom.values()) + [feat_max, render_max]) != 0.0:
-            _fail(f"完整双路径未复现 A1: geom={geom} feat={feat_max} render={render_max}")
-        # 共享前段在 G / C 两份完整 A1 上必须逐位一致，确认 split 在 refinenet1 输出。
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            meta_g = shared_prefix_and_g_field(model, train_inp, train_tgt)
-            meta_c = shared_prefix_and_g_field(model_c, train_inp, train_tgt)
-            shared_max = _max_abs(meta_g["shared"], meta_c["shared"])
-            if shared_max != 0.0:
-                _fail(f"G/C refinenet1 输出非零差 {shared_max}")
-        return {
-            "geometry_max_abs": {k: float(v) for k, v in geom.items()},
-            "feature_max_abs_vs_a1": float(feat_max),
-            "render_heldout_max_abs_vs_a1": float(render_max),
-            "full_dual_loss": float(full_losses["l2_loss"].detach()),
-            "shared_refinenet1_max_abs_g_vs_c": float(shared_max),
-            "hook_target": _compare_hook(full_hook),
-            "full_feature_hash": tensor_sha256(full_merged.feature),
-            "full_render_hash": tensor_sha256(full_render),
-        }
-    finally:
-        del model_c
-        torch.cuda.empty_cache()
+def _full_dual_check(model, model_c, pair, baseline, train_inp, train_tgt):
+    """完整双模型路径验证（model_c 已由全部 rank 同步构造）。
 
+    PerceptualLoss.__init__ 内含 dist.barrier；第二份完整模型必须由所有 rank
+    同时构造，不能只在 rank0 上构造，否则会和其余 rank 的梯度 all_reduce 错位。
+    """
+    inp, tgt = pair[0], pair[1]
+    with torch.no_grad():
+        cam_g, g_field = full_model_field(model, inp, tgt, amp=False)
+        cam_c, c_field = full_model_field(model_c, inp, tgt, amp=False)
+        full_merged = merge_with_color(g_field, c_field.feature)
+        full_render, full_losses, full_hook = render_and_capture(
+            model, full_merged, cam_g, tgt["image"], expect_geom=baseline["geom"],
+        )
+    geom = {k: _max_abs(getattr(full_merged, k), baseline["geom"][k]) for k in GEOM_FIELDS}
+    if full_merged.opacity_precompute is not None:
+        geom["opacity_precompute"] = _max_abs(full_merged.opacity_precompute, baseline["opacity_precompute"])
+    feat_max = _max_abs(full_merged.feature, baseline["feature"])
+    render_max = _max_abs(full_render, baseline["render_t"])
+    if max(list(geom.values()) + [feat_max, render_max]) != 0.0:
+        _fail(f"完整双路径未复现 A1: geom={geom} feat={feat_max} render={render_max}")
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        meta_g = shared_prefix_and_g_field(model, train_inp, train_tgt)
+        meta_c = shared_prefix_and_g_field(model_c, train_inp, train_tgt)
+        shared_max = _max_abs(meta_g["shared"], meta_c["shared"])
+        if shared_max != 0.0:
+            _fail(f"G/C refinenet1 输出非零差 {shared_max}")
+    return {
+        "geometry_max_abs": {k: float(v) for k, v in geom.items()},
+        "feature_max_abs_vs_a1": float(feat_max),
+        "render_heldout_max_abs_vs_a1": float(render_max),
+        "full_dual_loss": float(full_losses["l2_loss"].detach()),
+        "shared_refinenet1_max_abs_g_vs_c": float(shared_max),
+        "hook_target": _compare_hook(full_hook),
+        "full_feature_hash": tensor_sha256(full_merged.feature),
+        "full_render_hash": tensor_sha256(full_render),
+    }
 
 def _compact_probe(probe: dict) -> dict:
     return {
@@ -1423,37 +1420,43 @@ def run_preflight(model, branch, cfg, model_class, base_state, device, rank, wor
         "validation_step0": compact,
     }
 
-    if rank == 0:
-        train_inp = _batch_views(train_batch, "input", device)
-        train_tgt = _batch_views(train_batch, "target", device)
-        result["full_dual"] = _full_dual_check(
-            model, model_class, cfg, base_state, device, val_pair, baseline,
-            train_inp, train_tgt,
-        )
-        meta, render0, losses0 = _precomputed_train_meta(model, train_inp, train_tgt)
-        controls = {}
-        for kind, open_conv in (("row_only", False), ("dual", False), ("dual", True)):
-            label = "b4_row_only" if kind == "row_only" else ("dual_frozen_conv" if not open_conv else "dual_open_conv")
-            controls[label] = _control_step(
-                model, meta, train_tgt, kind, open_conv, lr_conv, lr_rgb, schedule_steps, render0,
+    # PerceptualLoss.__init__ 内含 barrier，第二份完整模型必须所有 rank 一起构造。
+    model_c = build_model(model_class, cfg, base_state, device, freeze=True)
+    try:
+        if rank == 0:
+            train_inp = _batch_views(train_batch, "input", device)
+            train_tgt = _batch_views(train_batch, "target", device)
+            result["full_dual"] = _full_dual_check(
+                model, model_c, val_pair, baseline, train_inp, train_tgt,
             )
-        b4 = controls["b4_row_only"]
-        df = controls["dual_frozen_conv"]
-        do = controls["dual_open_conv"]
-        controls["b4_vs_dual_frozen"] = {
-            "loss_abs_diff": abs(b4["loss"] - df["loss"]),
-            "rows_grad_norm_abs_diff": abs(b4["rows_grad_norm_preclip"] - df["rows_grad_norm_preclip"]),
-            "rows_update_l2_abs_diff": abs(b4["update_rows"]["l2"] - df["update_rows"]["l2"]),
-            "b4_rows_grad_hash": b4["rows_grad_hash"],
-            "dual_frozen_rows_grad_hash": df["rows_grad_hash"],
-        }
-        result["controls_rank0"] = controls
-        result["train_meta"] = {
-            "a1_render_l2": float(losses0["l2_loss"]),
-            "a1_render_perceptual": float(losses0["perceptual_loss"]),
-            "g_decoder_in_shape": list(meta["g_decoder_in"].shape),
-            "shared_shape": list(meta["shared"].shape),
-        }
+            meta, render0, losses0 = _precomputed_train_meta(model, train_inp, train_tgt)
+            controls = {}
+            for kind, open_conv in (("row_only", False), ("dual", False), ("dual", True)):
+                label = "b4_row_only" if kind == "row_only" else ("dual_frozen_conv" if not open_conv else "dual_open_conv")
+                controls[label] = _control_step(
+                    model, meta, train_tgt, kind, open_conv, lr_conv, lr_rgb, schedule_steps, render0,
+                )
+            b4 = controls["b4_row_only"]
+            df = controls["dual_frozen_conv"]
+            controls["b4_vs_dual_frozen"] = {
+                "loss_abs_diff": abs(b4["loss"] - df["loss"]),
+                "rows_grad_norm_abs_diff": abs(b4["rows_grad_norm_preclip"] - df["rows_grad_norm_preclip"]),
+                "rows_update_l2_abs_diff": abs(b4["update_rows"]["l2"] - df["update_rows"]["l2"]),
+                "b4_rows_grad_hash": b4["rows_grad_hash"],
+                "dual_frozen_rows_grad_hash": df["rows_grad_hash"],
+            }
+            result["controls_rank0"] = controls
+            result["train_meta"] = {
+                "a1_render_l2": float(losses0["l2_loss"]),
+                "a1_render_perceptual": float(losses0["perceptual_loss"]),
+                "g_decoder_in_shape": list(meta["g_decoder_in"].shape),
+                "shared_shape": list(meta["shared"].shape),
+            }
+    finally:
+        del model_c
+        torch.cuda.empty_cache()
+    if dist.is_initialized():
+        dist.barrier()
 
     # 8 卡真实首 batch：验证跨卡梯度平均、两组梯度和权重哈希一致。
     opt = make_optimizer(branch, lr_conv, lr_rgb)
