@@ -273,6 +273,8 @@ tail -n 15 "$B3_OUT"/train_*.log
 
 训练日志看 `geometry_max_abs=0`、`remaining_h` 和 `B3_DONE`。输出目录含 `snapshot/`、`validation.jsonl`、`resume.pt`、`ckpt_*.pt`。默认评测作业依赖训练成功，耗时另计，完成看 `eval_*.log` 的 `B3_EVAL_DONE` 及 `paired.json`。仅训练可设 `B3_EVAL=0`。重排复用原快照和恢复文件，手动重跑入口会新建实验。
 
+**B1（从 A1 60K 起，V1，主干可训，lr 5e-6，60K）**：`DUBAI_DIR=<仓>/dubai_h100 nohup bash dubai_h100/19_e6_2_b1_launch.sh >/dev/null 2>&1 &`，冒烟 `e6_2_B1_smoke` → 正式 `e6_2_B1_formal` → `formal_B_A1_8gpu_b1`，状态 `logs/b1_launch_status.txt`。
+
 **B4（从 A1 60K 起，同配方）**：同一入口加三个变量即可，输出目录与作业名自动改为 B4：
 
 ```bash
