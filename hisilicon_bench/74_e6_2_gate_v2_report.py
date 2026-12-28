@@ -22,11 +22,11 @@ import statistics as st
 
 CKPTS = [("B_start", "起点 E8-1-A1 50K"), ("A1_20000", "A1 20K"), ("A1_40000", "A1 40K"),
          ("A1_60000", "A1 60K"), ("A2_20000", "A2 20K"), ("A2_40000", "A2 40K"),
-         ("A2_60000", "A2 60K"), ("B2_60000", "B2 60K")]
+         ("A2_60000", "A2 60K"), ("B2_60000", "B2 60K"), ("B3_12000", "B3 12K")]
 # 72 号批量推理的产物目录（label）
 RUNS = {"B_start": "e8a1_50k_v2", "A1_20000": "e6_2_a1_20k", "A1_40000": "e6_2_a1_40k",
         "A1_60000": "e6_2_a1_60k", "A2_20000": "e6_2_a2_20k", "A2_40000": "e6_2_a2_40k",
-        "A2_60000": "e6_2_a2_60k", "B2_60000": "e6_2_b2_60k"}
+        "A2_60000": "e6_2_a2_60k", "B2_60000": "e6_2_b2_60k", "B3_12000": "e6_2_b3_12k"}
 
 
 def self_psnr(root, run):
@@ -48,11 +48,9 @@ def main():
     print("| ckpt | 一致性 AbsRel↓ | p90↓ | dist cv↓ | 目标视角 PSNR |")
     print("|---|---|---|---|---|")
     cons = {}
-    for f in ("cons91_a.json", "cons91_b.json"):
-        p = os.path.join(g, f)
-        if os.path.isfile(p):
-            for lab, v in json.load(open(p, encoding="utf-8"))["ckpts"].items():
-                cons[lab] = v["rows"]
+    for p in sorted(glob.glob(os.path.join(g, "cons91_*.json"))):
+        for lab, v in json.load(open(p, encoding="utf-8"))["ckpts"].items():
+            cons[lab] = v["rows"]
     for lab, name in CKPTS:
         rows = cons.get(lab, [])
         if not rows:
@@ -64,7 +62,9 @@ def main():
     # 91 号行的 scene 字段只是 basename（opencv_cameras.json），不能当配对键；
     # 两个 json 共用同一 scenes_file、行序一致，按位置配对（已用 dist_p5/p50 核对同 case）。
     for hi, lo, tag in (("A1_60000", "A2_60000", "A1 60K vs A2 60K"), ("A1_20000", "A2_20000", "A1 20K vs A2 20K"),
-                        ("B2_60000", "A2_60000", "B2 60K vs A2 60K（B 段起点）"), ("A2_60000", "B_start", "A2 60K vs 起点")):
+                        ("B2_60000", "A2_60000", "B2 60K vs A2 60K（B 段起点）"), ("A2_60000", "B_start", "A2 60K vs 起点"),
+                        ("B3_12000", "A2_60000", "B3 12K vs A2 60K（几何应逐位相同）"),
+                        ("B3_12000", "B_start", "B3 12K vs 起点")):
         if hi in cons and lo in cons:
             rh, rl = cons[hi], cons[lo]
             if len(rh) != len(rl):
@@ -75,6 +75,15 @@ def main():
                 wins = sum(1 for x in diffs if x < 0)
                 print(f"- {tag}：AbsRel 配对差 {st.mean(diffs):+.4f}（负 = 前者更一致），{wins}/{len(diffs)} 例前者更好")
     print()
+
+    if "B3_12000" in cons and "A2_60000" in cons:
+        rb, ra = cons["B3_12000"], cons["A2_60000"]
+        if len(rb) == len(ra):
+            keys = ("cons_absrel", "cons_p90", "dist_p5", "dist_p50", "dist_p95", "dist_cv", "opacity_mean")
+            mx = max(abs(x[k] - y[k]) for x, y in zip(rb, ra) for k in keys)
+            dp = st.mean([x["psnr"] - y["psnr"] for x, y in zip(rb, ra)])
+            print(f"- 冻结自检：B3 12K vs A2 60K 七项几何字段逐 case 最大绝对差 = {mx:.3e}"
+                  f"（应为 0；目标视角 PSNR 差 {dp:+.2f} dB 属颜色侧）")
 
     print("## 71 号 · v2 前 6 个场景的高斯分布（输入 768，无渲染）\n")
     print("| ckpt | depth_z 中位 | depth_z p10 | depth_z p90 | scale 中位 | scale p90 | opacity α 中位 |")
