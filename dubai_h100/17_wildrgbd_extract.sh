@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# 17 号：WildRGB-D 分卷 zip 解压薄壳（新路径），复用 canada_h100/68_wildrgbd_extract.sh（按序拼接分卷 + python zipfile
+# 逐文件 CRC 校验，成功后删该类分卷）。68 号串行，这里按类别分给 WR_WORKERS 个 worker 并行；已解压的类别自动跳过。
+#
+# 用法（登录节点）：
+#   bash dubai_h100/17_wildrgbd_extract.sh run       # WR_WORKERS=4 个 nohup worker，日志 $WR_ROOT/logs/extract_w*.log
+#   bash dubai_h100/17_wildrgbd_extract.sh status    # 已解压类别 / 待解压类别 / 体积 / 进程
+#   可选：WR_WORKERS=4  KEEP_PARTS=1（解压后保留分卷，默认删）
+# 产物：$WR_ROOT/data/<cat>/<cat>/scenes/scene_XXX/{rgb,masks,depth}/NNNNN.png + cam_poses.txt + metadata；顶层 nvs_list.json / types.json
+# ⚠️ 68 号用系统 python3 解压（节点无 unzip）；每类峰值空间 ≈ 分卷 + 合并 zip + 产物 ≈ 2.3×该类分卷，4 worker 约 600 GB 瞬时。
+set -o pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/_env.sh"
+WR_ROOT="${WR_ROOT:-$DATASETS_DIR/wildrgbd}"
+PARTS="$WR_ROOT/parts"; OUT="$WR_ROOT/data"; LOGD="$WR_ROOT/logs"; mkdir -p "$OUT" "$LOGD"
+DL68="${REPO_DIR:-$(dirname "$SCRIPT_DIR")}/canada_h100/68_wildrgbd_extract.sh"
+WR_WORKERS="${WR_WORKERS:-4}"
+cmd="${1:-run}"
+
+pending() {  # 有分卷、且还没解压出 scenes 的类别
+    for f in "$PARTS"/*.zip; do
+        [ -f "$f" ] || continue
+        c="$(basename "$f" .zip)"
+        case "$c" in *-full) continue ;; esac   # <cat>-full.zip 是 68 号的中间合并文件，不是类别
+        [ -d "$OUT/$c/$c/scenes" ] || echo "$c"
+    done | sort
+}
+
+if [ "$cmd" = "status" ]; then
+    running=0
+    for p in $(pgrep -f "[6]8_wildrgbd_extract.sh" || true); do [ "$(cut -c1-4 "/proc/$p/comm" 2>/dev/null)" = "bash" ] && running=$((running + 1)); done
+    done_n=$(ls -d "$OUT"/*/*/scenes 2>/dev/null | wc -l)
+    echo "🔍 [17] WildRGB-D 解压  worker 进程：$running   已解压类别：$done_n   分卷剩余：$(ls "$PARTS" 2>/dev/null | wc -l) 个文件（$(du -sh "$PARTS" 2>/dev/null | cut -f1)）"
+    echo "   待解压：$(pending | tr '\n' ' ')"
+    echo "   产物：$OUT（$(du -sh "$OUT" 2>/dev/null | cut -f1)）；日志：$LOGD/extract_w*.log"
+    for f in "$LOGD"/extract_w*.log; do [ -f "$f" ] && echo "   $(basename "$f"): $(grep -E '✅|❌|⏳' "$f" | tail -1 | cut -c1-90)"; done
+    exit 0
+fi
+
+[ "$cmd" = "run" ] || die "未知子命令 $cmd（run | status）"
+[ -f "$DL68" ] || die "缺 $DL68"
+[ -d "$PARTS" ] || die "缺 $PARTS"
+mapfile -t cats < <(pending)
+[ ${#cats[@]} -gt 0 ] || { echo "✅ 没有待解压类别"; exit 0; }
+n=${#cats[@]}; [ "$WR_WORKERS" -gt "$n" ] && WR_WORKERS=$n
+echo "🚀 [17] WildRGB-D 解压 $n 类 → $OUT，$WR_WORKERS 个 worker（每类成功后删分卷，KEEP_PARTS=${KEEP_PARTS:-0}）"
+for ((w = 0; w < WR_WORKERS; w++)); do
+    mine=(); for ((i = w; i < n; i += WR_WORKERS)); do mine+=("${cats[$i]}"); done
+    log="$LOGD/extract_w$w.log"
+    WR_ROOT="$WR_ROOT" KEEP_PARTS="${KEEP_PARTS:-0}" nohup bash "$DL68" "${mine[@]}" >> "$log" 2>&1 &
+    echo "  ▶ worker $w pid $!  类别 ${#mine[@]}：${mine[*]:0:6}…"
+done
