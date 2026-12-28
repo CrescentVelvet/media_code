@@ -231,7 +231,7 @@ def cell_metrics(cls512: np.ndarray, bbox512: tuple[int, int, int, int]) -> dict
     }
 
 
-def _square_crop(img: np.ndarray, x: float, y: float, w: float, h: float, margin: float = 0.8):
+def _square_crop(img: np.ndarray, x: float, y: float, w: float, h: float, margin: float = 0.8, out_size: int = 512):
     H, W = img.shape[:2]
     m = int(round(margin * max(w, h)))
     x0 = max(0, int(np.floor(x)) - m); y0 = max(0, int(np.floor(y)) - m)
@@ -243,7 +243,7 @@ def _square_crop(img: np.ndarray, x: float, y: float, w: float, h: float, margin
     oy, ox = (side - ch) // 2, (side - cw) // 2
     sq[oy:oy + ch, ox:ox + cw] = crop
     geo = {"x0": x0, "y0": y0, "x1": x1, "y1": y1, "ox": ox, "oy": oy,
-           "side": side, "ch": ch, "cw": cw, "k": 512.0 / float(side)}
+           "side": side, "ch": ch, "cw": cw, "k": float(out_size) / float(side)}
     return sq, geo
 
 
@@ -335,17 +335,81 @@ def draw_tile(rgb: np.ndarray, masks: dict[str, np.ndarray] | None, title: str) 
     return ov
 
 
-def load_models(args, device: str = "cpu"):
+BISENET_TO_CANON = np.array(
+    [0, 1, 6, 7, 4, 5, 3, 8, 9, 15, 2, 10, 11, 12, 17, 16, 18, 13, 14], np.uint8)
+
+
+def _load_ort_session(path: str, threads: int = 4):
+    import onnxruntime as ort
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = max(1, int(threads))
+    so.inter_op_num_threads = 1
+    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    return ort.InferenceSession(path, sess_options=so, providers=["CPUExecutionProvider"])
+
+
+def landmarks_px_to_out_polys(lms_px: np.ndarray, geo: dict, H: int, W: int, lm_size: int = 256):
+    """像素坐标 landmarks（lm_size 方形裁剪）→ 768² 网格的鼻/眼周/嘴凸包。"""
     import cv2
-    import torch
-    from transformers import SegformerImageProcessor, SegformerForSemanticSegmentation
-    torch.set_num_threads(int(os.environ.get("A4_FACE_TORCH_THREADS", "4")))
-    proc = SegformerImageProcessor.from_pretrained(args.face_parser)
-    model = SegformerForSemanticSegmentation.from_pretrained(args.face_parser).to(device).eval()
+    scale = max(OUT_SIZE / float(H), OUT_SIZE / float(W))
+    sh, sw = round(H * scale), round(W * scale)
+    h0, w0 = (sh - OUT_SIZE) // 2, (sw - OUT_SIZE) // 2
+    k = float(geo["k"])
+    pts = np.asarray(lms_px[:478, :2], np.float32)
+
+    def to_out(p: np.ndarray) -> np.ndarray:
+        fx = geo["x0"] + (p[0] / k) - geo["ox"]
+        fy = geo["y0"] + (p[1] / k) - geo["oy"]
+        return np.array([fx * scale - w0, fy * scale - h0], np.float32)
+
+    pts = np.stack([to_out(p) for p in pts], axis=0)
+
+    def hull(idx: list[int]) -> np.ndarray:
+        idx = [i for i in idx if 0 <= i < len(pts)]
+        if len(idx) < 3:
+            return np.zeros((OUT_SIZE, OUT_SIZE), bool)
+        h = cv2.convexHull(pts[idx].reshape(-1, 1, 2)).astype(np.int32)
+        m = np.zeros((OUT_SIZE, OUT_SIZE), np.uint8)
+        cv2.fillPoly(m, [h], 1)
+        return m.astype(bool)
+
+    return {
+        "nose": hull(LM_NOSE),
+        "eyes": hull(LM_EYE_L) | hull(LM_EYE_R) | hull(LM_BROW_L) | hull(LM_BROW_R),
+        "mouth": hull(LM_MOUTH),
+    }
+
+
+def load_models(args, device: str = "cpu"):
+    global MODEL_METHOD
+    import cv2
+    cv2.setNumThreads(int(os.environ.get("A4_FACE_CV_THREADS", "2")))
     yunet = cv2.FaceDetectorYN.create(
         str(Path(args.models_dir) / "yunet.onnx"), "",
-        (2048, 2048), float(args.min_yunet_score), 0.3, 50,
-    )
+        (2048, 2048), float(args.min_yunet_score), 0.3, 50)
+    backend = getattr(args, "parser_backend", "bisenet_onnx")
+    parser_path = Path(getattr(args, "parser_model", "") or (Path(args.models_dir) / "faceparser.onnx"))
+    lm_path = Path(getattr(args, "landmark_model", "") or (Path(args.models_dir) / "face_landmarks_detector.onnx"))
+    if backend == "bisenet_onnx":
+        if not parser_path.is_file():
+            log(f"⚠️ 缺 BiSeNet ONNX {parser_path}，回退 SegFormer")
+            backend = "segformer"
+        else:
+            parser_sess = _load_ort_session(str(parser_path), int(os.environ.get("A4_FACE_ORT_THREADS", "4")))
+            lm_sess = None
+            if not args.no_landmarks and lm_path.is_file():
+                try:
+                    lm_sess = _load_ort_session(str(lm_path), 2)
+                except Exception as exc:  # noqa: BLE001
+                    log(f"⚠️ ONNX landmark 加载失败: {type(exc).__name__}: {exc}")
+            MODEL_METHOD = "yunet-2023mar+bisenet-onnx" + ("+onnx-lm478" if lm_sess is not None else "")
+            return {"kind": "bisenet", "parser": parser_sess, "lm": lm_sess, "yunet": yunet}
+    # SegFormer / MediaPipe 兜底路径（较慢；批量标注默认走 BiSeNet ONNX）
+    import torch
+    from transformers import SegformerImageProcessor, SegformerForSemanticSegmentation
+    torch.set_num_threads(int(os.environ.get("A4_FACE_TORCH_THREADS", "8")))
+    proc = SegformerImageProcessor.from_pretrained(args.face_parser)
+    model = SegformerForSemanticSegmentation.from_pretrained(args.face_parser).to(device).eval()
     lm = None
     if not args.no_landmarks:
         try:
@@ -365,14 +429,13 @@ def load_models(args, device: str = "cpu"):
         except Exception as exc:  # noqa: BLE001
             log(f"⚠️ FaceLandmarker 不可用，退化到解析子区: {type(exc).__name__}: {exc}")
             lm = None
-    return proc, model, yunet, lm, device
+    MODEL_METHOD = "yunet-2023mar+segformer-b5-celebamask" + ("+mediapipe-lm" if lm is not None else "")
+    return {"kind": "segformer", "proc": proc, "model": model, "lm": lm, "yunet": yunet, "device": device}
 
 
-def parse_candidate(img: np.ndarray, det: np.ndarray, proc, model, lm, device: str) -> dict | None:
-    """对单个 YuNet 候选做人脸裁剪、landmark + 分割，返回候选记录（含 pred512）。"""
+def parse_candidate(img: np.ndarray, det: np.ndarray, models: dict) -> dict | None:
+    """对单个 YuNet 候选做人脸裁剪、分割 + 可选 ONNX landmarks；返回候选记录。"""
     import cv2
-    import torch
-    from PIL import Image
     H, W = img.shape[:2]
     x, y, w, h = [float(v) for v in det[:4]]
     conf = float(det[-1])
@@ -380,15 +443,49 @@ def parse_candidate(img: np.ndarray, det: np.ndarray, proc, model, lm, device: s
         return None
     if h > MAX_BBOX_FRAC * H or w > MAX_BBOX_FRAC * W:
         return {"bbox": [x, y, w, h], "conf": conf, "reject": "bbox_too_large"}
+    if models.get("kind") == "bisenet":
+        sq, geo = _square_crop(img, x, y, w, h, margin=0.8, out_size=512)
+        im = cv2.resize(sq, (512, 512), interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255.0
+        im = (im - np.array([0.485, 0.456, 0.406], np.float32)) / np.array([0.229, 0.224, 0.225], np.float32)
+        inp = np.ascontiguousarray(im.transpose(2, 0, 1)[None, ...].astype(np.float32))
+        out = models["parser"].run(["out"], {"input": inp})[0]
+        pred_canon = BISENET_TO_CANON[np.asarray(out).argmax(1)[0].astype(np.uint8)]
+        sx = 512.0 / float(geo["side"])
+        bx0 = int(round((x - geo["x0"] + geo["ox"]) * sx)); by0 = int(round((y - geo["y0"] + geo["oy"]) * sx))
+        bx1 = int(round((x + w - geo["x0"] + geo["ox"]) * sx)); by1 = int(round((y + h - geo["y0"] + geo["oy"]) * sx))
+        met = cell_metrics(pred_canon, (bx0, by0, bx1, by1))
+        lm_ok = False
+        lm_polys = None
+        if models.get("lm") is not None:
+            try:
+                sq2, geo2 = _square_crop(img, x, y, w, h, margin=0.35, out_size=256)
+                im2 = cv2.resize(sq2, (256, 256), interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255.0
+                inp2 = np.ascontiguousarray(im2[None, ...])
+                lm_sess = models["lm"]
+                lo = lm_sess.run(None, {lm_sess.get_inputs()[0].name: inp2})
+                pres = float(np.asarray(lo[1]).reshape(-1)[0])
+                lm_arr = np.asarray(lo[0]).reshape(478, 3)
+                inside = float(((lm_arr[:, 0] >= -8) & (lm_arr[:, 0] < 264) &
+                                (lm_arr[:, 1] >= -8) & (lm_arr[:, 1] < 264)).mean())
+                if pres > 0.0 and inside >= 0.90:
+                    lm_polys = landmarks_px_to_out_polys(lm_arr, geo2, H, W, lm_size=256)
+                    lm_ok = True
+            except Exception:
+                lm_ok = False
+        return {"bbox": [x, y, w, h], "conf": conf, "geo": geo, "metrics": met,
+                "pred512": pred_canon, "lm_ok": lm_ok, "lm_polys": lm_polys}
+    # SegFormer + MediaPipe fallback
+    import torch
+    from PIL import Image
     sq, geo = _square_crop(img, x, y, w, h, margin=0.8)
     im_bgr = cv2.resize(sq, (512, 512), interpolation=cv2.INTER_LINEAR)
     im_rgb = cv2.cvtColor(im_bgr, cv2.COLOR_BGR2RGB)
     im_pil = Image.fromarray(im_rgb)
     with torch.no_grad():
-        inp = proc(images=im_pil, return_tensors="pt")
-        if device != "cpu":
-            inp = {k: v.to(device) for k, v in inp.items()}
-        logits = model(**inp).logits
+        inp = models["proc"](images=im_pil, return_tensors="pt")
+        if models.get("device", "cpu") != "cpu":
+            inp = {k: v.to(models["device"]) for k, v in inp.items()}
+        logits = models["model"](**inp).logits
         pred = torch.nn.functional.interpolate(logits, size=(512, 512), mode="bilinear", align_corners=False)
         pred = pred.argmax(1)[0].detach().cpu().numpy().astype(np.uint8)
     sx = 512.0 / float(geo["side"])
@@ -397,11 +494,11 @@ def parse_candidate(img: np.ndarray, det: np.ndarray, proc, model, lm, device: s
     met = cell_metrics(pred, (bx0, by0, bx1, by1))
     lms = None
     lm_polys = None
-    if lm is not None:
+    if models.get("lm") is not None:
         try:
             import mediapipe as mp
             mpimg = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(im_rgb))
-            res = lm.detect(mpimg)
+            res = models["lm"].detect(mpimg)
             if res.face_landmarks:
                 lms = res.face_landmarks[0]
                 lm_polys = landmarks_to_out_polys(lms, geo, H, W)
@@ -437,7 +534,7 @@ def temporal_support(cands: list[dict | None]) -> list[int]:
 
 
 def scene_annotate(scene_path: Path, args, models, qc_overlay_dir: Path) -> tuple[dict, list[dict]]:
-    proc, model, yunet, lm, device = models
+    yunet = models["yunet"]
     import cv2
     sjson = json.loads(scene_path.read_text(encoding="utf-8"))
     scene_dir = scene_path.parent
@@ -484,7 +581,7 @@ def scene_annotate(scene_path: Path, args, models, qc_overlay_dir: Path) -> tupl
                     dets = dets[:1]
             parsed = []
             for d in dets:
-                c = parse_candidate(img, d, proc, model, lm, device)
+                c = parse_candidate(img, d, models)
                 if c is None:
                     continue
                 if c.get("reject"):
@@ -757,6 +854,9 @@ def main() -> int:
     ap.add_argument("--qc-dir", default="")
     ap.add_argument("--models-dir", default=os.environ.get("A4_FACE_MODELS", ""))
     ap.add_argument("--face-parser", default="jonathandinu/face-parsing")
+    ap.add_argument("--parser-backend", choices=("bisenet_onnx", "segformer"), default="bisenet_onnx")
+    ap.add_argument("--parser-model", default="")
+    ap.add_argument("--landmark-model", default="")
     ap.add_argument("--shard", default="")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--skip-existing", action="store_true")
