@@ -64,8 +64,13 @@ struct View {
 struct Gaussian {
     V p, color;
     float sigma, alpha;
-    float m[8]{}, v[8]{};
-    float score=0;
+    V sh[3]{};                 // SH1: sh[0]=R, sh[1]=G, sh[2]=B (3 coeffs in xyz)
+    float m[18]{}, v[18]{};    // xyz, color, sigma, alpha, 9 SH
+    float corr1=0, corr2=0;    // Adam bias correction accumulators
+    V intervalGrad{};
+    float score=0, intervalScore=0, maxScreenSigma=0;
+    int vis=0, intervalVis=0;
+    bool everVisible=false;
 };
 float Med(std::vector<float> &a) {
     auto m=a.begin()+a.size()/2;
@@ -147,13 +152,33 @@ void Seed(const std::vector<View> &views, const std::vector<V> &points,
     }
 }
 
+constexpr float kShC1 = 0.4886025119029199f;
+constexpr float kSsimC1 = 0.0001f;
+constexpr float kSsimC2 = 0.0009f;
+constexpr float kSsimEdge = 0.384397341753f;
+constexpr float kSsimSide = 0.307801329123f;
+constexpr int kMaxGaussians = 120000;
+
+inline float SignF(float x) { return x > 0.f ? 1.f : (x < 0.f ? -1.f : 0.f); }
+inline float CompOf(const V &v, int c) { return c == 0 ? v.x : (c == 1 ? v.y : v.z); }
+inline void AddComp(V &v, int c, float x) {
+    if (c == 0) v.x += x; else if (c == 1) v.y += x; else v.z += x;
+}
+inline float SsimWeight(int d) { return d == 0 ? kSsimEdge : kSsimSide; }
+
 struct Grad { V rgb{}; float u=0,v=0,s=0,a=0; };
 struct Projected {
-    float u,v,z,invVar,scaleFrac;
-    int x0,x1,y0,y1;
+    float u=0,v=0,z=0,invVar=1,scaleFrac=0;
+    int x0=0,x1=0,y0=0,y1=0;
+    V color{}, basis{};
 };
 struct Pixel { V rgb{}; float trans=1; };
 struct Entry { int id; Grad grad; };
+struct PParam {
+    V dp{}, dcolor{}, dsh[3]{}, gradDir{};
+    float ds=0, da=0, score=0, maxSigma=0;
+    int vis=0;
+};
 
 // Same front-to-back traversal twice. Given final color C and prefix P,
 // dC/da = (T * rgb - (C - P)) / (1 - a), with P taken before the splat.
@@ -165,6 +190,7 @@ void Raster(const std::vector<Gaussian> &gs, const std::vector<Projected> &proj,
     for (auto &item:items) {
         const auto &p=proj[item.id];
         const auto &g=gs[item.id];
+        const V &color=p.color;
         Grad grad;
         for (int y=std::max(row,p.y0); y<std::min(row+Band,p.y1); ++y) {
             float dy=y+.5f-p.v;
@@ -180,13 +206,13 @@ void Raster(const std::vector<Gaussian> &gs, const std::vector<Projected> &proj,
                 if constexpr (Back) {
                     V d=lossGrad[ii];
                     grad.rgb=grad.rgb+d*w;
-                    float da=d.dot(g.color*dst.trans-(finalRgb[ii]-dst.rgb))/(1-a);
+                    float da=d.dot(color*dst.trans-(finalRgb[ii]-dst.rgb))/(1-a);
                     grad.a+=da*kernel;
                     grad.u+=da*a*dx*p.invVar;
                     grad.v+=da*a*dy*p.invVar;
                     grad.s+=da*a*d2*p.scaleFrac;
                 }
-                dst.rgb=dst.rgb+g.color*w;
+                dst.rgb=dst.rgb+color*w;
                 dst.trans*=1-a;
             }
         }
@@ -198,16 +224,21 @@ struct Trainer {
     std::vector<Gaussian> gs;
     std::vector<Projected> proj;
     std::vector<Grad> grads;
+    std::vector<PParam> params;
+    std::vector<Pixel> fullAcc;
+    std::vector<V> finalRgb, lossGrad;
+    std::vector<float> muX, muY, dA, dB, dC;
     std::vector<int> order, ids;
     std::vector<Entry> bands[W/Band];
     std::array<int,4096> count{};
     float depthUnit=1;
-    double step(const View &view, bool high, float decay) {
-        const int width=high?W:W/2, rows=width/Band, n=int(gs.size());
-        const float f=high?1.f:.5f, fx=view.fx*f, fy=view.fy*f;
-        const auto &target=high?view.hi:view.lo;
-        proj.resize(n);
+    int densifyEvents=0, pruneEvents=0;
+
+    void project(const View &view, int width, float f) {
+        const int n=int(gs.size());
+        proj.assign(n, Projected{});
         ids.clear(); count.fill(0);
+        const float fx=view.fx*f, fy=view.fy*f;
         for (int i=0; i<n; ++i) {
             const auto &g=gs[i];
             V c=view.camera(g.p);
@@ -216,11 +247,20 @@ struct Trainer {
             float s=g.sigma*fx/c.z;
             float var=s*s+.3f, radius=std::min(16.f,3.17f*std::sqrt(var));
             if (!(u>=-radius && u<width+radius && v>=-radius && v<width+radius)) continue;
+            V dir=g.p-view.eye;
+            float dl=std::sqrt(dir.dot(dir));
+            if (dl<1e-8f) dir={0,0,1}; else dir=dir*(1.f/dl);
+            V b{-dir.y,dir.z,-dir.x};
+            float shR=g.sh[0].x*b.x+g.sh[0].y*b.y+g.sh[0].z*b.z;
+            float shG=g.sh[1].x*b.x+g.sh[1].y*b.y+g.sh[1].z*b.z;
+            float shB=g.sh[2].x*b.x+g.sh[2].y*b.y+g.sh[2].z*b.z;
+            auto clip=[](float x){ return std::clamp(x,0.f,1.f); };
+            V col{clip(g.color.x+shR*kShC1),clip(g.color.y+shG*kShC1),clip(g.color.z+shB*kShC1)};
+            V basis{b.x*kShC1,b.y*kShC1,b.z*kShC1};
             proj[i]={u,v,c.z,1.f/var,s*s/var,std::max(0,int(u-radius)),std::min(width,int(u+radius+1)),
-                     std::max(0,int(v-radius)),std::min(width,int(v+radius+1))};
+                     std::max(0,int(v-radius)),std::min(width,int(v+radius+1)),col,basis};
             ids.push_back(i);
         }
-        // Stable counting sort by inverse depth, nearest first.
         auto key=[&](int i) { return int(4095.f/(1.f+depthUnit/proj[i].z)); };
         for (int i:ids) ++count[key(i)];
         int total=0;
@@ -232,74 +272,257 @@ struct Trainer {
             const auto &p=proj[i];
             for (int b=p.y0/Band; b*Band<p.y1; ++b) bands[b].push_back({i,{}});
         }
-        double errors[W/Band]{};
+    }
+
+    void computeLossGrad(int width, const std::vector<V> &target) {
+        const int N=width*width;
+        lossGrad.resize(N);
+        ParallelForCommon(Threads,width,[&](int y,int) {
+            for (int x=0; x<width; ++x) {
+                int i=y*width+x;
+                V diff=finalRgb[i]-target[i];
+                V l1{SignF(diff.x)*.35f,SignF(diff.y)*.35f,SignF(diff.z)*.35f};
+                lossGrad[i]=l1+diff*12.f;
+            }
+        });
+        muX.resize(N); muY.resize(N); dA.resize(N); dB.resize(N); dC.resize(N);
+        for (int c=0; c<3; ++c) {
+            ParallelForCommon(Threads,width,[&](int y,int) {
+                for (int x=0; x<width; ++x) {
+                    float sx=0,sy=0,sxx=0,syy=0,sxy=0;
+                    for (int dy=-1; dy<=1; ++dy) {
+                        int yy=std::clamp(y+dy,0,width-1);
+                        for (int dx=-1; dx<=1; ++dx) {
+                            int xx=std::clamp(x+dx,0,width-1);
+                            float w=SsimWeight(dx)*SsimWeight(dy);
+                            int j=yy*width+xx;
+                            float xv=CompOf(finalRgb[j],c), yv=CompOf(target[j],c);
+                            sx+=w*xv; sy+=w*yv; sxx+=w*xv*xv; syy+=w*yv*yv; sxy+=w*xv*yv;
+                        }
+                    }
+                    float vx=std::max(0.f,sxx-sx*sx), vy=std::max(0.f,syy-sy*sy), vxy=sxy-sx*sy;
+                    float A=2.f*sx*sy+kSsimC1, B=2.f*vxy+kSsimC2;
+                    float C=sx*sx+sy*sy+kSsimC1, D=vx+vy+kSsimC2;
+                    float invC=1.f/C, invD=1.f/D;
+                    int i=y*width+x;
+                    muX[i]=sx; muY[i]=sy;
+                    dA[i]=(2.f*sy*C-2.f*sx*A)*invC*invC*B*invD;
+                    dB[i]=-A*B*invC*invD*invD;
+                    dC[i]=2.f*A*invC*invD;
+                }
+            });
+            ParallelForCommon(Threads,width,[&](int y,int) {
+                for (int x=0; x<width; ++x) {
+                    int i=y*width+x;
+                    float pixX=CompOf(finalRgb[i],c), pixY=CompOf(target[i],c);
+                    float gs=0;
+                    for (int dy=-1; dy<=1; ++dy) {
+                        int yy=std::clamp(y+dy,0,width-1);
+                        for (int dx=-1; dx<=1; ++dx) {
+                            int xx=std::clamp(x+dx,0,width-1);
+                            float w=SsimWeight(dx)*SsimWeight(dy);
+                            int j=yy*width+xx;
+                            gs+=w*(dA[j]+2.f*dB[j]*(pixX-muX[j])+dC[j]*(pixY-muY[j]));
+                        }
+                    }
+                    AddComp(lossGrad[i],c,-1.3f*gs);
+                }
+            });
+        }
+    }
+
+    float renderForward(const View &view, bool high, int width) {
+        const int rows=width/Band;
+        const float f=high?1.f:.5f;
+        project(view,width,f);
+        fullAcc.assign(size_t(width)*width, Pixel{});
+        ParallelForCommon(Threads,rows,[&](int b,int) {
+            Raster<false>(gs,proj,bands[b],b,width,fullAcc.data()+size_t(b)*Band*width,nullptr,nullptr);
+        });
+        finalRgb.resize(size_t(width)*width);
+        ParallelForCommon(Threads,rows,[&](int b,int) {
+            int y0=b*Band, y1=std::min(width,y0+Band);
+            for (int y=y0; y<y1; ++y) for (int x=0; x<width; ++x) {
+                int i=y*width+x; finalRgb[i]=fullAcc[i].rgb;
+            }
+        });
+        const auto &target=high?view.hi:view.lo;
+        double err=0;
+        for (int i=0; i<width*width; ++i) { V d=finalRgb[i]-target[i]; err+=d.dot(d); }
+        return float(err/(3.0*width*width));
+    }
+
+    float viewGrads(const View &view, bool high, std::vector<PParam> &out) {
+        const int width=high?W:W/2;
+        const int rows=width/Band;
+        const float f=high?1.f:.5f, fx=view.fx*f, fy=view.fy*f;
+        const auto &target=high?view.hi:view.lo;
+        float mse=renderForward(view,high,width);
+        computeLossGrad(width,target);
+        const int n=int(gs.size());
+        grads.assign(n,Grad{});
         ParallelForCommon(Threads,rows,[&](int b,int) {
             Pixel acc[W*Band];
-            V color[W*Band], grad[W*Band];
-            Raster<false>(gs,proj,bands[b],b,width,acc,nullptr,nullptr);
-            double error=0;
-            for (int i=0; i<width*Band; ++i) {
-                color[i]=acc[i].rgb;
-                V diff=color[i]-target[b*width*Band+i];
-                float d=diff.dot(diff);
-                error+=d;
-                grad[i]=diff*(1.f/std::sqrt(.0025f+d));
-                acc[i]=Pixel{};
-            }
-            errors[b]=error;
-            Raster<true>(gs,proj,bands[b],b,width,acc,color,grad);
+            int row=b*Band;
+            Raster<true>(gs,proj,bands[b],b,width,acc,finalRgb.data()+size_t(row)*width,lossGrad.data()+size_t(row)*width);
         });
-        grads.assign(n,Grad{});
-        for (int b=0;b<rows;++b) for (auto &e:bands[b]) {
+        for (int b=0; b<rows; ++b) for (auto &e:bands[b]) {
             auto &d=grads[e.id]; auto &h=e.grad;
             d.rgb=d.rgb+h.rgb; d.u+=h.u; d.v+=h.v; d.s+=h.s; d.a+=h.a;
         }
-        ParallelForCommon(Threads,Threads,[&](int tid,int) {
-            for (int j=total*tid/Threads; j<total*(tid+1)/Threads; ++j) {
-                int i=ids[j]; auto &g=gs[i]; auto &p=proj[i]; auto &d=grads[i];
-                if (d.a==0 && d.rgb.dot(d.rgb)==0) continue;
-                float dz=-(d.u*(p.u-view.cx*f)+d.v*(p.v-view.cy*f)+d.s)/p.z;
-                V dp=view.right*(d.u*fx/p.z)+view.down*(d.v*fy/p.z)+view.z*dz;
-                // Adam moments with a short warm-up for newly visible splats.
-                auto update=[&](int k,float v) {
-                    g.m[k]=.8f*g.m[k]+.2f*v;
-                    g.v[k]=.98f*g.v[k]+.02f*v*v;
-                    return decay*g.m[k]/(std::sqrt(g.v[k])+1e-6f);
-                };
-                g.p=g.p-V{update(0,dp.x),update(1,dp.y),update(2,dp.z)}*(depthUnit*.00043f);
-                g.color=g.color-V{update(3,d.rgb.x),update(4,d.rgb.y),update(5,d.rgb.z)}*.010f;
-                auto clip=[](float x) { return std::clamp(x,0.f,1.f); };
-                g.color={clip(g.color.x),clip(g.color.y),clip(g.color.z)};
-                g.sigma=std::clamp(g.sigma*std::exp(-.017f*update(6,d.s)),.00045f*depthUnit,.05f*depthUnit);
-                g.alpha=std::clamp(g.alpha-.016f*update(7,d.a),.005f,.98f);
-                g.score+=std::abs(d.u)+std::abs(d.v);
-            }
+        ParallelForCommon(Threads,n,[&](int i,int) {
+            const auto &p=proj[i];
+            if (p.z<=0.f) return;
+            auto &pp=out[i];
+            pp.vis+=1;
+            pp.maxSigma=std::max(pp.maxSigma,std::sqrt(1.f/p.invVar));
+            const auto &d=grads[i];
+            pp.score+=std::abs(d.u)+std::abs(d.v);
+            if (d.a==0.f && d.s==0.f && d.u==0.f && d.v==0.f && d.rgb.dot(d.rgb)==0.f) return;
+            float dz=-(d.u*(p.u-view.cx*f)+d.v*(p.v-view.cy*f)+d.s)/p.z;
+            V dp=view.right*(d.u*fx/p.z)+view.down*(d.v*fy/p.z)+view.z*dz;
+            pp.dp=pp.dp+dp; pp.gradDir=pp.gradDir+dp; pp.ds+=d.s; pp.da+=d.a;
+            V dc{d.rgb.x*(p.color.x>1e-4f&&p.color.x<.9999f?1.f:0.f),
+                 d.rgb.y*(p.color.y>1e-4f&&p.color.y<.9999f?1.f:0.f),
+                 d.rgb.z*(p.color.z>1e-4f&&p.color.z<.9999f?1.f:0.f)};
+            pp.dcolor=pp.dcolor+dc;
+            for (int c=0; c<3; ++c) pp.dsh[c]=pp.dsh[c]+p.basis*CompOf(dc,c);
         });
-        return std::accumulate(errors,errors+rows,0.)/(3.*width*width);
+        return mse;
     }
-    void refine() {
-        std::vector<float> scores;
-        for (auto &g:gs) scores.push_back(g.score);
-        auto top=scores.begin()+scores.size()*4/5;
-        std::nth_element(scores.begin(),top,scores.end());
-        std::vector<Gaussian> next;
-        next.reserve(gs.size()*5/4);
-        std::mt19937 rng(42);
-        std::normal_distribution<float> norm;
-        for (auto g:gs) {
-            if (g.alpha<.035f) continue;
-            if (g.score>*top && g.sigma>.001f*depthUnit) {
-                V offset=V{norm(rng),norm(rng),norm(rng)}*(g.sigma*.33f);
-                g.sigma*=.8f; g.alpha*=.8f;
-                g.p=g.p-offset;
-                next.push_back(g);
-                g.p=g.p+offset*2.f;
+
+    void applyParams(float decay, int viewsInStep) {
+        const int n=int(gs.size());
+        const float invViews=1.f/std::max(1,viewsInStep);
+        ParallelForCommon(Threads,n,[&](int i,int) {
+            auto &g=gs[i]; const auto &p=params[i];
+            if (p.vis==0) return;
+            g.corr1=.6f*g.corr1+.4f;
+            g.corr2=.9985f*g.corr2+.0015f;
+            auto update=[&](int k,float v) {
+                g.m[k]=.6f*g.m[k]+.4f*v;
+                g.v[k]=.9985f*g.v[k]+.0015f*v*v;
+                float mh=g.m[k]/std::max(1e-8f,g.corr1);
+                float vh=g.v[k]/std::max(1e-8f,g.corr2);
+                return decay*mh/(std::sqrt(vh)+1e-8f);
+            };
+            float dpStep=depthUnit*.00043f;
+            g.p.x-=update(0,p.dp.x*invViews)*dpStep;
+            g.p.y-=update(1,p.dp.y*invViews)*dpStep;
+            g.p.z-=update(2,p.dp.z*invViews)*dpStep;
+            auto clip=[](float x){ return std::clamp(x,0.f,1.f); };
+            g.color={clip(g.color.x-update(3,p.dcolor.x*invViews)*.010f),
+                     clip(g.color.y-update(4,p.dcolor.y*invViews)*.010f),
+                     clip(g.color.z-update(5,p.dcolor.z*invViews)*.010f)};
+            for (int c=0; c<3; ++c) {
+                g.sh[c].x-=update(8+c*3+0,p.dsh[c].x*invViews)*.003f;
+                g.sh[c].y-=update(8+c*3+1,p.dsh[c].y*invViews)*.003f;
+                g.sh[c].z-=update(8+c*3+2,p.dsh[c].z*invViews)*.003f;
             }
-            next.push_back(g);
+            g.sigma=std::clamp(g.sigma*std::exp(-.017f*update(6,p.ds*invViews)),.00035f*depthUnit,.05f*depthUnit);
+            g.alpha=std::clamp(g.alpha-.016f*update(7,p.da*invViews),.005f,.98f);
+            g.everVisible=true; g.vis+=p.vis; g.score+=p.score;
+            g.intervalVis+=p.vis; g.intervalScore+=p.score;
+            g.maxScreenSigma=std::max(g.maxScreenSigma,p.maxSigma);
+            g.intervalGrad=g.intervalGrad+p.gradDir;
+        });
+    }
+
+    float stepPair(const View &a, const View &b, bool high, float decay) {
+        params.assign(gs.size(),PParam{});
+        float ea=viewGrads(a,high,params);
+        float eb=viewGrads(b,high,params);
+        applyParams(decay,2);
+        return .5f*(ea+eb);
+    }
+
+    float evalView(const View &view) {
+        return renderForward(view,true,W);
+    }
+
+    static void ResetChild(Gaussian &h, float sigmaScale, float alphaScale) {
+        h.sigma*=sigmaScale;
+        h.alpha=std::clamp(h.alpha*alphaScale,.005f,.98f);
+        std::fill(h.m,h.m+18,0.f);
+        std::fill(h.v,h.v+18,0.f);
+        h.corr1=h.corr2=0.f;
+        h.score=0.f; h.intervalScore=0.f; h.maxScreenSigma=0.f;
+        h.vis=0; h.intervalVis=0; h.intervalGrad={}; h.everVisible=true;
+    }
+
+    void densifyAndPrune(int step, int total, bool densifyNow, bool pruneNow, bool resetNow) {
+        if (resetNow) {
+            for (auto &g:gs) {
+                g.alpha=std::clamp(g.alpha*.90f,.005f,.98f);
+                g.m[7]=0.f; g.v[7]=0.f;
+            }
         }
-        gs.swap(next);
+        const bool afterWarm=step>=std::max(5,total/10);
+        const float pruneAlpha=pruneNow?.045f:(step>total/2?.03f:.01f);
+        std::vector<Gaussian> keep;
+        keep.reserve(std::min<size_t>(gs.size(),kMaxGaussians));
+        for (const auto &g:gs) {
+            if (!std::isfinite(g.p.dot(g.p)+g.color.dot(g.color)+g.sigma+g.alpha)) continue;
+            if (afterWarm && !g.everVisible) continue;
+            if (g.alpha<pruneAlpha) continue;
+            keep.push_back(g);
+        }
+        gs.swap(keep);
+        if (densifyNow && gs.size()<kMaxGaussians) {
+            std::vector<std::pair<float,int>> cand;
+            cand.reserve(gs.size());
+            for (int i=0; i<int(gs.size()); ++i) {
+                const auto &g=gs[i];
+                if (g.intervalVis<=0 || g.alpha<=.08f || g.sigma<=.0007f*depthUnit) continue;
+                cand.push_back({g.intervalScore/std::max(1,g.intervalVis),i});
+            }
+            int want=std::min<int>({int(gs.size()*.06f),int(kMaxGaussians-gs.size()),4096});
+            if (want>0 && !cand.empty()) {
+                if (int(cand.size())>want) {
+                    std::nth_element(cand.begin(),cand.begin()+want,cand.end(),
+                                     [](const auto &a,const auto &b){return a.first>b.first;});
+                    cand.resize(want);
+                }
+                std::vector<Gaussian> added; added.reserve(cand.size());
+                for (const auto &ce:cand) {
+                    int idx=ce.second; Gaussian &g=gs[idx];
+                    V dir=g.intervalGrad; float len2=dir.dot(dir);
+                    if (len2<1e-8f) dir={0,1,0}; else dir=dir*(1.f/std::sqrt(len2));
+                    if (g.maxScreenSigma<1.6f) {
+                        Gaussian child=g; ResetChild(child,1.f,.85f);
+                        added.push_back(child);
+                    } else {
+                        Gaussian a=g,b=g;
+                        V off=dir*(g.sigma*.35f);
+                        a.p=g.p-off; b.p=g.p+off;
+                        ResetChild(a,.78f,.82f); ResetChild(b,.78f,.82f);
+                        gs[idx]=a; added.push_back(b);
+                    }
+                }
+                if (gs.size()+added.size()>kMaxGaussians) added.resize(kMaxGaussians-gs.size());
+                gs.insert(gs.end(),added.begin(),added.end());
+            }
+        }
+        for (auto &g:gs) {
+            g.intervalScore=0.f; g.intervalVis=0; g.intervalGrad={}; g.maxScreenSigma=0.f;
+        }
+        if (densifyNow) ++densifyEvents;
+        if (pruneNow) ++pruneEvents;
     }
 };
+
+int ParsePairSteps(const std::string &name) {
+    constexpr int kDefaultPairSteps=1000;
+    const auto pos=name.find("QP");
+    if (pos!=std::string::npos) {
+        int v=0; bool any=false;
+        for (size_t i=pos+2;i<name.size() && name[i]>='0' && name[i]<='9';++i) {
+            v=v*10+(name[i]-'0'); any=true;
+        }
+        if (any && v>=100 && v<=2000) return v;
+    }
+    return kDefaultPairSteps;
+}
 
 static void DumpInput(const Input &input, const std::string &work) {
     FILE *fp=std::fopen((work + "/igs_mobile_input.bin").c_str(), "wb");
@@ -392,26 +615,51 @@ void Execute(napi_env,void *ptr) {
     for (auto &v:seeds) model.gs.insert(model.gs.end(),v.begin(),v.end());
     if (model.gs.size()<5000) return fail("初始化失败，请增加视角重叠");
     const double init=MonoNowMs();
+    const int pairSteps=ParsePairSteps(j.name);
+    const int densifyStart=std::max(5,pairSteps/10);
+    const int densifyEnd=std::max(densifyStart,pairSteps*3/4);
+    const int densifyInterval=std::max(8,pairSteps/25);
+    const int structureInterval=std::max(20,pairSteps/5);
+    const int structureDelay=std::max(8,pairSteps/20);
+    const int pruneInterval=std::max(20,pairSteps/4);
     std::vector<int> sequence(n);
     std::iota(sequence.begin(),sequence.end(),0);
     std::mt19937 rng(9050);
-    const int epochs=4;
-    double mse[epochs]{};
-    for (int ep=0;ep<epochs;++ep) {
-        std::shuffle(sequence.begin(),sequence.end(),rng);
-        for (int k=0;k<n;++k) {
-            if (cancelled.load()) return fail("已取消");
-            if (k%5==0) {
-                auto label=std::to_string(n)+" 帧 · 第 "+std::to_string(ep+1)+"/"+std::to_string(epochs)+" 轮";
-                ViewerNotifyTierReady(1,8+86.*(ep*n+k)/(epochs*n),label.c_str());
-            }
-            mse[ep]+=model.step(views[sequence[k]],ep>0,1.f-.8f*(ep*n+k)/(epochs*n))/n;
+    int cursor=n;
+    double firstFullMse=0, lastFullMse=0;
+    const int notifyEvery=std::max(1,pairSteps/20);
+    for (int step=0; step<pairSteps; ++step) {
+        if (cancelled.load()) return fail("已取消");
+        if (cursor+2>n) { std::shuffle(sequence.begin(),sequence.end(),rng); cursor=0; }
+        int ia=sequence[cursor++], ib=sequence[cursor++];
+        bool high=step>=std::max(2,pairSteps/10);
+        float decay=1.f-.85f*float(step+1)/std::max(1,pairSteps);
+        float pairMse=model.stepPair(views[ia],views[ib],high,decay);
+        if (!std::isfinite(pairMse)) return fail("优化数值异常");
+        if (high) { if (firstFullMse==0) firstFullMse=pairMse; lastFullMse=pairMse; }
+        int stepNo=step+1;
+        bool densifyNow=stepNo>=densifyStart && stepNo<=densifyEnd && ((stepNo-densifyStart)%densifyInterval==0);
+        bool structureNow=stepNo%structureInterval==0 && stepNo<pairSteps*4/5;
+        bool pruneNow=(stepNo%pruneInterval==0 && stepNo>=pruneInterval) || stepNo==pairSteps;
+        bool resetNow=stepNo>structureDelay && ((stepNo-structureDelay)%structureInterval==0);
+        if (densifyNow || pruneNow || resetNow || structureNow) {
+            model.densifyAndPrune(stepNo,pairSteps,densifyNow,pruneNow,resetNow);
         }
-        if (!std::isfinite(mse[ep])) return fail("优化数值异常");
-        if (ep==1) model.refine();
+        if (step%notifyEvery==0 || step+1==pairSteps) {
+            auto label=std::to_string(n)+" 帧 · 质量训练 "+std::to_string(stepNo)+"/"+std::to_string(pairSteps);
+            ViewerNotifyTierReady(1,8+86.*(stepNo)/std::max(1,pairSteps),label.c_str());
+        }
     }
     const double trained=MonoNowMs();
+    ViewerNotifyTierReady(1,95,"输入视角重放评估");
+    const double evalStart=MonoNowMs();
+    double evalSum=0;
+    for (int i=0;i<n;++i) evalSum+=model.evalView(views[i]);
+    const double evalMs=MonoNowMs()-evalStart;
+    const double evalMse=evalSum/std::max(1,n);
+    const double evalPsnr=evalMse>1e-12? -10.0*std::log10(evalMse):99.0;
     ViewerNotifyTierReady(1,96,"写入高斯场景");
+    const double exportStart=MonoNowMs();
     std::vector<GaussianSplat> splats;
     std::vector<float> axes[3];
     for (auto &g:model.gs) {
@@ -424,6 +672,9 @@ void Execute(napi_env,void *ptr) {
         s.opacity_logit=std::log(g.alpha/(1-g.alpha));
         V dc=(g.color-V{.5f,.5f,.5f})*3.5449077f;
         s.f_dc[0]=dc.x; s.f_dc[1]=dc.y; s.f_dc[2]=dc.z;
+        s.f_rest[0]=g.sh[0].x; s.f_rest[1]=g.sh[0].y; s.f_rest[2]=g.sh[0].z;
+        s.f_rest[3]=g.sh[1].x; s.f_rest[4]=g.sh[1].y; s.f_rest[5]=g.sh[1].z;
+        s.f_rest[6]=g.sh[2].x; s.f_rest[7]=g.sh[2].y; s.f_rest[8]=g.sh[2].z;
         splats.push_back(s);
     }
     if (splats.empty() || cancelled.load()) return fail("重建终止");
@@ -442,16 +693,20 @@ void Execute(napi_env,void *ptr) {
     std::string ply=j.scene+"/scene.ply",err;
     if (!WriteGaussianPly(ply,splats,&meta.plyBytes,err)) return fail(err);
     meta.totalMs=MonoNowMs()-start;
-    meta.hostMs=init-start; meta.stageCMs=trained-init; meta.plyMs=MonoNowMs()-trained;
+    meta.hostMs=init-start; meta.stageCMs=trained-init; meta.plyMs=MonoNowMs()-exportStart;
     if (!WriteSceneJson(j.scene,meta,input.cameras,err)) return fail(err);
     std::ostringstream r;
     r<<"{\"ok\":true,\"plyPath\":\""<<JsonEscapeCommon(ply)<<"\",\"camPath\":\""
      <<JsonEscapeCommon(j.scene+"/cameras.json")<<"\",\"sceneDir\":\""<<JsonEscapeCommon(j.scene)
-     <<"\",\"engine\":\"InstantGS Lite CPU\",\"gpu\":\""<<JsonEscapeCommon(gpu)
+     <<"\",\"engine\":\"InstantGS Quality CPU\",\"gpu\":\""<<JsonEscapeCommon(gpu)
      <<"\",\"numPosedViews\":"<<n<<",\"landmarks\":"<<points.size()<<",\"numSplats\":"<<splats.size()
-     <<",\"steps\":"<<epochs*n<<",\"plyBytes\":"<<meta.plyBytes<<",\"chainMs\":"<<meta.stageCMs
-     <<",\"totalMs\":"<<(MonoNowMs()-start)<<",\"preprocMs\":"<<meta.hostMs
-     <<",\"firstFullMse\":"<<mse[1]<<",\"lastFullMse\":"<<mse[epochs-1]<<"}";
+     <<",\"steps\":"<<pairSteps<<",\"viewPasses\":"<<pairSteps*2
+     <<",\"shDegree\":1,\"pairViews\":true,\"densityControl\":true"
+     <<",\"densifyEvents\":"<<model.densifyEvents<<",\"pruneEvents\":"<<model.pruneEvents
+     <<",\"plyBytes\":"<<meta.plyBytes<<",\"chainMs\":"<<meta.stageCMs
+     <<",\"evalMs\":"<<evalMs<<",\"totalMs\":"<<(MonoNowMs()-start)<<",\"preprocMs\":"<<meta.hostMs
+     <<",\"firstFullMse\":"<<firstFullMse<<",\"lastFullMse\":"<<lastFullMse
+     <<",\"evalMse\":"<<evalMse<<",\"evalPsnr\":"<<evalPsnr<<"}";
     j.result=r.str();
 }
 void Complete(napi_env env,napi_status status,void *ptr) {

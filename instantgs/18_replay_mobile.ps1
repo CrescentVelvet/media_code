@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory)][string]$OutDir,
     [Parameter(Mandatory)][string]$Serial,
     [string]$DevEco = 'D:\Program Files\Huawei\DevEco Studio',
-    [int]$TimeoutSec = 100,
+    [int]$TimeoutSec = 300,
+    [int]$Pairs = 0,
     [switch]$DumpInput
 )
 $ErrorActionPreference = 'Stop'
@@ -20,7 +21,8 @@ $log = Join-Path $OutDir 'bench_latest.log'
 & $hdc -t $Serial shell "aa force-stop $bundle" | Out-Null
 $old = & $hdc -t $Serial shell "stat -c %y $remote 2>/dev/null"
 $dumpArg = if ($DumpInput) { " --ps dump_igs_input true" } else { "" }
-& $hdc -t $Serial shell "aa start -a EntryAbility -b $bundle --ps autoModel INSTANTGS_REPLAY --ps inputs $Capture$dumpArg"
+$pairsArg = if ($Pairs -gt 0) { " --pi igs_pairs $Pairs" } else { "" }
+& $hdc -t $Serial shell "aa start -a EntryAbility -b $bundle --ps autoModel INSTANTGS_REPLAY --ps inputs $Capture$dumpArg$pairsArg"
 $timer = [Diagnostics.Stopwatch]::StartNew()
 while ($true) {
     if ($timer.Elapsed.TotalSeconds -gt $TimeoutSec) { throw "未收到 AUTO_DONE，请检查 $log 和 hilog" }
