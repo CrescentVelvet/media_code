@@ -148,7 +148,8 @@ def _max_abs(a: torch.Tensor | None, b: torch.Tensor | None) -> float | None:
         return float("inf")
     if a.numel() == 0:
         return 0.0
-    return float((a.detach().float() - b.detach().float()).abs().max().cpu())
+    # p 在 CUDA、base_state 在 CPU；比较前统一到 CPU，避免负例/不一致分支触发 device mismatch。
+    return float((a.detach().float().cpu() - b.detach().float().cpu()).abs().max())
 
 
 def require_exact(a: torch.Tensor, b: torch.Tensor, label: str) -> None:

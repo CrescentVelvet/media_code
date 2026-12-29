@@ -1001,6 +1001,8 @@ def preflight_all(model, ref_a4, dataset: A4WindowDataset, cfg, base_state: dict
     src, desc, sample_raw = fixed_sample_for_rank(dataset, rank, load_target_images=(rank == 0))
     batch = collate_a4(sample_raw)
     in_hash = input_tensor_hash(batch)
+    # 后续 forward/损失/标定均针对 GPU 模型；先把 CPU batch 搬到当前 rank 设备。
+    batch = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in batch.items()}
     initial_buffers = a4.snapshot_buffers(model)
     frozen0 = a4.verify_frozen_state(model, base_state, initial_buffers)
     if not frozen0["ok"]:
