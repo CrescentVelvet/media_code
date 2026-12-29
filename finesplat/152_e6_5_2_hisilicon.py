@@ -60,6 +60,10 @@ def _write_json(path: Path, obj):
     m151._write_json(path, obj)
 
 
+def log(*args):
+    print(*args, flush=True)
+
+
 def _require(cond: bool, msg: str):
     if not cond:
         raise RuntimeError(f"❌ {msg}")
@@ -141,7 +145,9 @@ def _eval_hisi_task(task, models, branch_d, device, cfg):
                                         raw_e8, f"{label0} E8 heldout", True)
     r_d, h_d, al_d = _render_or_none(models["A1"], merged_d, tgt, tgt_res, tgt_res,
                                       c_d, f"{label0} D heldout", True)
-    m140._alpha_compare(al_a1, al_d, f"{label0} D heldout alpha")
+    alpha_cmp = m140._alpha_compare(al_a1, al_d, f"{label0} D heldout alpha")
+    alpha_max = float(alpha_cmp["alpha_max_abs_vs_baseline"])
+    _require(alpha_max == 0.0, f"{label0} D heldout alpha max_abs={alpha_max}")
     ed_a1, eda_a1 = m140._ed_of(models["A1"], raw_a1, tgt["c2w"], tgt["fxfycxcy"],
                                 tgt_res, tgt_res, int(models["A1"].opacity_degree),
                                 float(models["A1"].near_plane), float(models["A1"].far_plane))
@@ -166,7 +172,11 @@ def _eval_hisi_task(task, models, branch_d, device, cfg):
             r, h, a = _render_or_none(model, field, self_tgt, in_res, in_res,
                                       expect, f"{label0} {lab} self", True)
             rs[lab], hs[lab], als[lab] = r, h, a
-        m140._alpha_compare(al_a1, als["D"], f"{label0} D self alpha")
+        # self 渲染用同一组输入视角：必须和 self 的 A1 alpha 比，不是 heldout 的 al_a1
+        alpha_s_cmp = m140._alpha_compare(als["A1"], als["D"], f"{label0} D self alpha")
+        alpha_s_max = float(alpha_s_cmp["alpha_max_abs_vs_baseline"])
+        _require(alpha_s_max == 0.0, f"{label0} D self alpha max_abs={alpha_s_max}")
+        alpha_max = max(alpha_max, alpha_s_max)
         ed_a1_s, eda_a1_s = m140._ed_of(models["A1"], raw_a1, self_tgt["c2w"], self_tgt["fxfycxcy"],
                                         in_res, in_res, int(models["A1"].opacity_degree),
                                         float(models["A1"].near_plane), float(models["A1"].far_plane))
@@ -194,6 +204,7 @@ def _eval_hisi_task(task, models, branch_d, device, cfg):
             "g_vs_raw_a1": g_check,
             "b4_geom_vs_a1": geom_b4,
             "D_ed_max_abs": ed_max, "D_ed_alpha_max_abs": eda_max,
+            "D_alpha_max_abs": alpha_max,
             "D_hook_geom_max_abs": m151._hook_geom_max(h_d),
             "n_gaussians": int(merged_d.xyz.shape[1]),
         },
@@ -388,7 +399,8 @@ def main() -> int:
         "acceptance": {
             "n_tasks": len(all_recs), "n_g_match": len(all_recs),
             "max_geom": float(max_geom), "max_hook": float(max_hook),
-            "max_alpha": float(max_eda), "max_ed": float(max_ed),
+            "max_alpha": float(max(float(r["D_alpha_max_abs"]) for r in acc_rows)),
+            "max_ed": float(max_ed),
         },
         "timing": timing,
     }
