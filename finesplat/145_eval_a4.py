@@ -667,7 +667,7 @@ def evaluate_dl3dv_scene(model, label: str, ref_model, ref_label: str, path: Pat
         "coverage_holdout": cov, **stats, **cons, **q,
         "failed": False,
     }
-    if want_features and ref_model is not None:
+    if want_features and ref_model is not None and os.environ.get("A4_EVAL_NO_FEATURES", "0") != "1":
         rec["feature_drift_vs_" + ref_label] = feature_drift(model, ref_model, batch, device)
     return rec
 
