@@ -7,6 +7,7 @@
 #include "gs_pipeline.h"
 #include "gs_ar_capture.h"
 #include "vk_igs/igs_vk_forward.h"
+#include "vk_igs/igs_vk_trainer.h"
 #include <atomic>
 #include <array>
 #include <cmath>
@@ -84,6 +85,36 @@ struct Gaussian {
     int vis=0, intervalVis=0;
     bool everVisible=false;
 };
+
+IgsGaussGpu ToGpu(const Gaussian &g) {
+    IgsGaussGpu s{};
+    s.pSigma[0]=g.p.x; s.pSigma[1]=g.p.y; s.pSigma[2]=g.p.z; s.pSigma[3]=g.sigma;
+    s.colorAlpha[0]=g.color.x; s.colorAlpha[1]=g.color.y; s.colorAlpha[2]=g.color.z; s.colorAlpha[3]=g.alpha;
+    for (int c=0;c<3;++c) {
+        s.sh[c][0]=g.sh[c].x; s.sh[c][1]=g.sh[c].y; s.sh[c][2]=g.sh[c].z;
+    }
+    s.stats0[0]=g.score; s.stats0[1]=g.intervalScore; s.stats0[2]=g.maxScreenSigma;
+    s.intervalGrad[0]=g.intervalGrad.x; s.intervalGrad[1]=g.intervalGrad.y; s.intervalGrad[2]=g.intervalGrad.z;
+    s.flags[0]=uint32_t(std::max(0,g.vis)); s.flags[1]=uint32_t(std::max(0,g.intervalVis));
+    s.flags[2]=g.everVisible?1u:0u; s.flags[3]=0u;
+    for (int k=0;k<18;++k) { s.m[k]=g.m[k]; s.v[k]=g.v[k]; }
+    s.corr[0]=g.corr1; s.corr[1]=g.corr2;
+    return s;
+}
+
+Gaussian FromGpu(const IgsGaussGpu &s) {
+    Gaussian g;
+    g.p={s.pSigma[0],s.pSigma[1],s.pSigma[2]}; g.sigma=s.pSigma[3];
+    g.color={s.colorAlpha[0],s.colorAlpha[1],s.colorAlpha[2]}; g.alpha=s.colorAlpha[3];
+    for (int c=0;c<3;++c) g.sh[c]={s.sh[c][0],s.sh[c][1],s.sh[c][2]};
+    g.score=s.stats0[0]; g.intervalScore=s.stats0[1]; g.maxScreenSigma=s.stats0[2];
+    g.intervalGrad={s.intervalGrad[0],s.intervalGrad[1],s.intervalGrad[2]};
+    g.vis=int(s.flags[0]); g.intervalVis=int(s.flags[1]); g.everVisible=s.flags[2]!=0u;
+    for (int k=0;k<18;++k) { g.m[k]=s.m[k]; g.v[k]=s.v[k]; }
+    g.corr1=s.corr[0]; g.corr2=s.corr[1];
+    return g;
+}
+
 float Med(std::vector<float> &a) {
     auto m=a.begin()+a.size()/2;
     std::nth_element(a.begin(),m,a.end());
@@ -948,36 +979,164 @@ void Execute(napi_env,void *ptr) {
     const int structureInterval=std::max(20,pairSteps/5);
     const int structureDelay=std::max(8,pairSteps/20);
     const int pruneInterval=std::max(20,pairSteps/4);
-    std::vector<int> sequence(n);
-    std::iota(sequence.begin(),sequence.end(),0);
-    std::mt19937 rng(9050);
-    int cursor=n;
-    double firstFullMse=0, lastFullMse=0;
+    struct PairPlan { int ia, ib; };
+    std::vector<PairPlan> plan(pairSteps);
+    {
+        std::vector<int> sequence(n);
+        std::iota(sequence.begin(),sequence.end(),0);
+        std::mt19937 rng(9050);
+        int cursor=n;
+        for (int step=0; step<pairSteps; ++step) {
+            if (cursor+2>n) { std::shuffle(sequence.begin(),sequence.end(),rng); cursor=0; }
+            plan[step]={sequence[cursor++],sequence[cursor++]};
+        }
+    }
+    auto densifyAt=[&](int stepNo) {
+        return stepNo>=densifyStart && stepNo<=densifyEnd && ((stepNo-densifyStart)%densifyInterval==0);
+    };
+    auto structureAt=[&](int stepNo) {
+        return stepNo%structureInterval==0 && stepNo<pairSteps*4/5;
+    };
+    auto pruneAt=[&](int stepNo) {
+        return (stepNo%pruneInterval==0 && stepNo>=pruneInterval) || stepNo==pairSteps;
+    };
+    auto resetAt=[&](int stepNo) {
+        return stepNo>structureDelay && ((stepNo-structureDelay)%structureInterval==0);
+    };
+    auto notifyStep=[&](int stepNo) {
+        auto label=std::to_string(n)+" 帧 · 质量训练 "+std::to_string(stepNo)+"/"+std::to_string(pairSteps);
+        ViewerNotifyTierReady(1,8+86.*(stepNo)/std::max(1,pairSteps),label.c_str());
+    };
     const int notifyEvery=std::max(1,pairSteps/20);
-    for (int step=0; step<pairSteps; ++step) {
+    const bool forceCpu=j.name.find("CPU_FORCE")!=std::string::npos;
+    bool vkTrainInitOk=false, vkTrainUsed=false, vkTrainFallback=false, vkTrainComplete=false;
+    std::string vkTrainDevice, vkTrainErr;
+    uint32_t vkTrainSubgroup=0, vkTrainSegments=0, vkTrainOverflow=0;
+    double vkTrainInitMs=0, vkSegUploadMs=0, vkSegRecordMs=0, vkSegGpuMs=0, vkSegReadbackMs=0;
+    double vkLastViewMse=0, vkDbgFinalX=0, vkDbgTargetX=0, vkDbgMsePixel=0, vkDbgLossX=0, vkDbgViewMse=0, vkDbgTileGrad0=0;
+    double vkProfClearMs=0, vkProfProjectMs=0, vkProfBinCountMs=0, vkProfPrefixMs=0, vkProfBinFillMs=0;
+    double vkProfSortMs=0, vkProfForwardMs=0, vkProfLossBaseMs=0, vkProfSsim1Ms=0, vkProfSsim2Ms=0;
+    double vkProfReduceMseMs=0, vkProfBackwardMs=0, vkProfReduceParamsMs=0, vkProfAdamMs=0;
+    double vkStepCpuMs=0, vkStepGpuMs=0, vkStepMseCpu=0, vkStepMseGpu=0;
+    double vkStepMaxParamDiff=0, vkStepMaxMomentDiff=0, vkStepMeanAbsDiff=0;
+    double vkStepFwdMaxDiff=0, vkStepLossMaxDiff=0, vkStepPPDpMax=0, vkStepPPDcolorMax=0;
+    double vkStepPPDshMax=0, vkStepPPMiscMax=0, vkStepBadDx=0, vkStepBadCpu=0, vkStepBadGpu=0;
+    bool vkStepCheckOk=false;
+    double vkFwdGpuMs=0, vkFwdMaxDiff=0, vkFwdMeanDiff=0;
+    uint32_t vkFwdTiles=0, vkFwdEntries=0, vkFwdMaxTileCount=0;
+    std::unique_ptr<IgsVkTrainer> vkTrainer;
+    if (!forceCpu) {
+        const double tv0=MonoNowMs();
+        vkTrainer=std::make_unique<IgsVkTrainer>();
+        if (vkTrainer->Init(vkTrainErr)) {
+            vkTrainDevice=vkTrainer->DeviceName();
+            vkTrainSubgroup=vkTrainer->SubgroupSize();
+            std::vector<IgsTrainViewGpu> tviews(n);
+            for (int i=0;i<n;++i) {
+                IgsTrainViewGpu &t=tviews[i];
+                t.right[0]=views[i].right.x; t.right[1]=views[i].right.y; t.right[2]=views[i].right.z;
+                t.down[0]=views[i].down.x; t.down[1]=views[i].down.y; t.down[2]=views[i].down.z;
+                t.zdir[0]=views[i].z.x; t.zdir[1]=views[i].z.y; t.zdir[2]=views[i].z.z;
+                t.eye[0]=views[i].eye.x; t.eye[1]=views[i].eye.y; t.eye[2]=views[i].eye.z;
+                t.intr[0]=views[i].fx; t.intr[1]=views[i].fy; t.intr[2]=views[i].cx; t.intr[3]=views[i].cy;
+            }
+            std::vector<IgsFloat4> hi(size_t(n)*kTrainMaxN), lo(size_t(n)*kTrainLowN);
+            for (int i=0;i<n;++i) {
+                for (int k=0;k<W*W;++k) {
+                    hi[size_t(i)*kTrainMaxN+k]={views[i].hi[k].x,views[i].hi[k].y,views[i].hi[k].z,0.f};
+                }
+                for (int k=0;k<(W/2)*(W/2);++k) {
+                    lo[size_t(i)*kTrainLowN+k]={views[i].lo[k].x,views[i].lo[k].y,views[i].lo[k].z,0.f};
+                }
+            }
+            std::string upErr;
+            if (vkTrainer->UploadScene(tviews,hi,lo,upErr)) vkTrainInitOk=true;
+            else { vkTrainErr=upErr; vkTrainer.reset(); }
+        } else {
+            vkTrainer.reset();
+        }
+        vkTrainInitMs=MonoNowMs()-tv0;
+    } else {
+        vkTrainErr="CPU_FORCE";
+    }
+    double firstFullMse=0, lastFullMse=0;
+    int step=0;
+    while (step<pairSteps) {
         if (cancelled.load()) return fail("已取消");
-        if (cursor+2>n) { std::shuffle(sequence.begin(),sequence.end(),rng); cursor=0; }
-        int ia=sequence[cursor++], ib=sequence[cursor++];
+        if (vkTrainer && vkTrainInitOk) {
+            int segEnd=step;
+            for (; segEnd<pairSteps; ++segEnd) {
+                int sn=segEnd+1;
+                if (segEnd-step+1>=2 || densifyAt(sn) || structureAt(sn) || pruneAt(sn) || resetAt(sn) || segEnd+1==pairSteps) break;
+            }
+            std::vector<IgsGaussGpu> inG, outG;
+            inG.reserve(model.gs.size());
+            for (const auto &g:model.gs) inG.push_back(ToGpu(g));
+            std::vector<IgsVkTrainer::StepDesc> seg;
+            seg.reserve(segEnd-step+1);
+            for (int k=step;k<=segEnd;++k) {
+                IgsVkTrainer::StepDesc d;
+                d.viewA=uint32_t(plan[k].ia); d.viewB=uint32_t(plan[k].ib);
+                d.token=uint32_t(k+1);
+                d.high=k>=std::max(2,pairSteps/10);
+                d.decay=1.f-.85f*float(k+1)/std::max(1,pairSteps);
+                seg.push_back(d);
+            }
+            IgsVkTrainer::Timings tm;
+            uint32_t ov=0; std::string segErr;
+            std::vector<double> vmse;
+            bool ok=vkTrainer->RunSegment(inG,seg,model.depthUnit,tm,ov,vmse,outG,segErr);
+            vkSegUploadMs+=tm.uploadMs; vkSegRecordMs+=tm.recordMs;
+            vkSegGpuMs+=tm.gpuMs; vkSegReadbackMs+=tm.readbackMs;
+            vkTrainOverflow=ov;
+            if (!vmse.empty()) vkLastViewMse=vmse.back();
+            ++vkTrainSegments;
+            if (ok && outG.size()==inG.size()) {
+                vkTrainUsed=true;
+                for (int k=step;k<=segEnd;++k) {
+                    int j=k-step;
+                    double pairMse=0.5*(vmse[size_t(2*j)]+vmse[size_t(2*j+1)]);
+                    if (!std::isfinite(pairMse)) return fail("优化数值异常");
+                    bool high=k>=std::max(2,pairSteps/10);
+                    if (high) { if (firstFullMse==0) firstFullMse=pairMse; lastFullMse=pairMse; }
+                }
+                model.gs.resize(outG.size());
+                for (size_t i=0;i<outG.size();++i) model.gs[i]=FromGpu(outG[i]);
+                int sn=segEnd+1;
+                bool d=densifyAt(sn), s=structureAt(sn), p=pruneAt(sn), r=resetAt(sn);
+                if (d || p || r || s) {
+                    double tDens=MonoNowMs();
+                    model.densifyAndPrune(sn,pairSteps,d,p,r);
+                    model.profDensify+=MonoNowMs()-tDens;
+                }
+                for (int k=step;k<=segEnd;++k) {
+                    if (k%notifyEvery==0 || k+1==pairSteps) notifyStep(k+1);
+                }
+                step=segEnd+1;
+                continue;
+            }
+            vkTrainErr=segErr;
+            vkTrainFallback=true;
+            vkTrainer.reset();
+        }
+        int ia=plan[step].ia, ib=plan[step].ib;
         bool high=step>=std::max(2,pairSteps/10);
         float decay=1.f-.85f*float(step+1)/std::max(1,pairSteps);
         float pairMse=model.stepPair(views[ia],views[ib],high,decay);
         if (!std::isfinite(pairMse)) return fail("优化数值异常");
         if (high) { if (firstFullMse==0) firstFullMse=pairMse; lastFullMse=pairMse; }
         int stepNo=step+1;
-        bool densifyNow=stepNo>=densifyStart && stepNo<=densifyEnd && ((stepNo-densifyStart)%densifyInterval==0);
-        bool structureNow=stepNo%structureInterval==0 && stepNo<pairSteps*4/5;
-        bool pruneNow=(stepNo%pruneInterval==0 && stepNo>=pruneInterval) || stepNo==pairSteps;
-        bool resetNow=stepNo>structureDelay && ((stepNo-structureDelay)%structureInterval==0);
-        if (densifyNow || pruneNow || resetNow || structureNow) {
+        bool d=densifyAt(stepNo), s=structureAt(stepNo), p=pruneAt(stepNo), r=resetAt(stepNo);
+        if (d || p || r || s) {
             double tDens=MonoNowMs();
-            model.densifyAndPrune(stepNo,pairSteps,densifyNow,pruneNow,resetNow);
+            model.densifyAndPrune(stepNo,pairSteps,d,p,r);
             model.profDensify+=MonoNowMs()-tDens;
         }
-        if (step%notifyEvery==0 || step+1==pairSteps) {
-            auto label=std::to_string(n)+" 帧 · 质量训练 "+std::to_string(stepNo)+"/"+std::to_string(pairSteps);
-            ViewerNotifyTierReady(1,8+86.*(stepNo)/std::max(1,pairSteps),label.c_str());
-        }
+        if (step%notifyEvery==0 || step+1==pairSteps) notifyStep(stepNo);
+        ++step;
     }
+    vkTrainComplete=vkTrainInitOk && vkTrainUsed && !vkTrainFallback && vkTrainErr.empty();
+    if (vkTrainer) vkTrainSegments=vkTrainer->SegmentCount();
     const double trained=MonoNowMs();
     ViewerNotifyTierReady(1,95,"输入视角重放评估");
     const double evalStart=MonoNowMs();
@@ -1023,6 +1182,121 @@ void Execute(napi_env,void *ptr) {
     meta.totalMs=MonoNowMs()-start;
     meta.hostMs=init-start; meta.stageCMs=trained-init; meta.plyMs=MonoNowMs()-exportStart;
     if (!WriteSceneJson(j.scene,meta,input.cameras,err)) return fail(err);
+    if (vkTrainer && vkTrainer->IsReady() && vkTrainUsed && !model.gs.empty()) {
+        std::vector<IgsGaussGpu> checkG;
+        checkG.reserve(model.gs.size());
+        for (const auto &g:model.gs) checkG.push_back(ToGpu(g));
+        std::vector<float> outRgba;
+        IgsVkTrainer::ForwardStats fstats;
+        std::string checkErr;
+        if (vkTrainer->RunForward(checkG,uint32_t(n/2),true,model.depthUnit,outRgba,fstats,checkErr)) {
+            model.renderForward(views[n/2],true,W,false,false);
+            double maxd=0.0, sumd=0.0;
+            for (int i=0;i<W*W;++i) {
+                const V &c=model.finalRgb[i];
+                const double dr=double(c.x)-double(outRgba[4*i+0]);
+                const double dg=double(c.y)-double(outRgba[4*i+1]);
+                const double db=double(c.z)-double(outRgba[4*i+2]);
+                const double e=std::sqrt(dr*dr+dg*dg+db*db);
+                if (e>maxd) maxd=e;
+                sumd+=e;
+            }
+            vkFwdMaxDiff=maxd; vkFwdMeanDiff=sumd/double(W*W);
+            vkFwdGpuMs=fstats.timings.gpuMs;
+            vkFwdTiles=fstats.tiles; vkFwdEntries=fstats.entries; vkFwdMaxTileCount=fstats.maxTileCount;
+        }
+        Trainer cpuCheck;
+        cpuCheck.gs=model.gs;
+        cpuCheck.depthUnit=model.depthUnit;
+        int checkStep=std::max(0,pairSteps-1);
+        int ca=plan[checkStep].ia, cb=plan[checkStep].ib;
+        float cdecay=1.f-.85f*float(checkStep+1)/std::max(1,pairSteps);
+        const double tc0=MonoNowMs();
+        float cpuPairMse=cpuCheck.stepPair(views[ca],views[cb],true,cdecay);
+        vkStepCpuMs=MonoNowMs()-tc0;
+        IgsVkTrainer::StepDesc one;
+        one.viewA=uint32_t(ca); one.viewB=uint32_t(cb); one.high=true;
+        one.decay=cdecay; one.token=uint32_t(pairSteps+1000);
+        IgsVkTrainer::Timings stm;
+        uint32_t sov=0; std::string serr;
+        std::vector<double> smse;
+        std::vector<IgsGaussGpu> sout;
+        const double tg0=MonoNowMs();
+        vkTrainer->SetProfile(true);
+        bool sok=vkTrainer->RunSegment(checkG,{one},model.depthUnit,stm,sov,smse,sout,serr);
+        vkTrainer->SetProfile(false);
+        const auto &prof=vkTrainer->ProfileMs();
+        if (prof.size()>=27) {
+            vkProfClearMs=prof[0]+prof[13]; vkProfProjectMs=prof[1]+prof[14];
+            vkProfBinCountMs=prof[2]+prof[15]; vkProfPrefixMs=prof[3]+prof[16];
+            vkProfBinFillMs=prof[4]+prof[17]; vkProfSortMs=prof[5]+prof[18];
+            vkProfForwardMs=prof[6]+prof[19]; vkProfLossBaseMs=prof[7]+prof[20];
+            vkProfSsim1Ms=prof[8]+prof[21]; vkProfSsim2Ms=prof[9]+prof[22];
+            vkProfReduceMseMs=prof[10]+prof[23]; vkProfBackwardMs=prof[11]+prof[24];
+            vkProfReduceParamsMs=prof[12]+prof[25]; vkProfAdamMs=prof[26];
+        }
+        vkDbgFinalX=vkTrainer->DebugFinalX(); vkDbgTargetX=vkTrainer->DebugTargetX();
+        vkDbgMsePixel=vkTrainer->DebugMsePixel(); vkDbgLossX=vkTrainer->DebugLossX();
+        vkDbgViewMse=vkTrainer->DebugViewMse();
+        vkDbgTileGrad0=vkTrainer->DebugTileGrad0();
+        vkStepGpuMs=MonoNowMs()-tg0;
+        if (sok && sout.size()==cpuCheck.gs.size()) {
+            const IgsFloat4 *gw=vkTrainer->WorkData();
+            const IgsPParamGpu *gpp=vkTrainer->PParamData();
+            for (int pi=0;pi<W*W;++pi) {
+                const V &cf=cpuCheck.finalRgb[pi];
+                double fd=std::sqrt(std::pow(double(cf.x)-gw[pi].x,2.0)+std::pow(double(cf.y)-gw[pi].y,2.0)+std::pow(double(cf.z)-gw[pi].z,2.0));
+                if (fd>vkStepFwdMaxDiff) vkStepFwdMaxDiff=fd;
+                const V &cl=cpuCheck.lossGrad[pi];
+                double ld=std::sqrt(std::pow(double(cl.x)-gw[kTrainMaxN+pi].x,2.0)+std::pow(double(cl.y)-gw[kTrainMaxN+pi].y,2.0)+std::pow(double(cl.z)-gw[kTrainMaxN+pi].z,2.0));
+                if (ld>vkStepLossMaxDiff) vkStepLossMaxDiff=ld;
+            }
+            for (size_t i=0;i<cpuCheck.params.size();++i) {
+                const PParam &cp=cpuCheck.params[i];
+                const IgsPParamGpu &gp=gpp[i];
+                auto ad=[](double x,double y){return std::abs(x-y);};
+                vkStepPPDpMax=std::max({vkStepPPDpMax,ad(cp.dp.x,gp.dp[0]),ad(cp.dp.y,gp.dp[1]),ad(cp.dp.z,gp.dp[2])});
+                vkStepPPDcolorMax=std::max({vkStepPPDcolorMax,ad(cp.dcolor.x,gp.dcolor[0]),ad(cp.dcolor.y,gp.dcolor[1]),ad(cp.dcolor.z,gp.dcolor[2])});
+                for (int c=0;c<3;++c) vkStepPPDshMax=std::max({vkStepPPDshMax,ad(cp.dsh[c].x,gp.dsh[c][0]),ad(cp.dsh[c].y,gp.dsh[c][1]),ad(cp.dsh[c].z,gp.dsh[c][2])});
+                vkStepPPMiscMax=std::max({vkStepPPMiscMax,ad(cp.ds,gp.misc[0]),ad(cp.da,gp.misc[1]),ad(cp.score,gp.misc[2]),ad(cp.maxSigma,gp.misc[3])});
+            }
+            vkStepMseCpu=cpuPairMse;
+            if (smse.size()>=2) vkStepMseGpu=.5*(smse[0]+smse[1]);
+            double maxParam=0.0, maxMoment=0.0, sumAbs=0.0;
+            size_t cnt=0;
+            auto diff=[&](double a,double b,bool param,double &mx) {
+                double d=std::abs(a-b);
+                if (d>mx) mx=d;
+                sumAbs+=d; ++cnt;
+            };
+            for (size_t i=0;i<sout.size();++i) {
+                IgsGaussGpu c=ToGpu(cpuCheck.gs[i]);
+                const IgsGaussGpu &g=sout[i];
+                for (int k=0;k<4;++k) { diff(c.pSigma[k],g.pSigma[k],true,maxParam); diff(c.colorAlpha[k],g.colorAlpha[k],true,maxParam); }
+                for (int cidx=0;cidx<3;++cidx) for (int k=0;k<3;++k) diff(c.sh[cidx][k],g.sh[cidx][k],true,maxParam);
+                for (int k=0;k<18;++k) {
+                    double dm=std::abs(double(c.m[k])-double(g.m[k]));
+                    double dv=std::abs(double(c.v[k])-double(g.v[k]));
+                    if (dm>maxMoment) { maxMoment=dm; vkStepBadDx=double(i*64+k*2); vkStepBadCpu=c.m[k]; vkStepBadGpu=g.m[k]; }
+                    if (dv>maxMoment) { maxMoment=dv; vkStepBadDx=double(i*64+k*2+1); vkStepBadCpu=c.v[k]; vkStepBadGpu=g.v[k]; }
+                    diff(c.m[k],g.m[k],false,maxMoment); diff(c.v[k],g.v[k],false,maxMoment);
+                }
+                for (int k=0;k<2;++k) diff(c.corr[k],g.corr[k],false,maxMoment);
+                for (int k=0;k<3;++k) {
+                    diff(c.stats0[k],g.stats0[k],false,maxMoment);
+                    diff(c.intervalGrad[k],g.intervalGrad[k],false,maxMoment);
+                    diff(double(c.flags[k]),double(g.flags[k]),false,maxMoment);
+                }
+            }
+            vkStepMaxParamDiff=maxParam;
+            vkStepMaxMomentDiff=maxMoment;
+            vkStepMeanAbsDiff=cnt?sumAbs/double(cnt):0.0;
+            vkStepCheckOk=true;
+        }
+        vkTrainer.reset();
+    } else if (vkTrainer) {
+        vkTrainer.reset();
+    }
     double vkCpuMs=0, vkBuildMs=0, vkUploadMs=0, vkGpuMs=0, vkReadbackMs=0, vkWarmGpuMs=0;
     double vkMaxDiff=0, vkMeanDiff=0;
     uint32_t vkTiles=0, vkEntries=0, vkMaxTileCount=0, vkGaussians=0;
@@ -1044,10 +1318,11 @@ void Execute(napi_env,void *ptr) {
             vkProbeErr=initErr;
         }
     }
+    std::string engineName = vkTrainComplete ? "InstantGS Quality Vulkan" : (vkTrainUsed ? "InstantGS Quality Vulkan+CPU" : "InstantGS Quality CPU");
     std::ostringstream r;
     r<<"{\"ok\":true,\"plyPath\":\""<<JsonEscapeCommon(ply)<<"\",\"camPath\":\""
      <<JsonEscapeCommon(j.scene+"/cameras.json")<<"\",\"sceneDir\":\""<<JsonEscapeCommon(j.scene)
-     <<"\",\"engine\":\"InstantGS Quality CPU\",\"gpu\":\""<<JsonEscapeCommon(gpu)
+     <<"\",\"engine\":\""<<JsonEscapeCommon(engineName)<<"\",\"gpu\":\""<<JsonEscapeCommon(gpu)
      <<"\",\"numPosedViews\":"<<n<<",\"landmarks\":"<<points.size()<<",\"numSplats\":"<<splats.size()
      <<",\"steps\":"<<pairSteps<<",\"viewPasses\":"<<pairSteps*2
      <<",\"shDegree\":1,\"pairViews\":true,\"densityControl\":true"
@@ -1062,6 +1337,42 @@ void Execute(napi_env,void *ptr) {
      <<",\"profApplyMs\":"<<model.profApply<<",\"profDensifyMs\":"<<model.profDensify
      <<",\"profProjComputeMs\":"<<model.profProjCompute<<",\"profProjSortMs\":"<<model.profProjSort
      <<",\"profProjBandsMs\":"<<model.profProjBands
+     <<",\"vkTrainInitOk\":"<<(vkTrainInitOk?"true":"false")
+     <<",\"vkTrainUsed\":"<<(vkTrainUsed?"true":"false")
+     <<",\"vkTrainComplete\":"<<(vkTrainComplete?"true":"false")
+     <<",\"vkTrainFallback\":"<<(vkTrainFallback?"true":"false")
+     <<",\"vkTrainErr\":\""<<JsonEscapeCommon(vkTrainErr)<<"\""
+     <<",\"vkTrainDevice\":\""<<JsonEscapeCommon(vkTrainDevice)<<"\""
+     <<",\"vkTrainSubgroup\":"<<vkTrainSubgroup
+     <<",\"vkTrainSegments\":"<<vkTrainSegments<<",\"vkTrainOverflow\":"<<vkTrainOverflow
+     <<",\"vkTrainInitMs\":"<<vkTrainInitMs
+     <<",\"vkTrainSegUploadMs\":"<<vkSegUploadMs<<",\"vkTrainSegRecordMs\":"<<vkSegRecordMs
+     <<",\"vkTrainSegGpuMs\":"<<vkSegGpuMs<<",\"vkTrainSegReadbackMs\":"<<vkSegReadbackMs
+     <<",\"vkStepCheckOk\":"<<(vkStepCheckOk?"true":"false")
+     <<",\"vkStepCpuMs\":"<<vkStepCpuMs<<",\"vkStepGpuMs\":"<<vkStepGpuMs
+     <<",\"vkStepMseCpu\":"<<vkStepMseCpu<<",\"vkStepMseGpu\":"<<vkStepMseGpu
+     <<",\"vkStepMaxParamDiff\":"<<vkStepMaxParamDiff
+     <<",\"vkStepMaxMomentDiff\":"<<vkStepMaxMomentDiff
+     <<",\"vkStepMeanAbsDiff\":"<<vkStepMeanAbsDiff
+     <<",\"vkStepFwdMaxDiff\":"<<vkStepFwdMaxDiff<<",\"vkStepLossMaxDiff\":"<<vkStepLossMaxDiff
+     <<",\"vkStepPPDpMax\":"<<vkStepPPDpMax<<",\"vkStepPPDcolorMax\":"<<vkStepPPDcolorMax
+     <<",\"vkStepPPDshMax\":"<<vkStepPPDshMax<<",\"vkStepPPMiscMax\":"<<vkStepPPMiscMax
+     <<",\"vkStepBadDx\":"<<vkStepBadDx<<",\"vkStepBadCpu\":"<<vkStepBadCpu<<",\"vkStepBadGpu\":"<<vkStepBadGpu
+     <<",\"vkLastViewMse\":"<<vkLastViewMse
+     <<",\"vkDbgFinalX\":"<<vkDbgFinalX<<",\"vkDbgTargetX\":"<<vkDbgTargetX
+     <<",\"vkDbgMsePixel\":"<<vkDbgMsePixel<<",\"vkDbgLossX\":"<<vkDbgLossX
+     <<",\"vkDbgViewMse\":"<<vkDbgViewMse<<",\"vkDbgTileGrad0\":"<<vkDbgTileGrad0
+     <<",\"vkProfClearMs\":"<<vkProfClearMs<<",\"vkProfProjectMs\":"<<vkProfProjectMs
+     <<",\"vkProfBinCountMs\":"<<vkProfBinCountMs<<",\"vkProfPrefixMs\":"<<vkProfPrefixMs
+     <<",\"vkProfBinFillMs\":"<<vkProfBinFillMs<<",\"vkProfSortMs\":"<<vkProfSortMs
+     <<",\"vkProfForwardMs\":"<<vkProfForwardMs<<",\"vkProfLossBaseMs\":"<<vkProfLossBaseMs
+     <<",\"vkProfSsim1Ms\":"<<vkProfSsim1Ms<<",\"vkProfSsim2Ms\":"<<vkProfSsim2Ms
+     <<",\"vkProfReduceMseMs\":"<<vkProfReduceMseMs<<",\"vkProfBackwardMs\":"<<vkProfBackwardMs
+     <<",\"vkProfReduceParamsMs\":"<<vkProfReduceParamsMs<<",\"vkProfAdamMs\":"<<vkProfAdamMs
+     <<",\"vkFwdGpuMs\":"<<vkFwdGpuMs
+     <<",\"vkFwdMaxDiff\":"<<vkFwdMaxDiff<<",\"vkFwdMeanDiff\":"<<vkFwdMeanDiff
+     <<",\"vkFwdTiles\":"<<vkFwdTiles<<",\"vkFwdEntries\":"<<vkFwdEntries
+     <<",\"vkFwdMaxTileCount\":"<<vkFwdMaxTileCount
      <<",\"hwThreads\":"<<std::thread::hardware_concurrency()
      <<",\"vkProbeOk\":"<<(vkProbeOk?"true":"false")
      <<",\"vkProbeErr\":\""<<JsonEscapeCommon(vkProbeErr)<<"\""

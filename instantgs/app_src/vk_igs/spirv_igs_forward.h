@@ -1,5 +1,5 @@
 #pragma once
-// Auto-generated from instantgs/vk_igs/igs_raster_forward.comp via glslangValidator.
+// Auto-generated from instantgs/vk_igs/igs_raster_forward.comp via glslang.
 #include <cstddef>
 #include <cstdint>
 

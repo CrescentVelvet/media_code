@@ -1,0 +1,705 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+#if defined(K_PREFIX)
+layout(local_size_x = 1) in;
+#elif defined(K_SORT)
+layout(local_size_x = 256) in;
+#elif defined(K_FORWARD)
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+#elif defined(K_BACKWARD)
+layout(local_size_x = 32) in;
+#elif defined(K_REDUCE_MSE)
+layout(local_size_x = 256) in;
+#else
+layout(local_size_x = 64) in;
+#endif
+
+struct GaussGpu {
+    vec4 pSigma;
+    vec4 colorAlpha;
+    vec4 sh[3];
+    vec4 stats0;       // score, intervalScore, maxScreenSigma, unused
+    vec4 intervalGrad;
+    uvec4 flags;       // vis, intervalVis, everVisible, slotCount
+    float m[18];
+    float v[18];
+    vec4 corr;         // corr1, corr2, unused, unused
+};
+
+struct ProjGpu {
+    vec4 uvIa;         // u, v, invVar, alpha
+    vec4 rgbWide;      // r, g, b, bbox_capped
+    ivec4 bbox;        // x0, x1, y0, y1
+    vec4 geo;          // z, scaleFrac, unused, visible
+    vec4 basis;        // SH1 basis xyz, 0
+};
+
+struct TrainViewGpu {
+    vec4 right;
+    vec4 down;
+    vec4 zdir;
+    vec4 eye;
+    vec4 intr;         // fx, fy, cx, cy
+};
+
+struct PParamGpu {
+    vec4 dp;
+    vec4 dcolor;
+    vec4 dsh[3];
+    vec4 gradDir;
+    vec4 misc;         // ds, da, score, maxSigma
+    uvec4 flags;       // vis count, stamp token, 0, 0
+};
+
+layout(std430, set = 0, binding = 0) buffer GaussBuf { GaussGpu gauss[]; };
+layout(std430, set = 0, binding = 1) buffer ProjBuf { ProjGpu proj[]; };
+layout(std430, set = 0, binding = 2) readonly buffer ViewBuf { TrainViewGpu views[]; };
+layout(std430, set = 0, binding = 3) readonly buffer TargetBuf { vec4 targets[]; };
+layout(std430, set = 0, binding = 4) buffer WorkBuf { vec4 work[]; };
+layout(std430, set = 0, binding = 5) buffer TileMetaBuf { uint tileMeta[]; };
+layout(std430, set = 0, binding = 6) buffer TileEntryBuf { uint tileEntries[]; };
+layout(std430, set = 0, binding = 7) buffer SlotBuf { uint gaussSlots[]; };
+layout(std430, set = 0, binding = 8) buffer TileGradBuf { float tileGrads[]; };
+layout(std430, set = 0, binding = 9) buffer PParamBuf { PParamGpu pparam[]; };
+layout(std430, set = 0, binding = 10) readonly buffer LookupBuf { float radiusTable[]; };
+
+layout(push_constant) uniform Push {
+    uint u0;
+    uint u1;
+    uint u2;
+    uint u3;
+    float f0;
+    float f1;
+    float f2;
+    float f3;
+} pc;
+
+const uint kMaxGauss = 120000u;
+const uint kMaxTiles = 1764u;
+const uint kMaxEntries = 1000000u;
+const uint kSlotsPerGauss = 25u;
+const uint kMaxN = 112896u;
+const uint kMaxCalls = 4096u;
+const uint kTilesMetaTotal = 3u * kMaxTiles;
+const uint kTilesMetaOverflow = 3u * kMaxTiles + 1u;
+const uint kWorkFinal = 0u;
+const uint kWorkLoss = 1u;
+const uint kWorkMuX = 2u;
+const uint kWorkMuY = 3u;
+const uint kWorkDA = 4u;
+const uint kWorkDB = 5u;
+const uint kWorkDC = 6u;
+const uint kWorkMse = 7u;
+const uint kWorkViewMse = 9u * kMaxN;
+const uint kTile = 8u;
+const uint kSortMax = 2048u;
+const float kShC1 = 0.4886025119029199;
+const float kSsimC1 = 0.0001;
+const float kSsimC2 = 0.0009;
+const float kSsimEdge = 0.384397341753;
+const float kSsimSide = 0.307801329123;
+
+float radius_factor(float alpha) {
+    int q = clamp(int(alpha * 4096.0), 0, 4095);
+    return radiusTable[q];
+}
+
+void finish_ssim(vec3 sx, vec3 sy, vec3 sxx, vec3 syy, vec3 sxy,
+                 out vec3 mx, out vec3 my, out vec3 da, out vec3 db, out vec3 dc) {
+    vec3 vx = max(vec3(0.0), sxx - sx * sx);
+    vec3 vy = max(vec3(0.0), syy - sy * sy);
+    vec3 vxy = sxy - sx * sy;
+    vec3 A = 2.0 * sx * sy + kSsimC1;
+    vec3 B = 2.0 * vxy + kSsimC2;
+    vec3 C = sx * sx + sy * sy + kSsimC1;
+    vec3 D = vx + vy + kSsimC2;
+    vec3 invC = 1.0 / C;
+    vec3 invD = 1.0 / D;
+    mx = sx;
+    my = sy;
+    da = (2.0 * sy * C - 2.0 * sx * A) * invC * invC * B * invD;
+    db = -A * B * invC * invD * invD;
+    dc = 2.0 * A * invC * invD;
+}
+
+void clear_counts() {
+    uint tid = gl_GlobalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint i = tid; i < kMaxTiles; i += stride) tileMeta[i] = 0u;
+    if (tid == 0u) {
+        tileMeta[kTilesMetaTotal] = 0u;
+        tileMeta[kTilesMetaOverflow] = 0u;
+    }
+}
+
+void project() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.u0) return;
+    GaussGpu g = gauss[i];
+    proj[i].geo = vec4(0.0);
+    g.flags.w = 0u;
+    gauss[i] = g;
+
+    TrainViewGpu v = views[pc.u1];
+    vec3 p = g.pSigma.xyz;
+    vec3 d = p - v.eye.xyz;
+    vec3 c = vec3(dot(v.right.xyz, d), dot(v.down.xyz, d), dot(v.zdir.xyz, d));
+    if (c.z < 0.05 * pc.f1) return;
+
+    float f = pc.f0;
+    float fx = v.intr.x * f;
+    float fy = v.intr.y * f;
+    float cx = v.intr.z * f;
+    float cy = v.intr.w * f;
+    float u = fx * c.x / c.z + cx;
+    float vv = fy * c.y / c.z + cy;
+    float alpha = g.colorAlpha.w;
+    float alpha_scale = radius_factor(alpha);
+    if (alpha_scale <= 0.0) return;
+    float s = g.pSigma.w * fx / c.z;
+    float var = s * s + 0.3;
+    float raw_radius = alpha_scale * sqrt(var);
+    float radius = min(16.0, raw_radius);
+    float width = float(pc.u2);
+    if (!(u >= -radius && u < width + radius && vv >= -radius && vv < width + radius)) return;
+
+    vec3 dir = p - v.eye.xyz;
+    float dl = sqrt(dot(dir, dir));
+    dir = (dl < 1e-8) ? vec3(0.0, 0.0, 1.0) : dir / dl;
+    vec3 b = vec3(-dir.y, dir.z, -dir.x);
+    float shR = dot(g.sh[0].xyz, b);
+    float shG = dot(g.sh[1].xyz, b);
+    float shB = dot(g.sh[2].xyz, b);
+    vec3 col = clamp(g.colorAlpha.xyz + vec3(shR, shG, shB) * kShC1, vec3(0.0), vec3(1.0));
+
+    ProjGpu o;
+    o.uvIa = vec4(u, vv, 1.0 / var, alpha);
+    o.rgbWide = vec4(col, raw_radius > 16.0 ? 1.0 : 0.0);
+    o.bbox = ivec4(
+        max(0, int(u - radius)),
+        min(int(pc.u2), int(u + radius + 1.0)),
+        max(0, int(vv - radius)),
+        min(int(pc.u2), int(vv + radius + 1.0)));
+    o.geo = vec4(c.z, s * s / var, 0.0, 1.0);
+    o.basis = vec4(b * kShC1, 0.0);
+    proj[i] = o;
+}
+
+void bin_count() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.u0) return;
+    ProjGpu p = proj[i];
+    if (p.geo.w < 0.5) return;
+    ivec4 bb = p.bbox;
+    if (bb.y <= bb.x || bb.w <= bb.z) return;
+    int tx0 = max(0, bb.x / int(kTile));
+    int tx1 = min(int(pc.u1) - 1, (bb.y - 1) / int(kTile));
+    int ty0 = max(0, bb.z / int(kTile));
+    int ty1 = min(int(pc.u2) - 1, (bb.w - 1) / int(kTile));
+    for (int ty = ty0; ty <= ty1; ++ty) {
+        for (int tx = tx0; tx <= tx1; ++tx) {
+            atomicAdd(tileMeta[uint(ty) * pc.u1 + uint(tx)], 1u);
+        }
+    }
+}
+
+void prefix() {
+    uint num_tiles = pc.u0;
+    uint total = 0u;
+    uint ov = 0u;
+    for (uint t = 0u; t < num_tiles; ++t) {
+        uint count = tileMeta[t];
+        if (count > kSortMax) ov |= 4u;
+        tileMeta[kMaxTiles + t] = total;
+        tileMeta[2u * kMaxTiles + t] = 0u;
+        total += count;
+    }
+    if (total > kMaxEntries) ov |= 2u;
+    tileMeta[kTilesMetaTotal] = total;
+    if (ov != 0u) tileMeta[kTilesMetaOverflow] = tileMeta[kTilesMetaOverflow] | ov;
+}
+
+void bin_fill() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.u0) return;
+    ProjGpu p = proj[i];
+    if (p.geo.w < 0.5) return;
+    ivec4 bb = p.bbox;
+    if (bb.y <= bb.x || bb.w <= bb.z) return;
+    int tx0 = max(0, bb.x / int(kTile));
+    int tx1 = min(int(pc.u1) - 1, (bb.y - 1) / int(kTile));
+    int ty0 = max(0, bb.z / int(kTile));
+    int ty1 = min(int(pc.u2) - 1, (bb.w - 1) / int(kTile));
+    uint key = uint(int(4095.0 / (1.0 + pc.f0 / p.geo.x)));
+    uint packed = (key << 17) | i;
+    for (int ty = ty0; ty <= ty1; ++ty) {
+        for (int tx = tx0; tx <= tx1; ++tx) {
+            uint tile = uint(ty) * pc.u1 + uint(tx);
+            uint slot = atomicAdd(tileMeta[2u * kMaxTiles + tile], 1u);
+            uint off = tileMeta[kMaxTiles + tile];
+            uint dst = off + slot;
+            if (dst < kMaxEntries) {
+                tileEntries[dst] = packed;
+            } else {
+                atomicOr(tileMeta[kTilesMetaOverflow], 2u);
+            }
+        }
+    }
+}
+
+shared uint s_keys[kSortMax];
+
+void sort_tiles() {
+    uint tile = gl_WorkGroupID.x;
+    uint num_tiles = pc.u0;
+    if (tile >= num_tiles) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint count = tileMeta[tile];
+    uint off = tileMeta[kMaxTiles + tile];
+    if (count == 0u) return;
+    if (count > kSortMax) {
+        if (tid == 0u) tileMeta[kTilesMetaOverflow] = tileMeta[kTilesMetaOverflow] | 4u;
+        return;
+    }
+    uint kpow = 2u;
+    while (kpow < count) kpow <<= 1u;
+    for (uint i = tid; i < kpow; i += 256u) {
+        s_keys[i] = (i < count) ? tileEntries[off + i] : 0xFFFFFFFFu;
+    }
+    barrier();
+    for (uint k = 2u; k <= kpow; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            for (uint i = tid; i < kpow; i += 256u) {
+                uint ixj = i ^ j;
+                if (ixj > i) {
+                    uint a = s_keys[i];
+                    uint b = s_keys[ixj];
+                    bool asc = ((i & k) == 0u);
+                    if ((a > b) == asc) {
+                        s_keys[i] = b;
+                        s_keys[ixj] = a;
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+    for (uint i = tid; i < count; i += 256u) {
+        uint e = s_keys[i];
+        tileEntries[off + i] = e;
+        uint id = e & 0x1FFFFu;
+        uint pos = atomicAdd(gauss[id].flags.w, 1u);
+        if (pos < kSlotsPerGauss) {
+            gaussSlots[id * kSlotsPerGauss + pos] = off + i;
+        } else {
+            atomicOr(tileMeta[kTilesMetaOverflow], 8u);
+        }
+    }
+}
+
+void raster_forward() {
+    uint tileX = gl_WorkGroupID.x;
+    uint tileY = gl_WorkGroupID.y;
+    uint tile = tileY * pc.u2 + tileX;
+    uint count = tileMeta[tile];
+    uint off = tileMeta[kMaxTiles + tile];
+    int px = int(tileX * kTile + gl_LocalInvocationID.x);
+    int py = int(tileY * kTile + gl_LocalInvocationID.y);
+    if (px >= int(pc.u0) || py >= int(pc.u1)) return;
+    float fx = float(px) + 0.5;
+    float fy = float(py) + 0.5;
+    vec3 rgb = vec3(0.0);
+    float trans = 1.0;
+    for (uint i = 0u; i < count; ++i) {
+        uint entry = tileEntries[off + i];
+        uint id = entry & 0x1FFFFu;
+        vec4 uv = proj[id].uvIa;
+        vec4 rw = proj[id].rgbWide;
+        bool inside = true;
+        if (rw.w > 0.5) {
+            ivec4 bb = proj[id].bbox;
+            inside = (px >= bb.x && px < bb.y && py >= bb.z && py < bb.w);
+        }
+        float dx = fx - uv.x;
+        float dy = fy - uv.y;
+        float d2 = (dx * dx + dy * dy) * uv.z;
+        float kernel = exp2(-0.7213475204444817 * d2);
+        float alpha = uv.w * kernel;
+        bool valid = inside && (d2 <= 10.0) && (alpha >= 0.003) && (trans >= 0.002);
+        float a = valid ? alpha : 0.0;
+        float w = a * trans;
+        rgb += rw.rgb * w;
+        trans *= (1.0 - a);
+    }
+    work[kWorkFinal * kMaxN + uint(py) * pc.u0 + uint(px)] = vec4(rgb, trans);
+}
+
+void loss_base() {
+    uint pix = gl_GlobalInvocationID.x;
+    uint width = pc.u0;
+    uint N = width * width;
+    if (pix >= N) return;
+    vec3 f = work[kWorkFinal * kMaxN + pix].xyz;
+    vec3 t = targets[pc.u1 + pix].xyz;
+    vec3 d = f - t;
+    vec3 sgn = vec3(d.x > 0.0 ? 1.0 : (d.x < 0.0 ? -1.0 : 0.0),
+                    d.y > 0.0 ? 1.0 : (d.y < 0.0 ? -1.0 : 0.0),
+                    d.z > 0.0 ? 1.0 : (d.z < 0.0 ? -1.0 : 0.0));
+    work[kWorkLoss * kMaxN + pix] = vec4(sgn * 0.35 + d * 12.0, 0.0);
+    work[kWorkMse * kMaxN + pix] = vec4(dot(d, d), 0.0, 0.0, 0.0);
+}
+
+void loss_ssim1() {
+    uint pix = gl_GlobalInvocationID.x;
+    uint width = pc.u0;
+    uint N = width * width;
+    if (pix >= N) return;
+    uint y = pix / width;
+    uint x = pix - y * width;
+    uint y0 = (y > 0u) ? (y - 1u) : 0u;
+    uint y2 = min(y + 1u, width - 1u);
+    uint x0 = (x > 0u) ? (x - 1u) : 0u;
+    uint x2 = min(x + 1u, width - 1u);
+    uint i00 = y0 * width + x0, i01 = y0 * width + x, i02 = y0 * width + x2;
+    uint i10 = y * width + x0, i11 = y * width + x, i12 = y * width + x2;
+    uint i20 = y2 * width + x0, i21 = y2 * width + x, i22 = y2 * width + x2;
+    float wc = kSsimSide * kSsimSide;
+    float we = kSsimSide * kSsimEdge;
+    float wm = kSsimEdge * kSsimEdge;
+
+    vec3 sx = vec3(0.0), sy = vec3(0.0), sxx = vec3(0.0), syy = vec3(0.0), sxy = vec3(0.0);
+#define IGS_SSIM_TAP(IDX, W) { \
+        vec3 fv = work[kWorkFinal * kMaxN + (IDX)].xyz; \
+        vec3 tv = targets[pc.u1 + (IDX)].xyz; \
+        sx += fv * (W); sy += tv * (W); \
+        sxx += (fv * fv) * (W); syy += (tv * tv) * (W); sxy += (fv * tv) * (W); \
+    }
+    IGS_SSIM_TAP(i00, wc) IGS_SSIM_TAP(i01, we) IGS_SSIM_TAP(i02, wc)
+    IGS_SSIM_TAP(i10, we) IGS_SSIM_TAP(i11, wm) IGS_SSIM_TAP(i12, we)
+    IGS_SSIM_TAP(i20, wc) IGS_SSIM_TAP(i21, we) IGS_SSIM_TAP(i22, wc)
+#undef IGS_SSIM_TAP
+    vec3 mx, my, da, db, dc;
+    finish_ssim(sx, sy, sxx, syy, sxy, mx, my, da, db, dc);
+    work[kWorkMuX * kMaxN + pix] = vec4(mx, 0.0);
+    work[kWorkMuY * kMaxN + pix] = vec4(my, 0.0);
+    work[kWorkDA * kMaxN + pix] = vec4(da, 0.0);
+    work[kWorkDB * kMaxN + pix] = vec4(db, 0.0);
+    work[kWorkDC * kMaxN + pix] = vec4(dc, 0.0);
+}
+
+void loss_ssim2() {
+    uint pix = gl_GlobalInvocationID.x;
+    uint width = pc.u0;
+    uint N = width * width;
+    if (pix >= N) return;
+    uint y = pix / width;
+    uint x = pix - y * width;
+    uint y0 = (y > 0u) ? (y - 1u) : 0u;
+    uint y2 = min(y + 1u, width - 1u);
+    uint x0 = (x > 0u) ? (x - 1u) : 0u;
+    uint x2 = min(x + 1u, width - 1u);
+    uint i00 = y0 * width + x0, i01 = y0 * width + x, i02 = y0 * width + x2;
+    uint i10 = y * width + x0, i11 = y * width + x, i12 = y * width + x2;
+    uint i20 = y2 * width + x0, i21 = y2 * width + x, i22 = y2 * width + x2;
+    float wc = kSsimSide * kSsimSide;
+    float we = kSsimSide * kSsimEdge;
+    float wm = kSsimEdge * kSsimEdge;
+    vec3 px = work[kWorkFinal * kMaxN + pix].xyz;
+    vec3 py = targets[pc.u1 + pix].xyz;
+    vec3 gs = vec3(0.0);
+#define IGS_SSIM_GRAD(IDX, W) { \
+        vec3 da = work[kWorkDA * kMaxN + (IDX)].xyz; \
+        vec3 db = work[kWorkDB * kMaxN + (IDX)].xyz; \
+        vec3 dc = work[kWorkDC * kMaxN + (IDX)].xyz; \
+        vec3 mx = work[kWorkMuX * kMaxN + (IDX)].xyz; \
+        vec3 my = work[kWorkMuY * kMaxN + (IDX)].xyz; \
+        gs += (da + db * (px - mx) * 2.0 + dc * (py - my)) * (W); \
+    }
+    IGS_SSIM_GRAD(i00, wc) IGS_SSIM_GRAD(i01, we) IGS_SSIM_GRAD(i02, wc)
+    IGS_SSIM_GRAD(i10, we) IGS_SSIM_GRAD(i11, wm) IGS_SSIM_GRAD(i12, we)
+    IGS_SSIM_GRAD(i20, wc) IGS_SSIM_GRAD(i21, we) IGS_SSIM_GRAD(i22, wc)
+#undef IGS_SSIM_GRAD
+    vec4 base = work[kWorkLoss * kMaxN + pix];
+    work[kWorkLoss * kMaxN + pix] = vec4(base.xyz - gs * 1.3, 0.0);
+}
+
+shared float s_mse[256];
+
+void reduce_mse() {
+    uint tid = gl_LocalInvocationID.x;
+    uint width = pc.u0;
+    uint N = width * width;
+    float sum = 0.0;
+    float comp = 0.0;
+    for (uint i = tid; i < N; i += 256u) {
+        float val = work[kWorkMse * kMaxN + i].x;
+        float y = val - comp;
+        float t = sum + y;
+        comp = (t - sum) - y;
+        sum = t;
+    }
+    s_mse[tid] = sum;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) s_mse[tid] += s_mse[tid + stride];
+        barrier();
+    }
+    if (tid == 0u) {
+        work[kWorkViewMse + pc.u1] = vec4(s_mse[0] / (3.0 * float(N)), 0.0, 0.0, 0.0);
+    }
+}
+
+void backward() {
+    uint tile = gl_WorkGroupID.x;
+    uint num_tiles = pc.u2 * pc.u3;
+    if (tile >= num_tiles) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint tileX = tile % pc.u2;
+    uint tileY = tile / pc.u2;
+    uint lx = lane & 7u;
+    uint ly0 = lane >> 3u;
+    uint ly1 = ly0 + 4u;
+    int px = int(tileX * kTile + lx);
+    int py0 = int(tileY * kTile + ly0);
+    int py1 = int(tileY * kTile + ly1);
+    bool in0 = (px < int(pc.u0)) && (py0 < int(pc.u1));
+    bool in1 = (px < int(pc.u0)) && (py1 < int(pc.u1));
+    uint pix0 = uint(py0) * pc.u0 + uint(px);
+    uint pix1 = uint(py1) * pc.u0 + uint(px);
+    vec3 cpre0 = vec3(0.0), cpre1 = vec3(0.0);
+    float tpre0 = 1.0, tpre1 = 1.0;
+
+    uint count = tileMeta[tile];
+    uint off = tileMeta[kMaxTiles + tile];
+    float fx = float(px) + 0.5;
+    for (uint i = 0u; i < count; ++i) {
+        uint entry = tileEntries[off + i];
+        uint id = entry & 0x1FFFFu;
+        ProjGpu p = proj[id];
+        vec4 uv = p.uvIa;
+        vec4 rw = p.rgbWide;
+        vec3 color = rw.rgb;
+        float invVar = uv.z;
+        float alphaScale = uv.w;
+        bool bbok = true;
+        if (rw.w > 0.5) {
+            bbok = (px >= p.bbox.x && px < p.bbox.y);
+        }
+        float dx = fx - uv.x;
+        float gx = 0.0, gy = 0.0, gz = 0.0, ga = 0.0, gu = 0.0, gv = 0.0, gs = 0.0;
+
+#define IGS_BACK_PIX(PIX, PY, IN, Cpre, Tpre) { \
+        if ((IN) && bbok) { \
+            ivec4 bb = p.bbox; \
+            bool inside = (rw.w <= 0.5) || ((PY) >= bb.z && (PY) < bb.w); \
+            float dy = float(PY) + 0.5 - uv.y; \
+            float d2 = (dx * dx + dy * dy) * invVar; \
+            float kernel = exp2(-0.7213475204444817 * d2); \
+            float alpha = alphaScale * kernel; \
+            if (inside && (Tpre) >= 0.002 && d2 <= 10.0 && alpha >= 0.003) { \
+                vec3 dL = work[kWorkLoss * kMaxN + (PIX)].xyz; \
+                vec3 finalC = work[kWorkFinal * kMaxN + (PIX)].xyz; \
+                float w = alpha * (Tpre); \
+                vec3 grgb = dL * w; \
+                gx += grgb.x; gy += grgb.y; gz += grgb.z; \
+                float da = dot(dL, color * (Tpre) - (finalC - (Cpre))) / (1.0 - alpha); \
+                ga += da * kernel; \
+                float aa = da * alpha; \
+                gu += aa * dx * invVar; \
+                gv += aa * dy * invVar; \
+                gs += aa * d2 * p.geo.y; \
+                (Cpre) += color * w; \
+                (Tpre) *= (1.0 - alpha); \
+            } \
+        } \
+    }
+        IGS_BACK_PIX(pix0, py0, in0, cpre0, tpre0)
+        IGS_BACK_PIX(pix1, py1, in1, cpre1, tpre1)
+#undef IGS_BACK_PIX
+        for (uint sh = 16u; sh > 0u; sh >>= 1u) {
+            gx += subgroupShuffleXor(gx, sh);
+            gy += subgroupShuffleXor(gy, sh);
+            gz += subgroupShuffleXor(gz, sh);
+            ga += subgroupShuffleXor(ga, sh);
+            gu += subgroupShuffleXor(gu, sh);
+            gv += subgroupShuffleXor(gv, sh);
+            gs += subgroupShuffleXor(gs, sh);
+        }
+        if (lane == 0u) {
+            uint base = (off + i) * 7u;
+            tileGrads[base + 0u] = gx;
+            tileGrads[base + 1u] = gy;
+            tileGrads[base + 2u] = gz;
+            tileGrads[base + 3u] = gu;
+            tileGrads[base + 4u] = gv;
+            tileGrads[base + 5u] = gs;
+            tileGrads[base + 6u] = ga;
+        }
+    }
+}
+
+void reduce_params() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.u0) return;
+    ProjGpu p = proj[i];
+    if (p.geo.w < 0.5) return;
+    GaussGpu g = gauss[i];
+    uint count = min(g.flags.w, kSlotsPerGauss);
+    float gx = 0.0, gy = 0.0, gz = 0.0, gu = 0.0, gv = 0.0, gs = 0.0, ga = 0.0;
+    for (uint k = 0u; k < count; ++k) {
+        uint pos = gaussSlots[i * kSlotsPerGauss + k];
+        uint base = pos * 7u;
+        gx += tileGrads[base + 0u];
+        gy += tileGrads[base + 1u];
+        gz += tileGrads[base + 2u];
+        gu += tileGrads[base + 3u];
+        gv += tileGrads[base + 4u];
+        gs += tileGrads[base + 5u];
+        ga += tileGrads[base + 6u];
+    }
+
+    PParamGpu local;
+    local.dp = vec4(0.0);
+    local.dcolor = vec4(0.0);
+    local.dsh[0] = vec4(0.0);
+    local.dsh[1] = vec4(0.0);
+    local.dsh[2] = vec4(0.0);
+    local.gradDir = vec4(0.0);
+    float maxSigma = sqrt(1.0 / p.uvIa.z);
+    float score = abs(gu) + abs(gv);
+    local.misc = vec4(gu, ga, score, maxSigma);
+    local.flags = uvec4(1u, pc.u3, 0u, 0u);
+
+    bool zero = (gx == 0.0 && gy == 0.0 && gz == 0.0 && gu == 0.0 && gv == 0.0 && gs == 0.0 && ga == 0.0);
+    if (!zero) {
+        TrainViewGpu v = views[pc.u1];
+        float f = pc.f0;
+        float fx = v.intr.x * f;
+        float fy = v.intr.y * f;
+        float cx = v.intr.z * f;
+        float cy = v.intr.w * f;
+        float z = p.geo.x;
+        float u = p.uvIa.x;
+        float vv = p.uvIa.y;
+        float dz = -(gu * (u - cx) + gv * (vv - cy) + gs) / z;
+        vec3 dp = v.right.xyz * (gu * fx / z) + v.down.xyz * (gv * fy / z) + v.zdir.xyz * dz;
+        local.dp = vec4(dp, 0.0);
+        local.gradDir = vec4(dp, 0.0);
+        vec3 col = p.rgbWide.xyz;
+        vec3 dc = vec3(
+            gx * ((col.x > 1e-4 && col.x < 0.9999) ? 1.0 : 0.0),
+            gy * ((col.y > 1e-4 && col.y < 0.9999) ? 1.0 : 0.0),
+            gz * ((col.z > 1e-4 && col.z < 0.9999) ? 1.0 : 0.0));
+        local.dcolor = vec4(dc, 0.0);
+        local.dsh[0] = vec4(p.basis.xyz * dc.x, 0.0);
+        local.dsh[1] = vec4(p.basis.xyz * dc.y, 0.0);
+        local.dsh[2] = vec4(p.basis.xyz * dc.z, 0.0);
+    }
+
+    PParamGpu pp = pparam[i];
+    if (pp.flags.y != pc.u3) {
+        pparam[i] = local;
+    } else {
+        pp.dp += local.dp;
+        pp.dcolor += local.dcolor;
+        pp.dsh[0] += local.dsh[0];
+        pp.dsh[1] += local.dsh[1];
+        pp.dsh[2] += local.dsh[2];
+        pp.gradDir += local.gradDir;
+        pp.misc.x += local.misc.x;
+        pp.misc.y += local.misc.y;
+        pp.misc.z += local.misc.z;
+        pp.misc.w = max(pp.misc.w, local.misc.w);
+        pp.flags.x += 1u;
+        pparam[i] = pp;
+    }
+}
+
+void adam() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.u0) return;
+    PParamGpu pp = pparam[i];
+    if (pp.flags.y != pc.u1 || pp.flags.x == 0u) return;
+    GaussGpu g = gauss[i];
+    float invViews = 1.0 / float(max(pc.u2, 1u));
+    float grad[18];
+    grad[0] = pp.dp.x * invViews;
+    grad[1] = pp.dp.y * invViews;
+    grad[2] = pp.dp.z * invViews;
+    grad[3] = pp.dcolor.x * invViews;
+    grad[4] = pp.dcolor.y * invViews;
+    grad[5] = pp.dcolor.z * invViews;
+    grad[6] = pp.misc.x * invViews;
+    grad[7] = pp.misc.y * invViews;
+    for (int c = 0; c < 3; ++c) {
+        grad[8 + c * 3 + 0] = pp.dsh[c].x * invViews;
+        grad[8 + c * 3 + 1] = pp.dsh[c].y * invViews;
+        grad[8 + c * 3 + 2] = pp.dsh[c].z * invViews;
+    }
+    for (int k = 17; k < 18; ++k) grad[k] = 0.0;
+    g.corr.x = 0.6 * g.corr.x + 0.4;
+    g.corr.y = 0.9985 * g.corr.y + 0.0015;
+    float invCorr1 = 1.0 / g.corr.x;
+    float invCorr2 = 1.0 / g.corr.y;
+    float upd[18];
+    for (int k = 0; k < 17; ++k) {
+        g.m[k] = 0.6 * g.m[k] + 0.4 * grad[k];
+        g.v[k] = 0.9985 * g.v[k] + 0.0015 * grad[k] * grad[k];
+        upd[k] = pc.f0 * (g.m[k] * invCorr1) / (sqrt(g.v[k] * invCorr2) + 1e-8);
+    }
+    float dpStep = pc.f1 * 0.00043;
+    g.pSigma.x -= upd[0] * dpStep;
+    g.pSigma.y -= upd[1] * dpStep;
+    g.pSigma.z -= upd[2] * dpStep;
+    g.colorAlpha.x = clamp(g.colorAlpha.x - upd[3] * 0.010, 0.0, 1.0);
+    g.colorAlpha.y = clamp(g.colorAlpha.y - upd[4] * 0.010, 0.0, 1.0);
+    g.colorAlpha.z = clamp(g.colorAlpha.z - upd[5] * 0.010, 0.0, 1.0);
+    for (int c = 0; c < 3; ++c) {
+        g.sh[c].x -= upd[8 + c * 3 + 0] * 0.003;
+        g.sh[c].y -= upd[8 + c * 3 + 1] * 0.003;
+        g.sh[c].z -= upd[8 + c * 3 + 2] * 0.003;
+    }
+    g.pSigma.w = clamp(g.pSigma.w * exp(-0.017 * upd[6]), 0.00035 * pc.f1, 0.05 * pc.f1);
+    g.colorAlpha.w = clamp(g.colorAlpha.w - 0.016 * upd[7], 0.005, 0.98);
+    g.flags.z = 1u;
+    g.flags.x += pp.flags.x;
+    g.flags.y += pp.flags.x;
+    g.stats0.x += pp.misc.z;
+    g.stats0.y += pp.misc.z;
+    g.stats0.z = max(g.stats0.z, pp.misc.w);
+    g.intervalGrad.xyz += pp.gradDir.xyz;
+    gauss[i] = g;
+}
+
+#if defined(K_CLEAR_COUNTS)
+void main() { clear_counts(); }
+#elif defined(K_PROJECT)
+void main() { project(); }
+#elif defined(K_BIN_COUNT)
+void main() { bin_count(); }
+#elif defined(K_PREFIX)
+void main() { prefix(); }
+#elif defined(K_BIN_FILL)
+void main() { bin_fill(); }
+#elif defined(K_SORT)
+void main() { sort_tiles(); }
+#elif defined(K_FORWARD)
+void main() { raster_forward(); }
+#elif defined(K_LOSS_BASE)
+void main() { loss_base(); }
+#elif defined(K_LOSS_SSIM1)
+void main() { loss_ssim1(); }
+#elif defined(K_LOSS_SSIM2)
+void main() { loss_ssim2(); }
+#elif defined(K_REDUCE_MSE)
+void main() { reduce_mse(); }
+#elif defined(K_BACKWARD)
+void main() { backward(); }
+#elif defined(K_REDUCE_PARAMS)
+void main() { reduce_params(); }
+#elif defined(K_ADAM)
+void main() { adam(); }
+#else
+#error "No kernel selected"
+#endif
