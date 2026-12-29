@@ -8,6 +8,8 @@
 #include "gs_ar_capture.h"
 #include <atomic>
 #include <array>
+#include <cstdio>
+#include <cstdint>
 #include <ctime>
 #include <mutex>
 #include <numeric>
@@ -299,6 +301,30 @@ struct Trainer {
     }
 };
 
+static void DumpInput(const Input &input, const std::string &work) {
+    FILE *fp=std::fopen((work + "/igs_mobile_input.bin").c_str(), "wb");
+    if (!fp) return;
+    const char magic[8]={'I','G','S','I','N','P','0','1'};
+    const int32_t n=int32_t(input.cameras.size()), m=int32_t(input.landmarks.size()), w=int32_t(Side);
+    std::fwrite(magic, 1, 8, fp);
+    std::fwrite(&n, 4, 1, fp); std::fwrite(&m, 4, 1, fp); std::fwrite(&w, 4, 1, fp);
+    for (const auto &c : input.cameras) {
+        std::fwrite(c.c2w, sizeof(float), 16, fp);
+        std::fwrite(c.K, sizeof(float), 9, fp);
+        std::fwrite(&c.width, sizeof(float), 1, fp);
+        std::fwrite(&c.height, sizeof(float), 1, fp);
+    }
+    const size_t rgbBytes=size_t(Side)*Side*3;
+    std::vector<uint8_t> zeros(rgbBytes, 0);
+    for (int32_t i=0;i<n;++i) {
+        const auto &rgb=input.rgb[static_cast<size_t>(i)];
+        if (rgb.size()>=rgbBytes) std::fwrite(rgb.data(), 1, rgbBytes, fp);
+        else std::fwrite(zeros.data(), 1, rgbBytes, fp);
+    }
+    for (const auto &p : input.landmarks) std::fwrite(p.data(), sizeof(float), 3, fp);
+    std::fclose(fp);
+}
+
 // Diagnostics only. The optimizer runs independently of the Vulkan driver.
 std::string GpuInfo() {
     VkApplicationInfo a{VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -340,6 +366,7 @@ void Execute(napi_env,void *ptr) {
     int n=int(input.cameras.size());
     if (n<10 || input.landmarks.size()<24)
         return fail("有效相机或三角点不足，请对准纹理清晰的静物平稳移动");
+    if (j.name.find("DUMP_INPUT") != std::string::npos) DumpInput(input, j.work);
     std::string gpu=GpuInfo();
     ViewerNotifyTierReady(1,3,"多视角深度初始化");
     std::vector<View> views(n);

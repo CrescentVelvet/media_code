@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory)][string]$OutDir,
     [Parameter(Mandatory)][string]$Serial,
     [string]$DevEco = 'D:\Program Files\Huawei\DevEco Studio',
-    [int]$TimeoutSec = 100
+    [int]$TimeoutSec = 100,
+    [switch]$DumpInput
 )
 $ErrorActionPreference = 'Stop'
 $hdc = Join-Path $DevEco 'sdk\default\openharmony\toolchains\hdc.exe'
@@ -18,7 +19,8 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $log = Join-Path $OutDir 'bench_latest.log'
 & $hdc -t $Serial shell "aa force-stop $bundle" | Out-Null
 $old = & $hdc -t $Serial shell "stat -c %y $remote 2>/dev/null"
-& $hdc -t $Serial shell "aa start -a EntryAbility -b $bundle --ps autoModel INSTANTGS_REPLAY --ps inputs $Capture"
+$dumpArg = if ($DumpInput) { " --ps dump_igs_input true" } else { "" }
+& $hdc -t $Serial shell "aa start -a EntryAbility -b $bundle --ps autoModel INSTANTGS_REPLAY --ps inputs $Capture$dumpArg"
 $timer = [Diagnostics.Stopwatch]::StartNew()
 while ($true) {
     if ($timer.Elapsed.TotalSeconds -gt $TimeoutSec) { throw "未收到 AUTO_DONE，请检查 $log 和 hilog" }
@@ -42,3 +44,8 @@ if (!$stats.ok -or !$viewer.ok -or $stats.numPosedViews -lt 10 -or $stats.numSpl
 }
 & $hdc -t $Serial file recv "$files/work_tmp/$Capture/igs_report.json" (Join-Path $OutDir 'igs_report.json') | Out-Null
 if ($LASTEXITCODE -ne 0) { throw '未取到前端报告' }
+if ($DumpInput) {
+    $dump = Join-Path $OutDir 'igs_mobile_input.bin'
+    & $hdc -t $Serial file recv "$files/work_tmp/$Capture/igs_mobile_input.bin" $dump | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw '未取到 igs_mobile_input.bin' }
+}
