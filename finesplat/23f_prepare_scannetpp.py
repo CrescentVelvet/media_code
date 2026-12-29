@@ -27,7 +27,7 @@
 #
 # 帧抽取：--frame-stride 默认 10（10,110 帧 → 1,011 帧/场景，等效 6 fps）；全帧 1 万帧/场景会让 RGB 解码与落盘
 #   翻 10 倍且视角冗余，没有收益。RGB 默认 --rgb-width 1024（=768 训练时 cover-resize 后的实际输入，loader 直接
-#   裁 768×768，不再每轮重采样）；要更高分辨率训练时重跑并传 --rgb-width 1920。
+#   裁 768×768，不再每轮重采样）；要更高分辨率（2K）训练时必须重跑到新的 --out 目录并传 --rgb-width 1920（源上限\n#   1920×1440，不到 2K；重跑会按 --rgb-width/1920 重算 json 的 K）；深度 npy 是 LiDAR 原生 256×192，与 RGB 预缩无关。
 #
 # 用法（H100 登录节点，CPU；--shard k/n 分片并行，--skip-existing 只补失败）：
 #   python finesplat/23f_prepare_scannetpp.py --src <datasets/scannetpp_raw/data> --out <datasets/scannetpp_fs> --limit 1

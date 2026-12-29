@@ -421,6 +421,11 @@ c2w/OpenCV/米制 + 每帧 `intrinsic`）转成 E6-2 契约，产物 `datasets/s
 默认 `--frame-stride 10`（1,011 帧/场景）、`--rgb-width 1024`（预缩 1024×768）、`--erode-px 1`（256×192 网格）、
 `--max-dist 10` m；深度 npy 保持原生 256×192 float16 射线距离。`nvs_test` 的 50 个场景官方无 `depth.bin`，
 自动降级为 RGB-only（`depth_path=""`，只进 `test.txt`）；train/val 906 个场景全部有深度。
+⚠️ **RGB 落盘规格（重要）**：默认 `--rgb-width 1024` → **1024×768**（4:3，JPEG q95），是为 768² 训练预缩的产物，
+`opencv_cameras.json` 的 `w/h/fx/fy/cx/cy` 也按 1024×768 缩放。源 `iphone/rgb.mkv` 最高 **1920×1440**（不到 2K）。
+以后训练 2K / 更高分辨率模型必须重导 RGB：`--rgb-width 1920`（或 `0`）+ **新的 `--out` 目录**（如 `datasets/scannetpp_fs_1920`），
+不要复用现有 1024×768 的 `scannetpp_fs`（`--skip-existing` 会跳过）；重跑会同时重写 json 并按 `--rgb-width/1920` 重算 K。
+深度 `depth/*.npy` 是 LiDAR 原生 256×192，与 RGB 预缩无关。详见 `canada_h100/DATASETS.md` §5。
 
 ```bash
 # 单场景冒烟（~60 s / 场景）

@@ -123,6 +123,13 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 <out>/lists/{train,val,test}.txt        对应 nvs_sem_train(856) / nvs_sem_val(50) / nvs_test(50)；nvs_test 的 50 个场景没有 depth.bin（RGB-only，depth_path 留空）
 ```
 
+> ⚠️ **RGB 落盘规格（2026-12-29 定，重要）**：默认 `--rgb-width 1024` → **1024×768**（4:3，JPEG q95），是按 768² 训练预缩的产物；
+> `opencv_cameras.json` 的 `w/h/fx/fy/cx/cy` 全部按 1024×768 缩放，**不能**当高分辨率数据用。原始 `iphone/rgb.mkv` 只有 **1920×1440**（不到 2K；短边 1440）。
+>
+> - **以后训练 2K / 更高分辨率模型：必须重导 RGB**。重跑 `23f` 时传 `--rgb-width 1920`（或 `--rgb-width 0`）并用**新的 `--out` 目录**（例：`datasets/scannetpp_fs_1920`）；不要复用现有 `scannetpp_fs`（`--skip-existing` 会跳过旧场景，旧 json 的 K 也是 1024×768 口径）。重跑会同时重新导出 RGB、json，并重算/覆盖深度 npy。
+> - 深度 `depth/*.npy` 是 **LiDAR 原生 256×192** 的 float16 射线距离，与 RGB 预缩无关；K_depth 始终按 256×192 的 LiDAR 网格算（与 RGB 落盘宽度无关）。
+> - 1920×1440 是这份 iPhone 数据的源上限：若 2K 模型要 2048×2048 方图，只能把 1920×1440 cover-resize 放大后再中心裁（短边 1440→2048 约 1.42×，无新细节）；要真正 >1920 宽的 ScanNet++ 得另找 DSLR 高清分支（无深度）或 mesh 渲染深度，不是这份 iPhone 数据。
+
 | 项 | 实测（场景 `00777c41d4`，2026-12-29） | 转换口径 |
 |---|---|---|
 | `rgb.mkv` / `rgb_mask.mkv` | 1920×1440 @60fps，10,110 帧；视频第 n 帧 ↔ JSON `frame_{n:06d}` ↔ `depth.bin` 第 n 条 | cv2 逐帧 `grab()`，只 `retrieve()` 选定帧；mask 255=有效、0=匿名化区域（本场景全 255），只用于把对应深度置无效 |
