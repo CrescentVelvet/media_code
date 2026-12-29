@@ -207,6 +207,7 @@ DATA_SATA="${DATA_SATA:?请设置，例如 /data/sata/hq-gsced-sc/hq_gsced_sc_qm
 | `22_e6_2_a4.sh` | — | 登录节点提交 + 8 卡作业 | E6-2-A4 五源深度训练：默认 short（preflight → 200 步 60K 调度 → 独立重载/200→201 恢复）；`E6_2_A4_MODE=formal` 仅在短测 acceptance + calibration 存在时提交 60K，从原 E8 50K EMA 独立启动。缺 UE 掩码/WildRGB-D 或 manifest 不通过时拒绝提交，不自动启动颜色训练 |
 | `23_e6_2_a4_eval.sh` | — | 登录节点提交 + 1 卡作业 | E6-2-A4 开发/最终评测：UE 人脸覆盖、深度、前后分向、F 逐贡献、鼻/眼/嘴/轮廓，Hypersim/WildRGB-D 与 DL3DV 遗忘；权重显式传 `A4_EVAL_CKPTS='E8_50K=...;A1_60K=...;A2_60K=...'` |
 | `27_pull_h100_file.ps1` | — | **本机 PowerShell** | 从 `hq_h100` 拉单个文件：每文件只维持一条 ssh 连接，远端 `tail -c +N` 从本地已有字节续传，断线按 15→30→60…300 s 退避重连，末尾校验 sha256。替代 `$env:TEMP\dl_*.ps1` 的 256 MB 分块（每块新建 ssh、重试 120 s、3 路并行一天 1000+ 次登录，会叠触发跳板机来源惩罚） |
+| `28_fix_path_mtu.ps1` | — | **本机 PowerShell**（`-Apply` 需管理员） | 检查路径 MTU 与 `WLAN 2` 是否已持久化 1400：不带参数只读（探测 1372/1373 + Active/Persistent 值）；`-Apply` 执行 `netsh … store=persistent` 并复核。持久化丢失后重启会回 1500，导致握手超时 → 来源惩罚 |
 
 `canada_h100/` 里的 13 / 52 / 57 / 74（上传）、10～12（SA 训练）、66～69（数据下载）、60～65（E8）**没有迁**，
 用到时再按同样方式在本目录重写。
@@ -556,7 +557,7 @@ ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -L 6006:127.0.0.1:6
 | `ssh hq_jump` 要密码 | VPS 上没有本机公钥 | 按 2.3 末尾的命令重装 |
 | `ssh` 提示 `UNPROTECTED PRIVATE KEY FILE` | 私钥权限过开 | 按 2.1 执行 `icacls` |
 | `ssh hq_jump` / `ssh hq_h100` 报 `Not allowed at this time` 或握手阶段 `Connection closed` | 跳板机 sshd 9.9 默认开启来源惩罚（PerSourcePenalties）：本机出口 IP 有过「超过登录宽限时间」的连接后被临时拒绝，上限约 10 分钟 | 等几分钟再连，期间不要连续重试；长任务用 `nohup … &` 启动后隔段时间查日志，减少新建连接 |
-| `ssh -v` 显示 `SSH2_MSG_KEXINIT sent` 后 `Connection timed out`，`ping` 正常 | 本机到跳板机的路径 MTU 变小（2026-12-26 实测：1400 字节能通、1500 字节被丢），跳板机发回的握手大包过不去。会连带触发上一条的来源惩罚 | 管理员 PowerShell 执行 `netsh interface ipv4 set subinterface "WLAN 2" mtu=1400 store=persistent`（已设置过；换网络或网卡后若再出现同样现象，先 `ping -f -l 1472 65.49.231.154` 和 `ping -f -l 1400 …` 对比确认），再等惩罚期过后重连 |
+| `ssh -v` 显示 `SSH2_MSG_KEXINIT sent` 后 `Connection timed out`，`ping` 正常 | 本机到跳板机的路径 MTU 变小（2026-12-29 复核：1372+28 字节能通、1373+28 字节报「需要拆分数据包」，即路径 MTU=1400；1500 字节被丢），跳板机发回的握手大包过不去。会连带触发上一条的来源惩罚 | 先跑 `.\dubai_h100\28_fix_path_mtu.ps1` 看生效值与是否持久化；未持久化就用管理员 PowerShell 执行 `netsh interface ipv4 set subinterface "WLAN 2" mtu=1400 store=persistent`（或 `28_fix_path_mtu.ps1 -Apply`）。⚠️ 2026-12-29 实测：12-26 那次只写进了 ActiveStore，PersistentStore 为空，重启后会回 1500，所以必须确认脚本报「已生效且已持久化」。换网络或网卡后先 `ping -f -l 1372 65.49.231.154` 和 `-l 1373 …` 对比确认，再等惩罚期过后重连 |
 | `squeue -u $USER` 为空，但作业明明在跑 | 作业在 Slurm 里显示的用户名可能是 `00950754` 或 `hq_gsced_sc_qm54ret4` | 用 11 号监控脚本，或两个名字都查一遍 |
 | `squeue -j <作业号>` 报 `Invalid job id specified` | 作业在隐藏分区里，按作业号查不到，不代表作业已结束 | 以作业输出文件（`$E6_2_BASE/logs/*.out`）和训练进程为准 |
 
