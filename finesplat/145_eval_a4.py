@@ -164,13 +164,20 @@ def load_ckpt_model(label: str, path: Path, cfg, Model, device: torch.device):
         step = -1
     else:
         fail(f"无法识别 ckpt 格式: {path}")
+    # 训练 checkpoint 保存 loss_computer（VGG19 等），inference 模型按设计不构造该模块。
+    # 只剔除明确的非推理前缀，其余键仍用 strict=True 检验结构一致性。
+    _dropped_non_inference = [k for k in state if k.startswith("loss_computer.") or k.startswith("pose_regressor.")]
+    if _dropped_non_inference:
+        _drop = set(_dropped_non_inference)
+        state = {k: v for k, v in state.items() if k not in _drop}
     m = Model(cfg)
     res = m.load_state_dict(state, strict=True)
     m.to(device)
     m.eval()
     m.requires_grad_(False)
     return m, {"label": label, "path": str(path), "sha256": a4.sha256_file(path),
-               "step": step, "n_keys": len(state), "missing": list(res.missing_keys),
+               "step": step, "n_keys": len(state), "dropped_non_inference": _dropped_non_inference,
+               "missing": list(res.missing_keys),
                "unexpected": list(res.unexpected_keys)}
 
 
