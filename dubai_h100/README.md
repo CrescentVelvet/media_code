@@ -204,6 +204,7 @@ DATA_SATA="${DATA_SATA:?请设置，例如 /data/sata/hq-gsced-sc/hq_gsced_sc_qm
 | `20_e6_5_1_eval.sh` | — | 登录节点提交 + 1 卡作业 | E6-5-1 双前向几何/颜色交叉评测：快照 140/70/90/91/71/11/12/12d + config，提交 1 卡（80G / 4 h），自动从 `paired-b4` 加 B4_8K / B4_12K 单模型参照；输出 `summary.md/json`、`acceptance/`、`figures/`、`per_scene/`、`ply/`、`timing.json`，完成标记 `E6_5_1_DUAL_FORWARD_DONE`。见下方段落 |
 | 21_e6_5_2_short.sh | — | 登录节点提交 + 8 卡作业 | E6-5-2 双前向颜色适配：preflight（step0 / 完整双路径 / 单批次对照 / 8 卡同步）→ 200 步短测（12K 调度只停 200）→ 独立重载与恢复验收；默认 short，E6_5_2_MODE=formal 为正式 12K 入口（已完成） |
 | 22_e6_5_2_eval.sh | — | 登录节点提交 + 1 卡作业 | E6-5-2 正式 36 场景选档与配对评测（2026-12-28 作业 134244095 已完成）：143 读取 validation.jsonl 自动选档，仅评选中档/12K 末档，复用 E6-5-1 参照并硬验收几何冻结；输出 selection/paired/summary/acceptance/timing |
+| 26_e6_5_2_diagnostics.sh | — | 登录节点提交 + 1 卡作业 | E6-5-2 §4.5 免训练诊断（2026-12-29 作业 134245516 已完成）：同进程重算 A1/B4 8K + A/B/C/D 交叉消融 + 覆盖分区 + dev/train_fit + 4 帧裁图；`E6_5_2_DIAG_MODE=smoke|full`；快照 151/143/141/142/140/70/90/91/71/11/12/12d + config/train/val；输出 summary / paired / coverage_partitions / numeric_control / per_scene / figures，完成标记 `E6_5_2_DIAG_DONE` |
 | `22_e6_2_a4.sh` | — | 登录节点提交 + 8 卡作业 | E6-2-A4 五源深度训练：默认 short（preflight → 200 步 60K 调度 → 独立重载/200→201 恢复）；`E6_2_A4_MODE=formal` 仅在短测 acceptance + calibration 存在时提交 60K，从原 E8 50K EMA 独立启动。缺 UE 掩码/WildRGB-D 或 manifest 不通过时拒绝提交，不自动启动颜色训练 |
 | `23_e6_2_a4_eval.sh` | — | 登录节点提交 + 1 卡作业 | E6-2-A4 开发/最终评测：UE 人脸覆盖、深度、前后分向、F 逐贡献、鼻/眼/嘴/轮廓，Hypersim/WildRGB-D 与 DL3DV 遗忘；权重显式传 `A4_EVAL_CKPTS='E8_50K=...;A1_60K=...;A2_60K=...'` |
 | `27_pull_h100_file.ps1` | — | **本机 PowerShell** | 从 `hq_h100` 拉单个文件：每文件只维持一条 ssh 连接，远端 `tail -c +N` 从本地已有字节续传，断线按 15→30→60…300 s 退避重连，末尾校验 sha256。替代 `$env:TEMP\dl_*.ps1` 的 256 MB 分块（每块新建 ssh、重试 120 s、3 路并行一天 1000+ 次登录，会叠触发跳板机来源惩罚） |
@@ -339,6 +340,8 @@ bash dubai_h100/22_e6_5_2_eval.sh
 ~~~
 
 **22 号结果（2026-12-28，作业 134244095，COMPLETED，2 分 35 秒，h100a048）**：输出 `stage1_e6_2_r0/e6_5_2_eval_20261228_172127/`（summary / selection / paired / acceptance / per_scene / timing）。72 组冻结验收全 0，G 与同进程原始 A1 72/72 逐位；选中 step 8000，8K−B4_8K DL3DV 留出 +0.0030 dB（19/24）、Hypersim 留出 +0.0018 dB（7/12），H100 门槛 false；详见 `summary.md` / [E6_5_DUAL_FORWARD.md](../finesplat/E6_5_DUAL_FORWARD.md) §4.3。
+
+**26 号结果（2026-12-29，作业 134245516，COMPLETED，60 任务 343.6 s）**：输出 `stage1_e6_2_r0/e6_5_2_diag_full_20261229_092054/`（smoke 134245451 先验通过；首次 full 134245460 缺 dev，修 `ebf0e6f0` 后重跑补上）。60 任务冻结 0/0/0/0、replay 0/0；同进程重算 D−B4 heldout DL3DV +0.0030 / Hypersim +0.0019（旧 +0.0030 / +0.0018）；消融：8K 卷积净贡献（D−B）DL3DV +0.0105 / HS −0.0024，8K SH 行净贡献（D−C）DL3DV +0.0044 / HS +0.0107，交互项 +0.0071 / +0.0001。详见 [E6_5_DUAL_FORWARD.md](../finesplat/E6_5_DUAL_FORWARD.md) §4.5。
 
 迁移遗留（2026-12-24 已处理，记在这里备查）：
 
