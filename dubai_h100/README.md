@@ -209,6 +209,7 @@ DATA_SATA="${DATA_SATA:?请设置，例如 /data/sata/hq-gsced-sc/hq_gsced_sc_qm
 | `23_e6_2_a4_eval.sh` | — | 登录节点提交 + 1 卡作业 | E6-2-A4 开发/最终评测：UE 人脸覆盖、深度、前后分向、F 逐贡献、鼻/眼/嘴/轮廓，Hypersim/WildRGB-D 与 DL3DV 遗忘；权重显式传 `A4_EVAL_CKPTS='E8_50K=...;A1_60K=...;A2_60K=...'` |
 | `27_pull_h100_file.ps1` | — | **本机 PowerShell** | 从 `hq_h100` 拉单个文件：每文件只维持一条 ssh 连接，远端 `tail -c +N` 从本地已有字节续传，断线按 15→30→60…300 s 退避重连，末尾校验 sha256。替代 `$env:TEMP\dl_*.ps1` 的 256 MB 分块（每块新建 ssh、重试 120 s、3 路并行一天 1000+ 次登录，会叠触发跳板机来源惩罚） |
 | `28_fix_path_mtu.ps1` | — | **本机 PowerShell**（`-Apply` 需管理员） | 检查路径 MTU 与 `WLAN 2` 是否已持久化 1400：不带参数只读（探测 1372/1373 + Active/Persistent 值）；`-Apply` 执行 `netsh … store=persistent` 并复核。持久化丢失后重启会回 1500，导致握手超时 → 来源惩罚 |
+| `31_ue_3dgs_upload.sh` | — | **本机 WSL**（Windows 侧用 Start-Process 后台拉起） | UE_3DGS_Render_002（`F:\UE_3DGS_Render_002`，25 zip / 450.3 GiB）→ H100 共享盘 `datasets/ue_3dgs_render_002/parts`：WSL `rsync --append-verify --partial` 经 `hq_jump`，单流断点续传（`*.part`，可重跑），按体积升序，22 B 空包跳过，完成后写 `../_UPLOAD_DONE`。实测 ~1.1–1.4 MB/s（首个 172 MiB zip 161 s；本地 Wi-Fi 上行 ~1.7 MB/s 封顶），450.3 GiB 约 4–5 天 |
 
 `canada_h100/` 里的 13 / 52 / 57 / 74（上传）、10～12（SA 训练）、66～69（数据下载）、60～65（E8）**没有迁**，
 用到时再按同样方式在本目录重写。
@@ -447,6 +448,28 @@ bash dubai_h100/19_scannetpp_convert.sh merge
 
 ⚠️ 若服务器上的 `dubai_h100/_env.sh` 还是旧版（`DATA_SATA` 指 `/data/sata/...`、无 `SHARE_ROOT`），`19` 会误读本地盘上的
 旧 64 场景副本；先核对 `grep SHARE_ROOT dubai_h100/_env.sh`（最新版默认 `/share_data`，2026-12-29 已在服务器同步）。
+### 3.9 UE_3DGS_Render_002 上传（2026-12-30，`31_ue_3dgs_upload.sh`）
+
+`F:\UE_3DGS_Render_002`（25 个 zip，**450.3 GiB**；24 个非空 + 1 个 22 B 空 zip `D65A5780_20261214_archive.zip`）直接传到
+H100 共享盘 `datasets/ue_3dgs_render_002/parts/`。跳板机只是 SSH ProxyJump 转发，**不落盘，也不经过 v2rayN 代理（不耗 VPN 流量）**。
+本机实测端到端约 **1.1–1.4 MB/s**（首个 172 MiB zip 用时 161 s；`Huawei-Guest` Wi-Fi 上行约 1.7 MB/s 封顶；4 路并发总 1.43 MB/s，无收益），
+450 GiB 约需 **4–5 天**。脚本在 WSL 里跑单流 rsync（`--append-verify --partial`；按体积升序；空包跳过；`*.part` 可续传）。
+
+```powershell
+# 后台启动（Windows PowerShell，wsl.exe 常驻；日志在 dubai_h100/logs/，已被 .gitignore 的 *.log 忽略）
+Start-Process wsl.exe -ArgumentList @('-e','bash','/mnt/c/code/media_code/dubai_h100/31_ue_3dgs_upload.sh') `
+  -WindowStyle Hidden -RedirectStandardOutput 'C:\code\media_code\dubai_h100\logs\ue_3dgs_upload.out.log' `
+  -RedirectStandardError 'C:\code\media_code\dubai_h100\logs\ue_3dgs_upload.err.log'
+
+# 看进度（本机日志）
+Get-Content C:\code\media_code\dubai_h100\logs\ue_3dgs_upload.out.log -Tail 20
+# 看远端 .part 增长
+wsl -e bash -lc 'ssh hq_h100 "ls -lh /share_data/hq-gsced-sc/hq_gsced_sc_qm54ret4/datasets/ue_3dgs_render_002/parts | tail"'
+```
+
+断线或关机后重跑同一条 `wsl -e bash .../31_ue_3dgs_upload.sh` 会自动从 `.part` 续传；全部完成后远端出现
+`ue_3dgs_render_002/_UPLOAD_DONE`。数据为 1,636 case / 314,771 帧、2048² OPENCV、depth PNG 8-bit RGB（24-bit 打包）；
+之后要训练可复用 `23i` / `14_ue_convert.sh`，但注意本批只有 33,885 帧带 `masks`（其余 `mask_path` 为空）。
 ## 4. 训练注意事项（都是 2026-12-24 实际踩过的坑）
 
 ### 4.1 查作业：用户名不是登录名，作业在隐藏分区
