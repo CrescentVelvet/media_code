@@ -2,7 +2,7 @@
 
 按日期倒序。所有数字都标了口径；**没跑过的就写「未跑」，不填估计值**。
 
-> **E6-2 r0 进度（2026-12-28）**　B3、[B4](E6_2_B4_COLOR_ONLY_FROM_A1.md) 均实现严格冻结。B4 比 A1 的 DL3DV 留出只高 0.0048 dB，仍低于 E8 0.6812 dB。保留 E8 作画质基线、A1 作几何起点。B1 已有权重可独立评测。[B5 方案](E6_2_B5_COLOR_ONLY_FIXED_ARCH.md)不改结构，首组为 B5a，未训练。见 [当前路线图](E6_2_TWO_STAGE_TRAINING.md)。
+> **E6-2 r0 进度（2026-12-28）**　B3、[B4](E6_2_B4_COLOR_ONLY_FROM_A1.md) 均实现严格冻结。B4 比 A1 的 DL3DV 留出只高 0.0048 dB，仍低于 E8 0.6812 dB。保留 E8 作画质基线、A1 作几何起点。B1 60K 已评（[91c](91c_eval_b1.py)，2026-12-29）：选 4K，DL3DV 留出 24.41 dB，低于 A1 1.11 dB，8K/60K 更低；不替换任何臂。[B5 方案](E6_2_B5_COLOR_ONLY_FIXED_ARCH.md)不改结构，首组为 B5a，未训练。见 [当前路线图](E6_2_TWO_STAGE_TRAINING.md)。
 >
 > **[E6-2-A4 人脸几何](E6_2_A4_FACE_GEOMETRY.md)** 与 A2 同从 E8-1-A1 50K EMA 起训。固定 S1/S2，五源深度训练 60K，只更新 S3（含输入适配）、DPT 和几何头。DL3DV 仅评测。冻结验证见 §3.3，图像域遗忘见 §4.5，WorkBuddy 指令见 §9。
 >
@@ -33,7 +33,7 @@
 | E6-2-A3 | 六源数据驱动联合训练，单前向 | 从 E8 50K 按 A1 配方训 60K。Hypersim / UE / G-Objaverse / BlendedMVS / WildRGB-D / DL3DV = 25 / 20 / 15 / 10 / 10 / 20。首轮沿用输入距离 L1，Chamfer 仅保留为可选项 | ⬜ 原 A4-5 并入此处。待六源与身份隔离验收，对照 A1 | [路线图](E6_2_TWO_STAGE_TRAINING.md) |
 | **E6-2-A4** | **冻结 S1/S2，五源人脸几何** | E8-1-A1 50K EMA 起，60K。Hypersim / UE / G-Objaverse / BlendedMVS / WildRGB-D = 31.25 / 25 / 18.75 / 12.5 / 12.5。只训练 S3（含输入适配）、DPT、几何头，SH 行固定 | ⬜ 代码已实现、CPU 自检通过；H100 五源门禁阻塞，200 步短测与 60K 未提交。作业号/日志：无；评测：未跑 | [训练、冻结、遗忘与 WorkBuddy 指令](E6_2_A4_FACE_GEOMETRY.md) |
 | **E6-2-A5** | **A2 暖启，六源联合精修，双向 Chamfer** | A2 60K EMA 只载权重，网络不改，优化器 / 调度器 / 步数从零。六源 25 / 20 / 15 / 10 / 10 / 20。RGB 全开，五源保留输入距离、加目标渲染深度、alpha 覆盖与可见表面双向 Chamfer，DL3DV 不造伪深度 | 🟨 代码完成；1 卡 200 步预检通过；五类 Wild 的 5K 门禁 134244099 入队；134244104 等 `afterok` 后自动起正式 60K | [A5 方案、结果与指令](E6_2_A5_DATA_DRIVEN_REFINEMENT.md) |
-| **E6-2-B1** | A1 起，保留颜色行，主干可训 | V1 开，lr 5e-6，warmup 1000，深度权重 1500，60K | 🟨 正式训练 134243610，已保存至 8K（12-28 06:26 UTC 快照），先评 4K / 8K 的画质与几何变化 | [E6_2_TWO_STAGE_TRAINING.md](E6_2_TWO_STAGE_TRAINING.md) §1.3 |
+| **E6-2-B1** | A1 起，保留颜色行，主干可训 | V1 开，lr 5e-6，warmup 1000，深度权重 1500，60K | ✅ 60K 训完（134243610）；91c 选档 **4K**：DL3DV / Hypersim 留出 24.41 / 18.94，低于 A1（25.52 / 19.20）1.11 / 0.26 dB；8K 22.22、60K 17.12，越训越差，不替换 | [E6_2_TWO_STAGE_TRAINING.md](E6_2_TWO_STAGE_TRAINING.md) §1.3 |
 | **E6-2-B2** | A2 起，颜色行清零，主干可训 | V1 开，lr 5e-6，warmup 1000，深度权重 1500，60K | ✅ 4K → 60K 的 DL3DV 留出 21.12 → 16.86，Hypersim 17.16 → 18.40，几何也有变化 | [E6_2_TWO_STAGE_TRAINING.md](E6_2_TWO_STAGE_TRAINING.md) §1.1 实况 |
 | **E6-2-B3** | A2 起，冻结几何，保留颜色初值 | 只训 192 行 SH 颜色，lr 1e-4，12K | ✅ 选 10K。相对 A2 留出 +2.76 / +0.83 dB，但覆盖率仍为 0.808 | [结果](E6_2_B3_COLOR_ONLY.md) |
 | **E6-2-B4** | A1 起，冻结几何，保留颜色初值 | 同 B3 配方，12K | ✅ 选 8K。相对 A1 留出 +0.0048 / +0.0063 dB，几何不变，未达替换要求 | [结果](E6_2_B4_COLOR_ONLY_FROM_A1.md) |
