@@ -1685,10 +1685,10 @@ def _exported_state_check(state: dict[str, torch.Tensor], base_state: dict[str, 
 
 def _load_state_strict_original(Model, cfg, state: dict, device: torch.device) -> dict:
     m = Model(cfg)
-    res = m.load_state_dict(state, strict=True)
+    info = a4.load_state_compatible(m, state, "A4 checkpoint state")
     m.to(device)
     m.eval()
-    return {"missing": list(res.missing_keys), "unexpected": list(res.unexpected_keys),
+    return {"missing": list(info["missing"]), "unexpected": list(info["unexpected"]),
             "n_keys": len(state), "device": str(device)}
 
 

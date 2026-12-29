@@ -258,10 +258,25 @@ def validate_a4_config(cfg: Any, strict: bool = True) -> Any:
     return cfg
 
 
+STALE_STATE_PREFIXES = ("attention2.coeffs_", "attention3.coeffs_", "loss_computer.")
+
+
+def load_state_compatible(model: nn.Module, state: dict[str, torch.Tensor], context: str = "") -> dict[str, Any]:
+    """加载 E8/A1/A2/A4 完整 state：所有 model 键必须命中，仅允许丢训练模块遗留的 VGG/attention coeffs。"""
+    res = model.load_state_dict(state, strict=False)
+    if res.missing_keys:
+        fail(f"{context} 缺模型权重 {len(res.missing_keys)}: {res.missing_keys[:8]}")
+    bad = [k for k in res.unexpected_keys if not k.startswith(STALE_STATE_PREFIXES)]
+    if bad:
+        fail(f"{context} 出现未知 extra 权重 {len(bad)}: {bad[:8]}")
+    return {"missing": [], "unexpected": list(res.unexpected_keys),
+            "ignored_stale_keys": list(res.unexpected_keys)}
+
+
 def build_model_from_state(model_class: Any, cfg: Any, base_state: dict[str, torch.Tensor],
                            device: torch.device) -> tuple[nn.Module, GeometryRows]:
     model = model_class(cfg)
-    model.load_state_dict(base_state, strict=True)
+    load_state_compatible(model, base_state, "E8 base state")
     model.to(device)
     model.eval()
     model.requires_grad_(False)

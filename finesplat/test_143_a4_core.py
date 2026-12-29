@@ -78,6 +78,18 @@ def main():
     assert tuple(base["gaussian_decoder.1.weight"].shape) == (a4.DECODER_ROWS, 128)
 
     model, rows = a4.build_model_from_state(Model, cfg, base, dev)
+    # E8/A1/A2 完整 state 含训练态 VGG 与旧 attention coeffs 尾键；可忽略这些，但不得缺权重或漏未知键。
+    stale = dict(base)
+    stale["attention2.coeffs_x_0"] = torch.zeros(1)
+    stale["loss_computer.perceptual_loss_module.vgg.features.0.weight"] = torch.zeros(1)
+    m_stale, _ = a4.build_model_from_state(Model, cfg, stale, dev)
+    assert a4.state_sha256(a4.export_full_state(stale, m_stale, ema=a4.make_trainable_ema(m_stale))) == a4.state_sha256(stale)
+    bad = dict(base); bad["unexpected.module.weight"] = torch.zeros(1)
+    try:
+        a4.build_model_from_state(Model, cfg, bad, dev)
+        raise AssertionError("未知 extra key 应被拒绝")
+    except RuntimeError:
+        pass
     init_bufs = a4.snapshot_buffers(model)
     manifest = a4.collect_trainable_manifest(model)
     assert manifest["geom_params"] == a4.GEOM_ROW_COUNT * 128
