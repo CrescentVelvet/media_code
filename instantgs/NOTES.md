@@ -113,6 +113,8 @@ InstantGS 则把逐场景优化快到可以做在线重建和 4D 流式重建（
 | 云端「B005 + 精修」 | 机会，但要带约束 | 完整初始化后输入 37.67 dB、留出 19.54 dB（纯 B005 20.70）；100 步就拿到几乎全部留出收益，1000 步主要补输入细节。加锚定正则/限制步数有望同时保住留出与输入保真（§8） |
 | 端侧部署 | 无影响 | 精修段是手写 CUDA kernel（sm_80+），跑不了 NPU；端侧仍只有 B005 一条路 |
 
+端侧能否重写为 GPU 版本、需要哪些 kernel、耗时量级估算见 [ONDEVICE_FEASIBILITY.md](ONDEVICE_FEASIBILITY.md)。
+
 ## 6. 海思端侧数据 v2 上的三路实测
 
 脚本：`11_hybrid_hisi.sh`（数据准备 `10_hybrid_prepare.py`，汇总 `12_hybrid_metrics.py`），
