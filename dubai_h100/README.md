@@ -417,7 +417,8 @@ WildRGB-D 用 `canada_h100/68` 号（`zip -s 0`，`envs/zipenv`），4K 若要�
 `rgb_mask.mkv`、`depth.bin`（256×192 LiDAR，4 字节长度 + LZ4 block）和 `pose_intrinsic_imu.json`（`aligned_pose`
 c2w/OpenCV/米制 + 每帧 `intrinsic`）转成 E6-2 契约，产物 `datasets/scannetpp_fs`（口径见 `DATASETS.md` §5 与 `23f` 头注释）。
 默认 `--frame-stride 10`（1,011 帧/场景）、`--rgb-width 1024`（预缩 1024×768）、`--erode-px 1`（256×192 网格）、
-`--max-dist 10` m；深度 npy 保持原生 256×192 float16 射线距离。
+`--max-dist 10` m；深度 npy 保持原生 256×192 float16 射线距离。`nvs_test` 的 50 个场景官方无 `depth.bin`，
+自动降级为 RGB-only（`depth_path=""`，只进 `test.txt`）；train/val 906 个场景全部有深度。
 
 ```bash
 # 单场景冒烟（~60 s / 场景）

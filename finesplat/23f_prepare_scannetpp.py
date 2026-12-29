@@ -22,7 +22,7 @@
 #   <out>/<scene_id>/depth/frame.XXXXXX.npy float16 射线距离（米），无效 = 0；保持 LiDAR 原生 256×192（4:3 与 RGB 一致）
 #   <out>/lists/{train,val,test}.txt（分片时 *_kofn.txt，由 19 号 merge）；<out>/split_report.csv
 #
-# 深度处理（E6-2 §1.4 ②③④）：valid = mask>127 & z>0 & z<0.95·max_dist；远侧腐蚀默认 1 px（在 256×192 上，≈1 个
+# ⚠️ nvs_test 的 50 个场景官方不提供 depth.bin：自动降级为 RGB-only（depth_path=""），只进 test 列表；\n#   nvs_sem_train(856) / nvs_sem_val(50) 全部有 depth.bin。\n#\n# 深度处理（E6-2 §1.4 ②③④）：valid = mask>127 & z>0 & z<0.95·max_dist；远侧腐蚀默认 1 px（在 256×192 上，≈1 个
 #   LiDAR 像素，也≈768 训练网格的 4 px；loader 之后仍会在训练网格再做 2 px 远侧腐蚀）。不做平面拟合筛点。
 #
 # 帧抽取：--frame-stride 默认 10（10,110 帧 → 1,011 帧/场景，等效 6 fps）；全帧 1 万帧/场景会让 RGB 解码与落盘
@@ -173,7 +173,10 @@ def convert_scene(scene_dir: str, sid: str, out_root: str, stride: int, erode_px
     mask_mkv = os.path.join(ip, "rgb_mask.mkv")
     depth_bin = os.path.join(ip, "depth.bin")
     pose_json = os.path.join(ip, "pose_intrinsic_imu.json")
-    for p in (rgb_mkv, mask_mkv, depth_bin, pose_json):
+    # nvs_test 的 50 个场景官方不提供 depth.bin（也没有 LiDAR 深度）；这些场景自动降级为 RGB-only
+    # （depth_path=""，只用于 RGB 评测/查看），train/val 的 906 个场景都有 depth.bin。
+    has_depth = os.path.isfile(depth_bin)
+    for p in ([rgb_mkv, mask_mkv, pose_json] + ([depth_bin] if has_depth else [])):
         if not os.path.isfile(p):
             raise FileNotFoundError(f"缺 {p}")
     pj = json.load(open(pose_json, encoding="utf-8"))
@@ -202,28 +205,33 @@ def convert_scene(scene_dir: str, sid: str, out_root: str, stride: int, erode_px
         cap.release()
         capm.release()
         raise RuntimeError("cv2 打不开 rgb.mkv / rgb_mask.mkv")
-    df = open(depth_bin, "rb")
+    df = open(depth_bin, "rb") if has_depth else None
     want = set(sel)
     maxid = sel[-1]
     frames, vfr, p50, holes = [], [], [], []
     t0 = time.time()
     try:
         for fi in range(maxid + 1):
-            hdr = df.read(4)
-            if len(hdr) < 4:
-                raise EOFError(f"depth.bin 在帧 {fi} 提前结束（需要到 {maxid}）")
-            n = int.from_bytes(hdr, "little")
+            n = 0
+            if has_depth:
+                hdr = df.read(4)
+                if len(hdr) < 4:
+                    raise EOFError(f"depth.bin 在帧 {fi} 提前结束（需要到 {maxid}）")
+                n = int.from_bytes(hdr, "little")
             ok1 = cap.grab()
             okm = capm.grab()
             if fi not in want:
-                df.seek(n, 1)
+                if has_depth:
+                    df.seek(n, 1)
                 continue
             if not ok1 or not okm:
                 raise RuntimeError(f"mkv 在帧 {fi} 读取失败（rgb={ok1} mask={okm}）")
-            data = df.read(n)
-            if len(data) != n:
-                raise EOFError(f"depth.bin 帧 {fi} 数据不完整（{len(data)}/{n}）")
-            z = decode_depth_record(data)
+            z = None
+            if has_depth:
+                data = df.read(n)
+                if len(data) != n:
+                    raise EOFError(f"depth.bin 帧 {fi} 数据不完整（{len(data)}/{n}）")
+                z = decode_depth_record(data)
             ok1, rgb = cap.retrieve()
             okm, mask = capm.retrieve()
             if not ok1 or not okm:
@@ -242,27 +250,28 @@ def convert_scene(scene_dir: str, sid: str, out_root: str, stride: int, erode_px
             K = np.asarray(pj[key]["intrinsic"], dtype=np.float64).reshape(3, 3)
             c2w = np.asarray(pj[key]["aligned_pose"], dtype=np.float64).reshape(4, 4)
             fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
-            sdx = DEPTH_W / RGB_W
-            sdy = DEPTH_H / RGB_H
-            fx_d, fy_d, cx_d, cy_d = fx * sdx, fy * sdy, cx * sdx, cy * sdy
-            mask_d = cv2.resize(mask_gray, (DEPTH_W, DEPTH_H), interpolation=cv2.INTER_NEAREST)
-            mm = mask_d > 127
-            zvalid = np.isfinite(z) & (z > 0) & (z < 0.95 * max_dist)
-            holes.append(float(((~zvalid) & mm).sum() / max(1, int(mm.sum()))))
-            z[~(mm & zvalid)] = 0.0
-            z = erode_far_side(z, erode_px)
-            ray = z_to_ray(z, fx_d, fy_d, cx_d, cy_d)
-            ray[ray <= 0] = 0.0
-            vf = float((ray > 0).mean())
-            vfr.append(vf)
-            vv = ray[ray > 0]
-            if vv.size:
-                p50.append(float(np.median(vv)))
             depth_rel = ""
-            if vf > 0:
-                npy = os.path.join(ddir, f"frame.{fi:06d}.npy")
-                np.save(npy, ray.astype(np.float16))
-                depth_rel = os.path.relpath(npy, od).replace(os.sep, "/")
+            if has_depth:
+                sdx = DEPTH_W / RGB_W
+                sdy = DEPTH_H / RGB_H
+                fx_d, fy_d, cx_d, cy_d = fx * sdx, fy * sdy, cx * sdx, cy * sdy
+                mask_d = cv2.resize(mask_gray, (DEPTH_W, DEPTH_H), interpolation=cv2.INTER_NEAREST)
+                mm = mask_d > 127
+                zvalid = np.isfinite(z) & (z > 0) & (z < 0.95 * max_dist)
+                holes.append(float(((~zvalid) & mm).sum() / max(1, int(mm.sum()))))
+                z[~(mm & zvalid)] = 0.0
+                z = erode_far_side(z, erode_px)
+                ray = z_to_ray(z, fx_d, fy_d, cx_d, cy_d)
+                ray[ray <= 0] = 0.0
+                vf = float((ray > 0).mean())
+                vfr.append(vf)
+                vv = ray[ray > 0]
+                if vv.size:
+                    p50.append(float(np.median(vv)))
+                if vf > 0:
+                    npy = os.path.join(ddir, f"frame.{fi:06d}.npy")
+                    np.save(npy, ray.astype(np.float16))
+                    depth_rel = os.path.relpath(npy, od).replace(os.sep, "/")
             sx = rw / RGB_W
             sy = rh / RGB_H
             frames.append({
@@ -272,7 +281,8 @@ def convert_scene(scene_dir: str, sid: str, out_root: str, stride: int, erode_px
                 "w2c": np.linalg.inv(c2w).tolist(),
             })
     finally:
-        df.close()
+        if df is not None:
+            df.close()
         cap.release()
         capm.release()
     if len(frames) < 2:
@@ -284,8 +294,10 @@ def convert_scene(scene_dir: str, sid: str, out_root: str, stride: int, erode_px
         json.dump({
             "scene_name": sid, "source": os.path.abspath(scene_dir),
             "note": ("ScanNet++ iPhone；aligned_pose 按 c2w(OpenCV，mesh 米制) 已取逆；ARKit intrinsic × "
-                     f"{rw}/{RGB_W}；深度 256×192 平面 z→射线距离；valid=mask>127 & 0<z<0.95*{max_dist}，"
-                     f"远侧腐蚀 {erode_px}px；frame stride {stride}（源帧号保留）"),
+                     f"{rw}/{RGB_W}；" + (
+                         f"深度 256×192 平面 z→射线距离；valid=mask>127 & 0<z<0.95*{max_dist}，远侧腐蚀 {erode_px}px；"
+                         if has_depth else "无 depth.bin（nvs_test），RGB-only，depth_path 留空；") +
+                     f"frame stride {stride}（源帧号保留）"),
             "frames": frames,
         }, f, indent=1)
     return {"scene": sid, "status": "ok", "frames": len(frames),
@@ -473,7 +485,7 @@ def main() -> int:
         if x["status"] == "fail":
             print(f"  ❌ {x['scene']}: {x['reason']}")
     ok = [r for r in rows if r["status"] == "ok"]
-    vf = np.array([float(r["valid_frac"]) for r in ok if r.get("valid_frac") != ""])
+    vf = np.array([float(r["valid_frac"]) for r in ok if r.get("valid_frac") not in ("", None) and float(r["valid_frac"]) > 0])
     msg = f"✅ 清单 train {len(train)} val {len(val)} test {len(test)} → lists/*{tag}.txt；用时 {time.time() - t0:.0f}s"
     if vf.size:
         msg += f"；深度有效占比 med {np.median(vf):.3f}"
