@@ -3,7 +3,7 @@
 > 🔴 **2026-12-24 账号与路径变更**：数据已整体迁到新账号，连接改走 `ssh hq_h100`（见 `dubai_h100/README.md`）。
 > 下文所有 `/data/sata/00950754/...` 读作 `/data/sata/hq-gsced-sc/hq_gsced_sc_qm54ret4/...`，
 > `/data/00950754/...` 读作 `/data/hq-gsced-sc/hq_gsced_sc_qm54ret4/...`。本文只做**数据盘点**；
-> 新脚本一律写在 `dubai_h100/`：已有 11 号（UE depths 上传）、12 号（ScanNet++ 下载）、14 号（UE 转换）、15 号（MVHumanNet++ 下载）、16 号（WildRGB-D 下载）、17 号（WildRGB-D 解压）、18 号（WildRGB-D 转换）；
+> 新脚本一律写在 `dubai_h100/`：已有 11 号（UE depths 上传）、12 号（ScanNet++ 下载）、14 号（UE 转换）、15 号（MVHumanNet++ 下载）、16 号（WildRGB-D 下载）、17 号（WildRGB-D 解压）、18 号（WildRGB-D 转换）、19 号（ScanNet++ 转换）；
 > 其余下载 / 上传脚本（13 / 52 / 57 / 66～70 / 74）尚未迁移。**各数据集下载 / 解压 / 转换进度见 §0 表与 §6f（12-24 盘点）。**
 > **下载待办见 §6f（2026-12-24 盘点）。**
 
@@ -31,7 +31,7 @@
 | `gobjaverse_fs` | **E6-2 深度源**（A 段 21.4%） | ✅ **转换完成**：10,323 物体、88 GB，清单 `lists/train.txt`（12-24 合并） | `/data/sata/00950754/datasets/gobjaverse_fs` |
 | `blendedmvs_fs` | **E6-2 深度源**（A 段 14.3%） | ✅ **转换完成**：194 场景、48,978 帧、42 GB，清单 `lists/train.txt` | `/data/sata/00950754/datasets/blendedmvs_fs` |
 | `ue_417_fs` | **E6-2 深度源**（计划 A 段 20%，尚未入清单） | ✅ **转换完成**（12-24）：416 case / 79,728 帧 / 158 GB，清单 `lists/train.txt`；待 82 号尺度验收、92 号并入清单 | `/data/sata/00950754/datasets/ue_417_fs` |
-| ScanNet++（原始） | 计划：训练（iPhone LiDAR 深度） | ⏳ **下载中，已拉满**：12-24 起单连接（≈6.7 MB/s）到 12-27 共 289 场景 / 407 GB；迁移后一个半截 zip（`1a8e0d78c0/iphone/depth.zip`）让官方脚本启动即崩，已删重下。**12-28 01:41 起按 `download_scenes` 分 5 路并行**（nvs_sem_train 856 切 4 块各 214 + val/test 100；`_tools/chunk_*.yml`），日志 `datasets/scannetpp_logs/scannetpp_chunk_*.log`。默认包 ≈1.5 TB，按每场景 ≈1.4 GB 估剩余 ≈950 GB。解压 / 转换（23f）未开始，见 §6f ② | `datasets/scannetpp_raw`（`data/`、`metadata/`、`splits/`、`_tools/`） |
+| ScanNet++（原始 + 转换） | 训练：iPhone RGB + LiDAR 深度 | ✅ **956 场景已下齐**（`nvs_sem_train` 856 / `nvs_sem_val` 50 / `nvs_test` 50；12-29 核实 `data/` 956 目录）。转换器 `finesplat/23f` + `dubai_h100/19_scannetpp_convert.sh` 已写并单场景冒烟通过（1,011 帧 / 60.6 s / 318 MB，深度有效 97.2%）；12-29 起 16 分片全量转到 `datasets/scannetpp_fs`（预计 ≈1 h / ≈300 GB），见 §5 | `datasets/scannetpp_raw`（`data/`、`metadata/`、`splits/`、`_tools/`）→ `datasets/scannetpp_fs` |
 | WildRGB-D（原始） | 计划：训练（物体级 RGB-D 视频，带位姿/深度） | ✅ **下载完成**（12-25，93 分卷 3.5 TB，大小全部与清单一致）；⏳ **解压中**（`dubai_h100/17_wildrgbd_extract.sh`，12-28 02:19 起 4 worker；已解压 razor）；`ball.z01` 在 4.6 GB 处有 SATA 坏块，已删并补下中（16 号）。转换器 `finesplat/23j` 已写并在 razor 上跑通（见 §6） | `/data/sata/00950754/datasets/wildrgbd` |
 | MVHumanNet++（原始） | 候选：多视角人体（16 机位、1024²、带 mask/相机/SMPL-X/深度/法线） | ⏳ **下载中，已拉满**：12-24 起 4 路断续下载，12-28 01:30 迁移后核对 main 24 卷只有 0.36 TB（应为 1.11 TB，未完）；已改 **12 路**一次下 `main depth normal`（`MVH_SETS="main depth normal" MVH_JOBS=12`），单文件 40–78 MB/s，SDK 自带续传，外层重试 40 次。解压脚本待写（分卷 `cat` 后 tarfile） | `datasets/mvhumannet_pp/raw/{main,depth,normal}` |
 | BlendedMVS / +（原始） | 候选：真实场景 MVS，带深度图（Hypersim 之外的真实域几何监督） | ✅ **plus 已解压**（194 个顶层目录 / 104 GB，69 号，12-23）；⚠️ `data/base` 为空（281 MB 包解压后无场景，待查）；++ / 高清 / 网格未下。**深度尺度已核实（12-23）：非米制、每场景任意尺度，但场景内深度与相机同尺度 → 可用于 E6 深度监督，见 §6c**。**转换 ✅ 完成**（23g，12-23）：`datasets/blendedmvs_fs`，194/194 场景、48,978 帧、42 GB，json 键与 random-view 标记已核对（12-24） | `/data/sata/00950754/datasets/blendedmvs/data/{base,plus,supp}` |
@@ -103,18 +103,36 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 验收 / 转换 | `finesplat/84_inspect_hypersim.py --root <scenes>` 七项验收 → `finesplat/81_convert_depth_data.py`（E6 格式，黄区 81/82 号已验证的路径）→ `82_check_scale_alignment.py` |
 | 状态 | ✅ 2026-12-23 全量完成：457/457 场景解压（`scenes/ai_VVV_NNN/`），zips 已删；下一步 `84_inspect_hypersim.py --root <scenes>` 验收 → 81 号转 E6 格式 |
 
-## 5. ScanNet++（申请审核中）
+## 5. ScanNet++
 
 | 项 | 内容 |
 |---|---|
-| 来源 | TUM `kaldir.vc.in.tum.de/scannetpp`，**不在 HF**；注册 + 同意 ToS 后在 dashboard 下载带个人 token 的官方下载脚本（过期可续） |
-| 规模 | 1006 场景；默认包（DSLR 2MP + iPhone + mesh/语义）1.5 TB；DSLR 2MP 单独 371 GB；mesh/语义 132 GB |
-| 划分 | `split/nvs_sem_train.txt` 856 · `nvs_sem_val.txt` 50 · `nvs_test.txt` 50 · `nvs_test_iphone.txt` 12 |
-| 训练用源 | `data/<scene>/dslr/resized_undistorted_images/`（去畸变 2 MP JPG）+ `dslr/nerfstudio/transforms.json`（**OpenGL 约定**，`frames` / `test_frames`）；iPhone 为 60 FPS `rgb.mkv`，需官方脚本解码，暂不用 |
-| 状态 | ✅ 申请 12-24 通过；官方脚本 + 个人 token 的 yml 在 `_tools/`（token 不入库）。下载进度见 §0 速查表 |
-| 下载 | 目标目录 `datasets/scannetpp_raw`；只下 DSLR + 元数据（约 400 GB）；薄壳脚本改占 **71 号**（66 号已给 MVHumanNet++） |
-| 转换 | `finesplat/23f_prepare_scannetpp.py`（**待写**）→ 训练格式 `train/<scene>/opencv_cameras.json`，支持 `--preresize`；位姿换算需与官方 DSLR `colmap/images.txt` 对拍 |
-| 评测 | 官方协议用 HF `HwasikJeong/FineSplat_Datasets` 的 `scannetpp/`（`.torch` chunk，iPhone 图，YoNoSplat 索引）——复用 `14_download_dl3dv.py` 加 `--include scannetpp/`（**待改**） |
+| 来源 | TUM `kaldir.vc.in.tum.de/scannetpp`，**不在 HF**；注册 + 同意 ToS 后在 dashboard 取带个人 token 的官方下载脚本（过期可续） |
+| 规模 / 状态 | ✅ **956 场景已下齐**（`nvs_sem_train` 856 · `nvs_sem_val` 50 · `nvs_test` 50；12-29 核实 `datasets/scannetpp_raw/data` 共 956 个目录）。只下了 iPhone + DSLR 的 NVS 包，没有 mesh/语义 |
+| 每场景结构 | `iphone/{rgb.mkv(1920×1440 @60fps), rgb_mask.mkv(匿名化 mask), depth.bin(256×192 LiDAR), pose_intrinsic_imu.json, colmap/}`；`dslr/{resized_images, resized_anon_masks, colmap, nerfstudio/transforms.json}`（**DSLR 没有深度**） |
+| 训练用源 | **iPhone RGB + LiDAR 深度**（DSLR 无深度，本次不入训） |
+| 转换 | `finesplat/23f_prepare_scannetpp.py` + `dubai_h100/19_scannetpp_convert.sh`（`run / status / merge`）→ `datasets/scannetpp_fs/<scene_id>/{opencv_cameras.json, rgb/frame.XXXXXX.jpg, depth/frame.XXXXXX.npy}` + `lists/{train,val,test}.txt`。口径见下 |
+| 评测 | 官方协议用 HF `HwasikJeong/FineSplat_Datasets` 的 `scannetpp/`（`.torch` chunk，iPhone 图，YoNoSplat 索引）——复用 14 号 + `--include scannetpp/`（待改；本次未下） |
+
+**转换为 E6-2 训练格式（2026-12-29，`finesplat/23f_prepare_scannetpp.py` + `dubai_h100/19_scannetpp_convert.sh`）**
+
+```
+<out>/<scene_id>/opencv_cameras.json    scene_name=scannetpp__<scene_id>；frames: file_path / depth_path / w,h / fx,fy,cx,cy / w2c
+<out>/<scene_id>/rgb/frame.XXXXXX.jpg   从 rgb.mkv 抽出的帧（默认预缩 1024×768，4:3 = 768² 训练的 cover-resize + 中心裁）
+<out>/<scene_id>/depth/frame.XXXXXX.npy float16 射线距离（米），无效=0；原生 256×192（4:3 与 RGB 一致，loader 同几何缩放裁切）
+<out>/lists/{train,val,test}.txt        对应 nvs_sem_train(856) / nvs_sem_val(50) / nvs_test(50)
+```
+
+| 项 | 实测（场景 `00777c41d4`，2026-12-29） | 转换口径 |
+|---|---|---|
+| `rgb.mkv` / `rgb_mask.mkv` | 1920×1440 @60fps，10,110 帧；视频第 n 帧 ↔ JSON `frame_{n:06d}` ↔ `depth.bin` 第 n 条 | cv2 逐帧 `grab()`，只 `retrieve()` 选定帧；mask 255=有效、0=匿名化区域（本场景全 255），只用于把对应深度置无效 |
+| `depth.bin` | 每条 = 4 字节小端长度 + LZ4 block；解出 `uint16` 256×192 毫米（平均 ~69 KB/帧） | 官方 `iphone.prepare_iphone_data` 同款解码；`twoxplat` env 未装 `lz4`，脚本内置纯 Python LZ4 回退（LZ4 失败时回退 zlib float32 米） |
+| `pose_intrinsic_imu.json` | 10,110 帧/场景；每帧 `pose`(原始 ARKit) / `aligned_pose`(缩放到 mesh 尺度) / `intrinsic`(1920×1440 RGB 3×3 K) | 用 **`aligned_pose`**：c2w、OpenCV 手性、mesh 米制；写 `w2c = inv(aligned_pose)`；K 按 `--rgb-width/1920` 缩到落盘分辨率（逐帧读，fx 1425.7–1428.4 有轻微变化） |
+| 深度语义 / 内参 | 平面 z（按射线距离解释误差 ~9% → 排除）；深度 256×192 与 RGB 同 FOV（1/7.5），`K_depth = S K_rgb S^-1`（fx≈190.09, cx≈127.54, cy≈96.64） | `valid = mask>127 & z>0 & z<0.95·max_dist`（默认 10 m）；远侧腐蚀 1 px（256×192 网格，≈768 网格 4 px）；`dist = z·‖K_depth⁻¹[u,v,1]‖`；float16 npy，0=无效 |
+| 位姿验证 | 0→120 帧（2 s）跨帧重投影深度：中位相对误差 0.37%、83% <2%、91% <5%；按 w2c / 翻转手性明显变差 | 采用 `aligned_pose` 路线。`iphone/colmap` 的 919 帧 OPENCV 位姿（fx=1436.36 等，带 k1/k2/p1/p2）与 aligned_pose 同米制（长基线平移比 1.00），但去畸变后跨帧深度一致性并不优于本路线 → 本版不启用；要更高精度位姿时再单独评估 |
+| 抽帧 | 默认 `--frame-stride 10` → 10,110 → 1,011 帧/场景（等效 6 fps） | 全帧翻 10 倍解码/落盘且视角冗余；源帧号保留在文件名 |
+| 冒烟（12-29） | `00777c41d4`：1,011 帧 / 60.6 s / 318 MB；深度有效占比 97.2%；`--audit 1` 相邻帧 0→1 中位相对误差 0.22%、<2% 89.5% | `--skip-existing` 已验证；`19 run/status/merge` 含快照与 OpenCV 2 线程限制，已自测 |
+| 全量预计 | 956 场景 × ~60 s ÷ 16 分片 ≈ 1 h；≈300 GB（共享盘 75 T 空闲） | 12-29 起 16 分片 `ionice -c3` 后台 → `datasets/scannetpp_fs`；完成后 `19 merge` 并核对三份清单行数 |
 
 ## 6. WildRGB-D（CVPR 2024，物体级 RGB-D 视频，带位姿与深度）
 

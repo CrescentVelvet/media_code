@@ -200,6 +200,7 @@ DATA_SATA="${DATA_SATA:?请设置，例如 /data/sata/hq-gsced-sc/hq_gsced_sc_qm
 | `16_wildrgbd_download.sh` | 14 / 68（未迁） | 登录节点 | WildRGB-D 下载薄壳：复用 `canada_h100/14_download_dl3dv.py`（Range 续传 + 校验），`run`（nohup，默认 `WR_INCLUDE='^(?!razor)'` 排除已下类别，`WR_JOBS` 并发）/ `status`。用系统 `python3`（twoxplat env 缺 CA）。解压仍用 68 号 |
 | `17_wildrgbd_extract.sh` | 68 / 68b（未迁） | 登录节点 | WildRGB-D 分卷 zip 解压薄壳：复用 `canada_h100/68_wildrgbd_extract.sh`（拼接 + python zipfile 逐文件 CRC，成功后删分卷），`run`（WR_WORKERS=4 个 nohup worker 按类别并行）/ `status`。⚠️ `<cat>-full.zip` 是 68 的中间文件，不是类别 |
 | `18_wildrgbd_convert.sh` | 23j | 登录节点 | WildRGB-D → E6-2 契约：`run`（WR_SHARDS=16 份 nohup，自带 skip-existing，只转已解压类别）/ `status` / `merge`（合并 lists/train_*.txt → train.txt，写 `_PREP_DONE`）。口径见 `finesplat/23j_prepare_wildrgbd.py` 头注释 |
+| `19_scannetpp_convert.sh` | 23f | 登录节点 | ScanNet++（iPhone RGB + LiDAR depth）→ E6-2 契约：`run`（SP_SHARDS=16 份 nohup + ionice -c3 + 快照；默认 stride=10、erode=1 px、rgb_width=1024、max_dist=10）/ `status` / `merge`（合并 lists/{train,val,test}_*.txt，写 `_PREP_DONE`）。口径见 `finesplat/23f_prepare_scannetpp.py` 头注释与 `DATASETS.md` §5 |
 | `20_e6_5_1_eval.sh` | — | 登录节点提交 + 1 卡作业 | E6-5-1 双前向几何/颜色交叉评测：快照 140/70/90/91/71/11/12/12d + config，提交 1 卡（80G / 4 h），自动从 `paired-b4` 加 B4_8K / B4_12K 单模型参照；输出 `summary.md/json`、`acceptance/`、`figures/`、`per_scene/`、`ply/`、`timing.json`，完成标记 `E6_5_1_DUAL_FORWARD_DONE`。见下方段落 |
 | 21_e6_5_2_short.sh | — | 登录节点提交 + 8 卡作业 | E6-5-2 双前向颜色适配：preflight（step0 / 完整双路径 / 单批次对照 / 8 卡同步）→ 200 步短测（12K 调度只停 200）→ 独立重载与恢复验收；默认 short，E6_5_2_MODE=formal 为正式 12K 入口（已完成） |
 | 22_e6_5_2_eval.sh | — | 登录节点提交 + 1 卡作业 | E6-5-2 正式 36 场景选档与配对评测（2026-12-28 作业 134244095 已完成）：143 读取 validation.jsonl 自动选档，仅评选中档/12K 末档，复用 E6-5-1 参照并硬验收几何冻结；输出 selection/paired/summary/acceptance/timing |
@@ -409,6 +410,32 @@ WildRGB-D 用 `canada_h100/68` 号（`zip -s 0`，`envs/zipenv`），4K 若要�
 - **半截 zip 不会被官方脚本重下**：ScanNet++ 官方脚本按文件名判断「已存在」就跳过，迁入的
   `data/1a8e0d78c0/iphone/depth.zip`（150 MB，有 `PK` 头但没有中央目录）直接让 `zipfile` 报 `File is not a zip file`。
   处置：删掉坏文件重跑；以后迁移中断的下载目录，先用 `zipfile.ZipFile(p).testzip()` 抽检。
+
+### 3.8 ScanNet++ 转换（2026-12-29，`19_scannetpp_convert.sh` + `finesplat/23f_prepare_scannetpp.py`）
+
+原始 956 场景已下齐（`datasets/scannetpp_raw/data/<scene_id>/iphone/`）。iPhone 的 `rgb.mkv`（1920×1440 @60fps）、
+`rgb_mask.mkv`、`depth.bin`（256×192 LiDAR，4 字节长度 + LZ4 block）和 `pose_intrinsic_imu.json`（`aligned_pose`
+c2w/OpenCV/米制 + 每帧 `intrinsic`）转成 E6-2 契约，产物 `datasets/scannetpp_fs`（口径见 `DATASETS.md` §5 与 `23f` 头注释）。
+默认 `--frame-stride 10`（1,011 帧/场景）、`--rgb-width 1024`（预缩 1024×768）、`--erode-px 1`（256×192 网格）、
+`--max-dist 10` m；深度 npy 保持原生 256×192 float16 射线距离。
+
+```bash
+# 单场景冒烟（~60 s / 场景）
+SP_SHARDS=1 SP_LIMIT=1 bash dubai_h100/19_scannetpp_convert.sh run
+tail -3 "$DATASETS_DIR/scannetpp_fs/_convert_tmp/23f_s0.log"
+bash dubai_h100/19_scannetpp_convert.sh status
+
+# 全量（16 分片、ionice -c3、后台；全部 Done 后 merge）
+bash dubai_h100/19_scannetpp_convert.sh run
+bash dubai_h100/19_scannetpp_convert.sh merge
+
+# 已转换产物的一致性抽检（跨帧重投影，射线距离）
+"$E6_2_PY" finesplat/23f_prepare_scannetpp.py --src "$DATASETS_DIR/scannetpp_raw/data" \
+    --out "$DATASETS_DIR/scannetpp_fs" --audit 3
+```
+
+⚠️ 若服务器上的 `dubai_h100/_env.sh` 还是旧版（`DATA_SATA` 指 `/data/sata/...`、无 `SHARE_ROOT`），`19` 会误读本地盘上的
+旧 64 场景副本；先核对 `grep SHARE_ROOT dubai_h100/_env.sh`（最新版默认 `/share_data`，2026-12-29 已在服务器同步）。
 ## 4. 训练注意事项（都是 2026-12-24 实际踩过的坑）
 
 ### 4.1 查作业：用户名不是登录名，作业在隐藏分区
