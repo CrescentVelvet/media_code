@@ -206,6 +206,7 @@ DATA_SATA="${DATA_SATA:?请设置，例如 /data/sata/hq-gsced-sc/hq_gsced_sc_qm
 | 22_e6_5_2_eval.sh | — | 登录节点提交 + 1 卡作业 | E6-5-2 正式 36 场景选档与配对评测（2026-12-28 作业 134244095 已完成）：143 读取 validation.jsonl 自动选档，仅评选中档/12K 末档，复用 E6-5-1 参照并硬验收几何冻结；输出 selection/paired/summary/acceptance/timing |
 | `22_e6_2_a4.sh` | — | 登录节点提交 + 8 卡作业 | E6-2-A4 五源深度训练：默认 short（preflight → 200 步 60K 调度 → 独立重载/200→201 恢复）；`E6_2_A4_MODE=formal` 仅在短测 acceptance + calibration 存在时提交 60K，从原 E8 50K EMA 独立启动。缺 UE 掩码/WildRGB-D 或 manifest 不通过时拒绝提交，不自动启动颜色训练 |
 | `23_e6_2_a4_eval.sh` | — | 登录节点提交 + 1 卡作业 | E6-2-A4 开发/最终评测：UE 人脸覆盖、深度、前后分向、F 逐贡献、鼻/眼/嘴/轮廓，Hypersim/WildRGB-D 与 DL3DV 遗忘；权重显式传 `A4_EVAL_CKPTS='E8_50K=...;A1_60K=...;A2_60K=...'` |
+| `27_pull_h100_file.ps1` | — | **本机 PowerShell** | 从 `hq_h100` 拉单个文件：每文件只维持一条 ssh 连接，远端 `tail -c +N` 从本地已有字节续传，断线按 15→30→60…300 s 退避重连，末尾校验 sha256。替代 `$env:TEMP\dl_*.ps1` 的 256 MB 分块（每块新建 ssh、重试 120 s、3 路并行一天 1000+ 次登录，会叠触发跳板机来源惩罚） |
 
 `canada_h100/` 里的 13 / 52 / 57 / 74（上传）、10～12（SA 训练）、66～69（数据下载）、60～65（E8）**没有迁**，
 用到时再按同样方式在本目录重写。
