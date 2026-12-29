@@ -116,7 +116,8 @@ def _sha256_file(path: Path) -> str:
 
 def _domain_of_path(p: Path) -> str | None:
     s = str(p)
-    if "/dl3dv_2k_fs_768/" in s:
+    # 训练清单是 dl3dv_2k_fs_768 / hypersim_fs；开发验证清单 val.txt 是 dl3dv_960_fs（test 目录）
+    if "/dl3dv_2k_fs_768/" in s or "/dl3dv_960_fs/" in s:
         return "dl3dv"
     if "/hypersim_fs/" in s:
         return "hypersim"
@@ -1148,6 +1149,8 @@ def main() -> int:
             t["split"] = "test"
             test_tasks.append(t)
     dev_tasks = [] if args.skip_dev else _build_dev_tasks(Path(args.val_list), domains)
+    if not args.skip_dev:
+        _require(len(dev_tasks) > 0, "dev 任务为空：val_list 末尾 8 个场景未匹配到域")
     train_tasks = [] if args.skip_train_fit else _build_train_fit_tasks(
         Path(args.train_list), domains, int(args.train_scenes_per_domain))
     all_tasks = test_tasks + dev_tasks + train_tasks
