@@ -651,8 +651,9 @@ def evaluate_dl3dv_scene(model, label: str, ref_model, ref_label: str, path: Pat
     z_t, a_t, _ = _target_depth_alpha(
         g, {"c2w": batch["target_c2w"].to(device), "fxfycxcy": batch["target_fxfycxcy"].to(device)},
         h, w, model, "z")
-    cons = reproj_consistency(z_in, a_in, batch["input_c2w"].to(device), batch["input_fxfycxcy"].to(device),
-                              z_t, a_t, batch["target_c2w"].to(device), batch["target_fxfycxcy"].to(device))
+    # batch 是 B=1 的 collate 张量，reproj_consistency 按 (V,4,4)/(V,4) 遍历。
+    cons = reproj_consistency(z_in, a_in, batch["input_c2w"][0].to(device), batch["input_fxfycxcy"][0].to(device),
+                              z_t, a_t, batch["target_c2w"][0].to(device), batch["target_fxfycxcy"][0].to(device))
     cov = _mean((a_t > 0.5).float())
     zvals = z_t[a_t > 0.5]
     stats = {
