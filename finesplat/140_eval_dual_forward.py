@@ -129,7 +129,6 @@ KEY_CONTRASTS = (
 
 # 指标方向：True=越高越好，False=越低越好，None=中性（不算胜场）
 LOWER_BETTER = {
-    "self_mse",
     "cons_absrel", "cons_p90", "in_mae_m", "in_absrel", "in_floater",
     "tgt_mae_m", "tgt_absrel", "tgt_floater", "dist_cv",
     "dist_p5", "dist_p50", "dist_p95",
