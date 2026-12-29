@@ -116,7 +116,9 @@ def main():
     ap.add_argument("--skip-paired", action="store_true")
     a = ap.parse_args()
 
-    out = a.out.resolve()
+    # build_model 会 os.chdir 到 2Xplat 仓：所有路径必须在第一次建模型前解析成绝对路径
+    a.val, a.hs, a.out = a.val.resolve(), a.hs.resolve(), a.out.resolve()
+    out = a.out
     out.mkdir(parents=True, exist_ok=True)
     REPO, CFG = str(a.repo.resolve()), str(a.cfg.resolve())
     refs = parse_label_path(a.ref)
