@@ -427,6 +427,7 @@ B005 是前馈网络，每步计算图固定，权重和算子都可提前编译
 
 - CPU 低层优化在不削减任何算法项的前提下把 1000 步从 142.05 s 压到 61.29 s（2.32×），但距 10 s 仍有约 6.1 倍差距；当前前向/反向光栅仍占 68%，继续做 CPU 微优化收益会明显递减。
 - 如果必须守住当前 SH1 + pair + 完整密度控制 + 1000 步并把时间压到 10 s 量级，需要把 `Raster<false>` / `Raster<true>` 对应的投影、tile 排序、前向 α 合成与反向梯度迁到 Vulkan compute，CPU 保留调度与回退。这是下一阶段的主要路线。
+- P1 首轮 GPU 前向探针与性能结论见 §13：当前 tile rasterizer 在 Maleoon 955 上约 21 ms/视图，仍慢于 8 线程 CPU 的约 8.2 ms/视图，不能直接照搬预期提速，需要先优化 kernel 再决定完整反向/整链。
 
 ### 12.5 复现
 
@@ -440,3 +441,68 @@ B005 是前馈网络，每步计算图固定，权重和算子都可提前编译
   -TimeoutSec 300 -Pairs 1000
 ```
 `[IGS_RESULT]` 中的 `chainMs`、`evalPsnr`、`numSplats` 与 `prof*Ms` 字段即为本表口径。
+
+## 13. P1 Vulkan compute 首轮探索：GPU 前向探针与性能结论（2026-12-29）
+
+### 13.1 本轮做了什么
+
+新增第一个可运行的 Vulkan compute 训练组件原型，范围是先验证最重的光栅前向与 Maleoon 955 的 compute 行为，不接训练循环：
+
+- `instantgs/vk_igs/igs_raster_forward.comp`：8×8 tile 的 compute 前向光栅器，local_size 8×8=64。
+  - 每个 workgroup 对应图像的一个 8×8 像素块，用 64 个线程各处理 1 个像素；高斯按 tile 列表深度顺序前向 α 合成，检查 bbox、`d2<=10`、`alpha>=0.003`，`trans<0.002` 提前终止。
+  - tile 的高斯 id 列表按 128 条分块搬入 shared memory；`sUVIA`（u/v/invVar/alpha）、`sRGB`、`sBBox` 三组 shared 数组由所有线程广播读取，避免每个像素重复读 global memory。
+  - 着色器用 GLSL 内建 `exp(-0.5*d2)`；与 CPU 的 6 阶快速 `exp` 多项式对比，最终输出差异在 float 舍入量级。
+- `vk_igs/igs_vk_forward.h`：Vulkan 1.1 compute runner（instance/physical device/compute queue/storage buffer/descriptor set/compute pipeline/push constant/fence，支持同一 command buffer 连续 dispatch 并插入 compute barrier）。
+- `vk_igs/spirv_igs_forward.h` 与 `instantgs/vk_igs/build_shaders.ps1`：用 glslang 16.7.0（`-V --target-env vulkan1.1`）离线编译生成 SPIR-V 头；手机工程 CMake 不改，header-only 包含进 `instantgs_mobile.cpp`。
+- 探针自动在每次 InstantGS 训练完成后对 `views[n/2]` 执行一次 CPU `renderForward` 与 GPU 前向对比，并做同 command buffer 16 次 dispatch 的批量稳态计时；结果写入 `IGS_RESULT` 的 `vkProbe*` 字段，不计入 `chainMs`/`totalMs`（`totalMs` 改为沿用探针前记录的 `meta.totalMs`）。
+
+### 13.2 设备能力与精度
+
+- 设备：Maleoon 955；`vkProbeAtomicF32=true`（`VK_EXT_shader_atomic_float` 的 `shaderBufferFloat32AtomicAdd` 可用，后续反向浮点原子加有硬件基础）。
+- 限制：`maxComputeWorkGroupInvocations=1024`，`maxComputeSharedMemorySize=32768`，`subgroupSize=32`。
+- 探针视图（`onestop_1798423478795` 训练 250 步后的 `views[n/2]`）：可见高斯 91,279，8×8 tile 1,764 个，tile entry 419,960 条，最大单 tile 855 条，平均约 238 条/tile。
+- 逐像素对拍（与当前 8 线程 CPU NEON 光栅）：最大误差 **6.56e-7**，平均误差 **6.82e-8**，RGB 差异 >0.01 的像素 0 个；CPU NEON 与 CPU 标量光栅最大差 4.5e-7。GPU 前向的数值精度与 CPU 基本相同。
+- 调试中发现过一个 40 像素、最大 0.087 的偏差：根因是 CPU 对大高斯把 bbox 截断到 ±16 px，而初版 shader 只判 `d2<=10`、没判 bbox，导致瓦片内 bbox 外的像素多算了高斯。shader 补上 bbox 检查后偏差全部消失；同时确认了 CPU NEON 与标量 Raster 一致，不是 CPU 优化回归。
+
+### 13.3 性能：当前 tile GPU 前向仍慢于 CPU
+
+Kirin 9050，同一训练后视图：
+
+| 路径 | 耗时/视图 | 说明 |
+|---|---:|---|
+| CPU forward（训练中 8 线程） | **约 8.2 ms** | `profForwardMs` 4,096 ms / 500 views（250 步）；不含投影、排序与归并 |
+| CPU 单次探针完整 `renderForward` | 28–50 ms | 冷缓存/线程池唤醒影响大，不作为稳态口径 |
+| GPU 单次提交 kernel | 24.0–27.8 ms | `vkProbeGpuMs`（含 submit/fence） |
+| GPU 批量稳态 kernel | **21.1–21.3 ms** | 同一 command buffer 16 次 dispatch 平均（`vkProbeWarmGpuMs`） |
+| GPU 上传 / 回读 | 2.0–3.2 ms / 0.9–2.4 ms | `ProjGpu` 64B×91,279 + ids/meta / RGBA float 输出 |
+| CPU 构造 8×8 tile 列表 | 5.8–8.7 ms | 单次探针内的 CPU 切瓦片开销（未优化） |
+
+对比实验：
+
+- 16×16 tile 是 56M 次 pixel-Gaussian 检查；8×8 降到 27M 次（约 1.9× 减少），但 GPU 稳态仍约 21 ms/视图，说明检查数不是唯一瓶颈，小工作组、分支发散、shared 分块/barrier 与 scalar loop 吞吐也占大头。
+- 把 6 阶多项式 `exp` 换成 GLSL 内建 `exp` 只把稳态从约 23 ms 降到 21 ms（约 8%），`exp` 不是主要瓶颈。
+- 一次连续多轮压测后的批量 128 测试中，CPU 训练链被热降频到 132 s（各 CPU 段约慢 8×），同次 GPU batch=128 仍约 21.1 ms/次；未出现驱动崩溃。CPU 与 GPU 的热状态需要在后续基准中分别记录。
+
+**结论：当前 tile rasterizer 的 GPU 前向约 21 ms/视图，是 8 线程 CPU forward（约 8.2 ms）的约 2.5 倍，直接照搬到 Vulkan 不能达成 10 秒目标。** 1000 pair = 2000 views，若要在 10 s 内完成，包含投影、排序、前向、损失、反向、Adam 在内的总 GPU 时间必须压到约 5 ms/视图；目前单前向就超过 20 ms，差距明显。
+
+### 13.4 下一步验证门
+
+1. **先优化单前向 kernel 到 <3–4 ms/视图**：候选做法包括每线程处理 2×2 或 1×4 像素块复用 shared 参数、4×4 子瓦片/warp 协作、去掉冗余 bbox 分支、把 `ProjGpu` 压到 32B 紧凑布局、GPU 内完成 binning/sort 并减少 shared barrier。
+2. **独立 GPU backward 微基准**：沿用 tile 列表，反向按 tile-entry 写 per-entry 梯度缓冲，再用每个高斯记录的 slot 列表做无原子归并（确定性好，避免 float 原子加竞争）；若改用 `atomicAdd`，先实测 Maleoon 955 上 float atomicAdd 吞吐与确定性，再决定是否采用。
+3. **整链融合与决策门**：同一 view 的 project→bin→sort→forward→loss→DSSIM→backward 放进一个 command buffer，Adam 与密度控制按步/事件提交。如果优化后的 GPU 前向+反向合计不能稳定低于约 4–5 ms/视图，则单靠“CPU 迁 GPU”无法同时守住 1000 步、完整密度控制和 10 秒，需要同步重新评估高斯规模/步数/近似策略。
+
+### 13.5 复现
+
+```powershell
+# 重新生成 SPIR-V 头（需要 glslang；路径可按需指定）
+pwsh C:\code\media_code\instantgs\vk_igs\build_shaders.ps1 `
+  -Glslang "$env:TEMP\opencode\glslang\bin\glslang.exe"
+
+# 构建安装手机工程（见 §6.1），再跑同一采集 250 步；探针在训练后自动执行：
+& C:\code\media_code\instantgs\18_replay_mobile.ps1 `
+  -Capture onestop_1798423478795 `
+  -OutDir "$env:TEMP\opencode\igs_cpuopt\vkclean_250" `
+  -Serial 9BH0226B24000407 -TimeoutSec 300 -Pairs 250
+```
+
+`[IGS_RESULT]` 中查看 `vkProbeOk`、`vkProbeMaxDiff`、`vkProbeGpuMs`、`vkProbeWarmGpuMs`、`vkProbeUploadMs`、`vkProbeReadbackMs`、`vkProbeBuildMs`、`vkProbeTiles`、`vkProbeEntries`、`vkProbeMaxTileCount`。

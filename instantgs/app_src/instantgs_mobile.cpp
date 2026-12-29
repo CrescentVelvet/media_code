@@ -6,6 +6,7 @@
 #include "gs_renderer.h"
 #include "gs_pipeline.h"
 #include "gs_ar_capture.h"
+#include "vk_igs/igs_vk_forward.h"
 #include <atomic>
 #include <array>
 #include <cmath>
@@ -679,6 +680,77 @@ struct Trainer {
         });
     }
 
+    bool RunVkForwardProbe(const View &view, IgsVkForward &runner,
+                           double &cpuMs, double &buildMs, double &uploadMs, double &gpuMs,
+                           double &readbackMs, double &warmGpuMs, double &maxDiff, double &meanDiff,
+                           uint32_t &tiles, uint32_t &entries, uint32_t &maxTileCount, uint32_t &numGauss,
+                           std::string &err) {
+        const double tc0=MonoNowMs();
+        renderForward(view,true,W,false,false);
+        cpuMs=MonoNowMs()-tc0;
+        const double tb0=MonoNowMs();
+        const int width=W, height=W;
+        const int visible=int(order.size());
+        numGauss=uint32_t(visible);
+        std::vector<IgsProjGpu> pv(visible);
+        for (int k=0;k<visible;++k) {
+            const Projected &p=proj[order[k]];
+            IgsProjGpu g{};
+            g.u=p.u; g.v=p.v; g.z=p.z; g.invVar=p.invVar;
+            g.scaleFrac=p.scaleFrac; g.alpha=p.alpha;
+            g.x0=p.x0; g.x1=p.x1; g.y0=p.y0; g.y1=p.y1;
+            g.colorR=p.color.x; g.colorG=p.color.y; g.colorB=p.color.z;
+            pv[k]=g;
+        }
+        constexpr int kTile=8;
+        const int tilesX=(width+kTile-1)/kTile;
+        const int tilesY=(height+kTile-1)/kTile;
+        const int numTiles=tilesX*tilesY;
+        std::vector<std::vector<uint32_t>> lists(numTiles);
+        uint32_t maxCount=0;
+        for (int k=0;k<visible;++k) {
+            const IgsProjGpu &g=pv[k];
+            if (g.x1<=g.x0 || g.y1<=g.y0) continue;
+            const int tx0=std::max(0,g.x0/kTile), tx1=std::min(tilesX-1,(g.x1-1)/kTile);
+            const int ty0=std::max(0,g.y0/kTile), ty1=std::min(tilesY-1,(g.y1-1)/kTile);
+            for (int ty=ty0;ty<=ty1;++ty)
+                for (int tx=tx0;tx<=tx1;++tx) lists[ty*tilesX+tx].push_back(uint32_t(k));
+        }
+        std::vector<uint32_t> ids;
+        std::vector<IgsTileMeta> meta(numTiles);
+        for (int t=0;t<numTiles;++t) {
+            meta[t].offset=uint32_t(ids.size());
+            meta[t].count=uint32_t(lists[t].size());
+            maxCount=std::max(maxCount,meta[t].count);
+            ids.insert(ids.end(),lists[t].begin(),lists[t].end());
+        }
+        buildMs=MonoNowMs()-tb0;
+        tiles=uint32_t(numTiles);
+        entries=uint32_t(ids.size());
+        maxTileCount=maxCount;
+        std::vector<float> out;
+        IgsVkForward::Timings tm;
+        if (!runner.Run(pv,ids,meta,width,height,tilesX,tilesY,out,tm,err)) return false;
+        uploadMs=tm.uploadMs; gpuMs=tm.gpuMs; readbackMs=tm.readbackMs;
+        IgsVkForward::Timings tw;
+        constexpr uint32_t kWarmBatch=16u;
+        if (!runner.Run(pv,ids,meta,width,height,tilesX,tilesY,out,tw,err,kWarmBatch)) return false;
+        warmGpuMs=tw.gpuMs;
+        double maxd=0.0, sumd=0.0;
+        for (int i=0;i<width*height;++i) {
+            const V &c=finalRgb[i];
+            const double dr=double(c.x)-double(out[4*i+0]);
+            const double dg=double(c.y)-double(out[4*i+1]);
+            const double db=double(c.z)-double(out[4*i+2]);
+            const double e=std::sqrt(dr*dr+dg*dg+db*db);
+            if (e>maxd) maxd=e;
+            sumd+=e;
+        }
+        maxDiff=maxd;
+        meanDiff=sumd/double(width*height);
+        return true;
+    }
+
     float stepPair(const View &a, const View &b, bool high, float decay) {
         params.assign(gs.size(),PParam{});
         float ea=viewGrads(a,high,params);
@@ -950,6 +1022,27 @@ void Execute(napi_env,void *ptr) {
     meta.totalMs=MonoNowMs()-start;
     meta.hostMs=init-start; meta.stageCMs=trained-init; meta.plyMs=MonoNowMs()-exportStart;
     if (!WriteSceneJson(j.scene,meta,input.cameras,err)) return fail(err);
+    double vkCpuMs=0, vkBuildMs=0, vkUploadMs=0, vkGpuMs=0, vkReadbackMs=0, vkWarmGpuMs=0;
+    double vkMaxDiff=0, vkMeanDiff=0;
+    uint32_t vkTiles=0, vkEntries=0, vkMaxTileCount=0, vkGaussians=0;
+    bool vkProbeOk=false, vkAtomicF32=false;
+    uint32_t vkMaxWg=0, vkSharedBytes=0, vkSubgroup=0;
+    std::string vkDevice, vkProbeErr;
+    {
+        IgsVkForward vkRunner;
+        std::string initErr;
+        if (vkRunner.Init(initErr)) {
+            vkDevice=vkRunner.DeviceName();
+            vkAtomicF32=vkRunner.AtomicFloatBuffer();
+            vkMaxWg=vkRunner.MaxWorkGroupInvocations();
+            vkSharedBytes=vkRunner.MaxSharedMemoryBytes();
+            vkSubgroup=vkRunner.SubgroupSize();
+            vkProbeOk=model.RunVkForwardProbe(views[n/2],vkRunner,vkCpuMs,vkBuildMs,vkUploadMs,vkGpuMs,
+                vkReadbackMs,vkWarmGpuMs,vkMaxDiff,vkMeanDiff,vkTiles,vkEntries,vkMaxTileCount,vkGaussians,vkProbeErr);
+        } else {
+            vkProbeErr=initErr;
+        }
+    }
     std::ostringstream r;
     r<<"{\"ok\":true,\"plyPath\":\""<<JsonEscapeCommon(ply)<<"\",\"camPath\":\""
      <<JsonEscapeCommon(j.scene+"/cameras.json")<<"\",\"sceneDir\":\""<<JsonEscapeCommon(j.scene)
@@ -959,7 +1052,7 @@ void Execute(napi_env,void *ptr) {
      <<",\"shDegree\":1,\"pairViews\":true,\"densityControl\":true"
      <<",\"densifyEvents\":"<<model.densifyEvents<<",\"pruneEvents\":"<<model.pruneEvents
      <<",\"plyBytes\":"<<meta.plyBytes<<",\"chainMs\":"<<meta.stageCMs
-     <<",\"evalMs\":"<<evalMs<<",\"totalMs\":"<<(MonoNowMs()-start)<<",\"preprocMs\":"<<meta.hostMs
+     <<",\"evalMs\":"<<evalMs<<",\"totalMs\":"<<meta.totalMs<<",\"preprocMs\":"<<meta.hostMs
      <<",\"firstFullMse\":"<<firstFullMse<<",\"lastFullMse\":"<<lastFullMse
      <<",\"evalMse\":"<<evalMse<<",\"evalPsnr\":"<<evalPsnr
      <<",\"profProjectMs\":"<<model.profProject<<",\"profForwardMs\":"<<model.profForward
@@ -968,7 +1061,19 @@ void Execute(napi_env,void *ptr) {
      <<",\"profApplyMs\":"<<model.profApply<<",\"profDensifyMs\":"<<model.profDensify
      <<",\"profProjComputeMs\":"<<model.profProjCompute<<",\"profProjSortMs\":"<<model.profProjSort
      <<",\"profProjBandsMs\":"<<model.profProjBands
-     <<",\"hwThreads\":"<<std::thread::hardware_concurrency()<<"}";
+     <<",\"hwThreads\":"<<std::thread::hardware_concurrency()
+     <<",\"vkProbeOk\":"<<(vkProbeOk?"true":"false")
+     <<",\"vkProbeErr\":\""<<JsonEscapeCommon(vkProbeErr)<<"\""
+     <<",\"vkProbeDevice\":\""<<JsonEscapeCommon(vkDevice)<<"\""
+     <<",\"vkProbeAtomicF32\":"<<(vkAtomicF32?"true":"false")
+     <<",\"vkProbeMaxWg\":"<<vkMaxWg<<",\"vkProbeSharedBytes\":"<<vkSharedBytes<<",\"vkProbeSubgroup\":"<<vkSubgroup
+     <<",\"vkProbeCpuMs\":"<<vkCpuMs<<",\"vkProbeBuildMs\":"<<vkBuildMs
+     <<",\"vkProbeUploadMs\":"<<vkUploadMs<<",\"vkProbeGpuMs\":"<<vkGpuMs
+     <<",\"vkProbeReadbackMs\":"<<vkReadbackMs<<",\"vkProbeWarmGpuMs\":"<<vkWarmGpuMs
+     <<",\"vkProbeMaxDiff\":"<<vkMaxDiff<<",\"vkProbeMeanDiff\":"<<vkMeanDiff
+     <<",\"vkProbeTiles\":"<<vkTiles<<",\"vkProbeEntries\":"<<vkEntries
+     <<",\"vkProbeMaxTileCount\":"<<vkMaxTileCount<<",\"vkProbeGaussians\":"<<vkGaussians
+     <<"}";
     j.result=r.str();
 }
 void Complete(napi_env env,napi_status status,void *ptr) {
