@@ -45,36 +45,75 @@ frame() {
     done
   fi
   echo "##TRAIN"
-  for d in "$BASE"/formal_*; do
-    [ -d "$d" ] || continue
-    name=$(basename "$d")
-    # 新布局（18 号，B3 起）：train_<jobid>.log，行内 step=N/总步数、s/step=，权重在目录根；
-    # 旧布局（13 号，A1/A2/B2）：formal_YYYYMMDD_HHMMSS.log，Forward step: +N，总步数在 yaml，权重在 ckpt_formal/
-    log=$(ls -t "$d"/train_*.log "$d"/formal_*.log 2>/dev/null | head -1)
-    [ -n "$log" ] || continue
-    now=$(date +%s); mt=$(stat -c %Y "$log" 2>/dev/null || echo 0); age=$(( now - mt ))
-    pair=$(grep -aoE 'step=[0-9]+/[0-9]+' "$log" 2>/dev/null | tail -1)
-    if [ -n "$pair" ]; then
-      step=${pair#step=}; step=${step%%/*}; tot=${pair##*/}
-      sps=$(grep -aoE 's/step=[0-9.]+' "$log" 2>/dev/null | tail -1 | cut -d= -f2)
-      se=$(awk -v n="$now" -v s="$step" -v p="${sps:-0}" 'BEGIN{printf "%d", n - s*p}')
-    else
-      step=$(grep -aoE "Forward step: +[0-9]+" "$log" 2>/dev/null | tail -1 | grep -oE "[0-9]+")
-      tot=$(grep -m1 -oE "^ *stop_steps: *[0-9]+" "$d"/e6_2_formal_*.yaml 2>/dev/null | grep -oE "[0-9]+$"); tot=${tot:-60000}
-      se=0; b=$(basename "$log" 2>/dev/null); ts=${b#formal_}     # 日志名 formal_YYYYMMDD_HHMMSS.log → 开训时刻
-      if [[ "$ts" =~ ^([0-9]{8})_([0-9]{4}) ]]; then
-        se=$(date -d "${BASH_REMATCH[1]:0:4}-${BASH_REMATCH[1]:4:2}-${BASH_REMATCH[1]:6:2} ${BASH_REMATCH[2]:0:2}:${BASH_REMATCH[2]:2:2}" +%s 2>/dev/null || echo 0)
-      fi
-    fi
-    [ -n "$step" ] || continue     # 一启动就崩的尝试（没有任何步数输出）不显示
+  now=$(date +%s)
+  # 正在运行的作业号（只取我的），用于识别刚开始、还没存权重的目录
+  run_ids=$(squeue -h -t R -o "%i|%u" 2>/dev/null | awk -F'|' -v my="$MY" 'BEGIN{n=split(my,a,",");for(i=1;i<=n;i++)m[a[i]]=1}{if($2 in m)print $1}' | tr '\n' ' ')
+  for d in "$BASE"/*/; do
+    d=${d%/}; name=$(basename "$d")
+    case "$name" in *_smoke_*) continue ;; esac
     ckdir="$d"; [ -d "$d/ckpt_formal" ] && ckdir="$d/ckpt_formal"
     nck=$(ls -1 "$ckdir"/ckpt_*.pt 2>/dev/null | wc -l)
-    ck=$(ls -1 "$ckdir"/ckpt_*.pt 2>/dev/null | sort | tail -1)
-    st=$(grep -oE "finished=[01]|rc=[0-9]+" "$d"/run_status_formal.txt 2>/dev/null | tr '\n' ' ')
-    if [ -z "$st" ]; then   # 新布局没有 run_status：日志有 _DONE 标记或步数跑满即完成
-      if grep -aqE '_DONE' "$log" 2>/dev/null || { [ -n "$tot" ] && [ "$step" -ge "$tot" ]; }; then st="finished=1"; else st="running/none"; fi
+    slog=$(ls -t "$d"/train_[0-9]*.log 2>/dev/null | head -1)
+    live=0
+    if [ -n "$slog" ] && [ -n "$run_ids" ]; then
+      sid=$(basename "$slog" .log); sid=${sid#train_}
+      case " $run_ids " in *" $sid "*) live=1 ;; esac
     fi
-    echo "$name|$step|$nck|$(basename "${ck:-none}")|${age}s|${st:-running/none}|$se|$tot|$now"
+    # 只列有训练权重落盘、或作业正在运行的目录；评测 / 冒烟 / 启动即崩的目录不入列
+    [ "$nck" -gt 0 ] || [ "$live" -eq 1 ] || continue
+    # 指标日志：含 Forward step 的最新一份。
+    #   train.log  = A5 起的新布局（train_<jobid>.log 只是启动器 stdout）
+    #   formal_*.log = 13 号旧布局
+    mlog=""
+    for f in $(ls -t "$d"/train.log "$d"/formal_*.log 2>/dev/null); do
+      grep -aq "Forward step" "$f" 2>/dev/null && { mlog="$f"; break; }
+    done
+    step=""; sps=""
+    if [ -n "$mlog" ]; then
+      step=$(grep -aoE "Forward step: +[0-9]+" "$mlog" | tail -1 | grep -oE "[0-9]+")
+      sps=$(grep -aoE "Iter time: *[0-9.]+" "$mlog" | tail -1 | grep -oE "[0-9.]+")
+    fi
+    pair=""; stopv=""
+    if [ -n "$slog" ]; then
+      pair=$(grep -aoE "step=[0-9]+/[0-9]+" "$slog" | tail -1)      # 18 号起：step=N/总步数
+      if [ -z "$step" ] && [ -n "$pair" ]; then step=${pair#step=}; step=${step%%/*}; fi
+      [ -z "$step" ] && step=$(grep -aoE "step=[0-9]+" "$slog" | tail -1 | cut -d= -f2)   # 只剩终点记录时
+      stopv=$(grep -aoE "(^| )stop=[0-9]+" "$slog" | tail -1 | grep -oE "[0-9]+")
+    fi
+    [ -n "$step" ] || continue     # 一启动就崩的尝试（没有任何步数输出）不显示
+    tot=""
+    [ -n "$pair" ] && tot=${pair##*/}
+    [ -z "$tot" ] && [ -n "$stopv" ] && tot=$stopv
+    if [ -z "$tot" ]; then   # 旧布局总步数在 yaml；新布局在 a5_run.yaml / snapshot/config.yaml
+      for y in "$d"/a5_run.yaml "$d"/e6_2_formal_*.yaml "$d"/snapshot/config.yaml "$d"/ckpt_formal/config.yaml; do
+        [ -f "$y" ] || continue
+        v=$(grep -m1 -oE "^ *stop_steps: *[0-9]+" "$y" | grep -oE "[0-9]+$")
+        [ -n "$v" ] && { tot=$v; break; }
+      done
+    fi
+    st=$(grep -oE "finished=[01]" "$d"/run_status_formal.txt 2>/dev/null | tail -1)
+    fin=0
+    [ -n "$slog" ] && grep -aqE '_DONE|完成 mode=' "$slog" && fin=1
+    ls "$d"/*DONE* >/dev/null 2>&1 && fin=1
+    if [ "$fin" -eq 1 ] || [ "$st" = "finished=1" ]; then
+      fin=1; st="finished=1"; tot=$step   # 已结束的跑：终点步数就是实际总步数（yaml 里可能是完整 schedule）
+    else
+      fin=0; [ -n "$st" ] || st="running/none"
+    fi
+    [ -n "$tot" ] || tot=$step
+    anclog="$mlog"; [ -z "$anclog" ] && anclog="$slog"
+    mt=$(stat -c %Y "$anclog" 2>/dev/null || echo 0); age=$(( now - mt ))
+    # 开训时刻：优先目录名尾部 _YYYYMMDD_HHMMSS（新布局），其次 formal_YYYYMMDD_HHMMSS.log，再退回「日志时刻 - step*每步耗时」
+    start=0
+    if [[ "$name" =~ _(20[0-9]{6})_([0-9]{6})$ ]]; then
+      start=$(date -d "${BASH_REMATCH[1]:0:4}-${BASH_REMATCH[1]:4:2}-${BASH_REMATCH[1]:6:2} ${BASH_REMATCH[2]:0:2}:${BASH_REMATCH[2]:2:2}" +%s 2>/dev/null || echo 0)
+    elif [ -n "$mlog" ]; then
+      b=$(basename "$mlog"); ts=${b#formal_}
+      [[ "$ts" =~ ^([0-9]{8})_([0-9]{4}) ]] && start=$(date -d "${BASH_REMATCH[1]:0:4}-${BASH_REMATCH[1]:4:2}-${BASH_REMATCH[1]:6:2} ${BASH_REMATCH[2]:0:2}:${BASH_REMATCH[2]:2:2}" +%s 2>/dev/null || echo 0)
+    fi
+    if [ "$start" -eq 0 ] && [ -n "$sps" ]; then start=$(awk -v m="$mt" -v s="$step" -v p="$sps" 'BEGIN{printf "%d", m - s*p}'); fi
+    ck=$(ls -1 "$ckdir"/ckpt_*.pt 2>/dev/null | sort | tail -1)
+    echo "$name|$step|$nck|$(basename "${ck:-none}")|${age}s|${st:-running/none}|$start|$tot|$now"
   done
   echo "##LAUNCH"
   [ -f "$BASE/logs/a1_launch_status.txt" ] && tail -1 "$BASE/logs/a1_launch_status.txt"
@@ -217,15 +256,21 @@ function Show-Frame([string[]]$lines) {
 
     # ── 训练进度 ──
     if ($rows.TRAIN.Count -gt 0) {
-        Write-Host "🏋️  训练进度（E6_2_BASE 下的 formal_* 运行）" -ForegroundColor Yellow
-        $labelW = [math]::Max(8, [math]::Min(28, [int](($rows.TRAIN | ForEach-Object { Get-DispWidth ("$($_[0])" -replace '^formal_', '') } | Measure-Object -Maximum).Maximum)))
-        foreach ($t in $rows.TRAIN) {
+        Write-Host "🏋️  训练进度（E6_2_BASE 下有权重或运行中的目录，运行中在前）" -ForegroundColor Yellow
+        $labelW = [math]::Max(8, [math]::Min(34, [int](($rows.TRAIN | ForEach-Object { Get-DispWidth ("$($_[0])" -replace '^formal_', '') } | Measure-Object -Maximum).Maximum)))
+        $objs = foreach ($t in $rows.TRAIN) {
+            $fin = ("$($t[5])" -match 'finished=1'); $ag = 0L; [void][long]::TryParse(("$($t[4])" -replace 's$', ''), [ref]$ag)
+            [pscustomobject]@{ T = $t; Fin = [int]$fin; Age = $ag }
+        }
+        foreach ($o in ($objs | Sort-Object Fin, Age)) {
+            $t = $o.T
             $name = ("$($t[0])" -replace '^formal_', ''); $step = 0; [void][int]::TryParse("$($t[1])", [ref]$step)
             $total = 60000; [void][int]::TryParse("$($t[7])", [ref]$total)
             $start = 0L; [void][long]::TryParse("$($t[6])", [ref]$start); $now = 0L; [void][long]::TryParse("$($t[8])", [ref]$now)
             $pct = if ($total -gt 0) { [math]::Min(1.0, $step / [double]$total) } else { 0 }
             $finished = ("$($t[5])" -match 'finished=1')
-            $elapsed = if ($start -gt 0 -and $now -gt $start) { $now - $start } else { 0 }
+            $endAt = if ($finished -and $o.Age -gt 0) { $now - $o.Age } else { $now }   # 已结束用日志最后写入时刻，不用当前时刻
+            $elapsed = if ($start -gt 0 -and $endAt -gt $start) { $endAt - $start } else { 0 }
             $rate = if ($elapsed -gt 0 -and $step -gt 0) { $step / $elapsed } else { 0 }
             $rateTxt = if ($rate -ge 1) { '{0:0.00}it/s' -f $rate } elseif ($rate -gt 0) { '{0:0.00}s/it' -f (1.0 / $rate) } else { '' }
             $stats = ''
@@ -237,10 +282,10 @@ function Show-Frame([string[]]$lines) {
             Write-TqdmBar -Label (Get-FittedLabel $name $labelW) -LabelWidth $labelW -Pct $pct -Width 30 -Stats $stats -BarColor $(if ($finished) { 'Green' } else { 'Cyan' })
             $line = "      "
             if ($finished) {
-                $line += ("已完成（{0}）   每步 {1:0.00} s   总耗时 {2}" -f $t[5], (($now - $start) / [math]::Max($step, 1)), (Format-Hours (($now - $start) / 3600.0)))
+                $line += ("已完成（{0}）   每步 {1:0.00} s   总耗时 {2}" -f $t[5], ($elapsed / [math]::Max($step, 1)), (Format-Hours ($elapsed / 3600.0)))
             } elseif ($start -gt 0 -and $step -gt 50) {
-                $elapsedH = ($now - $start) / 3600.0
-                $sps = ($now - $start) / $step
+                $elapsedH = $elapsed / 3600.0
+                $sps = $elapsed / $step
                 $remainH = ($total - $step) * $sps / 3600.0
                 $eta = [DateTimeOffset]::FromUnixTimeSeconds($now + [long](($total - $step) * $sps)).LocalDateTime
                 $line += ("已耗时 {0}   每步 {1:0.00} s   预计还需 {2}   预计完成 {3:MM-dd HH:mm}（本机时间）" -f (Format-Hours $elapsedH), $sps, (Format-Hours $remainH), $eta)
