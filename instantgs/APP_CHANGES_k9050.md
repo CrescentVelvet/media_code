@@ -531,3 +531,25 @@ pwsh C:\code\media_code\instantgs\vk_igs\build_shaders.ps1 `
 - 探针批量 64 次同输入 dispatch 去掉重复 barrier（仅测独立 kernel 吞吐；真实训练中相互依赖的 kernel 仍要 barrier）：4.92 / 4.95 / 5.59 ms/视图，复测 maxDiff 6.56e-7、meanDiff 6.82e-8。
 
 **边界与结论**：GPU 前向 kernel 已从约 21 ms 降到约 **4.9–5.6 ms/视图**，比 8 线程 CPU forward（约 8.2 ms）快约 **1.5–1.7×**，精度保持在同一 float 舍入量级。探针单次完整路径仍是 kernel 6.95 ms + 上传 2.1 ms + 回读 0.3 ms + CPU 切瓦片 7.8 ms；要拿到全部收益必须把 projection/tile binning/sort 和数据驻留迁到 GPU。即使如此，前向单视图约 5 ms 已占满 1000 pair（2000 views）的 10 秒预算，后续仍需继续压前向/反向，或引入 FP16/预算调整；完整反向与整链尚未实现。
+
+## 14. Vulkan 完整训练后端初稿与交接（2026-12-29）
+
+### 14.1 已实现
+
+- 在 `instantgs/vk_igs/igs_train.comp` 增加 14 个 compute kernel，把投影、8×8 tile 计数/填充/深度排序、前向、L1/L2+DSSIM 损失、反向、按高斯梯度归并和 FP32 Adam 放到 GPU。
+- `igs_vk_trainer.h` 用 11 个 storage buffer 完成整链；每对视角结束后 Adam，密度控制仍按事件在段边界回读 `GaussGpu[]` 到 CPU 执行 `densifyAndPrune()` 再上传，保持 SH1、pair、完整 clone/split/prune/opacity reset 与 1000 步语义。
+- 同一 GLSL 源按宏编译为 14 个 SPIR-V 模块；独立前向探针保留作回归保护。
+- 训练后自动做同状态单步 CPU/GPU 对照（MSE、final、lossGrad、PParam、m/v），并支持 Vulkan timestamp 分内核 profiling。诊断字段写入 `[IGS_RESULT]` 的 `vkStep*`、`vkProf*`、`vkTrain*`。
+
+### 14.2 当前实测与状态（初稿，不是最终交付）
+
+- 已修复 `reduce_mse` 误写 `work[9+index]` 覆盖前向第 9/10 像素的问题，改为 `work[9*kMaxN+index]` 后单步 MSE 对齐：CPU `0.00294385` vs GPU `0.00294382`。
+- QP100（临时段长 2 步、52 段）GPU 路径完成、无 overflow 和回退：`chainMs 14.5–14.9 s`，`vkTrainSegGpuMs 11.6–11.9 s`，`evalPsnr 25.65 dB`。还没有同版本 CPU QP100 对照，不能把这版作为质量结论。
+- 最近一次分内核耗时（同一 pair 的两视角合计，Adam 为一次）：project 9.40、bin_count 0.98、prefix 1.59、bin_fill 1.49、sort 9.76、forward 7.30、loss_base 0.58、ssim1 1.17、ssim2 3.11、reduce_mse 0.95、backward 52.56、reduce_params 9.30、adam 11.24 ms；合计约 108 ms/步，离 10 秒仍有数量级差距。
+- 尚未通过精度门：单步 MSE 已对齐，但 PParam/m/v 仍出现局部大偏差（`vkStepMaxMomentDiff ≈ 2.6e5`），且完整前端相对 CPU 的 `vkFwdMaxDiff ≈ 0.002`（独立前向探针仍为 6.6e-7）。当前源码已加入 CPU 同口径 4096 项半径查表，并在校验日志中拆分 `vkStepFwdMaxDiff`、`vkStepLossMaxDiff`、`vkStepPPDpMax/Dcolor/Dsh/Misc`，需先上机确认能定位到哪一段。
+- 曾将 100 步（2700 次 dispatch）放在单个 command buffer，约 7 秒后触发 Maleoon 955 看门狗并返回 `VK_ERROR_DEVICE_LOST (-4)`；当前临时按 2 步分段，后续需在速度优化后调大段长但保持单段安全。
+
+### 14.3 交接材料
+
+- 完整交接文档：[HANDOFF_INSTANTGS_K9050_GPU.md](HANDOFF_INSTANTGS_K9050_GPU.md)，包含软件版本、构建安装回放命令、数据结构、当前 bug 定位顺序、性能优化优先级、精度门和逐步 commit/证据保存规范。
+- 代码基线提交：`b13fd6c7 instantgs: Vulkan compute 训练后端初稿与诊断`。
