@@ -78,8 +78,17 @@ def main():
     ap.add_argument("--patch-only", action="store_true", help="跳过合并，只对已存在的 --out 清标记")
     ap.add_argument("parts", nargs="*")
     a = ap.parse_args()
-    zip_bin = os.environ.get("ZIP_BIN", "/data/00950754/envs/zipenv/bin/zip")
-    if not a.patch_only and os.path.isfile(zip_bin) and a.parts:
+    zip_bin = os.environ.get("ZIP_BIN", "")
+    if not zip_bin:
+        # 默认从 <account_root>/envs/zipenv/bin/zip 找（out 在 <root>/datasets/wildrgbd/parts/ 下）
+        root4 = os.path.dirname(os.path.abspath(a.out))
+        for _ in range(3):
+            root4 = os.path.dirname(root4)
+        for cand in (os.path.join(root4, "envs/zipenv/bin/zip"), shutil.which("zip") or ""):
+            if cand and os.path.isfile(cand):
+                zip_bin = cand
+                break
+    if not a.patch_only and zip_bin and os.path.isfile(zip_bin) and a.parts:
         # zip 自己按 .z01…zNN 读取同目录的分卷；--out 必须是另一个文件名
         last = [p for p in a.parts if p.endswith(".zip")]
         if last:

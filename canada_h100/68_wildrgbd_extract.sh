@@ -18,14 +18,19 @@ set -uo pipefail
 ROOT="${WR_ROOT:-/data/sata/00950754/datasets/wildrgbd}"
 PARTS="$ROOT/parts"; OUT="$ROOT/data"; LOGD="$ROOT/logs"
 mkdir -p "$OUT" "$LOGD"
+# zip/unzip 从 <account_root>/envs/zipenv/bin 找（ROOT=<root>/datasets/wildrgbd，往上 4 层）
+BASE4="$(cd "$ROOT/../../../.." 2>/dev/null && pwd)"
+export ZIP_BIN="${ZIP_BIN:-$BASE4/envs/zipenv/bin/zip}"
+UNZIP_BIN="${UNZIP_BIN:-$BASE4/envs/zipenv/bin/unzip}"
 log() { echo "[$(date '+%F %T')] $*"; }
+log "zip=$ZIP_BIN  unzip=$UNZIP_BIN"
 cd "$PARTS" || { echo "❌ 缺 $PARTS"; exit 2; }
 
 # 类别 = 去掉 .zNN/.zip 后缀的文件名集合
 cats=$(ls | sed -E 's/\.(z[0-9]+|zip)$//' | sort -u)
 [ $# -gt 0 ] && cats="$*"
 for cat in $cats; do
-  if [ -d "$OUT/$cat/scenes" ]; then log "skip $cat（已解压）"; continue; fi
+  if [ -d "$OUT/$cat/scenes" ] || [ -d "$OUT/$cat/$cat/scenes" ]; then log "skip $cat（已解压）"; continue; fi
   # 分卷齐不齐：必须有 .zip，且 zNN 从 01 连续
   [ -f "$cat.zip" ] || { log "⏳ $cat：分卷未下齐（缺 $cat.zip），跳过"; continue; }
   parts=$(ls "$cat".z[0-9][0-9] "$cat".zip 2>/dev/null | sort)
@@ -40,7 +45,6 @@ for cat in $cats; do
       || { log "❌ 合并失败 $cat（合并文件保留，修好后 --patch-only 重试，不再重拼）"; continue; }
   fi
   t0=$(date +%s)
-  UNZIP_BIN="${UNZIP_BIN:-/data/00950754/envs/zipenv/bin/unzip}"
   if [ -x "$UNZIP_BIN" ]; then
     # 有真 unzip 就用它（zip -s 0 产物 + unzip 是官方组合；python zipfile 兜底见下）
     ionice -c2 -n6 "$UNZIP_BIN" -q -o "$cat-full.zip" -d "$OUT/$cat" && [ -d "$OUT/$cat/scenes" ] && echo "  unzip ok" || { echo "  unzip FAILED"; false; }

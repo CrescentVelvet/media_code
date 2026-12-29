@@ -18,22 +18,23 @@ DL68="${REPO_DIR:-$(dirname "$SCRIPT_DIR")}/canada_h100/68_wildrgbd_extract.sh"
 WR_WORKERS="${WR_WORKERS:-4}"
 cmd="${1:-run}"
 
-pending() {  # 有分卷、且还没解压出 scenes 的类别
+done_cat() { [ -d "$OUT/$1/scenes" ] || [ -d "$OUT/$1/$1/scenes" ]; }
+pending() {  # 有分卷、且还没解压出 scenes 的类别（兼容 <cat>/scenes 与 <cat>/<cat>/scenes 两种布局）
     for f in "$PARTS"/*.zip; do
         [ -f "$f" ] || continue
         c="$(basename "$f" .zip)"
         case "$c" in *-full) continue ;; esac   # <cat>-full.zip 是 68 号的中间合并文件，不是类别
-        [ -d "$OUT/$c/$c/scenes" ] || echo "$c"
+        done_cat "$c" || echo "$c"
     done | sort
 }
 
 if [ "$cmd" = "status" ]; then
     running=0
     for p in $(pgrep -f "[6]8_wildrgbd_extract.sh" || true); do [ "$(cut -c1-4 "/proc/$p/comm" 2>/dev/null)" = "bash" ] && running=$((running + 1)); done
-    done_n=$(ls -d "$OUT"/*/*/scenes 2>/dev/null | wc -l)
-    echo "🔍 [17] WildRGB-D 解压  worker 进程：$running   已解压类别：$done_n   分卷剩余：$(ls "$PARTS" 2>/dev/null | wc -l) 个文件（$(du -sh "$PARTS" 2>/dev/null | cut -f1)）"
+    done_n=0; for d in "$OUT"/*/; do [ -d "$d" ] && done_cat "$(basename "$d")" && done_n=$((done_n + 1)); done
+    echo "🔍 [17] WildRGB-D 解压  worker 进程：$running   已解压类别：$done_n   分卷文件：$(ls "$PARTS" 2>/dev/null | wc -l) 个"
     echo "   待解压：$(pending | tr '\n' ' ')"
-    echo "   产物：$OUT（$(du -sh "$OUT" 2>/dev/null | cut -f1)）；日志：$LOGD/extract_w*.log"
+    echo "   产物：$OUT；日志：$LOGD/extract_w*.log"
     for f in "$LOGD"/extract_w*.log; do [ -f "$f" ] && echo "   $(basename "$f"): $(grep -E '✅|❌|⏳' "$f" | tail -1 | cut -c1-90)"; done
     exit 0
 fi
@@ -72,10 +73,16 @@ fi
 mapfile -t cats < <(pending)
 [ ${#cats[@]} -gt 0 ] || { echo "✅ 没有待解压类别"; exit 0; }
 n=${#cats[@]}; [ "$WR_WORKERS" -gt "$n" ] && WR_WORKERS=$n
-echo "🚀 [17] WildRGB-D 解压 $n 类 → $OUT，$WR_WORKERS 个 worker（每类成功后删分卷，KEEP_PARTS=${KEEP_PARTS:-0}）"
+ZIPENV="${ZIPENV:-$SHARE_ROOT/envs/zipenv/bin}"
+if [ -x "$ZIPENV/zip" ] && [ -x "$ZIPENV/unzip" ]; then
+    export ZIP_BIN="${ZIP_BIN:-$ZIPENV/zip}" UNZIP_BIN="${UNZIP_BIN:-$ZIPENV/unzip}"
+else
+    warn "未找到 $ZIPENV/{zip,unzip}；68 号会退回 python 拼接（分卷会 CRC 全失败）"
+fi
+echo "🚀 [17] WildRGB-D 解压 $n 类 → $OUT，$WR_WORKERS 个 worker（每类成功后删分卷，KEEP_PARTS=${KEEP_PARTS:-0}，zip=${ZIP_BIN:-none}）"
 for ((w = 0; w < WR_WORKERS; w++)); do
     mine=(); for ((i = w; i < n; i += WR_WORKERS)); do mine+=("${cats[$i]}"); done
     log="$LOGD/extract_w$w.log"
-    WR_ROOT="$WR_ROOT" KEEP_PARTS="${KEEP_PARTS:-0}" nohup bash "$DL68" "${mine[@]}" >> "$log" 2>&1 &
+    WR_ROOT="$WR_ROOT" KEEP_PARTS="${KEEP_PARTS:-0}" nohup bash "$DL68" "${mine[@]}" >> "$log" 2>&1 < /dev/null &
     echo "  ▶ worker $w pid $!  类别 ${#mine[@]}：${mine[*]:0:6}…"
 done
