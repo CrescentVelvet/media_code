@@ -15,7 +15,7 @@
 | 落地形态 | Kirin 9050 NPU 已跑通 | 纯手写 CUDA kernel，x86 Linux |
 
 所以它**不解决** FineSplat 的痛点（10 视角稀疏、端侧算力），也走不了 Kirin 路线。
-端侧可行性、工作量与耗时量级的评估见 [ONDEVICE_FEASIBILITY.md](ONDEVICE_FEASIBILITY.md)（2026-12-29）。
+端侧可行性、工作量与耗时量级的评估见 [ONDEVICE_FEASIBILITY.md](ONDEVICE_FEASIBILITY.md)（2026-12-29），Kirin 9050 手机端实现与实测见 [APP_CHANGES_k9050.md](APP_CHANGES_k9050.md)。
 它的真实价值：COLMAP 之后**秒级**出高斯（原版 3DGS 几十分钟）。适合当快速基线，或
 放在数字人链路里替代"原版 3DGS 慢速优化"这一环。
 

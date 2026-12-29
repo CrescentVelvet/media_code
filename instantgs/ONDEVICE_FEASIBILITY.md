@@ -109,3 +109,11 @@ done
 B005 在 finesplat 环境中运行。A 组直接用归档 fp32 下的 10 视角 NPZ；B 组用 `finesplat/139_eval_b005_views_res.py`，传 `inner/train.bin`、`inner/train.json`、`--eval-res 496`、全部 10 张和 B005 step 20000 权重。将各 NPZ 传给 `17b_score_phone_b005.py --scene "$out/inner" --npz "$out/inner_fp32/r768_v0-1-2-3-4-5-6-7-8-9.npz" --out "$out/inner_b005_768"`。手机 PLY 由 110 号直接使用 jar 目录、gt.bin、19 视角、496² 评测。
 
 实测归档 `~/output/instantgs_results/mobile_1229/`，共 332 组主运行的 `budget.json` 和 `mobile_summary.csv`，另有 `recheck/` 复跑、`*b005*/psnr.json` 及 `139.log`。原始采集不入库。
+
+## 5. 2026-12-29 手机端实现补充
+
+本轮已在 Kirin 9050 现有 HarmonyOS 应用中接入 InstantGS Lite 实验入口，保留 B005 原链路。端侧实现、散点排障、角范围视角约束、耗时和查看器帧率的实测记录见 [APP_CHANGES_k9050.md](APP_CHANGES_k9050.md)。
+
+- 重建核心在 30 视角 / 336² / SH0 配置下，30 段采集核心耗时约 5.1–5.7 s，回放墙钟 5.6–6.1 s，输出 5.9–6.2 万高斯。这里不是冷启动从采集到首帧的统一口径。
+- 查看器修复了 InstantGS 拖动时 `σ×0.7` 导致覆盖面积降到 49% 的问题，改为稳定 `σ×1.10`，62K 点模拟拖动约 108–115 FPS。
+- 视角约束使用 `gs_view_constraint.h` 的鲁棒最小二乘汇聚中心与 yaw/pitch 凸包内缩（0.88 / 0.80），查看时可在角度窗口内自由转向，不是在拍摄轨迹上锁死。
