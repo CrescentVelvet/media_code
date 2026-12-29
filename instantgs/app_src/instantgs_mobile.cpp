@@ -696,23 +696,24 @@ struct Trainer {
         for (int k=0;k<visible;++k) {
             const Projected &p=proj[order[k]];
             IgsProjGpu g{};
-            g.u=p.u; g.v=p.v; g.z=p.z; g.invVar=p.invVar;
-            g.scaleFrac=p.scaleFrac; g.alpha=p.alpha;
-            g.x0=p.x0; g.x1=p.x1; g.y0=p.y0; g.y1=p.y1;
+            g.u=p.u; g.v=p.v; g.invVar=p.invVar; g.alpha=p.alpha;
             g.colorR=p.color.x; g.colorG=p.color.y; g.colorB=p.color.z;
+            const float var=1.f/std::max(1e-12f,p.invVar);
+            g.wide=(RadiusFactorForAlpha(p.alpha)*std::sqrt(var)>16.f)?1.f:0.f;
+            g.x0=p.x0; g.x1=p.x1; g.y0=p.y0; g.y1=p.y1;
             pv[k]=g;
         }
-        constexpr int kTile=8;
-        const int tilesX=(width+kTile-1)/kTile;
-        const int tilesY=(height+kTile-1)/kTile;
+        constexpr int kTileW=8, kTileH=8;
+        const int tilesX=(width+kTileW-1)/kTileW;
+        const int tilesY=(height+kTileH-1)/kTileH;
         const int numTiles=tilesX*tilesY;
         std::vector<std::vector<uint32_t>> lists(numTiles);
         uint32_t maxCount=0;
         for (int k=0;k<visible;++k) {
             const IgsProjGpu &g=pv[k];
             if (g.x1<=g.x0 || g.y1<=g.y0) continue;
-            const int tx0=std::max(0,g.x0/kTile), tx1=std::min(tilesX-1,(g.x1-1)/kTile);
-            const int ty0=std::max(0,g.y0/kTile), ty1=std::min(tilesY-1,(g.y1-1)/kTile);
+            const int tx0=std::max(0,g.x0/kTileW), tx1=std::min(tilesX-1,(g.x1-1)/kTileW);
+            const int ty0=std::max(0,g.y0/kTileH), ty1=std::min(tilesY-1,(g.y1-1)/kTileH);
             for (int ty=ty0;ty<=ty1;++ty)
                 for (int tx=tx0;tx<=tx1;++tx) lists[ty*tilesX+tx].push_back(uint32_t(k));
         }
@@ -733,7 +734,7 @@ struct Trainer {
         if (!runner.Run(pv,ids,meta,width,height,tilesX,tilesY,out,tm,err)) return false;
         uploadMs=tm.uploadMs; gpuMs=tm.gpuMs; readbackMs=tm.readbackMs;
         IgsVkForward::Timings tw;
-        constexpr uint32_t kWarmBatch=16u;
+        constexpr uint32_t kWarmBatch=64u;
         if (!runner.Run(pv,ids,meta,width,height,tilesX,tilesY,out,tw,err,kWarmBatch)) return false;
         warmGpuMs=tw.gpuMs;
         double maxd=0.0, sumd=0.0;

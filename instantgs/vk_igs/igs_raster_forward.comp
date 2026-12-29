@@ -3,10 +3,10 @@
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 struct ProjGpu {
-    vec4 uvzInv;       // u, v, z, invVar
-    vec4 scaleAlpha;   // scaleFrac, alpha, pad, pad
-    ivec4 bbox;        // x0, x1, y0, y1
-    vec4 color;        // r, g, b, pad
+    vec4 uvIa;      // u, v, invVar, alpha
+    vec4 rgbWide;   // r, g, b, bbox_capped
+    ivec4 bbox;     // x0, x1, y0, y1
+    vec4 pad;
 };
 
 layout(std430, set = 0, binding = 0) readonly buffer ProjBuf { ProjGpu proj[]; };
@@ -22,14 +22,6 @@ layout(push_constant) uniform Push {
 } pc;
 
 const uint kTile = 8u;
-const uint kChunk = 128u;
-shared vec4 sUVIA[kChunk];
-shared vec4 sRGB[kChunk];
-shared uvec2 sBBox[kChunk];
-
-float fastExpNegHalf(float d2) {
-    return exp(-0.5 * d2);
-}
 
 void main() {
     const uint tileX = gl_WorkGroupID.x;
@@ -38,58 +30,35 @@ void main() {
     const uvec2 meta = tileMeta[tile];
     const uint count = meta.y;
 
-    const uint px = tileX * kTile + gl_LocalInvocationID.x;
-    const uint py = tileY * kTile + gl_LocalInvocationID.y;
-    const bool inImage = (px < pc.width && py < pc.height);
-    bool alive = inImage;
+    const int px = int(tileX * kTile + gl_LocalInvocationID.x);
+    const int py = int(tileY * kTile + gl_LocalInvocationID.y);
+    if (px >= int(pc.width) || py >= int(pc.height)) return;
 
-    vec3 rgb = vec3(0.0);
-    float trans = 1.0;
     const float fx = float(px) + 0.5;
     const float fy = float(py) + 0.5;
+    vec3 rgb = vec3(0.0);
+    float trans = 1.0;
 
-    for (uint base = 0u; base < count; base += kChunk) {
-        const uint chunk = min(kChunk, count - base);
-        for (uint i = gl_LocalInvocationIndex; i < chunk; i += 64u) {
-            const uint k = tileIds[meta.x + base + i];
-            const ProjGpu g = proj[k];
-            sUVIA[i] = vec4(g.uvzInv.x, g.uvzInv.y, g.uvzInv.w, g.scaleAlpha.y);
-            sRGB[i] = g.color;
-            sBBox[i] = uvec2(uint(g.bbox.x) | (uint(g.bbox.y) << 16),
-                             uint(g.bbox.z) | (uint(g.bbox.w) << 16));
+    for (uint i = 0u; i < count; ++i) {
+        const uint k = tileIds[meta.x + i];
+        const vec4 uv = proj[k].uvIa;
+        const vec4 rw = proj[k].rgbWide;
+        bool inside = true;
+        if (rw.w > 0.5) {
+            const ivec4 bb = proj[k].bbox;
+            inside = (px >= bb.x && px < bb.y && py >= bb.z && py < bb.w);
         }
-        barrier();
-
-        if (alive) {
-            for (uint i = 0u; i < chunk; ++i) {
-                const uvec2 bx = sBBox[i];
-                const int x0 = int(bx.x & 0xffffu);
-                const int x1 = int(bx.x >> 16);
-                const int y0 = int(bx.y & 0xffffu);
-                const int y1 = int(bx.y >> 16);
-                if (int(px) < x0 || int(px) >= x1 || int(py) < y0 || int(py) >= y1) continue;
-
-                const vec4 uvia = sUVIA[i];
-                const float dx = fx - uvia.x;
-                const float dy = fy - uvia.y;
-                const float d2 = (dx * dx + dy * dy) * uvia.z;
-                if (d2 > 10.0) continue;
-                const float kernel = fastExpNegHalf(d2);
-                const float alpha = uvia.w * kernel;
-                if (alpha < 0.003) continue;
-                const float w = alpha * trans;
-                rgb += sRGB[i].rgb * w;
-                trans *= (1.0 - alpha);
-                if (trans < 0.002) {
-                    alive = false;
-                    break;
-                }
-            }
-        }
-        barrier();
+        const float dx = fx - uv.x;
+        const float dy = fy - uv.y;
+        const float d2 = (dx * dx + dy * dy) * uv.z;
+        const float kernel = exp2(-0.7213475204444817 * d2);
+        const float alpha = uv.w * kernel;
+        const bool valid = inside && (d2 <= 10.0) && (alpha >= 0.003) && (trans >= 0.002);
+        const float a = valid ? alpha : 0.0;
+        const float w = a * trans;
+        rgb += rw.rgb * w;
+        trans *= (1.0 - a);
     }
 
-    if (inImage) {
-        outImg[py * pc.width + px] = vec4(rgb, trans);
-    }
+    outImg[uint(py) * pc.width + uint(px)] = vec4(rgb, trans);
 }

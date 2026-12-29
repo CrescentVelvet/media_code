@@ -483,11 +483,12 @@ Kirin 9050，同一训练后视图：
 - 把 6 阶多项式 `exp` 换成 GLSL 内建 `exp` 只把稳态从约 23 ms 降到 21 ms（约 8%），`exp` 不是主要瓶颈。
 - 一次连续多轮压测后的批量 128 测试中，CPU 训练链被热降频到 132 s（各 CPU 段约慢 8×），同次 GPU batch=128 仍约 21.1 ms/次；未出现驱动崩溃。CPU 与 GPU 的热状态需要在后续基准中分别记录。
 
-**结论：当前 tile rasterizer 的 GPU 前向约 21 ms/视图，是 8 线程 CPU forward（约 8.2 ms）的约 2.5 倍，直接照搬到 Vulkan 不能达成 10 秒目标。** 1000 pair = 2000 views，若要在 10 s 内完成，包含投影、排序、前向、损失、反向、Adam 在内的总 GPU 时间必须压到约 5 ms/视图；目前单前向就超过 20 ms，差距明显。
+**结论：当前 tile rasterizer 的 GPU 前向约 21 ms/视图，是 8 线程 CPU forward（约 8.2 ms）的约 2.5 倍，直接照搬到 Vulkan 不能达成 10 秒目标。**（这是首轮 shared+branchy 版本的结果；第二轮优化已将稳态降到 4.9–5.6 ms/视图，见 §13.6。） 1000 pair = 2000 views，若要在 10 s 内完成，包含投影、排序、前向、损失、反向、Adam 在内的总 GPU 时间必须压到约 5 ms/视图；目前单前向就超过 20 ms，差距明显。
 
 ### 13.4 下一步验证门
 
 1. **先优化单前向 kernel 到 <3–4 ms/视图**：候选做法包括每线程处理 2×2 或 1×4 像素块复用 shared 参数、4×4 子瓦片/warp 协作、去掉冗余 bbox 分支、把 `ProjGpu` 压到 32B 紧凑布局、GPU 内完成 binning/sort 并减少 shared barrier。
+   - 2026-12-29 第二轮已完成 branchless、无 shared 缓存、紧凑热字段、仅大高斯 bbox 检查与 exp2（见 §13.6），单前向约 4.9–5.6 ms；下一步优先把 binning/sort 前移 GPU 并做反向后端。
 2. **独立 GPU backward 微基准**：沿用 tile 列表，反向按 tile-entry 写 per-entry 梯度缓冲，再用每个高斯记录的 slot 列表做无原子归并（确定性好，避免 float 原子加竞争）；若改用 `atomicAdd`，先实测 Maleoon 955 上 float atomicAdd 吞吐与确定性，再决定是否采用。
 3. **整链融合与决策门**：同一 view 的 project→bin→sort→forward→loss→DSSIM→backward 放进一个 command buffer，Adam 与密度控制按步/事件提交。如果优化后的 GPU 前向+反向合计不能稳定低于约 4–5 ms/视图，则单靠“CPU 迁 GPU”无法同时守住 1000 步、完整密度控制和 10 秒，需要同步重新评估高斯规模/步数/近似策略。
 
@@ -506,3 +507,27 @@ pwsh C:\code\media_code\instantgs\vk_igs\build_shaders.ps1 `
 ```
 
 `[IGS_RESULT]` 中查看 `vkProbeOk`、`vkProbeMaxDiff`、`vkProbeGpuMs`、`vkProbeWarmGpuMs`、`vkProbeUploadMs`、`vkProbeReadbackMs`、`vkProbeBuildMs`、`vkProbeTiles`、`vkProbeEntries`、`vkProbeMaxTileCount`。
+### 13.6 第二轮 GPU 前向优化：21.3 → 4.9–5.6 ms/视图
+
+第一轮后继续做 A/B，同一 250 步训练后视图、同一 Maleoon 955：
+
+| 版本 | 线程 / 瓦片 | 稳态 GPU 时间 | 与 CPU maxDiff | 备注 |
+|---|---:|---:|---:|---|
+| 初版 8×8 + shared + branchy | 64 线程 / 8×8 | 21.1–21.3 ms | 6.6e-7 | 首轮基线 |
+| 16×16 + 2×2/线程 + shared | 64 线程 / 16×16 | 26.5 ms | 6.6e-7 | 2×2 减少线程数，GPU 更慢 |
+| 8×4 + shared + branchy | 32 线程 / 8×4 | 34.0 ms | 6.6e-7 | 单 warp 小 block 明显退化 |
+| 8×8 + split-K4 + shared | 256 线程 / 8×8 | 17.0–17.7 ms | 3.4e-3 | 线程数增加有效，但提前终止粒度变粗，精度变差 |
+| 8×8 + branchless + shared | 64 线程 / 8×8 | 15.9 ms | 6.6e-7 | 去分支发散，提速约 25% |
+| 8×8 + branchless + 无 shared | 64 线程 / 8×8 | 7.22 ms | 1e-4 | 去掉 shared/barrier，全局缓存广播直接读 |
+| + 紧凑 32B 热字段 + 仅大高斯 bbox + exp2 | 64 线程 / 8×8 | **4.92 / 4.95 / 5.59 ms** | **6.6e-7** | 最终保留版本 |
+| split-K2 + branchless + 无 shared | 128 线程 / 8×8 | 6.99 ms | 3.4e-3 | 更慢且精度变差，放弃 |
+
+最终版本实现（`instantgs/vk_igs/igs_raster_forward.comp`）：
+
+- 8×8 瓦片、64 线程、每线程 1 像素，完全 branchless：用 `valid` mask 控制 `a`，避免 warp 内 `continue/break` 分支发散。
+- 不做 shared memory 分块与 barrier：所有线程在同一高斯循环位置读取相同 `tileIds`/`proj[k]` 地址，走 global/L1 广播，比 shared+barrier 版本快约 2.2×。
+- `IgsProjGpu` 重新布局：前 32B 为热字段 `u/v/invVar/alpha`、`r/g/b/wide`，bbox 放在后 16B；只有 `wide=1`（投影半径超过 16 px、被 CPU bbox 截断）的大高斯才读取 bbox 并做矩形判断，其余只依赖 `d2<=10 && alpha>=0.003`。
+- `exp(-0.5*d2)` 改用 `exp2(-0.7213475204444817*d2)`。
+- 探针批量 64 次同输入 dispatch 去掉重复 barrier（仅测独立 kernel 吞吐；真实训练中相互依赖的 kernel 仍要 barrier）：4.92 / 4.95 / 5.59 ms/视图，复测 maxDiff 6.56e-7、meanDiff 6.82e-8。
+
+**边界与结论**：GPU 前向 kernel 已从约 21 ms 降到约 **4.9–5.6 ms/视图**，比 8 线程 CPU forward（约 8.2 ms）快约 **1.5–1.7×**，精度保持在同一 float 舍入量级。探针单次完整路径仍是 kernel 6.95 ms + 上传 2.1 ms + 回读 0.3 ms + CPU 切瓦片 7.8 ms；要拿到全部收益必须把 projection/tile binning/sort 和数据驻留迁到 GPU。即使如此，前向单视图约 5 ms 已占满 1000 pair（2000 views）的 10 秒预算，后续仍需继续压前向/反向，或引入 FP16/预算调整；完整反向与整链尚未实现。

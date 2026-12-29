@@ -13,10 +13,10 @@
 namespace loopgs::igs {
 
 struct alignas(16) IgsProjGpu {
-    float u, v, z, invVar;
-    float scaleFrac, alpha, pad0, pad1;
+    float u, v, invVar, alpha;
+    float colorR, colorG, colorB, wide;
     int32_t x0, x1, y0, y1;
-    float colorR, colorG, colorB, pad2;
+    float pad0, pad1, pad2, pad3;
 };
 static_assert(sizeof(IgsProjGpu) == 64, "IgsProjGpu must match GLSL std430 layout");
 
@@ -257,15 +257,6 @@ public:
         vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pl_, 0, 1, &desc_set_, 0, nullptr);
         for (uint32_t rep = 0; rep < repeats; ++rep) {
             vkCmdDispatch(cmd_, static_cast<uint32_t>(tiles_x), static_cast<uint32_t>(tiles_y), 1u);
-            if (rep + 1u < repeats) {
-                VkMemoryBarrier cb{};
-                cb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-                cb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-                cb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-                vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &cb,
-                                     0, nullptr, 0, nullptr);
-            }
         }
         VkMemoryBarrier mb{};
         mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
