@@ -16,6 +16,7 @@ import json
 import math
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -663,6 +664,9 @@ def _as_meta_fields(meta: dict, n_gaussians: int, device: torch.device):
     return means.to(torch.float32), conics.to(torch.float32), opac.to(torch.float32), ids, offs
 
 
+_TILE_FILTER_LOGGED = [False]
+
+
 def tile_visible_contributions(
     means2d: torch.Tensor,
     conics: torch.Tensor,
@@ -677,6 +681,7 @@ def tile_visible_contributions(
     tile_size: int = TILE_SIZE,
     return_by_gauss: bool = False,
     tile_chunk_cap: int = 2_000_000,
+    pixel_mask: torch.Tensor | None = None,
 ):
     """按 gsplat tile 序列与真实 alpha 合成计算可见前方贡献 F 和 A。
 
@@ -700,6 +705,17 @@ def tile_visible_contributions(
     ends = torch.cat([starts[1:], torch.tensor([flatten_ids.numel()], device=dev, dtype=torch.long)])
     lens = ends - starts
     nonempty = torch.nonzero(lens > 0, as_tuple=False).reshape(-1)
+    if pixel_mask is not None:
+        # 只算被 mask 命中的 tile：调用方只读 Fm[mask]，tile 之间互不影响，
+        # 未算的像素保持 0，与全图算完再取 mask 逐位一致（省掉 90%+ tile 循环）。
+        mm = pixel_mask.to(dev).bool().contiguous()
+        ph, pw = th * tile_size, tw * tile_size
+        if tuple(mm.shape[-2:]) != (ph, pw):
+            pad = torch.zeros(ph, pw, device=dev, dtype=torch.bool)
+            pad[:H, :W] = mm
+            mm = pad
+        hit = mm.reshape(th, tile_size, tw, tile_size).any(dim=(1, 3)).reshape(-1)
+        nonempty = nonempty[hit[nonempty]]
     f_flat = torch.zeros(H * W, device=dev, dtype=torch.float32)
     a_flat = torch.zeros_like(f_flat)
     by = torch.zeros(N, device=dev, dtype=torch.float32) if return_by_gauss else None
@@ -712,6 +728,10 @@ def tile_visible_contributions(
     P = tile_size * tile_size
     max_len_all = int(lens[nonempty].max().item())
     per_chunk = max(1, min(32, int(tile_chunk_cap) // max(1, P * max_len_all)))
+    if pixel_mask is not None and not _TILE_FILTER_LOGGED[0]:
+        _TILE_FILTER_LOGGED[0] = True
+        print(f"🔍 face-tile 过滤: tiles={int(nonempty.numel())}/{int(lens.numel())} "
+              f"Kmax={max_len_all} per_chunk={per_chunk}", flush=True)
     for bi in range(0, int(nonempty.numel()), per_chunk):
         tids = nonempty[bi:bi + per_chunk]
         st = starts[tids]
@@ -767,12 +787,13 @@ def tile_visible_contributions(
 def visible_front_from_meta(meta: dict, n_gaussians: int, gauss_dist: torch.Tensor,
                             gt_depth: torch.Tensor, tau: torch.Tensor,
                             image_size: tuple[int, int], soft: bool = False,
-                            return_by_gauss: bool = False):
+                            return_by_gauss: bool = False,
+                            pixel_mask: torch.Tensor | None = None):
     means, conics, opac, ids, offs = _as_meta_fields(meta, n_gaussians, gt_depth.device)
     return tile_visible_contributions(
         means, conics, opac, ids, offs, gauss_dist, gt_depth, tau,
         image_size, soft=soft, tile_size=int(meta.get("tile_size", TILE_SIZE)),
-        return_by_gauss=return_by_gauss,
+        return_by_gauss=return_by_gauss, pixel_mask=pixel_mask,
     )
 
 
@@ -923,11 +944,11 @@ def geometry_loss_terms(model: nn.Module, g: Any, cameras: Any, sample: dict[str
                     continue
                 dirs = g.xyz[0] - c2w_t[t, :3, 3][None, :]
                 gd = dirs.norm(dim=-1)
+                m = face_gt[t]
                 Fm, Am, _ = visible_front_from_meta(
                     metas[t], int(g.xyz.shape[1]), gd, d_gt[t], tau[t], (h, w),
-                    soft=True, return_by_gauss=False,
+                    soft=True, return_by_gauss=False, pixel_mask=m,
                 )
-                m = face_gt[t]
                 vals.append(Fm[m].mean())
                 n_front_pix += int(m.sum().item())
             if vals:
@@ -999,18 +1020,29 @@ def calibrate_loss_coefficients(model: nn.Module, samples: Sequence[dict[str, An
         dpt_params = [p for p in model.dpt_head.parameters() if p.requires_grad]
     rows = []
     for i, sample in enumerate(samples):
+        t_start = time.time()
         set_a4_train_modes(model, True)
         model.zero_grad(set_to_none=True)
         inp = {"image": sample["input_image"], "fxfycxcy": sample["input_fxfycxcy"], "c2w": sample["input_c2w"]}
         tgt = {"fxfycxcy": sample.get("target_fxfycxcy", sample["input_fxfycxcy"][:, :2]),
                "c2w": sample.get("target_c2w", sample["input_c2w"][:, :2])}
         g, cams, _ = a4_forward(model, inp, tgt, amp=False, train_modes=True)
+        t_fwd = time.time()
         terms = geometry_loss_terms(model, g, cams, sample, coefficients=None, step=None)
+        t_terms = time.time()
         raw = terms["raw"]
         n_in = grad_norm_autograd(raw["input_distance"] * INPUT_DIST_WEIGHT, dpt_params)
+        t_gin = time.time()
         n_depth = grad_norm_autograd(raw["target_depth"], dpt_params) if terms["stats"]["has_targets"] else 0.0
+        t_gdepth = time.time()
         n_cov = grad_norm_autograd(raw["target_coverage"], dpt_params) if terms["stats"]["has_targets"] else 0.0
+        t_gcov = time.time()
         n_front = grad_norm_autograd(raw["face_front"], dpt_params) if terms["stats"]["n_front_pix"] > 0 else 0.0
+        t_gfront = time.time()
+        print(f"⏱ calibrate[{terms['stats']['source']}] fwd={t_fwd - t_start:.1f}s "
+              f"terms={t_terms - t_fwd:.1f}s g_in={t_gin - t_terms:.1f}s "
+              f"g_depth={t_gdepth - t_gin:.1f}s g_cov={t_gcov - t_gdepth:.1f}s "
+              f"g_front={t_gfront - t_gcov:.1f}s n_front_pix={terms['stats']['n_front_pix']}", flush=True)
         rows.append({"index": i, "source": terms["stats"]["source"], "input_norm": n_in,
                      "depth_norm": n_depth, "coverage_norm": n_cov, "front_norm": n_front,
                      "stats": terms["stats"]})

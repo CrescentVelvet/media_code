@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import datetime
 import hashlib
 import importlib
 import importlib.util
@@ -1941,7 +1942,9 @@ def _init_dist():
         if torch.cuda.is_available():
             torch.cuda.set_device(local)
             device = torch.device("cuda", local)
-            dist.init_process_group("nccl", device_id=device)
+            # 预检里标定（含 face_front 反传）比较重，默认 600 s watchdog 太紧。
+            dist.init_process_group("nccl", device_id=device,
+                                    timeout=datetime.timedelta(seconds=1800))
         else:
             device = torch.device("cpu")
             if "MASTER_ADDR" not in os.environ:
