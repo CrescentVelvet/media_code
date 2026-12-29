@@ -20,6 +20,7 @@ import importlib.util
 import json
 import math
 import os
+import pickle
 import random
 import sys
 import time
@@ -59,11 +60,46 @@ def fail(msg: str) -> None:
     raise RuntimeError(f"❌ {msg}")
 
 
+_GATHER_DEBUG_DONE = False
+
+
 def _gather_obj(obj: Any) -> list[Any]:
+    """等价 dist.all_gather_object，但显式校验各 rank 的载荷大小并打印首包。
+
+    torch 2.8 的 all_gather_object 若 size allgather 拿到错位/损坏的值，会直接拿它
+    resize_(>1EB) 报一条误导性的 CUDA OOM（pytorch#145965，里层什么也看不到）。
+    这里自己做「size allgather → 校验 → 数据 allgather」，出问题能直接看到 8 个 rank
+    的载荷字节数。
+    """
+    global _GATHER_DEBUG_DONE
     if not dist.is_initialized():
         return [obj]
-    out = [None] * dist.get_world_size()
-    dist.all_gather_object(out, obj)
+    world = dist.get_world_size()
+    if world == 1:
+        return [obj]
+    payload = pickle.dumps(obj, protocol=4)
+    if dist.get_backend() == "nccl":
+        device = torch.device("cuda", torch.cuda.current_device())
+    else:
+        device = torch.device("cpu")
+    local = torch.tensor([len(payload)], dtype=torch.long, device=device)
+    sizes = [torch.zeros(1, dtype=torch.long, device=device) for _ in range(world)]
+    dist.all_gather(sizes, local)
+    size_list = [int(t.item()) for t in sizes]
+    if any(n <= 0 or n > (16 << 20) for n in size_list):
+        raise RuntimeError(f"❌ _gather_obj 载荷大小异常（疑似 collective 错位）: {size_list}")
+    max_n = max(size_list)
+    send = torch.zeros(max_n, dtype=torch.uint8, device=device)
+    send[: len(payload)].copy_(torch.frombuffer(bytearray(payload), dtype=torch.uint8).to(device))
+    recv = [torch.zeros(max_n, dtype=torch.uint8, device=device) for _ in range(world)]
+    dist.all_gather(recv, send)
+    out = []
+    for i, n in enumerate(size_list):
+        raw = recv[i][:n].detach().cpu().numpy().tobytes()
+        out.append(pickle.loads(raw))
+    if not _GATHER_DEBUG_DONE:
+        _GATHER_DEBUG_DONE = True
+        log(f"🔍 _gather_obj 首包 rank={dist.get_rank()} sizes={size_list}")
     return out
 
 
@@ -1132,6 +1168,9 @@ def preflight_all(model, ref_a4, dataset: A4WindowDataset, cfg, base_state: dict
             model, [batch], dpt_params=[p for p in model.dpt_head.parameters() if p.requires_grad],
         )["rows"][0]
         cal_row["source"] = src
+    # rank 0..4 刚跑完标定（5..7 直接到这里），先对齐一次再进对象 allgather。
+    if dist.is_initialized():
+        dist.barrier()
     rows_all = _gather_obj(cal_row)
     flat_rows = [r for r in rows_all if r is not None]
     calibration = calibration_from_rows(flat_rows) if rank == 0 else None
