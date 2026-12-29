@@ -383,10 +383,10 @@ index dca9c5b..e2a271b 100644
              constexpr float kHullShrinkV = 0.80f;
 diff --git a/entry/src/main/cpp/instantgs_mobile.cpp b/entry/src/main/cpp/instantgs_mobile.cpp
 new file mode 100644
-index 0000000..ec2c1d9
+index 0000000..7c913b0
 --- /dev/null
 +++ b/entry/src/main/cpp/instantgs_mobile.cpp
-@@ -0,0 +1,760 @@
+@@ -0,0 +1,1022 @@
 +// Experimental mobile optimizer. Isotropic Gaussians, SH0, multiscale RGB loss.
 +// A band owns its pixels. It accumulates projected derivatives in a private
 +// list so the backward pass needs no floating-point atomics.
@@ -397,9 +397,18 @@ index 0000000..ec2c1d9
 +#include "gs_ar_capture.h"
 +#include <atomic>
 +#include <array>
++#include <cmath>
 +#include <cstdio>
 +#include <cstdint>
++#include <cstring>
 +#include <ctime>
++#if defined(__ARM_NEON) || defined(__aarch64__)
++#include <arm_neon.h>
++#define IGS_HAS_NEON 1
++#else
++#define IGS_HAS_NEON 0
++#endif
++#include <memory>
 +#include <mutex>
 +#include <numeric>
 +#include <random>
@@ -409,7 +418,7 @@ index 0000000..ec2c1d9
 +
 +namespace loopgs::igs {
 +namespace {
-+constexpr int W = Side, Band = 14, Threads = 6;
++constexpr int W = Side, Band = 14, Threads = 8;
 +std::mutex inputMutex;
 +Input pending;
 +std::atomic<bool> cancelled{false}, busy{false};
@@ -423,6 +432,8 @@ index 0000000..ec2c1d9
 +    V operator+(V v) const { return {x+v.x, y+v.y, z+v.z}; }
 +    V operator-(V v) const { return {x-v.x, y-v.y, z-v.z}; }
 +    V operator*(float s) const { return {x*s,y*s,z*s}; }
++    V operator*(V v) const { return {x*v.x,y*v.y,z*v.z}; }
++    V &operator+=(V v) { x+=v.x; y+=v.y; z+=v.z; return *this; }
 +    float dot(V v) const { return x*v.x+y*v.y+z*v.z; }
 +};
 +struct View {
@@ -553,16 +564,78 @@ index 0000000..ec2c1d9
 +inline void AddComp(V &v, int c, float x) {
 +    if (c == 0) v.x += x; else if (c == 1) v.y += x; else v.z += x;
 +}
-+inline float SsimWeight(int d) { return d == 0 ? kSsimEdge : kSsimSide; }
++inline void FinishSsim(float sx,float sy,float sxx,float syy,float sxy,
++                       float &mx,float &my,float &da,float &db,float &dc) {
++    float vx=std::max(0.f,sxx-sx*sx), vy=std::max(0.f,syy-sy*sy), vxy=sxy-sx*sy;
++    float A=2.f*sx*sy+kSsimC1, B=2.f*vxy+kSsimC2;
++    float C=sx*sx+sy*sy+kSsimC1, D=vx+vy+kSsimC2;
++    float invC=1.f/C, invD=1.f/D;
++    mx=sx; my=sy;
++    da=(2.f*sy*C-2.f*sx*A)*invC*invC*B*invD;
++    db=-A*B*invC*invD*invD;
++    dc=2.f*A*invC*invD;
++}
 +
-+struct Grad { V rgb{}; float u=0,v=0,s=0,a=0; };
++// Effective bbox radius factor from alpha: require alpha*exp(-0.5*d2) >= 0.003.
++// Quantize alpha upward so the table never under-estimates the radius.
++float RadiusFactorForAlpha(float alpha) {
++    static const std::array<float,4096> table=[](){
++        std::array<float,4096> t{};
++        for (int q=0;q<4096;++q) {
++            float hi=(q+1)/4096.f;
++            if (hi<=0.003f) { t[q]=0.f; continue; }
++            float d2=std::min(10.f, 2.f*std::log(hi/0.003f));
++            t[q]=std::sqrt(std::max(0.f,d2));
++        }
++        return t;
++    }();
++    int q=std::min(4095,std::max(0,int(alpha*4096.f)));
++    return table[q];
++}
++
++inline float FastExpNegHalfScalar(float d2) {
++    // exp(-d2/2) on d2 in [0, ~40], degree-6 Horner after range reduction (~2 ULP).
++    float x=-0.5f*d2;
++    float n=std::nearbyint(x*1.4426950408889634f);
++    float r=x-n*0.6931471805599453f;
++    float p=1.3888888888888889e-3f;
++    p=p*r+8.333333333333333e-3f;
++    p=p*r+4.1666666666666664e-2f;
++    p=p*r+1.6666666666666666e-1f;
++    p=p*r+5.0e-1f;
++    p=p*r+1.0f;
++    p=p*r+1.0f;
++    uint32_t bits=uint32_t(int(n)+127)<<23;
++    float scale;
++    std::memcpy(&scale,&bits,sizeof(scale));
++    return scale*p;
++}
++
++#if IGS_HAS_NEON
++inline float32x4_t FastExpNegHalfVec(float32x4_t d2) {
++    float32x4_t x=vmulq_n_f32(d2,-0.5f);
++    float32x4_t n=vrndnq_f32(vmulq_n_f32(x,1.4426950408889634f));
++    float32x4_t r=vfmaq_f32(x,n,vdupq_n_f32(-0.6931471805599453f));
++    float32x4_t p=vdupq_n_f32(1.3888888888888889e-3f);
++    p=vfmaq_f32(vdupq_n_f32(8.333333333333333e-3f),p,r);
++    p=vfmaq_f32(vdupq_n_f32(4.1666666666666664e-2f),p,r);
++    p=vfmaq_f32(vdupq_n_f32(1.6666666666666666e-1f),p,r);
++    p=vfmaq_f32(vdupq_n_f32(5.0e-1f),p,r);
++    p=vfmaq_f32(vdupq_n_f32(1.0f),p,r);
++    p=vfmaq_f32(vdupq_n_f32(1.0f),p,r);
++    int32x4_t bits=vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(n),vdupq_n_s32(127)),23);
++    return vmulq_f32(vreinterpretq_f32_s32(bits),p);
++}
++#endif
++
++struct Grad { V rgb; float u,v,s,a; };
 +struct Projected {
-+    float u=0,v=0,z=0,invVar=1,scaleFrac=0;
++    float u=0,v=0,z=0,invVar=1,scaleFrac=0,alpha=1;
 +    int x0=0,x1=0,y0=0,y1=0;
 +    V color{}, basis{};
 +};
-+struct Pixel { V rgb{}; float trans=1; };
-+struct Entry { int id; Grad grad; };
++struct alignas(16) Pixel { V rgb{}; float trans=1; };
++struct BandSlot { int b0=-1, n=0; int s[8]{}; };
 +struct PParam {
 +    V dp{}, dcolor{}, dsh[3]{}, gradDir{};
 +    float ds=0, da=0, score=0, maxSigma=0;
@@ -572,24 +645,85 @@ index 0000000..ec2c1d9
 +// Same front-to-back traversal twice. Given final color C and prefix P,
 +// dC/da = (T * rgb - (C - P)) / (1 - a), with P taken before the splat.
 +template<bool Back>
-+void Raster(const std::vector<Gaussian> &gs, const std::vector<Projected> &proj,
-+            std::vector<Entry> &items, int band, int width, Pixel *acc,
++void Raster(const std::vector<Projected> &proj,
++            const std::vector<int> &items, Grad *itemGrads, int band, int width, Pixel *acc,
 +            const V *finalRgb, const V *lossGrad) {
 +    const int row=band*Band;
-+    for (auto &item:items) {
-+        const auto &p=proj[item.id];
-+        const auto &g=gs[item.id];
++    const int yBegin=row, yEnd=row+Band;
++    for (size_t itemIdx=0; itemIdx<items.size(); ++itemIdx) {
++        const int itemId=items[itemIdx];
++        const auto &p=proj[itemId];
 +        const V &color=p.color;
-+        Grad grad;
-+        for (int y=std::max(row,p.y0); y<std::min(row+Band,p.y1); ++y) {
++        Grad grad{};
++#if IGS_HAS_NEON
++        alignas(16) static const float kLaneOffsets[4]={0.f,1.f,2.f,3.f};
++        const float32x4_t lane=vld1q_f32(kLaneOffsets);
++        const float32x4_t zero=vdupq_n_f32(0.f);
++        const float32x4_t one=vdupq_n_f32(1.f);
++        const float32x4_t colorR=vdupq_n_f32(color.x);
++        const float32x4_t colorG=vdupq_n_f32(color.y);
++        const float32x4_t colorB=vdupq_n_f32(color.z);
++        const float32x4_t alphaV=vdupq_n_f32(p.alpha);
++        const float32x4_t invVarV=vdupq_n_f32(p.invVar);
++        const float32x4_t scaleFracV=vdupq_n_f32(p.scaleFrac);
++        const float32x4_t threshA=vdupq_n_f32(.003f);
++        const float32x4_t threshT=vdupq_n_f32(.002f);
++        const float32x4_t threshD2=vdupq_n_f32(10.f);
++        float32x4_t gr=zero, gg=zero, gb=zero, ga=zero, gu=zero, gv=zero, gs=zero;
++#endif
++        for (int y=std::max(yBegin,p.y0); y<std::min(yEnd,p.y1); ++y) {
 +            float dy=y+.5f-p.v;
-+            for (int x=p.x0; x<p.x1; ++x) {
++            int x=p.x0;
++#if IGS_HAS_NEON
++            const float32x4_t dy2V=vdupq_n_f32(dy*dy);
++            for (; x+3<p.x1; x+=4) {
++                int ii=(y-row)*width+x;
++                float *ptrf=reinterpret_cast<float*>(acc+ii);
++                float32x4x4_t px=vld4q_f32(ptrf);
++                float32x4_t r=px.val[0], grc=px.val[1], b=px.val[2], t=px.val[3];
++                float32x4_t dx=vaddq_f32(vdupq_n_f32(float(x)+.5f-p.u),lane);
++                float32x4_t d2=vmulq_f32(vaddq_f32(vmulq_f32(dx,dx),dy2V),invVarV);
++                float32x4_t kernel=FastExpNegHalfVec(d2);
++                float32x4_t a=vmulq_f32(alphaV,kernel);
++                uint32x4_t mask=vandq_u32(vcgeq_f32(t,threshT),
++                    vandq_u32(vcleq_f32(d2,threshD2),vcgeq_f32(a,threshA)));
++                a=vbslq_f32(mask,a,zero);
++                float32x4_t w=vmulq_f32(a,t);
++                if constexpr (Back) {
++                    float32x4x3_t d3=vld3q_f32(reinterpret_cast<const float*>(lossGrad+ii));
++                    float32x4x3_t f3=vld3q_f32(reinterpret_cast<const float*>(finalRgb+ii));
++                    gr=vfmaq_f32(gr,d3.val[0],w);
++                    gg=vfmaq_f32(gg,d3.val[1],w);
++                    gb=vfmaq_f32(gb,d3.val[2],w);
++                    float32x4_t nr=vfmaq_f32(vsubq_f32(vmulq_f32(colorR,t),f3.val[0]),one,r);
++                    float32x4_t ng=vfmaq_f32(vsubq_f32(vmulq_f32(colorG,t),f3.val[1]),one,grc);
++                    float32x4_t nb=vfmaq_f32(vsubq_f32(vmulq_f32(colorB,t),f3.val[2]),one,b);
++                    float32x4_t num=vmulq_f32(d3.val[0],nr);
++                    num=vfmaq_f32(num,d3.val[1],ng);
++                    num=vfmaq_f32(num,d3.val[2],nb);
++                    float32x4_t da=vbslq_f32(mask,vdivq_f32(num,vsubq_f32(one,a)),zero);
++                    ga=vfmaq_f32(ga,da,kernel);
++                    float32x4_t daa=vmulq_f32(da,a);
++                    gu=vfmaq_f32(gu,vmulq_f32(daa,dx),invVarV);
++                    gv=vfmaq_f32(gv,vmulq_f32(daa,vdupq_n_f32(dy)),invVarV);
++                    gs=vfmaq_f32(gs,vmulq_f32(daa,d2),scaleFracV);
++                }
++                r=vfmaq_f32(r,colorR,w);
++                grc=vfmaq_f32(grc,colorG,w);
++                b=vfmaq_f32(b,colorB,w);
++                t=vmulq_f32(t,vsubq_f32(one,a));
++                float32x4x4_t out;
++                out.val[0]=r; out.val[1]=grc; out.val[2]=b; out.val[3]=t;
++                vst4q_f32(ptrf,out);
++            }
++#endif
++            for (; x<p.x1; ++x) {
 +                int ii=(y-row)*width+x;
 +                auto &dst=acc[ii];
 +                if (dst.trans<.002f) continue;
 +                float dx=x+.5f-p.u, d2=(dx*dx+dy*dy)*p.invVar;
 +                if (d2>10.f) continue;
-+                float kernel=std::exp(-.5f*d2), a=g.alpha*kernel;
++                float kernel=FastExpNegHalfScalar(d2), a=p.alpha*kernel;
 +                if (a<.003f) continue;
 +                float w=a*dst.trans;
 +                if constexpr (Back) {
@@ -605,139 +739,220 @@ index 0000000..ec2c1d9
 +                dst.trans*=1-a;
 +            }
 +        }
-+        if constexpr (Back) item.grad=grad;
++#if IGS_HAS_NEON
++        if constexpr (Back) {
++            grad.rgb.x+=vaddvq_f32(gr);
++            grad.rgb.y+=vaddvq_f32(gg);
++            grad.rgb.z+=vaddvq_f32(gb);
++            grad.a+=vaddvq_f32(ga);
++            grad.u+=vaddvq_f32(gu);
++            grad.v+=vaddvq_f32(gv);
++            grad.s+=vaddvq_f32(gs);
++        }
++#endif
++        if constexpr (Back) itemGrads[itemIdx]=grad;
 +    }
 +}
 +
 +struct Trainer {
 +    std::vector<Gaussian> gs;
 +    std::vector<Projected> proj;
-+    std::vector<Grad> grads;
++    std::vector<BandSlot> slots;
 +    std::vector<PParam> params;
 +    std::vector<Pixel> fullAcc;
 +    std::vector<V> finalRgb, lossGrad;
-+    std::vector<float> muX, muY, dA, dB, dC;
++    std::vector<V> muX, muY, dA, dB, dC;
 +    std::vector<int> order, ids;
-+    std::vector<Entry> bands[W/Band];
++    std::array<std::vector<int>,Threads> threadIds;
++    std::vector<int> bands[W/Band];
++    std::unique_ptr<Grad[]> bandGrads;
++    size_t gradCapacity=0;
++    std::array<size_t,W/Band+1> bandOffsets{};
++    std::array<std::array<int,W/Band>,Threads> bandCounts{};
++    std::array<std::array<int,W/Band>,Threads> bandBase{};
 +    std::array<int,4096> count{};
 +    float depthUnit=1;
 +    int densifyEvents=0, pruneEvents=0;
++    double profProject=0, profForward=0, profForwardRest=0, profLoss=0;
++    double profBackward=0, profReduce=0, profApply=0, profDensify=0;
++    double profProjCompute=0, profProjSort=0, profProjBands=0;
 +
 +    void project(const View &view, int width, float f) {
 +        const int n=int(gs.size());
-+        proj.assign(n, Projected{});
++        for (int i:ids) if (i<int(proj.size())) proj[i].z=0.f;
 +        ids.clear(); count.fill(0);
++        proj.resize(n);
++        slots.resize(n);
++        double pt0=MonoNowMs();
 +        const float fx=view.fx*f, fy=view.fy*f;
-+        for (int i=0; i<n; ++i) {
-+            const auto &g=gs[i];
-+            V c=view.camera(g.p);
-+            if (c.z<.05f*depthUnit) continue;
-+            float u=fx*c.x/c.z+view.cx*f, v=fy*c.y/c.z+view.cy*f;
-+            float s=g.sigma*fx/c.z;
-+            float var=s*s+.3f, radius=std::min(16.f,3.17f*std::sqrt(var));
-+            if (!(u>=-radius && u<width+radius && v>=-radius && v<width+radius)) continue;
-+            V dir=g.p-view.eye;
-+            float dl=std::sqrt(dir.dot(dir));
-+            if (dl<1e-8f) dir={0,0,1}; else dir=dir*(1.f/dl);
-+            V b{-dir.y,dir.z,-dir.x};
-+            float shR=g.sh[0].x*b.x+g.sh[0].y*b.y+g.sh[0].z*b.z;
-+            float shG=g.sh[1].x*b.x+g.sh[1].y*b.y+g.sh[1].z*b.z;
-+            float shB=g.sh[2].x*b.x+g.sh[2].y*b.y+g.sh[2].z*b.z;
-+            auto clip=[](float x){ return std::clamp(x,0.f,1.f); };
-+            V col{clip(g.color.x+shR*kShC1),clip(g.color.y+shG*kShC1),clip(g.color.z+shB*kShC1)};
-+            V basis{b.x*kShC1,b.y*kShC1,b.z*kShC1};
-+            proj[i]={u,v,c.z,1.f/var,s*s/var,std::max(0,int(u-radius)),std::min(width,int(u+radius+1)),
-+                     std::max(0,int(v-radius)),std::min(width,int(v+radius+1)),col,basis};
-+            ids.push_back(i);
-+        }
++        for (auto &v:threadIds) v.clear();
++        ParallelForCommon(Threads,Threads,[&](int tid,int) {
++            const int i0=int((int64_t)n*tid/Threads), i1=int((int64_t)n*(tid+1)/Threads);
++            auto &outIds=threadIds[tid];
++            for (int i=i0; i<i1; ++i) {
++                const auto &g=gs[i];
++                V c=view.camera(g.p);
++                if (c.z<.05f*depthUnit) continue;
++                float u=fx*c.x/c.z+view.cx*f, v=fy*c.y/c.z+view.cy*f;
++                float alphaScale=RadiusFactorForAlpha(g.alpha);
++                if (alphaScale<=0.f) continue;
++                float s=g.sigma*fx/c.z;
++                float var=s*s+.3f, radius=std::min(16.f,alphaScale*std::sqrt(var));
++                if (!(u>=-radius && u<width+radius && v>=-radius && v<width+radius)) continue;
++                V dir=g.p-view.eye;
++                float dl=std::sqrt(dir.dot(dir));
++                if (dl<1e-8f) dir={0,0,1}; else dir=dir*(1.f/dl);
++                V b{-dir.y,dir.z,-dir.x};
++                float shR=g.sh[0].x*b.x+g.sh[0].y*b.y+g.sh[0].z*b.z;
++                float shG=g.sh[1].x*b.x+g.sh[1].y*b.y+g.sh[1].z*b.z;
++                float shB=g.sh[2].x*b.x+g.sh[2].y*b.y+g.sh[2].z*b.z;
++                auto clip=[](float x){ return std::clamp(x,0.f,1.f); };
++                V col{clip(g.color.x+shR*kShC1),clip(g.color.y+shG*kShC1),clip(g.color.z+shB*kShC1)};
++                V basis{b.x*kShC1,b.y*kShC1,b.z*kShC1};
++                proj[i]={u,v,c.z,1.f/var,s*s/var,g.alpha,std::max(0,int(u-radius)),std::min(width,int(u+radius+1)),
++                         std::max(0,int(v-radius)),std::min(width,int(v+radius+1)),col,basis};
++                outIds.push_back(i);
++            }
++        });
++        for (int tid=0; tid<Threads; ++tid)
++            ids.insert(ids.end(),threadIds[tid].begin(),threadIds[tid].end());
++        profProjCompute+=MonoNowMs()-pt0;
++        double pt1=MonoNowMs();
 +        auto key=[&](int i) { return int(4095.f/(1.f+depthUnit/proj[i].z)); };
 +        for (int i:ids) ++count[key(i)];
 +        int total=0;
 +        for (int &c:count) { int size=c; c=total; total+=size; }
 +        order.resize(total);
 +        for (int i:ids) order[count[key(i)]++]=i;
-+        for (auto &b:bands) b.clear();
-+        for (int i:order) {
-+            const auto &p=proj[i];
-+            for (int b=p.y0/Band; b*Band<p.y1; ++b) bands[b].push_back({i,{}});
++        profProjSort+=MonoNowMs()-pt1;
++        double pt2=MonoNowMs();
++        const int nOrder=int(order.size());
++        ParallelForCommon(Threads,Threads,[&](int tid,int) {
++            auto &cnt=bandCounts[tid];
++            cnt.fill(0);
++            const int k0=int((int64_t)nOrder*tid/Threads);
++            const int k1=int((int64_t)nOrder*(tid+1)/Threads);
++            for (int kk=k0; kk<k1; ++kk) {
++                const auto &p=proj[order[kk]];
++                for (int b=p.y0/Band; b*Band<p.y1; ++b) ++cnt[b];
++            }
++        });
++        size_t totalEntries=0;
++        for (int b=0; b<W/Band; ++b) {
++            int acc=0;
++            for (int tid=0; tid<Threads; ++tid) {
++                bandBase[tid][b]=acc;
++                acc+=bandCounts[tid][b];
++            }
++            bandOffsets[b]=totalEntries;
++            totalEntries+=size_t(acc);
++            bands[b].resize(acc);
 +        }
++        bandOffsets[W/Band]=totalEntries;
++        ParallelForCommon(Threads,Threads,[&](int tid,int) {
++            auto pos=bandBase[tid];
++            const int k0=int((int64_t)nOrder*tid/Threads);
++            const int k1=int((int64_t)nOrder*(tid+1)/Threads);
++            for (int kk=k0; kk<k1; ++kk) {
++                int i=order[kk];
++                const auto &p=proj[i];
++                int b0=p.y0/Band;
++                BandSlot &sl=slots[i];
++                sl.b0=b0; int k=0;
++                for (int b=b0; b*Band<p.y1 && k<8; ++b,++k) {
++                    int idx=pos[b]++;
++                    bands[b][idx]=i;
++                    sl.s[k]=idx;
++                }
++                sl.n=k;
++            }
++        });
++        if (totalEntries>gradCapacity) {
++            gradCapacity=std::max(totalEntries,gradCapacity*2+1024);
++            bandGrads.reset(new Grad[gradCapacity]);
++        }
++        profProjBands+=MonoNowMs()-pt2;
 +    }
 +
 +    void computeLossGrad(int width, const std::vector<V> &target) {
 +        const int N=width*width;
-+        lossGrad.resize(N);
++        muX.resize(N); muY.resize(N); dA.resize(N); dB.resize(N); dC.resize(N);
++        const float wCorner=kSsimSide*kSsimSide;
++        const float wEdge=kSsimSide*kSsimEdge;
++        const float wCenter=kSsimEdge*kSsimEdge;
 +        ParallelForCommon(Threads,width,[&](int y,int) {
++            const int yy0=std::max(0,y-1), yy2=std::min(width-1,y+1);
++            const V *f0=finalRgb.data()+size_t(yy0)*width, *f1=finalRgb.data()+size_t(y)*width, *f2=finalRgb.data()+size_t(yy2)*width;
++            const V *t0=target.data()+size_t(yy0)*width, *t1=target.data()+size_t(y)*width, *t2=target.data()+size_t(yy2)*width;
 +            for (int x=0; x<width; ++x) {
-+                int i=y*width+x;
-+                V diff=finalRgb[i]-target[i];
-+                V l1{SignF(diff.x)*.35f,SignF(diff.y)*.35f,SignF(diff.z)*.35f};
-+                lossGrad[i]=l1+diff*12.f;
++                const int xm=std::max(0,x-1), xp=std::min(width-1,x+1);
++                V sx{}, sy{}, sxx{}, syy{}, sxy{};
++                auto tap=[&](const V &fv,const V &tv,float w) {
++                    sx += fv*w; sy += tv*w;
++                    sxx += (fv*fv)*w; syy += (tv*tv)*w; sxy += (fv*tv)*w;
++                };
++                tap(f0[xm],t0[xm],wCorner); tap(f0[x],t0[x],wEdge); tap(f0[xp],t0[xp],wCorner);
++                tap(f1[xm],t1[xm],wEdge); tap(f1[x],t1[x],wCenter); tap(f1[xp],t1[xp],wEdge);
++                tap(f2[xm],t2[xm],wCorner); tap(f2[x],t2[x],wEdge); tap(f2[xp],t2[xp],wCorner);
++                const int i=y*width+x;
++                FinishSsim(sx.x,sy.x,sxx.x,syy.x,sxy.x,muX[i].x,muY[i].x,dA[i].x,dB[i].x,dC[i].x);
++                FinishSsim(sx.y,sy.y,sxx.y,syy.y,sxy.y,muX[i].y,muY[i].y,dA[i].y,dB[i].y,dC[i].y);
++                FinishSsim(sx.z,sy.z,sxx.z,syy.z,sxy.z,muX[i].z,muY[i].z,dA[i].z,dB[i].z,dC[i].z);
 +            }
 +        });
-+        muX.resize(N); muY.resize(N); dA.resize(N); dB.resize(N); dC.resize(N);
-+        for (int c=0; c<3; ++c) {
-+            ParallelForCommon(Threads,width,[&](int y,int) {
-+                for (int x=0; x<width; ++x) {
-+                    float sx=0,sy=0,sxx=0,syy=0,sxy=0;
-+                    for (int dy=-1; dy<=1; ++dy) {
-+                        int yy=std::clamp(y+dy,0,width-1);
-+                        for (int dx=-1; dx<=1; ++dx) {
-+                            int xx=std::clamp(x+dx,0,width-1);
-+                            float w=SsimWeight(dx)*SsimWeight(dy);
-+                            int j=yy*width+xx;
-+                            float xv=CompOf(finalRgb[j],c), yv=CompOf(target[j],c);
-+                            sx+=w*xv; sy+=w*yv; sxx+=w*xv*xv; syy+=w*yv*yv; sxy+=w*xv*yv;
-+                        }
-+                    }
-+                    float vx=std::max(0.f,sxx-sx*sx), vy=std::max(0.f,syy-sy*sy), vxy=sxy-sx*sy;
-+                    float A=2.f*sx*sy+kSsimC1, B=2.f*vxy+kSsimC2;
-+                    float C=sx*sx+sy*sy+kSsimC1, D=vx+vy+kSsimC2;
-+                    float invC=1.f/C, invD=1.f/D;
-+                    int i=y*width+x;
-+                    muX[i]=sx; muY[i]=sy;
-+                    dA[i]=(2.f*sy*C-2.f*sx*A)*invC*invC*B*invD;
-+                    dB[i]=-A*B*invC*invD*invD;
-+                    dC[i]=2.f*A*invC*invD;
-+                }
-+            });
-+            ParallelForCommon(Threads,width,[&](int y,int) {
-+                for (int x=0; x<width; ++x) {
-+                    int i=y*width+x;
-+                    float pixX=CompOf(finalRgb[i],c), pixY=CompOf(target[i],c);
-+                    float gs=0;
-+                    for (int dy=-1; dy<=1; ++dy) {
-+                        int yy=std::clamp(y+dy,0,width-1);
-+                        for (int dx=-1; dx<=1; ++dx) {
-+                            int xx=std::clamp(x+dx,0,width-1);
-+                            float w=SsimWeight(dx)*SsimWeight(dy);
-+                            int j=yy*width+xx;
-+                            gs+=w*(dA[j]+2.f*dB[j]*(pixX-muX[j])+dC[j]*(pixY-muY[j]));
-+                        }
-+                    }
-+                    AddComp(lossGrad[i],c,-1.3f*gs);
-+                }
-+            });
-+        }
++        ParallelForCommon(Threads,width,[&](int y,int) {
++            const int yy0=std::max(0,y-1), yy2=std::min(width-1,y+1);
++            for (int x=0; x<width; ++x) {
++                const int xm=std::max(0,x-1), xp=std::min(width-1,x+1);
++                const V pixX=finalRgb[y*width+x], pixY=target[y*width+x];
++                V gs{};
++                auto tap=[&](int j,float w) {
++                    V term=dA[j]+(dB[j]*(pixX-muX[j]))*2.f+dC[j]*(pixY-muY[j]);
++                    gs += term*w;
++                };
++                tap(yy0*width+xm,wCorner); tap(yy0*width+x,wEdge); tap(yy0*width+xp,wCorner);
++                tap(y*width+xm,wEdge); tap(y*width+x,wCenter); tap(y*width+xp,wEdge);
++                tap(yy2*width+xm,wCorner); tap(yy2*width+x,wEdge); tap(yy2*width+xp,wCorner);
++                lossGrad[y*width+x]=lossGrad[y*width+x]-gs*1.3f;
++            }
++        });
 +    }
 +
-+    float renderForward(const View &view, bool high, int width) {
++    float renderForward(const View &view, bool high, int width, bool profile=false, bool wantLossGrad=false) {
 +        const int rows=width/Band;
 +        const float f=high?1.f:.5f;
++        double t0=MonoNowMs();
 +        project(view,width,f);
++        if (profile) profProject+=MonoNowMs()-t0;
++        double t1=MonoNowMs();
 +        fullAcc.assign(size_t(width)*width, Pixel{});
 +        ParallelForCommon(Threads,rows,[&](int b,int) {
-+            Raster<false>(gs,proj,bands[b],b,width,fullAcc.data()+size_t(b)*Band*width,nullptr,nullptr);
++            Raster<false>(proj,bands[b],nullptr,b,width,fullAcc.data()+size_t(b)*Band*width,nullptr,nullptr);
 +        });
++        if (profile) profForward+=MonoNowMs()-t1;
++        double t2=MonoNowMs();
 +        finalRgb.resize(size_t(width)*width);
++        if (wantLossGrad) lossGrad.resize(size_t(width)*width);
++        const auto &target=high?view.hi:view.lo;
++        std::array<double,W/Band> bandErr{};
 +        ParallelForCommon(Threads,rows,[&](int b,int) {
 +            int y0=b*Band, y1=std::min(width,y0+Band);
++            double e=0;
 +            for (int y=y0; y<y1; ++y) for (int x=0; x<width; ++x) {
-+                int i=y*width+x; finalRgb[i]=fullAcc[i].rgb;
++                int i=y*width+x;
++                finalRgb[i]=fullAcc[i].rgb;
++                V d=finalRgb[i]-target[i];
++                e+=d.dot(d);
++                if (wantLossGrad) {
++                    V l1{SignF(d.x)*.35f,SignF(d.y)*.35f,SignF(d.z)*.35f};
++                    lossGrad[i]=l1+d*12.f;
++                }
 +            }
++            bandErr[b]=e;
 +        });
-+        const auto &target=high?view.hi:view.lo;
 +        double err=0;
-+        for (int i=0; i<width*width; ++i) { V d=finalRgb[i]-target[i]; err+=d.dot(d); }
++        for (int b=0; b<rows; ++b) err+=bandErr[b];
++        if (profile) profForwardRest+=MonoNowMs()-t2;
 +        return float(err/(3.0*width*width));
 +    }
 +
@@ -746,26 +961,31 @@ index 0000000..ec2c1d9
 +        const int rows=width/Band;
 +        const float f=high?1.f:.5f, fx=view.fx*f, fy=view.fy*f;
 +        const auto &target=high?view.hi:view.lo;
-+        float mse=renderForward(view,high,width);
++        float mse=renderForward(view,high,width,true,true);
++        double tLoss=MonoNowMs();
 +        computeLossGrad(width,target);
++        profLoss+=MonoNowMs()-tLoss;
++        double tBack=MonoNowMs();
 +        const int n=int(gs.size());
-+        grads.assign(n,Grad{});
 +        ParallelForCommon(Threads,rows,[&](int b,int) {
 +            Pixel acc[W*Band];
 +            int row=b*Band;
-+            Raster<true>(gs,proj,bands[b],b,width,acc,finalRgb.data()+size_t(row)*width,lossGrad.data()+size_t(row)*width);
++            Raster<true>(proj,bands[b],bandGrads.get()+bandOffsets[b],b,width,acc,finalRgb.data()+size_t(row)*width,lossGrad.data()+size_t(row)*width);
 +        });
-+        for (int b=0; b<rows; ++b) for (auto &e:bands[b]) {
-+            auto &d=grads[e.id]; auto &h=e.grad;
-+            d.rgb=d.rgb+h.rgb; d.u+=h.u; d.v+=h.v; d.s+=h.s; d.a+=h.a;
-+        }
++        profBackward+=MonoNowMs()-tBack;
++        double tReduce=MonoNowMs();
 +        ParallelForCommon(Threads,n,[&](int i,int) {
 +            const auto &p=proj[i];
 +            if (p.z<=0.f) return;
++            const BandSlot &sl=slots[i];
++            Grad d{};
++            for (int k=0;k<sl.n;++k) {
++                const Grad &h=bandGrads[bandOffsets[sl.b0+k]+sl.s[k]];
++                d.rgb=d.rgb+h.rgb; d.u+=h.u; d.v+=h.v; d.s+=h.s; d.a+=h.a;
++            }
 +            auto &pp=out[i];
 +            pp.vis+=1;
 +            pp.maxSigma=std::max(pp.maxSigma,std::sqrt(1.f/p.invVar));
-+            const auto &d=grads[i];
 +            pp.score+=std::abs(d.u)+std::abs(d.v);
 +            if (d.a==0.f && d.s==0.f && d.u==0.f && d.v==0.f && d.rgb.dot(d.rgb)==0.f) return;
 +            float dz=-(d.u*(p.u-view.cx*f)+d.v*(p.v-view.cy*f)+d.s)/p.z;
@@ -777,6 +997,7 @@ index 0000000..ec2c1d9
 +            pp.dcolor=pp.dcolor+dc;
 +            for (int c=0; c<3; ++c) pp.dsh[c]=pp.dsh[c]+p.basis*CompOf(dc,c);
 +        });
++        profReduce+=MonoNowMs()-tReduce;
 +        return mse;
 +    }
 +
@@ -786,30 +1007,60 @@ index 0000000..ec2c1d9
 +        ParallelForCommon(Threads,n,[&](int i,int) {
 +            auto &g=gs[i]; const auto &p=params[i];
 +            if (p.vis==0) return;
++            float grad[18], upd[18];
++            grad[0]=p.dp.x*invViews; grad[1]=p.dp.y*invViews; grad[2]=p.dp.z*invViews;
++            grad[3]=p.dcolor.x*invViews; grad[4]=p.dcolor.y*invViews; grad[5]=p.dcolor.z*invViews;
++            grad[6]=p.ds*invViews; grad[7]=p.da*invViews;
++            for (int c=0; c<3; ++c) {
++                grad[8+c*3+0]=p.dsh[c].x*invViews;
++                grad[8+c*3+1]=p.dsh[c].y*invViews;
++                grad[8+c*3+2]=p.dsh[c].z*invViews;
++            }
 +            g.corr1=.6f*g.corr1+.4f;
 +            g.corr2=.9985f*g.corr2+.0015f;
-+            auto update=[&](int k,float v) {
-+                g.m[k]=.6f*g.m[k]+.4f*v;
-+                g.v[k]=.9985f*g.v[k]+.0015f*v*v;
-+                float mh=g.m[k]/std::max(1e-8f,g.corr1);
-+                float vh=g.v[k]/std::max(1e-8f,g.corr2);
-+                return decay*mh/(std::sqrt(vh)+1e-8f);
-+            };
-+            float dpStep=depthUnit*.00043f;
-+            g.p.x-=update(0,p.dp.x*invViews)*dpStep;
-+            g.p.y-=update(1,p.dp.y*invViews)*dpStep;
-+            g.p.z-=update(2,p.dp.z*invViews)*dpStep;
-+            auto clip=[](float x){ return std::clamp(x,0.f,1.f); };
-+            g.color={clip(g.color.x-update(3,p.dcolor.x*invViews)*.010f),
-+                     clip(g.color.y-update(4,p.dcolor.y*invViews)*.010f),
-+                     clip(g.color.z-update(5,p.dcolor.z*invViews)*.010f)};
-+            for (int c=0; c<3; ++c) {
-+                g.sh[c].x-=update(8+c*3+0,p.dsh[c].x*invViews)*.003f;
-+                g.sh[c].y-=update(8+c*3+1,p.dsh[c].y*invViews)*.003f;
-+                g.sh[c].z-=update(8+c*3+2,p.dsh[c].z*invViews)*.003f;
++            const float invCorr1=1.f/g.corr1, invCorr2=1.f/g.corr2;
++#if IGS_HAS_NEON
++            const float32x4_t v06=vdupq_n_f32(.6f), v04=vdupq_n_f32(.4f);
++            const float32x4_t v9985=vdupq_n_f32(.9985f), v0015=vdupq_n_f32(.0015f);
++            const float32x4_t vIC1=vdupq_n_f32(invCorr1), vIC2=vdupq_n_f32(invCorr2);
++            const float32x4_t vEps=vdupq_n_f32(1e-8f), vDecay=vdupq_n_f32(decay);
++            for (int k=0; k<16; k+=4) {
++                float32x4_t m=vld1q_f32(g.m+k), v=vld1q_f32(g.v+k), gr=vld1q_f32(grad+k);
++                m=vfmaq_f32(vmulq_f32(m,v06),gr,v04);
++                v=vfmaq_f32(vmulq_f32(v,v9985),vmulq_f32(gr,gr),v0015);
++                vst1q_f32(g.m+k,m); vst1q_f32(g.v+k,v);
++                float32x4_t mh=vmulq_f32(m,vIC1);
++                float32x4_t vh=vmulq_f32(v,vIC2);
++                float32x4_t u=vmulq_f32(vDecay,vdivq_f32(mh,vaddq_f32(vsqrtq_f32(vh),vEps)));
++                vst1q_f32(upd+k,u);
 +            }
-+            g.sigma=std::clamp(g.sigma*std::exp(-.017f*update(6,p.ds*invViews)),.00035f*depthUnit,.05f*depthUnit);
-+            g.alpha=std::clamp(g.alpha-.016f*update(7,p.da*invViews),.005f,.98f);
++            {
++                g.m[16]=.6f*g.m[16]+.4f*grad[16];
++                g.v[16]=.9985f*g.v[16]+.0015f*grad[16]*grad[16];
++                upd[16]=decay*(g.m[16]*invCorr1)/(std::sqrt(g.v[16]*invCorr2)+1e-8f);
++            }
++#else
++            for (int k=0; k<17; ++k) {
++                g.m[k]=.6f*g.m[k]+.4f*grad[k];
++                g.v[k]=.9985f*g.v[k]+.0015f*grad[k]*grad[k];
++                upd[k]=decay*(g.m[k]*invCorr1)/(std::sqrt(g.v[k]*invCorr2)+1e-8f);
++            }
++#endif
++            float dpStep=depthUnit*.00043f;
++            g.p.x-=upd[0]*dpStep;
++            g.p.y-=upd[1]*dpStep;
++            g.p.z-=upd[2]*dpStep;
++            auto clip=[](float x){ return std::clamp(x,0.f,1.f); };
++            g.color={clip(g.color.x-upd[3]*.010f),
++                     clip(g.color.y-upd[4]*.010f),
++                     clip(g.color.z-upd[5]*.010f)};
++            for (int c=0; c<3; ++c) {
++                g.sh[c].x-=upd[8+c*3+0]*.003f;
++                g.sh[c].y-=upd[8+c*3+1]*.003f;
++                g.sh[c].z-=upd[8+c*3+2]*.003f;
++            }
++            g.sigma=std::clamp(g.sigma*std::exp(-.017f*upd[6]),.00035f*depthUnit,.05f*depthUnit);
++            g.alpha=std::clamp(g.alpha-.016f*upd[7],.005f,.98f);
 +            g.everVisible=true; g.vis+=p.vis; g.score+=p.score;
 +            g.intervalVis+=p.vis; g.intervalScore+=p.score;
 +            g.maxScreenSigma=std::max(g.maxScreenSigma,p.maxSigma);
@@ -821,7 +1072,9 @@ index 0000000..ec2c1d9
 +        params.assign(gs.size(),PParam{});
 +        float ea=viewGrads(a,high,params);
 +        float eb=viewGrads(b,high,params);
++        double tApply=MonoNowMs();
 +        applyParams(decay,2);
++        profApply+=MonoNowMs()-tApply;
 +        return .5f*(ea+eb);
 +    }
 +
@@ -1032,7 +1285,9 @@ index 0000000..ec2c1d9
 +        bool pruneNow=(stepNo%pruneInterval==0 && stepNo>=pruneInterval) || stepNo==pairSteps;
 +        bool resetNow=stepNo>structureDelay && ((stepNo-structureDelay)%structureInterval==0);
 +        if (densifyNow || pruneNow || resetNow || structureNow) {
++            double tDens=MonoNowMs();
 +            model.densifyAndPrune(stepNo,pairSteps,densifyNow,pruneNow,resetNow);
++            model.profDensify+=MonoNowMs()-tDens;
 +        }
 +        if (step%notifyEvery==0 || step+1==pairSteps) {
 +            auto label=std::to_string(n)+" 帧 · 质量训练 "+std::to_string(stepNo)+"/"+std::to_string(pairSteps);
@@ -1095,7 +1350,14 @@ index 0000000..ec2c1d9
 +     <<",\"plyBytes\":"<<meta.plyBytes<<",\"chainMs\":"<<meta.stageCMs
 +     <<",\"evalMs\":"<<evalMs<<",\"totalMs\":"<<(MonoNowMs()-start)<<",\"preprocMs\":"<<meta.hostMs
 +     <<",\"firstFullMse\":"<<firstFullMse<<",\"lastFullMse\":"<<lastFullMse
-+     <<",\"evalMse\":"<<evalMse<<",\"evalPsnr\":"<<evalPsnr<<"}";
++     <<",\"evalMse\":"<<evalMse<<",\"evalPsnr\":"<<evalPsnr
++     <<",\"profProjectMs\":"<<model.profProject<<",\"profForwardMs\":"<<model.profForward
++     <<",\"profForwardRestMs\":"<<model.profForwardRest<<",\"profLossMs\":"<<model.profLoss
++     <<",\"profBackwardMs\":"<<model.profBackward<<",\"profReduceMs\":"<<model.profReduce
++     <<",\"profApplyMs\":"<<model.profApply<<",\"profDensifyMs\":"<<model.profDensify
++     <<",\"profProjComputeMs\":"<<model.profProjCompute<<",\"profProjSortMs\":"<<model.profProjSort
++     <<",\"profProjBandsMs\":"<<model.profProjBands
++     <<",\"hwThreads\":"<<std::thread::hardware_concurrency()<<"}";
 +    j.result=r.str();
 +}
 +void Complete(napi_env env,napi_status status,void *ptr) {
