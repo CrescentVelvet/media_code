@@ -309,19 +309,32 @@ $psi.FileName = 'ssh'; $psi.Arguments = "-o BatchMode=yes -o ConnectTimeout=25 $
 $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
 $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
 $p = [System.Diagnostics.Process]::Start($psi)
-$p.StandardInput.Write($remote.Replace("`r", '')); $p.StandardInput.Close()
 $errTask = $p.StandardError.ReadToEndAsync()
+$gotFrame = $false
 $buf = New-Object System.Collections.Generic.List[string]
 try {
+    # ssh 若在握手阶段就被拒（跳板机来源惩罚 / MTU 丢包 / 断网），进程会在毫秒级退出，
+    # 此时写 stdin 会抛 IOException「管道已结束」；这里吞掉，改由下面统一报 ssh 的真实错误。
+    try { $p.StandardInput.Write($remote.Replace("`r", '')); $p.StandardInput.Close() } catch { }
     # 以「读到输出结束」为准，而不是以进程退出为准：单帧模式脚本 1～2 秒就跑完，进程退出时缓冲区里可能还有没读的行
     while ($true) {
         $l = $p.StandardOutput.ReadLine()
         if ($null -eq $l) { break }
-        if ($l -eq '##END') { Show-Frame $buf.ToArray(); $buf.Clear(); if (-not $Watch) { break } }
+        if ($l -eq '##END') { $gotFrame = $true; Show-Frame $buf.ToArray(); $buf.Clear(); if (-not $Watch) { break } }
         else { $buf.Add($l) }
     }
 } finally {
+    try { if (-not $p.HasExited) { [void]$p.WaitForExit(3000) } } catch {}
     try { if (-not $p.HasExited) { $p.Kill() } } catch {}
-    $err = $errTask.Result
-    if ($err -and $err -notmatch 'Warning: Permanently added') { Write-Host "ssh: $($err.Trim())" -ForegroundColor Red }
+}
+$err = ''
+try { $err = [string]$errTask.Result } catch {}
+$errLines = @($err -split "`r?`n" | Where-Object { $_ -and $_ -notmatch 'Permanently added|post-quantum key exchange|store now, decrypt later|may need to be upgraded' })
+if ($errLines.Count -gt 0) { Write-Host "ssh: $($errLines -join ' / ')" -ForegroundColor Red }
+if (-not $gotFrame) {
+    $code = if ($p.HasExited) { $p.ExitCode } else { '未知' }
+    Write-Host ("❌ 连不上 {0}（ssh 退出码 {1}），一帧数据都没收到。" -f $sshTarget, $code) -ForegroundColor Red
+    Write-Host "   常见原因：跳板机 sshd 有来源惩罚，握手失败几次后会把本机出口 IP 临时拒绝约 10 分钟（报 Not allowed at this time / Connection closed）。" -ForegroundColor DarkYellow
+    Write-Host "   先等几分钟再试，期间别连续重试；若 ping 通但握手超时，按 dubai_h100/README.md §5 检查本机 MTU 是否为 1400。" -ForegroundColor DarkYellow
+    exit 1
 }
