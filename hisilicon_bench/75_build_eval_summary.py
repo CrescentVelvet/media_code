@@ -153,13 +153,77 @@ def main():
             L.append(f"| {lab} | {t['depth_z_median']:.3f} | {t['depth_z_p10']:.3f} | {p90:.3f} | "
                      f"{t['scale_exp_median']:.4f} | {t['scale_exp_p90']:.4f} |")
         L.append("\nB2 60K 的 dist / scale 比 A2 大一个量级：V1 的 xyz detach 没有阻止几何回到大尺度分布。\n")
-    L.append("## 5. 读表时必须带的限定\n")
+    L.append("## 5. InstantGS / 混合重建（同输入：8 输入视角 + 2 留出视角）\n")
+    L.append("> 数据：`D:\\output\\results\\instantgs_hybrid\\hybrid_summary.csv`（15 号汇总），协议与结论见 `instantgs/NOTES.md` §6。")
+    L.append("> 切分按 InstantGS 规则 `rows[::8]`：第 0、8 帧留出，其余 8 帧训练；白底、704²、整图 PSNR。")
+    L.append("> **B005 = E8-1-A1 50K**（用采集端 `cameras_mvp.json`）；InstantGS 用 COLMAP 位姿。")
+    L.append("> 34 例里 COLMAP 路线只有 26 例可用（case5/6/14 转换或注册失败，case12/18/19/24/31 位姿自检拦下），")
+    L.append("> 完整初始化路线不依赖 COLMAP，有 31 例。每列的 n 见表。\n")
+    hp = "D:/output/results/instantgs_hybrid/hybrid_summary.csv"
+    if os.path.isfile(hp):
+        rows = list(csv.DictReader(open(hp, encoding="utf-8")))
+        def _ok(v):
+            if v in (None, ""):
+                return False
+            try:
+                return float(v) == float(v)      # 排除 nan（COLMAP 不可用的 case 在表里是 nan）
+            except ValueError:
+                return False
+        def col(c):
+            return [float(r[c]) for r in rows if _ok(r.get(c))]
+        L.append("| 方法 | 输入/训练视角 PSNR | 留出视角 PSNR | 耗时(s) | 高斯数 | n |")
+        L.append("|---|---|---|---|---|---|")
+        spec = [("B005 10 视角自重建", "b005_self10", None, None, None),
+                ("B005 8 视角", "b005_self8", "b005_holdout2", None, None),
+                ("InstantGS 10 帧全训练", "igs_self10", None, None, None),
+                ("InstantGS 8/2（COLMAP 初始化）", "igs_train8", "igs_holdout2", "igs_time", "igs_gauss"),
+                ("混合·点初始化 1000 步", "hyb_train8", "hyb_holdout2", "hyb_time", "hyb_gauss"),
+                ("混合·点初始化 冻结几何", "hyb_geo_train8", "hyb_geo_holdout2", "hyb_geo_time", "hyb_geo_gauss"),
+                ("混合·点初始化 100 步", "hyb_it100_train8", "hyb_it100_holdout2", "hyb_it100_time", "hyb_it100_gauss"),
+                ("混合·完整初始化 1000 步", "hyb_full_train8", "hyb_full_holdout2", "hyb_full_time", "hyb_full_gauss"),
+                ("混合·完整初始化 100 步", "hyb_full_it100_train8", "hyb_full_it100_holdout2", None, None)]
+        for name, cin, chold, ctime, cg in spec:
+            v = col(cin)
+            if not v:
+                continue
+            f = lambda c, fmt="%.2f": (fmt % st.mean(col(c))) if c and col(c) else "—"
+            n = len(col(chold)) if chold and col(chold) else len(v)
+            L.append(f"| {name} | {st.mean(v):.2f} | {f(chold)} | {f(ctime)} | {f(cg, '%.0f')} | {n} |")
+        r31 = [r for r in rows if _ok(r.get("hyb_full_holdout2"))]
+        b8 = [float(r["b005_self8"]) for r in r31 if _ok(r.get("b005_self8"))]
+        if b8:
+            L.append("")
+            L.append(f"注意：CSV 的 B005 列只在 COLMAP 可用的 {len(b8)} 例上有值；完整初始化那 31 例上的 B005 对照"
+                     "（25.04 / 20.07）不在本 CSV 里，见 `instantgs/NOTES.md` §6。")
+        L.append("")
+        def paired(hi, lo):
+            d = [(float(r[hi]), float(r[lo])) for r in rows if _ok(r.get(hi)) and _ok(r.get(lo))]
+            if not d:
+                return None
+            diff = [a - b for a, b in d]
+            return st.mean(diff), sum(1 for x in diff if x > 0), len(d)
+        L.append("配对差（同一 case 相减）：\n")
+        L.append("| 对比 | 均值差 | 前者胜 | n |")
+        L.append("|---|---|---|---|")
+        for hi, lo, tag in (("hyb_full_holdout2", "b005_holdout2", "完整初始化 留出 − B005 留出"),
+                            ("hyb_full_holdout2", "igs_holdout2", "完整初始化 留出 − InstantGS 留出"),
+                            ("hyb_full_train8", "b005_self8", "完整初始化 输入 − B005 输入"),
+                            ("hyb_full_train8", "igs_train8", "完整初始化 输入 − InstantGS 输入"),
+                            ("hyb_full_it100_holdout2", "b005_holdout2", "完整初始化 100 步 留出 − B005 留出")):
+            r = paired(hi, lo)
+            if r:
+                L.append(f"| {tag} | {r[0]:+.2f} dB | {r[1]} | {r[2]} |")
+        L.append("\n⚠️ 这一节的 PSNR 是「8 输入 + 2 留出」协议，且 InstantGS 是逐场景优化，输入视角 PSNR 高是过拟合训练视角；")
+        L.append("跨范式只能看**留出视角**。与 §1 主表（10 视角自一致）不是同一口径，不要混算。\n")
+    else:
+        L.append("（缺 hybrid_summary.csv，本节未生成）\n")
+    L.append("## 6. 读表时必须带的限定\n")
     L.append("- A2 是 depth-only，RGB 头没训，PSNR 垫底是设计使然；B 段各臂的数据配比和步数也不同，PSNR 只回答「颜色恢复到什么程度 / 有没有坏」，不能直接比优劣。")
     L.append("- E7 / E6-2-A1 / E8 各档都是「E3 C80K 起 + 再训」，与 B003 非同步数；同家族内部才是同步数对照。")
     L.append("- E8 40K 与 26K 是两次独立训练，bias 谱系不同（40K 用设计值），不可当续训关系读。")
     L.append("- 海思每 case 仅 10 帧，没有真留出；PSNR 只能验证「模型没坏」，不能判几何作弊。")
     L.append("- 91 号的 8 输入 / 2 目标是 v2 专用口径，与 DL3DV 上的 10+10 不可直接比。\n")
-    L.append("## 6. 产物索引\n")
+    L.append("## 7. 产物索引\n")
     L.append("- 产物根：`D:\\output\\results\\hisilicon_bench\\`（各臂 `<run>/caseN/`：PLY、`*_2x2.png`、`log.log`、`metrics_*.json`）")
     L.append("- 重建点云（按臂整理）：`D:\\dataset\\实验结果\\*-重建ply\\`")
     L.append("- PPT：`D:\\ppt\\`（20261223-…E8-40K新旧位姿.pptx、20261221-…E8-新旧位姿.pptx 等）")
