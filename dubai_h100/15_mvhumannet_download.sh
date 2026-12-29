@@ -3,6 +3,8 @@
 # 数据（12-23 实测清单）：main/main_data.tar.gz.part_000…023（24 卷 ≈1.11 TB）、depth/…part_000…009（≈0.45 TB）、
 #   normal/…part_000…004（≈0.22 TB）。每套是单个 tar.gz 切成的分卷，下齐后按序 cat 再解压（解压脚本待写）。
 # 断点：modelscope SDK 对 .incomplete 续传；本脚本外层再套重试循环。
+# ⚠️ 2026-12-29：高并发反复断线后 SDK 会把文件标 DEFERRED（E1020 recovery budget exhausted）且不再自动重试，
+#    必须带 --retry-failed 才能重置预算——已写进命令；并发别开太高（12 路实测打满预算，改 8 路）。
 #
 # 用法（登录节点）：
 #   bash dubai_h100/15_mvhumannet_download.sh run            # nohup + ionice -c3 后台下 main（默认）；MVH_SETS="main depth" 可多套
@@ -72,7 +74,7 @@ for i in $(seq 1 '"$MVH_RETRIES"'); do
     echo "[$(date "+%F %T")] 第 $i 次启动"
     ionice -c3 nice -n 10 "'"$MS_PY"'" -c "import sys; from modelscope_hub.cli.main import run_cmd; sys.exit(run_cmd())" \
         download --dataset "'"$REPO"'" --local_dir "'"$RAW"'" '"${inc[*]}"' \
-        --max-workers '"$MVH_JOBS"' --continue-on-error && { echo "[$(date "+%F %T")] ✅ 下载完成"; exit 0; }
+        --max-workers '"$MVH_JOBS"' --continue-on-error --retry-failed && { echo "[$(date "+%F %T")] ✅ 下载完成"; exit 0; }
     echo "[$(date "+%F %T")] ⚠️ 第 $i 次中断，$((i * 30))s 后续传"; sleep $((i * 30))
 done
 echo "❌ 重试耗尽，重跑 run 续传"; exit 1' </dev/null 2>&1 | sed -u -E "s/(token|Token|Signature|Credential|security-token|AccessKeyId)=[^& \"]+/\1=<TOKEN>/g" >> "$log" &
