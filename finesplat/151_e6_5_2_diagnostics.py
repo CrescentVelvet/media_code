@@ -46,7 +46,7 @@ m140 = m143.m140
 m141 = m143.m141
 m70 = m140.m70
 
-LABELS = ["A1", "B4_8K", "A", "B", "C", "D", "D_full", "B4_shared"]
+LABELS = ["A1", "B4_8K", "A", "B", "C", "D", "B4_shared"]
 PRIMARY_LABELS = ["A1", "B4_8K", "A", "B", "C", "D"]
 CONTRASTS = [
     ("D", "B4_8K", "D − B4_8K"),
@@ -55,7 +55,6 @@ CONTRASTS = [
     ("C", "A", "C − A"),
     ("D", "C", "D − C"),
     ("B", "A", "B − A"),
-    ("D", "D_full", "D − D_full（回放对照）"),
     ("B4_shared", "B4_8K", "B4_shared − B4_8K（回放对照）"),
 ]
 PARTITION_PAIRS = [
@@ -501,16 +500,17 @@ def _eval_task(task: dict, models: dict, branches: dict, device: torch.device,
     t0 = time.perf_counter()
     _cam_a1, raw_a1_f = m141.full_model_field(models["A1"], inp, tgt, amp=False)
     _cam_b4, raw_b4_f = m141.full_model_field(models["B4_8K"], inp, tgt, amp=False)
-    _cam_d, raw_d_f = m141.full_model_field(models["D_full"], inp, tgt, amp=False)
+    # 完整 C 模型（A1 非颜色参数 + 8K 卷积 + 8K SH 行）只用于独立复核 C 侧 feature；
+    # 它装了 8K 卷积，几何解码行也随之变化，绝不能当作 D 的几何；D 的几何始终来自 G/A1。
+    _cam_c, raw_c_full_f = m141.full_model_field(models["C_full"], inp, tgt, amp=False)
     torch.cuda.synchronize()
     t_raw = time.perf_counter() - t0
     raw_a1 = m140.snapshot_field(raw_a1_f)
     raw_b4 = m140.snapshot_field(raw_b4_f)
-    raw_d = m140.snapshot_field(raw_d_f)
+    raw_c_full_feature = raw_c_full_f.feature.detach().clone()
 
     g_base_info = m143._check_g_matches_raw_a1(g_snap, raw_a1, label0)
     geom_b4 = _geom_compare(raw_a1, raw_b4, f"{label0} B4_vs_A1")
-    geom_d = _geom_compare(raw_a1, raw_d, f"{label0} D_full_vs_A1")
 
     # C 侧共享前段：A=A1/A1, B=A1 conv+8K rows, C=8K conv+A1 rows, D=8K/8K
     t0 = time.perf_counter()
@@ -541,12 +541,10 @@ def _eval_task(task: dict, models: dict, branches: dict, device: torch.device,
     fields = {
         "A1": raw_a1,
         "B4_8K": raw_b4,
-        "D_full": raw_d,
     }
     expects = {
         "A1": raw_a1,
         "B4_8K": raw_b4,
-        "D_full": raw_d,
     }
     merge_reps = {}
     for lab, feat in (("A", feat_A), ("B", feat_B), ("C", feat_C), ("D", feat_D), ("B4_shared", feat_B4s)):
@@ -557,17 +555,17 @@ def _eval_task(task: dict, models: dict, branches: dict, device: torch.device,
         fields[lab] = merged
         expects[lab] = csnap
 
-    # 原生 A1 / B4 / D_full 与共享路径特征回放
+    # 原生 A1 / B4 / C_full 与共享路径特征回放
     feat_eq = {
         "A_vs_raw_A1": float(m140._max_abs(feat_A, raw_a1.feature)),
         "B4_shared_vs_raw_B4": float(m140._max_abs(feat_B4s, raw_b4.feature)),
-        "D_vs_raw_D_full": float(m140._max_abs(feat_D, raw_d.feature)),
+        "D_feature_vs_full_C": float(m140._max_abs(feat_D, raw_c_full_feature)),
     }
     for k, v in feat_eq.items():
         _require(v == 0.0, f"{label0} {k} feature max_abs={v} 非零")
 
     model_for = {
-        "A1": models["A1"], "B4_8K": models["B4_8K"], "D_full": models["D_full"],
+        "A1": models["A1"], "B4_8K": models["B4_8K"],
         "A": models["A1"], "B": models["A1"], "C": models["A1"], "D": models["A1"],
         "B4_shared": models["A1"],
     }
@@ -591,14 +589,13 @@ def _eval_task(task: dict, models: dict, branches: dict, device: torch.device,
     torch.cuda.synchronize()
     t_render = time.perf_counter() - t0
 
-    # 回放差值：A/A1, B4_shared/B4, D/D_full（heldout + self）
+    # 回放差值：A/A1, B4_shared/B4（heldout + self）；D 的 C feature 对独立完整 C 模型
     replay = {
         "A_vs_A1_heldout_max_abs": float(m140._max_abs(renders["A"][0], renders["A1"][0])),
         "A_vs_A1_self_max_abs": float(m140._max_abs(renders["A"][1], renders["A1"][1])),
         "B4_shared_vs_B4_heldout_max_abs": float(m140._max_abs(renders["B4_shared"][0], renders["B4_8K"][0])),
         "B4_shared_vs_B4_self_max_abs": float(m140._max_abs(renders["B4_shared"][1], renders["B4_8K"][1])),
-        "D_vs_D_full_heldout_max_abs": float(m140._max_abs(renders["D"][0], renders["D_full"][0])),
-        "D_vs_D_full_self_max_abs": float(m140._max_abs(renders["D"][1], renders["D_full"][1])),
+        "D_feature_vs_full_C_max_abs": float(feat_eq["D_feature_vs_full_C"]),
     }
     for k, v in replay.items():
         _require(math.isfinite(v) and v == 0.0, f"{label0} replay {k}={v} 非零")
@@ -633,7 +630,7 @@ def _eval_task(task: dict, models: dict, branches: dict, device: torch.device,
         "geometry_vs_A1": {}, "hook_geom": {}, "alpha": {}, "ed": {},
     }
     for lab in LABELS:
-        if lab in ("A1", "B4_8K", "D_full"):
+        if lab in ("A1", "B4_8K"):
             # raw B4/D 已由 geom_b4/geom_d 逐位核对；A1 由 _check_g_matches_raw_a1
             pass
         else:
@@ -737,7 +734,7 @@ def _eval_task(task: dict, models: dict, branches: dict, device: torch.device,
         "metrics": metrics,
         "replay": {
             "g_vs_raw_a1": g_base_info,
-            "a1_b4_geom": {"B4_vs_A1": geom_b4, "D_full_vs_A1": geom_d},
+            "a1_b4_geom": {"B4_vs_A1": geom_b4},
             "feature": feat_eq,
             "render": replay,
             **check_acc,
@@ -745,7 +742,7 @@ def _eval_task(task: dict, models: dict, branches: dict, device: torch.device,
         "coverage": coverage,
         "timing": timing,
     }
-    del meta, g_field, g_snap, raw_a1_f, raw_b4_f, raw_d_f, raw_a1, raw_b4, raw_d, fields, expects, renders, hooks, alphas
+    del meta, g_field, g_snap, raw_a1_f, raw_b4_f, raw_c_full_f, raw_c_full_feature, raw_a1, raw_b4, fields, expects, renders, hooks, alphas
     if coverage is not None:
         del coverage
     torch.cuda.empty_cache()
@@ -883,8 +880,7 @@ def _all_replay_acceptance(records: list[dict]) -> dict:
     for r in records:
         n += 1
         rp = r["replay"]
-        max_geom = max(max_geom, max(float(v or 0.0) for v in rp["a1_b4_geom"]["B4_vs_A1"].values()),
-                       max(float(v or 0.0) for v in rp["a1_b4_geom"]["D_full_vs_A1"].values()))
+        max_geom = max(max_geom, max(float(v or 0.0) for v in rp["a1_b4_geom"]["B4_vs_A1"].values()))
         max_feat = max(max_feat, max(float(v) for v in rp["feature"].values()))
         max_render = max(max_render, max(float(v) for v in rp["render"].values()))
         for lab, v in rp["hook_geom"].items():
@@ -936,7 +932,7 @@ def _write_summary_md(path: Path, report: dict, split_summaries: dict,
              f"{acc['max_alpha_abs']:.3g} / {acc['max_ed_abs']:.3g}**；"
              f"replay feature/render max_abs = **{acc['max_replay_feature_abs']:.3g} / "
              f"{acc['max_replay_render_abs']:.3g}**。")
-    L.append("- A 复现 A1、B4_shared 复现 B4 8K、D 复现 D_full：所有场景 feature/render 逐位检查通过。")
+    L.append("- A 复现 A1、B4_shared 复现 B4 8K：所有场景 feature/render 逐位检查通过；D 的 C feature 与独立完整 C 模型 feature 逐位一致，D 几何由 G/A1 冻结检查。")
     L.append("")
     if numeric and numeric.get("performed") and numeric.get("domains"):
         L.append("### 同进程重算 vs 旧存档（test）")
@@ -960,7 +956,7 @@ def _write_summary_md(path: Path, report: dict, split_summaries: dict,
         L.append("")
     L.append("## 2. 交叉消融（同进程；G 固定 A1）")
     L.append("")
-    L.append("A= A1 conv + A1 SH，B=A1 conv + 8K SH，C=8K conv + A1 SH，D=8K conv + 8K SH；B4_8K 为原始前向，D_full 为完整 C 权重模型回放。")
+    L.append("A= A1 conv + A1 SH，B=A1 conv + 8K SH，C=8K conv + A1 SH，D=8K conv + 8K SH；B4_8K 为原始前向；D 的几何始终来自 G/A1，D 的 C feature 由独立完整 C 模型 feature 回放核对。")
     L.append("")
     for dom in report["domains"]:
         ds = split_summaries.get("test", {}).get(dom)
@@ -970,7 +966,7 @@ def _write_summary_md(path: Path, report: dict, split_summaries: dict,
         L.append("")
         L.append("| 标签 | self | heldout | self_viewavg | heldout_viewavg |")
         L.append("|---|---:|---:|---:|---:|")
-        for lab in PRIMARY_LABELS + ["D_full", "B4_shared"]:
+        for lab in PRIMARY_LABELS + ["B4_shared"]:
             if lab not in ds["metrics"]:
                 continue
             m = ds["metrics"][lab]
@@ -1041,7 +1037,7 @@ def _write_summary_md(path: Path, report: dict, split_summaries: dict,
     L.append("## 6. 结论与交付")
     L.append("")
     L.append(f"- 冻结/回放验收：**{'通过' if acc['all_zero'] else '失败'}**（{acc['n_tasks']} 任务，几何/hook/alpha/ED/feature/render 均逐项核对）。")
-    L.append("- 权重控制：B4 非颜色参数与 A1 逐位一致；A1/B4 原生输出由共享路径回放；D 由 D_full 完整权重回放。")
+    L.append("- 权重控制：B4 非颜色参数与 A1 逐位一致；A1/B4 原生输出由共享路径回放；D 的 C feature 由独立完整 C 模型 feature 回放核对，几何始终由 G/A1 冻结检查。")
     if numeric and numeric.get("domains"):
         flags = [f"{dom}:{m}" for dom, nd in numeric["domains"].items()
                  for m, st in nd["d_minus_b4"].items() if st["needs_investigation"]]
@@ -1162,13 +1158,13 @@ def main() -> int:
         })
     _write_json(out / "windows.json", windows)
 
-    # 构建 A1、B4 8K、完整 D_full（B4 非颜色=A1，再装 8K 卷积/颜色行）。
+    # 构建 A1、B4 8K、完整 C 模型 C_full（B4 非颜色=A1，再装 8K 卷积 + 8K SH 行；仅用于 feature 复核）。
     t0 = time.perf_counter()
     model_a1, cfg, info_a1 = m70.build_model(args.repo, args.cfg, str(a1_path),
                                              int(args.in_res), False, dev)
     model_b4, _, info_b4 = m70.build_model(args.repo, args.cfg, str(b4_8k_path),
                                            int(args.in_res), False, dev)
-    model_d_full, _, info_d = m70.build_model(args.repo, args.cfg, str(b4_8k_path),
+    model_c_full, _, info_c = m70.build_model(args.repo, args.cfg, str(b4_8k_path),
                                               int(args.in_res), False, dev)
     model_e8 = None
     if args.figures:
@@ -1176,19 +1172,19 @@ def main() -> int:
                                                int(args.in_res), False, dev)
     else:
         info_e8 = None
-    for m in (model_a1, model_b4, model_d_full) + ((model_e8,) if model_e8 is not None else ()):
+    for m in (model_a1, model_b4, model_c_full) + ((model_e8,) if model_e8 is not None else ()):
         m.eval()
         for p in m.parameters():
             p.requires_grad_(False)
     log(f"✅ 模型构建完成 {time.perf_counter() - t0:.1f}s "
-        f"missing A1/B4/D/E8={info_a1.get('missing')}/{info_b4.get('missing')}/"
-        f"{info_d.get('missing')}/{info_e8.get('missing') if info_e8 else '-'}")
+        f"missing A1/B4/C_full/E8={info_a1.get('missing')}/{info_b4.get('missing')}/"
+        f"{info_c.get('missing')}/{info_e8.get('missing') if info_e8 else '-'}")
 
     branch_A = _new_branch(model_a1, dev)
     row_ids = branch_A.row_ids.detach().cpu()
     state_cmp = _state_compare_noncolor(model_a1, model_b4, row_ids)
     _require(state_cmp["noncolor_equal"], f"B4 非颜色参数与 A1 不一致: {state_cmp['noncolor_mismatches'][:3]}")
-    _install_c_into_full_model(model_d_full, row_ids, ema8, dev)
+    _install_c_into_full_model(model_c_full, row_ids, ema8, dev)
 
     branches = {"A": branch_A}
     branches["B"] = _new_branch(model_a1, dev)
@@ -1211,7 +1207,7 @@ def main() -> int:
     for ti, task in enumerate(all_tasks, 1):
         log(f"[{ti}/{len(all_tasks)}] {task['split']}/{task['domain']}/{task['scene']}")
         rec, figs = _eval_task(task, {
-            "A1": model_a1, "B4_8K": model_b4, "D_full": model_d_full,
+            "A1": model_a1, "B4_8K": model_b4, "C_full": model_c_full,
         }, branches, dev, cfg, args, model_e8=model_e8)
         recs[task["split"]][task["domain"]].append(rec)
         figure_cases.extend(figs)
