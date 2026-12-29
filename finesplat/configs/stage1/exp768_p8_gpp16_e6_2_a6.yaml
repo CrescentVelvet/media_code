@@ -33,6 +33,7 @@ model:
 data:
   data_path: ""
   a6_mode: "on"
+  a6_scannetpp_span: [20, 40]
   a6_manifest: ""
   a6_context_views: 10
   a6_novel_views: 5
@@ -66,7 +67,8 @@ training:
   beta2: 0.95
   lr: 0.0000015
   train_steps: 20000
-  stop_steps: 20000
+  stop_steps: 5000
+  scheduler_type: cosine
   resume_ckpt: ""
   reset_training_state: true
   checkpoint_dir: ""
@@ -114,3 +116,6 @@ training:
   a6_dl_soft_scale: 0.8
   a6_random_bg_prob: 0.25
   a6_random_bg_seed: 777
+  a6_init_ckpt: ""
+  a6_calibration_file: ""
+  a6_log_dir: ""

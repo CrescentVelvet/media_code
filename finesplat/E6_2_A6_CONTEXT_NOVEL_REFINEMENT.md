@@ -2,7 +2,7 @@
 
 **2026-12-30 · E6-2-A6（简称 A6）定为七源联合精修，首轮只跑一组。** 从选定的 A5 EMA 暖启动，不改网络结构和部署路径。目标是保留墙地几何，改善人物镜框、手指、表盘和轻微透明。原六项改动继续合并，数据配方加入 ScanNet++，WildRGB-D 暂用现有三类。
 
-**状态为待修复，未训练。** `b0c28363` 只实现了六源初版，存在已复现的启动和评测错误。七源配方尚未实现，不能直接提交。下文阈值和超参数均为初值。先看 [七源清单与窗口](#a6-data) · [审查清单](#a6-review) · [执行指令](#a6-handoff)。
+**状态：七源代码已修复并通过本地回归，尚未训练。** 2026-12-30 修复轮在 `b0c28363` 之后实现了七源配方与全部 §7 P0/P1 修复；本地 159 回归（CPU，12 项 + 快照/编译/语法）通过。0 步 GPU 对拍、32 窗梯度标定、3K Chamfer、200 步预检与 5K/20K 续训尚未运行（本机 WSL 的 gsplat 无 CUDA 扩展）。下文阈值和超参数仍为初值，未锁定。先看 [七源清单与窗口](#a6-data) · [修复轮记录](#a6-fixlog) · [审查清单](#a6-review) · [执行指令](#a6-handoff)。
 
 [实验表](EXPERIMENTS.md) · [权重路线图](E6_2_TWO_STAGE_TRAINING.md) · [A5 实拍与覆盖诊断](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-case25) · [A5 选档](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-eval) · [E7 实测](E7_ALPHA_BG.md#L554)
 
@@ -184,6 +184,22 @@ H100 A5 正式 `a5_run.yaml` 四项系数依次为 **1000 / 358.85989 / 0.837131
 - **原提交报告的本地自测**：10+5 无重复选帧；平面/遮挡/画外/无效深度/边界合成测试；射线距离与相机 Z 深度区分；可见性 1.0/0.7/0.2/未知权重；覆盖率 0.98/0.90 与 C/N 归一化；DL3DV 软权重停止梯度；随机背景重合成数值与梯度；WildRGB-D 动态采样、DDP 8 卡分片、断点恢复；六源路径/内参/有效深度/官方划分审计；隔离仓幂等补丁；Python 编译与 `bash -n`。
 - **尚未运行**：0 步 A5/A6 同权重 GPU 输出对拍、固定窗口梯度标定、200 步预检、3K 等效 Chamfer 非零梯度、显存/吞吐统计、5K/20K 断点续训和正式训练。`159` 的 GPU 入口仍需修复，但本机 WSL 的 gsplat 报无 CUDA toolkit，未作为本机通过项。
 - **已知边界**：opaque 0.98 增强只对通过数据核验的可信掩码启用；157 初版只查文件命中，尚不能证明训练像素有效，未命中时明确记为未启用并保留 N 其余有效表面的 0.90。UE 脸内 mask 走 `face_masks/inner`、`face_masks` 或显式路径；其余源需提供 `opaque_mask_path` 或 `opaque_masks_dir`，不能把普通有效深度冒充可靠不透明表面。
+
+### 6.2 七源修复轮记录（2026-12-30，本地代码完成，未训练）
+
+本轮仅改本地代码、测试与文档，未启动训练、未提交 GPU 作业、未改服务器与共享 2Xplat、未改 A4/A5 历史清单、未 push。完整复现与逐条证据见 `159_check_a6.py --suite local` 的 JSON 报告。
+
+- **七源契约统一**：`a6_step_sampler.py` / `a6_data.py` / `156` / `157` / `158` / `a6_runtime.py` 的来源顺序、权重（15/20/10/5/5/10/35）与深度资格一致；DL3DV 固定为无深度源（index 6），未知 source_id 直接报错，去掉 `min(sid,5)`。20 步 × 全局 8 严格得到 24/32/16/8/8/16/56。
+- **数据入口**：`157` 从 A4 manifest 的 HS/UE/G/B/Wild/DL 与 ScanNet++ `lists/*.txt` 建独立 `E6-2-A6-manifest-v2`；UE 按 146 身份与 373/9/34 严格划分（dev=emory/natalia/tori，final 五身份），DL 去重并排除 dev/test 各 24，Wild 只用 cake/cellphone/razor 911/30 并核对官方 nvs_list，ScanNet++ 856/50/50 且 test 无深度；所有路径 `resolve(strict=True)`、源间互斥、按 `audit_frames` 实际解码抽检；失败时抛错不写 ok manifest。`wildrgbd_expanded` 明确 `not_enabled`。
+- **选帧与动态采样**：`158` 用正则兼容本地与 H100 的 `frame_window_mode=random` 两种 upstream；A6 分支统一走 `a6_data.select`（ScanNet++ 20–40 转换后帧间隔专属窗口，视频保留原窗口，无序源全帧候选），C10+N5 无重复补齐；补丁幂等、拒绝非 `.a6-isolated`/symlink/未知布局。`A6StepSampler` 32 位种子、逐批 yield、Wild 类间均衡类内无放回轮转、8 卡分片与 `start_step` 恢复；`a6_data.fetch` 仅同源（Wild 同类）确定性重试、记录每次拒绝、耗尽报错，`MaskError` 不换场景；临时恢复 NumPy 全局 RNG。
+- **掩码契约**：`a6_data` 支持显式 `opaque_regions`/`opaque_mask_path`/`face_inner_mask_path`，UE `face_masks/inner` 与 `face_masks/<stem>.png`（146b 实际产物），其余源 `opaque_masks[_dir]/<stem>`；按真实帧名/稀疏 frame id 查，不在切片后按局部序号；同 stem 多扩展名冲突、显式缺文件、损坏、未知区域均 `MaskError`；已 768² 对齐标注不再裁切；`coverage_exclude_path` 以 bit 128 排除；DL3DV 直接返回空掩码。空掩码记 `present` 位但 `nonempty_views=0`。
+- **156 六项监督**：`compute_gt_visibility` 在 `no_grad` + 关闭 autocast 的 FP32 下运行（768² 同相机平面 FP32/BF16 均 589,824/589,824；射线距离与相机 z 分离、遮挡/单可见/画外/无效/边界/分块/空掩码测试通过）；覆盖 0.98/0.90 与 C/N 0.5:0.5，DL3DV 无 GT 不计入；DL `0.2+0.8*stopgrad(A)`；随机背景仅 C 的可靠不透明∩有效深度，按合格视角为分母（200 窗实测命中率 0.2545），种子含窗口 `sample_seed`；`compute_a6_geometry` 只对 C 输入距离、N 的 5 张深度/双向 Chamfer，2K→3K ramp，并统计双向点数；`region_metrics` 按 face/body/hand/wall/floor/opaque 记录标注/非空/像素/α<0.98 占比。
+- **续训与指纹**：`a6_runtime.py` 新增 `configure`/`stamp`/`should_save`/`log_batch`/`validate_restart`；checkpoint 写 `a6` 指纹（manifest、A5 起点、配置、标定文件哈希、世界大小），每 2K + 5K + 15K + 终点保存；0 步要求 step=0、优化器空、调度器初态、新 EMA=模型；resume 要求指纹/步数/世界大小一致、EMA 已恢复、优化器非空；NaN/Inf 改为抛错；`load_ckpt` 失败直接报错，`auto_resume_job` 改 `strict=True`；`log_batch` 全 rank 逐样本写 `a6_samples_rank{r}.jsonl`。
+- **标定 161**：固定 32 窗 = 4/6/4/4/3/6/5（Wild 每类 1），step=3000；在 DPT 头与 Gaussian 头分别测裁剪前 `input_distance / target_depth / target_coverage / chamfer / chamfer_p_to_gt / chamfer_gt_to_p` 梯度与有限/非零比例，逐源 + 配方加权总体；DL 排除几何分母；低命中/零值/非有限写 `status=blocked` 并非零退出；输出绑定 checkpoint/manifest/config/windows/payload 哈希；不自动写回 YAML。
+- **评测 160**：解析唯一数字 case id（`case25_nopose_recentered` → 25，保留原名），34 例、case25 四 ROI、case11/16 手部、10 输入 + 9 中点；中点 K 由 768 输入内参显式换算到 704；统一解包 `(1,V,4,4)/(V,4,4)` 相机，`_gaussian_expansion` 与 `_visible_contribution_stats` 修复维度并按墙/地/离面/大投影半径分别统计可见贡献；UE 用同一 `可靠 GT ∩ A5 α>0.5 ∩ A6 α>0.5` 共同掩码重算双方 MAE/P95/n，身份等权；`tgt_cov` 保留全图分母并新增 `tgt_cov_over_valid`；配对差用 A6−A5、bootstrap（种子 777，2000 次）与方向感知胜平负（PSNR 高好，MAE/LPIPS/漂浮率低好，计数与覆盖率不判胜负）；各域报 planned/succeeded/failed/common/failure_reasons/worst3，严格模式失败/空指标/配对不足非零退出且不写通过状态；新增 ScanNet++ 50 例域与 DL 深/浅分离；`wildrgbd_expanded` 不再回退别名。145 修复 `input_indices` 按 `reshape(-1)[vi]` 取值与 UE 可视化写评测输出目录。
+- **入口**：`30` 重写为七源入口；`A6_OUT` 导出后再切目录，复制/补丁/13b/训练失败即停；`formal` 禁用，必须 `short`（0→5K）→ 评测 → `resume`（5K→20K，同一 20K cosine 周期、同一 ckpt 目录）；校验 5K/15K/20K checkpoint 落地；`13b` 新增 `--a6-init-ckpt`/`--a6-calibration-file`，`--skip-01g` 也强制检查 EMA 键、model/ema 键一致与 decoder `gpp×23` 行数。
+
+**本轮本地实测（WSL Python 3.11 / torch 2.8.0+cu128，GPU 无 gsplat CUDA 扩展）**：`159 --suite local` 12 项功能测试 + 快照 29 文件入口 `--help` + 编译 29 文件 + `bash -n 30` 全部通过；`156` 自检 A5/A6 state_dict 163 键同构；`161 --self-check` 通过。**未验证**：真实 gsplat 光栅化下的 0 步 A5/A6 输出对拍、六源 3K 双向 Chamfer 梯度、32 窗标定实际数值、200 步预检的显存/吞吐/损失统计、5K/20K GPU 断点续训、真实数据全量 157 审计与 160 端到端评测（均待 H100 执行）。
 
 <a id="a6-review"></a>
 ## 7. `b0c28363` 审查记录与修复验收（2026-12-30）

@@ -302,7 +302,7 @@ def _save_ply(path: Path, xyz: np.ndarray, score: np.ndarray):
 
 def evaluate_ue_scene(model, label: str, path: Path, cfg, device: torch.device, seed: int,
                       pair_masks: dict | None = None, collect_pair: bool = False,
-                      save_visuals: bool = False) -> dict:
+                      save_visuals: bool = False, visual_dir: Path | None = None) -> dict:
     rng = np.random.default_rng(seed)
     sample = m144.load_window_sample(path, "ue", cfg, rng, num_inputs=10, num_targets=2,
                                      load_target_images=save_visuals, load_regions=True, eval_mode=True)
@@ -378,7 +378,9 @@ def evaluate_ue_scene(model, label: str, path: Path, cfg, device: torch.device, 
         per_target.append(rec)
         own_masks.append(np.packbits(own.cpu().numpy()).tolist() if collect_pair else None)
         if save_visuals and t == 0:
-            _save_ue_panel(path.parent / f"ue_{label}_t0_panel.png",
+            _vdir = Path(visual_dir) if visual_dir is not None else (Path.cwd() / "eval_visuals")
+            _vdir.mkdir(parents=True, exist_ok=True)
+            _save_ue_panel(_vdir / f"ue_{label}_t0_panel.png",
                            d_m.cpu().numpy(), ed_m.cpu().numpy(), alpha.cpu().numpy(),
                            Fm.cpu().numpy(), V[t].cpu().numpy(), reliable.cpu().numpy())
     # 汇总逐视角 → 场景（仅非空项均值）。
@@ -427,7 +429,7 @@ def evaluate_ue_scene(model, label: str, path: Path, cfg, device: torch.device, 
                 continue
             vi = min(int(gid) // per_view, int(batch["input_indices"].shape[1]) - 1)
             top.append({"gaussian_id": int(gid), "F_total": float(val),
-                        "input_view": vi, "input_frame": int(batch["input_indices"][vi].item()),
+                        "input_view": vi, "input_frame": int(batch["input_indices"].reshape(-1)[vi].item()),
                         "source_view": vi, "hit_count": int((contrib_total > 0).sum().item()) if False else None})
     rec = {
         "scene": sample["scene_name"], "scene_path": str(path), "identity": sample["identity"],
@@ -438,8 +440,10 @@ def evaluate_ue_scene(model, label: str, path: Path, cfg, device: torch.device, 
         "attempts": int(sample.get("attempts", 1)),
     }
     if save_visuals:
+        _vdir = Path(visual_dir) if visual_dir is not None else (Path.cwd() / "eval_visuals")
+        _vdir.mkdir(parents=True, exist_ok=True)
         xyz = g.xyz[0].detach().cpu().numpy()
-        _save_ply(path.parent / f"ue_{label}_all_points.ply", xyz, contrib_total.detach().cpu().numpy())
+        _save_ply(_vdir / f"ue_{label}_all_points.ply", xyz, contrib_total.detach().cpu().numpy())
     if collect_pair:
         rec["_pair_masks"] = {f"{path}:{t}": own_masks[t] for t in range(len(own_masks))}
     return rec

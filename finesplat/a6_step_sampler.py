@@ -7,8 +7,6 @@ sample seed is a pure function of ``(seed, global_step, slot, manifest)``.
 That makes DDP sharding, fixed-window calibration, checkpoint resume and
 multi-process runs reproducible without saving sampler RNG state.
 
-Source proportions follow A6 exactly: Hypersim / UE / G-Objaverse /
-BlendedMVS / WildRGB-D / DL3DV = 20 / 20 / 10 / 5 / 10 / 35 percent.
 One 20-step cycle has an exact integer count for global batch 8.
 """
 from __future__ import annotations
@@ -22,13 +20,14 @@ from typing import Any, Iterable, Iterator
 import numpy as np
 
 
-SOURCE_NAMES = ("hypersim", "ue", "gobjaverse", "blendedmvs", "wildrgbd", "dl3dv")
+SOURCE_NAMES = ("hypersim", "ue", "gobjaverse", "blendedmvs", "wildrgbd", "scannetpp", "dl3dv")
 DEFAULT_WEIGHTS = {
-    "hypersim": 0.20,
+    "hypersim": 0.15,
     "ue": 0.20,
     "gobjaverse": 0.10,
     "blendedmvs": 0.05,
-    "wildrgbd": 0.10,
+    "wildrgbd": 0.05,
+    "scannetpp": 0.10,
     "dl3dv": 0.35,
 }
 _CYCLE_STEPS = 20
@@ -39,7 +38,7 @@ def stable_seed(*parts: Any) -> int:
     """Return a process-independent uint64 seed (FNV-1a over stringified parts)."""
     h = 1469598103934665603
     for part in parts:
-        for b in str(part).encode("utf-8"):
+        for b in (str(part) + "\0").encode("utf-8"):
             h ^= b
             h = (h * 1099511628211) & _MASK64
     return int(h)
@@ -115,7 +114,7 @@ def choose_context_novel_indices(
 
 
 class A6StepSampler:
-    """Step-indexed batch sampler for the six-source A6 training recipe.
+    """Step-indexed batch sampler for the seven-source A6 training recipe.
 
     ``dataset`` must be a ``DynamicInputDataset`` with ``data_path``. The A6
     manifest produced by ``157_prepare_a6_data.py`` supplies the full source
@@ -157,15 +156,13 @@ class A6StepSampler:
             raise FileNotFoundError(f"A6 manifest 不存在: {manifest_path}")
         self.manifest_path = manifest_path
         self.manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
-        if self.manifest.get("format") != "E6-2-A6-manifest-v1":
+        if self.manifest.get("format") != "E6-2-A6-manifest-v2":
             raise ValueError(f"A6 manifest format 不符: {self.manifest.get('format')!r}")
         if self.manifest.get("status") != "ok":
             raise ValueError(f"A6 manifest 未通过门禁: {self.manifest.get('blockers', [])[:5]}")
-        weights = self.manifest.get("target_weights") or DEFAULT_WEIGHTS
-        self.weights = {name: float(weights.get(name, 0.0)) for name in SOURCE_NAMES}
-        total_w = sum(self.weights.values())
-        if abs(total_w - 1.0) > 1e-9:
-            raise ValueError(f"A6 六源权重之和必须为 1，实得 {total_w}")
+        self.weights = self.manifest.get("target_weights")
+        if self.weights != DEFAULT_WEIGHTS:
+            raise ValueError(f"A6 七源配比不符 {self.weights}")
 
         dataset_paths = [os.path.normpath(os.path.abspath(str(p))) for p in dataset.data_path]
         self._path_to_index = {p: i for i, p in enumerate(dataset_paths)}
@@ -189,7 +186,7 @@ class A6StepSampler:
             self.source_indices[src] = idxs_sorted
 
         wild_cats = self.manifest.get("wildrgbd_categories") or {}
-        if not wild_cats:
+        if set(wild_cats) != {"cake", "cellphone", "razor"}:
             raise ValueError("A6 manifest 缺 WildRGB-D 类别分组")
         self.wild_categories: dict[str, list[int]] = {}
         wild_seen: set[int] = set()
@@ -215,6 +212,9 @@ class A6StepSampler:
                 f"WildRGB-D 类别池与总池不一致: cats={len(wild_seen)} total={len(self.source_indices['wildrgbd'])}"
             )
         self.wild_cat_names = sorted(self.wild_categories)
+        flat = [i for pool in self.source_indices.values() for i in pool]
+        if sorted(flat) != list(range(len(dataset_paths))):
+            raise ValueError("A6 sources must partition data_path exactly")
 
         self._cycle_cache: dict[int, list[list[str]]] = {}
         self._perm_cache: dict[tuple[str, int], np.ndarray] = {}
@@ -235,7 +235,8 @@ class A6StepSampler:
                 "world_size": self.world_size, "rank": self.rank}
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
-        self.seed = int(state.get("seed", self.seed))
+        if any(state[k] != getattr(self, k) for k in ("seed", "world_size", "rank")):
+            raise ValueError("A6 incompatible sampler state")
         self.start_step = int(state.get("start_step", self.start_step))
 
     # -- deterministic helpers ---------------------------------------------
@@ -278,7 +279,7 @@ class A6StepSampler:
         else:
             ordinal = counters[source] - 1
             scene_idx = self._scene_from_cycle(source, self.source_indices[source], ordinal)
-        sample_seed = stable_seed("a6-sample", self.seed, step, slot, source)
+        sample_seed = stable_seed("a6-sample", self.seed, step, slot, source) % 2**32
         return scene_idx, sample_seed
 
     def iter_records(self, start_step: int | None = None, stop_steps: int | None = None) -> Iterator[dict[str, Any]]:
@@ -306,22 +307,24 @@ class A6StepSampler:
                 }
 
     def __iter__(self) -> Iterator[list[tuple[int, int, int]]]:
-        per_step: list[list[tuple[int, int, int]]] = [[] for _ in range(max(0, self.stop_steps - self.start_step))]
+        batch = []
         for rec in self.iter_records():
-            if rec["rank"] != self.rank:
-                continue
-            step_pos = rec["global_step"] - self.start_step
-            if 0 <= step_pos < len(per_step):
-                per_step[step_pos].append((rec["scene_idx"], 0, rec["sample_seed"]))
-        for batch in per_step:
-            if len(batch) != self.batch_size_per_gpu:
-                raise RuntimeError(
-                    f"A6 sampler rank={self.rank} 局部 batch={len(batch)} != {self.batch_size_per_gpu}"
-                )
-            yield batch
+            if rec["rank"] == self.rank:
+                batch.append((rec["scene_idx"], 0, rec["sample_seed"]))
+                if len(batch) == self.batch_size_per_gpu:
+                    yield batch
+                    batch = []
 
 
-__all__ = [
-    "SOURCE_NAMES", "DEFAULT_WEIGHTS", "A6StepSampler",
-    "choose_context_novel_indices", "stable_seed",
-]
+def fixed_windows(sampler):
+    """One globally ordered calibration set independent of world size."""
+    windows = []
+    for src, count in zip(SOURCE_NAMES, (4, 6, 4, 4, 3, 6, 5)):
+        for i in range(count):
+            cat = sampler.wild_cat_names[i] if src == "wildrgbd" else None
+            pool = sampler.wild_categories[cat] if cat else sampler.source_indices[src]
+            tag = cat or src
+            idx = sampler._scene_from_cycle(tag, pool, 0 if cat else i)
+            seed = stable_seed("fixed", sampler.seed, tag, i) % 2**32
+            windows.append((src, (idx, 0, seed)))
+    return windows

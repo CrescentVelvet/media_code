@@ -32,8 +32,10 @@ from torch.nn import functional as F
 HERE = Path(__file__).resolve().parent
 ENTRY_MODULE = "src.commands.exp448_entry"
 ENTRY_CLASS = "A6TwoExpert"
-SOURCE_NAMES = ("hypersim", "ue", "gobjaverse", "blendedmvs", "wildrgbd", "dl3dv")
+SOURCE_NAMES = ("hypersim", "ue", "gobjaverse", "blendedmvs", "wildrgbd", "scannetpp", "dl3dv")
 DL3DV_ID = SOURCE_NAMES.index("dl3dv")
+DEPTH_SOURCE_IDS = tuple(i for i, name in enumerate(SOURCE_NAMES) if name != "dl3dv")
+REGION_NAMES = ("face", "body", "hand", "wall", "floor", "opaque")
 
 DEFAULTS = {
     "context_weight": 0.6,
@@ -156,19 +158,30 @@ def _stable_seed(*parts: Any) -> int:
 
 def sample_random_backgrounds(batch: int, views: int, mask: torch.Tensor, probability: float,
                               seed: int, step: int, rank: int = 0,
-                              device: torch.device | str = "cpu") -> tuple[torch.Tensor, torch.Tensor]:
-    """Draw one uniform RGB background per eligible input view."""
+                              device: torch.device | str = "cpu",
+                              window_seed: Any = 0) -> tuple[torch.Tensor, torch.Tensor]:
+    """Draw one uniform RGB background per eligible view.
+
+    The seed key includes the window/sample seed so a fixed calibration window
+    gets the same background at step 3000, while distinct windows differ.
+    """
     import numpy as np
     bg = torch.zeros((batch, views, 3), device=device, dtype=torch.float32)
     enabled = torch.zeros((batch, views), device=device, dtype=torch.bool)
     if probability <= 0.0:
         return bg, enabled
     eligible = mask.reshape(batch, views, -1).any(dim=-1).detach().cpu().numpy()
+    if isinstance(window_seed, torch.Tensor):
+        window_seed = window_seed.detach().reshape(-1).cpu().tolist()
+    if not isinstance(window_seed, (list, tuple)):
+        window_seed = [window_seed] * batch
     for bi in range(batch):
+        ws = int(window_seed[bi]) if bi < len(window_seed) else int(window_seed[0])
         for vi in range(views):
             if not eligible[bi, vi]:
                 continue
-            rng = np.random.default_rng(_stable_seed("a6-bg", seed, step, rank, bi, vi))
+            rng = np.random.default_rng(
+                _stable_seed("a6-bg-v1", int(seed), ws, int(step), int(rank), bi, vi))
             u = rng.random(4)
             if float(u[0]) < float(probability):
                 enabled[bi, vi] = True
@@ -178,17 +191,24 @@ def sample_random_backgrounds(batch: int, views: int, mask: torch.Tensor, probab
 
 def apply_random_background_mse(render_white: torch.Tensor, alpha: torch.Tensor,
                                 mask: torch.Tensor, gt: torch.Tensor, probability: float,
-                                seed: int, step: int, rank: int = 0) -> tuple[torch.Tensor, dict[str, Any]]:
+                                seed: int, step: int, rank: int = 0,
+                                window_seed: Any = 0) -> tuple[torch.Tensor, dict[str, Any]]:
     b, v = render_white.shape[:2]
-    bg, enabled = sample_random_backgrounds(b, v, mask, probability, seed, step, rank, render_white.device)
+    mask = mask.to(device=render_white.device).bool()
+    eligible = mask.reshape(b, v, -1).any(dim=-1).detach()
+    bg, enabled = sample_random_backgrounds(
+        b, v, mask, probability, seed, step, rank, render_white.device, window_seed)
     mixed = recompose_with_background(render_white, alpha, mask, bg)
     err2 = (mixed - gt).square().mean(dim=2)
     white_err2 = (render_white - gt).square().mean(dim=2)
     err2 = torch.where(enabled[:, :, None, None], err2, white_err2)
-    info = {"background": bg.detach(), "enabled": enabled.detach(),
-            "eligible": mask.reshape(b, v, -1).any(dim=-1).detach(),
-            "background_frac": float(enabled.float().mean().item()) if enabled.numel() else 0.0}
+    elig_n = int(eligible.sum().item())
+    en_n = int(enabled.sum().item())
+    info = {"background": bg.detach(), "enabled": enabled.detach(), "eligible": eligible,
+            "eligible_views": elig_n, "enabled_views": en_n,
+            "background_frac": (float(en_n) / float(elig_n)) if elig_n else 0.0}
     return err2, info
+
 
 def compute_gt_visibility(
     target_depth: torch.Tensor,
@@ -209,43 +229,82 @@ def compute_gt_visibility(
     w_unknown: float = 1.0,
     chunk: int = 65536,
 ) -> dict[str, Any]:
-    """Cross-view GT visibility weights for novel views.
+    """Cross-view GT visibility weights for novel views (FP32, no_grad).
 
     Codes: 0 multi-visible(1.0), 1 single-visible(0.7), 2 confirmed occlusion
     (0.2), 3 unknown target-invalid, 4 unknown all-outside, 5 unknown missing
     context depth, 6 unknown unresolved/contradiction. Camera-to-point distance
-    is Euclidean ray length; camera z is used only for front-of-camera tests.
+    is the Euclidean ray length; camera z is used only for front-of-camera.
     """
+    dev = target_depth.device if torch.is_tensor(target_depth) else torch.device("cpu")
+    device_type = "cuda" if dev.type == "cuda" else "cpu"
+    with torch.no_grad(), torch.autocast(device_type=device_type, enabled=False):
+        return _compute_gt_visibility_fp32(
+            target_depth, target_valid, context_depth, context_valid,
+            target_c2w, target_fxfycxcy, context_c2w, context_fxfycxcy,
+            scale_f, max_dist, tau_abs_m, tau_rel, w_multi, w_single,
+            w_occluded, w_unknown, chunk)
+
+
+@torch.no_grad()
+def _compute_gt_visibility_fp32(target_depth, target_valid, context_depth, context_valid,
+                                target_c2w, target_fxfycxcy, context_c2w, context_fxfycxcy,
+                                scale_f, max_dist, tau_abs_m, tau_rel,
+                                w_multi, w_single, w_occluded, w_unknown, chunk):
     td = _as_bvt(target_depth)
     tv = _as_bvt(target_valid)
     cd = _as_bvt(context_depth)
     cv = _as_bvt(context_valid)
     if td is None or tv is None or cd is None or cv is None:
         raise ValueError("GT visibility 缺 depth/valid")
+    td = td.float()
+    cd = cd.float()
     tv = tv.bool()
     cv = cv.bool()
     B, N, H, W = td.shape
     C = cd.shape[1]
+    if int(cd.shape[0]) != B:
+        raise ValueError(f"GT visibility batch 不一致: target={B} context={cd.shape[0]}")
     if context_c2w.shape[:2] != (B, C) or target_c2w.shape[:2] != (B, N):
         raise ValueError("GT visibility 相机数量不匹配")
     dev = td.device
+    tc2w = target_c2w.to(device=dev, dtype=torch.float32)
+    tintr = target_fxfycxcy.to(device=dev, dtype=torch.float32)
+    cc2w = context_c2w.to(device=dev, dtype=torch.float32)
+    cintr = context_fxfycxcy.to(device=dev, dtype=torch.float32)
+    if torch.is_tensor(scale_f):
+        sf_t = scale_f.detach().float().reshape(-1).to(dev)
+    else:
+        sf_t = torch.tensor([float(scale_f)], device=dev)
+
+    def _scale(bi: int) -> float:
+        if sf_t.numel() == 1:
+            return float(sf_t[0].item())
+        if sf_t.numel() >= (bi + 1) * C:
+            return float(sf_t[bi * C].item())
+        if sf_t.numel() >= B:
+            return float(sf_t[bi].item())
+        return float(sf_t[0].item())
+
     weights = torch.full((B, N, H, W), float(w_unknown), device=dev, dtype=torch.float32)
     codes = torch.full((B, N, H, W), 3, device=dev, dtype=torch.uint8)
     reason_counts = {k: 0 for k in ("multi", "single", "occluded", "unknown_invalid",
                                     "unknown_all_outside", "unknown_missing_depth",
                                     "unknown_unresolved")}
     stats_views = []
+    maxd = float(max_dist)
     for bi in range(B):
-        sf = scale_f[bi].reshape(-1)[0] if torch.is_tensor(scale_f) and scale_f.ndim > 0 else scale_f
-        sf = float(sf)
+        sf = _scale(bi)
+        ctx_centers = cc2w[bi, :, :3, 3]
+        ctx_R = cc2w[bi, :, :3, :3]
         for ni in range(N):
-            tn = target_c2w[bi, ni].float()
-            ti = target_fxfycxcy[bi, ni].float()
+            tn = tc2w[bi, ni]
+            ti = tintr[bi, ni]
             fx_n, fy_n, cx_n, cy_n = [float(x) for x in ti[:4]]
             o_n, R_n = tn[:3, 3], tn[:3, :3]
             vmask = tv[bi, ni].reshape(-1)
-            dtarget = td[bi, ni].reshape(-1).float()
-            valid_target = vmask & torch.isfinite(dtarget) & (dtarget > 0) & (dtarget < 0.95 * float(max_dist))
+            dtarget = td[bi, ni].reshape(-1)
+            valid_target = vmask & torch.isfinite(dtarget) & (dtarget > 0) & (dtarget < 0.95 * maxd)
             valid_idx = torch.nonzero(valid_target, as_tuple=False).reshape(-1)
             if valid_idx.numel() == 0:
                 reason_counts["unknown_invalid"] += H * W
@@ -257,9 +316,6 @@ def compute_gt_visibility(
             all_occluded = torch.ones(H * W, device=dev, dtype=torch.bool)
             any_missing = torch.zeros(H * W, device=dev, dtype=torch.bool)
             any_contra = torch.zeros(H * W, device=dev, dtype=torch.bool)
-            ctx_centers = context_c2w[bi, :, :3, 3].float()
-            ctx_R = context_c2w[bi, :, :3, :3].float()
-            ctx_intr = context_fxfycxcy[bi].float()
             for start in range(0, int(valid_idx.numel()), int(chunk)):
                 ids = valid_idx[start:start + int(chunk)]
                 ys = torch.div(ids, W, rounding_mode="floor").float()
@@ -277,25 +333,22 @@ def compute_gt_visibility(
                 contra = torch.zeros(ids.numel(), device=dev, dtype=torch.bool)
                 for ci in range(C):
                     rel = points - ctx_centers[ci][None, :]
-                    # Row vectors times R = R^T @ (p-o), i.e. camera coordinates.
-                    pc = rel @ ctx_R[ci]
+                    pc = rel @ ctx_R[ci]  # R^T (p - o): camera coordinates
                     z = pc[:, 2]
                     pos = z > 1e-6
                     zs = z.clamp_min(1e-8)
-                    fx_c, fy_c, cx_c, cy_c = [float(x) for x in ctx_intr[ci, :4]]
+                    fx_c, fy_c, cx_c, cy_c = [float(x) for x in cintr[bi, ci, :4]]
                     u = fx_c * pc[:, 0] / zs + cx_c - 0.5
                     v = fy_c * pc[:, 1] / zs + cy_c - 0.5
                     ui = torch.round(u).long()
                     vi = torch.round(v).long()
                     inside = pos & (ui >= 0) & (ui < W) & (vi >= 0) & (vi < H)
-                    ui_c = ui.clamp(0, W - 1)
-                    vi_c = vi.clamp(0, H - 1)
-                    idx_c = vi_c * W + ui_c
-                    Dc = cd[bi, ci].reshape(-1)[idx_c].float()
-                    valid_c_depth = cv[bi, ci].reshape(-1)[idx_c] & torch.isfinite(Dc) & (Dc > 0) & (Dc < 0.95 * float(max_dist))
+                    idx_c = vi.clamp(0, H - 1) * W + ui.clamp(0, W - 1)
+                    Dc = cd[bi, ci].reshape(-1)[idx_c]
+                    valid_c_depth = (cv[bi, ci].reshape(-1)[idx_c] & torch.isfinite(Dc)
+                                     & (Dc > 0) & (Dc < 0.95 * maxd))
                     cand = inside & valid_c_depth
-                    inframe = inside
-                    missing_here = inframe & ~cand
+                    missing_here = inside & ~cand
                     d = rel.norm(dim=-1)
                     tau = torch.maximum(torch.full_like(Dc, float(tau_abs_m) * sf),
                                         float(tau_rel) * Dc.clamp_min(0.0))
@@ -304,7 +357,7 @@ def compute_gt_visibility(
                     con = cand & (d < Dc - tau)
                     vc += vis.to(torch.int32)
                     cc += cand.to(torch.int32)
-                    ic += inframe.to(torch.int32)
+                    ic += inside.to(torch.int32)
                     occl &= (~cand) | occ
                     missing |= missing_here
                     contra |= con
@@ -321,7 +374,8 @@ def compute_gt_visibility(
             occluded = not_seen & (cand_count > 0) & all_occluded & (~any_missing) & (~any_contra)
             all_outside = not_seen & (inframe_count == 0)
             missing_depth = not_seen & (~occluded) & (~all_outside) & (any_missing | (cand_count == 0))
-            unresolved = v2 & (~multi) & (~single) & (~occluded) & (~all_outside) & (~missing_depth)
+            unresolved = (v2 & (~multi) & (~single) & (~occluded)
+                          & (~all_outside) & (~missing_depth))
             w = torch.full_like(dtarget, float(w_unknown))
             w = torch.where(multi, torch.full_like(w, float(w_multi)), w)
             w = torch.where(single, torch.full_like(w, float(w_single)), w)
@@ -353,7 +407,8 @@ def coverage_loss(alpha_c: torch.Tensor, alpha_n: torch.Tensor,
                   c_valid: torch.Tensor | None, n_valid: torch.Tensor | None,
                   n_vis_code: torch.Tensor | None,
                   goal_opaque: float = 0.98, goal_regular: float = 0.90) -> dict[str, Any]:
-    """A6 coverage: C reliable opaque -> 0.98; N confirmed-visible opaque -> 0.98, other GT-valid -> 0.90."""
+    """A6 coverage: C reliable opaque -> 0.98; N confirmed-visible opaque -> 0.98,
+    other GT-valid -> 0.90; DL3DV (no valid depth) contributes nothing."""
     dev = alpha_c.device
     B, C, H, W = alpha_c.shape
     N = alpha_n.shape[1]
@@ -361,21 +416,22 @@ def coverage_loss(alpha_c: torch.Tensor, alpha_n: torch.Tensor,
                   else c_opaque.to(dev).bool())
     n_opaque_t = (torch.zeros((B, N, H, W), dtype=torch.bool, device=dev) if n_opaque is None
                   else n_opaque.to(dev).bool())
-    c_valid_t = torch.ones_like(c_opaque_t) if c_valid is None else c_valid.to(dev).bool()
+    c_valid_t = torch.zeros_like(c_opaque_t) if c_valid is None else c_valid.to(dev).bool()
     n_valid_t = torch.zeros_like(n_opaque_t) if n_valid is None else n_valid.to(dev).bool()
     m_c = c_opaque_t & c_valid_t & torch.isfinite(alpha_c)
     rel_c = F.relu(torch.full_like(alpha_c, float(goal_opaque)) - alpha_c) * m_c.float()
     den_c = m_c.float().sum()
-    loss_c = rel_c.sum() / den_c if bool((den_c > 0).item()) else alpha_c.sum() * 0.0
-    confirmed = torch.zeros_like(n_valid_t) if n_vis_code is None else (n_vis_code.to(dev) <= 1)
+    c_ok = bool((den_c > 0).item())
+    loss_c = rel_c.sum() / den_c if c_ok else alpha_c.sum() * 0.0
+    confirmed = (n_vis_code.to(dev) <= 1) if n_vis_code is not None else torch.zeros_like(n_valid_t)
     m_n = n_valid_t & torch.isfinite(alpha_n)
     m_enh = m_n & n_opaque_t & confirmed
     goal_n = torch.where(m_enh, torch.full_like(alpha_n, float(goal_opaque)),
                          torch.full_like(alpha_n, float(goal_regular)))
     rel_n = F.relu(goal_n - alpha_n) * m_n.float()
     den_n = m_n.float().sum()
-    loss_n = rel_n.sum() / den_n if bool((den_n > 0).item()) else alpha_n.sum() * 0.0
-    c_ok, n_ok = bool((den_c > 0).item()), bool((den_n > 0).item())
+    n_ok = bool((den_n > 0).item())
+    loss_n = rel_n.sum() / den_n if n_ok else alpha_n.sum() * 0.0
     if c_ok and n_ok:
         total = 0.5 * loss_c + 0.5 * loss_n
     elif c_ok:
@@ -384,11 +440,20 @@ def coverage_loss(alpha_c: torch.Tensor, alpha_n: torch.Tensor,
         total = loss_n
     else:
         total = (alpha_c.sum() + alpha_n.sum()) * 0.0
+    ac, an = alpha_c.detach(), alpha_n.detach()
+    c_low = (ac[m_c] < float(goal_opaque)).float()
+    n_low = (an[m_n] < goal_n.detach()[m_n]).float()
+    n_enh_low = (an[m_enh] < float(goal_opaque)).float()
     return {"total": total, "c": loss_c, "n": loss_n,
             "c_valid": c_ok, "n_valid": n_ok,
             "c_pixels": int(den_c.item()), "n_pixels": int(den_n.item()),
             "n_enhanced_pixels": int(m_enh.sum().item()),
-            "n_standard_pixels": int((m_n & ~m_enh).sum().item())}
+            "n_standard_pixels": int((m_n & ~m_enh).sum().item()),
+            "c_needed_pixels": int(c_low.sum().item()),
+            "n_needed_pixels": int(n_low.sum().item()),
+            "n_enhanced_needed_pixels": int(n_enh_low.sum().item()),
+            "c_low_frac": (float(c_low.mean().item()) if c_low.numel() else None),
+            "n_low_frac": (float(n_low.mean().item()) if n_low.numel() else None)}
 
 
 def chamfer_ramp(step: int, start: int = 2000, end: int = 3000) -> float:
@@ -398,16 +463,92 @@ def chamfer_ramp(step: int, start: int = 2000, end: int = 3000) -> float:
         return 1.0
     return float(min(1.0, max(0.0, (step - start) / float(end - start))))
 
+def _chamfer_grid_counts(ed: torch.Tensor, alpha: torch.Tensor, gt: torch.Tensor,
+                         valid: torch.Tensor, alpha_min: float, grid_side: int,
+                         max_dist: float) -> tuple[int, int, int]:
+    t, h, w = ed.shape
+    side = max(4, min(int(grid_side), h, w))
+    ys = torch.linspace(0, h - 1, side, device=ed.device).round().long().unique()
+    xs = torch.linspace(0, w - 1, side, device=ed.device).round().long().unique()
+    yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+    yy, xx = yy.reshape(-1), xx.reshape(-1)
+    n_gt = n_pred = n_views = 0
+    with torch.no_grad():
+        for i in range(t):
+            dg = gt[i, yy, xx]
+            vg = valid[i, yy, xx] & torch.isfinite(dg) & (dg > 0) & (dg < 0.95 * float(max_dist))
+            dp = ed[i, yy, xx]
+            ap = alpha[i, yy, xx]
+            vp = vg & torch.isfinite(dp) & (dp > 0) & (ap > alpha_min)
+            if int(vg.sum()) < 8 or int(vp.sum()) < 8:
+                continue
+            n_gt += int(vg.sum().item())
+            n_pred += int(vp.sum().item())
+            n_views += 1
+    return n_gt, n_pred, n_views
+
+
+def region_metrics(region_bits: torch.Tensor | None,
+                   region_present: torch.Tensor | None,
+                   alpha_c: torch.Tensor | None, alpha_n: torch.Tensor | None,
+                   input_valid: torch.Tensor | None, target_valid: torch.Tensor | None,
+                   context_views: int) -> dict[str, dict[str, Any]]:
+    """Per-region trusted-surface statistics (after erosion, valid-depth gated)."""
+    out = {name: {"annotated_views": 0, "nonempty_views": 0, "c_nonempty_views": 0,
+                  "n_nonempty_views": 0, "pixels": 0, "alpha_lt_098": 0,
+                  "alpha_lt_098_frac": None} for name in REGION_NAMES}
+    if region_bits is None:
+        return out
+    rb = region_bits.detach().to(torch.uint8)
+    if rb.ndim == 3:
+        rb = rb.unsqueeze(0)
+    B = int(rb.shape[0])
+    rp = region_present.detach() if region_present is not None else None
+    if rp is not None and rp.ndim == 1:
+        rp = rp.unsqueeze(0)
+    ac = alpha_c.detach() if alpha_c is not None else None
+    an = alpha_n.detach() if alpha_n is not None else None
+    cv = input_valid.detach().bool() if input_valid is not None else None
+    nv = target_valid.detach().bool() if target_valid is not None else None
+    c = int(context_views)
+    for k, name in enumerate(REGION_NAMES):
+        bit = 1 << k
+        rec = out[name]
+        low = total = 0
+        for bi in range(B):
+            mask = (rb[bi] & bit) != 0
+            annot = ((rp[bi] & bit) != 0) if rp is not None else mask.flatten(1).any(1)
+            nonempty = mask.flatten(1).any(1)
+            rec["annotated_views"] += int(annot.sum().item())
+            rec["nonempty_views"] += int((annot & nonempty).sum().item())
+            rec["c_nonempty_views"] += int((annot[:c] & nonempty[:c]).sum().item())
+            rec["n_nonempty_views"] += int((annot[c:] & nonempty[c:]).sum().item())
+            mc = mask[:c] & (cv[bi][:c] if cv is not None else torch.ones_like(mask[:c]))
+            mn = mask[c:] & (nv[bi][c:c + mask.shape[0] - c] if nv is not None
+                             else torch.ones_like(mask[c:]))
+            rec["pixels"] += int(mc.sum().item()) + int(mn.sum().item())
+            if ac is not None and an is not None and ac.shape[1] == c and an.shape[1] == mask.shape[0] - c:
+                low += int(((ac[bi] < 0.98) & mc).sum().item())
+                low += int(((an[bi] < 0.98) & mn).sum().item())
+                total += int(mc.sum().item()) + int(mn.sum().item())
+        rec["alpha_lt_098"] = low
+        rec["alpha_lt_098_frac"] = (float(low) / float(total)) if total else None
+    return out
+
+
 def compute_a6_geometry(model: Any, g: Any, cameras: Any,
                         input_depth: dict[str, torch.Tensor],
                         target_depth: dict[str, torch.Tensor],
                         context_views: int, novel_views: int,
                         step: int, weights: dict[str, float]) -> dict[str, Any]:
     """A5 geometry terms restricted to C input distance and N depth/Chamfer."""
+    w = {**DEFAULTS, **dict(weights)}
+    if int(g.xyz.shape[0]) != 1:
+        raise ValueError("A6 geometry rasterizer 目前要求每卡 batch=1（全局 batch 8 = 8×1）")
     dev = g.xyz.device
-    h, w = int(model.height), int(model.width)
+    h, w_px = int(model.height), int(model.width)
     stride = int(getattr(model.appearance_expert, "gaussian_stride", 1) or 1)
-    gh, gw = h // stride, w // stride
+    gh, gw = h // stride, w_px // stride
     zero = g.xyz.sum() * 0.0
     inp = _as_bvt(input_depth.get("depth"))
     inp_v_raw = _as_bvt(input_depth.get("valid"))
@@ -432,43 +573,47 @@ def compute_a6_geometry(model: Any, g: Any, cameras: Any,
     loss_depth = loss_pg = loss_gp = zero
     n_tgt = 0
     chamfer_views = 0
+    chamfer_gt_pts = chamfer_pred_pts = 0
     if tgt is not None and tgt_v is not None and tgt.shape[1] >= context_views + novel_views:
         tgt_n = tgt[:, context_views:context_views + novel_views].to(dev)
         tgt_v_n = tgt_v[:, context_views:context_views + novel_views].to(dev)
         vmask = tgt_v_n & torch.isfinite(tgt_n) & (tgt_n > 0) & (tgt_n < 0.95 * float(model.max_dist))
-        if int(g.xyz.shape[0]) != 1:
-            raise ValueError("A6 geometry rasterizer 目前要求每卡 batch=1（全局 batch 8 = 8×1）")
         ed, al, _ = A4.rasterize_depth_or_z(
             g, cameras.pred_t_c2w[:, context_views:context_views + novel_views],
             cameras.pred_t_fxfycxcy[:, context_views:context_views + novel_views],
-            h, w, float(model.near_plane), float(model.far_plane),
+            h, w_px, float(model.near_plane), float(model.far_plane),
             int(model.opacity_degree), mode="ray", return_meta=False,
         )
-        wd = (vmask[0] & (al > weights["depth_alpha_min"])).float()
+        wd = (vmask[0] & (al > w["depth_alpha_min"])).float()
         sd = F.smooth_l1_loss((ed - tgt_n[0]) / float(model.max_dist), torch.zeros_like(ed),
-                              reduction="none", beta=weights["depth_smooth_beta"])
+                              reduction="none", beta=w["depth_smooth_beta"])
         loss_depth, _, _ = A4._weighted_view_mean(sd, wd)
         n_tgt = int(vmask[0].sum().item())
-        if step >= weights["chamfer_start_step"]:
+        if step >= w["chamfer_start_step"]:
             ch = A5.visible_chamfer_terms(
                 ed, al, tgt_n[0], vmask[0],
                 cameras.pred_t_c2w[0, context_views:context_views + novel_views],
                 cameras.pred_t_fxfycxcy[0, context_views:context_views + novel_views],
-                float(model.max_dist), weights["depth_alpha_min"],
-                int(weights["chamfer_grid_side"]), weights["chamfer_max_normalized"],
-                weights["depth_smooth_beta"])
+                float(model.max_dist), w["depth_alpha_min"],
+                int(w["chamfer_grid_side"]), w["chamfer_max_normalized"],
+                w["depth_smooth_beta"])
             loss_pg, loss_gp = ch["pred_to_gt"], ch["gt_to_pred"]
             chamfer_views = int(ch["valid_views"])
-    ramp = chamfer_ramp(int(step), int(weights["chamfer_start_step"]), int(weights["chamfer_ramp_end"]))
+            chamfer_gt_pts, chamfer_pred_pts, _ = _chamfer_grid_counts(
+                ed, al, tgt_n[0], vmask[0], w["depth_alpha_min"],
+                int(w["chamfer_grid_side"]), float(model.max_dist))
+    ramp = chamfer_ramp(int(step), int(w["chamfer_start_step"]), int(w["chamfer_ramp_end"]))
     chamfer = 0.5 * (loss_pg + loss_gp)
     return {
         "raw": {"input_distance": loss_in, "target_depth": loss_depth,
                 "chamfer_p_to_gt": loss_pg, "chamfer_gt_to_p": loss_gp},
-        "weighted": {"input_distance": weights["input_distance_weight"] * loss_in,
-                     "target_depth": weights["target_depth_weight"] * loss_depth,
-                     "chamfer": weights["chamfer_weight"] * ramp * chamfer},
+        "weighted": {"input_distance": w["input_distance_weight"] * loss_in,
+                     "target_depth": w["target_depth_weight"] * loss_depth,
+                     "chamfer": w["chamfer_weight"] * ramp * chamfer},
         "stats": {"step": int(step), "n_input_valid": n_in, "n_target_valid": n_tgt,
-                  "chamfer_views": chamfer_views, "chamfer_ramp": float(ramp)},
+                  "chamfer_views": chamfer_views, "chamfer_ramp": float(ramp),
+                  "chamfer_gt_points": int(chamfer_gt_pts),
+                  "chamfer_pred_points": int(chamfer_pred_pts)},
     }
 
 
@@ -567,17 +712,24 @@ def _make_a6_class(A5Class):
             self._a6_step = 0
             self._a6_last_raw: dict[str, torch.Tensor] = {}
             self._a6_last_stats: dict[str, Any] = {}
+            self._a6_sample_seed = None
+            self._a6_alpha_c = None
+            self._a6_alpha_n = None
             self._warned_empty_cov = False
-            try:
-                lp = float(config.training.lpips_loss_weight)
-            except Exception:
-                lp = 0.0
-            if lp > 0.0:
-                raise ValueError("A6 训练配方按文档仅定义 MSE+perceptual；不建议开启 lpips_loss_weight")
+            if float(config.training.get("lpips_loss_weight", 0.0)) > 0.0:
+                raise ValueError("A6 训练配方按文档仅定义 MSE+perceptual，不启用 lpips_loss_weight")
+            for _k in ("trans_loss_weight", "rot_loss_weight", "intrinsics_loss_weight"):
+                if float(config.training.get(_k, 0.0)) > 0.0:
+                    raise ValueError(f"A6 配方不含 {_k}")
+            if abs(float(config.training.get("l2_loss_weight", 1.0)) - 1.0) > 1e-9:
+                raise ValueError("A6 自定义分组 MSE 要求 training.l2_loss_weight=1.0")
             if self._a6_context_views + self._a6_novel_views != int(config.training.target_views[0]):
                 raise ValueError(
                     f"A6 context+novel={self._a6_context_views}+{self._a6_novel_views} "
                     f"!= target_views[0]={config.training.target_views[0]}")
+            if int(config.training.num_views[0]) != self._a6_context_views:
+                raise ValueError(
+                    f"A6 num_views[0]={config.training.num_views[0]} != {self._a6_context_views}")
             print(f"🧪 [A6] context/novel={self._a6_context_views}/{self._a6_novel_views} loss={self._a6_weights}")
 
         def set_training_step(self, step: int) -> None:
@@ -588,6 +740,9 @@ def _make_a6_class(A5Class):
             self._a6_source_id = input_data_dict.get("source_id", target_data_dict.get("source_id"))
             self._a6_input_opaque = input_data_dict.get("opaque_mask")
             self._a6_novel_opaque = target_data_dict.get("novel_opaque_mask")
+            self._a6_region_bits = input_data_dict.get("region_bits")
+            self._a6_region_present = input_data_dict.get("region_present")
+            self._a6_sample_seed = input_data_dict.get("sample_seed")
             self._a6_scale_f = input_data_dict.get("scale_f", input_data_dict.get("depth_scale_f"))
             self._a6_input_indices = input_data_dict.get("image_indices")
             self._a6_target_indices = target_data_dict.get("image_indices")
@@ -620,7 +775,8 @@ def _make_a6_class(A5Class):
             c, n = self._a6_context_views, self._a6_novel_views
             if target_images.shape[1] != c + n:
                 raise ValueError(f"A6 target view 数 {target_images.shape[1]} != {c}+{n}")
-            with torch.autocast(device_type="cuda", enabled=False):
+            dtype_ctx = "cuda" if gaussians.xyz.is_cuda else "cpu"
+            with torch.autocast(device_type=dtype_ctx, enabled=False):
                 renderings_raw, alphas_raw = GaussianRendererA6.apply(
                     gaussians.xyz, gaussians.feature, gaussians.scale,
                     gaussians.rotation, gaussians.opacity_precompute,
@@ -632,6 +788,9 @@ def _make_a6_class(A5Class):
             a_c, a_n = alphas[:, :c], alphas[:, c:]
             gt_c, gt_n = target_images[:, :c], target_images[:, c:]
             dev, B = gaussians.xyz.device, renders.shape[0]
+            self._a6_alpha_c = a_c.detach()
+            self._a6_alpha_n = a_n.detach()
+            zero = gaussians.xyz.sum() * 0.0
 
             src_ids = self._a6_source_id
             if src_ids is None:
@@ -640,18 +799,43 @@ def _make_a6_class(A5Class):
                 src_ids = src_ids.reshape(-1).to(dev).long()
                 if src_ids.numel() == 1 and B > 1:
                     src_ids = src_ids.expand(B)
-            input_depth = _as_bvt(self._a5_input_depth.get("depth"))
-            input_valid = _as_bvt(self._a5_input_depth.get("valid"))
+                if int(src_ids.min()) < 0 or int(src_ids.max()) >= len(SOURCE_NAMES):
+                    raise ValueError(
+                        f"A6 source_id 越界: {src_ids.tolist()} (期望 0..{len(SOURCE_NAMES) - 1})")
+
+            input_depth = _as_bvt(self._a5_input_depth.get("depth")) if self._a5_input_depth else None
+            input_valid = _as_bvt(self._a5_input_depth.get("valid")) if self._a5_input_depth else None
             input_valid = input_valid.bool() if input_valid is not None else None
-            target_depth = _as_bvt(self._a5_target_depth.get("depth"))
-            target_valid = _as_bvt(self._a5_target_depth.get("valid"))
-            target_valid = target_valid.bool() if target_valid is not None else None
-            c_opaque = self._a6_input_opaque
-            n_opaque = self._a6_novel_opaque
-            c_opaque = (torch.zeros((B, c, h, w), dtype=torch.bool, device=dev)
-                        if c_opaque is None else c_opaque.to(dev).bool())
-            n_opaque = (torch.zeros((B, n, h, w), dtype=torch.bool, device=dev)
-                        if n_opaque is None else n_opaque.to(dev).bool())
+            target_depth = _as_bvt(self._a5_target_depth.get("depth")) if self._a5_target_depth else None
+            target_valid_all = _as_bvt(self._a5_target_depth.get("valid")) if self._a5_target_depth else None
+            target_valid_all = target_valid_all.bool() if target_valid_all is not None else None
+            target_depth_n = (target_depth[:, c:c + n]
+                              if target_depth is not None and target_depth.shape[1] >= c + n else None)
+            target_valid_n = (target_valid_all[:, c:c + n]
+                              if target_valid_all is not None and target_valid_all.shape[1] >= c + n else None)
+
+            rb = self._a6_region_bits
+            if rb is not None:
+                rb = rb.to(dev)
+                if rb.ndim == 3:
+                    rb = rb.unsqueeze(0)
+                rb = rb.to(torch.uint8)
+                c_opaque = (rb[:, :c] & 63) != 0
+                n_opaque = (rb[:, c:c + n] & 63) != 0
+                excluded_c = (rb[:, :c] & 128) != 0
+                excluded_n = (rb[:, c:c + n] & 128) != 0
+            else:
+                c_opaque = (torch.zeros((B, c, h, w), dtype=torch.bool, device=dev)
+                            if self._a6_input_opaque is None else self._a6_input_opaque.to(dev).bool())
+                n_opaque = (torch.zeros((B, n, h, w), dtype=torch.bool, device=dev)
+                            if self._a6_novel_opaque is None else self._a6_novel_opaque.to(dev).bool())
+                excluded_c = torch.zeros_like(c_opaque)
+                excluded_n = torch.zeros_like(n_opaque)
+
+            c_valid_cov = ((input_valid if input_valid is not None else torch.zeros_like(c_opaque))
+                           & ~excluded_c)
+            n_valid_cov = ((target_valid_n if target_valid_n is not None else torch.zeros_like(n_opaque))
+                           & ~excluded_n)
 
             vis_code_all = torch.full((B, n, h, w), 3, dtype=torch.uint8, device=dev)
             vis_weight = torch.ones((B, n, h, w), dtype=torch.float32, device=dev)
@@ -662,23 +846,27 @@ def _make_a6_class(A5Class):
             elif not torch.is_tensor(sf_all):
                 sf_all = torch.tensor(sf_all, device=dev)
             sf_all = sf_all.float()
-            if sf_all.ndim == 1:
-                sf_all = sf_all.reshape(1, -1)
+            if sf_all.ndim == 0:
+                sf_all = sf_all.reshape(1, 1).expand(B, c)
+            elif sf_all.ndim == 1:
+                sf_all = sf_all.reshape(1, -1).expand(B, -1)
             for bi in range(B):
-                sid = int(src_ids[bi].item()) if src_ids.numel() > 0 else 0
+                sid = int(src_ids[bi].item())
+                sname = SOURCE_NAMES[sid]
                 if sid == DL3DV_ID:
-                    vis_weight[bi] = dl3dv_soft_weight(a_n[bi], self._a6_weights["dl_soft_min"],
-                                                        self._a6_weights["dl_soft_scale"])
-                    vis_reason[bi] = {"source": "dl3dv", "mode": "soft_alpha_stopgrad"}
+                    vis_weight[bi] = dl3dv_soft_weight(
+                        a_n[bi], self._a6_weights["dl_soft_min"], self._a6_weights["dl_soft_scale"])
+                    vis_reason[bi] = {"source": sname, "mode": "soft_alpha_stopgrad"}
                     continue
-                if target_depth is None or target_valid is None or input_depth is None or input_valid is None:
-                    vis_reason[bi] = {"source": SOURCE_NAMES[min(sid, 5)], "mode": "no_gt_depth"}
-                    continue
-                sf = sf_all[bi:bi + 1, :1].reshape(-1)[0] if sf_all.numel() else 1.0
+                if (target_depth_n is None or target_valid_n is None
+                        or input_depth is None or input_valid is None):
+                    raise ValueError(f"A6 深度源 {sname} 缺 depth/valid 张量，禁止静默跳过可见性")
+                sf = sf_all[bi, 0] if sf_all.numel() else 1.0
                 vres = compute_gt_visibility(
-                    target_depth[bi:bi + 1, c:c + n], target_valid[bi:bi + 1, c:c + n],
+                    target_depth_n[bi:bi + 1], target_valid_n[bi:bi + 1],
                     input_depth[bi:bi + 1], input_valid[bi:bi + 1],
-                    cameras.pred_t_c2w[bi:bi + 1, c:c + n], cameras.pred_t_fxfycxcy[bi:bi + 1, c:c + n],
+                    cameras.pred_t_c2w[bi:bi + 1, c:c + n],
+                    cameras.pred_t_fxfycxcy[bi:bi + 1, c:c + n],
                     cameras.pred_i_c2w[bi:bi + 1], cameras.pred_i_fxfycxcy[bi:bi + 1],
                     sf, float(self.max_dist),
                     float(self._a6_weights["visibility_tau_abs_m"]),
@@ -689,20 +877,29 @@ def _make_a6_class(A5Class):
                     float(self._a6_weights["visibility_unknown"]))
                 vis_weight[bi:bi + 1] = vres["weight"]
                 vis_code_all[bi:bi + 1] = vres["code"]
-                vis_reason[bi] = {"source": SOURCE_NAMES[min(sid, 5)], **vres["stats"]}
-            c_mask_for_bg = c_opaque & (input_valid if input_valid is not None else torch.ones_like(c_opaque))
+                vis_reason[bi] = {"source": sname}
+                vis_reason[bi].update(vres["stats"])
+
+            c_mask_for_bg = c_opaque & c_valid_cov
             bg_prob = 0.0 if self._a6_parity else float(self._a6_weights["random_bg_prob"])
+            window_seed = self._a6_sample_seed
+            if window_seed is None:
+                window_seed = [0] * B
+            elif torch.is_tensor(window_seed):
+                window_seed = window_seed.detach().reshape(-1).cpu().tolist()
+                if len(window_seed) == 1 and B > 1:
+                    window_seed = window_seed * B
+            rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
             err2_c, bg_info = apply_random_background_mse(
                 r_c, a_c, c_mask_for_bg, gt_c, bg_prob,
                 int(self._a6_weights["random_bg_seed"]), self._a6_step,
-                rank=torch.distributed.get_rank() if torch.distributed.is_initialized() else 0)
+                rank=rank, window_seed=window_seed)
             mse_c = _equal_view_mean(err2_c)
             err2_n = (r_n - gt_n).square().mean(dim=2)
             mse_n = weighted_mse(err2_n, vis_weight)
 
             perc_w = float(self._a6_weights["perceptual_weight"])
             perc_mod = getattr(self.loss_computer, "perceptual_loss_module", None)
-            zero = gaussians.xyz.sum() * 0.0
             if perc_w > 0.0 and perc_mod is not None:
                 pc = perc_mod(r_c.reshape(B * c, 3, h, w), gt_c.reshape(B * c, 3, h, w))
                 pn = perc_mod(r_n.reshape(B * n, 3, h, w), gt_n.reshape(B * n, 3, h, w))
@@ -713,9 +910,7 @@ def _make_a6_class(A5Class):
             l_c, l_n, rgb_total = _g["c"], _g["n"], _g["total"]
 
             cov = coverage_loss(
-                a_c, a_n, c_opaque, n_opaque,
-                input_valid, target_valid[:, c:c + n] if target_valid is not None else None,
-                vis_code_all,
+                a_c, a_n, c_opaque, n_opaque, c_valid_cov, n_valid_cov, vis_code_all,
                 float(self._a6_weights["coverage_goal_opaque"]),
                 float(self._a6_weights["coverage_goal_regular"]))
             if not cov["c_valid"] and not cov["n_valid"] and not self._warned_empty_cov:
@@ -734,30 +929,44 @@ def _make_a6_class(A5Class):
             opacity_mean = gaussians.opacity.sigmoid().mean()
             scale_mean = gaussians.scale.exp().mean()
             alpha_mean = alphas.mean()
+            regions = region_metrics(rb, self._a6_region_present, a_c.detach(), a_n.detach(),
+                                     input_valid, target_valid_all, c)
+            source_name = SOURCE_NAMES[int(src_ids[0].item())] if B else None
             self._a6_last_stats = {
                 "step": int(self._a6_step),
+                "source": source_name,
+                "source_id": int(src_ids[0].item()) if B else None,
                 "mse_c": float(mse_c.detach().item()), "mse_n": float(mse_n.detach().item()),
                 "perceptual_c": float(pc.detach().item()), "perceptual_n": float(pn.detach().item()),
                 "rgb_c": float(l_c.detach().item()), "rgb_n": float(l_n.detach().item()),
+                "bg": {"eligible_views": int(bg_info["eligible_views"]),
+                       "enabled_views": int(bg_info["enabled_views"]),
+                       "frac": float(bg_info["background_frac"])},
                 "bg_frac": float(bg_info["background_frac"]),
-                "bg_enabled_views": int(bg_info["enabled"].sum().item()),
-                "dl_soft_mean": float(vis_weight[src_ids == DL3DV_ID].mean().item()) if bool((src_ids == DL3DV_ID).any()) else None,
+                "bg_enabled_views": int(bg_info["enabled_views"]),
+                "dl_soft_mean": (float(vis_weight[src_ids == DL3DV_ID].mean().item())
+                                 if bool((src_ids == DL3DV_ID).any()) else None),
                 "vis_weight_mean": float(vis_weight.mean().item()),
                 "vis_multi_frac": float((vis_code_all == 0).float().mean().item()),
                 "vis_single_frac": float((vis_code_all == 1).float().mean().item()),
                 "vis_occluded_frac": float((vis_code_all == 2).float().mean().item()),
                 "vis_unknown_frac": float((vis_code_all >= 3).float().mean().item()),
                 "vis_reason": vis_reason,
-                "coverage": {k: (bool(cov[k]) if k.endswith("_valid") else int(cov[k]))
+                "coverage": {k: (bool(cov[k]) if k.endswith("_valid") else cov[k])
                              for k in ("c_valid", "n_valid", "c_pixels", "n_pixels",
-                                       "n_enhanced_pixels", "n_standard_pixels")},
+                                       "n_enhanced_pixels", "n_standard_pixels",
+                                       "c_needed_pixels", "n_needed_pixels",
+                                       "n_enhanced_needed_pixels", "c_low_frac", "n_low_frac")},
                 "coverage_total": float(cov["total"].detach().item()),
+                "regions": regions,
                 "input_distance_raw": float(geo["raw"]["input_distance"].detach().item()),
                 "target_depth_raw": float(geo["raw"]["target_depth"].detach().item()),
                 "chamfer_p_to_gt_raw": float(geo["raw"]["chamfer_p_to_gt"].detach().item()),
                 "chamfer_gt_to_p_raw": float(geo["raw"]["chamfer_gt_to_p"].detach().item()),
                 "chamfer_ramp": float(geo["stats"]["chamfer_ramp"]),
                 "chamfer_views": int(geo["stats"]["chamfer_views"]),
+                "chamfer_gt_points": int(geo["stats"]["chamfer_gt_points"]),
+                "chamfer_pred_points": int(geo["stats"]["chamfer_pred_points"]),
                 "n_input_valid": int(geo["stats"]["n_input_valid"]),
                 "n_target_valid": int(geo["stats"]["n_target_valid"]),
                 "alpha_mean": float(alpha_mean.detach().item()),
@@ -788,6 +997,8 @@ def _make_a6_class(A5Class):
                 a6_context_weight=torch.tensor(cw, device=dev),
                 a6_novel_weight=torch.tensor(nw, device=dev),
                 a6_bg_frac=torch.tensor(float(bg_info["background_frac"]), device=dev),
+                a6_bg_eligible_views=torch.tensor(float(bg_info["eligible_views"]), device=dev),
+                a6_bg_enabled_views=torch.tensor(float(bg_info["enabled_views"]), device=dev),
                 a6_vis_weight_mean=torch.tensor(float(vis_weight.mean().detach()), device=dev),
                 a6_vis_multi_frac=torch.tensor(float((vis_code_all == 0).float().mean()), device=dev),
                 a6_vis_single_frac=torch.tensor(float((vis_code_all == 1).float().mean()), device=dev),

@@ -72,6 +72,8 @@ def main() -> int:
     ap.add_argument("--a6-target-depth-w", default="", help="覆写 A6 target rendered depth 系数")
     ap.add_argument("--a6-coverage-w", default="", help="覆写 A6 coverage 系数")
     ap.add_argument("--a6-chamfer-w", default="", help="覆写 A6 Chamfer 系数")
+    ap.add_argument("--a6-init-ckpt", default="", help="A6 起点 EMA 路径（写进 training.a6_init_ckpt 供指纹使用；默认=--init-ckpt）")
+    ap.add_argument("--a6-calibration-file", default="", help="锁定的 A6 标定 JSON（写进 training.a6_calibration_file）")
     ap.add_argument("--no-perceptual", action="store_true",
                     help="perceptual_loss_weight=0（偏离官方 0.2，报告必须写明）")
     ap.add_argument("--class-name", default="src.commands.exp448_entry.KnownCameraTwoExpert")
@@ -164,6 +166,18 @@ def main() -> int:
     if a.a6_chamfer_w:
         txt = _setk(txt, "a6_chamfer_weight", a.a6_chamfer_w)
         overridden.append(f"a6_chamfer_weight={a.a6_chamfer_w}")
+    if a.a6_init_ckpt:
+        if not os.path.isfile(a.a6_init_ckpt):
+            raise SystemExit(f"❌ --a6-init-ckpt 不存在: {a.a6_init_ckpt}")
+        txt = _setk(txt, "a6_init_ckpt", f'"{a.a6_init_ckpt}"')
+        overridden.append(f"a6_init_ckpt={a.a6_init_ckpt}")
+    elif "A6TwoExpert" in a.class_name:
+        txt = _setk(txt, "a6_init_ckpt", f'"{a.init_ckpt}"')
+    if a.a6_calibration_file:
+        if not os.path.isfile(a.a6_calibration_file):
+            raise SystemExit(f"❌ --a6-calibration-file 不存在: {a.a6_calibration_file}")
+        txt = _setk(txt, "a6_calibration_file", f'"{a.a6_calibration_file}"')
+        overridden.append(f"a6_calibration_file={a.a6_calibration_file}")
     if a.no_perceptual:
         txt = _setk(txt, "perceptual_loss_weight", "0.0")
         overridden.append("perceptual_loss_weight=0.0（⚠️ 偏离官方 0.2）")
@@ -176,10 +190,19 @@ def main() -> int:
     # ── 起点 ckpt 与 yaml 的 gpp 一致性（2026-12-23）：防止「448/gpp64 配置 + 768/gpp16 起点」这类错配。
     #    解码器权重行数 = gpp × 23（每高斯 depth 1 + offset 2 + feature 12 + scale 3 + rot 4 + opacity 1），
     #    与分辩率无关，所以只能查 gpp；分辩率错配靠调用方显式 export E6_2_CFG_SRC 并在 01g 的 --expect-res 看。
-    if not a.skip_01g:
+    if True:
         import torch
         ck = torch.load(a.init_ckpt, map_location="cpu", weights_only=False)
-        sd = ck.get("ema") if isinstance(ck.get("ema"), dict) else ck.get("model", {})
+        if not isinstance(ck, dict):
+            raise SystemExit(f"❌ 起点 ckpt 不是 dict: {a.init_ckpt}")
+        if "A6TwoExpert" in a.class_name:
+            if not isinstance(ck.get("ema"), dict):
+                raise SystemExit(f"❌ A6 起点必须是含 'ema' 状态字（selected A5 EMA）的 ckpt: {a.init_ckpt}")
+            sd = ck["ema"]
+            if isinstance(ck.get("model"), dict) and set(ck["model"]) != set(sd):
+                raise SystemExit(f"❌ 起点 ckpt 的 model/ema state_dict 键集合不一致: {a.init_ckpt}")
+        else:
+            sd = ck.get("ema") if isinstance(ck.get("ema"), dict) else ck.get("model", {})
         rows = next((v.shape[0] for k, v in sd.items() if k.endswith("gaussian_decoder.1.weight")), None)
         if rows is None:
             raise SystemExit(f"❌ 起点 ckpt 里找不到 gaussian_decoder.1.weight：{a.init_ckpt}")
