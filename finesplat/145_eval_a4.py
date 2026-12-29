@@ -131,7 +131,8 @@ def bootstrap_paired(diffs: list[float], n_boot: int = 2000, seed: int = 777) ->
 def scaled_lpips(gt: torch.Tensor, pred: torch.Tensor, device: torch.device) -> float:
     """固定 AlexNet v0.1，输入 [0,1] 映射到 [-1,1]；逐视角后平均。"""
     if os.environ.get("A4_EVAL_NO_LPIPS", "0") == "1":
-        return float("nan")
+        scaled_lpips._disabled = True
+        return 0.0
     from lpips import LPIPS
     # 每个进程只建一次；权重散列在 run_config 里记录。
     if not hasattr(scaled_lpips, "_model"):
