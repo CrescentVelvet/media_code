@@ -305,3 +305,55 @@ $scene='/data/storage/el2/base/haps/entry/files/scenes/igs_1798516400876'
 - **模型查看：GPU。** 重建完成后由 Native GLES3（OpenGL ES 3.0）查看器在 Maleoon GPU 上渲染，支持 SH1、角范围视角约束和动态缩放。
 
 如果后续要把训练步骤压缩到 10 秒以内，CPU 路线余量已经很小，需要把前向/反向光栅化迁到 Vulkan compute 或重新设计更高效的移动并行内核。
+
+## 11. 训练后端与优化路线：PC CUDA、手机 CPU、B005 NPU（2026-12-29）
+
+### 11.1 PC 端高斯训练是什么，是否只是 GPU 加速
+
+不是把同一套 CPU 算法简单换成 GPU 跑，而是一套以 CUDA 为执行后端的完整训练实现。`train.py` 只用 Python/CPU 做场景加载、训练日程、相机采样、保存与评测。真正的高斯训练核心都在 C++/CUDA 内核里：
+
+- `instantgs/rasterizer/forward.cu`、`backward.cu`、`backward_step.cu`、`binning.cu`：高斯投影、tile 分配与排序、前向 α 合成、反向梯度传播，使用 warp shuffle、`atomicAdd`、`half2` FP16 等 CUDA 特性。
+- `instantgs/training/loss.cu`：融合的 3×3 SSIM 与 L1/L2 梯度，直接产出像素梯度。
+- `instantgs/training/optimizer_kernels.cu`、`storage/storage_kernels.cu`：Adam、EMA、动量/状态压缩与 gather/scatter。
+- `instantgs/training/densification/densification_kernels.cu`、`knn.cu`：kNN、结构张量、长轴分裂、clone/split/prune、opacity reset 等密度控制。
+- `instantgs/training/train_step.cpp`：把上述步骤组织成单步训练，并使用 CUDA graph 与异步执行降低 kernel 启动开销。
+
+因此 PC 与手机的差距有两层，一层是硬件算力，另一层是算法项和内核融合程度。手机端当前是把训练循环用 C++ 重写在 CPU 上，不能直接编译或复用官方 CUDA 代码，也不是加一个 GPU 开关就能切换。作为量级参考，同一 336² 输入、pair 1000 步，PC 官方在 RTX 3090 上设备训练耗时约 0.19 s，手机当前 QP1000 为 167.17 s，差距既包含 GPU 与 CPU 的算力差，也包含官方 kernel 的融合与并行化程度。
+
+### 11.2 手机端 InstantGS 当前用的是 CPU
+
+- `instantgs_mobile.cpp` 中 `constexpr int ... Threads = 6`，投影、排序、逐像素前向合成、反向传播、3×3 DSSIM、Adam 和密度控制全部在手机 CPU 的 C++ 代码里执行。
+- 当前内层循环没有使用 NEON intrinsics，也还没有针对移动缓存层级、SIMD 宽度和线程负载均衡做专门优化，属于“正确性优先”的实现。
+- `GpuInfo()` 只枚举 Vulkan 物理设备并检查 `VK_EXT_shader_buffer_float32_atomic_add`，源码注释明确写着 `Diagnostics only. The optimizer runs independently of the Vulkan driver.`。日志里的 `gpu=Maleoon 955 atomicAddF32=yes` 只说明硬件具备做 compute 的潜力，不表示训练已跑在 GPU 上。
+- 当前没有使用 NPU/NNRt 做高斯训练，也没有使用 Vulkan compute 做训练。重建后的查看器走 Native GLES3，在 Maleoon GPU 上做渲染，这一部分是 GPU 加速的。
+
+### 11.3 手机端有哪些优化空间
+
+可以优化，但需要区分“低风险 CPU 内核优化”和“换后端重写”。当前质量档是 1000 pair 步，等于 2000 次视角前反向，167 s 到 10 s 需要约 16.7 倍加速，单靠编译选项或线程调参达不到，必须同时压内核开销或迁移计算后端。
+
+| 方向 | 具体做法 | 预期收益与代价 | 建议优先级 |
+|---|---|---|---|
+| CPU 内核与内存优化 | 用 NEON 向量化逐像素合成与梯度更新；用查表或快速近似替代内层 `std::exp`；减少重复分配和整图遍历；融合 DSSIM、反向与 Adam；按缓存大小调整 band 划分与线程亲和性 | 常见移动端 C++ 内核约 1.5–3 倍空间，需逐项实测；不改算法和画质，风险最低 | **P0，先做** |
+| Vulkan compute 训练后端 | 把投影、tile binning/排序、前向 α 合成、反向梯度迁移到 compute shader，DSSIM/Adam 视情况保留或迁移；CPU 负责调度 | 收益最高，是把 1000 pair 步压向 10 s 的主要路线，但需要重写整套可微光栅器，并处理 float 原子加、数值一致性、功耗和驱动稳定性 | **P1，长期主路线** |
+| 算法与档位 | 已有的 QP250/QP500/QP1000 分档、收敛早停、渐进分辨率、按场景难度调步数 | 见效快，但会降质量或改预算；用户已明确当前先保效果，暂不默认启用 | P2，质量定型后再选 |
+| NPU / NNRt 做训练 | 尝试把固定形状的子步骤编译成 OMC | 不适合主训练循环。高斯数量、拓扑、优化器状态每步变化，还包含排序、原子累加和周期性密度控制，和 NNRt 静态图模型不匹配 | 不建议 |
+
+结论，手机端当前 CPU 训练有明确的低层优化空间，但若要在保持 SH1、pair、密度控制和 1000 步的前提下达到 10 秒以内，最终需要 Vulkan compute 训练后端，CPU 仅做编排和回退。NPU 更适合 B005 这类固定计算图的前馈推理。
+
+### 11.4 B005 端侧部署是否用了 NPU
+
+是的，B005 的主要计算在 NPU 上，并且是 NPU + Vulkan GPU + CPU 的异构分工，不是单一 NPU：
+
+| 设备 | 在 B005 中承担的工作 |
+|---|---|
+| NPU（NNRt） | 执行编译成 OMC 的前馈模型主体，包括 DPT 以及 Stage-1/2/3 的大部分主干分段。当前 17 个 `g_*` OMC 分段逐段编译检查均为 `NPU:1, CPU:0`。 |
+| Vulkan GPU（Maleoon 955） | 独立工作线程执行 GPU FP16 FlashAttention-2。Stage-2/3 的 NPU 段与 GPU 注意力按视角、按组流水重叠，减少串行等待。 |
+| CPU | 编排推理链、调用 NNRt 与 Vulkan、准备 PRoPE 的 P/P_inv 矩阵、部分高斯解码、内存拷贝和 FP32/FP16 数据整理。 |
+| GLES3 GPU | 重建完成后由 Native GLES3 查看器渲染高斯模型。 |
+
+实测口径（Kirin 9050，同一段 10 视角采集）：
+
+- 高清 768² / 10 视角：最终包 1 次预热 + 3 次计时为 27.40 / 27.23 / 27.35 s。一次完整拆解为 NPU 各段约 17.4 s、GPU 注意力约 13.1 s（其中约 5.6 s 与 NPU 重叠）、模型加载约 2.3 s、输入输出搬运约 1.8 s。
+- 快速 640² / 10 视角：一站式回放 17.73 / 17.82 s。
+
+B005 是前馈网络，每步计算图固定，权重和算子都可提前编译到 NPU 或 GPU，因此适合 NNRt 和 Vulkan。InstantGS 是每个场景从相机和稀疏点出发做逐场景优化，训练状态每步变化，不能照搬 B005 的 NPU 方案。详细数据见 `finesplat/APP_CHANGES_k9050.md` §9–§16。
