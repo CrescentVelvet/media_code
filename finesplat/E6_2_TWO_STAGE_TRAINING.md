@@ -20,7 +20,7 @@ E8-1-A1 50K（共同起点，768² / p8 / gpp16）
 │   ├── E6-2-B2  颜色清零，用 V1 继续训练，60K 已完成，留作对照
 │   ├── E6-2-B3  几何严格冻结，只训颜色，12K 完成，选 10K
 │   └── E6-2-A5  从 A2 重开正式 60K，30K 快评和 20K–40K 实拍已查，待选档
-│       ├── E6-2-A6  下一组，从选定的 A5 EMA 暖启动，六项合并，未训练
+│       ├── E6-2-A6  选定 A5 EMA → 七源联合精修，先修初版，5K 检查后续至 20K，未训练
 │       └── A5 +20K   原配方条件备选，无需先于 A6 进行
 └── E6-2-A4 60K  固定 S1/S2，五源深度，只训 S3（含输入适配）、DPT 和几何头，待实现
 ```
@@ -33,7 +33,9 @@ E8-1-A1 50K（共同起点，768² / p8 / gpp16）
 - **A4** 从 E8-1-A1 50K EMA 独立训练 60K。Hypersim / UE / G-Objaverse / BlendedMVS / WildRGB-D = 31.25 / 25 / 18.75 / 12.5 / 12.5。DL3DV 只评测，无教师。冻结 tokenizer、register、第一组 merge / resize、S1/S2 与 SH 行。开放 S3（含第二组 merge / resize）、DPT、解码器 LayerNorm 与 176 行几何权重。输入深度、渲染深度、覆盖和脸前干扰共同监督，UE 人脸加权。先验五源，再做 200 步短测，通过才正式训练。见 [A4 冻结 §3.2–3.3、遗忘 §4.5、交接 §9](E6_2_A4_FACE_GEOMETRY.md)。
 - **A5** 从 A2 60K EMA 只加载权重，网络和 bias 不改，优化器、调度器、步数从零。六源固定 25 / 20 / 15 / 10 / 10 / 20，RGB 全开，五源深度保留输入 L1 并加目标渲染深度、alpha 覆盖和双向可见表面 Chamfer，DL3DV 只做外观。全部参数允许更新，以低学习率和几何锚保留 A2 的墙地平整收益，重点补回人物透明和漏覆盖。正式训练 134244162 已完成 30K 快评。HS 覆盖接近 A1，深度 MAE 在 64/75 个场景优于 A1。DL 留出仍低 2.08 dB，HS / DL 输入全图合计 0/99 胜。见 [30K 逐场景复盘](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-30k)。
 - **A5 选档** 先补正式 40K，自动作业 134244590 仅比较 50K / 60K 和四个基线的三域快评。另补 UE 人物、墙地、实拍 PLY、E8 与 LPIPS。按 [§11](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-eval) 对照两个连续区间。几何退化则回看早档，证据不足先补评，达标且收益小则停止。
-- **[A6](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md)** 是 A5 后续的首组实验。根据 [case25 和 34 例复盘](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-case25)，从 A5 几何合格的最佳 EMA 起步，不改网络。六项合并为一次训练，10 输入 + 5 新视角分组监督、GT 可见性、可靠表面 α 0.98、局部随机背景、DL 新视角停止梯度 α 加权、DL3DV 提至 35%。建议 20K，5K 检查。暂不安排逐项消融或 E8 独立起点对照。
+- **[A6](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md)**（2026-12-30）从 A5 几何合格的最佳 EMA 暖启动，按 [case25 和 34 例复盘](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-case25) 保留六项联合改动。10 输入 + 5 新视角分组监督、GT 可见性、可靠表面 α 0.98、局部随机背景、DL 新视角停止梯度 α 加权和真实域配比调整，单次前向，不改网络，不拆消融。
+  - **[七源配方](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-data)** 按 Hypersim / UE / G-Objaverse / BlendedMVS / WildRGB-D / ScanNet++ / DL3DV = **15 / 20 / 10 / 5 / 5 / 10 / 35%**。六个深度源合计 65%。独立 A6 manifest，Wild 三类 911/30，ScanNet++ 856/50，先试跨度 20–40。UE 373 训练，A5 已见的 9 例只作回归，34 例最终验收。
+  - **下一步**按 [审查清单](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-review)和[执行指令](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-handoff)修复 `b0c28363` 六源初版并接入七源。未训练。之后按 0 步对拍 → 32 窗标定与 3K 等效梯度 → 200 步独立预检 → 5K 评测 → 通过后原状态续至 20K，显式保留 5K/15K。
 - **A4 判断顺序**。对 E8 核验原始权重、EMA、独立重载后的冻结参数和 S1/S2 特征，同时确认后段有更新。人脸几何对照 A2 60K，联查共同覆盖 MAE、前方可见贡献、覆盖和含空洞坏点率。真实域对照 E8 50K，分别看 S3/DPT 漂移、几何和原生及交换颜色后的画质。A3、A4 与 E6-5-2 各自独立。
 
 ### E6-5 双前向路线（直接推进 E6-5-3）
@@ -57,7 +59,7 @@ E6-5-1 是诊断，不产生续训权重。E6-5-2 的复核与海思补测已完
 | A3 | 在原单前向模型上换六源数据能否兼顾画质和几何？ | 与 A1 同配方，按身份隔离 UE，首轮不改匹配损失 |
 | [A4](E6_2_A4_FACE_GEOMETRY.md) | 固定 S1/S2 后，五源深度训练能否减少脸部漂浮点并保留真实域能力？ | 先验冻结，再对 A2 评几何，对 E8 评真实域。只跑一组正式训练 |
 | [A5](E6_2_A5_DATA_DRIVEN_REFINEMENT.md) | A2 的墙地平整收益能否保留，同时用六源联合训练修回人物透明、漏覆盖和颜色？ | 从 A2 暖启但重置训练状态，首轮一条联合精修，不占 B 编号；不预设严格几何保持 |
-| [A6](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md) | 同一条训练能否恢复人物细节、减少轻微漏光，同时保留 A5 墙地几何和新视角能力？ | A5 选定 EMA 作直接对照，E8 作外观参照。先检查几何与独立留出，再按海思 34 例输入画质、人物盲评和覆盖选档 |
+| [A6](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md) | 同一条训练能否恢复人物细节、减少轻微漏光，同时保留 A5 墙地几何和新视角能力？ | A5 选定 EMA 作直接对照，E8 作外观参照。先检查墙地几何与 HS/DL/ScanNet++ 独立留出，再按海思 34 例输入画质、人物盲评和覆盖选档 |
 | B1 | 允许共享特征更新能否追回画质，几何会变化多少？ | 对照 A1、B4、E8 同窗口评测，V1 不保证冻结 |
 | B2 | 只截断渲染到位置的直接梯度，能否在恢复颜色时保住几何？ | 取 4K、60K 与 A2 对照，检查几何是否退化 |
 | B3 | 在 A2 几何固定时能恢复多少颜色？ | DL3DV 留出 +2.76 dB，仍落后 E8 7.44 dB，Hypersim 覆盖率仍为 0.808 |
@@ -154,9 +156,9 @@ B 段学外观，按**产品域**加权——DL3DV 为主，深度锚保几何�
 | UE 人像 | **合成**：真实感渲染人像（本方案用它补人像份额） | ★★★ 渲染 24-bit mm z 深度，1 mm 分辨率（§2）；d_n 待 82 号 | **0**（同事无此数据） | **20%** | **15%** | A 段不怕合成；**B 段域代价未测**（UE 增训从未跑过），是 B 段最大未知量 |
 | G-Objaverse Human-Shape | 合成：静态人形资产，40 视角完整环绕（10,324 物体） | ★★★ 渲染 z 深度，规范化单位跨物体一致（§1.4 ⑧）；⚠️ d_n≈0.45 低斜率区 | 18% | **15%** | 0 | 精度高但工作点差，低于同事的 18% |
 | BlendedMVS | 真实场景多视角 MVS（CC BY 4.0） | ★★ 由 MVS 网格渲染，场景内自洽、非米制（§1.4 ⑦） | 6% | **10%** | 0 | 需 random-view 采样补丁（§1.4 ⑤）；未实现时 0%，并入 DL3DV |
-| WildRGB-D | 真实：物体级 iPhone RGB-D，360° 环绕 | ★ LiDAR 米制，1–2 cm 噪声、256×192、边缘混合，**未审计**（§1.4 ④）；d_n 0.5–2 | 12% | **10%** | **7.5%**（锚） | 审计通过后 A 段回 15–20%（从 Hypersim / UE 借）；未到位时 0%，并入 DL3DV |
+| WildRGB-D | 真实：物体级 iPhone RGB-D，360° 环绕 | ★ LiDAR 米制，1–2 cm 噪声、256×192、边缘混合，旧设计时未审计（§1.4 ④）；d_n 0.5–2 | 12% | **10%** | **7.5%**（锚） | 本表保留原 A/B 设定。A6 三类 5%，见 §1.2 |
 | DL3DV | 真实：室内 / 人像视频，**产品主域**（17 号 / 海思 34 例同族） | 无 | 36% | **20%** | **70%** | A 段防遗忘下限；B 段主体 |
-| ScanNet++ | 真实室内，iPhone LiDAR | 待审（§1.2） | **0**（同事配比无此项） | 0（审核中） | 0 | 到位后入 A 段，接替 Hypersim 一部分 |
+| ScanNet++ | 真实室内，iPhone LiDAR | 已转换（§1.2） | **0**（同事配比无此项） | 0（旧配方） | 0 | A6 计划 10%，从 Hypersim、Wild 各调入 5 个百分点 |
 | MVHumanNet++ | 人体多视角视频 | 无 | 20% | 0（不在 H100） | 0 | 到位后与 UE 分摊 B 段 15% |
 | **合计** | | | | **100%**（深度样本 80%） | **100%**（深度样本 30%） | |
 
@@ -278,7 +280,7 @@ BlendedMVS 6K / WildRGB-D 10.5K），此处不再重复数字以免两处漂移�
 泛化贡献的指标）。⚠️ 不要用「DL3DV 跨视角一致性」当「真实源贡献」：DL3DV 没有 GT，91 号反映的是全部深度源的
 迁移效果——E6-1 只用 Hypersim 就把它改善了 32%。
 
-### 1.2 数据现状与深度可用性（来源：`canada_h100/DATASETS.md`、`FEEDFORWARD_HUMAN_DATASETS.md`，2026-12-22）
+### 1.2 数据现状与深度可用性（来源：`canada_h100/DATASETS.md`、`FEEDFORWARD_HUMAN_DATASETS.md`，2026-12-22，Wild 与 ScanNet++ 更新至 2026-12-30）
 
 | 数据集 | H100 现状 | 规模 / 下载 | 深度格式 | 入训要点 |
 |---|---|---|---|---|
@@ -286,8 +288,8 @@ BlendedMVS 6K / WildRGB-D 10.5K），此处不再重复数字以免两处漂移�
 | Hypersim | ✅ **蓝区 raw 已全量到齐**（457/457 场景，`/data/sata/00950754/datasets/hypersim_raw/scenes`，67 号，12-23 完成）；黄区 `Hypersim_incomplete` 已转（81 号） | 457 公开场景（论文 461），~1.7 TB | 米制 GT（射线距离），已接 12d | 蓝区先跑 `84_inspect_hypersim.py` 七项验收，再用 81 号转 E6 格式（通用脚本，路径见 DATASETS.md §4） |
 | UE | ✅ `ue_20261208_91` / `ue_20261214_417`（含 depths，159 GB） | 508 case（417 组中 5 个 case 的 depths 缺文件，体检时剔除） | **24-bit 打包毫米值**：`mm = (B<<16)\|(G<<8)\|R`（B 高位，PIL 读后先转 uint32 再移位），2048² **平面 z 深度（12-23 跨帧重投影实测判定，非射线距离）**，1 mm 分辨率，1000 m = 远景背景（单帧 10–50% 像素） | **✅ 417 组带深度转换 12-24 完成**（`23i` + `dubai_h100/14_ue_convert.sh`，产物 `ue_417_fs`：416 case / 79,728 帧，1 个坏 cameras.json 跳过，5 case 共 148 帧源数据缺深度）：§1.4 ① z→dist 换算、1000 m 判无效、源分辨率远侧腐蚀 2 px、深度 NEAREST 缩存 1024²；**不裁剪**（同 91 组全幅，loader cover-resize；23a 头肩裁剪是 224 时代样本的结论，417 组人物在下半部居中，不适用）。RGB/深度叠加目检轮廓贴合，跨帧视线汇聚 0.2–0.3 m。91 组的 41 case 仍走 23a（无深度，RGB-only） |
 | BlendedMVS | ✅ plus 已解压（194 目录 / 104 GB）；`base` 目录为空（待查，DATASETS.md §6c） | plus 508 场景，768×576 | `rendered_depth_maps/*.pfm` float32，背景 0；**非米制**（40 场景深度中位 0.87–242），场景内自洽（深度/基线中位 0.79） | **可做深度监督**（§1.4 ⑦）；**COLMAP 无序视角**，需 random-view 采样（§1.4 ⑤）；目录 `/data/sata/00950754/datasets/blendedmvs/data/{plus,supp}` |
-| WildRGB-D | ⏳ **分卷拼接链路已验证**（`razor` 88.8 GB：14 号 `--repo-type model` 下载 → `zip -s 0` 合并 → unzip，12-23）；**全量 3.37 TB 未开始**（HF 到迪拜仅 ~27 MB/s，约 1.5–2 天；等训练对盘压力小再放） | 46 类 / 8.5K 段，3.37 TB 压缩、~4 TB 解压 | `depth/<frame>.png` uint16 **mm**（÷1000 得米），OpenCV c2w，带 mask；`nvs_list.json` 划分 | 14 号 `--repo-type model` + 68/68b（`zip -s 0`，节点 `envs/zipenv`）；物体级 360° 环绕 |
-| ScanNet++ | ⏳ 申请审核中（12-21 提交） | 1006 场景，DSLR+元数据 ≈400 GB | **仅 iPhone 有 LiDAR 深度**，DSLR 需 mesh 渲染 | 入训用 iPhone RGB + iPhone 深度（同设备），不用 DSLR；23f 待写 |
+| WildRGB-D | 三类训练和验证清单已核，暂不依赖全量 | cake / cellphone / razor 合计 911 train、30 val | `23j` 已将毫米 z 换算为米制射线距离 | A6 读 `a4_data/lists/wildrgbd_{train,val}.txt`，三类均衡、类内轮转，仅可靠前景深度 |
+| ScanNet++ | [23f](23f_prepare_scannetpp.py) 已转换，清单和完成标记已核 | 856 train / 50 val / 50 test，test 仅 RGB | iPhone RGB 1024×768，LiDAR 256×192，已转米制射线距离 | A6 用同设备图像和深度，10 输入 + 5 新视角，按 [§3.3](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-data) 验证短窗口 |
 | G-Objaverse / MVHumanNet++ | G-Objaverse：✅ **Human-Shape 子集已到 H100**（70 号，10,324 物体，152 分片，`datasets/gobjaverse/data/<分片>/<id>/<id>/campos_512_v4/`）；MVHumanNet++：⏳ 申请审核中 | G-Objaverse 全集 265,232 物体 6.5 TB（不全下）；MVHumanNet++ 体积【待授权后查】 | G-Objaverse `_nd.exr` 4 通道（ch0–2 法线，**ch3 = z 深度**），规范化单位、跨物体一致（30 物体：深度中位 1.28–1.87，相机距离 1.51–1.96）；相机 json 为 Blender 约定；512² RGBA，人物 alpha 约 10%。MVHumanNet++ exr 绝对深度 + `camera.npz` | G-Objaverse **可做深度监督**，转换要点见 §1.4 ⑧，配比【待定】；MVHumanNet++ 等授权 |
 
 许可：BlendedMVS CC BY 4.0 可商用；Hypersim CC BY-SA 3.0（传染性，只作训练不作再分发）；
@@ -340,7 +342,7 @@ batch 波动，**ratio = 1e-4～4e-4**（几何均值 ≈2.3e-4）→ 取 w=1000
   Hypersim（精确室内 GT）各半构成。
 - **启动条件**：WildRGB-D 下载解压转换（≈1.5–2 天，与 2K 转换 / Hypersim 同盘需排队）+ BlendedMVS
   下载转换（27.5 GB，需 random-view 补丁）。排期不及则 A 段用退路配比先开跑。
-- ScanNet++ / G-Objaverse / MVHumanNet++ 到位后不另立阶段：前两者进 A 段清单（下一次 A 段重跑时），
+- 上述启动条件属于原 A/B 方案。G-Objaverse 已用于 A5，ScanNet++ 已列入 A6 七源方案，不等待 Wild 全量。原 B 段设想中，
   MVHumanNet++ 进 B 段与 UE 分摊。
 
 ### 1.4 新增深度源需要的转换侧改动（加载器与 12d 不改）
@@ -732,7 +734,7 @@ Hypersim 81；BlendedMVS = `23g_prepare_blendedmvs.py`（已写，待 3 场景�
 4. ~~BlendedMVS 深度是否米制~~ → 已核实（§1.4 ⑦，2026-12-23）：非米制但场景内自洽，可直接作深度监督。剩余：`base` 包解压为空待查；random-view 采样补丁（§1.4 ⑤）是它入训的前置。
 5. LiDAR 深度是否按源降权（Hypersim 1.0 / LiDAR 0.5）：**不是分母问题**（§1.7：L1 梯度量级与深度无关，两源都用 ÷ max_dist），
    只在 §7.10 的按源分桶 MAE 显示失衡时启用；实现可用 12d 逐样本权重，或转换阶段对 LiDAR valid 概率抽稀（12d 不改）。
-6. ScanNet++ 入训用 iPhone 还是 DSLR：iPhone RGB+深度同设备最省事；DSLR 画质高但要 mesh 渲染深度（132 GB mesh + 渲染脚本）。
+6. A6 已选 ScanNet++ iPhone RGB 与同设备深度。按转换后的同步内参裁剪到 768²，无需另做 DSLR mesh 深度。
 7. 物体级 360° 数据（WildRGB-D / UE）能否改善外推：外推评测（94 号）的 DL3DV 轨迹是部分弧线，训练分布里出现完整环绕后外推行为可能改变——B-120K 用 94 号复评，作为「数据覆盖 vs 几何精度」哪个更关键的旁证。
 8. A 段深度曝光 ≈48K 步（多源计入前 27K），已过 E6-pure 唯一的已知收敛点 40K：是否够由闸门 1 的趋势判据定（§5）。
 9. B 段若日后改为 768² 续训（E8 配置），锚样本的深度需在 768² 网格上重做腐蚀（§1.4 ②），且 2M→5.9M 高斯下显存需重新核算；本轮不做。
