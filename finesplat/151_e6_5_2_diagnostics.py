@@ -673,10 +673,15 @@ def _eval_task(task: dict, models: dict, branches: dict, device: torch.device,
         H, W = w, h
         alpha_h = _alpha_stack(alpha_a1_h, H, W, f"{label0} A1 heldout alpha").to(device=gt_img.device)
         errs = {}
-        g = gt_img.clamp(0, 1)
+        g = gt_img.clamp(0, 1)  # [T,3,H,W]
         for lab in ("A1", "B4_8K", "A", "B", "C", "D"):
-            r = renders[lab][0].clamp(0, 1)
+            # render_field 返回 (1,T,3,H,W)：先去掉 batch 维，再按通道求 MSE -> [T,H,W]
+            r = renders[lab][0][0].clamp(0, 1)
+            _require(tuple(r.shape) == tuple(g.shape),
+                     f"{label0} {lab} coverage 渲染/GT 形状不一致 {tuple(r.shape)} vs {tuple(g.shape)}")
             errs[lab] = (r - g).square().mean(dim=1)  # [T,H,W]
+            _require(tuple(errs[lab].shape) == (int(r.shape[0]), H, W),
+                     f"{label0} {lab} coverage 误差形状 {tuple(errs[lab].shape)} != {(int(r.shape[0]), H, W)}")
         coverage = {}
         for xlab, ylab, cname in PARTITION_PAIRS:
             coverage[cname] = _partition_stats(errs[xlab], errs[ylab], alpha_h)
