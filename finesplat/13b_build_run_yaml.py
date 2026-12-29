@@ -67,6 +67,11 @@ def main() -> int:
     ap.add_argument("--a5-target-depth-w", default="", help="覆写 A5 target rendered depth 系数")
     ap.add_argument("--a5-coverage-w", default="", help="覆写 A5 surface coverage 系数")
     ap.add_argument("--a5-chamfer-w", default="", help="覆写 A5 bidirectional Chamfer 系数")
+    ap.add_argument("--a6-manifest", default="", help="覆写 data.a6_manifest（A6 动态采样清单）")
+    ap.add_argument("--a6-input-distance-w", default="", help="覆写 A6 input distance 系数")
+    ap.add_argument("--a6-target-depth-w", default="", help="覆写 A6 target rendered depth 系数")
+    ap.add_argument("--a6-coverage-w", default="", help="覆写 A6 coverage 系数")
+    ap.add_argument("--a6-chamfer-w", default="", help="覆写 A6 Chamfer 系数")
     ap.add_argument("--no-perceptual", action="store_true",
                     help="perceptual_loss_weight=0（偏离官方 0.2，报告必须写明）")
     ap.add_argument("--class-name", default="src.commands.exp448_entry.KnownCameraTwoExpert")
@@ -144,6 +149,21 @@ def main() -> int:
     if a.a5_chamfer_w:
         txt = _setk(txt, "a5_chamfer_weight", a.a5_chamfer_w)
         overridden.append(f"a5_chamfer_weight={a.a5_chamfer_w}")
+    if a.a6_manifest:
+        txt = _setk(txt, "a6_manifest", f'"{a.a6_manifest}"')
+        overridden.append(f"a6_manifest={a.a6_manifest}")
+    if a.a6_input_distance_w:
+        txt = _setk(txt, "a6_input_distance_weight", a.a6_input_distance_w)
+        overridden.append(f"a6_input_distance_weight={a.a6_input_distance_w}")
+    if a.a6_target_depth_w:
+        txt = _setk(txt, "a6_target_depth_weight", a.a6_target_depth_w)
+        overridden.append(f"a6_target_depth_weight={a.a6_target_depth_w}")
+    if a.a6_coverage_w:
+        txt = _setk(txt, "a6_coverage_weight", a.a6_coverage_w)
+        overridden.append(f"a6_coverage_weight={a.a6_coverage_w}")
+    if a.a6_chamfer_w:
+        txt = _setk(txt, "a6_chamfer_weight", a.a6_chamfer_w)
+        overridden.append(f"a6_chamfer_weight={a.a6_chamfer_w}")
     if a.no_perceptual:
         txt = _setk(txt, "perceptual_loss_weight", "0.0")
         overridden.append("perceptual_loss_weight=0.0（⚠️ 偏离官方 0.2）")

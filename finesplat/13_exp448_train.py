@@ -78,6 +78,7 @@ _REG_MAP = {
     "alpha_bg": "12c_register_alpha_bg_model.py",  # E7 随机背景+alpha loss
     "depth": "12d_register_depth_supervision_model.py",  # E6 GT 深度监督
     "a5": "147_register_a5_model.py",  # E6-2-A5 六源联合精修
+    "a6": "156_register_a6_model.py",  # E6-2-A6 10+5 联合精修
 }
 _REG_PATH = os.path.join(
     _THIS_DIR, _REG_MAP.get(_ENTRY, "12_register_known_camera_model.py"))
