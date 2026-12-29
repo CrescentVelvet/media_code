@@ -148,7 +148,7 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 |---|---|
 | 来源 | **Hugging Face model 仓 `hongchi/wildrgbd`**（非 dataset 仓；14 号要带 `--repo-type model`），公开无需注册；官方下载脚本是 `wget` 分卷 + `zip -F` + `unzip`，节点没有 zip/unzip |
 | 规模 | 46 个类别（bottle、cup、book…car、plane），每类别一个分卷 zip（`.z01 .z02 … .zip`）；共 93 个文件 **3.37 TB**，解压后约 **4 TB**（8.5K 段视频） |
-| 每类别结构 | `<cat>/scenes/scenes_<id>/{rgb/<frame>.png, depth/<frame>.png（uint16，mm，÷1000 得米）, mask?/, metadata（w、h、K）, cam_poses.txt}`；`cam_poses.txt` 每行 `<frame_id> + 展平的 4×4 **OpenCV 约定 c2w**`；类别级 `types.json`（single / multi / hand）、`nvs_list.json`（NVS train/val 划分）、`camera_eval_list.json` |
+| 每类别结构 | 两种解压布局都兼容：新 `data/<cat>/scenes/scene_XXX/{rgb,depth,masks}/NNNNN.png` 与旧 `data/<cat>/<cat>/scenes/...`（如 razor）；`cam_poses.txt` 每行 `<frame_id> + 展平的 4×4 **OpenCV 约定 c2w**`；类别级 `types.json`（single / multi / hand）、`nvs_list.json`（NVS train/val 划分，条目形如 `scenes/scene_000`）、`camera_eval_list.json`（相机评测口径，**不能**当 train/val 划分） |
 | 下载 | `python3 canada_h100/14_download_dl3dv.py --repo hongchi/wildrgbd --repo-type model --out …/wildrgbd/parts --jobs 4 [--include '^bottle']`（已实测清单 93 文件 3.4 TB；`--include` 过滤可用） |
 | 解压 | `68_wildrgbd_extract.sh [cat …]`：`zip -s 0`（conda-forge zip 装在 `envs/zipenv`，无需 root）合并分卷 → `unzip` → 核对 `<cat>/scenes` → 删分卷；按类别逐个处理，峰值 ≈ 类别 ×2。🔴 不能用「cat 拼接 + 清多卷标记」：Info-ZIP 分卷的中央目录偏移不是拼接后的绝对位置，清标记后仍读错（12-23 实测）；68b 在无 zip 时才退回 python |
 | 预计 | 下载 3.37 TB @ ~115 MB/s ≈ 8 h；解压 HDD 写 bound，约 10–15 h。⚠️ 与 2K 转换 / Hypersim 同盘，必须排队 |
@@ -156,7 +156,13 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 
 **转换为 E6-2 训练格式（2026-12-28，`finesplat/23j_prepare_wildrgbd.py` + `dubai_h100/18_wildrgbd_convert.sh`）**
 
-产物 `datasets/wildrgbd_fs/<cat>/<scene>/{opencv_cameras.json, depth/frame.XXXXX.npy}`，清单 `wildrgbd_fs/lists/{train,val}.txt`（按官方 `nvs_list.json` 划分），与 81 / 23g / 23h / 23i 同契约。
+产物 `datasets/wildrgbd_fs/<cat>/<scene>/{opencv_cameras.json, depth/frame.XXXXX.npy}`，清单 `wildrgbd_fs/lists/{train,val,unlisted}.txt`，与 81 / 23g / 23h / 23i 同契约。
+
+> ⚠️ **划分口径（2026-12-29 修正，重要）**：只认各类别 `nvs_list.json` 的**显式 `train`/`val` 名单**（不是「不在 val 的都算 train」）：
+> - `lists/train.txt` = 官方 `train ∩ 目录实际`；`lists/val.txt` = 官方 `val ∩ 目录实际`；
+> - **官方 `nvs_list.json` 未列入的目录 → `lists/unlisted.txt`（只供独立审计，不进 train/val）**。实测已核的 21 个有 `nvs_list.json` 的类合计 **442 个未列入场景**（bottle 56、cup 57、bowl 56、bucket 52、razor 51、handbag 18、cucumber 15、apple 12、cellphone 7 …；cake 0），不能默认当合格训练数据；
+> - 每类覆盖审计 → `wildrgbd_fs/lists/split_coverage.csv`（`scenes_in_dir / nvs_train_file / nvs_val_file / train_in_dir / val_in_dir / unlisted_in_dir / missing_in_dir / overlap_train_val`）；`camera_eval_list.json` 的 train/val 是另一套相机评测口径（如 razor 380/163），不用于划分；
+> - 目录布局两种都兼容：`data/<cat>/scenes/`（新，cake/apple/bucket/…）与 `data/<cat>/<cat>/scenes/`（旧，razor 等）。🔴 服务器 repo 旧版 23j 只认 `<cat>/<cat>/scenes` 且把未列入 val 的都塞进 train，**全量转换必须用本机修好的 23j + 18 号**（已 scp 到服务器；等 push/pull 后以 git 为准）。
 
 | 项 | 实测 | 转换口径 |
 |---|---|---|

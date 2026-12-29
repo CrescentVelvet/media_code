@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
 # 23j_prepare_wildrgbd.py — WildRGB-D 解压包 → E6-2 训练契约（带深度）。
 #
-# 输入（dubai_h100/17 号解压产物）：<src>/<cat>/<cat>/scenes/scene_XXX/
+# 输入（dubai_h100/17 号解压产物，两种布局都兼容）：
+#   <src>/<cat>/<cat>/scenes/scene_XXX/（旧布局） 或  <src>/<cat>/scenes/scene_XXX/（新布局）
 #   rgb/NNNNN.png 480×640 · depth/NNNNN.png（int32 PNG，毫米，0 = 无效）· masks/NNNNN.png（0/255 前景）
 #   cam_poses.txt：每行「帧号 + 16 个数」= 4×4 **c2w**（OpenCV 手性）；metadata：JSON {w,h,K(行主序 3×3)}
-#   <cat>/<cat>/nvs_list.json：{train:[...], val:[...]}（官方划分）→ lists/train.txt / val.txt
+#   nvs_list.json（<cat>/<cat>/nvs_list.json 或 <cat>/nvs_list.json）：{train:[...], val:[...]}（官方 NVS 划分）
+#
+# 划分口径（2026-12-29 修正）：**只认 nvs_list.json 的显式名单**——
+#   train = nvs_list.json["train"] ∩ 目录实际存在；val = ["val"] ∩ 目录实际存在；
+#   其余目录（官方 nvs_list.json 未列入）一律进 unlisted（写 lists/unlisted*.txt，只供独立审计，**不进 train/val**）。
+#   不再把「不在 val 里」的场景默认当 train（实测多类有 10–57 个未列入官方的场景，如 bottle 56、cup 57、bucket 52、razor 51）。
+#   覆盖审计写 <out>/lists/split_coverage.csv（每类：目录实际数 / train_file / val_file / in_dir / unlisted / missing）。
 #
 # 位姿口径（2026-12-26 实测 razor 4 个场景）：按 c2w 解释、背景点跨帧投影到另一帧深度图的内点率在 3/4 场景明显高于
 #   按 w2c 解释（如 scene_100：0.36 vs 0.07）；OpenGL 手性的两种变体在 15 帧后内点率归零 → 排除。
@@ -15,7 +22,7 @@
 #   <out>/<cat>/<scene>/opencv_cameras.json   scene_name = wildrgbd__<cat>__<scene>；frames: file_path(源 png 绝对路径，不复制) /
 #                                             depth_path(相对) / w,h / fx,fy,cx,cy / w2c = inv(c2w)
 #   <out>/<cat>/<scene>/depth/frame.XXXXX.npy  float16 射线距离（米），无效 = 0；XXXXX = 源帧号（抽帧后仍保留源编号）
-#   <out>/lists/train.txt、val.txt（分片并行时带分片号 train_kofn.txt，由 18 号合并）；<out>/split_report.csv
+#   <out>/lists/{train,val,unlisted}.txt（分片并行时带分片号 *_kofn.txt，由 18 号合并）；<out>/split_report.csv；lists/split_coverage.csv
 #
 # 深度处理（E6-2 §1.4 ②③④）：valid = depth>0 & 前景 mask & depth<0.95·max_dist；LiDAR 原分辨率 256×192 被放大到 480×640
 #   （≈1.9×），所以远侧腐蚀默认 2 px（≈1 个 LiDAR 像素），在 480×640 上做；z → 射线距离 dist = z·‖K⁻¹[u,v,1]‖。
@@ -58,19 +65,82 @@ def cat_scenes_dir(src: str, cat: str) -> str:
 
 
 def cat_split_file(src: str, cat: str) -> str:
-    """官方划分文件：nvs_list.json 或新版 camera_eval_list.json。"""
+    """官方 NVS 划分文件 nvs_list.json（两种布局都找）。
+    ⚠️ 不拿 camera_eval_list.json 当 train/val 划分：它的 train/val 是相机评测口径（如 razor 380/163），与 NVS 划分不同。"""
     for cand in (os.path.join(src, cat, cat, "nvs_list.json"),
-                 os.path.join(src, cat, "nvs_list.json"),
-                 os.path.join(src, cat, "camera_eval_list.json"),
-                 os.path.join(src, cat, cat, "camera_eval_list.json")):
+                 os.path.join(src, cat, "nvs_list.json")):
         if os.path.isfile(cand):
             return cand
     return ""
 
 
+def _scene_from_entry(x) -> str:
+    """'scenes/scene_000' / 'scene_000' → 'scene_000'（nvs_list.json 条目规范化）。"""
+    if isinstance(x, dict):
+        for k in ("scene", "scene_id", "name", "path"):
+            if k in x:
+                x = x[k]
+                break
+    if not isinstance(x, str):
+        return ""
+    parts = [p for p in x.replace("\\", "/").split("/") if p]
+    for p in parts:
+        if p.startswith("scene_"):
+            return p
+    return parts[-1] if parts else ""
+
+
+def load_nvs_split(src: str, cat: str):
+    """读官方 nvs_list.json → (train_set, val_set)；无该文件时返回 (None, None)（该类别全部进 unlisted）。"""
+    p = cat_split_file(src, cat)
+    if not p:
+        return None, None
+    d = json.load(open(p, encoding="utf-8"))
+    tr = {_scene_from_entry(x) for x in d.get("train", [])}
+    va = {_scene_from_entry(x) for x in d.get("val", [])}
+    tr.discard("")
+    va.discard("")
+    return tr, va
+
+
+def build_split_maps(src: str, cats: list):
+    """每类：目录实际 scene_* → train/val/unlisted 的映射 + 覆盖审计行 + 布局标签。
+    只有 nvs_list.json 显式列出的场景进 train/val；其余进 unlisted（不默认算训练数据）。"""
+    split_maps, layout_map, audit = {}, {}, []
+    for c in cats:
+        tr, va = load_nvs_split(src, c)
+        sd = cat_scenes_dir(src, c)
+        layout = "old" if os.path.isdir(os.path.join(src, c, c, "scenes")) else "new"
+        layout_map[c] = layout
+        names = sorted(os.path.basename(p) for p in glob.glob(os.path.join(sd, "scene_*")))
+        smap = {}
+        for sc in names:
+            if tr is not None and sc in tr:
+                smap[sc] = "train"
+            elif tr is not None and sc in va:
+                smap[sc] = "val"
+            else:
+                smap[sc] = "unlisted"
+        split_maps[c] = smap
+        audit.append({
+            "cat": c, "layout": layout, "scenes_in_dir": len(names),
+            "nvs_train_file": "" if tr is None else len(tr),
+            "nvs_val_file": "" if va is None else len(va),
+            "train_in_dir": sum(1 for v in smap.values() if v == "train"),
+            "val_in_dir": sum(1 for v in smap.values() if v == "val"),
+            "unlisted_in_dir": sum(1 for v in smap.values() if v == "unlisted"),
+            "missing_in_dir": "" if tr is None else len((tr | va) - set(names)),
+            "overlap_train_val": "" if tr is None else len(tr & va),
+            "note": "NO nvs_list.json → all unlisted" if tr is None else "",
+        })
+    return split_maps, layout_map, audit
+
+
 def discover_categories(src: str) -> list:
     out = []
     for cat in sorted(os.listdir(src)):
+        if cat.startswith("."):
+            continue  # 跳过 18 号 rsync 的临时目录 .copy_<cat> 等隐藏项
         if os.path.isdir(os.path.join(src, cat)) and cat_scenes_dir(src, cat):
             out.append(cat)
     return out
@@ -238,7 +308,8 @@ def main() -> int:
         sys.exit(f"❌ --src 不存在: {a.src}")
     all_cats = discover_categories(a.src)
     cats = [c for c in all_cats if not a.cats or c in set(a.cats.split(","))]
-    scenes = [(c, s.rstrip("/")) for c in cats for s in sorted(glob.glob(os.path.join(cat_scenes_dir(a.src, c), "scene_*")))]
+    split_maps, layout_map, audit_rows = build_split_maps(a.src, cats)
+    scenes = [(c, os.path.join(cat_scenes_dir(a.src, c), sc)) for c in cats for sc in sorted(split_maps[c])]
     if a.shard:
         k, n = (int(x) for x in a.shard.split("/"))
         scenes = scenes[k::n]
@@ -247,7 +318,16 @@ def main() -> int:
     if a.limit:
         scenes = scenes[: a.limit]
     os.makedirs(os.path.join(a.out, "lists"), exist_ok=True)
-    print(f"🚀 [23j] WildRGB-D → {a.out}  cats {len(cats)}  scenes {len(scenes)}  stride {a.frame_stride}  erode {a.erode_px}px")
+    # 划分覆盖审计（每类：目录实际数 / nvs train,val / 落入 train,val / unlisted / 名单缺目录）
+    audit_cols = ["cat", "layout", "scenes_in_dir", "nvs_train_file", "nvs_val_file", "train_in_dir",
+                  "val_in_dir", "unlisted_in_dir", "missing_in_dir", "overlap_train_val", "note"]
+    with open(os.path.join(a.out, "lists", "split_coverage.csv"), "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=audit_cols)
+        w.writeheader()
+        w.writerows(audit_rows)
+    n_old = sum(1 for c in cats if layout_map.get(c) == "old")
+    print(f"🚀 [23j] WildRGB-D → {a.out}  cats {len(cats)}  scenes {len(scenes)}  stride {a.frame_stride}  "
+          f"erode {a.erode_px}px  layouts old/new={n_old}/{len(cats) - n_old}")
 
     if a.audit:
         rnd = np.random.RandomState(0)
@@ -272,7 +352,7 @@ def main() -> int:
         print(f"✅ 审计 {len(rows)} 个场景 → {out_csv}")
         return 0
 
-    rows, train, val, t0 = [], [], [], time.time()
+    rows, train, val, unlisted, t0 = [], [], [], [], time.time()
     for i, (c, s) in enumerate(scenes, 1):
         sid = f"wildrgbd__{c}__{os.path.basename(s)}"
         done = existing_json(s, c, a.out) if a.skip_existing else ""
@@ -285,28 +365,24 @@ def main() -> int:
                 r = {"scene": sid, "status": "fail", "reason": f"{type(e).__name__}: {e}"}
         for k in ("frames", "valid_frac", "depth_p50", "hole_frac"):
             r.setdefault(k, "")
+        sc = os.path.basename(s)
+        split = split_maps.get(c, {}).get(sc, "unlisted")
+        r["split"] = split
         rows.append(r)
-        jp = done or os.path.abspath(os.path.join(a.out, c, os.path.basename(s), "opencv_cameras.json"))
+        jp = done or os.path.abspath(os.path.join(a.out, c, sc, "opencv_cameras.json"))
         if r["status"] in ("ok", "warn") or (r["status"] == "skip" and done):
-            # 官方划分：val 场景进 val.txt，其余进 train.txt（兼容两种布局/两种划分文件）
-            nv = cat_split_file(a.src, c)
-            split = "train"
-            if nv:
-                d = json.load(open(nv, encoding="utf-8"))
-                sc = os.path.basename(s)
-                if f"scenes/{sc}" in d.get("val", []) or sc in d.get("val", []):
-                    split = "val"
-            (val if split == "val" else train).append(jp)
+            # 只按 nvs_list.json 显式名单入 train/val；未列入官方的场景只进 unlisted（独立审计）
+            {"train": train, "val": val, "unlisted": unlisted}[split].append(jp)
         if i % 10 == 0 or i == len(scenes):
             cnt = {k: sum(x["status"] == k for x in rows) for k in ("ok", "skip", "fail")}
             print(f"  [{i}/{len(scenes)}] ok={cnt['ok']} skip={cnt['skip']} fail={cnt['fail']}  {time.time()-t0:.0f}s")
     # 分片并行时各写各的清单 / 报告（文件名带分片号），由 dubai_h100/18 号合并；单进程时直接写 train.txt / val.txt
     tag = f"_{a.shard.replace('/', 'of')}" if a.shard else ""
-    for name, lst in (("train", train), ("val", val)):
+    for name, lst in (("train", train), ("val", val), ("unlisted", unlisted)):
         if lst:
             with open(os.path.join(a.out, "lists", f"{name}{tag}.txt"), "w", encoding="utf-8") as f:
                 f.write("".join(p + "\n" for p in lst))
-    keys = ["scene", "status", "frames", "valid_frac", "depth_p50", "hole_frac", "reason"]
+    keys = ["scene", "split", "status", "frames", "valid_frac", "depth_p50", "hole_frac", "reason"]
     rep = os.path.join(a.out, f"split_report{tag}.csv")
     with open(rep, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=keys)
@@ -317,7 +393,7 @@ def main() -> int:
         if x["status"] == "fail":
             print(f"  ❌ {x['scene']}: {x['reason']}")
     vf = np.array([r["valid_frac"] for r in rows if r["status"] == "ok"])
-    msg = f"✅ 清单 train {len(train)} val {len(val)} → lists/train{tag}.txt / val{tag}.txt"
+    msg = f"✅ 清单 train {len(train)} val {len(val)} unlisted {len(unlisted)} → lists/{train,val,unlisted}{tag}.txt"
     if vf.size:
         msg += f"；深度有效像素占比 med {np.median(vf):.3f}"
     print(msg)
