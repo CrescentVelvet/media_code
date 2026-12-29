@@ -580,14 +580,38 @@ class A4WindowDataset:
             for p in rows:
                 self.scene_meta[str(p)] = (manifest.get("scene_meta") or {}).get(str(p), {})
         # UE 身份组：用于按身份均匀抽样，避免长视频/高频别名主导。
+        # 抽窗还要求 >=3 输入 + 2 目标都有可靠脸区（至少 5 个互异脸区帧）；不足 5 帧的场景
+        # 保留在清单，但不参与随机抽窗，避免 24 次重采样后把整次训练拖死。
+        self.ue_excluded: list[dict] = []
         self.ue_groups: list[list[int]] = []
         if self.scene_paths.get("ue"):
             groups: dict[str, list[int]] = {}
             for i, p in enumerate(self.scene_paths["ue"]):
                 ident = str((manifest.get("scene_meta") or {}).get(str(p), {}).get("identity")
                             or p.parent.name)
+                n_face = self._face_frame_count(p)
+                if n_face < 5:
+                    self.ue_excluded.append({"scene": str(p), "n_accepted": n_face})
+                    continue
                 groups.setdefault(ident, []).append(i)
+            if not groups:
+                fail("UE 没有任何场景达到 >=5 个可靠脸区帧")
             self.ue_groups = [groups[k] for k in sorted(groups)]
+            if self.ue_excluded:
+                log(f"⚠️ A4 UE 抽窗排除 {len(self.ue_excluded)} 个 face_annotation n_accepted<5 的场景（保留清单）")
+
+    @staticmethod
+    def _face_frame_count(scene_path: Path) -> int:
+        fp = scene_path.parent / "face_annotation.json"
+        try:
+            return int(json.loads(fp.read_text(encoding="utf-8")).get("n_accepted", 0))
+        except Exception:
+            return 0
+
+    def sample_indices(self, source: str) -> list[int]:
+        if source == "ue" and self.ue_groups:
+            return [i for g in self.ue_groups for i in g]
+        return list(range(len(self.scene_paths[source])))
 
     def group_indices(self, source: str) -> list[list[int]]:
         if source == "ue" and self.ue_groups:
@@ -621,25 +645,57 @@ class A4WindowDataset:
     def load_descriptor(self, desc: dict, load_target_images: bool = False,
                         load_regions: bool = False, eval_mode: bool = False) -> dict:
         src = desc["source"]
-        path = self.scene_paths[src][int(desc["scene_idx"])]
-        meta = self.scene_meta.get(str(path), {})
         num_targets = 2 if src in ("ue", "hypersim") else 0
-        last = None
-        for attempt in range(self.max_attempts):
-            rng = np.random.default_rng(int(desc["sample_seed"]) + attempt * 1000003)
-            try:
-                s = load_window_sample(path, src, self.cfg, rng, num_inputs=10,
-                                       num_targets=num_targets, load_target_images=load_target_images,
-                                       load_regions=load_regions, eval_mode=eval_mode, meta=meta)
-                s["sample_seed"] = int(desc["sample_seed"])
-                s["attempts"] = int(attempt + 1)
-                s["scene_idx"] = int(desc["scene_idx"])
-                s["global_idx"] = int(desc.get("global_idx", -1))
-                return s
-            except SampleRejected as exc:
-                last = str(exc)
-                continue
-        fail(f"{src} 场景 {path} 连续 {self.max_attempts} 次窗口均无有效监督: {last}")
+        base_seed = int(desc["sample_seed"])
+        valid = self.sample_indices(src)
+        if not valid:
+            fail(f"{src} 没有可抽窗场景")
+        scene_idx = int(desc["scene_idx"])
+        if scene_idx not in valid:
+            rng0 = np.random.default_rng(base_seed + 12345)
+            scene_idx = int(valid[int(rng0.integers(0, len(valid)))])
+        tried: set[int] = set()
+        last = ""
+        max_scene_tries = min(8, len(valid))
+        total_attempts = 0
+        for scene_try in range(max_scene_tries):
+            if scene_idx in tried:
+                rng_pick = np.random.default_rng(base_seed + 7919 * (scene_try + 1))
+                for _ in range(len(valid)):
+                    cand = int(valid[int(rng_pick.integers(0, len(valid)))])
+                    if cand not in tried:
+                        scene_idx = cand
+                        break
+                else:
+                    break
+            tried.add(scene_idx)
+            path = self.scene_paths[src][scene_idx]
+            meta = self.scene_meta.get(str(path), {})
+            for attempt in range(self.max_attempts):
+                total_attempts += 1
+                rng = np.random.default_rng(base_seed + 104729 * scene_try + attempt * 1000003)
+                try:
+                    s = load_window_sample(path, src, self.cfg, rng, num_inputs=10,
+                                           num_targets=num_targets, load_target_images=load_target_images,
+                                           load_regions=load_regions, eval_mode=eval_mode, meta=meta)
+                    s["sample_seed"] = base_seed
+                    s["attempts"] = int(total_attempts)
+                    s["scene_idx"] = int(scene_idx)
+                    s["scene_resamples"] = int(scene_try)
+                    s["global_idx"] = int(desc.get("global_idx", -1))
+                    return s
+                except SampleRejected as exc:
+                    last = str(exc)
+                    continue
+            rng_pick = np.random.default_rng(base_seed + 7919 * (scene_try + 1))
+            next_idx = scene_idx
+            for _ in range(len(valid)):
+                cand = int(valid[int(rng_pick.integers(0, len(valid)))])
+                if cand not in tried:
+                    next_idx = cand
+                    break
+            scene_idx = next_idx
+        fail(f"{src} 连续 {max_scene_tries} 个场景 / {total_attempts} 次窗口均无有效监督: {last}")
 
     def __getitem__(self, desc: dict):
         return self.load_descriptor(desc, load_target_images=False, load_regions=False, eval_mode=False)
@@ -809,6 +865,8 @@ def fixed_sample_for_rank(dataset: A4WindowDataset, rank: int, load_target_image
     src = a4.SOURCES[rank % len(a4.SOURCES)]
     desc = dataset.fixed_descriptor(src, seed=a4.TRAIN_SEED + 1000 + a4.SOURCES.index(src) * 37)
     sample = dataset.load_descriptor(desc, load_target_images=load_target_images, load_regions=False, eval_mode=True)
+    desc = dict(desc)
+    desc["scene_idx"] = int(sample.get("scene_idx", desc["scene_idx"]))
     return src, desc, sample
 
 
@@ -1923,6 +1981,7 @@ def main() -> int:
             a4.write_json(out / "preflight.json", {
                 "format": "E6-2-A4-preflight-v1", "status": "ok",
                 "world": world, "sources": manifest_ok,
+                "ue_excluded_scenes": len(dataset.ue_excluded),
                 "trainable": tr, "calibration": res.get("calibration"),
                 "init_sha256": init_sha, "results": all_res,
                 "runtime": {"torch": torch.__version__, "cuda": torch.version.cuda,
@@ -1932,6 +1991,7 @@ def main() -> int:
                 "format": "E6-2-A4-v1", "init": str(init_path), "init_sha256": init_sha,
                 "config": str(cfg_path), "manifest": str(manifest_path),
                 "trainable": tr, "sources": a4.SOURCE_WEIGHTS,
+                "ue_excluded_scenes": len(dataset.ue_excluded),
                 "schedule": {"schedule_steps": schedule_steps, "stop_steps": stop_steps,
                              "warmup": a4.WARMUP_STEPS_DEFAULT, "lr_peak": a4.LR_PEAK_DEFAULT,
                              "weight_decay": a4.WEIGHT_DECAY_DEFAULT, "ema_decay": a4.EMA_DECAY_DEFAULT},
