@@ -1697,6 +1697,14 @@ void apply_adam(uint i,PParamGpu pp,float decay) {
     if(ls>0u) rateSize=float(ls)*0.001;
     g.pSigma.w = clamp(g.pSigma.w * exp(-rateSize * u.x), 0.00035 * pc.f1, 0.05 * pc.f1);
     if (enabled(kAniso)) {
+        vec2 scaleGrad = vec2(pp.dp.w,pp.dcolor.w) * invViews;
+        vec2 myz = 0.6 * vec2(g.m[17],g.axes.z) + 0.4 * scaleGrad;
+        vec2 vyz = 0.9985 * vec2(g.v[17],g.axes.w) + 0.0015 * scaleGrad * scaleGrad;
+        g.m[17] = myz.x;
+        g.v[17] = vyz.x;
+        g.axes.zw = vec2(myz.y,vyz.y);
+        vec2 stepYZ = decay * ((myz * ic.x) / (sqrt(vyz * ic.y) + 1e-8));
+        g.axes.xy = clamp(g.axes.xy * exp(-rateSize * stepYZ), 0.00035 * pc.f1, 0.05 * pc.f1);
         // Reject the whole submission on a nonfinite gradient, including cases
         // where an infinite second moment would otherwise mask a bad step.
         float norm2 = dot(pp.dp,pp.dp) + dot(pp.dcolor,pp.dcolor) + dot(pp.misc.xy,pp.misc.xy);
