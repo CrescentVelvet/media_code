@@ -1697,6 +1697,15 @@ void apply_adam(uint i,PParamGpu pp,float decay) {
     if(ls>0u) rateSize=float(ls)*0.001;
     g.pSigma.w = clamp(g.pSigma.w * exp(-rateSize * u.x), 0.00035 * pc.f1, 0.05 * pc.f1);
     if (enabled(kAniso)) {
+        // Reject the whole submission on a nonfinite gradient, including cases
+        // where an infinite second moment would otherwise mask a bad step.
+        float norm2 = dot(pp.dp,pp.dp) + dot(pp.dcolor,pp.dcolor) + dot(pp.misc.xy,pp.misc.xy);
+        norm2 += dot(pp.dsh[0],pp.dsh[0]) + dot(pp.dsh[1],pp.dsh[1]) + dot(pp.dsh[2],pp.dsh[2]);
+        norm2 = norm2 * (invViews * invViews) + pp.misc.z + pp.misc.w;
+        if (isinf(norm2) || isnan(norm2)) {
+            atomicOr(tileMeta[kTilesMetaOverflow],16u);
+            return;
+        }
     }
     if (enabled(kLogit)) {
         // Keep alpha in the public state but take Adam steps in log-odds.

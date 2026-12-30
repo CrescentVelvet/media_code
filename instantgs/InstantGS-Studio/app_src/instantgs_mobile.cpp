@@ -2358,6 +2358,8 @@ void Execute(void *,void *ptr) {
             vkStepMaxParamDiff=maxParam;
             vkStepMaxMomentDiff=maxMoment;
             vkStepMeanAbsDiff=cnt?sumAbs/double(cnt):0.0;
+            if (!std::isfinite(sumAbs+paramSq+paramRef+adamSq+adamRef))
+                return fail("Non-finite GPU check");
             vkStepParamRelL2=std::sqrt(paramSq/std::max(1e-30,paramRef));
             vkStepAdamRelL2=std::sqrt(adamSq/std::max(1e-30,adamRef));
             vkStepCheckOk=true;
