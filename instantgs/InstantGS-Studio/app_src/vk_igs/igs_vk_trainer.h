@@ -979,7 +979,15 @@ private:
     static_assert(kTrainMaxGauss%32u==0u && sizeof(IgsGaussGpu)==22u*16u,"bank layout");
     template<bool upload>
     void CopyBank(unsigned char* dst,const unsigned char* src,size_t n) const {
-        std::memcpy(dst,src,n*sizeof(IgsGaussGpu));
+        if (!bank_) { std::memcpy(dst,src,n*sizeof(IgsGaussGpu)); return; }
+        for(size_t block=0;block<n;block+=32) {
+            size_t count=std::min<size_t>(32,n-block);
+            for(size_t field=0;field<22;++field) for(size_t j=0;j<count;++j) {
+                const size_t a=((block+j)*22+field)*16;
+                const size_t b=(block*22+field*32+j)*16;
+                std::memcpy(dst+(upload?b:a),src+(upload?a:b),16);
+            }
+        }
     }
     VkDeviceSize StateBytes() const {
         return VkDeviceSize(kTrainMaxGauss)*(sizeof(IgsGaussGpu)+48u*reserved_sh_);
@@ -1236,11 +1244,11 @@ private:
             { nullptr, 0u, "backward_moment" },
             { nullptr, 0u, "backward_pack" },
             { nullptr, 0u, "moment_apply" },
-            { nullptr, 0u, "bank_project" },
-            { nullptr, 0u, "bank_reduce" },
-            { nullptr, 0u, "bank_adam" },
-            { nullptr, 0u, "bank_mark" },
-            { nullptr, 0u, "bank_apply" },
+            { vk::kSpv_igs_train_bank_project, vk::kSpv_igs_train_bank_project_Bytes, "bank_project" },
+            { vk::kSpv_igs_train_bank_reduce, vk::kSpv_igs_train_bank_reduce_Bytes, "bank_reduce" },
+            { vk::kSpv_igs_train_bank_adam, vk::kSpv_igs_train_bank_adam_Bytes, "bank_adam" },
+            { vk::kSpv_igs_train_bank_mark, vk::kSpv_igs_train_bank_mark_Bytes, "bank_mark" },
+            { vk::kSpv_igs_train_bank_apply, vk::kSpv_igs_train_bank_apply_Bytes, "bank_apply" },
             { nullptr, 0u, "sort_reg" },
             { nullptr, 0u, "forward_duo" },
             { nullptr, 0u, "backward_dot" },

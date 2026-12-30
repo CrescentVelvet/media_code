@@ -1985,6 +1985,7 @@ void Execute(void *,void *ptr) {
         vkTrainer->PreferDeviceMemory(localVk);
         vkTrainer->SetAtom(atomVk);
         vkTrainer->SetMoment(momentVk);
+        vkTrainer->SetBank(bankVk);
         vkTrainer->SetVariants(regVk,duoVk,dotVk);
         vkTrainer->SetOrder(order);
         vkTrainer->SetLoss(pool,.05f*l1,.05f*ss);
