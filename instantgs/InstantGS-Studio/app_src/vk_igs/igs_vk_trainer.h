@@ -722,9 +722,11 @@ public:
                 const uint32_t viewSH=(HigherTerms(step.token)<<24u)|(step.viewA<<16u);
                 if(higher_) pc.options=viewSH;
                 if(step.fullSupport) pc.options|=0x80000000u;
-                Dispatch(P_PROJECT, groups_g, 1u, 1u, pc);
+                Dispatch(grouped_?P_GROUP_PROJECT:higher_?P_SH_PROJECT:bank_?P_BANK_PROJECT:fused_?P_PF:P_PROJECT, groups_g, 1u, 1u, pc);
                 pc = Push{}; pc.u0 = n_gauss; pc.u1 = tiles_x; pc.u2 = tiles_y;
-                Dispatch(P_BIN_COUNT, groups_g, 1u, 1u, pc);
+                // All banked projections already count their own tiles. Keep
+                // portable SSIM available for short-subgroup regressions.
+                if (!fused_ && !bank_) Dispatch(P_BIN_COUNT, groups_g, 1u, 1u, pc); else EmptyProfile();
                 const bool wave=false;
                 const auto compact=0u;
                 pc = Push{}; pc.u0 = num_tiles; pc.u1=compact; Dispatch(P_PREFIX, 1u, 1u, 1u, pc);
@@ -1215,7 +1217,7 @@ private:
             { nullptr, 0u, "backward_block" },
             { nullptr, 0u, "forward_cache" },
             { nullptr, 0u, "backward_cache" },
-            { nullptr, 0u, "project_fused" },
+            { vk::kSpv_igs_train_project_fused, vk::kSpv_igs_train_project_fused_Bytes, "project_fused" },
             { nullptr, 0u, "loss_fused" },
             { nullptr, 0u, "reduce_adam" },
             { nullptr, 0u, "backward_lean" },

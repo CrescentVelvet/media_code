@@ -480,6 +480,10 @@ void project() {
     o.geo = vec4(c.z, scaleFrac, 0.0, 1.0);
     o.basis = vec4(b * kShC1, 0.0);
     o.conic = conic;
+#ifdef K_PROJECT_FUSED
+    uint tiles=(pc.u2+7u)/8u;
+    count_tiles(i,o,tiles,tiles);
+#endif
     if (enabled(kAtomic)) {
         // A single accepted tile implies exactly one backward owner, even
         // with the 64-splat checkpoints. Reuse the scalar invVar lane for
