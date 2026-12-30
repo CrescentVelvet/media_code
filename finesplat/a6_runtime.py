@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import time
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -34,6 +35,9 @@ CODE_VERSION = "a6-seven-v2"
 EXTRA_SAVE_STEPS = (5000, 15000)
 SOURCE_NAMES = ("hypersim", "ue", "gobjaverse", "blendedmvs", "wildrgbd", "scannetpp", "dl3dv")
 REGIONS = ("face", "body", "hand", "wall", "floor", "opaque")
+VGG_REL = "pretrained_weights/imagenet-vgg-verydeep-19.mat"
+VGG_SHA256 = "abdb57167f82a2a1fbab1e1c16ad9373411883f262a1a37ee5db2e6fb0044695"
+VGG_BYTES = 534904783
 
 # Files whose content defines the A6 code snapshot (all present in $SNAP).
 CODE_FILES = (
@@ -45,8 +49,8 @@ CODE_FILES = (
     "145_eval_a4.py", "11_known_camera_two_expert.py", "12_register_known_camera_model.py",
 )
 
-_CTX: dict[str, Any] = {"config": None, "world_size": 1, "rank": 0}
-_HASH_CACHE: dict[str, str] = {}
+_CTX: dict[str, Any] = {"config": None, "world_size": 1, "rank": 0, "code_dir": None, "repo_dir": None}
+_HASH_CACHE: dict[Any, str] = {}
 _MISSING = object()
 
 # Numerical hyper-parameters that define a run. Path-valued keys are
@@ -84,7 +88,8 @@ FP_KEYS = (
 )
 
 _FP_COMPARE = ("format", "sampler", "bg", "code", "manifest_sha256", "init_ckpt_sha256",
-               "calibration_sha256", "data_list_sha256", "recipe_sha256", "code_sha256")
+               "calibration_sha256", "data_list_sha256", "recipe_sha256", "code_sha256",
+               "run_repo_sha256", "vgg_sha256")
 
 
 def _get(obj: Any, dotted: str, default: Any = None) -> Any:
@@ -130,16 +135,69 @@ def _sha256(path: Any) -> str:
     p = os.path.abspath(str(path))
     if os.path.isdir(p):
         return ""
-    if p in _HASH_CACHE:
-        return _HASH_CACHE[p]
     if not os.path.isfile(p):
         raise FileNotFoundError(f"A6 指纹文件不存在: {p}")
+    st = os.stat(p)
+    # Include inode/mtime/size so replacing a file (especially VGG) during
+    # one process cannot reuse a stale content hash.
+    key = (p, int(st.st_size), int(getattr(st, "st_mtime_ns", 0)),
+           int(getattr(st, "st_ino", 0)))
+    if key in _HASH_CACHE:
+        return _HASH_CACHE[key]
     h = hashlib.sha256()
     with open(p, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
-    _HASH_CACHE[p] = h.hexdigest()
-    return _HASH_CACHE[p]
+    _HASH_CACHE[key] = h.hexdigest()
+    return _HASH_CACHE[key]
+
+
+def _run_tree_digest(root: Any) -> str:
+    """Hash training-relevant source files, ignoring caches and volatile outputs."""
+    base = Path(root) / "src"
+    if not (base / "model" / "model.py").is_file():
+        raise FileNotFoundError(f"运行仓缺少 src/model/model.py: {base}")
+    h = hashlib.sha256()
+    for path in sorted(base.rglob("*")):
+        if any(part == "__pycache__" for part in path.parts) or path.suffix in (".pyc", ".pyo"):
+            continue
+        if path.is_symlink():
+            raise ValueError(f"运行仓训练源码含 symlink: {path}")
+        if not path.is_file():
+            continue
+        rel = path.relative_to(base).as_posix()
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(hashlib.sha256(path.read_bytes()).digest())
+    return h.hexdigest()
+
+
+def run_repo_hash(run_repo: Any) -> str:
+    if not run_repo:
+        raise FileNotFoundError("fingerprint 需要实际运行仓路径")
+    return _run_tree_digest(run_repo)
+
+
+def vgg_sha256(run_repo: Any) -> str:
+    """Validate the isolated run repo's VGG19 resource and return its SHA256."""
+    if not run_repo:
+        raise FileNotFoundError("VGG 校验需要实际运行仓路径")
+    path = Path(run_repo) / VGG_REL
+    if path.is_symlink():
+        raise ValueError(f"隔离运行仓 VGG 不能是 symlink: {path}")
+    if not path.is_file():
+        raise FileNotFoundError(f"隔离运行仓缺感知损失权重: {path}")
+    size = path.stat().st_size
+    if size != VGG_BYTES:
+        raise ValueError(f"VGG 权重大小不符: {path} size={size}, expected={VGG_BYTES}")
+    got = _sha256(path).lower()
+    if got != VGG_SHA256:
+        raise ValueError(f"VGG 权重 SHA256 不符: {path} got={got} expected={VGG_SHA256}")
+    return got
+
+
+def validate_vgg(run_repo: Any) -> str:
+    return vgg_sha256(run_repo)
 
 
 def config_fingerprint(config: Any) -> dict[str, Any]:
@@ -177,13 +235,16 @@ def _code_dir(config: Any = None, code_dir: Any = None) -> str:
     return os.path.dirname(os.path.abspath(__file__))
 
 
-def fingerprint(config: Any, code_dir: Any = None) -> dict[str, Any]:
+def fingerprint(config: Any, code_dir: Any = None, repo_dir: Any = None) -> dict[str, Any]:
     cf = config_fingerprint(config)
     manifest = _get(config, "data.a6_manifest", "") or ""
     init = _get(config, "training.a6_init_ckpt", "") or _get(config, "model.mvp_weights_path", "") or ""
     calib = _get(config, "training.a6_calibration_file", "") or ""
     data_list = _get(config, "data.data_path", "") or ""
     cdir = _code_dir(config, code_dir)
+    rdir = os.path.abspath(str(repo_dir)) if repo_dir else ""
+    rp_hash = run_repo_hash(rdir) if rdir else ""
+    vg_hash = vgg_sha256(rdir) if rdir else ""
     return {
         "format": FORMAT,
         "sampler": SAMPLER_VERSION,
@@ -195,23 +256,28 @@ def fingerprint(config: Any, code_dir: Any = None) -> dict[str, Any]:
         "data_list_sha256": _sha256(data_list),
         "recipe_sha256": cf["sha256"],
         "code_sha256": code_hash(cdir),
+        "run_repo_sha256": rp_hash,
+        "vgg_sha256": vg_hash,
         "config_values": cf["values"],
         # Traceability only - never compared across output directories.
         "paths": {"manifest": str(manifest), "init_ckpt": str(init), "calibration": str(calib),
-                  "data_list": str(data_list), "code_dir": cdir},
+                  "data_list": str(data_list), "code_dir": cdir,
+                  "run_repo": rdir, "vgg": (os.path.join(rdir, VGG_REL) if rdir else "")},
     }
 
 
 def configure(config: Any, world_size: int | None = None, rank: int | None = None,
-              code_dir: Any = None) -> dict[str, Any]:
+              code_dir: Any = None, repo_dir: Any = None) -> dict[str, Any]:
     """Bind the run config and DDP topology; call once per process before training."""
     if world_size is None:
         world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
     if rank is None:
         rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-    _CTX.update(config=config, world_size=int(world_size), rank=int(rank), code_dir=code_dir)
+    rdir = os.path.abspath(str(repo_dir)) if repo_dir else None
+    _CTX.update(config=config, world_size=int(world_size), rank=int(rank),
+                code_dir=code_dir, repo_dir=rdir)
     _HASH_CACHE.clear()
-    return fingerprint(config, code_dir)
+    return fingerprint(config, code_dir, rdir)
 
 
 def stamp(step: int) -> dict[str, Any]:
@@ -222,7 +288,7 @@ def stamp(step: int) -> dict[str, Any]:
         "format": FORMAT,
         "step": int(step),
         "world_size": int(_CTX["world_size"]),
-        "fingerprint": fingerprint(cfg, _CTX.get("code_dir")),
+        "fingerprint": fingerprint(cfg, _CTX.get("code_dir"), _CTX.get("repo_dir")),
     }
 
 
@@ -382,13 +448,21 @@ def _to_jsonable(v: Any) -> Any:
 
 def log_batch(training_cfg: Any, batch_data: dict, model: Any, cur_step: int,
               step_start_time: float | None = None, log_every: int = 1) -> None:
-    """Append one row per local sample to <run_dir>/a6_samples_rank{rank}.jsonl."""
+    """Append one row per local sample to <run_dir>/a6_samples_rank{rank}.jsonl.
+
+    The model's canonical region statistics were computed on the model device
+    and are reused for the normal B=1 case.  The recomputation fallback moves
+    every participating tensor (including CPU DataLoader masks) to the alpha
+    device before calling ``region_metrics``; never mix CPU masks with CUDA
+    alpha tensors.
+    """
     try:
         step = int(cur_step)
         if log_every > 1 and step % int(log_every) != 0:
             return
         rank = _current_rank()
-        stats = _to_jsonable(getattr(model, "_a6_last_stats", {}) or {})
+        raw_stats = getattr(model, "_a6_last_stats", {}) or {}
+        stats = _to_jsonable(raw_stats)
         tensors = {k: v for k, v in batch_data.items() if isinstance(v, torch.Tensor)}
         bs = int(tensors["source_id"].reshape(-1).shape[0]) if "source_id" in tensors else 1
         c = int(_get(_CTX.get("config"), "data.a6_context_views", 10))
@@ -396,6 +470,7 @@ def log_batch(training_cfg: Any, batch_data: dict, model: Any, cur_step: int,
         rp = batch_data.get("region_present")
         ac = getattr(model, "_a6_alpha_c", None)
         an = getattr(model, "_a6_alpha_n", None)
+        model_regions = raw_stats.get("regions") if isinstance(raw_stats, dict) else None
         path = os.path.join(_log_dir(), f"a6_samples_rank{rank}.jsonl")
         with open(path, "a", encoding="utf-8") as f:
             for b in range(bs):
@@ -424,16 +499,27 @@ def log_batch(training_cfg: Any, batch_data: dict, model: Any, cur_step: int,
                     if isinstance(t, torch.Tensor) and t.ndim >= 2:
                         rec[key] = t.detach()[b].reshape(-1).cpu().tolist()
                 try:
-                    if isinstance(rb, torch.Tensor) and rb.shape[0] > b:
+                    if isinstance(model_regions, dict) and bs == 1:
+                        rec["regions"] = _to_jsonable(model_regions)
+                        rec["regions_source"] = "model_stats"
+                    elif isinstance(rb, torch.Tensor) and rb.shape[0] > b:
+                        def _slice(x):
+                            return (x[b:b + 1] if isinstance(x, torch.Tensor) else None)
+                        # Prefer the model alpha device; all masks are moved there.
+                        if isinstance(ac, torch.Tensor):
+                            dev = ac.device
+                        elif isinstance(an, torch.Tensor):
+                            dev = an.device
+                        else:
+                            dev = rb.device
+                        def _to_dev(x):
+                            t = _slice(x)
+                            return t.to(dev) if t is not None else None
                         rec["regions"] = region_metrics(
-                            rb[b:b + 1], rp[b:b + 1] if isinstance(rp, torch.Tensor) else None,
-                            ac[b:b + 1] if isinstance(ac, torch.Tensor) else None,
-                            an[b:b + 1] if isinstance(an, torch.Tensor) else None,
-                            batch_data.get("input_depth_valid")[b:b + 1]
-                            if isinstance(batch_data.get("input_depth_valid"), torch.Tensor) else None,
-                            batch_data.get("target_depth_valid")[b:b + 1]
-                            if isinstance(batch_data.get("target_depth_valid"), torch.Tensor) else None,
-                            c)
+                            _to_dev(rb), _to_dev(rp), _to_dev(ac), _to_dev(an),
+                            _to_dev(batch_data.get("input_depth_valid")),
+                            _to_dev(batch_data.get("target_depth_valid")), c)
+                        rec["regions_source"] = "recomputed"
                 except Exception as exc:
                     rec["regions_error"] = f"{type(exc).__name__}: {exc}"
                 f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
@@ -512,7 +598,7 @@ def validate_restart(config: Any, model: Any, ema: Any, optimizer: Any, lr_sched
             raise RuntimeError(f"A6 resume 的 cur_step={cur_step} 必须 > 0")
         if len(optimizer.state) == 0:
             raise RuntimeError("A6 resume 的 optimizer 状态为空")
-        cur_fp = fingerprint(config, _CTX.get("code_dir"))
+        cur_fp = fingerprint(config, _CTX.get("code_dir"), _CTX.get("repo_dir"))
         diffs = _diff_fp(meta.get("fingerprint") or {}, cur_fp)
         if diffs:
             raise RuntimeError("A6 resume 指纹不一致（快照/配方/标定/起点必须一致）:\n  " + "\n  ".join(diffs[:20]))

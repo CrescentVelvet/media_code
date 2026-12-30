@@ -73,6 +73,16 @@ def _sha256_obj(obj: Any) -> str:
     return hashlib.sha256(blob).hexdigest()
 
 
+def _sanitize_json(x: Any) -> Any:
+    if isinstance(x, float):
+        return x if math.isfinite(x) else None
+    if isinstance(x, dict):
+        return {str(k): _sanitize_json(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_sanitize_json(v) for v in x]
+    return x
+
+
 def _median(xs: list[float]) -> float | None:
     v = sorted(float(x) for x in xs if x is not None and math.isfinite(float(x)) and float(x) > 0)
     if not v:
@@ -180,6 +190,13 @@ def _aggregate(rows: list[dict[str, Any]], sources: list[str]) -> dict[str, Any]
                     1 for v in vals if math.isfinite(v)) / len(vals)
         rec["bg_eligible_views"] = sum(int((r["stats"].get("bg") or {}).get("eligible_views", 0)) for r in sub)
         rec["bg_enabled_views"] = sum(int((r["stats"].get("bg") or {}).get("enabled_views", 0)) for r in sub)
+        rec["coverage_c_needed_sum"] = sum(int(((r["stats"].get("coverage") or {}).get("c_needed_pixels") or 0)) for r in sub)
+        rec["coverage_n_needed_sum"] = sum(int(((r["stats"].get("coverage") or {}).get("n_needed_pixels") or 0)) for r in sub)
+        rec["coverage_needed_pixels_sum"] = rec["coverage_c_needed_sum"] + rec["coverage_n_needed_sum"]
+        rec["coverage_valid_pixels_sum"] = sum(
+            int(((r["stats"].get("coverage") or {}).get("c_pixels") or 0)) +
+            int(((r["stats"].get("coverage") or {}).get("n_pixels") or 0)) for r in sub)
+        rec["gate_notes"] = []
         rec["bg_hit_frac"] = (rec["bg_enabled_views"] / rec["bg_eligible_views"]
                               if rec["bg_eligible_views"] else None)
         rec["n_input_valid_sum"] = sum(int(r["stats"].get("n_input_valid") or 0) for r in geo)
@@ -251,7 +268,7 @@ def _gradient_weights(overall: dict[str, Any], w_in: float,
 
 
 def calibration_gate(agg: dict[str, Any], suggested: dict[str, Any]) -> list[str]:
-    """Fail-closed checks; returns blocking warnings (empty == OK)."""
+    """Fail-closed checks per source/group/term (P1-A)."""
     warnings: list[str] = []
     ov = agg["overall"]
     if ov.get("missing_sources"):
@@ -259,7 +276,6 @@ def calibration_gate(agg: dict[str, Any], suggested: dict[str, Any]) -> list[str
         return warnings
     for g in GROUPS:
         for term in ALL_TERMS:
-            geom = term in GEOM_TERMS
             fin = ov["finite_fraction"][g].get(term)
             if fin is None or fin < 1.0 - 1e-9:
                 warnings.append(f"{g}.{term}: finite_fraction={fin} < 1.0")
@@ -269,6 +285,51 @@ def calibration_gate(agg: dict[str, Any], suggested: dict[str, Any]) -> list[str
                 warnings.append(f"{g}.{term}: nonzero_fraction={nz} < {need}")
         if not ov["grad_mean"][g].get("input_distance"):
             warnings.append(f"{g}.input_distance: zero/missing gradient")
+
+    # P1-A: a single source cannot be hidden by the weighted overall mean.
+    for src in SOURCES:
+        rec = (agg.get("per_source") or {}).get(src)
+        if rec is None:
+            warnings.append(f"{src}: missing per-source calibration record")
+            continue
+        applicable_geo = src in DEPTH_SOURCES
+        for g in GROUPS:
+            terms = GEOM_TERMS if applicable_geo else RGB_TERMS
+            for term in terms:
+                fin = (rec.get("finite_fraction", {}).get(g) or {}).get(term)
+                if fin is None or fin < 1.0 - 1e-9:
+                    warnings.append(f"{src}.{g}.{term}: finite_fraction={fin} < 1.0")
+                nz = (rec.get("nonzero_fraction", {}).get(g) or {}).get(term)
+                if nz is None:
+                    warnings.append(f"{src}.{g}.{term}: missing nonzero_fraction")
+                    continue
+                if nz > 0:
+                    continue
+                # Explain the cause rather than treating an inactive objective as a broken gradient.
+                if term == "target_coverage":
+                    valid = int(rec.get("coverage_valid_pixels_sum", 0))
+                    needed = int(rec.get("coverage_needed_pixels_sum", 0))
+                    if valid <= 0:
+                        warnings.append(f"{src}.{g}.{term}: no_applicable_pixels (coverage_valid=0)")
+                    elif needed == 0:
+                        rec.setdefault("gate_notes", []).append(
+                            f"{src}.{g}.{term}: alpha_goal_reached (needed=0, valid={valid})")
+                    else:
+                        warnings.append(
+                            f"{src}.{g}.{term}: broken_gradient (needed={needed}, valid={valid})")
+                    continue
+                if term in ("input_distance",):
+                    n_app = int(rec.get("n_input_valid_sum", 0))
+                elif term in ("target_depth", "chamfer", "chamfer_p_to_gt", "chamfer_gt_to_p"):
+                    n_app = int(rec.get("n_target_valid_sum", 0))
+                    pts = int(rec.get("chamfer_gt_points_sum", 0))
+                    n_app = min(n_app, pts) if term.startswith("chamfer") or term == "chamfer" else n_app
+                else:
+                    n_app = int(rec.get("n_input_valid_sum", 0)) + int(rec.get("n_target_valid_sum", 0))
+                if n_app <= 0:
+                    warnings.append(f"{src}.{g}.{term}: no_applicable_pixels (n_applicable=0)")
+                else:
+                    warnings.append(f"{src}.{g}.{term}: broken_gradient (n_applicable={n_app})")
     for term, val in suggested.items():
         if val is None or not math.isfinite(float(val)) or float(val) <= 0:
             warnings.append(f"suggested.{term}: 无法给出有限正系数")
@@ -299,7 +360,9 @@ def local_checks() -> dict[str, Any]:
                          "stats": {"bg": {"eligible_views": 1 if src != "dl3dv" else 0,
                                           "enabled_views": 1 if src not in ("dl3dv", "gobjaverse") else 0},
                                    "n_input_valid": 1, "n_target_valid": 1,
-                                   "chamfer_gt_points": 1, "chamfer_pred_points": 1, "chamfer_views": 1}})
+                                   "chamfer_gt_points": 1, "chamfer_pred_points": 1, "chamfer_views": 1,
+                                   "coverage": {"c_pixels": 1, "n_pixels": 1,
+                                                "c_needed_pixels": 1, "n_needed_pixels": 1}}})
     agg = _aggregate(rows, list(SOURCES))
     assert len(rows) == 32
     geo_expected = (0.15 + 0.20 + 0.10 + 0.05 + 0.05 + 2 * 0.10) / 0.65
@@ -322,6 +385,17 @@ def local_checks() -> dict[str, Any]:
     agg_m = _aggregate(rows_missing, list(SOURCES))
     _, sug_m = _gradient_weights(agg_m["overall"], 1000.0, RATIOS)
     assert any("missing sources" in w for w in calibration_gate(agg_m, sug_m))
+    rows_src = copy.deepcopy(rows)
+    for r in rows_src:
+        if r["source"] == "scannetpp":
+            for g in GROUPS:
+                for t in GEOM_TERMS:
+                    if r["grad_norm"][g].get(t) is not None:
+                        r["grad_norm"][g][t] = 0.0
+    agg_src = _aggregate(rows_src, list(SOURCES))
+    _, sug_src = _gradient_weights(agg_src["overall"], 1000.0, RATIOS)
+    block_src = calibration_gate(agg_src, sug_src)
+    assert any("scannetpp" in w and "broken_gradient" in w for w in block_src), block_src
 
     # --- P0-D shared graph: two groups, one autograd.grad call ---------------
     p = torch.tensor(2.0, requires_grad=True)
@@ -375,27 +449,35 @@ def local_checks() -> dict[str, Any]:
     assert any("target_depth" in b for b in block_bad), block_bad
     return {"geometry_weighted": geo_expected, "rgb_weighted": rgb_expected,
             "suggested": suggested, "shared_graph_terms": n_terms,
-            "gate_ok": block, "gate_blocked": block_bad}
+            "gate_ok": block, "gate_blocked": block_bad,
+            "single_source_blocked": block_src}
+
+
+def _valid_weight(v: Any) -> float | None:
+    if v is None:
+        return None
+    try:
+        x = float(v)
+    except Exception:
+        return None
+    return x if math.isfinite(x) and x > 0 else None
 
 
 def _load_lock_file(path: Path, suggested: dict[str, float | None],
-                    w_in: float) -> tuple[dict[str, float], str, str]:
-    """Merge an operator lock file with the suggested weights (P1-C)."""
+                    w_in: float) -> tuple[dict[str, float | None], str, str]:
+    """Merge an operator lock file without float(None) crashes (P1-A)."""
+    keys = ("input_distance", "target_depth", "target_coverage", "chamfer")
     if path is None:
-        locked = {"input_distance": float(w_in),
-                  "target_depth": suggested.get("target_depth"),
-                  "target_coverage": suggested.get("target_coverage"),
-                  "chamfer": suggested.get("chamfer")}
-        return {k: float(v) for k, v in locked.items()}, "suggested", ""
+        raw = {"input_distance": w_in, **{k: suggested.get(k) for k in keys[1:]}}
+        return {k: _valid_weight(raw.get(k)) for k in keys}, "suggested", ""
     obj = json.loads(Path(path).read_text(encoding="utf-8"))
     lw = obj.get("locked_weights") or {}
     note = str(obj.get("adjustment_note") or "").strip()
-    locked = {"input_distance": float(w_in),
-              "target_depth": float(lw["target_depth"]),
-              "target_coverage": float(lw["target_coverage"]),
-              "chamfer": float(lw["chamfer"])}
-    changed = any(suggested.get(k) is not None and abs(float(suggested[k]) - locked[k]) > 1e-9
-                  for k in ("target_depth", "target_coverage", "chamfer"))
+    raw = {"input_distance": w_in, **{k: lw.get(k) for k in keys[1:]}}
+    locked = {k: _valid_weight(raw.get(k)) for k in keys}
+    changed = any(suggested.get(k) is not None and locked.get(k) is not None
+                  and abs(float(suggested[k]) - float(locked[k])) > 1e-9
+                  for k in keys[1:])
     if changed and not note:
         raise SystemExit("❌ lock file changed suggested weights but adjustment_note is empty")
     return locked, "manual" if changed else "suggested", note
@@ -411,6 +493,12 @@ def run(a: argparse.Namespace) -> int:
     os.chdir(repo)
     if repo not in sys.path:
         sys.path.insert(0, repo)
+    runtime = _runtime()
+    try:
+        run_repo_sha = runtime.run_repo_hash(repo)
+        vgg_sha = runtime.vgg_sha256(repo)
+    except Exception as exc:
+        raise SystemExit(f"❌ 161 运行仓/VGG 校验失败: {type(exc).__name__}: {exc}")
     global A6
     A6 = _load("_a6_cal_reg", HERE / "156_register_a6_model.py")
     os.environ["HISI_B200_A6_CALIBRATE"] = "1"
@@ -425,10 +513,16 @@ def run(a: argparse.Namespace) -> int:
     cfg = OmegaConf.load(str(cfg_path))
     cfg.data.a6_manifest = str(man)
     cfg.data.a6_mode = "on"
+    data_list = Path(str(cfg.data.get("data_path", ""))).resolve()
+    if not data_list.is_file() or data_list.stat().st_size <= 0:
+        raise SystemExit(f"❌ 161 需要非空有序训练清单 data.data_path: {data_list}")
+    data_list_sha = _sha256_file(data_list)
     cfg.training.batch_size_per_gpu = [1]
     cfg.training.stop_steps = 20
     cfg.training.train_steps = max(int(cfg.training.get("train_steps", 20000)), 20)
     cfg.training.a6_code_dir = str(HERE)
+    if a.device == "cuda" and not torch.cuda.is_available():
+        raise SystemExit("❌ 161 标定需要 CUDA；当前无 GPU，不能用 CPU 伪造锁定系数")
     device = torch.device(a.device if (a.device == "cpu" or torch.cuda.is_available()) else "cpu")
     ds = DynamicInputDataset(cfg)
     sampler = A6StepSampler(ds, cfg, world_size=1, rank=0)
@@ -465,6 +559,7 @@ def run(a: argparse.Namespace) -> int:
         sample = ds[(idx, bucket, seed)]
         actual_scene = sample.get("scene_path") or ds.data_path[idx]
         planned_scene = sample.get("planned_path") or ds.data_path[idx]
+        actual_seed = int(sample.get("sample_seed", seed))
         retries_raw = sample.get("retries")
         try:
             retries = json.loads(retries_raw) if isinstance(retries_raw, str) else (retries_raw or [])
@@ -483,7 +578,8 @@ def run(a: argparse.Namespace) -> int:
         stats = dict(getattr(model, "_a6_last_stats", {}) or {})
         row: dict[str, Any] = {
             "window": wi, "source": src, "scene": actual_scene,
-            "planned_scene": planned_scene, "sample_seed": int(seed),
+            "planned_scene": planned_scene, "planned_seed": int(seed),
+            "sample_seed": actual_seed,
             "retries": len(retries) if isinstance(retries, (list, tuple)) else 0,
             "geometry_applicable": src != "dl3dv",
             "grad_norm": grad,
@@ -497,8 +593,9 @@ def run(a: argparse.Namespace) -> int:
         }
         rows.append(row)
         window_records.append({
-            "index": wi, "source": src, "planned_scene": planned_scene, "actual_scene": actual_scene,
-            "retries": retries, "sample_seed": int(seed),
+            "index": wi, "source": src, "planned_scene": planned_scene,
+            "actual_scene": actual_scene, "planned_seed": int(seed),
+            "sample_seed": actual_seed, "retries": retries,
             "input_indices": [int(x) for x in sample.get("input_indices", [])],
             "target_indices": [int(x) for x in sample.get("target_indices", [])],
         })
@@ -517,14 +614,19 @@ def run(a: argparse.Namespace) -> int:
     locked, locked_basis, adjustment_note = _load_lock_file(
         Path(a.lock_file) if a.lock_file else None, suggested, w_in)
     warnings = calibration_gate(agg, suggested)
+    for k in ("input_distance", "target_depth", "target_coverage", "chamfer"):
+        if locked.get(k) is None:
+            warnings.append(f"locked.{k}: 缺失或非有限正数（不得锁定/不得训练）")
+    warnings = list(dict.fromkeys(warnings))
     status = "ok" if not warnings else "blocked"
 
-    runtime = _runtime()
     cfg_locked = copy.deepcopy(cfg)
-    cfg_locked.training.a6_input_distance_weight = locked["input_distance"]
-    cfg_locked.training.a6_target_depth_weight = locked["target_depth"]
-    cfg_locked.training.a6_coverage_weight = locked["target_coverage"]
-    cfg_locked.training.a6_chamfer_weight = locked["chamfer"]
+    for k, field in (("input_distance", "a6_input_distance_weight"),
+                     ("target_depth", "a6_target_depth_weight"),
+                     ("target_coverage", "a6_coverage_weight"),
+                     ("chamfer", "a6_chamfer_weight")):
+        if locked.get(k) is not None:
+            setattr(cfg_locked.training, field, locked[k])
     recipe_sha = runtime.config_fingerprint(cfg_locked)["sha256"]
     payload = {
         "format": "E6-2-A6-calibration-v3",
@@ -534,20 +636,23 @@ def run(a: argparse.Namespace) -> int:
         "step_equivalent": 3000,
         "checkpoint": str(ck), "checkpoint_sha256": _sha256_file(ck),
         "manifest": str(man), "manifest_sha256": _sha256_file(man),
+        "data_list": str(data_list), "data_list_sha256": data_list_sha,
+        "run_repo": str(Path(repo).resolve()), "run_repo_sha256": run_repo_sha,
+        "vgg_sha256": vgg_sha,
         "config": str(cfg_path),
         "recipe_sha256": recipe_sha,
         "code_sha256": runtime.code_hash(HERE),
         "windows": window_records, "windows_sha256": _sha256_obj(window_records),
         "input_weight": w_in,
         "relative_gradient_targets": RATIOS,
-        "aggregate": agg,
+        "aggregate": _sanitize_json(agg),
         "suggested_weights": suggested,
         "suggested_weights_by_group": by_group,
         "locked_weights": locked,
         "locked_basis": locked_basis,
         "adjustment_note": adjustment_note,
         "warnings": warnings,
-        "rows": rows,
+        "rows": _sanitize_json(rows),
     }
     payload["payload_sha256"] = _sha256_obj(payload)
     out = Path(a.out)

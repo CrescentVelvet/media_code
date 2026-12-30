@@ -23,7 +23,7 @@ if [ "${1:-}" = worker ]; then
     REPO="$A6_OUT/repo_2x"
     echo "🚀 E6-2-A6 worker job=${SLURM_JOB_ID:-local} mode=$A6_OUT_MODE steps=$A6_STOP_STEPS $(date -Is)"
     if [ ! -f "$REPO/src/model/model.py" ]; then
-        "$E6_2_PY" "$SNAP/158_patch_a6_repo.py" --prepare-copy "$A6_SRC_REPO" "$REPO" || { echo "❌ 隔离副本创建/校验失败: $A6_SRC_REPO -> $REPO"; exit 1; }
+        "$E6_2_PY" "$SNAP/158_patch_a6_repo.py" --prepare-copy "$A6_SRC_REPO" "$REPO" --require-vgg || { echo "❌ 隔离副本创建/VGG 校验失败: $A6_SRC_REPO -> $REPO"; exit 1; }
     fi
     [ -f "$REPO/.a6-isolated" ] || { echo "❌ 运行仓缺 .a6-isolated 标记（拒绝给已有目录补标）: $REPO"; exit 1; }
     if [ "${A6_WORKER_STOP_AFTER:-}" = copy ]; then echo "⏸️ [A6] worker stop-after=copy"; exit 0; fi

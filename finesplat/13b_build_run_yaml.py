@@ -62,9 +62,127 @@ def _load_a6_runtime(code_dir: str):
     return mod
 
 
+def _load_code_module(name: str, code_dir: str, filename: str):
+    import importlib.util
+    path = os.path.join(code_dir, filename)
+    if not os.path.isfile(path):
+        raise SystemExit(f"❌ 代码快照缺 {filename}: {path}")
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _norm_path(p: str) -> str:
+    return os.path.normcase(os.path.normpath(os.path.abspath(str(p))))
+
+
+def _validate_calibration_plan(obj: dict, manifest_path: str, data_list: str,
+                               cfg, code_dir: str) -> dict:
+    """Rebuild the deterministic 32-window plan and match every payload row."""
+    import json
+    from types import SimpleNamespace
+    from omegaconf import OmegaConf
+    if not data_list or not os.path.isfile(data_list):
+        raise SystemExit("❌ 校验标定需要 --data-list 指向实际有序训练清单")
+    rows_text = [x.strip() for x in open(data_list, encoding="utf-8").read().splitlines() if x.strip()]
+    if not rows_text:
+        raise SystemExit("❌ 训练清单为空")
+    norm_rows = [_norm_path(x) for x in rows_text]
+    if len(set(norm_rows)) != len(norm_rows):
+        raise SystemExit("❌ 训练清单含重复场景，拒绝作为标定有序清单")
+    try:
+        manifest_obj = json.loads(open(manifest_path, encoding="utf-8").read())
+    except Exception as exc:
+        raise SystemExit(f"❌ manifest 不能解析: {exc}")
+    pools = manifest_obj.get("source_scene_lists") or {}
+    sampler_mod = _load_code_module("_a613b_sampler", code_dir, "a6_step_sampler.py")
+    seed = int(cfg.data.get("seed", 777))
+    ds = SimpleNamespace(data_path=rows_text)
+    scfg = OmegaConf.create({
+        "data": {"seed": seed, "a6_manifest": os.path.abspath(manifest_path)},
+        "training": {"batch_size_per_gpu": [1],
+                     "train_steps": int(cfg.training.get("train_steps", 20000)),
+                     "stop_steps": int(cfg.training.get("stop_steps", 20000))},
+    })
+    try:
+        sampler = sampler_mod.A6StepSampler(ds, scfg, world_size=1, rank=0)
+        plan = sampler_mod.fixed_windows(sampler)
+    except Exception as exc:
+        raise SystemExit(f"❌ 独立重建固定标定计划失败: {type(exc).__name__}: {exc}")
+    if len(plan) != 32:
+        raise SystemExit(f"❌ 独立重建固定计划为 {len(plan)} 窗，应为 32")
+    windows = obj.get("windows") or []
+    if len(windows) != 32:
+        raise SystemExit("❌ 标定 windows 不是 32 条")
+    pools_norm = {src: {_norm_path(x) for x in vals} for src, vals in pools.items()}
+    for wi, ((src, (idx, _bucket, pseed)), rec) in enumerate(zip(plan, windows)):
+        if rec.get("source") != src:
+            raise SystemExit(f"❌ 标定窗口 {wi} source={rec.get('source')}，重建计划={src}")
+        planned = _norm_path(rows_text[int(idx)])
+        if _norm_path(rec.get("planned_scene", "")) != planned:
+            raise SystemExit(f"❌ 标定窗口 {wi} planned_scene 与重建计划不符")
+        if int(rec.get("planned_seed", -1)) != int(pseed):
+            raise SystemExit(f"❌ 标定窗口 {wi} planned_seed={rec.get('planned_seed')} != 重建 {pseed}")
+        actual = _norm_path(rec.get("actual_scene", ""))
+        if actual not in pools_norm.get(src, set()):
+            raise SystemExit(f"❌ 标定窗口 {wi} actual_scene 不在同源池: {rec.get('actual_scene')}")
+        retries = rec.get("retries") or []
+        if not isinstance(retries, list):
+            raise SystemExit(f"❌ 标定窗口 {wi} retries 不是列表")
+        expected_actual_seed = int(pseed) if not retries else int(sampler_mod.stable_seed(int(pseed), len(retries)) % 2**32)
+        if int(rec.get("sample_seed", -1)) != expected_actual_seed:
+            raise SystemExit(f"❌ 标定窗口 {wi} sample_seed={rec.get('sample_seed')} != 重试链 {expected_actual_seed}")
+        if not retries and actual != planned:
+            raise SystemExit(f"❌ 标定窗口 {wi} 无重试却实际场景不同于计划")
+        for rr in retries:
+            if not isinstance(rr, dict) or _norm_path(rr.get("path", "")) not in pools_norm.get(src, set()):
+                raise SystemExit(f"❌ 标定窗口 {wi} 重试记录不在同源池")
+        ins = rec.get("input_indices") or []
+        tgs = rec.get("target_indices") or []
+        if (len(ins) != 10 or len(tgs) != 15 or len(set(ins)) != 10 or len(set(tgs)) != 15
+                or list(tgs[:10]) != list(ins) or set(ins) & set(tgs[10:])):
+            raise SystemExit(f"❌ 标定窗口 {wi} C10/N5 帧号不合法")
+        try:
+            obj_scene = json.loads(open(rec.get("actual_scene"), encoding="utf-8").read())
+        except Exception as exc:
+            raise SystemExit(f"❌ 标定窗口 {wi} actual_scene 不可读: {exc}")
+        frames = obj_scene.get("frames")
+        if isinstance(frames, list) and frames:
+            if max(tgs) >= len(frames) or min(tgs) < 0:
+                raise SystemExit(f"❌ 标定窗口 {wi} 帧号越界 max={max(tgs)} frames={len(frames)}")
+    rows = obj.get("rows") or []
+    if len(rows) != 32:
+        raise SystemExit(f"❌ 标定梯度行数 {len(rows)} != 32")
+    term_map = {
+        "hypersim": "rgb input_distance target_depth target_coverage chamfer chamfer_p_to_gt chamfer_gt_to_p".split(),
+        "dl3dv": "rgb rgb_c rgb_n mse_c mse_n perceptual_c perceptual_n".split(),
+    }
+    for wi, (rec, row) in enumerate(zip(windows, rows)):
+        if int(row.get("window", -1)) != wi or row.get("source") != rec.get("source"):
+            raise SystemExit(f"❌ 标定梯度行 {wi} 与窗口记录不对应")
+        if _norm_path(row.get("scene", "")) != _norm_path(rec.get("actual_scene", "")):
+            raise SystemExit(f"❌ 标定梯度行 {wi} 场景与窗口不一致")
+        if int(row.get("sample_seed", -1)) != int(rec.get("sample_seed", -2)):
+            raise SystemExit(f"❌ 标定梯度行 {wi} 种子与窗口不一致")
+        gn = row.get("grad_norm") or {}
+        if not isinstance(gn.get("dpt_head"), dict) or not isinstance(gn.get("gaussian_head"), dict):
+            raise SystemExit(f"❌ 标定梯度行 {wi} 缺双参数组")
+        need = term_map["dl3dv" if rec.get("source") == "dl3dv" else "hypersim"]
+        if rec.get("source") != "dl3dv":
+            need = need + ["chamfer_p_to_gt", "chamfer_gt_to_p"]
+        for g in ("dpt_head", "gaussian_head"):
+            for term in need:
+                if term not in gn[g]:
+                    raise SystemExit(f"❌ 标定梯度行 {wi} 缺 {g}.{term}")
+    return {"plan_windows": 32, "rows_matched": 32}
+
+
 def validate_a6_calibration(calib_path: str, init_ckpt: str, manifest: str, yaml_path: str,
-                            code_dir: str, required: bool) -> dict:
-    """Fail-closed validation of a locked A6 calibration file (P1-C)."""
+                            code_dir: str, required: bool, data_list: str = "",
+                            run_repo: str = "") -> dict:
+    """Fail-closed validation of a locked A6 calibration file (P1-C/P1-K)."""
+    import hashlib
     import json
     if not calib_path:
         if required:
@@ -95,14 +213,9 @@ def validate_a6_calibration(calib_path: str, init_ckpt: str, manifest: str, yaml
                   "wildrgbd": 3, "scannetpp": 6, "dl3dv": 5}
     if counts != exp_counts:
         raise SystemExit(f"❌ 标定 window_source_counts 不符: {counts!r} != {exp_counts!r}")
-    try:
-        import hashlib
-        blob = json.dumps(obj["windows"], sort_keys=True, ensure_ascii=False,
-                          separators=(",", ":")).encode("utf-8")
-        got_w = hashlib.sha256(blob).hexdigest()
-    except Exception as exc:
-        raise SystemExit(f"❌ 标定 windows 不可哈希: {exc}")
-    if obj.get("windows_sha256") != got_w:
+    blob = json.dumps(obj["windows"], sort_keys=True, ensure_ascii=False,
+                      separators=(",", ":")).encode("utf-8")
+    if obj.get("windows_sha256") != hashlib.sha256(blob).hexdigest():
         raise SystemExit("❌ 标定 windows_sha256 与 windows 内容不符（窗口记录被篡改）")
     ph = obj.get("payload_sha256")
     if not isinstance(ph, str) or len(ph) != 64:
@@ -118,6 +231,10 @@ def validate_a6_calibration(calib_path: str, init_ckpt: str, manifest: str, yaml
         raise SystemExit("❌ 校验标定需要 --a6-manifest 指向实际 manifest")
     if obj.get("manifest_sha256") != _sha256_file(manifest):
         raise SystemExit("❌ 标定 manifest_sha256 与 --a6-manifest 不符（错清单）")
+    if not data_list or not os.path.isfile(data_list):
+        raise SystemExit("❌ 校验标定需要 --data-list 指向实际有序训练清单")
+    if obj.get("data_list_sha256") != _sha256_file(data_list):
+        raise SystemExit("❌ 标定 data_list_sha256 与 --data-list 不符（训练清单已变或顺序/内容不同）")
     rt = _load_a6_runtime(code_dir)
     try:
         cur_code = rt.code_hash(code_dir)
@@ -125,6 +242,18 @@ def validate_a6_calibration(calib_path: str, init_ckpt: str, manifest: str, yaml
         raise SystemExit(f"❌ 代码快照哈希失败: {exc}")
     if obj.get("code_sha256") != cur_code:
         raise SystemExit("❌ 标定 code_sha256 与当前代码快照不符（代码已变，需重跑 calib）")
+    if run_repo:
+        try:
+            cur_repo = rt.run_repo_hash(run_repo)
+            cur_vgg = rt.vgg_sha256(run_repo)
+        except Exception as exc:
+            raise SystemExit(f"❌ 运行仓/VGG 校验失败: {type(exc).__name__}: {exc}")
+        if not obj.get("run_repo_sha256") or obj.get("run_repo_sha256") != cur_repo:
+            raise SystemExit("❌ 标定 run_repo_sha256 与当前补丁运行仓不符")
+        if not obj.get("vgg_sha256") or obj.get("vgg_sha256") != cur_vgg:
+            raise SystemExit("❌ 标定 vgg_sha256 与当前隔离运行仓 VGG 不符")
+    elif required:
+        raise SystemExit("❌ 校验标定需要 --repo 指向实际补丁运行仓（绑定源码和 VGG）")
     keys = ("input_distance", "target_depth", "target_coverage", "chamfer")
     lw = obj.get("locked_weights") or {}
     for k in keys:
@@ -148,8 +277,11 @@ def validate_a6_calibration(calib_path: str, init_ckpt: str, manifest: str, yaml
     recipe = rt.config_fingerprint(cfg)["sha256"]
     if obj.get("recipe_sha256") != recipe:
         raise SystemExit("❌ 标定 recipe_sha256 与当前训练配方不符（超参或权重被改）")
-    print(f"  ✅ 标定校验通过: status=ok locked={lw} basis={obj.get('locked_basis')} windows=32")
-    return {"locked_weights": lw, "recipe_sha256": recipe, "code_sha256": cur_code}
+    plan_rep = _validate_calibration_plan(obj, manifest, data_list, cfg, code_dir)
+    print(f"  ✅ 标定校验通过: status=ok locked={lw} basis={obj.get('locked_basis')} windows=32 "
+          f"plan_rows={plan_rep['rows_matched']}")
+    return {"locked_weights": lw, "recipe_sha256": recipe, "code_sha256": cur_code,
+            "data_list_sha256": obj.get("data_list_sha256"), "plan": plan_rep}
 
 
 def verify_a6_init_model(register_path: str, repo: str, cfg_path: str, init_ckpt: str) -> dict:
@@ -161,6 +293,11 @@ def verify_a6_init_model(register_path: str, repo: str, cfg_path: str, init_ckpt
     if not register_path or not os.path.isfile(register_path):
         raise SystemExit(f"❌ --verify-init-model 需要 --a6-register 指向 156_register_a6_model.py: {register_path!r}")
     repo = os.path.abspath(repo or os.getcwd())
+    rt = _load_a6_runtime(os.path.dirname(os.path.abspath(register_path)))
+    try:
+        rt.vgg_sha256(repo)
+    except Exception as exc:
+        raise SystemExit(f"❌ 运行仓感知损失权重校验失败: {type(exc).__name__}: {exc}")
     if repo not in sys.path:
         sys.path.insert(0, repo)
     spec = importlib.util.spec_from_file_location("_a6_reg_13b", register_path)
@@ -375,7 +512,8 @@ def main() -> int:
         verify_a6_init_model(a.a6_register, a.repo or os.getcwd(), a.dst, a.init_ckpt)
     if "A6TwoExpert" in a.class_name:
         validate_a6_calibration(a.a6_calibration_file, a.init_ckpt, a.a6_manifest, a.dst,
-                                _a6_code_dir or _THIS_DIR, required=a.a6_require_calibration)
+                                _a6_code_dir or _THIS_DIR, required=a.a6_require_calibration,
+                                data_list=a.data_list, run_repo=a.repo or "")
     print(f"     res={res} gpp={gpp} stop_steps={a.stop_steps} ckpt_every={a.ckpt_every} "
           f"batch=[{a.batch}] resume={a.resume}")
     if overridden:

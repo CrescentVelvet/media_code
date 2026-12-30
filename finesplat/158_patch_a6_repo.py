@@ -29,6 +29,9 @@ from pathlib import Path
 MARK = "# [a6-seven-v2]"
 MARKER_NAME = ".a6-isolated"
 MARKER_MAGIC = "E6-2-A6-isolated-v1"
+VGG_REL = "pretrained_weights/imagenet-vgg-verydeep-19.mat"
+VGG_SHA256 = "abdb57167f82a2a1fbab1e1c16ad9373411883f262a1a37ee5db2e6fb0044695"
+VGG_BYTES = 534904783
 WINDOW_STOP = "        target_images, target_intr, target_c2ws = self.process_frames("
 WINDOW_PICK_RE = re.compile(
     r"^        candidate_indices = _pick_frame_window\([^\n]*\)\n", re.M)
@@ -64,7 +67,25 @@ def tree_digest(root: Path) -> str:
     return h.hexdigest()
 
 
-def prepare_isolated_copy(src: Path, dst: Path) -> dict:
+def _vgg_info(path: Path) -> tuple[str, int]:
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"缺感知损失权重: {path}")
+    size = path.stat().st_size
+    if size != VGG_BYTES:
+        raise ValueError(f"VGG 权重大小不符: {path} size={size}, expected={VGG_BYTES}")
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    sha = h.hexdigest().lower()
+    if sha != VGG_SHA256:
+        raise ValueError(f"VGG 权重 SHA256 不符: {path} got={sha}")
+    return sha, size
+
+
+def prepare_isolated_copy(src: Path, dst: Path, require_vgg: bool = False,
+                           vgg_source: Path | None = None) -> dict:
     """Create DST as a verified private copy of SRC/src and write the marker last."""
     src = Path(src).resolve(strict=True)
     if not (src / "src" / "model" / "model.py").is_file():
@@ -101,8 +122,35 @@ def prepare_isolated_copy(src: Path, dst: Path) -> dict:
         dst_hash = tree_digest(copy_root)
         if dst_hash != src_hash:
             raise ValueError("copied content hash mismatch")
+        src_vgg = src / VGG_REL
+        vgg_path = None
+        if os.path.lexists(src_vgg):
+            if src_vgg.is_symlink() or not src_vgg.is_file():
+                raise ValueError(f"源仓 VGG 路径不是普通文件: {src_vgg}")
+            vgg_path = src_vgg
+        else:
+            for candidate in (vgg_source, os.environ.get("A6_VGG_SOURCE")):
+                if candidate and Path(candidate).is_file():
+                    vgg_path = Path(candidate)
+                    break
+        vgg_sha = None
+        vgg_bytes = 0
+        if vgg_path is not None:
+            vgg_sha, vgg_bytes = _vgg_info(vgg_path)
+            dst_vgg = dst / VGG_REL
+            dst_vgg.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(vgg_path, dst_vgg)
+            got_sha, got_bytes = _vgg_info(dst_vgg)
+            if got_sha != vgg_sha or got_bytes != vgg_bytes:
+                raise ValueError("VGG 复制后哈希/大小不一致")
+            if os.path.samefile(vgg_path, dst_vgg):
+                raise ValueError("VGG 不能与源仓硬链接")
+        elif require_vgg:
+            raise FileNotFoundError(
+                f"隔离运行仓缺 {VGG_REL}；请先在源仓准备或设置 A6_VGG_SOURCE")
         marker = {"magic": MARKER_MAGIC, "source": src_str, "source_hash": src_hash,
-                  "copy_hash": dst_hash, "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+                  "copy_hash": dst_hash, "vgg_sha256": vgg_sha, "vgg_bytes": int(vgg_bytes),
+                  "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
         (dst / MARKER_NAME).write_text(json.dumps(marker, sort_keys=True) + "\n", encoding="utf-8")
         return marker
     except BaseException:
@@ -206,7 +254,8 @@ def train(s: str) -> str:
     s = replace(s, "    ddp_info = init_distributed(seed=777)",
                 "    ddp_info = init_distributed(seed=777)\n"
                 "    from a6_runtime import configure\n"
-                "    configure(config, ddp_info.get('world_size'), ddp_info.get('global_rank'))",
+                "    configure(config, ddp_info.get('world_size'), ddp_info.get('global_rank'), "
+                "repo_dir=os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))",
                 "init_distributed")
     s = replace(s, "    load_msg = model.load_ckpt(config.model.mvp_weights_path)",
                 "    load_msg = model.load_ckpt(config.model.mvp_weights_path)\n"
@@ -273,6 +322,10 @@ def patch(repo: Path) -> None:
         raise ValueError(f"invalid {MARKER_NAME} marker: {exc}") from exc
     if marker.get("magic") != MARKER_MAGIC:
         raise ValueError(f"unknown isolation marker magic: {marker.get('magic')!r}")
+    if marker.get("vgg_sha256"):
+        got_sha, _ = _vgg_info(repo / VGG_REL)
+        if got_sha != str(marker["vgg_sha256"]).lower():
+            raise ValueError("isolated repo VGG SHA256 changed since prepare")
     states = []
     for rel in PATCH_FILES:
         path = root / rel
@@ -323,11 +376,16 @@ def main() -> int:
     parser.add_argument("--repo", type=Path, help="patch this marked isolated repo")
     parser.add_argument("--prepare-copy", nargs=2, metavar=("SRC", "DST"), type=Path,
                         help="create a verified isolated copy (writes .a6-isolated last)")
+    parser.add_argument("--require-vgg", action="store_true",
+                        help="require and copy verified VGG19 weights into the isolated repo")
+    parser.add_argument("--vgg-source", type=Path, default=None,
+                        help="verified VGG19 .mat source when the source repo has none")
     a = parser.parse_args()
     if a.prepare_copy:
         if a.repo:
             raise SystemExit("❌ --prepare-copy 与 --repo 不能同时使用")
-        marker = prepare_isolated_copy(a.prepare_copy[0], a.prepare_copy[1])
+        marker = prepare_isolated_copy(a.prepare_copy[0], a.prepare_copy[1],
+                                       require_vgg=a.require_vgg, vgg_source=a.vgg_source)
         print(f"✅ isolated copy ready: {a.prepare_copy[1]} source_hash={marker['source_hash'][:12]}")
         return 0
     if not a.repo:

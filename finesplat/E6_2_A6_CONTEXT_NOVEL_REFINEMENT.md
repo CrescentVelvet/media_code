@@ -445,3 +445,61 @@ ScanNet++ 50 个 val 最短 338 帧，逐帧检查 JSON 未发现缺失深度路
 | GPU 专项 | 当前暂缓。修复复审通过、真实 157 审计及起点确认后，先验探针和 VGG，再跑 0 步 A5/A6 对拍、32 窗标定、等效 3K 六源双向双组梯度、160 小规模同窗诊断 |
 | 独立 200 步 | 当前暂缓。专项通过后查实际采样、重试、区域和背景命中、梯度、显存、吞吐及保存恢复。200 步未进入 Chamfer 渐入段，预检权重不用作正式起点 |
 | 正式 5K → 20K | 当前暂缓。从选定 A5 EMA 重置起步，`short` 停在 5K。按 §5 和完整评测清单比较，缺关键专项证据不自动放行。达标才从同一完整断点 `resume` 至同一条 20K 余弦周期终点，保留每 2K、5K、15K 和终点。选档后再验独立留出 |
+
+
+<a id="a6-repair-round3"></a>
+## 11. 第三轮代码修复记录（2026-12-30，本地）
+
+**范围。** 以第三轮审查 `b23d3395`、第二轮代码 `de05ed21` 为基线，在 `C:\code\media_code` 增量修复 E6-2-A6 的代码、测试和文档。保留七源配方 `15/20/10/5/5/10/35`、WildRGB-D `cake/cellphone/razor` 三类 911/30、ScanNet++ 856 train/50 val 与 50 个无深度 test 排除、单组 A6、20K 周期、5K 后决定续训、原网络结构和部署推理路径；未改 A4/A5 历史清单、共享 `2Xplat` 或服务器数据。未启动训练、未提交 GPU 作业、未 push。§9 原始审查证据原样保留；本节记录本轮实际实现与本地验证，GPU 实测均标为待验。
+
+### 11.1 结论
+
+- **本地测试通过**：`159_check_a6.py --suite local` 共 30 个测试函数，加 `py_compile`、`bash_n` 两项工具检查，32 项全部 `status=ok`，退出码 0。结果文件：`C:\Users\wangyufeng\AppData\Local\Temp\a6_work\local_round3_final.json`（WSL 路径 `/mnt/c/Users/wangyufeng/AppData/Local/Temp/a6_work/local_round3_final.json`）。
+- **本地静态与模型检查通过**：A6 触及 Python 文件 `py_compile` 退出码 0；`bash -n dubai_h100/30_e6_2_a6.sh` 退出码 0；`156_register_a6_model.py --repo /mnt/c/code/2Xplat --cfg ...` 通过（A6/A5 同构，163 keys）；`161_calibrate_a6.py --self-check` 通过（几何加权 `1.1538461538`、RGB `1.10`、共享计算图 832 项、单源 ScanNet++ 断梯度被 blocked）。
+- **环境边界**：本机 WSL 的 gsplat 报 `No CUDA toolkit found`，因此没有 CUDA 光栅化、真实 32 窗标定、GPU 0 步对拍、3K 梯度或 200 步实测；这些列入 §11.5 的 H100 待验项。本轮只读核对上游 H100 布局，未修改服务器。
+
+### 11.2 P0 逐项结果
+
+- **P0-A worker 隔离标记：已修复（保留回归）**。`158_patch_a6_repo.py` 先复制并校验 `src`、拒绝 symlink/已有目录/源码与副本硬链接，最后才写 `.a6-isolated`；真实 `bash 30_e6_2_a6.sh worker` 本地在无标记源仓上成功进入 YAML 阶段，源仓内容哈希不变，symlink 源仓失败，遗留目录不产生标记。证据：`test_worker_snapshot_and_ckpt_names`、`test_repo_patch`。
+- **P0-B H100 `train.py` 补丁兼容：已修复（保留回归）**。`158` 同时识别本地旧版与 H100 `2Xplat_e8` 五文件布局，补丁幂等、可编译导入，保留分布式非有限保护；`test_h100_patch_and_training_loop` 覆盖重复补丁、NaN/inf 单 rank 终止、不推进 scheduler/EMA、不写有效 checkpoint。真实 H100 rank 注入仍待集群运行。
+- **P0-C gsplat 探针坐标：已修复（CPU 投影，CUDA 待验）**。`159_check_a6.py` 的 `_gsplat_probe` 高斯改为 `(-0.01875, 0.0125, 2.0)`；用 gsplat PyTorch `_fully_fused_projection` 正反例验证：新坐标投影中心 `(15.70, 16.20)`、半径 `[14, 14]`，旧坐标 `(267.2, 275.2)`、半径 `[0, 0]`。保留画外、缺 CUDA、扩展加载失败、非有限/空 alpha/零梯度失败上报，不写完成标记。证据：`test_gsplat_projection_round3`、`test_gpu_probe_and_chamfer_gate`；真实 CUDA RGB/alpha/梯度和 GPU 对拍仍待 H100。
+- **P0-D 标定共享计算图双参数组：已修复（保留回归）**。`161_calibrate_a6.py` 的 `grad_norms_shared` 对 DPT/Gaussian 两组参数一次 `autograd.grad` 请求后拆分，最后一项释放图；32 窗共享图重复自检 832 项通过，保留与独立重算对拍。证据：`test_calibration_round2`、`161 --self-check`。
+- **P0-E checkpoint 文件名：已修复（保留回归）**。`dubai_h100/30_e6_2_a6.sh` 统一 `ckpt_%016d.pt`；本地检查 200/2000/5000/15000/20000 全部生成 16 位名称，缺终点文件失败。证据：`test_worker_snapshot_and_ckpt_names`、`bash -n`。
+- **P0-F 实际运行仓恢复指纹：已修复（本地双仓恢复通过，H100 待验）**。`a6_runtime.py` 新增忽略缓存/拒绝 symlink 的训练 `src` 树哈希 `run_repo_hash`、VGG SHA256/大小校验（拒绝 symlink），并将其纳入 `fingerprint` 比较字段；`configure`/`stamp`/`validate_restart` 绑定实际 `repo_dir`。两份独立隔离运行仓、共用权重目录的本地对拍通过：模型、EMA、AdamW、scheduler、步数一致；单改 `model.py`/`gaussians.py`/`loss.py`/`commands/train.py`/VGG 或 `world_size` 均被检测/拒绝。证据：`test_real_repo_fingerprint_round3`、`test_cross_dir_resume_fingerprint`。
+- **新增 P0-G VGG 运行依赖：已修复（CPU 真实 PerceptualLoss 通过，GPU 待验）**。`158_patch_a6_repo.py` 独立复制并校验 `pretrained_weights/imagenet-vgg-verydeep-19.mat`（534,904,783 字节，SHA256 `abdb5716…04695`），`--require-vgg`/`A6_VGG_SOURCE` 在创建、补丁、标定和训练前阻断缺失、空文件、错误哈希和 symlink；`dubai_h100/30_e6_2_a6.sh` worker 使用 `--require-vgg`；`13b`/`161` 构造模型和标定前校验；`159 --suite gpu-preflight` 保留 YAML `perceptual_loss_weight=0.2` 并构造真实感知损失。本地用隔离仓真实 VGG 跑通 `PerceptualLoss` CPU forward/backward（有限非零梯度）。证据：`test_vgg_dependency_round3`、`test_worker_snapshot_and_ckpt_names`、`test_calibration_validation_round2`；H100 GPU forward/backward 待验。
+
+### 11.3 P1 逐项结果
+
+- **P1-A 标定分源/分参数组/重试/失败报告：已修复（本地 helper 自测；真实 32 窗待 H100）**。`161` 在总体加权之外逐源、逐 DPT/Gaussian 组、逐适用项检查有效点与梯度，区分 `no_applicable_pixels`、`alpha_goal_reached`（记 `gate_notes`）和 `broken_gradient`；整源断梯度 blocked；`_load_lock_file` 用 `_valid_weight` 避免 `float(None)`，`_sanitize_json` 保证 blocked JSON 可落盘；`run()` 记录 `planned_seed`、fetch 的 `sample_seed`、实际场景、帧号和重试链，同时保存 `data_list_sha256`、`run_repo_sha256`、`vgg_sha256`。证据：`test_round3_calibration_runtime`、`test_calibration_round2`、`test_calibration_validation_round2`、`161 --self-check`。
+- **P1-B 跨设备区域日志：已修复（本地 meta/模型统计测试，CUDA 待验）**。`a6_runtime.log_batch` 在 batch=1 复用 156 模型已算的 `regions`；重算时把原 batch 掩码、深度有效性、alpha 全部移到 alpha 所在设备，记录 `regions_source`，不再因 CPU batch 与 CUDA alpha 混算写 `regions_error`。模型侧新增 `_a6_last_vis_weight`/`dl_soft_requires_grad` 仅作可观测元数据，不改变损失。证据：`test_round3_calibration_runtime`（模型统计复用、meta 设备全量搬运）、`test_real_dataloader`；真实 CUDA 各 rank 日志仍待 H100。
+- **P1-C 标定与有序训练清单/实际窗口绑定：已修复（本地完整正反例通过）**。`13b` 对 `--data-list` 哈希、有序列表、独立重建 `A6StepSampler` 32 窗（4/6/4/4/3/6/5）、计划种子、实际种子、同源重试链、C10/N5 上一一核对，并核对 32 条梯度行、双参数组和适用项；倒序清单、重复替换、错源、错帧、错种子、错运行仓/VGG、重复窗口均拒绝；同内容换目录和合法同源重试通过。证据：`test_calibration_validation_round2`、`test_calibration_round2`。真实 H100 32 窗再核待验。
+- **P1-D 实际渲染与损失路径对拍、DL 梯度：已修复（CPU 负例通过，真实 GPU 待验）**。`159 gpu_preflight` 捕获 A5 loss 路径 15 视角 `rasterize_depth_or_z`、A6 实际 5 个 novel 几何路径以及 `_a6_alpha_c/_a6_alpha_n` 真实渲染 alpha，另列独立 A4 参考，不拿参考替代实际路径；`_strict_max_abs` 对缺失、NaN、形状/空分母、深度偏差严格失败。DL3DV 检查输入距离、目标深度、coverage、Chamfer 及两方向全部为零，`chamfer_views/points=0`、coverage 两组无效，确认软权重不携带 autograd、RGB 双组梯度有限非零。证据：`test_parity_gates_round3`、`test_gsplat_projection_round3`、`test_coverage_dl_bg`；实际 H100 GPU 对拍/3K 双向梯度待验。
+- **P1-E 分源容差与无序采样：已修复/保留**。YAML 和 `156.DEFAULTS` 固定 HS/UE/G-Objaverse `0.01 m / 0.5%`、Wild `0.01 / 0.8%`、ScanNet++ `0.01 / 1.0%`、BlendedMVS `0 / 2.0%`；`160` 的 ScanNet++ 可见性读取同一训练配置容差。20K×8=160,000 槽模拟、无序/视频选帧、同种子重放、跨种子变化和 C/N 互不相交测试通过。证据：`test_sampling_tolerance_round2`；真实训练窗尺度和误判率待 H100。
+- **P1-F UE 双模型配对：已修复（保留回归）**。`160` 按场景后身份、共同可靠 GT ∩ ref alpha · cur alpha 掩码，逐候选计算共同 MAE/P95/像素数并做身份等权、差值、区间和胜平负；缺参照、共同掩码为空均阻断。证据：`test_eval_main_gates_round2`。
+- **P1-G 评测计数/必需指标/最差三例：已修复**。`_accounting` 成功与失败互斥、双方成功键加任一失败不得 complete，状态区分 ok/partial/failed；各域 `REQUIRED_METRICS` 覆盖全部必需指标，缺失/NaN/空分母严格阻断、非严格标 partial；异常样例 `failure_examples/worst3_failures` 与按指标方向排序的 `worst3_metrics` 分开，旧 `worst3` 仅作指标别名；UE/HS 的共同掩码/必需指标/ROI 校验全部通过后才记成功。证据：`test_eval_helpers`、`test_eval_main_gates_round2`。
+- **P1-H 墙地跨视角贡献与掩码解析：已修复（本地合成通过；HS 实际标注待补）**。`_visible_contribution_stats` 每视角先取可靠深度与本视角区域掩码交集，再累计分子/分母；两视角 1×2 复现由旧逻辑 `all_weight=4, off_plane=50%` 修正为 `2, 0%`；墙/地分别报告覆盖、MAE/P95、离面和大半径贡献，空分母/缺标输出 `no_valid_pixels`/`None`，不伪装通过。显式掩码缺失抛错，多候选解析不唯一抛错，部分视角缺标使区域整体不完整并阻断 strict。HS 现有 75 留存中仍无可识别墙地标注，真实墙地标注接入和 H100 实测待补。证据：`test_contribution_round2`、`test_scannetpp_hisi_round2`。
+- **P1-I ScanNet++ 50×2 完整门禁：已修复（本地合成通过，真实 100 单元待验）**。正式 dev 无 `--limit` 要求 50 个唯一 val × short/long = 100 个配对单元，检查重复、文件存在、val 与 50 个 RGB-only test/train 互斥，`--limit`/49/1 只能标 `scope=subset` 且 strict 退出 2；双方帧号、顺序、span、scale 和 `camera_signature` 一致后才记成功；可见性读取锁定分源容差。`test_eval_round3_plans` 覆盖 50×2 正例、1/49/limit/重复/泄漏/缺 long/相机不一致/ScanNet++ test 拒绝。真实 50 val 与深度/内参读入待 H100。
+- **P1-J 海思 34 例/Alpha/ROI/盲评：已修复（本地合成通过，真实数据待验）**。`validate_hisilicon_rows` 固定 `{1..34}`（或 `hisi_cases` 显式集合）、10 输入/9 中点、全量 `HISI_METRICS` 有限、case25 四个固定框及视角 0、case11 至少两个有效手 ROI（优先 left/right）、case16 近手 ROI、显式 view/rect、越界和错框阻断；`_crop_metrics` 不静默裁剪越界框；盲评映射按模型合并写入 `blind_key.json`，逐模型检查 case25/双手/近手 `pred/gt` 文件可回溯；缺项、错视角、错框、缺文件均报 issue。证据：`test_scannetpp_hisi_round2`、`test_eval_main_gates_round2`；真实 34 例 ATen/LPIPS、ROI JSON 和 H100 裁图待验。
+- **新增 P1-K DL3DV test 接口：已修复（本地合成通过，真实 test 待验）**。`160._manifest_val_paths` 显式支持 `excluded_scene_lists.dl3dv_test`，不开放 `scannetpp_test` 等其他排除集；`--split test` 要求 24 个唯一场景、文件存在、与 DL3DV train/dev 互斥，`--limit`/23/重复/重叠阻断；旧 `validations`/`sources` 兼容保留。证据：`test_eval_round3_plans`、`test_eval_helpers`；真实 24 例留出评测待选定 A5 起点后执行。
+
+### 11.4 本地验证命令、退出码与证据
+
+| 命令（工作目录 `C:\code\media_code` 的 WSL 映射） | 退出码 | 结果 |
+|---|---:|---|
+| `A6_SRC_REPO=/mnt/c/code/2Xplat /home/velvet/miniconda3/envs/finesplat/bin/python finesplat/159_check_a6.py --suite local --out /mnt/c/Users/wangyufeng/AppData/Local/Temp/a6_work/local_round3_final.json` | 0 | 30 个测试函数 + `py_compile` + `bash_n`，报告 32 项全 ok；`failed=[]` |
+| `/home/velvet/miniconda3/envs/finesplat/bin/python finesplat/161_calibrate_a6.py --self-check` | 0 | 配方加权、共享图 832 项、单源断梯度、coverage 状态区分通过 |
+| `/home/velvet/miniconda3/envs/finesplat/bin/python finesplat/156_register_a6_model.py --repo /mnt/c/code/2Xplat --cfg finesplat/configs/stage1/exp768_p8_gpp16_e6_2_a6.yaml` | 0 | 163 个 A6 state keys；`perceptual_loss_weight=0.2` |
+| `bash -n dubai_h100/30_e6_2_a6.sh` | 0 | Shell 语法通过 |
+| `python -m py_compile`（156/157/158/159/160/161/a6_data/a6_step_sampler/a6_runtime/13b） | 0 | Python 编译通过 |
+
+关键本地数字：CPU 投影新点 `(15.70,16.20)`/半径 `[14,14]`、旧点 `(267.2,275.2)`/半径 `[0,0]`；墙地双视角 `all_weight=2.0/off_plane=0.0`（旧 `4.0/0.5`）；20K 采样 160,000 槽配额精确 `24000/32000/16000/8000/8000/16000/56000`；随机背景 200 窗命中率 `0.2545`；VGG 真实 PerceptualLoss CPU forward/backward 通过；独立运行仓 checkpoint 恢复模型/EMA/AdamW/scheduler/step 一致；ScanNet++ 合成 50×2 正例与 1/49/重复/泄漏/缺 long/相机不一致负例均按预期退出。
+
+### 11.5 未验证项、风险与 H100 放行顺序
+
+- **待 H100 实测（不得用本地模拟替代）**：七源真实 `157` 审计与深度/内参可读性；A5 30K/40K/50K/60K EMA 选档；真实 gsplat CUDA 探针 RGB/alpha/梯度；真实 VGG `PerceptualLoss` GPU forward/backward；0 步 A5/A6 同权重实际渲染/损失路径对拍；32 窗真实标定与梯度；六个深度源 step=3000 双向双组梯度；200 步预检的显存、吞吐、覆盖率、区域/背景命中、保存恢复；5K 检查点与 20K 完整周期断点续训；真实 HS 墙地标注/ScanNet++ 100 单元/海思 34 例 ROI 与 LPIPS/UE/Hypersim/DL3DV/Wild 全量专项评测。
+- **剩余实现风险**：真实 H100 光栅化器与本地 PyTorch projection 可能存在数值/参数差异，必须由真实 CUDA 探针和 0 步对拍放行；本机 `gsplat` 缺 CUDA toolkit，未验证 CUDA AMP 分块一致性和真实 rank 日志设备；HS 现有 val 未找到可信墙地掩码，不能伪造掩码，缺标时 strict 必然阻断；A5 尚未选档时不得写死起点或锁定系数。
+- **后续命令（仅预备，不在本轮执行）**：在完成 §9/§10 的独立复审和真实 `157` 审计、显式设置 `A6_INIT`（选定的 A5 EMA `.pt`）、`A6_MANIFEST`、`A6_DATA_LIST`、`A6_OUT` 后，按以下顺序执行：
+  - `A6_MODE=parity A6_INIT=/abs/A5_selected.pt A6_MANIFEST=/abs/a6_manifest.json A6_DATA_LIST=/abs/train_a6.txt A6_OUT=/abs/a6_parity_YYYYMMDD_HHMMSS E6_2_PY=/home/velvet/miniconda3/envs/finesplat/bin/python bash dubai_h100/30_e6_2_a6.sh`
+  - `A6_MODE=calib`（同上变量，增加 `A6_OUT`）运行 32 窗标定；检查 `a6_calibration.json` 的 `status=ok`、32 行、双组梯度和 `locked_weights`，不得用未通过的值锁定。
+  - `A6_MODE=preflight A6_CALIB_FILE=/abs/a6_calibration.json A6_INIT=/abs/A5_selected.pt ...` 通过 200 步预检的 GPU 对拍、3K 梯度、显存/吞吐/保存恢复。
+  - `A6_MODE=short A6_CALIB_FILE=... A6_CKPT_DIR=/abs/a6_ckpt_short ...` 至 5K，按 §5 完整评测；达标后才用 `A6_MODE=resume A6_CALIB_FILE=... A6_CKPT_DIR=/abs/a6_ckpt_short ...` 续到同一 20K 余弦终点，保留每 2K/5K/15K/终点 checkpoint。

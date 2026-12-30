@@ -704,6 +704,7 @@ def _make_a6_class(A5Class):
             self._a6_sample_seed = None
             self._a6_alpha_c = None
             self._a6_alpha_n = None
+            self._a6_last_vis_weight = None
             self._warned_empty_cov = False
             if float(config.training.get("lpips_loss_weight", 0.0)) > 0.0:
                 raise ValueError("A6 训练配方按文档仅定义 MSE+perceptual，不启用 lpips_loss_weight")
@@ -870,6 +871,7 @@ def _make_a6_class(A5Class):
                 vis_reason[bi] = {"source": sname, "tau_abs_m": tau_abs, "tau_rel": tau_rel}
                 vis_reason[bi].update(vres["stats"])
 
+            self._a6_last_vis_weight = vis_weight.detach()
             c_mask_for_bg = c_opaque & c_valid_cov
             bg_prob = 0.0 if self._a6_parity else float(self._a6_weights["random_bg_prob"])
             window_seed = self._a6_sample_seed
@@ -936,6 +938,7 @@ def _make_a6_class(A5Class):
                 "bg_enabled_views": int(bg_info["enabled_views"]),
                 "dl_soft_mean": (float(vis_weight[src_ids == DL3DV_ID].mean().item())
                                  if bool((src_ids == DL3DV_ID).any()) else None),
+                "dl_soft_requires_grad": bool(vis_weight.requires_grad),
                 "vis_weight_mean": float(vis_weight.mean().item()),
                 "vis_multi_frac": float((vis_code_all == 0).float().mean().item()),
                 "vis_single_frac": float((vis_code_all == 1).float().mean().item()),

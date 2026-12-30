@@ -20,6 +20,7 @@ Second-round fixes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import math
@@ -82,7 +83,11 @@ HYPER_METRICS = [
     "wall_front_frac", "floor_front_frac", "wall_large_frac", "floor_large_frac",
     "input_alpha_alpha_lt_0.90", "input_alpha_alpha_lt_0.99",
     "target_alpha_alpha_lt_0.90", "target_alpha_alpha_lt_0.99",
-    "wall_mae_m", "floor_mae_m", "wall_coverage_0.5", "floor_coverage_0.5",
+    "wall_mae_m", "floor_mae_m", "wall_p95_m", "floor_p95_m",
+    "wall_coverage_0.5", "floor_coverage_0.5",
+    "wall_coverage_0.9", "floor_coverage_0.9",
+    "wall_off_plane_frac", "floor_off_plane_frac",
+    "wall_in_tol_frac", "floor_in_tol_frac",
 ]
 SCANNET_METRICS = [
     "self_psnr", "heldout_psnr", "self_lpips", "heldout_lpips",
@@ -103,15 +108,13 @@ HISI_METRICS = ["self_psnr", "self_psnr_group", "self_lpips",
                 "midpoint_alpha_alpha_lt_0.90", "midpoint_alpha_alpha_lt_0.99",
                 "midpoint_alpha_bg_diff_mean", "midpoint_alpha_bg_diff_p95"]
 REQUIRED_METRICS = {
-    "hypersim": ["self_psnr", "heldout_psnr", "tgt_mae_m", "tgt_p95_m", "tgt_cov", "tgt_cov_over_valid"],
-    "scannetpp": ["self_psnr", "heldout_psnr", "in_dist_mae_m", "tgt_depth_mae_m",
-                  "tgt_cov_over_valid", "valid_rate", "chamfer_views", "chamfer_gt_points"],
-    "dl3dv": ["self_psnr", "heldout_psnr", "self_lpips", "heldout_lpips"],
-    "wildrgbd_original": ["in_mae_m", "in_p95_m"],
-    "ue": ["coverage_0.5", "mae_mm", "common_mae", "common_p95", "common_pixels"],
-    "hisilicon": ["self_psnr", "self_lpips"],
+    "hypersim": list(HYPER_METRICS),
+    "scannetpp": list(SCANNET_METRICS),
+    "dl3dv": list(DL3DV_METRICS),
+    "wildrgbd_original": list(WILD_METRICS),
+    "ue": list(UE_METRICS),
+    "hisilicon": list(HISI_METRICS),
 }
-
 
 def log(*args: Any) -> None:
     print(*args, flush=True)
@@ -300,11 +303,23 @@ def common_coverage_metrics(err_ref: torch.Tensor, err_cur: torch.Tensor,
 def _accounting(planned: int, ok_keys: dict[str, set], failures: list[dict],
                 ref_label: str, labels: list[str],
                 worst3_metrics: dict[str, list[dict]] | None = None) -> dict[str, Any]:
-    """Per-domain planned / succeeded / failed / common-paired accounting."""
+    """Per-domain planned / succeeded / failed / common-paired accounting.
+
+    Success keys are never combined with an unaccounted failure.  The legacy
+    ``worst3`` field is kept only as a metric-oriented alias; exception samples
+    are exposed separately as ``failure_examples``.
+    """
+    fail_by_label = Counter(str(f.get("label")) for f in failures)
     per_label = {}
     for lab in labels:
         ok = set(ok_keys.get(lab, set()))
-        per_label[lab] = {"succeeded": len(ok), "failed": max(0, planned - len(ok))}
+        n_fail_records = int(fail_by_label.get(lab, 0))
+        failed = max(int(planned) - len(ok), n_fail_records)
+        per_label[lab] = {
+            "succeeded": len(ok), "failed": failed, "attempted": len(ok) + failed,
+            "complete": len(ok) == int(planned) and n_fail_records == 0 and int(planned) > 0,
+            "consistent": len(ok) <= int(planned) and not (ok and n_fail_records > 0),
+        }
     common = set()
     if ref_label in ok_keys and ok_keys[ref_label]:
         common = set(ok_keys[ref_label])
@@ -322,19 +337,26 @@ def _accounting(planned: int, ok_keys: dict[str, set], failures: list[dict],
         err = str(f.get("error", ""))
         reasons[err.split(":", 1)[0] if ":" in err else err[:80]] += 1
     n_ok = sum(v["succeeded"] for v in per_label.values())
-    if planned > 0 and all(v["succeeded"] == planned for v in per_label.values()):
+    complete = (int(planned) > 0 and not failures
+                and all(v["complete"] and v["consistent"] for v in per_label.values())
+                and len(common) == int(planned))
+    if complete:
         status = "ok"
-    elif n_ok > 0:
+    elif n_ok == 0:
+        status = "failed"
+    elif n_ok > 0 or failures:
         status = "partial"
     else:
         status = "failed"
+    w3m = worst3_metrics or {}
     return {
         "status": status, "planned": int(planned), "labels": per_label,
         "n_common_paired": len(common), "common_pairs": common_pairs,
         "failure_reasons": dict(reasons),
-        "failures": failures[:50], "worst3": failures[:3],
-        "worst3_metrics": worst3_metrics or {},
-        "complete": status == "ok" and len(common) == planned,
+        "failures": failures[:50], "failure_examples": failures[:3],
+        "worst3_failures": failures[:3], "worst3": w3m,
+        "worst3_metrics": w3m,
+        "complete": bool(complete),
     }
 
 
@@ -391,16 +413,21 @@ def _to_u8(x: torch.Tensor) -> torch.Tensor:
 
 def _crop_metrics(pred: torch.Tensor, gt: torch.Tensor, rect: tuple[int, int, int, int],
                   alpha: torch.Tensor | None = None) -> dict[str, Any]:
-    x0, y0, x1, y1 = rect
-    H, W = gt.shape[-2:]
-    x0, x1 = max(0, x0), min(W, x1)
-    y0, y1 = max(0, y0), min(H, y1)
+    """Crop PSNR/alpha metrics without silently clamping an invalid ROI."""
+    if not isinstance(rect, (list, tuple)) or len(rect) != 4:
+        return {"status": "invalid_rect", "rect": rect}
+    x0, y0, x1, y1 = [int(v) for v in rect]
+    H, W = int(gt.shape[-2]), int(gt.shape[-1])
+    out_rect = [x0, y0, x1, y1]
     if x1 <= x0 or y1 <= y0:
-        return {"status": "empty_crop"}
+        return {"status": "empty_crop", "rect": out_rect}
+    if x0 < 0 or y0 < 0 or x1 > W or y1 > H:
+        return {"status": "out_of_bounds", "rect": out_rect,
+                "image_size": [W, H]}
     p = _to_u8(pred[..., y0:y1, x0:x1])
     g = _to_u8(gt[..., y0:y1, x0:x1])
     mse = (p - g).square().mean()
-    rec = {"status": "ok", "psnr": M145._psnr_from_mse(mse),
+    rec = {"status": "ok", "rect": out_rect, "psnr": M145._psnr_from_mse(mse),
            "mse": float(mse), "pixels": int((x1 - x0) * (y1 - y0))}
     if alpha is not None:
         rec.update(_low_alpha_stats(alpha[..., y0:y1, x0:x1]))
@@ -446,6 +473,14 @@ def _manifest_val_paths(manifest: dict, key: str) -> list[Path]:
         lp = (sources.get(src) or {}).get(sk)
         if lp:
             return _read_paths(lp)
+    # 157 stores final-test DL3DV scenes in excluded_scene_lists.  Only this
+    # exact key is opened to evaluation; ScanNet++ test stays excluded.
+    if key == "dl3dv_test":
+        ex = (manifest.get("excluded_scene_lists") or {}).get("dl3dv_test")
+        if isinstance(ex, list) and ex:
+            return [Path(x) for x in ex]
+        if isinstance(ex, str) and ex:
+            return _read_paths(ex)
     return []
 
 
@@ -507,14 +542,7 @@ def _visible_contribution_stats(g, ed, al, target_c2w, target_fxfy, target_depth
                                 target_valid, sf: float, h: int, w: int,
                                 metas, region_masks: dict[str, torch.Tensor] | None = None,
                                 large_px: float = LARGE_RADIUS_PX) -> dict[str, Any]:
-    """Compositing-weight contribution breakdown (P1-H).
-
-    Per target view the gsplat tile compositing weight w_i = T_i * alpha_i is
-    accumulated into five classes (maps and per-gaussian sums):
-      all / front (d<D-tau) / in_tol (|d-D|<=tau) / off (|d-D|>tau) / large
-    (projected sigma_px > large_px). Shares use total compositing weight as the
-    denominator; wall/floor shares use the region-restricted pixel maps.
-    """
+    """Per-view compositing-weight breakdown and region-restricted shares (P1-H)."""
     none_rec = {"visible_contrib_frac": None, "visible_contrib_scale_mean": None,
                 "front_contrib_frac": None, "in_tol_contrib_frac": None,
                 "off_plane_contrib_frac": None, "large_radius_contrib_frac": None,
@@ -523,9 +551,12 @@ def _visible_contribution_stats(g, ed, al, target_c2w, target_fxfy, target_depth
     if not metas or target_depth is None or target_valid is None:
         return none_rec
     c2w = _unwrap_views(target_c2w)
-    fxfy = target_fxfy[0] if target_fxfy.ndim == 3 else target_fxfy
     d_gt = _squeeze_ch(target_depth)
     v_gt = _squeeze_ch(target_valid)
+    if d_gt is not None and d_gt.ndim == 4 and d_gt.shape[0] == 1:
+        d_gt = d_gt[0]
+    if v_gt is not None and v_gt.ndim == 4 and v_gt.shape[0] == 1:
+        v_gt = v_gt[0]
     if c2w is None or d_gt is None or v_gt is None or not hasattr(A4, "visible_contribution_breakdown_from_meta"):
         return none_rec
     dev = g.xyz.device
@@ -535,8 +566,26 @@ def _visible_contribution_stats(g, ed, al, target_c2w, target_fxfy, target_depth
     keys = ("all", "front", "in_tol", "off", "large")
     by_sum = {k: torch.zeros(N, device=dev) for k in keys}
     maps_sum = {k: torch.zeros((h, w), device=dev) for k in keys}
+    regions = {}
+    if region_masks:
+        for rn in ("wall", "floor"):
+            if rn in region_masks:
+                regions[rn] = {"all": 0.0, "front": 0.0, "in_tol": 0.0,
+                               "off": 0.0, "large": 0.0, "pixels_mask": 0,
+                               "views_mask": 0}
     any_pts = 0
     T = min(len(metas), int(d_gt.shape[0]))
+    def _view_mask(rm, t: int):
+        rm = rm.to(dev).bool()
+        if rm.ndim == 2:
+            return rm
+        if rm.ndim == 3:
+            if rm.shape[0] == T:
+                return rm[t]
+            if rm.shape[0] == 1:
+                return rm[0]
+            raise ValueError(f"region mask view dimension {rm.shape[0]} != {T}")
+        raise ValueError(f"region mask rank must be 2 or 3, got {tuple(rm.shape)}")
     for t in range(T):
         if metas[t] is None:
             continue
@@ -551,13 +600,29 @@ def _visible_contribution_stats(g, ed, al, target_c2w, target_fxfy, target_depth
         maps, by = A4.visible_contribution_breakdown_from_meta(
             metas[t], N, gd, Dmask, taumask, (h, w), large_px=float(large_px),
             pixel_mask=reliable)
+        # ``pixel_mask`` only prunes tiles in the tile implementation; it does
+        # not zero pixels outside reliable GT.  Apply the per-view reliable
+        # mask explicitly before accumulating any denominator/numerator.
+        rel_f = reliable.to(maps_sum["all"].device, dtype=torch.float32)
+        maps_r = {k: maps[k].to(maps_sum[k].device) * rel_f for k in keys}
         for k in keys:
             by_sum[k] += by[k]
-            maps_sum[k] += maps[k]
+            maps_sum[k] += maps_r[k]
+        for rn, acc in regions.items():
+            # P1-H: intersect this view's region with this view's reliable GT
+            # before summing.  Never aggregate contributions across views and
+            # apply a union of region masks afterwards.
+            rm = _view_mask(region_masks[rn], t) & reliable
+            if not bool(rm.any()):
+                continue
+            acc["views_mask"] += 1
+            acc["pixels_mask"] += int(rm.sum().item())
+            for k in keys:
+                acc[k] += float(maps_r[k][rm].sum().item())
         any_pts += int(reliable.sum().item())
     total = float(maps_sum["all"].sum().item())
     if total <= 0:
-        return {**none_rec, "visible_contrib_pixels": any_pts}
+        return {**none_rec, "visible_contrib_pixels": any_pts, "regions": {}}
     out: dict[str, Any] = {
         "visible_contrib_frac": float((by_sum["all"] > 1e-6).float().mean()),
         "visible_contrib_scale_mean": float((by_sum["all"] * scale_per).sum() / by_sum["all"].sum()),
@@ -569,70 +634,85 @@ def _visible_contribution_stats(g, ed, al, target_c2w, target_fxfy, target_depth
         "visible_contrib_pixels": any_pts,
         "regions": {},
     }
-    if region_masks:
-        for rn in ("wall", "floor"):
-            rm = region_masks.get(rn)
-            if rm is None:
-                continue
-            rm = rm.to(dev).bool()
-            if rm.ndim == 3:
-                rm = rm[:T].any(dim=0) if rm.shape[0] >= T else rm[0]
-            r_all = float(maps_sum["all"][rm].sum().item())
-            if r_all <= 0:
-                out["regions"][rn] = {"pixels_mask": int(rm.sum().item()), "all_weight": 0.0,
-                                      "frac_of_total": 0.0}
-                continue
+    for rn, acc in regions.items():
+        r_all = float(acc["all"])
+        if acc["pixels_mask"] <= 0 or r_all <= 0:
             out["regions"][rn] = {
-                "pixels_mask": int(rm.sum().item()),
-                "all_weight": r_all,
-                "frac_of_total": r_all / total,
-                "front_frac": float(maps_sum["front"][rm].sum() / r_all),
-                "in_tol_frac": float(maps_sum["in_tol"][rm].sum() / r_all),
-                "off_plane_frac": float(maps_sum["off"][rm].sum() / r_all),
-                "large_radius_frac": float(maps_sum["large"][rm].sum() / r_all),
-            }
+                "status": "no_valid_pixels", "pixels_mask": int(acc["pixels_mask"]),
+                "views_mask": int(acc["views_mask"]), "all_weight": 0.0,
+                "frac_of_total": None, "front_frac": None, "in_tol_frac": None,
+                "off_plane_frac": None, "large_radius_frac": None}
+            continue
+        out["regions"][rn] = {
+            "status": "ok", "pixels_mask": int(acc["pixels_mask"]),
+            "views_mask": int(acc["views_mask"]), "all_weight": r_all,
+            "frac_of_total": r_all / total,
+            "front_frac": float(acc["front"] / r_all),
+            "in_tol_frac": float(acc["in_tol"] / r_all),
+            "off_plane_frac": float(acc["off"] / r_all),
+            "large_radius_frac": float(acc["large"] / r_all),
+        }
     return out
 
 
 def _resolve_region_mask_path(scene_path: Path, frame: dict, region: str, fi: int) -> Path | None:
+    """Resolve one mask unambiguously; explicit paths may not silently disappear."""
     key = f"{region}_mask_path"
     if frame.get(key):
-        p = Path(str(frame[key]))
-        return p if p.is_absolute() else scene_path.parent / p
-    stems = [Path(str(frame.get("file_path", ""))).stem, f"frame.{fi:05d}", f"{fi:05d}", f"{fi:06d}"]
+        raw = Path(str(frame[key]))
+        p = raw if raw.is_absolute() else scene_path.parent / raw
+        if not p.is_file():
+            raise FileNotFoundError(f"{region} 显式掩码不存在: {p}")
+        return p
+    stems = []
+    for st in (Path(str(frame.get("file_path", ""))).stem,
+               f"frame.{fi:05d}", f"{fi:05d}", f"{fi:06d}"):
+        if st and st not in stems:
+            stems.append(st)
     dirs = [scene_path.parent / f"{region}_masks", scene_path.parent / "eval_masks"]
+    found: list[Path] = []
     for d in dirs:
         for stem in stems:
             for ext in (".png", ".npy", ".npz"):
                 p = d / (stem + ext)
                 if p.is_file():
-                    return p
-    return None
+                    rp = p.resolve()
+                    if rp not in found:
+                        found.append(rp)
+    if len(found) > 1:
+        raise ValueError(f"{region} 掩码解析不唯一: " + ", ".join(str(x) for x in found))
+    return found[0] if found else None
 
 
 def _load_region_masks_for_targets(scene_path: Path, target_indices: list[int],
                                    cfg, h: int, w: int) -> dict[str, torch.Tensor]:
-    if not scene_path.is_file():
+    """Load region masks only when every target view has one.
+
+    A partial mask set is reported as unavailable (the required wall/floor
+    fields stay None and strict evaluation blocks) instead of treating missing
+    views as background and silently inflating coverage.
+    """
+    if not scene_path.is_file() or not target_indices:
         return {}
     obj = json.loads(scene_path.read_text(encoding="utf-8"))
     frames = obj.get("frames") or []
-    out = {}
+    out: dict[str, torch.Tensor] = {}
     for region in ("wall", "floor"):
         masks = []
-        found = False
+        complete = True
         for ti in target_indices:
             if ti < 0 or ti >= len(frames):
-                masks.append(torch.zeros(h, w, dtype=torch.bool))
-                continue
+                complete = False
+                break
             p = _resolve_region_mask_path(scene_path, frames[ti], region, int(ti))
-            if p is None or not p.is_file():
-                masks.append(torch.zeros(h, w, dtype=torch.bool))
-                continue
-            found = True
+            if p is None:
+                complete = False
+                break
             fr = frames[ti]
-            masks.append(M144.load_mask_to_grid(p, int(fr.get("h", h)), int(fr.get("w", w)),
-                                                h, w, bool(cfg.data.get("square_crop", True))))
-        if found:
+            m = M144.load_mask_to_grid(p, int(fr.get("h", h)), int(fr.get("w", w)),
+                                       h, w, bool(cfg.data.get("square_crop", True)))
+            masks.append(m.bool())
+        if complete and len(masks) == len(target_indices):
             out[region] = torch.stack(masks, dim=0)
     return out
 
@@ -675,9 +755,12 @@ def _flatten_hypersim(r: dict[str, Any]) -> dict[str, Any]:
         out[f"vis_{k}"] = vc.get(k)
     regs = vc.get("regions") or {}
     for rn in ("wall", "floor"):
-        out[f"{rn}_contrib_frac"] = (regs.get(rn) or {}).get("frac_of_total")
-        out[f"{rn}_front_frac"] = (regs.get(rn) or {}).get("front_frac")
-        out[f"{rn}_large_frac"] = (regs.get(rn) or {}).get("large_radius_frac")
+        reg = regs.get(rn) or {}
+        out[f"{rn}_contrib_frac"] = reg.get("frac_of_total")
+        out[f"{rn}_front_frac"] = reg.get("front_frac")
+        out[f"{rn}_large_frac"] = reg.get("large_radius_frac")
+        out[f"{rn}_off_plane_frac"] = reg.get("off_plane_frac")
+        out[f"{rn}_in_tol_frac"] = reg.get("in_tol_frac")
     for reg in ("wall", "floor"):
         rm = (r.get("depth_region_masks") or {}).get(reg) or {}
         out[f"{reg}_status"] = rm.get("status")
@@ -860,6 +943,50 @@ def evaluate_ue_pair_a6(model_ref, model_cur, ref_label: str, cur_label: str,
     return rec
 
 
+def _cfg_vis_tolerances(cfg: Any, src: str) -> tuple[float, float]:
+    """Read training's per-source visibility tolerances so eval uses the same lock."""
+    def _val(path: str, default: float) -> float:
+        cur = cfg
+        for part in path.split("."):
+            if cur is None:
+                return float(default)
+            cur = cur.get(part) if hasattr(cur, "get") else getattr(cur, part, None)
+        return float(default if cur is None else cur)
+    amap = {}
+    try:
+        amap = cfg.training.get("a6_visibility_tau_abs_m_by_source", {}) or {}
+    except Exception:
+        amap = {}
+    try:
+        rmap = cfg.training.get("a6_visibility_tau_rel_by_source", {}) or {}
+    except Exception:
+        rmap = {}
+    def _mget(m: Any, key: str, default: float) -> float:
+        if hasattr(m, "get"):
+            v = m.get(key, None)
+            if v is not None:
+                return float(v)
+        return float(default)
+    ta = _mget(amap, src, _val("training.a6_visibility_tau_abs_m", 0.01))
+    tr = _mget(rmap, src, _val("training.a6_visibility_tau_rel", 0.005))
+    return float(ta), float(tr)
+
+
+def _camera_signature(batch: dict[str, Any], in_idx: list[int], tg_idx: list[int],
+                      span: int, window_kind: str, sf: float) -> str:
+    """Stable signature for paired-window frame order and camera/intrinsics equality."""
+    h = hashlib.sha256()
+    h.update(f"window={window_kind}|span={int(span)}|sf={float(sf):.9g}|".encode("utf-8"))
+    h.update(("in=" + ",".join(str(int(x)) for x in in_idx) + "|").encode("utf-8"))
+    h.update(("tg=" + ",".join(str(int(x)) for x in tg_idx) + "|").encode("utf-8"))
+    for k in ("input_c2w", "target_c2w", "input_fxfycxcy", "target_fxfycxcy"):
+        x = batch.get(k)
+        if torch.is_tensor(x):
+            a = x.detach().float().cpu().contiguous().numpy()
+            h.update(k.encode("utf-8") + b":" + a.tobytes())
+    return h.hexdigest()
+
+
 def _pick_scannetpp_window(frames: list[dict], rng: np.random.Generator,
                            span_range: tuple[int, int] = SCAN_SHORT_SPAN,
                            n_in: int = 10, n_tgt: int = 10) -> tuple[list[int], list[int], int]:
@@ -908,10 +1035,14 @@ def evaluate_scannetpp_a6(model, label: str, path: Path, cfg, device: torch.devi
     n_valid = int(V.sum().item())
     coverage_05 = float((al[V] > 0.5).float().mean()) if n_valid else None
     coverage_09 = float((al[V] > 0.9).float().mean()) if n_valid else None
+    vis_abs, vis_rel = _cfg_vis_tolerances(cfg, "scannetpp")
+    cam_sig = _camera_signature(batch, in_idx, tg_idx, int(span), window_kind, sf)
     rec: dict[str, Any] = {
         "scene": sample.get("scene_name"), "scene_path": str(path), "source": "scannetpp",
         "label": label, "window_kind": window_kind, "span": int(span),
         "input_indices": [int(x) for x in in_idx], "target_indices": [int(x) for x in tg_idx],
+        "camera_signature": cam_sig,
+        "visibility_tau_abs_m": vis_abs, "visibility_tau_rel": vis_rel,
         "scale_f": sf,
         "input_alpha": _low_alpha_stats(al_in), "target_alpha": _low_alpha_stats(al),
         "tgt_depth_mae_m": float(err_m[V].abs().mean()) if n_valid else None,
@@ -952,7 +1083,7 @@ def evaluate_scannetpp_a6(model, label: str, path: Path, cfg, device: torch.devi
     vis = M156.compute_gt_visibility(
         Dn.unsqueeze(0), V.unsqueeze(0), inp_d.unsqueeze(0), inp_v.unsqueeze(0),
         target_c2w, target_fxfy, batch["input_c2w"].to(device), batch["input_fxfycxcy"].to(device),
-        sf, float(model.max_dist))
+        sf, float(model.max_dist), tau_abs_m=vis_abs, tau_rel=vis_rel)
     code = vis["code"]
     rec["vis_multi_frac"] = float((code == 0).float().mean())
     rec["vis_single_frac"] = float((code == 1).float().mean())
@@ -996,20 +1127,135 @@ def _midpoint_cameras(c2w: torch.Tensor, intr: torch.Tensor) -> tuple[torch.Tens
     return torch.stack(outs_c, 0), torch.stack(outs_i, 0)
 
 
-def _load_roi_json(path: str) -> dict[str, dict[str, tuple[int, int, int, int]]]:
+def _load_roi_json(path: str) -> dict[str, Any]:
+    """Load raw ROI specs; view/rect validation happens per crop (P1-J)."""
     if not path:
         return {}
     obj = json.loads(Path(path).read_text(encoding="utf-8"))
-    out = {}
-    for case, ent in obj.items():
-        out[str(case)] = {k: tuple(int(x) for x in v) for k, v in ent.items()}
-    return out
+    if not isinstance(obj, dict):
+        raise ValueError(f"ROI JSON 顶层必须为对象: {path}")
+    return {str(k): v for k, v in obj.items()}
+
+
+def _parse_roi_spec(entry: Any) -> dict[str, Any]:
+    """ROI entries must carry an explicit view and an in-bounds rectangle."""
+    if isinstance(entry, dict):
+        if "view" not in entry:
+            rect = entry.get("rect")
+            return {"status": "missing_view", "rect": rect,
+                    "reason": "ROI 缺显式 view；禁止静默取第 0 视角"}
+        view = entry.get("view")
+        if isinstance(view, bool) or not isinstance(view, (int, np.integer)):
+            return {"status": "invalid_view", "view": view,
+                    "reason": "ROI view 必须为非负整数"}
+        view = int(view)
+        if view < 0:
+            return {"status": "invalid_view", "view": view,
+                    "reason": "ROI view 不能为负"}
+        rect = entry.get("rect")
+        if rect is None and all(k in entry for k in ("x0", "y0", "x1", "y1")):
+            rect = [entry["x0"], entry["y0"], entry["x1"], entry["y1"]]
+        if not isinstance(rect, (list, tuple)) or len(rect) != 4:
+            return {"status": "invalid_rect", "view": view, "rect": rect}
+        try:
+            r = [int(x) for x in rect]
+        except Exception:
+            return {"status": "invalid_rect", "view": view, "rect": rect}
+        return {"status": "ok", "view": view, "rect": r}
+    if isinstance(entry, (list, tuple)) and len(entry) == 4:
+        return {"status": "missing_view", "rect": [int(x) for x in entry],
+                "reason": "旧式 [x0,y0,x1,y1] 缺 view；请显式提供 {view, rect}"}
+    return {"status": "invalid_roi_spec", "rect": entry}
+
+
+def _view_item(x: torch.Tensor, view: int) -> torch.Tensor | None:
+    """Select a view from (1,V,C,H,W), (V,C,H,W) RGB or (V,H,W) alpha."""
+    if not torch.is_tensor(x) or x.ndim < 3:
+        return None
+    y = x[0] if (x.ndim == 5 and x.shape[0] == 1) else x
+    if y.ndim == 4:  # V,C,H,W
+        if view < 0 or view >= y.shape[0]:
+            return None
+        return y[view]
+    if y.ndim == 3:  # V,H,W
+        if view < 0 or view >= y.shape[0]:
+            return None
+        return y[view]
+    return None
 
 
 def _save_rgb(path: Path, arr: torch.Tensor) -> None:
     from PIL import Image
     path.parent.mkdir(parents=True, exist_ok=True)
     Image.fromarray((arr.detach().float().clamp(0, 1).permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8)).save(path)
+
+
+def _read_blind_key(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {"format": "E6-2-A6-blind-key-v1", "crops": {}}
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {"format": "E6-2-A6-blind-key-v1", "crops": {}}
+    if isinstance(obj, dict) and isinstance(obj.get("crops"), dict):
+        return obj
+    if isinstance(obj, dict):
+        return {"format": "E6-2-A6-blind-key-v1", "crops": obj}
+    return {"format": "E6-2-A6-blind-key-v1", "crops": {}}
+
+
+def _merge_blind_entries(save_dir: Path, entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge per-model crop mappings into one durable blind_key.json."""
+    path = save_dir / "blind_key.json"
+    obj = _read_blind_key(path)
+    crops = obj.setdefault("crops", {})
+    for ent in entries:
+        key = str(ent.get("key") or ent.get("tag"))
+        crops[key] = {k: v for k, v in ent.items() if k != "key"}
+    _write_json(path, obj)
+    return obj
+
+
+def _blind_key_issues(path: Path, labels: list[str]) -> list[str]:
+    """Verify every model has traceable crops for the fixed Hisilicon ROIs."""
+    issues: list[str] = []
+    if not path.is_file():
+        return [f"hisilicon: 缺盲评映射 {path}"]
+    try:
+        obj = _read_blind_key(path)
+    except Exception as exc:
+        return [f"hisilicon: 盲评映射不可读: {exc}"]
+    crops = obj.get("crops") or {}
+    entries = [v for v in crops.values() if isinstance(v, dict)]
+    required_c25 = list(CASE25_REQUIRED)
+    for lab in labels:
+        for name in required_c25:
+            hit = [e for e in entries if e.get("label") == lab and e.get("case_id") == 25
+                   and e.get("roi") == name]
+            if not hit:
+                issues.append(f"hisilicon {lab}: 盲评映射缺 case25 {name}")
+                continue
+            e = hit[0]
+            if e.get("view") != 0 or list(e.get("rect") or []) != list(CASE25_RECTS[name]):
+                issues.append(f"hisilicon {lab}: case25 {name} 盲评视角/框不符")
+            for k in ("pred", "gt"):
+                if not e.get(k) or not (path.parent / str(e[k])).is_file():
+                    issues.append(f"hisilicon {lab}: case25 {name} 盲评 {k} 文件缺失")
+        c11 = [e for e in entries if e.get("label") == lab and e.get("case_id") == 11]
+        c11_names = {str(e.get("roi")) for e in c11}
+        if not {"left", "right"}.issubset(c11_names) and len(c11_names) < 2:
+            issues.append(f"hisilicon {lab}: 盲评映射 case11 双手不足两个")
+        near = [e for e in entries if e.get("label") == lab and e.get("case_id") == 16
+                and e.get("roi") in ("near", "near_hand", "hand")]
+        if not near:
+            issues.append(f"hisilicon {lab}: 盲评映射缺 case16 近手 ROI")
+        for e in entries:
+            if e.get("label") != lab:
+                continue
+            for k in ("pred", "gt"):
+                if not e.get(k) or not (path.parent / str(e[k])).is_file():
+                    issues.append(f"hisilicon {lab}: 盲评条目 {e.get('key', e.get('tag'))} 缺 {k} 文件")
+    return list(dict.fromkeys(issues))
 
 
 def evaluate_hisilicon_a6(model, label: str, hisi_root: str, hisi_cases: str, cfg,
@@ -1023,7 +1269,7 @@ def evaluate_hisilicon_a6(model, label: str, hisi_root: str, hisi_cases: str, cf
     tasks = list(m140.iter_tasks("hisilicon", targs, {"windows": {}}))
     rows = []
     case25 = None
-    blind_key: dict[str, Any] = {}
+    blind_entries: list[dict[str, Any]] = []
     for ti, task in enumerate(tasks, 1):
         cid = parse_case_id(task["scene"])
         inp, tgt, scale, gt_img = m140.build_scene_res(
@@ -1050,6 +1296,7 @@ def evaluate_hisilicon_a6(model, label: str, hisi_root: str, hisi_cases: str, cf
         rec = {
             "scene": task["scene"], "case_id": cid, "task": task["task"], "label": label,
             "input_indices": list(task["in_idx"]), "target_indices": list(task["out_idx"]),
+            "target_view_count": int(gt_img.shape[0]),
             "self_psnr": psnr_va, "self_psnr_group": psnr_grp, "self_lpips": lp,
             "quantization": "uint8_round",
             "input_alpha": _low_alpha_stats(al_in), "alpha": _low_alpha_stats(al),
@@ -1062,57 +1309,80 @@ def evaluate_hisilicon_a6(model, label: str, hisi_root: str, hisi_cases: str, cf
         rec["n_inputs"] = int(len(task["in_idx"]))
         rec["n_midpoints"] = int(al_mid.shape[0])
         if cid == 25:
-            rects = dict(CASE25_RECTS)
-            rects.update(roi_map.get("case25", {}))
-            pred0, gt0, a0 = r[0, 0], gt_img[0], al[0]
+            # Fixed case25 boxes are locked; external ROI overrides are ignored.
+            pred0, gt0, a0 = _view_item(r, 0), _view_item(gt_img, 0), _view_item(al, 0)
             rec["case25_crops"] = {}
             for name in CASE25_REQUIRED:
-                rect = rects.get(name)
-                rec["case25_crops"][name] = (_crop_metrics(pred0, gt0, rect, a0)
-                                             if rect is not None else
-                                             {"status": "missing_roi", "roi": name})
+                crop = _crop_metrics(pred0, gt0, CASE25_RECTS[name], a0)
+                crop["roi"] = name
+                crop["view"] = 0
+                if save_dir is not None and crop.get("status") == "ok":
+                    tag = hashlib_code(label, cid, name, 777)
+                    x0, y0, x1, y1 = CASE25_RECTS[name]
+                    pred_rel = f"blind/{cid}_{name}_{tag}_pred.png"
+                    gt_rel = f"blind/{cid}_{name}_{tag}_gt.png"
+                    _save_rgb(save_dir / pred_rel, pred0[:, y0:y1, x0:x1])
+                    _save_rgb(save_dir / gt_rel, gt0[:, y0:y1, x0:x1])
+                    crop["blind_tag"] = tag
+                    blind_entries.append({
+                        "key": f"{cid}_{name}_{tag}", "tag": tag, "label": label,
+                        "case_id": cid, "roi": name, "view": 0,
+                        "rect": list(CASE25_RECTS[name]), "pred": pred_rel, "gt": gt_rel})
+                rec["case25_crops"][name] = crop
             case25 = {"scene": task["scene"], "case_id": 25, "label": label,
                       "input_alpha": rec["input_alpha"], "midpoint_alpha": rec["midpoint_alpha"],
                       "crops": rec["case25_crops"], "n_inputs": rec["n_inputs"],
-                      "n_midpoints": rec["n_midpoints"]}
+                      "n_midpoints": rec["n_midpoints"], "target_view_count": rec["target_view_count"]}
             if save_dir is not None:
                 save_dir.mkdir(parents=True, exist_ok=True)
                 _save_rgb(save_dir / f"case25_{label}_gt0.png", gt0)
                 _save_rgb(save_dir / f"case25_{label}_pred0.png", pred0)
-                for name in CASE25_REQUIRED:
-                    rect = rects.get(name)
-                    if rect is None:
-                        continue
-                    x0, y0, x1, y1 = rect
-                    tag = hashlib_code(label, cid, name, 777)
-                    _save_rgb(save_dir / "blind" / f"{cid}_{name}_{tag}_pred.png", pred0[:, y0:y1, x0:x1])
-                    _save_rgb(save_dir / "blind" / f"{cid}_{name}_{tag}_gt.png", gt0[:, y0:y1, x0:x1])
-                    blind_key[f"{cid}_{name}"] = {"tag": tag, "label": label}
         if cid in (11, 16):
             key = f"case{cid}"
-            rois = roi_map.get(key, {})
-            if rois:
-                rec["hand_rois"] = {name: _crop_metrics(r[0, 0], gt_img[0], rect, al[0])
-                                    for name, rect in rois.items()}
-                if save_dir is not None:
-                    for name, rect in rois.items():
+            raw_rois = roi_map.get(key, {})
+            if isinstance(raw_rois, dict) and raw_rois:
+                rec["hand_rois"] = {}
+                for name, spec_raw in raw_rois.items():
+                    spec = _parse_roi_spec(spec_raw)
+                    if spec.get("status") != "ok":
+                        rec["hand_rois"][str(name)] = {**spec, "roi": str(name)}
+                        continue
+                    view = int(spec["view"])
+                    rect = tuple(int(x) for x in spec["rect"])
+                    pred_v = _view_item(r, view)
+                    gt_v = _view_item(gt_img, view)
+                    a_v = _view_item(al, view)
+                    if pred_v is None or gt_v is None or a_v is None:
+                        rec["hand_rois"][str(name)] = {
+                            "status": "invalid_view", "roi": str(name), "view": view,
+                            "rect": list(rect), "target_view_count": rec["target_view_count"]}
+                        continue
+                    crop = _crop_metrics(pred_v, gt_v, rect, a_v)
+                    crop["roi"] = str(name)
+                    crop["view"] = view
+                    if save_dir is not None and crop.get("status") == "ok":
+                        tag = hashlib_code(label, cid, str(name), 777)
                         x0, y0, x1, y1 = rect
-                        tag = hashlib_code(label, cid, name, 777)
-                        _save_rgb(save_dir / "blind" / f"{cid}_{name}_{tag}_pred.png",
-                                  r[0, 0][:, y0:y1, x0:x1])
-                        _save_rgb(save_dir / "blind" / f"{cid}_{name}_{tag}_gt.png",
-                                  gt_img[0][:, y0:y1, x0:x1])
-                        blind_key[f"{cid}_{name}"] = {"tag": tag, "label": label}
+                        pred_rel = f"blind/{cid}_{name}_{tag}_pred.png"
+                        gt_rel = f"blind/{cid}_{name}_{tag}_gt.png"
+                        _save_rgb(save_dir / pred_rel, pred_v[:, y0:y1, x0:x1])
+                        _save_rgb(save_dir / gt_rel, gt_v[:, y0:y1, x0:x1])
+                        crop["blind_tag"] = tag
+                        blind_entries.append({
+                            "key": f"{cid}_{name}_{tag}", "tag": tag, "label": label,
+                            "case_id": cid, "roi": str(name), "view": view,
+                            "rect": list(rect), "pred": pred_rel, "gt": gt_rel})
+                    rec["hand_rois"][str(name)] = crop
             else:
                 rec["hand_rois"] = {"status": "missing_rectangles",
                                     "reason": f"未提供 {key} 固定手部 ROI JSON"}
             if save_dir is not None:
                 save_dir.mkdir(parents=True, exist_ok=True)
-                _save_rgb(save_dir / f"{task['scene']}_{label}_pred0.png", r[0, 0])
+                _save_rgb(save_dir / f"{task['scene']}_{label}_pred0.png", _view_item(r, 0))
         rows.append(rec)
         log(f"  [{ti}/{len(tasks)}] {task['scene']} (id={cid}) {label} self_psnr={psnr_grp:.3f} lpips={lp}")
-    if save_dir is not None and blind_key:
-        _write_json(save_dir / "blind_key.json", blind_key)
+    if save_dir is not None and blind_entries:
+        _merge_blind_entries(save_dir, blind_entries)
     return {"label": label, "rows": rows, "case25": case25}
 
 
@@ -1151,42 +1421,106 @@ def _hisi_flatten(r: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _expected_hisi_ids(hisi_cases: str) -> set[int]:
+    if not str(hisi_cases or "").strip():
+        return set(range(1, 35))
+    out: set[int] = set()
+    for tok in str(hisi_cases).split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if tok.lower().startswith("case"):
+            tok = tok[4:]
+        out.add(int(tok))
+    return out
+
+
+def _hisi_row_issues(r: dict[str, Any], lab: str) -> list[str]:
+    issues: list[str] = []
+    cid = r.get("case_id")
+    if cid is None:
+        issues.append(f"hisilicon {lab} {r.get('scene')}: case_id 缺失")
+        return issues
+    cid = int(cid)
+    tag = f"hisilicon {lab} {r.get('scene')}"
+    if int(r.get("n_inputs", -1)) != 10:
+        issues.append(f"{tag}: n_inputs={r.get('n_inputs')} != 10")
+    if int(r.get("n_midpoints", -1)) != 9:
+        issues.append(f"{tag}: n_midpoints={r.get('n_midpoints')} != 9")
+    ins = r.get("input_indices")
+    if not isinstance(ins, list) or len(ins) != 10 or len(set(ins)) != 10:
+        issues.append(f"{tag}: input_indices 必须为 10 个不重复帧")
+    for m in HISI_METRICS:
+        if not _finite(r.get(m)):
+            issues.append(f"{tag}: {m} 缺失/非有限")
+    tvc = r.get("target_view_count")
+    if not isinstance(tvc, int) or tvc <= 0:
+        issues.append(f"{tag}: target_view_count 缺失/非法")
+    if cid == 25:
+        crops = r.get("case25_crops") or {}
+        for name in CASE25_REQUIRED:
+            c = crops.get(name) or {}
+            if c.get("status") != "ok":
+                issues.append(f"hisilicon {lab}: case25 ROI {name} 缺失/未命中")
+                continue
+            if c.get("view") != 0:
+                issues.append(f"hisilicon {lab}: case25 ROI {name} 视角不是固定 0")
+            if list(c.get("rect") or []) != list(CASE25_RECTS[name]):
+                issues.append(f"hisilicon {lab}: case25 ROI {name} 矩形不等于固定框")
+    if cid in (11, 16):
+        hr = r.get("hand_rois") or {}
+        if not isinstance(hr, dict):
+            issues.append(f"hisilicon {lab}: case{cid} 手部 ROI 结构非法")
+        else:
+            for nm, v in hr.items():
+                if not isinstance(v, dict) or v.get("status") != "ok":
+                    issues.append(f"hisilicon {lab}: case{cid} ROI {nm} 无效/缺失")
+                    continue
+                vw = v.get("view")
+                if isinstance(vw, bool) or not isinstance(vw, int) or vw < 0:
+                    issues.append(f"hisilicon {lab}: case{cid} ROI {nm} 缺显式合法 view")
+                elif isinstance(tvc, int) and vw >= tvc:
+                    issues.append(f"hisilicon {lab}: case{cid} ROI {nm} view={vw} 越界")
+                rect = v.get("rect")
+                if not isinstance(rect, (list, tuple)) or len(rect) != 4:
+                    issues.append(f"hisilicon {lab}: case{cid} ROI {nm} rect 缺失")
+            if cid == 11:
+                valid_names = [str(nm) for nm, v in hr.items()
+                               if isinstance(v, dict) and v.get("status") == "ok"]
+                if {"left", "right"}.issubset(set(valid_names)):
+                    pass
+                elif len(valid_names) < 2:
+                    issues.append(
+                        f"hisilicon {lab}: case11 双手 ROI 不足两个（建议 left/right，实得 {valid_names}）")
+            else:
+                if not any(isinstance(hr.get(nm), dict) and hr[nm].get("status") == "ok"
+                           for nm in ("near", "near_hand", "hand")):
+                    issues.append(f"hisilicon {lab}: case16 近手 ROI 缺失（需 near/near_hand）")
+    return issues
+
+
 def validate_hisilicon_rows(rows_by_label: dict[str, list[dict]], labels: list[str],
                             hisi_cases: str) -> list[str]:
-    """Required Hisilicon gates (P1-J): 34 ids, 10/9, case25 4 ROIs, case11/16 hands."""
+    """Required Hisilicon gates (P1-J): exact 34 IDs, 10/9, all alpha/LPIPS, fixed ROIs."""
     issues: list[str] = []
-    ref_rows = rows_by_label.get(labels[0], []) if labels else []
-    ids = sorted({int(r["case_id"]) for r in ref_rows if r.get("case_id") is not None})
-    if not hisi_cases and len(ids) != 34:
-        issues.append(f"hisilicon: 唯一 case id={len(ids)}，应为 34")
-    for lab in labels:
-        for r in rows_by_label.get(lab, []):
-            if int(r.get("n_inputs", -1)) != 10:
-                issues.append(f"hisilicon {lab} {r.get('scene')}: n_inputs={r.get('n_inputs')} != 10")
-            if int(r.get("n_midpoints", -1)) != 9:
-                issues.append(f"hisilicon {lab} {r.get('scene')}: n_midpoints={r.get('n_midpoints')} != 9")
-            if not _finite(r.get("self_lpips")):
-                issues.append(f"hisilicon {lab} {r.get('scene')}: self_lpips 缺失（未验证）")
+    expected = _expected_hisi_ids(hisi_cases)
     for lab in labels:
         rows = rows_by_label.get(lab, [])
-        c25 = [r for r in rows if r.get("case_id") == 25]
-        if not c25:
-            issues.append(f"hisilicon {lab}: 缺 case25")
-        else:
-            crops = c25[0].get("case25_crops") or {}
-            for name in CASE25_REQUIRED:
-                if (crops.get(name) or {}).get("status") != "ok":
-                    issues.append(f"hisilicon {lab}: case25 ROI {name} 缺失/未命中")
-        for cid in (11, 16):
-            rows_c = [r for r in rows if r.get("case_id") == cid]
-            if not rows_c:
-                issues.append(f"hisilicon {lab}: 缺 case{cid}")
-                continue
-            hr = rows_c[0].get("hand_rois") or {}
-            ok = any(isinstance(v, dict) and v.get("status") == "ok" for v in hr.values())
-            if not ok:
-                issues.append(f"hisilicon {lab}: case{cid} 手部 ROI 缺失（需 --roi-json）")
-    return issues
+        ids = [int(r["case_id"]) for r in rows if r.get("case_id") is not None]
+        if len(ids) != len(set(ids)):
+            issues.append(f"hisilicon {lab}: case_id 重复")
+        got = set(ids)
+        if got != expected:
+            miss = sorted(expected - got)
+            extra = sorted(got - expected)
+            issues.append(f"hisilicon {lab}: 唯一 case id={len(got)}，应为 {len(expected)}"
+                          + (f" 缺={miss[:8]}" if miss else "")
+                          + (f" 多={extra[:8]}" if extra else ""))
+        for r in rows:
+            issues.extend(_hisi_row_issues(r, lab))
+    return list(dict.fromkeys(issues))
+
+
 def _write_summary(out: Path, summary: dict[str, Any]) -> None:
     lines = ["# E6-2-A6 evaluation summary", "",
              f"- status: {summary.get('status')}",
@@ -1232,6 +1566,88 @@ def _get_identity(ue_id_map: Any, path: Path) -> str | None:
         if isinstance(ent, dict):
             return ent.get("identity")
     return None
+
+
+def _norm_scene_path(p: Any) -> str:
+    return os.path.normcase(os.path.normpath(os.path.abspath(str(p))))
+
+
+def _manifest_norm_list(manifest: dict, key: str) -> list[str]:
+    ent = manifest.get(key)
+    if isinstance(ent, list):
+        return [_norm_scene_path(x) for x in ent]
+    if isinstance(ent, str) and ent:
+        if os.path.isfile(ent):
+            return [_norm_scene_path(x) for x in _read_paths(ent)]
+    return []
+
+
+def _plan_scale_gate(paths: list[Path], expected: int, label: str, limit: int,
+                     required_note: str) -> tuple[dict[str, Any], list[str], list[str]]:
+    """Validate a full evaluation plan; a diagnostic subset may not pass strict."""
+    issues: list[str] = []
+    blockers: list[str] = []
+    norms = [_norm_scene_path(p) for p in paths]
+    if not norms:
+        blockers.append(f"{label}: 场景清单为空")
+        return {"scope": "missing", "n_unique": 0}, issues, blockers
+    if len(set(norms)) != len(norms):
+        blockers.append(f"{label}: 清单含重复场景（{len(norms)} -> {len(set(norms))}）")
+    missing = [str(p) for p, n in zip(paths, norms) if not Path(n).is_file()]
+    if missing:
+        blockers.append(f"{label}: {len(missing)} 个场景文件不存在，例如 {missing[:2]}")
+    full = (not limit and len(norms) == expected and len(set(norms)) == expected and not missing)
+    scope = "full" if full else "subset"
+    if not full:
+        issues.append(f"{label}: diagnostic subset {len(norms)}/{expected} 单元，{required_note}；"
+                      "不得作为完整验收")
+    return {"scope": scope, "n_planned_list": len(norms), "n_unique": len(set(norms)),
+            "expected": int(expected)}, issues, blockers
+
+
+def _validate_scannetpp_plan(manifest: dict, paths: list[Path], limit: int) -> tuple[dict[str, Any], list[str], list[str]]:
+    plan, issues, blockers = _plan_scale_gate(paths, 50, "scannetpp", limit,
+                                               "完整门禁需要 50 个唯一 val × short/long = 100 单元")
+    norm_paths = {_norm_scene_path(p) for p in paths}
+    pools = manifest.get("source_scene_lists") or {}
+    train = {_norm_scene_path(x) for x in (pools.get("scannetpp") or [])}
+    excl = (manifest.get("excluded_scene_lists") or {})
+    test = {_norm_scene_path(x) for x in (excl.get("scannetpp_test") or [])}
+    if not test:
+        issues.append("scannetpp: excluded_scene_lists.scannetpp_test 缺失/为空，无法证明 RGB-only test 隔离")
+    leak_test = sorted(norm_paths & test)
+    leak_train = sorted(norm_paths & train)
+    if leak_test:
+        blockers.append(f"scannetpp: val 与 RGB-only test 重叠 {len(leak_test)} 例")
+    if leak_train:
+        blockers.append(f"scannetpp: val 与 train 重叠 {len(leak_train)} 例")
+    if test and len(test) != 50:
+        issues.append(f"scannetpp: test 隔离清单为 {len(test)} 例（期望 50）")
+    plan.update({"n_train_overlap": len(leak_train), "n_test_overlap": len(leak_test),
+                 "n_test_isolation": len(test)})
+    return plan, issues, blockers
+
+
+def _validate_dl3dv_test_plan(manifest: dict, paths: list[Path], limit: int) -> tuple[dict[str, Any], list[str], list[str]]:
+    plan, issues, blockers = _plan_scale_gate(paths, 24, "dl3dv_test", limit,
+                                               "完整 DL3DV test 门禁需要 24 个唯一场景")
+    norm_paths = {_norm_scene_path(p) for p in paths}
+    pools = manifest.get("source_scene_lists") or {}
+    train = {_norm_scene_path(x) for x in (pools.get("dl3dv") or [])}
+    dev_paths = _manifest_val_paths(manifest, "dl3dv_dev")
+    dev = {_norm_scene_path(x) for x in dev_paths}
+    leak_train = sorted(norm_paths & train)
+    leak_dev = sorted(norm_paths & dev)
+    if leak_train:
+        blockers.append(f"dl3dv_test: 与训练池重叠 {len(leak_train)} 例")
+    if leak_dev:
+        blockers.append(f"dl3dv_test: 与 dev 重叠 {len(leak_dev)} 例")
+    plan.update({"n_train_overlap": len(leak_train), "n_dev_overlap": len(leak_dev)})
+    return plan, issues, blockers
+
+
+def _missing_required(r: dict[str, Any], required: list[str]) -> list[str]:
+    return [m for m in required if not _finite(r.get(m))]
 
 
 def main() -> int:
@@ -1327,10 +1743,6 @@ def main() -> int:
                         rec = evaluate_ue_pair_a6(ref_model, cur_model, ref_label, lab, path, cfg,
                                                   device, seed_base + 10000 + si, identity=ident)
                         (out / "per_scene" / "ue").mkdir(parents=True, exist_ok=True)
-                        with open(out / "per_scene" / "ue" / f"{lab}.jsonl", "a", encoding="utf-8") as f:
-                            f.write(json.dumps(rec, ensure_ascii=False, default=_json_default) + "\n")
-                        ok_keys[lab].add(str(path))
-                        ok_keys[ref_label].add(str(path))
                         common = rec.get("common_scene") or {}
                         cp = common.get("common_pixels")
                         mcp = common.get("min_common_pixels")
@@ -1348,8 +1760,18 @@ def main() -> int:
                                    "common_p95": common.get("ref_common_p95"),
                                    "common_pixels": common.get("common_pixels"),
                                    "common_frac": common.get("common_frac_of_reliable")}
+                        miss_cur = _missing_required(cur_row, REQUIRED_METRICS["ue"])
+                        miss_ref = _missing_required(ref_row, REQUIRED_METRICS["ue"])
+                        if miss_cur or miss_ref:
+                            raise RuntimeError(f"UE required metrics missing: cur={miss_cur} ref={miss_ref}")
+                        # Only count a scene after common-mask and required-metric checks pass.
+                        ok_keys[lab].add(str(path))
+                        ok_keys[ref_label].add(str(path))
                         rows_by_label[lab].append(cur_row)
                         ref_rows_for[lab].append(ref_row)
+                        (out / "per_scene" / "ue").mkdir(parents=True, exist_ok=True)
+                        with open(out / "per_scene" / "ue" / f"{lab}.jsonl", "a", encoding="utf-8") as f:
+                            f.write(json.dumps(rec, ensure_ascii=False, default=_json_default) + "\n")
                     except Exception as exc:
                         failures.append({"label": lab, "scene": str(path),
                                          "error": f"{type(exc).__name__}: {exc}"})
@@ -1409,25 +1831,40 @@ def main() -> int:
                    "dl3dv": "dl3dv_dev" if a.split == "dev" else "dl3dv_test",
                    "wildrgbd_original": "wildrgbd_original",
                    "scannetpp": "scannetpp_val"}[dom]
-            paths = _manifest_val_paths(manifest, key)
-            if a.limit:
-                paths = paths[:a.limit]
-            if not paths:
+            raw_paths = _manifest_val_paths(manifest, key)
+            if dom == "scannetpp" and a.split == "test":
+                summary["domains"][dom] = {"status": "blocked",
+                    "reason": "ScanNet++ test 为 RGB-only，仅开放 50 例 dev val；禁止冒充 test"}
+                issues.append("scannetpp: test 为 RGB-only，禁止评测")
+                continue
+            plan_meta: dict[str, Any] = {"scope": "full", "expected": len(raw_paths)}
+            plan_issues: list[str] = []
+            blockers: list[str] = []
+            if not raw_paths:
                 summary["domains"][dom] = {"status": "missing", "reason": f"{key} 验证清单为空"}
                 issues.append(f"{dom}: {key} 验证清单为空")
                 continue
             if dom == "scannetpp":
-                excluded = set((manifest.get("excluded_scene_lists") or {}).get("scannetpp_test") or [])
-                leak = [str(p) for p in paths if str(p) in excluded]
-                if leak:
-                    summary["domains"][dom] = {"status": "blocked", "reason": "scannetpp_val 与 test 重叠",
-                                               "leak": leak[:5]}
-                    issues.append("scannetpp: val 与 test 场景重叠")
-                    continue
+                plan_meta, plan_issues, blockers = _validate_scannetpp_plan(manifest, raw_paths, a.limit)
+            elif dom == "dl3dv" and a.split == "test":
+                plan_meta, plan_issues, blockers = _validate_dl3dv_test_plan(manifest, raw_paths, a.limit)
+            else:
+                norms = [_norm_scene_path(p) for p in raw_paths]
+                if len(set(norms)) != len(norms):
+                    blockers.append(f"{dom}: {key} 清单含重复场景")
+            if blockers:
+                summary["domains"][dom] = {"status": "blocked", "reason": "; ".join(blockers),
+                                           "plan": plan_meta, "validation_issues": blockers}
+                issues.extend(blockers)
+                continue
+            issues.extend(plan_issues)
+            paths = raw_paths[:a.limit] if a.limit else raw_paths
+            if dom == "scannetpp":
                 units = [(p, wk) for p in paths for wk in ("short", "long")]
             else:
                 units = [(p, None) for p in paths]
             planned = len(units)
+            window_meta_by_unit: dict[str, dict[str, Any]] = {}
             metrics = {"hypersim": HYPER_METRICS, "dl3dv": DL3DV_METRICS,
                        "wildrgbd_original": WILD_METRICS, "scannetpp": SCANNET_METRICS}[dom]
             rows_by_label: dict[str, list[dict]] = {lab: [] for lab in labels}
@@ -1455,11 +1892,27 @@ def main() -> int:
                         r["unit_key"] = unit_key
                         if wk:
                             r["window_kind"] = wk
+                        if dom == "scannetpp":
+                            meta_now = {k: r.get(k) for k in (
+                                "input_indices", "target_indices", "span", "window_kind",
+                                "camera_signature", "scale_f")}
+                            prev = window_meta_by_unit.get(unit_key)
+                            if prev is not None and prev != meta_now:
+                                diff = [k for k in meta_now if prev.get(k) != meta_now.get(k)]
+                                raise RuntimeError(f"ScanNet++ 配对窗口不一致: {diff}")
+                            window_meta_by_unit.setdefault(unit_key, meta_now)
                         rows_by_label[lab].append(r)
-                        ok_keys[lab].add(unit_key)
                         (out / "per_scene" / dom).mkdir(parents=True, exist_ok=True)
                         with open(out / "per_scene" / dom / f"{lab}.jsonl", "a", encoding="utf-8") as f:
                             f.write(json.dumps(r, ensure_ascii=False, default=_json_default) + "\n")
+                        miss = _missing_required(r, REQUIRED_METRICS[dom])
+                        if miss:
+                            failures.append({"label": lab, "scene": str(path), "window": wk,
+                                             "error": f"MissingRequiredMetrics: {miss}"})
+                            with open(out / "per_scene" / dom / "failures.jsonl", "a", encoding="utf-8") as f:
+                                f.write(json.dumps(failures[-1], ensure_ascii=False) + "\n")
+                            continue
+                        ok_keys[lab].add(unit_key)
                     except Exception as exc:
                         failures.append({"label": lab, "scene": str(path), "window": wk,
                                          "error": f"{type(exc).__name__}: {exc}"})
@@ -1476,7 +1929,8 @@ def main() -> int:
             acc = _accounting(planned, ok_keys, failures, ref_label, labels, worst3_metrics=worst)
             cov = {l: _metric_coverage(rows_by_label[l], REQUIRED_METRICS[dom], planned, l) for l in labels}
             extra: dict[str, Any] = {
-                "n_scenes": len(paths), "n_units": planned, "labels": labels_summary,
+                "n_scenes": len(paths), "n_units": planned, "scope": plan_meta.get("scope"),
+                "plan": plan_meta, "validation_issues": plan_issues, "labels": labels_summary,
                 "paired": paired_domain(rows_by_label, metrics, ref_label, unit="unit_key"),
                 "metric_coverage": cov,
                 "missing_required_metrics": {l: [m for m, c in cv.items() if not c["complete"]]
@@ -1521,7 +1975,6 @@ def main() -> int:
                     res = {"rows": [], "case25": None}
                 rows = [_hisi_flatten(r) for r in res["rows"]]
                 all_by_label[lab] = rows
-                ok_keys[lab] = {str(r["scene"]) for r in rows}
                 if res.get("case25") is not None:
                     case25_by_label[lab] = res["case25"]
                 del model
@@ -1531,6 +1984,14 @@ def main() -> int:
             ids = sorted({int(r["case_id"]) for rows in all_by_label.values()
                           for r in rows if r.get("case_id") is not None})
             hisi_issues = validate_hisilicon_rows(all_by_label, labels, a.hisi_cases)
+            # Success keys only for rows whose metrics, fixed ROIs and views pass.
+            ok_keys = {}
+            for l in labels:
+                ok_keys[l] = {str(r.get("case_id")) for r in all_by_label[l]
+                              if r.get("case_id") is not None and not _hisi_row_issues(r, l)}
+            if a.save_visuals:
+                hisi_issues.extend(_blind_key_issues(out / "visuals" / "blind_key.json", labels))
+            planned_h = len(_expected_hisi_ids(a.hisi_cases))
             labels_summary = {l: _mean_metrics(all_by_label[l], HISI_METRICS) for l in labels}
             norm_by_label = {l: [{**r, "case_key": str(r.get("case_id"))} for r in all_by_label[l]]
                              for l in labels}
@@ -1539,12 +2000,12 @@ def main() -> int:
                                                    "midpoint_alpha_alpha_lt_0.90"],
                                    ref_label, unit="case_key")
             hs_worst = {l: _worst3(all_by_label[l], "self_psnr", l) for l in labels}
-            acc = _accounting(len(ids), ok_keys, failures, ref_label, labels,
+            acc = _accounting(planned_h, ok_keys, failures, ref_label, labels,
                               worst3_metrics=hs_worst)
             hs_cov = {l: _metric_coverage(all_by_label[l], REQUIRED_METRICS["hisilicon"],
-                                          len(ids), l) for l in labels}
+                                          planned_h, l) for l in labels}
             summary["domains"][dom] = {
-                "status": acc["status"], "planned": len(ids), "accounting": acc,
+                "status": acc["status"], "planned": planned_h, "accounting": acc,
                 "n_cases": len(ids), "n_rows": len(all_by_label[labels[0]]),
                 "labels": labels_summary, "paired": paired, "case25": case25_by_label,
                 "case11_16": {l: [r for r in all_by_label[l] if r.get("case_id") in (11, 16)]
