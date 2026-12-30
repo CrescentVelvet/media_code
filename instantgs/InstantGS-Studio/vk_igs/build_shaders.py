@@ -21,6 +21,7 @@ KERNELS = ("clear_counts project bin_count prefix bin_fill sort forward loss_bas
            "affine_ssim affine_loss "
            "sh_project sh_adam sh_apply "
            "forward_wave "
+           "loss_pool "
            "forward_light "
            "group_project group_adam").split()
 

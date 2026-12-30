@@ -1269,7 +1269,7 @@ private:
             { vk::kSpv_igs_train_forward_wave, vk::kSpv_igs_train_forward_wave_Bytes, "forward_wave" },
             { nullptr, 0u, "backward_lane" },
             { nullptr, 0u, "backward_add" },
-            { nullptr, 0u, "loss_pool" },
+            { vk::kSpv_igs_train_loss_pool, vk::kSpv_igs_train_loss_pool_Bytes, "loss_pool" },
             { vk::kSpv_igs_train_forward_light, vk::kSpv_igs_train_forward_light_Bytes, "forward_light" },
             { vk::kSpv_igs_train_group_project, vk::kSpv_igs_train_group_project_Bytes, "group_project" },
             { vk::kSpv_igs_train_group_adam, vk::kSpv_igs_train_group_adam_Bytes, "group_adam" },
