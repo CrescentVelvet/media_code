@@ -20,6 +20,17 @@ pwsh -NoProfile -File .\instantgs\19_build_studio.ps1 -Reference "$delivery\Loop
 
 其他机器可通过 `IGS_LOOPGS_DIR` 和 `DEVECO_HOME` 设置前两个目录，或在参数中明确指定。若 Python 和 glslang 已在 PATH，可省略对应参数。脚本从外部参考工程生成 runtime，执行 ohpm install 和 assembleHap，核对应用包名、原生库及 ArkTS 字节码。产物为 未签名包 `entry/build/default/outputs/default/entry-default-unsigned.hap`，脚本不会安装应用。
 
+### 使用自己的本机调试签名
+
+准备一个与 Studio 包名相同的 DevEco 工程，默认产品已配置本机签名，证书、密钥库和 profile 均使用本机绝对路径。构建脚本读取这个工程的 default 配置，在临时目录中签名，退出时清理临时工程。仓库中的 build-profile.json5 始终无签名。沿用上面的构建环境。
+
+```powershell
+$personal = 'D:\ProgramData\DevEcoStudioProjects\MyApplication'
+pwsh -NoProfile -File .\instantgs\19_build_studio.ps1 -Reference "$delivery\LoopGS-BA-ondevice" -DevEco $devEco -Python $python -Glslang $glslang -SigningProject $personal
+```
+
+产物在 `entry/build/default/outputs/default/entry-default-signed.hap`。脚本核对实际 HAP 的包名和内容，不操作手机。同包名跨签名覆盖可能报 9568332。卸载会清除应用沙箱，换签名前先备份并核验所有素材和模型。
+
 若在 DevEco 中开发，先执行一次上述脚本，再打开本目录。修改训练 C++、GLSL 或补丁后要重新生成 runtime。可以在仓库根目录单独执行下列命令。
 
 ```powershell
