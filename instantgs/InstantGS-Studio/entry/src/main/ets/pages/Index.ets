@@ -38,6 +38,7 @@ struct Index {
   @State scene: StudioItem = new StudioItem()
   @State keep: boolean = false
   @State mode: number = 0
+  @State adaptiveFine: boolean = true
   @State busy: boolean = false
   @State message: string = ''
   @State frames: number = 0
@@ -511,7 +512,7 @@ struct Index {
         () => this.stopping || this.ticket !== seq, (part: number) => {
           this.step = part
           this.percent = part === 2 ? 99 : part * 20
-        }, tapped)
+        }, tapped, this.adaptiveFine)
       this.stopClock()
       this.percent = 100
       if (seq !== this.ticket) { return }
@@ -644,6 +645,9 @@ struct Index {
     const item = this.clips.find((e: StudioItem) => e.id === this.scene.source)
     if (item) {
       this.mode = this.scene.mode
+      if (this.mode === 1 && this.scene.recipe?.includes('_BIG16')) {
+        this.adaptiveFine = this.scene.recipe.includes('_AVIEW')
+      }
       this.review(item)
     } else {
       this.home()
@@ -906,8 +910,19 @@ struct Index {
           Row({ space: 10 }) {
             this.presetButton(0, '最多 480 步\n上限 6.4 万点')
             this.presetButton(2, '900 步\n上限 12 万点')
-            this.presetButton(1, '1,000 步\n上限 12 万点')
+            this.presetButton(1, '1,600 步\n上限 16 万点')
           }.width('100%')
+          if (this.mode === 1) {
+            Row({ space: 10 }) {
+              Column({ space: 3 }) {
+                Text('自适应训练').fontSize(15).fontWeight(FontWeight.Medium).fontColor(primary)
+                Text(this.adaptiveFine ? '按各视角的收敛速度分配训练次数和高清步数' : '均匀训练各视角，最后 320 步用高清分辨率')
+                  .fontSize(12).fontColor(secondary)
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              Toggle({ type: ToggleType.Switch, isOn: this.adaptiveFine }).id('adaptiveFine')
+                .selectedColor('#33B48B').onChange((on: boolean) => { this.adaptiveFine = on })
+            }.width('100%')
+          }
         }.width('100%')
       }.layoutWeight(1).scrollBar(BarState.Off)
       Row({ space: 10 }) {
@@ -1029,7 +1044,8 @@ struct Index {
         Scroll() {
           Column({ space: 10 }) {
             Row() {
-              Text(preset(this.scene.mode) + '重建').fontSize(16).fontWeight(FontWeight.Bold).fontColor(primary)
+              Text(preset(this.scene.mode) + '重建' + (this.scene.recipe?.includes('_AVIEW') ? ' · 自适应' : ''))
+                .fontSize(16).fontWeight(FontWeight.Bold).fontColor(primary)
               Blank()
               Text('GPU  ·  SH ' + this.scene.sh).fontSize(13).fontColor(accent)
             }.width('100%')
