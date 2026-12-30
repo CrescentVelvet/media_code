@@ -2461,6 +2461,16 @@ void Execute(void *,void *ptr) {
                         cfg.rate=atLate?.235f:.18f;
                         if (d) cfg.cap=12288u;
                     }
+                    if(ramp && d) {
+                        // Aim for the live limit at the last split, accounting
+                        // for past pruning. Delay expensive splats until they
+                        // have enough gradient evidence to compete.
+                        int remain=1+(densifyEnd-sn)/densifyInterval;
+                        float ratio=float(model.liveLimit)/std::max(1,liveNow);
+                        float needed=std::pow(std::max(ratio,1.f),1.f/remain)-1.f;
+                        cfg.rate=std::clamp(needed+.035f,.045f,.65f);
+                        cfg.cap=24000u;
+                    }
                     if(curve && d) {
                         // Use the actual post-prune count on device. The cap
                         // is an upper bound on live splats, never a request to
