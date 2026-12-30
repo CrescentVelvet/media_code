@@ -2,12 +2,20 @@
 # -*- coding: utf-8 -*-
 """E6-2-A6 specialized evaluation (read-only, raw metrics, white background).
 
-All metrics are unweighted raw values: the evaluator never calls the A6
-training loss, never applies training weights and always renders on white.
-Fixed domains: Hisilicon 34-case replay, UE paired common coverage, Hypersim
-wall/floor geometry, DL3DV held-out, WildRGB-D original 30-scene validation and
-the ScanNet++ 50-scene validation.  The WildRGB-D expanded set is explicitly
-not_enabled (A6 only uses the existing cake/cellphone/razor split).
+Second-round fixes:
+  P1-F  UE pairing: every candidate is paired with A5 on the same reliable GT
+        ∩ A5 alpha>0.5 ∩ A6 alpha>0.5 mask; both sides MAE/P95/n; identity-equal
+        aggregation; paired A6-A5 with win/tie/loss and bootstrap CI;
+  P1-G  per-domain/model/scene/metric coverage accounting; strict mode blocks
+        on any failed scene, missing required metric (incl. NaN), empty
+        denominator, insufficient pairing or missing reference;
+  P1-H  visible contribution split by compositing weight into all / front /
+        in-tolerance / off-plane / large-radius, with wall/floor shares;
+  P1-I  ScanNet++ short (20-40) and long (40-75) windows, metre input MAE/P95,
+        held-out expected depth, visibility distribution, chamfer points;
+  P1-J  Hisilicon: uint8-aligned PSNR/LPIPS, 34 cases, 10 inputs + 9 midpoints,
+        case25 four ROIs, case11/16 hand ROIs (missing -> explicit issue),
+        black/white diff and blind crops.
 """
 from __future__ import annotations
 
@@ -55,7 +63,54 @@ CASE25_RECTS = {
 CASE25_REQUIRED = ("face", "frame", "hand", "watch")
 HISI_FULL_RES = 704
 HISI_INPUT_RES = 768
-LARGE_RADIUS_PX = 32.0
+LARGE_RADIUS_PX = float(getattr(A4, "LARGE_RADIUS_PX", 16.0))
+SCAN_SHORT_SPAN = (20, 40)
+SCAN_LONG_SPAN = (40, 75)
+
+UE_METRICS = ["coverage_0.5", "coverage_0.9", "gap_rate", "mae_mm", "p95_mm",
+              "common_mae", "common_p95", "common_pixels", "common_frac",
+              "F_mean", "F_frac_gt_0.05", "F_over_A",
+              "in_tol_frac", "off_plane_frac", "large_radius_frac", "front_share", "all_weight"]
+HYPER_METRICS = [
+    "self_psnr", "heldout_psnr", "self_lpips", "heldout_lpips",
+    "tgt_mae_m", "tgt_p95_m", "tgt_cov", "tgt_cov_over_valid", "tgt_floater",
+    "g_gaussian_scale_mean", "g_opacity_mean", "g_proj_sigma_px_p95",
+    "vis_visible_contrib_frac", "vis_visible_contrib_scale_mean",
+    "vis_front_contrib_frac", "vis_in_tol_contrib_frac", "vis_off_plane_contrib_frac",
+    "vis_large_radius_contrib_frac",
+    "wall_contrib_frac", "floor_contrib_frac",
+    "wall_front_frac", "floor_front_frac", "wall_large_frac", "floor_large_frac",
+    "input_alpha_alpha_lt_0.90", "input_alpha_alpha_lt_0.99",
+    "target_alpha_alpha_lt_0.90", "target_alpha_alpha_lt_0.99",
+    "wall_mae_m", "floor_mae_m", "wall_coverage_0.5", "floor_coverage_0.5",
+]
+SCANNET_METRICS = [
+    "self_psnr", "heldout_psnr", "self_lpips", "heldout_lpips",
+    "in_dist_mae_m", "in_dist_p95_m", "in_dist_valid_cells",
+    "tgt_depth_mae_m", "tgt_depth_p95_m", "tgt_mae_covered_m",
+    "tgt_cov", "tgt_cov_over_valid", "valid_rate", "coverage_0.5", "coverage_0.9",
+    "floater", "chamfer_p_to_gt", "chamfer_gt_to_p", "chamfer_views",
+    "chamfer_gt_points", "chamfer_pred_points",
+    "vis_multi_frac", "vis_single_frac", "vis_occluded_frac", "vis_unknown_frac",
+    "input_alpha_alpha_lt_0.90", "target_alpha_alpha_lt_0.90",
+]
+DL3DV_METRICS = ["self_psnr", "heldout_psnr", "self_lpips", "heldout_lpips",
+                 "coverage_holdout", "cons_absrel", "cons_p90", "cons_n"]
+WILD_METRICS = ["in_mae_m", "in_p95_m", "in_absrel", "valid_frac", "pred_valid_frac"]
+HISI_METRICS = ["self_psnr", "self_psnr_group", "self_lpips",
+                "input_alpha_alpha_lt_0.90", "input_alpha_alpha_lt_0.99",
+                "input_alpha_bg_diff_mean", "input_alpha_bg_diff_p95",
+                "midpoint_alpha_alpha_lt_0.90", "midpoint_alpha_alpha_lt_0.99",
+                "midpoint_alpha_bg_diff_mean", "midpoint_alpha_bg_diff_p95"]
+REQUIRED_METRICS = {
+    "hypersim": ["self_psnr", "heldout_psnr", "tgt_mae_m", "tgt_p95_m", "tgt_cov", "tgt_cov_over_valid"],
+    "scannetpp": ["self_psnr", "heldout_psnr", "in_dist_mae_m", "tgt_depth_mae_m",
+                  "tgt_cov_over_valid", "valid_rate", "chamfer_views", "chamfer_gt_points"],
+    "dl3dv": ["self_psnr", "heldout_psnr", "self_lpips", "heldout_lpips"],
+    "wildrgbd_original": ["in_mae_m", "in_p95_m"],
+    "ue": ["coverage_0.5", "mae_mm", "common_mae", "common_p95", "common_pixels"],
+    "hisilicon": ["self_psnr", "self_lpips"],
+}
 
 
 def log(*args: Any) -> None:
@@ -92,10 +147,26 @@ def _read_paths(path: str | Path) -> list[Path]:
     return out
 
 
+def _finite(x: Any) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x))
+
+
 def _mean(vals: list[Any]) -> float | None:
-    v = [float(x) for x in vals
-         if x is not None and isinstance(x, (int, float)) and math.isfinite(float(x))]
+    v = [float(x) for x in vals if _finite(x)]
     return float(np.mean(v)) if v else None
+
+
+def _squeeze_ch(x: torch.Tensor | None) -> torch.Tensor | None:
+    """(T,1,H,W) -> (T,H,W); (1,T,1,H,W) -> (T,H,W); (B,T,H,W) unchanged."""
+    if x is None:
+        return None
+    if x.ndim == 5 and x.shape[0] == 1 and x.shape[2] == 1:
+        return x[0, :, 0]
+    if x.ndim == 4 and x.shape[1] == 1:
+        return x[:, 0]
+    if x.ndim == 5 and x.shape[2] == 1:
+        return x[:, :, 0]
+    return x
 
 
 # ---------------------------------------------------------------------------
@@ -117,20 +188,19 @@ def parse_case_id(scene: str) -> int | None:
 def metric_direction(name: str) -> int | None:
     """+1 higher-is-better, -1 lower-is-better, None = not judged (counts/coverage)."""
     n = str(name).lower()
-    if any(k in n for k in ("_n", "count", "pixels", "points", "views", "n_scenes", "n_targets")):
+    if any(k in n for k in ("_n", "count", "pixels", "points", "views", "n_scenes", "n_targets",
+                            "cells", "weight", "_frac", "coverage", "valid_rate")):
         return None
     if "psnr" in n:
         return 1
-    for k in ("mae", "p95", "p90", "lpips", "floater", "absrel", "bad_rate", "err", "chamfer"):
+    for k in ("mae", "p95", "p90", "lpips", "floater", "absrel", "bad_rate", "chamfer"):
         if k in n:
             return -1
     return None
 
 
 def bootstrap_paired(diffs: list[Any], n_boot: int = 2000, seed: int = 777) -> dict[str, Any]:
-    arr = np.asarray([float(d) for d in diffs
-                      if d is not None and isinstance(d, (int, float)) and math.isfinite(float(d))],
-                     dtype=np.float64)
+    arr = np.asarray([float(d) for d in diffs if _finite(d)], dtype=np.float64)
     n = int(arr.size)
     if n == 0:
         return {"n": 0, "mean": None, "ci95": [None, None]}
@@ -145,8 +215,7 @@ def paired_stats(diffs: list[Any], direction: int | None, n_boot: int = 2000,
                  seed: int = 777) -> dict[str, Any]:
     """Raw cur-ref differences with bootstrap CI and direction-aware win/tie/loss."""
     base = bootstrap_paired(diffs, n_boot=n_boot, seed=seed)
-    vals = [float(d) for d in diffs
-            if d is not None and isinstance(d, (int, float)) and math.isfinite(float(d))]
+    vals = [float(d) for d in diffs if _finite(d)]
     eps = 1e-9
     if direction in (1, -1) and vals:
         wins = sum(1 for d in vals if (d > eps if direction > 0 else d < -eps))
@@ -162,7 +231,7 @@ def paired_domain(by_label: dict[str, list[dict]], metrics: list[str], ref_label
                   unit: str = "scene", key_field: str | None = None) -> dict[str, Any]:
     """Pair each non-reference label against ref on the same scene/identity keys."""
     labels = list(by_label)
-    if ref_label not in by_label or not labels:
+    if ref_label not in by_label or len(labels) < 2:
         return {}
     def key_of(r: dict) -> str:
         return str(r.get(key_field or unit, r.get("identity", r.get("scene"))))
@@ -178,8 +247,7 @@ def paired_domain(by_label: dict[str, list[dict]], metrics: list[str], ref_label
             diffs = []
             for k in common:
                 a, b = cur_rows[k].get(m), ref_rows[k].get(m)
-                if isinstance(a, (int, float)) and isinstance(b, (int, float)) \
-                        and math.isfinite(float(a)) and math.isfinite(float(b)):
+                if _finite(a) and _finite(b):
                     diffs.append(float(a) - float(b))
             ent[m] = paired_stats(diffs, metric_direction(m))
         out[f"{lab}-{ref_label}"] = ent
@@ -205,14 +273,15 @@ def common_coverage_metrics(err_ref: torch.Tensor, err_cur: torch.Tensor,
     own_ref = valid_any & (a_ref > thr)
     own_cur = valid_any & (a_cur > thr)
     common = own_ref & own_cur
+    n_valid = int(valid_any.sum().item())
     out: dict[str, Any] = {
-        "reliable_pixels": int(valid_any.sum().item()),
+        "reliable_pixels": n_valid,
         "common_pixels": int(common.sum().item()),
     }
     for name, own, err, a in (("ref", own_ref, e_ref, a_ref), ("cur", own_cur, e_cur, a_cur)):
         n = int(own.sum().item())
         out[name] = {
-            "coverage": (float(n) / float(valid_any.sum().item())) if int(valid_any.sum().item()) else None,
+            "coverage": (float(n) / float(n_valid)) if n_valid else None,
             "gap_pixels": int((valid_any & ~own).sum().item()),
             "mae": float(err[own].mean().item()) if n else None,
             "p95": float(torch.quantile(err[own], 0.95).item()) if n else None,
@@ -224,12 +293,13 @@ def common_coverage_metrics(err_ref: torch.Tensor, err_cur: torch.Tensor,
         out[name]["common_p95"] = float(torch.quantile(err[common], 0.95).item()) if nc else None
         out[name]["common_n"] = nc
         out[name]["alpha_mean_on_common"] = float(a[common].mean().item()) if nc else None
-    out["common_frac_of_reliable"] = (float(nc) / float(valid_any.sum().item())) if int(valid_any.sum().item()) else None
+    out["common_frac_of_reliable"] = (float(nc) / float(n_valid)) if n_valid else None
     return out
 
 
 def _accounting(planned: int, ok_keys: dict[str, set], failures: list[dict],
-                ref_label: str, labels: list[str]) -> dict[str, Any]:
+                ref_label: str, labels: list[str],
+                worst3_metrics: dict[str, list[dict]] | None = None) -> dict[str, Any]:
     """Per-domain planned / succeeded / failed / common-paired accounting."""
     per_label = {}
     for lab in labels:
@@ -242,6 +312,11 @@ def _accounting(planned: int, ok_keys: dict[str, set], failures: list[dict],
             if lab == ref_label:
                 continue
             common &= set(ok_keys.get(lab, set()))
+    common_pairs = {}
+    for lab in labels:
+        if lab == ref_label:
+            continue
+        common_pairs[lab] = len(set(ok_keys.get(ref_label, set())) & set(ok_keys.get(lab, set())))
     reasons = Counter()
     for f in failures:
         err = str(f.get("error", ""))
@@ -255,10 +330,36 @@ def _accounting(planned: int, ok_keys: dict[str, set], failures: list[dict],
         status = "failed"
     return {
         "status": status, "planned": int(planned), "labels": per_label,
-        "n_common_paired": len(common), "failure_reasons": dict(reasons),
+        "n_common_paired": len(common), "common_pairs": common_pairs,
+        "failure_reasons": dict(reasons),
         "failures": failures[:50], "worst3": failures[:3],
+        "worst3_metrics": worst3_metrics or {},
         "complete": status == "ok" and len(common) == planned,
     }
+
+
+def _metric_coverage(rows: list[dict], required: list[str], planned: int,
+                     label: str) -> dict[str, Any]:
+    """Count finite values per required metric across succeeded scenes (NaN = missing)."""
+    out = {}
+    for m in required:
+        n_fin = sum(1 for r in rows if _finite(r.get(m)))
+        out[m] = {"n_finite": n_fin, "n_planned": int(planned),
+                  "complete": n_fin >= int(planned) and int(planned) > 0}
+    return out
+
+
+def _worst3(rows: list[dict], metric: str, label: str) -> list[dict]:
+    """Three worst scenes by metric direction (separate from the exception list)."""
+    direction = metric_direction(metric)
+    if direction is None:
+        return []
+    vals = [(r.get(metric), r) for r in rows if _finite(r.get(metric))]
+    if not vals:
+        return []
+    vals.sort(key=lambda x: float(x[0]), reverse=(direction < 0))   # worst first
+    return [{"label": label, "scene": r.get("scene"), "metric": metric,
+             "value": float(v)} for v, r in vals[:3]]
 
 
 # ---------------------------------------------------------------------------
@@ -266,12 +367,26 @@ def _accounting(planned: int, ok_keys: dict[str, set], failures: list[dict],
 # ---------------------------------------------------------------------------
 
 def _low_alpha_stats(alpha: torch.Tensor) -> dict[str, float | None]:
+    """Low-alpha area and white-vs-black background difference.
+
+    For an unclamped white-background composite I_white - I_black = 1 - alpha,
+    so mean/p95 |1 - alpha| is the exact black/white background gap.
+    """
     if alpha.numel() == 0:
-        return {"alpha_mean": None, "alpha_lt_0.90": None, "alpha_lt_0.99": None}
+        return {"alpha_mean": None, "alpha_lt_0.90": None, "alpha_lt_0.99": None,
+                "bg_diff_mean": None, "bg_diff_p95": None}
     a = alpha.detach().float().reshape(-1)
-    return {"alpha_mean": float(a.mean()), "alpha_lt_0.90": float((a < 0.90).float().mean()),
+    gap = (1.0 - a).clamp(0.0, 1.0)
+    return {"alpha_mean": float(a.mean()),
+            "alpha_lt_0.90": float((a < 0.90).float().mean()),
             "alpha_lt_0.99": float((a < 0.99).float().mean()),
-            "bg_diff_mean": float((1.0 - a).clamp(0, 1).mean())}
+            "bg_diff_mean": float(gap.mean()),
+            "bg_diff_p95": float(torch.quantile(gap, 0.95))}
+
+
+def _to_u8(x: torch.Tensor) -> torch.Tensor:
+    """8-bit export quantization (round-half-even via torch.round) for PSNR/LPIPS alignment."""
+    return torch.round(x.detach().float().clamp(0.0, 1.0) * 255.0) / 255.0
 
 
 def _crop_metrics(pred: torch.Tensor, gt: torch.Tensor, rect: tuple[int, int, int, int],
@@ -282,8 +397,8 @@ def _crop_metrics(pred: torch.Tensor, gt: torch.Tensor, rect: tuple[int, int, in
     y0, y1 = max(0, y0), min(H, y1)
     if x1 <= x0 or y1 <= y0:
         return {"status": "empty_crop"}
-    p = pred[..., y0:y1, x0:x1].detach().float().clamp(0, 1)
-    g = gt[..., y0:y1, x0:x1].detach().float().clamp(0, 1)
+    p = _to_u8(pred[..., y0:y1, x0:x1])
+    g = _to_u8(gt[..., y0:y1, x0:x1])
     mse = (p - g).square().mean()
     rec = {"status": "ok", "psnr": M145._psnr_from_mse(mse),
            "mse": float(mse), "pixels": int((x1 - x0) * (y1 - y0))}
@@ -363,10 +478,11 @@ def _gaussian_expansion(g, c2w: torch.Tensor, fxfy: torch.Tensor, h: int, w: int
         return {"gaussian_scale_mean": None, "gaussian_scale_p50": None,
                 "gaussian_scale_p95": None, "opacity_mean": None,
                 "proj_sigma_px_p50": None, "proj_sigma_px_p95": None}
-    c2w_v = _unwrap_views(c2w)          # (V,4,4)
-    fxfy_v = fxfy[0] if fxfy.ndim == 3 else fxfy   # (V,4)
+    c2w_v = _unwrap_views(c2w)
+    fxfy_v = fxfy[0] if fxfy.ndim == 3 else fxfy
     scale = g.scale[0].detach().float().exp()
-    op = g.opacity[0].detach().float().sigmoid().mean(dim=(-1, -2)) if g.opacity.ndim >= 3 else g.opacity[0].detach().float()
+    op = (g.opacity[0].detach().float().sigmoid().mean(dim=(-1, -2))
+          if g.opacity.ndim >= 3 else g.opacity[0].detach().float())
     sigs = []
     xyz = g.xyz[0].detach().float()
     for v in range(int(c2w_v.shape[0])):
@@ -391,86 +507,90 @@ def _visible_contribution_stats(g, ed, al, target_c2w, target_fxfy, target_depth
                                 target_valid, sf: float, h: int, w: int,
                                 metas, region_masks: dict[str, torch.Tensor] | None = None,
                                 large_px: float = LARGE_RADIUS_PX) -> dict[str, Any]:
-    """Visible-contribution statistics with consistent batch-dim unwrapping.
+    """Compositing-weight contribution breakdown (P1-H).
 
-    Reports overall visible contribution, scale-weighted, large projected radius
-    (sigma > large_px) and off-plane (|d - D_gt| > tau) contributions, plus
-    wall / floor restricted contributions when region masks are supplied.
+    Per target view the gsplat tile compositing weight w_i = T_i * alpha_i is
+    accumulated into five classes (maps and per-gaussian sums):
+      all / front (d<D-tau) / in_tol (|d-D|<=tau) / off (|d-D|>tau) / large
+    (projected sigma_px > large_px). Shares use total compositing weight as the
+    denominator; wall/floor shares use the region-restricted pixel maps.
     """
-    empty = {"visible_contrib_frac": None, "visible_contrib_scale_mean": None,
-             "large_radius_contrib_frac": None, "off_plane_contrib_frac": None,
-             "wall_contrib_frac": None, "floor_contrib_frac": None,
-             "visible_contrib_pixels": 0}
+    none_rec = {"visible_contrib_frac": None, "visible_contrib_scale_mean": None,
+                "front_contrib_frac": None, "in_tol_contrib_frac": None,
+                "off_plane_contrib_frac": None, "large_radius_contrib_frac": None,
+                "total_compositing_weight": None, "visible_contrib_pixels": 0,
+                "regions": {}}
     if not metas or target_depth is None or target_valid is None:
-        return empty
+        return none_rec
     c2w = _unwrap_views(target_c2w)
     fxfy = target_fxfy[0] if target_fxfy.ndim == 3 else target_fxfy
-    d_gt = _unwrap_views(target_depth)
-    v_gt = _unwrap_views(target_valid)
-    if c2w is None or d_gt is None or v_gt is None:
-        return empty
+    d_gt = _squeeze_ch(target_depth)
+    v_gt = _squeeze_ch(target_valid)
+    if c2w is None or d_gt is None or v_gt is None or not hasattr(A4, "visible_contribution_breakdown_from_meta"):
+        return none_rec
     dev = g.xyz.device
     N = int(g.xyz.shape[1])
     scale_per = g.scale[0].detach().float().exp().max(dim=-1).values
     xyz = g.xyz[0].detach().float()
-    by_sum = torch.zeros(N, device=dev)
-    off_sum = torch.zeros(N, device=dev)
-    region_sum = {k: torch.zeros(N, device=dev) for k in ("wall", "floor")}
-    large_mask = torch.zeros(N, dtype=torch.bool, device=dev)
+    keys = ("all", "front", "in_tol", "off", "large")
+    by_sum = {k: torch.zeros(N, device=dev) for k in keys}
+    maps_sum = {k: torch.zeros((h, w), device=dev) for k in keys}
     any_pts = 0
     T = min(len(metas), int(d_gt.shape[0]))
     for t in range(T):
+        if metas[t] is None:
+            continue
         reliable = v_gt[t].bool()
         if not bool(reliable.any()):
             continue
         dirs = xyz - c2w[t, :3, 3].to(dev)[None, :]
         gd = dirs.norm(dim=-1)
-        Dmask = torch.where(reliable, d_gt[t], torch.full_like(d_gt[t], -1e6))
-        taumask = torch.where(reliable, A4.tau_from_depth(d_gt[t], sf),
-                              torch.full_like(d_gt[t], 0.01 * sf))
-        _, _, by = A4.visible_front_from_meta(metas[t], N, gd, Dmask, taumask, (h, w),
-                                              soft=True, return_by_gauss=True, pixel_mask=reliable)
-        if by is None:
-            continue
-        by_sum += by
+        Dmask = torch.where(reliable, d_gt[t].to(dev), torch.full_like(d_gt[t].to(dev), -1e6))
+        taumask = torch.where(reliable, A4.tau_from_depth(d_gt[t].to(dev), sf),
+                              torch.full_like(d_gt[t].to(dev), 0.01 * sf))
+        maps, by = A4.visible_contribution_breakdown_from_meta(
+            metas[t], N, gd, Dmask, taumask, (h, w), large_px=float(large_px),
+            pixel_mask=reliable)
+        for k in keys:
+            by_sum[k] += by[k]
+            maps_sum[k] += maps[k]
         any_pts += int(reliable.sum().item())
-        # Project gaussian centres to this target view for off-plane / region splits.
-        rel = xyz - c2w[t, :3, 3].to(dev)[None, :]
-        pc = rel @ c2w[t, :3, :3].to(dev)
-        z = pc[:, 2]
-        zs = z.clamp_min(1e-6)
-        fx, fy, cx, cy = [float(x) for x in fxfy[t, :4]]
-        ui = torch.round(fx * pc[:, 0] / zs + cx - 0.5).long()
-        vi = torch.round(fy * pc[:, 1] / zs + cy - 0.5).long()
-        inside = (z > 1e-6) & (ui >= 0) & (ui < w) & (vi >= 0) & (vi < h)
-        ic = vi.clamp(0, h - 1) * w + ui.clamp(0, w - 1)
-        D_at = d_gt[t].reshape(-1)[ic]
-        tau_at = taumask.reshape(-1)[ic]
-        off = inside & ((D_at <= 0) | ((gd - D_at).abs() > tau_at))
-        off_sum += torch.where(off, by, torch.zeros_like(by))
-        f = float(torch.sqrt(fxfy[t, :2].to(dev).float().prod()).clamp_min(1.0))
-        sig = f * scale_per / zs
-        large_mask |= inside & (sig > float(large_px)) & (by > 0)
-        for rn in ("wall", "floor"):
-            if region_masks and rn in region_masks:
-                rm = region_masks[rn].to(dev).bool()
-                if rm.ndim == 3:
-                    rm = rm[t] if t < rm.shape[0] else None
-                if rm is not None:
-                    sel = rm.reshape(-1)[ic] & inside
-                    region_sum[rn] += torch.where(sel, by, torch.zeros_like(by))
-    total = float(by_sum.sum().item())
+    total = float(maps_sum["all"].sum().item())
     if total <= 0:
-        return {**empty, "visible_contrib_pixels": any_pts}
-    out = {
-        "visible_contrib_frac": float((by_sum > 1e-6).float().mean()),
-        "visible_contrib_scale_mean": float((by_sum * scale_per).sum() / by_sum.sum()),
-        "large_radius_contrib_frac": float(by_sum[large_mask].sum() / by_sum.sum()),
-        "off_plane_contrib_frac": float(off_sum.sum() / by_sum.sum()),
-        "wall_contrib_frac": float(region_sum["wall"].sum() / by_sum.sum()),
-        "floor_contrib_frac": float(region_sum["floor"].sum() / by_sum.sum()),
+        return {**none_rec, "visible_contrib_pixels": any_pts}
+    out: dict[str, Any] = {
+        "visible_contrib_frac": float((by_sum["all"] > 1e-6).float().mean()),
+        "visible_contrib_scale_mean": float((by_sum["all"] * scale_per).sum() / by_sum["all"].sum()),
+        "front_contrib_frac": float(maps_sum["front"].sum() / total),
+        "in_tol_contrib_frac": float(maps_sum["in_tol"].sum() / total),
+        "off_plane_contrib_frac": float(maps_sum["off"].sum() / total),
+        "large_radius_contrib_frac": float(maps_sum["large"].sum() / total),
+        "total_compositing_weight": total,
         "visible_contrib_pixels": any_pts,
+        "regions": {},
     }
+    if region_masks:
+        for rn in ("wall", "floor"):
+            rm = region_masks.get(rn)
+            if rm is None:
+                continue
+            rm = rm.to(dev).bool()
+            if rm.ndim == 3:
+                rm = rm[:T].any(dim=0) if rm.shape[0] >= T else rm[0]
+            r_all = float(maps_sum["all"][rm].sum().item())
+            if r_all <= 0:
+                out["regions"][rn] = {"pixels_mask": int(rm.sum().item()), "all_weight": 0.0,
+                                      "frac_of_total": 0.0}
+                continue
+            out["regions"][rn] = {
+                "pixels_mask": int(rm.sum().item()),
+                "all_weight": r_all,
+                "frac_of_total": r_all / total,
+                "front_frac": float(maps_sum["front"][rm].sum() / r_all),
+                "in_tol_frac": float(maps_sum["in_tol"][rm].sum() / r_all),
+                "off_plane_frac": float(maps_sum["off"][rm].sum() / r_all),
+                "large_radius_frac": float(maps_sum["large"][rm].sum() / r_all),
+            }
     return out
 
 
@@ -541,6 +661,34 @@ def _region_depth_metrics(ed: torch.Tensor, al: torch.Tensor, Dn: torch.Tensor, 
     return out
 
 
+def _flatten_hypersim(r: dict[str, Any]) -> dict[str, Any]:
+    out = dict(r)
+    for k, v in (r.get("input_alpha") or {}).items():
+        out[f"input_alpha_{k}"] = v
+    for k, v in (r.get("target_alpha") or {}).items():
+        out[f"target_alpha_{k}"] = v
+    for k, v in (r.get("gaussian_expansion") or {}).items():
+        out[f"g_{k}"] = v
+    vc = r.get("visible_contribution") or {}
+    for k in ("visible_contrib_frac", "visible_contrib_scale_mean", "front_contrib_frac",
+              "in_tol_contrib_frac", "off_plane_contrib_frac", "large_radius_contrib_frac"):
+        out[f"vis_{k}"] = vc.get(k)
+    regs = vc.get("regions") or {}
+    for rn in ("wall", "floor"):
+        out[f"{rn}_contrib_frac"] = (regs.get(rn) or {}).get("frac_of_total")
+        out[f"{rn}_front_frac"] = (regs.get(rn) or {}).get("front_frac")
+        out[f"{rn}_large_frac"] = (regs.get(rn) or {}).get("large_radius_frac")
+    for reg in ("wall", "floor"):
+        rm = (r.get("depth_region_masks") or {}).get(reg) or {}
+        out[f"{reg}_status"] = rm.get("status")
+        out[f"{reg}_mae_m"] = rm.get("mae_m")
+        out[f"{reg}_p95_m"] = rm.get("p95_m")
+        out[f"{reg}_coverage_0.5"] = rm.get("coverage_0.5")
+        out[f"{reg}_coverage_0.9"] = rm.get("coverage_0.9")
+        out[f"{reg}_pixels"] = rm.get("pixels")
+    return out
+
+
 def evaluate_hypersim_a6(model, label: str, path: Path, cfg, device: torch.device, seed: int) -> dict[str, Any]:
     rng = np.random.default_rng(seed)
     sample = M144.load_window_sample(path, "hypersim", cfg, rng, num_inputs=10, num_targets=10,
@@ -554,8 +702,8 @@ def evaluate_hypersim_a6(model, label: str, path: Path, cfg, device: torch.devic
     input_fxfy = batch["input_fxfycxcy"].to(device)
     ed, al, metas = _alpha_map_for_cams(model, g, target_c2w, target_fxfy, h, w)
     ed_in, al_in, _ = _alpha_map_for_cams(model, g, input_c2w, input_fxfy, h, w)
-    Dn = batch["target_depth"][0].to(device) if "target_depth" in batch else None
-    V = batch["target_depth_valid"][0].to(device).bool() if "target_depth_valid" in batch else None
+    Dn = _squeeze_ch(batch["target_depth"].to(device)) if "target_depth" in batch else None
+    V = _squeeze_ch(batch["target_depth_valid"].to(device)).bool() if "target_depth_valid" in batch else None
     sf = float(batch["input_depth_scale_f"].reshape(-1)[0].item()) if "input_depth_scale_f" in batch else 1.0
     rec = {
         "scene": sample.get("scene_name"), "scene_path": str(path), "source": "hypersim", "label": label,
@@ -567,15 +715,15 @@ def evaluate_hypersim_a6(model, label: str, path: Path, cfg, device: torch.devic
     if Dn is not None and V is not None:
         err_m = (ed - Dn) / max(sf, 1e-12)
         valid_c = V.bool() & (al > 0.5)
+        n_valid = int(V.sum().item())
         rec.update({
             "tgt_mae_m": float(err_m[valid_c].abs().mean()) if bool(valid_c.any()) else None,
             "tgt_p95_m": float(torch.quantile(err_m[valid_c].abs(), 0.95)) if bool(valid_c.any()) else None,
-            # tgt_cov keeps the A5 full-image denominator; *_over_valid is the GT-valid one.
             "tgt_cov": float((al > 0.5).float().mean()),
-            "tgt_cov_over_valid": float(valid_c.sum().item()) / max(1, int(V.sum().item())),
+            "tgt_cov_over_valid": (float(valid_c.sum().item()) / n_valid) if n_valid else None,
             "tgt_floater": (float((((err_m.abs() > torch.clamp(0.1 * (Dn / sf), min=0.5)) & valid_c).float().sum()
                                    / valid_c.float().sum().clamp_min(1))) if bool(valid_c.any()) else None),
-            "n_target_valid": int(V.sum().item()), "n_target_covered": int(valid_c.sum().item()),
+            "n_target_valid": n_valid, "n_target_covered": int(valid_c.sum().item()),
         })
         rmasks = _load_region_masks_for_targets(path, [int(x) for x in sample.get("target_indices", [])], cfg, h, w)
         rec["depth_region_masks"] = _region_depth_metrics(ed, al, Dn, V, sf, rmasks)
@@ -588,7 +736,7 @@ def evaluate_hypersim_a6(model, label: str, path: Path, cfg, device: torch.devic
 def _ue_side_metrics(ed: torch.Tensor, al: torch.Tensor, Dn: torch.Tensor, V: torch.Tensor,
                      Fmask: torch.Tensor, c2w: torch.Tensor, metas, g, sf: float,
                      h: int, w: int) -> dict[str, Any]:
-    """Per-target UE metrics for one model (own coverage + F + tolerance-restricted F)."""
+    """Per-target UE metrics for one model (own coverage + old F + P1-H breakdown)."""
     N = int(g.xyz.shape[1])
     per_target = []
     for t in range(int(Dn.shape[0])):
@@ -611,8 +759,7 @@ def _ue_side_metrics(ed: torch.Tensor, al: torch.Tensor, Dn: torch.Tensor, V: to
                                                 soft=False, return_by_gauss=True)
         fv = Fm[reliable] if n_rel else torch.empty(0, device=g.xyz.device)
         av = Am[reliable] if n_rel else torch.empty(0, device=g.xyz.device)
-        in_tol = reliable & (err_mm.abs() <= tau_mm)
-        per_target.append({
+        row = {
             "target": t, "face_valid_pixels": n_rel,
             "coverage_0.5": cov05, "coverage_0.9": cov09,
             "gap_rate": (1.0 - cov05) if cov05 is not None else None,
@@ -623,9 +770,28 @@ def _ue_side_metrics(ed: torch.Tensor, al: torch.Tensor, Dn: torch.Tensor, V: to
             "F_frac_gt_0.05": float((fv > 0.05).float().mean()) if fv.numel() else None,
             "F_over_A": (float((fv[av > 0.5] / av[av > 0.5].clamp_min(1e-6)).mean())
                          if bool((av > 0.5).any()) else None),
-            "F_tol_mean": float(Fm[in_tol].mean()) if bool(in_tol.any()) else None,
-            "F_tol_pixels": int(in_tol.sum().item()),
-        })
+        }
+        # P1-H: compositing-weight breakdown on the reliable face mask.
+        if hasattr(A4, "visible_contribution_breakdown_from_meta") and n_rel:
+            maps, _ = A4.visible_contribution_breakdown_from_meta(
+                metas[t], N, gd, Dmask, taumask, (h, w), large_px=LARGE_RADIUS_PX,
+                pixel_mask=reliable)
+            tot = float(maps["all"].sum().item())
+            if tot > 0:
+                row.update({
+                    "all_weight": tot,
+                    "front_share": float(maps["front"].sum() / tot),
+                    "in_tol_frac": float(maps["in_tol"].sum() / tot),
+                    "off_plane_frac": float(maps["off"].sum() / tot),
+                    "large_radius_frac": float(maps["large"].sum() / tot),
+                })
+            else:
+                row.update({"all_weight": 0.0, "front_share": None, "in_tol_frac": None,
+                            "off_plane_frac": None, "large_radius_frac": None})
+        else:
+            row.update({"all_weight": None, "front_share": None, "in_tol_frac": None,
+                        "off_plane_frac": None, "large_radius_frac": None})
+        per_target.append(row)
     return per_target
 
 
@@ -640,9 +806,9 @@ def evaluate_ue_pair_a6(model_ref, model_cur, ref_label: str, cur_label: str,
                                      eval_mode=True, meta=meta)
     batch = M144.collate_a4(sample)
     h, w = int(model_ref.height), int(model_ref.width)
-    Dn = batch["target_depth"][0].to(device)
-    V = batch["target_depth_valid"][0].to(device).bool()
-    Fmask = batch["target_face_mask"][0].to(device).bool()
+    Dn = _squeeze_ch(batch["target_depth"][0].to(device))
+    V = _squeeze_ch(batch["target_depth_valid"][0].to(device)).bool()
+    Fmask = _squeeze_ch(batch["target_face_mask"][0].to(device)).bool()
     sf = float(batch["input_depth_scale_f"].reshape(-1)[0].item())
     tgt_c2w = batch["target_c2w"].to(device)
     tgt_fxfy = batch["target_fxfycxcy"].to(device)
@@ -668,33 +834,62 @@ def evaluate_ue_pair_a6(model_ref, model_cur, ref_label: str, cur_label: str,
         "labels": [ref_label, cur_label],
         "input_indices": [int(x) for x in sample.get("input_indices", [])],
         "target_indices": [int(x) for x in sample.get("target_indices", [])],
-        "per_target": {
-            "ref": out_side["ref"]["per_target"],
-            "cur": out_side["cur"]["per_target"],
-            "common": common_per_target,
-        },
+        "per_target": {"ref": out_side["ref"]["per_target"],
+                       "cur": out_side["cur"]["per_target"],
+                       "common": common_per_target},
     }
-    # Scene-level averages (all non-empty).
     for side in ("ref", "cur"):
         rec[f"{side}_scene"] = {
             k: _mean([t.get(k) for t in out_side[side]["per_target"]])
             for k in ("coverage_0.5", "coverage_0.9", "gap_rate", "mae_mm", "p95_mm",
-                      "F_mean", "F_frac_gt_0.05", "F_over_A", "F_tol_mean")
-        }
+                      "F_mean", "F_frac_gt_0.05", "F_over_A",
+                      "in_tol_frac", "off_plane_frac", "large_radius_frac", "front_share",
+                      "all_weight")}
+    cp_list = [t.get("common_pixels") for t in common_per_target]
     rec["common_scene"] = {
-        k: _mean([t.get(k) for t in common_per_target if isinstance(t.get(k), (int, float))])
-        for k in ("common_pixels", "common_frac_of_reliable")}
-    rec["common_scene"]["ref_common_mae"] = _mean([t["ref"]["common_mae"] for t in common_per_target])
-    rec["common_scene"]["ref_common_p95"] = _mean([t["ref"]["common_p95"] for t in common_per_target])
-    rec["common_scene"]["cur_common_mae"] = _mean([t["cur"]["common_mae"] for t in common_per_target])
-    rec["common_scene"]["cur_common_p95"] = _mean([t["cur"]["common_p95"] for t in common_per_target])
+        "common_pixels": _mean(cp_list),
+        "min_common_pixels": (min(float(x) for x in cp_list if _finite(x))
+                              if any(_finite(x) for x in cp_list) else None),
+        "all_targets_common": all(_finite(x) and float(x) > 0 for x in cp_list),
+        "common_frac_of_reliable": _mean([t.get("common_frac_of_reliable") for t in common_per_target]),
+        "ref_common_mae": _mean([t["ref"]["common_mae"] for t in common_per_target]),
+        "ref_common_p95": _mean([t["ref"]["common_p95"] for t in common_per_target]),
+        "cur_common_mae": _mean([t["cur"]["common_mae"] for t in common_per_target]),
+        "cur_common_p95": _mean([t["cur"]["common_p95"] for t in common_per_target]),
+    }
     return rec
 
 
-def evaluate_scannetpp_a6(model, label: str, path: Path, cfg, device: torch.device, seed: int) -> dict[str, Any]:
+def _pick_scannetpp_window(frames: list[dict], rng: np.random.Generator,
+                           span_range: tuple[int, int] = SCAN_SHORT_SPAN,
+                           n_in: int = 10, n_tgt: int = 10) -> tuple[list[int], list[int], int]:
+    """ScanNet++ eval window: contiguous span (converted-frame interval) + 10+10 disjoint."""
+    n = len(frames)
+    low = min(int(span_range[0]), n - 1)
+    high = min(int(span_range[1]), n - 1)
+    if high < low:
+        raise ValueError(f"scene too short for span {span_range}: n={n}")
+    span = int(rng.integers(low, high + 1))
+    start = int(rng.integers(0, max(1, n - span)))
+    window = list(range(start, start + span + 1))
+    good = [i for i in window if frames[i].get("depth_path")]
+    if len(good) < n_in + n_tgt:
+        raise ValueError(f"ScanNet++ window span={span} has {len(good)} depth frames < {n_in + n_tgt}")
+    perm = rng.permutation(len(good))
+    ins = sorted(int(good[perm[k]]) for k in range(n_in))
+    tgt = sorted(int(good[perm[k]]) for k in range(n_in, n_in + n_tgt))
+    return ins, tgt, span
+
+
+def evaluate_scannetpp_a6(model, label: str, path: Path, cfg, device: torch.device, seed: int,
+                          window_kind: str = "short") -> dict[str, Any]:
     rng = np.random.default_rng(seed)
+    obj = json.loads(Path(path).read_text(encoding="utf-8"))
+    span_range = SCAN_SHORT_SPAN if window_kind == "short" else SCAN_LONG_SPAN
+    in_idx, tg_idx, span = _pick_scannetpp_window(obj.get("frames") or [], rng, span_range)
     sample = M144.load_window_sample(path, "scannetpp", cfg, rng, num_inputs=10, num_targets=10,
-                                     load_target_images=True, load_regions=False, eval_mode=True)
+                                     load_target_images=True, load_regions=False, eval_mode=True,
+                                     index_override=(in_idx, tg_idx))
     batch = M144.collate_a4(sample)
     g, cams = _forward_batch(model, batch, device)
     h, w = int(model.height), int(model.width)
@@ -703,56 +898,83 @@ def evaluate_scannetpp_a6(model, label: str, path: Path, cfg, device: torch.devi
     ed, al, metas = _alpha_map_for_cams(model, g, target_c2w, target_fxfy, h, w)
     ed_in, al_in, _ = _alpha_map_for_cams(model, g, batch["input_c2w"].to(device),
                                           batch["input_fxfycxcy"].to(device), h, w)
-    Dn = batch["target_depth"][0].to(device)
-    V = batch["target_depth_valid"][0].to(device).bool()
+    Dn = _squeeze_ch(batch["target_depth"].to(device))
+    V = _squeeze_ch(batch["target_depth_valid"].to(device)).bool()
+    inp_d = _squeeze_ch(batch["input_depth"].to(device))
+    inp_v = _squeeze_ch(batch["input_depth_valid"].to(device)).bool()
     sf = float(batch["input_depth_scale_f"].reshape(-1)[0].item())
     err_m = (ed - Dn) / max(sf, 1e-12)
     valid_c = V & (al > 0.5)
-    rec = {
-        "scene": sample.get("scene_name"), "scene_path": str(path), "source": "scannetpp", "label": label,
-        "input_indices": [int(x) for x in sample.get("input_indices", [])],
-        "target_indices": [int(x) for x in sample.get("target_indices", [])],
+    n_valid = int(V.sum().item())
+    coverage_05 = float((al[V] > 0.5).float().mean()) if n_valid else None
+    coverage_09 = float((al[V] > 0.9).float().mean()) if n_valid else None
+    rec: dict[str, Any] = {
+        "scene": sample.get("scene_name"), "scene_path": str(path), "source": "scannetpp",
+        "label": label, "window_kind": window_kind, "span": int(span),
+        "input_indices": [int(x) for x in in_idx], "target_indices": [int(x) for x in tg_idx],
         "scale_f": sf,
         "input_alpha": _low_alpha_stats(al_in), "target_alpha": _low_alpha_stats(al),
-        "tgt_mae_m": float(err_m[valid_c].abs().mean()) if bool(valid_c.any()) else None,
-        "tgt_p95_m": float(torch.quantile(err_m[valid_c].abs(), 0.95)) if bool(valid_c.any()) else None,
+        "tgt_depth_mae_m": float(err_m[V].abs().mean()) if n_valid else None,
+        "tgt_depth_p95_m": float(torch.quantile(err_m[V].abs(), 0.95)) if n_valid else None,
+        "tgt_mae_covered_m": float(err_m[valid_c].abs().mean()) if bool(valid_c.any()) else None,
         "tgt_cov": float((al > 0.5).float().mean()),
-        "tgt_cov_over_valid": float(valid_c.sum().item()) / max(1, int(V.sum().item())),
-        "valid_rate": float(V.float().mean()),
+        "tgt_cov_over_valid": (float(valid_c.sum().item()) / n_valid) if n_valid else None,
+        "valid_rate": float(V.float().mean()) if V.numel() else None,
+        "coverage_0.5": coverage_05, "coverage_0.9": coverage_09,
         "floater": (float((((err_m.abs() > torch.clamp(0.1 * (Dn / sf), min=0.5)) & valid_c).float().sum()
                            / valid_c.float().sum().clamp_min(1))) if bool(valid_c.any()) else None),
-        "n_target_valid": int(V.sum().item()),
+        "n_target_valid": n_valid,
         "gaussian_expansion": _gaussian_expansion(g, target_c2w, target_fxfy, h, w),
     }
-    # Input-distance geometry (C, stride-downsampled ray distance) and expected depth /
-    # bidirectional visible Chamfer on the 10 held-out targets.
+    # Input distance (C) in metres (stride-downsampled ray distance, same cells as training).
     stride = int(getattr(model.appearance_expert, "gaussian_stride", 1) or 1)
     gh, gw = h // stride, w // stride
-    try:
-        dist = A4.recover_dist_map(g.xyz, cams.pred_i_c2w, gh, gw)
-        in_d = batch["input_depth"].to(device)
-        in_v = batch["input_depth_valid"].to(device).bool()
-        gt_d = A4.downsample_cells(in_d, stride)
-        gt_v = A4.downsample_cells(in_v, stride)
-        ok = gt_v & torch.isfinite(gt_d) & (gt_d > 0) & (gt_d < 0.95 * float(model.max_dist))
-        err_in = (dist - gt_d).abs() / float(model.max_dist)
-        loss_in, _, _ = A4._weighted_view_mean(err_in.reshape(-1, gh, gw), ok.float().reshape(-1, gh, gw))
-        rec["input_distance_raw"] = float(loss_in.detach().item())
-        rec["n_input_valid"] = int(ok.sum().item())
-        rec["target_depth_raw"] = float(err_m[valid_c].abs().mean().item()) if bool(valid_c.any()) else None
-        al_valid = al[0] if al.ndim == 4 else al
-        ch = M156.A5.visible_chamfer_terms(
-            ed, al_valid, Dn, V, cams.pred_t_c2w[0], cams.pred_t_fxfycxcy[0],
-            float(model.max_dist), 0.05, 24, 0.20, 0.001)
-        rec["chamfer_p_to_gt_raw"] = float(ch["pred_to_gt"].detach().item())
-        rec["chamfer_gt_to_p_raw"] = float(ch["gt_to_pred"].detach().item())
-        rec["chamfer_views"] = int(ch["valid_views"])
-    except Exception as exc:  # geometry is diagnostic here, never hide the failure
-        rec["geometry_error"] = f"{type(exc).__name__}: {exc}"
+    dist = A4.recover_dist_map(g.xyz, cams.pred_i_c2w, gh, gw)
+    if dist.ndim == 4 and dist.shape[0] == 1:
+        dist = dist[0]
+    gt = A4.downsample_cells(inp_d, stride)
+    vv = A4.downsample_cells(inp_v, stride)
+    ok = vv & torch.isfinite(gt) & (gt > 0) & (gt < 0.95 * float(model.max_dist))
+    err_in_m = (dist - gt).abs() / max(sf, 1e-12)
+    rec["in_dist_mae_m"] = float(err_in_m[ok].mean()) if bool(ok.any()) else None
+    rec["in_dist_p95_m"] = float(torch.quantile(err_in_m[ok], 0.95)) if bool(ok.any()) else None
+    rec["in_dist_valid_cells"] = int(ok.sum().item())
+    # Bidirectional visible Chamfer on the 10 held-out targets (must exist, no swallowing).
+    al_v = al[0] if al.ndim == 4 else al
+    ch = M156.A5.visible_chamfer_terms(ed, al_v, Dn, V, cams.pred_t_c2w[0], cams.pred_t_fxfycxcy[0],
+                                       float(model.max_dist), 0.05, 24, 0.20, 0.001)
+    rec["chamfer_p_to_gt"] = float(ch["pred_to_gt"].detach().item())
+    rec["chamfer_gt_to_p"] = float(ch["gt_to_pred"].detach().item())
+    rec["chamfer_views"] = int(ch["valid_views"])
+    rec["chamfer_gt_points"] = int(ch.get("gt_points", ch.get("valid_points")) or 0)
+    rec["chamfer_pred_points"] = int(ch.get("pred_points", ch.get("valid_points")) or 0)
+    # Visibility distribution for the held-out targets.
+    vis = M156.compute_gt_visibility(
+        Dn.unsqueeze(0), V.unsqueeze(0), inp_d.unsqueeze(0), inp_v.unsqueeze(0),
+        target_c2w, target_fxfy, batch["input_c2w"].to(device), batch["input_fxfycxcy"].to(device),
+        sf, float(model.max_dist))
+    code = vis["code"]
+    rec["vis_multi_frac"] = float((code == 0).float().mean())
+    rec["vis_single_frac"] = float((code == 1).float().mean())
+    rec["vis_occluded_frac"] = float((code == 2).float().mean())
+    rec["vis_unknown_frac"] = float((code >= 3).float().mean())
     rec.update(M145._render_quality(model, g, batch, device))
     rec["visible_contribution"] = _visible_contribution_stats(
         g, ed, al, target_c2w, target_fxfy, Dn, V, sf, h, w, metas)
+    # Fail the scene if required geometry is missing (strict accounting catches it).
+    bad = [k for k in ("in_dist_mae_m", "tgt_depth_mae_m", "tgt_cov_over_valid",
+                       "chamfer_p_to_gt", "chamfer_gt_to_p")
+           if not _finite(rec.get(k))]
+    if rec["chamfer_views"] <= 0 or rec["chamfer_gt_points"] <= 0:
+        bad.append("chamfer_views/points")
+    if bad:
+        raise RuntimeError(f"ScanNet++ geometry metrics missing: {bad}")
     return rec
+
+
+def midpoint_intrinsics_704(intr_768: torch.Tensor) -> torch.Tensor:
+    """Convert 768-space input intrinsics to the 704x704 midpoint rendering space."""
+    return intr_768.float() * (float(HISI_FULL_RES) / float(HISI_INPUT_RES))
 
 
 def _midpoint_cameras(c2w: torch.Tensor, intr: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -774,11 +996,6 @@ def _midpoint_cameras(c2w: torch.Tensor, intr: torch.Tensor) -> tuple[torch.Tens
     return torch.stack(outs_c, 0), torch.stack(outs_i, 0)
 
 
-def midpoint_intrinsics_704(intr_768: torch.Tensor) -> torch.Tensor:
-    """Convert 768-space input intrinsics to the 704x704 midpoint rendering space."""
-    return intr_768.float() * (float(HISI_FULL_RES) / float(HISI_INPUT_RES))
-
-
 def _load_roi_json(path: str) -> dict[str, dict[str, tuple[int, int, int, int]]]:
     if not path:
         return {}
@@ -787,6 +1004,12 @@ def _load_roi_json(path: str) -> dict[str, dict[str, tuple[int, int, int, int]]]
     for case, ent in obj.items():
         out[str(case)] = {k: tuple(int(x) for x in v) for k, v in ent.items()}
     return out
+
+
+def _save_rgb(path: Path, arr: torch.Tensor) -> None:
+    from PIL import Image
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray((arr.detach().float().clamp(0, 1).permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8)).save(path)
 
 
 def evaluate_hisilicon_a6(model, label: str, hisi_root: str, hisi_cases: str, cfg,
@@ -800,6 +1023,7 @@ def evaluate_hisilicon_a6(model, label: str, hisi_root: str, hisi_cases: str, cf
     tasks = list(m140.iter_tasks("hisilicon", targs, {"windows": {}}))
     rows = []
     case25 = None
+    blind_key: dict[str, Any] = {}
     for ti, task in enumerate(tasks, 1):
         cid = parse_case_id(task["scene"])
         inp, tgt, scale, gt_img = m140.build_scene_res(
@@ -812,16 +1036,24 @@ def evaluate_hisilicon_a6(model, label: str, hisi_root: str, hisi_cases: str, cf
                                    batch["target_fxfycxcy"].to(device), HISI_FULL_RES, HISI_FULL_RES)
         ed, al, _ = _alpha_map_for_cams(model, g, batch["target_c2w"].to(device),
                                         batch["target_fxfycxcy"].to(device), HISI_FULL_RES, HISI_FULL_RES)
-        psnr_grp = M145._psnr_group(r[0], gt_img)
-        psnr_va = M145._psnr_viewavg(r[0], gt_img)
-        lp = None if os.environ.get("A6_EVAL_NO_LPIPS", "0") == "1" else M145.scaled_lpips(gt_img, r[0], device)
+        # Input-view alpha is distinct from rendered target alpha; input K is
+        # in 768 space while the 704 output render uses the scaled intrinsics.
+        in_k704 = batch["input_fxfycxcy"].to(device) * (float(HISI_FULL_RES) / float(HISI_INPUT_RES))
+        _, al_in, _ = _alpha_map_for_cams(model, g, batch["input_c2w"].to(device),
+                                          in_k704, HISI_FULL_RES, HISI_FULL_RES)
+        # 8-bit aligned PSNR/LPIPS for BOTH sides (P1-J).
+        r8 = _to_u8(r[0])
+        gt8 = _to_u8(gt_img)
+        psnr_grp = M145._psnr_group(r8, gt8)
+        psnr_va = M145._psnr_viewavg(r8, gt8)
+        lp = None if os.environ.get("A6_EVAL_NO_LPIPS", "0") == "1" else M145.scaled_lpips(gt8, r8, device)
         rec = {
             "scene": task["scene"], "case_id": cid, "task": task["task"], "label": label,
             "input_indices": list(task["in_idx"]), "target_indices": list(task["out_idx"]),
             "self_psnr": psnr_va, "self_psnr_group": psnr_grp, "self_lpips": lp,
-            "input_alpha": _low_alpha_stats(al), "alpha": _low_alpha_stats(al),
+            "quantization": "uint8_round",
+            "input_alpha": _low_alpha_stats(al_in), "alpha": _low_alpha_stats(al),
         }
-        # 9 midpoints between the 10 input cameras, rendered at 704: K must be in 704 space.
         mid_c, mid_i = _midpoint_cameras(batch["input_c2w"][0], batch["input_fxfycxcy"][0])
         mid_i_704 = midpoint_intrinsics_704(mid_i)
         _, al_mid, _ = _alpha_map_for_cams(model, g, mid_c[None].to(device), mid_i_704[None].to(device),
@@ -841,95 +1073,57 @@ def evaluate_hisilicon_a6(model, label: str, hisi_root: str, hisi_cases: str, cf
                                              {"status": "missing_roi", "roi": name})
             case25 = {"scene": task["scene"], "case_id": 25, "label": label,
                       "input_alpha": rec["input_alpha"], "midpoint_alpha": rec["midpoint_alpha"],
-                      "crops": rec["case25_crops"],
+                      "crops": rec["case25_crops"], "n_inputs": rec["n_inputs"],
                       "n_midpoints": rec["n_midpoints"]}
             if save_dir is not None:
-                try:
-                    from PIL import Image
-                    save_dir.mkdir(parents=True, exist_ok=True)
-                    for nm, arr in (("gt0", gt0), ("pred0", pred0)):
-                        Image.fromarray((arr.detach().float().clamp(0, 1).permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8)).save(
-                            save_dir / f"case25_{label}_{nm}.png")
-                except Exception as exc:
-                    rec["visual_save_error"] = f"{type(exc).__name__}: {exc}"
+                save_dir.mkdir(parents=True, exist_ok=True)
+                _save_rgb(save_dir / f"case25_{label}_gt0.png", gt0)
+                _save_rgb(save_dir / f"case25_{label}_pred0.png", pred0)
+                for name in CASE25_REQUIRED:
+                    rect = rects.get(name)
+                    if rect is None:
+                        continue
+                    x0, y0, x1, y1 = rect
+                    tag = hashlib_code(label, cid, name, 777)
+                    _save_rgb(save_dir / "blind" / f"{cid}_{name}_{tag}_pred.png", pred0[:, y0:y1, x0:x1])
+                    _save_rgb(save_dir / "blind" / f"{cid}_{name}_{tag}_gt.png", gt0[:, y0:y1, x0:x1])
+                    blind_key[f"{cid}_{name}"] = {"tag": tag, "label": label}
         if cid in (11, 16):
             key = f"case{cid}"
             rois = roi_map.get(key, {})
             if rois:
                 rec["hand_rois"] = {name: _crop_metrics(r[0, 0], gt_img[0], rect, al[0])
                                     for name, rect in rois.items()}
+                if save_dir is not None:
+                    for name, rect in rois.items():
+                        x0, y0, x1, y1 = rect
+                        tag = hashlib_code(label, cid, name, 777)
+                        _save_rgb(save_dir / "blind" / f"{cid}_{name}_{tag}_pred.png",
+                                  r[0, 0][:, y0:y1, x0:x1])
+                        _save_rgb(save_dir / "blind" / f"{cid}_{name}_{tag}_gt.png",
+                                  gt_img[0][:, y0:y1, x0:x1])
+                        blind_key[f"{cid}_{name}"] = {"tag": tag, "label": label}
             else:
                 rec["hand_rois"] = {"status": "missing_rectangles",
                                     "reason": f"未提供 {key} 固定手部 ROI JSON"}
             if save_dir is not None:
-                try:
-                    from PIL import Image
-                    save_dir.mkdir(parents=True, exist_ok=True)
-                    Image.fromarray((r[0, 0].detach().float().clamp(0, 1).permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8)).save(
-                        save_dir / f"{task['scene']}_{label}_pred0.png")
-                except Exception as exc:
-                    rec["visual_save_error"] = f"{type(exc).__name__}: {exc}"
+                save_dir.mkdir(parents=True, exist_ok=True)
+                _save_rgb(save_dir / f"{task['scene']}_{label}_pred0.png", r[0, 0])
         rows.append(rec)
         log(f"  [{ti}/{len(tasks)}] {task['scene']} (id={cid}) {label} self_psnr={psnr_grp:.3f} lpips={lp}")
+    if save_dir is not None and blind_key:
+        _write_json(save_dir / "blind_key.json", blind_key)
     return {"label": label, "rows": rows, "case25": case25}
 
 
-def _flatten_hypersim(r: dict[str, Any]) -> dict[str, Any]:
-    out = dict(r)
-    for k, v in (r.get("input_alpha") or {}).items():
-        out[f"input_alpha_{k}"] = v
-    for k, v in (r.get("target_alpha") or {}).items():
-        out[f"target_alpha_{k}"] = v
-    for k, v in (r.get("gaussian_expansion") or {}).items():
-        out[f"g_{k}"] = v
-    for k, v in (r.get("visible_contribution") or {}).items():
-        out[f"vis_{k}"] = v
-    for reg in ("wall", "floor"):
-        rm = (r.get("depth_region_masks") or {}).get(reg) or {}
-        out[f"{reg}_status"] = rm.get("status")
-        out[f"{reg}_mae_m"] = rm.get("mae_m")
-        out[f"{reg}_p95_m"] = rm.get("p95_m")
-        out[f"{reg}_coverage_0.5"] = rm.get("coverage_0.5")
-        out[f"{reg}_coverage_0.9"] = rm.get("coverage_0.9")
-        out[f"{reg}_pixels"] = rm.get("pixels")
-    return out
+def hashlib_code(label: str, cid: int, roi: str, seed: int) -> str:
+    import hashlib
+    return hashlib.sha1(f"{label}|{cid}|{roi}|{seed}".encode("utf-8")).hexdigest()[:8]
 
 
-HYPER_METRICS = [
-    "self_psnr", "heldout_psnr", "self_lpips", "heldout_lpips",
-    "tgt_mae_m", "tgt_p95_m", "tgt_cov", "tgt_cov_over_valid", "tgt_floater",
-    "g_gaussian_scale_mean", "g_opacity_mean", "g_proj_sigma_px_p95",
-    "vis_visible_contrib_frac", "vis_visible_contrib_scale_mean",
-    "vis_large_radius_contrib_frac", "vis_off_plane_contrib_frac",
-    "vis_wall_contrib_frac", "vis_floor_contrib_frac",
-    "input_alpha_alpha_lt_0.90", "input_alpha_alpha_lt_0.99",
-    "target_alpha_alpha_lt_0.90", "target_alpha_alpha_lt_0.99",
-    "wall_mae_m", "floor_mae_m", "wall_coverage_0.5", "floor_coverage_0.5",
-]
-SCANNET_METRICS = [
-    "self_psnr", "heldout_psnr", "self_lpips", "heldout_lpips",
-    "tgt_mae_m", "tgt_p95_m", "tgt_cov", "tgt_cov_over_valid", "valid_rate",
-    "floater", "input_distance_raw", "target_depth_raw", "chamfer_p_to_gt_raw",
-    "chamfer_gt_to_p_raw", "chamfer_gt_points", "chamfer_pred_points",
-    "input_alpha_alpha_lt_0.90", "target_alpha_alpha_lt_0.90",
-]
-DL3DV_METRICS = ["self_psnr", "heldout_psnr", "self_lpips", "heldout_lpips",
-                 "coverage_holdout", "cons_absrel", "cons_p90", "cons_n"]
-WILD_METRICS = ["in_mae_m", "in_p95_m", "in_absrel", "valid_frac", "pred_valid_frac"]
-UE_METRICS = ["coverage_0.5", "coverage_0.9", "gap_rate", "mae_mm", "p95_mm",
-              "F_mean", "F_frac_gt_0.05", "F_over_A", "F_tol_mean"]
-HISI_METRICS = ["self_psnr", "self_psnr_group", "self_lpips",
-                "input_alpha_alpha_lt_0.90", "input_alpha_alpha_lt_0.99",
-                "midpoint_alpha_alpha_lt_0.90", "midpoint_alpha_alpha_lt_0.99"]
-REQUIRED_METRICS = {
-    "hypersim": ["self_psnr", "heldout_psnr", "tgt_mae_m", "tgt_cov_over_valid"],
-    "scannetpp": ["self_psnr", "heldout_psnr", "tgt_mae_m"],
-    "dl3dv": ["self_psnr", "heldout_psnr"],
-    "wildrgbd_original": ["in_mae_m"],
-    "ue": ["coverage_0.5", "mae_mm"],
-    "hisilicon": ["self_psnr"],
-}
-
+# ---------------------------------------------------------------------------
+# Evaluation aggregation helpers
+# ---------------------------------------------------------------------------
 
 def _mean_metrics(rows: list[dict], metrics: list[str]) -> dict[str, float | None]:
     return {m: _mean([r.get(m) for r in rows]) for m in metrics}
@@ -957,11 +1151,48 @@ def _hisi_flatten(r: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def validate_hisilicon_rows(rows_by_label: dict[str, list[dict]], labels: list[str],
+                            hisi_cases: str) -> list[str]:
+    """Required Hisilicon gates (P1-J): 34 ids, 10/9, case25 4 ROIs, case11/16 hands."""
+    issues: list[str] = []
+    ref_rows = rows_by_label.get(labels[0], []) if labels else []
+    ids = sorted({int(r["case_id"]) for r in ref_rows if r.get("case_id") is not None})
+    if not hisi_cases and len(ids) != 34:
+        issues.append(f"hisilicon: 唯一 case id={len(ids)}，应为 34")
+    for lab in labels:
+        for r in rows_by_label.get(lab, []):
+            if int(r.get("n_inputs", -1)) != 10:
+                issues.append(f"hisilicon {lab} {r.get('scene')}: n_inputs={r.get('n_inputs')} != 10")
+            if int(r.get("n_midpoints", -1)) != 9:
+                issues.append(f"hisilicon {lab} {r.get('scene')}: n_midpoints={r.get('n_midpoints')} != 9")
+            if not _finite(r.get("self_lpips")):
+                issues.append(f"hisilicon {lab} {r.get('scene')}: self_lpips 缺失（未验证）")
+    for lab in labels:
+        rows = rows_by_label.get(lab, [])
+        c25 = [r for r in rows if r.get("case_id") == 25]
+        if not c25:
+            issues.append(f"hisilicon {lab}: 缺 case25")
+        else:
+            crops = c25[0].get("case25_crops") or {}
+            for name in CASE25_REQUIRED:
+                if (crops.get(name) or {}).get("status") != "ok":
+                    issues.append(f"hisilicon {lab}: case25 ROI {name} 缺失/未命中")
+        for cid in (11, 16):
+            rows_c = [r for r in rows if r.get("case_id") == cid]
+            if not rows_c:
+                issues.append(f"hisilicon {lab}: 缺 case{cid}")
+                continue
+            hr = rows_c[0].get("hand_rois") or {}
+            ok = any(isinstance(v, dict) and v.get("status") == "ok" for v in hr.values())
+            if not ok:
+                issues.append(f"hisilicon {lab}: case{cid} 手部 ROI 缺失（需 --roi-json）")
+    return issues
 def _write_summary(out: Path, summary: dict[str, Any]) -> None:
     lines = ["# E6-2-A6 evaluation summary", "",
              f"- status: {summary.get('status')}",
              f"- split: {summary.get('split')}  reference_label: {summary.get('reference_label')}",
-             f"- background: {summary.get('background')}  metrics_weighted: False", ""]
+             f"- background: {summary.get('background')}  metrics_weighted: False  quantization: uint8",
+             f"- issues: {len(summary.get('issues') or [])}", ""]
     for dom, ent in summary.get("domains", {}).items():
         acc = ent.get("accounting") or {}
         lines.append(f"## {dom}")
@@ -970,9 +1201,11 @@ def _write_summary(out: Path, summary: dict[str, Any]) -> None:
                      f"failure_reasons={acc.get('failure_reasons')}")
         if ent.get("status") == "not_enabled":
             lines.append(f"- reason: {ent.get('reason')}")
+        if ent.get("validation_issues"):
+            lines.append(f"- validation_issues: {ent['validation_issues'][:5]}")
         labels = ent.get("labels") or {}
         if labels:
-            keys = list(next(iter(labels.values())).keys()) if labels else []
+            keys = list(next(iter(labels.values())).keys())
             lines.append("")
             lines.append("| metric | " + " | ".join(labels.keys()) + " |")
             lines.append("|---|" + "---|" * len(labels))
@@ -981,7 +1214,9 @@ def _write_summary(out: Path, summary: dict[str, Any]) -> None:
                     "None" if labels[l].get(k) is None else f"{labels[l].get(k):.4f}" for l in labels) + " |")
         if acc.get("worst3"):
             lines.append("")
-            lines.append("worst3: " + json.dumps(acc["worst3"], ensure_ascii=False))
+            lines.append("worst3_failures: " + json.dumps(acc["worst3"], ensure_ascii=False))
+        if acc.get("worst3_metrics"):
+            lines.append("worst3_metrics: " + json.dumps(acc["worst3_metrics"], ensure_ascii=False)[:1500])
         lines.append("")
     md = "\n".join(lines) + "\n"
     tmp = out.with_name(out.name + ".part")
@@ -989,12 +1224,14 @@ def _write_summary(out: Path, summary: dict[str, Any]) -> None:
     os.replace(tmp, out)
 
 
-def _domain_result(dom: str, planned: int, ok_keys: dict[str, set], failures: list[dict],
-                   ref_label: str, labels: list[str], extra: dict[str, Any]) -> dict[str, Any]:
-    acc = _accounting(planned, ok_keys, failures, ref_label, labels)
-    ent = {"status": acc["status"], "planned": planned, "accounting": acc}
-    ent.update(extra)
-    return ent
+def _get_identity(ue_id_map: Any, path: Path) -> str | None:
+    if isinstance(ue_id_map, dict):
+        ent = ue_id_map.get(str(path)) or ue_id_map.get(str(Path(path).resolve()))
+        if isinstance(ent, str):
+            return ent
+        if isinstance(ent, dict):
+            return ent.get("identity")
+    return None
 
 
 def main() -> int:
@@ -1039,14 +1276,15 @@ def main() -> int:
         domains.append("hisilicon")
     t0 = time.time()
     summary: dict[str, Any] = {
-        "format": "E6-2-A6-eval-v2", "status": "running", "metrics_weighted": False,
-        "background": "white", "split": a.split, "reference_label": ref_label,
+        "format": "E6-2-A6-eval-v3", "status": "running", "metrics_weighted": False,
+        "background": "white", "quantization": "uint8_round", "split": a.split,
+        "reference_label": ref_label,
         "ckpts": {l: {"path": str(p), "sha256": A4.sha256_file(p)} for l, p in ckpts.items()},
         "manifest": str(manifest_path), "manifest_sha256": A4.sha256_file(manifest_path),
-        "domains": {},
+        "domains": {}, "issues": [],
     }
+    issues: list[str] = []
     seed_base = 777
-    strict_problems: list[str] = []
 
     def load_model(lab: str):
         return M145.load_ckpt_model(lab, ckpts[lab], cfg, Model, device)
@@ -1065,25 +1303,26 @@ def main() -> int:
                 paths = paths[:a.limit]
             if not paths:
                 summary["domains"][dom] = {"status": "missing", "reason": f"{key} 验证清单为空"}
-                strict_problems.append(f"ue:{key} 清单为空")
+                issues.append(f"ue: {key} 清单为空")
+                continue
+            if len(labels) < 2:
+                acc = _accounting(len(paths), {l: set() for l in labels}, [], ref_label, labels)
+                summary["domains"][dom] = {
+                    "status": "missing_reference", "planned": len(paths), "accounting": acc,
+                    "reason": "UE 配对至少需要 2 个 --ckpt（参照 + 候选）；缺参照不得通过"}
+                issues.append("ue: 缺参照模型（至少需要 2 个 --ckpt）")
                 continue
             ue_id_map = manifest.get("ue_identity") or (manifest.get("scene_meta") or {})
             ref_model, _ = load_model(ref_label)
-            label_rows: dict[str, list[dict]] = {ref_label: []}
-            ok_keys: dict[str, set] = {ref_label: set()}
+            ok_keys = {lab: set() for lab in labels}
             failures: list[dict] = []
+            rows_by_label: dict[str, list[dict]] = {lab: [] for lab in labels}
+            ref_rows_for: dict[str, list[dict]] = {}
             for lab in labels[1:]:
                 cur_model, _ = load_model(lab)
-                ok_keys[lab] = set()
-                label_rows[lab] = []
+                ref_rows_for[lab] = []
                 for si, path in enumerate(paths):
-                    ident = None
-                    if isinstance(ue_id_map, dict):
-                        ent = ue_id_map.get(str(path)) or ue_id_map.get(str(Path(path).resolve()))
-                        if isinstance(ent, str):
-                            ident = ent
-                        elif isinstance(ent, dict):
-                            ident = ent.get("identity")
+                    ident = _get_identity(ue_id_map, path)
                     try:
                         rec = evaluate_ue_pair_a6(ref_model, cur_model, ref_label, lab, path, cfg,
                                                   device, seed_base + 10000 + si, identity=ident)
@@ -1092,18 +1331,30 @@ def main() -> int:
                             f.write(json.dumps(rec, ensure_ascii=False, default=_json_default) + "\n")
                         ok_keys[lab].add(str(path))
                         ok_keys[ref_label].add(str(path))
-                        r = {"scene": rec["scene"], "identity": rec["identity"], "path": str(path)}
-                        r.update(rec["cur_scene"])
-                        r["common_frac_of_reliable"] = rec["common_scene"].get("common_frac_of_reliable")
-                        r["ref_common_mae"] = rec["common_scene"].get("ref_common_mae")
-                        r["cur_common_mae"] = rec["common_scene"].get("cur_common_mae")
-                        label_rows[lab].append(r)
+                        common = rec.get("common_scene") or {}
+                        cp = common.get("common_pixels")
+                        mcp = common.get("min_common_pixels")
+                        if (not _finite(cp) or float(cp) <= 0
+                                or (mcp is not None and (not _finite(mcp) or float(mcp) <= 0))
+                                or common.get("all_targets_common") is False):
+                            raise RuntimeError(f"UE common mask empty (common_pixels={cp!r}, min={mcp!r})")
+                        cur_row = {"scene": rec["scene"], "identity": rec["identity"], **rec["cur_scene"],
+                                   "common_mae": common.get("cur_common_mae"),
+                                   "common_p95": common.get("cur_common_p95"),
+                                   "common_pixels": common.get("common_pixels"),
+                                   "common_frac": common.get("common_frac_of_reliable")}
+                        ref_row = {"scene": rec["scene"], "identity": rec["identity"], **rec["ref_scene"],
+                                   "common_mae": common.get("ref_common_mae"),
+                                   "common_p95": common.get("ref_common_p95"),
+                                   "common_pixels": common.get("common_pixels"),
+                                   "common_frac": common.get("common_frac_of_reliable")}
+                        rows_by_label[lab].append(cur_row)
+                        ref_rows_for[lab].append(ref_row)
                     except Exception as exc:
                         failures.append({"label": lab, "scene": str(path),
                                          "error": f"{type(exc).__name__}: {exc}"})
-                        fail_p = out / "per_scene" / "ue" / "failures.jsonl"
-                        fail_p.parent.mkdir(parents=True, exist_ok=True)
-                        with open(fail_p, "a", encoding="utf-8") as f:
+                        (out / "per_scene" / "ue").mkdir(parents=True, exist_ok=True)
+                        with open(out / "per_scene" / "ue" / "failures.jsonl", "a", encoding="utf-8") as f:
                             f.write(json.dumps(failures[-1], ensure_ascii=False) + "\n")
                 del cur_model
                 if torch.cuda.is_available():
@@ -1111,19 +1362,46 @@ def main() -> int:
             del ref_model
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-            labels_summary = {}
-            id_rows_by_label = {}
+            labels_summary: dict[str, Any] = {}
+            paired_identity: dict[str, Any] = {}
+            ref_acc: dict[str, list[float]] = defaultdict(list)
+            worst_metrics: dict[str, list[dict]] = {}
             for lab in labels[1:]:
-                ident_avg, id_rows = _identity_equal(label_rows[lab], UE_METRICS)
-                labels_summary[lab] = ident_avg
-                id_rows_by_label[lab] = id_rows
-            paired = paired_domain(id_rows_by_label, UE_METRICS, ref_label, unit="identity") \
-                if id_rows_by_label else {}
-            summary["domains"][dom] = _domain_result(
-                dom, len(paths), ok_keys, failures, ref_label, labels,
-                {"n_scenes": len(paths), "labels": labels_summary,
-                 "paired_identity": paired,
-                 "note": "labels = A6-side metrics on common coverage mask; per-pair common n in accounting"})
+                cur_avg, cur_id_rows = _identity_equal(rows_by_label[lab], UE_METRICS)
+                ref_avg, ref_id_rows = _identity_equal(ref_rows_for[lab], UE_METRICS)
+                labels_summary[lab] = cur_avg
+                for k, v in ref_avg.items():
+                    if v is not None:
+                        ref_acc[k].append(v)
+                pd = paired_domain({ref_label: ref_id_rows, lab: cur_id_rows}, UE_METRICS,
+                                   ref_label, unit="identity")
+                paired_identity.update(pd)
+                worst_metrics[lab] = _worst3(rows_by_label[lab], "common_mae", lab)
+            labels_summary[ref_label] = {k: _mean(v) for k, v in ref_acc.items()}
+            acc = _accounting(len(paths), ok_keys, failures, ref_label, labels,
+                              worst3_metrics=worst_metrics)
+            cov = {lab: _metric_coverage(rows_by_label[lab], REQUIRED_METRICS["ue"], len(paths), lab)
+                   for lab in labels[1:]}
+            if labels[1:]:
+                ref_cov = {}
+                for m in REQUIRED_METRICS["ue"]:
+                    ns = [_metric_coverage(ref_rows_for[lab], [m], len(paths), ref_label)[m]["n_finite"]
+                          for lab in labels[1:]]
+                    nfin = min(ns) if ns else 0
+                    ref_cov[m] = {"n_finite": int(nfin), "n_planned": len(paths),
+                                  "complete": nfin >= len(paths) and len(paths) > 0}
+                cov[ref_label] = ref_cov
+            summary["domains"][dom] = {
+                "status": acc["status"], "planned": len(paths), "accounting": acc,
+                "n_scenes": len(paths), "labels": labels_summary,
+                "paired_identity": paired_identity,
+                "metric_coverage": cov,
+                "missing_required_metrics": {lab: [m for m, c in cv.items() if not c["complete"]]
+                                             for lab, cv in cov.items()
+                                             if any(not c["complete"] for c in cv.values())},
+                "note": "labels = A6-side identity-equal metrics on the common mask; "
+                        "paired_identity = A6-A5 on common identities",
+            }
             continue
 
         if dom in ("hypersim", "dl3dv", "wildrgbd_original", "scannetpp"):
@@ -1136,70 +1414,102 @@ def main() -> int:
                 paths = paths[:a.limit]
             if not paths:
                 summary["domains"][dom] = {"status": "missing", "reason": f"{key} 验证清单为空"}
-                strict_problems.append(f"{dom}:{key} 清单为空")
+                issues.append(f"{dom}: {key} 验证清单为空")
                 continue
+            if dom == "scannetpp":
+                excluded = set((manifest.get("excluded_scene_lists") or {}).get("scannetpp_test") or [])
+                leak = [str(p) for p in paths if str(p) in excluded]
+                if leak:
+                    summary["domains"][dom] = {"status": "blocked", "reason": "scannetpp_val 与 test 重叠",
+                                               "leak": leak[:5]}
+                    issues.append("scannetpp: val 与 test 场景重叠")
+                    continue
+                units = [(p, wk) for p in paths for wk in ("short", "long")]
+            else:
+                units = [(p, None) for p in paths]
+            planned = len(units)
             metrics = {"hypersim": HYPER_METRICS, "dl3dv": DL3DV_METRICS,
                        "wildrgbd_original": WILD_METRICS, "scannetpp": SCANNET_METRICS}[dom]
-            rows_by_label: dict[str, list[dict]] = {}
-            ok_keys = {}
+            rows_by_label: dict[str, list[dict]] = {lab: [] for lab in labels}
+            ok_keys = {lab: set() for lab in labels}
             failures = []
             for lab in labels:
                 model, _ = load_model(lab)
-                rows = []
-                ok_keys[lab] = set()
-                for si, path in enumerate(paths):
+                for ui, (path, wk) in enumerate(units):
+                    unit_key = f"{path}:{wk}" if wk else str(path)
                     try:
                         if dom == "hypersim":
                             r = _flatten_hypersim(evaluate_hypersim_a6(
-                                model, lab, path, cfg, device, seed_base + 20000 + si))
+                                model, lab, path, cfg, device, seed_base + 20000 + ui))
                         elif dom == "scannetpp":
-                            r = _flatten_hypersim(evaluate_scannetpp_a6(
-                                model, lab, path, cfg, device, seed_base + 25000 + si))
+                            r = evaluate_scannetpp_a6(model, lab, path, cfg, device,
+                                                      seed_base + 25000 + ui, window_kind=wk)
+                            r = _flatten_hypersim(r)
                         elif dom == "wildrgbd_original":
                             cat = path.parent.parent.name.lower()
                             r = M145.evaluate_wildrgbd_scene(model, lab, path, cfg, device,
-                                                             seed_base + 30000 + si, cat)
+                                                             seed_base + 30000 + ui, cat)
                         else:
                             r = M145.evaluate_dl3dv_scene(model, lab, None, "", path, cfg, device,
-                                                          seed_base + 40000 + si, want_features=False)
-                        rows.append(r)
-                        ok_keys[lab].add(str(path))
+                                                          seed_base + 40000 + ui, want_features=False)
+                        r["unit_key"] = unit_key
+                        if wk:
+                            r["window_kind"] = wk
+                        rows_by_label[lab].append(r)
+                        ok_keys[lab].add(unit_key)
                         (out / "per_scene" / dom).mkdir(parents=True, exist_ok=True)
                         with open(out / "per_scene" / dom / f"{lab}.jsonl", "a", encoding="utf-8") as f:
                             f.write(json.dumps(r, ensure_ascii=False, default=_json_default) + "\n")
                     except Exception as exc:
-                        failures.append({"label": lab, "scene": str(path),
+                        failures.append({"label": lab, "scene": str(path), "window": wk,
                                          "error": f"{type(exc).__name__}: {exc}"})
                         (out / "per_scene" / dom).mkdir(parents=True, exist_ok=True)
                         with open(out / "per_scene" / dom / "failures.jsonl", "a", encoding="utf-8") as f:
                             f.write(json.dumps(failures[-1], ensure_ascii=False) + "\n")
-                rows_by_label[lab] = rows
                 del model
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
             labels_summary = {l: _mean_metrics(rows_by_label[l], metrics) for l in labels}
+            primary = {"hypersim": "tgt_mae_m", "scannetpp": "tgt_depth_mae_m",
+                       "wildrgbd_original": "in_mae_m", "dl3dv": "heldout_psnr"}[dom]
+            worst = {l: _worst3(rows_by_label[l], primary, l) for l in labels}
+            acc = _accounting(planned, ok_keys, failures, ref_label, labels, worst3_metrics=worst)
+            cov = {l: _metric_coverage(rows_by_label[l], REQUIRED_METRICS[dom], planned, l) for l in labels}
             extra: dict[str, Any] = {
-                "n_scenes": len(paths), "labels": labels_summary,
-                "paired": paired_domain(rows_by_label, metrics, ref_label, unit="scene")}
+                "n_scenes": len(paths), "n_units": planned, "labels": labels_summary,
+                "paired": paired_domain(rows_by_label, metrics, ref_label, unit="unit_key"),
+                "metric_coverage": cov,
+                "missing_required_metrics": {l: [m for m, c in cv.items() if not c["complete"]]
+                                             for l, cv in cov.items()
+                                             if any(not c["complete"] for c in cv.values())},
+            }
             if dom == "wildrgbd_original":
                 cats = sorted({str(r.get("category", "unknown")) for rows in rows_by_label.values() for r in rows})
                 extra["by_category"] = {
                     c: {l: _mean_metrics([r for r in rows_by_label[l]
                                           if str(r.get("category", "unknown")) == c], metrics)
                         for l in labels} for c in cats}
-            summary["domains"][dom] = _domain_result(dom, len(paths), ok_keys, failures,
-                                                     ref_label, labels, extra)
+            if dom == "scannetpp":
+                extra["by_window"] = {
+                    wk: {l: _mean_metrics([r for r in rows_by_label[l] if r.get("window_kind") == wk],
+                                          metrics) for l in labels}
+                    for wk in ("short", "long")}
+                extra["paired_by_window"] = {
+                    wk: paired_domain({l: [r for r in rows_by_label[l] if r.get("window_kind") == wk]
+                                       for l in labels}, metrics, ref_label, unit="unit_key")
+                    for wk in ("short", "long")}
+            summary["domains"][dom] = {"status": acc["status"], "planned": planned, "accounting": acc, **extra}
             continue
 
         if dom == "hisilicon":
             if not a.hisi_root or not os.path.isdir(a.hisi_root):
                 summary["domains"][dom] = {"status": "missing", "reason": "未提供 --hisi-root"}
-                strict_problems.append("hisilicon: 未提供 --hisi-root")
+                issues.append("hisilicon: 未提供 --hisi-root")
                 continue
             all_by_label: dict[str, list[dict]] = {}
             case25_by_label: dict[str, Any] = {}
-            ok_keys: dict[str, set] = {}
-            failures: list[dict] = []
+            ok_keys = {}
+            failures = []
             for lab in labels:
                 model, _ = load_model(lab)
                 try:
@@ -1220,8 +1530,7 @@ def main() -> int:
             cases = sorted({str(r["scene"]) for rows in all_by_label.values() for r in rows})
             ids = sorted({int(r["case_id"]) for rows in all_by_label.values()
                           for r in rows if r.get("case_id") is not None})
-            if a.strict and not a.hisi_cases and len(ids) != 34:
-                strict_problems.append(f"hisilicon: 唯一 case id={len(ids)}，应为 34")
+            hisi_issues = validate_hisilicon_rows(all_by_label, labels, a.hisi_cases)
             labels_summary = {l: _mean_metrics(all_by_label[l], HISI_METRICS) for l in labels}
             norm_by_label = {l: [{**r, "case_key": str(r.get("case_id"))} for r in all_by_label[l]]
                              for l in labels}
@@ -1229,54 +1538,66 @@ def main() -> int:
                                                    "input_alpha_alpha_lt_0.90",
                                                    "midpoint_alpha_alpha_lt_0.90"],
                                    ref_label, unit="case_key")
-            summary["domains"][dom] = _domain_result(
-                dom, len(ids), ok_keys, failures, ref_label, labels,
-                {"n_cases": len(ids), "n_rows": len(all_by_label[labels[0]]),
-                 "labels": labels_summary, "paired": paired, "case25": case25_by_label,
-                 "case11_16": {l: [r for r in all_by_label[l] if r.get("case_id") in (11, 16)]
-                               for l in labels}})
+            hs_worst = {l: _worst3(all_by_label[l], "self_psnr", l) for l in labels}
+            acc = _accounting(len(ids), ok_keys, failures, ref_label, labels,
+                              worst3_metrics=hs_worst)
+            hs_cov = {l: _metric_coverage(all_by_label[l], REQUIRED_METRICS["hisilicon"],
+                                          len(ids), l) for l in labels}
+            summary["domains"][dom] = {
+                "status": acc["status"], "planned": len(ids), "accounting": acc,
+                "n_cases": len(ids), "n_rows": len(all_by_label[labels[0]]),
+                "labels": labels_summary, "paired": paired, "case25": case25_by_label,
+                "case11_16": {l: [r for r in all_by_label[l] if r.get("case_id") in (11, 16)]
+                              for l in labels},
+                "metric_coverage": hs_cov,
+                "missing_required_metrics": {l: [m for m, c in cv.items() if not c["complete"]]
+                                             for l, cv in hs_cov.items()
+                                             if any(not c["complete"] for c in cv.values())},
+                "validation_issues": hisi_issues,
+            }
             continue
 
         raise SystemExit(f"❌ 未知域名: {dom}")
 
-    # Required-metric + strict gating
+    # ---------------- final gating (strict: any issue blocks) ----------------
+    paired_domains = {"ue", "hypersim", "dl3dv", "wildrgbd_original", "scannetpp", "hisilicon"}
     for dom, ent in summary["domains"].items():
         if ent.get("status") == "not_enabled":
             continue
-        req = REQUIRED_METRICS.get(dom, [])
-        missing = {}
-        for lab, ms in (ent.get("labels") or {}).items():
-            empty = [m for m in req if ms.get(m) is None]
-            if empty:
-                missing[lab] = empty
-        ent["missing_required_metrics"] = missing
-        if missing:
-            strict_problems.append(f"{dom}: 必要指标为空 {missing}")
+        if dom in paired_domains and len(labels) < 2:
+            issues.append(f"{dom}: 缺参照模型（至少需要 2 个 --ckpt）")
         acc = ent.get("accounting") or {}
-        if a.strict:
+        if acc:
             if acc.get("status") != "ok":
-                strict_problems.append(f"{dom}: status={acc.get('status')} "
-                                       f"planned={acc.get('planned')} "
-                                       f"common={acc.get('n_common_paired')}")
-            elif acc.get("n_common_paired", 0) != acc.get("planned", -1):
-                strict_problems.append(f"{dom}: 共同配对 {acc.get('n_common_paired')} "
-                                       f"!= 计划 {acc.get('planned')}")
-    summary["status"] = "ok" if not strict_problems else ("blocked" if a.strict else "partial")
-    summary["strict_problems"] = strict_problems
+                issues.append(f"{dom}: status={acc.get('status')} planned={acc.get('planned')} "
+                              f"common_paired={acc.get('n_common_paired')}")
+            if acc.get("n_common_paired", 0) != acc.get("planned", -1):
+                issues.append(f"{dom}: 共同配对 {acc.get('n_common_paired')} != 计划 {acc.get('planned')}")
+        for lab, miss in (ent.get("missing_required_metrics") or {}).items():
+            issues.append(f"{dom} {lab}: 必要指标不完整/为 NaN/空分母: {miss}")
+        for v in (ent.get("validation_issues") or []):
+            issues.append(v)
+    # dedupe preserving order
+    seen_i = set()
+    issues = [x for x in issues if not (x in seen_i or seen_i.add(x))]
+    summary["issues"] = issues
+    summary["status"] = "ok" if not issues else ("blocked" if a.strict else "partial")
+    summary["strict"] = bool(a.strict)
     summary["elapsed_s"] = time.time() - t0
     summary["lpips"] = {"net": "alex", "version": "0.1",
                         "state_sha256": getattr(M145.scaled_lpips, "_model_sha256", None)}
     _write_json(out / "run_config.json", {
-        "format": "E6-2-A6-eval-run-v2", "metrics_weighted": False, "background": "white",
+        "format": "E6-2-A6-eval-run-v3", "metrics_weighted": False, "background": "white",
+        "quantization": "uint8_round",
         "ckpts": summary["ckpts"], "manifest": summary["manifest"],
         "manifest_sha256": summary["manifest_sha256"], "split": a.split, "labels": labels})
     _write_summary(out / "summary.md", summary)
     _write_json(out / "summary.json", summary)
     _write_json(out / "paired.json", {k: (v.get("paired") or v.get("paired_identity"))
                                       for k, v in summary["domains"].items()})
-    if strict_problems and a.strict:
+    if a.strict and issues:
         log("❌ [A6 eval] strict 门禁失败：")
-        for p in strict_problems:
+        for p in issues:
             log("   - " + p)
         return 2
     log(f"🎉 [A6 eval] 完成 out={out} status={summary['status']} domains={list(summary['domains'])}")

@@ -2,13 +2,20 @@
 # -*- coding: utf-8 -*-
 """A6 runtime hooks injected into an isolated 2Xplat training snapshot.
 
-The patched ``train.py`` / ``training_utils.py`` call these functions:
+The patched train.py / training_utils.py call these functions:
 
-* ``configure``       - bind the OmegaConf config and DDP rank once at startup;
-* ``stamp``           - fingerprint written into every A6 checkpoint;
-* ``should_save``     - save at every ``checkpoint_every`` plus 5K / 15K / total;
-* ``log_batch``       - per-sample JSONL row (all ranks, one file per rank);
-* ``validate_restart``- fail-closed warm-start reset / resume consistency check.
+* configure        - bind the OmegaConf config + DDP topology once at startup;
+* stamp            - content fingerprint written into every A6 checkpoint;
+* should_save      - save at every checkpoint_every plus 5K / 15K / total;
+* log_batch        - per-sample JSONL row (all ranks, one file per rank);
+* validate_restart - fail-closed warm-start reset / resume consistency check;
+* region_metrics   - canonical per-region trusted-surface statistics.
+
+Fingerprint policy (second-round review P0-F): paths are traceability only;
+the identity of a run is the content hash of the start EMA, manifest, training
+list, locked calibration file, recipe hyper-parameters and the code snapshot.
+Two independent output directories with identical contents therefore resume
+each other, while any content change is rejected.
 """
 from __future__ import annotations
 
@@ -28,13 +35,22 @@ EXTRA_SAVE_STEPS = (5000, 15000)
 SOURCE_NAMES = ("hypersim", "ue", "gobjaverse", "blendedmvs", "wildrgbd", "scannetpp", "dl3dv")
 REGIONS = ("face", "body", "hand", "wall", "floor", "opaque")
 
+# Files whose content defines the A6 code snapshot (all present in $SNAP).
+CODE_FILES = (
+    "a6_data.py", "a6_step_sampler.py", "a6_runtime.py",
+    "156_register_a6_model.py", "157_prepare_a6_data.py", "158_patch_a6_repo.py",
+    "159_check_a6.py", "160_eval_a6.py", "161_calibrate_a6.py",
+    "13_exp448_train.py", "13b_build_run_yaml.py",
+    "147_register_a5_model.py", "143_a4_geometry_core.py", "144_train_a4.py",
+    "145_eval_a4.py", "11_known_camera_two_expert.py", "12_register_known_camera_model.py",
+)
+
 _CTX: dict[str, Any] = {"config": None, "world_size": 1, "rank": 0}
 _HASH_CACHE: dict[str, str] = {}
 _MISSING = object()
 
-# Everything that changes the numerical meaning of a run. Deliberately excludes
-# stop_steps / resume_ckpt / reset_training_state / log paths so the 5K->20K
-# resume of one 20K cosine cycle keeps the same fingerprint.
+# Numerical hyper-parameters that define a run. Path-valued keys are
+# deliberately NOT in this list (they are bound via content hashes instead).
 FP_KEYS = (
     "training.train_steps", "training.lr", "training.warmup", "training.scheduler_type",
     "training.batch_size_per_gpu", "training.grad_accum_steps", "training.grad_clip_norm",
@@ -49,13 +65,14 @@ FP_KEYS = (
     "training.a6_depth_alpha_min", "training.a6_depth_smooth_beta",
     "training.a6_chamfer_start_step", "training.a6_chamfer_ramp_end",
     "training.a6_chamfer_grid_side", "training.a6_chamfer_max_normalized",
-    "training.a6_visibility_tau_abs_m", "training.a6_visibility_tau_rel",
-    "training.a6_visibility_multi", "training.a6_visibility_single",
-    "training.a6_visibility_occluded", "training.a6_visibility_unknown",
     "training.a6_dl_soft_min", "training.a6_dl_soft_scale",
     "training.a6_random_bg_prob", "training.a6_random_bg_seed",
-    "training.a6_init_ckpt", "training.a6_calibration_file",
-    "data.seed", "data.a6_mode", "data.a6_manifest", "data.a6_scannetpp_span",
+    "training.num_views", "training.target_views",
+    "training.a6_visibility_tau_abs_m", "training.a6_visibility_tau_rel",
+    "training.a6_visibility_tau_abs_m_by_source", "training.a6_visibility_tau_rel_by_source",
+    "training.a6_visibility_multi", "training.a6_visibility_single",
+    "training.a6_visibility_occluded", "training.a6_visibility_unknown",
+    "data.seed", "data.a6_mode", "data.a6_scannetpp_span",
     "data.a6_context_views", "data.a6_novel_views", "data.a6_opaque_erode_px",
     "data.window_min_dist", "data.window_max_dist",
     "data.input_frame_select_type", "data.target_frame_select_type", "data.target_has_input",
@@ -65,6 +82,9 @@ FP_KEYS = (
     "model.gaussians.near_plane", "model.gaussians.far_plane",
     "model.gaussians.scale_bias", "model.gaussians.opacity_bias", "model.gaussians.max_dist",
 )
+
+_FP_COMPARE = ("format", "sampler", "bg", "code", "manifest_sha256", "init_ckpt_sha256",
+               "calibration_sha256", "data_list_sha256", "recipe_sha256", "code_sha256")
 
 
 def _get(obj: Any, dotted: str, default: Any = None) -> Any:
@@ -123,16 +143,47 @@ def _sha256(path: Any) -> str:
 
 
 def config_fingerprint(config: Any) -> dict[str, Any]:
+    """Path-free canonical recipe fingerprint (numerical hyper-parameters only)."""
     values = {k: _plain(_get(config, k, None)) for k in FP_KEYS}
     blob = json.dumps(values, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return {"sha256": hashlib.sha256(blob.encode("utf-8")).hexdigest(), "values": values}
 
 
-def fingerprint(config: Any) -> dict[str, Any]:
+def code_hash(code_dir: Any) -> str:
+    """Content hash of the A6 code snapshot files (all must be present)."""
+    root = os.path.abspath(str(code_dir))
+    h = hashlib.sha256()
+    missing = []
+    for name in CODE_FILES:
+        p = os.path.join(root, name)
+        if not os.path.isfile(p):
+            missing.append(name)
+            continue
+        h.update(name.encode("utf-8"))
+        h.update(b"\0")
+        h.update(hashlib.sha256(open(p, "rb").read()).digest())
+    if missing:
+        raise FileNotFoundError(f"A6 代码快照缺文件 ({root}): {missing}")
+    return h.hexdigest()
+
+
+def _code_dir(config: Any = None, code_dir: Any = None) -> str:
+    if code_dir:
+        return os.path.abspath(str(code_dir))
+    if config is not None:
+        d = _get(config, "training.a6_code_dir", "") or ""
+        if d:
+            return os.path.abspath(str(d))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def fingerprint(config: Any, code_dir: Any = None) -> dict[str, Any]:
     cf = config_fingerprint(config)
     manifest = _get(config, "data.a6_manifest", "") or ""
     init = _get(config, "training.a6_init_ckpt", "") or _get(config, "model.mvp_weights_path", "") or ""
     calib = _get(config, "training.a6_calibration_file", "") or ""
+    data_list = _get(config, "data.data_path", "") or ""
+    cdir = _code_dir(config, code_dir)
     return {
         "format": FORMAT,
         "sampler": SAMPLER_VERSION,
@@ -141,20 +192,26 @@ def fingerprint(config: Any) -> dict[str, Any]:
         "manifest_sha256": _sha256(manifest),
         "init_ckpt_sha256": _sha256(init),
         "calibration_sha256": _sha256(calib),
-        "config_sha256": cf["sha256"],
+        "data_list_sha256": _sha256(data_list),
+        "recipe_sha256": cf["sha256"],
+        "code_sha256": code_hash(cdir),
         "config_values": cf["values"],
+        # Traceability only - never compared across output directories.
+        "paths": {"manifest": str(manifest), "init_ckpt": str(init), "calibration": str(calib),
+                  "data_list": str(data_list), "code_dir": cdir},
     }
 
 
-def configure(config: Any, world_size: int | None = None, rank: int | None = None) -> dict[str, Any]:
+def configure(config: Any, world_size: int | None = None, rank: int | None = None,
+              code_dir: Any = None) -> dict[str, Any]:
     """Bind the run config and DDP topology; call once per process before training."""
     if world_size is None:
         world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
     if rank is None:
         rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-    _CTX.update(config=config, world_size=int(world_size), rank=int(rank))
+    _CTX.update(config=config, world_size=int(world_size), rank=int(rank), code_dir=code_dir)
     _HASH_CACHE.clear()
-    return fingerprint(config)
+    return fingerprint(config, code_dir)
 
 
 def stamp(step: int) -> dict[str, Any]:
@@ -165,7 +222,7 @@ def stamp(step: int) -> dict[str, Any]:
         "format": FORMAT,
         "step": int(step),
         "world_size": int(_CTX["world_size"]),
-        "fingerprint": fingerprint(cfg),
+        "fingerprint": fingerprint(cfg, _CTX.get("code_dir")),
     }
 
 
@@ -175,6 +232,102 @@ def should_save(step: int, checkpoint_every: int, total_steps: int,
     step, total = int(step), int(total_steps)
     every = max(1, int(checkpoint_every))
     return step == total or step % every == 0 or step in set(int(x) for x in extra_steps)
+
+
+# ---------------------------------------------------------------------------
+# Canonical per-region statistics (shared by 156 loss stats and log_batch)
+# ---------------------------------------------------------------------------
+
+def _as_bvt(x: Any, name: str) -> torch.Tensor | None:
+    """Normalise (B,V,1,H,W) / (B,V,H,W) to (B,V,H,W) and assert rank."""
+    if x is None:
+        return None
+    if not torch.is_tensor(x):
+        raise TypeError(f"{name} 应为张量，收到 {type(x).__name__}")
+    t = x
+    if t.ndim == 5:
+        if t.shape[2] != 1:
+            raise ValueError(f"{name} 5D 形状应为 (B,V,1,H,W)，收到 {tuple(t.shape)}")
+        t = t[:, :, 0]
+    if t.ndim != 4:
+        raise ValueError(f"{name} 应为 (B,V,H,W)（或 5D 单通道），收到 {tuple(t.shape)}")
+    return t
+
+
+def region_metrics(region_bits: Any, region_present: Any,
+                   alpha_c: Any, alpha_n: Any,
+                   input_valid: Any, target_valid: Any,
+                   context_views: int) -> dict[str, dict[str, Any]]:
+    """Per-region trusted-surface statistics (after erosion, valid-depth gated).
+
+    Shapes:  region_bits (B,15,H,W) uint8; region_present (B,15);
+             alpha_c (B,C,H,W); alpha_n (B,N,H,W);
+             input_valid (B,C,1,H,W) or (B,C,H,W);
+             target_valid (B,C+N,1,H,W) or (B,C+N,H,W).
+    All per-view tensors are explicitly reduced to (B,V,H,W) before any
+    element-wise product so (V,1,H,W) x (V,H,W) can never broadcast across V.
+    """
+    out = {name: {"annotated_views": 0, "nonempty_views": 0, "c_nonempty_views": 0,
+                  "n_nonempty_views": 0, "pixels": 0, "alpha_lt_098": 0,
+                  "alpha_lt_098_frac": None} for name in REGIONS}
+    if region_bits is None:
+        return out
+    c = int(context_views)
+    rb = region_bits.detach()
+    if rb.ndim == 3:
+        rb = rb.unsqueeze(0)
+    if rb.ndim != 4:
+        raise ValueError(f"region_bits 应为 (B,15,H,W)，收到 {tuple(rb.shape)}")
+    rb = rb.to(torch.uint8)
+    B, V, H, W = (int(x) for x in rb.shape)
+    rp = region_present.detach() if region_present is not None else None
+    if rp is not None:
+        if rp.ndim == 1:
+            rp = rp.unsqueeze(0)
+        if tuple(rp.shape) != (B, V):
+            raise ValueError(f"region_present 形状应为 {(B, V)}，收到 {tuple(rp.shape)}")
+    ac = _as_bvt(alpha_c, "alpha_c")
+    an = _as_bvt(alpha_n, "alpha_n")
+    cv = _as_bvt(input_valid, "input_valid")
+    tv = _as_bvt(target_valid, "target_valid")
+    if ac is not None and tuple(ac.shape) != (B, c, H, W):
+        raise ValueError(f"alpha_c 形状应为 {(B, c, H, W)}，收到 {tuple(ac.shape)}")
+    if an is not None and tuple(an.shape) != (B, V - c, H, W):
+        raise ValueError(f"alpha_n 形状应为 {(B, V - c, H, W)}，收到 {tuple(an.shape)}")
+    if cv is not None and tuple(cv.shape) != (B, c, H, W):
+        raise ValueError(f"input_valid 形状应为 {(B, c, H, W)}，收到 {tuple(cv.shape)}")
+    if tv is not None and tuple(tv.shape) != (B, V, H, W):
+        raise ValueError(f"target_valid 形状应为 {(B, V, H, W)}，收到 {tuple(tv.shape)}")
+    cvm = cv.bool() if cv is not None else torch.ones((B, c, H, W), dtype=torch.bool, device=rb.device)
+    nvm = (tv[:, c:c + (V - c)].bool() if tv is not None
+           else torch.ones((B, V - c, H, W), dtype=torch.bool, device=rb.device))
+    acf = ac.float() if ac is not None else None
+    anf = an.float() if an is not None else None
+    for k, name in enumerate(REGIONS):
+        bit = 1 << k
+        rec = out[name]
+        low = total = 0
+        for bi in range(B):
+            mask = (rb[bi] & bit) != 0                     # (V,H,W)
+            annot = ((rp[bi] & bit) != 0) if rp is not None else mask.flatten(1).any(1)
+            nonempty = mask.flatten(1).any(1)              # (V,)
+            rec["annotated_views"] += int(annot.sum().item())
+            rec["nonempty_views"] += int((annot & nonempty).sum().item())
+            rec["c_nonempty_views"] += int((annot[:c] & nonempty[:c]).sum().item())
+            rec["n_nonempty_views"] += int((annot[c:] & nonempty[c:]).sum().item())
+            mc = mask[:c] & cvm[bi]                        # (C,H,W)
+            mn = mask[c:] & nvm[bi]                        # (N,H,W)
+            pc, pn = int(mc.sum().item()), int(mn.sum().item())
+            rec["pixels"] += pc + pn
+            if acf is not None and anf is not None:
+                assert tuple(acf[bi].shape) == tuple(mc.shape), (tuple(acf[bi].shape), tuple(mc.shape))
+                assert tuple(anf[bi].shape) == tuple(mn.shape), (tuple(anf[bi].shape), tuple(mn.shape))
+                low += int(((acf[bi] < 0.98) & mc).sum().item())
+                low += int(((anf[bi] < 0.98) & mn).sum().item())
+                total += pc + pn
+        rec["alpha_lt_098"] = low
+        rec["alpha_lt_098_frac"] = (float(low) / float(total)) if total else None
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -203,7 +356,7 @@ def _at(value: Any, i: int) -> Any:
         if v.ndim == 0:
             return v.item()
         if v.shape[0] > i:
-            return v.reshape(-1)[i].item() if v.ndim == 1 else v[i]
+            return v[i].reshape(-1).tolist() if v.ndim > 1 else v[i].item()
         return None
     if isinstance(value, (list, tuple)):
         return value[i] if i < len(value) else None
@@ -227,47 +380,9 @@ def _to_jsonable(v: Any) -> Any:
         return str(v)
 
 
-def _region_summary(region_bits: Any, region_present: Any, b: int,
-                    alpha_c: torch.Tensor | None, alpha_n: torch.Tensor | None,
-                    c_valid: torch.Tensor | None, n_valid: torch.Tensor | None,
-                    c: int) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    if not isinstance(region_bits, torch.Tensor):
-        return out
-    rb = region_bits.detach()[b].cpu()  # (15,H,W) uint8
-    rp = region_present.detach()[b].cpu() if isinstance(region_present, torch.Tensor) else None
-    ac = alpha_c.detach()[b].cpu() if alpha_c is not None else None
-    an = alpha_n.detach()[b].cpu() if alpha_n is not None else None
-    cv = c_valid.detach()[b].cpu() if c_valid is not None else None
-    nv = n_valid.detach()[b].cpu() if n_valid is not None else None
-    for k, name in enumerate(REGIONS):
-        bit = 1 << k
-        mask = (rb & bit) != 0
-        annot = ((rp & bit) != 0) if rp is not None else mask.flatten(1).any(1)
-        nonempty = mask.flatten(1).any(1)
-        mc = mask[:c] & (cv[:c] if cv is not None else torch.ones_like(mask[:c]))
-        mn = mask[c:] & (nv[c:] if nv is not None else torch.ones_like(mask[c:]))
-        pixels = int(mc.sum().item()) + int(mn.sum().item())
-        low_pix = 0
-        base_pix = 0
-        if ac is not None and an is not None and ac.shape[0] == c and an.shape[0] == mask.shape[0] - c:
-            low_pix += int(((ac < 0.98) & mc).sum().item())
-            low_pix += int(((an < 0.98) & mn).sum().item())
-            base_pix += pixels
-        out[name] = {
-            "annotated_views": int(annot.sum().item()),
-            "nonempty_views": int((annot & nonempty).sum().item()),
-            "c_nonempty_views": int((annot[:c] & nonempty[:c]).sum().item()),
-            "n_nonempty_views": int((annot[c:] & nonempty[c:]).sum().item()),
-            "pixels": pixels,
-            "alpha_lt_098_frac": (float(low_pix) / base_pix) if base_pix else None,
-        }
-    return out
-
-
 def log_batch(training_cfg: Any, batch_data: dict, model: Any, cur_step: int,
               step_start_time: float | None = None, log_every: int = 1) -> None:
-    """Append one row per local sample to ``<run_dir>/a6_samples_rank{rank}.jsonl``."""
+    """Append one row per local sample to <run_dir>/a6_samples_rank{rank}.jsonl."""
     try:
         step = int(cur_step)
         if log_every > 1 and step % int(log_every) != 0:
@@ -275,16 +390,18 @@ def log_batch(training_cfg: Any, batch_data: dict, model: Any, cur_step: int,
         rank = _current_rank()
         stats = _to_jsonable(getattr(model, "_a6_last_stats", {}) or {})
         tensors = {k: v for k, v in batch_data.items() if isinstance(v, torch.Tensor)}
-        if "source_id" in tensors:
-            bs = int(tensors["source_id"].reshape(-1).shape[0])
-        else:
-            bs = 1
-        path = os.path.join(_log_dir(), f"a6_samples_rank{rank}.jsonl")
+        bs = int(tensors["source_id"].reshape(-1).shape[0]) if "source_id" in tensors else 1
         c = int(_get(_CTX.get("config"), "data.a6_context_views", 10))
+        rb = batch_data.get("region_bits")
+        rp = batch_data.get("region_present")
+        ac = getattr(model, "_a6_alpha_c", None)
+        an = getattr(model, "_a6_alpha_n", None)
+        path = os.path.join(_log_dir(), f"a6_samples_rank{rank}.jsonl")
         with open(path, "a", encoding="utf-8") as f:
             for b in range(bs):
                 sid = _at(batch_data.get("source_id"), b)
-                source = SOURCE_NAMES[int(sid)] if isinstance(sid, (int, float)) and int(sid) < len(SOURCE_NAMES) else str(sid)
+                source = (SOURCE_NAMES[int(sid)] if isinstance(sid, (int, float))
+                          and int(sid) < len(SOURCE_NAMES) else str(sid))
                 retries_raw = _at(batch_data.get("retries"), b)
                 retries = retries_raw
                 if isinstance(retries_raw, str):
@@ -293,9 +410,7 @@ def log_batch(training_cfg: Any, batch_data: dict, model: Any, cur_step: int,
                     except Exception:
                         retries = retries_raw
                 rec = {
-                    "step": step,
-                    "rank": rank,
-                    "source": source,
+                    "step": step, "rank": rank, "source": source,
                     "scene": _at(batch_data.get("scene_path"), b),
                     "planned": _at(batch_data.get("planned_path"), b),
                     "sample_seed": _at(batch_data.get("sample_seed"), b),
@@ -304,18 +419,23 @@ def log_batch(training_cfg: Any, batch_data: dict, model: Any, cur_step: int,
                     "stats": stats,
                     "elapsed_s": (time.time() - float(step_start_time)) if step_start_time else None,
                 }
-                in_idx = batch_data.get("input_indices")
-                if isinstance(in_idx, torch.Tensor) and in_idx.ndim >= 2:
-                    rec["input_indices"] = in_idx.detach()[b].reshape(-1).cpu().tolist()
-                tgt_idx = batch_data.get("target_indices")
-                if isinstance(tgt_idx, torch.Tensor) and tgt_idx.ndim >= 2:
-                    rec["target_indices"] = tgt_idx.detach()[b].reshape(-1).cpu().tolist()
-                ac = getattr(model, "_a6_alpha_c", None)
-                an = getattr(model, "_a6_alpha_n", None)
-                rec["regions"] = _region_summary(
-                    batch_data.get("region_bits"), batch_data.get("region_present"), b,
-                    ac, an,
-                    batch_data.get("input_depth_valid"), batch_data.get("target_depth_valid"), c)
+                for key in ("input_indices", "target_indices"):
+                    t = batch_data.get(key)
+                    if isinstance(t, torch.Tensor) and t.ndim >= 2:
+                        rec[key] = t.detach()[b].reshape(-1).cpu().tolist()
+                try:
+                    if isinstance(rb, torch.Tensor) and rb.shape[0] > b:
+                        rec["regions"] = region_metrics(
+                            rb[b:b + 1], rp[b:b + 1] if isinstance(rp, torch.Tensor) else None,
+                            ac[b:b + 1] if isinstance(ac, torch.Tensor) else None,
+                            an[b:b + 1] if isinstance(an, torch.Tensor) else None,
+                            batch_data.get("input_depth_valid")[b:b + 1]
+                            if isinstance(batch_data.get("input_depth_valid"), torch.Tensor) else None,
+                            batch_data.get("target_depth_valid")[b:b + 1]
+                            if isinstance(batch_data.get("target_depth_valid"), torch.Tensor) else None,
+                            c)
+                except Exception as exc:
+                    rec["regions_error"] = f"{type(exc).__name__}: {exc}"
                 f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
     except Exception as exc:  # logging must never kill a multi-GPU run
         print(f"⚠️ [A6] log_batch 失败（不影响训练）: {type(exc).__name__}: {exc}", flush=True)
@@ -327,11 +447,10 @@ def log_batch(training_cfg: Any, batch_data: dict, model: Any, cur_step: int,
 
 def _diff_fp(saved: dict, cur: dict) -> list[str]:
     diffs: list[str] = []
-    for key in ("format", "sampler", "bg", "code", "manifest_sha256", "init_ckpt_sha256",
-                "calibration_sha256", "config_sha256"):
+    for key in _FP_COMPARE:
         if saved.get(key) != cur.get(key):
             diffs.append(f"{key}: {saved.get(key)!r} != {cur.get(key)!r}")
-    if saved.get("config_sha256") != cur.get("config_sha256"):
+    if saved.get("recipe_sha256") != cur.get("recipe_sha256"):
         sv = saved.get("config_values") or {}
         cv = cur.get("config_values") or {}
         for k in sorted(set(sv) | set(cv)):
@@ -393,7 +512,7 @@ def validate_restart(config: Any, model: Any, ema: Any, optimizer: Any, lr_sched
             raise RuntimeError(f"A6 resume 的 cur_step={cur_step} 必须 > 0")
         if len(optimizer.state) == 0:
             raise RuntimeError("A6 resume 的 optimizer 状态为空")
-        cur_fp = fingerprint(config)
+        cur_fp = fingerprint(config, _CTX.get("code_dir"))
         diffs = _diff_fp(meta.get("fingerprint") or {}, cur_fp)
         if diffs:
             raise RuntimeError("A6 resume 指纹不一致（快照/配方/标定/起点必须一致）:\n  " + "\n  ".join(diffs[:20]))

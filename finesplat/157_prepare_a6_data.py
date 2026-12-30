@@ -112,6 +112,7 @@ def prepare(a, counts=None, wild_counts=None, wild_val_per_cat=None):
         p = wild.cat_split_file(str(a.wild_raw_root), cat)
         hashes[p] = hashlib.sha256(Path(p).read_bytes()).hexdigest()
     pools, validations, identities, categories = {}, {}, {}, defaultdict(list)
+    split_scene_lists = {}
     seen, ids, roles = {}, {}, {}
     stats = defaultdict(Counter)
     for src in SOURCE_NAMES:
@@ -180,12 +181,32 @@ def prepare(a, counts=None, wild_counts=None, wild_val_per_cat=None):
                         f"UE {split} roles {people}")
             if src == "wildrgbd":
                 require(cats == (wild_counts if split == "train" else dict.fromkeys(wild_counts, wild_val_per_cat)), f"{key} {cats}")
+            split_scene_lists[key] = list(out)
             if split == "train":
                 pools[src] = out
             elif split != "test" or src == "ue":
                 validations["wildrgbd_original" if src == "wildrgbd" else key] = out
             print(f"✅ {key} {len(out)}", flush=True)
+    excluded_scene_lists = {}
+    for k in ("scannetpp_test", "ue_dev", "ue_test", "dl3dv_dev", "dl3dv_test"):
+        if k in split_scene_lists:
+            excluded_scene_lists[k] = split_scene_lists[k]
+    # Hard isolation: training / validation pools must never intersect excluded splits.
+    def _no_overlap(a_name, b_name):
+        a, b = split_scene_lists.get(a_name) or [], split_scene_lists.get(b_name) or []
+        hit = set(a) & set(b)
+        require(not hit, f"A6 isolation leak {a_name} ∩ {b_name}: {len(hit)} scenes, e.g. {sorted(hit)[:3]}")
+    _no_overlap("scannetpp_train", "scannetpp_test")
+    _no_overlap("scannetpp_val", "scannetpp_test")
+    _no_overlap("ue_train", "ue_dev")
+    _no_overlap("ue_train", "ue_test")
+    _no_overlap("ue_dev", "ue_test")
+    _no_overlap("dl3dv_train", "dl3dv_dev")
+    _no_overlap("dl3dv_train", "dl3dv_test")
+    _no_overlap("wildrgbd_train", "wildrgbd_val")
+    _no_overlap("hypersim_train", "hypersim_val")
     result = dict(format="E6-2-A6-manifest-v2", status="ok", target_weights=DEFAULT_WEIGHTS,
+                  excluded_scene_lists=excluded_scene_lists,
                   source_scene_lists=pools, wildrgbd_categories=categories, ue_identity=identities,
                   validations=validations, wildrgbd_expanded="not_enabled", audit=stats,
                   excluded_test={k: len(v) for k, v in ((s, [x for x in seen.values() if x == s+"_test"])

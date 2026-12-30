@@ -431,7 +431,8 @@ def _pick_window_indices(frames: list[dict], scene_json: dict, source: str,
 def load_window_sample(scene_path: Path, source: str, cfg: Any, rng: np.random.Generator,
                        num_inputs: int = 10, num_targets: int | None = None,
                        load_target_images: bool = False, load_regions: bool = False,
-                       eval_mode: bool = False, meta: dict | None = None) -> dict[str, Any]:
+                       eval_mode: bool = False, meta: dict | None = None,
+                       index_override: tuple[list[int], list[int]] | None = None) -> dict[str, Any]:
     scene_path = Path(scene_path).resolve()
     if not scene_path.is_file():
         raise SampleRejected(f"scene json 不存在: {scene_path}")
@@ -440,7 +441,19 @@ def load_window_sample(scene_path: Path, source: str, cfg: Any, rng: np.random.G
     frames = sjson.get("frames") or []
     if num_targets is None:
         num_targets = 2 if source in ("ue", "hypersim") else 0
-    in_idx, tg_idx = _pick_window_indices(frames, sjson, source, num_inputs, num_targets, rng, eval_mode=eval_mode)
+    if index_override is not None:
+        in_idx = [int(x) for x in index_override[0]]
+        tg_idx = [int(x) for x in index_override[1]]
+        if len(in_idx) != num_inputs or (num_targets and len(tg_idx) != num_targets):
+            raise SampleRejected(f"index_override 数量不符: in={len(in_idx)} tg={len(tg_idx)}")
+        if len(set(in_idx)) != len(in_idx) or len(set(tg_idx)) != len(tg_idx):
+            raise SampleRejected("index_override 含重复帧")
+        if set(in_idx) & set(tg_idx):
+            raise SampleRejected("index_override 的输入与目标有交集")
+        if any(x < 0 or x >= len(frames) for x in in_idx + tg_idx):
+            raise SampleRejected("index_override 越界")
+    else:
+        in_idx, tg_idx = _pick_window_indices(frames, sjson, source, num_inputs, num_targets, rng, eval_mode=eval_mode)
     th, tw = int(cfg.data.resize_h), int(cfg.data.resize_w)
     crop = bool(cfg.data.get("square_crop", True))
     erode_px = int(cfg.data.get("depth_erode_px", 1))

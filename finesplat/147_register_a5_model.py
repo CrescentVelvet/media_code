@@ -124,6 +124,7 @@ def visible_chamfer_terms(ed: torch.Tensor, alpha: torch.Tensor,
     yy, xx = torch.meshgrid(ys, xs, indexing="ij")
     yy, xx = yy.reshape(-1), xx.reshape(-1)
     p_to_gt, gt_to_p, valid_views = [], [], 0
+    gt_points = pred_points = 0
     for i in range(t):
         dg = gt_depth[i, yy, xx]
         vg = gt_valid[i, yy, xx] & torch.isfinite(dg) & (dg > 0) & (dg < 0.95 * max_dist)
@@ -142,14 +143,18 @@ def visible_chamfer_terms(ed: torch.Tensor, alpha: torch.Tensor,
         p_to_gt.append(F.smooth_l1_loss(d_pg, torch.zeros_like(d_pg), beta=smooth_beta))
         gt_to_p.append(F.smooth_l1_loss(d_gp, torch.zeros_like(d_gp), beta=smooth_beta))
         valid_views += 1
+        gt_points += int(vg.sum().item())
+        pred_points += int(vp.sum().item())
     if valid_views == 0:
         z = ed.sum() * 0.0
         return {"pred_to_gt": z, "gt_to_pred": z, "total": z,
-                "valid_views": 0, "valid_points": 0}
+                "valid_views": 0, "valid_points": 0,
+                "gt_points": 0, "pred_points": 0}
     a = torch.stack(p_to_gt).mean()
     b = torch.stack(gt_to_p).mean()
     return {"pred_to_gt": a, "gt_to_pred": b, "total": 0.5 * (a + b),
-            "valid_views": valid_views, "valid_points": int(yy.numel())}
+            "valid_views": valid_views, "valid_points": int(yy.numel()),
+            "gt_points": int(gt_points), "pred_points": int(pred_points)}
 
 
 def compute_a5_geometry(model: Any, g: Any, cameras: Any,

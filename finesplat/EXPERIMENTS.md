@@ -8,7 +8,7 @@
 >
 > **[E6-2-A5 六源联合精修](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#L361)**　60K 和三域快评已完成，50K→60K 基本平台。优先比较两档的[实拍细节](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-case25)、墙地和人物专项，再按[选档条件](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-eval)确定 A6 起点。
 >
-> **[E6-2-A6 七源联合精修](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-data) · 2026-12-30**　七源采样模拟通过。`4f37325f` 的实际启动、标定、续训和评测仍有问题。**暂缓 GPU 预检及正式训练**。见[第二轮审查](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-review2)和[下一会话修复指令](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-handoff)。
+> **[E6-2-A6 七源联合精修](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-data) · 2026-12-30**　`4f37325f` 的第二轮 6 项 P0、10 项 P1 已在本地代码中修复并通过 24 项回归（含真实 worker、H100 布局、160k 采样、跨目录恢复和评测异常注入）。**仍待第三轮独立复审及 H100 实机预检，暂不提交正式训练**。见[第二轮修复验收](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-review2-5)和[下一会话验证入口](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-handoff)。
 >
 > **[E6-5 双前向](E6_5_DUAL_FORWARD.md) 当前直接推进 [E6-5-3](E6_5_3_REFINENET1.md)**。E6-5-2 已完成 12K，选中 8K，相对 B4 8K 的 DL3DV / Hypersim 留出仅 +0.0030 / +0.0018 dB。新一组在固定 A1 几何下重新学习最后一级特征融合。E6-5-2 §4.5 诊断（同进程重算、卷积/SH 行消融、覆盖分区、dev/train_fit）与海思 34 例已于 2026-12-29 完成：留出不变（+0.0030/+0.0019），海思 self704 +0.0109、heldout82 −0.0001，仍不替换 E8；E6-5-4 至 E6-5-6 仅列路线。
 
@@ -64,6 +64,14 @@
 > 编号变更（2026-12-25）：原 **E6-3（Chamfer 匹配）取消编号**，并入 E6-2-A3 备选。2026-12-28 确定 A3 首轮关闭 Chamfer，Chamfer 的新组合实验单列为 A5。
 > 原 **E6-4（深度梯度正则）改号 E6-3**。
 > 编号复用（2026-12-26）：**E6-4 重新启用为「token 级深度矩监督」**（领导建议的替换 / 补充两臂对照），与原深度梯度正则无关。
+
+## 2026-12-30 · E6-2-A6 第二轮本地修复与回归（待独立复审）
+
+- **范围**　基于 `4f37325f` 和第二轮审查 `6f065ee1`，修复全部 6 项 P0（worker 隔离标记、H100 `train.py` 分布式非有限保护兼容、gsplat 真实光栅化探测、共享计算图双参数组标定、16 位 checkpoint 文件名、跨目录内容指纹续训）和 10 项 P1（标定配方加权、区域统计形状、标定/起点校验、独立对拍与双向双组梯度、无序采样/分源容差、UE 配对、失败与缺失门禁、真实可见贡献、ScanNet++ 双跨度、海思专项）。
+- **实现边界**　保持七源配方 Hypersim / UE / G-Objaverse / BlendedMVS / WildRGB-D / ScanNet++ / DL3DV = 15 / 20 / 10 / 5 / 5 / 10 / 35%，Wild 仅 cake/cellphone/razor 911/30，ScanNet++ 856/50 且排除 50 个无深度 test；不改网络结构、部署路径、A4/A5 历史清单或共享 2Xplat。新增 `patches/server_ref/2Xplat_e8/` 仅作只读上游兼容回归夹具。
+- **本地结果（退出码 0）**　`159_check_a6.py --suite local` 24 个测试函数全部通过，另含快照 `py_compile` 和 `30_e6_2_a6.sh` 的 `bash -n`；`161_calibrate_a6.py --self-check` 通过（几何加权 1.153846、RGB 1.10、共享图 832 项）；`156_register_a6_model.py --repo /mnt/c/code/2Xplat --cfg ...` 通过（A5/A6 同构，163 keys）；全部 A6 触及 Python 文件 `py_compile` 通过。
+- **关键证据**　真实 `bash 30_e6_2_a6.sh worker` 在无标记源仓上完成快照隔离并写出 `.a6-isolated`，源仓哈希不变；H100 `train.py` SHA256 `92373446…ccc87` 补丁幂等、可编译导入，单 rank NaN 注入不写 checkpoint/不推进 scheduler/EMA，有限步正常；两个独立输出目录同内容跨目录恢复成功，改配方/权重/清单/标定/代码均拒绝；20K×8 的 160,000 槽采样精确 24000/32000/16000/8000/8000/16000/56000；真实 DataLoader 批次区域统计 15 像素与断点后帧号/背景一致；UE/HS 全失败、部分失败、NaN、缺参考、同数不同场景均按 strict=2 / 非 strict=0 partial 阻断或降级；ScanNet++ 合成 `sf=0.5` 米制 MAE 0.2/0.4、海思 34 例与缺失 ROI 门禁通过。
+- **未验证**　H100 真实七源数据审计、0 步 A5/A6 实际 GPU 对拍、32 窗标定数值、六个深度源 step=3000 双向双组梯度、200 步预检、5K 评测、20K 完整续训与显存/吞吐仍未运行。GPU 预检入口已就绪，须先完成独立复审后再按命令执行；不得把本地合成测试当成训练通过。
 
 ## 2026-12-30 · E6-2-A6 第二轮审查，暂缓提交
 

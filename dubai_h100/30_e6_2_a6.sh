@@ -7,10 +7,9 @@
 # 起点 A6_INIT 必须显式给（A5 30K/40K/50K/60K 中选定 EMA 的 .pt），不写死 60K。
 set -o pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ckpt_name() { printf "ckpt_%016d.pt" "$1"; }
 
 if [ "${1:-}" = worker ]; then
-    cd "$A6_OUT" || exit 1
-    export PYTHONUNBUFFERED=1 OMP_NUM_THREADS=8 TORCH_CUDA_ARCH_LIST=9.0 CUBLAS_WORKSPACE_CONFIG=:4096:8
     : "${A6_OUT:?缺 A6_OUT}" "${A6_OUT_MODE:?缺 A6_OUT_MODE}" "${A6_SRC_REPO:?缺 A6_SRC_REPO}" \
       "${A6_INIT:?缺 A6_INIT}" "${E6_2_PY:?缺 E6_2_PY}" "${A6_MANIFEST:?缺 A6_MANIFEST}" \
       "${A6_DATA_LIST:?缺 A6_DATA_LIST}" "${A6_CKPT_DIR:?缺 A6_CKPT_DIR}" \
@@ -18,15 +17,22 @@ if [ "${1:-}" = worker ]; then
       "${A6_NPROC_JOB:?缺 A6_NPROC_JOB}" "${A6_INPUT_W:?缺 A6_INPUT_W}" \
       "${A6_TARGET_DEPTH_W:?缺 A6_TARGET_DEPTH_W}" "${A6_COVERAGE_W:?缺 A6_COVERAGE_W}" \
       "${A6_CHAMFER_W:?缺 A6_CHAMFER_W}"
+    cd "$A6_OUT" || exit 1
+    export PYTHONUNBUFFERED=1 OMP_NUM_THREADS=8 TORCH_CUDA_ARCH_LIST=9.0 CUBLAS_WORKSPACE_CONFIG=:4096:8
     SNAP="$A6_OUT/snapshot"
     REPO="$A6_OUT/repo_2x"
     echo "🚀 E6-2-A6 worker job=${SLURM_JOB_ID:-local} mode=$A6_OUT_MODE steps=$A6_STOP_STEPS $(date -Is)"
     if [ ! -f "$REPO/src/model/model.py" ]; then
-        mkdir -p "$REPO" || exit 1
-        cp -a --no-preserve=mode,ownership "$A6_SRC_REPO/." "$REPO/" || { echo "❌ 复制 2Xplat 失败: $A6_SRC_REPO"; exit 1; }
+        "$E6_2_PY" "$SNAP/158_patch_a6_repo.py" --prepare-copy "$A6_SRC_REPO" "$REPO" || { echo "❌ 隔离副本创建/校验失败: $A6_SRC_REPO -> $REPO"; exit 1; }
     fi
-    [ -f "$REPO/src/model/model.py" ] || { echo "❌ 运行仓复制不完整: $REPO"; exit 1; }
+    [ -f "$REPO/.a6-isolated" ] || { echo "❌ 运行仓缺 .a6-isolated 标记（拒绝给已有目录补标）: $REPO"; exit 1; }
+    if [ "${A6_WORKER_STOP_AFTER:-}" = copy ]; then echo "⏸️ [A6] worker stop-after=copy"; exit 0; fi
     "$E6_2_PY" "$SNAP/158_patch_a6_repo.py" --repo "$REPO" || { echo "❌ 158 隔离补丁失败"; exit 1; }
+    if [ "${A6_WORKER_STOP_AFTER:-}" = patch ]; then echo "⏸️ [A6] worker stop-after=patch"; exit 0; fi
+    API_KEYS_PATH="$REPO/src/configs/api_keys.yaml"
+    if [ ! -f "$API_KEYS_PATH" ]; then
+        mkdir -p "$(dirname "$API_KEYS_PATH")" && printf "wandb: offline-placeholder\n" > "$API_KEYS_PATH" || { echo "❌ api_keys 占位失败: $API_KEYS_PATH"; exit 1; }
+    fi
     export HISI_B200_EXP448_REPO="$REPO" HISI_B200_ENTRY=a6
     export WANDB_MODE=offline WANDB_SILENT=true
     mkdir -p "$A6_CKPT_DIR" || exit 1
@@ -35,18 +41,24 @@ if [ "${1:-}" = worker ]; then
     FINAL_YAML="$A6_OUT/a6_run.yaml"
     A6_ARGS=(--src "$SNAP/a6_base.yaml" --dst "$FINAL_YAML"
              --data-list "$A6_DATA_LIST" --init-ckpt "$A6_INIT" --ckpt-dir "$A6_CKPT_DIR"
-             --api-keys "$REPO/src/configs/api_keys.yaml" --stop-steps "$A6_STOP_STEPS"
+             --api-keys "$API_KEYS_PATH" --stop-steps "$A6_STOP_STEPS"
              --ckpt-every 2000 --batch "$A6_BATCH_PER_GPU" --resume "$RESUME"
              --lr 1.5e-6 --warmup 500 --train-steps 20000
              --class-name src.commands.exp448_entry.A6TwoExpert
              --expect-opacity-bias -2.0 --expect-scale-bias -6.9
              --a6-manifest "$A6_MANIFEST" --a6-init-ckpt "$A6_INIT"
+             --a6-code-dir "$SNAP"
+             --a6-register "$SNAP/156_register_a6_model.py" --repo "$REPO" --verify-init-model
              --a6-input-distance-w "$A6_INPUT_W" --a6-target-depth-w "$A6_TARGET_DEPTH_W"
              --a6-coverage-w "$A6_COVERAGE_W" --a6-chamfer-w "$A6_CHAMFER_W" --skip-01g)
+    case "$A6_OUT_MODE" in
+      preflight|short|resume) A6_ARGS+=(--a6-require-calibration) ;;
+    esac
     if [ -n "${A6_CALIB_FILE:-}" ]; then
         A6_ARGS+=(--a6-calibration-file "$A6_CALIB_FILE")
     fi
-    (cd "$REPO" && "$E6_2_PY" "$SNAP/13b_build_run_yaml.py" "${A6_ARGS[@]}") || { echo "❌ 13b yaml 生成失败"; exit 1; }
+    (cd "$REPO" && "$E6_2_PY" "$SNAP/13b_build_run_yaml.py" "${A6_ARGS[@]}") || { echo "❌ 13b yaml 生成/校验失败"; exit 1; }
+    if [ "${A6_WORKER_STOP_AFTER:-}" = yaml ]; then echo "⏸️ [A6] worker stop-after=yaml"; exit 0; fi
 
     if [ "$A6_OUT_MODE" = calib ]; then
         echo "🧪 [A6] 固定 32 窗梯度标定 (step=3000, 4/6/4/4/3/6/5)"
@@ -80,9 +92,9 @@ if [ "${1:-}" = worker ]; then
     echo "train rc=$rc $(date -Is)"
     [ "$rc" -eq 0 ] || { tail -100 "$LOG"; exit "$rc"; }
     case "$A6_OUT_MODE" in
-      preflight) want="ckpt_0000000000000200.pt" ;;
-      short)     want="ckpt_000000000005000.pt" ;;
-      resume)    want="ckpt_000000000020000.pt" ;;
+      preflight) want="$(ckpt_name 200)" ;;
+      short)     want="$(ckpt_name 5000)" ;;
+      resume)    want="$(ckpt_name 20000)" ;;
       *)         want="" ;;
     esac
     if [ -n "$want" ]; then
@@ -90,8 +102,8 @@ if [ "${1:-}" = worker ]; then
     fi
     if [ "$A6_OUT_MODE" = resume ]; then
         for s in 5000 15000 20000; do
-            f=$(printf "ckpt_%016d.pt" "$s")
-            [ -f "$A6_CKPT_DIR/$f" ] || { echo "❌ 缺检查点 $A6_CKPT_DIR/$f（15K 必须显式保存）"; exit 1; }
+            f="$(ckpt_name "$s")"
+            [ -f "$A6_CKPT_DIR/$f" ] || { echo "❌ 缺检查点 $A6_CKPT_DIR/$f（5K/15K/20K 必须显式保存）"; exit 1; }
         done
     fi
     date -Is > "$A6_OUT/A6_DONE"
@@ -123,6 +135,26 @@ export A6_TARGET_DEPTH_W="${A6_TARGET_DEPTH_W:-358.85989}"
 export A6_COVERAGE_W="${A6_COVERAGE_W:-0.83713135}"
 export A6_CHAMFER_W="${A6_CHAMFER_W:-177.83908}"
 export A6_CALIB_FILE="${A6_CALIB_FILE:-}"
+case "$A6_MODE" in
+  preflight|short|resume)
+    [ -f "$A6_CALIB_FILE" ] || die "$A6_MODE 必须给 A6_CALIB_FILE（已锁定标定；先跑 A6_MODE=calib）"
+    _LOCKED="$("$E6_2_PY" - "$A6_CALIB_FILE" <<'PY'
+import json, sys
+x = json.load(open(sys.argv[1], encoding="utf-8"))
+if x.get("format") != "E6-2-A6-calibration-v3" or x.get("status") != "ok":
+    raise SystemExit("calibration not ok: %r %r" % (x.get("format"), x.get("status")))
+w = x.get("locked_weights") or {}
+v = [w.get("input_distance"), w.get("target_depth"), w.get("target_coverage"), w.get("chamfer")]
+if not all(isinstance(z, (int, float)) and z > 0 for z in v):
+    raise SystemExit("bad locked_weights: %r" % (v,))
+print(" ".join(repr(float(z)) for z in v))
+PY
+)" || die "A6_CALIB_FILE 校验失败（需 E6-2-A6-calibration-v3 且 status=ok）: $A6_CALIB_FILE"
+    read -r A6_INPUT_W A6_TARGET_DEPTH_W A6_COVERAGE_W A6_CHAMFER_W <<< "$_LOCKED"
+    export A6_INPUT_W A6_TARGET_DEPTH_W A6_COVERAGE_W A6_CHAMFER_W
+    echo "🎯 [A6] 使用标定 locked_weights: input=$A6_INPUT_W depth=$A6_TARGET_DEPTH_W coverage=$A6_COVERAGE_W chamfer=$A6_CHAMFER_W"
+    ;;
+esac
 
 A6_OUT="${A6_OUT:-$E6_2_BASE/e6_2_a6_${A6_MODE}_$(date +%Y%m%d_%H%M%S)}"
 [ "${A6_OUT:0:1}" = "/" ] || die "A6_OUT 须为绝对路径: $A6_OUT"
@@ -175,7 +207,8 @@ fi
 if [ "$A6_MODE" = resume ]; then
     [ -n "${A6_CKPT_DIR:-}" ] || die "resume 必须显式给 A6_CKPT_DIR（short 用的同一目录）"
     [ -n "$(find "$A6_CKPT_DIR" -maxdepth 1 -name 'ckpt_*.pt' -print -quit 2>/dev/null)" ] || die "resume 缺 checkpoint: $A6_CKPT_DIR"
-    [ -f "$A6_CKPT_DIR/ckpt_000000000005000.pt" ] || die "resume 缺 5K checkpoint: $A6_CKPT_DIR/ckpt_000000000005000.pt"
+    _ck5="$(ckpt_name 5000)"
+    [ -f "$A6_CKPT_DIR/$_ck5" ] || die "resume 缺 5K checkpoint: $A6_CKPT_DIR/$_ck5"
 fi
 A6_CKPT_DIR="${A6_CKPT_DIR:-$A6_OUT/ckpt_${A6_MODE}}"
 [ "${A6_CKPT_DIR:0:1}" = "/" ] || die "A6_CKPT_DIR 须为绝对路径"

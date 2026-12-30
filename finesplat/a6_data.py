@@ -124,22 +124,36 @@ def masks(scene, obj, src, index, size, erode=2):
 def select(scene, obj, src, candidates, seed, scan_span=(20, 40)):
     frames = obj["frames"]
     rng = np.random.default_rng(seed)
-    mode = obj.get("frame_window_mode", "video").lower()
+    mode = str(obj.get("frame_window_mode", "video")).lower()
     if src == "scannetpp":
         low, high = map(int, scan_span)
-        high = min(high, len(frames)-1)
-        span = int(rng.integers(low, high+1))
-        start = int(rng.integers(len(frames)-span))
-        candidates = range(start, start+span+1)
+        high = min(high, len(frames) - 1)
+        span = int(rng.integers(low, high + 1))
+        start = int(rng.integers(len(frames) - span))
+        candidates = range(start, start + span + 1)
+        good = [i for i in candidates if frames[i].get("depth_path")]
+        c, n = choose_context_novel_indices(good, 10, 5, "uniform", rng)
+        if c[-1] - c[0] < low:
+            raise ValueError("ScanNet++ depth span too short")
     elif mode == "random":
-        candidates = range(len(frames))
-    elif mode != "video":
+        # Unordered scenes (e.g. BlendedMVS): camera order is meaningless, so a
+        # uniform linspace over the full pool would always pick the same 10
+        # context frames. Draw 10 context + 5 novel frames by seeded sampling
+        # without replacement from the full pool (P1-E).
+        good = [i for i in range(len(frames)) if src == "dl3dv" or frames[i].get("depth_path")]
+        if len(good) < 15:
+            raise ValueError(f"unordered scene candidates {len(good)} < 15")
+        perm = rng.permutation(len(good))
+        c = sorted(int(good[perm[k]]) for k in range(10))
+        n = sorted(int(good[perm[k]]) for k in range(10, 15))
+    elif mode == "video":
+        good = [i for i in candidates if src == "dl3dv" or frames[i].get("depth_path")]
+        c, n = choose_context_novel_indices(good, 10, 5, "uniform", rng)
+    else:
         raise ValueError(f"unknown frame_window_mode {mode}")
-    good = [i for i in candidates if src == "dl3dv" or frames[i].get("depth_path")]
-    c, n = choose_context_novel_indices(good, 10, 5, "uniform", rng)
-    if src == "scannetpp" and c[-1]-c[0] < low:
-        raise ValueError("ScanNet++ depth span too short")
-    paths = [str((Path(scene).parent / frames[i]["file_path"]).resolve(strict=True)) for i in c+n]
+    if len(set(c)) != 10 or len(set(n)) != 5 or (set(c) & set(n)):
+        raise ValueError(f"bad C/N selection: C={c} N={n}")
+    paths = [str((Path(scene).parent / frames[i]["file_path"]).resolve(strict=True)) for i in c + n]
     if len(set(paths)) != 15:
         raise ValueError(f"duplicate RGB paths {paths}")
     return c, n, paths

@@ -46,6 +46,153 @@ def _getk(txt: str, key: str) -> str:
     return m.group(1).strip().strip('"').strip("'")
 
 
+def _sha256_file(path: str) -> str:
+    import hashlib
+    return hashlib.sha256(open(path, "rb").read()).hexdigest()
+
+
+def _load_a6_runtime(code_dir: str):
+    import importlib.util
+    path = os.path.join(code_dir, "a6_runtime.py")
+    if not os.path.isfile(path):
+        raise SystemExit(f"❌ 缺 a6_runtime.py: {path}")
+    spec = importlib.util.spec_from_file_location("_a6_rt_13b", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def validate_a6_calibration(calib_path: str, init_ckpt: str, manifest: str, yaml_path: str,
+                            code_dir: str, required: bool) -> dict:
+    """Fail-closed validation of a locked A6 calibration file (P1-C)."""
+    import json
+    if not calib_path:
+        if required:
+            raise SystemExit("❌ 该模式必须提供 --a6-calibration-file（已锁定标定；calib 模式不需要）")
+        return {}
+    if not os.path.isfile(calib_path):
+        raise SystemExit(f"❌ 标定文件不存在: {calib_path}")
+    try:
+        obj = json.loads(open(calib_path, encoding="utf-8").read())
+    except Exception as exc:
+        raise SystemExit(f"❌ 标定文件不是合法 JSON: {calib_path}: {exc}")
+    if not isinstance(obj, dict):
+        raise SystemExit("❌ 标定文件不是 JSON 对象")
+    if obj.get("format") != "E6-2-A6-calibration-v3":
+        raise SystemExit(f"❌ 标定文件 format 不符: {obj.get('format')!r}（需 E6-2-A6-calibration-v3）")
+    if obj.get("status") != "ok":
+        raise SystemExit(f"❌ 标定未通过门禁: status={obj.get('status')!r} warnings={obj.get('warnings')}")
+    if int(obj.get("windows_fixed", -1)) != 32:
+        raise SystemExit(f"❌ 标定窗口数 {obj.get('windows_fixed')} != 32")
+    if not isinstance(obj.get("windows"), list) or len(obj["windows"]) != 32 or not obj.get("windows_sha256"):
+        raise SystemExit("❌ 标定文件缺 32 个实际窗口记录或 windows_sha256")
+    if obj.get("warnings"):
+        raise SystemExit(f"❌ 标定 warnings 非空: {obj['warnings'][:3]}")
+    if obj.get("step_equivalent") != 3000:
+        raise SystemExit(f"❌ 标定 step_equivalent={obj.get('step_equivalent')!r} != 3000")
+    counts = obj.get("window_source_counts") or {}
+    exp_counts = {"hypersim": 4, "ue": 6, "gobjaverse": 4, "blendedmvs": 4,
+                  "wildrgbd": 3, "scannetpp": 6, "dl3dv": 5}
+    if counts != exp_counts:
+        raise SystemExit(f"❌ 标定 window_source_counts 不符: {counts!r} != {exp_counts!r}")
+    try:
+        import hashlib
+        blob = json.dumps(obj["windows"], sort_keys=True, ensure_ascii=False,
+                          separators=(",", ":")).encode("utf-8")
+        got_w = hashlib.sha256(blob).hexdigest()
+    except Exception as exc:
+        raise SystemExit(f"❌ 标定 windows 不可哈希: {exc}")
+    if obj.get("windows_sha256") != got_w:
+        raise SystemExit("❌ 标定 windows_sha256 与 windows 内容不符（窗口记录被篡改）")
+    ph = obj.get("payload_sha256")
+    if not isinstance(ph, str) or len(ph) != 64:
+        raise SystemExit("❌ 标定缺 payload_sha256")
+    body = {k: v for k, v in obj.items() if k != "payload_sha256"}
+    blob = json.dumps(body, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+                      allow_nan=False).encode("utf-8")
+    if hashlib.sha256(blob).hexdigest() != ph:
+        raise SystemExit("❌ 标定 payload_sha256 校验失败（有效载荷被篡改）")
+    if obj.get("checkpoint_sha256") != _sha256_file(init_ckpt):
+        raise SystemExit("❌ 标定 checkpoint_sha256 与 --init-ckpt 不符（错起点）")
+    if not manifest or not os.path.isfile(manifest):
+        raise SystemExit("❌ 校验标定需要 --a6-manifest 指向实际 manifest")
+    if obj.get("manifest_sha256") != _sha256_file(manifest):
+        raise SystemExit("❌ 标定 manifest_sha256 与 --a6-manifest 不符（错清单）")
+    rt = _load_a6_runtime(code_dir)
+    try:
+        cur_code = rt.code_hash(code_dir)
+    except Exception as exc:
+        raise SystemExit(f"❌ 代码快照哈希失败: {exc}")
+    if obj.get("code_sha256") != cur_code:
+        raise SystemExit("❌ 标定 code_sha256 与当前代码快照不符（代码已变，需重跑 calib）")
+    keys = ("input_distance", "target_depth", "target_coverage", "chamfer")
+    lw = obj.get("locked_weights") or {}
+    for k in keys:
+        v = lw.get(k)
+        if not isinstance(v, (int, float)) or not (v > 0) or v != v or v in (float("inf"), float("-inf")):
+            raise SystemExit(f"❌ 标定 locked_weights.{k} 缺失或非有限正数: {v!r}")
+    sug = obj.get("suggested_weights") or {}
+    changed = any(sug.get(k) is not None and abs(float(sug[k]) - float(lw[k])) > 1e-9
+                  for k in ("target_depth", "target_coverage", "chamfer"))
+    if changed and not str(obj.get("adjustment_note") or "").strip():
+        raise SystemExit("❌ locked_weights 与 suggested_weights 不同但 adjustment_note 为空")
+    from omegaconf import OmegaConf
+    cfg = OmegaConf.load(yaml_path)
+    yw = {"input_distance": float(cfg.training.a6_input_distance_weight),
+          "target_depth": float(cfg.training.a6_target_depth_weight),
+          "target_coverage": float(cfg.training.a6_coverage_weight),
+          "chamfer": float(cfg.training.a6_chamfer_weight)}
+    for k in keys:
+        if abs(yw[k] - float(lw[k])) > 1e-9 * max(1.0, abs(yw[k])):
+            raise SystemExit(f"❌ yaml 的 a6_{k}_weight={yw[k]} 与标定 locked_weights.{k}={lw[k]} 不符")
+    recipe = rt.config_fingerprint(cfg)["sha256"]
+    if obj.get("recipe_sha256") != recipe:
+        raise SystemExit("❌ 标定 recipe_sha256 与当前训练配方不符（超参或权重被改）")
+    print(f"  ✅ 标定校验通过: status=ok locked={lw} basis={obj.get('locked_basis')} windows=32")
+    return {"locked_weights": lw, "recipe_sha256": recipe, "code_sha256": cur_code}
+
+
+def verify_a6_init_model(register_path: str, repo: str, cfg_path: str, init_ckpt: str) -> dict:
+    """Build the real A6TwoExpert model and check every state key/shape against EMA."""
+    import importlib
+    import importlib.util
+    import torch
+    from omegaconf import OmegaConf
+    if not register_path or not os.path.isfile(register_path):
+        raise SystemExit(f"❌ --verify-init-model 需要 --a6-register 指向 156_register_a6_model.py: {register_path!r}")
+    repo = os.path.abspath(repo or os.getcwd())
+    if repo not in sys.path:
+        sys.path.insert(0, repo)
+    spec = importlib.util.spec_from_file_location("_a6_reg_13b", register_path)
+    reg = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(reg)
+    dotted = reg.register(repo, verbose=False)
+    mod_name, cls_name = dotted.rsplit(".", 1)
+    cls = getattr(importlib.import_module(mod_name), cls_name)
+    cfg = OmegaConf.load(cfg_path)
+    old_perc = cfg.training.get("perceptual_loss_weight", 0.0)
+    cfg.training.perceptual_loss_weight = 0.0   # 只为构造 state_dict，避免下载 VGG 权重
+    model = cls(cfg)
+    sd = model.state_dict()
+    del model
+    ck = torch.load(init_ckpt, map_location="cpu", weights_only=False)
+    ema = ck.get("ema") if isinstance(ck, dict) else None
+    if not isinstance(ema, dict) or not ema:
+        raise SystemExit(f"❌ 起点 ckpt 无 ema state_dict: {init_ckpt}")
+    missing = sorted(set(sd) - set(ema))
+    extra = sorted(set(ema) - set(sd))
+    shape = [(k, tuple(sd[k].shape), tuple(ema[k].shape)) for k in sd
+             if k in ema and tuple(sd[k].shape) != tuple(ema[k].shape)]
+    if missing or shape:
+        raise SystemExit(
+            f"❌ 起点 EMA 与真实 A6 模型不匹配: missing={missing[:8]} shape_mismatch={shape[:8]} "
+            f"(model_keys={len(sd)}, ema_keys={len(ema)}, extra={extra[:5]})")
+    if extra:
+        print(f"  ⚠️ 起点 EMA 含 {len(extra)} 个模型外键（load_ckpt strict=False 会忽略）: {extra[:5]}")
+    print(f"  ✅ 起点 EMA 与真实 A6 模型匹配: {len(sd)} keys")
+    return {"n_keys": len(sd), "extra": extra}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="生成运行 yaml 并跑 01g 断言")
     ap.add_argument("--src", required=True, help="机器无关的实验 yaml")
@@ -80,6 +227,11 @@ def main() -> int:
     ap.add_argument("--expect-opacity-bias", default="", help="硬断言 model.gaussians.opacity_bias")
     ap.add_argument("--expect-scale-bias", default="", help="硬断言 model.gaussians.scale_bias")
     ap.add_argument("--skip-01g", action="store_true", help="跳过 01g（只调试 yaml 生成时用）")
+    ap.add_argument("--a6-code-dir", default="", help="A6 代码快照目录（写入 training.a6_code_dir，默认本脚本所在目录）")
+    ap.add_argument("--a6-require-calibration", action="store_true", help="A6 消费标定模式：必须给 --a6-calibration-file 且校验通过")
+    ap.add_argument("--a6-register", default="", help="156_register_a6_model.py 路径（--verify-init-model 用）")
+    ap.add_argument("--repo", default="", help="已打补丁的隔离 2Xplat 仓库路径（--verify-init-model 用）")
+    ap.add_argument("--verify-init-model", action="store_true", help="用真实 A6TwoExpert 模型核对起点 EMA 的必需键与形状")
     a = ap.parse_args()
 
     for p, label in ((a.src, "源 yaml"), (a.data_list, "数据清单"),
@@ -182,6 +334,10 @@ def main() -> int:
         txt = _setk(txt, "perceptual_loss_weight", "0.0")
         overridden.append("perceptual_loss_weight=0.0（⚠️ 偏离官方 0.2）")
 
+    _a6_code_dir = ""
+    if "A6TwoExpert" in a.class_name:
+        _a6_code_dir = os.path.abspath(a.a6_code_dir or _THIS_DIR)
+        txt = _setk(txt, "a6_code_dir", f'"{_a6_code_dir}"')
     os.makedirs(os.path.dirname(os.path.abspath(a.dst)), exist_ok=True)
     with open(a.dst, "w", encoding="utf-8", newline="\n") as f:
         f.write(txt)
@@ -215,6 +371,11 @@ def main() -> int:
                 f"（r0 应为 exp768_p8_gpp16_e6_2_depth.yaml）"
             )
         print("  ✅ 起点 ckpt 与 yaml 的 gpp 一致")
+    if "A6TwoExpert" in a.class_name and (a.verify_init_model or a.a6_register):
+        verify_a6_init_model(a.a6_register, a.repo or os.getcwd(), a.dst, a.init_ckpt)
+    if "A6TwoExpert" in a.class_name:
+        validate_a6_calibration(a.a6_calibration_file, a.init_ckpt, a.a6_manifest, a.dst,
+                                _a6_code_dir or _THIS_DIR, required=a.a6_require_calibration)
     print(f"     res={res} gpp={gpp} stop_steps={a.stop_steps} ckpt_every={a.ckpt_every} "
           f"batch=[{a.batch}] resume={a.resume}")
     if overridden:

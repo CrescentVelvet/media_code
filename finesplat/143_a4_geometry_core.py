@@ -835,6 +835,190 @@ def explicit_image_contributions(means2d: torch.Tensor, conics: torch.Tensor,
     return Fm, Am, by, ED
 
 
+LARGE_RADIUS_PX = 16.0
+BREAKDOWN_KEYS = ("all", "front", "in_tol", "off", "large")
+
+
+def sigma_px_from_conics(conics: torch.Tensor) -> torch.Tensor:
+    """1-sigma projected radius in pixels from gsplat conics (A, B, C)."""
+    c0, c1, c2 = conics[..., 0], conics[..., 1], conics[..., 2]
+    tr = c0 + c2
+    disc = torch.sqrt(((c0 - c2) ** 2 + 4.0 * c1 * c1).clamp_min(0.0))
+    lam_min = 0.5 * (tr - disc)
+    return lam_min.clamp_min(1e-12).rsqrt()
+
+
+def _breakdown_tensors(w, gd, Dp, tp, pix_in, large_flag):
+    """Split compositing weights w (...,K) into the five contribution classes."""
+    diff = gd - Dp
+    front = (gd < (Dp - tp)).float()
+    in_tol = (diff.abs() <= tp).float()
+    off = (diff.abs() > tp).float()
+    pin = pix_in.float()
+    return {
+        "all": w * pin,
+        "front": w * front * pin,
+        "in_tol": w * in_tol * pin,
+        "off": w * off * pin,
+        "large": w * large_flag.float() * pin,
+    }
+
+
+def explicit_contribution_breakdown(means2d: torch.Tensor, conics: torch.Tensor,
+                                    opacities: torch.Tensor, depths: torch.Tensor,
+                                    gauss_dist: torch.Tensor, gt_depth: torch.Tensor,
+                                    tau: torch.Tensor, large_px: float = LARGE_RADIUS_PX,
+                                    pixel_mask: torch.Tensor | None = None):
+    """Explicit per-pixel depth-sorted compositing breakdown (reference).
+
+    Returns (maps, by) where both are dicts over BREAKDOWN_KEYS:
+      all     sum_p w_i                         (all visible compositing weight)
+      front   sum_p w_i * 1[d_i < D - tau]      (old F semantics)
+      in_tol  sum_p w_i * 1[|d_i - D| <= tau]   (near-surface, includes large spheres)
+      off     sum_p w_i * 1[|d_i - D| > tau]    (off-plane both directions)
+      large   sum_p w_i * 1[sigma_px_i > large_px]  (contribution of large-radius gaussians)
+    maps are (H, W); by are (N,) per-gaussian sums (in original gaussian order).
+    """
+    H, W = gt_depth.shape[-2:]
+    dev = means2d.device
+    N = int(means2d.shape[0])
+    ys, xs = torch.meshgrid(torch.arange(H, device=dev), torch.arange(W, device=dev), indexing="ij")
+    pix = torch.stack([xs.reshape(-1), ys.reshape(-1)], dim=-1).float() + 0.5
+    order = torch.argsort(depths.detach(), stable=True)
+    ms, cs, os_, ds = means2d[order], conics[order], opacities[order], gauss_dist[order]
+    dx = pix[:, None, 0] - ms[None, :, 0]
+    dy = pix[:, None, 1] - ms[None, :, 1]
+    sigma = 0.5 * (cs[None, :, 0] * dx * dx + cs[None, :, 2] * dy * dy) + cs[None, :, 1] * dx * dy
+    raw = os_[None, :] * torch.exp(-sigma)
+    enabled = (sigma >= 0.0) & (raw >= ALPHA_THRESHOLD)
+    alpha = torch.clamp_max(raw, ALPHA_MAX) * enabled.float()
+    keep = 1.0 - alpha
+    pref = torch.cumprod(keep, dim=-1)
+    t_pre = torch.cat([torch.ones_like(pref[..., :1]), pref[..., :-1]], dim=-1)
+    stop = enabled & (t_pre * keep <= TRANSMITTANCE_STOP)
+    stopped = torch.cumsum(stop.to(torch.int32), dim=-1) > 0
+    w = t_pre * alpha * (enabled & (~stopped)).float()
+    Dp = gt_depth.reshape(-1)[:, None]
+    tp = tau.reshape(-1)[:, None].clamp_min(1e-8)
+    sig = sigma_px_from_conics(cs)
+    cats = _breakdown_tensors(w, ds[None, :], Dp, tp, torch.ones(w.shape[0], 1, device=dev),
+                              (sig > float(large_px))[None, :])
+    if pixel_mask is not None:
+        m = pixel_mask.reshape(-1).to(dev).bool()
+    else:
+        m = None
+    maps, by = {}, {}
+    for k in BREAKDOWN_KEYS:
+        v = cats[k]
+        maps[k] = v.sum(-1).view(H, W)
+        contrib = v.sum(0)
+        if m is not None:
+            contrib = contrib * m.float()
+            maps[k] = maps[k] * m.view(H, W).float()
+        by[k] = torch.zeros(N, device=dev, dtype=torch.float32).index_add(0, order, contrib)
+    return maps, by
+
+
+def tile_contribution_breakdown(means2d: torch.Tensor, conics: torch.Tensor,
+                                opacities: torch.Tensor, flatten_ids: torch.Tensor,
+                                isect_offsets: torch.Tensor, gauss_dist: torch.Tensor,
+                                gt_depth: torch.Tensor, tau: torch.Tensor,
+                                image_size: tuple[int, int],
+                                large_px: float = LARGE_RADIUS_PX,
+                                tile_size: int = TILE_SIZE, tile_chunk_cap: int = 2_000_000,
+                                pixel_mask: torch.Tensor | None = None):
+    """Tile-based token-by-token compositing breakdown (same semantics as explicit)."""
+    H, W = image_size
+    N = int(means2d.shape[0])
+    dev = means2d.device
+    keys = BREAKDOWN_KEYS
+    maps_flat = {k: torch.zeros(H * W, device=dev, dtype=torch.float32) for k in keys}
+    by = {k: torch.zeros(N, device=dev, dtype=torch.float32) for k in keys}
+    if flatten_ids.numel() == 0:
+        return {k: v.view(H, W) for k, v in maps_flat.items()}, by
+    tw = (W + tile_size - 1) // tile_size
+    th = (H + tile_size - 1) // tile_size
+    offs = (isect_offsets.reshape(-1, th, tw)[0].reshape(-1).long()
+            if isect_offsets.numel() != th * tw else isect_offsets.reshape(-1).long())
+    starts = offs
+    ends = torch.cat([starts[1:], torch.tensor([flatten_ids.numel()], device=dev, dtype=torch.long)])
+    lens = ends - starts
+    nonempty = torch.nonzero(lens > 0, as_tuple=False).reshape(-1)
+    if pixel_mask is not None:
+        mm = pixel_mask.to(dev).bool().contiguous()
+        ph, pw = th * tile_size, tw * tile_size
+        if tuple(mm.shape[-2:]) != (ph, pw):
+            pad = torch.zeros(ph, pw, device=dev, dtype=torch.bool)
+            pad[:H, :W] = mm
+            mm = pad
+        hit = mm.reshape(th, tile_size, tw, tile_size).any(dim=(1, 3)).reshape(-1)
+        nonempty = nonempty[hit[nonempty]]
+    if nonempty.numel() == 0:
+        return {k: v.view(H, W) for k, v in maps_flat.items()}, by
+    ys, xs = torch.meshgrid(torch.arange(tile_size, device=dev),
+                            torch.arange(tile_size, device=dev), indexing="ij")
+    pix_off = torch.stack([xs.reshape(-1), ys.reshape(-1)], dim=-1).float() + 0.5
+    P = tile_size * tile_size
+    max_len_all = int(lens[nonempty].max().item())
+    per_chunk = max(1, min(32, int(tile_chunk_cap) // max(1, P * max_len_all)))
+    for bi in range(0, int(nonempty.numel()), per_chunk):
+        tids = nonempty[bi:bi + per_chunk]
+        st = starts[tids]
+        ln = lens[tids]
+        K = int(ln.max().item())
+        ar = torch.arange(K, device=dev)[None, :]
+        valid = ar < ln[:, None]
+        pos = torch.clamp(st[:, None] + ar, max=flatten_ids.numel() - 1)
+        gid = flatten_ids[pos]
+        means = means2d[gid]
+        con = conics[gid]
+        opa = opacities[gid]
+        gd = gauss_dist[gid]
+        tx = torch.remainder(tids, tw).float()
+        ty = torch.div(tids, tw, rounding_mode="floor").float()
+        pix = torch.stack([tx * tile_size, ty * tile_size], dim=-1)[:, None, :] + pix_off[None, :, :]
+        px, py = pix[..., 0], pix[..., 1]
+        pix_in = (px < W) & (py < H)
+        pxi = torch.clamp(px.long(), 0, W - 1)
+        pyi = torch.clamp(py.long(), 0, H - 1)
+        dx = px[:, :, None] - means[:, None, :, 0]
+        dy = py[:, :, None] - means[:, None, :, 1]
+        c0, c1, c2 = con[:, None, :, 0], con[:, None, :, 1], con[:, None, :, 2]
+        sigma = 0.5 * (c0 * dx * dx + c2 * dy * dy) + c1 * dx * dy
+        raw = opa[:, None, :] * torch.exp(-sigma)
+        enabled = (sigma >= 0.0) & (raw >= ALPHA_THRESHOLD) & valid[:, None, :]
+        alpha = torch.clamp_max(raw, ALPHA_MAX) * enabled.float()
+        keep = 1.0 - alpha
+        pref = torch.cumprod(keep, dim=-1)
+        t_pre = torch.cat([torch.ones_like(pref[..., :1]), pref[..., :-1]], dim=-1)
+        stop = enabled & (t_pre * keep <= TRANSMITTANCE_STOP)
+        stopped = torch.cumsum(stop.to(torch.int32), dim=-1) > 0
+        w = t_pre * alpha * (enabled & (~stopped)).float()
+        Dp = gt_depth[pyi, pxi][:, :, None]
+        tp = tau[pyi, pxi][:, :, None].clamp_min(1e-8)
+        sig = sigma_px_from_conics(con)                       # (tiles, K)
+        large_flag = (sig > float(large_px))[:, None, :].expand_as(w)
+        cats = _breakdown_tensors(w, gd[:, None, :], Dp, tp, pix_in[:, :, None], large_flag)
+        pix_flat = (pyi * W + pxi).reshape(-1)
+        gid_flat = gid.reshape(-1)
+        for k in keys:
+            v = cats[k]
+            maps_flat[k] = maps_flat[k].index_add(0, pix_flat, v.sum(-1).reshape(-1))
+            by[k] = by[k].index_add(0, gid_flat, v.sum(1).reshape(-1))
+    return {k: v.view(H, W) for k, v in maps_flat.items()}, by
+
+
+def visible_contribution_breakdown_from_meta(meta: dict, n_gaussians: int,
+                                             gauss_dist: torch.Tensor, gt_depth: torch.Tensor,
+                                             tau: torch.Tensor, image_size: tuple[int, int],
+                                             large_px: float = LARGE_RADIUS_PX,
+                                             pixel_mask: torch.Tensor | None = None):
+    means, conics, opac, ids, offs = _as_meta_fields(meta, n_gaussians, gt_depth.device)
+    return tile_contribution_breakdown(
+        means, conics, opac, ids, offs, gauss_dist, gt_depth, tau, image_size,
+        large_px=large_px, tile_size=int(meta.get("tile_size", TILE_SIZE)), pixel_mask=pixel_mask)
+
+
 def tau_from_depth(gt_depth_norm: torch.Tensor, scale_f: torch.Tensor | float) -> torch.Tensor:
     sf = torch.as_tensor(scale_f, device=gt_depth_norm.device, dtype=torch.float32)
     return torch.maximum(0.01 * sf, 0.005 * gt_depth_norm)

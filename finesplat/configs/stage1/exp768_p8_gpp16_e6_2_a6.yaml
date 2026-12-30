@@ -108,6 +108,20 @@ training:
   a6_chamfer_max_normalized: 0.20
   a6_visibility_tau_abs_m: 0.01
   a6_visibility_tau_rel: 0.005
+  a6_visibility_tau_abs_m_by_source:
+    hypersim: 0.01
+    ue: 0.01
+    gobjaverse: 0.01
+    blendedmvs: 0.0
+    wildrgbd: 0.01
+    scannetpp: 0.01
+  a6_visibility_tau_rel_by_source:
+    hypersim: 0.005
+    ue: 0.005
+    gobjaverse: 0.005
+    blendedmvs: 0.02
+    wildrgbd: 0.008
+    scannetpp: 0.01
   a6_visibility_multi: 1.0
   a6_visibility_single: 0.7
   a6_visibility_occluded: 0.2
@@ -118,4 +132,5 @@ training:
   a6_random_bg_seed: 777
   a6_init_ckpt: ""
   a6_calibration_file: ""
+  a6_code_dir: ""
   a6_log_dir: ""

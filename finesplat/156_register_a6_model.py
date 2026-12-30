@@ -55,6 +55,14 @@ DEFAULTS = {
     "chamfer_max_normalized": 0.20,
     "visibility_tau_abs_m": 0.01,
     "visibility_tau_rel": 0.005,
+    # Per-source initial tolerances (P1-E). metres -> normalised via scale_f.
+    # blendedmvs has no metric scale: relative-only tolerance (tau_abs = 0).
+    "visibility_tau_abs_m_by_source": {
+        "hypersim": 0.01, "ue": 0.01, "gobjaverse": 0.01,
+        "blendedmvs": 0.0, "wildrgbd": 0.01, "scannetpp": 0.01},
+    "visibility_tau_rel_by_source": {
+        "hypersim": 0.005, "ue": 0.005, "gobjaverse": 0.005,
+        "blendedmvs": 0.02, "wildrgbd": 0.008, "scannetpp": 0.01},
     "visibility_multi": 1.0,
     "visibility_single": 0.7,
     "visibility_occluded": 0.2,
@@ -84,6 +92,22 @@ def _cfg(config: Any, key: str, default: Any) -> Any:
         except Exception:
             pass
     return float(default)
+
+
+def _cfg_map(config: Any, key: str, default: dict) -> dict:
+    """Read a per-source mapping from config.training (scalar -> all sources)."""
+    for prefix in ("a6_", "a5_"):
+        try:
+            v = config.training.get(f"{prefix}{key}", None)
+        except Exception:
+            v = None
+        if v is None:
+            continue
+        if hasattr(v, "items"):
+            return {**{k: float(x) for k, x in default.items()},
+                    **{str(k): float(x) for k, x in v.items()}}
+        return {k: float(v) for k in default}
+    return dict(default)
 
 
 def _as_bvt(t: torch.Tensor | None) -> torch.Tensor | None:
@@ -488,52 +512,12 @@ def _chamfer_grid_counts(ed: torch.Tensor, alpha: torch.Tensor, gt: torch.Tensor
     return n_gt, n_pred, n_views
 
 
-def region_metrics(region_bits: torch.Tensor | None,
-                   region_present: torch.Tensor | None,
-                   alpha_c: torch.Tensor | None, alpha_n: torch.Tensor | None,
-                   input_valid: torch.Tensor | None, target_valid: torch.Tensor | None,
-                   context_views: int) -> dict[str, dict[str, Any]]:
-    """Per-region trusted-surface statistics (after erosion, valid-depth gated)."""
-    out = {name: {"annotated_views": 0, "nonempty_views": 0, "c_nonempty_views": 0,
-                  "n_nonempty_views": 0, "pixels": 0, "alpha_lt_098": 0,
-                  "alpha_lt_098_frac": None} for name in REGION_NAMES}
-    if region_bits is None:
-        return out
-    rb = region_bits.detach().to(torch.uint8)
-    if rb.ndim == 3:
-        rb = rb.unsqueeze(0)
-    B = int(rb.shape[0])
-    rp = region_present.detach() if region_present is not None else None
-    if rp is not None and rp.ndim == 1:
-        rp = rp.unsqueeze(0)
-    ac = alpha_c.detach() if alpha_c is not None else None
-    an = alpha_n.detach() if alpha_n is not None else None
-    cv = input_valid.detach().bool() if input_valid is not None else None
-    nv = target_valid.detach().bool() if target_valid is not None else None
-    c = int(context_views)
-    for k, name in enumerate(REGION_NAMES):
-        bit = 1 << k
-        rec = out[name]
-        low = total = 0
-        for bi in range(B):
-            mask = (rb[bi] & bit) != 0
-            annot = ((rp[bi] & bit) != 0) if rp is not None else mask.flatten(1).any(1)
-            nonempty = mask.flatten(1).any(1)
-            rec["annotated_views"] += int(annot.sum().item())
-            rec["nonempty_views"] += int((annot & nonempty).sum().item())
-            rec["c_nonempty_views"] += int((annot[:c] & nonempty[:c]).sum().item())
-            rec["n_nonempty_views"] += int((annot[c:] & nonempty[c:]).sum().item())
-            mc = mask[:c] & (cv[bi][:c] if cv is not None else torch.ones_like(mask[:c]))
-            mn = mask[c:] & (nv[bi][c:c + mask.shape[0] - c] if nv is not None
-                             else torch.ones_like(mask[c:]))
-            rec["pixels"] += int(mc.sum().item()) + int(mn.sum().item())
-            if ac is not None and an is not None and ac.shape[1] == c and an.shape[1] == mask.shape[0] - c:
-                low += int(((ac[bi] < 0.98) & mc).sum().item())
-                low += int(((an[bi] < 0.98) & mn).sum().item())
-                total += int(mc.sum().item()) + int(mn.sum().item())
-        rec["alpha_lt_098"] = low
-        rec["alpha_lt_098_frac"] = (float(low) / float(total)) if total else None
-    return out
+def region_metrics(region_bits, region_present, alpha_c, alpha_n,
+                   input_valid, target_valid, context_views):
+    """Delegate to the canonical implementation in a6_runtime (P1-B shape-safe)."""
+    from a6_runtime import region_metrics as _canonical_region_metrics
+    return _canonical_region_metrics(region_bits, region_present, alpha_c, alpha_n,
+                                     input_valid, target_valid, context_views)
 
 
 def compute_a6_geometry(model: Any, g: Any, cameras: Any,
@@ -704,7 +688,12 @@ def _make_a6_class(A5Class):
 
         def __init__(self, config):
             super().__init__(config)
-            self._a6_weights = {k: _cfg(config, k, v) for k, v in DEFAULTS.items()}
+            self._a6_weights = {k: _cfg(config, k, v) for k, v in DEFAULTS.items()
+                                if not isinstance(v, dict)}
+            self._a6_tau_abs = _cfg_map(config, "visibility_tau_abs_m_by_source",
+                                        DEFAULTS["visibility_tau_abs_m_by_source"])
+            self._a6_tau_rel = _cfg_map(config, "visibility_tau_rel_by_source",
+                                        DEFAULTS["visibility_tau_rel_by_source"])
             self._a6_context_views = int(config.data.get("a6_context_views", 10))
             self._a6_novel_views = int(config.data.get("a6_novel_views", 5))
             self._a6_calibrate = os.environ.get("HISI_B200_A6_CALIBRATE", "0") == "1"
@@ -862,6 +851,8 @@ def _make_a6_class(A5Class):
                         or input_depth is None or input_valid is None):
                     raise ValueError(f"A6 深度源 {sname} 缺 depth/valid 张量，禁止静默跳过可见性")
                 sf = sf_all[bi, 0] if sf_all.numel() else 1.0
+                tau_abs = float(self._a6_tau_abs.get(sname, self._a6_weights["visibility_tau_abs_m"]))
+                tau_rel = float(self._a6_tau_rel.get(sname, self._a6_weights["visibility_tau_rel"]))
                 vres = compute_gt_visibility(
                     target_depth_n[bi:bi + 1], target_valid_n[bi:bi + 1],
                     input_depth[bi:bi + 1], input_valid[bi:bi + 1],
@@ -869,15 +860,14 @@ def _make_a6_class(A5Class):
                     cameras.pred_t_fxfycxcy[bi:bi + 1, c:c + n],
                     cameras.pred_i_c2w[bi:bi + 1], cameras.pred_i_fxfycxcy[bi:bi + 1],
                     sf, float(self.max_dist),
-                    float(self._a6_weights["visibility_tau_abs_m"]),
-                    float(self._a6_weights["visibility_tau_rel"]),
+                    tau_abs, tau_rel,
                     float(self._a6_weights["visibility_multi"]),
                     float(self._a6_weights["visibility_single"]),
                     float(self._a6_weights["visibility_occluded"]),
                     float(self._a6_weights["visibility_unknown"]))
                 vis_weight[bi:bi + 1] = vres["weight"]
                 vis_code_all[bi:bi + 1] = vres["code"]
-                vis_reason[bi] = {"source": sname}
+                vis_reason[bi] = {"source": sname, "tau_abs_m": tau_abs, "tau_rel": tau_rel}
                 vis_reason[bi].update(vres["stats"])
 
             c_mask_for_bg = c_opaque & c_valid_cov
@@ -952,11 +942,13 @@ def _make_a6_class(A5Class):
                 "vis_occluded_frac": float((vis_code_all == 2).float().mean().item()),
                 "vis_unknown_frac": float((vis_code_all >= 3).float().mean().item()),
                 "vis_reason": vis_reason,
-                "coverage": {k: (bool(cov[k]) if k.endswith("_valid") else cov[k])
-                             for k in ("c_valid", "n_valid", "c_pixels", "n_pixels",
-                                       "n_enhanced_pixels", "n_standard_pixels",
-                                       "c_needed_pixels", "n_needed_pixels",
-                                       "n_enhanced_needed_pixels", "c_low_frac", "n_low_frac")},
+                "coverage": {**{k: (bool(cov[k]) if k.endswith("_valid") else cov[k])
+                                for k in ("c_valid", "n_valid", "c_pixels", "n_pixels",
+                                          "n_enhanced_pixels", "n_standard_pixels",
+                                          "c_needed_pixels", "n_needed_pixels",
+                                          "n_enhanced_needed_pixels", "c_low_frac", "n_low_frac")},
+                             "c_grad_active": bool(cov["c_needed_pixels"] > 0),
+                             "n_grad_active": bool(cov["n_needed_pixels"] > 0)},
                 "coverage_total": float(cov["total"].detach().item()),
                 "regions": regions,
                 "input_distance_raw": float(geo["raw"]["input_distance"].detach().item()),

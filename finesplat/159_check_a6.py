@@ -657,6 +657,7 @@ def test_runtime_helpers() -> dict[str, Any]:
                          "a6_coverage_weight": 0.83713135, "a6_chamfer_weight": 177.83908},
             "model": {"mvp_weights_path": str(init)},
         })
+        cfg.training.a6_code_dir = str(HERE)
         fp = RUNTIME.configure(cfg, world_size=8, rank=0)
         assert fp["manifest_sha256"] == hashlib.sha256(man.read_bytes()).hexdigest()
         assert fp["init_ckpt_sha256"] == hashlib.sha256(init.read_bytes()).hexdigest()
@@ -664,11 +665,12 @@ def test_runtime_helpers() -> dict[str, Any]:
         assert st["format"] == RUNTIME.FORMAT and st["step"] == 5 and st["world_size"] == 8
         # fingerprint changes when a numeric recipe field changes
         cfg2 = OmegaConf.merge(cfg, {"training": {"lr": 2.0e-6}})
-        assert RUNTIME.fingerprint(cfg2)["config_sha256"] != fp["config_sha256"]
+        assert RUNTIME.fingerprint(cfg2)["recipe_sha256"] != fp["recipe_sha256"]
         # stop_steps / resume_ckpt / reset_training_state do NOT change the fingerprint
         cfg3 = OmegaConf.merge(cfg, {"training": {"stop_steps": 20000, "resume_ckpt": "/tmp/x",
                                                   "reset_training_state": False}})
-        assert RUNTIME.fingerprint(cfg3)["config_sha256"] == fp["config_sha256"]
+        assert RUNTIME.fingerprint(cfg3)["recipe_sha256"] == fp["recipe_sha256"]
+        assert fp["code_sha256"] and fp["data_list_sha256"] == "" and "paths" in fp
         # calibration file hash is bound
         cal = root / "cal.json"; cal.write_text("{}")
         cfg4 = OmegaConf.merge(cfg, {"training": {"a6_calibration_file": str(cal)}})
@@ -830,30 +832,34 @@ def test_eval_helpers() -> dict[str, Any]:
     e1 = E._gaussian_expansion(g, c2w_v[None], intr_v[None], 128, 128)
     e2 = E._gaussian_expansion(g, c2w_v, intr_v, 128, 128)
     assert e1 == e2 and e1["gaussian_scale_mean"] is not None, (e1, e2)
-    orig = E.A4.visible_front_from_meta
+    orig = E.A4.visible_contribution_breakdown_from_meta
     def fake(meta, N, gd, Dmask, taumask, hw, **kw):
-        return torch.zeros(hw), torch.ones(hw), torch.ones(N)
-    E.A4.visible_front_from_meta = fake
+        H, W = hw
+        maps = {k: torch.ones(H, W) for k in ("all", "front", "in_tol", "off", "large")}
+        by = {k: torch.ones(N) for k in ("all", "front", "in_tol", "off", "large")}
+        return maps, by
+    E.A4.visible_contribution_breakdown_from_meta = fake
     try:
         d_gt = torch.full((10, 64, 64), 1.0)
         v = torch.ones(10, 64, 64, dtype=torch.bool)
-        metas = [None] * 10
+        metas = [{"test": 1}] * 10
         s1 = E._visible_contribution_stats(g, None, None, c2w_v[None], intr_v[None],
                                            d_gt[None], v[None], 1.0, 64, 64, metas)
         s2 = E._visible_contribution_stats(g, None, None, c2w_v, intr_v,
                                            d_gt, v, 1.0, 64, 64, metas)
         assert s1["visible_contrib_frac"] == s2["visible_contrib_frac"] == 1.0
-        for k in ("visible_contrib_scale_mean", "large_radius_contrib_frac",
-                  "off_plane_contrib_frac", "wall_contrib_frac", "floor_contrib_frac"):
+        assert abs(s1["front_contrib_frac"] - 1.0) < 1e-6 and abs(s1["large_radius_contrib_frac"] - 1.0) < 1e-6
+        for k in ("visible_contrib_scale_mean", "front_contrib_frac", "in_tol_contrib_frac",
+                  "off_plane_contrib_frac", "large_radius_contrib_frac", "regions"):
             assert k in s1, k
         # wall/floor masks are independent inputs
         wall = torch.zeros(10, 64, 64, dtype=torch.bool); wall[:, :, :32] = True
         floor = torch.zeros(10, 64, 64, dtype=torch.bool); floor[:, :, 32:] = True
         s3 = E._visible_contribution_stats(g, None, None, c2w_v, intr_v, d_gt, v, 1.0, 64, 64,
                                            metas, region_masks={"wall": wall, "floor": floor})
-        assert s3["wall_contrib_frac"] + s3["floor_contrib_frac"] <= 1.0 + 1e-6
+        assert "wall" in s3["regions"] and "floor" in s3["regions"]
     finally:
-        E.A4.visible_front_from_meta = orig
+        E.A4.visible_contribution_breakdown_from_meta = orig
     # midpoint 704 intrinsics scaling (768 input K -> 704 render K)
     k768 = torch.tensor([[600.0, 600.0, 384.0, 384.0]])
     k704 = E.midpoint_intrinsics_704(k768)
@@ -885,10 +891,27 @@ def _src_repo() -> Path:
     raise RuntimeError("找不到 2Xplat 源仓（设 A6_SRC_REPO）")
 
 
+def _src_copy(root: Path, name: str) -> Path:
+    """Fresh UNMARKED source-repo copy for --prepare-copy tests."""
+    src = root / f"{name}_src"
+    if not src.exists():
+        shutil.copytree(_src_repo() / "src", src / "src")
+    return src
+
+
+def _prepare_copy(src: Path, dst: Path) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, str(HERE / "158_patch_a6_repo.py"),
+                           "--prepare-copy", str(src), str(dst)],
+                          capture_output=True, text=True)
+
+
 def _fresh_repo(root: Path, name: str = "repo") -> Path:
+    """Create an isolated copy ONLY via 158 --prepare-copy (no pre-made marker)."""
+    src = _src_copy(root, name)
     repo = root / name
-    shutil.copytree(_src_repo() / "src", repo / "src")
-    (repo / ".a6-isolated").write_text("ok", encoding="utf-8")
+    r = _prepare_copy(src, repo)
+    if r.returncode != 0:
+        raise AssertionError(f"prepare-copy failed: {r.stderr}")
     return repo
 
 
@@ -900,51 +923,103 @@ def _run_patch(repo: Path) -> subprocess.CompletedProcess:
 def test_repo_patch() -> dict[str, Any]:
     root = Path(tempfile.mkdtemp(prefix="a6_patch_"))
     try:
+        src0 = _src_copy(root, "base")
+        default_src_hash = hashlib.sha256(b"".join(
+            p.read_bytes() for p in sorted((src0 / "src").rglob("*")) if p.is_file())).hexdigest()
         repo = _fresh_repo(root)
+        assert (repo / ".a6-isolated").is_file(), "marker must be written by --prepare-copy"
+        import json as _json
+        marker = _json.loads((repo / ".a6-isolated").read_text())
+        assert marker["magic"] == "E6-2-A6-isolated-v1"
         r1 = _run_patch(repo); assert r1.returncode == 0, r1.stderr
-        h1 = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (repo / "src").rglob("*.py")}
+        h1 = {str(p.relative_to(repo)): hashlib.sha256(p.read_bytes()).hexdigest() for p in (repo / "src").rglob("*.py")}
         r2 = _run_patch(repo); assert r2.returncode == 0, r2.stderr
-        h2 = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (repo / "src").rglob("*.py")}
+        h2 = {str(p.relative_to(repo)): hashlib.sha256(p.read_bytes()).hexdigest() for p in (repo / "src").rglob("*.py")}
         assert h1 == h2, "second patch must be a no-op"
         for f in ("a6_data.py", "a6_step_sampler.py", "a6_runtime.py"):
             assert (repo / f).is_file(), f
-        # non-isolated repo must be rejected
+        # source repo untouched (no marker, content unchanged)
+        assert not (src0 / ".a6-isolated").exists()
+        assert hashlib.sha256(b"".join(p.read_bytes() for p in sorted((src0 / "src").rglob("*")) if p.is_file())).hexdigest() == default_src_hash
+        # non-isolated repo must be rejected; existing directories are never marked
         repo2 = root / "no_marker"
         shutil.copytree(_src_repo() / "src", repo2 / "src")
         r = _run_patch(repo2)
-        assert r.returncode != 0 and ("a6-isolated" in (r.stderr + r.stdout))
-        # unknown upstream window layout must fail loudly
-        repo3 = _fresh_repo(root, "unknown")
-        dd = repo3 / "src/datasets/dynamic_dataset.py"
-        s = dd.read_text(encoding="utf-8")
-        s2 = s.replace("candidate_indices = _pick_frame_window(len(frames), min_dist, max_dist)",
+        assert r.returncode != 0 and ("a6-isolated" in (r.stderr + r.stdout)), r.stderr[-300:]
+        r = _prepare_copy(src0, repo2)
+        assert r.returncode != 0 and "existing" in (r.stderr + r.stdout), r.stderr[-300:]
+        assert not (repo2 / ".a6-isolated").exists()
+        # preparing into the source repo itself (or inside it) is refused
+        r = _prepare_copy(src0, src0)
+        assert r.returncode != 0
+        r = _prepare_copy(src0, src0 / "nested_copy")
+        assert r.returncode != 0 and not (src0 / "nested_copy").exists()
+        # source repo hash unchanged after failed prepare attempts
+        assert hashlib.sha256(b"".join(p.read_bytes() for p in sorted((src0 / "src").rglob("*")) if p.is_file())).hexdigest() == default_src_hash
+        # source with symlink -> prepare-copy fails, no marker / no leftover dst
+        src_sym = _src_copy(root, "symsrc")
+        (src_sym / "src" / "linked.py").symlink_to(src_sym / "src" / "model" / "model.py")
+        r = _prepare_copy(src_sym, root / "symdst")
+        assert r.returncode != 0 and not (root / "symdst").exists()
+        # interrupted copy (monkeypatched copytree raises after partial write) -> dst removed, no marker
+        P158 = _load("_a6_p158_check", HERE / "158_patch_a6_repo.py")
+        orig_copy = P158.shutil.copytree
+        def boom(s, d, *a, **k):
+            os.makedirs(d, exist_ok=True)
+            open(os.path.join(d, "partial.txt"), "w").write("x")
+            raise OSError("simulated interruption")
+        P158.shutil.copytree = boom
+        try:
+            try:
+                P158.prepare_isolated_copy(src0, root / "interrupted")
+                raise AssertionError("expected OSError")
+            except OSError:
+                pass
+        finally:
+            P158.shutil.copytree = orig_copy
+        assert not (root / "interrupted").exists(), "partial copy must be removed"
+        # content modified after prepare -> refuse to patch
+        repo_mod = _fresh_repo(root, "modified")
+        f = repo_mod / "src" / "model" / "model.py"
+        f.write_text(f.read_text(encoding="utf-8") + "\n# tampered\n", encoding="utf-8")
+        r = _run_patch(repo_mod)
+        assert r.returncode != 0 and ("changed" in (r.stderr + r.stdout) or "copy_hash" in (r.stderr + r.stdout)), r.stderr[-300:]
+        # bogus magic marker -> refuse
+        repo_magic = _fresh_repo(root, "badmagic")
+        (repo_magic / ".a6-isolated").write_text(_json.dumps({"magic": "bogus"}), encoding="utf-8")
+        r = _run_patch(repo_magic)
+        assert r.returncode != 0 and "marker magic" in (r.stderr + r.stdout), r.stderr[-300:]
+        # unknown upstream window layout must fail loudly (mutate BEFORE prepare-copy)
+        src3 = _src_copy(root, "unknown")
+        dd = src3 / "src/datasets/dynamic_dataset.py"
+        t = dd.read_text(encoding="utf-8")
+        t2 = t.replace("candidate_indices = _pick_frame_window(len(frames), min_dist, max_dist)",
                        "candidate_indices = _something_else(len(frames))")
-        assert s2 != s
-        dd.write_text(s2, encoding="utf-8")
+        assert t2 != t
+        dd.write_text(t2, encoding="utf-8")
+        repo3 = root / "unknown"
+        r = _prepare_copy(src3, repo3); assert r.returncode == 0, r.stderr
         r = _run_patch(repo3)
         assert r.returncode != 0 and "unknown upstream window" in (r.stderr + r.stdout), r.stderr[-400:]
         # server-style frame_window_mode=random branch after pick must patch cleanly
-        repo4 = _fresh_repo(root, "server_random")
-        dd4 = repo4 / "src/datasets/dynamic_dataset.py"
-        s = dd4.read_text(encoding="utf-8")
+        src4 = _src_copy(root, "server_random")
+        dd4 = src4 / "src/datasets/dynamic_dataset.py"
+        t = dd4.read_text(encoding="utf-8")
         old = "        candidate_indices = _pick_frame_window(len(frames), min_dist, max_dist)\n"
         add = old + ("        _window_mode = self.config.data.get(\"frame_window_mode\", \"video\")\n"
                      "        if _window_mode == \"random\":\n"
                      "            candidate_indices = list(range(len(frames)))\n")
-        assert s.count(old) == 1
-        dd4.write_text(s.replace(old, add), encoding="utf-8")
-        r = _run_patch(repo4)
-        assert r.returncode == 0, r.stderr
-        r = _run_patch(repo4)
-        assert r.returncode == 0, r.stderr
-        # symlink inside src must be rejected
-        repo5 = _fresh_repo(root, "symlink")
-        (repo5 / "src" / "linked.py").symlink_to(repo5 / "src" / "model" / "model.py")
-        r = _run_patch(repo5)
-        assert r.returncode != 0
-        return {"idempotent": True, "non_isolated_rejected": True,
-                "unknown_layout_rejected": True, "server_random_branch_ok": True,
-                "symlink_rejected": True, "patched_files": sorted(h1)}
+        assert t.count(old) == 1
+        dd4.write_text(t.replace(old, add), encoding="utf-8")
+        repo4 = root / "server_random"
+        r = _prepare_copy(src4, repo4); assert r.returncode == 0, r.stderr
+        r = _run_patch(repo4); assert r.returncode == 0, r.stderr
+        r = _run_patch(repo4); assert r.returncode == 0, r.stderr
+        return {"prepare_copy_marker": True, "idempotent": True, "non_isolated_rejected": True,
+                "existing_dir_refused": True, "symlink_source_rejected": True,
+                "interrupted_copy_cleaned": True, "tampered_copy_rejected": True,
+                "bogus_magic_rejected": True, "unknown_layout_rejected": True,
+                "server_random_branch_ok": True, "source_untouched": True}
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -1018,6 +1093,7 @@ def test_checkpoint_roundtrip() -> dict[str, Any]:
                          "a6_init_ckpt": str(init), "a6_calibration_file": ""},
             "model": {"mvp_weights_path": str(init)},
         })
+        cfg.training.a6_code_dir = str(HERE)
         RT_REPO.configure(cfg, world_size=1, rank=0)
         m = torch.nn.Linear(4, 4); ema = copy_module(m)
         opt = torch.optim.AdamW(m.parameters(), lr=1e-6)
@@ -1110,6 +1186,14 @@ def _make_loader_fixture(root: Path) -> dict[str, Any]:
                     np.save(p / f"depth_{i:03d}.npy", d)
                     fr["depth_path"] = f"depth_{i:03d}.npy"
                 frames.append(fr)
+                if src != "dl3dv":
+                    md = p / "opaque_masks"; md.mkdir(exist_ok=True)
+                    for region in ("face", "body"):
+                        mm = np.zeros(sz, dtype=np.uint8)
+                        mm[sz[0] // 4:3 * sz[0] // 4, sz[1] // 4:3 * sz[1] // 4] = 1
+                        np.save(md / f"{region}_{i:03d}.npy", mm)
+                    fr["opaque_regions"] = {"face": f"opaque_masks/face_{i:03d}.npy",
+                                            "body": f"opaque_masks/body_{i:03d}.npy"}
             obj = {"scene_name": p.name, "frames": frames}
             if src == "blendedmvs":
                 obj["frame_window_mode"] = "random"
@@ -1154,8 +1238,6 @@ def test_real_dataloader() -> dict[str, Any]:
         n = 0
         saved_batch = None
         for batch in loader:
-            if saved_batch is None:
-                saved_batch = batch
             inp, tgt = build_input_target_dicts(batch, torch.device("cpu"))
             assert inp["image"].shape == (1, 10, 3, 768, 768), inp["image"].shape
             assert tgt["image"].shape == (1, 15, 3, 768, 768), tgt["image"].shape
@@ -1169,6 +1251,8 @@ def test_real_dataloader() -> dict[str, Any]:
             assert len(set(ti[:10])) == 10 and len(set(ti[10:])) == 5
             sid = int(tgt["source_id"].item())
             name = SAMPLER.SOURCE_NAMES[sid]
+            if saved_batch is None and name != "dl3dv":
+                saved_batch = batch
             seen[name] = seen.get(name, 0) + 1
             # DL3DV has no depth and no masks; the six depth sources have valid depth.
             if name == "dl3dv":
@@ -1206,6 +1290,59 @@ def test_real_dataloader() -> dict[str, Any]:
             if got == 3:
                 break
         assert got == 3
+        rb = saved_batch["region_bits"][0:1]
+        rp = saved_batch["region_present"][0:1]
+        ac = torch.full((1, 10, 768, 768), 0.97)
+        an = torch.full((1, 5, 768, 768), 0.97)
+        iv = saved_batch["input_depth_valid"][0:1]
+        tv = saved_batch["target_depth_valid"][0:1]
+        iv4 = RUNTIME._as_bvt(iv, "iv"); tv4 = RUNTIME._as_bvt(tv, "tv")
+        reg = RUNTIME.region_metrics(rb, rp, ac, an, iv, tv, 10)
+        assert reg["face"]["pixels"] > 0 and reg["body"]["pixels"] > 0, reg
+        assert reg["face"]["alpha_lt_098_frac"] is not None
+        c_op = (rb[:, :10] & 63) != 0
+        n_op = (rb[:, 10:] & 63) != 0
+        c_valid = iv4.bool() & ((rb[:, :10] & 128) == 0)
+        n_valid = tv4.bool()[:, :5] & ((rb[:, 10:] & 128) == 0)
+        cov_real = A6.coverage_loss(torch.full((1, 10, 768, 768), 0.5),
+                                    torch.full((1, 5, 768, 768), 0.5),
+                                    c_op, n_op, c_valid, n_valid,
+                                    torch.zeros((1, 5, 768, 768), dtype=torch.uint8))
+        assert cov_real["c_pixels"] > 0 or cov_real["n_pixels"] > 0
+        assert cov_real["c_needed_pixels"] > 0 or cov_real["n_needed_pixels"] > 0
+        bgmask = c_op & c_valid
+        _, bg_info = A6.apply_random_background_mse(
+            torch.ones(1, 10, 3, 4, 4), torch.full((1, 10, 4, 4), 0.8), bgmask[:, :, 192:196, 192:196],
+            torch.zeros(1, 10, 3, 4, 4), 1.0, 777, 3000, 0,
+            window_seed=int(saved_batch["sample_seed"].reshape(-1)[0].item()))
+        assert bg_info["eligible_views"] > 0 and bg_info["enabled_views"] == bg_info["eligible_views"]
+        assert bg_info["background_frac"] == 1.0
+        cfg_res = cfg.copy(); cfg_res.training.stop_steps = 20
+        loader_c = get_train_data_loader(cfg_res, num_workers=0, shuffle=True, drop_last=False, pin_mem=False)
+        cont = []
+        it = iter(loader_c)
+        for _ in range(4):
+            cont.append(next(it))
+        loader_r2 = get_train_data_loader(cfg_res, num_workers=0, shuffle=True, drop_last=False, pin_mem=False)
+        loader_r2.batch_sampler.set_start_step(2)
+        itr = iter(loader_r2)
+        resumed = [next(itr), next(itr)]
+        for a, b in zip(cont[2:4], resumed):
+            assert int(a["sample_seed"].reshape(-1)[0]) == int(b["sample_seed"].reshape(-1)[0])
+            assert a["input_indices"].tolist() == b["input_indices"].tolist()
+            assert a["target_indices"].tolist() == b["target_indices"].tolist()
+            seed_bg = int(b["sample_seed"].reshape(-1)[0])
+            _, ia = A6.apply_random_background_mse(torch.ones(1, 10, 3, 4, 4),
+                                                   torch.full((1, 10, 4, 4), 0.8),
+                                                   torch.ones(1, 10, 4, 4, dtype=torch.bool),
+                                                   torch.zeros(1, 10, 3, 4, 4), 0.25, 777, 3000, 0,
+                                                   window_seed=seed_bg)
+            _, ib = A6.apply_random_background_mse(torch.ones(1, 10, 3, 4, 4),
+                                                   torch.full((1, 10, 4, 4), 0.8),
+                                                   torch.ones(1, 10, 4, 4, dtype=torch.bool),
+                                                   torch.zeros(1, 10, 3, 4, 4), 0.25, 777, 3000, 0,
+                                                   window_seed=seed_bg)
+            assert torch.equal(ia["background"], ib["background"])
         # 8-rank shard simulation over the same dataset object.
         ds = DynamicInputDataset(cfg)
         all_rec = []
@@ -1375,6 +1512,10 @@ def test_prepare_157() -> dict[str, Any]:
         assert len(man["validations"]["ue_test"]) == 5
         assert len(man["validations"]["dl3dv_dev"]) == 1
         assert man["wildrgbd_expanded"] == "not_enabled"
+        ex = man.get("excluded_scene_lists") or {}
+        assert len(ex.get("scannetpp_test", [])) == 1 and len(ex.get("ue_test", [])) == 5
+        assert len(ex.get("ue_dev", [])) == 3 and len(ex.get("dl3dv_dev", [])) == 1
+        assert not (set(pools["scannetpp"]) & set(ex.get("scannetpp_test", [])))
         assert set(man["wildrgbd_categories"]) == {"cake", "cellphone", "razor"}
         assert (root / "out_ok" / "lists" / "train_a6.txt").read_text().count("\n") == 10
         assert man["ue_identity"] and all(v is not None for v in man["ue_identity"].values())
@@ -1408,6 +1549,1110 @@ def test_prepare_157() -> dict[str, Any]:
             depth.write_bytes(dbackup)
         return {"manifest_ok": True, "source_counts": {k: len(v) for k, v in pools.items()},
                 "wild_cats": sorted(man["wildrgbd_categories"]), "negatives_blocked": 3}
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# 12b. Second-round P0/P1 regressions (calibration, regions, sampling, contribution)
+# ---------------------------------------------------------------------------
+
+def test_calibration_round2() -> dict[str, Any]:
+    """P0-D + P1-A: shared graph, 32-window loop, recipe weighting, gate negatives."""
+    CAL = _load("_a6_cal_round2", HERE / "161_calibrate_a6.py")
+    r = CAL.local_checks()
+    assert abs(float(r["geometry_weighted"]) - 1.1538461538461537) < 1e-9
+    assert abs(float(r["rgb_weighted"]) - 1.10) < 1e-9
+    assert int(r["shared_graph_terms"]) == 832
+    p = torch.tensor(2.0, requires_grad=True)
+    q = torch.tensor(3.0, requires_grad=True)
+    loss = (torch.sigmoid(p * q) - 0.7) ** 2
+    groups = {"dpt_head": [p], "gaussian_head": [q]}
+    calls = []
+    orig = torch.autograd.grad
+    def spy(*args, **kwargs):
+        calls.append(1)
+        return orig(*args, **kwargs)
+    torch.autograd.grad = spy
+    try:
+        gn = CAL.grad_norms_shared(loss, groups, retain=False)
+    finally:
+        torch.autograd.grad = orig
+    assert len(calls) == 1, calls
+    assert gn["dpt_head"] > 0 and gn["gaussian_head"] > 0
+    assert r["gate_ok"] == []
+    assert any("target_depth" in x for x in r["gate_blocked"])
+    return {"geometry_weighted": r["geometry_weighted"], "rgb_weighted": r["rgb_weighted"],
+            "shared_graph_terms": r["shared_graph_terms"], "one_autograd_call": True,
+            "gate_blocked": r["gate_blocked"]}
+
+
+def test_region_stats_round2() -> dict[str, Any]:
+    """P1-B: 5D/4D shape contract and per-view pixel accounting (no V broadcast)."""
+    B, C, N, H, W = 1, 10, 5, 16, 16
+    rb = torch.zeros(B, C + N, H, W, dtype=torch.uint8)
+    rp = torch.zeros(B, C + N, dtype=torch.long)
+    ac5 = torch.full((B, C, 1, H, W), 0.99)
+    an5 = torch.full((B, N, 1, H, W), 0.99)
+    iv5 = torch.ones(B, C, 1, H, W, dtype=torch.bool)
+    tv5 = torch.ones(B, C + N, 1, H, W, dtype=torch.bool)
+    empty = RUNTIME.region_metrics(rb, rp, ac5, an5, iv5, tv5, C)
+    for v in empty.values():
+        assert v["pixels"] == 0 and v["alpha_lt_098_frac"] is None, v
+    face = 1
+    for i in range(C):
+        rb[0, i, i, 0] = face
+    for j in range(N):
+        rb[0, C + j, j, 0] = face
+    rp[0, :] = face
+    ac5[0, :, 0, :, :] = 0.97
+    rec5 = RUNTIME.region_metrics(rb, rp, ac5, an5, iv5, tv5, C)
+    rec4 = RUNTIME.region_metrics(rb, rp, ac5[:, :, 0], an5[:, :, 0],
+                                  iv5[:, :, 0], tv5[:, :, 0], C)
+    assert rec5 == rec4
+    f = rec5["face"]
+    assert f["pixels"] == 15 and f["c_nonempty_views"] == 10 and f["n_nonempty_views"] == 5
+    assert f["annotated_views"] == 15 and f["nonempty_views"] == 15
+    assert f["alpha_lt_098"] == 10 and abs(f["alpha_lt_098_frac"] - 10.0 / 15.0) < 1e-9
+    rb2 = torch.zeros_like(rb)
+    rb2[0, 0, 0, 0] = face; rb2[0, C, 1, 0] = face
+    rp2 = torch.zeros_like(rp); rp2[0, 0] = face; rp2[0, C] = face
+    r2 = RUNTIME.region_metrics(rb2, rp2, ac5, an5, iv5, tv5, C)
+    assert r2["face"]["pixels"] == 2, r2["face"]
+    try:
+        RUNTIME.region_metrics(rb, rp, torch.zeros(B, C, 2, H, W), an5, iv5, tv5, C)
+        raise AssertionError("bad 5D channel accepted")
+    except ValueError:
+        pass
+    assert A6.region_metrics(rb, rp, ac5[:, :, 0], an5[:, :, 0],
+                              iv5[:, :, 0], tv5[:, :, 0], C) == rec4
+    return {"empty_pixels": 0, "fifteen_pixels": f["pixels"],
+            "c_nonempty": f["c_nonempty_views"], "n_nonempty": f["n_nonempty_views"],
+            "low_alpha_frac": f["alpha_lt_098_frac"], "shape_guard": True}
+
+
+def test_sampling_tolerance_round2() -> dict[str, Any]:
+    """P1-E + complete 20K / 160k-slot seven-source sampling simulation."""
+    from collections import Counter
+    root = Path(tempfile.mkdtemp(prefix="a6_sampling2_"))
+    try:
+        mp, rows, cats = _fake_manifest(root)
+        ds = _DS(rows)
+        cfg = _cfg_obj(mp, stop=20000)
+        total = Counter()
+        for rank in range(8):
+            sm = SAMPLER.A6StepSampler(ds, cfg, world_size=8, rank=rank)
+            for rec in sm.iter_records():
+                if rec["rank"] != rank:
+                    continue
+                total[rec["source"]] += 1
+        assert sum(total.values()) == 160000, total
+        expected = {"hypersim": 24000, "ue": 32000, "gobjaverse": 16000,
+                    "blendedmvs": 8000, "wildrgbd": 8000, "scannetpp": 16000,
+                    "dl3dv": 56000}
+        assert dict(total) == expected, total
+        data_root = root / "random_scene"
+        data_root.mkdir()
+        frames = []
+        for i in range(25):
+            name = f"rgb_{i:03d}.png"
+            (data_root / name).write_bytes(b"x")
+            frames.append({"file_path": name, "depth_path": f"depth_{i}.npy"})
+        scene = str(data_root / "scene.json")
+        obj = {"frames": frames, "frame_window_mode": "random"}
+        A6D = _a6_data()
+        c1, n1, p1 = A6D.select(scene, obj, "blendedmvs", list(range(25)), 123, (20, 40))
+        c2, n2, p2 = A6D.select(scene, obj, "blendedmvs", list(range(25)), 123, (20, 40))
+        c3, n3, p3 = A6D.select(scene, obj, "blendedmvs", list(range(25)), 124, (20, 40))
+        assert (c1, n1, p1) == (c2, n2, p2)
+        assert (c1, n1, p1) != (c3, n3, p3)
+        assert len(c1) == 10 and len(n1) == 5 and not (set(c1) & set(n1))
+        assert len(set(c1 + n1)) == 15 and len(set(p1)) == 15
+        obj_v = {"frames": frames, "frame_window_mode": "video"}
+        cv, nv, _ = A6D.select(scene, obj_v, "hypersim", list(range(25)), 123, (20, 40))
+        want_c = [int(x) for x in np.linspace(0, 24, 10, dtype=int)]
+        assert cv == want_c, (cv, want_c)
+        assert len(nv) == 5 and not (set(cv) & set(nv))
+        from omegaconf import OmegaConf
+        ycfg = OmegaConf.load(str(HERE / "configs/stage1/exp768_p8_gpp16_e6_2_a6.yaml"))
+        ta = A6._cfg_map(ycfg, "visibility_tau_abs_m_by_source",
+                         A6.DEFAULTS["visibility_tau_abs_m_by_source"])
+        tr = A6._cfg_map(ycfg, "visibility_tau_rel_by_source",
+                         A6.DEFAULTS["visibility_tau_rel_by_source"])
+        assert ta["blendedmvs"] == 0.0 and tr["blendedmvs"] == 0.02
+        eye = torch.eye(4)[None, None]
+        intr = torch.tensor([[[100.0, 100.0, 8.0, 8.0]]])
+        cd = torch.full((1, 1, 16, 16), 10.0); cvv = torch.ones_like(cd, dtype=torch.bool)
+        td = torch.full((1, 1, 16, 16), 10.15); tvv = torch.ones_like(td, dtype=torch.bool)
+        rel = A6.compute_gt_visibility(td, tvv, cd, cvv, eye, intr, eye, intr, 1.0, 100.0,
+                                       0.0, 0.02, chunk=4096)
+        old = A6.compute_gt_visibility(td, tvv, cd, cvv, eye, intr, eye, intr, 1.0, 100.0,
+                                       0.01, 0.005, chunk=4096)
+        assert bool((rel["code"] == 1).all()) and bool((old["code"] == 2).all()), (rel["code"].unique(), old["code"].unique())
+        return {"slots": 160000, "counts": dict(total), "random_same_seed": True,
+                "random_cross_seed_changes": True, "video_context_uniform": True,
+                "blendedmvs_tau_abs": ta["blendedmvs"], "blendedmvs_tau_rel": tr["blendedmvs"]}
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_contribution_round2() -> dict[str, Any]:
+    """P1-H: explicit/tile contribution classes and region-share denominators."""
+    E = _eval_mod()
+    A4 = E.A4
+    H = W = 16
+    def conic(sigma_px: float):
+        c = 1.0 / (float(sigma_px) ** 2)
+        return torch.tensor([c, 0.0, c], dtype=torch.float32)
+    def one(center, depth, sigma, gt=5.0, tau=0.05):
+        return A4.explicit_contribution_breakdown(
+            torch.tensor([center], dtype=torch.float32), conic(sigma)[None],
+            torch.tensor([0.9]), torch.tensor([depth]),
+            torch.tensor([depth]), torch.full((H, W), gt),
+            torch.full((H, W), tau), large_px=16.0)
+    maps, by = one((8.0, 8.0), 5.0, 24.0)
+    assert float(maps["in_tol"].sum()) > 0 and float(maps["large"].sum()) > 0
+    assert float(maps["front"].sum()) == 0.0 and float(maps["off"].sum()) == 0.0
+    maps_f, _ = one((8.0, 8.0), 4.5, 1.0)
+    assert float(maps_f["front"].sum()) > 0 and float(maps_f["off"].sum()) > 0
+    assert float(maps_f["large"].sum()) == 0.0
+    maps_r, _ = one((8.0, 8.0), 5.5, 1.0)
+    assert float(maps_r["front"].sum()) == 0.0 and float(maps_r["off"].sum()) > 0.0
+    pair = A4.explicit_contribution_breakdown(
+        torch.tensor([[8.0, 8.0], [8.0, 8.0]]), torch.stack([conic(1.0), conic(1.0)]),
+        torch.tensor([0.9, 0.9]), torch.tensor([4.5, 5.5]),
+        torch.tensor([4.5, 5.5]), torch.full((H, W), 5.0),
+        torch.full((H, W), 0.05), large_px=16.0)
+    pm, _ = pair
+    assert float(pm["front"].sum()) > 0 and float(pm["off"].sum()) >= float(pm["front"].sum())
+    means = torch.tensor([[8.0, 8.0]], dtype=torch.float32)
+    con = conic(3.0)[None]
+    opac = torch.tensor([0.9])
+    depths = torch.tensor([5.0])
+    gd = torch.tensor([5.0])
+    gt = torch.full((H, W), 5.0); tau = torch.full((H, W), 0.05)
+    explicit_m, explicit_b = A4.explicit_contribution_breakdown(
+        means, con, opac, depths, gd, gt, tau, large_px=16.0)
+    tile_m, tile_b = A4.tile_contribution_breakdown(
+        means, con, opac, torch.tensor([0]), torch.tensor([0]),
+        gd, gt, tau, (H, W), large_px=16.0, tile_size=16)
+    for k in A4.BREAKDOWN_KEYS:
+        assert torch.allclose(tile_m[k], explicit_m[k], atol=1e-5), (k, tile_m[k], explicit_m[k])
+        assert torch.allclose(tile_b[k], explicit_b[k], atol=1e-5), (k, tile_b[k], explicit_b[k])
+    rm = {"wall": torch.zeros(H, W, dtype=torch.bool), "floor": torch.zeros(H, W, dtype=torch.bool)}
+    rm["wall"][:, :8] = True; rm["floor"][:, 8:] = True
+    g = type("G", (), {})()
+    g.xyz = torch.zeros(1, 1, 3); g.scale = torch.zeros(1, 1, 3); g.opacity = torch.zeros(1, 1, 1, 1)
+    eye = torch.eye(4)[None, None]
+    orig = A4.visible_contribution_breakdown_from_meta
+    def fake(meta, N, gd, Dmask, taumask, hw, **kw):
+        return explicit_m, explicit_b
+    A4.visible_contribution_breakdown_from_meta = fake
+    try:
+        st = E._visible_contribution_stats(
+            g, None, None, eye, torch.tensor([[100.0, 100.0, 8.0, 8.0]]),
+            torch.full((1, 16, 16), 5.0), torch.ones(1, 16, 16, dtype=torch.bool),
+            1.0, 16, 16, [{"tile_size": 16}], region_masks=rm)
+        regs = st["regions"]
+        assert abs(regs["wall"]["frac_of_total"] + regs["floor"]["frac_of_total"] - 1.0) < 1e-5
+        assert regs["wall"]["pixels_mask"] == 128 and regs["floor"]["pixels_mask"] == 128
+    finally:
+        A4.visible_contribution_breakdown_from_meta = orig
+    return {"surface_large_in_tol": float(maps["in_tol"].sum()), "surface_large_radius": float(maps["large"].sum()),
+            "front_small": float(maps_f["front"].sum()), "rear_off": float(maps_r["off"].sum()),
+            "tile_matches_explicit": True, "region_partition": True}
+
+
+def test_h100_patch_and_training_loop() -> dict[str, Any]:
+    """P0-B: H100 2Xplat_e8 layout, idempotent patch, import and NaN/guard loop."""
+    import contextlib
+    from types import SimpleNamespace
+    root = Path(tempfile.mkdtemp(prefix="a6_h100_"))
+    old_cwd = os.getcwd()
+    try:
+        src = root / "h100_src"
+        shutil.copytree(_src_repo() / "src", src / "src")
+        ref = HERE / "patches" / "server_ref" / "2Xplat_e8"
+        mapping = {
+            "train.py": "src/commands/train.py",
+            "training_utils.py": "src/utils/training_utils.py",
+            "dynamic_dataset.py": "src/datasets/dynamic_dataset.py",
+            "__init__.py": "src/datasets/__init__.py",
+            "base_dataset.py": "src/datasets/base_dataset.py",
+        }
+        for name, rel in mapping.items():
+            shutil.copyfile(ref / name, src / rel)
+        h100_train = (src / "src/commands/train.py").read_bytes()
+        assert hashlib.sha256(h100_train).hexdigest() == "92373446a74902e47460e7d8dfc253ed9438a85159c760bbe637fc11670ccc87"
+        repo = root / "h100_repo"
+        r = _prepare_copy(src, repo); assert r.returncode == 0, r.stderr
+        r = _run_patch(repo); assert r.returncode == 0, r.stderr
+        r = _run_patch(repo); assert r.returncode == 0, r.stderr
+        for py in (repo / "src").rglob("*.py"):
+            compile(py.read_text(encoding="utf-8"), str(py), "exec")
+        patched = (repo / "src/commands/train.py").read_text(encoding="utf-8")
+        assert "[exp448-nan]" in patched and "dist.all_reduce(bad_t" in patched
+        assert patched.rstrip().endswith("# [a6-seven-v2]")
+        P158 = _load("_a6_p158_h100", HERE / "158_patch_a6_repo.py")
+        assert P158._nan_guard(h100_train.decode("utf-8")) == h100_train.decode("utf-8")
+        # Unknown guard layout must fail, not silently pass.
+        unknown = patched.replace("[exp448-nan]", "[unknown-guard]").replace("bad_any", "bad_other")
+        try:
+            P158._nan_guard(unknown)
+            raise AssertionError("unknown nan guard layout accepted")
+        except ValueError:
+            pass
+        # Import patched H100 train module from this repo.
+        for m in list(sys.modules):
+            if m == "src" or m.startswith("src."):
+                del sys.modules[m]
+        if str(repo) in sys.path:
+            sys.path.remove(str(repo))
+        sys.path.insert(0, str(repo))
+        os.chdir(repo)
+        import src.commands.train as tr
+        import src.utils.training_utils as tu
+        assert hasattr(tr, "training_loop") and hasattr(tu, "save_checkpoint")
+        # Single-process NaN injection: terminate before scheduler/EMA/save.
+        class LM:
+            def __init__(self, loss):
+                self.loss = loss
+            def items(self):
+                return [("loss", self.loss)]
+        class TinyModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin = torch.nn.Linear(4, 4)
+                self.last_step = -1
+            def set_training_step(self, step):
+                self.last_step = int(step)
+            def forward(self, x):
+                return self.lin(x)
+        class FakeBatchSampler:
+            def __init__(self):
+                self.start = 0
+            def set_start_step(self, step):
+                self.start = int(step)
+            def set_epoch(self, epoch):
+                pass
+        class FakeLoader:
+            def __init__(self):
+                self.batch_sampler = FakeBatchSampler()
+                self.dataset = type("DS", (), {"set_epoch": lambda self, e: None})()
+                self.sampler = type("SM", (), {"set_epoch": lambda self, e: None})()
+            def __iter__(self):
+                return iter([{"synthetic": 1}])
+        m = TinyModel()
+        ema = copy_module(m)
+        opt = torch.optim.AdamW(m.parameters(), lr=1e-3)
+        sch = torch.optim.lr_scheduler.LambdaLR(opt, lambda _s: 1.0)
+        orig_build, orig_forward = tr.build_input_target_dicts, tr.forward_step
+        orig_logc, orig_logw, orig_save = tr.log_to_console, tr.log_to_wandb, tr.save_checkpoint
+        model_fake = SimpleNamespace(module=m, state_dict=lambda: m.state_dict())
+        cfg_loop = SimpleNamespace(grad_clip_norm=1.0, print_every=1, wandb_log_every=10,
+                                   checkpoint_every=1, checkpoint_dir=str(root / "ckpt_nan"))
+        ddp_info = SimpleNamespace(device=torch.device("cpu"), is_main_process=True)
+        try:
+            tr.build_input_target_dicts = lambda b, d: ({}, {})
+            tr.log_to_console = lambda *a, **k: None
+            tr.log_to_wandb = lambda *a, **k: None
+            tr.save_checkpoint = lambda *a, **k: (_ for _ in ()).throw(AssertionError("saved on NaN"))
+            bad_loss = m.lin.weight.sum() * 0.0 + float("nan")
+            tr.forward_step = lambda *a, **k: SimpleNamespace(loss_metrics=LM(bad_loss))
+            before_ema = {k: v.detach().clone() for k, v in ema.state_dict().items()}
+            before_sch = json.dumps(sch.state_dict(), sort_keys=True, default=str)
+            try:
+                tr.training_loop(cfg_loop, model_fake, ema, FakeLoader(), opt, sch,
+                                 ddp_info, contextlib.nullcontext(), 0, 0, 0, 1, 1,
+                                 list(m.parameters()))
+                raise AssertionError("NaN training_loop did not raise")
+            except RuntimeError as exc:
+                assert "[exp448-nan]" in str(exc), str(exc)
+            assert not (root / "ckpt_nan").exists() or not list((root / "ckpt_nan").glob("*.pt"))
+            after_ema = {k: v.detach().clone() for k, v in ema.state_dict().items()}
+            assert all(torch.equal(before_ema[k], after_ema[k]) for k in before_ema)
+            assert json.dumps(sch.state_dict(), sort_keys=True, default=str) == before_sch
+            # finite step: real backward/optimizer/scheduler/EMA, checkpoint filename 16 digits.
+            saved = []
+            tr.save_checkpoint = lambda *a, **k: saved.append(a)
+            finite_loss = m.lin.weight.square().sum() + m.lin.bias.square().sum()
+            tr.forward_step = lambda *a, **k: SimpleNamespace(loss_metrics=LM(finite_loss))
+            tr.training_loop(cfg_loop, model_fake, ema, FakeLoader(), opt, sch,
+                             ddp_info, contextlib.nullcontext(), 0, 0, 0, 1, 1,
+                             list(m.parameters()))
+            assert len(saved) == 1 and int(sch.last_epoch) == 1
+            assert not torch.equal(ema.lin.weight, before_ema["lin.weight"])
+            # inf gradient must be rejected by clip_and_step without modifying the parameter.
+            w_before = m.lin.weight.detach().clone()
+            m.lin.weight.grad = torch.full_like(m.lin.weight, float("inf"))
+            gn, stepped = tr.clip_and_step(opt, [m.lin.weight], 1.0)
+            assert (not stepped) and not math.isfinite(gn)
+            assert torch.equal(m.lin.weight.detach(), w_before)
+        finally:
+            tr.build_input_target_dicts, tr.forward_step = orig_build, orig_forward
+            tr.log_to_console, tr.log_to_wandb, tr.save_checkpoint = orig_logc, orig_logw, orig_save
+        return {"h100_sha256": "92373446a74902e47460e7d8dfc253ed9438a85159c760bbe637fc11670ccc87",
+                "patched_twice": True, "compiled_imported": True,
+                "nan_guard_raise": True, "finite_step": True, "inf_grad_rejected": True}
+    finally:
+        os.chdir(old_cwd)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_gpu_probe_and_chamfer_gate() -> dict[str, Any]:
+    """P0-C / P1-D helper contracts: real probe status + bidirectional gate."""
+    global _gsplat_probe
+    if torch.cuda.is_available():
+        rep, rc = _gpu_probe_or_skip("cuda")
+        assert rc in (0, 1), (rep, rc)
+        if rc == 1:
+            assert rep["status"] == "failed" and rep["stage"] == "gsplat_probe" and rep.get("error")
+        else:
+            assert rep["status"] == "ok" and rep["probe"]["grad_norm"] > 0
+    else:
+        rep, rc = _gpu_probe_or_skip("cuda")
+        assert rc == 3 and rep["status"] == "skipped_no_cuda"
+    orig_avail, orig_probe = torch.cuda.is_available, _gsplat_probe
+    try:
+        torch.cuda.is_available = lambda: False
+        rep, rc = _gpu_probe_or_skip("cuda")
+        assert rc == 3 and rep["status"] == "skipped_no_cuda"
+        torch.cuda.is_available = lambda: True
+        _gsplat_probe = lambda dev: (_ for _ in ()).throw(ImportError("No CUDA toolkit found"))
+        rep, rc = _gpu_probe_or_skip("cuda")
+        assert rc == 1 and rep["status"] == "failed" and "No CUDA toolkit" in rep["error"]
+        _gsplat_probe = lambda dev: {"grad_norm": 1.0}
+        rep, rc = _gpu_probe_or_skip("cuda")
+        assert rc == 0 and rep["status"] == "ok"
+    finally:
+        torch.cuda.is_available, _gsplat_probe = orig_avail, orig_probe
+    good = {"chamfer_views": 1, "chamfer_gt_points": 12, "chamfer_pred_points": 10,
+            "grad": {"gaussian_head": {"chamfer_p_to_gt": 1.0, "chamfer_gt_to_p": 2.0},
+                     "dpt_head": {"chamfer_p_to_gt": 0.5, "chamfer_gt_to_p": 0.7}}}
+    gate = _chamfer_gate([good, {**good, "grad": {g: {k: v * 2 for k, v in d.items()}
+                                                    for g, d in good["grad"].items()}}])
+    assert gate["ok"], gate
+    one_dir = copy_module_dict(good)
+    one_dir["grad"]["dpt_head"]["chamfer_gt_to_p"] = 0.0
+    gate_bad = _chamfer_gate([one_dir])
+    assert not gate_bad["ok"] and any("dpt_head.chamfer_gt_to_p" in x for x in gate_bad["reasons"])
+    no_pts = copy_module_dict(good); no_pts["chamfer_gt_points"] = 0
+    gate_pts = _chamfer_gate([no_pts])
+    assert not gate_pts["ok"] and any("no_valid_points" in x for x in gate_pts["reasons"])
+    return {"local_probe_rc": rc, "skipped_without_cuda": True,
+            "probe_failure_not_skipped": True, "good_gate": True,
+            "one_way_blocked": True, "no_points_distinguished": True}
+
+
+def copy_module_dict(x: dict[str, Any]) -> dict[str, Any]:
+    import copy
+    return copy.deepcopy(x)
+
+
+def _snapshot_files(dst: Path) -> None:
+    dst.mkdir(parents=True, exist_ok=True)
+    for f in SNAPSHOT_FILES:
+        src = HERE / f"{f}.py"
+        if not src.is_file():
+            raise FileNotFoundError(src)
+        shutil.copyfile(src, dst / f"{f}.py")
+    shutil.copyfile(HERE / "configs/stage1/exp768_p8_gpp16_e6_2_a6.yaml", dst / "a6_base.yaml")
+
+
+def _make_real_a6_init(path: Path) -> int:
+    """Build the real 163-key A6 state dict once for worker/13b CLI tests."""
+    from omegaconf import OmegaConf
+    repo = _src_repo()
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    if str(repo) not in sys.path:
+        sys.path.insert(0, str(repo))
+    reg = _load("_a6_worker_reg", HERE / "156_register_a6_model.py")
+    reg.register(str(repo), verbose=False)
+    from src.commands.exp448_entry import A6TwoExpert
+    cfg = OmegaConf.load(str(HERE / "configs/stage1/exp768_p8_gpp16_e6_2_a6.yaml"))
+    cfg.training.perceptual_loss_weight = 0.0
+    cfg.training.a6_perceptual_weight = 0.0
+    cfg.training.lpips_loss_weight = 0.0
+    m = A6TwoExpert(cfg)
+    sd = {k: v.detach().cpu() for k, v in m.state_dict().items()}
+    torch.save({"model": sd, "ema": sd}, path)
+    n = len(sd)
+    del m
+    return n
+
+
+def test_worker_snapshot_and_ckpt_names() -> dict[str, Any]:
+    """P0-A/E: real 30 worker on an unmarked source; 16-digit checkpoint names."""
+    import re
+    root = Path(tempfile.mkdtemp(prefix="a6_worker_"))
+    old_cwd = os.getcwd()
+    try:
+        src = _src_copy(root, "worker_src")
+        src_hash0 = hashlib.sha256(b"".join(
+            p.read_bytes() for p in sorted((src / "src").rglob("*")) if p.is_file())).hexdigest()
+        init = root / "real_a6_init.pt"
+        n_keys = _make_real_a6_init(init)
+        out = root / "out"; out.mkdir()
+        snap = out / "snapshot"; _snapshot_files(snap)
+        manifest = root / "manifest.json"; manifest.write_text(json.dumps({"format": "E6-2-A6-manifest-v2", "status": "ok"}))
+        data_list = root / "train.txt"; data_list.write_text("")
+        env = dict(os.environ)
+        env.update({
+            "A6_OUT": str(out), "A6_OUT_MODE": "parity", "A6_SRC_REPO": str(src),
+            "A6_INIT": str(init), "E6_2_PY": sys.executable,
+            "A6_MANIFEST": str(manifest), "A6_DATA_LIST": str(data_list),
+            "A6_CKPT_DIR": str(out / "ckpt"), "A6_STOP_STEPS": "1",
+            "A6_BATCH_PER_GPU": "1", "A6_NPROC_JOB": "1",
+            "A6_INPUT_W": "1000.0", "A6_TARGET_DEPTH_W": "358.85989",
+            "A6_COVERAGE_W": "0.83713135", "A6_CHAMFER_W": "177.83908",
+            "A6_WORKER_STOP_AFTER": "yaml", "A6_CALIB_FILE": "",
+        })
+        sh = HERE.parent / "dubai_h100" / "30_e6_2_a6.sh"
+        r = subprocess.run(["bash", str(sh), "worker"], cwd=str(out), env=env,
+                           capture_output=True, text=True, timeout=240)
+        assert r.returncode == 0, f"worker failed rc={r.returncode}\nSTDOUT:\n{r.stdout[-2000:]}\nSTDERR:\n{r.stderr[-2000:]}"
+        repo = out / "repo_2x"
+        assert (repo / ".a6-isolated").is_file()
+        assert not (src / ".a6-isolated").exists()
+        assert hashlib.sha256(b"".join(
+            p.read_bytes() for p in sorted((src / "src").rglob("*")) if p.is_file())).hexdigest() == src_hash0
+        yml = (out / "a6_run.yaml").read_text(encoding="utf-8")
+        assert f'a6_code_dir: "{snap}"' in yml, yml[-1000:]
+        assert "a6_manifest:" in yml and "a6_init_ckpt:" in yml
+        src_sym = _src_copy(root, "worker_sym")
+        (src_sym / "src" / "evil_link.py").symlink_to(src_sym / "src" / "model" / "model.py")
+        out_sym = root / "out_sym"; out_sym.mkdir(); _snapshot_files(out_sym / "snapshot")
+        env2 = dict(env, A6_OUT=str(out_sym), A6_SRC_REPO=str(src_sym), A6_CKPT_DIR=str(out_sym / "ckpt"))
+        r2 = subprocess.run(["bash", str(sh), "worker"], cwd=str(out_sym), env=env2,
+                            capture_output=True, text=True, timeout=60)
+        assert r2.returncode != 0, r2.stdout[-500:]
+        assert not (out_sym / "repo_2x" / ".a6-isolated").exists()
+        txt30 = (HERE.parent / "dubai_h100" / "30_e6_2_a6.sh").read_text(encoding="utf-8")
+        assert "ckpt_%016d.pt" in txt30 and "ckpt_%015" not in txt30
+        mfn = re.search(r"ckpt_name\(\)\s*\{[^}]*\}", txt30)
+        assert mfn
+        fn_script = root / "ckpt_fn.sh"
+        fn_script.write_text(mfn.group(0) + "\nfor s in 200 2000 5000 15000 20000; do ckpt_name $s; echo; done\n", encoding="utf-8")
+        rr = subprocess.run(["bash", str(fn_script)], capture_output=True, text=True)
+        got_names = rr.stdout.strip().splitlines()
+        want_names = [f"ckpt_{x:016d}.pt" for x in (200, 2000, 5000, 15000, 20000)]
+        assert got_names == want_names, (got_names, want_names)
+        for m in list(sys.modules):
+            if m == "src" or m.startswith("src.") or m == "a6_runtime":
+                del sys.modules[m]
+        if str(repo) in sys.path:
+            sys.path.remove(str(repo))
+        sys.path.insert(0, str(repo))
+        os.chdir(repo)
+        import a6_runtime as rt_repo
+        import src.utils.training_utils as tu
+        from omegaconf import OmegaConf
+        cfg = OmegaConf.create({
+            "data": {"seed": 777, "a6_manifest": str(manifest), "a6_mode": "on"},
+            "training": {"train_steps": 20000, "stop_steps": 20000, "lr": 1.5e-6,
+                         "warmup": 500, "batch_size_per_gpu": [1], "grad_accum_steps": 1,
+                         "grad_clip_norm": 1.0, "reset_training_state": True,
+                         "a6_code_dir": str(snap), "a6_init_ckpt": str(init),
+                         "a6_calibration_file": ""},
+            "model": {"mvp_weights_path": str(init)},
+        })
+        rt_repo.configure(cfg, world_size=1, rank=0, code_dir=str(snap))
+        m = torch.nn.Linear(2, 2); ema = copy_module(m)
+        opt = torch.optim.AdamW(m.parameters(), lr=1e-6)
+        sch = torch.optim.lr_scheduler.LambdaLR(opt, lambda _s: 1.0)
+        ckdir = root / "named_ckpt"
+        for step in (200, 2000, 5000, 15000, 20000):
+            tu.save_checkpoint(m, ema, opt, sch, step, step, str(ckdir))
+            assert (ckdir / f"ckpt_{step:016d}.pt").is_file()
+        return {"real_init_keys": n_keys, "worker_rc": r.returncode,
+                "source_untouched": True, "marker_by_worker": True,
+                "symlink_worker_rc": r2.returncode, "ckpt_names": got_names,
+                "real_save_names_match": True}
+    finally:
+        os.chdir(old_cwd)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_cross_dir_resume_fingerprint() -> dict[str, Any]:
+    """P0-F: two independent output directories resume by content, not paths."""
+    from omegaconf import OmegaConf
+    root = Path(tempfile.mkdtemp(prefix="a6_cross_"))
+    old_cwd = os.getcwd()
+    try:
+        dirs = [root / "out1", root / "out2"]
+        for d in dirs:
+            d.mkdir(); _snapshot_files(d / "snapshot")
+        same = {
+            "manifest": b'{"format":"E6-2-A6-manifest-v2","status":"ok"}\n',
+            "calib": b'{"format":"E6-2-A6-calibration-v3","status":"ok","locked_weights":{"input_distance":1.0,"target_depth":2.0,"target_coverage":3.0,"chamfer":4.0}}\n',
+            "list": b"/x/scene.json\n",
+        }
+        m0 = torch.nn.Linear(3, 3)
+        for d in dirs:
+            (d / "manifest.json").write_bytes(same["manifest"])
+            (d / "data.txt").write_bytes(same["list"])
+            (d / "calib.json").write_bytes(same["calib"])
+            torch.save({"model": m0.state_dict(), "ema": m0.state_dict()}, d / "init.pt")
+        assert (dirs[0] / "init.pt").read_bytes() == (dirs[1] / "init.pt").read_bytes()
+        def cfg_for(d: Path):
+            return OmegaConf.create({
+                "data": {"seed": 777, "a6_manifest": str(d / "manifest.json"),
+                         "data_path": str(d / "data.txt"), "a6_mode": "on"},
+                "training": {"train_steps": 20000, "stop_steps": 5000, "lr": 1.5e-6,
+                             "warmup": 500, "batch_size_per_gpu": [1], "grad_accum_steps": 1,
+                             "grad_clip_norm": 1.0, "reset_training_state": True,
+                             "a6_init_ckpt": str(d / "init.pt"),
+                             "a6_calibration_file": str(d / "calib.json"),
+                             "a6_code_dir": str(d / "snapshot")},
+                "model": {"mvp_weights_path": str(d / "init.pt")},
+            })
+        cfg1, cfg2 = cfg_for(dirs[0]), cfg_for(dirs[1])
+        cfg2.training.reset_training_state = False
+        fp1 = RUNTIME.fingerprint(cfg1); fp2 = RUNTIME.fingerprint(cfg2)
+        assert fp1["paths"] != fp2["paths"]
+        assert {k: v for k, v in fp1.items() if k != "paths"} == {k: v for k, v in fp2.items() if k != "paths"}
+        repo = _fresh_repo(root, "cross_repo")
+        r = _run_patch(repo); assert r.returncode == 0, r.stderr
+        for m in list(sys.modules):
+            if m == "src" or m.startswith("src.") or m == "a6_runtime":
+                del sys.modules[m]
+        if str(repo) in sys.path:
+            sys.path.remove(str(repo))
+        sys.path.insert(0, str(repo)); os.chdir(repo)
+        import a6_runtime as rt_repo
+        import src.utils.training_utils as tu
+        rt_repo.configure(cfg1, world_size=1, rank=0, code_dir=str(dirs[0] / "snapshot"))
+        model = torch.nn.Linear(3, 3); ema = copy_module(model)
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-5)
+        sch = torch.optim.lr_scheduler.LambdaLR(opt, lambda _s: 1.0)
+        model(torch.ones(1, 3)).sum().backward(); opt.step(); opt.zero_grad(set_to_none=True); sch.step()
+        ckdir = dirs[0] / "ckpt"; ckdir.mkdir()
+        tu.save_checkpoint(model, ema, opt, sch, 7, 7, str(ckdir))
+        model2 = torch.nn.Linear(3, 3); ema2 = copy_module(model2)
+        opt2 = torch.optim.AdamW(model2.parameters(), lr=1e-5)
+        sch2 = torch.optim.lr_scheduler.LambdaLR(opt2, lambda _s: 1.0)
+        rt_repo.configure(cfg2, world_size=1, rank=0, code_dir=str(dirs[1] / "snapshot"))
+        opt2, sch2, st, pst, restored = tu.auto_resume_job(str(ckdir), model2, opt2, sch2, False, ema=ema2)
+        assert st == 7 and pst == 7 and restored
+        rep = rt_repo.validate_restart(cfg2, model2, ema2, opt2, sch2, st, pst)
+        assert rep["checkpoint"] and rep["step"] == 7
+        def must_fail(cur_cfg):
+            rt_repo.configure(cur_cfg, world_size=1, rank=0, code_dir=str(cur_cfg.training.a6_code_dir))
+            try:
+                rt_repo.validate_restart(cur_cfg, model2, ema2, opt2, sch2, st, pst)
+            except RuntimeError:
+                return True
+            return False
+        bad_recipe = OmegaConf.merge(cfg2, {"training": {"lr": 2.0e-6}})
+        assert must_fail(bad_recipe)
+        bad_dirs = root / "bad"; bad_dirs.mkdir()
+        for name in ("manifest.json", "data.txt", "calib.json", "init.pt"):
+            shutil.copyfile(dirs[1] / name, bad_dirs / name)
+        _snapshot_files(bad_dirs / "snapshot")
+        base_bad = cfg_for(bad_dirs)
+        (bad_dirs / "manifest.json").write_bytes(same["manifest"] + b" ")
+        assert must_fail(base_bad)
+        (bad_dirs / "manifest.json").write_bytes(same["manifest"])
+        (bad_dirs / "data.txt").write_bytes(same["list"] + b"/y\n")
+        assert must_fail(base_bad)
+        (bad_dirs / "data.txt").write_bytes(same["list"])
+        (bad_dirs / "calib.json").write_bytes(same["calib"] + b" ")
+        assert must_fail(base_bad)
+        (bad_dirs / "calib.json").write_bytes(same["calib"])
+        torch.save({"model": torch.zeros(1), "ema": torch.zeros(1)}, bad_dirs / "init.pt")
+        assert must_fail(base_bad)
+        shutil.copyfile(dirs[1] / "init.pt", bad_dirs / "init.pt")
+        p160 = bad_dirs / "snapshot" / "160_eval_a6.py"
+        p160.write_text(p160.read_text(encoding="utf-8") + "\n# changed snapshot\n", encoding="utf-8")
+        assert must_fail(base_bad)
+        return {"different_output_paths_same_fp": True, "resume_across_dirs": True,
+                "recipe_rejected": True, "manifest_rejected": True, "data_list_rejected": True,
+                "calibration_rejected": True, "init_rejected": True, "code_rejected": True}
+    finally:
+        os.chdir(old_cwd)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_calibration_validation_round2() -> dict[str, Any]:
+    """P1-C: locked calibration payload, start/discipline validation, real model keys."""
+    import hashlib
+    from omegaconf import OmegaConf
+    root = Path(tempfile.mkdtemp(prefix="a6_calval_"))
+    try:
+        snap = root / "snapshot"; _snapshot_files(snap)
+        init = root / "init.pt"
+        n_real = _make_real_a6_init(init)
+        assert n_real >= 160
+        B13 = _load("_a6_13b_val", HERE / "13b_build_run_yaml.py")
+        rep = B13.verify_a6_init_model(str(HERE / "156_register_a6_model.py"),
+                                       str(_src_repo()), str(HERE / "configs/stage1/exp768_p8_gpp16_e6_2_a6.yaml"),
+                                       str(init))
+        assert rep["n_keys"] == n_real
+        bad_init = root / "bad_decoder_only.pt"
+        torch.save({"ema": {"gaussian_decoder.1.weight": torch.zeros(368, 64)},
+                    "model": {"gaussian_decoder.1.weight": torch.zeros(368, 64)}}, bad_init)
+        try:
+            B13.verify_a6_init_model(str(HERE / "156_register_a6_model.py"), str(_src_repo()),
+                                     str(HERE / "configs/stage1/exp768_p8_gpp16_e6_2_a6.yaml"),
+                                     str(bad_init))
+            raise AssertionError("decoder-only EMA accepted")
+        except SystemExit as exc:
+            assert "不匹配" in str(exc) or "missing" in str(exc)
+        manifest = root / "manifest.json"
+        manifest.write_text(json.dumps({"format": "E6-2-A6-manifest-v2", "status": "ok"}))
+        data_list = root / "train.txt"; data_list.write_text("/x/scene.json\n")
+        rt = B13._load_a6_runtime(str(snap))
+        cfg = OmegaConf.load(str(HERE / "configs/stage1/exp768_p8_gpp16_e6_2_a6.yaml"))
+        cfg.data.a6_manifest = str(manifest)
+        cfg.training.a6_init_ckpt = str(init)
+        cfg.training.a6_input_distance_weight = 1000.0
+        cfg.training.a6_target_depth_weight = 500.0
+        cfg.training.a6_coverage_weight = 300.0
+        cfg.training.a6_chamfer_weight = 200.0
+        cfg.training.a6_code_dir = str(snap)
+        yaml = root / "run.yaml"; OmegaConf.save(cfg, str(yaml))
+        windows = [{"index": i, "source": s, "planned_scene": f"s{i}", "actual_scene": f"s{i}",
+                    "retries": [], "sample_seed": i + 1,
+                    "input_indices": list(range(10)), "target_indices": list(range(15))}
+                   for i, s in enumerate(["hypersim"] * 4 + ["ue"] * 6 + ["gobjaverse"] * 4 +
+                                         ["blendedmvs"] * 4 + ["wildrgbd"] * 3 +
+                                         ["scannetpp"] * 6 + ["dl3dv"] * 5)]
+        def sha_obj(x):
+            return hashlib.sha256(json.dumps(x, sort_keys=True, ensure_ascii=False,
+                                             separators=(",", ":")).encode()).hexdigest()
+        lw = {"input_distance": 1000.0, "target_depth": 500.0,
+              "target_coverage": 300.0, "chamfer": 200.0}
+        payload = {
+            "format": "E6-2-A6-calibration-v3", "status": "ok", "windows_fixed": 32,
+            "window_source_counts": {"hypersim": 4, "ue": 6, "gobjaverse": 4, "blendedmvs": 4,
+                                     "wildrgbd": 3, "scannetpp": 6, "dl3dv": 5},
+            "step_equivalent": 3000, "checkpoint_sha256": hashlib.sha256(init.read_bytes()).hexdigest(),
+            "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+            "recipe_sha256": rt.config_fingerprint(cfg)["sha256"],
+            "code_sha256": rt.code_hash(str(snap)), "windows": windows,
+            "windows_sha256": sha_obj(windows), "suggested_weights": lw, "locked_weights": lw,
+            "locked_basis": "suggested", "adjustment_note": "", "warnings": [],
+        }
+        payload["payload_sha256"] = sha_obj(payload)
+        calib = root / "calib.json"
+        calib.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        good = B13.validate_a6_calibration(str(calib), str(init), str(manifest), str(yaml),
+                                           str(snap), required=True)
+        assert good["locked_weights"] == lw
+        assert B13.validate_a6_calibration("", str(init), str(manifest), str(yaml),
+                                           str(snap), required=False) == {}
+        try:
+            B13.validate_a6_calibration("", str(init), str(manifest), str(yaml), str(snap), required=True)
+            raise AssertionError("missing required calibration accepted")
+        except SystemExit:
+            pass
+        def check_fail(**over):
+            obj = json.loads(json.dumps(payload)); obj.update(over)
+            path = root / "bad_cal.json"
+            path.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+            try:
+                B13.validate_a6_calibration(str(path), str(init), str(manifest), str(yaml),
+                                            str(snap), required=True)
+                raise AssertionError(f"bad calibration accepted: {over.keys()}")
+            except SystemExit:
+                return True
+        assert check_fail(status="blocked")
+        assert check_fail(windows=[{**w, "actual_scene": "tampered"} for w in windows])
+        bad_payload = json.loads(json.dumps(payload)); bad_payload["locked_weights"]["chamfer"] = 201.0
+        assert check_fail(**bad_payload)
+        assert check_fail(checkpoint_sha256="0" * 64)
+        assert check_fail(manifest_sha256="0" * 64)
+        assert check_fail(code_sha256="0" * 64)
+        sug = dict(lw); sug["chamfer"] = 201.0
+        obj = json.loads(json.dumps(payload)); obj["suggested_weights"] = sug
+        obj["payload_sha256"] = sha_obj({k: v for k, v in obj.items() if k != "payload_sha256"})
+        calib2 = root / "suggest_changed.json"; calib2.write_text(json.dumps(obj), encoding="utf-8")
+        try:
+            B13.validate_a6_calibration(str(calib2), str(init), str(manifest), str(yaml), str(snap), True)
+            raise AssertionError("changed suggestion without note accepted")
+        except SystemExit:
+            pass
+        obj["adjustment_note"] = "operator reviewed calibration"
+        obj["payload_sha256"] = sha_obj({k: v for k, v in obj.items() if k != "payload_sha256"})
+        calib2.write_text(json.dumps(obj), encoding="utf-8")
+        B13.validate_a6_calibration(str(calib2), str(init), str(manifest), str(yaml), str(snap), True)
+        cfg_bad = OmegaConf.load(str(yaml)); cfg_bad.training.a6_chamfer_weight = 999.0
+        bad_yaml = root / "bad.yaml"; OmegaConf.save(cfg_bad, str(bad_yaml))
+        try:
+            B13.validate_a6_calibration(str(calib), str(init), str(manifest), str(bad_yaml),
+                                        str(snap), True)
+            raise AssertionError("wrong yaml weight accepted")
+        except SystemExit:
+            pass
+        return {"real_model_keys": n_real, "bad_ema_rejected": True,
+                "calibration_ok": True, "missing_required_rejected": True,
+                "blocked_rejected": True, "window_tamper_rejected": True,
+                "payload_tamper_rejected": True, "wrong_init_rejected": True,
+                "wrong_manifest_rejected": True, "wrong_code_rejected": True,
+                "wrong_yaml_weight_rejected": True, "adjustment_note_enforced": True}
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_eval_main_gates_round2() -> dict[str, Any]:
+    """P1-F/G: real 160 main, UE pairing, failure/partial/NaN/reference gates."""
+    from omegaconf import OmegaConf
+    root = Path(tempfile.mkdtemp(prefix="a6_evalmain_"))
+    old_cwd = os.getcwd()
+    try:
+        repo = _src_repo()
+        for m in list(sys.modules):
+            if m == "src" or m.startswith("src."):
+                del sys.modules[m]
+        if str(repo) not in sys.path:
+            sys.path.insert(0, str(repo))
+        E = _eval_mod()
+        cfg_path = root / "cfg.yaml"
+        OmegaConf.save(OmegaConf.create({
+            "model": {"mvp_weights_path": ""},
+            "data": {"depth_mode": "on", "depth_erode_px": 1},
+            "training": {"l2_loss_weight": 0.0, "lpips_loss_weight": 0.0,
+                         "perceptual_loss_weight": 0.0, "trans_loss_weight": 0.0,
+                         "rot_loss_weight": 0.0, "intrinsics_loss_weight": 0.0},
+        }), str(cfg_path))
+        ue_paths = [str(root / "ue_a.json"), str(root / "ue_b.json")]
+        manifest = root / "ue_manifest.json"
+        manifest.write_text(json.dumps({
+            "format": "E6-2-A6-manifest-v2", "status": "ok",
+            "validations": {"ue_dev": ue_paths},
+            "ue_identity": {ue_paths[0]: "person_a", ue_paths[1]: "person_b"},
+        }), encoding="utf-8")
+        ck = {}
+        for lab, val in (("a5", b"a5"), ("a6", b"a6"), ("a7", b"a7")):
+            p = root / f"{lab}.pt"; p.write_bytes(val); ck[lab] = p
+        orig_load = E.M145.load_ckpt_model
+        orig_ue = E.evaluate_ue_pair_a6
+        orig_hs = E.evaluate_hisilicon_a6
+        orig_sys_exit = SystemExit
+        orig_argv = sys.argv
+        E.M145.load_ckpt_model = lambda lab, path, cfg, Model, dev: (object(), {"label": lab})
+        def ue_fake(model_ref, model_cur, ref_label, cur_label, path, cfg, device, seed, identity=None):
+            ident = identity or "unknown"
+            p = str(path)
+            ref_mae = 12.0 if ident == "person_a" else 14.0
+            cur_mae = 10.0 if ident == "person_a" else 13.0
+            ref = {k: 1.0 for k in ("coverage_0.5", "coverage_0.9", "gap_rate", "mae_mm", "p95_mm",
+                                     "F_mean", "F_frac_gt_0.05", "F_over_A", "in_tol_frac",
+                                     "off_plane_frac", "large_radius_frac", "front_share", "all_weight")}
+            cur = dict(ref)
+            ref.update({"coverage_0.5": 0.8, "mae_mm": ref_mae, "common_mae": ref_mae,
+                        "common_p95": ref_mae + 1.0, "common_pixels": 100.0})
+            cur.update({"coverage_0.5": 0.7, "mae_mm": cur_mae, "common_mae": cur_mae,
+                        "common_p95": cur_mae + 1.0, "common_pixels": 100.0})
+            return {"scene": p, "identity": ident, "labels": [ref_label, cur_label],
+                    "ref_scene": ref, "cur_scene": cur,
+                    "common_scene": {"common_pixels": 100.0, "common_frac_of_reliable": 0.5,
+                                     "ref_common_mae": ref_mae, "ref_common_p95": ref_mae + 1.0,
+                                     "cur_common_mae": cur_mae, "cur_common_p95": cur_mae + 1.0}}
+        E.evaluate_ue_pair_a6 = ue_fake
+        def run_eval(tag, labels, *, strict=True, domains="ue", hs_fn=None, hisi=False):
+            out = root / tag
+            argv = [str(HERE / "160_eval_a6.py"), "--repo", str(repo), "--cfg", str(cfg_path),
+                    "--manifest", str(manifest), "--out", str(out), "--domains", domains]
+            if strict:
+                argv.append("--strict")
+            for lab in labels:
+                argv += ["--ckpt", f"{lab}={ck[lab]}"]
+            if hisi:
+                (root / "hisi_root").mkdir(exist_ok=True)
+                argv += ["--hisi-root", str(root / "hisi_root")]
+            sys.argv = argv
+            rc = E.main()
+            obj = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+            return rc, obj
+        # 2 models / 2 scenes: both sides in labels, identity pairing exists.
+        rc, s2 = run_eval("ue2", ["a5", "a6"])
+        assert rc == 0 and s2["status"] == "ok", (rc, s2["issues"])
+        dom = s2["domains"]["ue"]
+        assert set(dom["labels"]) == {"a5", "a6"}, dom["labels"]
+        assert dom["paired_identity"]["a6-a5"]["n_common"] == 2
+        cm = dom["paired_identity"]["a6-a5"]["common_mae"]
+        assert cm["n"] == 2 and cm["wins"] == 2 and cm["losses"] == 0 and cm["ci95"]
+        assert dom["metric_coverage"]["a6"]["common_mae"]["complete"]
+        # 3 models: both candidate-reference pairs and labels.
+        rc3, s3 = run_eval("ue3", ["a5", "a6", "a7"])
+        assert rc3 == 0 and s3["domains"]["ue"]["paired_identity"].keys() == {"a6-a5", "a7-a5"}
+        assert set(s3["domains"]["ue"]["labels"]) == {"a5", "a6", "a7"}
+        # Missing reference (single checkpoint) is blocked.
+        rc1, s1 = run_eval("ue1", ["a5"])
+        assert rc1 == 2 and s1["status"] == "blocked" and any("缺参照" in x for x in s1["issues"])
+        # Empty common mask is an explicit failure, not an ok pairing.
+        def ue_empty(*a, **k):
+            r = ue_fake(*a, **k)
+            r["common_scene"]["common_pixels"] = 0.0
+            return r
+        E.evaluate_ue_pair_a6 = ue_empty
+        rc0, s0 = run_eval("ue_empty", ["a5", "a6"])
+        assert rc0 == 2 and s0["status"] == "blocked", (rc0, s0["issues"])
+        E.evaluate_ue_pair_a6 = ue_fake
+        # Hisilicon fake rows: complete 34 cases with all required ROIs.
+        def make_row(cid, lab, psnr):
+            inp = {"alpha_mean": 0.95, "alpha_lt_0.90": 0.05, "alpha_lt_0.99": 0.1,
+                   "bg_diff_mean": 0.05, "bg_diff_p95": 0.2}
+            mid = {"alpha_mean": 0.94, "alpha_lt_0.90": 0.06, "alpha_lt_0.99": 0.11,
+                   "bg_diff_mean": 0.06, "bg_diff_p95": 0.21}
+            row = {"scene": f"case{cid}_nopose_recentered", "case_id": cid, "task": "self",
+                   "label": lab, "n_inputs": 10, "n_midpoints": 9, "self_psnr": psnr,
+                   "self_psnr_group": psnr - 0.1, "self_lpips": 0.1,
+                   "input_alpha": inp, "midpoint_alpha": mid,
+                   "input_indices": list(range(10)), "target_indices": list(range(9))}
+            if cid == 25:
+                row["case25_crops"] = {k: {"status": "ok", "psnr": 30.0}
+                                       for k in E.CASE25_REQUIRED}
+            if cid in (11, 16):
+                row["hand_rois"] = {"left": {"status": "ok", "psnr": 28.0}}
+            return row
+        def hs_factory(psnrs):
+            call = {"i": 0}
+            def fn(model, lab, hisi_root, hisi_cases, cfg, device, roi_map, save_dir=None):
+                ps = psnrs(lab) if callable(psnrs) else psnrs
+                call["i"] += 1
+                return {"rows": [make_row(c, lab, ps[c - 1]) for c in range(1, 35)], "case25": None}
+            return fn
+        E.evaluate_hisilicon_a6 = hs_factory(lambda lab: [31.0 - (i % 5) * 0.1 for i in range(34)])
+        rch, sh = run_eval("hs_ok", ["a5", "a6"], domains="hisilicon", hisi=True)
+        assert rch == 0 and sh["status"] == "ok", (rch, sh["issues"])
+        assert len(sh["domains"]["hisilicon"]["accounting"]["worst3_metrics"]["a6"]) == 3
+        assert sh["domains"]["hisilicon"]["accounting"]["worst3"] == []
+        # One missing required metric on one label: strict blocked, nonstrict partial.
+        def hs_missing(model, lab, hisi_root, hisi_cases, cfg, device, roi_map, save_dir=None):
+            rows = [make_row(c, lab, 30.0) for c in range(1, 35)]
+            if lab == "a6":
+                rows[0]["self_psnr"] = None
+            return {"rows": rows, "case25": None}
+        E.evaluate_hisilicon_a6 = hs_missing
+        rcm, sm = run_eval("hs_missing", ["a5", "a6"], domains="hisilicon", hisi=True, strict=True)
+        assert rcm == 2 and sm["status"] == "blocked"
+        rcn, sn = run_eval("hs_missing_nonstrict", ["a5", "a6"], domains="hisilicon",
+                           hisi=True, strict=False)
+        assert rcn == 0 and sn["status"] == "partial"
+        # NaN is missing, not a finite metric.
+        def hs_nan(model, lab, hisi_root, hisi_cases, cfg, device, roi_map, save_dir=None):
+            rows = [make_row(c, lab, 30.0) for c in range(1, 35)]
+            if lab == "a6":
+                rows[1]["self_lpips"] = float("nan")
+            return {"rows": rows, "case25": None}
+        E.evaluate_hisilicon_a6 = hs_nan
+        rcnan, snan = run_eval("hs_nan", ["a5", "a6"], domains="hisilicon", hisi=True, strict=True)
+        assert rcnan == 2 and snan["status"] == "blocked"
+        # All failed and one-of-two failed must block strict and be partial otherwise.
+        def hs_all_fail(*a, **k):
+            raise RuntimeError("injected evaluation failure")
+        E.evaluate_hisilicon_a6 = hs_all_fail
+        rcf, sf = run_eval("hs_all_fail", ["a5", "a6"], domains="hisilicon", hisi=True, strict=True)
+        assert rcf == 2 and sf["status"] == "blocked" and sf["domains"]["hisilicon"]["accounting"]["status"] == "failed"
+        rcf2, sf2 = run_eval("hs_all_fail_ns", ["a5", "a6"], domains="hisilicon",
+                             hisi=True, strict=False)
+        assert rcf2 == 0 and sf2["status"] == "partial"
+        def hs_one_fail(model, lab, *a, **k):
+            if lab == "a6":
+                raise RuntimeError("injected a6 failure")
+            return {"rows": [make_row(c, lab, 30.0) for c in range(1, 35)], "case25": None}
+        E.evaluate_hisilicon_a6 = hs_one_fail
+        rcp, sp = run_eval("hs_partial", ["a5", "a6"], domains="hisilicon", hisi=True, strict=True)
+        assert rcp == 2 and sp["domains"]["hisilicon"]["accounting"]["status"] == "partial"
+        assert len(sp["domains"]["hisilicon"]["accounting"]["worst3"]) >= 1
+        # Same count but different scene IDs -> no common pairing.
+        def hs_disjoint(model, lab, *a, **k):
+            off = 0 if lab == "a5" else 34
+            rows = []
+            for c in range(1, 35):
+                r = make_row(c + off, lab, 30.0)
+                r["scene"] = f"case{c + off}_nopose_recentered"
+                rows.append(r)
+            return {"rows": rows, "case25": None}
+        E.evaluate_hisilicon_a6 = hs_disjoint
+        rcd, sd = run_eval("hs_disjoint", ["a5", "a6"], domains="hisilicon", hisi=True, strict=True)
+        assert rcd == 2 and sd["domains"]["hisilicon"]["accounting"]["n_common_paired"] == 0
+        return {"ue_2_models": True, "ue_3_models": True, "ue_missing_ref_blocked": True,
+                "ue_empty_common_blocked": True, "hs_34_ok": True,
+                "hs_partial_missing_blocked": True, "hs_nan_blocked": True,
+                "hs_all_fail_blocked": True, "hs_partial_blocked": True,
+                "hs_disjoint_common_zero": True,
+                "worst3_separate_from_metrics": True}
+    finally:
+        try:
+            E.M145.load_ckpt_model = orig_load
+            E.evaluate_ue_pair_a6 = orig_ue
+            E.evaluate_hisilicon_a6 = orig_hs
+        except Exception:
+            pass
+        sys.argv = orig_argv
+        os.chdir(old_cwd)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_scannetpp_hisi_round2() -> dict[str, Any]:
+    """P1-I/J: ScanNet++ short/long windows, metre units, missing geometry; Hisi gates."""
+    from types import SimpleNamespace
+    root = Path(tempfile.mkdtemp(prefix="a6_scan_hisi_"))
+    try:
+        E = _eval_mod()
+        frames = [{"depth_path": f"d{i}.npy"} for i in range(90)]
+        for wk, rng_span in (("short", (20, 40)), ("long", (40, 75))):
+            for seed in range(20):
+                rng = np.random.default_rng(seed)
+                ins, tgt, span = E._pick_scannetpp_window(frames, rng, rng_span)
+                assert rng_span[0] <= span <= rng_span[1], (wk, span)
+                assert len(ins) == 10 and len(tgt) == 10 and not (set(ins) & set(tgt))
+                rng2 = np.random.default_rng(seed)
+                assert E._pick_scannetpp_window(frames, rng2, rng_span) == (ins, tgt, span)
+        try:
+            E._pick_scannetpp_window(frames[:12], np.random.default_rng(0), (20, 40))
+            raise AssertionError("too-short ScanNet++ window accepted")
+        except ValueError:
+            pass
+        scene = root / "scan_scene.json"
+        obj = {"scene_name": "scan_demo", "frames": [{"file_path": f"r{i}.png",
+                                                       "depth_path": f"d{i}.npy"} for i in range(80)]}
+        scene.write_text(json.dumps(obj), encoding="utf-8")
+        calls = []
+        sample = {"scene_name": "scan_demo", "input_indices": list(range(10)),
+                  "target_indices": list(range(10, 20))}
+        batch = {
+            "input_image": torch.zeros(1, 10, 3, 4, 4),
+            "input_fxfycxcy": torch.tensor([[[100.0, 100.0, 2.0, 2.0]]]).repeat(1, 10, 1),
+            "input_c2w": torch.eye(4).repeat(1, 10, 1, 1),
+            "target_image": torch.zeros(1, 10, 3, 4, 4),
+            "target_fxfycxcy": torch.tensor([[[100.0, 100.0, 2.0, 2.0]]]).repeat(1, 10, 1),
+            "target_c2w": torch.eye(4).repeat(1, 10, 1, 1),
+            "input_depth": torch.full((1, 10, 1, 4, 4), 2.0),
+            "input_depth_valid": torch.ones(1, 10, 1, 4, 4, dtype=torch.bool),
+            "target_depth": torch.full((1, 10, 1, 4, 4), 4.0),
+            "target_depth_valid": torch.ones(1, 10, 1, 4, 4, dtype=torch.bool),
+            "input_depth_scale_f": torch.full((1, 10), 0.5),
+        }
+        cams = SimpleNamespace(
+            pred_i_c2w=batch["input_c2w"], pred_t_c2w=batch["target_c2w"],
+            pred_i_fxfycxcy=batch["input_fxfycxcy"], pred_t_fxfycxcy=batch["target_fxfycxcy"])
+        g = SimpleNamespace(xyz=torch.zeros(1, 1, 3))
+        fake_model = SimpleNamespace(height=4, width=4, max_dist=500.0,
+                                     near_plane=0.01, far_plane=1e6, opacity_degree=1,
+                                     appearance_expert=SimpleNamespace(gaussian_stride=1))
+        orig_load = E.M144.load_window_sample
+        orig_collate = E.M144.collate_a4
+        orig_forward = E._forward_batch
+        orig_alpha = E._alpha_map_for_cams
+        orig_renderq = E.M145._render_quality
+        orig_cv = E.M156.A5.visible_chamfer_terms
+        orig_vis = E.M156.compute_gt_visibility
+        orig_rec = E.A4.recover_dist_map
+        orig_down = E.A4.downsample_cells
+        orig_exp = E._gaussian_expansion
+        orig_vc = E._visible_contribution_stats
+        try:
+            def fake_load(*a, **kw):
+                calls.append(kw.get("index_override"))
+                opt = kw.get("index_override")
+                out = dict(sample)
+                if opt is not None:
+                    out["input_indices"] = list(opt[0]); out["target_indices"] = list(opt[1])
+                return out
+            E.M144.load_window_sample = fake_load
+            E.M144.collate_a4 = lambda s: batch
+            E._forward_batch = lambda model, b, dev: (g, cams)
+            n_alpha = {"n": 0}
+            def fake_alpha(model, gg, c2w, intr, h, w):
+                n_alpha["n"] += 1
+                if n_alpha["n"] == 1:
+                    return torch.full((10, 4, 4), 4.2), torch.full((10, 4, 4), 0.8), [{}] * 10
+                return torch.full((10, 4, 4), 2.1), torch.full((10, 4, 4), 0.9), [{}] * 10
+            E._alpha_map_for_cams = fake_alpha
+            E.A4.recover_dist_map = lambda *a, **k: torch.full((1, 10, 4, 4), 2.1)
+            E.A4.downsample_cells = lambda x, s: x
+            E._gaussian_expansion = lambda *a, **k: {"gaussian_scale_mean": 1.0}
+            E.M145._render_quality = lambda *a, **k: {
+                "self_psnr": 30.0, "heldout_psnr": 29.0,
+                "self_lpips": 0.1, "heldout_lpips": 0.2}
+            E.M156.A5.visible_chamfer_terms = lambda *a, **k: {
+                "pred_to_gt": torch.tensor(0.1), "gt_to_pred": torch.tensor(0.2),
+                "total": torch.tensor(0.15), "valid_views": 10, "valid_points": 16,
+                "gt_points": 16, "pred_points": 12}
+            E.M156.compute_gt_visibility = lambda *a, **k: {
+                "code": torch.tensor([0, 1, 2, 3] * 40).reshape(1, 10, 4, 4)}
+            E._visible_contribution_stats = lambda *a, **k: {"visible_contrib_frac": 1.0}
+            r = E.evaluate_scannetpp_a6(fake_model, "a6", scene, object(), torch.device("cpu"),
+                                        77, window_kind="short")
+            assert n_alpha["n"] == 2
+            assert calls and calls[0] is not None and len(calls[0][0]) == 10 and len(calls[0][1]) == 10
+            assert abs(r["in_dist_mae_m"] - 0.2) < 1e-5, r["in_dist_mae_m"]
+            assert abs(r["tgt_depth_mae_m"] - 0.4) < 1e-5, r["tgt_depth_mae_m"]
+            assert r["chamfer_gt_points"] == 16 and r["chamfer_pred_points"] == 12
+            assert abs(r["vis_multi_frac"] - 0.25) < 1e-9 and abs(r["vis_single_frac"] - 0.25) < 1e-9
+            assert r["in_dist_valid_cells"] == 10 * 4 * 4
+            E.M156.A5.visible_chamfer_terms = lambda *a, **k: {
+                "pred_to_gt": torch.tensor(0.0), "gt_to_pred": torch.tensor(0.0),
+                "total": torch.tensor(0.0), "valid_views": 0, "valid_points": 0,
+                "gt_points": 0, "pred_points": 0}
+            try:
+                E.evaluate_scannetpp_a6(fake_model, "a6", scene, object(), torch.device("cpu"), 77,
+                                        window_kind="long")
+                raise AssertionError("missing ScanNet++ geometry accepted")
+            except RuntimeError as exc:
+                assert "geometry metrics missing" in str(exc)
+        finally:
+            E.M144.load_window_sample = orig_load
+            E.M144.collate_a4 = orig_collate
+            E._forward_batch = orig_forward
+            E._alpha_map_for_cams = orig_alpha
+            E.M145._render_quality = orig_renderq
+            E.M156.A5.visible_chamfer_terms = orig_cv
+            E.M156.compute_gt_visibility = orig_vis
+            E.A4.recover_dist_map = orig_rec
+            E.A4.downsample_cells = orig_down
+            E._gaussian_expansion = orig_exp
+            E._visible_contribution_stats = orig_vc
+        u8 = E._to_u8(torch.tensor([0.0, 0.5, 1.0]))
+        assert torch.allclose(u8, torch.tensor([0.0, 128.0 / 255.0, 1.0]))
+        la = E._low_alpha_stats(torch.tensor([0.0, 0.5, 1.0]))
+        assert abs(la["bg_diff_mean"] - 0.5) < 1e-9
+        empty = E._low_alpha_stats(torch.empty(0))
+        assert empty["alpha_mean"] is None and empty["bg_diff_mean"] is None
+        assert E.metric_direction("self_psnr") == 1
+        assert E.metric_direction("tgt_depth_mae_m") == -1
+        assert E.metric_direction("common_pixels") is None
+        assert E.metric_direction("common_frac") is None
+        assert E.metric_direction("chamfer_views") is None and E.metric_direction("chamfer_p_to_gt") == -1
+        def hs_row(cid, psnr=30.0, lpips=0.1):
+            inp = {"alpha_mean": 0.95, "alpha_lt_0.90": 0.05, "alpha_lt_0.99": 0.1,
+                   "bg_diff_mean": 0.05, "bg_diff_p95": 0.2}
+            mid = {"alpha_mean": 0.94, "alpha_lt_0.90": 0.06, "alpha_lt_0.99": 0.11,
+                   "bg_diff_mean": 0.06, "bg_diff_p95": 0.21}
+            r = {"scene": f"case{cid}_nopose_recentered", "case_id": cid, "n_inputs": 10,
+                 "n_midpoints": 9, "self_psnr": psnr, "self_lpips": lpips,
+                 "input_alpha": inp, "midpoint_alpha": mid, "input_indices": list(range(10)),
+                 "target_indices": list(range(9))}
+            if cid == 25:
+                r["case25_crops"] = {k: {"status": "ok"} for k in E.CASE25_REQUIRED}
+            if cid in (11, 16):
+                r["hand_rois"] = {"left": {"status": "ok"}}
+            return E._hisi_flatten(r)
+        rows = {l: [hs_row(c) for c in range(1, 35)] for l in ("a5", "a6")}
+        assert E.validate_hisilicon_rows(rows, ["a5", "a6"], "") == []
+        bad = json.loads(json.dumps(rows)); bad["a6"][0]["self_lpips"] = None
+        assert any("self_lpips" in x for x in E.validate_hisilicon_rows(bad, ["a5", "a6"], ""))
+        bad = json.loads(json.dumps(rows)); bad["a6"][24]["case25_crops"]["frame"] = {"status": "missing_roi"}
+        assert any("ROI frame" in x for x in E.validate_hisilicon_rows(bad, ["a5", "a6"], ""))
+        bad = json.loads(json.dumps(rows)); bad["a6"][10].pop("hand_rois", None)
+        assert any("case11 手部 ROI" in x for x in E.validate_hisilicon_rows(bad, ["a5", "a6"], ""))
+        bad = json.loads(json.dumps(rows)); bad["a6"][0]["n_inputs"] = 9; bad["a6"][0]["n_midpoints"] = 8
+        iss = E.validate_hisilicon_rows(bad, ["a5", "a6"], "")
+        assert any("n_inputs=9" in x for x in iss) and any("n_midpoints=8" in x for x in iss)
+        bad = {l: [r for r in rows[l] if r["case_id"] != 34] for l in ("a5", "a6")}
+        assert any("唯一 case id=33" in x for x in E.validate_hisilicon_rows(bad, ["a5", "a6"], ""))
+        cov = E._metric_coverage([{"self_psnr": None}], ["self_psnr"], 1, "a5")
+        assert cov["self_psnr"]["complete"] is False and cov["self_psnr"]["n_finite"] == 0
+        return {"short_long_windows": True, "scan_in_mae_m": r["in_dist_mae_m"],
+                "scan_tgt_mae_m": r["tgt_depth_mae_m"], "scan_points": [16, 12],
+                "missing_geometry_raises": True, "hisi_34_ok": True,
+                "hisi_roi_lpips_inputs_gates": True, "u8_and_bg_diff": True,
+                "metric_directions": True}
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -1447,32 +2692,199 @@ def _gpu_load(args):
             "fixed": fixed_windows, "collate": default_collate}
 
 
-def _grad_norm(loss: torch.Tensor, params: list[torch.nn.Parameter]) -> float:
+def _grad_norms_by_group(loss: torch.Tensor, groups: dict[str, list[torch.nn.Parameter]],
+                         retain: bool) -> dict[str, float]:
+    """One autograd.grad call for all parameter groups, then split norms (P1-D)."""
+    out = {g: 0.0 for g in groups}
     if not torch.is_tensor(loss) or not loss.requires_grad:
-        return 0.0
-    gs = torch.autograd.grad(loss, params, retain_graph=True, allow_unused=True)
-    tot = 0.0
-    for g in gs:
-        if g is not None:
-            if not torch.isfinite(g).all():
-                return float("nan")
-            tot += float(g.detach().float().pow(2).sum().item())
-    return math.sqrt(tot)
+        return out
+    params: list[torch.nn.Parameter] = []
+    spans: list[tuple[str, int, int]] = []
+    for g, ps in groups.items():
+        ps = list(ps)
+        spans.append((g, len(params), len(params) + len(ps)))
+        params.extend(ps)
+    if not params:
+        return out
+    grads = torch.autograd.grad(loss, params, retain_graph=retain, allow_unused=True)
+    for g, a, b in spans:
+        sq = 0.0
+        finite = True
+        saw = False
+        for gr in grads[a:b]:
+            if gr is None:
+                continue
+            saw = True
+            if not torch.isfinite(gr).all():
+                finite = False
+                break
+            sq += float(gr.detach().float().pow(2).sum().item())
+        out[g] = math.sqrt(sq) if finite else float("nan")
+        if not saw:
+            out[g] = 0.0
+    return out
 
 
-def gpu_preflight(a) -> tuple[dict[str, Any], int]:
+def _gsplat_probe(device: torch.device) -> dict[str, Any]:
+    """Run one real gsplat RGB/alpha rasterization and backward on CUDA (P0-C).
+
+    Never infer availability from ``_wrapper._C``: current gsplat imports the
+    backend lazily inside rasterization.  This call exercises the actual
+    extension and records the real exception if loading/kernel launch fails.
+    """
+    import gsplat
+    dev = torch.device(device)
+    means = torch.tensor([[15.7, 16.2, 2.0]], device=dev, dtype=torch.float32,
+                         requires_grad=True)
+    quats = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=dev, dtype=torch.float32)
+    scales = torch.tensor([[0.25, 0.25, 0.25]], device=dev, dtype=torch.float32,
+                          requires_grad=True)
+    opacities = torch.tensor([0.9], device=dev, dtype=torch.float32, requires_grad=True)
+    colors = torch.tensor([[0.8, 0.2, 0.1]], device=dev, dtype=torch.float32,
+                          requires_grad=True)
+    viewmats = torch.eye(4, device=dev, dtype=torch.float32).unsqueeze(0)
+    Ks = torch.tensor([[[32.0, 0.0, 16.0], [0.0, 32.0, 16.0], [0.0, 0.0, 1.0]]],
+                      device=dev, dtype=torch.float32)
+    render, alpha, _meta = gsplat.rasterization(
+        means, quats, scales, opacities, colors, viewmats, Ks, 32, 32,
+        near_plane=0.01, far_plane=100.0, sh_degree=None, packed=False,
+        absgrad=False, sparse_grad=False, render_mode="RGB",
+        backgrounds=torch.ones((1, 3), device=dev, dtype=torch.float32),
+        rasterize_mode="classic")
+    if tuple(render.shape) != (1, 32, 32, 3):
+        raise RuntimeError(f"gsplat RGB shape unexpected: {tuple(render.shape)}")
+    if tuple(alpha.shape[:3]) != (1, 32, 32):
+        raise RuntimeError(f"gsplat alpha shape unexpected: {tuple(alpha.shape)}")
+    if not bool(torch.isfinite(render).all()) or not bool(torch.isfinite(alpha).all()):
+        raise RuntimeError("gsplat probe produced non-finite RGB/alpha")
+    amax = float(alpha.detach().float().max().item())
+    if not (amax > 0.0):
+        raise RuntimeError(f"gsplat probe alpha is empty (max={amax})")
+    loss = render.float().mean() + alpha.float().mean()
+    grads = torch.autograd.grad(loss, [means, scales, opacities, colors], allow_unused=True)
+    names = ("means", "scales", "opacities", "colors")
+    grad_info = {}
+    total_sq = 0.0
+    for name, gr in zip(names, grads):
+        if gr is None:
+            grad_info[name] = {"finite": True, "norm": 0.0, "present": False}
+            continue
+        finite = bool(torch.isfinite(gr).all().item())
+        norm = float(gr.detach().float().pow(2).sum().sqrt().item()) if finite else float("nan")
+        grad_info[name] = {"finite": finite, "norm": norm, "present": True}
+        if not finite:
+            raise RuntimeError(f"gsplat probe non-finite gradient in {name}")
+        total_sq += norm * norm
+    if not (total_sq > 0.0):
+        raise RuntimeError("gsplat probe gradient is all zero")
+    return {"device": str(dev), "rgb_shape": list(render.shape), "alpha_shape": list(alpha.shape),
+            "alpha_max": amax, "rgb_mean": float(render.detach().float().mean().item()),
+            "grad": grad_info, "grad_norm": math.sqrt(total_sq)}
+
+
+def _gpu_probe_or_skip(device: str | torch.device = "cuda") -> tuple[dict[str, Any], int]:
+    """Return (report, rc): missing CUDA is rc=3; loader/kernel failure is rc=1."""
     if not torch.cuda.is_available():
         return {"status": "skipped_no_cuda",
                 "reason": "torch.cuda.is_available()=False：GPU 对拍/3K Chamfer 未验证，不得写成功标记"}, 3
     try:
-        from gsplat.cuda import _wrapper as _gsplat_wrapper
-        if getattr(_gsplat_wrapper, "_C", None) is None:
-            return {"status": "skipped_no_gsplat_cuda",
-                    "reason": "gsplat CUDA 扩展不可用（_C is None，缺 CUDA toolkit）："
-                              "RGB/alpha/Chamfer 光栅化未验证，不得写成功标记"}, 3
+        probe = _gsplat_probe(torch.device(device))
     except Exception as exc:
-        return {"status": "skipped_no_gsplat",
-                "reason": f"gsplat 不可用: {type(exc).__name__}: {exc}"}, 3
+        return {"status": "failed", "stage": "gsplat_probe",
+                "error": f"{type(exc).__name__}: {exc}"}, 1
+    return {"status": "ok", "stage": "gsplat_probe", "probe": probe}, 0
+
+
+def _chamfer_gate(windows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Fail-closed bidirectional / two-group gradient gate for one source (P1-D)."""
+    n = len(windows)
+    reasons: list[str] = []
+    out: dict[str, Any] = {"n_windows": n, "no_valid_windows": 0, "directions": {}, "reasons": reasons}
+    if not windows:
+        reasons.append("no windows")
+        out["ok"] = False
+        return out
+    invalid = []
+    for i, w in enumerate(windows):
+        if (int(w.get("chamfer_views", 0)) <= 0 or int(w.get("chamfer_gt_points", 0)) <= 0
+                or int(w.get("chamfer_pred_points", 0)) <= 0):
+            invalid.append(i)
+    out["no_valid_windows"] = len(invalid)
+    if invalid:
+        reasons.append(f"no_valid_points in windows {invalid} (Chamfer not applicable/empty)")
+    for direction in ("chamfer_p_to_gt", "chamfer_gt_to_p"):
+        for group in ("gaussian_head", "dpt_head"):
+            vals = [((w.get("grad") or {}).get(group) or {}).get(direction) for w in windows]
+            finite_n = sum(1 for v in vals if isinstance(v, (int, float)) and math.isfinite(float(v)))
+            positive_n = sum(1 for v in vals if isinstance(v, (int, float))
+                             and math.isfinite(float(v)) and float(v) > 0.0)
+            key = f"{group}.{direction}"
+            out["directions"][key] = {"n": n, "finite_n": finite_n, "positive_n": positive_n,
+                                      "nonzero_fraction": positive_n / n if n else None,
+                                      "values": vals}
+            if finite_n != n:
+                reasons.append(f"{key}: non-finite/missing gradient ({finite_n}/{n})")
+            if positive_n == 0:
+                reasons.append(f"{key}: broken/zero gradient across all {n} windows (points were valid={not invalid})")
+    out["ok"] = not reasons
+    return out
+
+
+def _gpu_load(args):
+    from omegaconf import OmegaConf
+    repo = Path(args.repo).resolve()
+    os.chdir(repo)
+    if str(repo) not in sys.path:
+        sys.path.insert(0, str(repo))
+    cfg = OmegaConf.load(str(Path(args.cfg).resolve()))
+    cfg.data.a6_manifest = str(Path(args.manifest).resolve())
+    cfg.data.a6_mode = "on"
+    cfg.data.seed = 777
+    cfg.training.num_workers = 0
+    cfg.training.batch_size_per_gpu = [1]
+    cfg.training.stop_steps = 1
+    cfg.training.train_steps = max(int(cfg.training.get("train_steps", 20000)), 20000)
+    cfg.training.lpips_loss_weight = 0.0
+    cfg.training.perceptual_loss_weight = 0.0
+    cfg.training.a6_perceptual_weight = 0.0
+    cfg.training.a6_code_dir = str(HERE)
+    cfg.training.a6_init_ckpt = str(Path(args.init).resolve())
+    cfg.model.mvp_weights_path = str(Path(args.init).resolve())
+    os.environ["HISI_B200_A6_CALIBRATE"] = "1"
+    os.environ["HISI_B200_A6_PARITY"] = "0"
+    reg = _load("_a6_gpu_reg", HERE / "156_register_a6_model.py")
+    reg.register(str(repo), verbose=False)
+    from src.commands.exp448_entry import A5TwoExpert, A6TwoExpert
+    from src.datasets.dynamic_dataset import DynamicInputDataset
+    from src.commands.train import build_input_target_dicts
+    from a6_step_sampler import A6StepSampler, fixed_windows
+    from torch.utils.data._utils.collate import default_collate
+    return {"cfg": cfg, "A5": A5TwoExpert, "A6": A6TwoExpert, "DS": DynamicInputDataset,
+            "build": build_input_target_dicts, "Sampler": A6StepSampler,
+            "fixed": fixed_windows, "collate": default_collate}
+
+
+def _capture_forward(model, inp, tgt, name: str, store: dict[str, Any]):
+    """Run the model's real forward while capturing its real GaussianField."""
+    orig = model.appearance_expert.predict_gaussians
+    def wrapped(*a, **kw):
+        g = orig(*a, **kw)
+        store[name] = g
+        return g
+    model.appearance_expert.predict_gaussians = wrapped
+    try:
+        out = model(inp, tgt)
+    finally:
+        model.appearance_expert.predict_gaussians = orig
+    if name not in store:
+        raise RuntimeError(f"{name} forward did not call appearance_expert.predict_gaussians")
+    return out, store[name]
+
+
+def gpu_preflight(a) -> tuple[dict[str, Any], int]:
+    probe_rep, probe_rc = _gpu_probe_or_skip("cuda")
+    if probe_rc != 0:
+        return probe_rep, probe_rc
     try:
         m = _gpu_load(a)
     except Exception as exc:
@@ -1480,14 +2892,15 @@ def gpu_preflight(a) -> tuple[dict[str, Any], int]:
     cfg, A5C, A6C, DS, build, Sampler, fixed, collate = (
         m["cfg"], m["A5"], m["A6"], m["DS"], m["build"], m["Sampler"], m["fixed"], m["collate"])
     device = torch.device("cuda")
+    torch.cuda.reset_peak_memory_stats()
     ds = DS(cfg)
     sampler = Sampler(ds, cfg, world_size=1, rank=0)
     wins = fixed(sampler)
-    by_src: dict[str, Any] = {}
+    by_src: dict[str, list[Any]] = {}
     for src, item in wins:
-        by_src.setdefault(src, item)
+        by_src.setdefault(src, []).append(item)
     report: dict[str, Any] = {"status": "ok", "device": torch.cuda.get_device_name(0),
-                              "mode": a.mode, "checks": {}}
+                              "mode": a.mode, "checks": {"gsplat_probe": probe_rep}}
     try:
         if a.mode in ("parity", "all"):
             src, (idx, bucket, seed) = wins[0]
@@ -1503,45 +2916,92 @@ def gpu_preflight(a) -> tuple[dict[str, Any], int]:
             ema5 = copy.deepcopy(a5); ema6 = copy.deepcopy(a6)
             sd_a5 = {k: v.detach().clone() for k, v in a5.state_dict().items()}
             sd_a6 = {k: v.detach().clone() for k, v in a6.state_dict().items()}
-            assert set(sd_a5) == set(sd_a6), "A5/A6 state_dict key mismatch"
+            if set(sd_a5) != set(sd_a6):
+                raise AssertionError("A5/A6 state_dict key mismatch")
             max_w = max(float((sd_a5[k].float() - sd_a6[k].float()).abs().max()) for k in sd_a5)
             max_e = max(float((ema5.state_dict()[k].float() - ema6.state_dict()[k].float()).abs().max())
                         for k in sd_a5)
-            assert max_w == 0.0 and max_e == 0.0, (max_w, max_e)
-            # optimizer / scheduler reset state
-            opt = torch.optim.AdamW(a6.parameters(), lr=cfg.training.lr, betas=(cfg.training.beta1, cfg.training.beta2))
-            sch = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: 1.0)
-            assert len(opt.state) == 0 and int(sch.last_epoch) in (0, -1)
-            a5.train(); a6.train()
+            if max_w != 0.0 or max_e != 0.0:
+                raise AssertionError(f"A5/A6 init weights differ: model={max_w} ema={max_e}")
+            a5.eval(); a6.eval()
+            a5.inference_mode = False; a6.inference_mode = False
+            a6._a6_parity = True
+            captured: dict[str, Any] = {}
             with torch.no_grad():
-                out5 = a5(inp, tgt)
-                out6 = a6(inp, tgt)
+                out5, g5 = _capture_forward(a5, inp, tgt, "a5", captured)
+                out6, g6 = _capture_forward(a6, inp, tgt, "a6", captured)
             r5, r6 = out5.render, out6.render
-            assert r5.shape == r6.shape, (r5.shape, r6.shape)
+            if tuple(r5.shape) != tuple(r6.shape):
+                raise AssertionError(f"A5/A6 RGB shape mismatch: {r5.shape} vs {r6.shape}")
             rgb_diff = float((r5 - r6).abs().max().item())
-            # gaussians / alpha / expected depth via the real appearance expert
-            g5, c5, _ = A6.A4.a4_forward(a5, inp, tgt, amp=False, return_features=False, train_modes=False)
-            g6, c6, _ = A6.A4.a4_forward(a6, inp, tgt, amp=False, return_features=False, train_modes=False)
             field_diff = {}
-            for k in ("xyz", "feature", "scale", "rotation", "opacity"):
-                field_diff[k] = float((getattr(g5, k).float() - getattr(g6, k).float()).abs().max().item())
+            for k in ("xyz", "feature", "scale", "rotation", "opacity", "opacity_precompute"):
+                x5, x6 = getattr(g5, k, None), getattr(g6, k, None)
+                if x5 is None or x6 is None:
+                    if x5 is not None or x6 is not None:
+                        raise AssertionError(f"A5/A6 field mismatch for {k}: one is None")
+                    field_diff[k] = 0.0
+                else:
+                    field_diff[k] = float((x5.float() - x6.float()).abs().max().item())
+            # RGB is compared from the two independent model forward paths.  For
+            # alpha/ED, use each captured GaussianField (never re-run a shared
+            # a4_forward); the A6 alpha is additionally checked against the
+            # actual A6 renderer's stored alpha.
             h, w = int(a6.height), int(a6.width)
-            ed5, al5, _ = A6.A4.rasterize_depth_or_z(g5, c5.pred_t_c2w, c5.pred_t_fxfycxcy, h, w,
+            tgt_c2w = tgt["c2w"].to(device) if isinstance(tgt, dict) else tgt["c2w"]
+            tgt_fxfy = tgt["fxfycxcy"].to(device)
+            ed5, al5, _ = A6.A4.rasterize_depth_or_z(g5, tgt_c2w, tgt_fxfy, h, w,
                                                      float(a6.near_plane), float(a6.far_plane),
                                                      int(a6.opacity_degree), mode="ray", return_meta=False)
-            ed6, al6, _ = A6.A4.rasterize_depth_or_z(g6, c6.pred_t_c2w, c6.pred_t_fxfycxcy, h, w,
+            ed6, al6, _ = A6.A4.rasterize_depth_or_z(g6, tgt_c2w, tgt_fxfy, h, w,
                                                      float(a6.near_plane), float(a6.far_plane),
                                                      int(a6.opacity_degree), mode="ray", return_meta=False)
             alpha_diff = float((al5 - al6).abs().max().item())
-            depth_diff = float(((ed5 - ed6).abs() * (al5 > 1e-4)).max().item()) if bool((al5 > 1e-4).any()) else 0.0
-            if max(rgb_diff, alpha_diff, depth_diff, max(field_diff.values())) > 1e-5:
+            depth_diff = (float(((ed5 - ed6).abs() * (al5 > 1e-4)).max().item())
+                          if bool((al5 > 1e-4).any()) else 0.0)
+            actual_a6_alpha = None
+            if hasattr(a6, "_a6_alpha_c") and a6._a6_alpha_c is not None and a6._a6_alpha_n is not None:
+                actual_a6_alpha = torch.cat([a6._a6_alpha_c, a6._a6_alpha_n], dim=1)
+                alpha_actual_diff = float((actual_a6_alpha - al6).abs().max().item())
+            else:
+                alpha_actual_diff = None
+            if max(rgb_diff, alpha_diff, depth_diff, alpha_actual_diff or 0.0,
+                   max(field_diff.values())) > 1e-5:
                 raise AssertionError(f"A5/A6 parity exceeded: rgb={rgb_diff} alpha={alpha_diff} "
-                                     f"depth={depth_diff} fields={field_diff}")
+                                     f"depth={depth_diff} actual_alpha={alpha_actual_diff} fields={field_diff}")
+            # Real repo optimizer/scheduler/EMA reset on an empty checkpoint dir.
+            from src.utils.training_utils import create_optimizer, create_lr_scheduler, auto_resume_job
+            from a6_runtime import configure as rt_configure, validate_restart
+            param_update_steps = max(1, int(cfg.training.train_steps) //
+                                     max(1, int(cfg.training.get("grad_accum_steps", 1))))
+            opt6, opt_params6, _ = create_optimizer(
+                a6, float(cfg.training.weight_decay), float(cfg.training.lr),
+                (float(cfg.training.beta1), float(cfg.training.beta2)))
+            sch6 = create_lr_scheduler(opt6, param_update_steps, int(cfg.training.warmup),
+                                       scheduler_type=str(cfg.training.get("scheduler_type", "cosine")))
+            empty_ckpt = Path(tempfile.mkdtemp(prefix="a6_parity_empty_ckpt_"))
+            try:
+                opt6, sch6, st6, pst6, restored6 = auto_resume_job(
+                    str(empty_ckpt), a6, opt6, sch6, True, ema=ema6)
+                cfg_reset = cfg.copy()
+                cfg_reset.training.reset_training_state = True
+                cfg_reset.training.resume_ckpt = ""
+                cfg_reset.training.checkpoint_dir = str(empty_ckpt)
+                rt_configure(cfg_reset, world_size=1, rank=0, code_dir=str(HERE))
+                rep_reset = validate_restart(cfg_reset, a6, ema6, opt6, sch6, st6, pst6)
+                if st6 != 0 or pst6 != 0 or restored6:
+                    raise AssertionError(f"real reset changed step: {st6}/{pst6}/{restored6}")
+                if rep_reset.get("reset_training_state") is not True:
+                    raise AssertionError("validate_restart did not report reset")
+            finally:
+                shutil.rmtree(empty_ckpt, ignore_errors=True)
             report["checks"]["parity"] = {
                 "source": src, "rgb_max_abs": rgb_diff, "alpha_max_abs": alpha_diff,
-                "expected_depth_max_abs": depth_diff, "field_max_abs": field_diff,
-                "weight_max_abs": max_w, "ema_max_abs": max_e, "optimizer_reset": True}
-            del a5, a6, ema5, ema6, out5, out6, g5, g6
+                "expected_depth_max_abs": depth_diff, "actual_a6_alpha_max_abs": alpha_actual_diff,
+                "field_max_abs": field_diff, "weight_max_abs": max_w, "ema_max_abs": max_e,
+                "optimizer_reset": True, "scheduler_last_epoch": int(getattr(sch6, "last_epoch", 0)),
+                "reset_step": [st6, pst6], "real_repo_reset": True}
+            del a5, a6, ema5, ema6, out5, out6, g5, g6, inp, tgt, batch, sample
             torch.cuda.empty_cache()
 
         if a.mode in ("chamfer", "all"):
@@ -1549,61 +3009,92 @@ def gpu_preflight(a) -> tuple[dict[str, Any], int]:
             if a6.load_ckpt(str(Path(a.init).resolve())) != 0:
                 raise RuntimeError("A6 init load failed")
             a6.train()
+            a6._a6_calibrate = True
+            a6._a6_parity = False
             gauss_params = [p for n, p in a6.named_parameters() if "gaussian_decoder." in n and p.requires_grad]
             dpt_params = [p for n, p in a6.named_parameters() if "dpt_head." in n and p.requires_grad]
             if not gauss_params or not dpt_params:
                 raise AssertionError("missing gaussian_decoder./dpt_head. params")
-            per_src = {}
+            groups = {"gaussian_head": gauss_params, "dpt_head": dpt_params}
+            per_src: dict[str, Any] = {}
             for src in ("hypersim", "ue", "gobjaverse", "blendedmvs", "wildrgbd", "scannetpp", "dl3dv"):
-                idx, bucket, seed = by_src[src]
-                sample = ds[(idx, bucket, seed)]
-                batch = collate([sample])
-                inp, tgt = build(batch, device)
-                a6.zero_grad(set_to_none=True)
-                a6.set_training_step(3000)
-                t0 = time.time()
-                with torch.autocast(device_type="cuda", dtype=torch.bfloat16,
-                                    enabled=bool(cfg.training.get("use_amp", True))):
-                    _ = a6(inp, tgt)
-                dt = time.time() - t0
-                raw = dict(a6._a6_last_raw)
-                stats = dict(a6._a6_last_stats)
-                rec = {"seconds": dt, "stats": {k: stats.get(k) for k in (
-                    "source", "chamfer_ramp", "chamfer_views", "chamfer_gt_points",
-                    "chamfer_pred_points", "n_input_valid", "n_target_valid",
-                    "vis_multi_frac", "vis_single_frac", "vis_occluded_frac",
-                    "vis_unknown_frac", "bg_frac", "coverage", "dl_soft_mean")}}
+                source_items = by_src.get(src) or []
+                take = 2 if src != "dl3dv" else 1
+                if len(source_items) < take:
+                    raise RuntimeError(f"{src}: only {len(source_items)} fixed windows, need {take}")
+                src_windows = []
+                for wi, (idx, bucket, seed) in enumerate(source_items[:take]):
+                    sample = ds[(idx, bucket, seed)]
+                    batch = collate([sample])
+                    inp, tgt = build(batch, device)
+                    a6.zero_grad(set_to_none=True)
+                    a6.set_training_step(3000)
+                    t0 = time.time()
+                    with torch.autocast(device_type="cuda", dtype=torch.bfloat16,
+                                        enabled=bool(cfg.training.get("use_amp", True))):
+                        _ = a6(inp, tgt)
+                    torch.cuda.synchronize()
+                    dt = time.time() - t0
+                    raw = dict(a6._a6_last_raw)
+                    stats = dict(a6._a6_last_stats)
+                    rec: dict[str, Any] = {
+                        "window": wi, "seconds": dt,
+                        "chamfer_views": int(stats.get("chamfer_views", 0)),
+                        "chamfer_gt_points": int(stats.get("chamfer_gt_points", 0)),
+                        "chamfer_pred_points": int(stats.get("chamfer_pred_points", 0)),
+                        "n_input_valid": int(stats.get("n_input_valid", 0)),
+                        "n_target_valid": int(stats.get("n_target_valid", 0)),
+                        "stats": {k: stats.get(k) for k in (
+                            "chamfer_ramp", "vis_multi_frac", "vis_single_frac", "vis_occluded_frac",
+                            "vis_unknown_frac", "bg_frac", "coverage_total", "dl_soft_mean")},
+                        "grad": {"gaussian_head": {}, "dpt_head": {}},
+                    }
+                    if src != "dl3dv":
+                        terms = ("input_distance", "target_depth", "chamfer_p_to_gt", "chamfer_gt_to_p")
+                        for ti, term in enumerate(terms):
+                            gn = _grad_norms_by_group(raw.get(term), groups, retain=(ti < len(terms) - 1))
+                            for g in groups:
+                                rec["grad"][g][term] = gn[g]
+                        del raw
+                    else:
+                        gn = _grad_norms_by_group(raw.get("rgb"), groups, retain=False)
+                        for g in groups:
+                            rec["grad"][g]["rgb"] = gn[g]
+                        soft = stats.get("dl_soft_mean")
+                        rec["dl_soft_mean"] = soft
+                        rec["no_geometry"] = (int(stats.get("chamfer_views", 0)) == 0
+                                              and float((raw.get("chamfer") or torch.zeros(())).detach().abs().item()) == 0.0)
+                        del raw
+                        if not (math.isfinite(gn["gaussian_head"]) and gn["gaussian_head"] > 0
+                                and math.isfinite(gn["dpt_head"]) and gn["dpt_head"] > 0):
+                            raise AssertionError(f"dl3dv RGB gradient zero/non-finite: {rec}")
+                        if soft is None or not (0.2 - 1e-4 <= float(soft) <= 1.0 + 1e-4):
+                            raise AssertionError(f"dl3dv soft weight out of range: {soft}")
+                        if not rec["no_geometry"]:
+                            raise AssertionError(f"dl3dv must not have geometry/Chamfer: {rec}")
+                    src_windows.append(rec)
+                    del inp, tgt, batch, sample
+                    a6.zero_grad(set_to_none=True)
+                    torch.cuda.empty_cache()
                 if src != "dl3dv":
-                    g_pg = _grad_norm(raw.get("chamfer_p_to_gt"), gauss_params)
-                    g_gp = _grad_norm(raw.get("chamfer_gt_to_p"), gauss_params)
-                    g_in = _grad_norm(raw.get("input_distance"), gauss_params)
-                    g_dp = _grad_norm(raw.get("target_depth"), gauss_params)
-                    d_pg = _grad_norm(raw.get("chamfer_p_to_gt"), dpt_params)
-                    d_gp = _grad_norm(raw.get("chamfer_gt_to_p"), dpt_params)
-                    rec.update({"grad_gauss": {"chamfer_p_to_gt": g_pg, "chamfer_gt_to_p": g_gp,
-                                               "input_distance": g_in, "target_depth": g_dp},
-                                "grad_dpt": {"chamfer_p_to_gt": d_pg, "chamfer_gt_to_p": d_gp}})
-                    if not (all(math.isfinite(v) for v in (g_pg, g_gp, g_in, g_dp, d_pg, d_gp))):
-                        raise AssertionError(f"{src}: non-finite gradient {rec}")
-                    if not (g_pg > 0 or g_gp > 0):
-                        raise AssertionError(f"{src}: 3K Chamfer gradient is zero: {rec}")
+                    gate = _chamfer_gate(src_windows)
+                    if not gate["ok"]:
+                        raise AssertionError(f"{src} Chamfer gradient gate failed: {gate['reasons']}")
+                    for rec in src_windows:
+                        for g in groups:
+                            for t in ("input_distance", "target_depth"):
+                                v = rec["grad"][g].get(t)
+                                if not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+                                    raise AssertionError(f"{src} {g}.{t} non-finite: {v}")
+                    per_src[src] = {"gate": gate, "windows": src_windows}
                 else:
-                    g_rgb = _grad_norm(raw.get("rgb"), gauss_params)
-                    soft = stats.get("dl_soft_mean")
-                    rec["grad_gauss_rgb"] = g_rgb
-                    rec["dl_soft_mean"] = soft
-                    if not (math.isfinite(g_rgb) and g_rgb > 0):
-                        raise AssertionError(f"dl3dv RGB gradient zero: {rec}")
-                    if soft is None or not (0.2 - 1e-4 <= float(soft) <= 1.0 + 1e-4):
-                        raise AssertionError(f"dl3dv soft weight out of range: {soft}")
-                    if float((raw.get("chamfer_p_to_gt") or torch.zeros(())).detach().abs().item()) > 0:
-                        raise AssertionError("dl3dv must not have Chamfer loss")
-                per_src[src] = rec
-                del raw, stats, inp, tgt, batch, sample
-                a6.zero_grad(set_to_none=True)
-                torch.cuda.empty_cache()
+                    per_src[src] = {"windows": src_windows}
             report["checks"]["chamfer_3k"] = per_src
             report["checks"]["peak_memory_gib"] = torch.cuda.max_memory_allocated() / float(2 ** 30)
+            total_sec = sum(w["seconds"] for s in per_src.values() for w in s["windows"])
+            n_win = sum(len(s["windows"]) for s in per_src.values())
+            report["checks"]["seconds"] = total_sec
+            report["checks"]["windows_per_sec"] = (n_win / total_sec) if total_sec > 0 else None
             del a6
             torch.cuda.empty_cache()
         return report, 0
@@ -1632,6 +3123,17 @@ def run_local_tests() -> tuple[dict[str, Any], list[str]]:
         ("snapshot_imports", test_snapshot_imports),
         ("real_dataloader", test_real_dataloader),
         ("prepare_157", test_prepare_157),
+        ("calibration_round2", test_calibration_round2),
+        ("region_stats_round2", test_region_stats_round2),
+        ("sampling_tolerance_round2", test_sampling_tolerance_round2),
+        ("contribution_round2", test_contribution_round2),
+        ("h100_patch_and_training_loop", test_h100_patch_and_training_loop),
+        ("gpu_probe_and_chamfer_gate", test_gpu_probe_and_chamfer_gate),
+        ("worker_snapshot_and_ckpt_names", test_worker_snapshot_and_ckpt_names),
+        ("cross_dir_resume_fingerprint", test_cross_dir_resume_fingerprint),
+        ("calibration_validation_round2", test_calibration_validation_round2),
+        ("eval_main_gates_round2", test_eval_main_gates_round2),
+        ("scannetpp_hisi_round2", test_scannetpp_hisi_round2),
     ]
     report: dict[str, Any] = {}
     failed: list[str] = []

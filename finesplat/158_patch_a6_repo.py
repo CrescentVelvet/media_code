@@ -1,23 +1,39 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Patch only an isolated E6-2-A6 2Xplat copy (seven-source 10+5 joint refinement).
+"""Isolate and patch an E6-2-A6 2Xplat copy (seven-source 10+5 joint refinement).
+
+Two subcommands:
+  --prepare-copy SRC DST   create a fresh private copy of SRC/src at DST, verify
+                           it (complete, content-identical, no symlinks, not
+                           hard-linked, DST outside SRC) and ONLY THEN write the
+                           .a6-isolated marker. Refuses to mark an existing dir.
+  --repo REPO              patch the marked isolated copy (idempotent).
 
 The patch is idempotent per file (marker '# [a6-seven-v2]'), compiles every
-candidate before writing, and refuses to touch a repo that is not an explicit
-.a6-isolated copy without symlinks. Unknown upstream layouts fail loudly.
+candidate before writing, and supports both the local 2Xplat layout and the
+H100 2Xplat_e8 layout (train.py sha256 92373446... with its own distributed
+non-finite guard; frame_window_mode=random in dynamic_dataset.py).
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
+import os
 import re
 import shutil
 import textwrap
+import time
 from pathlib import Path
 
 MARK = "# [a6-seven-v2]"
+MARKER_NAME = ".a6-isolated"
+MARKER_MAGIC = "E6-2-A6-isolated-v1"
 WINDOW_STOP = "        target_images, target_intr, target_c2ws = self.process_frames("
 WINDOW_PICK_RE = re.compile(
     r"^        candidate_indices = _pick_frame_window\([^\n]*\)\n", re.M)
+PATCH_FILES = ("datasets/dynamic_dataset.py", "datasets/base_dataset.py",
+               "datasets/__init__.py", "commands/train.py", "utils/training_utils.py")
 
 
 def replace(text: str, old: str, new: str, label: str = "") -> str:
@@ -32,6 +48,67 @@ def branch(text: str, start: str, stop: str, replacement: str) -> str:
         raise ValueError(f"unknown upstream block {start[:60]!r} .. {stop[:60]!r}")
     old = text[text.index(start):text.index(stop)]
     return replace(text, old, replacement + textwrap.indent(old, "    "))
+
+
+def tree_digest(root: Path) -> str:
+    """Content hash of a directory tree (relative path + file content)."""
+    h = hashlib.sha256()
+    for p in sorted(root.rglob("*")):
+        if p.is_symlink():
+            raise ValueError(f"symlink in tree: {p}")
+        if p.is_file():
+            rel = p.relative_to(root).as_posix()
+            h.update(rel.encode("utf-8"))
+            h.update(b"\0")
+            h.update(hashlib.sha256(p.read_bytes()).digest())
+    return h.hexdigest()
+
+
+def prepare_isolated_copy(src: Path, dst: Path) -> dict:
+    """Create DST as a verified private copy of SRC/src and write the marker last."""
+    src = Path(src).resolve(strict=True)
+    if not (src / "src" / "model" / "model.py").is_file():
+        raise FileNotFoundError(f"source is not a 2Xplat repo: {src}")
+    if not src.is_dir():
+        raise NotADirectoryError(src)
+    dst = Path(os.path.abspath(str(dst)))
+    if dst.exists():
+        raise ValueError(f"refuse to mark an existing directory: {dst}")
+    src_str, dst_str = str(src), str(dst)
+    if dst_str == src_str or dst_str.startswith(src_str + os.sep) or src_str.startswith(dst_str + os.sep):
+        raise ValueError(f"destination must be outside the source repo: {dst}")
+    src_root = src / "src"
+    if any(p.is_symlink() for p in src_root.rglob("*")):
+        raise ValueError(f"source repo contains symlinks: {src_root}")
+    src_hash = tree_digest(src_root)
+    created = False
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.mkdir()
+        created = True
+        shutil.copytree(src_root, dst / "src", symlinks=True)
+        copy_root = dst / "src"
+        if any(p.is_symlink() for p in copy_root.rglob("*")):
+            raise ValueError("copied tree contains symlinks")
+        for rel in ("model/model.py", "commands/train.py", "utils/training_utils.py",
+                    "datasets/dynamic_dataset.py", "datasets/__init__.py",
+                    "datasets/base_dataset.py"):
+            b = copy_root / rel
+            if not b.is_file():
+                raise FileNotFoundError(f"copy incomplete, missing {rel}")
+            if os.path.samefile(src_root / rel, b):
+                raise ValueError(f"copy is hard-linked to source: {rel}")
+        dst_hash = tree_digest(copy_root)
+        if dst_hash != src_hash:
+            raise ValueError("copied content hash mismatch")
+        marker = {"magic": MARKER_MAGIC, "source": src_str, "source_hash": src_hash,
+                  "copy_hash": dst_hash, "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+        (dst / MARKER_NAME).write_text(json.dumps(marker, sort_keys=True) + "\n", encoding="utf-8")
+        return marker
+    except BaseException:
+        if created and dst.exists():
+            shutil.rmtree(dst, ignore_errors=True)
+        raise
 
 
 def dynamic(s: str) -> str:
@@ -97,6 +174,22 @@ def dynamic(s: str) -> str:
     return s[:end] + addition + s[end:]
 
 
+def _nan_guard(s: str) -> str:
+    """Old layout: replace the skip-optimizer print with a hard failure.
+
+    H100 2Xplat_e8 (train.py sha256 92373446...) already has a distributed
+    non-finite loss/grad guard that all-reduces across ranks and raises
+    RuntimeError without stepping scheduler/EMA or saving. Keep it verbatim.
+    """
+    old = '                    print_rank0(f"NaN or Inf loss'
+    if s.count(old) == 1:
+        return s.replace(old, '                    raise RuntimeError(f"NaN or Inf loss')
+    h100_markers = ("[exp448-nan]", "non-finite loss/grad", "bad_any", "dist.all_reduce(bad_t")
+    if all(m in s for m in h100_markers):
+        return s
+    raise ValueError("unknown non-finite loss/grad guard layout in train.py")
+
+
 def train(s: str) -> str:
     s = replace(s, "    return input_dict, target_dict", '''    for _k in ("target_depth", "target_depth_valid"):
         if _k in tensors:
@@ -139,8 +232,7 @@ def train(s: str) -> str:
     s = replace(s, "    start_step = cur_step", '''    from a6_runtime import validate_restart
     validate_restart(config, model.module, ema, optimizer, lr_scheduler, cur_step, cur_param_step)
     start_step = cur_step''', "start_step")
-    s = replace(s, '                    print_rank0(f"NaN or Inf loss',
-                '                    raise RuntimeError(f"NaN or Inf loss', "nan_guard")
+    s = _nan_guard(s)
     return s
 
 
@@ -171,18 +263,34 @@ def training_utils(s: str) -> str:
 
 def patch(repo: Path) -> None:
     root = repo / "src"
-    if (not (repo / ".a6-isolated").is_file() or root.is_symlink()
-            or any(p.is_symlink() for p in root.rglob("*"))):
+    if not (repo / MARKER_NAME).is_file():
         raise ValueError("requires a private .a6-isolated copy without source symlinks")
-    outputs = {}
-    for rel in ("datasets/dynamic_dataset.py", "datasets/base_dataset.py",
-                "datasets/__init__.py", "commands/train.py", "utils/training_utils.py"):
+    if root.is_symlink() or any(p.is_symlink() for p in root.rglob("*")):
+        raise ValueError("requires a private .a6-isolated copy without source symlinks")
+    try:
+        marker = json.loads((repo / MARKER_NAME).read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"invalid {MARKER_NAME} marker: {exc}") from exc
+    if marker.get("magic") != MARKER_MAGIC:
+        raise ValueError(f"unknown isolation marker magic: {marker.get('magic')!r}")
+    states = []
+    for rel in PATCH_FILES:
         path = root / rel
         if not path.is_file():
             raise FileNotFoundError(path)
-        s = path.read_text(encoding="utf8")
-        if MARK in s:
+        states.append(MARK in path.read_text(encoding="utf8"))
+    if any(states) and not all(states):
+        raise ValueError("partially patched repo (mixed markers); refusing to continue")
+    if not any(states):
+        if marker.get("copy_hash") != tree_digest(root):
+            raise ValueError("isolated copy content changed since it was prepared "
+                             "(copy_hash mismatch); create a fresh copy")
+    outputs = {}
+    for rel, already in zip(PATCH_FILES, states):
+        if already:
             continue
+        path = root / rel
+        s = path.read_text(encoding="utf8")
         if rel.endswith("dynamic_dataset.py"):
             s = dynamic(s)
         elif rel.endswith("base_dataset.py"):
@@ -210,7 +318,24 @@ def patch(repo: Path) -> None:
         shutil.copyfile(Path(__file__).with_name(name), repo / name)
 
 
-if __name__ == "__main__":
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", required=True, type=Path)
-    patch(parser.parse_args().repo.resolve())
+    parser.add_argument("--repo", type=Path, help="patch this marked isolated repo")
+    parser.add_argument("--prepare-copy", nargs=2, metavar=("SRC", "DST"), type=Path,
+                        help="create a verified isolated copy (writes .a6-isolated last)")
+    a = parser.parse_args()
+    if a.prepare_copy:
+        if a.repo:
+            raise SystemExit("❌ --prepare-copy 与 --repo 不能同时使用")
+        marker = prepare_isolated_copy(a.prepare_copy[0], a.prepare_copy[1])
+        print(f"✅ isolated copy ready: {a.prepare_copy[1]} source_hash={marker['source_hash'][:12]}")
+        return 0
+    if not a.repo:
+        raise SystemExit("❌ 必须给 --repo 或 --prepare-copy SRC DST")
+    patch(a.repo.resolve())
+    print(f"✅ patched isolated repo: {a.repo.resolve()}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
