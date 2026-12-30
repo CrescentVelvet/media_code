@@ -1341,7 +1341,31 @@ struct Trainer {
                     int idx=ce.second; Gaussian &g=gs[idx];
                     V dir=g.intervalGrad; float len2=dir.dot(dir);
                     if (len2<1e-8f) dir={0,1,0}; else dir=dir*(1.f/std::sqrt(len2));
-                if (g.maxScreenSigma<1.6f) {
+                    if (splitAxis) {
+                        // InstantGS long-axis geometry. Retain mobile gradient ranking
+                        // and the per-event growth limit to bound the raster cost.
+                        const V s=scales(g);
+                        int axis=s.y>s.x ? 1 : 0;
+                        if (s.z>CompOf(s,axis)) axis=2;
+                        V off{}; AddComp(off,axis,CompOf(s,axis));
+                        if (rotate) off=rotations[g.slot].q.world(off);
+                        Gaussian a=g;
+                        // The alternative preserves the parent covariance:
+                        // .8^2 + .6^2 = 1 along the split axis, others unchanged.
+                        // Thin splats conserve mass (2*.8*.625=1), with a
+                        // modest opacity allowance for overlap on opaque ones.
+                        const float major=rebalance?.8f:.55f;
+                        if (rebalance) {
+                            off=off*.6f;
+                            ResetChild(a,1.f,.625f+.125f*g.alpha);
+                        } else ResetChild(a,.89302855f,.8f);
+                        if (axis==0) a.sigma=major*s.x;
+                        if (axis==1) a.sigmaY=major*s.y;
+                        if (axis==2) a.sigmaZ=major*s.z;
+                        Gaussian b=a;
+                        a.p=g.p-off; b.p=g.p+off;
+                        gs[idx]=a; added.push_back(b);
+                    } else if (g.maxScreenSigma<1.6f) {
                         Gaussian child=g; ResetChild(child,1.f,.85f);
                         added.push_back(child);
                     } else {
