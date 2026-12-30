@@ -1277,8 +1277,8 @@ private:
             { nullptr, 0u, "backward_row" },
             { nullptr, 0u, "backward_twin" },
             { nullptr, 0u, "backward_span" },
-            { nullptr, 0u, "loss_band" },
-            { nullptr, 0u, "loss_axis" },
+            { vk::kSpv_igs_train_loss_band, vk::kSpv_igs_train_loss_band_Bytes, "loss_band" },
+            { vk::kSpv_igs_train_loss_axis, vk::kSpv_igs_train_loss_axis_Bytes, "loss_axis" },
         };
         for (uint32_t i = 0; i < P_COUNT; ++i) {
             if (!shuffle32_ && (i == P_PIPE || i == P_BACKWARD)) continue;
