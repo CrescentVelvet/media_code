@@ -199,6 +199,15 @@ void OrderByPosition(std::vector<Gaussian>& gaussians,size_t keep=0,bool cells=f
             float x=gaussians[a].score,y=gaussians[b].score;
             return x==y?a<b:x>y;
         };
+        if(cells) {
+            for(size_t a=0,b=0;a<order.size();a=b) {
+                uint32_t cell=key[order[a]]>>9u;
+                for(b=a+1;b<order.size() && (key[order[b]]>>9u)==cell;++b) {}
+                std::copy(order.begin()+a,order.begin()+b,tmp.begin()+a);
+                std::sort(tmp.begin()+a,tmp.begin()+b,better);
+                for(size_t i=a;i<b;++i) gaussians[tmp[i]].score+=.55f/(1.f+float(i-a));
+            }
+        }
         tmp=order;
         std::nth_element(tmp.begin(),tmp.begin()+keep,tmp.end(),better);
         std::vector<uint8_t> chosen(order.size());
