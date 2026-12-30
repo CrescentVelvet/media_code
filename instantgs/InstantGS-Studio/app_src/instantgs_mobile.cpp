@@ -2972,7 +2972,8 @@ void Execute(void *,void *ptr) {
     // Research only. Sparse opaque coverage can misclassify valid translucent surfaces.
     const bool filter=j.name.find("_FDEPTH")!=std::string::npos && gpuDensity && !fixedPool &&
                       j.name.find("_DUMP_INPUT")!=std::string::npos;
-    const bool audit=filter && j.name.find("_FBEFORE")!=std::string::npos &&
+    const bool angular=j.name.find("_ANG04")!=std::string::npos && gpuDensity && !fixedPool;
+    const bool audit=(filter || angular) && j.name.find("_FBEFORE")!=std::string::npos &&
                      j.name.find("_DUMP_INPUT")!=std::string::npos;
     std::vector<uint8_t> drop;
     if(filter) drop=Floaters(model.gs,views);
@@ -3038,6 +3039,8 @@ void Execute(void *,void *ptr) {
         const auto before=j.scene+"/before.ply";
         if(!WriteGaussianPly(before,splats,&meta.plyBytes,err)) return fail(err);
         if(model.degree>1 && !model.writeHigher(before,splats.size())) return fail("SH audit failed");
+    }
+    if(audit && filter) {
         size_t src=0,dst=0;
         for(size_t i=0;i<drop.size();++i) if(model.gs[i].alpha>=.04f) {
             if(!drop[i]) splats[dst++]=splats[src];
@@ -3047,6 +3050,30 @@ void Execute(void *,void *ptr) {
         splats.resize(dst);
         meta.numSplats=int(dst);
         suppress();
+    }
+    int scaleLimited=0;
+    double scaleMs=0;
+    if(angular) {
+        // Limit only the long axes of near-camera splats. Keep the learned
+        // orientation and colour, even if the centre sits just off screen.
+        const double t=MonoNowMs();
+        std::vector<uint8_t> changed(splats.size());
+        TrainFor(int(splats.size()),[&](int i,int) {
+            auto &s=splats[i];
+            V p{s.x,s.y,s.z};
+            float d2=1e30f;
+            for(const auto &v:views) {
+                const V d=p-v.eye;
+                d2=std::min(d2,d.dot(d));
+            }
+            const float limit=std::log(.04f*std::sqrt(std::max(1e-12f,d2)));
+            for(int k=0;k<3;++k) if(s.log_scale[k]>limit) {
+                s.log_scale[k]=limit;
+                changed[i]=1;
+            }
+        });
+        scaleLimited=int(std::count(changed.begin(),changed.end(),uint8_t(1)));
+        scaleMs=MonoNowMs()-t;
     }
     if (!WriteGaussianPly(ply,splats,&meta.plyBytes,err)) return fail(err);
     if (model.degree>1 && !model.writeHigher(ply,splats.size())) return fail("SH export failed");
@@ -3269,6 +3296,7 @@ void Execute(void *,void *ptr) {
      <<",\"vkCull\":"<<(cullVk?"true":"false")<<",\"vkScatter\":"<<(fastVk && !portableBackward && !pipelineBackward?"true":"false")
      <<",\"faceViews\":"<<faceViews<<",\"faceMs\":"<<faceMs<<",\"faceErrors\":"<<faceErrors
      <<",\"floatersRemoved\":"<<floatersRemoved<<",\"floaterMs\":"<<floaterMs
+     <<",\"scaleLimited\":"<<scaleLimited<<",\"scaleMs\":"<<scaleMs
      <<(feedback?progress.report():"")
      <<",\"lowSteps\":"<<std::min(lowSteps,step)
      <<",\"quarterSteps\":"<<std::min(quarterSteps,step)<<",\"seedScale\":"<<(fine?.57f:1.f)
