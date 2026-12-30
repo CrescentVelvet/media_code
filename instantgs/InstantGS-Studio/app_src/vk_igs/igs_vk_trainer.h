@@ -1421,7 +1421,8 @@ private:
             const bool ca = (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
             const bool dl = (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
             int score = 0;
-            if (output_mode) score = (dl ? 4 : 0) + (ca ? 16 : 0) + (hc ? 4 : 0);
+            if (prefer_local_) score=(dl?32:0)+(hc?8:0)+(!ca?4:0);
+            else if (output_mode) score = (dl ? 4 : 0) + (ca ? 16 : 0) + (hc ? 4 : 0);
             else score = (dl ? 4 : 0) + (hc ? 8 : 0) + (!ca ? 2 : 0);
             if (score > best_score) { best_score = score; best = static_cast<int32_t>(i); }
         }
