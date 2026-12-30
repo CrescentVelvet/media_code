@@ -1,0 +1,422 @@
+diff --git a/entry/src/main/cpp/CMakeLists.txt b/entry/src/main/cpp/CMakeLists.txt
+index 0729522..60bc70a 100644
+--- a/entry/src/main/cpp/CMakeLists.txt
++++ b/entry/src/main/cpp/CMakeLists.txt
+@@ -22,6 +22,7 @@ option(LOOPGS_WITH_CERES "Link static Ceres Solver 2.2.0 for AR-SfM BA" ON)
+ add_library(entry SHARED
+     napi_bench.cpp
+     napi_b005_bench.cpp
++    instantgs_mobile.cpp
+     vk_fa2/vk_flash_attn.cpp
+     gs_bundle_extract.cpp
+     gs_background_shell.cpp
+diff --git a/entry/src/main/cpp/gs_frontend.cpp b/entry/src/main/cpp/gs_frontend.cpp
+index f898b33..4670c32 100644
+--- a/entry/src/main/cpp/gs_frontend.cpp
++++ b/entry/src/main/cpp/gs_frontend.cpp
+@@ -1,4 +1,5 @@
+ #include "gs_frontend.h"
++#include "instantgs_mobile.h"
+ #include "gs_ar_capture.h"
+ #include "gs_dense_preview.inc.h"
+ #include "gs_frontend_ar_sfm.inc.h"
+@@ -5281,7 +5282,7 @@ FrontendTrackResult RunArSfmTrack(
+                               tr.xfeatLoadMs, tr.xfeatNpuMs, tr.xfeatMs,
+                               wantDenseDesc ? &denseDesc88ByKf : nullptr);
+     }
+-    if (emitOutputs && !rawOnly && !cfg.modelsDir.empty()) {
++    if (emitOutputs && !rawOnly && !cfg.instantGS && !cfg.modelsDir.empty()) {
+         StartEarlyStageAPreload(cfg.modelsDir, "extreme", /*includeBlocks=*/true);
+     }
+ 
+@@ -5520,6 +5521,87 @@ FrontendTrackResult RunArSfmTrack(
+         arVerifiedPairs = std::move(arRes.verifiedPairs);
+     }
+ 
++    if (emitOutputs && cfg.instantGS) {
++        igs::Input data;
++        data.directory=cfg.workDir;
++        std::vector<std::vector<uint8_t>> images(Kpose);
++        ParallelForCommon(5,Kpose,[&](int k,int) {
++            if (k>=int(kfReg.size()) || !kfReg[k]) return;
++            int idx=kfSrcIdx[k];
++            if (idx<0 || idx>=M) return;
++            std::vector<uint8_t> raw;
++            int w=0,h=0;
++            if (!(useOverlapCache && GetCaptureOverlapCache().GetRgbCopy(idx,raw)) &&
++                !ReadRawRgbFile(allRecords[idx].path,raw,w,h)) return;
++            constexpr int S=igs::Side;
++            static_assert(S*3==kTargetSide);
++            if (raw.size()!=kTargetSide*kTargetSide*3) return;
++            auto &rgb=images[k];
++            rgb.resize(S*S*3);
++            for (int y=0;y<S;++y) for (int x=0;x<S;++x) for (int c=0;c<3;++c) {
++                int sum=0;
++                for (int r=0;r<3;++r) {
++                    const auto *p=raw.data()+((3*y+r)*kTargetSide+3*x)*3+c;
++                    sum+=p[0]+p[3]+p[6];
++                }
++                rgb[(y*S+x)*3+c]=(sum+4)/9;
++            }
++        });
++        // Keep InstantGS camera/image output deterministic in source-frame order
++        // for stable diagnostics and camera enumeration.
++        std::vector<int> captureOrder;
++        captureOrder.reserve(Kpose);
++        for (int k=0;k<Kpose;++k) {
++            if (!images[k].empty()) captureOrder.push_back(k);
++        }
++        std::stable_sort(captureOrder.begin(), captureOrder.end(), [&](int a,int b){
++            return kfSrcIdx[a] < kfSrcIdx[b];
++        });
++        for (int k : captureOrder) {
++            CameraPose cam;
++            auto rot=kfRw2c[k].T();
++            auto pos=rot.mul(kfTw2c[k])*(-1.);
++            for (int a=0;a<3;++a) for (int b=0;b<3;++b) {
++                cam.c2w[4*a+b]=rot(a,b);
++                cam.K[3*a+b]=kfK1008[k](a,b)/(a==2?1.f:3.f);
++            }
++            cam.c2w[3]=pos.x; cam.c2w[7]=pos.y; cam.c2w[11]=pos.z;
++            cam.width=cam.height=igs::Side;
++            if (!(cam.K[0]>0 && cam.K[4]>0) ||
++                !std::all_of(cam.c2w,cam.c2w+16,[](float f){return std::isfinite(f);})) continue;
++            data.cameras.push_back(cam);
++            data.rgb.push_back(std::move(images[k]));
++        }
++        for (const auto &p:baPts)
++            data.landmarks.push_back({float(p.xyz.x),float(p.xyz.y),float(p.xyz.z)});
++        // Raw AR fallback retains verified pairs, but no BA landmarks. Reject
++        // shallow baselines, behind-camera points and high reprojection errors.
++        if (data.landmarks.size()<24) {
++            for (const auto &pair:arVerifiedPairs) {
++                int i=pair.i,j=pair.j;
++                if (i<0 || j<0 || i>=Kpose || j>=Kpose || !kfReg[i] || !kfReg[j]) continue;
++                auto center=[&](int a){return kfRw2c[a].T().mul(kfTw2c[a])*(-1.);};
++                double baseline=fe::Norm(center(i)-center(j));
++                if (baseline<.001) continue;
++                auto count=std::min(pair.kpI.size(),pair.kpJ.size());
++                for (size_t m=0;m<count;m+=std::max<size_t>(1,count/24)) {
++                    size_t a=pair.kpI[m],b=pair.kpJ[m];
++                    if (a>=allKpts704[i].size() || b>=allKpts704[j].size()) continue;
++                    auto u=allKpts704[i][a],v=allKpts704[j][b];
++                    auto p=fe::TriangulateTwoView(kfRw2c[i],kfTw2c[i],kfK704[i],u,
++                                                  kfRw2c[j],kfTw2c[j],kfK704[j],v);
++                    fe::Pt2 pu{},pv{};
++                    double z1=fe::ProjectPoint(kfRw2c[i],kfTw2c[i],kfK704[i],p,pu);
++                    double z2=fe::ProjectPoint(kfRw2c[j],kfTw2c[j],kfK704[j],p,pv);
++                    if (!(z1>.06 && z2>.06 && std::max(z1,z2)<std::min(50.,baseline*75.))) continue;
++                    if (std::hypot(pu.x-u.x,pu.y-u.y)<3.5 && std::hypot(pv.x-v.x,pv.y-v.y)<3.5)
++                        data.landmarks.push_back({float(p.x),float(p.y),float(p.z)});
++                }
++            }
++        }
++        igs::Publish(std::move(data));
++    }
++
+     // 10-view selection & View-0 canonicalization (NO mean-camera frame so 360-degree orbits never cancel)
+     SetFeProgress(true, "select_10", 0.84,
+                   "Selecting 10 optimal views (" + std::to_string(tr.numRegistered) + " AR-posed)...");
+@@ -5570,8 +5652,8 @@ FrontendTrackResult RunArSfmTrack(
+     }
+ 
+     if (emitOutputs) {
+-        SetFeProgress(true, "write_tensors", 0.92, "Writing 10-view tensors & AR-SfM poses...");
+-        WriteFrontendPosesFile(cfg.workDir + "/frontend_poses.bin", tr.payload);
++        SetFeProgress(true, "write_tensors", 0.92, "Writing AR-SfM poses...");
++        WriteFrontendPosesFile(cfg.workDir + (cfg.instantGS ? "/igs_poses.bin" : "/frontend_poses.bin"), tr.payload);
+         if (cfg.writeTensors) {
+             WriteCHWTensorBilinearAndImageNet(tr.selPaths, cfg.workDir, tr.payload.srcIndices,
+                                              useOverlapCache, useOverlapCache && cfg.skipStageAInputsIfCached);
+@@ -6148,7 +6230,7 @@ std::string RunPoseFrontendImpl(const PoseFrontendConfig &cfg) {
+     // C1: Keep CaptureEndSession's a1_blocks preload running (idempotent no-op) or launch
+     // immediately at RunPoseFrontend entry before worker drain, XFeat, matching & BA so
+     // a1_blocks (~160-180 ms load) completes before Stage A needs it (BLK_BG waitMs -> 0 ms).
+-    if (cfg.modelsDir.empty() || mode == "ab_compare") {
++    if (cfg.instantGS || cfg.modelsDir.empty() || mode == "ab_compare") {
+         ReleaseEarlyStageAPreload();
+     } else {
+         StartEarlyStageAPreload(cfg.modelsDir, "extreme", /*includeBlocks=*/true);
+@@ -6257,7 +6339,7 @@ std::string RunPoseFrontendImpl(const PoseFrontendConfig &cfg) {
+         outJson = tr.jsonReport;
+     }
+ 
+-    FILE *fRep = std::fopen((cfg.workDir + "/frontend_report.json").c_str(), "wb");
++    FILE *fRep = std::fopen((cfg.workDir + (cfg.instantGS ? "/igs_report.json" : "/frontend_report.json")).c_str(), "wb");
+     if (fRep) {
+         std::fwrite(outJson.data(), 1, outJson.size(), fRep);
+         std::fclose(fRep);
+@@ -7402,8 +7484,8 @@ napi_value RunFastT0Preview(napi_env env, napi_callback_info info) {
+ }
+ 
+ napi_value RunPoseFrontend(napi_env env, napi_callback_info info) {
+-    size_t argc = 13;
+-    napi_value argv[13] = {};
++    size_t argc = 14;
++    napi_value argv[14] = {};
+     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+ 
+     auto *ctx = new FrontendAsyncCtx();
+@@ -7437,6 +7519,13 @@ napi_value RunPoseFrontend(napi_env env, napi_callback_info info) {
+         ctx->cfg.pushT0ToViewer = ReadBoolArg(env, argv[11], true);
+     }
+     // Optional 13th arg: skip 274 MB .bin dumps when caller uses progressive pipeline directly.
++    ctx->cfg.instantGS = argc >= 14 && ReadBoolArg(env,argv[13],false);
++    if (ctx->cfg.instantGS) {
++        ctx->cfg.writeTensors = false;
++        ctx->cfg.pushT0ToViewer = false;
++        ctx->cfg.frontendMode = "ar_sfm";
++        ctx->cfg.baSolver = "ar_prior_schur";
++    }
+     ctx->cfg.skipStageAInputsIfCached = (argc >= 13) ? ReadBoolArg(env, argv[12], false) : false;
+ 
+     napi_value promise = nullptr;
+diff --git a/entry/src/main/cpp/gs_frontend.h b/entry/src/main/cpp/gs_frontend.h
+index 034895e..fdd9c28 100644
+--- a/entry/src/main/cpp/gs_frontend.h
++++ b/entry/src/main/cpp/gs_frontend.h
+@@ -67,6 +67,7 @@ struct PoseFrontendConfig {
+     std::string frontendMode = "ar_sfm";          // "visual_sfm" | "ar_sfm" | "ar_raw" | "ab_compare"
+     std::string baSolver = "ar_prior_schur";      // "ar_prior_schur" | "lm_schur" | "ceres_dense_schur"
+     bool writeTensors = true;
++    bool instantGS = false;
+     bool allowStreamCache = true;
+     bool skipStageAInputsIfCached = true;
+     bool pushT0ToViewer = true;
+diff --git a/entry/src/main/cpp/gs_pipeline.cpp b/entry/src/main/cpp/gs_pipeline.cpp
+index 72a12ee..6a8b2a1 100644
+--- a/entry/src/main/cpp/gs_pipeline.cpp
++++ b/entry/src/main/cpp/gs_pipeline.cpp
+@@ -1,4 +1,5 @@
+ #include "gs_pipeline.h"
++#include "instantgs_mobile.h"
+ #include "gs_ar_capture.h"
+ #include "gs_background_shell.h"
+ #include "gs_dense_preview.inc.h"
+@@ -18421,6 +18422,7 @@ napi_value GetReconstructProgress(napi_env env, napi_callback_info) {
+ }
+ 
+ napi_value CancelReconstruct(napi_env env, napi_callback_info) {
++    igs::Cancel();
+     g_progress.cancelRequested.store(true);
+     g_progress.refineCancelRequested.store(true);
+     ReleaseEarlyStageAPreload();
+diff --git a/entry/src/main/cpp/gs_renderer.cpp b/entry/src/main/cpp/gs_renderer.cpp
+index b905a9c..d46360a 100644
+--- a/entry/src/main/cpp/gs_renderer.cpp
++++ b/entry/src/main/cpp/gs_renderer.cpp
+@@ -2301,6 +2301,7 @@ struct CameraState {
+ };
+ 
+ struct SceneGpuData {
++    bool instantLite = false;
+     int b005Side = 0;  // derived on load, including .lgsc cache hits
+     uint64_t geometryGen = 0;
+     int rawSplats = 0;
+@@ -2865,8 +2866,14 @@ struct ViewerEngine {
+         viewEnvelope = BuildViewEnvelope(cameras, fbAnchor, defaultDistance, homeIdx);
+     }
+ 
++    // InstantGS always keeps the view inside the angular envelope measured
++    // from the recorded cameras. Inside that yaw/pitch window the orbit remains free.
++    bool ForceInstantViewRange() const {
++        return gpuData && gpuData->instantLite && viewEnvelope.valid;
++    }
++
+     bool ClampCameraStateLocked(CameraState &dst, bool updateLastClamped) {
+-        if (!viewConstraintEnabled || !viewEnvelope.valid) {
++        if (!viewEnvelope.valid || (!viewConstraintEnabled && !ForceInstantViewRange())) {
+             if (updateLastClamped) lastCamClamped = false;
+             return false;
+         }
+@@ -2907,7 +2914,9 @@ struct ViewerEngine {
+             dst.target = eye + fNew * dst.distance;
+         } else {
+             const float dirSign = orbitFollowFinger ? 1.0f : -1.0f;
+-            const bool narrowConstrained = viewConstraintEnabled && viewEnvelope.valid &&
++            const bool forcedRange = gpuData && gpuData->instantLite;
++            const bool narrowConstrained = viewEnvelope.valid &&
++                (viewConstraintEnabled || forcedRange) &&
+                 (viewEnvelope.mode == ViewEnvelopeMode::Hull2D ||
+                  viewEnvelope.mode == ViewEnvelopeMode::Segment1D ||
+                  viewEnvelope.mode == ViewEnvelopeMode::Point);
+@@ -2923,7 +2932,7 @@ struct ViewerEngine {
+         ApplyDragRotationToCamLocked(cam, dxNorm, dyNorm, true);
+     }
+ 
+-    void ApplyCameraFromPose(const CameraPose &p, float overrideDist = -1.0f) {
++    void ApplyCameraFromPose(CameraState &cam, const CameraPose &p, float overrideDist = -1.0f) {
+         Vec3 eye{p.c2w[3], p.c2w[7], p.c2w[11]};
+         Vec3 col0 = Normalize({p.c2w[0], p.c2w[4], p.c2w[8]});
+         Vec3 fwd = Normalize({p.c2w[2], p.c2w[6], p.c2w[10]});
+@@ -3046,7 +3055,7 @@ struct ViewerEngine {
+                     dist = std::clamp(dist, viewEnvelope.minAllowedDist, viewEnvelope.maxAllowedDist);
+                 }
+             }
+-            ApplyCameraFromPose(p, dist);
++            ApplyCameraFromPose(cam, p, dist);
+         } else if (viewEnvelope.valid) {
+             FromViewCam(viewEnvelope.homeCam, cam);
+         }
+@@ -5354,7 +5363,11 @@ void RenderThreadMain() {
+         const int dragSide = isDragActive && curScene ? curScene->b005Side : 0;
+         // 640² 十视角约 95 万可见高斯，拖动时的瓶颈是排序而不是填充；数量接近高清档时沿用高清档的拖动参数
+         const int dragSideEff = (dragSide == 640 && curScene->numSplats > 600000) ? 768 : dragSide;
+-        if (isDragActive) {
++        if (curScene && curScene->instantLite && effRenderMode == 0) {
++            // Preserve coverage for sparse SH0 even while moving.
++            locSplatScale *= 1.10f;
++            locDragResScale = 1.0f;
++        } else if (isDragActive) {
+             if (dragSide) {
+                 locDragResScale = std::min(locDragResScale, dragSideEff == 640 ? 0.60f : 0.40f);
+                 locPrimMode = 2;
+@@ -6797,7 +6810,10 @@ void DispatchTouchEvent(OH_NativeXComponent *component, void *window) {
+             }
+ 
+             // Pure pinch in constrained mode (HiSiGS rule): disable 2-finger pan drift when envelope is active.
+-            const bool allowPan = (!g_viewer.viewConstraintEnabled || !g_viewer.viewEnvelope.valid);
++            const bool instantLite = g_viewer.gpuData && g_viewer.gpuData->instantLite;
++            const bool enforceRange = g_viewer.viewEnvelope.valid &&
++                (g_viewer.viewConstraintEnabled || instantLite);
++            const bool allowPan = !enforceRange;
+             const float panDx = newMidX - g_viewer.touch.midX;
+             const float panDy = newMidY - g_viewer.touch.midY;
+             if (allowPan && std::hypot(panDx, panDy) <= 0.35f * minDim) {
+@@ -8892,6 +8908,20 @@ void LoadSceneExecute(napi_env, void *data) {
+     const int rawN = scene ? scene->rawSplats : 0;
+     const int activeN = scene ? scene->numSplats : 0;
+     const size_t numCams = cams.size();
++    // Read the preset even on .lgsc cache hits. Other engines can have the same image size.
++    const auto dirEnd = ctx->plyPath.find_last_of('/');
++    if (scene && numCams >= 2 && cams[0].width == 336 && dirEnd != std::string::npos) {
++        const auto meta = ctx->plyPath.substr(0, dirEnd) + "/meta.json";
++        if (auto fp = std::fopen(meta.c_str(), "rb")) {
++            char buf[4096];
++            const std::string json(buf, std::fread(buf, 1, sizeof(buf), fp));
++            std::fclose(fp);
++            const auto key = json.find("\"preset\"");
++            const auto sep = json.find(':', key);
++            const auto value = sep == std::string::npos ? sep : json.find_first_not_of(" \n\r\t", sep + 1);
++            scene->instantLite = value != std::string::npos && json.find("\"instantgs_lite_cpu\"", value) == value;
++        }
++    }
+     // B005 exports 16 splats per 8x8 patch. Detect both cached and newly packed scenes.
+     // Both B005 tiers use ten views; only the resolution differs.
+     if (scene && numCams == 10 && (cams[0].width == 640.f || cams[0].width == 768.f) &&
+@@ -9804,12 +9834,8 @@ napi_value ViewerSetCameraPreset(napi_env env, napi_callback_info info) {
+                                   uidx < g_viewer.viewEnvelope.camAnchorDists.size())
+                                      ? g_viewer.viewEnvelope.camAnchorDists[uidx]
+                                      : -1.0f;
+-            g_viewer.ApplyCameraFromPose(g_viewer.cameras[uidx], ovDist);
+-            if (g_viewer.viewConstraintEnabled && g_viewer.viewEnvelope.valid) {
+-                g_viewer.ClampCameraLocked();
+-            } else {
+-                g_viewer.lastCamClamped = false;
+-            }
++            g_viewer.ApplyCameraFromPose(g_viewer.cam, g_viewer.cameras[uidx], ovDist);
++            g_viewer.ClampCameraLocked();
+         }
+         g_viewer.WakeLocked(true);
+     }
+@@ -10222,11 +10248,17 @@ static std::string BuildCameraPoseJsonLocked() {
+     Vec3 eye{}, rAxis{}, dAxis{}, fAxis{};
+     g_viewer.ComputeCameraBasis(g_viewer.cam, eye, rAxis, dAxis, fAxis);
+     constexpr float kRadToDeg = 180.0f / 3.14159265f;
+-    const bool vcEnabled = g_viewer.viewConstraintEnabled;
++    const bool instantLite = g_viewer.gpuData && g_viewer.gpuData->instantLite;
++    const bool forcedRange = instantLite && g_viewer.viewEnvelope.valid;
++    const bool vcEnabled = g_viewer.viewConstraintEnabled || forcedRange;
+     const bool vcActive = vcEnabled && g_viewer.viewEnvelope.valid;
++    const auto &pivot = g_viewer.viewEnvelope.pivot;
+     std::ostringstream js;
+     js << "{"
+        << "\"valid\":true,"
++       << "\"instantLite\":" << (instantLite ? "true" : "false") << ","
++       << "\"viewRangeForced\":" << (forcedRange ? "true" : "false") << ","
++       << "\"viewPivot\":[" << pivot.x << "," << pivot.y << "," << pivot.z << "],"
+        << "\"eye\":[" << eye.x << "," << eye.y << "," << eye.z << "],"
+        << "\"rAxis\":[" << rAxis.x << "," << rAxis.y << "," << rAxis.z << "],"
+        << "\"dAxis\":[" << dAxis.x << "," << dAxis.y << "," << dAxis.z << "],"
+@@ -10379,7 +10411,10 @@ napi_value ViewerApplyPinchPan(napi_env env, napi_callback_info info) {
+             const float clampedRatio = std::clamp(static_cast<float>(zoomRatio), 0.85f, 1.18f);
+             g_viewer.cam.distance = std::clamp(g_viewer.cam.distance * clampedRatio, 0.08f, 35.0f);
+         }
+-        const bool allowPan = (!g_viewer.viewConstraintEnabled || !g_viewer.viewEnvelope.valid);
++        const bool instantLite = g_viewer.gpuData && g_viewer.gpuData->instantLite;
++        const bool enforceRange = g_viewer.viewEnvelope.valid &&
++            (g_viewer.viewConstraintEnabled || instantLite);
++        const bool allowPan = !enforceRange;
+         if (allowPan && std::isfinite(panDxNorm) && std::isfinite(panDyNorm)) {
+             Vec3 eye{}, rAxis{}, dAxis{}, fAxis{};
+             g_viewer.ComputeCameraBasis(g_viewer.cam, eye, rAxis, dAxis, fAxis);
+diff --git a/entry/src/main/cpp/gs_view_constraint.h b/entry/src/main/cpp/gs_view_constraint.h
+index dca9c5b..e2a271b 100644
+--- a/entry/src/main/cpp/gs_view_constraint.h
++++ b/entry/src/main/cpp/gs_view_constraint.h
+@@ -403,10 +403,13 @@ inline ViewEnvelope BuildViewEnvelope(const std::vector<CameraPose> &cameras,
+         d.push_back(detail::Norm3({p.c2w[1], p.c2w[5], p.c2w[9]}));
+         f.push_back(detail::Norm3({p.c2w[2], p.c2w[6], p.c2w[10]}));
+         if (std::isfinite(p.K[4]) && p.K[4] > 10.0f) {
+-            const float refSide = (std::isfinite(p.K[2]) && std::isfinite(p.K[5]) &&
+-                                   (p.K[2] > 420.0f || p.K[5] > 420.0f))
+-                                      ? 1008.0f
+-                                      : 504.0f;
++            // Prefer the K reference height written by the exporter (InstantGS uses 336²).
++            const float refSide = (std::isfinite(p.height) && p.height > 1.0f)
++                ? p.height
++                : ((std::isfinite(p.width) && p.width > 1.0f)
++                    ? p.width
++                    : ((std::isfinite(p.K[2]) && std::isfinite(p.K[5]) &&
++                        (p.K[2] > 420.0f || p.K[5] > 420.0f)) ? 1008.0f : 504.0f));
+             const float fovRad = 2.0f * std::atan((0.5f * refSide) / p.K[4]);
+             validFovs.push_back(std::clamp(fovRad * (180.0f / detail::kPi), 30.0f, 95.0f));
+         }
+@@ -705,7 +708,7 @@ inline ViewEnvelope BuildViewEnvelope(const std::vector<CameraPose> &cameras,
+             env.hull = std::move(hull);
+         }
+ 
+-        // Shrink angular hull gently around homeUV to keep captured coverage while trimming bare edges
++        // Inward crop of the yaw/pitch angular hull (U≈yaw 0.88, V≈pitch 0.80).
+         if (env.mode == ViewEnvelopeMode::Hull2D || env.mode == ViewEnvelopeMode::Segment1D) {
+             constexpr float kHullShrinkU = 0.88f;
+             constexpr float kHullShrinkV = 0.80f;
+diff --git a/entry/src/main/cpp/napi_bench.cpp b/entry/src/main/cpp/napi_bench.cpp
+index 09a6f3f..9c98934 100644
+--- a/entry/src/main/cpp/napi_bench.cpp
++++ b/entry/src/main/cpp/napi_bench.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "gs_ar_capture.h"
+ #include "gs_bundle_extract.h"
++#include "instantgs_mobile.h"
+ namespace loopgs {
+ napi_value RunB005Bench(napi_env env, napi_callback_info info);  // napi_b005_bench.cpp
+ napi_value RunB005Recon(napi_env env, napi_callback_info info);  // napi_b005_bench.cpp（相机接入：采集产物 → B005 → scene.ply）
+@@ -4068,6 +4069,7 @@ EXTERN_C_START
+ static napi_value Init(napi_env env, napi_value exports) {
+     napi_property_descriptor desc[] = {
+         {"runB005Bench", nullptr, loopgs::RunB005Bench, nullptr, nullptr, nullptr, napi_default, nullptr},
++        {"runInstantGS", nullptr, loopgs::igs::Start, nullptr, nullptr, nullptr, napi_default, nullptr},
+         {"runB005Recon", nullptr, loopgs::RunB005Recon, nullptr, nullptr, nullptr, napi_default, nullptr},
+         {"runBenchmark", nullptr, RunBenchmark, nullptr, nullptr, nullptr, napi_default, nullptr},
+         {"runAsyLoop10Stage1", nullptr, RunAsyLoop10Stage1, nullptr, nullptr, nullptr, napi_default, nullptr},
+diff --git a/entry/src/main/cpp/types/libentry/Index.d.ts b/entry/src/main/cpp/types/libentry/Index.d.ts
+index d4d9f2c..c27c584 100644
+--- a/entry/src/main/cpp/types/libentry/Index.d.ts
++++ b/entry/src/main/cpp/types/libentry/Index.d.ts
+@@ -278,6 +278,7 @@ export const runPoseFrontend: (
+   t0Mode?: string,
+   pushT0ToViewer?: boolean,
+   skipStageAInputsIfCached?: boolean,
++  instantGS?: boolean,
+ ) => Promise<string>;
+ 
+ export const runFastT0Preview: (
+@@ -477,4 +478,5 @@ export const getBundleExtractProgress: () => string;
+ export const runB005Bench: (modelsDir: string, filesDir: string, warmup: number, times: number, dump?: boolean, inDir?: string, res?: number, perfHints?: boolean, gpuAttn?: boolean) => Promise<string>;
+ 
+ // B005 相机接入：用采集产物（workDir/imgs_01.bin + frontend_poses.bin）重建，写 sceneDir/scene.ply + cameras.json
++export const runInstantGS: (workDir: string, sceneDir: string, sceneName: string) => Promise<string>;
+ export const runB005Recon: (modelsDir: string, filesDir: string, workDir: string, sceneDir: string, sceneName: string, res?: number, gpuAttn?: boolean) => Promise<string>;
+\ No newline at end of file
