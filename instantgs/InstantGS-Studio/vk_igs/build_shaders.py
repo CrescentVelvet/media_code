@@ -19,6 +19,7 @@ KERNELS = ("clear_counts project bin_count prefix bin_fill sort forward loss_bas
            "bank_project bank_reduce bank_adam bank_mark bank_apply "
            "sort_reg forward_duo backward_dot "
            "affine_ssim affine_loss "
+           "backward_strip "
            "backward_pair backward_fetch "
            "sort_coop "
            "eye_a eye_b "
