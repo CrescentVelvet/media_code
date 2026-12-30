@@ -355,13 +355,17 @@ class Local(unittest.TestCase):
             suite._run_patch(repo).check_returncode()
             a = SimpleNamespace(**{k:fx[k] for k in ("a4_manifest","a2_list","wild_raw_root","scan_root")},
                                 loader_repo=repo,out_dir=root/"audit",available_data=True)
-            counts = dict(fx["counts"],wildrgbd=(4,3),scannetpp=(2,1,1),gobjaverse=(2,),
+            counts = dict(fx["counts"],blendedmvs=(2,),wildrgbd=(4,3),scannetpp=(2,1,1),gobjaverse=(2,),
                           ue=(2,3,5),dl3dv=(3,1,1))
             cats = dict(fx["wild_counts"],cake=2)
             wild = fx["paths"]["wild_train"][0].parent.parent
             bad = suite._write_scene(root/"jump/scene.json","jump",30,True,
                                      rgb_wh=(1024,768),depth_shape=(192,256))
+            hs = suite._write_scene(fx["paths"]["hs_train"],"hs_t",48,True)
+            dl = suite._write_scene(root/"scenes/dl3dv/dl_train_0/scene.json","dl_train_0",98,False)
+            large = suite._write_scene(root/"scenes/blendedmvs/large/scene.json","large",16,True)
             removed = {
+                root/"lists/bm.txt":large,
                 root/"lists/w_train.txt":suite._write_scene(wild/"unlisted/scene.json","unlisted",16,True),
                 root/"lists/go.txt":suite._write_scene(root/"go/scene.json","short",12,True),
                 fx["lists"]["ue_train"]:suite._write_scene(root/"ue/scene.json","few",12,True,identity="trainee"),
@@ -376,6 +380,13 @@ class Local(unittest.TestCase):
                 obj=decision.read(path)
                 for i,frame in enumerate(obj["frames"]):
                     frame["w2c"][0][3]=.05*i
+                if path==hs:
+                    obj["frames"][0]["w2c"][0][0]=2
+                if path==dl:
+                    obj["frames"][11]["w2c"][0][3]=-1001
+                if path==large:
+                    for f in obj["frames"][:3]:
+                        f["w2c"][0][3]=-1500
                 if path in (bad,val):
                     obj["frames"][12]["w2c"][0][3]=100
                 if path==val:
@@ -386,6 +397,48 @@ class Local(unittest.TestCase):
                 man = decision.read(a.out_dir/"a7_manifest.json")
                 listing = (a.out_dir/"lists/train_a7.txt").read_text().splitlines()
                 self.assertEqual(len(listing),10)
+                self.assertEqual(set(man["pose_actions"]),{str(hs),str(dl),str(large)})
+                self.assertEqual(man["pose_actions"][str(large)]["usable"],13)
+                for path,start in ((hs,1),(dl,12)):
+                    rec=man["pose_actions"][str(path)]
+                    self.assertEqual(rec["start"],start)
+                    self.assertIn(rec["derived"],listing)
+                    original=decision.read(path)["frames"]
+                    derived=decision.read(rec["derived"])
+                    self.assertEqual(derived["a7_original_indices"],list(range(start,len(original))))
+                    self.assertEqual([f["w2c"] for f in derived["frames"]],[f["w2c"] for f in original[start:]])
+                    self.assertNotIn(str(path),listing)
+                from src.utils import dataset_utils
+                with self.assertRaises(ValueError):
+                    prep.pose_action("ue",str(dl),dict(frames=[dict(f,depth_path="depth") for f in
+                                     decision.read(dl)["frames"]]),{},dataset_utils)
+                prior=decision.read(a.out_dir/"candidate.json")
+                cond=decision.read(a.out_dir/"pose_candidate.json")
+                records=[json.loads(line) for line in (a.out_dir/"loader.jsonl").read_text().splitlines()]
+                derived={v["derived"] for v in cond["pose_actions"].values() if "derived" in v}
+                changed=[json.dumps(r) for r in records if r["path"] in derived]
+                originals=[json.dumps(r) for r in records if r["path"] not in derived]
+                for p,r in cond["pose_actions"].items():
+                    reason="Det of target poses" if r["source"]=="hypersim" else "Large translation in target poses"
+                    originals.append(json.dumps(dict(path=p,source=r["source"],error=("ValueError: "+reason)*2)))
+                self.assertEqual(prep.combine_loader(prior,cond,originals,changed),records)
+                raw,filtered=root/"prepare/data",root/"verified"
+                prep.write(raw/"candidate.json",prior)
+                prep.write(filtered/"pose_candidate.json",cond)
+                (raw/"loader.jsonl").write_text("\n".join(originals))
+                (filtered/"pose_loader.jsonl").write_text("\n".join(changed))
+                combined=dict(man,loader_inputs={k:m.sha(root/k) for k in
+                              ("prepare/data/loader.jsonl","verified/pose_loader.jsonl")})
+                evidence=prep.audited_rows(combined,copy.deepcopy(records))
+                prep.verify_combined(root,combined,evidence)
+                evidence[listing[0]]["seed"]+=1
+                with self.assertRaises(ValueError):
+                    prep.verify_combined(root,combined,evidence)
+                for prev,cur in ((originals[:-1],changed),(originals,changed[:1]),
+                                 (originals,changed+changed),(originals+[originals[-1]],changed),
+                                 (originals[:-1]+[originals[-1].replace("Large translation","corrupt")],changed)):
+                    with self.assertRaises(ValueError):
+                        prep.combine_loader(prior,cond,prev,cur)
                 self.assertEqual(man["target_weights"],decision.DEFAULT_WEIGHTS)
                 self.assertEqual(man["scan_diagnostic"],[str(val)])
                 self.assertEqual({e["path"] for e in man["quarantine"]},set(map(str,removed.values())))
