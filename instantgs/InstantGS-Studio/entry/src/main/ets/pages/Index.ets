@@ -40,6 +40,7 @@ struct Index {
   @State mode: number = 0
   @State adaptiveFine: boolean = true
   @State portraitFine: boolean = false
+  @State fastPreview: boolean = false
   @State busy: boolean = false
   @State message: string = ''
   @State frames: number = 0
@@ -513,7 +514,7 @@ struct Index {
         () => this.stopping || this.ticket !== seq, (part: number) => {
           this.step = part
           this.percent = part === 2 ? 99 : part * 20
-        }, tapped, this.adaptiveFine, this.portraitFine)
+        }, tapped, this.adaptiveFine, this.portraitFine, this.mode === 0 && this.fastPreview)
       this.stopClock()
       this.percent = 100
       if (seq !== this.ticket) { return }
@@ -647,6 +648,7 @@ struct Index {
     if (item) {
       this.mode = this.scene.mode
       this.portraitFine = this.scene.recipe?.includes('_ROI20') ?? false
+      this.fastPreview = this.scene.recipe?.startsWith('QP240_') ?? false
       if (this.mode === 1 && this.scene.recipe?.includes('_BIG16')) {
         this.adaptiveFine = this.scene.recipe.includes('_AVIEW')
       }
@@ -910,7 +912,7 @@ struct Index {
             Text('Vulkan    /    SH 3').fontColor(secondary).fontSize(12)
           }.width('100%')
           Row({ space: 10 }) {
-            this.presetButton(0, '最多 480 步\n上限 6.4 万点')
+            this.presetButton(0, (this.fastPreview ? '最多 240 步' : '最多 480 步') + '\n上限 6.4 万点')
             this.presetButton(2, '900 步\n上限 12 万点')
             this.presetButton(1, '1,600 步\n上限 16 万点')
           }.width('100%')
@@ -932,6 +934,16 @@ struct Index {
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
               Toggle({ type: ToggleType.Switch, isOn: this.portraitFine }).id('portraitFine')
                 .selectedColor('#33B48B').onChange((on: boolean) => { this.portraitFine = on })
+            }.width('100%')
+          } else if (this.mode === 0) {
+            Row({ space: 10 }) {
+              Column({ space: 3 }) {
+                Text('速度优先 · 试验').fontSize(15).fontWeight(FontWeight.Medium).fontColor(primary)
+                Text('最多 240 步，适合快速预览，细节会减少')
+                  .fontSize(12).fontColor(secondary)
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              Toggle({ type: ToggleType.Switch, isOn: this.fastPreview }).id('fastPreview')
+                .selectedColor('#33B48B').onChange((on: boolean) => { this.fastPreview = on })
             }.width('100%')
           }
         }.width('100%')
