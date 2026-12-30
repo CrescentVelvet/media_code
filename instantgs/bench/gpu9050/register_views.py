@@ -63,9 +63,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('root', type=Path)
     p.add_argument('raw', type=Path)
+    p.add_argument('--baseline', default='Z1', choices=['Z1', 'B1'], help='Reference run for input IDs')
     args = p.parse_args()
     cv2.setRNGSeed(9050)
-    frames = json.loads((args.root/'Z1/front.json').read_bytes())['igsFrames']
+    frames = json.loads((args.root/args.baseline/'front.json').read_bytes())['igsFrames']
     data = (args.root/'input.bin').read_bytes()
     cameras = np.frombuffer(data, '<f4', 40*27, 20).reshape(40, 27)
     cams = cameras[:, :16].reshape(40, 4, 4).astype('f8')

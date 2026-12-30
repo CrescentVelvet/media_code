@@ -1,4 +1,4 @@
-"""Check 40-view Studio GPU-01..05 runs, then export numeric results and sampled counters."""
+"""Check 40-view Studio runs, then export numeric results and sampled counters."""
 import argparse
 import csv
 import hashlib
@@ -16,24 +16,38 @@ def check(test, reason):
         raise ValueError(reason)
 
 
-def collect(folder, base):
+def collect(folder, base, high=False):
     record = read(folder/'record.json')
     t = read(folder/'training.json')
     score = read(folder/'scores.json')
     recipe = record['recipe']
     name = folder.name
-    check(recipe.startswith(base['recipe']) and base['recipe'].endswith('_IM01_IM02'),
+    steps = t['steps'] if high else 1000
+    end = '_IM01_IM02' + ('_GPU02_GPU03_GPU04_GPU05' if high else '')
+    ref = base['recipe'].replace('QP1000_', f'QP{steps}_', 1)
+    check(base['recipe'].startswith('QP1000_') and ref.endswith(end) and recipe.startswith(ref),
           f'{name} training configuration changed')
-    suffix = recipe[len(base['recipe']):]
+    suffix = recipe[len(ref):]
     flags = suffix.split('_')[1:]
     allowed = {'TRACE', 'GPU02', 'GPU03', 'TC64', 'TC256', 'GPU04', 'UNIQUE', 'GPU05'}
+    if high:
+        allowed = {'TRACE', 'GPU06', 'ACCDOT', 'RESID', 'XOR9', 'VEC2', 'HIT2', 'GPU07', 'HISTO',
+                   'GPU08', 'SLOT2', 'SLOT6', 'GPU09'}
+        variants = {'ACCDOT': 2, 'RESID': 3, 'XOR9': 4, 'VEC2': 5, 'HIT2': 6}
+        back = next((n for k,n in variants.items() if k in flags), 1)
+        slots = 2 if 'SLOT2' in flags else 6 if 'SLOT6' in flags else 8
+        for field, switch, value in (
+                ('gpuHighBackward', 'GPU06', back), ('gpuHighSort', 'GPU07', 2 if 'HISTO' in flags else 1),
+                ('gpuHighSlots', 'GPU08', slots), ('gpuHighReduce', 'GPU09', 1)):
+            check(t.get(field, 0) == (value if switch in flags else 0), f'{name} {field}')
     check(not suffix or (suffix.startswith('_') and set(flags) <= allowed), f'{name} unknown switches')
-    check(base['source'] == record['source'] and record['mode'] == 1, name)
+    balanced = high and steps == 900 and record['mode'] == 2
+    check(base['source'] == record['source'] and (record['mode'] == 1 or balanced), name)
     check(read(folder/'front.json')['igsFrames'] == base['ids'], f'{name} different frames')
     check(record['cameras'] == t['seedViews'] == t['numPosedViews'] == 40, name)
     check(record['points'] == 598 and record['sh'] == t['shDegree'] == 3, name)
     check(t['pairViews'] and t['vkGroupedSH'] and t['shStart'] == 35, name)
-    check(t['requestedSteps'] == record['steps'] == t['steps'] == t['vkSteps'] == 1000, name)
+    check(t['requestedSteps'] == record['steps'] == t['steps'] == t['vkSteps'] == steps, name)
     check(t['densityControl'] and t['gpuDensity'] and t['densityMode'] == 1 and t['lateGrowth']
           and t['gpuEvents'] == 26 and t['peakLive'] == 120000, f'{name} density')
     check(t['vkTrainComplete'] and not t['vkTrainFallback'] and not t['vkTrainOverflow'], name)
@@ -47,13 +61,14 @@ def collect(folder, base):
         check(len(values) == 45 and all(math.isfinite(v) for v in values), f'{name} invalid {metric}')
         for group, views in (('train', values[:40]), ('held', values[40:])):
             check(abs(sum(views)/len(views) - score[group+metric]) < 1e-5, f'{name} {group} {metric}')
-    check(t.get('gpuPair', 0) == (980 if '_GPU02' in recipe else 0), f'{name} pair')
+    check(t.get('gpuPair', 0) == (steps-20 if '_GPU02' in recipe else 0), f'{name} pair')
     cut = 0 if '_GPU03' not in recipe else 64 if '_TC64' in recipe else 256 if '_TC256' in recipe else 128
     check(t.get('gpuTile', 0) == cut, name)
     check(t.get('gpuReduce', 0) == (4 if '_GPU04' in recipe else 1 if '_UNIQUE' in recipe else 0), name)
     check(t.get('gpuMemory', 128) == (80 if '_GPU05' in recipe else 128), name)
     phases = t['vkPhases']
-    check([(p['side'], p['steps']) for p in phases] == [(84, 500), (168, 300), (336, 200)], name)
+    low, mid = steps//2, steps*4//5
+    check([(p['side'], p['steps']) for p in phases] == [(84, low), (168, mid-low), (336, steps-mid)], name)
     trace = []
     if '_TRACE' in recipe:
         check(sum(p['samples'] for p in phases) == t['vkTrainSegments'], f'{name} sampling')
@@ -75,6 +90,8 @@ def collect(folder, base):
                **{'ms'+str(p['side']):p['gpuMs'] for p in phases}, bytes=t['vkAllocatedBytes'],
                pairSteps=t.get('gpuPair', 0), events=t['gpuEvents'], points=score['points'],
                **{k:round(score[k], 6) for k in ('trainPsnr','trainSsim','heldPsnr','heldSsim','heldErrorPct')})
+    if high:
+        row.update(steps=steps, steps336=steps-mid, perStep336=round(row['ms336']/(steps-mid), 5))
     return row, trace
 
 
@@ -82,9 +99,11 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('root', type=Path)
     p.add_argument('out', type=Path)
+    p.add_argument('--high', action='store_true', help='GPU-06..09 and step sweep against B1')
     args = p.parse_args()
-    base = read(args.root/'Z1/record.json')
-    base['ids'] = read(args.root/'Z1/front.json')['igsFrames']
+    baseline = args.root/('B1' if args.high else 'Z1')
+    base = read(baseline/'record.json')
+    base['ids'] = read(baseline/'front.json')['igsFrames']
     check(len(base['ids']) == len(set(base['ids'])) == 40, 'Expected 40 distinct views')
     frames = [x['frame'] for x in read(args.root/'registration.json')]
     check(len(set(frames)) == 5 and not set(base['ids']).intersection(frames), 'Invalid holdout')
@@ -92,7 +111,7 @@ def main():
     # Match run order on Windows and Linux, including G1b / G1T.
     folders = (p.parent for p in args.root.glob('*/record.json'))
     for folder in sorted(folders, key=lambda p: (p.name.casefold(), p.name)):
-        row, samples = collect(folder, base)
+        row, samples = collect(folder, base, args.high)
         rows.append(row)
         trace.extend(samples)
     args.out.mkdir(exist_ok=True, parents=True)
