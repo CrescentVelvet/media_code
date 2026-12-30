@@ -614,7 +614,12 @@ inline void EvalHigherSH(V dir, int degree, float *b) {
 struct Trainer {
     bool live=false, solo=false, cut=false, grow=false, antialias=false, siblings=false;
     template<class Fn> void visit(int count,bool indexed,Fn fn) {
-        TrainFor(count,fn);
+        if (!live) { TrainFor(count,fn); return; }
+        // Independent Gaussians. Keep neighboring IDs on the same worker.
+        int end=indexed?int(ids.size()):count;
+        TrainFor(Threads,[&](int t,int) {
+            for (int k=end*t/Threads;k<end*(t+1)/Threads;++k) fn(indexed?ids[k]:k,t);
+        });
     }
     bool rotate=false;
     std::vector<RotationState> rotations;
@@ -939,6 +944,7 @@ struct Trainer {
         TrainFor(rows,[&](int b,int) {
             Pixel *pixels=fullAcc.data()+size_t(b)*Band*width;
             if (shape==Shape::Isotropic) Raster<false>(proj,bands[b],nullptr,b,width,pixels,nullptr,nullptr);
+            else if (live) Raster<false,true,true>(proj,bands[b],nullptr,b,width,pixels,nullptr,nullptr,conics.data());
             else Raster<false,true>(proj,bands[b],nullptr,b,width,pixels,nullptr,nullptr,conics.data());
         });
         if (profile) profForward+=MonoNowMs()-t1;
@@ -987,6 +993,7 @@ struct Trainer {
             auto *rgb=finalRgb.data()+size_t(row)*width;
             auto *loss=lossGrad.data()+size_t(row)*width;
             if (shape==Shape::Isotropic) Raster<true>(proj,bands[b],grads,b,width,acc,rgb,loss);
+            else if (live) Raster<true,true,true>(proj,bands[b],grads,b,width,acc,rgb,loss,conics.data());
             else Raster<true,true>(proj,bands[b],grads,b,width,acc,rgb,loss,conics.data());
         });
         profBackward+=MonoNowMs()-tBack;
