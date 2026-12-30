@@ -17,6 +17,7 @@ KERNELS = ("clear_counts project bin_count prefix bin_fill sort forward loss_bas
            "reduce_adam backward_lean sort_rank forward_mask forward_cache_mask backward_mask backward_atom "
            "bank_project bank_reduce bank_adam bank_mark bank_apply "
            "forward_duo "
+           "sh_project sh_adam sh_apply "
            "forward_wave "
            "forward_light").split()
 

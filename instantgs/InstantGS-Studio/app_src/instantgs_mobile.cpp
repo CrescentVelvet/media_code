@@ -2225,6 +2225,9 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetAtom(atomVk);
         vkTrainer->SetMoment(momentVk);
         vkTrainer->SetBank(bankVk);
+        // token is one-based. Match CPU k*100 >= pairSteps*percent.
+        vkTrainer->SetHigher(desiredSH,1u+(pairSteps*shStart+99)/100,
+                             1u+(pairSteps*std::min(shStart+20,99)+99)/100,grouped);
         vkTrainer->SetVariants(regVk,duoVk,dotVk);
         vkTrainer->SetOrder(order);
         vkTrainer->SetLight(light,joint);

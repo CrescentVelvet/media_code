@@ -134,7 +134,9 @@ public:
         sh2_=first2;sh3_=first3;
     }
     uint32_t SHPlanes(uint32_t active) const {return active;}
-    uint32_t HigherTerms(uint32_t) const { return 0u; }
+    uint32_t HigherTerms(uint32_t token) const {
+        return !higher_ || token<sh2_ ? 0u : (higher_==12u && token>=sh3_ ? 12u : 5u);
+    }
     // Available after ReadState / a synchronous nonresident segment.
     IgsFloat4 ReadSH(uint32_t i,uint32_t k,uint32_t field=0) const {
         IgsFloat4 v{};
@@ -1261,9 +1263,9 @@ private:
             { nullptr, 0u, "sort_coop" },
             { nullptr, 0u, "eye_a" },
             { nullptr, 0u, "eye_b" },
-            { nullptr, 0u, "sh_project" },
-            { nullptr, 0u, "sh_adam" },
-            { nullptr, 0u, "sh_apply" },
+            { vk::kSpv_igs_train_sh_project, vk::kSpv_igs_train_sh_project_Bytes, "sh_project" },
+            { vk::kSpv_igs_train_sh_adam, vk::kSpv_igs_train_sh_adam_Bytes, "sh_adam" },
+            { vk::kSpv_igs_train_sh_apply, vk::kSpv_igs_train_sh_apply_Bytes, "sh_apply" },
             { vk::kSpv_igs_train_forward_wave, vk::kSpv_igs_train_forward_wave_Bytes, "forward_wave" },
             { nullptr, 0u, "backward_lane" },
             { nullptr, 0u, "backward_add" },
