@@ -129,6 +129,7 @@ public:
     uint32_t ShaderFeatures() const { return shader_features_; }
     void SetAtom(bool on) { atomic_=on; }
     void SetMoment(bool on) { moment_=on; }
+    void SetCompactPair(bool on) { compact_pair_=on; }
     void SetDual(bool on) { dual_=on; }
     uint32_t DualSteps() const { return dual_steps_; }
     void SetBank(bool on) { bank_=on; }
@@ -360,7 +361,7 @@ public:
     const std::vector<double>& ProfileMs() const { return profile_ms_; }
     bool TimestampSupported() const { return timestamp_valid_bits_ != 0u && query_pool_ != VK_NULL_HANDLE; }
     const IgsFloat4* WorkData() const { return static_cast<const IgsFloat4*>(bufs_[B_WORK].mapped); }
-    const IgsPParamGpu* PParamData() const { return static_cast<const IgsPParamGpu*>(bufs_[B_PPARAM].mapped); }
+    const IgsPParamGpu* PParamData() const { return compact_pair_?nullptr:static_cast<const IgsPParamGpu*>(bufs_[B_PPARAM].mapped); }
 
     bool Init(std::string& err) {
         if (ready_) return true;
@@ -644,6 +645,10 @@ public:
                     std::vector<IgsGaussGpu>& out_gauss,
                     std::string& err, bool resume=false, bool keep=false) {
         if (!ready_) { err = "not initialized"; return false; }
+        if(compact_pair_ && (!grouped_ || !higher_ || !merged_adam_ || !bank_ ||
+            std::any_of(steps.begin(),steps.end(),[](const StepDesc& d){return d.solo;}))) {
+            err="Compact handoff needs two grouped SH3 eyes";return false;
+        }
         if (steps.empty() || steps.size() > kTrainMaxCalls/2u) { err = "invalid segment size"; return false; }
         if (fused_ && !StreamSupported()) { err="Fused loss requires 32-lane subgroups"; return false; }
         if((pool_ && pool_!=1u && pool_!=2u && pool_!=4u) ||
@@ -847,7 +852,8 @@ public:
                 }
                 if(higher_ && merge) pc.options=viewSH;
                 if(merge && step.refineColor) pc.options|=0x80000000u;
-                Dispatch((higher_ && merge)?(grouped_?P_GROUP_ADAM:P_SH_ADAM):eye_?(merge?P_EYE_B:P_EYE_A):bank_?(merge?P_BANK_ADAM:P_BANK_REDUCE):(merge?P_RA:P_REDUCE_PARAMS), groups_g, 1u, 1u, pc);
+                if(compact_pair_)Dispatch(merge?P_COMPACT_B:P_COMPACT_A,groups_g,1u,1u,pc);
+                else Dispatch((higher_ && merge)?(grouped_?P_GROUP_ADAM:P_SH_ADAM):eye_?(merge?P_EYE_B:P_EYE_A):bank_?(merge?P_BANK_ADAM:P_BANK_REDUCE):(merge?P_RA:P_REDUCE_PARAMS), groups_g, 1u, 1u, pc);
                 if(dual && vi==1)BindEye(false);
                 ++call_index;
             }
@@ -1055,7 +1061,7 @@ private:
         P_FC, P_BC, P_PF, P_LF, P_RA, P_LEAN, P_RANK, P_FM, P_FCM, P_BM, P_ATOM, P_PATCH, P_ABS, P_MOMENT,
         P_PACK, P_MOMENT_APPLY, P_BANK_PROJECT, P_BANK_REDUCE, P_BANK_ADAM, P_BANK_MARK, P_BANK_APPLY, P_REG, P_DUO, P_DOT, P_AFFINE1, P_AFFINE2, P_STRIP, P_PIXEL, P_PAIR, P_FETCH, P_COOP, P_EYE_A, P_EYE_B,
         P_SH_PROJECT, P_SH_ADAM, P_SH_APPLY, P_WAVE, P_LANE, P_ADD, P_POOL, P_LIGHT,
-        P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_QUALITY, P_GUARD, P_COUNT
+        P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_QUALITY, P_GUARD, P_COMPACT_A, P_COMPACT_B, P_COUNT
     };
     static constexpr uint32_t kMetaTotal = 3u * kTrainMaxTiles;
     static constexpr uint32_t kMetaOverflow = 3u * kTrainMaxTiles + 1u;
@@ -1210,6 +1216,8 @@ private:
         return true;
     }
     bool Needed(uint32_t i) const {
+        if(i==P_COMPACT_A || i==P_COMPACT_B)return compact_pair_;
+        if(compact_pair_ && (i==P_BANK_REDUCE || i==P_GROUP_ADAM))return false;
         if(i==P_GUARD)return !guard_.empty();
         if(i==P_QUALITY)return quality_views_!=0u;
         if(i==P_GROUP_PROJECT || i==P_GROUP_ADAM) return grouped_ || (!preview_mode_ && reserved_sh_>=9);
@@ -1380,6 +1388,8 @@ private:
             { vk::kSpv_igs_train_loss_axis, vk::kSpv_igs_train_loss_axis_Bytes, "loss_axis" },
             { vk::kSpv_igs_train_quality, vk::kSpv_igs_train_quality_Bytes, "quality" },
             { vk::kSpv_igs_train_guard, vk::kSpv_igs_train_guard_Bytes, "guard" },
+            { vk::kSpv_igs_train_compact_a, vk::kSpv_igs_train_compact_a_Bytes, "compact_a" },
+            { vk::kSpv_igs_train_compact_b, vk::kSpv_igs_train_compact_b_Bytes, "compact_b" },
         };
         for (uint32_t i = 0; i < P_COUNT; ++i) {
             if (!shuffle32_ && (i == P_PIPE || i == P_BACKWARD)) continue;
@@ -1458,7 +1468,8 @@ private:
             EnsureBuffer(bufs_[B_SLOTS], (reducer_ ? VkDeviceSize(kMomentRows)*(half_rows_?33u:65u)
                         : VkDeviceSize(kTrainMaxGauss)*kTrainSlotsPerGauss)*sizeof(uint32_t), false, err) &&
             EnsureBuffer(bufs_[B_TILE_GRAD], StateBytes(), true, err) &&
-            EnsureBuffer(bufs_[B_PPARAM], VkDeviceSize(kTrainMaxGauss) * sizeof(IgsPParamGpu), true, err) &&
+            EnsureBuffer(bufs_[B_PPARAM], VkDeviceSize(kTrainMaxGauss) *
+                         (compact_pair_?5u*sizeof(IgsFloat4):sizeof(IgsPParamGpu)), true, err) &&
             EnsureBuffer(bufs_[B_LOOKUP], 4096u * sizeof(float)+centers_.size()*sizeof(IgsFloat4)
                          +guard_.size()*sizeof(GuardView), false, err);
         if (!ok) return false;
@@ -1617,7 +1628,7 @@ private:
     VkDescriptorSet alt_set_ = VK_NULL_HANDLE;
     Buf bufs_[B_COUNT]{},second_[B_COUNT]{};
     VkDescriptorSet second_set_=VK_NULL_HANDLE,second_alt_=VK_NULL_HANDLE;
-    bool dual_=false;
+    bool dual_=false, compact_pair_=false;
     uint32_t dual_steps_=0;
     std::string device_name_;
     uint32_t subgroup_size_ = 0;

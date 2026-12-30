@@ -6,6 +6,12 @@
 #define K_FORWARD_WAVE
 #define K_SORT_WARP
 #endif
+#ifdef K_COMPACT_A
+#define K_BANK_REDUCE
+#endif
+#ifdef K_COMPACT_B
+#define K_GROUP_ADAM
+#endif
 #ifdef K_GROUP_PROJECT
 #define K_SH_PROJECT
 #define IGS_GROUP_SH
@@ -247,7 +253,11 @@ layout(std430, set = 0, binding = 7) buffer SlotBuf { uint gaussSlots[]; };
 #else
 layout(std430, set = 0, binding = 8) buffer TileGradBuf { float tileGrads[]; };
 #endif
+#if defined(K_COMPACT_A) || defined(K_COMPACT_B)
+layout(std430, set = 0, binding = 9) buffer PairPlanes { uvec4 pairData[]; };
+#else
 layout(std430, set = 0, binding = 9) buffer PParamBuf { PParamGpu pparam[]; };
+#endif
 layout(std430, set = 0, binding = 10) readonly buffer LookupBuf { float radiusTable[]; };
 
 layout(push_constant) uniform Push {
@@ -1997,6 +2007,9 @@ PParamGpu read_eye(uint i) {
     return a;
 }
 #endif
+#if defined(K_COMPACT_A) || defined(K_COMPACT_B)
+#include "igs_pair_planes.glsl"
+#endif
 void finish_missing_eye(uint i) {
 #ifdef K_EYE_A
     gaussSlots[eyeStatus(i)]=eyeNone;
@@ -2004,6 +2017,12 @@ void finish_missing_eye(uint i) {
     if(first_eye(i)) {
         PParamGpu a=read_eye(i);
         if((pc.u2&4u)!=0u) pparam[i]=a;
+        apply_adam(i,a,pc.f3);
+    }
+#elif defined(K_COMPACT_B)
+    if(pairPresent(i)) {
+        PParamGpu a=loadPair(i);
+        dcA=a.dcolor.xyz;
         apply_adam(i,a,pc.f3);
     }
 #elif defined(K_REDUCE_ADAM)
@@ -2140,7 +2159,16 @@ void reduce_params() {
 #ifdef K_SH_ADAM
     dcB=local.dcolor.xyz;
 #endif
-#if defined(K_EYE_A)
+#if defined(K_COMPACT_A)
+    savePair(i,local,p.basis.xyz);
+    return;
+#elif defined(K_COMPACT_B)
+    PParamGpu pp;
+    if(!pairPresent(i)) {
+        pp=local;
+    } else {
+        pp=loadPair(i);
+#elif defined(K_EYE_A)
     save_eye(i,local);
     return;
 #elif defined(K_EYE_B)
@@ -2155,7 +2183,7 @@ void reduce_params() {
         pp = local;
     } else {
 #endif
-#ifndef K_EYE_A
+#if !defined(K_EYE_A) && !defined(K_COMPACT_A)
 #ifdef K_SH_ADAM
         dcA=pp.dcolor.xyz;
 #endif
@@ -2171,7 +2199,9 @@ void reduce_params() {
         pp.misc.w = max(pp.misc.w, local.misc.w);
         pp.flags.x += 1u;
     }
-#if defined(K_REDUCE_ADAM)
+#if defined(K_COMPACT_B)
+    apply_adam(i,pp,pc.f3);
+#elif defined(K_REDUCE_ADAM)
     if ((pc.u2&4u)!=0u) pparam[i]=pp; // one-step numerical diagnostics
     apply_adam(i,pp,pc.f3);
 #else
@@ -2180,12 +2210,14 @@ void reduce_params() {
 #endif
 }
 
+#ifdef K_ADAM
 void adam() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= pc.u0) return;
     if (pparam[i].flags.y != pc.u1 || pparam[i].flags.x == 0u) return;
     apply_adam(i,pparam[i],pc.f0);
 }
+#endif
 void apply_adam(uint i,PParamGpu pp,float decay) {
     GaussGpu g=load_gauss(i);
     // Four padding lanes store the tail average of activated axes and alpha.

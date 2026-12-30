@@ -1965,6 +1965,9 @@ void Execute(void *,void *ptr) {
         return fail("_VKELL requires _ANISO and no CPU_FORCE");
     const int shStart=knob("_HS",99,35);
     const bool grouped=j.name.find("_GROUP")!=std::string::npos;
+    const bool compactPair=j.name.find("_GPU05")!=std::string::npos;
+    if(compactPair && (!grouped || solo || !mergeVk || !residentVk))
+        return fail("GPU05 requires paired resident GROUP SH3 MERGE");
     if(grouped && (!vkShape||desiredSH!=3))return fail("GROUP needs VKELL SH3");
     if(shStart<0) return fail("Invalid SH activation percentage");
     if(vkShape && desiredSH>1 && (!gpuDensity || !bankVk || eyes || externalMoments ||
@@ -2361,6 +2364,7 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetAtom(atomVk);
         vkTrainer->SetMoment(momentVk);
         vkTrainer->SetBank(bankVk);
+        vkTrainer->SetCompactPair(compactPair);
         vkTrainer->SetDual(dualGpu);
         // token is one-based. Match CPU k*100 >= pairSteps*percent.
         vkTrainer->SetHigher(desiredSH,1u+(pairSteps*shStart+99)/100,
@@ -2986,6 +2990,7 @@ void Execute(void *,void *ptr) {
      <<"\",\"engine\":\""<<JsonEscapeCommon(engineName)<<"\",\"gpu\":\""<<JsonEscapeCommon(gpu)
      <<"\",\"numPosedViews\":"<<n<<",\"landmarks\":"<<points.size()<<",\"numSplats\":"<<splats.size()
      <<",\"steps\":"<<step<<",\"viewPasses\":"<<step*(solo?1:2)
+     <<",\"gpuMemory\":"<<(compactPair?80:128)
      <<",\"gpuReduce\":"<<(privateGrad?4:unique?1:0)
      <<",\"gpuTile\":"<<tileCut
      <<",\"gpuPair\":"<<dualSteps
