@@ -433,6 +433,13 @@ void project() {
         float raw = dot(area, area);
         float det = raw + variance * (aa + bb) + (sampled?variance*variance:mip?0.01:0.09);
         if (!(det > 0.0) || isinf(det)) return;
+        if (mip) {
+            if (!(raw > 1e-20)) return;
+            scaleFrac = sqrt(raw / det);
+            alpha *= scaleFrac;
+            if (alpha < pc.alphaFloor) return;
+            alpha_scale = min(alpha_scale, radius_factor(alpha*radiusWeight));
+        }
         float h = 0.5 * (xx - yy);
         conic = vec4(vec3(yy, -ab, xx) * (1.0 / det),
                      sqrt(0.5 * (xx + yy) + sqrt(h * h + ab * ab)));
@@ -1583,6 +1590,15 @@ void reduce_params() {
             projection_rows(v, f, p.uvIa.xy, z, quat, r0, r1);
             vec3 a = r0 * scale, b = r1 * scale;
             vec3 moment = vec3(gs,gxy,gyy);
+            if (enabled(kMip)) {
+                // Effective opacity = alpha * sqrt(det(C)/det(C + 0.1 I)).
+                // Differentiate the determinant ratio before propagating M.
+                vec3 area = cross(a,b);
+                float invRaw = 1.0 / max(dot(area,area),1e-20);
+                vec3 unfilteredInv = vec3(dot(b,b),-dot(a,b),dot(a,a)) * invRaw;
+                moment += (ga * p.uvIa.w) * (unfilteredInv - p.conic.xyz);
+                ga *= p.geo.y;
+            }
             vec3 h0 = a * moment.x + b * moment.y;
             vec3 h1 = a * moment.y + b * moment.z;
             dlog = a * h0 + b * h1;

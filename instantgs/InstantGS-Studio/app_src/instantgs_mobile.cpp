@@ -1692,6 +1692,8 @@ void Execute(void *,void *ptr) {
     if (depths.size()<12) return fail("稀疏深度不足，请重新采集");
     Trainer model;
     model.live=live; model.solo=solo; model.cut=cut;
+    model.antialias=j.name.find("_MIP")!=std::string::npos;
+    if (model.antialias && !aniso && !pinhole) return fail("_MIP requires _ANISO or _PINHOLE");
     model.shape=aniso?Shape::AxisAligned:(pinhole?Shape::Pinhole:Shape::Isotropic);
     model.depthUnit=Med(depths);
     const bool wide=j.name.find("_WIDE")!=std::string::npos;
