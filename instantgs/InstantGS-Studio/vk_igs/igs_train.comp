@@ -922,6 +922,66 @@ void stage_splat(uint index,uint lane) {
     batchBounds[lane]=proj[id].bbox;
 }
 #endif
+#ifdef K_FORWARD_DUO
+// One lane shades a vertical pair. Avoid a second load of the same
+// projection, retain the exact sorted order and separate forward masks.
+void pair_forward() {
+    uint tx=gl_WorkGroupID.x,ty=gl_WorkGroupID.y,tile=ty*pc.u2+tx;
+    uint count=tileMeta[kTilesMetaOverflow]==0u?tileMeta[tile]:0u;
+    uint off=tileMeta[kMaxTiles+tile];
+    uint lane=gl_SubgroupInvocationID;
+    int x=int(tx*8u+(lane&7u)),y=int(ty*8u+(lane>>3u));
+    if (enabled(kCheckpoint) && lane==0u && count>0u) {
+        uint n=(count+kChunk-1u)/kChunk;
+        uint first=atomicAdd(tileMeta[kJobs],n);
+        for (uint k=0;k<n;++k) tileMeta[kJobBase+first+k]=tile|(k<<11u);
+    }
+    if (x>=int(pc.u0) || y>=int(pc.u1)) return;
+    bool full=y+4<int(pc.u1);
+    vec3 c0=vec3(0.0),c1=vec3(0.0);
+    float t0=1.0,t1=full?1.0:0.0;
+    uint last0=0u,last1=0u;
+    uint addr=hitStart(tile,off)+lane;
+    for (uint base=0u;base<count && max(t0,t1)>=pc.transCut;base+=32u) {
+        if (enabled(kCheckpoint) && base>0u && (base&63u)==0u) {
+            uint cursor=chunkStart(tile,off,base/kChunk)+lane;
+            work[cursor]=vec4(c0,t0);
+            work[cursor+32u]=vec4(c1,t1);
+        }
+        uint bits0=0u,bits1=0u;
+        uint end=min(base+32u,count);
+        for(uint j=base;j<end;++j) {
+            if(max(t0,t1)<pc.transCut) break;
+            uint id=tileEntries[off+j]&0x1ffffu;
+            vec4 uv=proj[id].uvIa;
+            vec3 Q=proj[id].conic.xyz;
+            vec3 col=proj[id].rgbWide.xyz;
+            ivec4 b=proj[id].bbox;
+            vec2 d0=vec2(x,y)+.5-uv.xy;
+            vec2 d1=vec2(d0.x,float(y)+4.5-uv.y);
+            vec2 d=max(vec2(0.0),vec2(dot(d0,conic_apply(Q,d0)),dot(d1,conic_apply(Q,d1))));
+            vec2 a=uv.w*exp2(-0.7213475204444817*d);
+            bool inX=x>=b.x && x<b.y;
+            bool m0=inX && y>=b.z && y<b.w && a.x>=pc.alphaFloor && d.x<=10.0 && t0>=pc.transCut;
+            bool m1=inX && y+4>=b.z && y+4<b.w && a.y>=pc.alphaFloor && d.y<=10.0 && t1>=pc.transCut;
+            uint bit=1u<<(j-base);
+            bits0|=m0?bit:0u; bits1|=m1?bit:0u;
+            last0=m0?j+1u:last0;last1=m1?j+1u:last1;
+            a=vec2(m0?a.x:0.0,m1?a.y:0.0);
+            c0+=col*(a.x*t0);c1+=col*(a.y*t1);
+            t0*=1.0-a.x;t1*=1.0-a.y;
+        }
+        tileMeta[addr]=bits0;tileMeta[addr+32u]=bits1;
+        addr+=64u;
+    }
+    uint p=uint(y)*pc.u0+uint(x);
+    work[p]=vec4(c0,t0);work[kLast+p].x=float(last0);
+    if(full) {
+        p+=4u*pc.u0;
+        work[p]=vec4(c1,t1);work[kLast+p].x=float(last1);
+    }
+}
+#endif
 void raster_forward() {
     uint tileX = gl_WorkGroupID.x;
     uint tileY = gl_WorkGroupID.y;

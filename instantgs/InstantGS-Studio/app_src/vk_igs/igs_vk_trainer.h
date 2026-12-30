@@ -735,7 +735,7 @@ public:
                 pc = Push{}; pc.u0 = num_tiles; pc.u1 = tiles_x; pc.u2=order_; pc.u3=compact; Dispatch(order_?P_COOP:reg_?P_REG:rank_sort_?P_RANK:stream_flags_ & 512u ? P_WARP:P_SORT, num_tiles, 1u, 1u, pc);
                 pc = Push{}; pc.u0 = width; pc.u1 = width; pc.u2 = tiles_x; pc.u3 = tiles_y;
                 if(compact)pc.u3=compact;
-                const auto front=wave?(compact?P_JOINT:P_WAVE):compact?P_LIGHT:lean_==3u?((cache_mode_&1u)?P_FCM:P_FM):
+                const auto front=wave?(compact?P_JOINT:P_WAVE):compact?P_LIGHT:duo_?P_DUO:lean_==3u?((cache_mode_&1u)?P_FCM:P_FM):
                     (cache_mode_&1u)?P_FC:block_backward_?P_FB:P_FORWARD;
                 Dispatch(front, tiles_x, tiles_y, 1u, pc);
                 pc = Push{}; pc.u0 = width; pc.u1 = target_base;
@@ -1250,7 +1250,7 @@ private:
             { vk::kSpv_igs_train_bank_mark, vk::kSpv_igs_train_bank_mark_Bytes, "bank_mark" },
             { vk::kSpv_igs_train_bank_apply, vk::kSpv_igs_train_bank_apply_Bytes, "bank_apply" },
             { nullptr, 0u, "sort_reg" },
-            { nullptr, 0u, "forward_duo" },
+            { vk::kSpv_igs_train_forward_duo, vk::kSpv_igs_train_forward_duo_Bytes, "forward_duo" },
             { nullptr, 0u, "backward_dot" },
             { nullptr, 0u, "affine_ssim" },
             { nullptr, 0u, "affine_loss" },
