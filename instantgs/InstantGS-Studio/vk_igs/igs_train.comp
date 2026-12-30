@@ -2097,8 +2097,8 @@ void apply_adam(uint i,PParamGpu pp,float decay) {
     uint ls=(pc.u2>>3u)&63u, la=(pc.u2>>9u)&31u;
     if(lx>0u) rateXYZ=float(lx)*0.00001;
     if(enabled(kCool)) rateXYZ*=0.1+0.1*decay*decay;
-    float rateColor=0.010;
-    float rateRest=0.003;
+    float rateColor=enabled(kSlowRGB)?0.003:0.010;
+    float rateRest=enabled(kSlowRGB)?0.00095:0.003;
     if(lc>0u) {rateColor=float(lc)*0.0001;rateRest=rateColor*0.315;}
     if((pc.options&0x80000000u)!=0u) {
         // DC lives in RGB units. Retain higher-order plasticity in the tail.
