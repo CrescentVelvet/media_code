@@ -723,7 +723,9 @@ class A4WindowDataset:
             meta = self.scene_meta.get(str(path), {})
             for attempt in range(self.max_attempts):
                 total_attempts += 1
-                rng = np.random.default_rng(base_seed + 104729 * scene_try + attempt * 1000003)
+                # 种子只依赖 (base_seed, scene_idx, attempt)：scene_idx 回写进 descriptor 后
+                # 重载必须能复现同一窗口（若带 scene_try，重载从 0 起会抽到同场景另一个窗口）。
+                rng = np.random.default_rng(base_seed + 104729 * int(scene_idx) + attempt * 1000003)
                 try:
                     s = load_window_sample(path, src, self.cfg, rng, num_inputs=10,
                                            num_targets=num_targets, load_target_images=load_target_images,
