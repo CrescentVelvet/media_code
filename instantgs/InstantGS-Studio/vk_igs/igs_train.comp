@@ -730,6 +730,79 @@ uint emit_key(uint e,uint tile) {
     }
     return id|(pos<<17u);
 }
+#ifdef K_SORT_RANK
+// Exact two-level order: histogram high depth bits, then rank the full
+// 32-bit keys inside their bin. Unlike an atomic scatter alone this preserves
+// the ID tie-break independent of subgroup scheduling. Uniformly fall back
+// on the network when a single bin is very dense.
+shared uint rankBins[1024], rankGroups[32], rankOverflow;
+#ifdef K_SORT_COOP
+shared uint depthLow,depthHigh;
+#endif
+bool rank_sort(uint tile,uint off,uint count,uint tid) {
+    uint lane=tid&31u;
+    uint bins=count<=512u?256u:1024u;
+    uint shift=bins==256u?24u:22u;
+    uint origin=0u;
+#ifdef K_SORT_COOP
+    // Use a depth interval local to this tile to reduce long equal-bin
+    // runs. Integer power-of-two bins keep comparisons exact even for
+    // ties. The full packed key is used for the rank within each bin.
+    if((pc.u2&2u)!=0u) {
+        if(tid==0u) {depthLow=4095u;depthHigh=0u;}
+        barrier();
+        uint lo=4095u,hi=0u;
+        for(uint i=tid;i<count;i+=256u) {
+            uint z=tileEntries[off+i]>>20u;
+            lo=min(lo,z);hi=max(hi,z);
+        }
+        lo=subgroupMin(lo);hi=subgroupMax(hi);
+        if(lane==0u){atomicMin(depthLow,lo);atomicMax(depthHigh,hi);}
+        barrier();
+        origin=depthLow<<20u;
+        uint top=depthHigh-depthLow;
+        shift=uint(max(20,21+findMSB(top)-(bins==256u?8:10)));
+    }
+#endif
+    if (tid==0u) rankOverflow=0u;
+    for (uint k=tid;k<bins;k+=256u) rankBins[k]=0u;
+    barrier();
+    for (uint i=tid;i<count;i+=256u)
+        atomicAdd(rankBins[(tileEntries[off+i]-origin)>>shift],1u);
+    barrier();
+    for (uint k=tid;k<bins;k+=256u) {
+        uint n=rankBins[k];
+        if (n>96u) atomicOr(rankOverflow,1u);
+        uint sum=subgroupExclusiveAdd(n);
+        rankBins[k]=sum;
+        if (lane==31u) rankGroups[k>>5u]=sum+n;
+    }
+    barrier();
+    if (rankOverflow!=0u) return false;
+    if (tid<32u) {
+        uint x=tid<bins/32u?rankGroups[tid]:0u;
+        rankGroups[tid]=subgroupExclusiveAdd(x);
+    }
+    barrier();
+    for (uint k=tid;k<bins;k+=256u) rankBins[k]+=rankGroups[k>>5u];
+    barrier();
+    for (uint i=tid;i<count;i+=256u) {
+        uint e=tileEntries[off+i];
+        uint pos=atomicAdd(rankBins[(e-origin)>>shift],1u);
+        s_keys[pos]=e;
+    }
+    barrier();
+    for (uint i=tid;i<count;i+=256u) {
+        uint e=s_keys[i], bin=(e-origin)>>shift;
+        uint left=bin>0u?rankBins[bin-1u]:0u;
+        uint right=rankBins[bin];
+        uint dst=left;
+        for (uint j=left;j<right;++j) dst+=uint(s_keys[j]<e);
+        tileEntries[off+dst]=emit_key(e,tile);
+    }
+    return true;
+}
+#endif
 #endif
 void sort_tiles() {
     uint tile = pc.u3!=0u?tileMeta[kJobBase+gl_WorkGroupID.x]:gl_WorkGroupID.x;
@@ -749,6 +822,15 @@ void sort_tiles() {
         }
         return;
     }
+#ifdef K_SORT_RANK
+#ifdef K_SORT_COOP
+    if ((pc.u2&1u)!=0u && count<=128u) {
+        if(gl_SubgroupID==0u) network128(off,count,tile,tid);
+        return;
+    }
+#endif
+    if (count>(enabled(4096u)?256u:64u) && count<=kSortMax && rank_sort(tile,off,count,tid)) return;
+#endif
     uint kpow=1u<<uint(findMSB(count-1u)+1);
     if (count>kSortMax) {
         dense_sort(off,count,kpow,tid);

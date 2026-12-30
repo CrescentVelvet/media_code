@@ -1981,6 +1981,7 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetGeometry(aniso,rotate,cut,model.antialias,cullVk,fastVk);
         vkTrainer->SetStream(occVk,sparseVk,traceVk,warpVk,blockVk,cacheVk);
         vkTrainer->SetFusion(fuseVk,mergeVk,leanVk);
+        vkTrainer->SetRankSort(rankVk,pickVk);
         vkTrainer->SetMoment(momentVk);
         vkTrainer->SetVariants(regVk,duoVk,dotVk);
         vkTrainer->SetOrder(order);

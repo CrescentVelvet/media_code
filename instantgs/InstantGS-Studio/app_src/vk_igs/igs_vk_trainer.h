@@ -1226,7 +1226,7 @@ private:
             { vk::kSpv_igs_train_loss_fused, vk::kSpv_igs_train_loss_fused_Bytes, "loss_fused" },
             { vk::kSpv_igs_train_reduce_adam, vk::kSpv_igs_train_reduce_adam_Bytes, "reduce_adam" },
             { vk::kSpv_igs_train_backward_lean, vk::kSpv_igs_train_backward_lean_Bytes, "backward_lean" },
-            { nullptr, 0u, "sort_rank" },
+            { vk::kSpv_igs_train_sort_rank, vk::kSpv_igs_train_sort_rank_Bytes, "sort_rank" },
             { vk::kSpv_igs_train_forward_mask, vk::kSpv_igs_train_forward_mask_Bytes, "forward_mask" },
             { vk::kSpv_igs_train_forward_cache_mask, vk::kSpv_igs_train_forward_cache_mask_Bytes, "forward_cache_mask" },
             { vk::kSpv_igs_train_backward_mask, vk::kSpv_igs_train_backward_mask_Bytes, "backward_mask" },
