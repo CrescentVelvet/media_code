@@ -18,8 +18,9 @@ if [ "${1:-}" = worker ]; then
         ref="A5=${A7_A5:-}"
         [ -z "${A7_BEST_SH0:-}" ] || ref="SH0=$A7_BEST_SH0"
         eval_args=(--ckpt "$ref" --ckpt "A7=$A7_RESUME" --strict --save-visuals
-                   --hs-policy "$snap/hs-policy.json" --hs-mask-index "$A7_HS_INDEX" --ue-windows "$A7_UE_WINDOWS"
+                   --hs-mask-index "$A7_HS_INDEX" --ue-windows "$A7_UE_WINDOWS"
                    --out "$A7_OUT/eval")
+        [ ! -f "$snap/hs-policy.json" ] || eval_args+=(--hs-policy "$snap/hs-policy.json")
         [ "$A7_MODE" = eval-dev ] || eval_args+=(--hisi-root "$A7_HISI" --roi-json "$A7_ROI")
         exec "$E6_2_PY" "$snap/165_eval_a7.py" "${common[@]}" "${eval_args[@]}"
     fi
@@ -75,10 +76,15 @@ files=(11_known_camera_two_expert 12_register_known_camera_model 12d_register_de
        163_train_a7 164_prepare_a7_data 165_eval_a7 166_decide_a7)
 for f in "${files[@]}"; do cp "$fs/$f.py" "$snap/" || die "缺快照依赖 $f"; done
 if [ "$A7_MODE" = data ]; then
+    case "${A7_AVAILABLE_DATA:-1}" in
+        1) policy=() ;;
+        0) policy=(--historical-911) ;;
+        *) die "A7_AVAILABLE_DATA 仅允许 0 或 1" ;;
+    esac
     if [ "${A7_DRY_RUN:-0}" = 1 ]; then echo "✅ $snap (dry run)"; exit 0; fi
     "$E6_2_PY" "$snap/158_patch_a6_repo.py" --prepare-copy "$E6_2_REPO_2X" "$A7_OUT/repo" --require-vgg || exit 1
     "$E6_2_PY" "$snap/158_patch_a6_repo.py" --repo "$A7_OUT/repo" || exit 1
-    exec "$E6_2_PY" "$snap/164_prepare_a7_data.py" --out-dir "$A7_OUT/data" \
+    exec "$E6_2_PY" "$snap/164_prepare_a7_data.py" "${policy[@]}" --out-dir "$A7_OUT/data" \
         --dl-zip-root "${A7_DL_ZIP_ROOT:-$SHARE_ROOT/dl3dv/DL3DV-ALL-2K}" --loader-repo "$A7_OUT/repo" \
         --a4-manifest "${A7_A4_MANIFEST:-$E6_2_BASE/a4_data/a4_manifest.json}" \
         --a2-list "${A7_A2_LIST:-$E6_2_BASE/lists/train_mix_e6_2A.txt}" \
@@ -97,7 +103,7 @@ case "$A7_MODE" in
     unlock) cp "${A7_LIMITS:?}" "$snap/limits.json" || exit 1
         [ -s "${A7_DECISION:?}" ] || die "缺 166 决策" ;;
     eval|eval-dev)
-        cp "${A7_HS_POLICY:?}" "$snap/hs-policy.json" || exit 1
+        if [ -n "${A7_HS_POLICY:-}" ]; then cp "$A7_HS_POLICY" "$snap/hs-policy.json" || exit 1; fi
         : "${A7_HS_INDEX:?}" "${A7_UE_WINDOWS:?}"
         [ -s "${A7_BEST_SH0:-$A7_A5}" ] || die "缺 A7_A5 或 A7_BEST_SH0"
         if [ "$A7_MODE" = eval ]; then : "${A7_HISI:?}" "${A7_ROI:?}"; fi ;;
@@ -112,7 +118,12 @@ PYTHONPATH="$snap" "$E6_2_PY" - "$snap" <<'PY' || exit 1
 import importlib,json,sys
 from pathlib import Path
 s=Path(sys.argv[1])
-importlib.import_module("164_prepare_a7_data").verify(json.loads((s/"manifest.json").read_text()),(s/"train.txt").read_text().splitlines())
+import os
+prep = importlib.import_module("164_prepare_a7_data")
+manifest = json.loads((s/"manifest.json").read_text())
+prep.verify(manifest,(s/"train.txt").read_text().splitlines())
+if os.environ["A7_MODE"].startswith("eval") and not prep.available_policy(manifest) and not (s/"hs-policy.json").is_file():
+    sys.exit("历史 911 对照需要 A7_HS_POLICY")
 PY
 sbatch --parsable --job-name="e6_2_a7_$A7_MODE" --partition="$SLURM_PARTITION" \
     --nodes=1 --ntasks-per-node="$A7_NPROC" --cpus-per-task=12 --gres="gpu:h100:$A7_NPROC" \

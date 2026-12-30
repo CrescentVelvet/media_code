@@ -18,6 +18,20 @@ from a7_probe import write
 from a7_state import FORMAT, check_integrity
 
 ev = private_module("160_eval_a6")
+prep = private_module("164_prepare_a7_data")
+# 160 dispatches both HS denominators and ScanNet++ dual reporting through
+# this hook. Only this private copy reads the A7 policy and integrity digest.
+ev.available_policy = prep.available_policy
+apply_support = ev.apply_hs_support
+
+
+def checked_support(rec, gt):
+    apply_support(rec, gt)
+    for region in evidence.REGIONS:
+        require(rec[region+"_pixels"]==gt[region]["target_valid_pixels"], "HS pixel denominator changed")
+
+
+ev.apply_hs_support = checked_support
 legacy = ev.M145.load_ckpt_model
 self704 = ev.evaluate_hisilicon_a6
 expansion = ev._gaussian_expansion
@@ -136,13 +150,17 @@ def main():
     p.add_argument("--ckpt", action="append", default=[])
     a, rest = p.parse_known_args()
     policy = None
+    manifest = json.loads(a.manifest.read_text(encoding="utf8"))
+    available = prep.available_policy(manifest)
     for k in ("manifest","hs_mask_index","roi_json"):
         if getattr(a,k):
             rest.extend(["--"+k.replace("_","-"),str(getattr(a,k).resolve())])
     roi = digest([ev.CASE25_RECTS,sha(a.roi_json) if a.roi_json else None])
     if a.hs_policy or a.register_hs:
         index = json.loads(a.hs_mask_index.read_text())
-        audit = ev.audit_region_masks(json.loads(a.manifest.read_text()),mask_index=index)
+        audit = ev.audit_region_masks(manifest,mask_index=index)
+        if available:
+            require(audit["available_eligible"],"不在 A6 已确认的 HS 缺标范围内")
         policy = evidence.hs_contract(audit,sha(a.hs_mask_index))
         if a.register_hs:
             require(not a.out.exists(),"HS registration already exists")
@@ -152,7 +170,8 @@ def main():
         require(signed["contract"]==policy and signed["reviewer"].strip() and signed["basis"].strip(),
                 "HS registration drift or not reviewed")
         policy["approval"] = sha(a.hs_policy)
-        evidence.install_hs(ev,policy)
+        if not available:
+            evidence.install_hs(ev,policy)
     for item in a.ckpt:
         require(re.fullmatch(r"[A-Za-z0-9_-]+", item.partition("=")[0]), "无效模型标签")
         rest.extend(["--ckpt", item])
@@ -176,7 +195,16 @@ def main():
     if not path.exists():
         return rc
     report = json.loads(path.read_text(encoding="utf8"))
-    report.update(format="E6-2-A7-eval-v1", versions=versions, cfg_sha256=sha(cfg))
+    report.update(format="E6-2-A7-eval-v1", versions=versions, cfg_sha256=sha(cfg),
+                  data_policy=manifest["integrity_policy"],scan_diagnostic=manifest.get("scan_diagnostic",[]))
+    if available and "hypersim" in report["domains"] and not rc:
+        audit = json.loads((out/"region_mask_audit.json").read_text())
+        require(audit["available_eligible"], "HS GT support")
+        measured = evidence.hs_contract(audit,sha(a.hs_mask_index))
+        if policy:
+            require(dict(measured,approval=policy["approval"])==policy, "HS registration drift")
+        else:
+            policy = dict(measured,approval=prep.AVAILABLE)
     if "hisilicon" in report["domains"] and not rc:
         by_label = {k: json.loads((out/f"{k}_hisi.json").read_text(encoding="utf8"))["heldout82_768"]
                     for k in report["ckpts"]}

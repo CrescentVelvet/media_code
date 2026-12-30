@@ -2,6 +2,7 @@
 """只输出 SH1 候选决策。复核自 5K 起每个连续 5K 的同窗原始 summary 和人工盲评。"""
 import argparse
 import json
+import importlib
 import math
 import numpy as np
 from a6_step_sampler import DEFAULT_WEIGHTS
@@ -45,7 +46,8 @@ def point(doc):
     return version["step"], signature
 
 
-RULE = "A7-sh0-v2"
+RULE = "A7-sh0-v3"
+prep = importlib.import_module("164_prepare_a7_data")
 THRESHOLDS = dict(psnr=.10,lpips=.005,mae_factor=1.05,coverage=.01,
                   saturation=.95,ed_min=.5,ed_drop=.05,clipping=.25)
 ACTIONS = dict(INSUFFICIENT_EVIDENCE="补测缺项并重新生成同窗证据",
@@ -157,7 +159,26 @@ def validate_units(d):
             and regions["index"]==d["hs_mask_index_sha256"] and v["calibrated"]
             and v["manifest"]==d["manifest_sha256"] and d["roi"] and "blind_key.json" in d["blind"],
             "protocol/approval/blind evidence")
-    require(not d["domains"]["scannetpp"]["plan"].get("pose_review"),"unresolved pose")
+    scan = d["domains"]["scannetpp"]
+    plan = scan["plan"]
+    diagnostic = plan.get("diagnostic_only")
+    poses = plan.get("pose_review",{})
+    require(d["data_policy"] in (prep.POLICY,prep.AVAILABLE), "missing A7 data policy")
+    if diagnostic:
+        require(d["data_policy"]==prep.AVAILABLE and d["scan_diagnostic"]==[diagnostic]
+                and set(poses)=={diagnostic} and poses[diagnostic].get("review_required"),
+                "unapproved scan diagnostic")
+        clean = scan["clean_49"]["paired"]["A7-A5"]
+        require(clean["n_common"]==clean["n_ref"]==clean["n_cur"]==98 and
+                all(info["n"]==98 for info in clean.values() if isinstance(info,dict)),
+                "incomplete clean 49x2")
+        units = d["units"]["scannetpp"]
+        scenes = {key.rsplit(":",1)[0] for key in units}
+        require(len(scenes)==50 and diagnostic in scenes and
+                all(units[p+":"+wk]["window"]["window_kind"]==wk for p in scenes for wk in ("short","long")),
+                "scan short/long pairing")
+    else:
+        require(not poses and not d["scan_diagnostic"],"unresolved pose")
     for dom,n in COUNTS.items():
         rows = d["units"][dom]
         require(len(rows)==n,dom+" pair count")
@@ -174,7 +195,7 @@ def validate_units(d):
             if dom=="hypersim":
                 require(regions["rows"][key]["targets"]==w["target_indices"],"HS window mismatch")
     return digest([{dom:{k:u["window"] for k,u in rows.items()} for dom,rows in d["units"].items()},
-                   regions,d["roi"],v["calibrated"]])
+                   regions,d["roi"],v["calibrated"],d["data_policy"],d["scan_diagnostic"]])
 
 
 def review_ok(record,doc,ref):
@@ -260,6 +281,7 @@ def _decide(docs, review):
         status = "READY_FOR_SH1"
     ref = None if safe is None else dict(step=points[safe][0],sha256=ids[safe],reason="safe / self PSNR / LPIPS / earliest")
     return outcome(status,sorted(set(rollback+abnormal+moving+problems)),step=last,sha256=ids[-1],
+                  data_policy=docs[-1]["data_policy"],scan_diagnostic=docs[-1]["scan_diagnostic"],
                   rollback=ref,changes=changes,health=[list(h) for h in health_rows[-3:]],
                   baseline=[paired(refs[i],scores[i]) for i in indices],
                   safe_pair=paired(scores[safe],scores[-1]) if safe is not None else None,
@@ -280,7 +302,7 @@ def merge_hisi(doc, local):
             and all(local["ckpts"][k]["sha256"] == doc["ckpts"][k]["sha256"] for k in doc["ckpts"]),
             "本地实拍与开发档不配对")
     for key in ("format","strict","status","issues","split","reference_label","metrics_weighted",
-                "background","quantization","cfg_sha256","versions","lpips","manifest_sha256"):
+                "background","quantization","cfg_sha256","versions","lpips","manifest_sha256","data_policy","scan_diagnostic"):
         require(local[key] == doc[key], "实拍评测不匹配 "+key)
     return dict(doc, units={**doc["units"],**local["units"]},blind=local["blind"],roi=local["roi"],
                 domains={**doc["domains"], **local["domains"]}, heldout82_768=local["heldout82_768"])
@@ -290,6 +312,10 @@ def bind_archive(doc):
     """The cluster's full checkpoint, not a user-supplied log aggregate, owns these fields."""
     import torch
     from a7_state import check_integrity
+    if doc["data_policy"]==prep.AVAILABLE:
+        manifest = read(doc["manifest"])
+        require(sha(doc["manifest"])==doc["manifest_sha256"] and prep.available_policy(manifest)
+                and manifest["scan_diagnostic"]==doc["scan_diagnostic"], "available manifest mismatch")
     ref = doc["ckpts"]["A7"]
     path = Path(ref["path"])
     require(sha(path)==ref["sha256"], "training checkpoint SHA mismatch")
@@ -365,7 +391,7 @@ def main():
     p.add_argument("--review", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--a2",type=Path,help="无安全历史时对照同窗 A5/A2 几何")
-    p.add_argument("--hisi", nargs="+", type=Path, default=[], help="可选的三份独立海思 summary，顺序同开发档")
+    p.add_argument("--hisi", nargs="+", type=Path, default=[], help="各档对应的独立海思 summary，顺序同开发档")
     a = p.parse_args()
     try:
         root = a.out.resolve().parent
@@ -383,7 +409,7 @@ def main():
             lines.append("|"+key+"|"+"|".join(f"{x:.6g}" for x in values)+"|"+
                          str(result["changes"][-1][key]["ci95"])+"|")
     lines += ["","~~~json",json.dumps({k:result.get(k) for k in
-              ("rule","rollback","thresholds","evidence","summaries","a2_geometry","health")},ensure_ascii=False,indent=2),"~~~"]
+              ("rule","data_policy","scan_diagnostic","rollback","thresholds","evidence","summaries","a2_geometry","health")},ensure_ascii=False,indent=2),"~~~"]
     a.out.with_suffix(".md").write_text("\n".join(lines)+"\n",encoding="utf8")
     print(result["status"],result["action"])
     if result["status"]=="INSUFFICIENT_EVIDENCE":

@@ -128,6 +128,7 @@ def fake_report(step):
     return dict(format="E6-2-A7-eval-v1",status="ok",issues=[],strict=True,reference_label="A5",
                 ckpts=dict(A5=dict(sha256=decision.A5),A7=dict(sha256=str(step))),
                 metrics_weighted=False,background="white",split="dev",domains=domains,
+                data_policy=decision.prep.POLICY,scan_diagnostic=[],
                 manifest_sha256="x",hs_mask_index_sha256="y",ue_windows_sha256="z",cfg_sha256="q",
                 lpips=dict(state_sha256="lp"),quantization="uint8_round",
                 versions=dict(A7=dict(step=step,phase="SH0",activation=m.ACTIVATION,run="x",
@@ -336,6 +337,70 @@ class Local(unittest.TestCase):
             row = sw.advance(run,net,pair)
             sw.restart_check(run,FullFixture,"cpu",train.load(root/"T3"),pair,row)
 
+    def test_available_data(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        suite = importlib.import_module("159_check_a6")
+        prep = decision.prep
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            fx = suite._make_157_fixture(root)
+            repo = suite._fresh_repo(root)
+            suite._run_patch(repo).check_returncode()
+            a = SimpleNamespace(**{k:fx[k] for k in ("a4_manifest","a2_list","wild_raw_root","scan_root")},
+                                loader_repo=repo,out_dir=root/"audit",available_data=True)
+            counts = dict(fx["counts"],wildrgbd=(4,3),scannetpp=(2,1,1),gobjaverse=(2,),
+                          ue=(2,3,5),dl3dv=(3,1,1))
+            cats = dict(fx["wild_counts"],cake=2)
+            wild = fx["paths"]["wild_train"][0].parent.parent
+            bad = suite._write_scene(root/"jump/scene.json","jump",30,True,
+                                     rgb_wh=(1024,768),depth_shape=(192,256))
+            removed = {
+                root/"lists/w_train.txt":suite._write_scene(wild/"unlisted/scene.json","unlisted",16,True),
+                root/"lists/go.txt":suite._write_scene(root/"go/scene.json","short",12,True),
+                fx["lists"]["ue_train"]:suite._write_scene(root/"ue/scene.json","few",12,True,identity="trainee"),
+                a.a2_list:suite._write_scene(root/"dl3dv/short/scene.json","dl_short",10,False),
+                a.scan_root/"lists/train.txt":bad,
+            }
+            for lst,path in removed.items():
+                with lst.open("a") as f:
+                    print(path,file=f)
+            val = Path((a.scan_root/"lists/val.txt").read_text().strip())
+            for path in [bad,*(root/"scenes").rglob("*.json")]:
+                obj=decision.read(path)
+                for i,frame in enumerate(obj["frames"]):
+                    frame["w2c"][0][3]=.05*i
+                if path in (bad,val):
+                    obj["frames"][12]["w2c"][0][3]=100
+                if path==val:
+                    obj["scene_name"]="d755b3d9d8"
+                probe.write(path,obj)
+            with patch.object(prep,"A4_SHA",m.sha(a.a4_manifest)), patch.object(sys,"path",sys.path.copy()):
+                prep.prepare(a,counts,cats,1)
+                man = decision.read(a.out_dir/"a7_manifest.json")
+                listing = (a.out_dir/"lists/train_a7.txt").read_text().splitlines()
+                self.assertEqual(len(listing),10)
+                self.assertEqual(man["target_weights"],decision.DEFAULT_WEIGHTS)
+                self.assertEqual(man["scan_diagnostic"],[str(val)])
+                self.assertEqual({e["path"] for e in man["quarantine"]},set(map(str,removed.values())))
+                self.assertEqual(len((a.out_dir/"loader.jsonl").read_text().splitlines()),10)
+                self.assertTrue(prep.available_policy(man))
+                prep.verify(man,listing,counts,cats)
+                from collections import Counter
+                cfg = OmegaConf.load(m.CONFIG)
+                cfg.data.a6_manifest = str(a.out_dir/"a7_manifest.json")
+                sampler = train.A6StepSampler(SimpleNamespace(data_path=listing),cfg,8,0)
+                draws = list(sampler.iter_records(0,200))
+                self.assertEqual(Counter(r["source"] for r in draws),
+                                 {k:round(1600*w) for k,w in decision.DEFAULT_WEIGHTS.items()})
+                wild_draws = Counter(Path(listing[r["scene_idx"]]).parent.parent.name
+                                     for r in draws if r["source"]=="wildrgbd")
+                self.assertEqual(sorted(wild_draws.values()),[26,27,27])
+                man["quarantine"].pop()
+                man["integrity_sha256"]=prep.data.digest(man)
+                with self.assertRaises(ValueError):
+                    prep.verify(man,listing,counts,cats)
+
     def test_wild(self):
         data = importlib.import_module("164_prepare_a7_data")
         for cat,n in (("cake",252),("cellphone",68),("razor",533)):
@@ -536,6 +601,12 @@ class Local(unittest.TestCase):
             hs_contract(dict(scenes=rows),"sha")
 
     def test_registered_hs_cli(self):
+        self._hs_cli(False)
+
+    def test_available_hs_cli(self):
+        self._hs_cli(True)
+
+    def _hs_cli(self,available):
         # Run 165 -> 160 main, real flattening, pairing, JSONL, coverage and summary.
         # Only raw GT audit and network inference are substituted.
         from unittest.mock import patch
@@ -544,7 +615,8 @@ class Local(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             manifest,index,policy = (root/k for k in ("manifest","index","policy"))
-            scenes = [str(root/f"{i}.json") for i in range(75)]
+            keys = ["ai_003_010__cam_00","ai_003_010__cam_01","ai_016_001__cam_01","ai_038_009__cam_01"]
+            scenes = [str(root/f"{k}.json") for k in keys+list(range(4,75))]
             ids = list(range(10,20))
             audit = []
             for i,p in enumerate(scenes):
@@ -556,14 +628,24 @@ class Local(unittest.TestCase):
                                     reason="empty_sequence" if i<3 else "no_fixed_label",
                                     target_pixels=[dict(frame=j) for j in ids])
                 audit.append(row)
-            probe.write(manifest,dict(status="ok",validations=dict(hypersim_val=scenes),
-                                      source_scene_lists=dict(hypersim=["other"])))
+            info = dict(status="ok",experiment="E6-2-A7",a4_sha256=mod.prep.A4_SHA,
+                        integrity_policy=mod.prep.AVAILABLE if available else mod.prep.POLICY,validations=dict(hypersim_val=scenes),
+                        source_scene_lists=dict(hypersim=["other"]))
+            probe.write(manifest,dict(info,integrity_sha256=mod.prep.data.digest(info)))
             probe.write(index,dict(scenes=dict.fromkeys(scenes)))
             args = ["165","--manifest",str(manifest),"--hs-mask-index",str(index)]
-            ev.audit_region_masks=lambda *a,**kw:dict(scenes=audit)
-            with patch.object(sys,"argv",args+["--register-hs","--out",str(policy)]):
-                self.assertEqual(mod.main(),0)
-            probe.write(policy,dict(decision.read(policy),reviewer="test",basis="fixture"))
+            def masks(manifest,out=None,**kwargs):
+                rep = dict(scenes=audit,available_eligible=ev.available_hs(audit),
+                           planned_by_metric=ev.hs_denominators(audit))
+                if out:
+                    probe.write(out,rep)
+                return rep
+            ev.audit_region_masks=masks
+            if not available:
+                with patch.object(sys,"argv",args+["--register-hs","--out",str(policy)]):
+                    self.assertEqual(mod.main(),0)
+                probe.write(policy,dict(decision.read(policy),reviewer="test",basis="fixture"))
+                args+=["--hs-policy",str(policy)]
 
             def scene(model,label,path,*args,**kw):
                 r = dict.fromkeys(ev.HYPER_METRICS,.1)
@@ -573,7 +655,7 @@ class Local(unittest.TestCase):
                 r["visible_contribution"]["regions"]={}
                 r["gaussian_expansion"] = {k[2:]:.1 for k in r if k.startswith("g_")}
                 for reg in ("wall","floor"):
-                    ok = audit[int(path.stem)][reg]["complete"]
+                    ok = audit[scenes.index(str(path))][reg]["complete"]
                     r["visible_contribution"]["regions"][reg]=dict.fromkeys(
                         ("frac_of_total","front_frac","large_radius_frac","off_plane_frac","in_tol_frac"),.1)
                     r["depth_region_masks"][reg]=dict(status="ok" if ok else "no_valid_pixels",
@@ -581,14 +663,18 @@ class Local(unittest.TestCase):
                 return r
             ev.evaluate_hypersim_a6=scene
             mod.load_model=lambda *a:(object(),{})
-            args+=["--out",str(root/"out"),"--hs-policy",str(policy),"--domains","hypersim",
-                   "--repo",str(root),"--strict","--ckpt","A5="+str(index),"--ckpt","A2="+str(policy)]
+            args+=["--out",str(root/"out"),"--domains","hypersim",
+                   "--repo",str(root),"--strict","--ckpt","A5="+str(index),"--ckpt","A2="+str(manifest)]
             with patch.object(sys,"argv",args),patch.object(ev.M144,"_ensure_imports"),patch.object(ev.M144,"_model_class"):
                 self.assertEqual(mod.main(),0)
             report = decision.read(root/"out/summary.json")
             decision.bind_files(root/"out/summary.json")
             self.assertEqual(report["regions"]["counts"],dict(wall=72,floor=71,both=71))
             self.assertEqual(len(report["units"]["hypersim"]),75)
+            if available:
+                self.assertEqual(report["regions"]["approval"],mod.prep.AVAILABLE)
+                self.assertEqual(report["domains"]["hypersim"]["gt_denominators"]["wall_mae_m"],72)
+                self.assertEqual(report["domains"]["hypersim"]["gt_denominators"]["floor_mae_m"],71)
             self.assertNotIn("floor_mae_m",report["units"]["hypersim"][scenes[3]]["scores"]["A2"])
 
     def test_calibration(self):
@@ -649,6 +735,28 @@ class Local(unittest.TestCase):
         docs = [fake_report(s) for s in range(5000,40001,5000)]
         vary(docs[-1],"dl3dv","heldout_psnr",23.)
         self.assertIn("40K",grade(docs,"CONTINUE_SH0")["action"])
+
+    def test_scan_diagnostic(self):
+        docs = [fake_report(s) for s in (5000,10000,15000)]
+        path = "scan/0"
+        for d in docs:
+            d.update(data_policy=decision.prep.AVAILABLE,scan_diagnostic=[path])
+            scan=d["domains"]["scannetpp"]
+            scan["plan"].update(diagnostic_only=path,pose_review={path:dict(review_required=True)})
+            scan["clean_49"]=dict(paired={"A7-A5":dict(n_common=98,n_ref=98,n_cur=98,floater=dict(n=98))})
+            rows=d["units"]["scannetpp"]
+            for i in range(100):
+                wk=("short","long")[i%2]
+                unit=rows.pop(str(i))
+                unit["window"]["window_kind"]=wk
+                rows[f"scan/{i//2}:{wk}"]=unit
+        self.assertEqual(decision.decide(docs,reviews(docs))["status"],"READY_FOR_SH1")
+        for mutate in [lambda d:d.update(scan_diagnostic=[]),
+                       lambda d:d["domains"]["scannetpp"]["plan"]["pose_review"].update(other={}),
+                       lambda d:d["domains"]["scannetpp"]["clean_49"]["paired"]["A7-A5"].update(n_common=97)]:
+            bad=copy.deepcopy(docs)
+            mutate(bad[-1])
+            self.assertEqual(decision.decide(bad,reviews(docs))["status"],"INSUFFICIENT_EVIDENCE")
 
     def test_reject_bad_evidence(self):
         docs = [fake_report(s) for s in (5000,10000,15000)]
@@ -726,7 +834,7 @@ class Local(unittest.TestCase):
             run.save(path)
             versions={}
             mod.load_model("A7",path,run.cfg,lambda cfg:Fixture(),"cpu",versions,run.identity["recipe"])
-            doc=dict(versions=versions,manifest_sha256="x",
+            doc=dict(versions=versions,manifest_sha256="x",data_policy=decision.prep.POLICY,
                      ckpts={k:dict(path=str(p),sha256=m.sha(p)) for k,p in (("A5",a5),("A7",path))})
             with patch.object(decision,"A5",m.sha(a5)):
                 decision.bind_archive(doc)

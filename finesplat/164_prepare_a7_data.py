@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""复用 157 的逐场景审计，单独锁定 A7 指定的历史 Wild 三类划分。"""
+"""默认沿用 A6 现有合格数据策略，保留历史 911 口径作为显式对照。"""
 import argparse
 import sys
+from contextlib import nullcontext
 from unittest.mock import patch
 import json
 from pathlib import Path
@@ -24,6 +25,7 @@ def historical(rows, cat, train, val):
 
 
 POLICY = "A7-historical-911-full-depth-pose-loader-v2"
+AVAILABLE = "A7-official-available-loader-v1"
 
 
 def adapter(rows, unlisted):
@@ -37,16 +39,29 @@ def adapter(rows, unlisted):
     return patch.object(data, "wild", SimpleNamespace(load_nvs_split=split, cat_split_file=wild.cat_split_file))
 
 
-def verify(m, rows):
-    require(m["experiment"] == "E6-2-A7" and m["integrity_policy"] == POLICY
-            and m["a4_sha256"] == A4_SHA and m["integrity_sha256"] == data.digest(m), "过期 A7 清单")
-    paths = [Path(x) for x in m["source_scene_lists"]["wildrgbd"]]
+def available_policy(m):
+    require(m["experiment"] == "E6-2-A7" and m["integrity_policy"] in (POLICY, AVAILABLE)
+            and m["a4_sha256"] == A4_SHA and m["status"] == "ok"
+            and m["integrity_sha256"] == data.digest(m), "过期 A7 清单")
+    return m["integrity_policy"] == AVAILABLE
+
+
+def verify(m, rows, counts=data.STRICT_COUNTS, wild_counts=data.WILD):
+    available = available_policy(m)
     extras = {}
-    with adapter(paths, extras):
-        check = dict(m, experiment="E6-2-A6", integrity_policy=data.POLICY)
+    paths = [Path(x) for x in m["source_scene_lists"]["wildrgbd"]]
+    with nullcontext() if available else adapter(paths, extras):
+        check = dict(m, experiment="E6-2-A6", integrity_policy=data.AVAILABLE if available else data.POLICY)
         check["integrity_sha256"] = data.digest(check)
-        data.verify(check, rows)
-    require(extras == m["wild_unlisted"], "历史 Wild 名单不一致")
+        data.verify(check, rows, counts, wild_counts)
+    if available:
+        require(set(m["wildrgbd_categories"]) == set(wild_counts) and
+                all(m["wildrgbd_categories"].values()), "Wild 必须保留三类")
+        excluded = {e["path"] for e in m["quarantine"]}
+        held = sum(m["validations"].values(), []) + sum(m["excluded_scene_lists"].values(), [])
+        require(excluded.isdisjoint(held), "隔离场景混入验证或测试")
+    else:
+        require(extras == m["wild_unlisted"], "历史 Wild 名单不一致")
     require(m["loader_counts"] == {k:len(v) for k,v in m["source_scene_lists"].items()}
             and sha(m["loader_report"]) == m["loader_sha256"], "真实 loader 审计不完整")
     for key, pool in m["source_scene_lists"].items():
@@ -95,32 +110,48 @@ def main():
     p = argparse.ArgumentParser()
     for name in ("a4-manifest","a2-list","wild-raw-root","scan-root","out-dir","dl-zip-root","loader-repo"):
         p.add_argument("--"+name, required=True, type=Path)
+    p.add_argument("--historical-911", action="store_true", help="仅用于复现原 A7 严格数据审计")
     a = p.parse_args()
+    a.available_data = not a.historical_911
+    prepare(a)
+
+
+def prepare(a, counts=data.STRICT_COUNTS, wild_counts=data.WILD, wild_val_per_cat=10):
     a.audit_frames, a.strict_a6 = 3, True
     require(sha(a.a4_manifest) == A4_SHA, "需要已审计的 A4 历史划分")
     require((a.loader_repo/".a6-isolated").is_file(), "需要 158 私有 loader")
-    source = json.loads(a.a4_manifest.read_text(encoding="utf8"))["sources"]["wildrgbd"]
-    rows = data.a4._read_list(Path(source["train_list"]))
+    require(not a.out_dir.exists() or not any(a.out_dir.iterdir()), "A7 需要新审计目录")
+    policy = AVAILABLE if a.available_data else POLICY
     extras = {}
+    context = nullcontext()
+    if not a.available_data:
+        source = json.loads(a.a4_manifest.read_text(encoding="utf8"))["sources"]["wildrgbd"]
+        context = adapter(data.a4._read_list(Path(source["train_list"])), extras)
     try:
-        with adapter(rows, extras):
-            data.prepare(a)
+        with context:
+            data.prepare(a, counts, wild_counts, wild_val_per_cat)
     finally:
         audit = a.out_dir/"integrity.json"
         if audit.exists():
             info = json.loads(audit.read_text())
-            info.update(policy=POLICY, wild_unlisted=extras,
-                        wild_official={k:data.WILD[k]-len(v) for k,v in extras.items()})
+            info.update(policy=policy, candidates={k:v[0] for k,v in counts.items()})
+            if extras:
+                info.update(wild_unlisted=extras,
+                            wild_official={k:data.WILD[k]-len(v) for k,v in extras.items()})
             write(audit,info)
     original = a.out_dir/"a6_manifest.json"
     candidate = a.out_dir/"candidate.json"
     original.rename(candidate)
     listing = a.out_dir/"lists/train_a6.txt"
     manifest = json.loads(candidate.read_text())
-    manifest.update(experiment="E6-2-A7", integrity_policy=POLICY, wild_unlisted=extras,
+    if extras:
+        manifest["wild_unlisted"] = extras
+    manifest.update(experiment="E6-2-A7", integrity_policy=policy,
                     **loader_audit(a,candidate,listing))
     manifest["integrity_sha256"] = data.digest(manifest)
-    verify(manifest, listing.read_text().splitlines())
+    verify(manifest, listing.read_text().splitlines(), counts, wild_counts)
+    print(f"✅ {policy} train={sum(manifest['loader_counts'].values())} "
+          f"quarantine={len(manifest.get('quarantine', []))} {manifest['loader_counts']}", flush=True)
     listing.rename(a.out_dir/"lists/train_a7.txt")
     write(a.out_dir/"a7_manifest.json", manifest)
 

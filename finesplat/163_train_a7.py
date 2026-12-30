@@ -217,13 +217,8 @@ def execute(a, cfg, device):
     sampler = A6StepSampler(ds, cfg, world, rank)
     manifest = sampler.manifest
     importlib.import_module("164_prepare_a7_data").verify(manifest,a.list.read_text().splitlines())
-    require(manifest["experiment"] == "E6-2-A7" and
-            len(manifest["source_scene_lists"]["scannetpp"]) == 856 and
-            len(manifest["validations"]["scannetpp_val"]) == 50 and
-            len(manifest["excluded_scene_lists"]["scannetpp_test"]) == 50 and
-            len(manifest["validations"]["wildrgbd_original"]) == 30 and
-            {k:len(v) for k,v in manifest["wildrgbd_categories"].items()} ==
-            {"cake":252,"cellphone":75,"razor":584}, "七源清单不符")
+    # 164 verifies all original candidate counts against accepted + quarantined.
+    # Never require the original candidate totals again on the filtered pools.
     ident = identity(cfg, a.repo)
     if a.device_report:
         ident["device"] = sha(a.device_report)
