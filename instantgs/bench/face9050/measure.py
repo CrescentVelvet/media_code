@@ -71,9 +71,14 @@ def main():
             out.mkdir(exist_ok=True)
             if not pc:
                 t, r = read(folder/'training.json'), read(folder/'record.json')
+                # Timed preset stops after a final prune outside the regular schedule.
+                timed = folder.name == 'Q480'
+                if timed and (t['requestedSteps'] != 480 or t['steps'] > 480 or t['stopMs'] != 8800):
+                    raise ValueError('Unexpected time budget')
                 if not (r['source'] == split['clip'] and r['cameras'] == 40 and t['shDegree'] == 3
                         and t['pairViews'] and t['viewPasses'] == 2*t['steps'] and t['gpuDensity']
-                        and t['densityControl'] and t['gpuEvents'] == 26 and t['vkTrainComplete']
+                        and t['densityControl'] and (timed or not t['earlyStop'])
+                        and t['gpuEvents'] == 26 + int(t['earlyStop']) and t['vkTrainComplete']
                         and t['vkSteps'] == t['steps'] and not t['vkTrainFallback'] and not t['vkTrainOverflow']):
                     raise ValueError(folder)
                 check_dump(folder.name, (root/'input.bin').read_bytes(), (folder/'input.bin').read_bytes())
@@ -86,13 +91,20 @@ def main():
                 np.testing.assert_allclose(scores['perViewPsnr'], read(folder/'scores.json')['perViewPsnr'], atol=1e-4)
             np.testing.assert_allclose(scores['heldPsnr'], np.mean([x['full'] for x in regions]), atol=1e-4)
             if pc:
+                cfg = read(folder/'config.json')
+                steps = 1000 if folder.name == 'PC1000' else 1600
+                side = 1008 if folder.name == 'PC1008' else 336
+                if (cfg['iterations'] != steps or cfg['resolution'] != side or cfg['eval']
+                        or cfg['batch_sizes'] != ([4, 2] if steps == 1000 else [8, 2])
+                        or len(read(folder/'upstream_cameras.json')) != 40):
+                    raise ValueError(f'PC training protocol mismatch: {folder}')
                 stats, = read(folder/'results.json').values()
                 if stats['gaussian_number'] != scores['points']:
                     raise ValueError('PC vertex count mismatch')
             keys = dict(case=case, run=folder.name)
             for row in regions:
                 per_view.append(dict(**keys, **{k: round(v, 7) for k, v in row.items()}))
-            values = dict(steps=(1000 if folder.name=='PC1000' else 1600) if pc else t['steps'],
+            values = dict(steps=steps if pc else t['steps'],
                           firstMs='' if pc or before else r['firstFrameMs'], pcTrainSec=round(stats['train_time_sec'], 4) if pc else '',
                           high='' if pc else t['steps']-t['lowSteps'], points=scores['points'],
                           detections='' if pc else t.get('faceViews', 0), detectMs='' if pc else t.get('faceMs', 0),
