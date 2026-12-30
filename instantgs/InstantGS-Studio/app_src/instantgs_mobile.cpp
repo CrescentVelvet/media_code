@@ -1927,10 +1927,13 @@ void Execute(void *,void *ptr) {
     const bool nearby=j.name.find("_SIBLING")!=std::string::npos;
     if(nearby && vkShape && !gpuDensity) return fail("Vulkan SIBLING requires GPUD");
     const bool row8=j.name.find("_ROW8")!=std::string::npos;
-    const bool unique=j.name.find("_UNIQUE")!=std::string::npos;
+    const bool privateGrad=j.name.find("_GPU04")!=std::string::npos;
+    const bool unique=privateGrad || j.name.find("_UNIQUE")!=std::string::npos;
+    if(privateGrad && (row8 || !warpVk || !aniso || !bankVk || !rankVk))
+        return fail("GPU04 requires banked WARP RANK anisotropic gradients without ROW8");
     if((row8 || unique) && (!atomVk||eyes||!fuseVk)) return fail("ROW8 and UNIQUE need ATOM FUSE without EYES");
     const uint32_t options=uint32_t(mass)|(uint32_t(narrow)<<1u)|(uint32_t(align)<<2u)|
-        (uint32_t(footprint)<<3u)|(uint32_t(nearby)<<4u)|(uint32_t(row8)<<5u)|(uint32_t(unique)<<6u);
+        (uint32_t(footprint)<<3u)|(uint32_t(nearby)<<4u)|(uint32_t(row8)<<5u)|(uint32_t(unique)<<6u)|(uint32_t(privateGrad)<<7u);
     const bool dotVk=j.name.find("_DOT")!=std::string::npos;
     const bool affineVk=j.name.find("_AFFINE")!=std::string::npos;
     const uint32_t sweepVk=j.name.find("_BAND")!=std::string::npos?1u:j.name.find("_SWEEP")!=std::string::npos?2u:0u;
@@ -2232,7 +2235,7 @@ void Execute(void *,void *ptr) {
     uint64_t vkAllocated=0; uint32_t vkPipelines=0;
     struct PhaseTrace {
         int steps=0,samples=0;
-        uint64_t counters[3]{},hist[6]{};
+        uint64_t counters[3]{},hist[7]{};
         double gpu=0, liveSum=0;
         double parts[14]{};
     };
@@ -2540,7 +2543,7 @@ void Execute(void *,void *ptr) {
                 if(imAxes)axesClamped+=vkTrainer->StreamCount(1);
                 if (traceVk) {
                     for(unsigned k=0;k<3;++k)a.counters[k]+=vkTrainer->StreamCount(k);
-                    for(unsigned k=0;k<6;++k)a.hist[k]+=vkTrainer->TileStat(k);
+                    for(unsigned k=0;k<7;++k)a.hist[k]+=vkTrainer->TileStat(k);
                 }
                 const auto &prof=vkTrainer->ProfileMs();
                 // Take the first pair of each homogeneous segment only.
@@ -2983,6 +2986,7 @@ void Execute(void *,void *ptr) {
      <<"\",\"engine\":\""<<JsonEscapeCommon(engineName)<<"\",\"gpu\":\""<<JsonEscapeCommon(gpu)
      <<"\",\"numPosedViews\":"<<n<<",\"landmarks\":"<<points.size()<<",\"numSplats\":"<<splats.size()
      <<",\"steps\":"<<step<<",\"viewPasses\":"<<step*(solo?1:2)
+     <<",\"gpuReduce\":"<<(privateGrad?4:unique?1:0)
      <<",\"gpuTile\":"<<tileCut
      <<",\"gpuPair\":"<<dualSteps
      <<",\"imPacked\":"<<(cacheLevel?"true":"false")
@@ -3157,6 +3161,7 @@ void Execute(void *,void *ptr) {
               <<",\"entries\":"<<a.counters[0]<<",\"backwards\":"<<a.counters[1]<<",\"writes\":"<<a.counters[2]
               <<",\"gpuMs\":"<<a.gpu<<",\"samples\":"<<a.samples;
             if(traceVk) {
+                r<<",\"privateWrites\":"<<a.hist[6];
                 r<<",\"tilesByLength\":[";
                 for(int k=0;k<6;++k)r<<(k?",":"")<<a.hist[k];
                 r<<"],\"pairStages\":[\"clear\",\"project\",\"count\",\"prefix\",\"fill\",\"sort\",\"forward\","

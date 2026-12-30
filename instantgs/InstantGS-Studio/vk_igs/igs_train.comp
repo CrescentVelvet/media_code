@@ -502,9 +502,12 @@ void project() {
         // with the 64-splat checkpoints. Reuse the scalar invVar lane for
         // an ellipsoid. A zero flag covers fully occluded or empty masks.
         uint occupancy=uint(o.geo.z)|(uint(o.basis.w)<<16u);
-        if((pc.options&64u)!=0u && bitCount(occupancy)==1) {
-            o.uvIa.z=-1.0;
-            gaussSlots[kMaxGauss+i]=0u;
+        uint degree=uint(bitCount(occupancy));
+        if((pc.options&64u)!=0u && degree>0u && degree<=((pc.options&128u)!=0u?4u:1u)) {
+            // Negative invVar encodes the number of exclusively owned slots.
+            // Only clear publication flags. Occluded entries never write a gradient.
+            o.uvIa.z=-float(degree);
+            for(uint k=0u;k<degree;++k)gaussSlots[(1u+k)*kMaxGauss+i]=0u;
         } else if((pc.options&32u)!=0u) {
             for(uint k=0u;k<8u;++k) tileGrads[i*8u+k]=0.0;
             tileGrads[kMaxGauss*8u+i]=0.0;
@@ -673,7 +676,7 @@ void bin_fill() {
     int ty1 = min(int(pc.u2) - 1, (bb.w - 1) / int(kTile));
     uint key = uint(int(4095.0 / (1.0 + pc.f0 / p.geo.x)));
     uint packed = (key << 17) | i;
-    uint mask = uint(p.geo.z) | (uint(p.basis.w) << 16u), bit=0u;
+    uint mask = uint(p.geo.z) | (uint(p.basis.w) << 16u), bit=0u, ordinal=0u;
     for (int ty = ty0; ty <= ty1; ++ty) {
         for (int tx = tx0; tx <= tx1; ++tx,++bit) {
             if (enabled(kCull) && (mask & (1u<<bit))==0u) continue;
@@ -683,7 +686,10 @@ void bin_fill() {
             uint dst = off + slot;
             // 12 depth bits + 17 ID bits leave 3 bits. Resolve slots >=7
             // after sorting. The full (depth,id) comparison is unchanged.
-            tileEntries[dst] = enabled(kWarp) ? (packed<<3u)|min(bit,7u) : packed;
+            // Compact rank among accepted tiles, including holes in the bbox.
+            uint tag=(pc.options&128u)!=0u && p.uvIa.z<0.0?ordinal:min(bit,7u);
+            tileEntries[dst] = enabled(kWarp) ? (packed<<3u)|tag : packed;
+            ++ordinal;
         }
     }
 }
@@ -739,7 +745,7 @@ uint shuffle_sort(uint v,uint i) {
 }
 uint emit_key(uint e,uint tile) {
     uint id=(e>>3u)&0x1FFFFu, pos=e&7u;
-    if (enabled(kAtomic)) return id;
+    if (enabled(kAtomic)) return (pc.options&128u)!=0u?id|(pos<<17u):id;
     if (pos==7u) {
         ivec4 bb=proj[id].bbox;
         uint tx0=uint(bb.x)>>3u,ty0=uint(bb.z)>>3u;
@@ -1500,7 +1506,7 @@ void backward() {
     uint length0=0u,length1=0u;
 #endif
 #endif
-    uint originalCount=count, writes=0u;
+    uint originalCount=count, writes=0u, privateWrites=0u;
     if (enabled(kOcc)) {
         uint a=in0?uint(work[kLast+pix0].x):0u;
         uint b=in1?uint(work[kLast+pix1].x):0u;
@@ -1870,13 +1876,20 @@ void backward() {
             uint base=id*9u;
 #if defined(K_BACKWARD_ROW)
             bool row=(pc.options&32u)!=0u;
+            // Each accepted Gaussian/tile pair appears once in the sorted list.
+            uint pos=id;
+            if((pc.options&128u)!=0u && uv.z<0.0) {
+                pos+=(entry>>17u)*kMaxGauss;
+                base=pos*9u;
+            }
             uint primary=row?id*8u:base;
             uint last=row?kMaxGauss*8u+id:base+8u;
             if(uv.z<0.0) {
+                ++privateWrites;
                 if((lane&3u)==0u) tileGrads[primary+(lane>>2u)]=r;
                 if(lane==0u) {
                     tileGrads[last]=yy;
-                    gaussSlots[kMaxGauss+id]=1u;
+                    gaussSlots[kMaxGauss+pos]=1u;
                 }
             } else {
                 if((lane&3u)==0u) atomicAdd(tileGrads[primary+(lane>>2u)],r);
@@ -1939,6 +1952,9 @@ void backward() {
         atomicAdd(tileMeta[kTilesMetaOverflow+2u],originalCount);
         atomicAdd(tileMeta[kTilesMetaOverflow+3u],count);
         atomicAdd(tileMeta[kTilesMetaOverflow+4u],writes);
+#ifdef K_BACKWARD_ROW
+        atomicAdd(tileMeta[kTilesMetaOverflow+31u],privateWrites);
+#endif
     }
 #endif
 }
@@ -2012,10 +2028,11 @@ void reduce_params() {
     uint count = uint(((bb.y-1)/8 - bb.x/8 + 1) * ((bb.w-1)/8 - bb.z/8 + 1));
     float gx = 0.0, gy = 0.0, gz = 0.0, gu = 0.0, gv = 0.0, gs = 0.0, ga = 0.0;
     float gxy = 0.0, gyy = 0.0;
-    if (enabled(kAtomic)) count=p.uvIa.z<0.0?gaussSlots[kMaxGauss+i]:1u;
+    bool exclusive=enabled(kAtomic) && p.uvIa.z<0.0;
+    if (enabled(kAtomic)) count=exclusive?uint(-p.uvIa.z):1u;
     for (uint k = 0u; k < count; ++k) {
-        uint pos = enabled(kAtomic) ? i : gaussSlots[slot_index(i,k)];
-        if (pos==0xFFFFFFFFu) continue;
+        uint pos=enabled(kAtomic)?i+k*kMaxGauss:gaussSlots[slot_index(i,k)];
+        if (pos==0xFFFFFFFFu || (exclusive && gaussSlots[kMaxGauss+pos]==0u)) continue;
         bool row=(pc.options&32u)!=0u;
         uint base = pos * (row?8u:enabled(kAniso) ? 9u : 7u);
         gx += tileGrads[base + 0u];

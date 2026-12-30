@@ -277,9 +277,9 @@ public:
     uint32_t StreamCount(unsigned stat) const {
         return stat<3u ? static_cast<const uint32_t*>(bufs_[B_TILE_META].mapped)[kMetaOverflow+2u+stat] : 0;
     }
-    // Segment counters at 25..30, between the moment count and the job list.
+    // Segment counters at 25..31, between the moment count and the job list.
     uint32_t TileStat(uint32_t bin) const {
-        return bin<6u ? static_cast<const uint32_t*>(bufs_[B_TILE_META].mapped)[kMetaOverflow+25u+bin] : 0u;
+        return bin<7u ? static_cast<const uint32_t*>(bufs_[B_TILE_META].mapped)[kMetaOverflow+25u+bin] : 0u;
     }
     struct Density {
         uint32_t capacity=0, cap=0;
@@ -707,7 +707,7 @@ public:
             if(!FlushWhole(second_[B_TILE_META])) {err="Dual meta upload failed";return false;}
         }
         std::fill_n(meta+kMetaOverflow,5u,0u);
-        if(profile_)std::fill_n(meta+kMetaOverflow+25u,6u,0u);
+        if(profile_)std::fill_n(meta+kMetaOverflow+25u,7u,0u);
         if ((!resume && !FlushWhole(bufs_[B_GAUSS])) || !FlushWhole(bufs_[B_TILE_META])) {
             err = "segment upload flush failed";
             return false;
@@ -1466,8 +1466,8 @@ private:
             // Only scratch is private. The optimizer, model, cameras, targets and LUT stay shared.
             for(auto b:{B_PROJ,B_WORK,B_TILE_META,B_TILE_ENTRY,B_SLOTS,B_TILE_GRAD}) {
                 VkDeviceSize bytes=bufs_[b].size;
-                if(b==B_TILE_GRAD)bytes=11u*kTrainMaxGauss*sizeof(float);
-                if(b==B_SLOTS)bytes=2u*kTrainMaxGauss*sizeof(uint32_t);
+                if(b==B_TILE_GRAD)bytes=((options_&128u)?36u:11u)*kTrainMaxGauss*sizeof(float);
+                if(b==B_SLOTS)bytes=((options_&128u)?5u:2u)*kTrainMaxGauss*sizeof(uint32_t);
                 if(!EnsureBuffer(second_[b],bytes,b==B_WORK,err))return false;
             }
         }
