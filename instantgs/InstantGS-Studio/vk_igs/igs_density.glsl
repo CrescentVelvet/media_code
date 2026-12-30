@@ -199,6 +199,20 @@ void main() {
         g.pSigma.w=g.sh[0].w;g.axes.xy=vec2(g.sh[1].w,g.sh[2].w);
         g.colorAlpha.w=g.corr.z;
     }
+    // Limit oversized foreground footprints at the last prune only. These
+    // centres belong to the training path, never to the held-out views.
+    uint nc=pc.u3>>16u;
+    if(nc!=0u) {
+        float nearest2=3.402823e+38;
+        for(uint j=0u;j<nc;++j) {
+            uint h=4096u+4u*j;
+            vec3 d=g.pSigma.xyz-vec3(radiusTable[h],radiusTable[h+1u],radiusTable[h+2u]);
+            nearest2=min(nearest2,dot(d,d));
+        }
+        float radius=max(0.5*pc.f1,sqrt(nearest2)/float((pc.options>>8u)&255u));
+        g.pSigma.w=min(g.pSigma.w,radius);
+        g.axes.xy=min(g.axes.xy,vec2(radius));
+    }
     if (densityBit(1u)) {
         g.colorAlpha.w=clamp(g.colorAlpha.w*0.9,0.005,0.98);
         g.m[7]=g.v[7]=0.0;

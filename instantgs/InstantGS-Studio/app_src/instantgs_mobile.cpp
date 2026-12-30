@@ -2302,6 +2302,14 @@ void Execute(void *,void *ptr) {
 #endif
         vkTrainer->SetQuality(absRank,slowXYZ,logit,slowRGB,touched,areaNorm,dssimOne,stretch,cool);
         vkTrainer->SetRates(rates);
+        if(clip) {
+            std::vector<IgsFloat4> centers(n);
+            for(int i=0;i<n;++i) {
+                V p=views[i].eye;
+                centers[i]={p.x,p.y,p.z,0.f};
+            }
+            if(!vkTrainer->SetCenters(centers))return fail("Camera path too long");
+        }
         vkTrainer->SetPatchLoss(patchVk);
         if (vkShape && (timed || j.name.find("_PREVIEW")!=std::string::npos)) vkTrainer->SetPreviewMode(gpuDensity,tuneVk);
         vkTrainer->SetPipelineBackward(pipelineBackward);
@@ -2452,6 +2460,7 @@ void Execute(void *,void *ptr) {
                     cfg.reset=r;
                     cfg.restart=restart;
                     cfg.commitEma=emaPct>0 && (finish||sn==pairSteps);
+                    if(clip && (finish||sn==pairSteps))cfg.limitRadius=uint32_t(clip);
                     cfg.warm=sn>=std::max(5,pairSteps/10);
                     cfg.recycle=d && atLate && !r;
                     cfg.rebalance=model.densityMode==2;
