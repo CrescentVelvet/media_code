@@ -14,7 +14,7 @@ KERNELS = ("clear_counts project bin_count prefix bin_fill sort forward loss_bas
            "loss_ssim1 loss_ssim2 reduce_mse backward backward_pipe backward_portable reduce_params adam "
            "backward_stream dens_mark dens_cut dens_scan dens_prefix dens_apply sort_warp "
            "forward_block backward_block forward_cache backward_cache project_fused loss_fused "
-           "backward_lean").split()
+           "reduce_adam backward_lean").split()
 
 
 def generate(src, kernels, output, legacy=False):

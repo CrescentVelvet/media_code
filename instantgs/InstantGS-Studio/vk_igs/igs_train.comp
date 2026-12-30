@@ -1825,7 +1825,12 @@ void reduce_params() {
         pp.misc.w = max(pp.misc.w, local.misc.w);
         pp.flags.x += 1u;
     }
+#if defined(K_REDUCE_ADAM)
+    if ((pc.u2&4u)!=0u) pparam[i]=pp; // one-step numerical diagnostics
+    apply_adam(i,pp,pc.f3);
+#else
     pparam[i]=pp;
+#endif
 #endif
 }
 
@@ -1841,6 +1846,9 @@ void apply_adam(uint i,PParamGpu pp,float decay) {
     // Only updated splats advance the moving average. A zero opacity in the
     // auxiliary state means "start from the current pre-update parameters".
     float invViews = 1.0 / float(max(pc.u2&3u, 1u));
+#ifdef K_REDUCE_ADAM
+    if(enabled(kNormalize)) invViews*=0.0625/(pc.f0*pc.f0);
+#endif
     g.corr.xy = vec2(0.6,0.9985) * g.corr.xy + vec2(0.4,0.0015);
     vec2 ic = 1.0 / g.corr.xy;
     // Constant indices avoid dynamically-indexed arrays in private storage.

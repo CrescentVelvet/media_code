@@ -772,7 +772,11 @@ public:
                 }
                 pc = Push{}; pc.u0 = n_gauss; pc.u1 = vid; pc.u2 = width; pc.u3 = step.token;
                 pc.f0 = f; pc.f1 = depth_unit;
-                bool merge=false;
+                bool merge=merged_adam_ && (step.solo || vi==1);
+                if (merge) {
+                    pc.u2=(step.solo?1u:2u) | (keep?0u:4u) | (step.rateOverride?step.rateOverride:rates_);
+                    pc.f3=step.decay;
+                }
                 if(higher_ && merge) pc.options=viewSH;
                 if(merge && step.refineColor) pc.options|=0x80000000u;
                 Dispatch((higher_ && merge)?(grouped_?P_GROUP_ADAM:P_SH_ADAM):eye_?(merge?P_EYE_B:P_EYE_A):bank_?(merge?P_BANK_ADAM:P_BANK_REDUCE):(merge?P_RA:P_REDUCE_PARAMS), groups_g, 1u, 1u, pc);
@@ -780,7 +784,7 @@ public:
             }
             Push pc{};
             pc.u0 = n_gauss; pc.u1 = step.token; pc.u2 = step.solo ? 1u : 2u; pc.f0 = step.decay; pc.f1 = depth_unit;
-            Dispatch(P_ADAM, groups_g, 1u, 1u, pc);
+            if (!merged_adam_) Dispatch(P_ADAM, groups_g, 1u, 1u, pc); else EmptyProfile();
         }
         HostReadBarrier(cmd_);
         const double tr1 = NowMs();
@@ -1220,7 +1224,7 @@ private:
             { vk::kSpv_igs_train_backward_cache, vk::kSpv_igs_train_backward_cache_Bytes, "backward_cache" },
             { vk::kSpv_igs_train_project_fused, vk::kSpv_igs_train_project_fused_Bytes, "project_fused" },
             { vk::kSpv_igs_train_loss_fused, vk::kSpv_igs_train_loss_fused_Bytes, "loss_fused" },
-            { nullptr, 0u, "reduce_adam" },
+            { vk::kSpv_igs_train_reduce_adam, vk::kSpv_igs_train_reduce_adam_Bytes, "reduce_adam" },
             { vk::kSpv_igs_train_backward_lean, vk::kSpv_igs_train_backward_lean_Bytes, "backward_lean" },
             { nullptr, 0u, "sort_rank" },
             { nullptr, 0u, "forward_mask" },
