@@ -1726,7 +1726,8 @@ void Execute(void *,void *ptr) {
     if (model.gs.size()<(tracks?1024u:5000u)) return fail("初始化失败，请增加视角重叠");
     const double init=MonoNowMs();
     const int pairSteps=ParsePairSteps(j.name);
-    const float rate=1.f;
+    const float rate=j.name.find("_BOOST")!=std::string::npos ? 3.f :
+                     j.name.find("_RAPID")!=std::string::npos ? 2.f : 1.f;
     auto decayAt=[&](int k){return rate*(1.f-.85f*float(k+1)/std::max(1,pairSteps));};
     const int quarterPct=knob("_Q",99,0);
     const int halfEndPct=knob("_H",99,j.name.find("_COARSE")!=std::string::npos?60:10);
