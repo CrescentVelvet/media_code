@@ -520,7 +520,10 @@ void project() {
         // an ellipsoid. A zero flag covers fully occluded or empty masks.
         uint occupancy=uint(o.geo.z)|(uint(o.basis.w)<<16u);
         uint degree=uint(bitCount(occupancy));
-        if((pc.options&64u)!=0u && degree>0u && degree<=((pc.options&128u)!=0u?4u:1u)) {
+        // Three unused bits in the packed depth/ID key can name slots 0..7.
+        uint cutoff=(pc.options>>8u)&15u;
+        if(cutoff==0u) cutoff=(pc.options&128u)!=0u?4u:1u;
+        if((pc.options&64u)!=0u && degree>0u && degree<=cutoff) {
             // Negative invVar encodes the number of exclusively owned slots.
             // Only clear publication flags. Occluded entries never write a gradient.
             o.uvIa.z=-float(degree);

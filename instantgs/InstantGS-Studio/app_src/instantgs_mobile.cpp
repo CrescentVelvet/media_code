@@ -2283,6 +2283,10 @@ void Execute(void *,void *ptr) {
     const bool hiSort=j.name.find("_GPU07")!=std::string::npos;
     const uint32_t sortVariant=!hiSort?0u:j.name.find("_HISTO")!=std::string::npos?2u:1u;
     if(hiSort && (!tileCut || !pickVk || light!=128u)) return fail("GPU07 needs GPU03 PICK LIGHT128");
+    const bool hiReduce=j.name.find("_GPU08")!=std::string::npos;
+    const uint32_t hiSlots=!hiReduce?0u:j.name.find("_SLOT2")!=std::string::npos?2u:
+        j.name.find("_SLOT6")!=std::string::npos?6u:8u;
+    if(hiReduce && !privateGrad) return fail("GPU08 needs GPU04");
     const bool dualGpu=j.name.find("_GPU02")!=std::string::npos;
     if(dualGpu && (!cacheLevel || !bankVk || !atomVk || solo || externalMoments))
         return fail("GPU02 needs Studio IM02 paired ATOM without external moments");
@@ -2382,6 +2386,7 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetTileCut(tileCut);
         vkTrainer->SetHighBackward(hiVariant);
         vkTrainer->SetHighSort(sortVariant);
+        vkTrainer->SetHighSlots(hiSlots);
         vkTrainer->SetLoss(pool,.05f*l1,.05f*ss);
         vkTrainer->SetEyes(eyes);
         vkTrainer->SetTrainingWindow(options,uint32_t(4*pairSteps/5+1),emaPct*.01f,alphaFloor*.001f,transCut*.001f);
@@ -3003,6 +3008,7 @@ void Execute(void *,void *ptr) {
      <<",\"gpuTile\":"<<tileCut
      <<",\"gpuHighBackward\":"<<hiVariant
      <<",\"gpuHighSort\":"<<sortVariant
+     <<",\"gpuHighSlots\":"<<hiSlots
      <<",\"gpuPair\":"<<dualSteps
      <<",\"imPacked\":"<<(cacheLevel?"true":"false")
      <<",\"imTargetUploads\":"<<targetUploads<<",\"imTargetBytes\":"<<targetBytes

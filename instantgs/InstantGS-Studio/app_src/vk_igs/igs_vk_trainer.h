@@ -182,6 +182,7 @@ public:
     }
     void SetOrder(uint32_t flags) {order_=flags;}
     void SetLight(uint32_t maxCount,uint32_t joinFrom=0u) {light_=maxCount;joint_=joinFrom;}
+    void SetHighSlots(uint32_t n) { high_slots_=std::min(n,8u); }
     void SetHighSort(uint32_t mode) { high_sort_=mode; }
     void SetHighBackward(uint32_t mode) { high_back_=mode; }
     void SetTileCut(uint32_t threshold) { tile_cut_=threshold; }
@@ -789,6 +790,9 @@ public:
                 pc.f3=step.phase?0.025f:0.f;
                 const uint32_t viewSH=(HigherTerms(step.token)<<24u)|(step.viewA<<16u);
                 if(higher_) pc.options=viewSH;
+                // The projected record carries its actual degree to binning and
+                // reduction. Only the high-resolution projection needs the cutoff.
+                if(step.high)pc.options|=high_slots_<<8u;
                 if(step.fullSupport) pc.options|=0x80000000u;
                 stage(grouped_?P_GROUP_PROJECT:higher_?P_SH_PROJECT:bank_?P_BANK_PROJECT:fused_?P_PF:P_PROJECT, groups_g, 1u, 1u, pc);
                 pc = Push{}; pc.u0 = n_gauss; pc.u1 = tiles_x; pc.u2 = tiles_y;
@@ -1494,8 +1498,9 @@ private:
             // Only scratch is private. The optimizer, model, cameras, targets and LUT stay shared.
             for(auto b:{B_PROJ,B_WORK,B_TILE_META,B_TILE_ENTRY,B_SLOTS,B_TILE_GRAD}) {
                 VkDeviceSize bytes=bufs_[b].size;
-                if(b==B_TILE_GRAD)bytes=((options_&128u)?36u:11u)*kTrainMaxGauss*sizeof(float);
-                if(b==B_SLOTS)bytes=((options_&128u)?5u:2u)*kTrainMaxGauss*sizeof(uint32_t);
+                const auto slots=std::max(4u,high_slots_);
+                if(b==B_TILE_GRAD)bytes=((options_&128u)?9u*slots:11u)*kTrainMaxGauss*sizeof(float);
+                if(b==B_SLOTS)bytes=((options_&128u)?1u+slots:2u)*kTrainMaxGauss*sizeof(uint32_t);
                 if(!EnsureBuffer(second_[b],bytes,b==B_WORK,err))return false;
             }
         }
@@ -1665,7 +1670,7 @@ private:
     bool moment_=false;
     bool bank_=false, affine_=false;
     uint32_t sweep_=0;
-    uint32_t high_back_=0,high_sort_=0;
+    uint32_t high_back_=0,high_sort_=0,high_slots_=0;
     uint32_t tile_cut_=0,wave_until_=0,lane_=0,light_=0,joint_=0;
     uint32_t pool_=0;
     std::vector<IgsFloat4> centers_;
