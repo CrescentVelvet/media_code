@@ -47,7 +47,8 @@ MODELS = [
     ("E6-2-B4 12K", "e6_2_b4_12k", "12K", 768, "p8/gpp16", "与 8K 几乎相同"),
     ("E6-2-A5 20K", "e6_2_a5_20k", "20K", 768, "p8/gpp16", "从 A2 60K 暖启，六源联合精修 + Chamfer；全参数可训（含 RGB）"),
     ("E6-2-A5 30K", "e6_2_a5_30k", "30K", 768, "p8/gpp16", "同上"),
-    ("E6-2-A5 40K", "e6_2_a5_40k", "40K", 768, "p8/gpp16", "同上；训练仍在进行（60K 未到）"),
+    ("E6-2-A5 40K", "e6_2_a5_40k", "40K", 768, "p8/gpp16", "同上"),
+    ("E6-2-A5 60K", "e6_2_a5_60k", "60K", 768, "p8/gpp16", "同上；正式 60K 收尾（134244162）"),
 ]
 ACC = [("E8 26K 新位姿", "e8_768_26k_accpose", "e8_768_26k"),
        ("E8 40K 新位姿", "e8_768_40k_accpose", "e8_768_40k")]
@@ -133,7 +134,7 @@ def main():
         L.append("| ckpt | 一致性 AbsRel↓ | p90↓ | dist cv↓ | 目标视角 PSNR |")
         L.append("|---|---|---|---|---|")
         order = ["B_start", "A1_20000", "A1_40000", "A1_60000", "A2_20000", "A2_40000", "A2_60000",
-                 "B2_60000"]
+                 "B2_60000", "B3_12000", "B4_12000", "A5_20000", "A5_30000", "A5_40000", "A5_60000"]
         for lab in order + sorted(k for k in cons if k not in order):
             rows = cons.get(lab, [])
             if not rows:
@@ -144,7 +145,7 @@ def main():
         L.append("| ckpt | depth_z 中位 | depth_z p10 | depth_z p90 | scale 中位 | scale p90 |")
         L.append("|---|---|---|---|---|---|")
         for lab in ("B_start", "A1_20000", "A1_40000", "A1_60000", "A2_20000", "A2_40000", "A2_60000",
-                    "B2_60000", "B3_12000"):
+                    "B2_60000", "B3_12000", "B4_12000", "A5_20000", "A5_30000", "A5_40000", "A5_60000"):
             p = os.path.join(g, f"diag_{lab}.json")
             if not os.path.isfile(p):
                 continue
