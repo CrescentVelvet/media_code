@@ -2266,6 +2266,10 @@ void Execute(void *,void *ptr) {
     // Crops and sample phases depend on the step. Retain their original stream.
     const bool cacheLevel=j.name.find("_IM02")!=std::string::npos && vkShape &&
                           n<=int(kPackedMaxViews) && !crop && !phased;
+    const bool dualGpu=j.name.find("_GPU02")!=std::string::npos;
+    if(dualGpu && (!cacheLevel || !bankVk || !atomVk || solo || traceVk || externalMoments))
+        return fail("GPU02 needs Studio IM02 paired ATOM without TRACE");
+    uint32_t dualSteps=0;
     int packedWidth=0, targetUploads=0;
     uint64_t targetBytes=0;
     const bool streamViews=vkShape || n>int(kTrainMaxViews);
@@ -2349,6 +2353,7 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetAtom(atomVk);
         vkTrainer->SetMoment(momentVk);
         vkTrainer->SetBank(bankVk);
+        vkTrainer->SetDual(dualGpu);
         // token is one-based. Match CPU k*100 >= pairSteps*percent.
         vkTrainer->SetHigher(desiredSH,1u+(pairSteps*shStart+99)/100,
                              1u+(pairSteps*std::min(shStart+20,99)+99)/100,grouped);
@@ -2519,6 +2524,7 @@ void Execute(void *,void *ptr) {
             }
 #endif
             if (ok) {
+                dualSteps=vkTrainer->DualSteps();
                 auto &a=traces[step>=lowSteps?2:step<quarterSteps?0:1];
                 a.steps+=int(seg.size());
                 a.liveSum+=double(liveNow)*seg.size();
@@ -2971,6 +2977,7 @@ void Execute(void *,void *ptr) {
      <<"\",\"engine\":\""<<JsonEscapeCommon(engineName)<<"\",\"gpu\":\""<<JsonEscapeCommon(gpu)
      <<"\",\"numPosedViews\":"<<n<<",\"landmarks\":"<<points.size()<<",\"numSplats\":"<<splats.size()
      <<",\"steps\":"<<step<<",\"viewPasses\":"<<step*(solo?1:2)
+     <<",\"gpuPair\":"<<dualSteps
      <<",\"imPacked\":"<<(cacheLevel?"true":"false")
      <<",\"imTargetUploads\":"<<targetUploads<<",\"imTargetBytes\":"<<targetBytes
      <<",\"imDepthViews\":"<<depthViews<<",\"imDepthCells\":"<<depthCells

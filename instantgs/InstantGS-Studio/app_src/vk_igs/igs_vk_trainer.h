@@ -123,11 +123,14 @@ public:
     uint64_t AllocatedBytes() const {
         uint64_t bytes=0;
         for (const auto &b:bufs_) bytes+=b.capacity;
+        for (const auto &b:second_) bytes+=b.capacity;
         return bytes;
     }
     uint32_t ShaderFeatures() const { return shader_features_; }
     void SetAtom(bool on) { atomic_=on; }
     void SetMoment(bool on) { moment_=on; }
+    void SetDual(bool on) { dual_=on; }
+    uint32_t DualSteps() const { return dual_steps_; }
     void SetBank(bool on) { bank_=on; }
     // Configure before Init. Regression runs reserve the largest variant
     // once and can subsequently switch to a lower degree.
@@ -343,6 +346,7 @@ public:
         resident_count_=m[9];
         std::swap(bufs_[B_GAUSS],bufs_[B_TILE_GRAD]);
         std::swap(desc_set_,alt_set_);
+        if(dual_)std::swap(second_set_,second_alt_);
         return true;
     }
     void SetGeometry(bool aniso, bool rotate, bool cut, bool mip, bool cull=false, bool scatter=false) {
@@ -544,6 +548,7 @@ public:
     void Shutdown() {
         if (device_ != VK_NULL_HANDLE) vkDeviceWaitIdle(device_);
         for (Buf& b : bufs_) DestroyBuffer(b);
+        for (Buf& b : second_) DestroyBuffer(b);
         if (device_ != VK_NULL_HANDLE) {
             for (VkPipeline& p : pipes_) {
                 if (p != VK_NULL_HANDLE) { vkDestroyPipeline(device_, p, nullptr); p = VK_NULL_HANDLE; }
@@ -692,6 +697,14 @@ public:
         const double t0 = NowMs();
         if (!resume && n_gauss) UploadGauss(gauss);
         auto* meta = static_cast<uint32_t*>(bufs_[B_TILE_META].mapped);
+        if(dual_) {
+            if(!packed_width_ || !atomic_ || !grouped_ || !higher_ || !bank_ || !merged_adam_ || !affine_ ||
+               profile_ || sweep_ || patch_loss_ || pool_ || reducer_ || moment_ || eye_) {
+                err="Dual pass requires Studio packed SH3 ATOM AFFINE without tracing";return false;
+            }
+            std::fill_n(static_cast<uint32_t*>(second_[B_TILE_META].mapped)+kMetaOverflow,5u,0u);
+            if(!FlushWhole(second_[B_TILE_META])) {err="Dual meta upload failed";return false;}
+        }
         std::fill_n(meta+kMetaOverflow,5u,0u);
         if(profile_)std::fill_n(meta+kMetaOverflow+25u,6u,0u);
         if ((!resume && !FlushWhole(bufs_[B_GAUSS])) || !FlushWhole(bufs_[B_TILE_META])) {
@@ -718,7 +731,11 @@ public:
 
         double splitTime=0, splitWait=0;
         uint32_t call_index = 0u;
+        // IM-01 summaries use the original work buffer, so keep those steps serial.
+        auto paired=[&](const StepDesc& s) {return dual_ && !s.solo && s.scoreA<0 && s.scoreB<0;};
         for (const StepDesc& step : steps) {
+            const bool dual=paired(step);
+            if(dual)++dual_steps_;
             const uint32_t vids[2] = { step.viewA, step.viewB };
             for (int vi = 0; vi < (step.solo ? 1 : 2); ++vi) {
                 const uint32_t vid = vids[vi];
@@ -737,69 +754,85 @@ public:
                     ? vid * kTrainMaxN
                     : n_views_ * kTrainMaxN + vid * kTrainLowN;
 
+                // Two independent dispatches share one dependency barrier per stage.
+                // Indirect job counts can differ between eyes, so use separate indirect buffers.
+                auto stage=[&](PipelineSlot op,uint32_t x,uint32_t y,uint32_t z,Push p) {
+                    if(!dual) {Dispatch(op,x,y,z,p);return;}
+                    if(vi!=0)return;
+                    Dispatch(op,x,y,z,p,true,1);
+                    if(op==P_GROUP_PROJECT)p.u1=vids[1];
+                    if(op==P_AFFINE1 || op==P_AFFINE2)p.u1=vids[1]*n_pix;
+                    if(op==P_REDUCE_MSE)++p.u1;
+                    Dispatch(op,x,y,z,p,true,2);
+                };
+                if(dual && vids[1]>=n_views_) {
+                    err="Dual view index out of range"; vkEndCommandBuffer(cmd_);return false;
+                }
                 Push pc{};
-                pc.u0 = num_tiles; Dispatch(P_CLEAR, 1u, 1u, 1u, pc);
+                pc.u0 = num_tiles; stage(P_CLEAR, 1u, 1u, 1u, pc);
                 pc = Push{}; pc.u0 = n_gauss; pc.u1 = vid; pc.u2 = width; pc.f0 = f; pc.f1 = depth_unit;
                 pc.f3=step.phase?0.025f:0.f;
                 const uint32_t viewSH=(HigherTerms(step.token)<<24u)|(step.viewA<<16u);
                 if(higher_) pc.options=viewSH;
                 if(step.fullSupport) pc.options|=0x80000000u;
-                Dispatch(grouped_?P_GROUP_PROJECT:higher_?P_SH_PROJECT:bank_?P_BANK_PROJECT:fused_?P_PF:P_PROJECT, groups_g, 1u, 1u, pc);
+                stage(grouped_?P_GROUP_PROJECT:higher_?P_SH_PROJECT:bank_?P_BANK_PROJECT:fused_?P_PF:P_PROJECT, groups_g, 1u, 1u, pc);
                 pc = Push{}; pc.u0 = n_gauss; pc.u1 = tiles_x; pc.u2 = tiles_y;
                 // All banked projections already count their own tiles. Keep
                 // portable SSIM available for short-subgroup regressions.
-                if (!fused_ && !bank_) Dispatch(P_BIN_COUNT, groups_g, 1u, 1u, pc); else EmptyProfile();
+                if (!fused_ && !bank_) stage(P_BIN_COUNT, groups_g, 1u, 1u, pc); else EmptyProfile();
                 const bool wave=width<=wave_until_ && block_backward_;
                 const auto compact=wave && (!joint_ || width<joint_)?0u:light_;
-                pc = Push{}; pc.u0 = num_tiles; pc.u1=compact; Dispatch(P_PREFIX, 1u, 1u, 1u, pc);
+                pc = Push{}; pc.u0 = num_tiles; pc.u1=compact; stage(P_PREFIX, 1u, 1u, 1u, pc);
                 pc = Push{}; pc.u0 = n_gauss; pc.u1 = tiles_x; pc.u2 = tiles_y; pc.f0 = depth_unit;
-                Dispatch(P_BIN_FILL, groups_g, 1u, 1u, pc);
-                pc = Push{}; pc.u0 = num_tiles; pc.u1 = tiles_x; pc.u2=order_; pc.u3=compact; Dispatch(order_?P_COOP:reg_?P_REG:rank_sort_?P_RANK:stream_flags_ & 512u ? P_WARP:P_SORT, num_tiles, 1u, 1u, pc);
+                stage(P_BIN_FILL, groups_g, 1u, 1u, pc);
+                pc = Push{}; pc.u0 = num_tiles; pc.u1 = tiles_x; pc.u2=order_; pc.u3=compact; stage(order_?P_COOP:reg_?P_REG:rank_sort_?P_RANK:stream_flags_ & 512u ? P_WARP:P_SORT, num_tiles, 1u, 1u, pc);
                 pc = Push{}; pc.u0 = width; pc.u1 = width; pc.u2 = tiles_x; pc.u3 = tiles_y;
                 if(compact)pc.u3=compact;
                 const auto front=wave?(compact?P_JOINT:P_WAVE):compact?P_LIGHT:duo_?P_DUO:lean_==3u?((cache_mode_&1u)?P_FCM:P_FM):
                     (cache_mode_&1u)?P_FC:block_backward_?P_FB:P_FORWARD;
-                Dispatch(front, tiles_x, tiles_y, 1u, pc);
+                stage(front, tiles_x, tiles_y, 1u, pc);
                 pc = Push{}; pc.u0 = width; pc.u1 = target_base;
-                if (!fused_) Dispatch(P_LOSS_BASE, groups_p, 1u, 1u, pc); else EmptyProfile();
+                if (!fused_) stage(P_LOSS_BASE, groups_p, 1u, 1u, pc); else EmptyProfile();
                 pc.f0=l1_weight_;pc.f1=ssim_weight_;
                 if (sweep_) {
                     if (sweep_==1u) EmptyProfile();
-                    else Dispatch(P_AFFINE1,groups_p,1u,1u,pc);
-                    Dispatch(sweep_==1u?P_BAND:P_AXIS,width/28u,width/6u,1u,pc);
+                    else stage(P_AFFINE1,groups_p,1u,1u,pc);
+                    stage(sweep_==1u?P_BAND:P_AXIS,width/28u,width/6u,1u,pc);
                 } else if(pool_) {
                     pc.u3=pool_;
                     EmptyProfile();
-                    Dispatch(P_POOL,groups_p,1u,1u,pc);
+                    stage(P_POOL,groups_p,1u,1u,pc);
                 } else if (patch_loss_) {
-                    Dispatch(P_PATCH,(width+15u)/16u,tiles_y,1u,pc);
+                    stage(P_PATCH,(width+15u)/16u,tiles_y,1u,pc);
                     EmptyProfile();
                 } else {
-                    Dispatch(affine_?P_AFFINE1:P_LOSS_SSIM1, groups_p, 1u, 1u, pc);
-                    Dispatch(affine_?P_AFFINE2:fused_?P_LF:P_LOSS_SSIM2, groups_p, 1u, 1u, pc);
+                    stage(affine_?P_AFFINE1:P_LOSS_SSIM1, groups_p, 1u, 1u, pc);
+                    stage(affine_?P_AFFINE2:fused_?P_LF:P_LOSS_SSIM2, groups_p, 1u, 1u, pc);
                 }
                 pc = Push{}; pc.u0 = width; pc.u1 = call_index;
                 if (fused_) pc.u2=sweep_?(width/28u)*(width/6u):patch_loss_?((width+15u)/16u)*tiles_y*4u:groups_p*2u;
-                Dispatch(P_REDUCE_MSE, 1u, 1u, 1u, pc);
+                stage(P_REDUCE_MSE, 1u, 1u, 1u, pc);
                 const int score=vi==0?step.scoreA:step.scoreB;
                 if (score>=0) {
                     if (!step.high || uint32_t(score)>=quality_views_) {
                         err="Quality camera out of bounds"; vkEndCommandBuffer(cmd_); return false;
                     }
                     pc=Push{}; pc.u1=target_base; pc.u2=quality_base_+score*kQualityCells; pc.u3=step.token;
-                    Dispatch(P_QUALITY,kQualityCells,1u,1u,pc);
+                    stage(P_QUALITY,kQualityCells,1u,1u,pc);
                 }
                 pc = Push{}; pc.u0 = width; pc.u1 = width; pc.u2 = tiles_x; pc.u3 = tiles_y;
                 const auto backward = (options_&96u)?P_ROW:lane_==1u?P_LANE:lane_==2u?P_ADD:lane_==3u?P_TWIN:lane_==4u?P_SPAN:contract_==1u?P_PAIR:contract_==2u?P_FETCH:strip_==2u?P_PIXEL:strip_?P_STRIP:dot_?P_DOT:moment_?P_MOMENT:abs_rank_?P_ABS:atomic_?P_ATOM:lean_==3u?P_BM:lean_?P_LEAN:(cache_mode_&2u)?P_BC:block_backward_? P_BB : (stream_flags_&192u) ? P_STREAM : PortableBackward() ? P_PORTABLE :
                     (pipeline_backward_ ? P_PIPE : P_BACKWARD);
-                if (!reducer_) Dispatch(backward, num_tiles, 1u, 1u, pc);
+                if (!reducer_) stage(backward, num_tiles, 1u, 1u, pc);
                 else {
                     pc.f0=half_rows_?-1.f:1.f;
-                    Dispatch(P_PACK,num_tiles,1u,1u,pc);
+                    stage(P_PACK,num_tiles,1u,1u,pc);
                     double before=NowMs();
                     if (!RunMomentBridge(bi,pc,err,splitWait)) return false;
                     splitTime+=NowMs()-before;
                 }
+                // Eye A must publish its gradient before B performs the one shared Adam update.
+                if(dual)BindEye(vi==1);
                 pc = Push{}; pc.u0 = n_gauss; pc.u1 = vid; pc.u2 = width; pc.u3 = step.token;
                 pc.f0 = f; pc.f1 = depth_unit;
                 bool merge=merged_adam_ && (step.solo || vi==1);
@@ -810,6 +843,7 @@ public:
                 if(higher_ && merge) pc.options=viewSH;
                 if(merge && step.refineColor) pc.options|=0x80000000u;
                 Dispatch((higher_ && merge)?(grouped_?P_GROUP_ADAM:P_SH_ADAM):eye_?(merge?P_EYE_B:P_EYE_A):bank_?(merge?P_BANK_ADAM:P_BANK_REDUCE):(merge?P_RA:P_REDUCE_PARAMS), groups_g, 1u, 1u, pc);
+                if(dual && vi==1)BindEye(false);
                 ++call_index;
             }
             Push pc{};
@@ -868,6 +902,12 @@ public:
             return false;
         }
         overflow = meta[kMetaOverflow];
+        if(dual_) {
+            if(!InvalidateWhole(second_[B_TILE_META]) || !InvalidateWhole(second_[B_WORK])) {
+                err="Dual readback failed";return false;
+            }
+            overflow|=static_cast<const uint32_t*>(second_[B_TILE_META].mapped)[kMetaOverflow];
+        }
         dense_tile_max_ = std::max(dense_tile_max_, meta[kMetaOverflow+1]);
         const auto* work = static_cast<const IgsFloat4*>(bufs_[B_WORK].mapped);
         dbg_final_x_ = double(work[0].x);
@@ -880,7 +920,13 @@ public:
         dbg_target_x_ = double(tgt[0].x);
         const size_t mse_base = size_t(kWorkViewMseOffset);
         out_view_mse.resize(size_t(call_index));
-        for (uint32_t i = 0; i < call_index; ++i) out_view_mse[i] = double(work[mse_base + i].x);
+        const auto* other=static_cast<const IgsFloat4*>(second_[B_WORK].mapped);
+        size_t pos=0;
+        for(const auto& s:steps) {
+            out_view_mse[pos]=work[mse_base+pos].x;
+            if(!s.solo)out_view_mse[pos+1]=(paired(s)?other:work)[mse_base+pos+1].x;
+            pos+=s.solo?1u:2u;
+        }
         if (overflow == 0u && !keep) {
             out_gauss.resize(n_gauss);
             if (n_gauss) DownloadGauss(out_gauss);
@@ -1072,7 +1118,14 @@ private:
         for (int k=0;k<2;++k)
             vkCmdWriteTimestamp(cmd_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,query_pool_,profile_count_++);
     }
-    void Dispatch(PipelineSlot slot, uint32_t gx, uint32_t gy, uint32_t gz, Push pc, bool training=true) {
+    void BindEye(bool second) {
+        auto set=second?second_set_:desc_set_;
+        vkCmdBindDescriptorSets(cmd_,VK_PIPELINE_BIND_POINT_COMPUTE,pl_,0,1,&set,0,nullptr);
+    }
+    void Dispatch(PipelineSlot slot, uint32_t gx, uint32_t gy, uint32_t gz, Push pc,
+                  bool training=true,int eyeBatch=0) {
+        if(eyeBatch)BindEye(eyeBatch==2);
+        const VkBuffer indirect=eyeBatch==2?second_[B_TILE_META].buf:bufs_[B_TILE_META].buf;
         pc.options=training?(pc.options|options_):0u;
         pc.ema=training && pc.u3>=tail_?ema_:0.f;
         pc.alpha=0.003f;pc.trans=0.002f;
@@ -1094,10 +1147,11 @@ private:
         vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_[slot]);
         vkCmdPushConstants(cmd_, pl_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &pc);
         if (slot==P_RANK && pc.u3!=0u) {
-            vkCmdDispatchIndirect(cmd_,bufs_[B_TILE_META].buf,(kMetaOverflow+20u)*sizeof(uint32_t));
+            vkCmdDispatchIndirect(cmd_,indirect,(kMetaOverflow+20u)*sizeof(uint32_t));
         } else if (slot==P_BB || ((slot==P_BC || slot==P_LEAN || slot==P_BM || slot==P_ATOM || slot==P_ABS || slot==P_MOMENT || slot==P_PACK || slot==P_DOT || slot==P_STRIP || slot==P_PIXEL || slot==P_PAIR || slot==P_FETCH || slot==P_LANE || slot==P_ADD || slot==P_ROW || slot==P_TWIN || slot==P_SPAN) && block_backward_)) {
-            vkCmdDispatchIndirect(cmd_,bufs_[B_TILE_META].buf,(kMetaOverflow+16u)*sizeof(uint32_t));
+            vkCmdDispatchIndirect(cmd_,indirect,(kMetaOverflow+16u)*sizeof(uint32_t));
         } else vkCmdDispatch(cmd_, gx, gy, gz);
+        if(eyeBatch==1)return;
         if (record_ts) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pool_, profile_count_++);
         VkMemoryBarrier mb{};
         mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -1355,10 +1409,10 @@ private:
         }
         VkDescriptorPoolSize psize{};
         psize.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        psize.descriptorCount = 2u * B_COUNT;
+        psize.descriptorCount = (dual_?4u:2u)*B_COUNT;
         VkDescriptorPoolCreateInfo dpci{};
         dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        dpci.maxSets = 2;
+        dpci.maxSets = dual_?4u:2u;
         dpci.poolSizeCount = 1;
         dpci.pPoolSizes = &psize;
         if (vkCreateDescriptorPool(device_, &dpci, nullptr, &desc_pool_) != VK_SUCCESS) {
@@ -1371,7 +1425,9 @@ private:
         dsai.descriptorSetCount = 1;
         dsai.pSetLayouts = &dsl_;
         if (vkAllocateDescriptorSets(device_, &dsai, &desc_set_) != VK_SUCCESS ||
-            vkAllocateDescriptorSets(device_, &dsai, &alt_set_) != VK_SUCCESS) {
+            vkAllocateDescriptorSets(device_, &dsai, &alt_set_) != VK_SUCCESS ||
+            (dual_ && (vkAllocateDescriptorSets(device_,&dsai,&second_set_)!=VK_SUCCESS ||
+                       vkAllocateDescriptorSets(device_,&dsai,&second_alt_)!=VK_SUCCESS))) {
             err = "vkAllocateDescriptorSets failed";
             return false;
         }
@@ -1401,6 +1457,15 @@ private:
             EnsureBuffer(bufs_[B_LOOKUP], 4096u * sizeof(float)+centers_.size()*sizeof(IgsFloat4)
                          +guard_.size()*sizeof(GuardView), false, err);
         if (!ok) return false;
+        if(dual_) {
+            // Only scratch is private. The optimizer, model, cameras, targets and LUT stay shared.
+            for(auto b:{B_PROJ,B_WORK,B_TILE_META,B_TILE_ENTRY,B_SLOTS,B_TILE_GRAD}) {
+                VkDeviceSize bytes=bufs_[b].size;
+                if(b==B_TILE_GRAD)bytes=11u*kTrainMaxGauss*sizeof(float);
+                if(b==B_SLOTS)bytes=2u*kTrainMaxGauss*sizeof(uint32_t);
+                if(!EnsureBuffer(second_[b],bytes,b==B_WORK,err))return false;
+            }
+        }
         std::memset(bufs_[B_PPARAM].mapped, 0, size_t(bufs_[B_PPARAM].size));
         auto* lut = static_cast<float*>(bufs_[B_LOOKUP].mapped);
         if(!centers_.empty()) std::memcpy(lut+4096u,centers_.data(),centers_.size()*sizeof(IgsFloat4));
@@ -1423,14 +1488,18 @@ private:
                       "both model buffers must fit the tile gradient scratch");
         UpdateSet(desc_set_,false);
         UpdateSet(alt_set_,true);
+        if(dual_) {
+            UpdateSet(second_set_,false,true);
+            UpdateSet(second_alt_,true,true);
+        }
     }
-    void UpdateSet(VkDescriptorSet set,bool swapModel) {
+    void UpdateSet(VkDescriptorSet set,bool swapModel,bool second=false) {
         VkDescriptorBufferInfo bi[B_COUNT]{};
         VkWriteDescriptorSet writes[B_COUNT]{};
         for (uint32_t i = 0; i < B_COUNT; ++i) {
             const uint32_t j=swapModel && i==B_GAUSS ? uint32_t(B_TILE_GRAD) :
                 swapModel && i==B_TILE_GRAD ? uint32_t(B_GAUSS):i;
-            bi[i].buffer = bufs_[j].buf;
+            bi[i].buffer = second && second_[i].buf ? second_[i].buf : bufs_[j].buf;
             bi[i].offset = 0;
             bi[i].range = VK_WHOLE_SIZE;
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -1459,7 +1528,7 @@ private:
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bci.size = req_size;
         bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        if (&b==&bufs_[B_TILE_META]) bci.usage|=VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+        if (&b==&bufs_[B_TILE_META] || &b==&second_[B_TILE_META]) bci.usage|=VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
         bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         if (vkCreateBuffer(device_, &bci, nullptr, &b.buf) != VK_SUCCESS) {
             err = "vkCreateBuffer failed";
@@ -1541,7 +1610,10 @@ private:
     VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
     VkDescriptorSet desc_set_ = VK_NULL_HANDLE;
     VkDescriptorSet alt_set_ = VK_NULL_HANDLE;
-    Buf bufs_[B_COUNT]{};
+    Buf bufs_[B_COUNT]{},second_[B_COUNT]{};
+    VkDescriptorSet second_set_=VK_NULL_HANDLE,second_alt_=VK_NULL_HANDLE;
+    bool dual_=false;
+    uint32_t dual_steps_=0;
     std::string device_name_;
     uint32_t subgroup_size_ = 0;
     uint32_t subgroup_ops_ = 0, shared_bytes_ = 0, descriptor_limit_ = 0;
