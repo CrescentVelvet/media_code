@@ -1536,7 +1536,8 @@ struct Trainer {
             float rate=expand?.16f:.06f;
             int cap=expand?12288:4096;
             if (refill) {
-                if (late) rate=liveLimit<=64000?.09f:.13f;
+                if (grow) rate=late?.16f:.12f;
+                else if (late) rate=liveLimit<=64000?.09f:.13f;
                 cap=liveLimit<=64000?5760:12288;
             }
             int want=std::min({int(gs.size()*rate),room+recycle,cap});
@@ -1969,6 +1970,7 @@ void Execute(void *,void *ptr) {
     if (model.splitAxis && !aniso) return fail("_AXIS requires _ANISO");
     const bool slim=j.name.find("_SLIM")!=std::string::npos;
     if (slim && !wide) return fail("_SLIM requires _WIDE");
+    model.grow=j.name.find("_GROW")!=std::string::npos;
     model.densityMode=j.name.find("_REBAL")!=std::string::npos ? 2 : j.name.find("_REFILL")!=std::string::npos ? 1 : 0;
     if (model.grow && (!slim || !aniso)) return fail("_GROW requires _ANISO and _SLIM");
     if (slim && !model.grow) model.liveLimit=64000;
