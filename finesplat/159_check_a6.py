@@ -1053,6 +1053,7 @@ def test_repo_patch() -> dict[str, Any]:
 SNAPSHOT_FILES = [
     "156_register_a6_model", "157_prepare_a6_data", "158_patch_a6_repo", "159_check_a6",
     "160_eval_a6", "161_calibrate_a6", "162_prepare_a6_hs_masks", "159b_check_a6_data_eval",
+    "159c_check_a6_integrity", "23_prepare_dl3dv",
     "a6_data", "a6_step_sampler", "a6_runtime",
     "13_exp448_train", "13b_build_run_yaml", "11_known_camera_two_expert",
     "12_register_known_camera_model", "12b_register_cascade_model", "12c_register_alpha_bg_model",
@@ -1392,11 +1393,20 @@ def test_real_dataloader() -> dict[str, Any]:
         man = json.loads(Path(fx["manifest"]).read_text())
         hs = man["source_scene_lists"]["hypersim"]
         man["excluded_frames"] = {p: {"0": "empty_depth"} for p in hs}
+        for src in ("wildrgbd", "gobjaverse"):
+            for p in man["source_scene_lists"][src]:
+                man["excluded_frames"][p] = {"0": "empty_depth"}
+                np.save(Path(p).parent / "depth_000.npy", np.zeros((64,64), np.float32))
         for p in hs:
             np.save(Path(p).parent / "depth_000.npy", np.full((64,64), np.nan, np.float32))
         Path(fx["manifest"]).write_text(json.dumps(man))
         ds = DynamicInputDataset(cfg)
         b13 = _load("_a6_real_13b", HERE / "13b_build_run_yaml.py")
+        for src in ("wildrgbd", "gobjaverse"):
+            p = man["source_scene_lists"][src][0]
+            row = ds[(ds.data_path.index(p), 0, 777)]
+            c, nv = b13._replay_calibration_indices(p, src, int(row["sample_seed"]), cfg, _a6_data(), man)
+            assert row["scene_path"] == p and 0 not in c+nv and row["target_indices"][:, 0].tolist() == c+nv
         for retry in (False, True):
             origin = hs[0]
             if retry:
@@ -3813,7 +3823,7 @@ def test_eval_round3_plans() -> dict[str, Any]:
             for i in range(n):
                 q = root / "scan" / kind / f"scene_{i}.json"
                 q.parent.mkdir(parents=True, exist_ok=True)
-                q.write_text("{}", encoding="utf-8")
+                q.write_text(json.dumps({"frames":[{"w2c":np.eye(4).tolist()}]*50}), encoding="utf-8")
                 bucket.append(str(q))
         scan_man = {"format": "E6-2-A6-manifest-v2", "status": "ok",
                     "validations": {"scannetpp_val": scan_val},
@@ -3825,6 +3835,16 @@ def test_eval_round3_plans() -> dict[str, Any]:
         assert d["planned"] == 100 and d["n_scenes"] == 50 and d["scope"] == "full"
         assert d["plan"]["n_unique"] == 50 and d["accounting"]["n_common_paired"] == 100
         assert d["by_window"]["short"]["a6"]["tgt_depth_mae_m"] is not None
+        q = Path(scan_val[4])
+        original = q.read_text()
+        broken = json.loads(original)
+        broken["frames"][14]["w2c"][0][3] = 19389.
+        q.write_text(json.dumps(broken))
+        rc, sm = run_eval("scan_pose_jump", scan_man, "scannetpp")
+        assert rc == 2 and sm["status"] != "ok"
+        d = sm["domains"]["scannetpp"]
+        assert d["accounting"]["n_common_paired"] == 100 and d["plan"]["pose_review"]
+        q.write_text(original)
         # 1/49/limit/duplicate/leak cannot masquerade as full 100-unit acceptance.
         for tag, paths, limit in (("scan_one", scan_val[:1], 0),
                                   ("scan_49", scan_val[:49], 0),

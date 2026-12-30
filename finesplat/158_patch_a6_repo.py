@@ -170,8 +170,10 @@ def dynamic(s: str) -> str:
                 manifest = json.load(fp)
             self.a6_scene_meta = {}
             self.a6_excluded_frames = manifest.get("excluded_frames", {})
-            if not set(self.a6_excluded_frames).issubset(manifest["source_scene_lists"].get("hypersim", [])):
-                raise ValueError("A6 excluded_frames contains unknown or non-HS scene")
+            allowed = {p for src in ("hypersim", "wildrgbd", "gobjaverse")
+                       for p in manifest["source_scene_lists"].get(src, [])}
+            if not set(self.a6_excluded_frames).issubset(allowed):
+                raise ValueError("A6 excluded_frames contains unknown or ineligible scene")
             for src, paths in manifest["source_scene_lists"].items():
                 if src not in SOURCE_NAMES:
                     raise ValueError(f"A6 manifest unknown source {src}")

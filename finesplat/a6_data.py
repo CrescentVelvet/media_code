@@ -121,10 +121,26 @@ def masks(scene, obj, src, index, size, erode=2):
     return torch.from_numpy(bits), present
 
 
+def scan_pose_stats(frames):
+    """Check converted ScanNet++ metric W2C before any window normalization."""
+    w = np.asarray([f["w2c"] for f in frames], dtype=np.float64)
+    if (len(w) < 2 or w.shape[1:] not in ((3, 4), (4, 4)) or not np.isfinite(w).all()
+            or (w.shape[1] == 4 and not np.allclose(w[:, 3], [0, 0, 0, 1], atol=1e-6))):
+        raise ValueError("invalid ScanNet++ pose array")
+    rot = w[:, :3, :3]
+    if (np.max(np.abs(rot.transpose(0, 2, 1) @ rot - np.eye(3))) > 1e-4
+            or np.max(np.abs(np.linalg.det(rot)-1)) > 1e-4):
+        raise ValueError("non-rigid ScanNet++ pose")
+    centers = np.linalg.solve(rot, -w[:, :3, 3:4])[..., 0]
+    delta = np.linalg.norm(np.diff(centers, axis=0), axis=1)
+    return dict(max_m=float(delta.max()), median_m=float(np.median(delta)),
+                jump_index=int(delta.argmax()), review_required=bool(delta.max() > 10))
+
+
 def select(scene, obj, src, candidates, seed, scan_span=(20, 40), exclusions=None):
     frames = obj["frames"]
     rejected = (exclusions or {}).get(os.path.abspath(str(scene)), {})
-    if rejected and (src != "hypersim" or not isinstance(rejected, dict)
+    if rejected and (src not in ("hypersim", "wildrgbd", "gobjaverse") or not isinstance(rejected, dict)
                      or any(reason != "empty_depth" or not i.isdecimal() or str(int(i)) != i
                             or int(i) >= len(frames) for i, reason in rejected.items())):
         raise ValueError(f"invalid excluded_frames for {scene}: {rejected}")
@@ -157,6 +173,15 @@ def select(scene, obj, src, candidates, seed, scan_span=(20, 40), exclusions=Non
         n = sorted(int(good[perm[k]]) for k in range(10, 15))
     elif mode == "video":
         good = [i for i in candidates if usable(i)]
+        if rejected and src in ("wildrgbd", "gobjaverse") and len(good) < 15:
+            # Keep the original timeline. A sparse sequence may have just one
+            # feasible window. Never compact across gaps longer than 75 frames.
+            pool = [i for i in range(len(frames)) if usable(i)]
+            starts = [l for l, r in zip(pool, pool[14:]) if r-l <= 75]
+            if not starts:
+                raise ValueError(f"no valid 10+5 window in {scene}")
+            start = int(rng.choice(starts))
+            good = [i for i in pool if start <= i <= start+75]
         c, n = choose_context_novel_indices(good, 10, 5, "uniform", rng)
     else:
         raise ValueError(f"unknown frame_window_mode {mode}")

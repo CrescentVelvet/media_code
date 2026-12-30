@@ -864,7 +864,9 @@ def audit_region_masks(manifest: dict[str, Any], out_path: str | Path | None = N
             for region in ("wall", "floor"):
                 st = row.setdefault(region, {"present": 0, "missing": 0, "invalid": 0,
                                              "nonempty_frames": 0, "target_valid_pixels": 0,
+                                             "target_pixels": [], "diagnostic_only": [],
                                              "missing_examples": [], "invalid_examples": []})
+                outside = []
                 for fi, fr in enumerate(frames):
                     try:
                         p = (HS_MASKS.bound_path(mask_index, rows, sp, obj, fi, region)
@@ -889,7 +891,11 @@ def audit_region_masks(manifest: dict[str, Any], out_path: str | Path | None = N
                         if fi in targets:
                             m = M144.load_mask_to_grid(p, mh, mw, 768, 768, True)
                             _, valid = M144.load_depth_to_grid(fr, sp.parent, 768, 768, True, 1)
-                            st["target_valid_pixels"] += int((m & valid).sum())
+                            count = int((m & valid).sum())
+                            st["target_pixels"].append(dict(frame=fi, native=pixels, valid=count))
+                            st["target_valid_pixels"] += count
+                        elif targets and pixels:
+                            outside.append((fi, p, mh, mw))
                         st["present"] += 1
                     except Exception as exc:
                         st["invalid"] += 1
@@ -898,6 +904,24 @@ def audit_region_masks(manifest: dict[str, Any], out_path: str | Path | None = N
                                                           "error": f"{type(exc).__name__}: {exc}"[:240]})
                 st["complete"] = (st["present"] == len(frames) and st["nonempty_frames"] > 0
                                   and (not targets or st["target_valid_pixels"] > 0))
+                if rows is not None and len(targets) != 10 and len(frames) >= 20:
+                    st["complete"] = False
+                if not st["complete"]:
+                    st["reason"] = ("missing_or_invalid" if st["missing"] or st["invalid"]
+                                    else "empty_sequence" if not st["nonempty_frames"]
+                                    else "no_fixed_label" if not any(x["native"] for x in st["target_pixels"])
+                                    else "no_valid_target_support")
+                    # Additional GT frames are diagnostic only. Never change the
+                    # selected views, completeness flag or denominator.
+                    for fi, p, mh, mw in outside:
+                        try:
+                            mask = M144.load_mask_to_grid(p, mh, mw, 768, 768, True)
+                            _, valid = M144.load_depth_to_grid(frames[fi], sp.parent, 768, 768, True, 1)
+                            count = int((mask & valid).sum())
+                            if count:
+                                st["diagnostic_only"].append(dict(frame=fi, valid=count))
+                        except Exception as exc:
+                            st.setdefault("diagnostic_errors", []).append(dict(frame=fi, error=str(exc)))
                 if not st["complete"] and row["status"] == "ok":
                     row["status"] = "incomplete"
             scenes.append(row)
@@ -911,6 +935,8 @@ def audit_region_masks(manifest: dict[str, Any], out_path: str | Path | None = N
     }
     report = {"format": "E6-2-A6-region-mask-audit-v1", "ok": bool(scenes) and not summary["incomplete_scenes"],
               "summary": summary, "scenes": scenes}
+    report["eligible"] = (report["ok"] and mask_index is not None and len(scenes) == 75
+                          and all(len(set(r.get("target_indices", []))) == 10 for r in scenes))
     if out_path:
         op = Path(out_path)
         op.parent.mkdir(parents=True, exist_ok=True)
@@ -1957,6 +1983,7 @@ def _validate_ue_plan(manifest: dict, split: str, paths: list[Path],
 
 
 def _validate_scannetpp_plan(manifest: dict, paths: list[Path], limit: int) -> tuple[dict[str, Any], list[str], list[str]]:
+    from a6_data import scan_pose_stats
     plan, issues, blockers = _plan_scale_gate(paths, 50, "scannetpp", limit,
                                                "完整门禁需要 50 个唯一 val × short/long = 100 单元")
     norm_paths = {_norm_scene_path(p) for p in paths}
@@ -1974,6 +2001,16 @@ def _validate_scannetpp_plan(manifest: dict, paths: list[Path], limit: int) -> t
         blockers.append(f"scannetpp: val 与 train 重叠 {len(leak_train)} 例")
     if test and len(test) != 50:
         issues.append(f"scannetpp: test 隔离清单为 {len(test)} 例（期望 50）")
+    plan["pose_review"] = {}
+    for path in paths:
+        try:
+            pose = scan_pose_stats(json.loads(path.read_text())["frames"])
+            if pose["review_required"]:
+                plan["pose_review"][str(path)] = pose
+        except Exception as exc:
+            plan["pose_review"][str(path)] = {"error": str(exc)}
+    if plan["pose_review"]:
+        issues.append(f"scannetpp: {len(plan['pose_review'])} trajectories require pose review")
     plan.update({"n_train_overlap": len(leak_train), "n_test_overlap": len(leak_test),
                  "n_test_isolation": len(test)})
     return plan, issues, blockers
@@ -2030,14 +2067,16 @@ def main() -> int:
         mask_index = json.loads(a.hs_mask_index.read_text(encoding="utf8"))
         scenes = _manifest_val_paths(manifest, "hypersim_val")
         names = {str(p.resolve()) for p in scenes}
-        if len(scenes) != 75 or len(names) != 75 or set(mask_index["scenes"]) != names:
+        if (len(scenes) != 75 or len(names) != 75
+                or list(mask_index["scenes"]) != [str(p.resolve()) for p in scenes]):
             raise ValueError("HS mask index must cover the same 75 unique validation scenes")
     if a.audit_region_masks:
         rep = audit_region_masks(manifest, out / "region_mask_audit.json", mask_index=mask_index)
         print(f"🔍 [A6 mask audit] scenes={rep['summary']['n_scenes']} "
               f"wall_complete={rep['summary']['complete_wall']} "
               f"floor_complete={rep['summary']['complete_floor']} ok={rep['ok']}", flush=True)
-        return 0 if rep["ok"] else 2
+        scope = "eligible" if mask_index is not None or rep["summary"]["n_scenes"] == 75 else "ok"
+        return 0 if rep[scope] else 2
     if not a.repo or not a.cfg or (not a.ckpt and not a.prepare_ue_windows):
         raise SystemExit("❌ 正常评测需要 --repo --cfg --ckpt；仅审计可用 --audit-region-masks")
     repo, cfg_path = Path(a.repo).resolve(), Path(a.cfg).resolve()
@@ -2352,6 +2391,8 @@ def main() -> int:
                                        for l in labels}, metrics, ref_label, unit="unit_key")
                     for wk in ("short", "long")}
             summary["domains"][dom] = {"status": acc["status"], "planned": planned, "accounting": acc, **extra}
+            if dom == "scannetpp" and plan_meta.get("pose_review"):
+                summary["domains"][dom]["status"] = "blocked"
             continue
 
         if dom == "hisilicon":

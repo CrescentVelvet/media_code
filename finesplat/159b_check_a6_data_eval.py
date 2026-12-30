@@ -179,7 +179,23 @@ class LaunchTests(unittest.TestCase):
             self.assertEqual(ev.main(), 0)
             audit = json.loads((self.root/"region_mask_audit.json").read_text())
             self.assertEqual(audit["summary"]["complete_wall"], 75)
+            self.assertTrue(audit["eligible"])
             self.assertGreater(audit["scenes"][0]["floor"]["target_valid_pixels"], 0)
+            # Keep floor labels only outside the fixed targets. Diagnostic frames
+            # must never make the 75th scene pass.
+            targets = audit["scenes"][0]["target_indices"]
+            for i in targets:
+                src = raw/"ai_001_000/images/scene_cam_00_geometry_hdf5"
+                with h5py.File(src/f"frame.{i:04d}.semantic.hdf5", "r+") as f:
+                    f["dataset"][:] = 1
+            index = mod.export_masks([Path(scenes[0])], raw, self.root/"outside")
+            report = ev.audit_region_masks({"validations":{"hypersim_val":scenes[:1]}}, mask_index=index)
+            self.assertFalse(report["ok"])
+            self.assertFalse(report["eligible"])
+            floor = report["scenes"][0]["floor"]
+            self.assertEqual(floor["reason"], "no_fixed_label")
+            self.assertTrue(floor["diagnostic_only"])
+            self.assertFalse(set(targets) & {x["frame"] for x in floor["diagnostic_only"]})
             (out / Path(scenes[0]).stem / "floor/frame.0000.png").write_bytes(b"corrupt")
             self.assertEqual(ev.main(), 2)
 

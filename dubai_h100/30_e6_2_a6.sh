@@ -9,6 +9,19 @@ set -o pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ckpt_name() { printf "ckpt_%016d.pt" "$1"; }
 
+check_a6_inputs() {
+    "$E6_2_PY" - "$SNAP" "$A6_MANIFEST" "$A6_DATA_LIST" <<'PY' || return 1
+import importlib, json, sys
+from pathlib import Path
+snap, manifest, rows = map(Path, sys.argv[1:])
+sys.path.insert(0, str(snap))
+importlib.import_module("157_prepare_a6_data").verify(
+    json.loads(manifest.read_text()), rows.read_text().splitlines())
+PY
+    "$E6_2_PY" "$SNAP/160_eval_a6.py" --manifest "$A6_MANIFEST" --hs-mask-index "$SNAP/hs_masks.json" \
+        --out "$A6_OUT/hs_audit" --audit-region-masks
+}
+
 if [ "${1:-}" = worker ]; then
     : "${A6_OUT:?缺 A6_OUT}" "${A6_OUT_MODE:?缺 A6_OUT_MODE}" "${A6_SRC_REPO:?缺 A6_SRC_REPO}" \
       "${A6_INIT:?缺 A6_INIT}" "${E6_2_PY:?缺 E6_2_PY}" "${A6_MANIFEST:?缺 A6_MANIFEST}" \
@@ -59,6 +72,7 @@ if [ "${1:-}" = worker ]; then
     fi
     (cd "$REPO" && "$E6_2_PY" "$SNAP/13b_build_run_yaml.py" "${A6_ARGS[@]}") || { echo "❌ 13b yaml 生成/校验失败"; exit 1; }
     if [ "${A6_WORKER_STOP_AFTER:-}" = yaml ]; then echo "⏸️ [A6] worker stop-after=yaml"; exit 0; fi
+    check_a6_inputs || { echo "❌ A6 worker 数据或墙地门禁失败"; exit 1; }
 
     if [ "$A6_OUT_MODE" = calib ]; then
         echo "🧪 [A6] 固定 32 窗梯度标定 (step=3000, 4/6/4/4/3/6/5)"
@@ -163,7 +177,8 @@ export A6_OUT
 SNAP="$A6_OUT/snapshot"
 snapshot_scripts "$SNAP" "$SCRIPT_DIR/30_e6_2_a6.sh" || die "脚本快照失败"
 SNAP_PY=(156_register_a6_model 157_prepare_a6_data 158_patch_a6_repo 159_check_a6 160_eval_a6
-         161_calibrate_a6 162_prepare_a6_hs_masks 159b_check_a6_data_eval a6_data a6_step_sampler a6_runtime
+         161_calibrate_a6 162_prepare_a6_hs_masks 159b_check_a6_data_eval 159c_check_a6_integrity
+         23_prepare_dl3dv a6_data a6_step_sampler a6_runtime
          13_exp448_train 13b_build_run_yaml 11_known_camera_two_expert 12_register_known_camera_model
          12b_register_cascade_model 12c_register_alpha_bg_model 12d_register_depth_supervision_model
          143_a4_geometry_core 144_train_a4 145_eval_a4 146_prepare_a4_data 23j_prepare_wildrgbd 23g_prepare_blendedmvs
@@ -175,7 +190,8 @@ for f in "${SNAP_PY[@]}"; do
 done
 cp "$FS/configs/stage1/exp768_p8_gpp16_e6_2_a6.yaml" "$SNAP/a6_base.yaml" || die "配置快照失败"
 
-if [ -n "${A6_MANIFEST:-}" ] && [ -n "${A6_DATA_LIST:-}" ] && [ -f "${A6_MANIFEST:-}" ] && [ -f "${A6_DATA_LIST:-}" ]; then
+if [ -n "${A6_MANIFEST:-}" ] || [ -n "${A6_DATA_LIST:-}" ]; then
+    [ -s "$A6_MANIFEST" ] && [ -s "$A6_DATA_LIST" ] || die "必须同时提供有效的 manifest 和训练列表"
     echo "⏭️  [A6] 使用显式 A6_MANIFEST / A6_DATA_LIST，跳过 157"
     cp "$A6_MANIFEST" "$SNAP/a6_manifest.json" || die "manifest 快照失败"
     cp "$A6_DATA_LIST" "$SNAP/a6_train_list.txt" || die "清单快照失败"
@@ -192,12 +208,16 @@ else
     "$E6_2_PY" "$SNAP/157_prepare_a6_data.py" \
         --a4-manifest "$A6_A4_MANIFEST" --a2-list "$A6_A2_LIST" \
         --wild-raw-root "$A6_WILD_RAW_ROOT" --scan-root "$A6_SCAN_ROOT" \
+        --dl-zip-root "${A6_DL_ZIP_ROOT:-$SHARE_ROOT/dl3dv/DL3DV-ALL-2K}" --loader-repo "$A6_SRC_REPO" \
         --out-dir "$A6_OUT/data" --audit-frames "$A6_AUDIT_FRAMES" || die "A6 数据审计失败（禁止缺源回退）"
     cp "$A6_OUT/data/a6_manifest.json" "$SNAP/a6_manifest.json" || die "manifest 快照失败"
     cp "$A6_OUT/data/lists/train_a6.txt" "$SNAP/a6_train_list.txt" || die "清单快照失败"
     export A6_MANIFEST="$SNAP/a6_manifest.json" A6_DATA_LIST="$SNAP/a6_train_list.txt"
 fi
 echo "🎯 [A6] manifest=$A6_MANIFEST rows=$(wc -l < "$A6_DATA_LIST")"
+[ -s "$A6_HS_MASK_INDEX" ] || die "缺 A6_HS_MASK_INDEX（162 生成的固定 75 例索引）"
+cp "$A6_HS_MASK_INDEX" "$SNAP/hs_masks.json" || die "墙地索引快照失败"
+check_a6_inputs || die "A6 清单或 HS 固定目标墙地 75/75 审计失败"
 
 if [ -n "$A6_CALIB_FILE" ]; then
     [ -f "$A6_CALIB_FILE" ] || die "A6_CALIB_FILE 不存在: $A6_CALIB_FILE"
