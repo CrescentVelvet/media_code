@@ -1,0 +1,158 @@
+import native from 'libentry.so'
+import { StudioItem, StudioStore, put } from './StudioStore'
+
+export interface Reply {
+  ok: boolean
+  error?: string
+}
+
+export interface ArStatus {
+  previewActive: boolean
+  workerRunning: boolean
+  sessionReady: boolean
+  recording: boolean
+  lastTrackingState: number
+  lastArStatus: number
+  storageError?: boolean
+  hasWindowSurface: boolean
+  savedCount: number
+  validCount?: number
+  span?: number
+  lateral?: number
+  enqueuedCount: number
+  droppedBlur: number
+  droppedPoseInvalid: number
+  note?: string
+}
+
+export interface FrontProgress {
+  progress: number
+  stage: string
+  detail: string
+}
+
+interface Clip extends Reply {
+  count: number
+  valid: number
+  span: number
+  lateral: number
+  duration: number
+  video: boolean
+  codecError: string
+  samples: number
+}
+
+interface Front extends Reply {
+  numRegistered: number
+}
+
+interface Result extends Reply {
+  numSplats: number
+  peakLive: number
+  steps: number
+  vkSteps: number
+  vkTrainComplete: boolean
+  vkTrainFallback: boolean
+  vkTrainOverflow: number
+  numPosedViews: number
+  landmarks: number
+  shDegree: number
+  vkTrainErr?: string
+}
+
+export interface ViewReply extends Reply {
+  loadMs: number
+  numCameras: number
+  home: number
+  geometry: number
+}
+
+export interface DrawStatus {
+  geometry: number
+  shDegree: number
+  firstSwapMs: number
+  drawSplats: number
+}
+
+export function check(reply: Reply, warning: string): void {
+  if (reply.ok !== true) { throw new Error(reply.error || warning) }
+}
+
+export const frameLimit: number = 120
+export const minFrames: number = 12
+
+export function preset(mode: number): string {
+  return mode === 0 ? '快速' : '精细'
+}
+
+export function recipe(mode: number, elapsedMs: number): string {
+  const base = '' +
+    '' +
+    ''
+  return 'QP1000' + base
+}
+
+export async function prepareClip(store: StudioStore, item: StudioItem): Promise<StudioItem> {
+  const data = JSON.parse(await native.prepareClip(store.folder(item.id))) as Clip
+  check(data, '无法整理拍摄数据')
+  item.count = data.count
+  item.valid = data.valid
+  item.span = data.span
+  item.lateral = data.lateral
+  item.duration = data.duration
+  item.video = data.video
+  item.samples = data.samples
+  item.codecError = data.codecError
+  return item
+}
+
+export async function reconstruct(store: StudioStore, take: StudioItem, mode: number,
+  cancelled: () => boolean, stage: (part: number) => void, tapped: number): Promise<StudioItem> {
+  if (take.valid < minFrames) { throw new Error('有效画面不足，请慢慢绕着物体再拍一段') }
+  const work = store.folder(take.id)
+  const model = store.create(true)
+  const out = store.folder(model.id)
+  try {
+    model.title = take.title
+    model.source = store.stored(take.id) ? take.id : ''
+    model.mode = mode
+    model.count = take.count
+    const start = Date.now()
+    stage(0)
+    // This switch requests calibrated RGB and landmarks in memory. No separate
+    // network or pretrained model is required for the AR-constrained front end.
+    const poses = JSON.parse(await native.runPoseFrontend('', work, Math.min(40, take.count), 10, 60,
+      'harris', false, 'ar_sfm', 'ar_prior_schur', false, 'none', false, false, true, 2)) as Front
+    if (cancelled()) { throw new Error('已取消') }
+    check(poses, '位姿估计失败，请对准有纹理的静物并横向移动手机')
+    const posed = Date.now()
+    model.frontMs = posed - start
+    model.recipe = recipe(mode, posed - tapped)
+    stage(1)
+    const report: string = await native.runInstantGS(work, out, model.recipe)
+    const trained = Date.now()
+    if (cancelled()) { throw new Error('已取消') }
+    const result = JSON.parse(report) as Result
+    check(result, '高斯训练失败')
+    if (!result.vkTrainComplete || result.vkSteps !== result.steps || result.vkTrainFallback ||
+        result.vkTrainOverflow || !result.numSplats) {
+      throw new Error(result.vkTrainErr || '本机未完成 Vulkan 训练')
+    }
+    model.trainMs = trained - posed
+    model.totalMs = trained - start
+    model.steps = result.steps
+    model.splats = result.numSplats
+    model.peak = result.peakLive
+    model.cameras = result.numPosedViews
+    model.sh = result.shDegree
+    model.points = result.landmarks
+    stage(2)
+    put(out + '/training.json', report)
+    store.copyCover(take.id, model.id)
+    store.keep(model)
+    return model
+  } catch (error) {
+    await store.drop(model.id)
+    throw new Error((error as Error).message || '未能完成重建')
+  }
+}
