@@ -1,0 +1,123 @@
+diff --git a/entry/src/main/cpp/gs_ar_capture.cpp b/entry/src/main/cpp/gs_ar_capture.cpp
+--- a/entry/src/main/cpp/gs_ar_capture.cpp
++++ b/entry/src/main/cpp/gs_ar_capture.cpp
+@@ -4,5 +4,6 @@
+ #include "gs_npu_common.h"
+ #include "gs_stream_cache.h"
+-#include "gs_pipeline.h"
++#include "gs_pipeline.h"
++#include "studio_motion.h"
+ 
+ #undef LOG_DOMAIN
+@@ -137,5 +138,6 @@
+     bool workerRunning = false;
+     bool workerLoopExited = true;
+-    bool saverBusy = false;
++    bool saverBusy = false;
++    bool studioStorageError = false;
+     bool saverStop = false;
+     bool sessionReady = false;
+@@ -1935,6 +1937,5 @@
+     size_t n = static_cast<size_t>(w) * h * 3u;
+     bool ok = (std::fwrite(&hdr, sizeof(hdr), 1, fp) == 1) && (std::fwrite(rgb, 1, n, fp) == n);
+-    std::fclose(fp);
+-    return ok;
++    return std::fclose(fp) == 0 && ok;
+ }
+ 
+@@ -2410,5 +2411,17 @@
+         }
+ 
+-        WriteArRawRgbFile(outRgbPath, 1008, 1008, rgb1008.data());
++        if (!WriteArRawRgbFile(outRgbPath, 1008, 1008, rgb1008.data())) {
++            // Never publish a pose for an image that was not saved. Keep
++            // previously completed frames usable, and unblock the stop job.
++            std::remove(outRgbPath.c_str());
++            std::lock_guard<std::mutex> lk(g_arCap.mu);
++            g_arCap.recording = false;
++            g_arCap.active = false;
++            g_arCap.studioStorageError = true;
++            g_arCap.saveQueue.clear();
++            g_arCap.saverBusy = false;
++            g_arCap.saverDoneCv.notify_all();
++            continue;
++        }
+ 
+         if (job.saveFullYuv && (job.imgW > 1008 || job.imgH > 1008) && !job.yBuf.empty()) {
+@@ -2536,6 +2549,10 @@
+         std::sort(finalRecs.begin(), finalRecs.end(),
+                   [](const ArFrameMetaRecord &a, const ArFrameMetaRecord &b) { return a.frameIdx < b.frameIdx; });
+-        WriteArFramesMeta(wd + "/ar_frames_meta.bin", finalRecs);
+-        WriteArSessionManifest(wd, finalRecs);
++        if (!WriteArFramesMeta(wd + "/ar_frames_meta.bin", finalRecs)) {
++            std::lock_guard<std::mutex> lk(g_arCap.mu);
++            g_arCap.studioStorageError = true;
++        } else {
++            WriteArSessionManifest(wd, finalRecs);
++        }
+     }
+     DrainAndStopOverlapWorkers(discard, fastStop);
+@@ -3170,6 +3187,10 @@
+         std::sort(finalRecs.begin(), finalRecs.end(),
+                   [](const ArFrameMetaRecord &a, const ArFrameMetaRecord &b) { return a.frameIdx < b.frameIdx; });
+-        WriteArFramesMeta(wd + "/ar_frames_meta.bin", finalRecs);
+-        WriteArSessionManifest(wd, finalRecs);
++        if (!WriteArFramesMeta(wd + "/ar_frames_meta.bin", finalRecs)) {
++            std::lock_guard<std::mutex> lk(g_arCap.mu);
++            g_arCap.studioStorageError = true;
++        } else {
++            WriteArSessionManifest(wd, finalRecs);
++        }
+     }
+     if (!skipEndOverlapDrain) {
+@@ -3284,5 +3305,6 @@
+ std::string SerializeArStatusJson() {
+     std::lock_guard<std::mutex> lk(g_arCap.mu);
+-    std::ostringstream os;
++    std::ostringstream os;
++    const auto motion = studio::captureMotion(g_arCap.records, kArFlagHasPose);
+     os << "{\"active\":" << (g_arCap.active ? "true" : "false")
+        << ",\"previewActive\":" << (g_arCap.previewActive ? "true" : "false")
+@@ -3299,5 +3321,9 @@
+        << ",\"resizeMethod\":\"" << (g_arCap.useLanczos4 ? "lanczos4" : "bilinear") << "\""
+        << ",\"enqueuedCount\":" << g_arCap.enqueuedCount
+-       << ",\"savedCount\":" << g_arCap.savedCount
++       << ",\"savedCount\":" << g_arCap.savedCount
++       << ",\"storageError\":" << (g_arCap.studioStorageError ? "true" : "false")
++       << ",\"validCount\":" << motion.valid
++       << ",\"span\":" << motion.span
++       << ",\"lateral\":" << motion.lateral
+        << ",\"updateCalls\":" << g_arCap.updateCalls
+        << ",\"trackingFrames\":" << g_arCap.trackingFrames
+@@ -3363,6 +3389,5 @@
+         ok = (std::fwrite(records.data(), sizeof(ArFrameMetaRecord), records.size(), fp) == records.size());
+     }
+-    std::fclose(fp);
+-    return ok;
++    return std::fclose(fp) == 0 && ok;
+ }
+ 
+@@ -3404,5 +3429,6 @@
+ bool PoseRawToOpenCvC2w(const float poseRaw7[7], float c2wOut[16]) {
+     double qx = poseRaw7[0], qy = poseRaw7[1], qz = poseRaw7[2], qw = poseRaw7[3];
+-    double n2 = qx * qx + qy * qy + qz * qz + qw * qw;
++    double n2 = qx * qx + qy * qy + qz * qz + qw * qw;
++    if (!std::all_of(poseRaw7, poseRaw7 + 7, [](float v) { return std::isfinite(v); })) return false;
+     if (!std::isfinite(n2) || n2 < 1e-8) return false;
+     double invN = 1.0 / std::sqrt(n2);
+@@ -3914,5 +3940,6 @@
+         g_arCap.actualH = 0;
+         g_arCap.enqueuedCount = 0;
+-        g_arCap.savedCount = 0;
++        g_arCap.savedCount = 0;
++        g_arCap.studioStorageError = false;
+         g_arCap.updateCalls = 0;
+         g_arCap.trackingFrames = 0;
+@@ -4115,5 +4142,6 @@
+         g_arCap.metaFlushed = false;
+         g_arCap.enqueuedCount = 0;
+-        g_arCap.savedCount = 0;
++        g_arCap.savedCount = 0;
++        g_arCap.studioStorageError = false;
+         g_arCap.trackingFrames = 0;
+         g_arCap.pausedFrames = 0;
