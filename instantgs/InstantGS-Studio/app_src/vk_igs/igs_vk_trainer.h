@@ -1241,7 +1241,7 @@ private:
             { vk::kSpv_igs_train_forward_cache_mask, vk::kSpv_igs_train_forward_cache_mask_Bytes, "forward_cache_mask" },
             { vk::kSpv_igs_train_backward_mask, vk::kSpv_igs_train_backward_mask_Bytes, "backward_mask" },
             { vk::kSpv_igs_train_backward_atom, vk::kSpv_igs_train_backward_atom_Bytes, "backward_atom" },
-            { nullptr, 0u, "loss_patch" },
+            { vk::kSpv_igs_train_loss_patch, vk::kSpv_igs_train_loss_patch_Bytes, "loss_patch" },
             { nullptr, 0u, "backward_abs" },
             { nullptr, 0u, "backward_moment" },
             { nullptr, 0u, "backward_pack" },
