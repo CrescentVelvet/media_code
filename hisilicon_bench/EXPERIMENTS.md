@@ -65,6 +65,40 @@ D − B4_8K：heldout **−0.0001 [−0.0020, +0.0020] 13/34**、heldout_viewavg
 - 与 H100 36 场景（DL3DV + Hypersim）分开报，不混合。E6-5-2 未达 0.10 dB 门槛，不替换 E8。
 - ⚠️ v1（`e6_5_2_hisi_34_v1`）因 `140.LOWER_BETTER` 曾误把 `self_mse` 当 lower-better 使该列胜场倒置，已撤回（`b1d0bc6e`）并重跑 v2；v1 保留但作废。另修 `152` 初版漏定义 `log` 与 self alpha 错拿 heldout `al_a1` 比对。
 
+## 2026-12-30 TwinSplat B006 28K 归档权重海思 v2 评测（⚠️ 待同事确认 rotation 语义；本机，AI 执行）
+
+归档：`D:\dataset\模型结果\正式版本归档\twinsplatB006_768b_p8g16_28k.pt`（`ema` 178 键，与 E8-1-A1 的 2Xplat EMA 删 `loss_computer.*` + `_image_offset_version` 后**逐键同名同形**）+ `98a60ca2…patch`（TwinSplat gitcode B006 分支。
+只改 `src/model/stage1.py::AppearanceBackbone.gaussians_from_raw` 三处：rotation 固定 `[1,0,0,0]`、`opacity = opacity / 0.28209479177387814`（不再 +opacity_bias）、`feature = tanh(feature)*2`）。
+
+代码对照（以本机下载的 `D:\dataset\模型结果\正式版本归档\TwinSplat-B006` 为准）：`src/model/stage1.py` 的 `_stage1_tokenize_and_encode / _stage2 / _stage3 / _compute_offset_rays` 与我们的 `C:\code\2Xplat\src\model\model.py::AppearanceExpert` 逐句一致（AST 对比，差异仅 docstring 与 HR 分支）；`transformer.py / dpt_head.py / prope_custom.py / sh_eval.py` 完全相同；`gaussians.py` 仅多 background/alpha 可选参数；`camera_utils.py` 仅多两个四元数工具函数。
+`B005_768b_p8g16_eval.yaml` 与 `finesplat/configs/stage1/exp768_p8_gpp16_e6_2_depth.yaml` 的 gaussians 段一致（scale_bias −6.9 / scale_max −1.2 / max_dist 500 / sh1 / opacity0）。
+
+评测实现（不改 2Xplat）：`finesplat/151_prepare_twinsplat_b006_repo.py` 把 `2Xplat` 复制到独立副本 `_twinsplat_b006/repo_2x` 并只在副本 `src/model/model.py` 打三处补丁（B006 forward 三改；`_expand_gaussian_head` 形状匹配即 early-return；`load_state_dict` 缺 `_image_offset_version` marker 时补回，避免 70 号 missing=1 触发 72 号 `len(int)` 旧 bug）。
+`hisilicon_bench/82_eval_twinsplat_b006.sh` 依次跑 43/72 34 例重建 → 91 一致性(8+2) → 71 分布。原 `C:/code/2Xplat/src/model/model.py` sha256 未变（d2d5f355…）。
+
+### 当前结果（按 patch 字面语义：rotation = 固定单位四元数）
+
+| 项 | 数值 |
+|---|---|
+| self PSNR@704（34 例） | **19.6688**（min 14.73 / max 28.95） |
+| 91 一致性（8 输入/2 目标） | AbsRel 0.5085 ／ p90 1.6908 ／ dist cv 1.0225 ／ 目标视角 PSNR 17.44 |
+| 71 分布（前 6 场景） | depth_z 中位 4.294（p10 1.420 ／ p90 11.795）；scale 中位 0.0066（p90 0.0518） |
+| 同一管线 E8-1-A1 50K 对照 | 24.8561（case1 29.455，本机复跑一致） |
+| 其它参照 | A1 60K 23.5679 ／ A5 60K 21.2024 ／ B3 10K 18.8421 ／ A2 60K 16.5555 |
+
+产物：`D:\output\results\hisilicon_bench\twinsplat_b006_28k\`（34 例）、`gate1_v2/cons91_f.json`、`gate1_v2/diag_B006_28000.json`。未登记进 75/EVAL_SUMMARY（等 rotation 确认）。
+
+### ⚠️ 待同事确认的两个问题（决定这组数字是否正式）
+
+1. **rotation 形状**：TwinSplat-B006 的 `rotation = rotation.new_tensor([1.0, 0.0, 0.0, 0.0])` 形状是 `(4,)`；本机实测（用他们的 `Stage1Model` + B005 eval yaml 直接调 `gaussians_from_raw`）返回 `rotation.shape == (4,)`，
+   进 `GaussianRenderer.render` 报 `AssertionError`（gsplat 断言 `quats.shape == batch_dims + (N,4)`），`_render_target_views` 的 `rotation[0]` 更是标量。我方按语义展开成 `(B,N,4)` 的 [1,0,0,0]。**请确认训练 B006 时 rotation 的实际写法，或是否根本没启用这一行。**
+2. **画质低于 B005**：字面语义（旋转固定）19.67 dB；若**保留预测 rotation**（其余两处补丁照打）则 **20.8948 dB**（32/34 例更高；case1 24.89 vs 23.42）。两者都明显低于 B005/E8-1-A1 50K 的 24.8561。
+   权重证据：B006 与 B005 主干几乎未动（stage1/2/3、dpt_head、decoder.0 cosine ≥ 0.995、范数比 ≈0.98）→ 应为 B005 暖启 + 28K；
+   但 decoder head 的 feature/scale/rotation/opacity 四段 cosine 只有 0.53 / 0.21 / 0.26 / 0.88，范数比 0.10 / 0.39 / 0.14 / 0.25。**若 rotation 4 行在训练时被常数替换（零梯度），只会被 weight decay 轻度缩小且方向保持（cos≈1），与观测不符。**
+   另测 `scale_bias=-5.5137` 仅 11.81 dB（排除），−6.9 正确。疑问：B006-28K 是否本就更低？有无他们官方（VerticalCircle/DL3DV）PSNR 可对照？
+
+case1 变体排查：不打任何补丁 14.31 dB；去 tanh 16.14；opacity 改回 +bias 15.36；rotation 用预测值 24.89；完整字面补丁 23.42 —— tanh×2 与 opacity÷Y00 明确生效，仅 rotation 有歧义。
+
 ## 2026-12-29 E6-2 分支在海思 v2 的重建 + 闸门评测（本机，AI 执行）
 
 权重来自 `D:\dataset\模型结果\`（77 号导出的 EMA-only pt）。口径与 E8-1-A1 完全相同：
