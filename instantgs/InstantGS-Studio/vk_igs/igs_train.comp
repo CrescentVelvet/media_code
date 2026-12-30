@@ -409,6 +409,7 @@ void project() {
     float alpha = GET_G(i,colorAlpha,1u).w;
     float radiusWeight=pc.alphaFloor>0.003?0.003/pc.alphaFloor:1.0;
     float alpha_scale = radius_factor(alpha*radiusWeight);
+    if (enabled(kCut) && (pc.options&0x80000000u)==0u) alpha_scale = min(alpha_scale, 2.25);
     if (alpha_scale <= 0.0) return;
     float width = float(pc.u2);
     float invVar = 1.0, scaleFrac = 0.0;
