@@ -1867,6 +1867,49 @@ std::string GpuInfo() {
     return name;
 }
 
+// A faint splat in front of a surface in several views may be floating in
+// free space. Veto removal if even one view has nearby opaque support.
+static std::vector<uint8_t> Floaters(const std::vector<Gaussian> &gs,const std::vector<View> &views) {
+    constexpr int side=W/4;
+    auto project=[](const View &v,V p,float &z) {
+        const V q=v.camera(p);
+        z=q.z;
+        if (!(z>0)) return -1;
+        const float x=v.fx*q.x/z+v.cx, y=v.fy*q.y/z+v.cy;
+        if (!(x>=0 && x<W && y>=0 && y<W)) return -1;
+        return (int(y)/4)*side+int(x)/4;
+    };
+    const int count=int(views.size());
+    std::vector<std::vector<float>> depth(count,std::vector<float>(side*side));
+    TrainFor(count,[&](int i,int) {
+        for(const auto &g:gs) if(g.alpha>=.50f) {
+            float z;
+            int k=project(views[i],g.p,z);
+            if(k>=0 && (!depth[i][k] || z<depth[i][k])) depth[i][k]=z;
+        }
+    });
+    std::vector<uint8_t> drop(gs.size());
+    TrainFor(int(gs.size()),[&](int j,int) {
+        const auto &g=gs[j];
+        if(!(g.alpha>=.04f && g.alpha<.30f)) return;
+        int first=count,last=-1,votes=0;
+        for(int i=0;i<count;++i) {
+            float z;
+            int k=project(views[i],g.p,z);
+            if(k<0) continue;
+            const float d=depth[i][k];
+            if(std::abs(z-d)<.12f*d) return;
+            if(z<.72f*d) {
+                first=std::min(i,first);
+                last=i;
+                ++votes;
+            }
+        }
+        drop[j]=votes>=4 && last-first>=4;
+    });
+    return drop;
+}
+
 void Execute(void *,void *ptr) {
     Job &j=*static_cast<Job*>(ptr);
     auto fail=[&](std::string msg) { j.result="{\"ok\":false,\"error\":\""+JsonEscapeCommon(msg)+"\"}"; };
@@ -2924,6 +2967,25 @@ void Execute(void *,void *ptr) {
     const double evalPsnr=evalMse>1e-12? -10.0*std::log10(evalMse):99.0;
     ViewerNotifyTierReady(1,96,"写入高斯场景");
     const double exportStart=MonoNowMs();
+    int floatersRemoved=0;
+    double floaterMs=0;
+    // Research only. Sparse opaque coverage can misclassify valid translucent surfaces.
+    const bool filter=j.name.find("_FDEPTH")!=std::string::npos && gpuDensity && !fixedPool &&
+                      j.name.find("_DUMP_INPUT")!=std::string::npos;
+    const bool audit=filter && j.name.find("_FBEFORE")!=std::string::npos &&
+                     j.name.find("_DUMP_INPUT")!=std::string::npos;
+    std::vector<uint8_t> drop;
+    if(filter) drop=Floaters(model.gs,views);
+    // Keep slot indices stable for the second SH3 pass. Both passes use
+    // exactly the same .04 opacity threshold.
+    auto suppress=[&]() {
+        for(size_t i=0;i<drop.size();++i) if(drop[i]) {
+            model.gs[i].alpha=0;
+            ++floatersRemoved;
+        }
+    };
+    if(filter && !audit) suppress();
+    if(filter) floaterMs=MonoNowMs()-exportStart;
     std::vector<GaussianSplat> splats;
     std::vector<float> axes[3];
     for (auto &g:model.gs) {
@@ -2972,6 +3034,20 @@ void Execute(void *,void *ptr) {
     mkdir(j.scene.c_str(),0755);
 #endif
     std::string ply=j.scene+"/scene.ply",err;
+    if(audit) {
+        const auto before=j.scene+"/before.ply";
+        if(!WriteGaussianPly(before,splats,&meta.plyBytes,err)) return fail(err);
+        if(model.degree>1 && !model.writeHigher(before,splats.size())) return fail("SH audit failed");
+        size_t src=0,dst=0;
+        for(size_t i=0;i<drop.size();++i) if(model.gs[i].alpha>=.04f) {
+            if(!drop[i]) splats[dst++]=splats[src];
+            ++src;
+        }
+        if(!dst || src!=splats.size()) return fail("Invalid floater mask");
+        splats.resize(dst);
+        meta.numSplats=int(dst);
+        suppress();
+    }
     if (!WriteGaussianPly(ply,splats,&meta.plyBytes,err)) return fail(err);
     if (model.degree>1 && !model.writeHigher(ply,splats.size())) return fail("SH export failed");
     meta.totalMs=MonoNowMs()-start;
@@ -3192,6 +3268,7 @@ void Execute(void *,void *ptr) {
      <<",\"vkEllipsoids\":"<<(vkShape?"true":"false")
      <<",\"vkCull\":"<<(cullVk?"true":"false")<<",\"vkScatter\":"<<(fastVk && !portableBackward && !pipelineBackward?"true":"false")
      <<",\"faceViews\":"<<faceViews<<",\"faceMs\":"<<faceMs<<",\"faceErrors\":"<<faceErrors
+     <<",\"floatersRemoved\":"<<floatersRemoved<<",\"floaterMs\":"<<floaterMs
      <<(feedback?progress.report():"")
      <<",\"lowSteps\":"<<std::min(lowSteps,step)
      <<",\"quarterSteps\":"<<std::min(quarterSteps,step)<<",\"seedScale\":"<<(fine?.57f:1.f)
