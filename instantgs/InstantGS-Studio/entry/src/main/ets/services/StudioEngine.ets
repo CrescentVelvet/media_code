@@ -96,7 +96,8 @@ export function recipe(mode: number, elapsedMs: number): string {
   const training = mode === 0 ? 'QP480' + base + '_LIMIT_BUDGET' + budget : 'QP1000' + base + '_GROW'
   // The 1000-step path can amortize the additional per-eye scratch buffers.
   // Keep TRACE off outside profiling runs and leave the timed preset unchanged.
-  return training + '_IM01_IM02' + (mode === 0 ? '' : '_GPU02_GPU03_GPU04_GPU05')
+  const fixedOptions = '_GPU02_GPU03_GPU04_GPU05_GPU06_VEC2_GPU07'
+  return training + '_IM01_IM02' + (mode === 0 ? '' : fixedOptions)
 }
 
 export async function prepareClip(store: StudioStore, item: StudioItem): Promise<StudioItem> {
