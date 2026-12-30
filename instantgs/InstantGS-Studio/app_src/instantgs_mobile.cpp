@@ -1772,7 +1772,7 @@ struct ViewProgress {
     // image cannot hold the entire run at half resolution.
     std::vector<double> anchor, gains;
     int switchStep=0;
-    bool plateau(int step,int total) {
+    bool plateau(int step,int total,bool relative) {
         std::vector<double> diff;
         for(size_t i=0;i<level.size();++i) {
             if(!level[i].visits) return false;
@@ -1783,7 +1783,11 @@ struct ViewProgress {
         if(diff.empty()) return false;
         std::sort(diff.begin(),diff.end());
         gains.push_back(diff[(diff.size()*3)/5]);
-        if(step*100<68*total || gains.size()<2 || std::max(gains.back(),gains[gains.size()-2])>.12) return false;
+        if(gains.size()<2 || step*100<(relative?62:68)*total) return false;
+        // The absolute threshold can miss a slowdown on high-contrast
+        // subjects. Compare two windows against half the initial pace.
+        double threshold=relative?std::max(.12,.25*(gains[0]+gains[1])):.12;
+        if(std::max(gains.back(),gains[gains.size()-2])>threshold) return false;
         switchStep=step;
         return true;
     }
@@ -2196,8 +2200,10 @@ void Execute(void *,void *ptr) {
     if (quarterPct<0||halfEndPct<quarterPct||(quarterPct&&!pyramid&&!late)) return fail("Invalid pyramid schedule");
     const int quarterSteps=pairSteps*quarterPct/100;
     const bool adaptiveScale=j.name.find("_ASCALE")!=std::string::npos;
-    int lowSteps=adaptiveScale?pairSteps*84/100:std::max(2,pairSteps*halfEndPct/100);
-    // GPU submissions stay homogeneous. The 336 phase takes 16..32% of
+    const bool relativeScale=j.name.find("_AREL")!=std::string::npos;
+    if(relativeScale && !adaptiveScale) return fail("AREL needs ASCALE");
+    int lowSteps=adaptiveScale?pairSteps*(relativeScale?80:84)/100:std::max(2,pairSteps*halfEndPct/100);
+    // GPU submissions stay homogeneous. The 336 phase takes 16..32% (AREL 20..38%) of
     // the budget, with a single transition and the original density clock.
     auto checkGain=[&](int sn) {
         return adaptiveScale && sn>quarterSteps && sn<lowSteps && (sn-quarterSteps)%n==0;
@@ -2711,7 +2717,7 @@ void Execute(void *,void *ptr) {
                     if (high) { if (firstFullMse==0) firstFullMse=pairMse; lastFullMse=pairMse; }
                 }
                 int sn=segEnd+1;
-                if(checkGain(sn) && progress.plateau(sn,pairSteps)) {
+                if(checkGain(sn) && progress.plateau(sn,pairSteps,relativeScale)) {
                     lowSteps=fineStart=sn;
                 }
                 bool d=densifyAt(sn), s=structureAt(sn), p=pruneAt(sn), r=resetAt(sn);
