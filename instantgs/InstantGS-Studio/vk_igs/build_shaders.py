@@ -19,7 +19,8 @@ KERNELS = ("clear_counts project bin_count prefix bin_fill sort forward loss_bas
            "forward_duo "
            "sh_project sh_adam sh_apply "
            "forward_wave "
-           "forward_light").split()
+           "forward_light "
+           "group_project group_adam").split()
 
 
 def generate(src, kernels, output, legacy=False):

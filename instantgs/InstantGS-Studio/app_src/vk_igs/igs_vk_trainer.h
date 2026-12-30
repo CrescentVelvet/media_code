@@ -133,7 +133,7 @@ public:
         if(!ready_) reserved_sh_=SHPlanes(higher_);
         sh2_=first2;sh3_=first3;
     }
-    uint32_t SHPlanes(uint32_t active) const {return active;}
+    uint32_t SHPlanes(uint32_t active) const {return grouped_?3u*((active+3u)/4u):active;}
     uint32_t HigherTerms(uint32_t token) const {
         return !higher_ || token<sh2_ ? 0u : (higher_==12u && token>=sh3_ ? 12u : 5u);
     }
@@ -1271,8 +1271,8 @@ private:
             { nullptr, 0u, "backward_add" },
             { nullptr, 0u, "loss_pool" },
             { vk::kSpv_igs_train_forward_light, vk::kSpv_igs_train_forward_light_Bytes, "forward_light" },
-            { nullptr, 0u, "group_project" },
-            { nullptr, 0u, "group_adam" },
+            { vk::kSpv_igs_train_group_project, vk::kSpv_igs_train_group_project_Bytes, "group_project" },
+            { vk::kSpv_igs_train_group_adam, vk::kSpv_igs_train_group_adam_Bytes, "group_adam" },
             { nullptr, 0u, "forward_joint" },
             { nullptr, 0u, "backward_row" },
             { nullptr, 0u, "backward_twin" },

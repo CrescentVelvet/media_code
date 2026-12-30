@@ -462,7 +462,15 @@ void project() {
     float shG = dot(GET_G(i,sh[1],3u).xyz, b);
     float shB = dot(GET_G(i,sh[2],4u).xyz, b);
     vec3 col=GET_G(i,colorAlpha,1u).xyz + vec3(shR, shG, shB) * kShC1;
-#if defined(K_SH_PROJECT)
+#ifdef K_GROUP_PROJECT
+    for(uint k=0u;k<shCount();k+=4u) {
+        uint j=shIndex(i,3u*(k>>2u));
+        vec4 B=groupBasis(k,dir);
+        col+=vec3(dot(B,uintBitsToFloat(bank[j])),
+                  dot(B,uintBitsToFloat(bank[j+3u*kMaxGauss])),
+                  dot(B,uintBitsToFloat(bank[j+6u*kMaxGauss])));
+    }
+#elif defined(K_SH_PROJECT)
     for(uint k=0u;k<shCount();++k)
         col+=uintBitsToFloat(bank[shIndex(i,k)]).xyz*shBasis(k,dir);
 #endif
