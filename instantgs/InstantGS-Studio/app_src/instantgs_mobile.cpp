@@ -2026,6 +2026,21 @@ void Execute(void *,void *ptr) {
     if(morton && !keep) OrderByPosition(model.gs);
     if (fine) for (auto &g:model.gs) g.sigma*=.57f;
     if (aniso) for (auto &g:model.gs) g.sigmaY=g.sigmaZ=g.sigma;
+    if (flat) {
+        // For equal tangent radii only the principal normal is needed. Choose
+        // the hemisphere with a non-negative z to avoid the antipodal case.
+        model.rotations.resize(model.gs.size());
+        for(size_t i=0;i<model.gs.size();++i) {
+            auto &g=model.gs[i];
+            if(g.slot<0 || g.slot>=n) continue; // Added sparse / boundary seeds.
+            auto a=views[g.slot].z;
+            if(a.z<0.f)a=a*(-1.f);
+            auto &q=model.rotations[i].q;
+            q={1.f+a.z,{-a.y,a.x,0.f}};
+            if(!q.normalize())return fail("Invalid seed camera axis");
+            g.sigmaZ=g.sigma*(.01f*flat);
+        }
+    }
     if (rotate) model.enableRotation();
     seeds.clear();
     const size_t initialGaussians=model.gs.size();
