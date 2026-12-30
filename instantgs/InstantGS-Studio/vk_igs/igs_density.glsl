@@ -200,7 +200,9 @@ void main() {
     g.stats0.yzw=vec3(0.0);
     g.intervalGrad=vec4(0.0); g.flags.y=0u;
     bool split=k<a || (k==a && v.z<=tileMeta[dMeta+4]);
+    bool siblings=(pc.options&16u)!=0u;
     uint births=v.y+min(v.z,tileMeta[dMeta+4]);
+    if(siblings) dst+=births-uint(split);
     // Optional warm restart at the transition to fine fitting. Preserve all
     // values, accumulated visibility and EMA. The base and higher SH states
     // share bias-correction counters, so clear their moments together.
@@ -211,7 +213,7 @@ void main() {
         g.quatM=vec4(0.0); g.quatV=vec4(0.0);
     }
     if (split) {
-        uint child=tileMeta[dMeta]-tileMeta[dMeta+8]+births-1u;
+        uint child=siblings?dst+1u:tileMeta[dMeta]-tileMeta[dMeta+8]+births-1u;
         vec3 s=vec3(g.pSigma.w,g.axes.xy);
         int axis=s.y>s.x ? 1:0;
         if (s.z>s[axis]) axis=2;

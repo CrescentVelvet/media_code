@@ -1605,7 +1605,31 @@ struct Trainer {
                         gs[idx]=a; added.push_back(b);
                     }
                 }
-                {
+                if (siblings) {
+                    // Same stable survivor order and adjacent children as
+                    // the Vulkan scan. Remove victims first so expansion
+                    // can proceed backwards without overwriting a source.
+                    const int old=int(gs.size());
+                    std::vector<int> birth(old,-1);
+                    for(int i=0;i<replace;++i)birth[weak[i].second]=-2;
+                    for(int i=0;i<int(cand.size());++i)birth[cand[i].second]=i;
+                    int keep=old;
+                    if(replace) {
+                        keep=0;
+                        for(int i=0;i<old;++i)if(birth[i]!=-2){
+                            if(i!=keep){gs[keep]=gs[i];birth[keep]=birth[i];}
+                            ++keep;
+                        }
+                    }
+                    int end=keep+int(added.size());
+                    gs.resize(end);
+                    for(int i=keep-1;i>=0;--i){
+                        if(birth[i]>=0)gs[--end]=added[birth[i]];
+                        --end;
+                        if(i==end)break; // the remaining prefix stays in place
+                        gs[end]=gs[i];
+                    }
+                } else {
                     for (int i=0;i<replace;++i) gs[weak[i].second]=added[i];
                     gs.insert(gs.end(),added.begin()+replace,added.end());
                 }
