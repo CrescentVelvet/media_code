@@ -279,6 +279,76 @@ struct StereoSeed {
     }
 };
 
+// Alternative initializations for a posed sequence. The mobile record has
+// XYZ only, so all colours come from projections into training RGB images.
+// Restrict the quadratic 3-NN calculation to a bounded landmark sample.
+void SeedTracks(const std::vector<View>& views,const std::vector<V>& points,
+                std::vector<Gaussian>& result,float unit,bool tracks,bool hull) {
+    if(points.size()<4) return;
+    const int n=int(std::min<size_t>(points.size(),8192));
+    std::vector<V> xyz(n);
+    for(int i=0;i<n;++i) xyz[i]=points[size_t(i)*points.size()/n];
+    if(tracks) {
+        std::vector<Gaussian> seeds(n);
+        TrainFor(n,[&](int i,int) {
+            const V p=xyz[i];
+            float d0=1e30f,d1=d0,d2=d0;
+            for(int j=0;j<n;++j) if(j!=i) {
+                V v=p-xyz[j];
+                float d=v.dot(v);
+                if(d<d2) {
+                    d2=d;
+                    if(d2<d1)std::swap(d2,d1);
+                    if(d1<d0)std::swap(d1,d0);
+                }
+            }
+            std::array<float,64> red{},green{},blue{};
+            int votes=0;
+            int nv=std::min(64,int(views.size()));
+            for(int j=0;j<nv;++j) {
+                const auto& v=views[(size_t(j)*(views.size()-1)+(nv-1)/2)/(nv-1)];
+                V q=v.camera(p);
+                if(q.z<.05f*unit) continue;
+                float u=v.fx*q.x/q.z+v.cx-.5f,w=v.fy*q.y/q.z+v.cy-.5f;
+                if(!(u>=0 && u<W-1 && w>=0 && w<W-1)) continue;
+                int x=int(u),y=int(w);
+                V col=StereoSeed::bilinear(v.hi.data(),W,y*W+x,u-x,w-y);
+                red[votes]=col.x;green[votes]=col.y;blue[votes++]=col.z;
+            }
+            if(!votes) return;
+            auto middle=[votes](auto& a) {
+                auto m=a.begin()+votes/2;
+                std::nth_element(a.begin(),m,a.begin()+votes);
+                return *m;
+            };
+            float radius=std::sqrt((d0+d1+d2)/3.f);
+            seeds[i]={p,{middle(red),middle(green),middle(blue)},
+                      std::clamp(radius,.00035f*unit,.05f*unit),.20f};
+        });
+        for(auto& g:seeds)if(g.alpha>0)result.push_back(g);
+    }
+    if(!hull) return;
+    // Same number of face samples and initial opacity as InstantGS.
+    float lo[3]={xyz[0].x,xyz[0].y,xyz[0].z},hi[3]={lo[0],lo[1],lo[2]};
+    for(V v:xyz) {
+        float a[3]={v.x,v.y,v.z};
+        for(int d=0;d<3;++d){lo[d]=std::min(lo[d],a[d]);hi[d]=std::max(hi[d],a[d]);}
+    }
+    constexpr int side=16;
+    float r=((hi[0]-lo[0])+(hi[1]-lo[1])+(hi[2]-lo[2]))/(3*side);
+    r=std::clamp(r,.00035f*unit,.05f*unit);
+    for(int face=0;face<6;++face) for(int a=0;a<side;++a) for(int b=0;b<side;++b) {
+        float p[3];
+        int dim=face/2,i=(dim+1)%3,j=(dim+2)%3;
+        p[dim]=(face&1)?hi[dim]:lo[dim];
+        p[i]=lo[i]+float(a)/(side-1)*(hi[i]-lo[i]);
+        p[j]=lo[j]+float(b)/(side-1)*(hi[j]-lo[j]);
+        result.push_back({{p[0],p[1],p[2]},{.5f,.5f,.5f},r,.05f});
+    }
+}
+
+// Coarse depth from the nearest BA point in the image, then a local
+// inverse-depth search with two neighboring cameras. All views train.
 void Seed(const std::vector<View> &views, const std::vector<V> &points,
           int index, std::vector<Gaussian> &out, bool spatial=false, bool wide=false, float seedBudget=72000.f,
           bool stereo=false,bool thin=false,bool faint=false,bool broad=false,bool rankSeeds=false) {
@@ -1838,6 +1908,7 @@ void Execute(void *,void *ptr) {
     for (auto &v:seeds) model.gs.insert(model.gs.end(),v.begin(),v.end());
     const size_t gridCandidates=model.gs.size();
     const size_t gridPoints=model.gs.size();
+    if(tracks || mixed || hull)SeedTracks(views,points,model.gs,model.depthUnit,tracks||mixed,hull);
     const size_t extraSeeds=model.gs.size()-gridPoints;
     if (model.gs.size()>size_t(model.liveLimit)) {
         // Stratified selection across the full camera sequence, never padding
