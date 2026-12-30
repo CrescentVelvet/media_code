@@ -1191,8 +1191,15 @@ void loss_ssim1() {
 #undef IGS_SSIM_TAP
     vec3 mx, my, da, db, dc;
     finish_ssim(sx, sy, sxx, syy, sxy, mx, my, da, db, dc);
+#ifdef K_AFFINE_SSIM
+    // The SSIM derivative at a neighbour is affine in the centre
+    // prediction and target. Fold both local means into its constant.
+    db*=2.0;
+    da=fma(-dc,my,fma(-db,mx,da));
+#else
     work[kWorkMuX * kMaxN + pix] = vec4(mx, 0.0);
     work[kWorkMuY * kMaxN + pix] = vec4(my, 0.0);
+#endif
     work[kWorkDA * kMaxN + pix] = vec4(da, 0.0);
     work[kWorkDB * kMaxN + pix] = vec4(db, 0.0);
     work[kWorkDC * kMaxN + pix] = vec4(dc, 0.0);
@@ -1224,6 +1231,14 @@ void loss_ssim2() {
     vec3 px = work[kWorkFinal * kMaxN + pix].xyz;
     vec3 py = targets[pc.u1 + pix].xyz;
     vec3 gs = vec3(0.0);
+#ifdef K_AFFINE_LOSS
+    vec3 sb=vec3(0.0),sc=vec3(0.0);
+#define IGS_SSIM_GRAD(IDX, W) { \
+        gs+=work[kWorkDA*kMaxN+(IDX)].xyz*(W); \
+        sb+=work[kWorkDB*kMaxN+(IDX)].xyz*(W); \
+        sc+=work[kWorkDC*kMaxN+(IDX)].xyz*(W); \
+    }
+#else
 #define IGS_SSIM_GRAD(IDX, W) { \
         vec3 da = work[kWorkDA * kMaxN + (IDX)].xyz; \
         vec3 db = work[kWorkDB * kMaxN + (IDX)].xyz; \
@@ -1232,10 +1247,14 @@ void loss_ssim2() {
         vec3 my = work[kWorkMuY * kMaxN + (IDX)].xyz; \
         gs += (da + db * (px - mx) * 2.0 + dc * (py - my)) * (W); \
     }
+#endif
     IGS_SSIM_GRAD(i00, wc) IGS_SSIM_GRAD(i01, we) IGS_SSIM_GRAD(i02, wc)
     IGS_SSIM_GRAD(i10, we) IGS_SSIM_GRAD(i11, wm) IGS_SSIM_GRAD(i12, we)
     IGS_SSIM_GRAD(i20, wc) IGS_SSIM_GRAD(i21, we) IGS_SSIM_GRAD(i22, wc)
 #undef IGS_SSIM_GRAD
+#ifdef K_AFFINE_LOSS
+    gs=fma(sb,px,fma(sc,py,gs));
+#endif
 #ifdef K_LOSS_FUSED
     vec3 d=px-py;
     float err=subgroupAdd(validPixel?dot(d,d):0.0);

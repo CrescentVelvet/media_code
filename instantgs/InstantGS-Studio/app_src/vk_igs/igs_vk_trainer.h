@@ -755,8 +755,8 @@ public:
                     Dispatch(P_PATCH,(width+15u)/16u,tiles_y,1u,pc);
                     EmptyProfile();
                 } else {
-                    Dispatch(P_LOSS_SSIM1, groups_p, 1u, 1u, pc);
-                    Dispatch(fused_?P_LF:P_LOSS_SSIM2, groups_p, 1u, 1u, pc);
+                    Dispatch(affine_?P_AFFINE1:P_LOSS_SSIM1, groups_p, 1u, 1u, pc);
+                    Dispatch(affine_?P_AFFINE2:fused_?P_LF:P_LOSS_SSIM2, groups_p, 1u, 1u, pc);
                 }
                 pc = Push{}; pc.u0 = width; pc.u1 = call_index;
                 if (fused_) pc.u2=sweep_?(width/28u)*(width/6u):patch_loss_?((width+15u)/16u)*tiles_y*4u:groups_p*2u;
@@ -1254,8 +1254,8 @@ private:
             { nullptr, 0u, "sort_reg" },
             { vk::kSpv_igs_train_forward_duo, vk::kSpv_igs_train_forward_duo_Bytes, "forward_duo" },
             { nullptr, 0u, "backward_dot" },
-            { nullptr, 0u, "affine_ssim" },
-            { nullptr, 0u, "affine_loss" },
+            { vk::kSpv_igs_train_affine_ssim, vk::kSpv_igs_train_affine_ssim_Bytes, "affine_ssim" },
+            { vk::kSpv_igs_train_affine_loss, vk::kSpv_igs_train_affine_loss_Bytes, "affine_loss" },
             { nullptr, 0u, "backward_strip" },
             { nullptr, 0u, "backward_pixel" },
             { nullptr, 0u, "backward_pair" },
