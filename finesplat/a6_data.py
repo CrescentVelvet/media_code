@@ -65,10 +65,11 @@ def annotations(scene, obj, src, index):
     if not isinstance(raw_regions, dict):
         raise MaskError(f"opaque_regions must be a mapping: {type(raw_regions).__name__}")
     explicit = dict(raw_regions)
-    if frame.get("opaque_mask_path"):
-        explicit["opaque"] = frame["opaque_mask_path"]
-    if src == "ue" and frame.get("face_inner_mask_path"):
-        explicit["face"] = frame["face_inner_mask_path"]
+    for field, key in (("opaque_mask_path", "opaque"), ("face_inner_mask_path", "face")):
+        if frame.get(field) and (key != "face" or src == "ue"):
+            if key in explicit and explicit[key] != frame[field]:
+                raise MaskError(f"conflicting explicit {key} annotations")
+            explicit[key] = frame[field]
     if explicit:
         if not set(explicit) <= set(REGIONS):
             raise MaskError(f"unknown opaque_regions {explicit}")
@@ -78,10 +79,17 @@ def annotations(scene, obj, src, index):
                 raise MaskError(f"missing explicit mask {path}")
         return paths
     stem = Path(frame["file_path"]).stem
-    nums = re.findall(r"\d+", stem)
-    fid = int(frame.get("frame_id", nums[-1] if nums else index))
-    stems = dict.fromkeys([stem, f"frame.{fid:05d}", f"{fid:05d}",
-                           f"frame.{index:05d}", f"{index:05d}"])
+    def names(f):
+        name = Path(f["file_path"]).stem
+        ids = {name}
+        number = re.fullmatch(r"(?:frame[._-]?)?(\d+)", name)
+        fid = f.get("frame_id", number[1] if number else None)
+        if fid is not None and str(fid).isdecimal():
+            ids.update((f"frame.{int(fid):05d}", f"{int(fid):05d}"))
+        return ids
+
+    stems = names(frame)
+    found = {}
     dirs = []
     if src == "ue":
         # 146b writes <scene>/face_masks/<stem>.png (face_inner) + regions/<stem>.npz.
@@ -100,8 +108,12 @@ def annotations(scene, obj, src, index):
             if len(matches) > 1:
                 raise MaskError(f"ambiguous masks {matches}")
             if matches:
-                return {key: matches[0]}
-    return {}
+                if key in found and found[key] != matches[0]:
+                    raise MaskError(f"multiple {key} files for {stem}")
+                if any(i != index and name in names(f) for i,f in enumerate(obj["frames"])):
+                    raise MaskError(f"ambiguous frame ID {name}")
+                found[key] = matches[0]
+    return found
 
 
 def masks(scene, obj, src, index, size, erode=2):
@@ -218,6 +230,8 @@ def load_targets(ds, obj, path, src, indices, size, scale, depth, valid):
 
 
 def fetch(ds, item, attempts=6):
+    if getattr(getattr(ds, "config", None), "a7", None):
+        attempts = min(2, attempts)  # A7 may retry a window, never substitute a scene.
     origin, bucket, seed = item
     original = ds.data_path[origin]
     meta = ds.a6_scene_meta[os.path.abspath(str(original))]

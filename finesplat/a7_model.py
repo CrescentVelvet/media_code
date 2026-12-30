@@ -191,7 +191,20 @@ def classes(repo):
 
         def _render_and_compute_loss(self, g, cameras, images):
             self._a6_parity = not self.training
-            out, metrics = super()._render_and_compute_loss(g, cameras, images)
+            from unittest.mock import patch
+            from a7_audit import background
+            original_bg = base.apply_random_background_mse
+            extra = {}
+
+            def logged(rgb, alpha, mask, gt, *args, **kwargs):
+                err, info = original_bg(rgb, alpha, mask, gt, *args, **kwargs)
+                with torch.no_grad():
+                    extra.update(background(info,mask,err,rgb,gt))
+                return err, info
+
+            with patch.object(base, "apply_random_background_mse", logged):
+                out, metrics = super()._render_and_compute_loss(g, cameras, images)
+            self._a6_last_stats["bg"].update(extra)
             stats = self._a6_last_stats
             stats["coverage"]["c_grad_active"] = stats["coverage"]["n_grad_active"] = False
             with torch.no_grad():

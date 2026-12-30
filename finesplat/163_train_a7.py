@@ -6,6 +6,9 @@ import os
 import random
 import sys
 import time
+import importlib
+import a7_switch as switch
+import a7_audit as audit
 from pathlib import Path
 
 import numpy as np
@@ -20,7 +23,7 @@ import a7_probe as probe
 from a6_step_sampler import A6StepSampler, fixed_windows
 from a7_model import (CONFIG, HERE, A2_DIGESTS, activate, a2_ema, classes, packed, require,
                       sha, split_head, validate)
-from a7_state import Run, check_meta, rank_world, restore_rng, rng_state
+from a7_state import Run, check_integrity, rank_world, restore_rng, rng_state
 
 MODES = ("parity", "preflight", "protect", "calib", "sh0", "unlock", "sh1")
 
@@ -35,7 +38,8 @@ def load(path):
 
 def identity(cfg, repo):
     names = ("a7_model.py", "a7_probe.py", "a7_state.py", "a7_calibration.py", "163_train_a7.py",
-             "12d_register_depth_supervision_model.py")
+             "12d_register_depth_supervision_model.py","a7_audit.py","a7_switch.py","a7_evidence.py",
+             "164_prepare_a7_data.py","165_eval_a7.py","166_decide_a7.py","23_prepare_dl3dv.py")
     return dict(recipe=a6_runtime.effective_config(cfg), repo=a6_runtime.run_repo_hash(repo),
                 vgg=a6_runtime.vgg_sha256(repo), manifest=sha(cfg.data.a6_manifest),
                 data=sha(cfg.data.data_path), base=a6_runtime.code_hash(HERE),
@@ -67,22 +71,42 @@ def preflight_gate(path, identity):
     from collections import Counter
     from a6_step_sampler import DEFAULT_WEIGHTS
     ck = load(path/ckpt_name(200))
-    check_meta(ck)
-    require(ck["config"] == identity and ck["preflight"] and ck["step"] == 200, "预检断点不符")
+    check_integrity(ck)
+    require(dict(identity,preflight_id=ck["config"]["preflight_id"]) == ck["config"] and ck["preflight"] and ck["step"] == 200, "预检断点不符")
     counts = Counter()
     hits = 0
+    totals = {s:[0,0] for s in DEFAULT_WEIGHTS}
+    job = sha(path/ckpt_name(200))
     for rank in range(8):
         root = path/f"rank{rank}"
-        require(json.loads((root/"done.json").read_text())["step"] == 200, "预检未完成")
+        done = json.loads((root/"done.json").read_text())
+        require(done["step"] == 200 and done["checkpoint"] == job and done["rank"]==rank
+                and done["log"]==sha(root/"steps.jsonl") and done["restart"]==sha(root/"restart_101.json")
+                and done["run"]==ck["config"]["preflight_id"], "预检未完成或拼接")
+        restart = json.loads((root/"restart_101.json").read_text())
         lines = (root/"steps.jsonl").read_text().splitlines()
         require(len(lines) == 200, "预检缺步")
         for i, line in enumerate(lines, 1):
             row = json.loads(line)
             require(i == row["step"] and row["dc_delta"] > 0, "预检更新异常")
-            counts[row["stats"]["source"]] += 1
+            require(row["rank"]==rank and row["run"]==done["run"],"预检拼接")
+            if i==101:
+                require(restart["step"]==i and restart["batch"] and restart["state"]
+                        and restart["render"]==row["render"] and restart["background"]==row["stats"]["bg"]
+                        and restart["loss"]==row["loss"] and restart["lr"]==row["lr"], "预检 101 重放")
+            eligible, enabled = audit.replay(row,rank)
+            source = row["stats"]["source"]
+            totals[source][0] += eligible
+            totals[source][1] += enabled
+            counts[source] += 1
             hits += row["stats"]["bg"]["enabled_views"]
+    for n,k in totals.values():
+        audit.check_rate(n,k)
+    audit.check_rate(sum(n for n,k in totals.values()),hits)
+    print("background eligible/hit",totals,flush=True)
     require(counts == {k: round(w*1600) for k,w in DEFAULT_WEIGHTS.items()} and hits > 0,
             f"预检采样或随机背景异常 {counts} hits={hits}")
+    return ck["health"]
 
 
 def gradient_probe(model, pair, step, groups):
@@ -116,19 +140,6 @@ def diagnostic_model(Model, cfg, state, device):
     return model
 
 
-def unlock_check(run, pair, Model, out, device):
-    before = probe.capture(run.model, pair)
-    ema = diagnostic_model(Model, run.cfg, run.ema, device)
-    ema_before = probe.capture(ema, pair)
-    run.unlock(run.step)
-    ema.gaussian_decoder[1].direction_enabled = True
-    result = dict(model=probe.compare(before, probe.capture(run.model, pair)),
-                  ema=probe.compare(ema_before, probe.capture(ema, pair)))
-    result["grad"] = gradient_probe(run.model, pair, run.step+1,
-                                    ("dc", "direction", "geo", "dpt", "shared"))
-    probe.write(out, result)
-
-
 def protect_check(run, reference, baseline, pair, Model, out, device):
     step = run.step
     ema = diagnostic_model(Model, run.cfg, run.ema, device)
@@ -154,7 +165,7 @@ def initialize(args, cfg, Original, Model, pair, ident, device):
         state, digest = a2_ema(args.init)
         ident["a2"] = digest
         if args.mode == "protect":
-            preflight_gate(args.preflight_dir, ident)
+            probe.write(args.out/"preflight_background.json",preflight_gate(args.preflight_dir, ident))
         original, fresh = Original(cfg).to(device), Model(cfg).to(device)
         baseline = probe.zero(original, fresh, state, pair, args.out/"zero.json")
         reference = {k: v.clone() for k, v in packed(fresh).items()}
@@ -176,6 +187,25 @@ def initialize(args, cfg, Original, Model, pair, ident, device):
     return run, baseline, reference
 
 
+def approved(path):
+    # Full history can span eight large optimizer checkpoints on shared storage.
+    # Only the leader reads the archives. All ranks verify the selected hash.
+    rank, world = rank_world()
+    message = [None]
+    if rank == 0:
+        try:
+            result = importlib.import_module("166_decide_a7").recheck(path)
+            message[0] = dict(step=result["step"],sha256=result["sha256"],digest=sha(path))
+        except Exception as exc:
+            message[0] = dict(error=f"{type(exc).__name__}: {exc}")
+    if world>1:
+        dist.broadcast_object_list(message,src=0)
+    result = message[0]
+    require("error" not in result, str(result))
+    require(result["digest"]==sha(path),"决策摘要跨卡不一致")
+    return result
+
+
 def execute(a, cfg, device):
     from src.commands.train import build_input_target_dicts
     from src.datasets.dynamic_dataset import DynamicInputDataset
@@ -186,6 +216,7 @@ def execute(a, cfg, device):
     ds = DynamicInputDataset(cfg)
     sampler = A6StepSampler(ds, cfg, world, rank)
     manifest = sampler.manifest
+    importlib.import_module("164_prepare_a7_data").verify(manifest,a.list.read_text().splitlines())
     require(manifest["experiment"] == "E6-2-A7" and
             len(manifest["source_scene_lists"]["scannetpp"]) == 856 and
             len(manifest["validations"]["scannetpp_val"]) == 50 and
@@ -194,15 +225,20 @@ def execute(a, cfg, device):
             {k:len(v) for k,v in manifest["wildrgbd_categories"].items()} ==
             {"cake":252,"cellphone":75,"razor":584}, "七源清单不符")
     ident = identity(cfg, a.repo)
+    if a.device_report:
+        ident["device"] = sha(a.device_report)
+    if a.mode=="preflight":
+        ident["preflight_id"] = str(a.out.parent)
     _, item = fixed_windows(sampler)[0]
     sample = ds[item]
     pair = build_input_target_dicts(default_collate([sample]), device)
     ident["fixed"] = calibration.window(sample, "hypersim", item)
     if a.mode == "calib":
         ck = load(a.resume)
-        check_meta(ck)
+        check_integrity(ck)
         protection_gate(ck["ledger"])
         ident["a2"] = ck["config"]["a2"]
+        ident["device"] = ck["config"]["device"]
         require(ident["a2"] in A2_DIGESTS, "A7 标定起点不符")
         require(ck["config"] == ident and ck["step"] == 1000 and not ck["preflight"], "需要正式 1K")
         model = Model(cfg).to(device)
@@ -224,7 +260,18 @@ def execute(a, cfg, device):
         bind = dict(identity=ident, checkpoint=sha(a.resume))
         locked = calibration.verify(a.calibration, sampler, bind, cfg.training.a6_input_distance_weight)
         verify_lock(locked)
-        run.joint(dict(weights=locked, sha256=sha(a.calibration)))
+        run.joint(dict(weights=locked, sha256=sha(a.calibration), report=str(a.calibration),
+                       initial=str(a.resume), checkpoint=bind["checkpoint"]))
+    elif run.lock:
+        lock = run.lock
+        require(sha(lock["initial"])==lock["checkpoint"] and sha(lock["report"])==lock["sha256"],
+                "标定或 1K 文件已变")
+        verified = calibration.verify(lock["report"],sampler,dict(identity=ident,checkpoint=lock["checkpoint"]),
+                                      cfg.training.a6_input_distance_weight)
+        require(verified==lock["weights"],"三项标定与断点不一致")
+    if run.switch is None and run.step and run.step%5000==0:
+        run.parents[str(run.step)] = sha(a.resume)
+        run.health = {}
     if run.lock:
         verify_lock(run.lock["weights"])
         for key, value in run.lock["weights"].items():
@@ -232,78 +279,96 @@ def execute(a, cfg, device):
     if run.step == 1000:
         probe.write(a.out/"joint_grad.json", gradient_probe(run.model, pair, 4000,
                                                             ("dc", "geo", "dpt", "shared")))
+    previous = a.resume
     if a.mode == "unlock":
-        import importlib
-        decision = importlib.import_module("166_decide_a7").recheck(a.decision)
+        decision = approved(a.decision)
         require(decision["step"] == run.step and decision["sha256"] == sha(a.resume), "解锁证据不匹配")
-        unlock_check(run, pair, Model, a.out/"switch.json", device)
-    model = run.model
-    model.train()
-    if world > 1:
-        run.check_sync()
-        model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[device.index],
-                                                         broadcast_buffers=False, find_unused_parameters=True)
+        limits = json.loads(a.limits.read_text())
+        switch.validate_limits(limits,decision["sha256"])
+        binding = dict(path=str(a.decision), digest=sha(a.decision),limits=limits)
+        model = switch.boundary(run,pair,Model,a.out/"switch.json",device,binding,diagnostic_model,gradient_probe)
+        previous = a.out.parent/"T2.pt"
+        run.save(previous)
+    else:
+        if run.switch is not None:
+            dec = run.decision
+            proof = approved(dec["path"])
+            switch.validate_limits(dec["limits"],proof["sha256"])
+            require(proof["digest"]==dec["digest"] and proof["step"]==run.switch and
+                    proof["sha256"]==run.parents[str(run.switch)],"SH1 证据失效")
+        model = switch.wrap(run)
     sampler.set_start_step(run.step)
     sampler.stop_steps = end
     loader = DataLoader(ds, batch_sampler=sampler, num_workers=cfg.training.num_workers,
                         generator=torch.Generator().manual_seed(777+rank), pin_memory=True)
-    if a.resume:
-        restore_rng(load(a.resume)["rng"][rank])
+    if previous:
+        restore_rng(load(previous)["rng"][rank])
     t0 = time.monotonic()
     torch.cuda.reset_peak_memory_stats()
     with (a.out/"steps.jsonl").open("x", encoding="utf8") as log:
         for batch in loader:
             step = run.step+1
-            run.model.set_training_step(step)
             inputs = build_input_target_dicts(batch, device)
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                loss = model(*inputs).loss_metrics.loss
-            row = run.update(loss)
-            row.update(loss=float(loss.detach()), elapsed=time.monotonic()-t0,
+            row = switch.advance(run,model,inputs)
+            row.update(rank=rank,run=str(a.out.parent),elapsed=time.monotonic()-t0,
                        peak_bytes=torch.cuda.max_memory_allocated(), stats=run.model._a6_last_stats,
                        scene=batch["scene_path"], retries=batch["retries"],
                        seed=batch["sample_seed"].tolist(), indices=batch["target_indices"].flatten().tolist())
+            audit.replay(row,rank)
+            first = run.switch is not None and step==run.switch+1
+            check = (a.mode=="preflight" and step==101) or (
+                run.switch is not None and step-run.switch in (1,2))
+            if check:
+                ck = load(previous)
+                if first:
+                    probe.write(a.out/"T3.json",switch.first_step(run,ck,pair,Model,diagnostic_model,
+                                                                device,run.decision["limits"],row))
+                rec = next(r for r in sampler.iter_records(step-1,step) if r["rank"]==rank)
+                again = ds[(rec["scene_idx"],0,rec["sample_seed"])]
+                rebuilt = build_input_target_dicts(default_collate([again]),device)
+                require(switch.fingerprint(inputs)==switch.fingerprint(rebuilt)
+                        and batch["scene_path"]==[again["scene_path"]], "断点下一批不一致")
+                probe.write(a.out/f"restart_{step}.json",switch.restart_check(run,Model,device,ck,rebuilt,row))
+                del rebuilt,again,ck
+            run.observe(row)
             log.write(json.dumps(row, allow_nan=False)+"\n")
             log.flush()
             if step in probe.CHECKS:
                 state = rng_state()
                 protect_check(run, reference, baseline, pair, Model, a.out, device)
                 restore_rng(state)
-            if step == end or step % cfg.training.checkpoint_every == 0 or step in (100, 500):
-                run.save(a.out.parent/ckpt_name(step))
-                if a.mode == "preflight" and step == 100:
-                    restored = Run.resume(Model(cfg).to(device), cfg, ident,
-                                          load(a.out.parent/ckpt_name(step)), True)
-                    probe.weights(packed(run.model), packed(restored.model))
-                    probe.weights(run.ema, restored.ema)
-                    require(all(torch.equal(v, restored.opt.state[restored.head.dc][k])
-                                for k,v in run.opt.state[run.head.dc].items()), "AdamW 重载不一致")
-                    del restored
+            if first or step == end or step % cfg.training.checkpoint_every == 0 or step in (100, 500):
+                previous = a.out.parent/ckpt_name(step)
+                run.save(previous)
             if rank == 0 and step % 20 == 0:
                 print(f"✅ {step}/{end} loss={row['loss']:.6f}", flush=True)
     require(run.step == end, "未到达验收点")
-    probe.write(a.out/"done.json", dict(step=end, phase="SH1" if run.switch else "SH0"))
+    done = dict(step=end,phase="SH1" if run.switch else "SH0",rank=rank)
+    if a.mode=="preflight":
+        done.update(checkpoint=sha(previous),log=sha(a.out/"steps.jsonl"),
+                    restart=sha(a.out/"restart_101.json"),run=str(a.out.parent))
+    probe.write(a.out/"done.json",done)
 
 
 def main():
     os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("mode", choices=MODES)
-    for arg in ("repo", "manifest", "list", "out", "resume", "init", "calibration", "decision"):
+    for arg in ("repo", "manifest", "list", "out", "resume", "init", "calibration", "decision", "limits","device-report"):
         p.add_argument("--"+arg, type=Path, required=arg in ("repo","manifest","list","out"))
     p.add_argument("--cfg", type=Path, default=CONFIG)
     p.add_argument("--preflight-dir", type=Path)
     a = p.parse_args()
     if a.mode in ("parity","preflight","protect") and not a.init:
         p.error("需要 --init 指向 A2-60K")
-    if a.mode == "parity" and a.resume:
-        p.error("零步对拍不接受 --resume")
+    if a.mode in ("parity","preflight") and a.resume:
+        p.error("零步和独立预检不接受 --resume")
     if a.mode == "protect" and not a.preflight_dir:
         p.error("需要独立 200 步 --preflight-dir")
     if a.mode in ("calib","sh0","unlock","sh1") and not a.resume:
         p.error("需要 --resume 指向完整 A7 断点")
-    if a.mode == "unlock" and not a.decision:
-        p.error("需要 --decision 指向 166 决策")
+    if a.mode == "unlock" and not (a.decision and a.limits):
+        p.error("需要 --decision 和 --limits")
     for k,v in vars(a).items():
         if isinstance(v, Path):
             setattr(a, k, v.resolve())
@@ -311,6 +376,9 @@ def main():
     cfg = OmegaConf.load(a.cfg)
     validate(cfg)
     cfg.data.data_path, cfg.data.a6_manifest = str(a.list), str(a.manifest)
+    if a.mode not in ("calib","parity"):
+        require(a.device_report,"缺端侧激活报告")
+        audit.device_probe(a.device_report)
     sys.path.insert(0, str(a.repo))
     os.chdir(a.repo)
     local = int(os.environ.get("LOCAL_RANK", 0))

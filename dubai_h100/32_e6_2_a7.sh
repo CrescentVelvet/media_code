@@ -18,7 +18,7 @@ if [ "${1:-}" = worker ]; then
         ref="A5=${A7_A5:-}"
         [ -z "${A7_BEST_SH0:-}" ] || ref="SH0=$A7_BEST_SH0"
         eval_args=(--ckpt "$ref" --ckpt "A7=$A7_RESUME" --strict --save-visuals
-                   --hs-mask-index "$A7_HS_INDEX" --ue-windows "$A7_UE_WINDOWS"
+                   --hs-policy "$snap/hs-policy.json" --hs-mask-index "$A7_HS_INDEX" --ue-windows "$A7_UE_WINDOWS"
                    --out "$A7_OUT/eval")
         [ "$A7_MODE" = eval-dev ] || eval_args+=(--hisi-root "$A7_HISI" --roi-json "$A7_ROI")
         exec "$E6_2_PY" "$snap/165_eval_a7.py" "${common[@]}" "${eval_args[@]}"
@@ -26,11 +26,12 @@ if [ "${1:-}" = worker ]; then
     common+=(--out "$A7_OUT" --list "$snap/train.txt")
     case "$A7_MODE" in
         parity|preflight|protect) common+=(--init "$A7_INIT") ;;
-        unlock) common+=(--decision "$A7_DECISION") ;;
+        unlock) common+=(--decision "$A7_DECISION" --limits "$snap/limits.json") ;;
     esac
     if [ -n "${A7_RESUME:-}" ]; then common+=(--resume "$A7_RESUME"); fi
     if [ -n "${A7_CALIB:-}" ]; then common+=(--calibration "$snap/calibration.json"); fi
     if [ "$A7_MODE" = protect ]; then common+=(--preflight-dir "$A7_PREFLIGHT"); fi
+    [ ! -f "$snap/device.json" ] || common+=(--device-report "$snap/device.json")
     launch=("$E6_2_PY" -m torch.distributed.run --standalone --nproc_per_node="$A7_NPROC")
     "${launch[@]}" "$snap/163_train_a7.py" "$A7_MODE" "${common[@]}" || exit 1
     if [ "$A7_MODE" = calib ]; then
@@ -69,12 +70,16 @@ files=(11_known_camera_two_expert 12_register_known_camera_model 12d_register_de
        140_eval_dual_forward 143_a4_geometry_core 144_train_a4 145_eval_a4
        146_prepare_a4_data 147_register_a5_model 156_register_a6_model 157_prepare_a6_data
        158_patch_a6_repo 159_check_a6 160_eval_a6 161_calibrate_a6 162_prepare_a6_hs_masks
+       23_prepare_dl3dv a7_switch a7_evidence a7_audit
        a6_runtime a6_data a6_step_sampler a7_model a7_state a7_probe a7_calibration
        163_train_a7 164_prepare_a7_data 165_eval_a7 166_decide_a7)
 for f in "${files[@]}"; do cp "$fs/$f.py" "$snap/" || die "缺快照依赖 $f"; done
 if [ "$A7_MODE" = data ]; then
     if [ "${A7_DRY_RUN:-0}" = 1 ]; then echo "✅ $snap (dry run)"; exit 0; fi
+    "$E6_2_PY" "$snap/158_patch_a6_repo.py" --prepare-copy "$E6_2_REPO_2X" "$A7_OUT/repo" --require-vgg || exit 1
+    "$E6_2_PY" "$snap/158_patch_a6_repo.py" --repo "$A7_OUT/repo" || exit 1
     exec "$E6_2_PY" "$snap/164_prepare_a7_data.py" --out-dir "$A7_OUT/data" \
+        --dl-zip-root "${A7_DL_ZIP_ROOT:-$SHARE_ROOT/dl3dv/DL3DV-ALL-2K}" --loader-repo "$A7_OUT/repo" \
         --a4-manifest "${A7_A4_MANIFEST:-$E6_2_BASE/a4_data/a4_manifest.json}" \
         --a2-list "${A7_A2_LIST:-$E6_2_BASE/lists/train_mix_e6_2A.txt}" \
         --wild-raw-root "${A7_WILD_ROOT:-$SHARE_ROOT/datasets/wildrgbd/data}" \
@@ -88,14 +93,27 @@ case "$A7_MODE" in
 esac
 case "$A7_MODE" in
     protect) [ -s "${A7_PREFLIGHT:?}/rank0/done.json" ] || die "缺独立 200 步预检" ;;
-    unlock) [ -s "${A7_DECISION:?}" ] || die "缺 166 决策" ;;
+    preflight) [ -z "${A7_RESUME:-}" ] || die "预检必须完整重跑" ;;
+    unlock) cp "${A7_LIMITS:?}" "$snap/limits.json" || exit 1
+        [ -s "${A7_DECISION:?}" ] || die "缺 166 决策" ;;
     eval|eval-dev)
+        cp "${A7_HS_POLICY:?}" "$snap/hs-policy.json" || exit 1
         : "${A7_HS_INDEX:?}" "${A7_UE_WINDOWS:?}"
         [ -s "${A7_BEST_SH0:-$A7_A5}" ] || die "缺 A7_A5 或 A7_BEST_SH0"
         if [ "$A7_MODE" = eval ]; then : "${A7_HISI:?}" "${A7_ROI:?}"; fi ;;
 esac
 if [ -n "${A7_CALIB:-}" ]; then cp "$A7_CALIB" "$snap/calibration.json" || exit 1; fi
 if [ "${A7_DRY_RUN:-0}" = 1 ]; then echo "✅ $snap (dry run)"; exit 0; fi
+if [ "$A7_NPROC" = 8 ]; then
+    cp "${A7_DEVICE_REPORT:?}" "$snap/device.json" || exit 1
+    PYTHONPATH="$snap" "$E6_2_PY" -c 'from a7_audit import device_probe; import sys; device_probe(sys.argv[1])' "$snap/device.json" || exit 1
+fi
+PYTHONPATH="$snap" "$E6_2_PY" - "$snap" <<'PY' || exit 1
+import importlib,json,sys
+from pathlib import Path
+s=Path(sys.argv[1])
+importlib.import_module("164_prepare_a7_data").verify(json.loads((s/"manifest.json").read_text()),(s/"train.txt").read_text().splitlines())
+PY
 sbatch --parsable --job-name="e6_2_a7_$A7_MODE" --partition="$SLURM_PARTITION" \
     --nodes=1 --ntasks-per-node="$A7_NPROC" --cpus-per-task=12 --gres="gpu:h100:$A7_NPROC" \
     --mem="$((A7_NPROC * 70))G" --time="${A7_TIME:-08:00:00}" --export=ALL --no-requeue \

@@ -113,10 +113,10 @@ A2 有平整墙地，也有覆盖缺口。颜色清零后立即把方向相关�
 
 - [配置](configs/stage1/exp768_p8_gpp16_e6_2_a7.yaml)、[训练](163_train_a7.py)、[模型](a7_model.py)、[状态](a7_state.py)、[诊断](a7_probe.py)独立。沿用 156 的已知相机、分组渲染和 GT 可见性、158 的私有副本、A6 的数据和按步采样。只在私有模块替换 coverage 为面积统计，几何保护期在 `no_grad` 计算原始三项，优化目标只有分组 RGB。`a6_*` 是兼容字段。不得调用旧训练入口、扩头转换或 A6 四项系数加载器。
 - `parity` 对同一窗口实际前向。S0 用 12d，S1 用同权重的 A7 原激活，S2 清色后启用 `sh_2tanh_v1`。在同次 RGB 光栅调用请求 `RGB+ED`，读出相机 z 期望深度、累计 α 和真实 RGB，另外捕获训练损失使用的 5 个 N 射线 ED。按 α > 0.05 核有效区，写 mean、max、P99、元素数。诊断统一 FP32、禁 TF32、禁随机底、临时关闭全部参数梯度并在退出时恢复。仅 `no_grad` 在本机不足以固定算子选择，曾出现 offset 最大差 1.72e−5。没有放宽 1e−5 阈值。
-- `preflight` 是独立 8 卡 200 步，100 步重载核对。`protect` 从 A2 重新起算，核验预检的 8 × 200 条日志、七源配额、背景命中和指纹。0/1/10/100/200/500/1000 步在同一个固定 HS 窗检查模型与 EMA。1K 两者白底 MSE 都须低于零步。每步检查 DC 梯度、保护期实际更新和 SH0 的方向项，失败写 `rank*/failure.json` 并退出。每卡 `steps.jsonl` 含来源、抽窗、重试、背景、有效深度、梯度、耗时与显存。
+- `preflight` 是独立 8 卡 200 步，在第 101 步用第 100 步完整档重做同批更新。`protect` 从 A2 重新起算，核验预检的 8 × 200 条日志、七源配额、背景命中和指纹。0/1/10/100/200/500/1000 步在同一个固定 HS 窗检查模型与 EMA。1K 两者白底 MSE 都须低于零步。每步检查 DC 梯度、保护期实际更新和 SH0 的方向项，失败写 `rank*/failure.json` 并退出。每卡 `steps.jsonl` 含来源、抽窗、重试、背景、有效深度、梯度、耗时与显存。
 - [标定](a7_calibration.py)只接正式 1K 完整档，以学过 DC 的联合状态在等效 4K 步测量，不执行优化。固定 4/6/4/4/3/6/5 窗，对 DPT 与 Gaussian 头分组测每一项，包括两个 Chamfer 方向。以输入距离 1000 为可配锚点，N 深度、Chamfer 目标梯度比取 0.5、0.2，按源加权后取两组建议值的中位数。禁止套 A6 四项锁值。首次联合训练重放 32 窗身份、帧号与种子，复算汇总与系数，核对档案和配方绑定，再测加权总梯度。后续断点携带三项锁值和标定摘要。
-- 训练头用三个叶参数拼回同一个 Linear。方向项在 SH0 前向显式置零，检查和保存读底层真值。保护期只有 DC 进入 AdamW。联合时追加共享和几何组，区分是否衰减。解锁再追加方向组。共享参数和 DC 的 AdamW 状态、EMA 不重置。EMA 衰减 0.999，只插值更新已开放参数。按完成步、切换步重建学习率，恢复每卡 RNG，用全局步重建采样顺序。切段先核断点、再构造 DDP，保存前跨卡核模型头、EMA 头、优化器组和头的矩。恢复必须指定同一阶段完整档，保留独立输出路径。
-- `sh0` 每次只到下一个 5K，40K 后停下复盘。解冻后第 2K–3K 即全局 3K–4K 渐入 Chamfer。`unlock` 重读决策证据、核待切档摘要，在相同固定窗上对模型与 EMA 验证解锁等价性，核方向梯度，首步检查 AdamW 计步为 1，运行至 +2K。`sh1` 各段到 +5K、+10K、+15K、+20K。首次解锁中断且尚无 SH1 断点时仍须从原 SH0 走 `unlock`。
+- 训练头用三个叶参数拼回同一个 Linear。方向项在 SH0 前向显式置零，检查和保存读底层真值。保护期只有 DC 进入 AdamW。联合时追加共享和几何组，区分是否衰减。解锁再追加方向组。共享参数和 DC 的 AdamW 状态、EMA 不重置。EMA 衰减 0.999，只插值更新已开放参数。按完成步、切换步重建学习率，恢复每卡 RNG，用全局步重建采样顺序。切段先核断点、再构造 DDP，保存前跨卡核全模型、EMA、优化器组和各阶矩。恢复必须指定同一阶段完整档，保留独立输出路径。
+- `sh0` 每次只到下一个 5K，40K 后停下复盘。解冻后第 2K–3K 即全局 3K–4K 渐入 Chamfer。`unlock` 重读决策证据、核待切档摘要，在相同固定窗上对模型与 EMA 验证解锁等价性，核方向梯度，保存 T2 并核验首步变化和两次重放，全部通过才运行至 +2K。`sh1` 各段到 +5K、+10K、+15K、+20K。首次解锁中断且尚无 SH1 断点时仍须从原 SH0 走 `unlock`。
 
 ### 6.2 运行示例
 
@@ -125,10 +125,11 @@ A2 有平整墙地，也有覆盖缺口。颜色清零后立即把方向相关�
 ```bash
 source dubai_h100/_env.sh
 entry=dubai_h100/32_e6_2_a7.sh
-R="$E6_2_BASE/a7_v1"
+R="$E6_2_BASE/a7_v2"
 mkdir "$R"
 export A7_INIT="$E6_2_BASE/formal_A2_8gpu_b1/ckpt_formal/ckpt_0000000000060000.pt"
 export A7_DATA="$R/prepare/data"
+export A7_DEVICE_REPORT="$R/device.json" A7_HS_POLICY="$R/hs/approved.json"
 A7_OUT="$R/prepare" bash "$entry" data
 A7_OUT="$R/parity" bash "$entry" parity
 A7_OUT="$R/preflight" bash "$entry" preflight
@@ -152,22 +153,21 @@ python finesplat/165_eval_a7.py --repo ../a7_eval/repo --manifest ../a7_eval/a7_
   --save-visuals --strict --out ../a7_eval/hisi_5
 ```
 
-### 6.3 首版收敛判定与切换（留作复现）
+### 6.3 收敛判定与切换
 
-> **首轮审查已复现错误放行。** 以下为旧接口示例，`eligible` 不能作为训练授权。修复后按 [§9](#a7-sh0-gate) 重算决策，按 [§10](#a7-sh1-gate) 单独验收首步，禁止直接串行执行 `unlock` 和 `sh1`。
+> 旧版 `eligible` 作废。[§9](#a7-sh0-gate) 的五态判断与 [§10](#a7-sh1-gate) 的首步验收均为必需。下列每一段须人工复核后单独执行。
 
-[166](166_decide_a7.py)只接受连续三份严格开发档及盲评。分机评测时加 `--hisi` 指定对应的三份实拍汇总，同机六域省略此参数。决策用相对路径记录证据，再次验收时保持目录结构。只传递所需汇总与评审记录即可。以下假定 5K、10K、15K 均已完成且判定通过，15K 仅为例子。
+[166](166_decide_a7.py) 读取从 5K 到本档连续的所有开发档和盲评。分机实拍时加 `--hisi`，保留各自原始输出目录结构。证据格式见 §12，15K 仅为示例。
 
 ```bash
 "$E6_2_PY" finesplat/166_decide_a7.py "$R"/dev_{5,10,15}/eval/summary.json \
   --hisi "$R"/hisi_{5,10,15}/summary.json --review "$R/review_15.json" --out "$R/decision_15.json"
 A7_OUT="$R/sh1_plus2" A7_RESUME="$R/sh0_15/ckpt_0000000000015000.pt" \
-  A7_DECISION="$R/decision_15.json" bash "$entry" unlock
+  A7_DECISION="$R/decision_15.json" A7_LIMITS="$R/limits_15.json" bash "$entry" unlock
 A7_OUT="$R/sh1_plus5" A7_RESUME="$R/sh1_plus2/ckpt_0000000000017000.pt" bash "$entry" sh1
 ```
 
-- 每段 HS、DL 留出和海思逐视角 self PSNR 各自 |Δ| < 0.10 dB，LPIPS 各自上升 ≤0.01。为防低位平台，末档对 A5-60K 的 HS、DL 留出下限 −0.10 dB，海思 self 下限 0 dB，三项 LPIPS 上升 ≤0.01。HS 按 §5 墙地规则，UE 覆盖下降 ≤1 个百分点、F 和缺口不升，海思输入与中点两档低覆盖面积不升。Wild 30、ScanNet++ 100 窗和海思 34 个 8+2 必须完整。缺证据返回 `blocked`。
-- 评审 JSON 必填末档文件 `sha256`、`reviewer`、`note`，以及 `frame`（镜框）、`hand`、`case11`、`case16` 各为 `same` 或 `better`，`no_flicker` 和 `no_new_floaters` 均为 true。`eligible` 仅允许人工解锁。最终采用仍须核 §5 的 +0.20 dB、≥18/34、人物细节和最佳 SH0 对照。
+只有 `READY_FOR_SH1` 允许人工解锁。最终采用仍须核 §5 的 +0.20 dB、≥18/34、人物细节和最佳 SH0 对照。
 
 <a id="a7-local"></a>
 ## 7. 本地验证与未决项（2026-12-30）
@@ -323,3 +323,43 @@ WSL、RTX 3090、PyTorch 2.8.0+cu128、gsplat 1.5.3。使用 158 创建的私有
 **转发给实现会话**
 
 > 按 `finesplat/E6_2_A7_PROGRESSIVE_SH.md` §8–11 逐项修复并验证 P0-A～D、P1-A～G。重点跑通七源与评测分母、§9 五态判定及全部反例、§10 模型和 EMA 的 T0–T3 对拍与中断恢复。保留 A7 配方，扩展 167 并回归 A6 共用路径。逐项回报改动、实测证据、未验项和提交号。只修复验证，不提交训练、不改原始数据或历史清单、不 push。
+
+## 12. 第一轮修复交回复审（2026-12-31）
+
+依据 `c2402c1e` 的 §8–11，复核至 A6 `b9974f00`。A7 仍执行 §4 的配方。旧版断点、旧清单和旧版决策不能授权本版训练。以下为本地回归记录，尚未在 H100 验收。
+
+### 12.1 数据和评测
+
+- **P0-A**　[164](164_prepare_a7_data.py) 显式启用 157 严格模式，A7 沿用历史 911/30。逐类重算官方名单之外的 0/7/51，锁 A4 SHA、原始时间下标、源清单、ScanNet++ 相机和 DL 独立修复文件。A6 新增的 `--available-data` 会隔离场景，本实验不启用。缺视角、坏轨迹、缺深度窗仍会阻断。157 的 `integrity.json` 留下逐场景失败和排除帧。157 通过后用 158 私有副本逐训练场景走真实 loader，核 10+5、来源路由和场景身份，写 `loader.jsonl`。缺一场也不发布 `a7_manifest.json`。32 号在提交前复查清单及文件摘要。
+- **P0-B**　[165](165_eval_a7.py) 和 [a7_evidence](a7_evidence.py) 对 160 私有模块注册逐机位、目标帧和区域有效像素契约。只允许明确登记的整段无标签或固定窗不可见，文件损坏和有标签但深度无效均拒绝。全图 75、墙地各自计分、另报双有效。ScanNet++ 保持 856/50/50 和 val 50×2，训练与验证的跳变均要求复核，沿用 157 的跳变索引、深度配对证据和 160 的位姿检查。A7 不借用 A6 的 49×2 子集放行。
+- **实际阻塞**　未获得 H100 全量 A4 清单、七源文件、原始位姿和实拍评测包。本地无法确认 §8.2 的 UE Bernice、G-Objaverse 350964、DL 缺位姿、ScanNet++ 五条训练轨迹与 d755b3d9d8 已修复。未对原始数据或历史清单写入。补齐可信输入后须重新跑 `32 data`、审定 HS、以真实 A5/A2 做六域同窗演练，禁止把 A2 结果标成 A7。
+
+在 §6.2 的环境中先用 162 建索引，再生成待审文件。审阅者核对每个 `contract.rows` 项、`counts` 和索引摘要，另存为 `$A7_HS_POLICY` 并填 `reviewer`、`basis`。165 评测时重算并逐项检查，不能直接拿未审候选放行。
+
+```bash
+"$E6_2_PY" finesplat/165_eval_a7.py --register-hs --manifest "$A7_DATA/a7_manifest.json" \
+  --hs-mask-index "$R/hs/hs_masks.json" --out "$R/hs/candidate.json"
+```
+
+### 12.2 决策与切换
+
+- **P0-C、P1-F**　[166](166_decide_a7.py) 使用 `A7-sh0-v2`。同一链每 5K 比对完整档、标定、清单、帧号、相机、ROI、LPIPS、盲评与训练统计。每区间为 5000×8 个样本。逐例计算相邻和累计变化、对 A5 及历史安全档变化、胜平负、最差三例与 2000 次 bootstrap 95% 区间。UE 按身份等权。两段及累计均要求 |ΔPSNR| <0.10、|ΔLPIPS| <0.005。海思 8+2 检查分数及配对，9 个中点只参与诊断。输出同名 JSON 和 Markdown，五种动作见 §9.4。首轮诊断界限为 DC 饱和率 ≥95%、过曝或过暗 >25%、ED 支持率 <50% 或累计掉点 >5 个百分点。实际 LR 和计划不符、梯度或更新异常均不予解锁。这些界限尚待 5K/10K 噪声复核。
+- 保留各档 `summary.json`、同目录的 `per_scene`、实拍 JSON 和 `visuals`。决策机须能读取开发评测记录的完整 A7 与 A5 路径、1K 初档和标定报告。没有安全档时可用 `--a2` 提供相同开发协议的 A5 对 A2 汇总，保留 A2、前两档及后续几何趋势，无回退点须明示。每次解锁及 SH1 恢复由 rank 0 复算决策，所有卡核摘要。
+- 盲评输入是 `reviews` 按完整 A7 SHA256 索引的字典。每档填 `sha256`、`reviewer`、`note`、`blind`（对实拍 summary 的 blind 字典调用 a7_audit.digest）、`reference`（先前最佳安全档 SHA，无则 A5）、`frame/face/hand/watch/case11/case16` 六个独立键（better/same/worse）、布尔 `no_flicker` 和 `no_new_floaters`。评审须同时对照 A5 和历史安全档，各项取较差结果，在 note 记录两组图及原因。
+- **P0-D**　[a7_switch](a7_switch.py) 在 K 步分别对在线和 EMA 做原生 DC、屏蔽、解锁、标准 Linear 的真实路径对拍，写 `rank*/switch.json`。保存 `T2.pt` 时年龄为 0、方向状态为空。K+1 核梯度、增量、时钟、EMA 和输出，写 `T3.json`，通过才写首步完整档。T2 或 T3 中断用 `sh1` 和对应完整档恢复。第 K+1、K+2 步均从上一个档重建同一批次，复算模型、EMA、矩、LR、背景、渲染摘要和 RNG，写 `restart_<step>.json`。失败停在上一有效档。
+- `A7_LIMITS` 指向预登记 JSON。须填 `sha256`（K 的完整档）、`basis`（近期单步和演练依据）、`parameters` 下的 geo、dc、shared、direction 四组上限，`outputs` 下的 xyz、depth、image_offset、scale、rotation、opacity、point_alpha、feature、rgb、alpha、ed、ed_valid、ray_alpha、ray_ed、ray_ed_valid 上限。有效掩码按改变占比，其他按最大绝对差。不能用未更新的 1e−5 替代首步演练。
+
+### 12.3 其他门禁与本地证据
+
+| 编号 | 改动与复验 |
+|---|---|
+| P1-A | [a7_audit](a7_audit.py) 按来源记录候选、合格视角与面积、颜色、命中和 MSE 增量，逐步重放。预检按源及总计对合格视角做 25% 二项分布 5σ 检查。合成 UE 命中 786/3200，1/16000 拒绝。真实 UE 单窗合格为 0，不能推断全量覆盖。 |
+| P1-B | [a6_data](a6_data.py) 去掉下标兜底，显式路径或唯一帧名与 ID 绑定。00001/00040、逆序、多文件、缺显式路径通过。仅 A7 最多重试同场一次。 |
+| P1-C | [a7_state](a7_state.py) v2 核内容摘要、有限值、组成员、AdamW 选项、矩和时钟。163 重验三系数与 1K。weight decay=9、Chamfer=999000、动量及 EMA 注入 NaN 均拒绝。 |
+| P1-D | 两进程 Gloo 不同输入，重建两次 DDP，跨卡核完整状态。单卡 Transformer 权重、DPT EMA、AdamW 一阶矩漂移及非有限坏步均拒绝。 |
+| P1-E | 预检禁止续跑。模拟八卡每卡 1–200，逐卡核日志及 101 重放证明，缺步、重号、跨运行拼接均拒绝。小模型实际重载 100 步档验证下一步。 |
+| P1-G | 八卡入口要求 `A7_DEVICE_REPORT` 记录 activation=sh_2tanh_v1、device、build、precision、raw 和 decoded。raw 为 linspace(0.1,1.3,12) 变形为 4×3。FP32 容差 1e−5，FP16 为 0.003。合成向量核训练、EMA、推理和二进制 PLY 回读，漏限幅、重复限幅和错版本拒绝。未取得真实设备报告。 |
+
+- WSL `/tmp/a7_round1_review/` 为本次临时证据目录。`test.log` 为 167 的 CPU/Gloo 回归，含 §9.1 四个反例、平台边界、40K、证据替换、T2/T3 中断至 K+2。SH1 用小模型模拟时钟和输出。另有 `a6.json`（159 共 35 项）和 159b、159c 日志（各 8 项）。`loader2.log` 为七源 10 场景缩小夹具经 157 和真实 loader 的成功记录，`loader.log` 为退化相机拒绝。32 号十种模式只做 dry run，另以未登记 A4 夹具实际运行 data 被拒绝。
+- RTX 3090 运行 §7 的 `167 --gpu --joint`，真实 A2 EMA `8ab32b83…`，UE AbandonedPowerPlant/Ada 768² 10+5。见 `gpu/zero.json`、`gpu/gpu.json`、`gpu/ue_diagnostic.json`。S0/S1 最大差 0，S1/S2 几何与 α、ED 最大差 0，RGB 最大差 0.428977。DC 梯度 2.598652，合成非零 DC 的方向梯度 1.515924，原生 SH0、未更新解锁与标准重载各字段最大差 0。联合诊断两个头各 12 项。未执行真实训练更新。
+- 仍待独立复审与授权后验证全数据审计、六域实测、八卡 NCCL、真实预检与标定、收敛 K 档及 T3 演练。CUDA 反向原子累加若导致逐值重放失败须停查，当前没有放宽容差。

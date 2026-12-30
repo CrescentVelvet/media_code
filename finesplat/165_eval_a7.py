@@ -10,10 +10,12 @@ import sys
 from types import SimpleNamespace
 
 import torch
+import a7_evidence as evidence
+from a7_audit import digest
 
 from a7_model import CONFIG, activate, private_module, require, sha, validate
 from a7_probe import write
-from a7_state import FORMAT, check_meta
+from a7_state import FORMAT, check_integrity
 
 ev = private_module("160_eval_a6")
 legacy = ev.M145.load_ckpt_model
@@ -33,7 +35,7 @@ def load_model(label, path, cfg, Model, device, versions, recipe):
     if ck.get("format") != FORMAT:
         require(label not in ("A7", "SH0") and "activation" not in ck, "A7 缺激活版本")
         return legacy(label, path, cfg, Model, device)
-    check_meta(ck)
+    check_integrity(ck)
     require(not ck["preflight"] and label != "A5" and ck["config"]["recipe"] == recipe
             and (label != "SH0" or ck["phase"] == "SH0"), "预检、配方或标签错误")
     model = Model(cfg)
@@ -45,6 +47,9 @@ def load_model(label, path, cfg, Model, device, versions, recipe):
     info = {key: ck[key] for key in ("step","phase","switch","activation")}
     info["run"] = hashlib.sha256(json.dumps([ck["config"],ck["calibration"]],
                                             sort_keys=True).encode()).hexdigest()
+    info.update(parents=ck["parents"],health=ck["health"],manifest=ck["config"]["manifest"],
+                calibrated=ck["calibration"]["sha256"] if ck["calibration"] else None,
+                joint_lr=cfg.a7.joint_dc_lr, activation_version=ck["activation"])
     versions[label] = info
     return model, info
 
@@ -106,7 +111,7 @@ def hisi(model, label, root, cases, cfg, device, roi, save_dir, out, ply):
         g, _ = forward(model, batch, device)
         r = ev.M145._render_rgb_views(model, g, tgt["c2w"], tgt["fxfycxcy"], 768, 768)
         pred, gt = ev._to_u8(r[0]), ev._to_u8(gt)
-        rows.append(dict(scene=task["scene"], context=ci, novel=ni,
+        rows.append(dict(scene=task["scene"], camera=sha(Path(task["scene_dir"])/"cameras_mvp.json"), context=ci, novel=ni,
                          heldout_psnr=ev.M145._psnr_viewavg(pred, gt),
                          heldout_lpips=ev.M145.scaled_lpips(gt, pred, device)))
     require(len(rows) == len(scenes), "缺 8+2")
@@ -117,14 +122,37 @@ def hisi(model, label, root, cases, cfg, device, roi, save_dir, out, ply):
 
 def main():
     if "-h" in sys.argv or "--help" in sys.argv:
-        print(__doc__, "附加 --ply 可导出海思场。")
+        print(__doc__, "附加 --ply 可导出海思场。--register-hs 生成候选契约，--hs-policy 读取已审定契约。")
         return ev.main()
     p = argparse.ArgumentParser(add_help=False)
     p.add_argument("--ply", action="store_true")
+    p.add_argument("--hs-policy",type=Path)
+    p.add_argument("--register-hs",action="store_true")
+    p.add_argument("--hs-mask-index",type=Path)
+    p.add_argument("--manifest",type=Path,required=True)
+    p.add_argument("--roi-json",type=Path)
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--cfg", type=Path, default=CONFIG)
     p.add_argument("--ckpt", action="append", default=[])
     a, rest = p.parse_known_args()
+    policy = None
+    for k in ("manifest","hs_mask_index","roi_json"):
+        if getattr(a,k):
+            rest.extend(["--"+k.replace("_","-"),str(getattr(a,k).resolve())])
+    roi = digest([ev.CASE25_RECTS,sha(a.roi_json) if a.roi_json else None])
+    if a.hs_policy or a.register_hs:
+        index = json.loads(a.hs_mask_index.read_text())
+        audit = ev.audit_region_masks(json.loads(a.manifest.read_text()),mask_index=index)
+        policy = evidence.hs_contract(audit,sha(a.hs_mask_index))
+        if a.register_hs:
+            require(not a.out.exists(),"HS registration already exists")
+            write(a.out,dict(contract=policy,reviewer="",basis=""))
+            return 0
+        signed = json.loads(a.hs_policy.read_text())
+        require(signed["contract"]==policy and signed["reviewer"].strip() and signed["basis"].strip(),
+                "HS registration drift or not reviewed")
+        policy["approval"] = sha(a.hs_policy)
+        evidence.install_hs(ev,policy)
     for item in a.ckpt:
         require(re.fullmatch(r"[A-Za-z0-9_-]+", item.partition("=")[0]), "无效模型标签")
         rest.extend(["--ckpt", item])
@@ -155,6 +183,8 @@ def main():
         metrics = ["heldout_psnr","heldout_lpips"]
         report["heldout82_768"] = dict(labels={k:ev._mean_metrics(v, metrics) for k,v in by_label.items()},
             paired=ev.paired_domain(by_label, metrics, report["reference_label"]))
+    if report["status"]=="ok" and len(report["ckpts"])==2:
+        evidence.paired_rows(out,report,ev,policy,roi)
     write(path, report)
     run = out/"run_config.json"
     write(run, dict(json.loads(run.read_text(encoding="utf8")), format="E6-2-A7-eval-run-v1",

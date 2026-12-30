@@ -1,5 +1,7 @@
 """A7 按完成步数恢复，按即将执行的步数调度。"""
 import math
+import hashlib
+from a7_audit import accumulate, merge
 import random
 
 import numpy as np
@@ -8,7 +10,7 @@ import torch.distributed as dist
 
 from a7_model import KEY, ACTIVATION, DIRECTION, DC, GEO, require, packed, activate, split_head
 
-FORMAT = "E6-2-A7-v1"
+FORMAT = "E6-2-A7-v2"
 
 
 def rank_world():
@@ -16,9 +18,9 @@ def rank_world():
 
 
 def rates(p, step, switch):
-    if switch is not None and step > switch:
+    if switch is not None and step >= switch:
         age = step - switch
-        require(1 <= age <= p.refine_steps, "SH1 超出预算")
+        require(0 <= age <= p.refine_steps, "SH1 超出预算")
         decay = .5 + .5 * math.cos(math.pi * age / p.refine_steps)
         return dict(dc=p.refine_dc_lr * decay, shared=p.refine_lr * decay,
                     direction=p.direction_lr * min(1., age / p.transition) * decay)
@@ -42,18 +44,60 @@ def restore_rng(state):
     np.random.set_state(state["numpy"])
 
 
+def fingerprint(value):
+    h = hashlib.sha256()
+
+    def visit(x):
+        if torch.is_tensor(x):
+            t = x.detach().cpu().contiguous()
+            h.update(str((t.dtype, t.shape)).encode())
+            h.update(memoryview(t.reshape(-1).view(torch.uint8).numpy()))
+        elif isinstance(x, dict):
+            for k in sorted(x):
+                visit(k)
+                visit(x[k])
+        elif isinstance(x, (tuple,list)):
+            h.update(str(len(x)).encode())
+            for v in x:
+                visit(v)
+        else:
+            h.update(repr(x).encode()+b"\0")
+    visit(value)
+    return h.hexdigest()
+
+
+def tensors_finite(tensors):
+    # Reduce on each device before crossing the PCIe boundary.
+    groups = {}
+    for x in tensors:
+        if torch.is_tensor(x) and x.is_floating_point():
+            groups.setdefault((x.device,x.dtype), []).append(x.detach())
+    return all(torch.stack(torch._foreach_norm(xs, float("inf"))).isfinite().all().item()
+               for xs in groups.values())
+
+
+def check_integrity(ck):
+    require(ck["integrity"] == fingerprint({k:v for k,v in ck.items() if k!="integrity"}),
+            "checkpoint integrity mismatch")
+    check_meta(ck)
+
+
 def check_meta(ck):
     require(ck["format"] == FORMAT and ck["activation"] == ACTIVATION and ck["reset_color"] is True,
             "不是 A7 完整断点或激活不符")
     s, k = ck["step"], ck["switch"]
     require(s == ck["param_update_step"] == ck["fwdbwd_pass_step"] and 0 < s <= 60000, "step")
+    require(bool(ck["calibration"]) == (s>1000), "calibration stage mismatch")
     require(ck["phase"] == ("SH0" if k is None else "SH1"), "phase")
     if k is not None:
-        require(15000 <= k <= 40000 and k % 5000 == 0 and k < s <= k + 20000, "switch")
+        require(15000 <= k <= 40000 and k % 5000 == 0 and k <= s <= k + 20000, "switch")
+    require(ck["pending_first"] == (k == s) and ck["direction_age"] == (s-k if k else None)
+            and (k is None or ck["decision"]), "missing switch evidence")
     for key in ("model", "ema"):
+        require(tensors_finite(ck[key].values()), f"nonfinite {key}")
         w = ck[key][KEY].view(16, 23, 1024)
         require(torch.isfinite(w).all() and w[:, DC].any(), "无有效 DC")
-        if k is None:
+        if k is None or k == s:
             require(s <= 40000 and not w[:, DIRECTION].any(), f"{key} SH0 方向项异常")
 
 
@@ -66,6 +110,10 @@ class Run:
         self.step, self.switch, self.preflight = 0, None, preflight
         self.lock = None
         self.ledger = []
+        self.decision = None
+        self.parents = {}
+        self.health = {}
+        self.local_health = {}
         model.requires_grad_(False)
         self.head.dc.requires_grad_(True)
         t = cfg.training
@@ -86,14 +134,16 @@ class Run:
                 self.opt.add_param_group(dict(params=ps, name="shared", weight_decay=wd))
         self.model.protected = False
 
-    def unlock(self, step):
-        require(self.switch is None and not self.model.protected and step <= self.step, "错误 SH1 入口")
+    def unlock(self, step, decision):
+        require(self.switch is None and not self.model.protected and step == self.step and decision, "错误 SH1 入口")
         require(not self.head.direction.any() and not self.ema[KEY].view(16,23,-1)[:, DIRECTION].any(),
                 "SH1 初值非零")
-        self.switch = step
+        self.switch, self.decision = step, decision
         self.head.direction_enabled = True
         self.head.direction.requires_grad_(True)
         self.opt.add_param_group(dict(params=[self.head.direction], name="direction"))
+        for g in self.opt.param_groups:
+            g["lr"] = rates(self.cfg.a7,step,step)[g["name"]]
         require(self.head.direction not in self.opt.state, "方向项已有 AdamW 状态")
 
     @torch.no_grad()
@@ -125,8 +175,24 @@ class Run:
         old = dc.detach().clone()
         for g in self.opt.param_groups:
             g["lr"] = lr[g["name"]]
+        first = self.switch is not None and nxt == self.switch+1
+        audit = {}
+        if first:
+            for g in self.opt.param_groups:
+                for p in g["params"]:
+                    if p.grad is None:
+                        continue
+                    key = "geo" if p is self.head.geo else g["name"]
+                    record = audit.setdefault(key, [0.,0.])
+                    record[0] += float(p.grad.norm())**2
         self.opt.step()
         self.update_ema()
+        healthy = tensors_finite(list(self.model.state_dict().values()) + list(self.ema.values())
+                                 + [v for st in self.opt.state.values() for v in st.values()])
+        failure = loss.new_tensor(int(not healthy), dtype=torch.int32)
+        if dist.is_initialized():
+            dist.all_reduce(failure, op=dist.ReduceOp.MAX)
+        require(not failure, f"step {nxt} nonfinite model, EMA or AdamW")
         delta = float((dc.detach()-old).abs().max())
         if self.switch is None:
             require(not self.head.direction.any(), f"step {nxt} 方向项在 SH0 漂移")
@@ -137,7 +203,20 @@ class Run:
             require(delta > 0 and len(self.opt.state) == 1,
                     f"step {nxt} 保护异常，DC delta={delta}")
         self.step = nxt
-        return dict(step=nxt, grad=float(norm), dc_grad=float(dc_grad), dc_delta=delta, lr=lr)
+        return dict(step=nxt, first_grad_sq={k:v[0] for k,v in audit.items()}, grad=float(norm), dc_grad=float(dc_grad), dc_delta=delta, lr=lr)
+
+    def state(self):
+        names = {id(p): k for k,p in self.model.named_parameters()}
+        return dict(model=packed(self.model), ema=self.ema, optimizer=self.opt.state_dict(),
+                    members=[[names[id(p)] for p in g["params"]] for g in self.opt.param_groups],
+                    step=self.step, switch=self.switch, calibration=self.lock,
+                    decision=self.decision, parents=self.parents)
+
+    def observe(self, row):
+        accumulate(self.local_health,row)
+        summary = self.local_health[row["stats"]["source"]]
+        expected = rates(self.cfg.a7,self.step,self.switch)
+        summary["lr_errors"] = summary.get("lr_errors",0)+int(row["lr"]!=expected)
 
     def save(self, path):
         rank, world = rank_world()
@@ -147,14 +226,21 @@ class Run:
             dist.all_gather_object(states, rng_state())
         else:
             states[0] = rng_state()
+        parts = [self.local_health]*world
+        if world > 1:
+            dist.all_gather_object(parts,self.local_health)
+        self.health = merge([self.health,*parts])
+        self.local_health = {}
         if rank == 0:
             require(not path.exists(), f"禁止覆盖 {path}")
             obj = dict(format=FORMAT, activation=ACTIVATION, reset_color=True,
-                       model=packed(self.model), ema=self.ema, optimizer=self.opt.state_dict(),
+                       **self.state(), pending_first=self.step == self.switch,
+                       direction_age=self.step-self.switch if self.switch else None, health=self.health,
                        scheduler=rates(self.cfg.a7, self.step, self.switch), config=self.identity,
-                       step=self.step, fwdbwd_pass_step=self.step, param_update_step=self.step,
-                       phase="SH0" if self.switch is None else "SH1", switch=self.switch,
-                       calibration=self.lock, rng=states, preflight=self.preflight, ledger=self.ledger)
+                       fwdbwd_pass_step=self.step, param_update_step=self.step,
+                       phase="SH0" if self.switch is None else "SH1",
+                       rng=states, preflight=self.preflight, ledger=self.ledger)
+            obj["integrity"] = fingerprint(obj)
             check_meta(obj)
             tmp = path.with_suffix(".part")
             torch.save(obj, tmp)
@@ -164,26 +250,14 @@ class Run:
 
     @torch.no_grad()
     def check_sync(self):
-        # 先用小对象核对阶段和状态键，再逐张量比较，避免不同阶段发出不同的通信序列。
-        meta = (self.step, self.switch, self.head.direction_enabled,
-                [(g["name"], g["lr"], len(g["params"])) for g in self.opt.param_groups])
-        heads = (self.head.geo, self.head.dc, self.head.direction)
-        keys = [sorted(self.opt.state.get(p, {})) for p in heads]
+        value = fingerprint((self.state(),self.model.protected,self.head.direction_enabled,self.identity))
         gathered = [None]*dist.get_world_size()
-        dist.all_gather_object(gathered, (meta, keys))
-        require(all(r == gathered[0] for r in gathered), "DDP 阶段或优化器组不同步")
-        tensors = {"head": self.head.assemble(True), "ema": self.ema[KEY]}
-        for name, p, group in zip(("geo","dc","direction"), heads, keys):
-            for key in group:
-                tensors[f"{name}.{key}"] = self.opt.state[p][key].to(p.device)
-        for name, value in tensors.items():
-            ref = value.contiguous().clone()
-            dist.broadcast(ref, 0)
-            require(torch.equal(value, ref), f"step {self.step} DDP {name} 不一致")
+        dist.all_gather_object(gathered, value)
+        require(len(set(gathered)) == 1, f"DDP 模型、EMA、优化器或阶段不一致 {gathered}")
 
     @classmethod
     def resume(cls, model, cfg, identity, ck, preflight=False):
-        check_meta(ck)
+        check_integrity(ck)
         rank, world = rank_world()
         require(ck["preflight"] == preflight and ck["config"] == identity and len(ck["rng"]) == world,
                 "预检/正式、配置、清单、代码或 world_size 不符")
@@ -202,6 +276,7 @@ class Run:
                 if name != KEY:
                     param.copy_(ck["model"][name])
         run.step, run.ledger = ck["step"], ck["ledger"]
+        run.parents, run.health, run.decision = ck["parents"].copy(), ck["health"], ck["decision"]
         if run.step > cfg.a7.protect:
             require(ck["calibration"], "缺少三系数")
             run.joint(ck["calibration"])
@@ -214,13 +289,24 @@ class Run:
         lr = rates(cfg.a7, run.step, run.switch)
         require(ck["scheduler"] == lr, "scheduler mismatch")
         expected = [g["name"] for g in run.opt.param_groups]
-        run.opt.load_state_dict(ck["optimizer"])
+        proposed = ck["optimizer"]
+        require(run.state()["members"] == ck["members"] and len(expected)==len(proposed["param_groups"]),
+                "optimizer membership")
+        for actual, saved in zip(run.opt.state_dict()["param_groups"], proposed["param_groups"]):
+            require(dict(actual,lr=lr[actual["name"]]) == saved, "AdamW options/order mismatch")
+        require(tensors_finite(v for st in proposed["state"].values() for v in st.values()), "坏动量")
+        expected_ids = {i for g in proposed["param_groups"] for i in g["params"]
+                        if not (g["name"]=="direction" and ck["pending_first"])}
+        require(set(proposed["state"])==expected_ids, "missing/extra AdamW state")
+        run.opt.load_state_dict(proposed)
         for name, g in zip(expected, run.opt.param_groups):
             require(g["name"] == name and g["lr"] == lr[name], "AdamW group mismatch")
             age = run.step - {"dc": 0, "shared": cfg.a7.protect, "direction": run.switch}[name]
             for p in g["params"]:
                 state = run.opt.state.get(p)
-                if state or name != "shared" or p is run.head.geo:
+                if age == 0:
+                    require(not state and name=="direction", "T2 方向状态非空")
+                else:
                     require(state and state["step"].item() == age and
                             state["exp_avg"].shape == state["exp_avg_sq"].shape == p.shape,
                             f"AdamW {name} 恢复失败")

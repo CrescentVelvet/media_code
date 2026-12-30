@@ -35,6 +35,24 @@ class Fixture(nn.Module):
         return self.gaussian_decoder(x)
 
 
+class FullFixture(Fixture):
+    def __init__(self,cfg):
+        super().__init__()
+        self.transformer = nn.Linear(8,8)
+        self.dpt_head = nn.Linear(8,1024)
+        self.step = 0
+        self._a6_weights = {}
+
+    def set_training_step(self,step):
+        self.step = step
+
+    def forward(self,x):
+        from collections import namedtuple
+        out = super().forward(self.dpt_head(self.transformer(x)))
+        self._a6_last_stats = dict(bg={"step":self.step})
+        return namedtuple("Output","render loss_metrics")(out,namedtuple("Metrics","loss")(out.square().mean()+out.mean()))
+
+
 def fixture():
     model = Fixture()
     m.clear_color(model)
@@ -48,57 +66,105 @@ def ddp_worker(rank, path):
     torch.manual_seed(777)
     dist.init_process_group("gloo", init_method=(path/"init").as_uri(), rank=rank, world_size=2)
     try:
-        run = fixture()
-        net = nn.parallel.DistributedDataParallel(run.model)
-        x = torch.randn(1,1024) * (1+rank)
-        run.update(net(x).sum())
+        cfg = OmegaConf.load(m.CONFIG)
+        model = FullFixture(cfg)
+        m.clear_color(model)
+        m.activate(model)
+        m.split_head(model)
+        run = Run(model,cfg,{"toy":True})
+        net = train.switch.wrap(run)
+        torch.manual_seed(400+rank)
+        x = torch.randn(2,8)
+        run.update(net(x).loss_metrics.loss)
         run.save(path/"ddp.pt")
         ck = train.load(path/"ddp.pt")
         probe.weights(ck["model"], m.packed(run.model))
-        run = Run.resume(Fixture(),run.cfg,run.identity,ck)
+        run = Run.resume(FullFixture(cfg),run.cfg,run.identity,ck)
         run.cfg.a7.protect = 1
         run.joint({"fixture":True})
-        net = nn.parallel.DistributedDataParallel(run.model)
-        run.update(net(x).sum())
-        run.unlock(2)
+        net = train.switch.wrap(run)
+        run.update(net(x).loss_metrics.loss)
+        run.unlock(2,{"test":True})
         run.check_sync()
-        net = nn.parallel.DistributedDataParallel(run.model)
-        run.update(net(x).sum())
+        net = train.switch.wrap(run)
+        run.update(net(x).loss_metrics.loss)
         run.check_sync()
+        for t in (run.model.transformer.weight.data,run.ema["dpt_head.bias"],
+                  run.opt.state[run.model.gaussian_decoder[0].weight]["exp_avg"]):
+            if rank:
+                t.add_(1.)
+            with unittest.TestCase().assertRaises(ValueError):
+                run.check_sync()
+            dist.broadcast(t,0)
         expected = m.packed(run.model)[m.KEY].clone()
         dist.broadcast(expected, 0)
         assert torch.equal(m.packed(run.model)[m.KEY],expected)
         with unittest.TestCase().assertRaises(ValueError):
-            run.update(net(x).sum() * (float("nan") if rank else 1.))
+            run.update(net(x).loss_metrics.loss * (float("nan") if rank else 1.))
         assert run.step == 3 and torch.equal(m.packed(run.model)[m.KEY],expected)
     finally:
         dist.destroy_process_group()
 
 
 def fake_report(step):
-    domains = {}
+    import a7_audit as audit
+    domains, units = {}, {}
+    ids = list(range(10))
     for d,n in decision.COUNTS.items():
-        labels = {}
-        for label in ("A5","A7"):
-            v = dict(self_psnr=22., heldout_psnr=22., self_lpips=.2, heldout_lpips=.2,
-                     F_mean=.1, gap_rate=.1)
-            v["coverage_0.9"] = .9
-            for region in ("wall","floor"):
-                for key in ("mae_m","large_frac","off_plane_frac","coverage_0.9"):
-                    v[region+"_"+key] = .1
-            for group in ("input","midpoint"):
-                for k in ("0.90","0.99"):
-                    v[group+"_alpha_alpha_lt_"+k] = .1
-            labels[label] = v
-        domains[d] = dict(status="ok",scope="full",validation_issues=[],missing_required_metrics={},
+        values = {m:(22. if m.endswith("psnr") else .2 if m.endswith("lpips")
+                    else .9 if "coverage" in m else .1) for domain,m in decision.METRICS if domain==d}
+        labels = {k:values.copy() for k in ("A5","A7")}
+        units[d] = {str(i):dict(window=dict(input_indices=ids.copy(),target_indices=list(range(10,20)),
+                     identity=str(i%3),camera=str(i),context=ids[:8],novel=ids[8:],roi="roi"),
+                     scores=copy.deepcopy(labels)) for i in range(n)}
+        domains[d] = dict(status="ok",scope="full",validation_issues=[],missing_required_metrics={},plan={},
                           accounting=dict(planned=n,n_common_paired=n),labels=labels)
+    health = {}
+    for src,w in decision.DEFAULT_WEIGHTS.items():
+        n = round(40000*w)
+        health[src] = dict.fromkeys(audit.HEALTH,.1*n)
+        health[src].update(samples=n,dc_delta=.01*n,dc_grad=n,min_dc_grad=1,min_dc_delta=.001,
+                           min_lr=1e-5,max_lr=1e-5,lr=n*1e-5,lr_errors=0,sh1_saturated=0)
     return dict(format="E6-2-A7-eval-v1",status="ok",issues=[],strict=True,reference_label="A5",
                 ckpts=dict(A5=dict(sha256=decision.A5),A7=dict(sha256=str(step))),
                 metrics_weighted=False,background="white",split="dev",domains=domains,
                 manifest_sha256="x",hs_mask_index_sha256="y",ue_windows_sha256="z",cfg_sha256="q",
                 lpips=dict(state_sha256="lp"),quantization="uint8_round",
-                versions=dict(A7=dict(step=step,phase="SH0",activation=m.ACTIVATION,run="x")),
-                heldout82_768=dict(paired={"A7-A5":dict(heldout_psnr=dict(n=34),heldout_lpips=dict(n=34))}))
+                versions=dict(A7=dict(step=step,phase="SH0",activation=m.ACTIVATION,run="x",
+                    parents={str(k):str(k) for k in range(5000,step,5000)},manifest="x",
+                    calibrated="c",joint_lr=1e-5,health=health)),
+                protocol=decision.VERSION,units=units,roi="roi",blind={"blind_key.json":"abc"},
+                regions=dict(version=decision.VERSION,approval="yes",index="y",
+                    rows={str(i):dict(targets=list(range(10,20)),wall=dict(pixels=1),floor=dict(pixels=1))
+                          for i in range(75)}),
+                heldout82_768=dict(labels=copy.deepcopy(domains["hisilicon"]["labels"]),
+                    paired={"A7-A5":dict(heldout_psnr=dict(n=34),heldout_lpips=dict(n=34))}))
+
+
+def vary(doc, domain, metric, value, label="A7"):
+    obj = doc["heldout82_768"] if (domain,metric) in decision.REAL else doc["domains"][domain]
+    obj["labels"][label][metric] = value
+    for item in doc["units"][domain].values():
+        item["scores"][label][metric] = value
+
+
+def reviews(docs):
+    # Independently choose the comparator for these fixtures (the first safe
+    # point, except when self quality increases).
+    result, safe = {}, None
+    for d in docs:
+        ident = d["ckpts"]["A7"]["sha256"]
+        result[ident] = dict(sha256=ident,reviewer="test",note="fixture",frame="better",hand="same",
+                    face="same",watch="same",case11="same",case16="same",no_flicker=True,
+                    no_new_floaters=True,blind=decision.digest(d["blind"]),
+                    reference=safe[1] if safe else decision.A5)
+        v = d["domains"]["hisilicon"]["labels"]["A7"]
+        key = (v["self_psnr"],-v["self_lpips"])
+        if (v["self_psnr"]>=22 and v["self_lpips"]<=.21 and
+            d["heldout82_768"]["labels"]["A7"]["heldout_psnr"]>=21.9 and
+            (not safe or key>safe[0])):
+            safe = key,ident
+    return dict(reviews=result)
 
 
 class Local(unittest.TestCase):
@@ -171,25 +237,35 @@ class Local(unittest.TestCase):
                 state["step"].fill_(15000 if param is run.head.dc else 14000)
             before = run.model(x).detach()
             ema = copy.deepcopy(run.ema)
-            run.unlock(15000)
+            run.unlock(15000,{"test":True})
             self.assertTrue(torch.equal(before,run.model(x)))
             probe.weights(ema,run.ema)
             self.assertNotIn(run.head.direction,run.opt.state)
+            t2 = Path(d)/"T2.pt"
+            run.save(t2)
+            reload = Run.resume(Fixture(),run.cfg,run.identity,train.load(t2))
+            self.assertNotIn(reload.head.direction,reload.opt.state)
+            reload.update(reload.model(x).sum())
             run.update(run.model(x).sum())
+            probe.weights(run.ema,reload.ema)
             self.assertEqual(run.opt.state[run.head.direction]["step"],1)
             self.assertEqual(run.opt.state[run.head.dc]["step"],15001)
             self.assertTrue(run.head.direction.any())
             p = Path(d)/"refine.pt"
             run.save(p)
             clone = Run.resume(Fixture(),run.cfg,run.identity,train.load(p))
-            for r in (run,clone):
+            for r in (run,clone,reload):
                 r.update(r.model(x).sum())
+            from a7_state import fingerprint
+            self.assertEqual(fingerprint(run.state()),fingerprint(reload.state()))
+            self.assertEqual(fingerprint(run.state()),fingerprint(clone.state()))
             probe.weights(run.ema,clone.ema)
             probe.weights(m.packed(run.model),m.packed(clone.model))
 
     def test_eval_activation(self):
         ev = importlib.import_module("165_eval_a7")
         run = fixture()
+        run.identity["manifest"] = "x"
         run.identity["recipe"] = {"test":True}
         x = torch.randn(1,1024)
         run.update(run.model(x).sum())
@@ -197,13 +273,68 @@ class Local(unittest.TestCase):
             p = Path(d)/"mock.pt"
             run.save(p)
             versions = {}
-            model, _ = ev.load_model("A7",p,None,lambda cfg:Fixture(),"cpu",versions,run.identity["recipe"])
+            model, _ = ev.load_model("A7",p,run.cfg,lambda cfg:Fixture(),"cpu",versions,run.identity["recipe"])
             raw = Fixture()
             raw.load_state_dict(run.ema)
             self.assertEqual(versions["A7"]["phase"], "SH0")
             self.assertTrue(torch.equal(model(x),m._activate(None,None,raw(x))))
             with self.assertRaises(ValueError):
-                ev.load_model("A7",p,None,lambda cfg:Fixture(),"cpu",versions,{})
+                ev.load_model("A7",p,run.cfg,lambda cfg:Fixture(),"cpu",versions,{})
+
+    def test_first_update_and_restart(self):
+        import a7_switch as sw
+        from unittest.mock import patch
+        cfg = OmegaConf.load(m.CONFIG)
+        model = FullFixture(cfg)
+        m.clear_color(model)
+        m.activate(model)
+        m.split_head(model)
+        run = Run(model,cfg,{})
+        pair = (torch.randn(2,8),)
+        sw.advance(run,model,pair)
+        run.step = 1000
+        run.joint({"fixture":True})
+        sw.advance(run,model,pair)
+        run.step = 15000
+        for p,st in run.opt.state.items():
+            st["step"].fill_(15000 if p is run.head.dc else 14000)
+        for g in run.opt.param_groups:
+            g["lr"]=rates(cfg.a7,15000,None)[g["name"]]
+
+        def capture(obj,pair,**kwargs):
+            with torch.no_grad():
+                y = obj(*pair).loss_metrics.loss.view(1)
+            data = {k:y for k in ("depth","xyz","image_offset","scale","rotation","opacity",
+                                   "point_alpha","feature","rgb","alpha","ed","ray_alpha","ray_ed")}
+            data.update(ed_valid=y.isfinite(),ray_ed_valid=y.isfinite())
+            return data
+
+        def grad(obj,pair,*args):
+            value = torch.autograd.grad(obj(*pair).loss_metrics.loss,run.head.direction)[0].norm()
+            self.assertGreater(value,0)
+            return float(value)
+
+        with tempfile.TemporaryDirectory() as d, patch.object(probe,"capture",capture):
+            root = Path(d)
+            net = sw.boundary(run,pair,FullFixture,root/"switch.json","cpu",{"test":1},train.diagnostic_model,grad)
+            run.save(root/"T2")
+            limits = dict(sha256="fixture",basis="fixture",parameters=dict.fromkeys(["geo","direction","shared","dc"],.01),
+                          outputs=dict.fromkeys(capture(model,pair),.01))
+            sw.validate_limits(limits,"fixture")
+            with self.assertRaises(ValueError):
+                sw.validate_limits(dict(limits,outputs=dict(limits["outputs"],ed=float("inf"))),"fixture")
+            row = sw.advance(run,net,pair)
+            ck = train.load(root/"T2")
+            sw.first_step(run,ck,pair,FullFixture,train.diagnostic_model,"cpu",limits,row)
+            state = sw.rng_state()
+            limits["outputs"]["rgb"]=0
+            with self.assertRaises(ValueError):
+                sw.first_step(run,ck,pair,FullFixture,train.diagnostic_model,"cpu",limits,row)
+            sw.restore_rng(state)
+            sw.restart_check(run,FullFixture,"cpu",ck,pair,row)
+            run.save(root/"T3")
+            row = sw.advance(run,net,pair)
+            sw.restart_check(run,FullFixture,"cpu",train.load(root/"T3"),pair,row)
 
     def test_wild(self):
         data = importlib.import_module("164_prepare_a7_data")
@@ -258,6 +389,208 @@ class Local(unittest.TestCase):
         self.assertFalse(m.base.dl3dv_soft_weight(alpha).requires_grad)
         self.assertIsNot(m.base.coverage_loss,importlib.import_module("156_register_a6_model").coverage_loss)
 
+    def test_preflight_gate(self):
+        import a7_audit as audit
+        cfg = OmegaConf.load(m.CONFIG)
+        model = FullFixture(cfg)
+        m.clear_color(model)
+        m.activate(model)
+        m.split_head(model)
+        run = Run(model,cfg,dict(preflight_id="trial"),True)
+        x = (torch.randn(2,8),)
+        train.switch.advance(run,model,x)
+        run.step=100
+        run.opt.state[run.head.dc]["step"].fill_(100)
+        run.opt.param_groups[0]["lr"]=rates(cfg.a7,100,None)["dc"]
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            run.save(root/"100")
+            row = train.switch.advance(run,model,x)
+            train.switch.restart_check(run,FullFixture,"cpu",train.load(root/"100"),x,row)
+            run.step=200
+            run.opt.state[run.head.dc]["step"].fill_(200)
+            run.opt.param_groups[0]["lr"]=rates(cfg.a7,200,None)["dc"]
+            path = root/train.ckpt_name(200)
+            run.save(path)
+            job = m.sha(path)
+            sources = [s for s,w in decision.DEFAULT_WEIGHTS.items() for _ in range(round(w*200))]
+            rgb = torch.zeros(1,10,3,1,1)
+            for rank in range(8):
+                target = root/f"rank{rank}"
+                target.mkdir()
+                lines = []
+                for i,src in enumerate(sources,1):
+                    mask = torch.full((1,10,1,1),src=="ue")
+                    err,b = m.base.apply_random_background_mse(rgb,mask.float(),mask,rgb,.25,777,i,rank,i)
+                    bg = dict(audit.background(b,mask,err,rgb,rgb),
+                              eligible_views=b["eligible_views"],enabled_views=b["enabled_views"])
+                    r = dict(step=i,rank=rank,run="trial",dc_delta=.01,seed=[i],stats=dict(source=src,bg=bg))
+                    if i==101:
+                        r.update(render="render",loss=1,lr=row["lr"])
+                        probe.write(target/"restart_101.json",dict(render="render",loss=1,lr=r["lr"],
+                                    step=i,batch="sample",state="state",background=bg))
+                    lines.append(json.dumps(r))
+
+                def save(entries):
+                    (target/"steps.jsonl").write_text("\n".join(entries))
+                    probe.write(target/"done.json",dict(step=200,rank=rank,checkpoint=job,run="trial",
+                                log=m.sha(target/"steps.jsonl"),restart=m.sha(target/"restart_101.json")))
+                save(lines)
+            train.preflight_gate(root,{})
+            for entries in (lines[100:],lines[:-1]+lines[:1],
+                            lines[:-1]+[lines[-1].replace("trial","another")]):
+                save(entries)
+                with self.assertRaises(ValueError):
+                    train.preflight_gate(root,{})
+
+    def test_background_replay(self):
+        import a7_audit as audit
+        rgb = torch.rand(1,10,3,5,5)
+        gt = torch.zeros_like(rgb)
+        mask = torch.rand(1,10,5,5)>.5
+        err, b = m.base.apply_random_background_mse(rgb,mask.float()*.5,mask,gt,.25,777,4,rank=3,window_seed=45)
+        report = audit.background(b,mask,err,rgb,gt)
+        for key in ("enabled_views","eligible_views"):
+            report[key] = b[key]
+        row = dict(step=4,seed=[45],stats=dict(source="ue",bg=report))
+        audit.replay(row,3)
+        report["colors"][0][0] += .2
+        with self.assertRaises(ValueError):
+            audit.replay(row,3)
+        with self.assertRaises(ValueError):
+            audit.check_rate(16000,1)
+
+    def test_device_ply(self):
+        import a7_audit as audit
+        import numpy as np
+        from types import SimpleNamespace
+        ev = importlib.import_module("165_eval_a7")
+        raw = torch.linspace(.1,1.3,12).reshape(4,3)
+        expected = 2*raw.tanh()
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)/"device.json"
+            for index,decoded in enumerate((expected,raw,2*expected.tanh(),expected)):
+                probe.write(p,dict(activation=m.ACTIVATION if index<3 else "old",device="test",build="mock",
+                                   raw=raw.tolist(),decoded=decoded.tolist(),precision="fp32"))
+                if index:
+                    with self.assertRaises(ValueError):
+                        audit.device_probe(p)
+                else:
+                    audit.device_probe(p)
+            probe.write(p,dict(activation=m.ACTIVATION,device="test",build="mock",
+                               raw=raw.half().tolist(),decoded=expected.half().tolist(),precision="fp16"))
+            audit.device_probe(p)
+            run = fixture()
+            x = torch.randn(1,1024)
+            token = run.model.gaussian_decoder[0](x).detach()
+            matrix = raw.T.reshape(12,1)*token/token.square().sum()
+            run.head.direction_enabled = True
+            run.head.dc.data.copy_(matrix[[0,4,8]].expand_as(run.head.dc))
+            run.head.direction.data.copy_(matrix[[1,2,3,5,6,7,9,10,11]].expand_as(run.head.direction))
+            ema = Fixture()
+            ema.load_state_dict(m.packed(run.model))
+            m.activate(ema)
+            for model in (run.model,ema):
+                decoded = model(x).view(16,23)[0,3:15].reshape(3,4).T.detach()
+                torch.testing.assert_close(decoded,expected)
+            g = SimpleNamespace(feature=decoded.view(1,1,4,3),opacity=torch.zeros(1,1,1,1),
+                                xyz=torch.zeros(1,1,3),scale=torch.zeros(1,1,3),rotation=torch.ones(1,1,4))
+            ev.export(g,p.with_suffix(".ply"))
+            data = np.frombuffer(p.with_suffix(".ply").read_bytes().split(b"end_header\n")[1],dtype="<f4")
+            np.testing.assert_allclose(np.vstack([data[6:9],data[9:18].reshape(3,3).T]),expected.numpy(),atol=1e-6)
+
+    def test_hs_denominators(self):
+        from a7_evidence import hs_contract,install_hs
+        from types import SimpleNamespace
+        ev = importlib.import_module("165_eval_a7").ev
+        rows = []
+        for i in range(75):
+            row = dict(scene=str(i),frames=10,target_indices=list(range(10)))
+            for reg in ("wall","floor"):
+                ok = i>=3+(reg=="floor")
+                row[reg] = dict(missing=0,invalid=0,present=10,complete=ok,target_valid_pixels=int(ok),
+                                target_pixels=[dict(frame=j) for j in range(10)],
+                                reason="empty_sequence" if i<3 else "no_fixed_label")
+            rows.append(row)
+        policy = hs_contract(dict(scenes=rows),"sha")
+        self.assertEqual(policy["counts"],dict(wall=72,floor=71,both=71))
+        mod = SimpleNamespace(**vars(ev))
+        install_hs(mod,policy)
+        metrics = mod.REQUIRED_METRICS["hypersim"]
+        row = dict.fromkeys(metrics,1.)
+        row.update(unit_key="3",target_indices=list(range(10)),floor_pixels=0,wall_pixels=1,
+                   floor_status="no_valid_pixels",wall_status="ok",floor_mae_m=None)
+        self.assertFalse(mod._missing_required(row,metrics))
+        with self.assertRaises(ValueError):
+            mod._missing_required(dict(row,unit_key="5"),metrics)
+        flat = []
+        for i,r in enumerate(rows):
+            flat.append({m:1. for m in metrics if not m.startswith(("wall_","floor_"))
+                         or r[m.split("_")[0]]["complete"]})
+        coverage = mod._metric_coverage(flat,metrics,75,"A7",None)
+        self.assertTrue(all(c["complete"] for c in coverage.values()))
+        self.assertEqual([coverage[k]["n_planned"] for k in ("heldout_psnr","wall_mae_m","floor_mae_m")],
+                         [75,72,71])
+        rows[0]["wall"]["invalid"]=1
+        with self.assertRaises(ValueError):
+            hs_contract(dict(scenes=rows),"sha")
+
+    def test_registered_hs_cli(self):
+        # Run 165 -> 160 main, real flattening, pairing, JSONL, coverage and summary.
+        # Only raw GT audit and network inference are substituted.
+        from unittest.mock import patch
+        mod = m.private_module("165_eval_a7")
+        ev = mod.ev
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            manifest,index,policy = (root/k for k in ("manifest","index","policy"))
+            scenes = [str(root/f"{i}.json") for i in range(75)]
+            ids = list(range(10,20))
+            audit = []
+            for i,p in enumerate(scenes):
+                probe.write(p,{})
+                row = dict(scene=p,target_indices=ids,frames=20)
+                for reg in ("wall","floor"):
+                    ok = i>=3+(reg=="floor")
+                    row[reg] = dict(complete=ok,missing=0,invalid=0,present=20,target_valid_pixels=int(ok),
+                                    reason="empty_sequence" if i<3 else "no_fixed_label",
+                                    target_pixels=[dict(frame=j) for j in ids])
+                audit.append(row)
+            probe.write(manifest,dict(status="ok",validations=dict(hypersim_val=scenes),
+                                      source_scene_lists=dict(hypersim=["other"])))
+            probe.write(index,dict(scenes=dict.fromkeys(scenes)))
+            args = ["165","--manifest",str(manifest),"--hs-mask-index",str(index)]
+            ev.audit_region_masks=lambda *a,**kw:dict(scenes=audit)
+            with patch.object(sys,"argv",args+["--register-hs","--out",str(policy)]):
+                self.assertEqual(mod.main(),0)
+            probe.write(policy,dict(decision.read(policy),reviewer="test",basis="fixture"))
+
+            def scene(model,label,path,*args,**kw):
+                r = dict.fromkeys(ev.HYPER_METRICS,.1)
+                r.update(scene_path=str(path),scene=path.stem,source="hypersim",
+                         input_indices=list(range(10)),target_indices=ids,depth_region_masks={})
+                r["visible_contribution"] = {k[4:]:.1 for k in r if k.startswith("vis_")}
+                r["visible_contribution"]["regions"]={}
+                r["gaussian_expansion"] = {k[2:]:.1 for k in r if k.startswith("g_")}
+                for reg in ("wall","floor"):
+                    ok = audit[int(path.stem)][reg]["complete"]
+                    r["visible_contribution"]["regions"][reg]=dict.fromkeys(
+                        ("frac_of_total","front_frac","large_radius_frac","off_plane_frac","in_tol_frac"),.1)
+                    r["depth_region_masks"][reg]=dict(status="ok" if ok else "no_valid_pixels",
+                        pixels=int(ok),mae_m=.1,p95_m=.1,**{"coverage_0.5":.1,"coverage_0.9":.1})
+                return r
+            ev.evaluate_hypersim_a6=scene
+            mod.load_model=lambda *a:(object(),{})
+            args+=["--out",str(root/"out"),"--hs-policy",str(policy),"--domains","hypersim",
+                   "--repo",str(root),"--strict","--ckpt","A5="+str(index),"--ckpt","A2="+str(policy)]
+            with patch.object(sys,"argv",args),patch.object(ev.M144,"_ensure_imports"),patch.object(ev.M144,"_model_class"):
+                self.assertEqual(mod.main(),0)
+            report = decision.read(root/"out/summary.json")
+            decision.bind_files(root/"out/summary.json")
+            self.assertEqual(report["regions"]["counts"],dict(wall=72,floor=71,both=71))
+            self.assertEqual(len(report["units"]["hypersim"]),75)
+            self.assertNotIn("floor_mae_m",report["units"]["hypersim"][scenes[3]]["scores"]["A2"])
+
     def test_calibration(self):
         rows = []
         for src,n in cal.cal.WINDOW_COUNTS.items():
@@ -280,37 +613,171 @@ class Local(unittest.TestCase):
             cal.summarize(rows,1000.)
 
     def test_decision(self):
+        def grade(docs,expected):
+            result = decision.decide(docs,reviews(docs))
+            self.assertEqual(result["status"],expected,result["reasons"])
+            return result
+        orig = [fake_report(s) for s in (5000,10000,15000)]
+        grade(orig,"READY_FOR_SH1")
+        grade(orig[:2],"INSUFFICIENT_EVIDENCE")
+        for metric, values, expected in [
+            ("lpips",[.26,.21,.16],"CONTINUE_SH0"),("psnr",[22.18,22.09,22],"ROLLBACK"),
+            ("psnr",[20,21,22],"CONTINUE_SH0"),("psnr",[16]*3,"STALLED_LOW_QUALITY"),
+            ("psnr",[16,17,18],"CONTINUE_SH0"),("psnr",[22,22,22.10],"CONTINUE_SH0"),
+            ("lpips",[.2,.2,.195],"CONTINUE_SH0")]:
+            docs = copy.deepcopy(orig)
+            for d,v in zip(docs,values):
+                for dom,group in decision.SCORES.items():
+                    vary(d,dom,group+"_"+metric,v)
+            grade(docs,expected)
+        docs = copy.deepcopy(orig)
+        for d,mae,cov in zip(docs,[.07,.08,.10],[.99,.96,.91]):
+            vary(d,"hypersim","wall_mae_m",mae)
+            vary(d,"hypersim","wall_coverage_0.9",cov)
+            vary(d,"hypersim","wall_coverage_0.9",.91,"A5")
+        grade(docs,"ROLLBACK")
+        for start in (0,2):
+            docs = copy.deepcopy(orig)
+            for d in docs[start:]:
+                vary(d,"hisilicon","heldout_psnr",16.)
+                vary(d,"hisilicon","heldout_lpips",.32)
+            grade(docs,"ROLLBACK" if start else "STALLED_LOW_QUALITY")
+        docs = copy.deepcopy(orig)
+        vary(docs[-1],"dl3dv","heldout_psnr",23.)
+        vary(docs[-1],"dl3dv","heldout_lpips",.25)
+        grade(docs,"ROLLBACK")
+        docs = [fake_report(s) for s in range(5000,40001,5000)]
+        vary(docs[-1],"dl3dv","heldout_psnr",23.)
+        self.assertIn("40K",grade(docs,"CONTINUE_SH0")["action"])
+
+    def test_reject_bad_evidence(self):
         docs = [fake_report(s) for s in (5000,10000,15000)]
-        review = dict(sha256="15000",reviewer="test",note="fixture",frame="better",hand="same",
-                      case11="same",case16="same",no_flicker=True,no_new_floaters=True)
-        self.assertEqual(decision.decide(docs, review)["status"],"eligible")
-        with tempfile.TemporaryDirectory() as d:
+        review = reviews(docs)
+        for modify in [lambda d:d["units"]["ue"].pop("1"),
+                       lambda d:d["units"]["ue"]["1"]["window"].update(camera="other"),
+                       lambda d:d["units"]["hisilicon"]["1"]["window"].update(roi="other"),
+                       lambda d:d["versions"]["A7"]["health"].pop("ue"),
+                       lambda d:d["ckpts"]["A7"].update(sha256="5000"),
+                       lambda d:d["domains"]["scannetpp"]["plan"].update(pose_review={"bad":1}),
+                       lambda d:d["domains"]["hypersim"]["labels"]["A7"].update(heldout_psnr=float("nan"))]:
+            bad = copy.deepcopy(docs)
+            modify(bad[-1])
+            self.assertEqual(decision.decide(bad,review)["status"],"INSUFFICIENT_EVIDENCE")
+        for key,v in (("dc_saturated",8000),("min_dc_delta",0),("min_lr",.2)):
+            bad = copy.deepcopy(docs)
+            bad[-1]["versions"]["A7"]["health"]["ue"][key]=v
+            self.assertEqual(decision.decide(bad,review)["status"],"STALLED_LOW_QUALITY")
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d, patch.object(decision,"bind_archive"):
             root = Path(d)
             points = ["a","b","c"]
             local = [k+"_local" for k in points]
-            for k, h, doc in zip(points, local, docs):
+            (root/"visuals").mkdir()
+            for f in ("visuals/blind_key.json","visuals/face.png","units.jsonl"):
+                (root/f).write_bytes(b"mock evidence")
+            for doc in docs:
+                doc["raw_files"] = {"units.jsonl":m.sha(root/"units.jsonl")}
+                doc["blind"] = {f:m.sha(root/"visuals"/f) for f in ("blind_key.json","face.png")}
+            review=reviews(docs)
+            for k,h,doc in zip(points,local,docs):
                 dev = copy.deepcopy(doc)
                 hisi = dev["domains"].pop("hisilicon")
+                dev["units"].pop("hisilicon")
                 probe.write(root/k,dev)
-                probe.write(root/h,dict(doc,domains={"hisilicon":hisi}))
+                probe.write(root/h,dict(doc,domains={"hisilicon":hisi},units={"hisilicon":doc["units"]["hisilicon"]}))
             probe.write(root/"review",review)
             probe.write(root/"decision",decision.evaluate(points,"review",local,root))
             self.assertEqual(decision.recheck(root/"decision")["step"],15000)
-            probe.write(root/"review",dict(review,note="changed"))
+            for f in ("units.jsonl","visuals/face.png"):
+                (root/f).write_bytes(b"swap")
+                with self.assertRaises(ValueError):
+                    decision.recheck(root/"decision")
+                (root/f).write_bytes(b"mock evidence")
+            review["reviews"]["15000"]["blind"]="changed"
+            probe.write(root/"review",review)
             with self.assertRaises(ValueError):
                 decision.recheck(root/"decision")
-        for domain,metric,v in (("hypersim","heldout_psnr",22.10),("dl3dv","heldout_lpips",.23),
-                                ("hypersim","wall_mae_m",.11),("ue","gap_rate",.11)):
-            bad = copy.deepcopy(docs)
-            bad[-1]["domains"][domain]["labels"]["A7"][metric] = v
-            with self.assertRaises(ValueError):
-                decision.decide(bad,review)
-        with self.assertRaises(ValueError):
-            decision.decide(docs,dict(review,hand="worse"))
-        for doc in docs:
-            doc["domains"]["hisilicon"]["labels"]["A7"]["self_psnr"] = 15
-        with self.assertRaises(ValueError):
-            decision.decide(docs,review)
+
+    def test_archive_binding(self):
+        from unittest.mock import patch
+        mod = importlib.import_module("165_eval_a7")
+        run = fixture()
+        run.identity.update(recipe={"a7.joint_dc_lr":run.cfg.a7.joint_dc_lr},manifest="x")
+        x = torch.randn(1,1024)
+        run.update(run.model(x).sum())
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            a5,start,report,path = (root/k for k in ("a5","1k","report","5k"))
+            a5.write_bytes(b"reference fixture")
+            run.step=1000
+            run.opt.state[run.head.dc]["step"].fill_(1000)
+            run.opt.param_groups[0]["lr"]=rates(run.cfg.a7,1000,None)["dc"]
+            run.save(start)
+            weights=dict(chamfer=200.,input_distance=1000.,target_depth=500.)
+            probe.write(report,dict(locked=weights))
+            run.joint(dict(weights=weights,sha256=m.sha(report),report=str(report),
+                           initial=str(start),checkpoint=m.sha(start)))
+            run.update(run.model(x).sum())
+            run.step=5000
+            for g in run.opt.param_groups:
+                g["lr"]=rates(run.cfg.a7,5000,None)[g["name"]]
+                for p in g["params"]:
+                    run.opt.state[p]["step"].fill_(5000 if p is run.head.dc else 4000)
+            run.save(path)
+            versions={}
+            mod.load_model("A7",path,run.cfg,lambda cfg:Fixture(),"cpu",versions,run.identity["recipe"])
+            doc=dict(versions=versions,manifest_sha256="x",
+                     ckpts={k:dict(path=str(p),sha256=m.sha(p)) for k,p in (("A5",a5),("A7",path))})
+            with patch.object(decision,"A5",m.sha(a5)):
+                decision.bind_archive(doc)
+                report.write_bytes(b"changed")
+                with self.assertRaises(ValueError):
+                    decision.bind_archive(doc)
+
+    def test_corruption(self):
+        run = fixture()
+        run.update(run.model(torch.randn(1,1024)).sum())
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)/"one.pt"
+            run.save(p)
+            for target in range(4):
+                ck = train.load(p)
+                if target==0:
+                    ck["optimizer"]["param_groups"][0]["weight_decay"]=9
+                elif target==1:
+                    ck["calibration"]={"chamfer":999000}
+                elif target==2:
+                    ck["optimizer"]["state"][0]["exp_avg"].fill_(float("nan"))
+                else:
+                    ck["ema"]["gaussian_decoder.0.weight"].fill_(float("nan"))
+                with self.assertRaises(ValueError):
+                    Run.resume(Fixture(),run.cfg,run.identity,ck)
+                ck.pop("integrity")
+                ck["integrity"]=train.switch.fingerprint(ck)
+                with self.assertRaises(ValueError):
+                    Run.resume(Fixture(),run.cfg,run.identity,ck)
+
+    def test_masks(self):
+        import a6_data
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            masks = root/"face_masks"
+            masks.mkdir()
+            scene = root/"scene.json"
+            frames = [dict(file_path=x+".jpg") for x in ("00001","00040")]
+            def get(i):
+                return a6_data.annotations(scene,dict(frames=frames),"ue",i)
+            (masks/"00001.png").touch()
+            self.assertTrue(get(0))
+            self.assertFalse(get(1))
+            frames.reverse()
+            self.assertTrue(get(1))
+            (masks/"00001.npy").touch()
+            with self.assertRaises(a6_data.MaskError):
+                get(1)
+            frames[0]["opaque_mask_path"]="missing"
+            with self.assertRaises(a6_data.MaskError):
+                get(0)
 
 
 def gpu(a):
@@ -366,7 +833,8 @@ def gpu(a):
             require(all(0 < v < float("inf") for group in grad_terms.values() for v in group.values()),
                     "UE 窗逐项诊断存在零或非有限梯度")
     before = probe.capture(model,pair)
-    run.unlock(15000)
+    native = probe.compare(before,probe.capture(model,pair,native_dc=True))
+    run.unlock(15000,{"test":True})
     after = probe.capture(model,pair)
     switch = probe.compare(before,after)
     del before
@@ -378,7 +846,7 @@ def gpu(a):
     m.activate(other)
     deploy = probe.compare(after,probe.capture(other,pair))
     probe.write(a.out/"gpu.json",dict(status="ok",sha256=digest,dc_grad=grad,synthetic_dc_grad=joint,
-                                     synthetic_dc_switch=switch,deployment=deploy))
+                                     native_sh0=native,synthetic_dc_switch=switch,deployment=deploy))
 
 
 if __name__ == "__main__":

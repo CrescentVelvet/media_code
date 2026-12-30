@@ -73,7 +73,7 @@ def weights(reference, current, allowed=()):
 
 
 @torch.no_grad()
-def capture(model, pair, original=False):
+def capture(model, pair, original=False, native_dc=False):
     import gsplat
     from src.model import gaussians
     from a7_model import base
@@ -88,6 +88,10 @@ def capture(model, pair, original=False):
         if kw.get("sh_degree") is None:
             return render(*args, **kw)
         require(kw["render_mode"] == "RGB", "unexpected rasterization")
+        if native_dc:
+            require(not args[4][:,1:].any(), "native SH0 with nonzero direction")
+            args = (*args[:4], args[4][:,:1].contiguous(), *args[5:])
+            kw["sh_degree"] = 0
         kw["render_mode"] = "RGB+ED"
         image, alpha, meta = render(*args, **kw)
         require(image.shape[-1] == 4, "missing ED")
@@ -112,7 +116,9 @@ def capture(model, pair, original=False):
         result["point_alpha"] = g.opacity_precompute[:, 0].sigmoid()
         return g
 
+    from a7_state import rng_state, restore_rng
     with ExitStack() as stack:
+        stack.callback(restore_rng, rng_state())
         training = model.training
         stack.callback(model.train, training)
         # no_grad 下可训标记仍会改变 CUDA 算子选择。对拍统一使用部署冻结状态，
@@ -221,3 +227,25 @@ def drift(model, reference, baseline, pair, step, out):
     finally:
         write(out, report)
     return report
+
+
+def transition(before, after, limits):
+    """Report the first update, allowing mask changes within registered bounds."""
+    result = {}
+    for name, x in before.items():
+        y = after[name]
+        require(x.shape == y.shape, name)
+        if name.endswith("_valid"):
+            require(x.any() and y.any(), "empty ED")
+            row = stats((x != y).float())
+            row.update(before=int(x.sum()), after=int(y.sum()))
+            value = row["mean"]
+        else:
+            row = stats((x-y).abs())
+            value = row["max"]
+            if name in ("ed","ray_ed"):
+                mask = before[name+"_valid"] & after[name+"_valid"]
+                row["common"] = stats((x-y).abs()[mask])
+        require(0 <= value <= limits[name] < float("inf"), f"T3 exceeds {name}: {row}")
+        result[name] = row
+    return result
