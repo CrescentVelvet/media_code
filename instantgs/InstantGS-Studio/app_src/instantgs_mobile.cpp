@@ -564,7 +564,7 @@ constexpr float kSsimC1 = 0.0001f;
 constexpr float kSsimC2 = 0.0009f;
 constexpr float kSsimEdge = 0.384397341753f;
 constexpr float kSsimSide = 0.307801329123f;
-constexpr int kMaxGaussians = 120000;
+constexpr int kMaxGaussians = kTrainFineGauss;
 
 inline float SignF(float x) { return x > 0.f ? 1.f : (x < 0.f ? -1.f : 0.f); }
 inline float CompOf(const V &v, int c) { return c == 0 ? v.x : (c == 1 ? v.y : v.z); }
@@ -996,7 +996,7 @@ struct Trainer {
     }
     bool quarter=false;
     bool splitAxis=false;
-    int liveLimit=kMaxGaussians;
+    int liveLimit=kTrainMaxGauss;
     Shape shape=Shape::Isotropic;
     std::vector<Conic> conics;
     V scales(const Gaussian &g) const {
@@ -2106,6 +2106,11 @@ void Execute(void *,void *ptr) {
     model.grow=j.name.find("_GROW")!=std::string::npos;
     model.densityMode=j.name.find("_REBAL")!=std::string::npos ? 2 : j.name.find("_REFILL")!=std::string::npos ? 1 : 0;
     if (model.grow && (!slim || !aniso)) return fail("_GROW requires _ANISO and _SLIM");
+    const bool largePool=j.name.find("_BIG16")!=std::string::npos;
+    if(largePool && (!model.grow || !grouped || !atomVk || !privateGrad || !gpuDensity ||
+                     timed || solo || j.name.find("_GPU08")!=std::string::npos))
+        return fail("BIG16 needs fixed-step GROW GROUP SH3 GPUD GPU04 pairs with four slots");
+    if(largePool) model.liveLimit=kTrainFineGauss;
     if (slim && !model.grow) model.liveLimit=64000;
     const int capacity=knob("_MAX",99);
     if (capacity && (capacity<36||!slim||model.grow)) return fail("MAX requires 36..99 and SLIM without GROW");
@@ -2477,6 +2482,7 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetAtom(atomVk);
         vkTrainer->SetMoment(momentVk);
         vkTrainer->SetBank(bankVk);
+        vkTrainer->SetFinePool(largePool);
         vkTrainer->SetCompactPair(compactPair);
         vkTrainer->SetDual(dualGpu);
         // token is one-based. Match CPU k*100 >= pairSteps*percent.
@@ -2692,7 +2698,7 @@ void Execute(void *,void *ptr) {
             if (ok && (residentVk ? vkTrainer->ResidentCount()==uint32_t(liveNow) : outG.size()==inG.size())) {
                 vkTrainUsed=true;
                 vkSteps+=int(seg.size());
-                if (liveNow>=120000) fullCapacitySteps+=int(seg.size());
+                if (liveNow>=model.liveLimit) fullCapacitySteps+=int(seg.size());
                 for (int k=step;k<=segEnd;++k) {
                     int j=k-step;
                     double pairMse=solo?vmse[j]:0.5*(vmse[size_t(2*j)]+vmse[size_t(2*j+1)]);
@@ -2811,7 +2817,7 @@ void Execute(void *,void *ptr) {
             model.enableHigher(desiredSH==3 && step*100>=pairSteps*std::min(99,shStart+20)?3:2);
         float decay=decayAt(step);
         float pairMse=model.stepPair(views[ia],views[ib],high,decay);
-        if (liveNow>=120000) ++fullCapacitySteps;
+        if (liveNow>=model.liveLimit) ++fullCapacitySteps;
         if (!std::isfinite(pairMse)) return fail("优化数值异常");
         if (high) { if (firstFullMse==0) firstFullMse=pairMse; lastFullMse=pairMse; }
         int stepNo=step+1;

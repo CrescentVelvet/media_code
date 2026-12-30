@@ -242,6 +242,11 @@ struct PParamGpu {
     uvec4 flags;       // vis count, stamp token, 0, 0
 };
 
+layout(constant_id=0) const uint kMaxGauss = 120000u;
+const uint kIdBits = kMaxGauss>131072u?18u:17u;
+const uint kIdMask = (1u<<kIdBits)-1u;
+const uint kTagBits = 20u-kIdBits;
+const uint kTagMask = (1u<<kTagBits)-1u;
 #include "igs_bank.glsl"
 // Keep each raster fetch in one naturally aligned 64-byte record. Depth,
 // bookkeeping and the SH basis are streamed separately only in the linear
@@ -254,19 +259,19 @@ ProjGpu read_proj(uint i) { return proj[i]; }
 void write_proj(uint i,ProjGpu p) { proj[i]=p; }
 #else
 struct RasterProj { vec4 uvIa, rgbWide, conic; ivec4 bbox; };
-layout(std430, set = 0, binding = 1) buffer ProjBuf {
-    RasterProj proj[120000];
-    vec4 viewGeo[120000],viewBasis[120000];
-};
-#define PROJ_GEO(I) viewGeo[I]
-#define PROJ_BASIS(I) viewBasis[I]
+// Two views of the same SSBO, accessing disjoint ranges. Specialization
+// can change array strides but not SPIR-V member offsets inside a block.
+layout(std430, set = 0, binding = 1) buffer ProjBuf { RasterProj proj[]; };
+layout(std430, set = 0, binding = 1) buffer ProjPlanes { vec4 planes[]; };
+#define PROJ_GEO(I) planes[4u*kMaxGauss+(I)]
+#define PROJ_BASIS(I) planes[5u*kMaxGauss+(I)]
 ProjGpu read_proj(uint i) {
-    return ProjGpu(proj[i].uvIa,proj[i].rgbWide,proj[i].bbox,viewGeo[i],viewBasis[i],proj[i].conic);
+    return ProjGpu(proj[i].uvIa,proj[i].rgbWide,proj[i].bbox,PROJ_GEO(i),PROJ_BASIS(i),proj[i].conic);
 }
 void write_proj(uint i,ProjGpu p) {
     proj[i]=RasterProj(p.uvIa,p.rgbWide,p.conic,p.bbox);
-    viewGeo[i]=p.geo;
-    viewBasis[i]=p.basis;
+    PROJ_GEO(i)=p.geo;
+    PROJ_BASIS(i)=p.basis;
 }
 #endif
 layout(std430, set = 0, binding = 2) readonly buffer ViewBuf { TrainViewGpu views[]; };
@@ -306,7 +311,6 @@ layout(push_constant) uniform Push {
     float transCut;
 } pc;
 
-const uint kMaxGauss = 120000u;
 const uint kMaxTiles = 1764u;
 const uint kMaxEntries = 1000000u;
 const uint kSlotsPerGauss = 25u;
@@ -548,7 +552,7 @@ void project() {
         // an ellipsoid. A zero flag covers fully occluded or empty masks.
         uint occupancy=uint(o.geo.z)|(uint(o.basis.w)<<16u);
         uint degree=uint(bitCount(occupancy));
-        // Three unused bits in the packed depth/ID key can name slots 0..7.
+        // The large pool supports four exclusive slots, the standard pool eight.
         uint cutoff=(pc.options>>8u)&15u;
         if(cutoff==0u) cutoff=(pc.options&128u)!=0u?4u:1u;
         if((pc.options&64u)!=0u && degree>0u && degree<=cutoff) {
@@ -723,7 +727,7 @@ void bin_fill() {
     int ty0 = max(0, bb.z / int(kTile));
     int ty1 = min(int(pc.u2) - 1, (bb.w - 1) / int(kTile));
     uint key = uint(int(4095.0 / (1.0 + pc.f0 / p.geo.x)));
-    uint packed = (key << 17) | i;
+    uint packed = (key << kIdBits) | i;
     uint mask = uint(p.geo.z) | (uint(p.basis.w) << 16u), bit=0u, ordinal=0u;
     for (int ty = ty0; ty <= ty1; ++ty) {
         for (int tx = tx0; tx <= tx1; ++tx,++bit) {
@@ -732,11 +736,11 @@ void bin_fill() {
             uint slot = atomicAdd(tileMeta[2u * kMaxTiles + tile], 1u);
             uint off = tileMeta[kMaxTiles + tile];
             uint dst = off + slot;
-            // 12 depth bits + 17 ID bits leave 3 bits. Resolve slots >=7
+            // Keep 12 depth bits. Resolve any saturated non-atomic tag
             // after sorting. The full (depth,id) comparison is unchanged.
             // Compact rank among accepted tiles, including holes in the bbox.
-            uint tag=(pc.options&128u)!=0u && p.uvIa.z<0.0?ordinal:min(bit,7u);
-            tileEntries[dst] = enabled(kWarp) ? (packed<<3u)|tag : packed;
+            uint tag=(pc.options&128u)!=0u && p.uvIa.z<0.0?ordinal:min(bit,kTagMask);
+            tileEntries[dst] = enabled(kWarp) ? (packed<<kTagBits)|tag : packed;
             ++ordinal;
         }
     }
@@ -792,15 +796,15 @@ uint shuffle_sort(uint v,uint i) {
     return shuffle_merge(v,i,32u);
 }
 uint emit_key(uint e,uint tile) {
-    uint id=(e>>3u)&0x1FFFFu, pos=e&7u;
-    if (enabled(kAtomic)) return (pc.options&128u)!=0u?id|(pos<<17u):id;
-    if (pos==7u) {
+    uint id=(e>>kTagBits)&kIdMask, pos=e&kTagMask;
+    if (enabled(kAtomic)) return (pc.options&128u)!=0u?id|(pos<<kIdBits):id;
+    if (pos==kTagMask) {
         ivec4 bb=proj[id].bbox;
         uint tx0=uint(bb.x)>>3u,ty0=uint(bb.z)>>3u;
         uint nx=(uint(bb.y-1)>>3u)+1u-tx0;
         pos=(tile/pc.u1-ty0)*nx+(tile%pc.u1-tx0);
     }
-    return id|(pos<<17u);
+    return id|(pos<<kIdBits);
 }
 #if defined(K_SORT_COOP) || defined(K_FORWARD_LIGHT)
 // A small tile stays entirely in registers. Each lane owns up to four
@@ -1033,7 +1037,7 @@ void sort_tiles() {
     }
     for (uint i = tid; i < count; i += 256u) {
         uint e = count>kSortMax ? tileEntries[off+i] : s_keys[i];
-        uint id = e & 0x1FFFFu;
+        uint id = e & kIdMask;
         // One entry per touched tile in bbox row-major order. With radius <=16
         // and 8px tiles, each axis spans at most five tiles.
         ivec4 bb = proj[id].bbox;
@@ -1042,7 +1046,7 @@ void sort_tiles() {
         uint pos = (tile / pc.u1 - ty0) * nx + (tile % pc.u1 - tx0);
         // After sort, depth bits are dead. Pass the per-splat slot to the
         // backward lanes instead. Only actually written gradients publish it.
-        if (streaming()) tileEntries[off+i] = id | (pos << 17u);
+        if (streaming()) tileEntries[off+i] = id | (pos << kIdBits);
         else {
             if (count<=kSortMax) tileEntries[off+i]=e;
             gaussSlots[id * kSlotsPerGauss + pos] = off + i;
@@ -1061,7 +1065,7 @@ shared ivec4 batchBounds[64];
 shared uint batchEntry[64];
 void stage_splat(uint index,uint lane) {
     uint entry=tileEntries[index];
-    uint id=entry&0x1ffffu;
+    uint id=entry&kIdMask;
     batchEntry[lane]=entry;
     batchUv[lane]=proj[id].uvIa;
     batchRgb[lane]=proj[id].rgbWide;
@@ -1113,7 +1117,7 @@ void pair_forward() {
         uint end=min(base+32u,count);
         for(uint j=base;j<end;++j) {
             if(max(t0,t1)<pc.transCut) break;
-            uint id=tileEntries[off+j]&0x1ffffu;
+            uint id=tileEntries[off+j]&kIdMask;
             vec4 uv=proj[id].uvIa;
             vec3 Q=proj[id].conic.xyz;
             vec3 col=proj[id].rgbWide.xyz;
@@ -1219,7 +1223,7 @@ void raster_forward() {
             work[chunkStart(tile,off,i/kChunk)+gl_LocalInvocationIndex]=vec4(rgb,trans);
 #endif
         uint entry = tileEntries[off + i];
-        uint id = entry & 0x1FFFFu;
+        uint id = entry & kIdMask;
         vec4 uv = proj[id].uvIa;
         vec4 rw = proj[id].rgbWide;
         bool inside = true;
@@ -1479,7 +1483,7 @@ void backward_pipeline() {
         // Tail lanes participate in all shuffles. Reuse a valid address but
         // never contribute to gradients or write an entry past the tail.
         uint index = off + first + min(lane, n - 1u);
-        uint id = tileEntries[index] & 0x1FFFFu;
+        uint id = tileEntries[index] & kIdMask;
         vec4 uv = proj[id].uvIa;
         vec4 rw = proj[id].rgbWide;
         float scaleFrac = PROJ_GEO(id).y;
@@ -1633,7 +1637,7 @@ void backward() {
         vec4 myUV=vec4(0.0);
         vec3 myColor=vec3(0.0),myConic=vec3(0.0);
         if((remaining&(1u<<lane))!=0u) {
-            myId=tileEntries[off+batch+lane]&0x1ffffu;
+            myId=tileEntries[off+batch+lane]&kIdMask;
             myUV=proj[myId].uvIa;
             myColor=proj[myId].rgbWide.rgb;
             myConic=proj[myId].conic.xyz;
@@ -1659,7 +1663,7 @@ void backward() {
         p.bbox=ivec4(0); p.geo=vec4(0.0);
 #else
         uint entry=tileEntries[off+i];
-        uint id=entry&0x1ffffu;
+        uint id=entry&kIdMask;
         ProjGpu p;
         p.uvIa=proj[id].uvIa; p.rgbWide=proj[id].rgbWide; p.conic=proj[id].conic;
         p.bbox=ivec4(0); p.geo=vec4(0.0); p.rgbWide.w=0.0;
@@ -1673,14 +1677,14 @@ void backward() {
         for (uint j=0u;j<batchSize;++j) {
         uint i=baseEntry+j;
         uint entry=batchEntry[j];
-        uint id=entry&0x1ffffu;
+        uint id=entry&kIdMask;
         ProjGpu p;
         p.uvIa=batchUv[j]; p.rgbWide=batchRgb[j]; p.conic=batchConic[j]; p.bbox=batchBounds[j];
         p.geo=vec4(0.0);
 #else
     for (uint i = 0u; i < count; ++i) {
         uint entry = tileEntries[off + i];
-        uint id = entry & 0x1FFFFu;
+        uint id = entry & kIdMask;
         ProjGpu p = read_proj(id);
 #endif
         vec4 uv = p.uvIa;
@@ -1840,7 +1844,7 @@ void backward() {
 #endif
         ++writes;
 #ifndef K_BACKWARD_ATOM
-        if (lane==0u) gaussSlots[(entry>>17u)*kMaxGauss+id]=off+i;
+        if (lane==0u) gaussSlots[(entry>>kIdBits)*kMaxGauss+id]=off+i;
 #endif
 #endif
 #ifdef K_BACKWARD_PIXEL
@@ -1861,7 +1865,7 @@ void backward() {
 #ifdef K_BACKWARD_PACK
         uint row=baseRow++;
         if(row>=kMomentRows) continue; // Host rejects the entire view on overflow.
-        if(lane==0u) gaussSlots[row]=id|(tile<<17u);
+        if(lane==0u) gaussSlots[row]=id|(tile<<kIdBits);
         // Scale the small loss derivatives by a power of two to keep them
         // away from the subnormal range. Packed columns are lane-major.
         spatial*=abs(pc.f0);
@@ -1955,7 +1959,7 @@ void backward() {
             // leaders. A different lane publishes the private slot, observed
             // only by the next dispatch after the compute barrier.
             bool owned=uv.z<0.0;
-            uint pos=id+(owned?(entry>>17u)*kMaxGauss:0u);
+            uint pos=id+(owned?(entry>>kIdBits)*kMaxGauss:0u);
             uint dst=pos*9u+(lane==1u?8u:lane>>2u);
             float value=lane==1u?yy:r;
             if(owned) {
@@ -1968,7 +1972,7 @@ void backward() {
             // Each accepted Gaussian/tile pair appears once in the sorted list.
             uint pos=id;
             if((pc.options&128u)!=0u && uv.z<0.0) {
-                pos+=(entry>>17u)*kMaxGauss;
+                pos+=(entry>>kIdBits)*kMaxGauss;
                 base=pos*9u;
             }
             uint primary=row?id*8u:base;
@@ -2440,7 +2444,7 @@ void main() { clear_counts(); }
 void main() {
     uint row=gl_GlobalInvocationID.x;
     if (row>=pc.u0) return;
-    uint meta=gaussSlots[row], id=meta&0x1ffffu, tile=meta>>17u;
+    uint meta=gaussSlots[row], id=meta&kIdMask, tile=meta>>kIdBits;
     float h0; vec2 h1; vec3 h2;
     if(pc.f0<0.0) {
         uint base=kMomentRows+row*3u;

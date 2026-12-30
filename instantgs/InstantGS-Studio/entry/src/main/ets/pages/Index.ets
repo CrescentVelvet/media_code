@@ -586,9 +586,9 @@ struct Index {
       native.viewerSetDragFollowFinger(true)
       native.viewerSetRenderOptions(0, 1, 0.1, 0, 1, 0, false, true, 1)
       // Packed LGSC caches contain SH1 only. A positive cap requests the full
-      // PLY on every load and covers the maximum size emitted by either mode.
+      // PLY on every load and covers the maximum size emitted by all modes.
       const result = JSON.parse(await native.viewerLoadScene(folder + '/scene.ply',
-        folder + '/cameras.json', 120000)) as ViewReply
+        folder + '/cameras.json', Math.max(120000, this.scene.splats))) as ViewReply
       if (this.ticket !== seq) { return }
       check(result, '打开模型失败，请检查高斯文件')
       native.viewerSetPaused(!this.active)

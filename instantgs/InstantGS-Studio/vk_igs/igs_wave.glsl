@@ -58,9 +58,9 @@ void wave_forward() {
             for(uint j=base;j<min(base+32u,count);++j) {
                 if(max(a0*t0,a1*t1)<pc.transCut) break;
 #ifdef K_FORWARD_JOINT
-                uint id=(count<=pc.u3?shortKeys[j]:tileEntries[off+j])&0x1ffffu;
+                uint id=(count<=pc.u3?shortKeys[j]:tileEntries[off+j])&kIdMask;
 #else
-                uint id=tileEntries[off+j]&0x1ffffu;
+                uint id=tileEntries[off+j]&kIdMask;
 #endif
                 vec4 uv=proj[id].uvIa;
                 vec3 Q=proj[id].conic.xyz,col=proj[id].rgbWide.xyz;

@@ -168,13 +168,17 @@ void main() {
 }
 #else
 void main() {
-    // Two consecutive blocks per lane. ceil(120000 / 256) <= 512.
-    uint l=gl_LocalInvocationID.x, a=2u*l, n=(pc.u0+255u)/256u;
+    // At 160k the first pass has 625 blocks. Keep the same 256 lanes
+    // and include a third block in each local exclusive prefix if needed.
+    uint l=gl_LocalInvocationID.x, n=(pc.u0+255u)/256u;
+    uint stride=n>512u?3u:2u, a=stride*l;
     uvec4 va=a<n ? get4(dBlocks+4u*a):uvec4(0u);
     uvec4 vb=a+1u<n ? get4(dBlocks+4u*a+4u):uvec4(0u);
-    uvec4 v=inclusive(va+vb,l);
-    if (a<n) put4(dBlocks+4u*a,v-va-vb);
-    if (a+1u<n) put4(dBlocks+4u*a+4u,v-vb);
+    uvec4 vc=stride==3u && a+2u<n ? get4(dBlocks+4u*a+8u):uvec4(0u);
+    uvec4 v=inclusive(va+vb+vc,l);
+    if (a<n) put4(dBlocks+4u*a,v-va-vb-vc);
+    if (a+1u<n) put4(dBlocks+4u*a+4u,v-vb-vc);
+    if (stride==3u && a+2u<n) put4(dBlocks+4u*a+8u,v-vc);
     if (l==255u) {
         uint keep=v.x-min(v.w,tileMeta[dMeta+6]);
         uint children=v.y+min(v.z,tileMeta[dMeta+4]);

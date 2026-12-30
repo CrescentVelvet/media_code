@@ -14,6 +14,8 @@
 namespace loopgs::igs {
 
 inline constexpr uint32_t kTrainMaxGauss = 120000u;
+inline constexpr uint32_t kTrainFineGauss = 160000u;
+static_assert(kTrainFineGauss%32u==0 && kTrainFineGauss<(1u<<18) && kTrainFineGauss<=256u*256u*3u);
 inline constexpr uint32_t kTrainMaxTiles = 1764u;
 inline constexpr uint32_t kTrainMaxEntries = 1000000u;
 inline constexpr uint32_t kTrainSlotsPerGauss = 25u;
@@ -132,6 +134,9 @@ public:
     void SetCompactPair(bool on) { compact_pair_=on; }
     void SetDual(bool on) { dual_=on; }
     uint32_t DualSteps() const { return dual_steps_; }
+    void SetFinePool(bool on) {
+        if(!ready_) capacity_=on?kTrainFineGauss:kTrainMaxGauss;
+    }
     void SetBank(bool on) { bank_=on; }
     // Configure before Init. Regression runs reserve the largest variant
     // once and can subsequently switch to a lower degree.
@@ -148,16 +153,16 @@ public:
     // Available after ReadState / a synchronous nonresident segment.
     IgsFloat4 ReadSH(uint32_t i,uint32_t k,uint32_t field=0) const {
         IgsFloat4 v{};
-        if(i<kTrainMaxGauss && k<higher_ && SHPlanes(higher_)<=reserved_sh_ && field<3u) {
+        if(i<capacity_ && k<higher_ && SHPlanes(higher_)<=reserved_sh_ && field<3u) {
             if(grouped_) {
                 float col[3];
                 for(uint32_t c=0;c<3;++c) {
-                    size_t n=(22u+3u*(3u*(k/4u)+c)+field)*kTrainMaxGauss+i;
+                    size_t n=(22u+3u*(3u*(k/4u)+c)+field)*capacity_+i;
                     std::memcpy(col+c,static_cast<const uint8_t*>(bufs_[B_GAUSS].mapped)+16*n+4*(k&3u),4);
                 }
                 return {col[0],col[1],col[2],0.f};
             }
-            size_t n=(22u+k*3u+field)*kTrainMaxGauss+i;
+            size_t n=(22u+k*3u+field)*capacity_+i;
             std::memcpy(&v,static_cast<const uint8_t*>(bufs_[B_GAUSS].mapped)+16*n,sizeof(v));
         }
         return v;
@@ -262,7 +267,7 @@ public:
         return true;
     }
     bool UploadState(const std::vector<IgsGaussGpu>& in, std::string& err) {
-        if (!ready_ || resident_count_ || in.empty() || in.size()>kTrainMaxGauss) {
+        if (!ready_ || resident_count_ || in.empty() || in.size()>capacity_) {
             err="Invalid initial model"; return false;
         }
         UploadGauss(in);
@@ -304,7 +309,7 @@ public:
             err="Camera scale limit needs centres and a prune-only event";return false;
         }
         if (!ready_ || !resident_count_ || resident_count_>d.capacity ||
-            d.capacity>kTrainMaxGauss || !(geometry_&1u) || d.rate<0.f || d.rate>1.f) {
+            d.capacity>capacity_ || !(geometry_&1u) || d.rate<0.f || d.rate>1.f) {
             err="Invalid density event"; return false;
         }
         auto* m=static_cast<uint32_t*>(bufs_[B_TILE_META].mapped)+kMetaOverflow+5u;
@@ -704,7 +709,7 @@ public:
         if (lean_ && ((stream_flags_&192u)!=192u || (cache_mode_&2u))) {
             err="Lean backward needs OCC, SPARSE and no backward cache"; return false;
         }
-        if (gauss.size() > kTrainMaxGauss) { err = "too many gaussians"; return false; }
+        if (gauss.size() > capacity_) { err = "too many gaussians"; return false; }
         if ((stream_flags_&192u) && (!StreamSupported() || PortableBackward() || pipeline_backward_ ||
                 !(geometry_&1u))) { err="Stream requires 32-lane compute arithmetic, vote and shuffle"; return false; }
         if (resume && !resident_count_) { err="Missing resident Gaussians"; return false; }
@@ -997,7 +1002,7 @@ public:
         if ((stream_flags_&512u) && !StreamSupported()) { err="Warp sort requires 32-lane subgroups"; return false; }
         if (rank_sort_ && (!RankSupported() || !(stream_flags_&512u))) { err="Rank sort requires WARP + 24 KiB shared"; return false; }
         const uint32_t n_gauss = static_cast<uint32_t>(gauss.size());
-        if (n_gauss > kTrainMaxGauss) { err = "too many gaussians"; return false; }
+        if (n_gauss > capacity_) { err = "too many gaussians"; return false; }
         const uint32_t groups_g = (n_gauss + 63u) / 64u;
         const uint32_t width = high ? 336u : 168u;
         const float f = high ? 1.0f : 0.5f;
@@ -1110,13 +1115,13 @@ private:
         }
     }
     VkDeviceSize StateBytes() const {
-        return VkDeviceSize(kTrainMaxGauss)*(sizeof(IgsGaussGpu)+48u*reserved_sh_);
+        return VkDeviceSize(capacity_)*(sizeof(IgsGaussGpu)+48u*reserved_sh_);
     }
     void UploadGauss(const std::vector<IgsGaussGpu>& in) {
         CopyBank<true>(static_cast<unsigned char*>(bufs_[B_GAUSS].mapped),
                        reinterpret_cast<const unsigned char*>(in.data()),in.size());
         for(uint32_t plane=0;plane<3u*SHPlanes(higher_);++plane) {
-            const size_t offset=size_t(22u+plane)*kTrainMaxGauss*16;
+            const size_t offset=size_t(22u+plane)*capacity_*16;
             std::memset(static_cast<uint8_t*>(bufs_[B_GAUSS].mapped)+offset,0,in.size()*16);
         }
     }
@@ -1449,6 +1454,11 @@ private:
             cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
             cpci.stage.module = sm;
             cpci.stage.pName = "main";
+            // Keep the existing 120k allocation on fast and balanced. The
+            // larger SH3 bank, plane strides and packed IDs change together.
+            const VkSpecializationMapEntry entry{0,0,sizeof(capacity_)};
+            const VkSpecializationInfo sizes{1,&entry,sizeof(capacity_),&capacity_};
+            if(capacity_!=kTrainMaxGauss) cpci.stage.pSpecializationInfo=&sizes;
             cpci.layout = pl_;
             vr = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipes_[i]);
             vkDestroyShaderModule(device_, sm, nullptr);
@@ -1494,7 +1504,7 @@ private:
             VkDeviceSize(kTrainMaxViews) * (VkDeviceSize(kTrainMaxN) + kTrainLowN) * sizeof(IgsFloat4);
         const bool ok =
             EnsureBuffer(bufs_[B_GAUSS], StateBytes(), true, err) &&
-            EnsureBuffer(bufs_[B_PROJ], VkDeviceSize(kTrainMaxGauss) * sizeof(IgsTrainProjGpu), false, err) &&
+            EnsureBuffer(bufs_[B_PROJ], VkDeviceSize(capacity_) * sizeof(IgsTrainProjGpu), false, err) &&
             EnsureBuffer(bufs_[B_VIEW], VkDeviceSize(kPackedMaxViews) * sizeof(IgsTrainViewGpu), false, err) &&
             EnsureBuffer(bufs_[B_TARGET], target_bytes, false, err) &&
             EnsureBuffer(bufs_[B_WORK], (VkDeviceSize(quality_base_)+quality_views_*kQualityCells) * sizeof(IgsFloat4), true, err) &&
@@ -1502,9 +1512,9 @@ private:
                          (StreamSupported() && (!preview_mode_ || lean_==3u)?kMaskWords:0u)) * sizeof(uint32_t), false, err) &&
             EnsureBuffer(bufs_[B_TILE_ENTRY], VkDeviceSize(kTrainMaxEntries) * sizeof(uint32_t), false, err) &&
             EnsureBuffer(bufs_[B_SLOTS], (reducer_ ? VkDeviceSize(kMomentRows)*(half_rows_?33u:65u)
-                        : VkDeviceSize(kTrainMaxGauss)*kTrainSlotsPerGauss)*sizeof(uint32_t), false, err) &&
+                        : VkDeviceSize(capacity_)*kTrainSlotsPerGauss)*sizeof(uint32_t), false, err) &&
             EnsureBuffer(bufs_[B_TILE_GRAD], StateBytes(), true, err) &&
-            EnsureBuffer(bufs_[B_PPARAM], VkDeviceSize(kTrainMaxGauss) *
+            EnsureBuffer(bufs_[B_PPARAM], VkDeviceSize(capacity_) *
                          (compact_pair_?5u*sizeof(IgsFloat4):sizeof(IgsPParamGpu)), true, err) &&
             EnsureBuffer(bufs_[B_LOOKUP], 4096u * sizeof(float)+centers_.size()*sizeof(IgsFloat4)
                          +guard_.size()*sizeof(GuardView), false, err);
@@ -1514,8 +1524,8 @@ private:
             for(auto b:{B_PROJ,B_WORK,B_TILE_META,B_TILE_ENTRY,B_SLOTS,B_TILE_GRAD}) {
                 VkDeviceSize bytes=bufs_[b].size;
                 const auto slots=std::max(4u,high_slots_);
-                if(b==B_TILE_GRAD)bytes=((options_&128u)?9u*slots:11u)*kTrainMaxGauss*sizeof(float);
-                if(b==B_SLOTS)bytes=((options_&128u)?1u+slots:2u)*kTrainMaxGauss*sizeof(uint32_t);
+                if(b==B_TILE_GRAD)bytes=((options_&128u)?9u*slots:11u)*capacity_*sizeof(float);
+                if(b==B_SLOTS)bytes=((options_&128u)?1u+slots:2u)*capacity_*sizeof(uint32_t);
                 if(!EnsureBuffer(second_[b],bytes,b==B_WORK,err))return false;
             }
         }
@@ -1692,6 +1702,7 @@ private:
     std::vector<IgsFloat4> centers_;
     std::vector<GuardView> guard_;
     float l1_weight_=0,ssim_weight_=0;
+    uint32_t capacity_=kTrainMaxGauss;
     uint32_t higher_=0,reserved_sh_=0,sh2_=1,sh3_=1;
     bool grouped_=false;
     bool eye_=false;
