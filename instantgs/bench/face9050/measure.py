@@ -1,0 +1,107 @@
+"""Re-score the same SH3 models on reference-only face boxes and fixed holdouts."""
+import argparse
+import csv
+import json
+from pathlib import Path
+import sys
+
+import numpy as np
+import torch
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE.parent/'im9050'), str(HERE.parent/'gpu9050')]
+import score_studio as studio
+from collect_results import check_dump, read
+
+
+def analyze(folder, source, out, boxes, registration):
+    def capture(pred, rgb, hold):
+        if hold != list(range(40, 45)):
+            raise ValueError('Expected exactly 5 independent holdouts')
+        rows = []
+        for j, i in enumerate(hold):
+            image = pred[i].cpu().numpy()
+            gt = rgb[i].cpu().numpy()
+            mse = ((image.astype('f8')-gt)**2).mean(-1)
+            x, y, r, b = boxes[j]
+            face = np.zeros_like(mse, dtype=bool)
+            face[y:b, x:r] = True
+            if face.sum() != (b-y)*(r-x) or not face.any():
+                raise ValueError('Invalid reference region')
+            def db(a):
+                return -10*np.log10(max(1e-12, a.mean()))
+            face_err = np.abs(image-gt).mean(2)[face]
+            row = dict(frame=registration[j]['frame'], full=db(mse), face=db(mse[face]),
+                       other=db(mse[~face]), faceArea=face.mean(), faceSSE=mse[face].sum(),
+                       totalSSE=mse.sum(), rightSSE=mse[:, 202:].sum(),
+                       faceBad=100*np.mean(face_err > 32/255))
+            rows.append(row)
+            np.save(out/f'mse_{i}.npy', mse.astype('f4'))
+        (out/'regions.json').write_text(json.dumps(rows, indent=2, allow_nan=False))
+    studio.score(folder, *source, previews=True, report_dir=out, inspect=capture)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('baseline', type=Path)
+    p.add_argument('root', type=Path)
+    p.add_argument('--cached-gsplat', action='store_true')
+    p.add_argument('--force', action='store_true')
+    args = p.parse_args()
+    if args.cached_gsplat:
+        import gsplat_cuda
+        sys.modules['gsplat.csrc'] = gsplat_cuda
+    metrics, per_view = [], []
+    for case, boxes in read(HERE/'face_boxes.json').items():
+        old, root = args.baseline/case, args.root/case
+        c2w, k, rgb = studio.read_input(root/'input.bin')
+        with np.load(root/'extra.npz') as e:
+            source = np.concatenate([c2w, e['c2w']]), np.concatenate([k, e['K']]), torch.cat([rgb, studio.tensor(e['rgb'])/255.])
+        split = read(old/'split.json')
+        registration = read(root/'registration.json')
+        if [x['frame'] for x in registration] != [x['index'] for x in split['hold']]:
+            raise ValueError('Unexpected holdout order')
+        runs = [old/n for n in ['B1', 'M1', 'D1', 'A1']]
+        runs.extend(sorted(f.parent for f in root.glob('*/ok')))
+        for folder in runs:
+            pc = folder.name.startswith('PC')
+            out = root/folder.name
+            out.mkdir(exist_ok=True)
+            if not pc:
+                t, r = read(folder/'training.json'), read(folder/'record.json')
+                if not (r['source'] == split['clip'] and r['cameras'] == 40 and t['shDegree'] == 3
+                        and t['pairViews'] and t['viewPasses'] == 2*t['steps'] and t['gpuDensity']
+                        and t['densityControl'] and t['gpuEvents'] == 26 and t['vkTrainComplete']
+                        and t['vkSteps'] == t['steps'] and not t['vkTrainFallback'] and not t['vkTrainOverflow']):
+                    raise ValueError(folder)
+                check_dump(folder.name, (root/'input.bin').read_bytes(), (folder/'input.bin').read_bytes())
+            if args.force or not (out/'regions.json').exists() or not (out/'scores.json').exists():
+                analyze(folder, source, out, boxes, registration)
+            scores, regions = read(out/'scores.json'), read(out/'regions.json')
+            if folder.parent == old:
+                np.testing.assert_allclose(scores['perViewPsnr'], read(folder/'scores.json')['perViewPsnr'], atol=1e-4)
+            np.testing.assert_allclose(scores['heldPsnr'], np.mean([x['full'] for x in regions]), atol=1e-4)
+            if pc:
+                stats, = read(folder/'results.json').values()
+                if stats['gaussian_number'] != scores['points']:
+                    raise ValueError('PC vertex count mismatch')
+            keys = dict(case=case, run=folder.name)
+            for row in regions:
+                per_view.append(dict(**keys, **{k: round(v, 7) for k, v in row.items()}))
+            values = dict(steps=(1000 if folder.name=='PC1000' else 1600) if pc else t['steps'],
+                          firstMs='' if pc else r['firstFrameMs'], pcTrainSec=round(stats['train_time_sec'], 4) if pc else '',
+                          high='' if pc else t['steps']-t['lowSteps'], points=scores['points'],
+                          detections='' if pc else t.get('faceViews', 0), detectMs='' if pc else t.get('faceMs', 0),
+                          filtered='' if pc else t.get('floatersRemoved', 0),
+                          train=scores['trainPsnr'], full=scores['heldPsnr'], ssim=scores['heldSsim'],
+                          face=np.mean([v['face'] for v in regions]), faceBad=np.mean([v['faceBad'] for v in regions]))
+            metrics.append(dict(**keys, **{k: round(v, 6) if isinstance(v, float) else v for k, v in values.items()}))
+    for name, rows in [('summary', metrics), ('per_view', per_view)]:
+        with (args.root/f'{name}.csv').open('w', encoding='utf8', newline='') as f:
+            w = csv.DictWriter(f, fieldnames=rows[0].keys(), lineterminator='\n')
+            w.writeheader()
+            w.writerows(rows)
+
+
+if __name__ == '__main__':
+    main()

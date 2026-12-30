@@ -42,7 +42,7 @@ def ssim(x, y):
 
 
 @torch.no_grad()
-def score(folder, c2w, K, rgb, previews=False):
+def score(folder, c2w, K, rgb, previews=False, *, report_dir=None, inspect=None):
     cameras = json.loads((folder/'cameras.json').read_text())['cameras']
     hold = [4, 12, 20, 28, 36] if len(cameras) == 35 else []
     if len(rgb) > 40:
@@ -75,10 +75,13 @@ def score(folder, c2w, K, rgb, previews=False):
     pred = torch.cat(predictions)
     if not torch.isfinite(pred).all():
         raise ValueError('Nonfinite render')
+    report_dir = report_dir or folder
+    if inspect is not None:
+        inspect(pred, rgb, hold)
     if previews:
         from PIL import Image
         for i in hold or [4, 12, 20, 28, 36]:
-            for source, path in [(rgb, folder.parent/f'gt_{i}.png'), (pred, folder/f'view_{i}.png')]:
+            for source, path in [(rgb, report_dir.parent/f'gt_{i}.png'), (pred, report_dir/f'view_{i}.png')]:
                 Image.fromarray((source[i]*255).round().byte().cpu().numpy()).save(path)
     db = -10*(pred-rgb).square().mean((1, 2, 3)).clamp_min(1e-12).log10()
     sim = ssim(pred.permute(0, 3, 1, 2), rgb.permute(0, 3, 1, 2))
@@ -90,7 +93,7 @@ def score(folder, c2w, K, rgb, previews=False):
             result[label+'Psnr'] = db[ids].mean().item()
             result[label+'Ssim'] = sim[ids].mean().item()
             result[label+'ErrorPct'] = large_error[ids].mean().item()
-    (folder/'scores.json').write_text(json.dumps(result, indent=2, allow_nan=False)+'\n')
+    (report_dir/'scores.json').write_text(json.dumps(result, indent=2, allow_nan=False)+'\n')
     print(folder.name, {k: round(v, 5) for k, v in result.items() if isinstance(v, float)}, flush=True)
 
 
