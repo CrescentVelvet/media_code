@@ -1545,7 +1545,7 @@ void reduce_params() {
         score=length(vec2(gu,gv));
         absScore=length(vec2(tileGrads[base],tileGrads[base+1u]));
     }
-    local.misc = vec4(gu, ga, score, maxSigma);
+    local.misc = vec4(gs, ga, score, maxSigma);
     local.flags = uvec4(1u, pc.u3, 0u, 0u);
 
     bool zero = (gx == 0.0 && gy == 0.0 && gz == 0.0 && gu == 0.0 && gv == 0.0 &&
