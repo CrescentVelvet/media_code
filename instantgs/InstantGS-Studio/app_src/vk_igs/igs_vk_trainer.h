@@ -182,6 +182,7 @@ public:
     }
     void SetOrder(uint32_t flags) {order_=flags;}
     void SetLight(uint32_t maxCount,uint32_t joinFrom=0u) {light_=maxCount;joint_=joinFrom;}
+    void SetHighBackward(uint32_t mode) { high_back_=mode; }
     void SetTileCut(uint32_t threshold) { tile_cut_=threshold; }
     void SetRaster(uint32_t waveUntil,uint32_t lane) {wave_until_=waveUntil;lane_=lane;}
     void SetVariants(bool reg,bool duo,bool dot) { reg_=reg; duo_=duo; dot_=dot; }
@@ -835,7 +836,7 @@ public:
                 }
                 pc = Push{}; pc.u0 = width; pc.u1 = width; pc.u2 = tiles_x; pc.u3 = tiles_y;
                 if(step.high)pc.f3=float(tile_cut_);
-                const auto backward = (options_&96u)?P_ROW:lane_==1u?P_LANE:lane_==2u?P_ADD:lane_==3u?P_TWIN:lane_==4u?P_SPAN:contract_==1u?P_PAIR:contract_==2u?P_FETCH:strip_==2u?P_PIXEL:strip_?P_STRIP:dot_?P_DOT:moment_?P_MOMENT:abs_rank_?P_ABS:atomic_?P_ATOM:lean_==3u?P_BM:lean_?P_LEAN:(cache_mode_&2u)?P_BC:block_backward_? P_BB : (stream_flags_&192u) ? P_STREAM : PortableBackward() ? P_PORTABLE :
+                const auto backward = step.high && high_back_ ? (high_back_==2u?P_HIDOT:P_HI) : (options_&96u)?P_ROW:lane_==1u?P_LANE:lane_==2u?P_ADD:lane_==3u?P_TWIN:lane_==4u?P_SPAN:contract_==1u?P_PAIR:contract_==2u?P_FETCH:strip_==2u?P_PIXEL:strip_?P_STRIP:dot_?P_DOT:moment_?P_MOMENT:abs_rank_?P_ABS:atomic_?P_ATOM:lean_==3u?P_BM:lean_?P_LEAN:(cache_mode_&2u)?P_BC:block_backward_? P_BB : (stream_flags_&192u) ? P_STREAM : PortableBackward() ? P_PORTABLE :
                     (pipeline_backward_ ? P_PIPE : P_BACKWARD);
                 if (!reducer_) stage(backward, num_tiles, 1u, 1u, pc);
                 else {
@@ -1070,7 +1071,7 @@ private:
         P_FC, P_BC, P_PF, P_LF, P_RA, P_LEAN, P_RANK, P_FM, P_FCM, P_BM, P_ATOM, P_PATCH, P_ABS, P_MOMENT,
         P_PACK, P_MOMENT_APPLY, P_BANK_PROJECT, P_BANK_REDUCE, P_BANK_ADAM, P_BANK_MARK, P_BANK_APPLY, P_REG, P_DUO, P_DOT, P_AFFINE1, P_AFFINE2, P_STRIP, P_PIXEL, P_PAIR, P_FETCH, P_COOP, P_EYE_A, P_EYE_B,
         P_SH_PROJECT, P_SH_ADAM, P_SH_APPLY, P_WAVE, P_LANE, P_ADD, P_POOL, P_LIGHT,
-        P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_QUALITY, P_GUARD, P_COMPACT_A, P_COMPACT_B, P_COUNT
+        P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_QUALITY, P_GUARD, P_COMPACT_A, P_COMPACT_B, P_HI, P_HIDOT, P_COUNT
     };
     static constexpr uint32_t kMetaTotal = 3u * kTrainMaxTiles;
     static constexpr uint32_t kMetaOverflow = 3u * kTrainMaxTiles + 1u;
@@ -1168,7 +1169,7 @@ private:
         vkCmdPushConstants(cmd_, pl_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &pc);
         if (slot==P_RANK && pc.u3!=0u) {
             vkCmdDispatchIndirect(cmd_,indirect,(kMetaOverflow+20u)*sizeof(uint32_t));
-        } else if (slot==P_BB || ((slot==P_BC || slot==P_LEAN || slot==P_BM || slot==P_ATOM || slot==P_ABS || slot==P_MOMENT || slot==P_PACK || slot==P_DOT || slot==P_STRIP || slot==P_PIXEL || slot==P_PAIR || slot==P_FETCH || slot==P_LANE || slot==P_ADD || slot==P_ROW || slot==P_TWIN || slot==P_SPAN) && block_backward_)) {
+        } else if (slot==P_BB || ((slot==P_BC || slot==P_LEAN || slot==P_BM || slot==P_ATOM || slot==P_ABS || slot==P_MOMENT || slot==P_PACK || slot==P_DOT || slot==P_STRIP || slot==P_PIXEL || slot==P_PAIR || slot==P_FETCH || slot==P_LANE || slot==P_ADD || slot==P_ROW || slot==P_HI || slot==P_HIDOT || slot==P_TWIN || slot==P_SPAN) && block_backward_)) {
             vkCmdDispatchIndirect(cmd_,indirect,(kMetaOverflow+16u)*sizeof(uint32_t));
         } else vkCmdDispatch(cmd_, gx, gy, gz);
         if(eyeBatch==1)return;
@@ -1225,6 +1226,7 @@ private:
         return true;
     }
     bool Needed(uint32_t i) const {
+        if(i==P_HI || i==P_HIDOT) return high_back_==(i==P_HI?1u:2u);
         if(i==P_COMPACT_A || i==P_COMPACT_B)return compact_pair_;
         if(compact_pair_ && (i==P_BANK_REDUCE || i==P_GROUP_ADAM))return false;
         if(i==P_GUARD)return !guard_.empty();
@@ -1399,13 +1401,15 @@ private:
             { vk::kSpv_igs_train_guard, vk::kSpv_igs_train_guard_Bytes, "guard" },
             { vk::kSpv_igs_train_compact_a, vk::kSpv_igs_train_compact_a_Bytes, "compact_a" },
             { vk::kSpv_igs_train_compact_b, vk::kSpv_igs_train_compact_b_Bytes, "compact_b" },
+            { vk::kSpv_igs_train_backward_hi, vk::kSpv_igs_train_backward_hi_Bytes, "backward_hi" },
+            { vk::kSpv_igs_train_backward_hidot, vk::kSpv_igs_train_backward_hidot_Bytes, "backward_hidot" },
         };
         for (uint32_t i = 0; i < P_COUNT; ++i) {
             if (!shuffle32_ && (i == P_PIPE || i == P_BACKWARD)) continue;
             // Banked density shaders do not require a 32-lane subgroup.
             if (!StreamSupported() && (i == P_STREAM || i==P_JOINT || i==P_LIGHT || i==P_WAVE || i==P_DUO || i==P_BAND || i==P_AXIS || i==P_POOL || i==P_AFFINE2 || (i>=P_WARP && i<=P_MOMENT_APPLY && i!=P_RA))) continue;
             if ((i==P_COOP || i==P_REG || i==P_RANK || i==P_PATCH) && !RankSupported()) continue;
-            if (((i==P_PAIR || i==P_FETCH || i==P_LANE || i==P_ADD || i==P_ROW || i==P_TWIN || i==P_SPAN || i==P_STRIP || i==P_PIXEL || i==P_DOT || i==P_ATOM || i==P_ABS || i==P_MOMENT || i==P_PACK || i==P_MOMENT_APPLY) && !SupportsAtom()) || !Needed(i)) continue;
+            if (((i==P_PAIR || i==P_FETCH || i==P_LANE || i==P_ADD || i==P_ROW || i==P_HI || i==P_HIDOT || i==P_TWIN || i==P_SPAN || i==P_STRIP || i==P_PIXEL || i==P_DOT || i==P_ATOM || i==P_ABS || i==P_MOMENT || i==P_PACK || i==P_MOMENT_APPLY) && !SupportsAtom()) || !Needed(i)) continue;
             VkShaderModuleCreateInfo smci{};
             smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
             smci.codeSize = spvs[i].bytes;
@@ -1657,6 +1661,7 @@ private:
     bool moment_=false;
     bool bank_=false, affine_=false;
     uint32_t sweep_=0;
+    uint32_t high_back_=0;
     uint32_t tile_cut_=0,wave_until_=0,lane_=0,light_=0,joint_=0;
     uint32_t pool_=0;
     std::vector<IgsFloat4> centers_;

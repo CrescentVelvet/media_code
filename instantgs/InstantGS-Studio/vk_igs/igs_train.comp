@@ -1,4 +1,11 @@
 #version 450
+#ifdef K_BACKWARD_HIDOT
+#define K_BACKWARD_HI
+#define K_BACKWARD_DOT
+#endif
+#ifdef K_BACKWARD_HI
+#define K_BACKWARD_ROW
+#endif
 #if defined(K_BACKWARD_TWIN) || defined(K_BACKWARD_SPAN)
 #define K_BACKWARD_DOT
 #endif
@@ -1856,7 +1863,7 @@ void backward() {
             float r = (upper ? r2.y : r2.x) + subgroupShuffleXor(upper ? r2.x : r2.y, 4u);
             r += subgroupShuffleXor(r, 2u);
             r += subgroupShuffleXor(r, 1u);
-#if defined(K_BACKWARD_LEAN) || defined(K_BACKWARD_ADD)
+#if defined(K_BACKWARD_LEAN) || defined(K_BACKWARD_ADD) || defined(K_BACKWARD_HI)
             float yy=subgroupAdd(gxyyy.y);
 #else
             float yy = gxyyy.y;
@@ -1884,7 +1891,20 @@ void backward() {
             // One atomic per reduced channel per contributing tile, never
             // per pixel. The projection cleared the visible records.
             uint base=id*9u;
-#if defined(K_BACKWARD_ROW)
+#if defined(K_BACKWARD_HI)
+            // 336 only. The spare lane 1 stores yy beside the 8 reduction
+            // leaders. A different lane publishes the private slot, observed
+            // only by the next dispatch after the compute barrier.
+            bool owned=uv.z<0.0;
+            uint pos=id+(owned?(entry>>17u)*kMaxGauss:0u);
+            uint dst=pos*9u+(lane==1u?8u:lane>>2u);
+            float value=lane==1u?yy:r;
+            if(owned) {
+                ++privateWrites;
+                if((lane&3u)==0u || lane==1u) tileGrads[dst]=value;
+                if(lane==2u) gaussSlots[kMaxGauss+pos]=1u;
+            } else if((lane&3u)==0u || lane==1u) atomicAdd(tileGrads[dst],value);
+#elif defined(K_BACKWARD_ROW)
             bool row=(pc.options&32u)!=0u;
             // Each accepted Gaussian/tile pair appears once in the sorted list.
             uint pos=id;
