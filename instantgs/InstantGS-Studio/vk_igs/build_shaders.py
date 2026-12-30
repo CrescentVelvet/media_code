@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Compile Studio shaders for Vulkan 1.1. Use SPIRV-Tools when available."""
+import argparse
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import tempfile
+
+GLSLANG = shutil.which("glslangValidator") or shutil.which("glslang")
+VALIDATOR = shutil.which("spirv-val")
+HERE = Path(__file__).resolve().parent
+KERNELS = ("clear_counts project bin_count prefix bin_fill sort forward loss_base "
+           "loss_ssim1 loss_ssim2 reduce_mse backward backward_pipe backward_portable reduce_params adam").split()
+
+
+def generate(src, kernels, output, legacy=False):
+    lines = ["#pragma once", f"// Auto-generated from instantgs/vk_igs/{src} via glslang.",
+             "#include <cstddef>", "#include <cstdint>", "", "namespace loopgs::igs::vk {"]
+    if legacy:
+        lines.append("#define IGS_LEGACY_PROJECTION 1")
+    with tempfile.TemporaryDirectory() as tmp:
+        spv = Path(tmp) / "kernel.spv"
+        for kernel in kernels:
+            defines = [f"-DK_{kernel.upper()}"] if kernel else []
+            if legacy:
+                defines.append("-DIGS_LEGACY_PROJECTION")
+            subprocess.run([GLSLANG, "--quiet", "-V",
+                            "--target-env", "vulkan1.1", "-S", "comp", *defines,
+                            HERE/src, "-o", spv], check=True)
+            if VALIDATOR:
+                subprocess.run([VALIDATOR, "--target-env", "vulkan1.1", spv], check=True)
+            words = [f"0x{x:08x}u" for x, in struct.iter_unpack("<I", spv.read_bytes())]
+            name = "kSpv_" + Path(src).stem + ("_" + kernel if kernel else "")
+            lines.append(f"inline constexpr uint32_t {name}[] = {{")
+            lines.extend("    " + ", ".join(words[i:i+8]) + "," for i in range(0, len(words), 8))
+            lines.extend(["};", f"inline constexpr size_t {name}_Bytes = sizeof({name});"])
+            if kernel:
+                lines.append("")
+    lines.extend(["}  // namespace loopgs::igs::vk", ""])
+    output.write_text("\n".join(lines), encoding="utf-8", newline="\n")
+    print(f"{output.name}: {len(kernels)} modules compiled")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--legacy-projection",action="store_true",
+                   help="use the original interleaved 96-byte projection buffer")
+    p.add_argument("--out", type=Path, default=HERE.parent/"entry/src/main/cpp/runtime/vk_igs")
+    args = p.parse_args()
+    if not GLSLANG:
+        p.error("Add glslang or glslangValidator to PATH")
+    if not VALIDATOR:
+        print("spirv-val unavailable, skipping optional SPIR-V validation", flush=True)
+    args.out.mkdir(exist_ok=True, parents=True)
+    generate("igs_raster_forward.comp", [None], args.out/"spirv_igs_forward.h")
+    generate("igs_train.comp", KERNELS, args.out/"spirv_igs_train.h",args.legacy_projection)

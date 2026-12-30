@@ -1,0 +1,1804 @@
+#version 450
+#if defined(K_BACKWARD_TWIN) || defined(K_BACKWARD_SPAN)
+#define K_BACKWARD_DOT
+#endif
+#ifdef K_FORWARD_JOINT
+#define K_FORWARD_WAVE
+#define K_SORT_WARP
+#endif
+#ifdef K_GROUP_PROJECT
+#define K_SH_PROJECT
+#define IGS_GROUP_SH
+#endif
+#ifdef K_GROUP_ADAM
+#define K_SH_ADAM
+#define IGS_GROUP_SH
+#endif
+#ifdef K_FORWARD_LIGHT
+#define K_SORT_WARP
+#define K_FORWARD_DUO
+#endif
+#if defined(K_BACKWARD_LANE) || defined(K_BACKWARD_ADD) || defined(K_BACKWARD_ROW)
+#define K_BACKWARD_ATOM
+#endif
+#ifdef K_SH_PROJECT
+#define K_BANK_PROJECT
+#endif
+#ifdef K_SH_ADAM
+#define K_BANK_ADAM
+#endif
+#ifdef K_SH_APPLY
+#define K_BANK_APPLY
+#endif
+#ifdef K_EYE_A
+#define K_BANK_REDUCE
+#endif
+#ifdef K_EYE_B
+#define K_BANK_ADAM
+#endif
+#ifdef K_AFFINE_SSIM
+#define K_LOSS_SSIM1
+#endif
+#ifdef K_AFFINE_LOSS
+#define K_LOSS_FUSED
+#endif
+#ifdef K_BANK_PROJECT
+#define IGS_BANK
+#define K_PROJECT_FUSED
+#endif
+#ifdef K_BANK_REDUCE
+#define IGS_BANK
+#define K_REDUCE_PARAMS
+#endif
+#ifdef K_BANK_ADAM
+#define IGS_BANK
+#define K_REDUCE_ADAM
+#endif
+#ifdef K_BANK_MARK
+#define IGS_BANK
+#define K_DENS_MARK
+#endif
+#ifdef K_BANK_APPLY
+#define IGS_BANK
+#define K_DENS_APPLY
+#endif
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#ifdef K_SORT_COOP
+#define K_SORT_RANK
+#endif
+#ifdef K_SORT_REG
+#define K_SORT_RANK
+#endif
+#ifdef K_BACKWARD_PIXEL
+#define K_BACKWARD_STRIP
+#endif
+#ifdef K_BACKWARD_PAIR
+#define K_BACKWARD_MOMENT
+#endif
+#ifdef K_BACKWARD_FETCH
+#define K_BACKWARD_ATOM
+#endif
+#if defined(K_BACKWARD_ABS) || defined(K_BACKWARD_MOMENT) || defined(K_BACKWARD_PACK) || defined(K_BACKWARD_DOT) || defined(K_BACKWARD_STRIP)
+#define K_BACKWARD_ATOM
+#endif
+#ifdef K_MOMENT_APPLY
+#extension GL_EXT_shader_atomic_float : require
+#endif
+#ifdef K_BACKWARD_ATOM
+#extension GL_EXT_shader_atomic_float : require
+#define K_BACKWARD_MASK
+#endif
+#if defined(K_LOSS_FUSED) || defined(K_LOSS_PATCH) || defined(K_LOSS_POOL) || defined(K_LOSS_BAND) || defined(K_LOSS_AXIS)
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+#ifdef K_SORT_RANK
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#define K_SORT_WARP
+#endif
+#ifdef K_SORT_WARP
+#define K_SORT
+#endif
+#ifdef K_FORWARD_CACHE_MASK
+#define K_FORWARD_CACHE
+#define K_FORWARD_MASK
+#endif
+#ifdef K_FORWARD_MASK
+#define K_FORWARD_BLOCK
+#endif
+#ifdef K_FORWARD_CACHE
+#ifndef K_FORWARD_BLOCK
+#define K_FORWARD_BLOCK
+#endif
+#endif
+#ifdef K_BACKWARD_MASK
+#define K_BACKWARD_BLOCK
+#endif
+#ifdef K_BACKWARD_CACHE
+#define K_BACKWARD_BLOCK
+#endif
+#ifdef K_BACKWARD_LEAN
+#define K_BACKWARD_BLOCK
+#endif
+#ifdef K_FORWARD_BLOCK
+#define K_FORWARD
+#endif
+#ifdef K_BACKWARD_BLOCK
+#define K_BACKWARD_STREAM
+#endif
+#if defined(K_BACKWARD_STREAM)
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#define K_BACKWARD
+#endif
+
+#if defined(K_DENS_MARK) || defined(K_DENS_CUT) || defined(K_DENS_SCAN) || defined(K_DENS_PREFIX) || defined(K_DENS_APPLY)
+#define DENSITY_KERNEL
+#endif
+#if defined(K_FORWARD_LIGHT) || defined(K_LOSS_BAND) || defined(K_LOSS_AXIS)
+layout(local_size_x=32) in;
+#elif defined(K_FORWARD_JOINT)
+layout(local_size_x=128) in;
+#elif defined(K_PREFIX) || defined(K_SORT) || defined(DENSITY_KERNEL)
+layout(local_size_x = 256) in;
+#elif defined(K_LOSS_PATCH)
+layout(local_size_x=16,local_size_y=8) in;
+#elif defined(K_FORWARD_WAVE)
+layout(local_size_x=128) in;
+#elif defined(K_FORWARD_DUO)
+layout(local_size_x=32) in;
+#elif defined(K_BACKWARD_STRIP)
+layout(local_size_x=64) in;
+#elif defined(K_FORWARD)
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+#elif defined(K_BACKWARD) || defined(K_BACKWARD_PIPE) || defined(K_BACKWARD_PORTABLE)
+layout(local_size_x = 32) in;
+#elif defined(K_REDUCE_MSE)
+layout(local_size_x = 256) in;
+#else
+layout(local_size_x = 64) in;
+#endif
+
+struct GaussGpu {
+    vec4 pSigma;
+    vec4 colorAlpha;
+    vec4 sh[3];
+    vec4 stats0;       // score, intervalScore, maxScreenSigma, unused
+    vec4 intervalGrad;
+    uvec4 flags;       // vis, intervalVis, everVisible, reserved
+    float m[18];
+    float v[18];
+    vec4 corr;         // corr1, corr2, unused, unused
+    vec4 axes;         // sigmaY, sigmaZ, mZ, vZ. mY/vY use slot 17 above.
+    vec4 quat;         // unit (w,x,y,z), principal to world axes
+    vec4 quatM;
+    vec4 quatV;
+};
+
+struct ProjGpu {
+    vec4 uvIa;         // u, v, invVar, alpha
+    vec4 rgbWide;      // r, g, b, bbox_capped
+    ivec4 bbox;        // x0, x1, y0, y1
+    vec4 geo;          // z, scaleFrac, unused, visible
+    vec4 basis;        // SH1 basis xyz, 0
+    vec4 conic;        // inverse covariance xx, xy, yy and major screen sigma
+};
+
+struct TrainViewGpu {
+    vec4 right;
+    vec4 down;
+    vec4 zdir;
+    vec4 eye;
+    vec4 intr;         // fx, fy, cx, cy
+};
+
+struct PParamGpu {
+    vec4 dp;           // w = d log(sigmaY)
+    vec4 dcolor;       // w = d log(sigmaZ)
+    vec4 dsh[3];       // w components hold local rotation torque xyz
+    vec4 gradDir;
+    vec4 misc;         // ds, da, score, maxSigma
+    uvec4 flags;       // vis count, stamp token, 0, 0
+};
+
+#include "igs_bank.glsl"
+// Keep each raster fetch in one naturally aligned 64-byte record. Depth,
+// bookkeeping and the SH basis are streamed separately only in the linear
+// projection/binning/optimizer passes. Preserve the original allocation.
+#ifdef IGS_LEGACY_PROJECTION
+layout(std430, set = 0, binding = 1) buffer ProjBuf { ProjGpu proj[]; };
+#define PROJ_GEO(I) proj[I].geo
+#define PROJ_BASIS(I) proj[I].basis
+ProjGpu read_proj(uint i) { return proj[i]; }
+void write_proj(uint i,ProjGpu p) { proj[i]=p; }
+#else
+struct RasterProj { vec4 uvIa, rgbWide, conic; ivec4 bbox; };
+layout(std430, set = 0, binding = 1) buffer ProjBuf {
+    RasterProj proj[120000];
+    vec4 viewGeo[120000],viewBasis[120000];
+};
+#define PROJ_GEO(I) viewGeo[I]
+#define PROJ_BASIS(I) viewBasis[I]
+ProjGpu read_proj(uint i) {
+    return ProjGpu(proj[i].uvIa,proj[i].rgbWide,proj[i].bbox,viewGeo[i],viewBasis[i],proj[i].conic);
+}
+void write_proj(uint i,ProjGpu p) {
+    proj[i]=RasterProj(p.uvIa,p.rgbWide,p.conic,p.bbox);
+    viewGeo[i]=p.geo;
+    viewBasis[i]=p.basis;
+}
+#endif
+layout(std430, set = 0, binding = 2) readonly buffer ViewBuf { TrainViewGpu views[]; };
+layout(std430, set = 0, binding = 3) readonly buffer TargetBuf { vec4 targets[]; };
+layout(std430, set = 0, binding = 4) buffer WorkBuf { vec4 work[]; };
+layout(std430, set = 0, binding = 5) buffer TileMetaBuf { uint tileMeta[]; };
+#if defined(K_SORT)
+layout(std430, set = 0, binding = 6) coherent buffer TileEntryBuf { uint tileEntries[]; };
+#else
+layout(std430, set = 0, binding = 6) buffer TileEntryBuf { uint tileEntries[]; };
+#endif
+layout(std430, set = 0, binding = 7) buffer SlotBuf { uint gaussSlots[]; };
+#if defined(K_DENS_APPLY)
+// Next model is declared in igs_bank.glsl.
+#else
+layout(std430, set = 0, binding = 8) buffer TileGradBuf { float tileGrads[]; };
+#endif
+layout(std430, set = 0, binding = 9) buffer PParamBuf { PParamGpu pparam[]; };
+layout(std430, set = 0, binding = 10) readonly buffer LookupBuf { float radiusTable[]; };
+
+layout(push_constant) uniform Push {
+    uint u0;
+    uint u1;
+    uint u2;
+    uint u3;
+    float f0;
+    float f1;
+    float f2;
+    float f3;
+    uint options;
+    float ema;
+    float alphaFloor;
+    float transCut;
+} pc;
+
+const uint kMaxGauss = 120000u;
+const uint kMaxTiles = 1764u;
+const uint kMaxEntries = 1000000u;
+const uint kSlotsPerGauss = 25u;
+const uint kMaxN = 112896u;
+const uint kMaxCalls = 4096u;
+const uint kTilesMetaTotal = 3u * kMaxTiles;
+const uint kTilesMetaOverflow = 3u * kMaxTiles + 1u;
+const uint kMomentCount = kTilesMetaOverflow + 24u;
+const uint kMomentRows = 393216u;
+const uint kWorkFinal = 0u;
+const uint kWorkLoss = 1u;
+const uint kWorkMuX = 2u;
+const uint kWorkMuY = 3u;
+const uint kWorkDA = 4u;
+const uint kWorkDB = 5u;
+const uint kWorkDC = 6u;
+const uint kWorkMse = 7u;
+const uint kWorkViewMse = 9u * kMaxN;
+const uint kTile = 8u;
+const uint kSortMax = 4096u;  // 16 KiB in K_SORT; also covers dense 84px views.
+const float kShC1 = 0.4886025119029199;
+const float kSsimC1 = 0.0001;
+const float kSsimC2 = 0.0009;
+const float kSsimEdge = 0.384397341753;
+const float kSsimSide = 0.307801329123;
+
+// f2 is an exactly representable numeric bit mask on geometry dispatches.
+// Evaluation clears the two training-only options (CUT and MIP).
+const uint kAniso = 1u;
+const uint kRotate = 2u;
+const uint kCut = 4u;
+const uint kMip = 8u;
+const uint kAtomic = 8192u;
+const uint kAbsRank = 16384u;
+const uint kSlowXYZ = 32768u;
+const uint kLogit = 65536u;
+const uint kSlowRGB = 131072u;
+const uint kTouched = 262144u;
+const uint kNormalize = 524288u;
+const uint kDssim = 1048576u;
+const uint kStretch = 2097152u;
+const uint kCool = 4194304u;
+bool enabled(uint bit) {
+#if defined(K_BACKWARD_LEAN) || defined(K_BACKWARD_MASK)
+    if (bit==1u || bit==32u || bit==64u || bit==128u) return true;
+#endif
+    return (uint(pc.f2) & bit) != 0u;
+}
+
+#if defined(K_SH_PROJECT) || defined(K_SH_ADAM) || defined(K_SH_APPLY)
+#include "igs_higher.glsl"
+#endif
+#ifdef DENSITY_KERNEL
+#include "igs_density.glsl"
+#else
+
+vec3 to_local(vec4 q, vec3 axis) {
+    vec3 t = 2.0 * cross(q.yzw, axis);
+    return axis - q.x * t + cross(q.yzw, t);
+}
+
+// Rows of the pinhole Jacobian in the principal frame. Y points down in
+// the training images. Recompute these rows in the backward reduction.
+void projection_rows(TrainViewGpu v, float f, vec2 uv, float z, vec4 quat,
+                     out vec3 r0, out vec3 r1) {
+    float invZ = 1.0 / z;
+    r0 = (v.right.xyz * (v.intr.x * f) - v.zdir.xyz * (uv.x - v.intr.z * f)) * invZ;
+    r1 = (v.down.xyz * (v.intr.y * f) - v.zdir.xyz * (uv.y - v.intr.w * f)) * invZ;
+}
+
+vec2 conic_apply(vec3 conic, vec2 d) {
+    return vec2(conic.x * d.x + conic.y * d.y,
+                conic.y * d.x + conic.z * d.y);
+}
+
+// S times [1 x y x^2 xy y^2] in coordinates centred on the tile.
+// Change basis once per splat/tile and apply Q on both sides. The reducer
+// expects twice the diagonal covariance gradients and the full cross term.
+void unproject_moments(vec3 Q, vec2 mu, float h0, vec2 h1, vec3 h2,
+                       out vec2 dMean, out vec3 dShape) {
+    vec2 u=fma(-mu,vec2(h0),h1);
+    vec3 c=fma(-mu.xxy,u.xyy,h2);
+    c=fma(-mu.xyy,h1.xxy,c);
+    vec2 col0=conic_apply(c,Q.xy);
+    vec2 col1=conic_apply(c,Q.yz);
+    dMean=conic_apply(Q,u);
+    dShape=vec3(dot(Q.xy,col0),dot(Q.xy,col1),dot(Q.yz,col1));
+}
+
+float radius_factor(float alpha) {
+    int q = clamp(int(alpha * 4096.0), 0, 4095);
+    return radiusTable[q];
+}
+
+void finish_ssim(vec3 sx, vec3 sy, vec3 sxx, vec3 syy, vec3 sxy,
+                 out vec3 mx, out vec3 my, out vec3 da, out vec3 db, out vec3 dc) {
+    vec3 vx = max(vec3(0.0), sxx - sx * sx);
+    vec3 vy = max(vec3(0.0), syy - sy * sy);
+    vec3 vxy = sxy - sx * sy;
+    vec3 A = 2.0 * sx * sy + kSsimC1;
+    vec3 B = 2.0 * vxy + kSsimC2;
+    vec3 C = sx * sx + sy * sy + kSsimC1;
+    vec3 D = vx + vy + kSsimC2;
+    vec3 invC = 1.0 / C;
+    vec3 invD = 1.0 / D;
+    mx = sx;
+    my = sy;
+    da = (2.0 * sy * C - 2.0 * sx * A) * invC * invC * B * invD;
+    db = -A * B * invC * invD * invD;
+    dc = 2.0 * A * invC * invD;
+}
+
+void clear_counts() {
+    uint tid = gl_GlobalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint i = tid; i < kMaxTiles; i += stride) tileMeta[i] = 0u;
+    if (tid==0u) tileMeta[kMomentCount]=0u;
+}
+
+void count_tiles(uint i,inout ProjGpu p,uint txCount,uint tyCount);
+void project() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.u0) return;
+    PROJ_GEO(i).w = 0.0;
+
+    TrainViewGpu v = views[pc.u1];
+    vec3 p = GET_G(i,pSigma,0u).xyz;
+    vec3 d = p - v.eye.xyz;
+    vec3 c = vec3(dot(v.right.xyz, d), dot(v.down.xyz, d), dot(v.zdir.xyz, d));
+    if (c.z < 0.05 * pc.f1) return;
+
+    float f = pc.f0;
+    float fx = v.intr.x * f;
+    float fy = v.intr.y * f;
+    float cx = v.intr.z * f;
+    float cy = v.intr.w * f;
+    float u = fx * c.x / c.z + cx;
+    float vv = fy * c.y / c.z + cy;
+    float alpha = GET_G(i,colorAlpha,1u).w;
+    float radiusWeight=pc.alphaFloor>0.003?0.003/pc.alphaFloor:1.0;
+    float alpha_scale = radius_factor(alpha*radiusWeight);
+    if (alpha_scale <= 0.0) return;
+    float width = float(pc.u2);
+    float invVar = 1.0, scaleFrac = 0.0;
+    vec4 conic = vec4(0.0);
+    vec2 rawRadius;
+    if (enabled(kAniso)) {
+        if (!(u >= -16.0 && u < width + 16.0 && vv >= -16.0 && vv < width + 16.0)) return;
+        vec3 scale = vec3(GET_G(i,pSigma,0u).w, GET_G(i,axes,18u).xy);
+        vec3 r0, r1;
+        projection_rows(v, f, vec2(u, vv), c.z, GET_G(i,quat,19u), r0, r1);
+        vec3 a = r0 * scale, b = r1 * scale;
+        float aa = dot(a,a), ab = dot(a,b), bb = dot(b,b);
+        bool mip = enabled(kMip);
+        // A strided sample from the next finer level keeps half of its
+        // standard deviation in current pixel units. The adjoint already
+        // uses the filtered inverse plus the unfiltered determinant.
+        bool sampled=mip && pc.f3>0.0;
+        float variance = mip ? (sampled?pc.f3:0.1) : 0.3;
+        float xx = aa + variance, yy = bb + variance;
+        vec3 area = cross(a, b);
+        float raw = dot(area, area);
+        float det = raw + variance * (aa + bb) + (sampled?variance*variance:mip?0.01:0.09);
+        if (!(det > 0.0) || isinf(det)) return;
+        float h = 0.5 * (xx - yy);
+        conic = vec4(vec3(yy, -ab, xx) * (1.0 / det),
+                     sqrt(0.5 * (xx + yy) + sqrt(h * h + ab * ab)));
+        rawRadius = alpha_scale * sqrt(vec2(xx, yy));
+    } else {
+        float s = GET_G(i,pSigma,0u).w * fx / c.z;
+        float var = s * s + 0.3;
+        invVar = 1.0 / var;
+        scaleFrac = s * s / var;
+        rawRadius = vec2(alpha_scale * sqrt(var));
+    }
+    vec2 radius = min(vec2(16.0), rawRadius);
+    if (!(u >= -radius.x && u < width + radius.x && vv >= -radius.y && vv < width + radius.y)) return;
+
+    vec3 dir = p - v.eye.xyz;
+    float dl = sqrt(dot(dir, dir));
+    dir = (dl < 1e-8) ? vec3(0.0, 0.0, 1.0) : dir / dl;
+    vec3 b = vec3(-dir.y, dir.z, -dir.x);
+    float shR = dot(GET_G(i,sh[0],2u).xyz, b);
+    float shG = dot(GET_G(i,sh[1],3u).xyz, b);
+    float shB = dot(GET_G(i,sh[2],4u).xyz, b);
+    vec3 col=GET_G(i,colorAlpha,1u).xyz + vec3(shR, shG, shB) * kShC1;
+#if defined(K_SH_PROJECT)
+#endif
+    col=clamp(col,vec3(0.0),vec3(1.0));
+
+    ProjGpu o;
+    o.uvIa = vec4(u, vv, invVar, alpha);
+    // CUT clips the bounding rectangle only. The per-pixel distance and
+    // opacity thresholds are unchanged. Match the CPU's integer bbox limits.
+    bool checkBox = enabled(kAniso) || enabled(kCut) || any(greaterThan(rawRadius, vec2(16.0)));
+    o.rgbWide = vec4(col, checkBox ? 1.0 : 0.0);
+    o.bbox = ivec4(
+        max(0, int(u - radius.x)),
+        min(int(pc.u2), int(u + radius.x + 1.0)),
+        max(0, int(vv - radius.y)),
+        min(int(pc.u2), int(vv + radius.y + 1.0)));
+    o.geo = vec4(c.z, scaleFrac, 0.0, 1.0);
+    o.basis = vec4(b * kShC1, 0.0);
+    o.conic = conic;
+    if (enabled(kAtomic)) {
+        // A single accepted tile implies exactly one backward owner, even
+        // with the 64-splat checkpoints. Reuse the scalar invVar lane for
+        // an ellipsoid. A zero flag covers fully occluded or empty masks.
+        uint occupancy=uint(o.geo.z)|(uint(o.basis.w)<<16u);
+        if((pc.options&64u)!=0u && bitCount(occupancy)==1) {
+            o.uvIa.z=-1.0;
+            gaussSlots[kMaxGauss+i]=0u;
+        } else if((pc.options&32u)!=0u) {
+            for(uint k=0u;k<8u;++k) tileGrads[i*8u+k]=0.0;
+            tileGrads[kMaxGauss*8u+i]=0.0;
+        } else {
+            for(uint k=0u;k<9u;++k) tileGrads[i*9u+k]=0.0;
+        }
+        if (enabled(kAbsRank)) {
+            tileGrads[kMaxGauss*9u+2u*i]=0.0;
+            tileGrads[kMaxGauss*9u+2u*i+1u]=0.0;
+        }
+    }
+    write_proj(i,o);
+}
+
+const uint kCull = 16u;
+const uint kOcc = 64u;
+const uint kSparse = 128u;
+const uint kTelemetry = 256u;
+const uint kWarp = 512u;
+const uint kCheckpoint = 1024u;
+const uint kJobs = kTilesMetaOverflow+16u;
+const uint kJobBase = 3u*kMaxTiles+64u;
+const uint kStartState = kWorkViewMse+kMaxCalls;
+const uint kChunk=64u;
+const uint kHitBase=kJobBase+kMaxEntries/kChunk+kMaxTiles;
+uint hitStart(uint tile,uint off) {
+    return kHitBase+(off/32u+tile)*64u;
+}
+// Add the tile id to floor(offset/64) so partial final chunks never
+// overlap the following tile. Bounds: kMaxEntries/64 + kMaxTiles chunks.
+uint chunkStart(uint tile,uint off,uint chunkId) {
+    return kStartState+(off/kChunk+tile+chunkId)*64u;
+}
+const uint kLast = 8u * kMaxN;
+bool streaming() { return enabled(kOcc) || enabled(kSparse); }
+uint slot_index(uint id,uint slot) {
+    return streaming() ? slot*kMaxGauss+id : id*kSlotsPerGauss+slot;
+}
+
+void count_tiles(uint i,inout ProjGpu p,uint txCount,uint tyCount) {
+    ivec4 bb = p.bbox;
+    if (bb.y <= bb.x || bb.w <= bb.z) return;
+    int tx0 = max(0, bb.x / int(kTile));
+    int tx1 = min(int(txCount) - 1, (bb.y - 1) / int(kTile));
+    int ty0 = max(0, bb.z / int(kTile));
+    int ty1 = min(int(tyCount) - 1, (bb.w - 1) / int(kTile));
+    uint mask=0u, slot=0u;
+    float bound = enabled(kCull) ? min(10.0, 2.0*log(max(1.0,p.uvIa.w/pc.alphaFloor))) : 10.0;
+    for (int ty = ty0; ty <= ty1; ++ty) {
+        for (int tx = tx0; tx <= tx1; ++tx,++slot) {
+            if (streaming() && !enabled(kAtomic)) gaussSlots[slot*kMaxGauss+i] = 0xFFFFFFFFu;
+            mask |= 1u << slot;
+            atomicAdd(tileMeta[uint(ty) * txCount + uint(tx)], 1u);
+        }
+    }
+    if (enabled(kCull)) {
+        // Reuse projection padding so the fill pass consumes exactly the
+        // same 25-bit decisions, without recomputing the intersections.
+        p.geo.z=float(mask & 65535u);
+        p.basis.w=float(mask >> 16u);
+    }
+}
+void bin_count() {
+    uint i=gl_GlobalInvocationID.x;
+    if (i>=pc.u0 || PROJ_GEO(i).w<0.5) return;
+    ProjGpu p=read_proj(i);
+    count_tiles(i,p,pc.u1,pc.u2);
+    if (enabled(kCull)) {
+        PROJ_GEO(i).z=p.geo.z;
+        PROJ_BASIS(i).w=p.basis.w;
+    }
+}
+
+#if defined(K_PREFIX)
+// One 256-thread group covers up to 1792 tiles in contiguous runs of seven.
+shared uint partial[256];
+shared uint tooLarge;
+shared uint largeCount;
+void prefix() {
+    uint tid = gl_LocalInvocationID.x;
+    uint first = tid * 7u, last = min(pc.u0, first + 7u);
+    uint total = 0u, largest = 0u;
+    if (tid == 0u) {tooLarge = 0u;largeCount=0u;}
+    uint nBig=0u;
+    for (uint t = first; t < last; ++t) {
+        uint count = tileMeta[t];
+        largest = max(count, largest);
+        total += count;
+        if(pc.u1!=0u && count>pc.u1) ++nBig;
+    }
+    partial[tid] = total;
+    barrier();
+    if (largest > kSortMax) {
+        atomicMax(tileMeta[kTilesMetaOverflow+1u],largest);
+        if (!enabled(kAniso) || largest > kMaxGauss) atomicOr(tooLarge, 4u);
+    }
+    for (uint stride = 1u; stride < 256u; stride <<= 1u) {
+        uint add = tid < stride ? 0u : partial[tid - stride];
+        barrier();
+        partial[tid] += add;
+        barrier();
+    }
+    uint ov = tooLarge | (partial[255] > kMaxEntries ? 2u : 0u);
+    uint base=0u;
+    if(pc.u1!=0u) {
+        if(nBig>0u) base=atomicAdd(largeCount,nBig);
+        barrier();
+    }
+    if (tid == 0u) {
+        tileMeta[kTilesMetaTotal] = partial[255];
+        tileMeta[kTilesMetaOverflow] = ov;
+        tileMeta[kJobs]=0u; tileMeta[kJobs+1]=1u; tileMeta[kJobs+2]=1u;
+        if(pc.u1!=0u) {
+            tileMeta[kJobs+4u]=ov==0u?largeCount:0u;
+            tileMeta[kJobs+5u]=1u;tileMeta[kJobs+6u]=1u;
+        }
+    }
+    uint offset = partial[tid] - total;
+    for (uint t = first; t < last; ++t) {
+        if (ov != 0u) tileMeta[t] = 0u;
+        // The dispatch barrier ends all indirect sort reads before the
+        // forward pass repurposes this list for the backward chunks.
+        if(pc.u1!=0u && tileMeta[t]>pc.u1) tileMeta[kJobBase+base++]=t;
+        tileMeta[kMaxTiles + t] = offset;
+        tileMeta[2u * kMaxTiles + t] = 0u;
+        offset += tileMeta[t];
+    }
+}
+
+#endif
+
+void bin_fill() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.u0 || tileMeta[kTilesMetaOverflow] != 0u) return;
+    ProjGpu p = read_proj(i);
+    if (p.geo.w < 0.5) return;
+    ivec4 bb = p.bbox;
+    if (bb.y <= bb.x || bb.w <= bb.z) return;
+    int tx0 = max(0, bb.x / int(kTile));
+    int tx1 = min(int(pc.u1) - 1, (bb.y - 1) / int(kTile));
+    int ty0 = max(0, bb.z / int(kTile));
+    int ty1 = min(int(pc.u2) - 1, (bb.w - 1) / int(kTile));
+    uint key = uint(int(4095.0 / (1.0 + pc.f0 / p.geo.x)));
+    uint packed = (key << 17) | i;
+    uint mask = uint(p.geo.z) | (uint(p.basis.w) << 16u), bit=0u;
+    for (int ty = ty0; ty <= ty1; ++ty) {
+        for (int tx = tx0; tx <= tx1; ++tx,++bit) {
+            if (enabled(kCull) && (mask & (1u<<bit))==0u) continue;
+            uint tile = uint(ty) * pc.u1 + uint(tx);
+            uint slot = atomicAdd(tileMeta[2u * kMaxTiles + tile], 1u);
+            uint off = tileMeta[kMaxTiles + tile];
+            uint dst = off + slot;
+            // 12 depth bits + 17 ID bits leave 3 bits. Resolve slots >=7
+            // after sorting. The full (depth,id) comparison is unchanged.
+            tileEntries[dst] = enabled(kWarp) ? (packed<<3u)|min(bit,7u) : packed;
+        }
+    }
+}
+
+#if defined(K_SORT)
+shared uint s_keys[kSortMax];
+
+// Dense tiles use their own exact-sized range in the global entry buffer.
+// Mirror the first compare at every merge: both halves stay ascending. Any
+// missing elements are trailing +infinity and never need padding or storage.
+void dense_sort(uint off, uint count, uint kpow, uint tid) {
+    for (uint k = 2u; k <= kpow; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            for (uint pair = tid; pair < (kpow >> 1u); pair += 256u) {
+                uint i = pair + (pair & ~(j - 1u));
+                uint other = (2u*j == k) ? (i ^ (k - 1u)) : (i+j);
+                if (other < count) {
+                    uint a=tileEntries[off+i], b=tileEntries[off+other];
+                    tileEntries[off+i]=min(a,b);
+                    tileEntries[off+other]=max(a,b);
+                }
+            }
+            memoryBarrierBuffer();
+            barrier();
+        }
+    }
+}
+
+void sort_tiles() {
+    uint tile = pc.u3!=0u?tileMeta[kJobBase+gl_WorkGroupID.x]:gl_WorkGroupID.x;
+    uint num_tiles = pc.u0;
+    if (tile >= num_tiles) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint count = tileMeta[tile];
+    uint off = tileMeta[kMaxTiles + tile];
+    if (count == 0u || tileMeta[kTilesMetaOverflow] != 0u) return;
+    uint kpow = 2u;
+    while (kpow < count) kpow <<= 1u;
+    if (count>kSortMax) {
+        dense_sort(off,count,kpow,tid);
+    } else {
+    for (uint i = tid; i < kpow; i += 256u) {
+        s_keys[i] = (i < count) ? tileEntries[off + i] : 0xFFFFFFFFu;
+    }
+    barrier();
+    for (uint k = 2u; k <= kpow; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            for (uint pair = tid; pair < (kpow >> 1u); pair += 256u) {
+                uint i = pair + (pair & ~(j - 1u));
+                uint a = s_keys[i], b = s_keys[i + j];
+                bool asc = ((i & k) == 0u);
+                s_keys[i] = asc ? min(a,b) : max(a,b);
+                s_keys[i + j] = asc ? max(a,b) : min(a,b);
+            }
+            barrier();
+        }
+    }
+    }
+    for (uint i = tid; i < count; i += 256u) {
+        uint e = count>kSortMax ? tileEntries[off+i] : s_keys[i];
+        uint id = e & 0x1FFFFu;
+        // One entry per touched tile in bbox row-major order. With radius <=16
+        // and 8px tiles, each axis spans at most five tiles.
+        ivec4 bb = proj[id].bbox;
+        uint tx0 = uint(bb.x) >> 3u, ty0 = uint(bb.z) >> 3u;
+        uint nx = (uint(bb.y - 1) >> 3u) + 1u - tx0;
+        uint pos = (tile / pc.u1 - ty0) * nx + (tile % pc.u1 - tx0);
+        // After sort, depth bits are dead. Pass the per-splat slot to the
+        // backward lanes instead. Only actually written gradients publish it.
+        if (streaming()) tileEntries[off+i] = id | (pos << 17u);
+        else {
+            if (count<=kSortMax) tileEntries[off+i]=e;
+            gaussSlots[id * kSlotsPerGauss + pos] = off + i;
+        }
+    }
+}
+
+#endif
+
+void raster_forward() {
+    uint tileX = gl_WorkGroupID.x;
+    uint tileY = gl_WorkGroupID.y;
+    uint tile = tileY * pc.u2 + tileX;
+    uint count = tileMeta[kTilesMetaOverflow] == 0u ? tileMeta[tile] : 0u;
+    uint off = tileMeta[kMaxTiles + tile];
+    int px = int(tileX * kTile + gl_LocalInvocationID.x);
+    int py = int(tileY * kTile + gl_LocalInvocationID.y);
+    bool live=px<int(pc.u0) && py<int(pc.u1);
+#ifndef K_FORWARD_CACHE
+    if (!live) return;
+#endif
+    float fx = float(px) + 0.5;
+    float fy = float(py) + 0.5;
+    vec3 rgb = vec3(0.0);
+    float trans = 1.0;
+    uint last=0u;
+#ifdef K_FORWARD_BLOCK
+    if (enabled(kCheckpoint) && gl_LocalInvocationIndex==0u && count>0u) {
+        uint n=(count+kChunk-1u)/kChunk;
+        uint first=atomicAdd(tileMeta[kJobs],n);
+        for (uint k=0;k<n;++k) tileMeta[kJobBase+first+k]=tile|(k<<11u);
+    }
+#endif
+#ifdef K_FORWARD_CACHE
+    uint lane=gl_LocalInvocationIndex;
+    for (uint first=0u;first<count;first+=64u) {
+        uint n=min(count-first,64u);
+        barrier();
+        if (lane<n) stage_splat(off+first+lane,lane);
+        barrier();
+        if (!live || trans<0.002) continue;
+        if (enabled(kCheckpoint) && first!=0u)
+            work[chunkStart(tile,off,first/kChunk)+lane]=vec4(rgb,trans);
+        for (uint j=0u;j<n;++j) {
+            if (trans<0.002) break;
+            vec2 d=vec2(fx,fy)-batchUv[j].xy;
+            vec3 c=batchConic[j].xyz;
+            ivec4 b=batchBounds[j];
+            float d2=max(0.0,dot(d,conic_apply(c,d)));
+            float a=batchUv[j].w*exp2(-0.7213475204444817*d2);
+            bool valid=px>=b.x && px<b.y && py>=b.z && py<b.w && d2<=10.0 && a>=0.003;
+            if (valid) {
+                last=first+j+1u;
+                rgb+=batchRgb[j].xyz*(a*trans);
+                trans*=1.0-a;
+            }
+        }
+    }
+    if (!live) return;
+#else
+    for (uint i = 0u; i < count; ++i) {
+#ifdef K_FORWARD_BLOCK
+        if (enabled(kCheckpoint) && i!=0u && (i & (kChunk-1u))==0u)
+            work[chunkStart(tile,off,i/kChunk)+gl_LocalInvocationIndex]=vec4(rgb,trans);
+#endif
+        uint entry = tileEntries[off + i];
+        uint id = entry & 0x1FFFFu;
+        vec4 uv = proj[id].uvIa;
+        vec4 rw = proj[id].rgbWide;
+        bool inside = true;
+        if (rw.w > 0.5) {
+            ivec4 bb = proj[id].bbox;
+            inside = (px >= bb.x && px < bb.y && py >= bb.z && py < bb.w);
+        }
+        float dx = fx - uv.x;
+        float dy = fy - uv.y;
+        vec2 d = vec2(dx,dy);
+        float d2 = enabled(kAniso)
+            ? max(0.0, dot(d,conic_apply(proj[id].conic.xyz,d)))
+            : (dx * dx + dy * dy) * uv.z;
+        float kernel = exp2(-0.7213475204444817 * d2);
+        float alpha = uv.w * kernel;
+        bool valid = inside && (d2 <= 10.0) && (alpha >= 0.003) && (trans >= 0.002);
+        float a = valid ? alpha : 0.0;
+        float w = a * trans;
+        rgb += rw.rgb * w;
+        trans *= (1.0 - a);
+    }
+#endif
+    work[kWorkFinal * kMaxN + uint(py) * pc.u0 + uint(px)] = vec4(rgb, trans);
+}
+
+void loss_base() {
+    uint pix = gl_GlobalInvocationID.x;
+    uint width = pc.u0;
+    uint N = width * width;
+    if (pix >= N) return;
+    vec3 f = work[kWorkFinal * kMaxN + pix].xyz;
+    vec3 t = targets[pc.u1 + pix].xyz;
+    vec3 d = f - t;
+    vec3 sgn = vec3(d.x > 0.0 ? 1.0 : (d.x < 0.0 ? -1.0 : 0.0),
+                    d.y > 0.0 ? 1.0 : (d.y < 0.0 ? -1.0 : 0.0),
+                    d.z > 0.0 ? 1.0 : (d.z < 0.0 ? -1.0 : 0.0));
+    work[kWorkLoss * kMaxN + pix] = vec4(sgn * (enabled(kDssim)?0.0:0.35) + d * 12.0, 0.0);
+    work[kWorkMse * kMaxN + pix] = vec4(dot(d, d), 0.0, 0.0, 0.0);
+}
+
+void loss_ssim1() {
+    uint pix = gl_GlobalInvocationID.x;
+    uint width = pc.u0;
+    uint N = width * width;
+    if (pix >= N) return;
+    uint y = pix / width;
+    uint x = pix - y * width;
+    uint y0 = (y > 0u) ? (y - 1u) : 0u;
+    uint y2 = min(y + 1u, width - 1u);
+    uint x0 = (x > 0u) ? (x - 1u) : 0u;
+    uint x2 = min(x + 1u, width - 1u);
+    uint i00 = y0 * width + x0, i01 = y0 * width + x, i02 = y0 * width + x2;
+    uint i10 = y * width + x0, i11 = y * width + x, i12 = y * width + x2;
+    uint i20 = y2 * width + x0, i21 = y2 * width + x, i22 = y2 * width + x2;
+    float wc = kSsimSide * kSsimSide;
+    float we = kSsimSide * kSsimEdge;
+    float wm = kSsimEdge * kSsimEdge;
+
+    vec3 sx = vec3(0.0), sy = vec3(0.0), sxx = vec3(0.0), syy = vec3(0.0), sxy = vec3(0.0);
+#define IGS_SSIM_TAP(IDX, W) { \
+        vec3 fv = work[kWorkFinal * kMaxN + (IDX)].xyz; \
+        vec3 tv = targets[pc.u1 + (IDX)].xyz; \
+        sx += fv * (W); sy += tv * (W); \
+        sxx += (fv * fv) * (W); syy += (tv * tv) * (W); sxy += (fv * tv) * (W); \
+    }
+    IGS_SSIM_TAP(i00, wc) IGS_SSIM_TAP(i01, we) IGS_SSIM_TAP(i02, wc)
+    IGS_SSIM_TAP(i10, we) IGS_SSIM_TAP(i11, wm) IGS_SSIM_TAP(i12, we)
+    IGS_SSIM_TAP(i20, wc) IGS_SSIM_TAP(i21, we) IGS_SSIM_TAP(i22, wc)
+#undef IGS_SSIM_TAP
+    vec3 mx, my, da, db, dc;
+    finish_ssim(sx, sy, sxx, syy, sxy, mx, my, da, db, dc);
+    work[kWorkMuX * kMaxN + pix] = vec4(mx, 0.0);
+    work[kWorkMuY * kMaxN + pix] = vec4(my, 0.0);
+    work[kWorkDA * kMaxN + pix] = vec4(da, 0.0);
+    work[kWorkDB * kMaxN + pix] = vec4(db, 0.0);
+    work[kWorkDC * kMaxN + pix] = vec4(dc, 0.0);
+}
+
+void loss_ssim2() {
+    uint pix = gl_GlobalInvocationID.x;
+    uint width = pc.u0;
+    uint N = width * width;
+    if (pix >= N) return;
+    uint y = pix / width;
+    uint x = pix - y * width;
+    uint y0 = (y > 0u) ? (y - 1u) : 0u;
+    uint y2 = min(y + 1u, width - 1u);
+    uint x0 = (x > 0u) ? (x - 1u) : 0u;
+    uint x2 = min(x + 1u, width - 1u);
+    uint i00 = y0 * width + x0, i01 = y0 * width + x, i02 = y0 * width + x2;
+    uint i10 = y * width + x0, i11 = y * width + x, i12 = y * width + x2;
+    uint i20 = y2 * width + x0, i21 = y2 * width + x, i22 = y2 * width + x2;
+    float wc = kSsimSide * kSsimSide;
+    float we = kSsimSide * kSsimEdge;
+    float wm = kSsimEdge * kSsimEdge;
+    vec3 px = work[kWorkFinal * kMaxN + pix].xyz;
+    vec3 py = targets[pc.u1 + pix].xyz;
+    vec3 gs = vec3(0.0);
+#define IGS_SSIM_GRAD(IDX, W) { \
+        vec3 da = work[kWorkDA * kMaxN + (IDX)].xyz; \
+        vec3 db = work[kWorkDB * kMaxN + (IDX)].xyz; \
+        vec3 dc = work[kWorkDC * kMaxN + (IDX)].xyz; \
+        vec3 mx = work[kWorkMuX * kMaxN + (IDX)].xyz; \
+        vec3 my = work[kWorkMuY * kMaxN + (IDX)].xyz; \
+        gs += (da + db * (px - mx) * 2.0 + dc * (py - my)) * (W); \
+    }
+    IGS_SSIM_GRAD(i00, wc) IGS_SSIM_GRAD(i01, we) IGS_SSIM_GRAD(i02, wc)
+    IGS_SSIM_GRAD(i10, we) IGS_SSIM_GRAD(i11, wm) IGS_SSIM_GRAD(i12, we)
+    IGS_SSIM_GRAD(i20, wc) IGS_SSIM_GRAD(i21, we) IGS_SSIM_GRAD(i22, wc)
+#undef IGS_SSIM_GRAD
+    vec4 base = work[kWorkLoss * kMaxN + pix];
+    work[kWorkLoss * kMaxN + pix] = vec4(base.xyz - gs * (pc.f1>0.0?pc.f1:enabled(kDssim)?2.0:1.3), 0.0);
+}
+
+#if defined(K_REDUCE_MSE)
+shared float s_mse[256];
+
+void reduce_mse() {
+    uint tid = gl_LocalInvocationID.x;
+    uint width = pc.u0;
+    uint N = width * width;
+    float sum = 0.0;
+    float comp = 0.0;
+    uint num=pc.u2>0u?pc.u2:N;
+    for (uint i = tid; i < num; i += 256u) {
+        float val = work[kWorkMse * kMaxN + i].x;
+        float y = val - comp;
+        float t = sum + y;
+        comp = (t - sum) - y;
+        sum = t;
+    }
+    s_mse[tid] = sum;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) s_mse[tid] += s_mse[tid + stride];
+        barrier();
+    }
+    if (tid == 0u) {
+        work[kWorkViewMse + pc.u1] = vec4(s_mse[0] / (3.0 * float(N)), 0.0, 0.0, 0.0);
+    }
+}
+
+#endif
+
+// For ellipses, q=C^-1 d and M=sum((dL/da)*a*q*q^T). Accumulate only
+// three independent components of M. The isotropic path keeps its 7 floats.
+void accumulate_geometry(float aa, vec2 d, vec2 q, float d2, float invVar, float scaleFrac,
+                         inout float gu, inout float gv, inout float gs, inout vec2 gxyyy) {
+    if (enabled(kAniso)) {
+        vec2 w = aa * q;
+        gu += w.x;
+        gv += w.y;
+        gs += w.x * q.x;
+        gxyyy += w * q.y;
+    } else {
+        gu += aa * d.x * invVar;
+        gv += aa * d.y * invVar;
+        gs += aa * d2 * scaleFrac;
+    }
+}
+
+void store_tile_grad(uint index, vec3 color, float gu, float gv, float gs, float ga, vec2 gxyyy) {
+    uint base = index * (enabled(kAniso) ? 9u : 7u);
+    tileGrads[base + 0u] = color.x;
+    tileGrads[base + 1u] = color.y;
+    tileGrads[base + 2u] = color.z;
+    tileGrads[base + 3u] = gu;
+    tileGrads[base + 4u] = gv;
+    tileGrads[base + 5u] = gs;
+    tileGrads[base + 6u] = ga;
+    if (enabled(kAniso)) {
+        tileGrads[base + 7u] = gxyyy.x;
+        tileGrads[base + 8u] = gxyyy.y;
+    }
+}
+
+#if defined(K_BACKWARD_PIPE)
+// Each lane owns one depth-sorted Gaussian. At tick t, lane l shades pixel
+// t-l and passes its updated (prefix RGB, transmission) to lane l+1. A second
+// bank carries the 64 results across batches without a same-bank read/write
+// race. No per-Gaussian reduction, atomic floats or extra storage bindings.
+shared vec4 s_backPrefix[128];
+shared vec3 s_backLoss[64];
+shared vec3 s_backFinal[64];
+
+void backward_pipeline() {
+    if (tileMeta[kTilesMetaOverflow] != 0u) return;
+    uint tile = gl_WorkGroupID.x;
+    if (tile >= pc.u2 * pc.u3) return;
+    uint count = tileMeta[tile];
+    uint off = tileMeta[kMaxTiles + tile];
+    if (count == 0u || count > kMaxGauss || off + count > kMaxEntries) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint prev = (lane + 31u) & 31u;
+    uvec2 origin = uvec2(tile % pc.u2, tile / pc.u2) * kTile;
+    for (uint i = lane; i < 64u; i += 32u) {
+        uvec2 xy = origin + uvec2(i & 7u, i >> 3u);
+        uint pix = xy.y * pc.u0 + xy.x;
+        bool inBounds = xy.x < pc.u0 && xy.y < pc.u1;
+        s_backLoss[i] = inBounds ? work[kWorkLoss * kMaxN + pix].xyz : vec3(0.0);
+        s_backFinal[i] = inBounds ? work[kWorkFinal * kMaxN + pix].xyz : vec3(0.0);
+        s_backPrefix[i] = vec4(0.0, 0.0, 0.0, inBounds ? 1.0 : 0.0);
+    }
+    barrier();
+
+    uint bank = 0u;
+    for (uint first = 0u; first < count; first += 32u) {
+        uint n = min(32u, count - first);
+        // Tail lanes participate in all shuffles. Reuse a valid address but
+        // never contribute to gradients or write an entry past the tail.
+        uint index = off + first + min(lane, n - 1u);
+        uint id = tileEntries[index] & 0x1FFFFu;
+        vec4 uv = proj[id].uvIa;
+        vec4 rw = proj[id].rgbWide;
+        float scaleFrac = PROJ_GEO(id).y;
+        vec3 conic = proj[id].conic.xyz;
+        ivec4 bb = proj[id].bbox;
+        vec3 dc = vec3(0.0);
+        float gu = 0.0, gv = 0.0, gs = 0.0, ga = 0.0;
+        vec2 gxyyy = vec2(0.0);
+        vec4 state = vec4(0.0);
+        for (uint tick = 0u; tick < 63u + n; ++tick) {
+            // Unsigned underflow also rejects the initial bubbles (tick < lane).
+            uint pix = tick - lane;
+            state = subgroupShuffle(state, prev);
+            if (lane == 0u && tick < 64u) state = s_backPrefix[bank + tick];
+            ivec2 xy = ivec2(origin + uvec2(pix & 7u, (pix >> 3u) & 7u));
+            vec2 d = (vec2(xy) + 0.5) - uv.xy;
+            vec2 q = enabled(kAniso) ? conic_apply(conic,d) : vec2(0.0);
+            float d2 = enabled(kAniso) ? max(0.0,dot(d,q)) : (d.x * d.x + d.y * d.y) * uv.z;
+            float kernel = exp2(-0.7213475204444817 * d2);
+            float alpha = uv.w * kernel;
+            bool inside = rw.w <= 0.5 ||
+                (xy.x >= bb.x && xy.x < bb.y && xy.y >= bb.z && xy.y < bb.w);
+            if (pix < 64u && lane < n && inside && state.w >= 0.002 &&
+                d2 <= 10.0 && alpha >= 0.003) {
+                vec3 dL = s_backLoss[pix];
+                vec3 finalC = s_backFinal[pix];
+                float w = alpha * state.w;
+                dc += dL * w;
+                float da = dot(dL, rw.rgb * state.w - (finalC - state.rgb)) / (1.0 - alpha);
+                ga += da * kernel;
+                float aa = da * alpha;
+                accumulate_geometry(aa,d,q,d2,uv.z,scaleFrac,gu,gv,gs,gxyyy);
+                state.rgb += rw.rgb * w;
+                state.w *= 1.0 - alpha;
+            }
+            if (lane == 31u && pix < 64u && first + 32u < count) {
+                s_backPrefix[(bank ^ 64u) + pix] = state;
+            }
+        }
+        if (lane < n) {
+            store_tile_grad(index,dc,gu,gv,gs,ga,gxyyy);
+        }
+        barrier();
+        bank ^= 64u;
+    }
+}
+#endif
+
+#if defined(K_BACKWARD_PORTABLE)
+shared vec4 sumColorAlpha[32];
+shared vec3 sumUVScale[32];
+shared vec2 sumXYandYY[32];
+#endif
+void backward() {
+    if (tileMeta[kTilesMetaOverflow] != 0u) return;
+#if defined(K_BACKWARD_BLOCK)
+    uint job=enabled(kCheckpoint)?tileMeta[kJobBase+gl_WorkGroupID.x]:gl_WorkGroupID.x;
+    uint tile=job&2047u, chunk=job>>11u, start=chunk*kChunk;
+#else
+    uint tile = gl_WorkGroupID.x;
+#endif
+    uint num_tiles = pc.u2 * pc.u3;
+    if (tile >= num_tiles) return;
+#if defined(K_BACKWARD)
+    uint lane = gl_SubgroupInvocationID;
+#else
+    uint lane = gl_LocalInvocationID.x;
+#endif
+    uint tileX = tile % pc.u2;
+    uint tileY = tile / pc.u2;
+    uint lx = lane & 7u;
+#ifdef K_BACKWARD_STRIP
+    uint offsetY=gl_SubgroupID*32u;
+#else
+    uint offsetY=0u;
+#endif
+    uint ly0 = (lane+offsetY) >> 3u;
+    uint ly1 = ly0 + 4u;
+    int px = int(tileX * kTile + lx);
+    int py0 = int(tileY * kTile + ly0);
+    int py1 = int(tileY * kTile + ly1);
+    bool in0 = (px < int(pc.u0)) && (py0 < int(pc.u1));
+    bool in1 = (px < int(pc.u0)) && (py1 < int(pc.u1));
+#ifdef K_BACKWARD_STRIP
+    in1=false;
+#endif
+    uint pix0 = uint(py0) * pc.u0 + uint(px);
+    uint pix1 = uint(py1) * pc.u0 + uint(px);
+    vec3 cpre0 = vec3(0.0), cpre1 = vec3(0.0);
+    float tpre0 = 1.0, tpre1 = 1.0;
+
+    uint count = tileMeta[tile];
+    uint off = tileMeta[kMaxTiles + tile];
+    float fx = float(px) + 0.5;
+#if defined(K_BACKWARD_STREAM)
+#if defined(K_BACKWARD_BLOCK)
+    if (enabled(kCheckpoint)) count=min(kChunk,count-start);
+#endif
+    uint originalCount=count, writes=0u;
+    vec3 grad0=in0?work[kWorkLoss*kMaxN+pix0].xyz:vec3(0.0);
+    vec3 grad1=in1?work[kWorkLoss*kMaxN+pix1].xyz:vec3(0.0);
+    vec3 final0=in0?work[pix0].xyz:vec3(0.0);
+    vec3 final1=in1?work[pix1].xyz:vec3(0.0);
+#if defined(K_BACKWARD_LEAN) || defined(K_BACKWARD_DOT)
+    // This pixel only uses C through dot(dL,C). Carry one adjoint per
+    // pixel instead of two RGB vectors through the depth loop.
+    float remain0=dot(grad0,final0-cpre0);
+    float remain1=dot(grad1,final1-cpre1);
+#endif
+#endif
+#if defined(K_BACKWARD_MASK)
+    for (uint batch=0u;batch<count;batch+=32u) {
+        uint addr=hitPtr+(batch/32u)*64u;
+        uint bits0=batch<length0?tileMeta[addr]:0u;
+        uint bits1=batch<length1?tileMeta[addr+32u]:0u;
+#ifdef K_BACKWARD_PIXEL
+        uint remaining=bits0;
+#else
+        uint remaining=subgroupOr(bits0|bits1);
+#endif
+#ifdef K_BACKWARD_FETCH
+        // Issue the irregular projection loads for all 32 records together.
+        // Lanes outside the group must still participate in the broadcasts.
+        uint myId=0u;
+        vec4 myUV=vec4(0.0);
+        vec3 myColor=vec3(0.0),myConic=vec3(0.0);
+        if((remaining&(1u<<lane))!=0u) {
+            myId=tileEntries[off+batch+lane]&0x1ffffu;
+            myUV=proj[myId].uvIa;
+            myColor=proj[myId].rgbWide.rgb;
+            myConic=proj[myId].conic.xyz;
+        }
+#endif
+#ifdef K_BACKWARD_PACK
+        // Allocate one dense row per contributing (tile,splat), using a
+        // single atomic for all accepted entries in this 32-splat batch.
+        uint baseRow=0u;
+        if (lane==0u && remaining!=0u) baseRow=atomicAdd(tileMeta[kMomentCount],uint(bitCount(remaining)));
+        baseRow=subgroupShuffle(baseRow,0u);
+#endif
+        while (remaining!=0u) {
+        uint j=uint(findLSB(remaining));
+        remaining&=remaining-1u;
+        uint i=batch+j;
+#ifdef K_BACKWARD_FETCH
+        uint id=subgroupShuffle(myId,j);
+        ProjGpu p;
+        p.uvIa=subgroupShuffle(myUV,j);
+        p.rgbWide=vec4(subgroupShuffle(myColor,j),0.0);
+        p.conic=vec4(subgroupShuffle(myConic,j),0.0);
+        p.bbox=ivec4(0); p.geo=vec4(0.0);
+#else
+        uint entry=tileEntries[off+i];
+        uint id=entry&0x1ffffu;
+        ProjGpu p;
+        p.uvIa=proj[id].uvIa; p.rgbWide=proj[id].rgbWide; p.conic=proj[id].conic;
+        p.bbox=ivec4(0); p.geo=vec4(0.0); p.rgbWide.w=0.0;
+#endif
+#elif defined(K_BACKWARD_CACHE)
+    for (uint baseEntry=0u;baseEntry<count;baseEntry+=32u) {
+        uint batchSize=min(32u,count-baseEntry);
+        barrier();
+        if (lane<batchSize) stage_splat(off+baseEntry+lane,lane);
+        barrier();
+        for (uint j=0u;j<batchSize;++j) {
+        uint i=baseEntry+j;
+        uint entry=batchEntry[j];
+        uint id=entry&0x1ffffu;
+        ProjGpu p;
+        p.uvIa=batchUv[j]; p.rgbWide=batchRgb[j]; p.conic=batchConic[j]; p.bbox=batchBounds[j];
+        p.geo=vec4(0.0);
+#else
+    for (uint i = 0u; i < count; ++i) {
+        uint entry = tileEntries[off + i];
+        uint id = entry & 0x1FFFFu;
+        ProjGpu p = read_proj(id);
+#endif
+        vec4 uv = p.uvIa;
+        vec4 rw = p.rgbWide;
+        vec3 color = rw.rgb;
+        float invVar = uv.z;
+        float alphaScale = uv.w;
+        bool bbok = true;
+        if (rw.w > 0.5) {
+            bbok = (px >= p.bbox.x && px < p.bbox.y);
+        }
+        float dx = fx - uv.x;
+        float gx = 0.0, gy = 0.0, gz = 0.0, ga = 0.0, gu = 0.0, gv = 0.0, gs = 0.0;
+        vec2 gxyyy = vec2(0.0);
+
+#if defined(K_BACKWARD_STREAM)
+        bool contributes=false;
+#define IGS_LOSS(PIX, J) grad##J
+#define IGS_FINAL(PIX, J) final##J
+#define IGS_HIT contributes=true;
+#else
+#define IGS_LOSS(PIX, J) work[kWorkLoss * kMaxN + (PIX)].xyz
+#define IGS_FINAL(PIX, J) work[kWorkFinal * kMaxN + (PIX)].xyz
+#define IGS_HIT
+#endif
+#if defined(K_BACKWARD_MASK)
+#ifdef K_BACKWARD_ABS
+        vec2 unsignedGrad=vec2(0.0);
+#define IGS_ABS(M) unsignedGrad+=abs(M);
+#else
+#define IGS_ABS(M)
+#endif
+#if defined(K_BACKWARD_PACK) || defined(K_BACKWARD_PAIR)
+        vec2 spatial=vec2(0.0);
+#define IGS_SPATIAL(PY) spatial[int(PY)>>2 & 1]=da*alpha;
+#elif defined(K_BACKWARD_MOMENT)
+// The two samples per lane are two columns of the same sparse row.
+// RGB remains W times dL/dRGB, with W zero outside the forward hit mask.
+#define IGS_SPATIAL(PY) \
+            vec2 z=vec2(float(lx),float(PY-int(tileY*kTile)))-3.5; \
+            float weight=da*alpha; \
+            vec2 first=weight*z; \
+            ga+=weight; gu+=first.x; gv+=first.y; \
+            gs+=first.x*z.x; gxyyy+=first*z.y;
+#else
+#define IGS_SPATIAL(PY) \
+            ga+=da*kernel; \
+            vec2 m=(da*alpha)*q; \
+            IGS_ABS(m) \
+            gu+=m.x; gv+=m.y; gs+=m.x*q.x; gxyyy+=m*q.y;
+#endif
+#ifdef K_BACKWARD_DOT
+#define IGS_COLOR_ADJOINT(J,Tpre,Cpre) \
+            float adj=dot(grad##J,color)*(Tpre); \
+            float da=(adj-remain##J)/(1.0-alpha); \
+            remain##J-=adj*alpha;
+#else
+#define IGS_COLOR_ADJOINT(J,Tpre,Cpre) \
+            float da=dot(grad##J,color*(Tpre)-(final##J-(Cpre)))/(1.0-alpha); \
+            (Cpre)+=color*w;
+#endif
+#define IGS_BACK_PIX(PIX,PY,IN,Cpre,Tpre,J) { \
+        if ((bits##J & (1u<<j))!=0u) { \
+            vec2 d=vec2(dx,float(PY)+0.5-uv.y); \
+            vec2 q=conic_apply(p.conic.xyz,d); \
+            float kernel=exp2(-0.7213475204444817*max(0.0,dot(d,q))); \
+            float alpha=alphaScale*kernel; \
+            float w=alpha*(Tpre); \
+            vec3 colgrad=grad##J*w; \
+            gx+=colgrad.x; gy+=colgrad.y; gz+=colgrad.z; \
+            IGS_COLOR_ADJOINT(J,Tpre,Cpre) \
+            IGS_SPATIAL(PY) \
+            (Tpre)*=1.0-alpha; \
+        } \
+    }
+#elif defined(K_BACKWARD_LEAN)
+#define IGS_BACK_PIX(PIX, PY, IN, Cpre, Tpre, J) { \
+        if ((IN) && bbok && (PY)>=p.bbox.z && (PY)<p.bbox.w && (Tpre)>=0.002) { \
+            vec2 d=vec2(dx,float(PY)+0.5-uv.y); \
+            vec2 q=conic_apply(p.conic.xyz,d); \
+            float d2=max(0.0,dot(d,q)); \
+            float kernel=exp2(-0.7213475204444817*d2); \
+            float alpha=alphaScale*kernel; \
+            if (d2<=10.0 && alpha>=0.003) { \
+                contributes=true; \
+                float w=alpha*(Tpre); \
+                vec3 colgrad=grad##J*w; \
+                gx+=colgrad.x; gy+=colgrad.y; gz+=colgrad.z; \
+                float adj=dot(grad##J,color)*(Tpre); \
+                float da=(adj-remain##J)/(1.0-alpha); \
+                remain##J-=adj*alpha; \
+                ga+=da*kernel; \
+                vec2 m=(da*alpha)*q; \
+                gu+=m.x; gv+=m.y; gs+=m.x*q.x; gxyyy+=m*q.y; \
+                (Tpre)*=1.0-alpha; \
+            } \
+        } \
+    }
+#else
+#define IGS_BACK_PIX(PIX, PY, IN, Cpre, Tpre, J) { \
+        if ((IN) && bbok) { \
+            ivec4 bb = p.bbox; \
+            bool inside = (rw.w <= 0.5) || ((PY) >= bb.z && (PY) < bb.w); \
+            float dy = float(PY) + 0.5 - uv.y; \
+            vec2 d = vec2(dx, dy); \
+            vec2 q = enabled(kAniso) ? conic_apply(p.conic.xyz,d) : vec2(0.0); \
+            float d2 = enabled(kAniso) ? max(0.0,dot(d,q)) : (dx * dx + dy * dy) * invVar; \
+            float kernel = exp2(-0.7213475204444817 * d2); \
+            float alpha = alphaScale * kernel; \
+            if (inside && (Tpre) >= 0.002 && d2 <= 10.0 && alpha >= 0.003) { \
+                IGS_HIT \
+                vec3 dL = IGS_LOSS(PIX,J); \
+                vec3 finalC = IGS_FINAL(PIX,J); \
+                float w = alpha * (Tpre); \
+                vec3 grgb = dL * w; \
+                gx += grgb.x; gy += grgb.y; gz += grgb.z; \
+                float da = dot(dL, color * (Tpre) - (finalC - (Cpre))) / (1.0 - alpha); \
+                ga += da * kernel; \
+                float aa = da * alpha; \
+                accumulate_geometry(aa,d,q,d2,invVar,p.geo.y,gu,gv,gs,gxyyy); \
+                (Cpre) += color * w; \
+                (Tpre) *= (1.0 - alpha); \
+            } \
+        } \
+    }
+#endif
+#if defined(K_BACKWARD_TWIN) || defined(K_BACKWARD_SPAN)
+#include "igs_twin.glsl"
+#else
+        IGS_BACK_PIX(pix0, py0, in0, cpre0, tpre0, 0)
+#ifndef K_BACKWARD_STRIP
+        IGS_BACK_PIX(pix1, py1, in1, cpre1, tpre1, 1)
+#endif
+#endif
+#ifdef K_BACKWARD_PAIR
+        // S @ Phi, factored into a 2x3 contraction along Y and a
+        // triangular expansion along X. Both rows in this lane have the
+        // same X. Y1=Y0+4, so neither a 64-value row nor a global GEMM
+        // buffer is needed. Masked pixels supplied exactly zero above.
+        float x=float(lx)-3.5, y=float(ly0)-3.5;
+        ga=spatial.x+spatial.y;
+        gu=x*ga;
+        gv=fma(y,ga,4.0*spatial.y);
+        gs=x*gu;
+        gxyyy.x=x*gv;
+        gxyyy.y=dot(spatial,vec2(y*y,(y+4.0)*(y+4.0)));
+#endif
+#undef IGS_BACK_PIX
+#undef IGS_COLOR_ADJOINT
+#undef IGS_SPATIAL
+#undef IGS_HIT
+#undef IGS_FINAL
+#undef IGS_LOSS
+#if defined(K_BACKWARD_STREAM)
+#ifndef K_BACKWARD_MASK
+#endif
+        ++writes;
+#ifndef K_BACKWARD_ATOM
+        if (lane==0u) gaussSlots[(entry>>17u)*kMaxGauss+id]=off+i;
+#endif
+#endif
+#ifdef K_BACKWARD_PIXEL
+        // Per-pixel traversal. Lanes may now advance through different
+        // splats at each iteration. Only real contributors issue atomics.
+        uint addrGrad=id*9u;
+        atomicAdd(tileGrads[addrGrad],gx);
+        atomicAdd(tileGrads[addrGrad+1u],gy);
+        atomicAdd(tileGrads[addrGrad+2u],gz);
+        atomicAdd(tileGrads[addrGrad+3u],gu);
+        atomicAdd(tileGrads[addrGrad+4u],gv);
+        atomicAdd(tileGrads[addrGrad+5u],gs);
+        atomicAdd(tileGrads[addrGrad+6u],ga);
+        atomicAdd(tileGrads[addrGrad+7u],gxyyy.x);
+        atomicAdd(tileGrads[addrGrad+8u],gxyyy.y);
+        continue;
+#endif
+#ifdef K_BACKWARD_PACK
+        uint row=baseRow++;
+        if(row>=kMomentRows) continue; // Host rejects the entire view on overflow.
+        if(lane==0u) gaussSlots[row]=id|(tile<<17u);
+        // Scale the small loss derivatives by a power of two to keep them
+        // away from the subnormal range. Packed columns are lane-major.
+        spatial*=abs(pc.f0);
+        if(pc.f0<0.0) {
+            gaussSlots[kMomentRows+row*32u+lane]=packHalf2x16(spatial);
+        } else {
+            gaussSlots[kMomentRows+row*64u+lane]=floatBitsToUint(spatial.x);
+            gaussSlots[kMomentRows+row*64u+lane+32u]=floatBitsToUint(spatial.y);
+        }
+        // Keep the view-dependent W^T G sparse and on the GPU.
+        vec3 dc=vec3(gx,gy,gz);
+        for (uint sh=16u;sh>0u;sh>>=1u) dc+=subgroupShuffleXor(dc,sh);
+        if (lane<3u) atomicAdd(tileGrads[id*9u+lane],dc[lane]);
+        continue;
+#endif
+#if defined(K_BACKWARD_PORTABLE)
+        sumColorAlpha[lane] = vec4(gx,gy,gz,ga);
+        sumUVScale[lane] = vec3(gu,gv,gs);
+        if (enabled(kAniso)) sumXYandYY[lane] = gxyyy;
+        barrier();
+        for (uint sh = 16u; sh > 0u; sh >>= 1u) {
+            if (lane < sh) {
+                sumColorAlpha[lane] += sumColorAlpha[lane+sh];
+                sumUVScale[lane] += sumUVScale[lane+sh];
+                if (enabled(kAniso)) sumXYandYY[lane] += sumXYandYY[lane+sh];
+            }
+            barrier();
+        }
+        if (lane == 0u) {
+            vec4 a = sumColorAlpha[0];
+            vec3 b = sumUVScale[0];
+            gx = a.x; gy = a.y; gz = a.z; ga = a.w;
+            gu = b.x; gv = b.y; gs = b.z;
+            if (enabled(kAniso)) gxyyy = sumXYandYY[0];
+        }
+#elif defined(K_BACKWARD)
+#ifdef K_BACKWARD_LEAN
+        if (enabled(2048u)) {
+            vec4 s0=subgroupAdd(vec4(gx,gy,gz,gu));
+            vec4 s1=subgroupAdd(vec4(gv,gs,ga,gxyyy.x));
+            float s2=subgroupAdd(gxyyy.y);
+            if (lane==0u) store_tile_grad(off+i,s0.xyz,s0.w,s1.x,s1.y,s1.z,vec2(s1.w,s2));
+            continue;
+        }
+#endif
+        if (enabled(32u) && enabled(kAniso)) {
+            // Reduce-scatter the first eight fields in store_tile_grad order.
+            // Each xor pair keeps opposite halves and exchanges the rest.
+            // The same 16,8,4,2,1 tree now costs 4+2+1+1+1 shuffles,
+            // plus five for the ninth field. All 32 lanes participate.
+            vec4 lo = vec4(gx,gy,gz,gu);
+            vec4 hi = vec4(gv,gs,ga,gxyyy.x);
+            bool upper = (lane & 16u) != 0u;
+            vec4 r4 = (upper ? hi : lo) + subgroupShuffleXor(upper ? lo : hi, 16u);
+            upper = (lane & 8u) != 0u;
+            vec2 r2 = (upper ? r4.zw : r4.xy) + subgroupShuffleXor(upper ? r4.xy : r4.zw, 8u);
+            upper = (lane & 4u) != 0u;
+            float r = (upper ? r2.y : r2.x) + subgroupShuffleXor(upper ? r2.x : r2.y, 4u);
+            r += subgroupShuffleXor(r, 2u);
+            r += subgroupShuffleXor(r, 1u);
+#if defined(K_BACKWARD_LEAN) || defined(K_BACKWARD_ADD)
+            float yy=subgroupAdd(gxyyy.y);
+#else
+            float yy = gxyyy.y;
+            yy += subgroupShuffleXor(yy, 16u);
+            yy += subgroupShuffleXor(yy, 8u);
+            yy += subgroupShuffleXor(yy, 4u);
+            yy += subgroupShuffleXor(yy, 2u);
+            yy += subgroupShuffleXor(yy, 1u);
+#endif
+            uint base = (off + i) * 9u;
+            if ((lane & 3u) == 0u) tileGrads[base + (lane >> 2u)] = r;
+            if (lane == 0u) tileGrads[base + 8u] = yy;
+            continue;
+        }
+        for (uint sh = 16u; sh > 0u; sh >>= 1u) {
+            gx += subgroupShuffleXor(gx, sh);
+            gy += subgroupShuffleXor(gy, sh);
+            gz += subgroupShuffleXor(gz, sh);
+            ga += subgroupShuffleXor(ga, sh);
+            gu += subgroupShuffleXor(gu, sh);
+            gv += subgroupShuffleXor(gv, sh);
+            gs += subgroupShuffleXor(gs, sh);
+            if (enabled(kAniso)) gxyyy += subgroupShuffleXor(gxyyy, sh);
+        }
+#endif
+        if (lane == 0u) {
+            store_tile_grad(off+i,vec3(gx,gy,gz),gu,gv,gs,ga,gxyyy);
+        }
+    }
+#if defined(K_BACKWARD_CACHE) || defined(K_BACKWARD_MASK)
+    }
+#endif
+#if defined(K_BACKWARD_STREAM)
+#ifdef K_BACKWARD_PIXEL
+    if (enabled(kTelemetry)) {
+        writes=subgroupAdd(writes);
+        originalCount*=32u; count*=32u;
+    }
+#endif
+    if (enabled(kTelemetry) && lane==0u) {
+        atomicAdd(tileMeta[kTilesMetaOverflow+2u],originalCount);
+        atomicAdd(tileMeta[kTilesMetaOverflow+3u],count);
+        atomicAdd(tileMeta[kTilesMetaOverflow+4u],writes);
+    }
+#endif
+}
+
+void apply_adam(uint i,PParamGpu pp,float decay);
+#if defined(K_EYE_A) || defined(K_EYE_B)
+// ATOM does not use B_SLOTS between projection and Adam. Store just the
+// six independent vec4s in contiguous 32-record banks and one status word.
+// The omitted d(position) and flags are recovered exactly. The status
+// holds the nonnegative absolute-gradient score or the no-hit sentinel.
+uint eyeIndex(uint i) { return (i&~31u)*24u+(i&31u)*4u; }
+uint eyeStatus(uint i) {return 24u*kMaxGauss+i;}
+const uint eyeNone=0xffffffffu;
+void eyeWrite4(uint off,vec4 x) {
+    uvec4 v=floatBitsToUint(x);
+    gaussSlots[off]=v.x;gaussSlots[off+1u]=v.y;
+    gaussSlots[off+2u]=v.z;gaussSlots[off+3u]=v.w;
+}
+vec4 eyeRead4(uint off) {
+    return uintBitsToFloat(uvec4(gaussSlots[off],gaussSlots[off+1u],gaussSlots[off+2u],gaussSlots[off+3u]));
+}
+void save_eye(uint i,PParamGpu a) {
+    uint base=eyeIndex(i);
+    eyeWrite4(base,a.dp);eyeWrite4(base+128u,a.dcolor);
+    eyeWrite4(base+256u,a.dsh[0]);eyeWrite4(base+384u,a.dsh[1]);
+    eyeWrite4(base+512u,a.dsh[2]);eyeWrite4(base+640u,a.misc);
+    gaussSlots[eyeStatus(i)]=floatBitsToUint(a.gradDir.w);
+}
+bool first_eye(uint i) {
+    return (pc.u2&3u)==2u && gaussSlots[eyeStatus(i)]!=eyeNone;
+}
+PParamGpu read_eye(uint i) {
+    PParamGpu a;
+    uint base=eyeIndex(i);
+    a.dp=eyeRead4(base); a.dcolor=eyeRead4(base+128u);
+    a.dsh[0]=eyeRead4(base+256u);a.dsh[1]=eyeRead4(base+384u);
+    a.dsh[2]=eyeRead4(base+512u);a.misc=eyeRead4(base+640u);
+    a.gradDir=vec4(a.dp.xyz,uintBitsToFloat(gaussSlots[eyeStatus(i)]));
+    a.flags=uvec4(1u,pc.u3,0u,0u);
+    return a;
+}
+#endif
+void finish_missing_eye(uint i) {
+#ifdef K_EYE_A
+    gaussSlots[eyeStatus(i)]=eyeNone;
+#elif defined(K_EYE_B)
+    if(first_eye(i)) {
+        PParamGpu a=read_eye(i);
+        if((pc.u2&4u)!=0u) pparam[i]=a;
+        apply_adam(i,a,pc.f3);
+    }
+#elif defined(K_REDUCE_ADAM)
+    if(pparam[i].flags.y==pc.u3) {
+#ifdef K_SH_ADAM
+        dcA=pparam[i].dcolor.xyz;
+#endif
+        apply_adam(i,pparam[i],pc.f3);
+    }
+#endif
+}
+void reduce_params() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.u0 || tileMeta[kTilesMetaOverflow] != 0u) return;
+    ProjGpu p = read_proj(i);
+    if (p.geo.w < 0.5) {
+        // This Gaussian may have been projected by eye A only.
+        finish_missing_eye(i);
+        return;
+    }
+    ivec4 bb = p.bbox;
+    uint count = uint(((bb.y-1)/8 - bb.x/8 + 1) * ((bb.w-1)/8 - bb.z/8 + 1));
+    float gx = 0.0, gy = 0.0, gz = 0.0, gu = 0.0, gv = 0.0, gs = 0.0, ga = 0.0;
+    float gxy = 0.0, gyy = 0.0;
+    if (enabled(kAtomic)) count=p.uvIa.z<0.0?gaussSlots[kMaxGauss+i]:1u;
+    for (uint k = 0u; k < count; ++k) {
+        uint pos = enabled(kAtomic) ? i : gaussSlots[slot_index(i,k)];
+        if (pos==0xFFFFFFFFu) continue;
+        bool row=(pc.options&32u)!=0u;
+        uint base = pos * (row?8u:enabled(kAniso) ? 9u : 7u);
+        gx += tileGrads[base + 0u];
+        gy += tileGrads[base + 1u];
+        gz += tileGrads[base + 2u];
+        gu += tileGrads[base + 3u];
+        gv += tileGrads[base + 4u];
+        gs += tileGrads[base + 5u];
+        ga += tileGrads[base + 6u];
+        if (enabled(kAniso)) {
+            gxy += tileGrads[base + 7u];
+            gyy += tileGrads[row?kMaxGauss*8u+pos:base+8u];
+        }
+    }
+
+    PParamGpu local;
+    local.dp = vec4(0.0);
+    local.dcolor = vec4(0.0);
+    local.dsh[0] = vec4(0.0);
+    local.dsh[1] = vec4(0.0);
+    local.dsh[2] = vec4(0.0);
+    local.gradDir = vec4(0.0);
+    float maxSigma = enabled(kAniso) ? p.conic.w : sqrt(1.0 / p.uvIa.z);
+    float score = abs(gu) + abs(gv);
+    float absScore=0.0;
+    if (enabled(kAbsRank)) {
+        uint base=kMaxGauss*9u+2u*i;
+        score=length(vec2(gu,gv));
+        absScore=length(vec2(tileGrads[base],tileGrads[base+1u]));
+    }
+    local.misc = vec4(gu, ga, score, maxSigma);
+    local.flags = uvec4(1u, pc.u3, 0u, 0u);
+
+    bool zero = (gx == 0.0 && gy == 0.0 && gz == 0.0 && gu == 0.0 && gv == 0.0 &&
+                 gs == 0.0 && ga == 0.0 && gxy == 0.0 && gyy == 0.0);
+    // Experimental sparse Adam. A visible rectangle with no gradient does
+    // not advance momentum or visibility. A first-view update must survive
+    // even if the second eye is completely occluded.
+    if (zero && enabled(kTouched)) {
+        finish_missing_eye(i);
+        return;
+    }
+    if (!zero) {
+        TrainViewGpu v = views[pc.u1];
+        float f = pc.f0;
+        float fx = v.intr.x * f;
+        float fy = v.intr.y * f;
+        float cx = v.intr.z * f;
+        float cy = v.intr.w * f;
+        float z = p.geo.x;
+        float u = p.uvIa.x;
+        float vv = p.uvIa.y;
+        float radial = gs;
+        vec3 dlog = vec3(gs,0.0,0.0);
+        vec3 torque = vec3(0.0);
+        if (enabled(kAniso)) {
+            vec3 scale = vec3(GET_G(i,pSigma,0u).w,GET_G(i,axes,18u).xy);
+            vec4 quat = GET_G(i,quat,19u);
+            vec3 r0, r1;
+            projection_rows(v, f, p.uvIa.xy, z, quat, r0, r1);
+            vec3 a = r0 * scale, b = r1 * scale;
+            vec3 moment = vec3(gs,gxy,gyy);
+            vec3 h0 = a * moment.x + b * moment.y;
+            vec3 h1 = a * moment.y + b * moment.z;
+            dlog = a * h0 + b * h1;
+            radial = dlog.x + dlog.y + dlog.z;
+            vec3 depthAxis = v.zdir.xyz;
+            depthAxis *= scale;
+            gu -= dot(h0,depthAxis) / z;
+            gv -= dot(h1,depthAxis) / z;
+            local.misc.xy = vec2(dlog.x,ga);
+        }
+        float dz = -(gu * (u - cx) + gv * (vv - cy) + radial) / z;
+        vec3 dp = v.right.xyz * (gu * fx / z) + v.down.xyz * (gv * fy / z) + v.zdir.xyz * dz;
+        local.dp = vec4(dp, dlog.y);
+        local.gradDir = vec4(dp, 0.0);
+        vec3 col = p.rgbWide.xyz;
+        vec3 dc = vec3(
+            gx * ((col.x > 1e-4 && col.x < 0.9999) ? 1.0 : 0.0),
+            gy * ((col.y > 1e-4 && col.y < 0.9999) ? 1.0 : 0.0),
+            gz * ((col.z > 1e-4 && col.z < 0.9999) ? 1.0 : 0.0));
+        local.dcolor = vec4(dc, dlog.z);
+        local.dsh[0] = vec4(p.basis.xyz * dc.x, torque.x);
+        local.dsh[1] = vec4(p.basis.xyz * dc.y, torque.y);
+        local.dsh[2] = vec4(p.basis.xyz * dc.z, torque.z);
+    }
+
+    local.gradDir.w=absScore;
+#ifdef K_SH_ADAM
+    dcB=local.dcolor.xyz;
+#endif
+#if defined(K_EYE_A)
+    save_eye(i,local);
+    return;
+#elif defined(K_EYE_B)
+    PParamGpu pp;
+    if (!first_eye(i)) {
+        pp=local;
+    } else {
+        pp=read_eye(i);
+#else
+    PParamGpu pp = pparam[i];
+    if (pp.flags.y != pc.u3) {
+        pp = local;
+    } else {
+#endif
+#ifndef K_EYE_A
+#ifdef K_SH_ADAM
+        dcA=pp.dcolor.xyz;
+#endif
+        pp.dp += local.dp;
+        pp.dcolor += local.dcolor;
+        pp.dsh[0] += local.dsh[0];
+        pp.dsh[1] += local.dsh[1];
+        pp.dsh[2] += local.dsh[2];
+        pp.gradDir += local.gradDir;
+        pp.misc.x += local.misc.x;
+        pp.misc.y += local.misc.y;
+        pp.misc.z += local.misc.z;
+        pp.misc.w = max(pp.misc.w, local.misc.w);
+        pp.flags.x += 1u;
+    }
+    pparam[i]=pp;
+#endif
+}
+
+void adam() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.u0) return;
+    if (pparam[i].flags.y != pc.u1 || pparam[i].flags.x == 0u) return;
+    apply_adam(i,pparam[i],pc.f0);
+}
+void apply_adam(uint i,PParamGpu pp,float decay) {
+    GaussGpu g=load_gauss(i);
+    // Four padding lanes store the tail average of activated axes and alpha.
+    // Only updated splats advance the moving average. A zero opacity in the
+    // auxiliary state means "start from the current pre-update parameters".
+    float invViews = 1.0 / float(max(pc.u2&3u, 1u));
+    g.corr.xy = vec2(0.6,0.9985) * g.corr.xy + vec2(0.4,0.0015);
+    vec2 ic = 1.0 / g.corr.xy;
+    // Constant indices avoid dynamically-indexed arrays in private storage.
+#define IGS_ADAM3(K, G, DST, LR) { \
+        vec3 grad = (G) * invViews; \
+        vec3 m = 0.6 * vec3(g.m[K],g.m[K+1],g.m[K+2]) + 0.4 * grad; \
+        vec3 v = 0.9985 * vec3(g.v[K],g.v[K+1],g.v[K+2]) + 0.0015 * (grad * grad); \
+        g.m[K] = m.x; g.m[K+1] = m.y; g.m[K+2] = m.z; \
+        g.v[K] = v.x; g.v[K+1] = v.y; g.v[K+2] = v.z; \
+        vec3 u = decay * ((m * ic.x) / (sqrt(v * ic.y) + 1e-8)); \
+        DST -= u * (LR); \
+    }
+    float rateXYZ=enabled(kSlowXYZ)?0.000135:0.00043;
+    uint lx=(pc.u2>>14u)&63u, lc=(pc.u2>>20u)&63u, lr=pc.u2>>26u;
+    uint ls=(pc.u2>>3u)&63u, la=(pc.u2>>9u)&31u;
+    if(lx>0u) rateXYZ=float(lx)*0.00001;
+    if(enabled(kCool)) rateXYZ*=0.1+0.1*decay*decay;
+    float rateColor=0.010;
+    float rateRest=0.003;
+    if(lc>0u) {rateColor=float(lc)*0.0001;rateRest=rateColor*0.315;}
+    if((pc.options&0x80000000u)!=0u) {
+        // DC lives in RGB units. Retain higher-order plasticity in the tail.
+        rateColor=0.0009;
+        rateRest=0.00085;
+    }
+    IGS_ADAM3(0, pp.dp.xyz, g.pSigma.xyz, pc.f1 * rateXYZ)
+    IGS_ADAM3(3, pp.dcolor.xyz, g.colorAlpha.xyz, rateColor)
+    IGS_ADAM3(8, pp.dsh[0].xyz, g.sh[0].xyz, rateRest)
+    IGS_ADAM3(11, pp.dsh[1].xyz, g.sh[1].xyz, rateRest)
+    IGS_ADAM3(14, pp.dsh[2].xyz, g.sh[2].xyz, rateRest)
+#undef IGS_ADAM3
+    g.colorAlpha.xyz = clamp(g.colorAlpha.xyz, vec3(0.0), vec3(1.0));
+    vec2 grad = pp.misc.xy * invViews;
+    if (enabled(kLogit)) grad.y*=g.colorAlpha.w*(1.0-g.colorAlpha.w);
+    vec2 m = 0.6 * vec2(g.m[6],g.m[7]) + 0.4 * grad;
+    vec2 v = 0.9985 * vec2(g.v[6],g.v[7]) + 0.0015 * (grad * grad);
+    g.m[6] = m.x; g.m[7] = m.y;
+    g.v[6] = v.x; g.v[7] = v.y;
+    vec2 u = decay * ((m * ic.x) / (sqrt(v * ic.y) + 1e-8));
+    float rateSize=0.017;
+    if(ls>0u) rateSize=float(ls)*0.001;
+    g.pSigma.w = clamp(g.pSigma.w * exp(-rateSize * u.x), 0.00035 * pc.f1, 0.05 * pc.f1);
+    if (enabled(kAniso)) {
+    }
+    if (enabled(kLogit)) {
+        // Keep alpha in the public state but take Adam steps in log-odds.
+        float a=g.colorAlpha.w;
+        float rateAlpha=la>0u?float(la)*0.005:0.05;
+        g.colorAlpha.w=clamp(a/(a+(1.0-a)*exp(rateAlpha*u.y)),0.005,0.98);
+    } else {
+        float rateAlpha=la>0u?float(la)*0.001:0.016;
+        g.colorAlpha.w = clamp(g.colorAlpha.w - rateAlpha * u.y, 0.005, 0.98);
+    }
+    g.flags.z = 1u;
+    g.flags.x += pp.flags.x;
+    g.flags.y += pp.flags.x;
+    g.stats0.x += pp.misc.z;
+    g.stats0.y += pp.misc.z;
+    g.stats0.z = max(g.stats0.z, pp.misc.w);
+    g.stats0.w += pp.gradDir.w;
+    g.intervalGrad.xyz += pp.gradDir.xyz;
+    store_gauss(i,g);
+}
+
+#if defined(K_CLEAR_COUNTS)
+void main() { clear_counts(); }
+#elif defined(K_MOMENT_APPLY)
+void main() {
+    uint row=gl_GlobalInvocationID.x;
+    if (row>=pc.u0) return;
+    uint meta=gaussSlots[row], id=meta&0x1ffffu, tile=meta>>17u;
+    float h0; vec2 h1; vec3 h2;
+    if(pc.f0<0.0) {
+        uint base=kMomentRows+row*3u;
+        vec2 ab=unpackHalf2x16(gaussSlots[base]);
+        vec2 cd=unpackHalf2x16(gaussSlots[base+1u]);
+        h0=ab.x; h1=vec2(ab.y,cd.x); h2=vec3(cd.y,unpackHalf2x16(gaussSlots[base+2u]));
+    } else {
+        uint base=kMomentRows+row*6u;
+        h0=uintBitsToFloat(gaussSlots[base]);
+        h1=vec2(uintBitsToFloat(gaussSlots[base+1u]),uintBitsToFloat(gaussSlots[base+2u]));
+        h2=vec3(uintBitsToFloat(gaussSlots[base+3u]),uintBitsToFloat(gaussSlots[base+4u]),uintBitsToFloat(gaussSlots[base+5u]));
+    }
+    vec4 uv=proj[id].uvIa;
+    vec2 mu=uv.xy-(vec2(tile%pc.u2,tile/pc.u2)*8.0+4.0);
+    vec2 dm; vec3 ds;
+    float inv=1.0/abs(pc.f0);
+    unproject_moments(proj[id].conic.xyz,mu,h0*inv,h1*inv,h2*inv,dm,ds);
+    uint g=id*9u;
+    atomicAdd(tileGrads[g+3u],dm.x);
+    atomicAdd(tileGrads[g+4u],dm.y);
+    atomicAdd(tileGrads[g+5u],ds.x);
+    atomicAdd(tileGrads[g+6u],(h0*inv)/uv.w);
+    atomicAdd(tileGrads[g+7u],ds.y);
+    atomicAdd(tileGrads[g+8u],ds.z);
+}
+#elif defined(K_PROJECT) || defined(K_PROJECT_FUSED)
+void main() { project(); }
+#elif defined(K_BIN_COUNT)
+void main() { bin_count(); }
+#elif defined(K_PREFIX)
+void main() { prefix(); }
+#elif defined(K_BIN_FILL)
+void main() { bin_fill(); }
+#elif defined(K_FORWARD_LIGHT)
+void main() { pair_forward(); }
+#elif defined(K_FORWARD_JOINT)
+#include "igs_wave.glsl"
+void main() { wave_forward(); }
+#elif defined(K_SORT)
+void main() { sort_tiles(); }
+#elif defined(K_FORWARD_DUO)
+void main() { pair_forward(); }
+#elif defined(K_FORWARD_WAVE)
+#include "igs_wave.glsl"
+void main() { wave_forward(); }
+#elif defined(K_FORWARD)
+void main() { raster_forward(); }
+#elif defined(K_LOSS_BASE)
+void main() { loss_base(); }
+#elif defined(K_LOSS_PATCH)
+#include "igs_loss.glsl"
+void main() { tiled_loss(); }
+#elif defined(K_LOSS_BAND) || defined(K_LOSS_AXIS)
+#include "igs_band.glsl"
+void main() { band_loss(); }
+#elif defined(K_LOSS_POOL)
+#include "igs_pool.glsl"
+void main() { pooled_loss(); }
+#elif defined(K_LOSS_SSIM1)
+void main() { loss_ssim1(); }
+#elif defined(K_LOSS_SSIM2) || defined(K_LOSS_FUSED)
+void main() { loss_ssim2(); }
+#elif defined(K_REDUCE_MSE)
+void main() { reduce_mse(); }
+#elif defined(K_BACKWARD)
+void main() { backward(); }
+#elif defined(K_BACKWARD_PORTABLE)
+void main() { backward(); }
+#elif defined(K_BACKWARD_PIPE)
+void main() { backward_pipeline(); }
+#elif defined(K_REDUCE_PARAMS) || defined(K_REDUCE_ADAM)
+void main() { reduce_params(); }
+#elif defined(K_ADAM)
+void main() { adam(); }
+#else
+#error "No kernel selected"
+#endif
+#endif // DENSITY_KERNEL
