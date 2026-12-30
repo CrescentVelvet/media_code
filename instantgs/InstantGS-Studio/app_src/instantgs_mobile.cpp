@@ -2098,6 +2098,7 @@ void Execute(void *,void *ptr) {
                 ok=uploadViews(ids,segErr,step>=lowSteps?W:step<quarterSteps?W/4:W/2,step);
                 vkSegUploadMs+=MonoNowMs()-t;
             }
+            if (tuneVk) vkTrainer->SetStream(occVk,sparseVk,traceVk,warpVk,step<lowSteps,step<quarterSteps?1u:0u);
             vkTrainer->SetProfile(traceVk);
             if (ok) ok=vkTrainer->RunSegment(inG,seg,model.depthUnit,tm,ov,vmse,outG,segErr,resume,residentVk);
             vkTrainer->SetProfile(false);

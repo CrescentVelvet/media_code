@@ -824,6 +824,22 @@ void sort_tiles() {
 
 #endif
 
+#if defined(K_FORWARD_CACHE) || defined(K_BACKWARD_CACHE)
+// A workgroup loads each splat once. Use separate vectors to avoid
+// strided SSBO loads by every pixel inside the sequential loop.
+shared vec4 batchUv[64], batchRgb[64], batchConic[64];
+shared ivec4 batchBounds[64];
+shared uint batchEntry[64];
+void stage_splat(uint index,uint lane) {
+    uint entry=tileEntries[index];
+    uint id=entry&0x1ffffu;
+    batchEntry[lane]=entry;
+    batchUv[lane]=proj[id].uvIa;
+    batchRgb[lane]=proj[id].rgbWide;
+    batchConic[lane]=proj[id].conic;
+    batchBounds[lane]=proj[id].bbox;
+}
+#endif
 void raster_forward() {
     uint tileX = gl_WorkGroupID.x;
     uint tileY = gl_WorkGroupID.y;
