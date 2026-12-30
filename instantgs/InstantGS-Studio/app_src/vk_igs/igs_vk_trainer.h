@@ -1260,7 +1260,7 @@ private:
             { nullptr, 0u, "backward_pixel" },
             { nullptr, 0u, "backward_pair" },
             { nullptr, 0u, "backward_fetch" },
-            { nullptr, 0u, "sort_coop" },
+            { vk::kSpv_igs_train_sort_coop, vk::kSpv_igs_train_sort_coop_Bytes, "sort_coop" },
             { nullptr, 0u, "eye_a" },
             { nullptr, 0u, "eye_b" },
             { vk::kSpv_igs_train_sh_project, vk::kSpv_igs_train_sh_project_Bytes, "sh_project" },
