@@ -1,0 +1,143 @@
+diff --git a/entry/src/main/cpp/gs_frontend.h b/entry/src/main/cpp/gs_frontend.h
+--- a/entry/src/main/cpp/gs_frontend.h
++++ b/entry/src/main/cpp/gs_frontend.h
+@@ -68,5 +68,6 @@
+     std::string baSolver = "ar_prior_schur";      // "ar_prior_schur" | "lm_schur" | "ceres_dense_schur"
+     bool writeTensors = true;
+-    bool instantGS = false;
++    bool instantGS = false;
++    int igsTrajectory = 0; // 0 legacy, 1 coverage, 2 compare AR and BA
+     bool allowStreamCache = true;
+     bool skipStageAInputsIfCached = true;
+diff --git a/entry/src/main/cpp/types/libentry/Index.d.ts b/entry/src/main/cpp/types/libentry/Index.d.ts
+--- a/entry/src/main/cpp/types/libentry/Index.d.ts
++++ b/entry/src/main/cpp/types/libentry/Index.d.ts
+@@ -279,5 +279,6 @@
+   pushT0ToViewer?: boolean,
+   skipStageAInputsIfCached?: boolean,
+-  instantGS?: boolean,
++  instantGS?: boolean,
++  trajectory?: number,
+ ) => Promise<string>;
+ 
+diff --git a/entry/src/main/cpp/gs_frontend.cpp b/entry/src/main/cpp/gs_frontend.cpp
+--- a/entry/src/main/cpp/gs_frontend.cpp
++++ b/entry/src/main/cpp/gs_frontend.cpp
+@@ -7,5 +7,6 @@
+ #include "gs_npu_common.h"
+ #include "gs_pipeline.h"
+-#include "gs_renderer.h"
++#include "gs_renderer.h"
++#include "studio_trajectory.h"
+ 
+ #undef LOG_DOMAIN
+@@ -2421,5 +2422,8 @@
+     std::vector<std::string> selPaths;
+     int numStreamFrames = 0;
+-    int numPoseKfs = 0;
++    int numPoseKfs = 0;
++    std::vector<int> igsFrames;
++    studio::TrajectoryScore igsScore;
++    int igsTrajectory = 0;
+     int numVerifiedPairs = 0;
+     int numRegistered = 0;
+@@ -2649,5 +2653,16 @@
+     js << ",\"baSolver\":\"" << JsonEscapeCommon(tr.baSolverUsed) << "\"";
+     js << ",\"numStreamFrames\":" << tr.numStreamFrames;
+-    js << ",\"numPoseKfs\":" << tr.numPoseKfs;
++    js << ",\"numPoseKfs\":" << tr.numPoseKfs;
++    if (!tr.igsFrames.empty()) {
++        const auto& s=tr.igsScore;
++        js << ",\"igsTrajectory\":" << tr.igsTrajectory
++           << ",\"igsPrior\":" << (s.usePrior ? "true" : "false")
++           << ",\"igsArMedian\":" << s.arMedian << ",\"igsBaMedian\":" << s.baMedian
++           << ",\"igsSupported\":" << s.supported << ",\"igsMatches\":" << s.matches
++           << ",\"igsGoodPairs\":" << s.goodPairs << ",\"igsPairs\":" << s.pairs
++           << ",\"igsFrames\":[";
++        for (size_t i=0;i<tr.igsFrames.size();++i) js << (i ? "," : "") << tr.igsFrames[i];
++        js << "]";
++    }
+     js << ",\"numVerifiedPairs\":" << tr.numVerifiedPairs;
+     js << ",\"numRegistered\":" << tr.numRegistered;
+@@ -4985,5 +5000,11 @@
+     }
+ 
+-    int Kpose = std::min(cfg.numPoseKfs, static_cast<int>(stage1Pool.size()));
++    if (cfg.instantGS && cfg.igsTrajectory>0) {
++        // A hard global sharpness threshold can discard a complete side of
++        // a video. Retain the valid pose pool and let the temporal DP weigh
++        // sharpness inside each interval of the recording.
++        stage1Pool=posedSrcs;
++    }
++    int Kpose = std::min(cfg.numPoseKfs, static_cast<int>(stage1Pool.size()));
+     tr.numPoseKfs = Kpose;
+     std::vector<int> kfSrcIdx;
+@@ -5524,8 +5545,15 @@
+     if (emitOutputs && cfg.instantGS) {
+         igs::Input data;
+-        data.directory=cfg.workDir;
+-        std::vector<std::vector<uint8_t>> images(Kpose);
+-        ParallelForCommon(5,Kpose,[&](int k,int) {
+-            if (k>=int(kfReg.size()) || !kfReg[k]) return;
++        data.directory=cfg.workDir;
++        tr.igsTrajectory=cfg.igsTrajectory;
++        auto& score=tr.igsScore;
++        if (cfg.igsTrajectory>=2 && anyCalibK) {
++            score=studio::compareTrajectory(arFrames,arVerifiedPairs,allKpts704,
++                                            kfReg,kfRw2c,kfTw2c,kfK704);
++        }
++        const bool useAr=score.usePrior;
++        std::vector<std::vector<uint8_t>> images(Kpose);
++        ParallelForCommon(5,Kpose,[&](int k,int) {
++            if (useAr ? score.tracks[k]<5 : (k>=int(kfReg.size()) || !kfReg[k])) return;
+             int idx=kfSrcIdx[k];
+             if (idx<0 || idx>=M) return;
+@@ -5560,9 +5588,9 @@
+         for (int k : captureOrder) {
+             CameraPose cam;
+-            auto rot=kfRw2c[k].T();
+-            auto pos=rot.mul(kfTw2c[k])*(-1.);
+-            for (int a=0;a<3;++a) for (int b=0;b<3;++b) {
+-                cam.c2w[4*a+b]=rot(a,b);
+-                cam.K[3*a+b]=kfK1008[k](a,b)/(a==2?1.f:3.f);
++            auto rot=(useAr ? arFrames[k].R_ar_w2c : kfRw2c[k]).T();
++            auto pos=rot.mul(useAr ? arFrames[k].t_ar_w2c : kfTw2c[k])*(-1.);
++            for (int a=0;a<3;++a) for (int b=0;b<3;++b) {
++                cam.c2w[4*a+b]=rot(a,b);
++                cam.K[3*a+b]=(useAr ? arFrames[k].K1008 : kfK1008[k])(a,b)/(a==2?1.f:3.f);
+             }
+             cam.c2w[3]=pos.x; cam.c2w[7]=pos.y; cam.c2w[11]=pos.z;
+@@ -5570,9 +5598,11 @@
+             if (!(cam.K[0]>0 && cam.K[4]>0) ||
+                 !std::all_of(cam.c2w,cam.c2w+16,[](float f){return std::isfinite(f);})) continue;
+-            data.cameras.push_back(cam);
+-            data.rgb.push_back(std::move(images[k]));
+-        }
+-        for (const auto &p:baPts)
+-            data.landmarks.push_back({float(p.xyz.x),float(p.xyz.y),float(p.xyz.z)});
++            tr.igsFrames.push_back(kfSrcIdx[k]);
++            data.cameras.push_back(cam);
++            data.rgb.push_back(std::move(images[k]));
++        }
++        if (useAr) data.landmarks=std::move(score.points);
++        else for (const auto &p:baPts)
++            data.landmarks.push_back({float(p.xyz.x),float(p.xyz.y),float(p.xyz.z)});
+         // Raw AR fallback retains verified pairs, but no BA landmarks. Reject
+         // shallow baselines, behind-camera points and high reprojection errors.
+@@ -7485,6 +7515,6 @@
+ 
+ napi_value RunPoseFrontend(napi_env env, napi_callback_info info) {
+-    size_t argc = 14;
+-    napi_value argv[14] = {};
++    size_t argc = 15;
++    napi_value argv[15] = {};
+     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+ 
+@@ -7521,5 +7551,6 @@
+     // Optional 13th arg: skip 274 MB .bin dumps when caller uses progressive pipeline directly.
+     ctx->cfg.instantGS = argc >= 14 && ReadBoolArg(env,argv[13],false);
+-    if (ctx->cfg.instantGS) {
++    if (ctx->cfg.instantGS) {
++        if (argc>=15) ctx->cfg.igsTrajectory=std::clamp(ReadIntArg(env,argv[14],0),0,2);
+         ctx->cfg.writeTensors = false;
+         ctx->cfg.pushT0ToViewer = false;
