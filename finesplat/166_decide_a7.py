@@ -46,7 +46,7 @@ def point(doc):
     return version["step"], signature
 
 
-RULE = "A7-sh0-v3"
+RULE = "A7-sh0-v4"
 prep = importlib.import_module("164_prepare_a7_data")
 THRESHOLDS = dict(psnr=.10,lpips=.005,mae_factor=1.05,coverage=.01,
                   saturation=.95,ed_min=.5,ed_drop=.05,clipping=.25)
@@ -159,6 +159,12 @@ def validate_units(d):
             and regions["index"]==d["hs_mask_index_sha256"] and v["calibrated"]
             and v["manifest"]==d["manifest_sha256"] and d["roi"] and "blind_key.json" in d["blind"],
             "protocol/approval/blind evidence")
+    require(set(regions["rows"])==set(d["units"]["hypersim"]), "HS scene mismatch")
+    rows = list(regions["rows"].values())
+    counts = {k:sum(r[k]["pixels"]>0 for r in rows) for k in ("wall","floor")}
+    counts["both"] = sum(r["wall"]["pixels"]>0 and r["floor"]["pixels"]>0 for r in rows)
+    require(counts==regions["counts"] and min(counts.values())>0, "HS denominator mismatch")
+    require(set(d["units"]["hisilicon"])=={str(i) for i in range(1,35)}, "海思 case ID")
     scan = d["domains"]["scannetpp"]
     plan = scan["plan"]
     diagnostic = plan.get("diagnostic_only")
@@ -188,7 +194,10 @@ def validate_units(d):
                     f"{dom}/{key} input")
             if dom=="hisilicon":
                 require(len(w["context"])==8 and len(w["novel"])==2 and len(set(w["context"]+w["novel"]))==10
-                        and w["roi"]==d["roi"],"8+2/ROI")
+                        and set(w["context"]+w["novel"])==set(w["input_indices"])==set(w["target_indices"])
+                        and all(s["n_inputs"]==s["target_view_count"]==10 and s["n_midpoints"]==9
+                                for s in item["scores"].values())
+                        and w["roi"]==d["roi"],"8+2/ROI/midpoint")
             if dom in ("hypersim","dl3dv"):
                 require(len(w["target_indices"])==len(set(w["target_indices"]))==10 and
                         set(w["target_indices"]).isdisjoint(w["input_indices"]),"heldout leakage "+key)
@@ -335,9 +344,30 @@ def bind_archive(doc):
             and read(lock["report"])["locked"]==lock["weights"],"calibration/1K mismatch")
 
 
+def rebuild(path, doc):
+    # Recreate every per-scene value from the evaluator's files before using
+    # the aggregates. Only the dev side reopens camera JSONs on the cluster.
+    import a7_evidence as evidence
+    ev = importlib.import_module("160_eval_a6")
+    replay = dict(ckpts=doc["ckpts"], domains=doc["domains"])
+    policy = doc.get("regions")
+    if "hypersim" in replay["domains"] and doc["data_policy"]==prep.AVAILABLE:
+        audit = read(path.parent/"region_mask_audit.json")
+        require(ev.available_hs(audit["scenes"]) and
+                dict(evidence.hs_contract(audit,doc["hs_mask_index_sha256"]),approval=policy["approval"])==policy,
+                "HS support changed")
+    if "hisilicon" in replay["domains"]:
+        issues = ev._blind_key_issues(path.parent/"visuals"/"blind_key.json",list(doc["ckpts"]))
+        require(not issues, f"盲评文件不完整 {issues}")
+    evidence.paired_rows(path.parent,replay,ev,policy,doc["roi"])
+    for k in ("units","raw_files","blind"):
+        require(replay.get(k)==doc.get(k), "summary differs from raw "+k)
+
+
 def bind_files(path):
     doc = read(path)
     require(doc["raw_files"], "missing raw evidence")
+    rebuild(path,doc)
     for name,checksum in doc["raw_files"].items():
         require(sha(path.parent/name)==checksum, "raw evidence changed "+name)
     if "hisilicon" in doc["domains"]:
@@ -354,6 +384,7 @@ def evaluate(paths, review, local, root, a2=None):
     for p in [*paths,*local]:
         bind_files(root/p)
     if local:
+        require(len(local)==len(docs), "缺少相同档位的海思文件")
         docs = [merge_hisi(d, read(root/p)) for d,p in zip(docs, local, strict=True)]
     result = decide(docs, read(root/review))
     if a2:

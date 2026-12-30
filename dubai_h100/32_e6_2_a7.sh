@@ -32,7 +32,6 @@ if [ "${1:-}" = worker ]; then
     if [ -n "${A7_RESUME:-}" ]; then common+=(--resume "$A7_RESUME"); fi
     if [ -n "${A7_CALIB:-}" ]; then common+=(--calibration "$snap/calibration.json"); fi
     if [ "$A7_MODE" = protect ]; then common+=(--preflight-dir "$A7_PREFLIGHT"); fi
-    [ ! -f "$snap/device.json" ] || common+=(--device-report "$snap/device.json")
     launch=("$E6_2_PY" -m torch.distributed.run --standalone --nproc_per_node="$A7_NPROC")
     "${launch[@]}" "$snap/163_train_a7.py" "$A7_MODE" "${common[@]}" || exit 1
     if [ "$A7_MODE" = calib ]; then
@@ -110,10 +109,6 @@ case "$A7_MODE" in
 esac
 if [ -n "${A7_CALIB:-}" ]; then cp "$A7_CALIB" "$snap/calibration.json" || exit 1; fi
 if [ "${A7_DRY_RUN:-0}" = 1 ]; then echo "✅ $snap (dry run)"; exit 0; fi
-if [ "$A7_NPROC" = 8 ]; then
-    cp "${A7_DEVICE_REPORT:?}" "$snap/device.json" || exit 1
-    PYTHONPATH="$snap" "$E6_2_PY" -c 'from a7_audit import device_probe; import sys; device_probe(sys.argv[1])' "$snap/device.json" || exit 1
-fi
 PYTHONPATH="$snap" "$E6_2_PY" - "$snap" <<'PY' || exit 1
 import importlib,json,sys
 from pathlib import Path

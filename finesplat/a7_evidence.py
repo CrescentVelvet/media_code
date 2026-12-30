@@ -86,8 +86,11 @@ def paired_rows(out, report, ev, policy, roi):
             if domain=="hisilicon":
                 raw = json.loads((out/f"{label}_hisi.json").read_text())
                 novel = {r["scene"]:r for r in raw["heldout82_768"]}
+                require(len(novel)==len(raw["heldout82_768"])==len(raw["self704"]) and
+                        set(novel)=={r["scene"] for r in raw["self704"]}, "海思留出重复或缺失")
                 rows = []
                 for row in raw["self704"]:
+                    require(row["case_id"]==ev.parse_case_id(row["scene"]), "海思 case ID 与场景不符")
                     r = ev._hisi_flatten(row)
                     other = novel[r["scene"]]
                     r.update(other)
@@ -101,6 +104,8 @@ def paired_rows(out, report, ev, policy, roi):
                     continue
                 rows = [json.loads(x) for x in (out/"per_scene"/domain/(label+".jsonl")).read_text().splitlines()]
             for row in rows:
+                require(row["labels"]==labels if domain=="ue" else row["label"]==label,
+                        "原始评测模型标签错误 "+domain+"/"+label)
                 key = row["scene_path"] if domain=="ue" else row["unit_key"]
                 window = {k:row[k] for k in ("input_indices","target_indices","camera_signature",
                            "context","novel","identity","window_kind","window","camera") if k in row}

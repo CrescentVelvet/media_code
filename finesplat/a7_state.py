@@ -189,19 +189,16 @@ class Run:
         self.update_ema()
         healthy = tensors_finite(list(self.model.state_dict().values()) + list(self.ema.values())
                                  + [v for st in self.opt.state.values() for v in st.values()])
-        failure = loss.new_tensor(int(not healthy), dtype=torch.int32)
+        delta = float((dc.detach()-old).abs().max())
+        frozen_ok = self.switch is not None or not self.head.direction.any()
+        protect_ok = not self.model.protected or (delta>0 and len(self.opt.state)==1)
+        first_ok = not first or (self.head.direction.any() and
+                                  self.opt.state.get(self.head.direction,{}).get("step",0)==1)
+        failure = loss.new_tensor(int(not (healthy and frozen_ok and protect_ok and first_ok)), dtype=torch.int32)
         if dist.is_initialized():
             dist.all_reduce(failure, op=dist.ReduceOp.MAX)
-        require(not failure, f"step {nxt} nonfinite model, EMA or AdamW")
-        delta = float((dc.detach()-old).abs().max())
-        if self.switch is None:
-            require(not self.head.direction.any(), f"step {nxt} 方向项在 SH0 漂移")
-        elif nxt == self.switch + 1:
-            require(self.head.direction.any() and self.opt.state[self.head.direction]["step"] == 1,
-                    "SH1 首步未从零开始更新方向项")
-        if self.model.protected:
-            require(delta > 0 and len(self.opt.state) == 1,
-                    f"step {nxt} 保护异常，DC delta={delta}")
+        require(not failure, f"step {nxt} 跨卡更新失败，local finite={healthy} SH0={frozen_ok} "
+                             f"保护={protect_ok} SH1首步={first_ok} DC delta={delta}")
         self.step = nxt
         return dict(step=nxt, first_grad_sq={k:v[0] for k,v in audit.items()}, grad=float(norm), dc_grad=float(dc_grad), dc_delta=delta, lr=lr)
 
@@ -298,6 +295,19 @@ class Run:
         expected_ids = {i for g in proposed["param_groups"] for i in g["params"]
                         if not (g["name"]=="direction" and ck["pending_first"])}
         require(set(proposed["state"])==expected_ids, "missing/extra AdamW state")
+        # AdamW casts moments on load. Reject invalid state before an implicit
+        # cast can hide corruption or a negative second moment reaches sqrt.
+        for saved, group in zip(proposed["param_groups"], run.opt.param_groups):
+            for i,p in zip(saved["params"],group["params"],strict=True):
+                if i not in expected_ids:
+                    continue
+                state = proposed["state"][i]
+                require(set(state)=={"step","exp_avg","exp_avg_sq"}
+                        and all(torch.is_tensor(x) for x in state.values())
+                        and state["step"].ndim==0 and state["step"].dtype==torch.float32
+                        and all(state[k].dtype==p.dtype and state[k].shape==p.shape
+                                for k in ("exp_avg","exp_avg_sq"))
+                        and state["exp_avg_sq"].amin()>=0, f"损坏的 AdamW 状态 {group['name']}/{i}")
         run.opt.load_state_dict(proposed)
         for name, g in zip(expected, run.opt.param_groups):
             require(g["name"] == name and g["lr"] == lr[name], "AdamW group mismatch")

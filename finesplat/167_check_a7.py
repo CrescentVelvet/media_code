@@ -117,6 +117,12 @@ def fake_report(step):
         units[d] = {str(i):dict(window=dict(input_indices=ids.copy(),target_indices=list(range(10,20)),
                      identity=str(i%3),camera=str(i),context=ids[:8],novel=ids[8:],roi="roi"),
                      scores=copy.deepcopy(labels)) for i in range(n)}
+        if d=="hisilicon":
+            units[d] = {str(i):u for i,u in enumerate(units[d].values(),1)}
+            for u in units[d].values():
+                u["window"]["target_indices"]=ids.copy()
+                for r in u["scores"].values():
+                    r.update(n_inputs=10,target_view_count=10,n_midpoints=9)
         domains[d] = dict(status="ok",scope="full",validation_issues=[],missing_required_metrics={},plan={},
                           accounting=dict(planned=n,n_common_paired=n),labels=labels)
     health = {}
@@ -135,7 +141,7 @@ def fake_report(step):
                     parents={str(k):str(k) for k in range(5000,step,5000)},manifest="x",
                     calibrated="c",joint_lr=1e-5,health=health)),
                 protocol=decision.VERSION,units=units,roi="roi",blind={"blind_key.json":"abc"},
-                regions=dict(version=decision.VERSION,approval="yes",index="y",
+                regions=dict(version=decision.VERSION,approval="yes",index="y",counts=dict(wall=75,floor=75,both=75),
                     rows={str(i):dict(targets=list(range(10,20)),wall=dict(pixels=1),floor=dict(pixels=1))
                           for i in range(75)}),
                 heldout82_768=dict(labels=copy.deepcopy(domains["hisilicon"]["labels"]),
@@ -525,6 +531,24 @@ class Local(unittest.TestCase):
         with self.assertRaises(ValueError):
             audit.check_rate(16000,1)
 
+    def test_training_cli_without_device(self):
+        from unittest.mock import patch
+        from contextlib import chdir
+        with tempfile.TemporaryDirectory() as d, chdir(d), patch.object(sys,"path",list(sys.path)), \
+                patch.object(torch.cuda,"set_device"), patch.dict(os.environ,WORLD_SIZE="1"), \
+                patch.object(train,"execute") as execute:
+            Path(".a6-isolated").touch()
+            for mode in train.MODES:
+                world=1 if mode in ("parity","calib") else 8
+                argv=["163",mode,"--repo",d,"--manifest","m","--list","l","--out",mode,
+                      "--init","a2","--preflight-dir","preflight","--decision","d","--limits","limits"]
+                if mode not in ("preflight","parity","protect"):
+                    argv.extend(["--resume","ckpt"])
+                with patch.object(train,"rank_world",return_value=(0,world)), patch.object(sys,"argv",argv):
+                    train.main()
+                    self.assertEqual(execute.call_args.args[0].mode,mode)
+            self.assertEqual(execute.call_count,len(train.MODES))
+
     def test_device_ply(self):
         import a7_audit as audit
         import numpy as np
@@ -649,7 +673,7 @@ class Local(unittest.TestCase):
 
             def scene(model,label,path,*args,**kw):
                 r = dict.fromkeys(ev.HYPER_METRICS,.1)
-                r.update(scene_path=str(path),scene=path.stem,source="hypersim",
+                r.update(scene_path=str(path),scene=path.stem,source="hypersim",label=label,
                          input_indices=list(range(10)),target_indices=ids,depth_region_masks={})
                 r["visible_contribution"] = {k[4:]:.1 for k in r if k.startswith("vis_")}
                 r["visible_contribution"]["regions"]={}
@@ -669,6 +693,13 @@ class Local(unittest.TestCase):
                 self.assertEqual(mod.main(),0)
             report = decision.read(root/"out/summary.json")
             decision.bind_files(root/"out/summary.json")
+            forged = copy.deepcopy(report)
+            for item in forged["units"]["hypersim"].values():
+                item["scores"]["A2"]["heldout_psnr"]=33.
+            forged["domains"]["hypersim"]["labels"]["A2"]["heldout_psnr"]=33.
+            probe.write(root/"out/forged.json",forged)
+            with self.assertRaisesRegex(ValueError,"raw units"):
+                decision.bind_files(root/"out/forged.json")
             self.assertEqual(report["regions"]["counts"],dict(wall=72,floor=71,both=71))
             self.assertEqual(len(report["units"]["hypersim"]),75)
             if available:
@@ -676,6 +707,14 @@ class Local(unittest.TestCase):
                 self.assertEqual(report["domains"]["hypersim"]["gt_denominators"]["wall_mae_m"],72)
                 self.assertEqual(report["domains"]["hypersim"]["gt_denominators"]["floor_mae_m"],71)
             self.assertNotIn("floor_mae_m",report["units"]["hypersim"][scenes[3]]["scores"]["A2"])
+            raw=root/"out/per_scene/hypersim/A2.jsonl"
+            lines=raw.read_text().splitlines()
+            lines[0]=json.dumps(dict(json.loads(lines[0]),label="A5"))
+            raw.write_text("\n".join(lines)+"\n")
+            report["raw_files"]["per_scene/hypersim/A2.jsonl"]=m.sha(raw)
+            probe.write(root/"out/summary.json",report)
+            with self.assertRaisesRegex(ValueError,"模型标签错误"):
+                decision.bind_files(root/"out/summary.json")
 
     def test_calibration(self):
         rows = []
@@ -758,6 +797,16 @@ class Local(unittest.TestCase):
             mutate(bad[-1])
             self.assertEqual(decision.decide(bad,reviews(docs))["status"],"INSUFFICIENT_EVIDENCE")
 
+    def test_consistently_invalid_history(self):
+        for corrupt in (lambda d:d["regions"]["counts"].update(wall=1),
+                        lambda d:d["units"]["hisilicon"]["1"]["window"].update(novel=[8,15]),
+                        lambda d:d["units"]["hisilicon"]["1"]["scores"]["A7"].update(n_midpoints=8),
+                        lambda d:d["units"]["hisilicon"].update(extra=d["units"]["hisilicon"].pop("2"))):
+            docs = [fake_report(s) for s in (5000,10000,15000)]
+            for doc in docs:
+                corrupt(doc)
+            self.assertEqual(decision.decide(docs,reviews(docs))["status"],"INSUFFICIENT_EVIDENCE")
+
     def test_reject_bad_evidence(self):
         docs = [fake_report(s) for s in (5000,10000,15000)]
         review = reviews(docs)
@@ -776,7 +825,8 @@ class Local(unittest.TestCase):
             bad[-1]["versions"]["A7"]["health"]["ue"][key]=v
             self.assertEqual(decision.decide(bad,review)["status"],"STALLED_LOW_QUALITY")
         from unittest.mock import patch
-        with tempfile.TemporaryDirectory() as d, patch.object(decision,"bind_archive"):
+        # Path/hash binding only. Both HS CLI tests above exercise the real raw replay.
+        with tempfile.TemporaryDirectory() as d, patch.object(decision,"bind_archive"), patch.object(decision,"rebuild"):
             root = Path(d)
             points = ["a","b","c"]
             local = [k+"_local" for k in points]
@@ -832,6 +882,25 @@ class Local(unittest.TestCase):
                 for p in g["params"]:
                     run.opt.state[p]["step"].fill_(5000 if p is run.head.dc else 4000)
             run.save(path)
+            deploy=importlib.import_module("168_export_a7_deployment")
+            device,out=root/"device.json",root/"deployment"
+            with self.assertRaises(FileNotFoundError):
+                deploy.export(path,device,out)
+            raw=torch.linspace(.1,1.3,12).reshape(4,3)
+            for decoded in (raw,2*(2*raw.tanh()).tanh(),2*raw.tanh()):
+                probe.write(device,dict(activation=m.ACTIVATION,device="fixture",build="mock",
+                                       precision="fp32",raw=raw.tolist(),decoded=decoded.tolist()))
+                if torch.equal(decoded,2*raw.tanh()):
+                    deploy.export(path,device,out)
+                else:
+                    with self.assertRaises(ValueError):
+                        deploy.export(path,device,out)
+                    self.assertFalse(out.exists())
+            meta=decision.read(out/"deployment.json")
+            self.assertEqual(meta["report_sha256"],m.sha(device))
+            self.assertEqual(meta["file_sha256"],m.sha(out/"ema.pt"))
+            self.assertEqual(meta["activation"],m.ACTIVATION)
+            self.assertTrue(torch.equal(train.load(out/"ema.pt")["ema"][m.KEY],run.ema[m.KEY]))
             versions={}
             mod.load_model("A7",path,run.cfg,lambda cfg:Fixture(),"cpu",versions,run.identity["recipe"])
             doc=dict(versions=versions,manifest_sha256="x",data_policy=decision.prep.POLICY,
@@ -848,7 +917,7 @@ class Local(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d)/"one.pt"
             run.save(p)
-            for target in range(4):
+            for target in range(6):
                 ck = train.load(p)
                 if target==0:
                     ck["optimizer"]["param_groups"][0]["weight_decay"]=9
@@ -856,8 +925,13 @@ class Local(unittest.TestCase):
                     ck["calibration"]={"chamfer":999000}
                 elif target==2:
                     ck["optimizer"]["state"][0]["exp_avg"].fill_(float("nan"))
-                else:
+                elif target==3:
                     ck["ema"]["gaussian_decoder.0.weight"].fill_(float("nan"))
+                elif target==4:
+                    ck["optimizer"]["state"][0]["exp_avg_sq"].fill_(-1)
+                else:
+                    state=ck["optimizer"]["state"][0]
+                    state["exp_avg"]=state["exp_avg"].half()
                 with self.assertRaises(ValueError):
                     Run.resume(Fixture(),run.cfg,run.identity,ck)
                 ck.pop("integrity")

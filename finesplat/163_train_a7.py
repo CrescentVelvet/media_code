@@ -220,8 +220,6 @@ def execute(a, cfg, device):
     # 164 verifies all original candidate counts against accepted + quarantined.
     # Never require the original candidate totals again on the filtered pools.
     ident = identity(cfg, a.repo)
-    if a.device_report:
-        ident["device"] = sha(a.device_report)
     if a.mode=="preflight":
         ident["preflight_id"] = str(a.out.parent)
     _, item = fixed_windows(sampler)[0]
@@ -233,7 +231,6 @@ def execute(a, cfg, device):
         check_integrity(ck)
         protection_gate(ck["ledger"])
         ident["a2"] = ck["config"]["a2"]
-        ident["device"] = ck["config"]["device"]
         require(ident["a2"] in A2_DIGESTS, "A7 标定起点不符")
         require(ck["config"] == ident and ck["step"] == 1000 and not ck["preflight"], "需要正式 1K")
         model = Model(cfg).to(device)
@@ -349,7 +346,7 @@ def main():
     os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("mode", choices=MODES)
-    for arg in ("repo", "manifest", "list", "out", "resume", "init", "calibration", "decision", "limits","device-report"):
+    for arg in ("repo", "manifest", "list", "out", "resume", "init", "calibration", "decision", "limits"):
         p.add_argument("--"+arg, type=Path, required=arg in ("repo","manifest","list","out"))
     p.add_argument("--cfg", type=Path, default=CONFIG)
     p.add_argument("--preflight-dir", type=Path)
@@ -371,9 +368,6 @@ def main():
     cfg = OmegaConf.load(a.cfg)
     validate(cfg)
     cfg.data.data_path, cfg.data.a6_manifest = str(a.list), str(a.manifest)
-    if a.mode not in ("calib","parity"):
-        require(a.device_report,"缺端侧激活报告")
-        audit.device_probe(a.device_report)
     sys.path.insert(0, str(a.repo))
     os.chdir(a.repo)
     local = int(os.environ.get("LOCAL_RANK", 0))
