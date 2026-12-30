@@ -1940,7 +1940,12 @@ void Execute(void *,void *ptr) {
 #else
     const double budgetStart=start;
 #endif
-    const double stopMs=9100.;
+    // The app can subtract time already spent in pose estimation, in
+    // tenths of a second. Existing benchmark runs keep the 9.1 s default.
+    const int budget10=knob("_BUDGET",95,91);
+    if (budget10<10 || (!timed && budget10!=91))
+        return fail("Use _LIMIT_BUDGET10..95 for a timed run");
+    const double stopMs=budget10*100.;
     std::string gpu=cpuProjection?"disabled for CPU projection":vkShape?"Vulkan ellipsoids":GpuInfo();
     ViewerNotifyTierReady(1,3,"多视角深度初始化");
     std::vector<View> views(n);
@@ -2355,6 +2360,10 @@ void Execute(void *,void *ptr) {
         if (vkTrainer && vkTrainInitOk) {
             int segEnd=step;
             int limit=segmentLimit;
+            if (timed) {
+                const double remain=stopMs-(MonoNowMs()-budgetStart);
+                limit=std::clamp(int(remain/std::max(50.,lastPairMs*1.4)),1,segmentLimit);
+            }
             for (; segEnd<pairSteps; ++segEnd) {
                 int sn=segEnd+1;
                 if (segEnd-step+1>=limit || densifyAt(sn) || structureAt(sn) || pruneAt(sn) || resetAt(sn) ||

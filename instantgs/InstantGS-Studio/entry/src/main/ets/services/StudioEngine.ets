@@ -89,7 +89,10 @@ export function recipe(mode: number, elapsedMs: number): string {
   const base = '_WIDE_BOOST_ANISO_AXIS_SLIM_PYR_LIVE_ROT_LATE_CUT_MIP_PREVIEW_VKELL_FASTVK_REFILL' +
     '_OCC_SPARSE_GPUD_WARP_FUSE_TUNE_MERGE_MASK_PICK_LOCAL_ATOM_BANK_DUO_CHROMA_STEREO_STRETCH' +
     '_MORTON_SIBLING_WAVE2_LIGHT_SH3_GROUP_AFFINE_EMA95_GRID84_KEEP44_CELL_FLAT42_RAMP_CL06'
-  return 'QP1000' + base + '_GROW'
+  // Leave headroom for exporting the PLY, committing the gallery entry,
+  // disposing temporary frames, opening the model and drawing a first frame.
+  const budget = Math.max(10, Math.min(91, Math.floor((9380 - elapsedMs) / 100)))
+  return mode === 0 ? 'QP480' + base + '_LIMIT_BUDGET' + budget : 'QP1000' + base + '_GROW'
 }
 
 export async function prepareClip(store: StudioStore, item: StudioItem): Promise<StudioItem> {
