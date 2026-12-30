@@ -1653,7 +1653,7 @@ void Execute(void *,void *ptr) {
     if(externalMoments) return fail("Build with NNRt moment support");
 #endif
     const bool fastVk=j.name.find("_FASTVK")!=std::string::npos;
-    const bool cullVk=j.name.find("_CULL")!=std::string::npos;
+    const bool cullVk=fastVk || j.name.find("_CULL")!=std::string::npos;
     if (cullVk && !vkShape) return fail("_CULL and _FASTVK require _VKELL");
     if (vkShape && (!aniso || j.name.find("CPU_FORCE")!=std::string::npos))
         return fail("_VKELL requires _ANISO and no CPU_FORCE");

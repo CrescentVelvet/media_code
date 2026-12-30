@@ -527,6 +527,21 @@ uint slot_index(uint id,uint slot) {
     return streaming() ? slot*kMaxGauss+id : id*kSlotsPerGauss+slot;
 }
 
+// The convex quadratic reaches its constrained minimum at the centre or
+// on one of the near edges of the pixel-centre rectangle. Retain borderline
+// cases, including the CUT corners whose Mahalanobis distance can exceed 2.25.
+bool tile_hits(ProjGpu p, int tx, int ty, float threshold) {
+    ivec2 origin = ivec2(tx,ty)*8;
+    vec2 lo = vec2(max(p.bbox.xz, origin)) + 0.5 - p.uvIa.xy;
+    vec2 hi = vec2(min(p.bbox.yw, origin+8)) - 0.5 - p.uvIa.xy;
+    vec2 nearest = clamp(vec2(0.0),lo,hi);
+    vec3 q = p.conic.xyz;
+    vec2 edge = clamp(-q.y * nearest.yx / q.xz, lo, hi);
+    vec2 a = vec2(nearest.x,edge.y), b = vec2(edge.x,nearest.y);
+    float d2 = min(dot(a,conic_apply(q,a)),dot(b,conic_apply(q,b)));
+    return !(d2 > threshold + 0.005);
+}
+
 void count_tiles(uint i,inout ProjGpu p,uint txCount,uint tyCount) {
     ivec4 bb = p.bbox;
     if (bb.y <= bb.x || bb.w <= bb.z) return;
@@ -539,6 +554,10 @@ void count_tiles(uint i,inout ProjGpu p,uint txCount,uint tyCount) {
     for (int ty = ty0; ty <= ty1; ++ty) {
         for (int tx = tx0; tx <= tx1; ++tx,++slot) {
             if (streaming() && !enabled(kAtomic)) gaussSlots[slot*kMaxGauss+i] = 0xFFFFFFFFu;
+            if (enabled(kCull) && !tile_hits(p,tx,ty,bound)) {
+                if (!streaming()) gaussSlots[i*kSlotsPerGauss+slot]=0xFFFFFFFFu;
+                continue;
+            }
             mask |= 1u << slot;
             atomicAdd(tileMeta[uint(ty) * txCount + uint(tx)], 1u);
         }
