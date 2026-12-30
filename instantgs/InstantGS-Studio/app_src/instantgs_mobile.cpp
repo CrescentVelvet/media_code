@@ -1768,9 +1768,30 @@ struct ViewProgress {
         donor=best;
         ++swaps;
     }
+    // Compare the same cameras once per two sweeps at 168. A single hard
+    // image cannot hold the entire run at half resolution.
+    std::vector<double> anchor, gains;
+    int switchStep=0;
+    bool plateau(int step,int total) {
+        std::vector<double> diff;
+        for(size_t i=0;i<level.size();++i) {
+            if(!level[i].visits) return false;
+            if(!anchor.empty()) diff.push_back(level[i].db-anchor[i]);
+        }
+        anchor.clear();
+        for(const auto &v:level) anchor.push_back(v.db);
+        if(diff.empty()) return false;
+        std::sort(diff.begin(),diff.end());
+        gains.push_back(diff[(diff.size()*3)/5]);
+        if(step*100<68*total || gains.size()<2 || std::max(gains.back(),gains[gains.size()-2])>.12) return false;
+        switchStep=step;
+        return true;
+    }
     std::string report() const {
         std::ostringstream s;
-        s<<",\"viewReassignments\":"<<swaps;
+        s<<",\"switchOnPlateau\":"<<switchStep<<",\"halfGainDb\":[";
+        for(size_t i=0;i<gains.size();++i) s<<(i?",":"")<<gains[i];
+        s<<"],\"viewReassignments\":"<<swaps;
         for(auto *counts:{&visits,&full}) {
             s<<(counts==&visits?",\"viewVisits\":[":",\"fullVisits\":[");
             for(size_t i=0;i<counts->size();++i)s<<(i?",":"")<<(*counts)[i];
@@ -2169,7 +2190,13 @@ void Execute(void *,void *ptr) {
     const int halfEndPct=knob("_H",99,late?80:pyramid||j.name.find("_COARSE")!=std::string::npos?60:10);
     if (quarterPct<0||halfEndPct<quarterPct||(quarterPct&&!pyramid&&!late)) return fail("Invalid pyramid schedule");
     const int quarterSteps=pairSteps*quarterPct/100;
-    const int lowSteps=std::max(2,pairSteps*halfEndPct/100);
+    const bool adaptiveScale=j.name.find("_ASCALE")!=std::string::npos;
+    int lowSteps=adaptiveScale?pairSteps*84/100:std::max(2,pairSteps*halfEndPct/100);
+    // GPU submissions stay homogeneous. The 336 phase takes 16..32% of
+    // the budget, with a single transition and the original density clock.
+    auto checkGain=[&](int sn) {
+        return adaptiveScale && sn>quarterSteps && sn<lowSteps && (sn-quarterSteps)%n==0;
+    };
     const bool polish=j.name.find("_POLISH")!=std::string::npos;
     const bool wash=j.name.find("_RESTART")!=std::string::npos;
     const bool refineColor=polish || j.name.find("_TINT")!=std::string::npos;
@@ -2180,7 +2207,7 @@ void Execute(void *,void *ptr) {
     if(std::min({fs,fxRate,fa,fr,rf})<0)return fail("Invalid refinement rates");
     const uint32_t tailRates=(uint32_t(fs)<<3)|(uint32_t(fa)<<9)|(uint32_t(fxRate)<<14)|
                              (uint32_t(lc)<<20)|(uint32_t(fr)<<26);
-    const int fineStart=rf?std::max(1,pairSteps*rf/100):lowSteps;
+    int fineStart=rf?std::max(1,pairSteps*rf/100):lowSteps;
     if((rf || tailRates!=rates || refineColor || fullSupport || wash) && (!vkShape||!mergeVk||!gpuDensity))
         return fail("Refinement requires GPUD and MERGE");
     auto restartAt=[&](int sn) {return wash && sn==fineStart;};
@@ -2267,7 +2294,9 @@ void Execute(void *,void *ptr) {
     // For a timed run we cannot predict the last visit. Overwrite its small
     // summary on each full-resolution visit, retaining only completed calls.
     const bool adaptiveViews=j.name.find("_AVIEW")!=std::string::npos;
-    const bool feedback=adaptiveViews;
+    const bool feedback=adaptiveViews || adaptiveScale;
+    if(adaptiveScale && (quarterPct!=50 || halfEndPct!=80 || rf || wash || pairSteps<12*n))
+        return fail("ASCALE needs the default LATE schedule and at least 12 steps per camera");
     if(feedback && (!gpuDensity || solo || timed || !late || phased || crop || !imQuality || pairSteps<8*n))
         return fail("Adaptive training requires full-frame LATE IM01 GPU pairs and at least 8 steps per camera");
     ViewProgress progress(n);
@@ -2545,7 +2574,7 @@ void Execute(void *,void *ptr) {
             for (; segEnd<pairSteps; ++segEnd) {
                 int sn=segEnd+1;
                 if (segEnd-step+1>=limit || densifyAt(sn) || structureAt(sn) || pruneAt(sn) || resetAt(sn) ||
-                    sn==quarterSteps || sn==lowSteps || sn==pairSteps || restartAt(sn)) break;
+                    sn==quarterSteps || sn==lowSteps || sn==pairSteps || restartAt(sn) || checkGain(sn)) break;
             }
             double tPack=MonoNowMs();
             if (!resume) {
@@ -2676,6 +2705,9 @@ void Execute(void *,void *ptr) {
                     if (high) { if (firstFullMse==0) firstFullMse=pairMse; lastFullMse=pairMse; }
                 }
                 int sn=segEnd+1;
+                if(checkGain(sn) && progress.plateau(sn,pairSteps)) {
+                    lowSteps=fineStart=sn;
+                }
                 bool d=densifyAt(sn), s=structureAt(sn), p=pruneAt(sn), r=resetAt(sn);
                 const bool finish=timed && MonoNowMs()-budgetStart>=stopMs;
                 if (finish) { d=s=r=false; p=!fixedPool; }
