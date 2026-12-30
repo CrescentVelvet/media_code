@@ -1366,6 +1366,7 @@ void backward() {
 #undef IGS_LOSS
 #if defined(K_BACKWARD_STREAM)
 #ifndef K_BACKWARD_MASK
+        if (enabled(kSparse) && !subgroupAny(contributes)) continue;
 #endif
         ++writes;
 #ifndef K_BACKWARD_ATOM

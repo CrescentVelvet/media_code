@@ -219,7 +219,7 @@ public:
     void SetStream(bool early, bool sparse, bool telemetry=false,bool warp=false,bool block=false,uint32_t cache=0) {
         block_backward_=block&&early;
         cache_mode_=early?cache:0;
-        stream_flags_ = uint32_t(early)*64u | 0u | uint32_t(telemetry)*256u |
+        stream_flags_ = uint32_t(early)*64u | uint32_t(sparse)*128u | uint32_t(telemetry)*256u |
             uint32_t(warp && (early||sparse))*512u | uint32_t(block_backward_)*1024u;
     }
     bool StreamSupported() const {
