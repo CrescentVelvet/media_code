@@ -1,0 +1,17 @@
+diff --git a/entry/src/main/cpp/instantgs_mobile.cpp b/entry/src/main/cpp/instantgs_mobile.cpp
+--- a/entry/src/main/cpp/instantgs_mobile.cpp
++++ b/entry/src/main/cpp/instantgs_mobile.cpp
+@@ -1255,3 +1255,4 @@
+                 const PParam &cp=cpuCheck.params[i];
+-                const IgsPParamGpu &gp=gpp[i];
++                const IgsPParamGpu empty{};
++                const IgsPParamGpu &gp=gpp[i].flags[1]==one.token ? gpp[i] : empty;
+                 auto ad=[](double x,double y){return std::abs(x-y);};
+diff --git a/vk_igs/igs_train.comp b/vk_igs/igs_train.comp
+--- a/vk_igs/igs_train.comp
++++ b/vk_igs/igs_train.comp
+@@ -570,3 +570,3 @@
+     float score = abs(gu) + abs(gv);
+-    local.misc = vec4(gu, ga, score, maxSigma);
++    local.misc = vec4(gs, ga, score, maxSigma);
+     local.flags = uvec4(1u, pc.u3, 0u, 0u);

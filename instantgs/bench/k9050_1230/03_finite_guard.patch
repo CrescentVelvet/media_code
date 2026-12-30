@@ -1,0 +1,92 @@
+diff --git a/vk_igs/igs_train.comp b/vk_igs/igs_train.comp
+--- a/vk_igs/igs_train.comp
++++ b/vk_igs/igs_train.comp
+@@ -131,3 +131,3 @@
+         tileMeta[kTilesMetaTotal] = 0u;
+-        tileMeta[kTilesMetaOverflow] = 0u;
++        // RunSegment clears overflow once. Preserve all earlier views in this segment.
+     }
+@@ -138,9 +138,7 @@
+     if (i >= pc.u0) return;
+-    GaussGpu g = gauss[i];
+     proj[i].geo = vec4(0.0);
+-    g.flags.w = 0u;
+-    gauss[i] = g;
++    gauss[i].flags.w = 0u;
+
+     TrainViewGpu v = views[pc.u1];
+-    vec3 p = g.pSigma.xyz;
++    vec3 p = gauss[i].pSigma.xyz;
+     vec3 d = p - v.eye.xyz;
+@@ -156,6 +154,6 @@
+     float vv = fy * c.y / c.z + cy;
+-    float alpha = g.colorAlpha.w;
++    float alpha = gauss[i].colorAlpha.w;
+     float alpha_scale = radius_factor(alpha);
+     if (alpha_scale <= 0.0) return;
+-    float s = g.pSigma.w * fx / c.z;
++    float s = gauss[i].pSigma.w * fx / c.z;
+     float var = s * s + 0.3;
+@@ -170,6 +168,6 @@
+     vec3 b = vec3(-dir.y, dir.z, -dir.x);
+-    float shR = dot(g.sh[0].xyz, b);
+-    float shG = dot(g.sh[1].xyz, b);
+-    float shB = dot(g.sh[2].xyz, b);
+-    vec3 col = clamp(g.colorAlpha.xyz + vec3(shR, shG, shB) * kShC1, vec3(0.0), vec3(1.0));
++    float shR = dot(gauss[i].sh[0].xyz, b);
++    float shG = dot(gauss[i].sh[1].xyz, b);
++    float shB = dot(gauss[i].sh[2].xyz, b);
++    vec3 col = clamp(gauss[i].colorAlpha.xyz + vec3(shR, shG, shB) * kShC1, vec3(0.0), vec3(1.0));
+
+@@ -261,3 +259,3 @@
+     if (count > kSortMax) {
+-        if (tid == 0u) tileMeta[kTilesMetaOverflow] = tileMeta[kTilesMetaOverflow] | 4u;
++        if (tid == 0u) atomicOr(tileMeta[kTilesMetaOverflow], 4u);
+         return;
+@@ -644,8 +642,16 @@
+     float invCorr2 = 1.0 / g.corr.y;
+-    float upd[18];
+-    for (int k = 0; k < 17; ++k) {
+-        g.m[k] = 0.6 * g.m[k] + 0.4 * grad[k];
+-        g.v[k] = 0.9985 * g.v[k] + 0.0015 * grad[k] * grad[k];
+-        upd[k] = pc.f0 * (g.m[k] * invCorr1) / (sqrt(g.v[k] * invCorr2) + 1e-8);
+-    }
++    // Keep all 17 active channels explicit, including the final B SH coefficient.
++    float upd[17];
++#define IGS_ADAM(K) { \
++        float mk = 0.6 * g.m[K] + 0.4 * grad[K]; \
++        float vk = 0.9985 * g.v[K] + 0.0015 * grad[K] * grad[K]; \
++        g.m[K] = mk; g.v[K] = vk; \
++        upd[K] = pc.f0 * (mk * invCorr1) / (sqrt(vk * invCorr2) + 1e-8); \
++    }
++    IGS_ADAM(0) IGS_ADAM(1) IGS_ADAM(2) IGS_ADAM(3)
++    IGS_ADAM(4) IGS_ADAM(5) IGS_ADAM(6) IGS_ADAM(7)
++    IGS_ADAM(8) IGS_ADAM(9) IGS_ADAM(10) IGS_ADAM(11)
++    IGS_ADAM(12) IGS_ADAM(13) IGS_ADAM(14) IGS_ADAM(15)
++    IGS_ADAM(16)
++#undef IGS_ADAM
+     float dpStep = pc.f1 * 0.00043;
+diff --git a/entry/src/main/cpp/instantgs_mobile.cpp b/entry/src/main/cpp/instantgs_mobile.cpp
+--- a/entry/src/main/cpp/instantgs_mobile.cpp
++++ b/entry/src/main/cpp/instantgs_mobile.cpp
+@@ -1125,3 +1125,15 @@
+                 model.gs.resize(outG.size());
+-                for (size_t i=0;i<outG.size();++i) model.gs[i]=FromGpu(outG[i]);
++                for (size_t i=0;i<outG.size();++i) {
++                    const auto &g=outG[i];
++                    if (fixed) {
++                        for (int c=0;c<3;++c) for (int h=0;h<3;++h)
++                            if (!std::isfinite(g.sh[c][h])) return fail("Nonfinite SH at step "+std::to_string(segEnd+1)
++                                +" id "+std::to_string(i)+" channel "+std::to_string(3*c+h));
++                        for (int k=0;k<17;++k)
++                            if (!std::isfinite(g.m[k]) || !(g.v[k]>=0.f) || !std::isfinite(g.v[k]))
++                                return fail("Invalid Adam at step "+std::to_string(segEnd+1)
++                                    +" id "+std::to_string(i)+" channel "+std::to_string(k));
++                    }
++                    model.gs[i]=FromGpu(g);
++                }
+                 int sn=segEnd+1;
+@@ -1168,2 +1180,3 @@
+     const double evalMse=evalSum/std::max(1,n);
++    if (!std::isfinite(evalMse) || evalMse<0) return fail("Invalid evalMse");
+     const double evalPsnr=evalMse>1e-12? -10.0*std::log10(evalMse):99.0;

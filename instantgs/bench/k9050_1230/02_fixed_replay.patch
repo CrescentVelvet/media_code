@@ -1,0 +1,89 @@
+diff --git a/entry/src/main/cpp/instantgs_mobile.cpp b/entry/src/main/cpp/instantgs_mobile.cpp
+--- a/entry/src/main/cpp/instantgs_mobile.cpp
++++ b/entry/src/main/cpp/instantgs_mobile.cpp
+@@ -937,3 +937,19 @@
+     Input input;
+-    {
++    const bool fixed=j.name.find("_FIXED_FULLRES_SEG2")!=std::string::npos;
++    if (fixed) {
++        std::unique_ptr<FILE,decltype(&std::fclose)> fp(std::fopen((j.work+"/igs_mobile_input.bin").c_str(),"rb"),std::fclose);
++        auto read=[&](void *p,size_t n){return fp && std::fread(p,1,n,fp.get())==n;};
++        char magic[8]; int32_t dims[3];
++        if (!read(magic,8) || std::memcmp(magic,"IGSINP01",8) || !read(dims,sizeof(dims)) ||
++            dims[0]!=30 || dims[1]!=900 || dims[2]!=Side) return fail("Invalid fixed capture");
++        input.cameras.resize(dims[0]); input.rgb.resize(dims[0]); input.landmarks.resize(dims[1]);
++        for (auto &c:input.cameras)
++            if (!read(c.c2w,64) || !read(c.K,36) || !read(&c.width,4) || !read(&c.height,4)) return fail("Camera EOF");
++        for (auto &rgb:input.rgb) {
++            rgb.resize(Side*Side*3);
++            if (!read(rgb.data(),rgb.size())) return fail("RGB EOF");
++        }
++        for (auto &p:input.landmarks) if (!read(p.data(),12)) return fail("Landmark EOF");
++        if (std::fgetc(fp.get())!=EOF || std::ferror(fp.get())) return fail("Invalid input length");
++    } else {
+         std::lock_guard<std::mutex> lock(inputMutex);
+@@ -975,2 +991,5 @@
+     const int pairSteps=ParsePairSteps(j.name);
++    const int lowSteps=fixed ? 0 : std::max(2,pairSteps/10);
++    int gpuSteps=0;
++    double peakMs=0;
+     const int densifyStart=std::max(5,pairSteps/10);
+@@ -1080,3 +1099,3 @@
+                 d.token=uint32_t(k+1);
+-                d.high=k>=std::max(2,pairSteps/10);
++                d.high=k>=lowSteps;
+                 d.decay=1.f-.85f*float(k+1)/std::max(1,pairSteps);
+@@ -1090,2 +1109,4 @@
+             vkSegGpuMs+=tm.gpuMs; vkSegReadbackMs+=tm.readbackMs;
++            peakMs=std::max(peakMs,tm.gpuMs);
++            if (fixed && tm.gpuMs>=2000) return fail("Exceeded segment budget");
+             vkTrainOverflow=ov;
+@@ -1095,2 +1116,3 @@
+                 vkTrainUsed=true;
++                gpuSteps+=int(seg.size());
+                 for (int k=step;k<=segEnd;++k) {
+@@ -1099,3 +1121,3 @@
+                     if (!std::isfinite(pairMse)) return fail("优化数值异常");
+-                    bool high=k>=std::max(2,pairSteps/10);
++                    bool high=k>=lowSteps;
+                     if (high) { if (firstFullMse==0) firstFullMse=pairMse; lastFullMse=pairMse; }
+@@ -1122,3 +1144,3 @@
+         int ia=plan[step].ia, ib=plan[step].ib;
+-        bool high=step>=std::max(2,pairSteps/10);
++        bool high=step>=lowSteps;
+         float decay=1.f-.85f*float(step+1)/std::max(1,pairSteps);
+@@ -1327,2 +1349,3 @@
+      <<"\",\"numPosedViews\":"<<n<<",\"landmarks\":"<<points.size()<<",\"numSplats\":"<<splats.size()
++     <<",\"lowSteps\":"<<lowSteps<<",\"vkSteps\":"<<gpuSteps<<",\"vkPeakSubmitMs\":"<<peakMs
+      <<",\"steps\":"<<pairSteps<<",\"viewPasses\":"<<pairSteps*2
+diff --git a/entry/src/main/ets/pages/Index.ets b/entry/src/main/ets/pages/Index.ets
+--- a/entry/src/main/ets/pages/Index.ets
++++ b/entry/src/main/ets/pages/Index.ets
+@@ -1580,2 +1580,27 @@
+         });
++      } else if (target === 'IGS_FIXED_CPU' || target === 'IGS_FIXED_GPU') {
++        if (!/^onestop_[0-9]+$/.test(inputs)) {
++          throw new Error('Invalid capture ID');
++        }
++        const pairs = AppStorage.get<number>('autoIgsPairs') ?? 0;
++        if (pairs !== 100 && pairs !== 250 && pairs !== 1000) {
++          throw new Error('Use 100, 250 or 1000 pairs');
++        }
++        const scene = this.filesDir + '/scenes/igs_' + Date.now();
++        FrontendService.ensureDir(scene);
++        const label = 'QP' + pairs + '_FIXED_FULLRES_SEG2' + (target === 'IGS_FIXED_CPU' ? '_CPU_FORCE' : '');
++        const start = Date.now();
++        const result = await benchNapi.runInstantGS(this.filesDir + '/work_tmp/' + inputs, scene, label);
++        const end = Date.now();
++        this.appendLog('[IGS_RESULT] ' + result);
++        const parsed = JSON.parse(result) as Record<string, Object>;
++        if (parsed.ok === true) {
++          const loaded = await benchNapi.viewerLoadScene(parsed.plyPath as string, parsed.camPath as string, 0);
++          this.appendLog('[IGS_WALL] recon=' + (end-start) + ' total=' + (Date.now()-start) + ' viewer=' + loaded);
++          this.scenes = SceneStore.listScenes(this.filesDir);
++          this.activeScenePlyPath = parsed.plyPath as string;
++          this.activeSceneCamPath = parsed.camPath as string;
++          this.activeSceneName = label;
++          this.activeTab = 2;
++        }
+       } else if (target === 'INSTANTGS_REPLAY') {
