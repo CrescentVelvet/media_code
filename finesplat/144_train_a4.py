@@ -1197,6 +1197,7 @@ def preflight_all(model, ref_a4, dataset: A4WindowDataset, cfg, base_state: dict
     # 所有可训练组都应有信号；新增项组合应对位置/尺度/旋转/透明度均有梯度。
     if any(v <= 0 or not math.isfinite(v) for v in synced_norms.values()):
         fail(f"preflight 训练组梯度异常: {synced_norms}")
+    log("🔍 preflight 全权重梯度: " + " ".join(f"{k}={v:.3e}" for k, v in synced_norms.items()))
     if rank < 2:
         fields_diag = (diag or {}).get("combined_geometry_fields", {})
         for k in ("xyz", "scale", "rotation", "opacity"):
@@ -1209,7 +1210,9 @@ def preflight_all(model, ref_a4, dataset: A4WindowDataset, cfg, base_state: dict
     before = {n: p.detach().clone() for n, p in a4.trainable_named_params(model).items()}
     g, cams, _ = _forward_sample(model, batch, amp=False)
     terms_step = a4.geometry_loss_terms(model, g, cams, batch, coefficients=calibration["coefficients"], step=1)
-    lr = a4.lr_factor(1) * a4.LR_PEAK_DEFAULT
+    # step-1 warmup lr=5e-9 时 AdamW 单步更新（≈lr）会被 fp32 舍入吃掉：decoder_ln 是
+    # LayerNorm 权重 1.0（ULP 1.19e-7），5e-9 不足 0.05 ULP。诊断步用 peak lr（不写 resume）。
+    lr = a4.LR_PEAK_DEFAULT
     _set_lrs(opt, lr)
     terms_step["total"].backward()
     _sync_grads(model, world)
@@ -1217,6 +1220,7 @@ def preflight_all(model, ref_a4, dataset: A4WindowDataset, cfg, base_state: dict
     opt.step()
     a4.update_ema(ema, model, a4.EMA_DECAY_DEFAULT)
     upd = _update_stats(before, model)
+    log("🔍 preflight 1-step 更新: " + " ".join(f"{k}={v['l2']:.2e}" for k, v in upd.items()))
     if any(v["l2"] <= 0 or not math.isfinite(v["l2"]) for v in upd.values()):
         fail(f"preflight 后段更新量异常: {upd}")
     post_frozen = a4.verify_frozen_state(model, base_state, initial_buffers)
