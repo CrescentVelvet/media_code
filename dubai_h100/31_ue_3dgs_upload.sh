@@ -63,6 +63,7 @@ while :; do
     for f in "${files[@]}"; do
         idx=$((idx + 1))
         base=$(basename "$f")
+        [ -f "$f" ] || { log "❌ 源文件不见了：$f（移动盘/U 盘断开了？）"; exit 2; }
         lsize=$(stat -c %s "$f")
         if [ "$lsize" -lt 1024 ]; then
             log "[$idx/$total] ⏭️ 跳过空包 $base（${lsize} B）"
@@ -91,6 +92,7 @@ while :; do
         retry=0; backoff=15; last="$cur"; t1=$(date +%s)
         ok=0
         while :; do
+            [ -f "$f" ] || { log "❌ 源文件在传输中断开：$f；已保留 $part，接回盘后重跑续传"; exit 2; }
             if [ "$cur" = "$lsize" ]; then ok=1; break; fi
             pct=$(awk -v a="$cur" -v b="$lsize" 'BEGIN{printf "%.1f", a*100.0/b}')
             log "[$idx/$total] ⬆️ $base：$((cur / 1048576))/$((lsize / 1048576)) MiB（${pct}%）"

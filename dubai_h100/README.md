@@ -462,11 +462,14 @@ Start-Process wsl.exe -ArgumentList @('-e','bash','/mnt/c/code/media_code/dubai_
   -RedirectStandardError 'C:\code\media_code\dubai_h100\logs\ue_3dgs_upload.err.log'
 
 # 看进度（本机日志）
-Get-Content C:\code\media_code\dubai_h100\logs\ue_3dgs_upload.out.log -Tail 20
+Get-Content C:\code\media_code\dubai_h100\logs\ue_3dgs_upload.out.log -Tail 20 -Encoding UTF8
 # 看远端 .part 增长
 wsl -e bash -lc 'ssh hq_h100 "ls -lh /share_data/hq-gsced-sc/hq_gsced_sc_qm54ret4/datasets/ue_3dgs_render_002/parts | tail"'
 ```
 
+> ⚠️ 日志是 UTF-8 无 BOM：Windows PowerShell 5.1 的 `Get-Content` 默认按 ANSI/GBK 读会显示乱码，加 `-Encoding UTF8`（或用 PowerShell 7 / VSCode 打开）即可；不是日志/数据坏了。
+> 源目录是移动盘 `F:\UE_3DGS_Render_002`：若该盘断开/盘符变了，脚本会在下一文件报「源文件不见了」并退出，已传的 `*.part` 保留；把盘接回（或改 `UE_SRC=<新路径>`）重跑即可续传。
+>
 断线或关机后重跑同一条 `wsl -e bash .../31_ue_3dgs_upload.sh` 会自动从 `.part` 续传；全部完成后远端出现
 `ue_3dgs_render_002/_UPLOAD_DONE`。数据为 1,636 case / 314,771 帧、2048² OPENCV、depth PNG 8-bit RGB（24-bit 打包）；
 之后要训练可复用 `23i` / `14_ue_convert.sh`，但注意本批只有 33,885 帧带 `masks`（其余 `mask_path` 为空）。
