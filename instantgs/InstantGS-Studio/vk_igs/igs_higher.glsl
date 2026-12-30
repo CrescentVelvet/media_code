@@ -1,7 +1,12 @@
 // Optional FP32 SH2/3. 22 x vec4 is the base GaussGpu, followed by
 // contiguous RGB planes for each triplet (coefficient, Adam m, Adam v).
 uint shIndex(uint i,uint k) { return (22u+3u*k)*kMaxGauss+i; }
+#ifdef K_HIRED_B
+// The host selects this variant only after activation of the last SH band.
+uint shCount() {return 12u;}
+#else
 uint shCount() {return (pc.options>>24u)&15u;}
+#endif
 
 #ifdef K_SH_APPLY
 void moveHigher(uint i,uint dst,bool born) {
