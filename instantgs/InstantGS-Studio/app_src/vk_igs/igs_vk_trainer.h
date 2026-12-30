@@ -227,6 +227,34 @@ public:
                (subgroup_ops_ & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT);
     }
     uint32_t ResidentCount() const { return resident_count_; }
+    // For validation after a completed segment. Retain the resident data
+    // for the subsequent density pass. Does not transfer the full model.
+    bool InspectResidentSH(std::vector<IgsGaussGpu>* snapshot=nullptr) {
+        if (!ready_ || !resident_count_ || !higher_ || !InvalidateWhole(bufs_[B_GAUSS])) return false;
+        if(snapshot) {
+            snapshot->resize(resident_count_);
+            DownloadGauss(*snapshot);
+        }
+        return true;
+    }
+    bool UploadState(const std::vector<IgsGaussGpu>& in, std::string& err) {
+        if (!ready_ || resident_count_ || in.empty() || in.size()>kTrainMaxGauss) {
+            err="Invalid initial model"; return false;
+        }
+        UploadGauss(in);
+        if (!FlushWhole(bufs_[B_GAUSS])) { err="Initial model flush failed"; return false; }
+        resident_count_=uint32_t(in.size());
+        return true;
+    }
+    bool ReadState(std::vector<IgsGaussGpu>& out, std::string& err) {
+        if (!ready_ || !resident_count_ || !InvalidateWhole(bufs_[B_GAUSS])) {
+            err="No readable resident state"; return false;
+        }
+        out.resize(resident_count_);
+        DownloadGauss(out);
+        resident_count_=0;
+        return true;
+    }
     uint32_t StreamCount(unsigned stat) const {
         return stat<3u ? static_cast<const uint32_t*>(bufs_[B_TILE_META].mapped)[kMetaOverflow+2u+stat] : 0;
     }

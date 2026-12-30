@@ -2046,7 +2046,7 @@ void Execute(void *,void *ptr) {
     std::vector<IgsGaussGpu> inG,outG;
     while (step<pairSteps) {
         if (cancelled.load()) return fail("已取消");
-        bool resume=false;
+        bool resume=residentVk && vkTrainer && vkTrainer->ResidentCount()!=0;
         int liveNow=resume?int(vkTrainer->ResidentCount()):int(model.gs.size());
         peakLive=std::max(peakLive,liveNow);
         if (vkTrainer && vkTrainInitOk) {
@@ -2151,6 +2151,7 @@ void Execute(void *,void *ptr) {
                 const bool event=d || p || r || s || restart;
                 if (!residentVk || finish || sn==pairSteps || (!gpuDensity && event)) {
                     double tUnpack=MonoNowMs();
+                    if (residentVk && !vkTrainer->ReadState(outG,segErr)) return fail(segErr);
                     ++stateDownloads; stateOutBytes+=outG.size()*sizeof(IgsGaussGpu);
                     model.gs.resize(outG.size());
                     if (rotate) model.rotations.resize(outG.size());
