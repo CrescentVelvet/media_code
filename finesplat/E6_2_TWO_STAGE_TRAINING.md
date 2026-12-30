@@ -21,7 +21,7 @@ E8-1-A1 50K（共同起点，768² / p8 / gpp16）
 │   ├── E6-2-B3  几何严格冻结，只训颜色，12K 完成，选 10K
 │   ├── E6-2-A7  清零颜色，SH0 → SH1，局部随机背景，无显式 α 损失，首审待修复，未训练
 │   └── E6-2-A5  从 A2 暖启动，60K 及最终快评完成，优先比较 50K / 60K
-│       ├── E6-2-A6  A5 60K EMA 暖启动，Wild 911、HS 75 和 ScanNet++ 位姿仍阻断（未训练）
+│       ├── E6-2-A6  A5 60K EMA 暖启动，按合格样本训练，预检通过后到 5K 停评
 │       └── A5 +20K   原配方条件备选，无需先于 A6 进行
 └── E6-2-A4 60K  固定 S1/S2，五源深度，只训 S3（含输入适配）、DPT 和几何头，待实现
 ```
@@ -39,9 +39,9 @@ E8-1-A1 50K（共同起点，768² / p8 / gpp16）
   - **SH0**　复审放行后先对拍和独立 8 卡 200 步预检，从 A2 重新起算 1K 只训 DC，32 窗三项标定后联合训练。每 5K 同窗评测，最早 15K 同时核两个 5K 间隔、10K 累计趋势、A5 与历史合格 SH0。按[五种结果](E6_2_A7_PROGRESSIVE_SH.md#a7-sh0-gate)分流，40K 停下复盘。
   - **SH1**　仅 `READY_FOR_SH1` 加人工确认可进入[切换验收](E6_2_A7_PROGRESSIVE_SH.md#a7-sh1-gate)。模型与 EMA 分别验 T0–T2 无损、T3 首步漂移和中断恢复。通过后才到 +2K，再分段至最多 +20K。与 A5、最佳 SH0 同窗比较，留出或几何退化则回退。
 - **[A6](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md)**（2026-12-30）[第四轮本地修复](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-round4-fix)已处理 [P0-H/I 对拍](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-parity-round4)及 P0-F/B、P1-A/C/G/J/H：`159` 35/35 项、`161` 自检、`156` 163-key 同构均通过，真实双进程 Gloo 证明异常步不推进训练状态，标定生成/消费与全量评测/掩码审计回归通过。**仍未训练**，[H100 启动复核](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-h100-review)中 gsplat 和 VGG 通过，[启动问题修复](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-launch-fix)已通过本地回归，[七源实审](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-real-audit)有 85 个训练候选被拒，HS 固定窗只有 71/75 例两类均有有效 GT，ScanNet++ 原始位姿存在异常跳变。待数据和几何复核后再进 GPU 专项。[数据修复](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-integrity)后，原 85 例中 24 例有恢复依据，至少 61 例缺合格来源。已选 A5 60K EMA，四系数待标定。按 [case25 和 34 例复盘](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-case25) 保留六项联合改动。10 输入 + 5 新视角分组监督、GT 可见性、可靠表面 α 0.98、局部随机背景、DL 新视角停止梯度 α 加权和真实域配比调整，单次前向，不改网络，不拆消融。
-  - **[七源配方](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-data)** 按 Hypersim / UE / G-Objaverse / BlendedMVS / WildRGB-D / ScanNet++ / DL3DV = **15 / 20 / 10 / 5 / 5 / 10 / 35%**。六个深度源合计 65%。独立 A6 manifest，Wild 三类 911/30，ScanNet++ 856/50，先试跨度 20–40。UE 373 训练，A5 已见的 9 例只作回归，34 例最终验收。
+  - **[七源配方](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-data)** 按 Hypersim / UE / G-Objaverse / BlendedMVS / WildRGB-D / ScanNet++ / DL3DV = **15 / 20 / 10 / 5 / 5 / 10 / 35%**。六个深度源合计 65%。独立 A6 manifest，[合格样本口径](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-available)预计 Wild 三类 853/30，ScanNet++ 851/50，跨度 20–40。UE 预计 372 训练，A5 已见的 9 例只作回归，34 例最终验收。
   - **[第四轮修复结果](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-round4-fix)**　`159` 用真实加载链绑定共享 A4 并统一 ED/α 维度，CPU 替身主流程 `parity`/`all` 正例与六类负例通过；`158` 把跨 rank 坏步归约提前到全部更新之前；`161→13b` 完成七源 RGB/六源几何、170 项零注入、真实 32 窗重试链与独立门禁重算；`160` 通过 HS 75、Wild 30、DL 24、ScanNet++ 50×2、UE 9/3 与 34/5、Hisi 1–34 全量门禁及墙地私有掩码/审计入口回归。原 P1-D 由 P0-H/I 联合验收。
-  - **下一阶段**　先补齐合格原始数据和可信位姿，重跑七源审计、固定 75 例掩码检查和 UE 锁窗开发评测。补充视角只作诊断。显式核对 `A6_INIT` 与 `A6_HS_MASK_INDEX`；随后 GPU 探针和 VGG、0 步对拍、32 窗真实标定通过后锁四系数、等效 3K 双向双组梯度和小规模配对评测 → 独立 200 步预检 → 从 A5 EMA 启动 `short` 到 5K → 完整评测达标才 `resume` 到同一 20K 周期终点。保留每 2K 及 5K、15K 完整 checkpoint，不直接开 formal。
+  - **下一阶段**　隔离无有效窗口、未列入官方训练划分或异常位姿的场景，重跑七源审计。HS 整体 75 例，墙地按已核实有效分母。ScanNet++ 同时报 49 和 50 例。补充视角只作诊断。显式核对 `A6_INIT` 与 `A6_HS_MASK_INDEX`；随后 GPU 探针和 VGG、0 步对拍、32 窗真实标定通过后锁四系数、等效 3K 双向双组梯度和小规模配对评测 → 独立 200 步预检 → 从 A5 EMA 启动 `short` 到 5K → 完整评测达标才 `resume` 到同一 20K 周期终点。保留每 2K 及 5K、15K 完整 checkpoint，不直接开 formal。
 - **A4 判断顺序**。对 E8 核验原始权重、EMA、独立重载后的冻结参数和 S1/S2 特征，同时确认后段有更新。人脸几何对照 A2 60K，联查共同覆盖 MAE、前方可见贡献、覆盖和含空洞坏点率。真实域对照 E8 50K，分别看 S3/DPT 漂移、几何和原生及交换颜色后的画质。A3、A4 与 E6-5-2 各自独立。
 
 ### E6-5 双前向路线（直接推进 E6-5-3）

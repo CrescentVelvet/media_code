@@ -3844,6 +3844,20 @@ def test_eval_round3_plans() -> dict[str, Any]:
         assert rc == 2 and sm["status"] != "ok"
         d = sm["domains"]["scannetpp"]
         assert d["accounting"]["n_common_paired"] == 100 and d["plan"]["pose_review"]
+        broken["scene_name"] = "d755b3d9d8"
+        q.write_text(json.dumps(broken))
+        prep = importlib.import_module("157_prepare_a6_data")
+        available = dict(scan_man, integrity_policy=prep.AVAILABLE, scan_diagnostic=[str(q)],
+                         scan_sha256={str(q):prep.sha(q)}, experiment="E6-2-A6")
+        available["integrity_sha256"] = prep.digest(available)
+        rc, sm = run_eval("scan_dual", available, "scannetpp")
+        d = sm["domains"]["scannetpp"]
+        assert rc == 0 and d["accounting"]["n_common_paired"] == 100
+        assert d["clean_49"]["paired"]["a6-a5"]["n_common"] == 98
+        assert d["clean_49"]["by_window"]["long"]["a5"]["tgt_depth_mae_m"] is not None
+        broken["scene_name"] = "unexpected"
+        q.write_text(json.dumps(broken))
+        assert run_eval("scan_changed", available, "scannetpp")[0] == 2
         q.write_text(original)
         # 1/49/limit/duplicate/leak cannot masquerade as full 100-unit acceptance.
         for tag, paths, limit in (("scan_one", scan_val[:1], 0),
@@ -4070,6 +4084,32 @@ def test_eval_full_scope_round4() -> dict[str, Any]:
         assert r == 0 and s0["status"] == "ok", (r, s0["issues"])
         assert s0["domains"]["hypersim"]["planned"] == 75
         assert s0["domains"]["hypersim"]["scope"] == "full"
+        # A6 available data: keep all 75 pairs, omit exactly the unavailable
+        # region metrics, and reject a model failure on an eligible region.
+        prep = importlib.import_module("157_prepare_a6_data")
+        avail = dict(manifest, integrity_policy=prep.AVAILABLE, experiment="E6-2-A6")
+        avail["integrity_sha256"] = prep.digest(avail)
+        gt = [dict(scene=p, target_indices=list(range(10)), wall={"complete":i>=3},
+                   floor={"complete":i>=4}) for i,p in enumerate(hs_val)]
+        def available_row(model, label, path, cfg, dev, seed):
+            rec = json.loads(json.dumps(fake_hs(model,label,path,cfg,dev,seed)))
+            item = gt[hs_val.index(str(path))]
+            rec["target_indices"] = item["target_indices"]
+            for region in ("wall","floor"):
+                if not item[region]["complete"]:
+                    rec["depth_region_masks"][region] = dict(status="no_valid_pixels",pixels=0)
+            return rec
+        from unittest.mock import patch
+        with patch.object(E,"audit_region_masks",return_value=dict(available_eligible=True,
+                          scenes=gt,planned_by_metric=E.hs_denominators(gt))), \
+                patch.object(E,"evaluate_hypersim_a6",side_effect=available_row):
+            rc, sm = run_eval("hs_available", avail, "hypersim")
+            domain = sm["domains"]["hypersim"]
+            assert rc == 0 and domain["accounting"]["n_common_paired"] == 75, sm["issues"]
+            assert domain["metric_coverage"]["a6"]["wall_mae_m"]["n_finite"] == 72
+            assert domain["metric_coverage"]["a5"]["floor_mae_m"]["n_finite"] == 71
+            with patch.dict(hs_nested["depth_region_masks"]["wall"],mae_m=None):
+                assert run_eval("hs_model_bad", avail, "hypersim")[0] == 2
         assert s0["domains"]["hypersim"]["accounting"]["n_common_paired"] == 75
         for tag, paths, lim in (("hs_74", hs_val[:74], 0),
                                 ("hs_limit", hs_val, 1)):

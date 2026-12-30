@@ -199,6 +199,40 @@ class LaunchTests(unittest.TestCase):
             (out / Path(scenes[0]).stem / "floor/frame.0000.png").write_bytes(b"corrupt")
             self.assertEqual(ev.main(), 2)
 
+    def test_available_hs(self):
+        rows = []
+        for j in range(75):
+            sid = (["ai_003_010__cam_00","ai_003_010__cam_01","ai_016_001__cam_01",
+                    "ai_038_009__cam_01"]+[f"s{i}" for i in range(71)])[j]
+            row = dict(scene=sid+".json",target_indices=list(range(10)))
+            for region in ("wall","floor"):
+                present = j >= (3 if region=="wall" else 4)
+                row[region] = dict(complete=present, reason=None if present else
+                                   ("empty_sequence" if j<3 else "no_fixed_label"))
+            rows.append(row)
+        self.assertTrue(ev.available_hs(rows))
+        outcomes = []
+        for row in rows:
+            rec = dict(target_indices=list(range(10)))
+            for region in ("wall","floor"):
+                present = row[region]["complete"]
+                rec[region+"_status"] = "ok" if present else "no_valid_pixels"
+                rec[region+"_pixels"] = int(present)
+            rec.update({k:1.0 for k in ev.HYPER_METRICS})
+            ev.apply_hs_support(rec,row)
+            outcomes.append(rec)
+        planned = ev.hs_denominators(rows)
+        self.assertEqual((planned["wall_mae_m"],planned["floor_mae_m"],planned["self_psnr"]),(72,71,75))
+        self.assertIsNone(outcomes[0]["floor_contrib_frac"])
+        self.assertTrue(all(v["complete"] for v in ev._metric_coverage(
+            outcomes, ev.HYPER_METRICS,75,"test",planned).values()))
+        outcomes[-1]["wall_mae_m"] = None
+        self.assertFalse(ev._metric_coverage(outcomes,["wall_mae_m"],75,"test",planned)["wall_mae_m"]["complete"])
+        rows[0]["wall"]["reason"] = "missing_or_invalid"
+        self.assertFalse(ev.available_hs(rows))
+        with self.assertRaises(ValueError):
+            ev.apply_hs_support(outcomes[0],rows[-1])
+
     def test_ue_cli_lock(self):
         scenes = []
         for j in range(9):

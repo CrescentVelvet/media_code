@@ -112,6 +112,47 @@ class Integrity(unittest.TestCase):
         self.assertEqual({e["split"] for e in report["failures"]},
                          {"ue_train","scannetpp_train","wildrgbd_train"})
 
+    def test_available_data(self):
+        fx = suite._make_157_fixture(self.root)
+        a = SimpleNamespace(**{k:fx[k] for k in ("a4_manifest","a2_list","wild_raw_root","scan_root")},
+                            out_dir=self.root/"available", audit_frames=3, strict_a6=True, available_data=True)
+        m = json.loads(a.a4_manifest.read_text())
+        cats = dict(fx["wild_counts"], cake=2)
+        counts = dict(fx["counts"], wildrgbd=(4,3), scannetpp=(2,1,1), gobjaverse=(2,))
+        wildcard = fx["paths"]["wild_train"][0].parent.parent
+        unlisted = suite._write_scene(wildcard/"unlisted"/"scene.json","unlisted",16,True)
+        short = suite._write_scene(self.root/"short"/"scene.json","short",12,True)
+        bad = suite._write_scene(self.root/"jump"/"scene.json","jump",30,True,
+                                 rgb_wh=(1024,768),depth_shape=(192,256))
+        for src, path in (("wildrgbd",unlisted),("gobjaverse",short),("scannetpp",bad)):
+            lst = a.scan_root/"lists/train.txt" if src=="scannetpp" else Path(m["sources"][src]["train_list"])
+            with lst.open("a") as f:
+                print(path,file=f)
+        val = Path((a.scan_root/"lists/val.txt").read_text().strip())
+        for p in (bad,val):
+            o = json.loads(p.read_text())
+            o["frames"][12]["w2c"][0][3] = 100
+            if p == val:
+                o["scene_name"] = "d755b3d9d8"
+            p.write_text(json.dumps(o))
+        prep.prepare(a, counts, cats, 1)
+        man = json.loads((a.out_dir/"a6_manifest.json").read_text())
+        train = (a.out_dir/"lists/train_a6.txt").read_text().splitlines()
+        self.assertEqual(len(man["quarantine"]),3)
+        self.assertEqual(man["scan_diagnostic"],[str(val)])
+        self.assertEqual(man["validations"]["scannetpp_val"],[str(val)])
+        self.assertTrue(set(map(str,(unlisted,bad,short))).isdisjoint(train))
+        self.assertEqual(man["target_weights"],prep.DEFAULT_WEIGHTS)
+        prep.verify(man,train,counts,cats)
+        man["quarantine"].pop()
+        man["integrity_sha256"] = prep.digest(man)
+        with self.assertRaises(ValueError):
+            prep.verify(man,train,counts,cats)
+        a.out_dir = self.root/"missing"
+        (fx["paths"]["wild_train"][1].parent/"frame.00000.npy").unlink()
+        with self.assertRaisesRegex(ValueError,"rejected"):
+            prep.prepare(a,counts,cats,1)
+
     def test_zip(self):
         sid = "e"*64
         t = dict(w=64,h=48,fl_x=60,fl_y=60,cx=32,cy=24,

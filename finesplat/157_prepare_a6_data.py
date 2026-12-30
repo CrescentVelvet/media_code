@@ -118,7 +118,11 @@ def scan_pair(path, frames):
     return result
 
 
-def audit(path, obj, src, n, stats, *, full=False):
+class UnusableScene(ValueError):
+    """Only explicit data-quality failures may quarantine a training scene."""
+
+
+def audit(path, obj, src, n, stats, *, full=False, diagnostic=None):
     frames = obj["frames"]
     scan = src == "scannetpp"
     dense = full and src in ("wildrgbd", "gobjaverse")
@@ -131,7 +135,10 @@ def audit(path, obj, src, n, stats, *, full=False):
                 pose["depth_pair"] = scan_pair(path, frames[j:j+2])
             except Exception as exc:
                 pose["depth_error"] = str(exc)
-            raise ValueError(f"ScanNet++ pose review required {path}: {pose}")
+            if diagnostic is not None and obj["scene_name"] == "d755b3d9d8":
+                diagnostic.append(str(path))
+            else:
+                raise UnusableScene(f"ScanNet++ pose review required {path}: {pose}")
     if full:
         require(len({str(path.parent/f["file_path"]) for f in frames}) == len(frames),
                 f"duplicate RGB records {path}")
@@ -172,9 +179,11 @@ def audit(path, obj, src, n, stats, *, full=False):
                     stats["empty_depth_frames"] += 1
                     continue
         valid.append(i)
-    require(len(valid) >= 15, f"no 10+5 {path}")
+    if len(valid) < 15:
+        raise UnusableScene(f"no 10+5 {path}: valid={len(valid)}")
     if excluded:
-        require(any(r-l <= 75 for l, r in zip(valid, valid[14:])), f"no {src} 10+5 window {path}")
+        if not any(r-l <= 75 for l, r in zip(valid, valid[14:])):
+            raise UnusableScene(f"no {src} 10+5 window {path}")
         print(f"⚠️ {path}: excluded original indices {excluded}", flush=True)
     if scan:
         # Candidate bounds refer to converted frame numbers, not compacted valid ranks.
@@ -215,6 +224,7 @@ def audit(path, obj, src, n, stats, *, full=False):
 
 
 POLICY = "A6-official-911-full-depth-scan-pose-v1"
+AVAILABLE = "A6-official-available-v1"
 STRICT_COUNTS = dict(COUNTS, dl3dv=(10340, 24, 24))
 
 
@@ -224,14 +234,34 @@ def digest(m):
 
 
 def verify(m, rows, counts=STRICT_COUNTS, wild_counts=WILD):
-    require(m.get("status") == "ok" and m.get("integrity_policy") == POLICY
+    available = m.get("integrity_policy") == AVAILABLE
+    require(m.get("status") == "ok" and m.get("integrity_policy") in (POLICY, AVAILABLE)
             and m.get("experiment") == "E6-2-A6" and m.get("integrity_sha256") == digest(m),
             "missing/stale A6 integrity audit")
+    removed = Counter()
+    if available:
+        require(m["target_weights"] == DEFAULT_WEIGHTS, "A6 recipe changed")
+        quarantine = m["quarantine"]
+        paths = {e["path"] for e in quarantine}
+        require(len(paths) == len(quarantine) and paths.isdisjoint(rows), "quarantine overlap")
+        require(all(e["split"] in {s+"_train" for s in SOURCE_NAMES} and e["error"]
+                    for e in quarantine), "invalid quarantine record")
+        removed = Counter(e["split"] for e in quarantine)
+        wild_removed = Counter(Path(e["path"]).parent.parent.name for e in quarantine
+                               if e["split"] == "wildrgbd_train")
+        wild_counts = {k:v-wild_removed[k] for k,v in wild_counts.items()}
+        require(min(wild_counts.values()) > 0, "empty Wild category")
+        for p in m["scan_diagnostic"]:
+            require(p in m["validations"]["scannetpp_val"] and
+                    json.loads(Path(p).read_text())["scene_name"] == "d755b3d9d8",
+                    "unapproved ScanNet++ diagnostic")
+        require(len(m["scan_diagnostic"]) <= 1, "unexpected ScanNet++ diagnostic count")
     pools = m["source_scene_lists"]
     require(set(pools) == set(SOURCE_NAMES) and rows == [p for s in SOURCE_NAMES for p in pools[s]]
             and len(set(rows)) == len(rows), "A6 ordered train list mismatch")
     for src, sizes in counts.items():
-        require(sizes[0] is None or len(pools[src]) == sizes[0], f"wrong train count {src}")
+        require(pools[src] and (sizes[0] is None or len(pools[src])+removed[src+"_train"] == sizes[0]),
+                f"wrong train count {src}")
         if len(sizes) > 1:
             key = {"wildrgbd":"wildrgbd_original","ue":"ue_dev","dl3dv":"dl3dv_dev"}.get(src,src+"_val")
             require(len(set(m["validations"][key])) == sizes[1], f"wrong count {key}")
@@ -263,6 +293,8 @@ def verify(m, rows, counts=STRICT_COUNTS, wild_counts=WILD):
 def prepare(a, counts=None, wild_counts=None, wild_val_per_cat=None):
     # 164 reuses the historical audit for A7. Only the A6 CLI emits this policy.
     strict = getattr(a, "strict_a6", False)
+    available = strict and getattr(a, "available_data", False)
+    quarantine, diagnostic = [], []
     failures, overlays, cameras = [], {}, {}
     if strict:
         require(a.audit_frames >= 3, "A6 needs at least three RGB audit frames")
@@ -349,28 +381,37 @@ def prepare(a, counts=None, wild_counts=None, wild_val_per_cat=None):
                     cat = path.parent.parent.name
                     scene = path.parent.name
                     cats[cat] += 1
-                    if split == "train":
-                        categories[cat].append(str(path))
                 if split != "test":
                     try:
                         if src == "wildrgbd":
+                            if (available and split == "train" and cat in official
+                                    and scene not in official[cat]["train"] | official[cat]["val"]):
+                                raise UnusableScene(f"unlisted Wild {cat}/{scene}")
                             require(cat in wild_counts and scene in official[cat][split],
                                     f"not official Wild {split}: cat={cat} scene={scene} {path}")
-                        if strict and src == "scannetpp":
-                            cameras[str(path)] = sha(path)
                         if strict and key == "dl3dv_train" and any(
                                 not (path.parent/f["file_path"]).is_file() for f in obj["frames"]):
                             path, obj, files = restore_dl(path, obj, getattr(a,"dl_zip_root",None),
                                                           getattr(a,"loader_repo",None),
                                                           a.out_dir/"overlay")
                             overlays.update(files)
-                        excluded = audit(path, obj, src, a.audit_frames, stats[key], full=strict)
+                        excluded = audit(path, obj, src, a.audit_frames, stats[key], full=strict,
+                                         diagnostic=diagnostic if available and key=="scannetpp_val" else None)
+                        if strict and src == "scannetpp":
+                            cameras[str(path)] = sha(path)
+                        if key == "wildrgbd_train":
+                            categories[cat].append(str(path))
                         if excluded:
                             require(split == "train", f"invalid validation frames {path}: {excluded}")
                             excluded_frames[str(path)] = excluded
                     except Exception as exc:
                         if not strict:
                             raise
+                        if available and split == "train" and isinstance(exc, UnusableScene):
+                            quarantine.append(dict(split=key, scene=sid, path=str(p.resolve()), error=str(exc)))
+                            identities.pop(str(path), None)
+                            print(f"⚠️ quarantine {key} {sid}: {exc}", flush=True)
+                            continue
                         failures.append(dict(split=key, scene=sid, path=str(p),
                                              error=f"{type(exc).__name__}: {exc}"))
                         print(f"❌ {key} {sid}: {exc}", flush=True)
@@ -388,7 +429,8 @@ def prepare(a, counts=None, wild_counts=None, wild_val_per_cat=None):
                 pools[src] = out
             elif split != "test" or src == "ue":
                 validations["wildrgbd_original" if src == "wildrgbd" else key] = out
-            print(f"{'✅' if len(out)==len(rows) else '❌'} {key} {len(out)}/{len(rows)}", flush=True)
+            marker = "✅" if len(out)==len(rows) else "❌" if any(x["split"]==key for x in failures) else "⚠️"
+            print(f"{marker} {key} {len(out)}/{len(rows)}", flush=True)
     excluded_scene_lists = {}
     for k in ("scannetpp_test", "ue_dev", "ue_test", "dl3dv_dev", "dl3dv_test"):
         if k in split_scene_lists:
@@ -416,13 +458,17 @@ def prepare(a, counts=None, wild_counts=None, wild_val_per_cat=None):
                                                         for s in ("scannetpp", "ue", "dl3dv"))},
                   list_sha256=hashes, a4_sha256=hashlib.sha256(a.a4_manifest.read_bytes()).hexdigest())
     if strict:
-        report = dict(policy=POLICY, failures=failures, excluded_frames=excluded_frames,
+        policy = AVAILABLE if available else POLICY
+        report = dict(policy=policy, failures=failures, excluded_frames=excluded_frames,
+                      quarantine=quarantine, scan_diagnostic=diagnostic,
                       overlay_sha256=overlays, audit=stats, accepted={k:len(v) for k,v in split_scene_lists.items()},
                       wild_official={k:len(v["train"]) for k,v in official.items()})
         dest = a.out_dir/"integrity.json"
         dest.write_text(json.dumps(report, indent=2, allow_nan=False)+"\n")
         require(not failures, f"{len(failures)} rejected, see {dest}")
-        result.update(experiment="E6-2-A6", integrity_policy=POLICY, overlay_sha256=overlays,
+        if available:
+            result.update(quarantine=quarantine, scan_diagnostic=diagnostic)
+        result.update(experiment="E6-2-A6", integrity_policy=policy, overlay_sha256=overlays,
                       scan_sha256=cameras, wild_raw_root=str(a.wild_raw_root.resolve()))
         result["integrity_sha256"] = digest(result)
         verify(result, sum(pools.values(), []), counts, wild_counts)
@@ -440,5 +486,7 @@ if __name__ == "__main__":
     ap.add_argument("--audit-frames", type=int, default=3)
     ap.add_argument("--dl-zip-root", type=Path)
     ap.add_argument("--loader-repo", type=Path)
+    ap.add_argument("--available-data", action="store_true",
+                    help="Use official eligible training scenes, retain all evaluation identities")
     ap.set_defaults(strict_a6=True)
     prepare(ap.parse_args())

@@ -377,13 +377,14 @@ def _accounting(planned: int, ok_keys: dict[str, set], failures: list[dict],
 
 
 def _metric_coverage(rows: list[dict], required: list[str], planned: int,
-                     label: str) -> dict[str, Any]:
+                     label: str, denominators=None) -> dict[str, Any]:
     """Count finite values per required metric across succeeded scenes (NaN = missing)."""
     out = {}
     for m in required:
         n_fin = sum(1 for r in rows if _finite(r.get(m)))
-        out[m] = {"n_finite": n_fin, "n_planned": int(planned),
-                  "complete": n_fin >= int(planned) and int(planned) > 0}
+        expected = int((denominators or {}).get(m, planned))
+        out[m] = {"n_finite": n_fin, "n_planned": expected,
+                  "complete": n_fin == expected and expected > 0}
     return out
 
 
@@ -823,6 +824,62 @@ def _load_region_masks_for_targets(scene_path: Path, target_indices: list[int],
             raise ValueError(f"wall/floor 掩码混用同一文件: {sorted(shared)[:2]}")
     return out
 
+def available_policy(manifest):
+    if manifest.get("integrity_policy") != "A6-official-available-v1":
+        return False
+    prep = importlib.import_module("157_prepare_a6_data")
+    if (manifest.get("experiment") != "E6-2-A6" or manifest.get("status") != "ok"
+            or prep.digest(manifest) != manifest.get("integrity_sha256")):
+        raise ValueError("invalid A6 available-data manifest")
+    return True
+
+
+def available_hs(rows):
+    """Only waive documented GT absences. Files, registration and windows remain mandatory."""
+    empty = {"ai_003_010__cam_00", "ai_003_010__cam_01", "ai_016_001__cam_01"}
+    if len(rows) != 75 or len({Path(r["scene"]).stem for r in rows}) != 75:
+        return False
+    for row in rows:
+        if len(set(row.get("target_indices", []))) != 10:
+            return False
+        sid = Path(row["scene"]).stem
+        for region in ("wall","floor"):
+            st = row.get(region, {})
+            if st.get("complete"):
+                continue
+            if sid in empty and st.get("reason") == "empty_sequence":
+                continue
+            if sid == "ai_038_009__cam_01" and region == "floor" and st.get("reason") == "no_fixed_label":
+                continue
+            return False
+    return True
+
+
+def hs_denominators(rows):
+    return {k: sum(r[k.split("_")[0]]["complete"] for r in rows)
+            if k.startswith(("wall_", "floor_")) else len(rows) for k in HYPER_METRICS}
+
+
+def apply_hs_support(rec, gt):
+    if rec["target_indices"] != gt["target_indices"]:
+        raise ValueError("fixed HS target indices changed")
+    omitted = []
+    for region in ("wall", "floor"):
+        valid = gt[region]["complete"]
+        pixels = rec[region+"_pixels"]
+        if valid:
+            if rec[region+"_status"] != "ok" or not pixels:
+                raise ValueError(f"lost HS {region} support")
+        else:
+            if rec[region+"_status"] != "no_valid_pixels" or pixels != 0:
+                raise ValueError(f"unexpected HS {region} support")
+            for key in HYPER_METRICS:
+                if key.startswith(region+"_"):
+                    rec[key] = None
+                    omitted.append(key)
+    rec["gt_unavailable"] = omitted
+
+
 def audit_region_masks(manifest: dict[str, Any], out_path: str | Path | None = None,
                        domains: tuple[str, ...] = ("hypersim_val",), mask_index=None) -> dict[str, Any]:
     """Audit scene/region-bound wall/floor masks and write a per-scene missing table.
@@ -937,6 +994,10 @@ def audit_region_masks(manifest: dict[str, Any], out_path: str | Path | None = N
               "summary": summary, "scenes": scenes}
     report["eligible"] = (report["ok"] and mask_index is not None and len(scenes) == 75
                           and all(len(set(r.get("target_indices", []))) == 10 for r in scenes))
+    if available_policy(manifest):
+        report["available_eligible"] = mask_index is not None and available_hs(scenes)
+        if report["available_eligible"]:
+            report["planned_by_metric"] = hs_denominators(scenes)
     if out_path:
         op = Path(out_path)
         op.parent.mkdir(parents=True, exist_ok=True)
@@ -1827,14 +1888,23 @@ def _write_summary(out: Path, summary: dict[str, Any]) -> None:
             lines.append(f"- reason: {ent.get('reason')}")
         if ent.get("validation_issues"):
             lines.append(f"- validation_issues: {ent['validation_issues'][:5]}")
-        labels = ent.get("labels") or {}
-        if labels:
+        tables = [(None, ent.get("labels") or {})]
+        if "clean_49" in ent:
+            tables = [("原 50 例（含异常位姿）", ent["labels"]),
+                      ("正常 49 例", ent["clean_49"]["labels"])]
+        for title, labels in tables:
+            if not labels:
+                continue
+            if title:
+                lines.append(f"\n### {title}")
             keys = list(next(iter(labels.values())).keys())
             lines.append("")
             lines.append("| metric | " + " | ".join(labels.keys()) + " |")
             lines.append("|---|" + "---|" * len(labels))
             for k in keys:
-                lines.append("| " + k + " | " + " | ".join(
+                count = ent.get("gt_denominators", {}).get(k)
+                name = f"{k} (n={count})" if count is not None else k
+                lines.append("| " + name + " | " + " | ".join(
                     "None" if labels[l].get(k) is None else f"{labels[l].get(k):.4f}" for l in labels) + " |")
         if acc.get("worst3"):
             lines.append("")
@@ -2009,7 +2079,17 @@ def _validate_scannetpp_plan(manifest: dict, paths: list[Path], limit: int) -> t
                 plan["pose_review"][str(path)] = pose
         except Exception as exc:
             plan["pose_review"][str(path)] = {"error": str(exc)}
-    if plan["pose_review"]:
+    diagnostic = manifest.get("scan_diagnostic") if available_policy(manifest) else None
+    if diagnostic:
+        p = Path(diagnostic[0])
+        review = plan["pose_review"].get(str(p), {})
+        if (diagnostic == [str(p)] and len(plan["pose_review"]) == 1 and review.get("review_required")
+                and A4.sha256_file(p) == manifest["scan_sha256"].get(str(p))
+                and json.loads(p.read_text())["scene_name"] == "d755b3d9d8"):
+            plan["diagnostic_only"] = str(p)
+        else:
+            issues.append("scannetpp: diagnostic scene or pose changed")
+    if plan["pose_review"] and not plan.get("diagnostic_only"):
         issues.append(f"scannetpp: {len(plan['pose_review'])} trajectories require pose review")
     plan.update({"n_train_overlap": len(leak_train), "n_test_overlap": len(leak_test),
                  "n_test_isolation": len(test)})
@@ -2062,6 +2142,7 @@ def main() -> int:
     manifest_path, out = Path(a.manifest).resolve(), Path(a.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    available = available_policy(manifest)
     mask_index = None
     if a.hs_mask_index:
         mask_index = json.loads(a.hs_mask_index.read_text(encoding="utf8"))
@@ -2076,6 +2157,9 @@ def main() -> int:
               f"wall_complete={rep['summary']['complete_wall']} "
               f"floor_complete={rep['summary']['complete_floor']} ok={rep['ok']}", flush=True)
         scope = "eligible" if mask_index is not None or rep["summary"]["n_scenes"] == 75 else "ok"
+        if available:
+            scope = "available_eligible"
+            print(f"A6 available_eligible={rep[scope]} (original 75/75 eligible={rep['eligible']})")
         return 0 if rep[scope] else 2
     if not a.repo or not a.cfg or (not a.ckpt and not a.prepare_ue_windows):
         raise SystemExit("❌ 正常评测需要 --repo --cfg --ckpt；仅审计可用 --audit-region-masks")
@@ -2304,6 +2388,15 @@ def main() -> int:
             window_meta_by_unit: dict[str, dict[str, Any]] = {}
             metrics = {"hypersim": HYPER_METRICS, "dl3dv": DL3DV_METRICS,
                        "wildrgbd_original": WILD_METRICS, "scannetpp": SCANNET_METRICS}[dom]
+            hs_gt, denominators = {}, None
+            if available and dom == "hypersim":
+                report = audit_region_masks(manifest, out/"region_mask_audit.json", mask_index=mask_index)
+                if not report["available_eligible"]:
+                    issues.append("hypersim: missing or changed registered GT support")
+                    summary["domains"][dom] = {"status":"blocked","reason":issues[-1]}
+                    continue
+                hs_gt = {r["scene"]:r for r in report["scenes"]}
+                denominators = report["planned_by_metric"]
             rows_by_label: dict[str, list[dict]] = {lab: [] for lab in labels}
             ok_keys = {lab: set() for lab in labels}
             failures = []
@@ -2328,6 +2421,8 @@ def main() -> int:
                             r = M145.evaluate_dl3dv_scene(model, lab, None, "", path, cfg, device,
                                                           seed_base + 40000 + ui, want_features=False)
                         r["unit_key"] = unit_key
+                        if hs_gt:
+                            apply_hs_support(r, hs_gt[str(path)])
                         if wk:
                             r["window_kind"] = wk
                         if dom == "scannetpp":
@@ -2343,7 +2438,10 @@ def main() -> int:
                         (out / "per_scene" / dom).mkdir(parents=True, exist_ok=True)
                         with open(out / "per_scene" / dom / f"{lab}.jsonl", "a", encoding="utf-8") as f:
                             f.write(json.dumps(r, ensure_ascii=False, default=_json_default) + "\n")
-                        miss = _missing_required(r, REQUIRED_METRICS[dom])
+                        required = REQUIRED_METRICS[dom]
+                        if hs_gt:
+                            required = [k for k in required if k not in r["gt_unavailable"]]
+                        miss = _missing_required(r, required)
                         if miss:
                             failures.append({"label": lab, "scene": str(path), "window": wk,
                                              "error": f"MissingRequiredMetrics: {miss}"})
@@ -2365,7 +2463,8 @@ def main() -> int:
                        "wildrgbd_original": "in_mae_m", "dl3dv": "heldout_psnr"}[dom]
             worst = {l: _worst3(rows_by_label[l], primary, l) for l in labels}
             acc = _accounting(planned, ok_keys, failures, ref_label, labels, worst3_metrics=worst)
-            cov = {l: _metric_coverage(rows_by_label[l], REQUIRED_METRICS[dom], planned, l) for l in labels}
+            cov = {l: _metric_coverage(rows_by_label[l], REQUIRED_METRICS[dom], planned, l, denominators)
+                   for l in labels}
             extra: dict[str, Any] = {
                 "n_scenes": len(paths), "n_units": planned, "scope": plan_meta.get("scope"),
                 "plan": plan_meta, "validation_issues": plan_issues, "labels": labels_summary,
@@ -2390,8 +2489,20 @@ def main() -> int:
                     wk: paired_domain({l: [r for r in rows_by_label[l] if r.get("window_kind") == wk]
                                        for l in labels}, metrics, ref_label, unit="unit_key")
                     for wk in ("short", "long")}
+            if denominators is not None:
+                extra["gt_denominators"] = denominators
+            if dom == "scannetpp" and plan_meta.get("diagnostic_only"):
+                omit = {plan_meta["diagnostic_only"]+":"+wk for wk in ("short","long")}
+                clean = {l:[r for r in rows if r["unit_key"] not in omit] for l,rows in rows_by_label.items()}
+                extra["clean_49"] = {
+                    "labels":{l:_mean_metrics(rows,metrics) for l,rows in clean.items()},
+                    "by_window":{wk:{l:_mean_metrics([r for r in rows if r["window_kind"]==wk],metrics)
+                                     for l,rows in clean.items()} for wk in ("short","long")},
+                    "paired":paired_domain(clean,metrics,ref_label,unit="unit_key")}
+                if any(len(ok_keys[l]-omit)!=98 for l in labels):
+                    issues.append("scannetpp: incomplete 49x2 clean subset")
             summary["domains"][dom] = {"status": acc["status"], "planned": planned, "accounting": acc, **extra}
-            if dom == "scannetpp" and plan_meta.get("pose_review"):
+            if dom == "scannetpp" and plan_meta.get("pose_review") and not plan_meta.get("diagnostic_only"):
                 summary["domains"][dom]["status"] = "blocked"
             continue
 

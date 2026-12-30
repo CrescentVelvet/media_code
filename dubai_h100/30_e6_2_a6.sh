@@ -5,6 +5,7 @@
 # 正式训练只有一条 20K 曲线：先 A6_MODE=short 停 5K，评测通过后用
 # A6_MODE=resume 从同一 ckpt 目录续到 20K。formal 直接 20K 已禁用。
 # 起点 A6_INIT 必须显式给（A5 30K/40K/50K/60K 中选定 EMA 的 .pt），不写死 60K。
+# A6_AVAILABLE_DATA=1 在首次建清单时选用已批准的合格场景口径。复用清单时以其摘要绑定的口径为准。
 set -o pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ckpt_name() { printf "ckpt_%016d.pt" "$1"; }
@@ -205,7 +206,14 @@ else
     [ -d "$A6_WILD_RAW_ROOT" ] || die "缺 WildRGB-D 原始目录: $A6_WILD_RAW_ROOT"
     [ -d "$A6_SCAN_ROOT" ] || die "缺 ScanNet++ 转换目录: $A6_SCAN_ROOT"
     echo "🔍 [A6] 七源数据审计与独立 manifest (157)"
+    DATA_ARGS=()
+    case "${A6_AVAILABLE_DATA:-0}" in
+        1) DATA_ARGS+=(--available-data) ;;
+        0) ;;
+        *) die "A6_AVAILABLE_DATA 只能为 0 或 1" ;;
+    esac
     "$E6_2_PY" "$SNAP/157_prepare_a6_data.py" \
+        "${DATA_ARGS[@]}" \
         --a4-manifest "$A6_A4_MANIFEST" --a2-list "$A6_A2_LIST" \
         --wild-raw-root "$A6_WILD_RAW_ROOT" --scan-root "$A6_SCAN_ROOT" \
         --dl-zip-root "${A6_DL_ZIP_ROOT:-$SHARE_ROOT/dl3dv/DL3DV-ALL-2K}" --loader-repo "$A6_SRC_REPO" \
@@ -217,7 +225,7 @@ fi
 echo "🎯 [A6] manifest=$A6_MANIFEST rows=$(wc -l < "$A6_DATA_LIST")"
 [ -s "$A6_HS_MASK_INDEX" ] || die "缺 A6_HS_MASK_INDEX（162 生成的固定 75 例索引）"
 cp "$A6_HS_MASK_INDEX" "$SNAP/hs_masks.json" || die "墙地索引快照失败"
-check_a6_inputs || die "A6 清单或 HS 固定目标墙地 75/75 审计失败"
+check_a6_inputs || die "A6 清单或 HS 固定 75 例有效分母审计失败"
 
 if [ -n "$A6_CALIB_FILE" ]; then
     [ -f "$A6_CALIB_FILE" ] || die "A6_CALIB_FILE 不存在: $A6_CALIB_FILE"
