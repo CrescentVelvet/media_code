@@ -967,7 +967,13 @@ void loss_ssim2() {
     uint pix = gl_GlobalInvocationID.x;
     uint width = pc.u0;
     uint N = width * width;
+#ifdef K_LOSS_FUSED
+    // The 84x84 tail still participates in the subgroup sum.
+    bool validPixel=pix<N;
+    pix=min(N-1u,pix);
+#else
     if (pix >= N) return;
+#endif
     uint y = pix / width;
     uint x = pix - y * width;
     uint y0 = (y > 0u) ? (y - 1u) : 0u;
@@ -995,7 +1001,16 @@ void loss_ssim2() {
     IGS_SSIM_GRAD(i10, we) IGS_SSIM_GRAD(i11, wm) IGS_SSIM_GRAD(i12, we)
     IGS_SSIM_GRAD(i20, wc) IGS_SSIM_GRAD(i21, we) IGS_SSIM_GRAD(i22, wc)
 #undef IGS_SSIM_GRAD
+#ifdef K_LOSS_FUSED
+    vec3 d=px-py;
+    float err=subgroupAdd(validPixel?dot(d,d):0.0);
+    if (gl_SubgroupInvocationID==0u)
+        work[kWorkMse*kMaxN+gl_WorkGroupID.x*2u+gl_SubgroupID]=vec4(err,0,0,0);
+    if (!validPixel) return;
+    vec4 base=vec4(sign(d)*(pc.f0>0.0?pc.f0:enabled(kDssim)?0.0:0.35)+d*12.0,0.0);
+#else
     vec4 base = work[kWorkLoss * kMaxN + pix];
+#endif
     work[kWorkLoss * kMaxN + pix] = vec4(base.xyz - gs * (pc.f1>0.0?pc.f1:enabled(kDssim)?2.0:1.3), 0.0);
 }
 

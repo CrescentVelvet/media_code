@@ -739,7 +739,7 @@ public:
                     (cache_mode_&1u)?P_FC:block_backward_?P_FB:P_FORWARD;
                 Dispatch(front, tiles_x, tiles_y, 1u, pc);
                 pc = Push{}; pc.u0 = width; pc.u1 = target_base;
-                Dispatch(P_LOSS_BASE, groups_p, 1u, 1u, pc);
+                if (!fused_) Dispatch(P_LOSS_BASE, groups_p, 1u, 1u, pc); else EmptyProfile();
                 pc.f0=l1_weight_;pc.f1=ssim_weight_;
                 if (sweep_) {
                     if (sweep_==1u) EmptyProfile();
@@ -754,9 +754,10 @@ public:
                     EmptyProfile();
                 } else {
                     Dispatch(P_LOSS_SSIM1, groups_p, 1u, 1u, pc);
-                    Dispatch(P_LOSS_SSIM2, groups_p, 1u, 1u, pc);
+                    Dispatch(fused_?P_LF:P_LOSS_SSIM2, groups_p, 1u, 1u, pc);
                 }
                 pc = Push{}; pc.u0 = width; pc.u1 = call_index;
+                if (fused_) pc.u2=sweep_?(width/28u)*(width/6u):patch_loss_?((width+15u)/16u)*tiles_y*4u:groups_p*2u;
                 Dispatch(P_REDUCE_MSE, 1u, 1u, 1u, pc);
                 pc = Push{}; pc.u0 = width; pc.u1 = width; pc.u2 = tiles_x; pc.u3 = tiles_y;
                 const auto backward = (options_&96u)?P_ROW:lane_==1u?P_LANE:lane_==2u?P_ADD:lane_==3u?P_TWIN:lane_==4u?P_SPAN:contract_==1u?P_PAIR:contract_==2u?P_FETCH:strip_==2u?P_PIXEL:strip_?P_STRIP:dot_?P_DOT:moment_?P_MOMENT:abs_rank_?P_ABS:atomic_?P_ATOM:lean_==3u?P_BM:lean_?P_LEAN:(cache_mode_&2u)?P_BC:block_backward_? P_BB : (stream_flags_&192u) ? P_STREAM : PortableBackward() ? P_PORTABLE :
@@ -1218,7 +1219,7 @@ private:
             { nullptr, 0u, "forward_cache" },
             { nullptr, 0u, "backward_cache" },
             { vk::kSpv_igs_train_project_fused, vk::kSpv_igs_train_project_fused_Bytes, "project_fused" },
-            { nullptr, 0u, "loss_fused" },
+            { vk::kSpv_igs_train_loss_fused, vk::kSpv_igs_train_loss_fused_Bytes, "loss_fused" },
             { nullptr, 0u, "reduce_adam" },
             { nullptr, 0u, "backward_lean" },
             { nullptr, 0u, "sort_rank" },
