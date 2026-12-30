@@ -1383,7 +1383,11 @@ void loss_ssim2() {
 #else
     vec4 base = work[kWorkLoss * kMaxN + pix];
 #endif
-    work[kWorkLoss * kMaxN + pix] = vec4(base.xyz - gs * (pc.f1>0.0?pc.f1:enabled(kDssim)?2.0:1.3), 0.0);
+    vec3 grad=base.xyz - gs * (pc.f1>0.0?pc.f1:enabled(kDssim)?2.0:1.3);
+#ifdef K_AFFINE_LOSS
+    grad*=1.0+targets[pc.u1+pix].w;
+#endif
+    work[kWorkLoss * kMaxN + pix] = vec4(grad, 0.0);
 }
 
 #if defined(K_REDUCE_MSE)

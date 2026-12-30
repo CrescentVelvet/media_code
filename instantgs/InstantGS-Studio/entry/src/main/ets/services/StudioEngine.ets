@@ -1,5 +1,6 @@
 import native from 'libentry.so'
 import { StudioItem, StudioStore, put } from './StudioStore'
+import { prepareFaceWeights } from './FaceWeights'
 
 export interface Reply {
   ok: boolean
@@ -44,6 +45,7 @@ interface Clip extends Reply {
 
 interface Front extends Reply {
   numRegistered: number
+  igsFrames?: number[]
 }
 
 interface Result extends Reply {
@@ -141,6 +143,10 @@ export async function reconstruct(store: StudioStore, take: StudioItem, mode: nu
     model.frontMs = posed - start
     model.recipe = recipe(mode, posed - tapped, adaptiveFine)
     stage(1)
+    if (model.recipe.includes('_ROI') && poses.igsFrames?.length) {
+      await prepareFaceWeights(work, out, poses.igsFrames, cancelled)
+      if (cancelled()) { throw new Error('已取消') }
+    }
     const report: string = await native.runInstantGS(work, out, model.recipe)
     const trained = Date.now()
     if (cancelled()) { throw new Error('已取消') }

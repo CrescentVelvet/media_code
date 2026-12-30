@@ -2409,6 +2409,29 @@ void Execute(void *,void *ptr) {
     uint64_t targetBytes=0;
     const bool streamViews=vkShape || n>int(kTrainMaxViews);
     bool portableBackward=!cpuProjection && j.name.find("_PORTABLE")!=std::string::npos;
+    const int boostFace=knob("_ROI",60);
+    if(boostFace<0 || (boostFace && (!cacheLevel || !affineVk || !gpuDensity)))
+        return fail("ROI requires IM02 AFFINE GPUD");
+    struct FaceBox { float x=0,y=0,w=0,h=0; };
+    std::vector<FaceBox> faces(n);
+    int faceViews=0,faceMs=0,faceErrors=0;
+    if(boostFace) {
+        FILE *file=std::fopen((j.scene+"/face_weights.txt").c_str(),"r");
+        if(file) {
+            int count=0;
+            if(std::fscanf(file,"%d%d%d",&count,&faceMs,&faceErrors)==3 && count==n) {
+                for(auto &box:faces) {
+                    FaceBox b;
+                    if(std::fscanf(file,"%f%f%f%f",&b.x,&b.y,&b.w,&b.h)!=4) break;
+                    if(!(b.w>.03f && b.h>.03f && b.w<=1 && b.h<=1 && b.x>=-.1f &&
+                         b.y>=-.1f && b.x+b.w<=1.1f && b.y+b.h<=1.1f)) continue;
+                    box=b;
+                    ++faceViews;
+                }
+            }
+            std::fclose(file);
+        }
+    }
     auto uploadViews=[&](const std::vector<int> &ids,std::string &err,int width=W,int startStep=-1) {
         if (vkShape) {
             ++targetUploads;
@@ -2445,7 +2468,21 @@ void Execute(void *,void *ptr) {
                     return;
                 }
                 const auto &rgb=width==W?v.hi:width==W/2?v.lo:v.quarter;
+                auto *pixels=dst;
                 for (const auto &p:rgb) *dst++={p.x,p.y,p.z,0.f};
+                // Reuse target alpha. Taper to zero outside the face, keep
+                // the original MSE for scheduling and ignore the 84px level.
+                const auto &f=faces[ids[i]];
+                if(width>=W/2 && f.w>0) {
+                    float cx=(f.x+.5f*f.w)*width,cy=(f.y+.5f*f.h)*width;
+                    float rx=.72f*f.w*width,ry=.72f*f.h*width;
+                    float gain=boostFace*(width==W?.1f:.05f);
+                    for(int y=std::max(0,int(cy-ry));y<std::min(width,int(cy+ry+1));++y)
+                    for(int x=std::max(0,int(cx-rx));x<std::min(width,int(cx+rx+1));++x) {
+                        float dx=(x+.5f-cx)/rx,dy=(y+.5f-cy)/ry;
+                        pixels[y*width+x].w=gain*std::clamp(1.6f*(1-dx*dx-dy*dy),0.f,1.f);
+                    }
+                }
             },err,[&](uint32_t count,auto fn) {
                 if(parallelUpload && count>1 && width>=W/2)
                     TrainFor(int(count),[&](int i,int){fn(uint32_t(i));});
@@ -3154,6 +3191,7 @@ void Execute(void *,void *ptr) {
      <<",\"densityReplaced\":"<<model.densityReplaced<<",\"vkSteps\":"<<vkSteps
      <<",\"vkEllipsoids\":"<<(vkShape?"true":"false")
      <<",\"vkCull\":"<<(cullVk?"true":"false")<<",\"vkScatter\":"<<(fastVk && !portableBackward && !pipelineBackward?"true":"false")
+     <<",\"faceViews\":"<<faceViews<<",\"faceMs\":"<<faceMs<<",\"faceErrors\":"<<faceErrors
      <<(feedback?progress.report():"")
      <<",\"lowSteps\":"<<std::min(lowSteps,step)
      <<",\"quarterSteps\":"<<std::min(quarterSteps,step)<<",\"seedScale\":"<<(fine?.57f:1.f)
