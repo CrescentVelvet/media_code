@@ -2197,7 +2197,7 @@ void Execute(void *,void *ptr) {
     // summary on each full-resolution visit, retaining only completed calls.
     std::vector<int> lastVisit(n,-1);
     if(imQuality) {
-        if(!vkShape || traceVk || crop || phased) return fail("IM01 needs full-frame Vulkan without TRACE");
+        if(!vkShape || crop || phased) return fail("IM01 needs full-frame Vulkan");
         for(int k=lowSteps;k<pairSteps;++k) {
             lastVisit[plan[k].ia]=k;
             if(!solo) lastVisit[plan[k].ib]=k;
@@ -2232,7 +2232,7 @@ void Execute(void *,void *ptr) {
     uint64_t vkAllocated=0; uint32_t vkPipelines=0;
     struct PhaseTrace {
         int steps=0,samples=0;
-        uint64_t counters[3]{};
+        uint64_t counters[3]{},hist[6]{};
         double gpu=0, liveSum=0;
         double parts[14]{};
     };
@@ -2526,7 +2526,10 @@ void Execute(void *,void *ptr) {
                 // Non-TRACE segments reserve stream counters for geometry diagnostics.
                 if(imFree)attenuated+=vkTrainer->StreamCount(0);
                 if(imAxes)axesClamped+=vkTrainer->StreamCount(1);
-                if (traceVk) for (unsigned k=0;k<3;++k) a.counters[k]+=vkTrainer->StreamCount(k);
+                if (traceVk) {
+                    for(unsigned k=0;k<3;++k)a.counters[k]+=vkTrainer->StreamCount(k);
+                    for(unsigned k=0;k<6;++k)a.hist[k]+=vkTrainer->TileStat(k);
+                }
                 const auto &prof=vkTrainer->ProfileMs();
                 // Take the first pair of each homogeneous segment only.
                 if (traceVk && prof.size()>=27) {
@@ -3138,7 +3141,14 @@ void Execute(void *,void *ptr) {
             const auto &a=traces[i];
             r<<(i?",":"")<<"{\"side\":"<<(84<<i)<<",\"steps\":"<<a.steps<<",\"meanLive\":"<<a.liveSum/std::max(1,a.steps)
               <<",\"entries\":"<<a.counters[0]<<",\"backwards\":"<<a.counters[1]<<",\"writes\":"<<a.counters[2]
-              <<",\"gpuMs\":"<<a.gpu<<",\"samples\":"<<a.samples<<",\"pairMs\":[";
+              <<",\"gpuMs\":"<<a.gpu<<",\"samples\":"<<a.samples;
+            if(traceVk) {
+                r<<",\"tilesByLength\":[";
+                for(int k=0;k<6;++k)r<<(k?",":"")<<a.hist[k];
+                r<<"],\"pairStages\":[\"clear\",\"project\",\"count\",\"prefix\",\"fill\",\"sort\",\"forward\","
+                    "\"lossBase\",\"loss1\",\"loss2\",\"mse\",\"backward\",\"reduceAndUpdate\",\"adam\"]";
+            }
+            r<<",\"pairMs\":[";
             for (int k=0;k<14;++k) r<<(k?",":"")<<a.parts[k]/std::max(1,a.samples);
             r<<"]}";
         }

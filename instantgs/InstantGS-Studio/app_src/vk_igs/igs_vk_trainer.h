@@ -273,6 +273,10 @@ public:
     uint32_t StreamCount(unsigned stat) const {
         return stat<3u ? static_cast<const uint32_t*>(bufs_[B_TILE_META].mapped)[kMetaOverflow+2u+stat] : 0;
     }
+    // Segment counters at 25..30, between the moment count and the job list.
+    uint32_t TileStat(uint32_t bin) const {
+        return bin<6u ? static_cast<const uint32_t*>(bufs_[B_TILE_META].mapped)[kMetaOverflow+25u+bin] : 0u;
+    }
     struct Density {
         uint32_t capacity=0, cap=0;
         bool reset=false,warm=false,recycle=false,rebalance=false,commitEma=false,restart=false;
@@ -689,6 +693,7 @@ public:
         if (!resume && n_gauss) UploadGauss(gauss);
         auto* meta = static_cast<uint32_t*>(bufs_[B_TILE_META].mapped);
         std::fill_n(meta+kMetaOverflow,5u,0u);
+        if(profile_)std::fill_n(meta+kMetaOverflow+25u,6u,0u);
         if ((!resume && !FlushWhole(bufs_[B_GAUSS])) || !FlushWhole(bufs_[B_TILE_META])) {
             err = "segment upload flush failed";
             return false;
@@ -704,6 +709,7 @@ public:
         }
         profile_ms_.clear();
         profile_count_ = 0u;
+        profile_empty_=0u;
         if (profile_ && query_pool_ != VK_NULL_HANDLE && timestamp_valid_bits_ != 0u) {
             vkCmdResetQueryPool(cmd_, query_pool_, 0u, 64u);
         }
@@ -848,8 +854,9 @@ public:
                 const size_t pairs = ts.size() / 2u;
                 profile_ms_.resize(pairs);
                 for (size_t pi = 0; pi < pairs; ++pi) {
-                    const uint64_t dt = ts[2u * pi + 1u] >= ts[2u * pi]
-                        ? ts[2u * pi + 1u] - ts[2u * pi] : 0u;
+                    const uint64_t mask=~uint64_t(0)>>(64u-timestamp_valid_bits_);
+                    const uint64_t dt=(profile_empty_&(1u<<pi)) ? 0u :
+                        (ts[2u*pi+1u]-ts[2u*pi]) & mask;
                     profile_ms_[pi] = double(dt) * double(timestamp_period_) / 1e6;
                 }
             }
@@ -1060,7 +1067,8 @@ private:
 
     // Two identical timestamp slots preserve the trace layout for fused passes.
     void EmptyProfile() {
-        if (!profile_ || !TimestampSupported() || profile_count_+2u>64u) return;
+        if (!profile_ || !TimestampSupported() || profile_count_+2u>54u) return;
+        profile_empty_|=1u<<(profile_count_/2u);
         for (int k=0;k<2;++k)
             vkCmdWriteTimestamp(cmd_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,query_pool_,profile_count_++);
     }
@@ -1078,8 +1086,10 @@ private:
         }
         pc.f2 = float(training ? geometry_ | stream_flags_ | (lean_==2u?2048u:0u) |
             (adaptive_rank_?4096u:0u) | (atomic_?8192u:0u) | quality_flags_ : geometry_ & (3u | 16u));
-        const bool record_ts = profile_ && query_pool_ != VK_NULL_HANDLE &&
-            timestamp_valid_bits_ != 0u && profile_count_ + 2u <= 64u;
+        // Sample only the first pair, always 13 slots per eye + one update.
+        // A diagnostic draw is optional and must not shift the second eye's slots.
+        const bool record_ts = profile_ && slot!=P_QUALITY && slot!=P_GUARD &&
+                               TimestampSupported() && profile_count_+2u<=54u;
         if (record_ts) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pool_, profile_count_++);
         vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_[slot]);
         vkCmdPushConstants(cmd_, pl_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &pc);
@@ -1580,6 +1590,7 @@ private:
     bool pipeline_backward_ = false;
     bool portable_backward_ = false, shuffle32_ = false;
     uint32_t profile_count_ = 0u;
+    uint32_t profile_empty_=0u;
     std::vector<double> profile_ms_;
 };
 

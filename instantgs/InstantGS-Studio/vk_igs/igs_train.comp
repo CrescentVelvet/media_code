@@ -644,6 +644,11 @@ void prefix() {
     uint offset = partial[tid] - total;
     for (uint t = first; t < last; ++t) {
         if (ov != 0u) tileMeta[t] = 0u;
+        if(enabled(kTelemetry)) {
+            uint n=tileMeta[t];
+            uint bin=n==0u?0u:n<=32u?1u:n<=64u?2u:n<=128u?3u:n<=256u?4u:5u;
+            atomicAdd(tileMeta[kTilesMetaOverflow+25u+bin],1u);
+        }
         // The dispatch barrier ends all indirect sort reads before the
         // forward pass repurposes this list for the backward chunks.
         if(pc.u1!=0u && tileMeta[t]>pc.u1) tileMeta[kJobBase+base++]=t;
