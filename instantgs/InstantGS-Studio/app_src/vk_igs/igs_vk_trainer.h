@@ -181,6 +181,7 @@ public:
     }
     void SetOrder(uint32_t flags) {order_=flags;}
     void SetLight(uint32_t maxCount,uint32_t joinFrom=0u) {light_=maxCount;joint_=joinFrom;}
+    void SetTileCut(uint32_t threshold) { tile_cut_=threshold; }
     void SetRaster(uint32_t waveUntil,uint32_t lane) {wave_until_=waveUntil;lane_=lane;}
     void SetVariants(bool reg,bool duo,bool dot) { reg_=reg; duo_=duo; dot_=dot; }
     // Compact row-major 64-column input, overwritten by six moments per
@@ -790,6 +791,9 @@ public:
                 if(compact)pc.u3=compact;
                 const auto front=wave?(compact?P_JOINT:P_WAVE):compact?P_LIGHT:duo_?P_DUO:lean_==3u?((cache_mode_&1u)?P_FCM:P_FM):
                     (cache_mode_&1u)?P_FC:block_backward_?P_FB:P_FORWARD;
+                // Only 336 DUO/LIGHT uses the adaptive list. Both producers and
+                // consumers must agree on the transition to 64-record jobs.
+                if(step.high)pc.f3=float(tile_cut_);
                 stage(front, tiles_x, tiles_y, 1u, pc);
                 pc = Push{}; pc.u0 = width; pc.u1 = target_base;
                 if (!fused_) stage(P_LOSS_BASE, groups_p, 1u, 1u, pc); else EmptyProfile();
@@ -821,6 +825,7 @@ public:
                     stage(P_QUALITY,kQualityCells,1u,1u,pc);
                 }
                 pc = Push{}; pc.u0 = width; pc.u1 = width; pc.u2 = tiles_x; pc.u3 = tiles_y;
+                if(step.high)pc.f3=float(tile_cut_);
                 const auto backward = (options_&96u)?P_ROW:lane_==1u?P_LANE:lane_==2u?P_ADD:lane_==3u?P_TWIN:lane_==4u?P_SPAN:contract_==1u?P_PAIR:contract_==2u?P_FETCH:strip_==2u?P_PIXEL:strip_?P_STRIP:dot_?P_DOT:moment_?P_MOMENT:abs_rank_?P_ABS:atomic_?P_ATOM:lean_==3u?P_BM:lean_?P_LEAN:(cache_mode_&2u)?P_BC:block_backward_? P_BB : (stream_flags_&192u) ? P_STREAM : PortableBackward() ? P_PORTABLE :
                     (pipeline_backward_ ? P_PIPE : P_BACKWARD);
                 if (!reducer_) stage(backward, num_tiles, 1u, 1u, pc);
@@ -1632,7 +1637,7 @@ private:
     bool moment_=false;
     bool bank_=false, affine_=false;
     uint32_t sweep_=0;
-    uint32_t wave_until_=0,lane_=0,light_=0,joint_=0;
+    uint32_t tile_cut_=0,wave_until_=0,lane_=0,light_=0,joint_=0;
     uint32_t pool_=0;
     std::vector<IgsFloat4> centers_;
     std::vector<GuardView> guard_;

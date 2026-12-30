@@ -1008,8 +1008,10 @@ void pair_forward() {
     }
 #endif
     int x=int(tx*8u+(lane&7u)),y=int(ty*8u+(lane>>3u));
+    // One job for a short tile. Only long lists need checkpoint traffic.
+    bool splitTile=count>uint(pc.f3);
     if (enabled(kCheckpoint) && lane==0u && count>0u) {
-        uint n=(count+kChunk-1u)/kChunk;
+        uint n=splitTile?(count+kChunk-1u)/kChunk:1u;
         uint first=atomicAdd(tileMeta[kJobs],n);
         for (uint k=0;k<n;++k) tileMeta[kJobBase+first+k]=tile|(k<<11u);
     }
@@ -1020,7 +1022,7 @@ void pair_forward() {
     uint last0=0u,last1=0u;
     uint addr=hitStart(tile,off)+lane;
     for (uint base=0u;base<count && max(t0,t1)>=pc.transCut;base+=32u) {
-        if (enabled(kCheckpoint) && base>0u && (base&63u)==0u) {
+        if (enabled(kCheckpoint) && splitTile && base>0u && (base&63u)==0u) {
             uint cursor=chunkStart(tile,off,base/kChunk)+lane;
             work[cursor]=vec4(c0,t0);
             work[cursor+32u]=vec4(c1,t1);
@@ -1492,7 +1494,7 @@ void backward() {
     float fx = float(px) + 0.5;
 #if defined(K_BACKWARD_STREAM)
 #if defined(K_BACKWARD_BLOCK)
-    if (enabled(kCheckpoint)) count=min(kChunk,count-start);
+    if (enabled(kCheckpoint) && count>uint(pc.f3)) count=min(kChunk,count-start);
 #ifdef K_BACKWARD_MASK
     uint hitPtr=hitStart(tile,off)+(start/32u)*64u+lane+offsetY;
     uint length0=0u,length1=0u;

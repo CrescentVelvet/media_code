@@ -2266,6 +2266,11 @@ void Execute(void *,void *ptr) {
     // Crops and sample phases depend on the step. Retain their original stream.
     const bool cacheLevel=j.name.find("_IM02")!=std::string::npos && vkShape &&
                           n<=int(kPackedMaxViews) && !crop && !phased;
+    const bool adaptiveTile=j.name.find("_GPU03")!=std::string::npos;
+    const uint32_t tileCut=!adaptiveTile?0u:j.name.find("_TC64")!=std::string::npos?64u:
+        j.name.find("_TC256")!=std::string::npos?256u:128u;
+    if(tileCut && (!tuneVk || !light || !atomVk || !occVk || !duoVk || waveUntil>=336u))
+        return fail("GPU03 needs Studio TUNE LIGHT ATOM and 336 DUO");
     const bool dualGpu=j.name.find("_GPU02")!=std::string::npos;
     if(dualGpu && (!cacheLevel || !bankVk || !atomVk || solo || traceVk || externalMoments))
         return fail("GPU02 needs Studio IM02 paired ATOM without TRACE");
@@ -2361,6 +2366,7 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetOrder(order);
         vkTrainer->SetLight(light,joint);
         vkTrainer->SetRaster(waveUntil,laneVk);
+        vkTrainer->SetTileCut(tileCut);
         vkTrainer->SetLoss(pool,.05f*l1,.05f*ss);
         vkTrainer->SetEyes(eyes);
         vkTrainer->SetTrainingWindow(options,uint32_t(4*pairSteps/5+1),emaPct*.01f,alphaFloor*.001f,transCut*.001f);
@@ -2513,7 +2519,7 @@ void Execute(void *,void *ptr) {
                 ok=uploadViews(ids,segErr,levelWidth,step);
                 vkSegUploadMs+=MonoNowMs()-t;
             }
-            if (tuneVk) vkTrainer->SetStream(occVk,sparseVk,traceVk,warpVk,step<lowSteps,step<quarterSteps?1u:0u);
+            if (tuneVk) vkTrainer->SetStream(occVk,sparseVk,traceVk,warpVk,step<lowSteps || tileCut!=0u,step<quarterSteps?1u:0u);
             vkTrainer->SetProfile(traceVk);
             if (ok) ok=vkTrainer->RunSegment(inG,seg,model.depthUnit,tm,ov,vmse,outG,segErr,resume,residentVk);
             vkTrainer->SetProfile(false);
@@ -2977,6 +2983,7 @@ void Execute(void *,void *ptr) {
      <<"\",\"engine\":\""<<JsonEscapeCommon(engineName)<<"\",\"gpu\":\""<<JsonEscapeCommon(gpu)
      <<"\",\"numPosedViews\":"<<n<<",\"landmarks\":"<<points.size()<<",\"numSplats\":"<<splats.size()
      <<",\"steps\":"<<step<<",\"viewPasses\":"<<step*(solo?1:2)
+     <<",\"gpuTile\":"<<tileCut
      <<",\"gpuPair\":"<<dualSteps
      <<",\"imPacked\":"<<(cacheLevel?"true":"false")
      <<",\"imTargetUploads\":"<<targetUploads<<",\"imTargetBytes\":"<<targetBytes
