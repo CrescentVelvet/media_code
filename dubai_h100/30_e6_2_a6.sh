@@ -52,7 +52,27 @@ if [ "${1:-}" = worker ]; then
     mkdir -p "$A6_CKPT_DIR" || exit 1
     RESUME=0
     [ "$A6_OUT_MODE" = resume ] && RESUME=1
-    FINAL_YAML="$A6_OUT/a6_run.yaml"
+    ATTEMPT="$A6_OUT"
+    if [ "$A6_OUT_MODE" = short ] && [ "${SLURM_RESTART_COUNT:-0}" -gt 0 ]; then
+        # Slurm reuses the original short command. Only atomic, intermediate
+        # checkpoints can resume here. 13b and a6_runtime still verify the run.
+        [ "$A6_STOP_STEPS" = 5000 ] || exit 1
+        for path in "$A6_CKPT_DIR"/*.pt; do
+            [ -e "$path" ] || continue
+            case "${path##*/}" in
+                "$(ckpt_name 2000)"|"$(ckpt_name 4000)")
+                    [ -s "$path" ] || { echo "❌ 空断点 $path"; exit 1; }
+                    RESUME=1 ;;
+                *) echo "❌ short 重排只允许 2K / 4K 中间断点，请核查 $path"; exit 1 ;;
+            esac
+        done
+        ATTEMPT="$A6_OUT/recovery_${SLURM_JOB_ID:-local}_$SLURM_RESTART_COUNT"
+        mkdir -p "$ATTEMPT" || exit 1
+        if [ -f "$A6_OUT/a6_samples_rank0.jsonl" ]; then
+            wc -l "$A6_OUT"/a6_samples_rank*.jsonl > "$ATTEMPT/previous_rows.txt" || exit 1
+        fi
+    fi
+    FINAL_YAML="$ATTEMPT/a6_run.yaml"
     A6_ARGS=(--src "$SNAP/a6_base.yaml" --dst "$FINAL_YAML"
              --data-list "$A6_DATA_LIST" --init-ckpt "$A6_INIT" --ckpt-dir "$A6_CKPT_DIR"
              --api-keys "$API_KEYS_PATH" --stop-steps "$A6_STOP_STEPS"
@@ -99,7 +119,7 @@ if [ "${1:-}" = worker ]; then
             --repo "$REPO" --cfg "$FINAL_YAML" --init "$A6_INIT" --manifest "$A6_MANIFEST" \
             --mode all --out "$A6_OUT/preflight_math.json" --cuda-gsplat) || exit 1
     fi
-    LOG="$A6_OUT/train.log"
+    LOG="$ATTEMPT/train.log"
     echo "🏋️ [A6] torchrun mode=$A6_OUT_MODE stop=$A6_STOP_STEPS nproc=$A6_NPROC_JOB resume=$RESUME $(date -Is)"
     "$E6_2_PY" -m torch.distributed.run --standalone --nproc_per_node="$A6_NPROC_JOB" \
         "$SNAP/13_exp448_train.py" --repo "$REPO" --config "$FINAL_YAML" > "$LOG" 2>&1

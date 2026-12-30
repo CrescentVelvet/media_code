@@ -2298,6 +2298,62 @@ def _make_real_a6_init(path: Path) -> int:
     return n
 
 
+def test_short_requeue() -> dict[str, Any]:
+    """Exercise the Slurm worker through its actual 13b CLI boundary, without CUDA."""
+    sh = HERE.parent / "dubai_h100" / "30_e6_2_a6.sh"
+    with tempfile.TemporaryDirectory(prefix="a6_requeue_") as tmp:
+        out = Path(tmp)
+        snap = out / "snapshot"
+        snap.mkdir()
+        # Capture the builder argv only. The real isolation and restart checks run separately.
+        probe = out / "record"
+        probe.write_text('#!/bin/bash\ncase "$1" in\n'
+                         '*/158_patch_a6_repo.py) mkdir -p "$A6_OUT/repo_2x" && touch "$A6_OUT/repo_2x/.a6-isolated" ;;\n'
+                         '*/13b_build_run_yaml.py) printf "%s\\n" "$@" > "$A6_OUT/args" ;;\n'
+                         '*) exit 7 ;;\nesac\n')
+        probe.chmod(0o700)
+        ck = out / "ckpt_short"
+        env = dict(os.environ, A6_OUT=tmp, A6_OUT_MODE="short", A6_SRC_REPO=tmp,
+                   E6_2_PY=str(probe), A6_INIT="init", A6_MANIFEST="manifest", A6_DATA_LIST="list",
+                   A6_CKPT_DIR=str(ck), A6_STOP_STEPS="5000", A6_NPROC_JOB="8",
+                   A6_BATCH_PER_GPU="1", A6_INPUT_W="1", A6_TARGET_DEPTH_W="2",
+                   A6_COVERAGE_W="3", A6_CHAMFER_W="4", A6_CALIB_FILE="locked",
+                   A6_WORKER_STOP_AFTER="yaml")
+        def check(restarts, expected):
+            args = out / "args"
+            args.unlink(missing_ok=True)
+            result = subprocess.run(["bash", str(sh), "worker"], cwd=tmp,
+                                    env=dict(env, SLURM_RESTART_COUNT=str(restarts)),
+                                    capture_output=True, text=True, timeout=20)
+            if expected is None:
+                assert result.returncode and not args.exists(), result.stdout
+                return
+            assert result.returncode == 0, (result.stdout, result.stderr)
+            argv = args.read_text().splitlines()
+            for key, value in {"--resume": expected, "--stop-steps": "5000",
+                               "--train-steps": "20000", "--ckpt-dir": str(ck)}.items():
+                assert argv[argv.index(key)+1] == value, (restarts, key, argv)
+            assert "--a6-require-calibration" in argv
+        check(0, "0")
+        (ck / "ckpt_0000000000002000.pt.tmp").write_bytes(b"partial")
+        check(1, "0")
+        (ck / "ckpt_0000000000002000.pt").write_bytes(b"saved")
+        check(1, "1")
+        check(0, "0")  # 13b must reject stale checkpoints on a fresh launch.
+        (ck / "ckpt_0000000000004000.pt").write_bytes(b"saved")
+        (out / "a6_samples_rank0.jsonl").write_text("{}\n")
+        check(2, "1")
+        attempt = out / ("recovery_" + (os.environ.get("SLURM_JOB_ID") or "local") + "_2")
+        assert (attempt / "previous_rows.txt").read_text().split()[0] == "1"
+        assert str(attempt / "a6_run.yaml") in (out / "args").read_text().splitlines()
+        (ck / "ckpt_0000000000004000.pt").write_bytes(b"")
+        check(3, None)
+        (ck / "ckpt_0000000000004000.pt").write_bytes(b"saved")
+        (ck / "ckpt_0000000000015000.pt").write_bytes(b"foreign")
+        check(4, None)
+        return {"resume_steps": [2000, 4000], "stop": 5000, "foreign_rejected": True}
+
+
 def test_worker_snapshot_and_ckpt_names() -> dict[str, Any]:
     """P0-A/E: real 30 worker on an unmarked source; 16-digit checkpoint names."""
     import re
@@ -5147,6 +5203,7 @@ def run_local_tests() -> tuple[dict[str, Any], list[str]]:
         ("h100_patch_and_training_loop", test_h100_patch_and_training_loop),
         ("gpu_probe_and_chamfer_gate", test_gpu_probe_and_chamfer_gate),
         ("worker_snapshot_and_ckpt_names", test_worker_snapshot_and_ckpt_names),
+        ("short_requeue", test_short_requeue),
         ("cross_dir_resume_fingerprint", test_cross_dir_resume_fingerprint),
         ("calibration_validation_round2", test_calibration_validation_round2),
         ("eval_main_gates_round2", test_eval_main_gates_round2),
