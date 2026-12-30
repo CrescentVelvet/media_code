@@ -1764,8 +1764,8 @@ void Execute(void *,void *ptr) {
     const float rate=j.name.find("_BOOST")!=std::string::npos ? 3.f :
                      j.name.find("_RAPID")!=std::string::npos ? 2.f : 1.f;
     auto decayAt=[&](int k){return rate*(1.f-.85f*float(k+1)/std::max(1,pairSteps));};
-    const int quarterPct=knob("_Q",99,pyramid?40:0);
-    const int halfEndPct=knob("_H",99,pyramid||j.name.find("_COARSE")!=std::string::npos?60:10);
+    const int quarterPct=knob("_Q",99,late?50:pyramid?40:0);
+    const int halfEndPct=knob("_H",99,late?80:pyramid||j.name.find("_COARSE")!=std::string::npos?60:10);
     if (quarterPct<0||halfEndPct<quarterPct||(quarterPct&&!pyramid&&!late)) return fail("Invalid pyramid schedule");
     const int quarterSteps=pairSteps*quarterPct/100;
     const int lowSteps=std::max(2,pairSteps*halfEndPct/100);
