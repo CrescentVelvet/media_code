@@ -123,6 +123,27 @@ def _sha256_file(path):
     return h.hexdigest()
 
 
+def _build_model_compat(model_class, cfg, base_state, device):
+    """加载 A1/B4/E8 等整模型 state：允许已知非推理键差异，其余结构错配立即 fail。
+
+    E8_50K 等旧 ckpt 不含 loss_computer.*（推理模式不构造该模块），且带
+    attention2/3.coeffs_*（PRoPE persistent=False 缓冲）。这不是结构错配。
+    """
+    model = model_class(cfg)
+    res = model.load_state_dict(base_state, strict=False)
+    prope_re = re.compile(r"^(?:m\d+\.)?attention[23]\.coeffs_(?:x|y)(?:_single)?_[01]$")
+    bad_missing = [k for k in res.missing_keys
+                   if not k.startswith(("loss_computer.", "pose_regressor."))]
+    bad_unexp = [k for k in res.unexpected_keys
+                 if not (k.startswith(("loss_computer.", "pose_regressor.")) or prope_re.match(k))]
+    if bad_missing or bad_unexp:
+        raise RuntimeError(f"❌ checkpoint 结构不匹配 missing={bad_missing[:3]} unexpected={bad_unexp[:3]}")
+    model.to(device)
+    model.eval()
+    model.requires_grad_(False)
+    return model
+
+
 def _ckpt_steps(train_dir):
     out = {}
     for p in sorted(Path(train_dir).glob("ckpt_*.pt")):
@@ -539,8 +560,8 @@ def main():
     cfg = m153.load_config(Path(args.cfg), Path(args.train_list), Path(args.repo))
     base_state = m153.load_a1_state(a1_path)
     model_a1 = m153.build_model(model_class, cfg, base_state, dev, freeze=True)
-    model_b4 = m153.build_model(model_class, cfg, m153.load_a1_state(b4_path), dev, freeze=True)
-    model_e8 = m153.build_model(model_class, cfg, m153.load_a1_state(e8_path), dev, freeze=True)
+    model_b4 = _build_model_compat(model_class, cfg, m153.load_a1_state(b4_path), dev)
+    model_e8 = _build_model_compat(model_class, cfg, m153.load_a1_state(e8_path), dev)
 
     def load_53(step):
         p = Path(args.train_dir) / f"ckpt_{step:016d}.pt"
