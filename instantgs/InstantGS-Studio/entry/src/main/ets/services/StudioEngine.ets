@@ -92,7 +92,9 @@ export function recipe(mode: number, elapsedMs: number): string {
   // Leave headroom for exporting the PLY, committing the gallery entry,
   // disposing temporary frames, opening the model and drawing a first frame.
   const budget = Math.max(10, Math.min(91, Math.floor((9380 - elapsedMs) / 100)))
-  return mode === 0 ? 'QP480' + base + '_LIMIT_BUDGET' + budget : 'QP1000' + base + '_GROW'
+  // Retain the original pair plan and time budget. Geometry guards stay opt-in.
+  const training = mode === 0 ? 'QP480' + base + '_LIMIT_BUDGET' + budget : 'QP1000' + base + '_GROW'
+  return training + '_IM01_IM02'
 }
 
 export async function prepareClip(store: StudioStore, item: StudioItem): Promise<StudioItem> {
