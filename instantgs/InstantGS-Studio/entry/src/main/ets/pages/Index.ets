@@ -476,6 +476,11 @@ struct Index {
     if (this.keep && !this.store.stored(this.take.id) && !this.saveClip()) { return }
     this.pauseVideo()
     this.message = ''
+    // Create the paused GL surface during training so cold shader setup
+    // overlaps camera estimation. Reuse the same XComponent for the result.
+    this.expanded = false
+    this.viewReady = false
+    native.viewerSetPaused(true)
     this.page = 'train'
     this.busy = true
     this.step = 0
@@ -564,6 +569,7 @@ struct Index {
     this.scene = item
     this.message = ''
     this.busy = false
+    if (fromTraining && this.viewerSurfaceReady) { this.loadModel() }
   }
 
   private async loadModel(): Promise<void> {
@@ -1086,8 +1092,9 @@ struct Index {
         this.cameraPage()
       } else if (this.page === 'review') {
         this.reviewPage()
-      } else if (this.page === 'viewer') {
+      } else if (this.page === 'viewer' || this.page === 'train') {
         this.viewerPage()
+        if (this.page === 'train') { this.processingPage() }
       } else {
         this.processingPage()
       }
