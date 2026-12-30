@@ -1,0 +1,133 @@
+# A7 使用 156 的分组 RGB 和几何配置接口。深度与 Chamfer 由 163 calib 标定后写入。
+model:
+  class_name: src.commands.exp448_entry.A7TwoExpert
+  dim1: 256
+  dim2: 512
+  dim3: 1024
+  num_register_tokens: 4
+  head_dim: 64
+  inter_multi: 4
+  qk_norm: true
+  stage1_nlayer: 2
+  stage2_nlayer: 4
+  stage3_nlayer: 8
+  group_size: 2
+  patch_size: 8
+  gaussians_per_patch: 16
+  in_channels: 12
+  gaussians:
+    sh_degree: 1
+    opacity_degree: 0
+    near_plane: 0.01
+    far_plane: 1000000.0
+    scale_bias: -6.9
+    scale_max: -1.2
+    opacity_bias: -2.0
+    align_to_pixel: true
+    max_dist: 500.0
+  da_model_name: da3-giant
+  da_model_weights_path: ""
+  mvp_weights_path: ""
+
+data:
+  data_path: ""
+  a6_mode: "on"
+  a6_scannetpp_span: [20, 40]
+  a6_manifest: ""
+  a6_context_views: 10
+  a6_novel_views: 5
+  input_frame_select_type: uniform
+  target_frame_select_type: uniform
+  target_has_input: true
+  shuffle_input_prob: 0.0
+  reverse_input_prob: 0.0
+  square_crop: true
+  scene_scale: 1.0
+  seed: 777
+  resize_h: 768
+  resize_w: 768
+  depth_mode: "on"
+  depth_erode_px: 1
+  a6_opaque_erode_px: 2
+
+training:
+  use_amp: true
+  use_tf32: true
+  amp_dtype: bf16
+  api_key_path: ""
+  num_views: [10]
+  target_views: [15]
+  res_dict:
+    - [768, 768]
+  batch_size_per_gpu: [1]
+  weight_decay: 0.05
+  beta1: 0.9
+  beta2: 0.95
+  train_steps: 60000
+  checkpoint_every: 2000
+  grad_accum_steps: 1
+  grad_checkpoint_every: 1
+  grad_clip_norm: 1.0
+  l2_loss_weight: 1.0
+  lpips_loss_weight: 0.0
+  perceptual_loss_weight: 0.2
+  trans_loss_weight: 0.0
+  rot_loss_weight: 0.0
+  intrinsics_loss_weight: 0.0
+  num_threads: 8
+  num_workers: 4
+  prefetch_factor: 2
+  a6_context_weight: 0.6
+  a6_novel_weight: 0.4
+  a6_perceptual_weight: 0.2
+  a6_input_distance_weight: 1000.0
+  a6_target_depth_weight: 0.0
+  a6_coverage_weight: 0.0
+  a5_target_coverage_weight: 0.0
+  a6_chamfer_weight: 0.0
+  a6_coverage_goal_opaque: 0.98
+  a6_coverage_goal_regular: 0.90
+  a6_depth_alpha_min: 0.05
+  a6_depth_smooth_beta: 0.001
+  a6_chamfer_start_step: 3000
+  a6_chamfer_ramp_end: 4000
+  a6_chamfer_grid_side: 24
+  a6_chamfer_max_normalized: 0.20
+  a6_visibility_tau_abs_m: 0.01
+  a6_visibility_tau_rel: 0.005
+  a6_visibility_tau_abs_m_by_source:
+    hypersim: 0.01
+    ue: 0.01
+    gobjaverse: 0.01
+    blendedmvs: 0.0
+    wildrgbd: 0.01
+    scannetpp: 0.01
+  a6_visibility_tau_rel_by_source:
+    hypersim: 0.005
+    ue: 0.005
+    gobjaverse: 0.005
+    blendedmvs: 0.02
+    wildrgbd: 0.008
+    scannetpp: 0.01
+  a6_visibility_multi: 1.0
+  a6_visibility_single: 0.7
+  a6_visibility_occluded: 0.2
+  a6_visibility_unknown: 1.0
+  a6_dl_soft_min: 0.2
+  a6_dl_soft_scale: 0.8
+  a6_random_bg_prob: 0.25
+  a6_random_bg_seed: 777
+
+a7:
+  activation: sh_2tanh_v1
+  protect: 1000
+  protect_warmup: 200
+  protect_dc_lr: 0.00005
+  transition: 500
+  joint_dc_lr: 0.00001
+  joint_lr: 0.0000015
+  direction_lr: 0.00001
+  refine_dc_lr: 0.000005
+  refine_lr: 0.0000005
+  refine_steps: 20000
+  ema_decay: 0.999
