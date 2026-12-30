@@ -2278,8 +2278,8 @@ void Execute(void *,void *ptr) {
     if(tileCut && (!tuneVk || !light || !atomVk || !occVk || !duoVk || waveUntil>=336u))
         return fail("GPU03 needs Studio TUNE LIGHT ATOM and 336 DUO");
     const bool dualGpu=j.name.find("_GPU02")!=std::string::npos;
-    if(dualGpu && (!cacheLevel || !bankVk || !atomVk || solo || traceVk || externalMoments))
-        return fail("GPU02 needs Studio IM02 paired ATOM without TRACE");
+    if(dualGpu && (!cacheLevel || !bankVk || !atomVk || solo || externalMoments))
+        return fail("GPU02 needs Studio IM02 paired ATOM without external moments");
     uint32_t dualSteps=0;
     int packedWidth=0, targetUploads=0;
     uint64_t targetBytes=0;

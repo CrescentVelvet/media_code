@@ -705,10 +705,12 @@ public:
         auto* meta = static_cast<uint32_t*>(bufs_[B_TILE_META].mapped);
         if(dual_) {
             if(!packed_width_ || !atomic_ || !grouped_ || !higher_ || !bank_ || !merged_adam_ || !affine_ ||
-               profile_ || sweep_ || patch_loss_ || pool_ || reducer_ || moment_ || eye_) {
-                err="Dual pass requires Studio packed SH3 ATOM AFFINE without tracing";return false;
+               sweep_ || patch_loss_ || pool_ || reducer_ || moment_ || eye_) {
+                err="Dual pass requires Studio packed SH3 ATOM AFFINE";return false;
             }
-            std::fill_n(static_cast<uint32_t*>(second_[B_TILE_META].mapped)+kMetaOverflow,5u,0u);
+            auto* otherMeta=static_cast<uint32_t*>(second_[B_TILE_META].mapped)+kMetaOverflow;
+            std::fill_n(otherMeta,5u,0u);
+            if(profile_)std::fill_n(otherMeta+25u,7u,0u);
             if(!FlushWhole(second_[B_TILE_META])) {err="Dual meta upload failed";return false;}
         }
         std::fill_n(meta+kMetaOverflow,5u,0u);
@@ -764,7 +766,9 @@ public:
                 // Indirect job counts can differ between eyes, so use separate indirect buffers.
                 auto stage=[&](PipelineSlot op,uint32_t x,uint32_t y,uint32_t z,Push p) {
                     if(!dual) {Dispatch(op,x,y,z,p);return;}
-                    if(vi!=0)return;
+                    // The first slot measures both dispatches. Reserve a zero for
+                    // eye B so serial scoring steps use the same timing layout.
+                    if(vi!=0) {if(profile_)EmptyProfile(); return;}
                     Dispatch(op,x,y,z,p,true,1);
                     if(op==P_GROUP_PROJECT)p.u1=vids[1];
                     if(op==P_AFFINE1 || op==P_AFFINE2)p.u1=vids[1]*n_pix;
@@ -917,7 +921,12 @@ public:
             if(!InvalidateWhole(second_[B_TILE_META]) || !InvalidateWhole(second_[B_WORK])) {
                 err="Dual readback failed";return false;
             }
-            overflow|=static_cast<const uint32_t*>(second_[B_TILE_META].mapped)[kMetaOverflow];
+            const auto* m=static_cast<const uint32_t*>(second_[B_TILE_META].mapped)+kMetaOverflow;
+            overflow|=m[0];
+            if(profile_) {
+                for(unsigned k=2;k<=4;++k) meta[kMetaOverflow+k]+=m[k];
+                for(unsigned k=25;k<=31;++k) meta[kMetaOverflow+k]+=m[k];
+            }
         }
         dense_tile_max_ = std::max(dense_tile_max_, meta[kMetaOverflow+1]);
         const auto* work = static_cast<const IgsFloat4*>(bufs_[B_WORK].mapped);
@@ -1153,8 +1162,8 @@ private:
         // Sample only the first pair, always 13 slots per eye + one update.
         // A diagnostic draw is optional and must not shift the second eye's slots.
         const bool record_ts = profile_ && slot!=P_QUALITY && slot!=P_GUARD &&
-                               TimestampSupported() && profile_count_+2u<=54u;
-        if (record_ts) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pool_, profile_count_++);
+                               TimestampSupported() && profile_count_+(eyeBatch==2?1u:2u)<=54u;
+        if (record_ts && eyeBatch!=2) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pool_, profile_count_++);
         vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_[slot]);
         vkCmdPushConstants(cmd_, pl_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &pc);
         if (slot==P_RANK && pc.u3!=0u) {
