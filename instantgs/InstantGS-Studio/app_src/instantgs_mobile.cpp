@@ -1695,12 +1695,13 @@ void Execute(void *,void *ptr) {
     if (slim && !wide) return fail("_SLIM requires _WIDE");
     model.densityMode=j.name.find("_REBAL")!=std::string::npos ? 2 : j.name.find("_REFILL")!=std::string::npos ? 1 : 0;
     if (model.grow && (!slim || !aniso)) return fail("_GROW requires _ANISO and _SLIM");
+    if (slim && !model.grow) model.liveLimit=64000;
     const int capacity=knob("_MAX",99);
     if (capacity && (capacity<36||!slim||model.grow)) return fail("MAX requires 36..99 and SLIM without GROW");
     if (capacity) model.liveLimit=capacity*1000;
     const bool dense=j.name.find("_DENSE")!=std::string::npos;
     const bool fixedPool=j.name.find("_FIXED")!=std::string::npos;
-    int seedBudget=dense?156000:72000;
+    int seedBudget=dense?156000:slim?36000:72000;
     const bool tracks=j.name.find("_TRACKS")!=std::string::npos;
     const bool mixed=j.name.find("_MIX")!=std::string::npos;
     const bool hull=j.name.find("_HULL")!=std::string::npos;
