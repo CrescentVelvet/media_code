@@ -11,7 +11,8 @@ GLSLANG = shutil.which("glslangValidator") or shutil.which("glslang")
 VALIDATOR = shutil.which("spirv-val")
 HERE = Path(__file__).resolve().parent
 KERNELS = ("clear_counts project bin_count prefix bin_fill sort forward loss_base "
-           "loss_ssim1 loss_ssim2 reduce_mse backward backward_pipe backward_portable reduce_params adam").split()
+           "loss_ssim1 loss_ssim2 reduce_mse backward backward_pipe backward_portable reduce_params adam "
+           "backward_stream").split()
 
 
 def generate(src, kernels, output, legacy=False):

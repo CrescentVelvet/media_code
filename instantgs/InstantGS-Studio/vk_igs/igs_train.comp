@@ -793,6 +793,7 @@ void raster_forward() {
     if (!live) return;
 #else
     for (uint i = 0u; i < count; ++i) {
+        if (enabled(kOcc) && trans < 0.002) break;
 #ifdef K_FORWARD_BLOCK
         if (enabled(kCheckpoint) && i!=0u && (i & (kChunk-1u))==0u)
             work[chunkStart(tile,off,i/kChunk)+gl_LocalInvocationIndex]=vec4(rgb,trans);
@@ -815,6 +816,7 @@ void raster_forward() {
         float kernel = exp2(-0.7213475204444817 * d2);
         float alpha = uv.w * kernel;
         bool valid = inside && (d2 <= 10.0) && (alpha >= 0.003) && (trans >= 0.002);
+        if (enabled(kOcc) && valid) last=i+1u;
         float a = valid ? alpha : 0.0;
         float w = a * trans;
         rgb += rw.rgb * w;
@@ -822,6 +824,7 @@ void raster_forward() {
     }
 #endif
     work[kWorkFinal * kMaxN + uint(py) * pc.u0 + uint(px)] = vec4(rgb, trans);
+    if (enabled(kOcc)) work[kLast+uint(py)*pc.u0+uint(px)].x=float(last);
 }
 
 void loss_base() {
@@ -1110,6 +1113,28 @@ void backward() {
     if (enabled(kCheckpoint)) count=min(kChunk,count-start);
 #endif
     uint originalCount=count, writes=0u;
+    if (enabled(kOcc)) {
+        uint a=in0?uint(work[kLast+pix0].x):0u;
+        uint b=in1?uint(work[kLast+pix1].x):0u;
+#if defined(K_BACKWARD_BLOCK)
+        // A terminated pixel may have no state stored for this chunk. The
+        // last accepted hit bounds both the loads and all subsequent work.
+        in0=a>start; in1=b>start;
+        a-=min(a,start); b-=min(b,start);
+#ifdef K_BACKWARD_MASK
+        length0=a; length1=b;
+#endif
+        if (chunk>0u) {
+            uint state=chunkStart(tile,off,chunk)+lane+offsetY;
+            vec4 p0=in0?work[state]:vec4(0.0);
+            vec4 p1=in1?work[state+32u]:vec4(0.0);
+            cpre0=p0.rgb; tpre0=p0.w;
+            cpre1=p1.rgb; tpre1=p1.w;
+            off+=start;
+        }
+#endif
+        count=min(count,subgroupMax(max(a,b)));
+    }
     vec3 grad0=in0?work[kWorkLoss*kMaxN+pix0].xyz:vec3(0.0);
     vec3 grad1=in1?work[kWorkLoss*kMaxN+pix1].xyz:vec3(0.0);
     vec3 final0=in0?work[pix0].xyz:vec3(0.0);

@@ -87,7 +87,7 @@ export function preset(mode: number): string {
 
 export function recipe(mode: number, elapsedMs: number): string {
   const base = '_WIDE_BOOST_ANISO_AXIS_SLIM_PYR_LIVE_ROT_LATE_CUT_MIP_PREVIEW_VKELL_FASTVK_REFILL' +
-    '' +
+    '_OCC' +
     ''
   return 'QP1000' + base
 }

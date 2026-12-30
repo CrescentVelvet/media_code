@@ -1108,7 +1108,7 @@ private:
             { vk::kSpv_igs_train_adam, vk::kSpv_igs_train_adam_Bytes, "adam" },
             { vk::kSpv_igs_train_backward_pipe, vk::kSpv_igs_train_backward_pipe_Bytes, "backward_pipe" },
             { vk::kSpv_igs_train_backward_portable, vk::kSpv_igs_train_backward_portable_Bytes, "backward_portable" },
-            { nullptr, 0u, "backward_stream" },
+            { vk::kSpv_igs_train_backward_stream, vk::kSpv_igs_train_backward_stream_Bytes, "backward_stream" },
             { nullptr, 0u, "dens_mark" },
             { nullptr, 0u, "dens_cut" },
             { nullptr, 0u, "dens_scan" },
