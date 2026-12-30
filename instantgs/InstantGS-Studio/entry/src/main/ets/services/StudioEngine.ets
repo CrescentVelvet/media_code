@@ -82,7 +82,8 @@ export const frameLimit: number = 120
 export const minFrames: number = 12
 
 export function preset(mode: number): string {
-  return mode === 0 ? '快速' : '精细'
+  // IDs 0 and 1 are persisted with existing models.
+  return mode === 0 ? '快速' : mode === 2 ? '均衡' : '精细'
 }
 
 export function recipe(mode: number, elapsedMs: number): string {
@@ -93,8 +94,9 @@ export function recipe(mode: number, elapsedMs: number): string {
   // disposing temporary frames, opening the model and drawing a first frame.
   const budget = Math.max(10, Math.min(91, Math.floor((9380 - elapsedMs) / 100)))
   // Retain the original pair plan and time budget. Geometry guards stay opt-in.
-  const training = mode === 0 ? 'QP480' + base + '_LIMIT_BUDGET' + budget : 'QP1000' + base + '_GROW'
-  // The 1000-step path can amortize the additional per-eye scratch buffers.
+  const fixed = mode === 2 ? 'QP900' : 'QP1000'
+  const training = mode === 0 ? 'QP480' + base + '_LIMIT_BUDGET' + budget : fixed + base + '_GROW'
+  // Both fixed-step presets use the same density and SH schedule ratios.
   // Keep TRACE off outside profiling runs and leave the timed preset unchanged.
   const fixedOptions = '_GPU02_GPU03_GPU04_GPU05_GPU06_VEC2_GPU07'
   return training + '_IM01_IM02' + (mode === 0 ? '' : fixedOptions)

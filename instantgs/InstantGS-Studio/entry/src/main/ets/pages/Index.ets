@@ -904,8 +904,9 @@ struct Index {
             Text('Vulkan    /    SH 3').fontColor(secondary).fontSize(12)
           }.width('100%')
           Row({ space: 10 }) {
-            this.presetButton(0, '最多 480 步\n6.4 万高斯上限')
-            this.presetButton(1, '1,000 步，耗时较长\n12 万高斯上限')
+            this.presetButton(0, '最多 480 步\n上限 6.4 万点')
+            this.presetButton(2, '900 步\n上限 12 万点')
+            this.presetButton(1, '1,000 步\n上限 12 万点')
           }.width('100%')
         }.width('100%')
       }.layoutWeight(1).scrollBar(BarState.Off)
