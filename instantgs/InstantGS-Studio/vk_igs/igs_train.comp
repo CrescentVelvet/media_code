@@ -6,6 +6,16 @@
 #define K_COMPACT_B
 #endif
 // Separate the adjoint rewrite from the reduction and store variants.
+// Reuse paired vertical pixel math with the degree-aware GPU-04
+// scatter. Unlike the old TWIN/SPAN pipelines, keep private gradients.
+#ifdef K_BACKWARD_VEC2
+#define K_BACKWARD_ROW
+#define K_BACKWARD_TWIN
+#endif
+#ifdef K_BACKWARD_HIT2
+#define K_BACKWARD_ROW
+#define K_BACKWARD_SPAN
+#endif
 #ifdef K_BACKWARD_RESID
 #define K_BACKWARD_ROW
 #define K_BACKWARD_DOT
