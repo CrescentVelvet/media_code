@@ -42,8 +42,16 @@ namespace loopgs::igs {
 namespace {
 constexpr int W = Side, Band = 14, Threads = 8;
 
+// The shared pool only waits for threads dispatched to the current call.
+// In particular, a six-band 84x84 image followed by an eight-worker pass
+// must not leave two late observers of an earlier generation. Use a fixed
+// participant count. The two extra workers do no pixel work but acknowledge
+// the same barrier as the others. Retain cyclic, deterministic ownership.
 template<class Fn> inline void TrainFor(int n,Fn&& fn) {
-    ParallelForCommon(Threads,n,fn);
+    if (n<=1) { if (n==1) fn(0,0); return; }
+    ParallelForCommon(Threads,std::max(Threads,n),[&](int i,int tid) {
+        if (i<n) fn(i,tid);
+    });
 }
 std::mutex inputMutex;
 Input pending;
