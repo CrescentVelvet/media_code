@@ -727,7 +727,7 @@ public:
                 // All banked projections already count their own tiles. Keep
                 // portable SSIM available for short-subgroup regressions.
                 if (!fused_ && !bank_) Dispatch(P_BIN_COUNT, groups_g, 1u, 1u, pc); else EmptyProfile();
-                const bool wave=false;
+                const bool wave=width<=wave_until_ && block_backward_;
                 const auto compact=0u;
                 pc = Push{}; pc.u0 = num_tiles; pc.u1=compact; Dispatch(P_PREFIX, 1u, 1u, 1u, pc);
                 pc = Push{}; pc.u0 = n_gauss; pc.u1 = tiles_x; pc.u2 = tiles_y; pc.f0 = depth_unit;
@@ -1264,7 +1264,7 @@ private:
             { nullptr, 0u, "sh_project" },
             { nullptr, 0u, "sh_adam" },
             { nullptr, 0u, "sh_apply" },
-            { nullptr, 0u, "forward_wave" },
+            { vk::kSpv_igs_train_forward_wave, vk::kSpv_igs_train_forward_wave_Bytes, "forward_wave" },
             { nullptr, 0u, "backward_lane" },
             { nullptr, 0u, "backward_add" },
             { nullptr, 0u, "loss_pool" },

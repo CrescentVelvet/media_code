@@ -16,7 +16,8 @@ KERNELS = ("clear_counts project bin_count prefix bin_fill sort forward loss_bas
            "forward_block backward_block forward_cache backward_cache project_fused loss_fused "
            "reduce_adam backward_lean sort_rank forward_mask forward_cache_mask backward_mask backward_atom "
            "bank_project bank_reduce bank_adam bank_mark bank_apply "
-           "forward_duo").split()
+           "forward_duo "
+           "forward_wave").split()
 
 
 def generate(src, kernels, output, legacy=False):
