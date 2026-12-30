@@ -1,0 +1,17 @@
+.hvigor/
+.idea/
+.sign/
+*.p12
+*.cer
+*.p7b
+*.hap
+local.properties
+build/
+oh_modules/
+entry/src/main/cpp/runtime/
+.cxx/
+__pycache__/
+oh-package-lock.json5
+*.keystore
+*.pem
+*.key

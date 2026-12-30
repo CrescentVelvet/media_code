@@ -1,0 +1,6 @@
+{
+  "layeredImage": {
+    "background": "$media:plate",
+    "foreground": "$media:mark"
+  }
+}

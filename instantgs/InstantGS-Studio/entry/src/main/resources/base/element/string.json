@@ -1,0 +1,20 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "InstantGS 手机端三维重建"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "拍摄、重建与浏览 3D 高斯场景"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "InstantGS"
+    },
+    {
+      "name": "camera_perm_reason",
+      "value": "拍摄多角度画面，估计相机位姿并在本机重建三维场景。"
+    }
+  ]
+}
