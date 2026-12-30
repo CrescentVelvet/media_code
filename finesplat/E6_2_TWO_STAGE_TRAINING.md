@@ -19,7 +19,7 @@ E8-1-A1 50K（共同起点，768² / p8 / gpp16）
 ├── E6-2-A2 60K  只训练深度，已完成
 │   ├── E6-2-B2  颜色清零，用 V1 继续训练，60K 已完成，留作对照
 │   ├── E6-2-B3  几何严格冻结，只训颜色，12K 完成，选 10K
-│   ├── E6-2-A7  清零颜色，SH0 → SH1，局部随机背景，无显式 α 损失，本地诊断通过，未训练
+│   ├── E6-2-A7  清零颜色，SH0 → SH1，局部随机背景，无显式 α 损失，首审待修复，未训练
 │   └── E6-2-A5  从 A2 暖启动，60K 及最终快评完成，优先比较 50K / 60K
 │       ├── E6-2-A6  七源联合精修，85 个训练候选未过审，HS 和 ScanNet++ 待处理（未训练）
 │       └── A5 +20K   原配方条件备选，无需先于 A6 进行
@@ -34,7 +34,10 @@ E8-1-A1 50K（共同起点，768² / p8 / gpp16）
 - **A4** 从 E8-1-A1 50K EMA 独立训练 60K。Hypersim / UE / G-Objaverse / BlendedMVS / WildRGB-D = 31.25 / 25 / 18.75 / 12.5 / 12.5。DL3DV 只评测，无教师。冻结 tokenizer、register、第一组 merge / resize、S1/S2 与 SH 行。开放 S3（含第二组 merge / resize）、DPT、解码器 LayerNorm 与 176 行几何权重。输入深度、渲染深度、覆盖和脸前干扰共同监督，UE 人脸加权。先验五源，再做 200 步短测，通过才正式训练。见 [A4 冻结 §3.2–3.3、遗忘 §4.5、交接 §9](E6_2_A4_FACE_GEOMETRY.md)。
 - **A5** 从 A2 60K EMA 只加载权重，网络和 bias 不改，优化器、调度器、步数从零。六源固定 25 / 20 / 15 / 10 / 10 / 20，RGB 全开，五源深度保留输入 L1 并加目标渲染深度、alpha 覆盖和双向可见表面 Chamfer，DL3DV 只做外观。全部参数允许更新，以低学习率和几何锚保留 A2 的墙地平整收益，重点补回人物透明和漏覆盖。正式训练 134244162 已完成 30K 快评。HS 覆盖接近 A1，深度 MAE 在 64/75 个场景优于 A1。DL 留出仍低 2.08 dB，HS / DL 输入全图合计 0/99 胜。见 [30K 逐场景复盘](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-30k)。
 - **A5 选档**　[50K / 60K 最终快评](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#L361) 已完成。两档在 HS、DL 留出上基本平台。[同窗回查](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-real-audit)已覆盖 UE、DL、Wild 四档和 HS、ScanNet++ 两档。60K 的 DL 一致性较好，50K 的墙地离面贡献较低，两档在有标区域的离面贡献均高于 A2。暂未锁定起点。
-- **[A7](E6_2_A7_PROGRESSIVE_SH.md)** 从 A2-60K EMA 独立出发，只清零 SH 颜色行。保留 A2 旋转和 opacity，采用 B006 颜色限幅。前 1K 只训 DC，再标定三项几何监督、联合训练 SH0。每 5K 评测，最早 15K 经连续两段同窗判断和人工复核才可解锁 SH1。见[运行与验收](E6_2_A7_PROGRESSIVE_SH.md#a7-run)和[本地验证与数据风险](E6_2_A7_PROGRESSIVE_SH.md#a7-local)。尚无训练结果。
+- **[A7](E6_2_A7_PROGRESSIVE_SH.md)** 从 A2-60K EMA 独立出发，只清零 SH 颜色行，保留 A2 旋转和 opacity，采用 B006 颜色限幅。**首轮审查暂不放行。** 真实单窗初始几何、合成非零 DC 解锁 RGB 最大差均为 0，尚无训练结果。
+  - **当前任务**　按[首轮清单](E6_2_A7_PROGRESSIVE_SH.md#a7-review1)修复 4 项 P0 和 7 项 P1，先核七源、HS 区域分母与 ScanNet++ 位姿，重测收敛误放行、断点与 SH1 首步。见[交付顺序](E6_2_A7_PROGRESSIVE_SH.md#a7-handoff)。
+  - **SH0**　复审放行后先对拍和独立 8 卡 200 步预检，从 A2 重新起算 1K 只训 DC，32 窗三项标定后联合训练。每 5K 同窗评测，最早 15K 同时核两个 5K 间隔、10K 累计趋势、A5 与历史合格 SH0。按[五种结果](E6_2_A7_PROGRESSIVE_SH.md#a7-sh0-gate)分流，40K 停下复盘。
+  - **SH1**　仅 `READY_FOR_SH1` 加人工确认可进入[切换验收](E6_2_A7_PROGRESSIVE_SH.md#a7-sh1-gate)。模型与 EMA 分别验 T0–T2 无损、T3 首步漂移和中断恢复。通过后才到 +2K，再分段至最多 +20K。与 A5、最佳 SH0 同窗比较，留出或几何退化则回退。
 - **[A6](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md)**（2026-12-30）[第四轮本地修复](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-round4-fix)已处理 [P0-H/I 对拍](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-parity-round4)及 P0-F/B、P1-A/C/G/J/H：`159` 35/35 项、`161` 自检、`156` 163-key 同构均通过，真实双进程 Gloo 证明异常步不推进训练状态，标定生成/消费与全量评测/掩码审计回归通过。**仍未训练**，[H100 启动复核](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-h100-review)中 gsplat 和 VGG 通过，[启动问题修复](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-launch-fix)已通过本地回归，[七源实审](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-real-audit)有 85 个训练候选被拒，HS 固定窗只有 71/75 例两类均有有效 GT，ScanNet++ 原始位姿存在异常跳变。待数据和几何复核后再进 GPU 专项。A5 起点和四系数均未锁定。从 A5 几何合格的最佳 EMA 暖启动，按 [case25 和 34 例复盘](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-case25) 保留六项联合改动。10 输入 + 5 新视角分组监督、GT 可见性、可靠表面 α 0.98、局部随机背景、DL 新视角停止梯度 α 加权和真实域配比调整，单次前向，不改网络，不拆消融。
   - **[七源配方](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-data)** 按 Hypersim / UE / G-Objaverse / BlendedMVS / WildRGB-D / ScanNet++ / DL3DV = **15 / 20 / 10 / 5 / 5 / 10 / 35%**。六个深度源合计 65%。独立 A6 manifest，Wild 三类 911/30，ScanNet++ 856/50，先试跨度 20–40。UE 373 训练，A5 已见的 9 例只作回归，34 例最终验收。
   - **[第四轮修复结果](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-round4-fix)**　`159` 用真实加载链绑定共享 A4 并统一 ED/α 维度，CPU 替身主流程 `parity`/`all` 正例与六类负例通过；`158` 把跨 rank 坏步归约提前到全部更新之前；`161→13b` 完成七源 RGB/六源几何、170 项零注入、真实 32 窗重试链与独立门禁重算；`160` 通过 HS 75、Wild 30、DL 24、ScanNet++ 50×2、UE 9/3 与 34/5、Hisi 1–34 全量门禁及墙地私有掩码/审计入口回归。原 P1-D 由 P0-H/I 联合验收。
@@ -63,7 +66,7 @@ E6-5-1 是诊断，不产生续训权重。E6-5-2 的复核与海思补测已完
 | [A4](E6_2_A4_FACE_GEOMETRY.md) | 固定 S1/S2 后，五源深度训练能否减少脸部漂浮点并保留真实域能力？ | 先验冻结，再对 A2 评几何，对 E8 评真实域。只跑一组正式训练 |
 | [A5](E6_2_A5_DATA_DRIVEN_REFINEMENT.md) | A2 的墙地平整收益能否保留，同时用六源联合训练修回人物透明、漏覆盖和颜色？ | 从 A2 暖启但重置训练状态，首轮一条联合精修，不占 B 编号；不预设严格几何保持 |
 | [A6](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md) | 同一条训练能否恢复人物细节、减少轻微漏光，同时保留 A5 墙地几何和新视角能力？ | A5 选定 EMA 作直接对照，E8 作外观参照。先检查墙地几何与 HS/DL/ScanNet++ 独立留出，再按海思 34 例输入画质、人物盲评和覆盖选档 |
-| [A7](E6_2_A7_PROGRESSIVE_SH.md) | 先重学视角无关颜色、再解锁一阶方向项，能否保住几何并改善实拍细节？ | 比较 A2、B2、B3、A5 及最佳 SH0。A2 清色核几何和覆盖，SH1 解锁另核 RGB 连续性。与 E8、B006 同窗评测 |
+| [A7](E6_2_A7_PROGRESSIVE_SH.md) | 先重学视角无关颜色、再解锁一阶方向项，能否保住几何并改善实拍细节？ | A2 核清色几何，B2/B3 作历史对照。以 A5 与最佳 SH0 核 HS、DL、海思 self 和 8+2，复核 case25 镜框与手。与 E8、B006 同窗评测。见[切换与采用](E6_2_A7_PROGRESSIVE_SH.md#a7-sh1-gate) |
 | B1 | 允许共享特征更新能否追回画质，几何会变化多少？ | 对照 A1、B4、E8 同窗口评测，V1 不保证冻结 |
 | B2 | 只截断渲染到位置的直接梯度，能否在恢复颜色时保住几何？ | 取 4K、60K 与 A2 对照，检查几何是否退化 |
 | B3 | 在 A2 几何固定时能恢复多少颜色？ | DL3DV 留出 +2.76 dB，仍落后 E8 7.44 dB，Hypersim 覆盖率仍为 0.808 |

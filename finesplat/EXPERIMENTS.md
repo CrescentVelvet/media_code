@@ -10,7 +10,7 @@
 >
 > **[E6-2-A6 七源联合精修](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-round4-fix) · 2026-12-30**　已按[第四轮审查](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-review4)完成本地代码修复：`159` 35/35 项、`161 --self-check`、`156` 163-key 同构均通过；CPU 替身走通 `parity`/`all` 主流程，两进程 Gloo 验证异常步全状态不推进，标定生成/消费与 HS/Wild/DL/UE/海思全量门禁及掩码审计回归通过。[H100 启动复核](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-h100-review)已通过单卡探针。[启动问题修复](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-launch-fix)通过本地 35+7 项。[实审与选档](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-real-audit)中 23,600 个训练候选有 85 个被拒，HS 固定窗有效墙地 71/75，ScanNet++ 配对 100/100 但发现异常位姿。A5 60K 人物覆盖与深度改善，墙地离面贡献较 A2 升高。暂未放行 A6。
 >
-> **[E6-2-A7 分阶段重学颜色](E6_2_A7_PROGRESSIVE_SH.md) · 2026-12-30**　从 A2-60K 独立暖启动，先学 SH0 再开 SH1，局部随机背景、无显式 α 损失。已实现训练、同窗评测、切换判定与 H100 入口。[本地验证](E6_2_A7_PROGRESSIVE_SH.md#a7-local)覆盖真实 CUDA 零步和模拟阶段切换。未训练。
+> **[E6-2-A7 分阶段重学颜色](E6_2_A7_PROGRESSIVE_SH.md) · 2026-12-30**　[首轮审查](E6_2_A7_PROGRESSIVE_SH.md#a7-review1)发现 4 项 P0、7 项 P1，暂不放行。单窗清色几何和模拟解锁 RGB 最大差均为 0。旧判定可在几何退化时放行，须按 [SH0 判定](E6_2_A7_PROGRESSIVE_SH.md#a7-sh0-gate)及 [SH1 切换](E6_2_A7_PROGRESSIVE_SH.md#a7-sh1-gate)修复复验。未训练。
 >
 > **[E6-5 双前向](E6_5_DUAL_FORWARD.md) 当前直接推进 [E6-5-3](E6_5_3_REFINENET1.md)**。E6-5-2 已完成 12K，选中 8K，相对 B4 8K 的 DL3DV / Hypersim 留出仅 +0.0030 / +0.0018 dB。新一组在固定 A1 几何下重新学习最后一级特征融合。E6-5-2 §4.5 诊断（同进程重算、卷积/SH 行消融、覆盖分区、dev/train_fit）与海思 34 例已于 2026-12-29 完成：留出不变（+0.0030/+0.0019），海思 self704 +0.0109、heldout82 −0.0001，仍不替换 E8；E6-5-4 至 E6-5-6 仅列路线。
 
@@ -38,7 +38,7 @@
 | **E6-2-A4** | **冻结 S1/S2，五源人脸几何** | E8-1-A1 50K EMA 起，60K。Hypersim / UE / G-Objaverse / BlendedMVS / WildRGB-D = 31.25 / 25 / 18.75 / 12.5 / 12.5。只训练 S3（含输入适配）、DPT、几何头，SH 行固定 | ⬜ 代码已实现、CPU 自检通过；H100 五源门禁阻塞，200 步短测与 60K 未提交。作业号/日志：无；评测：未跑 | [训练、冻结、遗忘与 WorkBuddy 指令](E6_2_A4_FACE_GEOMETRY.md) |
 | **E6-2-A5** | **A2 暖启，六源联合精修，双向 Chamfer** | A2 60K EMA 只载权重，网络不改，优化器 / 调度器 / 步数从零。六源 25 / 20 / 15 / 10 / 10 / 20。RGB 全开，五源保留输入距离、加目标渲染深度、alpha 覆盖与可见表面双向 Chamfer，DL3DV 不造伪深度 | 🟦 已完成 60K 和三域快评，50K / 60K 待人物、墙地与实拍同窗选档 | [最终快评](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#L361) · [实拍诊断](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-case25) · [评测与决策](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-eval) |
 | **E6-2-A6** | **七源联合精修，输入细节与新视角覆盖** | A5 选定 EMA，10 输入 + 5 新视角 RGB 分组 0.6 / 0.4。六个深度源 65%（含 ScanNet++ 10%、Wild 三类 5%）做 GT 可见性，可靠表面 α 0.98、局部随机背景，DL3DV 35% 用停止梯度 α 软权重 | ⏸ [七源实审](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-real-audit)发现 85 个不合格候选，另有 HS 分母与 ScanNet++ 位姿问题。未启动 A6 GPU 专项或训练 | [第四轮记录](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-round4-fix) · [原始审查](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-review4) |
-| **E6-2-A7** | **A2 清色，SH0 → SH1** | 清零 192 行颜色，保留 176 行几何与可见性。先保护几何，再联合精修，局部随机背景，无显式 α 损失，颜色用 2 tanh | 🟨 已实现，UE 单窗真实对拍完成，待七源与 H100 验收 | [方案](E6_2_A7_PROGRESSIVE_SH.md#a7-plan) · [入口和证据](E6_2_A7_PROGRESSIVE_SH.md#a7-run) |
+| **E6-2-A7** | **A2 清色，SH0 → SH1** | A2-60K EMA 清零 192 行颜色，保留 176 行几何与可见性。前 1K 只训 DC，局部随机背景、无显式 α 损失、颜色用 2 tanh | 🟨 未训练。首轮 4 P0、7 P1 待修复，先核七源、评测、收敛与解锁恢复 | [方案](E6_2_A7_PROGRESSIVE_SH.md#a7-plan) · [首审](E6_2_A7_PROGRESSIVE_SH.md#a7-review1) · [交付](E6_2_A7_PROGRESSIVE_SH.md#a7-handoff) |
 | **E6-2-B1** | A1 起，保留颜色行，主干可训 | V1 开，lr 5e-6，warmup 1000，深度权重 1500，60K | ✅ 60K 训完（134243610）；91c 选档 **4K**：DL3DV / Hypersim 留出 24.41 / 18.94，低于 A1（25.52 / 19.20）1.11 / 0.26 dB；8K 22.22、60K 17.12，越训越差，不替换 | [E6_2_TWO_STAGE_TRAINING.md](E6_2_TWO_STAGE_TRAINING.md) §1.3 |
 | **E6-2-B2** | A2 起，颜色行清零，主干可训 | V1 开，lr 5e-6，warmup 1000，深度权重 1500，60K | ✅ 4K → 60K 的 DL3DV 留出 21.12 → 16.86，Hypersim 17.16 → 18.40，几何也有变化 | [E6_2_TWO_STAGE_TRAINING.md](E6_2_TWO_STAGE_TRAINING.md) §1.1 实况 |
 | **E6-2-B3** | A2 起，冻结几何，保留颜色初值 | 只训 192 行 SH 颜色，lr 1e-4，12K | ✅ 选 10K。相对 A2 留出 +2.76 / +0.83 dB，但覆盖率仍为 0.808 | [结果](E6_2_B3_COLOR_ONLY.md) |
@@ -67,6 +67,12 @@
 > 编号变更（2026-12-25）：原 **E6-3（Chamfer 匹配）取消编号**，并入 E6-2-A3 备选。2026-12-28 确定 A3 首轮关闭 Chamfer，Chamfer 的新组合实验单列为 A5。
 > 原 **E6-4（深度梯度正则）改号 E6-3**。
 > 编号复用（2026-12-26）：**E6-4 重新启用为「token 级深度矩监督」**（领导建议的替换 / 补充两臂对照），与原深度梯度正则无关。
+
+## 2026-12-30 · E6-2-A7 首轮独立审查，暂不放行训练
+
+- **已复现。** `d72001b6` 本地回归 10/10。真实 A2 UE 单窗清色后几何、α、ED 最大差 0。合成非零 DC 下，原生 SH0、零方向 SH1、解锁未更新和标准 Linear 重载的 RGB 最大差 0。没有训练后的 SH0 或 SH1 结果。
+- **待修复。** [§8 清单](E6_2_A7_PROGRESSIVE_SH.md#a7-review1)覆盖 4 项 P0、7 项 P1。UE 有场景 134 帧仅 1 条深度路径，HS 墙地同有效 71/75，ScanNet++ 位姿待复核。旧 166 在墙面 MAE 0.070 → 0.100 m、覆盖 0.99 → 0.91 的模拟反例下仍放行。解锁未更新时保存报 `ValueError: switch`。
+- **下一步。** [§9](E6_2_A7_PROGRESSIVE_SH.md#a7-sh0-gate)要求逐域检查两个 5K 间隔及 10K 累计变化，核对 A5 与历史安全 SH0。最早 15K，只有 `READY_FOR_SH1` 可人工解锁。[§10](E6_2_A7_PROGRESSIVE_SH.md#a7-sh1-gate)区分 T0–T2 无损切换与 T3 首步漂移，另验中断恢复。先完成[修复与复验](E6_2_A7_PROGRESSIVE_SH.md#a7-handoff)。
 
 ## 2026-12-30 · E6-2-A7 分阶段重学颜色与 B006 迁移诊断
 
