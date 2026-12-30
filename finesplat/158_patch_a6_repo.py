@@ -222,6 +222,54 @@ def dynamic(s: str) -> str:
     return s[:end] + addition + s[end:]
 
 
+def _harden_training_loop(s: str) -> str:
+    """P0-B: global non-finite decision must precede ALL state updates.
+
+    This consumes the original ``cur_step += 1`` line and moves it (plus the
+    A6 per-sample log) after the all-reduced finite check, so a bad step does
+    not advance the forward counter or write a misleading log row on any rank.
+    """
+    marker = "            cur_step += 1\n\n            grad_norm = 0.0\n            if is_last_accum_step:\n"
+    tf_marker = "                update_ema(ema, model.module)\n"
+    if marker not in s:
+        raise ValueError("unknown training loop update block in train.py")
+    start = s.index(marker)
+    end = s.index(tf_marker, start) + len(tf_marker)
+    new_block = """            grad_norm = 0.0
+            if is_last_accum_step:
+                loss = model_output.loss_metrics.loss
+                loss_is_finite = bool(torch.isfinite(loss).all().item()) if torch.is_tensor(loss) else bool(math.isfinite(float(loss)))
+                grad_norm = float("nan")
+                grad_is_finite = False
+                if loss_is_finite:
+                    grad_norm = float(torch.nn.utils.clip_grad_norm_(
+                        optim_params, max_norm=training_cfg.grad_clip_norm).item())
+                    grad_is_finite = bool(math.isfinite(grad_norm))
+                bad_local = 0 if (loss_is_finite and grad_is_finite) else 1
+                bad_t = torch.tensor([bad_local], device=ddp_info.device, dtype=torch.int32)
+                if dist.is_available() and dist.is_initialized():
+                    dist.all_reduce(bad_t, op=dist.ReduceOp.MAX)
+                bad_any = int(bad_t.item()) > 0
+                if bad_any:
+                    optimizer.zero_grad(set_to_none=True)
+                    print_rank0("")
+                    print_rank0("=" * 72)
+                    print_rank0(f"[exp448-nan] training stopped at forward_step={cur_step + 1}: non-finite loss/grad")
+                    print_rank0(f"   loss_is_finite={loss_is_finite} grad_norm={grad_norm} bad_local={bad_local} bad_any={bad_any}")
+                    print_rank0("=" * 72)
+                    raise RuntimeError(
+                        f"[exp448-nan] non-finite loss/grad at forward_step={cur_step + 1}, terminating on all ranks")
+                optimizer.step()
+                cur_param_step += 1
+                optimizer.zero_grad(set_to_none=True)
+                lr_scheduler.step()
+                update_ema(ema, model.module)
+            cur_step += 1
+            log_batch(training_cfg, batch_data, model.module, cur_step, step_start_time)
+"""
+    return s[:start] + new_block + s[end:]
+
+
 def _nan_guard(s: str) -> str:
     """Old layout: replace the skip-optimizer print with a hard failure.
 
@@ -275,12 +323,10 @@ def train(s: str) -> str:
     s = replace(s, "if cur_step % training_cfg.checkpoint_every == 0 or cur_step == total_forward_steps:",
                 "if should_save(cur_step, training_cfg.checkpoint_every, total_forward_steps):",
                 "save_condition")
-    s = replace(s, "            cur_step += 1", '''            cur_step += 1
-            log_batch(training_cfg, batch_data, model.module, cur_step, step_start_time)''',
-                "cur_step")
     s = replace(s, "    start_step = cur_step", '''    from a6_runtime import validate_restart
     validate_restart(config, model.module, ema, optimizer, lr_scheduler, cur_step, cur_param_step)
     start_step = cur_step''', "start_step")
+    s = _harden_training_loop(s)
     s = _nan_guard(s)
     return s
 

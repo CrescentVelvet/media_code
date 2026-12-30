@@ -279,6 +279,10 @@ def calibration_gate(agg: dict[str, Any], suggested: dict[str, Any]) -> list[str
             fin = ov["finite_fraction"][g].get(term)
             if fin is None or fin < 1.0 - 1e-9:
                 warnings.append(f"{g}.{term}: finite_fraction={fin} < 1.0")
+            if term == "target_coverage":
+                # Per-source checks below distinguish alpha_goal_reached from a
+                # broken gradient; an aggregate nonzero ratio cannot.
+                continue
             nz = ov["nonzero_fraction"][g].get(term)
             need = 0.5 if term in ("input_distance", "target_depth", "rgb") else 0.3
             if nz is None or nz < need:
@@ -293,9 +297,12 @@ def calibration_gate(agg: dict[str, Any], suggested: dict[str, Any]) -> list[str
             warnings.append(f"{src}: missing per-source calibration record")
             continue
         applicable_geo = src in DEPTH_SOURCES
+        # P1-A: every source must prove its RGB terms; the six depth sources
+        # additionally prove all geometry terms.  DL3DV never fabricates GT
+        # geometry, but its RGB/stop-gradient path is still mandatory.
+        applicable_terms = tuple(RGB_TERMS) + (tuple(GEOM_TERMS) if applicable_geo else ())
         for g in GROUPS:
-            terms = GEOM_TERMS if applicable_geo else RGB_TERMS
-            for term in terms:
+            for term in applicable_terms:
                 fin = (rec.get("finite_fraction", {}).get(g) or {}).get(term)
                 if fin is None or fin < 1.0 - 1e-9:
                     warnings.append(f"{src}.{g}.{term}: finite_fraction={fin} < 1.0")
@@ -312,8 +319,10 @@ def calibration_gate(agg: dict[str, Any], suggested: dict[str, Any]) -> list[str
                     if valid <= 0:
                         warnings.append(f"{src}.{g}.{term}: no_applicable_pixels (coverage_valid=0)")
                     elif needed == 0:
-                        rec.setdefault("gate_notes", []).append(
-                            f"{src}.{g}.{term}: alpha_goal_reached (needed=0, valid={valid})")
+                        note = f"{src}.{g}.{term}: alpha_goal_reached (needed=0, valid={valid})"
+                        notes = rec.setdefault("gate_notes", [])
+                        if note not in notes:
+                            notes.append(note)
                     else:
                         warnings.append(
                             f"{src}.{g}.{term}: broken_gradient (needed={needed}, valid={valid})")
@@ -325,7 +334,8 @@ def calibration_gate(agg: dict[str, Any], suggested: dict[str, Any]) -> list[str
                     pts = int(rec.get("chamfer_gt_points_sum", 0))
                     n_app = min(n_app, pts) if term.startswith("chamfer") or term == "chamfer" else n_app
                 else:
-                    n_app = int(rec.get("n_input_valid_sum", 0)) + int(rec.get("n_target_valid_sum", 0))
+                    n_app = (int(rec.get("windows", 0)) if term in RGB_TERMS else
+                             int(rec.get("n_input_valid_sum", 0)) + int(rec.get("n_target_valid_sum", 0)))
                 if n_app <= 0:
                     warnings.append(f"{src}.{g}.{term}: no_applicable_pixels (n_applicable=0)")
                 else:
@@ -447,10 +457,81 @@ def local_checks() -> dict[str, Any]:
     _, sug_bad = _gradient_weights(agg_bad["overall"], 1000.0, RATIOS)
     block_bad = calibration_gate(agg_bad, sug_bad)
     assert any("target_depth" in b for b in block_bad), block_bad
+
+    # P1-A: every source/group/term must fail closed when its value is zeroed.
+    # RGB is applicable to all seven sources; geometry to the six depth sources.
+    tested_terms = 0
+    for src in SOURCES:
+        applicable_terms = tuple(RGB_TERMS) + (tuple(GEOM_TERMS) if src in DEPTH_SOURCES else ())
+        for g in GROUPS:
+            for term in applicable_terms:
+                rows_i = copy.deepcopy(rows)
+                for r in rows_i:
+                    if r["source"] == src:
+                        r["grad_norm"][g][term] = 0.0
+                agg_i = _aggregate(rows_i, list(SOURCES))
+                _, sug_i = _gradient_weights(agg_i["overall"], 1000.0, RATIOS)
+                w_i = calibration_gate(agg_i, sug_i)
+                hit = [w for w in w_i if src in w and f"{g}.{term}" in w
+                       and ("broken_gradient" in w or "nonzero_fraction" in w)]
+                assert hit, (src, g, term, w_i)
+                tested_terms += 1
+
+    # Legal zero value: target_coverage is already at the 0.98 goal for
+    # ScanNet++ only.  Other depth sources still supply a nonzero gradient, so
+    # this is a valid calibration (gate_notes, not broken_gradient).
+    rows_goal_one = copy.deepcopy(rows)
+    for r in rows_goal_one:
+        if r["source"] == "scannetpp":
+            for g in GROUPS:
+                r["grad_norm"][g]["target_coverage"] = 0.0
+            r["stats"]["coverage"]["c_needed_pixels"] = 0
+            r["stats"]["coverage"]["n_needed_pixels"] = 0
+    agg_goal_one = _aggregate(rows_goal_one, list(SOURCES))
+    _, sug_goal_one = _gradient_weights(agg_goal_one["overall"], 1000.0, RATIOS)
+    w_goal_one = calibration_gate(agg_goal_one, sug_goal_one)
+    assert not any("broken_gradient" in w for w in w_goal_one), w_goal_one
+    notes_goal = agg_goal_one["per_source"]["scannetpp"].get("gate_notes", [])
+    assert any("alpha_goal_reached" in n for n in notes_goal), notes_goal
+    assert w_goal_one == [], w_goal_one
+
+    # Legal zero value when ALL sources reach the coverage goal: the gate must
+    # not call this a broken gradient; only the missing suggested coefficient
+    # remains a lock warning.
+    rows_goal_all = copy.deepcopy(rows)
+    for r in rows_goal_all:
+        for g in GROUPS:
+            r["grad_norm"][g]["target_coverage"] = 0.0
+        r["stats"]["coverage"]["c_needed_pixels"] = 0
+        r["stats"]["coverage"]["n_needed_pixels"] = 0
+    agg_goal_all = _aggregate(rows_goal_all, list(SOURCES))
+    _, sug_goal_all = _gradient_weights(agg_goal_all["overall"], 1000.0, RATIOS)
+    w_goal_all = calibration_gate(agg_goal_all, sug_goal_all)
+    assert not any("broken_gradient" in w or "nonzero_fraction" in w for w in w_goal_all), w_goal_all
+    assert any("suggested.target_coverage" in w for w in w_goal_all), w_goal_all
+    all_notes = [n for rec in agg_goal_all["per_source"].values() for n in rec.get("gate_notes", [])]
+    assert any("alpha_goal_reached" in n for n in all_notes), all_notes
+
+    # Blocked JSON is a first-class, inspectable artifact.
+    import tempfile
+    from pathlib import Path as _Path
+    with tempfile.TemporaryDirectory(prefix="a6_gate_json_") as td:
+        bp = _Path(td) / "blocked.json"
+        payload = {"format": "E6-2-A6-calibration-v3", "status": "blocked",
+                   "warnings": block_bad[:4], "rows": []}
+        rc_b = _write_calibration_payload(bp, payload)
+        obj_b = json.loads(bp.read_text(encoding="utf-8"))
+        assert rc_b == 2 and obj_b["status"] == "blocked" and len(obj_b["payload_sha256"]) == 64
+        assert any("target_depth" in w for w in obj_b["warnings"])
+
     return {"geometry_weighted": geo_expected, "rgb_weighted": rgb_expected,
             "suggested": suggested, "shared_graph_terms": n_terms,
             "gate_ok": block, "gate_blocked": block_bad,
-            "single_source_blocked": block_src}
+            "single_source_blocked": block_src,
+            "per_source_group_term_zero_injections": tested_terms,
+            "legal_goal_zero_positive": True,
+            "all_goal_zero_not_broken": True,
+            "blocked_json_written": True}
 
 
 def _valid_weight(v: Any) -> float | None:
@@ -481,6 +562,19 @@ def _load_lock_file(path: Path, suggested: dict[str, float | None],
     if changed and not note:
         raise SystemExit("❌ lock file changed suggested weights but adjustment_note is empty")
     return locked, "manual" if changed else "suggested", note
+
+
+def _write_calibration_payload(out: Path, payload: dict[str, Any]) -> int:
+    """Write a self-hashed calibration payload; blocked payloads stay inspectable."""
+    body = {k: v for k, v in dict(payload).items() if k != "payload_sha256"}
+    if body.get("status") not in ("ok", "blocked"):
+        raise ValueError(f"invalid calibration status: {body.get('status')!r}")
+    body["payload_sha256"] = _sha256_obj(body)
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(body, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+                   encoding="utf-8", newline="\n")
+    return 0 if body["status"] == "ok" else 2
 
 
 def run(a: argparse.Namespace) -> int:
@@ -591,13 +685,22 @@ def run(a: argparse.Namespace) -> int:
                 "chamfer_gt_points", "chamfer_pred_points", "n_input_valid", "n_target_valid",
                 "alpha_mean", "opacity_mean", "scale_mean", "regions")},
         }
+        input_indices = [int(x) for x in sample.get("input_indices", [])]
+        target_indices = [int(x) for x in sample.get("target_indices", [])]
+        scene_meta = (getattr(ds, "a6_scene_meta", {}) or {}).get(
+            os.path.abspath(str(actual_scene)), {})
+        category = scene_meta.get("category") if isinstance(scene_meta, dict) else None
+        row["input_indices"] = input_indices
+        row["target_indices"] = target_indices
+        row["category"] = category
         rows.append(row)
         window_records.append({
             "index": wi, "source": src, "planned_scene": planned_scene,
             "actual_scene": actual_scene, "planned_seed": int(seed),
             "sample_seed": actual_seed, "retries": retries,
-            "input_indices": [int(x) for x in sample.get("input_indices", [])],
-            "target_indices": [int(x) for x in sample.get("target_indices", [])],
+            "category": category,
+            "input_indices": input_indices,
+            "target_indices": target_indices,
         })
         print(f"🧪 [A6 cal] {wi + 1:02d}/32 {src:11s} "
               f"dpt={ {k: (round(v, 6) if isinstance(v, float) else v) for k, v in grad['dpt_head'].items() if v is not None} } "
@@ -654,11 +757,8 @@ def run(a: argparse.Namespace) -> int:
         "warnings": warnings,
         "rows": _sanitize_json(rows),
     }
-    payload["payload_sha256"] = _sha256_obj(payload)
     out = Path(a.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-                   encoding="utf-8", newline="\n")
+    _write_calibration_payload(out, payload)
     print(f"✅ [A6 cal] {out} status={status} suggested={suggested} locked={locked} warnings={len(warnings)}",
           flush=True)
     for w in warnings:

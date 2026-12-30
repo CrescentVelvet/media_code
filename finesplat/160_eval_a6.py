@@ -655,23 +655,96 @@ def _visible_contribution_stats(g, ed, al, target_c2w, target_fxfy, target_depth
     return out
 
 
+def _scene_mask_dirs(scene_path: Path, region: str) -> list[Path]:
+    stem = scene_path.stem
+    return [scene_path.parent / f"{stem}_{region}_masks",
+            scene_path.parent / "eval_masks" / stem,
+            scene_path.parent / f"{region}_masks" / stem]
+
+
+def _mask_native_shape(path: Path) -> tuple[int, int]:
+    from PIL import Image
+    if path.suffix == ".npz":
+        with np.load(path) as data:
+            if not data.files:
+                raise ValueError(f"empty npz mask: {path}")
+            arr = data[data.files[0]]
+    elif path.suffix == ".npy":
+        arr = np.load(path, allow_pickle=False)
+    else:
+        with Image.open(path) as im:
+            arr = np.asarray(im.convert("L"))
+    if arr.ndim == 3:
+        arr = arr[..., 0]
+    if arr.ndim != 2 or not np.isfinite(arr).all():
+        raise ValueError(f"invalid mask shape: {path} {arr.shape}")
+    return int(arr.shape[0]), int(arr.shape[1])
+
+
+def _validate_mask_binding(scene_path: Path, frame: dict, region: str, fi: int,
+                           path: Path) -> None:
+    """Explicit masks outside scene-scoped dirs need a complete verifiable binding."""
+    rp = path.resolve()
+    scoped = any(rp.parent == d.resolve() for d in _scene_mask_dirs(scene_path, region))
+    binding = frame.get(f"{region}_mask_binding")
+    if binding is None:
+        binding = frame.get("mask_binding")
+    if binding is not None:
+        if not isinstance(binding, dict):
+            raise ValueError(f"{region} mask_binding 应为对象")
+        missing = [k for k in ("scene", "region", "frame", "semantic")
+                   if binding.get(k) is None or binding.get(k) == ""]
+        if missing:
+            raise ValueError(f"{region} mask_binding 缺字段: {missing}")
+        scene_ids = {str(scene_path.stem), str(scene_path.name), str(scene_path.resolve())}
+        if scene_path.is_file():
+            try:
+                scene_obj = json.loads(scene_path.read_text(encoding="utf-8"))
+                if scene_obj.get("scene_name"):
+                    scene_ids.add(str(scene_obj["scene_name"]))
+            except Exception:
+                pass
+        if str(binding["scene"]) not in scene_ids:
+            raise ValueError(f"{region} mask_binding scene 不匹配: {binding.get('scene')}")
+        if str(binding["region"]) != region:
+            raise ValueError(f"{region} mask_binding region 不匹配: {binding.get('region')}")
+        fpath = str(frame.get("file_path", ""))
+        frame_ids = {fpath, Path(fpath).stem, str(fi)}
+        if frame.get("frame_id") is not None:
+            frame_ids.add(str(frame["frame_id"]))
+        if str(binding["frame"]) not in frame_ids:
+            raise ValueError(f"{region} mask_binding frame 不匹配: {binding.get('frame')}")
+        sem = binding["semantic"]
+        if isinstance(sem, dict):
+            if region not in sem:
+                raise ValueError(f"{region} mask_binding semantic 缺类别映射: {sem}")
+        elif str(sem) != region:
+            raise ValueError(f"{region} mask_binding semantic 不匹配: {sem}")
+    elif not scoped:
+        raise ValueError(
+            f"{region} 掩码不在场景私有目录且缺显式绑定: {path}")
+
+
 def _resolve_region_mask_path(scene_path: Path, frame: dict, region: str, fi: int) -> Path | None:
-    """Resolve one mask unambiguously; explicit paths may not silently disappear."""
+    """Resolve a scene-bound mask; no identity-free shared fallback (P1-H)."""
     key = f"{region}_mask_path"
     if frame.get(key):
         raw = Path(str(frame[key]))
         p = raw if raw.is_absolute() else scene_path.parent / raw
         if not p.is_file():
             raise FileNotFoundError(f"{region} 显式掩码不存在: {p}")
+        _validate_mask_binding(scene_path, frame, region, fi, p)
         return p
     stems = []
     for st in (Path(str(frame.get("file_path", ""))).stem,
                f"frame.{fi:05d}", f"{fi:05d}", f"{fi:06d}"):
         if st and st not in stems:
             stems.append(st)
-    dirs = [scene_path.parent / f"{region}_masks", scene_path.parent / "eval_masks"]
+    dirs = _scene_mask_dirs(scene_path, region)
     found: list[Path] = []
     for d in dirs:
+        if not d.is_dir():
+            continue
         for stem in stems:
             for ext in (".png", ".npy", ".npz"):
                 p = d / (stem + ext)
@@ -686,35 +759,115 @@ def _resolve_region_mask_path(scene_path: Path, frame: dict, region: str, fi: in
 
 def _load_region_masks_for_targets(scene_path: Path, target_indices: list[int],
                                    cfg, h: int, w: int) -> dict[str, torch.Tensor]:
-    """Load region masks only when every target view has one.
-
-    A partial mask set is reported as unavailable (the required wall/floor
-    fields stay None and strict evaluation blocks) instead of treating missing
-    views as background and silently inflating coverage.
-    """
+    """Load scene/region-bound masks; partial masks are an explicit error (P1-H)."""
     if not scene_path.is_file() or not target_indices:
         return {}
     obj = json.loads(scene_path.read_text(encoding="utf-8"))
     frames = obj.get("frames") or []
     out: dict[str, torch.Tensor] = {}
+    resolved_by_region: dict[str, set[str]] = {}
     for region in ("wall", "floor"):
         masks = []
-        complete = True
+        ptrs: set[str] = set()
+        missing_idx: list[int] = []
         for ti in target_indices:
             if ti < 0 or ti >= len(frames):
-                complete = False
-                break
-            p = _resolve_region_mask_path(scene_path, frames[ti], region, int(ti))
-            if p is None:
-                complete = False
-                break
+                missing_idx.append(int(ti))
+                continue
             fr = frames[ti]
+            p = _resolve_region_mask_path(scene_path, fr, region, int(ti))
+            if p is None:
+                missing_idx.append(int(ti))
+                continue
+            ptrs.add(str(p.resolve()))
+            if "h" in fr and "w" in fr:
+                mh, mw = _mask_native_shape(p)
+                if (mh, mw) != (int(fr["h"]), int(fr["w"])):
+                    raise ValueError(
+                        f"{region} 掩码尺寸 {(mh, mw)} != 帧尺寸 {(fr['h'], fr['w'])}: {p}")
             m = M144.load_mask_to_grid(p, int(fr.get("h", h)), int(fr.get("w", w)),
                                        h, w, bool(cfg.data.get("square_crop", True)))
             masks.append(m.bool())
-        if complete and len(masks) == len(target_indices):
+        if missing_idx and masks:
+            raise ValueError(
+                f"{region} 部分目标视角缺掩码: present={len(masks)}/{len(target_indices)} "
+                f"missing_indices={missing_idx[:8]}")
+        if not missing_idx and len(masks) == len(target_indices):
             out[region] = torch.stack(masks, dim=0)
+            resolved_by_region[region] = ptrs
+    if "wall" in resolved_by_region and "floor" in resolved_by_region:
+        shared = resolved_by_region["wall"] & resolved_by_region["floor"]
+        if shared:
+            raise ValueError(f"wall/floor 掩码混用同一文件: {sorted(shared)[:2]}")
     return out
+
+def audit_region_masks(manifest: dict[str, Any], out_path: str | Path | None = None,
+                       domains: tuple[str, ...] = ("hypersim_val",)) -> dict[str, Any]:
+    """Audit scene/region-bound wall/floor masks and write a per-scene missing table.
+
+    Uses exactly the same resolver as ``evaluate_hypersim_a6``; never falls back
+    to shared, identity-free masks.  Missing/invalid masks are reported, not
+    replaced with whole-image or synthetic masks.
+    """
+    scenes: list[dict[str, Any]] = []
+    for key in domains:
+        for sp in _manifest_val_paths(manifest, key):
+            row: dict[str, Any] = {"scene": str(sp), "domain": key, "status": "ok"}
+            if not sp.is_file():
+                row["status"] = "missing_scene"
+                scenes.append(row)
+                continue
+            try:
+                obj = json.loads(sp.read_text(encoding="utf-8"))
+                frames = obj.get("frames") or []
+            except Exception as exc:
+                row["status"] = "invalid_scene"
+                row["error"] = f"{type(exc).__name__}: {exc}"
+                scenes.append(row)
+                continue
+            row["scene_name"] = obj.get("scene_name")
+            row["frames"] = len(frames)
+            for region in ("wall", "floor"):
+                st = row.setdefault(region, {"present": 0, "missing": 0, "invalid": 0,
+                                             "missing_examples": [], "invalid_examples": []})
+                for fi, fr in enumerate(frames):
+                    try:
+                        p = _resolve_region_mask_path(sp, fr, region, fi)
+                        if p is None:
+                            st["missing"] += 1
+                            if len(st["missing_examples"]) < 5:
+                                st["missing_examples"].append({"frame": fi,
+                                                              "file": fr.get("file_path")})
+                            continue
+                        if "h" in fr and "w" in fr:
+                            mh, mw = _mask_native_shape(p)
+                            if (mh, mw) != (int(fr["h"]), int(fr["w"])):
+                                raise ValueError(
+                                    f"mask size {(mh, mw)} != frame {(fr['h'], fr['w'])}")
+                        st["present"] += 1
+                    except Exception as exc:
+                        st["invalid"] += 1
+                        if len(st["invalid_examples"]) < 5:
+                            st["invalid_examples"].append({"frame": fi,
+                                                          "error": f"{type(exc).__name__}: {exc}"[:240]})
+                st["complete"] = bool(frames) and st["present"] == len(frames)
+                if not st["complete"] and row["status"] == "ok":
+                    row["status"] = "incomplete"
+            scenes.append(row)
+    summary = {
+        "n_scenes": len(scenes),
+        "complete_wall": sum(1 for r in scenes if (r.get("wall") or {}).get("complete")),
+        "complete_floor": sum(1 for r in scenes if (r.get("floor") or {}).get("complete")),
+        "incomplete_scenes": [r["scene"] for r in scenes if r.get("status") != "ok"],
+    }
+    report = {"format": "E6-2-A6-region-mask-audit-v1", "ok": not summary["incomplete_scenes"],
+              "summary": summary, "scenes": scenes}
+    if out_path:
+        op = Path(out_path)
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+                      encoding="utf-8", newline="\n")
+    return report
 
 
 def _region_depth_metrics(ed: torch.Tensor, al: torch.Tensor, Dn: torch.Tensor, V: torch.Tensor,
@@ -1421,7 +1574,7 @@ def _hisi_flatten(r: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _expected_hisi_ids(hisi_cases: str) -> set[int]:
+def _hisi_requested_ids(hisi_cases: str) -> set[int]:
     if not str(hisi_cases or "").strip():
         return set(range(1, 35))
     out: set[int] = set()
@@ -1433,6 +1586,11 @@ def _expected_hisi_ids(hisi_cases: str) -> set[int]:
             tok = tok[4:]
         out.add(int(tok))
     return out
+
+
+def _expected_hisi_ids(hisi_cases: str) -> set[int]:
+    """Full Hisilicon acceptance is always the frozen 1..34 corpus (P1-J)."""
+    return set(range(1, 35))
 
 
 def _hisi_row_issues(r: dict[str, Any], lab: str) -> list[str]:
@@ -1454,8 +1612,11 @@ def _hisi_row_issues(r: dict[str, Any], lab: str) -> list[str]:
         if not _finite(r.get(m)):
             issues.append(f"{tag}: {m} 缺失/非有限")
     tvc = r.get("target_view_count")
-    if not isinstance(tvc, int) or tvc <= 0:
-        issues.append(f"{tag}: target_view_count 缺失/非法")
+    if isinstance(tvc, bool) or not isinstance(tvc, int) or tvc != 10:
+        issues.append(f"{tag}: target_view_count={tvc!r} != 10")
+    tgs = r.get("target_indices")
+    if not isinstance(tgs, list) or len(tgs) != 10 or len(set(tgs)) != 10:
+        issues.append(f"{tag}: target_indices 必须为 10 个不重复帧")
     if cid == 25:
         crops = r.get("case25_crops") or {}
         for name in CASE25_REQUIRED:
@@ -1605,6 +1766,93 @@ def _plan_scale_gate(paths: list[Path], expected: int, label: str, limit: int,
             "expected": int(expected)}, issues, blockers
 
 
+DOMAIN_FULL_COUNTS = {"hypersim": 75, "wildrgbd_original": 30,
+                       "dl3dv": 24, "scannetpp": 50}
+
+
+def _validate_generic_plan(manifest: dict, dom: str, split: str, paths: list[Path],
+                           limit: int) -> tuple[dict[str, Any], list[str], list[str]]:
+    """P1-G: frozen full-domain plan (HS 75, Wild 30, DL dev/test 24)."""
+    expected = DOMAIN_FULL_COUNTS[dom]
+    label = f"{dom}_{split}" if dom == "dl3dv" else dom
+    plan, issues, blockers = _plan_scale_gate(
+        paths, expected, label, limit,
+        f"完整门禁需要 {expected} 个唯一场景")
+    norms = {_norm_scene_path(p) for p in paths}
+    pools = manifest.get("source_scene_lists") or {}
+    train_key = "dl3dv" if dom == "dl3dv" else ("hypersim" if dom == "hypersim" else "wildrgbd")
+    train = {_norm_scene_path(x) for x in (pools.get(train_key) or [])}
+    if norms & train:
+        blockers.append(f"{label}: 与训练池重叠 {len(norms & train)} 例")
+    if dom == "dl3dv":
+        other_key = "dl3dv_dev" if split == "test" else "dl3dv_test"
+        other = {_norm_scene_path(x) for x in _manifest_val_paths(manifest, other_key)}
+        if not other:
+            ex = manifest.get("excluded_scene_lists") or {}
+            other = {_norm_scene_path(x) for x in (ex.get(other_key) or [])}
+        if norms & other:
+            blockers.append(f"{label}: 与 {other_key} 重叠 {len(norms & other)} 例")
+        plan["n_train_overlap"] = len(norms & train)
+        plan["n_other_split_overlap"] = len(norms & other)
+    elif dom == "wildrgbd_original":
+        cats = ("cake", "cellphone", "razor")
+        by_cat = Counter()
+        bad = []
+        for p in paths:
+            cat = Path(p).parent.parent.name.lower()
+            if cat not in cats:
+                bad.append(str(p))
+            else:
+                by_cat[cat] += 1
+        if bad:
+            blockers.append(f"{label}: 非三类 Wild 路径 {bad[:2]}")
+        expected_cat = {c: 10 for c in cats}
+        if len(paths) == expected and not limit and dict(by_cat) != expected_cat:
+            issues.append(f"{label}: 类别分布 {dict(by_cat)} != {expected_cat}")
+        plan["by_category"] = dict(by_cat)
+        plan["n_train_overlap"] = len(norms & train)
+    else:
+        plan["n_train_overlap"] = len(norms & train)
+    return plan, issues, blockers
+
+
+def _validate_ue_plan(manifest: dict, split: str, paths: list[Path],
+                      limit: int) -> tuple[dict[str, Any], list[str], list[str]]:
+    """P1-G: UE dev=9/3 identities, final test=34/5 identities."""
+    expected = 9 if split == "dev" else 34
+    expected_ids = 3 if split == "dev" else 5
+    key = "ue_dev" if split == "dev" else "ue_test"
+    plan, issues, blockers = _plan_scale_gate(
+        paths, expected, key, limit, f"完整 UE {split} 需要 {expected} 个场景")
+    id_map = manifest.get("ue_identity") or (manifest.get("scene_meta") or {})
+    ids = []
+    missing = []
+    for p in paths:
+        ident = _get_identity(id_map, Path(p))
+        if not ident:
+            missing.append(str(p))
+        else:
+            ids.append(str(ident))
+    if missing:
+        blockers.append(f"{key}: {len(missing)} 个场景缺身份，例如 {missing[:2]}")
+    seen_ids = set(ids)
+    if len(seen_ids) != expected_ids:
+        blockers.append(f"{key}: 唯一身份={len(seen_ids)}，应为 {expected_ids}")
+    pools = manifest.get("source_scene_lists") or {}
+    train_ids = {str(_get_identity(id_map, Path(x))) for x in (pools.get("ue") or [])}
+    other_split = "test" if split == "dev" else "dev"
+    other_key = "ue_test" if split == "dev" else "ue_dev"
+    other_paths = _manifest_val_paths(manifest, other_key)
+    other_ids = {str(_get_identity(id_map, Path(x))) for x in other_paths}
+    if seen_ids & train_ids:
+        blockers.append(f"{key}: 与 UE train 身份重叠 {sorted(seen_ids & train_ids)[:3]}")
+    if seen_ids & other_ids:
+        blockers.append(f"{key}: 与 UE {other_split} 身份重叠 {sorted(seen_ids & other_ids)[:3]}")
+    plan.update({"n_identities": len(seen_ids), "expected_identities": expected_ids,
+                 "identities": sorted(seen_ids)})
+    return plan, issues, blockers
+
+
 def _validate_scannetpp_plan(manifest: dict, paths: list[Path], limit: int) -> tuple[dict[str, Any], list[str], list[str]]:
     plan, issues, blockers = _plan_scale_gate(paths, 50, "scannetpp", limit,
                                                "完整门禁需要 50 个唯一 val × short/long = 100 单元")
@@ -1652,11 +1900,13 @@ def _missing_required(r: dict[str, Any], required: list[str]) -> list[str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="E6-2-A6 specialized evaluation (raw metrics)")
-    ap.add_argument("--repo", required=True)
-    ap.add_argument("--cfg", required=True)
+    ap.add_argument("--repo", default="")
+    ap.add_argument("--cfg", default="")
     ap.add_argument("--manifest", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--ckpt", action="append", required=True, help="LABEL=PATH，可重复；第一个为参照")
+    ap.add_argument("--ckpt", action="append", default=[], help="LABEL=PATH，可重复；第一个为参照")
+    ap.add_argument("--audit-region-masks", action="store_true",
+                    help="仅审计 Hypersim 墙地掩码并写 region_mask_audit.json，不需要模型")
     ap.add_argument("--split", choices=("dev", "test"), default="dev")
     ap.add_argument("--domains", default="ue,hypersim,dl3dv,wildrgbd_original,scannetpp")
     ap.add_argument("--hisi-root", default="")
@@ -1666,11 +1916,19 @@ def main() -> int:
     ap.add_argument("--save-visuals", action="store_true")
     ap.add_argument("--strict", action="store_true")
     a = ap.parse_args()
-    repo, cfg_path, manifest_path, out = (Path(a.repo).resolve(), Path(a.cfg).resolve(),
-                                          Path(a.manifest).resolve(), Path(a.out).resolve())
+    manifest_path, out = Path(a.manifest).resolve(), Path(a.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    M144._ensure_imports(repo)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if a.audit_region_masks:
+        rep = audit_region_masks(manifest, out / "region_mask_audit.json")
+        print(f"🔍 [A6 mask audit] scenes={rep['summary']['n_scenes']} "
+              f"wall_complete={rep['summary']['complete_wall']} "
+              f"floor_complete={rep['summary']['complete_floor']} ok={rep['ok']}", flush=True)
+        return 0 if rep["ok"] else 2
+    if not a.repo or not a.cfg or not a.ckpt:
+        raise SystemExit("❌ 正常评测需要 --repo --cfg --ckpt；仅审计可用 --audit-region-masks")
+    repo, cfg_path = Path(a.repo).resolve(), Path(a.cfg).resolve()
+    M144._ensure_imports(repo)
     cfg = _load_cfg(cfg_path)
     Model = M144._model_class(repo)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1714,13 +1972,19 @@ def main() -> int:
 
         if dom == "ue":
             key = "ue_dev" if a.split == "dev" else "ue_test"
-            paths = _manifest_val_paths(manifest, key)
-            if a.limit:
-                paths = paths[:a.limit]
-            if not paths:
+            raw_paths = _manifest_val_paths(manifest, key)
+            if not raw_paths:
                 summary["domains"][dom] = {"status": "missing", "reason": f"{key} 验证清单为空"}
                 issues.append(f"ue: {key} 清单为空")
                 continue
+            plan_meta, plan_issues, blockers = _validate_ue_plan(manifest, a.split, raw_paths, a.limit)
+            if blockers:
+                summary["domains"][dom] = {"status": "blocked", "reason": "; ".join(blockers),
+                                           "plan": plan_meta, "validation_issues": blockers}
+                issues.extend(blockers)
+                continue
+            issues.extend(plan_issues)
+            paths = raw_paths[:a.limit] if a.limit else raw_paths
             if len(labels) < 2:
                 acc = _accounting(len(paths), {l: set() for l in labels}, [], ref_label, labels)
                 summary["domains"][dom] = {
@@ -1815,7 +2079,9 @@ def main() -> int:
                 cov[ref_label] = ref_cov
             summary["domains"][dom] = {
                 "status": acc["status"], "planned": len(paths), "accounting": acc,
-                "n_scenes": len(paths), "labels": labels_summary,
+                "n_scenes": len(paths), "scope": plan_meta.get("scope"),
+                "plan": plan_meta, "validation_issues": plan_issues,
+                "labels": labels_summary,
                 "paired_identity": paired_identity,
                 "metric_coverage": cov,
                 "missing_required_metrics": {lab: [m for m, c in cv.items() if not c["complete"]]
@@ -1849,9 +2115,8 @@ def main() -> int:
             elif dom == "dl3dv" and a.split == "test":
                 plan_meta, plan_issues, blockers = _validate_dl3dv_test_plan(manifest, raw_paths, a.limit)
             else:
-                norms = [_norm_scene_path(p) for p in raw_paths]
-                if len(set(norms)) != len(norms):
-                    blockers.append(f"{dom}: {key} 清单含重复场景")
+                plan_meta, plan_issues, blockers = _validate_generic_plan(
+                    manifest, dom, a.split, raw_paths, a.limit)
             if blockers:
                 summary["domains"][dom] = {"status": "blocked", "reason": "; ".join(blockers),
                                            "plan": plan_meta, "validation_issues": blockers}
@@ -1983,7 +2248,14 @@ def main() -> int:
             cases = sorted({str(r["scene"]) for rows in all_by_label.values() for r in rows})
             ids = sorted({int(r["case_id"]) for rows in all_by_label.values()
                           for r in rows if r.get("case_id") is not None})
-            hisi_issues = validate_hisilicon_rows(all_by_label, labels, a.hisi_cases)
+            requested_h = _hisi_requested_ids(a.hisi_cases)
+            hisi_scope = "full" if requested_h == set(range(1, 35)) else "subset"
+            hisi_plan_issues: list[str] = []
+            if hisi_scope != "full":
+                hisi_plan_issues.append(
+                    f"hisilicon: diagnostic subset {len(requested_h)}/34 case，不是完整验收全集")
+            hisi_issues = validate_hisilicon_rows(all_by_label, labels, "")
+            hisi_issues.extend(hisi_plan_issues)
             # Success keys only for rows whose metrics, fixed ROIs and views pass.
             ok_keys = {}
             for l in labels:
@@ -1991,7 +2263,7 @@ def main() -> int:
                               if r.get("case_id") is not None and not _hisi_row_issues(r, l)}
             if a.save_visuals:
                 hisi_issues.extend(_blind_key_issues(out / "visuals" / "blind_key.json", labels))
-            planned_h = len(_expected_hisi_ids(a.hisi_cases))
+            planned_h = 34
             labels_summary = {l: _mean_metrics(all_by_label[l], HISI_METRICS) for l in labels}
             norm_by_label = {l: [{**r, "case_key": str(r.get("case_id"))} for r in all_by_label[l]]
                              for l in labels}
@@ -2007,6 +2279,8 @@ def main() -> int:
             summary["domains"][dom] = {
                 "status": acc["status"], "planned": planned_h, "accounting": acc,
                 "n_cases": len(ids), "n_rows": len(all_by_label[labels[0]]),
+                "scope": hisi_scope, "plan": {"expected": 34, "requested": sorted(requested_h)},
+                "validation_issues": hisi_issues,
                 "labels": labels_summary, "paired": paired, "case25": case25_by_label,
                 "case11_16": {l: [r for r in all_by_label[l] if r.get("case_id") in (11, 16)]
                               for l in labels},

@@ -1971,6 +1971,169 @@ def test_h100_patch_and_training_loop() -> dict[str, Any]:
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_gloo_abnormal_update_round4() -> dict[str, Any]:
+    """P0-B: real two-process Gloo normal + bad-loss/bad-grad update timing."""
+    import copy
+    import os
+    root = Path(tempfile.mkdtemp(prefix="a6_gloo4_"))
+    old_cwd = os.getcwd()
+    try:
+        src = _src_copy(root, "gloo_src")
+        ref = HERE / "patches" / "server_ref" / "2Xplat_e8"
+        for name, rel in (("train.py", "src/commands/train.py"),
+                          ("training_utils.py", "src/utils/training_utils.py"),
+                          ("dynamic_dataset.py", "src/datasets/dynamic_dataset.py"),
+                          ("__init__.py", "src/datasets/__init__.py"),
+                          ("base_dataset.py", "src/datasets/base_dataset.py")):
+            shutil.copyfile(ref / name, src / rel)
+        repo = root / "gloo_repo"
+        r = _prepare_copy(src, repo); assert r.returncode == 0, r.stderr
+        r = _run_patch(repo); assert r.returncode == 0, r.stderr
+        script = root / "gloo_worker.py"
+        script.write_text(r"""import contextlib, copy, json, math, os
+from types import SimpleNamespace
+import torch
+import torch.distributed as dist
+import src.commands.train as tr
+import a6_runtime as art
+
+rank = int(os.environ["A6_GL_RANK"])
+world = int(os.environ["A6_GL_WORLD"])
+store = os.environ["A6_GL_STORE"]
+mode = os.environ["A6_GL_MODE"]
+outdir = os.environ["A6_GL_OUT"]
+dist.init_process_group("gloo", init_method="file://" + store, rank=rank, world_size=world)
+torch.manual_seed(1234)
+base = torch.nn.Linear(1, 1, bias=False)
+with torch.no_grad():
+    base.weight.fill_(1.0)
+base.set_training_step = lambda step: None
+model = torch.nn.parallel.DistributedDataParallel(base, find_unused_parameters=True)
+ema = copy.deepcopy(model.module)
+opt = torch.optim.AdamW(model.parameters(), lr=0.1)
+sch = torch.optim.lr_scheduler.LambdaLR(opt, lambda _s: 1.0)
+steps = {"n": 0}
+saves = []
+pre_bad = []
+logs = []
+art.log_batch = lambda *a, **k: logs.append(int(a[3]) if len(a) > 3 else -1)
+
+class LM:
+    def __init__(self, loss): self.loss = loss
+    def items(self): return [("loss", self.loss)]
+
+def forward_step(mod, inp, tgt, ctx):
+    if steps["n"] == 1:
+        pre_bad.append(snap(mod, ema, opt, sch, 1, 1))
+    steps["n"] += 1
+    w = mod.module.weight
+    loss = (w * w).sum()
+    if mode == "loss" and steps["n"] == 2 and rank == 1:
+        loss = loss + torch.tensor(float("nan"), dtype=loss.dtype)
+    return SimpleNamespace(loss_metrics=LM(loss))
+
+orig_backward = tr.backward_step
+def backward_step(mod, loss, accum, sync):
+    orig_backward(mod, loss, accum, sync)
+    if mode == "grad" and steps["n"] == 2 and rank == 1:
+        for p in mod.parameters():
+            if p.grad is not None:
+                p.grad.fill_(float("inf"))
+
+def snap(mod, ema_, opt_, sch_, step, param):
+    od = opt_.state_dict()
+    return {"step": int(step), "param": int(param),
+            "w": [float(x) for x in mod.module.weight.detach().cpu().reshape(-1)],
+            "ema": [float(x) for x in ema_.weight.detach().cpu().reshape(-1)],
+            "opt": {str(k): {kk: (vv.detach().cpu().tolist() if torch.is_tensor(vv) else vv)
+                              for kk, vv in v.items()} for k, v in od["state"].items()},
+            "opt_groups": od["param_groups"], "sched": sch_.state_dict()}
+
+tr.forward_step = forward_step
+tr.backward_step = backward_step
+tr.build_input_target_dicts = lambda b, d: ({}, {})
+tr.log_to_console = lambda *a, **k: None
+tr.log_to_wandb = lambda *a, **k: None
+def fake_save(mod, ema_, opt_, sch_, cur_step, param_step, ckdir):
+    saves.append(snap(mod, ema_, opt_, sch_, cur_step, param_step))
+tr.save_checkpoint = fake_save
+
+class FakeBatchSampler:
+    def set_start_step(self, step): pass
+    def set_epoch(self, epoch): pass
+class FakeLoader:
+    def __init__(self):
+        self.batch_sampler = FakeBatchSampler()
+        self.dataset = type("DS", (), {"set_epoch": lambda self, e: None})()
+        self.sampler = type("SM", (), {"set_epoch": lambda self, e: None})()
+    def __iter__(self):
+        return iter([{"synthetic": 0}, {"synthetic": 1}])
+
+cfg = SimpleNamespace(grad_clip_norm=1.0, print_every=1, wandb_log_every=1,
+                      checkpoint_every=1, checkpoint_dir=outdir + "/ckpt")
+info = SimpleNamespace(device=torch.device("cpu"), is_main_process=(rank == 0))
+err = ""
+try:
+    tr.training_loop(cfg, model, ema, FakeLoader(), opt, sch, info,
+                     contextlib.nullcontext(), 0, 0, 0, 2, 1, list(model.parameters()))
+except RuntimeError as exc:
+    err = str(exc)
+final = snap(model, ema, opt, sch, -1, -1)
+os.makedirs(outdir, exist_ok=True)
+with open(os.path.join(outdir, f"rank{rank}.json"), "w", encoding="utf-8") as f:
+    json.dump({"rank": rank, "mode": mode, "error": err, "saves": saves,
+               "pre_bad": pre_bad, "logs": logs,
+               "final": final, "forward_calls": steps["n"]}, f)
+try:
+    dist.barrier()
+finally:
+    dist.destroy_process_group()
+""", encoding="utf-8")
+        def run_mode(mode):
+            out = root / f"out_{mode}"; out.mkdir()
+            store = root / f"store_{mode}"
+            env = dict(os.environ)
+            env.update({"PYTHONPATH": str(repo), "A6_GL_MODE": mode,
+                        "A6_GL_STORE": str(store), "A6_GL_OUT": str(out),
+                        "A6_GL_WORLD": "2"})
+            procs = []
+            for rank in (0, 1):
+                e = dict(env, A6_GL_RANK=str(rank))
+                procs.append(subprocess.Popen([sys.executable, str(script)], cwd=str(repo), env=e,
+                                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+            for p in procs:
+                try:
+                    so, se = p.communicate(timeout=90)
+                except subprocess.TimeoutExpired:
+                    p.kill(); so, se = p.communicate()
+                    raise AssertionError(f"Gloo worker timeout mode={mode}\n{se[-2000:]}")
+                assert p.returncode == 0, f"Gloo worker failed mode={mode} rc={p.returncode}\n{so[-1000:]}\n{se[-3000:]}"
+            return [json.loads((out / f"rank{r}.json").read_text(encoding="utf-8")) for r in (0, 1)]
+        normal = run_mode("normal")
+        assert all(not x["error"] for x in normal), normal
+        assert len(normal[0]["saves"]) == 2 and normal[1]["saves"] == [], normal
+        assert [x["logs"] for x in normal] == [[1, 2], [1, 2]], [x["logs"] for x in normal]
+        assert normal[0]["final"] == normal[1]["final"]
+        for mode in ("loss", "grad"):
+            bad = run_mode(mode)
+            assert all("[exp448-nan]" in x["error"] for x in bad), (mode, bad)
+            assert len(bad[0]["saves"]) == 1 and bad[0]["saves"][0]["step"] == 1, (mode, bad)
+            assert bad[1]["saves"] == []
+            for x in bad:
+                snap1 = x["pre_bad"][0]
+                for key in ("w", "ema", "opt", "opt_groups", "sched"):
+                    assert x["final"][key] == snap1[key], (mode, x["rank"], key)
+            assert [x["logs"] for x in bad] == [[1], [1]], (mode, [x["logs"] for x in bad])
+            assert bad[0]["final"] == bad[1]["final"], (mode, bad[0]["final"], bad[1]["final"])
+        return {"normal_two_ranks": True, "bad_loss_all_ranks_synced": True,
+                "bad_grad_all_ranks_synced": True, "checkpoint_step_only_1": True,
+                "model_ema_optimizer_scheduler_unchanged": True,
+                "normal_saves": 2, "bad_saves": 1}
+    finally:
+        os.chdir(old_cwd)
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def test_gsplat_projection_round3() -> dict[str, Any]:
     """P0-C: the probe center is in-frame; legacy coordinates are off-screen."""
     import gsplat
@@ -2301,7 +2464,7 @@ def test_cross_dir_resume_fingerprint() -> dict[str, Any]:
 
 
 def test_calibration_validation_round2() -> dict[str, Any]:
-    """P1-C: locked calibration payload, ordered list, run-repo/VGG, plan and retries."""
+    """P1-C: real 161 -> 13b calibration generation/consumption and semantic replay."""
     import hashlib
     from collections import Counter
     from types import SimpleNamespace
@@ -2317,18 +2480,14 @@ def test_calibration_validation_round2() -> dict[str, Any]:
         vdest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(_vgg_source(), vdest)
         B13 = _load("_a6_13b_val", HERE / "13b_build_run_yaml.py")
-        rep = B13.verify_a6_init_model(str(snap / "156_register_a6_model.py"),
-                                       str(repo_vgg),
-                                       str(HERE / "configs/stage1/exp768_p8_gpp16_e6_2_a6.yaml"),
-                                       str(init))
+        rep = B13.verify_a6_init_model(str(snap / "156_register_a6_model.py"), str(repo_vgg),
+                                       str(HERE / "configs/stage1/exp768_p8_gpp16_e6_2_a6.yaml"), str(init))
         assert rep["n_keys"] == n_real
-        # P0-G: missing VGG must block init-model verification and calibration.
         repo_novgg = _src_copy(root, "calval_novgg")
         try:
             B13.verify_a6_init_model(str(snap / "156_register_a6_model.py"), str(repo_novgg),
-                                     str(HERE / "configs/stage1/exp768_p8_gpp16_e6_2_a6.yaml"),
-                                     str(init))
-            raise AssertionError("missing VGG accepted by verify_a6_init_model")
+                                     str(HERE / "configs/stage1/exp768_p8_gpp16_e6_2_a6.yaml"), str(init))
+            raise AssertionError("missing VGG accepted")
         except SystemExit as exc:
             assert "VGG" in str(exc) or "感知" in str(exc)
         bad_init = root / "bad_decoder_only.pt"
@@ -2336,38 +2495,35 @@ def test_calibration_validation_round2() -> dict[str, Any]:
                     "model": {"gaussian_decoder.1.weight": torch.zeros(368, 64)}}, bad_init)
         try:
             B13.verify_a6_init_model(str(snap / "156_register_a6_model.py"), str(repo_vgg),
-                                     str(HERE / "configs/stage1/exp768_p8_gpp16_e6_2_a6.yaml"),
-                                     str(bad_init))
+                                     str(HERE / "configs/stage1/exp768_p8_gpp16_e6_2_a6.yaml"), str(bad_init))
             raise AssertionError("decoder-only EMA accepted")
         except SystemExit as exc:
             assert "不匹配" in str(exc) or "missing" in str(exc)
 
-        # A real seven-source ordered list + manifest + deterministic 32 windows.
-        mp, rows, cats = _fake_manifest(root / "fixture", n_scene=24)
+        # Synthetic 7-source scene fixture with all 30 RGB image names existing.
         fixture = root / "fixture"
+        manifest, rows, cats = _fake_manifest(fixture, n_scene=24)
+        for src in SAMPLER.SOURCE_NAMES:
+            d = fixture / "scenes" / src
+            for i in range(30):
+                (d / f"frame_{i}.png").write_bytes(b"x")
         for rp in rows:
             Path(rp).write_text(json.dumps({
                 "scene_name": Path(rp).stem,
-                "frames": [{"file_path": f"frame_{i}.png"} for i in range(30)],
+                "frames": [{"file_path": f"frame_{i}.png", "depth_path": f"depth_{i}.npy"}
+                           for i in range(30)],
             }), encoding="utf-8")
-        manifest = fixture / "manifest.json"
-        manifest.write_text(mp.read_text(encoding="utf-8"), encoding="utf-8")
-        data_list = fixture / "train.txt"; data_list.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        data_list = fixture / "train.txt"
+        data_list.write_text("\n".join(rows) + "\n", encoding="utf-8")
         cfg = OmegaConf.load(str(HERE / "configs/stage1/exp768_p8_gpp16_e6_2_a6.yaml"))
         cfg.data.a6_manifest = str(manifest)
         cfg.data.data_path = str(data_list)
         cfg.training.a6_init_ckpt = str(init)
         cfg.training.a6_code_dir = str(snap)
-        lw = {"input_distance": 1000.0, "target_depth": 358.85989,
-              "target_coverage": 0.83713135, "chamfer": 177.83908}
-        for k, field in (("input_distance", "a6_input_distance_weight"),
-                         ("target_depth", "a6_target_depth_weight"),
-                         ("target_coverage", "a6_coverage_weight"),
-                         ("chamfer", "a6_chamfer_weight")):
-            cfg.training[field] = lw[k]
-        yaml = root / "run.yaml"; OmegaConf.save(cfg, str(yaml))
-        rt = B13._load_a6_runtime(str(snap))
+        if str(snap) not in sys.path:
+            sys.path.insert(0, str(snap))
         smod = _load("_a6_calval_sampler", snap / "a6_step_sampler.py")
+        data_mod = _load("_a6_calval_data", snap / "a6_data.py")
         ds = SimpleNamespace(data_path=rows)
         scfg = OmegaConf.create({"data": {"seed": 777, "a6_manifest": str(manifest)},
                                  "training": {"batch_size_per_gpu": [1],
@@ -2375,39 +2531,73 @@ def test_calibration_validation_round2() -> dict[str, Any]:
         sampler = smod.A6StepSampler(ds, scfg, world_size=1, rank=0)
         plan = smod.fixed_windows(sampler)
         assert len(plan) == 32
+        cat_of = {p: c for c, ps in cats.items() for p in ps}
         windows = []
         for wi, (src, (idx, _bucket, pseed)) in enumerate(plan):
             scene = rows[int(idx)]
-            windows.append({"index": wi, "source": src, "planned_scene": scene,
-                            "actual_scene": scene, "planned_seed": int(pseed),
-                            "sample_seed": int(pseed), "retries": [],
-                            "input_indices": list(range(10)), "target_indices": list(range(15))})
+            rc, rn = B13._replay_calibration_indices(scene, src, int(pseed), cfg, data_mod)
+            windows.append({
+                "index": wi, "source": src, "planned_scene": scene,
+                "actual_scene": scene, "planned_seed": int(pseed), "sample_seed": int(pseed),
+                "retries": [], "category": cat_of.get(scene),
+                "input_indices": list(rc), "target_indices": list(rc) + list(rn)})
+        w_in = 1000.0
+        rgb_terms = ("rgb", "rgb_c", "rgb_n", "mse_c", "mse_n", "perceptual_c", "perceptual_n")
+        geom_terms = ("input_distance", "target_depth", "target_coverage", "chamfer",
+                      "chamfer_p_to_gt", "chamfer_gt_to_p")
+        grad_rows = []
+        for wi, w in enumerate(windows):
+            gn = {}
+            for g in ("dpt_head", "gaussian_head"):
+                terms = rgb_terms + (() if w["source"] == "dl3dv" else geom_terms)
+                gn[g] = {t: 1.0 for t in terms}
+            grad_rows.append({
+                "window": wi, "source": w["source"], "scene": w["actual_scene"],
+                "planned_scene": w["planned_scene"], "planned_seed": w["planned_seed"],
+                "sample_seed": w["sample_seed"], "retries": 0,
+                "geometry_applicable": w["source"] != "dl3dv",
+                "category": w["category"], "input_indices": w["input_indices"],
+                "target_indices": w["target_indices"], "grad_norm": gn,
+                "stats": {"bg": {"eligible_views": 0 if w["source"] == "dl3dv" else 1,
+                                   "enabled_views": 1 if w["source"] == "hypersim" else 0},
+                          "coverage": {"c_pixels": 1, "n_pixels": 1,
+                                       "c_needed_pixels": 1, "n_needed_pixels": 1},
+                          "n_input_valid": 1, "n_target_valid": 1,
+                          "chamfer_gt_points": 1, "chamfer_pred_points": 1,
+                          "chamfer_views": 1}})
+        CAL = _load("_a6_calval_161", snap / "161_calibrate_a6.py")
+        agg = CAL._aggregate(grad_rows, list(CAL.SOURCES))
+        by_group, suggested = CAL._gradient_weights(agg["overall"], w_in, CAL.RATIOS)
+        assert CAL.calibration_gate(agg, suggested) == []
+        lw = {"input_distance": w_in, **suggested}
+        for k, field in (("input_distance", "a6_input_distance_weight"),
+                         ("target_depth", "a6_target_depth_weight"),
+                         ("target_coverage", "a6_coverage_weight"),
+                         ("chamfer", "a6_chamfer_weight")):
+            cfg.training[field] = lw[k]
+        yaml = root / "run.yaml"; OmegaConf.save(cfg, str(yaml))
+        rt = B13._load_a6_runtime(str(snap))
         def sha_obj(x):
             return hashlib.sha256(json.dumps(x, sort_keys=True, ensure_ascii=False,
                                              separators=(",", ":")).encode()).hexdigest()
-        all_terms = ["rgb", "rgb_c", "rgb_n", "mse_c", "mse_n", "perceptual_c", "perceptual_n",
-                     "input_distance", "target_depth", "target_coverage", "chamfer",
-                     "chamfer_p_to_gt", "chamfer_gt_to_p"]
-        grad_rows = []
-        for wi, w in enumerate(windows):
-            gn = {g: {t: 1.0 for t in all_terms} for g in ("dpt_head", "gaussian_head")}
-            grad_rows.append({"window": wi, "source": w["source"], "scene": w["actual_scene"],
-                              "sample_seed": w["sample_seed"], "grad_norm": gn,
-                              "stats": {"bg": {"eligible_views": 1, "enabled_views": 0},
-                                        "coverage": {}}})
         payload = {
             "format": "E6-2-A6-calibration-v3", "status": "ok", "windows_fixed": 32,
             "window_source_counts": dict(Counter(w["source"] for w in windows)),
-            "step_equivalent": 3000, "checkpoint_sha256": hashlib.sha256(init.read_bytes()).hexdigest(),
+            "step_equivalent": 3000,
+            "checkpoint_sha256": hashlib.sha256(init.read_bytes()).hexdigest(),
             "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
             "data_list_sha256": hashlib.sha256(data_list.read_bytes()).hexdigest(),
             "run_repo_sha256": rt.run_repo_hash(str(repo_vgg)),
             "vgg_sha256": rt.vgg_sha256(str(repo_vgg)),
             "recipe_sha256": rt.config_fingerprint(cfg)["sha256"],
-            "code_sha256": rt.code_hash(str(snap)), "windows": windows,
-            "windows_sha256": sha_obj(windows), "rows": grad_rows,
-            "suggested_weights": lw, "locked_weights": lw,
-            "locked_basis": "suggested", "adjustment_note": "", "warnings": [],
+            "code_sha256": rt.code_hash(str(snap)),
+            "windows": windows, "windows_sha256": sha_obj(windows),
+            "rows": grad_rows, "aggregate": CAL._sanitize_json(agg),
+            "input_weight": w_in, "relative_gradient_targets": CAL.RATIOS,
+            "suggested_weights": suggested,
+            "suggested_weights_by_group": by_group,
+            "locked_weights": lw, "locked_basis": "suggested",
+            "adjustment_note": "", "warnings": [],
             "data_list": str(data_list), "run_repo": str(repo_vgg),
         }
         def resign(obj):
@@ -2415,17 +2605,19 @@ def test_calibration_validation_round2() -> dict[str, Any]:
             obj["payload_sha256"] = sha_obj({k: v for k, v in obj.items() if k != "payload_sha256"})
             return obj
         payload["payload_sha256"] = sha_obj(payload)
-        calib = root / "calib.json"; calib.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        calib = root / "calib.json"
+        calib.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         good = B13.validate_a6_calibration(str(calib), str(init), str(manifest), str(yaml),
-                                           str(snap), required=True, data_list=str(data_list),
+                                           str(snap), True, data_list=str(data_list),
                                            run_repo=str(repo_vgg))
         assert good["locked_weights"] == lw and good["plan"]["rows_matched"] == 32
         assert B13.validate_a6_calibration("", str(init), str(manifest), str(yaml),
-                                           str(snap), required=False) == {}
-        for kw in ({}, {"data_list": str(data_list)}, {"data_list": str(data_list), "run_repo": str(repo_vgg)}):
+                                           str(snap), False) == {}
+        for kw in ({}, {"data_list": str(data_list)},
+                   {"data_list": str(data_list), "run_repo": str(repo_vgg)}):
             try:
-                B13.validate_a6_calibration("", str(init), str(manifest), str(yaml), str(snap),
-                                            required=True, **kw)
+                B13.validate_a6_calibration("", str(init), str(manifest), str(yaml),
+                                            str(snap), True, **kw)
                 raise AssertionError("missing required calibration accepted")
             except SystemExit:
                 pass
@@ -2434,11 +2626,11 @@ def test_calibration_validation_round2() -> dict[str, Any]:
             path.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
             try:
                 B13.validate_a6_calibration(str(path), str(init), str(manifest), str(yaml),
-                                            str(snap), required=True, data_list=str(data_list),
+                                            str(snap), True, data_list=str(data_list),
                                             run_repo=str(repo_vgg), **kw)
                 raise AssertionError("bad calibration accepted")
-            except SystemExit:
-                return True
+            except SystemExit as exc:
+                return str(exc)
         assert check_fail(resign({**payload, "status": "blocked"}))
         assert check_fail(resign({**payload, "windows": [{**w, "actual_scene": "tampered"} for w in windows]}))
         assert check_fail({**payload, "locked_weights": {**lw, "chamfer": 201.0}})
@@ -2447,61 +2639,137 @@ def test_calibration_validation_round2() -> dict[str, Any]:
         assert check_fail({**payload, "code_sha256": "0" * 64})
         assert check_fail({**payload, "data_list_sha256": "0" * 64})
         assert check_fail({**payload, "vgg_sha256": "0" * 64})
-        # Ordered list changes (reversed), duplicate windows, wrong source/frame/seed all fail.
         bad_list = root / "rev.txt"; bad_list.write_text("\n".join(reversed(rows)) + "\n", encoding="utf-8")
         try:
-            B13.validate_a6_calibration(str(calib), str(init), str(manifest), str(yaml),
-                                        str(snap), True, data_list=str(bad_list), run_repo=str(repo_vgg))
+            B13.validate_a6_calibration(str(calib), str(init), str(manifest), str(yaml), str(snap),
+                                        True, data_list=str(bad_list), run_repo=str(repo_vgg))
             raise AssertionError("reversed data list accepted")
         except SystemExit:
             pass
         dupw = [windows[0]] * 32
-        obj = resign({**payload, "windows": dupw,
-                      "rows": [{**grad_rows[0], "window": i} for i in range(32)]})
-        assert check_fail(obj)
-        badw = json.loads(json.dumps(windows)); badw[0]["source"] = "ue"
-        assert check_fail(resign({**payload, "windows": badw}))
-        badf = json.loads(json.dumps(windows)); badf[0]["target_indices"] = list(range(5, 20))
-        assert check_fail(resign({**payload, "windows": badf}))
-        bads = json.loads(json.dumps(windows)); bads[0]["sample_seed"] += 1
-        assert check_fail(resign({**payload, "windows": bads}))
-        # Legal same-source retry with derived seed passes.
-        retry_scene = next(r for r in rows if r != windows[0]["planned_scene"] and
-                           Path(r).parent.name == windows[0]["source"])
+        assert check_fail(resign({**payload, "windows": dupw,
+                                  "rows": [{**grad_rows[0], "window": i} for i in range(32)]}))
+        # Independent semantic negatives after recomputing payload summaries.
+        missing = json.loads(json.dumps(payload))
+        missing["rows"][0]["grad_norm"]["gaussian_head"]["chamfer"] = None
+        msg = check_fail(resign(missing))
+        assert "缺适用项" in msg
+        # Missing last novel 14 -> 29 is in-range in a 30-frame scene but disagrees with replay.
+        bad_idx = json.loads(json.dumps(payload))
+        used0 = set(bad_idx["windows"][0]["target_indices"])
+        wrong_frame = next((i for i in reversed(range(30)) if i not in used0), None)
+        assert wrong_frame is not None
+        bad_idx["windows"][0]["target_indices"][-1] = wrong_frame
+        bad_idx["rows"][0]["target_indices"][-1] = wrong_frame
+        msg = check_fail(resign(bad_idx))
+        assert "实际重放" in msg or "目标帧" in msg, msg
+        # Zero ScanNet++ RGB for both groups must fail calibration_gate.
+        bad_rows = json.loads(json.dumps(grad_rows))
+        for r in bad_rows:
+            if r["source"] == "scannetpp":
+                for g in ("dpt_head", "gaussian_head"):
+                    for term in rgb_terms:
+                        r["grad_norm"][g][term] = 0.0
+        agg2 = CAL._aggregate(bad_rows, list(CAL.SOURCES))
+        by2, sug2 = CAL._gradient_weights(agg2["overall"], w_in, CAL.RATIOS)
+        w2 = CAL.calibration_gate(agg2, sug2)
+        assert any("scannetpp" in x and "rgb" in x and "broken_gradient" in x for x in w2), w2
+        zero_payload = json.loads(json.dumps(payload))
+        zero_payload["rows"] = bad_rows
+        zero_payload["aggregate"] = CAL._sanitize_json(agg2)
+        zero_payload["suggested_weights"] = sug2
+        zero_payload["suggested_weights_by_group"] = by2
+        msg = check_fail(resign(zero_payload))
+        assert "独立重算标定门禁" in msg
+        # Wrong aggregate/suggestion must fail even with valid digests.
+        bad_agg = json.loads(json.dumps(payload)); bad_agg["aggregate"]["overall"]["grad_mean"]["dpt_head"]["rgb"] = 9.0
+        assert "aggregate" in check_fail(resign(bad_agg))
+        bad_sug = json.loads(json.dumps(payload))
+        bad_sug["suggested_weights"]["chamfer"] = float(bad_sug["suggested_weights"]["chamfer"]) + 1.0
+        assert "suggested" in check_fail(resign(bad_sug))
+        # Legal same-source retry chain: attempts 1/2 stay on origin, attempt 3
+        # rotates into the same source pool (matching a6_data.fetch exactly).
+        hyp_pool = [r for r in rows if Path(r).parent.name == "hypersim"]
+        normp = lambda x: os.path.normcase(os.path.normpath(os.path.abspath(str(x))))
+        planned0 = normp(windows[0]["planned_scene"])
+        pseed0 = int(windows[0]["planned_seed"])
+        retry_off = int(smod.stable_seed(pseed0, "retry")) % len(hyp_pool)
+        retry_scene = hyp_pool[retry_off]
+        if normp(retry_scene) == planned0:
+            retry_scene = hyp_pool[(retry_off + 1) % len(hyp_pool)]
         rw = json.loads(json.dumps(windows))
-        rw[0]["actual_scene"] = retry_scene
-        rw[0]["retries"] = [{"attempt": 1, "path": retry_scene, "reason": "ValueError: injected"}]
-        rw[0]["sample_seed"] = smod.stable_seed(int(rw[0]["planned_seed"]), 1) % 2 ** 32
         rr = json.loads(json.dumps(grad_rows))
+        rw[0]["actual_scene"] = retry_scene
+        rw[0]["retries"] = [
+            {"attempt": 1, "path": rw[0]["planned_scene"], "reason": "ValueError: injected-1"},
+            {"attempt": 2, "path": rw[0]["planned_scene"], "reason": "ValueError: injected-2"},
+        ]
+        rw[0]["sample_seed"] = smod.stable_seed(pseed0, 2) % 2 ** 32
+        rc, rn = B13._replay_calibration_indices(retry_scene, "hypersim", rw[0]["sample_seed"], cfg, data_mod)
+        rw[0]["input_indices"] = list(rc); rw[0]["target_indices"] = list(rc) + list(rn)
         rr[0]["scene"] = retry_scene; rr[0]["sample_seed"] = rw[0]["sample_seed"]
-        obj = resign({**payload, "windows": rw, "rows": rr})
-        rp = root / "retry.json"; rp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
-        B13.validate_a6_calibration(str(rp), str(init), str(manifest), str(yaml), str(snap),
-                                    True, data_list=str(data_list), run_repo=str(repo_vgg))
+        rr[0]["retries"] = 2
+        rr[0]["input_indices"] = rw[0]["input_indices"]; rr[0]["target_indices"] = rw[0]["target_indices"]
+        retry_payload = resign({**payload, "windows": rw, "rows": rr})
+        rp = root / "retry.json"; rp.write_text(json.dumps(retry_payload, ensure_ascii=False), encoding="utf-8")
+        B13.validate_a6_calibration(str(rp), str(init), str(manifest), str(yaml), str(snap), True,
+                                    data_list=str(data_list), run_repo=str(repo_vgg))
+        # Retry-chain and row/window metadata tampering after valid digests.
+        bad_retry = json.loads(json.dumps(retry_payload))
+        other_hyp = next(r for r in hyp_pool
+                         if normp(r) not in {planned0, normp(retry_scene)})
+        bad_retry["windows"][0]["retries"][0]["path"] = other_hyp
+        assert "重试链" in check_fail(resign(bad_retry))
+        bad_retry2 = json.loads(json.dumps(retry_payload))
+        bad_retry2["windows"][0]["retries"] = bad_retry2["windows"][0]["retries"][:1]
+        bad_retry2["windows"][0]["actual_scene"] = windows[0]["planned_scene"]
+        bad_retry2["rows"][0]["scene"] = windows[0]["planned_scene"]
+        bad_retry2["rows"][0]["retries"] = 1
+        msg_retry2 = check_fail(resign(bad_retry2))
+        assert "重试链" in msg_retry2 or "实际场景" in msg_retry2, msg_retry2
+        bad_meta = json.loads(json.dumps(payload))
+        bad_meta["rows"][0]["planned_seed"] = int(bad_meta["rows"][0]["planned_seed"]) + 1
+        assert "计划种子" in check_fail(resign(bad_meta))
+        bad_meta = json.loads(json.dumps(payload))
+        bad_meta["rows"][0]["retries"] = 1
+        assert "重试次数" in check_fail(resign(bad_meta))
+        bad_meta = json.loads(json.dumps(payload))
+        bad_meta["rows"][0]["geometry_applicable"] = False
+        assert "geometry_applicable" in check_fail(resign(bad_meta))
+        bad_meta = json.loads(json.dumps(payload))
+        bad_meta["rows"][0].pop("input_indices")
+        assert "缺字段" in check_fail(resign(bad_meta))
+        wild_wi = next(i for i, w in enumerate(windows) if w["source"] == "wildrgbd")
+        bad_cat = json.loads(json.dumps(payload))
+        bad_cat["windows"][wild_wi]["category"] = None
+        bad_cat["rows"][wild_wi]["category"] = None
+        assert "Wild 类别" in check_fail(resign(bad_cat))
+        bad_plan = json.loads(json.dumps(payload))
+        bad_plan["rows"][0]["planned_scene"] = rows[-1]
+        assert "计划场景" in check_fail(resign(bad_plan))
         # Same content in another directory passes; code/run-repo/VGG mismatches fail.
         other = root / "other"; other.mkdir()
         for src_p, name in ((calib, "calib.json"), (data_list, "train.txt"),
                             (yaml, "run.yaml"), (init, "init.pt")):
             shutil.copyfile(src_p, other / name)
         other_snap = other / "snapshot"; _snapshot_files(other_snap)
-        other_yaml = other / "run.yaml"
         B13.validate_a6_calibration(str(other / "calib.json"), str(other / "init.pt"),
-                                    str(manifest), str(other_yaml), str(other_snap), True,
+                                    str(manifest), str(other / "run.yaml"), str(other_snap), True,
                                     data_list=str(other / "train.txt"), run_repo=str(repo_vgg))
         other_snap_py = other_snap / "160_eval_a6.py"
         other_snap_py.write_text(other_snap_py.read_text(encoding="utf-8") + "\n# mutated\n", encoding="utf-8")
         try:
             B13.validate_a6_calibration(str(other / "calib.json"), str(other / "init.pt"),
-                                        str(manifest), str(other_yaml), str(other_snap), True,
+                                        str(manifest), str(other / "run.yaml"), str(other_snap), True,
                                         data_list=str(other / "train.txt"), run_repo=str(repo_vgg))
             raise AssertionError("mutated code snapshot accepted")
         except SystemExit:
             pass
-        # Wrong run-repo source mutation and missing VGG both fail.
-        bad_repo = _src_copy(root, "bad_repo"); (bad_repo / "src" / "model" / "model.py").write_text(
+        bad_repo = _src_copy(root, "bad_repo")
+        (bad_repo / "src" / "model" / "model.py").write_text(
             (bad_repo / "src" / "model" / "model.py").read_text(encoding="utf-8") + "\n# x\n", encoding="utf-8")
         vd2 = bad_repo / "pretrained_weights" / "imagenet-vgg-verydeep-19.mat"
-        vd2.parent.mkdir(parents=True, exist_ok=True); os.symlink(str(_vgg_source()), str(vd2))
+        vd2.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(_vgg_source(), vd2)
         try:
             B13.validate_a6_calibration(str(calib), str(init), str(manifest), str(yaml), str(snap), True,
                                         data_list=str(data_list), run_repo=str(bad_repo))
@@ -2509,10 +2777,15 @@ def test_calibration_validation_round2() -> dict[str, Any]:
         except SystemExit:
             pass
         return {"real_model_keys": n_real, "calibration_ok": True, "plan_rows": 32,
+                "semantic_replay": True, "rgb_gate_recomputed": True,
                 "missing_required_rejected": True, "blocked_rejected": True,
                 "window_tamper_rejected": True, "payload_tamper_rejected": True,
                 "ordered_list_rejected": True, "duplicate_windows_rejected": True,
-                "wrong_source_frame_seed_rejected": True, "legal_retry_passed": True,
+                "wrong_source_frame_seed_rejected": True, "missing_gradient_rejected": True,
+                "wrong_index_replay_rejected": True, "aggregate_mismatch_rejected": True,
+                "suggestion_mismatch_rejected": True, "legal_retry_passed": True,
+                "retry_chain_mismatch_rejected": True,
+                "row_window_metadata_rejected": True, "wild_category_mismatch_rejected": True,
                 "same_content_other_dir_passed": True, "run_repo_mismatch_rejected": True,
                 "vgg_missing_rejected": True}
     finally:
@@ -2540,12 +2813,15 @@ def test_eval_main_gates_round2() -> dict[str, Any]:
                          "perceptual_loss_weight": 0.0, "trans_loss_weight": 0.0,
                          "rot_loss_weight": 0.0, "intrinsics_loss_weight": 0.0},
         }), str(cfg_path))
-        ue_paths = [str(root / "ue_a.json"), str(root / "ue_b.json")]
+        ue_paths = [str(root / f"ue_{i}.json") for i in range(9)]
+        for pth in ue_paths:
+            Path(pth).write_text("{}", encoding="utf-8")
+        ue_ids = {ue_paths[i]: f"person_{'abc'[i % 3]}" for i in range(9)}
         manifest = root / "ue_manifest.json"
         manifest.write_text(json.dumps({
             "format": "E6-2-A6-manifest-v2", "status": "ok",
             "validations": {"ue_dev": ue_paths},
-            "ue_identity": {ue_paths[0]: "person_a", ue_paths[1]: "person_b"},
+            "ue_identity": ue_ids,
         }), encoding="utf-8")
         ck = {}
         for lab, val in (("a5", b"a5"), ("a6", b"a6"), ("a7", b"a7")):
@@ -2559,8 +2835,9 @@ def test_eval_main_gates_round2() -> dict[str, Any]:
         def ue_fake(model_ref, model_cur, ref_label, cur_label, path, cfg, device, seed, identity=None):
             ident = identity or "unknown"
             p = str(path)
-            ref_mae = 12.0 if ident == "person_a" else 14.0
-            cur_mae = 10.0 if ident == "person_a" else 13.0
+            bias = {"person_a": 0.0, "person_b": 2.0, "person_c": 4.0}.get(ident, 3.0)
+            ref_mae = 12.0 + bias
+            cur_mae = 10.0 + bias
             ref = {k: 1.0 for k in ("coverage_0.5", "coverage_0.9", "gap_rate", "mae_mm", "p95_mm",
                                      "F_mean", "F_frac_gt_0.05", "F_over_A", "in_tol_frac",
                                      "off_plane_frac", "large_radius_frac", "front_share", "all_weight")}
@@ -2575,7 +2852,8 @@ def test_eval_main_gates_round2() -> dict[str, Any]:
                                      "ref_common_mae": ref_mae, "ref_common_p95": ref_mae + 1.0,
                                      "cur_common_mae": cur_mae, "cur_common_p95": cur_mae + 1.0}}
         E.evaluate_ue_pair_a6 = ue_fake
-        def run_eval(tag, labels, *, strict=True, domains="ue", hs_fn=None, hisi=False):
+        def run_eval(tag, labels, *, strict=True, domains="ue", hs_fn=None, hisi=False,
+                     hisi_cases=""):
             out = root / tag
             argv = [str(HERE / "160_eval_a6.py"), "--repo", str(repo), "--cfg", str(cfg_path),
                     "--manifest", str(manifest), "--out", str(out), "--domains", domains]
@@ -2586,6 +2864,8 @@ def test_eval_main_gates_round2() -> dict[str, Any]:
             if hisi:
                 (root / "hisi_root").mkdir(exist_ok=True)
                 argv += ["--hisi-root", str(root / "hisi_root")]
+            if hisi_cases:
+                argv += ["--hisi-cases", str(hisi_cases)]
             sys.argv = argv
             rc = E.main()
             obj = json.loads((out / "summary.json").read_text(encoding="utf-8"))
@@ -2595,9 +2875,9 @@ def test_eval_main_gates_round2() -> dict[str, Any]:
         assert rc == 0 and s2["status"] == "ok", (rc, s2["issues"])
         dom = s2["domains"]["ue"]
         assert set(dom["labels"]) == {"a5", "a6"}, dom["labels"]
-        assert dom["paired_identity"]["a6-a5"]["n_common"] == 2
+        assert dom["paired_identity"]["a6-a5"]["n_common"] == 3
         cm = dom["paired_identity"]["a6-a5"]["common_mae"]
-        assert cm["n"] == 2 and cm["wins"] == 2 and cm["losses"] == 0 and cm["ci95"]
+        assert cm["n"] == 3 and cm["wins"] == 3 and cm["losses"] == 0 and cm["ci95"]
         assert dom["metric_coverage"]["a6"]["common_mae"]["complete"]
         # 3 models: both candidate-reference pairs and labels.
         rc3, s3 = run_eval("ue3", ["a5", "a6", "a7"])
@@ -2627,7 +2907,7 @@ def test_eval_main_gates_round2() -> dict[str, Any]:
                    "label": lab, "n_inputs": 10, "n_midpoints": 9, "self_psnr": psnr,
                    "self_psnr_group": psnr - 0.1, "self_lpips": 0.1,
                    "input_alpha": inp, "midpoint_alpha": mid,
-                   "input_indices": list(range(10)), "target_indices": list(range(9)),
+                   "input_indices": list(range(10)), "target_indices": list(range(10)),
                    "target_view_count": 10}
             if cid == 25:
                 row["case25_crops"] = {k: {"status": "ok", "psnr": 30.0, "view": 0,
@@ -2655,6 +2935,26 @@ def test_eval_main_gates_round2() -> dict[str, Any]:
         assert sh["domains"]["hisilicon"]["accounting"]["worst3"] == \
                sh["domains"]["hisilicon"]["accounting"]["worst3_metrics"]
         assert sh["domains"]["hisilicon"]["accounting"]["failure_examples"] == []
+        assert sh["domains"]["hisilicon"]["scope"] == "full"
+        assert sh["domains"]["hisilicon"]["plan"]["expected"] == 34
+        def hs_filter(model, lab, hisi_root, hisi_cases, cfg, device, roi_map, save_dir=None):
+            req = E._hisi_requested_ids(hisi_cases)
+            rows = [make_row(c, lab, 30.0) for c in range(1, 35)
+                    if not req or c in req]
+            return {"rows": rows, "case25": None}
+        E.evaluate_hisilicon_a6 = hs_filter
+        rc_hs_sub, s_hs_sub = run_eval("hs_subset_strict", ["a5", "a6"],
+                                       domains="hisilicon", hisi=True,
+                                       hisi_cases="1", strict=True)
+        assert rc_hs_sub == 2 and s_hs_sub["domains"]["hisilicon"]["scope"] == "subset"
+        assert any("diagnostic subset" in x or "唯一 case id" in x
+                   for x in s_hs_sub["domains"]["hisilicon"]["validation_issues"])
+        rc_hs_sub_ns, s_hs_sub_ns = run_eval("hs_subset_nonstrict", ["a5", "a6"],
+                                             domains="hisilicon", hisi=True,
+                                             hisi_cases="1", strict=False)
+        assert rc_hs_sub_ns == 0 and s_hs_sub_ns["status"] == "partial"
+        assert s_hs_sub_ns["domains"]["hisilicon"]["scope"] == "subset"
+        E.evaluate_hisilicon_a6 = hs_factory(lambda lab: [31.0 - (i % 5) * 0.1 for i in range(34)])
         # One missing required metric on one label: strict blocked, nonstrict partial.
         def hs_missing(model, lab, hisi_root, hisi_cases, cfg, device, roi_map, save_dir=None):
             rows = [make_row(c, lab, 30.0) for c in range(1, 35)]
@@ -2874,7 +3174,7 @@ def test_scannetpp_hisi_round2() -> dict[str, Any]:
                  "n_midpoints": 9, "self_psnr": psnr, "self_psnr_group": psnr - 0.1,
                  "self_lpips": lpips, "target_view_count": 10,
                  "input_alpha": inp, "midpoint_alpha": mid, "input_indices": list(range(10)),
-                 "target_indices": list(range(9))}
+                 "target_indices": list(range(10))}
             if cid == 25:
                 r["case25_crops"] = {k: {"status": "ok", "view": 0,
                                           "rect": list(E.CASE25_RECTS[k])}
@@ -2896,6 +3196,8 @@ def test_scannetpp_hisi_round2() -> dict[str, Any]:
         bad = json.loads(json.dumps(rows)); bad["a6"][0]["n_inputs"] = 9; bad["a6"][0]["n_midpoints"] = 8
         iss = E.validate_hisilicon_rows(bad, ["a5", "a6"], "")
         assert any("n_inputs=9" in x for x in iss) and any("n_midpoints=8" in x for x in iss)
+        bad = json.loads(json.dumps(rows)); bad["a6"][0]["target_indices"] = list(range(9))
+        assert any("target_indices" in x for x in E.validate_hisilicon_rows(bad, ["a5", "a6"], ""))
         bad = {l: [r for r in rows[l] if r["case_id"] != 34] for l in ("a5", "a6")}
         assert any("唯一 case id=33" in x for x in E.validate_hisilicon_rows(bad, ["a5", "a6"], ""))
         # P1-J: wrong fixed box/view, only one of case11's two hands, and
@@ -2921,7 +3223,7 @@ def test_scannetpp_hisi_round2() -> dict[str, Any]:
         mscene = mroot / "scene.json"
         mscene.write_text(json.dumps({"frames": [{"file_path": "a.png"}, {"file_path": "b.png"}]}),
                           encoding="utf-8")
-        wdir = mroot / "wall_masks"; wdir.mkdir()
+        wdir = mroot / "scene_wall_masks"; wdir.mkdir()
         from PIL import Image
         Image.fromarray(np.zeros((8, 8), dtype=np.uint8)).save(wdir / "a.png")
         (wdir / "frame.00000.png").write_bytes(b"y")
@@ -2939,8 +3241,121 @@ def test_scannetpp_hisi_round2() -> dict[str, Any]:
             pass
         class _Cfg:
             data = {"square_crop": True}
-        partial = E._load_region_masks_for_targets(mscene, [0, 1], _Cfg(), 8, 8)
-        assert "wall" not in partial
+        # P1-H: shared parent eval_masks/frame.0000.png must not bind to two scenes.
+        hroot = root / "mask_shared"; (hroot / "jsons").mkdir(parents=True)
+        from PIL import Image as _Image
+        (hroot / "jsons" / "eval_masks").mkdir(exist_ok=True)
+        _Image.fromarray(np.ones((8, 8), dtype=np.uint8)).save(
+            hroot / "jsons" / "eval_masks" / "frame.0000.png")
+        hs1 = hroot / "jsons" / "scene_a.json"
+        hs2 = hroot / "jsons" / "scene_b.json"
+        frm0 = [{"file_path": "frame.0000.png", "h": 8, "w": 8}]
+        hs1.write_text(json.dumps({"scene_name": "scene_a", "frames": frm0}), encoding="utf-8")
+        hs2.write_text(json.dumps({"scene_name": "scene_b", "frames": frm0}), encoding="utf-8")
+        assert E._resolve_region_mask_path(hs1, frm0[0], "wall", 0) is None
+        assert E._resolve_region_mask_path(hs2, frm0[0], "wall", 0) is None
+        shared_mask = str(hroot / "jsons" / "eval_masks" / "frame.0000.png")
+        try:
+            E._resolve_region_mask_path(hs1, {"file_path": "frame.0000.png",
+                                              "wall_mask_path": shared_mask}, "wall", 0)
+            raise AssertionError("unbound explicit shared mask accepted")
+        except ValueError:
+            pass
+        try:
+            E._resolve_region_mask_path(hs1, {"file_path": "frame.0000.png",
+                "wall_mask_path": shared_mask,
+                "wall_mask_binding": {"scene": "scene_a",
+                                      "region": "wall", "semantic": "wall"}},
+                "wall", 0)
+            raise AssertionError("incomplete mask binding accepted")
+        except ValueError:
+            pass
+        # Distinct private scene dirs with the same frame name must resolve separately.
+        a_wall = hroot / "jsons" / "scene_a_wall_masks"; b_wall = hroot / "jsons" / "scene_b_wall_masks"
+        a_wall.mkdir(); b_wall.mkdir()
+        _Image.fromarray(np.full((8, 8), 7, dtype=np.uint8)).save(a_wall / "frame.0000.png")
+        _Image.fromarray(np.full((8, 8), 9, dtype=np.uint8)).save(b_wall / "frame.0000.png")
+        assert E._resolve_region_mask_path(hs1, frm0[0], "wall", 0) == (a_wall / "frame.0000.png").resolve()
+        assert E._resolve_region_mask_path(hs2, frm0[0], "wall", 0) == (b_wall / "frame.0000.png").resolve()
+        # Wall/floor sharing one explicit mask is rejected even with full bindings.
+        mix_scene = hroot / "jsons" / "mix.json"
+        mix_frame = {"file_path": "frame.0000.png", "h": 8, "w": 8,
+                     "wall_mask_path": shared_mask, "floor_mask_path": shared_mask,
+                     "wall_mask_binding": {"scene": "mix", "region": "wall",
+                                           "frame": "frame.0000", "semantic": "wall"},
+                     "floor_mask_binding": {"scene": "mix", "region": "floor",
+                                            "frame": "frame.0000", "semantic": "floor"}}
+        mix_scene.write_text(json.dumps({"scene_name": "mix", "frames": [mix_frame]}),
+                             encoding="utf-8")
+        try:
+            E._load_region_masks_for_targets(mix_scene, [0], _Cfg(), 8, 8)
+            raise AssertionError("wall/floor shared mask accepted")
+        except ValueError as exc:
+            assert "混用" in str(exc), exc
+        # Size mismatch and partial-view missing masks are explicit errors.
+        mismatch = hroot / "jsons" / "mismatch.json"
+        mismatch.write_text(json.dumps({"scene_name": "mismatch",
+            "frames": [{"file_path": "frame.0000.png", "h": 9, "w": 8}]}), encoding="utf-8")
+        md = hroot / "jsons" / "mismatch_wall_masks"; md.mkdir()
+        _Image.fromarray(np.ones((8, 8), dtype=np.uint8)).save(md / "frame.0000.png")
+        try:
+            E._load_region_masks_for_targets(mismatch, [0], _Cfg(), 8, 8)
+            raise AssertionError("mask size mismatch accepted")
+        except ValueError as exc:
+            assert "尺寸" in str(exc), exc
+        pscene = hroot / "jsons" / "partial_scene.json"
+        pscene.write_text(json.dumps({"scene_name": "partial_scene",
+            "frames": [{"file_path": "a.png", "h": 8, "w": 8},
+                       {"file_path": "b.png", "h": 8, "w": 8}]}), encoding="utf-8")
+        pd = hroot / "jsons" / "partial_scene_wall_masks"; pd.mkdir()
+        _Image.fromarray(np.ones((8, 8), dtype=np.uint8)).save(pd / "a.png")
+        try:
+            E._load_region_masks_for_targets(pscene, [0, 1], _Cfg(), 8, 8)
+            raise AssertionError("partial region mask set accepted")
+        except ValueError as exc:
+            assert "部分目标视角缺掩码" in str(exc), exc
+        # Correct private per-scene wall+floor masks load independently.
+        _Image.fromarray(np.ones((8, 8), dtype=np.uint8)).save(pd / "b.png")
+        fd = hroot / "jsons" / "partial_scene_floor_masks"; fd.mkdir()
+        _Image.fromarray(np.eye(8, dtype=np.uint8)).save(fd / "a.png")
+        _Image.fromarray(np.eye(8, dtype=np.uint8)).save(fd / "b.png")
+        ok_masks = E._load_region_masks_for_targets(pscene, [0, 1], _Cfg(), 8, 8)
+        assert set(ok_masks) == {"wall", "floor"} and tuple(ok_masks["wall"].shape) == (2, 8, 8)
+        # Audit CLI uses the same resolver and reports the missing table.
+        audit_manifest = root / "audit_manifest.json"
+        audit_manifest.write_text(json.dumps({"validations": {"hypersim_val": [str(pscene), str(mscene)]}}),
+                                  encoding="utf-8")
+        audit_out = root / "audit_out"
+        orig_argv = sys.argv
+        try:
+            sys.argv = [str(HERE / "160_eval_a6.py"), "--manifest", str(audit_manifest),
+                        "--out", str(audit_out), "--audit-region-masks"]
+            rc_audit = E.main()
+        finally:
+            sys.argv = orig_argv
+        audit_rep = json.loads((audit_out / "region_mask_audit.json").read_text(encoding="utf-8"))
+        assert rc_audit == 2 and audit_rep["summary"]["n_scenes"] == 2
+        assert audit_rep["summary"]["complete_wall"] == 1
+        assert audit_rep["summary"]["complete_floor"] == 1
+        assert any(Path(x).resolve() == mscene.resolve()
+                   for x in audit_rep["summary"]["incomplete_scenes"])
+        only_ok = root / "audit_ok_manifest.json"
+        only_ok.write_text(json.dumps({"validations": {"hypersim_val": [str(pscene)]}}),
+                           encoding="utf-8")
+        audit_ok_out = root / "audit_ok_out"
+        try:
+            sys.argv = [str(HERE / "160_eval_a6.py"), "--manifest", str(only_ok),
+                        "--out", str(audit_ok_out), "--audit-region-masks"]
+            rc_audit_ok = E.main()
+        finally:
+            sys.argv = orig_argv
+        assert rc_audit_ok == 0
+        assert json.loads((audit_ok_out / "region_mask_audit.json").read_text(encoding="utf-8"))["ok"]
+        try:
+            E._load_region_masks_for_targets(mscene, [0, 1], _Cfg(), 8, 8)
+            raise AssertionError("partial mask set accepted")
+        except ValueError as exc:
+            assert "部分目标视角缺掩码" in str(exc), exc
         # P1-J blind mapping: merge all models and verify every required crop
         # is traceable, then remove one and require a specific issue.
         vis = root / "visuals"; (vis / "blind").mkdir(parents=True, exist_ok=True)
@@ -2969,6 +3384,9 @@ def test_scannetpp_hisi_round2() -> dict[str, Any]:
                 "missing_geometry_raises": True, "hisi_34_ok": True,
                 "hisi_roi_lpips_inputs_gates": True, "hisi_fixed_roi_view_rejected": True,
                 "blind_key_multi_model": True, "region_mask_unique_partial": True,
+                "mask_identity_shared_rejected": True, "mask_binding_partial_rejected": True,
+                "mask_size_partial_rejected": True, "scene_private_masks_ok": True,
+                "mask_audit_cli": True,
                 "u8_and_bg_diff": True, "metric_directions": True}
     finally:
         shutil.rmtree(root, ignore_errors=True)
@@ -3099,6 +3517,26 @@ def test_real_repo_fingerprint_round3() -> dict[str, Any]:
         assert fp1["paths"] != fp2["paths"]
         assert {k: v for k, v in fp1.items() if k != "paths"} == \
                {k: v for k, v in fp2.items() if k != "paths"}
+        # P0-F: effective semantic switches not in the old hand-picked allowlist
+        # must change the fingerprint; stage stop/output paths must not.
+        for path, value in (("model.gaussians.scale_max", -2.5),
+                            ("data.align_to_pixel", False),
+                            ("data.shuffle_input_prob", 0.7)):
+            cc = OmegaConf.create(OmegaConf.to_container(c1, resolve=True))
+            cur = cc
+            parts = path.split(".")
+            for part in parts[:-1]:
+                if part not in cur or cur.get(part) is None:
+                    cur[part] = {}
+                cur = cur[part]
+            cur[parts[-1]] = value
+            assert rt.config_fingerprint(cc)["sha256"] != fp1["recipe_sha256"], path
+        cc = OmegaConf.create(OmegaConf.to_container(c1, resolve=True))
+        cc.training.stop_steps = 20000
+        cc.training.reset_training_state = False
+        cc.training.a6_code_dir = str(root / "other_snapshot_path")
+        cc.data.data_path = str(root / "other_data.txt")
+        assert rt.config_fingerprint(cc)["sha256"] == fp1["recipe_sha256"]
         base_repo_hash = rt.run_repo_hash(repos[0])
         for rel in ("src/model/model.py", "src/model/gaussians.py", "src/model/loss.py",
                     "src/commands/train.py"):
@@ -3204,7 +3642,7 @@ def test_round3_calibration_runtime() -> dict[str, Any]:
         w_goal = CAL.calibration_gate(goal, sug_goal)
         notes = [n for r in goal["per_source"].values() for n in r.get("gate_notes", [])]
         assert any("alpha_goal_reached" in n for n in notes)
-        assert not any("broken_gradient" in w for w in w_goal)
+        assert not any("broken_gradient" in w or "nonzero_fraction" in w for w in w_goal), w_goal
         no_pix = CAL._aggregate(make_rows(cov_valid=0, cov_needed=0, cov_grad=0.0), list(CAL.SOURCES))
         _, sug_np = CAL._gradient_weights(no_pix["overall"], 1000.0, CAL.RATIOS)
         assert any("no_applicable_pixels" in w for w in CAL.calibration_gate(no_pix, sug_np))
@@ -3439,6 +3877,284 @@ def test_eval_round3_plans() -> dict[str, Any]:
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_eval_full_scope_round4() -> dict[str, Any]:
+    """P1-G/J: real 160 main full-domain gates for HS/Wild/DL-dev/UE-dev/test."""
+    from omegaconf import OmegaConf
+    root = Path(tempfile.mkdtemp(prefix="a6_fullscope_"))
+    old_argv = sys.argv
+    try:
+        repo = _src_repo()
+        for m in list(sys.modules):
+            if m == "src" or m.startswith("src."):
+                del sys.modules[m]
+        if str(repo) not in sys.path:
+            sys.path.insert(0, str(repo))
+        E = _eval_mod()
+        cfg_path = root / "cfg.yaml"
+        OmegaConf.save(OmegaConf.create({
+            "model": {"mvp_weights_path": ""},
+            "data": {"depth_mode": "on", "depth_erode_px": 1},
+            "training": {"l2_loss_weight": 0.0, "lpips_loss_weight": 0.0,
+                         "perceptual_loss_weight": 0.0, "trans_loss_weight": 0.0,
+                         "rot_loss_weight": 0.0, "intrinsics_loss_weight": 0.0},
+        }), str(cfg_path))
+        for lab in ("a5", "a6"):
+            (root / f"{lab}.pt").write_bytes(lab.encode())
+        orig_load = E.M145.load_ckpt_model
+        orig_hs = E.evaluate_hypersim_a6
+        orig_wild = E.M145.evaluate_wildrgbd_scene
+        orig_dl = E.M145.evaluate_dl3dv_scene
+        orig_ue = E.evaluate_ue_pair_a6
+        E.M145.load_ckpt_model = lambda lab, path, cfg, Model, dev: (object(), {"label": lab})
+
+        def make_files(parent: Path, n: int, prefix: str) -> list[str]:
+            parent.mkdir(parents=True, exist_ok=True)
+            out = []
+            for i in range(n):
+                q = parent / f"{prefix}_{i:03d}.json"
+                q.write_text("{}", encoding="utf-8")
+                out.append(str(q))
+            return out
+
+        def flat(keys, **extra):
+            return {**{m: 1.0 for m in keys}, **extra}
+
+        hs_nested = {
+            "visible_contribution": {
+                "visible_contrib_frac": 1.0, "visible_contrib_scale_mean": 1.0,
+                "front_contrib_frac": 1.0, "in_tol_contrib_frac": 1.0,
+                "off_plane_contrib_frac": 0.0, "large_radius_contrib_frac": 0.0,
+                "regions": {rn: {"frac_of_total": 1.0, "front_frac": 1.0,
+                                 "in_tol_frac": 1.0, "off_plane_frac": 0.0,
+                                 "large_radius_frac": 0.0}
+                            for rn in ("wall", "floor")},
+            },
+            "input_alpha": {"alpha_lt_0.90": 0.0, "alpha_lt_0.99": 0.0},
+            "target_alpha": {"alpha_lt_0.90": 0.0, "alpha_lt_0.99": 0.0},
+            "gaussian_expansion": {"gaussian_scale_mean": 1.0, "opacity_mean": 1.0,
+                                   "proj_sigma_px_p95": 1.0},
+            "depth_region_masks": {rn: {"status": "ok", "mae_m": 1.0, "p95_m": 1.0,
+                                        "coverage_0.5": 1.0, "coverage_0.9": 1.0,
+                                        "pixels": 16}
+                                   for rn in ("wall", "floor")},
+        }
+
+        def fake_hs(model, label, path, cfg, dev, seed):
+            return flat(E.HYPER_METRICS, scene=Path(path).stem, **hs_nested)
+
+        def fake_wild(model, label, path, cfg, dev, seed, cat):
+            return flat(E.WILD_METRICS, scene=Path(path).stem,
+                        category=path.parent.parent.name.lower())
+
+        def fake_dl(model, label, ref_model, ref_label, path, cfg, dev, seed,
+                    want_features=False):
+            return flat(E.DL3DV_METRICS, scene=Path(path).stem)
+
+        def fake_ue(model_ref, model_cur, ref_label, cur_label, path, cfg, device,
+                    seed, identity=None):
+            ident = identity or "unknown"
+            ref = flat(E.UE_METRICS)
+            cur = dict(ref)
+            ref.update({"common_mae": 12.0, "common_p95": 13.0, "common_pixels": 100.0})
+            cur.update({"common_mae": 10.0, "common_p95": 11.0, "common_pixels": 100.0})
+            return {"scene": str(path), "identity": ident, "labels": [ref_label, cur_label],
+                    "ref_scene": ref, "cur_scene": cur,
+                    "common_scene": {"common_pixels": 100.0,
+                                     "common_frac_of_reliable": 0.5,
+                                     "ref_common_mae": 12.0, "ref_common_p95": 13.0,
+                                     "cur_common_mae": 10.0, "cur_common_p95": 11.0}}
+
+        E.evaluate_hypersim_a6 = fake_hs
+        E.M145.evaluate_wildrgbd_scene = fake_wild
+        E.M145.evaluate_dl3dv_scene = fake_dl
+        E.evaluate_ue_pair_a6 = fake_ue
+
+        hs_train = make_files(root / "hs" / "train", 1, "train")
+        hs_val = make_files(root / "hs" / "val", 75, "val")
+        hl_train = []; wl_train = []; wild_val = []; wild_cats = {}
+        wl_train.append(str((root / "wild" / "cake" / "train_scene" / "scene.json")))
+        Path(wl_train[0]).parent.mkdir(parents=True, exist_ok=True)
+        Path(wl_train[0]).write_text("{}", encoding="utf-8")
+        for cat in ("cake", "cellphone", "razor"):
+            wild_cats[cat] = []
+            for i in range(10):
+                q = root / "wild" / cat / f"val_scene_{i}" / "scene.json"
+                q.parent.mkdir(parents=True, exist_ok=True)
+                q.write_text("{}", encoding="utf-8")
+                wild_val.append(str(q))
+                wild_cats[cat].append(str(q))
+        dl_train = make_files(root / "dl" / "train", 2, "train")
+        dl_dev = make_files(root / "dl" / "dev", 24, "dev")
+        dl_test = make_files(root / "dl" / "test", 24, "test")
+        ue_train = make_files(root / "ue" / "train", 1, "train")
+        ue_dev = make_files(root / "ue" / "dev", 9, "dev")
+        ue_test = make_files(root / "ue" / "test", 34, "test")
+        ue_identity = {}
+        for i, pth in enumerate(ue_dev):
+            ue_identity[pth] = f"dev_person_{i % 3}"
+        for i, pth in enumerate(ue_test):
+            ue_identity[pth] = f"final_person_{i % 5}"
+        ue_identity[ue_train[0]] = "train_person"
+
+        manifest = {
+            "format": "E6-2-A6-manifest-v2", "status": "ok",
+            "validations": {"hypersim_val": hs_val, "wildrgbd_original": wild_val,
+                            "dl3dv_dev": dl_dev, "ue_dev": ue_dev, "ue_test": ue_test},
+            "source_scene_lists": {"hypersim": hs_train, "wildrgbd": wl_train,
+                                   "dl3dv": dl_train, "ue": ue_train},
+            "wildrgbd_categories": wild_cats,
+            "excluded_scene_lists": {"dl3dv_test": dl_test, "dl3dv_dev": dl_dev,
+                                     "ue_dev": ue_dev, "ue_test": ue_test},
+            "ue_identity": ue_identity,
+        }
+
+        def run_eval(tag, mobj, dom, *, split="dev", strict=True, limit=0):
+            mp = root / f"{tag}_manifest.json"
+            mp.write_text(json.dumps(mobj, ensure_ascii=False), encoding="utf-8")
+            outp = root / tag
+            argv = [str(HERE / "160_eval_a6.py"), "--repo", str(repo), "--cfg", str(cfg_path),
+                    "--manifest", str(mp), "--out", str(outp), "--domains", dom,
+                    "--split", split, "--ckpt", f"a5={root / 'a5.pt'}",
+                    "--ckpt", f"a6={root / 'a6.pt'}"]
+            if strict:
+                argv.append("--strict")
+            if limit:
+                argv += ["--limit", str(limit)]
+            sys.argv = argv
+            rc = E.main()
+            return rc, json.loads((outp / "summary.json").read_text(encoding="utf-8"))
+
+        # Hypersim: exact 75 unique val; 74/limit/duplicate/train leak rejected.
+        r, s0 = run_eval("hs_full", manifest, "hypersim")
+        assert r == 0 and s0["status"] == "ok", (r, s0["issues"])
+        assert s0["domains"]["hypersim"]["planned"] == 75
+        assert s0["domains"]["hypersim"]["scope"] == "full"
+        assert s0["domains"]["hypersim"]["accounting"]["n_common_paired"] == 75
+        for tag, paths, lim in (("hs_74", hs_val[:74], 0),
+                                ("hs_limit", hs_val, 1)):
+            m2 = json.loads(json.dumps(manifest))
+            m2["validations"]["hypersim_val"] = paths
+            rr, ss = run_eval(tag, m2, "hypersim", limit=lim)
+            assert rr == 2 and ss["domains"]["hypersim"]["scope"] == "subset", (tag, rr, ss["issues"])
+        m2 = json.loads(json.dumps(manifest))
+        m2["validations"]["hypersim_val"] = hs_val[:74] + [hs_val[0]]
+        rr, ss = run_eval("hs_dup", m2, "hypersim")
+        assert rr == 2 and ss["domains"]["hypersim"]["status"] == "blocked"
+        m2 = json.loads(json.dumps(manifest))
+        m2["validations"]["hypersim_val"] = hs_val[:74] + [hs_train[0]]
+        rr, ss = run_eval("hs_leak", m2, "hypersim")
+        assert rr == 2 and "重叠" in " ".join(ss["issues"])
+
+        # WildRGB-D: exact 30 (3 x 10), no other category, no subset.
+        r, sw = run_eval("wild_full", manifest, "wildrgbd_original")
+        assert r == 0 and sw["status"] == "ok", (r, sw["issues"])
+        assert sw["domains"]["wildrgbd_original"]["planned"] == 30
+        assert sw["domains"]["wildrgbd_original"]["scope"] == "full"
+        assert sw["domains"]["wildrgbd_original"]["plan"]["by_category"] == \
+               {"cake": 10, "cellphone": 10, "razor": 10}
+        m2 = json.loads(json.dumps(manifest))
+        m2["validations"]["wildrgbd_original"] = wild_val[:29]
+        rr, ss = run_eval("wild_29", m2, "wildrgbd_original")
+        assert rr == 2 and ss["domains"]["wildrgbd_original"]["scope"] == "subset"
+        rr, ss = run_eval("wild_limit", manifest, "wildrgbd_original", limit=1)
+        assert rr == 2 and ss["domains"]["wildrgbd_original"]["scope"] == "subset"
+        m2 = json.loads(json.dumps(manifest))
+        extra_cell = root / "wild" / "cellphone" / "extra_scene" / "scene.json"
+        extra_cell.parent.mkdir(parents=True, exist_ok=True)
+        extra_cell.write_text("{}", encoding="utf-8")
+        bad_dist = wild_cats["cake"][:9] + [str(extra_cell)] + wild_cats["cellphone"] + wild_cats["razor"]
+        assert len(bad_dist) == 30 and len(set(bad_dist)) == 30
+        m2["validations"]["wildrgbd_original"] = bad_dist
+        rr, ss = run_eval("wild_dist", m2, "wildrgbd_original")
+        assert rr == 2 and any("类别分布" in x for x in ss["issues"])
+        m2 = json.loads(json.dumps(manifest))
+        odd = str(root / "wild" / "unknown" / "val_scene_x" / "scene.json")
+        Path(odd).parent.mkdir(parents=True, exist_ok=True); Path(odd).write_text("{}", encoding="utf-8")
+        m2["validations"]["wildrgbd_original"] = wild_val[:29] + [odd]
+        rr, ss = run_eval("wild_othercat", m2, "wildrgbd_original")
+        assert rr == 2 and ss["domains"]["wildrgbd_original"]["status"] == "blocked"
+
+        # DL3DV dev: exact 24, no subset/limit/test overlap.
+        r, sd = run_eval("dl_dev_full", manifest, "dl3dv", split="dev")
+        assert r == 0 and sd["status"] == "ok", (r, sd["issues"])
+        assert sd["domains"]["dl3dv"]["planned"] == 24
+        assert sd["domains"]["dl3dv"]["scope"] == "full"
+        for tag, paths, lim in (("dl_dev_23", dl_dev[:23], 0),
+                                ("dl_dev_limit", dl_dev, 1)):
+            m2 = json.loads(json.dumps(manifest))
+            m2["validations"]["dl3dv_dev"] = paths
+            rr, ss = run_eval(tag, m2, "dl3dv", split="dev", limit=lim)
+            assert rr == 2 and ss["domains"]["dl3dv"]["scope"] == "subset", (tag, rr, ss["issues"])
+        m2 = json.loads(json.dumps(manifest))
+        m2["validations"]["dl3dv_dev"] = dl_dev[:23] + [dl_test[0]]
+        rr, ss = run_eval("dl_dev_overlap", m2, "dl3dv", split="dev")
+        assert rr == 2 and "重叠" in " ".join(ss["issues"])
+
+        # UE dev: 9 scenes / 3 identities; final test: 34 / 5 identities.
+        r, sud = run_eval("ue_dev_full", manifest, "ue", split="dev")
+        assert r == 0 and sud["status"] == "ok", (r, sud["issues"])
+        assert sud["domains"]["ue"]["planned"] == 9
+        assert sud["domains"]["ue"]["scope"] == "full"
+        assert sud["domains"]["ue"]["plan"]["n_identities"] == 3
+        assert sud["domains"]["ue"]["paired_identity"]["a6-a5"]["n_common"] == 3
+        m2 = json.loads(json.dumps(manifest))
+        m2["validations"]["ue_dev"] = ue_dev[:8]
+        rr, ss = run_eval("ue_dev_8", m2, "ue", split="dev")
+        assert rr == 2 and ss["domains"]["ue"]["scope"] == "subset"
+        rr, ss = run_eval("ue_dev_limit", manifest, "ue", split="dev", limit=1)
+        assert rr == 2 and ss["domains"]["ue"]["scope"] == "subset"
+        m2 = json.loads(json.dumps(manifest))
+        m2["ue_identity"] = dict(m2["ue_identity"])
+        for i, pth in enumerate(ue_dev):
+            m2["ue_identity"][pth] = f"only_two_{i % 2}"
+        rr, ss = run_eval("ue_dev_2ids", m2, "ue", split="dev")
+        assert rr == 2 and any("唯一身份=2" in x for x in ss["issues"])
+        m2 = json.loads(json.dumps(manifest))
+        m2["ue_identity"] = dict(m2["ue_identity"])
+        m2["ue_identity"][ue_dev[-1]] = "train_person"
+        rr, ss = run_eval("ue_dev_train_leak", m2, "ue", split="dev")
+        assert rr == 2 and "与 UE train 身份重叠" in " ".join(ss["issues"])
+
+        r, sut = run_eval("ue_test_full", manifest, "ue", split="test")
+        assert r == 0 and sut["status"] == "ok", (r, sut["issues"])
+        assert sut["domains"]["ue"]["planned"] == 34
+        assert sut["domains"]["ue"]["scope"] == "full"
+        assert sut["domains"]["ue"]["plan"]["n_identities"] == 5
+        assert sut["domains"]["ue"]["paired_identity"]["a6-a5"]["n_common"] == 5
+        m2 = json.loads(json.dumps(manifest))
+        m2["validations"]["ue_test"] = ue_test[:33]
+        rr, ss = run_eval("ue_test_33", m2, "ue", split="test")
+        assert rr == 2 and ss["domains"]["ue"]["scope"] == "subset"
+        m2 = json.loads(json.dumps(manifest))
+        m2["ue_identity"] = dict(m2["ue_identity"])
+        for i, pth in enumerate(ue_test):
+            m2["ue_identity"][pth] = f"six_ids_{i % 6}"
+        rr, ss = run_eval("ue_test_6ids", m2, "ue", split="test")
+        assert rr == 2 and any("唯一身份=6" in x for x in ss["issues"])
+        m2 = json.loads(json.dumps(manifest))
+        m2["ue_identity"] = dict(m2["ue_identity"])
+        m2["ue_identity"][ue_test[-1]] = ue_identity[ue_dev[0]]
+        rr, ss = run_eval("ue_test_dev_leak", m2, "ue", split="test")
+        assert rr == 2 and "与 UE dev 身份重叠" in " ".join(ss["issues"])
+
+        return {"hypersim_75_full": True, "hypersim_subset_dup_leak_blocked": True,
+                "wild_30_three_by_ten": True, "wild_subset_dist_cat_blocked": True,
+                "dl_dev_24_full": True, "dl_dev_subset_overlap_blocked": True,
+                "ue_dev_9_3ids_full": True, "ue_test_34_5ids_full": True,
+                "ue_identity_scope_and_leak_blocked": True}
+    finally:
+        try:
+            E.M145.load_ckpt_model = orig_load
+            E.evaluate_hypersim_a6 = orig_hs
+            E.M145.evaluate_wildrgbd_scene = orig_wild
+            E.M145.evaluate_dl3dv_scene = orig_dl
+            E.evaluate_ue_pair_a6 = orig_ue
+        except Exception:
+            pass
+        sys.argv = old_argv
+        shutil.rmtree(root, ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # 13. GPU preflight (parity + 3K Chamfer + DL soft weight + memory)
 # ---------------------------------------------------------------------------
@@ -3531,6 +4247,265 @@ def _gsplat_probe(device: torch.device) -> dict[str, Any]:
     return {"device": str(dev), "rgb_shape": list(render.shape), "alpha_shape": list(alpha.shape),
             "alpha_max": amax, "rgb_mean": float(render.detach().float().mean().item()),
             "grad": grad_info, "grad_norm": math.sqrt(total_sq)}
+
+
+def test_gpu_preflight_cpu_substitute_round4() -> dict[str, Any]:
+    """P0-H/I/P1-D: run the real gpu_preflight() main flow with CPU substitutes.
+
+    The actual 156/158 load chain is exercised to obtain the shared A4 object;
+    only model forward/rendering and dataset loading are CPU substitutes.
+    """
+    import copy
+    from types import SimpleNamespace
+    global _gpu_load, _gsplat_probe
+    root = Path(tempfile.mkdtemp(prefix="a6_gpu_cpu4_"))
+    old_cwd = os.getcwd()
+    orig_load = _gpu_load
+    orig_probe = _gsplat_probe
+    orig_cuda_avail = torch.cuda.is_available
+    real_a4 = None
+    orig_a4_raster = None
+    try:
+        repo = root / "repo"
+        src = _src_copy(root, "cpu_src")
+        r = _prepare_copy(src, repo); assert r.returncode == 0, r.stderr
+        r = _run_patch(repo); assert r.returncode == 0, r.stderr
+        vd = repo / "pretrained_weights" / "imagenet-vgg-verydeep-19.mat"
+        vd.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(_vgg_source(), vd)
+        init = root / "init.pt"; init.write_bytes(b"x")
+        manifest = root / "manifest.json"; manifest.write_text("{}", encoding="utf-8")
+        args = SimpleNamespace(repo=str(repo), cfg=str(HERE / "configs/stage1/exp768_p8_gpp16_e6_2_a6.yaml"),
+                               manifest=str(manifest), init=str(init))
+        for m in list(sys.modules):
+            if m == "src" or m.startswith("src.") or m == "a6_runtime":
+                del sys.modules[m]
+        if str(repo) in sys.path:
+            sys.path.remove(str(repo))
+        # Real load chain: exact A4 object shared by the two registered classes.
+        real_m = orig_load(args)
+        real_a4 = real_m["A4"]
+        orig_a4_raster = real_a4.rasterize_depth_or_z
+        assert real_m["A5"]._render_and_compute_loss.__globals__["A4"] is real_a4
+        assert real_m["A6"]._render_and_compute_loss.__globals__["A4"] is real_a4
+
+        H, W = 8, 12
+        def fake_alpha(c2w):
+            c = c2w[0] if c2w.ndim == 4 else c2w
+            ids = c[:, 0, 3].float()
+            yy = torch.linspace(0.0, 0.5, H).view(1, H, 1).expand(len(ids), H, W)
+            xx = torch.linspace(0.0, 0.25, W).view(1, 1, W).expand(len(ids), H, W)
+            return 0.60 + 0.005 * ids[:, None, None] + 0.05 * yy + 0.01 * xx
+
+        variant = {"name": "good"}
+        def fake_raster(g, c2w, fxfy, h, w, *a, **kw):
+            c = c2w[0] if c2w.ndim == 4 else c2w
+            if variant["name"] == "bad_shape":
+                return (torch.ones(15, 5, 16), torch.ones(15, 5, 16), None)
+            ids = c[:, 0, 3].float()
+            yy = torch.linspace(0.0, 0.5, h).view(1, h, 1).expand(len(ids), h, w)
+            xx = torch.linspace(0.0, 0.25, w).view(1, 1, w).expand(len(ids), h, w)
+            ed = 1.0 + 0.01 * ids[:, None, None] + 0.10 * yy + 0.02 * xx
+            al = fake_alpha(c2w)
+            if variant["name"] == "bad_nan":
+                ed = ed.clone(); ed[0, 0, 0] = float("nan")
+            return ed, al, None
+
+        def make_loss_fn(is_a6, use_a4=True, bad_slice=False):
+            if not use_a4:
+                body = "def loss_fn(self, g, cameras, tgt):\n    return None\n"
+            elif is_a6:
+                sl = "9:14" if bad_slice else "10:15"
+                body = ("def loss_fn(self, g, cameras, tgt):\n"
+                        "    A4.rasterize_depth_or_z(g, tgt['c2w'][:, %s], "
+                        "tgt['fxfycxcy'][:, %s], self.height, self.width, "
+                        "self.near_plane, self.far_plane, self.opacity_degree, "
+                        "mode='ray', return_meta=False)\n    return None\n") % (sl, sl)
+            else:
+                body = ("def loss_fn(self, g, cameras, tgt):\n"
+                        "    A4.rasterize_depth_or_z(g, tgt['c2w'], tgt['fxfycxcy'], "
+                        "self.height, self.width, self.near_plane, self.far_plane, "
+                        "self.opacity_degree, mode='ray', return_meta=False)\n    return None\n")
+            ns = {"A4": real_a4, "torch": torch}
+            exec(body, ns)
+            return ns["loss_fn"]
+
+        def build_fake_classes(variant_name="good"):
+            use_a4 = variant_name != "missing_capture"
+            bad_slice = variant_name == "bad_a6_slice"
+            loss5 = make_loss_fn(False, use_a4=use_a4)
+            loss6 = make_loss_fn(True, use_a4=use_a4, bad_slice=bad_slice)
+            class Base(torch.nn.Module):
+                def __init__(self, cfg):
+                    super().__init__()
+                    self.gaussian_decoder = torch.nn.Linear(1, 1, bias=False)
+                    self.dpt_head = torch.nn.Linear(1, 1, bias=False)
+                    with torch.no_grad():
+                        self.gaussian_decoder.weight.fill_(0.25)
+                        self.dpt_head.weight.fill_(0.50)
+                    self.appearance_expert = SimpleNamespace(predict_gaussians=self._predict)
+                    self.height, self.width = H, W
+                    self.near_plane, self.far_plane, self.opacity_degree = 0.01, 100.0, 1
+                    self.inference_mode = False
+                    self._is_a6 = False
+                    self._a6_alpha_c = None
+                    self._a6_alpha_n = None
+                    self._a6_last_raw = {}
+                    self._a6_last_stats = {}
+                    self._step = 0
+                    self._source = 0
+                def _predict(self, *a, **kw):
+                    return SimpleNamespace(
+                        xyz=torch.zeros(1, 1, 3), feature=torch.zeros(1, 1, 3),
+                        scale=torch.zeros(1, 1, 3),
+                        rotation=torch.tensor([[[1.0, 0.0, 0.0, 0.0]]]),
+                        opacity=torch.zeros(1, 1, 1), opacity_precompute=torch.zeros(1, 1, 1))
+                def load_ckpt(self, path):
+                    return 0
+                def set_training_step(self, step):
+                    self._step = int(step)
+                def forward(self, inp, tgt):
+                    self._source = int(inp.get("source_id", 0).reshape(-1)[0].item()) if torch.is_tensor(inp.get("source_id")) else int(inp.get("source_id", 0))
+                    g = self.appearance_expert.predict_gaussians(inp)
+                    r = torch.full((1, 15, 3, H, W), 0.25, dtype=torch.float32)
+                    if self._is_a6:
+                        alpha = fake_alpha(tgt["c2w"])
+                        if variant_name != "bad_alpha":
+                            self._a6_alpha_c = alpha[:10][None]
+                            self._a6_alpha_n = alpha[10:15][None]
+                    self._render_and_compute_loss(g, inp, tgt)
+                    base = self.gaussian_decoder.weight.sum() + self.dpt_head.weight.sum()
+                    if self._source == 6:
+                        self._a6_last_raw = {
+                            "rgb": base * 2.0,
+                            "input_distance": base.detach() * 0.0,
+                            "target_depth": base.detach() * 0.0,
+                            "target_coverage": base.detach() * 0.0,
+                            "chamfer": base.detach() * 0.0,
+                            "chamfer_p_to_gt": base.detach() * 0.0,
+                            "chamfer_gt_to_p": base.detach() * 0.0}
+                        self._a6_last_stats = {
+                            "chamfer_views": 0, "chamfer_gt_points": 0, "chamfer_pred_points": 0,
+                            "n_input_valid": 0, "n_target_valid": 0,
+                            "coverage": {"c_valid": False, "n_valid": False,
+                                         "c_pixels": 0, "n_pixels": 0},
+                            "dl_soft_mean": 0.5, "dl_soft_requires_grad": False}
+                    else:
+                        self._a6_last_raw = {
+                            "rgb": base * 1.0,
+                            "input_distance": base * 1.0,
+                            "target_depth": base * 2.0,
+                            "chamfer_p_to_gt": base * 3.0,
+                            "chamfer_gt_to_p": base * 4.0}
+                        self._a6_last_stats = {
+                            "chamfer_views": 1, "chamfer_gt_points": 1, "chamfer_pred_points": 1,
+                            "n_input_valid": 1, "n_target_valid": 1,
+                            "coverage": {"c_valid": True, "n_valid": True,
+                                         "c_pixels": 1, "n_pixels": 1},
+                            "dl_soft_mean": None, "dl_soft_requires_grad": False}
+                    return SimpleNamespace(render=r)
+            class FakeA5(Base):
+                _render_and_compute_loss = loss5
+            class FakeA6(Base):
+                _render_and_compute_loss = loss6
+                def __init__(self, cfg):
+                    super().__init__(cfg)
+                    self._is_a6 = True
+            return FakeA5, FakeA6
+
+        FakeA5, FakeA6 = build_fake_classes("good")
+        src_names = ("hypersim", "ue", "gobjaverse", "blendedmvs", "wildrgbd", "scannetpp", "dl3dv")
+        idx_src = {}
+        wins = []
+        for si, sn in enumerate(src_names):
+            for k in range(2 if sn != "dl3dv" else 1):
+                idx = len(wins); idx_src[idx] = si
+                wins.append((sn, (idx, 0, 100 + idx)))
+        class FakeDS:
+            def __init__(self, cfg): self.config = cfg
+            def __getitem__(self, key):
+                idx, bucket, seed = key
+                return {"source_id": idx_src.get(int(idx), 0), "seed": int(seed)}
+        class FakeSampler:
+            def __init__(self, ds, cfg, world_size=1, rank=0): pass
+        def fake_fixed(sampler): return wins
+        def fake_build(batch, device):
+            sid = torch.tensor([int(batch["source_id"])])
+            c2w = torch.eye(4).repeat(1, 15, 1, 1)
+            c2w[0, :, 0, 3] = torch.arange(15, dtype=torch.float32)
+            intr = torch.tensor([[[100.0, 100.0, 6.0, 4.0]]]).repeat(1, 15, 1)
+            return ({"source_id": sid, "image": torch.zeros(1, 10, 3, H, W),
+                     "c2w": c2w[:, :10], "fxfycxcy": intr[:, :10]},
+                    {"c2w": c2w, "fxfycxcy": intr})
+        state = {"variant": "good", "classes": (FakeA5, FakeA6)}
+        def fake_load(a):
+            nonlocal real_a4
+            real_a4.rasterize_depth_or_z = fake_raster
+            A5c, A6c = state["classes"]
+            if state["variant"] == "bad_object":
+                bad_ns = {"A4": object()}
+                exec("def loss_fn(self, g, cameras, tgt):\n    return None\n", bad_ns)
+                A6c = type("BadA6", (A6c,), {"_render_and_compute_loss": bad_ns["loss_fn"]})
+            return {"cfg": real_m["cfg"], "A5": A5c, "A6": A6c, "DS": FakeDS,
+                    "build": fake_build, "Sampler": FakeSampler, "fixed": fake_fixed,
+                    "collate": lambda x: x[0] if isinstance(x, list) and len(x) == 1 else x,
+                    "A4": real_a4}
+        _gpu_load = fake_load
+        _gsplat_probe = lambda dev: {"grad_norm": 1.0, "device": str(dev)}
+        torch.cuda.is_available = lambda: True
+        a_par = SimpleNamespace(repo=str(repo), cfg=str(HERE / "configs/stage1/exp768_p8_gpp16_e6_2_a6.yaml"),
+                                manifest=str(manifest), init=str(init), mode="parity")
+        rep, rc = gpu_preflight(a_par, device_override="cpu")
+        assert rc == 0 and rep["status"] == "ok", (rc, rep)
+        assert rep["checks"]["parity"]["actual_paths"]["a5_views"] == 15
+        assert rep["checks"]["parity"]["actual_paths"]["a6_geometry_views"] == 5
+        assert rep["checks"]["parity"]["actual_paths"]["a6_renderer_views"] == 15
+        assert rep["checks"]["a4_identity"]["loaded"] == rep["checks"]["a4_identity"]["a5"]
+        assert rep["checks"]["a4_identity"]["loaded"] == rep["checks"]["a4_identity"]["a6"]
+        assert real_a4.rasterize_depth_or_z is fake_raster
+        a_all = SimpleNamespace(**{**a_par.__dict__, "mode": "all"})
+        rep_all, rc_all = gpu_preflight(a_all, device_override="cpu")
+        assert rc_all == 0 and rep_all["status"] == "ok", (rc_all, rep_all)
+        c3 = rep_all["checks"]["chamfer_3k"]
+        assert set(c3) == set(src_names)
+        assert c3["dl3dv"]["windows"][0]["no_geometry"] is True
+        assert c3["dl3dv"]["windows"][0]["soft_requires_grad"] is False
+        assert c3["dl3dv"]["windows"][0]["grad"]["gaussian_head"]["rgb"] > 0
+        assert c3["dl3dv"]["windows"][0]["grad"]["dpt_head"]["rgb"] > 0
+        # Negative injections through the same main path.
+        def run_bad(tag, vname, mutate=None):
+            state["variant"] = vname
+            variant["name"] = vname
+            state["classes"] = build_fake_classes(vname)
+            if mutate:
+                mutate(state["classes"])
+            rr, rc_ = gpu_preflight(SimpleNamespace(**{**a_par.__dict__, "mode": "parity"}),
+                                    device_override="cpu")
+            assert rc_ == 1 and rr["status"] == "failed", (tag, rc_, rr)
+            assert real_a4.rasterize_depth_or_z is fake_raster
+            variant["name"] = "good"
+            return rr
+        bad_obj = run_bad("bad_object", "bad_object")
+        assert bad_obj.get("stage") == "a4_binding"
+        for vname in ("missing_capture", "bad_a6_slice", "bad_shape", "bad_nan", "bad_alpha"):
+            rr = run_bad(vname, vname)
+            assert rr["status"] == "failed" and rr.get("error"), (vname, rr)
+        # Restore the module's actual A4 raster hook for other tests.
+        real_a4.rasterize_depth_or_z = orig_a4_raster
+        return {"parity_rc": 0, "all_rc": 0, "a5_views": 15, "a6_geometry_views": 5,
+                "a6_renderer_views": 15, "a4_identity": True,
+                "all_sources": sorted(c3), "dl_no_geometry": True,
+                "negative_stages": ["a4_binding", "missing_capture", "bad_a6_slice",
+                                    "bad_shape", "bad_nan", "bad_alpha"],
+                "hook_restored": True}
+    finally:
+        _gpu_load = orig_load
+        _gsplat_probe = orig_probe
+        torch.cuda.is_available = orig_cuda_avail
+        if real_a4 is not None and orig_a4_raster is not None:
+            real_a4.rasterize_depth_or_z = orig_a4_raster
+        os.chdir(old_cwd)
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def test_parity_gates_round3() -> dict[str, Any]:
@@ -3646,9 +4621,21 @@ def _gpu_load(args):
     from src.commands.train import build_input_target_dicts
     from a6_step_sampler import A6StepSampler, fixed_windows
     from torch.utils.data._utils.collate import default_collate
+    # P0-H: 156 is loaded under a private module name here; register() creates
+    # the actual A4 instance shared by the two loss functions in this module.
+    # Never let the preflight patch a different same-named module instance.
+    a5_a4 = getattr(getattr(A5TwoExpert, "_render_and_compute_loss", None),
+                    "__globals__", {}).get("A4")
+    a6_a4 = getattr(getattr(A6TwoExpert, "_render_and_compute_loss", None),
+                    "__globals__", {}).get("A4")
+    if a5_a4 is None or a6_a4 is None or a5_a4 is not a6_a4 or a5_a4 is not reg.A4:
+        raise RuntimeError(
+            f"A4 shared-object binding failed: a5={id(a5_a4)} a6={id(a6_a4)} "
+            f"loaded={id(reg.A4)}")
     return {"cfg": cfg, "A5": A5TwoExpert, "A6": A6TwoExpert, "DS": DynamicInputDataset,
             "build": build_input_target_dicts, "Sampler": A6StepSampler,
-            "fixed": fixed_windows, "collate": default_collate}
+            "fixed": fixed_windows, "collate": default_collate,
+            "A4": reg.A4, "A6Mod": reg}
 
 
 def _strict_max_abs(name: str, a: Any, b: Any,
@@ -3694,7 +4681,7 @@ def _capture_forward(model, inp, tgt, name: str, store: dict[str, Any]):
     return out, store[name]
 
 
-def gpu_preflight(a) -> tuple[dict[str, Any], int]:
+def gpu_preflight(a, device_override: str | torch.device | None = None) -> tuple[dict[str, Any], int]:
     probe_rep, probe_rc = _gpu_probe_or_skip("cuda")
     if probe_rc != 0:
         return probe_rep, probe_rc
@@ -3704,16 +4691,33 @@ def gpu_preflight(a) -> tuple[dict[str, Any], int]:
         return {"status": "failed", "stage": "load", "error": f"{type(exc).__name__}: {exc}"}, 1
     cfg, A5C, A6C, DS, build, Sampler, fixed, collate = (
         m["cfg"], m["A5"], m["A6"], m["DS"], m["build"], m["Sampler"], m["fixed"], m["collate"])
-    device = torch.device("cuda")
-    torch.cuda.reset_peak_memory_stats()
+    loaded_a4 = m.get("A4")
+    if loaded_a4 is None:
+        return {"status": "failed", "stage": "a4_binding",
+                "error": "gpu_load did not expose actual shared A4 object"}, 1
+    for _name, _cls in (("A5", A5C), ("A6", A6C)):
+        _a4 = getattr(getattr(_cls, "_render_and_compute_loss", None),
+                      "__globals__", {}).get("A4")
+        if _a4 is not loaded_a4:
+            return {"status": "failed", "stage": "a4_binding",
+                    "error": f"{_name} loss A4 object {id(_a4)} != loaded {id(loaded_a4)}"}, 1
+    device = torch.device(device_override) if device_override is not None else torch.device("cuda")
+    is_cuda = device.type == "cuda"
+    if is_cuda:
+        torch.cuda.reset_peak_memory_stats()
     ds = DS(cfg)
     sampler = Sampler(ds, cfg, world_size=1, rank=0)
     wins = fixed(sampler)
     by_src: dict[str, list[Any]] = {}
     for src, item in wins:
         by_src.setdefault(src, []).append(item)
-    report: dict[str, Any] = {"status": "ok", "device": torch.cuda.get_device_name(0),
-                              "mode": a.mode, "checks": {"gsplat_probe": probe_rep}}
+    report: dict[str, Any] = {
+        "status": "ok",
+        "device": torch.cuda.get_device_name(0) if is_cuda else "cpu_substitute",
+        "mode": a.mode, "checks": {"gsplat_probe": probe_rep,
+                                   "a4_identity": {"loaded": id(loaded_a4),
+                                                   "a5": id(getattr(getattr(A5C, "_render_and_compute_loss", None), "__globals__", {}).get("A4")),
+                                                   "a6": id(getattr(getattr(A6C, "_render_and_compute_loss", None), "__globals__", {}).get("A4"))}}}
     try:
         if a.mode in ("parity", "all"):
             src, (idx, bucket, seed) = wins[0]
@@ -3741,21 +4745,23 @@ def gpu_preflight(a) -> tuple[dict[str, Any], int]:
             a6._a6_parity = True
             captured: dict[str, Any] = {}
             raster_calls: list[dict[str, Any]] = []
-            orig_raster = A6.A4.rasterize_depth_or_z
+            orig_raster = loaded_a4.rasterize_depth_or_z
             def _capture_raster(gf, c2w, fxfy, hh, ww, *args, **kw):
                 ed, al, meta = orig_raster(gf, c2w, fxfy, hh, ww, *args, **kw)
                 raster_calls.append({"g": gf, "views": int(c2w.shape[1]),
                                      "ed": ed.detach(), "al": al.detach()})
                 return ed, al, meta
-            # Patch the shared A4 module so A5's geometry call and A6's geometry
-            # call are both captured from their real loss paths.
-            A6.A4.rasterize_depth_or_z = _capture_raster
+            # P0-H: patch the actual object shared by both loss functions
+            # (never a same-named module from the checker import path).
+            loaded_a4.rasterize_depth_or_z = _capture_raster
             try:
                 with torch.no_grad():
                     out5, g5 = _capture_forward(a5, inp, tgt, "a5", captured)
                     out6, g6 = _capture_forward(a6, inp, tgt, "a6", captured)
             finally:
-                A6.A4.rasterize_depth_or_z = orig_raster
+                loaded_a4.rasterize_depth_or_z = orig_raster
+            if loaded_a4.rasterize_depth_or_z is not orig_raster:
+                raise RuntimeError("A4 raster hook was not restored after parity")
             r5, r6 = out5.render, out6.render
             if tuple(r5.shape) != tuple(r6.shape):
                 raise AssertionError(f"A5/A6 RGB shape mismatch: {r5.shape} vs {r6.shape}")
@@ -3780,8 +4786,24 @@ def gpu_preflight(a) -> tuple[dict[str, Any], int]:
                 raise AssertionError("A5 real loss path did not call rasterize_depth_or_z for 15 views")
             if not c6:
                 raise AssertionError("A6 real loss path did not call rasterize_depth_or_z for 5 novel views")
-            ed5_path, al5_path = c5[0]["ed"], c5[0]["al"]
-            ed6_path, al6_path = c6[0]["ed"], c6[0]["al"]
+            def _view_stack(name: str, x: Any, expect: int) -> torch.Tensor:
+                if not torch.is_tensor(x):
+                    raise AssertionError(f"{name}: missing tensor")
+                y = x
+                if y.ndim == 4:
+                    if int(y.shape[0]) != 1:
+                        raise AssertionError(f"{name}: only singleton batch allowed, got {tuple(y.shape)}")
+                    y = y[0]
+                if y.ndim != 3 or tuple(y.shape) != (expect, h, w):
+                    raise AssertionError(
+                        f"{name}: expected ({expect},{h},{w}), got {tuple(x.shape)}")
+                if not torch.isfinite(y).all():
+                    raise AssertionError(f"{name}: non-finite values")
+                return y
+            ed5_path = _view_stack("A5 loss-path ED", c5[0]["ed"], 15)
+            al5_path = _view_stack("A5 loss-path alpha", c5[0]["al"], 15)
+            ed6_path = _view_stack("A6 geometry ED", c6[0]["ed"], 5)
+            al6_path = _view_stack("A6 geometry alpha", c6[0]["al"], 5)
             if not (torch.isfinite(ed5_path).all() and torch.isfinite(al5_path).all()
                     and torch.isfinite(ed6_path).all() and torch.isfinite(al6_path).all()):
                 raise AssertionError("captured loss-path expected depth/alpha non-finite")
@@ -3791,15 +4813,13 @@ def gpu_preflight(a) -> tuple[dict[str, Any], int]:
                     and a6._a6_alpha_n is not None):
                 raise AssertionError("A6 actual renderer alpha missing (_a6_alpha_c/_a6_alpha_n)")
             actual_a6_alpha = torch.cat([a6._a6_alpha_c, a6._a6_alpha_n], dim=1)
-            if actual_a6_alpha.ndim == 4 and actual_a6_alpha.shape[0] == 1:
-                actual_a6_alpha = actual_a6_alpha[0]
-            if not torch.isfinite(actual_a6_alpha).all():
-                raise AssertionError("A6 actual renderer alpha non-finite")
+            actual_a6_alpha = _view_stack("A6 renderer alpha", actual_a6_alpha, 15)
             alpha_actual_diff = _strict_max_abs("A6 renderer alpha vs A5 loss-path alpha",
                                                 actual_a6_alpha, al5_path)
-            ed5_novel = ed5_path[:, 10:15] if ed5_path.ndim == 3 else ed5_path[0, 10:15]
-            al5_novel = al5_path[:, 10:15] if al5_path.ndim == 3 else al5_path[0, 10:15]
-            a6_alpha_novel = actual_a6_alpha[10:15] if actual_a6_alpha.ndim == 3 else actual_a6_alpha[0, 10:15]
+            # P0-I: all three tensors are [V,H,W]; C10/N5 is axis 0.
+            ed5_novel = ed5_path[10:15]
+            al5_novel = al5_path[10:15]
+            a6_alpha_novel = actual_a6_alpha[10:15]
             novel_mask = al5_novel > 1e-4
             if not bool(novel_mask.any()):
                 raise AssertionError("A6/A5 novel loss-path reliable mask empty")
@@ -3817,17 +4837,26 @@ def gpu_preflight(a) -> tuple[dict[str, Any], int]:
                 ed6_ref, al6_ref, _ = orig_raster(g6, tgt_c2w, tgt_fxfy, h, w,
                                                   float(a6.near_plane), float(a6.far_plane),
                                                   int(a6.opacity_degree), mode="ray", return_meta=False)
-            ref_alpha_diff = float((al5_ref - al5_path).abs().max().item())
-            ref_depth_diff = float((((ed5_ref - ed5_path).abs()) * (al5_path > 1e-4)).max().item())
-            ref_alpha6_diff = float((al6_ref[:, 10:15] if al6_ref.ndim == 3 else al6_ref[0, 10:15]).sub(al6_path).abs().max().item())
+            ed5_ref = _view_stack("A5 independent-reference ED", ed5_ref, 15)
+            al5_ref = _view_stack("A5 independent-reference alpha", al5_ref, 15)
+            ed6_ref = _view_stack("A6 independent-reference ED", ed6_ref, 15)
+            al6_ref = _view_stack("A6 independent-reference alpha", al6_ref, 15)
+            ref_alpha_diff = _strict_max_abs("A5 reference alpha vs loss-path alpha", al5_ref, al5_path)
+            ref_depth_diff = _strict_max_abs("A5 reference ED vs loss-path ED", ed5_ref, ed5_path,
+                                             al5_path > 1e-4)
+            ref_alpha6_diff = _strict_max_abs("A6 reference novel alpha vs geometry alpha",
+                                              al6_ref[10:15], al6_path)
+            ref_depth6_diff = _strict_max_abs("A6 reference novel ED vs geometry ED",
+                                              ed6_ref[10:15], ed6_path, al6_path > 1e-4)
             if not all(math.isfinite(x) and x <= 1e-5 for x in (
                     rgb_diff, alpha_actual_diff, depth_diff, alpha_loss_path_diff,
                     alpha_geom_diff, ref_alpha_diff, ref_depth_diff, ref_alpha6_diff,
-                    *field_diff.values())):
+                    ref_depth6_diff, *field_diff.values())):
                 raise AssertionError(
                     f"A5/A6 parity exceeded: rgb={rgb_diff} actual_alpha={alpha_actual_diff} "
                     f"depth={depth_diff} alpha_loss={alpha_loss_path_diff} alpha_geom={alpha_geom_diff} "
-                    f"ref_alpha={ref_alpha_diff} ref_depth={ref_depth_diff} ref_alpha6={ref_alpha6_diff} "
+                    f"ref_alpha={ref_alpha_diff} ref_depth={ref_depth_diff} "
+                    f"ref_alpha6={ref_alpha6_diff} ref_depth6={ref_depth6_diff} "
                     f"fields={field_diff}")
             # Real repo optimizer/scheduler/EMA reset on an empty checkpoint dir.
             from src.utils.training_utils import create_optimizer, create_lr_scheduler, auto_resume_job
@@ -3847,7 +4876,8 @@ def gpu_preflight(a) -> tuple[dict[str, Any], int]:
                 cfg_reset.training.reset_training_state = True
                 cfg_reset.training.resume_ckpt = ""
                 cfg_reset.training.checkpoint_dir = str(empty_ckpt)
-                rt_configure(cfg_reset, world_size=1, rank=0, code_dir=str(HERE))
+                rt_configure(cfg_reset, world_size=1, rank=0, code_dir=str(HERE),
+                             repo_dir=str(Path(a.repo).resolve()))
                 rep_reset = validate_restart(cfg_reset, a6, ema6, opt6, sch6, st6, pst6)
                 if st6 != 0 or pst6 != 0 or restored6:
                     raise AssertionError(f"real reset changed step: {st6}/{pst6}/{restored6}")
@@ -3864,7 +4894,8 @@ def gpu_preflight(a) -> tuple[dict[str, Any], int]:
                 "expected_depth_max_abs": depth_diff,
                 "independent_reference": {"alpha_vs_path": ref_alpha_diff,
                                           "depth_vs_path": ref_depth_diff,
-                                          "a6_novel_alpha_vs_path": ref_alpha6_diff},
+                                          "a6_novel_alpha_vs_path": ref_alpha6_diff,
+                                          "a6_novel_depth_vs_path": ref_depth6_diff},
                 "actual_paths": {"a5_views": int(c5[0]["views"]), "a6_geometry_views": int(c6[0]["views"]),
                                  "a6_renderer_views": int(actual_a6_alpha.shape[0]),
                                  "a5_valid_pixels": int((al5_path > 1e-4).sum().item()),
@@ -3873,7 +4904,8 @@ def gpu_preflight(a) -> tuple[dict[str, Any], int]:
                 "optimizer_reset": True, "scheduler_last_epoch": int(getattr(sch6, "last_epoch", 0)),
                 "reset_step": [st6, pst6], "real_repo_reset": True}
             del a5, a6, ema5, ema6, out5, out6, g5, g6, inp, tgt, batch, sample
-            torch.cuda.empty_cache()
+            if is_cuda:
+                torch.cuda.empty_cache()
 
         if a.mode in ("chamfer", "all"):
             a6 = A6C(cfg).to(device)
@@ -3901,10 +4933,12 @@ def gpu_preflight(a) -> tuple[dict[str, Any], int]:
                     a6.zero_grad(set_to_none=True)
                     a6.set_training_step(3000)
                     t0 = time.time()
-                    with torch.autocast(device_type="cuda", dtype=torch.bfloat16,
-                                        enabled=bool(cfg.training.get("use_amp", True))):
+                    with torch.autocast(device_type=("cuda" if is_cuda else "cpu"),
+                                        dtype=(torch.bfloat16 if is_cuda else torch.float32),
+                                        enabled=(bool(cfg.training.get("use_amp", True)) and is_cuda)):
                         _ = a6(inp, tgt)
-                    torch.cuda.synchronize()
+                    if is_cuda:
+                        torch.cuda.synchronize()
                     dt = time.time() - t0
                     raw = dict(a6._a6_last_raw)
                     stats = dict(a6._a6_last_stats)
@@ -3972,7 +5006,8 @@ def gpu_preflight(a) -> tuple[dict[str, Any], int]:
                     src_windows.append(rec)
                     del inp, tgt, batch, sample
                     a6.zero_grad(set_to_none=True)
-                    torch.cuda.empty_cache()
+                    if is_cuda:
+                        torch.cuda.empty_cache()
                 if src != "dl3dv":
                     gate = _chamfer_gate(src_windows)
                     if not gate["ok"]:
@@ -3987,17 +5022,21 @@ def gpu_preflight(a) -> tuple[dict[str, Any], int]:
                 else:
                     per_src[src] = {"windows": src_windows}
             report["checks"]["chamfer_3k"] = per_src
-            report["checks"]["peak_memory_gib"] = torch.cuda.max_memory_allocated() / float(2 ** 30)
+            report["checks"]["peak_memory_gib"] = (
+                torch.cuda.max_memory_allocated() / float(2 ** 30) if is_cuda else None)
             total_sec = sum(w["seconds"] for s in per_src.values() for w in s["windows"])
             n_win = sum(len(s["windows"]) for s in per_src.values())
             report["checks"]["seconds"] = total_sec
             report["checks"]["windows_per_sec"] = (n_win / total_sec) if total_sec > 0 else None
             del a6
-            torch.cuda.empty_cache()
+            if is_cuda:
+                torch.cuda.empty_cache()
         return report, 0
     except Exception as exc:
+        import traceback
         report["status"] = "failed"
         report["error"] = f"{type(exc).__name__}: {exc}"
+        report["traceback"] = traceback.format_exc()
         return report, 1
 
 
@@ -4035,8 +5074,11 @@ def run_local_tests() -> tuple[dict[str, Any], list[str]]:
         ("real_repo_fingerprint_round3", test_real_repo_fingerprint_round3),
         ("round3_calibration_runtime", test_round3_calibration_runtime),
         ("eval_round3_plans", test_eval_round3_plans),
+        ("eval_full_scope_round4", test_eval_full_scope_round4),
+        ("gloo_abnormal_update_round4", test_gloo_abnormal_update_round4),
         ("gsplat_projection_round3", test_gsplat_projection_round3),
         ("parity_gates_round3", test_parity_gates_round3),
+        ("gpu_preflight_cpu_substitute_round4", test_gpu_preflight_cpu_substitute_round4),
     ]
     report: dict[str, Any] = {}
     failed: list[str] = []

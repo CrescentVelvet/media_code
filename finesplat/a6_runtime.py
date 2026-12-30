@@ -200,9 +200,67 @@ def validate_vgg(run_repo: Any) -> str:
     return vgg_sha256(run_repo)
 
 
+# Fields that are intentionally different between a 5K stop and a 20K resume
+# (or between two content-idempotent output/repo directories).  Content files
+# (manifest/data/init/calibration/code/VGG) are bound separately by hashes.
+_CONFIG_EXCLUDE_EXACT = {
+    "training.stop_steps", "training.reset_training_state", "training.resume_ckpt",
+    "training.checkpoint_dir", "training.checkpoint_every", "training.a6_log_dir",
+    "training.a6_code_dir", "training.a6_calibration_file", "training.a6_init_ckpt",
+    "training.a6_log_every", "training.print_every", "training.wandb_log_every",
+    "training.num_workers", "training.prefetch_factor", "training.pin_memory",
+    "training.persistent_workers", "training.api_key_path",
+    "model.mvp_weights_path", "data.a6_manifest", "data.data_path",
+    "data.a4_manifest", "data.a2_list", "data.wild_raw_root", "data.scan_root",
+}
+
+
+def _config_key_excluded(path: str) -> bool:
+    low = path.lower()
+    if low in _CONFIG_EXCLUDE_EXACT:
+        return True
+    leaf = low.rsplit(".", 1)[-1]
+    if leaf.startswith("wandb_") or leaf.startswith("log_") or leaf.startswith("print_"):
+        return True
+    if leaf.endswith(("_path", "_dir", "_root", "_file", "_list")):
+        return True
+    if leaf in ("stop_steps", "reset_training_state", "checkpoint_every",
+                "a6_manifest", "a4_manifest", "mvp_weights_path", "init_ckpt"):
+        return True
+    return False
+
+
+def _flatten_effective(prefix: str, value: Any, out: dict[str, Any]) -> None:
+    if isinstance(value, dict):
+        for k in sorted(value):
+            _flatten_effective(f"{prefix}.{k}" if prefix else str(k), value[k], out)
+        return
+    if isinstance(value, (list, tuple)):
+        # Preserve order: ordered lists such as target_views are semantic.
+        out[prefix] = _plain(value)
+        return
+    out[prefix] = _plain(value)
+
+
+def effective_config(config: Any) -> dict[str, Any]:
+    """Canonical effective config for recovery/calibration fingerprints (P0-F).
+
+    Starts from the complete resolved config and removes only documented
+    path/output/stage-stop fields.  This catches semantic switches such as
+    ``model.gaussians.scale_max``, ``data.align_to_pixel`` and
+    ``data.shuffle_input_prob`` that are easy to miss in a hand-picked allowlist.
+    """
+    raw = _plain(config)
+    if not isinstance(raw, dict):
+        raw = {"_root": raw}
+    flat: dict[str, Any] = {}
+    _flatten_effective("", raw, flat)
+    return {k: v for k, v in sorted(flat.items()) if not _config_key_excluded(k)}
+
+
 def config_fingerprint(config: Any) -> dict[str, Any]:
-    """Path-free canonical recipe fingerprint (numerical hyper-parameters only)."""
-    values = {k: _plain(_get(config, k, None)) for k in FP_KEYS}
+    """Path-free canonical recipe fingerprint over the effective config."""
+    values = effective_config(config)
     blob = json.dumps(values, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return {"sha256": hashlib.sha256(blob.encode("utf-8")).hexdigest(), "values": values}
 

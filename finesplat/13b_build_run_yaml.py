@@ -77,10 +77,77 @@ def _norm_path(p: str) -> str:
     return os.path.normcase(os.path.normpath(os.path.abspath(str(p))))
 
 
+def _json_close(a, b, *, tol: float = 1e-8, path: str = "$") -> bool:
+    import math
+    if isinstance(a, dict) and isinstance(b, dict):
+        if set(a) != set(b):
+            return False
+        return all(_json_close(a[k], b[k], tol=tol, path=f"{path}.{k}") for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_json_close(x, y, tol=tol, path=f"{path}[{i}]")
+                                        for i, (x, y) in enumerate(zip(a, b)))
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a is b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        if not (math.isfinite(float(a)) and math.isfinite(float(b))):
+            return False
+        return abs(float(a) - float(b)) <= tol * max(1.0, abs(float(a)), abs(float(b)))
+    return a == b
+
+
+def _expected_calibration_retry_path(planned: str, pool: list[str], pseed: int,
+                                         attempt_no: int, stable_seed_fn) -> str:
+    """Replay a6_data.fetch(): attempt 1/2 stay on origin; >=3 rotate same-source pool."""
+    planned_n = _norm_path(planned)
+    if int(attempt_no) <= 2:
+        return planned_n
+    if not pool:
+        raise ValueError("empty retry pool")
+    off = (int(stable_seed_fn(int(pseed), "retry")) + int(attempt_no) - 3) % len(pool)
+    cand = pool[off]
+    if cand == planned_n:
+        cand = pool[(off + 1) % len(pool)]
+    return cand
+
+
+def _replay_calibration_indices(scene_path: str, src: str, sample_seed: int,
+                                cfg, data_mod) -> tuple[list[int], list[int]]:
+    """Replay the exact C10/N5 indices using the snapshot's a6_data.select."""
+    import json
+    import numpy as np
+    obj = json.loads(open(scene_path, encoding="utf-8").read())
+    frames = obj.get("frames") or []
+    if not isinstance(frames, list) or not frames:
+        raise ValueError("scene frames empty")
+    n = len(frames)
+    mode = str(obj.get("frame_window_mode", "video")).lower()
+    if src == "scannetpp":
+        candidates = []
+    elif mode == "random":
+        candidates = list(range(n))
+    else:
+        min_d = int(cfg.data.get("window_min_dist", 40) or 40)
+        max_d = int(cfg.data.get("window_max_dist", 75) or 75)
+        min_d = min(min_d, n - 1)
+        max_d = min(max_d, n - 1)
+        if min_d > max_d:
+            raise ValueError(f"window bounds invalid for n={n}: {min_d}..{max_d}")
+        # DynamicInputDataset._getitem uses global np.random after fetch() seeds it.
+        np.random.seed(int(sample_seed))
+        fd = int(np.random.randint(min_d, max_d + 1))
+        start = int(np.random.randint(0, max(1, n - fd)))
+        candidates = list(range(start, start + fd + 1))
+    c, nv, _paths = data_mod.select(
+        scene_path, obj, src, candidates, int(sample_seed),
+        cfg.data.get("a6_scannetpp_span", (20, 40)))
+    return [int(x) for x in c], [int(x) for x in nv]
+
+
 def _validate_calibration_plan(obj: dict, manifest_path: str, data_list: str,
                                cfg, code_dir: str) -> dict:
-    """Rebuild the deterministic 32-window plan and match every payload row."""
+    """Independently rebuild and semantically verify the 32-window calibration (P1-C)."""
     import json
+    import math
     from types import SimpleNamespace
     from omegaconf import OmegaConf
     if not data_list or not os.path.isfile(data_list):
@@ -97,6 +164,7 @@ def _validate_calibration_plan(obj: dict, manifest_path: str, data_list: str,
         raise SystemExit(f"❌ manifest 不能解析: {exc}")
     pools = manifest_obj.get("source_scene_lists") or {}
     sampler_mod = _load_code_module("_a613b_sampler", code_dir, "a6_step_sampler.py")
+    data_mod = _load_code_module("_a613b_data", code_dir, "a6_data.py")
     seed = int(cfg.data.get("seed", 777))
     ds = SimpleNamespace(data_path=rows_text)
     scfg = OmegaConf.create({
@@ -116,30 +184,108 @@ def _validate_calibration_plan(obj: dict, manifest_path: str, data_list: str,
     if len(windows) != 32:
         raise SystemExit("❌ 标定 windows 不是 32 条")
     pools_norm = {src: {_norm_path(x) for x in vals} for src, vals in pools.items()}
+    wild_cats = manifest_obj.get("wildrgbd_categories") or {}
+    wild_path_cat = {}
+    for cat, vals in wild_cats.items():
+        for x in vals:
+            wild_path_cat.setdefault(_norm_path(x), []).append(str(cat))
+    path_src: dict[str, str] = {}
+    for src, vals in pools_norm.items():
+        for nr in vals:
+            if nr in path_src and path_src[nr] != src:
+                raise SystemExit(f"❌ manifest 场景跨源重复: {nr} ({path_src[nr]} / {src})")
+            path_src[nr] = src
+    row_sources: list[str] = []
+    retry_pools: dict[tuple[str, str | None], list[str]] = {}
+    for raw, nr in zip(rows_text, norm_rows):
+        src0 = path_src.get(nr)
+        if src0 is None:
+            raise SystemExit(f"❌ 训练清单场景不在 manifest 源池: {raw}")
+        if src0 == "wildrgbd":
+            cc0 = wild_path_cat.get(nr, [])
+            if len(cc0) != 1:
+                raise SystemExit(f"❌ 训练清单 Wild 类别归属不唯一/缺失: {raw} -> {cc0}")
+            cat0: str | None = cc0[0]
+        else:
+            cat0 = None
+        row_sources.append(src0)
+        retry_pools.setdefault((src0, cat0), []).append(nr)
+
     for wi, ((src, (idx, _bucket, pseed)), rec) in enumerate(zip(plan, windows)):
+        if not isinstance(rec, dict):
+            raise SystemExit(f"❌ 标定窗口 {wi} 不是对象")
+        if rec.get("index") != wi:
+            raise SystemExit(f"❌ 标定窗口 {wi} index={rec.get('index')!r} 不匹配")
         if rec.get("source") != src:
             raise SystemExit(f"❌ 标定窗口 {wi} source={rec.get('source')}，重建计划={src}")
-        planned = _norm_path(rows_text[int(idx)])
+        try:
+            planned = _norm_path(rows_text[int(idx)])
+        except Exception as exc:
+            raise SystemExit(f"❌ 标定窗口 {wi} 计划索引 {idx} 越界: {exc}")
         if _norm_path(rec.get("planned_scene", "")) != planned:
             raise SystemExit(f"❌ 标定窗口 {wi} planned_scene 与重建计划不符")
-        if int(rec.get("planned_seed", -1)) != int(pseed):
-            raise SystemExit(f"❌ 标定窗口 {wi} planned_seed={rec.get('planned_seed')} != 重建 {pseed}")
+        try:
+            rec_pseed = int(rec.get("planned_seed"))
+        except Exception:
+            raise SystemExit(f"❌ 标定窗口 {wi} planned_seed 非整数: {rec.get('planned_seed')!r}")
+        if rec_pseed != int(pseed):
+            raise SystemExit(f"❌ 标定窗口 {wi} planned_seed={rec_pseed} != 重建 {pseed}")
         actual = _norm_path(rec.get("actual_scene", ""))
         if actual not in pools_norm.get(src, set()):
             raise SystemExit(f"❌ 标定窗口 {wi} actual_scene 不在同源池: {rec.get('actual_scene')}")
-        retries = rec.get("retries") or []
+        if src == "wildrgbd":
+            cats = wild_path_cat.get(actual, [])
+            if len(cats) != 1:
+                raise SystemExit(f"❌ 标定窗口 {wi} Wild 场景类别归属不唯一/缺失: {rec.get('actual_scene')} -> {cats}")
+            if rec.get("category") is None or str(rec.get("category")) != str(cats[0]):
+                raise SystemExit(f"❌ 标定窗口 {wi} Wild 类别不符: {rec.get('category')!r} != {cats[0]!r}")
+            win_cat: str | None = str(cats[0])
+        else:
+            if rec.get("category") is not None:
+                raise SystemExit(f"❌ 标定窗口 {wi} 非 Wild 不应有 category: {rec.get('category')!r}")
+            win_cat = None
+        retries = rec.get("retries")
         if not isinstance(retries, list):
             raise SystemExit(f"❌ 标定窗口 {wi} retries 不是列表")
-        expected_actual_seed = int(pseed) if not retries else int(sampler_mod.stable_seed(int(pseed), len(retries)) % 2**32)
+        pool = retry_pools.get((src, win_cat)) or []
+        for k, rr in enumerate(retries, 1):
+            if not isinstance(rr, dict):
+                raise SystemExit(f"❌ 标定窗口 {wi} 重试记录 {k} 不是对象")
+            try:
+                attempt = int(rr.get("attempt"))
+            except Exception:
+                raise SystemExit(f"❌ 标定窗口 {wi} 重试记录 {k} attempt 非整数")
+            if attempt != k:
+                raise SystemExit(f"❌ 标定窗口 {wi} 重试 attempt={attempt} 应为 {k}")
+            rp = _norm_path(rr.get("path", ""))
+            if rp not in pools_norm.get(src, set()):
+                raise SystemExit(f"❌ 标定窗口 {wi} 重试记录 {k} 不在同源池")
+            try:
+                expected_rp = _expected_calibration_retry_path(
+                    planned, pool, rec_pseed, k, sampler_mod.stable_seed)
+            except Exception as exc:
+                raise SystemExit(f"❌ 标定窗口 {wi} 重试链重放失败: {exc}")
+            if rp != expected_rp:
+                raise SystemExit(
+                    f"❌ 标定窗口 {wi} 重试链第 {k} 次路径不符: {rr.get('path')} != {expected_rp}")
+            if not str(rr.get("reason") or "").strip():
+                raise SystemExit(f"❌ 标定窗口 {wi} 重试记录 {k} 缺失败原因")
+        try:
+            actual_expected = _expected_calibration_retry_path(
+                planned, pool, rec_pseed, len(retries) + 1, sampler_mod.stable_seed)
+        except Exception as exc:
+            raise SystemExit(f"❌ 标定窗口 {wi} 最终重试路径重放失败: {exc}")
+        if actual != actual_expected:
+            raise SystemExit(
+                f"❌ 标定窗口 {wi} 实际场景与重试链不符: {rec.get('actual_scene')} != {actual_expected}")
+        expected_actual_seed = (int(pseed) % 2**32 if not retries
+                                else int(sampler_mod.stable_seed(int(pseed), len(retries)) % 2**32))
         if int(rec.get("sample_seed", -1)) != expected_actual_seed:
             raise SystemExit(f"❌ 标定窗口 {wi} sample_seed={rec.get('sample_seed')} != 重试链 {expected_actual_seed}")
-        if not retries and actual != planned:
-            raise SystemExit(f"❌ 标定窗口 {wi} 无重试却实际场景不同于计划")
-        for rr in retries:
-            if not isinstance(rr, dict) or _norm_path(rr.get("path", "")) not in pools_norm.get(src, set()):
-                raise SystemExit(f"❌ 标定窗口 {wi} 重试记录不在同源池")
-        ins = rec.get("input_indices") or []
-        tgs = rec.get("target_indices") or []
+        ins = rec.get("input_indices")
+        tgs = rec.get("target_indices")
+        if not isinstance(ins, list) or not isinstance(tgs, list):
+            raise SystemExit(f"❌ 标定窗口 {wi} input/target_indices 非列表")
         if (len(ins) != 10 or len(tgs) != 15 or len(set(ins)) != 10 or len(set(tgs)) != 15
                 or list(tgs[:10]) != list(ins) or set(ins) & set(tgs[10:])):
             raise SystemExit(f"❌ 标定窗口 {wi} C10/N5 帧号不合法")
@@ -151,31 +297,128 @@ def _validate_calibration_plan(obj: dict, manifest_path: str, data_list: str,
         if isinstance(frames, list) and frames:
             if max(tgs) >= len(frames) or min(tgs) < 0:
                 raise SystemExit(f"❌ 标定窗口 {wi} 帧号越界 max={max(tgs)} frames={len(frames)}")
+        try:
+            rc, rn = _replay_calibration_indices(rec["actual_scene"], src,
+                                                 int(rec["sample_seed"]), cfg, data_mod)
+        except Exception as exc:
+            raise SystemExit(f"❌ 标定窗口 {wi} 真实帧重放失败: {type(exc).__name__}: {exc}")
+        if rc != list(ins) or (list(rc) + list(rn)) != list(tgs):
+            raise SystemExit(
+                f"❌ 标定窗口 {wi} C10/N5 与实际重放不符: replay={rc + rn} record={tgs}")
     rows = obj.get("rows") or []
     if len(rows) != 32:
         raise SystemExit(f"❌ 标定梯度行数 {len(rows)} != 32")
-    term_map = {
-        "hypersim": "rgb input_distance target_depth target_coverage chamfer chamfer_p_to_gt chamfer_gt_to_p".split(),
-        "dl3dv": "rgb rgb_c rgb_n mse_c mse_n perceptual_c perceptual_n".split(),
-    }
+    groups = ("dpt_head", "gaussian_head")
+    rgb_terms = ("rgb", "rgb_c", "rgb_n", "mse_c", "mse_n", "perceptual_c", "perceptual_n")
+    geom_terms = ("input_distance", "target_depth", "target_coverage", "chamfer",
+                  "chamfer_p_to_gt", "chamfer_gt_to_p")
+    row_keys_required = ("planned_scene", "planned_seed", "sample_seed", "retries",
+                         "geometry_applicable", "category", "input_indices", "target_indices")
     for wi, (rec, row) in enumerate(zip(windows, rows)):
+        if not isinstance(row, dict):
+            raise SystemExit(f"❌ 标定梯度行 {wi} 不是对象")
+        missing_keys = [k for k in row_keys_required if k not in row]
+        if missing_keys:
+            raise SystemExit(f"❌ 标定梯度行 {wi} 缺字段: {missing_keys}")
         if int(row.get("window", -1)) != wi or row.get("source") != rec.get("source"):
             raise SystemExit(f"❌ 标定梯度行 {wi} 与窗口记录不对应")
         if _norm_path(row.get("scene", "")) != _norm_path(rec.get("actual_scene", "")):
             raise SystemExit(f"❌ 标定梯度行 {wi} 场景与窗口不一致")
+        if _norm_path(row.get("planned_scene", "")) != _norm_path(rec.get("planned_scene", "")):
+            raise SystemExit(f"❌ 标定梯度行 {wi} 计划场景与窗口不一致")
+        if int(row.get("planned_seed", -1)) != int(rec.get("planned_seed", -2)):
+            raise SystemExit(f"❌ 标定梯度行 {wi} 计划种子与窗口不一致")
         if int(row.get("sample_seed", -1)) != int(rec.get("sample_seed", -2)):
             raise SystemExit(f"❌ 标定梯度行 {wi} 种子与窗口不一致")
+        if int(row.get("retries", -1)) != len(rec.get("retries") or []):
+            raise SystemExit(f"❌ 标定梯度行 {wi} 重试次数与窗口不一致")
+        if not isinstance(row.get("geometry_applicable"), bool) or                 bool(row["geometry_applicable"]) != (rec.get("source") != "dl3dv"):
+            raise SystemExit(f"❌ 标定梯度行 {wi} geometry_applicable 与源不符")
+        if list(row.get("input_indices") or []) != list(rec.get("input_indices") or []):
+            raise SystemExit(f"❌ 标定梯度行 {wi} 输入帧与窗口不一致")
+        if list(row.get("target_indices") or []) != list(rec.get("target_indices") or []):
+            raise SystemExit(f"❌ 标定梯度行 {wi} 目标帧与窗口不一致")
+        if row.get("category") != rec.get("category"):
+            raise SystemExit(f"❌ 标定梯度行 {wi} 类别与窗口不一致")
         gn = row.get("grad_norm") or {}
         if not isinstance(gn.get("dpt_head"), dict) or not isinstance(gn.get("gaussian_head"), dict):
             raise SystemExit(f"❌ 标定梯度行 {wi} 缺双参数组")
-        need = term_map["dl3dv" if rec.get("source") == "dl3dv" else "hypersim"]
-        if rec.get("source") != "dl3dv":
-            need = need + ["chamfer_p_to_gt", "chamfer_gt_to_p"]
-        for g in ("dpt_head", "gaussian_head"):
-            for term in need:
-                if term not in gn[g]:
-                    raise SystemExit(f"❌ 标定梯度行 {wi} 缺 {g}.{term}")
-    return {"plan_windows": 32, "rows_matched": 32}
+        applicable = rgb_terms + (geom_terms if rec.get("source") != "dl3dv" else ())
+        for g in groups:
+            for term in applicable:
+                if term not in gn[g] or gn[g][term] is None:
+                    raise SystemExit(f"❌ 标定梯度行 {wi} 缺适用项 {g}.{term}")
+                try:
+                    v = float(gn[g][term])
+                except Exception:
+                    raise SystemExit(f"❌ 标定梯度行 {wi} {g}.{term} 非数值")
+                if not (math.isfinite(v) and v >= 0.0):
+                    raise SystemExit(f"❌ 标定梯度行 {wi} {g}.{term}={v} 非有限/为负")
+            if rec.get("source") == "dl3dv":
+                for term in geom_terms:
+                    if gn[g].get(term) is not None:
+                        raise SystemExit(f"❌ DL3DV 梯度行 {wi} 不应有几何项 {g}.{term}")
+        stats = row.get("stats")
+        if not isinstance(stats, dict):
+            raise SystemExit(f"❌ 标定梯度行 {wi} 缺 stats")
+        bg = stats.get("bg")
+        cov = stats.get("coverage")
+        if not isinstance(bg, dict) or not isinstance(cov, dict):
+            raise SystemExit(f"❌ 标定梯度行 {wi} 缺 bg/coverage 统计")
+        for k in ("eligible_views", "enabled_views"):
+            if k not in bg or not isinstance(bg.get(k), (int, float)) or not math.isfinite(float(bg[k])) or float(bg[k]) < 0:
+                raise SystemExit(f"❌ 标定梯度行 {wi} stats.bg.{k} 非法")
+        for k in ("c_pixels", "n_pixels", "c_needed_pixels", "n_needed_pixels"):
+            if k not in cov or not isinstance(cov.get(k), (int, float)) or not math.isfinite(float(cov[k])) or float(cov[k]) < 0:
+                raise SystemExit(f"❌ 标定梯度行 {wi} stats.coverage.{k} 非法")
+        for k in ("n_input_valid", "n_target_valid", "chamfer_gt_points", "chamfer_pred_points", "chamfer_views"):
+            v = stats.get(k)
+            if k not in stats or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or float(v) < 0:
+                raise SystemExit(f"❌ 标定梯度行 {wi} stats.{k} 非法")
+    cal = _load_code_module("_a613b_cal_verify", code_dir, "161_calibrate_a6.py")
+    agg = cal._aggregate(rows, list(cal.SOURCES))
+    w_in = float(obj.get("input_weight", -1))
+    if not (math.isfinite(w_in) and w_in > 0):
+        raise SystemExit(f"❌ 标定 input_weight={obj.get('input_weight')!r} 非有限正数")
+    by_group, suggested = cal._gradient_weights(agg["overall"], w_in, cal.RATIOS)
+    warnings = cal.calibration_gate(agg, suggested)
+    if warnings:
+        raise SystemExit(f"❌ 独立重算标定门禁失败: {warnings[:8]}")
+    agg_s = cal._sanitize_json(agg)
+    if not _json_close(obj.get("aggregate"), agg_s, tol=1e-7):
+        raise SystemExit("❌ 标定 aggregate 与 rows 独立重算不一致")
+    if not _json_close(obj.get("suggested_weights"), suggested, tol=1e-7):
+        raise SystemExit("❌ 标定 suggested_weights 与 rows 独立重算不一致")
+    if not _json_close(obj.get("suggested_weights_by_group"), by_group, tol=1e-7):
+        raise SystemExit("❌ 标定 suggested_weights_by_group 与 rows 独立重算不一致")
+    locked = obj.get("locked_weights") or {}
+    keys = ("input_distance", "target_depth", "target_coverage", "chamfer")
+    for k in keys:
+        v = locked.get(k)
+        if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(float(v)) or float(v) <= 0:
+            raise SystemExit(f"❌ 标定 locked_weights.{k}={v!r} 非有限正数")
+    if abs(float(locked["input_distance"]) - w_in) > 1e-8 * max(1.0, w_in):
+        raise SystemExit("❌ 标定 locked input_distance 与 input_weight 不一致")
+    changed = False
+    for k in ("target_depth", "target_coverage", "chamfer"):
+        sv = suggested.get(k)
+        if sv is not None:
+            if abs(float(locked[k]) - float(sv)) > 1e-7 * max(1.0, abs(float(sv))):
+                changed = True
+        else:
+            changed = True
+    basis = obj.get("locked_basis")
+    note = str(obj.get("adjustment_note") or "").strip()
+    if changed and (basis != "manual" or not note):
+        raise SystemExit("❌ 标定 locked_weights 偏离重新计算建议，但缺 manual/ adjustment_note")
+    if not changed and basis != "suggested":
+        raise SystemExit(f"❌ 未偏离标定建议时 locked_basis 应为 suggested，实际 {basis!r}")
+    if obj.get("status") != "ok" or obj.get("warnings"):
+        raise SystemExit("❌ 标定 status/warnings 与独立重算不一致")
+    if abs(float(obj.get("input_weight", 0.0)) - float(cfg.training.a6_input_distance_weight)) > 1e-9 * max(1.0, w_in):
+        raise SystemExit("❌ 标定 input_weight 与 YAML a6_input_distance_weight 不一致")
+    return {"plan_windows": 32, "rows_matched": 32, "aggregate_recomputed": True,
+            "suggested_recomputed": True, "replay_checked": 32}
 
 
 def validate_a6_calibration(calib_path: str, init_ckpt: str, manifest: str, yaml_path: str,
