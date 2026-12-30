@@ -1692,9 +1692,64 @@ void backward() {
             yy += subgroupShuffleXor(yy, 2u);
             yy += subgroupShuffleXor(yy, 1u);
 #endif
+#ifdef K_BACKWARD_ATOM
+#ifdef K_BACKWARD_MOMENT
+            float h0=subgroupShuffle(r,24u);
+            vec2 h1=vec2(subgroupShuffle(r,12u),subgroupShuffle(r,16u));
+            vec3 h2=vec3(subgroupShuffle(r,20u),subgroupShuffle(r,28u),yy);
+            vec2 mu=uv.xy-(vec2(tileX,tileY)*8.0+4.0);
+            vec2 dMean; vec3 dShape;
+            unproject_moments(p.conic.xyz,mu,h0,h1,h2,dMean,dShape);
+            if (lane==12u) r=dMean.x;
+            if (lane==16u) r=dMean.y;
+            if (lane==20u) r=dShape.x;
+            if (lane==24u) r=h0/alphaScale;
+            if (lane==28u) r=dShape.y;
+            yy=dShape.z;
+#endif
+            // One atomic per reduced channel per contributing tile, never
+            // per pixel. The projection cleared the visible records.
+            uint base=id*9u;
+#if defined(K_BACKWARD_ROW)
+            bool row=(pc.options&32u)!=0u;
+            uint primary=row?id*8u:base;
+            uint last=row?kMaxGauss*8u+id:base+8u;
+            if(uv.z<0.0) {
+                if((lane&3u)==0u) tileGrads[primary+(lane>>2u)]=r;
+                if(lane==0u) {
+                    tileGrads[last]=yy;
+                    gaussSlots[kMaxGauss+id]=1u;
+                }
+            } else {
+                if((lane&3u)==0u) atomicAdd(tileGrads[primary+(lane>>2u)],r);
+                if(lane==0u)atomicAdd(tileGrads[last],yy);
+            }
+#elif defined(K_BACKWARD_LANE) || defined(K_BACKWARD_ADD)
+            // A second instruction on lane zero serializes the ninth store.
+            // Every lane holds yy, so use a spare lane for a single issue.
+            if ((lane&3u)==0u || lane==1u)
+                atomicAdd(tileGrads[base+(lane==1u?8u:(lane>>2u))],lane==1u?yy:r);
+#else
+            if ((lane&3u)==0u) atomicAdd(tileGrads[base+(lane>>2u)],r);
+            if (lane==0u) atomicAdd(tileGrads[base+8u],yy);
+#endif
+#ifdef K_BACKWARD_ABS
+            // Reduce-scatter the two unsigned image-space derivatives.
+            // These must be made absolute *before* summing across pixels.
+            bool yLane=lane>=16u;
+            float absSum=(yLane?unsignedGrad.y:unsignedGrad.x)+
+                         subgroupShuffleXor(yLane?unsignedGrad.x:unsignedGrad.y,16u);
+            absSum+=subgroupShuffleXor(absSum,8u);
+            absSum+=subgroupShuffleXor(absSum,4u);
+            absSum+=subgroupShuffleXor(absSum,2u);
+            absSum+=subgroupShuffleXor(absSum,1u);
+            if ((lane&15u)==0u) atomicAdd(tileGrads[kMaxGauss*9u+2u*id+uint(yLane)],absSum);
+#endif
+#else
             uint base = (off + i) * 9u;
             if ((lane & 3u) == 0u) tileGrads[base + (lane >> 2u)] = r;
             if (lane == 0u) tileGrads[base + 8u] = yy;
+#endif
             continue;
         }
         for (uint sh = 16u; sh > 0u; sh >>= 1u) {

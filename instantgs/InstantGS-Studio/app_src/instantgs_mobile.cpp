@@ -1983,6 +1983,7 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetFusion(fuseVk,mergeVk,leanVk);
         vkTrainer->SetRankSort(rankVk,pickVk);
         vkTrainer->PreferDeviceMemory(localVk);
+        vkTrainer->SetAtom(atomVk);
         vkTrainer->SetMoment(momentVk);
         vkTrainer->SetVariants(regVk,duoVk,dotVk);
         vkTrainer->SetOrder(order);
