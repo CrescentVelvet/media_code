@@ -55,7 +55,7 @@ vec3 viewDir(vec3 pos,uint id) {
 }
 void updateHigher(uint i,vec3 pos,vec2 ic,float invViews,float rate) {
     if (shCount()==0u) return;
-    vec3 da=viewDir(pos,(pc.options>>16u)&31u),db=viewDir(pos,pc.u1);
+    vec3 da=viewDir(pos,(pc.options>>16u)&63u),db=viewDir(pos,pc.u1);
 #ifdef IGS_GROUP_SH
     for(uint k=0u;k<shCount();k+=4u) {
         vec4 a=groupBasis(k,da),b=groupBasis(k,db);

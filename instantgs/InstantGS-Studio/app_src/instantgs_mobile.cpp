@@ -2219,10 +2219,17 @@ void Execute(void *,void *ptr) {
     double bridgeMs=0,bridgeWaitMs=0;
 #endif
     std::unique_ptr<IgsVkTrainer> vkTrainer;
+    // Crops and sample phases depend on the step. Retain their original stream.
+    const bool cacheLevel=j.name.find("_IM02")!=std::string::npos && vkShape &&
+                          n<=int(kPackedMaxViews) && !crop && !phased;
+    int packedWidth=0, targetUploads=0;
+    uint64_t targetBytes=0;
     const bool streamViews=vkShape || n>int(kTrainMaxViews);
     bool portableBackward=!cpuProjection && j.name.find("_PORTABLE")!=std::string::npos;
     auto uploadViews=[&](const std::vector<int> &ids,std::string &err,int width=W,int startStep=-1) {
         if (vkShape) {
+            ++targetUploads;
+            targetBytes+=uint64_t(ids.size())*width*width*sizeof(IgsFloat4);
             return vkTrainer->UploadLevelWith(uint32_t(ids.size()),width,[&](uint32_t i,IgsTrainViewGpu &t,IgsFloat4 *dst) {
                 const auto &v=views[ids[i]];
                 auto store=[](float *out,V p) { out[0]=p.x; out[1]=p.y; out[2]=p.z; };
@@ -2415,7 +2422,19 @@ void Execute(void *,void *ptr) {
             uint32_t ov=0; std::string segErr;
             std::vector<double> vmse;
             bool ok=true;
-            if (streamViews) {
+            const int levelWidth=step>=lowSteps?W:step<quarterSteps?W/4:W/2;
+            if(cacheLevel) {
+                // Segment boundaries already split at both pyramid transitions.
+                // Keep global view IDs for projection, target lookup and SH gradients.
+                if(packedWidth!=levelWidth) {
+                    const double t=MonoNowMs();
+                    std::vector<int> ids(n);
+                    std::iota(ids.begin(),ids.end(),0);
+                    ok=uploadViews(ids,segErr,levelWidth);
+                    if(ok)packedWidth=levelWidth;
+                    vkSegUploadMs+=MonoNowMs()-t;
+                }
+            } else if (streamViews) {
                 // Keep the original pair plan. Only the descriptor-local IDs change.
                 double t=MonoNowMs();
                 std::vector<int> ids;
@@ -2423,7 +2442,7 @@ void Execute(void *,void *ptr) {
                     ids.push_back(int(d.viewA)); d.viewA=uint32_t(ids.size()-1);
                     if (!solo) { ids.push_back(int(d.viewB)); d.viewB=uint32_t(ids.size()-1); }
                 }
-                ok=uploadViews(ids,segErr,step>=lowSteps?W:step<quarterSteps?W/4:W/2,step);
+                ok=uploadViews(ids,segErr,levelWidth,step);
                 vkSegUploadMs+=MonoNowMs()-t;
             }
             if (tuneVk) vkTrainer->SetStream(occVk,sparseVk,traceVk,warpVk,step<lowSteps,step<quarterSteps?1u:0u);
@@ -2883,6 +2902,8 @@ void Execute(void *,void *ptr) {
      <<"\",\"engine\":\""<<JsonEscapeCommon(engineName)<<"\",\"gpu\":\""<<JsonEscapeCommon(gpu)
      <<"\",\"numPosedViews\":"<<n<<",\"landmarks\":"<<points.size()<<",\"numSplats\":"<<splats.size()
      <<",\"steps\":"<<step<<",\"viewPasses\":"<<step*(solo?1:2)
+     <<",\"imPacked\":"<<(cacheLevel?"true":"false")
+     <<",\"imTargetUploads\":"<<targetUploads<<",\"imTargetBytes\":"<<targetBytes
      <<",\"imScored\":"<<imScored
      <<",\"imPsnr\":"<<(imScored?std::to_string(imPsnr/imScored):"null")
      <<",\"imSsim\":"<<(imScored?std::to_string(imSsim/imScored):"null")

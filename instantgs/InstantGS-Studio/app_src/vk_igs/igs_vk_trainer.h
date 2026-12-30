@@ -17,7 +17,9 @@ inline constexpr uint32_t kTrainMaxGauss = 120000u;
 inline constexpr uint32_t kTrainMaxTiles = 1764u;
 inline constexpr uint32_t kTrainMaxEntries = 1000000u;
 inline constexpr uint32_t kTrainSlotsPerGauss = 25u;
-inline constexpr uint32_t kTrainMaxViews = 32u;
+inline constexpr uint32_t kTrainMaxViews = 32u; // Legacy two-level allocation
+// A single packed level reuses the same target buffer for all Studio cameras.
+inline constexpr uint32_t kPackedMaxViews = 40u;
 inline constexpr uint32_t kTrainMaxN = 336u * 336u;
 inline constexpr uint32_t kTrainLowN = 168u * 168u;
 inline constexpr uint32_t kTrainMaxCalls = 4096u;
@@ -589,7 +591,8 @@ public:
     // A segment may not straddle a change of resolution in this mode.
     template<class Fill, class Each>
     bool UploadLevelWith(uint32_t count, uint32_t width, Fill fill, std::string& err, Each each) {
-        if (!ready_ || count == 0 || count > kTrainMaxViews ||
+        if (!ready_ || count == 0 || count > kPackedMaxViews ||
+            VkDeviceSize(count)*width*width*sizeof(IgsFloat4)>bufs_[B_TARGET].size ||
             (width != 336 && width != 168 && width != 84)) {
             err = "invalid packed scene"; return false;
         }
@@ -1353,6 +1356,8 @@ private:
     }
 
     bool AllocateBuffers(std::string& err) {
+        static_assert(kPackedMaxViews*kTrainMaxN<=kTrainMaxViews*(kTrainMaxN+kTrainLowN));
+        static_assert(kPackedMaxViews<=64u, "SH view A uses six bits");
         quality_base_=9u*kTrainMaxN+kTrainMaxCalls+
             (StreamSupported() && (!preview_mode_ || tune_ || block_backward_) ?64u*kMaxJobs:0u);
         const VkDeviceSize target_bytes =
@@ -1360,7 +1365,7 @@ private:
         const bool ok =
             EnsureBuffer(bufs_[B_GAUSS], StateBytes(), true, err) &&
             EnsureBuffer(bufs_[B_PROJ], VkDeviceSize(kTrainMaxGauss) * sizeof(IgsTrainProjGpu), false, err) &&
-            EnsureBuffer(bufs_[B_VIEW], VkDeviceSize(kTrainMaxViews) * sizeof(IgsTrainViewGpu), false, err) &&
+            EnsureBuffer(bufs_[B_VIEW], VkDeviceSize(kPackedMaxViews) * sizeof(IgsTrainViewGpu), false, err) &&
             EnsureBuffer(bufs_[B_TARGET], target_bytes, false, err) &&
             EnsureBuffer(bufs_[B_WORK], (VkDeviceSize(quality_base_)+quality_views_*kQualityCells) * sizeof(IgsFloat4), true, err) &&
             EnsureBuffer(bufs_[B_TILE_META], (VkDeviceSize(3) * kTrainMaxTiles + 64 + kMaxJobs +
