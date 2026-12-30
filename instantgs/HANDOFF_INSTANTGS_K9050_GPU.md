@@ -1,5 +1,7 @@
 # InstantGS 手机端 Vulkan 训练后端交接文档（Kirin 9050）
 
+> 2026-12-30 起手机端开发使用 [InstantGS Studio](InstantGS-Studio/README.md)。本文保留 Lite / 严格 SH1 的历史交接流程。不要把本文的补丁、构建脚本或安装命令用于 Studio。
+
 > 交接基线：`b13fd6c7 instantgs: Vulkan compute 训练后端初稿与诊断`  
 > 设备：Kirin 9050（Maleoon 955 GPU，HMS 包名 `com.loopgs.b005bench`，测试序列号 `9BH0226B24000407`）  
 > 目标：把 InstantGS 端侧训练的投影、8×8 tile 分配、深度排序、前向、损失、反向和 Adam 迁到 Vulkan compute；保留 **336²、SH1、pair 视角、完整密度控制、1000 步、FP32**，以完整 1000 步进入 10 秒内并保持画质为主要探索目标。若改用 768²/10 视角，像素量、视角数和预算都要重新计算。

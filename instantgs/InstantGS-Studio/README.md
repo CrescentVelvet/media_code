@@ -1,0 +1,46 @@
+# InstantGS Studio · Kirin 9050
+
+这是本仓 InstantGS 手机端的默认工程。后续修改从本目录开始。原来的 `instantgs/app_src`、`instantgs/vk_igs`、`18_replay_mobile.ps1` 只用于旧 SH1 对照。两套工程中的同名文件相互独立。
+
+[逐项提交与验证记录](MIGRATION.md) · [手机端改动日志](../APP_CHANGES_k9050.md) · [四轮真机数据与原理](../bench/k9050_1230/STUDIO.md)
+
+## 从仓库根目录构建
+
+本机使用 PowerShell 7、Python 3.10 或更高版本、Git、glslang 16.7.0、DevEco Studio 自带的 Node、ohpm、JBR 和 HarmonyOS SDK 26.0.0。已安装 `spirv-val` 时还会逐模块验证 SPIR-V。训练直接使用拍摄图像和相机数据，无需下载网络权重。
+
+唯一项目外源码依赖是同事交付的**未集成版** `LoopGS-BA-ondevice`，须有 `entry/src/main/cpp/third_party/ceres_ohos_arm64/lib/libceres.a`。保持原目录及其换行，不能指向已经接入 Lite 的旧工程。密钥、模型、拍摄数据、Ceres 及生成目录均不入库。
+
+```powershell
+$delivery = 'D:\dataset\测试数据\前馈重建训练结果\端侧部署\instantgs'
+$devEco = 'D:\Program Files\Huawei\DevEco Studio'
+$python = "$HOME\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe"
+$glslang = "$env:TEMP\opencode\glslang\bin\glslang.exe"
+pwsh -NoProfile -File .\instantgs\19_build_studio.ps1 -Reference "$delivery\LoopGS-BA-ondevice" -DevEco $devEco -Python $python -Glslang $glslang
+```
+
+其他机器可通过 `IGS_LOOPGS_DIR` 和 `DEVECO_HOME` 设置前两个目录，或在参数中明确指定。若 Python 和 glslang 已在 PATH，可省略对应参数。脚本从外部参考工程生成 runtime，执行 ohpm install 和 assembleHap，核对应用包名、原生库及 ArkTS 字节码。产物为 未签名包 `entry/build/default/outputs/default/entry-default-unsigned.hap`，脚本不会安装应用。
+
+若在 DevEco 中开发，先执行一次上述脚本，再打开本目录。修改训练 C++、GLSL 或补丁后要重新生成 runtime。可以在仓库根目录单独执行下列命令。
+
+```powershell
+$env:PATH = "$(Split-Path -Parent $glslang);$env:PATH"
+& $python .\instantgs\InstantGS-Studio\prepare.py --reference "$delivery\LoopGS-BA-ondevice"
+```
+
+## 改动位置
+
+| 任务 | 直接修改的文件 |
+|---|---|
+| 快速、精细档、帧数、位姿前端、完成判定 | [StudioEngine.ets](entry/src/main/ets/services/StudioEngine.ets) |
+| 采集、预热、首帧计时与交互 | [Index.ets](entry/src/main/ets/pages/Index.ets)、[StudioStore.ets](entry/src/main/ets/services/StudioStore.ets) |
+| 种子、训练计划、密控时点、导出 | [instantgs_mobile.cpp](app_src/instantgs_mobile.cpp) |
+| GPU 调度、内存、按段上传与回读 | [igs_vk_trainer.h](app_src/vk_igs/igs_vk_trainer.h) |
+| 投影、分箱、排序、前反向、Adam | [igs_train.comp](vk_igs/igs_train.comp)、同级 GLSL、[内核列表](vk_igs/build_shaders.py) |
+| 相机轨迹、运动统计、媒体处理 | [原生源码](entry/src/main/cpp/)、[trajectory.patch](trajectory.patch)、[capture.patch](capture.patch) |
+| 参考工程桥接、PLY 与 GLES 查看器 | [native.patch](native.patch)、[viewer.patch](viewer.patch)、[prepare.py](prepare.py) |
+
+`entry/src/main/cpp/runtime` 是生成目录。避免在其中维护改动，也不要运行旧工程的着色器脚本来更新 Studio。
+
+## 真机口径
+
+应用标识为 `com.example.myapplication`，与空白模板同名。安装前要确认签名和本地素材备份。查看首页「InstantGS · 本机重建」，从测试素材选择同一条记录。快速档和精细档均最多选 40 个相机，快速档以时间预算控制步数。看 `record.json` 的 `firstFrameMs`、`recipe` 和 `training.json` 的实际步数。要求 `vkTrainComplete=true`、`vkSteps=steps`、`vkTrainFallback=false`、`vkTrainOverflow=0`。比较单个优化时固定步数、素材、相机与渲染条件。

@@ -17,6 +17,7 @@ Code used for work in the blue zone.
 - [`dubai_h100/`](dubai_h100/) — **蓝区 H100（迪拜）经温哥华 VPS 跳板的连接与使用**（`ssh hq_h100`，账号 `hq_gsced_sc_qm54ret4`，2026-12-24 起）：跳板机与密钥配置、Slurm 分区与机器信息、排错表；**这台机器的新脚本放这里**。See its [README](dubai_h100/README.md).
 
 ## Algorithms
+- [`instantgs/`](instantgs/) — InstantGS 手机端以 [InstantGS Studio](instantgs/InstantGS-Studio/README.md) 为开发入口，支持 Kirin 9050 上的 Vulkan 训练与 SH3 查看。另见 [PC 端复现](instantgs/README_wsl.md)。
 - [`depth_pro_2/`](depth_pro_2/) — Apple Depth Pro 2 H+ 三帧联合深度、已知相机 PCD/splat/PCD depth 视频、SfM 单位标定及未截断跨帧一致性评估。⚠️ 权重限非商业科研。See its [README](depth_pro_2/README.md).
 - [`zipsplat/`](zipsplat/) — ZipSplat 无位姿多图前馈 3DGS + TokenBA：504px 真实图像权重、PLY/预测相机导出、佳佳抱枕输入与独立留出评测。⚠️ 权重 CC BY-NC 4.0 非商用。See its [README](zipsplat/README.md).
 - [`finesplat/`](finesplat/) — FineSplat (arXiv 2610.25011) 4×4 细 patch + 双分组局部性前馈 3DGS：官方 EMA 权重的位姿-free 推理（PLY/相机/渲染/指标）、留出视角评测、贡献度剪枝、**论文数字 ↔ 代码配置逐条静态审计**（30 项，含「每高斯 23 维而非笔记写的 27 维」这处纠错）、**推理口径消融**（Stage-1 纯前馈 / Stage-2 4 步精修 / EPA 位姿对齐 / 位姿给定与扰动）。本机实测 224²/6v：自一致 26.79 dB、剪枝后 26.72、未参与训练的 8 视角 22.00、再开 EPA 23.83；精修 4 步只值 +0.33 dB 且几乎不增耗时，EPA +1.83 dB 但要用 target 图。代码 MIT。See its [README](finesplat/README.md)、[NOTES](finesplat/NOTES.md)。

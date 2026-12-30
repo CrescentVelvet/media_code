@@ -1,5 +1,7 @@
 # InstantGS 复现（WSL 本机）
 
+> 手机端开发和构建见 [InstantGS Studio](InstantGS-Studio/README.md)，合入历史见 [逐项提交索引](InstantGS-Studio/MIGRATION.md)。本页记录 PC 端复现。
+
 > 论文：*InstantGS: Redesigning 3D Gaussian Splatting for Subsecond Training*
 > arXiv [2612.29510](https://arxiv.org/abs/2612.29510) · SNU（Jongyoon Kim, Jungdam Won）· 2026-12-17
 > 官方仓：<https://github.com/jonggul2/InstantGS>（Apache-2.0）· 项目页 <https://jonggul2.github.io/instantgs/>

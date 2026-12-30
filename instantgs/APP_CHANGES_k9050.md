@@ -1,5 +1,7 @@
 # InstantGS 手机端改动记录（Kirin 9050）
 
+> **当前开发基线为 [InstantGS Studio](InstantGS-Studio/README.md)**。仓内完整工程见 §17 和 [逐项提交索引](InstantGS-Studio/MIGRATION.md)。旧版 Lite 与 SH1 代码保留用于回归。
+
 > 2026-12-30 更正见 §16 和 [InstantGS Studio 实测与实现](bench/k9050_1230/STUDIO.md)。手机实际入口点击到首帧，快速 9.57 / 9.64 s，精细 28.44 / 28.32 s。§15 的 165 s 来自另一个全程 336² 的严格训练基准，不代表精细档。
 
 > 2026-12-29。设备：Kirin 9050（Maleoon 955，HMS 包名 `com.loopgs.b005bench`，序列号 `9BH0226B24000407`）。本文件记录 InstantGS Lite 复用现有 HarmonyOS 应用后的端侧实现、排障和验证。FineSplat B005 的记录仍在 [finesplat/APP_CHANGES_k9050.md](../finesplat/APP_CHANGES_k9050.md)。
@@ -587,3 +589,12 @@ pwsh C:\code\media_code\instantgs\vk_igs\build_shaders.ps1 `
 4. **缩短首帧等待。** 提前创建 GL 表面，跳过训练后诊断，使用支持 SH3 的查看器。四轮 GPU 无回退、无上报溢出，导出点的 62 个字段全部有限。Studio 未测 PSNR，§15 的训练图分数不能沿用。
 
 快速档历史匹配记录中 22/23 低于 10 s，最慢 10.221 s。当前可把 Studio 作为交互速度基线，严格基准单独保留做数值验证。详见[源码开关、复现及迁移顺序](bench/k9050_1230/STUDIO.md)、[本轮数据](bench/k9050_1230/studio.csv)和[历史样本](bench/k9050_1230/studio_history.csv)。
+
+## 17. InstantGS Studio 成为手机端开发基线（2026-12-30）
+
+同事提供的是最终源码快照。本仓按功能和依赖拆为 91 个工程与算法提交，从 `2b9677e2` 到 `9739f9ea`。另有 [Windows 构建入口](19_build_studio.ps1) 和 [基线核验工具](bench/k9050_1230/verify_studio.py)。各项哈希、默认开关、依赖和对照项见 [MIGRATION.md](InstantGS-Studio/MIGRATION.md)。这些提交用于审查和后续消融，尚未测量单项收益。
+
+- 新改动落在 `instantgs/InstantGS-Studio/` 内。档位改 `entry/src/main/ets/services/StudioEngine.ets`，训练改本目录的 `app_src/` 和 `vk_igs/`，查看器改 `viewer.patch`。保留同事的相机数、双视角、SH3、三级训练、密控、软截止和首帧计时。
+- 构建仍需要交付版未集成的 LoopGS 原生工程与 arm64 Ceres。用 [构建手册](InstantGS-Studio/README.md) 生成 runtime，避免改动生成副本。签名、依赖树、HAP、场景数据均未提交。
+- 本机 SDK 26.0.0 编译通过。生成 runtime 的 658 个文件与交付版完全一致。在相同绝对路径下用 Git 导出的源码重建，和同事源码本机构建的两个 HAP 解包后 12 个文件均完全相同。未覆盖或重测原装应用，§16 的时间仍属原装包。
+- 以后比较速度时区分首帧、训练链与单段 GPU 用时。快速档须记录实际步数和最后一级步数。严格 SH1 真机回归继续使用 §15 的独立入口，训练图 PSNR 与未参与训练视角的质量分开评价。
