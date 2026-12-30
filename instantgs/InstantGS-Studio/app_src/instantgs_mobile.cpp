@@ -2291,7 +2291,8 @@ void Execute(void *,void *ptr) {
             }
             for (size_t i=0;i<cpuCheck.params.size();++i) {
                 const PParam &cp=cpuCheck.params[i];
-                const IgsPParamGpu &gp=gpp[i];
+                const IgsPParamGpu empty{};
+                const IgsPParamGpu &gp=gpp[i].flags[1]==one.token ? gpp[i] : empty;
                 auto ad=[](double x,double y){return std::abs(x-y);};
                 vkStepPPDpMax=std::max({vkStepPPDpMax,ad(cp.dp.x,gp.dp[0]),ad(cp.dp.y,gp.dp[1]),ad(cp.dp.z,gp.dp[2])});
                 vkStepPPDcolorMax=std::max({vkStepPPDcolorMax,ad(cp.dcolor.x,gp.dcolor[0]),ad(cp.dcolor.y,gp.dcolor[1]),ad(cp.dcolor.z,gp.dcolor[2])});
