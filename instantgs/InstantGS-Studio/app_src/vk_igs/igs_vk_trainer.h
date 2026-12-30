@@ -1267,7 +1267,7 @@ private:
             { vk::kSpv_igs_train_sh_adam, vk::kSpv_igs_train_sh_adam_Bytes, "sh_adam" },
             { vk::kSpv_igs_train_sh_apply, vk::kSpv_igs_train_sh_apply_Bytes, "sh_apply" },
             { vk::kSpv_igs_train_forward_wave, vk::kSpv_igs_train_forward_wave_Bytes, "forward_wave" },
-            { nullptr, 0u, "backward_lane" },
+            { vk::kSpv_igs_train_backward_lane, vk::kSpv_igs_train_backward_lane_Bytes, "backward_lane" },
             { nullptr, 0u, "backward_add" },
             { vk::kSpv_igs_train_loss_pool, vk::kSpv_igs_train_loss_pool_Bytes, "loss_pool" },
             { vk::kSpv_igs_train_forward_light, vk::kSpv_igs_train_forward_light_Bytes, "forward_light" },

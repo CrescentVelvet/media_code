@@ -24,7 +24,7 @@ KERNELS = ("clear_counts project bin_count prefix bin_fill sort forward loss_bas
            "sort_coop "
            "eye_a eye_b "
            "sh_project sh_adam sh_apply "
-           "forward_wave "
+           "forward_wave backward_lane "
            "loss_pool "
            "forward_light "
            "group_project group_adam "
