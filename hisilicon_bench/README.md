@@ -4,6 +4,7 @@
 
 > 📘 **要新接一个算法进 benchmark，先读 [`BENCHMARK_PLAYBOOK.md`](BENCHMARK_PLAYBOOK.md)** —— 三条铁律（渲染分辨率统一/位姿口径/只跑 Stage-1）、坐标系陷阱、接新算法的检查清单。
 > 本文件是**当前结果的快照**，`EXPERIMENTS.md` 是**历史归档**，`BENCHMARK_PLAYBOOK.md` 是**操作手册**。
+> 📘 **768² E6-2 系（A1/A2/B1–B4/A5）权重的海思 v2 标准评测流程（34 例重建 → 91/71 几何闸门 → 75 号汇总登记）**：见 [`BENCHMARK_PLAYBOOK.md` §9](BENCHMARK_PLAYBOOK.md#9-e6-2-系768p8gpp16权重在海思-v2-上的标准评测流程2026-12-30-补)。
 
 ## 评估口径（2026-12-02 修正）
 

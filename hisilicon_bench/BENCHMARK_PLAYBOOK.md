@@ -913,6 +913,145 @@ pip install imageio imageio-ffmpeg      # 不要加 --no-deps
 
 ---
 
+---
+
+## 9. E6-2 系（768²/p8/gpp16）权重在海思 v2 上的标准评测流程（2026-12-30 补）
+
+> 适用于 768² / patch 8 / gpp16、bias 谱系 −6.9 / −2.0 的 E6-2 家族权重（A1 / A2 / B1–B4 / A5 / …），
+> 在本机 WSL + RTX 3090 上执行。一套完整评测 = ①34 例重建（self PSNR@704 + PLY）②海思 v2 几何闸门
+> （91 一致性 + 71 分布）③登记进汇总。口径：**输入 10 视角自一致（self）、整图 PSNR、alpha 白底、渲染 704×704**；
+> 与主榜其它 768 arm 可比，与 held-out / 448 口径不可混。
+
+### 9.1 权重准备
+
+- 只用 **77 号导出的 EMA-only pt**：`77_export_eval_ckpt.py --ckpt <ckpt_formal/ckpt_xxx.pt> --out-dir <...>`；
+  放 `D:\dataset\模型结果\<实验编号>-<规格>\`（如 `E6-2-A5-ABLATION_768_P8_GPP16`）。
+- 本机先校验 sha256 与 `SHA256SUMS`。**不同实验的导出 pt 大小可能不同**（B1/A5 = 1,533,038,700 B，B3/B4 = 1,533,020,799 B）——
+  按服务器 `stat -c %s` 的实测大小，不要沿用别的实验的常量。
+- 配置统一用 `finesplat/configs/stage1/exp768_p8_gpp16_e6_2_depth.yaml`（bias −6.9 / −2.0）；非 E6-2 系（如 E8-1-A2 40K）用它自己的训练 yaml。
+- 快检：`torch.load(ckpt)["ema"]` 应为 229 键；70 号硬门应 `missing=0 unexpected=66`（全是 `loss_computer`，白名单内）。
+
+### 9.2 第一步：34 例重建（self PSNR@704 + PLY + 拼图）
+
+WSL 下执行（RTX 3090 约 8 分钟 / 34 例，单 case 约 20 s）：
+
+```bash
+cd /mnt/c/code/media_code
+
+# 冒烟：先跑 case1
+CASES='case1' \
+CKPT='/mnt/d/dataset/模型结果/E6-2-A5-ABLATION_768_P8_GPP16/ckpt_0000000000060000.pt' \
+CONFIG='/mnt/c/code/media_code/finesplat/configs/stage1/exp768_p8_gpp16_e6_2_depth.yaml' \
+IN_RES=768 TGT_RES=704 \
+OUT_ROOT='/mnt/d/output/results/hisilicon_bench/e6_2_a5_60k' LABEL='e6_2_a5_60k' \
+bash hisilicon_bench/43_batch_b003.sh
+
+# 全量 34 例（去掉 CASES；已有结果的 case 自动跳过；FORCE=1 重跑）
+CKPT='/mnt/d/dataset/模型结果/E6-2-A5-ABLATION_768_P8_GPP16/ckpt_0000000000060000.pt' \
+CONFIG='/mnt/c/code/media_code/finesplat/configs/stage1/exp768_p8_gpp16_e6_2_depth.yaml' \
+IN_RES=768 TGT_RES=704 \
+OUT_ROOT='/mnt/d/output/results/hisilicon_bench/e6_2_a5_60k' LABEL='e6_2_a5_60k' \
+bash hisilicon_bench/43_batch_b003.sh
+```
+
+- 43 号内部调 `finesplat/72_rebuild_views.py`（`--in-res 768 --tgt-res 704 --num-input 10 --num-target 10 --ply`，位姿 `cameras_mvp.json`）。
+- 每 case 产物：`<label>_caseN_nopose_rec.ply` / `_2x2.png` / `log.log` / `metrics_<label>.json`；
+  **case ≥ 10 时文件名是 `<label>_caseN_nopose_re.ply`（72 号截断，正常现象）**。全量应为 34×4 = 136 个文件。
+- `LABEL` 约定：小写实验名 + 步数（`e6_2_a5_60k`、`e6_2_b4_8k`）。
+- 归档到实验结果：
+  `Copy-Item -Recurse -Force D:\output\results\hisilicon_bench\<label> "D:\dataset\实验结果\<实验编号>-<规格>-<步数>K-重建ply"`
+  （例：`E6-2-A5-ABLATION_768_P8_GPP16-60K-重建ply`）。
+- 统计：读各 `case*/log.log` 的 `self PSNR =`，取 34 例均值（口径见 §3.1）。
+
+### 9.3 第二步：几何闸门（本机只能做海思 v2 的 91 / 71；90 需要 Hypersim GT 深度）
+
+海思 v2 每 case 只有 10 帧：**91 号必须用 `--num-input 8 --num-target 2 --res 768`**（默认 10+10 会全跳过）。
+参照臂数据已在 `D:/output/results/hisilicon_bench/gate1_v2/`（`cons91_a..e.json`、`diag_*.json`）。
+
+建符号链接（照 `_e6_2_ckpts/` 现有约定）：
+
+```bash
+CK=/mnt/d/output/results/hisilicon_bench/_e6_2_ckpts
+A5=/mnt/d/dataset/模型结果/E6-2-A5-ABLATION_768_P8_GPP16
+for s in 20000 30000 40000 60000; do
+  ln -sfn "$A5/ckpt_00000000000${s}.pt" "$CK/A5_${s}.pt"
+  mkdir -p "$CK/d_A5_${s}"
+  ln -sfn "$CK/A5_${s}.pt" "$CK/d_A5_${s}/A5_${s}.pt"
+done
+```
+
+环境（**用 env 的 python 全路径**；不要靠 PATH 里的 `python`，`flashworld/bin` 下那个缺 `easydict`）：
+
+```bash
+export CUDA_HOME="$HOME/miniconda3/envs/vggt_human"
+export PATH="$HOME/miniconda3/envs/flashworld/bin:$CUDA_HOME/bin:$HOME/miniconda3/envs/finesplat/bin:/usr/bin:/bin"
+export CC="$HOME/miniconda3/envs/flashworld/bin/gcc" CXX="$HOME/miniconda3/envs/flashworld/bin/g++"
+PY="$HOME/miniconda3/envs/finesplat/bin/python"
+MC=/mnt/c/code/media_code; G=/mnt/d/output/results/hisilicon_bench/gate1_v2
+CFG=$MC/finesplat/configs/stage1/exp768_p8_gpp16_e6_2_depth.yaml
+```
+
+**91 号跨视角一致性**（34 例 × N ckpt，约 45 s / ckpt）：
+
+```bash
+cd "$MC"
+"$PY" finesplat/91_eval_depth_consistency.py --repo /mnt/c/code/2Xplat \
+  --scenes-file /mnt/d/output/results/hisilicon_bench/v2_as_dl3dv/scene_list.txt \
+  --cfg "$CFG" \
+  --ckpt A5_20000="$CK/A5_20000.pt" --ckpt A5_60000="$CK/A5_60000.pt" \
+  --num-input 8 --num-target 2 --res 768 \
+  --out "$G/cons91_e.json" > "$G/cons91_e.log" 2>&1
+```
+
+输出 `cons91_<tag>.json`：每 ckpt 的 `rows`（34 场景 `cons_absrel` / `cons_p90` / `dist_cv` / `psnr`）与 `summary`；日志末 `E6_CONSISTENCY_EVAL_DONE`。
+
+**71 号高斯分布诊断**（前 6 场景，约 30–60 s / 档）：
+
+```bash
+cd "$MC"
+"$PY" finesplat/71_diag_gaussian_health.py --repo /mnt/c/code/2Xplat \
+  --ckpt-dir "$CK/d_A5_60000" --config "$CFG" \
+  --data-list /mnt/d/output/results/hisilicon_bench/v2_as_dl3dv/scene_list.txt \
+  --scenes 6 --in-res 768 --tgt-res 768 \
+  --out "$G/diag_A5_60000.json" > "$G/diag_A5_60000.log" 2>&1
+```
+
+`--ckpt-dir` 是只含一个 ckpt 的目录（symlink 可以）。读数在 `ckpt_diag.timeline[-1]`：
+`depth_z_median/p10`、`per_scene[].depth_z.p90` 的均值、`scale_exp_median/p90`、`opacity_alpha_median`。
+v2 只有 10 帧 → 窗口被压到 (9,9)，**只用于同口径相对趋势**（例如识别 B2 式 dist 膨胀 / scale 崩塌）。
+
+### 9.4 第三步：登记与汇总（数字全部现算，不手抄）
+
+1. `hisilicon_bench/75_build_eval_summary.py`：
+   - `MODELS` 加一行 `("E6-2-A5 60K", "e6_2_a5_60k", "60K", 768, "p8/gpp16", "<备注>")`；备注写清臂的性质（A2 暖启 / V1 / 严格冻结 / 选档）。
+   - §4 的 91 表 `order` 列表与 71 表标签元组加入新 label（如 `"A5_60000"`）。不加入 91 表也会被 sorted 附在后面，但 **71 表不会显示**。
+2. 跑汇总：脚本里 `R = "D:/output/results/hisilicon_bench"` 是 Windows 路径，WSL 下用 wrapper 把 `"D:/output` 替换成 `"/mnt/d/output` 后 exec（或 sed 到 /tmp 再跑）：
+   ```python
+   # /tmp/run75.py
+   import sys
+   p = "/mnt/c/code/media_code/hisilicon_bench/75_build_eval_summary.py"
+   src = open(p, encoding="utf-8").read().replace('"D:/output', '"/mnt/d/output')
+   sys.argv = [p, "--out", "/mnt/c/code/media_code/hisilicon_bench/EVAL_SUMMARY.md"]
+   exec(compile(src, p, "exec"), {"__name__": "__main__"})
+   ```
+   然后 `cp hisilicon_bench/EVAL_SUMMARY.md "/mnt/d/dataset/实验结果/评测汇总.md"`。
+3. `hisilicon_bench/74_e6_2_gate_v2_report.py` 的 `CKPTS` / `RUNS` 加新 label 与 run 目录，可打印 91/71/72 三表 + 配对差（root 指向 `/mnt/d/output/results/hisilicon_bench`）。
+4. `hisilicon_bench/EXPERIMENTS.md` 当期「E6-2 分支在海思 v2」表补一行（ckpt / yaml / 均值 / min / max / 产物目录），闸门 bullet 补新数；
+   专项实验同时回填到自己的文档（A5 见 `finesplat/E6_2_A5_DATA_DRIVEN_REFINEMENT.md` §11.4）。
+
+### 9.5 常见坑（768² E6-2 系专用）
+
+| 坑 | 表现 / 原因 | 处理 |
+|---|---|---|
+| 忘设 `IN_RES=768` | 43 默认 448，形状不符或 PSNR 不对 | 显式 `IN_RES=768 TGT_RES=704` |
+| 用错 `python` | `flashworld/bin` 也有 `python` 但缺 `easydict` → `ModuleNotFoundError` | 用 `$HOME/miniconda3/envs/finesplat/bin/python` 全路径 |
+| 相对路径 | `70/72` 的 `build_model` 会 `os.chdir(repo)`，之后的相对路径找不到 | 路径参数先 `.resolve()` / 写绝对路径 |
+| 91 号用默认 10+10 | v2 每 case 仅 10 帧 → 全跳过、0 行 | 必带 `--num-input 8 --num-target 2 --res 768` |
+| 把 `nopose_re` 当缺文件 | case≥10 的文件名被截断为 `..._nopose_re.ply` | 正常现象；完整应 34×4=136 文件 |
+| 手抄数字进汇总 | 容易抄错 / 与产物脱节 | 改 `75` 后重跑，`EVAL_SUMMARY.md` 与 `D:\dataset\实验结果\评测汇总.md` 同步 |
+| 权重大小沿用旧档 | B1/A5 导出 pt 1,533,038,700 B，B3/B4 1,533,020,799 B | 按服务器 `stat -c %s` 实测大小 |
+| 把 71 号读数当绝对指标 | v2 只有 10 帧 → 窗口压缩 (9,9)，与训练分布不可比 | 只作同口径相对趋势 |
+
 ## 附：脚本索引（按评测流程）
 
 | 步骤 | 脚本 | 说明 |
