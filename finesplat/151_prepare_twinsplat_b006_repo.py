@@ -4,7 +4,8 @@
 背景（2026-12-30）：
   TwinSplat-B006（gitcode SpatialImage/TwinSplat commit 98a60ca2，branch B006）相对 E8-1-A1 的 2Xplat
   只改了高斯解码后的前向（src/model/stage1.py::AppearanceBackbone.gaussians_from_raw）：
-    1. rotation 固定为单位四元数 [1,0,0,0]（原预测被丢弃）
+    1. rotation += [1,0,0,0]（在预测四元数上加 (1,0,0,0)，wxyz；gsplat 内部归一化）——patch 文本里写成 `=`，
+       同事 2026-12-30 确认实际训练代码是 `+=`
     2. opacity = opacity / 0.28209479177387814（不再 + opacity_bias；与 Y00 抵消，使 sigmoid 输入=原始输出）
     3. feature = torch.tanh(feature) * 2（SH 系数限幅 ±2）
   另外他们 _expand_gaussian_head 加了「head shape 与目标一致即放行」：B006 的 ema 是 slim 版，
@@ -45,11 +46,10 @@ OLD_FORWARD = '''            scale = (scale + self.scale_bias).clamp(max=self.sc
 '''
 
 NEW_FORWARD = '''            # === [TwinSplat-B006 98a60ca2] head forward changes (this isolated copy ONLY) ===
-            # 1) rotation fixed to identity quaternion for every Gaussian.
-            #    Upstream wrote `rotation.new_tensor([1, 0, 0, 0])` (shape (4,)); gsplat asserts
-            #    quats.shape == (..., N, 4), so we expand to (B, N, 4) keeping the same semantics.
-            rotation = rotation.new_zeros(rotation.shape)
-            rotation[..., 0] = 1.0
+            # 1) rotation: ADD [1,0,0,0] to the predicted quaternion (wxyz); gsplat normalizes it.
+            #    Colleague 2026-12-30 confirmed the training code is `rotation += rotation.new_tensor([1.0, 0.0, 0.0, 0.0])`
+            #    (the patch file text showed `=` but the run used `+=`). Out-of-place here (same math).
+            rotation = rotation + rotation.new_tensor([1.0, 0.0, 0.0, 0.0])
             scale = (scale + self.scale_bias).clamp(max=self.scale_max)
             # 2) no opacity_bias; divide by Y00 (0.28209479177387814) so the SH0 evaluation cancels
             #    it and sigmoid receives the raw decoder output.
@@ -101,7 +101,7 @@ def sha(path):
 def patch_file(path):
     s = open(path, encoding="utf-8").read()
     if MARK in s:
-        if ("rotation = rotation.new_zeros(rotation.shape)" not in s
+        if ("rotation = rotation + rotation.new_tensor([1.0, 0.0, 0.0, 0.0])" not in s
                 or "[TwinSplat-B006 98a60ca2] shape already matches" not in s
                 or "def load_state_dict(self, state_dict, strict=True, assign=False):" not in s):
             raise SystemExit(f"❌ {path} 含 B006 标记但内容不完整，请 --force 重建副本")

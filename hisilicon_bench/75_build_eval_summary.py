@@ -49,6 +49,7 @@ MODELS = [
     ("E6-2-A5 30K", "e6_2_a5_30k", "30K", 768, "p8/gpp16", "同上"),
     ("E6-2-A5 40K", "e6_2_a5_40k", "40K", 768, "p8/gpp16", "同上"),
     ("E6-2-A5 60K", "e6_2_a5_60k", "60K", 768, "p8/gpp16", "同上；正式 60K 收尾（134244162）"),
+    ("TwinSplat B006 28K", "twinsplat_b006_28k", "28K", 768, "p8/gpp16", "B005 暖启 28K；rotation += [1,0,0,0]、opacity÷Y00、feature tanh×2（commit 98a60ca + 同事确认 +=）"),
 ]
 ACC = [("E8 26K 新位姿", "e8_768_26k_accpose", "e8_768_26k"),
        ("E8 40K 新位姿", "e8_768_40k_accpose", "e8_768_40k")]
@@ -134,7 +135,8 @@ def main():
         L.append("| ckpt | 一致性 AbsRel↓ | p90↓ | dist cv↓ | 目标视角 PSNR |")
         L.append("|---|---|---|---|---|")
         order = ["B_start", "A1_20000", "A1_40000", "A1_60000", "A2_20000", "A2_40000", "A2_60000",
-                 "B2_60000", "B3_12000", "B4_12000", "A5_20000", "A5_30000", "A5_40000", "A5_60000"]
+                 "B2_60000", "B3_12000", "B4_12000", "A5_20000", "A5_30000", "A5_40000", "A5_60000",
+                 "B006_28000"]
         for lab in order + sorted(k for k in cons if k not in order):
             rows = cons.get(lab, [])
             if not rows:
@@ -145,7 +147,8 @@ def main():
         L.append("| ckpt | depth_z 中位 | depth_z p10 | depth_z p90 | scale 中位 | scale p90 |")
         L.append("|---|---|---|---|---|---|")
         for lab in ("B_start", "A1_20000", "A1_40000", "A1_60000", "A2_20000", "A2_40000", "A2_60000",
-                    "B2_60000", "B3_12000", "B4_12000", "A5_20000", "A5_30000", "A5_40000", "A5_60000"):
+                    "B2_60000", "B3_12000", "B4_12000", "A5_20000", "A5_30000", "A5_40000", "A5_60000",
+                    "B006_28000"):
             p = os.path.join(g, f"diag_{lab}.json")
             if not os.path.isfile(p):
                 continue
