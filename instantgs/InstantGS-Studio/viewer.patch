@@ -1,0 +1,344 @@
+diff --git a/entry/src/main/cpp/gs_ply.h b/entry/src/main/cpp/gs_ply.h
+--- a/entry/src/main/cpp/gs_ply.h
++++ b/entry/src/main/cpp/gs_ply.h
+@@ -135,5 +135,5 @@
+                      std::vector<GaussianSplat> &outSplats,
+                      int maxLoadSplats,
+-                     std::string &err);
++                     std::string &err, std::vector<uint16_t> *studioSh = nullptr);
+ 
+ bool WriteSceneJson(const std::string &sceneDir,
+diff --git a/entry/src/main/cpp/gs_ply.cpp b/entry/src/main/cpp/gs_ply.cpp
+--- a/entry/src/main/cpp/gs_ply.cpp
++++ b/entry/src/main/cpp/gs_ply.cpp
+@@ -511,5 +511,6 @@
+                      std::vector<GaussianSplat> &outSplats,
+                      int maxLoadSplats,
+-                     std::string &err) {
++                     std::string &err, std::vector<uint16_t> *studioSh) {
++    if (studioSh) studioSh->clear();
+     outSplats.clear();
+     FILE *fp = std::fopen(path.c_str(), "rb");
+@@ -673,5 +674,7 @@
+         constexpr size_t kChunk = 16384;
+         std::vector<VertexRow62> batch(std::min(kChunk, reserveCount));
+-        size_t rem = std::min(vertexCount, reserveCount);
++        size_t rem = std::min(vertexCount, reserveCount);
++        if (vertexCount > reserveCount) { std::fclose(fp); err = "Truncated PLY"; return false; }
++        if (studioSh) studioSh->reserve(rem * 48u);
+         while (rem > 0) {
+             size_t cnt = std::min(kChunk, rem);
+@@ -716,5 +719,21 @@
+                 }
+                 if (SplatIsFinite(g)) {
+-                    outSplats.push_back(g);
++                    outSplats.push_back(g);
++                    if (studioSh) {
++                        // Store next to the matching finite row. Do not index
++                        // this vector by the original, unfiltered PLY index.
++                        __fp16 packed[48];
++                        for (int c = 0; c < 3; ++c) {
++                            packed[c * 16] = static_cast<__fp16>(v[6+c]);
++                            for (int k = 0; k < 15; ++k) {
++                                float f = v[9 + 15*c + k];
++                                packed[c*16 + 1+k] = static_cast<__fp16>(
++                                    std::isfinite(f) ? std::clamp(f, -65504.f, 65504.f) : 0.f);
++                            }
++                        }
++                        size_t off = studioSh->size();
++                        studioSh->resize(off + 48u);
++                        std::memcpy(studioSh->data() + off, packed, sizeof(packed));
++                    }
+                 }
+             }
+diff --git a/entry/src/main/cpp/gs_renderer.cpp b/entry/src/main/cpp/gs_renderer.cpp
+--- a/entry/src/main/cpp/gs_renderer.cpp
++++ b/entry/src/main/cpp/gs_renderer.cpp
+@@ -996,6 +996,28 @@
+ 
+     // Deferred SH1 fetch: skipped cleanly for all frustum/subpixel/tail-culled splats
+-    vec3 viewRgb = baseRgb;
+-    if (uUseSh1 != 0) {
++    vec3 viewRgb = baseRgb;
++    if (uUseSh1 == 3) {
++        // INRIA order. Keep all 16 coefficients per channel in half precision,
++        // perform the dot products in highp, then clamp once for display.
++        vec3 d = normalize(diff);
++        float x = d.x, y = d.y, z = d.z;
++        float xx = x*x, yy = y*y, zz = z*z;
++        vec4 b0 = vec4(0.282094792, SH_C1 * vec3(-y,z,-x));
++        vec4 b1 = vec4(1.09254843*x*y, -1.09254843*y*z,
++                       0.315391565*(2.0*zz-xx-yy), -1.09254843*x*z);
++        vec4 b2 = vec4(0.546274215*(xx-yy), -0.59004359*y*(3.0*xx-yy),
++                       2.89061144*x*y*z, -0.45704580*y*(4.0*zz-xx-yy));
++        vec4 b3 = vec4(0.37317633*z*(2.0*zz-3.0*xx-3.0*yy),
++                       -0.45704580*x*(4.0*zz-xx-yy), 1.44530572*z*(xx-yy),
++                       -0.59004359*x*(xx-3.0*yy));
++        ivec2 base = ivec2((idx & 255) * 12, idx >> 8);
++        for (int channel = 0; channel < 3; ++channel) {
++            viewRgb[channel] = 0.5 + dot(b0, texelFetch(uIgsSh, base, 0))
++                + dot(b1, texelFetch(uIgsSh, base + ivec2(1, 0), 0))
++                + dot(b2, texelFetch(uIgsSh, base + ivec2(2, 0), 0))
++                + dot(b3, texelFetch(uIgsSh, base + ivec2(3, 0), 0));
++            base.x += 4;
++        }
++    } else if (uUseSh1 != 0) {
+         uvec4 g2 = FetchSh1(idx);
+         vec3 shR = UnpackSnorm4x8Compat(g2.x).xyz * uSh1Scale;
+@@ -1044,5 +1066,6 @@
+ uniform int uRenderMode;
+ uniform int uUseSh1;
+-uniform float uSh1Scale;
++uniform float uSh1Scale;
++uniform highp sampler2D uIgsSh;
+ uniform int uNumSplats;
+ uniform int uWriteVisBits;
+@@ -1140,5 +1163,6 @@
+ uniform int uRenderMode;
+ uniform int uUseSh1;
+-uniform float uSh1Scale;
++uniform float uSh1Scale;
++uniform highp sampler2D uIgsSh;
+ uniform int uNumSplats;
+ uniform int uWriteVisBits;
+@@ -1399,5 +1423,6 @@
+ uniform int uRenderMode;
+ uniform int uUseSh1;
+-uniform float uSh1Scale;
++uniform float uSh1Scale;
++uniform highp sampler2D uIgsSh;
+ uniform int uNumSplats;
+ uniform uint uVisWordCount;
+@@ -1486,5 +1511,6 @@
+ uniform int uRenderMode;
+ uniform int uUseSh1;
+-uniform float uSh1Scale;
++uniform float uSh1Scale;
++uniform highp sampler2D uIgsSh;
+ uniform int uNumSplats;
+ uniform uint uVisWordCount;
+@@ -1728,5 +1754,6 @@
+ uniform int uRenderMode;
+ uniform int uUseSh1;
+-uniform float uSh1Scale;
++uniform float uSh1Scale;
++uniform highp sampler2D uIgsSh;
+ 
+ flat out mediump vec4 vColorOp;
+@@ -2322,5 +2349,6 @@
+     std::shared_ptr<NoInitVec<uint32_t>> texGeo0;  // x, y, z, half2(opacity, sx)
+     NoInitVec<uint32_t> texGeo1;  // half2(sy, sz), half2(r, g), half2(b, qx), half2(qy, qz)
+-    NoInitVec<uint32_t> texSh1;   // snorm4x8(shR), snorm4x8(shG), snorm4x8(shB), 0
++    NoInitVec<uint32_t> texSh1;   // snorm4x8(shR), snorm4x8(shG), snorm4x8(shB), 0
++    std::vector<uint16_t> studioSh; // 12 RGBA16F texels per packed splat
+ 
+     ~SceneGpuData() {
+@@ -2687,5 +2715,8 @@
+ 
+     // Stats (atomic / protected read)
+-    std::atomic<int> statsRawSplats{0};
++    std::atomic<int> statsRawSplats{0};
++    std::atomic<uint64_t> studioDrawn{0};
++    std::atomic<int> studioDegree{-1};
++    std::atomic<int64_t> studioSwapMs{0};
+     std::atomic<int> statsNumSplats{0};
+     std::atomic<int> statsVisibleSplats{0};
+@@ -2744,6 +2775,7 @@
+                                         float &outPpNdcY) {
+         if (c.hasExactIntrinsics && vpW > 0 && vpH > 0) {
+-            const float kScale = std::min(static_cast<float>(vpW) / c.kRefW,
+-                                          static_cast<float>(vpH) / c.kRefH);
++            // Crop to fill a portrait window without projecting unknown borders.
++            const float kScale = std::max(static_cast<float>(vpW) / c.kRefW,
++                                          static_cast<float>(vpH) / c.kRefH);
+             outFx = c.kFx * kScale;
+             outFy = c.kFy * kScale;
+@@ -2754,5 +2786,5 @@
+         } else {
+             const float fovRad = c.fovDeg * 3.14159265f / 180.0f;
+-            const float refDim = static_cast<float>(std::min(std::max(1, vpW), std::max(1, vpH)));
++            const float refDim = static_cast<float>(std::max(std::max(1, vpW), std::max(1, vpH)));
+             outFy = 0.5f * refDim / std::tan(0.5f * fovRad);
+             outFx = outFy;
+@@ -3587,5 +3619,6 @@
+     int softZW = 0, softZH = 0;
+ 
+-    GLuint texSrc[3]{};
++    GLuint texSrc[3]{};
++    GLuint texStudioSh = 0;
+     glGenTextures(3, texSrc);
+     auto setupIntTex = [](GLuint tex) {
+@@ -3783,5 +3816,14 @@
+     }
+ 
+-    struct PullPushLocs {
++    // A floating-point sampler must not alias the integer geometry
++    // samplers, even on a warm-up draw with view-dependent colour disabled.
++    for (GLuint prog : {progDirect, progComp, progCompOrdered, progCompSsboSrc, progCompOrderedSsboSrc}) {
++        if (!prog) continue;
++        glUseProgram(prog);
++        glUniform1i(glGetUniformLocation(prog, "uIgsSh"), 7);
++    }
++    glUseProgram(0);
++
++    struct PullPushLocs {
+         GLint pullSrc = -1, pullSrcSize = -1;
+         GLint pushFine = -1, pushCoarse = -1, pushCoarseSize = -1, pushMinCoarseA = -1, pushIsFinal = -1, pushVpOrigin = -1;
+@@ -3885,5 +3927,7 @@
+     bool hasSubmittedSort = false;
+     uint64_t lastSortGeomGen = 0;
+-    uint64_t uploadedGeomGen = 0;
++    uint64_t uploadedGeomGen = 0;
++    uint64_t studioFrameGeom = 0;
++    int studioFrameDegree = -1;
+     int uploadedTexHeight = 0;
+     int lastSortBudget = 0;
+@@ -4495,5 +4539,5 @@
+             (!g_viewer.gpuData || g_viewer.gpuData->numSplats == 0) &&
+             !g_viewer.pendingPrewarm) {
+-            constexpr size_t kAutoReconPrewarmSplats = 3320000u;
++            constexpr size_t kAutoReconPrewarmSplats = 120000u;
+             g_viewer.prewarmExpectedSplats = kAutoReconPrewarmSplats;
+             g_viewer.pendingPrewarm = true;
+@@ -5316,5 +5360,24 @@
+             }
+ 
+-            gpuNumSplats = curScene->numSplats;
++            if (texStudioSh) { glDeleteTextures(1, &texStudioSh); texStudioSh = 0; }
++            if (!curScene->studioSh.empty()) {
++                glActiveTexture(GL_TEXTURE7);
++                glGenTextures(1, &texStudioSh);
++                glBindTexture(GL_TEXTURE_2D, texStudioSh);
++                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, 3072, (curScene->numSplats + 255) / 256,
++                             0, GL_RGBA, GL_HALF_FLOAT, curScene->studioSh.data());
++                GLenum shError = glGetError();
++                if (shError != GL_NO_ERROR) {
++                    OH_LOG_WARN(LOG_APP, "Studio SH3 texture error %{public}u", shError);
++                    glDeleteTextures(1, &texStudioSh);
++                    texStudioSh = 0;
++                }
++                glActiveTexture(GL_TEXTURE0);
++            }
++            gpuNumSplats = curScene->numSplats;
+             uploadedGeomGen = curScene->geometryGen;
+             uploadedTexHeight = curScene->texHeight;
+@@ -5790,6 +5853,8 @@
+                 const float effFy = (vpH > 0) ? (fy * static_cast<float>(effH) / static_cast<float>(vpH)) : fy;
+ 
+-                const int useSh1 = (curScene && curScene->hasSh1 &&
+-                                    (effRenderMode == 0 || effRenderMode == 2)) ? 1 : 0;
++                const int useSh1 = texStudioSh && curScene && effRenderMode == 0 &&
++                    curScene->geometryGen == uploadedGeomGen && !curScene->studioSh.empty() ? 3 :
++                    (curScene && curScene->hasSh1 &&
++                                    (effRenderMode == 0 || effRenderMode == 2)) ? 1 : 0;
+                 const float sh1Scale = curScene ? curScene->sh1Scale : 1.0f;
+                 // Cull faint tails before rasterization. Projection and vertex exponent must use the same cutoff.
+@@ -6419,5 +6484,9 @@
+                     }
+                     drawMs = NowMs() - td0;
+-                    g_viewer.statsDrawSplats.store(vboDrawCount);
++                    g_viewer.statsDrawSplats.store(vboDrawCount);
++                    if (vboDrawCount > 0) {
++                        studioFrameDegree = useSh1;
++                        studioFrameGeom = uploadedGeomGen;
++                    }
+                     g_viewer.statsEffW.store(effW);
+                     g_viewer.statsEffH.store(effH);
+@@ -6466,6 +6535,16 @@
+             }
+ 
+-            eglSwapBuffers(eglDisplay, eglSurface);
+-            GLenum err = glGetError();
++            const EGLBoolean presented = eglSwapBuffers(eglDisplay, eglSurface);
++            GLenum err = glGetError();
++            // A draw may target an offscreen FBO. Wait for successful buffer
++            // submission before recording the first visible scene generation.
++            if (presented && err == GL_NO_ERROR && studioFrameGeom &&
++                studioFrameGeom != g_viewer.studioDrawn.load()) {
++                const auto utc = std::chrono::system_clock::now().time_since_epoch();
++                g_viewer.studioSwapMs.store(std::chrono::duration_cast<std::chrono::milliseconds>(utc).count());
++                g_viewer.studioDegree.store(studioFrameDegree);
++                g_viewer.studioDrawn.store(studioFrameGeom);
++            }
++            studioFrameGeom = 0;
+             if (err != GL_NO_ERROR) {
+                 g_viewer.statsGlError.store(static_cast<int>(err));
+@@ -6510,5 +6589,6 @@
+     destroyPullPush();
+     if (texProj) glDeleteTextures(1, &texProj);
+-    glDeleteTextures(3, texSrc);
++    glDeleteTextures(3, texSrc);
++    if (texStudioSh) glDeleteTextures(1, &texStudioSh);
+     if (ssboSrc[0] || ssboSrc[1] || ssboSrc[2]) glDeleteBuffers(3, ssboSrc);
+     glDeleteBuffers(2, vboOrder);
+@@ -8895,12 +8975,26 @@
+         LoadCamerasJson(ctx->camerasPath, cams);
+     } else {
+-        std::vector<GaussianSplat> splats;
+-        std::string err;
+-        if (!LoadGaussianPly(ctx->plyPath, splats, 0, err)) {
+-            ctx->resultJson = "{\"ok\":false,\"error\":\"" + JsonEscape(err) + "\"}";
+-            return;
+-        }
+-        LoadCamerasJson(ctx->camerasPath, cams);
+-        PackSplatsToSceneGpuData(splats, ctx->maxSplats, false, true, impMode, &cams, scene, bMin, bMax, cent);
++        std::vector<GaussianSplat> splats;
++        std::string err;
++        std::vector<uint16_t> studioSh;
++        if (!LoadGaussianPly(ctx->plyPath, splats, 0, err, &studioSh)) {
++            ctx->resultJson = "{\"ok\":false,\"error\":\"" + JsonEscape(err) + "\"}";
++            return;
++        }
++        LoadCamerasJson(ctx->camerasPath, cams);
++        PackSplatsToSceneGpuData(splats, ctx->maxSplats, false, true, impMode, &cams, scene, bMin, bMax, cent);
++        if (scene && scene->numSplats > 0 && scene->numSplats <= 120000 &&
++            studioSh.size() == splats.size() * 48u) {
++            // PackSplatsToSceneGpuData may filter and sort the input by Morton
++            // code. The same permutation must be applied to all SH channels.
++            const size_t n = static_cast<size_t>(scene->numSplats);
++            scene->studioSh.resize(((n + 255u) & ~size_t(255u)) * 48u);
++            for (size_t i = 0; i < n; ++i) {
++                const size_t src = scene->srcOrder ? (*scene->srcOrder)[i] : i;
++                if (src >= splats.size()) { scene->studioSh.clear(); break; }
++                std::memcpy(scene->studioSh.data() + 48u*i, studioSh.data() + 48u*src,
++                            48u * sizeof(uint16_t));
++            }
++        }
+         std::vector<GaussianSplat>().swap(splats);
+     }
+@@ -8908,5 +9002,11 @@
+     const int rawN = scene ? scene->rawSplats : 0;
+     const int activeN = scene ? scene->numSplats : 0;
+-    const size_t numCams = cams.size();
++    const size_t numCams = cams.size();
++    if (!activeN || !numCams) {
++        ctx->resultJson = R"({"ok":false,"error":"高斯模型或相机列表为空"})";
++        return;
++    }
++    const uint64_t sceneId = scene->geometryGen;
++    const int home = ViewerEngine::SelectCenterCameraIndex(cams);
+     // Read the preset even on .lgsc cache hits. Other engines can have the same image size.
+     const auto dirEnd = ctx->plyPath.find_last_of('/');
+@@ -8975,5 +9075,7 @@
+        << "\"activeSplats\":" << activeN << ","
+        << "\"numCameras\":" << numCams << ","
+-       << "\"loadMs\":" << loadMs << ","
++       << "\"loadMs\":" << loadMs << ","
++       << "\"geometry\":" << sceneId << ","
++       << "\"home\":" << home << ","
+        << "\"boundsMin\":[" << bMin.x << "," << bMin.y << "," << bMin.z << "],"
+        << "\"boundsMax\":[" << bMax.x << "," << bMax.y << "," << bMax.z << "]"
+@@ -10185,5 +10287,8 @@
+     std::ostringstream js;
+     js << "{"
+-       << "\"loaded\":" << (nSplats > 0 ? "true" : "false") << ","
++       << "\"loaded\":" << (nSplats > 0 ? "true" : "false") << ","
++       << "\"geometry\":" << g_viewer.studioDrawn.load() << ","
++       << "\"firstSwapMs\":" << g_viewer.studioSwapMs.load() << ","
++       << "\"shDegree\":" << g_viewer.studioDegree.load() << ","
+        << "\"rawSplats\":" << rawSplats << ","
+        << "\"numSplats\":" << nSplats << ","
