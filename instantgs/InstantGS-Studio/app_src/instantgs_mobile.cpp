@@ -1957,6 +1957,7 @@ void Execute(void *,void *ptr) {
     if((tracks && mixed) || gridK<0 || (gridK && tracks) ||
        ((tracks || mixed || hull || gridK) && (dense || !wide)))
         return fail("Choose WIDE with TRACKS or MIX / GRID, without DENSE");
+    if(gridK) seedBudget=gridK*1000;
     if (j.name.find("_START18")!=std::string::npos) seedBudget=18000;
     if (j.name.find("_START9")!=std::string::npos) seedBudget=9000;
     if (seedBudget<36000 && (!slim || dense)) return fail("Reduced seed budgets require SLIM and no DENSE");
