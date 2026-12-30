@@ -1715,6 +1715,71 @@ struct Trainer {
 bool ScoreHeldOut(Trainer &model, const std::string &path, std::string &metrics);
 #endif
 
+// Reuse the two per-view MSEs returned at segment completion. A change of
+// resolution changes the noise floor, so comparisons never cross a level.
+struct ViewProgress {
+    struct Camera {
+        double db=0, gain=0;
+        int visits=0, extra=0, last=-1;
+    };
+    std::vector<Camera> level;
+    std::vector<int> visits, full;
+    int swaps=0;
+    explicit ViewProgress(int n):level(n),visits(n),full(n) {}
+    void reset() { std::fill(level.begin(),level.end(),Camera{}); }
+    void observe(int i, int k, double mse, bool high) {
+        auto &v=level[i];
+        const double q=-10.*std::log10(std::max(1e-12,mse));
+        if(v.visits) {
+            v.gain=.65*v.gain+.35*(q-v.db);
+            v.db+=.5*(q-v.db);
+        } else v.db=q;
+        ++v.visits; v.last=k;
+        ++visits[i];
+        if(high) ++full[i];
+    }
+    void assign(int &a, int &b, int k) {
+        const int n=int(level.size());
+        // The original plan shuffles every floor(n/2) pairs. Protect an
+        // entire sweep out of two. Only move a well-covered, easy slot.
+        if(n<4 || (k/(n/2))%2==0 || k%2) return;
+        double mean=0;
+        for(const auto &v:level) {
+            if(v.visits<2) return;
+            mean+=v.db/n;
+        }
+        auto priority=[&](int i) {
+            const auto &v=level[i];
+            return std::clamp((mean-v.db)*.2,-1.,1.)+
+                   std::clamp(v.gain*2.,-.5,.8)-.45*v.extra;
+        };
+        int &donor=priority(a)<priority(b)?a:b;
+        if(level[donor].extra<=-2 || priority(donor)>0.) return;
+        int best=-1;
+        double target=priority(donor)+.45;
+        for(int i=0;i<n;++i) {
+            if(i==a || i==b || level[i].extra>=3 || k-level[i].last<4) continue;
+            double p=priority(i);
+            if(p>target) {target=p; best=i;}
+        }
+        if(best<0) return;
+        --level[donor].extra;
+        ++level[best].extra;
+        donor=best;
+        ++swaps;
+    }
+    std::string report() const {
+        std::ostringstream s;
+        s<<",\"viewReassignments\":"<<swaps;
+        for(auto *counts:{&visits,&full}) {
+            s<<(counts==&visits?",\"viewVisits\":[":",\"fullVisits\":[");
+            for(size_t i=0;i<counts->size();++i)s<<(i?",":"")<<(*counts)[i];
+            s<<"]";
+        }
+        return s.str();
+    }
+};
+
 int ParsePairSteps(const std::string &name) {
     constexpr int kDefaultPairSteps=1000;
     const auto pos=name.find("QP");
@@ -2201,6 +2266,11 @@ void Execute(void *,void *ptr) {
     }
     // For a timed run we cannot predict the last visit. Overwrite its small
     // summary on each full-resolution visit, retaining only completed calls.
+    const bool adaptiveViews=j.name.find("_AVIEW")!=std::string::npos;
+    const bool feedback=adaptiveViews;
+    if(feedback && (!gpuDensity || solo || timed || !late || phased || crop || !imQuality || pairSteps<8*n))
+        return fail("Adaptive training requires full-frame LATE IM01 GPU pairs and at least 8 steps per camera");
+    ViewProgress progress(n);
     std::vector<int> lastVisit(n,-1);
     if(imQuality) {
         if(!vkShape || crop || phased) return fail("IM01 needs full-frame Vulkan");
@@ -2486,8 +2556,12 @@ void Execute(void *,void *ptr) {
             vkSegUploadMs+=MonoNowMs()-tPack;
             std::vector<IgsVkTrainer::StepDesc> seg;
             seg.reserve(segEnd-step+1);
+            if(feedback && (step==quarterSteps || step==lowSteps)) progress.reset();
             for (int k=step;k<=segEnd;++k) {
                 IgsVkTrainer::StepDesc d;
+                // Freeze the last complete sweep, including every IM01 readback.
+                if(adaptiveViews && k>=quarterSteps && k<pairSteps-n && k<lastVisit[plan[k].ia] && k<lastVisit[plan[k].ib])
+                    progress.assign(plan[k].ia,plan[k].ib,k);
                 d.viewA=uint32_t(plan[k].ia); d.viewB=uint32_t(plan[k].ib);
                 d.token=uint32_t(k+1);
                 if(imAxes || (imFree && depthViews>=3)) {
@@ -2595,6 +2669,10 @@ void Execute(void *,void *ptr) {
                     double pairMse=solo?vmse[j]:0.5*(vmse[size_t(2*j)]+vmse[size_t(2*j+1)]);
                     if (!std::isfinite(pairMse)) return fail("优化数值异常");
                     bool high=k>=lowSteps;
+                    if(feedback) {
+                        progress.observe(plan[k].ia,k,vmse[2*j],high);
+                        progress.observe(plan[k].ib,k,vmse[2*j+1],high);
+                    }
                     if (high) { if (firstFullMse==0) firstFullMse=pairMse; lastFullMse=pairMse; }
                 }
                 int sn=segEnd+1;
@@ -3032,6 +3110,7 @@ void Execute(void *,void *ptr) {
      <<",\"densityReplaced\":"<<model.densityReplaced<<",\"vkSteps\":"<<vkSteps
      <<",\"vkEllipsoids\":"<<(vkShape?"true":"false")
      <<",\"vkCull\":"<<(cullVk?"true":"false")<<",\"vkScatter\":"<<(fastVk && !portableBackward && !pipelineBackward?"true":"false")
+     <<(feedback?progress.report():"")
      <<",\"lowSteps\":"<<std::min(lowSteps,step)
      <<",\"quarterSteps\":"<<std::min(quarterSteps,step)<<",\"seedScale\":"<<(fine?.57f:1.f)
      <<",\"shStart\":"<<shStart<<",\"shDegree\":"<<model.degree<<",\"pairViews\":"<<(solo?"false":"true")<<",\"densityControl\":"<<(fixedPool?"false":"true")
