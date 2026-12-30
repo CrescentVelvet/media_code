@@ -121,8 +121,17 @@ def masks(scene, obj, src, index, size, erode=2):
     return torch.from_numpy(bits), present
 
 
-def select(scene, obj, src, candidates, seed, scan_span=(20, 40)):
+def select(scene, obj, src, candidates, seed, scan_span=(20, 40), exclusions=None):
     frames = obj["frames"]
+    rejected = (exclusions or {}).get(os.path.abspath(str(scene)), {})
+    if rejected and (src != "hypersim" or not isinstance(rejected, dict)
+                     or any(reason != "empty_depth" or not i.isdecimal() or str(int(i)) != i
+                            or int(i) >= len(frames) for i, reason in rejected.items())):
+        raise ValueError(f"invalid excluded_frames for {scene}: {rejected}")
+
+    def usable(i):
+        return str(i) not in rejected and (src == "dl3dv" or frames[i].get("depth_path"))
+
     rng = np.random.default_rng(seed)
     mode = str(obj.get("frame_window_mode", "video")).lower()
     if src == "scannetpp":
@@ -140,14 +149,14 @@ def select(scene, obj, src, candidates, seed, scan_span=(20, 40)):
         # uniform linspace over the full pool would always pick the same 10
         # context frames. Draw 10 context + 5 novel frames by seeded sampling
         # without replacement from the full pool (P1-E).
-        good = [i for i in range(len(frames)) if src == "dl3dv" or frames[i].get("depth_path")]
+        good = [i for i in range(len(frames)) if usable(i)]
         if len(good) < 15:
             raise ValueError(f"unordered scene candidates {len(good)} < 15")
         perm = rng.permutation(len(good))
         c = sorted(int(good[perm[k]]) for k in range(10))
         n = sorted(int(good[perm[k]]) for k in range(10, 15))
     elif mode == "video":
-        good = [i for i in candidates if src == "dl3dv" or frames[i].get("depth_path")]
+        good = [i for i in candidates if usable(i)]
         c, n = choose_context_novel_indices(good, 10, 5, "uniform", rng)
     else:
         raise ValueError(f"unknown frame_window_mode {mode}")

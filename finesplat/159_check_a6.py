@@ -1052,7 +1052,8 @@ def test_repo_patch() -> dict[str, Any]:
 
 SNAPSHOT_FILES = [
     "156_register_a6_model", "157_prepare_a6_data", "158_patch_a6_repo", "159_check_a6",
-    "160_eval_a6", "161_calibrate_a6", "a6_data", "a6_step_sampler", "a6_runtime",
+    "160_eval_a6", "161_calibrate_a6", "162_prepare_a6_hs_masks", "159b_check_a6_data_eval",
+    "a6_data", "a6_step_sampler", "a6_runtime",
     "13_exp448_train", "13b_build_run_yaml", "11_known_camera_two_expert",
     "12_register_known_camera_model", "12b_register_cascade_model", "12c_register_alpha_bg_model",
     "12d_register_depth_supervision_model", "143_a4_geometry_core", "144_train_a4",
@@ -1075,7 +1076,7 @@ def test_snapshot_imports() -> dict[str, Any]:
         shutil.copyfile(HERE / "configs/stage1/exp768_p8_gpp16_e6_2_a6.yaml", snap / "a6_base.yaml")
         env = dict(os.environ, PYTHONPATH=str(snap), PYTHONDONTWRITEBYTECODE="1")
         entries = ["156_register_a6_model.py", "157_prepare_a6_data.py", "158_patch_a6_repo.py",
-                   "159_check_a6.py", "160_eval_a6.py", "161_calibrate_a6.py"]
+                   "159_check_a6.py", "160_eval_a6.py", "161_calibrate_a6.py", "162_prepare_a6_hs_masks.py"]
         ok = {}
         for e in entries:
             r = subprocess.run([sys.executable, str(snap / e), "--help"], cwd=snap, env=env,
@@ -1386,7 +1387,27 @@ def test_real_dataloader() -> dict[str, Any]:
                                                     start_step=7).iter_records() if r["rank"] == 5]
         assert [(r["scene_idx"], r["sample_seed"]) for r in resumed] == \
                [(r["scene_idx"], r["sample_seed"]) for r in full[7:]]
-        return {"loader_batches": 20, "per_source": seen, "workers_2": True,
+        # The first frame of each 25-frame fixture is normally selected. Check the
+        # manifest excludes it before any load, including calibration and retries.
+        man = json.loads(Path(fx["manifest"]).read_text())
+        hs = man["source_scene_lists"]["hypersim"]
+        man["excluded_frames"] = {p: {"0": "empty_depth"} for p in hs}
+        for p in hs:
+            np.save(Path(p).parent / "depth_000.npy", np.full((64,64), np.nan, np.float32))
+        Path(fx["manifest"]).write_text(json.dumps(man))
+        ds = DynamicInputDataset(cfg)
+        b13 = _load("_a6_real_13b", HERE / "13b_build_run_yaml.py")
+        for retry in (False, True):
+            origin = hs[0]
+            if retry:
+                (Path(origin).parent / "depth_001.npy").unlink()
+            row = ds[(ds.data_path.index(origin), 0, 777)]
+            assert len(json.loads(row["retries"])) == (2 if retry else 0)
+            c, nv = b13._replay_calibration_indices(row["scene_path"], "hypersim",
+                                                     int(row["sample_seed"]), cfg, _a6_data(), man)
+            assert tuple(row["target_indices"].shape) == (15, 1)
+            assert c[0] == 1 and 0 not in c + nv and row["target_indices"][:, 0].tolist() == c + nv
+        return {"loader_batches": 20, "per_source": seen, "excluded_frame_retry_replay": True, "workers_2": True,
                 "ddp8_slots": 160, "ddp8_counts": cnt, "resume_tail_equal": True}
     finally:
         shutil.rmtree(root, ignore_errors=True)

@@ -111,11 +111,12 @@ def _expected_calibration_retry_path(planned: str, pool: list[str], pseed: int,
 
 
 def _replay_calibration_indices(scene_path: str, src: str, sample_seed: int,
-                                cfg, data_mod) -> tuple[list[int], list[int]]:
+                                cfg, data_mod, manifest=None) -> tuple[list[int], list[int]]:
     """Replay the exact C10/N5 indices using the snapshot's a6_data.select."""
     import json
     import numpy as np
-    obj = json.loads(open(scene_path, encoding="utf-8").read())
+    with open(scene_path, encoding="utf-8") as fp:
+        obj = json.load(fp)
     frames = obj.get("frames") or []
     if not isinstance(frames, list) or not frames:
         raise ValueError("scene frames empty")
@@ -139,7 +140,7 @@ def _replay_calibration_indices(scene_path: str, src: str, sample_seed: int,
         candidates = list(range(start, start + fd + 1))
     c, nv, _paths = data_mod.select(
         scene_path, obj, src, candidates, int(sample_seed),
-        cfg.data.get("a6_scannetpp_span", (20, 40)))
+        cfg.data.get("a6_scannetpp_span", (20, 40)), (manifest or {}).get("excluded_frames", {}))
     return [int(x) for x in c], [int(x) for x in nv]
 
 
@@ -299,7 +300,7 @@ def _validate_calibration_plan(obj: dict, manifest_path: str, data_list: str,
                 raise SystemExit(f"❌ 标定窗口 {wi} 帧号越界 max={max(tgs)} frames={len(frames)}")
         try:
             rc, rn = _replay_calibration_indices(rec["actual_scene"], src,
-                                                 int(rec["sample_seed"]), cfg, data_mod)
+                                                 int(rec["sample_seed"]), cfg, data_mod, manifest_obj)
         except Exception as exc:
             raise SystemExit(f"❌ 标定窗口 {wi} 真实帧重放失败: {type(exc).__name__}: {exc}")
         if rc != list(ins) or (list(rc) + list(rn)) != list(tgs):

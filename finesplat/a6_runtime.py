@@ -43,7 +43,7 @@ VGG_BYTES = 534904783
 CODE_FILES = (
     "a6_data.py", "a6_step_sampler.py", "a6_runtime.py",
     "156_register_a6_model.py", "157_prepare_a6_data.py", "158_patch_a6_repo.py",
-    "159_check_a6.py", "160_eval_a6.py", "161_calibrate_a6.py",
+    "159_check_a6.py", "160_eval_a6.py", "161_calibrate_a6.py", "162_prepare_a6_hs_masks.py",
     "13_exp448_train.py", "13b_build_run_yaml.py",
     "147_register_a5_model.py", "143_a4_geometry_core.py", "144_train_a4.py",
     "145_eval_a4.py", "11_known_camera_two_expert.py", "12_register_known_camera_model.py",

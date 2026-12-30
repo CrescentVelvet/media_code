@@ -31,7 +31,7 @@ def require(ok, detail):
 def audit(path, obj, src, n, stats):
     frames = obj["frames"]
     scan = src == "scannetpp"
-    valid = []
+    valid, excluded = [], {}
     for i, f in enumerate(frames):
         rgb = path.parent / f["file_path"]
         require(rgb.is_file(), f"missing RGB {rgb}")
@@ -43,12 +43,26 @@ def audit(path, obj, src, n, stats):
             require((f["w"], f["h"]) == (1024, 768), f"unexpected ScanNet++ size {path}")
         if src != "dl3dv":
             if not f.get("depth_path"):
+                require(src != "hypersim", f"missing depth path {path} frame {i}")
                 stats["missing_depth_frames"] += 1
                 continue
             dp = path.parent / f["depth_path"]
             require(dp.is_file(), f"missing depth {dp}")
+            if src == "hypersim":
+                # A valid path can point to an entirely unobserved raw frame.
+                # Check even the frames outside the RGB audit sample.
+                depth = np.load(dp, allow_pickle=False)
+                require(depth.shape == (f["h"], f["w"]), f"HS depth shape mismatch {dp}")
+                stats["depth_checked_frames"] += 1
+                if not (np.isfinite(depth) & (depth > 0)).any():
+                    excluded[str(i)] = "empty_depth"
+                    stats["empty_depth_frames"] += 1
+                    continue
         valid.append(i)
     require(len(valid) >= 15, f"no 10+5 {path}")
+    if excluded:
+        require(any(r-l <= 75 for l, r in zip(valid, valid[14:])), f"no HS 10+5 window {path}")
+        print(f"⚠️ {path}: excluded original indices {excluded}", flush=True)
     if scan:
         # Candidate bounds refer to converted frame numbers, not compacted valid ranks.
         spans = [(l, r) for j, l in enumerate(valid) for r in valid[j+14:j+41] if 20 <= r-l <= 40]
@@ -84,6 +98,7 @@ def audit(path, obj, src, n, stats):
                     stats[name+"_annotated"] += 1
                     stats[name+"_nonempty"] += int(count > 0)
                     stats[name+"_pixels"] += count
+    return excluded
 
 
 def prepare(a, counts=None, wild_counts=None, wild_val_per_cat=None):
@@ -112,7 +127,7 @@ def prepare(a, counts=None, wild_counts=None, wild_val_per_cat=None):
         p = wild.cat_split_file(str(a.wild_raw_root), cat)
         hashes[p] = hashlib.sha256(Path(p).read_bytes()).hexdigest()
     pools, validations, identities, categories = {}, {}, {}, defaultdict(list)
-    split_scene_lists = {}
+    split_scene_lists, excluded_frames = {}, {}
     seen, ids, roles = {}, {}, {}
     stats = defaultdict(Counter)
     for src in SOURCE_NAMES:
@@ -172,7 +187,10 @@ def prepare(a, counts=None, wild_counts=None, wild_val_per_cat=None):
                     if split == "train":
                         categories[cat].append(str(path))
                 if split != "test":
-                    audit(path, obj, src, a.audit_frames, stats[key])
+                    excluded = audit(path, obj, src, a.audit_frames, stats[key])
+                    if excluded:
+                        require(split == "train", f"invalid validation frames {path}: {excluded}")
+                        excluded_frames[str(path)] = excluded
                 elif src == "scannetpp":
                     require(not any(f.get("depth_path") for f in obj["frames"]), f"unexpected test depth {path}")
                 out.append(str(path))
@@ -206,6 +224,7 @@ def prepare(a, counts=None, wild_counts=None, wild_val_per_cat=None):
     _no_overlap("wildrgbd_train", "wildrgbd_val")
     _no_overlap("hypersim_train", "hypersim_val")
     result = dict(format="E6-2-A6-manifest-v2", status="ok", target_weights=DEFAULT_WEIGHTS,
+                  excluded_frames=excluded_frames,
                   excluded_scene_lists=excluded_scene_lists,
                   source_scene_lists=pools, wildrgbd_categories=categories, ue_identity=identities,
                   validations=validations, wildrgbd_expanded="not_enabled", audit=stats,

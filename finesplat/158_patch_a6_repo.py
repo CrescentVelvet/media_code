@@ -169,6 +169,9 @@ def dynamic(s: str) -> str:
             with open(config.data.a6_manifest, encoding="utf8") as fp:
                 manifest = json.load(fp)
             self.a6_scene_meta = {}
+            self.a6_excluded_frames = manifest.get("excluded_frames", {})
+            if not set(self.a6_excluded_frames).issubset(manifest["source_scene_lists"].get("hypersim", [])):
+                raise ValueError("A6 excluded_frames contains unknown or non-HS scene")
             for src, paths in manifest["source_scene_lists"].items():
                 if src not in SOURCE_NAMES:
                     raise ValueError(f"A6 manifest unknown source {src}")
@@ -201,7 +204,7 @@ def dynamic(s: str) -> str:
             input_frame_idx, novel, paths = select(
                 scene_path, data_json, src, candidate_indices,
                 getattr(self, "_a6_sample_seed", 0),
-                self.config.data.a6_scannetpp_span)
+                self.config.data.a6_scannetpp_span, self.a6_excluded_frames)
             target_frame_idx = input_frame_idx + novel
         else:
 ''')

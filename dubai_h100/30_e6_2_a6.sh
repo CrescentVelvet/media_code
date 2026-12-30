@@ -163,7 +163,7 @@ export A6_OUT
 SNAP="$A6_OUT/snapshot"
 snapshot_scripts "$SNAP" "$SCRIPT_DIR/30_e6_2_a6.sh" || die "脚本快照失败"
 SNAP_PY=(156_register_a6_model 157_prepare_a6_data 158_patch_a6_repo 159_check_a6 160_eval_a6
-         161_calibrate_a6 a6_data a6_step_sampler a6_runtime
+         161_calibrate_a6 162_prepare_a6_hs_masks 159b_check_a6_data_eval a6_data a6_step_sampler a6_runtime
          13_exp448_train 13b_build_run_yaml 11_known_camera_two_expert 12_register_known_camera_model
          12b_register_cascade_model 12c_register_alpha_bg_model 12d_register_depth_supervision_model
          143_a4_geometry_core 144_train_a4 145_eval_a4 146_prepare_a4_data 23j_prepare_wildrgbd 23g_prepare_blendedmvs

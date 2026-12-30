@@ -2,7 +2,7 @@
 
 **2026-12-30 · E6-2-A6（简称 A6）定为七源联合精修，首轮只跑一组。** 从选定的 A5 EMA 暖启动，不改网络结构和部署路径。目标是保留墙地几何，改善人物镜框、手指、表盘和轻微透明。原六项改动继续合并，数据配方加入 ScanNet++，WildRGB-D 暂用现有三类。
 
-**2026-12-30 [H100 启动复核](#a6-h100-review) · 暂缓训练。** 第四轮修复后本地 35/35 通过，H100 的 gsplat 和 VGG 探针通过。七源审计在 HS 空深度帧停止，墙地掩码未接入，UE 开发集仅配对 1/9，HS 和 ScanNet++ 评测有维度错误。未锁定 A5 起点和四系数。
+**2026-12-30 [启动问题修复](#a6-launch-fix) · 暂缓训练。** 四项代码修复已有本地回归。H100 只读检查发现固定 HS 目标窗中 71/75 例同时有墙、地有效 GT。仍需核实 4 例缺标，重跑七源审计和选档评测。未锁定 A5 起点和四系数。
 
 [第四轮证据](#a6-review4) · [P0](#a6-p0-round4) · [P1](#a6-p1-round4) · **[给下一会话的指令](#a6-handoff)** · 历史见[第三轮审查](#a6-review3)和[修复记录](#a6-repair-round3)。
 
@@ -759,3 +759,52 @@ bash dubai_h100/30_e6_2_a6.sh
 2. 核实 HS 官方语义映射与配准，导出独立的逐场景墙地掩码，绑定场景、区域、原图帧及语义，重跑 75 例审计。修正两域 batch 维，覆盖输入距离、覆盖率、Chamfer、可见性和墙地贡献的真实逐场景路径，再验 50×2 个 ScanNet++ 单元。
 3. UE 在评测模型前按 GT 锁窗。诊断沿用原窗口生成器，每例试 `10777 + 场景序号 + 100 × 重试序号`，上限 128，原先按方向直接取两目标仅 4/9 找到有效窗。先以腐蚀脸区和有效深度的交集筛选独立内插候选，再取其中正向和斜向两帧，9/9 有候选，最多重试 7 次。详见 `ue_gt_window_diagnostic.json`、`ue_gt_feasibility_only.json`。这只验证候选可行性，需冻结窗口、报告拒绝记录、重跑两档严格评测。保留至少三个可靠输入视角和两个可靠目标要求。
 4. 按 §3 补齐开发证据后选档。真实 0 步对拍、32 窗标定、3K 梯度、200 步预检与 5K→20K 训练均未执行。后续沿用 §13.1 顺序。
+
+<a id="a6-launch-fix"></a>
+## 16. 启动问题修复与数据复核（2026-12-30）
+
+以 §15 和 `f67908c1` 为基线。保留七源配方、C10/N5、原网络、单组 20K 和 5K 决策点。新代码只在本地运行。服务器仅用已推送的旧快照、现有数据和只读诊断核实数据条件，没有部署本次改动或提交 GPU 作业。
+
+### 16.1 四项结果
+
+| 问题 | 修改与本地验证 | 真实数据复核 |
+|---|---|---|
+| HS 深度第 0 帧全空 | [157](157_prepare_a6_data.py) 全查 HS 深度文件和尺寸，仅从训练候选排除无有限正值的帧。按原 JSON 下标和原因写 `excluded_frames`，从余下帧重新按原数量抽查 RGB 和深度。[158](158_patch_a6_repo.py) 注入排除表，[a6_data](a6_data.py) 的采样、同源重试与 [13b](13b_build_run_yaml.py) 标定重放共用选择函数。缺文件、坏尺寸、无 10+5 窗或验证帧无深度仍失败。真实 DataLoader 验证首帧排除、两次失败转同源场景和逐帧重放 | 605 个训练场景逐帧读 59,337 张，只有 `ai_012_007__cam_01` 的下标 0 全空。保留场景和其余 99 帧。75 个验证场景 7,328 帧均有有效深度。未重跑其余六源全量审计 |
+| HS 墙地标注 | [162](162_prepare_a6_hs_masks.py) 读取 [Hypersim 官方语义](https://github.com/apple/ml-hypersim#dataset-organization)，使用 NYU40 墙 1、地 2。用原图名解析稀疏帧号，检查相机、RGB 尺寸、原始深度和 NPY 逐像素一致性。独立 PNG 与索引绑定场景摘要、原图、类别、路径和内容摘要。160 审计和评测读取同一索引。合成 75 例导出和审计通过，坏摘要、错帧深度、墙地互换及全空标注被拒 | 7,328 帧原始深度与转换结果逐帧相同（含 NaN 位置），6,988 帧有墙，6,681 帧有地。固定窗仍有 4 例无足够标注，见下节 |
+| UE 仅配对 1/9 | [160](160_eval_a6.py) 在预测前按 GT 锁定窗口。保留至少 3 个可靠输入、两个互异且不与输入重叠的可靠内插目标。只在腐蚀脸区与有效深度交集非空的候选中按方向取正向、斜向，最多 128 次。记录 seed、拒绝原因、帧号和像素数，读取锁文件时重新计算核对。合成 9/9 两模型严格汇总通过，篡改任一窗口后 8/9 退出 2。共同覆盖失败不会触发重选 | 用 §15 GT 可行性记录逐例调用 144 的 `index_override` 真实加载。9/9 成功，每例有 3–6 个可靠输入，两个目标各有 345–4,089 个可靠像素。尚未用新代码在 H100 重跑两档模型 |
+| HS 与 ScanNet++ 索引维度错误 | 160 只移除明确的单例 batch 或通道维，逐项校验 `[V,H,W]`。覆盖真实 144 加载和 collate、两域逐场景函数、HS 分区、ScanNet++ 长短窗输入距离、双向 Chamfer、GT 可见性。模型、光栅化、贡献底层与图像质量用 CPU 替身，异常批次及错误尺寸被拒 | ScanNet++ 50 个 val × 两窗 100/100，逐张读取 2,000 个深度样本，均为 192×256 且有正有限值。未运行模型评测 |
+
+### 16.2 HS 严格验收仍有真实数据缺口
+
+沿用 160 的开发集顺序、种子 `20777 + 场景序号`、10 个目标、768² 中心裁剪与 1 像素深度边缘过滤。仅以 GT 检查，不使用预测。75 个场景中墙有支持的为 72，地为 71，两者都有的为 71。
+
+- `ai_003_010__cam_00`、`ai_003_010__cam_01`、`ai_016_001__cam_01` 整条序列均无 NYU40 类别 1 和 2。
+- `ai_038_009__cam_01` 固定目标窗有 735,454 个墙区有效像素，地面为零。
+- 保留全部 75 例。需核实这些机位是否有可见墙地并补齐可核验的真实标注。没有分母时保留阻断，不用全图、预测、伪标签或其他机位补齐。仅有 PNG 文件不能证明具备评测资格。
+
+### 16.3 验证及后续入口
+
+执行 `python 159_check_a6.py --suite local --out "$T/159_launch2.json"`，退出 0，35/35。报告包含 31 个 Python 文件编译、30 号 Shell 语法、真实 DataLoader 排除及重试重放、双进程 Gloo、20K 采样与跨目录续训回归。WSL 此次小型 gsplat 探针返回 0，未跑 A5/A6 GPU 对拍。初次集成中新增断言把 `[15,1]` 索引与一维列表直接比较，已先断言真实形状再逐帧比较。开发期间同时改动代码导致跨快照哈希检查拒绝，冻结版本后全套重跑通过。
+
+本机 WSL 使用 finesplat 环境。新增套件需要 h5py，本次用独立缓存 h5py 3.16.0。报告保存在本机 `%TEMP%/a6_work/`。修前 `159b_before.log` 退出 1，复现原空深度、UE 目标无效、两处 IndexError。语义测试首次缺 h5py，装入缓存后再次确认基线缺 162 入口。修后 `PYTHONPATH="$HOME/.cache/a6_h5py" python 159b_check_a6_data_eval.py` 7/7，`159b_full.log` 退出 0。另跑 `python 161_calibrate_a6.py --self-check`，170 项梯度失效注入通过，见 `161_launch.json`。
+
+以下为 push 后在 H100 独立新目录的 CPU 入口。先按 §3.2 生成 A6 清单。即使七源准备尚未结束，也可用相同的 A4 HS 验证清单独立准备掩码。全量墙地审计在现有标注上预期返回 2，须查 `region_mask_audit.json`。不覆盖已有索引。
+
+```bash
+source dubai_h100/_env.sh
+RUN="$E6_2_BASE/a6_data_$(date +%Y%m%d_%H%M%S)"
+mkdir "$RUN" || exit 1
+export A6_MANIFEST="$RUN/data/a6_manifest.json" A6_DATA_LIST="$RUN/data/lists/train_a6.txt"
+"$E6_2_PY" finesplat/157_prepare_a6_data.py --out-dir "$RUN/data" --audit-frames 3 \
+  --a4-manifest "$E6_2_BASE/a4_data/a4_manifest.json" --a2-list "$E6_2_BASE/lists/train_mix_e6_2A.txt" \
+  --wild-raw-root "$SHARE_ROOT/datasets/wildrgbd/data" --scan-root "$SHARE_ROOT/datasets/scannetpp_fs" || exit 1
+"$E6_2_PY" finesplat/160_eval_a6.py --prepare-ue-windows --split dev --manifest "$A6_MANIFEST" \
+  --repo "$E6_2_REPO_2X" --cfg "$PWD/finesplat/configs/stage1/exp768_p8_gpp16_e6_2_a6.yaml" \
+  --out "$RUN/ue_dev" || exit 1
+"$E6_2_PY" finesplat/162_prepare_a6_hs_masks.py --manifest "$A6_MANIFEST" \
+  --raw-scenes "$SHARE_ROOT/datasets/hypersim_raw/scenes" --out "$RUN/hs" || exit 1
+"$E6_2_PY" finesplat/160_eval_a6.py --audit-region-masks --manifest "$A6_MANIFEST" \
+  --hs-mask-index "$RUN/hs/hs_masks.json" --out "$RUN/hs_audit" || exit 1
+```
+
+开发集正式比较向 160 传入 `--strict --split dev --ue-windows "$RUN/ue_dev/ue_windows.json" --hs-mask-index "$RUN/hs/hs_masks.json"`。先通过 §13.1 的准备条件，后续才进行 GPU 同权重对拍、标定和 200 步预检。本次未选定 EMA 或四项系数。

@@ -53,6 +53,7 @@ A4 = M145.a4
 M144 = M145.m144
 M143 = A4
 M156 = _load_file("_a6_eval_m156", HERE / "156_register_a6_model.py")
+HS_MASKS = _load_file("_a6_hs_masks", HERE / "162_prepare_a6_hs_masks.py")
 
 # A5 section 9.3 fixed rectangles in 704x704 output coordinates (right/bottom exclusive).
 CASE25_RECTS = {
@@ -157,6 +158,21 @@ def _finite(x: Any) -> bool:
 def _mean(vals: list[Any]) -> float | None:
     v = [float(x) for x in vals if _finite(x)]
     return float(np.mean(v)) if v else None
+
+
+def _view_planes(x, views, h, w):
+    """The A4 loader adds batch=1, while rasterize_depth_or_z returns VHW."""
+    expected = (views, h, w)
+    shape = tuple(x.shape)
+    if shape == (1, views, 1, h, w):
+        return x[0, :, 0]
+    if shape == (1, *expected):
+        return x[0]
+    if shape == (views, 1, h, w):
+        return x[:, 0]
+    if shape != expected:
+        raise ValueError(f"expected {expected} with optional singleton batch/channel, got {shape}")
+    return x
 
 
 def _squeeze_ch(x: torch.Tensor | None) -> torch.Tensor | None:
@@ -662,7 +678,7 @@ def _scene_mask_dirs(scene_path: Path, region: str) -> list[Path]:
             scene_path.parent / f"{region}_masks" / stem]
 
 
-def _mask_native_shape(path: Path) -> tuple[int, int]:
+def _mask_native_stats(path: Path) -> tuple[tuple[int, int], int]:
     from PIL import Image
     if path.suffix == ".npz":
         with np.load(path) as data:
@@ -678,7 +694,11 @@ def _mask_native_shape(path: Path) -> tuple[int, int]:
         arr = arr[..., 0]
     if arr.ndim != 2 or not np.isfinite(arr).all():
         raise ValueError(f"invalid mask shape: {path} {arr.shape}")
-    return int(arr.shape[0]), int(arr.shape[1])
+    return (int(arr.shape[0]), int(arr.shape[1])), int(np.count_nonzero(arr > 0))
+
+
+def _mask_native_shape(path: Path) -> tuple[int, int]:
+    return _mask_native_stats(path)[0]
 
 
 def _validate_mask_binding(scene_path: Path, frame: dict, region: str, fi: int,
@@ -758,12 +778,13 @@ def _resolve_region_mask_path(scene_path: Path, frame: dict, region: str, fi: in
 
 
 def _load_region_masks_for_targets(scene_path: Path, target_indices: list[int],
-                                   cfg, h: int, w: int) -> dict[str, torch.Tensor]:
+                                   cfg, h: int, w: int, mask_index=None) -> dict[str, torch.Tensor]:
     """Load scene/region-bound masks; partial masks are an explicit error (P1-H)."""
     if not scene_path.is_file() or not target_indices:
         return {}
     obj = json.loads(scene_path.read_text(encoding="utf-8"))
     frames = obj.get("frames") or []
+    rows = HS_MASKS.scene_rows(mask_index, scene_path, obj) if mask_index is not None else None
     out: dict[str, torch.Tensor] = {}
     resolved_by_region: dict[str, set[str]] = {}
     for region in ("wall", "floor"):
@@ -775,7 +796,8 @@ def _load_region_masks_for_targets(scene_path: Path, target_indices: list[int],
                 missing_idx.append(int(ti))
                 continue
             fr = frames[ti]
-            p = _resolve_region_mask_path(scene_path, fr, region, int(ti))
+            p = (HS_MASKS.bound_path(mask_index, rows, scene_path, obj, ti, region)
+                 if rows is not None else _resolve_region_mask_path(scene_path, fr, region, int(ti)))
             if p is None:
                 missing_idx.append(int(ti))
                 continue
@@ -802,7 +824,7 @@ def _load_region_masks_for_targets(scene_path: Path, target_indices: list[int],
     return out
 
 def audit_region_masks(manifest: dict[str, Any], out_path: str | Path | None = None,
-                       domains: tuple[str, ...] = ("hypersim_val",)) -> dict[str, Any]:
+                       domains: tuple[str, ...] = ("hypersim_val",), mask_index=None) -> dict[str, Any]:
     """Audit scene/region-bound wall/floor masks and write a per-scene missing table.
 
     Uses exactly the same resolver as ``evaluate_hypersim_a6``; never falls back
@@ -820,6 +842,9 @@ def audit_region_masks(manifest: dict[str, Any], out_path: str | Path | None = N
             try:
                 obj = json.loads(sp.read_text(encoding="utf-8"))
                 frames = obj.get("frames") or []
+                rows = HS_MASKS.scene_rows(mask_index, sp, obj) if mask_index is not None else None
+                if not frames:
+                    raise ValueError("no frames")
             except Exception as exc:
                 row["status"] = "invalid_scene"
                 row["error"] = f"{type(exc).__name__}: {exc}"
@@ -827,30 +852,52 @@ def audit_region_masks(manifest: dict[str, Any], out_path: str | Path | None = N
                 continue
             row["scene_name"] = obj.get("scene_name")
             row["frames"] = len(frames)
+            used = set()
+            # Verify native label availability separately from support on the
+            # actual 768² validation targets. No relabeling or window search.
+            targets = set()
+            if rows is not None and len(frames) >= 20:
+                _, t = M144._pick_window_indices(frames, obj, "hypersim", 10, 10,
+                                                np.random.default_rng(20777+len(scenes)), eval_mode=True)
+                targets = set(t)
+                row["target_indices"] = t
             for region in ("wall", "floor"):
                 st = row.setdefault(region, {"present": 0, "missing": 0, "invalid": 0,
+                                             "nonempty_frames": 0, "target_valid_pixels": 0,
                                              "missing_examples": [], "invalid_examples": []})
                 for fi, fr in enumerate(frames):
                     try:
-                        p = _resolve_region_mask_path(sp, fr, region, fi)
+                        p = (HS_MASKS.bound_path(mask_index, rows, sp, obj, fi, region)
+                             if rows is not None else _resolve_region_mask_path(sp, fr, region, fi))
                         if p is None:
                             st["missing"] += 1
                             if len(st["missing_examples"]) < 5:
                                 st["missing_examples"].append({"frame": fi,
                                                               "file": fr.get("file_path")})
                             continue
+                        if p.resolve() in used:
+                            raise ValueError(f"shared HS mask path: {p}")
+                        used.add(p.resolve())
+                        (mh, mw), pixels = _mask_native_stats(p)
+                        if rows is not None and pixels != rows[fi][region]["pixels"]:
+                            raise ValueError("HS mask pixel count changed")
                         if "h" in fr and "w" in fr:
-                            mh, mw = _mask_native_shape(p)
                             if (mh, mw) != (int(fr["h"]), int(fr["w"])):
                                 raise ValueError(
                                     f"mask size {(mh, mw)} != frame {(fr['h'], fr['w'])}")
+                        st["nonempty_frames"] += int(pixels > 0)
+                        if fi in targets:
+                            m = M144.load_mask_to_grid(p, mh, mw, 768, 768, True)
+                            _, valid = M144.load_depth_to_grid(fr, sp.parent, 768, 768, True, 1)
+                            st["target_valid_pixels"] += int((m & valid).sum())
                         st["present"] += 1
                     except Exception as exc:
                         st["invalid"] += 1
                         if len(st["invalid_examples"]) < 5:
                             st["invalid_examples"].append({"frame": fi,
                                                           "error": f"{type(exc).__name__}: {exc}"[:240]})
-                st["complete"] = bool(frames) and st["present"] == len(frames)
+                st["complete"] = (st["present"] == len(frames) and st["nonempty_frames"] > 0
+                                  and (not targets or st["target_valid_pixels"] > 0))
                 if not st["complete"] and row["status"] == "ok":
                     row["status"] = "incomplete"
             scenes.append(row)
@@ -858,9 +905,11 @@ def audit_region_masks(manifest: dict[str, Any], out_path: str | Path | None = N
         "n_scenes": len(scenes),
         "complete_wall": sum(1 for r in scenes if (r.get("wall") or {}).get("complete")),
         "complete_floor": sum(1 for r in scenes if (r.get("floor") or {}).get("complete")),
+        "empty_regions": {k: [r["scene"] for r in scenes if r.get(k, {}).get("nonempty_frames") == 0
+                              and r[k]["present"] == r["frames"]] for k in ("wall", "floor")},
         "incomplete_scenes": [r["scene"] for r in scenes if r.get("status") != "ok"],
     }
-    report = {"format": "E6-2-A6-region-mask-audit-v1", "ok": not summary["incomplete_scenes"],
+    report = {"format": "E6-2-A6-region-mask-audit-v1", "ok": bool(scenes) and not summary["incomplete_scenes"],
               "summary": summary, "scenes": scenes}
     if out_path:
         op = Path(out_path)
@@ -925,7 +974,8 @@ def _flatten_hypersim(r: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def evaluate_hypersim_a6(model, label: str, path: Path, cfg, device: torch.device, seed: int) -> dict[str, Any]:
+def evaluate_hypersim_a6(model, label: str, path: Path, cfg, device: torch.device, seed: int,
+                         mask_index=None) -> dict[str, Any]:
     rng = np.random.default_rng(seed)
     sample = M144.load_window_sample(path, "hypersim", cfg, rng, num_inputs=10, num_targets=10,
                                      load_target_images=True, load_regions=False, eval_mode=True)
@@ -938,8 +988,9 @@ def evaluate_hypersim_a6(model, label: str, path: Path, cfg, device: torch.devic
     input_fxfy = batch["input_fxfycxcy"].to(device)
     ed, al, metas = _alpha_map_for_cams(model, g, target_c2w, target_fxfy, h, w)
     ed_in, al_in, _ = _alpha_map_for_cams(model, g, input_c2w, input_fxfy, h, w)
-    Dn = _squeeze_ch(batch["target_depth"].to(device)) if "target_depth" in batch else None
-    V = _squeeze_ch(batch["target_depth_valid"].to(device)).bool() if "target_depth_valid" in batch else None
+    ed, al, al_in = (_view_planes(x, 10, h, w) for x in (ed, al, al_in))
+    Dn = _view_planes(batch["target_depth"].to(device), 10, h, w)
+    V = _view_planes(batch["target_depth_valid"].to(device), 10, h, w).bool()
     sf = float(batch["input_depth_scale_f"].reshape(-1)[0].item()) if "input_depth_scale_f" in batch else 1.0
     rec = {
         "scene": sample.get("scene_name"), "scene_path": str(path), "source": "hypersim", "label": label,
@@ -961,7 +1012,8 @@ def evaluate_hypersim_a6(model, label: str, path: Path, cfg, device: torch.devic
                                    / valid_c.float().sum().clamp_min(1))) if bool(valid_c.any()) else None),
             "n_target_valid": n_valid, "n_target_covered": int(valid_c.sum().item()),
         })
-        rmasks = _load_region_masks_for_targets(path, [int(x) for x in sample.get("target_indices", [])], cfg, h, w)
+        rmasks = _load_region_masks_for_targets(path, [int(x) for x in sample["target_indices"]],
+                                                cfg, h, w, mask_index)
         rec["depth_region_masks"] = _region_depth_metrics(ed, al, Dn, V, sf, rmasks)
         rec["visible_contribution"] = _visible_contribution_stats(
             g, ed, al, target_c2w, target_fxfy, Dn, V, sf, h, w, metas, region_masks=rmasks)
@@ -1031,15 +1083,66 @@ def _ue_side_metrics(ed: torch.Tensor, al: torch.Tensor, Dn: torch.Tensor, V: to
     return per_target
 
 
+def plan_ue_window(path: Path, cfg, seed: int) -> dict:
+    """Freeze the first GT-qualified window. Model outputs never enter selection."""
+    from functools import lru_cache
+    obj = json.loads(path.read_text(encoding="utf-8"))
+    frames = obj["frames"]
+    h, w = int(cfg.data.resize_h), int(cfg.data.resize_w)
+    crop = bool(cfg.data.get("square_crop", True))
+    cameras = M144._c2ws_from_frames(frames)
+    rejected = []
+
+    @lru_cache(None)
+    def reliable_pixels(i):
+        fr = frames[i]
+        mp = M144._mask_path_for(fr, path.parent, obj, i)
+        if mp is None:
+            raise M144.SampleRejected(f"UE missing mask {path} frame={i}")
+        m = M144.load_mask_to_grid(mp, int(fr["w"]), int(fr["h"]), h, w, crop, erode_px=2)
+        if not m.any():
+            return 0
+        _, valid = M144.load_depth_to_grid(fr, path.parent, h, w, crop, int(cfg.data.depth_erode_px))
+        return int((m & valid).sum())
+
+    for attempt in range(128):
+        actual_seed = seed + 100 * attempt
+        c, _ = M144._pick_window_indices(frames, obj, "ue", 10, 2,
+                                         np.random.default_rng(actual_seed), eval_mode=True)
+        count = sum(reliable_pixels(i) > 0 for i in c)
+        if count < 3:
+            rejected.append({"seed": actual_seed, "reliable_inputs": count})
+            continue
+        pool = [i for i in range(c[0]+1, c[-1]) if i not in c and reliable_pixels(i) > 0]
+        if len(pool) < 2:
+            rejected.append({"seed": actual_seed, "reliable_targets": len(pool)})
+            continue
+        score = cameras[pool, :3, 2] @ cameras[c, :3, 2].mean(0)
+        if not torch.isfinite(score).all():
+            raise ValueError(f"UE invalid camera {path}")
+        order = score.argsort(stable=True).tolist()
+        t = [pool[order[-1]], pool[order[0]]]
+        if len({(path.parent / frames[i]["file_path"]).resolve(strict=True) for i in c+t}) != 12:
+            raise ValueError(f"UE duplicate RGB {path}")
+        return {"scene_sha256": A4.sha256_file(path), "seed": actual_seed, "rejected": rejected,
+                "inputs": c, "targets": t, "reliable_inputs": count,
+                "target_pixels": [reliable_pixels(i) for i in t]}
+    raise M144.SampleRejected(f"UE no qualified 10+2 window: {path}, rejected={rejected}")
+
+
 def evaluate_ue_pair_a6(model_ref, model_cur, ref_label: str, cur_label: str,
                         path: Path, cfg, device: torch.device, seed: int,
-                        identity: str | None = None) -> dict[str, Any]:
+                        identity: str | None = None, locked_window=None) -> dict[str, Any]:
     """Evaluate A5 (ref) and A6 (cur) on one UE scene with a shared common mask."""
-    rng = np.random.default_rng(seed)
+    window = plan_ue_window(path, cfg, seed)
+    if locked_window is not None and locked_window != window:
+        raise ValueError(f"UE frozen GT window changed: {path}")
+    rng = np.random.default_rng(window["seed"])
     meta = {"identity": identity} if identity else None
     sample = M144.load_window_sample(path, "ue", cfg, rng, num_inputs=10, num_targets=2,
                                      load_target_images=False, load_regions=True,
-                                     eval_mode=True, meta=meta)
+                                     eval_mode=True, meta=meta,
+                                     index_override=(window["inputs"], window["targets"]))
     batch = M144.collate_a4(sample)
     h, w = int(model_ref.height), int(model_ref.width)
     Dn = _squeeze_ch(batch["target_depth"][0].to(device))
@@ -1066,6 +1169,7 @@ def evaluate_ue_pair_a6(model_ref, model_cur, ref_label: str, cur_label: str,
         common_per_target.append(m)
     rec = {
         "scene": sample.get("scene_name"), "scene_path": str(path), "source": "ue",
+        "window": window,
         "identity": str(sample.get("identity") or identity or "unknown"),
         "labels": [ref_label, cur_label],
         "input_indices": [int(x) for x in sample.get("input_indices", [])],
@@ -1178,10 +1282,11 @@ def evaluate_scannetpp_a6(model, label: str, path: Path, cfg, device: torch.devi
     ed, al, metas = _alpha_map_for_cams(model, g, target_c2w, target_fxfy, h, w)
     ed_in, al_in, _ = _alpha_map_for_cams(model, g, batch["input_c2w"].to(device),
                                           batch["input_fxfycxcy"].to(device), h, w)
-    Dn = _squeeze_ch(batch["target_depth"].to(device))
-    V = _squeeze_ch(batch["target_depth_valid"].to(device)).bool()
-    inp_d = _squeeze_ch(batch["input_depth"].to(device))
-    inp_v = _squeeze_ch(batch["input_depth_valid"].to(device)).bool()
+    ed, al, al_in = (_view_planes(x, 10, h, w) for x in (ed, al, al_in))
+    Dn = _view_planes(batch["target_depth"].to(device), 10, h, w)
+    V = _view_planes(batch["target_depth_valid"].to(device), 10, h, w).bool()
+    inp_d = _view_planes(batch["input_depth"].to(device), 10, h, w)
+    inp_v = _view_planes(batch["input_depth_valid"].to(device), 10, h, w).bool()
     sf = float(batch["input_depth_scale_f"].reshape(-1)[0].item())
     err_m = (ed - Dn) / max(sf, 1e-12)
     valid_c = V & (al > 0.5)
@@ -1214,8 +1319,7 @@ def evaluate_scannetpp_a6(model, label: str, path: Path, cfg, device: torch.devi
     stride = int(getattr(model.appearance_expert, "gaussian_stride", 1) or 1)
     gh, gw = h // stride, w // stride
     dist = A4.recover_dist_map(g.xyz, cams.pred_i_c2w, gh, gw)
-    if dist.ndim == 4 and dist.shape[0] == 1:
-        dist = dist[0]
+    dist = _view_planes(dist, 10, gh, gw)
     gt = A4.downsample_cells(inp_d, stride)
     vv = A4.downsample_cells(inp_v, stride)
     ok = vv & torch.isfinite(gt) & (gt > 0) & (gt < 0.95 * float(model.max_dist))
@@ -1224,8 +1328,7 @@ def evaluate_scannetpp_a6(model, label: str, path: Path, cfg, device: torch.devi
     rec["in_dist_p95_m"] = float(torch.quantile(err_in_m[ok], 0.95)) if bool(ok.any()) else None
     rec["in_dist_valid_cells"] = int(ok.sum().item())
     # Bidirectional visible Chamfer on the 10 held-out targets (must exist, no swallowing).
-    al_v = al[0] if al.ndim == 4 else al
-    ch = M156.A5.visible_chamfer_terms(ed, al_v, Dn, V, cams.pred_t_c2w[0], cams.pred_t_fxfycxcy[0],
+    ch = M156.A5.visible_chamfer_terms(ed, al, Dn, V, cams.pred_t_c2w[0], cams.pred_t_fxfycxcy[0],
                                        float(model.max_dist), 0.05, 24, 0.20, 0.001)
     rec["chamfer_p_to_gt"] = float(ch["pred_to_gt"].detach().item())
     rec["chamfer_gt_to_p"] = float(ch["gt_to_pred"].detach().item())
@@ -1903,6 +2006,9 @@ def main() -> int:
     ap.add_argument("--repo", default="")
     ap.add_argument("--cfg", default="")
     ap.add_argument("--manifest", required=True)
+    ap.add_argument("--hs-mask-index", type=Path, help="162 导出的 hs_masks.json，逐帧核对绑定与摘要")
+    ap.add_argument("--prepare-ue-windows", action="store_true", help="仅按 GT 预先冻结 UE 全部评测窗")
+    ap.add_argument("--ue-windows", type=Path, help="重放并核对已冻结的 UE 评测窗")
     ap.add_argument("--out", required=True)
     ap.add_argument("--ckpt", action="append", default=[], help="LABEL=PATH，可重复；第一个为参照")
     ap.add_argument("--audit-region-masks", action="store_true",
@@ -1919,17 +2025,41 @@ def main() -> int:
     manifest_path, out = Path(a.manifest).resolve(), Path(a.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    mask_index = None
+    if a.hs_mask_index:
+        mask_index = json.loads(a.hs_mask_index.read_text(encoding="utf8"))
+        scenes = _manifest_val_paths(manifest, "hypersim_val")
+        names = {str(p.resolve()) for p in scenes}
+        if len(scenes) != 75 or len(names) != 75 or set(mask_index["scenes"]) != names:
+            raise ValueError("HS mask index must cover the same 75 unique validation scenes")
     if a.audit_region_masks:
-        rep = audit_region_masks(manifest, out / "region_mask_audit.json")
+        rep = audit_region_masks(manifest, out / "region_mask_audit.json", mask_index=mask_index)
         print(f"🔍 [A6 mask audit] scenes={rep['summary']['n_scenes']} "
               f"wall_complete={rep['summary']['complete_wall']} "
               f"floor_complete={rep['summary']['complete_floor']} ok={rep['ok']}", flush=True)
         return 0 if rep["ok"] else 2
-    if not a.repo or not a.cfg or not a.ckpt:
+    if not a.repo or not a.cfg or (not a.ckpt and not a.prepare_ue_windows):
         raise SystemExit("❌ 正常评测需要 --repo --cfg --ckpt；仅审计可用 --audit-region-masks")
     repo, cfg_path = Path(a.repo).resolve(), Path(a.cfg).resolve()
+    if a.ue_windows:
+        a.ue_windows = a.ue_windows.resolve(strict=True)
     M144._ensure_imports(repo)
     cfg = _load_cfg(cfg_path)
+    ue_windows = {}
+    if a.prepare_ue_windows or a.ue_windows:
+        if a.limit or (a.prepare_ue_windows and a.ue_windows):
+            raise ValueError("UE window lock requires one mode and the complete split")
+        paths = _manifest_val_paths(manifest, "ue_" + a.split)
+        _, issues, blockers = _validate_ue_plan(manifest, a.split, paths, 0)
+        if issues or blockers:
+            raise ValueError(issues + blockers)
+        if a.prepare_ue_windows:
+            ue_windows = {str(p): plan_ue_window(p, cfg, 10777+i) for i, p in enumerate(paths)}
+            _write_json(out / "ue_windows.json", ue_windows)
+            return 0
+        ue_windows = json.loads(a.ue_windows.read_text(encoding="utf-8"))
+        if set(ue_windows) != set(map(str, paths)) or not all(isinstance(x, dict) for x in ue_windows.values()):
+            raise ValueError("UE window lock mismatch")
     Model = M144._model_class(repo)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ckpts: dict[str, Path] = {}
@@ -1953,6 +2083,8 @@ def main() -> int:
         "format": "E6-2-A6-eval-v3", "status": "running", "metrics_weighted": False,
         "background": "white", "quantization": "uint8_round", "split": a.split,
         "reference_label": ref_label,
+        "hs_mask_index_sha256": A4.sha256_file(a.hs_mask_index) if a.hs_mask_index else None,
+        "ue_windows_sha256": A4.sha256_file(a.ue_windows) if a.ue_windows else None,
         "ckpts": {l: {"path": str(p), "sha256": A4.sha256_file(p)} for l, p in ckpts.items()},
         "manifest": str(manifest_path), "manifest_sha256": A4.sha256_file(manifest_path),
         "domains": {}, "issues": [],
@@ -2005,7 +2137,8 @@ def main() -> int:
                     ident = _get_identity(ue_id_map, path)
                     try:
                         rec = evaluate_ue_pair_a6(ref_model, cur_model, ref_label, lab, path, cfg,
-                                                  device, seed_base + 10000 + si, identity=ident)
+                                                  device, seed_base + 10000 + si, identity=ident,
+                                                  **({"locked_window": ue_windows[str(path)]} if ue_windows else {}))
                         (out / "per_scene" / "ue").mkdir(parents=True, exist_ok=True)
                         common = rec.get("common_scene") or {}
                         cp = common.get("common_pixels")
@@ -2142,7 +2275,8 @@ def main() -> int:
                     try:
                         if dom == "hypersim":
                             r = _flatten_hypersim(evaluate_hypersim_a6(
-                                model, lab, path, cfg, device, seed_base + 20000 + ui))
+                                model, lab, path, cfg, device, seed_base + 20000 + ui,
+                                **({"mask_index": mask_index} if mask_index is not None else {})))
                         elif dom == "scannetpp":
                             r = evaluate_scannetpp_a6(model, lab, path, cfg, device,
                                                       seed_base + 25000 + ui, window_kind=wk)
