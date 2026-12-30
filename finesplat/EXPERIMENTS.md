@@ -6,9 +6,9 @@
 >
 > **[E6-2-A4 人脸几何](E6_2_A4_FACE_GEOMETRY.md)** 与 A2 同从 E8-1-A1 50K EMA 起训。固定 S1/S2，五源深度训练 60K，只更新 S3（含输入适配）、DPT 和几何头。DL3DV 仅评测。冻结验证见 §3.3，图像域遗忘见 §4.5，WorkBuddy 指令见 §9。
 >
-> **[E6-2-A5 六源联合精修](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-30k) · 2026-12-29**　30K 相对 A1 在 64/75 个 Hypersim 场景降低深度 MAE，DL3DV 留出仍低 2.08 dB。正式 60K 作业 134244162 已启动。134244590 仅做 50K / 60K 三域快评，另补人物、墙地、实拍和 E8 画质。见[34 例与 case25 实拍诊断](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-case25)和[选档条件](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-eval)。
+> **[E6-2-A5 六源联合精修](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#L361)**　60K 和三域快评已完成，50K→60K 基本平台。优先比较两档的[实拍细节](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-case25)、墙地和人物专项，再按[选档条件](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-eval)确定 A6 起点。
 >
-> **[E6-2-A6 七源联合精修](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-data) · 2026-12-30**　从 A5 合格 EMA 暖启动，ScanNet++ 10%，WildRGB-D 暂用三类 5%。`b0c28363` 六源初版的 §7 P0/P1 已修复，七源已实现，本地 159 回归（12 项 + 快照/编译/bash 语法）全部通过；**尚未训练、未做 GPU 预检**（本机 gsplat 无 CUDA 扩展）。见[修复轮记录](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-review)和[下一会话指令](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-handoff)。
+> **[E6-2-A6 七源联合精修](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-data) · 2026-12-30**　七源采样模拟通过。`4f37325f` 的实际启动、标定、续训和评测仍有问题。**暂缓 GPU 预检及正式训练**。见[第二轮审查](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-review2)和[下一会话修复指令](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-handoff)。
 >
 > **[E6-5 双前向](E6_5_DUAL_FORWARD.md) 当前直接推进 [E6-5-3](E6_5_3_REFINENET1.md)**。E6-5-2 已完成 12K，选中 8K，相对 B4 8K 的 DL3DV / Hypersim 留出仅 +0.0030 / +0.0018 dB。新一组在固定 A1 几何下重新学习最后一级特征融合。E6-5-2 §4.5 诊断（同进程重算、卷积/SH 行消融、覆盖分区、dev/train_fit）与海思 34 例已于 2026-12-29 完成：留出不变（+0.0030/+0.0019），海思 self704 +0.0109、heldout82 −0.0001，仍不替换 E8；E6-5-4 至 E6-5-6 仅列路线。
 
@@ -34,8 +34,8 @@
 | E6-2-A2 | 四源仅深度（r0 对照） | 同 A1 起点、清单、学习率，关闭 RGB、perceptual 和 opacity 正则 | ✅ 已评：输入 MAE 最低（0.556 m）但留出覆盖率 0.944 → 0.808，留出 MAE 下降不成立为改善；DL3DV 留出 16.01（−10.20 dB） | [E6_2_TWO_STAGE_TRAINING.md](E6_2_TWO_STAGE_TRAINING.md) §1.5 |
 | E6-2-A3 | 六源数据驱动联合训练，单前向 | 从 E8 50K 按 A1 配方训 60K。Hypersim / UE / G-Objaverse / BlendedMVS / WildRGB-D / DL3DV = 25 / 20 / 15 / 10 / 10 / 20。首轮沿用输入距离 L1，Chamfer 仅保留为可选项 | ⬜ 原 A4-5 并入此处。待六源与身份隔离验收，对照 A1 | [路线图](E6_2_TWO_STAGE_TRAINING.md) |
 | **E6-2-A4** | **冻结 S1/S2，五源人脸几何** | E8-1-A1 50K EMA 起，60K。Hypersim / UE / G-Objaverse / BlendedMVS / WildRGB-D = 31.25 / 25 / 18.75 / 12.5 / 12.5。只训练 S3（含输入适配）、DPT、几何头，SH 行固定 | ⬜ 代码已实现、CPU 自检通过；H100 五源门禁阻塞，200 步短测与 60K 未提交。作业号/日志：无；评测：未跑 | [训练、冻结、遗忘与 WorkBuddy 指令](E6_2_A4_FACE_GEOMETRY.md) |
-| **E6-2-A5** | **A2 暖启，六源联合精修，双向 Chamfer** | A2 60K EMA 只载权重，网络不改，优化器 / 调度器 / 步数从零。六源 25 / 20 / 15 / 10 / 10 / 20。RGB 全开，五源保留输入距离、加目标渲染深度、alpha 覆盖与可见表面双向 Chamfer，DL3DV 不造伪深度 | 🟦 5K / 30K 开发快评及 20K–40K 实拍诊断已做，60K 训练中（12-29 记录）。HS 覆盖 0.9348，MAE 0.582 m。待补 40K 趋势及 50K / 60K 验收 | [实拍诊断](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-case25) · [评测与决策](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-eval) |
-| **E6-2-A6** | **七源联合精修，输入细节与新视角覆盖** | A5 选定 EMA，10 输入 + 5 新视角 RGB 分组 0.6 / 0.4。六个深度源 65%（含 ScanNet++ 10%、Wild 三类 5%）做 GT 可见性，可靠表面 α 0.98、局部随机背景，DL3DV 35% 用停止梯度 α 软权重 | 🟦 七源代码与本地回归完成（未训练、无 GPU 预检）。后续：0 步对拍 → 32 窗标定 → 200 步预检 → 5K 评测 → 同一 20K 周期续至 20K | [A6 训练与验收](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md) |
+| **E6-2-A5** | **A2 暖启，六源联合精修，双向 Chamfer** | A2 60K EMA 只载权重，网络不改，优化器 / 调度器 / 步数从零。六源 25 / 20 / 15 / 10 / 10 / 20。RGB 全开，五源保留输入距离、加目标渲染深度、alpha 覆盖与可见表面双向 Chamfer，DL3DV 不造伪深度 | 🟦 已完成 60K 和三域快评，50K / 60K 待人物、墙地与实拍同窗选档 | [最终快评](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#L361) · [实拍诊断](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-case25) · [评测与决策](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-eval) |
+| **E6-2-A6** | **七源联合精修，输入细节与新视角覆盖** | A5 选定 EMA，10 输入 + 5 新视角 RGB 分组 0.6 / 0.4。六个深度源 65%（含 ScanNet++ 10%、Wild 三类 5%）做 GT 可见性，可靠表面 α 0.98、局部随机背景，DL3DV 35% 用停止梯度 α 软权重 | 🟨 未训练。第二轮发现 6 项 P0、10 项 P1。先修复并复审，再安排独立预检 | [审查与验收](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-review2) · [修复指令](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-handoff) |
 | **E6-2-B1** | A1 起，保留颜色行，主干可训 | V1 开，lr 5e-6，warmup 1000，深度权重 1500，60K | ✅ 60K 训完（134243610）；91c 选档 **4K**：DL3DV / Hypersim 留出 24.41 / 18.94，低于 A1（25.52 / 19.20）1.11 / 0.26 dB；8K 22.22、60K 17.12，越训越差，不替换 | [E6_2_TWO_STAGE_TRAINING.md](E6_2_TWO_STAGE_TRAINING.md) §1.3 |
 | **E6-2-B2** | A2 起，颜色行清零，主干可训 | V1 开，lr 5e-6，warmup 1000，深度权重 1500，60K | ✅ 4K → 60K 的 DL3DV 留出 21.12 → 16.86，Hypersim 17.16 → 18.40，几何也有变化 | [E6_2_TWO_STAGE_TRAINING.md](E6_2_TWO_STAGE_TRAINING.md) §1.1 实况 |
 | **E6-2-B3** | A2 起，冻结几何，保留颜色初值 | 只训 192 行 SH 颜色，lr 1e-4，12K | ✅ 选 10K。相对 A2 留出 +2.76 / +0.83 dB，但覆盖率仍为 0.808 | [结果](E6_2_B3_COLOR_ONLY.md) |
@@ -65,19 +65,18 @@
 > 原 **E6-4（深度梯度正则）改号 E6-3**。
 > 编号复用（2026-12-26）：**E6-4 重新启用为「token 级深度矩监督」**（领导建议的替换 / 补充两臂对照），与原深度梯度正则无关。
 
-## 2026-12-30 · E6-2-A6 七源修复轮（本地回归通过，未训练）
+## 2026-12-30 · E6-2-A6 第二轮审查，暂缓提交
 
-- **范围**：在 `b0c28363` 六源初版上实现七源配方并逐条修 §7 的 P0/P1；不改网络/部署/旧实验，不改 A4/A5 历史清单，不训练、不提交 GPU 作业、不改服务器与共享 2Xplat、未 push。见 [A6 §6.2](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-review)。
-- **修复要点**：七源契约与 20 步精确配比（15/20/10/5/5/10/35 → 24/32/16/8/8/16/56）；`157` 独立 `E6-2-A6-manifest-v2`（UE 373/9/34 身份隔离、DL 去重排 dev/test、Wild 三类 911/30 对官方 nvs_list、ScanNet++ 856/50/50 且 test 无深度、`wildrgbd_expanded=not_enabled`）；`158` 兼容两种 `frame_window_mode=random` 布局、ScanNet++ 20–40 窗、显式/回退掩码与 `MaskError` 不换场景、同源确定性重试、32 位种子、DDP 8 卡分片与恢复；`a6_data.py` 统一掩码/选帧/target 契约，`a6_runtime.py` 新增 checkpoint 指纹、2K+5K+15K 保存、resume 校验与逐样本日志；`156` 可见性 FP32/no-grad（768² 同相机 FP32/BF16 均 589,824/589,824）、0.98/0.90 覆盖与 required 统计、合格视角分母随机背景（200 窗命中 0.2545）、DL 软权重 stop-gradient、3K 双向 Chamfer 与点数统计；`161` 固定 32 窗（4/6/4/4/3/6/5）step=3000 标定与阻断门禁；`160` 修 case id/704 K/HS 维度/UE 共同覆盖/指标方向与 bootstrap/审计失败门禁/ScanNet++ 域，145 修 `input_indices` 索引与可视化写回数据集的 bug；`30` 重写为七源入口并禁用直接 formal（short 5K → resume 20K 同一 20K 周期）。
-- **本地实测**：`159 --suite local` 12 项功能测试（source contract、10+5 选帧、可见性几何、覆盖/DL/背景、掩码、采样器 DDP/恢复、runtime、eval helpers、repo patch、checkpoint 往返、29 文件隔离快照入口、真实 DataLoader 20 批 + 2 worker + DDP8 + 157 小样本 manifest 及负例）全部通过；29 个 Python 文件编译通过；`bash -n 30_e6_2_a6.sh` 通过；`156` 自检 A5/A6 state_dict 163 键同构；`161 --self-check` 通过。结果 JSON：`/tmp/a6_local_check.json`（本机临时，不入库）。
-- **未验证（待 H100）**：真实 gsplat 光栅化下的 0 步 A5/A6 输出对拍、六源 3K 双向 Chamfer 梯度数值、32 窗标定实际系数、200 步预检（显存/吞吐/损失统计）、5K/20K GPU 断点续训、全量真实数据 157 审计与 160 端到端评测。本机 WSL 有 RTX 3090 但 gsplat 报 `No CUDA toolkit found`（`_C is None`），`159 --suite gpu-preflight` 明确返回 `skipped_no_gsplat_cuda`，不写成功标记。
-- **尚无 A6 训练结果**；训练入口与命令见 [A6 §8](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-handoff) 与 `dubai_h100/30_e6_2_a6.sh`。
+- **范围**　`b0c28363` 六源初版 → [首轮修复](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-fixlog) `4f37325f` → [第二轮审查](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-review2)。159 的 13 项本地回归和 161 统计自检通过，20K 模拟共 160,000 窗，1,000 个周期均符合配方。真实 157 全量审计、GPU 训练和效果仍未验证。
+- **[6 项 P0](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-p0-round2)**　实际 worker 缺隔离标记、H100 训练循环补丁不匹配、gsplat 检测误判、两组梯度反传提前释放计算图、5K/20K 文件名位数错误、换快照目录恢复指纹冲突。当前连 200 步预检也先不提交。
+- **[10 项 P1](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-p1-round2)**　修正标定加权、区域统计、起点与标定校验、对拍和双向梯度、无序采样及分源容差。评测须补 UE 配对、部分失败拦截、真实可见贡献、ScanNet++ 双跨度和海思专项。UE 汇总无 A5 参照、HS 两例中一例缺 MAE 均曾返回成功。
+- **下一步**　按 [§9](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-handoff) 逐项回归并复审。保留单组七源配方。优先比较 A5-50K/60K，尚未锁定起点。后续通过独立预检才从选定 EMA 跑 5K，按评测决定是否续至 20K。
 
 ## 2026-12-30 · E6-2-A6 七源方案定稿与六源初版审查
 
 - **本轮配方**按 Hypersim / UE / G-Objaverse / BlendedMVS / WildRGB-D / ScanNet++ / DL3DV = **15 / 20 / 10 / 5 / 5 / 10 / 35%**。保留六项联合改动，实验编号和网络不变。Wild 固定 cake、cellphone、razor 911/30。ScanNet++ 从 856 个训练场景采样，50 个 val 同窗评测，50 个 RGB-only test 不入训。
 - **数据证据**见 [A6 §3](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-data)。ScanNet++ 16 个训练场景固定新视角，跨度 60→30 时至少一个输入深度一致率 59.37%→73.50%。先试 20–40 间隔。UE 只取严格划分的 373 个训练场景。A5 清单已含 9/9 个 UE dev 场景，限回归诊断，保留最终 34 例。
-- **尚无 A6 训练结果**。`b0c28363` 的种子范围、服务器补丁、掩码依赖、预检和清单路径阻断执行。还须修复 GT 精度、标定、续训保存、case25、HS 维度、UE 配对和失败误报。按 [§7–8](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-review) 修复，独立预检后再决定训练。
+- **首轮记录**　`b0c28363` 的问题与原验收要求保留在 [§7](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-review)。当前实现状态与后续操作以 [§8–9](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-review2) 为准。
 
 ## 2026-12-29 · E6-2-A5 实拍诊断与 E6-2-A6 立项
 
