@@ -12,6 +12,8 @@ struct Input {
     std::vector<CameraPose> cameras;
     std::vector<std::vector<uint8_t>> rgb;
     std::vector<std::array<float, 3>> landmarks;
+    // BA inlier landmark IDs per retained camera. Empty for AR-only inputs.
+    std::vector<std::vector<int>> observed;
 };
 // Single-use handoff from the AR-SfM worker, keyed by capture directory.
 void Publish(Input data);

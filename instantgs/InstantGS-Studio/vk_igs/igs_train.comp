@@ -42,6 +42,9 @@
 #ifdef K_AFFINE_LOSS
 #define K_LOSS_FUSED
 #endif
+#ifdef K_GUARD
+#define IGS_BANK
+#endif
 #ifdef K_BANK_PROJECT
 #define IGS_BANK
 #define K_PROJECT_FUSED
@@ -2275,7 +2278,9 @@ void apply_adam(uint i,PParamGpu pp,float decay) {
     store_gauss(i,g);
 }
 
-#if defined(K_QUALITY)
+#if defined(K_GUARD)
+#include "igs_guard.glsl"
+#elif defined(K_QUALITY)
 #include "igs_quality.glsl"
 #elif defined(K_CLEAR_COUNTS)
 void main() { clear_counts(); }

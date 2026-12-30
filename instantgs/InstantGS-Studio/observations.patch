@@ -1,0 +1,76 @@
+--- a/entry/src/main/cpp/gs_frontend_ar_sfm.inc.h
++++ b/entry/src/main/cpp/gs_frontend_ar_sfm.inc.h
+@@ -126,6 +126,7 @@
+     Vec3 xyz;
+     int refKf = -1;
+     Pt2 refUv704;
++    std::vector<int> observed;
+ };
+ 
+ struct ArSfmResult {
+@@ -2280,6 +2281,7 @@
+     }
+ 
+     // 7. Compute per-camera median reprojection error in 704x704 px
++    std::vector<std::vector<int>> observations(nPts);
+     std::vector<std::vector<double>> errsPerCam(static_cast<size_t>(nCams));
+     std::vector<double> allErrs;
+     allErrs.reserve(obs.size());
+@@ -2289,6 +2291,7 @@
+                                     Ks[static_cast<size_t>(o.camIdx)], pts3d[static_cast<size_t>(o.ptIdx)], uv);
+         double e = (z > 0.05) ? std::hypot(uv.x - o.u, uv.y - o.v) : 999.0;
+         if (e < 50.0) {
++            if (e<5.0) observations[o.ptIdx].push_back(camToGlobal[o.camIdx]);
+             errsPerCam[static_cast<size_t>(o.camIdx)].push_back(e);
+             allErrs.push_back(e);
+         }
+@@ -2320,7 +2323,7 @@
+                                     out.t_w2c[static_cast<size_t>(rk)],
+                                     out.K704[static_cast<size_t>(rk)], X, proj);
+         if (z > 0.08 && z < 120.0 && std::hypot(proj.x - ruv.x, proj.y - ruv.y) < 5.0) {
+-            out.pts3d.push_back({X, rk, ruv});
++            out.pts3d.push_back({X, rk, ruv, std::move(observations[p])});
+             ptDepths.push_back(z);
+         }
+     }
+@@ -4387,7 +4390,9 @@
+                     ++shared[other * nc + i];
+                 }
+             }
+-            landmarks.push_back({X, frames[ref.camIdx], {static_cast<float>(ref.u), static_cast<float>(ref.v)}});
++            landmarks.push_back({X, frames[ref.camIdx], {static_cast<float>(ref.u), static_cast<float>(ref.v)}, {}});
++            for (int h=0;h<numGood;++h)
++                landmarks.back().observed.push_back(frames[obs[good[h]].camIdx]);
+         }
+         if (inliers * 5 < 4 * static_cast<int>(obs.size())) return false;
+         std::vector<int> supported;
+--- a/entry/src/main/cpp/gs_frontend.cpp
++++ b/entry/src/main/cpp/gs_frontend.cpp
+@@ -5585,6 +5585,7 @@
+         std::stable_sort(captureOrder.begin(), captureOrder.end(), [&](int a,int b){
+             return kfSrcIdx[a] < kfSrcIdx[b];
+         });
++        std::vector<int> mapped(Kpose,-1);
+         for (int k : captureOrder) {
+             CameraPose cam;
+             auto rot=(useAr ? arFrames[k].R_ar_w2c : kfRw2c[k]).T();
+@@ -5597,13 +5598,18 @@
+             cam.width=cam.height=igs::Side;
+             if (!(cam.K[0]>0 && cam.K[4]>0) ||
+                 !std::all_of(cam.c2w,cam.c2w+16,[](float f){return std::isfinite(f);})) continue;
++            mapped[k]=int(data.cameras.size());
+             tr.igsFrames.push_back(kfSrcIdx[k]);
+             data.cameras.push_back(cam);
+             data.rgb.push_back(std::move(images[k]));
+         }
++        data.observed.resize(data.cameras.size());
+         if (useAr) data.landmarks=std::move(score.points);
+-        else for (const auto &p:baPts)
++        else for (const auto &p:baPts) {
++            for (int k:p.observed) if (k>=0 && k<Kpose && mapped[k]>=0)
++                data.observed[mapped[k]].push_back(int(data.landmarks.size()));
+             data.landmarks.push_back({float(p.xyz.x),float(p.xyz.y),float(p.xyz.z)});
++        }
+         // Raw AR fallback retains verified pairs, but no BA landmarks. Reject
+         // shallow baselines, behind-camera points and high reprojection errors.
+         if (data.landmarks.size()<24) {

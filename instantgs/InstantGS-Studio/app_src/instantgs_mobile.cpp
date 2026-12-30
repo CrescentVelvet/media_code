@@ -110,6 +110,42 @@ struct View {
     }
 };
 
+// Only points observed by this camera certify a surface. A single occupied
+// cell, or empty space behind the nearest surface, gives no evidence.
+static IgsVkTrainer::GuardView GuardCamera(const View& v,const Input& input,size_t id,int& cells) {
+    static_assert(W==336);
+    IgsVkTrainer::GuardView out{};
+    out.right={v.right.x,v.right.y,v.right.z,v.fx};
+    out.down={v.down.x,v.down.y,v.down.z,v.fy};
+    out.z={v.z.x,v.z.y,v.z.z,v.cx};
+    out.eye={v.eye.x,v.eye.y,v.eye.z,v.cy};
+    if(id>=input.observed.size())return out;
+    float grid[11][11]{};
+    int valid=0;
+    for(int index:input.observed[id]) {
+        if(size_t(index)>=input.landmarks.size())continue;
+        const auto& p=input.landmarks[index];
+        V q=v.camera({p[0],p[1],p[2]});
+        if(!(q.z>0.f))continue;
+        float x=v.fx*q.x/q.z+v.cx, y=v.fy*q.y/q.z+v.cy;
+        if(!(x>=0 && y>=0 && x<W && y<W))continue;
+        float& z=grid[int(y)/32][int(x)/32];
+        if(!z || q.z<z)z=q.z;
+        ++valid;
+    }
+    if(valid<16)return out;
+    for(int y=0;y<11;++y) for(int x=0;x<11;++x) {
+        int count=0;
+        float nearest=0;
+        for(int j=std::max(0,y-1);j<=std::min(10,y+1);++j)
+            for(int i=std::max(0,x-1);i<=std::min(10,x+1);++i) if(grid[j][i]>0) {
+                if(!count++ || grid[j][i]<nearest)nearest=grid[j][i];
+            }
+        if(count>=2) { out.depth[11*y+x]=nearest; ++cells; }
+    }
+    return out;
+}
+
 // A crop targets an adjacent finer pyramid level. Projection and its
 // adjoint multiply the camera intrinsics by width/W. Encode the doubled
 // focal length and the principal point change in the uploaded camera only.
@@ -2085,6 +2121,10 @@ void Execute(void *,void *ptr) {
     const int structureDelay=std::max(8,pairSteps/20);
     const int pruneInterval=std::max(20,pairSteps/4);
     const bool phased=j.name.find("_PHASE")!=std::string::npos;
+    const bool imFree=j.name.find("_IM03")!=std::string::npos;
+    if(imFree && (!bankVk || !vkShape || traceVk))return fail("IM03 needs banked Vulkan without TRACE");
+    int depthViews=0,depthCells=0,guardPasses=0;
+    uint32_t attenuated=0;
     const bool imQuality=j.name.find("_IM01")!=std::string::npos;
     const bool parallelUpload=j.name.find("_PUSH")!=std::string::npos;
     const bool crop=j.name.find("_CROP")!=std::string::npos;
@@ -2287,6 +2327,15 @@ void Execute(void *,void *ptr) {
     if (!forceCpu) {
         const double tv0=MonoNowMs();
         vkTrainer=std::make_unique<IgsVkTrainer>();
+        if(imFree) {
+            std::vector<IgsVkTrainer::GuardView> frames;
+            for(int i=0;i<n;++i) {
+                int before=depthCells;
+                frames.push_back(GuardCamera(views[i],input,i,depthCells));
+                depthViews+=depthCells!=before;
+            }
+            if(depthViews>=3)vkTrainer->SetGuard(std::move(frames));
+        }
         if(imQuality) vkTrainer->SetQualityViews(n);
         vkTrainer->SetGeometry(aniso,rotate,cut,model.antialias,cullVk,fastVk);
         vkTrainer->SetStream(occVk,sparseVk,traceVk,warpVk,blockVk,cacheVk);
@@ -2401,6 +2450,15 @@ void Execute(void *,void *ptr) {
                 IgsVkTrainer::StepDesc d;
                 d.viewA=uint32_t(plan[k].ia); d.viewB=uint32_t(plan[k].ib);
                 d.token=uint32_t(k+1);
+                if(imFree && depthViews>=3) {
+                    constexpr int ticks[]={380,570,740,865,935};
+                    constexpr float weight[]={.24f,.38f,.45f,.42f,.15f};
+                    for(int g=0;g<5;++g) if(k+1==(ticks[g]*pairSteps+500)/1000) {
+                        d.guardStrength=weight[g];
+                        ++guardPasses;
+                        break;
+                    }
+                }
                 d.high=k>=lowSteps;
                 if(imQuality && d.high) {
                     if(timed || lastVisit[plan[k].ia]==k)d.scoreA=plan[k].ia;
@@ -2460,6 +2518,8 @@ void Execute(void *,void *ptr) {
                 a.steps+=int(seg.size());
                 a.liveSum+=double(liveNow)*seg.size();
                 a.gpu+=tm.gpuMs;
+                // Non-TRACE segments reserve stream counters for geometry diagnostics.
+                if(imFree)attenuated+=vkTrainer->StreamCount(0);
                 if (traceVk) for (unsigned k=0;k<3;++k) a.counters[k]+=vkTrainer->StreamCount(k);
                 const auto &prof=vkTrainer->ProfileMs();
                 // Take the first pair of each homogeneous segment only.
@@ -2904,6 +2964,8 @@ void Execute(void *,void *ptr) {
      <<",\"steps\":"<<step<<",\"viewPasses\":"<<step*(solo?1:2)
      <<",\"imPacked\":"<<(cacheLevel?"true":"false")
      <<",\"imTargetUploads\":"<<targetUploads<<",\"imTargetBytes\":"<<targetBytes
+     <<",\"imDepthViews\":"<<depthViews<<",\"imDepthCells\":"<<depthCells
+     <<",\"imGuardPasses\":"<<guardPasses<<",\"imAttenuated\":"<<attenuated
      <<",\"imScored\":"<<imScored
      <<",\"imPsnr\":"<<(imScored?std::to_string(imPsnr/imScored):"null")
      <<",\"imSsim\":"<<(imScored?std::to_string(imSsim/imScored):"null")

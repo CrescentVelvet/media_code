@@ -51,6 +51,7 @@ def materialize(reference):
         camera = target / "gs_ar_capture.cpp"
         camera.write_bytes(camera.read_bytes().replace(b"\r\n", b"\n"))
         patch(tmp, "viewer.patch", "capture.patch", "trajectory.patch")
+        patch(tmp, "observations.patch")
         app = ROOT / "app_src"
         for name in ("instantgs_mobile.cpp", "instantgs_mobile.h"):
             shutil.copy2(app / name, target / name)

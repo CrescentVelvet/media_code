@@ -88,6 +88,7 @@ public:
         bool quarter = false, solo = false, phase = false;
         bool refineColor=false, fullSupport=false;
         uint32_t rateOverride=0;
+        float guardStrength=0.f;
         int scoreA=-1,scoreB=-1; // Original camera IDs, independent of segment-local slots.
     };
     struct Timings {
@@ -157,6 +158,10 @@ public:
         }
         return v;
     }
+    // Right, down, forward and eye with intrinsics in lane w, then 11x11 depths.
+    struct GuardView { IgsFloat4 right,down,z,eye; float depth[121]{},padding[3]{}; };
+    static_assert(sizeof(GuardView)==140*sizeof(float));
+    void SetGuard(std::vector<GuardView> frames) { guard_=std::move(frames); }
     void SetQualityViews(uint32_t n) { quality_views_=n; }
     static constexpr uint32_t kQualityCells=16u*12u;
     const IgsFloat4* QualityRow(uint32_t view) const {
@@ -804,6 +809,12 @@ public:
             Push pc{};
             pc.u0 = n_gauss; pc.u1 = step.token; pc.u2 = step.solo ? 1u : 2u; pc.f0 = step.decay; pc.f1 = depth_unit;
             if (!merged_adam_) Dispatch(P_ADAM, groups_g, 1u, 1u, pc); else EmptyProfile();
+            // After Adam, before the next projection or density pass. No additional fence.
+            if(step.guardStrength>0.f && !guard_.empty()) {
+                pc=Push{}; pc.u0=n_gauss; pc.u1=uint32_t(guard_.size());
+                pc.u2=4096u+4u*uint32_t(centers_.size()); pc.f0=step.guardStrength;
+                Dispatch(P_GUARD,groups_g,1u,1u,pc);
+            }
         }
         HostReadBarrier(cmd_);
         const double tr1 = NowMs();
@@ -986,7 +997,7 @@ private:
         P_FC, P_BC, P_PF, P_LF, P_RA, P_LEAN, P_RANK, P_FM, P_FCM, P_BM, P_ATOM, P_PATCH, P_ABS, P_MOMENT,
         P_PACK, P_MOMENT_APPLY, P_BANK_PROJECT, P_BANK_REDUCE, P_BANK_ADAM, P_BANK_MARK, P_BANK_APPLY, P_REG, P_DUO, P_DOT, P_AFFINE1, P_AFFINE2, P_STRIP, P_PIXEL, P_PAIR, P_FETCH, P_COOP, P_EYE_A, P_EYE_B,
         P_SH_PROJECT, P_SH_ADAM, P_SH_APPLY, P_WAVE, P_LANE, P_ADD, P_POOL, P_LIGHT,
-        P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_QUALITY, P_COUNT
+        P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_QUALITY, P_GUARD, P_COUNT
     };
     static constexpr uint32_t kMetaTotal = 3u * kTrainMaxTiles;
     static constexpr uint32_t kMetaOverflow = 3u * kTrainMaxTiles + 1u;
@@ -1130,6 +1141,7 @@ private:
         return true;
     }
     bool Needed(uint32_t i) const {
+        if(i==P_GUARD)return !guard_.empty();
         if(i==P_QUALITY)return quality_views_!=0u;
         if(i==P_GROUP_PROJECT || i==P_GROUP_ADAM) return grouped_ || (!preview_mode_ && reserved_sh_>=9);
         if(preview_mode_ && grouped_ && (i==P_SH_PROJECT || i==P_SH_ADAM)) return false;
@@ -1298,6 +1310,7 @@ private:
             { vk::kSpv_igs_train_loss_band, vk::kSpv_igs_train_loss_band_Bytes, "loss_band" },
             { vk::kSpv_igs_train_loss_axis, vk::kSpv_igs_train_loss_axis_Bytes, "loss_axis" },
             { vk::kSpv_igs_train_quality, vk::kSpv_igs_train_quality_Bytes, "quality" },
+            { vk::kSpv_igs_train_guard, vk::kSpv_igs_train_guard_Bytes, "guard" },
         };
         for (uint32_t i = 0; i < P_COUNT; ++i) {
             if (!shuffle32_ && (i == P_PIPE || i == P_BACKWARD)) continue;
@@ -1375,11 +1388,13 @@ private:
                         : VkDeviceSize(kTrainMaxGauss)*kTrainSlotsPerGauss)*sizeof(uint32_t), false, err) &&
             EnsureBuffer(bufs_[B_TILE_GRAD], StateBytes(), true, err) &&
             EnsureBuffer(bufs_[B_PPARAM], VkDeviceSize(kTrainMaxGauss) * sizeof(IgsPParamGpu), true, err) &&
-            EnsureBuffer(bufs_[B_LOOKUP], 4096u * sizeof(float)+centers_.size()*sizeof(IgsFloat4), false, err);
+            EnsureBuffer(bufs_[B_LOOKUP], 4096u * sizeof(float)+centers_.size()*sizeof(IgsFloat4)
+                         +guard_.size()*sizeof(GuardView), false, err);
         if (!ok) return false;
         std::memset(bufs_[B_PPARAM].mapped, 0, size_t(bufs_[B_PPARAM].size));
         auto* lut = static_cast<float*>(bufs_[B_LOOKUP].mapped);
         if(!centers_.empty()) std::memcpy(lut+4096u,centers_.data(),centers_.size()*sizeof(IgsFloat4));
+        if(!guard_.empty()) std::memcpy(lut+4096u+4*centers_.size(),guard_.data(),guard_.size()*sizeof(GuardView));
         for (int q = 0; q < 4096; ++q) {
             const float hi = float(q + 1) / 4096.0f;
             if (hi <= 0.003f) { lut[q] = 0.0f; continue; }
@@ -1538,6 +1553,7 @@ private:
     uint32_t wave_until_=0,lane_=0,light_=0,joint_=0;
     uint32_t pool_=0;
     std::vector<IgsFloat4> centers_;
+    std::vector<GuardView> guard_;
     float l1_weight_=0,ssim_weight_=0;
     uint32_t higher_=0,reserved_sh_=0,sh2_=1,sh3_=1;
     bool grouped_=false;
