@@ -1,0 +1,1434 @@
+#pragma once
+
+#include <vulkan/vulkan.h>
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "spirv_igs_train.h"
+
+namespace loopgs::igs {
+
+inline constexpr uint32_t kTrainMaxGauss = 120000u;
+inline constexpr uint32_t kTrainMaxTiles = 1764u;
+inline constexpr uint32_t kTrainMaxEntries = 1000000u;
+inline constexpr uint32_t kTrainSlotsPerGauss = 25u;
+inline constexpr uint32_t kTrainMaxViews = 32u;
+inline constexpr uint32_t kTrainMaxN = 336u * 336u;
+inline constexpr uint32_t kTrainLowN = 168u * 168u;
+inline constexpr uint32_t kTrainMaxCalls = 4096u;
+inline constexpr uint32_t kTrainTile = 8u;
+
+struct alignas(16) IgsGaussGpu {
+    float pSigma[4];
+    float colorAlpha[4];
+    float sh[3][4];
+    float stats0[4];
+    float intervalGrad[4];
+    uint32_t flags[4];
+    float m[18];
+    float v[18];
+    float corr[4];
+    float axes[4]; // sigma Y/Z, mZ, vZ. Y moments use m/v[17].
+    float quat[4], quatM[4], quatV[4]; // wxyz
+};
+static_assert(sizeof(IgsGaussGpu) == 352, "IgsGaussGpu layout");
+
+// Allocation size and optional legacy shader layout only. Current shaders
+// use a 64-byte raster record and separate 16-byte geometry and SH arrays.
+// B_PROJ is private to the GPU, never mapped into this host structure.
+struct alignas(16) IgsTrainProjGpu {
+    float uvIa[4];
+    float rgbWide[4];
+    int32_t bbox[4];
+    float geo[4];
+    float basis[4];
+    float conic[4];
+};
+static_assert(sizeof(IgsTrainProjGpu) == 96, "IgsTrainProjGpu layout");
+
+struct alignas(16) IgsTrainViewGpu {
+    float right[4];
+    float down[4];
+    float zdir[4];
+    float eye[4];
+    float intr[4];
+};
+static_assert(sizeof(IgsTrainViewGpu) == 80, "IgsTrainViewGpu layout");
+
+struct alignas(16) IgsPParamGpu {
+    float dp[4];
+    float dcolor[4];
+    float dsh[3][4];
+    float gradDir[4];
+    float misc[4];
+    uint32_t flags[4];
+};
+static_assert(sizeof(IgsPParamGpu) == 128, "IgsPParamGpu layout");
+
+struct alignas(16) IgsFloat4 {
+    float x = 0.0f, y = 0.0f, z = 0.0f, w = 0.0f;
+};
+static_assert(sizeof(IgsFloat4) == 16, "IgsFloat4 layout");
+
+class IgsVkTrainer {
+public:
+    struct StepDesc {
+        uint32_t viewA = 0;
+        uint32_t viewB = 0;
+        uint32_t token = 1;
+        bool high = true;
+        float decay = 1.0f;
+        bool quarter = false, solo = false, phase = false;
+        bool refineColor=false, fullSupport=false;
+        uint32_t rateOverride=0;
+    };
+    struct Timings {
+        double uploadMs = 0.0;
+        double recordMs = 0.0;
+        double gpuMs = 0.0;
+        double readbackMs = 0.0;
+    };
+    struct ForwardStats {
+        uint32_t tiles = 0;
+        uint32_t entries = 0;
+        uint32_t maxTileCount = 0;
+        uint32_t overflow = 0;
+        Timings timings;
+    };
+
+    IgsVkTrainer() = default;
+    ~IgsVkTrainer() { Shutdown(); }
+    IgsVkTrainer(const IgsVkTrainer&) = delete;
+    IgsVkTrainer& operator=(const IgsVkTrainer&) = delete;
+
+    bool IsReady() const { return ready_; }
+    const std::string& DeviceName() const { return device_name_; }
+    uint32_t SubgroupSize() const { return subgroup_size_; }
+    uint32_t SubgroupOps() const { return subgroup_ops_; }
+    uint32_t SharedMemoryBytes() const { return shared_bytes_; }
+    uint32_t DescriptorLimit() const { return descriptor_limit_; }
+    void PreferDeviceMemory(bool on) { prefer_local_=on; }
+    uint32_t ModelMemory() const { return bufs_[B_GAUSS].properties; }
+    uint32_t ScratchMemory() const { return bufs_[B_PROJ].properties; }
+    uint32_t TargetMemory() const { return bufs_[B_TARGET].properties; }
+    uint64_t AllocatedBytes() const {
+        uint64_t bytes=0;
+        for (const auto &b:bufs_) bytes+=b.capacity;
+        return bytes;
+    }
+    uint32_t ShaderFeatures() const { return shader_features_; }
+    void SetAtom(bool on) { atomic_=on; }
+    void SetMoment(bool on) { moment_=on; }
+    void SetBank(bool on) { bank_=on; }
+    // Configure before Init. Regression runs reserve the largest variant
+    // once and can subsequently switch to a lower degree.
+    void SetHigher(int degree,uint32_t first2=1,uint32_t first3=1,bool grouped=false) {
+        higher_=degree==3?12u:degree==2?5u:0u;
+        grouped_=degree==3 && grouped;
+        if(!ready_) reserved_sh_=SHPlanes(higher_);
+        sh2_=first2;sh3_=first3;
+    }
+    uint32_t SHPlanes(uint32_t active) const {return active;}
+    uint32_t HigherTerms(uint32_t) const { return 0u; }
+    // Available after ReadState / a synchronous nonresident segment.
+    IgsFloat4 ReadSH(uint32_t i,uint32_t k,uint32_t field=0) const {
+        IgsFloat4 v{};
+        if(i<kTrainMaxGauss && k<higher_ && SHPlanes(higher_)<=reserved_sh_ && field<3u) {
+            if(grouped_) {
+                float col[3];
+                for(uint32_t c=0;c<3;++c) {
+                    size_t n=(22u+3u*(3u*(k/4u)+c)+field)*kTrainMaxGauss+i;
+                    std::memcpy(col+c,static_cast<const uint8_t*>(bufs_[B_GAUSS].mapped)+16*n+4*(k&3u),4);
+                }
+                return {col[0],col[1],col[2],0.f};
+            }
+            size_t n=(22u+k*3u+field)*kTrainMaxGauss+i;
+            std::memcpy(&v,static_cast<const uint8_t*>(bufs_[B_GAUSS].mapped)+16*n,sizeof(v));
+        }
+        return v;
+    }
+    void SetAffine(bool on) {affine_=on;}
+    void SetSweep(uint32_t v) {sweep_=v;}
+    void SetStrip(uint32_t mode) {strip_=mode;}
+    void SetContraction(uint32_t mode) {contract_=mode;}
+    void SetRates(uint32_t bits) {rates_=bits&~7u;}
+    void SetEyes(bool pair) {eye_=pair;}
+    void SetTrainingWindow(uint32_t options,uint32_t tail,float ema,float alpha,float trans) {
+        options_=options; tail_=tail; ema_=ema; train_alpha_=alpha; train_trans_=trans;
+    }
+    void SetOrder(uint32_t flags) {order_=flags;}
+    void SetLight(uint32_t maxCount,uint32_t joinFrom=0u) {light_=maxCount;joint_=joinFrom;}
+    void SetRaster(uint32_t waveUntil,uint32_t lane) {wave_until_=waveUntil;lane_=lane;}
+    void SetVariants(bool reg,bool duo,bool dot) { reg_=reg; duo_=duo; dot_=dot; }
+    // Compact row-major 64-column input, overwritten by six moments per
+    // row. Configure before initialization so no buffer is charged to the
+    // ordinary Vulkan path. The callback owns accelerator resources.
+    using MomentReducer=std::function<bool(void*,uint32_t,std::string&)>;
+    void SetMomentReducer(MomentReducer fn,bool half) {
+        reducer_=std::move(fn); half_rows_=half;
+    }
+    double MomentBridgeMs() const { return bridge_ms_; }
+    double MomentWaitMs() const { return bridge_wait_ms_; }
+    void SetQuality(bool absRank,bool slowXYZ=false,bool logit=false,bool slowRGB=false,
+                    bool touched=false,bool normalized=false,bool dssim=false,bool stretch=false,bool cool=false) {
+        abs_rank_=absRank;
+        quality_flags_=uint32_t(absRank)*16384u | uint32_t(slowXYZ)*32768u |
+            uint32_t(logit)*65536u | uint32_t(slowRGB)*131072u |
+            uint32_t(touched)*262144u | uint32_t(normalized)*524288u | uint32_t(dssim)*1048576u |
+            uint32_t(stretch)*2097152u | uint32_t(cool)*4194304u;
+    }
+    void SetPatchLoss(bool on) { patch_loss_=on; }
+    // Rasterization streams no more than 32 targets at once. The optional
+    // final scale bound uses the whole training path (positions only).
+    bool SetCenters(const std::vector<IgsFloat4>& in) {
+        if(ready_ || in.size()>65535u) return false;
+        centers_=in;
+        return true;
+    }
+    void SetLoss(uint32_t win,float l1=0,float ss=0) {
+        pool_=win;l1_weight_=l1;ssim_weight_=ss;
+    }
+    bool SupportsAtom() const { return StreamSupported() && (shader_features_&32u); }
+    // Preview runs do not call the diagnostic trainer. Keep all pipelines
+    // available by default to support the regression and probe APIs.
+    void SetPreviewMode(bool density,bool tune) {
+        preview_mode_=true; need_density_=density; tune_=tune;
+    }
+    uint32_t PipelineCount() const {
+        uint32_t n=0; for (auto p:pipes_) if (p) ++n; return n;
+    }
+    uint32_t SegmentCount() const { return segments_; }
+    uint32_t DenseTileMax() const { return dense_tile_max_; }
+    double DebugFinalX() const { return dbg_final_x_; }
+    double DebugMsePixel() const { return dbg_mse_pixel_; }
+    double DebugLossX() const { return dbg_loss_x_; }
+    double DebugViewMse() const { return dbg_view_mse_; }
+    double DebugTargetX() const { return dbg_target_x_; }
+    double DebugTileGrad0() const { return dbg_tilegrad0_; }
+    void SetProfile(bool on) { profile_ = on; }
+    bool RankSupported() const { return StreamSupported() && shared_bytes_>=24576u; }
+    void SetRankSort(bool on,bool adaptive=false) { rank_sort_=on; adaptive_rank_=adaptive; }
+    void SetFusion(bool on,bool merge=false,uint32_t lean=0) {
+        fused_=on; merged_adam_=merge; lean_=lean;
+    }
+    void SetStream(bool early, bool sparse, bool telemetry=false,bool warp=false,bool block=false,uint32_t cache=0) {
+        block_backward_=block&&early;
+        cache_mode_=early?cache:0;
+        stream_flags_ = uint32_t(early)*64u | 0u | uint32_t(telemetry)*256u |
+            uint32_t(warp && (early||sparse))*512u | uint32_t(block_backward_)*1024u;
+    }
+    bool StreamSupported() const {
+        return shuffle32_ && (subgroup_ops_ & VK_SUBGROUP_FEATURE_VOTE_BIT) &&
+               (subgroup_ops_ & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT);
+    }
+    uint32_t ResidentCount() const { return resident_count_; }
+    uint32_t StreamCount(unsigned stat) const {
+        return stat<3u ? static_cast<const uint32_t*>(bufs_[B_TILE_META].mapped)[kMetaOverflow+2u+stat] : 0;
+    }
+    void SetGeometry(bool aniso, bool rotate, bool cut, bool mip, bool cull=false, bool scatter=false) {
+        geometry_ = uint32_t(aniso) | (uint32_t(rotate)<<1) | (uint32_t(cut)<<2) | (uint32_t(mip)<<3)
+            | (uint32_t(cull && aniso)<<4) | (uint32_t(scatter && aniso)<<5);
+    }
+    void SetPipelineBackward(bool on) { pipeline_backward_ = on; }
+    void SetPortableBackward(bool on) { portable_backward_ = on; }
+    bool PortableBackward() const { return portable_backward_ || !shuffle32_; }
+    const std::vector<double>& ProfileMs() const { return profile_ms_; }
+    bool TimestampSupported() const { return timestamp_valid_bits_ != 0u && query_pool_ != VK_NULL_HANDLE; }
+    const IgsFloat4* WorkData() const { return static_cast<const IgsFloat4*>(bufs_[B_WORK].mapped); }
+    const IgsPParamGpu* PParamData() const { return static_cast<const IgsPParamGpu*>(bufs_[B_PPARAM].mapped); }
+
+    bool Init(std::string& err) {
+        if (ready_) return true;
+        Shutdown();
+        VkApplicationInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        ai.pApplicationName = "IgsVkTrainer";
+        ai.apiVersion = VK_API_VERSION_1_1;
+        VkInstanceCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        ici.pApplicationInfo = &ai;
+        if (vkCreateInstance(&ici, nullptr, &instance_) != VK_SUCCESS) {
+            err = "vkCreateInstance failed";
+            return false;
+        }
+        uint32_t ndev = 0;
+        if (vkEnumeratePhysicalDevices(instance_, &ndev, nullptr) != VK_SUCCESS || ndev == 0) {
+            err = "no Vulkan physical device";
+            Shutdown();
+            return false;
+        }
+        std::vector<VkPhysicalDevice> devs(ndev);
+        vkEnumeratePhysicalDevices(instance_, &ndev, devs.data());
+        phys_dev_ = devs[0];
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(phys_dev_, &props);
+        device_name_ = props.deviceName;
+        non_coherent_atom_ = std::max<VkDeviceSize>(1u, props.limits.nonCoherentAtomSize);
+        timestamp_period_ = props.limits.timestampPeriod;
+        if(props.limits.maxStorageBufferRange<StateBytes()) {
+            err="Insufficient storage buffer range for selected SH degree";
+            Shutdown();
+            return false;
+        }
+        if (props.apiVersion < VK_API_VERSION_1_1 ||
+            props.limits.maxPerStageDescriptorStorageBuffers < 11u ||
+            props.limits.maxDescriptorSetStorageBuffers < 11u ||
+            props.limits.maxComputeWorkGroupInvocations < 256 ||
+            props.limits.maxComputeWorkGroupSize[0] < 256) {
+            err = "need Vulkan 1.1, 11 storage descriptors and 256 compute threads";
+            Shutdown();
+            return false;
+        }
+
+        VkPhysicalDeviceSubgroupProperties sg{};
+        sg.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+        VkPhysicalDeviceProperties2 p2{};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &sg;
+        vkGetPhysicalDeviceProperties2(phys_dev_, &p2);
+        shader_features_=0;
+        uint32_t extensionCount=0;
+        if (vkEnumerateDeviceExtensionProperties(phys_dev_,nullptr,&extensionCount,nullptr)==VK_SUCCESS) {
+            std::vector<VkExtensionProperties> ext(extensionCount);
+            if (vkEnumerateDeviceExtensionProperties(phys_dev_,nullptr,&extensionCount,ext.data())==VK_SUCCESS) {
+                for (const auto &e:ext) {
+                    if (!std::strcmp(e.extensionName,"VK_KHR_shader_float16_int8")) shader_features_|=1;
+                    if (!std::strcmp(e.extensionName,"VK_EXT_shader_atomic_float")) shader_features_|=2;
+                    if (!std::strcmp(e.extensionName,"VK_KHR_shader_subgroup_extended_types")) shader_features_|=4;
+                    if (!std::strcmp(e.extensionName,"VK_KHR_16bit_storage")) shader_features_|=8;
+                }
+            }
+        }
+#ifdef VK_KHR_shader_float16_int8
+        if (shader_features_&1u) {
+            VkPhysicalDeviceShaderFloat16Int8FeaturesKHR fp16{};
+            fp16.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR;
+            VkPhysicalDeviceFeatures2 features{};
+            features.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2; features.pNext=&fp16;
+            vkGetPhysicalDeviceFeatures2(phys_dev_,&features);
+            if (fp16.shaderFloat16) shader_features_|=16u;
+        }
+#endif
+#ifdef VK_EXT_shader_atomic_float
+        if (shader_features_&2u) {
+            VkPhysicalDeviceShaderAtomicFloatFeaturesEXT atom{};
+            atom.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
+            VkPhysicalDeviceFeatures2 features{};
+            features.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2; features.pNext=&atom;
+            vkGetPhysicalDeviceFeatures2(phys_dev_,&features);
+            if (atom.shaderBufferFloat32AtomicAdd) shader_features_|=32u;
+        }
+#endif
+        subgroup_size_ = sg.subgroupSize;
+        subgroup_ops_ = sg.supportedOperations;
+        shared_bytes_ = props.limits.maxComputeSharedMemorySize;
+        descriptor_limit_ = std::min(props.limits.maxPerStageDescriptorStorageBuffers,
+                                     props.limits.maxDescriptorSetStorageBuffers);
+        shuffle32_ = subgroup_size_ == 32u &&
+            (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u &&
+            (sg.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
+
+        uint32_t qf_cnt = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(phys_dev_, &qf_cnt, nullptr);
+        std::vector<VkQueueFamilyProperties> qfs(qf_cnt);
+        vkGetPhysicalDeviceQueueFamilyProperties(phys_dev_, &qf_cnt, qfs.data());
+        bool found_q = false;
+        for (uint32_t i = 0; i < qf_cnt; ++i) {
+            if (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
+                queue_family_ = i;
+                found_q = true;
+                break;
+            }
+        }
+        if (!found_q) {
+            err = "no compute queue family";
+            Shutdown();
+            return false;
+        }
+
+        timestamp_valid_bits_ = qfs[queue_family_].timestampValidBits;
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = queue_family_;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+#ifdef VK_EXT_shader_atomic_float
+        const char* atomicName=VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME;
+        VkPhysicalDeviceShaderAtomicFloatFeaturesEXT atomConfig{};
+        if (SupportsAtom() && (atomic_ || !preview_mode_)) {
+            atomConfig.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
+            atomConfig.shaderBufferFloat32AtomicAdd=VK_TRUE;
+            dci.enabledExtensionCount=1; dci.ppEnabledExtensionNames=&atomicName;
+            dci.pNext=&atomConfig;
+        }
+#endif
+        if (atomic_ && !SupportsAtom()) { err="FP32 buffer atomic add unavailable"; Shutdown(); return false; }
+        if (vkCreateDevice(phys_dev_, &dci, nullptr, &device_) != VK_SUCCESS) {
+            err = "vkCreateDevice failed";
+            Shutdown();
+            return false;
+        }
+        vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+        vkGetPhysicalDeviceMemoryProperties(phys_dev_, &mem_props_);
+
+        VkCommandPoolCreateInfo cpci{};
+        cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        cpci.queueFamilyIndex = queue_family_;
+        if (vkCreateCommandPool(device_, &cpci, nullptr, &cmd_pool_) != VK_SUCCESS) {
+            err = "vkCreateCommandPool failed";
+            Shutdown();
+            return false;
+        }
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool = cmd_pool_;
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(device_, &cbai, &cmd_) != VK_SUCCESS) {
+            err = "vkAllocateCommandBuffers failed";
+            Shutdown();
+            return false;
+        }
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        if (vkCreateFence(device_, &fci, nullptr, &fence_) != VK_SUCCESS) {
+            err = "vkCreateFence failed";
+            Shutdown();
+            return false;
+        }
+        if (timestamp_valid_bits_ != 0u) {
+            VkQueryPoolCreateInfo qpci{};
+            qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+            qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qpci.queryCount = 64u;
+            if (vkCreateQueryPool(device_, &qpci, nullptr, &query_pool_) != VK_SUCCESS) {
+                timestamp_valid_bits_ = 0u;
+                query_pool_ = VK_NULL_HANDLE;
+            }
+        }
+        if (!CreatePipelines(err) || !AllocateBuffers(err)) {
+            Shutdown();
+            return false;
+        }
+        UpdateDescriptors();
+        ready_ = true;
+        return true;
+    }
+
+    void Shutdown() {
+        if (device_ != VK_NULL_HANDLE) vkDeviceWaitIdle(device_);
+        for (Buf& b : bufs_) DestroyBuffer(b);
+        if (device_ != VK_NULL_HANDLE) {
+            for (VkPipeline& p : pipes_) {
+                if (p != VK_NULL_HANDLE) { vkDestroyPipeline(device_, p, nullptr); p = VK_NULL_HANDLE; }
+            }
+            if (pl_ != VK_NULL_HANDLE) { vkDestroyPipelineLayout(device_, pl_, nullptr); pl_ = VK_NULL_HANDLE; }
+            if (dsl_ != VK_NULL_HANDLE) { vkDestroyDescriptorSetLayout(device_, dsl_, nullptr); dsl_ = VK_NULL_HANDLE; }
+            if (desc_pool_ != VK_NULL_HANDLE) { vkDestroyDescriptorPool(device_, desc_pool_, nullptr); desc_pool_ = VK_NULL_HANDLE; }
+            if (query_pool_ != VK_NULL_HANDLE) { vkDestroyQueryPool(device_, query_pool_, nullptr); query_pool_ = VK_NULL_HANDLE; }
+            if (fence_ != VK_NULL_HANDLE) { vkDestroyFence(device_, fence_, nullptr); fence_ = VK_NULL_HANDLE; }
+            if (cmd_pool_ != VK_NULL_HANDLE) { vkDestroyCommandPool(device_, cmd_pool_, nullptr); cmd_pool_ = VK_NULL_HANDLE; }
+            vkDestroyDevice(device_, nullptr);
+            device_ = VK_NULL_HANDLE;
+        }
+        cmd_ = VK_NULL_HANDLE;
+        desc_set_ = VK_NULL_HANDLE;
+        queue_ = VK_NULL_HANDLE;
+        phys_dev_ = VK_NULL_HANDLE;
+        if (instance_ != VK_NULL_HANDLE) {
+            vkDestroyInstance(instance_, nullptr);
+            instance_ = VK_NULL_HANDLE;
+        }
+        ready_ = false;
+        n_views_ = 0;
+        resident_count_ = 0;
+        segments_ = 0;
+    }
+
+    bool UploadScene(const std::vector<IgsTrainViewGpu>& views,
+                     const std::vector<IgsFloat4>& hi_targets,
+                     const std::vector<IgsFloat4>& lo_targets,
+                     std::string& err) {
+        if (!ready_) { err = "not initialized"; return false; }
+        const size_t n = views.size();
+        if (n == 0 || n > kTrainMaxViews) { err = "views count out of range"; return false; }
+        if (hi_targets.size() != n * size_t(kTrainMaxN) ||
+            lo_targets.size() != n * size_t(kTrainLowN)) {
+            err = "target buffer size mismatch";
+            return false;
+        }
+        std::memcpy(bufs_[B_VIEW].mapped, views.data(), views.size() * sizeof(IgsTrainViewGpu));
+        auto* dst = static_cast<IgsFloat4*>(bufs_[B_TARGET].mapped);
+        std::memcpy(dst, hi_targets.data(), hi_targets.size() * sizeof(IgsFloat4));
+        std::memcpy(dst + n * size_t(kTrainMaxN), lo_targets.data(), lo_targets.size() * sizeof(IgsFloat4));
+        if (!FlushWhole(bufs_[B_VIEW]) || !FlushWhole(bufs_[B_TARGET])) {
+            err = "scene input flush failed";
+            return false;
+        }
+        n_views_ = static_cast<uint32_t>(n);
+        packed_width_ = 0;
+        return true;
+    }
+
+    // Stream just the requested level, directly into the host-visible buffer.
+    // A segment may not straddle a change of resolution in this mode.
+    template<class Fill, class Each>
+    bool UploadLevelWith(uint32_t count, uint32_t width, Fill fill, std::string& err, Each each) {
+        if (!ready_ || count == 0 || count > kTrainMaxViews ||
+            (width != 336 && width != 168 && width != 84)) {
+            err = "invalid packed scene"; return false;
+        }
+        auto* views = static_cast<IgsTrainViewGpu*>(bufs_[B_VIEW].mapped);
+        auto* pixels = static_cast<IgsFloat4*>(bufs_[B_TARGET].mapped);
+        // The host waits for the preceding fence before entering this method.
+        // Each worker owns one entire camera and a disjoint output range.
+        // Join the workers before flushing non-coherent mappings or submitting.
+        each(count,[&](uint32_t i) {
+            views[i] = {};
+            fill(i,views[i],pixels + size_t(i)*width*width);
+        });
+        if (!FlushWhole(bufs_[B_VIEW]) || !FlushWhole(bufs_[B_TARGET])) {
+            err = "level upload failed"; return false;
+        }
+        n_views_ = count;
+        packed_width_ = width;
+        return true;
+    }
+
+    template<class Fill>
+    bool UploadLevel(uint32_t count, uint32_t width, Fill fill, std::string& err) {
+        return UploadLevelWith(count,width,fill,err,[](uint32_t n,auto fn) {
+            for (uint32_t i=0;i<n;++i) fn(i);
+        });
+    }
+
+    bool RunSegment(const std::vector<IgsGaussGpu>& gauss,
+                    const std::vector<StepDesc>& steps,
+                    float depth_unit,
+                    Timings& timings,
+                    uint32_t& overflow,
+                    std::vector<double>& out_view_mse,
+                    std::vector<IgsGaussGpu>& out_gauss,
+                    std::string& err, bool resume=false, bool keep=false) {
+        if (!ready_) { err = "not initialized"; return false; }
+        if (steps.empty() || steps.size() > kTrainMaxCalls/2u) { err = "invalid segment size"; return false; }
+        if (fused_ && !StreamSupported()) { err="Fused loss requires 32-lane subgroups"; return false; }
+        if((pool_ && pool_!=1u && pool_!=2u && pool_!=4u) ||
+            (affine_ && pool_) || ((pool_ || l1_weight_ || ssim_weight_) && (!fused_ || patch_loss_))) {
+            err="Invalid window loss settings";return false;
+        }
+        if (sweep_ && (!affine_ || sweep_>2u)) {err="Invalid sweep mode";return false;}
+        if (affine_ && (patch_loss_ || !fused_)) {err="Affine loss needs FUSE and no PATCH";return false;}
+        if (patch_loss_ && (!RankSupported() || !fused_)) { err="Patch loss requires FUSE + 24 KiB shared"; return false; }
+        if (atomic_ && (!SupportsAtom() || lean_!=3u || !(stream_flags_&512u))) {
+            err="Atomic mode requires WARP and MASK"; return false;
+        }
+        if((options_&96u) && (!atomic_ || !fused_ || !(geometry_&16u) || eye_ ||
+            lane_ || abs_rank_ || dot_ || moment_ || strip_ || contract_ || reducer_)) {
+            err="ROW and UNIQUE need direct, fused, culled atomics without EYES";return false;
+        }
+        if(light_ && (!atomic_ || !rank_sort_ || reg_ || order_ || !duo_ || reducer_ || light_>128u)) {
+            err="LIGHT requires ATOM PICK DUO without REG, ORDER or external reduction";return false;
+        }
+        if((wave_until_ && (!duo_ || !StreamSupported())) ||
+           (lane_ && (!atomic_ || reducer_ || moment_ || strip_ || contract_ || abs_rank_ || dot_ || lane_>4u))) {
+            err="WAVE needs DUO and LANE needs direct ATOM";return false;
+        }
+        if (abs_rank_ && !atomic_) { err="Absolute-gradient ranking requires ATOM"; return false; }
+        if (moment_ && (!atomic_ || abs_rank_)) { err="Moment mode needs ATOM without ABS"; return false; }
+        if (contract_ && (contract_>2u || !atomic_ || strip_ || reducer_ || dot_ || abs_rank_ || (contract_==1u)!=moment_)) {
+            err="Invalid paired moment / preload configuration"; return false;
+        }
+        if(strip_ && (strip_>2u || !atomic_ || dot_ || moment_ || abs_rank_)) {err="Invalid strip mode";return false;}
+        if(eye_ && (!atomic_ || !bank_ || !merged_adam_ || reducer_)) {err="EYES requires banked ATOM without external reductions";return false;}
+        if((order_ && (reg_ || !rank_sort_)) || order_>3u){err="ORDER / BINS needs RANK without REG";return false;}
+        if ((reg_ && !rank_sort_) || (duo_ && lean_!=3u) || (dot_ && (!atomic_ || abs_rank_ || moment_))) {
+            err="Invalid REG, DUO or DOT mode";return false;
+        }
+        if (bank_ && !merged_adam_) { err="Banked state needs MERGE";return false; }
+        if(higher_ && (!bank_ || eye_ || SHPlanes(higher_)>reserved_sh_)) {
+            err="Higher SH needs banked state and matching capacity";return false;
+        }
+        if (reducer_ && (!moment_ || profile_)) {err="External moments require MOMENT without TRACE"; return false;}
+        if (rank_sort_ && (!RankSupported() || !(stream_flags_&512u))) { err="Rank sort requires WARP + 24 KiB shared"; return false; }
+        if (lean_ && ((stream_flags_&192u)!=192u || (cache_mode_&2u))) {
+            err="Lean backward needs OCC, SPARSE and no backward cache"; return false;
+        }
+        if (gauss.size() > kTrainMaxGauss) { err = "too many gaussians"; return false; }
+        if ((stream_flags_&192u) && (!StreamSupported() || PortableBackward() || pipeline_backward_ ||
+                !(geometry_&1u))) { err="Stream requires 32-lane compute arithmetic, vote and shuffle"; return false; }
+        if (resume && !resident_count_) { err="Missing resident Gaussians"; return false; }
+        const uint32_t n_gauss = resume ? resident_count_ : static_cast<uint32_t>(gauss.size());
+        resident_count_=0;
+        const uint32_t groups_g = (n_gauss + 63u) / 64u;
+
+        const double t0 = NowMs();
+        if (!resume && n_gauss) UploadGauss(gauss);
+        auto* meta = static_cast<uint32_t*>(bufs_[B_TILE_META].mapped);
+        std::fill_n(meta+kMetaOverflow,5u,0u);
+        if ((!resume && !FlushWhole(bufs_[B_GAUSS])) || !FlushWhole(bufs_[B_TILE_META])) {
+            err = "segment upload flush failed";
+            return false;
+        }
+        const double t1 = NowMs();
+
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (vkBeginCommandBuffer(cmd_, &bi) != VK_SUCCESS) {
+            err = "vkBeginCommandBuffer failed";
+            return false;
+        }
+        profile_ms_.clear();
+        profile_count_ = 0u;
+        if (profile_ && query_pool_ != VK_NULL_HANDLE && timestamp_valid_bits_ != 0u) {
+            vkCmdResetQueryPool(cmd_, query_pool_, 0u, 64u);
+        }
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pl_, 0, 1, &desc_set_, 0, nullptr);
+        const double tr0 = NowMs();
+
+        double splitTime=0, splitWait=0;
+        uint32_t call_index = 0u;
+        for (const StepDesc& step : steps) {
+            const uint32_t vids[2] = { step.viewA, step.viewB };
+            for (int vi = 0; vi < (step.solo ? 1 : 2); ++vi) {
+                const uint32_t vid = vids[vi];
+                if (vid >= n_views_) { err = "view index out of range"; vkEndCommandBuffer(cmd_); return false; }
+                const uint32_t width = step.high ? 336u : step.quarter ? 84u : 168u;
+                if (packed_width_ ? packed_width_ != width : width == 84u) {
+                    err="missing target resolution"; vkEndCommandBuffer(cmd_); return false;
+                }
+                const float f = float(width)/336.f;
+                const uint32_t tiles_x = (width+kTrainTile-1u) / kTrainTile;
+                const uint32_t tiles_y = tiles_x;
+                const uint32_t num_tiles = tiles_x * tiles_y;
+                const uint32_t n_pix = width * width;
+                const uint32_t groups_p = (n_pix + 63u) / 64u;
+                const uint32_t target_base = packed_width_ ? vid*n_pix : step.high
+                    ? vid * kTrainMaxN
+                    : n_views_ * kTrainMaxN + vid * kTrainLowN;
+
+                Push pc{};
+                pc.u0 = num_tiles; Dispatch(P_CLEAR, 1u, 1u, 1u, pc);
+                pc = Push{}; pc.u0 = n_gauss; pc.u1 = vid; pc.u2 = width; pc.f0 = f; pc.f1 = depth_unit;
+                pc.f3=step.phase?0.025f:0.f;
+                const uint32_t viewSH=(HigherTerms(step.token)<<24u)|(step.viewA<<16u);
+                if(higher_) pc.options=viewSH;
+                if(step.fullSupport) pc.options|=0x80000000u;
+                Dispatch(P_PROJECT, groups_g, 1u, 1u, pc);
+                pc = Push{}; pc.u0 = n_gauss; pc.u1 = tiles_x; pc.u2 = tiles_y;
+                Dispatch(P_BIN_COUNT, groups_g, 1u, 1u, pc);
+                const bool wave=false;
+                const auto compact=0u;
+                pc = Push{}; pc.u0 = num_tiles; pc.u1=compact; Dispatch(P_PREFIX, 1u, 1u, 1u, pc);
+                pc = Push{}; pc.u0 = n_gauss; pc.u1 = tiles_x; pc.u2 = tiles_y; pc.f0 = depth_unit;
+                Dispatch(P_BIN_FILL, groups_g, 1u, 1u, pc);
+                pc = Push{}; pc.u0 = num_tiles; pc.u1 = tiles_x; pc.u2=order_; pc.u3=compact; Dispatch(order_?P_COOP:reg_?P_REG:rank_sort_?P_RANK:stream_flags_ & 512u ? P_WARP:P_SORT, num_tiles, 1u, 1u, pc);
+                pc = Push{}; pc.u0 = width; pc.u1 = width; pc.u2 = tiles_x; pc.u3 = tiles_y;
+                if(compact)pc.u3=compact;
+                const auto front=wave?(compact?P_JOINT:P_WAVE):compact?P_LIGHT:lean_==3u?((cache_mode_&1u)?P_FCM:P_FM):
+                    (cache_mode_&1u)?P_FC:block_backward_?P_FB:P_FORWARD;
+                Dispatch(front, tiles_x, tiles_y, 1u, pc);
+                pc = Push{}; pc.u0 = width; pc.u1 = target_base;
+                Dispatch(P_LOSS_BASE, groups_p, 1u, 1u, pc);
+                pc.f0=l1_weight_;pc.f1=ssim_weight_;
+                if (sweep_) {
+                    if (sweep_==1u) EmptyProfile();
+                    else Dispatch(P_AFFINE1,groups_p,1u,1u,pc);
+                    Dispatch(sweep_==1u?P_BAND:P_AXIS,width/28u,width/6u,1u,pc);
+                } else if(pool_) {
+                    pc.u3=pool_;
+                    EmptyProfile();
+                    Dispatch(P_POOL,groups_p,1u,1u,pc);
+                } else if (patch_loss_) {
+                    Dispatch(P_PATCH,(width+15u)/16u,tiles_y,1u,pc);
+                    EmptyProfile();
+                } else {
+                    Dispatch(P_LOSS_SSIM1, groups_p, 1u, 1u, pc);
+                    Dispatch(P_LOSS_SSIM2, groups_p, 1u, 1u, pc);
+                }
+                pc = Push{}; pc.u0 = width; pc.u1 = call_index;
+                Dispatch(P_REDUCE_MSE, 1u, 1u, 1u, pc);
+                pc = Push{}; pc.u0 = width; pc.u1 = width; pc.u2 = tiles_x; pc.u3 = tiles_y;
+                const auto backward = (options_&96u)?P_ROW:lane_==1u?P_LANE:lane_==2u?P_ADD:lane_==3u?P_TWIN:lane_==4u?P_SPAN:contract_==1u?P_PAIR:contract_==2u?P_FETCH:strip_==2u?P_PIXEL:strip_?P_STRIP:dot_?P_DOT:moment_?P_MOMENT:abs_rank_?P_ABS:atomic_?P_ATOM:lean_==3u?P_BM:lean_?P_LEAN:(cache_mode_&2u)?P_BC:block_backward_? P_BB : (stream_flags_&192u) ? P_STREAM : PortableBackward() ? P_PORTABLE :
+                    (pipeline_backward_ ? P_PIPE : P_BACKWARD);
+                if (!reducer_) Dispatch(backward, num_tiles, 1u, 1u, pc);
+                else {
+                    pc.f0=half_rows_?-1.f:1.f;
+                    Dispatch(P_PACK,num_tiles,1u,1u,pc);
+                    double before=NowMs();
+                    if (!RunMomentBridge(bi,pc,err,splitWait)) return false;
+                    splitTime+=NowMs()-before;
+                }
+                pc = Push{}; pc.u0 = n_gauss; pc.u1 = vid; pc.u2 = width; pc.u3 = step.token;
+                pc.f0 = f; pc.f1 = depth_unit;
+                bool merge=false;
+                if(higher_ && merge) pc.options=viewSH;
+                if(merge && step.refineColor) pc.options|=0x80000000u;
+                Dispatch((higher_ && merge)?(grouped_?P_GROUP_ADAM:P_SH_ADAM):eye_?(merge?P_EYE_B:P_EYE_A):bank_?(merge?P_BANK_ADAM:P_BANK_REDUCE):(merge?P_RA:P_REDUCE_PARAMS), groups_g, 1u, 1u, pc);
+                ++call_index;
+            }
+            Push pc{};
+            pc.u0 = n_gauss; pc.u1 = step.token; pc.u2 = step.solo ? 1u : 2u; pc.f0 = step.decay; pc.f1 = depth_unit;
+            Dispatch(P_ADAM, groups_g, 1u, 1u, pc);
+        }
+        HostReadBarrier(cmd_);
+        const double tr1 = NowMs();
+        if (vkEndCommandBuffer(cmd_) != VK_SUCCESS) {
+            err = "vkEndCommandBuffer failed";
+            return false;
+        }
+
+        vkResetFences(device_, 1, &fence_);
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd_;
+        const double tg0 = NowMs();
+        if (vkQueueSubmit(queue_, 1, &si, fence_) != VK_SUCCESS) {
+            err = "vkQueueSubmit failed";
+            return false;
+        }
+        VkResult vr = vkWaitForFences(device_, 1, &fence_, VK_TRUE, 60ULL * 1000000000ULL);
+        if (vr != VK_SUCCESS) {
+            err = "vkWaitForFences failed/timeout (" + std::to_string(static_cast<int>(vr)) + ")";
+            return false;
+        }
+        const double tg1 = NowMs();
+        if (profile_ && query_pool_ != VK_NULL_HANDLE && timestamp_valid_bits_ != 0u && profile_count_ >= 2u) {
+            std::vector<uint64_t> ts(profile_count_, 0u);
+            VkResult qr = vkGetQueryPoolResults(device_, query_pool_, 0u, profile_count_,
+                ts.size() * sizeof(uint64_t), ts.data(), sizeof(uint64_t),
+                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            if (qr == VK_SUCCESS) {
+                const size_t pairs = ts.size() / 2u;
+                profile_ms_.resize(pairs);
+                for (size_t pi = 0; pi < pairs; ++pi) {
+                    const uint64_t dt = ts[2u * pi + 1u] >= ts[2u * pi]
+                        ? ts[2u * pi + 1u] - ts[2u * pi] : 0u;
+                    profile_ms_[pi] = double(dt) * double(timestamp_period_) / 1e6;
+                }
+            }
+        }
+
+        if (!InvalidateWhole(bufs_[B_WORK]) || !InvalidateWhole(bufs_[B_TILE_META]) ||
+            (!keep && (!InvalidateWhole(bufs_[B_GAUSS]) || !InvalidateWhole(bufs_[B_TILE_GRAD]) || !InvalidateWhole(bufs_[B_PPARAM])))) {
+            err = "segment readback invalidate failed";
+            return false;
+        }
+        overflow = meta[kMetaOverflow];
+        dense_tile_max_ = std::max(dense_tile_max_, meta[kMetaOverflow+1]);
+        const auto* work = static_cast<const IgsFloat4*>(bufs_[B_WORK].mapped);
+        dbg_final_x_ = double(work[0].x);
+        dbg_loss_x_ = double(work[size_t(kTrainMaxN)].x);
+        dbg_mse_pixel_ = double(work[size_t(7u * kTrainMaxN)].x);
+        dbg_view_mse_ = double(work[size_t(kWorkViewMseOffset)].x);
+        const auto* tg = static_cast<const float*>(bufs_[B_TILE_GRAD].mapped);
+        dbg_tilegrad0_ = keep ? 0. : double(tg[0]);
+        const auto* tgt = static_cast<const IgsFloat4*>(bufs_[B_TARGET].mapped);
+        dbg_target_x_ = double(tgt[0].x);
+        const size_t mse_base = size_t(kWorkViewMseOffset);
+        out_view_mse.resize(size_t(call_index));
+        for (uint32_t i = 0; i < call_index; ++i) out_view_mse[i] = double(work[mse_base + i].x);
+        if (overflow == 0u && !keep) {
+            out_gauss.resize(n_gauss);
+            if (n_gauss) DownloadGauss(out_gauss);
+        } else {
+            out_gauss.clear();
+            if (!overflow) resident_count_=n_gauss;
+        }
+        const double tr2 = NowMs();
+        timings.uploadMs = t1 - t0;
+        timings.recordMs = tr1 - tr0 - splitTime;
+        timings.gpuMs = tg1 - tg0 + splitWait;
+        bridge_ms_+=splitTime-splitWait;
+        bridge_wait_ms_+=splitWait;
+        timings.readbackMs = tr2 - tg1;
+        ++segments_;
+        if (overflow != 0u) {
+            err = "GPU binning overflow " + std::to_string(overflow);
+            return false;
+        }
+        return true;
+    }
+
+    bool RunForward(const std::vector<IgsGaussGpu>& gauss,
+                    uint32_t view_index, bool high, float depth_unit,
+                    std::vector<float>& out_rgba,
+                    ForwardStats& stats,
+                    std::string& err) {
+        if (!ready_) { err = "not initialized"; return false; }
+        if (view_index >= n_views_) { err = "view index out of range"; return false; }
+        if (resident_count_) { err="Read resident model before one-off rendering"; return false; }
+        if ((stream_flags_&512u) && !StreamSupported()) { err="Warp sort requires 32-lane subgroups"; return false; }
+        if (rank_sort_ && (!RankSupported() || !(stream_flags_&512u))) { err="Rank sort requires WARP + 24 KiB shared"; return false; }
+        const uint32_t n_gauss = static_cast<uint32_t>(gauss.size());
+        if (n_gauss > kTrainMaxGauss) { err = "too many gaussians"; return false; }
+        const uint32_t groups_g = (n_gauss + 63u) / 64u;
+        const uint32_t width = high ? 336u : 168u;
+        const float f = high ? 1.0f : 0.5f;
+        const uint32_t tiles_x = width / kTrainTile;
+        const uint32_t num_tiles = tiles_x * tiles_x;
+
+        const double t0 = NowMs();
+        if (!gauss.empty()) std::memcpy(bufs_[B_GAUSS].mapped, gauss.data(), gauss.size() * sizeof(IgsGaussGpu));
+        auto* meta = static_cast<uint32_t*>(bufs_[B_TILE_META].mapped);
+        meta[kMetaOverflow] = meta[kMetaOverflow+1] = 0u;
+        if (!FlushWhole(bufs_[B_GAUSS]) || !FlushWhole(bufs_[B_TILE_META])) {
+            err = "forward upload flush failed";
+            return false;
+        }
+        const double t1 = NowMs();
+
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (vkBeginCommandBuffer(cmd_, &bi) != VK_SUCCESS) { err = "vkBeginCommandBuffer failed"; return false; }
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pl_, 0, 1, &desc_set_, 0, nullptr);
+        const double tr0 = NowMs();
+        Push pc{};
+        pc.u0 = num_tiles; Dispatch(P_CLEAR, 1u, 1u, 1u, pc);
+        pc = Push{}; pc.u0 = n_gauss; pc.u1 = view_index; pc.u2 = width; pc.f0 = f; pc.f1 = depth_unit;
+        Dispatch(P_PROJECT, groups_g, 1u, 1u, pc, false);
+        pc = Push{}; pc.u0 = n_gauss; pc.u1 = tiles_x; pc.u2 = tiles_x;
+        Dispatch(P_BIN_COUNT, groups_g, 1u, 1u, pc);
+        pc = Push{}; pc.u0 = num_tiles; Dispatch(P_PREFIX, 1u, 1u, 1u, pc);
+        pc = Push{}; pc.u0 = n_gauss; pc.u1 = tiles_x; pc.u2 = tiles_x; pc.f0 = depth_unit;
+        Dispatch(P_BIN_FILL, groups_g, 1u, 1u, pc);
+        pc = Push{}; pc.u0 = num_tiles; pc.u1 = tiles_x; pc.u2=order_; Dispatch(order_?P_COOP:reg_?P_REG:rank_sort_?P_RANK:stream_flags_ & 512u ? P_WARP:P_SORT, num_tiles, 1u, 1u, pc);
+        pc = Push{}; pc.u0 = width; pc.u1 = width; pc.u2 = tiles_x; pc.u3 = tiles_x;
+        Dispatch(P_FORWARD, tiles_x, tiles_x, 1u, pc, false);
+        HostReadBarrier(cmd_);
+        const double tr1 = NowMs();
+        if (vkEndCommandBuffer(cmd_) != VK_SUCCESS) { err = "vkEndCommandBuffer failed"; return false; }
+
+        vkResetFences(device_, 1, &fence_);
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd_;
+        const double tg0 = NowMs();
+        if (vkQueueSubmit(queue_, 1, &si, fence_) != VK_SUCCESS) { err = "vkQueueSubmit failed"; return false; }
+        VkResult vr = vkWaitForFences(device_, 1, &fence_, VK_TRUE, 60ULL * 1000000000ULL);
+        if (vr != VK_SUCCESS) { err = "vkWaitForFences failed/timeout"; return false; }
+        const double tg1 = NowMs();
+        if (!InvalidateWhole(bufs_[B_WORK]) || !InvalidateWhole(bufs_[B_TILE_META])) {
+            err = "forward readback invalidate failed";
+            return false;
+        }
+        stats.overflow = meta[kMetaOverflow];
+        stats.tiles = num_tiles;
+        stats.entries = meta[kMetaTotal];
+        stats.maxTileCount = 0u;
+        for (uint32_t t = 0; t < num_tiles; ++t) stats.maxTileCount = std::max(stats.maxTileCount, meta[t]);
+        const auto* work = static_cast<const IgsFloat4*>(bufs_[B_WORK].mapped);
+        dbg_final_x_ = double(work[0].x);
+        dbg_loss_x_ = double(work[size_t(kTrainMaxN)].x);
+        dbg_mse_pixel_ = double(work[size_t(7u * kTrainMaxN)].x);
+        dbg_view_mse_ = double(work[size_t(kWorkViewMseOffset)].x);
+        const auto* tg = static_cast<const float*>(bufs_[B_TILE_GRAD].mapped);
+        dbg_tilegrad0_ = double(tg[0]);
+        const auto* tgt = static_cast<const IgsFloat4*>(bufs_[B_TARGET].mapped);
+        dbg_target_x_ = double(tgt[0].x);
+        out_rgba.resize(size_t(width) * width * 4u);
+        std::memcpy(out_rgba.data(), work, out_rgba.size() * sizeof(float));
+        const double tr2 = NowMs();
+        stats.timings.uploadMs = t1 - t0;
+        stats.timings.recordMs = tr1 - tr0;
+        stats.timings.gpuMs = tg1 - tg0;
+        stats.timings.readbackMs = tr2 - tg1;
+        return stats.overflow == 0u;
+    }
+
+private:
+    enum BufferSlot {
+        B_GAUSS = 0, B_PROJ, B_VIEW, B_TARGET, B_WORK,
+        B_TILE_META, B_TILE_ENTRY, B_SLOTS, B_TILE_GRAD, B_PPARAM, B_LOOKUP, B_COUNT
+    };
+    enum PipelineSlot {
+        P_CLEAR = 0, P_PROJECT, P_BIN_COUNT, P_PREFIX, P_BIN_FILL, P_SORT,
+        P_FORWARD, P_LOSS_BASE, P_LOSS_SSIM1, P_LOSS_SSIM2,
+        P_REDUCE_MSE, P_BACKWARD, P_REDUCE_PARAMS, P_ADAM, P_PIPE, P_PORTABLE, P_STREAM,
+        P_DENS_MARK, P_DENS_CUT, P_DENS_SCAN, P_DENS_PREFIX, P_DENS_APPLY, P_WARP, P_FB, P_BB,
+        P_FC, P_BC, P_PF, P_LF, P_RA, P_LEAN, P_RANK, P_FM, P_FCM, P_BM, P_ATOM, P_PATCH, P_ABS, P_MOMENT,
+        P_PACK, P_MOMENT_APPLY, P_BANK_PROJECT, P_BANK_REDUCE, P_BANK_ADAM, P_BANK_MARK, P_BANK_APPLY, P_REG, P_DUO, P_DOT, P_AFFINE1, P_AFFINE2, P_STRIP, P_PIXEL, P_PAIR, P_FETCH, P_COOP, P_EYE_A, P_EYE_B,
+        P_SH_PROJECT, P_SH_ADAM, P_SH_APPLY, P_WAVE, P_LANE, P_ADD, P_POOL, P_LIGHT,
+        P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_COUNT
+    };
+    static constexpr uint32_t kMetaTotal = 3u * kTrainMaxTiles;
+    static constexpr uint32_t kMetaOverflow = 3u * kTrainMaxTiles + 1u;
+    static constexpr uint32_t kMomentRows = 393216u;
+
+    // Transpose only at import and export. The density kernels also read
+    // and write in this layout, so neither Adam state nor splats move back
+    // to the CPU during resident training. The last bank may be partial.
+    static_assert(kTrainMaxGauss%32u==0u && sizeof(IgsGaussGpu)==22u*16u,"bank layout");
+    template<bool upload>
+    void CopyBank(unsigned char* dst,const unsigned char* src,size_t n) const {
+        std::memcpy(dst,src,n*sizeof(IgsGaussGpu));
+    }
+    VkDeviceSize StateBytes() const {
+        return VkDeviceSize(kTrainMaxGauss)*(sizeof(IgsGaussGpu)+48u*reserved_sh_);
+    }
+    void UploadGauss(const std::vector<IgsGaussGpu>& in) {
+        CopyBank<true>(static_cast<unsigned char*>(bufs_[B_GAUSS].mapped),
+                       reinterpret_cast<const unsigned char*>(in.data()),in.size());
+        for(uint32_t plane=0;plane<3u*SHPlanes(higher_);++plane) {
+            const size_t offset=size_t(22u+plane)*kTrainMaxGauss*16;
+            std::memset(static_cast<uint8_t*>(bufs_[B_GAUSS].mapped)+offset,0,in.size()*16);
+        }
+    }
+    void DownloadGauss(std::vector<IgsGaussGpu>& out) {
+        CopyBank<false>(reinterpret_cast<unsigned char*>(out.data()),
+                        static_cast<const unsigned char*>(bufs_[B_GAUSS].mapped),out.size());
+    }
+    static constexpr uint32_t kWorkViewMseOffset = 9u * kTrainMaxN;
+    static constexpr uint32_t kMaxJobs = (kTrainMaxEntries+63u)/64u+kTrainMaxTiles;
+    static constexpr uint32_t kMaskWords = ((kTrainMaxEntries+31u)/32u+kTrainMaxTiles)*64u;
+
+    struct Push {
+        uint32_t u0, u1, u2, u3; float f0, f1, f2, f3;
+        uint32_t options; float ema,alpha,trans;
+    };
+    static_assert(sizeof(Push) == 48, "push constants layout");
+    struct Buf {
+        VkBuffer buf = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        VkDeviceSize size = 0;
+        VkDeviceSize capacity = 0;
+        void* mapped = nullptr;
+        bool coherent = false;
+        uint32_t properties=0;
+    };
+    static double NowMs() {
+        using clock = std::chrono::steady_clock;
+        return std::chrono::duration<double, std::milli>(clock::now().time_since_epoch()).count();
+    }
+    static VkDeviceSize AlignUp(VkDeviceSize v, VkDeviceSize a) { return (v + a - 1u) & ~(a - 1u); }
+
+    // Two identical timestamp slots preserve the trace layout for fused passes.
+    void EmptyProfile() {
+        if (!profile_ || !TimestampSupported() || profile_count_+2u>64u) return;
+        for (int k=0;k<2;++k)
+            vkCmdWriteTimestamp(cmd_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,query_pool_,profile_count_++);
+    }
+    void Dispatch(PipelineSlot slot, uint32_t gx, uint32_t gy, uint32_t gz, Push pc, bool training=true) {
+        pc.options=training?(pc.options|options_):0u;
+        pc.ema=training && pc.u3>=tail_?ema_:0.f;
+        pc.alpha=0.003f;pc.trans=0.002f;
+        if(training && (slot==P_BANK_PROJECT || slot==P_SH_PROJECT || slot==P_GROUP_PROJECT || slot==P_LIGHT || slot==P_WAVE || slot==P_JOINT || slot==P_DUO)) {
+            const auto width=(slot==P_DUO || slot==P_WAVE || slot==P_JOINT || slot==P_LIGHT)?pc.u0:pc.u2;
+            if(width<336u) {
+                const float taper=width==84u?1.f:0.5f;
+                pc.alpha=std::max(pc.alpha,taper*train_alpha_);
+                pc.trans=std::max(pc.trans,taper*train_trans_);
+            }
+        }
+        pc.f2 = float(training ? geometry_ | stream_flags_ | (lean_==2u?2048u:0u) |
+            (adaptive_rank_?4096u:0u) | (atomic_?8192u:0u) | quality_flags_ : geometry_ & (3u | 16u));
+        const bool record_ts = profile_ && query_pool_ != VK_NULL_HANDLE &&
+            timestamp_valid_bits_ != 0u && profile_count_ + 2u <= 64u;
+        if (record_ts) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pool_, profile_count_++);
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_[slot]);
+        vkCmdPushConstants(cmd_, pl_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &pc);
+        if (slot==P_RANK && pc.u3!=0u) {
+            vkCmdDispatchIndirect(cmd_,bufs_[B_TILE_META].buf,(kMetaOverflow+20u)*sizeof(uint32_t));
+        } else if (slot==P_BB || ((slot==P_BC || slot==P_LEAN || slot==P_BM || slot==P_ATOM || slot==P_ABS || slot==P_MOMENT || slot==P_PACK || slot==P_DOT || slot==P_STRIP || slot==P_PIXEL || slot==P_PAIR || slot==P_FETCH || slot==P_LANE || slot==P_ADD || slot==P_ROW || slot==P_TWIN || slot==P_SPAN) && block_backward_)) {
+            vkCmdDispatchIndirect(cmd_,bufs_[B_TILE_META].buf,(kMetaOverflow+16u)*sizeof(uint32_t));
+        } else vkCmdDispatch(cmd_, gx, gy, gz);
+        if (record_ts) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pool_, profile_count_++);
+        VkMemoryBarrier mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        VkPipelineStageFlags dst=VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        if ((light_ && slot==P_BIN_FILL) || slot==P_LIGHT || slot==P_FB || ((slot==P_FC || slot==P_FM || slot==P_FCM || slot==P_DUO || slot==P_WAVE || slot==P_JOINT) && block_backward_)) {
+            mb.dstAccessMask |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+            dst |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+        }
+        vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, dst,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
+    void HostReadBarrier(VkCommandBuffer cb) {
+        VkMemoryBarrier mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
+
+    bool RunMomentBridge(const VkCommandBufferBeginInfo& bi,Push pc,std::string& err,double& waitMs) {
+        HostReadBarrier(cmd_);
+        if(vkEndCommandBuffer(cmd_)!=VK_SUCCESS || vkResetFences(device_,1,&fence_)!=VK_SUCCESS) {
+            err="Moment bridge end/reset failed"; return false;
+        }
+        VkSubmitInfo submit{};
+        submit.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submit.commandBufferCount=1;submit.pCommandBuffers=&cmd_;
+        double t0=NowMs();
+        if(vkQueueSubmit(queue_,1,&submit,fence_)!=VK_SUCCESS ||
+           vkWaitForFences(device_,1,&fence_,VK_TRUE,60000000000ull)!=VK_SUCCESS) {
+            err="Moment bridge submit/wait failed"; return false;
+        }
+        waitMs+=NowMs()-t0;
+        if(!InvalidateWhole(bufs_[B_TILE_META]) || !InvalidateWhole(bufs_[B_SLOTS])) {
+            err="Moment bridge invalidate failed"; return false;
+        }
+        auto* meta=static_cast<const uint32_t*>(bufs_[B_TILE_META].mapped);
+        auto rows=meta[kMetaOverflow+24u];
+        if(rows>kMomentRows || meta[kMetaOverflow]) {err="Moment bridge overflow";return false;}
+        auto* data=static_cast<uint32_t*>(bufs_[B_SLOTS].mapped)+kMomentRows;
+        if(rows && !reducer_(data,rows,err)) return false;
+        if(!FlushWhole(bufs_[B_SLOTS]) || vkBeginCommandBuffer(cmd_,&bi)!=VK_SUCCESS) {
+            err="Moment bridge resume failed"; return false;
+        }
+        vkCmdBindDescriptorSets(cmd_,VK_PIPELINE_BIND_POINT_COMPUTE,pl_,0,1,&desc_set_,0,nullptr);
+        pc.u0=rows;
+        if(rows) Dispatch(P_MOMENT_APPLY,(rows+63u)/64u,1u,1u,pc);
+        return true;
+    }
+    bool Needed(uint32_t i) const {
+        if(i==P_GROUP_PROJECT || i==P_GROUP_ADAM) return grouped_ || (!preview_mode_ && reserved_sh_>=9);
+        if(preview_mode_ && grouped_ && (i==P_SH_PROJECT || i==P_SH_ADAM)) return false;
+        if(i>=P_SH_PROJECT && i<=P_SH_APPLY) return reserved_sh_ && (i!=P_SH_APPLY || !preview_mode_ || need_density_);
+        if (i==P_PACK || i==P_MOMENT_APPLY) return bool(reducer_);
+        if (!preview_mode_) return true;
+        if(higher_ && (i==P_BANK_PROJECT || i==P_BANK_ADAM || i==P_BANK_APPLY)) return false;
+        if(i==P_EYE_A || i==P_EYE_B) return eye_;
+        if(eye_ && (i==P_BANK_REDUCE || i==P_BANK_ADAM)) return false;
+        if(i>=P_BANK_PROJECT && i<=P_BANK_APPLY) return bank_ && (i<P_BANK_MARK || need_density_);
+        if(bank_ && (i==P_PF || i==P_RA || i==P_REDUCE_PARAMS || i==P_DENS_MARK || i==P_DENS_APPLY)) return false;
+        if (i>=P_DENS_MARK && i<=P_DENS_APPLY) return need_density_;
+        switch (i) {
+            case P_PF: return fused_;
+            case P_BAND: return sweep_==1u;
+            case P_AXIS: return sweep_==2u;
+            case P_AFFINE1: return affine_ && sweep_!=1u;
+            case P_AFFINE2: return affine_ && !sweep_;
+            case P_LF: return fused_ && !patch_loss_ && !affine_ && !pool_;
+            case P_LOSS_SSIM1: return !patch_loss_ && !affine_ && !pool_;
+            case P_POOL: return pool_!=0u;
+            case P_PATCH: return patch_loss_;
+            case P_PROJECT: case P_BIN_COUNT: case P_LOSS_BASE: case P_LOSS_SSIM2: return !fused_;
+            case P_RA: return merged_adam_;
+            case P_ADAM: return !merged_adam_;
+            case P_WARP: return (stream_flags_&512u) && !rank_sort_;
+            case P_RANK: return rank_sort_ && !reg_ && !order_;
+            case P_COOP: return order_!=0u;
+            case P_REG: return reg_;
+            case P_DUO: return duo_ && (!light_ || wave_until_);
+            case P_LIGHT: return light_!=0u;
+            case P_WAVE:return wave_until_!=0 && (!joint_ || joint_>84u);
+            case P_JOINT:return joint_!=0;
+            case P_LANE:return lane_==1u;
+            case P_ADD:return lane_==2u;
+            case P_TWIN:return lane_==3u;
+            case P_SPAN:return lane_==4u;
+            case P_DOT: return dot_;
+            case P_SORT: return !(stream_flags_&512u);
+            case P_FM: return !duo_ && lean_==3u && (tune_ || !(cache_mode_&1u));
+            case P_FCM: return !duo_ && lean_==3u && (tune_ || (cache_mode_&1u));
+            case P_BM: return lean_==3u && !atomic_;
+            case P_PAIR: return contract_==1u;
+            case P_FETCH: return contract_==2u;
+            case P_STRIP: return strip_==1u;
+            case P_PIXEL: return strip_==2u;
+            case P_ROW:return (options_&96u)!=0u;
+            case P_ATOM: return !(options_&96u) && !lane_ && !contract_ && !strip_ && !dot_ && atomic_ && !abs_rank_ && !moment_;
+            case P_ABS: return abs_rank_;
+            case P_MOMENT: return !contract_ && moment_ && !reducer_;
+            case P_FORWARD: return lean_!=3u && (tune_ || (!(cache_mode_&1u) && !block_backward_));
+            case P_FB: return lean_!=3u && (tune_ || (!(cache_mode_&1u) && block_backward_));
+            case P_FC: return lean_!=3u && (tune_ || (cache_mode_&1u));
+            case P_BC: return (cache_mode_&2u)!=0;
+            case P_BB: return !lean_ && (tune_ || (!(cache_mode_&2u) && block_backward_));
+            case P_STREAM: return !lean_ && (stream_flags_&192u) && (tune_ || (!(cache_mode_&2u) && !block_backward_));
+            case P_LEAN: return lean_==1u || lean_==2u;
+            case P_PIPE: case P_PORTABLE: case P_BACKWARD: return !(stream_flags_&192u);
+            default: return true;
+        }
+    }
+    bool CreatePipelines(std::string& err) {
+        VkDescriptorSetLayoutBinding binds[B_COUNT]{};
+        for (uint32_t i = 0; i < B_COUNT; ++i) {
+            binds[i].binding = i;
+            binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            binds[i].descriptorCount = 1;
+            binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo dslci{};
+        dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dslci.bindingCount = B_COUNT;
+        dslci.pBindings = binds;
+        if (vkCreateDescriptorSetLayout(device_, &dslci, nullptr, &dsl_) != VK_SUCCESS) {
+            err = "vkCreateDescriptorSetLayout failed";
+            return false;
+        }
+        VkPushConstantRange pcr{};
+        pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        pcr.offset = 0;
+        pcr.size = sizeof(Push);
+        VkPipelineLayoutCreateInfo plci{};
+        plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        plci.setLayoutCount = 1;
+        plci.pSetLayouts = &dsl_;
+        plci.pushConstantRangeCount = 1;
+        plci.pPushConstantRanges = &pcr;
+        if (vkCreatePipelineLayout(device_, &plci, nullptr, &pl_) != VK_SUCCESS) {
+            err = "vkCreatePipelineLayout failed";
+            return false;
+        }
+        struct Spv { const uint32_t* words; size_t bytes; const char* name; };
+        const Spv spvs[P_COUNT] = {
+            { vk::kSpv_igs_train_clear_counts, vk::kSpv_igs_train_clear_counts_Bytes, "clear_counts" },
+            { vk::kSpv_igs_train_project, vk::kSpv_igs_train_project_Bytes, "project" },
+            { vk::kSpv_igs_train_bin_count, vk::kSpv_igs_train_bin_count_Bytes, "bin_count" },
+            { vk::kSpv_igs_train_prefix, vk::kSpv_igs_train_prefix_Bytes, "prefix" },
+            { vk::kSpv_igs_train_bin_fill, vk::kSpv_igs_train_bin_fill_Bytes, "bin_fill" },
+            { vk::kSpv_igs_train_sort, vk::kSpv_igs_train_sort_Bytes, "sort" },
+            { vk::kSpv_igs_train_forward, vk::kSpv_igs_train_forward_Bytes, "forward" },
+            { vk::kSpv_igs_train_loss_base, vk::kSpv_igs_train_loss_base_Bytes, "loss_base" },
+            { vk::kSpv_igs_train_loss_ssim1, vk::kSpv_igs_train_loss_ssim1_Bytes, "loss_ssim1" },
+            { vk::kSpv_igs_train_loss_ssim2, vk::kSpv_igs_train_loss_ssim2_Bytes, "loss_ssim2" },
+            { vk::kSpv_igs_train_reduce_mse, vk::kSpv_igs_train_reduce_mse_Bytes, "reduce_mse" },
+            { vk::kSpv_igs_train_backward, vk::kSpv_igs_train_backward_Bytes, "backward" },
+            { vk::kSpv_igs_train_reduce_params, vk::kSpv_igs_train_reduce_params_Bytes, "reduce_params" },
+            { vk::kSpv_igs_train_adam, vk::kSpv_igs_train_adam_Bytes, "adam" },
+            { vk::kSpv_igs_train_backward_pipe, vk::kSpv_igs_train_backward_pipe_Bytes, "backward_pipe" },
+            { vk::kSpv_igs_train_backward_portable, vk::kSpv_igs_train_backward_portable_Bytes, "backward_portable" },
+            { nullptr, 0u, "backward_stream" },
+            { nullptr, 0u, "dens_mark" },
+            { nullptr, 0u, "dens_cut" },
+            { nullptr, 0u, "dens_scan" },
+            { nullptr, 0u, "dens_prefix" },
+            { nullptr, 0u, "dens_apply" },
+            { nullptr, 0u, "sort_warp" },
+            { nullptr, 0u, "forward_block" },
+            { nullptr, 0u, "backward_block" },
+            { nullptr, 0u, "forward_cache" },
+            { nullptr, 0u, "backward_cache" },
+            { nullptr, 0u, "project_fused" },
+            { nullptr, 0u, "loss_fused" },
+            { nullptr, 0u, "reduce_adam" },
+            { nullptr, 0u, "backward_lean" },
+            { nullptr, 0u, "sort_rank" },
+            { nullptr, 0u, "forward_mask" },
+            { nullptr, 0u, "forward_cache_mask" },
+            { nullptr, 0u, "backward_mask" },
+            { nullptr, 0u, "backward_atom" },
+            { nullptr, 0u, "loss_patch" },
+            { nullptr, 0u, "backward_abs" },
+            { nullptr, 0u, "backward_moment" },
+            { nullptr, 0u, "backward_pack" },
+            { nullptr, 0u, "moment_apply" },
+            { nullptr, 0u, "bank_project" },
+            { nullptr, 0u, "bank_reduce" },
+            { nullptr, 0u, "bank_adam" },
+            { nullptr, 0u, "bank_mark" },
+            { nullptr, 0u, "bank_apply" },
+            { nullptr, 0u, "sort_reg" },
+            { nullptr, 0u, "forward_duo" },
+            { nullptr, 0u, "backward_dot" },
+            { nullptr, 0u, "affine_ssim" },
+            { nullptr, 0u, "affine_loss" },
+            { nullptr, 0u, "backward_strip" },
+            { nullptr, 0u, "backward_pixel" },
+            { nullptr, 0u, "backward_pair" },
+            { nullptr, 0u, "backward_fetch" },
+            { nullptr, 0u, "sort_coop" },
+            { nullptr, 0u, "eye_a" },
+            { nullptr, 0u, "eye_b" },
+            { nullptr, 0u, "sh_project" },
+            { nullptr, 0u, "sh_adam" },
+            { nullptr, 0u, "sh_apply" },
+            { nullptr, 0u, "forward_wave" },
+            { nullptr, 0u, "backward_lane" },
+            { nullptr, 0u, "backward_add" },
+            { nullptr, 0u, "loss_pool" },
+            { nullptr, 0u, "forward_light" },
+            { nullptr, 0u, "group_project" },
+            { nullptr, 0u, "group_adam" },
+            { nullptr, 0u, "forward_joint" },
+            { nullptr, 0u, "backward_row" },
+            { nullptr, 0u, "backward_twin" },
+            { nullptr, 0u, "backward_span" },
+            { nullptr, 0u, "loss_band" },
+            { nullptr, 0u, "loss_axis" },
+        };
+        for (uint32_t i = 0; i < P_COUNT; ++i) {
+            if (!shuffle32_ && (i == P_PIPE || i == P_BACKWARD)) continue;
+            // Banked density shaders do not require a 32-lane subgroup.
+            if (!StreamSupported() && (i == P_STREAM || i==P_JOINT || i==P_LIGHT || i==P_WAVE || i==P_DUO || i==P_BAND || i==P_AXIS || i==P_POOL || i==P_AFFINE2 || (i>=P_WARP && i<=P_MOMENT_APPLY && i!=P_RA))) continue;
+            if ((i==P_COOP || i==P_REG || i==P_RANK || i==P_PATCH) && !RankSupported()) continue;
+            if (((i==P_PAIR || i==P_FETCH || i==P_LANE || i==P_ADD || i==P_ROW || i==P_TWIN || i==P_SPAN || i==P_STRIP || i==P_PIXEL || i==P_DOT || i==P_ATOM || i==P_ABS || i==P_MOMENT || i==P_PACK || i==P_MOMENT_APPLY) && !SupportsAtom()) || !Needed(i)) continue;
+            if (!spvs[i].words) continue;
+            VkShaderModuleCreateInfo smci{};
+            smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            smci.codeSize = spvs[i].bytes;
+            smci.pCode = spvs[i].words;
+            VkShaderModule sm = VK_NULL_HANDLE;
+            VkResult vr = vkCreateShaderModule(device_, &smci, nullptr, &sm);
+            if (vr != VK_SUCCESS) {
+                err = std::string("vkCreateShaderModule failed: ") + spvs[i].name;
+                return false;
+            }
+            VkComputePipelineCreateInfo cpci{};
+            cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+            cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            cpci.stage.module = sm;
+            cpci.stage.pName = "main";
+            cpci.layout = pl_;
+            vr = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipes_[i]);
+            vkDestroyShaderModule(device_, sm, nullptr);
+            if (vr != VK_SUCCESS) {
+                err = std::string("vkCreateComputePipelines failed: ") + spvs[i].name +
+                      " (" + std::to_string(static_cast<int>(vr)) + ")";
+                return false;
+            }
+        }
+        VkDescriptorPoolSize psize{};
+        psize.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        psize.descriptorCount = 2u * B_COUNT;
+        VkDescriptorPoolCreateInfo dpci{};
+        dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dpci.maxSets = 2;
+        dpci.poolSizeCount = 1;
+        dpci.pPoolSizes = &psize;
+        if (vkCreateDescriptorPool(device_, &dpci, nullptr, &desc_pool_) != VK_SUCCESS) {
+            err = "vkCreateDescriptorPool failed";
+            return false;
+        }
+        VkDescriptorSetAllocateInfo dsai{};
+        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = desc_pool_;
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &dsl_;
+        if (vkAllocateDescriptorSets(device_, &dsai, &desc_set_) != VK_SUCCESS ||
+            vkAllocateDescriptorSets(device_, &dsai, &alt_set_) != VK_SUCCESS) {
+            err = "vkAllocateDescriptorSets failed";
+            return false;
+        }
+        return true;
+    }
+
+    bool AllocateBuffers(std::string& err) {
+        const VkDeviceSize target_bytes =
+            VkDeviceSize(kTrainMaxViews) * (VkDeviceSize(kTrainMaxN) + kTrainLowN) * sizeof(IgsFloat4);
+        const bool ok =
+            EnsureBuffer(bufs_[B_GAUSS], StateBytes(), true, err) &&
+            EnsureBuffer(bufs_[B_PROJ], VkDeviceSize(kTrainMaxGauss) * sizeof(IgsTrainProjGpu), false, err) &&
+            EnsureBuffer(bufs_[B_VIEW], VkDeviceSize(kTrainMaxViews) * sizeof(IgsTrainViewGpu), false, err) &&
+            EnsureBuffer(bufs_[B_TARGET], target_bytes, false, err) &&
+            EnsureBuffer(bufs_[B_WORK], (VkDeviceSize(9) * kTrainMaxN + kTrainMaxCalls +
+                         (StreamSupported() && (!preview_mode_ || tune_ || block_backward_) ?64u*kMaxJobs:0u)) * sizeof(IgsFloat4), true, err) &&
+            EnsureBuffer(bufs_[B_TILE_META], (VkDeviceSize(3) * kTrainMaxTiles + 64 + kMaxJobs +
+                         (StreamSupported() && (!preview_mode_ || lean_==3u)?kMaskWords:0u)) * sizeof(uint32_t), false, err) &&
+            EnsureBuffer(bufs_[B_TILE_ENTRY], VkDeviceSize(kTrainMaxEntries) * sizeof(uint32_t), false, err) &&
+            EnsureBuffer(bufs_[B_SLOTS], (reducer_ ? VkDeviceSize(kMomentRows)*(half_rows_?33u:65u)
+                        : VkDeviceSize(kTrainMaxGauss)*kTrainSlotsPerGauss)*sizeof(uint32_t), false, err) &&
+            EnsureBuffer(bufs_[B_TILE_GRAD], StateBytes(), true, err) &&
+            EnsureBuffer(bufs_[B_PPARAM], VkDeviceSize(kTrainMaxGauss) * sizeof(IgsPParamGpu), true, err) &&
+            EnsureBuffer(bufs_[B_LOOKUP], 4096u * sizeof(float)+centers_.size()*sizeof(IgsFloat4), false, err);
+        if (!ok) return false;
+        std::memset(bufs_[B_PPARAM].mapped, 0, size_t(bufs_[B_PPARAM].size));
+        auto* lut = static_cast<float*>(bufs_[B_LOOKUP].mapped);
+        if(!centers_.empty()) std::memcpy(lut+4096u,centers_.data(),centers_.size()*sizeof(IgsFloat4));
+        for (int q = 0; q < 4096; ++q) {
+            const float hi = float(q + 1) / 4096.0f;
+            if (hi <= 0.003f) { lut[q] = 0.0f; continue; }
+            const float d2 = std::min(10.0f, 2.0f * std::log(hi / 0.003f));
+            lut[q] = std::sqrt(std::max(0.0f, d2));
+        }
+        if (!FlushWhole(bufs_[B_PPARAM]) || !FlushWhole(bufs_[B_LOOKUP])) {
+            err = "pparam init flush failed";
+            return false;
+        }
+        return true;
+    }
+
+    void UpdateDescriptors() {
+        static_assert(sizeof(IgsGaussGpu)*kTrainMaxGauss >= sizeof(float)*kTrainMaxEntries*9u,
+                      "both model buffers must fit the tile gradient scratch");
+        UpdateSet(desc_set_,false);
+        UpdateSet(alt_set_,true);
+    }
+    void UpdateSet(VkDescriptorSet set,bool swapModel) {
+        VkDescriptorBufferInfo bi[B_COUNT]{};
+        VkWriteDescriptorSet writes[B_COUNT]{};
+        for (uint32_t i = 0; i < B_COUNT; ++i) {
+            const uint32_t j=swapModel && i==B_GAUSS ? uint32_t(B_TILE_GRAD) :
+                swapModel && i==B_TILE_GRAD ? uint32_t(B_GAUSS):i;
+            bi[i].buffer = bufs_[j].buf;
+            bi[i].offset = 0;
+            bi[i].range = VK_WHOLE_SIZE;
+            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].dstSet = set;
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[i].pBufferInfo = &bi[i];
+        }
+        vkUpdateDescriptorSets(device_, B_COUNT, writes, 0, nullptr);
+    }
+
+    void DestroyBuffer(Buf& b) {
+        if (b.mapped && b.mem && device_ != VK_NULL_HANDLE) vkUnmapMemory(device_, b.mem);
+        if (b.buf && device_ != VK_NULL_HANDLE) vkDestroyBuffer(device_, b.buf, nullptr);
+        if (b.mem && device_ != VK_NULL_HANDLE) vkFreeMemory(device_, b.mem, nullptr);
+        b = Buf{};
+    }
+
+    bool EnsureBuffer(Buf& b, VkDeviceSize bytes, bool output_mode, std::string& err) {
+        if (bytes == 0) bytes = 4;
+        if (bytes <= b.capacity) { b.size = bytes; return true; }
+        DestroyBuffer(b);
+        const VkDeviceSize req_size = AlignUp(std::max<VkDeviceSize>(256, bytes), non_coherent_atom_);
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = req_size;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        if (&b==&bufs_[B_TILE_META]) bci.usage|=VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(device_, &bci, nullptr, &b.buf) != VK_SUCCESS) {
+            err = "vkCreateBuffer failed";
+            return false;
+        }
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(device_, b.buf, &req);
+        int32_t best = -1;
+        int best_score = -1000;
+        for (uint32_t i = 0; i < mem_props_.memoryTypeCount; ++i) {
+            if ((req.memoryTypeBits & (1u << i)) == 0u) continue;
+            const VkMemoryPropertyFlags f = mem_props_.memoryTypes[i].propertyFlags;
+            if (!(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) continue;
+            const bool hc = (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+            const bool ca = (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+            const bool dl = (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+            int score = 0;
+            if (output_mode) score = (dl ? 4 : 0) + (ca ? 16 : 0) + (hc ? 4 : 0);
+            else score = (dl ? 4 : 0) + (hc ? 8 : 0) + (!ca ? 2 : 0);
+            if (score > best_score) { best_score = score; best = static_cast<int32_t>(i); }
+        }
+        if (best < 0) { err = "no HOST_VISIBLE memory type"; DestroyBuffer(b); return false; }
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = static_cast<uint32_t>(best);
+        if (vkAllocateMemory(device_, &mai, nullptr, &b.mem) != VK_SUCCESS) {
+            err = "vkAllocateMemory failed"; DestroyBuffer(b); return false;
+        }
+        if (vkBindBufferMemory(device_, b.buf, b.mem, 0) != VK_SUCCESS) {
+            err = "vkBindBufferMemory failed"; DestroyBuffer(b); return false;
+        }
+        if (vkMapMemory(device_, b.mem, 0, VK_WHOLE_SIZE, 0, &b.mapped) != VK_SUCCESS) {
+            err = "vkMapMemory failed"; DestroyBuffer(b); return false;
+        }
+        b.size = bytes;
+        b.capacity = req_size;
+        b.coherent = (mem_props_.memoryTypes[best].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+        b.properties=mem_props_.memoryTypes[best].propertyFlags;
+        return true;
+    }
+
+    bool FlushWhole(const Buf& b) {
+        if (b.coherent || !b.mem) return true;
+        VkMappedMemoryRange mr{};
+        mr.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        mr.memory = b.mem;
+        mr.offset = 0;
+        mr.size = VK_WHOLE_SIZE;
+        return vkFlushMappedMemoryRanges(device_, 1, &mr) == VK_SUCCESS;
+    }
+
+    bool InvalidateWhole(const Buf& b) {
+        if (b.coherent || !b.mem) return true;
+        VkMappedMemoryRange mr{};
+        mr.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        mr.memory = b.mem;
+        mr.offset = 0;
+        mr.size = VK_WHOLE_SIZE;
+        return vkInvalidateMappedMemoryRanges(device_, 1, &mr) == VK_SUCCESS;
+    }
+
+    bool ready_ = false;
+    VkInstance instance_ = VK_NULL_HANDLE;
+    VkPhysicalDevice phys_dev_ = VK_NULL_HANDLE;
+    VkDevice device_ = VK_NULL_HANDLE;
+    VkQueue queue_ = VK_NULL_HANDLE;
+    uint32_t queue_family_ = 0;
+    VkPhysicalDeviceMemoryProperties mem_props_{};
+    VkDeviceSize non_coherent_atom_ = 1;
+    VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
+    VkCommandBuffer cmd_ = VK_NULL_HANDLE;
+    VkFence fence_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl_ = VK_NULL_HANDLE;
+    VkPipelineLayout pl_ = VK_NULL_HANDLE;
+    VkPipeline pipes_[P_COUNT]{};
+    VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
+    VkDescriptorSet desc_set_ = VK_NULL_HANDLE;
+    VkDescriptorSet alt_set_ = VK_NULL_HANDLE;
+    Buf bufs_[B_COUNT]{};
+    std::string device_name_;
+    uint32_t subgroup_size_ = 0;
+    uint32_t subgroup_ops_ = 0, shared_bytes_ = 0, descriptor_limit_ = 0;
+    uint32_t n_views_ = 0;
+    uint32_t packed_width_ = 0, geometry_ = 0;
+    uint32_t resident_count_ = 0, stream_flags_ = 0;
+    bool block_backward_=false;
+    uint32_t cache_mode_=0;
+    bool fused_=false,merged_adam_=false;
+    uint32_t lean_=0;
+    bool rank_sort_=false,adaptive_rank_=false;
+    bool prefer_local_=false;
+    bool atomic_=false, preview_mode_=false, need_density_=false, tune_=false;
+    bool patch_loss_=false;
+    bool abs_rank_=false;
+    bool moment_=false;
+    bool bank_=false, affine_=false;
+    uint32_t sweep_=0;
+    uint32_t wave_until_=0,lane_=0,light_=0,joint_=0;
+    uint32_t pool_=0;
+    std::vector<IgsFloat4> centers_;
+    float l1_weight_=0,ssim_weight_=0;
+    uint32_t higher_=0,reserved_sh_=0,sh2_=1,sh3_=1;
+    bool grouped_=false;
+    bool eye_=false;
+    uint32_t options_=0,tail_=0;
+    float ema_=0,train_alpha_=0,train_trans_=0;
+    uint32_t order_=0;
+    bool reg_=false, duo_=false, dot_=false;
+    uint32_t strip_=0,contract_=0;
+    MomentReducer reducer_;
+    bool half_rows_=false;
+    double bridge_ms_=0, bridge_wait_ms_=0;
+    uint32_t quality_flags_=0;
+    uint32_t rates_=0;
+    uint32_t shader_features_=0;
+    uint32_t segments_ = 0;
+    uint32_t dense_tile_max_ = 0;
+    double dbg_final_x_ = 0.0, dbg_mse_pixel_ = 0.0, dbg_loss_x_ = 0.0;
+    double dbg_view_mse_ = 0.0, dbg_target_x_ = 0.0, dbg_tilegrad0_ = 0.0;
+    VkQueryPool query_pool_ = VK_NULL_HANDLE;
+    uint32_t timestamp_valid_bits_ = 0u;
+    float timestamp_period_ = 1.0f;
+    bool profile_ = false;
+    bool pipeline_backward_ = false;
+    bool portable_backward_ = false, shuffle32_ = false;
+    uint32_t profile_count_ = 0u;
+    std::vector<double> profile_ms_;
+};
+
+}  // namespace loopgs::igs
