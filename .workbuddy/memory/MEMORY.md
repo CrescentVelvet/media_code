@@ -21,6 +21,11 @@
 - 未解决：768²/384² 在 App 内加载失败（注意力工作区 GB 级，App 配额 216–422 MB）。**定案走同事路线：NPU 主干 + Maleoon 955 GPU Vulkan FA2**，公开版 omg 融不出 `LmFlashAttentionFp16`（别再试）。
 - 数据集目录已重组：`D:\dataset\测试数据\前馈重建训练结果\端侧部署\` 下放 App 工程、归档 `k9050_deploy_r256`、同事两个答复包（`kirin9050_full_open_kit_20261223` 含全部源码）。
 - 工具坑：PowerShell 内联 bash 吞 `$var`（涉及 rm 必须写脚本文件）；bundle 解包按大小判重；App 源码改动要同步到数据集副本。
+## InstantGS 手机端（2026-12-30 起）
+
+- 峰哥指定 `instantgs/InstantGS-Studio/` 为后续唯一默认开发基线。先读该目录 README.md、MIGRATION.md 与 `instantgs/APP_CHANGES_k9050.md` §17。新优化逐项独立提交。旧 `instantgs/app_src`、`instantgs/vk_igs` 和 18 号脚本留给严格 SH1 回归。
+- 在 Studio 内改 app_src、vk_igs、ArkTS 和补丁。用 `instantgs/19_build_studio.ps1` 从未集成的 LoopGS 依赖重新生成 runtime，不直接改副本。应用标识 `com.example.myapplication` 与空白模板重名。分别报告点击到首帧、实际步数和训练耗时。
+
 ## U-MVP（2026-12-04）
 
 - 入口 `umvp/README.md`（环境/硬约束）+ `EXPERIMENTS.md`（实测）。官方仓 `~/repos/UMVP`，env **`umvp`**（py3.11+torch2.9.1+cu130+gcc12）。**不能 clone mvp env**（torch 2.4.1 vs 2.9.1，CUDA 扩展按 ABI 编）。权重 `D:\wheel\umvp\umvp_960x540.pt`。
