@@ -765,6 +765,22 @@ void network128(uint off,uint count,uint tile,uint lane) {
     if(lane+32u<count)tileEntries[off+lane+32u]=emit_key(b,tile);
 }
 #endif
+#ifdef K_SORT_REG
+// Two sorted 32-key sequences per subgroup. Register exchange replaces
+// the first shared-memory merge and its group synchronisations.
+void register_start(uint off,uint count,uint kpow,uint tid) {
+    uint lane=gl_SubgroupInvocationID;
+    for(uint first=gl_SubgroupID*64u;first<kpow;first+=512u) {
+        uint i=first+lane;
+        uint x=shuffle_sort(i<count?tileEntries[off+i]:0xffffffffu,i);
+        uint y=shuffle_sort(i+32u<count?tileEntries[off+i+32u]:0xffffffffu,i+32u);
+        bool up=(i&64u)==0u;
+        uint a=up?min(x,y):max(x,y),b=up?max(x,y):min(x,y);
+        s_keys[i]=shuffle_merge(a,i,64u);
+        s_keys[i+32u]=shuffle_merge(b,i+32u,64u);
+    }
+}
+#endif
 #ifdef K_SORT_RANK
 // Exact two-level order: histogram high depth bits, then rank the full
 // 32-bit keys inside their bin. Unlike an atomic scatter alone this preserves
@@ -870,12 +886,18 @@ void sort_tiles() {
     if (count>kSortMax) {
         dense_sort(off,count,kpow,tid);
     } else {
+#ifdef K_SORT_REG
+        register_start(off,count,kpow,tid);
+        barrier();
+        for (uint k=128u;k<=kpow;k*=2u) {
+#else
         for (uint i=tid; i<kpow; i+=256u) {
             uint v=i<count?tileEntries[off+i]:0xffffffffu;
             s_keys[i]=shuffle_sort(v,i);
         }
         barrier();
         for (uint k=64u;k<=kpow;k*=2u) {
+#endif
             for (uint j=k/2u;j>=32u;j/=2u) {
                 for (uint pair=tid;pair<kpow/2u;pair+=256u) {
                     uint i=pair+(pair&~(j-1u));
