@@ -11,13 +11,13 @@
 # 用法（WSL 或 Windows: wsl -e bash /mnt/c/code/media_code/dubai_h100/31_ue_3dgs_upload.sh）：
 #   bash /mnt/c/code/media_code/dubai_h100/31_ue_3dgs_upload.sh
 # 环境变量：
-#   UE_SRC=/mnt/f/UE_3DGS_Render_002  UE_DST=$DATASETS_DIR/ue_3dgs_render_002/parts  H100_SSH=hq_h100
+#   UE_SRC=/mnt/d/dataset/训练数据/UE_3DGS_Render_002  UE_DST=$DATASETS_DIR/ue_3dgs_render_002/parts  H100_SSH=hq_h100
 #   UE_ORDER=size|name  UE_TIMEOUT=180（rsync --timeout 秒）  UE_MAX_RETRY=200
 set -o pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/_env.sh"
 
-SRC="${UE_SRC:-/mnt/f/UE_3DGS_Render_002}"
+SRC="${UE_SRC:-/mnt/d/dataset/训练数据/UE_3DGS_Render_002}"  # 2026-12-30 从 F: 移到 D:\dataset\训练数据\
 DST="${UE_DST:-$DATASETS_DIR/ue_3dgs_render_002/parts}"
 HOST_="${H100_SSH:-hq_h100}"
 ORDER="${UE_ORDER:-size}"
