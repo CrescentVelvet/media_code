@@ -26,6 +26,8 @@ MAX_RETRY="${UE_MAX_RETRY:-200}"
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o Compression=no)
 RSYNC_SSH="ssh ${SSH_OPTS[*]}"
 log() { echo "[$(date '+%F %T')] $*"; }
+log_err() { echo "[$(date '+%F %T')] $*" >&2; }
+is_int() { [[ "$1" =~ ^-?[0-9]+$ ]]; }
 ssh_run() { ssh "${SSH_OPTS[@]}" "$HOST_" "$@"; }
 
 # 连不上就退避重试；只用于「必须拿到输出」的远端命令（stat 用 `|| echo -1` 保证有输出）
@@ -34,7 +36,7 @@ ssh_wait() {
     while :; do
         out=$(ssh_run "$cmd" 2>/dev/null)
         if [ $? -eq 0 ]; then printf '%s' "$out"; return 0; fi
-        i=$((i + 1)); log "  ⚠️ ssh 失败（第 $i 次），${wait}s 后重试"; sleep "$wait"
+        i=$((i + 1)); log_err "  ⚠️ ssh 失败（第 $i 次），${wait}s 后重试"; sleep "$wait"
         wait=$((wait * 2)); [ "$wait" -gt 300 ] && wait=300
     done
 }
@@ -51,7 +53,7 @@ fi
 total=${#files[@]}
 log "🚀 UE_3DGS_Render_002 → $HOST_:$DST  ($total 个 zip，order=$ORDER)"
 
-while :; do out=$(ssh_wait "mkdir -p '$DST' && echo OK"); [ -n "$out" ] && break; done
+while :; do out=$(ssh_wait "mkdir -p '$DST' && rm -f '$DST/../_UPLOAD_DONE' && echo OK"); [ -n "$out" ] && break; done
 log "远端目录就绪: $DST"
 
 round=0
@@ -70,6 +72,7 @@ while :; do
             empty_n=$((empty_n + 1)); continue
         fi
         rfinal=$(ssh_wait "stat -c %s '$DST/$base' 2>/dev/null || echo -1")
+        is_int "$rfinal" || { log "❌ rfinal 非数字: [$rfinal]"; exit 1; }
         if [ "$rfinal" = "$lsize" ]; then
             log "[$idx/$total] ✅ 已存在且大小一致，跳过 $base"
             skip_n=$((skip_n + 1)); byte_done=$((byte_done + lsize)); continue
@@ -85,6 +88,7 @@ while :; do
         fi
         part="$DST/$base.part"
         cur=$(ssh_wait "stat -c %s '$part' 2>/dev/null || echo 0")
+        is_int "$cur" || { log "❌ cur 非数字: [$cur]"; exit 1; }
         if [ "$cur" -gt "$lsize" ]; then
             log "⚠️ .part 过大（$cur > $lsize），删除重传"
             ssh_wait "rm -f '$part' && echo OK" >/dev/null; cur=0
@@ -99,6 +103,7 @@ while :; do
             rsync --append-verify --partial --timeout="$RSTIMEOUT" -e "$RSYNC_SSH" "$f" "$HOST_:$part"
             rc=$?
             cur=$(ssh_wait "stat -c %s '$part' 2>/dev/null || echo 0")
+        is_int "$cur" || { log "❌ cur 非数字: [$cur]"; exit 1; }
             if [ "$rc" -eq 0 ] && [ "$cur" = "$lsize" ]; then ok=1; break; fi
             if [ "$cur" -gt "$last" ]; then
                 retry=0; backoff=15; last="$cur"
@@ -133,5 +138,23 @@ while :; do
     sleep 60
 done
 
+# 最终硬校验：逐个数远端最终文件大小，必须全部等于本地；否则不写 _UPLOAD_DONE
+verify_ok=1; vn=0; vbytes=0
+for f in "${files[@]}"; do
+    base=$(basename "$f")
+    [ -f "$f" ] || { log "❌ 校验时源文件不见了: $f"; exit 2; }
+    lsize=$(stat -c %s "$f")
+    [ "$lsize" -lt 1024 ] && continue
+    rsize=$(ssh_wait "stat -c %s '$DST/$base' 2>/dev/null || echo -1")
+    if is_int "$rsize" && [ "$rsize" = "$lsize" ]; then
+        vn=$((vn + 1)); vbytes=$((vbytes + lsize))
+    else
+        log "❌ 最终校验不一致: $base 本地=$lsize 远端=[$rsize]"; verify_ok=0
+    fi
+done
+if [ "$verify_ok" != "1" ]; then
+    log "❌ 最终校验未通过（$vn 个一致），不写 _UPLOAD_DONE；重跑脚本继续补"; exit 1
+fi
+log "🔍 最终大小校验通过：$vn 个非空 zip / $(awk -v b="$vbytes" 'BEGIN{printf "%.1f", b/1073741824}') GiB"
 out=$(ssh_wait "date -u '+%F %T UTC' > '$DST/../_UPLOAD_DONE' && echo OK")
 log "✅ 全部完成，远端标记 $DST/../_UPLOAD_DONE ($out)"

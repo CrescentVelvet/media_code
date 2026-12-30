@@ -470,7 +470,7 @@ wsl -e bash -lc 'ssh hq_h100 "ls -lh /share_data/hq-gsced-sc/hq_gsced_sc_qm54ret
 > ⚠️ 日志是 UTF-8 无 BOM：Windows PowerShell 5.1 的 `Get-Content` 默认按 ANSI/GBK 读会显示乱码，加 `-Encoding UTF8`（或用 PowerShell 7 / VSCode 打开）即可；不是日志/数据坏了。
 > 源目录 `D:\dataset\训练数据\UE_3DGS_Render_002`（原 `F:` 移动盘掉了，12-30 复制到 D:）：若源文件不见了，脚本会报「源文件不见了」并退出，已传的 `*.part` 保留；路径变了用 `UE_SRC=<新路径>` 重跑即可续传。
 >
-断线或关机后重跑同一条 `wsl -e bash .../31_ue_3dgs_upload.sh` 会自动从 `.part` 续传；全部完成后远端出现
+断线或关机后重跑同一条 `wsl -e bash .../31_ue_3dgs_upload.sh` 会自动从 `.part` 续传；脚本结束时逐个复核远端大小=本地大小后才写（启动时会先删旧标记）
 `ue_3dgs_render_002/_UPLOAD_DONE`。数据为 1,636 case / 314,771 帧、2048² OPENCV、depth PNG 8-bit RGB（24-bit 打包）；
 之后要训练可复用 `23i` / `14_ue_convert.sh`，但注意本批只有 33,885 帧带 `masks`（其余 `mask_path` 为空）。
 ## 4. 训练注意事项（都是 2026-12-24 实际踩过的坑）
