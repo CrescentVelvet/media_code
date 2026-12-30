@@ -1273,7 +1273,7 @@ private:
             { vk::kSpv_igs_train_forward_light, vk::kSpv_igs_train_forward_light_Bytes, "forward_light" },
             { vk::kSpv_igs_train_group_project, vk::kSpv_igs_train_group_project_Bytes, "group_project" },
             { vk::kSpv_igs_train_group_adam, vk::kSpv_igs_train_group_adam_Bytes, "group_adam" },
-            { nullptr, 0u, "forward_joint" },
+            { vk::kSpv_igs_train_forward_joint, vk::kSpv_igs_train_forward_joint_Bytes, "forward_joint" },
             { vk::kSpv_igs_train_backward_row, vk::kSpv_igs_train_backward_row_Bytes, "backward_row" },
             { vk::kSpv_igs_train_backward_twin, vk::kSpv_igs_train_backward_twin_Bytes, "backward_twin" },
             { vk::kSpv_igs_train_backward_span, vk::kSpv_igs_train_backward_span_Bytes, "backward_span" },
@@ -1286,7 +1286,6 @@ private:
             if (!StreamSupported() && (i == P_STREAM || i==P_JOINT || i==P_LIGHT || i==P_WAVE || i==P_DUO || i==P_BAND || i==P_AXIS || i==P_POOL || i==P_AFFINE2 || (i>=P_WARP && i<=P_MOMENT_APPLY && i!=P_RA))) continue;
             if ((i==P_COOP || i==P_REG || i==P_RANK || i==P_PATCH) && !RankSupported()) continue;
             if (((i==P_PAIR || i==P_FETCH || i==P_LANE || i==P_ADD || i==P_ROW || i==P_TWIN || i==P_SPAN || i==P_STRIP || i==P_PIXEL || i==P_DOT || i==P_ATOM || i==P_ABS || i==P_MOMENT || i==P_PACK || i==P_MOMENT_APPLY) && !SupportsAtom()) || !Needed(i)) continue;
-            if (!spvs[i].words) continue;
             VkShaderModuleCreateInfo smci{};
             smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
             smci.codeSize = spvs[i].bytes;
