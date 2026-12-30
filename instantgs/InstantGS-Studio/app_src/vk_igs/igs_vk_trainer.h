@@ -86,6 +86,7 @@ public:
         bool quarter = false, solo = false, phase = false;
         bool refineColor=false, fullSupport=false;
         uint32_t rateOverride=0;
+        int scoreA=-1,scoreB=-1; // Original camera IDs, independent of segment-local slots.
     };
     struct Timings {
         double uploadMs = 0.0;
@@ -153,6 +154,11 @@ public:
             std::memcpy(&v,static_cast<const uint8_t*>(bufs_[B_GAUSS].mapped)+16*n,sizeof(v));
         }
         return v;
+    }
+    void SetQualityViews(uint32_t n) { quality_views_=n; }
+    static constexpr uint32_t kQualityCells=16u*12u;
+    const IgsFloat4* QualityRow(uint32_t view) const {
+        return static_cast<const IgsFloat4*>(bufs_[B_WORK].mapped)+quality_base_+view*kQualityCells;
     }
     void SetAffine(bool on) {affine_=on;}
     void SetSweep(uint32_t v) {sweep_=v;}
@@ -761,6 +767,14 @@ public:
                 pc = Push{}; pc.u0 = width; pc.u1 = call_index;
                 if (fused_) pc.u2=sweep_?(width/28u)*(width/6u):patch_loss_?((width+15u)/16u)*tiles_y*4u:groups_p*2u;
                 Dispatch(P_REDUCE_MSE, 1u, 1u, 1u, pc);
+                const int score=vi==0?step.scoreA:step.scoreB;
+                if (score>=0) {
+                    if (!step.high || uint32_t(score)>=quality_views_) {
+                        err="Quality camera out of bounds"; vkEndCommandBuffer(cmd_); return false;
+                    }
+                    pc=Push{}; pc.u1=target_base; pc.u2=quality_base_+score*kQualityCells; pc.u3=step.token;
+                    Dispatch(P_QUALITY,kQualityCells,1u,1u,pc);
+                }
                 pc = Push{}; pc.u0 = width; pc.u1 = width; pc.u2 = tiles_x; pc.u3 = tiles_y;
                 const auto backward = (options_&96u)?P_ROW:lane_==1u?P_LANE:lane_==2u?P_ADD:lane_==3u?P_TWIN:lane_==4u?P_SPAN:contract_==1u?P_PAIR:contract_==2u?P_FETCH:strip_==2u?P_PIXEL:strip_?P_STRIP:dot_?P_DOT:moment_?P_MOMENT:abs_rank_?P_ABS:atomic_?P_ATOM:lean_==3u?P_BM:lean_?P_LEAN:(cache_mode_&2u)?P_BC:block_backward_? P_BB : (stream_flags_&192u) ? P_STREAM : PortableBackward() ? P_PORTABLE :
                     (pipeline_backward_ ? P_PIPE : P_BACKWARD);
@@ -969,7 +983,7 @@ private:
         P_FC, P_BC, P_PF, P_LF, P_RA, P_LEAN, P_RANK, P_FM, P_FCM, P_BM, P_ATOM, P_PATCH, P_ABS, P_MOMENT,
         P_PACK, P_MOMENT_APPLY, P_BANK_PROJECT, P_BANK_REDUCE, P_BANK_ADAM, P_BANK_MARK, P_BANK_APPLY, P_REG, P_DUO, P_DOT, P_AFFINE1, P_AFFINE2, P_STRIP, P_PIXEL, P_PAIR, P_FETCH, P_COOP, P_EYE_A, P_EYE_B,
         P_SH_PROJECT, P_SH_ADAM, P_SH_APPLY, P_WAVE, P_LANE, P_ADD, P_POOL, P_LIGHT,
-        P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_COUNT
+        P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_QUALITY, P_COUNT
     };
     static constexpr uint32_t kMetaTotal = 3u * kTrainMaxTiles;
     static constexpr uint32_t kMetaOverflow = 3u * kTrainMaxTiles + 1u;
@@ -1113,6 +1127,7 @@ private:
         return true;
     }
     bool Needed(uint32_t i) const {
+        if(i==P_QUALITY)return quality_views_!=0u;
         if(i==P_GROUP_PROJECT || i==P_GROUP_ADAM) return grouped_ || (!preview_mode_ && reserved_sh_>=9);
         if(preview_mode_ && grouped_ && (i==P_SH_PROJECT || i==P_SH_ADAM)) return false;
         if(i>=P_SH_PROJECT && i<=P_SH_APPLY) return reserved_sh_ && (i!=P_SH_APPLY || !preview_mode_ || need_density_);
@@ -1279,6 +1294,7 @@ private:
             { vk::kSpv_igs_train_backward_span, vk::kSpv_igs_train_backward_span_Bytes, "backward_span" },
             { vk::kSpv_igs_train_loss_band, vk::kSpv_igs_train_loss_band_Bytes, "loss_band" },
             { vk::kSpv_igs_train_loss_axis, vk::kSpv_igs_train_loss_axis_Bytes, "loss_axis" },
+            { vk::kSpv_igs_train_quality, vk::kSpv_igs_train_quality_Bytes, "quality" },
         };
         for (uint32_t i = 0; i < P_COUNT; ++i) {
             if (!shuffle32_ && (i == P_PIPE || i == P_BACKWARD)) continue;
@@ -1337,6 +1353,8 @@ private:
     }
 
     bool AllocateBuffers(std::string& err) {
+        quality_base_=9u*kTrainMaxN+kTrainMaxCalls+
+            (StreamSupported() && (!preview_mode_ || tune_ || block_backward_) ?64u*kMaxJobs:0u);
         const VkDeviceSize target_bytes =
             VkDeviceSize(kTrainMaxViews) * (VkDeviceSize(kTrainMaxN) + kTrainLowN) * sizeof(IgsFloat4);
         const bool ok =
@@ -1344,8 +1362,7 @@ private:
             EnsureBuffer(bufs_[B_PROJ], VkDeviceSize(kTrainMaxGauss) * sizeof(IgsTrainProjGpu), false, err) &&
             EnsureBuffer(bufs_[B_VIEW], VkDeviceSize(kTrainMaxViews) * sizeof(IgsTrainViewGpu), false, err) &&
             EnsureBuffer(bufs_[B_TARGET], target_bytes, false, err) &&
-            EnsureBuffer(bufs_[B_WORK], (VkDeviceSize(9) * kTrainMaxN + kTrainMaxCalls +
-                         (StreamSupported() && (!preview_mode_ || tune_ || block_backward_) ?64u*kMaxJobs:0u)) * sizeof(IgsFloat4), true, err) &&
+            EnsureBuffer(bufs_[B_WORK], (VkDeviceSize(quality_base_)+quality_views_*kQualityCells) * sizeof(IgsFloat4), true, err) &&
             EnsureBuffer(bufs_[B_TILE_META], (VkDeviceSize(3) * kTrainMaxTiles + 64 + kMaxJobs +
                          (StreamSupported() && (!preview_mode_ || lean_==3u)?kMaskWords:0u)) * sizeof(uint32_t), false, err) &&
             EnsureBuffer(bufs_[B_TILE_ENTRY], VkDeviceSize(kTrainMaxEntries) * sizeof(uint32_t), false, err) &&
@@ -1476,6 +1493,7 @@ private:
         return vkInvalidateMappedMemoryRanges(device_, 1, &mr) == VK_SUCCESS;
     }
 
+    uint32_t quality_base_=0, quality_views_=0;
     bool ready_ = false;
     VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice phys_dev_ = VK_NULL_HANDLE;

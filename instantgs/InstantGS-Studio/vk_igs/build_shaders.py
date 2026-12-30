@@ -31,7 +31,7 @@ KERNELS = ("clear_counts project bin_count prefix bin_fill sort forward loss_bas
            "forward_joint "
            "backward_row "
            "backward_twin backward_span "
-           "loss_band loss_axis").split()
+           "loss_band loss_axis quality").split()
 
 
 def generate(src, kernels, output, legacy=False):

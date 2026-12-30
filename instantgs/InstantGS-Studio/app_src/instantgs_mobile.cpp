@@ -2085,6 +2085,7 @@ void Execute(void *,void *ptr) {
     const int structureDelay=std::max(8,pairSteps/20);
     const int pruneInterval=std::max(20,pairSteps/4);
     const bool phased=j.name.find("_PHASE")!=std::string::npos;
+    const bool imQuality=j.name.find("_IM01")!=std::string::npos;
     const bool parallelUpload=j.name.find("_PUSH")!=std::string::npos;
     const bool crop=j.name.find("_CROP")!=std::string::npos;
     const bool crop4=j.name.find("_CROP4")!=std::string::npos;
@@ -2146,6 +2147,16 @@ void Execute(void *,void *ptr) {
             auto& item=plan[k];
             item.phaseA=(ticks[item.ia]++)&3;
             if(!solo) item.phaseB=(ticks[item.ib]++)&3;
+        }
+    }
+    // For a timed run we cannot predict the last visit. Overwrite its small
+    // summary on each full-resolution visit, retaining only completed calls.
+    std::vector<int> lastVisit(n,-1);
+    if(imQuality) {
+        if(!vkShape || traceVk || crop || phased) return fail("IM01 needs full-frame Vulkan without TRACE");
+        for(int k=lowSteps;k<pairSteps;++k) {
+            lastVisit[plan[k].ia]=k;
+            if(!solo) lastVisit[plan[k].ib]=k;
         }
     }
     auto densifyAt=[&](int stepNo) {
@@ -2269,6 +2280,7 @@ void Execute(void *,void *ptr) {
     if (!forceCpu) {
         const double tv0=MonoNowMs();
         vkTrainer=std::make_unique<IgsVkTrainer>();
+        if(imQuality) vkTrainer->SetQualityViews(n);
         vkTrainer->SetGeometry(aniso,rotate,cut,model.antialias,cullVk,fastVk);
         vkTrainer->SetStream(occVk,sparseVk,traceVk,warpVk,blockVk,cacheVk);
         vkTrainer->SetFusion(fuseVk,mergeVk,leanVk);
@@ -2383,6 +2395,10 @@ void Execute(void *,void *ptr) {
                 d.viewA=uint32_t(plan[k].ia); d.viewB=uint32_t(plan[k].ib);
                 d.token=uint32_t(k+1);
                 d.high=k>=lowSteps;
+                if(imQuality && d.high) {
+                    if(timed || lastVisit[plan[k].ia]==k)d.scoreA=plan[k].ia;
+                    if(!solo && (timed || lastVisit[plan[k].ib]==k))d.scoreB=plan[k].ib;
+                }
                 d.quarter=k<quarterSteps;
                 d.phase=usePhase(k);
                 croppedViews+=int(cropAt(k,false))+int(!solo && cropAt(k,true));
@@ -2579,6 +2595,39 @@ void Execute(void *,void *ptr) {
     vkTrainComplete=vkTrainInitOk && vkTrainUsed && !vkTrainFallback && vkTrainErr.empty() && vkSteps==step;
     if (vkTrainer) vkTrainSegments=vkTrainer->SegmentCount();
     const double trained=MonoNowMs();
+    double imPsnr=0, imSsim=0;
+    int imScored=0;
+    if(imQuality && vkTrainComplete) {
+        std::vector<int> seen(n,-1);
+        for(int k=lowSteps;k<step;++k) {
+            seen[plan[k].ia]=k+1;
+            if(!solo)seen[plan[k].ib]=k+1;
+        }
+        std::ostringstream scores;
+        scores<<"{\"source\":\"last_full_training_draw\",\"rows\":12,\"cols\":16,\"views\":[";
+        for(int id=0;id<n;++id) if(seen[id]>0) {
+            const auto *cells=vkTrainer->QualityRow(id);
+            const auto count=IgsVkTrainer::kQualityCells;
+            double mse=0,ssim=0;
+            scores<<(imScored?",":"")<<"{\"view\":"<<id<<",\"step\":"<<seen[id]<<",\"mseGrid\":[";
+            for(uint32_t k=0;k<count;++k) {
+                const auto& v=cells[k];
+                if(v.z!=float(seen[id]) || !std::isfinite(v.x+v.y) || v.x<0)
+                    return fail("Invalid quality readback");
+                mse+=v.x; ssim+=v.y;
+                scores<<(k?",":"")<<v.x;
+            }
+            double db=-10.*std::log10(std::max(mse/count,1e-12));
+            scores<<"],\"psnr\":"<<db<<",\"ssim\":"<<ssim/count<<"}";
+            imPsnr+=db; imSsim+=ssim/count; ++imScored;
+        }
+        scores<<"]}";
+        const std::string body=scores.str();
+        FILE *out=std::fopen((j.scene+"/im_quality.json").c_str(),"wb");
+        if(!out)return fail("Cannot create quality report");
+        bool wrote=std::fwrite(body.data(),1,body.size(),out)==body.size();
+        if(std::fclose(out) || !wrote)return fail("Cannot write quality report");
+    }
     // A production preview can skip diagnostic renders. This never changes
     // training, export, or the independent held-out benchmark.
     const bool diagnostics=!timed && j.name.find("_PREVIEW")==std::string::npos;
@@ -2834,6 +2883,9 @@ void Execute(void *,void *ptr) {
      <<"\",\"engine\":\""<<JsonEscapeCommon(engineName)<<"\",\"gpu\":\""<<JsonEscapeCommon(gpu)
      <<"\",\"numPosedViews\":"<<n<<",\"landmarks\":"<<points.size()<<",\"numSplats\":"<<splats.size()
      <<",\"steps\":"<<step<<",\"viewPasses\":"<<step*(solo?1:2)
+     <<",\"imScored\":"<<imScored
+     <<",\"imPsnr\":"<<(imScored?std::to_string(imPsnr/imScored):"null")
+     <<",\"imSsim\":"<<(imScored?std::to_string(imSsim/imScored):"null")
      <<",\"activeOnly\":"<<(live?"true":"false")<<",\"cutTraining\":"<<(cut?"true":"false")
      <<",\"requestedSteps\":"<<pairSteps<<",\"stopMs\":"<<(timed?stopMs:0.)
      <<",\"earlyStop\":"<<(step<pairSteps?"true":"false")

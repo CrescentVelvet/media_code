@@ -2275,7 +2275,9 @@ void apply_adam(uint i,PParamGpu pp,float decay) {
     store_gauss(i,g);
 }
 
-#if defined(K_CLEAR_COUNTS)
+#if defined(K_QUALITY)
+#include "igs_quality.glsl"
+#elif defined(K_CLEAR_COUNTS)
 void main() { clear_counts(); }
 #elif defined(K_MOMENT_APPLY)
 void main() {
