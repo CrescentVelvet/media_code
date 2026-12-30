@@ -2149,6 +2149,47 @@ void Execute(void *,void *ptr) {
                 if (finish) { d=s=r=false; p=!fixedPool; }
                 const bool restart=!finish && restartAt(sn);
                 const bool event=d || p || r || s || restart;
+                if (gpuDensity && event) {
+                    double tDens=MonoNowMs();
+                    IgsVkTrainer::Density cfg;
+                    IgsVkTrainer::DensityResult moved;
+                    const bool atLate=sn*10>=pairSteps*4;
+                    cfg.capacity=uint32_t(model.liveLimit);
+                    cfg.reset=r;
+                    cfg.restart=restart;
+                    cfg.warm=sn>=std::max(5,pairSteps/10);
+                    cfg.recycle=d && atLate && !r;
+                    cfg.rebalance=model.densityMode==2;
+                    cfg.rate=model.grow?(atLate?.16f:.12f):atLate?(model.liveLimit<=64000?.09f:.13f):.06f;
+                    cfg.cap=d?(model.liveLimit<=64000?5760u:12288u):0u;
+                    if (burst) {
+                        cfg.rate=atLate?.235f:.18f;
+                        if (d) cfg.cap=12288u;
+                    }
+                    if(curve && d) {
+                        // Use the actual post-prune count on device. The cap
+                        // is an upper bound on live splats, never a request to
+                        // pad the model or to split an unobserved parent.
+                        int k=1+(sn-densifyStart)/densifyInterval;
+                        float u=std::pow(float(k)/splitEvents,curve*.1f);
+                        int ceiling=int(initialGaussians)+int(std::lround((model.liveLimit-int(initialGaussians))*u));
+                        cfg.capacity=uint32_t(std::clamp(ceiling,liveNow,model.liveLimit));
+                        cfg.rate=.65f;
+                        cfg.cap=36000u;
+                        cfg.recycle=cfg.recycle && k==splitEvents;
+                    }
+                    cfg.minRadius=.0007f*model.depthUnit;
+                    cfg.alphaCut=p?(pruneCut==45?.045f:pruneCut*.001f):sn>pairSteps/2?.03f:.01f;
+                    if(restart && !d && !p && !r && !s) {cfg.alphaCut=0.f;cfg.warm=false;}
+                    if (!vkTrainer->ApplyDensity(cfg,moved,segErr)) return fail(segErr);
+                    model.densityAdded+=int(moved.added); model.densityReplaced+=int(moved.replaced);
+                    model.densifyEvents+=int(d); model.pruneEvents+=int(p);
+                    gpuEvents++; gpuPruned+=int(moved.pruned); gpuDensityMs+=moved.gpuMs;
+                    growth.push_back({sn,liveNow,int(cfg.capacity),int(moved.pruned),int(moved.replaced),
+                                      int(moved.added),int(vkTrainer->ResidentCount()),moved.gpuMs});
+                    peakLive=std::max(peakLive,int(vkTrainer->ResidentCount()));
+                    model.profDensify+=MonoNowMs()-tDens;
+                }
                 if (!residentVk || finish || sn==pairSteps || (!gpuDensity && event)) {
                     double tUnpack=MonoNowMs();
                     if (residentVk && !vkTrainer->ReadState(outG,segErr)) return fail(segErr);

@@ -258,6 +258,74 @@ public:
     uint32_t StreamCount(unsigned stat) const {
         return stat<3u ? static_cast<const uint32_t*>(bufs_[B_TILE_META].mapped)[kMetaOverflow+2u+stat] : 0;
     }
+    struct Density {
+        uint32_t capacity=0, cap=0;
+        bool reset=false,warm=false,recycle=false,rebalance=false,commitEma=false,restart=false;
+        float rate=0,alphaCut=0,minRadius=0;
+        uint32_t limitRadius=0;
+    };
+    struct DensityResult {
+        uint32_t added=0,replaced=0,pruned=0;
+        double gpuMs=0;
+    };
+    // The last gradient tile is dead after Adam. Use that allocation as the
+    // next state buffer, then swap both the host view and the descriptor set.
+    // Only scalar event metadata crosses the device boundary.
+    bool ApplyDensity(const Density& d,DensityResult& out,std::string& err) {
+        if(d.limitRadius && (d.limitRadius>99u || centers_.empty() || d.cap)) {
+            err="Camera scale limit needs centres and a prune-only event";return false;
+        }
+        if (!ready_ || !resident_count_ || resident_count_>d.capacity ||
+            d.capacity>kTrainMaxGauss || !(geometry_&1u) || d.rate<0.f || d.rate>1.f) {
+            err="Invalid density event"; return false;
+        }
+        auto* m=static_cast<uint32_t*>(bufs_[B_TILE_META].mapped)+kMetaOverflow+5u;
+        std::fill_n(m,11u,0u);
+        if (!FlushWhole(bufs_[B_TILE_META])) { err="Density counters flush failed"; return false; }
+        VkCommandBufferBeginInfo begin{};
+        begin.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (vkBeginCommandBuffer(cmd_,&begin)!=VK_SUCCESS) { err="Begin density failed"; return false; }
+        vkCmdBindDescriptorSets(cmd_,VK_PIPELINE_BIND_POINT_COMPUTE,pl_,0,1,&desc_set_,0,nullptr);
+        Push pc{};
+        pc.u0=resident_count_; pc.u1=d.capacity; pc.u2=d.cap;
+        pc.u3=uint32_t(d.reset)|uint32_t(d.warm)*2u|uint32_t(d.recycle)*4u|8u|uint32_t(d.rebalance)*16u|
+              uint32_t(d.commitEma)*32u|uint32_t(d.restart)*64u;
+        pc.f0=d.alphaCut; pc.f1=d.minRadius; pc.f3=d.rate;
+        uint32_t blocks=(resident_count_+255u)/256u;
+        const bool oldProfile=profile_;
+        profile_=false;
+        Dispatch(bank_?P_BANK_MARK:P_DENS_MARK,blocks,1,1,pc);
+        Dispatch(P_DENS_CUT,1,1,1,pc);
+        Dispatch(P_DENS_SCAN,blocks,1,1,pc);
+        Dispatch(P_DENS_PREFIX,1,1,1,pc);
+        if(d.limitRadius) pc.u3|=uint32_t(centers_.size())<<16u;
+        pc.options=(SHPlanes(higher_)<<24u)|(d.limitRadius<<8u);
+        Dispatch(higher_?P_SH_APPLY:bank_?P_BANK_APPLY:P_DENS_APPLY,blocks,1,1,pc);
+        profile_=oldProfile;
+        HostReadBarrier(cmd_);
+        if (vkEndCommandBuffer(cmd_)!=VK_SUCCESS || vkResetFences(device_,1,&fence_)!=VK_SUCCESS) {
+            err="Record density failed"; return false;
+        }
+        VkSubmitInfo si{}; si.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount=1; si.pCommandBuffers=&cmd_;
+        double t=NowMs();
+        if (vkQueueSubmit(queue_,1,&si,fence_)!=VK_SUCCESS ||
+            vkWaitForFences(device_,1,&fence_,VK_TRUE,60ULL*1000000000ULL)!=VK_SUCCESS ||
+            !InvalidateWhole(bufs_[B_TILE_META])) { err="Density submit/read failed"; return false; }
+        out.gpuMs=NowMs()-t;
+        if (!m[9] || m[10] || m[0]>resident_count_ || m[9]>d.capacity || m[7]<m[8] ||
+            m[7]>m[1] || m[8]>m[2] || m[9]!=m[0]+m[7]-m[8]) {
+            err="Invalid GPU density counts live/split/replaced/out/error="+std::to_string(m[0])+
+                "/"+std::to_string(m[7])+"/"+std::to_string(m[8])+"/"+std::to_string(m[9])+
+                "/"+std::to_string(m[10]); return false;
+        }
+        out.pruned=resident_count_-m[0]; out.added=m[7]-m[8]; out.replaced=m[8];
+        resident_count_=m[9];
+        std::swap(bufs_[B_GAUSS],bufs_[B_TILE_GRAD]);
+        std::swap(desc_set_,alt_set_);
+        return true;
+    }
     void SetGeometry(bool aniso, bool rotate, bool cut, bool mip, bool cull=false, bool scatter=false) {
         geometry_ = uint32_t(aniso) | (uint32_t(rotate)<<1) | (uint32_t(cut)<<2) | (uint32_t(mip)<<3)
             | (uint32_t(cull && aniso)<<4) | (uint32_t(scatter && aniso)<<5);
@@ -1137,11 +1205,11 @@ private:
             { vk::kSpv_igs_train_backward_pipe, vk::kSpv_igs_train_backward_pipe_Bytes, "backward_pipe" },
             { vk::kSpv_igs_train_backward_portable, vk::kSpv_igs_train_backward_portable_Bytes, "backward_portable" },
             { vk::kSpv_igs_train_backward_stream, vk::kSpv_igs_train_backward_stream_Bytes, "backward_stream" },
-            { nullptr, 0u, "dens_mark" },
-            { nullptr, 0u, "dens_cut" },
-            { nullptr, 0u, "dens_scan" },
-            { nullptr, 0u, "dens_prefix" },
-            { nullptr, 0u, "dens_apply" },
+            { vk::kSpv_igs_train_dens_mark, vk::kSpv_igs_train_dens_mark_Bytes, "dens_mark" },
+            { vk::kSpv_igs_train_dens_cut, vk::kSpv_igs_train_dens_cut_Bytes, "dens_cut" },
+            { vk::kSpv_igs_train_dens_scan, vk::kSpv_igs_train_dens_scan_Bytes, "dens_scan" },
+            { vk::kSpv_igs_train_dens_prefix, vk::kSpv_igs_train_dens_prefix_Bytes, "dens_prefix" },
+            { vk::kSpv_igs_train_dens_apply, vk::kSpv_igs_train_dens_apply_Bytes, "dens_apply" },
             { nullptr, 0u, "sort_warp" },
             { nullptr, 0u, "forward_block" },
             { nullptr, 0u, "backward_block" },
