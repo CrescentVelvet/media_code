@@ -380,6 +380,7 @@ void clear_counts() {
     uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
     for (uint i = tid; i < kMaxTiles; i += stride) tileMeta[i] = 0u;
     if (tid==0u) tileMeta[kMomentCount]=0u;
+    // The host clears overflow once per submission. Keep earlier failures sticky.
 }
 
 void count_tiles(uint i,inout ProjGpu p,uint txCount,uint tyCount);
@@ -585,7 +586,7 @@ void prefix() {
     }
     if (tid == 0u) {
         tileMeta[kTilesMetaTotal] = partial[255];
-        tileMeta[kTilesMetaOverflow] = ov;
+        tileMeta[kTilesMetaOverflow] |= ov;
         tileMeta[kJobs]=0u; tileMeta[kJobs+1]=1u; tileMeta[kJobs+2]=1u;
         if(pc.u1!=0u) {
             tileMeta[kJobs+4u]=ov==0u?largeCount:0u;
