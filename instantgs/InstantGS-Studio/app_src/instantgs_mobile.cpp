@@ -2406,6 +2406,7 @@ void Execute(void *,void *ptr) {
                     cfg.capacity=uint32_t(model.liveLimit);
                     cfg.reset=r;
                     cfg.restart=restart;
+                    cfg.commitEma=emaPct>0 && (finish||sn==pairSteps);
                     cfg.warm=sn>=std::max(5,pairSteps/10);
                     cfg.recycle=d && atLate && !r;
                     cfg.rebalance=model.densityMode==2;

@@ -2142,6 +2142,8 @@ void apply_adam(uint i,PParamGpu pp,float decay) {
     // Four padding lanes store the tail average of activated axes and alpha.
     // Only updated splats advance the moving average. A zero opacity in the
     // auxiliary state means "start from the current pre-update parameters".
+    vec4 avg=vec4(g.sh[0].w,g.sh[1].w,g.sh[2].w,g.corr.z);
+    if(avg.w==0.0)avg=vec4(g.pSigma.w,g.axes.xy,g.colorAlpha.w);
     float invViews = 1.0 / float(max(pc.u2&3u, 1u));
 #ifdef K_REDUCE_ADAM
     if(enabled(kNormalize)) invViews*=0.0625/(pc.f0*pc.f0);
@@ -2233,6 +2235,12 @@ void apply_adam(uint i,PParamGpu pp,float decay) {
     } else {
         float rateAlpha=la>0u?float(la)*0.001:0.016;
         g.colorAlpha.w = clamp(g.colorAlpha.w - rateAlpha * u.y, 0.005, 0.98);
+    }
+    if(pc.ema>0.0) {
+        vec4 state=vec4(g.pSigma.w,g.axes.xy,g.colorAlpha.w);
+        avg=mix(state,avg,pc.ema);
+        g.sh[0].w=avg.x;g.sh[1].w=avg.y;g.sh[2].w=avg.z;
+        g.corr.z=avg.w;
     }
     g.flags.z = 1u;
     g.flags.x += pp.flags.x;

@@ -20,6 +20,10 @@ uint classify(uint i) {
     vec4 p=GET_G(i,pSigma,0u), c=GET_G(i,colorAlpha,1u);
     vec2 yz=GET_G(i,axes,18u).xy;
     uvec3 vis=GET_FLAGS(i).xyz;
+    if (densityBit(32u)) {
+        float avgAlpha=GET_G(i,corr,17u).z;
+        if(avgAlpha>0.0) c.w=avgAlpha;
+    }
     if (densityBit(1u)) c.w=clamp(c.w*0.90,0.005,0.98);
     float finiteCheck=dot(p.xyz,p.xyz)+dot(c.xyz,c.xyz)+p.w+c.w+yz.x+yz.y;
     if (isinf(finiteCheck) || isnan(finiteCheck) || (densityBit(2u) && vis.z==0u) || c.w<pc.f0) return dDead;
@@ -191,6 +195,10 @@ void main() {
     if (k==b && v.w<=tileMeta[dMeta+6]) return;
     uint dst=v.x-min(v.w,tileMeta[dMeta+6])-1u;
     GaussGpu g=load_gauss(i);
+    if(densityBit(32u) && g.corr.z>0.0) {
+        g.pSigma.w=g.sh[0].w;g.axes.xy=vec2(g.sh[1].w,g.sh[2].w);
+        g.colorAlpha.w=g.corr.z;
+    }
     if (densityBit(1u)) {
         g.colorAlpha.w=clamp(g.colorAlpha.w*0.9,0.005,0.98);
         g.m[7]=g.v[7]=0.0;
