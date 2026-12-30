@@ -88,7 +88,7 @@ public:
         bool quarter = false, solo = false, phase = false;
         bool refineColor=false, fullSupport=false;
         uint32_t rateOverride=0;
-        float guardStrength=0.f;
+        float guardStrength=0.f,axisPixels=0.f;
         int scoreA=-1,scoreB=-1; // Original camera IDs, independent of segment-local slots.
     };
     struct Timings {
@@ -810,9 +810,9 @@ public:
             pc.u0 = n_gauss; pc.u1 = step.token; pc.u2 = step.solo ? 1u : 2u; pc.f0 = step.decay; pc.f1 = depth_unit;
             if (!merged_adam_) Dispatch(P_ADAM, groups_g, 1u, 1u, pc); else EmptyProfile();
             // After Adam, before the next projection or density pass. No additional fence.
-            if(step.guardStrength>0.f && !guard_.empty()) {
+            if((step.guardStrength>0.f || step.axisPixels>0.f) && !guard_.empty()) {
                 pc=Push{}; pc.u0=n_gauss; pc.u1=uint32_t(guard_.size());
-                pc.u2=4096u+4u*uint32_t(centers_.size()); pc.f0=step.guardStrength;
+                pc.u2=4096u+4u*uint32_t(centers_.size()); pc.f0=step.guardStrength; pc.f1=step.axisPixels;
                 Dispatch(P_GUARD,groups_g,1u,1u,pc);
             }
         }

@@ -2122,9 +2122,13 @@ void Execute(void *,void *ptr) {
     const int pruneInterval=std::max(20,pairSteps/4);
     const bool phased=j.name.find("_PHASE")!=std::string::npos;
     const bool imFree=j.name.find("_IM03")!=std::string::npos;
-    if(imFree && (!bankVk || !vkShape || traceVk))return fail("IM03 needs banked Vulkan without TRACE");
+    const bool imAxes=j.name.find("_IM04")!=std::string::npos;
+    const int axisPixels=!imAxes?0:j.name.find("_PX12")!=std::string::npos?12:
+                         j.name.find("_PX20")!=std::string::npos?20:16;
+    if((imFree || imAxes) && (!bankVk || !vkShape || traceVk))
+        return fail("IM03/04 needs banked Vulkan without TRACE");
     int depthViews=0,depthCells=0,guardPasses=0;
-    uint32_t attenuated=0;
+    uint32_t attenuated=0,axesClamped=0;
     const bool imQuality=j.name.find("_IM01")!=std::string::npos;
     const bool parallelUpload=j.name.find("_PUSH")!=std::string::npos;
     const bool crop=j.name.find("_CROP")!=std::string::npos;
@@ -2327,14 +2331,14 @@ void Execute(void *,void *ptr) {
     if (!forceCpu) {
         const double tv0=MonoNowMs();
         vkTrainer=std::make_unique<IgsVkTrainer>();
-        if(imFree) {
+        if(imFree || imAxes) {
             std::vector<IgsVkTrainer::GuardView> frames;
             for(int i=0;i<n;++i) {
                 int before=depthCells;
                 frames.push_back(GuardCamera(views[i],input,i,depthCells));
                 depthViews+=depthCells!=before;
             }
-            if(depthViews>=3)vkTrainer->SetGuard(std::move(frames));
+            if(imAxes || depthViews>=3)vkTrainer->SetGuard(std::move(frames));
         }
         if(imQuality) vkTrainer->SetQualityViews(n);
         vkTrainer->SetGeometry(aniso,rotate,cut,model.antialias,cullVk,fastVk);
@@ -2450,11 +2454,12 @@ void Execute(void *,void *ptr) {
                 IgsVkTrainer::StepDesc d;
                 d.viewA=uint32_t(plan[k].ia); d.viewB=uint32_t(plan[k].ib);
                 d.token=uint32_t(k+1);
-                if(imFree && depthViews>=3) {
+                if(imAxes || (imFree && depthViews>=3)) {
                     constexpr int ticks[]={380,570,740,865,935};
                     constexpr float weight[]={.24f,.38f,.45f,.42f,.15f};
                     for(int g=0;g<5;++g) if(k+1==(ticks[g]*pairSteps+500)/1000) {
-                        d.guardStrength=weight[g];
+                        d.guardStrength=imFree && depthViews>=3?weight[g]:0.f;
+                        d.axisPixels=float(axisPixels);
                         ++guardPasses;
                         break;
                     }
@@ -2520,6 +2525,7 @@ void Execute(void *,void *ptr) {
                 a.gpu+=tm.gpuMs;
                 // Non-TRACE segments reserve stream counters for geometry diagnostics.
                 if(imFree)attenuated+=vkTrainer->StreamCount(0);
+                if(imAxes)axesClamped+=vkTrainer->StreamCount(1);
                 if (traceVk) for (unsigned k=0;k<3;++k) a.counters[k]+=vkTrainer->StreamCount(k);
                 const auto &prof=vkTrainer->ProfileMs();
                 // Take the first pair of each homogeneous segment only.
@@ -2966,6 +2972,7 @@ void Execute(void *,void *ptr) {
      <<",\"imTargetUploads\":"<<targetUploads<<",\"imTargetBytes\":"<<targetBytes
      <<",\"imDepthViews\":"<<depthViews<<",\"imDepthCells\":"<<depthCells
      <<",\"imGuardPasses\":"<<guardPasses<<",\"imAttenuated\":"<<attenuated
+     <<",\"imAxisPixels\":"<<axisPixels<<",\"imAxesClamped\":"<<axesClamped
      <<",\"imScored\":"<<imScored
      <<",\"imPsnr\":"<<(imScored?std::to_string(imPsnr/imScored):"null")
      <<",\"imSsim\":"<<(imScored?std::to_string(imSsim/imScored):"null")
