@@ -730,6 +730,31 @@ uint emit_key(uint e,uint tile) {
     }
     return id|(pos<<17u);
 }
+#if defined(K_SORT_COOP) || defined(K_FORWARD_LIGHT)
+// A small tile stays entirely in registers. Each lane owns up to four
+// depths. End-of-run sentinels also work for a partial final subgroup.
+void network128(uint off,uint count,uint tile,uint lane) {
+    uint x=shuffle_sort(tileEntries[off+lane],lane);
+    uint y=shuffle_sort(lane+32u<count?tileEntries[off+lane+32u]:0xffffffffu,lane+32u);
+    uint a=shuffle_merge(min(x,y),lane,64u);
+    uint b=shuffle_merge(max(x,y),lane+32u,64u);
+    if(count>64u) {
+        uint z=shuffle_sort(lane+64u<count?tileEntries[off+lane+64u]:0xffffffffu,lane+64u);
+        uint w=shuffle_sort(lane+96u<count?tileEntries[off+lane+96u]:0xffffffffu,lane+96u);
+        uint c=shuffle_merge(max(z,w),lane+64u,64u);
+        uint d=shuffle_merge(min(z,w),lane+96u,64u);
+        uint l0=min(a,c),l1=min(b,d),h0=max(a,c),h1=max(b,d);
+        a=shuffle_merge(min(l0,l1),lane,128u);
+        b=shuffle_merge(max(l0,l1),lane+32u,128u);
+        c=shuffle_merge(min(h0,h1),lane+64u,128u);
+        d=shuffle_merge(max(h0,h1),lane+96u,128u);
+        if(lane+64u<count)tileEntries[off+lane+64u]=emit_key(c,tile);
+        if(lane+96u<count)tileEntries[off+lane+96u]=emit_key(d,tile);
+    }
+    tileEntries[off+lane]=emit_key(a,tile);
+    if(lane+32u<count)tileEntries[off+lane+32u]=emit_key(b,tile);
+}
+#endif
 #ifdef K_SORT_RANK
 // Exact two-level order: histogram high depth bits, then rank the full
 // 32-bit keys inside their bin. Unlike an atomic scatter alone this preserves
@@ -930,6 +955,18 @@ void pair_forward() {
     uint count=tileMeta[kTilesMetaOverflow]==0u?tileMeta[tile]:0u;
     uint off=tileMeta[kMaxTiles+tile];
     uint lane=gl_SubgroupInvocationID;
+#ifdef K_FORWARD_LIGHT
+    // Large tiles were emitted by the indirect sort dispatch. Handle the
+    // rest in a single active subgroup, before testing image boundaries.
+    if(count!=0u && count<=pc.u3) {
+        if(count<=32u) {
+            uint v=shuffle_sort(lane<count?tileEntries[off+lane]:0xffffffffu,lane);
+            if(lane<count)tileEntries[off+lane]=emit_key(v,tile);
+        } else network128(off,count,tile,lane);
+        subgroupMemoryBarrierBuffer();
+        subgroupBarrier();
+    }
+#endif
     int x=int(tx*8u+(lane&7u)),y=int(ty*8u+(lane>>3u));
     if (enabled(kCheckpoint) && lane==0u && count>0u) {
         uint n=(count+kChunk-1u)/kChunk;

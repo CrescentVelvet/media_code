@@ -88,7 +88,7 @@ export function preset(mode: number): string {
 export function recipe(mode: number, elapsedMs: number): string {
   const base = '_WIDE_BOOST_ANISO_AXIS_SLIM_PYR_LIVE_ROT_LATE_CUT_MIP_PREVIEW_VKELL_FASTVK_REFILL' +
     '_OCC_SPARSE_GPUD_WARP_FUSE_TUNE_MERGE_MASK_PICK_LOCAL_ATOM_BANK_DUO_CHROMA_STEREO_STRETCH' +
-    '_MORTON_SIBLING_WAVE2'
+    '_MORTON_SIBLING_WAVE2_LIGHT'
   return 'QP1000' + base
 }
 

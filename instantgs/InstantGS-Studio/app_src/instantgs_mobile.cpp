@@ -2227,6 +2227,7 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetBank(bankVk);
         vkTrainer->SetVariants(regVk,duoVk,dotVk);
         vkTrainer->SetOrder(order);
+        vkTrainer->SetLight(light,joint);
         vkTrainer->SetRaster(waveUntil,laneVk);
         vkTrainer->SetLoss(pool,.05f*l1,.05f*ss);
         vkTrainer->SetEyes(eyes);
