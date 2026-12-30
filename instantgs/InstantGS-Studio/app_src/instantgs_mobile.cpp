@@ -191,10 +191,25 @@ void OrderByPosition(std::vector<Gaussian>& gaussians,size_t keep=0,bool cells=f
         for(uint32_t i:order)tmp[offset[(key[i]>>shift)&1023u]++]=i;
         order.swap(tmp);
     }
+    // Optional selection from an oversampled training grid. First rank
+    // observations within each coarse cell, then give diminishing weight to
+    // duplicates. Raw photometric confidence is retained as a separate control.
+    if(keep && keep<order.size()) {
+        auto better=[&](uint32_t a,uint32_t b){
+            float x=gaussians[a].score,y=gaussians[b].score;
+            return x==y?a<b:x>y;
+        };
+        tmp=order;
+        std::nth_element(tmp.begin(),tmp.begin()+keep,tmp.end(),better);
+        std::vector<uint8_t> chosen(order.size());
+        for(size_t i=0;i<keep;++i) chosen[tmp[i]]=1;
+        order.erase(std::remove_if(order.begin(),order.end(),[&](uint32_t i){return !chosen[i];}),order.end());
+    }
     std::vector<Gaussian> sorted;
     sorted.reserve(order.size());
     for(uint32_t i:order) {
         sorted.push_back(gaussians[i]);
+        if(keep) sorted.back().score=0.f;
     }
     gaussians.swap(sorted);
 }
@@ -488,6 +503,10 @@ void Seed(const std::vector<View> &views, const std::vector<V> &points,
             float opacity=faint?(confident?.16f:.06f):(confident?.55f:.22f);
             out.push_back({world,ref.hi[at],chosen*radius/ref.fx,opacity});
             out.back().slot=index;
+            if(rankSeeds) {
+                float edge=Sad(ref.hi[at-W],ref.hi[at+W])+Sad(ref.hi[at-1],ref.hi[at+1]);
+                out.back().score=.55f/(1.f+cost*2.f)+.1f*support+.25f*std::min(1.f,edge);
+            }
         } else {
             if (support==0 || (cost>1.f && support<2)) continue;
             out.push_back({world,ref.hi[at],chosen*1.75f/ref.fx,cost<.45f?.36f:.16f});
@@ -1984,6 +2003,7 @@ void Execute(void *,void *ptr) {
     });
     for (auto &v:seeds) model.gs.insert(model.gs.end(),v.begin(),v.end());
     const size_t gridCandidates=model.gs.size();
+    if(keep) OrderByPosition(model.gs,size_t(keep)*1000,cells);
     const size_t gridPoints=model.gs.size();
     if(tracks || mixed || hull)SeedTracks(views,points,model.gs,model.depthUnit,tracks||mixed,hull);
     const size_t extraSeeds=model.gs.size()-gridPoints;
