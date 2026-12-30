@@ -12,7 +12,7 @@ VALIDATOR = shutil.which("spirv-val")
 HERE = Path(__file__).resolve().parent
 KERNELS = ("clear_counts project bin_count prefix bin_fill sort forward loss_base "
            "loss_ssim1 loss_ssim2 reduce_mse backward backward_pipe backward_portable reduce_params adam "
-           "backward_stream dens_mark dens_cut dens_scan dens_prefix dens_apply").split()
+           "backward_stream dens_mark dens_cut dens_scan dens_prefix dens_apply sort_warp").split()
 
 
 def generate(src, kernels, output, legacy=False):

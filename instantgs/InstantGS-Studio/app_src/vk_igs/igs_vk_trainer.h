@@ -1210,7 +1210,7 @@ private:
             { vk::kSpv_igs_train_dens_scan, vk::kSpv_igs_train_dens_scan_Bytes, "dens_scan" },
             { vk::kSpv_igs_train_dens_prefix, vk::kSpv_igs_train_dens_prefix_Bytes, "dens_prefix" },
             { vk::kSpv_igs_train_dens_apply, vk::kSpv_igs_train_dens_apply_Bytes, "dens_apply" },
-            { nullptr, 0u, "sort_warp" },
+            { vk::kSpv_igs_train_sort_warp, vk::kSpv_igs_train_sort_warp_Bytes, "sort_warp" },
             { nullptr, 0u, "forward_block" },
             { nullptr, 0u, "backward_block" },
             { nullptr, 0u, "forward_cache" },

@@ -690,6 +690,43 @@ void dense_sort(uint off, uint count, uint kpow, uint tid) {
     }
 }
 
+#ifdef K_SORT_WARP
+uint shuffle_compare(uint v,uint i,uint k,uint j) {
+    uint b=subgroupShuffleXor(v,j);
+    return ((i & k)!=0u)==((i & j)!=0u) ? min(v,b):max(v,b);
+}
+uint shuffle_merge(uint v,uint i,uint k) {
+    v=shuffle_compare(v,i,k,16u);
+    v=shuffle_compare(v,i,k,8u);
+    v=shuffle_compare(v,i,k,4u);
+    v=shuffle_compare(v,i,k,2u);
+    return shuffle_compare(v,i,k,1u);
+}
+uint shuffle_sort(uint v,uint i) {
+    v=shuffle_compare(v,i,2u,1u);
+    v=shuffle_compare(v,i,4u,2u);
+    v=shuffle_compare(v,i,4u,1u);
+    v=shuffle_compare(v,i,8u,4u);
+    v=shuffle_compare(v,i,8u,2u);
+    v=shuffle_compare(v,i,8u,1u);
+    v=shuffle_compare(v,i,16u,8u);
+    v=shuffle_compare(v,i,16u,4u);
+    v=shuffle_compare(v,i,16u,2u);
+    v=shuffle_compare(v,i,16u,1u);
+    return shuffle_merge(v,i,32u);
+}
+uint emit_key(uint e,uint tile) {
+    uint id=(e>>3u)&0x1FFFFu, pos=e&7u;
+    if (enabled(kAtomic)) return id;
+    if (pos==7u) {
+        ivec4 bb=proj[id].bbox;
+        uint tx0=uint(bb.x)>>3u,ty0=uint(bb.z)>>3u;
+        uint nx=(uint(bb.y-1)>>3u)+1u-tx0;
+        pos=(tile/pc.u1-ty0)*nx+(tile%pc.u1-tx0);
+    }
+    return id|(pos<<17u);
+}
+#endif
 void sort_tiles() {
     uint tile = pc.u3!=0u?tileMeta[kJobBase+gl_WorkGroupID.x]:gl_WorkGroupID.x;
     uint num_tiles = pc.u0;
@@ -698,6 +735,47 @@ void sort_tiles() {
     uint count = tileMeta[tile];
     uint off = tileMeta[kMaxTiles + tile];
     if (count == 0u || tileMeta[kTilesMetaOverflow] != 0u) return;
+#ifdef K_SORT_WARP
+    tid=gl_SubgroupID*32u+gl_SubgroupInvocationID;
+    if (count<=32u) {
+        if (gl_SubgroupID==0u) {
+            uint v=tid<count?tileEntries[off+tid]:0xffffffffu;
+            v=shuffle_sort(v,tid);
+            if (tid<count) tileEntries[off+tid]=emit_key(v,tile);
+        }
+        return;
+    }
+    uint kpow=1u<<uint(findMSB(count-1u)+1);
+    if (count>kSortMax) {
+        dense_sort(off,count,kpow,tid);
+    } else {
+        for (uint i=tid; i<kpow; i+=256u) {
+            uint v=i<count?tileEntries[off+i]:0xffffffffu;
+            s_keys[i]=shuffle_sort(v,i);
+        }
+        barrier();
+        for (uint k=64u;k<=kpow;k*=2u) {
+            for (uint j=k/2u;j>=32u;j/=2u) {
+                for (uint pair=tid;pair<kpow/2u;pair+=256u) {
+                    uint i=pair+(pair&~(j-1u));
+                    uint a=s_keys[i],b=s_keys[i+j];
+                    bool asc=(i&k)==0u;
+                    s_keys[i]=asc?min(a,b):max(a,b);
+                    s_keys[i+j]=asc?max(a,b):min(a,b);
+                }
+                barrier();
+            }
+            // Each subgroup owns exactly its own 32 contiguous keys.
+            for (uint i=tid;i<kpow;i+=256u)
+                s_keys[i]=shuffle_merge(s_keys[i],i,k);
+            barrier();
+        }
+    }
+    for (uint i=tid;i<count;i+=256u) {
+        uint v=count>kSortMax?tileEntries[off+i]:s_keys[i];
+        tileEntries[off+i]=emit_key(v,tile);
+    }
+#else
     uint kpow = 2u;
     while (kpow < count) kpow <<= 1u;
     if (count>kSortMax) {
@@ -737,6 +815,7 @@ void sort_tiles() {
             gaussSlots[id * kSlotsPerGauss + pos] = off + i;
         }
     }
+#endif
 }
 
 #endif
