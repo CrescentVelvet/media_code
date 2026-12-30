@@ -25,6 +25,7 @@ import pickle
 import random
 import sys
 import time
+import traceback
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -2095,7 +2096,17 @@ def main() -> int:
 
 if __name__ == "__main__":
     try:
-        sys.exit(main())
-    finally:
+        rc = int(main() or 0)
+    except Exception:
+        # 失败 rank 不能走 destroy_process_group：别的 rank 可能还卡在 NCCL collective，
+        # destroy 会跟着阻塞，torchrun 看不到退出，整作业白等到 watchdog 超时。
+        traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(1)
+    try:
         if dist.is_initialized():
             dist.destroy_process_group()
+    except Exception:
+        pass
+    sys.exit(rc)
