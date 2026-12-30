@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import struct
+import sys
 
 import numpy as np
 import torch
@@ -44,6 +45,10 @@ def ssim(x, y):
 def score(folder, c2w, K, rgb, previews=False):
     cameras = json.loads((folder/'cameras.json').read_text())['cameras']
     hold = [4, 12, 20, 28, 36] if len(cameras) == 35 else []
+    if len(rgb) > 40:
+        if len(cameras) != 40 or len(rgb) != len(c2w) or len(rgb) != len(K):
+            raise ValueError('Extra frames require 40 training cameras and matched poses')
+        hold = list(range(40, len(rgb)))
     train = [i for i in range(40) if i not in hold]
     if len(train) != len(cameras):
         raise ValueError('Unexpected camera count')
@@ -61,7 +66,7 @@ def score(folder, c2w, K, rgb, previews=False):
     a = tensor(vertices)
     sh = torch.cat([a[:, 6:9, None], a[:, 9:54].reshape(-1, 3, 15)], 2).transpose(1, 2).contiguous()
     predictions = []
-    for i in range(0, 40, 4):
+    for i in range(0, len(rgb), 4):
         out, _, _ = rasterization(
             a[:, :3].contiguous(), a[:, 58:62].contiguous(), a[:, 55:58].exp(), a[:, 54].sigmoid(),
             sh, tensor(np.linalg.inv(c2w[i:i+4])), tensor(K[i:i+4]), 336, 336,
@@ -72,7 +77,7 @@ def score(folder, c2w, K, rgb, previews=False):
         raise ValueError('Nonfinite render')
     if previews:
         from PIL import Image
-        for i in [4, 12, 20, 28, 36]:
+        for i in hold or [4, 12, 20, 28, 36]:
             for source, path in [(rgb, folder.parent/f'gt_{i}.png'), (pred, folder/f'view_{i}.png')]:
                 Image.fromarray((source[i]*255).round().byte().cpu().numpy()).save(path)
     db = -10*(pred-rgb).square().mean((1, 2, 3)).clamp_min(1e-12).log10()
@@ -94,7 +99,20 @@ if __name__ == '__main__':
     p.add_argument('root', type=Path)
     p.add_argument('runs', nargs='+')
     p.add_argument('--previews', action='store_true', help='Write local reference and SH3 render PNGs')
+    p.add_argument('--extra', action='store_true', help='Append held-out raw views registered in extra.npz')
+    p.add_argument('--cached-gsplat', action='store_true',
+                   help='Use an existing matching gsplat_cuda extension on PYTHONPATH instead of JIT')
     args = p.parse_args()
+    if args.cached_gsplat:
+        # gsplat 1.5.3 looks for csrc lazily on the first rasterization call.
+        import gsplat_cuda
+        sys.modules['gsplat.csrc'] = gsplat_cuda
+        print('Using', gsplat_cuda.__file__, flush=True)
     source = read_input(args.root/'input.bin')
+    if args.extra:
+        with np.load(args.root/'extra.npz') as extra:
+            source = (np.concatenate([source[0], extra['c2w']]),
+                      np.concatenate([source[1], extra['K']]),
+                      torch.cat([source[2], tensor(extra['rgb'])/255.]))
     for name in args.runs:
         score(args.root/name, *source, previews=args.previews)
