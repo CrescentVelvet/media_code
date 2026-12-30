@@ -1,0 +1,10 @@
+cmake_minimum_required(VERSION 3.16)
+project(InstantGSStudio)
+if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/CMakeLists.txt")
+    message(FATAL_ERROR "Run python3 prepare.py in InstantGS-Studio before importing into DevEco.")
+endif()
+add_subdirectory(runtime)
+target_sources(entry PRIVATE studio_media.cpp)
+target_include_directories(entry PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/runtime")
+target_link_libraries(entry PRIVATE libnative_media_core.so libnative_media_codecbase.so
+    libnative_media_venc.so libnative_media_avmuxer.so)
