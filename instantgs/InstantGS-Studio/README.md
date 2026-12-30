@@ -2,7 +2,7 @@
 
 这是本仓 InstantGS 手机端的默认工程。后续修改从本目录开始。原来的 `instantgs/app_src`、`instantgs/vk_igs`、`18_replay_mobile.ps1` 只用于旧 SH1 对照。两套工程中的同名文件相互独立。
 
-[逐项提交与验证记录](MIGRATION.md) · [手机端改动日志](../APP_CHANGES_k9050.md) · [四轮真机数据与原理](../bench/k9050_1230/STUDIO.md)
+[逐项提交与验证记录](MIGRATION.md) · [手机端改动日志](../APP_CHANGES_k9050.md) · [精细档与人像评测](../bench/adaptive/EXPERIMENTS.md) · [初版四轮真机数据与原理](../bench/k9050_1230/STUDIO.md)
 
 ## 从仓库根目录构建
 
@@ -42,7 +42,7 @@ $env:PATH = "$(Split-Path -Parent $glslang);$env:PATH"
 
 | 任务 | 直接修改的文件 |
 |---|---|
-| 快速、精细档、帧数、位姿前端、完成判定 | [StudioEngine.ets](entry/src/main/ets/services/StudioEngine.ets) |
+| 快速、均衡、精细档、帧数、位姿前端、完成判定 | [StudioEngine.ets](entry/src/main/ets/services/StudioEngine.ets) |
 | 采集、预热、首帧计时与交互 | [Index.ets](entry/src/main/ets/pages/Index.ets)、[StudioStore.ets](entry/src/main/ets/services/StudioStore.ets) |
 | 种子、训练计划、密控时点、导出 | [instantgs_mobile.cpp](app_src/instantgs_mobile.cpp) |
 | GPU 调度、内存、按段上传与回读 | [igs_vk_trainer.h](app_src/vk_igs/igs_vk_trainer.h) |
@@ -54,4 +54,4 @@ $env:PATH = "$(Split-Path -Parent $glslang);$env:PATH"
 
 ## 真机口径
 
-应用标识为 `com.example.myapplication`，与空白模板同名。安装前要确认签名和本地素材备份。查看首页「InstantGS · 本机重建」，从测试素材选择同一条记录。快速档和精细档均最多选 40 个相机，快速档以时间预算控制步数。看 `record.json` 的 `firstFrameMs`、`recipe` 和 `training.json` 的实际步数。要求 `vkTrainComplete=true`、`vkSteps=steps`、`vkTrainFallback=false`、`vkTrainOverflow=0`。比较单个优化时固定步数、素材、相机与渲染条件。
+应用标识为 `com.example.myapplication`，与空白模板同名。安装前要确认签名和本地素材备份。查看首页「InstantGS · 本机重建」，从测试素材选择同一条记录。三档最多选 40 个相机。快速档以时间预算控制步数，均衡档 900 步，精细档 1600 步且最多 16 万点。选中精细后可关闭「自适应训练」，改为均匀轮训与固定 320 步高清。看 `record.json` 的 `firstFrameMs`、`recipe` 和 `training.json` 的实际步数。要求 `vkTrainComplete=true`、`vkSteps=steps`、`vkTrainFallback=false`、`vkTrainOverflow=0`。比较单个优化时固定步数、素材、相机与渲染条件。
