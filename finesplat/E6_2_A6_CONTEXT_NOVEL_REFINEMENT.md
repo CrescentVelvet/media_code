@@ -345,7 +345,7 @@ bash -n dubai_h100/30_e6_2_a6.sh  # exit 0
 **尚未验证 / 风险（不得写成训练已通过）**
 
 - 本机没有执行真实 H100 七源全量 157 审计、真实 0 步 A5/A6 同权重 GPU 对拍、32 窗 `161` 数值标定、六个深度源 step=3000 双向梯度、200 步预检、5K 评测与 20K 完整续训；这些入口已经实现并由参数化/异常注入测试保护，仍需独立 GPU 预检。
-- 本机 WSL 实测 gsplat 缺 CUDA toolkit（`No CUDA toolkit found` / `_C is None`）；`_gpu_probe_or_skip` 返回 `failed/gsplat_probe` 退出 1 并保留真实异常，不再静默写 skipped。本次未启动 GPU 训练，未提交 Slurm。
+- 本机 WSL 实测 gsplat 打印 `No CUDA toolkit found`（`_C is None`）；`_gpu_probe_or_skip` 返回 `failed/gsplat_probe` 退出 1，并保留由此触发的真实 `AttributeError`，不再静默写 skipped。本次未启动 GPU 训练，未提交 Slurm。
 - 后续终检需在 H100 上用真实数据和 A5 选定 EMA 重跑；不得把本节的 CPU 合成数据、`--help` 或单元测试当作正式训练通过。
 
 <a id="a6-handoff"></a>
