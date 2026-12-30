@@ -224,7 +224,9 @@ void Seed(const std::vector<View> &views, const std::vector<V> &points,
     }
     // For a large camera trajectory, spread the same order of seed budget
     // across all training images. Jitter the grid phase deterministically.
-    const int stride=4, xStart=2, yStart=2;
+    const int stride=wide ? std::max(4,int(std::ceil(W*std::sqrt(n/seedBudget)))) : 4;
+    const int xStart=wide ? 1+(index*37+3)%stride : 2;
+    const int yStart=wide ? 1+(index*53+7)%stride : 2;
     out.reserve(W*W/(stride*stride));
     for (int y=yStart; y<W-1; y+=stride) for (int x=xStart; x<W-1; x+=stride) {
         float best=1e9f, depth=median;
@@ -266,7 +268,14 @@ void Seed(const std::vector<View> &views, const std::vector<V> &points,
             if (u>=0 && u<W && v>=0 && v<W &&
                 Sad(ref.hi[at],other.hi[int(v)*W+int(u)])<.24f) ++support;
         }
-        {
+        if (wide) {
+            if (!support && cost>1.f) continue;
+            bool confident=cost<.55f && support;
+            float radius=std::min(thin?1.85f:broad?5.25f:3.5f,.48f*stride);
+            float opacity=faint?(confident?.16f:.06f):(confident?.55f:.22f);
+            out.push_back({world,ref.hi[at],chosen*radius/ref.fx,opacity});
+            out.back().slot=index;
+        } else {
             if (support==0 || (cost>1.f && support<2)) continue;
             out.push_back({world,ref.hi[at],chosen*1.75f/ref.fx,cost<.45f?.36f:.16f});
         }
@@ -1682,8 +1691,8 @@ void Execute(void *,void *ptr) {
         return fail("_GPUD requires _VKELL, _AXIS and _REFILL or _REBAL");
     if (fixedPool && (!dense || desiredSH!=1 || model.densityMode!=0)) return fail("_FIXED requires DENSE, SH1 and no density variant");
     if (dense && (!wide || model.liveLimit!=120000)) return fail("_DENSE requires WIDE and a 120k limit");
-    const bool spatial=j.name.find("_NEAR")!=std::string::npos;
-    const int anchors=8;
+    const bool spatial=wide || j.name.find("_NEAR")!=std::string::npos;
+    const int anchors=wide?n:8;
     const bool stereo=j.name.find("_STEREO")!=std::string::npos;
     const bool thin=j.name.find("_THIN")!=std::string::npos;
     const bool faint=j.name.find("_FAINT")!=std::string::npos;

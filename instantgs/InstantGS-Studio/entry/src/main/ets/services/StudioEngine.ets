@@ -86,7 +86,7 @@ export function preset(mode: number): string {
 }
 
 export function recipe(mode: number, elapsedMs: number): string {
-  const base = '' +
+  const base = '_WIDE' +
     '' +
     ''
   return 'QP1000' + base
