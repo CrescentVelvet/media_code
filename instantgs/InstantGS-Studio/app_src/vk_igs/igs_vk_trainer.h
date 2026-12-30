@@ -1253,7 +1253,7 @@ private:
             { vk::kSpv_igs_train_bank_apply, vk::kSpv_igs_train_bank_apply_Bytes, "bank_apply" },
             { vk::kSpv_igs_train_sort_reg, vk::kSpv_igs_train_sort_reg_Bytes, "sort_reg" },
             { vk::kSpv_igs_train_forward_duo, vk::kSpv_igs_train_forward_duo_Bytes, "forward_duo" },
-            { nullptr, 0u, "backward_dot" },
+            { vk::kSpv_igs_train_backward_dot, vk::kSpv_igs_train_backward_dot_Bytes, "backward_dot" },
             { vk::kSpv_igs_train_affine_ssim, vk::kSpv_igs_train_affine_ssim_Bytes, "affine_ssim" },
             { vk::kSpv_igs_train_affine_loss, vk::kSpv_igs_train_affine_loss_Bytes, "affine_loss" },
             { nullptr, 0u, "backward_strip" },
