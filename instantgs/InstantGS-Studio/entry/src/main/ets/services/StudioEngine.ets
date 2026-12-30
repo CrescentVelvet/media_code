@@ -97,7 +97,7 @@ export function recipe(mode: number, elapsedMs: number, adaptiveFine: boolean = 
   // disposing temporary frames, opening the model and drawing a first frame.
   const budget = Math.max(10, Math.min(91, Math.floor((9380 - elapsedMs) / 100)))
   // Retain the original pair plan and time budget. Geometry guards stay opt-in.
-  const fixed = mode === 2 ? 'QP900' : 'QP1600'
+  const fixed = mode === 2 ? (preferSpeed ? 'QP320' : 'QP900') : 'QP1600'
   const training = mode === 0 ? (preferSpeed ? 'QP240' : 'QP480') + base + '_LIMIT_BUDGET' + budget :
     fixed + base + '_GROW'
   // Both fixed-step presets use the same density and SH schedule ratios.

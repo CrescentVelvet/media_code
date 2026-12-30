@@ -41,6 +41,7 @@ struct Index {
   @State adaptiveFine: boolean = true
   @State portraitFine: boolean = false
   @State fastPreview: boolean = false
+  @State shortBalanced: boolean = false
   @State busy: boolean = false
   @State message: string = ''
   @State frames: number = 0
@@ -514,7 +515,8 @@ struct Index {
         () => this.stopping || this.ticket !== seq, (part: number) => {
           this.step = part
           this.percent = part === 2 ? 99 : part * 20
-        }, tapped, this.adaptiveFine, this.portraitFine, this.mode === 0 && this.fastPreview)
+        }, tapped, this.adaptiveFine, this.portraitFine,
+        this.mode === 0 ? this.fastPreview : this.mode === 2 && this.shortBalanced)
       this.stopClock()
       this.percent = 100
       if (seq !== this.ticket) { return }
@@ -649,6 +651,7 @@ struct Index {
       this.mode = this.scene.mode
       this.portraitFine = this.scene.recipe?.includes('_ROI20') ?? false
       this.fastPreview = this.scene.recipe?.startsWith('QP240_') ?? false
+      this.shortBalanced = this.scene.recipe?.startsWith('QP320_') ?? false
       if (this.mode === 1 && this.scene.recipe?.includes('_BIG16')) {
         this.adaptiveFine = this.scene.recipe.includes('_AVIEW')
       }
@@ -864,7 +867,7 @@ struct Index {
   }
 
   @Builder
-  presetButton(index: number, desc: string) {
+  presetButton(index: number) {
     Column({ space: 5 }) {
       Row() {
         Text(preset(index)).fontSize(17).fontWeight(FontWeight.Medium).fontColor(this.mode === index ? accent : primary)
@@ -873,7 +876,10 @@ struct Index {
           .backgroundColor(this.mode === index ? accent : Color.Transparent)
           .border({ width: 1.5, color: this.mode === index ? accent : secondary })
       }.width('100%')
-      Text(desc).fontSize(12).lineHeight(18).fontColor(secondary).maxLines(2)
+      // Read state inside the builder. A string passed by value stays stale after a toggle.
+      Text(index === 0 ? (this.fastPreview ? '最多 240 步' : '最多 480 步') + '\n上限 6.4 万点' :
+        index === 2 ? (this.shortBalanced ? '320 步' : '900 步') + '\n上限 12 万点' : '1,600 步\n上限 16 万点')
+        .fontSize(12).lineHeight(18).fontColor(secondary).maxLines(2)
     }.id('mode' + index).alignItems(HorizontalAlign.Start).layoutWeight(1).height(88)
       .padding(13).borderRadius(16).border({ width: 1, color: this.mode === index ? accent : border })
       .backgroundColor(this.mode === index ? '#183531' : card).onClick(() => { this.mode = index })
@@ -912,9 +918,9 @@ struct Index {
             Text('Vulkan    /    SH 3').fontColor(secondary).fontSize(12)
           }.width('100%')
           Row({ space: 10 }) {
-            this.presetButton(0, (this.fastPreview ? '最多 240 步' : '最多 480 步') + '\n上限 6.4 万点')
-            this.presetButton(2, '900 步\n上限 12 万点')
-            this.presetButton(1, '1,600 步\n上限 16 万点')
+            this.presetButton(0)
+            this.presetButton(2)
+            this.presetButton(1)
           }.width('100%')
           if (this.mode === 1) {
             Row({ space: 10 }) {
@@ -935,15 +941,20 @@ struct Index {
               Toggle({ type: ToggleType.Switch, isOn: this.portraitFine }).id('portraitFine')
                 .selectedColor('#33B48B').onChange((on: boolean) => { this.portraitFine = on })
             }.width('100%')
-          } else if (this.mode === 0) {
+          } else {
             Row({ space: 10 }) {
               Column({ space: 3 }) {
                 Text('速度优先 · 试验').fontSize(15).fontWeight(FontWeight.Medium).fontColor(primary)
-                Text('最多 240 步，适合快速预览，细节会减少')
+                Text(this.mode === 0 ? '最多 240 步，适合快速预览，细节会减少' : '缩短至 320 步，保留点数上限，细节会减少')
                   .fontSize(12).fontColor(secondary)
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-              Toggle({ type: ToggleType.Switch, isOn: this.fastPreview }).id('fastPreview')
-                .selectedColor('#33B48B').onChange((on: boolean) => { this.fastPreview = on })
+              if (this.mode === 0) {
+                Toggle({ type: ToggleType.Switch, isOn: this.fastPreview }).id('fastPreview')
+                  .selectedColor('#33B48B').onChange((on: boolean) => { this.fastPreview = on })
+              } else {
+                Toggle({ type: ToggleType.Switch, isOn: this.shortBalanced }).id('shortBalanced')
+                  .selectedColor('#33B48B').onChange((on: boolean) => { this.shortBalanced = on })
+              }
             }.width('100%')
           }
         }.width('100%')
