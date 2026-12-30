@@ -94,7 +94,9 @@ export function recipe(mode: number, elapsedMs: number): string {
   const budget = Math.max(10, Math.min(91, Math.floor((9380 - elapsedMs) / 100)))
   // Retain the original pair plan and time budget. Geometry guards stay opt-in.
   const training = mode === 0 ? 'QP480' + base + '_LIMIT_BUDGET' + budget : 'QP1000' + base + '_GROW'
-  return training + '_IM01_IM02'
+  // The 1000-step path can amortize the additional per-eye scratch buffers.
+  // Keep TRACE off outside profiling runs and leave the timed preset unchanged.
+  return training + '_IM01_IM02' + (mode === 0 ? '' : '_GPU02_GPU03_GPU04_GPU05')
 }
 
 export async function prepareClip(store: StudioStore, item: StudioItem): Promise<StudioItem> {
