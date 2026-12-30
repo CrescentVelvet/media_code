@@ -4,6 +4,8 @@
 
 **2026-12-31 [按现有合格数据推进](#a6-available)。** 选 A5 60K EMA，七源比例不变。按用户决定更新 §18 的数量和评测分母约束。隔离不合格训练样本，保留全部验证场景。通过 GPU 对拍、梯度标定和 200 步预检后启动 5K，到点停下评测。
 
+**[H100 首次实测](#a6-gpu-start)**　23,534 个训练场景，0 步对拍与 32 窗标定通过。已提交 8 卡 200 步预检 134256422。尚未启动 5K。
+
 [第四轮证据](#a6-review4) · [P0](#a6-p0-round4) · [P1](#a6-p1-round4) · **[给下一会话的指令](#a6-handoff)** · 历史见[第三轮审查](#a6-review3)和[修复记录](#a6-repair-round3)。
 
 [实验表](EXPERIMENTS.md) · [权重路线图](E6_2_TWO_STAGE_TRAINING.md) · [A5 实拍与覆盖诊断](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-case25) · [A5 选档](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-eval) · [E7 实测](E7_ALPHA_BG.md#L554)
@@ -984,3 +986,43 @@ H100 已用独立快照 `c595b1c6` 启动旧严格口径 CPU 全审，输出在 
 ```
 
 先运行 160 的固定掩码审计和 UE dev 锁窗。通过后按 §13.1 分阶段执行 `parity`、`calib`、`preflight`。核验 32 窗标定、3K 等效双向梯度、200 步日志及完整 checkpoint 后，才从 A5 60K EMA 启动 `short`。余弦周期仍为 20K。**到 5K 停下评测，不自动 resume。**
+
+<a id="a6-gpu-start"></a>
+## 20. H100 合格数据实审、对拍和标定（2026-12-31，北京时间）
+
+以用户已推送的 `b9974f0080c593bd34e3a42a967fdb72d386ccd1` 为准。独立归档目录为 `$E6_2_BASE/a6_b9974f00_20261231_0019`，下文路径相对该目录。未切换共享工作树。旧版对照审计在新版本可用后停止。当前清单、运行仓、标定和后续 5K 均须沿用同一版本。不可混入后续 A7 对共享文件的修改。
+
+| 项目 | 实测结果 | 证据 |
+|---|---|---|
+| 七源全审 | §19.1 各源实数与预计相同，23,600 个候选中隔离 66 个，23,534 个进入训练池，未处置失败 0。Wild 三类分别 252/68/533。9 张 DL3DV 缺图恢复，摘要与独立核验一致 | `audit.log`、`data/integrity.json`、`data/overlay` |
+| 无效帧 | 保留的 31 个场景共排除 714 帧。HS 1 例 1 帧，G 11 例 30 帧，Wild 19 例 683 帧 | `data/a6_manifest.json` 的 excluded_frames |
+| 验证集 | HS 固定 75 例，墙 72、地 71，原 eligible=false，available_eligible=true。UE 9 个开发窗与 §17 逐字节一致，34 个测试场景隔离。ScanNet++ 50 例中 d755b3d9d8 单列，50 个 test 隔离。Wild 30，DL dev/test 各 24 | `preflight/hs_audit/region_mask_audit.json`、`ue_dev/ue_windows.json`、`data/integrity.json` |
+| 对拍 134256271 | H100 PCIe，gsplat CUDA 探针和反传通过。Hypersim 固定窗口，15 视角渲染，5 个 novel 几何目标。6 个高斯字段、模型和新 EMA、RGB、alpha、期望深度以及独立参照最大绝对差均为 0。优化器重置，调度器与两项步数均 0 | `parity/preflight.json`、`parity/A6_PREFLIGHT_DONE` |
+| 标定 134256321 | 等效 3K，7 源窗口数依次为 4/6/4/4/3/6/5。32 窗零重试，两组梯度检查通过，告警 0。采用程序建议，未手调 | `calib/a6_calibration.json`、`calib/A6_CALIB_DONE` |
+| 预检 134256422 | 8×H100，申请 4 小时。02:57 首查仍在等待整机资源。通过完整数学检查和 200 步训练前禁止进 5K | `submit_preflight.log`、`preflight/` |
+
+| 项目 | 输入距离 | 渲染深度 | 覆盖 | Chamfer |
+|---|---:|---:|---:|---:|
+| DPT 组建议 | 1000 | 305.56087 | 13.57831 | 193.60621 |
+| Gaussian 组建议 | 1000 | 158.69633 | 9.56348 | 110.36335 |
+| 锁定值（完整精度见 JSON） | 1000 | 232.12860 | 11.57090 | 151.98478 |
+
+覆盖系数约为 A5 起始值的 13.8 倍。重点复核 alpha、opacity、尺度及覆盖损失分布。32 窗梯度比例不代表 200 步稳定性或重建质量收益。
+
+复用已验证产物时，在 H100 归档目录运行，沿用 §18.3 的 A5 60K 文件。不要重复提交预检。以下只设置环境，5K 需在检查通过后单独提交。
+
+```bash
+source dubai_h100/_env.sh
+export RUN="$E6_2_BASE/a6_b9974f00_20261231_0019"
+cd "$RUN" || exit 1
+export A6_INIT="$E6_2_BASE/e6_2_a5_formal_20261228_191255/ckpt_formal/ckpt_0000000000060000.pt"
+export A6_HS_MASK_INDEX="$E6_2_BASE/a6_audit_6ce8223b_20261230_1842/hs/hs_masks.json"
+export A6_MANIFEST="$RUN/data/a6_manifest.json" A6_DATA_LIST="$RUN/data/lists/train_a6.txt"
+export A6_SRC_REPO="$E6_2_REPO_2X" A6_CALIB_FILE="$RUN/calib/a6_calibration.json"
+sha256sum -c init.sha256 || exit 1
+sha256sum -c - <<'SHA' || exit 1
+4790e3b414a7da1372a222ac47db4d5da5ebe0d7d4fc525eaefa4ffe53f8064e  data/a6_manifest.json
+c479de1894d076a1be334906907022067b2834aa517d59a68c1d79ff83d7f2f1  data/lists/train_a6.txt
+17f8f7a41f8f2f137c70dc0c6f54a21c694019f70ead6eaf00bf962999929a15  calib/a6_calibration.json
+SHA
+```
