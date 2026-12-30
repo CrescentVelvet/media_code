@@ -1259,7 +1259,7 @@ private:
             { nullptr, 0u, "backward_strip" },
             { nullptr, 0u, "backward_pixel" },
             { vk::kSpv_igs_train_backward_pair, vk::kSpv_igs_train_backward_pair_Bytes, "backward_pair" },
-            { nullptr, 0u, "backward_fetch" },
+            { vk::kSpv_igs_train_backward_fetch, vk::kSpv_igs_train_backward_fetch_Bytes, "backward_fetch" },
             { vk::kSpv_igs_train_sort_coop, vk::kSpv_igs_train_sort_coop_Bytes, "sort_coop" },
             { nullptr, 0u, "eye_a" },
             { nullptr, 0u, "eye_b" },
