@@ -1916,7 +1916,7 @@ void Execute(void *,void *ptr) {
     double bridgeMs=0,bridgeWaitMs=0;
 #endif
     std::unique_ptr<IgsVkTrainer> vkTrainer;
-    const bool streamViews=false;
+    const bool streamViews=vkShape || n>int(kTrainMaxViews);
     bool portableBackward=!cpuProjection && j.name.find("_PORTABLE")!=std::string::npos;
     auto uploadViews=[&](const std::vector<int> &ids,std::string &err,int width=W,int startStep=-1) {
         if (vkShape) {
@@ -2086,6 +2086,17 @@ void Execute(void *,void *ptr) {
             uint32_t ov=0; std::string segErr;
             std::vector<double> vmse;
             bool ok=true;
+            if (streamViews) {
+                // Keep the original pair plan. Only the descriptor-local IDs change.
+                double t=MonoNowMs();
+                std::vector<int> ids;
+                for (auto &d:seg) {
+                    ids.push_back(int(d.viewA)); d.viewA=uint32_t(ids.size()-1);
+                    if (!solo) { ids.push_back(int(d.viewB)); d.viewB=uint32_t(ids.size()-1); }
+                }
+                ok=uploadViews(ids,segErr,step>=lowSteps?W:step<quarterSteps?W/4:W/2,step);
+                vkSegUploadMs+=MonoNowMs()-t;
+            }
             vkTrainer->SetProfile(traceVk);
             if (ok) ok=vkTrainer->RunSegment(inG,seg,model.depthUnit,tm,ov,vmse,outG,segErr,resume,residentVk);
             vkTrainer->SetProfile(false);
