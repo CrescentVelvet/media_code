@@ -8,7 +8,7 @@
 >
 > **[E6-2-A5 六源联合精修](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#L361)**　60K 和三域快评已完成，50K→60K 基本平台。优先比较两档的[实拍细节](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-case25)、墙地和人物专项，再按[选档条件](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-eval)确定 A6 起点。
 >
-> **[E6-2-A6 七源联合精修](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-round4-fix) · 2026-12-30**　已按[第四轮审查](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-review4)完成本地代码修复：`159` 35/35 项、`161 --self-check`、`156` 163-key 同构均通过；CPU 替身走通 `parity`/`all` 主流程，两进程 Gloo 验证异常步全状态不推进，标定生成/消费与 HS/Wild/DL/UE/海思全量门禁及掩码审计回归通过。**仍未训练，待独立复审和 H100 实测**；A5 起点和四系数未锁定。
+> **[E6-2-A6 七源联合精修](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-round4-fix) · 2026-12-30**　已按[第四轮审查](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-review4)完成本地代码修复：`159` 35/35 项、`161 --self-check`、`156` 163-key 同构均通过；CPU 替身走通 `parity`/`all` 主流程，两进程 Gloo 验证异常步全状态不推进，标定生成/消费与 HS/Wild/DL/UE/海思全量门禁及掩码审计回归通过。[H100 启动复核](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-h100-review)已通过单卡探针。数据审计和评测仍有阻断，未训练，未锁定起点或四系数。
 >
 > **[E6-5 双前向](E6_5_DUAL_FORWARD.md) 当前直接推进 [E6-5-3](E6_5_3_REFINENET1.md)**。E6-5-2 已完成 12K，选中 8K，相对 B4 8K 的 DL3DV / Hypersim 留出仅 +0.0030 / +0.0018 dB。新一组在固定 A1 几何下重新学习最后一级特征融合。E6-5-2 §4.5 诊断（同进程重算、卷积/SH 行消融、覆盖分区、dev/train_fit）与海思 34 例已于 2026-12-29 完成：留出不变（+0.0030/+0.0019），海思 self704 +0.0109、heldout82 −0.0001，仍不替换 E8；E6-5-4 至 E6-5-6 仅列路线。
 
@@ -35,7 +35,7 @@
 | E6-2-A3 | 六源数据驱动联合训练，单前向 | 从 E8 50K 按 A1 配方训 60K。Hypersim / UE / G-Objaverse / BlendedMVS / WildRGB-D / DL3DV = 25 / 20 / 15 / 10 / 10 / 20。首轮沿用输入距离 L1，Chamfer 仅保留为可选项 | ⬜ 原 A4-5 并入此处。待六源与身份隔离验收，对照 A1 | [路线图](E6_2_TWO_STAGE_TRAINING.md) |
 | **E6-2-A4** | **冻结 S1/S2，五源人脸几何** | E8-1-A1 50K EMA 起，60K。Hypersim / UE / G-Objaverse / BlendedMVS / WildRGB-D = 31.25 / 25 / 18.75 / 12.5 / 12.5。只训练 S3（含输入适配）、DPT、几何头，SH 行固定 | ⬜ 代码已实现、CPU 自检通过；H100 五源门禁阻塞，200 步短测与 60K 未提交。作业号/日志：无；评测：未跑 | [训练、冻结、遗忘与 WorkBuddy 指令](E6_2_A4_FACE_GEOMETRY.md) |
 | **E6-2-A5** | **A2 暖启，六源联合精修，双向 Chamfer** | A2 60K EMA 只载权重，网络不改，优化器 / 调度器 / 步数从零。六源 25 / 20 / 15 / 10 / 10 / 20。RGB 全开，五源保留输入距离、加目标渲染深度、alpha 覆盖与可见表面双向 Chamfer，DL3DV 不造伪深度 | 🟦 已完成 60K 和三域快评，50K / 60K 待人物、墙地与实拍同窗选档 | [最终快评](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#L361) · [实拍诊断](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-case25) · [评测与决策](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-eval) |
-| **E6-2-A6** | **七源联合精修，输入细节与新视角覆盖** | A5 选定 EMA，10 输入 + 5 新视角 RGB 分组 0.6 / 0.4。六个深度源 65%（含 ScanNet++ 10%、Wild 三类 5%）做 GT 可见性，可靠表面 α 0.98、局部随机背景，DL3DV 35% 用停止梯度 α 软权重 | 🟦 第四轮代码本地修复 35/35 项通过，待独立复审与 H100 实测；未训练，A5 起点和四系数未锁定 | [第四轮记录](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-round4-fix) · [原始审查](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-review4) |
+| **E6-2-A6** | **七源联合精修，输入细节与新视角覆盖** | A5 选定 EMA，10 输入 + 5 新视角 RGB 分组 0.6 / 0.4。六个深度源 65%（含 ScanNet++ 10%、Wild 三类 5%）做 GT 可见性，可靠表面 α 0.98、局部随机背景，DL3DV 35% 用停止梯度 α 软权重 | ⏸ 本地 35/35，H100 探针通过。HS 空深度和缺标、UE 配对 1/9、两域维度错误阻断训练。见[H100 启动复核](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-h100-review) | [第四轮记录](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-round4-fix) · [原始审查](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-review4) |
 | **E6-2-B1** | A1 起，保留颜色行，主干可训 | V1 开，lr 5e-6，warmup 1000，深度权重 1500，60K | ✅ 60K 训完（134243610）；91c 选档 **4K**：DL3DV / Hypersim 留出 24.41 / 18.94，低于 A1（25.52 / 19.20）1.11 / 0.26 dB；8K 22.22、60K 17.12，越训越差，不替换 | [E6_2_TWO_STAGE_TRAINING.md](E6_2_TWO_STAGE_TRAINING.md) §1.3 |
 | **E6-2-B2** | A2 起，颜色行清零，主干可训 | V1 开，lr 5e-6，warmup 1000，深度权重 1500，60K | ✅ 4K → 60K 的 DL3DV 留出 21.12 → 16.86，Hypersim 17.16 → 18.40，几何也有变化 | [E6_2_TWO_STAGE_TRAINING.md](E6_2_TWO_STAGE_TRAINING.md) §1.1 实况 |
 | **E6-2-B3** | A2 起，冻结几何，保留颜色初值 | 只训 192 行 SH 颜色，lr 1e-4，12K | ✅ 选 10K。相对 A2 留出 +2.76 / +0.83 dB，但覆盖率仍为 0.808 | [结果](E6_2_B3_COLOR_ONLY.md) |
@@ -65,7 +65,12 @@
 > 原 **E6-4（深度梯度正则）改号 E6-3**。
 > 编号复用（2026-12-26）：**E6-4 重新启用为「token 级深度矩监督」**（领导建议的替换 / 补充两臂对照），与原深度梯度正则无关。
 
-## 2026-12-30 · E6-2-A6 第四轮代码修复记录（本地 35 项通过，待独立复审）
+## 2026-12-30 · E6-2-A6 单卡探针通过，数据和评测阻断训练
+
+- [H100 启动复核](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-h100-review)使用已推送的 `ca3fd0ba`。作业 134251576 中 gsplat、VGG 实际前反向通过，随后 A5 50K/60K 的 UE 开发集严格评测仅配对 1/9，退出 2。未选择 EMA。
+- 157 在 HS 训练场景的一帧全 NaN 深度停止。75 例墙地掩码完整数均为 0，原始语义文件可定位。真实加载器加三维 α 替身复现 HS、ScanNet++ 四维布尔索引错误。先修复数据与评测，再对拍、标定和预检。
+
+## 2026-12-30 · E6-2-A6 第四轮代码修复记录（本地 35 项通过）
 
 - **范围与边界**　以第四轮审查 `2a88b133`、代码基线 `8555369a` 为输入，修复 P0-A～I 与 P1-A～K（P1-D 由 P0-H/I 联合验收）。保留七源配方 `15/20/10/5/5/10/35`、Wild 三类 911/30、ScanNet++ 856/50/50（test RGB-only 排除）、单组 A6、20K 周期、5K 决策点、网络结构和部署路径；未改共享 `2Xplat`、服务器、数据或 A4/A5 清单，未启动训练/作业、未 push，未预选 `A6_INIT`，未锁定四系数。
 - **P0 结果**　`158` 先做跨 rank loss/梯度全局坏步归约，再更新 optimizer/scheduler/EMA/`cur_step`/日志；真实双进程 Gloo 正常步两 rank 日志 `[1,2]`、参数一致，NaN loss 与 inf 梯度坏步均同步退出且仅保留 step 1 checkpoint。`a6_runtime.effective_config` 改用完整有效配置摘要，`scale_max`/`align_to_pixel`/`shuffle_input_prob` 变化被拒绝，同内容换目录及 5K→20K 恢复通过。`159` 真实加载链绑定实际共享 `A4` 对象，统一 `[V,H,W]`/单 batch 维度并修正三处 `[10:15]` 切片（含独立参考 ED/alpha），CPU 替身主流程 `parity`/`all` 正例 rc=0、六类负例 rc=1 且钩子恢复。隔离 worker、gsplat 探针、双参数组标定和 VGG 资源回归保留通过。
