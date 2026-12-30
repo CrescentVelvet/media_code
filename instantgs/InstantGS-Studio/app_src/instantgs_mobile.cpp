@@ -1289,7 +1289,7 @@ struct Trainer {
         }
         const int room=std::max(0,std::min(liveLimit,kMaxGaussians)-int(gs.size()));
         const bool late=step*10>=total*4;
-        const int recycle=0;
+        const int recycle=refill && late && !resetNow ? int(gs.size())/100 : 0;
         if (densifyNow && (room || recycle)) {
             const bool expand=grow && late;
             float rate=expand?.16f:.06f;
@@ -1315,7 +1315,8 @@ struct Trainer {
                 }
                 if (longestAxis(g)<=.0007f*depthUnit) continue;
                 // Add one zero observation to temper single-view spikes.
-                float rank=g.intervalScore/(g.intervalVis);
+                float rank=g.intervalScore/(g.intervalVis+int(refill));
+                if (refill && (!(rank>0.f) || !std::isfinite(rank))) continue;
                 if (rebalance && g.maxScreenSigma>1.6f) rank*=1.25f;
                 cand.emplace_back(rank,i);
             }
