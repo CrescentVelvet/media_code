@@ -147,6 +147,58 @@ struct Gaussian {
     int slot=-1; // Shared row index for optional high-order SH and orientations.
 };
 
+// One-time spatial order before creating the rotation/optimizer arrays.
+// Discard the outer 1% only when defining the quantizer. Every seed is
+// retained, with deterministic ID tie breaks even in clamped cells.
+void OrderByPosition(std::vector<Gaussian>& gaussians,size_t keep=0,bool cells=false) {
+    if(gaussians.size()<2) return;
+    std::vector<uint32_t> key(gaussians.size());
+    auto spread=[](uint32_t v) {
+        v=(v|(v<<16))&0x030000ffu;
+        v=(v|(v<<8))&0x0300f00fu;
+        v=(v|(v<<4))&0x030c30c3u;
+        v=(v|(v<<2))&0x09249249u;
+        return v;
+    };
+    std::vector<float> values(key.size());
+    for(int dim=0;dim<3;++dim) {
+        auto coord=[dim](const V& v){return dim==0?v.x:dim==1?v.y:v.z;};
+        for(size_t i=0;i<key.size();++i) {
+            float x=coord(gaussians[i].p);
+            if(!std::isfinite(x)) return;
+            values[i]=x;
+        }
+        size_t l=key.size()/100,r=key.size()-1-l;
+        std::nth_element(values.begin(),values.begin()+l,values.end());
+        float lo=values[l];
+        std::nth_element(values.begin()+l+1,values.begin()+r,values.end());
+        float span=values[r]-lo;
+        if(!(span>0) || !std::isfinite(span)) continue;
+        for(size_t i=0;i<key.size();++i) {
+            float v=std::clamp((coord(gaussians[i].p)-lo)/span,0.f,1.f);
+            key[i]|=spread(uint32_t(v*1023.f+.5f))<<dim;
+        }
+    }
+    std::vector<uint32_t> order(gaussians.size());
+    std::iota(order.begin(),order.end(),0u);
+    // Three stable 10-bit radix passes. Move the large records only once.
+    std::vector<uint32_t> tmp(order.size());
+    for(uint32_t shift=0;shift<30u;shift+=10u) {
+        uint32_t offset[1024]={};
+        for(uint32_t i:order)++offset[(key[i]>>shift)&1023u];
+        uint32_t first=0;
+        for(auto& n:offset){uint32_t end=first+n;n=first;first=end;}
+        for(uint32_t i:order)tmp[offset[(key[i]>>shift)&1023u]++]=i;
+        order.swap(tmp);
+    }
+    std::vector<Gaussian> sorted;
+    sorted.reserve(order.size());
+    for(uint32_t i:order) {
+        sorted.push_back(gaussians[i]);
+    }
+    gaussians.swap(sorted);
+}
+
 IgsGaussGpu ToGpu(const Gaussian &g) {
     IgsGaussGpu s{};
     s.pSigma[0]=g.p.x; s.pSigma[1]=g.p.y; s.pSigma[2]=g.p.z; s.pSigma[3]=g.sigma;
@@ -1917,6 +1969,7 @@ void Execute(void *,void *ptr) {
             model.gs[i]=model.gs[i*model.gs.size()/size_t(model.liveLimit)];
         model.gs.resize(model.liveLimit);
     }
+    if(morton && !keep) OrderByPosition(model.gs);
     if (fine) for (auto &g:model.gs) g.sigma*=.57f;
     if (aniso) for (auto &g:model.gs) g.sigmaY=g.sigmaZ=g.sigma;
     if (rotate) model.enableRotation();
