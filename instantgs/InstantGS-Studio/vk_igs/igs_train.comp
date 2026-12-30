@@ -331,6 +331,10 @@ void projection_rows(TrainViewGpu v, float f, vec2 uv, float z, vec4 quat,
     float invZ = 1.0 / z;
     r0 = (v.right.xyz * (v.intr.x * f) - v.zdir.xyz * (uv.x - v.intr.z * f)) * invZ;
     r1 = (v.down.xyz * (v.intr.y * f) - v.zdir.xyz * (uv.y - v.intr.w * f)) * invZ;
+    if (enabled(kRotate)) {
+        r0 = to_local(quat, r0);
+        r1 = to_local(quat, r1);
+    }
 }
 
 vec2 conic_apply(vec3 conic, vec2 d) {
@@ -1583,6 +1587,13 @@ void reduce_params() {
             dlog = a * h0 + b * h1;
             radial = dlog.x + dlog.y + dlog.z;
             vec3 depthAxis = v.zdir.xyz;
+            if (enabled(kRotate)) {
+                vec3 t0 = r0 * moment.x + r1 * moment.y;
+                vec3 t1 = r0 * moment.y + r1 * moment.z;
+                vec3 s2 = scale * scale;
+                torque = (s2.yzx - s2.zxy) * (t0.yzx * r0.zxy + t1.yzx * r1.zxy);
+                depthAxis = to_local(quat,depthAxis);
+            }
             depthAxis *= scale;
             gu -= dot(h0,depthAxis) / z;
             gv -= dot(h1,depthAxis) / z;
@@ -1713,6 +1724,21 @@ void apply_adam(uint i,PParamGpu pp,float decay) {
         if (isinf(norm2) || isnan(norm2)) {
             atomicOr(tileMeta[kTilesMetaOverflow],16u);
             return;
+        }
+        if (enabled(kRotate)) {
+            vec3 torque = vec3(pp.dsh[0].w,pp.dsh[1].w,pp.dsh[2].w) * invViews;
+            vec4 q = g.quat;
+            vec4 dq = 2.0 * vec4(-dot(q.yzw,torque),q.x * torque + cross(q.yzw,torque));
+            g.quatM = 0.6 * g.quatM + 0.4 * dq;
+            g.quatV = 0.9985 * g.quatV + 0.0015 * dq * dq;
+            float rateQuat=lr>0u?float(lr)*0.0002:0.004;
+            q -= (rateQuat * decay) * (g.quatM * ic.x) / (sqrt(g.quatV * ic.y) + 1e-8);
+            float length2 = dot(q,q);
+            if (!(length2 > 1e-12) || isinf(length2) || isinf(dot(dq,dq))) {
+                atomicOr(tileMeta[kTilesMetaOverflow],16u);
+                return;
+            }
+            g.quat = q * (1.0 / sqrt(length2));
         }
     }
     if (enabled(kLogit)) {

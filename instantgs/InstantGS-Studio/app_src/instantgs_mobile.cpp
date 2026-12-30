@@ -1754,6 +1754,7 @@ void Execute(void *,void *ptr) {
     }
     if (fine) for (auto &g:model.gs) g.sigma*=.57f;
     if (aniso) for (auto &g:model.gs) g.sigmaY=g.sigmaZ=g.sigma;
+    if (rotate) model.enableRotation();
     seeds.clear();
     const size_t initialGaussians=model.gs.size();
     if (fixedPool && initialGaussians!=120000) return fail("Not enough seed observations for a fixed 120k pool");
