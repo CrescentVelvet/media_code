@@ -2008,6 +2008,7 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetQuality(absRank,slowXYZ,logit,slowRGB,touched,areaNorm,dssimOne,stretch,cool);
         vkTrainer->SetRates(rates);
         vkTrainer->SetPatchLoss(patchVk);
+        if (vkShape && (timed || j.name.find("_PREVIEW")!=std::string::npos)) vkTrainer->SetPreviewMode(gpuDensity,tuneVk);
         vkTrainer->SetPipelineBackward(pipelineBackward);
         vkTrainer->SetPortableBackward(portableBackward);
         if (vkTrainer->Init(vkTrainErr)) {
@@ -2198,7 +2199,9 @@ void Execute(void *,void *ptr) {
     vkTrainComplete=vkTrainInitOk && vkTrainUsed && !vkTrainFallback && vkTrainErr.empty() && vkSteps==step;
     if (vkTrainer) vkTrainSegments=vkTrainer->SegmentCount();
     const double trained=MonoNowMs();
-    const bool diagnostics=true;
+    // A production preview can skip diagnostic renders. This never changes
+    // training, export, or the independent held-out benchmark.
+    const bool diagnostics=!timed && j.name.find("_PREVIEW")==std::string::npos;
     if (diagnostics) ViewerNotifyTierReady(1,95,"输入视角重放评估");
     const double evalStart=MonoNowMs();
     double evalSum=0;
