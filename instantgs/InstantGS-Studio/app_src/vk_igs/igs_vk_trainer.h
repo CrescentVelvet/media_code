@@ -1275,7 +1275,7 @@ private:
             { vk::kSpv_igs_train_group_adam, vk::kSpv_igs_train_group_adam_Bytes, "group_adam" },
             { nullptr, 0u, "forward_joint" },
             { nullptr, 0u, "backward_row" },
-            { nullptr, 0u, "backward_twin" },
+            { vk::kSpv_igs_train_backward_twin, vk::kSpv_igs_train_backward_twin_Bytes, "backward_twin" },
             { nullptr, 0u, "backward_span" },
             { vk::kSpv_igs_train_loss_band, vk::kSpv_igs_train_loss_band_Bytes, "loss_band" },
             { vk::kSpv_igs_train_loss_axis, vk::kSpv_igs_train_loss_axis_Bytes, "loss_axis" },

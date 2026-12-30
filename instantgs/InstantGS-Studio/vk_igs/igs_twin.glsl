@@ -1,0 +1,35 @@
+// Both pixels of a lane share their x and the same ordered splat list.
+// One adjoint of the remaining colour per pixel is sufficient. Keep the
+// FP32 q of each pixel independent to avoid cancellation in thin conics.
+{
+    uint bit=1u<<j;
+    bool hit0=(bits0&bit)!=0u, hit1=(bits1&bit)!=0u;
+#ifdef K_BACKWARD_SPAN
+    if(hit0||hit1)
+#endif
+    {
+        vec2 d0=vec2(dx,float(py0)+0.5-uv.y);
+        vec2 d1=vec2(dx,float(py1)+0.5-uv.y);
+        vec2 q0=conic_apply(p.conic.xyz,d0);
+        vec2 q1=conic_apply(p.conic.xyz,d1);
+        vec2 d2=max(vec2(0.0),vec2(dot(d0,q0),dot(d1,q1)));
+        vec2 kernel=exp2(-0.7213475204444817*d2);
+        kernel=vec2(hit0?kernel.x:0.0,hit1?kernel.y:0.0);
+        vec2 a=alphaScale*kernel, tr=vec2(tpre0,tpre1);
+        vec2 w=tr*a;
+        vec3 rgb=grad0*w.x+grad1*w.y;
+        gx=rgb.x;gy=rgb.y;gz=rgb.z;
+        vec2 front=tr*vec2(dot(grad0,color),dot(grad1,color));
+        vec2 rest=vec2(remain0,remain1);
+        vec2 adj=(front-rest)/(1.0-a);
+        rest-=a*front;
+        remain0=rest.x;remain1=rest.y;
+        tr*=1.0-a;
+        tpre0=tr.x;tpre1=tr.y;
+        ga=dot(adj,kernel);
+        vec2 m0=(adj.x*a.x)*q0,m1=(adj.y*a.y)*q1;
+        gu=m0.x+m1.x;gv=m0.y+m1.y;
+        gs=m0.x*q0.x+m1.x*q1.x;
+        gxyyy=m0*q0.y+m1*q1.y;
+    }
+}

@@ -24,6 +24,7 @@ KERNELS = ("clear_counts project bin_count prefix bin_fill sort forward loss_bas
            "loss_pool "
            "forward_light "
            "group_project group_adam "
+           "backward_twin "
            "loss_band loss_axis").split()
 
 
