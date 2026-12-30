@@ -39,6 +39,7 @@ struct Index {
   @State keep: boolean = false
   @State mode: number = 0
   @State adaptiveFine: boolean = true
+  @State portraitFine: boolean = false
   @State busy: boolean = false
   @State message: string = ''
   @State frames: number = 0
@@ -512,7 +513,7 @@ struct Index {
         () => this.stopping || this.ticket !== seq, (part: number) => {
           this.step = part
           this.percent = part === 2 ? 99 : part * 20
-        }, tapped, this.adaptiveFine)
+        }, tapped, this.adaptiveFine, this.portraitFine)
       this.stopClock()
       this.percent = 100
       if (seq !== this.ticket) { return }
@@ -645,6 +646,7 @@ struct Index {
     const item = this.clips.find((e: StudioItem) => e.id === this.scene.source)
     if (item) {
       this.mode = this.scene.mode
+      this.portraitFine = this.scene.recipe?.includes('_ROI20') ?? false
       if (this.mode === 1 && this.scene.recipe?.includes('_BIG16')) {
         this.adaptiveFine = this.scene.recipe.includes('_AVIEW')
       }
@@ -922,6 +924,15 @@ struct Index {
               Toggle({ type: ToggleType.Switch, isOn: this.adaptiveFine }).id('adaptiveFine')
                 .selectedColor('#33B48B').onChange((on: boolean) => { this.adaptiveFine = on })
             }.width('100%')
+            Row({ space: 10 }) {
+              Column({ space: 3 }) {
+                Text('人像优化').fontSize(15).fontWeight(FontWeight.Medium).fontColor(primary)
+                Text('在本机检测人脸并加强细节，减轻大光斑遮挡，约多用 3 秒')
+                  .fontSize(12).fontColor(secondary)
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              Toggle({ type: ToggleType.Switch, isOn: this.portraitFine }).id('portraitFine')
+                .selectedColor('#33B48B').onChange((on: boolean) => { this.portraitFine = on })
+            }.width('100%')
           }
         }.width('100%')
       }.layoutWeight(1).scrollBar(BarState.Off)
@@ -1044,7 +1055,8 @@ struct Index {
         Scroll() {
           Column({ space: 10 }) {
             Row() {
-              Text(preset(this.scene.mode) + '重建' + (this.scene.recipe?.includes('_AVIEW') ? ' · 自适应' : ''))
+              Text(preset(this.scene.mode) + '重建' + (this.scene.recipe?.includes('_AVIEW') ? ' · 自适应' : '') +
+                (this.scene.recipe?.includes('_ROI20') ? ' · 人像' : ''))
                 .fontSize(16).fontWeight(FontWeight.Bold).fontColor(primary)
               Blank()
               Text('GPU  ·  SH ' + this.scene.sh).fontSize(13).fontColor(accent)

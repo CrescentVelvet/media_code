@@ -88,7 +88,8 @@ export function preset(mode: number): string {
   return mode === 0 ? '快速' : mode === 2 ? '均衡' : '精细'
 }
 
-export function recipe(mode: number, elapsedMs: number, adaptiveFine: boolean = true): string {
+export function recipe(mode: number, elapsedMs: number, adaptiveFine: boolean = true,
+  portraitFine: boolean = false): string {
   const base = '_WIDE_BOOST_ANISO_AXIS_SLIM_PYR_LIVE_ROT_LATE_CUT_MIP_PREVIEW_VKELL_FASTVK_REFILL' +
     '_OCC_SPARSE_GPUD_WARP_FUSE_TUNE_MERGE_MASK_PICK_LOCAL_ATOM_BANK_DUO_CHROMA_STEREO_STRETCH' +
     '_MORTON_SIBLING_WAVE2_LIGHT_SH3_GROUP_AFFINE_EMA95_GRID84_KEEP44_CELL_FLAT42_RAMP_CL06'
@@ -102,7 +103,8 @@ export function recipe(mode: number, elapsedMs: number, adaptiveFine: boolean = 
   // Keep TRACE off outside profiling runs and leave the timed preset unchanged.
   const fixedOptions = '_GPU02_GPU03_GPU04_GPU05_GPU06_VEC2_GPU07'
   const fine = mode === 1 ? '_BIG16' + (adaptiveFine ? '_AVIEW_ASCALE_AREL' : '') : ''
-  return training + '_IM01_IM02' + (mode === 0 ? '' : fixedOptions) + fine
+  const portrait = mode === 1 && portraitFine ? '_ROI20_ANG04' : ''
+  return training + '_IM01_IM02' + (mode === 0 ? '' : fixedOptions) + fine + portrait
 }
 
 export async function prepareClip(store: StudioStore, item: StudioItem): Promise<StudioItem> {
@@ -121,7 +123,7 @@ export async function prepareClip(store: StudioStore, item: StudioItem): Promise
 
 export async function reconstruct(store: StudioStore, take: StudioItem, mode: number,
   cancelled: () => boolean, stage: (part: number) => void, tapped: number,
-  adaptiveFine: boolean = true): Promise<StudioItem> {
+  adaptiveFine: boolean = true, portraitFine: boolean = false): Promise<StudioItem> {
   if (take.valid < minFrames) { throw new Error('有效画面不足，请慢慢绕着物体再拍一段') }
   const work = store.folder(take.id)
   const model = store.create(true)
@@ -141,7 +143,7 @@ export async function reconstruct(store: StudioStore, take: StudioItem, mode: nu
     check(poses, '位姿估计失败，请对准有纹理的静物并横向移动手机')
     const posed = Date.now()
     model.frontMs = posed - start
-    model.recipe = recipe(mode, posed - tapped, adaptiveFine)
+    model.recipe = recipe(mode, posed - tapped, adaptiveFine, portraitFine)
     stage(1)
     if (model.recipe.includes('_ROI') && poses.igsFrames?.length) {
       await prepareFaceWeights(work, out, poses.igsFrames, cancelled)
