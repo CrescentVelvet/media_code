@@ -190,6 +190,95 @@ float Sad(V a, V b) {
     return std::abs(d.x)+std::abs(d.y)+std::abs(d.z);
 }
 
+// Multi-baseline stereo from training views only. The narrowest two
+// baselines alone can be ambiguous along an occluder or a flat surface.
+// Search a broad inverse-depth interval at half resolution, then refine
+// two competing local minima with subpixel samples and a colour patch.
+struct StereoSeed {
+    struct Target {const View* view; V a,b;};
+    static V bilinear(const V* rgb,int stride,int at,float u,float v) {
+        auto row=[&](int i){return rgb[i]+(rgb[i+1]-rgb[i])*u;};
+        V a=row(at);
+        return a+(row(at+stride)-a)*v;
+    }
+    static float depth(const View &ref,int x,int y,V ray,float prior,
+                       const std::vector<View>& views,const std::vector<int>& nearby,
+                       float& finalCost) {
+        std::array<Target,5> cameras{};
+        size_t r=0;
+        V nearOffset=views[nearby[1]].eye-ref.eye;
+        float disparity=ref.fx*std::sqrt(nearOffset.dot(nearOffset))/prior;
+        const int shortSet[]={0,1,2,3,4};
+        const int longSet[]={0,1,3,5,8};
+        for(int j=0;j<5;++j) {
+            int k=disparity<32?longSet[j]:shortSet[j];
+            const auto& v=views[nearby[std::min(k,int(nearby.size())-1)]];
+            V a={ray.dot(v.right),ray.dot(v.down),ray.dot(v.z)};
+            cameras[r++]={&v,a,v.camera(ref.eye)*(1.f/prior)};
+        }
+        int at=y*W+x;
+        V color=ref.hi[at];
+        V low=ref.lo[(y/2)*(W/2)+x/2];
+        auto evaluate=[&](float inv,bool fine) {
+            float sum=0,largest=0,next=0;
+            for (const auto& c:cameras) {
+                const View& v=*c.view;
+                V q=c.a+c.b*inv;
+                float cost=.95f;
+                if(q.z>.01f*inv/prior) {
+                    float u=v.fx*q.x/q.z+v.cx, w=v.fy*q.y/q.z+v.cy;
+                    if(!fine) {
+                        if(u>=0 && u<W && w>=0 && w<W) {
+                            cost=Sad(low,v.lo[int(w*.5f)*(W/2)+int(u*.5f)]);
+                        }
+                    } else if(u>=1.5f && u<W-1.5f && w>=1.5f && w<W-1.5f) {
+                        u-=.5f;w-=.5f;
+                        int ix=int(u),iy=int(w),b=iy*W+ix;
+                        u-=ix;w-=iy;
+                        const V* hi=v.hi.data();
+                        cost=.5f*Sad(color,bilinear(hi,W,b,u,w));
+                        for(int p:{-W,-1,1,W})
+                            cost+=.125f*Sad(ref.hi[at+p],bilinear(hi,W,b+p,u,w));
+                    }
+                }
+                cost=std::min(cost,.95f);
+                sum+=cost;
+                next=std::max(next,std::min(largest,cost));
+                largest=std::max(largest,cost);
+            }
+            // Trim one occluded camera, downweight the next worst.
+            return sum-largest-.75f*next+.065f*std::abs(inv-1.f);
+        };
+        float score[49];
+        float spacing=disparity<32?.04f:.03f;
+        int best=0;
+        for(int i=0;i<49;++i){
+            score[i]=evaluate(1.f+(i-24)*spacing,false);
+            if(score[i]<score[best]) best=i;
+        }
+        int other=24;
+        float second=1e9f;
+        for(int i=1;i<48;++i) if(std::abs(i-best)>=3 && score[i]<=score[i-1] &&
+            score[i]<=score[i+1] && score[i]<second) {other=i;second=score[i];}
+        float inv=1.f;
+        finalCost=evaluate(inv,true);
+        auto refine=[&](float center,float step,int n) {
+            for(int i=-n;i<=n;++i) {
+                float t=center+step*i;
+                if(t<.035f || t>2.1f) continue;
+                float v=evaluate(t,true);
+                if(v<finalCost) {inv=t;finalCost=v;}
+            }
+        };
+        refine(1.f+(best-24)*spacing,spacing*.25f,4);
+        if(other!=best) refine(1.f+(other-24)*spacing,spacing*.25f,4);
+        refine(inv,spacing*.0625f,3);
+        // Match the confidence thresholds of the original two-camera SAD.
+        finalCost*=1.45f;
+        return prior/inv;
+    }
+};
+
 void Seed(const std::vector<View> &views, const std::vector<V> &points,
           int index, std::vector<Gaussian> &out, bool spatial=false, bool wide=false, float seedBudget=72000.f,
           bool stereo=false,bool thin=false,bool faint=false,bool broad=false,bool rankSeeds=false) {
@@ -237,7 +326,9 @@ void Seed(const std::vector<View> &views, const std::vector<V> &points,
         V ray=ref.ray(x+.5f,y+.5f);
         float cost=1e9f, chosen=depth;
         const int at=y*W+x;
-        for (int t=-9; t<=12; ++t) {
+        if(stereo && neighbors.size()>=5) {
+            chosen=StereoSeed::depth(ref,x,y,ray,depth,views,neighbors,cost);
+        } else for (int t=-9; t<=12; ++t) {
             float z=depth/(1+t*.06f);
             V world=ref.eye+ray*z;
             float loss=.012f*std::abs(t);
