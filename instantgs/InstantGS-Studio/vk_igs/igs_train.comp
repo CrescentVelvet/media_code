@@ -821,6 +821,26 @@ shared uint rankBins[1024], rankGroups[32], rankOverflow;
 #ifdef K_SORT_COOP
 shared uint depthLow,depthHigh;
 #endif
+#if !defined(K_SORT_COOP) && !defined(K_SORT_REG)
+// 129..256 entries: one key per lane. Ping-pong the existing shared
+// array so each cross-subgroup compare needs only one workgroup barrier.
+// The final five comparisons of each merge are register-only.
+void merge256(uint tile,uint off,uint count,uint tid) {
+    uint v=shuffle_sort(tid<count?tileEntries[off+tid]:0xffffffffu,tid);
+    uint page=0u;
+    for(uint size=64u;size<=256u;size<<=1u) {
+        for(uint stride=size>>1u;stride>=32u;stride>>=1u) {
+            s_keys[page+tid]=v;
+            barrier();
+            uint other=s_keys[page+(tid^stride)];
+            v=((tid&size)!=0u)==((tid&stride)!=0u)?min(v,other):max(v,other);
+            page^=256u;
+        }
+        v=shuffle_merge(v,tid,size);
+    }
+    if(tid<count) tileEntries[off+tid]=emit_key(v,tile);
+}
+#endif
 bool rank_sort(uint tile,uint off,uint count,uint tid) {
     uint lane=tid&31u;
     uint bins=count<=512u?256u:1024u;
@@ -911,7 +931,15 @@ void sort_tiles() {
         return;
     }
 #endif
-    if (count>(enabled(4096u)?256u:64u) && count<=kSortMax && rank_sort(tile,off,count,tid)) return;
+    uint cutoff=enabled(4096u)?256u:64u;
+#if !defined(K_SORT_COOP) && !defined(K_SORT_REG)
+    if(pc.u2==1u && count>128u && count<=256u) {
+        merge256(tile,off,count,tid);
+        return;
+    }
+    if(pc.u2==2u) cutoff=128u;
+#endif
+    if (count>cutoff && count<=kSortMax && rank_sort(tile,off,count,tid)) return;
 #endif
     uint kpow=1u<<uint(findMSB(count-1u)+1);
     if (count>kSortMax) {

@@ -182,6 +182,7 @@ public:
     }
     void SetOrder(uint32_t flags) {order_=flags;}
     void SetLight(uint32_t maxCount,uint32_t joinFrom=0u) {light_=maxCount;joint_=joinFrom;}
+    void SetHighSort(uint32_t mode) { high_sort_=mode; }
     void SetHighBackward(uint32_t mode) { high_back_=mode; }
     void SetTileCut(uint32_t threshold) { tile_cut_=threshold; }
     void SetRaster(uint32_t waveUntil,uint32_t lane) {wave_until_=waveUntil;lane_=lane;}
@@ -666,6 +667,9 @@ public:
             lane_ || abs_rank_ || dot_ || moment_ || strip_ || contract_ || reducer_)) {
             err="ROW and UNIQUE need direct, fused, culled atomics without EYES";return false;
         }
+        if(high_sort_ && (!rank_sort_ || reg_ || order_ || light_!=128u)) {
+            err="High-resolution sort requires plain LIGHT128 RANK";return false;
+        }
         if(light_ && (!atomic_ || !rank_sort_ || reg_ || order_ || !duo_ || reducer_ || light_>128u)) {
             err="LIGHT requires ATOM PICK DUO without REG, ORDER or external reduction";return false;
         }
@@ -796,7 +800,7 @@ public:
                 pc = Push{}; pc.u0 = num_tiles; pc.u1=compact; stage(P_PREFIX, 1u, 1u, 1u, pc);
                 pc = Push{}; pc.u0 = n_gauss; pc.u1 = tiles_x; pc.u2 = tiles_y; pc.f0 = depth_unit;
                 stage(P_BIN_FILL, groups_g, 1u, 1u, pc);
-                pc = Push{}; pc.u0 = num_tiles; pc.u1 = tiles_x; pc.u2=order_; pc.u3=compact; stage(order_?P_COOP:reg_?P_REG:rank_sort_?P_RANK:stream_flags_ & 512u ? P_WARP:P_SORT, num_tiles, 1u, 1u, pc);
+                pc = Push{}; pc.u0 = num_tiles; pc.u1 = tiles_x; pc.u2=step.high && high_sort_ ? high_sort_ : order_; pc.u3=compact; stage(order_?P_COOP:reg_?P_REG:rank_sort_?P_RANK:stream_flags_ & 512u ? P_WARP:P_SORT, num_tiles, 1u, 1u, pc);
                 pc = Push{}; pc.u0 = width; pc.u1 = width; pc.u2 = tiles_x; pc.u3 = tiles_y;
                 if(compact)pc.u3=compact;
                 const auto front=wave?(compact?P_JOINT:P_WAVE):compact?P_LIGHT:duo_?P_DUO:lean_==3u?((cache_mode_&1u)?P_FCM:P_FM):
@@ -1661,7 +1665,7 @@ private:
     bool moment_=false;
     bool bank_=false, affine_=false;
     uint32_t sweep_=0;
-    uint32_t high_back_=0;
+    uint32_t high_back_=0,high_sort_=0;
     uint32_t tile_cut_=0,wave_until_=0,lane_=0,light_=0,joint_=0;
     uint32_t pool_=0;
     std::vector<IgsFloat4> centers_;
