@@ -2119,7 +2119,7 @@ void apply_adam(uint i,PParamGpu pp,float decay) {
     g.m[6] = m.x; g.m[7] = m.y;
     g.v[6] = v.x; g.v[7] = v.y;
     vec2 u = decay * ((m * ic.x) / (sqrt(v * ic.y) + 1e-8));
-    float rateSize=0.017;
+    float rateSize=enabled(kStretch)?0.026:0.017;
     if(ls>0u) rateSize=float(ls)*0.001;
     g.pSigma.w = clamp(g.pSigma.w * exp(-rateSize * u.x), 0.00035 * pc.f1, 0.05 * pc.f1);
     if (enabled(kAniso)) {
