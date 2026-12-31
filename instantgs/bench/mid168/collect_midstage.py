@@ -40,12 +40,14 @@ def collect(root, score):
     return row
 
 
-def paired_deltas(rows, views):
+MID_PAIRS = (('Ref', 'M'), ('Ref', 'F'), ('Ref', 'V'), ('Ref2', 'V2'),
+             ('B3', 'Last'), ('B9', 'F9'), ('B9', 'V9'), ('B92', 'Last9'))
+
+
+def paired_deltas(rows, views, *, comparisons=MID_PAIRS, switches=('GPU32', 'GPU33', 'GPU34')):
     """Only compare equal budgets and matched frames. Keep the worst local regression visible."""
     runs = {(r['case'], r['run']): r for r in rows}
     views_by_key = {(v['case'], v['run'], int(v['frame'])): v for v in views}
-    comparisons = [('Ref', 'M'), ('Ref', 'F'), ('Ref', 'V'), ('Ref2', 'V2'),
-                   ('B3', 'Last'), ('B9', 'F9'), ('B9', 'V9'), ('B92', 'Last9')]
     results = []
     for before, after in comparisons:
         for case in ('004', '034', '037'):
@@ -53,7 +55,7 @@ def paired_deltas(rows, views):
                 continue
             a, b = runs[case, before], runs[case, after]
             flags = b['recipe'].split('_')
-            base = '_'.join(f for f in flags if f not in ('GPU32', 'GPU33', 'GPU34'))
+            base = '_'.join(f for f in flags if f not in switches)
             if a['recipe'] != base or a['steps'] != b['steps'] or a['diagnostic'] or b['diagnostic']:
                 raise ValueError(f'Configuration mismatch for {case} {before} vs {after}')
             result = dict(case=case, baseline=before, candidate=after, steps=a['steps'])
