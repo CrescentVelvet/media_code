@@ -42,7 +42,14 @@
 #ifdef K_BACKWARD_SELECT
 #define K_BACKWARD_VEC2
 #endif
+#ifdef K_BACKWARD_NEIGHBOR
+#extension GL_KHR_shader_subgroup_quad : require
+#define K_BACKWARD_MIRROR
+#endif
 #ifdef K_BACKWARD_MIRROR
+#define K_BACKWARD_VEC2
+#endif
+#ifdef K_BACKWARD_NEIGHBOR
 #define K_BACKWARD_VEC2
 #endif
 // Diagnostic shaders only. The three XOR distances compose to d.
@@ -63,6 +70,13 @@
 #define GRAD_XOR(v,d) subgroupShuffleXor(v,((d)>>2u)|(((d)&3u)<<3u))
 #else
 #define GRAD_XOR(v,d) subgroupShuffleXor(v,d)
+#endif
+#ifdef K_BACKWARD_NEIGHBOR
+#define GRAD16(v) subgroupQuadSwapHorizontal(v)
+#define GRAD8(v) subgroupQuadSwapVertical(v)
+#else
+#define GRAD16(v) GRAD_XOR(v,16u)
+#define GRAD8(v) GRAD_XOR(v,8u)
 #endif
 #ifdef K_PLANES_B
 #define K_HIRED_B
@@ -2133,14 +2147,14 @@ void backward() {
             vec4 lo = vec4(gx,gy,gz,gu);
             vec4 hi = vec4(gv,gs,ga,gxyyy.x);
             bool upper = (lane & 16u) != 0u;
-            vec4 r4 = (upper ? hi : lo) + GRAD_XOR(upper ? lo : hi, 16u);
+            vec4 r4 = (upper ? hi : lo) + GRAD16(upper ? lo : hi);
             upper = (lane & 8u) != 0u;
 #ifdef K_BACKWARD_SELECT
             // glslang can lower a ternary over swizzles into divergent branches.
             // Boolean mix expresses a lane-wise select without FP arithmetic.
             vec2 r2=mix(r4.xy,r4.zw,bvec2(upper))+GRAD_XOR(mix(r4.zw,r4.xy,bvec2(upper)),8u);
 #else
-            vec2 r2 = (upper ? r4.zw : r4.xy) + GRAD_XOR(upper ? r4.xy : r4.zw, 8u);
+            vec2 r2 = (upper ? r4.zw : r4.xy) + GRAD8(upper ? r4.xy : r4.zw);
 #endif
             upper = (lane & 4u) != 0u;
 #ifdef K_BACKWARD_SELECT
@@ -2155,8 +2169,8 @@ void backward() {
             float yy=subgroupAdd(gxyyy.y);
 #else
             float yy = gxyyy.y;
-            yy += GRAD_XOR(yy, 16u);
-            yy += GRAD_XOR(yy, 8u);
+            yy += GRAD16(yy);
+            yy += GRAD8(yy);
             yy += GRAD_XOR(yy, 4u);
             yy += GRAD_XOR(yy, 2u);
             yy += GRAD_XOR(yy, 1u);
