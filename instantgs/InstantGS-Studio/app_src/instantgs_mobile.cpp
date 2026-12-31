@@ -1765,6 +1765,7 @@ bool ScoreHeldOut(Trainer &model, const std::string &path, std::string &metrics)
 // Reuse the two per-view MSEs returned at segment completion. A change of
 // resolution changes the noise floor, so comparisons never cross a level.
 #include "vk_igs/igs_sampling.inl"
+#include "vk_igs/igs_depth_seed.inl"
 
 struct ViewProgress {
     struct Camera {
@@ -2179,6 +2180,10 @@ void Execute(void *,void *ptr) {
     std::vector<View> views(n);
     TrainFor(n,[&](int i,int) { views[i].init(input.cameras[i],input.rgb[i]); });
     if (pyramid || late) TrainFor(n,[&](int i,int) { views[i].makeQuarter(); });
+    const bool pcCloud=j.name.find("_DPSEED")!=std::string::npos;
+    std::vector<Gaussian> pcSeeds;
+    if(pcCloud && !LoadPcSeeds(j.work+"/igs_pc_seeds.bin",input,views,pcSeeds))
+        return fail("Missing or incompatible PC seed cloud");
     input.rgb.clear();
     std::vector<V> points;
     std::vector<float> depths;
@@ -2249,12 +2254,18 @@ void Execute(void *,void *ptr) {
     if(broad && (thin||!wide)) return fail("BROAD requires WIDE without THIN");
     if((stereo||thin||faint) && !wide) return fail("STEREO, THIN and FAINT require WIDE");
     std::vector<std::vector<Gaussian>> seeds(tracks?0:anchors);
-    if(!tracks) TrainFor(anchors,[&](int a,int) {
+    if(pcCloud && (keep!=44 || largePool || !stereo || !gpuDensity || timed || solo))
+        return fail("DPSEED needs balanced 44k STEREO training");
+    if(!tracks && !pcCloud) TrainFor(anchors,[&](int a,int) {
         Seed(views,points,a*(n-1)/(anchors-1),seeds[a],spatial,wide,float(seedBudget),stereo,thin,faint,broad,keep>0);
     });
     for (auto &v:seeds) model.gs.insert(model.gs.end(),v.begin(),v.end());
-    const size_t gridCandidates=model.gs.size();
-    if(keep) OrderByPosition(model.gs,size_t(keep)*1000,cells);
+    const size_t pcCount=pcSeeds.size();
+    const size_t gridCandidates=model.gs.size()+pcCount;
+    if(pcCount) {
+        model.gs.swap(pcSeeds);
+        OrderByPosition(model.gs);
+    } else if(keep) OrderByPosition(model.gs,size_t(keep)*1000,cells);
     const size_t gridPoints=model.gs.size();
     if(tracks || mixed || hull)SeedTracks(views,points,model.gs,model.depthUnit,tracks||mixed,hull);
     const size_t extraSeeds=model.gs.size()-gridPoints;
@@ -3573,6 +3584,7 @@ void Execute(void *,void *ptr) {
      <<",\"lateGrowth\":"<<(model.grow?"true":"false")
      <<",\"compensateTraining\":"<<(model.antialias?"true":"false")
      <<",\"spatialNeighbors\":"<<(spatial?"true":"false")
+     <<",\"pcSeeds\":"<<pcCount
      <<",\"seedViews\":"<<anchors<<",\"initialGaussians\":"<<initialGaussians<<",\"rateMultiplier\":"<<rate
      <<",\"vkPipelineBackward\":"<<((pipelineBackward&&!portableBackward)?"true":"false")<<",\"vkSegmentLimit\":"<<segmentLimit
      <<",\"vkPortableBackward\":"<<(portableBackward?"true":"false")<<",\"vkStreamViews\":"<<(streamViews&&!forceCpu?"true":"false")
