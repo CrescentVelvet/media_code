@@ -142,7 +142,7 @@ def main():
     exported = a4.export_full_state(base, model)
     fresh = Model(cfg)
     fresh.load_state_dict(exported, strict=True)  # 关键：原模型键名/strict 可加载
-    fresh_a4, _ = a4.build_model_from_state(Model, cfg, exported, dev)
+    fresh_a4, _ = a4.build_model_from_export(Model, cfg, exported, base, dev)
     with torch.no_grad():
         g_fresh, _c, _ = a4.a4_forward(fresh_a4, inp, tgt, amp=False, train_modes=False)
         g_live, _c, _ = a4.a4_forward(model, inp, tgt, amp=False, train_modes=False)
@@ -155,6 +155,26 @@ def main():
     gm = a4.geom_row_ids(w0.shape[0])
     assert torch.equal(w1[sh], w0[sh])
     assert not torch.equal(w1[gm], w0[gm])
+    # The merged export is an inference weight, not the frozen training base.
+    a4.update_ema(initial_trainable, model, decay=0.5)
+    averaged = a4.export_full_state(base, model, ema=initial_trainable)
+    assert not torch.equal(averaged["gaussian_decoder.1.weight"][gm], w1[gm])
+    for state in (exported, averaged):
+        merged, _ = a4.build_model_from_state(Model, cfg, state, dev)
+        err = a4.verify_frozen_state(merged, base, init_bufs)
+        assert err["mismatch_count"] == 1 and err["mismatches"][0]["name"].endswith("weight.original")
+        restored, _ = a4.build_model_from_export(Model, cfg, state, base, dev)
+        assert a4.verify_frozen_state(restored, base, init_bufs)["ok"]
+        assert a4.state_sha256(a4.export_full_state(base, restored)) == a4.state_sha256(state)
+        corrupt = dict(state)
+        corrupt["gaussian_decoder.1.weight"] = state["gaussian_decoder.1.weight"].clone()
+        corrupt["gaussian_decoder.1.weight"][sh[0], 0] += 1e-5
+        try:
+            a4.build_model_from_export(Model, cfg, corrupt, base, dev)
+        except RuntimeError as exc:
+            assert "SH" in str(exc)
+        else:
+            raise AssertionError("corrupted SH silently replaced with E8")
     print(f"✅ CPU A4 核心测试通过：可训练 {manifest['total']:,} 参数；五组梯度/更新有效；"
           "S1/S2/SH/buffer 逐位冻结；完整 state 可 strict 重载")
     return 0

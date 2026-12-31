@@ -1826,7 +1826,7 @@ def run_train_loop(model, dataset: A4WindowDataset, cfg, manifest: dict, manifes
                 "format": "E6-2-A4-timing-v1", "steps_done": int(step - 0),
                 "elapsed_s": elapsed, "mean_step_s_after_step1": mean_s,
                 "steps_per_s": (1.0 / mean_s) if mean_s and math.isfinite(mean_s) else None,
-                "estimated_60k_hours_from_mean": (58000 * mean_s / 3600.0) if mean_s and math.isfinite(mean_s) else None,
+                "estimated_60k_hours_from_mean": (60000 * mean_s / 3600.0) if mean_s and math.isfinite(mean_s) else None,
                 "peak_allocated_gib": float(torch.cuda.max_memory_allocated() / (1024 ** 3)) if torch.cuda.is_available() else 0.0,
                 "peak_reserved_gib": float(torch.cuda.max_memory_reserved() / (1024 ** 3)) if torch.cuda.is_available() else 0.0,
                 "source_counts": dict(source_totals),
@@ -1952,7 +1952,7 @@ def verify_cmd(repo: Path, init_path: Path, cfg_path: Path, manifest_path: Path,
         fail("verify 固定参考输入散列不一致")
     fb_dev = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in fixed_batch.items()}
     for label, state in (("ema", ck["ema"]), ("raw", ck["model"])):
-        m, _rows = a4.build_model_from_state(Model, cfg, state, device)
+        m, _rows = a4.build_model_from_export(Model, cfg, state, base_state, device)
         fr = a4.verify_frozen_state(m, base_state, common["initial_buffers"])
         if not fr["ok"]:
             fail(f"verify {label} 冻结失败: {fr['mismatches'][:2]}")
@@ -1981,22 +1981,26 @@ def verify_cmd(repo: Path, init_path: Path, cfg_path: Path, manifest_path: Path,
     # 4) resume 恢复与 200→201（若 expectation 存在）。
     rp = out / "resume.pt"
     if rp.is_file():
-        rs = torch.load(str(rp), map_location="cpu", weights_only=False)
-        if rs.get("format") != "E6-2-A4-resume-v1" or rs.get("spec") != spec or int(rs.get("step", -1)) != step:
-            fail("resume.pt format/spec/step 与 verify 目标不一致")
         live, _ = a4.build_model_from_state(Model, cfg, base_state, device)
         ema = a4.make_trainable_ema(live)
         opt = a4.make_optimizer(live)
-        load_resume(out, live, ema, opt, spec, device)
-        cur_full = a4.export_full_state(base_state, live, ema=None)
-        if a4.state_sha256(cur_full) != a4.state_sha256(ck["model"]):
-            fail("resume current 与 ckpt model 不一致")
+        restored_step, rs = load_resume(out, live, ema, opt, spec, device)
+        if restored_step != step:
+            fail("resume.pt step 与 verify 目标不一致")
+        del rs
+        for key, weights in (("model", None), ("ema", ema)):
+            full = a4.export_full_state(base_state, live, ema=weights)
+            if a4.state_sha256(full) != a4.state_sha256(ck[key]):
+                fail(f"resume 与 ckpt {key} 不一致")
+            del full
         report["resume_loaded"] = True
         exp_path = out / "continuation_expectation.json"
         if exp_path.is_file() and step < schedule_steps:
             exp = json.loads(exp_path.read_text(encoding="utf-8"))
             if int(exp.get("from_step", -1)) != step or int(exp.get("to_step", -1)) != step + 1:
                 fail("continuation_expectation step 不匹配")
+            if exp["world"] != world or len(exp["descriptors"]) != world:
+                fail("continuation_expectation 卡数不匹配")
             desc = exp["descriptors"][rank]
             ps = dataset.load_descriptor(desc, load_target_images=False, eval_mode=False)
             pb = collate_a4(ps)
@@ -2013,20 +2017,29 @@ def verify_cmd(repo: Path, init_path: Path, cfg_path: Path, manifest_path: Path,
             oh = _opt_state_hash(opt)
             ph_all = _gather_obj(ph)
             eh_all = _gather_obj(eh)
+            fr = a4.verify_frozen_state(live, base_state, common["initial_buffers"])
+            if not fr["ok"] or fr["frozen_param_sha256"] != report["raw_a4_frozen"]["frozen_param_sha256"]:
+                fail(f"续跑后冻结验收失败: {fr['mismatches'][:2]}")
             if any(h != ph_all[0] for h in ph_all) or any(h != eh_all[0] for h in eh_all):
                 fail("续跑后多卡权重/EMA 不一致")
-            if rank == 0:
-                if ph_all[0] != exp.get("param_hash") or oh != exp.get("opt_state_hash"):
-                    fail(f"200→201 续跑不一致: param={ph_all[0]} exp={exp.get('param_hash')} opt={oh} exp={exp.get('opt_state_hash')}")
+            if (ph_all != exp["param_hashes_ranks"] or eh_all != exp["ema_hash_ranks"]
+                    or ph != exp["param_hash"] or oh != exp["opt_state_hash"] or pr["lr"] != exp["lr"]):
+                fail(f"200→201 续跑不一致: param={ph} exp={exp['param_hash']} ema={eh} exp={exp['ema_hash_ranks'][rank]} "
+                     f"opt={oh} exp={exp['opt_state_hash']} lr={pr['lr']} exp={exp['lr']}")
             report["continuation_200_to_201"] = {
                 "ok": True, "from_step": step, "to_step": to_step, "lr": pr["lr"],
-                "param_hash": ph_all[0], "opt_state_hash": oh,
+                "param_hash": ph, "ema_hash": eh, "opt_state_hash": oh,
+                "frozen_param_sha256": fr["frozen_param_sha256"],
                 "group_grad_norms": pr["synced_group_grad_norms"], "update": pr.get("update"),
             }
         else:
             report["continuation_200_to_201"] = {"ok": None, "reason": "no expectation or step==schedule"}
     else:
         report["resume_loaded"] = False
+    if step == stop_steps == 200 and not report.get("continuation_200_to_201", {}).get("ok"):
+        fail("短测必须完成 resume.pt 的 200→201 对拍")
+    if dist.is_initialized():
+        dist.barrier()
     # rank0 写 report；所有 rank 必须完成同一检查。
     if rank == 0:
         a4.write_json(out / "reload_report.json", report)

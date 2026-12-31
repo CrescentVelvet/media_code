@@ -293,6 +293,28 @@ def build_model_from_state(model_class: Any, cfg: Any, base_state: dict[str, tor
     return model, rows
 
 
+def build_model_from_export(model_class: Any, cfg: Any, state: dict[str, torch.Tensor],
+                            base_state: dict[str, torch.Tensor], device: torch.device):
+    """Unpack the exported dense head into the E8 base and trained geometry rows."""
+    key = "gaussian_decoder.1.weight"
+    weight, base = state[key].detach().cpu(), base_state[key].detach().cpu()
+    if weight.shape != base.shape or weight.dtype != base.dtype:
+        fail("A4 导出解码器形状或 dtype 与 E8 不一致")
+    sh = sh_row_ids(weight.shape[0])
+    require_exact(weight[sh], base[sh], "A4 导出 SH 行")
+    # Check before substituting the E8 base, including signed zeros.
+    if tensor_sha256(weight[sh]) != tensor_sha256(base[sh]):
+        fail("A4 导出 SH 行字节与 E8 不一致")
+    geom = weight[geom_row_ids(weight.shape[0])]
+    if not torch.isfinite(geom).all():
+        fail("A4 导出几何行包含非有限值")
+    model, rows = build_model_from_state(model_class, cfg, {**state, key: base}, device)
+    with torch.no_grad():
+        rows.geom.copy_(geom)
+        require_exact(effective_decoder_weight(model), weight, "A4 重建解码器")
+    return model, rows
+
+
 def set_a4_train_modes(model: nn.Module, train: bool = True) -> None:
     model.eval()
     if not train:
