@@ -96,7 +96,10 @@ def main():
                         and t['lowSteps']+t['imScored'] <= t['steps'] <= t['plannedSteps']
                         and t['earlyStop'] == (t['steps'] < 900)):
                     raise ValueError(f'Unexpected KF2 schedule: {folder}')
-                if adaptive:
+                reference = args.adaptive_pairs and t['requestedSteps'] in (720,740) and '_KF2' not in r['recipe']
+                if reference and (t['steps']!=t['requestedSteps'] or t['imScored']!=40):
+                    raise ValueError(f'Unexpected fixed-budget reference: {folder}')
+                if adaptive or reference:
                     # Some split, prune and reset ticks coincide. Rebuild the
                     # union of the clocks instead of assuming 26 dispatches.
                     cap = t['plannedSteps']
@@ -109,7 +112,7 @@ def main():
                 if not (r['source'] == split['clip'] and r['cameras'] == 40 and (degree == 3 or args.mixed)
                         and t['pairViews'] and t['viewPasses'] == 2*t['steps'] and t['gpuDensity']
                         and t['densityControl'] and (timed or adaptive or not t['earlyStop'])
-                        and t['gpuEvents'] == (len(ticks) if adaptive else 26 + int(timed and t['earlyStop'])) and t['vkTrainComplete']
+                        and t['gpuEvents'] == (len(ticks) if adaptive or reference else 26 + int(timed and t['earlyStop'])) and t['vkTrainComplete']
                         and t['vkSteps'] == t['steps'] and not t['vkTrainFallback'] and not t['vkTrainOverflow']):
                     raise ValueError(folder)
                 check_dump(folder.name, (root/'input.bin').read_bytes(), (folder/'input.bin').read_bytes())

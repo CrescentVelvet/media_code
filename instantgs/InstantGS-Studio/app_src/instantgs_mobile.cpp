@@ -2314,6 +2314,8 @@ void Execute(void *,void *ptr) {
     const int trainN=int(trainIds.size());
     const bool allHigh=j.name.find("_ALLHD")!=std::string::npos;
     if(allHigh && !keyframes)return fail("ALLHD needs KF2");
+    const bool allMid=j.name.find("_MIDALL")!=std::string::npos;
+    if(allMid && (!allHigh || n!=40))return fail("MIDALL requires ALLHD and 40 posed views");
     const auto fullIds=allHigh?TrainingViews(views,false):trainIds;
     const int fullN=int(fullIds.size());
     const int requestedPairs=ParsePairSteps(j.name);
@@ -2403,7 +2405,7 @@ void Execute(void *,void *ptr) {
         for (int step=0; step<pairSteps; step+=solo?2:1) {
             // Restore close-by observations in the high-resolution phase:
             // a small camera angle does not rule out parallax at boundaries.
-            if(allHigh && step==lowSteps) {
+            if(allHigh && step==(allMid?quarterSteps:lowSteps)) {
                 sequence=fullIds;
                 pool=cursor=fullN;
             }
@@ -2476,8 +2478,11 @@ void Execute(void *,void *ptr) {
     // Always leave a complete final sweep for per-camera scores and EMA.
     std::vector<double> prevDb, tailGains;
     auto checkTail=[&](int sn) {
+        // With all 40 cameras and a ~145-step tail, two-sweep checks
+        // cannot fit two gain windows plus the protected final sweep.
+        const int interval=allMid?fullN/2:fullN;
         return autoPairs && trainEnd==pairSteps && sn>lowSteps &&
-            (sn-lowSteps)%fullN==0 && sn+fullN<pairSteps;
+            (sn-lowSteps)%interval==0 && sn+fullN<pairSteps;
     };
     auto adaptTail=[&](int sn) {
         std::vector<double> db, diff;
@@ -3577,6 +3582,7 @@ void Execute(void *,void *ptr) {
      <<",\"imDepthViews\":"<<depthViews<<",\"imDepthCells\":"<<depthCells
      <<",\"imGuardPasses\":"<<guardPasses<<",\"imAttenuated\":"<<attenuated
      <<",\"imAxisPixels\":"<<axisPixels<<",\"imAxesClamped\":"<<axesClamped
+     <<",\"midTrainViews\":"<<(allMid?n:trainN)
      <<",\"fullTrainViews\":"<<fullN<<SampleReport(trainIds)
      <<",\"imScored\":"<<imScored
      <<",\"imPsnr\":"<<(imScored?std::to_string(imPsnr/imScored):"null")
