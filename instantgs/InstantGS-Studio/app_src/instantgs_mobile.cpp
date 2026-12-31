@@ -1764,6 +1764,8 @@ bool ScoreHeldOut(Trainer &model, const std::string &path, std::string &metrics)
 
 // Reuse the two per-view MSEs returned at segment completion. A change of
 // resolution changes the noise floor, so comparisons never cross a level.
+#include "vk_igs/igs_sampling.inl"
+
 struct ViewProgress {
     struct Camera {
         double db=0, gain=0;
@@ -2287,6 +2289,9 @@ void Execute(void *,void *ptr) {
     if (fixedPool && initialGaussians!=120000) return fail("Not enough seed observations for a fixed 120k pool");
     if (model.gs.size()<(tracks?1024u:5000u)) return fail("初始化失败，请增加视角重叠");
     const double init=MonoNowMs();
+    const bool keyframes=j.name.find("_KF2")!=std::string::npos;
+    const auto trainIds=TrainingViews(views,keyframes);
+    const int trainN=int(trainIds.size());
     const int pairSteps=ParsePairSteps(j.name);
     const float rate=j.name.find("_BOOST")!=std::string::npos ? 3.f :
                      j.name.find("_RAPID")!=std::string::npos ? 2.f : 1.f;
@@ -2361,12 +2366,24 @@ void Execute(void *,void *ptr) {
     std::vector<PairPlan> plan(pairSteps);
     int croppedViews=0;
     {
-        std::vector<int> sequence(n);
-        std::iota(sequence.begin(),sequence.end(),0);
+        auto sequence=trainIds;
         std::mt19937 rng(9050);
-        int cursor=n;
+        int cursor=trainN;
         for (int step=0; step<pairSteps; step+=solo?2:1) {
-            if (cursor+2>n) { std::shuffle(sequence.begin(),sequence.end(),rng); cursor=0; }
+            if (cursor+2>trainN) {
+                // In an odd-length sweep, pair the last camera with a different
+                // camera from the next sweep instead of silently dropping it.
+                if(keyframes && cursor<trainN) {
+                    const int last=sequence[cursor];
+                    std::shuffle(sequence.begin(),sequence.end(),rng);
+                    if(sequence[0]==last)std::swap(sequence[0],sequence[1]);
+                    plan[step]={last,sequence[0]};
+                    cursor=1;
+                    continue;
+                }
+                std::shuffle(sequence.begin(),sequence.end(),rng);
+                cursor=0;
+            }
             plan[step]={sequence[cursor++],sequence[cursor++]};
             if (solo && step+1<pairSteps) plan[step+1]={plan[step].ib,plan[step].ia};
         }
@@ -2401,6 +2418,9 @@ void Execute(void *,void *ptr) {
     // For a timed run we cannot predict the last visit. Overwrite its small
     // summary on each full-resolution visit, retaining only completed calls.
     const bool adaptiveViews=j.name.find("_AVIEW")!=std::string::npos;
+    if(keyframes && (adaptiveViews || adaptiveScale || !gpuDensity || !imQuality || solo ||
+                     timed || phased || crop || pairSteps<8*n || largePool))
+        return fail("KF2 requires fixed paired balanced training");
     const bool feedback=adaptiveViews || adaptiveScale;
     if(adaptiveScale && (quarterPct!=50 || halfEndPct!=80 || rf || wash || pairSteps<12*n))
         return fail("ASCALE needs the default LATE schedule and at least 12 steps per camera");
@@ -3483,6 +3503,7 @@ void Execute(void *,void *ptr) {
      <<",\"imDepthViews\":"<<depthViews<<",\"imDepthCells\":"<<depthCells
      <<",\"imGuardPasses\":"<<guardPasses<<",\"imAttenuated\":"<<attenuated
      <<",\"imAxisPixels\":"<<axisPixels<<",\"imAxesClamped\":"<<axesClamped
+     <<SampleReport(trainIds)
      <<",\"imScored\":"<<imScored
      <<",\"imPsnr\":"<<(imScored?std::to_string(imPsnr/imScored):"null")
      <<",\"imSsim\":"<<(imScored?std::to_string(imSsim/imScored):"null")
