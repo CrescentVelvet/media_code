@@ -2181,7 +2181,9 @@ void Execute(void *,void *ptr) {
     TrainFor(n,[&](int i,int) { views[i].init(input.cameras[i],input.rgb[i]); });
     if (pyramid || late) TrainFor(n,[&](int i,int) { views[i].makeQuarter(); });
     const bool pcCloud=j.name.find("_DPSEED")!=std::string::npos;
+    const bool pcMix=j.name.find("_DPMIX")!=std::string::npos;
     std::vector<Gaussian> pcSeeds;
+    if(pcMix && !pcCloud)return fail("DPMIX needs DPSEED");
     if(pcCloud && !LoadPcSeeds(j.work+"/igs_pc_seeds.bin",input,views,pcSeeds))
         return fail("Missing or incompatible PC seed cloud");
     input.rgb.clear();
@@ -2256,14 +2258,21 @@ void Execute(void *,void *ptr) {
     std::vector<std::vector<Gaussian>> seeds(tracks?0:anchors);
     if(pcCloud && (keep!=44 || largePool || !stereo || !gpuDensity || timed || solo))
         return fail("DPSEED needs balanced 44k STEREO training");
-    if(!tracks && !pcCloud) TrainFor(anchors,[&](int a,int) {
+    if(!tracks && (!pcCloud || pcMix)) TrainFor(anchors,[&](int a,int) {
         Seed(views,points,a*(n-1)/(anchors-1),seeds[a],spatial,wide,float(seedBudget),stereo,thin,faint,broad,keep>0);
     });
     for (auto &v:seeds) model.gs.insert(model.gs.end(),v.begin(),v.end());
-    const size_t pcCount=pcSeeds.size();
+    const size_t pcCount=pcMix?22000u:pcSeeds.size();
     const size_t gridCandidates=model.gs.size()+pcCount;
     if(pcCount) {
-        model.gs.swap(pcSeeds);
+        // Keep the density schedule and the initial count identical across
+        // arms. In the hybrid, keep half of each source before Morton sorting.
+        if(pcMix) {
+            if(model.gs.size()<pcCount)return fail("Insufficient stereo seeds");
+            OrderByPosition(model.gs,pcCount,cells);
+            model.gs.insert(model.gs.end(),pcSeeds.begin(),pcSeeds.begin()+pcCount);
+        } else model.gs.swap(pcSeeds);
+        std::vector<Gaussian>().swap(pcSeeds);
         OrderByPosition(model.gs);
     } else if(keep) OrderByPosition(model.gs,size_t(keep)*1000,cells);
     const size_t gridPoints=model.gs.size();
