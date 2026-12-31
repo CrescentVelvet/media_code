@@ -1,4 +1,7 @@
 #version 450
+#ifdef K_MASK_LAST
+#define K_FORWARD_LIGHT
+#endif
 #if defined(K_REPLAY_MASK) || defined(K_REPLAY_READ) || defined(K_REPLAY_MATH) || defined(K_REPLAY_SUM) || defined(K_REPLAY_STORE)
 #define IGS_REPLAY_SINK
 #ifdef IGS_REPLAY_ROW
@@ -1263,7 +1266,9 @@ void pair_forward() {
         uint bits0=0u,bits1=0u;
         uint end=min(base+32u,count);
         for(uint j=base;j<end;++j) {
+#ifndef K_MASK_LAST
             if(max(t0,t1)<pc.transCut) break;
+#endif
             uint id=tileEntries[off+j]&kIdMask;
             vec4 uv=proj[id].uvIa;
             vec3 Q=proj[id].conic.xyz;
@@ -1278,11 +1283,19 @@ void pair_forward() {
             bool m1=inX && y+4>=b.z && y+4<b.w && a.y>=pc.alphaFloor && d.y<=10.0 && t1>=pc.transCut;
             uint bit=1u<<(j-base);
             bits0|=m0?bit:0u; bits1|=m1?bit:0u;
+#ifndef K_MASK_LAST
             last0=m0?j+1u:last0;last1=m1?j+1u:last1;
+#endif
             a=vec2(m0?a.x:0.0,m1?a.y:0.0);
             c0+=col*(a.x*t0);c1+=col*(a.y*t1);
             t0*=1.0-a.x;t1*=1.0-a.y;
         }
+#ifdef K_MASK_LAST
+        // Both pixels already have exact masks. A stopped pixel contributes
+        // zero until the next 32-key boundary. Keep its previous nonempty end.
+        if(bits0!=0u)last0=base+uint(findMSB(bits0))+1u;
+        if(bits1!=0u)last1=base+uint(findMSB(bits1))+1u;
+#endif
         tileMeta[addr]=bits0;tileMeta[addr+32u]=bits1;
         addr+=64u;
     }

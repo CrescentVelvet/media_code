@@ -198,6 +198,7 @@ public:
         high_reduce_=on; four_slots_=four; sh_planes_=planes;
     }
     void SetHighSlots(uint32_t n) { high_slots_=std::min(n,8u); }
+    void SetMaskLast(bool on) { mask_last_=on; }
     void SetHighSort(uint32_t mode,bool mid=false) { high_sort_=mode; mid_bins_=mid; }
     struct ReplayLog {
         struct Sample {
@@ -979,7 +980,7 @@ public:
                 pc = Push{}; pc.u0 = num_tiles; pc.u1 = tiles_x; pc.u2=splitSort && high_sort_ ? high_sort_ : order_; pc.u3=compact; stage(order_?P_COOP:reg_?P_REG:rank_sort_?P_RANK:stream_flags_ & 512u ? P_WARP:P_SORT, num_tiles, 1u, 1u, pc);
                 pc = Push{}; pc.u0 = width; pc.u1 = width; pc.u2 = tiles_x; pc.u3 = tiles_y;
                 if(compact)pc.u3=compact;
-                const auto front=wave?(compact?P_JOINT:P_WAVE):compact?P_LIGHT:duo_?P_DUO:lean_==3u?((cache_mode_&1u)?P_FCM:P_FM):
+                const auto front=wave?(compact?P_JOINT:P_WAVE):compact?(mask_last_?P_MASK_LAST:P_LIGHT):duo_?P_DUO:lean_==3u?((cache_mode_&1u)?P_FCM:P_FM):
                     (cache_mode_&1u)?P_FC:block_backward_?P_FB:P_FORWARD;
                 // Only 336 DUO/LIGHT uses the adaptive list. Both producers and
                 // consumers must agree on the transition to 64-record jobs.
@@ -1284,7 +1285,7 @@ private:
         P_SH_PROJECT, P_SH_ADAM, P_SH_APPLY, P_WAVE, P_LANE, P_ADD, P_POOL, P_LIGHT,
         P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_QUALITY, P_GUARD, P_COMPACT_A, P_COMPACT_B, P_HI, P_HIDOT, P_RESID, P_XOR9, P_VEC2, P_HIT2, P_GATHER, P_IDS, P_SINGLE, P_X3, P_PRESS, P_STRIDE, P_SCATTER, P_MIXED, P_AHEAD, P_TAIL, P_QUADS, P_ROTATE, P_INDEXED, P_SELECT, P_MIRROR, P_NEIGHBOR, P_LINEAR, P_FOLD, P_ROW_MIRROR, P_ROW_FOLD, P_HIRED_A, P_HIRED_B, P_FOUR_A, P_FOUR_B, P_MID, P_PLANES_B,
         P_REPLAY_RESET, P_REPLAY_MASK, P_REPLAY_READ, P_REPLAY_MATH, P_REPLAY_SUM, P_REPLAY_STORE,
-        P_REPLAY168_MASK, P_REPLAY168_READ, P_REPLAY168_MATH, P_REPLAY168_SUM, P_REPLAY168_STORE, P_COUNT
+        P_REPLAY168_MASK, P_REPLAY168_READ, P_REPLAY168_MATH, P_REPLAY168_SUM, P_REPLAY168_STORE, P_MASK_LAST, P_COUNT
     };
     // Mirrors hitStart(), kLast and the 64-entry checkpoint list. Positions
     // beyond last are undefined (forward stops writing at early termination).
@@ -1428,8 +1429,8 @@ private:
         pc.options=training?(pc.options|options_):0u;
         pc.ema=training && pc.u3>=tail_?ema_:0.f;
         pc.alpha=0.003f;pc.trans=0.002f;
-        if(training && (slot==P_BANK_PROJECT || slot==P_SH_PROJECT || slot==P_GROUP_PROJECT || slot==P_LIGHT || slot==P_WAVE || slot==P_JOINT || slot==P_DUO)) {
-            const auto width=(slot==P_DUO || slot==P_WAVE || slot==P_JOINT || slot==P_LIGHT)?pc.u0:pc.u2;
+        if(training && (slot==P_BANK_PROJECT || slot==P_SH_PROJECT || slot==P_GROUP_PROJECT || slot==P_LIGHT || slot==P_MASK_LAST || slot==P_WAVE || slot==P_JOINT || slot==P_DUO)) {
+            const auto width=(slot==P_DUO || slot==P_WAVE || slot==P_JOINT || slot==P_LIGHT || slot==P_MASK_LAST)?pc.u0:pc.u2;
             if(width<336u) {
                 const float taper=width==84u?1.f:0.5f;
                 pc.alpha=std::max(pc.alpha,taper*train_alpha_);
@@ -1473,7 +1474,7 @@ private:
         mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         VkPipelineStageFlags dst=VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         if ((slot==P_REDUCE_MSE && pc.u3==4u) ||
-            (light_ && slot==P_BIN_FILL) || slot==P_LIGHT || slot==P_FB || ((slot==P_FC || slot==P_FM || slot==P_FCM || slot==P_DUO || slot==P_WAVE || slot==P_JOINT) && block_backward_)) {
+            (light_ && slot==P_BIN_FILL) || slot==P_LIGHT || slot==P_MASK_LAST || slot==P_FB || ((slot==P_FC || slot==P_FM || slot==P_FCM || slot==P_DUO || slot==P_WAVE || slot==P_JOINT) && block_backward_)) {
             mb.dstAccessMask |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
             dst |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
         }
@@ -1538,6 +1539,7 @@ private:
         if(i>=P_REPLAY_MASK && i<=P_REPLAY_STORE)return replay_ && replay_->side==336;
         if(i>=P_REPLAY168_MASK && i<=P_REPLAY168_STORE)return replay_ && replay_->side!=336;
         if(replay_ && replay_->side==336 && i>=P_ROTATE && i<=P_FOLD)return true;
+        if(i==P_MASK_LAST)return mask_last_;
         if(i==P_MID)return high_sort_==3u;
         if(i==P_PLANES_B)return sh_planes_;
         if(i==P_FOUR_A || i==P_FOUR_B)return four_slots_;
@@ -1576,7 +1578,7 @@ private:
             case P_COOP: return order_!=0u;
             case P_REG: return reg_;
             case P_DUO: return duo_ && (!light_ || wave_until_);
-            case P_LIGHT: return light_!=0u;
+            case P_LIGHT: return light_!=0u && !mask_last_;
             case P_WAVE:return wave_until_!=0 && (!joint_ || joint_>84u);
             case P_JOINT:return joint_!=0;
             case P_LANE:return lane_==1u;
@@ -1760,6 +1762,7 @@ private:
             { vk::kSpv_igs_train_replay168_math, vk::kSpv_igs_train_replay168_math_Bytes, "replay168_math" },
             { vk::kSpv_igs_train_replay168_sum, vk::kSpv_igs_train_replay168_sum_Bytes, "replay168_sum" },
             { vk::kSpv_igs_train_replay168_store, vk::kSpv_igs_train_replay168_store_Bytes, "replay168_store" },
+            { vk::kSpv_igs_train_mask_last, vk::kSpv_igs_train_mask_last_Bytes, "mask_last" },
         };
         // Prepared-set equality also checks P_MIXED and P_QUADS, so a switch
         // of job format forces the matching producer pipelines to be rebuilt.
@@ -1772,7 +1775,7 @@ private:
         for (uint32_t i = 0; i < P_COUNT; ++i) {
             if (!shuffle32_ && (i == P_PIPE || i == P_BACKWARD)) continue;
             // Banked density shaders do not require a 32-lane subgroup.
-            if (!StreamSupported() && (i == P_STREAM || i==P_JOINT || i==P_LIGHT || i==P_WAVE || i==P_DUO || i==P_BAND || i==P_AXIS || i==P_POOL || i==P_AFFINE2 || (i>=P_WARP && i<=P_MOMENT_APPLY && i!=P_RA))) continue;
+            if (!StreamSupported() && (i == P_STREAM || i==P_JOINT || i==P_LIGHT || i==P_MASK_LAST || i==P_WAVE || i==P_DUO || i==P_BAND || i==P_AXIS || i==P_POOL || i==P_AFFINE2 || (i>=P_WARP && i<=P_MOMENT_APPLY && i!=P_RA))) continue;
             if ((i==P_COOP || i==P_REG || i==P_RANK || i==P_PATCH) && !RankSupported()) continue;
             if (((i==P_PAIR || i==P_FETCH || i==P_LANE || i==P_ADD || i==P_ROW || (i>=P_HI && i<=P_ROW_FOLD) || i==P_TWIN || i==P_SPAN || i==P_STRIP || i==P_PIXEL || i==P_DOT || i==P_ATOM || i==P_ABS || i==P_MOMENT || i==P_PACK || i==P_MOMENT_APPLY) && !SupportsAtom()) || !Needed(i)) continue;
             VkShaderModuleCreateInfo smci{};
@@ -2038,6 +2041,7 @@ private:
     bool bank_=false, affine_=false;
     uint32_t sweep_=0;
     bool high_reduce_=false,four_slots_=false,sh_planes_=false;
+    bool mask_last_=false;
     bool mid_bins_=false;
     uint32_t high_back_=0,high_sort_=0,high_slots_=0;
     uint32_t tile_cut_=0,wave_until_=0,lane_=0,light_=0,joint_=0;

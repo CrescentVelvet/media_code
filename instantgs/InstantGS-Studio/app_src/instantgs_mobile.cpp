@@ -2524,6 +2524,9 @@ void Execute(void *,void *ptr) {
         return fail("84 backward variants require balanced GPU34 without replay");
     if(midBins && (sortVariant!=3u || lowVariant!=IgsVkTrainer::MidVectorFold || replay))
         return fail("GPU40 needs GPU10 and GPU38");
+    const bool maskLast=j.name.find("_GPU41")!=std::string::npos;
+    if(maskLast && (lowVariant!=IgsVkTrainer::MidVectorFold || replay || light!=128u))
+        return fail("GPU41 needs balanced GPU38 LIGHT");
     const bool opTimes=j.name.find("_OPTIMES")!=std::string::npos;
     if(opTimes && (traceVk || replay || !vkShape || !dualGpu || timed || externalMoments))
         return fail("OPTIMES requires fixed dual GPU training without TRACE or replay");
@@ -2680,6 +2683,7 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetLowBackward(lowVariant);
         vkTrainer->SetReplay(replay?&replayLog:nullptr);
         vkTrainer->SetHighSort(sortVariant,midBins);
+        vkTrainer->SetMaskLast(maskLast);
         vkTrainer->SetHighSlots(hiSlots);
         vkTrainer->SetHighReduce(hiReduceFast,fourSlots,shPlanes);
         vkTrainer->SetLoss(pool,.05f*l1,.05f*ss);
@@ -3382,7 +3386,7 @@ void Execute(void *,void *ptr) {
     backwardStats.Write(r);
     replayLog.Write(r);
     r
-     <<",\"gpuHighSort\":"<<sortVariant<<",\"gpuMidBins\":"<<int(midBins)
+     <<",\"gpuHighSort\":"<<sortVariant<<",\"gpuMidBins\":"<<int(midBins)<<",\"gpuMaskLast\":"<<int(maskLast)
      <<",\"gpuHighSlots\":"<<hiSlots
      <<",\"gpuSHPlanes\":"<<(shPlanes?"true":"false")
      <<",\"gpuFourSlots\":"<<(fourSlots?"true":"false")
