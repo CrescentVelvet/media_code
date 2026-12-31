@@ -92,7 +92,8 @@ export function recipe(mode: number, elapsedMs: number, adaptiveFine: boolean = 
   portraitFine: boolean = false, preferSpeed: boolean = false): string {
   const base = '_WIDE_BOOST_ANISO_AXIS_SLIM_PYR_LIVE_ROT_LATE_CUT_MIP_PREVIEW_VKELL_FASTVK_REFILL' +
     '_OCC_SPARSE_GPUD_WARP_FUSE_TUNE_MERGE_MASK_PICK_LOCAL_ATOM_BANK_DUO_CHROMA_STEREO_STRETCH' +
-    '_MORTON_SIBLING_WAVE2_LIGHT_SH3_GROUP_AFFINE_EMA95_GRID84_KEEP44_CELL_FLAT42_RAMP_CL06'
+    '_MORTON_SIBLING_WAVE2_LIGHT_SH3_GROUP_AFFINE_EMA95_GRID84_KEEP44_CELL_FLAT42' +
+    (mode === 2 ? '' : '_RAMP') + '_CL06'
   // Leave headroom for exporting the PLY, committing the gallery entry,
   // disposing temporary frames, opening the model and drawing a first frame.
   const budget = Math.max(10, Math.min(91, Math.floor((9380 - elapsedMs) / 100)))
@@ -100,13 +101,14 @@ export function recipe(mode: number, elapsedMs: number, adaptiveFine: boolean = 
   const fixed = mode === 2 ? (preferSpeed ? 'QP320' : 'QP900') : 'QP1600'
   const training = mode === 0 ? (preferSpeed ? 'QP240' : 'QP480') + base + '_LIMIT_BUDGET' + budget :
     fixed + base + '_GROW'
-  // Both fixed-step presets use the same density and SH schedule ratios.
+  // Delay expansion in balanced mode with a power of 2.2. The final cap,
+  // density event clock and SH schedule stay unchanged.
   // Keep TRACE off outside profiling runs and leave the timed preset unchanged.
   const fixedOptions = '_GPU02_GPU03_GPU04_GPU05_GPU06_VEC2_GPU07'
   const fine = mode === 1 ? '_BIG16' + (adaptiveFine ? '_AVIEW_ASCALE_AREL' : '') : ''
   const portrait = mode === 1 && portraitFine ? '_ROI20_ANG04' : ''
   const options = mode === 0 ? (preferSpeed ? fixedOptions + '_ANG04' : '') : fixedOptions
-  return training + '_IM01_IM02' + options + fine + portrait + (mode === 2 ? '_PRIME' : '')
+  return training + '_IM01_IM02' + options + fine + portrait + (mode === 2 ? '_PRIME_CV22' : '')
 }
 
 // A prepared frontend owns exactly one native Input. Publish only after the
