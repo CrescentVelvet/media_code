@@ -76,7 +76,8 @@ def collect(root, trials=TRIALS, make_recipe=spec):
             if online:
                 assert len(ticks) == t['beforeFinal'] == events[-1]['at'] <= t['lowSteps']
                 assert ticks == sorted(ticks) and ticks[0] >= c['start']
-                assert [(e['from'], e['to'], e['final']) for e in events] == [(12,24,0), (24,32,0), (32,40,1)]
+                first = 10 if '_HEAD10' in extra else 12
+                assert [(e['from'], e['to'], e['final']) for e in events] == [(first,24,0), (24,32,0), (32,40,1)]
             else:
                 assert not events and not ticks
             for e in events:
@@ -121,7 +122,7 @@ def render_comparison(root, groups, names, title):
     p = root/'compare.html'
     html = p.read_text(encoding='utf8').replace('点击至首帧', '回放末帧至首帧').replace('原始帧就绪至首帧','含回放总计')
     start = html.index('原始帧就绪后的耗时')
-    html = html[:start] + '仅标有“取景”的两列同时开相机预览。全部使用原素材定时回放，未实拍录制。' + html[html.index('</p>',start):]
+    html = html[:start] + '仅标有“取景”的组同时开相机预览。全部使用原素材定时回放，未实拍录制。' + html[html.index('</p>',start):]
     p.write_text(html, encoding='utf8')
 
 
