@@ -192,7 +192,7 @@ DATA_SATA="${DATA_SATA:?请设置，例如 /data/sata/hq-gsced-sc/hq_gsced_sc_qm
 | `13_e6_2_a1_launch.sh` | — | 登录节点后台 | **A1 对照臂**（全 loss 正常，与 A2 同清单 / 起点 / 步数）：提 04 冒烟 `e6_2_A1_smoke` → 轮询 ok → 提 05 正式 `e6_2_A1_formal`；作业号记 `logs/runs_index.txt` |
 | `09_fix_migrated_paths.py` | — | 登录节点 | 一次性运维：把数据 json / 清单 / yaml 里迁移前的旧绝对路径批量改为新目录（默认 dry-run，`--apply` 前自动备份原件） |
 | `10_tensorboard.sh` | — | 登录节点 | 后台启动 TensorBoard（127.0.0.1:6006，默认最新一次 formal 运行）并打印本机端口转发命令 |
-| `11_cluster_monitor.ps1` | 11_gpu_monitor.py | **本机 PowerShell** | 集群监控：节点 GPU/CPU/内存占用、全部作业与排队原因、我的作业、训练进度、排队等待估算；`-Watch` 持续刷新 |
+| `11_cluster_monitor.ps1` | 11_gpu_monitor.py | **本机 PowerShell** | 置顶我的运行作业、进度与排队原因，显示节点分配。用 `-Watch` 持续刷新，`-Full` 展开明细（见 §4.1） |
 | `11_ue_depths_upload.ps1` | 52 / 74 | **本机 PowerShell 7.4+** | UE 417 组 depths（79,796 张 ≈109 GiB）上传：按 case 用 `tar \| ssh.exe` 流式传（WSL 的 ssh 当前不通），每 case 传完核对张数并打 `_UPLOAD_DONE` 标记，重跑按 case 续传；实测 0.94 MB/s ≈33 h。`-Plan` / `-Verify` / `-MaxCases N` |
 | `12_scannetpp_download.ps1` | 66～70（未迁） | **本机 PowerShell** | ScanNet++ 下载薄壳：`Upload`（token 从环境变量 `SCANNETPP_TOKEN` 经 stdin 写入服务器 yml，600 权限，不入库）/ `Run`（服务器 nohup + ionice -c3，日志把 token 过滤成 `<TOKEN>`）/ `Status`。只下 nvs_dslr + iphone，三个 nvs 划分 |
 | `14_ue_convert.sh` | 23i | 登录节点 | UE 417 组（含 24-bit 深度）→ E6-2 训练契约：`run`（6 archive × `UE_SHARDS`=2 份并行 nohup，自带 `--skip-existing`，重跑只补失败 case）/ `status` / `merge`（全部 Done 后合并清单到 `ue_417_fs/lists/train.txt`，写 `_PREP_DONE`）。产物口径见 `canada_h100/DATASETS.md` §3 |
@@ -268,8 +268,8 @@ sbatch --job-name=e6_2_B2_formal --export=ALL "$DUBAI_DIR/05_e6_2_formal_job.bas
 
 冒烟日志里核两件事：`🧪 [E6-2 V1]` 与（B2）`[E6-2-B2] 颜色列零初始化：清零 192 行` 已打印；梯度日志出现 `V1=OK`。
 
-**A1 的监控**：本机运行 `.\dubai_h100\11_cluster_monitor.ps1 -Watch`，界面里有一行「A1 启动器（13 号）」，显示启动器后台进程
-是否还在、`logs/a1_launch_status.txt` 的最近一条状态；A1 的冒烟 / 正式作业会带 `*` 出现在作业表里（`e6_2_A1_smoke` / `e6_2_A1_formal`）。
+要**监控 A1**，在本机运行 `.\dubai_h100\11_cluster_monitor.ps1 -Full` 查看「A1 启动器（13 号）」的进程数和
+`logs/a1_launch_status.txt` 最近状态。启动器存活时默认也显示这一行。冒烟和正式作业在「我的作业」中显示为 `e6_2_A1_smoke` 和 `e6_2_A1_formal`。
 ⚠️ **同一时间只保留一个 13 号启动器**：每个启动器都会在看到冒烟 `status=ok` 后提交一次正式作业，开两个就会提交两个 A1 正式训练。
 启动新的之前先 `pgrep -fa 13_e6_2_a1_launch`，把旧的（包括早期放在 `/tmp` 下的副本）停掉。
 
@@ -497,8 +497,12 @@ ray 0.005–0.006、c2w 0.017–0.070）→ 默认 --depth-semantics z。全量�
 
 ### 4.1 查作业：用户名不是登录名，作业在隐藏分区
 
-- **最省事：本机 PowerShell 运行 `.\dubai_h100\11_cluster_monitor.ps1`**（加 `-Watch` 持续刷新，`-History 3` 看最近 3 小时历史）。
-  一条 ssh 连接取回节点、作业、排队与训练进度，并按当前步速估算排队作业多久能开跑。
+- **在本机 PowerShell 运行 `.\dubai_h100\11_cluster_monitor.ps1`**。先看我的运行作业和排队原因，再看其他可见作业、节点分配和最近 3 条训练记录。
+  - `-Watch -Interval 30` 用一条 SSH 连接每 30 秒刷新（默认 60 秒）。窗口放不下时保留顶部作业，去掉 `-Watch` 可滚动查看。
+  - `-Full` 展开其他排队作业、全部训练记录及最新权重。加 `-History 3` 查询最近 3 小时的 `sacct` 记录。
+  - 运行状态来自 `squeue`。按作业号匹配到训练日志后显示步数和预计剩余时间。日志 10 分钟未更新时暂停估算。「未确认」表示缺少最终结果，跑到目标步数后仍可能在验收时失败。
+  - 节点按每台 8 卡统计，停用节点不计入空闲整机。预计释放时间只参考可见作业的步速或时限，实际调度还取决于优先级和依赖。
+
   不需要在 WSL 里运行。Windows 自带的 PowerShell 默认禁止运行本地脚本，第一次会报「在此系统上禁止运行脚本」。
   执行一次下面这条即可（只对当前用户生效）：
 
