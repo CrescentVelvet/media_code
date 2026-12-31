@@ -214,6 +214,7 @@ DATA_SATA="${DATA_SATA:?请设置，例如 /data/sata/hq-gsced-sc/hq_gsced_sc_qm
 | `31_ue_3dgs_upload.sh` | — | **本机 WSL**（Windows 侧用 Start-Process 后台拉起） | UE_3DGS_Render_002（`D:\dataset\训练数据\UE_3DGS_Render_002`，25 zip / 450.3 GiB）→ H100 共享盘 `datasets/ue_3dgs_render_002/parts`：WSL `rsync --append-verify --partial` 经 `hq_jump`，单流断点续传（`*.part`，可重跑），按体积升序，22 B 空包跳过，完成后写 `../_UPLOAD_DONE`。实测 ~1.1–1.4 MB/s（首个 172 MiB zip 161 s；本地 Wi-Fi 上行 ~1.7 MB/s 封顶），450.3 GiB 约 4–5 天 |
 | `33_mvhumannet_extract.sh` | — | 登录节点 | MVHumanNet++ 分卷 tar.gz 解压：run 默认 main+depth 两条流；解压到登录节点本地盘（MVH_OUT=/data/sata/.../mvh_local/extracted，NFS 小文件 ~200/s vs 本地 ~4600/s）；main 只抽 images/masks/cameras（--wildcards 跳过 openpose/smplx）；status 看已解出 id/日志 |
 | `34_mvhumannet_convert.sh` | 23k | 登录节点 | MVHumanNet++ → E6-2 契约：快照 + 16 分片 ionice -c3；按 (id,frame) 单时间点 16 机位建场景（frame_window_mode=random）；源在本地盘、产物写共享盘（RGB 预缩 768² JPEG + 深度 768² float16 射线距离）；run/status/merge，MVH_SPLITS=train 默认 |
+| `35_e6_5_5_short.sh` | 170–172 | 登录节点提交 | [E6-5-5](../finesplat/E6_5_5_DPT_S3.md) 的 `short` 只跑 8 卡 200 步及独立重载，`diagnostic` 单卡检查两源梯度冲突，分别写入新目录 |
 
 `canada_h100/` 里的 13 / 52 / 57 / 74（上传）、10～12（SA 训练）、66～69（数据下载）、60～65（E8）**没有迁**，
 用到时再按同样方式在本目录重写。
