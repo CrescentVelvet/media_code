@@ -4,8 +4,8 @@
 .EXAMPLE
   .\dubai_h100\11_cluster_monitor.ps1                # 看一次
   .\dubai_h100\11_cluster_monitor.ps1 -Watch         # 持续刷新（默认 60 秒一帧，整段时间只用一条 ssh 连接）
-  .\dubai_h100\11_cluster_monitor.ps1 -Watch -Interval 30 -History 3
-  .\dubai_h100\11_cluster_monitor.ps1 -Full           # 展开其他排队作业、全部训练目录和权重
+  .\dubai_h100\11_cluster_monitor.ps1 -Watch -Interval 30 -History 24
+  .\dubai_h100\11_cluster_monitor.ps1 -Full           # 展开权重和其他排队作业
 .NOTES
   - 本账号在 Slurm 里可能显示为 00950754 或 hq_gsced_sc_qm54ret4，两个名字都算「我的作业」（README §4.1）。
   - 作业在隐藏分区里，按作业号查会报 Invalid job id；这里用 squeue 全量列表再按用户名筛选。
@@ -15,7 +15,7 @@
 param(
     [switch]$Watch,
     [ValidateRange(1, 2147483647)][int]$Interval = 60,
-    [int]$History = 0,     # >0 时追加显示最近 N 小时的作业历史（sacct）
+    [ValidateRange(0, 2147483647)][int]$History = 3,  # sacct 回看小时数，0 仅关闭记账查询，保留训练历史
     [switch]$Full
 )
 
@@ -23,6 +23,8 @@ $ErrorActionPreference = 'Stop'
 $sshTarget = if ($env:H100_SSH) { $env:H100_SSH } else { 'hq_h100' }
 $myUsers = '00950754,hq_gsced_sc_qm54ret4'
 $frames = if ($Watch) { 0 } else { 1 }     # 0 = 无限
+$script:page = 0
+$script:watchView = $null
 
 # 远端脚本：只读查询，输出「块名 + 竖线分隔」的文本，由下面的 PowerShell 解析成表格。
 $remote = @'
@@ -189,6 +191,12 @@ function Get-DispWidth([string]$s) {
 function Get-FittedLabel([string]$s, [int]$max) {
     if ($max -le 0) { return '' }
     if ((Get-DispWidth $s) -le $max) { return $s }
+    if ($max -ge 15 -and $s -match '^(.+)_20\d\d(\d{4})_(\d{4})\d\d$') {
+        # 窄屏区分同名重跑，优先保留月日和时分。
+        $suffix = " $($Matches[2])-$($Matches[3])"
+        $label = $Matches[1] -replace '^(formal_|e6_2_)',''
+        return (Get-FittedLabel $label ($max - $suffix.Length)) + $suffix
+    }
     $n = [math]::Min($s.Length, $max - 1)
     while ($n -gt 0 -and (Get-DispWidth $s.Substring(0, $n)) -ge $max) { $n-- }
     return $s.Substring(0, $n).TrimEnd() + '…'
@@ -199,7 +207,7 @@ function Format-Cell([string]$s, [int]$size) {
     return $label + (' ' * ($size - (Get-DispWidth $label)))
 }
 
-# 先组装整帧，再清屏。每行仅写一次，避免逐个单元格刷屏时闪烁。
+# 先组装整帧，再清屏。翻页复用同一帧，不重新查询或计算 ETA。
 function Add-Line([string]$Text, [string]$Color = '') {
     $text = $text -replace '[\x00-\x1f\x7f]', ' '
     $screen.Add([pscustomobject]@{ Text = Get-FittedLabel $text.TrimEnd() $viewWidth; Color = $Color })
@@ -224,7 +232,7 @@ function Add-Table($items, [string[]]$columns) {
         $used += 2 + $sizes[$c]
     }
     while ($used -gt $viewWidth) {
-        $largest = $columns | Where-Object { $_ -ne '作业号' -and $sizes[$_] -gt [math]::Max(8, (Get-DispWidth $_)) } |
+        $largest = $columns | Where-Object { $_ -notin '作业号','训练进度' -and $sizes[$_] -gt [math]::Max(8, (Get-DispWidth $_)) } |
             Sort-Object { $sizes[$_] } -Descending | Select-Object -First 1
         if (-not $largest) { break }
         $sizes[$largest]--
@@ -238,15 +246,17 @@ function Add-Table($items, [string[]]$columns) {
     }
 }
 
-function Format-Progress([long]$step, [long]$total, [int]$size) {
+function Format-Progress([long]$step, [long]$total, [int]$size, [switch]$BarOnly) {
     if ($total -le 0) { return "$step 步  总步数未知" }
     $fraction = [math]::Min(1.0, $step / $total)
-    if ($size -lt 1) { return '{0,3}%  {1}/{2}' -f [math]::Floor($fraction * 100), $step, $total }
     $units = [int][math]::Floor($fraction * $size * 8)
     $bar = '█' * [math]::Floor($units / 8)
     if ($units % 8) { $bar += ' ▏▎▍▌▋▊▉'[$units % 8] }
     # 只在达到目标步数时显示 100%。
-    return '{0,3}% {1}  {2}/{3}' -f [math]::Floor($fraction * 100), ($bar + ('░' * ($size - $bar.Length))), $step, $total
+    $pct = if ($fraction -gt 0 -and $fraction -lt 0.01) { '<1' } else { [math]::Floor($fraction * 100) }
+    $meter = '{0,3}% {1}' -f $pct, ($bar + ('░' * ($size - $bar.Length)))
+    if ($BarOnly) { return $meter }
+    return "$meter  $step/$total"
 }
 
 function Get-Training($t) {
@@ -277,6 +287,7 @@ function Get-MonitorJob($j, $training) {
     }
     [pscustomobject]@{
         Mine = $mine; Active = $active; Train = $train; ETA = $eta; PerStep = $perStep; Seconds = $remain
+        ElapsedSeconds = $elapsed; LimitSeconds = $limit
         作业号 = $j[0]; 用户 = $j[1]; 名称 = $j[2]; 已运行 = $j[4]; 时限 = $j[5]
         GPU = Convert-GpuCount $j[6]; 节点 = $j[7]; 原因 = $j[8]; 优先级 = [long]$j[9]
     }
@@ -303,12 +314,22 @@ function Add-MyJob($job, [int]$nameWidth) {
     if ((Get-DispWidth $line) -le $viewWidth) { Add-Line $line $color }
     else { Add-Line $prefix $color; Add-Line "      $info$limit" }
     $t = $job.Train
-    if (-not $t) { return }
+    $barSize = [math]::Min(26, [math]::Max(8, $viewWidth - 66))
+    if (-not $t -or $t.Step -eq '') {
+        # 评测、诊断和刚启动的训练只有 Slurm 时限，不能用时限百分比冒充训练进度。
+        $hint = if ($t) { '等待首条进度' } else { '' }
+        if ($job.Active -and $job.LimitSeconds -gt 0 -and $null -ne $job.ElapsedSeconds) {
+            $meter = Format-Progress $job.ElapsedSeconds $job.LimitSeconds $barSize -BarOnly
+            Add-Line "      时限已用 $meter  $hint" DarkGray
+        } elseif ($t) { Add-Line "      $hint" DarkGray }
+        if ($t -and $t.Age -ge 600) { Add-Line "      ! 日志已有 $(Format-Duration $t.Age) 未更新" Yellow }
+        return
+    }
 
     $logAge = "日志 $($t.Updated)"
-    $barSize = if ($viewWidth -lt 62) { 0 } else { [math]::Min(24, [math]::Max(8, $viewWidth - 70)) }
-    $progress = if ($t.Step -eq '') { '等待首条进度' } else { Format-Progress $t.Step $t.Total $barSize }
+    $progress = Format-Progress $t.Step $t.Total $barSize
     $detail = "      $progress  "
+    if ($viewWidth -lt 64) { Add-Line $detail Cyan; $detail = '      ' }
     if ($t.Age -ge 600) {
         Add-Line "$detail! 日志已有 $(Format-Duration $t.Age) 未更新" Yellow
     } else {
@@ -324,7 +345,7 @@ function Add-MyJob($job, [int]$nameWidth) {
         } elseif ($t.Total -gt 0 -and [long]$t.Step -ge $t.Total) {
             $detail += '已达目标步数  '
         }
-        if ($warning) { Add-Line ($detail + $logAge) Yellow } else { Add-Line ($detail + $logAge) }
+        if ($warning) { Add-Line ($detail + $logAge) Yellow } else { Add-Line ($detail + $logAge) Cyan }
     }
     if ($Full) {
         $weights = if ($t.Count -gt 0) { "权重 $($t.Count) 档  $($t.Latest)" } else { '暂无权重' }
@@ -344,6 +365,99 @@ function Add-QueueEstimate($running) {
     }
     $e = $estimates | Sort-Object Seconds | Select-Object -First 1
     if ($e) { Add-Line "  #$($e.Job) 约 $(Format-Duration $e.Seconds) 后释放 8 卡（按$($e.Basis)估算）" DarkGray }
+}
+
+function Add-TrainingHistory($archive, $accounting) {
+    $sorted = @($archive | Sort-Object Age)
+    Add-Heading "训练历史  $($sorted.Count)   ·   按日志更新时间排序"
+    $barSize = [math]::Min(24, [math]::Max(6, $viewWidth - 69))
+    $records = foreach ($t in $sorted) {
+        $entry = if ($t.LogId) { $accounting[$t.LogId] }
+        $status = if ($entry) { $entry.状态 } elseif ($t.Finished) { 'COMPLETED' } else { '' }
+        $color = 'Yellow'
+        $result = switch -Regex ($status) {
+            '^COMPLETED'     { $color = 'Green'; '已完成' }
+            '^CANCELLED'     { '已取消' }
+            '^TIMEOUT'       { $color = 'Red'; '超时' }
+            '^OUT_OF_MEMORY' { $color = 'Red'; '内存不足' }
+            'FAIL'           { $color = 'Red'; '失败' }
+            '^$'             { '未确认' }
+            default          { $status }
+        }
+        $seconds = if ($entry) { Convert-SlurmSeconds $entry.耗时 }
+        [pscustomobject]@{
+            训练目录 = $t.Name; 结果 = $result; Color = $color
+            训练进度 = Format-Progress $t.Step $t.Total $barSize
+            历时 = if ($null -ne $seconds) { Format-Duration $seconds } else { $t.Duration }
+            作业号 = if ($t.LogId) { $t.LogId } else { '-' }
+            日志更新 = $t.Updated; 权重 = $t.Count; 最新权重 = $t.Latest
+        }
+    }
+    if ($Full) {
+        foreach ($r in $records) {
+            $id = if ($r.作业号 -ne '-') { "  #$($r.作业号)" }
+            Add-Line "  $($r.训练目录)  $($r.结果)$id"
+            Add-Line "    $($r.训练进度)  历时 $($r.历时)" $r.Color
+            Add-Line "    $($r.最新权重)  共 $($r.权重) 档  日志 $($r.日志更新)" DarkGray
+        }
+        return
+    }
+    $columns = @('训练目录','结果','训练进度')
+    if ($viewWidth -ge 68) { $columns += '历时' }
+    if ($viewWidth -ge 94) { $columns += '作业号' }
+    if ($viewWidth -ge 108) { $columns += '日志更新' }
+    Add-Table $records $columns
+}
+
+function Write-MonitorView($view) {
+    $rows = $view.Rows
+    if ($view.Height -gt 2) {
+        if ($rows.Count -ge $view.Height) {
+            # 每页固定个人作业。窗口极小时允许个人作业随正文翻页，确保没有行被丢弃。
+            $fixed = [math]::Min($view.Fixed, [math]::Max(0, $view.Height - 6))
+            $size = $view.Height - $fixed - 2
+            # 分区前的空行作为分页边界，整张表能放下时不将表头和数据分开。
+            $pages = New-Object 'System.Collections.Generic.List[object]'
+            $body = New-Object 'System.Collections.Generic.List[object]'
+            $section = $null
+            for ($i = $fixed; $i -lt $rows.Count; $i++) {
+                if (-not $rows[$i].Text) {
+                    $section = $i
+                    $end = $i + 1
+                    while ($end -lt $rows.Count -and $rows[$end].Text) { $end++ }
+                    if ($body.Count -and $body.Count + $end - $i -gt $size) {
+                        $pages.Add($body)
+                        $body = New-Object 'System.Collections.Generic.List[object]'
+                    }
+                }
+                if ($body.Count -eq $size) {
+                    $pages.Add($body)
+                    $body = New-Object 'System.Collections.Generic.List[object]'
+                    if ($null -ne $section -and $size -ge 5) { $body.AddRange($rows.GetRange($section, 2)) }
+                }
+                $body.Add($rows[$i])
+            }
+            $pages.Add($body)
+            $script:page = [math]::Min($script:page, $pages.Count - 1)
+            $visible = $rows.GetRange(0, $fixed)
+            $visible.AddRange($pages[$script:page])
+            $hint = "  $($script:page + 1)/$($pages.Count)   ← → 翻页   Home 首页   Ctrl+C 退出"
+            $visible.Add([pscustomobject]@{ Text = Get-FittedLabel $hint $view.Width; Color = 'Cyan' })
+            $rows = $visible
+        } else { $script:page = 0 }
+        try { Clear-Host } catch [System.Management.Automation.Host.HostException] { }
+    }
+
+    $useColor = -not [Console]::IsOutputRedirected
+    foreach ($row in $rows) {
+        # 只给历史进度条着色，避免已完成的大块绿色文字盖过当前任务。
+        if ($useColor -and $row.Color -and $row.Text -match '^(.*?)(<?\d+% [█▏▎▍▌▋▊▉░]+)(.*)$') {
+            Write-Host $Matches[1] -NoNewline
+            Write-Host $Matches[2] -ForegroundColor $row.Color -NoNewline
+            Write-Host $Matches[3]
+        } elseif ($row.Color) { Write-Host $row.Text -ForegroundColor $row.Color }
+        else { Write-Host $row.Text }
+    }
 }
 
 function Show-Frame([string[]]$lines) {
@@ -394,7 +508,7 @@ function Show-Frame([string[]]$lines) {
     $freeText = if ($unknown -or -not $nodes.Count) { '?' } else { $freeFull }
 
     $screen = New-Object 'System.Collections.Generic.List[object]'
-    $interactive = $Watch -and -not [Console]::IsOutputRedirected
+    $interactive = $Watch -and -not [Console]::IsOutputRedirected -and -not [Console]::IsInputRedirected
     $window = $Host.UI.RawUI.WindowSize
     $viewWidth = if ($window.Width -gt 1) { [math]::Min(120, $window.Width - 1) } else { 100 }
     $mode = if ($Watch) { "$($Interval)s 刷新   Ctrl+C 退出" } else { $sshTarget }
@@ -425,6 +539,25 @@ function Show-Frame([string[]]$lines) {
         foreach ($job in $myPend) { Add-MyJob $job $nameWidth }
         if ($freeText -eq '0' -and $myPend.GPU -contains 8) { Add-QueueEstimate $running }
     }
+    $fixed = $screen.Count
+    $accounting = @{}
+    if ($History -gt 0) {
+        foreach ($h in $rows.HIST) {
+            if ($h[2] -in 'RUNNING','PENDING') { continue }
+            $accounting[$h[0]] = [pscustomobject]@{
+                作业号 = $h[0]; 名称 = $h[1]; 状态 = $h[2] -replace ' by .+$',''
+                耗时 = $h[3]; 结束时间 = $h[4] -replace 'T',' '
+                Color = if ($h[2] -match 'FAIL|TIMEOUT|OUT_OF_MEMORY') { 'Red' }
+                        elseif ($h[2] -match 'CANCELLED') { 'Yellow' }
+            }
+        }
+    }
+    if ($archive) { Add-TrainingHistory $archive $accounting }
+    if ($accounting.Count) {
+        Add-Heading "历史作业 · 最近 $History 小时  $($accounting.Count) 项"
+        Add-Table ($accounting.Values | Sort-Object 结束时间 -Descending) @('作业号','名称','状态','耗时','结束时间')
+    } elseif ($History -gt 0 -and $Full) { Add-Line "  最近 $History 小时 sacct 未返回已结束的作业。" DarkGray }
+
     if ($otherRun.Count) {
         Add-Heading "其他用户 · 运行中  $($otherRun.Count)"
         $cols = @('作业号','名称','GPU','节点','已运行')
@@ -438,20 +571,6 @@ function Show-Frame([string[]]$lines) {
         Add-Line "  另有 $($otherPend.Count) 个其他排队作业，-Full 查看明细。" DarkGray
     }
 
-    $jobStates = @{}
-    if ($History -gt 0) {
-        Add-Heading "最近 $History 小时 · sacct"
-        $historyRows = foreach ($h in $rows.HIST) {
-            if ($h[2] -notin 'RUNNING','PENDING') { $jobStates[$h[0]] = $h[2] }
-            [pscustomobject]@{
-                作业号 = $h[0]; 名称 = $h[1]; 状态 = $h[2]; 耗时 = $h[3]; 结束时间 = $h[4] -replace 'T',' '
-                Color = if ($h[2] -match 'FAILED|TIMEOUT|OUT_OF_MEMORY|CANCELLED') { 'Red' }
-            }
-        }
-        if ($historyRows) { Add-Table ($historyRows | Sort-Object 作业号 -Descending) @('作业号','名称','状态','耗时','结束时间') }
-        else { Add-Line '  sacct 未返回记录。' DarkGray }
-    }
-
     if ($nodes.Count) {
         $part = if ($rows.SUMMARY.Count) { $rows.SUMMARY[0] }
         $caption = "节点  $($nodes.Count)"
@@ -462,36 +581,6 @@ function Show-Frame([string[]]$lines) {
         Add-Table $nodes $cols
     } else { Add-Line '  ! 未获取节点状态。' Yellow }
 
-    if ($archive) {
-        $sorted = @($archive | Sort-Object Age)
-        $caption = "训练记录  $($sorted.Count)"
-        if (-not $Full -and $sorted.Count -gt 3) {
-            $caption += '   最近 3 条，-Full 展开'
-            $sorted = $sorted[0..2]
-        }
-        Add-Heading $caption
-        $records = @(foreach ($t in $sorted) {
-            $state = if ($t.LogId -and $jobStates[$t.LogId]) { $jobStates[$t.LogId] }
-                     elseif ($t.Finished) { '已完成' } else { '未确认' }
-            [pscustomobject]@{
-                训练目录 = $t.Name; 状态 = $state
-                步数 = if ($t.Total) { "$($t.Step)/$($t.Total)" } else { $t.Step }
-                日志更新 = $t.Updated; 权重 = $t.Count; 历时 = $t.Duration; 最新权重 = $t.Latest
-            }
-        })
-        if ($Full -and $viewWidth -lt 105) {
-            # 窄屏保留目录末尾的时间戳和权重步数，避免多次重跑被截成同一个名字。
-            foreach ($r in $records) {
-                Add-Line "  $($r.训练目录)  $($r.状态)"
-                Add-Line "    $($r.步数)  历时 $($r.历时)  日志 $($r.日志更新)"
-                Add-Line "    权重 $($r.权重) 档  $($r.最新权重)" DarkGray
-            }
-        } else {
-            $cols = @('训练目录','状态','步数','日志更新','权重')
-            if ($Full) { $cols += '历时','最新权重' }
-            Add-Table $records $cols
-        }
-    }
     $alive = '0'; $last = ''
     foreach ($entry in $rows.LAUNCH) {
         if ($entry[0] -match '^alive=(\d+)') { $alive = $Matches[1] } else { $last = $entry -join ' ' }
@@ -499,20 +588,10 @@ function Show-Frame([string[]]$lines) {
     if ($alive -ne '0' -or $Full) { Add-Line "  A1 启动器（13 号）  进程 $alive  $last" DarkGray }
     if ($Full) { Add-Line "  采样 $stamp   $sshTarget" DarkGray }
 
-    # 留出最后一行给光标，避免 Watch 输出超出窗口后把运行中的作业顶走。
-    if ($interactive -and $window.Height -gt 2) {
-        $keep = $window.Height - 2
-        if ($screen.Count -gt ($keep + 1)) {
-            $hidden = $screen.Count - $keep
-            $screen.RemoveRange($keep, $hidden)
-            Add-Line "  还有 $hidden 行，去掉 -Watch 查看完整输出。" DarkGray
-        }
-        try { Clear-Host } catch [System.Management.Automation.Host.HostException] { }
-    }
-    foreach ($row in $screen) {
-        if ($row.Color) { Write-Host $row.Text -ForegroundColor $row.Color }
-        else { Write-Host $row.Text }
-    }
+    $height = if ($interactive) { $window.Height } else { 0 }
+    $view = [pscustomobject]@{ Rows = $screen; Fixed = $fixed; Height = $height; Width = $viewWidth }
+    if ($interactive) { $script:watchView = $view }
+    Write-MonitorView $view
 }
 
 $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -534,7 +613,21 @@ try {
     } catch [System.IO.IOException] { }
     # 以「读到输出结束」为准，而不是以进程退出为准：单帧模式脚本 1～2 秒就跑完，进程退出时缓冲区里可能还有没读的行
     while ($true) {
-        $l = $p.StandardOutput.ReadLine()
+        if ($script:watchView) {
+            # 等待下一帧期间在本地翻页，不另开 SSH 连接或重新发起查询。
+            $read = $p.StandardOutput.ReadLineAsync()
+            :poll while (-not $read.Wait(100)) {
+                if (-not [Console]::KeyAvailable) { continue }
+                switch ([Console]::ReadKey($true).Key) {
+                    { $_ -in 'RightArrow','PageDown' } { $script:page++ }
+                    { $_ -in 'LeftArrow','PageUp' }    { $script:page = [math]::Max(0, $script:page - 1) }
+                    'Home' { $script:page = 0 }
+                    default { continue poll }
+                }
+                Write-MonitorView $script:watchView
+            }
+            $l = $read.Result
+        } else { $l = $p.StandardOutput.ReadLine() }
         if ($null -eq $l) { break }
         if ($l -eq '##END') { $gotFrame = $true; Show-Frame $buf.ToArray(); $buf.Clear(); if (-not $Watch) { break } }
         else { $buf.Add($l) }
