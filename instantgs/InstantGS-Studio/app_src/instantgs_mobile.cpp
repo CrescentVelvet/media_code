@@ -2447,18 +2447,25 @@ void Execute(void *,void *ptr) {
     if(tileCut && (!tuneVk || !light || !atomVk || !occVk || !duoVk || waveUntil>=336u))
         return fail("GPU03 needs Studio TUNE LIGHT ATOM and 336 DUO");
     const bool hiBack=j.name.find("_GPU06")!=std::string::npos;
+    IgsVkTrainer::BackwardStats backwardStats;
+    const bool bpStats=traceVk && j.name.find("_BPSTAT")!=std::string::npos;
     const uint32_t hiVariant=!hiBack?0u:
+        j.name.find("_BPX3")!=std::string::npos?10u:
+        j.name.find("_BPAT")!=std::string::npos?11u:
         j.name.find("_GPU13")!=std::string::npos?9u:
         j.name.find("_GPU11")!=std::string::npos?(j.name.find("_IDSONLY")!=std::string::npos?8u:7u):
         j.name.find("_VEC2")!=std::string::npos?5u:
         j.name.find("_HIT2")!=std::string::npos?6u:j.name.find("_RESID")!=std::string::npos?3u:
         j.name.find("_XOR9")!=std::string::npos?4u:j.name.find("_ACCDOT")!=std::string::npos?2u:1u;
     if(hiBack && (!tileCut || !privateGrad)) return fail("GPU06 needs GPU03 and GPU04");
+    if((hiVariant==10u || hiVariant==11u) && !traceVk) return fail("Backward probes require TRACE");
     const bool hiSort=j.name.find("_GPU07")!=std::string::npos;
     const uint32_t sortVariant=!hiSort?0u:j.name.find("_GPU10")!=std::string::npos?3u:
         j.name.find("_HISTO")!=std::string::npos?2u:1u;
     if(hiSort && (!tileCut || !pickVk || light!=128u)) return fail("GPU07 needs GPU03 PICK LIGHT128");
     const bool hiReduce=j.name.find("_GPU08")!=std::string::npos;
+    if(bpStats && (hiVariant!=5u || hiReduce || tileCut!=128u))
+        return fail("BPSTAT needs VEC2, TC128 and four private slots");
     const uint32_t hiSlots=!hiReduce?0u:j.name.find("_SLOT2")!=std::string::npos?2u:
         j.name.find("_SLOT6")!=std::string::npos?6u:8u;
     if(hiReduce && !privateGrad) return fail("GPU08 needs GPU04");
@@ -2778,7 +2785,8 @@ void Execute(void *,void *ptr) {
             }
             if (tuneVk) vkTrainer->SetStream(occVk,sparseVk,traceVk,warpVk,step<lowSteps || tileCut!=0u,step<quarterSteps?1u:0u);
             vkTrainer->SetProfile(traceVk);
-            if (ok) ok=vkTrainer->RunSegment(inG,seg,model.depthUnit,tm,ov,vmse,outG,segErr,resume,residentVk);
+            if (ok) ok=vkTrainer->RunSegment(inG,seg,model.depthUnit,tm,ov,vmse,outG,segErr,resume,residentVk,
+                                             bpStats?&backwardStats:nullptr);
             vkTrainer->SetProfile(false);
 #ifdef IGS_ENABLE_MOMENT_NPU
             if(externalMoments) {
@@ -3310,7 +3318,9 @@ void Execute(void *,void *ptr) {
      <<",\"gpuMemory\":"<<(compactPair?80:128)
      <<",\"gpuReduce\":"<<(privateGrad?4:unique?1:0)
      <<",\"gpuTile\":"<<tileCut
-     <<",\"gpuHighBackward\":"<<hiVariant
+     <<",\"gpuHighBackward\":"<<hiVariant;
+    backwardStats.Write(r);
+    r
      <<",\"gpuHighSort\":"<<sortVariant
      <<",\"gpuHighSlots\":"<<hiSlots
      <<",\"gpuSHPlanes\":"<<(shPlanes?"true":"false")

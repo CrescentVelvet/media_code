@@ -693,6 +693,28 @@ public:
         });
     }
 
+    // Host-only snapshot after a segment fence. No instrumentation in the
+    // splat loop. Count writers independently per eye, before Adam combines them.
+    struct BackwardStats {
+        uint64_t eyes=0, pixels[65]{}, lanes[33]{}, depth[257]{}, writers[26]{};
+        uint64_t pairedHits=0, repeats8=0, repeats32=0, privatePairs=0;
+
+        template<class Stream> void Write(Stream& out) const {
+            if (!eyes) return;
+            out<<",\"backwardStats\":{\"eyes\":"<<eyes<<",\"pairedHits\":"<<pairedHits
+               <<",\"repeats8\":"<<repeats8<<",\"repeats32\":"<<repeats32
+               <<",\"privatePairs\":"<<privatePairs;
+            auto hist=[&](const char* key,const auto& counts) {
+                out<<",\""<<key<<"\":["; bool comma=false;
+                for(auto n:counts) { if(comma)out<<","; out<<n; comma=true; }
+                out<<"]";
+            };
+            hist("pixels",pixels); hist("lanes",lanes);
+            hist("depth",depth); hist("writers",writers);
+            out<<"}";
+        }
+    };
+
     bool RunSegment(const std::vector<IgsGaussGpu>& gauss,
                     const std::vector<StepDesc>& steps,
                     float depth_unit,
@@ -700,7 +722,8 @@ public:
                     uint32_t& overflow,
                     std::vector<double>& out_view_mse,
                     std::vector<IgsGaussGpu>& out_gauss,
-                    std::string& err, bool resume=false, bool keep=false) {
+                    std::string& err, bool resume=false, bool keep=false,
+                    BackwardStats* stats=nullptr) {
         if (!ready_) { err = "not initialized"; return false; }
         if(compact_pair_ && (!grouped_ || !higher_ || !merged_adam_ || !bank_ ||
             std::any_of(steps.begin(),steps.end(),[](const StepDesc& d){return d.solo;}))) {
@@ -726,7 +749,7 @@ public:
                             !atomic_ || !(geometry_&1u) || abs_rank_)) {
             err="High reduction needs compact anisotropic private gradients";return false;
         }
-        if(high_back_>9u) {err="Invalid high-resolution backward mode";return false;}
+        if(high_back_>11u) {err="Invalid high-resolution backward mode";return false;}
         if(high_sort_ && (!rank_sort_ || reg_ || order_ || light_!=128u)) {
             err="High-resolution sort requires plain LIGHT128 RANK";return false;
         }
@@ -1013,6 +1036,11 @@ public:
                 for(unsigned k=25;k<=31;++k) meta[kMetaOverflow+k]+=m[k];
             }
         }
+        if(stats && steps.back().high && !overflow) {
+            if(!ReadBackward(*stats,false) || (paired(steps.back()) && !ReadBackward(*stats,true))) {
+                err="Invalid backward tile snapshot"; return false;
+            }
+        }
         dense_tile_max_ = std::max(dense_tile_max_, meta[kMetaOverflow+1]);
         const auto* work = static_cast<const IgsFloat4*>(bufs_[B_WORK].mapped);
         dbg_final_x_ = double(work[0].x);
@@ -1155,8 +1183,71 @@ private:
         P_FC, P_BC, P_PF, P_LF, P_RA, P_LEAN, P_RANK, P_FM, P_FCM, P_BM, P_ATOM, P_PATCH, P_ABS, P_MOMENT,
         P_PACK, P_MOMENT_APPLY, P_BANK_PROJECT, P_BANK_REDUCE, P_BANK_ADAM, P_BANK_MARK, P_BANK_APPLY, P_REG, P_DUO, P_DOT, P_AFFINE1, P_AFFINE2, P_STRIP, P_PIXEL, P_PAIR, P_FETCH, P_COOP, P_EYE_A, P_EYE_B,
         P_SH_PROJECT, P_SH_ADAM, P_SH_APPLY, P_WAVE, P_LANE, P_ADD, P_POOL, P_LIGHT,
-        P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_QUALITY, P_GUARD, P_COMPACT_A, P_COMPACT_B, P_HI, P_HIDOT, P_RESID, P_XOR9, P_VEC2, P_HIT2, P_GATHER, P_IDS, P_SINGLE, P_HIRED_A, P_HIRED_B, P_FOUR_A, P_FOUR_B, P_MID, P_PLANES_B, P_COUNT
+        P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_QUALITY, P_GUARD, P_COMPACT_A, P_COMPACT_B, P_HI, P_HIDOT, P_RESID, P_XOR9, P_VEC2, P_HIT2, P_GATHER, P_IDS, P_SINGLE, P_X3, P_PRESS, P_HIRED_A, P_HIRED_B, P_FOUR_A, P_FOUR_B, P_MID, P_PLANES_B, P_COUNT
     };
+    // Mirrors hitStart(), kLast and the 64-entry checkpoint list. Positions
+    // beyond last are undefined (forward stops writing at early termination).
+    bool ReadBackward(BackwardStats& st,bool right) {
+        auto& set=right?second_:bufs_;
+        if(!InvalidateWhole(set[B_TILE_ENTRY]))return false;
+        auto m=static_cast<const uint32_t*>(set[B_TILE_META].mapped);
+        auto keys=static_cast<const uint32_t*>(set[B_TILE_ENTRY].mapped);
+        auto last=static_cast<const IgsFloat4*>(set[B_WORK].mapped)+8u*kTrainMaxN;
+        constexpr uint32_t jobs=3*kTrainMaxTiles+64, idMask=(1u<<17)-1;
+        uint32_t total=m[kMetaTotal], n=m[kMetaOverflow+16];
+        if(total>kTrainMaxEntries || n>kMaxJobs || capacity_!=kTrainMaxGauss)return false;
+        struct Counts { unsigned degree=0, writes=0, prev=~0u; };
+        std::vector<Counts> counts(capacity_);
+        std::vector<uint64_t> masks(total);
+        for(unsigned i=0;i<total;++i) {
+            unsigned id=keys[i]&idMask;
+            if(id>=capacity_ || ++counts[id].degree>25)return false;
+        }
+        for(unsigned t=0;t<kTrainMaxTiles;++t) {
+            unsigned off=m[kTrainMaxTiles+t], size=m[t];
+            if(off>total || size>total-off)return false;
+            for(unsigned p=0;p<64;++p) {
+                unsigned pix=(t/42*8+p/8)*336+t%42*8+p%8;
+                float end=last[pix].x;
+                if(!(end>=0 && end<=size))return false;
+                unsigned depth=0;
+                for(unsigned b=0;b<unsigned(end);b+=32) {
+                    unsigned bits=m[jobs+kMaxJobs+(off/32+t+b/32)*64+p];
+                    if(unsigned(end)-b<32)bits&=(1u<<(unsigned(end)-b))-1u;
+                    depth+=__builtin_popcount(bits);
+                    for(;bits;bits&=bits-1)masks[off+b+__builtin_ctz(bits)]|=uint64_t(1)<<p;
+                }
+                ++st.depth[std::min(depth,256u)];
+            }
+        }
+        unsigned seen=0;
+        for(unsigned j=0;j<n;++j) {
+            unsigned job=m[jobs+j], t=job&2047u, begin=(job>>11)*64;
+            if(t>=kTrainMaxTiles || begin>=m[t])return false;
+            unsigned end=m[t]>128?std::min(m[t],begin+64):m[t];
+            for(unsigned k=begin;k<end;++k) {
+                unsigned i=m[kTrainMaxTiles+t]+k;
+                ++seen;
+                uint64_t mask=masks[i];
+                uint32_t lo=uint32_t(mask), hi=uint32_t(mask>>32);
+                ++st.pixels[__builtin_popcountll(mask)];
+                ++st.lanes[__builtin_popcount(lo|hi)];
+                if(!mask)continue;
+                st.pairedHits+=(lo&hi)!=0;
+                auto& c=counts[keys[i]&idMask];
+                if(c.degree<=4) { ++st.privatePairs; continue; }
+                ++c.writes;
+                // Indirect dispatch order is a locality proxy, not a GPU clock.
+                st.repeats8+=(c.prev/8==j/8);
+                st.repeats32+=(c.prev/32==j/32);
+                c.prev=j;
+            }
+        }
+        for(auto& c:counts)if(c.degree>4)++st.writers[c.writes];
+        ++st.eyes;
+        return seen==total;
+    }
+
     static constexpr uint32_t kMetaTotal = 3u * kTrainMaxTiles;
     static constexpr uint32_t kMetaOverflow = 3u * kTrainMaxTiles + 1u;
     static constexpr uint32_t kMomentRows = 393216u;
@@ -1260,7 +1351,7 @@ private:
                 vkCmdBindPipeline(cmd_,VK_PIPELINE_BIND_POINT_COMPUTE,pipes_[P_RANK]);
             }
             vkCmdDispatchIndirect(cmd_,indirect,(kMetaOverflow+20u)*sizeof(uint32_t));
-        } else if (slot==P_BB || ((slot==P_BC || slot==P_LEAN || slot==P_BM || slot==P_ATOM || slot==P_ABS || slot==P_MOMENT || slot==P_PACK || slot==P_DOT || slot==P_STRIP || slot==P_PIXEL || slot==P_PAIR || slot==P_FETCH || slot==P_LANE || slot==P_ADD || slot==P_ROW || (slot>=P_HI && slot<=P_SINGLE) || slot==P_TWIN || slot==P_SPAN) && block_backward_)) {
+        } else if (slot==P_BB || ((slot==P_BC || slot==P_LEAN || slot==P_BM || slot==P_ATOM || slot==P_ABS || slot==P_MOMENT || slot==P_PACK || slot==P_DOT || slot==P_STRIP || slot==P_PIXEL || slot==P_PAIR || slot==P_FETCH || slot==P_LANE || slot==P_ADD || slot==P_ROW || (slot>=P_HI && slot<=P_PRESS) || slot==P_TWIN || slot==P_SPAN) && block_backward_)) {
             vkCmdDispatchIndirect(cmd_,indirect,(kMetaOverflow+16u)*sizeof(uint32_t));
         } else vkCmdDispatch(cmd_, gx, gy, gz);
         if(eyeBatch==1)return;
@@ -1321,7 +1412,7 @@ private:
         if(i==P_PLANES_B)return sh_planes_;
         if(i==P_FOUR_A || i==P_FOUR_B)return four_slots_;
         if(i==P_HIRED_A || i==P_HIRED_B)return high_reduce_;
-        if(i>=P_HI && i<=P_SINGLE) return high_back_==1u+i-P_HI;
+        if(i>=P_HI && i<=P_PRESS) return high_back_==1u+i-P_HI;
         if(i==P_COMPACT_A || i==P_COMPACT_B)return compact_pair_;
         if(compact_pair_ && (i==P_BANK_REDUCE || i==P_GROUP_ADAM))return false;
         if(i==P_GUARD)return !guard_.empty();
@@ -1505,6 +1596,8 @@ private:
             { vk::kSpv_igs_train_backward_gather, vk::kSpv_igs_train_backward_gather_Bytes, "backward_gather" },
             { vk::kSpv_igs_train_backward_ids, vk::kSpv_igs_train_backward_ids_Bytes, "backward_ids" },
             { vk::kSpv_igs_train_backward_single, vk::kSpv_igs_train_backward_single_Bytes, "backward_single" },
+            { vk::kSpv_igs_train_backward_x3, vk::kSpv_igs_train_backward_x3_Bytes, "backward_x3" },
+            { vk::kSpv_igs_train_backward_press, vk::kSpv_igs_train_backward_press_Bytes, "backward_press" },
             { vk::kSpv_igs_train_hired_a, vk::kSpv_igs_train_hired_a_Bytes, "hired_a" },
             { vk::kSpv_igs_train_hired_b, vk::kSpv_igs_train_hired_b_Bytes, "hired_b" },
             { vk::kSpv_igs_train_four_a, vk::kSpv_igs_train_four_a_Bytes, "four_a" },
@@ -1517,7 +1610,7 @@ private:
             // Banked density shaders do not require a 32-lane subgroup.
             if (!StreamSupported() && (i == P_STREAM || i==P_JOINT || i==P_LIGHT || i==P_WAVE || i==P_DUO || i==P_BAND || i==P_AXIS || i==P_POOL || i==P_AFFINE2 || (i>=P_WARP && i<=P_MOMENT_APPLY && i!=P_RA))) continue;
             if ((i==P_COOP || i==P_REG || i==P_RANK || i==P_PATCH) && !RankSupported()) continue;
-            if (((i==P_PAIR || i==P_FETCH || i==P_LANE || i==P_ADD || i==P_ROW || (i>=P_HI && i<=P_SINGLE) || i==P_TWIN || i==P_SPAN || i==P_STRIP || i==P_PIXEL || i==P_DOT || i==P_ATOM || i==P_ABS || i==P_MOMENT || i==P_PACK || i==P_MOMENT_APPLY) && !SupportsAtom()) || !Needed(i)) continue;
+            if (((i==P_PAIR || i==P_FETCH || i==P_LANE || i==P_ADD || i==P_ROW || (i>=P_HI && i<=P_PRESS) || i==P_TWIN || i==P_SPAN || i==P_STRIP || i==P_PIXEL || i==P_DOT || i==P_ATOM || i==P_ABS || i==P_MOMENT || i==P_PACK || i==P_MOMENT_APPLY) && !SupportsAtom()) || !Needed(i)) continue;
             VkShaderModuleCreateInfo smci{};
             smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
             smci.codeSize = spvs[i].bytes;

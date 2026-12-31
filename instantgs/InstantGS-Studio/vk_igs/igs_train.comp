@@ -1,4 +1,13 @@
 #version 450
+// Diagnostic shaders only. The three XOR distances compose to d.
+#if defined(K_BACKWARD_X3) || defined(K_BACKWARD_PRESS)
+#define K_BACKWARD_VEC2
+#endif
+#ifdef K_BACKWARD_X3
+#define GRAD_XOR(v,d) subgroupShuffleXor(subgroupShuffleXor(subgroupShuffleXor((v),(d)^3u),1u),2u)
+#else
+#define GRAD_XOR(v,d) subgroupShuffleXor(v,d)
+#endif
 #ifdef K_PLANES_B
 #define K_HIRED_B
 #endif
@@ -1995,22 +2004,22 @@ void backward() {
             vec4 lo = vec4(gx,gy,gz,gu);
             vec4 hi = vec4(gv,gs,ga,gxyyy.x);
             bool upper = (lane & 16u) != 0u;
-            vec4 r4 = (upper ? hi : lo) + subgroupShuffleXor(upper ? lo : hi, 16u);
+            vec4 r4 = (upper ? hi : lo) + GRAD_XOR(upper ? lo : hi, 16u);
             upper = (lane & 8u) != 0u;
-            vec2 r2 = (upper ? r4.zw : r4.xy) + subgroupShuffleXor(upper ? r4.xy : r4.zw, 8u);
+            vec2 r2 = (upper ? r4.zw : r4.xy) + GRAD_XOR(upper ? r4.xy : r4.zw, 8u);
             upper = (lane & 4u) != 0u;
-            float r = (upper ? r2.y : r2.x) + subgroupShuffleXor(upper ? r2.x : r2.y, 4u);
-            r += subgroupShuffleXor(r, 2u);
-            r += subgroupShuffleXor(r, 1u);
+            float r = (upper ? r2.y : r2.x) + GRAD_XOR(upper ? r2.x : r2.y, 4u);
+            r += GRAD_XOR(r, 2u);
+            r += GRAD_XOR(r, 1u);
 #if defined(K_BACKWARD_LEAN) || defined(K_BACKWARD_ADD) || (defined(K_BACKWARD_HI) && !defined(K_BACKWARD_XOR9))
             float yy=subgroupAdd(gxyyy.y);
 #else
             float yy = gxyyy.y;
-            yy += subgroupShuffleXor(yy, 16u);
-            yy += subgroupShuffleXor(yy, 8u);
-            yy += subgroupShuffleXor(yy, 4u);
-            yy += subgroupShuffleXor(yy, 2u);
-            yy += subgroupShuffleXor(yy, 1u);
+            yy += GRAD_XOR(yy, 16u);
+            yy += GRAD_XOR(yy, 8u);
+            yy += GRAD_XOR(yy, 4u);
+            yy += GRAD_XOR(yy, 2u);
+            yy += GRAD_XOR(yy, 1u);
 #endif
 #ifdef K_BACKWARD_ATOM
 #ifdef K_BACKWARD_MOMENT
@@ -2061,6 +2070,17 @@ void backward() {
                     gaussSlots[kMaxGauss+pos]=1u;
                 }
             } else {
+#ifdef K_BACKWARD_PRESS
+                // Exercise the same addresses without rescaling the gradients.
+                if((lane&3u)==0u) {
+                    atomicAdd(tileGrads[primary+(lane>>2u)],0.0);
+                    atomicAdd(tileGrads[primary+(lane>>2u)],0.0);
+                }
+                if(lane==0u) {
+                    atomicAdd(tileGrads[last],0.0);
+                    atomicAdd(tileGrads[last],0.0);
+                }
+#endif
                 if((lane&3u)==0u) atomicAdd(tileGrads[primary+(lane>>2u)],r);
                 if(lane==0u)atomicAdd(tileGrads[last],yy);
             }
