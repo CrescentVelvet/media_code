@@ -782,12 +782,13 @@ void prefix() {
     uint first = tid * 7u, last = min(pc.u0, first + 7u);
     uint total = 0u, largest = 0u;
     if (tid == 0u) {tooLarge = 0u;largeCount=0u;midCount=0u;}
+    bool lists=(pc.u1|pc.u2)!=0u;
     uint nBig=0u,nMid=0u;
     for (uint t = first; t < last; ++t) {
         uint count = tileMeta[t];
         largest = max(count, largest);
         total += count;
-        if(pc.u1!=0u && count>pc.u1) {
+        if(lists && count>pc.u1) {
             if(count<=pc.u2) ++nMid;
             else ++nBig;
         }
@@ -806,7 +807,7 @@ void prefix() {
     }
     uint ov = tooLarge | (partial[255] > kMaxEntries ? 2u : 0u);
     uint base=0u,mid=0u;
-    if(pc.u1!=0u) {
+    if(lists) {
         if(nMid>0u) mid=atomicAdd(midCount,nMid);
         if(nBig>0u) base=atomicAdd(largeCount,nBig);
         barrier();
@@ -815,7 +816,7 @@ void prefix() {
         tileMeta[kTilesMetaTotal] = partial[255];
         tileMeta[kTilesMetaOverflow] |= ov;
         tileMeta[kJobs]=0u; tileMeta[kJobs+1]=1u; tileMeta[kJobs+2]=1u;
-        if(pc.u1!=0u) {
+        if(lists) {
             if(pc.u2!=0u) {
                 tileMeta[kMidArgs]=ov==0u?midCount:0u;
                 tileMeta[kMidArgs+1u]=1u;tileMeta[kMidArgs+2u]=1u;
@@ -834,7 +835,7 @@ void prefix() {
         }
         // The dispatch barrier ends all indirect sort reads before the
         // forward pass repurposes this list for the backward chunks.
-        if(pc.u1!=0u && tileMeta[t]>pc.u1) {
+        if(lists && tileMeta[t]>pc.u1) {
             if(tileMeta[t]<=pc.u2) tileMeta[kMidBase+mid++]=t;
             else tileMeta[kJobBase+base++]=t;
         }
@@ -997,13 +998,14 @@ shared uint rankBins[1024], rankGroups[32], rankOverflow;
 shared uint depthLow,depthHigh;
 #endif
 #if !defined(K_SORT_COOP) && !defined(K_SORT_REG)
-// 129..256 entries: one key per lane. Ping-pong the existing shared
+// Up to 256 entries: one key per lane. Ping-pong the existing shared
 // array so each cross-subgroup compare needs only one workgroup barrier.
 // The final five comparisons of each merge are register-only.
 void merge256(uint tile,uint off,uint count,uint tid) {
     uint v=shuffle_sort(tid<count?tileEntries[off+tid]:0xffffffffu,tid);
     uint page=0u;
     for(uint size=64u;size<=256u;size<<=1u) {
+        if(count<=size/2u)break; // uniform, first sorted prefix already ascending
         for(uint stride=size>>1u;stride>=32u;stride>>=1u) {
             s_keys[page+tid]=v;
             barrier();
@@ -1085,7 +1087,7 @@ bool rank_sort(uint tile,uint off,uint count,uint tid) {
 #endif
 void sort_tiles() {
 #ifdef K_SORT_MID
-    // Prefix emits exactly 129..256 here. No histogram or dense fallback
+    // Prefix emits only nonempty lists up to 256. No histogram or dense fallback
     // in this entry point. Each group needs just two 256-key pages.
     uint t=tileMeta[kMidBase+gl_WorkGroupID.x];
     merge256(t,tileMeta[kMaxTiles+t],tileMeta[t],gl_SubgroupID*32u+gl_SubgroupInvocationID);

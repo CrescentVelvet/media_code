@@ -970,14 +970,14 @@ public:
                 const bool wave=width<=wave_until_ && block_backward_;
                 const auto compact=wave && (!joint_ || width<joint_)?0u:light_;
                 pc = Push{}; pc.u0 = num_tiles; pc.u1=compact;
-                // At 168 the joint kernel sorts <=128. Split 129..256 from
-                // the histogram path with the same compact lists as 336.
+                // With no joint kernel the threshold is zero: put all
+                // nonempty lists <=256 into the small shared-memory sort.
                 const bool splitSort=step.high || (mid_bins_ && width==168u);
-                if(splitSort && high_sort_==3u && compact) pc.u2=256u;
+                if(splitSort && high_sort_==3u) pc.u2=256u;
                 stage(P_PREFIX, 1u, 1u, 1u, pc);
                 pc = Push{}; pc.u0 = n_gauss; pc.u1 = tiles_x; pc.u2 = tiles_y; pc.f0 = depth_unit;
                 stage(P_BIN_FILL, groups_g, 1u, 1u, pc);
-                pc = Push{}; pc.u0 = num_tiles; pc.u1 = tiles_x; pc.u2=splitSort && high_sort_ ? high_sort_ : order_; pc.u3=compact; stage(order_?P_COOP:reg_?P_REG:rank_sort_?P_RANK:stream_flags_ & 512u ? P_WARP:P_SORT, num_tiles, 1u, 1u, pc);
+                pc = Push{}; pc.u0 = num_tiles; pc.u1 = tiles_x; pc.u2=splitSort && high_sort_ ? high_sort_ : order_; pc.u3=(width==168u && mid_bins_)?1u:compact; stage(order_?P_COOP:reg_?P_REG:rank_sort_?P_RANK:stream_flags_ & 512u ? P_WARP:P_SORT, num_tiles, 1u, 1u, pc);
                 pc = Push{}; pc.u0 = width; pc.u1 = width; pc.u2 = tiles_x; pc.u3 = tiles_y;
                 if(compact)pc.u3=compact;
                 const auto front=wave?(compact?P_JOINT:P_WAVE):compact?(mask_last_?P_MASK_LAST:P_LIGHT):duo_?P_DUO:lean_==3u?((cache_mode_&1u)?P_FCM:P_FM):
