@@ -51,9 +51,10 @@ function display(){
      }
      body.append(tr);
    }
-   img.src=c+'/'+(k==='GT'?'gt_':k+'/view_')+(40+frame)+'.png';img.alt=names[k];
+   img.src=c+'/'+(k==='GT'?(cur.reference||'gt_'+(40+frame)+'.png'):k+'/'+(cur.image||'view_'+(40+frame)+'.png'));
+   img.alt=names[k];
    const face=node('div'),zoom=img.cloneNode();face.className='face';face.style.aspectRatio=w+'/'+h;
-   Object.assign(zoom.style,{width:33600/w+'%',left:-100*x/w+'%',top:-100*y/h+'%'});
+   Object.assign(zoom.style,{width:100*(cur.side||336)/w+'%',left:-100*x/w+'%',top:-100*y/h+'%'});
    face.append(zoom);fig.append(cap,img,face);main.append(fig);
  }
 }
@@ -78,7 +79,7 @@ def main():
     render(root, groups, names, boxes, 'balanced.csv')
 
 
-def render(root, groups, names, boxes, summary):
+def render(root, groups, names, boxes, summary, title=None):
     with (root/summary).open(encoding='utf8') as f:
         rows = list(csv.DictReader(f))
     data = {}
@@ -96,8 +97,15 @@ def render(root, groups, names, boxes, summary):
                 assert (root/c/k/f'view_{j}.png').exists() and (root/c/f'gt_{j}.png').exists()
                 frame[k] = [m['full'], m['face']]
         data[c] = dict(frames=frames, runs=runs)
-    html = PAGE.replace('DATA', json.dumps(data)).replace('GROUPS', json.dumps(groups))
-    (root/'compare.html').write_text(html.replace('NAMES', json.dumps(names)), encoding='utf8')
+    render_page(root/'compare.html', groups, names, data, title)
+
+
+def render_page(path, groups, names, data, title=None):
+    html = PAGE
+    if title:
+        html = html.replace('均衡档对照', title).replace('均衡档 · 速度与人脸细节', title)
+    html = html.replace('DATA', json.dumps(data)).replace('GROUPS', json.dumps(groups))
+    path.write_text(html.replace('NAMES', json.dumps(names)), encoding='utf8')
 
 
 if __name__ == '__main__':
