@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'balanced9050'))
 from collect_balanced import collect, read
 
 
-def audit(root, score):
+def audit(root, score, back=None):
     row = collect(root, score)
     folder = root / row['case'] / row['run']
     flags = set(row['recipe'].split('_'))
@@ -18,11 +18,12 @@ def audit(root, score):
     trace = 'TRACE' in flags
     high = t['vkPhases'][2]
     expected = {320: [134, 115, 71], 900: [450, 270, 180]}[row['steps']]
-    back = 5
-    if 'GPU13' in flags:
-        back = 9
-    elif 'GPU11' in flags:
-        back = 8 if 'IDSONLY' in flags else 7
+    if back is None:
+        back = 5
+        if 'GPU13' in flags:
+            back = 9
+        elif 'GPU11' in flags:
+            back = 8 if 'IDSONLY' in flags else 7
     if not (row['cap'] == 120000 and row['pipelineHit'] and row['prepPoseMs']
             and t['pairViews'] and t['shDegree'] == 3 and t['densityControl']
             and t['gpuHighBackward'] == back and t['gpuHighSort'] == (3 if 'GPU10' in flags else 1)
@@ -60,13 +61,21 @@ def main():
     parser.add_argument('--compare', action='store_true', help='Build the local comparison for the full run set')
     args = parser.parse_args()
     root = args.root
+    rows, views = read_runs(root)
+    write(root/'hdstage.csv', rows)
+    write(root/'views.csv', views)
+    if args.compare:
+        comparison(root)
+
+
+def read_runs(root, auditor=audit):
     expected = {(f.parents[1].name, f.parent.name) for f in root.glob('*/*/ok')}
 
     def key(x):
         return x['case'], x['run']
 
     with (root/'summary.csv').open(encoding='utf8') as f:
-        rows = [audit(root, x) for x in csv.DictReader(f) if key(x) in expected]
+        rows = [auditor(root, x) for x in csv.DictReader(f) if key(x) in expected]
     with (root/'per_view.csv').open(encoding='utf8') as f:
         views = [x for x in csv.DictReader(f) if key(x) in expected]
     if not rows or expected != set(map(key, rows)) or len(rows) != len(expected):
@@ -87,10 +96,7 @@ def main():
                                 if group[0][k] != '' else '-' for k in (
                                     'firstMs', 'fromRawMs', 'gpuMs', 'ms336', 'full', 'face',
                                     'sortMs', 'backwardMs', 'reduceAndUpdateMs')))
-    write(root/'hdstage.csv', rows)
-    write(root/'views.csv', views)
-    if args.compare:
-        comparison(root)
+    return rows, views
 
 
 def comparison(root):
