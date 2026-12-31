@@ -2292,7 +2292,14 @@ void Execute(void *,void *ptr) {
     const bool keyframes=j.name.find("_KF2")!=std::string::npos;
     const auto trainIds=TrainingViews(views,keyframes);
     const int trainN=int(trainIds.size());
-    const int pairSteps=ParsePairSteps(j.name);
+    const int requestedPairs=ParsePairSteps(j.name);
+    const bool autoPairs=j.name.find("_AUTOPAIR")!=std::string::npos;
+    if(autoPairs && (!keyframes || !late || requestedPairs!=900 || n!=40))
+        return fail("AUTOPAIR requires 40 posed views and the 900-step KF2 preset");
+    // Match visits per retained camera, not seconds. Round to full groups
+    // of 20 so the density and prune clocks keep their original proportions.
+    const int pairSteps=autoPairs?20*((requestedPairs*trainN+10*n)/(20*n)):requestedPairs;
+    int trainEnd=pairSteps;
     const float rate=j.name.find("_BOOST")!=std::string::npos ? 3.f :
                      j.name.find("_RAPID")!=std::string::npos ? 2.f : 1.f;
     auto decayAt=[&](int k){return rate*(1.f-.85f*float(k+1)/std::max(1,pairSteps));};
@@ -2421,7 +2428,7 @@ void Execute(void *,void *ptr) {
     if(keyframes && (adaptiveViews || adaptiveScale || !gpuDensity || !imQuality || solo ||
                      timed || phased || crop || pairSteps<8*n || largePool))
         return fail("KF2 requires fixed paired balanced training");
-    const bool feedback=adaptiveViews || adaptiveScale;
+    const bool feedback=adaptiveViews || adaptiveScale || autoPairs;
     if(adaptiveScale && (quarterPct!=50 || halfEndPct!=80 || rf || wash || pairSteps<12*n))
         return fail("ASCALE needs the default LATE schedule and at least 12 steps per camera");
     if(feedback && (!gpuDensity || solo || timed || !late || phased || crop || !imQuality || pairSteps<8*n))
@@ -2435,6 +2442,36 @@ void Execute(void *,void *ptr) {
             if(!solo) lastVisit[plan[k].ib]=k;
         }
     }
+    // The full-resolution tail can end early after the last density reset.
+    // Always leave a complete final sweep for per-camera scores and EMA.
+    std::vector<double> prevDb, tailGains;
+    auto checkTail=[&](int sn) {
+        return autoPairs && trainEnd==pairSteps && sn>lowSteps &&
+            (sn-lowSteps)%trainN==0 && sn+trainN<pairSteps;
+    };
+    auto adaptTail=[&](int sn) {
+        std::vector<double> db, diff;
+        for(int id:trainIds) {
+            const auto& v=progress.level[id];
+            if(v.visits<1)return;
+            if(!prevDb.empty())diff.push_back(v.db-prevDb[db.size()]);
+            db.push_back(v.db);
+        }
+        prevDb.swap(db);
+        if(diff.empty())return;
+        std::sort(diff.begin(),diff.end());
+        tailGains.push_back(diff[diff.size()*3/5]);
+        if(tailGains.size()<2 || tailGains.back()>.16 || tailGains.back()<-.05 ||
+           tailGains[tailGains.size()-2]>.32 || sn<=densifyEnd ||
+           sn<structureDelay+4*structureInterval || sn<3*pruneInterval)return;
+        // Never skip an intermediate density event. Protect all final scores
+        // even for odd sets whose last pair crosses a shuffle boundary.
+        std::vector<int> last(n,-1);
+        for(int k=sn;k<sn+trainN;k++)last[plan[k].ia]=last[plan[k].ib]=k;
+        for(int id:trainIds)if(last[id]<sn || lastVisit[id]<sn)return;
+        trainEnd=sn+trainN;
+        lastVisit.swap(last);
+    };
     auto densifyAt=[&](int stepNo) {
         return !fixedPool && stepNo>=densifyStart && stepNo<=densifyEnd && ((stepNo-densifyStart)%densifyInterval==0);
     };
@@ -2857,7 +2894,7 @@ void Execute(void *,void *ptr) {
     double peakSubmitMs=0;
     int peakSubmitStep=0,peakSubmitPairs=0;
     std::vector<IgsGaussGpu> inG,outG;
-    while (step<pairSteps) {
+    while (step<trainEnd) {
         if (cancelled.load()) return fail("已取消");
         bool resume=residentVk && vkTrainer && vkTrainer->ResidentCount()!=0;
         int liveNow=resume?int(vkTrainer->ResidentCount()):int(model.gs.size());
@@ -2869,10 +2906,10 @@ void Execute(void *,void *ptr) {
                 const double remain=stopMs-(MonoNowMs()-budgetStart);
                 limit=std::clamp(int(remain/std::max(50.,lastPairMs*1.4)),1,segmentLimit);
             }
-            for (; segEnd<pairSteps; ++segEnd) {
+            for (; segEnd<trainEnd; ++segEnd) {
                 int sn=segEnd+1;
                 if (segEnd-step+1>=limit || densifyAt(sn) || structureAt(sn) || pruneAt(sn) || resetAt(sn) ||
-                    sn==quarterSteps || sn==lowSteps || sn==pairSteps || restartAt(sn) || checkGain(sn)) break;
+                    sn==quarterSteps || sn==lowSteps || sn==trainEnd || restartAt(sn) || checkGain(sn) || checkTail(sn)) break;
             }
             double tPack=MonoNowMs();
             if (!resume) {
@@ -2916,6 +2953,11 @@ void Execute(void *,void *ptr) {
                 }
                 d.solo=solo;
                 d.decay=decayAt(k);
+                if(trainEnd<pairSteps) {
+                    const int start=trainEnd-trainN;
+                    const float u=float(k+1-start)/trainN;
+                    d.decay=(1.f-u)*decayAt(start-1)+u*decayAt(pairSteps-1);
+                }
                 seg.push_back(d);
             }
             IgsVkTrainer::Timings tm;
@@ -3007,11 +3049,13 @@ void Execute(void *,void *ptr) {
                     if (high) { if (firstFullMse==0) firstFullMse=pairMse; lastFullMse=pairMse; }
                 }
                 int sn=segEnd+1;
+                if(checkTail(sn))adaptTail(sn);
                 if(checkGain(sn) && progress.plateau(sn,pairSteps,relativeScale)) {
                     lowSteps=fineStart=sn;
                 }
                 bool d=densifyAt(sn), s=structureAt(sn), p=pruneAt(sn), r=resetAt(sn);
-                const bool finish=timed && MonoNowMs()-budgetStart>=stopMs;
+                const bool finish=(timed && MonoNowMs()-budgetStart>=stopMs) ||
+                                  (trainEnd<pairSteps && sn==trainEnd);
                 if (finish) { d=s=r=false; p=!fixedPool; }
                 const bool restart=!finish && restartAt(sn);
                 const bool event=d || p || r || s || restart;
@@ -3508,8 +3552,10 @@ void Execute(void *,void *ptr) {
      <<",\"imPsnr\":"<<(imScored?std::to_string(imPsnr/imScored):"null")
      <<",\"imSsim\":"<<(imScored?std::to_string(imSsim/imScored):"null")
      <<",\"activeOnly\":"<<(live?"true":"false")<<",\"cutTraining\":"<<(cut?"true":"false")
-     <<",\"requestedSteps\":"<<pairSteps<<",\"stopMs\":"<<(timed?stopMs:0.)
-     <<",\"earlyStop\":"<<(step<pairSteps?"true":"false")
+     <<",\"requestedSteps\":"<<requestedPairs<<",\"plannedSteps\":"<<pairSteps
+     <<",\"tailChecks\":"<<tailGains.size()<<",\"tailGainDb\":"<<(tailGains.empty()?0.:tailGains.back())
+     <<",\"stopMs\":"<<(timed?stopMs:0.)
+     <<",\"earlyStop\":"<<(step<requestedPairs?"true":"false")
      <<",\"peakLive\":"<<peakLive<<",\"fullCapacitySteps\":"<<fullCapacitySteps
      <<",\"densityMode\":"<<model.densityMode<<",\"densityAdded\":"<<model.densityAdded
      <<",\"densityReplaced\":"<<model.densityReplaced<<",\"vkSteps\":"<<vkSteps

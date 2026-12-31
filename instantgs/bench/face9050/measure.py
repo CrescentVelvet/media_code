@@ -48,6 +48,8 @@ def main():
     p.add_argument('root', type=Path)
     p.add_argument('--mixed', action='store_true',
                    help='Also accept explicit SH1/SH2 and budget-limited Studio presets')
+    p.add_argument('--adaptive-pairs', action='store_true',
+                   help='Allow a complete bounded KF2 training run with an adaptive budget')
     p.add_argument('--cached-gsplat', action='store_true')
     p.add_argument('--force', action='store_true')
     args = p.parse_args()
@@ -88,10 +90,26 @@ def main():
                             raise ValueError(f'Invalid higher SH padding: {folder}')
                 if timed and (t['requestedSteps'] != 480 or t['steps'] > 480 or t['stopMs'] != 8800):
                     raise ValueError('Unexpected time budget')
+                adaptive = args.adaptive_pairs and '_AUTOPAIR' in r['recipe']
+                if adaptive and not (t['requestedSteps'] == 900 and t['trainViews'] == t['imScored']
+                        and 30 <= t['trainViews'] <= 40 and t['plannedSteps'] <= 900
+                        and t['lowSteps']+t['trainViews'] <= t['steps'] <= t['plannedSteps']
+                        and t['earlyStop'] == (t['steps'] < 900)):
+                    raise ValueError(f'Unexpected KF2 schedule: {folder}')
+                if adaptive:
+                    # Some split, prune and reset ticks coincide. Rebuild the
+                    # union of the clocks instead of assuming 26 dispatches.
+                    cap = t['plannedSteps']
+                    ticks = set(range(cap//10,3*cap//4+1,cap//25))
+                    ticks.update(range(cap//5,4*cap//5,cap//5))
+                    ticks.update(range(cap//20+cap//5,cap,cap//5))
+                    ticks.update([cap//4,cap//2,3*cap//4,t['steps']])
+                    if [x['step'] for x in t['vkGrowth']] != sorted(ticks):
+                        raise ValueError(f'Unexpected density clock: {folder}')
                 if not (r['source'] == split['clip'] and r['cameras'] == 40 and (degree == 3 or args.mixed)
                         and t['pairViews'] and t['viewPasses'] == 2*t['steps'] and t['gpuDensity']
-                        and t['densityControl'] and (timed or not t['earlyStop'])
-                        and t['gpuEvents'] == 26 + int(t['earlyStop']) and t['vkTrainComplete']
+                        and t['densityControl'] and (timed or adaptive or not t['earlyStop'])
+                        and t['gpuEvents'] == (len(ticks) if adaptive else 26 + int(timed and t['earlyStop'])) and t['vkTrainComplete']
                         and t['vkSteps'] == t['steps'] and not t['vkTrainFallback'] and not t['vkTrainOverflow']):
                     raise ValueError(folder)
                 check_dump(folder.name, (root/'input.bin').read_bytes(), (folder/'input.bin').read_bytes())
