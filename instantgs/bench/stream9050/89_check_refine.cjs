@@ -52,7 +52,7 @@ async function run(scenario) {
   const quick = new CaptureTraining(store, clip, true, true).schedule
   assert.ok(quick.startsWith('QP240_') && quick.endsWith('_QUICKLIVE_RESV20_VIEWMORE'))
   assert.ok(!quick.includes('_GROW') && !quick.includes('_LIMIT'))
-  for (const tag of ['_SH3', '_GPU80', '_DUO', '_GPUD', '_REBASE', '_INJECT']) assert.ok(quick.includes(tag))
+  for (const tag of ['_SH3', '_GPU80', '_DUO', '_GPUD', '_REBASE', '_INJECT', '_NOVEL']) assert.ok(quick.includes(tag))
   const original = new CaptureTraining(store, clip).schedule
   assert.ok(original.startsWith('QP600_') && original.endsWith('_DEBT14_COVER17'))
   viewer = Object.assign(new Probe(), { store, page: 'viewer', viewReady: true, active: true, scene: {}, ticket: 1 })

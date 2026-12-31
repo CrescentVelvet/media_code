@@ -168,7 +168,7 @@ export class CaptureTraining {
     if (quick) {
       // Fixed 240 steps. The ordinary quick preset's clock includes capture stalls.
       this.schedule = recipe(2, 0).replace('QP900', 'QP240').replace('_GROW', '') +
-        '_ONLINE_REBASE_INJECT_VISIT25_ASYNCSEED_HEAD10_LAST40_CLEANBG_GPU80_QUICKLIVE_RESV20'
+        '_ONLINE_REBASE_INJECT_VISIT25_ASYNCSEED_HEAD10_LAST40_CLEANBG_GPU80_NOVEL_QUICKLIVE_RESV20'
     }
     if (refine) { this.schedule += '_VIEWMORE' }
     this.store = store

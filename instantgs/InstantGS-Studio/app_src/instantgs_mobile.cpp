@@ -3078,7 +3078,8 @@ void Execute(void *,void *ptr) {
                     const auto policy=parallelBuild ? std::launch::async | std::launch::deferred
                                                     : std::launch::deferred;
                     building=std::async(policy,BuildLive,std::move(next),input.rawPaths,
-                                        injectLive,final && dumpPairs,rankLive);
+                                        injectLive,final && dumpPairs,rankLive,
+                                        quickLive && j.name.find("_NOVEL")!=std::string::npos);
                 }
             }
             if(building.valid() && (step>=lowSteps ||

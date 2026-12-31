@@ -15,7 +15,7 @@ static std::string LiveLeaf(const std::string& path) {
     return path.substr(path.find_last_of('/')+1);
 }
 
-static LiveBatch BuildLive(Input next,std::vector<std::string> previous,bool inject,bool dump,bool preRank) {
+static LiveBatch BuildLive(Input next,std::vector<std::string> previous,bool inject,bool dump,bool preRank,bool novel) {
     const double start=MonoNowMs();
     LiveBatch b;
     if(dump)DumpInput(next,next.directory);
@@ -34,17 +34,35 @@ static LiveBatch BuildLive(Input next,std::vector<std::string> previous,bool inj
         if(d>.01f)b.depths.push_back(d);
     }
     if(inject && b.depths.size()>=12) {
-        std::vector<int> fresh;
+        std::vector<int> fresh,known;
         for(int i=0;i<count;++i) {
             const auto leaf=LiveLeaf(next.rawPaths[i]);
             if(std::none_of(previous.begin(),previous.end(),[&](const std::string& p){
                 return LiveLeaf(p)==leaf;
             }))fresh.push_back(i);
+            else if(novel)known.push_back(i);
         }
         b.fresh=fresh.size();
         std::vector<std::vector<Gaussian>> sets(fresh.size());
         TrainFor(int(fresh.size()),[&](int i,int){
             Seed(b.views,b.points,fresh[i],sets[i],true,true,84000.f,true,false,false,false,true);
+            if(!novel)return;
+            // All cameras must be in the new pose solution. Count interior
+            // projections as a coverage proxy, not a test of occlusion.
+            for(auto& g:sets[i]) {
+                int seen=0;
+                for(auto it=known.rbegin();it!=known.rend() && seen<3;++it) {
+                    const auto& v=b.views[*it];
+                    V p=v.camera(g.p);
+                    if(p.z<=.01f)continue;
+                    float x=v.fx*p.x/p.z+v.cx,y=v.fy*p.y/p.z+v.cy;
+                    if(x>=6 && y>=6 && x<W-6 && y<W-6)++seen;
+                }
+                // Prefer newly exposed regions within the existing quota.
+                const float uncovered=1.f-seen/3.f;
+                const float weight=uncovered*(g.alpha>.5f?1.f:.35f);
+                g.score+=.45f*weight;
+            }
         });
         for(auto& group:sets)b.candidates.insert(b.candidates.end(),group.begin(),group.end());
     }
