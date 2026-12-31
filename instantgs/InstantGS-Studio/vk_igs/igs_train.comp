@@ -42,6 +42,9 @@
 #ifdef K_BACKWARD_SELECT
 #define K_BACKWARD_VEC2
 #endif
+#ifdef K_BACKWARD_FOLD
+#define K_BACKWARD_MIRROR
+#endif
 #ifdef K_BACKWARD_NEIGHBOR
 #extension GL_KHR_shader_subgroup_quad : require
 #define K_BACKWARD_MIRROR
@@ -2171,7 +2174,9 @@ void backward() {
             float r = (upper ? r2.y : r2.x) + GRAD_XOR(upper ? r2.x : r2.y, 4u);
 #endif
             r += GRAD_XOR(r, 2u);
+#ifndef K_BACKWARD_FOLD
             r += GRAD_XOR(r, 1u);
+#endif
 // Use a native reduction only for the unpaired ninth field.
 #if defined(K_BACKWARD_LEAN) || defined(K_BACKWARD_ADD) || defined(K_BACKWARD_TAIL) || (defined(K_BACKWARD_HI) && !defined(K_BACKWARD_XOR9))
             float yy=subgroupAdd(gxyyy.y);
@@ -2181,7 +2186,15 @@ void backward() {
             yy += GRAD8(yy);
             yy += GRAD_XOR(yy, 4u);
             yy += GRAD_XOR(yy, 2u);
+#ifdef K_BACKWARD_FOLD
+            // The d=2 exchange duplicated each partial sum. Let logical
+            // lanes 2/3 finish yy while 0/1 finish the eight colour/shape
+            // fields. A single physical distance-16 exchange serves both.
+            r=mix(r,yy,(lane&2u)!=0u);
+            r+=GRAD_XOR(r,1u);
+#else
             yy += GRAD_XOR(yy, 1u);
+#endif
 #endif
 #if defined(K_REPLAY_SUM) || defined(K_REPLAY_STORE)
             sink+=r+yy;
@@ -2207,7 +2220,17 @@ void backward() {
             // One atomic per reduced channel per contributing tile, never
             // per pixel. The projection cleared the visible records.
             uint base=id*9u;
-#if defined(K_BACKWARD_HI)
+#if defined(K_BACKWARD_FOLD)
+            bool owned=uv.z<0.0;
+            uint pos=id+(owned?(entry>>kIdBits)*kMaxGauss:0u);
+            uint dst=pos*9u+(lane==2u?8u:lane>>2u);
+            bool writer=(lane&3u)==0u || lane==2u;
+            if(owned) {
+                ++privateWrites;
+                if(writer)tileGrads[dst]=r;
+                if(lane==1u)gaussSlots[kMaxGauss+pos]=1u;
+            } else if(writer)atomicAdd(tileGrads[dst],r);
+#elif defined(K_BACKWARD_HI)
             // 336 only. The spare lane 1 stores yy beside the 8 reduction
             // leaders. A different lane publishes the private slot, observed
             // only by the next dispatch after the compute barrier.
