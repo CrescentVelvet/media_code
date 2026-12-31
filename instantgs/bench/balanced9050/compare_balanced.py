@@ -75,7 +75,11 @@ def main():
                  A320='并行估姿', D320='延后增点', N2='新版 · 复跑', IN320='已有视频',
                  Y320='限轴 · 高清 64 步', G320='高清 77 步', K360='360 步 · 高清 87 步')
     boxes = json.loads((Path(__file__).resolve().parents[1]/'face9050/face_boxes.json').read_bytes())
-    with (root/'balanced.csv').open() as f:
+    render(root, groups, names, boxes, 'balanced.csv')
+
+
+def render(root, groups, names, boxes, summary):
+    with (root/summary).open(encoding='utf8') as f:
         rows = list(csv.DictReader(f))
     data = {}
     for c, rects in boxes.items():
