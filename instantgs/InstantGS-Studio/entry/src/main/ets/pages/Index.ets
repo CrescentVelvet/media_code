@@ -41,6 +41,7 @@ struct Index {
   @State adaptiveFine: boolean = true
   @State portraitFine: boolean = false
   @State detailFine: boolean = false
+  @State ultraFine: boolean = false
   @State fastPreview: boolean = false
   @State shortBalanced: boolean = false
   @State busy: boolean = false
@@ -524,7 +525,7 @@ struct Index {
           this.step = part
           this.percent = part === 2 ? 99 : part * 20
         }, tapped, this.adaptiveFine, this.portraitFine,
-        this.mode === 0 ? this.fastPreview : this.mode === 2 && this.shortBalanced, this.detailFine)
+        this.mode === 0 ? this.fastPreview : this.mode === 2 && this.shortBalanced, this.detailFine, this.ultraFine)
       this.stopClock()
       this.percent = 100
       if (seq !== this.ticket) { return }
@@ -658,7 +659,8 @@ struct Index {
     const item = this.clips.find((e: StudioItem) => e.id === this.scene.source)
     if (item) {
       this.mode = this.scene.mode
-      this.detailFine = this.scene.recipe?.includes('_HD432') ?? false
+      this.ultraFine = this.scene.recipe?.includes('_HD480') ?? false
+      this.detailFine = this.ultraFine || (this.scene.recipe?.includes('_HD432') ?? false)
       this.portraitFine = this.scene.recipe?.includes('_ROI20') ?? false
       this.fastPreview = this.scene.recipe?.startsWith('QP240_') ?? false
       this.shortBalanced = this.scene.recipe?.startsWith('QP320_') ?? false
@@ -890,13 +892,14 @@ struct Index {
       // Read state inside the builder so all three cards update on a toggle.
       Text('约 ' + String(index === 0 ? (this.fastPreview ? 6 : 10) :
         index === 2 ? (this.shortBalanced ? 8 : 20) :
-        (this.adaptiveFine ? 51 : 47) + (this.portraitFine ? 3 : 0) + (this.detailFine ? 5 : 0)) + ' 秒')
+        (this.adaptiveFine ? 51 : 47) + (this.portraitFine ? 3 : 0) + (this.detailFine ? (this.ultraFine ? 15 : 5) : 0)) + ' 秒')
         .id('estimate' + index).fontSize(16).fontWeight(FontWeight.Medium)
         .fontColor(this.mode === index ? accent : primary).maxLines(1)
       Text(index === 0 ? (this.fastPreview ? '最多 240 步' : '最多 480 步') :
         index === 2 ? (this.shortBalanced ? '320 步' : '900 步') : '1,600 步')
         .fontSize(12).fontColor(secondary).maxLines(1)
-      Text(index === 0 ? '高斯 ≤ 6.4 万点' : index === 2 ? '高斯 ≤ 12 万点' : '高斯 ≤ 16 万点')
+      Text(index === 0 ? '高斯 ≤ 6.4 万点' : index === 2 ? '高斯 ≤ 12 万点' :
+        this.detailFine && this.ultraFine ? '高斯 ≤ 19.2 万点' : '高斯 ≤ 16 万点')
         .fontSize(12).minFontSize(10).maxFontSize(12).fontColor(secondary).maxLines(1)
     }.id('mode' + index).alignItems(HorizontalAlign.Start).layoutWeight(1).height(104)
       .padding(10).borderRadius(16).border({ width: 1, color: this.mode === index ? accent : border })
@@ -955,13 +958,27 @@ struct Index {
             }.width('100%')
             Row({ space: 10 }) {
               Column({ space: 3 }) {
-                Text('高清训练 · 432²').fontSize(15).fontWeight(FontWeight.Medium).fontColor(primary)
-                Text('从原始画面提取细节，约多用 5 秒。拍人像建议同时开启人像优化')
+                Text(this.ultraFine && this.detailFine ? '高清训练 · 480²' : '高清训练 · 432²').fontSize(15).fontWeight(FontWeight.Medium).fontColor(primary)
+                Text('使用原始画面。缺少原图时用 336²。拍人像建议开启人像优化')
                   .fontSize(12).fontColor(secondary)
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
               Toggle({ type: ToggleType.Switch, isOn: this.detailFine }).id('detailFine')
-                .selectedColor('#33B48B').onChange((on: boolean) => { this.detailFine = on })
+                .selectedColor('#33B48B').onChange((on: boolean) => {
+                  this.detailFine = on
+                  if (!on) { this.ultraFine = false }
+                })
             }.width('100%')
+            if (this.detailFine) {
+              Row({ space: 10 }) {
+                Column({ space: 3 }) {
+                  Text('增强细节 · 480²').fontSize(15).fontWeight(FontWeight.Medium).fontColor(primary)
+                  Text('高斯上限增至 19.2 万点，比 432² 约多用 10 秒')
+                    .fontSize(12).fontColor(secondary)
+                }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+                Toggle({ type: ToggleType.Switch, isOn: this.ultraFine }).id('ultraFine')
+                  .selectedColor('#33B48B').onChange((on: boolean) => { this.ultraFine = on })
+              }.width('100%')
+            }
             Row({ space: 10 }) {
               Column({ space: 3 }) {
                 Text('人像优化').fontSize(15).fontWeight(FontWeight.Medium).fontColor(primary)
