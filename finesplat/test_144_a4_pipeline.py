@@ -109,6 +109,47 @@ def check_average_camera():
             raise AssertionError("invalid average camera accepted")
 
 
+def check_continuation(root, model, cfg, batch):
+    core = m144.a4
+    device = torch.device("cpu")
+    cfg.training.use_amp = False
+    base = model.state_dict()
+    def fresh():
+        net, _ = core.build_model_from_state(type(model), cfg, base, device)
+        return net, core.make_optimizer(net), core.make_trainable_ema(net)
+
+    def step(state, index, **kw):
+        m144._seed_probe(index, 0)
+        return m144.train_one_step(*state, batch, index, 60000,
+                                   {"coefficients": {"input_distance": 1000}}, cfg, 1, **kw)
+
+    live = fresh()
+    step(live, 1)
+    net, opt, ema = live
+    m144.save_checkpoint(root, 1, base, net, ema, opt, {}, {}, {}, {}, {})
+    start = m144._continuation_start(*live, batch)
+    assert start["steps"] == [1] and start["step_count"] == len(ema)
+    online, replica, control = {}, {}, {}
+    step(live, 2, probe_grads=online)
+    restored = fresh()
+    loaded, _ = m144.load_resume(root, restored[0], restored[2], restored[1], {}, device)
+    assert loaded == 1 and start == m144._continuation_start(*restored, batch)
+    step(restored, 2, probe_grads=control, backward_only=True)
+    assert start == m144._continuation_start(*restored, batch)
+    step(restored, 2, probe_grads=replica)
+    assert m144._continuation_start(*live, batch) == m144._continuation_start(*restored, batch)
+    assert m144._grad_difference(online, replica)["changed"] == 0
+    assert m144._grad_difference(control, replica)["max_abs"] == 0
+    m144.load_resume(root, restored[0], restored[2], restored[1], {}, device)
+    replay = m144._replay_adam(*restored, online, opt.param_groups[0]["lr"])
+    assert replay == {"param": m144._all_param_hash(net), "ema": core.state_sha256(ema),
+                      "adam": m144._opt_state_hash(opt)}
+    name = next(iter(replica))
+    replica[name].view(-1)[0] += 1
+    diff = m144._grad_difference(online, replica)
+    assert diff["changed"] == 1 and diff["worst"] == name
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="a4_unit_") as td:
         root = Path(td)
@@ -193,7 +234,7 @@ def main():
         # 非目标源的输入距离项必须对 g.xyz 有梯度
         s = dataset.load_descriptor(dataset.fixed_descriptor("gobjaverse", seed=888), eval_mode=True)
         b = m144.collate_a4(s)
-        model = kc._make_class(str(REPO))(OmegaConf.create({
+        model_cfg = OmegaConf.create({
             "model": {"class_name": "x", "dim1": 32, "dim2": 64, "dim3": 128,
                       "num_register_tokens": 1, "head_dim": 16, "inter_multi": 2, "qk_norm": True,
                       "stage1_nlayer": 1, "stage2_nlayer": 2, "stage3_nlayer": 2, "group_size": 2,
@@ -206,7 +247,8 @@ def main():
             "training": {"num_views": [10], "target_views": [2], "batch_size_per_gpu": [1],
                          "l2_loss_weight": 0, "lpips_loss_weight": 0, "perceptual_loss_weight": 0,
                          "trans_loss_weight": 0, "rot_loss_weight": 0, "intrinsics_loss_weight": 0,
-                         "depth_loss_weight": 1000, "grad_clip_norm": 1.0}}))
+                         "depth_loss_weight": 1000, "grad_clip_norm": 1.0}})
+        model = kc._make_class(str(REPO))(model_cfg)
         model.eval()
         inp = {"image": b["input_image"], "fxfycxcy": b["input_fxfycxcy"], "c2w": b["input_c2w"]}
         tgt = {"fxfycxcy": b["target_fxfycxcy"], "c2w": b["target_c2w"]}
@@ -244,7 +286,8 @@ def main():
         finally:
             a4.rasterize_depth_or_z = orig_raster
 
-        print("✅ CPU A4 五源数据/采样/输入距离反传逻辑测试通过")
+        check_continuation(root, model, model_cfg, b)
+        print("✅ CPU A4 五源数据/采样/输入距离反传、独立续跑及重复反向检查通过")
     return 0
 
 

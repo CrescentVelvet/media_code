@@ -1500,7 +1500,9 @@ def load_resume(out: Path, model, ema: dict, optimizer, spec: dict,
     with torch.no_grad():
         for k in ema:
             ema[k].copy_(state["ema"][k].to(device))
-    optimizer.load_state_dict(a4.optimizer_state_to_device(state["opt"], device))
+    # AdamW puts moments with their parameters, but keeps non-capturable
+    # step counters on CPU. Let PyTorch restore its own per-field placement.
+    optimizer.load_state_dict(state["opt"])
     rng = state.get("rng") or {}
     try:
         if "torch" in rng:
@@ -1525,11 +1527,13 @@ def source_counts_tensor(batch: dict, device: torch.device) -> torch.Tensor:
 
 
 def train_one_step(model, opt, ema: dict, batch: dict, step: int, schedule_steps: int,
-                   calibration: dict, cfg, world: int, capture_update: bool = False) -> dict:
+                   calibration: dict, cfg, world: int, capture_update: bool = False,
+                   *, probe_grads=None, backward_only=False) -> dict:
     t0 = time.monotonic()
     factor = a4.lr_factor(step, schedule_steps)
     lr = a4.LR_PEAK_DEFAULT * factor
-    _set_lrs(opt, lr)
+    if not backward_only:
+        _set_lrs(opt, lr)
     opt.zero_grad(set_to_none=True)
     before = {n: p.detach().clone() for n, p in a4.trainable_named_params(model).items()} if capture_update else None
     amp = _amp_enabled(cfg)
@@ -1551,8 +1555,13 @@ def train_one_step(model, opt, ema: dict, batch: dict, step: int, schedule_steps
     params = list(a4.trainable_named_params(model).values())
     clip = float(torch.nn.utils.clip_grad_norm_(params, float(cfg.training.get("grad_clip_norm", 1.0)),
                                                 error_if_nonfinite=True))
-    opt.step()
-    a4.update_ema(ema, model, a4.EMA_DECAY_DEFAULT)
+    if probe_grads is not None:
+        # Post-allreduce, post-clip: exactly what AdamW receives.
+        probe_grads.update({k: p.grad.detach().to("cpu", copy=True)
+                            for k, p in a4.trainable_named_params(model).items()})
+    if not backward_only:
+        opt.step()
+        a4.update_ema(ema, model, a4.EMA_DECAY_DEFAULT)
     upd = _update_stats(before, model) if before is not None else None
     opt.zero_grad(set_to_none=True)
     dt = time.monotonic() - t0
@@ -1580,6 +1589,60 @@ def _opt_state_hash(opt: torch.optim.Optimizer) -> str:
                 else:
                     flat[f"g{gi}.p{pi}.{k}"] = torch.tensor(float(v))
     return a4.state_sha256(flat)
+
+
+def _continuation_start(model, opt, ema, batch):
+    steps = [s["step"] for s in opt.state.values()]
+    return {
+        "parameters": _all_param_hash(model), "ema": a4.state_sha256(ema),
+        "adam": _opt_state_hash(opt), "lrs": [float(g["lr"]) for g in opt.param_groups],
+        "step_count": len(steps), "steps": sorted({int(x) for x in steps}),
+        "step_devices": sorted({x.device.type for x in steps}),
+        "batch": a4.state_sha256({k: v for k, v in batch.items() if torch.is_tensor(v)}),
+    }
+
+
+def _seed_probe(step, rank):
+    seed = step * 1000 + rank
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    random.seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+
+
+def _grad_difference(ref, actual):
+    if ref.keys() != actual.keys():
+        fail("续跑梯度参数集合不同")
+    worst, max_abs, err2, ref2, changed = None, 0.0, 0.0, 0.0, 0
+    for k, r in ref.items():
+        if actual[k].shape != r.shape or actual[k].dtype != r.dtype:
+            fail(f"续跑梯度形状或 dtype 变化 {k}")
+        delta = (actual[k] - r).float()
+        peak = float(delta.abs().max())
+        if not math.isfinite(peak):
+            fail(f"续跑梯度差非有限 {k}")
+        if peak > max_abs:
+            worst, max_abs = k, peak
+        changed += int(torch.count_nonzero(delta))
+        err2 += float(delta.square().sum(dtype=torch.float64))
+        ref2 += float(r.float().square().sum(dtype=torch.float64))
+    return dict(max_abs=max_abs, worst=worst, changed=changed,
+                relative_l2=math.sqrt(err2 / max(ref2, 1e-30)))
+
+
+def _replay_adam(model, opt, ema, gradients, lr):
+    """Diagnostic only: isolate AdamW and EMA from the independent backward."""
+    named = a4.trainable_named_params(model)
+    if named.keys() != gradients.keys():
+        fail("AdamW 对照梯度键不匹配")
+    _set_lrs(opt, lr)
+    for k, p in named.items():
+        p.grad = gradients[k].to(p.device, copy=True)
+    opt.step()
+    a4.update_ema(ema, model, a4.EMA_DECAY_DEFAULT)
+    opt.zero_grad(set_to_none=True)
+    return {"param": _all_param_hash(model), "ema": a4.state_sha256(ema), "adam": _opt_state_hash(opt)}
 
 
 def _gather_check_summary(model, base_state, common, dataset, ref_payload, fixed_batch, rank, world,
@@ -1845,18 +1908,20 @@ def run_train_loop(model, dataset: A4WindowDataset, cfg, manifest: dict, manifes
         probe_sample = dataset.load_descriptor(local_desc, load_target_images=False, eval_mode=False)
         probe_batch = collate_a4(probe_sample)
         probe_batch = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in probe_batch.items()}
-        torch.manual_seed(201 * 1000 + rank)
-        np.random.seed(201 * 1000 + rank)
-        random.seed(201 * 1000 + rank)
-        if torch.cuda.is_available():
-            torch.cuda.manual_seed(201 * 1000 + rank)
-        probe = train_one_step(model, opt, ema, probe_batch, 201, schedule_steps, calibration, cfg, world, capture_update=True)
+        starts = _gather_obj(_continuation_start(model, opt, ema, probe_batch))
+        grads = {} if rank == 0 else None
+        _seed_probe(201, rank)
+        probe = train_one_step(model, opt, ema, probe_batch, 201, schedule_steps, calibration, cfg, world,
+                               capture_update=True, probe_grads=grads)
+        losses = _gather_obj({"loss": probe["loss"], "raw": probe["raw"]})
         hashes = _gather_obj(_all_param_hash(model))
         ema_hashes = _gather_obj(a4.state_sha256({k: v.detach().cpu() for k, v in ema.items()}))
         opt_hash = _opt_state_hash(opt)
         if rank == 0:
+            a4.atomic_save(grads, out / "continuation_gradients.pt")
             a4.write_json(out / "continuation_expectation.json", {
                 "format": "E6-2-A4-continuation-v1", "from_step": 200, "to_step": 201,
+                "starts": starts, "losses": losses, "gradient_hash": a4.state_sha256(grads),
                 "world": world, "descriptors": descs, "lr": probe["lr"],
                 "param_hash": hashes[0] if hashes else _all_param_hash(model),
                 "param_hashes_ranks": hashes, "ema_hash_ranks": ema_hashes,
@@ -2006,24 +2071,63 @@ def verify_cmd(repo: Path, init_path: Path, cfg_path: Path, manifest_path: Path,
             pb = collate_a4(ps)
             pb = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in pb.items()}
             to_step = int(exp["to_step"])
-            torch.manual_seed(to_step * 1000 + rank)
-            np.random.seed(to_step * 1000 + rank)
-            random.seed(to_step * 1000 + rank)
-            if torch.cuda.is_available():
-                torch.cuda.manual_seed(to_step * 1000 + rank)
-            pr = train_one_step(live, opt, ema, pb, to_step, schedule_steps, calibration, cfg, world, capture_update=True)
+            starts = _gather_obj(_continuation_start(live, opt, ema, pb))
+            diagnostic = {"online_start": exp["starts"], "restored_start": starts,
+                          "online_losses": exp["losses"], "step": to_step}
+            diag_path = out / "continuation_diagnostics.json"
+            if rank == 0:
+                a4.write_json(diag_path, diagnostic)
+            if dist.is_initialized():
+                dist.barrier()
+            if starts != exp["starts"] or any(
+                    s["steps"] != [step] or s["step_count"] != len(ema) for s in starts):
+                fail("续跑更新前状态或输入不一致，见 continuation_diagnostics.json")
+            # Independent repeat on the same weights. It never advances AdamW or EMA.
+            repeat_grads, actual_grads = ({}, {}) if rank == 0 else (None, None)
+            _seed_probe(to_step, rank)
+            repeat = train_one_step(live, opt, ema, pb, to_step, schedule_steps, calibration, cfg, world,
+                                    probe_grads=repeat_grads, backward_only=True)
+            _seed_probe(to_step, rank)
+            pr = train_one_step(live, opt, ema, pb, to_step, schedule_steps, calibration, cfg, world,
+                                capture_update=True, probe_grads=actual_grads)
+            diagnostic["repeat_losses"] = _gather_obj({"loss": repeat["loss"], "raw": repeat["raw"]})
+            diagnostic["restored_losses"] = _gather_obj({"loss": pr["loss"], "raw": pr["raw"]})
             ph = _all_param_hash(live)
             eh = a4.state_sha256({k: v.detach().cpu() for k, v in ema.items()})
             oh = _opt_state_hash(opt)
             ph_all = _gather_obj(ph)
             eh_all = _gather_obj(eh)
+            oh_all = _gather_obj(oh)
+            mismatch = (ph_all != exp["param_hashes_ranks"] or eh_all != exp["ema_hash_ranks"]
+                        or any(h != exp["param_hash"] for h in ph_all)
+                        or any(h != exp["opt_state_hash"] for h in oh_all) or pr["lr"] != exp["lr"])
             fr = a4.verify_frozen_state(live, base_state, common["initial_buffers"])
+            if rank == 0:
+                online = torch.load(out / "continuation_gradients.pt", weights_only=True, map_location="cpu")
+                if a4.state_sha256(online) != exp["gradient_hash"]:
+                    fail("续跑参照梯度文件散列不匹配")
+                diagnostic.update(online_vs_restored=_grad_difference(online, actual_grads),
+                                  online_vs_repeat=_grad_difference(online, repeat_grads),
+                                  repeat_vs_restored=_grad_difference(repeat_grads, actual_grads),
+                                  params=ph_all, ema=eh_all, adam=oh_all, frozen=fr)
+                a4.write_json(diag_path, diagnostic)
+                if mismatch:
+                    # Preserve the failed verdict. Only use the reloaded object
+                    # for this final control, never for a passing report or save.
+                    load_resume(out, live, ema, opt, spec, device)
+                    replay = _replay_adam(live, opt, ema, online, exp["lr"])
+                    diagnostic["fixed_gradient_replay"] = replay
+                    diagnostic["fixed_gradient_matches_online"] = replay == {
+                        "param": exp["param_hash"], "ema": exp["ema_hash_ranks"][0], "adam": exp["opt_state_hash"]}
+                    a4.write_json(diag_path, diagnostic)
+                del online, repeat_grads, actual_grads
+            if dist.is_initialized():
+                dist.barrier()
             if not fr["ok"] or fr["frozen_param_sha256"] != report["raw_a4_frozen"]["frozen_param_sha256"]:
                 fail(f"续跑后冻结验收失败: {fr['mismatches'][:2]}")
             if any(h != ph_all[0] for h in ph_all) or any(h != eh_all[0] for h in eh_all):
                 fail("续跑后多卡权重/EMA 不一致")
-            if (ph_all != exp["param_hashes_ranks"] or eh_all != exp["ema_hash_ranks"]
-                    or ph != exp["param_hash"] or oh != exp["opt_state_hash"] or pr["lr"] != exp["lr"]):
+            if mismatch:
                 fail(f"200→201 续跑不一致: param={ph} exp={exp['param_hash']} ema={eh} exp={exp['ema_hash_ranks'][rank]} "
                      f"opt={oh} exp={exp['opt_state_hash']} lr={pr['lr']} exp={exp['lr']}")
             report["continuation_200_to_201"] = {
