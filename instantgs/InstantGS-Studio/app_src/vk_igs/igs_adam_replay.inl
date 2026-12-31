@@ -27,6 +27,7 @@ bool ReplayAdam(const StepDesc& step,Push a,Push b,std::string& err) {
     const Test tests[]={
         {"eyeA",P_COMPACT_A,a,false}, {"reduceB",P_GRAD_B,b,true},
         {"baseB",P_COMPACT_B,base,true}, {"genericB",P_COMPACT_B,b,true},
+        {"oneB",terms==12u?P_ONE_B:BandKernel(terms),b,true},
         {"bandB",BandKernel(terms),b,true},
         {"fullB",planes?P_PLANES_B:P_COMPACT_B,b,true}
     };
@@ -58,6 +59,12 @@ bool ReplayAdam(const StepDesc& step,Push a,Push b,std::string& err) {
         si.commandBufferCount=1;si.pCommandBuffers=&cmd_;
         if(vkQueueSubmit(queue_,1,&si,fence_)!=VK_SUCCESS ||
            vkWaitForFences(device_,1,&fence_,VK_TRUE,60000000000ULL)!=VK_SUCCESS)return false;
+        // Last dispatch in these two rotations is oneB / bandB respectively.
+        if(round==count-2 || round==count-1) {
+            if(!InvalidateWhole(state))return false;
+            auto& diff=round==count-2?adam_log_->oneDiff:adam_log_->bandDiff;
+            if(std::memcmp(expected.data(),state.mapped,expected.size())!=0)++diff;
+        }
         uint64_t ts[count*2]{};
         if(vkGetQueryPoolResults(device_,query_pool_,0,2*count,sizeof(ts),ts,sizeof(uint64_t),
                 VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WAIT_BIT)!=VK_SUCCESS)return false;

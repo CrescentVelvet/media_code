@@ -201,11 +201,11 @@ public:
         high_reduce_=on; four_slots_=four; sh_planes_=planes;
     }
     void SetHighSlots(uint32_t n) { high_slots_=std::min(n,8u); }
-    void SetBandAdam(bool on) { band_adam_=on; }
+    void SetBandAdam(bool on,bool one=false) { band_adam_=on; one_adam_=one; }
     void SetMaskLast(bool on) { mask_last_=on; }
     void SetHighSort(uint32_t mode,bool mid=false) { high_sort_=mode; mid_bins_=mid; }
     struct AdamLog {
-        unsigned targets[5]{}, next=0;
+        unsigned targets[5]{}, next=0, bandDiff=0, oneDiff=0;
         struct Sample { uint32_t token,side,a,b,count,terms,round; const char* kernel; double ms; };
         std::vector<Sample> samples;
         template<class Stream> void Write(Stream& out) const {
@@ -217,7 +217,7 @@ public:
                    <<",\"live\":"<<v.count<<",\"terms\":"<<v.terms<<",\"round\":"<<v.round
                    <<",\"kernel\":\""<<v.kernel<<"\",\"ms\":"<<v.ms<<"}";
             }
-            out<<"],\"adamVerified\":"<<next;
+            out<<"],\"adamVerified\":"<<next<<",\"bandDiff\":"<<bandDiff<<",\"oneDiff\":"<<oneDiff;
         }
     };
     void SetAdamReplay(AdamLog* log) { adam_log_=log; }
@@ -1322,7 +1322,7 @@ private:
         P_SH_PROJECT, P_SH_ADAM, P_SH_APPLY, P_WAVE, P_LANE, P_ADD, P_POOL, P_LIGHT,
         P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_QUALITY, P_GUARD, P_COMPACT_A, P_COMPACT_B, P_HI, P_HIDOT, P_RESID, P_XOR9, P_VEC2, P_HIT2, P_GATHER, P_IDS, P_SINGLE, P_X3, P_PRESS, P_STRIDE, P_SCATTER, P_MIXED, P_AHEAD, P_TAIL, P_QUADS, P_ROTATE, P_INDEXED, P_SELECT, P_MIRROR, P_NEIGHBOR, P_LINEAR, P_FOLD, P_ROW_MIRROR, P_ROW_FOLD, P_HIRED_A, P_HIRED_B, P_FOUR_A, P_FOUR_B, P_MID, P_PLANES_B,
         P_REPLAY_RESET, P_REPLAY_MASK, P_REPLAY_READ, P_REPLAY_MATH, P_REPLAY_SUM, P_REPLAY_STORE,
-        P_REPLAY168_MASK, P_REPLAY168_READ, P_REPLAY168_MATH, P_REPLAY168_SUM, P_REPLAY168_STORE, P_MASK_LAST, P_GRAD_B, P_BASE_B, P_FIVE_B, P_COUNT
+        P_REPLAY168_MASK, P_REPLAY168_READ, P_REPLAY168_MATH, P_REPLAY168_SUM, P_REPLAY168_STORE, P_MASK_LAST, P_GRAD_B, P_BASE_B, P_FIVE_B, P_ONE_B, P_COUNT
     };
     // Mirrors hitStart(), kLast and the 64-entry checkpoint list. Positions
     // beyond last are undefined (forward stops writing at early termination).
@@ -1458,8 +1458,8 @@ private:
         for (int k=0;k<2;++k)
             vkCmdWriteTimestamp(cmd_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,query_pool_,profile_count_++);
     }
-    static PipelineSlot BandKernel(uint32_t terms) {
-        return terms==12u?P_PLANES_B:terms==5u?P_FIVE_B:P_BASE_B;
+    PipelineSlot BandKernel(uint32_t terms) const {
+        return terms==12u?(one_adam_?P_ONE_B:P_PLANES_B):terms==5u?P_FIVE_B:P_BASE_B;
     }
     void BindEye(bool second) {
         auto set=second?second_set_:desc_set_;
@@ -1583,6 +1583,7 @@ private:
         if(i>=P_REPLAY_MASK && i<=P_REPLAY_STORE)return replay_ && replay_->side==336;
         if(i>=P_REPLAY168_MASK && i<=P_REPLAY168_STORE)return replay_ && replay_->side!=336;
         if(replay_ && replay_->side==336 && i>=P_ROTATE && i<=P_FOLD)return true;
+        if(i==P_ONE_B)return one_adam_ || adam_log_;
         if(i==P_BASE_B || i==P_FIVE_B)return band_adam_ || adam_log_;
         if(i==P_GRAD_B)return adam_log_!=nullptr;
         if(i==P_MASK_LAST)return mask_last_;
@@ -1812,6 +1813,7 @@ private:
             { vk::kSpv_igs_train_grad_b, vk::kSpv_igs_train_grad_b_Bytes, "grad_b" },
             { vk::kSpv_igs_train_base_b, vk::kSpv_igs_train_base_b_Bytes, "base_b" },
             { vk::kSpv_igs_train_five_b, vk::kSpv_igs_train_five_b_Bytes, "five_b" },
+            { vk::kSpv_igs_train_one_b, vk::kSpv_igs_train_one_b_Bytes, "one_b" },
         };
         // Prepared-set equality also checks P_MIXED and P_QUADS, so a switch
         // of job format forces the matching producer pipelines to be rebuilt.
@@ -2095,7 +2097,7 @@ private:
     bool bank_=false, affine_=false;
     uint32_t sweep_=0;
     bool high_reduce_=false,four_slots_=false,sh_planes_=false;
-    bool mask_last_=false, band_adam_=false;
+    bool mask_last_=false, band_adam_=false, one_adam_=false;
     bool mid_bins_=false;
     uint32_t high_back_=0,high_sort_=0,high_slots_=0;
     uint32_t tile_cut_=0,wave_until_=0,lane_=0,light_=0,joint_=0;

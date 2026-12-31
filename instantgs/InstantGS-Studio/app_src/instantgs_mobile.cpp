@@ -2550,6 +2550,8 @@ void Execute(void *,void *ptr) {
     if(shPlanes && (fourSlots || hiReduceFast)) return fail("GPU14 uses its own reduction pipeline");
     if(hiReduceFast && (!privateGrad || !compactPair)) return fail("GPU09 needs GPU04 and GPU05");
     const bool dualGpu=j.name.find("_GPU02")!=std::string::npos;
+    const bool oneAdam=j.name.find("_GPU47")!=std::string::npos;
+    if(oneAdam && !bandAdam)return fail("GPU47 needs GPU45");
     if(bandAdam && (!shPlanes || !dualGpu || adamReplay))return fail("GPU45 needs paired GPU14");
     const auto midVariant=j.name.find("_GPU34")!=std::string::npos ? IgsVkTrainer::MidVectorFold :
         j.name.find("_GPU33")!=std::string::npos ? IgsVkTrainer::MidFold :
@@ -2756,7 +2758,7 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetReplay(replay?&replayLog:nullptr);
         vkTrainer->SetHighSort(sortVariant,midBins || midAll);
         vkTrainer->SetMaskLast(maskLast);
-        vkTrainer->SetBandAdam(bandAdam);
+        vkTrainer->SetBandAdam(bandAdam,oneAdam);
         vkTrainer->SetHighSlots(hiSlots);
         vkTrainer->SetHighReduce(hiReduceFast,fourSlots,shPlanes);
         vkTrainer->SetLoss(pool,.05f*l1,.05f*ss);
@@ -3460,6 +3462,7 @@ void Execute(void *,void *ptr) {
     backwardStats.Write(r);
     replayLog.Write(r);
     adamLog.Write(r);
+    r<<",\"oneAdam\":"<<(oneAdam?"true":"false");
     r<<",\"bandAdam\":"<<(bandAdam?"true":"false");
     r
      <<",\"gpuHighSort\":"<<sortVariant<<",\"gpuMidBins\":"<<int(midBins)<<",\"gpuMaskLast\":"<<int(maskLast)<<",\"gpuMidAll\":"<<int(midAll)

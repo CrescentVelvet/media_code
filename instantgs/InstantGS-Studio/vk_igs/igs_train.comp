@@ -90,7 +90,7 @@
 #define GRAD16(v) GRAD_XOR(v,16u)
 #define GRAD8(v) GRAD_XOR(v,8u)
 #endif
-#if defined(K_BASE_B) || defined(K_FIVE_B)
+#if defined(K_BASE_B) || defined(K_FIVE_B) || defined(K_ONE_B)
 #define K_PLANES_B
 #endif
 #ifdef K_PLANES_B
@@ -2433,14 +2433,22 @@ void finish_missing_eye(uint i) {
     }
 #endif
 }
+#ifdef K_ONE_B
+bool reduceSecond(uint i,out PParamGpu local) {
+#else
 void reduce_params() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= pc.u0 || tileMeta[kTilesMetaOverflow] != 0u) return;
+#endif
     ProjGpu p = read_proj(i);
     if (p.geo.w < 0.5) {
         // This Gaussian may have been projected by eye A only.
+#ifdef K_ONE_B
+        return false;
+#else
         finish_missing_eye(i);
         return;
+#endif
     }
     ivec4 bb = p.bbox;
     uint count = uint(((bb.y-1)/8 - bb.x/8 + 1) * ((bb.w-1)/8 - bb.z/8 + 1));
@@ -2499,7 +2507,9 @@ void reduce_params() {
     }
 
 #endif
+#ifndef K_ONE_B
     PParamGpu local;
+#endif
     local.dp = vec4(0.0);
     local.dcolor = vec4(0.0);
     local.dsh[0] = vec4(0.0);
@@ -2523,8 +2533,12 @@ void reduce_params() {
     // not advance momentum or visibility. A first-view update must survive
     // even if the second eye is completely occluded.
     if (zero && enabled(kTouched)) {
+#ifdef K_ONE_B
+        return false;
+#else
         finish_missing_eye(i);
         return;
+#endif
     }
     if (!zero) {
         TrainViewGpu v = views[pc.u1];
@@ -2591,7 +2605,26 @@ void reduce_params() {
 #ifdef K_SH_ADAM
     dcB=local.dcolor.xyz;
 #endif
-#if defined(K_COMPACT_A)
+#ifdef K_ONE_B
+    return true;
+}
+// Join A-only, B-only and paired lanes before the expensive SH3 update.
+// Never advance momentum for an untouched splat.
+void reduce_params() {
+    uint i=gl_GlobalInvocationID.x;
+    if(i>=pc.u0 || tileMeta[kTilesMetaOverflow]!=0u)return;
+    PParamGpu local;
+    bool hasB=reduceSecond(i,local);
+    bool hasA=pairPresent(i);
+    if(!hasA && !hasB)return;
+    PParamGpu pp;
+    if(!hasA)pp=local;
+    else {
+        pp=loadPair(i);
+        dcA=pp.dcolor.xyz;
+    }
+    if(hasA && hasB) {
+#elif defined(K_COMPACT_A)
     savePair(i,local,p.basis.xyz);
     return;
 #elif defined(K_COMPACT_B)
