@@ -49,6 +49,7 @@ interface Front extends Reply {
 }
 
 interface Result extends Reply {
+  highSide?: number
   numSplats: number
   peakLive: number
   steps: number
@@ -89,7 +90,7 @@ export function preset(mode: number): string {
 }
 
 export function recipe(mode: number, elapsedMs: number, adaptiveFine: boolean = true,
-  portraitFine: boolean = false, preferSpeed: boolean = false): string {
+  portraitFine: boolean = false, preferSpeed: boolean = false, detailFine: boolean = false): string {
   const base = '_WIDE_BOOST_ANISO_AXIS_SLIM_PYR_LIVE_ROT_LATE_CUT_MIP_PREVIEW_VKELL_FASTVK_REFILL' +
     '_OCC_SPARSE_GPUD_WARP_FUSE_TUNE_MERGE_MASK_PICK_LOCAL_ATOM_BANK_DUO_CHROMA_STEREO_STRETCH' +
     '_MORTON_SIBLING_WAVE2_LIGHT_SH3_GROUP_AFFINE_EMA95_GRID84_KEEP44_CELL_FLAT42' +
@@ -107,11 +108,13 @@ export function recipe(mode: number, elapsedMs: number, adaptiveFine: boolean = 
   const fixedOptions = '_GPU02_GPU03_GPU04_GPU05_GPU06_VEC2_GPU07'
   const fine = mode === 1 ? '_BIG16' + (adaptiveFine ? '_AVIEW_ASCALE_AREL' : '') : ''
   const portrait = mode === 1 && portraitFine ? '_ROI20_ANG04' : ''
+  // Large splats can obscure faces at 432px. The angular limit needs no face detector.
+  const detail = mode === 1 && detailFine ? (portraitFine ? '_HD432' : '_HD432_ANG04') : ''
   const options = mode === 0 ? (preferSpeed ? fixedOptions + '_ANG04' : '') : fixedOptions
   // Spend the saved time on 71 full-resolution steps in the short preset.
   const balanced = mode === 2 ?
     '_PRIME_CV22_ANG04' + (preferSpeed ? '_Q42_H78' : '') + '_GPU10_GPU14_GPU30_GPU34_GPU38_GPU41_GPU42' : ''
-  return training + '_IM01_IM02' + options + fine + portrait + balanced
+  return training + '_IM01_IM02' + options + fine + portrait + detail + balanced
 }
 
 // A prepared frontend owns exactly one native Input. Publish only after the
@@ -180,7 +183,7 @@ async function encodePreview(store: StudioStore, item: StudioItem): Promise<void
 
 export async function reconstruct(store: StudioStore, take: StudioItem, mode: number,
   cancelled: () => boolean, stage: (part: number) => void, tapped: number,
-  adaptiveFine: boolean = true, portraitFine: boolean = false, preferSpeed: boolean = false): Promise<StudioItem> {
+  adaptiveFine: boolean = true, portraitFine: boolean = false, preferSpeed: boolean = false, detailFine: boolean = false): Promise<StudioItem> {
   if (take.valid < minFrames) { throw new Error('有效画面不足，请慢慢绕着物体再拍一段') }
   const work = store.folder(take.id)
   const model = store.create(true)
@@ -205,7 +208,7 @@ export async function reconstruct(store: StudioStore, take: StudioItem, mode: nu
     check(poses, '位姿估计失败，请对准有纹理的静物并横向移动手机')
     const posed = Date.now()
     model.frontMs = posed - start
-    model.recipe = recipe(mode, posed - tapped, adaptiveFine, portraitFine, preferSpeed)
+    model.recipe = recipe(mode, posed - tapped, adaptiveFine, portraitFine, preferSpeed, detailFine)
     stage(1)
     if (model.recipe.includes('_ROI') && poses.igsFrames?.length) {
       await prepareFaceWeights(work, out, poses.igsFrames, cancelled)
@@ -219,6 +222,9 @@ export async function reconstruct(store: StudioStore, take: StudioItem, mode: nu
     if (!result.vkTrainComplete || result.vkSteps !== result.steps || result.vkTrainFallback ||
         result.vkTrainOverflow || !result.numSplats) {
       throw new Error(result.vkTrainErr || '本机未完成 Vulkan 训练')
+    }
+    if (result.highSide === 336 && model.recipe.includes('_HD432')) {
+      model.recipe = model.recipe.replace('_HD432', '')
     }
     model.trainMs = trained - posed
     model.totalMs = trained - start
