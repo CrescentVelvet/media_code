@@ -2513,7 +2513,8 @@ void Execute(void *,void *ptr) {
     if(midVariant!=IgsVkTrainer::MidRow && (hiVariant!=24u || !dualGpu || !compactPair ||
        !privateGrad || hiReduce || largePool || (replay && !replay84) || waveUntil!=168u))
         return fail("168 backward variants require balanced GPU30");
-    const auto lowVariant=j.name.find("_GPU36")!=std::string::npos ? IgsVkTrainer::MidMirror :
+    const auto lowVariant=j.name.find("_GPU37")!=std::string::npos ? IgsVkTrainer::MidFold :
+        j.name.find("_GPU36")!=std::string::npos ? IgsVkTrainer::MidMirror :
         IgsVkTrainer::MidRow;
     if(lowVariant!=IgsVkTrainer::MidRow && (midVariant!=IgsVkTrainer::MidVectorFold ||
        !quarterSteps || replay))
