@@ -27,6 +27,7 @@ bool ReplayAdam(const StepDesc& step,Push a,Push b,std::string& err) {
     const Test tests[]={
         {"eyeA",P_COMPACT_A,a,false}, {"reduceB",P_GRAD_B,b,true},
         {"baseB",P_COMPACT_B,base,true}, {"genericB",P_COMPACT_B,b,true},
+        {"bandB",BandKernel(terms),b,true},
         {"fullB",planes?P_PLANES_B:P_COMPACT_B,b,true}
     };
     constexpr unsigned count=sizeof(tests)/sizeof(Test);

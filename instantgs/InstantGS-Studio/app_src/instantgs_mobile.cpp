@@ -2539,6 +2539,7 @@ void Execute(void *,void *ptr) {
     const bool shPlanes=j.name.find("_GPU14")!=std::string::npos;
     if(shPlanes && (!compactPair || !privateGrad || !grouped || desiredSH!=3))
         return fail("GPU14 needs compact pair and grouped SH3");
+    const bool bandAdam=j.name.find("_GPU45")!=std::string::npos;
     const bool fourSlots=j.name.find("_GPU12")!=std::string::npos;
     if(fourSlots && (hiReduce || !privateGrad || !compactPair))
         return fail("GPU12 needs four private slots and compact pair reduction");
@@ -2546,6 +2547,7 @@ void Execute(void *,void *ptr) {
     if(shPlanes && (fourSlots || hiReduceFast)) return fail("GPU14 uses its own reduction pipeline");
     if(hiReduceFast && (!privateGrad || !compactPair)) return fail("GPU09 needs GPU04 and GPU05");
     const bool dualGpu=j.name.find("_GPU02")!=std::string::npos;
+    if(bandAdam && (!shPlanes || !dualGpu || adamReplay))return fail("GPU45 needs paired GPU14");
     const auto midVariant=j.name.find("_GPU34")!=std::string::npos ? IgsVkTrainer::MidVectorFold :
         j.name.find("_GPU33")!=std::string::npos ? IgsVkTrainer::MidFold :
         j.name.find("_GPU32")!=std::string::npos ? IgsVkTrainer::MidMirror :
@@ -2748,6 +2750,7 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetReplay(replay?&replayLog:nullptr);
         vkTrainer->SetHighSort(sortVariant,midBins || midAll);
         vkTrainer->SetMaskLast(maskLast);
+        vkTrainer->SetBandAdam(bandAdam);
         vkTrainer->SetHighSlots(hiSlots);
         vkTrainer->SetHighReduce(hiReduceFast,fourSlots,shPlanes);
         vkTrainer->SetLoss(pool,.05f*l1,.05f*ss);
@@ -3451,6 +3454,7 @@ void Execute(void *,void *ptr) {
     backwardStats.Write(r);
     replayLog.Write(r);
     adamLog.Write(r);
+    r<<",\"bandAdam\":"<<(bandAdam?"true":"false");
     r
      <<",\"gpuHighSort\":"<<sortVariant<<",\"gpuMidBins\":"<<int(midBins)<<",\"gpuMaskLast\":"<<int(maskLast)<<",\"gpuMidAll\":"<<int(midAll)
      <<",\"gpuHighSlots\":"<<hiSlots

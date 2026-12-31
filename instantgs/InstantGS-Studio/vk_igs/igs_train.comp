@@ -90,6 +90,9 @@
 #define GRAD16(v) GRAD_XOR(v,16u)
 #define GRAD8(v) GRAD_XOR(v,8u)
 #endif
+#if defined(K_BASE_B) || defined(K_FIVE_B)
+#define K_PLANES_B
+#endif
 #ifdef K_PLANES_B
 #define K_HIRED_B
 #endif

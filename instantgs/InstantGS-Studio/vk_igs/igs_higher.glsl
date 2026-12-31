@@ -1,7 +1,11 @@
 // Optional FP32 SH2/3. 22 x vec4 is the base GaussGpu, followed by
 // contiguous RGB planes for each triplet (coefficient, Adam m, Adam v).
 uint shIndex(uint i,uint k) { return (22u+3u*k)*kMaxGauss+i; }
-#ifdef K_HIRED_B
+#ifdef K_BASE_B
+uint shCount() {return 0u;}
+#elif defined(K_FIVE_B)
+uint shCount() {return 5u;}
+#elif defined(K_HIRED_B)
 // The host selects this variant only after activation of the last SH band.
 uint shCount() {return 12u;}
 #else
@@ -82,11 +86,13 @@ void updateHigher(uint i,vec3 pos,vec2 ic,float invViews,float rate) {
     if (shCount()==0u) return;
     vec3 da=viewDir(pos,(pc.options>>16u)&63u),db=viewDir(pos,pc.u1);
 #ifdef K_PLANES_B
-    // All 12 higher coefficients are active here. Constant indices expose
-    // the nine independent FP32 planes to the compiler without a lookup loop.
+    // SH2 uses two groups with the final three lanes masked by groupBasis.
+    // Never touch the third group before SH3 is active.
     adamTriplet(i,0u,da,db,ic,invViews,rate);
     adamTriplet(i,4u,da,db,ic,invViews,rate);
+#ifndef K_FIVE_B
     adamTriplet(i,8u,da,db,ic,invViews,rate);
+#endif
 #elif defined(IGS_GROUP_SH)
     for(uint k=0u;k<shCount();k+=4u) {
         vec4 a=groupBasis(k,da),b=groupBasis(k,db);

@@ -34,7 +34,7 @@ KERNELS = ("clear_counts project bin_count prefix bin_fill sort forward loss_bas
            "loss_band loss_axis quality guard compact_a compact_b backward_hi backward_hidot backward_resid backward_xor9 backward_vec2 backward_hit2 backward_gather backward_ids backward_single backward_x3 backward_press backward_stride backward_scatter backward_mixed backward_ahead backward_tail backward_quads backward_rotate backward_indexed backward_select backward_mirror backward_neighbor backward_linear backward_fold backward_row_mirror backward_row_fold hired_a hired_b sort_mid four_a four_b planes_b "
            "mixed_project mixed_fill quads_mse "
            "replay_reset replay_mask replay_read replay_math replay_sum replay_store "
-           "replay168_mask replay168_read replay168_math replay168_sum replay168_store mask_last grad_b").split()
+           "replay168_mask replay168_read replay168_math replay168_sum replay168_store mask_last grad_b base_b five_b").split()
 
 
 def generate(src, kernels, output, legacy=False):
