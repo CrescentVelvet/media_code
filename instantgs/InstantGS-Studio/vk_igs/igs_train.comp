@@ -42,6 +42,9 @@
 #ifdef K_BACKWARD_SELECT
 #define K_BACKWARD_VEC2
 #endif
+#ifdef K_BACKWARD_MIRROR
+#define K_BACKWARD_VEC2
+#endif
 // Diagnostic shaders only. The three XOR distances compose to d.
 #if defined(K_BACKWARD_X3) || defined(K_BACKWARD_PRESS)
 #define K_BACKWARD_VEC2
@@ -51,6 +54,9 @@
 #elif defined(K_BACKWARD_INDEXED)
 // Same peers, explicit source lane for the indexed-shuffle instruction.
 #define GRAD_XOR(v,d) subgroupShuffle(v,gl_SubgroupInvocationID^(d))
+#elif defined(K_BACKWARD_MIRROR)
+// Reverse five bits. Pair the widest fields across adjacent invocations.
+#define GRAD_XOR(v,d) subgroupShuffleXor(v,((d)==16u?1u:(d)==8u?2u:(d)==4u?4u:(d)==2u?8u:16u))
 #elif defined(K_BACKWARD_ROTATE)
 // Inverse of the pixel rotation below. Logical distances 16/8/4/2/1
 // become physical distances 4/2/1/16/8 with the same FP32 pairs.
@@ -1698,7 +1704,9 @@ void backward() {
     if (tile >= num_tiles) return;
 #if defined(K_BACKWARD)
     uint lane = gl_SubgroupInvocationID;
-#ifdef K_BACKWARD_ROTATE
+#ifdef K_BACKWARD_MIRROR
+    lane=bitfieldReverse(lane)>>27u;
+#elif defined(K_BACKWARD_ROTATE)
     lane=((lane&7u)<<2u)|(lane>>3u);
 #endif
 #else
