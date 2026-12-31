@@ -393,7 +393,7 @@ def main() -> int:
         if x["status"] == "fail":
             print(f"  ❌ {x['scene']}: {x['reason']}")
     vf = np.array([r["valid_frac"] for r in rows if r["status"] == "ok"])
-    msg = f"✅ 清单 train {len(train)} val {len(val)} unlisted {len(unlisted)} → lists/{train,val,unlisted}{tag}.txt"
+    msg = f"✅ 清单 train {len(train)} val {len(val)} unlisted {len(unlisted)} → lists/{{train,val,unlisted}}{tag}.txt"
     if vf.size:
         msg += f"；深度有效像素占比 med {np.median(vf):.3f}"
     print(msg)
