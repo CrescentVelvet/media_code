@@ -108,7 +108,8 @@ export function recipe(mode: number, elapsedMs: number, adaptiveFine: boolean = 
   const fine = mode === 1 ? '_BIG16' + (adaptiveFine ? '_AVIEW_ASCALE_AREL' : '') : ''
   const portrait = mode === 1 && portraitFine ? '_ROI20_ANG04' : ''
   const options = mode === 0 ? (preferSpeed ? fixedOptions + '_ANG04' : '') : fixedOptions
-  const balanced = mode === 2 ? '_PRIME_CV22_ANG04' : ''
+  // Spend the saved time on 71 full-resolution steps in the short preset.
+  const balanced = mode === 2 ? '_PRIME_CV22_ANG04' + (preferSpeed ? '_Q42_H78' : '') : ''
   return training + '_IM01_IM02' + options + fine + portrait + balanced
 }
 
