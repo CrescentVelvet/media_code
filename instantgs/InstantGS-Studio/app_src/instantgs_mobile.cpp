@@ -2856,10 +2856,17 @@ void Execute(void *,void *ptr) {
         }
         return vkTrainer->UploadScene(tviews,hi,lo,err);
     };
+    // A LIMIT timer starts when the first prefix arrives. Never use it
+    // for the capture path, whose budget spans several seconds of idle time.
+    const bool quickLive=online && j.name.find("_QUICKLIVE")!=std::string::npos;
+    const int reserveMid=quickLive?knob("_RESV",32,12):0;
+    if(quickLive && (pairSteps!=240 || quarterSteps!=120 || lowSteps!=192 ||
+                     model.liveLimit!=64000 || reserveMid<0 || !weave))
+        return fail("Invalid quick capture budget");
     if(online && (!cacheLevel || !gpuDensity || !residentVk || !imQuality || !late || !dualGpu ||
                   !bankVk || !clip || n>=40 || solo || timed || feedback || pcCloud || largePool ||
-                  desiredSH!=3 || keyframes || boostFace || imAxes || imFree || pairSteps<400))
-        return fail("Online mode requires balanced SH3, 10..39 initial views and 40 final views");
+                  desiredSH!=3 || keyframes || boostFace || imAxes || imFree || (!quickLive && pairSteps<400)))
+        return fail("Online mode requires a supported SH3 schedule, 10..39 initial views and 40 final views");
     if (!forceCpu) {
         const double tv0=MonoNowMs();
 #ifndef IGS_STANDALONE
@@ -3102,7 +3109,11 @@ void Execute(void *,void *ptr) {
                 }
                 resetPairs();
             }
-            if(!finalized && step>=lowSteps) {
+            // Pace by actual registered cameras. Save mid-resolution
+            // slots for late surfaces and every HD step for the final poses.
+            const int prefixEnd=!quickLive?lowSteps:
+                (n<24?60:n<32?128:lowSteps-reserveMid);
+            if(!finalized && step>=prefixEnd) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(4));
                 continue;
             }

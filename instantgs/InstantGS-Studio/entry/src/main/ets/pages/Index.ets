@@ -46,6 +46,7 @@ struct Index {
   @State shortBalanced: boolean = false
   @State angularBudget: boolean = false
   @State trainDuringCapture: boolean = false
+  @State quickLive: boolean = false
   private live?: CaptureTraining
   @State busy: boolean = false
   @State message: string = ''
@@ -332,7 +333,7 @@ struct Index {
       const r = JSON.parse(native.arCaptureStartRecording(this.store.folder(id),
         this.trainDuringCapture ? 40 : frameLimit, this.trainDuringCapture ? 240 : 80, 'lanczos4', '', 'high', false)) as Reply
       check(r, '无法开始拍摄')
-      if (this.trainDuringCapture) { this.live = new CaptureTraining(this.store, task) }
+      if (this.trainDuringCapture) { this.live = new CaptureTraining(this.store, task, this.quickLive) }
       this.record = true
       this.began = Date.now()
       native.warmBalanced(true)
@@ -382,7 +383,7 @@ struct Index {
       await this.review(this.take, true, live)
       if (live && resume) {
         if (this.active && this.page === 'review' && this.take.valid === 40 && !this.message) {
-          this.mode = 2
+          this.mode = this.quickLive ? 0 : 2
           this.shortBalanced = false
           this.angularBudget = false
           this.busy = false
@@ -913,13 +914,21 @@ struct Index {
         .fontSize(14).fontColor(secondary).width('100%').lineHeight(22)
       Row({ space: 6 }) {
         Column({ space: 2 }) {
-          Text('边拍边算 · 均衡试验').fontSize(15).fontWeight(FontWeight.Medium).fontColor(primary)
-          Text('拍满 40 帧自动重建，600 步。细节可能减少').fontSize(12).fontColor(secondary)
+          Text('边拍边算 · 试验').fontSize(15).fontWeight(FontWeight.Medium).fontColor(primary)
+          Text('拍满 40 帧自动重建，细节可能减少').fontSize(12).fontColor(secondary)
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         Toggle({ type: ToggleType.Switch, isOn: this.trainDuringCapture }).id('onlineBalanced')
           .enabled(!this.record && !this.busy).selectedColor('#33B48B')
           .onChange((on: boolean) => { this.trainDuringCapture = on })
       }.width('100%')
+      if (this.trainDuringCapture) {
+        Row({ space: 8 }) {
+          Button('快速 · 240 步').layoutWeight(1).height(32).fontSize(13)
+            .backgroundColor(this.quickLive ? '#207960' : '#303741').onClick(() => { this.quickLive = true })
+          Button('均衡 · 600 步').layoutWeight(1).height(32).fontSize(13)
+            .backgroundColor(this.quickLive ? '#303741' : '#207960').onClick(() => { this.quickLive = false })
+        }.width('100%').enabled(!this.record && !this.busy)
+      }
       this.saveSwitch()
       Blank().layoutWeight(1)
       Stack() {
