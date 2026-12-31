@@ -145,7 +145,7 @@ async function estimate(work: string, count: number): Promise<Front> {
 export class CaptureTraining {
   private work: string
   private store: StudioStore
-  private next: number = 12
+  private next: number = 0
   private publishing: boolean = false
   private stopping: boolean = false
   private disabled: boolean = false
@@ -180,9 +180,11 @@ export class CaptureTraining {
       this.rendered = rendered
       this.sampleStart = now
     }
+    if (!this.next) { this.next = this.schedule.includes('_HEAD10') ? 10 : 12 }
     if (this.publishing || saved < this.next || this.next > 32) { return }
     const count = this.next
-    this.next = count === 12 ? 24 : count === 24 ? 32 : 41
+    // Retry at 12 if the first 10 frames do not yield 10 valid poses.
+    this.next = count === 10 ? 12 : count === 12 ? 24 : count === 24 ? 32 : 41
     this.publishing = true
     this.update = this.publish(count).catch((e: Error) => {
       console.warn('Capture prefix skipped ' + e.message)
@@ -195,6 +197,7 @@ export class CaptureTraining {
     if (!this.job) {
       if (!this.model) { this.model = this.store.create(true) }
       this.job = native.runInstantGS(this.work, this.store.folder(this.model.id), this.schedule)
+      if (count === 10) { this.next = 24 }
     }
   }
 

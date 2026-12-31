@@ -1,7 +1,7 @@
 // Called by the pose worker, never by the camera callback. The saver appends
 // the record only after closing its RGB file. Snapshot a completed prefix.
 bool SnapshotRollingClip(const std::string& path, int count) {
-    if(count!=12 && count!=24 && count!=32)return false;
+    if(count!=10 && count!=12 && count!=24 && count!=32)return false;
     std::vector<ArFrameMetaRecord> frames;
     std::string clip;
     {
