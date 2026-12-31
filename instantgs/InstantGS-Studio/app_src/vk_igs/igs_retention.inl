@@ -10,12 +10,12 @@ static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
     const int n=int(states.size());
     if(common.size()<2 || !n)return {};
     const int samples=std::min(6,int(common.size()));
-    struct Evidence {float match=0,space=0,width=0;uint16_t cell=0;};
+    struct Evidence {float match=0,space=0,z=0,mismatch=0,width=0;uint16_t cell=0;};
     // Cell zero is reserved for invalid and off-screen projections.
     std::vector<Evidence> obs(n*samples);
     TrainFor(samples,[&](int k,int){
         const auto& view=now[common[k*(common.size()-1)/(samples-1)]];
-        std::vector<float> mass(side*side+1);
+        std::vector<float> mass(side*side+1),depth(side*side+1);
         auto* row=obs.data()+k*n;
         for(int i=0;i<n;++i) {
             const auto& g=states[i];
@@ -26,6 +26,8 @@ static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
             int bin=1+int(y)/grid*side+int(x)/grid;
             row[i].cell=bin;
             mass[bin]+=g.colorAlpha[3];
+            depth[bin]+=p.z*g.colorAlpha[3];
+            row[i].z=p.z;
             float radius=std::max(g.pSigma[3],std::max(g.axes[0],g.axes[1]))*view.fx/p.z;
             row[i].width=std::min(1.f,radius*.25f);
             // Compare the learned base color against half-resolution RGB.
@@ -37,16 +39,20 @@ static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
             auto& o=row[i];
             float total=mass[o.cell];
             o.space=4.f/(4.f+total);
+            // Compare against the local opacity-weighted depth only when
+            // there is more mass than two opaque points in this cell.
+            o.mismatch=total>2.f && o.z*total<.75f*depth[o.cell]?1.f-o.match:0.f;
         }
     });
     std::vector<float> ranks(n);
     int matched=0,seen=0;
     for(int i=0;i<n;++i) {
         const auto& g=states[i];
-        float best=0,second=0,broad=0;
+        float best=0,second=0,nearMismatch=0,broad=0;
         for(int j=0;j<samples;++j) {
             const auto& o=obs[j*n+i];
             if(!o.cell)continue;
+            nearMismatch+=o.mismatch;
             broad=std::max(broad,o.width*o.space*(.7f+.3f*o.match));
             if(o.match>best){second=best;best=o.match;}
             else if(o.match>second)second=o.match;
@@ -57,7 +63,9 @@ static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
         float a=g.colorAlpha[3];
         // Use angular size as a bounded proxy for the area lost by eviction.
         float bonus=.38f*broad*(.70f+.30f*vis)*(.8f+.2f*second);
-        ranks[i]=a+bonus;
+        // A nearer layer is only suspect if it also disagrees in color.
+        float penalty=std::min(1.f,nearMismatch*.5f)*(1.f-.7f*second);
+        ranks[i]=a+(bonus-.10f*penalty);
         matched+=second>.25f;
         seen+=g.flags[0]>0;
     }

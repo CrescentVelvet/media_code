@@ -65,6 +65,19 @@ int main() {
     auto small=supported;
     small.pSigma[3]=.1f;
     assert(rank({small})<stable);
+    std::vector<IgsGaussGpu> layer(24,supported);
+    layer.front()=bad;
+    layer.front().pSigma[3]=16.f;
+    float onSurface=rank(layer);
+    layer.front().pSigma[2]=.35f;
+    assert(rank(layer)<onSurface);
+    layer.front().pSigma[2]=1.6f;
+    assert(rank(layer)==onSurface);
+    layer.front()=supported;
+    layer.front().pSigma[3]=16.f;
+    float consistent=rank(layer);
+    layer.front().pSigma[2]=.35f;
+    assert(rank(layer)==consistent);
     // Ignore the new camera. One lucky color match is weaker than two.
     int px=84*168+84;
     for(int j=1;j<=5;++j)views[j].lo[px]=V{};
