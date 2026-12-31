@@ -1,4 +1,4 @@
-// Keep a 16 x 12 quality grid at both 336 and 432.
+// Keep a 16 x 12 quality grid at 336, 432 and 480.
 // The local SSIM window matches the training weights and clamped borders.
 shared vec2 qualitySum[64];
 void main() {

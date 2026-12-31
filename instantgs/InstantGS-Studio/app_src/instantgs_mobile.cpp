@@ -124,11 +124,11 @@ struct View {
     }
 };
 
-// 1008 -> 432 is exactly 7:3. Each output footprint intersects three
-// source pixels per axis, with integer overlap weights summing to seven.
-static bool LoadDetail(const std::string& path,std::vector<uint8_t>& out) {
-    constexpr int side=kTrainDetailSide, src=1008;
-    static_assert(side*7==src*3);
+// Both area filters cover three input pixels per axis. The first and
+// last overlap depend on the phase of the rational sampling grid.
+template<int side,int unit> static bool LoadDetail(const std::string& path,std::vector<uint8_t>& out) {
+    constexpr int src=1008, span=2*unit+1;
+    static_assert(side*span==src*unit);
     FILE* fp=std::fopen(path.c_str(),"rb");
     if(!fp)return false;
     uint32_t header[4]{};
@@ -138,19 +138,20 @@ static bool LoadDetail(const std::string& path,std::vector<uint8_t>& out) {
         std::fread(raw.data(),1,raw.size(),fp)==raw.size();
     std::fclose(fp);
     if(!ok)return false;
-    constexpr int w[3][3]={{3,3,1},{2,3,2},{1,3,3}};
+    int w[unit][3];
+    for(int i=0;i<unit;++i) {w[i][0]=unit-i; w[i][1]=unit; w[i][2]=1+i;}
     out.resize(side*side*3);
     for(int y=0;y<side;++y)for(int x=0;x<side;++x) {
-        const uint8_t* p=raw.data()+3*((7*y/3)*src+7*x/3);
-        const auto& wx=w[x%3];
-        const auto& wy=w[y%3];
+        const uint8_t* p=raw.data()+3*((span*y/unit)*src+span*x/unit);
+        const auto& wx=w[x%unit];
+        const auto& wy=w[y%unit];
         for(int c=0;c<3;++c) {
             int sum=0;
             for(int j=0;j<3;++j) {
                 const auto* q=p+3*j*src+c;
                 sum+=wy[j]*(wx[0]*q[0]+wx[1]*q[3]+wx[2]*q[6]);
             }
-            out[3*(y*side+x)+c]=uint8_t((sum+24)/49);
+            out[3*(y*side+x)+c]=uint8_t((sum+span*span/2)/(span*span));
         }
     }
     return true;
@@ -2590,16 +2591,20 @@ void Execute(void *,void *ptr) {
         return fail("Replay needs balanced VEC2 (GPU30 for 84/168), four slots, compact pairs and no TRACE");
     if(dualGpu && (!cacheLevel || !bankVk || !atomVk || solo || externalMoments))
         return fail("GPU02 needs Studio IM02 paired ATOM without external moments");
-    const bool requestDetail=j.name.find("_HD432")!=std::string::npos;
+    const bool ultra=j.name.find("_HD480")!=std::string::npos;
+    const bool requestDetail=ultra || j.name.find("_HD432")!=std::string::npos;
     if(requestDetail && (!largePool || !cacheLevel || !imQuality || !dualGpu || replay || traceVk || timed))
-        return fail("HD432 requires packed fine training");
+        return fail("High resolution requires packed fine training");
     std::vector<std::vector<uint8_t>> detail;
     int highSide=W;
     if(requestDetail && input.rawPaths.size()==size_t(n)) {
         detail.resize(n);
-        TrainFor(n,[&](int i,int){ LoadDetail(input.rawPaths[i],detail[i]); });
+        TrainFor(n,[&](int i,int){
+            if(ultra)LoadDetail<kTrainUltraSide,10>(input.rawPaths[i],detail[i]);
+            else LoadDetail<kTrainDetailSide,3>(input.rawPaths[i],detail[i]);
+        });
         if(std::all_of(detail.begin(),detail.end(),[](const auto& v){return !v.empty();}))
-            highSide=kTrainDetailSide;
+            highSide=ultra?kTrainUltraSide:kTrainDetailSide;
         else detail.clear(); // Legacy clips may no longer have raw frames.
     }
     uint32_t dualSteps=0;
@@ -2666,7 +2671,7 @@ void Execute(void *,void *ptr) {
                     return;
                 }
                 auto *pixels=dst;
-                if(width==kTrainDetailSide) {
+                if(width>W) {
                     const auto& raw=detail[ids[i]];
                     constexpr float scale=1.f/255.f;
                     for(size_t j=0;j<raw.size();j+=3)
@@ -2739,7 +2744,7 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetAtom(atomVk);
         vkTrainer->SetMoment(momentVk);
         vkTrainer->SetBank(bankVk);
-        vkTrainer->SetFinePool(largePool,highSide==kTrainDetailSide,denseFine);
+        vkTrainer->SetFinePool(largePool,highSide,denseFine);
         vkTrainer->SetCompactPair(compactPair);
         vkTrainer->SetDual(dualGpu);
         // token is one-based. Match CPU k*100 >= pairSteps*percent.
@@ -2907,7 +2912,7 @@ void Execute(void *,void *ptr) {
                     std::iota(ids.begin(),ids.end(),0);
                     ok=uploadViews(ids,segErr,levelWidth);
                     if(ok)packedWidth=levelWidth;
-                    if(ok && levelWidth==kTrainDetailSide)detail.clear();
+                    if(ok && levelWidth>W)detail.clear();
                     vkSegUploadMs+=MonoNowMs()-t;
                 }
             } else if (streamViews) {

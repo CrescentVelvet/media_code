@@ -29,6 +29,8 @@ inline constexpr uint32_t kTrainMaxViews = 32u; // Legacy two-level allocation
 inline constexpr uint32_t kPackedMaxViews = 40u;
 inline constexpr uint32_t kTrainMaxN = 336u * 336u;
 inline constexpr uint32_t kTrainDetailSide = 432u;
+inline constexpr uint32_t kTrainUltraSide = 480u;
+static_assert(kTrainUltraSide%48u==0 && kTrainUltraSide<=512u);
 inline constexpr uint32_t kTrainLowN = 168u * 168u;
 inline constexpr uint32_t kTrainMaxCalls = 4096u;
 inline constexpr uint32_t kTrainTile = 8u;
@@ -140,10 +142,10 @@ public:
     void SetCompactPair(bool on) { compact_pair_=on; }
     void SetDual(bool on) { dual_=on; }
     uint32_t DualSteps() const { return dual_steps_; }
-    void SetFinePool(bool on,bool detail=false,bool dense=false) {
+    void SetFinePool(bool on,uint32_t side=336u,bool dense=false) {
         if(ready_)return;
         capacity_=on?(dense?kTrainDenseGauss:kTrainFineGauss):kTrainMaxGauss;
-        high_side_=on && detail?kTrainDetailSide:336u;
+        high_side_=on && (side==kTrainDetailSide || side==kTrainUltraSide)?side:336u;
     }
     void SetBank(bool on) { bank_=on; }
     // Configure before Init. Regression runs reserve the largest variant
@@ -529,8 +531,8 @@ private:
         device_name_ = props.deviceName;
         non_coherent_atom_ = std::max<VkDeviceSize>(1u, props.limits.nonCoherentAtomSize);
         timestamp_period_ = props.limits.timestampPeriod;
-        if(props.limits.maxStorageBufferRange<StateBytes()) {
-            err="Insufficient storage buffer range for selected SH degree";
+        if(props.limits.maxStorageBufferRange<std::max(StateBytes(),VkDeviceSize(kPackedMaxViews)*PixelCapacity()*sizeof(IgsFloat4))) {
+            err="Insufficient storage buffer range for selected Gaussian pool or target size";
             Shutdown();
             return false;
         }
