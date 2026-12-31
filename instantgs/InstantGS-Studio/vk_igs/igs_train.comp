@@ -1,4 +1,10 @@
 #version 450
+#ifdef K_FOUR_A
+#define K_HIRED_A
+#endif
+#ifdef K_FOUR_B
+#define K_HIRED_B
+#endif
 #ifdef K_HIRED_A
 #define K_COMPACT_A
 #endif
@@ -2195,14 +2201,30 @@ void reduce_params() {
     // Accumulate four channels at a time, in the same slot order as before.
     vec4 lo=vec4(0.0),hi=vec4(0.0);
     count=exclusive?uint(-p.uvIa.z):1u;
-    for(uint k=0u;k<count;++k) {
-        uint pos=i+k*kMaxGauss;
-        if(exclusive && gaussSlots[kMaxGauss+pos]==0u)continue;
-        uint j=9u*pos;
-        lo+=vec4(tileGrads[j],tileGrads[j+1u],tileGrads[j+2u],tileGrads[j+3u]);
-        hi+=vec4(tileGrads[j+4u],tileGrads[j+5u],tileGrads[j+6u],tileGrads[j+7u]);
-        gyy+=tileGrads[j+8u];
+#define IGS_TAKE_SLOT(K) { \
+        uint j=9u*(i+(K)*kMaxGauss); \
+        lo+=vec4(tileGrads[j],tileGrads[j+1u],tileGrads[j+2u],tileGrads[j+3u]); \
+        hi+=vec4(tileGrads[j+4u],tileGrads[j+5u],tileGrads[j+6u],tileGrads[j+7u]); \
+        gyy+=tileGrads[j+8u]; \
     }
+#if defined(K_FOUR_A) || defined(K_FOUR_B)
+    // Resolve the four publication flags before the dependent loads. A
+    // missing slot may still contain the previous step; never sum it.
+    bool use0=!exclusive || gaussSlots[kMaxGauss+i]!=0u;
+    bool use1=count>1u && gaussSlots[2u*kMaxGauss+i]!=0u;
+    bool use2=count>2u && gaussSlots[3u*kMaxGauss+i]!=0u;
+    bool use3=count>3u && gaussSlots[4u*kMaxGauss+i]!=0u;
+    if(use0) IGS_TAKE_SLOT(0u)
+    if(use1) IGS_TAKE_SLOT(1u)
+    if(use2) IGS_TAKE_SLOT(2u)
+    if(use3) IGS_TAKE_SLOT(3u)
+#else
+    for(uint k=0u;k<count;++k) {
+        if(exclusive && gaussSlots[(1u+k)*kMaxGauss+i]==0u)continue;
+        IGS_TAKE_SLOT(k)
+    }
+#endif
+#undef IGS_TAKE_SLOT
     gx=lo.x; gy=lo.y; gz=lo.z; gu=lo.w;
     gv=hi.x; gs=hi.y; ga=hi.z; gxy=hi.w;
 #else

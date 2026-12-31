@@ -192,7 +192,7 @@ public:
     }
     void SetOrder(uint32_t flags) {order_=flags;}
     void SetLight(uint32_t maxCount,uint32_t joinFrom=0u) {light_=maxCount;joint_=joinFrom;}
-    void SetHighReduce(bool on) { high_reduce_=on; }
+    void SetHighReduce(bool on,bool four=false) { high_reduce_=on; four_slots_=four; }
     void SetHighSlots(uint32_t n) { high_slots_=std::min(n,8u); }
     void SetHighSort(uint32_t mode) { high_sort_=mode; }
     void SetHighBackward(uint32_t mode) { high_back_=mode; }
@@ -718,7 +718,7 @@ public:
             lane_ || abs_rank_ || dot_ || moment_ || strip_ || contract_ || reducer_)) {
             err="ROW and UNIQUE need direct, fused, culled atomics without EYES";return false;
         }
-        if(high_reduce_ && (!compact_pair_ || !(options_&128u) || (options_&32u) ||
+        if((high_reduce_ || four_slots_) && (!compact_pair_ || !(options_&128u) || (options_&32u) ||
                             !atomic_ || !(geometry_&1u) || abs_rank_)) {
             err="High reduction needs compact anisotropic private gradients";return false;
         }
@@ -931,7 +931,9 @@ public:
                 }
                 if(higher_ && merge) pc.options=viewSH;
                 if(merge && step.refineColor) pc.options|=0x80000000u;
-                if(high_reduce_ && step.high && HigherTerms(step.token)==12u)
+                if(four_slots_ && step.high && HigherTerms(step.token)==12u)
+                    Dispatch(merge?P_FOUR_B:P_FOUR_A,groups_g,1u,1u,pc);
+                else if(high_reduce_ && step.high && HigherTerms(step.token)==12u)
                     Dispatch(merge?P_HIRED_B:P_HIRED_A,groups_g,1u,1u,pc);
                 else if(compact_pair_)Dispatch(merge?P_COMPACT_B:P_COMPACT_A,groups_g,1u,1u,pc);
                 else Dispatch((higher_ && merge)?(grouped_?P_GROUP_ADAM:P_SH_ADAM):eye_?(merge?P_EYE_B:P_EYE_A):bank_?(merge?P_BANK_ADAM:P_BANK_REDUCE):(merge?P_RA:P_REDUCE_PARAMS), groups_g, 1u, 1u, pc);
@@ -1147,7 +1149,7 @@ private:
         P_FC, P_BC, P_PF, P_LF, P_RA, P_LEAN, P_RANK, P_FM, P_FCM, P_BM, P_ATOM, P_PATCH, P_ABS, P_MOMENT,
         P_PACK, P_MOMENT_APPLY, P_BANK_PROJECT, P_BANK_REDUCE, P_BANK_ADAM, P_BANK_MARK, P_BANK_APPLY, P_REG, P_DUO, P_DOT, P_AFFINE1, P_AFFINE2, P_STRIP, P_PIXEL, P_PAIR, P_FETCH, P_COOP, P_EYE_A, P_EYE_B,
         P_SH_PROJECT, P_SH_ADAM, P_SH_APPLY, P_WAVE, P_LANE, P_ADD, P_POOL, P_LIGHT,
-        P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_QUALITY, P_GUARD, P_COMPACT_A, P_COMPACT_B, P_HI, P_HIDOT, P_RESID, P_XOR9, P_VEC2, P_HIT2, P_GATHER, P_IDS, P_HIRED_A, P_HIRED_B, P_MID, P_COUNT
+        P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_QUALITY, P_GUARD, P_COMPACT_A, P_COMPACT_B, P_HI, P_HIDOT, P_RESID, P_XOR9, P_VEC2, P_HIT2, P_GATHER, P_IDS, P_HIRED_A, P_HIRED_B, P_FOUR_A, P_FOUR_B, P_MID, P_COUNT
     };
     static constexpr uint32_t kMetaTotal = 3u * kTrainMaxTiles;
     static constexpr uint32_t kMetaOverflow = 3u * kTrainMaxTiles + 1u;
@@ -1310,6 +1312,7 @@ private:
     }
     bool Needed(uint32_t i) const {
         if(i==P_MID)return high_sort_==3u;
+        if(i==P_FOUR_A || i==P_FOUR_B)return four_slots_;
         if(i==P_HIRED_A || i==P_HIRED_B)return high_reduce_;
         if(i>=P_HI && i<=P_IDS) return high_back_==1u+i-P_HI;
         if(i==P_COMPACT_A || i==P_COMPACT_B)return compact_pair_;
@@ -1496,6 +1499,8 @@ private:
             { vk::kSpv_igs_train_backward_ids, vk::kSpv_igs_train_backward_ids_Bytes, "backward_ids" },
             { vk::kSpv_igs_train_hired_a, vk::kSpv_igs_train_hired_a_Bytes, "hired_a" },
             { vk::kSpv_igs_train_hired_b, vk::kSpv_igs_train_hired_b_Bytes, "hired_b" },
+            { vk::kSpv_igs_train_four_a, vk::kSpv_igs_train_four_a_Bytes, "four_a" },
+            { vk::kSpv_igs_train_four_b, vk::kSpv_igs_train_four_b_Bytes, "four_b" },
             { vk::kSpv_igs_train_sort_mid, vk::kSpv_igs_train_sort_mid_Bytes, "sort_mid" },
         };
         for (uint32_t i = 0; i < P_COUNT; ++i) {
@@ -1765,7 +1770,7 @@ private:
     bool moment_=false;
     bool bank_=false, affine_=false;
     uint32_t sweep_=0;
-    bool high_reduce_=false;
+    bool high_reduce_=false,four_slots_=false;
     uint32_t high_back_=0,high_sort_=0,high_slots_=0;
     uint32_t tile_cut_=0,wave_until_=0,lane_=0,light_=0,joint_=0;
     uint32_t pool_=0;
