@@ -2056,7 +2056,8 @@ void Execute(void *,void *ptr) {
                           j.name.find("_LANEADD")!=std::string::npos?2u:
                           j.name.find("_LANE")!=std::string::npos?1u:0u;
     if(waveUntil && (!duoVk || (!tuneVk && !blockVk)))return fail("WAVE needs DUO TUNE or DUO BLOCK");
-    const uint32_t joint=j.name.find("_JOINT4")!=std::string::npos?84u:
+    const bool midBins=j.name.find("_GPU40")!=std::string::npos;
+    const uint32_t joint=midBins ? 168u : j.name.find("_JOINT4")!=std::string::npos?84u:
                          j.name.find("_JOINT")!=std::string::npos?168u:0u;
     if(joint && (!light || waveUntil<joint))return fail("JOINT needs WAVE2 and LIGHT");
     if(laneVk && !atomVk) return fail("LANE requires ATOM");
@@ -2521,6 +2522,8 @@ void Execute(void *,void *ptr) {
     if(lowVariant!=IgsVkTrainer::MidRow && (midVariant!=IgsVkTrainer::MidVectorFold ||
        !quarterSteps || replay))
         return fail("84 backward variants require balanced GPU34 without replay");
+    if(midBins && (sortVariant!=3u || lowVariant!=IgsVkTrainer::MidVectorFold || replay))
+        return fail("GPU40 needs GPU10 and GPU38");
     const bool opTimes=j.name.find("_OPTIMES")!=std::string::npos;
     if(opTimes && (traceVk || replay || !vkShape || !dualGpu || timed || externalMoments))
         return fail("OPTIMES requires fixed dual GPU training without TRACE or replay");
@@ -2676,7 +2679,7 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetMidBackward(midVariant);
         vkTrainer->SetLowBackward(lowVariant);
         vkTrainer->SetReplay(replay?&replayLog:nullptr);
-        vkTrainer->SetHighSort(sortVariant);
+        vkTrainer->SetHighSort(sortVariant,midBins);
         vkTrainer->SetHighSlots(hiSlots);
         vkTrainer->SetHighReduce(hiReduceFast,fourSlots,shPlanes);
         vkTrainer->SetLoss(pool,.05f*l1,.05f*ss);
@@ -3379,7 +3382,7 @@ void Execute(void *,void *ptr) {
     backwardStats.Write(r);
     replayLog.Write(r);
     r
-     <<",\"gpuHighSort\":"<<sortVariant
+     <<",\"gpuHighSort\":"<<sortVariant<<",\"gpuMidBins\":"<<int(midBins)
      <<",\"gpuHighSlots\":"<<hiSlots
      <<",\"gpuSHPlanes\":"<<(shPlanes?"true":"false")
      <<",\"gpuFourSlots\":"<<(fourSlots?"true":"false")

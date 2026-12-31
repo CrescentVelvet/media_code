@@ -198,7 +198,7 @@ public:
         high_reduce_=on; four_slots_=four; sh_planes_=planes;
     }
     void SetHighSlots(uint32_t n) { high_slots_=std::min(n,8u); }
-    void SetHighSort(uint32_t mode) { high_sort_=mode; }
+    void SetHighSort(uint32_t mode,bool mid=false) { high_sort_=mode; mid_bins_=mid; }
     struct ReplayLog {
         struct Sample {
             uint32_t step, a, b, jobsA, jobsB, repeat;
@@ -969,11 +969,14 @@ public:
                 const bool wave=width<=wave_until_ && block_backward_;
                 const auto compact=wave && (!joint_ || width<joint_)?0u:light_;
                 pc = Push{}; pc.u0 = num_tiles; pc.u1=compact;
-                if(step.high && high_sort_==3u && compact) pc.u2=256u;
+                // At 168 the joint kernel sorts <=128. Split 129..256 from
+                // the histogram path with the same compact lists as 336.
+                const bool splitSort=step.high || (mid_bins_ && width==168u);
+                if(splitSort && high_sort_==3u && compact) pc.u2=256u;
                 stage(P_PREFIX, 1u, 1u, 1u, pc);
                 pc = Push{}; pc.u0 = n_gauss; pc.u1 = tiles_x; pc.u2 = tiles_y; pc.f0 = depth_unit;
                 stage(P_BIN_FILL, groups_g, 1u, 1u, pc);
-                pc = Push{}; pc.u0 = num_tiles; pc.u1 = tiles_x; pc.u2=step.high && high_sort_ ? high_sort_ : order_; pc.u3=compact; stage(order_?P_COOP:reg_?P_REG:rank_sort_?P_RANK:stream_flags_ & 512u ? P_WARP:P_SORT, num_tiles, 1u, 1u, pc);
+                pc = Push{}; pc.u0 = num_tiles; pc.u1 = tiles_x; pc.u2=splitSort && high_sort_ ? high_sort_ : order_; pc.u3=compact; stage(order_?P_COOP:reg_?P_REG:rank_sort_?P_RANK:stream_flags_ & 512u ? P_WARP:P_SORT, num_tiles, 1u, 1u, pc);
                 pc = Push{}; pc.u0 = width; pc.u1 = width; pc.u2 = tiles_x; pc.u3 = tiles_y;
                 if(compact)pc.u3=compact;
                 const auto front=wave?(compact?P_JOINT:P_WAVE):compact?P_LIGHT:duo_?P_DUO:lean_==3u?((cache_mode_&1u)?P_FCM:P_FM):
@@ -2035,6 +2038,7 @@ private:
     bool bank_=false, affine_=false;
     uint32_t sweep_=0;
     bool high_reduce_=false,four_slots_=false,sh_planes_=false;
+    bool mid_bins_=false;
     uint32_t high_back_=0,high_sort_=0,high_slots_=0;
     uint32_t tile_cut_=0,wave_until_=0,lane_=0,light_=0,joint_=0;
     uint32_t pool_=0;
