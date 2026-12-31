@@ -876,7 +876,7 @@ struct Index {
 
   @Builder
   presetButton(index: number) {
-    Column({ space: 5 }) {
+    Column({ space: 3 }) {
       Row() {
         Text(preset(index)).fontSize(17).fontWeight(FontWeight.Medium).fontColor(this.mode === index ? accent : primary)
         Blank()
@@ -884,12 +884,20 @@ struct Index {
           .backgroundColor(this.mode === index ? accent : Color.Transparent)
           .border({ width: 1.5, color: this.mode === index ? accent : secondary })
       }.width('100%')
-      // Read state inside the builder. A string passed by value stays stale after a toggle.
-      Text(index === 0 ? (this.fastPreview ? '最多 240 步' : '最多 480 步') + '\n上限 6.4 万点' :
-        index === 2 ? (this.shortBalanced ? '320 步' : '900 步') + '\n上限 12 万点' : '1,600 步\n上限 16 万点')
-        .fontSize(12).lineHeight(18).fontColor(secondary).maxLines(2)
-    }.id('mode' + index).alignItems(HorizontalAlign.Start).layoutWeight(1).height(88)
-      .padding(13).borderRadius(16).border({ width: 1, color: this.mode === index ? accent : border })
+      // Rounded tap-to-first-frame estimates from the 40-view K9050 portrait runs.
+      // Read state inside the builder so all three cards update on a toggle.
+      Text('约 ' + String(index === 0 ? (this.fastPreview ? 6 : 10) :
+        index === 2 ? (this.shortBalanced ? 10 : 23) :
+        (this.adaptiveFine ? 51 : 47) + (this.portraitFine ? 3 : 0)) + ' 秒')
+        .id('estimate' + index).fontSize(16).fontWeight(FontWeight.Medium)
+        .fontColor(this.mode === index ? accent : primary).maxLines(1)
+      Text(index === 0 ? (this.fastPreview ? '最多 240 步' : '最多 480 步') :
+        index === 2 ? (this.shortBalanced ? '320 步' : '900 步') : '1,600 步')
+        .fontSize(12).fontColor(secondary).maxLines(1)
+      Text(index === 0 ? '高斯 ≤ 6.4 万点' : index === 2 ? '高斯 ≤ 12 万点' : '高斯 ≤ 16 万点')
+        .fontSize(12).minFontSize(10).maxFontSize(12).fontColor(secondary).maxLines(1)
+    }.id('mode' + index).alignItems(HorizontalAlign.Start).layoutWeight(1).height(104)
+      .padding(10).borderRadius(16).border({ width: 1, color: this.mode === index ? accent : border })
       .backgroundColor(this.mode === index ? '#183531' : card).onClick(() => {
         this.mode = index
         if (index === 2) { native.warmBalanced(true) }
@@ -901,7 +909,7 @@ struct Index {
     Column({ space: 10 }) {
       this.heading()
       Scroll() {
-        Column({ space: 14 }) {
+        Column({ space: 10 }) {
           if (this.take.video && !this.playbackFailed) {
             Video({ src: this.store.uri(this.take.id, 'preview.mp4'),
               previewUri: this.store.uri(this.take.id, 'cover.png'), controller: this.video })
@@ -926,7 +934,7 @@ struct Index {
           Row() {
             Text('GPU 重建').fontSize(18).fontWeight(FontWeight.Bold).fontColor(primary)
             Blank()
-            Text('Vulkan    /    SH 3').fontColor(secondary).fontSize(12)
+            Text('预计首帧时间   ·   Vulkan / SH 3').fontColor(secondary).fontSize(12)
           }.width('100%')
           Row({ space: 10 }) {
             this.presetButton(0)
