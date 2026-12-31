@@ -2,6 +2,7 @@
 // A band owns its pixels. It accumulates projected derivatives in a private
 // list so the backward pass needs no floating-point atomics.
 #include "instantgs_mobile.h"
+#include "vk_igs/igs_visit_budget.h"
 #ifndef IGS_STANDALONE
 #include "gs_npu_common.h"
 #endif
@@ -2955,6 +2956,12 @@ void Execute(void *,void *ptr) {
     std::vector<IgsGaussGpu> inG,outG;
     bool finalized=!online;
     std::vector<int> available;
+    const int visitRate=online?knob("_VISIT",99):0;
+    if(visitRate<0)return fail("Invalid visit budget");
+    VisitBudget budget;
+    const bool dumpPairs=online && j.name.find("DUMP_INPUT")!=std::string::npos;
+    std::ostringstream visitLog;
+    if(online && !budget.bind(input.rawPaths,n))return fail("Invalid initial camera identities");
     std::mt19937 liveRng(6060);
     size_t cursor=0;
     auto resetPairs=[&] {
@@ -3016,6 +3023,7 @@ void Execute(void *,void *ptr) {
                     if(!vkTrainer->RefreshCenters(centers))return fail("Final center upload failed");
                 }
                 streamLog<<R"(,"ms":)"<<(MonoNowMs()-change)<<'}';
+                if(!budget.bind(next.rawPaths,count))return fail("Invalid camera identities");
                 views.swap(updated);
                 points.swap(xyz);
                 model.depthUnit=Med(z);
@@ -3068,6 +3076,11 @@ void Execute(void *,void *ptr) {
                     }
                     d.viewA=available[cursor++];
                     d.viewB=available[cursor++];
+                }
+                if(online) {
+                    const int rate=k<lowSteps?visitRate:0;
+                    budget.assign(d.viewA,d.viewB,rate);
+                    if(dumpPairs)visitLog<<(k?",":"")<<d.viewA<<','<<d.viewB;
                 }
                 d.token=uint32_t(k+1);
                 if(imAxes || (imFree && depthViews>=3)) {
@@ -3679,6 +3692,12 @@ void Execute(void *,void *ptr) {
      <<",\"gpuLowBackward\":"<<uint32_t(lowVariant)
      <<",\"gpuMidBackward\":"<<uint32_t(midVariant)
      <<",\"gpuHighBackward\":"<<hiVariant;
+    if(online) {
+        r<<R"(,"visitRate":)"<<visitRate<<R"(,"visitCounts":[)";
+        for(int i=0;i<n;++i)r<<(i?",":"")<<budget.visits(i);
+        r<<']';
+        if(dumpPairs)r<<R"(,"visitPairs":[)"<<visitLog.str()<<']';
+    }
     if(online)r<<R"(,"stream":[)"<<streamLog.str()<<R"(],"beforeFinal":)"<<earlySteps
                <<R"(,"firstSubmit":)"<<int64_t(firstSubmit)<<R"(,"beforeGpuMs":)"<<captureGpu
                <<R"(,"peakChunkMs":)"<<peakChunk<<R"(,"earlyTicks":[)"<<earlyTimes.str()<<']';
