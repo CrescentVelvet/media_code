@@ -431,7 +431,7 @@ public:
         SetVariants(false,true,false);
         SetLight(128);
         SetRaster(168,0);
-        SetHighBackward(5);
+        SetHighBackward(24); // GPU-30, match the balanced recipe.
         SetHighSort(3);
         SetHighReduce(false,false,true);
         SetTrainingWindow(16|64|128,1,0,0,0);
