@@ -31,7 +31,7 @@ KERNELS = ("clear_counts project bin_count prefix bin_fill sort forward loss_bas
            "forward_joint "
            "backward_row "
            "backward_twin backward_span "
-           "loss_band loss_axis quality guard compact_a compact_b backward_hi backward_hidot backward_resid backward_xor9 backward_vec2 backward_hit2 backward_gather backward_ids backward_single backward_x3 backward_press backward_stride backward_scatter backward_mixed backward_ahead backward_tail hired_a hired_b sort_mid four_a four_b planes_b").split()
+           "loss_band loss_axis quality guard compact_a compact_b backward_hi backward_hidot backward_resid backward_xor9 backward_vec2 backward_hit2 backward_gather backward_ids backward_single backward_x3 backward_press backward_stride backward_scatter backward_mixed backward_ahead backward_tail backward_quads hired_a hired_b sort_mid four_a four_b planes_b").split()
 
 
 def generate(src, kernels, output, legacy=False):

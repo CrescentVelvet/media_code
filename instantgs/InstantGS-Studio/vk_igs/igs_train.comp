@@ -16,6 +16,9 @@
 #ifdef K_BACKWARD_TAIL
 #define K_BACKWARD_VEC2
 #endif
+#ifdef K_BACKWARD_QUADS
+#define K_BACKWARD_VEC2
+#endif
 // Diagnostic shaders only. The three XOR distances compose to d.
 #if defined(K_BACKWARD_X3) || defined(K_BACKWARD_PRESS)
 #define K_BACKWARD_VEC2
@@ -232,6 +235,8 @@ layout(local_size_x=16,local_size_y=8) in;
 layout(local_size_x=128) in;
 #elif defined(K_FORWARD_DUO)
 layout(local_size_x=32) in;
+#elif defined(K_BACKWARD_QUADS)
+layout(local_size_x=128) in;
 #elif defined(K_BACKWARD_STRIP)
 layout(local_size_x=64) in;
 #elif defined(K_FORWARD)
@@ -1496,6 +1501,13 @@ void reduce_mse() {
         barrier();
     }
     if (tid == 0u) {
+        // Forward is complete. Retain the exact tail for the last workgroup.
+        // kJobs+4 starts the large-tile sort command.
+        if(pc.u3==4u) {
+            uint n=tileMeta[kJobs];
+            tileMeta[kJobs+3u]=n;
+            tileMeta[kJobs]=(n+3u)/4u;
+        }
         work[kWorkViewMse + pc.u1] = vec4(s_mse[0] / (3.0 * float(N)), 0.0, 0.0, 0.0);
     }
 }
@@ -1627,6 +1639,10 @@ void backward() {
     if (tileMeta[kTilesMetaOverflow] != 0u) return;
 #if defined(K_BACKWARD_BLOCK)
     uint jobIndex=gl_WorkGroupID.x;
+#ifdef K_BACKWARD_QUADS
+    jobIndex=4u*jobIndex+gl_SubgroupID;
+    if(jobIndex>=tileMeta[kJobs+3u])return;
+#endif
 #ifdef K_BACKWARD_STRIDE
     // Transpose the job list, including its final partial row. Nearby
     // subgroups then visit distant tiles. Keep depth order inside a job.
