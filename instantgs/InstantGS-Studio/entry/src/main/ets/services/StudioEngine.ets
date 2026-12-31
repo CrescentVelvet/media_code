@@ -155,7 +155,9 @@ export class CaptureTraining {
   private slow: number = 0
   model?: StudioItem
   job?: Promise<string>
-  schedule: string = recipe(2, 0).replace('QP900', 'QP600') + '_ONLINE_REBASE_INJECT'
+  // Reassign one of every four low/mid-res observations to a less seen
+  // camera. All six full-resolution sweeps use the unmodified pair plan.
+  schedule: string = recipe(2, 0).replace('QP900', 'QP600') + '_ONLINE_REBASE_INJECT_VISIT25'
 
   constructor(store: StudioStore, item: StudioItem) {
     this.store = store
