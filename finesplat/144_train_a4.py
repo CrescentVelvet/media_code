@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import csv
 import datetime
 import hashlib
 import importlib
@@ -371,9 +372,44 @@ def _c2ws_from_frames(frames: list[dict]) -> torch.Tensor:
     return _w2c_stack_to_c2w(frames)
 
 
-def _pick_window_indices(frames: list[dict], scene_json: dict, source: str,
-                         num_inputs: int, num_targets: int, rng: np.random.Generator,
-                         eval_mode: bool = False):
+_UE_FACE_FRAMES_CACHE: dict[str, set[int]] | None = None
+_UE_FACE_QC_DIR: Path | None = None
+
+
+def _ue_accepted_frames() -> dict[str, set[int]]:
+    """UE 质检 CSV（frames_shard*of20.csv）→ {scene: {accepted frame_idx}}。
+
+    一次读入后全局缓存（79k 行，比逐场景读 270 张 mask 便宜得多）。
+    抽查 accepted=1 帧数 == face_masks 非空帧数（85/85）。
+    """
+    global _UE_FACE_FRAMES_CACHE
+    if _UE_FACE_FRAMES_CACHE is not None:
+        return _UE_FACE_FRAMES_CACHE
+    out: dict[str, set[int]] = {}
+    qc = _UE_FACE_QC_DIR
+    if qc is None:
+        mp = os.environ.get("A4_MANIFEST", "")
+        qc = Path(mp).resolve().parent / "ue_face_qc" if mp else None
+    if qc is not None and qc.is_dir():
+        for f in sorted(qc.glob("frames_shard*of20.csv")):
+            try:
+                with open(f, newline="", encoding="utf-8") as fh:
+                    for row in csv.DictReader(fh):
+                        if str(row.get("accepted", "0")).strip() not in ("1", "1.0", "true", "True"):
+                            continue
+                        try:
+                            out.setdefault(str(row["scene"]), set()).add(int(row["frame_idx"]))
+                        except (KeyError, ValueError):
+                            continue
+            except OSError:
+                continue
+    _UE_FACE_FRAMES_CACHE = out
+    return out
+
+
+def _pick_window_indices_once(frames: list[dict], scene_json: dict, source: str,
+                              num_inputs: int, num_targets: int, rng: np.random.Generator,
+                              eval_mode: bool = False, face_frames: set[int] | None = None):
     n = len(frames)
     if n < max(num_inputs + (1 if num_targets else 0), 2):
         raise SampleRejected(f"帧数不足 {n}")
@@ -409,13 +445,19 @@ def _pick_window_indices(frames: list[dict], scene_json: dict, source: str,
     if len(between) < num_targets:
         raise SampleRejected(f"非输入目标不足 {len(between)} < {num_targets}")
     if source == "ue" and num_targets == 2:
+        # UE 目标优先落在有可靠脸区（QC accepted）的帧上，再按位姿挑一近正面、一斜侧。
+        pool = list(between)
+        if face_frames:
+            fpool = [i for i in between if i in face_frames]
+            if len(fpool) >= 2:
+                pool = fpool
         c2w = _c2ws_from_frames(frames)
         inp_fwd = c2w[input_idx, :3, 2].mean(dim=0)
         inp_fwd = F.normalize(inp_fwd, dim=0)
-        cf = c2w[between, :3, 2]
+        cf = c2w[pool, :3, 2]
         score = (cf * inp_fwd[None, :]).sum(dim=1)
-        near = between[int(torch.argmax(score).item())]
-        remaining2 = [i for i in between if i != near]
+        near = pool[int(torch.argmax(score).item())]
+        remaining2 = [i for i in pool if i != near]
         if not remaining2:
             raise SampleRejected("UE 无法找到两个独立目标")
         score2 = ((c2w[remaining2, :3, 2] * inp_fwd[None, :]).sum(dim=1))
@@ -427,6 +469,34 @@ def _pick_window_indices(frames: list[dict], scene_json: dict, source: str,
         if len(set(target_idx)) != num_targets:
             raise SampleRejected("目标帧重复")
     return input_idx, target_idx
+
+
+def _pick_window_indices(frames: list[dict], scene_json: dict, source: str,
+                         num_inputs: int, num_targets: int, rng: np.random.Generator,
+                         eval_mode: bool = False, face_frames: set[int] | None = None):
+    """UE：按 QC accepted 脸帧引导重抽，直到 ≥3 个输入 + 2 个目标都是 accepted 帧。
+
+    实现文档 §“训练时优先脸可见的窗口，至少 3 个输入和 2 个目标有可靠脸区”。
+    其它来源与原来一致（直接 _once）。
+    """
+    if source == "ue" and num_targets == 2 and face_frames:
+        last = None
+        for _ in range(64):
+            try:
+                in_idx, tg_idx = _pick_window_indices_once(
+                    frames, scene_json, source, num_inputs, num_targets, rng,
+                    eval_mode=eval_mode, face_frames=face_frames)
+            except SampleRejected as exc:
+                last = exc
+                continue
+            n_face_in = sum(1 for i in in_idx if i in face_frames)
+            if n_face_in >= 3 and all(i in face_frames for i in tg_idx):
+                return in_idx, tg_idx
+            last = SampleRejected(f"UE 窗口脸区不足 in={n_face_in} tg={tg_idx}")
+        if last is not None:
+            raise last
+    return _pick_window_indices_once(frames, scene_json, source, num_inputs, num_targets, rng,
+                                     eval_mode=eval_mode, face_frames=face_frames)
 
 
 def load_window_sample(scene_path: Path, source: str, cfg: Any, rng: np.random.Generator,
@@ -454,7 +524,11 @@ def load_window_sample(scene_path: Path, source: str, cfg: Any, rng: np.random.G
         if any(x < 0 or x >= len(frames) for x in in_idx + tg_idx):
             raise SampleRejected("index_override 越界")
     else:
-        in_idx, tg_idx = _pick_window_indices(frames, sjson, source, num_inputs, num_targets, rng, eval_mode=eval_mode)
+        face_frames = None
+        if source == "ue" and num_targets:
+            face_frames = _ue_accepted_frames().get(str(sjson.get("scene_name") or scene_dir.name))
+        in_idx, tg_idx = _pick_window_indices(frames, sjson, source, num_inputs, num_targets, rng,
+                                              eval_mode=eval_mode, face_frames=face_frames)
     th, tw = int(cfg.data.resize_h), int(cfg.data.resize_w)
     crop = bool(cfg.data.get("square_crop", True))
     erode_px = int(cfg.data.get("depth_erode_px", 1))
@@ -627,6 +701,16 @@ class A4WindowDataset:
         self.manifest = manifest
         self.cfg = cfg
         self.repo = repo
+        # QC accepted 帧表（ue_face_qc/frames_shard*of20.csv）在 a4_data 目录下；
+        # 训练时 A4_MANIFEST 指向 snapshot 副本，所以从清单里的 ue train_list 反推目录。
+        global _UE_FACE_QC_DIR
+        try:
+            tl = Path(manifest["sources"]["ue"]["train_list"])
+            if not tl.is_absolute():
+                tl = (Path(manifest["_dir"]) / tl).resolve()
+            _UE_FACE_QC_DIR = tl.parent.parent / "ue_face_qc"
+        except Exception:
+            _UE_FACE_QC_DIR = None
         self.max_attempts = int(max_attempts)
         self.scene_paths: dict[str, list[Path]] = {}
         self.scene_meta: dict[str, dict] = {}
