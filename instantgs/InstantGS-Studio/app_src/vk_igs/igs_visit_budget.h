@@ -109,9 +109,10 @@ public:
     // Redistribute only actual opportunities left in [begin,end). Projected
     // counts include all scheduled views to avoid paying the same debt twice.
     int coverTail(std::vector<Pair>& pairs,int first,int begin,int end,int goal,
-                  int reserve) const {
-        if(size!=40 || first>begin || begin>=end || end>int(pairs.size()))return 0;
-        std::array<int,40> projected{},left{};
+                  int reserve,int tailSize=8,int gainCap=40) const {
+        if(size!=40 || first<0 || first>begin || begin>=end || end>int(pairs.size()) ||
+           tailSize<1 || tailSize>=size)return 0;
+        std::array<int,40> projected{},left{},gained{};
         std::array<int,40> order{};
         for(int i=0;i<size;++i) {
             projected[i]=visits(i);
@@ -120,7 +121,7 @@ public:
         // Raw filenames have zero-padded frame IDs. Solver row order can change.
         std::sort(order.begin(),order.end(),[&](int a,int b){return names[id[a]]<names[id[b]];});
         std::array<bool,40> late{};
-        for(int i=size-8;i<size;++i)late[order[i]]=true;
+        for(int i=size-tailSize;i<size;++i)late[order[i]]=true;
         for(int k=first;k<int(pairs.size());++k)for(auto i:pairs[k]) {
             ++projected[i];
             if(k>=begin && k<end)++left[i];
@@ -133,10 +134,10 @@ public:
             for(int k=begin;k<end;++k)if(!used[k])for(int j=0;j<2;++j) {
                 const auto donor=pairs[k][j];
                 if(late[donor] || left[donor]<=reserve)continue;
-                for(int r=size-8;r<size;++r) {
+                for(int r=size-tailSize;r<size;++r) {
                     const uint32_t i=order[r];
                     const int gap=goal-projected[i];
-                    if(gap<=0 || projected[donor]<=projected[i]+1 || i==pairs[k][1-j])continue;
+                    if(gap<=0 || gained[i]>=gainCap || projected[donor]<=projected[i]+1 || i==pairs[k][1-j])continue;
                     const auto contains=[&](int p){return pairs[p][0]==i || pairs[p][1]==i;};
                     if((k>first && contains(k-1)) || (k+1<int(pairs.size()) && contains(k+1)))continue;
                     const int score=gap*2048+projected[donor];
@@ -149,6 +150,7 @@ public:
             --left[donor];
             donor=uint32_t(next);
             ++projected[next];
+            ++gained[next];
             used[at]=true;
             ++edits;
         }

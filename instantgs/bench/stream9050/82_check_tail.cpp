@@ -42,6 +42,24 @@ int main() {
             }
         }
         assert(changes==edits);
+        before=after;
+        const int hd=budget.coverTail(after,first,480,560,goal,2,16,2);
+        std::array<int,40> visits{};
+        changes=0;
+        for(int k=0;k<600;k++) {
+            assert(after[k][0]!=after[k][1]);
+            for(int j=0;j<2;j++) {
+                if(k>=480)++visits[after[k][j]];
+                if(after[k][j]!=before[k][j]) {
+                    assert(k>=480 && k<560);
+                    assert(paths[before[k][j]]<"clip/raw_1024");
+                    assert(paths[after[k][j]]>="clip/raw_1024");
+                    ++changes;
+                }
+            }
+        }
+        assert(changes==hd);
+        for(int v:visits)assert(v>=4 && v<=8);
         for(int i=0;i<40;i++)if(paths[i]>="clip/raw_1032")assert(budget.visits(i)==0);
     }
     puts("24 timing, deficit and camera-reordering tests passed");

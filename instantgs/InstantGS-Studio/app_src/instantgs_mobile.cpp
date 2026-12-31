@@ -3001,13 +3001,15 @@ void Execute(void *,void *ptr) {
             *std::min_element(lastVisit.begin(),lastVisit.end())<pairSteps-40))
         return fail("High visit budget requires a complete 600-step plan");
     const int goal=online?knob("_DEBT",30):0;
+    const int cover=online?knob("_COVER",30):0;
+    if(cover && (!goal || cover<12))return fail("COVER requires DEBT and a valid target");
     if(goal && (goal<12 || highVisitRate || catchUp || pairSteps!=600 || fullN!=40 ||
                 lowSteps!=480 || quarterSteps!=300 || finalRate!=40 || visitRate!=25 ||
                 adaptiveViews || solo || timed))
         return fail("DEBT needs the fixed online 600 visit plan");
     VisitBudget budget;
     std::vector<VisitBudget::Pair> adjusted;
-    int midTransfers=0;
+    int midTransfers=0,highTransfers=0;
     std::ostringstream forecastLog;
     const bool dumpPairs=online && j.name.find("DUMP_INPUT")!=std::string::npos;
     std::ostringstream visitLog;
@@ -3091,6 +3093,10 @@ void Execute(void *,void *ptr) {
                         forecastLog<<(k==step?"":",")<<adjusted[k][0]<<','<<adjusted[k][1];
                     midTransfers=budget.coverTail(adjusted,step,std::max(step,quarterSteps),
                                                   lowSteps,goal,1);
+                    // The last two batches (24->32->40) arrive late. Budget
+                    // at most two HD transfers per view, preserving IM01.
+                    if(cover)highTransfers=budget.coverTail(adjusted,step,lowSteps,pairSteps-40,
+                                                           cover,2,16,2);
                 }
                 resetPairs();
             }
@@ -3766,7 +3772,8 @@ void Execute(void *,void *ptr) {
         r<<R"(,"catchUp":)"<<int(catchUp)<<R"(,"finalRate":)"<<finalRate<<R"(,"visitRate":)"<<visitRate<<R"(,"highVisitRate":)"<<highVisitRate<<R"(,"visitCounts":[)";
         for(int i=0;i<n;++i)r<<(i?",":"")<<budget.visits(i);
         r<<']';
-        r<<R"(,"debtGoal":)"<<goal<<R"(,"midTransfers":)"<<midTransfers;
+        r<<R"(,"debtGoal":)"<<goal<<R"(,"midTransfers":)"<<midTransfers
+         <<R"(,"coverGoal":)"<<cover<<R"(,"highTransfers":)"<<highTransfers;
         if(goal && dumpPairs)r<<R"(,"forecast":[)"<<forecastLog.str()<<']';
         if(dumpPairs)r<<R"(,"visitPairs":[)"<<visitLog.str()<<']';
     }
