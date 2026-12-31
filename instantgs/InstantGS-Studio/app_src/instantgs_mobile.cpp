@@ -19,6 +19,7 @@
 #endif
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <thread>
 #include <array>
 #include <cmath>
@@ -2955,6 +2956,10 @@ void Execute(void *,void *ptr) {
     int peakSubmitStep=0,peakSubmitPairs=0;
     std::vector<IgsGaussGpu> inG,outG;
     bool finalized=!online;
+    const bool parallelBuild=online && j.name.find("_ASYNCSEED")!=std::string::npos;
+    const bool injectLive=online && j.name.find("_INJECT")!=std::string::npos;
+    std::future<LiveBatch> building;
+    int buildStep=0;
     std::vector<int> available;
     const int visitRate=online?knob("_VISIT",99):0;
     const int highVisitRate=online?knob("_HVIS",50):0;
@@ -2987,42 +2992,43 @@ void Execute(void *,void *ptr) {
         if (cancelled.load()) return fail("已取消");
         if(!finalized) {
             if(MonoNowMs()-start>30000)return fail("Timed out waiting for final cameras");
-            Input next;
-            {
-                std::lock_guard<std::mutex> lock(inputMutex);
-                if(pending.directory==window || pending.directory==j.work) {
-                    next=std::move(pending);
-                    pending=Input{};
+            if(!building.valid()) {
+                Input next;
+                {
+                    std::lock_guard<std::mutex> lock(inputMutex);
+                    if(pending.directory==window || pending.directory==j.work) {
+                        next=std::move(pending);
+                        pending=Input{};
+                    }
+                }
+                if(!next.directory.empty()) {
+                    const bool final=next.directory==j.work;
+                    const size_t count=next.cameras.size();
+                    if(count<10 || count>40 || next.rgb.size()!=count || next.rawPaths.size()!=count ||
+                       next.landmarks.size()<24 || (final && count!=40))
+                        return fail("Incomplete online pose update");
+                    buildStep=step;
+                    // Deferred fallback also handles thread resource pressure.
+                    const auto policy=parallelBuild ? std::launch::async | std::launch::deferred
+                                                    : std::launch::deferred;
+                    building=std::async(policy,BuildLive,std::move(next),input.rawPaths,
+                                        injectLive,final && dumpPairs);
                 }
             }
-            if(!next.directory.empty()) {
+            if(building.valid() && (step>=lowSteps ||
+                building.wait_for(std::chrono::seconds(0))!=std::future_status::timeout)) {
                 const double change=MonoNowMs();
+                auto batch=building.get();
+                auto& next=batch.input;
+                auto& updated=batch.views;
                 const bool final=next.directory==j.work;
-                const int count=int(next.cameras.size());
-                if(count<10 || count>40 || next.rgb.size()!=size_t(count) || next.landmarks.size()<24 ||
-                   (final && count!=40))return fail("Incomplete online pose update");
-                if(final && j.name.find("DUMP_INPUT")!=std::string::npos)DumpInput(next,j.work);
-                std::vector<View> updated(count);
-                TrainFor(count,[&](int i,int) {
-                    updated[i].init(next.cameras[i],next.rgb[i]);
-                    updated[i].makeQuarter();
-                });
-                next.rgb.clear();
-                std::vector<V> xyz;
-                std::vector<float> z;
-                for(auto& p:next.landmarks) {
-                    V v{p[0],p[1],p[2]};
-                    if(!std::isfinite(v.dot(v)))continue;
-                    xyz.push_back(v);
-                    float d=updated[count/2].camera(v).z;
-                    if(d>.01f)z.push_back(d);
-                }
-                if(z.size()<12)return fail("Missing online scale");
+                const int count=int(updated.size());
+                if(batch.depths.size()<12)return fail("Missing online scale");
                 streamLog<<(streamLog.tellp()>0?",":"")<<R"({"at":)"<<step<<R"(,"from":)"<<n
-                         <<R"(,"to":)"<<count<<R"(,"final":)"<<int(final);
+                         <<R"(,"to":)"<<count<<R"(,"final":)"<<int(final)
+                         <<R"(,"built":)"<<buildStep<<R"(,"buildMs":)"<<batch.buildMs;
                 if(j.name.find("_REBASE")!=std::string::npos && step &&
-                   !RebaseLive(input,next,views,updated,*vkTrainer,streamLog,xyz,
-                               j.name.find("_INJECT")!=std::string::npos))
+                   !RebaseLive(input,next,views,updated,*vkTrainer,streamLog,batch,injectLive))
                     return fail("Unstable online pose registration");
                 if(final) {
                     std::vector<IgsFloat4> centers;
@@ -3032,8 +3038,8 @@ void Execute(void *,void *ptr) {
                 streamLog<<R"(,"ms":)"<<(MonoNowMs()-change)<<'}';
                 if(!budget.bind(next.rawPaths,count))return fail("Invalid camera identities");
                 views.swap(updated);
-                points.swap(xyz);
-                model.depthUnit=Med(z);
+                points.swap(batch.points);
+                model.depthUnit=Med(batch.depths);
                 input=std::move(next);
                 n=count;
                 packedWidth=0;

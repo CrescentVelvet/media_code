@@ -1,15 +1,68 @@
+// Build only from a private snapshot. GPU state is touched by the training
+// thread after the future is ready, never by the image/seed worker.
+struct LiveBatch {
+    Input input;
+    std::vector<View> views;
+    std::vector<V> points;
+    std::vector<float> depths;
+    std::vector<Gaussian> candidates;
+    size_t fresh=0;
+    double buildMs=0;
+};
+
+static std::string LiveLeaf(const std::string& path) {
+    return path.substr(path.find_last_of('/')+1);
+}
+
+static LiveBatch BuildLive(Input next,std::vector<std::string> previous,bool inject,bool dump) {
+    const double start=MonoNowMs();
+    LiveBatch b;
+    if(dump)DumpInput(next,next.directory);
+    const int count=int(next.cameras.size());
+    b.views.resize(count);
+    TrainFor(count,[&](int i,int) {
+        b.views[i].init(next.cameras[i],next.rgb[i]);
+        b.views[i].makeQuarter();
+    });
+    next.rgb.clear();
+    for(auto& p:next.landmarks) {
+        V v{p[0],p[1],p[2]};
+        if(!std::isfinite(v.dot(v)))continue;
+        b.points.push_back(v);
+        float d=b.views[count/2].camera(v).z;
+        if(d>.01f)b.depths.push_back(d);
+    }
+    if(inject && b.depths.size()>=12) {
+        std::vector<int> fresh;
+        for(int i=0;i<count;++i) {
+            const auto leaf=LiveLeaf(next.rawPaths[i]);
+            if(std::none_of(previous.begin(),previous.end(),[&](const std::string& p){
+                return LiveLeaf(p)==leaf;
+            }))fresh.push_back(i);
+        }
+        b.fresh=fresh.size();
+        std::vector<std::vector<Gaussian>> sets(fresh.size());
+        TrainFor(int(fresh.size()),[&](int i,int){
+            Seed(b.views,b.points,fresh[i],sets[i],true,true,84000.f,true,false,false,false,true);
+        });
+        for(auto& group:sets)b.candidates.insert(b.candidates.end(),group.begin(),group.end());
+    }
+    b.input=std::move(next);
+    b.buildMs=MonoNowMs()-start;
+    return b;
+}
+
 // Register the two pose solutions using shared camera identities. Geometry
 // lives in the solver frame, so never infer scale from the depth histogram
 // of a moving camera. Splat order and the higher-order SH planes stay fixed.
 static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& old,
                        const std::vector<View>& now,IgsVkTrainer& gpu,std::ostringstream& report,
-                       const std::vector<V>& xyz,bool inject) {
-    auto leaf=[](const std::string& path){return path.substr(path.find_last_of('/')+1);};
+                       LiveBatch& batch,bool inject) {
     if(a.rawPaths.size()!=old.size() || b.rawPaths.size()!=now.size())return false;
     struct Match {int src,dst;};
     std::vector<Match> matches;
     for(int i=0;i<int(old.size());++i)for(int j=0;j<int(now.size());++j)
-        if(leaf(a.rawPaths[i])==leaf(b.rawPaths[j])) {
+        if(LiveLeaf(a.rawPaths[i])==LiveLeaf(b.rawPaths[j])) {
             // Different directories may contain other clips with the same names.
             for(size_t p=0;p<old[i].hi.size();p+=1021)
                 if(Sad(old[i].hi[p],now[j].hi[p])>1.e-6f)return false;
@@ -77,19 +130,8 @@ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& ol
     // the pool or skipping any scheduled density event.
     std::vector<uint32_t> replaced;
     if(inject) {
-        std::vector<int> fresh;
-        for(int j=0;j<int(now.size());++j) {
-            bool known=false;
-            for(auto& m:matches)known|=m.dst==j;
-            if(!known)fresh.push_back(j);
-        }
-        std::vector<std::vector<Gaussian>> sets(fresh.size());
-        TrainFor(int(fresh.size()),[&](int i,int){
-            Seed(now,xyz,fresh[i],sets[i],true,true,84000.f,true,false,false,false,true);
-        });
-        std::vector<Gaussian> candidates;
-        for(auto& group:sets)candidates.insert(candidates.end(),group.begin(),group.end());
-        const size_t quota=std::min(states.size()/3,44000*fresh.size()/now.size());
+        auto& candidates=batch.candidates;
+        const size_t quota=std::min(states.size()/3,44000*batch.fresh/now.size());
         if(quota && !candidates.empty()) {
             OrderByPosition(candidates,quota,true);
             std::vector<uint32_t> ids(states.size());
