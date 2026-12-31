@@ -4,6 +4,31 @@
 {
     uint bit=1u<<j;
     bool hit0=(bits0&bit)!=0u, hit1=(bits1&bit)!=0u;
+#ifdef K_BACKWARD_SINGLE
+    // If no lane needs both rows, evaluate just the participating pixel.
+    // Non-participants have zero kernel and leave both pixel states alone.
+    if((doubles&bit)==0u) {
+        vec2 d=vec2(dx,float(hit0?py0:py1)+0.5-uv.y);
+        vec2 q=conic_apply(p.conic.xyz,d);
+        float kernel=exp2(-0.7213475204444817*max(0.0,dot(d,q)));
+        if(!hit0 && !hit1)kernel=0.0;
+        float a=alphaScale*kernel;
+        float tr=hit0?tpre0:tpre1;
+        vec3 grad=hit0?grad0:grad1;
+        vec3 rgb=grad*(tr*a);
+        gx=rgb.x;gy=rgb.y;gz=rgb.z;
+        float front=tr*dot(grad,color);
+        float rest=hit0?remain0:remain1;
+        float adj=(front-rest)/(1.0-a);
+        rest-=a*front;
+        tr*=1.0-a;
+        remain0=hit0?rest:remain0; remain1=hit1?rest:remain1;
+        tpre0=hit0?tr:tpre0; tpre1=hit1?tr:tpre1;
+        ga=adj*kernel;
+        vec2 m=(adj*a)*q;
+        gu=m.x;gv=m.y;gs=m.x*q.x;gxyyy=m*q.y;
+    } else
+#endif
 #ifdef K_BACKWARD_SPAN
     if(hit0||hit1)
 #endif

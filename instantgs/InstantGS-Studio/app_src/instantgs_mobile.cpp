@@ -2448,6 +2448,7 @@ void Execute(void *,void *ptr) {
         return fail("GPU03 needs Studio TUNE LIGHT ATOM and 336 DUO");
     const bool hiBack=j.name.find("_GPU06")!=std::string::npos;
     const uint32_t hiVariant=!hiBack?0u:
+        j.name.find("_GPU13")!=std::string::npos?9u:
         j.name.find("_GPU11")!=std::string::npos?(j.name.find("_IDSONLY")!=std::string::npos?8u:7u):
         j.name.find("_VEC2")!=std::string::npos?5u:
         j.name.find("_HIT2")!=std::string::npos?6u:j.name.find("_RESID")!=std::string::npos?3u:

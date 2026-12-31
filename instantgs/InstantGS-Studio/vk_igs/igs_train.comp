@@ -14,7 +14,7 @@
 // Separate the adjoint rewrite from the reduction and store variants.
 // Reuse paired vertical pixel math with the degree-aware GPU-04
 // scatter. Unlike the old TWIN/SPAN pipelines, keep private gradients.
-#if defined(K_BACKWARD_GATHER) || defined(K_BACKWARD_IDS)
+#if defined(K_BACKWARD_GATHER) || defined(K_BACKWARD_IDS) || defined(K_BACKWARD_SINGLE)
 #define K_BACKWARD_VEC2
 #endif
 #ifdef K_BACKWARD_GATHER
@@ -1675,6 +1675,10 @@ void backward() {
         uint remaining=bits0;
 #else
         uint remaining=subgroupOr(bits0|bits1);
+#ifdef K_BACKWARD_SINGLE
+        // One uniform decision per splat. Test 32 splats with one subgroup op.
+        uint doubles=subgroupOr(bits0&bits1);
+#endif
 #endif
 #if defined(K_BACKWARD_GATHER) || defined(K_BACKWARD_IDS)
         // Fetch the entire packed entry: the high bits identify the private
