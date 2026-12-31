@@ -24,6 +24,7 @@ def load(name, path):
 
 a4 = load("_a4_core", HERE / "143_a4_geometry_core.py")
 m144 = load("_a4_144", HERE / "144_train_a4.py")
+probe201 = load("_a4_144b", HERE / "144b_probe_a4_201.py")
 m146 = load("_a4_146", HERE / "146_prepare_a4_data.py")
 kc = load("_a4_kc", HERE / "11_known_camera_two_expert.py")
 
@@ -109,6 +110,33 @@ def check_average_camera():
             raise AssertionError("invalid average camera accepted")
 
 
+def check_probe_localization():
+    class VaryingBackward(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            ctx.count = 0
+            return x.clone()
+
+        @staticmethod
+        def backward(ctx, grad):
+            ctx.count += 1
+            return grad * ctx.count
+
+    for in_loss in (True, False):
+        p = torch.tensor([2.0], requires_grad=True)
+        s3 = p * 3
+        dpt = s3 * 2 if in_loss else VaryingBackward.apply(s3)
+        xyz = dpt + 1
+        loss = (VaryingBackward.apply(xyz) if in_loss else xyz).sum()
+        terms = {"total": loss, "raw": {"input_distance": loss}, "stats": {}}
+        result = probe201.probe_graph(m144._grad_difference, terms, {"xyz": xyz},
+                                      {"dpt_out": dpt, "s3_patch_tokens": s3}, {"p": p})
+        assert result["loss_to_fields"]["input_distance"]["xyz"]["changed"] == int(in_loss)
+        assert result["full_backward"]["trainable"]["changed"] == 1
+        assert result["repeat_fixed_fields"]["trainable"]["changed"] == int(not in_loss)
+        assert p.grad is None
+
+
 def check_continuation(root, model, cfg, batch):
     core = m144.a4
     device = torch.device("cpu")
@@ -148,6 +176,14 @@ def check_continuation(root, model, cfg, batch):
     replica[name].view(-1)[0] += 1
     diff = m144._grad_difference(online, replica)
     assert diff["changed"] == 1 and diff["worst"] == name
+    before = m144._continuation_start(*live, batch)
+    g, cams, feats = m144._forward_sample(net, batch, amp=False, return_features=True)
+    terms = core.geometry_loss_terms(net, g, cams, batch, step=201)
+    fields = {k: getattr(g, k) for k in ("xyz", "scale", "rotation", "opacity")}
+    r = probe201.probe_graph(m144._grad_difference, terms, fields, feats, core.trainable_named_params(net))
+    for key in ("full_backward", "first_vs_fixed_fields", "repeat_fixed_fields"):
+        assert r[key]["trainable"]["changed"] == 0
+    assert before == m144._continuation_start(*live, batch)
 
 
 def main():
@@ -155,6 +191,7 @@ def main():
         root = Path(td)
         check_snapshot_qc(root)
         check_average_camera()
+        check_probe_localization()
         img, dep, mask = make_assets(root / "assets")
         # 五源最小场景
         ue_final = [make_scene(root / "ue" / f"ue_final_{i}" / "opencv_cameras.json", f"ue_final_{i}", img, dep, mask,
