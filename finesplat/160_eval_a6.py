@@ -2118,7 +2118,7 @@ def _missing_required(r: dict[str, Any], required: list[str]) -> list[str]:
     return [m for m in required if not _finite(r.get(m))]
 
 
-def main() -> int:
+def main(*, expanded_wild=None) -> int:
     ap = argparse.ArgumentParser(description="E6-2-A6 specialized evaluation (raw metrics)")
     ap.add_argument("--repo", default="")
     ap.add_argument("--cfg", default="")
@@ -2198,6 +2198,10 @@ def main() -> int:
     labels = list(ckpts)
     ref_label = labels[0]
     domains = [x.strip() for x in a.domains.split(",") if x.strip()]
+    # Only the A7 wrapper supplies a checked, fixed-window extension.
+    expanded = "wildrgbd_expanded"
+    if expanded_wild is not None and "wildrgbd_original" in domains and expanded not in domains:
+        domains.append(expanded)
     roi_map = _load_roi_json(a.roi_json)
     if a.hisi_root and "hisilicon" not in domains:
         domains.append("hisilicon")
@@ -2219,7 +2223,7 @@ def main() -> int:
         return M145.load_ckpt_model(lab, ckpts[lab], cfg, Model, device)
 
     for dom in domains:
-        if dom == "wildrgbd_expanded":
+        if dom == expanded and expanded_wild is None:
             summary["domains"][dom] = {
                 "status": "not_enabled",
                 "reason": "A6 仅使用 cake/cellphone/razor 原始 30 例验证；全量扩展验证集未启用，禁止复制原 30 例冒充"}
@@ -2348,8 +2352,10 @@ def main() -> int:
             }
             continue
 
-        if dom in ("hypersim", "dl3dv", "wildrgbd_original", "scannetpp"):
+        if dom in ("hypersim", "dl3dv", "wildrgbd_original", "scannetpp", expanded):
+            metric_domain = "wildrgbd_original" if dom == expanded else dom
             key = {"hypersim": "hypersim_val",
+                   expanded: expanded,
                    "dl3dv": "dl3dv_dev" if a.split == "dev" else "dl3dv_test",
                    "wildrgbd_original": "wildrgbd_original",
                    "scannetpp": "scannetpp_val"}[dom]
@@ -2366,7 +2372,10 @@ def main() -> int:
                 summary["domains"][dom] = {"status": "missing", "reason": f"{key} 验证清单为空"}
                 issues.append(f"{dom}: {key} 验证清单为空")
                 continue
-            if dom == "scannetpp":
+            if dom == expanded:
+                plan_meta, plan_issues, blockers = _plan_scale_gate(
+                    raw_paths, 430, dom, a.limit, "Wild46 requires all 430 new validation scenes")
+            elif dom == "scannetpp":
                 plan_meta, plan_issues, blockers = _validate_scannetpp_plan(manifest, raw_paths, a.limit)
             elif dom == "dl3dv" and a.split == "test":
                 plan_meta, plan_issues, blockers = _validate_dl3dv_test_plan(manifest, raw_paths, a.limit)
@@ -2387,7 +2396,7 @@ def main() -> int:
             planned = len(units)
             window_meta_by_unit: dict[str, dict[str, Any]] = {}
             metrics = {"hypersim": HYPER_METRICS, "dl3dv": DL3DV_METRICS,
-                       "wildrgbd_original": WILD_METRICS, "scannetpp": SCANNET_METRICS}[dom]
+                       "wildrgbd_original": WILD_METRICS, "scannetpp": SCANNET_METRICS}[metric_domain]
             hs_gt, denominators = {}, None
             if available and dom == "hypersim":
                 report = audit_region_masks(manifest, out/"region_mask_audit.json", mask_index=mask_index)
@@ -2413,6 +2422,11 @@ def main() -> int:
                             r = evaluate_scannetpp_a6(model, lab, path, cfg, device,
                                                       seed_base + 25000 + ui, window_kind=wk)
                             r = _flatten_hypersim(r)
+                        elif dom == expanded:
+                            r = expanded_wild(model, lab, path, cfg, device, seed_base + 30000 + ui)
+                            signature = (r["input_indices"], r["input_hash"])
+                            if window_meta_by_unit.setdefault(unit_key, signature) != signature:
+                                raise ValueError("unpaired Wild46 input")
                         elif dom == "wildrgbd_original":
                             cat = path.parent.parent.name.lower()
                             r = M145.evaluate_wildrgbd_scene(model, lab, path, cfg, device,
@@ -2438,7 +2452,7 @@ def main() -> int:
                         (out / "per_scene" / dom).mkdir(parents=True, exist_ok=True)
                         with open(out / "per_scene" / dom / f"{lab}.jsonl", "a", encoding="utf-8") as f:
                             f.write(json.dumps(r, ensure_ascii=False, default=_json_default) + "\n")
-                        required = REQUIRED_METRICS[dom]
+                        required = REQUIRED_METRICS[metric_domain]
                         if hs_gt:
                             required = [k for k in required if k not in r["gt_unavailable"]]
                         miss = _missing_required(r, required)
@@ -2460,10 +2474,10 @@ def main() -> int:
                     torch.cuda.empty_cache()
             labels_summary = {l: _mean_metrics(rows_by_label[l], metrics) for l in labels}
             primary = {"hypersim": "tgt_mae_m", "scannetpp": "tgt_depth_mae_m",
-                       "wildrgbd_original": "in_mae_m", "dl3dv": "heldout_psnr"}[dom]
+                       "wildrgbd_original": "in_mae_m", "dl3dv": "heldout_psnr"}[metric_domain]
             worst = {l: _worst3(rows_by_label[l], primary, l) for l in labels}
             acc = _accounting(planned, ok_keys, failures, ref_label, labels, worst3_metrics=worst)
-            cov = {l: _metric_coverage(rows_by_label[l], REQUIRED_METRICS[dom], planned, l, denominators)
+            cov = {l: _metric_coverage(rows_by_label[l], REQUIRED_METRICS[metric_domain], planned, l, denominators)
                    for l in labels}
             extra: dict[str, Any] = {
                 "n_scenes": len(paths), "n_units": planned, "scope": plan_meta.get("scope"),
@@ -2474,7 +2488,7 @@ def main() -> int:
                                              for l, cv in cov.items()
                                              if any(not c["complete"] for c in cv.values())},
             }
-            if dom == "wildrgbd_original":
+            if metric_domain == "wildrgbd_original":
                 cats = sorted({str(r.get("category", "unknown")) for rows in rows_by_label.values() for r in rows})
                 extra["by_category"] = {
                     c: {l: _mean_metrics([r for r in rows_by_label[l]
@@ -2581,7 +2595,7 @@ def main() -> int:
         raise SystemExit(f"❌ 未知域名: {dom}")
 
     # ---------------- final gating (strict: any issue blocks) ----------------
-    paired_domains = {"ue", "hypersim", "dl3dv", "wildrgbd_original", "scannetpp", "hisilicon"}
+    paired_domains = {"ue", "hypersim", "dl3dv", "wildrgbd_original", "scannetpp", "hisilicon", expanded}
     for dom, ent in summary["domains"].items():
         if ent.get("status") == "not_enabled":
             continue

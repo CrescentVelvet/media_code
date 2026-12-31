@@ -210,7 +210,12 @@ class A6StepSampler:
             self.source_indices[src] = idxs_sorted
 
         wild_cats = self.manifest.get("wildrgbd_categories") or {}
-        if set(wild_cats) != {"cake", "cellphone", "razor"}:
+        if self.manifest.get("wild46"):
+            if not (self.manifest.get("experiment") == "E6-2-A7" and getattr(config, "a7", None)
+                    and self.manifest["wild46"]["version"] == 1 and len(wild_cats) == 46
+                    and set(wild_cats) == set(self.manifest["wild46"]["categories"])):
+                raise ValueError("A7 Wild46 分组或实验身份错误")
+        elif set(wild_cats) != {"cake", "cellphone", "razor"}:
             raise ValueError("A6 manifest 缺 WildRGB-D 类别分组")
         self.wild_categories: dict[str, list[int]] = {}
         wild_seen: set[int] = set()
@@ -345,10 +350,18 @@ def fixed_windows(sampler):
     windows = []
     for src, count in zip(SOURCE_NAMES, (4, 6, 4, 4, 3, 6, 5)):
         for i in range(count):
-            cat = sampler.wild_cat_names[i] if src == "wildrgbd" else None
+            cat = None
+            if src == "wildrgbd":
+                # Retain one historical anchor. Don't select the first three
+                # alphabetical categories after adding 43 new categories.
+                cat = (("cake", "keyboard", "stuffed_toy")[i] if len(sampler.wild_cat_names) == 46
+                       else sampler.wild_cat_names[i])
             pool = sampler.wild_categories[cat] if cat else sampler.source_indices[src]
             tag = cat or src
             idx = sampler._scene_from_cycle(tag, pool, 0 if cat else i)
             seed = stable_seed("fixed", sampler.seed, tag, i) % 2**32
             windows.append((src, (idx, 0, seed)))
+    if len(sampler.wild_cat_names)==46 and sampler.manifest["windows32"]:
+        if windows != [(w["source"], tuple(w["planned"])) for w in sampler.manifest["windows32"]]:
+            raise ValueError("A7 fixed windows differ from audited plan")
     return windows

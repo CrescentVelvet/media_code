@@ -72,7 +72,7 @@ files=(11_known_camera_two_expert 12_register_known_camera_model 12d_register_de
        158_patch_a6_repo 159_check_a6 160_eval_a6 161_calibrate_a6 162_prepare_a6_hs_masks
        23_prepare_dl3dv a7_switch a7_evidence a7_audit
        a6_runtime a6_data a6_step_sampler a7_model a7_state a7_probe a7_calibration
-       163_train_a7 164_prepare_a7_data 165_eval_a7 166_decide_a7)
+       163_train_a7 164_prepare_a7_data 165_eval_a7 166_decide_a7 170_expand_a7_wild)
 for f in "${files[@]}"; do cp "$fs/$f.py" "$snap/" || die "缺快照依赖 $f"; done
 if [ "$A7_MODE" = data ]; then
     case "${A7_AVAILABLE_DATA:-1}" in

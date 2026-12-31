@@ -48,6 +48,9 @@ def available_policy(m):
 
 def verify(m, rows, counts=data.STRICT_COUNTS, wild_counts=data.WILD):
     available = available_policy(m)
+    if "wild46" in m:
+        require(available, "Wild46 requires official splits")
+        return private_module("170_expand_a7_wild").verify(m, rows)
     extras = {}
     paths = [Path(x) for x in m["source_scene_lists"]["wildrgbd"]]
     with nullcontext() if available else adapter(paths, extras):

@@ -614,10 +614,11 @@ def evaluate_hypersim_scene(model, label: str, path: Path, cfg, device: torch.de
 
 
 def evaluate_wildrgbd_scene(model, label: str, path: Path, cfg, device: torch.device, seed: int,
-                           category: str | None = None):
+                           category: str | None = None, *, index_override=None):
     rng = np.random.default_rng(seed)
     sample = m144.load_window_sample(path, "wildrgbd", cfg, rng, num_inputs=10, num_targets=0,
-                                     load_target_images=False, load_regions=False, eval_mode=True)
+                                     load_target_images=False, load_regions=False, eval_mode=True,
+                                     index_override=index_override)
     batch = m144.collate_a4(sample)
     g, cams, feats, inp, tgt = _forward_a4_eval(model, batch, device, return_features=False)
     h, w = int(model.height), int(model.width)

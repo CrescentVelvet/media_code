@@ -6,7 +6,7 @@ from pathlib import Path
 import torch
 from torch.utils.data import default_collate
 
-from a6_step_sampler import fixed_windows
+from a6_step_sampler import fixed_windows, stable_seed, SOURCE_NAMES
 from a7_model import private_module, require
 from a7_probe import write
 
@@ -22,6 +22,32 @@ def window(sample, source, item):
                 sample_seed=int(sample["sample_seed"]), retries=json.loads(sample["retries"]),
                 context=sample["input_indices"].flatten().tolist(),
                 targets=sample["target_indices"].flatten().tolist())
+
+
+def verify_windows(m, ordered):
+    rows = m["windows32"]
+    sources = [src for src in SOURCE_NAMES for _ in range(cal.WINDOW_COUNTS[src])]
+    require([r["source"] for r in rows]==sources and len({r["scene"] for r in rows})==32,
+            "fixed calibration distribution")
+    require([Path(r["scene"]).parts[-3] for r in rows if r["source"]=="wildrgbd"]
+            ==["cake","keyboard","stuffed_toy"], "fixed Wild categories")
+    for r in rows:
+        idx,bucket,seed = r["planned"]
+        p,ids = r["scene"],r["targets"]
+        excluded = m["excluded_frames"].get(p,{})
+        require(0<=idx<len(ordered) and ordered[idx]==p and p in m["source_scene_lists"][r["source"]]
+                and bucket==0 and len(r["retries"])<=1 and all(e["path"]==p for e in r["retries"])
+                and r["sample_seed"]==(stable_seed(seed,1)%2**32 if r["retries"] else seed)
+                and len(ids)==len(set(ids))==15 and r["context"]==ids[:10]
+                and all(type(i) is int and i>=0 and str(i) not in excluded for i in ids),
+                "fixed calibration window "+p)
+
+
+def checked_window(sampler, sample, src, item, index):
+    w = window(sample, src, item)
+    if "wild46" in sampler.manifest:
+        require(w==sampler.manifest["windows32"][index], "changed fixed window "+src)
+    return w
 
 
 def summarize(rows, anchor):
@@ -78,9 +104,10 @@ def measure(model, sampler, bind, anchor, out, device):
     try:
         for src, item in fixed_windows(sampler):
             sample = sampler.dataset[item]
+            selected = checked_window(sampler,sample,src,item,len(report["rows"]))
             pair = build_input_target_dicts(default_collate([sample]), device)
             grad = measure_one(model, pair, src)
-            report["rows"].append(dict(**window(sample, src, item), stats=model._a6_last_stats,
+            report["rows"].append(dict(**selected, stats=model._a6_last_stats,
                                        grad_norm=grad))
             print(f"🔍 {len(report['rows'])}/32 {src}", flush=True)
         agg, lock = summarize(report["rows"], anchor)
@@ -96,8 +123,8 @@ def verify(path, sampler, bind, anchor):
     doc = json.loads(Path(path).read_text(encoding="utf8"))
     require(doc["format"] == FORMAT and doc["status"] == "ok" and doc["bind"] == bind,
             "标定版本、状态或 1K 断点绑定错误")
-    for row, (src, item) in zip(doc["rows"], fixed_windows(sampler), strict=True):
-        for key, value in window(sampler.dataset[item], src, item).items():
+    for i, (row, (src, item)) in enumerate(zip(doc["rows"], fixed_windows(sampler), strict=True)):
+        for key, value in checked_window(sampler, sampler.dataset[item], src, item, i).items():
             require(row[key] == value, f"标定重放不符 {src}/{key}")
     agg, locked = summarize(doc["rows"], anchor)
     require(json.loads(json.dumps(agg)) == doc["aggregate"] and locked == doc["locked"],

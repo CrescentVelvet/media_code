@@ -134,6 +134,30 @@ def hisi(model, label, root, cases, cfg, device, roi, save_dir, out, ply):
     return result
 
 
+def wild_extension(manifest):
+    from collections import Counter
+    valid = manifest["validations"]
+    old, new = valid["wildrgbd_original"], valid["wildrgbd_expanded"]
+    spec = manifest["wild46"]
+    windows = spec["windows"]
+    cats = set(spec["categories"])
+    require(len(old)==30 and len(new)==430 and len(set(old+new))==460
+            and len(cats)==46 and cats==set(manifest["wildrgbd_categories"])
+            and set(new)==set(windows) and set(old+new).isdisjoint(manifest["source_scene_lists"]["wildrgbd"])
+            and Counter(Path(p).parts[-3] for p in old)=={c:10 for c in prep.data.WILD}
+            and Counter(Path(p).parts[-3] for p in old+new)=={c:10 for c in cats}, "Wild46 split")
+
+    def evaluate(model, label, path, cfg, device, seed):
+        fixed = windows[str(path)]
+        ids = fixed["indices"]
+        require(sha(path)==fixed["camera"] and len(set(ids))==len(ids)==10, "Wild46 camera/window")
+        row = ev.M145.evaluate_wildrgbd_scene(model, label, path, cfg, device, seed,
+                                              path.parts[-3], index_override=(ids, []))
+        require(row["input_indices"]==ids and row["n_valid_cells"]>0, "Wild46 invalid evaluation")
+        return row
+    return evaluate
+
+
 def main():
     if "-h" in sys.argv or "--help" in sys.argv:
         print(__doc__, "附加 --ply 可导出海思场。--register-hs 生成候选契约，--hs-policy 读取已审定契约。")
@@ -190,7 +214,7 @@ def main():
          patch.object(ev,"_gaussian_expansion",expansion_stats), \
          patch.object(ev,"evaluate_hisilicon_a6",lambda *x: hisi(*x, out, a.ply)), \
          patch.object(sys, "argv", [sys.argv[0], "--out", str(out), "--cfg", str(cfg), *rest]):
-        rc = ev.main()
+        rc = ev.main(expanded_wild=wild_extension(manifest)) if "wild46" in manifest else ev.main()
     path = out/"summary.json"
     if not path.exists():
         return rc

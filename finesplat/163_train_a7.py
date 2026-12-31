@@ -39,7 +39,8 @@ def load(path):
 def identity(cfg, repo):
     names = ("a7_model.py", "a7_probe.py", "a7_state.py", "a7_calibration.py", "163_train_a7.py",
              "12d_register_depth_supervision_model.py","a7_audit.py","a7_switch.py","a7_evidence.py",
-             "164_prepare_a7_data.py","165_eval_a7.py","166_decide_a7.py","23_prepare_dl3dv.py")
+             "164_prepare_a7_data.py","165_eval_a7.py","166_decide_a7.py","23_prepare_dl3dv.py",
+             "170_expand_a7_wild.py")
     return dict(recipe=a6_runtime.effective_config(cfg), repo=a6_runtime.run_repo_hash(repo),
                 vgg=a6_runtime.vgg_sha256(repo), manifest=sha(cfg.data.a6_manifest),
                 data=sha(cfg.data.data_path), base=a6_runtime.code_hash(HERE),
@@ -226,7 +227,7 @@ def execute(a, cfg, device):
     _, item = fixed_windows(sampler)[0]
     sample = ds[item]
     pair = build_input_target_dicts(default_collate([sample]), device)
-    ident["fixed"] = calibration.window(sample, "hypersim", item)
+    ident["fixed"] = calibration.checked_window(sampler, sample, "hypersim", item, 0)
     if a.mode == "calib":
         ck = load(a.resume)
         check_integrity(ck)

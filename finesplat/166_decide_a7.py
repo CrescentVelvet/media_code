@@ -317,6 +317,24 @@ def merge_hisi(doc, local):
                 domains={**doc["domains"], **local["domains"]}, heldout82_768=local["heldout82_768"])
 
 
+def check_wild46(doc, manifest):
+    domain = "wildrgbd_expanded"
+    result = doc["domains"][domain]
+    acc = result["accounting"]
+    rows = doc["units"][domain]
+    fixed = manifest["wild46"]["windows"]
+    require(result["status"]==acc["status"]=="ok" and result["scope"]=="full"
+            and not result["validation_issues"] and not result["missing_required_metrics"]
+            and acc["planned"]==acc["n_common_paired"]==len(rows)==430 and rows.keys()==fixed.keys()
+            and set(doc["units"]["wildrgbd_original"])==set(manifest["validations"]["wildrgbd_original"]),
+            "Wild46 missing evaluation")
+    for path, pair in rows.items():
+        w = pair["window"]
+        require(w["camera"]==fixed[path]["camera"] and w["input_indices"]==fixed[path]["indices"]
+                and w["input_hash"] and set(pair["scores"])=={"A5","A7"}
+                and all(v["n_valid_cells"]>0 for v in pair["scores"].values()), "Wild46 pairing "+path)
+
+
 def bind_archive(doc):
     """The cluster's full checkpoint, not a user-supplied log aggregate, owns these fields."""
     import torch
@@ -325,6 +343,8 @@ def bind_archive(doc):
         manifest = read(doc["manifest"])
         require(sha(doc["manifest"])==doc["manifest_sha256"] and prep.available_policy(manifest)
                 and manifest["scan_diagnostic"]==doc["scan_diagnostic"], "available manifest mismatch")
+        if "wild46" in manifest:
+            check_wild46(doc, manifest)
     ref = doc["ckpts"]["A7"]
     path = Path(ref["path"])
     require(sha(path)==ref["sha256"], "training checkpoint SHA mismatch")

@@ -497,6 +497,170 @@ class Local(unittest.TestCase):
             with self.assertRaises(ValueError):
                 data.historical(rows,cat,official,{"0"})
 
+    def test_wild46_sampler(self):
+        from collections import Counter
+        from types import SimpleNamespace
+        cats = ["cake","cellphone","razor","keyboard","stuffed_toy"]+[f"c{i}" for i in range(41)]
+        groups = {c:[f"/wild/{c}/{i}/camera" for i in range(2)] for c in cats}
+        pools = {s:[f"/{s}/{i}" for i in range(8)] for s in cal.SOURCE_NAMES}
+        pools["wildrgbd"] = sum(groups.values(),[])
+        paths = sum(pools.values(),[])
+        info = dict(format="E6-2-A6-manifest-v2",status="ok",experiment="E6-2-A7",windows32=[],
+                    wild46=dict(version=1,categories=cats),target_weights=decision.DEFAULT_WEIGHTS,
+                    source_scene_lists=pools,wildrgbd_categories=groups,excluded_frames={})
+        with tempfile.TemporaryDirectory() as d:
+            cfg = OmegaConf.load(m.CONFIG)
+            cfg.data.a6_manifest = str(Path(d)/"manifest")
+            def sampler(**kw):
+                probe.write(cfg.data.a6_manifest,dict(info,**kw))
+                return train.A6StepSampler(SimpleNamespace(data_path=paths),cfg,8,0)
+            obj = sampler()
+            draws = list(obj.iter_records(0,200))
+            self.assertEqual(list(obj.iter_records(100,200)),draws[800:])
+            self.assertEqual(Counter(r["source"] for r in draws),
+                             {k:round(1600*w) for k,w in decision.DEFAULT_WEIGHTS.items()})
+            selected = [paths[r["scene_idx"]] for r in draws if r["source"]=="wildrgbd"]
+            self.assertEqual(len(set(selected)),80)
+            self.assertEqual(sorted(Counter(Path(p).parts[-3] for p in selected).values()),[1]*12+[2]*34)
+            windows = info["windows32"]
+            for src,item in cal.fixed_windows(obj):
+                windows.append(dict(source=src,scene=paths[item[0]],planned=list(item),retries=[],
+                                    sample_seed=item[2],context=list(range(10)),targets=list(range(15))))
+            cal.verify_windows(info,paths)
+            self.assertEqual(len(cal.fixed_windows(sampler())),32)
+            with self.assertRaises(ValueError):
+                sampler(experiment="E6-2-A6")
+            with self.assertRaises(ValueError):
+                sampler(wildrgbd_categories={**groups,"keyboard":[]})
+            windows[3]["targets"][-1]=0
+            with self.assertRaises(ValueError):
+                cal.verify_windows(info,paths)
+            windows[3]["planned"][2]+=1
+            with self.assertRaises(ValueError):
+                cal.fixed_windows(sampler())
+
+    def test_wild46_audit(self):
+        extension = importlib.import_module("170_expand_a7_wild")
+        p = "/wild/TV/scene_1/opencv_cameras.json"
+        row = dict(index=2,path=p,scene="wildrgbd__TV__scene_1",source="wildrgbd",split="train",
+                   stats=dict(sampled=3,depth_checked_frames=18,frames=18),excluded={},
+                   seed=779,depth_views=15,indices=list(range(15)),camera="0"*64,retries=[])
+        extension.check_row(row,2,"train",p)
+        rejected = dict(row,error=f"UnusableScene: no 10+5 {p}: valid=12",
+                        stats=dict(depth_checked_frames=18,empty_depth_frames=6))
+        extension.check_row(rejected,2,"train",p)
+        with self.assertRaises(ValueError):
+            extension.check_row(dict(rejected,split="val"),2,"val",p)
+        for bad in (dict(seed=778),dict(depth_views=14),dict(split="val"),dict(indices=[0]*15),
+                    dict(error="unknown"),dict(excluded={"2":"empty_depth"})):
+            with self.assertRaises(ValueError):
+                extension.check_row(dict(row,**bad),2,"train",p)
+
+    def test_wild46_build(self):
+        from unittest.mock import patch
+        from PIL import Image
+        mod = importlib.import_module("170_expand_a7_wild")
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            cats = sorted(list(mod.OLD)+["keyboard","stuffed_toy"]+[f"c{i}" for i in range(41)])
+            def path(c,i):
+                return str(root/c/str(i)/"camera")
+            tasks = [(s,path(c,i)) for s,indices in (("val",range(10)),("train",range(10,12)))
+                     for c in cats if c not in mod.OLD for i in indices]
+            old = {c:[path(c,i) for i in range(10,12)] for c in sorted(mod.OLD)}
+            pools = {s:[path(s,i) for i in range(8)] for s in cal.SOURCE_NAMES}
+            pools["wildrgbd"] = sum(old.values(),[])
+            parent = dict(status="ok",format="E6-2-A6-manifest-v2",experiment="E6-2-A7",
+                          a4_sha256=mod.prep.A4_SHA,integrity_policy=mod.prep.AVAILABLE,
+                          source_scene_lists=pools,loader_counts={s:len(v) for s,v in pools.items()},
+                          loader_report=str(root/"parent.log"),target_weights=decision.DEFAULT_WEIGHTS,
+                          validations=dict(wildrgbd_original=[path(c,i) for c in old for i in range(10)]),
+                          quarantine=[],excluded_frames={},audit={},wildrgbd_categories=old)
+            probe.write(root/"base",parent)
+            with (root/"parent.log").open("w") as f:
+                for src,paths in pools.items():
+                    for p in paths:
+                        print(json.dumps(dict(path=p,source=src,indices=list(range(15)),seed=1,retries=[])),file=f)
+            image = root/"test.png"
+            Image.new("RGB",(2,2)).save(image)
+            with (root/"audit").open("w") as f,(root/"rgb").open("w") as g:
+                for i,(split,p) in enumerate(tasks):
+                    probe.write(p,dict(frames=[dict(w=2,h=2,file_path=str(image))]*15))
+                    rgb = mod.decode_rgb(p) if i==0 else dict(path=p,camera=m.sha(p),decoded=15)
+                    print(json.dumps(rgb),file=g)
+                    row = dict(index=i,path=p,scene="wildrgbd__"+mod.category(p)+"__"+Path(p).parent.name,
+                               source="wildrgbd",split=split,camera=rgb["camera"],seed=777+i,depth_views=15,
+                               stats=dict(sampled=3,depth_checked_frames=15,frames=15),excluded={},
+                               indices=list(range(15)),retries=[])
+                    print(json.dumps(row),file=f)
+            class Dataset:
+                def __getitem__(self,item):
+                    p = self.data_path[item[0]]
+                    return dict(scene_path=p,input_indices=torch.arange(10),target_indices=torch.arange(15),
+                                sample_seed=item[2],retries="[]",target_depth_valid=torch.tensor("dl3dv" not in p))
+            def dataset(repo,listing,manifest):
+                ds = Dataset()
+                ds.data_path = listing.read_text().splitlines()
+                cfg = OmegaConf.load(m.CONFIG)
+                cfg.data.a6_manifest = str(manifest)
+                return ds,cfg
+            out = root/"data"
+            with patch.object(mod,"parent_manifest",mod.read),patch.object(mod,"dataset",dataset), \
+                    patch.object(mod,"inventory",return_value=(tasks,cats,{})),patch.object(mod,"check_eval"):
+                mod.build(root/"base",root,root/"audit",root/"rgb",root,out)
+                man = mod.read(out/"a7_manifest.json")
+                train_paths = (out/"lists/train_a7.txt").read_text().splitlines()
+                self.assertTrue(mod.prep.available_policy(man))
+                mod.verify(man,train_paths)
+                self.assertEqual(len(mod.read(out/"plan200.json")),1600)
+                self.assertEqual(man["source_scene_lists"]["scannetpp"],pools["scannetpp"])
+                with self.assertRaises(ValueError):
+                    mod.verify(man,train_paths[::-1])
+                with (root/"rgb").open("a") as f:
+                    print(json.dumps(rgb),file=f)
+                with self.assertRaises(ValueError):
+                    mod.verify(man,train_paths)
+
+    def test_wild46_eval(self):
+        from unittest.mock import patch
+        mod = m.private_module("165_eval_a7")
+        ev = mod.ev
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            manifest = root/"manifest"
+            cats = list(mod.prep.data.WILD)+["TV"]+[f"c{i}" for i in range(42)]
+            scenes = [str(root/c/str(i)/"camera") for c in cats for i in range(10)]
+            for path in scenes:
+                probe.write(path,{})
+            fixed = {p:dict(camera=m.sha(p),indices=list(range(1,11))) for p in scenes[30:]}
+            info = dict(status="ok",experiment="E6-2-A7",a4_sha256=mod.prep.A4_SHA,
+                        integrity_policy=mod.prep.AVAILABLE,source_scene_lists=dict(wildrgbd=["other"]),
+                        wild46=dict(categories=cats,windows=fixed),wildrgbd_categories=dict.fromkeys(cats),
+                        validations=dict(wildrgbd_original=scenes[:30],wildrgbd_expanded=scenes[30:]))
+            probe.write(manifest,dict(info,integrity_sha256=mod.prep.data.digest(info)))
+            def scene(model,lab,path,cfg,device,seed,category,index_override=None):
+                r = dict.fromkeys(ev.WILD_METRICS,.1)
+                return dict(r,scene_path=str(path),scene=str(path),label=lab,category=category,
+                            input_hash="x",input_indices=(index_override or (list(range(10)),))[0],
+                            n_valid_cells=12)
+            ev.M145.evaluate_wildrgbd_scene=scene
+            mod.load_model=lambda *a:(object(),{})
+            args = ["165","--manifest",str(manifest),"--out",str(root/"out"),"--domains","wildrgbd_original",
+                    "--repo",str(root),"--strict","--ckpt","A5="+scenes[0],"--ckpt","A7="+str(manifest)]
+            with patch.object(sys,"argv",args),patch.object(ev.M144,"_ensure_imports"),patch.object(ev.M144,"_model_class"):
+                self.assertEqual(mod.main(),0)
+            path = root/"out/summary.json"
+            report = decision.read(path)
+            decision.bind_files(path)
+            decision.check_wild46(report,info)
+            self.assertEqual(len(report["domains"]["wildrgbd_expanded"]["by_category"]),43)
+            report["units"]["wildrgbd_expanded"].popitem()
+            with self.assertRaises(ValueError):
+                decision.check_wild46(report,info)
+            info["validations"]["wildrgbd_expanded"][0]=scenes[0]
+            with self.assertRaises(ValueError):
+                mod.wild_extension(info)
+
     def test_schedule(self):
         c = OmegaConf.load(m.CONFIG)
         m.validate(c)

@@ -79,7 +79,8 @@ def paired_rows(out, report, ev, policy, roi):
     labels = list(report["ckpts"])
     pairs = {}
     for domain in report["domains"]:
-        if domain not in ev.REQUIRED_METRICS:
+        if domain not in ev.REQUIRED_METRICS and (domain!="wildrgbd_expanded"
+                or report["domains"][domain]["status"]=="not_enabled"):
             continue
         per = {}
         for label in labels:
@@ -111,6 +112,9 @@ def paired_rows(out, report, ev, policy, roi):
                            "context","novel","identity","window_kind","window","camera") if k in row}
                 if domain!="hisilicon":
                     window["camera"] = sha(row["scene_path"])
+                    if domain=="wildrgbd_expanded":
+                        require(key==row["scene_path"] and row["input_hash"], "Wild46 input identity")
+                        window["input_hash"] = row["input_hash"]
                 else:
                     window["roi"] = roi
                 item = per.setdefault(key,dict(window=window,scores={}))
