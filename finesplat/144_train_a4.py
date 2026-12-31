@@ -502,7 +502,18 @@ def load_window_sample(scene_path: Path, source: str, cfg: Any, rng: np.random.G
         tg_idx = []
     from src.utils.dataset_utils import _build_avg_camera_frame
     avg = _build_avg_camera_frame(inp_c2w)
-    w2a = torch.inverse(avg)
+    # 窗口的 down 平均与 forward 平行时 Gram-Schmidt 退化（down_avg≈0），平均相机帧
+    # 奇异：torch.inverse 会抛 LinAlgError，把 DataLoader worker 整个带崩。这里先看
+    # 旋转块行列式（正常正交帧 |det|=1），退化就按抽窗失败重采。
+    det = float(torch.linalg.det(avg[:3, :3]))
+    if not math.isfinite(det) or abs(det) < 0.5:
+        raise SampleRejected(f"平均相机帧退化 det={det:.4g} frames={list(in_idx)}")
+    try:
+        w2a = torch.inverse(avg)
+    except torch.linalg.LinAlgError:
+        raise SampleRejected(f"平均相机帧奇异 frames={list(in_idx)}")
+    if not bool(torch.isfinite(w2a).all()):
+        raise SampleRejected(f"平均相机帧逆非有限 frames={list(in_idx)}")
     inp_n = torch.matmul(w2a.unsqueeze(0), inp_c2w)
     tgt_n = torch.matmul(w2a.unsqueeze(0), tgt_c2w).clone()
     scale_f = 1.0 / max(1e-12, float(cfg.data.get("scene_scale", 1.0)) * float(inp_n[:, :3, 3].abs().max()))
