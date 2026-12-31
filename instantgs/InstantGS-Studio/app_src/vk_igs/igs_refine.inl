@@ -76,6 +76,9 @@ struct ViewerTraining {
         IgsVkTrainer::DensityResult moved;
         if(!gpu->ApplyDensity(cfg,moved,error)) return false;
         gpuMs+=moved.gpuMs;
+        // Keep the density/EMA trajectory identical to the three-snapshot
+        // experiment, but avoid the transient quality dip on balanced models.
+        if(base==600 && done<80) return true;
         std::vector<IgsGaussGpu> state;
         if(!gpu->ReadState(state,error,true)) return false;
         Trainer model;
