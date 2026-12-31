@@ -1,5 +1,8 @@
 // Host-only check of remaining-budget allocation with delayed final cameras.
 #include "../../InstantGS-Studio/app_src/vk_igs/igs_visit_budget.h"
+#ifdef NDEBUG
+#error "Run the host checks with assertions enabled"
+#endif
 #include <cassert>
 #include <cstdio>
 #include <numeric>
@@ -7,7 +10,11 @@ using loopgs::igs::VisitBudget;
 
 int main() {
     std::mt19937 rng(82);
-    for(int first:{300,365,393,420,479,480})for(int goal:{16,20,24,28}) {
+    constexpr int targets[][2]={{16,16},{20,20},{24,24},{28,28},
+                                {12,18},{14,17},{12,20},{20,22}};
+    int tests=0;
+    for(int first:{300,365,378,393,420,479,480})for(auto [goal,cover]:targets) {
+        ++tests;
         std::vector<std::string> paths;
         for(int i=0;i<40;i++)paths.push_back("clip/raw_"+std::to_string(1000+i));
         VisitBudget budget;
@@ -43,7 +50,16 @@ int main() {
         }
         assert(changes==edits);
         before=after;
-        const int hd=budget.coverTail(after,first,480,560,goal,2,16,2);
+        // Check the actual deficit against the plan after the 168² transfers.
+        // A disabled scheduler would pass the per-view 4..8 limits alone.
+        std::array<int,40> planned{},added{};
+        for(int i=0;i<40;++i)planned[i]=budget.visits(i);
+        for(int k=first;k<600;++k)for(auto i:before[k])++planned[i];
+        auto noDebt=before;
+        assert(budget.coverTail(noDebt,first,480,560,6,2,16,2)==0);
+        assert(noDebt==before);
+        const int hd=budget.coverTail(after,first,480,560,cover,2,16,2);
+        if(first==480)assert(hd>0);
         std::array<int,40> visits{};
         changes=0;
         for(int k=0;k<600;k++) {
@@ -54,6 +70,12 @@ int main() {
                     assert(k>=480 && k<560);
                     assert(paths[before[k][j]]<"clip/raw_1024");
                     assert(paths[after[k][j]]>="clip/raw_1024");
+                    auto receiver=after[k][j];
+                    ++added[receiver];
+                    assert(added[receiver]<=2);
+                    assert(planned[receiver]+added[receiver]<=cover);
+                    for(int p:{k-1,k+1})if(p>=first)
+                        for(auto v:after[p])assert(v!=receiver);
                     ++changes;
                 }
             }
@@ -62,5 +84,5 @@ int main() {
         for(int v:visits)assert(v>=4 && v<=8);
         for(int i=0;i<40;i++)if(paths[i]>="clip/raw_1032")assert(budget.visits(i)==0);
     }
-    puts("24 timing, deficit and camera-reordering tests passed");
+    std::printf("%d timing, deficit and camera-reordering tests passed\n",tests);
 }
