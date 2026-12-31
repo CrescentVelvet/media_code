@@ -24,7 +24,7 @@ def save(path, rows):
         writer.writerows(rows)
 
 
-def collect(root):
+def collect(root, trials=TRIALS, make_recipe=spec):
     if not __debug__:
         raise RuntimeError('Run without -O so validation is enabled')
     runs, views, updates = [], [], []
@@ -36,12 +36,12 @@ def collect(root):
         assert len({x['index'] for x in train + hold}) == 45
         duration = round((train[-1]['stamp'] - train[0]['stamp']) / 1e6)
         ref = (root / case / 'input.bin').read_bytes()
-        for tag, (steps, extra) in TRIALS.items():
+        for tag, (steps, extra) in trials.items():
             folder = root / case / tag
             a, t, f, c, scores, metrics = [read(folder / (k + '.json')) for k in
                 ('record', 'training', 'front', 'capture', 'scores', 'regions')]
             drift = check_dump(str(folder), ref, (folder / 'input.bin').read_bytes())
-            recipe = spec(tag, case)
+            recipe = make_recipe(tag, case)
             assert a['recipe'].startswith(f'QP{steps}_') and a['recipe'].endswith(recipe[recipe.index('_'):]), folder
             assert a['id'] == (folder / 'ok').read_text().strip() and a['id'] not in ids
             ids.add(a['id'])
@@ -97,21 +97,27 @@ def collect(root):
     for name, rows in [('runs', runs), ('views', views), ('updates', updates)]:
         save(root / (name+'.csv'), rows)
         print(name, len(rows))
-    for tag in TRIALS:
+    for tag in trials:
         rows = [r for r in runs if r['run'] == tag]
         print(tag, *(round(mean(r[k] for r in rows), 4) for k in ('firstMs','full','face','early84','early168')))
 
+    return runs, views
+
 
 def compare(root):
-    bench = Path(__file__).resolve().parents[1]
-    sys.path.insert(0, str(bench/'balanced9050'))
-    from compare_balanced import render
     names = dict(GT='留出原图', B='900 串行', A='720 串行', O='720 提前', X='720 位姿修正',
                  F='720 修正并补点', J='600 修正并补点', P='600 串行 + 取景',
                  Q='600 提前 + 取景', R='600 拍摄控制器回放')
     groups = {'600 步与原均衡档': ['B','P','J','Q'], '720 步逐项对照': ['A','O','X','F'],
               '控制器复测': ['B','F','J','R']}
-    render(root, groups, names, read(bench/'face9050/face_boxes.json'), 'runs.csv', '边拍边算 · 三组人像留出对照')
+    render_comparison(root, groups, names, '边拍边算 · 三组人像留出对照')
+
+
+def render_comparison(root, groups, names, title):
+    bench = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(bench/'balanced9050'))
+    from compare_balanced import render
+    render(root, groups, names, read(bench/'face9050/face_boxes.json'), 'runs.csv', title)
     p = root/'compare.html'
     html = p.read_text(encoding='utf8').replace('点击至首帧', '回放末帧至首帧').replace('原始帧就绪至首帧','含回放总计')
     start = html.index('原始帧就绪后的耗时')
