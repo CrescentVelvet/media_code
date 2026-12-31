@@ -244,7 +244,7 @@ public:
         }
     };
     void SetReplay(ReplayLog* log) { replay_=log; }
-    enum MidBackward : uint32_t { MidRow=0, MidMirror=1, MidFold=2 };
+    enum MidBackward : uint32_t { MidRow=0, MidMirror=1, MidFold=2, MidVectorFold=3 };
     void SetMidBackward(MidBackward mode) { mid_back_=mode; }
     void SetHighBackward(uint32_t mode) { high_back_=mode; }
     void SetTileCut(uint32_t threshold) { tile_cut_=threshold; }
@@ -1474,11 +1474,15 @@ private:
 
     MidBackward mid_back_=MidRow;
     PipelineSlot MiddleKernel() const {
+        // The 168px dispatch uses its own checkpoint stride and zero cutoff
+        // even when sharing the vectorized 336px module.
+        if(mid_back_==MidVectorFold)return P_FOLD;
         if(mid_back_==MidFold)return P_ROW_FOLD;
         return mid_back_==MidMirror ? P_ROW_MIRROR : P_ROW;
     }
     bool Needed(uint32_t i) const {
         if(mid_back_!=MidRow && i==MiddleKernel())return true;
+        if(replay_ && replay_->side==168 && (i==P_VEC2 || i==P_MIRROR || i==P_FOLD))return true;
         if(i==P_ROW_MIRROR || i==P_ROW_FOLD)return replay_ && replay_->side==168;
         if(i==P_REPLAY_RESET)return replay_!=nullptr;
         if(i>=P_REPLAY_MASK && i<=P_REPLAY_STORE)return replay_ && replay_->side==336;
