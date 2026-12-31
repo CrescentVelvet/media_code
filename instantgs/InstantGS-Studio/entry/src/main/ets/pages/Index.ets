@@ -887,7 +887,7 @@ struct Index {
       // Rounded tap-to-first-frame estimates from the 40-view K9050 portrait runs.
       // Read state inside the builder so all three cards update on a toggle.
       Text('约 ' + String(index === 0 ? (this.fastPreview ? 6 : 10) :
-        index === 2 ? (this.shortBalanced ? 10 : 23) :
+        index === 2 ? (this.shortBalanced ? 8 : 20) :
         (this.adaptiveFine ? 51 : 47) + (this.portraitFine ? 3 : 0)) + ' 秒')
         .id('estimate' + index).fontSize(16).fontWeight(FontWeight.Medium)
         .fontColor(this.mode === index ? accent : primary).maxLines(1)
