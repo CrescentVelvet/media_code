@@ -20,6 +20,7 @@ export class StudioItem {
   cameras: number = 0
   points: number = 0
   frontMs: number = 0
+  preparedPoseMs: number = 0
   trainMs: number = 0
   loadMs: number = 0
   totalMs: number = 0

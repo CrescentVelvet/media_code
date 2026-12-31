@@ -3530,6 +3530,14 @@ void Publish(Input data) {
 void Cancel() { cancelled=true; }
 
 #ifndef IGS_STANDALONE
+napi_value ForgetPreview(napi_env env,napi_callback_info) {
+    napi_value result;
+    napi_get_undefined(env,&result);
+    std::lock_guard<std::mutex> lock(inputMutex);
+    if(!busy.load()) pending=Input{};
+    return result;
+}
+
 napi_value WarmBalanced(napi_env env,napi_callback_info info) {
     napi_value result,label,arg;
     napi_get_undefined(env,&result);

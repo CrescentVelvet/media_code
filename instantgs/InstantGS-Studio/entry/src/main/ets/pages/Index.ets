@@ -3,7 +3,7 @@ import { display, window } from '@kit.ArkUI'
 import native from 'libentry.so'
 import { StudioItem, StudioStore, calendar, duration, fileSize, modelCount, seconds } from '../services/StudioStore'
 import { ArStatus, DrawStatus, FrontProgress, Reply, ViewReply, check, frameLimit, minFrames, prepareClip,
-  preset, reconstruct } from '../services/StudioEngine'
+  forgetPreview, preset, reconstruct } from '../services/StudioEngine'
 
 const bg: string = '#10151B'
 const card: string = '#1B232C'
@@ -113,6 +113,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    forgetPreview()
     native.warmBalanced(false)
     this.ticket++
     this.stopClock()
@@ -186,6 +187,7 @@ struct Index {
   }
 
   private home(): void {
+    forgetPreview()
     native.warmBalanced(false)
     if (this.page === 'viewer') { native.viewerSetPaused(true) }
     this.pauseVideo()
@@ -344,6 +346,7 @@ struct Index {
       const st = JSON.parse(await native.arCaptureStopRecordingAsync(false, true)) as ArStatus
       this.surface = ''
       this.frames = st.savedCount
+      this.take.count = st.savedCount
       if (st.storageError && !this.frames) { throw new Error('未能保存画面，请清理手机存储空间。') }
       if (!this.frames) { throw new Error('没有录到可用画面，请等待跟踪正常后再拍摄。') }
       await this.review(this.take, true)

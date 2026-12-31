@@ -21,5 +21,6 @@ void Cancel();
 #ifndef IGS_STANDALONE
 napi_value Start(napi_env env, napi_callback_info info);
 napi_value WarmBalanced(napi_env env, napi_callback_info info);
+napi_value ForgetPreview(napi_env env, napi_callback_info info);
 #endif
 }

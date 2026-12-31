@@ -109,7 +109,58 @@ export function recipe(mode: number, elapsedMs: number, adaptiveFine: boolean = 
   return training + '_IM01_IM02' + options + fine + portrait + (mode === 2 ? '_PRIME' : '')
 }
 
+// A prepared frontend owns exactly one native Input. Publish only after the
+// encoder and pose workers have both drained, never across a change of clip.
+interface Prepared {
+  work: string
+  count: number
+  poses: Front
+  ms: number
+}
+let prepared: Prepared | undefined = undefined
+
+export function forgetPreview(): void {
+  prepared = undefined
+  native.forgetPreview()
+}
+
+async function estimate(work: string, count: number): Promise<Front> {
+  return JSON.parse(await native.runPoseFrontend('', work, Math.min(40, count), 10, 60,
+    'harris', false, 'ar_sfm', 'ar_prior_schur', false, 'none', false, false, true, 2)) as Front
+}
+
+async function speculate(work: string, count: number): Promise<Prepared | undefined> {
+  if (count < minFrames) { return undefined }
+  const start = Date.now()
+  try {
+    const poses = await estimate(work, count)
+    if (poses.ok) { return { work, count, poses, ms: Date.now() - start } }
+    console.warn('Studio preview poses unavailable: ' + poses.error)
+  } catch (e) {
+    console.warn('Studio preview poses failed: ' + String(e))
+  }
+  return undefined
+}
+
 export async function prepareClip(store: StudioStore, item: StudioItem): Promise<StudioItem> {
+  forgetPreview()
+  const job = speculate(store.folder(item.id), item.count)
+  let done = false
+  try {
+    await encodePreview(store, item)
+    done = true
+  } finally {
+    const ready = await job
+    if (done && ready && ready.count === item.count && item.valid >= minFrames) {
+      prepared = ready
+    } else {
+      forgetPreview()
+    }
+  }
+  return item
+}
+
+async function encodePreview(store: StudioStore, item: StudioItem): Promise<void> {
   const data = JSON.parse(await native.prepareClip(store.folder(item.id))) as Clip
   check(data, '无法整理拍摄数据')
   item.count = data.count
@@ -120,7 +171,6 @@ export async function prepareClip(store: StudioStore, item: StudioItem): Promise
   item.video = data.video
   item.samples = data.samples
   item.codecError = data.codecError
-  return item
 }
 
 export async function reconstruct(store: StudioStore, take: StudioItem, mode: number,
@@ -137,10 +187,15 @@ export async function reconstruct(store: StudioStore, take: StudioItem, mode: nu
     model.count = take.count
     const start = Date.now()
     stage(0)
-    // This switch requests calibrated RGB and landmarks in memory. No separate
-    // network or pretrained model is required for the AR-constrained front end.
-    const poses = JSON.parse(await native.runPoseFrontend('', work, Math.min(40, take.count), 10, 60,
-      'harris', false, 'ar_sfm', 'ar_prior_schur', false, 'none', false, false, true, 2)) as Front
+    const cached = prepared
+    prepared = undefined
+    let poses: Front
+    if (cached && cached.work === work && cached.count === take.count) {
+      poses = cached.poses
+      model.preparedPoseMs = cached.ms
+    } else {
+      poses = await estimate(work, take.count)
+    }
     if (cancelled()) { throw new Error('已取消') }
     check(poses, '位姿估计失败，请对准有纹理的静物并横向移动手机')
     const posed = Date.now()
