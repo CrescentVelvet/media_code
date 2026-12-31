@@ -253,7 +253,13 @@ def fetch(ds, item, attempts=6):
                 batch = ds._getitem_fn((idx, bucket))
             except MaskError:
                 raise
-            except (ValueError, OSError, AssertionError, np.linalg.LinAlgError) as exc:
+            except (ValueError, OSError, AssertionError, np.linalg.LinAlgError, torch.linalg.LinAlgError) as exc:
+                # Opposite input cameras can cancel the mean forward axis.
+                # Only retry a singular inverse, never other torch failures or A7.
+                if isinstance(exc, torch.linalg.LinAlgError):
+                    if (getattr(getattr(ds, "config", None), "a7", None)
+                            or not str(exc).startswith("linalg.inv:") or "singular" not in str(exc)):
+                        raise
                 errors.append(dict(attempt=attempt+1, path=ds.data_path[idx],
                                    reason=f"{type(exc).__name__}: {exc}"))
                 print(f"A6 reject {meta} origin={original} {errors[-1]}", flush=True)

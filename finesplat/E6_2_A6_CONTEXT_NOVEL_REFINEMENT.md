@@ -4,7 +4,7 @@
 
 **2026-12-31 [按现有合格数据推进](#a6-available)。** 选 A5 60K EMA，七源比例不变。按用户决定更新 §18 的数量和评测分母约束。隔离不合格训练样本，保留全部验证场景。通过 GPU 对拍、梯度标定和 200 步预检后启动 5K，到点停下评测。
 
-**[H100 首次实测](#a6-gpu-start)**　23,534 个训练场景，0 步对拍与 32 窗标定通过。[8 卡 200 步预检](#a6-short)通过，[抢占恢复](#a6-requeue)后，09:14 训练 134277698 在第 3,523 步。按用户要求暂停跟进，已撤下待运行的评测。
+**[H100 首次实测](#a6-gpu-start)**　23,534 个训练场景，0 步对拍与 32 窗标定通过。[8 卡 200 步预检](#a6-short)通过，134277698 在 4,104 步取数失败。[4K 恢复修复](#a6-4104)已通过本地测试，等用户推送后实机验证，仍停在 5K。
 
 [第四轮证据](#a6-review4) · [P0](#a6-p0-round4) · [P1](#a6-p1-round4) · **[给下一会话的指令](#a6-handoff)** · 历史见[第三轮审查](#a6-review3)和[修复记录](#a6-repair-round3)。
 
@@ -1058,3 +1058,64 @@ SHA
 - `short/recovery_134277698_0/train.log` 从 2K 恢复，首轮重放 9,784 窗逐一核对源、帧、种子、重试次数和背景统计均一致。RGB context 损失最大绝对差 0.00596。07:39:12 于 3,927 步后再次抢占。自动重排后在 `short/recovery_134277698_1/` 从 2K 接回，运行于 h100a003。最终统计必须按各次 previous_rows.txt 和恢复步数分段，不能直接平均追加日志。
 - 用户对早先预检排队问题的回复到达时，预检已完成，训练在跑。09:14 查到第 3,523 步，最近完整断点为 2K。集群拒绝 hold，已撤下仍待运行的开发评测 **134277699**，保留运行中训练的 5K 停点。停止主动跟进，不自动评测或续训。
 - 用户回来后先查 134277698、`short/restart_134277698.log`、`short/A6_DONE` 和 2K / 4K / 5K 断点。仅在确认 5K 成功后另交 §21 五域评测，并在本机追加 5K 海思专项。2K 评测用 EMA 摘要为 `c5f45d7212ec394093c0d976d8600c63c0f4ddd0d8d0fd6874609758f5ee9f41`。
+
+<a id="a6-4104"></a>
+
+## 23. 第 4,104 步数据异常与 4K 恢复（2026-12-31）
+
+### 23.1 故障复现
+
+北京时间 09:26:18，作业 134277698 退出 FAILED 6:0。原归档仍为 §20 的 `$E6_2_BASE/a6_b9974f00_20261231_0019`。见 `short/recovery_134277698_1/train.log` 第 3378–3404 行。每 rank 追加日志 7,253 行，扣除本轮前 5,150 行，实际从 2K 执行到 4,103，无 5K 或 A6_DONE。曾被抢占的两段和 4,001–4,103 必须与恢复后的行分开。统计最终轨迹时采用首次 1–2,000、第二次重排 2,001–4,000、新目录 4,001–5,000。
+
+H100 原快照 CPU 只读重放，从 2K 或 4K 推导的第 4,104 步 rank 0 都是 UE 03560274，序号 667，种子 1058628746。输入 [3,9,15,21,27,33,39,45,51,57]，平均相机矩阵秩 2，`torch.inverse(_avg)` 抛出 `torch.linalg.LinAlgError`。原 fetch 捕获的是 NumPy 的异常。用原规则单独验证第二次种子 249613869，同一场景输入 [14,20,27,34,40,47,54,60,67,74]，新视角 [15,16,45,63,72]，15 帧互异。
+
+### 23.2 只允许本次精确恢复
+
+- `a6_data.fetch` 只把 PyTorch 奇异逆矩阵错误纳入现有确定性重试。先换同场景窗口，保留原来的总次数、同源和 Wild 同类约束、失败记录及 RNG 恢复。A7、其他 torch 错误和掩码错误不变。未使用伪逆、未删场景或更换清单。
+- `30_e6_2_a6.sh` 的 `recover4k` 和 `169_prepare_a6_recovery.py` 从原 short 重建独立运行目录，按摘要核验原快照全部 Python 文件、基础 YAML、墙地索引、原标定和 4K。只替换原 loader 的异常处理段、13b 和 a6_runtime，保留原快照其他内容，避免引入 A7 的共享文件变化。使用 158 重新复制私有运行仓，核验实际 src、VGG 以及根目录三个运行模块。4K 逐字节复制，原始文件、标定及 checkpoint 内指纹不改写。
+- 13b 仅为显式恢复接受固定原标定和审定快照组合，仍执行全部 32 窗重放、梯度及系数重算。运行时保留原严格指纹比较，跨版本只允许下表的来源和目标。新快照完整目录摘要计算时将自身摘要声明的值置空，避免循环引用。其余摘要、实际文件、拓扑、模型与 EMA、优化器、调度器和计数仍须匹配。5K 将按实际新代码记录指纹。原版 2K 不适用此恢复入口。
+- 4K 原件 4,982,785,097 字节。只读加载核对 model/EMA 各 229 键、优化器 162 个状态，前反传、参数更新、A6 步数、scheduler.last_epoch 均为 4,000，8 个进程，原指纹差异为空。原标定在 H100 的旧 13b 重算通过，32/32，aggregate_recomputed 和 suggested_recomputed 均为真。
+
+| 对象 | SHA256 |
+|---|---|
+| 原 4K | `6fdd8cec50d97a7de906cf436be23b90ca1a266480056e8938b12e3a9a0ba741` |
+| 原标定 | `17f8f7a41f8f2f137c70dc0c6f54a21c694019f70ead6eaf00bf962999929a15` |
+| 原代码指纹 | `75b304a467983af58d4ee00cf8cc3d6aac5ff56d8ead09b22b709d9d2f0123e4` |
+| 修复快照代码指纹 | `6a7f383956cde76609788a013f45556b5ec0b8b8a563ea7b1d168e56e3becc55` |
+
+### 23.3 本机验收与边界
+
+WSL CPU，`A6_SRC_REPO=/mnt/c/code/2Xplat`。证据目录 `D:\dataset\_tmp_a5_tb\a6_b9974f00_20261231_0019`。下列命令从仓根使用。除修前复现外退出均为 0。
+
+| 命令 | 结果与证据 |
+|---|---|
+| `python finesplat/159d_check_a6_recovery.py` | 修前秩 2 同窗 DataLoader 退出 1，见 4104before.log。初版合成数据复用 RGB 路径被门禁拒绝，改为 180 个独立文件。最终开发版与恢复快照均在 0 / 1 worker 成功重试，同一场景和全部 15 个索引吻合。错误类别、耗尽、RNG、A7、窗口记录、代码和实际模块改动、错误断点和全部指纹字段反例通过。见 4104final.log |
+| `python finesplat/159_check_a6.py --suite local --out report.json` | 36/36，含双进程 Gloo、DataLoader、20K 采样、跨目录恢复和标定，见 4104_159.json |
+| `python finesplat/159b_check_a6_data_eval.py`、`python finesplat/159c_check_a6_integrity.py` | 各 8/8，见 4104_159b_check_a6_data_eval.log、4104_159c_check_a6_integrity.log |
+| `python finesplat/161_calibrate_a6.py --self-check` | 170 项零梯度注入等通过，见 4104_161.json |
+| `python -m py_compile finesplat/{13b_build_run_yaml,159_check_a6,159d_check_a6_recovery,169_prepare_a6_recovery,a6_data,a6_runtime}.py`、`bash -n dubai_h100/30_e6_2_a6.sh` | 编译与语法通过 |
+
+159d 需要本机 Git 可读 b9974f00。使用合成姿态、真实补丁加载器、测试标定和微型断点替身，worker 参数测试用命令记录器。实机仅只读核验旧产物与重放两次种子，未部署新代码。新版本与真实 4K、原标定及数据的联合检查、8 卡恢复、5K 保存及全部评测仍待执行。
+
+### 23.4 推送后分阶段执行
+
+H100 进入已同步本次提交的仓根。先跑仅检查入口，核对 `recovery_check.json`、标定校验和墙地审计。每次使用新输出目录。仅检查不提交作业。训练 worker 同样会在 torchrun 前强制通过该检查。
+
+```bash
+source dubai_h100/_env.sh || exit 1
+export A6_MODE=recover4k
+export A6_RECOVER_FROM="$E6_2_BASE/a6_b9974f00_20261231_0019/short"
+export A6_INIT="$E6_2_BASE/e6_2_a5_formal_20261228_191255/ckpt_formal/ckpt_0000000000060000.pt"
+export A6_OUT="$E6_2_BASE/a6_4104_check_$(date +%Y%m%d_%H%M%S)"
+A6_RECOVERY_CHECK_ONLY=1 bash dubai_h100/30_e6_2_a6.sh || exit 1
+cat "$A6_OUT/recovery_check.json"
+```
+
+确认以上检查通过后，同一 shell 才提交 4K → 5K。
+
+```bash
+export A6_OUT="$E6_2_BASE/a6_4104_short_$(date +%Y%m%d_%H%M%S)"
+A6_TIME=04:00:00 bash dubai_h100/30_e6_2_a6.sh
+```
+
+训练端另查 8 rank 恢复报告、4,104 步真实重试、5K 完整断点与 A6_DONE。按 §5 比较原 A5 60K、原目录 A6 2K 和新目录 A6 5K，含五域严格开发评测、海思 34 例、人物裁图、透明度及转动盲评。独立留出仍按选档后一次验收。保持原 20K 余弦周期，5K 停下。用户提出的 **60K** 是完整评测后才决定的选项，现有 `resume` 只到 20K。若决定延长，须单独设计学习率与新指纹衔接，不能直接改 train_steps 或照旧启动。

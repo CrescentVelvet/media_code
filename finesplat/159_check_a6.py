@@ -2550,7 +2550,7 @@ def test_cross_dir_resume_fingerprint() -> dict[str, Any]:
         shutil.rmtree(root, ignore_errors=True)
 
 
-def test_calibration_validation_round2() -> dict[str, Any]:
+def test_calibration_validation_round2(check_extra=None) -> dict[str, Any]:
     """P1-C: real 161 -> 13b calibration generation/consumption and semantic replay."""
     import hashlib
     from collections import Counter
@@ -2698,6 +2698,8 @@ def test_calibration_validation_round2() -> dict[str, Any]:
                                            str(snap), True, data_list=str(data_list),
                                            run_repo=str(repo_vgg))
         assert good["locked_weights"] == lw and good["plan"]["rows_matched"] == 32
+        if check_extra is not None:
+            check_extra(init, manifest, data_list, repo_vgg, cfg, payload, resign)
         assert B13.validate_a6_calibration("", str(init), str(manifest), str(yaml),
                                            str(snap), False) == {}
         for kw in ({}, {"data_list": str(data_list)},

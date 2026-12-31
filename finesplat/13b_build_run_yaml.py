@@ -485,7 +485,15 @@ def validate_a6_calibration(calib_path: str, init_ckpt: str, manifest: str, yaml
     except Exception as exc:
         raise SystemExit(f"❌ 代码快照哈希失败: {exc}")
     if obj.get("code_sha256") != cur_code:
-        raise SystemExit("❌ 标定 code_sha256 与当前代码快照不符（代码已变，需重跑 calib）")
+        try:
+            from omegaconf import OmegaConf
+            training = OmegaConf.load(yaml_path).training
+            if not required or not run_repo or training.reset_training_state or not training.resume_ckpt:
+                raise ValueError("only an explicit resume can use a recovery snapshot")
+            rt.check_recovery_code(code_dir, run_repo, obj.get("code_sha256"), _sha256_file(calib_path))
+        except (AttributeError, KeyError, ValueError, OSError) as exc:
+            raise SystemExit(f"❌ 标定 code_sha256 与当前代码快照不符（代码已变，需重跑 calib）: {exc}")
+        print(f"🔎 A6 4104 原标定兼容校验通过 {obj['code_sha256']} -> {cur_code}")
     if run_repo:
         try:
             cur_repo = rt.run_repo_hash(run_repo)

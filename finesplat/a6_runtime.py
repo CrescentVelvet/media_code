@@ -15,7 +15,7 @@ Fingerprint policy (second-round review P0-F): paths are traceability only;
 the identity of a run is the content hash of the start EMA, manifest, training
 list, locked calibration file, recipe hyper-parameters and the code snapshot.
 Two independent output directories with identical contents therefore resume
-each other, while any content change is rejected.
+each other. The only legacy transition is the pinned 4104 recovery below.
 """
 from __future__ import annotations
 
@@ -281,6 +281,63 @@ def code_hash(code_dir: Any) -> str:
     if missing:
         raise FileNotFoundError(f"A6 代码快照缺文件 ({root}): {missing}")
     return h.hexdigest()
+
+
+# One immutable calibration/4K lineage. These are the original artifact hashes,
+# not values inferred from the caller's checkpoint. Never rewrite either file.
+ORIGINAL_CODE = "75b304a467983af58d4ee00cf8cc3d6aac5ff56d8ead09b22b709d9d2f0123e4"
+ORIGINAL_CALIB = "17f8f7a41f8f2f137c70dc0c6f54a21c694019f70ead6eaf00bf962999929a15"
+ORIGINAL_4K = "6fdd8cec50d97a7de906cf436be23b90ca1a266480056e8938b12e3a9a0ba741"
+ORIGINAL_TREE = "e87f38466f8c0ee23605dfca3f14d15b4fc923809f891e2babc5fa6535450eb0"
+RECOVERY_TREE = "7f6704a300835b0940f82e6324861863810d817317777f8219069464c9739abc"
+
+
+def recovery_tree(root, *, original=False):
+    """Hash all frozen Python files, including auxiliary files outside CODE_FILES."""
+    h = hashlib.sha256()
+    for path in sorted(Path(root).glob("*.py")):
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"invalid recovery member {path}")
+        data = path.read_bytes()
+        if not original and path.name == "a6_runtime.py":
+            # Omit only the digest literal itself to break self-reference.
+            line = f'RECOVERY_TREE = "{RECOVERY_TREE}"'.encode()
+            if data.count(line) != 1:
+                raise ValueError("unexpected recovery digest declaration")
+            data = data.replace(line, b'RECOVERY_TREE = ""')
+        h.update(f"{hashlib.sha256(data).hexdigest()}  {path.name}\n".encode())
+    return h.hexdigest()
+
+
+def check_recovery_code(code_dir, repo, old_code, calib_sha):
+    if old_code != ORIGINAL_CODE or calib_sha != ORIGINAL_CALIB:
+        raise ValueError("unexpected source code or calibration for 4104 recovery")
+    if recovery_tree(code_dir) != RECOVERY_TREE:
+        raise ValueError("unrecognized 4104 recovery snapshot")
+    # These three files are imported from the run repo root, outside src/.
+    for name in ("a6_data.py", "a6_runtime.py", "a6_step_sampler.py"):
+        actual = Path(repo) / name
+        if actual.is_symlink() or actual.read_bytes() != (Path(code_dir) / name).read_bytes():
+            raise ValueError(f"4104 runtime copy mismatch: {name}")
+
+
+def check_recovery_checkpoint(saved, current, path, step, param_step, epoch, config):
+    """Accept exactly one code delta. All other fingerprint fields compare normally."""
+    if (step, param_step, epoch, _CTX["world_size"]) != (4000, 4000, 4000, 8):
+        raise ValueError("4104 recovery requires 4K optimizer/scheduler and eight ranks")
+    if (_get(config, "training.stop_steps"), _get(config, "training.train_steps")) != (5000, 20000):
+        raise ValueError("4104 recovery requires a 5K stop on the 20K schedule")
+    if _sha256(path) != ORIGINAL_4K:
+        raise ValueError("4104 recovery checkpoint SHA256 mismatch")
+    root = current["paths"]["code_dir"]
+    check_recovery_code(root, current["paths"]["run_repo"],
+                        saved.get("code_sha256"), current["calibration_sha256"])
+    if current["code_sha256"] != code_hash(root):
+        raise ValueError("4104 recovery code changed")
+    expected = dict(saved, code_sha256=current["code_sha256"])
+    diffs = _diff_fp(expected, current)
+    if diffs:
+        raise ValueError("4104 recovery fingerprint mismatch: " + "; ".join(diffs))
 
 
 def _code_dir(config: Any = None, code_dir: Any = None) -> str:
@@ -657,8 +714,16 @@ def validate_restart(config: Any, model: Any, ema: Any, optimizer: Any, lr_sched
         if len(optimizer.state) == 0:
             raise RuntimeError("A6 resume 的 optimizer 状态为空")
         cur_fp = fingerprint(config, _CTX.get("code_dir"), _CTX.get("repo_dir"))
-        diffs = _diff_fp(meta.get("fingerprint") or {}, cur_fp)
-        if diffs:
+        saved = meta.get("fingerprint") or {}
+        diffs = _diff_fp(saved, cur_fp)
+        if (diffs and saved.get("code_sha256") == ORIGINAL_CODE
+                and cur_fp["code_sha256"] != ORIGINAL_CODE
+                and cur_fp["calibration_sha256"] == ORIGINAL_CALIB):
+            check_recovery_checkpoint(saved, cur_fp, info.get("path"), cur_step, param_step,
+                                      getattr(lr_scheduler, "last_epoch", None), config)
+            report["recovery_4104"] = {"from": ORIGINAL_CODE, "to": cur_fp["code_sha256"],
+                                       "original_4k": ORIGINAL_4K}
+        elif diffs:
             raise RuntimeError("A6 resume 指纹不一致（快照/配方/标定/起点必须一致）:\n  " + "\n  ".join(diffs[:20]))
         if int(meta.get("step", -1)) != cur_step:
             raise RuntimeError(f"A6 resume 元数据 step={meta.get('step')} != 当前 {cur_step}")

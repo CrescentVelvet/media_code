@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 30 号：E6-2-A6 七源 10 context + 5 novel 联合精修入口。
 #
-# 模式：parity / calib / chamfer / preflight(200) / short(0->5K) / resume(5K->20K)
+# 模式：parity / calib / chamfer / preflight(200) / short(0->5K) / recover4k(4K->5K) / resume(5K->20K)
 # 正式训练只有一条 20K 曲线：先 A6_MODE=short 停 5K，评测通过后用
 # A6_MODE=resume 从同一 ckpt 目录续到 20K。formal 直接 20K 已禁用。
 # 起点 A6_INIT 必须显式给（A5 30K/40K/50K/60K 中选定 EMA 的 .pt），不写死 60K。
@@ -52,8 +52,12 @@ if [ "${1:-}" = worker ]; then
     mkdir -p "$A6_CKPT_DIR" || exit 1
     RESUME=0
     [ "$A6_OUT_MODE" = resume ] && RESUME=1
+    if [ "$A6_OUT_MODE" = recover4k ]; then
+        [ "$A6_STOP_STEPS" = 5000 ] && [ "$A6_NPROC_JOB" = 8 ] && [ "$A6_BATCH_PER_GPU" = 1 ] || exit 1
+        RESUME=1
+    fi
     ATTEMPT="$A6_OUT"
-    if [ "$A6_OUT_MODE" = short ] && [ "${SLURM_RESTART_COUNT:-0}" -gt 0 ]; then
+    if [[ "$A6_OUT_MODE" = short || "$A6_OUT_MODE" = recover4k ]] && [ "${SLURM_RESTART_COUNT:-0}" -gt 0 ]; then
         # Slurm reuses the original short command. Only atomic, intermediate
         # checkpoints can resume here. 13b and a6_runtime still verify the run.
         [ "$A6_STOP_STEPS" = 5000 ] || exit 1
@@ -86,7 +90,7 @@ if [ "${1:-}" = worker ]; then
              --a6-input-distance-w "$A6_INPUT_W" --a6-target-depth-w "$A6_TARGET_DEPTH_W"
              --a6-coverage-w "$A6_COVERAGE_W" --a6-chamfer-w "$A6_CHAMFER_W" --skip-01g)
     case "$A6_OUT_MODE" in
-      preflight|short|resume) A6_ARGS+=(--a6-require-calibration) ;;
+      preflight|short|recover4k|resume) A6_ARGS+=(--a6-require-calibration) ;;
     esac
     if [ -n "${A6_CALIB_FILE:-}" ]; then
         A6_ARGS+=(--a6-calibration-file "$A6_CALIB_FILE")
@@ -94,6 +98,11 @@ if [ "${1:-}" = worker ]; then
     (cd "$REPO" && "$E6_2_PY" "$SNAP/13b_build_run_yaml.py" "${A6_ARGS[@]}") || { echo "❌ 13b yaml 生成/校验失败"; exit 1; }
     if [ "${A6_WORKER_STOP_AFTER:-}" = yaml ]; then echo "⏸️ [A6] worker stop-after=yaml"; exit 0; fi
     check_a6_inputs || { echo "❌ A6 worker 数据或墙地门禁失败"; exit 1; }
+    if [ "$A6_OUT_MODE" = recover4k ]; then
+        CUDA_VISIBLE_DEVICES="" "$E6_2_PY" "$A6_OUT/169_prepare_a6_recovery.py" \
+            --out "$A6_OUT" --verify-yaml "$FINAL_YAML" || exit 1
+        [ "${A6_RECOVERY_CHECK_ONLY:-0}" = 1 ] && exit 0
+    fi
 
     if [ "$A6_OUT_MODE" = calib ]; then
         echo "🧪 [A6] 固定 32 窗梯度标定 (step=3000, 4/6/4/4/3/6/5)"
@@ -128,7 +137,7 @@ if [ "${1:-}" = worker ]; then
     [ "$rc" -eq 0 ] || { tail -100 "$LOG"; exit "$rc"; }
     case "$A6_OUT_MODE" in
       preflight) want="$(ckpt_name 200)" ;;
-      short)     want="$(ckpt_name 5000)" ;;
+      short|recover4k) want="$(ckpt_name 5000)" ;;
       resume)    want="$(ckpt_name 20000)" ;;
       *)         want="" ;;
     esac
@@ -153,11 +162,21 @@ export A6_MODE="${A6_MODE:-${1:-preflight}}"
 case "$A6_MODE" in
   parity|calib|chamfer) A6_STOP_STEPS=1; A6_NPROC_JOB=1; A6_BATCH_PER_GPU=1; JOB_TIME="${A6_TIME:-00:30:00}" ;;
   preflight) A6_STOP_STEPS=200; A6_NPROC_JOB=8; A6_BATCH_PER_GPU=1; JOB_TIME="${A6_TIME:-04:00:00}" ;;
-  short) A6_STOP_STEPS=5000; A6_NPROC_JOB=8; A6_BATCH_PER_GPU=1; JOB_TIME="${A6_TIME:-08:00:00}" ;;
+  short|recover4k) A6_STOP_STEPS=5000; A6_NPROC_JOB=8; A6_BATCH_PER_GPU=1; JOB_TIME="${A6_TIME:-08:00:00}" ;;
   resume) A6_STOP_STEPS=20000; A6_NPROC_JOB=8; A6_BATCH_PER_GPU=1; JOB_TIME="${A6_TIME:-36:00:00}" ;;
   formal) die "formal 已禁用：请用 A6_MODE=short 先跑到 5K，评测后用 A6_MODE=resume 续到 20K（同一 20K 周期）" ;;
-  *) die "A6_MODE 只能是 parity / calib / chamfer / preflight / short / resume" ;;
+  *) die "A6_MODE 只能是 parity / calib / chamfer / preflight / short / recover4k / resume" ;;
 esac
+if [ "$A6_MODE" = recover4k ]; then
+    [ "${A6_RECOVER_FROM:0:1}" = / ] || die "A6_RECOVER_FROM 须为原 short 绝对路径"
+    [ -z "${A6_CKPT_DIR:-}" ] || die "recover4k 必须使用新目录的独立 4K 副本"
+    [ -z "${A6_WORKER_STOP_AFTER:-}" ] || die "recover4k 不接受提前跳出 worker"
+    export A6_SRC_REPO="$A6_RECOVER_FROM/repo_2x"
+    export A6_MANIFEST="$A6_RECOVER_FROM/snapshot/a6_manifest.json"
+    export A6_DATA_LIST="$A6_RECOVER_FROM/snapshot/a6_train_list.txt"
+    export A6_CALIB_FILE="$A6_RECOVER_FROM/snapshot/a6_calibration.json"
+    export A6_HS_MASK_INDEX="$A6_RECOVER_FROM/snapshot/hs_masks.json"
+fi
 [ -n "${A6_INIT:-}" ] || die "必须显式设置 A6_INIT（选定 A5 EMA .pt，支持 30K/40K/50K/60K，不写死 60K）"
 [ -f "$A6_INIT" ] || die "缺 A6 起点 EMA: $A6_INIT"
 [ -x "$E6_2_PY" ] || die "缺训练环境: $E6_2_PY"
@@ -171,7 +190,7 @@ export A6_COVERAGE_W="${A6_COVERAGE_W:-0.83713135}"
 export A6_CHAMFER_W="${A6_CHAMFER_W:-177.83908}"
 export A6_CALIB_FILE="${A6_CALIB_FILE:-}"
 case "$A6_MODE" in
-  preflight|short|resume)
+  preflight|short|recover4k|resume)
     [ -f "$A6_CALIB_FILE" ] || die "$A6_MODE 必须给 A6_CALIB_FILE（已锁定标定；先跑 A6_MODE=calib）"
     _LOCKED="$("$E6_2_PY" - "$A6_CALIB_FILE" <<'PY'
 import json, sys
@@ -205,11 +224,17 @@ SNAP_PY=(156_register_a6_model 157_prepare_a6_data 158_patch_a6_repo 159_check_a
          143_a4_geometry_core 144_train_a4 145_eval_a4 146_prepare_a4_data 23j_prepare_wildrgbd 23g_prepare_blendedmvs
          147_register_a5_model 140_eval_dual_forward 70_eval_abc_dl3dv 71_export_abc_ply
          90_eval_depth_geometry 91_eval_depth_consistency 01g_check_exp448_2xplat_config)
-for f in "${SNAP_PY[@]}"; do
-    [ -s "$FS/$f.py" ] || die "缺 $FS/$f.py"
-    cp "$FS/$f.py" "$SNAP/" || die "Python 快照失败: $f.py"
-done
-cp "$FS/configs/stage1/exp768_p8_gpp16_e6_2_a6.yaml" "$SNAP/a6_base.yaml" || die "配置快照失败"
+if [ "$A6_MODE" = recover4k ]; then
+    "$E6_2_PY" "$FS/169_prepare_a6_recovery.py" --stage-from "$A6_RECOVER_FROM" --out "$A6_OUT" || die "原 4K 恢复快照校验失败"
+    cp "$FS/169_prepare_a6_recovery.py" "$A6_OUT/" || die "恢复检查快照失败"
+    A6_CKPT_DIR="$A6_OUT/ckpt_short"
+else
+    for f in "${SNAP_PY[@]}"; do
+        [ -s "$FS/$f.py" ] || die "缺 $FS/$f.py"
+        cp "$FS/$f.py" "$SNAP/" || die "Python 快照失败: $f.py"
+    done
+    cp "$FS/configs/stage1/exp768_p8_gpp16_e6_2_a6.yaml" "$SNAP/a6_base.yaml" || die "配置快照失败"
+fi
 
 if [ -n "${A6_MANIFEST:-}" ] || [ -n "${A6_DATA_LIST:-}" ]; then
     [ -s "$A6_MANIFEST" ] && [ -s "$A6_DATA_LIST" ] || die "必须同时提供有效的 manifest 和训练列表"
@@ -265,6 +290,11 @@ if [ "$A6_MODE" = short ] || [ "$A6_MODE" = preflight ]; then
     [ -z "$(find "$A6_CKPT_DIR" -maxdepth 1 -name '*.pt' -print -quit 2>/dev/null)" ] || die "首次启动但 $A6_CKPT_DIR 已有 .pt；续训请用 A6_MODE=resume"
 fi
 
+if [ "${A6_RECOVERY_CHECK_ONLY:-0}" = 1 ]; then
+    [ "$A6_MODE" = recover4k ] || die "A6_RECOVERY_CHECK_ONLY 仅允许 recover4k"
+    export A6_RECOVERY_CHECK_ONLY CUDA_VISIBLE_DEVICES=""
+    exec bash "$SNAP/30_e6_2_a6.sh" worker
+fi
 echo "🚀 [A6] 提交 mode=$A6_MODE steps=$A6_STOP_STEPS nproc=$A6_NPROC_JOB init=$A6_INIT data=$A6_DATA_LIST"
 job=$(sbatch --parsable --job-name="e6_2_a6_${A6_MODE}" --partition="$SLURM_PARTITION" \
     --nodes=1 --ntasks-per-node="$A6_NPROC_JOB" --cpus-per-task=12 \
