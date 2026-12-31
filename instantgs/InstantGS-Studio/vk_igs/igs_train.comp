@@ -10,6 +10,9 @@
 #ifdef K_BACKWARD_MIXED
 #define K_BACKWARD_VEC2
 #endif
+#ifdef K_BACKWARD_AHEAD
+#define K_BACKWARD_VEC2
+#endif
 // Diagnostic shaders only. The three XOR distances compose to d.
 #if defined(K_BACKWARD_X3) || defined(K_BACKWARD_PRESS)
 #define K_BACKWARD_VEC2
@@ -1751,6 +1754,12 @@ void backward() {
         if (lane==0u && remaining!=0u) baseRow=atomicAdd(tileMeta[kMomentCount],uint(bitCount(remaining)));
         baseRow=subgroupShuffle(baseRow,0u);
 #endif
+#ifdef K_BACKWARD_AHEAD
+        // A uniform one-entry pipeline. Only a live bit may index the
+        // partial last batch. No subgroup broadcast or reordered pixels.
+        uint pending=0u;
+        if(remaining!=0u)pending=tileEntries[off+batch+uint(findLSB(remaining))];
+#endif
         while (remaining!=0u) {
         uint j=uint(findLSB(remaining));
         remaining&=remaining-1u;
@@ -1768,7 +1777,10 @@ void backward() {
         p.conic=vec4(subgroupShuffle(myConic,j),0.0);
         p.bbox=ivec4(0); p.geo=vec4(0.0);
 #else
-#ifdef K_BACKWARD_IDS
+#ifdef K_BACKWARD_AHEAD
+        uint entry=pending;
+        if(remaining!=0u)pending=tileEntries[off+batch+uint(findLSB(remaining))];
+#elif defined(K_BACKWARD_IDS)
         uint entry=subgroupShuffle(myEntry,j);
 #else
         uint entry=tileEntries[off+i];
