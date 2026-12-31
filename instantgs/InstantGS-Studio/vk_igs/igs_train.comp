@@ -48,6 +48,12 @@
     defined(K_BACKWARD_MIRROR) || defined(K_BACKWARD_LINEAR)
 #define K_BACKWARD_VEC2
 #endif
+// Keep the original scalar colour adjoint in the 168px mapping experiments.
+// Define MIRROR after the VEC2 aliases so only pixel and peer indices change.
+#ifdef K_BACKWARD_ROW_MIRROR
+#define K_BACKWARD_ROW
+#define K_BACKWARD_MIRROR
+#endif
 // Diagnostic shaders only. The three XOR distances compose to d.
 #if defined(K_BACKWARD_X3) || defined(K_BACKWARD_PRESS)
 #define K_BACKWARD_VEC2

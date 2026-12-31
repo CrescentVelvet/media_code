@@ -2502,6 +2502,11 @@ void Execute(void *,void *ptr) {
     if(shPlanes && (fourSlots || hiReduceFast)) return fail("GPU14 uses its own reduction pipeline");
     if(hiReduceFast && (!privateGrad || !compactPair)) return fail("GPU09 needs GPU04 and GPU05");
     const bool dualGpu=j.name.find("_GPU02")!=std::string::npos;
+    const auto midVariant=j.name.find("_GPU32")!=std::string::npos ? IgsVkTrainer::MidMirror :
+        IgsVkTrainer::MidRow;
+    if(midVariant!=IgsVkTrainer::MidRow && (hiVariant!=24u || !dualGpu || !compactPair ||
+       !privateGrad || hiReduce || largePool || replay || waveUntil!=168u))
+        return fail("168 backward variants require balanced GPU30 without replay");
     if(replay && (hiVariant!=(replay168?24u:5u) || hiReduce || tileCut!=128u || traceVk ||
                   !dualGpu || !compactPair || largePool))
         return fail("Replay needs balanced VEC2 (GPU30 for RPLAY168), four slots, compact pairs and no TRACE");
@@ -2649,6 +2654,7 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetRaster(waveUntil,laneVk);
         vkTrainer->SetTileCut(tileCut);
         vkTrainer->SetHighBackward(hiVariant);
+        vkTrainer->SetMidBackward(midVariant);
         vkTrainer->SetReplay(replay?&replayLog:nullptr);
         vkTrainer->SetHighSort(sortVariant);
         vkTrainer->SetHighSlots(hiSlots);
@@ -3345,6 +3351,7 @@ void Execute(void *,void *ptr) {
      <<",\"gpuMemory\":"<<(compactPair?80:128)
      <<",\"gpuReduce\":"<<(privateGrad?4:unique?1:0)
      <<",\"gpuTile\":"<<tileCut
+     <<",\"gpuMidBackward\":"<<uint32_t(midVariant)
      <<",\"gpuHighBackward\":"<<hiVariant;
     backwardStats.Write(r);
     replayLog.Write(r);
