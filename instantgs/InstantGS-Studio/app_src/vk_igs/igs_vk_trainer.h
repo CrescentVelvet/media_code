@@ -444,6 +444,7 @@ public:
         SetLight(128);
         SetRaster(168,0);
         SetHighBackward(24); // GPU-30, match the balanced recipe.
+        SetMidBackward(MidVectorFold); // GPU-34 shares the high-resolution pipeline.
         SetHighSort(3);
         SetHighReduce(false,false,true);
         SetTrainingWindow(16|64|128,1,0,0,0);
