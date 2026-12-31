@@ -22,7 +22,9 @@ def loader_test(snapshot=None):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         repo = checks._fresh_repo(root)
-        result = checks._run_patch(repo)
+        # Historical recovery must also use the patcher from that snapshot.
+        with patch.object(checks, "HERE", snapshot or checks.HERE):
+            result = checks._run_patch(repo)
         assert result.returncode == 0, result.stderr
         if snapshot:
             for name in ("a6_data.py", "a6_runtime.py", "a6_step_sampler.py"):
@@ -62,9 +64,14 @@ def loader_test(snapshot=None):
         ds._a6_sample_seed = item[2]
         try:
             ds._getitem_fn(item[:2])
-        except torch.linalg.LinAlgError as exc:
+        except (torch.linalg.LinAlgError, ValueError) as exc:
+            if snapshot:
+                assert isinstance(exc, torch.linalg.LinAlgError)
+            else:
+                from a6_step_sampler import InvalidCameraWindow
+                assert isinstance(exc, InvalidCameraWindow)
             tb = exc.__traceback__
-            while tb.tb_next:
+            while tb.tb_next and "_avg" not in tb.tb_frame.f_locals:
                 tb = tb.tb_next
             v = tb.tb_frame.f_locals
             assert v["input_frame_idx"] == list(range(3, 58, 6))
@@ -93,11 +100,22 @@ def loader_test(snapshot=None):
                 return batch
 
         with patch("a6_step_sampler.A6StepSampler", return_value=[[(667, 0, item[2])]]):
-            assert prep.replay(ReplayFixture(), cfg)["target_indices"] == ti
+            if snapshot:
+                assert prep.replay(ReplayFixture(), cfg)["target_indices"] == ti
+            else:
+                # A proactive rejection cannot stand in for the archived inverse failure.
+                reject(prep.replay, ReplayFixture(), cfg)
             with patch.dict(batch, retries="[]"):
                 reject(prep.replay, ReplayFixture(), cfg)
             with patch.dict(batch, target_indices=torch.tensor(ti[:-1] + [73])):
                 reject(prep.replay, ReplayFixture(), cfg)
+        if not snapshot:
+            # A7 shares the check, but may only retry once in the same scene.
+            ds.config.a7 = {"enabled": True}
+            replay = a6_data.fetch(ds, item)
+            assert replay["scene_path"] == replay["planned_path"] == str(scene)
+            assert replay["input_indices"].flatten().tolist() == batch["input_indices"].flatten().tolist()
+            assert len(json.loads(replay["retries"])) == 1
         def fail(_):
             torch.inverse(torch.zeros(4, 4))
         ds._getitem_fn = fail

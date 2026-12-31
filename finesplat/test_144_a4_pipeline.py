@@ -35,6 +35,7 @@ def make_assets(root: Path):
     np.save(dep, np.full((64, 64), 2.0, dtype=np.float32))
     m = np.zeros((64, 64), dtype=np.uint8); m[16:48, 16:48] = 255
     Image.fromarray(m).save(mask)
+    np.savez(mask.with_suffix(".npz"), face=m, nose=m, eyes=m, mouth=m, contour=m)
     return img, dep, mask
 
 
@@ -52,10 +53,13 @@ def make_scene(path: Path, name: str, img: Path, dep: Path | None, mask: Path | 
               "w2c": w2c.tolist()}
         if mask is not None:
             fr["face_mask_path"] = str(mask)
+            fr["face_regions_path"] = str(mask.with_suffix(".npz"))
         frames.append(fr)
     obj = {"scene_name": name, "frames": frames}
     if identity:
         obj["identity"] = identity
+        (path.parent / "face_annotation.json").write_text(
+            json.dumps({"n_accepted": n_frames}), encoding="utf-8")
     if random_mode:
         obj["frame_window_mode"] = "random"
     path.write_text(json.dumps(obj), encoding="utf-8")
@@ -73,9 +77,43 @@ def tiny_cfg():
                              "training": {"num_views": [10], "target_views": [2], "batch_size_per_gpu": [1]}})
 
 
+def check_snapshot_qc(root):
+    # 145 opens the manifest directly, without constructing a training Dataset.
+    snap = root / "snapshot"
+    snap.mkdir()
+    for split, frame in (("first", 7), ("second", 13)):
+        data = root / split
+        qc = data / "ue_face_qc"
+        qc.mkdir(parents=True)
+        (qc / "frames_shard00of20.csv").write_text(
+            f"scene,frame_idx,accepted\nue,{frame},1\nue,2,0\n", encoding="utf-8")
+        path = snap / "a4_manifest.json"
+        path.write_text(json.dumps({"sources": {"ue": {
+            "train_list": str(data / "lists" / "train.txt")}}}), encoding="utf-8")
+        m144.load_manifest(path)
+        assert m144._ue_accepted_frames() == {"ue": {frame}}
+
+
+def check_average_camera():
+    pose = torch.eye(4)
+    pose[:3, 3] = torch.tensor([1., -2., 3.])
+    assert torch.equal(m144.checked_camera_inverse(pose, [0]), torch.inverse(pose))
+    for value in (0., 0.01, float("nan"), float("inf")):
+        bad = pose.clone()
+        bad[2, 2] = value
+        try:
+            m144.checked_camera_inverse(bad, [3, 9])
+        except m144.InvalidCameraWindow as exc:
+            assert "[3, 9]" in str(exc)
+        else:
+            raise AssertionError("invalid average camera accepted")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="a4_unit_") as td:
         root = Path(td)
+        check_snapshot_qc(root)
+        check_average_camera()
         img, dep, mask = make_assets(root / "assets")
         # 五源最小场景
         ue_final = [make_scene(root / "ue" / f"ue_final_{i}" / "opencv_cameras.json", f"ue_final_{i}", img, dep, mask,
@@ -98,14 +136,14 @@ def main():
         dl_dev = [make_scene(root / "dl3dv" / f"dl_dev_{i}" / "opencv_cameras.json", f"dl_dev_{i}", img, None, None)
                   for i in range(24)]
         dl_test = [make_scene(root / "dl3dv" / f"dl_test_{i}" / "opencv_cameras.json", f"dl_test_{i}", img, None, None)
-                   for i in range(4)]
+                   for i in range(24)]
         lists = root / "lists"
         write_list(lists / "ue.txt", ue_all)
         write_list(lists / "hs_train.txt", hs_train); write_list(lists / "hs_val.txt", hs_val)
         write_list(lists / "go.txt", go); write_list(lists / "bm.txt", bm)
         write_list(lists / "wr_train.txt", wr_train); write_list(lists / "wr_val.txt", wr_val)
         write_list(lists / "dl_dev.txt", dl_dev); write_list(lists / "dl_test.txt", dl_test)
-        # 用 146 构建 manifest（strict 应通过；未要求区域的 ocr）
+        # 与 146 正式门禁使用相同的区域和分割要求。
         ns = type("A", (), {})()
         ns.out = str(root / "manifest")
         ns.ue_list = str(lists / "ue.txt"); ns.ue_identity_map = ""
@@ -113,8 +151,10 @@ def main():
         ns.gobjaverse_train = str(lists / "go.txt"); ns.blendedmvs_train = str(lists / "bm.txt")
         ns.wildrgbd_train = str(lists / "wr_train.txt"); ns.wildrgbd_val = str(lists / "wr_val.txt")
         ns.wildrgbd_root = str(root / "wr"); ns.wildrgbd_prep_done = ""
-        ns.dl3dv_dev = str(lists / "dl_dev.txt"); ns.dl3dv_test = str(lists / "dl_test.txt"); ns.dl3dv_e651_test = ""
-        ns.audit_limit = 0; ns.skip_file_audit = False; ns.require_regions = False; ns.strict = True
+        ns.dl3dv_dev = str(lists / "dl_dev.txt"); ns.dl3dv_test = str(lists / "dl_test.txt")
+        ns.dl3dv_e651_test = ns.dl3dv_test
+        ns.audit_limit = 0; ns.skip_file_audit = False; ns.require_regions = True; ns.strict = True
+        ns.audit_workers = 1
         assert m146.prepare(ns) == 0
         vns = type("VA", (), {})(); vns.verify_manifest = str(root / "manifest" / "a4_manifest.json"); vns.strict = True
         assert m146.verify_manifest(vns) == 0

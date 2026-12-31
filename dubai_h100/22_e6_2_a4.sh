@@ -63,7 +63,7 @@ esac
 for f in "$A4_INIT" "$A4_CONFIG" "$A4_MANIFEST" "$A4_REPO"; do
     [ -e "$f" ] || die "缺 $f"
 done
-for f in 143_a4_geometry_core.py 144_train_a4.py 145_eval_a4.py 146_prepare_a4_data.py \
+for f in a6_step_sampler.py 143_a4_geometry_core.py 144_train_a4.py 145_eval_a4.py 146_prepare_a4_data.py \
          11_known_camera_two_expert.py 12_register_known_camera_model.py; do
     [ -s "$FS/$f" ] || die "缺 $FS/$f"
 done
@@ -99,7 +99,7 @@ mkdir "$A4_OUT" || die "请使用新的输出目录（$A4_OUT 已存在？）"
 
 snap="$A4_OUT/snapshot"
 snapshot_scripts "$snap" "$SCRIPT_DIR/22_e6_2_a4.sh" || die "脚本快照失败"
-cp "$FS"/{143_a4_geometry_core,144_train_a4,145_eval_a4,146_prepare_a4_data,11_known_camera_two_expert,12_register_known_camera_model}.py "$snap/" || die "Python 快照失败"
+cp "$FS"/{a6_step_sampler,143_a4_geometry_core,144_train_a4,145_eval_a4,146_prepare_a4_data,11_known_camera_two_expert,12_register_known_camera_model}.py "$snap/" || die "Python 快照失败"
 cp "$A4_CONFIG" "$snap/config.yaml" || die "配置快照失败"
 cp "$A4_MANIFEST" "$snap/a4_manifest.json" || die "manifest 快照失败"
 if [ "$E6_2_A4_MODE" = formal ]; then

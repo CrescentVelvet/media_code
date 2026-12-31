@@ -211,6 +211,13 @@ def dynamic(s: str) -> str:
         else:
 ''')
 
+    s = replace(s, "            _t = torch.matmul(torch.inverse(_avg).unsqueeze(0), input_c2ws)[:, :3, 3]",
+                '''            if self.a6_mode:
+                from a6_step_sampler import checked_camera_inverse
+                _w2a = checked_camera_inverse(_avg, input_frame_idx)
+            else:
+                _w2a = torch.inverse(_avg)
+            _t = torch.matmul(_w2a.unsqueeze(0), input_c2ws)[:, :3, 3]''', "dataset.average_camera")
     key = '"input_depth_scale_f": torch.full((input_depth_m.shape[0],), float(_sf)),'
     if s.count(key) != 1:
         raise ValueError("unknown upstream depth dict")

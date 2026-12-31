@@ -44,6 +44,8 @@ A4_EXPECTED_TRAINABLE_REAL = 224_880_128
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+from a6_step_sampler import InvalidCameraWindow, checked_camera_inverse
+
 
 def _load_file(name: str, path: Path):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -376,6 +378,20 @@ _UE_FACE_FRAMES_CACHE: dict[str, set[int]] | None = None
 _UE_FACE_QC_DIR: Path | None = None
 
 
+def configure_ue_qc(manifest: dict) -> None:
+    """Training and evaluation both use a snapshot manifest but the original lists."""
+    global _UE_FACE_QC_DIR, _UE_FACE_FRAMES_CACHE
+    train_list = (manifest.get("sources", {}).get("ue") or {}).get("train_list")
+    qc = None
+    if train_list:
+        path = Path(train_list)
+        if not path.is_absolute():
+            path = Path(manifest["_dir"]) / path
+        qc = path.resolve().parent.parent / "ue_face_qc"
+    if qc != _UE_FACE_QC_DIR:
+        _UE_FACE_QC_DIR, _UE_FACE_FRAMES_CACHE = qc, None
+
+
 def _ue_accepted_frames() -> dict[str, set[int]]:
     """UE 质检 CSV（frames_shard*of20.csv）→ {scene: {accepted frame_idx}}。
 
@@ -576,18 +592,10 @@ def load_window_sample(scene_path: Path, source: str, cfg: Any, rng: np.random.G
         tg_idx = []
     from src.utils.dataset_utils import _build_avg_camera_frame
     avg = _build_avg_camera_frame(inp_c2w)
-    # 窗口的 down 平均与 forward 平行时 Gram-Schmidt 退化（down_avg≈0），平均相机帧
-    # 奇异：torch.inverse 会抛 LinAlgError，把 DataLoader worker 整个带崩。这里先看
-    # 旋转块行列式（正常正交帧 |det|=1），退化就按抽窗失败重采。
-    det = float(torch.linalg.det(avg[:3, :3]))
-    if not math.isfinite(det) or abs(det) < 0.5:
-        raise SampleRejected(f"平均相机帧退化 det={det:.4g} frames={list(in_idx)}")
     try:
-        w2a = torch.inverse(avg)
-    except torch.linalg.LinAlgError:
-        raise SampleRejected(f"平均相机帧奇异 frames={list(in_idx)}")
-    if not bool(torch.isfinite(w2a).all()):
-        raise SampleRejected(f"平均相机帧逆非有限 frames={list(in_idx)}")
+        w2a = checked_camera_inverse(avg, in_idx)
+    except InvalidCameraWindow as exc:
+        raise SampleRejected(str(exc)) from exc
     inp_n = torch.matmul(w2a.unsqueeze(0), inp_c2w)
     tgt_n = torch.matmul(w2a.unsqueeze(0), tgt_c2w).clone()
     scale_f = 1.0 / max(1e-12, float(cfg.data.get("scene_scale", 1.0)) * float(inp_n[:, :3, 3].abs().max()))
@@ -701,16 +709,7 @@ class A4WindowDataset:
         self.manifest = manifest
         self.cfg = cfg
         self.repo = repo
-        # QC accepted 帧表（ue_face_qc/frames_shard*of20.csv）在 a4_data 目录下；
-        # 训练时 A4_MANIFEST 指向 snapshot 副本，所以从清单里的 ue train_list 反推目录。
-        global _UE_FACE_QC_DIR
-        try:
-            tl = Path(manifest["sources"]["ue"]["train_list"])
-            if not tl.is_absolute():
-                tl = (Path(manifest["_dir"]) / tl).resolve()
-            _UE_FACE_QC_DIR = tl.parent.parent / "ue_face_qc"
-        except Exception:
-            _UE_FACE_QC_DIR = None
+        configure_ue_qc(manifest)
         self.max_attempts = int(max_attempts)
         self.scene_paths: dict[str, list[Path]] = {}
         self.scene_meta: dict[str, dict] = {}
@@ -846,6 +845,9 @@ class A4WindowDataset:
         fail(f"{src} 连续 {max_scene_tries} 个场景 / {total_attempts} 次窗口均无有效监督: {last}")
 
     def __getitem__(self, desc: dict):
+        # Spawned workers have a fresh module cache.
+        if desc["source"] == "ue" and _UE_FACE_QC_DIR is None:
+            configure_ue_qc(self.manifest)
         return self.load_descriptor(desc, load_target_images=False, load_regions=False, eval_mode=False)
 
     def __len__(self) -> int:
@@ -896,6 +898,7 @@ def load_manifest(path: Path) -> dict:
             if val:
                 p = Path(val)
                 ent[key] = str((path.parent / p).resolve() if not p.is_absolute() else p.resolve())
+    configure_ue_qc(m)
     return m
 
 
@@ -1065,7 +1068,7 @@ def _spec_fingerprint(init_path: Path, cfg_path: Path, manifest_path: Path,
                       calibration: dict | None, schedule_steps: int, stop_steps: int,
                       world: int, init_sha: str | None = None) -> dict:
     h = {}
-    for name in ("143_a4_geometry_core.py", "144_train_a4.py", "145_eval_a4.py",
+    for name in ("a6_step_sampler.py", "143_a4_geometry_core.py", "144_train_a4.py", "145_eval_a4.py",
                  "146_prepare_a4_data.py", "11_known_camera_two_expert.py",
                  "12_register_known_camera_model.py"):
         p = HERE / name

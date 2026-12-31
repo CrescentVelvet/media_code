@@ -20,6 +20,30 @@ from typing import Any, Iterable, Iterator
 import numpy as np
 
 
+class InvalidCameraWindow(ValueError):
+    """Only this window is unusable. The caller owns the retry policy."""
+
+
+def checked_camera_inverse(avg, indices):
+    """A4/A6/A7: check the input-only average pose before scene normalization."""
+    import torch
+
+    # Opposite views can cancel the mean forward axis. A valid orthonormal
+    # frame has |det|=1. Keep the original inverse for all valid windows.
+    det = float(torch.linalg.det(avg[:3, :3]))
+    if not math.isfinite(det) or abs(det) < 0.5:
+        raise InvalidCameraWindow(f"singular average camera det={det:.4g} frames={list(indices)}")
+    try:
+        inverse = torch.inverse(avg)
+    except torch.linalg.LinAlgError as exc:
+        if "singular" not in str(exc).lower():
+            raise
+        raise InvalidCameraWindow(f"singular average camera frames={list(indices)}") from exc
+    if not bool(torch.isfinite(inverse).all()):
+        raise InvalidCameraWindow(f"non-finite average camera inverse frames={list(indices)}")
+    return inverse
+
+
 SOURCE_NAMES = ("hypersim", "ue", "gobjaverse", "blendedmvs", "wildrgbd", "scannetpp", "dl3dv")
 DEFAULT_WEIGHTS = {
     "hypersim": 0.15,

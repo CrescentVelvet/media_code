@@ -45,7 +45,7 @@ export A4_EVAL_OUT="${A4_EVAL_OUT:-$E6_2_BASE/e6_2_a4_eval_${A4_EVAL_SPLIT}_$(da
 mkdir "$A4_EVAL_OUT" || die "输出目录已存在"
 snap="$A4_EVAL_OUT/snapshot"
 snapshot_scripts "$snap" "$SCRIPT_DIR/23_e6_2_a4_eval.sh" || die "脚本快照失败"
-cp "$FS"/{143_a4_geometry_core,144_train_a4,145_eval_a4,146_prepare_a4_data,11_known_camera_two_expert,12_register_known_camera_model}.py "$snap/" || die "Python 快照失败"
+cp "$FS"/{a6_step_sampler,143_a4_geometry_core,144_train_a4,145_eval_a4,146_prepare_a4_data,11_known_camera_two_expert,12_register_known_camera_model}.py "$snap/" || die "Python 快照失败"
 cp "$A4_EVAL_CONFIG" "$snap/config.yaml" || die "配置快照失败"
 cp "$A4_EVAL_MANIFEST" "$snap/a4_manifest.json" || die "manifest 快照失败"
 export A4_EVAL_CONFIG="$snap/config.yaml"
