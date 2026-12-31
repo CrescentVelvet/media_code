@@ -14,7 +14,8 @@ class VisitBudget {
     std::vector<std::string> names;
     std::array<int,40> id{}, count{};
     std::mt19937 tie{6517};
-    int size=0, credit=0;
+    int size=0, credit=0, highCredit=0;
+    std::array<int,40> skipped{};
 
     uint32_t least(uint32_t exclude) {
         int best=0, tied=0;
@@ -54,6 +55,24 @@ public:
         if(credit>=100) { b=least(a); credit-=100; }
         ++count[id[a]];
         ++count[id[b]];
+    }
+
+    // At 336² the 600-step plan has six complete sweeps. Give up at
+    // most two planned observations per camera. Keep both final sweeps.
+    void assignHigh(uint32_t& a,uint32_t& b,int percent) {
+        highCredit+=2*percent;
+        if(highCredit>=100) {
+            highCredit-=100;
+            const bool dropFirst=visits(a)>visits(b);
+            uint32_t& donor=dropFirst?a:b;
+            uint32_t other=dropFirst?b:a;
+            uint32_t receiver=least(other);
+            if(skipped[donor]<2 && visits(receiver)+1<visits(donor)) {
+                ++skipped[donor];
+                donor=receiver;
+            }
+        }
+        assign(a,b,0);
     }
 
     int visits(int i) const { return count[id[i]]; }

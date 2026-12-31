@@ -17,6 +17,7 @@ int main() {
         std::vector<std::string> paths;
         std::array<int,40> hist{};
         int n=0;
+        std::array<int,40> high{};
         for(int k=0;k<600;++k) {
             int target=k<210?12:k<300?24:k<395?32:40;
             if(target!=n) {
@@ -25,16 +26,18 @@ int main() {
             }
             a=2*k%n; b=a+1;
             auto left=a,right=b;
-            budget.assign(a,b,k<480?rate:0);
+            if(k>=480 && k<560)budget.assignHigh(a,b,std::min(rate,50));
+            else budget.assign(a,b,k<480?rate:0);
             assert(a!=b && a<unsigned(n) && b<unsigned(n));
-            if(!rate || k>=480)assert(a==left && b==right);
+            if(!rate || k>=560)assert(a==left && b==right);
             if(rate==50 && k<480) {
                 assert(a==left);
                 for(int i=0;i<n;++i)if(i!=int(a))assert(hist[b]<=hist[i]);
             }
             hist[a]++; hist[b]++;
+            if(k>=480) { high[a]++; high[b]++; }
         }
-        for(int i=0;i<40;++i)assert(hist[i]==budget.visits(i) && hist[i]>=6);
+        for(int i=0;i<40;++i)assert(hist[i]==budget.visits(i) && high[i]>=4);
         assert(std::accumulate(hist.begin(),hist.end(),0)==1200);
     }
 }

@@ -2957,7 +2957,13 @@ void Execute(void *,void *ptr) {
     bool finalized=!online;
     std::vector<int> available;
     const int visitRate=online?knob("_VISIT",99):0;
-    if(visitRate<0)return fail("Invalid visit budget");
+    const int highVisitRate=online?knob("_HVIS",50):0;
+    if(visitRate<0 || highVisitRate<0)return fail("Invalid visit budget");
+    // Score readback indices belong to the original last sweep. Verify
+    // they all fall inside the protected tail before editing earlier pairs.
+    if(highVisitRate && (pairSteps!=600 || fullN!=40 || lowSteps!=480 ||
+            *std::min_element(lastVisit.begin(),lastVisit.end())<pairSteps-40))
+        return fail("High visit budget requires a complete 600-step plan");
     VisitBudget budget;
     const bool dumpPairs=online && j.name.find("DUMP_INPUT")!=std::string::npos;
     std::ostringstream visitLog;
@@ -3078,8 +3084,10 @@ void Execute(void *,void *ptr) {
                     d.viewB=available[cursor++];
                 }
                 if(online) {
-                    const int rate=k<lowSteps?visitRate:0;
-                    budget.assign(d.viewA,d.viewB,rate);
+                    if(k>=lowSteps && k<pairSteps-40 && highVisitRate)
+                        budget.assignHigh(d.viewA,d.viewB,highVisitRate);
+                    else
+                        budget.assign(d.viewA,d.viewB,k<lowSteps?visitRate:0);
                     if(dumpPairs)visitLog<<(k?",":"")<<d.viewA<<','<<d.viewB;
                 }
                 d.token=uint32_t(k+1);
@@ -3693,7 +3701,7 @@ void Execute(void *,void *ptr) {
      <<",\"gpuMidBackward\":"<<uint32_t(midVariant)
      <<",\"gpuHighBackward\":"<<hiVariant;
     if(online) {
-        r<<R"(,"visitRate":)"<<visitRate<<R"(,"visitCounts":[)";
+        r<<R"(,"visitRate":)"<<visitRate<<R"(,"highVisitRate":)"<<highVisitRate<<R"(,"visitCounts":[)";
         for(int i=0;i<n;++i)r<<(i?",":"")<<budget.visits(i);
         r<<']';
         if(dumpPairs)r<<R"(,"visitPairs":[)"<<visitLog.str()<<']';
