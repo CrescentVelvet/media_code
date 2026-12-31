@@ -13,6 +13,7 @@ bool ReplayBackward(const StepDesc& step, std::string& err) {
         {P_VEC2,"full",true}, {P_REPLAY_MASK,"mask",false},
         {P_REPLAY_READ,"read",false}, {P_REPLAY_MATH,"math",false},
         {P_REPLAY_SUM,"sum",false}, {P_REPLAY_STORE,"store",true},
+        {P_LINEAR,"linear",true},
         {P_NEIGHBOR,"neighbor",true},
         {P_MIRROR,"mirror",true},
         {P_SELECT,"select",true},

@@ -52,6 +52,9 @@
 #ifdef K_BACKWARD_NEIGHBOR
 #define K_BACKWARD_VEC2
 #endif
+#ifdef K_BACKWARD_LINEAR
+#define K_BACKWARD_VEC2
+#endif
 // Diagnostic shaders only. The three XOR distances compose to d.
 #if defined(K_BACKWARD_X3) || defined(K_BACKWARD_PRESS)
 #define K_BACKWARD_VEC2
@@ -64,7 +67,7 @@
 #elif defined(K_BACKWARD_MIRROR)
 // Reverse five bits. Pair the widest fields across adjacent invocations.
 #define GRAD_XOR(v,d) subgroupShuffleXor(v,((d)==16u?1u:(d)==8u?2u:(d)==4u?4u:(d)==2u?8u:16u))
-#elif defined(K_BACKWARD_ROTATE)
+#elif defined(K_BACKWARD_ROTATE) || defined(K_BACKWARD_LINEAR)
 // Inverse of the pixel rotation below. Logical distances 16/8/4/2/1
 // become physical distances 4/2/1/16/8 with the same FP32 pairs.
 #define GRAD_XOR(v,d) subgroupShuffleXor(v,((d)>>2u)|(((d)&3u)<<3u))
@@ -2140,6 +2143,11 @@ void backward() {
         }
 #endif
         if (enabled(32u) && enabled(kAniso)) {
+#ifdef K_BACKWARD_LINEAR
+            // Keep mask/state loads in contiguous pixel order. Rotate only the
+            // reduction roles. The FP32 sum pairs differ from VEC2 in this mode.
+            uint lane=((gl_SubgroupInvocationID&7u)<<2u)|(gl_SubgroupInvocationID>>3u);
+#endif
             // Reduce-scatter the first eight fields in store_tile_grad order.
             // Each xor pair keeps opposite halves and exchanges the rest.
             // The same 16,8,4,2,1 tree now costs 4+2+1+1+1 shuffles,
