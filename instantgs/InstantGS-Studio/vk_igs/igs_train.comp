@@ -2,6 +2,11 @@
 #ifdef K_BACKWARD_STRIDE
 #define K_BACKWARD_VEC2
 #endif
+#ifdef K_BACKWARD_SCATTER
+// Keep the paired pixel math and the same FP32 XOR tree for yy.
+#define K_BACKWARD_XOR9
+#define K_BACKWARD_VEC2
+#endif
 // Diagnostic shaders only. The three XOR distances compose to d.
 #if defined(K_BACKWARD_X3) || defined(K_BACKWARD_PRESS)
 #define K_BACKWARD_VEC2

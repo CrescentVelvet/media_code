@@ -2450,6 +2450,7 @@ void Execute(void *,void *ptr) {
     IgsVkTrainer::BackwardStats backwardStats;
     const bool bpStats=traceVk && j.name.find("_BPSTAT")!=std::string::npos;
     const uint32_t hiVariant=!hiBack?0u:
+        j.name.find("_GPU17")!=std::string::npos?13u:
         j.name.find("_GPU16")!=std::string::npos?12u:
         j.name.find("_BPX3")!=std::string::npos?10u:
         j.name.find("_BPAT")!=std::string::npos?11u:
