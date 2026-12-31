@@ -1,0 +1,75 @@
+// Standalone check of the actual online retention pass. Replace the platform
+// thread pool with a serial loop, keeping the projection and score unchanged.
+#ifdef NDEBUG
+#error "Run with assertions enabled"
+#endif
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <sstream>
+#include <vector>
+
+constexpr int W=336;
+struct V {float x,y,z;};
+struct View {
+    float fx=1,fy=1,cx=168,cy=168;
+    std::vector<V> lo=std::vector<V>(W*W/4,V{.5f,.5f,.5f});
+    V camera(V p)const{return p;}
+};
+struct IgsGaussGpu {
+    float pSigma[4]={0,0,1,4},axes[2]={};
+    float colorAlpha[4]={.5f,.5f,.5f,.2f};
+    uint32_t flags[4]={32};
+};
+static float Sad(V a,V b) {
+    return std::abs(a.x-b.x)+std::abs(a.y-b.y)+std::abs(a.z-b.z);
+}
+static double MonoNowMs(){return 0;}
+template<class Fn> static void TrainFor(int n,Fn f){for(int i=0;i<n;++i)f(i,0);}
+
+#include "../../InstantGS-Studio/app_src/vk_igs/igs_retention.inl"
+
+int main() {
+    std::vector<View> views(7);
+    std::vector<int> shared={0,1,2,3,4,5};
+    std::ostringstream log;
+    auto rank=[&](std::vector<IgsGaussGpu> states) {
+        auto ranks=RetainLive(states,views,shared,log);
+        assert(ranks.size()==states.size());
+        for(float s:ranks)assert(std::isfinite(s));
+        return ranks[0];
+    };
+    IgsGaussGpu supported;
+    assert(RetainLive({},views,shared,log).empty());
+    assert(RetainLive({supported},views,{0},log).empty());
+    float stable=rank({supported});
+    auto newPoint=supported;
+    newPoint.flags[0]=0;
+    assert(rank({newPoint})<stable);
+    newPoint.flags[0]=900;
+    assert(rank({newPoint})==stable);
+    assert(rank(std::vector<IgsGaussGpu>(64,supported))<stable);
+    auto off=supported;
+    off.pSigma[2]=-1;
+    assert(rank({off})<stable);
+    off.pSigma[2]=1;
+    off.pSigma[0]=168;
+    assert(rank({off})<stable);
+    off.pSigma[0]=-168;
+    assert(rank({off})==stable);
+    auto bad=supported;
+    bad.colorAlpha[1]=0;
+    assert(rank({bad})<stable);
+    // Ignore the new camera. One lucky color match is weaker than two.
+    int px=84*168+84;
+    for(int j=1;j<=5;++j)views[j].lo[px]=V{};
+    float one=rank({supported});
+    views.back().lo[px]=V{};
+    assert(rank({supported})==one);
+    views[3].lo[px]=V{.5f,.5f,.5f};
+    assert(rank({supported})>one);
+    assert(rank({supported})==stable);
+    std::puts("retention: projection bounds, visibility, color and coverage OK");
+}

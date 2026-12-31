@@ -72,12 +72,14 @@ static LiveBatch BuildLive(Input next,std::vector<std::string> previous,bool inj
     return b;
 }
 
+#include "igs_retention.inl"
+
 // Register the two pose solutions using shared camera identities. Geometry
 // lives in the solver frame, so never infer scale from the depth histogram
 // of a moving camera. Splat order and the higher-order SH planes stay fixed.
 static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& old,
                        const std::vector<View>& now,IgsVkTrainer& gpu,std::ostringstream& report,
-                       LiveBatch& batch,bool inject) {
+                       LiveBatch& batch,bool inject,bool retain) {
     if(a.rawPaths.size()!=old.size() || b.rawPaths.size()!=now.size())return false;
     struct Match {int src,dst;};
     std::vector<Match> matches;
@@ -145,9 +147,8 @@ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& ol
     report<<R"(,"common":)"<<matches.size()<<R"(,"scale":)"<<scale
           <<R"(,"angle":)"<<2.f*std::asin(len(q))*57.29578f<<R"(,"translation":)"<<len(t)
           <<R"(,"rms":)"<<std::sqrt(rms/matches.size())<<R"(,"corrected":)"<<states.size();
-    // Newly visible surfaces may have no projected gradient at all. Give
-    // their stereo seeds some of the lowest-opacity slots, without enlarging
-    // the pool or skipping any scheduled density event.
+    // Change which slots are replaced, without enlarging the pool or
+    // skipping any scheduled density event.
     std::vector<uint32_t> replaced;
     if(inject) {
         auto& candidates=batch.candidates;
@@ -158,7 +159,15 @@ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& ol
             std::vector<uint32_t> ids(states.size());
             std::iota(ids.begin(),ids.end(),0u);
             const size_t count=std::min(candidates.size(),quota);
+            std::vector<float> ranks;
+            if(retain) {
+                std::vector<int> common;
+                common.reserve(matches.size());
+                for(const auto& m:matches)common.push_back(m.dst);
+                ranks=RetainLive(states,now,common,report);
+            }
             std::nth_element(ids.begin(),ids.begin()+count,ids.end(),[&](auto u,auto v) {
+                if(!ranks.empty())return ranks[u]<ranks[v];
                 return states[u].colorAlpha[3]<states[v].colorAlpha[3];
             });
             replaced.assign(ids.begin(),ids.begin()+count);

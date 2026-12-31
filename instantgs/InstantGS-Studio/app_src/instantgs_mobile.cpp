@@ -2877,6 +2877,7 @@ void Execute(void *,void *ptr) {
     const bool retain=online && j.name.find("_VIEWMORE")!=std::string::npos &&
         (quickLive || pairSteps==600) && !externalMoments && !traceVk && !replay && !opTimes;
     const int reserveMid=quickLive?knob("_RESV",32,12):0;
+    const bool retainLive=quickLive && j.name.find("_RETAIN")!=std::string::npos;
     const bool plus36=quickLive && j.name.find("_PLUS36")!=std::string::npos;
     if(quickLive && (pairSteps!=240 || quarterSteps!=120 || lowSteps!=192 ||
                      model.liveLimit!=64000 || reserveMid<0 || !weave))
@@ -3096,7 +3097,7 @@ void Execute(void *,void *ptr) {
                          <<R"(,"to":)"<<count<<R"(,"final":)"<<int(final)
                          <<R"(,"built":)"<<buildStep<<R"(,"buildMs":)"<<batch.buildMs;
                 if(j.name.find("_REBASE")!=std::string::npos && step &&
-                   !RebaseLive(input,next,views,updated,*vkTrainer,streamLog,batch,injectLive))
+                   !RebaseLive(input,next,views,updated,*vkTrainer,streamLog,batch,injectLive,retainLive))
                     return fail("Unstable online pose registration");
                 if(final) {
                     std::vector<IgsFloat4> centers;
