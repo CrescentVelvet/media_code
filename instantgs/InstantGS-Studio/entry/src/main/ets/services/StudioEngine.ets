@@ -90,7 +90,7 @@ export function preset(mode: number): string {
 }
 
 export function recipe(mode: number, elapsedMs: number, adaptiveFine: boolean = true,
-  portraitFine: boolean = false, preferSpeed: boolean = false, detailFine: boolean = false, ultraFine: boolean = false): string {
+  portraitFine: boolean = false, preferSpeed: boolean = false, detailFine: boolean = false, ultraFine: boolean = false, angularBudget: boolean = false): string {
   const base = '_WIDE_BOOST_ANISO_AXIS_SLIM_PYR_LIVE_ROT_LATE_CUT_MIP_PREVIEW_VKELL_FASTVK_REFILL' +
     '_OCC_SPARSE_GPUD_WARP_FUSE_TUNE_MERGE_MASK_PICK_LOCAL_ATOM_BANK_DUO_CHROMA_STEREO_STRETCH' +
     '_MORTON_SIBLING_WAVE2_LIGHT_SH3_GROUP_AFFINE_EMA95_GRID84_KEEP44_CELL_FLAT42' +
@@ -115,7 +115,8 @@ export function recipe(mode: number, elapsedMs: number, adaptiveFine: boolean = 
   // Spend the saved time on 71 full-resolution steps in the short preset.
   const balanced = mode === 2 ?
     '_PRIME_CV22_ANG04' + (preferSpeed ? '_Q42_H78' : '') + '_GPU10_GPU14_GPU30_GPU34_GPU38_GPU41_GPU42_GPU45_GPU47' : ''
-  return training + '_IM01_IM02' + options + fine + portrait + detail + balanced
+  const budgetByView = mode === 2 && !preferSpeed && angularBudget ? '_VCOUNT' : ''
+  return training + '_IM01_IM02' + options + fine + portrait + detail + balanced + budgetByView
 }
 
 // A prepared frontend owns exactly one native Input. Publish only after the
@@ -184,7 +185,7 @@ async function encodePreview(store: StudioStore, item: StudioItem): Promise<void
 
 export async function reconstruct(store: StudioStore, take: StudioItem, mode: number,
   cancelled: () => boolean, stage: (part: number) => void, tapped: number,
-  adaptiveFine: boolean = true, portraitFine: boolean = false, preferSpeed: boolean = false, detailFine: boolean = false, ultraFine: boolean = false): Promise<StudioItem> {
+  adaptiveFine: boolean = true, portraitFine: boolean = false, preferSpeed: boolean = false, detailFine: boolean = false, ultraFine: boolean = false, angularBudget: boolean = false): Promise<StudioItem> {
   if (take.valid < minFrames) { throw new Error('有效画面不足，请慢慢绕着物体再拍一段') }
   const work = store.folder(take.id)
   const model = store.create(true)
@@ -209,7 +210,7 @@ export async function reconstruct(store: StudioStore, take: StudioItem, mode: nu
     check(poses, '位姿估计失败，请对准有纹理的静物并横向移动手机')
     const posed = Date.now()
     model.frontMs = posed - start
-    model.recipe = recipe(mode, posed - tapped, adaptiveFine, portraitFine, preferSpeed, detailFine, ultraFine)
+    model.recipe = recipe(mode, posed - tapped, adaptiveFine, portraitFine, preferSpeed, detailFine, ultraFine, angularBudget)
     stage(1)
     if (model.recipe.includes('_ROI') && poses.igsFrames?.length) {
       await prepareFaceWeights(work, out, poses.igsFrames, cancelled)

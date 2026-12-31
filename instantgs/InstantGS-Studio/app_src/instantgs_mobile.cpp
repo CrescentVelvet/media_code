@@ -2310,7 +2310,11 @@ void Execute(void *,void *ptr) {
     if (model.gs.size()<(tracks?1024u:5000u)) return fail("初始化失败，请增加视角重叠");
     const double init=MonoNowMs();
     const bool keyframes=j.name.find("_KF2")!=std::string::npos;
-    const auto trainIds=TrainingViews(views,keyframes);
+    const bool countOnly=j.name.find("_VCOUNT")!=std::string::npos;
+    // Keep every gradient source. Angular redundancy only estimates a
+    // budget on full captures. Incomplete or degenerate clips stay at 900.
+    const auto angularIds=TrainingViews(views,keyframes || (countOnly && n==40));
+    const auto trainIds=keyframes?angularIds:TrainingViews(views,false);
     const int trainN=int(trainIds.size());
     const bool allHigh=j.name.find("_ALLHD")!=std::string::npos;
     if(allHigh && !keyframes)return fail("ALLHD needs KF2");
@@ -2320,11 +2324,15 @@ void Execute(void *,void *ptr) {
     const int fullN=int(fullIds.size());
     const int requestedPairs=ParsePairSteps(j.name);
     const bool autoPairs=j.name.find("_AUTOPAIR")!=std::string::npos;
+    if(countOnly && (keyframes || autoPairs || requestedPairs!=900 || timed || solo || largePool || !gpuDensity))
+        return fail("VCOUNT requires balanced 900 with all training views");
     if(autoPairs && (!keyframes || !late || requestedPairs!=900 || n!=40))
         return fail("AUTOPAIR requires 40 posed views and the 900-step KF2 preset");
     // Match visits per retained camera, not seconds. Round to full groups
     // of 20 so the density and prune clocks keep their original proportions.
-    const int pairSteps=autoPairs?20*((requestedPairs*trainN+10*n)/(20*n)):requestedPairs;
+    const int budgetN=int(angularIds.size());
+    const int proportional=20*((requestedPairs*budgetN+10*n)/(20*n));
+    const int pairSteps=countOnly?std::max(720,proportional):autoPairs?proportional:requestedPairs;
     int trainEnd=pairSteps;
     const float rate=j.name.find("_BOOST")!=std::string::npos ? 3.f :
                      j.name.find("_RAPID")!=std::string::npos ? 2.f : 1.f;
@@ -3582,7 +3590,7 @@ void Execute(void *,void *ptr) {
      <<",\"imDepthViews\":"<<depthViews<<",\"imDepthCells\":"<<depthCells
      <<",\"imGuardPasses\":"<<guardPasses<<",\"imAttenuated\":"<<attenuated
      <<",\"imAxisPixels\":"<<axisPixels<<",\"imAxesClamped\":"<<axesClamped
-     <<",\"midTrainViews\":"<<(allMid?n:trainN)
+     <<",\"budgetViews\":"<<budgetN<<",\"midTrainViews\":"<<(allMid?n:trainN)
      <<",\"fullTrainViews\":"<<fullN<<SampleReport(trainIds)
      <<",\"imScored\":"<<imScored
      <<",\"imPsnr\":"<<(imScored?std::to_string(imPsnr/imScored):"null")

@@ -44,6 +44,7 @@ struct Index {
   @State ultraFine: boolean = false
   @State fastPreview: boolean = false
   @State shortBalanced: boolean = false
+  @State angularBudget: boolean = false
   @State busy: boolean = false
   @State message: string = ''
   @State frames: number = 0
@@ -525,7 +526,8 @@ struct Index {
           this.step = part
           this.percent = part === 2 ? 99 : part * 20
         }, tapped, this.adaptiveFine, this.portraitFine,
-        this.mode === 0 ? this.fastPreview : this.mode === 2 && this.shortBalanced, this.detailFine, this.ultraFine)
+        this.mode === 0 ? this.fastPreview : this.mode === 2 && this.shortBalanced, this.detailFine, this.ultraFine,
+        this.angularBudget && this.take.valid >= 40)
       this.stopClock()
       this.percent = 100
       if (seq !== this.ticket) { return }
@@ -664,6 +666,7 @@ struct Index {
       this.portraitFine = this.scene.recipe?.includes('_ROI20') ?? false
       this.fastPreview = this.scene.recipe?.startsWith('QP240_') ?? false
       this.shortBalanced = this.scene.recipe?.startsWith('QP320_') ?? false
+      this.angularBudget = this.scene.recipe?.includes('_VCOUNT') ?? false
       if (this.mode === 1 && this.scene.recipe?.includes('_BIG16')) {
         this.adaptiveFine = this.scene.recipe.includes('_AVIEW')
       }
@@ -890,13 +893,14 @@ struct Index {
       }.width('100%')
       // Rounded tap-to-first-frame estimates from the 40-view K9050 portrait runs.
       // Read state inside the builder so all three cards update on a toggle.
-      Text('约 ' + String(index === 0 ? (this.fastPreview ? 6 : 10) :
+      Text(index === 2 && this.angularBudget && !this.shortBalanced && this.take.valid >= 40 ?
+        '约 16–20 秒' : '约 ' + String(index === 0 ? (this.fastPreview ? 6 : 10) :
         index === 2 ? (this.shortBalanced ? 8 : 20) :
         (this.adaptiveFine ? 51 : 47) + (this.portraitFine ? 3 : 0) + (this.detailFine ? (this.ultraFine ? 15 : 5) : 0)) + ' 秒')
         .id('estimate' + index).fontSize(16).fontWeight(FontWeight.Medium)
         .fontColor(this.mode === index ? accent : primary).maxLines(1)
       Text(index === 0 ? (this.fastPreview ? '最多 240 步' : '最多 480 步') :
-        index === 2 ? (this.shortBalanced ? '320 步' : '900 步') : '1,600 步')
+        index === 2 ? (this.shortBalanced ? '320 步' : this.angularBudget && this.take.valid >= 40 ? '720–900 步' : '900 步') : '1,600 步')
         .fontSize(12).fontColor(secondary).maxLines(1)
       Text(index === 0 ? '高斯 ≤ 6.4 万点' : index === 2 ? '高斯 ≤ 12 万点' :
         this.detailFine && this.ultraFine ? '高斯 ≤ 19.2 万点' : '高斯 ≤ 16 万点')
@@ -1000,9 +1004,26 @@ struct Index {
                   .selectedColor('#33B48B').onChange((on: boolean) => { this.fastPreview = on })
               } else {
                 Toggle({ type: ToggleType.Switch, isOn: this.shortBalanced }).id('shortBalanced')
-                  .selectedColor('#33B48B').onChange((on: boolean) => { this.shortBalanced = on })
+                  .selectedColor('#33B48B').onChange((on: boolean) => {
+                    this.shortBalanced = on
+                    if (on) { this.angularBudget = false }
+                  })
               }
             }.width('100%')
+            if (this.mode === 2 && this.take.valid >= 40) {
+              Row({ space: 10 }) {
+                Column({ space: 3 }) {
+                  Text('按视角减步 · 试验').fontSize(15).fontWeight(FontWeight.Medium).fontColor(primary)
+                  Text('保留全部训练视角，每隔 2° 估算步数。有效相机不足 40 个时用 900 步')
+                    .fontSize(12).fontColor(secondary)
+                }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+                Toggle({ type: ToggleType.Switch, isOn: this.angularBudget }).id('angularBudget')
+                  .selectedColor('#33B48B').onChange((on: boolean) => {
+                    this.angularBudget = on
+                    if (on) { this.shortBalanced = false }
+                  })
+              }.width('100%')
+            }
           }
         }.width('100%')
       }.layoutWeight(1).scrollBar(BarState.Off)

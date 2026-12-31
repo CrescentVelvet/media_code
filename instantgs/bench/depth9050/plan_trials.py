@@ -15,7 +15,7 @@ TRIALS = dict(B=(900,''), K=(900,'_KF2'), S=(500,''), T=(500,'_KF2'), A=(900,AUT
               H=(500,'_KF2_ALLHD'), M2=(500,MIX), L=(500,LONG), P=(500,MIX+LONG),
               F=(900,MIX+RESTORE), J=(900,WIDEN), U=(740,''), E=(900,MIX+WIDEN),
               C=(500,MIX+LONG+'_KF2_ALLHD_MIDALL'),
-              V=(500,LONG+'_ROI20'), W=(500,MIX+LONG+'_ROI20'))
+              V=(500,LONG+'_ROI20'), W=(500,MIX+LONG+'_ROI20'), N=(900,'_VCOUNT'))
 ORDER = [
     ('004','B K S T'), ('034','K B T S'), ('037','S T K B'),
     ('034','A'), ('037','A'), ('004','A'),
@@ -24,6 +24,7 @@ ORDER = [
     ('034','M2 L P F'), ('004','L P F M2'), ('037','P F M2 L'),
     ('004','J U E C'), ('037','U E C J'), ('034','E C J U'),
     ('037','V W'), ('034','W V'), ('004','V W'),
+    ('034','N'), ('037','N'), ('004','N'),
 ]
 
 
