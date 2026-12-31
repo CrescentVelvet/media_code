@@ -2148,7 +2148,10 @@ void Execute(void *,void *ptr) {
     const bool compactPair=j.name.find("_GPU05")!=std::string::npos;
     if(compactPair && (!grouped || solo || !mergeVk || !residentVk))
         return fail("GPU05 requires paired resident GROUP SH3 MERGE");
-    if(grouped && (!vkShape||desiredSH!=3))return fail("GROUP needs VKELL SH3");
+    const bool lowerBand=grouped && desiredSH<3;
+    if(grouped && (!vkShape || (lowerBand && (!gpuDensity || !bankVk || !mergeVk ||
+           j.name.find(desiredSH==1?"_SH1":"_SH2")==std::string::npos))))
+        return fail("Grouped SH needs VKELL with an explicit SH degree and resident bank");
     if(shStart<0) return fail("Invalid SH activation percentage");
     if(vkShape && desiredSH>1 && (!gpuDensity || !bankVk || eyes || externalMoments ||
        j.name.find("_PREVIEW")==std::string::npos))
@@ -2537,8 +2540,8 @@ void Execute(void *,void *ptr) {
         j.name.find("_SLOT5")!=std::string::npos?5u:j.name.find("_SLOT6")!=std::string::npos?6u:8u;
     if(hiReduce && !privateGrad) return fail("GPU08 needs GPU04");
     const bool shPlanes=j.name.find("_GPU14")!=std::string::npos;
-    if(shPlanes && (!compactPair || !privateGrad || !grouped || desiredSH!=3))
-        return fail("GPU14 needs compact pair and grouped SH3");
+    if(shPlanes && (!compactPair || !privateGrad || !grouped))
+        return fail("GPU14 needs compact pair and grouped SH");
     const bool bandAdam=j.name.find("_GPU45")!=std::string::npos;
     const bool fourSlots=j.name.find("_GPU12")!=std::string::npos;
     if(fourSlots && (hiReduce || !privateGrad || !compactPair))
@@ -2736,8 +2739,11 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetCompactPair(compactPair);
         vkTrainer->SetDual(dualGpu);
         // token is one-based. Match CPU k*100 >= pairSteps*percent.
-        vkTrainer->SetHigher(desiredSH,1u+(pairSteps*shStart+99)/100,
-                             1u+(pairSteps*std::min(shStart+20,99)+99)/100,grouped);
+        // Preserve the grouped bank, prewarmed descriptors and density copies.
+        // A disabled band never gets projected or updated (tokens are one-based).
+        vkTrainer->SetHigher(grouped?3:desiredSH,
+                             desiredSH<2?~0u:1u+(pairSteps*shStart+99)/100,
+                             desiredSH<3?~0u:1u+(pairSteps*std::min(shStart+20,99)+99)/100,grouped);
         vkTrainer->SetVariants(regVk,duoVk,dotVk);
         vkTrainer->SetOrder(order);
         vkTrainer->SetLight(light,joint);

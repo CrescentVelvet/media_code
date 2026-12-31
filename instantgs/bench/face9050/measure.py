@@ -46,6 +46,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('baseline', type=Path)
     p.add_argument('root', type=Path)
+    p.add_argument('--mixed', action='store_true',
+                   help='Also accept explicit SH1/SH2 and budget-limited Studio presets')
     p.add_argument('--cached-gsplat', action='store_true')
     p.add_argument('--force', action='store_true')
     args = p.parse_args()
@@ -72,10 +74,21 @@ def main():
             if not pc:
                 t, r = read(folder/'training.json'), read(folder/'record.json')
                 # Timed preset stops after a final prune outside the regular schedule.
-                timed = folder.name == 'Q480'
+                timed = folder.name == 'Q480' or (args.mixed and r['recipe'].startswith('QP480_'))
+                degree = t['shDegree']
+                if args.mixed:
+                    if (degree not in (1, 2, 3) or r['sh'] != degree or
+                            f'SH{degree}' not in r['recipe'].split('_')):
+                        raise ValueError(f'SH recipe mismatch: {folder}')
+                    if degree < 3:
+                        body = (folder/'scene.ply').read_bytes().split(b'end_header\n', 1)[1]
+                        coeff = np.frombuffer(body, '<f4').reshape(-1, 62)[:, 9:54].reshape(-1, 3, 15)
+                        stop = (degree+1)**2-1
+                        if np.any(coeff[:, :, stop:]) or not np.any(coeff[:, :, stop-1]):
+                            raise ValueError(f'Invalid higher SH padding: {folder}')
                 if timed and (t['requestedSteps'] != 480 or t['steps'] > 480 or t['stopMs'] != 8800):
                     raise ValueError('Unexpected time budget')
-                if not (r['source'] == split['clip'] and r['cameras'] == 40 and t['shDegree'] == 3
+                if not (r['source'] == split['clip'] and r['cameras'] == 40 and (degree == 3 or args.mixed)
                         and t['pairViews'] and t['viewPasses'] == 2*t['steps'] and t['gpuDensity']
                         and t['densityControl'] and (timed or not t['earlyStop'])
                         and t['gpuEvents'] == 26 + int(t['earlyStop']) and t['vkTrainComplete']
