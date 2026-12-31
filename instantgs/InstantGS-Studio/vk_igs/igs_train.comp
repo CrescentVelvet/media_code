@@ -133,6 +133,9 @@
 #if defined(K_LOSS_FUSED) || defined(K_LOSS_PATCH) || defined(K_LOSS_POOL) || defined(K_LOSS_BAND) || defined(K_LOSS_AXIS)
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
+#ifdef K_SORT_MID
+#define K_SORT_RANK
+#endif
 #ifdef K_SORT_RANK
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #define K_SORT_WARP
@@ -582,6 +585,10 @@ const uint kWarp = 512u;
 const uint kCheckpoint = 1024u;
 const uint kJobs = kTilesMetaOverflow+16u;
 const uint kJobBase = 3u*kMaxTiles+64u;
+// During sorting, reserve two disjoint lists of at most kMaxTiles entries
+// in the backward job arena. Forward starts after both sorts have finished.
+const uint kMidArgs=kTilesMetaOverflow+32u;
+const uint kMidBase=kJobBase+kMaxTiles;
 const uint kStartState = kWorkViewMse+kMaxCalls;
 const uint kChunk=64u;
 const uint kHitBase=kJobBase+kMaxEntries/kChunk+kMaxTiles;
@@ -656,18 +663,21 @@ void bin_count() {
 // One 256-thread group covers up to 1792 tiles in contiguous runs of seven.
 shared uint partial[256];
 shared uint tooLarge;
-shared uint largeCount;
+shared uint largeCount,midCount;
 void prefix() {
     uint tid = gl_LocalInvocationID.x;
     uint first = tid * 7u, last = min(pc.u0, first + 7u);
     uint total = 0u, largest = 0u;
-    if (tid == 0u) {tooLarge = 0u;largeCount=0u;}
-    uint nBig=0u;
+    if (tid == 0u) {tooLarge = 0u;largeCount=0u;midCount=0u;}
+    uint nBig=0u,nMid=0u;
     for (uint t = first; t < last; ++t) {
         uint count = tileMeta[t];
         largest = max(count, largest);
         total += count;
-        if(pc.u1!=0u && count>pc.u1) ++nBig;
+        if(pc.u1!=0u && count>pc.u1) {
+            if(count<=pc.u2) ++nMid;
+            else ++nBig;
+        }
     }
     partial[tid] = total;
     barrier();
@@ -682,8 +692,9 @@ void prefix() {
         barrier();
     }
     uint ov = tooLarge | (partial[255] > kMaxEntries ? 2u : 0u);
-    uint base=0u;
+    uint base=0u,mid=0u;
     if(pc.u1!=0u) {
+        if(nMid>0u) mid=atomicAdd(midCount,nMid);
         if(nBig>0u) base=atomicAdd(largeCount,nBig);
         barrier();
     }
@@ -692,6 +703,10 @@ void prefix() {
         tileMeta[kTilesMetaOverflow] |= ov;
         tileMeta[kJobs]=0u; tileMeta[kJobs+1]=1u; tileMeta[kJobs+2]=1u;
         if(pc.u1!=0u) {
+            if(pc.u2!=0u) {
+                tileMeta[kMidArgs]=ov==0u?midCount:0u;
+                tileMeta[kMidArgs+1u]=1u;tileMeta[kMidArgs+2u]=1u;
+            }
             tileMeta[kJobs+4u]=ov==0u?largeCount:0u;
             tileMeta[kJobs+5u]=1u;tileMeta[kJobs+6u]=1u;
         }
@@ -706,7 +721,10 @@ void prefix() {
         }
         // The dispatch barrier ends all indirect sort reads before the
         // forward pass repurposes this list for the backward chunks.
-        if(pc.u1!=0u && tileMeta[t]>pc.u1) tileMeta[kJobBase+base++]=t;
+        if(pc.u1!=0u && tileMeta[t]>pc.u1) {
+            if(tileMeta[t]<=pc.u2) tileMeta[kMidBase+mid++]=t;
+            else tileMeta[kJobBase+base++]=t;
+        }
         tileMeta[kMaxTiles + t] = offset;
         tileMeta[2u * kMaxTiles + t] = 0u;
         offset += tileMeta[t];
@@ -747,7 +765,11 @@ void bin_fill() {
 }
 
 #if defined(K_SORT)
+#ifdef K_SORT_MID
+shared uint s_keys[512];
+#else
 shared uint s_keys[kSortMax];
+#endif
 
 // Dense tiles use their own exact-sized range in the global entry buffer.
 // Mirror the first compare at every merge: both halves stay ascending. Any
@@ -942,6 +964,13 @@ bool rank_sort(uint tile,uint off,uint count,uint tid) {
 #endif
 #endif
 void sort_tiles() {
+#ifdef K_SORT_MID
+    // Prefix emits exactly 129..256 here. No histogram or dense fallback
+    // in this entry point. Each group needs just two 256-key pages.
+    uint t=tileMeta[kMidBase+gl_WorkGroupID.x];
+    merge256(t,tileMeta[kMaxTiles+t],tileMeta[t],gl_SubgroupID*32u+gl_SubgroupInvocationID);
+    return;
+#else
     uint tile = pc.u3!=0u?tileMeta[kJobBase+gl_WorkGroupID.x]:gl_WorkGroupID.x;
     uint num_tiles = pc.u0;
     if (tile >= num_tiles) return;
@@ -1052,6 +1081,7 @@ void sort_tiles() {
             gaussSlots[id * kSlotsPerGauss + pos] = off + i;
         }
     }
+#endif
 #endif
 }
 

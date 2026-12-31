@@ -864,7 +864,9 @@ public:
                 if (!fused_ && !bank_) stage(P_BIN_COUNT, groups_g, 1u, 1u, pc); else EmptyProfile();
                 const bool wave=width<=wave_until_ && block_backward_;
                 const auto compact=wave && (!joint_ || width<joint_)?0u:light_;
-                pc = Push{}; pc.u0 = num_tiles; pc.u1=compact; stage(P_PREFIX, 1u, 1u, 1u, pc);
+                pc = Push{}; pc.u0 = num_tiles; pc.u1=compact;
+                if(step.high && high_sort_==3u && compact) pc.u2=256u;
+                stage(P_PREFIX, 1u, 1u, 1u, pc);
                 pc = Push{}; pc.u0 = n_gauss; pc.u1 = tiles_x; pc.u2 = tiles_y; pc.f0 = depth_unit;
                 stage(P_BIN_FILL, groups_g, 1u, 1u, pc);
                 pc = Push{}; pc.u0 = num_tiles; pc.u1 = tiles_x; pc.u2=step.high && high_sort_ ? high_sort_ : order_; pc.u3=compact; stage(order_?P_COOP:reg_?P_REG:rank_sort_?P_RANK:stream_flags_ & 512u ? P_WARP:P_SORT, num_tiles, 1u, 1u, pc);
@@ -1145,7 +1147,7 @@ private:
         P_FC, P_BC, P_PF, P_LF, P_RA, P_LEAN, P_RANK, P_FM, P_FCM, P_BM, P_ATOM, P_PATCH, P_ABS, P_MOMENT,
         P_PACK, P_MOMENT_APPLY, P_BANK_PROJECT, P_BANK_REDUCE, P_BANK_ADAM, P_BANK_MARK, P_BANK_APPLY, P_REG, P_DUO, P_DOT, P_AFFINE1, P_AFFINE2, P_STRIP, P_PIXEL, P_PAIR, P_FETCH, P_COOP, P_EYE_A, P_EYE_B,
         P_SH_PROJECT, P_SH_ADAM, P_SH_APPLY, P_WAVE, P_LANE, P_ADD, P_POOL, P_LIGHT,
-        P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_QUALITY, P_GUARD, P_COMPACT_A, P_COMPACT_B, P_HI, P_HIDOT, P_RESID, P_XOR9, P_VEC2, P_HIT2, P_HIRED_A, P_HIRED_B, P_COUNT
+        P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_QUALITY, P_GUARD, P_COMPACT_A, P_COMPACT_B, P_HI, P_HIDOT, P_RESID, P_XOR9, P_VEC2, P_HIT2, P_HIRED_A, P_HIRED_B, P_MID, P_COUNT
     };
     static constexpr uint32_t kMetaTotal = 3u * kTrainMaxTiles;
     static constexpr uint32_t kMetaOverflow = 3u * kTrainMaxTiles + 1u;
@@ -1242,6 +1244,13 @@ private:
         vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_[slot]);
         vkCmdPushConstants(cmd_, pl_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &pc);
         if (slot==P_RANK && pc.u3!=0u) {
+            // Two disjoint sets of tiles. Keep a single timestamp interval
+            // and the existing final barrier, including both eyes.
+            if(pc.u2==3u) {
+                vkCmdBindPipeline(cmd_,VK_PIPELINE_BIND_POINT_COMPUTE,pipes_[P_MID]);
+                vkCmdDispatchIndirect(cmd_,indirect,(kMetaOverflow+32u)*sizeof(uint32_t));
+                vkCmdBindPipeline(cmd_,VK_PIPELINE_BIND_POINT_COMPUTE,pipes_[P_RANK]);
+            }
             vkCmdDispatchIndirect(cmd_,indirect,(kMetaOverflow+20u)*sizeof(uint32_t));
         } else if (slot==P_BB || ((slot==P_BC || slot==P_LEAN || slot==P_BM || slot==P_ATOM || slot==P_ABS || slot==P_MOMENT || slot==P_PACK || slot==P_DOT || slot==P_STRIP || slot==P_PIXEL || slot==P_PAIR || slot==P_FETCH || slot==P_LANE || slot==P_ADD || slot==P_ROW || (slot>=P_HI && slot<=P_HIT2) || slot==P_TWIN || slot==P_SPAN) && block_backward_)) {
             vkCmdDispatchIndirect(cmd_,indirect,(kMetaOverflow+16u)*sizeof(uint32_t));
@@ -1300,6 +1309,7 @@ private:
         return true;
     }
     bool Needed(uint32_t i) const {
+        if(i==P_MID)return high_sort_==3u;
         if(i==P_HIRED_A || i==P_HIRED_B)return high_reduce_;
         if(i>=P_HI && i<=P_HIT2) return high_back_==1u+i-P_HI;
         if(i==P_COMPACT_A || i==P_COMPACT_B)return compact_pair_;
@@ -1484,6 +1494,7 @@ private:
             { vk::kSpv_igs_train_backward_hit2, vk::kSpv_igs_train_backward_hit2_Bytes, "backward_hit2" },
             { vk::kSpv_igs_train_hired_a, vk::kSpv_igs_train_hired_a_Bytes, "hired_a" },
             { vk::kSpv_igs_train_hired_b, vk::kSpv_igs_train_hired_b_Bytes, "hired_b" },
+            { vk::kSpv_igs_train_sort_mid, vk::kSpv_igs_train_sort_mid_Bytes, "sort_mid" },
         };
         for (uint32_t i = 0; i < P_COUNT; ++i) {
             if (!shuffle32_ && (i == P_PIPE || i == P_BACKWARD)) continue;

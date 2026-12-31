@@ -2452,7 +2452,8 @@ void Execute(void *,void *ptr) {
         j.name.find("_XOR9")!=std::string::npos?4u:j.name.find("_ACCDOT")!=std::string::npos?2u:1u;
     if(hiBack && (!tileCut || !privateGrad)) return fail("GPU06 needs GPU03 and GPU04");
     const bool hiSort=j.name.find("_GPU07")!=std::string::npos;
-    const uint32_t sortVariant=!hiSort?0u:j.name.find("_HISTO")!=std::string::npos?2u:1u;
+    const uint32_t sortVariant=!hiSort?0u:j.name.find("_GPU10")!=std::string::npos?3u:
+        j.name.find("_HISTO")!=std::string::npos?2u:1u;
     if(hiSort && (!tileCut || !pickVk || light!=128u)) return fail("GPU07 needs GPU03 PICK LIGHT128");
     const bool hiReduce=j.name.find("_GPU08")!=std::string::npos;
     const uint32_t hiSlots=!hiReduce?0u:j.name.find("_SLOT2")!=std::string::npos?2u:
