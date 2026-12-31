@@ -4,6 +4,7 @@
 Launch with torchrun. A4_PROBE_SOURCE is the completed short-run directory,
 A4_PROBE_OUT is a separate directory and A4_REPO is the original model checkout.
 """
+from contextlib import nullcontext
 import importlib
 import json
 import os
@@ -127,8 +128,10 @@ def main():
     start = train._continuation_start(model, opt, ema, batch)
     if step != 200 or start != exp["starts"][rank] or start["steps"] != [200]:
         raise RuntimeError(f"rank {rank} 续跑起点或输入与原快照不一致")
+    kernels = importlib.import_module("144c_probe_a4_kernels") if os.getenv("A4_PROBE_KERNELS") == "1" else None
     train._seed_probe(201, rank)
-    g, cams, feats = train._forward_sample(model, batch, amp=train._amp_enabled(cfg), return_features=True)
+    with kernels.capture() if kernels else nullcontext() as ops:
+        g, cams, feats = train._forward_sample(model, batch, amp=train._amp_enabled(cfg), return_features=True)
     terms = core.geometry_loss_terms(model, g, cams, batch, coefficients=cal["coefficients"], step=201)
     losses = {"loss": float(terms["total"].detach()),
               "raw": {k: float(v.detach()) for k, v in terms["raw"].items()}}
@@ -147,6 +150,18 @@ def main():
             "source": str(src), "snapshot": (snap / "version").read_text().strip(),
             "step": 201, "scope": "local_before_allreduce", "ranks": all_ranks})
         print("✅ 第 201 步逐卡反向诊断完成，未执行更新或写入验收标记", flush=True)
+    if kernels:
+        detail = kernels.check_live(ops, terms["total"], feats, core.trainable_named_params(model))
+        if train._continuation_start(model, opt, ema, batch) != start:
+            raise RuntimeError("算子诊断期间模型、EMA、优化器或输入发生变化")
+        detail.update(rank=rank, source=desc["source"], torch=torch.__version__, gpu=torch.cuda.get_device_name())
+        core.write_json(out / f"kernels_rank_{rank}.json", detail)
+        details = train._gather_obj(detail)
+        if rank == 0:
+            core.write_json(out / "kernels_201.json", {
+                "source": str(src), "snapshot": (snap / "version").read_text().strip(),
+                "step": 201, "scope": "fixed_local_adjoints", "ranks": details})
+            print("✅ DPT 与 S3 固定上游梯度的算子对照完成", flush=True)
     dist.barrier()
     dist.destroy_process_group()
 

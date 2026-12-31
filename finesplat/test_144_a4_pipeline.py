@@ -25,6 +25,7 @@ def load(name, path):
 a4 = load("_a4_core", HERE / "143_a4_geometry_core.py")
 m144 = load("_a4_144", HERE / "144_train_a4.py")
 probe201 = load("_a4_144b", HERE / "144b_probe_a4_201.py")
+kernels = load("_a4_144c", HERE / "144c_probe_a4_kernels.py")
 m146 = load("_a4_146", HERE / "146_prepare_a4_data.py")
 kc = load("_a4_kc", HERE / "11_known_camera_two_expert.py")
 
@@ -137,6 +138,33 @@ def check_probe_localization():
         assert p.grad is None
 
 
+def check_kernel_probe():
+    f = torch.nn.functional
+    original = f.interpolate, f.scaled_dot_product_attention
+    mode = torch.get_deterministic_debug_mode()
+    with kernels.capture() as ops:
+        weight = torch.randn(4, 4, dtype=torch.float64, requires_grad=True)
+        t = torch.randn(1, 1, 144, 4, dtype=torch.float64) @ weight
+        for _ in range(8):
+            t = f.scaled_dot_product_attention(t, t * 0.7, t * 0.9)
+        s3 = t.reshape(1, 1, 24, 24)
+        x = f.interpolate(s3, scale_factor=2, mode="bilinear", align_corners=True)
+        y = f.interpolate(x, scale_factor=2, mode="bilinear", align_corners=True)
+    assert original == (f.interpolate, f.scaled_dot_product_attention)
+    loss = (y * torch.randn_like(y)).sum()
+    before = torch.autograd.grad(loss, weight, retain_graph=True)[0]
+    for v, w in ops[0]:
+        dy = torch.randn_like(w)
+        ref = torch.autograd.grad(w, v, dy, retain_graph=True)[0]
+        torch.testing.assert_close(kernels._transpose_bilinear(dy, v.shape), ref, atol=1e-12, rtol=1e-12)
+    result = kernels.check_live(ops, loss, dict(dpt_out=y, s3_patch_tokens=s3),
+                                {"stage3.1.attn.to_qkv.weight": weight})
+    assert len(result["sdpa"]) == 8
+    assert all(r["changed"] == 0 for r in result["dpt"]["fix_both"])
+    assert torch.equal(before, torch.autograd.grad(loss, weight)[0])
+    assert torch.get_deterministic_debug_mode() == mode and weight.grad is None
+
+
 def check_continuation(root, model, cfg, batch):
     core = m144.a4
     device = torch.device("cpu")
@@ -192,6 +220,7 @@ def main():
         check_snapshot_qc(root)
         check_average_camera()
         check_probe_localization()
+        check_kernel_probe()
         img, dep, mask = make_assets(root / "assets")
         # 五源最小场景
         ue_final = [make_scene(root / "ue" / f"ue_final_{i}" / "opencv_cameras.json", f"ue_final_{i}", img, dep, mask,
