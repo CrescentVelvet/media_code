@@ -889,7 +889,9 @@ void register_start(uint off,uint count,uint kpow,uint tid) {
 // 32-bit keys inside their bin. Unlike an atomic scatter alone this preserves
 // the ID tie-break independent of subgroup scheduling. Uniformly fall back
 // on the network when a single bin is very dense.
+#ifndef K_SORT_MID
 shared uint rankBins[1024], rankGroups[32], rankOverflow;
+#endif
 #ifdef K_SORT_COOP
 shared uint depthLow,depthHigh;
 #endif
@@ -913,6 +915,7 @@ void merge256(uint tile,uint off,uint count,uint tid) {
     if(tid<count) tileEntries[off+tid]=emit_key(v,tile);
 }
 #endif
+#ifndef K_SORT_MID
 bool rank_sort(uint tile,uint off,uint count,uint tid) {
     uint lane=tid&31u;
     uint bins=count<=512u?256u:1024u;
@@ -976,6 +979,7 @@ bool rank_sort(uint tile,uint off,uint count,uint tid) {
     }
     return true;
 }
+#endif
 #endif
 #endif
 void sort_tiles() {
