@@ -211,10 +211,20 @@ public:
         };
         std::vector<Sample> samples;
         std::vector<Check> checks;
-        unsigned segments=0;
+        unsigned segments=0, side=336, targets[3]{};
+        bool Capture(const StepDesc& step) {
+            if(step.quarter || step.high!=(side==336))return false;
+            if(step.high) {
+                unsigned i=segments++;
+                return i==0 || i==2 || i==4;
+            }
+            if(segments==3 || step.token<targets[segments])return false;
+            ++segments;
+            return true;
+        }
         template<class Stream> void Write(Stream& out) const {
             if(samples.empty())return;
-            out<<",\"replay\":[";
+            out<<",\"replaySide\":"<<side<<",\"replay\":[";
             bool comma=false;
             for(auto& v:samples) {
                 if(comma)out<<",";
@@ -1078,10 +1088,8 @@ public:
                 for(unsigned k=25;k<=31;++k) meta[kMetaOverflow+k]+=m[k];
             }
         }
-        if(replay_ && !overflow && steps.back().high && paired(steps.back())) {
-            unsigned segment=replay_->segments++;
-            if((segment==0 || segment==2 || segment==4) && !ReplayBackward(steps.back(),err))return false;
-        }
+        if(replay_ && !overflow && paired(steps.back()) && replay_->Capture(steps.back()) &&
+           !ReplayBackward(steps.back(),err))return false;
         if(stats && steps.back().high && !overflow) {
             if(!ReadBackward(*stats,false) || (paired(steps.back()) && !ReadBackward(*stats,true))) {
                 err="Invalid backward tile snapshot"; return false;
@@ -1230,7 +1238,8 @@ private:
         P_PACK, P_MOMENT_APPLY, P_BANK_PROJECT, P_BANK_REDUCE, P_BANK_ADAM, P_BANK_MARK, P_BANK_APPLY, P_REG, P_DUO, P_DOT, P_AFFINE1, P_AFFINE2, P_STRIP, P_PIXEL, P_PAIR, P_FETCH, P_COOP, P_EYE_A, P_EYE_B,
         P_SH_PROJECT, P_SH_ADAM, P_SH_APPLY, P_WAVE, P_LANE, P_ADD, P_POOL, P_LIGHT,
         P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_QUALITY, P_GUARD, P_COMPACT_A, P_COMPACT_B, P_HI, P_HIDOT, P_RESID, P_XOR9, P_VEC2, P_HIT2, P_GATHER, P_IDS, P_SINGLE, P_X3, P_PRESS, P_STRIDE, P_SCATTER, P_MIXED, P_AHEAD, P_TAIL, P_QUADS, P_ROTATE, P_INDEXED, P_SELECT, P_MIRROR, P_NEIGHBOR, P_LINEAR, P_FOLD, P_HIRED_A, P_HIRED_B, P_FOUR_A, P_FOUR_B, P_MID, P_PLANES_B,
-        P_REPLAY_RESET, P_REPLAY_MASK, P_REPLAY_READ, P_REPLAY_MATH, P_REPLAY_SUM, P_REPLAY_STORE, P_COUNT
+        P_REPLAY_RESET, P_REPLAY_MASK, P_REPLAY_READ, P_REPLAY_MATH, P_REPLAY_SUM, P_REPLAY_STORE,
+        P_REPLAY168_MASK, P_REPLAY168_READ, P_REPLAY168_MATH, P_REPLAY168_SUM, P_REPLAY168_STORE, P_COUNT
     };
     // Mirrors hitStart(), kLast and the 64-entry checkpoint list. Positions
     // beyond last are undefined (forward stops writing at early termination).
@@ -1461,8 +1470,10 @@ private:
 #include "igs_replay.inl"
 
     bool Needed(uint32_t i) const {
-        if(replay_ && i>=P_ROTATE && i<=P_FOLD)return true;
-        if(i>=P_REPLAY_RESET && i<=P_REPLAY_STORE)return replay_!=nullptr;
+        if(i==P_REPLAY_RESET)return replay_!=nullptr;
+        if(i>=P_REPLAY_MASK && i<=P_REPLAY_STORE)return replay_ && replay_->side==336;
+        if(i>=P_REPLAY168_MASK && i<=P_REPLAY168_STORE)return replay_ && replay_->side==168;
+        if(replay_ && replay_->side==336 && i>=P_ROTATE && i<=P_FOLD)return true;
         if(i==P_MID)return high_sort_==3u;
         if(i==P_PLANES_B)return sh_planes_;
         if(i==P_FOUR_A || i==P_FOUR_B)return four_slots_;
@@ -1678,6 +1689,11 @@ private:
             { vk::kSpv_igs_train_replay_math, vk::kSpv_igs_train_replay_math_Bytes, "replay_math" },
             { vk::kSpv_igs_train_replay_sum, vk::kSpv_igs_train_replay_sum_Bytes, "replay_sum" },
             { vk::kSpv_igs_train_replay_store, vk::kSpv_igs_train_replay_store_Bytes, "replay_store" },
+            { vk::kSpv_igs_train_replay168_mask, vk::kSpv_igs_train_replay168_mask_Bytes, "replay168_mask" },
+            { vk::kSpv_igs_train_replay168_read, vk::kSpv_igs_train_replay168_read_Bytes, "replay168_read" },
+            { vk::kSpv_igs_train_replay168_math, vk::kSpv_igs_train_replay168_math_Bytes, "replay168_math" },
+            { vk::kSpv_igs_train_replay168_sum, vk::kSpv_igs_train_replay168_sum_Bytes, "replay168_sum" },
+            { vk::kSpv_igs_train_replay168_store, vk::kSpv_igs_train_replay168_store_Bytes, "replay168_store" },
         };
         // Prepared-set equality also checks P_MIXED and P_QUADS, so a switch
         // of job format forces the matching producer pipelines to be rebuilt.

@@ -2449,6 +2449,12 @@ void Execute(void *,void *ptr) {
     const bool hiBack=j.name.find("_GPU06")!=std::string::npos;
     IgsVkTrainer::ReplayLog replayLog;
     const bool replay=j.name.find("_RPLAY")!=std::string::npos;
+    const bool replay168=j.name.find("_RPLAY168")!=std::string::npos;
+    if(replay168) {
+        replayLog.side=168;
+        // Sample the nearest completed segment at the centre of each third.
+        for(int i=0;i<3;++i)replayLog.targets[i]=quarterSteps+(lowSteps-quarterSteps)*(2*i+1)/6;
+    }
     IgsVkTrainer::BackwardStats backwardStats;
     const bool bpStats=traceVk && j.name.find("_BPSTAT")!=std::string::npos;
     const uint32_t hiVariant=!hiBack?0u:
@@ -2496,9 +2502,9 @@ void Execute(void *,void *ptr) {
     if(shPlanes && (fourSlots || hiReduceFast)) return fail("GPU14 uses its own reduction pipeline");
     if(hiReduceFast && (!privateGrad || !compactPair)) return fail("GPU09 needs GPU04 and GPU05");
     const bool dualGpu=j.name.find("_GPU02")!=std::string::npos;
-    if(replay && (hiVariant!=5u || hiReduce || tileCut!=128u || traceVk ||
+    if(replay && (hiVariant!=(replay168?24u:5u) || hiReduce || tileCut!=128u || traceVk ||
                   !dualGpu || !compactPair || largePool))
-        return fail("RPLAY needs non-TRACE balanced VEC2, four slots and compact dual eyes");
+        return fail("Replay needs balanced VEC2 (GPU30 for RPLAY168), four slots, compact pairs and no TRACE");
     if(dualGpu && (!cacheLevel || !bankVk || !atomVk || solo || externalMoments))
         return fail("GPU02 needs Studio IM02 paired ATOM without external moments");
     uint32_t dualSteps=0;

@@ -1,7 +1,11 @@
 #version 450
 #if defined(K_REPLAY_MASK) || defined(K_REPLAY_READ) || defined(K_REPLAY_MATH) || defined(K_REPLAY_SUM) || defined(K_REPLAY_STORE)
 #define IGS_REPLAY_SINK
+#ifdef IGS_REPLAY_ROW
+#define K_BACKWARD_ROW
+#else
 #define K_BACKWARD_VEC2
+#endif
 #endif
 // Keep marker handling and indirect argument rewriting out of standard kernels.
 #ifdef K_MIXED_PROJECT

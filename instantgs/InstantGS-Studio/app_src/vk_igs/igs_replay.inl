@@ -3,13 +3,20 @@
 // projection these are immutable. The two output buffers are dead scratch:
 // Adam has already consumed the gradients through the compact eye handoff.
 bool ReplayBackward(const StepDesc& step, std::string& err) {
-    if(!TimestampSupported() || !dual_ || !compact_pair_ || high_back_!=5u ||
+    const bool mid=replay_->side==168;
+    if(!TimestampSupported() || !dual_ || !compact_pair_ || high_back_!=(mid?24u:5u) ||
+       !(options_&128u) || (options_&32u) ||
        high_slots_ || tile_cut_!=128u || !block_backward_ || capacity_!=kTrainMaxGauss) {
         err="Replay needs a timestamp-capable balanced pair";
         return false;
     }
     struct Kernel { PipelineSlot slot; const char* name; bool check; };
-    const Kernel kernels[]={
+    static constexpr Kernel middle[]={
+        {P_ROW,"full",true}, {P_REPLAY168_MASK,"mask",false},
+        {P_REPLAY168_READ,"read",false}, {P_REPLAY168_MATH,"math",false},
+        {P_REPLAY168_SUM,"sum",false}, {P_REPLAY168_STORE,"store",true},
+    };
+    static constexpr Kernel high[]={
         {P_VEC2,"full",true}, {P_REPLAY_MASK,"mask",false},
         {P_REPLAY_READ,"read",false}, {P_REPLAY_MATH,"math",false},
         {P_REPLAY_SUM,"sum",false}, {P_REPLAY_STORE,"store",true},
@@ -21,8 +28,10 @@ bool ReplayBackward(const StepDesc& step, std::string& err) {
         {P_INDEXED,"indexed",true},
         {P_ROTATE,"rotate",true},
     };
-    constexpr unsigned count=sizeof(kernels)/sizeof(Kernel);
-    static_assert(count*2 <= 64 && kMaxJobs<kTrainMaxGauss);
+    constexpr unsigned nMid=sizeof(middle)/sizeof(Kernel), nHigh=sizeof(high)/sizeof(Kernel);
+    const Kernel* kernels=mid?middle:high;
+    const unsigned count=mid?nMid:nHigh;
+    static_assert(nMid*2<=64 && nHigh*2<=64 && kMaxJobs<kTrainMaxGauss);
     struct Eye {
         uint32_t jobs=0;
         std::vector<unsigned char> degree;
@@ -83,7 +92,10 @@ bool ReplayBackward(const StepDesc& step, std::string& err) {
         return true;
     };
     Push pc{};
-    pc.u0=pc.u1=336; pc.u2=pc.u3=42; pc.f3=128;
+    pc.u0=pc.u1=replay_->side;
+    pc.u2=pc.u3=replay_->side/kTrainTile;
+    pc.f3=mid?0.f:float(tile_cut_);
+    pc.alpha=0.003f; pc.trans=0.002f;
     pc.options=options_;
     pc.f2=float(geometry_ | (stream_flags_ & ~256u) | (atomic_?8192u:0u) | quality_flags_);
     auto barrier=[&]() {
@@ -127,7 +139,7 @@ bool ReplayBackward(const StepDesc& step, std::string& err) {
         if(vkQueueSubmit(queue_,1,&si,fence_)!=VK_SUCCESS ||
            vkWaitForFences(device_,1,&fence_,VK_TRUE,60000000000ULL)!=VK_SUCCESS)return false;
         if(size==1)return check(kernels[round]);
-        uint64_t ts[2*count]{};
+        uint64_t ts[64]{};
         if(vkGetQueryPoolResults(device_,query_pool_,0,2*size,sizeof(ts),ts,sizeof(uint64_t),
              VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WAIT_BIT)!=VK_SUCCESS)return false;
         const uint64_t mask=~uint64_t(0)>>(64-timestamp_valid_bits_);
