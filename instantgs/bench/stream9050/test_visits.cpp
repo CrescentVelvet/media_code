@@ -12,6 +12,18 @@ int main() {
     assert(ids.bind({"clip/c","clip/d","clip/b","clip/a"},4));
     assert(ids.visits(0)==1 && ids.visits(1)==0 && ids.visits(2)==0 && ids.visits(3)==1);
     assert(!ids.bind({"first/a","second/a"},2));
+    VisitBudget mid;
+    assert(mid.bind({"a","b","c","d"},4));
+    for(int k=0;k<8;++k) {
+        a=0;b=1;
+        mid.assign(a,b,0);
+    }
+    mid.assignMid(a,b);
+    assert(a==0 && b>=2);
+    assert(mid.bind({"d","b","c","a"},4));
+    a=1; b=0;
+    mid.assignMid(a,b);
+    assert(a==1 && b==0 && mid.visits(1)==9);
     for(int rate:{0,25,50,75,99}) {
         VisitBudget budget;
         std::vector<std::string> paths;

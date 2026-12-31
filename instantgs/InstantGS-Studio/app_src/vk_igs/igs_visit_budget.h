@@ -16,6 +16,7 @@ class VisitBudget {
     std::mt19937 tie{6517};
     int size=0, credit=0, highCredit=0;
     std::array<int,40> skipped{};
+    std::array<bool,40> yielded{};
 
     uint32_t least(uint32_t exclude) {
         int best=0, tied=0;
@@ -55,6 +56,25 @@ public:
         if(credit>=100) { b=least(a); credit-=100; }
         ++count[id[a]];
         ++count[id[b]];
+    }
+
+    // At 168² keep the less visited member of the planned pair. A donor
+    // must keep its next scheduled visit even after a camera reindex.
+    void assignMid(uint32_t& a,uint32_t& b) {
+        const bool first=visits(a)>visits(b);
+        uint32_t& donor=first?a:b;
+        const uint32_t other=first?b:a;
+        yielded[id[other]]=false;
+        auto& blocked=yielded[id[donor]];
+        if(blocked)blocked=false;
+        else {
+            const auto receiver=least(other);
+            if(visits(donor)-visits(receiver)>=3) {
+                blocked=true;
+                donor=receiver;
+            }
+        }
+        assign(a,b,0);
     }
 
     // At 336² the 600-step plan has six complete sweeps. Give up at

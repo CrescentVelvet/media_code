@@ -2958,7 +2958,8 @@ void Execute(void *,void *ptr) {
     std::vector<int> available;
     const int visitRate=online?knob("_VISIT",99):0;
     const int highVisitRate=online?knob("_HVIS",50):0;
-    if(visitRate<0 || highVisitRate<0)return fail("Invalid visit budget");
+    const bool catchUp=online && j.name.find("_CATCHUP")!=std::string::npos;
+    if(visitRate<0 || highVisitRate<0 || (catchUp && visitRate))return fail("Invalid visit budget");
     // Score readback indices belong to the original last sweep. Verify
     // they all fall inside the protected tail before editing earlier pairs.
     if(highVisitRate && (pairSteps!=600 || fullN!=40 || lowSteps!=480 ||
@@ -3086,6 +3087,8 @@ void Execute(void *,void *ptr) {
                 if(online) {
                     if(k>=lowSteps && k<pairSteps-40 && highVisitRate)
                         budget.assignHigh(d.viewA,d.viewB,highVisitRate);
+                    else if(catchUp && k>=quarterSteps && k<lowSteps)
+                        budget.assignMid(d.viewA,d.viewB);
                     else
                         budget.assign(d.viewA,d.viewB,k<lowSteps?visitRate:0);
                     if(dumpPairs)visitLog<<(k?",":"")<<d.viewA<<','<<d.viewB;
@@ -3701,7 +3704,7 @@ void Execute(void *,void *ptr) {
      <<",\"gpuMidBackward\":"<<uint32_t(midVariant)
      <<",\"gpuHighBackward\":"<<hiVariant;
     if(online) {
-        r<<R"(,"visitRate":)"<<visitRate<<R"(,"highVisitRate":)"<<highVisitRate<<R"(,"visitCounts":[)";
+        r<<R"(,"catchUp":)"<<int(catchUp)<<R"(,"visitRate":)"<<visitRate<<R"(,"highVisitRate":)"<<highVisitRate<<R"(,"visitCounts":[)";
         for(int i=0;i<n;++i)r<<(i?",":"")<<budget.visits(i);
         r<<']';
         if(dumpPairs)r<<R"(,"visitPairs":[)"<<visitLog.str()<<']';
