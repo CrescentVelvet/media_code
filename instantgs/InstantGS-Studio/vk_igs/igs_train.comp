@@ -39,6 +39,9 @@
 #ifdef K_BACKWARD_INDEXED
 #define K_BACKWARD_VEC2
 #endif
+#ifdef K_BACKWARD_SELECT
+#define K_BACKWARD_VEC2
+#endif
 // Diagnostic shaders only. The three XOR distances compose to d.
 #if defined(K_BACKWARD_X3) || defined(K_BACKWARD_PRESS)
 #define K_BACKWARD_VEC2
@@ -2124,9 +2127,19 @@ void backward() {
             bool upper = (lane & 16u) != 0u;
             vec4 r4 = (upper ? hi : lo) + GRAD_XOR(upper ? lo : hi, 16u);
             upper = (lane & 8u) != 0u;
+#ifdef K_BACKWARD_SELECT
+            // glslang can lower a ternary over swizzles into divergent branches.
+            // Boolean mix expresses a lane-wise select without FP arithmetic.
+            vec2 r2=mix(r4.xy,r4.zw,bvec2(upper))+GRAD_XOR(mix(r4.zw,r4.xy,bvec2(upper)),8u);
+#else
             vec2 r2 = (upper ? r4.zw : r4.xy) + GRAD_XOR(upper ? r4.xy : r4.zw, 8u);
+#endif
             upper = (lane & 4u) != 0u;
+#ifdef K_BACKWARD_SELECT
+            float r=mix(r2.x,r2.y,upper)+GRAD_XOR(mix(r2.y,r2.x,upper),4u);
+#else
             float r = (upper ? r2.y : r2.x) + GRAD_XOR(upper ? r2.x : r2.y, 4u);
+#endif
             r += GRAD_XOR(r, 2u);
             r += GRAD_XOR(r, 1u);
 // Use a native reduction only for the unpaired ninth field.
