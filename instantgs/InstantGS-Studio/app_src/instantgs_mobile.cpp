@@ -2447,7 +2447,9 @@ void Execute(void *,void *ptr) {
     if(tileCut && (!tuneVk || !light || !atomVk || !occVk || !duoVk || waveUntil>=336u))
         return fail("GPU03 needs Studio TUNE LIGHT ATOM and 336 DUO");
     const bool hiBack=j.name.find("_GPU06")!=std::string::npos;
-    const uint32_t hiVariant=!hiBack?0u:j.name.find("_VEC2")!=std::string::npos?5u:
+    const uint32_t hiVariant=!hiBack?0u:
+        j.name.find("_GPU11")!=std::string::npos?(j.name.find("_IDSONLY")!=std::string::npos?8u:7u):
+        j.name.find("_VEC2")!=std::string::npos?5u:
         j.name.find("_HIT2")!=std::string::npos?6u:j.name.find("_RESID")!=std::string::npos?3u:
         j.name.find("_XOR9")!=std::string::npos?4u:j.name.find("_ACCDOT")!=std::string::npos?2u:1u;
     if(hiBack && (!tileCut || !privateGrad)) return fail("GPU06 needs GPU03 and GPU04");

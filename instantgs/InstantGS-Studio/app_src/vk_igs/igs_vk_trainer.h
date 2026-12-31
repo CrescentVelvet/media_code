@@ -722,7 +722,7 @@ public:
                             !atomic_ || !(geometry_&1u) || abs_rank_)) {
             err="High reduction needs compact anisotropic private gradients";return false;
         }
-        if(high_back_>6u) {err="Invalid high-resolution backward mode";return false;}
+        if(high_back_>8u) {err="Invalid high-resolution backward mode";return false;}
         if(high_sort_ && (!rank_sort_ || reg_ || order_ || light_!=128u)) {
             err="High-resolution sort requires plain LIGHT128 RANK";return false;
         }
@@ -1147,7 +1147,7 @@ private:
         P_FC, P_BC, P_PF, P_LF, P_RA, P_LEAN, P_RANK, P_FM, P_FCM, P_BM, P_ATOM, P_PATCH, P_ABS, P_MOMENT,
         P_PACK, P_MOMENT_APPLY, P_BANK_PROJECT, P_BANK_REDUCE, P_BANK_ADAM, P_BANK_MARK, P_BANK_APPLY, P_REG, P_DUO, P_DOT, P_AFFINE1, P_AFFINE2, P_STRIP, P_PIXEL, P_PAIR, P_FETCH, P_COOP, P_EYE_A, P_EYE_B,
         P_SH_PROJECT, P_SH_ADAM, P_SH_APPLY, P_WAVE, P_LANE, P_ADD, P_POOL, P_LIGHT,
-        P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_QUALITY, P_GUARD, P_COMPACT_A, P_COMPACT_B, P_HI, P_HIDOT, P_RESID, P_XOR9, P_VEC2, P_HIT2, P_HIRED_A, P_HIRED_B, P_MID, P_COUNT
+        P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_QUALITY, P_GUARD, P_COMPACT_A, P_COMPACT_B, P_HI, P_HIDOT, P_RESID, P_XOR9, P_VEC2, P_HIT2, P_GATHER, P_IDS, P_HIRED_A, P_HIRED_B, P_MID, P_COUNT
     };
     static constexpr uint32_t kMetaTotal = 3u * kTrainMaxTiles;
     static constexpr uint32_t kMetaOverflow = 3u * kTrainMaxTiles + 1u;
@@ -1252,7 +1252,7 @@ private:
                 vkCmdBindPipeline(cmd_,VK_PIPELINE_BIND_POINT_COMPUTE,pipes_[P_RANK]);
             }
             vkCmdDispatchIndirect(cmd_,indirect,(kMetaOverflow+20u)*sizeof(uint32_t));
-        } else if (slot==P_BB || ((slot==P_BC || slot==P_LEAN || slot==P_BM || slot==P_ATOM || slot==P_ABS || slot==P_MOMENT || slot==P_PACK || slot==P_DOT || slot==P_STRIP || slot==P_PIXEL || slot==P_PAIR || slot==P_FETCH || slot==P_LANE || slot==P_ADD || slot==P_ROW || (slot>=P_HI && slot<=P_HIT2) || slot==P_TWIN || slot==P_SPAN) && block_backward_)) {
+        } else if (slot==P_BB || ((slot==P_BC || slot==P_LEAN || slot==P_BM || slot==P_ATOM || slot==P_ABS || slot==P_MOMENT || slot==P_PACK || slot==P_DOT || slot==P_STRIP || slot==P_PIXEL || slot==P_PAIR || slot==P_FETCH || slot==P_LANE || slot==P_ADD || slot==P_ROW || (slot>=P_HI && slot<=P_IDS) || slot==P_TWIN || slot==P_SPAN) && block_backward_)) {
             vkCmdDispatchIndirect(cmd_,indirect,(kMetaOverflow+16u)*sizeof(uint32_t));
         } else vkCmdDispatch(cmd_, gx, gy, gz);
         if(eyeBatch==1)return;
@@ -1311,7 +1311,7 @@ private:
     bool Needed(uint32_t i) const {
         if(i==P_MID)return high_sort_==3u;
         if(i==P_HIRED_A || i==P_HIRED_B)return high_reduce_;
-        if(i>=P_HI && i<=P_HIT2) return high_back_==1u+i-P_HI;
+        if(i>=P_HI && i<=P_IDS) return high_back_==1u+i-P_HI;
         if(i==P_COMPACT_A || i==P_COMPACT_B)return compact_pair_;
         if(compact_pair_ && (i==P_BANK_REDUCE || i==P_GROUP_ADAM))return false;
         if(i==P_GUARD)return !guard_.empty();
@@ -1492,6 +1492,8 @@ private:
             { vk::kSpv_igs_train_backward_xor9, vk::kSpv_igs_train_backward_xor9_Bytes, "backward_xor9" },
             { vk::kSpv_igs_train_backward_vec2, vk::kSpv_igs_train_backward_vec2_Bytes, "backward_vec2" },
             { vk::kSpv_igs_train_backward_hit2, vk::kSpv_igs_train_backward_hit2_Bytes, "backward_hit2" },
+            { vk::kSpv_igs_train_backward_gather, vk::kSpv_igs_train_backward_gather_Bytes, "backward_gather" },
+            { vk::kSpv_igs_train_backward_ids, vk::kSpv_igs_train_backward_ids_Bytes, "backward_ids" },
             { vk::kSpv_igs_train_hired_a, vk::kSpv_igs_train_hired_a_Bytes, "hired_a" },
             { vk::kSpv_igs_train_hired_b, vk::kSpv_igs_train_hired_b_Bytes, "hired_b" },
             { vk::kSpv_igs_train_sort_mid, vk::kSpv_igs_train_sort_mid_Bytes, "sort_mid" },
@@ -1501,7 +1503,7 @@ private:
             // Banked density shaders do not require a 32-lane subgroup.
             if (!StreamSupported() && (i == P_STREAM || i==P_JOINT || i==P_LIGHT || i==P_WAVE || i==P_DUO || i==P_BAND || i==P_AXIS || i==P_POOL || i==P_AFFINE2 || (i>=P_WARP && i<=P_MOMENT_APPLY && i!=P_RA))) continue;
             if ((i==P_COOP || i==P_REG || i==P_RANK || i==P_PATCH) && !RankSupported()) continue;
-            if (((i==P_PAIR || i==P_FETCH || i==P_LANE || i==P_ADD || i==P_ROW || (i>=P_HI && i<=P_HIT2) || i==P_TWIN || i==P_SPAN || i==P_STRIP || i==P_PIXEL || i==P_DOT || i==P_ATOM || i==P_ABS || i==P_MOMENT || i==P_PACK || i==P_MOMENT_APPLY) && !SupportsAtom()) || !Needed(i)) continue;
+            if (((i==P_PAIR || i==P_FETCH || i==P_LANE || i==P_ADD || i==P_ROW || (i>=P_HI && i<=P_IDS) || i==P_TWIN || i==P_SPAN || i==P_STRIP || i==P_PIXEL || i==P_DOT || i==P_ATOM || i==P_ABS || i==P_MOMENT || i==P_PACK || i==P_MOMENT_APPLY) && !SupportsAtom()) || !Needed(i)) continue;
             VkShaderModuleCreateInfo smci{};
             smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
             smci.codeSize = spvs[i].bytes;
