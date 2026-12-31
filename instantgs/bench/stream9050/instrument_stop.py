@@ -60,5 +60,7 @@ edit(ets/'pages/Index.ets', [
     ('            this.take = await prepareClip(this.store, this.take)', '''            stopTicks[1] = Date.now()
             if (sealing && !await sealing) { throw new Error('session unavailable') }
             stopTicks[7] = Date.now()
-            this.take = await prepareClip(this.store, this.take)'''),
+            const released = controller?.waitForLinks().then(() => { stopTicks[8] = Date.now() })
+            this.take = await prepareClip(this.store, this.take)
+            if (released) { await released }'''),
 ])

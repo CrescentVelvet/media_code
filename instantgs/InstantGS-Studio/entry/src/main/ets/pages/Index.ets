@@ -379,7 +379,7 @@ struct Index {
       const resume = live && sealed && st.savedCount === 40 &&
         st.validCount === 40 && !st.storageError && this.active
       if (live && !resume) { await live.discard() }
-      await this.review(this.take, true)
+      await this.review(this.take, true, live)
       if (live && resume) {
         if (this.active && this.page === 'review' && this.take.valid === 40 && !this.message) {
           this.mode = 2
@@ -414,7 +414,7 @@ struct Index {
     try { this.video.pause() } catch (_) {}
   }
 
-  private async review(item: StudioItem, fresh: boolean = false): Promise<void> {
+  private async review(item: StudioItem, fresh: boolean = false, live?: CaptureTraining): Promise<void> {
     if (this.page === 'viewer') { native.viewerSetPaused(true) }
     this.stopClock()
     this.ticket++
@@ -432,7 +432,11 @@ struct Index {
       if (fresh || !item.video || item.samples !== item.count) {
         this.page = 'processing'
         this.screen(true)
-        this.take = await prepareClip(this.store, item)
+        try {
+          this.take = await prepareClip(this.store, item)
+        } finally {
+          if (live) { await live.waitForLinks() }
+        }
         if (this.keep) { this.store.keep(item) }
       }
       this.page = 'review'

@@ -148,6 +148,7 @@ export class CaptureTraining {
   private next: number = 0
   private publishing: boolean = false
   private stopping: boolean = false
+  private releasing?: Promise<void>
   private disabled: boolean = false
   private update: Promise<void> = Promise.resolve()
   private sampleStart: number = 0
@@ -201,13 +202,24 @@ export class CaptureTraining {
     }
   }
 
+  private async releaseLinks(): Promise<void> {
+    const tmp = this.work + '/rolling'
+    try {
+      if (fs.accessSync(tmp)) { await fs.rmdir(tmp) }
+    } catch (_) { console.warn('Could not release prefix links') }
+  }
+
+  async waitForLinks(): Promise<void> {
+    if (this.releasing) { await this.releasing }
+  }
+
   async seal(): Promise<boolean> {
     this.stopping = true
     await this.update
-    const tmp = this.work + '/rolling'
-    if (fs.accessSync(tmp)) {
-      try { await fs.rmdir(tmp) } catch (_) { console.warn('Could not release prefix links') }
-    }
+    // Final BA and encoding read the original clip, never /rolling.
+    // Join cleanup before publishing the model or deleting the clip.
+    if (!this.releasing) { this.releasing = this.releaseLinks() }
+    if (!this.schedule.includes('_CLEANBG')) { await this.releasing }
     return !this.disabled && !!this.job && !!this.model
   }
 
@@ -215,6 +227,7 @@ export class CaptureTraining {
     this.stopping = true
     if (this.job) { native.cancelReconstruct() }
     await this.seal()
+    await this.waitForLinks()
     if (this.job) { await this.job.catch(() => '') }
     if (this.model) { await this.store.drop(this.model.id) }
   }
