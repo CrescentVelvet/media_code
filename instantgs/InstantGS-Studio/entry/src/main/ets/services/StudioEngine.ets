@@ -158,9 +158,10 @@ export class CaptureTraining {
   job?: Promise<string>
   // Start at 10 valid poses, prepare incoming views off the GPU thread,
   // then raise the under-visited share from 25% to 40% once all 40 arrive.
-  // Keep the six full-resolution sweeps and the 600-step density schedule.
+  // Top up projected totals below 14 (last 8 views) and 17 (last 16).
+  // Preserve the last two HD sweeps and the original visibility thresholds.
   schedule: string = recipe(2, 0).replace('QP900', 'QP600') +
-    '_ONLINE_REBASE_INJECT_VISIT25_ASYNCSEED_HEAD10_LAST40_CLEANBG'
+    '_ONLINE_REBASE_INJECT_VISIT25_ASYNCSEED_HEAD10_LAST40_CLEANBG_GPU80_DEBT14_COVER17'
 
   constructor(store: StudioStore, item: StudioItem) {
     this.store = store
