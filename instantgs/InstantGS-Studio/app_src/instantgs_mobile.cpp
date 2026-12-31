@@ -2709,6 +2709,12 @@ void Execute(void *,void *ptr) {
     const bool maskLast=j.name.find("_GPU41")!=std::string::npos;
     if(maskLast && (lowVariant!=IgsVkTrainer::MidVectorFold || replay || light!=128u))
         return fail("GPU41 needs balanced GPU38 LIGHT");
+    // Optional bounded approximation. Keep the final two 40-view sweeps
+    // and all per-camera IM01 scores at the original visibility thresholds.
+    const int gate=online?knob("_GATE",60):0;
+    if(gate && (gate<4 || pairSteps!=600 || !maskLast || hiVariant!=24u ||
+                !dualGpu || fullN!=40 || lowSteps!=480 || timed || replay))
+        return fail("GATE needs the 600-step online 336 recipe");
     const bool weave=j.name.find("_GPU80")!=std::string::npos;
     if(weave && (!online || hiVariant!=24u || !dualGpu || replay))
         return fail("GPU80 requires paired online GPU30");
@@ -3135,6 +3141,7 @@ void Execute(void *,void *ptr) {
                     }
                 }
                 d.high=k>=lowSteps;
+                if(gate && d.high && k<pairSteps-40)d.visibility=gate*.001f;
                 if(imQuality && d.high) {
                     if(timed || lastVisit[plan[k].ia]==k)d.scoreA=plan[k].ia;
                     if(!solo && (timed || lastVisit[plan[k].ib]==k))d.scoreB=plan[k].ib;
@@ -3732,7 +3739,7 @@ void Execute(void *,void *ptr) {
      <<",\"gpuTile\":"<<tileCut
      <<",\"gpuLowBackward\":"<<uint32_t(lowVariant)
      <<",\"gpuMidBackward\":"<<uint32_t(midVariant)
-     <<",\"gpuHighBackward\":"<<hiVariant<<",\"gpuWeave\":"<<int(weave);
+     <<",\"gpuHighBackward\":"<<hiVariant<<",\"gpuWeave\":"<<int(weave)<<",\"visibilityGate\":"<<gate;
     if(online) {
         r<<R"(,"catchUp":)"<<int(catchUp)<<R"(,"finalRate":)"<<finalRate<<R"(,"visitRate":)"<<visitRate<<R"(,"highVisitRate":)"<<highVisitRate<<R"(,"visitCounts":[)";
         for(int i=0;i<n;++i)r<<(i?",":"")<<budget.visits(i);

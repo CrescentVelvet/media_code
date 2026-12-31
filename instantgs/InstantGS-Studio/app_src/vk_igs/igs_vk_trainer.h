@@ -99,6 +99,7 @@ public:
         bool refineColor=false, fullSupport=false;
         uint32_t rateOverride=0;
         float guardStrength=0.f,axisPixels=0.f;
+        float visibility=0.f;
         int scoreA=-1,scoreB=-1; // Original camera IDs, independent of segment-local slots.
     };
     struct Timings {
@@ -999,6 +1000,12 @@ public:
                 // Two independent dispatches share one dependency barrier per stage.
                 // Indirect job counts can differ between eyes, so use separate indirect buffers.
                 auto stage=[&](PipelineSlot op,uint32_t x,uint32_t y,uint32_t z,Push p) {
+                    // Project, bin and shade both eyes against the same
+                    // cutoff. The backward pass consumes the exact hit mask.
+                    if(step.visibility>0.f && (op==P_GROUP_PROJECT || op==P_MASK_LAST)) {
+                        p.alpha=step.visibility;
+                        p.trans=step.visibility;
+                    }
                     if(!dual) {Dispatch(op,x,y,z,p);return;}
                     // The first slot measures both dispatches. Reserve a zero for
                     // eye B so serial scoring steps use the same timing layout.
@@ -1508,7 +1515,9 @@ private:
         const VkBuffer indirect=eyeBatch==2?second_[B_TILE_META].buf:bufs_[B_TILE_META].buf;
         pc.options=training?(pc.options|options_):0u;
         pc.ema=training && pc.u3>=tail_?ema_:0.f;
-        pc.alpha=0.003f;pc.trans=0.002f;
+        if(!training || (slot!=P_GROUP_PROJECT && slot!=P_MASK_LAST) || !(pc.alpha>0.f)) {
+            pc.alpha=0.003f;pc.trans=0.002f;
+        }
         if(training && (slot==P_BANK_PROJECT || slot==P_SH_PROJECT || slot==P_GROUP_PROJECT || slot==P_LIGHT || slot==P_MASK_LAST || slot==P_WAVE || slot==P_JOINT || slot==P_DUO)) {
             const auto width=(slot==P_DUO || slot==P_WAVE || slot==P_JOINT || slot==P_LIGHT || slot==P_MASK_LAST)?pc.u0:pc.u2;
             if(width<336u) {
