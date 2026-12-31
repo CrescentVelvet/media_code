@@ -19,7 +19,7 @@ E8-1-A1 50K（共同起点，768² / p8 / gpp16）
 ├── E6-2-A2 60K  只训练深度，已完成
 │   ├── E6-2-B2  颜色清零，用 V1 继续训练，60K 已完成，留作对照
 │   ├── E6-2-B3  几何严格冻结，只训颜色，12K 完成，选 10K
-│   ├── E6-2-A7  清零颜色，SH0 → SH1，局部随机背景，无显式 α 损失，沿用 A6 合格样本，未训练
+│   ├── E6-2-A7  清零颜色，SH0 → SH1，局部随机背景，无显式 α 损失，沿用 A6 合格样本，八卡预检未通过
 │   └── E6-2-A5  从 A2 暖启动，60K 及最终快评完成，优先比较 50K / 60K
 │       ├── E6-2-A6  A5 60K EMA，H100 对拍、标定和 200 步通过，已启动 5K，停点评测
 │       └── A5 +20K   原配方条件备选，无需先于 A6 进行
@@ -34,9 +34,9 @@ E8-1-A1 50K（共同起点，768² / p8 / gpp16）
 - **A4** 从 E8-1-A1 50K EMA 独立训练 60K。Hypersim / UE / G-Objaverse / BlendedMVS / WildRGB-D = 31.25 / 25 / 18.75 / 12.5 / 12.5。DL3DV 只评测，无教师。冻结 tokenizer、register、第一组 merge / resize、S1/S2 与 SH 行。开放 S3（含第二组 merge / resize）、DPT、解码器 LayerNorm 与 176 行几何权重。输入深度、渲染深度、覆盖和脸前干扰共同监督，UE 人脸加权。先验五源，再做 200 步短测，通过才正式训练。见 [A4 冻结 §3.2–3.3、遗忘 §4.5、交接 §9](E6_2_A4_FACE_GEOMETRY.md)。
 - **A5** 从 A2 60K EMA 只加载权重，网络和 bias 不改，优化器、调度器、步数从零。六源固定 25 / 20 / 15 / 10 / 10 / 20，RGB 全开，五源深度保留输入 L1 并加目标渲染深度、alpha 覆盖和双向可见表面 Chamfer，DL3DV 只做外观。全部参数允许更新，以低学习率和几何锚保留 A2 的墙地平整收益，重点补回人物透明和漏覆盖。正式训练 134244162 已完成 30K 快评。HS 覆盖接近 A1，深度 MAE 在 64/75 个场景优于 A1。DL 留出仍低 2.08 dB，HS / DL 输入全图合计 0/99 胜。见 [30K 逐场景复盘](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-30k)。
 - **A5 选档**　[50K / 60K 最终快评](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#L361) 已完成。两档在 HS、DL 留出上基本平台。[同窗回查](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-real-audit)已覆盖 UE、DL、Wild 四档和 HS、ScanNet++ 两档。60K 的 DL 一致性较好，50K 的墙地离面贡献较低，两档在有标区域的离面贡献均高于 A2。已选 60K EMA 暖启动 A6，保留离面风险。
-- **[A7](E6_2_A7_PROGRESSIVE_SH.md)** 从 A2-60K EMA 独立出发，只清零 SH 颜色行，保留 A2 旋转和 opacity，采用 B006 颜色限幅。真实单窗初始几何、合成非零 DC 解锁 RGB 最大差均为 0，尚无训练结果。
-  - **当前任务**　首轮修复后[沿用 A6 合格数据策略](E6_2_A7_PROGRESSIVE_SH.md#a7-available)，七源比例不变。[二轮复审](E6_2_A7_PROGRESSIVE_SH.md#a7-review2) 后端侧兼容性改为部署前必验，[H100 实审](E6_2_A7_PROGRESSIVE_SH.md#a7-cluster) 通过 23,527 个训练场景，另隔离 73 个，待同步代码和零步对拍，保留 HS 全部 75 组和 ScanNet++ 100/98 窗双口径。见[交付顺序](E6_2_A7_PROGRESSIVE_SH.md#a7-handoff)。
-  - **SH0**　复审放行后先对拍和独立 8 卡 200 步预检，从 A2 重新起算 1K 只训 DC，32 窗三项标定后联合训练。每 5K 同窗评测，最早 15K 同时核两个 5K 间隔、10K 累计趋势、A5 与历史合格 SH0。按[五种结果](E6_2_A7_PROGRESSIVE_SH.md#a7-sh0-gate)分流，40K 停下复盘。
+- **[A7](E6_2_A7_PROGRESSIVE_SH.md)** 从 A2-60K EMA 独立出发，只清零 SH 颜色行，保留 A2 旋转和 opacity，采用 B006 颜色限幅。真实单窗初始几何、合成非零 DC 解锁 RGB 最大差均为 0，尚无正式训练结果。
+  - **当前任务**　首轮修复后[沿用 A6 合格数据策略](E6_2_A7_PROGRESSIVE_SH.md#a7-available)，七源比例不变。[二轮复审](E6_2_A7_PROGRESSIVE_SH.md#a7-review2) 后端侧兼容性改为部署前必验，[H100 实审](E6_2_A7_PROGRESSIVE_SH.md#a7-cluster) 通过 23,527 个训练场景，另隔离 73 个，保留 HS 全部 75 组和 ScanNet++ 100/98 窗双口径。见[交付顺序](E6_2_A7_PROGRESSIVE_SH.md#a7-handoff)。
+  - **SH0**　[H100 零步和梯度通过](E6_2_A7_PROGRESSIVE_SH.md#a7-preflight)，独立八卡预检第 101 步重放失败。先定位梯度与 RNG 差异，重新完整预检 200 步通过后再从 A2 重新起算 1K 只训 DC，32 窗三项标定后联合训练。每 5K 同窗评测，最早 15K 同时核两个 5K 间隔、10K 累计趋势、A5 与历史合格 SH0。按[五种结果](E6_2_A7_PROGRESSIVE_SH.md#a7-sh0-gate)分流，40K 停下复盘。
   - **SH1**　仅 `READY_FOR_SH1` 加人工确认可进入[切换验收](E6_2_A7_PROGRESSIVE_SH.md#a7-sh1-gate)。模型与 EMA 分别验 T0–T2 无损、T3 首步漂移和中断恢复。通过后才到 +2K，再分段至最多 +20K。与 A5、最佳 SH0 同窗比较，留出或几何退化则回退。
 - **[A6](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md)**（2026-12-30）[第四轮本地修复](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-round4-fix)已处理 [P0-H/I 对拍](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-parity-round4)及 P0-F/B、P1-A/C/G/J/H：`159` 35/35 项、`161` 自检、`156` 163-key 同构均通过，真实双进程 Gloo 证明异常步不推进训练状态，标定生成/消费与全量评测/掩码审计回归通过。[H100 启动复核](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-h100-review)中 gsplat 和 VGG 通过，[启动问题修复](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-launch-fix)已通过本地回归，[七源实审](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-real-audit)有 85 个训练候选被拒，HS 固定窗只有 71/75 例两类均有有效 GT，ScanNet++ 原始位姿存在异常跳变。[数据修复](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-integrity)并隔离 66 例后已用 A5 60K EMA 完成零步对拍，32 窗实测锁定四系数。按 [case25 和 34 例复盘](E6_2_A5_DATA_DRIVEN_REFINEMENT.md#a5-case25) 保留六项联合改动。10 输入 + 5 新视角分组监督、GT 可见性、可靠表面 α 0.98、局部随机背景、DL 新视角停止梯度 α 加权和真实域配比调整，单次前向，不改网络，不拆消融。
   - **[七源配方](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-data)** 按 Hypersim / UE / G-Objaverse / BlendedMVS / WildRGB-D / ScanNet++ / DL3DV = **15 / 20 / 10 / 5 / 5 / 10 / 35%**。六个深度源合计 65%。独立 A6 manifest，[七源实审](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-gpu-start)通过 23,534 例。Wild 三类 853/30，ScanNet++ 851/50，跨度 20–40。UE 372 训练，A5 已见的 9 例只作回归，34 例最终验收。
