@@ -34,7 +34,8 @@ def collect(root, score):
 def snapshot(t, tag, *, side=336, candidates=CANDIDATES):
     samples, checks, profiles = [], [], []
     steps = sorted({v[0] for v in t['replay']})
-    bounds = {336: (t['lowSteps'], t['gpuPair']), 168: (t['quarterSteps'], t['lowSteps'])}
+    bounds = {336: (t['lowSteps'], t['gpuPair']), 168: (t['quarterSteps'], t['lowSteps']),
+              84: (0, t['quarterSteps'])}
     lo, hi = bounds[side]
     if t.get('replaySide', 336) != side or len(steps) != 3 or not all(lo < step <= hi for step in steps):
         raise ValueError(f'Expected three {side}px dual steps {tag}: {steps}')

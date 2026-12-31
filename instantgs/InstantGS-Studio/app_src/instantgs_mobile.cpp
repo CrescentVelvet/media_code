@@ -2450,10 +2450,14 @@ void Execute(void *,void *ptr) {
     IgsVkTrainer::ReplayLog replayLog;
     const bool replay=j.name.find("_RPLAY")!=std::string::npos;
     const bool replay168=j.name.find("_RPLAY168")!=std::string::npos;
-    if(replay168) {
-        replayLog.side=168;
-        // Sample the nearest completed segment at the centre of each third.
-        for(int i=0;i<3;++i)replayLog.targets[i]=quarterSteps+(lowSteps-quarterSteps)*(2*i+1)/6;
+    const bool replay84=j.name.find("_RPLAY84")!=std::string::npos;
+    if(replay168 || replay84) {
+        if(replay168 && replay84)return fail("Choose a single replay resolution");
+        replayLog.side=replay84?84:168;
+        // First completed segment at or beyond the centre of each third.
+        const int start=replay84?0:quarterSteps, stop=replay84?quarterSteps:lowSteps;
+        if(stop<=start)return fail("Missing replay stage");
+        for(int i=0;i<3;++i)replayLog.targets[i]=start+(stop-start)*(2*i+1)/6;
     }
     IgsVkTrainer::BackwardStats backwardStats;
     const bool bpStats=traceVk && j.name.find("_BPSTAT")!=std::string::npos;
@@ -2507,11 +2511,13 @@ void Execute(void *,void *ptr) {
         j.name.find("_GPU32")!=std::string::npos ? IgsVkTrainer::MidMirror :
         IgsVkTrainer::MidRow;
     if(midVariant!=IgsVkTrainer::MidRow && (hiVariant!=24u || !dualGpu || !compactPair ||
-       !privateGrad || hiReduce || largePool || replay || waveUntil!=168u))
-        return fail("168 backward variants require balanced GPU30 without replay");
-    if(replay && (hiVariant!=(replay168?24u:5u) || hiReduce || tileCut!=128u || traceVk ||
+       !privateGrad || hiReduce || largePool || (replay && !replay84) || waveUntil!=168u))
+        return fail("168 backward variants require balanced GPU30");
+    if(replay84 && midVariant!=IgsVkTrainer::MidVectorFold)
+        return fail("RPLAY84 needs balanced GPU30 and GPU34");
+    if(replay && (hiVariant!=((replay168 || replay84)?24u:5u) || hiReduce || tileCut!=128u || traceVk ||
                   !dualGpu || !compactPair || largePool))
-        return fail("Replay needs balanced VEC2 (GPU30 for RPLAY168), four slots, compact pairs and no TRACE");
+        return fail("Replay needs balanced VEC2 (GPU30 for 84/168), four slots, compact pairs and no TRACE");
     if(dualGpu && (!cacheLevel || !bankVk || !atomVk || solo || externalMoments))
         return fail("GPU02 needs Studio IM02 paired ATOM without external moments");
     uint32_t dualSteps=0;

@@ -3,8 +3,9 @@
 // projection these are immutable. The two output buffers are dead scratch:
 // Adam has already consumed the gradients through the compact eye handoff.
 bool ReplayBackward(const StepDesc& step, std::string& err) {
-    const bool mid=replay_->side==168;
-    if(!TimestampSupported() || !dual_ || !compact_pair_ || high_back_!=(mid?24u:5u) ||
+    const bool low=replay_->side!=336;
+    const unsigned tiles=(replay_->side+kTrainTile-1u)/kTrainTile;
+    if(!TimestampSupported() || !dual_ || !compact_pair_ || high_back_!=(low?24u:5u) ||
        !(options_&128u) || (options_&32u) ||
        high_slots_ || tile_cut_!=128u || !block_backward_ || capacity_!=kTrainMaxGauss) {
         err="Replay needs a timestamp-capable balanced pair";
@@ -31,8 +32,8 @@ bool ReplayBackward(const StepDesc& step, std::string& err) {
         {P_ROTATE,"rotate",true},
     };
     constexpr unsigned nMid=sizeof(middle)/sizeof(Kernel), nHigh=sizeof(high)/sizeof(Kernel);
-    const Kernel* kernels=mid?middle:high;
-    const unsigned count=mid?nMid:nHigh;
+    const Kernel* kernels=low?middle:high;
+    const unsigned count=low?nMid:nHigh;
     static_assert(nMid*2<=64 && nHigh*2<=64 && kMaxJobs<kTrainMaxGauss);
     struct Eye {
         uint32_t jobs=0;
@@ -54,6 +55,24 @@ bool ReplayBackward(const StepDesc& step, std::string& err) {
         ref.jobs=meta[kMetaOverflow+16];
         if(!ref.jobs || ref.jobs>kMaxJobs || meta[kMetaTotal]>kTrainMaxEntries) {
             err="Invalid replay dispatch"; return false;
+        }
+        // At 84px the last tile row/column is only half full. Check the real
+        // job list against every nonempty tile, including partial edge tiles.
+        if(replay_->side==84) {
+            const unsigned n=tiles*tiles;
+            std::vector<unsigned> offsets(n+1);
+            for(unsigned t=0;t<n;++t) {
+                if(meta[t]>meta[kMetaTotal]) { err="Invalid 84px tile size";return false; }
+                offsets[t+1]=offsets[t]+(meta[t]+63u)/64u;
+            }
+            if(offsets[n]!=ref.jobs) { err="Missing 84px checkpoint jobs";return false; }
+            std::vector<unsigned char> seen(ref.jobs);
+            for(unsigned i=0;i<ref.jobs;++i) {
+                const unsigned job=meta[3u*kTrainMaxTiles+64u+i], t=job&2047u, k=job>>11u;
+                if(t>=n || k>=offsets[t+1]-offsets[t] || seen[offsets[t]+k]++) {
+                    err="Invalid 84px checkpoint job";return false;
+                }
+            }
         }
         ref.degree.resize(capacity_);
         for(unsigned i=0;i<meta[kMetaTotal];++i) {
@@ -95,8 +114,8 @@ bool ReplayBackward(const StepDesc& step, std::string& err) {
     };
     Push pc{};
     pc.u0=pc.u1=replay_->side;
-    pc.u2=pc.u3=replay_->side/kTrainTile;
-    pc.f3=mid?0.f:float(tile_cut_);
+    pc.u2=pc.u3=tiles;
+    pc.f3=low?0.f:float(tile_cut_);
     pc.alpha=0.003f; pc.trans=0.002f;
     pc.options=options_;
     pc.f2=float(geometry_ | (stream_flags_ & ~256u) | (atomic_?8192u:0u) | quality_flags_);

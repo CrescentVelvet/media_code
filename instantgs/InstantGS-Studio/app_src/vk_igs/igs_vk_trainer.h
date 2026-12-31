@@ -213,7 +213,7 @@ public:
         std::vector<Check> checks;
         unsigned segments=0, side=336, targets[3]{};
         bool Capture(const StepDesc& step) {
-            if(step.quarter || step.high!=(side==336))return false;
+            if((step.high?336u:step.quarter?84u:168u)!=side)return false;
             if(step.high) {
                 unsigned i=segments++;
                 return i==0 || i==2 || i==4;
@@ -1483,11 +1483,11 @@ private:
     }
     bool Needed(uint32_t i) const {
         if(mid_back_!=MidRow && i==MiddleKernel())return true;
-        if(replay_ && replay_->side==168 && (i==P_VEC2 || i==P_MIRROR || i==P_FOLD))return true;
-        if(i==P_ROW_MIRROR || i==P_ROW_FOLD)return replay_ && replay_->side==168;
+        if(replay_ && replay_->side!=336 && (i==P_VEC2 || i==P_MIRROR || i==P_FOLD))return true;
+        if(i==P_ROW_MIRROR || i==P_ROW_FOLD)return replay_ && replay_->side!=336;
         if(i==P_REPLAY_RESET)return replay_!=nullptr;
         if(i>=P_REPLAY_MASK && i<=P_REPLAY_STORE)return replay_ && replay_->side==336;
-        if(i>=P_REPLAY168_MASK && i<=P_REPLAY168_STORE)return replay_ && replay_->side==168;
+        if(i>=P_REPLAY168_MASK && i<=P_REPLAY168_STORE)return replay_ && replay_->side!=336;
         if(replay_ && replay_->side==336 && i>=P_ROTATE && i<=P_FOLD)return true;
         if(i==P_MID)return high_sort_==3u;
         if(i==P_PLANES_B)return sh_planes_;
