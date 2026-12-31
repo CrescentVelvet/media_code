@@ -1513,7 +1513,7 @@ private:
             return false;
         }
         struct Spv { const uint32_t* words; size_t bytes; const char* name; };
-        const Spv spvs[P_COUNT] = {
+        Spv spvs[P_COUNT] = {
             { vk::kSpv_igs_train_clear_counts, vk::kSpv_igs_train_clear_counts_Bytes, "clear_counts" },
             { vk::kSpv_igs_train_project, vk::kSpv_igs_train_project_Bytes, "project" },
             { vk::kSpv_igs_train_bin_count, vk::kSpv_igs_train_bin_count_Bytes, "bin_count" },
@@ -1616,6 +1616,14 @@ private:
             { vk::kSpv_igs_train_sort_mid, vk::kSpv_igs_train_sort_mid_Bytes, "sort_mid" },
             { vk::kSpv_igs_train_planes_b, vk::kSpv_igs_train_planes_b_Bytes, "planes_b" },
         };
+        // Prepared-set equality also checks P_MIXED and P_QUADS, so a switch
+        // of job format forces the matching producer pipelines to be rebuilt.
+        if(Needed(P_MIXED)) {
+            spvs[P_GROUP_PROJECT]={vk::kSpv_igs_train_mixed_project,vk::kSpv_igs_train_mixed_project_Bytes,"mixed_project"};
+            spvs[P_BIN_FILL]={vk::kSpv_igs_train_mixed_fill,vk::kSpv_igs_train_mixed_fill_Bytes,"mixed_fill"};
+        }
+        if(Needed(P_QUADS))
+            spvs[P_REDUCE_MSE]={vk::kSpv_igs_train_quads_mse,vk::kSpv_igs_train_quads_mse_Bytes,"quads_mse"};
         for (uint32_t i = 0; i < P_COUNT; ++i) {
             if (!shuffle32_ && (i == P_PIPE || i == P_BACKWARD)) continue;
             // Banked density shaders do not require a 32-lane subgroup.

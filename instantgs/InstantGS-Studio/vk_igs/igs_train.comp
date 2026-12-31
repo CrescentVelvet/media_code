@@ -1,4 +1,14 @@
 #version 450
+// Keep marker handling and indirect argument rewriting out of standard kernels.
+#ifdef K_MIXED_PROJECT
+#define K_GROUP_PROJECT
+#endif
+#ifdef K_MIXED_FILL
+#define K_BIN_FILL
+#endif
+#ifdef K_QUADS_MSE
+#define K_REDUCE_MSE
+#endif
 #ifdef K_BACKWARD_STRIDE
 #define K_BACKWARD_VEC2
 #endif
@@ -609,12 +619,14 @@ void project() {
             // Only clear publication flags. Occluded entries never write a gradient.
             o.uvIa.z=-float(degree);
             for(uint k=0u;k<degree;++k)gaussSlots[(1u+k)*kMaxGauss+i]=0u;
+#ifdef K_MIXED_PROJECT
         } else if((pc.options&4096u)!=0u && degree>4u) {
             // A fractional marker still decodes to four slots in reduction.
             // Slot 0 is a cleared atomic sum. Slots 1..3 are single-writer.
             o.uvIa.z=-4.5;
             for(uint k=0u;k<9u;++k)tileGrads[i*9u+k]=0.0;
             for(uint k=0u;k<4u;++k)gaussSlots[(1u+k)*kMaxGauss+i]=uint(k==0u);
+#endif
         } else if((pc.options&32u)!=0u) {
             for(uint k=0u;k<8u;++k) tileGrads[i*8u+k]=0.0;
             tileGrads[kMaxGauss*8u+i]=0.0;
@@ -810,7 +822,9 @@ void bin_fill() {
             // after sorting. The full (depth,id) comparison is unchanged.
             // Compact rank among accepted tiles, including holes in the bbox.
             uint tag=(pc.options&128u)!=0u && p.uvIa.z<0.0?ordinal:min(bit,kTagMask);
+#ifdef K_MIXED_FILL
             if(p.uvIa.z==-4.5)tag=ordinal<3u?ordinal+1u:0u;
+#endif
             tileEntries[dst] = enabled(kWarp) ? (packed<<kTagBits)|tag : packed;
             ++ordinal;
         }
@@ -1501,6 +1515,7 @@ void reduce_mse() {
         barrier();
     }
     if (tid == 0u) {
+#ifdef K_QUADS_MSE
         // Forward is complete. Retain the exact tail for the last workgroup.
         // kJobs+4 starts the large-tile sort command.
         if(pc.u3==4u) {
@@ -1508,6 +1523,7 @@ void reduce_mse() {
             tileMeta[kJobs+3u]=n;
             tileMeta[kJobs]=(n+3u)/4u;
         }
+#endif
         work[kWorkViewMse + pc.u1] = vec4(s_mse[0] / (3.0 * float(N)), 0.0, 0.0, 0.0);
     }
 }
@@ -1638,6 +1654,7 @@ shared vec2 sumXYandYY[32];
 void backward() {
     if (tileMeta[kTilesMetaOverflow] != 0u) return;
 #if defined(K_BACKWARD_BLOCK)
+#if defined(K_BACKWARD_STRIDE) || defined(K_BACKWARD_QUADS)
     uint jobIndex=gl_WorkGroupID.x;
 #ifdef K_BACKWARD_QUADS
     jobIndex=4u*jobIndex+gl_SubgroupID;
@@ -1650,6 +1667,9 @@ void backward() {
     jobIndex=column*(gl_NumWorkGroups.x>>5u)+min(column,gl_NumWorkGroups.x&31u)+(jobIndex>>5u);
 #endif
     uint job=enabled(kCheckpoint)?tileMeta[kJobBase+jobIndex]:jobIndex;
+#else
+    uint job=enabled(kCheckpoint)?tileMeta[kJobBase+gl_WorkGroupID.x]:gl_WorkGroupID.x;
+#endif
     uint tile=job&2047u, chunk=job>>11u, start=chunk*kChunk;
 #else
     uint tile = gl_WorkGroupID.x;
