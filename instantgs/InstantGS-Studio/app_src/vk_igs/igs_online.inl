@@ -6,6 +6,7 @@ struct LiveBatch {
     std::vector<V> points;
     std::vector<float> depths;
     std::vector<Gaussian> candidates;
+    std::vector<uint32_t> order;
     size_t fresh=0;
     double buildMs=0;
 };
@@ -14,7 +15,7 @@ static std::string LiveLeaf(const std::string& path) {
     return path.substr(path.find_last_of('/')+1);
 }
 
-static LiveBatch BuildLive(Input next,std::vector<std::string> previous,bool inject,bool dump) {
+static LiveBatch BuildLive(Input next,std::vector<std::string> previous,bool inject,bool dump,bool preRank) {
     const double start=MonoNowMs();
     LiveBatch b;
     if(dump)DumpInput(next,next.directory);
@@ -47,6 +48,7 @@ static LiveBatch BuildLive(Input next,std::vector<std::string> previous,bool inj
         });
         for(auto& group:sets)b.candidates.insert(b.candidates.end(),group.begin(),group.end());
     }
+    if(preRank)b.order=RankByPosition(b.candidates,true);
     b.input=std::move(next);
     b.buildMs=MonoNowMs()-start;
     return b;
@@ -133,7 +135,8 @@ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& ol
         auto& candidates=batch.candidates;
         const size_t quota=std::min(states.size()/3,44000*batch.fresh/now.size());
         if(quota && !candidates.empty()) {
-            OrderByPosition(candidates,quota,true);
+            if(batch.order.empty())OrderByPosition(candidates,quota,true);
+            else KeepRanked(candidates,quota,std::move(batch.order));
             std::vector<uint32_t> ids(states.size());
             std::iota(ids.begin(),ids.end(),0u);
             const size_t count=std::min(candidates.size(),quota);

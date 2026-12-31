@@ -237,8 +237,15 @@ struct Gaussian {
 // One-time spatial order before creating the rotation/optimizer arrays.
 // Discard the outer 1% only when defining the quantizer. Every seed is
 // retained, with deterministic ID tie breaks even in clamped cells.
-void OrderByPosition(std::vector<Gaussian>& gaussians,size_t keep=0,bool cells=false) {
-    if(gaussians.size()<2) return;
+static auto BySeedScore(const std::vector<Gaussian>& gaussians) {
+    return [&gaussians](uint32_t a,uint32_t b){
+        float x=gaussians[a].score,y=gaussians[b].score;
+        return x==y?a<b:x>y;
+    };
+}
+
+static std::vector<uint32_t> RankByPosition(std::vector<Gaussian>& gaussians,bool cells) {
+    if(gaussians.size()<2) return {};
     std::vector<uint32_t> key(gaussians.size());
     auto spread=[](uint32_t v) {
         v=(v|(v<<16))&0x030000ffu;
@@ -252,7 +259,7 @@ void OrderByPosition(std::vector<Gaussian>& gaussians,size_t keep=0,bool cells=f
         auto coord=[dim](const V& v){return dim==0?v.x:dim==1?v.y:v.z;};
         for(size_t i=0;i<key.size();++i) {
             float x=coord(gaussians[i].p);
-            if(!std::isfinite(x)) return;
+            if(!std::isfinite(x)) return {};
             values[i]=x;
         }
         size_t l=key.size()/100,r=key.size()-1-l;
@@ -281,21 +288,26 @@ void OrderByPosition(std::vector<Gaussian>& gaussians,size_t keep=0,bool cells=f
     // Optional selection from an oversampled training grid. First rank
     // observations within each coarse cell, then give diminishing weight to
     // duplicates. Raw photometric confidence is retained as a separate control.
-    if(keep && keep<order.size()) {
-        auto better=[&](uint32_t a,uint32_t b){
-            float x=gaussians[a].score,y=gaussians[b].score;
-            return x==y?a<b:x>y;
-        };
-        if(cells) {
-            for(size_t a=0,b=0;a<order.size();a=b) {
-                uint32_t cell=key[order[a]]>>9u;
-                for(b=a+1;b<order.size() && (key[order[b]]>>9u)==cell;++b) {}
-                std::copy(order.begin()+a,order.begin()+b,tmp.begin()+a);
-                std::sort(tmp.begin()+a,tmp.begin()+b,better);
-                for(size_t i=a;i<b;++i) gaussians[tmp[i]].score+=.55f/(1.f+float(i-a));
-            }
+    if(cells) {
+        auto better=BySeedScore(gaussians);
+        for(size_t a=0,b=0;a<order.size();a=b) {
+            uint32_t cell=key[order[a]]>>9u;
+            for(b=a+1;b<order.size() && (key[order[b]]>>9u)==cell;++b) {}
+            std::copy(order.begin()+a,order.begin()+b,tmp.begin()+a);
+            std::sort(tmp.begin()+a,tmp.begin()+b,better);
+            for(size_t i=a;i<b;++i) gaussians[tmp[i]].score+=.55f/(1.f+float(i-a));
         }
-        tmp=order;
+    }
+    return order;
+}
+
+// The quota depends on the resident count after the last density event.
+// Keep the original stable spatial order until that count is known.
+static void KeepRanked(std::vector<Gaussian>& gaussians,size_t keep,std::vector<uint32_t> order) {
+    if(order.empty())return;
+    if(keep && keep<order.size()) {
+        auto better=BySeedScore(gaussians);
+        auto tmp=order;
         std::nth_element(tmp.begin(),tmp.begin()+keep,tmp.end(),better);
         std::vector<uint8_t> chosen(order.size());
         for(size_t i=0;i<keep;++i) chosen[tmp[i]]=1;
@@ -308,6 +320,11 @@ void OrderByPosition(std::vector<Gaussian>& gaussians,size_t keep=0,bool cells=f
         if(keep) sorted.back().score=0.f;
     }
     gaussians.swap(sorted);
+}
+
+void OrderByPosition(std::vector<Gaussian>& gaussians,size_t keep=0,bool cells=false) {
+    auto order=RankByPosition(gaussians,cells && keep && keep<gaussians.size());
+    KeepRanked(gaussians,keep,std::move(order));
 }
 
 IgsGaussGpu ToGpu(const Gaussian &g) {
@@ -2957,6 +2974,7 @@ void Execute(void *,void *ptr) {
     std::vector<IgsGaussGpu> inG,outG;
     bool finalized=!online;
     const bool parallelBuild=online && j.name.find("_ASYNCSEED")!=std::string::npos;
+    const bool rankLive=parallelBuild && j.name.find("_SEEDRANK")!=std::string::npos;
     const bool injectLive=online && j.name.find("_INJECT")!=std::string::npos;
     std::future<LiveBatch> building;
     int buildStep=0;
@@ -3015,7 +3033,7 @@ void Execute(void *,void *ptr) {
                     const auto policy=parallelBuild ? std::launch::async | std::launch::deferred
                                                     : std::launch::deferred;
                     building=std::async(policy,BuildLive,std::move(next),input.rawPaths,
-                                        injectLive,final && dumpPairs);
+                                        injectLive,final && dumpPairs,rankLive);
                 }
             }
             if(building.valid() && (step>=lowSteps ||
