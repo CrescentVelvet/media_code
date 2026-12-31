@@ -2712,6 +2712,8 @@ void Execute(void *,void *ptr) {
     // Optional bounded approximation. Keep the final two 40-view sweeps
     // and all per-camera IM01 scores at the original visibility thresholds.
     const int gate=online?knob("_GATE",60):0;
+    const int transGate=online?knob("_TRCUT",60):0;
+    if(transGate && (!gate || transGate<3))return fail("TRCUT needs GATE");
     if(gate && (gate<4 || pairSteps!=600 || !maskLast || hiVariant!=24u ||
                 !dualGpu || fullN!=40 || lowSteps!=480 || timed || replay))
         return fail("GATE needs the 600-step online 336 recipe");
@@ -3169,7 +3171,10 @@ void Execute(void *,void *ptr) {
                     }
                 }
                 d.high=k>=lowSteps;
-                if(gate && d.high && k<pairSteps-40)d.visibility=gate*.001f;
+                if(gate && d.high && k<pairSteps-40) {
+                    d.visibility=gate*.001f;
+                    d.transmittance=(transGate?transGate:gate)*.001f;
+                }
                 if(imQuality && d.high) {
                     if(timed || lastVisit[plan[k].ia]==k)d.scoreA=plan[k].ia;
                     if(!solo && (timed || lastVisit[plan[k].ib]==k))d.scoreB=plan[k].ib;
@@ -3767,7 +3772,8 @@ void Execute(void *,void *ptr) {
      <<",\"gpuTile\":"<<tileCut
      <<",\"gpuLowBackward\":"<<uint32_t(lowVariant)
      <<",\"gpuMidBackward\":"<<uint32_t(midVariant)
-     <<",\"gpuHighBackward\":"<<hiVariant<<",\"gpuWeave\":"<<int(weave)<<",\"visibilityGate\":"<<gate;
+     <<",\"gpuHighBackward\":"<<hiVariant<<",\"gpuWeave\":"<<int(weave)<<",\"visibilityGate\":"<<gate
+     <<",\"transGate\":"<<transGate;
     if(online) {
         r<<R"(,"catchUp":)"<<int(catchUp)<<R"(,"finalRate":)"<<finalRate<<R"(,"visitRate":)"<<visitRate<<R"(,"highVisitRate":)"<<highVisitRate<<R"(,"visitCounts":[)";
         for(int i=0;i<n;++i)r<<(i?",":"")<<budget.visits(i);

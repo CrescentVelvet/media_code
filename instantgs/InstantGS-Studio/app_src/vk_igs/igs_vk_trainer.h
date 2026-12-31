@@ -99,7 +99,7 @@ public:
         bool refineColor=false, fullSupport=false;
         uint32_t rateOverride=0;
         float guardStrength=0.f,axisPixels=0.f;
-        float visibility=0.f;
+        float visibility=0.f,transmittance=0.f;
         int scoreA=-1,scoreB=-1; // Original camera IDs, independent of segment-local slots.
     };
     struct Timings {
@@ -1004,7 +1004,7 @@ public:
                     // cutoff. The backward pass consumes the exact hit mask.
                     if(step.visibility>0.f && (op==P_GROUP_PROJECT || op==P_MASK_LAST)) {
                         p.alpha=step.visibility;
-                        p.trans=step.visibility;
+                        p.trans=step.transmittance;
                     }
                     if(!dual) {Dispatch(op,x,y,z,p);return;}
                     // The first slot measures both dispatches. Reserve a zero for
