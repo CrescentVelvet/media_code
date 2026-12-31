@@ -489,6 +489,7 @@ public:
         SetLowBackward(MidVectorFold); // GPU-38 at 84px.
         SetHighSort(3,true);
         SetMaskLast(true);
+        SetBandAdam(true,true); // Prewarm GPU-45 and GPU-47 for both balanced presets.
         SetHighReduce(false,false,true);
         SetTrainingWindow(16|64|128,1,0,0,0);
         SetAffine(true);

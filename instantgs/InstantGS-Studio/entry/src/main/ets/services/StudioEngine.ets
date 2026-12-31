@@ -114,7 +114,7 @@ export function recipe(mode: number, elapsedMs: number, adaptiveFine: boolean = 
   const options = mode === 0 ? (preferSpeed ? fixedOptions + '_ANG04' : '') : fixedOptions
   // Spend the saved time on 71 full-resolution steps in the short preset.
   const balanced = mode === 2 ?
-    '_PRIME_CV22_ANG04' + (preferSpeed ? '_Q42_H78' : '') + '_GPU10_GPU14_GPU30_GPU34_GPU38_GPU41_GPU42' : ''
+    '_PRIME_CV22_ANG04' + (preferSpeed ? '_Q42_H78' : '') + '_GPU10_GPU14_GPU30_GPU34_GPU38_GPU41_GPU42_GPU45_GPU47' : ''
   return training + '_IM01_IM02' + options + fine + portrait + detail + balanced
 }
 
