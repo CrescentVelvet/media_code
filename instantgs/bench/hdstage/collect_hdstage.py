@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'balanced9050'))
 from collect_balanced import collect, read
 
 
-def audit(root, score, back=None):
+def audit(root, score, back=None, *, require_warm=True):
     row = collect(root, score)
     folder = root / row['case'] / row['run']
     flags = set(row['recipe'].split('_'))
@@ -24,7 +24,7 @@ def audit(root, score, back=None):
             back = 9
         elif 'GPU11' in flags:
             back = 8 if 'IDSONLY' in flags else 7
-    if not (row['cap'] == 120000 and row['pipelineHit'] and row['prepPoseMs']
+    if not (row['cap'] == 120000 and (not require_warm or row['pipelineHit']) and row['prepPoseMs']
             and t['pairViews'] and t['shDegree'] == 3 and t['densityControl']
             and t['gpuHighBackward'] == back and t['gpuHighSort'] == (3 if 'GPU10' in flags else 1)
             and t.get('gpuFourSlots', False) == ('GPU12' in flags)
