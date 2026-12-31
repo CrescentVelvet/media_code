@@ -33,15 +33,6 @@
 #ifdef K_BACKWARD_QUADS
 #define K_BACKWARD_VEC2
 #endif
-#ifdef K_BACKWARD_ROTATE
-#define K_BACKWARD_VEC2
-#endif
-#ifdef K_BACKWARD_INDEXED
-#define K_BACKWARD_VEC2
-#endif
-#ifdef K_BACKWARD_SELECT
-#define K_BACKWARD_VEC2
-#endif
 #ifdef K_BACKWARD_FOLD
 #define K_BACKWARD_MIRROR
 #endif
@@ -49,13 +40,8 @@
 #extension GL_KHR_shader_subgroup_quad : require
 #define K_BACKWARD_MIRROR
 #endif
-#ifdef K_BACKWARD_MIRROR
-#define K_BACKWARD_VEC2
-#endif
-#ifdef K_BACKWARD_NEIGHBOR
-#define K_BACKWARD_VEC2
-#endif
-#ifdef K_BACKWARD_LINEAR
+#if defined(K_BACKWARD_ROTATE) || defined(K_BACKWARD_INDEXED) || defined(K_BACKWARD_SELECT) || \
+    defined(K_BACKWARD_MIRROR) || defined(K_BACKWARD_LINEAR)
 #define K_BACKWARD_VEC2
 #endif
 // Diagnostic shaders only. The three XOR distances compose to d.

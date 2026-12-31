@@ -1461,13 +1461,7 @@ private:
 #include "igs_replay.inl"
 
     bool Needed(uint32_t i) const {
-        if(replay_ && i==P_ROTATE)return true;
-        if(replay_ && i==P_INDEXED)return true;
-        if(replay_ && i==P_SELECT)return true;
-        if(replay_ && i==P_MIRROR)return true;
-        if(replay_ && i==P_NEIGHBOR)return true;
-        if(replay_ && i==P_LINEAR)return true;
-        if(replay_ && i==P_FOLD)return true;
+        if(replay_ && i>=P_ROTATE && i<=P_FOLD)return true;
         if(i>=P_REPLAY_RESET && i<=P_REPLAY_STORE)return replay_!=nullptr;
         if(i==P_MID)return high_sort_==3u;
         if(i==P_PLANES_B)return sh_planes_;
