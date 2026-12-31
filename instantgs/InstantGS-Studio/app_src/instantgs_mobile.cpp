@@ -1962,6 +1962,8 @@ static std::vector<uint8_t> Floaters(const std::vector<Gaussian> &gs,const std::
     return drop;
 }
 
+#include "vk_igs/igs_online.inl"
+
 void Execute(void *,void *ptr) {
     Job &j=*static_cast<Job*>(ptr);
     auto fail=[&](std::string msg) { j.result="{\"ok\":false,\"error\":\""+JsonEscapeCommon(msg)+"\"}"; };
@@ -2963,6 +2965,7 @@ void Execute(void *,void *ptr) {
     if(online)resetPairs();
     std::ostringstream streamLog;
     double firstSubmit=0, captureGpu=0, peakChunk=0;
+    std::ostringstream earlyTimes;
     int earlySteps=0;
     const auto wall=[](){return std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();};
@@ -3003,6 +3006,9 @@ void Execute(void *,void *ptr) {
                 if(z.size()<12)return fail("Missing online scale");
                 streamLog<<(streamLog.tellp()>0?",":"")<<R"({"at":)"<<step<<R"(,"from":)"<<n
                          <<R"(,"to":)"<<count<<R"(,"final":)"<<int(final);
+                if(j.name.find("_REBASE")!=std::string::npos && step &&
+                   !RebaseLive(input,next,views,updated,*vkTrainer,streamLog))
+                    return fail("Unstable online pose registration");
                 if(final) {
                     std::vector<IgsFloat4> centers;
                     for(const auto& v:updated)centers.push_back({v.eye.x,v.eye.y,v.eye.z,0.f});
@@ -3278,6 +3284,7 @@ void Execute(void *,void *ptr) {
                     if (k%notifyEvery==0 || k+1==pairSteps) notifyStep(k+1);
                 }
                 if(!finalized) {
+                    earlyTimes<<(earlySteps?",":"")<<wall();
                     earlySteps+=int(seg.size());
                     captureGpu+=tm.gpuMs;
                     peakChunk=std::max(peakChunk,MonoNowMs()-tPack);
@@ -3673,7 +3680,7 @@ void Execute(void *,void *ptr) {
      <<",\"gpuHighBackward\":"<<hiVariant;
     if(online)r<<R"(,"stream":[)"<<streamLog.str()<<R"(],"beforeFinal":)"<<earlySteps
                <<R"(,"firstSubmit":)"<<int64_t(firstSubmit)<<R"(,"beforeGpuMs":)"<<captureGpu
-               <<R"(,"peakChunkMs":)"<<peakChunk;
+               <<R"(,"peakChunkMs":)"<<peakChunk<<R"(,"earlyTicks":[)"<<earlyTimes.str()<<']';
     backwardStats.Write(r);
     replayLog.Write(r);
     adamLog.Write(r);

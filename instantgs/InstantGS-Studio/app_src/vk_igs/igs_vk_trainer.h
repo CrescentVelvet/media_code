@@ -380,6 +380,15 @@ public:
         resident_count_=uint32_t(in.size());
         return true;
     }
+    // Unlike UploadState, retain the SH2/3 parameters and moment planes.
+    bool RestoreGeometry(const std::vector<IgsGaussGpu>& state) {
+        if(!ready_ || !bank_ || resident_count_ || state.empty() || state.size()>capacity_)return false;
+        CopyBank<true>(static_cast<unsigned char*>(bufs_[B_GAUSS].mapped),
+                       reinterpret_cast<const unsigned char*>(state.data()),state.size());
+        if(!FlushWhole(bufs_[B_GAUSS]))return false;
+        resident_count_=uint32_t(state.size());
+        return true;
+    }
     bool ReadState(std::vector<IgsGaussGpu>& out, std::string& err) {
         if (!ready_ || !resident_count_ || !InvalidateWhole(bufs_[B_GAUSS])) {
             err="No readable resident state"; return false;
