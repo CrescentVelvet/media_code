@@ -243,6 +243,7 @@ struct Index {
       this.ready = false
       this.tracking = false
       this.trainDuringCapture = false
+      this.viewMore = false
       this.cameraLine = '正在打开相机…'
       this.leaving = false
       this.page = 'camera'
@@ -1009,29 +1010,34 @@ struct Index {
         '已采集 ' + this.usableFrames + ' 帧有效位姿。建议采集 40 到 90 帧。')
         .fontSize(14).fontColor(secondary).width('100%').lineHeight(22)
       Row({ space: 6 }) {
-        Column({ space: 2 }) {
-          Text('边拍边算 · 试验').fontSize(15).fontWeight(FontWeight.Medium).fontColor(primary)
-          Text('拍满 40 帧自动重建，细节可能减少').fontSize(12).fontColor(secondary)
-        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-        Toggle({ type: ToggleType.Switch, isOn: this.trainDuringCapture }).id('onlineBalanced')
-          .enabled(!this.record && !this.busy).selectedColor('#33B48B')
-          .onChange((on: boolean) => { this.trainDuringCapture = on })
-      }.width('100%')
-      if (this.trainDuringCapture) {
-        Row({ space: 8 }) {
-          Button('快速 · 240 步').layoutWeight(1).height(32).fontSize(13)
+        if (this.trainDuringCapture) {
+          Button('快速 · 240 步').layoutWeight(1).height(36).fontSize(13)
             .backgroundColor(this.quickLive ? '#207960' : '#303741').onClick(() => { this.quickLive = true })
-          Button('均衡 · 600 步').layoutWeight(1).height(32).fontSize(13)
+          Button('均衡 · 600 步').layoutWeight(1).height(36).fontSize(13)
             .backgroundColor(this.quickLive ? '#303741' : '#207960').onClick(() => { this.quickLive = false })
-        }.width('100%').enabled(!this.record && !this.busy)
-        Row() {
-          Text('查看时继续优化 · 最多 80 步').fontSize(13).fontColor(primary)
-          Blank()
-          Toggle({ type: ToggleType.Switch, isOn: this.viewMore }).selectedColor('#33B48B')
+        } else {
+          Column({ space: 2 }) {
+            Text('边拍边算 · 试验').fontSize(15).fontWeight(FontWeight.Medium).fontColor(primary)
+            Text('拍满 40 帧自动重建，细节可能减少').fontSize(12).fontColor(secondary)
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        }
+        Toggle({ type: ToggleType.Switch, isOn: this.trainDuringCapture }).id('onlineBalanced')
+          .accessibilityText('边拍边算').selectedColor('#33B48B')
+          .onChange((on: boolean) => { this.trainDuringCapture = on })
+      }.width('100%').enabled(!this.record && !this.busy)
+      if (this.trainDuringCapture) {
+        Row({ space: 5 }) {
+          Text('边看边优化 · 80 步').fontSize(13).fontColor(primary)
+          Toggle({ type: ToggleType.Switch, isOn: this.viewMore }).id('viewMore').selectedColor('#33B48B')
             .enabled(!this.record && !this.busy).onChange((on: boolean) => { this.viewMore = on })
-        }.width('100%')
+          Blank()
+          Text('保留素材').fontSize(13).fontColor(primary)
+          Toggle({ type: ToggleType.Switch, isOn: this.keep }).id('keepOnlineClip')
+            .selectedColor('#33B48B').onChange((on: boolean) => { this.keep = on })
+        }.width('100%').height(46)
+      } else {
+        this.saveSwitch()
       }
-      this.saveSwitch()
       Blank().layoutWeight(1)
       Stack() {
         Row().width(76).height(76).borderRadius(38)
