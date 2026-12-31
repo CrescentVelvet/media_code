@@ -53,7 +53,7 @@ def quality(folder, ply, frames, points, tag, views):
                 points=points, sha256=scores['sha256'])
 
 
-def collect(root, partial=False):
+def read_trials(root, trials, recipe_for, partial=False):
     if not __debug__:
         raise RuntimeError("Run without -O to validate results")
     runs, views, drags, levels, ids = [], [], [], [], set()
@@ -63,16 +63,16 @@ def collect(root, partial=False):
         frames = [h['index'] for h in split['hold']]
         assert len(frames) == 5 and len(split['train']) == 40
         assert len(set(frames + [s['index'] for s in split['train']])) == 45
-        for tag, flags in TRIALS.items():
+        for tag, flags in trials.items():
             f = root / case / tag
-            if (tag == 'X' and case != '004') or (partial and not (f / 'scores.json').exists()):
+            if (trials is TRIALS and tag == 'X' and case != '004') or (partial and not (f / 'scores.json').exists()):
                 continue
             print(case, tag, flush=True)
             a, t, front, c = [read(f / (name + '.json')) for name in ('record', 'training', 'front', 'capture')]
             drift = check_dump(str(f), ref, (f / 'input.bin').read_bytes())
             assert a['id'] == (f / 'ok').read_text().strip() and a['id'] not in ids
             ids.add(a['id'])
-            recipe = spec(tag, case)
+            recipe = recipe_for(tag, case)
             n = t['steps']
             assert a['recipe'].startswith(f'QP{n}_') and a['recipe'].endswith(recipe[4:])
             assert ('_GROW' in a['recipe']) == (n == 600) and '_LIMIT' not in a['recipe']
@@ -90,7 +90,14 @@ def collect(root, partial=False):
             early = t.get('earlyTicks') or []
             if '_ONLINE' in flags:
                 assert len(early) == t['beforeFinal'] == t['stream'][-1]['at'] <= t['lowSteps']
-                assert [(e['from'], e['to']) for e in t['stream']] == [(10,24),(24,32),(32,40)]
+                head = int(flags.split('_HEAD')[1][:2])
+                stages = [10, 24] if head == 10 else [head]
+                if '_SKIP32' not in flags:
+                    stages.append(32)
+                if '_PLUS36' in flags or '_SKIP32' in flags:
+                    stages.append(36)
+                stages.append(40)
+                assert [(e['from'], e['to']) for e in t['stream']] == list(zip(stages, stages[1:]))
                 assert all(e['common'] == e['from'] and e['corrected'] and e['injected'] for e in t['stream'])
                 assert len(t['visitPairs']) == 2*n and min(t['visitCounts']) > 0
                 assert Counter(t['visitPairs']) == Counter(dict(enumerate(t['visitCounts'])))
@@ -108,7 +115,7 @@ def collect(root, partial=False):
             jobs = []
             if '_VIEWMORE' in flags:
                 start, jobs, marks = read(f/'refine.json')
-                assert [v[2] for v in jobs] == list(range(1,81)) and [m[0] for m in marks] == ([80] if tag == 'Y' else [20,40,80])
+                assert [v[2] for v in jobs] == list(range(1,81)) and [m[0] for m in marks] == ([80] if '_ONLY80' in flags else [20,40,80])
                 assert all(x[1] <= y[0] for x,y in zip(jobs, jobs[1:]))
                 for i in range(0,80,20):
                     assert sorted(v for j in jobs[i:i+20] for v in j[3:5]) == list(range(40))
@@ -132,6 +139,11 @@ def collect(root, partial=False):
                                   fps=round(1000*swaps/(end-start),3), over50=s50, over67=s67, over100=s100,
                                   submitted=sum(start < j[0] < end for j in jobs),
                                   inFlight=sum(j[0] <= start < j[1] for j in jobs)))
+    return runs, views, drags, levels
+
+
+def collect(root, partial=False):
+    runs, views, drags, levels = read_trials(root, TRIALS, spec, partial)
     for name, rows in (('runs',runs),('views',views),('motion',drags),('levels',levels)):
         if rows:
             save(root / (name + '.csv'), rows)
