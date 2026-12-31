@@ -13,6 +13,9 @@
 #ifdef K_BACKWARD_AHEAD
 #define K_BACKWARD_VEC2
 #endif
+#ifdef K_BACKWARD_TAIL
+#define K_BACKWARD_VEC2
+#endif
 // Diagnostic shaders only. The three XOR distances compose to d.
 #if defined(K_BACKWARD_X3) || defined(K_BACKWARD_PRESS)
 #define K_BACKWARD_VEC2
@@ -2052,7 +2055,8 @@ void backward() {
             float r = (upper ? r2.y : r2.x) + GRAD_XOR(upper ? r2.x : r2.y, 4u);
             r += GRAD_XOR(r, 2u);
             r += GRAD_XOR(r, 1u);
-#if defined(K_BACKWARD_LEAN) || defined(K_BACKWARD_ADD) || (defined(K_BACKWARD_HI) && !defined(K_BACKWARD_XOR9))
+// Use a native reduction only for the unpaired ninth field.
+#if defined(K_BACKWARD_LEAN) || defined(K_BACKWARD_ADD) || defined(K_BACKWARD_TAIL) || (defined(K_BACKWARD_HI) && !defined(K_BACKWARD_XOR9))
             float yy=subgroupAdd(gxyyy.y);
 #else
             float yy = gxyyy.y;
