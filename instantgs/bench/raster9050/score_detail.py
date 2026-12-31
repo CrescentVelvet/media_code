@@ -73,12 +73,12 @@ def score(root, source, case, *, pixels=432, variants=None):
                 a[:, :3].contiguous(), a[:, 58:62].contiguous(), a[:, 55:58].exp(), a[:, 54].sigmoid(),
                 sh, tensor(view[None]), tensor(K[None]), pixels, pixels,
                 sh_degree=3, rasterize_mode='antialiased', eps2d=.1, packed=False)
-            pixels = pred[0].clamp(0, 1).cpu().numpy()
-            mse = ((pixels.astype('f8')-rgb/255.)**2).mean(-1)
+            rendered = pred[0].clamp(0, 1).cpu().numpy()
+            mse = ((rendered.astype('f8')-rgb/255.)**2).mean(-1)
             if not np.isfinite(mse).all() or not (0 <= x < r <= pixels and 0 <= y < b <= pixels):
                 raise ValueError('Invalid rendered image or crop')
             Image.fromarray(rgb).save(root/case/f'ref{pixels}_{frame}.png')
-            Image.fromarray(np.rint(pixels*255).astype('u1')).save(folder/f'out{pixels}_{frame}.png')
+            Image.fromarray(np.rint(rendered*255).astype('u1')).save(folder/f'out{pixels}_{frame}.png')
             yield dict(case=case, run=key, trainSide=side, frame=frame, full=db(mse), face=db(mse[y:b, x:r]))
 
 
