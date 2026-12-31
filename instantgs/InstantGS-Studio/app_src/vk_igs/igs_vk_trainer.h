@@ -244,8 +244,9 @@ public:
         }
     };
     void SetReplay(ReplayLog* log) { replay_=log; }
-    enum MidBackward : uint32_t { MidRow=0, MidMirror=1, MidFold=2, MidVectorFold=3 };
-    void SetMidBackward(MidBackward mode) { mid_back_=mode; }
+    enum ScaleBackward : uint32_t { MidRow=0, MidMirror=1, MidFold=2, MidVectorFold=3 };
+    void SetMidBackward(ScaleBackward mode) { mid_back_=mode; }
+    void SetLowBackward(ScaleBackward mode) { low_back_=mode; }
     void SetHighBackward(uint32_t mode) { high_back_=mode; }
     void SetTileCut(uint32_t threshold) { tile_cut_=threshold; }
     void SetRaster(uint32_t waveUntil,uint32_t lane) {wave_until_=waveUntil;lane_=lane;}
@@ -992,7 +993,8 @@ public:
                 }
                 pc = Push{}; pc.u0 = width; pc.u1 = width; pc.u2 = tiles_x; pc.u3 = tiles_y;
                 if(step.high)pc.f3=float(tile_cut_);
-                const auto backward = width==168 && mid_back_!=MidRow ? MiddleKernel() :
+                const auto scaleBack=step.quarter?low_back_:mid_back_;
+                const auto backward = !step.high && scaleBack!=MidRow ? ScaleKernel(scaleBack) :
                     step.high && high_back_ ? static_cast<PipelineSlot>(P_HI+high_back_-1u) : (options_&96u)?P_ROW:lane_==1u?P_LANE:lane_==2u?P_ADD:lane_==3u?P_TWIN:lane_==4u?P_SPAN:contract_==1u?P_PAIR:contract_==2u?P_FETCH:strip_==2u?P_PIXEL:strip_?P_STRIP:dot_?P_DOT:moment_?P_MOMENT:abs_rank_?P_ABS:atomic_?P_ATOM:lean_==3u?P_BM:lean_?P_LEAN:(cache_mode_&2u)?P_BC:block_backward_? P_BB : (stream_flags_&192u) ? P_STREAM : PortableBackward() ? P_PORTABLE :
                     (pipeline_backward_ ? P_PIPE : P_BACKWARD);
                 if (!reducer_) stage(backward, num_tiles, 1u, 1u, pc);
@@ -1473,16 +1475,16 @@ private:
     ReplayLog* replay_=nullptr;
 #include "igs_replay.inl"
 
-    MidBackward mid_back_=MidRow;
-    PipelineSlot MiddleKernel() const {
-        // The 168px dispatch uses its own checkpoint stride and zero cutoff
-        // even when sharing the vectorized 336px module.
-        if(mid_back_==MidVectorFold)return P_FOLD;
-        if(mid_back_==MidFold)return P_ROW_FOLD;
-        return mid_back_==MidMirror ? P_ROW_MIRROR : P_ROW;
+    ScaleBackward mid_back_=MidRow, low_back_=MidRow;
+    static PipelineSlot ScaleKernel(ScaleBackward mode) {
+        // Both reduced scales use their own grid and zero checkpoint cutoff.
+        if(mode==MidVectorFold)return P_FOLD;
+        if(mode==MidFold)return P_ROW_FOLD;
+        return mode==MidMirror ? P_ROW_MIRROR : P_ROW;
     }
     bool Needed(uint32_t i) const {
-        if(mid_back_!=MidRow && i==MiddleKernel())return true;
+        if((mid_back_!=MidRow && i==ScaleKernel(mid_back_)) ||
+           (low_back_!=MidRow && i==ScaleKernel(low_back_)))return true;
         if(replay_ && replay_->side!=336 && (i==P_VEC2 || i==P_MIRROR || i==P_FOLD))return true;
         if(i==P_ROW_MIRROR || i==P_ROW_FOLD)return replay_ && replay_->side!=336;
         if(i==P_REPLAY_RESET)return replay_!=nullptr;

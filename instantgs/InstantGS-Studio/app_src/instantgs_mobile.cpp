@@ -2513,6 +2513,11 @@ void Execute(void *,void *ptr) {
     if(midVariant!=IgsVkTrainer::MidRow && (hiVariant!=24u || !dualGpu || !compactPair ||
        !privateGrad || hiReduce || largePool || (replay && !replay84) || waveUntil!=168u))
         return fail("168 backward variants require balanced GPU30");
+    const auto lowVariant=j.name.find("_GPU36")!=std::string::npos ? IgsVkTrainer::MidMirror :
+        IgsVkTrainer::MidRow;
+    if(lowVariant!=IgsVkTrainer::MidRow && (midVariant!=IgsVkTrainer::MidVectorFold ||
+       !quarterSteps || replay))
+        return fail("84 backward variants require balanced GPU34 without replay");
     if(replay84 && midVariant!=IgsVkTrainer::MidVectorFold)
         return fail("RPLAY84 needs balanced GPU30 and GPU34");
     if(replay && (hiVariant!=((replay168 || replay84)?24u:5u) || hiReduce || tileCut!=128u || traceVk ||
@@ -2663,6 +2668,7 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetTileCut(tileCut);
         vkTrainer->SetHighBackward(hiVariant);
         vkTrainer->SetMidBackward(midVariant);
+        vkTrainer->SetLowBackward(lowVariant);
         vkTrainer->SetReplay(replay?&replayLog:nullptr);
         vkTrainer->SetHighSort(sortVariant);
         vkTrainer->SetHighSlots(hiSlots);
@@ -3359,6 +3365,7 @@ void Execute(void *,void *ptr) {
      <<",\"gpuMemory\":"<<(compactPair?80:128)
      <<",\"gpuReduce\":"<<(privateGrad?4:unique?1:0)
      <<",\"gpuTile\":"<<tileCut
+     <<",\"gpuLowBackward\":"<<uint32_t(lowVariant)
      <<",\"gpuMidBackward\":"<<uint32_t(midVariant)
      <<",\"gpuHighBackward\":"<<hiVariant;
     backwardStats.Write(r);
