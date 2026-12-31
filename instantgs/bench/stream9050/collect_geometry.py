@@ -33,8 +33,11 @@ def spec(tag, case):
     return 'Q240' + OPTIONS + TRIALS[tag] + '_DUMP_INPUT_CASE' + case
 
 
-def collect(root):
-    runs, views, motion, levels = quick.read_trials(root, TRIALS, spec)
+def read_geometry(root, trials, recipe_for, *, defects=False):
+    runs, views, motion, levels = quick.read_trials(root, trials, recipe_for)
+    fields = ('background', 'pixels', 'lowAlpha', 'spread', 'medianCV')
+    if defects:
+        fields += ('low70', 'nearError', 'mixedError')
     mask = hashlib.sha256(Path(__file__).with_name('background_boxes.json').read_bytes()).hexdigest()
     for row in runs + levels:
         folder = root / row['case'] / row['run']
@@ -47,25 +50,37 @@ def collect(root):
                        last8Visits=mean(train['visitCounts'][-8:]) if updates else '')
             assert train['steps'] == 240
             if updates:
-                start = int(TRIALS[row['run']].split('_HEAD')[1][:2])
+                start = int(trials[row['run']].split('_HEAD')[1][:2])
                 assert updates[0]['from'] == start and updates[-1]['to'] == 40
                 assert updates[-1]['at'] <= 172
                 assert all(x['to'] > x['from'] for x in updates)
             row['maxRms'] = max((x['rms'] for x in updates), default='')
         metrics = read((folder / f'step{step}' if step else folder) / 'geometry.json')
         assert metrics['key'] == row['sha256'] + ':' + mask
+        if defects:
+            assert metrics.get('version') == 2
         items = [v for v in views if v['case'] == row['case'] and v['run'] == row['run'] and v['extra'] == step]
         assert len(items) == len(metrics["frames"]) == 5 and [x['frame'] for x in items] == sorted(x['frame'] for x in items)
         for v, extra in zip(items, metrics['frames'], strict=True):
-            v.update({key: round(value, 6) for key, value in extra.items()})
+            v.update({key: round(extra[key], 6) for key in fields})
             assert v["pixels"] > 0 and v["background"] > 0 and 0 <= v["lowAlpha"] <= 100
-        for key in ('full', 'face', 'background', 'lowAlpha', 'spread', 'medianCV'):
+        for key in ('full', 'face') + fields:
+            if key == 'pixels':
+                continue
             if key not in row:
                 row[key] = round(mean(v[key] for v in items), 6)
             row['late' + key[0].upper() + key[1:]] = round(mean(v[key] for v in items[-2:]), 6)
+    return runs, views, motion, levels
+
+
+def save_geometry(root, runs, views, motion, levels):
     for name, rows in (('runs', runs), ('views', views), ('levels', levels), ('motion', motion)):
         if rows:
             save(root / (name + '.csv'), rows)
+
+
+def collect(root):
+    save_geometry(root, *read_geometry(root, TRIALS, spec))
 
 
 if __name__ == '__main__':

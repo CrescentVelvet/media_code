@@ -44,6 +44,12 @@ def audit(ply, cameras, mask, out):
     assert torch.isfinite(image).all() and (image[..., 2] - alpha[..., 0]).abs().max() < .0001
     mu, second = (image[..., :2]/alpha.clamp_min(1e-6)).unbind(-1)
     spread = (second-mu.square()).clamp_min(0).sqrt()/mu.clamp_min(1e-6)
+    # A thin, wrongly near layer may be visible even at high alpha. Only
+    # count it when it is also wrong in the held-out RGB. Not depth GT.
+    padded = torch.nn.functional.pad(mu[:, None], (3, 3, 3, 3), mode='replicate')
+    patches = padded.unfold(2, 7, 1).unfold(3, 7, 1)
+    local = patches.flatten(-2).median(-1).values.squeeze(1)
+    near = ((mu > 0) & (mu < .8*local)).cpu().numpy()
     a, cv = alpha[..., 0].cpu().numpy(), spread.cpu().numpy()
     rows = []
     for i, box in enumerate(mask):
@@ -52,6 +58,9 @@ def audit(ply, cameras, mask, out):
         assert visible.any() and mse.shape == box.shape
         rows.append(dict(background=-10*np.log10(max(1.e-12, mse[box].mean(dtype=np.float64))),
                          pixels=int(box.sum()), lowAlpha=100*(1-visible.sum()/box.sum()),
+                         low70=100*(a[i][box] < .7).mean(),
+                         nearError=100*(near[i] & (a[i] >= .5) & (mse > .08**2))[box].mean(),
+                         mixedError=100*((cv[i] > .2) & (a[i] >= .9) & (mse > .08**2))[box].mean(),
                          spread=100*(cv[i][visible] > .2).mean(), medianCV=float(np.median(cv[i][visible]))))
     return rows
 
@@ -89,10 +98,11 @@ def score(root, tags, dest):
                         shutil.copyfile(ply, Path(tmp)/'scene.ply')
                         shutil.copyfile(base/'cameras.json', Path(tmp)/'cameras.json')
                         analyze(Path(tmp), source, out, faces[case], reg)
-                if metric.exists() and read(metric)['key'] == key:
+                cached = read(metric) if metric.exists() else {}
+                if cached.get('key') == key and cached.get('version') == 2:
                     continue
                 rows = audit(ply, source, mask, out)
-                metric.write_text(json.dumps(dict(key=key, frames=rows), allow_nan=False))
+                metric.write_text(json.dumps(dict(key=key, version=2, frames=rows), allow_nan=False))
                 print(case, base.name, level, *(round(np.mean([x[k] for x in rows]), 3)
                       for k in ('background','lowAlpha','spread')), flush=True)
 
