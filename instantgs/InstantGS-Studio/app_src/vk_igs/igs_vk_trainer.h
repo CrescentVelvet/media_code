@@ -171,10 +171,15 @@ public:
     struct GuardView { IgsFloat4 right,down,z,eye; float depth[121]{},padding[3]{}; };
     static_assert(sizeof(GuardView)==140*sizeof(float));
     void SetGuard(std::vector<GuardView> frames) { guard_=std::move(frames); }
-    void SetQualityViews(uint32_t n) { quality_views_=n; }
+    void SetQualityViews(uint32_t n,bool dualQuality=false) {
+        quality_views_=n;
+        dual_quality_=dualQuality;
+        quality_eye_.assign(n,0);
+    }
     static constexpr uint32_t kQualityCells=16u*12u;
     const IgsFloat4* QualityRow(uint32_t view) const {
-        return static_cast<const IgsFloat4*>(bufs_[B_WORK].mapped)+quality_base_+view*kQualityCells;
+        const auto& buffer=quality_eye_[view]?second_[B_WORK]:bufs_[B_WORK];
+        return static_cast<const IgsFloat4*>(buffer.mapped)+quality_base_+view*kQualityCells;
     }
     void SetAffine(bool on) {affine_=on;}
     void SetSweep(uint32_t v) {sweep_=v;}
@@ -795,8 +800,12 @@ public:
 
         double splitTime=0, splitWait=0;
         uint32_t call_index = 0u;
-        // IM-01 summaries use the original work buffer, so keep those steps serial.
-        auto paired=[&](const StepDesc& s) {return dual_ && !s.solo && s.scoreA<0 && s.scoreB<0;};
+        // Each eye already owns an equally sized work buffer. Pair the final
+        // quality passes too, but keep single-sided scores on the serial path.
+        auto paired=[&](const StepDesc& s) {
+            return dual_ && !s.solo && ((s.scoreA<0 && s.scoreB<0) ||
+                (dual_quality_ && s.scoreA>=0 && s.scoreB>=0 && uint32_t(s.scoreB)<quality_views_));
+        };
         for (const StepDesc& step : steps) {
             const bool dual=paired(step);
             if(dual)++dual_steps_;
@@ -828,6 +837,10 @@ public:
                     Dispatch(op,x,y,z,p,true,1);
                     if(op==P_GROUP_PROJECT)p.u1=vids[1];
                     if(op==P_AFFINE1 || op==P_AFFINE2)p.u1=vids[1]*n_pix;
+                    if(op==P_QUALITY) {
+                        p.u1=vids[1]*n_pix;
+                        p.u2=quality_base_+uint32_t(step.scoreB)*kQualityCells;
+                    }
                     if(op==P_REDUCE_MSE)++p.u1;
                     Dispatch(op,x,y,z,p,true,2);
                 };
@@ -890,6 +903,7 @@ public:
                         err="Quality camera out of bounds"; vkEndCommandBuffer(cmd_); return false;
                     }
                     pc=Push{}; pc.u1=target_base; pc.u2=quality_base_+score*kQualityCells; pc.u3=step.token;
+                    quality_eye_[score]=uint8_t(dual && vi==1);
                     stage(P_QUALITY,kQualityCells,1u,1u,pc);
                 }
                 pc = Push{}; pc.u0 = width; pc.u1 = width; pc.u2 = tiles_x; pc.u3 = tiles_y;
@@ -1695,6 +1709,8 @@ private:
     }
 
     uint32_t quality_base_=0, quality_views_=0;
+    std::vector<uint8_t> quality_eye_;
+    bool dual_quality_=false;
     bool ready_ = false;
     bool prepared_=false,reused_=false;
     bool preparedSet_[P_COUNT]{};

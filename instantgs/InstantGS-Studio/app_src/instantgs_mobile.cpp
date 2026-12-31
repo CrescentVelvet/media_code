@@ -2584,7 +2584,7 @@ void Execute(void *,void *ptr) {
             }
             if(imAxes || depthViews>=3)vkTrainer->SetGuard(std::move(frames));
         }
-        if(imQuality) vkTrainer->SetQualityViews(n);
+        if(imQuality) vkTrainer->SetQualityViews(n,j.name.find("_DQS")!=std::string::npos);
         vkTrainer->SetGeometry(aniso,rotate,cut,model.antialias,cullVk,fastVk);
         vkTrainer->SetStream(occVk,sparseVk,traceVk,warpVk,blockVk,cacheVk);
         vkTrainer->SetFusion(fuseVk,mergeVk,leanVk);
