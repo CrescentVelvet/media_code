@@ -4,7 +4,7 @@
 出两张 1920×1080 整页图（与前面几份对比 PPT 同风格）：
   ff_avg.png    平均 PSNR 卡片（3 臂 + 物体/人像分 split 差值）
   ff_curve.png  52 例逐例 PSNR 折线（物体 14 例 | 人像 38 例）
-数据：PSNR_PER_CASE.csv（`D:\dataset\实验结果\前馈式测试用例-B000-B003-B006-三方评测`）
+数据：PSNR_PER_CASE.csv（`D:/dataset/实验结果/前馈式测试用例-B000-B003-B006-三方评测`）
 """
 from __future__ import annotations
 
