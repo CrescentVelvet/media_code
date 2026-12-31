@@ -3000,7 +3000,15 @@ void Execute(void *,void *ptr) {
     if(highVisitRate && (pairSteps!=600 || fullN!=40 || lowSteps!=480 ||
             *std::min_element(lastVisit.begin(),lastVisit.end())<pairSteps-40))
         return fail("High visit budget requires a complete 600-step plan");
+    const int goal=online?knob("_DEBT",30):0;
+    if(goal && (goal<12 || highVisitRate || catchUp || pairSteps!=600 || fullN!=40 ||
+                lowSteps!=480 || quarterSteps!=300 || finalRate!=40 || visitRate!=25 ||
+                adaptiveViews || solo || timed))
+        return fail("DEBT needs the fixed online 600 visit plan");
     VisitBudget budget;
+    std::vector<VisitBudget::Pair> adjusted;
+    int midTransfers=0;
+    std::ostringstream forecastLog;
     const bool dumpPairs=online && j.name.find("DUMP_INPUT")!=std::string::npos;
     std::ostringstream visitLog;
     if(online && !budget.bind(input.rawPaths,n))return fail("Invalid initial camera identities");
@@ -3074,6 +3082,16 @@ void Execute(void *,void *ptr) {
                 n=count;
                 packedWidth=0;
                 finalized=final;
+                if(final && goal) {
+                    std::vector<VisitBudget::Pair> pairs(pairSteps);
+                    for(int k=step;k<pairSteps;++k)
+                        pairs[k]={uint32_t(plan[k].ia),uint32_t(plan[k].ib)};
+                    adjusted=budget.forecast(std::move(pairs),step,lowSteps,finalRate);
+                    if(dumpPairs)for(int k=step;k<pairSteps;++k)
+                        forecastLog<<(k==step?"":",")<<adjusted[k][0]<<','<<adjusted[k][1];
+                    midTransfers=budget.coverTail(adjusted,step,std::max(step,quarterSteps),
+                                                  lowSteps,goal,1);
+                }
                 resetPairs();
             }
             if(!finalized && step>=lowSteps) {
@@ -3121,7 +3139,11 @@ void Execute(void *,void *ptr) {
                     d.viewB=available[cursor++];
                 }
                 if(online) {
-                    if(k>=lowSteps && k<pairSteps-40 && highVisitRate)
+                    if(!adjusted.empty()) {
+                        d.viewA=adjusted[k][0];
+                        d.viewB=adjusted[k][1];
+                        budget.assign(d.viewA,d.viewB,0);
+                    } else if(k>=lowSteps && k<pairSteps-40 && highVisitRate)
                         budget.assignHigh(d.viewA,d.viewB,highVisitRate);
                     else if(catchUp && k>=quarterSteps && k<lowSteps)
                         budget.assignMid(d.viewA,d.viewB);
@@ -3744,6 +3766,8 @@ void Execute(void *,void *ptr) {
         r<<R"(,"catchUp":)"<<int(catchUp)<<R"(,"finalRate":)"<<finalRate<<R"(,"visitRate":)"<<visitRate<<R"(,"highVisitRate":)"<<highVisitRate<<R"(,"visitCounts":[)";
         for(int i=0;i<n;++i)r<<(i?",":"")<<budget.visits(i);
         r<<']';
+        r<<R"(,"debtGoal":)"<<goal<<R"(,"midTransfers":)"<<midTransfers;
+        if(goal && dumpPairs)r<<R"(,"forecast":[)"<<forecastLog.str()<<']';
         if(dumpPairs)r<<R"(,"visitPairs":[)"<<visitLog.str()<<']';
     }
     if(online)r<<R"(,"stream":[)"<<streamLog.str()<<R"(],"beforeFinal":)"<<earlySteps

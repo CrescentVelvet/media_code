@@ -95,6 +95,66 @@ public:
         assign(a,b,0);
     }
 
+    using Pair=std::array<uint32_t,2>;
+
+    // Once all 40 cameras are registered, simulate the unchanged remainder
+    // including the six HD sweeps. Never borrow a view from a future prefix.
+    std::vector<Pair> forecast(std::vector<Pair> pairs,int first,int lowEnd,int rate) const {
+        auto shadow=*this;
+        for(int k=first;k<lowEnd;++k)
+            shadow.assign(pairs[k][0],pairs[k][1],rate);
+        return pairs;
+    }
+
+    // Redistribute only actual opportunities left in [begin,end). Projected
+    // counts include all scheduled views to avoid paying the same debt twice.
+    int coverTail(std::vector<Pair>& pairs,int first,int begin,int end,int goal,
+                  int reserve) const {
+        if(size!=40 || first>begin || begin>=end || end>int(pairs.size()))return 0;
+        std::array<int,40> projected{},left{};
+        std::array<int,40> order{};
+        for(int i=0;i<size;++i) {
+            projected[i]=visits(i);
+            order[i]=i;
+        }
+        // Raw filenames have zero-padded frame IDs. Solver row order can change.
+        std::sort(order.begin(),order.end(),[&](int a,int b){return names[id[a]]<names[id[b]];});
+        std::array<bool,40> late{};
+        for(int i=size-8;i<size;++i)late[order[i]]=true;
+        for(int k=first;k<int(pairs.size());++k)for(auto i:pairs[k]) {
+            ++projected[i];
+            if(k>=begin && k<end)++left[i];
+        }
+        std::vector<bool> used(pairs.size());
+        int edits=0;
+        for(;;) {
+            // Maximize deficit first, then prefer donors with spare visits.
+            int best=0,at=-1,side=0,next=0;
+            for(int k=begin;k<end;++k)if(!used[k])for(int j=0;j<2;++j) {
+                const auto donor=pairs[k][j];
+                if(late[donor] || left[donor]<=reserve)continue;
+                for(int r=size-8;r<size;++r) {
+                    const uint32_t i=order[r];
+                    const int gap=goal-projected[i];
+                    if(gap<=0 || projected[donor]<=projected[i]+1 || i==pairs[k][1-j])continue;
+                    const auto contains=[&](int p){return pairs[p][0]==i || pairs[p][1]==i;};
+                    if((k>first && contains(k-1)) || (k+1<int(pairs.size()) && contains(k+1)))continue;
+                    const int score=gap*2048+projected[donor];
+                    if(score>best) { best=score; at=k; side=j; next=int(i); }
+                }
+            }
+            if(at<0)break;
+            auto& donor=pairs[at][side];
+            --projected[donor];
+            --left[donor];
+            donor=uint32_t(next);
+            ++projected[next];
+            used[at]=true;
+            ++edits;
+        }
+        return edits;
+    }
+
     int visits(int i) const { return count[id[i]]; }
 };
 
