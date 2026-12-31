@@ -3007,7 +3007,8 @@ void Execute(void *,void *ptr) {
                 streamLog<<(streamLog.tellp()>0?",":"")<<R"({"at":)"<<step<<R"(,"from":)"<<n
                          <<R"(,"to":)"<<count<<R"(,"final":)"<<int(final);
                 if(j.name.find("_REBASE")!=std::string::npos && step &&
-                   !RebaseLive(input,next,views,updated,*vkTrainer,streamLog))
+                   !RebaseLive(input,next,views,updated,*vkTrainer,streamLog,xyz,
+                               j.name.find("_INJECT")!=std::string::npos))
                     return fail("Unstable online pose registration");
                 if(final) {
                     std::vector<IgsFloat4> centers;

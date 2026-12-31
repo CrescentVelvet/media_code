@@ -381,10 +381,14 @@ public:
         return true;
     }
     // Unlike UploadState, retain the SH2/3 parameters and moment planes.
-    bool RestoreGeometry(const std::vector<IgsGaussGpu>& state) {
+    bool RestoreGeometry(const std::vector<IgsGaussGpu>& state,const std::vector<uint32_t>& replaced) {
         if(!ready_ || !bank_ || resident_count_ || state.empty() || state.size()>capacity_)return false;
         CopyBank<true>(static_cast<unsigned char*>(bufs_[B_GAUSS].mapped),
                        reinterpret_cast<const unsigned char*>(state.data()),state.size());
+        // Only new rows need zero SH2/3 parameters and Adam moments.
+        auto* bank=static_cast<IgsFloat4*>(bufs_[B_GAUSS].mapped);
+        for(uint32_t plane=0;plane<3u*SHPlanes(higher_);++plane)
+            for(auto i:replaced)bank[(22u+plane)*capacity_+i]={};
         if(!FlushWhole(bufs_[B_GAUSS]))return false;
         resident_count_=uint32_t(state.size());
         return true;

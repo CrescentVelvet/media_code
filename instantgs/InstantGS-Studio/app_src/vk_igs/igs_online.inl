@@ -2,7 +2,8 @@
 // lives in the solver frame, so never infer scale from the depth histogram
 // of a moving camera. Splat order and the higher-order SH planes stay fixed.
 static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& old,
-                       const std::vector<View>& now,IgsVkTrainer& gpu,std::ostringstream& report) {
+                       const std::vector<View>& now,IgsVkTrainer& gpu,std::ostringstream& report,
+                       const std::vector<V>& xyz,bool inject) {
     auto leaf=[](const std::string& path){return path.substr(path.find_last_of('/')+1);};
     if(a.rawPaths.size()!=old.size() || b.rawPaths.size()!=now.size())return false;
     struct Match {int src,dst;};
@@ -71,5 +72,49 @@ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& ol
     report<<R"(,"common":)"<<matches.size()<<R"(,"scale":)"<<scale
           <<R"(,"angle":)"<<2.f*std::asin(len(q))*57.29578f<<R"(,"translation":)"<<len(t)
           <<R"(,"rms":)"<<std::sqrt(rms/matches.size())<<R"(,"corrected":)"<<states.size();
-    return gpu.RestoreGeometry(states);
+    // Newly visible surfaces may have no projected gradient at all. Give
+    // their stereo seeds some of the lowest-opacity slots, without enlarging
+    // the pool or skipping any scheduled density event.
+    std::vector<uint32_t> replaced;
+    if(inject) {
+        std::vector<int> fresh;
+        for(int j=0;j<int(now.size());++j) {
+            bool known=false;
+            for(auto& m:matches)known|=m.dst==j;
+            if(!known)fresh.push_back(j);
+        }
+        std::vector<std::vector<Gaussian>> sets(fresh.size());
+        TrainFor(int(fresh.size()),[&](int i,int){
+            Seed(now,xyz,fresh[i],sets[i],true,true,84000.f,true,false,false,false,true);
+        });
+        std::vector<Gaussian> candidates;
+        for(auto& group:sets)candidates.insert(candidates.end(),group.begin(),group.end());
+        const size_t quota=std::min(states.size()/3,44000*fresh.size()/now.size());
+        if(quota && !candidates.empty()) {
+            OrderByPosition(candidates,quota,true);
+            std::vector<uint32_t> ids(states.size());
+            std::iota(ids.begin(),ids.end(),0u);
+            const size_t count=std::min(candidates.size(),quota);
+            std::nth_element(ids.begin(),ids.begin()+count,ids.end(),[&](auto u,auto v) {
+                return states[u].colorAlpha[3]<states[v].colorAlpha[3];
+            });
+            replaced.assign(ids.begin(),ids.begin()+count);
+            std::sort(replaced.begin(),replaced.end());
+            for(size_t i=0;i<count;++i) {
+                const auto& g=candidates[i];
+                auto& row=states[replaced[i]];
+                row=ToGpu(g);
+                row.axes[0]=g.sigma;
+                row.axes[1]=g.sigma*.42f;
+                V axis=now[g.slot].z;
+                if(axis.z<0)axis=axis*(-1.f);
+                const float f=1.f/std::sqrt(2.f*(1.f+axis.z));
+                row.quat[0]=(1.f+axis.z)*f;
+                row.quat[1]=-axis.y*f;
+                row.quat[2]=axis.x*f;
+            }
+        }
+        report<<R"(,"injected":)"<<replaced.size();
+    }
+    return gpu.RestoreGeometry(states,replaced);
 }
