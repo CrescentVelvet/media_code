@@ -1063,7 +1063,7 @@ def _weighted_view_mean(values: torch.Tensor, weight: torch.Tensor):
 
 def geometry_loss_terms(model: nn.Module, g: Any, cameras: Any, sample: dict[str, Any],
                         coefficients: dict[str, float] | None = None,
-                        step: int | None = None) -> dict[str, Any]:
+                        step: int | None = None, *, probe_trace=None) -> dict[str, Any]:
     """计算单样本四项原始几何损失及加权总损失（B=1，depth 为归一化场景单位）。"""
     src = sample.get("source", "ue")
     if isinstance(src, (list, tuple)):
@@ -1125,6 +1125,8 @@ def geometry_loss_terms(model: nn.Module, g: Any, cameras: Any, sample: dict[str
             float(model.near_plane), float(model.far_plane),
             int(model.opacity_degree), mode="ray", return_meta=True,
         )
+        if probe_trace is not None:
+            probe_trace["render"] = state_sha256({"depth": ed, "alpha": al})
         d_gt = target_depth[0]
         v_gt = target_valid[0]
         face_gt = (target_face[0] & v_gt) if src == "ue" else torch.zeros_like(v_gt)

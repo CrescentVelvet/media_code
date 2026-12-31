@@ -1066,12 +1066,12 @@ def calibration_from_rows(rows: list[dict]) -> dict[str, Any]:
 
 def _spec_fingerprint(init_path: Path, cfg_path: Path, manifest_path: Path,
                       calibration: dict | None, schedule_steps: int, stop_steps: int,
-                      world: int, init_sha: str | None = None) -> dict:
+                      world: int, init_sha: str | None = None, *, snapshot=HERE) -> dict:
     h = {}
     for name in ("a6_step_sampler.py", "143_a4_geometry_core.py", "144_train_a4.py", "145_eval_a4.py",
                  "146_prepare_a4_data.py", "11_known_camera_two_expert.py",
-                 "12_register_known_camera_model.py"):
-        p = HERE / name
+                 "12_register_known_camera_model.py", "a4_restart.py"):
+        p = snapshot / name
         if p.is_file():
             h[name] = a4.sha256_file(p)
     h["config"] = a4.sha256_file(cfg_path)
@@ -1290,6 +1290,9 @@ def preflight_all(model, ref_a4, dataset: A4WindowDataset, cfg, base_state: dict
     flat_rows = [r for r in rows_all if r is not None]
     calibration = calibration_from_rows(flat_rows) if rank == 0 else None
     calibration = _broadcast_obj(calibration, 0)
+    if os.getenv("A4_CALIBRATION"):
+        # Formal preflight must exercise the same locked weights as training.
+        calibration = json.loads(Path(os.environ["A4_CALIBRATION"]).read_text(encoding="utf-8"))
     if rank == 0:
         a4.write_json(out / "calibration.json", calibration)
     dist.barrier()
@@ -1528,7 +1531,7 @@ def source_counts_tensor(batch: dict, device: torch.device) -> torch.Tensor:
 
 def train_one_step(model, opt, ema: dict, batch: dict, step: int, schedule_steps: int,
                    calibration: dict, cfg, world: int, capture_update: bool = False,
-                   *, probe_grads=None, backward_only=False) -> dict:
+                   *, probe_grads=None, backward_only=False, probe_trace=None) -> dict:
     t0 = time.monotonic()
     factor = a4.lr_factor(step, schedule_steps)
     lr = a4.LR_PEAK_DEFAULT * factor
@@ -1538,7 +1541,10 @@ def train_one_step(model, opt, ema: dict, batch: dict, step: int, schedule_steps
     before = {n: p.detach().clone() for n, p in a4.trainable_named_params(model).items()} if capture_update else None
     amp = _amp_enabled(cfg)
     g, cams, _ = _forward_sample(model, batch, amp=amp)
-    terms = a4.geometry_loss_terms(model, g, cams, batch, coefficients=calibration["coefficients"], step=step)
+    if probe_trace is not None:
+        probe_trace["gaussians"] = a4.state_sha256({k: getattr(g, k) for k in ("xyz", "scale", "rotation", "opacity")})
+    terms = a4.geometry_loss_terms(model, g, cams, batch, coefficients=calibration["coefficients"],
+                                   step=step, probe_trace=probe_trace)
     at = batch.get("attempts")
     if torch.is_tensor(at):
         terms["stats"]["attempts"] = int(at.reshape(-1)[0].item())
@@ -1911,8 +1917,12 @@ def run_train_loop(model, dataset: A4WindowDataset, cfg, manifest: dict, manifes
         starts = _gather_obj(_continuation_start(model, opt, ema, probe_batch))
         grads = {} if rank == 0 else None
         _seed_probe(201, rank)
+        import a4_restart as restart
+        trace = {"before": restart.rng_digest(device)}
         probe = train_one_step(model, opt, ema, probe_batch, 201, schedule_steps, calibration, cfg, world,
-                               capture_update=True, probe_grads=grads)
+                               capture_update=True, probe_grads=grads, probe_trace=trace)
+        trace["after"] = restart.rng_digest(device)
+        traces = _gather_obj(trace)
         losses = _gather_obj({"loss": probe["loss"], "raw": probe["raw"]})
         hashes = _gather_obj(_all_param_hash(model))
         ema_hashes = _gather_obj(a4.state_sha256({k: v.detach().cpu() for k, v in ema.items()}))
@@ -1920,7 +1930,7 @@ def run_train_loop(model, dataset: A4WindowDataset, cfg, manifest: dict, manifes
         if rank == 0:
             a4.atomic_save(grads, out / "continuation_gradients.pt")
             a4.write_json(out / "continuation_expectation.json", {
-                "format": "E6-2-A4-continuation-v1", "from_step": 200, "to_step": 201,
+                "format": "E6-2-A4-continuation-v2", "from_step": 200, "to_step": 201, "traces": traces,
                 "starts": starts, "losses": losses, "gradient_hash": a4.state_sha256(grads),
                 "world": world, "descriptors": descs, "lr": probe["lr"],
                 "param_hash": hashes[0] if hashes else _all_param_hash(model),
@@ -1977,7 +1987,9 @@ def _load_state_strict_original(Model, cfg, state: dict, device: torch.device) -
 
 def verify_cmd(repo: Path, init_path: Path, cfg_path: Path, manifest_path: Path,
                out: Path, step: int, schedule_steps: int, stop_steps: int,
-               calibration: dict, spec: dict, device: torch.device, rank: int, world: int) -> dict:
+               calibration: dict, spec: dict, device: torch.device, rank: int, world: int,
+               *, dest: Path | None = None) -> dict:
+    dest = dest or out
     manifest = load_manifest(manifest_path)
     cfg = load_config(cfg_path, manifest, repo)
     dataset = A4WindowDataset(manifest, cfg, repo)
@@ -2059,85 +2071,11 @@ def verify_cmd(repo: Path, init_path: Path, cfg_path: Path, manifest_path: Path,
                 fail(f"resume 与 ckpt {key} 不一致")
             del full
         report["resume_loaded"] = True
-        exp_path = out / "continuation_expectation.json"
-        if exp_path.is_file() and step < schedule_steps:
-            exp = json.loads(exp_path.read_text(encoding="utf-8"))
-            if int(exp.get("from_step", -1)) != step or int(exp.get("to_step", -1)) != step + 1:
-                fail("continuation_expectation step 不匹配")
-            if exp["world"] != world or len(exp["descriptors"]) != world:
-                fail("continuation_expectation 卡数不匹配")
-            desc = exp["descriptors"][rank]
-            ps = dataset.load_descriptor(desc, load_target_images=False, eval_mode=False)
-            pb = collate_a4(ps)
-            pb = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in pb.items()}
-            to_step = int(exp["to_step"])
-            starts = _gather_obj(_continuation_start(live, opt, ema, pb))
-            diagnostic = {"online_start": exp["starts"], "restored_start": starts,
-                          "online_losses": exp["losses"], "step": to_step}
-            diag_path = out / "continuation_diagnostics.json"
-            if rank == 0:
-                a4.write_json(diag_path, diagnostic)
-            if dist.is_initialized():
-                dist.barrier()
-            if starts != exp["starts"] or any(
-                    s["steps"] != [step] or s["step_count"] != len(ema) for s in starts):
-                fail("续跑更新前状态或输入不一致，见 continuation_diagnostics.json")
-            # Independent repeat on the same weights. It never advances AdamW or EMA.
-            repeat_grads, actual_grads = ({}, {}) if rank == 0 else (None, None)
-            _seed_probe(to_step, rank)
-            repeat = train_one_step(live, opt, ema, pb, to_step, schedule_steps, calibration, cfg, world,
-                                    probe_grads=repeat_grads, backward_only=True)
-            _seed_probe(to_step, rank)
-            pr = train_one_step(live, opt, ema, pb, to_step, schedule_steps, calibration, cfg, world,
-                                capture_update=True, probe_grads=actual_grads)
-            diagnostic["repeat_losses"] = _gather_obj({"loss": repeat["loss"], "raw": repeat["raw"]})
-            diagnostic["restored_losses"] = _gather_obj({"loss": pr["loss"], "raw": pr["raw"]})
-            ph = _all_param_hash(live)
-            eh = a4.state_sha256({k: v.detach().cpu() for k, v in ema.items()})
-            oh = _opt_state_hash(opt)
-            ph_all = _gather_obj(ph)
-            eh_all = _gather_obj(eh)
-            oh_all = _gather_obj(oh)
-            mismatch = (ph_all != exp["param_hashes_ranks"] or eh_all != exp["ema_hash_ranks"]
-                        or any(h != exp["param_hash"] for h in ph_all)
-                        or any(h != exp["opt_state_hash"] for h in oh_all) or pr["lr"] != exp["lr"])
-            fr = a4.verify_frozen_state(live, base_state, common["initial_buffers"])
-            if rank == 0:
-                online = torch.load(out / "continuation_gradients.pt", weights_only=True, map_location="cpu")
-                if a4.state_sha256(online) != exp["gradient_hash"]:
-                    fail("续跑参照梯度文件散列不匹配")
-                diagnostic.update(online_vs_restored=_grad_difference(online, actual_grads),
-                                  online_vs_repeat=_grad_difference(online, repeat_grads),
-                                  repeat_vs_restored=_grad_difference(repeat_grads, actual_grads),
-                                  params=ph_all, ema=eh_all, adam=oh_all, frozen=fr)
-                a4.write_json(diag_path, diagnostic)
-                if mismatch:
-                    # Preserve the failed verdict. Only use the reloaded object
-                    # for this final control, never for a passing report or save.
-                    load_resume(out, live, ema, opt, spec, device)
-                    replay = _replay_adam(live, opt, ema, online, exp["lr"])
-                    diagnostic["fixed_gradient_replay"] = replay
-                    diagnostic["fixed_gradient_matches_online"] = replay == {
-                        "param": exp["param_hash"], "ema": exp["ema_hash_ranks"][0], "adam": exp["opt_state_hash"]}
-                    a4.write_json(diag_path, diagnostic)
-                del online, repeat_grads, actual_grads
-            if dist.is_initialized():
-                dist.barrier()
-            if not fr["ok"] or fr["frozen_param_sha256"] != report["raw_a4_frozen"]["frozen_param_sha256"]:
-                fail(f"续跑后冻结验收失败: {fr['mismatches'][:2]}")
-            if any(h != ph_all[0] for h in ph_all) or any(h != eh_all[0] for h in eh_all):
-                fail("续跑后多卡权重/EMA 不一致")
-            if mismatch:
-                fail(f"200→201 续跑不一致: param={ph} exp={exp['param_hash']} ema={eh} exp={exp['ema_hash_ranks'][rank]} "
-                     f"opt={oh} exp={exp['opt_state_hash']} lr={pr['lr']} exp={exp['lr']}")
-            report["continuation_200_to_201"] = {
-                "ok": True, "from_step": step, "to_step": to_step, "lr": pr["lr"],
-                "param_hash": ph, "ema_hash": eh, "opt_state_hash": oh,
-                "frozen_param_sha256": fr["frozen_param_sha256"],
-                "group_grad_norms": pr["synced_group_grad_norms"], "update": pr.get("update"),
-            }
-        else:
-            report["continuation_200_to_201"] = {"ok": None, "reason": "no expectation or step==schedule"}
+        if step == stop_steps == 200:
+            import a4_restart as restart
+            report["continuation_200_to_201"] = restart.verify_201(
+                sys.modules[__name__], out, dest, live, opt, ema, spec, dataset, cfg, calibration, base_state,
+                common["initial_buffers"], report["raw_a4_frozen"]["frozen_param_sha256"], device, rank, world)
     else:
         report["resume_loaded"] = False
     if step == stop_steps == 200 and not report.get("continuation_200_to_201", {}).get("ok"):
@@ -2146,7 +2084,7 @@ def verify_cmd(repo: Path, init_path: Path, cfg_path: Path, manifest_path: Path,
         dist.barrier()
     # rank0 写 report；所有 rank 必须完成同一检查。
     if rank == 0:
-        a4.write_json(out / "reload_report.json", report)
+        a4.write_json(dest / "reload_report.json", report)
         lines = [
             "# E6-2-A4 独立重载/恢复验收", "",
             f"- 步数：{step}；world={world}",
@@ -2158,9 +2096,9 @@ def verify_cmd(repo: Path, init_path: Path, cfg_path: Path, manifest_path: Path,
         ]
         if "continuation_200_to_201" in report:
             e = report["continuation_200_to_201"]
-            lines.append(f"- 200→201 续跑对拍：{e}")
-        (out / "reload_report.md").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
-        log(f"✅ 独立重载验收通过 step={step} report={out / 'reload_report.json'}")
+            lines.append(f"- 200→201 分层验收 {e.get('ok')}，详见 restart_201.json")
+        (dest / "reload_report.md").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+        log(f"✅ 独立重载验收通过 step={step} report={dest / 'reload_report.json'}")
     return report
 
 
@@ -2286,12 +2224,22 @@ def main() -> int:
     calibration["_sha256"] = a4.sha256_file(cal_path)
     if not (out / "reference_common.pt").is_file():
         fail("缺 preflight reference_common.pt；不能跳过单批次预检直接训练")
+    dest, snapshot = out, HERE
+    if os.getenv("E6_2_A4_MODE") == "recheck":
+        import a4_restart as restart
+        if a.mode != "verify" or stop_steps != 200 or schedule_steps != 60000:
+            fail("旧档只允许复验 200→201")
+        dest = Path(os.environ["A4_RECHECK_OUT"]).resolve(strict=True)
+        if out == dest or out in dest.parents:
+            fail("复验须写入独立目录")
+        snapshot = out / "snapshot"
+        restart.check_source(out)
     spec = _spec_fingerprint(init_path, cfg_path, manifest_path, calibration,
-                             schedule_steps, stop_steps, world, init_sha)
+                             schedule_steps, stop_steps, world, init_sha, snapshot=snapshot)
     if a.mode == "verify":
         vstep = int(a.step if a.step is not None else os.getenv("A4_VERIFY_STEP", str(stop_steps)))
         verify_cmd(repo, init_path, cfg_path, manifest_path, out, vstep, schedule_steps, stop_steps,
-                   calibration, spec, device, rank, world)
+                   calibration, spec, device, rank, world, dest=dest)
         dist.barrier()
         return 0
     model, _rows = a4.build_model_from_state(Model, cfg, base_state, device)

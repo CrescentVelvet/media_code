@@ -24,6 +24,7 @@ def load(name, path):
 
 a4 = load("_a4_core", HERE / "143_a4_geometry_core.py")
 m144 = load("_a4_144", HERE / "144_train_a4.py")
+restart = load("_a4_restart", HERE / "a4_restart.py")
 probe201 = load("_a4_144b", HERE / "144b_probe_a4_201.py")
 kernels = load("_a4_144c", HERE / "144c_probe_a4_kernels.py")
 m146 = load("_a4_146", HERE / "146_prepare_a4_data.py")
@@ -182,26 +183,39 @@ def check_continuation(root, model, cfg, batch):
     live = fresh()
     step(live, 1)
     net, opt, ema = live
-    m144.save_checkpoint(root, 1, base, net, ema, opt, {}, {}, {}, {}, {})
+    spec = {"schedule_steps": 60000}
+    m144.save_checkpoint(root, 1, base, net, ema, opt, spec, {}, {}, {}, {})
     start = m144._continuation_start(*live, batch)
     assert start["steps"] == [1] and start["step_count"] == len(ema)
     online, replica, control = {}, {}, {}
-    step(live, 2, probe_grads=online)
+    trace = {}
+    step(live, 2, probe_grads=online, probe_trace=trace)
     restored = fresh()
-    loaded, _ = m144.load_resume(root, restored[0], restored[2], restored[1], {}, device)
+    loaded, _ = m144.load_resume(root, restored[0], restored[2], restored[1], spec, device)
     assert loaded == 1 and start == m144._continuation_start(*restored, batch)
-    step(restored, 2, probe_grads=control, backward_only=True)
+    trace2 = {}
+    step(restored, 2, probe_grads=control, backward_only=True, probe_trace=trace2)
+    assert trace == trace2 and "gaussians" in trace
     assert start == m144._continuation_start(*restored, batch)
     step(restored, 2, probe_grads=replica)
     assert m144._continuation_start(*live, batch) == m144._continuation_start(*restored, batch)
     assert m144._grad_difference(online, replica)["changed"] == 0
     assert m144._grad_difference(control, replica)["max_abs"] == 0
-    m144.load_resume(root, restored[0], restored[2], restored[1], {}, device)
+    restart.check_noise(restart.gradient_stats(online, replica, control), False)
+    def oracle(grad):
+        return restart.expected_update(m144, root, spec, net, grad, 2, opt.param_groups[0]["lr"])
+
+    original = oracle(online)
+    assert original == dict(parameters=m144._all_param_hash(net), ema=core.state_sha256(ema),
+                            adam=m144._opt_state_hash(opt))
+    assert oracle(replica) == original
+    m144.load_resume(root, restored[0], restored[2], restored[1], spec, device)
     replay = m144._replay_adam(*restored, online, opt.param_groups[0]["lr"])
     assert replay == {"param": m144._all_param_hash(net), "ema": core.state_sha256(ema),
                       "adam": m144._opt_state_hash(opt)}
     name = next(iter(replica))
     replica[name].view(-1)[0] += 1
+    assert oracle(replica)["adam"] != original["adam"] and oracle(online) == original
     diff = m144._grad_difference(online, replica)
     assert diff["changed"] == 1 and diff["worst"] == name
     before = m144._continuation_start(*live, batch)
