@@ -2481,6 +2481,12 @@ void Execute(void *,void *ptr) {
     if(tileCut && (!tuneVk || !light || !atomVk || !occVk || !duoVk || waveUntil>=336u))
         return fail("GPU03 needs Studio TUNE LIGHT ATOM and 336 DUO");
     const bool hiBack=j.name.find("_GPU06")!=std::string::npos;
+    IgsVkTrainer::AdamLog adamLog;
+    const bool adamReplay=j.name.find("_ADPLAY")!=std::string::npos;
+    if(adamReplay) {
+        const unsigned pct[]={24,43,52,68,87};
+        for(int i=0;i<5;++i)adamLog.targets[i]=pairSteps*pct[i]/100;
+    }
     IgsVkTrainer::ReplayLog replayLog;
     const bool replay=j.name.find("_RPLAY")!=std::string::npos;
     const bool replay168=j.name.find("_RPLAY168")!=std::string::npos;
@@ -2565,6 +2571,9 @@ void Execute(void *,void *ptr) {
     const bool opTimes=j.name.find("_OPTIMES")!=std::string::npos;
     if(opTimes && (traceVk || replay || !vkShape || !dualGpu || timed || externalMoments))
         return fail("OPTIMES requires fixed dual GPU training without TRACE or replay");
+    if(adamReplay && (!dualGpu || !compactPair || !shPlanes || !maskLast || !midAll || largePool ||
+                      pairSteps!=900 || replay || opTimes || traceVk || timed || externalMoments))
+        return fail("ADPLAY requires fixed balanced 900 without other instrumentation");
     if(replay84 && midVariant!=IgsVkTrainer::MidVectorFold)
         return fail("RPLAY84 needs balanced GPU30 and GPU34");
     if(replay && (hiVariant!=((replay168 || replay84)?24u:5u) || hiReduce || tileCut!=128u || traceVk ||
@@ -2694,7 +2703,7 @@ void Execute(void *,void *ptr) {
     if (!forceCpu) {
         const double tv0=MonoNowMs();
 #ifndef IGS_STANDALONE
-        if(j.name.find("_PRIME")!=std::string::npos && imQuality && dualGpu && !largePool) {
+        if(!adamReplay && j.name.find("_PRIME")!=std::string::npos && imQuality && dualGpu && !largePool) {
             std::lock_guard<std::mutex> lock(warmMutex);
             if(warmDevice) {
                 vkTrainer=std::move(warmDevice);
@@ -2735,6 +2744,7 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetHighBackward(hiVariant);
         vkTrainer->SetMidBackward(midVariant);
         vkTrainer->SetLowBackward(lowVariant);
+        vkTrainer->SetAdamReplay(adamReplay?&adamLog:nullptr);
         vkTrainer->SetReplay(replay?&replayLog:nullptr);
         vkTrainer->SetHighSort(sortVariant,midBins || midAll);
         vkTrainer->SetMaskLast(maskLast);
@@ -3440,6 +3450,7 @@ void Execute(void *,void *ptr) {
      <<",\"gpuHighBackward\":"<<hiVariant;
     backwardStats.Write(r);
     replayLog.Write(r);
+    adamLog.Write(r);
     r
      <<",\"gpuHighSort\":"<<sortVariant<<",\"gpuMidBins\":"<<int(midBins)<<",\"gpuMaskLast\":"<<int(maskLast)<<",\"gpuMidAll\":"<<int(midAll)
      <<",\"gpuHighSlots\":"<<hiSlots

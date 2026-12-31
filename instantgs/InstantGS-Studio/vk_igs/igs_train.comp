@@ -1,4 +1,7 @@
 #version 450
+#ifdef K_GRAD_B
+#define K_COMPACT_B
+#endif
 #ifdef K_MASK_LAST
 #define K_FORWARD_LIGHT
 #endif
@@ -2645,6 +2648,21 @@ void adam() {
 }
 #endif
 void apply_adam(uint i,PParamGpu pp,float decay) {
+#ifdef K_GRAD_B
+    // Diagnostic sink. Preserve the merged FP32 gradient and both colour
+    // derivatives so the optimizer cannot elide the higher-band inputs.
+    uint b=bank_at(i);
+    bank[b]=floatBitsToUint(pp.dp);
+    bank[b+32u]=floatBitsToUint(pp.dcolor);
+    bank[b+64u]=floatBitsToUint(pp.misc);
+    bank[b+96u]=floatBitsToUint(pp.dsh[0]);
+    bank[b+128u]=floatBitsToUint(pp.dsh[1]);
+    bank[b+160u]=floatBitsToUint(pp.dsh[2]);
+    bank[b+192u]=floatBitsToUint(pp.gradDir);
+    bank[b+224u]=floatBitsToUint(vec4(dcA,0));
+    bank[b+256u]=floatBitsToUint(vec4(dcB,0));
+    return;
+#endif
     GaussGpu g=load_gauss(i);
     // Four padding lanes store the tail average of activated axes and alpha.
     // Only updated splats advance the moving average. A zero opacity in the

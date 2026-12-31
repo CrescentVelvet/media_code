@@ -203,6 +203,23 @@ public:
     void SetHighSlots(uint32_t n) { high_slots_=std::min(n,8u); }
     void SetMaskLast(bool on) { mask_last_=on; }
     void SetHighSort(uint32_t mode,bool mid=false) { high_sort_=mode; mid_bins_=mid; }
+    struct AdamLog {
+        unsigned targets[5]{}, next=0;
+        struct Sample { uint32_t token,side,a,b,count,terms,round; const char* kernel; double ms; };
+        std::vector<Sample> samples;
+        template<class Stream> void Write(Stream& out) const {
+            if(samples.empty())return;
+            out<<",\"adamReplay\":[";
+            for(const auto& v:samples) {
+                if(&v!=&samples.front())out<<",";
+                out<<"{\"step\":"<<v.token<<",\"side\":"<<v.side<<",\"a\":"<<v.a<<",\"b\":"<<v.b
+                   <<",\"live\":"<<v.count<<",\"terms\":"<<v.terms<<",\"round\":"<<v.round
+                   <<",\"kernel\":\""<<v.kernel<<"\",\"ms\":"<<v.ms<<"}";
+            }
+            out<<"],\"adamVerified\":"<<next;
+        }
+    };
+    void SetAdamReplay(AdamLog* log) { adam_log_=log; }
     struct ReplayLog {
         struct Sample {
             uint32_t step, a, b, jobsA, jobsB, repeat;
@@ -672,6 +689,7 @@ public:
         if (device_ != VK_NULL_HANDLE) vkDeviceWaitIdle(device_);
         for (Buf& b : bufs_) DestroyBuffer(b);
         for (Buf& b : second_) DestroyBuffer(b);
+        DestroyBuffer(frozen_);
         if (device_ != VK_NULL_HANDLE) {
             for (VkPipeline& p : pipes_) {
                 if (p != VK_NULL_HANDLE) { vkDestroyPipeline(device_, p, nullptr); p = VK_NULL_HANDLE; }
@@ -867,6 +885,12 @@ public:
         const uint32_t n_gauss = resume ? resident_count_ : static_cast<uint32_t>(gauss.size());
         resident_count_=0;
         const uint32_t groups_g = (n_gauss + 63u) / 64u;
+        bool captureAdam=false;
+        Push savedA{},savedB{};
+        if(adam_log_ && (!TimestampSupported() || !compact_pair_ || !dual_ || profile_ ||
+                         replay_ || op_times_ || !EnsureBuffer(frozen_,StateBytes(),true,err))) {
+            err="Adam replay needs a dedicated paired trainer with timestamps"; return false;
+        }
 
         const double t0 = NowMs();
         if (!resume && n_gauss) UploadGauss(gauss);
@@ -1046,6 +1070,11 @@ public:
                 }
                 if(higher_ && merge) pc.options=viewSH;
                 if(merge && step.refineColor) pc.options|=0x80000000u;
+                if(adam_log_ && dual && &step==&steps.back() && adam_log_->next<5 &&
+                   step.token>=adam_log_->targets[adam_log_->next]) {
+                    if(!merge)savedA=pc;
+                    else {savedB=pc;captureAdam=true;AdamCopy(true);}
+                }
                 if(sh_planes_ && merge && step.high && HigherTerms(step.token)==12u)
                     Dispatch(P_PLANES_B,groups_g,1u,1u,pc);
                 else if(four_slots_ && step.high && HigherTerms(step.token)==12u)
@@ -1138,6 +1167,7 @@ public:
                 for(unsigned k=25;k<=31;++k) meta[OverflowIndex()+k]+=m[k];
             }
         }
+        if(captureAdam && !overflow && !ReplayAdam(steps.back(),savedA,savedB,err))return false;
         if(replay_ && !overflow && paired(steps.back()) && replay_->Capture(steps.back()) &&
            !ReplayBackward(steps.back(),err))return false;
         if(stats && steps.back().high && !overflow) {
@@ -1289,7 +1319,7 @@ private:
         P_SH_PROJECT, P_SH_ADAM, P_SH_APPLY, P_WAVE, P_LANE, P_ADD, P_POOL, P_LIGHT,
         P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_QUALITY, P_GUARD, P_COMPACT_A, P_COMPACT_B, P_HI, P_HIDOT, P_RESID, P_XOR9, P_VEC2, P_HIT2, P_GATHER, P_IDS, P_SINGLE, P_X3, P_PRESS, P_STRIDE, P_SCATTER, P_MIXED, P_AHEAD, P_TAIL, P_QUADS, P_ROTATE, P_INDEXED, P_SELECT, P_MIRROR, P_NEIGHBOR, P_LINEAR, P_FOLD, P_ROW_MIRROR, P_ROW_FOLD, P_HIRED_A, P_HIRED_B, P_FOUR_A, P_FOUR_B, P_MID, P_PLANES_B,
         P_REPLAY_RESET, P_REPLAY_MASK, P_REPLAY_READ, P_REPLAY_MATH, P_REPLAY_SUM, P_REPLAY_STORE,
-        P_REPLAY168_MASK, P_REPLAY168_READ, P_REPLAY168_MATH, P_REPLAY168_SUM, P_REPLAY168_STORE, P_MASK_LAST, P_COUNT
+        P_REPLAY168_MASK, P_REPLAY168_READ, P_REPLAY168_MATH, P_REPLAY168_SUM, P_REPLAY168_STORE, P_MASK_LAST, P_GRAD_B, P_COUNT
     };
     // Mirrors hitStart(), kLast and the 64-entry checkpoint list. Positions
     // beyond last are undefined (forward stops writing at early termination).
@@ -1529,6 +1559,7 @@ private:
     }
     ReplayLog* replay_=nullptr;
 #include "igs_replay.inl"
+#include "igs_adam_replay.inl"
 
     ScaleBackward mid_back_=MidRow, low_back_=MidRow;
     static PipelineSlot ScaleKernel(ScaleBackward mode) {
@@ -1546,6 +1577,7 @@ private:
         if(i>=P_REPLAY_MASK && i<=P_REPLAY_STORE)return replay_ && replay_->side==336;
         if(i>=P_REPLAY168_MASK && i<=P_REPLAY168_STORE)return replay_ && replay_->side!=336;
         if(replay_ && replay_->side==336 && i>=P_ROTATE && i<=P_FOLD)return true;
+        if(i==P_GRAD_B)return adam_log_!=nullptr;
         if(i==P_MASK_LAST)return mask_last_;
         if(i==P_MID)return high_sort_==3u;
         if(i==P_PLANES_B)return sh_planes_;
@@ -1770,6 +1802,7 @@ private:
             { vk::kSpv_igs_train_replay168_sum, vk::kSpv_igs_train_replay168_sum_Bytes, "replay168_sum" },
             { vk::kSpv_igs_train_replay168_store, vk::kSpv_igs_train_replay168_store_Bytes, "replay168_store" },
             { vk::kSpv_igs_train_mask_last, vk::kSpv_igs_train_mask_last_Bytes, "mask_last" },
+            { vk::kSpv_igs_train_grad_b, vk::kSpv_igs_train_grad_b_Bytes, "grad_b" },
         };
         // Prepared-set equality also checks P_MIXED and P_QUADS, so a switch
         // of job format forces the matching producer pipelines to be rebuilt.
@@ -1942,6 +1975,8 @@ private:
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bci.size = req_size;
         bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        if(adam_log_ && (&b==&bufs_[B_GAUSS] || &b==&bufs_[B_TILE_GRAD] || &b==&frozen_))
+            bci.usage|=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         if (&b==&bufs_[B_TILE_META] || &b==&second_[B_TILE_META]) bci.usage|=VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
         bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         if (vkCreateBuffer(device_, &bci, nullptr, &b.buf) != VK_SUCCESS) {
