@@ -2312,6 +2312,10 @@ void Execute(void *,void *ptr) {
     const bool keyframes=j.name.find("_KF2")!=std::string::npos;
     const auto trainIds=TrainingViews(views,keyframes);
     const int trainN=int(trainIds.size());
+    const bool allHigh=j.name.find("_ALLHD")!=std::string::npos;
+    if(allHigh && !keyframes)return fail("ALLHD needs KF2");
+    const auto fullIds=allHigh?TrainingViews(views,false):trainIds;
+    const int fullN=int(fullIds.size());
     const int requestedPairs=ParsePairSteps(j.name);
     const bool autoPairs=j.name.find("_AUTOPAIR")!=std::string::npos;
     if(autoPairs && (!keyframes || !late || requestedPairs!=900 || n!=40))
@@ -2395,12 +2399,18 @@ void Execute(void *,void *ptr) {
     {
         auto sequence=trainIds;
         std::mt19937 rng(9050);
-        int cursor=trainN;
+        int pool=trainN, cursor=pool;
         for (int step=0; step<pairSteps; step+=solo?2:1) {
-            if (cursor+2>trainN) {
+            // Restore close-by observations in the high-resolution phase:
+            // a small camera angle does not rule out parallax at boundaries.
+            if(allHigh && step==lowSteps) {
+                sequence=fullIds;
+                pool=cursor=fullN;
+            }
+            if (cursor+2>pool) {
                 // In an odd-length sweep, pair the last camera with a different
                 // camera from the next sweep instead of silently dropping it.
-                if(keyframes && cursor<trainN) {
+                if(keyframes && cursor<pool) {
                     const int last=sequence[cursor];
                     std::shuffle(sequence.begin(),sequence.end(),rng);
                     if(sequence[0]==last)std::swap(sequence[0],sequence[1]);
@@ -2467,11 +2477,11 @@ void Execute(void *,void *ptr) {
     std::vector<double> prevDb, tailGains;
     auto checkTail=[&](int sn) {
         return autoPairs && trainEnd==pairSteps && sn>lowSteps &&
-            (sn-lowSteps)%trainN==0 && sn+trainN<pairSteps;
+            (sn-lowSteps)%fullN==0 && sn+fullN<pairSteps;
     };
     auto adaptTail=[&](int sn) {
         std::vector<double> db, diff;
-        for(int id:trainIds) {
+        for(int id:fullIds) {
             const auto& v=progress.level[id];
             if(v.visits<1)return;
             if(!prevDb.empty())diff.push_back(v.db-prevDb[db.size()]);
@@ -2487,9 +2497,9 @@ void Execute(void *,void *ptr) {
         // Never skip an intermediate density event. Protect all final scores
         // even for odd sets whose last pair crosses a shuffle boundary.
         std::vector<int> last(n,-1);
-        for(int k=sn;k<sn+trainN;k++)last[plan[k].ia]=last[plan[k].ib]=k;
-        for(int id:trainIds)if(last[id]<sn || lastVisit[id]<sn)return;
-        trainEnd=sn+trainN;
+        for(int k=sn;k<sn+fullN;k++)last[plan[k].ia]=last[plan[k].ib]=k;
+        for(int id:fullIds)if(last[id]<sn || lastVisit[id]<sn)return;
+        trainEnd=sn+fullN;
         lastVisit.swap(last);
     };
     auto densifyAt=[&](int stepNo) {
@@ -2974,8 +2984,8 @@ void Execute(void *,void *ptr) {
                 d.solo=solo;
                 d.decay=decayAt(k);
                 if(trainEnd<pairSteps) {
-                    const int start=trainEnd-trainN;
-                    const float u=float(k+1-start)/trainN;
+                    const int start=trainEnd-fullN;
+                    const float u=float(k+1-start)/fullN;
                     d.decay=(1.f-u)*decayAt(start-1)+u*decayAt(pairSteps-1);
                 }
                 seg.push_back(d);
@@ -3567,7 +3577,7 @@ void Execute(void *,void *ptr) {
      <<",\"imDepthViews\":"<<depthViews<<",\"imDepthCells\":"<<depthCells
      <<",\"imGuardPasses\":"<<guardPasses<<",\"imAttenuated\":"<<attenuated
      <<",\"imAxisPixels\":"<<axisPixels<<",\"imAxesClamped\":"<<axesClamped
-     <<SampleReport(trainIds)
+     <<",\"fullTrainViews\":"<<fullN<<SampleReport(trainIds)
      <<",\"imScored\":"<<imScored
      <<",\"imPsnr\":"<<(imScored?std::to_string(imPsnr/imScored):"null")
      <<",\"imSsim\":"<<(imScored?std::to_string(imSsim/imScored):"null")

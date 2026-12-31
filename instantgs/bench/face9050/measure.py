@@ -91,9 +91,9 @@ def main():
                 if timed and (t['requestedSteps'] != 480 or t['steps'] > 480 or t['stopMs'] != 8800):
                     raise ValueError('Unexpected time budget')
                 adaptive = args.adaptive_pairs and '_AUTOPAIR' in r['recipe']
-                if adaptive and not (t['requestedSteps'] == 900 and t['trainViews'] == t['imScored']
+                if adaptive and not (t['requestedSteps'] == 900 and t.get('fullTrainViews', t['trainViews']) == t['imScored']
                         and 30 <= t['trainViews'] <= 40 and t['plannedSteps'] <= 900
-                        and t['lowSteps']+t['trainViews'] <= t['steps'] <= t['plannedSteps']
+                        and t['lowSteps']+t['imScored'] <= t['steps'] <= t['plannedSteps']
                         and t['earlyStop'] == (t['steps'] < 900)):
                     raise ValueError(f'Unexpected KF2 schedule: {folder}')
                 if adaptive:
