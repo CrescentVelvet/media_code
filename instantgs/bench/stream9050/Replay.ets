@@ -64,6 +64,7 @@ export async function playCapture(store: StudioStore, item: StudioItem, spec: st
   else { onlineItem = store.create(true) }
   const raw = recipe(2, 580).split('_IM01')[0]
   onlineSpec = raw.replace('QP900', 'QP' + spec.split('_')[0].substring(1)) + spec.substring(spec.indexOf('_'))
+  if (spec.includes('_QUICKLIVE')) { onlineSpec = onlineSpec.replace('_GROW', '') }
   if (controller) { controller.schedule = onlineSpec }
   const planned = [12, 24, 32]
   let worker: Promise<void> | undefined = undefined

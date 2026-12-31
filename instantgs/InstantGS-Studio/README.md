@@ -54,4 +54,6 @@ $env:PATH = "$(Split-Path -Parent $glslang);$env:PATH"
 
 ## 真机口径
 
-应用标识为 `com.example.myapplication`，与空白模板同名。安装前要确认签名和本地素材备份。查看首页「InstantGS · 本机重建」，从测试素材选择同一条记录。三档最多选 40 个相机。快速档以时间预算控制步数，均衡档 900 步，精细档 1600 步且最多 16 万点。选中精细后可关闭「自适应训练」，改为均匀轮训与固定 320 步高清。看 `record.json` 的 `firstFrameMs`、`recipe` 和 `training.json` 的实际步数。要求 `vkTrainComplete=true`、`vkSteps=steps`、`vkTrainFallback=false`、`vkTrainOverflow=0`。比较单个优化时固定步数、素材、相机与渲染条件。
+应用标识为 `com.example.myapplication`，与空白模板同名。安装前要确认签名和本地素材备份。查看首页「InstantGS · 本机重建」，从测试素材选择同一条记录。三档最多选 40 个相机。快速档以时间预算控制步数，均衡档 900 步，精细档 1600 步且最多 16 万点。选中精细后可关闭「自适应训练」，改为均匀轮训与固定 320 步高清。拍摄页另有可选的「边拍边算 · 试验」，拍满 40 帧且位姿可用时自动完成快速 240 步或均衡 600 步。录制前还可打开「边看边优化 · 80 步」。快速在第 20 / 40 / 80 步更新，均衡在第 80 步更新。转动暂停新提交，离开查看页停止续训。原始模型保留，重开显示最后保存的版本。见[速度与画质实测](../APP_CHANGES_k9050.md#k9050-38)。
+
+看 `record.json` 的 `firstFrameMs`、`recipe` 和 `training.json` 的首版实际步数。续训另看 `record.json` 的 `refined` 与 `refinedSplats`。要求 `vkTrainComplete=true`、`vkSteps=steps`、`vkTrainFallback=false`、`vkTrainOverflow=0`。比较单个优化时固定步数、素材、相机与渲染条件。

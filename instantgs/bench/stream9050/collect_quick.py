@@ -1,0 +1,145 @@
+"""Validate quick capture and idle refinement recordings. No device side effects."""
+import argparse
+from collections import Counter
+import hashlib
+from pathlib import Path
+from statistics import mean
+
+from collect_stream import check_dump, read, save
+from plan_trials import CASES, OPTIONS
+
+LIVE = '_ONLINE_REBASE_INJECT_VISIT25_MARK_ASYNCSEED_HEAD10_LAST40_SESSION_CLEANBG_GPU80'
+QUICK = LIVE + '_QUICKLIVE_RESV20'
+MID = LIVE + '_DEBT14_COVER17_FASTSTOP_MOTION'
+OFF = '_MARK_QUICKLIVE_CLEANBG_FASTSTOP'
+TRIALS = {
+    'A': QUICK[:-2] + '01',
+    'B': QUICK[:-2] + '12',
+    'C': QUICK[:-2] + '24',
+    'E': QUICK,
+    'F': QUICK.replace('VISIT25', 'VISIT40').replace('LAST40', 'LAST50'),
+    'G': QUICK.replace('VISIT25', 'VISIT12').replace('LAST40', 'LAST50'),
+    'O': OFF,
+    'P': OFF + '_SIGHT_MOTION',
+    'Q': QUICK + '_FASTSTOP_SIGHT_MOTION_VIEWMORE',
+    'U': QUICK + '_FASTSTOP_MOTION',
+    'T': QUICK + '_FASTSTOP_MOTION_VIEWMORE',
+    'V': MID + '_VIEWMORE',
+    'W': MID,
+}
+# X is only the manually unblocked diagnostic from 004.
+TRIALS['X'] = TRIALS['T']
+TRIALS['N'] = TRIALS['T'] + '_SOFT'
+TRIALS['J'] = TRIALS['V'] + '_SOFT'
+TRIALS['Y'] = TRIALS['J'] + '_ONLY80'
+
+
+def spec(tag, case):
+    steps = 600 if tag in ('V', 'W', 'J', 'Y') else 240
+    return f'Q{steps}{OPTIONS}{TRIALS[tag]}_DUMP_INPUT_CASE{case}'
+
+
+def quality(folder, ply, frames, points, tag, views):
+    scores = read(folder / 'scores.json')
+    rows = read(folder / 'regions.json')
+    assert [r['frame'] for r in rows] == frames and scores['hold'] == list(range(40, 45))
+    assert hashlib.sha256(ply.read_bytes()).hexdigest() == scores['sha256']
+    assert scores['points'] == points and points > 0
+    agg = {key: round(mean(row[key] for row in rows), 6) for key in ('full', 'face')}
+    assert abs(agg['full'] - scores['heldPsnr']) < 1e-5
+    for r in rows:
+        views.append(dict(**tag, frame=r['frame'], full=round(r['full'], 6), face=round(r['face'], 6)))
+    return dict(**agg, lastTwo=round(mean(r['face'] for r in rows[-2:]), 6),
+                points=points, sha256=scores['sha256'])
+
+
+def collect(root, partial=False):
+    if not __debug__:
+        raise RuntimeError("Run without -O to validate results")
+    runs, views, drags, levels, ids = [], [], [], [], set()
+    for case in CASES:
+        ref = (root / case / 'input.bin').read_bytes()
+        split = read(root / case / 'split.json')
+        frames = [h['index'] for h in split['hold']]
+        assert len(frames) == 5 and len(split['train']) == 40
+        assert len(set(frames + [s['index'] for s in split['train']])) == 45
+        for tag, flags in TRIALS.items():
+            f = root / case / tag
+            if (tag == 'X' and case != '004') or (partial and not (f / 'scores.json').exists()):
+                continue
+            print(case, tag, flush=True)
+            a, t, front, c = [read(f / (name + '.json')) for name in ('record', 'training', 'front', 'capture')]
+            drift = check_dump(str(f), ref, (f / 'input.bin').read_bytes())
+            assert a['id'] == (f / 'ok').read_text().strip() and a['id'] not in ids
+            ids.add(a['id'])
+            recipe = spec(tag, case)
+            n = t['steps']
+            assert a['recipe'].startswith(f'QP{n}_') and a['recipe'].endswith(recipe[4:])
+            assert ('_GROW' in a['recipe']) == (n == 600) and '_LIMIT' not in a['recipe']
+            assert a['source'] == split['clip'] and a['cameras'] == front['numStreamFrames'] == 40
+            assert front['igsFrames'] == t['trainIds'] == list(range(40)) and t['imScored'] == 40
+            assert not t['earlyStop'] and t['vkTrainComplete'] and not t['vkTrainFallback'] and not t['vkTrainOverflow']
+            assert t['pairViews'] and t['viewPasses'] == 2*n and t['shDegree'] == a['sh'] == 3
+            assert t['vkSteps'] == t['plannedSteps'] == t['requestedSteps'] == n == int(recipe[1:4])
+            assert t['densityControl'] and t['gpuDensity'] and t['initialGaussians'] == 44000
+            assert t['liveLimit'] == (64000 if n == 240 else 120000)
+            assert t['densifyEvents'] == (18 if n == 240 else 17) and t['pruneEvents'] == 4
+            assert t['gpuEvents'] == len(t['vkGrowth']) == 26 and t['vkGrowth'][-1]['step'] == n
+            assert [(p['side'], p['steps']) for p in t['vkPhases']] == [(84,n//2),(168,3*n//10),(336,n//5)]
+            assert len(c['writes']) == len(c['arrivals']) == 40
+            early = t.get('earlyTicks') or []
+            if '_ONLINE' in flags:
+                assert len(early) == t['beforeFinal'] == t['stream'][-1]['at'] <= t['lowSteps']
+                assert [(e['from'], e['to']) for e in t['stream']] == [(10,24),(24,32),(32,40)]
+                assert all(e['common'] == e['from'] and e['corrected'] and e['injected'] for e in t['stream'])
+                assert len(t['visitPairs']) == 2*n and min(t['visitCounts']) > 0
+                assert Counter(t['visitPairs']) == Counter(dict(enumerate(t['visitCounts'])))
+            assert len(c['after']) == len(c['before']) == (4 if '_SIGHT' in flags else 0)
+            counters = [b-a for a,b in zip(c['before'],c['after'])]
+            fps = round(counters[0]*1000/(c['finish']-c['start']), 3) if counters else ''
+            key = dict(case=case, run=tag)
+            base = quality(f, f/'scene.ply', frames, t['numSplats'], dict(**key, extra=0), views)
+            runs.append(dict(**key, steps=n, captureMs=c['stop']-c['start'], firstMs=a['firstFrameMs']+a['reviewMs'],
+                             beforeFinal=len(early), byStop=sum(x <= c['stop'] for x in early), fps=fps,
+                             **dict(zip(('rendered','over50','over67','over100'), counters or ['']*4)),
+                             gpuMs=t['vkTrainSegGpuMs'], **base, **drift))
+            if '_MOTION' not in flags:
+                continue
+            jobs = []
+            if '_VIEWMORE' in flags:
+                start, jobs, marks = read(f/'refine.json')
+                assert [v[2] for v in jobs] == list(range(1,81)) and [m[0] for m in marks] == ([80] if tag == 'Y' else [20,40,80])
+                assert all(x[1] <= y[0] for x,y in zip(jobs, jobs[1:]))
+                for i in range(0,80,20):
+                    assert sorted(v for j in jobs[i:i+20] for v in j[3:5]) == list(range(40))
+                for k, count, gpu, swap, degree, yaw, pitch, y, p, load, generation in marks:
+                    assert degree == 3 and jobs[k-1][1] <= swap and generation > 1
+                    assert (yaw, pitch) == (y, p), (key, k, 'camera changed')
+                    cur = quality(f/f'step{k}', f/f'refine{k}.ply', frames, count, dict(**key, extra=k), views)
+                    levels.append(dict(**key, extra=k, afterFirstMs=swap-c['stop']-runs[-1]['firstMs'],
+                                       afterStartMs=swap-start, workMs=sum(j[1]-j[0] for j in jobs[:k]),
+                                       gpuMs=gpu, loadMs=load, degree=degree, yawChange=y-yaw, pitchChange=p-pitch,
+                                       deltaFull=round(cur['full']-base['full'],6),
+                                       deltaFace=round(cur['face']-base['face'],6), **cur))
+                updated = read(f/'updated.json')
+                assert updated['refined'] == 80 and updated['refinedSplats'] == marks[-1][1]
+            motion = read(f/'motion.json')
+            assert len(motion) == 2
+            for i,(start,end,inputs,swaps,s50,s67,s100,sh) in enumerate(motion):
+                assert swaps and sh == 3 and end > start and s50 >= s67 >= s100
+                assert not any(start < j[0] < end for j in jobs), (key, i, 'submitted during motion')
+                drags.append(dict(**key, drag=i+1, ms=end-start, inputs=inputs, swaps=swaps,
+                                  fps=round(1000*swaps/(end-start),3), over50=s50, over67=s67, over100=s100,
+                                  submitted=sum(start < j[0] < end for j in jobs),
+                                  inFlight=sum(j[0] <= start < j[1] for j in jobs)))
+    for name, rows in (('runs',runs),('views',views),('motion',drags),('levels',levels)):
+        if rows:
+            save(root / (name + '.csv'), rows)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('root', type=Path)
+    parser.add_argument('--partial', action='store_true')
+    args = parser.parse_args()
+    collect(args.root, args.partial)
