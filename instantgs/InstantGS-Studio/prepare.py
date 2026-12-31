@@ -53,6 +53,22 @@ def materialize(reference):
         patch(tmp, "viewer.patch", "capture.patch", "trajectory.patch")
         patch(tmp, "observations.patch")
         app = ROOT / "app_src"
+        shutil.copy2(app / "rolling_capture.inl",target / "rolling_capture.inl")
+        inject(camera, '#include "studio_motion.h"', '#include "studio_motion.h"\n#include <fstream>')
+        decl = 'bool WriteArFramesMeta(const std::string &path,'
+        inject(camera, decl, '#include "rolling_capture.inl"\n\n' + decl)
+        inject(target / "gs_ar_capture.h", decl,
+               'bool SnapshotRollingClip(const std::string& path, int count);\n' + decl)
+        front = target / "gs_frontend.cpp"
+        entry = 'std::string RunPoseFrontendImpl(const PoseFrontendConfig &cfg) {'
+        inject(front, entry, entry + r'''
+    const bool rolling = cfg.instantGS && cfg.workDir.size()>8 &&
+        cfg.workDir.compare(cfg.workDir.size()-8,8,"/rolling")==0;
+    if(rolling && !SnapshotRollingClip(cfg.workDir,cfg.numPoseKfs))
+        return R"({"ok":false,"error":"Capture prefix unavailable"})";''')
+        drain = '    g_deferredThumbWriter.StopAndJoin();\n    ArOverlapDrainAndReleaseAllModels();\n    const std::string mode = cfg.frontendMode'
+        inject(front,drain,'    if(!rolling) {\n        g_deferredThumbWriter.StopAndJoin();\n'
+               '        ArOverlapDrainAndReleaseAllModels();\n    }\n    const std::string mode = cfg.frontendMode')
         for name in ("instantgs_mobile.cpp", "instantgs_mobile.h"):
             shutil.copy2(app / name, target / name)
         shaders = target / "vk_igs"

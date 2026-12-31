@@ -3,7 +3,7 @@ import { display, window } from '@kit.ArkUI'
 import native from 'libentry.so'
 import { StudioItem, StudioStore, calendar, duration, fileSize, modelCount, seconds } from '../services/StudioStore'
 import { ArStatus, DrawStatus, FrontProgress, Reply, ViewReply, check, frameLimit, minFrames, prepareClip,
-  forgetPreview, preset, reconstruct } from '../services/StudioEngine'
+  CaptureTraining, forgetPreview, preset, reconstruct } from '../services/StudioEngine'
 
 const bg: string = '#10151B'
 const card: string = '#1B232C'
@@ -45,6 +45,8 @@ struct Index {
   @State fastPreview: boolean = false
   @State shortBalanced: boolean = false
   @State angularBudget: boolean = false
+  @State trainDuringCapture: boolean = false
+  private live?: CaptureTraining
   @State busy: boolean = false
   @State message: string = ''
   @State frames: number = 0
@@ -116,6 +118,8 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.live?.discard().catch(() => {})
+    this.live = undefined
     forgetPreview()
     native.warmBalanced(false)
     this.ticket++
@@ -227,6 +231,7 @@ struct Index {
       this.record = false
       this.ready = false
       this.tracking = false
+      this.trainDuringCapture = false
       this.cameraLine = '正在打开相机…'
       this.leaving = false
       this.page = 'camera'
@@ -291,7 +296,8 @@ struct Index {
         this.frames = s.savedCount
         this.usableFrames = s.validCount ?? Math.max(0, this.frames - (s.droppedPoseInvalid || 0))
         this.elapsed = Date.now() - this.began
-        if (s.enqueuedCount >= frameLimit || this.elapsed >= 30000 ||
+        this.live?.poll(this.usableFrames, s.previewFramesRendered)
+        if (s.enqueuedCount >= (this.trainDuringCapture ? 40 : frameLimit) || this.elapsed >= 30000 ||
           (!s.recording && this.elapsed > 1000)) {
           this.finishRecording()
           return
@@ -324,8 +330,9 @@ struct Index {
       id = task.id
       this.take = task
       const r = JSON.parse(native.arCaptureStartRecording(this.store.folder(id),
-        frameLimit, 80, 'lanczos4', '', 'high', false)) as Reply
+        this.trainDuringCapture ? 40 : frameLimit, this.trainDuringCapture ? 240 : 80, 'lanczos4', '', 'high', false)) as Reply
       check(r, '无法开始拍摄')
+      if (this.trainDuringCapture) { this.live = new CaptureTraining(this.store, task) }
       this.record = true
       this.began = Date.now()
       native.warmBalanced(true)
@@ -344,6 +351,9 @@ struct Index {
     this.leaving = true
     this.record = false
     this.stopClock()
+    const stoppedAt = Date.now()
+    const live = this.live
+    this.live = undefined
     this.cameraLine = '正在写入最后几帧…'
     try {
       const st = JSON.parse(await native.arCaptureStopRecordingAsync(false, true)) as ArStatus
@@ -352,9 +362,24 @@ struct Index {
       this.take.count = st.savedCount
       if (st.storageError && !this.frames) { throw new Error('未能保存画面，请清理手机存储空间。') }
       if (!this.frames) { throw new Error('没有录到可用画面，请等待跟踪正常后再拍摄。') }
+      const resume = live && await live.seal() && st.savedCount === 40 &&
+        st.validCount === 40 && !st.storageError && this.active
+      if (live && !resume) { await live.discard() }
       await this.review(this.take, true)
+      if (live && resume) {
+        if (this.active && this.page === 'review' && this.take.valid === 40 && !this.message) {
+          this.mode = 2
+          this.shortBalanced = false
+          this.angularBudget = false
+          this.busy = false
+          await this.run(live, stoppedAt)
+        } else { await live.discard() }
+      } else if (live && !this.message) {
+        this.message = '位姿不足或预览繁忙，已停止提前训练。可手动选择档位。'
+      }
       if (st.storageError) { this.message = '存储写入中断，请检查可用空间。' + this.message }
     } catch (err) {
+      if (live) { await live.discard().catch(() => {}) }
       await this.closePreview()
       if (this.take.id) { await this.store.drop(this.take.id).catch(() => {}) }
       this.home()
@@ -483,10 +508,13 @@ struct Index {
     }
   }
 
-  private async run(): Promise<void> {
+  private async run(live?: CaptureTraining, stoppedAt: number = 0): Promise<void> {
     if (this.busy || this.take.valid < minFrames) { return }
-    const tapped = Date.now()
-    if (this.keep && !this.store.stored(this.take.id) && !this.saveClip()) { return }
+    const tapped = stoppedAt || Date.now()
+    if (this.keep && !this.store.stored(this.take.id) && !this.saveClip()) {
+      if (live) { await live.discard() }
+      return
+    }
     this.pauseVideo()
     this.message = ''
     // Create the paused GL surface during training so cold shader setup
@@ -527,7 +555,7 @@ struct Index {
           this.percent = part === 2 ? 99 : part * 20
         }, tapped, this.adaptiveFine, this.portraitFine,
         this.mode === 0 ? this.fastPreview : this.mode === 2 && this.shortBalanced, this.detailFine, this.ultraFine,
-        this.angularBudget && this.take.valid >= 40)
+        this.angularBudget && this.take.valid >= 40, live)
       this.stopClock()
       this.percent = 100
       if (seq !== this.ticket) { return }
@@ -846,7 +874,7 @@ struct Index {
         Text(duration(this.elapsed)).fontSize(20).fontWeight(FontWeight.Medium)
           .fontColor(this.record ? '#FF978B' : primary)
         Blank()
-        Text(this.frames + ' / ' + frameLimit + ' 帧').fontSize(13).fontColor(secondary)
+        Text(this.frames + ' / ' + (this.trainDuringCapture ? 40 : frameLimit) + ' 帧').fontSize(13).fontColor(secondary)
       }.height(48).width('100%')
       Stack({ alignContent: Alignment.Bottom }) {
         XComponent({ type: XComponentType.SURFACE, controller: this.camera })
@@ -859,12 +887,21 @@ struct Index {
             .borderRadius(18).margin({ bottom: 16 })
         }.width('100%').hitTestBehavior(HitTestMode.None)
       }.width('100%').aspectRatio(1).backgroundColor(Color.Black).borderRadius(22).clip(true)
-      Progress({ value: this.frames, total: frameLimit, type: ProgressType.Linear })
+      Progress({ value: this.frames, total: this.trainDuringCapture ? 40 : frameLimit, type: ProgressType.Linear })
         .color(this.usableFrames >= minFrames ? accent : warn).backgroundColor(border).width('100%')
       this.note()
-      Text(this.usableFrames < minFrames ? '请缓慢绕着主体移动，至少采集 12 帧有效位姿。' :
+      Text(this.trainDuringCapture ? '约 10 秒拍满 40 帧，请匀速环绕。提前结束可手动重建。' : this.usableFrames < minFrames ? '请缓慢绕着主体移动，至少采集 12 帧有效位姿。' :
         '已采集 ' + this.usableFrames + ' 帧有效位姿。建议采集 40 到 90 帧。')
         .fontSize(14).fontColor(secondary).width('100%').lineHeight(22)
+      Row({ space: 6 }) {
+        Column({ space: 2 }) {
+          Text('边拍边算 · 均衡试验').fontSize(15).fontWeight(FontWeight.Medium).fontColor(primary)
+          Text('拍满 40 帧自动重建，600 步。细节可能减少').fontSize(12).fontColor(secondary)
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        Toggle({ type: ToggleType.Switch, isOn: this.trainDuringCapture }).id('onlineBalanced')
+          .enabled(!this.record && !this.busy).selectedColor('#33B48B')
+          .onChange((on: boolean) => { this.trainDuringCapture = on })
+      }.width('100%')
       this.saveSwitch()
       Blank().layoutWeight(1)
       Stack() {

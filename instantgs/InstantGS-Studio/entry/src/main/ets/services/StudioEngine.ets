@@ -1,4 +1,5 @@
 import native from 'libentry.so'
+import { fileIo as fs } from '@kit.CoreFileKit'
 import { StudioItem, StudioStore, put } from './StudioStore'
 import { prepareFaceWeights } from './FaceWeights'
 
@@ -8,6 +9,7 @@ export interface Reply {
 }
 
 export interface ArStatus {
+  previewFramesRendered: number
   previewActive: boolean
   workerRunning: boolean
   sessionReady: boolean
@@ -139,6 +141,80 @@ async function estimate(work: string, count: number): Promise<Front> {
     'harris', false, 'ar_sfm', 'ar_prior_schur', false, 'none', false, false, true, 2)) as Front
 }
 
+// One clip, one optimizer. Never wait for the GPU in the camera callback.
+export class CaptureTraining {
+  private work: string
+  private store: StudioStore
+  private next: number = 12
+  private publishing: boolean = false
+  private stopping: boolean = false
+  private disabled: boolean = false
+  private update: Promise<void> = Promise.resolve()
+  private sampleStart: number = 0
+  private rendered: number = 0
+  private slow: number = 0
+  model?: StudioItem
+  job?: Promise<string>
+  schedule: string = recipe(2, 0).replace('QP900', 'QP600') + '_ONLINE_REBASE_INJECT'
+
+  constructor(store: StudioStore, item: StudioItem) {
+    this.store = store
+    this.work = store.folder(item.id)
+  }
+
+  poll(saved: number, rendered: number): void {
+    if (this.stopping || this.disabled) { return }
+    const now = Date.now()
+    const elapsed = now - this.sampleStart
+    if (elapsed >= 800) {
+      if (this.sampleStart > 0) {
+        this.slow = (rendered - this.rendered) * 1000 < 25 * elapsed ? this.slow + 1 : 0
+        if (this.slow >= 2) {
+          this.disabled = true
+          if (this.job) { native.cancelReconstruct() }
+          return
+        }
+      }
+      this.rendered = rendered
+      this.sampleStart = now
+    }
+    if (this.publishing || saved < this.next || this.next > 32) { return }
+    const count = this.next
+    this.next = count === 12 ? 24 : count === 24 ? 32 : 41
+    this.publishing = true
+    this.update = this.publish(count).catch((e: Error) => {
+      console.warn('Capture prefix skipped ' + e.message)
+    }).finally(() => { this.publishing = false })
+  }
+
+  private async publish(count: number): Promise<void> {
+    const poses = await estimate(this.work + '/rolling', count)
+    if (this.stopping || this.disabled || !poses.ok || (poses.igsFrames?.length ?? 0) < 10) { return }
+    if (!this.job) {
+      if (!this.model) { this.model = this.store.create(true) }
+      this.job = native.runInstantGS(this.work, this.store.folder(this.model.id), this.schedule)
+    }
+  }
+
+  async seal(): Promise<boolean> {
+    this.stopping = true
+    await this.update
+    const tmp = this.work + '/rolling'
+    if (fs.accessSync(tmp)) {
+      try { await fs.rmdir(tmp) } catch (_) { console.warn('Could not release prefix links') }
+    }
+    return !this.disabled && !!this.job && !!this.model
+  }
+
+  async discard(): Promise<void> {
+    this.stopping = true
+    if (this.job) { native.cancelReconstruct() }
+    await this.seal()
+    if (this.job) { await this.job.catch(() => '') }
+    if (this.model) { await this.store.drop(this.model.id) }
+  }
+}
+
 async function speculate(work: string, count: number): Promise<Prepared | undefined> {
   if (count < minFrames) { return undefined }
   const start = Date.now()
@@ -185,10 +261,11 @@ async function encodePreview(store: StudioStore, item: StudioItem): Promise<void
 
 export async function reconstruct(store: StudioStore, take: StudioItem, mode: number,
   cancelled: () => boolean, stage: (part: number) => void, tapped: number,
-  adaptiveFine: boolean = true, portraitFine: boolean = false, preferSpeed: boolean = false, detailFine: boolean = false, ultraFine: boolean = false, angularBudget: boolean = false): Promise<StudioItem> {
+  adaptiveFine: boolean = true, portraitFine: boolean = false, preferSpeed: boolean = false, detailFine: boolean = false, ultraFine: boolean = false, angularBudget: boolean = false,
+  live?: CaptureTraining): Promise<StudioItem> {
   if (take.valid < minFrames) { throw new Error('有效画面不足，请慢慢绕着物体再拍一段') }
   const work = store.folder(take.id)
-  const model = store.create(true)
+  const model = live?.model ?? store.create(true)
   const out = store.folder(model.id)
   try {
     model.title = take.title
@@ -210,13 +287,13 @@ export async function reconstruct(store: StudioStore, take: StudioItem, mode: nu
     check(poses, '位姿估计失败，请对准有纹理的静物并横向移动手机')
     const posed = Date.now()
     model.frontMs = posed - start
-    model.recipe = recipe(mode, posed - tapped, adaptiveFine, portraitFine, preferSpeed, detailFine, ultraFine, angularBudget)
+    model.recipe = live?.schedule ?? recipe(mode, posed - tapped, adaptiveFine, portraitFine, preferSpeed, detailFine, ultraFine, angularBudget)
     stage(1)
     if (model.recipe.includes('_ROI') && poses.igsFrames?.length) {
       await prepareFaceWeights(work, out, poses.igsFrames, cancelled)
       if (cancelled()) { throw new Error('已取消') }
     }
-    const report: string = await native.runInstantGS(work, out, model.recipe)
+    const report: string = await (live?.job ?? native.runInstantGS(work, out, model.recipe))
     const trained = Date.now()
     if (cancelled()) { throw new Error('已取消') }
     const result = JSON.parse(report) as Result
@@ -243,7 +320,7 @@ export async function reconstruct(store: StudioStore, take: StudioItem, mode: nu
     store.keep(model)
     return model
   } catch (error) {
-    await store.drop(model.id)
+    if (live) { await live.discard() } else { await store.drop(model.id) }
     throw new Error((error as Error).message || '未能完成重建')
   }
 }
