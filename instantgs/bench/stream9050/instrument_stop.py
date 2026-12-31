@@ -23,6 +23,8 @@ edit(ets/'services/StudioEngine.ets', [
 let captureData: string = ''
 let inFlight:"""),
     ("put(store.folder(tag.id) + '/capture.json', data)", "captureData = data"),
+    ("  if (controller && !await controller.seal()) { throw new Error('session unavailable') }",
+     "  // Seal concurrently with preview teardown on the page."),
     ("const poses = await estimate(work, count)", """stopTicks[2] = Date.now()
     const poses = await estimate(work, count)
     stopTicks[3] = Date.now()"""),
@@ -36,7 +38,10 @@ let inFlight:"""),
 edit(ets/'pages/Index.ets', [
     ('playCapture, controller }', 'playCapture, controller, stopTicks }'),
     ('              this.tickNo = 0', '''              this.tickNo = 0
-              stopTicks[0] = Date.now()'''),
+              stopTicks[0] = Date.now()
+              if (controller) { sealing = controller.seal() }'''),
+    ('            const preview = spec.includes', '''            let sealing: Promise<boolean> | undefined = undefined
+            const preview = spec.includes'''),
     ('                await this.closePreview()\n                this.page', '''                if (spec.includes('_FASTSTOP')) {
                   // Camera has never been recording. Same stop path as a saved
                   // clip, with an empty camera queue and no on-site frames.
@@ -53,5 +58,7 @@ edit(ets/'pages/Index.ets', [
                 }
                 this.page'''),
     ('            this.take = await prepareClip(this.store, this.take)', '''            stopTicks[1] = Date.now()
+            if (sealing && !await sealing) { throw new Error('session unavailable') }
+            stopTicks[7] = Date.now()
             this.take = await prepareClip(this.store, this.take)'''),
 ])

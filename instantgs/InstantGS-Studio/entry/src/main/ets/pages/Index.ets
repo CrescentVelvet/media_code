@@ -356,13 +356,27 @@ struct Index {
     this.live = undefined
     this.cameraLine = '正在写入最后几帧…'
     try {
-      const st = JSON.parse(await native.arCaptureStopRecordingAsync(false, true)) as ArStatus
+      // Stop accepting prefixes now. Their private links can be released
+      // while the saver drains. Final BA must see both jobs complete.
+      const closing = native.arCaptureStopRecordingAsync(false, true)
+      const sealing = live?.seal().catch((e: Error) => {
+        console.warn('Capture prefix cleanup failed ' + e.message)
+        return false
+      })
+      let status = ''
+      let sealed = false
+      try {
+        status = await closing
+      } finally {
+        if (sealing) { sealed = await sealing }
+      }
+      const st = JSON.parse(status) as ArStatus
       this.surface = ''
       this.frames = st.savedCount
       this.take.count = st.savedCount
       if (st.storageError && !this.frames) { throw new Error('未能保存画面，请清理手机存储空间。') }
       if (!this.frames) { throw new Error('没有录到可用画面，请等待跟踪正常后再拍摄。') }
-      const resume = live && await live.seal() && st.savedCount === 40 &&
+      const resume = live && sealed && st.savedCount === 40 &&
         st.validCount === 40 && !st.storageError && this.active
       if (live && !resume) { await live.discard() }
       await this.review(this.take, true)
