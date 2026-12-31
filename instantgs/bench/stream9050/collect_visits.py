@@ -33,7 +33,7 @@ def recipe(tag, case):
     return f'Q600{OPTIONS}{flags(tag)}_DUMP_INPUT_CASE{case}'
 
 
-def audit_pairs(t, tag, reference):
+def audit_pairs(t, tag, reference, final_rate=0):
     low, high, mid = MODES[tag]
     assert (t['visitRate'], t.get('highVisitRate', 0), bool(t.get('catchUp'))) == (low, high, mid)
     assert [g['step'] for g in t['vkGrowth']] == [
@@ -48,11 +48,16 @@ def audit_pairs(t, tag, reference):
     hist = [[0]*40 for _ in range(3)]
     total = [0]*40
     stream = t['stream']
+    assert t.get('finalRate', 0) == final_rate
+    credit = 0
     for k in range(600):
         n = next((e['from'] for e in stream if k < e['at']), 40)
         a, b = pairs[2*k:2*k+2]
         assert a != b and 0 <= a < n and 0 <= b < n
-        if k < 480 and low and ((k+1)*2*low//100 > k*2*low//100):
+        if k < 480:
+            credit += 2*(final_rate if n == 40 and final_rate else low)
+        if credit >= 100:
+            credit -= 100
             assert total[b] == min(total[i] for i in range(n) if i != a)
         for i in (a, b):
             hist[0 if k < 300 else 1 if k < 480 else 2][i] += 1
