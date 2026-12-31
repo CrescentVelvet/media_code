@@ -2483,7 +2483,8 @@ void Execute(void *,void *ptr) {
     if(feedback && (!gpuDensity || solo || timed || !late || phased || crop || !imQuality || pairSteps<8*n))
         return fail("Adaptive training requires full-frame LATE IM01 GPU pairs and at least 8 steps per camera");
     ViewProgress progress(n);
-    std::vector<int> lastVisit(n,-1);
+    // Pair plan indexes the final 40 cameras even if the first batch is smaller.
+    std::vector<int> lastVisit(online?40:n,-1);
     if(imQuality) {
         if(!vkShape || crop || phased) return fail("IM01 needs full-frame Vulkan");
         for(int k=lowSteps;k<pairSteps;++k) {
