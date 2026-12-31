@@ -1,4 +1,7 @@
 #version 450
+#ifdef K_BACKWARD_STRIDE
+#define K_BACKWARD_VEC2
+#endif
 // Diagnostic shaders only. The three XOR distances compose to d.
 #if defined(K_BACKWARD_X3) || defined(K_BACKWARD_PRESS)
 #define K_BACKWARD_VEC2
@@ -1602,7 +1605,14 @@ shared vec2 sumXYandYY[32];
 void backward() {
     if (tileMeta[kTilesMetaOverflow] != 0u) return;
 #if defined(K_BACKWARD_BLOCK)
-    uint job=enabled(kCheckpoint)?tileMeta[kJobBase+gl_WorkGroupID.x]:gl_WorkGroupID.x;
+    uint jobIndex=gl_WorkGroupID.x;
+#ifdef K_BACKWARD_STRIDE
+    // Transpose the job list, including its final partial row. Nearby
+    // subgroups then visit distant tiles. Keep depth order inside a job.
+    uint column=jobIndex&31u;
+    jobIndex=column*(gl_NumWorkGroups.x>>5u)+min(column,gl_NumWorkGroups.x&31u)+(jobIndex>>5u);
+#endif
+    uint job=enabled(kCheckpoint)?tileMeta[kJobBase+jobIndex]:jobIndex;
     uint tile=job&2047u, chunk=job>>11u, start=chunk*kChunk;
 #else
     uint tile = gl_WorkGroupID.x;
