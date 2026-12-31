@@ -225,6 +225,18 @@ def eval_scene_paths(manifest: dict, source: str, split: str) -> list[Path]:
     return a4.read_list(lp)
 
 
+def _fixed_windows(manifest, domain, split, limit=None):
+    """Use 91b scene de-duplication, seeds and view selection on the locked lists."""
+    selector = _load_file("_a4_91b", HERE / "91b_eval_color_only.py")
+    hs = domain == "hypersim"
+    key = "val_list" if hs else {"dev": "dev_list", "test": "test_list"}[split]
+    count = 12 if hs else 24
+    if limit:
+        count = min(count, limit)
+    cases = selector.windows(manifest["sources"][domain][key], count, hs)
+    return {path: (inp, tgt) for _, path, _, inp, tgt in cases}
+
+
 def _mask_metrics(err_mm: torch.Tensor, mask: torch.Tensor, tau_mm: torch.Tensor, alpha: torch.Tensor):
     n = int(mask.sum().item())
     if n == 0:
@@ -300,12 +312,25 @@ def _save_ply(path: Path, xyz: np.ndarray, score: np.ndarray):
             f.write(f"{p[0]:.7g} {p[1]:.7g} {p[2]:.7g} {int(rr)} {int(gg)} {int(bb)}\n")
 
 
+def _paired_errors(err, reliable, alpha, reference):
+    """Use the same intersection for both models, including the reference P95."""
+    common = reliable & (alpha > 0.5)
+    ref_err = err
+    if reference is not None:
+        ref_covered, ref_err = reference
+        common = common & ref_covered.to(err.device)
+        ref_err = ref_err.to(err.device)
+    vals = ref_err[common].abs()
+    return common, {"mae_mm": _mean(vals) if vals.numel() else None,
+                    "p95_mm": _q(vals, 0.95) if vals.numel() else None}
+
+
 def evaluate_ue_scene(model, label: str, path: Path, cfg, device: torch.device, seed: int,
                       pair_masks: dict | None = None, collect_pair: bool = False,
-                      save_visuals: bool = False, visual_dir: Path | None = None) -> dict:
+                      save_visuals: bool = False, visual_dir: Path | None = None, meta=None) -> dict:
     rng = np.random.default_rng(seed)
     sample = m144.load_window_sample(path, "ue", cfg, rng, num_inputs=10, num_targets=2,
-                                     load_target_images=save_visuals, load_regions=True, eval_mode=True)
+                                     load_target_images=save_visuals, load_regions=True, eval_mode=True, meta=meta)
     batch = m144.collate_a4(sample)
     g, cams, feats, inp, tgt = _forward_a4_eval(model, batch, device, return_features=False)
     h, w = int(model.height), int(model.width)
@@ -317,7 +342,8 @@ def evaluate_ue_scene(model, label: str, path: Path, cfg, device: torch.device, 
     sf = float(batch["input_depth_scale_f"].reshape(-1)[0].item())
     N = int(g.xyz.shape[1])
     per_target = []
-    own_masks = []
+    own_masks = {}
+    input_hash = m144.input_tensor_hash(batch)
     contrib_total = torch.zeros(N, device=device)
     any_face = Fmask & V
     for t in range(int(Dn.shape[0])):
@@ -331,13 +357,15 @@ def evaluate_ue_scene(model, label: str, path: Path, cfg, device: torch.device, 
         cov05 = _mean((alpha[reliable] > 0.5).float()) if bool(reliable.any()) else None
         cov09 = _mean((alpha[reliable] > 0.9).float()) if bool(reliable.any()) else None
         own = alpha > 0.5
-        pm = None
-        if pair_masks is not None:
-            key = f"{path}:{t}"
-            pk = pair_masks.get(key)
-            if pk is not None:
-                pm = torch.from_numpy(np.unpackbits(pk, count=h * w).reshape(h, w).astype(bool)).to(device)
-        common = (own & pm) if pm is not None else own
+        key = (str(path), input_hash, int(sample["target_indices"][t]))
+        reference = None
+        if collect_pair:
+            own_masks[key] = ((own & reliable).cpu(), err_mm.cpu())
+        elif pair_masks is not None:
+            if key not in pair_masks:
+                fail(f"UE 缺配对参考窗口 {key}")
+            reference = pair_masks[key]
+        common, ref_common = _paired_errors(err_mm, reliable, alpha, reference)
         own_m = _mask_metrics(err_mm, reliable & own, tau_mm, alpha)
         all_m = _mask_metrics(err_mm, reliable, tau_mm, alpha)
         common_m = _mask_metrics(err_mm, reliable & common, tau_mm, alpha)
@@ -347,7 +375,7 @@ def evaluate_ue_scene(model, label: str, path: Path, cfg, device: torch.device, 
         dirs = g.xyz[0] - batch["target_c2w"][0, t, :3, 3].to(device)[None, :]
         gd = dirs.norm(dim=-1)
         Fm, Am, by = a4.visible_front_from_meta(
-            metas[t], N, gd, Dmask, taumask, (h, w), soft=False, return_by_gauss=True,
+            metas[t], N, gd, Dmask, taumask, (h, w), soft=False, return_by_gauss=True, pixel_mask=reliable,
         )
         if by is not None and bool(reliable.any()):
             contrib_total = contrib_total + by
@@ -372,11 +400,10 @@ def evaluate_ue_scene(model, label: str, path: Path, cfg, device: torch.device, 
             "target": t, "face_valid_pixels": int(reliable.sum().item()),
             "coverage_A_gt_0.5": cov05, "coverage_A_gt_0.9": cov09,
             "all_reliable": all_m, "own_coverage": own_m, "common_coverage": common_m,
-            "F": F_stats, "regions": reg,
+            "F": F_stats, "regions": reg, "reference_common": ref_common,
             "mean_F_hotspot": _mean(Fm[reliable]) if bool(reliable.any()) else None,
         }
         per_target.append(rec)
-        own_masks.append(np.packbits(own.cpu().numpy()).tolist() if collect_pair else None)
         if save_visuals and t == 0:
             _vdir = Path(visual_dir) if visual_dir is not None else (Path.cwd() / "eval_visuals")
             _vdir.mkdir(parents=True, exist_ok=True)
@@ -401,6 +428,8 @@ def evaluate_ue_scene(model, label: str, path: Path, cfg, device: torch.device, 
         "p95_mm": avg_nested("own_coverage.p95_mm"),
         "common_mae_mm": avg_nested("common_coverage.mae_mm"),
         "common_p95_mm": avg_nested("common_coverage.p95_mm"),
+        "reference_common_mae_mm": avg_nested("reference_common.mae_mm"),
+        "reference_common_p95_mm": avg_nested("reference_common.p95_mm"),
         "common_n": avg_nested("common_coverage.n"),
         "bias_mm": avg_nested("own_coverage.bias_mm"),
         "front_frac": avg_nested("own_coverage.front_frac"),
@@ -433,7 +462,7 @@ def evaluate_ue_scene(model, label: str, path: Path, cfg, device: torch.device, 
                         "source_view": vi, "hit_count": int((contrib_total > 0).sum().item()) if False else None})
     rec = {
         "scene": sample["scene_name"], "scene_path": str(path), "identity": sample["identity"],
-        "source": "ue", "label": label, "scale_f": sf, "input_hash": m144.input_tensor_hash(batch),
+        "source": "ue", "label": label, "scale_f": sf, "input_hash": input_hash,
         "input_indices": [int(x) for x in sample["input_indices"]],
         "target_indices": [int(x) for x in sample["target_indices"]],
         "metrics": scal, "per_target": per_target, "top_gaussians": top,
@@ -445,13 +474,14 @@ def evaluate_ue_scene(model, label: str, path: Path, cfg, device: torch.device, 
         xyz = g.xyz[0].detach().cpu().numpy()
         _save_ply(_vdir / f"ue_{label}_all_points.ply", xyz, contrib_total.detach().cpu().numpy())
     if collect_pair:
-        rec["_pair_masks"] = {f"{path}:{t}": own_masks[t] for t in range(len(own_masks))}
+        rec["_pair_masks"] = own_masks
     return rec
 
 
 def aggregate_ue(rows: list[dict], value_keys: tuple[str, ...]) -> dict[str, Any]:
     keys = ("coverage_A_gt_0.5", "coverage_A_gt_0.9", "mae_mm", "p95_mm", "common_mae_mm",
-            "common_p95_mm", "common_n", "bias_mm", "front_frac", "back_frac", "bad_rate",
+            "common_p95_mm", "common_n", "reference_common_mae_mm", "reference_common_p95_mm",
+            "bias_mm", "front_frac", "back_frac", "bad_rate",
             "F_mean", "F_frac_gt_0.05", "F_p95", "F_over_A", "F_pixels", "F_nonzero",
             "nose_mae_mm", "eyes_mae_mm", "mouth_mae_mm", "contour_mae_mm",
             "nose_bad_rate", "eyes_bad_rate", "mouth_bad_rate", "contour_bad_rate") + tuple(value_keys)
@@ -540,10 +570,12 @@ def _render_quality(model, g, batch, device):
     }
 
 
-def evaluate_hypersim_scene(model, label: str, path: Path, cfg, device: torch.device, seed: int):
+def evaluate_hypersim_scene(model, label: str, path: Path, cfg, device: torch.device, seed: int,
+                            index_override=None):
     rng = np.random.default_rng(seed)
     sample = m144.load_window_sample(path, "hypersim", cfg, rng, num_inputs=10, num_targets=10,
-                                     load_target_images=True, load_regions=False, eval_mode=True)
+                                     load_target_images=True, load_regions=False, eval_mode=True,
+                                     index_override=index_override)
     batch = m144.collate_a4(sample)
     g, cams, feats, inp, tgt = _forward_a4_eval(model, batch, device, return_features=False)
     h, w = int(model.height), int(model.width)
@@ -642,10 +674,11 @@ def feature_drift(model, ref_model, batch: dict, device: torch.device) -> dict[s
 
 
 def evaluate_dl3dv_scene(model, label: str, ref_model, ref_label: str, path: Path, cfg,
-                         device: torch.device, seed: int, want_features: bool = True):
+                         device: torch.device, seed: int, want_features: bool = True, index_override=None):
     rng = np.random.default_rng(seed)
     sample = m144.load_window_sample(path, "dl3dv", cfg, rng, num_inputs=10, num_targets=10,
-                                     load_target_images=True, load_regions=False, eval_mode=True)
+                                     load_target_images=True, load_regions=False, eval_mode=True,
+                                     index_override=index_override)
     batch = m144.collate_a4(sample)
     g, _c, _f, inp, tgt = _forward_a4_eval(model, batch, device, return_features=False)
     h, w = int(model.height), int(model.width)
@@ -685,11 +718,13 @@ def _merge_field(g, c):
     return replace(g, feature=c.feature)
 
 
-def evaluate_swap_scene(model_a, model_b, path: Path, cfg, device: torch.device, seed: int):
+def evaluate_swap_scene(model_a, model_b, path: Path, cfg, device: torch.device, seed: int,
+                        index_override=None):
     """固定颜色/几何交叉组合（G/C）；验证 alpha/ED 与 G 侧逐字段逐位一致。"""
     rng = np.random.default_rng(seed)
     sample = m144.load_window_sample(path, "dl3dv", cfg, rng, num_inputs=10, num_targets=10,
-                                     load_target_images=True, load_regions=False, eval_mode=True)
+                                     load_target_images=True, load_regions=False, eval_mode=True,
+                                     index_override=index_override)
     batch = m144.collate_a4(sample)
     ga, _c, _f, _i, _t = _forward_a4_eval(model_a, batch, device, return_features=False)
     gb, _c2, _f2, _i2, _t2 = _forward_a4_eval(model_b, batch, device, return_features=False)
@@ -734,6 +769,36 @@ def evaluate_swap_scene(model_a, model_b, path: Path, cfg, device: torch.device,
 # ---------------------------------------------------------------------------
 
 
+def _metric_deltas(metric, diffs):
+    report = bootstrap_paired(diffs)
+    if report["n"]:
+        if metric == "bias_mm" or metric.startswith("z_"):
+            # Signed bias and depth quantiles have no monotone direction.
+            report["wins"] = report["losses"] = None
+        elif (metric.endswith(("_mm", "_mae_m", "_p95_m", "_lpips", "_absrel", "_rate", "_floater", "_p90"))
+              or metric.startswith("F_") or metric in ("front_frac", "back_frac")):
+            report["wins"], report["losses"] = report["losses"], report["wins"]
+    return report
+
+
+def _ue_paired_metric(rows, refs, metric):
+    by_id = {}
+    by_scene = {}
+    for row in rows:
+        path, cur = row["scene_path"], row["metrics"]
+        if path not in refs:
+            continue
+        x = cur.get(metric)
+        y = (cur.get("reference_" + metric) if metric in ("common_mae_mm", "common_p95_mm")
+             else refs[path].get(metric))
+        if x is None or y is None or not (math.isfinite(x) and math.isfinite(y)):
+            continue
+        by_scene[path] = float(x - y)
+        by_id.setdefault(row["identity"], []).append(by_scene[path])
+    means = {k: float(np.mean(v)) for k, v in by_id.items()}
+    return dict(_metric_deltas(metric, list(means.values())), by_identity=means, by_scene=by_scene)
+
+
 def _paired_summary(by_label: dict[str, list[dict]], ref_label: str | None,
                     metrics: tuple[str, ...]) -> dict[str, Any]:
     labels = list(by_label)
@@ -746,11 +811,11 @@ def _paired_summary(by_label: dict[str, list[dict]], ref_label: str | None,
             out[label][k] = float(np.mean(vals)) if vals else None
     pairs = {}
     if ref_label and ref_label in by_label:
-        ref_rows = {r["scene"]: r for r in by_label[ref_label]}
+        ref_rows = {r["scene_path"]: r for r in by_label[ref_label]}
         for label in labels:
             if label == ref_label:
                 continue
-            cur_rows = {r["scene"]: r for r in by_label[label]}
+            cur_rows = {r["scene_path"]: r for r in by_label[label]}
             pairs[f"{label}-{ref_label}"] = {}
             for k in metrics:
                 ds = []
@@ -758,7 +823,7 @@ def _paired_summary(by_label: dict[str, list[dict]], ref_label: str | None,
                     a, b = cur_rows[s].get(k), ref_rows[s].get(k)
                     if isinstance(a, (int, float)) and isinstance(b, (int, float)) and math.isfinite(float(a)) and math.isfinite(float(b)):
                         ds.append(float(a) - float(b))
-                pairs[f"{label}-{ref_label}"][k] = bootstrap_paired(ds)
+                pairs[f"{label}-{ref_label}"][k] = _metric_deltas(k, ds)
     return {"labels": out, "paired_vs": pairs}
 
 
@@ -839,8 +904,10 @@ def main() -> int:
                   "cons_absrel", "cons_p90", "cons_n", "self_psnr", "heldout_psnr",
                   "self_lpips", "heldout_lpips"),
     }
-    pair_ref_label = a.pair_ref or None
-    pair_masks: dict[str, list[int]] = {}
+    pair_ref_label = a.pair_ref or ("A2_60K" if "A2_60K" in labels else ref_label)
+    if "ue" in domains and pair_ref_label not in labels:
+        fail(f"UE 缺配对参考权重 {pair_ref_label}")
+    pair_masks = {}
     models_cache_meta = {}
     # 域循环：每域只保留当前 + 参照，避免多个大模型常驻显存。
     for domain in domains:
@@ -868,7 +935,9 @@ def main() -> int:
                     try:
                         r = evaluate_ue_scene(model, lab, path, cfg, device, a4.TRAIN_SEED + 10000 + si,
                                               pair_masks=pair_masks, collect_pair=collect,
-                                              save_visuals=a.save_visuals)
+                                              save_visuals=a.save_visuals,
+                                              visual_dir=out / "eval_visuals" / f"ue_{si:03d}",
+                                              meta=manifest.get("scene_meta", {}).get(str(path)))
                         if collect:
                             for k, v in r.pop("_pair_masks", {}).items():
                                 pair_masks[k] = v
@@ -884,6 +953,8 @@ def main() -> int:
                 del model
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
+            if a.strict and all_fail:
+                fail(f"strict: UE 有失败窗口 {all_fail}")
             if sum(len(v) for v in by_label.values()) == 0:
                 summary["domains"]["ue"] = {"status": "failed", "reason": str(all_fail)[:1000]}
                 if a.strict:
@@ -895,28 +966,22 @@ def main() -> int:
                 if not rows:
                     continue
                 label_agg[lab] = aggregate_ue(rows, metric_sets["ue"])
-            # paired diff on scene-level primary metrics
+            # Average matched cases per identity before bootstrapping identities.
             ref = pair_ref_label if pair_ref_label in by_label and by_label[pair_ref_label] else ref_label
             paired = {}
             if ref in by_label and by_label[ref]:
-                rr = {r["scene"]: r["metrics"] for r in by_label[ref]}
+                rr = {r["scene_path"]: r["metrics"] for r in by_label[ref]}
                 for lab, rows in by_label.items():
                     if lab == ref:
                         continue
-                    cr = {r["scene"]: r["metrics"] for r in rows}
                     paired[f"{lab}-{ref}"] = {}
                     for k in metric_sets["ue"]:
-                        ds = []
-                        for s in sorted(set(rr) & set(cr)):
-                            x, y = cr[s].get(k), rr[s].get(k)
-                            if isinstance(x, (int, float)) and isinstance(y, (int, float)) and math.isfinite(float(x)) and math.isfinite(float(y)):
-                                ds.append(float(x) - float(y))
-                        paired[f"{lab}-{ref}"][k] = bootstrap_paired(ds)
+                        paired[f"{lab}-{ref}"][k] = _ue_paired_metric(rows, rr, k)
             summary["domains"]["ue"] = {
                 "status": "ok", "n_scenes": len(paths), "labels": {},
                 "identity_equal": {lab: v["identity_equal"] for lab, v in label_agg.items()},
                 "identities": {lab: v["identities"] for lab, v in label_agg.items()},
-                "paired_vs": paired, "failures": all_fail,
+                "pair_reference": ref, "paired_vs": paired, "failures": all_fail,
             }
             # 兼容 _write_summary 的 label 表。
             summary["domains"]["ue"]["labels"] = {lab: v["identity_equal"] for lab, v in label_agg.items()}
@@ -924,9 +989,8 @@ def main() -> int:
             log(f"✅ UE dev 场景 {len(paths)}，模型 {list(label_agg)}")
             continue
         if domain == "hypersim":
-            paths = eval_scene_paths(manifest, "hypersim", "val")
-            if a.limit:
-                paths = paths[:a.limit]
+            windows = _fixed_windows(manifest, domain, a.split, a.limit)
+            paths = list(windows)
             if not paths:
                 summary["domains"]["hypersim"] = {"status": "missing", "reason": "Hypersim val_list 为空"}
                 if a.strict:
@@ -939,7 +1003,8 @@ def main() -> int:
                 rows = []
                 for si, p in enumerate(paths):
                     try:
-                        r = evaluate_hypersim_scene(model, lab, p, cfg, device, a4.TRAIN_SEED + 20000 + si)
+                        r = evaluate_hypersim_scene(model, lab, p, cfg, device, a4.TRAIN_SEED + 20000 + si,
+                                                   index_override=windows[p])
                         rows.append(r)
                         _append_jsonl(out / "per_scene" / "hypersim" / f"{lab}.jsonl", r)
                     except Exception as exc:
@@ -951,8 +1016,8 @@ def main() -> int:
                     torch.cuda.empty_cache()
             summary["domains"]["hypersim"] = {"status": "ok", "n_scenes": len(paths),
                                                **_paired_summary(by_label, ref_label, metric_sets["hypersim"])}
-            if a.strict and not any(by_label.values()):
-                fail("strict: Hypersim 全部场景失败")
+            if a.strict and any(len(rows) != len(paths) for rows in by_label.values()):
+                fail("strict: Hypersim 存在漏评窗口")
             continue
         if domain == "wildrgbd":
             paths = eval_scene_paths(manifest, "wildrgbd", "val")
@@ -991,16 +1056,13 @@ def main() -> int:
                                                                                    for l, bbylab in by_label.items()},
                                                                                   ref_label, metric_sets["wildrgbd"])
                                                                for c in sorted({str(r.get("category", "unknown")) for rr in by_label.values() for r in rr})}}
-            if a.strict and not any(by_label.values()):
-                fail("strict: WildRGB-D 全部场景失败")
+            if a.strict and any(len(rows) != len(paths) for rows in by_label.values()):
+                fail("strict: WildRGB-D 存在漏评窗口")
             continue
         if domain == "dl3dv":
             key = "dev_list" if a.split == "dev" else "test_list"
-            ent = manifest["sources"].get("dl3dv", {})
-            lp = ent.get(key) or ent.get("dev_list")
-            paths = a4.read_list(lp) if lp else []
-            if a.limit:
-                paths = paths[:a.limit]
+            windows = _fixed_windows(manifest, domain, a.split, a.limit)
+            paths = list(windows)
             if not paths:
                 summary["domains"]["dl3dv"] = {"status": "missing",
                                                "reason": f"DL3DV {key} 为空；DL3DV 只用于评测，不进入训练"}
@@ -1021,7 +1083,8 @@ def main() -> int:
                 for si, p in enumerate(paths):
                     try:
                         r = evaluate_dl3dv_scene(model, lab, ref_model, fref, p, cfg, device,
-                                                 a4.TRAIN_SEED + 40000 + si, want_features=True)
+                                                 a4.TRAIN_SEED + 40000 + si, want_features=True,
+                                                 index_override=windows[p])
                         rows.append(r)
                         _append_jsonl(out / "per_scene" / "dl3dv" / f"{lab}.jsonl", r)
                     except Exception as exc:
@@ -1058,7 +1121,8 @@ def main() -> int:
                 swaps = []
                 for si, p in enumerate(paths[:min(len(paths), 4)]):
                     try:
-                        swaps.append(evaluate_swap_scene(ma, mb, p, cfg, device, a4.TRAIN_SEED + 50000 + si))
+                        swaps.append(evaluate_swap_scene(ma, mb, p, cfg, device, a4.TRAIN_SEED + 50000 + si,
+                                                         index_override=windows[p]))
                     except Exception as exc:
                         swaps.append({"scene": str(p), "error": f"{type(exc).__name__}: {exc}"})
                 summary["domains"]["dl3dv"]["swap"] = swaps
@@ -1069,8 +1133,8 @@ def main() -> int:
             del ref_model
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-            if a.strict and not any(by_label.values()):
-                fail("strict: DL3DV 全部场景失败")
+            if a.strict and any(len(rows) != len(paths) for rows in by_label.values()):
+                fail("strict: DL3DV 存在漏评窗口")
             continue
         raise SystemExit(f"❌ 未知域名 {domain}")
     # LPIPS 权重散列、运行配置、汇总。

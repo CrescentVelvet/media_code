@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
+import tempfile
 from pathlib import Path
 
 import torch
@@ -24,7 +26,55 @@ m144 = m145.m144
 kc = load("_a4_kc2", HERE / "11_known_camera_two_expert.py")
 
 
+def check_windows():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        paths = []
+        for i in range(24):
+            folder = root / str(i)
+            folder.mkdir()
+            path = folder / f"s{i}__cam_00.json"
+            path.write_text(json.dumps({"frames": [{"file_path": str(j)} for j in range(90)]}))
+            paths.append(path)
+        listing = root / "scenes.txt"
+        listing.write_text("".join(f"{p}\n" for p in paths))
+        man = {"sources": {"hypersim": {"val_list": str(listing)}, "dl3dv": {"dev_list": str(listing)}}}
+        hs = m145._fixed_windows(man, "hypersim", "dev")
+        dl = m145._fixed_windows(man, "dl3dv", "dev")
+        assert len(hs) == 12 and len(dl) == 24
+        assert all(dl[p] == hs[p] for p in hs)
+        assert all(len(set(i+t)) == 20 for i, t in dl.values())
+        try:
+            m145._fixed_windows(man, "dl3dv", "test")
+        except KeyError:
+            pass
+        else:
+            raise AssertionError("test reused dev list")
+
+
 def main():
+    check_windows()
+    # Different coverage and an unreliable pixel must not enter either side.
+    reliable = torch.tensor([True, True, True, False])
+    ref = (torch.tensor([True, True, False, True]), torch.tensor([3., 90., 50., 70.]))
+    err = torch.tensor([2., 4., 7., 8.])
+    alpha = torch.tensor([1., 0.5, 1., 1.])
+    common, metrics = m145._paired_errors(err, reliable, alpha, ref)
+    assert err[common].tolist() == [2.] and metrics == {"mae_mm": 3., "p95_mm": 3.}
+    _, empty = m145._paired_errors(err, reliable, alpha * 0, ref)
+    assert empty == {"mae_mm": None, "p95_mm": None}
+    rows = [{"scene": "same", "scene_path": name, "metric": val}
+            for name, val in (("x", 3.), ("y", 7.))]
+    result = m145._paired_summary({"a": rows, "b": rows[::-1]}, "a", ("metric",))
+    assert result["paired_vs"]["b-a"]["metric"]["n"] == 2
+    cases = [{"identity": role, "scene_path": path,
+              "metrics": {"common_mae_mm": err, "reference_common_mae_mm": 4.}}
+             for role, path, err in (("x", "a", 1.), ("x", "b", 3.), ("y", "c", 5.))]
+    refs = {p: {"common_mae_mm": 99.} for p in "abc"}
+    paired = m145._ue_paired_metric(cases, refs, "common_mae_mm")
+    assert paired["by_identity"] == {"x": -2., "y": 1.}
+    assert paired["mean"] == -0.5 and paired["n"] == 2
+    assert m145._metric_deltas("tgt_mae_m", [-1.])["wins"] == 1
     # 点级 metric：A<=0.5、前后分向、坏点率均按可靠脸区分母。
     err = torch.tensor([5.0, -15.0, 1.0])
     tau = torch.tensor([10.0, 10.0, 10.0])

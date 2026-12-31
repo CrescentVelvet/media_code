@@ -46,13 +46,15 @@ mkdir "$A4_EVAL_OUT" || die "输出目录已存在"
 snap="$A4_EVAL_OUT/snapshot"
 snapshot_scripts "$snap" "$SCRIPT_DIR/23_e6_2_a4_eval.sh" || die "脚本快照失败"
 cp "$FS"/{a6_step_sampler,143_a4_geometry_core,144_train_a4,145_eval_a4,146_prepare_a4_data,11_known_camera_two_expert,12_register_known_camera_model}.py "$snap/" || die "Python 快照失败"
+cp "$FS"/{91b_eval_color_only,91_eval_depth_consistency,90_eval_depth_geometry,70_eval_abc_dl3dv,12d_register_depth_supervision_model}.py "$snap/" || die "91b 抽窗依赖快照失败"
+git -C "$REPO_DIR" rev-parse HEAD > "$snap/version" || die "版本写入失败"
 cp "$A4_EVAL_CONFIG" "$snap/config.yaml" || die "配置快照失败"
 cp "$A4_EVAL_MANIFEST" "$snap/a4_manifest.json" || die "manifest 快照失败"
 export A4_EVAL_CONFIG="$snap/config.yaml"
 export A4_EVAL_MANIFEST="$snap/a4_manifest.json"
 job=$(sbatch --parsable --job-name="e6_2_a4_eval_${A4_EVAL_SPLIT}" --partition="$SLURM_PARTITION" \
     --nodes=1 --ntasks-per-node=1 --cpus-per-task=12 --gres=gpu:h100:1 \
-    --mem=240G --time="${A4_EVAL_TIME:-24:00:00}" --requeue --open-mode=append --export=ALL \
+    --mem="${A4_EVAL_MEM:-128G}" --time="${A4_EVAL_TIME:-24:00:00}" --requeue --open-mode=append --export=ALL \
     --output="$A4_EVAL_OUT/eval_%j.log" "$snap/23_e6_2_a4_eval.sh" worker) || die "提交失败"
 job="${job%%;*}"
 echo "✅ A4 评测作业 $job"
