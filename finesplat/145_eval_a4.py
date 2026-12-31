@@ -312,6 +312,17 @@ def _save_ply(path: Path, xyz: np.ndarray, score: np.ndarray):
             f.write(f"{p[0]:.7g} {p[1]:.7g} {p[2]:.7g} {int(rr)} {int(gg)} {int(bb)}\n")
 
 
+def _ue_target_mean(targets, key):
+    """Average views, keeping decimal thresholds in top-level and nested keys."""
+    values = []
+    parent, _, field = key.partition(".")
+    for row in targets:
+        value = row.get(key) if key in row else row.get(parent, {}).get(field)
+        if isinstance(value, (int, float)) and math.isfinite(value):
+            values.append(value)
+    return float(np.mean(values)) if values else None
+
+
 def _paired_errors(err, reliable, alpha, reference):
     """Use the same intersection for both models, including the reference P95."""
     common = reliable & (alpha > 0.5)
@@ -412,14 +423,7 @@ def evaluate_ue_scene(model, label: str, path: Path, cfg, device: torch.device, 
                            Fm.cpu().numpy(), V[t].cpu().numpy(), reliable.cpu().numpy())
     # 汇总逐视角 → 场景（仅非空项均值）。
     def avg_nested(key_path: str):
-        vals = []
-        for r in per_target:
-            x = r
-            for k in key_path.split("."):
-                x = x.get(k) if isinstance(x, dict) else None
-            if isinstance(x, (int, float)) and math.isfinite(float(x)):
-                vals.append(float(x))
-        return float(np.mean(vals)) if vals else None
+        return _ue_target_mean(per_target, key_path)
 
     scal = {
         "coverage_A_gt_0.5": avg_nested("coverage_A_gt_0.5"),

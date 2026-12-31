@@ -54,6 +54,15 @@ def check_windows():
 
 def main():
     check_windows()
+    targets = [{"coverage_A_gt_0.5": 1., "coverage_A_gt_0.9": 0.75,
+                "F": {"frac_gt_0.05": 0.25, "mean": 0.1}},
+               {"coverage_A_gt_0.5": 0.5, "coverage_A_gt_0.9": 0.,
+                "F": {"frac_gt_0.05": 0.75, "mean": None}}]
+    assert m145._ue_target_mean(targets, "coverage_A_gt_0.5") == 0.75
+    assert m145._ue_target_mean(targets, "coverage_A_gt_0.9") == 0.375
+    assert m145._ue_target_mean(targets, "F.frac_gt_0.05") == 0.5
+    assert m145._ue_target_mean(targets, "F.mean") == 0.1
+    assert m145._ue_target_mean(targets, "missing") is None
     # Different coverage and an unreliable pixel must not enter either side.
     reliable = torch.tensor([True, True, True, False])
     ref = (torch.tensor([True, True, False, True]), torch.tensor([3., 90., 50., 70.]))
