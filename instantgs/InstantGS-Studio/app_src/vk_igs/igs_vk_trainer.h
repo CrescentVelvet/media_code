@@ -313,6 +313,14 @@ public:
         centers_=in;
         return true;
     }
+    // Called after the segment fence. Keep the allocation and layout fixed.
+    bool RefreshCenters(const std::vector<IgsFloat4>& in) {
+        if(!ready_ || in.size()!=centers_.size() || in.empty())return false;
+        centers_=in;
+        auto* dst=static_cast<float*>(bufs_[B_LOOKUP].mapped)+4096;
+        std::memcpy(dst,in.data(),in.size()*sizeof(IgsFloat4));
+        return FlushWhole(bufs_[B_LOOKUP]);
+    }
     void SetLoss(uint32_t win,float l1=0,float ss=0) {
         pool_=win;l1_weight_=l1;ssim_weight_=ss;
     }

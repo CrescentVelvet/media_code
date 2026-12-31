@@ -17,6 +17,8 @@
 #include "vk_igs/igs_nnrt_moments.h"
 #endif
 #include <atomic>
+#include <chrono>
+#include <thread>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -1964,21 +1966,25 @@ void Execute(void *,void *ptr) {
     Job &j=*static_cast<Job*>(ptr);
     auto fail=[&](std::string msg) { j.result="{\"ok\":false,\"error\":\""+JsonEscapeCommon(msg)+"\"}"; };
     double start=MonoNowMs();
+    const bool online=j.name.find("_ONLINE")!=std::string::npos;
+    const auto window=j.work+"/rolling";
     Input input;
     {
         std::lock_guard<std::mutex> lock(inputMutex);
-        if (pending.directory!=j.work) return fail("请重新进行 AR 采集，未取得稠密相机");
+        if (pending.directory!=(online?window:j.work)) return fail("请重新进行 AR 采集，未取得稠密相机");
         input=std::move(pending);
         pending=Input{};
     }
 #ifndef IGS_REPLAY
-    ArOverlapDrainAndReleaseAllModels();
-    ReleaseEarlyStageAPreload();
+    if(!online) {
+        ArOverlapDrainAndReleaseAllModels();
+        ReleaseEarlyStageAPreload();
+    }
 #endif
     int n=int(input.cameras.size());
     if (n<10 || input.landmarks.size()<24)
         return fail("有效相机或三角点不足，请对准纹理清晰的静物平稳移动");
-    if (j.name.find("DUMP_INPUT") != std::string::npos) DumpInput(input, j.work);
+    if (!online && j.name.find("DUMP_INPUT") != std::string::npos) DumpInput(input, j.work);
     const bool aniso=j.name.find("_ANISO")!=std::string::npos;
     const bool rotate=j.name.find("_ROT")!=std::string::npos;
     if (rotate && !aniso) return fail("_ROT requires _ANISO");
@@ -2314,7 +2320,10 @@ void Execute(void *,void *ptr) {
     // Keep every gradient source. Angular redundancy only estimates a
     // budget on full captures. Incomplete or degenerate clips stay at 900.
     const auto angularIds=TrainingViews(views,keyframes || (countOnly && n==40));
-    const auto trainIds=keyframes?angularIds:TrainingViews(views,false);
+    auto trainIds=keyframes?angularIds:TrainingViews(views,false);
+    // The full schedule (including IM01's last sweep) always has 40 cameras.
+    // Replace only the pairs actually submitted before the final frontend.
+    if(online) { trainIds.resize(40); std::iota(trainIds.begin(),trainIds.end(),0); }
     const int trainN=int(trainIds.size());
     const bool allHigh=j.name.find("_ALLHD")!=std::string::npos;
     if(allHigh && !keyframes)return fail("ALLHD needs KF2");
@@ -2330,7 +2339,7 @@ void Execute(void *,void *ptr) {
         return fail("AUTOPAIR requires 40 posed views and the 900-step KF2 preset");
     // Match visits per retained camera, not seconds. Round to full groups
     // of 20 so the density and prune clocks keep their original proportions.
-    const int budgetN=int(angularIds.size());
+    const int budgetN=online?40:int(angularIds.size());
     const int proportional=20*((requestedPairs*budgetN+10*n)/(20*n));
     const int pairSteps=countOnly?std::max(720,proportional):autoPairs?proportional:requestedPairs;
     int trainEnd=pairSteps;
@@ -2716,7 +2725,7 @@ void Execute(void *,void *ptr) {
     if(boostFace<0 || (boostFace && (!cacheLevel || !affineVk || !gpuDensity)))
         return fail("ROI requires IM02 AFFINE GPUD");
     struct FaceBox { float x=0,y=0,w=0,h=0; };
-    std::vector<FaceBox> faces(n);
+    std::vector<FaceBox> faces(online?40:n);
     int faceViews=0,faceMs=0,faceErrors=0;
     if(boostFace) {
         FILE *file=std::fopen((j.scene+"/face_weights.txt").c_str(),"r");
@@ -2814,6 +2823,10 @@ void Execute(void *,void *ptr) {
         }
         return vkTrainer->UploadScene(tviews,hi,lo,err);
     };
+    if(online && (!cacheLevel || !gpuDensity || !residentVk || !imQuality || !late || !dualGpu ||
+                  !bankVk || !clip || n>=40 || solo || timed || feedback || pcCloud || largePool ||
+                  desiredSH!=3 || keyframes || boostFace || imAxes || imFree || pairSteps<400))
+        return fail("Online mode requires balanced SH3, 10..39 initial views and 40 final views");
     if (!forceCpu) {
         const double tv0=MonoNowMs();
 #ifndef IGS_STANDALONE
@@ -2835,7 +2848,7 @@ void Execute(void *,void *ptr) {
             }
             if(imAxes || depthViews>=3)vkTrainer->SetGuard(std::move(frames));
         }
-        if(imQuality) vkTrainer->SetQualityViews(n,j.name.find("_DQS")!=std::string::npos);
+        if(imQuality) vkTrainer->SetQualityViews(online?40:n,j.name.find("_DQS")!=std::string::npos);
         vkTrainer->SetGeometry(aniso,rotate,cut,model.antialias,cullVk,fastVk);
         vkTrainer->SetStream(occVk,sparseVk,traceVk,warpVk,blockVk,cacheVk);
         vkTrainer->SetFusion(fuseVk,mergeVk,leanVk);
@@ -2894,7 +2907,7 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetQuality(absRank,slowXYZ,logit,slowRGB,touched,areaNorm,dssimOne,stretch,cool);
         vkTrainer->SetRates(rates);
         if(clip) {
-            std::vector<IgsFloat4> centers(n);
+            std::vector<IgsFloat4> centers(online?40:n);
             for(int i=0;i<n;++i) {
                 V p=views[i].eye;
                 centers[i]={p.x,p.y,p.z,0.f};
@@ -2937,14 +2950,84 @@ void Execute(void *,void *ptr) {
     double peakSubmitMs=0;
     int peakSubmitStep=0,peakSubmitPairs=0;
     std::vector<IgsGaussGpu> inG,outG;
+    bool finalized=!online;
+    std::vector<int> available;
+    std::mt19937 liveRng(6060);
+    size_t cursor=0;
+    auto resetPairs=[&] {
+        available.resize(n);
+        std::iota(available.begin(),available.end(),0);
+        cursor=available.size();
+    };
+    if(online)resetPairs();
+    std::ostringstream streamLog;
+    double firstSubmit=0, captureGpu=0, peakChunk=0;
+    int earlySteps=0;
+    const auto wall=[](){return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();};
     while (step<trainEnd) {
         if (cancelled.load()) return fail("已取消");
+        if(!finalized) {
+            if(MonoNowMs()-start>30000)return fail("Timed out waiting for final cameras");
+            Input next;
+            {
+                std::lock_guard<std::mutex> lock(inputMutex);
+                if(pending.directory==window || pending.directory==j.work) {
+                    next=std::move(pending);
+                    pending=Input{};
+                }
+            }
+            if(!next.directory.empty()) {
+                const double change=MonoNowMs();
+                const bool final=next.directory==j.work;
+                const int count=int(next.cameras.size());
+                if(count<10 || count>40 || next.rgb.size()!=size_t(count) || next.landmarks.size()<24 ||
+                   (final && count!=40))return fail("Incomplete online pose update");
+                if(final && j.name.find("DUMP_INPUT")!=std::string::npos)DumpInput(next,j.work);
+                std::vector<View> updated(count);
+                TrainFor(count,[&](int i,int) {
+                    updated[i].init(next.cameras[i],next.rgb[i]);
+                    updated[i].makeQuarter();
+                });
+                next.rgb.clear();
+                std::vector<V> xyz;
+                std::vector<float> z;
+                for(auto& p:next.landmarks) {
+                    V v{p[0],p[1],p[2]};
+                    if(!std::isfinite(v.dot(v)))continue;
+                    xyz.push_back(v);
+                    float d=updated[count/2].camera(v).z;
+                    if(d>.01f)z.push_back(d);
+                }
+                if(z.size()<12)return fail("Missing online scale");
+                streamLog<<(streamLog.tellp()>0?",":"")<<R"({"at":)"<<step<<R"(,"from":)"<<n
+                         <<R"(,"to":)"<<count<<R"(,"final":)"<<int(final);
+                if(final) {
+                    std::vector<IgsFloat4> centers;
+                    for(const auto& v:updated)centers.push_back({v.eye.x,v.eye.y,v.eye.z,0.f});
+                    if(!vkTrainer->RefreshCenters(centers))return fail("Final center upload failed");
+                }
+                streamLog<<R"(,"ms":)"<<(MonoNowMs()-change)<<'}';
+                views.swap(updated);
+                points.swap(xyz);
+                model.depthUnit=Med(z);
+                input=std::move(next);
+                n=count;
+                packedWidth=0;
+                finalized=final;
+                resetPairs();
+            }
+            if(!finalized && step>=lowSteps) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(4));
+                continue;
+            }
+        }
         bool resume=residentVk && vkTrainer && vkTrainer->ResidentCount()!=0;
         int liveNow=resume?int(vkTrainer->ResidentCount()):int(model.gs.size());
         peakLive=std::max(peakLive,liveNow);
         if (vkTrainer && vkTrainInitOk) {
             int segEnd=step;
-            int limit=segmentLimit;
+            int limit=finalized?segmentLimit:1;
             if (timed) {
                 const double remain=stopMs-(MonoNowMs()-budgetStart);
                 limit=std::clamp(int(remain/std::max(50.,lastPairMs*1.4)),1,segmentLimit);
@@ -2970,6 +3053,14 @@ void Execute(void *,void *ptr) {
                 if(adaptiveViews && k>=quarterSteps && k<pairSteps-n && k<lastVisit[plan[k].ia] && k<lastVisit[plan[k].ib])
                     progress.assign(plan[k].ia,plan[k].ib,k);
                 d.viewA=uint32_t(plan[k].ia); d.viewB=uint32_t(plan[k].ib);
+                if(!finalized) {
+                    if(cursor+2>available.size()) {
+                        std::shuffle(available.begin(),available.end(),liveRng);
+                        cursor=0;
+                    }
+                    d.viewA=available[cursor++];
+                    d.viewB=available[cursor++];
+                }
                 d.token=uint32_t(k+1);
                 if(imAxes || (imFree && depthViews>=3)) {
                     constexpr int ticks[]={380,570,740,865,935};
@@ -3034,6 +3125,7 @@ void Execute(void *,void *ptr) {
             if (tuneVk) vkTrainer->SetStream(occVk,sparseVk,traceVk,warpVk,step<lowSteps || tileCut!=0u,step<quarterSteps?1u:0u);
             vkTrainer->SetProfile(traceVk);
             if(opTimes)vkTrainer->SetOpTimes(&traces[step>=lowSteps?2:step<quarterSteps?0:1].operators);
+            if(online && !firstSubmit)firstSubmit=double(wall());
             if (ok) ok=vkTrainer->RunSegment(inG,seg,model.depthUnit,tm,ov,vmse,outG,segErr,resume,residentVk,
                                              bpStats?&backwardStats:nullptr);
             vkTrainer->SetProfile(false);
@@ -3183,6 +3275,11 @@ void Execute(void *,void *ptr) {
                 }
                 for (int k=step;k<=segEnd;++k) {
                     if (k%notifyEvery==0 || k+1==pairSteps) notifyStep(k+1);
+                }
+                if(!finalized) {
+                    earlySteps+=int(seg.size());
+                    captureGpu+=tm.gpuMs;
+                    peakChunk=std::max(peakChunk,MonoNowMs()-tPack);
                 }
                 step=segEnd+1;
                 if (finish) break;
@@ -3573,6 +3670,9 @@ void Execute(void *,void *ptr) {
      <<",\"gpuLowBackward\":"<<uint32_t(lowVariant)
      <<",\"gpuMidBackward\":"<<uint32_t(midVariant)
      <<",\"gpuHighBackward\":"<<hiVariant;
+    if(online)r<<R"(,"stream":[)"<<streamLog.str()<<R"(],"beforeFinal":)"<<earlySteps
+               <<R"(,"firstSubmit":)"<<int64_t(firstSubmit)<<R"(,"beforeGpuMs":)"<<captureGpu
+               <<R"(,"peakChunkMs":)"<<peakChunk;
     backwardStats.Write(r);
     replayLog.Write(r);
     adamLog.Write(r);
