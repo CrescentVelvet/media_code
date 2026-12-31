@@ -108,7 +108,8 @@ export function recipe(mode: number, elapsedMs: number, adaptiveFine: boolean = 
   const fine = mode === 1 ? '_BIG16' + (adaptiveFine ? '_AVIEW_ASCALE_AREL' : '') : ''
   const portrait = mode === 1 && portraitFine ? '_ROI20_ANG04' : ''
   const options = mode === 0 ? (preferSpeed ? fixedOptions + '_ANG04' : '') : fixedOptions
-  return training + '_IM01_IM02' + options + fine + portrait + (mode === 2 ? '_PRIME_CV22' : '')
+  const balanced = mode === 2 ? '_PRIME_CV22_ANG04' : ''
+  return training + '_IM01_IM02' + options + fine + portrait + balanced
 }
 
 // A prepared frontend owns exactly one native Input. Publish only after the
