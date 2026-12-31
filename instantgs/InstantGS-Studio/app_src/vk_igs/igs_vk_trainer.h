@@ -17,7 +17,10 @@ namespace loopgs::igs {
 
 inline constexpr uint32_t kTrainMaxGauss = 120000u;
 inline constexpr uint32_t kTrainFineGauss = 160000u;
-static_assert(kTrainFineGauss%32u==0 && kTrainFineGauss<(1u<<18) && kTrainFineGauss<=256u*256u*3u);
+inline constexpr uint32_t kTrainDenseGauss = 192000u;
+static_assert(kTrainFineGauss%32u==0 && kTrainFineGauss<kTrainDenseGauss);
+// Density prefix scans at most three blocks per lane. Four slots need two tag bits.
+static_assert(kTrainDenseGauss%32u==0 && kTrainDenseGauss<(1u<<18) && kTrainDenseGauss<=256u*256u*3u);
 inline constexpr uint32_t kTrainMaxTiles = 1764u;
 inline constexpr uint32_t kTrainMaxEntries = 1000000u;
 inline constexpr uint32_t kTrainSlotsPerGauss = 25u;
@@ -137,9 +140,9 @@ public:
     void SetCompactPair(bool on) { compact_pair_=on; }
     void SetDual(bool on) { dual_=on; }
     uint32_t DualSteps() const { return dual_steps_; }
-    void SetFinePool(bool on,bool detail=false) {
+    void SetFinePool(bool on,bool detail=false,bool dense=false) {
         if(ready_)return;
-        capacity_=on?kTrainFineGauss:kTrainMaxGauss;
+        capacity_=on?(dense?kTrainDenseGauss:kTrainFineGauss):kTrainMaxGauss;
         high_side_=on && detail?kTrainDetailSide:336u;
     }
     void SetBank(bool on) { bank_=on; }

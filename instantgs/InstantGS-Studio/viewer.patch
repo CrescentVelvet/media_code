@@ -295,7 +295,7 @@ diff --git a/entry/src/main/cpp/gs_renderer.cpp b/entry/src/main/cpp/gs_renderer
 +        }
 +        LoadCamerasJson(ctx->camerasPath, cams);
 +        PackSplatsToSceneGpuData(splats, ctx->maxSplats, false, true, impMode, &cams, scene, bMin, bMax, cent);
-+        if (scene && scene->numSplats > 0 && scene->numSplats <= 160000 &&
++        if (scene && scene->numSplats > 0 && scene->numSplats <= 192000 &&
 +            studioSh.size() == splats.size() * 48u) {
 +            // PackSplatsToSceneGpuData may filter and sort the input by Morton
 +            // code. The same permutation must be applied to all SH channels.

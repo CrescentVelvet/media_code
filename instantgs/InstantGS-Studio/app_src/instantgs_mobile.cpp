@@ -610,7 +610,7 @@ constexpr float kSsimC1 = 0.0001f;
 constexpr float kSsimC2 = 0.0009f;
 constexpr float kSsimEdge = 0.384397341753f;
 constexpr float kSsimSide = 0.307801329123f;
-constexpr int kMaxGaussians = kTrainFineGauss;
+constexpr int kMaxGaussians = kTrainDenseGauss;
 
 inline float SignF(float x) { return x > 0.f ? 1.f : (x < 0.f ? -1.f : 0.f); }
 inline float CompOf(const V &v, int c) { return c == 0 ? v.x : (c == 1 ? v.y : v.z); }
@@ -2207,7 +2207,9 @@ void Execute(void *,void *ptr) {
     if(largePool && (!model.grow || !grouped || !atomVk || !privateGrad || !gpuDensity ||
                      timed || solo || j.name.find("_GPU08")!=std::string::npos))
         return fail("BIG16 needs fixed-step GROW GROUP SH3 GPUD GPU04 pairs with four slots");
-    if(largePool) model.liveLimit=kTrainFineGauss;
+    const bool denseFine=j.name.find("_BIG19")!=std::string::npos;
+    if(denseFine && !largePool)return fail("BIG19 requires BIG16 fine pool");
+    if(largePool) model.liveLimit=denseFine?kTrainDenseGauss:kTrainFineGauss;
     if (slim && !model.grow) model.liveLimit=64000;
     const int capacity=knob("_MAX",99);
     if (capacity && (capacity<36||!slim||model.grow)) return fail("MAX requires 36..99 and SLIM without GROW");
@@ -2737,7 +2739,7 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetAtom(atomVk);
         vkTrainer->SetMoment(momentVk);
         vkTrainer->SetBank(bankVk);
-        vkTrainer->SetFinePool(largePool,highSide==kTrainDetailSide);
+        vkTrainer->SetFinePool(largePool,highSide==kTrainDetailSide,denseFine);
         vkTrainer->SetCompactPair(compactPair);
         vkTrainer->SetDual(dualGpu);
         // token is one-based. Match CPU k*100 >= pairSteps*percent.
