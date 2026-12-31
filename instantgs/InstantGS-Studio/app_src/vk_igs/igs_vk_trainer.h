@@ -25,6 +25,7 @@ inline constexpr uint32_t kTrainMaxViews = 32u; // Legacy two-level allocation
 // A single packed level reuses the same target buffer for all Studio cameras.
 inline constexpr uint32_t kPackedMaxViews = 40u;
 inline constexpr uint32_t kTrainMaxN = 336u * 336u;
+inline constexpr uint32_t kTrainDetailSide = 432u;
 inline constexpr uint32_t kTrainLowN = 168u * 168u;
 inline constexpr uint32_t kTrainMaxCalls = 4096u;
 inline constexpr uint32_t kTrainTile = 8u;
@@ -136,8 +137,10 @@ public:
     void SetCompactPair(bool on) { compact_pair_=on; }
     void SetDual(bool on) { dual_=on; }
     uint32_t DualSteps() const { return dual_steps_; }
-    void SetFinePool(bool on) {
-        if(!ready_) capacity_=on?kTrainFineGauss:kTrainMaxGauss;
+    void SetFinePool(bool on,bool detail=false) {
+        if(ready_)return;
+        capacity_=on?kTrainFineGauss:kTrainMaxGauss;
+        high_side_=on && detail?kTrainDetailSide:336u;
     }
     void SetBank(bool on) { bank_=on; }
     // Configure before Init. Regression runs reserve the largest variant
@@ -347,11 +350,11 @@ public:
         return true;
     }
     uint32_t StreamCount(unsigned stat) const {
-        return stat<3u ? static_cast<const uint32_t*>(bufs_[B_TILE_META].mapped)[kMetaOverflow+2u+stat] : 0;
+        return stat<3u ? static_cast<const uint32_t*>(bufs_[B_TILE_META].mapped)[OverflowIndex()+2u+stat] : 0;
     }
     // Segment counters at 25..31, between the moment count and the job list.
     uint32_t TileStat(uint32_t bin) const {
-        return bin<7u ? static_cast<const uint32_t*>(bufs_[B_TILE_META].mapped)[kMetaOverflow+25u+bin] : 0u;
+        return bin<7u ? static_cast<const uint32_t*>(bufs_[B_TILE_META].mapped)[OverflowIndex()+25u+bin] : 0u;
     }
     struct Density {
         uint32_t capacity=0, cap=0;
@@ -374,7 +377,7 @@ public:
             d.capacity>capacity_ || !(geometry_&1u) || d.rate<0.f || d.rate>1.f) {
             err="Invalid density event"; return false;
         }
-        auto* m=static_cast<uint32_t*>(bufs_[B_TILE_META].mapped)+kMetaOverflow+5u;
+        auto* m=static_cast<uint32_t*>(bufs_[B_TILE_META].mapped)+OverflowIndex()+5u;
         std::fill_n(m,11u,0u);
         if (!FlushWhole(bufs_[B_TILE_META])) { err="Density counters flush failed"; return false; }
         VkCommandBufferBeginInfo begin{};
@@ -727,7 +730,7 @@ public:
     bool UploadLevelWith(uint32_t count, uint32_t width, Fill fill, std::string& err, Each each) {
         if (!ready_ || count == 0 || count > kPackedMaxViews ||
             VkDeviceSize(count)*width*width*sizeof(IgsFloat4)>bufs_[B_TARGET].size ||
-            (width != 336 && width != 168 && width != 84)) {
+            (width != high_side_ && width != 168 && width != 84)) {
             err = "invalid packed scene"; return false;
         }
         auto* views = static_cast<IgsTrainViewGpu*>(bufs_[B_VIEW].mapped);
@@ -872,13 +875,13 @@ public:
                sweep_ || patch_loss_ || pool_ || reducer_ || moment_ || eye_) {
                 err="Dual pass requires Studio packed SH3 ATOM AFFINE";return false;
             }
-            auto* otherMeta=static_cast<uint32_t*>(second_[B_TILE_META].mapped)+kMetaOverflow;
+            auto* otherMeta=static_cast<uint32_t*>(second_[B_TILE_META].mapped)+OverflowIndex();
             std::fill_n(otherMeta,5u,0u);
             if(profile_)std::fill_n(otherMeta+25u,7u,0u);
             if(!FlushWhole(second_[B_TILE_META])) {err="Dual meta upload failed";return false;}
         }
-        std::fill_n(meta+kMetaOverflow,5u,0u);
-        if(profile_)std::fill_n(meta+kMetaOverflow+25u,7u,0u);
+        std::fill_n(meta+OverflowIndex(),5u,0u);
+        if(profile_)std::fill_n(meta+OverflowIndex()+25u,7u,0u);
         if ((!resume && !FlushWhole(bufs_[B_GAUSS])) || !FlushWhole(bufs_[B_TILE_META])) {
             err = "segment upload flush failed";
             return false;
@@ -917,7 +920,7 @@ public:
             for (int vi = 0; vi < (step.solo ? 1 : 2); ++vi) {
                 const uint32_t vid = vids[vi];
                 if (vid >= n_views_) { err = "view index out of range"; vkEndCommandBuffer(cmd_); return false; }
-                const uint32_t width = step.high ? 336u : step.quarter ? 84u : 168u;
+                const uint32_t width = step.high ? high_side_ : step.quarter ? 84u : 168u;
                 if (packed_width_ ? packed_width_ != width : width == 84u) {
                     err="missing target resolution"; vkEndCommandBuffer(cmd_); return false;
                 }
@@ -1122,16 +1125,16 @@ public:
             err = "segment readback invalidate failed";
             return false;
         }
-        overflow = meta[kMetaOverflow];
+        overflow = meta[OverflowIndex()];
         if(dual_) {
             if(!InvalidateWhole(second_[B_TILE_META]) || !InvalidateWhole(second_[B_WORK])) {
                 err="Dual readback failed";return false;
             }
-            const auto* m=static_cast<const uint32_t*>(second_[B_TILE_META].mapped)+kMetaOverflow;
+            const auto* m=static_cast<const uint32_t*>(second_[B_TILE_META].mapped)+OverflowIndex();
             overflow|=m[0];
             if(profile_) {
-                for(unsigned k=2;k<=4;++k) meta[kMetaOverflow+k]+=m[k];
-                for(unsigned k=25;k<=31;++k) meta[kMetaOverflow+k]+=m[k];
+                for(unsigned k=2;k<=4;++k) meta[OverflowIndex()+k]+=m[k];
+                for(unsigned k=25;k<=31;++k) meta[OverflowIndex()+k]+=m[k];
             }
         }
         if(replay_ && !overflow && paired(steps.back()) && replay_->Capture(steps.back()) &&
@@ -1141,17 +1144,17 @@ public:
                 err="Invalid backward tile snapshot"; return false;
             }
         }
-        dense_tile_max_ = std::max(dense_tile_max_, meta[kMetaOverflow+1]);
+        dense_tile_max_ = std::max(dense_tile_max_, meta[OverflowIndex()+1]);
         const auto* work = static_cast<const IgsFloat4*>(bufs_[B_WORK].mapped);
         dbg_final_x_ = double(work[0].x);
-        dbg_loss_x_ = double(work[size_t(kTrainMaxN)].x);
-        dbg_mse_pixel_ = double(work[size_t(7u * kTrainMaxN)].x);
-        dbg_view_mse_ = double(work[size_t(kWorkViewMseOffset)].x);
+        dbg_loss_x_ = double(work[size_t(PixelCapacity())].x);
+        dbg_mse_pixel_ = double(work[size_t(7u * PixelCapacity())].x);
+        dbg_view_mse_ = double(work[size_t(ViewMseOffset())].x);
         const auto* tg = static_cast<const float*>(bufs_[B_TILE_GRAD].mapped);
         dbg_tilegrad0_ = keep ? 0. : double(tg[0]);
         const auto* tgt = static_cast<const IgsFloat4*>(bufs_[B_TARGET].mapped);
         dbg_target_x_ = double(tgt[0].x);
-        const size_t mse_base = size_t(kWorkViewMseOffset);
+        const size_t mse_base = size_t(ViewMseOffset());
         out_view_mse.resize(size_t(call_index));
         const auto* other=static_cast<const IgsFloat4*>(second_[B_WORK].mapped);
         size_t pos=0;
@@ -1203,7 +1206,7 @@ public:
         const double t0 = NowMs();
         if (!gauss.empty()) std::memcpy(bufs_[B_GAUSS].mapped, gauss.data(), gauss.size() * sizeof(IgsGaussGpu));
         auto* meta = static_cast<uint32_t*>(bufs_[B_TILE_META].mapped);
-        meta[kMetaOverflow] = meta[kMetaOverflow+1] = 0u;
+        meta[OverflowIndex()] = meta[OverflowIndex()+1] = 0u;
         if (!FlushWhole(bufs_[B_GAUSS]) || !FlushWhole(bufs_[B_TILE_META])) {
             err = "forward upload flush failed";
             return false;
@@ -1246,16 +1249,16 @@ public:
             err = "forward readback invalidate failed";
             return false;
         }
-        stats.overflow = meta[kMetaOverflow];
+        stats.overflow = meta[OverflowIndex()];
         stats.tiles = num_tiles;
-        stats.entries = meta[kMetaTotal];
+        stats.entries = meta[MetaTotal()];
         stats.maxTileCount = 0u;
         for (uint32_t t = 0; t < num_tiles; ++t) stats.maxTileCount = std::max(stats.maxTileCount, meta[t]);
         const auto* work = static_cast<const IgsFloat4*>(bufs_[B_WORK].mapped);
         dbg_final_x_ = double(work[0].x);
-        dbg_loss_x_ = double(work[size_t(kTrainMaxN)].x);
-        dbg_mse_pixel_ = double(work[size_t(7u * kTrainMaxN)].x);
-        dbg_view_mse_ = double(work[size_t(kWorkViewMseOffset)].x);
+        dbg_loss_x_ = double(work[size_t(PixelCapacity())].x);
+        dbg_mse_pixel_ = double(work[size_t(7u * PixelCapacity())].x);
+        dbg_view_mse_ = double(work[size_t(ViewMseOffset())].x);
         const auto* tg = static_cast<const float*>(bufs_[B_TILE_GRAD].mapped);
         dbg_tilegrad0_ = double(tg[0]);
         const auto* tgt = static_cast<const IgsFloat4*>(bufs_[B_TARGET].mapped);
@@ -1296,7 +1299,7 @@ private:
         auto keys=static_cast<const uint32_t*>(set[B_TILE_ENTRY].mapped);
         auto last=static_cast<const IgsFloat4*>(set[B_WORK].mapped)+8u*kTrainMaxN;
         constexpr uint32_t jobs=3*kTrainMaxTiles+64, idMask=(1u<<17)-1;
-        uint32_t total=m[kMetaTotal], n=m[kMetaOverflow+16];
+        uint32_t total=m[MetaTotal()], n=m[OverflowIndex()+16];
         if(total>kTrainMaxEntries || n>kMaxJobs || capacity_!=kTrainMaxGauss)return false;
         struct Counts { unsigned degree=0, writes=0, prev=~0u; };
         std::vector<Counts> counts(capacity_);
@@ -1352,8 +1355,11 @@ private:
         return seen==total;
     }
 
-    static constexpr uint32_t kMetaTotal = 3u * kTrainMaxTiles;
-    static constexpr uint32_t kMetaOverflow = 3u * kTrainMaxTiles + 1u;
+    uint32_t high_side_=336u;
+    uint32_t TileCapacity() const {return (high_side_/8u)*(high_side_/8u);}
+    uint32_t MetaTotal() const {return 3u*TileCapacity();}
+    uint32_t OverflowIndex() const {return MetaTotal()+1u;}
+    uint32_t PixelCapacity() const {return high_side_*high_side_;}
     static constexpr uint32_t kMomentRows = 393216u;
 
     // Transpose only at import and export. The density kernels also read
@@ -1387,7 +1393,7 @@ private:
         CopyBank<false>(reinterpret_cast<unsigned char*>(out.data()),
                         static_cast<const unsigned char*>(bufs_[B_GAUSS].mapped),out.size());
     }
-    static constexpr uint32_t kWorkViewMseOffset = 9u * kTrainMaxN;
+    uint32_t ViewMseOffset() const {return 9u*PixelCapacity();}
     static constexpr uint32_t kMaxJobs = (kTrainMaxEntries+63u)/64u+kTrainMaxTiles;
     static constexpr uint32_t kMaskWords = ((kTrainMaxEntries+31u)/32u+kTrainMaxTiles)*64u;
 
@@ -1457,12 +1463,12 @@ private:
             // and the existing final barrier, including both eyes.
             if(pc.u2==3u) {
                 vkCmdBindPipeline(cmd_,VK_PIPELINE_BIND_POINT_COMPUTE,pipes_[P_MID]);
-                vkCmdDispatchIndirect(cmd_,indirect,(kMetaOverflow+32u)*sizeof(uint32_t));
+                vkCmdDispatchIndirect(cmd_,indirect,(OverflowIndex()+32u)*sizeof(uint32_t));
                 vkCmdBindPipeline(cmd_,VK_PIPELINE_BIND_POINT_COMPUTE,pipes_[P_RANK]);
             }
-            vkCmdDispatchIndirect(cmd_,indirect,(kMetaOverflow+20u)*sizeof(uint32_t));
+            vkCmdDispatchIndirect(cmd_,indirect,(OverflowIndex()+20u)*sizeof(uint32_t));
         } else if (slot==P_BB || ((slot==P_BC || slot==P_LEAN || slot==P_BM || slot==P_ATOM || slot==P_ABS || slot==P_MOMENT || slot==P_PACK || slot==P_DOT || slot==P_STRIP || slot==P_PIXEL || slot==P_PAIR || slot==P_FETCH || slot==P_LANE || slot==P_ADD || slot==P_ROW || (slot>=P_HI && slot<=P_ROW_FOLD) || slot==P_TWIN || slot==P_SPAN) && block_backward_)) {
-            vkCmdDispatchIndirect(cmd_,indirect,(kMetaOverflow+16u)*sizeof(uint32_t));
+            vkCmdDispatchIndirect(cmd_,indirect,(OverflowIndex()+16u)*sizeof(uint32_t));
         } else vkCmdDispatch(cmd_, gx, gy, gz);
         if(eyeBatch==1)return;
         if(op_times_ && profile_count_<kOpQueries)
@@ -1508,8 +1514,8 @@ private:
             err="Moment bridge invalidate failed"; return false;
         }
         auto* meta=static_cast<const uint32_t*>(bufs_[B_TILE_META].mapped);
-        auto rows=meta[kMetaOverflow+24u];
-        if(rows>kMomentRows || meta[kMetaOverflow]) {err="Moment bridge overflow";return false;}
+        auto rows=meta[OverflowIndex()+24u];
+        if(rows>kMomentRows || meta[OverflowIndex()]) {err="Moment bridge overflow";return false;}
         auto* data=static_cast<uint32_t*>(bufs_[B_SLOTS].mapped)+kMomentRows;
         if(rows && !reducer_(data,rows,err)) return false;
         if(!FlushWhole(bufs_[B_SLOTS]) || vkBeginCommandBuffer(cmd_,&bi)!=VK_SUCCESS) {
@@ -1797,8 +1803,9 @@ private:
             cpci.stage.pName = "main";
             // Keep the existing 120k allocation on fast and balanced. The
             // larger SH3 bank, plane strides and packed IDs change together.
-            const VkSpecializationMapEntry entry{0,0,sizeof(capacity_)};
-            const VkSpecializationInfo sizes{1,&entry,sizeof(capacity_),&capacity_};
+            const uint32_t params[]={capacity_,high_side_};
+            const VkSpecializationMapEntry entries[]={{0,0,4},{1,4,4}};
+            const VkSpecializationInfo sizes{2,entries,sizeof(params),params};
             if(capacity_!=kTrainMaxGauss) cpci.stage.pSpecializationInfo=&sizes;
             cpci.layout = pl_;
             vr = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipes_[i]);
@@ -1839,18 +1846,20 @@ private:
     bool AllocateBuffers(std::string& err) {
         static_assert(kPackedMaxViews*kTrainMaxN<=kTrainMaxViews*(kTrainMaxN+kTrainLowN));
         static_assert(kPackedMaxViews<=64u, "SH view A uses six bits");
-        quality_base_=9u*kTrainMaxN+kTrainMaxCalls+
-            (StreamSupported() && (!preview_mode_ || tune_ || block_backward_) ?64u*kMaxJobs:0u);
-        const VkDeviceSize target_bytes =
-            VkDeviceSize(kTrainMaxViews) * (VkDeviceSize(kTrainMaxN) + kTrainLowN) * sizeof(IgsFloat4);
+        const uint32_t extraTiles=TileCapacity()-kTrainMaxTiles;
+        const uint32_t jobs=kMaxJobs+extraTiles;
+        const uint32_t maskWords=kMaskWords+64u*extraTiles;
+        quality_base_=ViewMseOffset()+kTrainMaxCalls+
+            (StreamSupported() && (!preview_mode_ || tune_ || block_backward_) ?64u*jobs:0u);
+        const VkDeviceSize target_bytes=VkDeviceSize(kPackedMaxViews)*PixelCapacity()*sizeof(IgsFloat4);
         const bool ok =
             EnsureBuffer(bufs_[B_GAUSS], StateBytes(), true, err) &&
             EnsureBuffer(bufs_[B_PROJ], VkDeviceSize(capacity_) * sizeof(IgsTrainProjGpu), false, err) &&
             EnsureBuffer(bufs_[B_VIEW], VkDeviceSize(kPackedMaxViews) * sizeof(IgsTrainViewGpu), false, err) &&
             EnsureBuffer(bufs_[B_TARGET], target_bytes, false, err) &&
             EnsureBuffer(bufs_[B_WORK], (VkDeviceSize(quality_base_)+quality_views_*kQualityCells) * sizeof(IgsFloat4), true, err) &&
-            EnsureBuffer(bufs_[B_TILE_META], (VkDeviceSize(3) * kTrainMaxTiles + 64 + kMaxJobs +
-                         (StreamSupported() && (!preview_mode_ || lean_==3u)?kMaskWords:0u)) * sizeof(uint32_t), false, err) &&
+            EnsureBuffer(bufs_[B_TILE_META], (VkDeviceSize(3) * TileCapacity() + 64 + jobs +
+                         (StreamSupported() && (!preview_mode_ || lean_==3u)?maskWords:0u)) * sizeof(uint32_t), false, err) &&
             EnsureBuffer(bufs_[B_TILE_ENTRY], VkDeviceSize(kTrainMaxEntries) * sizeof(uint32_t), false, err) &&
             EnsureBuffer(bufs_[B_SLOTS], (reducer_ ? VkDeviceSize(kMomentRows)*(half_rows_?33u:65u)
                         : VkDeviceSize(capacity_)*kTrainSlotsPerGauss)*sizeof(uint32_t), false, err) &&

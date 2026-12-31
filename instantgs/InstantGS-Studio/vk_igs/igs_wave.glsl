@@ -38,7 +38,7 @@ void wave_forward() {
     if(gl_LocalInvocationIndex==0u && count>0u) {
         uint n=(count+63u)/64u;
         uint first=atomicAdd(tileMeta[kJobs],n);
-        for(uint k=0;k<n;++k) tileMeta[kJobBase+first+k]=tile|(k<<11u);
+        for(uint k=0;k<n;++k) tileMeta[kJobBase+first+k]=tile|(k<<kTileBits);
     }
     bool ok=x<int(pc.u0) && y<int(pc.u1),full=ok && y+4<int(pc.u1);
     vec3 c0=vec3(0.0),c1=vec3(0.0);

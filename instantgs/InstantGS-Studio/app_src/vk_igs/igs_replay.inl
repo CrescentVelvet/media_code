@@ -52,8 +52,8 @@ bool ReplayBackward(const StepDesc& step, std::string& err) {
         auto tg=static_cast<const float*>(b[B_TILE_GRAD].mapped);
         auto flags=static_cast<const uint32_t*>(b[B_SLOTS].mapped)+capacity_;
         auto& ref=eyes[eye];
-        ref.jobs=meta[kMetaOverflow+16];
-        if(!ref.jobs || ref.jobs>kMaxJobs || meta[kMetaTotal]>kTrainMaxEntries) {
+        ref.jobs=meta[OverflowIndex()+16];
+        if(!ref.jobs || ref.jobs>kMaxJobs || meta[MetaTotal()]>kTrainMaxEntries) {
             err="Invalid replay dispatch"; return false;
         }
         // At 84px the last tile row/column is only half full. Check the real
@@ -62,7 +62,7 @@ bool ReplayBackward(const StepDesc& step, std::string& err) {
             const unsigned n=tiles*tiles;
             std::vector<unsigned> offsets(n+1);
             for(unsigned t=0;t<n;++t) {
-                if(meta[t]>meta[kMetaTotal]) { err="Invalid 84px tile size";return false; }
+                if(meta[t]>meta[MetaTotal()]) { err="Invalid 84px tile size";return false; }
                 offsets[t+1]=offsets[t]+(meta[t]+63u)/64u;
             }
             if(offsets[n]!=ref.jobs) { err="Missing 84px checkpoint jobs";return false; }
@@ -75,7 +75,7 @@ bool ReplayBackward(const StepDesc& step, std::string& err) {
             }
         }
         ref.degree.resize(capacity_);
-        for(unsigned i=0;i<meta[kMetaTotal];++i) {
+        for(unsigned i=0;i<meta[MetaTotal()];++i) {
             unsigned id=keys[i]&0x1ffffu;
             if(id>=capacity_ || ++ref.degree[id]>25) { err="Invalid replay key";return false; }
         }
@@ -134,7 +134,7 @@ bool ReplayBackward(const StepDesc& step, std::string& err) {
             BindEye(eye!=0);
             if(slot==P_REPLAY_RESET)vkCmdDispatch(cmd_,(4u*capacity_+63)/64,1,1);
             else vkCmdDispatchIndirect(cmd_,(eye?second_:bufs_)[B_TILE_META].buf,
-                                       (kMetaOverflow+16u)*sizeof(uint32_t));
+                                       (OverflowIndex()+16u)*sizeof(uint32_t));
         }
     };
     // Warm up once, then rotate the order. One separate, untimed validation

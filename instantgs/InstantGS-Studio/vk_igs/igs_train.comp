@@ -419,10 +419,13 @@ layout(push_constant) uniform Push {
     float transCut;
 } pc;
 
-const uint kMaxTiles = 1764u;
+// Specialize the work and metadata strides only for full-frame fine detail.
+layout(constant_id=1) const uint kHighSide=336u;
+const uint kMaxTiles = (kHighSide/8u)*(kHighSide/8u);
+const uint kTileBits = kHighSide>336u?12u:11u;
 const uint kMaxEntries = 1000000u;
 const uint kSlotsPerGauss = 25u;
-const uint kMaxN = 112896u;
+const uint kMaxN = kHighSide*kHighSide;
 const uint kMaxCalls = 4096u;
 const uint kTilesMetaTotal = 3u * kMaxTiles;
 const uint kTilesMetaOverflow = 3u * kMaxTiles + 1u;
@@ -779,7 +782,8 @@ shared uint tooLarge;
 shared uint largeCount,midCount;
 void prefix() {
     uint tid = gl_LocalInvocationID.x;
-    uint first = tid * 7u, last = min(pc.u0, first + 7u);
+    uint span=(pc.u0+255u)/256u;
+    uint first = tid*span, last = min(pc.u0,first+span);
     uint total = 0u, largest = 0u;
     if (tid == 0u) {tooLarge = 0u;largeCount=0u;midCount=0u;}
     bool lists=(pc.u1|pc.u2)!=0u;
@@ -1251,7 +1255,7 @@ void pair_forward() {
     if (enabled(kCheckpoint) && lane==0u && count>0u) {
         uint n=splitTile?(count+kChunk-1u)/kChunk:1u;
         uint first=atomicAdd(tileMeta[kJobs],n);
-        for (uint k=0;k<n;++k) tileMeta[kJobBase+first+k]=tile|(k<<11u);
+        for (uint k=0;k<n;++k) tileMeta[kJobBase+first+k]=tile|(k<<kTileBits);
     }
     if (x>=int(pc.u0) || y>=int(pc.u1)) return;
     bool full=y+4<int(pc.u1);
@@ -1333,7 +1337,7 @@ void raster_forward() {
     if (enabled(kCheckpoint) && gl_LocalInvocationIndex==0u && count>0u) {
         uint n=(count+kChunk-1u)/kChunk;
         uint first=atomicAdd(tileMeta[kJobs],n);
-        for (uint k=0;k<n;++k) tileMeta[kJobBase+first+k]=tile|(k<<11u);
+        for (uint k=0;k<n;++k) tileMeta[kJobBase+first+k]=tile|(k<<kTileBits);
     }
 #endif
 #ifdef K_FORWARD_CACHE
@@ -1731,7 +1735,7 @@ void backward() {
 #else
     uint job=enabled(kCheckpoint)?tileMeta[kJobBase+gl_WorkGroupID.x]:gl_WorkGroupID.x;
 #endif
-    uint tile=job&2047u, chunk=job>>11u, start=chunk*kChunk;
+    uint tile=job&((1u<<kTileBits)-1u), chunk=job>>kTileBits, start=chunk*kChunk;
 #else
     uint tile = gl_WorkGroupID.x;
 #endif

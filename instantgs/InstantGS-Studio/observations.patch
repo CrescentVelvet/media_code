@@ -54,7 +54,7 @@
          for (int k : captureOrder) {
              CameraPose cam;
              auto rot=(useAr ? arFrames[k].R_ar_w2c : kfRw2c[k]).T();
-@@ -5597,13 +5598,18 @@
+@@ -5597,13 +5598,19 @@
              cam.width=cam.height=igs::Side;
              if (!(cam.K[0]>0 && cam.K[4]>0) ||
                  !std::all_of(cam.c2w,cam.c2w+16,[](float f){return std::isfinite(f);})) continue;
@@ -62,6 +62,7 @@
              tr.igsFrames.push_back(kfSrcIdx[k]);
              data.cameras.push_back(cam);
              data.rgb.push_back(std::move(images[k]));
++            data.rawPaths.push_back(allRecords[kfSrcIdx[k]].path);
          }
 +        data.observed.resize(data.cameras.size());
          if (useAr) data.landmarks=std::move(score.points);

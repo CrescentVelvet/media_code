@@ -124,6 +124,38 @@ struct View {
     }
 };
 
+// 1008 -> 432 is exactly 7:3. Each output footprint intersects three
+// source pixels per axis, with integer overlap weights summing to seven.
+static bool LoadDetail(const std::string& path,std::vector<uint8_t>& out) {
+    constexpr int side=kTrainDetailSide, src=1008;
+    static_assert(side*7==src*3);
+    FILE* fp=std::fopen(path.c_str(),"rb");
+    if(!fp)return false;
+    uint32_t header[4]{};
+    std::vector<uint8_t> raw(src*src*3);
+    bool ok=std::fread(header,sizeof(header),1,fp)==1 && header[0]==0x31424752u &&
+        header[1]==src && header[2]==src && header[3]==3 &&
+        std::fread(raw.data(),1,raw.size(),fp)==raw.size();
+    std::fclose(fp);
+    if(!ok)return false;
+    constexpr int w[3][3]={{3,3,1},{2,3,2},{1,3,3}};
+    out.resize(side*side*3);
+    for(int y=0;y<side;++y)for(int x=0;x<side;++x) {
+        const uint8_t* p=raw.data()+3*((7*y/3)*src+7*x/3);
+        const auto& wx=w[x%3];
+        const auto& wy=w[y%3];
+        for(int c=0;c<3;++c) {
+            int sum=0;
+            for(int j=0;j<3;++j) {
+                const auto* q=p+3*j*src+c;
+                sum+=wy[j]*(wx[0]*q[0]+wx[1]*q[3]+wx[2]*q[6]);
+            }
+            out[3*(y*side+x)+c]=uint8_t((sum+24)/49);
+        }
+    }
+    return true;
+}
+
 // Only points observed by this camera certify a surface. A single occupied
 // cell, or empty space behind the nearest surface, gives no evidence.
 static IgsVkTrainer::GuardView GuardCamera(const View& v,const Input& input,size_t id,int& cells) {
@@ -2540,6 +2572,18 @@ void Execute(void *,void *ptr) {
         return fail("Replay needs balanced VEC2 (GPU30 for 84/168), four slots, compact pairs and no TRACE");
     if(dualGpu && (!cacheLevel || !bankVk || !atomVk || solo || externalMoments))
         return fail("GPU02 needs Studio IM02 paired ATOM without external moments");
+    const bool requestDetail=j.name.find("_HD432")!=std::string::npos;
+    if(requestDetail && (!largePool || !cacheLevel || !imQuality || !dualGpu || replay || traceVk || timed))
+        return fail("HD432 requires packed fine training");
+    std::vector<std::vector<uint8_t>> detail;
+    int highSide=W;
+    if(requestDetail && input.rawPaths.size()==size_t(n)) {
+        detail.resize(n);
+        TrainFor(n,[&](int i,int){ LoadDetail(input.rawPaths[i],detail[i]); });
+        if(std::all_of(detail.begin(),detail.end(),[](const auto& v){return !v.empty();}))
+            highSide=kTrainDetailSide;
+        else detail.clear(); // Legacy clips may no longer have raw frames.
+    }
     uint32_t dualSteps=0;
     int packedWidth=0, targetUploads=0;
     uint64_t targetBytes=0;
@@ -2603,16 +2647,23 @@ void Execute(void *,void *ptr) {
                     }
                     return;
                 }
-                const auto &rgb=width==W?v.hi:width==W/2?v.lo:v.quarter;
                 auto *pixels=dst;
-                for (const auto &p:rgb) *dst++={p.x,p.y,p.z,0.f};
+                if(width==kTrainDetailSide) {
+                    const auto& raw=detail[ids[i]];
+                    constexpr float scale=1.f/255.f;
+                    for(size_t j=0;j<raw.size();j+=3)
+                        *dst++={raw[j]*scale,raw[j+1]*scale,raw[j+2]*scale,0.f};
+                } else {
+                    const auto &rgb=width==W?v.hi:width==W/2?v.lo:v.quarter;
+                    for(const auto &p:rgb)*dst++={p.x,p.y,p.z,0.f};
+                }
                 // Reuse target alpha. Taper to zero outside the face, keep
                 // the original MSE for scheduling and ignore the 84px level.
                 const auto &f=faces[ids[i]];
                 if(width>=W/2 && f.w>0) {
                     float cx=(f.x+.5f*f.w)*width,cy=(f.y+.5f*f.h)*width;
                     float rx=.72f*f.w*width,ry=.72f*f.h*width;
-                    float gain=boostFace*(width==W?.1f:.05f);
+                    float gain=boostFace*(width==highSide?.1f:.05f);
                     for(int y=std::max(0,int(cy-ry));y<std::min(width,int(cy+ry+1));++y)
                     for(int x=std::max(0,int(cx-rx));x<std::min(width,int(cx+rx+1));++x) {
                         float dx=(x+.5f-cx)/rx,dy=(y+.5f-cy)/ry;
@@ -2670,7 +2721,7 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetAtom(atomVk);
         vkTrainer->SetMoment(momentVk);
         vkTrainer->SetBank(bankVk);
-        vkTrainer->SetFinePool(largePool);
+        vkTrainer->SetFinePool(largePool,highSide==kTrainDetailSide);
         vkTrainer->SetCompactPair(compactPair);
         vkTrainer->SetDual(dualGpu);
         // token is one-based. Match CPU k*100 >= pairSteps*percent.
@@ -2823,7 +2874,7 @@ void Execute(void *,void *ptr) {
             uint32_t ov=0; std::string segErr;
             std::vector<double> vmse;
             bool ok=true;
-            const int levelWidth=step>=lowSteps?W:step<quarterSteps?W/4:W/2;
+            const int levelWidth=step>=lowSteps?highSide:step<quarterSteps?W/4:W/2;
             if(cacheLevel) {
                 // Segment boundaries already split at both pyramid transitions.
                 // Keep global view IDs for projection, target lookup and SH gradients.
@@ -2833,6 +2884,7 @@ void Execute(void *,void *ptr) {
                     std::iota(ids.begin(),ids.end(),0);
                     ok=uploadViews(ids,segErr,levelWidth);
                     if(ok)packedWidth=levelWidth;
+                    if(ok && levelWidth==kTrainDetailSide)detail.clear();
                     vkSegUploadMs+=MonoNowMs()-t;
                 }
             } else if (streamViews) {
@@ -3395,7 +3447,7 @@ void Execute(void *,void *ptr) {
      <<",\"gpuFourSlots\":"<<(fourSlots?"true":"false")
      <<",\"gpuHighReduce\":"<<(hiReduceFast?"true":"false")
      <<",\"gpuPair\":"<<dualSteps
-     <<",\"imPacked\":"<<(cacheLevel?"true":"false")
+     <<",\"highSide\":"<<highSide<<",\"imPacked\":"<<(cacheLevel?"true":"false")
      <<",\"imTargetUploads\":"<<targetUploads<<",\"imTargetBytes\":"<<targetBytes
      <<",\"imDepthViews\":"<<depthViews<<",\"imDepthCells\":"<<depthCells
      <<",\"imGuardPasses\":"<<guardPasses<<",\"imAttenuated\":"<<attenuated
@@ -3568,7 +3620,7 @@ void Execute(void *,void *ptr) {
           <<",\"stateInBytes\":"<<stateInBytes<<",\"stateOutBytes\":"<<stateOutBytes<<",\"vkPhases\":[";
         for (int i=0;i<3;++i) {
             const auto &a=traces[i];
-            r<<(i?",":"")<<"{\"side\":"<<(84<<i)<<",\"steps\":"<<a.steps<<",\"meanLive\":"<<a.liveSum/std::max(1,a.steps)
+            r<<(i?",":"")<<"{\"side\":"<<(i==2?highSide:(84<<i))<<",\"steps\":"<<a.steps<<",\"meanLive\":"<<a.liveSum/std::max(1,a.steps)
               <<",\"entries\":"<<a.counters[0]<<",\"backwards\":"<<a.counters[1]<<",\"writes\":"<<a.counters[2]
               <<",\"gpuMs\":"<<a.gpu<<",\"samples\":"<<a.samples;
             if(traceVk) {
