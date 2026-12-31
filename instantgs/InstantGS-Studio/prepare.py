@@ -52,6 +52,13 @@ def materialize(reference):
         camera.write_bytes(camera.read_bytes().replace(b"\r\n", b"\n"))
         patch(tmp, "viewer.patch", "capture.patch", "trajectory.patch")
         patch(tmp, "observations.patch")
+        # Pose dispatches use 4/6 lanes while training uses 8. Workers that
+        # had no work must acknowledge the generation before curFn_ changes.
+        common = target / "gs_npu_common.h"
+        inject(common, 'const int dispatchWorkers = clamped - 1;',
+               'const int dispatchWorkers = maxThreads_ - 1;')
+        inject(common, 'if (fnPtr && tid < active) {\n                (*fnPtr)(tid);',
+               'if (fnPtr) {\n                if (tid < active) (*fnPtr)(tid);')
         app = ROOT / "app_src"
         shutil.copy2(app / "rolling_capture.inl",target / "rolling_capture.inl")
         inject(camera, '#include "studio_motion.h"', '#include "studio_motion.h"\n#include <fstream>')
