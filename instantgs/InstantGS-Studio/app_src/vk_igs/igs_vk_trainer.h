@@ -9,6 +9,7 @@
 #include <functional>
 #include <string>
 #include <vector>
+#include <map>
 
 #include "spirv_igs_train.h"
 
@@ -297,6 +298,9 @@ public:
     double DebugTargetX() const { return dbg_target_x_; }
     double DebugTileGrad0() const { return dbg_tilegrad0_; }
     void SetProfile(bool on) { profile_ = on; }
+    struct OpTime { double ms=0; uint32_t calls=0; };
+    using OpTimes = std::map<std::string,OpTime>;
+    void SetOpTimes(OpTimes* out) { op_times_=out; }
     bool RankSupported() const { return StreamSupported() && shared_bytes_>=24576u; }
     void SetRankSort(bool on,bool adaptive=false) { rank_sort_=on; adaptive_rank_=adaptive; }
     void SetFusion(bool on,bool merge=false,uint32_t lean=0) {
@@ -670,6 +674,7 @@ public:
             if (pl_ != VK_NULL_HANDLE) { vkDestroyPipelineLayout(device_, pl_, nullptr); pl_ = VK_NULL_HANDLE; }
             if (dsl_ != VK_NULL_HANDLE) { vkDestroyDescriptorSetLayout(device_, dsl_, nullptr); dsl_ = VK_NULL_HANDLE; }
             if (desc_pool_ != VK_NULL_HANDLE) { vkDestroyDescriptorPool(device_, desc_pool_, nullptr); desc_pool_ = VK_NULL_HANDLE; }
+            if (op_pool_) { vkDestroyQueryPool(device_,op_pool_,nullptr); op_pool_=VK_NULL_HANDLE; }
             if (query_pool_ != VK_NULL_HANDLE) { vkDestroyQueryPool(device_, query_pool_, nullptr); query_pool_ = VK_NULL_HANDLE; }
             if (fence_ != VK_NULL_HANDLE) { vkDestroyFence(device_, fence_, nullptr); fence_ = VK_NULL_HANDLE; }
             if (cmd_pool_ != VK_NULL_HANDLE) { vkDestroyCommandPool(device_, cmd_pool_, nullptr); cmd_pool_ = VK_NULL_HANDLE; }
@@ -835,6 +840,21 @@ public:
         if (lean_ && ((stream_flags_&192u)!=192u || (cache_mode_&2u))) {
             err="Lean backward needs OCC, SPARSE and no backward cache"; return false;
         }
+        if (op_times_) {
+            if (!TimestampSupported() || steps.size()>16 || profile_ || reducer_ || replay_) {
+                err="Invalid full-segment profiling configuration"; return false;
+            }
+            if (!op_pool_) {
+                VkQueryPoolCreateInfo info{};
+                info.sType=VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+                info.queryType=VK_QUERY_TYPE_TIMESTAMP;
+                info.queryCount=kOpQueries;
+                if (vkCreateQueryPool(device_,&info,nullptr,&op_pool_)!=VK_SUCCESS) {
+                    err="Cannot allocate operator timestamps"; return false;
+                }
+            }
+            op_order_.clear();
+        }
         if (gauss.size() > capacity_) { err = "too many gaussians"; return false; }
         if ((stream_flags_&192u) && (!StreamSupported() || PortableBackward() || pipeline_backward_ ||
                 !(geometry_&1u))) { err="Stream requires 32-lane compute arithmetic, vote and shuffle"; return false; }
@@ -874,6 +894,7 @@ public:
         profile_ms_.clear();
         profile_count_ = 0u;
         profile_empty_=0u;
+        if(op_times_)vkCmdResetQueryPool(cmd_,op_pool_,0,kOpQueries);
         if (profile_ && query_pool_ != VK_NULL_HANDLE && timestamp_valid_bits_ != 0u) {
             vkCmdResetQueryPool(cmd_, query_pool_, 0u, 64u);
         }
@@ -1061,6 +1082,20 @@ public:
             return false;
         }
         const double tg1 = NowMs();
+        if (op_times_) {
+            std::vector<uint64_t> ticks(profile_count_);
+            if (profile_count_!=2*op_order_.size() || !profile_count_ ||
+                vkGetQueryPoolResults(device_,op_pool_,0,profile_count_,ticks.size()*sizeof(uint64_t),
+                    ticks.data(),sizeof(uint64_t),VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WAIT_BIT)!=VK_SUCCESS) {
+                err="Incomplete operator timestamps"; return false;
+            }
+            const uint64_t mask=~uint64_t(0)>>(64u-timestamp_valid_bits_);
+            for(size_t i=0;i<op_order_.size();++i) {
+                auto& value=(*op_times_)[op_names_[op_order_[i]]];
+                value.ms+=double((ticks[2*i+1]-ticks[2*i])&mask)*double(timestamp_period_)/1e6;
+                ++value.calls;
+            }
+        }
         if (profile_ && query_pool_ != VK_NULL_HANDLE && timestamp_valid_bits_ != 0u && profile_count_ >= 2u) {
             std::vector<uint64_t> ts(profile_count_, 0u);
             VkResult qr = vkGetQueryPoolResults(device_, query_pool_, 0u, profile_count_,
@@ -1404,6 +1439,12 @@ private:
         // A diagnostic draw is optional and must not shift the second eye's slots.
         const bool record_ts = profile_ && slot!=P_QUALITY && slot!=P_GUARD &&
                                TimestampSupported() && profile_count_+(eyeBatch==2?1u:2u)<=54u;
+        // One interval spans both eyes for paired work, or one eye during scoring.
+        if(op_times_ && eyeBatch!=2) {
+            op_order_.push_back(slot);
+            if(profile_count_<kOpQueries)
+                vkCmdWriteTimestamp(cmd_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,op_pool_,profile_count_++);
+        }
         if (record_ts && eyeBatch!=2) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pool_, profile_count_++);
         vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_[slot]);
         vkCmdPushConstants(cmd_, pl_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &pc);
@@ -1420,6 +1461,8 @@ private:
             vkCmdDispatchIndirect(cmd_,indirect,(kMetaOverflow+16u)*sizeof(uint32_t));
         } else vkCmdDispatch(cmd_, gx, gy, gz);
         if(eyeBatch==1)return;
+        if(op_times_ && profile_count_<kOpQueries)
+            vkCmdWriteTimestamp(cmd_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,op_pool_,profile_count_++);
         if (record_ts) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pool_, profile_count_++);
         VkMemoryBarrier mb{};
         mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -1731,6 +1774,7 @@ private:
             if (((i==P_PAIR || i==P_FETCH || i==P_LANE || i==P_ADD || i==P_ROW || (i>=P_HI && i<=P_ROW_FOLD) || i==P_TWIN || i==P_SPAN || i==P_STRIP || i==P_PIXEL || i==P_DOT || i==P_ATOM || i==P_ABS || i==P_MOMENT || i==P_PACK || i==P_MOMENT_APPLY) && !SupportsAtom()) || !Needed(i)) continue;
             VkShaderModuleCreateInfo smci{};
             smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            op_names_[i]=spvs[i].name;
             smci.codeSize = spvs[i].bytes;
             smci.pCode = spvs[i].words;
             VkShaderModule sm = VK_NULL_HANDLE;
@@ -2019,6 +2063,12 @@ private:
     VkQueryPool query_pool_ = VK_NULL_HANDLE;
     uint32_t timestamp_valid_bits_ = 0u;
     float timestamp_period_ = 1.0f;
+    // Full-segment timing is opt-in. TRACE retains its legacy first-pair layout.
+    static constexpr uint32_t kOpQueries=16u*64u;
+    OpTimes* op_times_=nullptr;
+    VkQueryPool op_pool_=VK_NULL_HANDLE;
+    const char* op_names_[P_COUNT]{};
+    std::vector<PipelineSlot> op_order_;
     bool profile_ = false;
     bool pipeline_backward_ = false;
     bool portable_backward_ = false, shuffle32_ = false;

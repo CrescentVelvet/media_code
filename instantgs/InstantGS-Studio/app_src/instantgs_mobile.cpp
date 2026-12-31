@@ -2408,6 +2408,7 @@ void Execute(void *,void *ptr) {
         uint64_t counters[3]{},hist[7]{};
         double gpu=0, liveSum=0;
         double parts[14]{};
+        IgsVkTrainer::OpTimes operators;
     };
     PhaseTrace traces[3];
     int stateUploads=0, stateDownloads=0;
@@ -2520,6 +2521,9 @@ void Execute(void *,void *ptr) {
     if(lowVariant!=IgsVkTrainer::MidRow && (midVariant!=IgsVkTrainer::MidVectorFold ||
        !quarterSteps || replay))
         return fail("84 backward variants require balanced GPU34 without replay");
+    const bool opTimes=j.name.find("_OPTIMES")!=std::string::npos;
+    if(opTimes && (traceVk || replay || !vkShape || !dualGpu || timed || externalMoments))
+        return fail("OPTIMES requires fixed dual GPU training without TRACE or replay");
     if(replay84 && midVariant!=IgsVkTrainer::MidVectorFold)
         return fail("RPLAY84 needs balanced GPU30 and GPU34");
     if(replay && (hiVariant!=((replay168 || replay84)?24u:5u) || hiReduce || tileCut!=128u || traceVk ||
@@ -2834,9 +2838,11 @@ void Execute(void *,void *ptr) {
             }
             if (tuneVk) vkTrainer->SetStream(occVk,sparseVk,traceVk,warpVk,step<lowSteps || tileCut!=0u,step<quarterSteps?1u:0u);
             vkTrainer->SetProfile(traceVk);
+            if(opTimes)vkTrainer->SetOpTimes(&traces[step>=lowSteps?2:step<quarterSteps?0:1].operators);
             if (ok) ok=vkTrainer->RunSegment(inG,seg,model.depthUnit,tm,ov,vmse,outG,segErr,resume,residentVk,
                                              bpStats?&backwardStats:nullptr);
             vkTrainer->SetProfile(false);
+            if(opTimes)vkTrainer->SetOpTimes(nullptr);
 #ifdef IGS_ENABLE_MOMENT_NPU
             if(externalMoments) {
                 bridgeMs=vkTrainer->MomentBridgeMs();
@@ -3561,6 +3567,15 @@ void Execute(void *,void *ptr) {
                 for(int k=0;k<6;++k)r<<(k?",":"")<<a.hist[k];
                 r<<"],\"pairStages\":[\"clear\",\"project\",\"count\",\"prefix\",\"fill\",\"sort\",\"forward\","
                     "\"lossBase\",\"loss1\",\"loss2\",\"mse\",\"backward\",\"reduceAndUpdate\",\"adam\"]";
+            }
+            if(opTimes) {
+                r<<",\"operators\":{";
+                bool first=true;
+                for(const auto& [key,value]:a.operators) {
+                    r<<(first?"":",")<<"\""<<key<<"\":{\"calls\":"<<value.calls<<",\"ms\":"<<value.ms<<"}";
+                    first=false;
+                }
+                r<<"}";
             }
             r<<",\"pairMs\":[";
             for (int k=0;k<14;++k) r<<(k?",":"")<<a.parts[k]/std::max(1,a.samples);
