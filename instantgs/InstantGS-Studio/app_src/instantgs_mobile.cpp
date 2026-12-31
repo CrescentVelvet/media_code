@@ -2475,7 +2475,8 @@ void Execute(void *,void *ptr) {
     if(bpStats && ((hiVariant!=5u && hiVariant!=12u) || hiReduce || tileCut!=128u))
         return fail("BPSTAT needs VEC2, TC128 and four private slots");
     const uint32_t hiSlots=!hiReduce?0u:j.name.find("_SLOT2")!=std::string::npos?2u:
-        j.name.find("_SLOT6")!=std::string::npos?6u:8u;
+        j.name.find("_SLOT5")!=std::string::npos?5u:j.name.find("_SLOT6")!=std::string::npos?6u:8u;
+    if(largePool && hiSlots>4u)return fail("Fine pool only supports four private slots");
     if(hiReduce && !privateGrad) return fail("GPU08 needs GPU04");
     const bool shPlanes=j.name.find("_GPU14")!=std::string::npos;
     if(shPlanes && (!compactPair || !privateGrad || !grouped || desiredSH!=3))
