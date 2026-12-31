@@ -2447,6 +2447,8 @@ void Execute(void *,void *ptr) {
     if(tileCut && (!tuneVk || !light || !atomVk || !occVk || !duoVk || waveUntil>=336u))
         return fail("GPU03 needs Studio TUNE LIGHT ATOM and 336 DUO");
     const bool hiBack=j.name.find("_GPU06")!=std::string::npos;
+    IgsVkTrainer::ReplayLog replayLog;
+    const bool replay=j.name.find("_RPLAY")!=std::string::npos;
     IgsVkTrainer::BackwardStats backwardStats;
     const bool bpStats=traceVk && j.name.find("_BPSTAT")!=std::string::npos;
     const uint32_t hiVariant=!hiBack?0u:
@@ -2487,6 +2489,9 @@ void Execute(void *,void *ptr) {
     if(shPlanes && (fourSlots || hiReduceFast)) return fail("GPU14 uses its own reduction pipeline");
     if(hiReduceFast && (!privateGrad || !compactPair)) return fail("GPU09 needs GPU04 and GPU05");
     const bool dualGpu=j.name.find("_GPU02")!=std::string::npos;
+    if(replay && (hiVariant!=5u || hiReduce || tileCut!=128u || traceVk ||
+                  !dualGpu || !compactPair || largePool))
+        return fail("RPLAY needs non-TRACE balanced VEC2, four slots and compact dual eyes");
     if(dualGpu && (!cacheLevel || !bankVk || !atomVk || solo || externalMoments))
         return fail("GPU02 needs Studio IM02 paired ATOM without external moments");
     uint32_t dualSteps=0;
@@ -2631,6 +2636,7 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetRaster(waveUntil,laneVk);
         vkTrainer->SetTileCut(tileCut);
         vkTrainer->SetHighBackward(hiVariant);
+        vkTrainer->SetReplay(replay?&replayLog:nullptr);
         vkTrainer->SetHighSort(sortVariant);
         vkTrainer->SetHighSlots(hiSlots);
         vkTrainer->SetHighReduce(hiReduceFast,fourSlots,shPlanes);
@@ -3328,6 +3334,7 @@ void Execute(void *,void *ptr) {
      <<",\"gpuTile\":"<<tileCut
      <<",\"gpuHighBackward\":"<<hiVariant;
     backwardStats.Write(r);
+    replayLog.Write(r);
     r
      <<",\"gpuHighSort\":"<<sortVariant
      <<",\"gpuHighSlots\":"<<hiSlots

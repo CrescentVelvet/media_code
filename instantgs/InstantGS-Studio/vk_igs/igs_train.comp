@@ -1,4 +1,8 @@
 #version 450
+#if defined(K_REPLAY_MASK) || defined(K_REPLAY_READ) || defined(K_REPLAY_MATH) || defined(K_REPLAY_SUM) || defined(K_REPLAY_STORE)
+#define IGS_REPLAY_SINK
+#define K_BACKWARD_VEC2
+#endif
 // Keep marker handling and indirect argument rewriting out of standard kernels.
 #ifdef K_MIXED_PROJECT
 #define K_GROUP_PROJECT
@@ -1749,6 +1753,11 @@ void backward() {
     float remain1=dot(grad1,final1-cpre1);
 #endif
 #endif
+#ifdef IGS_REPLAY_SINK
+    // One observable result per job, in front of the four flag planes.
+    // Keep both pixel states live even in the traversal-only shader.
+    float sink=dot(grad0+grad1+final0+final1+cpre0+cpre1,vec3(1.0))+tpre0+tpre1;
+#endif
 #if defined(K_BACKWARD_MASK)
     for (uint batch=0u;batch<count;batch+=32u) {
         uint addr=hitPtr+(batch/32u)*64u;
@@ -1826,7 +1835,9 @@ void backward() {
 #endif
         uint id=entry&kIdMask;
         ProjGpu p;
+#ifndef K_REPLAY_MASK
         p.uvIa=proj[id].uvIa; p.rgbWide=proj[id].rgbWide; p.conic=proj[id].conic;
+#endif
         p.bbox=ivec4(0); p.geo=vec4(0.0); p.rgbWide.w=0.0;
 #endif
 #elif defined(K_BACKWARD_CACHE)
@@ -1847,6 +1858,13 @@ void backward() {
         uint entry = tileEntries[off + i];
         uint id = entry & kIdMask;
         ProjGpu p = read_proj(id);
+#endif
+#if defined(K_REPLAY_MASK) || defined(K_REPLAY_READ)
+        sink+=float(entry)+float((bits0>>j)&1u)+float((bits1>>j)&1u);
+#ifdef K_REPLAY_READ
+        sink+=dot(p.uvIa,vec4(1.0))+dot(p.rgbWide.xyz+p.conic.xyz,vec3(1.0));
+#endif
+        continue;
 #endif
         vec4 uv = p.uvIa;
         vec4 rw = p.rgbWide;
@@ -2007,6 +2025,10 @@ void backward() {
 #ifndef K_BACKWARD_MASK
         if (enabled(kSparse) && !subgroupAny(contributes)) continue;
 #endif
+#ifdef K_REPLAY_MATH
+        sink+=gx+gy+gz+gu+gv+gs+ga+gxyyy.x+gxyyy.y;
+        continue;
+#endif
         ++writes;
 #ifndef K_BACKWARD_ATOM
         if (lane==0u) gaussSlots[(entry>>kIdBits)*kMaxGauss+id]=off+i;
@@ -2101,6 +2123,12 @@ void backward() {
             yy += GRAD_XOR(yy, 4u);
             yy += GRAD_XOR(yy, 2u);
             yy += GRAD_XOR(yy, 1u);
+#endif
+#if defined(K_REPLAY_SUM) || defined(K_REPLAY_STORE)
+            sink+=r+yy;
+#ifdef K_REPLAY_SUM
+            continue;
+#endif
 #endif
 #ifdef K_BACKWARD_ATOM
 #ifdef K_BACKWARD_MOMENT
@@ -2210,6 +2238,10 @@ void backward() {
     }
 #if defined(K_BACKWARD_CACHE) || defined(K_BACKWARD_MASK)
     }
+#endif
+#ifdef IGS_REPLAY_SINK
+    float check=subgroupAdd(sink);
+    if(lane==0u)gaussSlots[gl_WorkGroupID.x]=floatBitsToUint(check);
 #endif
 #if defined(K_BACKWARD_STREAM)
 #ifdef K_BACKWARD_PIXEL
@@ -2627,7 +2659,16 @@ void apply_adam(uint i,PParamGpu pp,float decay) {
     store_gauss(i,g);
 }
 
-#if defined(K_GUARD)
+#if defined(K_REPLAY_RESET)
+// Fresh output for each replay. The inputs live in other bindings.
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if(i<4u*kMaxGauss) {
+        gaussSlots[kMaxGauss+i]=0u;
+        for(uint k=0u;k<9u;++k)tileGrads[i+k*4u*kMaxGauss]=0.0;
+    }
+}
+#elif defined(K_GUARD)
 #include "igs_guard.glsl"
 #elif defined(K_QUALITY)
 #include "igs_quality.glsl"

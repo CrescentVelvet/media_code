@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <cmath>
 #include <functional>
 #include <string>
 #include <vector>
@@ -197,6 +198,42 @@ public:
     }
     void SetHighSlots(uint32_t n) { high_slots_=std::min(n,8u); }
     void SetHighSort(uint32_t mode) { high_sort_=mode; }
+    struct ReplayLog {
+        struct Sample {
+            uint32_t step, a, b, jobsA, jobsB, repeat;
+            std::string kernel;
+            double ms;
+        };
+        struct Check {
+            uint32_t step, rows, mismatches;
+            std::string kernel;
+            double relL2, maxAbs;
+        };
+        std::vector<Sample> samples;
+        std::vector<Check> checks;
+        unsigned segments=0;
+        template<class Stream> void Write(Stream& out) const {
+            if(samples.empty())return;
+            out<<",\"replay\":[";
+            bool comma=false;
+            for(auto& v:samples) {
+                if(comma)out<<",";
+                out<<"["<<v.step<<","<<v.a<<","<<v.b<<","<<v.jobsA<<","<<v.jobsB
+                   <<","<<v.repeat<<",\""<<v.kernel<<"\","<<v.ms<<"]";
+                comma=true;
+            }
+            out<<"],\"replayCheck\":[";
+            comma=false;
+            for(auto& v:checks) {
+                if(comma)out<<",";
+                out<<"["<<v.step<<",\""<<v.kernel<<"\","<<v.rows<<","<<v.mismatches
+                   <<","<<v.relL2<<","<<v.maxAbs<<"]";
+                comma=true;
+            }
+            out<<"]";
+        }
+    };
+    void SetReplay(ReplayLog* log) { replay_=log; }
     void SetHighBackward(uint32_t mode) { high_back_=mode; }
     void SetTileCut(uint32_t threshold) { tile_cut_=threshold; }
     void SetRaster(uint32_t waveUntil,uint32_t lane) {wave_until_=waveUntil;lane_=lane;}
@@ -1038,6 +1075,10 @@ public:
                 for(unsigned k=25;k<=31;++k) meta[kMetaOverflow+k]+=m[k];
             }
         }
+        if(replay_ && !overflow && steps.back().high && paired(steps.back())) {
+            unsigned segment=replay_->segments++;
+            if((segment==0 || segment==2 || segment==4) && !ReplayBackward(steps.back(),err))return false;
+        }
         if(stats && steps.back().high && !overflow) {
             if(!ReadBackward(*stats,false) || (paired(steps.back()) && !ReadBackward(*stats,true))) {
                 err="Invalid backward tile snapshot"; return false;
@@ -1185,7 +1226,8 @@ private:
         P_FC, P_BC, P_PF, P_LF, P_RA, P_LEAN, P_RANK, P_FM, P_FCM, P_BM, P_ATOM, P_PATCH, P_ABS, P_MOMENT,
         P_PACK, P_MOMENT_APPLY, P_BANK_PROJECT, P_BANK_REDUCE, P_BANK_ADAM, P_BANK_MARK, P_BANK_APPLY, P_REG, P_DUO, P_DOT, P_AFFINE1, P_AFFINE2, P_STRIP, P_PIXEL, P_PAIR, P_FETCH, P_COOP, P_EYE_A, P_EYE_B,
         P_SH_PROJECT, P_SH_ADAM, P_SH_APPLY, P_WAVE, P_LANE, P_ADD, P_POOL, P_LIGHT,
-        P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_QUALITY, P_GUARD, P_COMPACT_A, P_COMPACT_B, P_HI, P_HIDOT, P_RESID, P_XOR9, P_VEC2, P_HIT2, P_GATHER, P_IDS, P_SINGLE, P_X3, P_PRESS, P_STRIDE, P_SCATTER, P_MIXED, P_AHEAD, P_TAIL, P_QUADS, P_HIRED_A, P_HIRED_B, P_FOUR_A, P_FOUR_B, P_MID, P_PLANES_B, P_COUNT
+        P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_QUALITY, P_GUARD, P_COMPACT_A, P_COMPACT_B, P_HI, P_HIDOT, P_RESID, P_XOR9, P_VEC2, P_HIT2, P_GATHER, P_IDS, P_SINGLE, P_X3, P_PRESS, P_STRIDE, P_SCATTER, P_MIXED, P_AHEAD, P_TAIL, P_QUADS, P_HIRED_A, P_HIRED_B, P_FOUR_A, P_FOUR_B, P_MID, P_PLANES_B,
+        P_REPLAY_RESET, P_REPLAY_MASK, P_REPLAY_READ, P_REPLAY_MATH, P_REPLAY_SUM, P_REPLAY_STORE, P_COUNT
     };
     // Mirrors hitStart(), kLast and the 64-entry checkpoint list. Positions
     // beyond last are undefined (forward stops writing at early termination).
@@ -1412,7 +1454,11 @@ private:
         if(rows) Dispatch(P_MOMENT_APPLY,(rows+63u)/64u,1u,1u,pc);
         return true;
     }
+    ReplayLog* replay_=nullptr;
+#include "igs_replay.inl"
+
     bool Needed(uint32_t i) const {
+        if(i>=P_REPLAY_RESET && i<=P_REPLAY_STORE)return replay_!=nullptr;
         if(i==P_MID)return high_sort_==3u;
         if(i==P_PLANES_B)return sh_planes_;
         if(i==P_FOUR_A || i==P_FOUR_B)return four_slots_;
@@ -1615,6 +1661,12 @@ private:
             { vk::kSpv_igs_train_four_b, vk::kSpv_igs_train_four_b_Bytes, "four_b" },
             { vk::kSpv_igs_train_sort_mid, vk::kSpv_igs_train_sort_mid_Bytes, "sort_mid" },
             { vk::kSpv_igs_train_planes_b, vk::kSpv_igs_train_planes_b_Bytes, "planes_b" },
+            { vk::kSpv_igs_train_replay_reset, vk::kSpv_igs_train_replay_reset_Bytes, "replay_reset" },
+            { vk::kSpv_igs_train_replay_mask, vk::kSpv_igs_train_replay_mask_Bytes, "replay_mask" },
+            { vk::kSpv_igs_train_replay_read, vk::kSpv_igs_train_replay_read_Bytes, "replay_read" },
+            { vk::kSpv_igs_train_replay_math, vk::kSpv_igs_train_replay_math_Bytes, "replay_math" },
+            { vk::kSpv_igs_train_replay_sum, vk::kSpv_igs_train_replay_sum_Bytes, "replay_sum" },
+            { vk::kSpv_igs_train_replay_store, vk::kSpv_igs_train_replay_store_Bytes, "replay_store" },
         };
         // Prepared-set equality also checks P_MIXED and P_QUADS, so a switch
         // of job format forces the matching producer pipelines to be rebuilt.
