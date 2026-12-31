@@ -56,6 +56,20 @@ template<class Fn> inline void TrainFor(int n,Fn&& fn) {
 std::mutex inputMutex;
 Input pending;
 std::atomic<bool> cancelled{false}, busy{false};
+#ifndef IGS_STANDALONE
+// No waiting for compilation on the UI or training thread.
+struct WarmTask {
+    napi_async_work work=nullptr;
+    bool prepare=false;
+    unsigned generation=0;
+    std::unique_ptr<IgsVkTrainer> release;
+};
+std::mutex warmMutex;
+std::unique_ptr<IgsVkTrainer> warmDevice;
+unsigned warmGeneration=0;
+bool warming=false;
+double warmMs=0;
+#endif
 struct Job {
     std::string work, scene, name, result;
 #ifdef IGS_REPLAY
@@ -2404,6 +2418,8 @@ void Execute(void *,void *ptr) {
     double gpuDensityMs=0;
     uint64_t stateInBytes=0,stateOutBytes=0;
     double vkTrainInitMs=0, vkSegUploadMs=0, vkSegRecordMs=0, vkSegGpuMs=0, vkSegReadbackMs=0;
+    double pipelinePrepMs=0;
+    bool pipelineReused=false;
     double vkLastViewMse=0, vkDbgFinalX=0, vkDbgTargetX=0, vkDbgMsePixel=0, vkDbgLossX=0, vkDbgViewMse=0, vkDbgTileGrad0=0;
     double vkProfClearMs=0, vkProfProjectMs=0, vkProfBinCountMs=0, vkProfPrefixMs=0, vkProfBinFillMs=0;
     double vkProfSortMs=0, vkProfForwardMs=0, vkProfLossBaseMs=0, vkProfSsim1Ms=0, vkProfSsim2Ms=0;
@@ -2549,7 +2565,16 @@ void Execute(void *,void *ptr) {
     };
     if (!forceCpu) {
         const double tv0=MonoNowMs();
-        vkTrainer=std::make_unique<IgsVkTrainer>();
+#ifndef IGS_STANDALONE
+        if(j.name.find("_PRIME")!=std::string::npos && imQuality && dualGpu && !largePool) {
+            std::lock_guard<std::mutex> lock(warmMutex);
+            if(warmDevice) {
+                vkTrainer=std::move(warmDevice);
+                pipelinePrepMs=warmMs;
+            }
+        }
+#endif
+        if(!vkTrainer) vkTrainer=std::make_unique<IgsVkTrainer>();
         if(imFree || imAxes) {
             std::vector<IgsVkTrainer::GuardView> frames;
             for(int i=0;i<n;++i) {
@@ -2621,6 +2646,7 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetPipelineBackward(pipelineBackward);
         vkTrainer->SetPortableBackward(portableBackward);
         if (vkTrainer->Init(vkTrainErr)) {
+            pipelineReused=vkTrainer->ReusedPipelines();
             vkTrainDevice=vkTrainer->DeviceName();
             if (vkShape) gpu=vkTrainDevice;
             vkTrainSubgroup=vkTrainer->SubgroupSize();
@@ -3335,6 +3361,7 @@ void Execute(void *,void *ptr) {
      <<",\"vkTrainSubgroup\":"<<vkTrainSubgroup
      <<",\"vkTrainSegments\":"<<vkTrainSegments<<",\"vkTrainOverflow\":"<<vkTrainOverflow<<",\"vkDenseTileMax\":"<<vkDenseTileMax
      <<",\"vkTrainInitMs\":"<<vkTrainInitMs
+     <<",\"pipelinePrepMs\":"<<pipelinePrepMs<<",\"pipelineReused\":"<<(pipelineReused?"true":"false")
      <<",\"vkTrainSegUploadMs\":"<<vkSegUploadMs<<",\"vkTrainSegRecordMs\":"<<vkSegRecordMs
      <<",\"vkTrainSegGpuMs\":"<<vkSegGpuMs<<",\"vkTrainSegReadbackMs\":"<<vkSegReadbackMs
      <<",\"vkPeakSubmitMs\":"<<peakSubmitMs<<",\"vkPeakStep\":"<<peakSubmitStep
@@ -3503,6 +3530,58 @@ void Publish(Input data) {
 void Cancel() { cancelled=true; }
 
 #ifndef IGS_STANDALONE
+napi_value WarmBalanced(napi_env env,napi_callback_info info) {
+    napi_value result,label,arg;
+    napi_get_undefined(env,&result);
+    size_t argc=1;
+    bool enable=false;
+    if(napi_get_cb_info(env,info,&argc,&arg,nullptr,nullptr)!=napi_ok || argc!=1 ||
+       napi_get_value_bool(env,arg,&enable)!=napi_ok) return result;
+    std::unique_lock<std::mutex> lock(warmMutex);
+    if(enable && (warming || warmDevice || busy.load())) return result;
+    if(!enable) {
+        ++warmGeneration;
+        if(!warmDevice) return result;
+    }
+    auto *task=new WarmTask();
+    task->prepare=enable;
+    task->generation=warmGeneration;
+    if(enable) warming=true;
+    else task->release=std::move(warmDevice);
+    auto execute=[](napi_env,void *data) {
+        auto &t=*static_cast<WarmTask*>(data);
+        if(!t.prepare) { t.release.reset(); return; }
+        const double start=MonoNowMs();
+        auto device=std::make_unique<IgsVkTrainer>();
+        std::string err;
+        const bool ok=device->PrepareBalanced(err);
+        std::lock_guard<std::mutex> guard(warmMutex);
+        if(ok && t.generation==warmGeneration) {
+            warmDevice=std::move(device);
+            warmMs=MonoNowMs()-start;
+        }
+        warming=false;
+    };
+    auto complete=[](napi_env e,napi_status status,void *data) {
+        auto *t=static_cast<WarmTask*>(data);
+        if(status!=napi_ok && t->prepare) {
+            std::lock_guard<std::mutex> guard(warmMutex);
+            warming=false;
+        }
+        napi_delete_async_work(e,t->work);
+        delete t;
+    };
+    if(napi_create_string_utf8(env,"StudioWarm",NAPI_AUTO_LENGTH,&label)!=napi_ok ||
+       napi_create_async_work(env,nullptr,label,execute,complete,task,&task->work)!=napi_ok ||
+       napi_queue_async_work(env,task->work)!=napi_ok) {
+        if(enable) warming=false;
+        lock.unlock();
+        if(task->work) napi_delete_async_work(env,task->work);
+        delete task;
+    }
+    return result;
+}
+
 napi_value Start(napi_env env,napi_callback_info info) {
     size_t argc=3;
     napi_value argv[3],promise,label;

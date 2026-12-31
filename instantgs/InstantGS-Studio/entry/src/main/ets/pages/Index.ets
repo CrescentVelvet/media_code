@@ -113,6 +113,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    native.warmBalanced(false)
     this.ticket++
     this.stopClock()
     this.screen(false)
@@ -185,6 +186,7 @@ struct Index {
   }
 
   private home(): void {
+    native.warmBalanced(false)
     if (this.page === 'viewer') { native.viewerSetPaused(true) }
     this.pauseVideo()
     this.ticket++
@@ -321,6 +323,7 @@ struct Index {
       check(r, '无法开始拍摄')
       this.record = true
       this.began = Date.now()
+      native.warmBalanced(true)
       this.frames = 0
       this.usableFrames = 0
       this.elapsed = 0
@@ -490,6 +493,7 @@ struct Index {
     this.step = 0
     this.percent = 0
     this.info = ''
+    if (this.mode !== 2) { native.warmBalanced(false) }
     this.stopping = false
     this.screen(true)
     const seq = ++this.ticket
@@ -538,6 +542,7 @@ struct Index {
         this.busy = false
       }
     } finally {
+      native.warmBalanced(false)
       native.viewerSetTierCallback(null)
       this.screen(false)
     }
@@ -882,7 +887,10 @@ struct Index {
         .fontSize(12).lineHeight(18).fontColor(secondary).maxLines(2)
     }.id('mode' + index).alignItems(HorizontalAlign.Start).layoutWeight(1).height(88)
       .padding(13).borderRadius(16).border({ width: 1, color: this.mode === index ? accent : border })
-      .backgroundColor(this.mode === index ? '#183531' : card).onClick(() => { this.mode = index })
+      .backgroundColor(this.mode === index ? '#183531' : card).onClick(() => {
+        this.mode = index
+        if (index === 2) { native.warmBalanced(true) }
+      })
   }
 
   @Builder

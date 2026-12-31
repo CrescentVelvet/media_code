@@ -61,11 +61,14 @@ def materialize(reference):
         key = '        {"runInstantGS",'
         binding = target / "napi_bench.cpp"
         inject(binding, key, '        {"prepareClip", nullptr, loopgs::studio::PrepareClip, '
+               'nullptr, nullptr, nullptr, napi_default, nullptr},\n'
+               '        {"warmBalanced", nullptr, loopgs::igs::WarmBalanced, '
                'nullptr, nullptr, nullptr, napi_default, nullptr},\n' + key)
         binding.write_bytes(b'#include "studio_media.h"\n' + binding.read_bytes())
         types = target / "types/libentry/Index.d.ts"
         types.write_bytes(types.read_bytes().rstrip() +
-                          b"\nexport const prepareClip: (workDir: string) => Promise<string>;\n")
+                          b"\nexport const prepareClip: (workDir: string) => Promise<string>;\n"
+                          b"export const warmBalanced: (enable: boolean) => void;\n")
         (target / MARKER).write_bytes(b"Native snapshot. Source edits belong in app_src or prepare.py.\n")
         shutil.copytree(target, NATIVE, dirs_exist_ok=True, copy_function=copy_if_changed)
         for name in ("instantgs_mobile.cpp", "vk_igs/igs_vk_trainer.h", "vk_igs/spirv_igs_train.h"):

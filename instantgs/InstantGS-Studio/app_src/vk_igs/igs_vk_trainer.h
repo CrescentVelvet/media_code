@@ -372,8 +372,46 @@ public:
     const IgsFloat4* WorkData() const { return static_cast<const IgsFloat4*>(bufs_[B_WORK].mapped); }
     const IgsPParamGpu* PParamData() const { return compact_pair_?nullptr:static_cast<const IgsPParamGpu*>(bufs_[B_PPARAM].mapped); }
 
+    // Compile exactly the balanced Studio pipeline set on a background worker.
+    // No scene, camera, descriptor contents or training buffers are retained.
+    bool PrepareBalanced(std::string& err) {
+        SetQualityViews(1);
+        SetStream(true,true,false,true);
+        SetFusion(true,true,3);
+        SetRankSort(true,true);
+        SetAtom(true);
+        SetBank(true);
+        SetCompactPair(true);
+        SetDual(true);
+        SetHigher(3,1,1,true);
+        SetVariants(false,true,false);
+        SetLight(128);
+        SetRaster(168,0);
+        SetHighBackward(5);
+        SetTrainingWindow(16|64|128,1,0,0,0);
+        SetAffine(true);
+        SetPreviewMode(true,true);
+        if (!InitPipelines(err)) return false;
+        for(uint32_t i=0;i<P_COUNT;++i) preparedSet_[i]=Needed(i);
+        prepared_=true;
+        return true;
+    }
+    bool ReusedPipelines() const { return reused_; }
     bool Init(std::string& err) {
         if (ready_) return true;
+        // All real setters have run. Recheck specialization, descriptor count
+        // and shader selection so a changed recipe safely takes the cold path.
+        reused_=prepared_ && dual_ && capacity_==kTrainMaxGauss;
+        for(uint32_t i=0;reused_ && i<P_COUNT;++i) reused_=preparedSet_[i]==Needed(i);
+        prepared_=false;
+        if (!reused_ && !InitPipelines(err)) return false;
+        if (!AllocateBuffers(err)) { Shutdown(); return false; }
+        UpdateDescriptors();
+        ready_=true;
+        return true;
+    }
+private:
+    bool InitPipelines(std::string& err) {
         Shutdown();
         VkApplicationInfo ai{};
         ai.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -547,16 +585,17 @@ public:
                 query_pool_ = VK_NULL_HANDLE;
             }
         }
-        if (!CreatePipelines(err) || !AllocateBuffers(err)) {
+        if (!CreatePipelines(err)) {
             Shutdown();
             return false;
         }
-        UpdateDescriptors();
-        ready_ = true;
         return true;
     }
 
+public:
     void Shutdown() {
+        prepared_=false;
+        reused_=false;
         if (device_ != VK_NULL_HANDLE) vkDeviceWaitIdle(device_);
         for (Buf& b : bufs_) DestroyBuffer(b);
         for (Buf& b : second_) DestroyBuffer(b);
@@ -1657,6 +1696,8 @@ private:
 
     uint32_t quality_base_=0, quality_views_=0;
     bool ready_ = false;
+    bool prepared_=false,reused_=false;
+    bool preparedSet_[P_COUNT]{};
     VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice phys_dev_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
