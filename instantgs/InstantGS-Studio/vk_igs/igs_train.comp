@@ -50,6 +50,10 @@
 #endif
 // Keep the original scalar colour adjoint in the 168px mapping experiments.
 // Define MIRROR after the VEC2 aliases so only pixel and peer indices change.
+#ifdef K_BACKWARD_ROW_FOLD
+#define K_BACKWARD_ROW_MIRROR
+#define K_BACKWARD_FOLD
+#endif
 #ifdef K_BACKWARD_ROW_MIRROR
 #define K_BACKWARD_ROW
 #define K_BACKWARD_MIRROR

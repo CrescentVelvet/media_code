@@ -15,7 +15,7 @@ bool ReplayBackward(const StepDesc& step, std::string& err) {
         {P_ROW,"full",true}, {P_REPLAY168_MASK,"mask",false},
         {P_REPLAY168_READ,"read",false}, {P_REPLAY168_MATH,"math",false},
         {P_REPLAY168_SUM,"sum",false}, {P_REPLAY168_STORE,"store",true},
-        {P_ROW_MIRROR,"mirror",true},
+        {P_ROW_MIRROR,"mirror",true}, {P_ROW_FOLD,"fold",true},
     };
     static constexpr Kernel high[]={
         {P_VEC2,"full",true}, {P_REPLAY_MASK,"mask",false},

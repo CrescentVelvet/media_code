@@ -2502,7 +2502,8 @@ void Execute(void *,void *ptr) {
     if(shPlanes && (fourSlots || hiReduceFast)) return fail("GPU14 uses its own reduction pipeline");
     if(hiReduceFast && (!privateGrad || !compactPair)) return fail("GPU09 needs GPU04 and GPU05");
     const bool dualGpu=j.name.find("_GPU02")!=std::string::npos;
-    const auto midVariant=j.name.find("_GPU32")!=std::string::npos ? IgsVkTrainer::MidMirror :
+    const auto midVariant=j.name.find("_GPU33")!=std::string::npos ? IgsVkTrainer::MidFold :
+        j.name.find("_GPU32")!=std::string::npos ? IgsVkTrainer::MidMirror :
         IgsVkTrainer::MidRow;
     if(midVariant!=IgsVkTrainer::MidRow && (hiVariant!=24u || !dualGpu || !compactPair ||
        !privateGrad || hiReduce || largePool || replay || waveUntil!=168u))

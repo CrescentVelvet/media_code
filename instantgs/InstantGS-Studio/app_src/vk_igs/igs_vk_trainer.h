@@ -244,7 +244,7 @@ public:
         }
     };
     void SetReplay(ReplayLog* log) { replay_=log; }
-    enum MidBackward : uint32_t { MidRow=0, MidMirror=1 };
+    enum MidBackward : uint32_t { MidRow=0, MidMirror=1, MidFold=2 };
     void SetMidBackward(MidBackward mode) { mid_back_=mode; }
     void SetHighBackward(uint32_t mode) { high_back_=mode; }
     void SetTileCut(uint32_t threshold) { tile_cut_=threshold; }
@@ -1240,7 +1240,7 @@ private:
         P_FC, P_BC, P_PF, P_LF, P_RA, P_LEAN, P_RANK, P_FM, P_FCM, P_BM, P_ATOM, P_PATCH, P_ABS, P_MOMENT,
         P_PACK, P_MOMENT_APPLY, P_BANK_PROJECT, P_BANK_REDUCE, P_BANK_ADAM, P_BANK_MARK, P_BANK_APPLY, P_REG, P_DUO, P_DOT, P_AFFINE1, P_AFFINE2, P_STRIP, P_PIXEL, P_PAIR, P_FETCH, P_COOP, P_EYE_A, P_EYE_B,
         P_SH_PROJECT, P_SH_ADAM, P_SH_APPLY, P_WAVE, P_LANE, P_ADD, P_POOL, P_LIGHT,
-        P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_QUALITY, P_GUARD, P_COMPACT_A, P_COMPACT_B, P_HI, P_HIDOT, P_RESID, P_XOR9, P_VEC2, P_HIT2, P_GATHER, P_IDS, P_SINGLE, P_X3, P_PRESS, P_STRIDE, P_SCATTER, P_MIXED, P_AHEAD, P_TAIL, P_QUADS, P_ROTATE, P_INDEXED, P_SELECT, P_MIRROR, P_NEIGHBOR, P_LINEAR, P_FOLD, P_ROW_MIRROR, P_HIRED_A, P_HIRED_B, P_FOUR_A, P_FOUR_B, P_MID, P_PLANES_B,
+        P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_QUALITY, P_GUARD, P_COMPACT_A, P_COMPACT_B, P_HI, P_HIDOT, P_RESID, P_XOR9, P_VEC2, P_HIT2, P_GATHER, P_IDS, P_SINGLE, P_X3, P_PRESS, P_STRIDE, P_SCATTER, P_MIXED, P_AHEAD, P_TAIL, P_QUADS, P_ROTATE, P_INDEXED, P_SELECT, P_MIRROR, P_NEIGHBOR, P_LINEAR, P_FOLD, P_ROW_MIRROR, P_ROW_FOLD, P_HIRED_A, P_HIRED_B, P_FOUR_A, P_FOUR_B, P_MID, P_PLANES_B,
         P_REPLAY_RESET, P_REPLAY_MASK, P_REPLAY_READ, P_REPLAY_MATH, P_REPLAY_SUM, P_REPLAY_STORE,
         P_REPLAY168_MASK, P_REPLAY168_READ, P_REPLAY168_MATH, P_REPLAY168_SUM, P_REPLAY168_STORE, P_COUNT
     };
@@ -1412,7 +1412,7 @@ private:
                 vkCmdBindPipeline(cmd_,VK_PIPELINE_BIND_POINT_COMPUTE,pipes_[P_RANK]);
             }
             vkCmdDispatchIndirect(cmd_,indirect,(kMetaOverflow+20u)*sizeof(uint32_t));
-        } else if (slot==P_BB || ((slot==P_BC || slot==P_LEAN || slot==P_BM || slot==P_ATOM || slot==P_ABS || slot==P_MOMENT || slot==P_PACK || slot==P_DOT || slot==P_STRIP || slot==P_PIXEL || slot==P_PAIR || slot==P_FETCH || slot==P_LANE || slot==P_ADD || slot==P_ROW || (slot>=P_HI && slot<=P_ROW_MIRROR) || slot==P_TWIN || slot==P_SPAN) && block_backward_)) {
+        } else if (slot==P_BB || ((slot==P_BC || slot==P_LEAN || slot==P_BM || slot==P_ATOM || slot==P_ABS || slot==P_MOMENT || slot==P_PACK || slot==P_DOT || slot==P_STRIP || slot==P_PIXEL || slot==P_PAIR || slot==P_FETCH || slot==P_LANE || slot==P_ADD || slot==P_ROW || (slot>=P_HI && slot<=P_ROW_FOLD) || slot==P_TWIN || slot==P_SPAN) && block_backward_)) {
             vkCmdDispatchIndirect(cmd_,indirect,(kMetaOverflow+16u)*sizeof(uint32_t));
         } else vkCmdDispatch(cmd_, gx, gy, gz);
         if(eyeBatch==1)return;
@@ -1474,11 +1474,12 @@ private:
 
     MidBackward mid_back_=MidRow;
     PipelineSlot MiddleKernel() const {
+        if(mid_back_==MidFold)return P_ROW_FOLD;
         return mid_back_==MidMirror ? P_ROW_MIRROR : P_ROW;
     }
     bool Needed(uint32_t i) const {
         if(mid_back_!=MidRow && i==MiddleKernel())return true;
-        if(i==P_ROW_MIRROR)return replay_ && replay_->side==168;
+        if(i==P_ROW_MIRROR || i==P_ROW_FOLD)return replay_ && replay_->side==168;
         if(i==P_REPLAY_RESET)return replay_!=nullptr;
         if(i>=P_REPLAY_MASK && i<=P_REPLAY_STORE)return replay_ && replay_->side==336;
         if(i>=P_REPLAY168_MASK && i<=P_REPLAY168_STORE)return replay_ && replay_->side==168;
@@ -1687,6 +1688,7 @@ private:
             { vk::kSpv_igs_train_backward_linear, vk::kSpv_igs_train_backward_linear_Bytes, "backward_linear" },
             { vk::kSpv_igs_train_backward_fold, vk::kSpv_igs_train_backward_fold_Bytes, "backward_fold" },
             { vk::kSpv_igs_train_backward_row_mirror, vk::kSpv_igs_train_backward_row_mirror_Bytes, "backward_row_mirror" },
+            { vk::kSpv_igs_train_backward_row_fold, vk::kSpv_igs_train_backward_row_fold_Bytes, "backward_row_fold" },
             { vk::kSpv_igs_train_hired_a, vk::kSpv_igs_train_hired_a_Bytes, "hired_a" },
             { vk::kSpv_igs_train_hired_b, vk::kSpv_igs_train_hired_b_Bytes, "hired_b" },
             { vk::kSpv_igs_train_four_a, vk::kSpv_igs_train_four_a_Bytes, "four_a" },
@@ -1718,7 +1720,7 @@ private:
             // Banked density shaders do not require a 32-lane subgroup.
             if (!StreamSupported() && (i == P_STREAM || i==P_JOINT || i==P_LIGHT || i==P_WAVE || i==P_DUO || i==P_BAND || i==P_AXIS || i==P_POOL || i==P_AFFINE2 || (i>=P_WARP && i<=P_MOMENT_APPLY && i!=P_RA))) continue;
             if ((i==P_COOP || i==P_REG || i==P_RANK || i==P_PATCH) && !RankSupported()) continue;
-            if (((i==P_PAIR || i==P_FETCH || i==P_LANE || i==P_ADD || i==P_ROW || (i>=P_HI && i<=P_ROW_MIRROR) || i==P_TWIN || i==P_SPAN || i==P_STRIP || i==P_PIXEL || i==P_DOT || i==P_ATOM || i==P_ABS || i==P_MOMENT || i==P_PACK || i==P_MOMENT_APPLY) && !SupportsAtom()) || !Needed(i)) continue;
+            if (((i==P_PAIR || i==P_FETCH || i==P_LANE || i==P_ADD || i==P_ROW || (i>=P_HI && i<=P_ROW_FOLD) || i==P_TWIN || i==P_SPAN || i==P_STRIP || i==P_PIXEL || i==P_DOT || i==P_ATOM || i==P_ABS || i==P_MOMENT || i==P_PACK || i==P_MOMENT_APPLY) && !SupportsAtom()) || !Needed(i)) continue;
             VkShaderModuleCreateInfo smci{};
             smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
             smci.codeSize = spvs[i].bytes;
