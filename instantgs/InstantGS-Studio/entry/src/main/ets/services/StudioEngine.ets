@@ -169,7 +169,7 @@ export class CaptureTraining {
       // Wait for 16 frames and skip the 24-frame replacement. Keep
       // the first geometry until the 32-frame solution is ready.
       this.schedule = recipe(2, 0).replace('QP900', 'QP240').replace('_GROW', '') +
-        '_ONLINE_REBASE_INJECT_VISIT25_ASYNCSEED_HEAD16_LAST40_CLEANBG_GPU80_PLUS36_NOVEL_QUICKLIVE_RESV20'
+        '_ONLINE_REBASE_INJECT_VISIT25_ASYNCSEED_HEAD16_LAST40_CLEANBG_GPU80_PLUS36_NOVEL_RETAIN_QUICKLIVE_RESV20'
     }
     if (refine) { this.schedule += '_VIEWMORE' }
     this.store = store
