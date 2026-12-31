@@ -10,7 +10,7 @@ static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
     const int n=int(states.size());
     if(common.size()<2 || !n)return {};
     const int samples=std::min(6,int(common.size()));
-    struct Evidence {float match=0,space=0;uint16_t cell=0;};
+    struct Evidence {float match=0,space=0,width=0;uint16_t cell=0;};
     // Cell zero is reserved for invalid and off-screen projections.
     std::vector<Evidence> obs(n*samples);
     TrainFor(samples,[&](int k,int){
@@ -26,6 +26,8 @@ static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
             int bin=1+int(y)/grid*side+int(x)/grid;
             row[i].cell=bin;
             mass[bin]+=g.colorAlpha[3];
+            float radius=std::max(g.pSigma[3],std::max(g.axes[0],g.axes[1]))*view.fx/p.z;
+            row[i].width=std::min(1.f,radius*.25f);
             // Compare the learned base color against half-resolution RGB.
             V rgb=view.lo[int(y/2)*(W/2)+int(x/2)];
             float e=Sad(rgb,{g.colorAlpha[0],g.colorAlpha[1],g.colorAlpha[2]});
@@ -41,11 +43,11 @@ static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
     int matched=0,seen=0;
     for(int i=0;i<n;++i) {
         const auto& g=states[i];
-        float best=0,second=0,space=0;
+        float best=0,second=0,broad=0;
         for(int j=0;j<samples;++j) {
             const auto& o=obs[j*n+i];
             if(!o.cell)continue;
-            space=std::max(space,o.space);
+            broad=std::max(broad,o.width*o.space*(.7f+.3f*o.match));
             if(o.match>best){second=best;best=o.match;}
             else if(o.match>second)second=o.match;
         }
@@ -53,10 +55,8 @@ static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
         // count to limit the advantage of long-lived points.
         float vis=std::min(1.f,g.flags[0]*(1.f/32.f));
         float a=g.colorAlpha[3];
-        // Use the second best color match to avoid trusting one lucky ray.
-        const float trust=.6f*best+.4f*second;
-        const float backed=.6f+.4f*vis;
-        float bonus=.35f*space*backed*(.55f+.45f*trust);
+        // Use angular size as a bounded proxy for the area lost by eviction.
+        float bonus=.38f*broad*(.70f+.30f*vis)*(.8f+.2f*second);
         ranks[i]=a+bonus;
         matched+=second>.25f;
         seen+=g.flags[0]>0;

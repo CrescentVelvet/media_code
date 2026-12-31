@@ -62,6 +62,9 @@ int main() {
     auto bad=supported;
     bad.colorAlpha[1]=0;
     assert(rank({bad})<stable);
+    auto small=supported;
+    small.pSigma[3]=.1f;
+    assert(rank({small})<stable);
     // Ignore the new camera. One lucky color match is weaker than two.
     int px=84*168+84;
     for(int j=1;j<=5;++j)views[j].lo[px]=V{};
