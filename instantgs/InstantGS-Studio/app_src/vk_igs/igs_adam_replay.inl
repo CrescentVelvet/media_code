@@ -63,7 +63,24 @@ bool ReplayAdam(const StepDesc& step,Push a,Push b,std::string& err) {
         if(round==count-2 || round==count-1) {
             if(!InvalidateWhole(state))return false;
             auto& diff=round==count-2?adam_log_->oneDiff:adam_log_->bandDiff;
-            if(std::memcmp(expected.data(),state.mapped,expected.size())!=0)++diff;
+            uint32_t words=0;
+            double peak=0;
+            const auto* actual=static_cast<const uint8_t*>(state.mapped);
+            if(std::memcmp(expected.data(),actual,expected.size())!=0) {
+                ++diff;
+                for(size_t j=0;j<expected.size();j+=4) {
+                    if(std::memcmp(expected.data()+j,actual+j,4)==0)continue;
+                    // The flags plane is integer state, never accept a bit change.
+                    if(j<352u*capacity_ && (j/512u)%22u==7u)return false;
+                    float left,right;
+                    std::memcpy(&left,expected.data()+j,4);
+                    std::memcpy(&right,actual+j,4);
+                    if(!std::isfinite(left) || !std::isfinite(right))return false;
+                    peak=std::max(peak,std::abs(double(left)-right));
+                    ++words;
+                }
+            }
+            adam_log_->deltas.push_back({step.token,words,tests[round-1].name,peak});
         }
         uint64_t ts[count*2]{};
         if(vkGetQueryPoolResults(device_,query_pool_,0,2*count,sizeof(ts),ts,sizeof(uint64_t),

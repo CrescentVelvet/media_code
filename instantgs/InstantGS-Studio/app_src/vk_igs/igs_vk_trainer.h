@@ -211,6 +211,8 @@ public:
     void SetHighSort(uint32_t mode,bool mid=false) { high_sort_=mode; mid_bins_=mid; }
     struct AdamLog {
         unsigned targets[5]{}, next=0, bandDiff=0, oneDiff=0;
+        struct Delta {uint32_t token, words; const char* kernel; double peak;};
+        std::vector<Delta> deltas;
         struct Sample { uint32_t token,side,a,b,count,terms,round; const char* kernel; double ms; };
         std::vector<Sample> samples;
         template<class Stream> void Write(Stream& out) const {
@@ -223,6 +225,13 @@ public:
                    <<",\"kernel\":\""<<v.kernel<<"\",\"ms\":"<<v.ms<<"}";
             }
             out<<"],\"adamVerified\":"<<next<<",\"bandDiff\":"<<bandDiff<<",\"oneDiff\":"<<oneDiff;
+            out<<",\"adamDeltas\":[";
+            for(const auto& v:deltas) {
+                if(&v!=&deltas.front())out<<",";
+                out<<"{\"step\":"<<v.token<<",\"kernel\":\""<<v.kernel
+                   <<"\",\"words\":"<<v.words<<",\"peak\":"<<v.peak<<"}";
+            }
+            out<<"]";
         }
     };
     void SetAdamReplay(AdamLog* log) { adam_log_=log; }
