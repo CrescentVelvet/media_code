@@ -1,0 +1,132 @@
+// Serial ownership follows the same busy flag as Execute. No background loop
+// here: the viewer grants exactly one pair per idle request.
+bool PackStudioSplats(const Trainer &model,bool fixedPool,bool aniso,bool rotate,
+                      std::vector<GaussianSplat> &splats,std::vector<float> *axes) {
+    for (auto &g:model.gs) {
+        if (!fixedPool && g.alpha<.04f) continue;
+        if (!std::isfinite(g.p.dot(g.p)+g.color.dot(g.color)+g.sigma+g.alpha+g.sigmaY+g.sigmaZ)) return false;
+        GaussianSplat s;
+        s.x=g.p.x; s.y=g.p.y; s.z=g.p.z;
+        if(axes) { axes[0].push_back(s.x); axes[1].push_back(s.y); axes[2].push_back(s.z); }
+        if (aniso) {
+            s.log_scale[0]=std::log(g.sigma);
+            s.log_scale[1]=std::log(g.sigmaY);
+            s.log_scale[2]=std::log(g.sigmaZ);
+            if (rotate) {
+                // Canonicalize the equivalent q/-q pair for viewers that
+                // reconstruct the nonnegative scalar part from xyz.
+                const auto &q=model.rotations[g.slot].q;
+                float sign=q.w<0.f?-1.f:1.f;
+                s.rot[0]=sign*q.w; s.rot[1]=sign*q.xyz.x;
+                s.rot[2]=sign*q.xyz.y; s.rot[3]=sign*q.xyz.z;
+            }
+        } else std::fill_n(s.log_scale,3,std::log(g.sigma));
+        s.opacity_logit=std::log(g.alpha/(1-g.alpha));
+        V dc=(g.color-V{.5f,.5f,.5f})*3.5449077f;
+        s.f_dc[0]=dc.x; s.f_dc[1]=dc.y; s.f_dc[2]=dc.z;
+        s.f_rest[0]=g.sh[0].x; s.f_rest[1]=g.sh[0].y; s.f_rest[2]=g.sh[0].z;
+        s.f_rest[3]=g.sh[1].x; s.f_rest[4]=g.sh[1].y; s.f_rest[5]=g.sh[1].z;
+        s.f_rest[6]=g.sh[2].x; s.f_rest[7]=g.sh[2].y; s.f_rest[8]=g.sh[2].z;
+        splats.push_back(s);
+    }
+    return true;
+}
+
+template<class Cameras>
+int ClampStudioAxes(std::vector<GaussianSplat> &splats,const Cameras &views) {
+    std::vector<uint8_t> changed(splats.size());
+    TrainFor(int(splats.size()),[&](int i,int) {
+        auto &s=splats[i];
+        V p{s.x,s.y,s.z};
+        float d2=1e30f;
+        for(const auto &v:views) {
+            const V d=p-v.eye;
+            d2=std::min(d2,d.dot(d));
+        }
+        const float limit=std::log(.04f*std::sqrt(std::max(1e-12f,d2)));
+        for(int k=0;k<3;++k) if(s.log_scale[k]>limit) {
+            s.log_scale[k]=limit;
+            changed[i]=1;
+        }
+    });
+    return int(std::count(changed.begin(),changed.end(),uint8_t(1)));
+}
+
+struct ViewerTraining {
+    std::string scene;
+    std::unique_ptr<IgsVkTrainer> gpu;
+    struct Camera { V eye; };
+    std::array<Camera,40> cameras;
+    std::array<uint32_t,40> order{};
+    std::mt19937 rng{9050};
+    uint32_t base=0,done=0,limit=0;
+    float depth=0;
+    double gpuMs=0;
+
+    bool snapshot(uint32_t &count,std::string &error) {
+        // The base clock has already passed the final split and reset. Apply
+        // the terminal pruning, radius guard and EMA at each published level.
+        IgsVkTrainer::Density cfg;
+        cfg.capacity=limit;
+        cfg.minRadius=.0007f*depth;
+        cfg.warm=true;
+        cfg.alphaCut=.045f;
+        cfg.limitRadius=6;
+        cfg.commitEma=true;
+        IgsVkTrainer::DensityResult moved;
+        if(!gpu->ApplyDensity(cfg,moved,error)) return false;
+        gpuMs+=moved.gpuMs;
+        std::vector<IgsGaussGpu> state;
+        if(!gpu->ReadState(state,error,true)) return false;
+        Trainer model;
+        model.gs.resize(state.size());
+        model.enableRotation();
+        model.enableHigher(3);
+        TrainFor(int(state.size()),[&](int i,int) {
+            model.unpackGpu(i,state[i]);
+            for(uint32_t k=0;k<12;++k) {
+                const auto v=gpu->ReadSH(i,k);
+                model.extra[i].coeff[k]=V{v.x,v.y,v.z};
+            }
+        });
+        std::vector<GaussianSplat> splats;
+        if(!PackStudioSplats(model,false,true,true,splats,nullptr) || splats.empty()) return false;
+        ClampStudioAxes(splats,cameras);
+        count=uint32_t(splats.size());
+        const auto path=scene+"/refine"+std::to_string(done)+".ply";
+        const auto tmp=path+".part";
+        SceneMeta meta;
+        if(WriteGaussianPly(tmp,splats,&meta.plyBytes,error) && model.writeHigher(tmp,count) &&
+           std::rename(tmp.c_str(),path.c_str())==0) return true;
+        std::remove(tmp.c_str());
+        return false;
+    }
+
+    bool next(Job &j,std::string &error) {
+        const auto i=(done%20)*2;
+        if(!i) {
+            for(uint32_t k=0;k<40;++k) order[k]=k;
+            std::shuffle(order.begin(),order.end(),rng);
+        }
+        IgsVkTrainer::StepDesc d;
+        d.viewA=order[i];
+        d.viewB=order[i+1];
+        d.token=base+done+1;
+        d.decay=1.2f-.75f*float(done+1)/80;
+        IgsVkTrainer::Timings tm;
+        uint32_t overflow=0,count=0;
+        std::vector<double> mse;
+        std::vector<IgsGaussGpu> unused;
+        if(gpu->HigherTerms(d.token)!=12 ||
+           !gpu->RunSegment({}, {d},depth,tm,overflow,mse,unused,error,true,true) || overflow) return false;
+        ++done;
+        gpuMs+=tm.gpuMs;
+        if((done==20 || done==40 || done==80) && !snapshot(count,error)) return false;
+        std::ostringstream result;
+        result<<R"({"ok":true,"steps":)"<<done<<R"(,"points":)"<<count
+              <<R"(,"gpuMs":)"<<gpuMs<<R"(,"a":)"<<d.viewA<<R"(,"b":)"<<d.viewB<<'}';
+        j.result=result.str();
+        return true;
+    }
+};
+std::unique_ptr<ViewerTraining> viewerTraining;

@@ -1,7 +1,7 @@
 import { abilityAccessCtrl, common } from '@kit.AbilityKit'
 import { display, window } from '@kit.ArkUI'
 import native from 'libentry.so'
-import { StudioItem, StudioStore, calendar, duration, fileSize, modelCount, seconds } from '../services/StudioStore'
+import { StudioItem, StudioStore, present, calendar, duration, fileSize, modelCount, seconds } from '../services/StudioStore'
 import { ArStatus, DrawStatus, FrontProgress, Reply, ViewReply, check, frameLimit, minFrames, prepareClip,
   CaptureTraining, forgetPreview, preset, reconstruct } from '../services/StudioEngine'
 
@@ -13,6 +13,14 @@ const ink: string = '#092319'
 const primary: string = '#F3F7FA'
 const secondary: string = '#A5B5C4'
 const warn: string = '#FFC09E'
+
+interface RefineReply extends Reply {
+  steps: number
+  points: number
+  gpuMs: number
+  a: number
+  b: number
+}
 
 class CameraSurface extends XComponentController {
   private show: (id: string) => void
@@ -47,6 +55,8 @@ struct Index {
   @State angularBudget: boolean = false
   @State trainDuringCapture: boolean = false
   @State quickLive: boolean = false
+  @State viewMore: boolean = false
+  @State refineNote: string = ''
   private live?: CaptureTraining
   @State busy: boolean = false
   @State message: string = ''
@@ -126,7 +136,7 @@ struct Index {
     this.ticket++
     this.stopClock()
     this.screen(false)
-    if (this.page === 'viewer') { native.viewerSetPaused(true) }
+    if (this.page === 'viewer') { this.closeViewer() }
     if (this.page === 'train') {
       this.stopping = true
       native.cancelReconstruct()
@@ -197,7 +207,7 @@ struct Index {
   private home(): void {
     forgetPreview()
     native.warmBalanced(false)
-    if (this.page === 'viewer') { native.viewerSetPaused(true) }
+    if (this.page === 'viewer') { this.closeViewer() }
     this.pauseVideo()
     this.ticket++
     this.stopClock()
@@ -333,7 +343,7 @@ struct Index {
       const r = JSON.parse(native.arCaptureStartRecording(this.store.folder(id),
         this.trainDuringCapture ? 40 : frameLimit, this.trainDuringCapture ? 240 : 80, 'lanczos4', '', 'high', false)) as Reply
       check(r, '无法开始拍摄')
-      if (this.trainDuringCapture) { this.live = new CaptureTraining(this.store, task, this.quickLive) }
+      if (this.trainDuringCapture) { this.live = new CaptureTraining(this.store, task, this.quickLive, this.viewMore) }
       this.record = true
       this.began = Date.now()
       native.warmBalanced(true)
@@ -416,7 +426,7 @@ struct Index {
   }
 
   private async review(item: StudioItem, fresh: boolean = false, live?: CaptureTraining): Promise<void> {
-    if (this.page === 'viewer') { native.viewerSetPaused(true) }
+    if (this.page === 'viewer') { this.closeViewer() }
     this.stopClock()
     this.ticket++
     this.busy = true
@@ -546,7 +556,7 @@ struct Index {
     this.step = 0
     this.percent = 0
     this.info = ''
-    if (this.mode !== 2) { native.warmBalanced(false) }
+    if (this.mode !== 2 && !live) { native.warmBalanced(false) }
     this.stopping = false
     this.screen(true)
     const seq = ++this.ticket
@@ -577,7 +587,10 @@ struct Index {
         this.angularBudget && this.take.valid >= 40, live)
       this.stopClock()
       this.percent = 100
-      if (seq !== this.ticket) { return }
+      if (seq !== this.ticket) {
+        if (made.recipe.includes('_VIEWMORE')) { await this.releaseTraining(this.store.folder(made.id)) }
+        return
+      }
       if (!this.store.stored(this.take.id)) {
         await this.store.drop(this.take.id).catch(() => {
           this.toast('临时帧将在下次启动时清理')
@@ -621,6 +634,7 @@ struct Index {
     const fromTraining = this.page === 'train'
     this.ticket++
     this.stopClock()
+    this.refineNote = ''
     this.runStarted = started
     this.firstFrameMs = item.firstFrameMs || 0
     this.page = 'viewer'
@@ -634,6 +648,78 @@ struct Index {
     this.message = ''
     this.busy = false
     if (fromTraining && this.viewerSurfaceReady) { this.loadModel() }
+  }
+
+  private async releaseTraining(folder: string): Promise<void> {
+    try { await native.runInstantGS(folder, folder, 'REFINE_RELEASE') } catch (_) {
+      // If a step is in flight, its owning loop also releases in finally.
+    }
+  }
+
+  private closeViewer(): void {
+    native.viewerSetPaused(true)
+    if (this.runStarted && this.scene.recipe?.includes('_VIEWMORE')) {
+      this.releaseTraining(this.store.folder(this.scene.id))
+    }
+    this.runStarted = 0
+  }
+
+  private async refineIdle(seq: number, quiet: number): Promise<boolean> {
+    let stationary = 0
+    const since = Date.now()
+    while (this.ticket === seq && this.page === 'viewer' && this.viewReady) {
+      if (Date.now() - since > 60000) { throw new Error('查看暂停时间过长') }
+      if (!this.active || (JSON.parse(native.viewerGetStats()) as DrawStatus).interacting) {
+        stationary = 0
+      } else {
+        if (!stationary) { stationary = Date.now() }
+        if (Date.now() - stationary >= quiet) { return true }
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 65))
+    }
+    return false
+  }
+
+  private async refineModel(seq: number, folder: string): Promise<void> {
+    // One resident Vulkan pair at a time. Never queue another pair behind a drag.
+    this.refineNote = '静止时继续优化 · 拖动暂停'
+    try {
+      if (!await this.refineIdle(seq, 500)) { return }
+      for (let i = 1; i <= 80; i++) {
+        if (this.ticket !== seq || this.page !== 'viewer') { return }
+        const state = JSON.parse(native.viewerGetStats()) as DrawStatus
+        if ((!this.active || state.interacting) && !await this.refineIdle(seq, 500)) { return }
+        const update = JSON.parse(await native.runInstantGS(folder, folder, 'REFINE_NEXT')) as RefineReply
+        if (this.ticket !== seq) { return }
+        check(update, '续训中断')
+        if (update.steps !== i) { throw new Error('续训进度不匹配') }
+        if (update.points > 0) {
+          if (!await this.refineIdle(seq, 130)) { return }
+          const path = folder + '/refine' + i + '.ply'
+          const next = JSON.parse(await native.viewerLoadScene(path, folder + '/cameras.json',
+            Math.max(120000, update.points))) as ViewReply
+          check(next, '无法更新模型')
+          const loading = Date.now()
+          while (true) {
+            if (Date.now() - loading > 60000) { throw new Error('等待新模型超时') }
+            if (this.ticket !== seq || this.page !== 'viewer') { return }
+            if (this.active) {
+              const draw = JSON.parse(native.viewerGetStats()) as DrawStatus
+              if (draw.geometry === next.geometry && draw.drawSplats > 0 && draw.shDegree === 3) { break }
+              if (Date.now() - loading > 4000) { throw new Error('等待新模型超时') }
+            }
+            await new Promise<void>((resolve) => setTimeout(resolve, 32))
+          }
+          this.scene.refined = i
+          this.scene.refinedSplats = update.points
+          this.store.keep(this.scene)
+          this.refineNote = '已优化 ' + i + ' 步' + (i < 80 ? ' · 拖动暂停' : ' · 已保存')
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 16))
+      }
+    } catch (error) {
+      if (this.ticket === seq) { this.refineNote = '优化已停止 · 已保留上次保存的模型' }
+    } finally { await this.releaseTraining(folder) }
   }
 
   private async loadModel(): Promise<void> {
@@ -651,7 +737,13 @@ struct Index {
       native.viewerSetRenderOptions(0, 1, 0.1, 0, 1, 0, false, true, 1)
       // Packed LGSC caches contain SH1 only. A positive cap requests the full
       // PLY on every load and covers the maximum size emitted by all modes.
-      const result = JSON.parse(await native.viewerLoadScene(folder + '/scene.ply',
+      const latest = folder + '/refine' + this.scene.refined + '.ply'
+      if (this.scene.refined && !present(latest)) {
+        this.scene.refined = 0
+        this.scene.refinedSplats = 0
+      }
+      const path = this.scene.refined ? latest : folder + '/scene.ply'
+      const result = JSON.parse(await native.viewerLoadScene(path,
         folder + '/cameras.json', Math.max(120000, this.scene.splats))) as ViewReply
       if (this.ticket !== seq) { return }
       check(result, '打开模型失败，请检查高斯文件')
@@ -676,20 +768,24 @@ struct Index {
               this.scene.loadMs = this.loadTimeMs
               this.runStarted = 0
               try { this.store.keep(this.scene) } catch (_) { this.toast('模型已保存，未能更新计时信息') }
+              if (this.scene.recipe?.includes('_VIEWMORE')) { this.refineModel(seq, folder) }
             }
             return
           }
         } catch (_) {}
         if (++checks >= 80) {
           this.stopClock()
-          native.viewerSetPaused(true)
+          this.closeViewer()
           this.viewReady = false
           this.message = '未能显示高斯模型，可重新加载。'
         }
       }, 100)
     } catch (err) {
-      this.message = this.reason(err as Error)
-    } finally { this.busy = false }
+      if (this.ticket === seq) {
+        this.closeViewer()
+        this.message = this.reason(err as Error)
+      }
+    } finally { if (this.ticket === seq) { this.busy = false } }
   }
 
   private expand(full: boolean): void {
@@ -773,7 +869,7 @@ struct Index {
         Text(item.title).fontColor(primary).fontWeight(FontWeight.Medium).fontSize(17)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         if (isModel) {
-          Text(preset(item.mode) + '  ·  ' + modelCount(item.splats) + '  ·  ' + seconds(item.firstFrameMs || item.totalMs))
+          Text(preset(item.mode) + '  ·  ' + modelCount(item.refinedSplats || item.splats) + '  ·  ' + seconds(item.firstFrameMs || item.totalMs))
             .fontSize(13).fontColor(accent).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         } else {
           Text(item.count + ' 帧   ·   ' + fileSize(item.size) + (item.video ? '   ·   MP4' : ''))
@@ -928,6 +1024,12 @@ struct Index {
           Button('均衡 · 600 步').layoutWeight(1).height(32).fontSize(13)
             .backgroundColor(this.quickLive ? '#303741' : '#207960').onClick(() => { this.quickLive = false })
         }.width('100%').enabled(!this.record && !this.busy)
+        Row() {
+          Text('查看时继续优化 · 最多 80 步').fontSize(13).fontColor(primary)
+          Blank()
+          Toggle({ type: ToggleType.Switch, isOn: this.viewMore }).selectedColor('#33B48B')
+            .enabled(!this.record && !this.busy).onChange((on: boolean) => { this.viewMore = on })
+        }.width('100%')
       }
       this.saveSwitch()
       Blank().layoutWeight(1)
@@ -1205,7 +1307,7 @@ struct Index {
         }
       }.width('100%').enabled(this.viewReady)
         .padding({ left: this.expanded ? 12 : 0, right: this.expanded ? 12 : 0 })
-      Text('单指旋转    ·    双指缩放和平移').fontSize(12).fontColor(secondary)
+      Text(this.refineNote || '单指旋转    ·    双指缩放和平移').fontSize(12).fontColor(secondary)
       if (!this.expanded && this.page === 'viewer') {
         Scroll() {
           Column({ space: 10 }) {
@@ -1217,8 +1319,8 @@ struct Index {
               Text('GPU  ·  SH ' + this.scene.sh).fontSize(13).fontColor(accent)
             }.width('100%')
             Row() {
-              this.stat('高斯数量', modelCount(this.scene.splats))
-              this.stat('训练步数', String(this.scene.steps))
+              this.stat('高斯数量', modelCount(this.scene.refinedSplats || this.scene.splats))
+              this.stat('训练步数', String(this.scene.steps + (this.scene.refined || 0)))
               Column({ space: 4 }) {
                 Text(seconds(this.firstFrameMs || this.scene.totalMs))
                   .fontSize(17).fontWeight(FontWeight.Medium).fontColor(primary).maxLines(1).height(24)

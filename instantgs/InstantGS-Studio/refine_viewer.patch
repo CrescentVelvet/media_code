@@ -1,0 +1,80 @@
+--- a/entry/src/main/cpp/gs_renderer.cpp
++++ b/entry/src/main/cpp/gs_renderer.cpp
+@@ -2716,4 +2716,6 @@
+     // Stats (atomic / protected read)
+     std::atomic<int> statsRawSplats{0};
++    std::string studioSceneDir;
++    std::atomic<uint64_t> studioLoadTicket{0};
+     std::atomic<uint64_t> studioDrawn{0};
+     std::atomic<int> studioDegree{-1};
+@@ -6922,4 +6924,5 @@
+
+ struct LoadSceneCtx {
++    uint64_t studioTicket = 0;
+     napi_async_work work = nullptr;
+     napi_deferred deferred = nullptr;
+@@ -9041,4 +9044,12 @@
+     {
+         std::lock_guard<std::mutex> lk(g_viewer.mu);
++        if (ctx->studioTicket != g_viewer.studioLoadTicket.load()) {
++            ctx->resultJson = R"({"ok":false,"error":"Superseded scene"})";
++            return;
++        }
++        const auto dir = ctx->plyPath.substr(0, dirEnd);
++        const bool updating = !g_viewer.paused && g_viewer.gpuData && dir == g_viewer.studioSceneDir &&
++            dirEnd != std::string::npos && ctx->plyPath.compare(dirEnd, 7, "/refine") == 0;
++        g_viewer.studioSceneDir = dir;
+         g_viewer.gpuData = std::move(scene);
+         g_viewer.meshScene.reset();
+@@ -9049,14 +9060,16 @@
+         g_viewer.preferredHomeViewIdx = -1;
+         g_viewer.statsT0MeshMode = "splat";
+-        g_viewer.cameras = std::move(cams);
+-        g_viewer.boundsMin = bMin;
+-        g_viewer.boundsMax = bMax;
+-        g_viewer.sceneCentroid = cent;
+-        g_viewer.touch.active = false;
+-        g_viewer.simTouchActive = false;
+-        g_viewer.dirtySettle = false;
+-        g_viewer.CancelCameraAnimationsLocked();
+-        g_viewer.SetDefaultCameraFromScene();
+-        g_viewer.hasValidUserCam = true;
++        if (!updating) {
++            g_viewer.cameras = std::move(cams);
++            g_viewer.boundsMin = bMin;
++            g_viewer.boundsMax = bMax;
++            g_viewer.sceneCentroid = cent;
++            g_viewer.touch.active = false;
++            g_viewer.simTouchActive = false;
++            g_viewer.dirtySettle = false;
++            g_viewer.CancelCameraAnimationsLocked();
++            g_viewer.SetDefaultCameraFromScene();
++            g_viewer.hasValidUserCam = true;
++        }
+         g_viewer.statsCurrentTier.store(-1);
+         g_viewer.isSparseT0.store(false);
+@@ -9842,4 +9855,5 @@
+     }
+     auto *ctx = new LoadSceneCtx();
++    ctx->studioTicket = ++g_viewer.studioLoadTicket;
+     ctx->plyPath = GetStringArg(env, argv[0]);
+     ctx->camerasPath = GetStringArg(env, argv[1]);
+@@ -10243,4 +10257,5 @@
+     bool vcEnabled = true, vcActive = false, camClamped = false, sqVpEnabled = true, orbitFollowVal = true, cameraPivotRotateVal = false, exactIntr = false;
+     float spanYawDeg = 0.0f, spanPitchDeg = 0.0f, camYawDeg = 0.0f, camPitchDeg = 0.0f, camDist = 0.0f;
++    bool studioMoving = false;
+     float eps2dVal = 0.10f, dragResScaleVal = 1.0f, dragSplatScaleVal = 0.7f, ppNdcX = 0.0f, ppNdcY = 0.0f;
+     int impModeVal = 1, primModeVal = 3, renderMaxShortSideVal = 1008;
+@@ -10278,4 +10293,6 @@
+         dragResScaleVal = g_viewer.dragResScale;
+         dragSplatScaleVal = g_viewer.dragSplatScale;
++        studioMoving = g_viewer.touch.active || g_viewer.simTouchActive || g_viewer.inertiaActive ||
++            g_viewer.resetAnimActive || g_viewer.smoothCamActive;
+         renderMaxShortSideVal = g_viewer.renderMaxShortSide;
+         primModeVal = g_viewer.primMode;
+@@ -10288,4 +10305,5 @@
+     js << "{"
+        << "\"loaded\":" << (nSplats > 0 ? "true" : "false") << ","
++       << "\"interacting\":" << (studioMoving ? "true" : "false") << ","
+        << "\"geometry\":" << g_viewer.studioDrawn.load() << ","
+        << "\"firstSwapMs\":" << g_viewer.studioSwapMs.load() << ","

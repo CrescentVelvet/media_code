@@ -73,6 +73,7 @@ export interface ViewReply extends Reply {
 }
 
 export interface DrawStatus {
+  interacting: boolean
   geometry: number
   shDegree: number
   firstSwapMs: number
@@ -163,12 +164,13 @@ export class CaptureTraining {
   schedule: string = recipe(2, 0).replace('QP900', 'QP600') +
     '_ONLINE_REBASE_INJECT_VISIT25_ASYNCSEED_HEAD10_LAST40_CLEANBG_GPU80_DEBT14_COVER17'
 
-  constructor(store: StudioStore, item: StudioItem, quick: boolean = false) {
+  constructor(store: StudioStore, item: StudioItem, quick: boolean = false, refine: boolean = false) {
     if (quick) {
       // Fixed 240 steps. The ordinary quick preset's clock includes capture stalls.
       this.schedule = recipe(2, 0).replace('QP900', 'QP240').replace('_GROW', '') +
         '_ONLINE_REBASE_INJECT_VISIT25_ASYNCSEED_HEAD10_LAST40_CLEANBG_GPU80_QUICKLIVE_RESV20'
     }
+    if (refine) { this.schedule += '_VIEWMORE' }
     this.store = store
     this.work = store.folder(item.id)
   }
@@ -237,7 +239,15 @@ export class CaptureTraining {
     await this.seal()
     await this.waitForLinks()
     if (this.job) { await this.job.catch(() => '') }
-    if (this.model) { await this.store.drop(this.model.id) }
+    if (this.model) {
+      if (this.schedule.includes('_VIEWMORE')) {
+        const folder = this.store.folder(this.model.id)
+        try { await native.runInstantGS(folder, folder, 'REFINE_RELEASE') } catch (_) {
+          console.warn('Viewer training not retained')
+        }
+      }
+      await this.store.drop(this.model.id)
+    }
   }
 }
 

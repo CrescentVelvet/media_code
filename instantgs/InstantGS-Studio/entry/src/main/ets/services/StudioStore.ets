@@ -16,6 +16,8 @@ export class StudioItem {
   mode: number = 0
   steps: number = 0
   splats: number = 0
+  refined: number = 0
+  refinedSplats: number = 0
   peak: number = 0
   cameras: number = 0
   points: number = 0

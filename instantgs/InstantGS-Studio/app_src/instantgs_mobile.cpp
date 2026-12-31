@@ -1982,10 +1982,25 @@ static std::vector<uint8_t> Floaters(const std::vector<Gaussian> &gs,const std::
 }
 
 #include "vk_igs/igs_online.inl"
+#include "vk_igs/igs_refine.inl"
 
 void Execute(void *,void *ptr) {
     Job &j=*static_cast<Job*>(ptr);
     auto fail=[&](std::string msg) { j.result="{\"ok\":false,\"error\":\""+JsonEscapeCommon(msg)+"\"}"; };
+    if(j.name=="REFINE_NEXT" || j.name=="REFINE_RELEASE") {
+        if(!viewerTraining || viewerTraining->scene!=j.scene || j.work!=j.scene)
+            return fail("No matching viewer session");
+        std::string err;
+        if(j.name=="REFINE_RELEASE") {
+            viewerTraining.reset();
+            j.result=R"({"ok":true})";
+        } else if(!viewerTraining->next(j,err)) {
+            viewerTraining.reset();
+            fail(err.empty()?"Viewer refinement failed":err);
+        } else if(viewerTraining->done==80) viewerTraining.reset();
+        return;
+    }
+    viewerTraining.reset();
     double start=MonoNowMs();
     const bool online=j.name.find("_ONLINE")!=std::string::npos;
     const auto window=j.work+"/rolling";
@@ -2859,6 +2874,8 @@ void Execute(void *,void *ptr) {
     // A LIMIT timer starts when the first prefix arrives. Never use it
     // for the capture path, whose budget spans several seconds of idle time.
     const bool quickLive=online && j.name.find("_QUICKLIVE")!=std::string::npos;
+    const bool retain=online && j.name.find("_VIEWMORE")!=std::string::npos &&
+        (quickLive || pairSteps==600) && !externalMoments && !traceVk && !replay && !opTimes;
     const int reserveMid=quickLive?knob("_RESV",32,12):0;
     if(quickLive && (pairSteps!=240 || quarterSteps!=120 || lowSteps!=192 ||
                      model.liveLimit!=64000 || reserveMid<0 || !weave))
@@ -3362,7 +3379,7 @@ void Execute(void *,void *ptr) {
                 }
                 if (!residentVk || finish || sn==pairSteps || (!gpuDensity && event)) {
                     double tUnpack=MonoNowMs();
-                    if (residentVk && !vkTrainer->ReadState(outG,segErr)) return fail(segErr);
+                    if (residentVk && !vkTrainer->ReadState(outG,segErr,retain && sn==pairSteps)) return fail(segErr);
                     ++stateDownloads; stateOutBytes+=outG.size()*sizeof(IgsGaussGpu);
                     model.gs.resize(outG.size());
                     if (rotate) model.rotations.resize(outG.size());
@@ -3497,33 +3514,7 @@ void Execute(void *,void *ptr) {
     if(filter) floaterMs=MonoNowMs()-exportStart;
     std::vector<GaussianSplat> splats;
     std::vector<float> axes[3];
-    for (auto &g:model.gs) {
-        if (!fixedPool && g.alpha<.04f) continue;
-        if (!std::isfinite(g.p.dot(g.p)+g.color.dot(g.color)+g.sigma+g.alpha+g.sigmaY+g.sigmaZ)) return fail("无效高斯");
-        GaussianSplat s;
-        s.x=g.p.x; s.y=g.p.y; s.z=g.p.z;
-        axes[0].push_back(s.x); axes[1].push_back(s.y); axes[2].push_back(s.z);
-        if (aniso) {
-            s.log_scale[0]=std::log(g.sigma);
-            s.log_scale[1]=std::log(g.sigmaY);
-            s.log_scale[2]=std::log(g.sigmaZ);
-            if (rotate) {
-                // Canonicalize the equivalent q/-q pair for viewers that
-                // reconstruct the nonnegative scalar part from xyz.
-                const auto &q=model.rotations[g.slot].q;
-                float sign=q.w<0.f?-1.f:1.f;
-                s.rot[0]=sign*q.w; s.rot[1]=sign*q.xyz.x;
-                s.rot[2]=sign*q.xyz.y; s.rot[3]=sign*q.xyz.z;
-            }
-        } else std::fill_n(s.log_scale,3,std::log(g.sigma));
-        s.opacity_logit=std::log(g.alpha/(1-g.alpha));
-        V dc=(g.color-V{.5f,.5f,.5f})*3.5449077f;
-        s.f_dc[0]=dc.x; s.f_dc[1]=dc.y; s.f_dc[2]=dc.z;
-        s.f_rest[0]=g.sh[0].x; s.f_rest[1]=g.sh[0].y; s.f_rest[2]=g.sh[0].z;
-        s.f_rest[3]=g.sh[1].x; s.f_rest[4]=g.sh[1].y; s.f_rest[5]=g.sh[1].z;
-        s.f_rest[6]=g.sh[2].x; s.f_rest[7]=g.sh[2].y; s.f_rest[8]=g.sh[2].z;
-        splats.push_back(s);
-    }
+    if(!PackStudioSplats(model,fixedPool,aniso,rotate,splats,axes)) return fail("无效高斯");
     if (splats.empty() || cancelled.load()) return fail("重建终止");
     SceneMeta meta;
     meta.id=j.scene.substr(j.scene.find_last_of('/')+1);
@@ -3565,22 +3556,7 @@ void Execute(void *,void *ptr) {
         // Limit only the long axes of near-camera splats. Keep the learned
         // orientation and colour, even if the centre sits just off screen.
         const double t=MonoNowMs();
-        std::vector<uint8_t> changed(splats.size());
-        TrainFor(int(splats.size()),[&](int i,int) {
-            auto &s=splats[i];
-            V p{s.x,s.y,s.z};
-            float d2=1e30f;
-            for(const auto &v:views) {
-                const V d=p-v.eye;
-                d2=std::min(d2,d.dot(d));
-            }
-            const float limit=std::log(.04f*std::sqrt(std::max(1e-12f,d2)));
-            for(int k=0;k<3;++k) if(s.log_scale[k]>limit) {
-                s.log_scale[k]=limit;
-                changed[i]=1;
-            }
-        });
-        scaleLimited=int(std::count(changed.begin(),changed.end(),uint8_t(1)));
+        scaleLimited=ClampStudioAxes(splats,views);
         scaleMs=MonoNowMs()-t;
     }
     if (!WriteGaussianPly(ply,splats,&meta.plyBytes,err)) return fail(err);
@@ -3747,6 +3723,16 @@ void Execute(void *,void *ptr) {
             vkStepCheckOk=true;
         }
         vkTrainer.reset();
+    } else if (vkTrainer && retain && vkTrainComplete && vkTrainer->ResidentCount() &&
+               views.size()==40 && angular && rotate && aniso && !fixedPool && clip==6) {
+        auto session=std::make_unique<ViewerTraining>();
+        session->scene=j.scene;
+        session->gpu=std::move(vkTrainer);
+        session->base=pairSteps;
+        session->limit=model.liveLimit;
+        session->depth=model.depthUnit;
+        for(size_t i=0;i<40;++i) session->cameras[i].eye=views[i].eye;
+        viewerTraining=std::move(session);
     } else if (vkTrainer) {
         vkTrainer.reset();
     }

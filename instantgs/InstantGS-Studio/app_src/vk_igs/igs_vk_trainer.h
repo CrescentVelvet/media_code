@@ -394,13 +394,13 @@ public:
         resident_count_=uint32_t(state.size());
         return true;
     }
-    bool ReadState(std::vector<IgsGaussGpu>& out, std::string& err) {
+    bool ReadState(std::vector<IgsGaussGpu>& out, std::string& err, bool keep=false) {
         if (!ready_ || !resident_count_ || !InvalidateWhole(bufs_[B_GAUSS])) {
             err="No readable resident state"; return false;
         }
         out.resize(resident_count_);
         DownloadGauss(out);
-        resident_count_=0;
+        if(!keep) resident_count_=0;
         return true;
     }
     uint32_t StreamCount(unsigned stat) const {

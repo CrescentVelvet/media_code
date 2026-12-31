@@ -51,7 +51,7 @@ def materialize(reference):
         camera = target / "gs_ar_capture.cpp"
         camera.write_bytes(camera.read_bytes().replace(b"\r\n", b"\n"))
         patch(tmp, "viewer.patch", "capture.patch", "trajectory.patch")
-        patch(tmp, "observations.patch")
+        patch(tmp, "observations.patch", "refine_viewer.patch")
         # Pose dispatches use 4/6 lanes while training uses 8. Workers that
         # had no work must acknowledge the generation before curFn_ changes.
         common = target / "gs_npu_common.h"
