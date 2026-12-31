@@ -3130,7 +3130,8 @@ void Execute(void *,void *ptr) {
             // Pace by actual registered cameras. Save mid-resolution
             // slots for late surfaces and every HD step for the final poses.
             const int prefixEnd=!quickLive?lowSteps:
-                (n<24?60:n<32?128:lowSteps-reserveMid);
+                (n<24?60:n<32?128:
+                 n<36 && j.name.find("_PLUS36")!=std::string::npos?150:lowSteps-reserveMid);
             if(!finalized && step>=prefixEnd) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(4));
                 continue;

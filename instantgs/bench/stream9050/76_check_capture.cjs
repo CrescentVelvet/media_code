@@ -18,7 +18,7 @@ function gate() {
   return { done, open }
 }
 
-async function check(asyncClean, retry) {
+async function check(asyncClean, retry, quick = false) {
   const clean = gate(), started = gate(), seen = []
   let releases = 0, jobs = 0, dropped = 0
   const context = {
@@ -38,13 +38,13 @@ async function check(asyncClean, retry) {
   vm.runInNewContext(code, context)
   const live = new context.exports.CaptureTraining({
     create: () => ({ id: 'm' }), folder: x => x, drop: async () => { dropped++ }
-  }, { id: 'clip' })
-  live.schedule = 'QP600_HEAD10' + (asyncClean ? '_CLEANBG' : '')
-  for (const n of [9, 10, 12, 24, 32]) {
+  }, { id: 'clip' }, quick)
+  if (!quick) live.schedule = 'QP600_HEAD10' + (asyncClean ? '_CLEANBG' : '')
+  for (const n of [9, 10, 12, 16, 20, 24, 32, 36, 39, 40]) {
     live.poll(n, n*8)
     await live.update
   }
-  assert.deepEqual(seen, retry ? [10, 12, 24, 32] : [10, 24, 32])
+  assert.deepEqual(seen, quick ? [10, 24, 32, 36] : retry ? [10, 12, 24, 32] : [10, 24, 32])
   assert.equal(jobs, 1)
   let sealed = false
   const sealing = live.seal().then(ok => { assert.ok(ok); sealed = true })
@@ -62,6 +62,7 @@ async function check(asyncClean, retry) {
 
 async function main() {
   for (const bg of [false, true]) for (const retry of [false, true]) await check(bg, retry)
+  await check(true, false, true)
   console.log('CaptureTraining retry, cleanup ordering and cancellation passed')
 }
 main().catch(e => { console.error(e); process.exitCode = 1 })
