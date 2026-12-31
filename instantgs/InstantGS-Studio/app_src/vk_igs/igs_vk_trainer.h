@@ -395,6 +395,8 @@ public:
         SetLight(128);
         SetRaster(168,0);
         SetHighBackward(5);
+        SetHighSort(3);
+        SetHighReduce(false,false,true);
         SetTrainingWindow(16|64|128,1,0,0,0);
         SetAffine(true);
         SetPreviewMode(true,true);
