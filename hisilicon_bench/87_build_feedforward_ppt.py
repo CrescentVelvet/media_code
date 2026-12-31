@@ -222,6 +222,66 @@ def build_spec(prs, fl, fl_by, m, n):
     return s
 
 
+def build_psnr_1080(prs, csv_path, sum_path):
+    """新增页：1080×1080 重渲染口径的 PSNR 对照表（704 并排）。"""
+    rows = list(csv.DictReader(open(csv_path, encoding="utf-8")))
+    summ = list(csv.DictReader(open(sum_path, encoding="utf-8")))
+    by = {(r["split"], r["model"]): r for r in summ}
+    def wins(hi, lo, col):
+        v = [float(r[hi + col]) > float(r[lo + col]) for r in rows]
+        return f"{sum(v)}/{len(v)}"
+    d_bb_704 = st.mean(float(r["B006_704"]) - float(r["B000_704"]) for r in rows)
+    d_bb_1080 = st.mean(float(r["B006_1080"]) - float(r["B000_1080"]) for r in rows)
+    d_b3_704 = st.mean(float(r["B006_704"]) - float(r["B003_704"]) for r in rows)
+    d_b3_1080 = st.mean(float(r["B006_1080"]) - float(r["B003_1080"]) for r in rows)
+    s = _blank(prs)
+    _title(s, "1080² 复核：提高渲染分辨率后排序不变，B006 仍落后 B000 0.36 dB",
+           "同一批 PLY 只改渲染分辨率（704² → 1080²）：GT 由源图重裁 1080²、内参 ×1080/704 · 10 输入视角自一致 PSNR")
+    head = ["集合", "模型", "n", "704² 均值", "1080² 均值", "Δ（1080−704）"]
+    cw = [96, 176, 44, 150, 150, 150]
+    tx0, ty0, rh = 45.0, 92.0, 21.0
+    for j, h in enumerate(head):
+        x = tx0 + sum(cw[:j]); _rect(s, x, ty0, cw[j], rh, "1E4FA8")
+        _text(s, x + 2, ty0 + 6, cw[j] - 4, 14, h, 9.5, "FFFFFF", True, 1.1, 2)
+    names = {"object": "物体", "portrait": "人像", "all": "全部 52 例"}
+    cols = {"B000": "D9534F", "B003": "8E44AD", "B006": "14A0A8"}
+    bgs = {"B000": "FDF2F2", "B003": "F6F1FB", "B006": "E8F8F9"}
+    k = 1
+    for split in ("object", "portrait", "all"):
+        for mod in ("B000", "B003", "B006"):
+            r = by[(split, mod)]
+            y = ty0 + rh * k
+            vals = [names[split], {"B000": "B000 海思竞品", "B003": "B003 448 消融", "B006": "B006 768 消融"}[mod],
+                    r["n"], f"{float(r['psnr_704']):.2f}", f"{float(r['psnr_1080']):.2f}",
+                    f"{float(r['delta_1080_minus_704']):+.2f}"]
+            for j, v in enumerate(vals):
+                x = tx0 + sum(cw[:j]); _rect(s, x, y, cw[j], rh, bgs[mod])
+                _rect(s, x, y, cw[j], 0.7, "E2E8F0")
+                _text(s, x + 2, y + 6, cw[j] - 4, 14, v, 9.5, cols[mod] if j == 1 else "1A2230", j == 1, 1.1, 2)
+            k += 1
+    cards = [
+        ("① 1080² 下 B006 vs B000", "D9534F", "FDF2F2",
+         f"B006 比 B000 {d_bb_1080:+.2f} dB（704 时 {d_bb_704:+.2f}），1080 下 {wins('B006', 'B000', '_1080')} 例胜出——"
+         f"提高渲染分辨率后差距没有缩小，B006 仍落后竞品 0.36 dB。"),
+        ("② 1080² 下 B006 vs B003", "14A0A8", "E8F8F9",
+         f"B006 比 B003 {d_b3_1080:+.2f} dB（704 时 {d_b3_704:+.2f}），{wins('B006', 'B003', '_1080')} 例胜出，优势保持。"),
+        ("③ 分辨率效应一致", "1E4FA8", "EFF4FB",
+         "三臂在 1080² 都比各自 704² 低 0.53～0.63 dB（人像掉得比物体多）；排序不变：B000 > B006 > B003。"),
+    ]
+    for i, (t, c, bg, body) in enumerate(cards):
+        x = 45 + i * 294
+        y = 318.0
+        _rect(s, x, y, 282, 112, bg, MSO_SHAPE.ROUNDED_RECTANGLE, 0.08)
+        _text(s, x + 12, y + 8, 258, 15, t, 11.5, c, True, 1.2)
+        _text(s, x + 12, y + 28, 258, 78, body, 9.5, "4A5568", False, 1.4)
+    _text(s, 45, 446, 870, 44,
+          "口径：与 704² 完全一致（原始 SH、普通 opacity logit、白底 alpha 合成、整图 PSNR、10 输入视角自一致），"
+          "只改渲染边长 1080²（内参 K × 1080/704）与 GT（源图重裁 1080²，非 704 上采样）。"
+          "用 --res 704 在 object case001 复核逐位一致（29.1282 / 27.4286 / 28.7119）。逐例表见 PSNR_PER_CASE_704_1080.csv。",
+          8.5, "8B97A8", False, 1.45)
+    return s
+
+
 def flops_by_note(fl):
     return fl.get("flops_convention", "")
 
@@ -330,6 +390,7 @@ def main():
     _full_image(_blank(prs), os.path.join(a.fig_dir, "ff_avg.png"))
     _full_image(_blank(prs), os.path.join(a.fig_dir, "ff_curve.png"))
     build_spec(prs, fl, fl_by, m, len(cases))
+    build_psnr_1080(prs, os.path.join(ROOT, "PSNR_PER_CASE_704_1080.csv"), os.path.join(ROOT, "PSNR_SUMMARY_704_1080.csv"))
     missing = []
     for (split, case) in cases:
         vals = {"b000": d[(split, case, "B000")], "b003": d[(split, case, "B003")], "b006": d[(split, case, "B006")]}
