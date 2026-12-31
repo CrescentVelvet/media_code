@@ -31,11 +31,13 @@ def collect(root, score):
     return row
 
 
-def snapshot(t, tag):
+def snapshot(t, tag, *, side=336, candidates=CANDIDATES):
     samples, checks, profiles = [], [], []
     steps = sorted({v[0] for v in t['replay']})
-    if len(steps) != 3 or not all(t['lowSteps'] < step <= t['gpuPair'] for step in steps):
-        raise ValueError(f'Expected three high-resolution dual steps {tag}: {steps}')
+    bounds = {336: (t['lowSteps'], t['gpuPair']), 168: (t['quarterSteps'], t['lowSteps'])}
+    lo, hi = bounds[side]
+    if t.get('replaySide', 336) != side or len(steps) != 3 or not all(lo < step <= hi for step in steps):
+        raise ValueError(f'Expected three {side}px dual steps {tag}: {steps}')
     reference_order = None
     for step in steps:
         rows = [v for v in t['replay'] if v[0] == step]
@@ -49,7 +51,7 @@ def snapshot(t, tag):
         n = len(order)
         if not (min(ja, jb) > 0 and max(ja, jb) <= 17389 and 0 <= a < 40 and 0 <= b < 40
                 and len(rows) == n*(n+1) and len(set(order)) == n
-                and set(PROBES) <= set(order) <= set(PROBES + CANDIDATES)):
+                and set(PROBES) <= set(order) <= set(PROBES + candidates)):
             raise ValueError(f'Invalid dispatch {meta}')
         for i in range(n+1):
             series = [v for v in rows if v[5] == i]
@@ -65,7 +67,7 @@ def snapshot(t, tag):
                        projectionMs=times['read']-times['mask'], fetchMs=times['read'],
                        computeMs=times['math']-times['read'], reduceMs=times['sum']-times['math'],
                        writeMs=times['store']-times['sum'], sinkMs=times['store']-times['full'])
-        for name in CANDIDATES:
+        for name in candidates:
             profile[name+'Ms'] = times.get(name, '')
         profiles.append({k: round(x, 7) if isinstance(x, float) else x for k, x in profile.items()})
         valid = [v for v in t['replayCheck'] if v[0] == step]
@@ -89,11 +91,18 @@ def main():
     args = parser.parse_args()
     root = args.root
     rows, views = read_runs(root, collect)
+    export_replays(root, rows, views)
+    if args.compare:
+        comparison(root)
+
+
+def export_replays(root, rows, views, *, side=336, candidates=CANDIDATES):
     samples, checks, profiles = [], [], []
     for row in rows:
         if row['diagnostic']:
             tag = dict(case=row['case'], run=row['run'])
-            a, b, c = snapshot(read(root/tag['case']/tag['run']/'training.json'), tag)
+            a, b, c = snapshot(read(root/tag['case']/tag['run']/'training.json'), tag,
+                               side=side, candidates=candidates)
             samples.extend(a)
             checks.extend(b)
             profiles.extend(c)
@@ -108,8 +117,6 @@ def main():
     for name, records in [('runs', rows), ('views', views), ('samples', samples),
                           ('gradients', checks), ('profiles', profiles)]:
         write(root/(name+'.csv'), records)
-    if args.compare:
-        comparison(root)
 
 
 def comparison(root):
