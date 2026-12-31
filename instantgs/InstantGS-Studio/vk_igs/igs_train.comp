@@ -1,4 +1,7 @@
 #version 450
+#ifdef K_PLANES_B
+#define K_HIRED_B
+#endif
 #ifdef K_FOUR_A
 #define K_HIRED_A
 #endif

@@ -58,21 +58,40 @@ vec3 viewDir(vec3 pos,uint id) {
     float len=length(d);
     return len<1e-8?vec3(0,0,1):d/len;
 }
+#ifdef IGS_GROUP_SH
+void adamPlane(uint i,uint plane,vec4 grad,vec2 ic,float rate) {
+    uint j=shIndex(i,plane);
+    vec4 m=0.6*uintBitsToFloat(bank[j+kMaxGauss])+0.4*grad;
+    vec4 v=0.9985*uintBitsToFloat(bank[j+2u*kMaxGauss])+0.0015*grad*grad;
+    vec4 t=uintBitsToFloat(bank[j])-rate*(m*ic.x)/(sqrt(v*ic.y)+1e-8);
+    bank[j]=floatBitsToUint(t);
+    bank[j+kMaxGauss]=floatBitsToUint(m);
+    bank[j+2u*kMaxGauss]=floatBitsToUint(v);
+}
+#endif
+#ifdef K_PLANES_B
+void adamTriplet(uint i,uint k,vec3 da,vec3 db,vec2 ic,float invViews,float rate) {
+    vec4 a=groupBasis(k,da),b=groupBasis(k,db);
+    uint plane=3u*(k>>2u);
+    adamPlane(i,plane,   (dcA.x*a+dcB.x*b)*invViews,ic,rate);
+    adamPlane(i,plane+1u,(dcA.y*a+dcB.y*b)*invViews,ic,rate);
+    adamPlane(i,plane+2u,(dcA.z*a+dcB.z*b)*invViews,ic,rate);
+}
+#endif
 void updateHigher(uint i,vec3 pos,vec2 ic,float invViews,float rate) {
     if (shCount()==0u) return;
     vec3 da=viewDir(pos,(pc.options>>16u)&63u),db=viewDir(pos,pc.u1);
-#ifdef IGS_GROUP_SH
+#ifdef K_PLANES_B
+    // All 12 higher coefficients are active here. Constant indices expose
+    // the nine independent FP32 planes to the compiler without a lookup loop.
+    adamTriplet(i,0u,da,db,ic,invViews,rate);
+    adamTriplet(i,4u,da,db,ic,invViews,rate);
+    adamTriplet(i,8u,da,db,ic,invViews,rate);
+#elif defined(IGS_GROUP_SH)
     for(uint k=0u;k<shCount();k+=4u) {
         vec4 a=groupBasis(k,da),b=groupBasis(k,db);
         for(uint c=0u;c<3u;++c) {
-            uint j=shIndex(i,3u*(k>>2u)+c);
-            vec4 grad=(dcA[c]*a+dcB[c]*b)*invViews;
-            vec4 m=0.6*uintBitsToFloat(bank[j+kMaxGauss])+0.4*grad;
-            vec4 v=0.9985*uintBitsToFloat(bank[j+2u*kMaxGauss])+0.0015*grad*grad;
-            vec4 t=uintBitsToFloat(bank[j])-rate*(m*ic.x)/(sqrt(v*ic.y)+1e-8);
-            bank[j]=floatBitsToUint(t);
-            bank[j+kMaxGauss]=floatBitsToUint(m);
-            bank[j+2u*kMaxGauss]=floatBitsToUint(v);
+            adamPlane(i,3u*(k>>2u)+c,(dcA[c]*a+dcB[c]*b)*invViews,ic,rate);
         }
     }
 #else
