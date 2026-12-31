@@ -114,28 +114,182 @@ def first_step(run, initial, pair, Model, diagnostic, device, limits, row):
 
 
 def advance(run, net, inputs):
+    if run.preflight and run.step == 100:
+        before = dict(state=fingerprint(run.state()), rng=rng_hashes(), batch=fingerprint(inputs))
     run.model.set_training_step(run.step+1)
     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=run.head.dc.is_cuda):
         out = net(*inputs)
         loss = out.loss_metrics.loss
     row = run.update(loss)
+    if run.preflight and run.step == 101:
+        row["_before101"] = before
     if (run.preflight and run.step==101) or (run.switch and run.step-run.switch in (1,2)):
         row["render"] = fingerprint(out.render)
     row.update(loss=float(loss.detach()), stats=run.model._a6_last_stats)
     return row
 
 
-def restart_check(run, Model, device, ck, inputs, row):
-    saved = rng_state()
-    clone = Run.resume(Model(run.cfg).to(device),run.cfg,run.identity,ck,run.preflight)
-    clone.model._a6_weights.update(run.model._a6_weights)
-    net = wrap(clone)
-    restore_rng(ck["rng"][rank_world()[0]])
+# Only the protected DC-only 100 -> 101 diagnostic has a measured H100
+# round-off baseline. SH1 and CPU replays still require identical state.
+# The 8-way H100 mean differed by 9.54e-7. Clipped BF16-path UE
+# gradients on 3090 differed by 4.70e-5 in the repeated-backward control.
+DC_OUTSIDE_CONTROL = 1e-5
+DC_MAX_ABS = 1e-4
+DC_MAX_REL_L2 = 1e-4
+
+
+def rng_hashes():
+    return {k: fingerprint(v) for k, v in rng_state().items()}
+
+
+def gradient_difference(a, b):
+    require(a.shape == b.shape == (16, 3, 1024) and a.dtype == b.dtype == torch.float32,
+            "DC gradient layout")
+    d = (a - b).abs()
+    scale = min(float(a.norm()), float(b.norm()))
+    require(scale > 0 and math.isfinite(scale) and d.isfinite().all(), "invalid DC gradient")
+    return dict(changed=int(d.count_nonzero()), max=float(d.max()), rel_l2=float(d.norm()) / scale)
+
+
+def outside_control(a, b, control):
+    # Large differences require evidence at the same coordinate.
+    return float(torch.maximum(torch.minimum(b,control)-a,
+                               a-torch.maximum(b,control)).clamp_min(0).max())
+
+
+def check_noise(diffs, cuda, excess):
+    require(set(diffs) == {"online_replay", "control_replay", "online_control"}, "missing DC controls")
+    for name, d in diffs.items():
+        require(0 <= d["changed"] <= 49152 and 0 <= d["max"] <= DC_MAX_ABS
+                and 0 <= d["rel_l2"] <= DC_MAX_REL_L2 and (d["changed"] == 0) == (d["max"] == 0)
+                and (cuda or d["changed"] == 0), f"DC gradient divergence {name} {d}")
+    require(not diffs["online_replay"]["changed"] or diffs["control_replay"]["changed"],
+            "DC difference not reproduced by repeated backward")
+    require(0 <= excess <= DC_OUTSIDE_CONTROL, "DC outside repeated-backward range")
+
+
+def check_restart_report(report):
+    require(report["version"] == 2 and report["step"] == 101 and report["status"] == "ok"
+            and set(report["exact"]) == {"pre_state", "pre_rng", "batch", "render", "loss", "background",
+                                         "lr", "post_rng", "online_update", "replay_update"}
+            and all(v is True for v in report["exact"].values()), "incomplete restart verification")
+    check_noise(report["gradients"], report["cuda"], report["outside_control"])
+    require(report["state"] == report["online_expected"] and report["replay_state"] == report["replay_expected"]
+            and (report["gradients"]["online_replay"]["changed"] or report["state"] == report["replay_state"]),
+            "restart update fingerprint")
+
+
+def dc_snapshot(run):
+    state = run.opt.state[run.head.dc]
+    return dict(dc=run.head.dc.detach(), ema=run.ema[KEY].view(16,23,-1)[:,DC],
+                m=state["exp_avg"], v=state["exp_avg_sq"], clock=state["step"])
+
+
+def expected_update(ck, grad, cfg, lr):
+    """Recompute just the small DC update. Everything else must equal the original checkpoint."""
+    import copy
+    require(ck["step"] == 100 and ck["preflight"] and ck["members"] == [["gaussian_decoder.1.dc"]],
+            "wrong DC checkpoint")
+    old = ck["model"][KEY].view(16,23,-1)[:,DC].to(grad.device)
+    dc = torch.nn.Parameter(old.contiguous().clone())
+    opt = torch.optim.AdamW([dc])
+    opt.load_state_dict(copy.deepcopy(ck["optimizer"]))
+    opt.param_groups[0]["lr"] = lr["dc"]
+    dc.grad = grad.detach().clone()
+    opt.step()
+    expected = {k:ck[k] for k in ("members","switch","calibration","decision","parents")}
+    expected.update(step=101, optimizer=opt.state_dict())
+    for k in ("model","ema"):
+        w = ck[k][KEY].clone()
+        view = w.view(16,23,-1)
+        new = dc.detach()
+        if k == "ema":
+            new = torch.lerp(view[:,DC].to(grad.device),new,1. - cfg.a7.ema_decay)
+        view[:,DC] = new.cpu()
+        expected[k] = {**ck[k], KEY:w}
+    return fingerprint(expected)
+
+
+def dc_replay(run, clone, net, ck, inputs, row, saved, report):
+    rank = rank_world()[0]
+    before = row.pop("_before101")
+    initial = ck["rng"][rank]
+    report.update(version=2, cuda=run.head.dc.is_cuda, status="blocked", exact={})
+    exact = report["exact"]
+    exact["pre_state"] = before["state"] == fingerprint(clone.state())
+    exact["batch"] = before["batch"] == report["batch"]
+    report["rng_before"] = dict(online=before["rng"], checkpoint={k:fingerprint(v) for k,v in initial.items()})
+    exact["pre_rng"] = before["rng"] == report["rng_before"]["checkpoint"] == rng_hashes()
+
+    # Same restored model, same batch and RNG. No optimizer step in the control.
+    clone.model.set_training_step(101)
+    clone.opt.zero_grad(set_to_none=True)
+    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=report["cuda"]):
+        out = net(*inputs)
+        loss = out.loss_metrics.loss
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(clone.model.parameters(), clone.cfg.training.grad_clip_norm)
+    control = clone.head.dc.grad.detach().clone()
+    control_render, control_loss = fingerprint(out.render), float(loss.detach())
+    control_bg, control_rng = clone.model._a6_last_stats["bg"], rng_hashes()
+    del out, loss
+    restore_rng(initial)
     replay = advance(clone,net,inputs)
-    expected = fingerprint(run.state())
-    require(fingerprint(clone.state()) == expected and row["lr"]==replay["lr"]
-            and row["stats"]["bg"]==replay["stats"]["bg"] and row["loss"]==replay["loss"] and row["render"]==replay["render"]
-            and fingerprint(saved)==fingerprint(rng_state()), f"restart divergence {run.step}")
-    restore_rng(saved)
-    return dict(step=run.step,state=expected,batch=fingerprint(inputs),lr=row["lr"],
-                background=row["stats"]["bg"],loss=row["loss"],render=row["render"])
+    report["rng_after"] = dict(online={k:fingerprint(v) for k,v in saved.items()},
+                               replay=rng_hashes(), control=control_rng)
+    exact.update(render=row["render"] == replay["render"] == control_render,
+                 loss=row["loss"] == replay["loss"] == control_loss,
+                 background=row["stats"]["bg"] == replay["stats"]["bg"] == control_bg,
+                 lr=row["lr"] == replay["lr"] == rates(run.cfg.a7,101,None),
+                 post_rng=report["rng_after"]["online"] == control_rng == report["rng_after"]["replay"])
+    a, b = run.head.dc.grad, clone.head.dc.grad
+    report["outside_control"] = outside_control(a,b,control)
+    report["gradients"] = dict(online_replay=gradient_difference(a,b),
+                               control_replay=gradient_difference(control,b),
+                               online_control=gradient_difference(a,control))
+    cloned = dc_snapshot(clone)
+    report["update_max_abs"] = {k:float((v-cloned[k]).abs().max())
+                                for k,v in dc_snapshot(run).items()}
+    report["online_expected"] = expected_update(ck,a,run.cfg,row["lr"])
+    report["replay_expected"] = expected_update(ck,b,run.cfg,replay["lr"])
+    report["replay_state"] = fingerprint(clone.state())
+    exact["online_update"] = report["state"] == report["online_expected"]
+    exact["replay_update"] = report["replay_state"] == report["replay_expected"]
+    error = None
+    try:
+        check_restart_report(dict(report,status="ok"))
+    except ValueError as exc:
+        error = str(exc)
+    if rank_world()[1] > 1:
+        errors = [None] * rank_world()[1]
+        torch.distributed.all_gather_object(errors,error)
+        require(not any(errors), f"restart 101 rank errors {errors}")
+    require(error is None, f"restart 101 {error}")
+    report["status"] = "ok"
+
+
+def restart_check(run, Model, device, ck, inputs, row, path=None):
+    saved = rng_state()
+    report = dict(step=run.step,state=fingerprint(run.state()),batch=fingerprint(inputs),lr=row["lr"],
+                  background=row["stats"]["bg"],loss=row["loss"],render=row["render"])
+    try:
+        clone = Run.resume(Model(run.cfg).to(device),run.cfg,run.identity,ck,run.preflight)
+        clone.model._a6_weights.update(run.model._a6_weights)
+        net = wrap(clone)
+        restore_rng(ck["rng"][rank_world()[0]])
+        if run.preflight and run.step == 101:
+            dc_replay(run,clone,net,ck,inputs,row,saved,report)
+        else:
+            replay = advance(clone,net,inputs)
+            require(fingerprint(clone.state()) == report["state"] and row["lr"]==replay["lr"]
+                    and row["stats"]["bg"]==replay["stats"]["bg"] and row["loss"]==replay["loss"]
+                    and row["render"]==replay["render"] and fingerprint(saved)==fingerprint(rng_state()),
+                    f"restart divergence {run.step}")
+        return report
+    except Exception as exc:
+        report.update(status="blocked",error=str(exc))
+        raise
+    finally:
+        restore_rng(saved)
+        if path is not None:
+            probe.write(path,report)

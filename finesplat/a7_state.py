@@ -308,6 +308,11 @@ class Run:
                         and all(state[k].dtype==p.dtype and state[k].shape==p.shape
                                 for k in ("exp_avg","exp_avg_sq"))
                         and state["exp_avg_sq"].amin()>=0, f"损坏的 AdamW 状态 {group['name']}/{i}")
+        # AdamW may reuse CPU step storage (and CPU moments). Keep the small
+        # preflight checkpoint immutable for the independent transition check.
+        if preflight:
+            import copy
+            proposed = copy.deepcopy(proposed)
         run.opt.load_state_dict(proposed)
         for name, g in zip(expected, run.opt.param_groups):
             require(g["name"] == name and g["lr"] == lr[name], "AdamW group mismatch")

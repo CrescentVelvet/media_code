@@ -61,6 +61,24 @@ def fixture():
     return Run(model, OmegaConf.load(m.CONFIG), {"toy":True})
 
 
+def preflight_fixture(root, device="cpu"):
+    cfg = OmegaConf.load(m.CONFIG)
+    model = FullFixture(cfg).to(device)
+    m.clear_color(model)
+    m.activate(model)
+    m.split_head(model)
+    run = Run(model,cfg,dict(preflight_id="trial"),True)
+    net = train.switch.wrap(run)
+    x = (torch.randn(2,8,device=device),)
+    train.switch.advance(run,net,x)
+    run.step = 100
+    run.opt.state[run.head.dc]["step"].fill_(100)
+    run.opt.param_groups[0]["lr"] = rates(cfg.a7,100,None)["dc"]
+    run.save(root/"100")
+    row = train.switch.advance(run,net,x)
+    return run, row, x
+
+
 def ddp_worker(rank, path):
     torch.set_num_threads(1)
     torch.manual_seed(777)
@@ -102,6 +120,15 @@ def ddp_worker(rank, path):
         with unittest.TestCase().assertRaises(ValueError):
             run.update(net(x).loss_metrics.loss * (float("nan") if rank else 1.))
         assert run.step == 3 and torch.equal(m.packed(run.model)[m.KEY],expected)
+        torch.manual_seed(777)
+        run, row, x = preflight_fixture(path)
+        replay = train.switch.restart_check
+        ck = train.load(path/"100")
+        replay(run,FullFixture,"cpu",ck,x,copy.deepcopy(row))
+        if rank:
+            run.ema[m.KEY][0,0].add_(.001)
+        with unittest.TestCase().assertRaisesRegex(ValueError,"rank errors"):
+            replay(run,FullFixture,"cpu",ck,x,copy.deepcopy(row))
     finally:
         dist.destroy_process_group()
 
@@ -513,24 +540,73 @@ class Local(unittest.TestCase):
         self.assertFalse(m.base.dl3dv_soft_weight(alpha).requires_grad)
         self.assertIsNot(m.base.coverage_loss,importlib.import_module("156_register_a6_model").coverage_loss)
 
-    def test_preflight_gate(self):
-        import a7_audit as audit
-        cfg = OmegaConf.load(m.CONFIG)
-        model = FullFixture(cfg)
-        m.clear_color(model)
-        m.activate(model)
-        m.split_head(model)
-        run = Run(model,cfg,dict(preflight_id="trial"),True)
-        x = (torch.randn(2,8),)
-        train.switch.advance(run,model,x)
-        run.step=100
-        run.opt.state[run.head.dc]["step"].fill_(100)
-        run.opt.param_groups[0]["lr"]=rates(cfg.a7,100,None)["dc"]
+    def test_preflight_corruption(self):
+        sw = train.switch
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
-            run.save(root/"100")
-            row = train.switch.advance(run,model,x)
-            train.switch.restart_check(run,FullFixture,"cpu",train.load(root/"100"),x,row)
+            run, row, x = preflight_fixture(root)
+            ck = train.load(root/"100")
+            path = root/"report.json"
+
+            def reject(field, bad=row, batch=x):
+                with self.assertRaises(ValueError):
+                    sw.restart_check(run,FullFixture,"cpu",ck,batch,copy.deepcopy(bad),path)
+                report = json.loads(path.read_text())
+                self.assertEqual(report["status"],"blocked")
+                self.assertFalse(report["exact"][field])
+
+            reject("batch",batch=(x[0]+1,))
+            reject("render",dict(row,render="bad"))
+            reject("loss",dict(row,loss=row["loss"]+.001))
+            reject("lr",dict(row,lr={"dc":.01}))
+            reject("background",dict(row,stats={"bg":{}}))
+            for field in ("rng","state"):
+                bad = copy.deepcopy(row)
+                bad["_before101"][field] = "bad"
+                reject("pre_"+field,bad)
+            state = sw.rng_state()
+            torch.rand(1)
+            reject("post_rng")
+            sw.restore_rng(state)
+            for param in (run.head.geo.data, run.ema[m.KEY],run.head.dc.data,
+                          *run.opt.state[run.head.dc].values()):
+                old = param.clone()
+                param.add_(.001)
+                reject("online_update")
+                param.copy_(old)
+            sw.restart_check(run,FullFixture,"cpu",ck,x,row,path)
+            self.assertEqual(json.loads(path.read_text())["status"],"ok")
+            train.check_integrity(ck)
+
+    def test_preflight_noise(self):
+        sw = train.switch
+        a = torch.ones(16,3,1024) / 250
+        b, c = a.clone(), a.clone()
+        b[0,0,0] += 1e-6
+        c[0,0,1] -= 1e-6
+        diff = dict(online_replay=sw.gradient_difference(a,b),
+                    control_replay=sw.gradient_difference(c,b),online_control=sw.gradient_difference(a,c))
+        sw.check_noise(diff,True,sw.outside_control(a,b,c))
+        with self.assertRaises(ValueError):
+            sw.check_noise(diff,False,0)
+        for u in (b, b+1e-6, c*2):
+            with self.assertRaises(ValueError):
+                sw.check_noise(dict(diff,control_replay=sw.gradient_difference(u,b)),True,0)
+        b[0,0,0] += 4.7e-5
+        diff.update(online_replay=sw.gradient_difference(a,b),control_replay=sw.gradient_difference(c,b))
+        sw.check_noise(diff,True,sw.outside_control(a,b,c))
+        a[0,0,2] += 4.7e-5
+        with self.assertRaisesRegex(ValueError,"outside"):
+            sw.check_noise(diff,True,sw.outside_control(a,b,c))
+
+    def test_preflight_gate(self):
+        import a7_audit as audit
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            run, row, x = preflight_fixture(root)
+            cfg = run.cfg
+            proof = train.switch.restart_check(run,FullFixture,"cpu",train.load(root/"100"),x,row)
+            train.switch.check_restart_report(proof)
             run.step=200
             run.opt.state[run.head.dc]["step"].fill_(200)
             run.opt.param_groups[0]["lr"]=rates(cfg.a7,200,None)["dc"]
@@ -551,8 +627,8 @@ class Local(unittest.TestCase):
                     r = dict(step=i,rank=rank,run="trial",dc_delta=.01,seed=[i],stats=dict(source=src,bg=bg))
                     if i==101:
                         r.update(render="render",loss=1,lr=row["lr"])
-                        probe.write(target/"restart_101.json",dict(render="render",loss=1,lr=r["lr"],
-                                    step=i,batch="sample",state="state",background=bg))
+                        probe.write(target/"restart_101.json",dict(proof,render="render",loss=1,lr=r["lr"],
+                                    step=i,batch="sample",background=bg))
                     lines.append(json.dumps(r))
 
                 def save(entries):

@@ -91,6 +91,7 @@ def preflight_gate(path, identity):
             require(i == row["step"] and row["dc_delta"] > 0, "预检更新异常")
             require(row["rank"]==rank and row["run"]==done["run"],"预检拼接")
             if i==101:
+                switch.check_restart_report(restart)
                 require(restart["step"]==i and restart["batch"] and restart["state"]
                         and restart["render"]==row["render"] and restart["background"]==row["stats"]["bg"]
                         and restart["loss"]==row["loss"] and restart["lr"]==row["lr"], "预检 101 重放")
@@ -316,11 +317,17 @@ def execute(a, cfg, device):
                     probe.write(a.out/"T3.json",switch.first_step(run,ck,pair,Model,diagnostic_model,
                                                                 device,run.decision["limits"],row))
                 rec = next(r for r in sampler.iter_records(step-1,step) if r["rank"]==rank)
-                again = ds[(rec["scene_idx"],0,rec["sample_seed"])]
-                rebuilt = build_input_target_dicts(default_collate([again]),device)
+                # The real loader runs in workers. Rebuilding here must not
+                # consume the training process's Python, NumPy or torch RNG.
+                saved = rng_state()
+                try:
+                    again = ds[(rec["scene_idx"],0,rec["sample_seed"])]
+                    rebuilt = build_input_target_dicts(default_collate([again]),device)
+                finally:
+                    restore_rng(saved)
                 require(switch.fingerprint(inputs)==switch.fingerprint(rebuilt)
                         and batch["scene_path"]==[again["scene_path"]], "断点下一批不一致")
-                probe.write(a.out/f"restart_{step}.json",switch.restart_check(run,Model,device,ck,rebuilt,row))
+                switch.restart_check(run,Model,device,ck,rebuilt,row,a.out/f"restart_{step}.json")
                 del rebuilt,again,ck
             run.observe(row)
             log.write(json.dumps(row, allow_nan=False)+"\n")
