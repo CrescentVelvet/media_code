@@ -44,7 +44,7 @@ async function check(asyncClean, retry, quick = false) {
     live.poll(n, n*8)
     await live.update
   }
-  assert.deepEqual(seen, quick ? [10, 24, 32, 36] : retry ? [10, 12, 24, 32] : [10, 24, 32])
+  assert.deepEqual(seen, quick ? [16, 32, 36] : retry ? [10, 12, 24, 32] : [10, 24, 32])
   assert.equal(jobs, 1)
   let sealed = false
   const sealing = live.seal().then(ok => { assert.ok(ok); sealed = true })

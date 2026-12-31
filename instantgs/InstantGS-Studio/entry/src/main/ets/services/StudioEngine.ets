@@ -166,9 +166,10 @@ export class CaptureTraining {
 
   constructor(store: StudioStore, item: StudioItem, quick: boolean = false, refine: boolean = false) {
     if (quick) {
-      // Fixed 240 steps. The ordinary quick preset's clock includes capture stalls.
+      // Wait for 16 frames and skip the 24-frame replacement. Keep
+      // the first geometry until the 32-frame solution is ready.
       this.schedule = recipe(2, 0).replace('QP900', 'QP240').replace('_GROW', '') +
-        '_ONLINE_REBASE_INJECT_VISIT25_ASYNCSEED_HEAD10_LAST40_CLEANBG_GPU80_PLUS36_NOVEL_QUICKLIVE_RESV20'
+        '_ONLINE_REBASE_INJECT_VISIT25_ASYNCSEED_HEAD16_LAST40_CLEANBG_GPU80_PLUS36_NOVEL_QUICKLIVE_RESV20'
     }
     if (refine) { this.schedule += '_VIEWMORE' }
     this.store = store
@@ -191,12 +192,16 @@ export class CaptureTraining {
       this.rendered = rendered
       this.sampleStart = now
     }
-    if (!this.next) { this.next = this.schedule.includes('_HEAD10') ? 10 : 12 }
+    if (!this.next) {
+      this.next = this.schedule.includes('_HEAD16') ? 16 : this.schedule.includes('_HEAD10') ? 10 : 12
+    }
     if (this.publishing || saved < this.next || this.next > 36) { return }
     const count = this.next
     // Retry at 12 if the first 10 frames do not yield 10 valid poses.
-    this.next = count === 10 ? 12 : count === 12 ? 24 : count === 24 ? 32 :
-      count === 32 && this.schedule.includes('_PLUS36') ? 36 : 41
+    if (count === 10) { this.next = 12 }
+    else if (count === 12) { this.next = 24 }
+    else if (count < 32) { this.next = 32 }
+    else { this.next = count === 32 && this.schedule.includes('_PLUS36') ? 36 : 41 }
     this.publishing = true
     this.update = this.publish(count).catch((e: Error) => {
       console.warn('Capture prefix skipped ' + e.message)

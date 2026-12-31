@@ -2877,6 +2877,7 @@ void Execute(void *,void *ptr) {
     const bool retain=online && j.name.find("_VIEWMORE")!=std::string::npos &&
         (quickLive || pairSteps==600) && !externalMoments && !traceVk && !replay && !opTimes;
     const int reserveMid=quickLive?knob("_RESV",32,12):0;
+    const bool plus36=quickLive && j.name.find("_PLUS36")!=std::string::npos;
     if(quickLive && (pairSteps!=240 || quarterSteps!=120 || lowSteps!=192 ||
                      model.liveLimit!=64000 || reserveMid<0 || !weave))
         return fail("Invalid quick capture budget");
@@ -3130,8 +3131,7 @@ void Execute(void *,void *ptr) {
             // Pace by actual registered cameras. Save mid-resolution
             // slots for late surfaces and every HD step for the final poses.
             const int prefixEnd=!quickLive?lowSteps:
-                (n<24?60:n<32?128:
-                 n<36 && j.name.find("_PLUS36")!=std::string::npos?150:lowSteps-reserveMid);
+                (n<16?60:n<24?80:n<32?128:plus36 && n<36?150:lowSteps-reserveMid);
             if(!finalized && step>=prefixEnd) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(4));
                 continue;
