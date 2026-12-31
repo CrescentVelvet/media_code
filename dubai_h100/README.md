@@ -210,6 +210,8 @@ DATA_SATA="${DATA_SATA:?请设置，例如 /data/sata/hq-gsced-sc/hq_gsced_sc_qm
 | `27_pull_h100_file.ps1` | — | **本机 PowerShell** | 从 `hq_h100` 拉单个文件：每文件只维持一条 ssh 连接，远端 `tail -c +N` 从本地已有字节续传，断线按 15→30→60…300 s 退避重连，末尾校验 sha256。替代 `$env:TEMP\dl_*.ps1` 的 256 MB 分块（每块新建 ssh、重试 120 s、3 路并行一天 1000+ 次登录，会叠触发跳板机来源惩罚） |
 | `28_fix_path_mtu.ps1` | — | **本机 PowerShell**（`-Apply` 需管理员） | 检查路径 MTU 与 `WLAN 2` 是否已持久化 1400：不带参数只读（探测 1372/1373 + Active/Persistent 值）；`-Apply` 执行 `netsh … store=persistent` 并复核。持久化丢失后重启会回 1500，导致握手超时 → 来源惩罚 |
 | `31_ue_3dgs_upload.sh` | — | **本机 WSL**（Windows 侧用 Start-Process 后台拉起） | UE_3DGS_Render_002（`D:\dataset\训练数据\UE_3DGS_Render_002`，25 zip / 450.3 GiB）→ H100 共享盘 `datasets/ue_3dgs_render_002/parts`：WSL `rsync --append-verify --partial` 经 `hq_jump`，单流断点续传（`*.part`，可重跑），按体积升序，22 B 空包跳过，完成后写 `../_UPLOAD_DONE`。实测 ~1.1–1.4 MB/s（首个 172 MiB zip 161 s；本地 Wi-Fi 上行 ~1.7 MB/s 封顶），450.3 GiB 约 4–5 天 |
+| `33_mvhumannet_extract.sh` | — | 登录节点 | MVHumanNet++ 分卷 tar.gz 解压：run 默认 main+depth 两条流；解压到登录节点本地盘（MVH_OUT=/data/sata/.../mvh_local/extracted，NFS 小文件 ~200/s vs 本地 ~4600/s）；main 只抽 images/masks/cameras（--wildcards 跳过 openpose/smplx）；status 看已解出 id/日志 |
+| `34_mvhumannet_convert.sh` | 23k | 登录节点 | MVHumanNet++ → E6-2 契约：快照 + 16 分片 ionice -c3；按 (id,frame) 单时间点 16 机位建场景（frame_window_mode=random）；源在本地盘、产物写共享盘（RGB 预缩 768² JPEG + 深度 768² float16 射线距离）；run/status/merge，MVH_SPLITS=train 默认 |
 
 `canada_h100/` 里的 13 / 52 / 57 / 74（上传）、10～12（SA 训练）、66～69（数据下载）、60～65（E8）**没有迁**，
 用到时再按同样方式在本目录重写。
@@ -473,6 +475,21 @@ wsl -e bash -lc 'ssh hq_h100 "ls -lh /share_data/hq-gsced-sc/hq_gsced_sc_qm54ret
 断线或关机后重跑同一条 `wsl -e bash .../31_ue_3dgs_upload.sh` 会自动从 `.part` 续传；脚本结束时逐个复核远端大小=本地大小后才写（启动时会先删旧标记）
 `ue_3dgs_render_002/_UPLOAD_DONE`。数据为 1,636 case / 314,771 帧、2048² OPENCV、depth PNG 8-bit RGB（24-bit 打包）；
 之后要训练可复用 `23i` / `14_ue_convert.sh`，但注意本批只有 33,885 帧带 `masks`（其余 `mask_path` 为空）。
+### 3.10 MVHumanNet++ 解压与转换（2026-12-31，33/34 号 + finesplat/23k_prepare_mvhumannet.py）
+
+下载 39/39 卷完成后，解压改为写登录节点本地盘 /data/sata/hq-gsced-sc/hq_gsced_sc_qm54ret4/mvh_local/extracted
+（NFS 实测 ~200 文件/s，本地盘 ~4600 文件/s ≈23×；源在本地盘，训练用的 RGB 由转换器落共享盘）。
+
+    LOCAL=/data/sata/hq-gsced-sc/hq_gsced_sc_qm54ret4/mvh_local/extracted
+    MVH_OUT=$LOCAL bash dubai_h100/33_mvhumannet_extract.sh run
+    MVH_OUT=$LOCAL bash dubai_h100/33_mvhumannet_extract.sh status
+    MVH_EXTRACT_DIR=$LOCAL MVH_SPLITS=train bash dubai_h100/34_mvhumannet_convert.sh run
+    MVH_EXTRACT_DIR=$LOCAL MVH_SPLITS=train bash dubai_h100/34_mvhumannet_convert.sh merge
+
+口径：每个 (id, frame) 时间点 = 一个场景（16 机位 16 帧，json frame_window_mode=random）；不能把整个 id 的 976 帧塞一个视频窗口
+（窗口跨时间点姿态不一致）。RGB 默认 --rgb-size 768（1024² 预缩、K 同比缩放；2K 训练需从源重导）；深度默认 --depth-size 768
+（1024² exr z → 射线距离，NEAREST 768）。实测：extrinsic=OpenCV world→camera、深度=平面 z（相邻机位重投影中位相对误差 0.0011–0.0035、88–96% <2%；
+ray 0.005–0.006、c2w 0.017–0.070）→ 默认 --depth-semantics z。全量自动流水线：33 解压完成后 watcher 自动启动 34 run，16 分片结束自动 merge。
 ## 4. 训练注意事项（都是 2026-12-24 实际踩过的坑）
 
 ### 4.1 查作业：用户名不是登录名，作业在隐藏分区

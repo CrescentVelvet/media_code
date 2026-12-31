@@ -34,7 +34,7 @@
 | `ue_417_fs` | **E6-2 深度源**（计划 A 段 20%，尚未入清单） | ✅ **转换完成**（12-24）：416 case / 79,728 帧 / 158 GB，清单 `lists/train.txt`；待 82 号尺度验收、92 号并入清单 | `/data/sata/00950754/datasets/ue_417_fs` |
 | ScanNet++（原始 + 转换） | 训练：iPhone RGB + LiDAR 深度 | ✅ **下载 956/956，转换 956/956 完成**（12-29 17:21 `_PREP_DONE`）：`datasets/scannetpp_fs` 清单 **train 856 / val 50 / test 50**；train/val 906 场景全有深度（256×192 float16 射线距离），test 50 官方无 `depth.bin` → RGB-only；RGB 1024×768 预缩（2K 训练需 `--rgb-width 1920` 重导）。口径见 §5 | `datasets/scannetpp_raw` → `datasets/scannetpp_fs` |
 | WildRGB-D（原始 + 转换） | 训练：物体级 RGB-D 视频 | ✅ **下载 93 分卷 / 解压 46/46 / 转换完成**：`datasets/wildrgbd_fs` 23,049 场景（布局 old/new=37/9）→ **train 21,691 / val 460 / unlisted 898**（只认 `nvs_list.json` 显式名单，未列入 898 个仅入 unlisted 审计）；`_PREP_DONE` 12-31 02:45；`split_coverage.csv` 齐全，missing 0 / overlap 0。口径见 §6 | `datasets/wildrgbd/data` + `datasets/wildrgbd_fs` |
-| MVHumanNet++（原始） | 多视角人体（16 机位、1024²、带 mask/相机/SMPL-X/深度/法线） | ✅ **下载完成 39/39**（12-30 17:46；10:56 起改为 15 号**单文件串行** `--max-workers 1`，main 24 + depth 10 + normal 5，0 失败）。⏳ **解压未开始**：分卷 `cat` 后 tarfile 解压脚本待写；转换未开始 | `datasets/mvhumannet_pp/raw/{main,depth,normal}` |
+| MVHumanNet++（原始 + 转换） | 多视角人体（16 机位、1024²、带 mask/相机/SMPL-X/深度/法线） | ✅ 下载 39/39（12-30 17:46，15 号单文件串行）→ 🔄 **12-31 03:17 起解压到登录节点本地盘** `/data/sata/hq-gsced-sc/hq_gsced_sc_qm54ret4/mvh_local/extracted`（NFS 小文件 ~200/s、本地盘 ~4600/s ≈23×）；main 已有 7,058 id（train 6,658 + test 400），正抽 images（train 中段）/之后 masks，depth exr 同时解；**33 解压完 watcher 自动启动 34 号 16 分片转换**（23k：每 (id,frame) 16 机位场景、RGB 768²、depth 768² z→ray）；产物 `datasets/mvhumannet_fs` | `datasets/mvhumannet_pp/raw` + 本地 staging → `datasets/mvhumannet_fs` |
 | BlendedMVS / +（原始） | 候选：真实场景 MVS，带深度图（Hypersim 之外的真实域几何监督） | ✅ **plus 已解压**（194 个顶层目录 / 104 GB，69 号，12-23）；⚠️ `data/base` 为空（281 MB 包解压后无场景，待查）；++ / 高清 / 网格未下。**深度尺度已核实（12-23）：非米制、每场景任意尺度，但场景内深度与相机同尺度 → 可用于 E6 深度监督，见 §6c**。**转换 ✅ 完成**（23g，12-23）：`datasets/blendedmvs_fs`，194/194 场景、48,978 帧、42 GB，json 键与 random-view 标记已核对（12-24） | `/data/sata/00950754/datasets/blendedmvs/data/{base,plus,supp}` |
 | G-Objaverse 280K（原始） | 候选：物体级 G-buffer 渲染（40 视角、深度/法线/反照率） | ✅ **Human-Shape 子集 10,324 物体已解压**（70 号，12-23）；全集 6.5 TB 不下。**深度已核实（12-23）**：`_nd.exr` ch3 = z 深度，规范化单位、跨物体一致 → 可作 E6 深度监督，见 §6d。**转换 ✅ 完成**（23h，12-23；12-24 收尾）：`datasets/gobjaverse_fs`，10,323 物体、88 GB，清单 `gobjaverse_fs/lists/train.txt`，json 键已用 117 号复核（10,334/10,334 正确） | `/data/sata/00950754/datasets/gobjaverse/data` |
 | FineSplat_Datasets `scannetpp/`（官方 test 包） | 计划：ScanNet++ 官方协议评测 | 📋 复用 14 号 + `--include` | 目标 `/data/sata/00950754/datasets/scannetpp` |
@@ -48,7 +48,7 @@
 | 分卷 | 1K…11K | 同 | 同 | — |
 | 体积 | 755 GiB | 2.8 TiB | 10.3 TiB（11,347 GB） | **约 39.9 TiB**（14 号 `--list` 实测）；🅿️ **暂缓，等空闲再下** |
 | zip 内图像 | `images_8/` 480×270 | `images_4/` 960×540 | `images_2/` 1920×1080 | `images_1/` 3840×2160【待核实目录名】 |
-| 位姿 / 内参 | `transforms.json`：`transform_matrix`（NeRF/OpenGL 约定）+ `fl_x/fl_y/cx/cy`，声明 `w=3840 h=2160` | 同 | 同；4.8% 场景声明 1920×1080、极少数竖构图，**统一 scale=2.0 即可** | — |
+| 位姿 / 内参 | `camera.npz`：`intrinsic` (3×3, f=807.88, c=511.83 @1024²)、`extrinsic` (3×4) = **OpenCV world→camera**；16 机位环形排布（半径 ≈2.06 m、相邻间距 ≈0.78 m；10xxxx 相机跨 id 一致）。实测（102703 深度 + 100846 相机）：w2c+z 相邻机位重投影中位误差 0.11–0.35%、88–96% <2%；ray 0.5–0.6%、c2w 1.7–7.0% → 确认 |
 | 下载 | `14_download_dl3dv.py --repo <480P\|960P\|2K\|4K> --jobs 8`（HF gated，每个 repo 要先在网页 Agree；断点续传靠 `.part` + `_manifest.json`） | | | |
 | 场景集合 | 三档 zip id 完全一致；官方 train 10347、test 140、交集 0 | | | |
 
@@ -99,7 +99,7 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 | 规模 | 公开 **457 场景**（论文 461，4 个未公开）、74,619 帧；zip 共 ~1.9 TB；解压后约 1.7 TB（实测 3 场景 11 GB） |
 | 划分 | 官方 `metadata_images_split_scene_v1.csv`（随 repo，不在 zip 里）：train 365 / val 46 / test 46 场景 |
 | 每场景结构 | `ai_VVV_NNN/images/scene_cam_XX_final_hdf5/frame.NNNN.color.hdf5`（HDR 线性，需 tone map）+ `scene_cam_XX_geometry_hdf5/frame.NNNN.depth_meters.hdf5`（**射线距离**，非 z-depth）+ `_detail/{cam_00（相机关键帧位姿）, metadata_cameras.csv, metadata_nodes.csv, mesh}` |
-| 位姿 / 内参 | 位姿：`_detail/cam_00/` 关键帧 OpenGL cam→world（资产单位，`metadata_scene.csv` 的 meters_per_asset_unit 换算）；内参：1024×768、FoV 60°、方形像素，**个别场景有 tilt-shift，投影矩阵略有不同**（官方 contrib/mikeroberts3000） |
+| 位姿 / 内参 | `camera.npz`：`intrinsic` (3×3, f=807.88, c=511.83 @1024²)、`extrinsic` (3×4) = **OpenCV world→camera**；16 机位环形排布（半径 ≈2.06 m、相邻间距 ≈0.78 m；10xxxx 相机跨 id 一致）。实测（102703 深度 + 100846 相机）：w2c+z 相邻机位重投影中位误差 0.11–0.35%、88–96% <2%；ray 0.5–0.6%、c2w 1.7–7.0% → 确认 |
 | 下载 | `67_hypersim_download.sh --jobs 8`（并行 curl 续传 + python zipfile 解压，节点无 unzip）；实测 CDN 单流 23 MB/s、3 流 72 MB/s；全量 3–5 h（盘空闲时） |
 | 验收 / 转换 | `finesplat/84_inspect_hypersim.py --root <scenes>` 七项验收 → `finesplat/81_convert_depth_data.py`（E6 格式，黄区 81/82 号已验证的路径）→ `82_check_scale_alignment.py` |
 | 状态 | ✅ 2026-12-23 全量完成：457/457 场景解压（`scenes/ai_VVV_NNN/`），zips 已删；下一步 `84_inspect_hypersim.py --root <scenes>` 验收 → 81 号转 E6 格式 |
@@ -187,13 +187,13 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 |---|---|
 | 来源 | ModelScope 数据集 `GAP-Lab/MVHumanNet_plusplus`（**不在 HF**）。流程：阅读 Terms of Use（非商业研究）→ 填 Google 表单 → ModelScope 账号获得访问 → 用 ModelScope SDK/CLI 下载。2026-12-22 从 H100 匿名调 API 返回 `dataset not found`，说明按账号授权 |
 | 内容 | MVHumanNet 的扩展版：4,500 身份 / 9,000 套服装 / 60,000 动作序列的基础上去掉约 7,000 套；每套只用**同高度的 16 个机位**，图像**每 25 帧采样一次**（原视频 60 帧，通常 0025…1500 + 一张 A-pose） |
-| 结构 | `main_data/{train,test}/<id>/{images/cam_00…15/<frame>.jpg（1024²）, masks/cam_xx/, cameras/cam_xx/camera.npz, openpose/, smplx_params.npz}`；`absdepth/<id>/depths/cam_xx/<frame>.exr`；`normal/<id>/normal/cam_xx/<frame>.jpg` |
+| 结构 | main：`<split>/<id>/{cameras/cam_XX/camera.npz, images/cam_XX/<frame>.jpg（1024²）, masks/cam_XX/<frame>.png（1024² 灰度 0..255 软前景）}`；每 id 典型 61 帧：`0025…1500` 共 60 帧 + 1 张 A-pose（`A-<n>`）。depth：`data_lg/mvhuman_absdepth/<id>/depths/cam_XX/<frame>.exr`（1024² float32，平面 z 米，背景 0，有效 ~7%）；normal：`data_lg/mvhuman_normal_uint8/<id>/normal/cam_XX/<frame>.jpg` |
 | 打包 | **ModelScope 实际清单（12-23 令牌实测）**：`main/main_data.tar.gz.part_000…023`（24 卷 1.11 TB）、`depth/absdepth.tar.gz.part_000…009`（10 卷 0.45 TB）、`normal/normal_unit8.tar.gz.part_000…004`（5 卷 0.22 TB），合计 44 个文件 **1.83 TB**；每套是单个 tar.gz 的分卷，按序 cat 后 tarfile 解压（官方 README 写的 6 卷已过时） |
-| 位姿 / 内参 | 每机位一个 `camera.npz`（字段约定【待下载一个序列后核实】）；深度为 exr 绝对深度，需 OpenEXR 读取 |
+| 位姿 / 内参 | `camera.npz`：`intrinsic` (3×3, f=807.88, c=511.83 @1024²)、`extrinsic` (3×4) = **OpenCV world→camera**；16 机位环形排布（半径 ≈2.06 m、相邻间距 ≈0.78 m；10xxxx 相机跨 id 一致）。实测（102703 深度 + 100846 相机）：w2c+z 相邻机位重投影中位误差 0.11–0.35%、88–96% <2%；ray 0.5–0.6%、c2w 1.7–7.0% → 确认 |
 | 用途匹配 | 对前馈人体/人像重建相关（与 UE 人像、Hypersim 几何监督同类），但时间采样稀（25 帧间隔）只适合跨机位 NVS，不适合时序；进入训练格式需要新转换器（相机约定、mask 背景、深度） |
 | 授权 / 令牌 | 按账号授权：填表 → GAP-Lab 通过 → ModelScope 账号的**访问令牌**（网页 → 头像 → 访问令牌）。匿名访问 API 返回 `dataset not found`，带令牌即可列清单。令牌只放服务器 `/data/sata/00950754/.ms_token`（chmod 600）或环境变量 `MODELSCOPE_API_TOKEN`，**不入仓** |
 | 下载 | `66_mvhumannet_download.sh --sets main --jobs 4 [--extract]`（SDK 在独立 env `/data/00950754/envs/msenv`，CLI 用 `--max-workers`）；实测迪拜→ModelScope ≈ 12 MB/s：main 1.11 TB ≈ 26 h，全量 1.83 TB ≈ 43 h |
-| 状态 | 2026-12-23 申请通过并开下；2026-12-28 迁移后核对 main 未完（0.36/1.11 TB），已以 12 路续传 main + depth + normal（进度见 §0）。匿名即可下载，令牌放 `$HOME/.ms_token`（600），**不要放共享目录** |
+| 状态 | ✅ **下载完成 39/39**（12-30 17:46；10:56 起改 15 号单文件串行 --max-workers 1，min_bps=0，0 失败）。🔄 **12-31 03:17 起解压**（33 号，写本地盘 `/data/sata/.../mvh_local/extracted`；main 用 --wildcards 只抽 images/masks/cameras，depth 全抽）。转换器 23k + 34 号已自测单场景（100831/0025 1s），watcher 在 33 完成后自动 34 run→merge；产物 `datasets/mvhumannet_fs/{train,test}` |
 
 ## 6c. BlendedMVS / BlendedMVS+ / BlendedMVS++（YoYo000，真实场景多视角立体）
 
@@ -212,7 +212,7 @@ json：`{"scene_name", "frames": [{"file_path","w2c"(4×4 OpenCV w2c),"h","w","f
 |---|---|
 | 来源 | 阿里云 OSS 公开桶 `virutalbuy-public.oss-cn-hangzhou.aliyuncs.com/share/aigc3d/`，无需注册；官方脚本在 `modelscope/richdreamer/dataset/gobjaverse/`（项目页 aigc3d/gobjaverse） |
 | 规模 | 265,232 个物体（索引 `gobjaverse_280k.json`，3.5 MB）；每物体 40 个视角（`campos_512_v4`），每视角 `.json` 相机 + `.png` 渲染 + `_albedo.png` + `_hdr.exr` + `_mr.png` + `_nd.exr`（法线/深度）+ `_ng.exr`；**总量 6.5 TB**；压缩版每物体一个 tar（`objaverse_tar/<id>.tar`，首例 16.8 MB） |
-| 位姿 / 内参 | 每视角 `.json`：`origin`（相机位置）、`x`/`y`/`z`（相机三轴在世界系的方向，**Blender 约定**：+x 右、+y 上、−z 前）、`x_fov`/`y_fov`（弧度，样本 0.691）、`bbox`、`max_depth` 5.0、物体归一化的 `scale`/`offset`。→ OpenCV：`R_c2w = [x, −y, −z]`（列），`t = origin`，`fx = fy = 256/tan(x_fov/2) ≈ 710`，`cx = cy = 256`【待对拍：bbox 中心投影应落在图像中心】 |
+| 位姿 / 内参 | `camera.npz`：`intrinsic` (3×3, f=807.88, c=511.83 @1024²)、`extrinsic` (3×4) = **OpenCV world→camera**；16 机位环形排布（半径 ≈2.06 m、相邻间距 ≈0.78 m；10xxxx 相机跨 id 一致）。实测（102703 深度 + 100846 相机）：w2c+z 相邻机位重投影中位误差 0.11–0.35%、88–96% <2%；ray 0.5–0.6%、c2w 1.7–7.0% → 确认 |
 | 深度 | `_nd.exr` 4 通道 float32 512²：ch0–2 法线，**ch3 = z 深度**（Blender Z pass，沿光轴；背景 0）。读法：cv2 需 `OPENCV_IO_ENABLE_OPENEXR=1`（环境无 OpenEXR 模块）。**规范化单位、跨物体一致**（30 物体实测）：包围盒对角线 1.0–1.5，相机距离 1.51–1.96，深度中位 1.28–1.87，深度/相机距离 ≈ 0.94。非米制，但 E6 损失是基线相对的，可直接用（需 z→dist，E6-2 §1.4 ⑧）。⚠️ 完整环绕下 10 输入视角的 `max\|t\|` ≈ 直径 3.4 → d_n≈0.45，sigmoid 低斜率区，82 号分源验收 |
 | 图像 | `NNNNN.png` 512² RGBA uint8；人物 alpha 覆盖约 10%（样本），背景透明——入训需合成背景（E7 随机背景可用），深度 valid = alpha>0 & depth>0 |
 | 用途匹配 | 物体级前馈重建的标准训练源（LRM/GRM 一类），与人像/场景方向不同；按类别可筛（官方 10 类标注，Human-Shape 41,557 个） |
