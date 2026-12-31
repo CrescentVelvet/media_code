@@ -112,7 +112,9 @@ struct ViewerTraining {
         d.viewA=order[i];
         d.viewB=order[i+1];
         d.token=base+done+1;
-        d.decay=1.2f-.75f*float(done+1)/80;
+        // Continue from the 0.45 terminal rate. A restart at 1.2 caused
+        // visible regressions in the first two 004 face checkpoints.
+        d.decay=.45f-.15f*float(done+1)/80;
         IgsVkTrainer::Timings tm;
         uint32_t overflow=0,count=0;
         std::vector<double> mse;
