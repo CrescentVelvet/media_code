@@ -33,12 +33,19 @@
 #ifdef K_BACKWARD_QUADS
 #define K_BACKWARD_VEC2
 #endif
+#ifdef K_BACKWARD_ROTATE
+#define K_BACKWARD_VEC2
+#endif
 // Diagnostic shaders only. The three XOR distances compose to d.
 #if defined(K_BACKWARD_X3) || defined(K_BACKWARD_PRESS)
 #define K_BACKWARD_VEC2
 #endif
 #ifdef K_BACKWARD_X3
 #define GRAD_XOR(v,d) subgroupShuffleXor(subgroupShuffleXor(subgroupShuffleXor((v),(d)^3u),1u),2u)
+#elif defined(K_BACKWARD_ROTATE)
+// Inverse of the pixel rotation below. Logical distances 16/8/4/2/1
+// become physical distances 4/2/1/16/8 with the same FP32 pairs.
+#define GRAD_XOR(v,d) subgroupShuffleXor(v,((d)>>2u)|(((d)&3u)<<3u))
 #else
 #define GRAD_XOR(v,d) subgroupShuffleXor(v,d)
 #endif
@@ -1682,6 +1689,9 @@ void backward() {
     if (tile >= num_tiles) return;
 #if defined(K_BACKWARD)
     uint lane = gl_SubgroupInvocationID;
+#ifdef K_BACKWARD_ROTATE
+    lane=((lane&7u)<<2u)|(lane>>3u);
+#endif
 #else
     uint lane = gl_LocalInvocationID.x;
 #endif
