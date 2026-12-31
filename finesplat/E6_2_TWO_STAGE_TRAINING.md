@@ -21,7 +21,7 @@ E8-1-A1 50K（共同起点，768² / p8 / gpp16）
 │   ├── E6-2-B3  几何严格冻结，只训颜色，12K 完成，选 10K
 │   ├── E6-2-A7  清零颜色，SH0 → SH1，局部随机背景，无显式 α 损失，Wild 46 类占 5%，八卡预检通过，未正式训练
 │   └── E6-2-A5  从 A2 暖启动，60K 及最终快评完成，优先比较 50K / 60K
-│       ├── E6-2-A6  原曲线 5K 停训。独立 60K 从 A5 EMA 重新起步，待提交
+│       ├── E6-2-A6  原曲线 5K 停训。独立 60K 从 A5 EMA 重新起步，134304641 已排队
 │       ├── E6-2-A8  同从 A5 60K EMA 起步，表面与跨来源定位方案已修订，未训练
 │       └── A5 +20K   原配方条件备选，无需先于 A6 进行
 └── E6-2-A4 60K  固定 S1/S2，五源深度，只训 S3（含输入适配）、DPT 和几何头，待实现
@@ -43,7 +43,7 @@ E8-1-A1 50K（共同起点，768² / p8 / gpp16）
   - **[七源配方](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-data)** 按 Hypersim / UE / G-Objaverse / BlendedMVS / WildRGB-D / ScanNet++ / DL3DV = **15 / 20 / 10 / 5 / 5 / 10 / 35%**。六个深度源合计 65%。独立 A6 manifest，[七源实审](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-gpu-start)通过 23,534 例。Wild 三类 853/30，ScanNet++ 851/50，跨度 20–40。UE 372 训练，A5 已见的 9 例只作回归，34 例最终验收。
   - **[第四轮修复结果](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-round4-fix)**　`159` 用真实加载链绑定共享 A4 并统一 ED/α 维度，CPU 替身主流程 `parity`/`all` 正例与六类负例通过；`158` 把跨 rank 坏步归约提前到全部更新之前；`161→13b` 完成七源 RGB/六源几何、170 项零注入、真实 32 窗重试链与独立门禁重算；`160` 通过 HS 75、Wild 30、DL 24、ScanNet++ 50×2、UE 9/3 与 34/5、Hisi 1–34 全量门禁及墙地私有掩码/审计入口回归。原 P1-D 由 P0-H/I 联合验收。
   - **恢复与停训决策**　HS 整体 75 例，墙地按已核实有效分母。ScanNet++ 同时报 49 和 50 例。补充视角只作诊断。[等效 3K 双向双组梯度和独立 200 步预检](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-short)均通过。已从 A5 EMA 启动 `short` 到 5K。[第 4,104 步奇异位姿](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-4104)触发数据加载失败，4K 断点有效。`recover4k` 实测通过，134288693 沿用 20K 余弦周期恢复到 5K。[五域及海思开发评测](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-5k)完成，输入提升但墙地 MAE 连续两档越线，镜框重影仍在。原 20K 曲线停在 5K，保留 A5。优先查墙地误差和逐输入前方贡献。Wild 46 类需另验独立清单。
-  - **[独立 60K 长周期对照](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-long)**（2027-01-01）从 A5 60K EMA 重新初始化，原七源与四项标定值不变。观察 5K / 10K / 20K / 30K / 40K / 50K / 60K，不因 5K 指标自动截短。选档仍执行原门槛。独立入口已过本地回归，待集群实测。
+  - **[独立 60K 长周期对照](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-long)**（2027-01-01）从 A5 60K EMA 重新初始化，原七源与四项标定值不变。观察 5K / 10K / 20K / 30K / 40K / 50K / 60K，不因 5K 指标自动截短。选档仍执行原门槛。[H100 准备通过，8 卡作业 134304641 已排队](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-long-h100)。
 - **[A8](E6_2_A8_SURFACE_CONTRIBUTION.md)**　从 A5 60K EMA 独立起步，保留 SH1，[损失修订](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-loss)采用可信表面覆盖、固定权重的离面位置纠偏、共锚跨来源定位与白底边缘及邻域监督。遮挡泄漏只诊断，[ED 固定 GT 分母](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-ed)。2027-01-01 确认[首轮七源配方](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-data)，Hypersim 20%、DL3DV 30%、WildRGB-D 5% 覆盖全部 46 类，其余四源不变。待独立复审。按 A7 扩类审计的 44,350 例独立复验，执行 [T1–T15](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-tests)、[32 窗标定及 46 类补充诊断](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-calib)和 200 步预检。2K 查趋势，5K 停下评测。未实现、未训练。
 - **A4 判断顺序**。对 E8 核验原始权重、EMA、独立重载后的冻结参数和 S1/S2 特征，同时确认后段有更新。人脸几何对照 A2 60K，联查共同覆盖 MAE、前方可见贡献、覆盖和含空洞坏点率。真实域对照 E8 50K，分别看 S3/DPT 漂移、几何和原生及交换颜色后的画质。A3、A4 与 E6-5-2 各自独立。
 
