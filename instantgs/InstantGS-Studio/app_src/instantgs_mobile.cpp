@@ -2450,6 +2450,7 @@ void Execute(void *,void *ptr) {
     IgsVkTrainer::BackwardStats backwardStats;
     const bool bpStats=traceVk && j.name.find("_BPSTAT")!=std::string::npos;
     const uint32_t hiVariant=!hiBack?0u:
+        j.name.find("_GPU18")!=std::string::npos?14u:
         j.name.find("_GPU17")!=std::string::npos?13u:
         j.name.find("_GPU16")!=std::string::npos?12u:
         j.name.find("_BPX3")!=std::string::npos?10u:
@@ -2466,6 +2467,8 @@ void Execute(void *,void *ptr) {
         j.name.find("_HISTO")!=std::string::npos?2u:1u;
     if(hiSort && (!tileCut || !pickVk || light!=128u)) return fail("GPU07 needs GPU03 PICK LIGHT128");
     const bool hiReduce=j.name.find("_GPU08")!=std::string::npos;
+    if(hiVariant==14u && (hiReduce || !hiSort || largePool))
+        return fail("GPU18 needs standard four-slot GPU07");
     if(bpStats && ((hiVariant!=5u && hiVariant!=12u) || hiReduce || tileCut!=128u))
         return fail("BPSTAT needs VEC2, TC128 and four private slots");
     const uint32_t hiSlots=!hiReduce?0u:j.name.find("_SLOT2")!=std::string::npos?2u:

@@ -7,6 +7,9 @@
 #define K_BACKWARD_XOR9
 #define K_BACKWARD_VEC2
 #endif
+#ifdef K_BACKWARD_MIXED
+#define K_BACKWARD_VEC2
+#endif
 // Diagnostic shaders only. The three XOR distances compose to d.
 #if defined(K_BACKWARD_X3) || defined(K_BACKWARD_PRESS)
 #define K_BACKWARD_VEC2
@@ -595,6 +598,12 @@ void project() {
             // Only clear publication flags. Occluded entries never write a gradient.
             o.uvIa.z=-float(degree);
             for(uint k=0u;k<degree;++k)gaussSlots[(1u+k)*kMaxGauss+i]=0u;
+        } else if((pc.options&4096u)!=0u && degree>4u) {
+            // A fractional marker still decodes to four slots in reduction.
+            // Slot 0 is a cleared atomic sum. Slots 1..3 are single-writer.
+            o.uvIa.z=-4.5;
+            for(uint k=0u;k<9u;++k)tileGrads[i*9u+k]=0.0;
+            for(uint k=0u;k<4u;++k)gaussSlots[(1u+k)*kMaxGauss+i]=uint(k==0u);
         } else if((pc.options&32u)!=0u) {
             for(uint k=0u;k<8u;++k) tileGrads[i*8u+k]=0.0;
             tileGrads[kMaxGauss*8u+i]=0.0;
@@ -790,6 +799,7 @@ void bin_fill() {
             // after sorting. The full (depth,id) comparison is unchanged.
             // Compact rank among accepted tiles, including holes in the bbox.
             uint tag=(pc.options&128u)!=0u && p.uvIa.z<0.0?ordinal:min(bit,kTagMask);
+            if(p.uvIa.z==-4.5)tag=ordinal<3u?ordinal+1u:0u;
             tileEntries[dst] = enabled(kWarp) ? (packed<<kTagBits)|tag : packed;
             ++ordinal;
         }
@@ -1790,6 +1800,10 @@ void backward() {
         vec4 uv = p.uvIa;
         vec4 rw = p.rgbWide;
         vec3 color = rw.rgb;
+#ifdef K_BACKWARD_MIXED
+        // Only the local copy changes. Reduction needs the original four-slot count.
+        if(uv.z==-4.5 && (entry>>kIdBits)==0u)uv.z=1.0;
+#endif
         float invVar = uv.z;
         float alphaScale = uv.w;
         bool bbok = true;
