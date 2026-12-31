@@ -284,7 +284,7 @@ public:
     enum ScaleBackward : uint32_t { MidRow=0, MidMirror=1, MidFold=2, MidVectorFold=3 };
     void SetMidBackward(ScaleBackward mode) { mid_back_=mode; }
     void SetLowBackward(ScaleBackward mode) { low_back_=mode; }
-    void SetHighBackward(uint32_t mode) { high_back_=mode; }
+    void SetHighBackward(uint32_t mode,bool weave=false) { high_back_=mode; weave_=weave; }
     void SetTileCut(uint32_t threshold) { tile_cut_=threshold; }
     void SetRaster(uint32_t waveUntil,uint32_t lane) {wave_until_=waveUntil;lane_=lane;}
     void SetVariants(bool reg,bool duo,bool dot) { reg_=reg; duo_=duo; dot_=dot; }
@@ -1086,6 +1086,7 @@ public:
                 if(step.high)pc.f3=float(tile_cut_);
                 const auto scaleBack=step.quarter?low_back_:mid_back_;
                 const auto backward = !step.high && scaleBack!=MidRow ? ScaleKernel(scaleBack) :
+                    step.high && weave_ ? P_WEAVE :
                     step.high && high_back_ ? static_cast<PipelineSlot>(P_HI+high_back_-1u) : (options_&96u)?P_ROW:lane_==1u?P_LANE:lane_==2u?P_ADD:lane_==3u?P_TWIN:lane_==4u?P_SPAN:contract_==1u?P_PAIR:contract_==2u?P_FETCH:strip_==2u?P_PIXEL:strip_?P_STRIP:dot_?P_DOT:moment_?P_MOMENT:abs_rank_?P_ABS:atomic_?P_ATOM:lean_==3u?P_BM:lean_?P_LEAN:(cache_mode_&2u)?P_BC:block_backward_? P_BB : (stream_flags_&192u) ? P_STREAM : PortableBackward() ? P_PORTABLE :
                     (pipeline_backward_ ? P_PIPE : P_BACKWARD);
                 if (!reducer_) stage(backward, num_tiles, 1u, 1u, pc);
@@ -1356,7 +1357,7 @@ private:
         P_FC, P_BC, P_PF, P_LF, P_RA, P_LEAN, P_RANK, P_FM, P_FCM, P_BM, P_ATOM, P_PATCH, P_ABS, P_MOMENT,
         P_PACK, P_MOMENT_APPLY, P_BANK_PROJECT, P_BANK_REDUCE, P_BANK_ADAM, P_BANK_MARK, P_BANK_APPLY, P_REG, P_DUO, P_DOT, P_AFFINE1, P_AFFINE2, P_STRIP, P_PIXEL, P_PAIR, P_FETCH, P_COOP, P_EYE_A, P_EYE_B,
         P_SH_PROJECT, P_SH_ADAM, P_SH_APPLY, P_WAVE, P_LANE, P_ADD, P_POOL, P_LIGHT,
-        P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_QUALITY, P_GUARD, P_COMPACT_A, P_COMPACT_B, P_HI, P_HIDOT, P_RESID, P_XOR9, P_VEC2, P_HIT2, P_GATHER, P_IDS, P_SINGLE, P_X3, P_PRESS, P_STRIDE, P_SCATTER, P_MIXED, P_AHEAD, P_TAIL, P_QUADS, P_ROTATE, P_INDEXED, P_SELECT, P_MIRROR, P_NEIGHBOR, P_LINEAR, P_FOLD, P_ROW_MIRROR, P_ROW_FOLD, P_HIRED_A, P_HIRED_B, P_FOUR_A, P_FOUR_B, P_MID, P_PLANES_B,
+        P_GROUP_PROJECT, P_GROUP_ADAM, P_JOINT, P_ROW, P_TWIN, P_SPAN, P_BAND, P_AXIS, P_QUALITY, P_GUARD, P_COMPACT_A, P_COMPACT_B, P_HI, P_HIDOT, P_RESID, P_XOR9, P_VEC2, P_HIT2, P_GATHER, P_IDS, P_SINGLE, P_X3, P_PRESS, P_STRIDE, P_SCATTER, P_MIXED, P_AHEAD, P_TAIL, P_QUADS, P_ROTATE, P_INDEXED, P_SELECT, P_MIRROR, P_NEIGHBOR, P_LINEAR, P_FOLD, P_WEAVE, P_ROW_MIRROR, P_ROW_FOLD, P_HIRED_A, P_HIRED_B, P_FOUR_A, P_FOUR_B, P_MID, P_PLANES_B,
         P_REPLAY_RESET, P_REPLAY_MASK, P_REPLAY_READ, P_REPLAY_MATH, P_REPLAY_SUM, P_REPLAY_STORE,
         P_REPLAY168_MASK, P_REPLAY168_READ, P_REPLAY168_MATH, P_REPLAY168_SUM, P_REPLAY168_STORE, P_MASK_LAST, P_GRAD_B, P_BASE_B, P_FIVE_B, P_ONE_B, P_COUNT
     };
@@ -1619,6 +1620,7 @@ private:
         if(i>=P_REPLAY_MASK && i<=P_REPLAY_STORE)return replay_ && replay_->side==336;
         if(i>=P_REPLAY168_MASK && i<=P_REPLAY168_STORE)return replay_ && replay_->side!=336;
         if(replay_ && replay_->side==336 && i>=P_ROTATE && i<=P_FOLD)return true;
+        if(i==P_WEAVE)return high_back_==24u && dual_;
         if(i==P_ONE_B)return one_adam_ || adam_log_;
         if(i==P_BASE_B || i==P_FIVE_B)return band_adam_ || adam_log_;
         if(i==P_GRAD_B)return adam_log_!=nullptr;
@@ -1826,6 +1828,7 @@ private:
             { vk::kSpv_igs_train_backward_neighbor, vk::kSpv_igs_train_backward_neighbor_Bytes, "backward_neighbor" },
             { vk::kSpv_igs_train_backward_linear, vk::kSpv_igs_train_backward_linear_Bytes, "backward_linear" },
             { vk::kSpv_igs_train_backward_fold, vk::kSpv_igs_train_backward_fold_Bytes, "backward_fold" },
+            { vk::kSpv_igs_train_backward_weave, vk::kSpv_igs_train_backward_weave_Bytes, "backward_weave" },
             { vk::kSpv_igs_train_backward_row_mirror, vk::kSpv_igs_train_backward_row_mirror_Bytes, "backward_row_mirror" },
             { vk::kSpv_igs_train_backward_row_fold, vk::kSpv_igs_train_backward_row_fold_Bytes, "backward_row_fold" },
             { vk::kSpv_igs_train_hired_a, vk::kSpv_igs_train_hired_a_Bytes, "hired_a" },
@@ -2135,6 +2138,7 @@ private:
     bool high_reduce_=false,four_slots_=false,sh_planes_=false;
     bool mask_last_=false, band_adam_=false, one_adam_=false;
     bool mid_bins_=false;
+    bool weave_=false;
     uint32_t high_back_=0,high_sort_=0,high_slots_=0;
     uint32_t tile_cut_=0,wave_until_=0,lane_=0,light_=0,joint_=0;
     uint32_t pool_=0;

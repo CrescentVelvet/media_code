@@ -2709,6 +2709,9 @@ void Execute(void *,void *ptr) {
     const bool maskLast=j.name.find("_GPU41")!=std::string::npos;
     if(maskLast && (lowVariant!=IgsVkTrainer::MidVectorFold || replay || light!=128u))
         return fail("GPU41 needs balanced GPU38 LIGHT");
+    const bool weave=j.name.find("_GPU80")!=std::string::npos;
+    if(weave && (!online || hiVariant!=24u || !dualGpu || replay))
+        return fail("GPU80 requires paired online GPU30");
     const bool opTimes=j.name.find("_OPTIMES")!=std::string::npos;
     if(opTimes && (traceVk || replay || !vkShape || !dualGpu || timed || externalMoments))
         return fail("OPTIMES requires fixed dual GPU training without TRACE or replay");
@@ -2893,7 +2896,7 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetLight(light,joint);
         vkTrainer->SetRaster(waveUntil,laneVk);
         vkTrainer->SetTileCut(tileCut);
-        vkTrainer->SetHighBackward(hiVariant);
+        vkTrainer->SetHighBackward(hiVariant,weave);
         vkTrainer->SetMidBackward(midVariant);
         vkTrainer->SetLowBackward(lowVariant);
         vkTrainer->SetAdamReplay(adamReplay?&adamLog:nullptr);
@@ -3729,7 +3732,7 @@ void Execute(void *,void *ptr) {
      <<",\"gpuTile\":"<<tileCut
      <<",\"gpuLowBackward\":"<<uint32_t(lowVariant)
      <<",\"gpuMidBackward\":"<<uint32_t(midVariant)
-     <<",\"gpuHighBackward\":"<<hiVariant;
+     <<",\"gpuHighBackward\":"<<hiVariant<<",\"gpuWeave\":"<<int(weave);
     if(online) {
         r<<R"(,"catchUp":)"<<int(catchUp)<<R"(,"finalRate":)"<<finalRate<<R"(,"visitRate":)"<<visitRate<<R"(,"highVisitRate":)"<<highVisitRate<<R"(,"visitCounts":[)";
         for(int i=0;i<n;++i)r<<(i?",":"")<<budget.visits(i);

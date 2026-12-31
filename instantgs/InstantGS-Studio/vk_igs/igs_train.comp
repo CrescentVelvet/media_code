@@ -43,6 +43,9 @@
 #ifdef K_BACKWARD_QUADS
 #define K_BACKWARD_VEC2
 #endif
+#ifdef K_BACKWARD_WEAVE
+#define K_BACKWARD_FOLD
+#endif
 #ifdef K_BACKWARD_FOLD
 #define K_BACKWARD_MIRROR
 #endif
@@ -2198,7 +2201,9 @@ void backward() {
 #else
             float r = (upper ? r2.y : r2.x) + GRAD_XOR(upper ? r2.x : r2.y, 4u);
 #endif
+#ifndef K_BACKWARD_WEAVE
             r += GRAD_XOR(r, 2u);
+#endif
 #ifndef K_BACKWARD_FOLD
             r += GRAD_XOR(r, 1u);
 #endif
@@ -2210,6 +2215,13 @@ void backward() {
             yy += GRAD16(yy);
             yy += GRAD8(yy);
             yy += GRAD_XOR(yy, 4u);
+#ifdef K_BACKWARD_WEAVE
+            // At distance two each lane still has both partial sums. Send
+            // the field the peer keeps. This preserves the FP32 addition tree.
+            bool keepYY=(lane&2u)!=0u;
+            r=mix(r,yy,keepYY)+GRAD_XOR(mix(yy,r,keepYY),2u);
+            r+=GRAD_XOR(r,1u);
+#else
             yy += GRAD_XOR(yy, 2u);
 #ifdef K_BACKWARD_FOLD
             // The d=2 exchange duplicated each partial sum. Let logical
@@ -2219,6 +2231,7 @@ void backward() {
             r+=GRAD_XOR(r,1u);
 #else
             yy += GRAD_XOR(yy, 1u);
+#endif
 #endif
 #endif
 #if defined(K_REPLAY_SUM) || defined(K_REPLAY_STORE)
