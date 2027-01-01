@@ -33,12 +33,14 @@ def recipe(tag, case):
     return f'Q600{OPTIONS}{flags(tag)}_DUMP_INPUT_CASE{case}'
 
 
-def audit_pairs(t, tag, reference, final_rate=0):
+GROWTH_STEPS = (60,84,108,120,132,150,156,180,204,228,240,252,270,276,300,324,348,
+                360,372,390,396,420,444,450,510,600)
+
+
+def audit_pairs(t, tag, reference, final_rate=0, *, growth_steps=GROWTH_STEPS):
     low, high, mid = MODES[tag]
     assert (t['visitRate'], t.get('highVisitRate', 0), bool(t.get('catchUp'))) == (low, high, mid)
-    assert [g['step'] for g in t['vkGrowth']] == [
-        60,84,108,120,132,150,156,180,204,228,240,252,270,276,300,324,348,
-        360,372,390,396,420,444,450,510,600]
+    assert [g['step'] for g in t['vkGrowth']] == list(growth_steps)
     pairs = t['visitPairs']
     assert len(pairs) == 1200
     # The last two sweeps are protected even when the earlier high-res

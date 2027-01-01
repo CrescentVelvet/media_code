@@ -6,7 +6,7 @@ import re
 from statistics import mean
 
 from collect_stream import collect, read, render_comparison, save
-from collect_visits import audit_pairs
+from collect_visits import GROWTH_STEPS, audit_pairs
 from plan_trials import CASES, OPTIONS
 
 BASE = '_ONLINE_REBASE_INJECT_VISIT25_MARK_ASYNCSEED_HEAD10_LAST40_SESSION_CLEANBG'
@@ -45,7 +45,7 @@ def recipe(tag, case):
     return f'Q600{OPTIONS}{BASE}{FLAGS[tag]}_DUMP_INPUT_CASE{case}'
 
 
-def check_schedule(t, ref, flags, *, quarter=300):
+def check_schedule(t, ref, flags, *, quarter=300, growth_steps=GROWTH_STEPS):
     for field, key in [('visibilityGate','GATE'), ('transGate','TRCUT'),
                        ('debtGoal','DEBT'), ('coverGoal','COVER')]:
         found = re.search('_'+key+r'(\d\d)', flags)
@@ -57,7 +57,7 @@ def check_schedule(t, ref, flags, *, quarter=300):
     # least-visited selections before checking the actual transfers.
     baseline = pairs[:2*start]+t['forecast'] if t.get('debtGoal') else pairs
     counts = [baseline.count(i) for i in range(40)]
-    audit_pairs(dict(t,visitPairs=baseline,visitCounts=counts), 'L', ref, 40)
+    audit_pairs(dict(t,visitPairs=baseline,visitCounts=counts), 'L', ref, 40, growth_steps=growth_steps)
     assert pairs[1120:] == ref[1120:]
     hist = [[0]*40 for _ in range(3)]
     edits = Counter()

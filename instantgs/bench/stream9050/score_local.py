@@ -1,4 +1,4 @@
-"""Score exported counterfactuals of one phone optimiser state at +240."""
+"""Score matched exports from one phone training state at first display or +240."""
 import argparse
 from pathlib import Path
 import shutil
