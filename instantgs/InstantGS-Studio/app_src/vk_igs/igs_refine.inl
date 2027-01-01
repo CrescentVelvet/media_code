@@ -84,7 +84,65 @@ struct IdleProgress {
     }
 };
 
+// Sample the transmittance that the forward pass already wrote. Only the
+// last sweep is needed. Normal replay uses 336, and two independent eyes.
+struct IdleCoverage {
+    static constexpr int side=42;
+    struct Sample {
+        IgsVkTrainer::GuardView camera;
+        std::array<float,side*side> trans{};
+        bool ready=false;
+    };
+    std::array<Sample,8> samples{};
+    bool enabled=false;
+
+    void observe(const IgsVkTrainer &gpu,unsigned view,bool second) {
+        if(!enabled || view%5!=2 || view>=40)return;
+        auto& sample=samples[view/5];
+        sample.ready=gpu.IdleTransmittance(second,sample.trans);
+    }
+
+    void publish(Gaussian &g) const {
+        // Do not fill holes behind a closer opaque layer. Require evidence
+        // from several cameras, and avoid increasing isolated front floaters.
+        int seen=0,thin=0,front=0;
+        float gap=0.f;
+        for(const auto& sample:samples) {
+            if(!sample.ready)continue;
+            const auto &c=sample.camera;
+            const V p=g.p-V{c.eye.x,c.eye.y,c.eye.z};
+            auto dot=[&](IgsFloat4 a){return p.x*a.x+p.y*a.y+p.z*a.z;};
+            float z=dot(c.z);
+            if(!(z>0))continue;
+            float u=dot(c.right)*c.right.w/z+c.z.w;
+            float v=dot(c.down)*c.down.w/z+c.eye.w;
+            if(!(u>=0 && v>=0 && u<W && v<W))continue;
+            ++seen;
+            float anchor=c.depth[int(v)/32*11+int(u)/32];
+            if(anchor>0 && z<.65f*anchor) { ++front; continue; }
+            const float t=sample.trans[int(v)/8*side+int(u)/8];
+            if(t<.065f || t>.75f)continue;
+            if(std::abs(u-W*.5f)<.22f*W && std::abs(v-W*.5f)<.24f*W)continue;
+            ++thin;
+            gap+=t;
+        }
+        const bool backed=thin>=3 && thin*2>=seen && !front && g.vis>=8;
+        if(!backed && g.alpha<.045f) { g.alpha=0; return; }
+        if(front>=3 && front*4>=seen*3 && g.alpha<.35f) {
+            g.alpha*=.82f;
+        } else if(backed) {
+            // Small optical thickness gain. Approximate the corresponding
+            // DC compensation, without feeding display changes into Adam.
+            const float t=gap/thin;
+            const float boost=std::min(.15f,.055f+.32f*t);
+            g.alpha+=boost*g.alpha*(1.f-g.alpha);
+            g.color=g.color*(1.f-.7f*boost*t);
+        }
+    }
+};
+
 struct ViewerTraining {
+    IdleCoverage cover;
     IdleProgress progress;
     bool adaptive=false;
     std::string scene;
@@ -105,7 +163,8 @@ struct ViewerTraining {
         cfg.capacity=limit;
         cfg.minRadius=.0007f*depth;
         cfg.warm=true;
-        cfg.alphaCut=.045f;
+        // Keep a narrow rescue band until the export visibility test.
+        cfg.alphaCut=cover.enabled ? .04f : .045f;
         cfg.limitRadius=6;
         cfg.commitEma=true;
         IgsVkTrainer::DensityResult moved;
@@ -122,6 +181,7 @@ struct ViewerTraining {
         model.enableHigher(3);
         TrainFor(int(state.size()),[&](int i,int) {
             model.unpackGpu(i,state[i]);
+            if(cover.enabled)cover.publish(model.gs[i]);
             for(uint32_t k=0;k<12;++k) {
                 const auto v=gpu->ReadSH(i,k);
                 model.extra[i].coeff[k]=V{v.x,v.y,v.z};
@@ -165,6 +225,10 @@ struct ViewerTraining {
         if(gpu->HigherTerms(d.token)!=12 ||
            !gpu->RunSegment({}, {d},depth,tm,overflow,mse,unused,error,true,true) || overflow) return false;
         if(adaptive)progress.observe(done,d.viewA,d.viewB,mse);
+        if(cover.enabled && done%80>=60) {
+            cover.observe(*gpu,d.viewA,false);
+            cover.observe(*gpu,d.viewB,true);
+        }
         ++done;
         gpuMs+=tm.gpuMs;
         if((done==20 || done==40 || done%80==0) && !snapshot(count,error)) return false;

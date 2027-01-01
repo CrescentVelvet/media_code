@@ -3903,6 +3903,14 @@ void Execute(void *,void *ptr) {
         if(!quickLive && pairSteps==600 && j.name.find("_IDLE240")!=std::string::npos)
             session->endStep=240;
         session->adaptive=session->endStep==240 && j.name.find("_IDLEADAPT")!=std::string::npos;
+        if(session->endStep==240 && highSide==W && j.name.find("_IDLECOVER")!=std::string::npos) {
+            session->cover.enabled=true;
+            int cells=0;
+            for(size_t i=0;i<session->cover.samples.size();++i) {
+                size_t id=5*i+2;
+                session->cover.samples[i].camera=GuardCamera(views[id],input,id,cells);
+            }
+        }
         session->limit=model.liveLimit;
         session->depth=model.depthUnit;
         for(size_t i=0;i<40;++i) session->cameras[i].eye=views[i].eye;
