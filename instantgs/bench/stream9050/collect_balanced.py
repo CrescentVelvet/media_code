@@ -32,11 +32,13 @@ def spec(tag, case):
     return 'Q600' + options + TRIALS[tag] + '_DUMP_INPUT_CASE' + case
 
 
-def collect(root, tags):
-    groups = {tag: TRIALS[tag] for tag in tags}
-    data = read_geometry(root, groups, spec, steps=600)
+def collect(root, tags, *, trials=TRIALS, recipe_for=spec, curves=CURVE, annotate=None,
+            reference='A', subset=None, schedule_check=check_schedule):
+    groups = {tag: trials[tag] for tag in tags}
+    data = read_geometry(root, groups, recipe_for, steps=600, partial=subset is not None)
     runs, views, motion, levels = data
-    assert len(runs) == len(CASES)*len(groups)
+    expected = subset if subset is not None else {(c, k) for c in CASES for k in groups}
+    assert {(r['case'], r['run']) for r in runs} == expected and len(runs) == len(expected)
     assert len(views) == 5 * len(runs) and not levels
     live = {k for k, flags in groups.items() if '_SIGHT' in flags}
     assert len(motion) == 2*len(live)*len(CASES)
@@ -46,7 +48,7 @@ def collect(root, tags):
         assert len({r['rgbSha256'] for r in runs if r['case'] == case}) == 1
         # The forecast is the plan before tail transfers. The full two
         # final sweeps must match even when the pose transition moves.
-        ref = read(root/case/'A'/'training.json')
+        ref = read(root/case/reference/'training.json')
         original = ref['visitPairs'][:2*ref['beforeFinal']] + ref['forecast']
         for row in (r for r in runs if r['case'] == case):
             tag = row['run']
@@ -58,7 +60,7 @@ def collect(root, tags):
             assert (front['streamedPairHits'] > 0) == ('_POSEMEM' in flags)
             assert front['streamedPairHits'] <= front['totalCandPairs']
             assert not t['vkBurst'] and rec['steps'] == 600
-            assert t['vkCurve'] == CURVE.get(tag, 22)
+            assert t['vkCurve'] == curves.get(tag, 22)
             assert t['vkSplitStart'] == 10 and t['vkSplitEnd'] == 75
             splits = [event for event in t['vkGrowth'] if event['added'] > 0]
             assert len(splits) == 17 and splits[-1]['step'] == 444
@@ -89,7 +91,7 @@ def collect(root, tags):
                     if k >= 5 and power > 2.6:
                         limit = min(120000, max(limit, event['before']+128))
                     assert abs(event['limit']-limit) <= 1
-            hist, forecast, total = check_schedule(t, original, flags, quarter=quarter)
+            hist, forecast, total = schedule_check(t, original, flags, quarter=quarter)
             for i in range(40):
                 visits.append(dict(case=case, run=tag, camera=i, v84=hist[0][i], v168=hist[1][i],
                                    v336=hist[2][i], projected=forecast[i], actual=total[i]))
@@ -118,6 +120,8 @@ def collect(root, tags):
             for stage in t['vkPhases']:
                 row[f"gpu{stage['side']}Ms"] = stage['gpuMs']
                 row[f"mean{stage['side']}Points"] = stage['meanLive']
+            if annotate:
+                annotate(row, t, path, flags)
     save_geometry(root, *data)
     save(root/'switches.csv', switches)
     save(root/'visits.csv', visits)
