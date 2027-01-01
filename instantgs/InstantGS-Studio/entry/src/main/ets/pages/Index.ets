@@ -686,7 +686,8 @@ struct Index {
     this.refineNote = '静止时继续优化 · 拖动暂停'
     try {
       if (!await this.refineIdle(seq, 500)) { return }
-      for (let i = 1; i <= 80; i++) {
+      const endStep = this.scene.recipe?.includes('_IDLE240') ? 240 : 80
+      for (let i = 1; i <= endStep; i++) {
         if (this.ticket !== seq || this.page !== 'viewer') { return }
         const state = JSON.parse(native.viewerGetStats()) as DrawStatus
         if ((!this.active || state.interacting) && !await this.refineIdle(seq, 500)) { return }
@@ -714,7 +715,7 @@ struct Index {
           this.scene.refined = i
           this.scene.refinedSplats = update.points
           this.store.keep(this.scene)
-          this.refineNote = '已优化 ' + i + ' 步' + (i < 80 ? ' · 拖动暂停' : ' · 已保存')
+          this.refineNote = '已优化 ' + i + ' 步' + (i < endStep ? ' · 拖动暂停' : ' · 已保存')
         }
         await new Promise<void>((resolve) => setTimeout(resolve, 16))
       }
@@ -1027,7 +1028,7 @@ struct Index {
       }.width('100%').enabled(!this.record && !this.busy)
       if (this.trainDuringCapture) {
         Row({ space: 5 }) {
-          Text('边看边优化 · 80 步').fontSize(13).fontColor(primary)
+          Text(this.quickLive ? '边看边优化 · 80 步' : '边看边优化 · 240 步').fontSize(13).fontColor(primary)
           Toggle({ type: ToggleType.Switch, isOn: this.viewMore }).id('viewMore').selectedColor('#33B48B')
             .enabled(!this.record && !this.busy).onChange((on: boolean) => { this.viewMore = on })
           Blank()

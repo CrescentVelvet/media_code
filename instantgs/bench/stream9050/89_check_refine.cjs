@@ -17,6 +17,8 @@ const code = ts.transpileModule(
 async function run(scenario) {
   let ms = 0, pairs = 0, releases = 0, generation = 1, viewer
   const kept = []
+  const extended = scenario === 'extended' || scenario === 'secondFailure'
+  const levels = extended ? [80, 160, 240] : [20, 40, 80]
   const bridge = {
     viewerGetStats() {
       const interacting = ms >= 900 && ms < 1500
@@ -24,7 +26,7 @@ async function run(scenario) {
     },
     async viewerLoadScene(ply) {
       assert.equal(ply, 'item/refine' + pairs + '.ply')
-      return JSON.stringify({ ok: scenario !== 'loadFailure', geometry: ++generation })
+      return JSON.stringify({ ok: scenario !== 'loadFailure' && !(scenario === 'secondFailure' && pairs === 160), geometry: ++generation })
     },
     async runInstantGS(dir, scene, name) {
       assert.equal(dir, 'item')
@@ -37,7 +39,7 @@ async function run(scenario) {
       ms += 34
       if (pairs === 2 && scenario === 'exit') viewer.ticket++
       if (pairs === 4 && scenario === 'background') viewer.active = false
-      return JSON.stringify({ ok: true, steps: pairs, points: [20, 40, 80].includes(pairs) ? 100 : 0 })
+      return JSON.stringify({ ok: true, steps: pairs, points: levels.includes(pairs) ? 100 : 0 })
     }
   }
   const context = {
@@ -67,19 +69,20 @@ async function run(scenario) {
   for (const tag of ['_GROW', '_SH3', '_GPU80', '_DUO', '_GPUD', '_REBASE', '_INJECT', '_HEAD10']) {
     assert.ok(original.includes(tag))
   }
-  assert.equal(new CaptureTraining(store, clip, false, true).schedule, original + '_VIEWMORE')
+  const idle = new CaptureTraining(store, clip, false, true).schedule
+  assert.equal(idle, original + '_VIEWMORE_IDLE240')
   const offline = context.exports.recipe(2, 0)
   assert.ok(offline.startsWith('QP900_') && offline.includes('_CV22_') && quick.includes('_CV22_'))
   for (const tag of ['_BATCH02','_PACED','_CADENCE','_Q60','_Q66','_Q70','_GATE','_TRCUT']) {
     assert.ok(!quick.includes(tag) && !offline.includes(tag))
   }
-  viewer = Object.assign(new Probe(), { store, page: 'viewer', viewReady: true, active: true, scene: {}, ticket: 1 })
+  viewer = Object.assign(new Probe(), { store, page: 'viewer', viewReady: true, active: true, scene: { recipe: extended ? idle : quick }, ticket: 1 })
   await viewer.refineModel(1, 'item')
   assert.equal(releases, 1)
-  assert.equal(pairs, { normal: 80, exit: 2, background: 4, loadFailure: 20 }[scenario])
-  assert.deepEqual(kept, scenario === 'normal' ? [20, 40, 80] : [])
+  assert.equal(pairs, { normal: 80, exit: 2, background: 4, loadFailure: 20, extended: 240, secondFailure: 160 }[scenario])
+  assert.deepEqual(kept, scenario === 'secondFailure' ? [80] : scenario === 'normal' || extended ? levels : [])
 }
 
-Promise.all(['normal', 'exit', 'loadFailure', 'background'].map(run))
+Promise.all(['normal', 'exit', 'loadFailure', 'background', 'extended', 'secondFailure'].map(run))
   .then(() => console.log('Capture recipes, idle scheduling, release and rollback passed'))
   .catch(error => { console.error(error); process.exitCode = 1 })

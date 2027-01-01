@@ -60,6 +60,7 @@ struct ViewerTraining {
     std::array<uint32_t,40> order{};
     std::mt19937 rng{9050};
     uint32_t base=0,done=0,limit=0;
+    uint32_t endStep=80;
     float depth=0;
     double gpuMs=0;
 
@@ -106,6 +107,7 @@ struct ViewerTraining {
     }
 
     bool next(Job &j,std::string &error) {
+        if(done>=endStep) { error="Idle training already complete"; return false; }
         const auto i=(done%20)*2;
         if(!i) {
             for(uint32_t k=0;k<40;++k) order[k]=k;
@@ -118,6 +120,9 @@ struct ViewerTraining {
         // Continue from the 0.45 terminal rate. A restart at 1.2 caused
         // visible regressions in the first two 004 face checkpoints.
         d.decay=.45f-.15f*float(done+1)/80;
+        // Keep the first published 80 steps identical. Continue the same
+        // Adam clock, halving the terminal rate over eight more sweeps.
+        if(done>=80) d.decay=.30f-.15f*float(done+1-80)/160;
         IgsVkTrainer::Timings tm;
         uint32_t overflow=0,count=0;
         std::vector<double> mse;
@@ -126,7 +131,7 @@ struct ViewerTraining {
            !gpu->RunSegment({}, {d},depth,tm,overflow,mse,unused,error,true,true) || overflow) return false;
         ++done;
         gpuMs+=tm.gpuMs;
-        if((done==20 || done==40 || done==80) && !snapshot(count,error)) return false;
+        if((done==20 || done==40 || done%80==0) && !snapshot(count,error)) return false;
         std::ostringstream result;
         result<<R"({"ok":true,"steps":)"<<done<<R"(,"points":)"<<count
               <<R"(,"gpuMs":)"<<gpuMs<<R"(,"a":)"<<d.viewA<<R"(,"b":)"<<d.viewB<<'}';

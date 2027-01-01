@@ -2015,7 +2015,7 @@ void Execute(void *,void *ptr) {
         } else if(!viewerTraining->next(j,err)) {
             viewerTraining.reset();
             fail(err.empty()?"Viewer refinement failed":err);
-        } else if(viewerTraining->done==80) viewerTraining.reset();
+        } else if(viewerTraining->done==viewerTraining->endStep) viewerTraining.reset();
         return;
     }
     viewerTraining.reset();
@@ -3900,6 +3900,8 @@ void Execute(void *,void *ptr) {
         session->scene=j.scene;
         session->gpu=std::move(vkTrainer);
         session->base=pairSteps;
+        if(!quickLive && pairSteps==600 && j.name.find("_IDLE240")!=std::string::npos)
+            session->endStep=240;
         session->limit=model.liveLimit;
         session->depth=model.depthUnit;
         for(size_t i=0;i<40;++i) session->cameras[i].eye=views[i].eye;
