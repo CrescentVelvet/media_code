@@ -141,7 +141,7 @@ struct LiveFaceGuard {
 static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& old,
                        const std::vector<View>& now,IgsVkTrainer& gpu,std::ostringstream& report,
                        LiveBatch& batch,bool inject,bool retain,bool parallelCopy,bool layers,
-                       const LiveFaceGuard& faceGuard,int shield) {
+                       std::vector<IgsGaussGpu>& states,const LiveFaceGuard& faceGuard,int shield) {
     if(a.rawPaths.size()!=old.size() || b.rawPaths.size()!=now.size())return false;
     struct Match {int src,dst;};
     std::vector<Match> matches;
@@ -186,7 +186,6 @@ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& ol
         auto error=rotate(old[i].eye)*scale+t-now[j].eye;
         rms+=error.dot(error);
     }
-    std::vector<IgsGaussGpu> states;
     std::string err;
     report<<R"(,"pbank":)"<<int(parallelCopy);
     IgsVkTrainer::BankDispatch dispatch=nullptr;
