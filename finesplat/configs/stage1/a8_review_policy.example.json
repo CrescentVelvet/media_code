@@ -1,0 +1,102 @@
+{
+  "version": "A8-R4",
+  "reviewer": "",
+  "options": {
+    "input": null,
+    "ed": null,
+    "ch": null,
+    "surface": null,
+    "source": null,
+    "ray": null,
+    "edge": null,
+    "da": null,
+    "dm": null,
+    "eps": null,
+    "floor": null,
+    "gamma_a": null,
+    "gamma_v": null,
+    "gb": null,
+    "gf": null,
+    "atol": null,
+    "noise": null,
+    "margin": null,
+    "grid_shift": null,
+    "large_px": null,
+    "leak_tol": null,
+    "edge_noise": null,
+    "tile_entries": 1048576
+  },
+  "budget": {
+    "input": {
+      "shared": null,
+      "dpt": null,
+      "head": null
+    },
+    "ed": {
+      "shared": null,
+      "dpt": null,
+      "head": null
+    },
+    "ch": {
+      "shared": null,
+      "dpt": null,
+      "head": null
+    },
+    "surface": {
+      "shared": null,
+      "dpt": null,
+      "head": null
+    },
+    "source": {
+      "shared": null,
+      "dpt": null,
+      "head": null
+    },
+    "ray": {
+      "shared": null,
+      "dpt": null,
+      "head": null
+    },
+    "edge": {
+      "shared": null,
+      "dpt": null,
+      "head": null
+    },
+    "guard": {
+      "shared": null,
+      "dpt": null,
+      "head": null
+    },
+    "direction": {
+      "shared": null,
+      "dpt": null,
+      "head": null
+    }
+  },
+  "limits": {
+    "mixed_bias": null,
+    "bg_leak": null,
+    "grid_ratio": null,
+    "grid_reverse": null,
+    "grid_shift": null,
+    "negative_D": null
+  },
+  "grad_atol": null,
+  "restart_atol": {
+    "total": null, "grad": null, "rgb": null, "rgb_c": null, "rgb_n": null,
+    "input": null, "surface": null, "coverage": null, "guard": null, "source": null,
+    "direction": null, "radial": null, "edge": null, "ray": null, "ch": null,
+    "ed": null, "pg": null, "gp": null
+  },
+  "min_norm": null,
+  "min_active": null,
+  "q_min": null,
+  "sh_delta": null,
+  "search_max": null,
+  "search_tol": null,
+  "search_steps": null,
+  "baselines": {
+    "A6-2000": "",
+    "A6-5000": ""
+  }
+}

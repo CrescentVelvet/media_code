@@ -22,7 +22,7 @@ E8-1-A1 50K（共同起点，768² / p8 / gpp16）
 │   ├── E6-2-A7  清零颜色，SH0 → SH1，局部随机背景，无显式 α 损失，Wild 46 类占 5%，八卡 1K 和标定通过，未联合训练
 │   └── E6-2-A5  从 A2 暖启动，60K 及最终快评完成，优先比较 50K / 60K
 │       ├── E6-2-A6  原曲线 5K 停训。独立 60K 从 A5 EMA 重新起步，134304641 已启动
-│       ├── E6-2-A8  同从 A5 60K EMA 起步，第四轮修订，待查 HS 掩码隔离与斜面反例，未实现
+│       ├── E6-2-A8  同从 A5 60K EMA 起步，第四轮首版代码待独立复审，未标定、未训练
 │       └── A5 +20K   原配方条件备选，无需先于 A6 进行
 └── E6-2-A4 60K  固定 S1/S2，五源深度，只训 S3（含输入适配）、DPT 和几何头，待实现
 ```
@@ -44,7 +44,7 @@ E8-1-A1 50K（共同起点，768² / p8 / gpp16）
   - **[第四轮修复结果](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-round4-fix)**　`159` 用真实加载链绑定共享 A4 并统一 ED/α 维度，CPU 替身主流程 `parity`/`all` 正例与六类负例通过；`158` 把跨 rank 坏步归约提前到全部更新之前；`161→13b` 完成七源 RGB/六源几何、170 项零注入、真实 32 窗重试链与独立门禁重算；`160` 通过 HS 75、Wild 30、DL 24、ScanNet++ 50×2、UE 9/3 与 34/5、Hisi 1–34 全量门禁及墙地私有掩码/审计入口回归。原 P1-D 由 P0-H/I 联合验收。
   - **恢复与停训决策**　HS 整体 75 例，墙地按已核实有效分母。ScanNet++ 同时报 49 和 50 例。补充视角只作诊断。[等效 3K 双向双组梯度和独立 200 步预检](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-short)均通过。已从 A5 EMA 启动 `short` 到 5K。[第 4,104 步奇异位姿](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-4104)触发数据加载失败，4K 断点有效。`recover4k` 实测通过，134288693 沿用 20K 余弦周期恢复到 5K。[五域及海思开发评测](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-5k)完成，输入提升但墙地 MAE 连续两档越线，镜框重影仍在。原 20K 曲线停在 5K，保留 A5。优先查墙地误差和逐输入前方贡献。Wild 46 类需另验独立清单。
   - **[独立 60K 长周期对照](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-long)**（2027-01-01）从 A5 60K EMA 重新初始化，原七源与四项标定值不变。观察 5K / 10K / 20K / 30K / 40K / 50K / 60K，不因 5K 指标自动截短。选档仍执行原门槛。[H100 准备通过，8 卡作业 134304641 已启动](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md#a6-long-h100)。
-- **[A8](E6_2_A8_SURFACE_CONTRIBUTION.md)**　从 A5 60K EMA 独立起步，保留 SH1、部署和四项联合优化。[第四轮审查](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-review4)新增 2 项 P0、4 项 P1。[可靠平面](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-ed)拟用法向偏差修正训练 ED，双向 Chamfer 锁定原射线。补充同层质量保底、共享参数更新方向、粗尺度边缘降权与尺度截断检查。按[七源配方](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-data)保留 Hypersim 20%、DL3DV 30%、WildRGB-D 46 类共 5%。先核实 P0-E 训练墙地与排除区、隔离 A6 背景掩码，独立复验 44,350 例并复现斜面反例。按 [T1–T43](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-tests) 分阶段验收，通过实装对拍后做[32 窗自然与激活前扰动标定、46 类补充诊断](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-calib)和 200 步预检。单组 20K 周期，2K 查趋势，5K 停下评测。未实现、未训练。
+- **[A8](E6_2_A8_SURFACE_CONTRIBUTION.md)**　从 A5 60K EMA 独立起步，保留 SH1、部署和四项联合优化。[第四轮审查](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-review4)新增 2 项 P0、4 项 P1。[可靠平面](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-ed)用法向偏差修正训练 ED，双向 Chamfer 锁定原射线。补充同层质量保底、共享参数更新方向、粗尺度边缘降权与尺度截断检查。按[七源配方](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-data)保留 Hypersim 20%、DL3DV 30%、WildRGB-D 46 类共 5%。先核实 P0-E 训练墙地与排除区、隔离 A6 背景掩码，独立复验 44,350 例并复现斜面反例。按 [T1–T43](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-tests) 分阶段验收，通过实装对拍后做[32 窗自然与激活前扰动标定、46 类补充诊断](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-calib)和 200 步预检。单组 20K 周期，2K 查趋势，5K 停下评测。[本地首版](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-code)已做合成斜面、双 worker 和双进程 Gloo 回归。待独立复审，未标定、未训练。
 - **A4 判断顺序**。对 E8 核验原始权重、EMA、独立重载后的冻结参数和 S1/S2 特征，同时确认后段有更新。人脸几何对照 A2 60K，联查共同覆盖 MAE、前方可见贡献、覆盖和含空洞坏点率。真实域对照 E8 50K，分别看 S3/DPT 漂移、几何和原生及交换颜色后的画质。A3、A4 与 E6-5-2 各自独立。
 
 ### E6-5 双前向路线（E6-5-5 短测）
@@ -70,7 +70,7 @@ E6-5-1 是诊断，不产生续训权重。E6-5-2 的复核与海思补测已完
 | [A5](E6_2_A5_DATA_DRIVEN_REFINEMENT.md) | A2 的墙地平整收益能否保留，同时用六源联合训练修回人物透明、漏覆盖和颜色？ | 从 A2 暖启但重置训练状态，首轮一条联合精修，不占 B 编号；不预设严格几何保持 |
 | [A6](E6_2_A6_CONTEXT_NOVEL_REFINEMENT.md) | 同一条训练能否恢复人物细节、减少轻微漏光，同时保留 A5 墙地几何和新视角能力？ | A5 选定 EMA 作直接对照，E8 作外观参照。先检查墙地几何与 HS/DL/ScanNet++ 独立留出，再按海思 34 例输入画质、人物盲评和覆盖选档 |
 | [A7](E6_2_A7_PROGRESSIVE_SH.md) | 先重学视角无关颜色、再解锁一阶方向项，能否保住几何并改善实拍细节？ | A2 核清色几何，B2/B3 作历史对照。以 A5 与最佳 SH0 核 HS、DL、海思 self 和 8+2，复核 case25 镜框与手。与 E8、B006 同窗评测。见[切换与采用](E6_2_A7_PROGRESSIVE_SH.md#a7-sh1-gate) |
-| [A8](E6_2_A8_SURFACE_CONTRIBUTION.md) | 保住 A5 墙地几何的同时，能否减少跨视角重影和错误遮挡？ | 对 A5 核原几何和留出底线，对 A6 同步数核输入及覆盖收益。依据[逐例与裁图复算](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-evidence)，分别验收几何误差、表面与来源贡献、主边及邻域、转动盲评。另按 [PLY 分解](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-ply)核径向与方向位移，分开检查 SH0 和 SH1 的留出与闪烁。[新增诊断](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-evidence3)核对逐点贡献 TV、离面距离长尾和前后抵消，另按[高覆盖交叉表与斜面反例](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-evidence4)对照原 ED、同层中心距离和修正 ED。保留全贡献原始评测。Wild 原 30 与新增 430 例分报。A7 只作独立模型参照。见[验收](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-gates) |
+| [A8](E6_2_A8_SURFACE_CONTRIBUTION.md) | 保住 A5 墙地几何的同时，能否减少跨视角重影和错误遮挡？ | 对 A5 核原几何和留出底线，对 A6 同步数核输入及覆盖收益。依据[逐例与裁图复算](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-evidence)，分别验收几何误差、表面与来源贡献、主边及邻域、转动盲评。另按 [PLY 分解](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-ply)核径向与方向位移，分开检查 SH0 和 SH1 的留出与闪烁。[新增诊断](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-evidence3)核对逐点贡献 TV、离面距离长尾和前后抵消，另按[高覆盖交叉表与斜面反例](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-evidence4)对照原 ED、同层中心距离和修正 ED。保留全贡献原始评测。Wild 原 30 与新增 430 例分报。A7 只作独立模型参照。[实现及未验项](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-code) · [验收](E6_2_A8_SURFACE_CONTRIBUTION.md#a8-gates) |
 | B1 | 允许共享特征更新能否追回画质，几何会变化多少？ | 对照 A1、B4、E8 同窗口评测，V1 不保证冻结 |
 | B2 | 只截断渲染到位置的直接梯度，能否在恢复颜色时保住几何？ | 取 4K、60K 与 A2 对照，检查几何是否退化 |
 | B3 | 在 A2 几何固定时能恢复多少颜色？ | DL3DV 留出 +2.76 dB，仍落后 E8 7.44 dB，Hypersim 覆盖率仍为 0.808 |
