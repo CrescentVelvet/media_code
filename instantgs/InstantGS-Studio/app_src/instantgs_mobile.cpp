@@ -2583,8 +2583,14 @@ void Execute(void *,void *ptr) {
     };
     // Optional control: keep the pose arrival and every pair unchanged.
     // Move one split within its interval so new rows see at least 8 pairs.
+    // Reserve the penultimate split for the complete camera set if the
+    // last handoff has not settled by step 410. Never wait for the solver.
+    bool finalGap=online && !fixedPool && pairSteps==600 && quarterSteps==300 &&
+        curve==26 && densifyStart==60 && densifyInterval==24 && densifyEnd==450 &&
+        j.name.find("_FINALGAP")!=std::string::npos;
     int shiftedSplit=0;
     auto densifyAt=[&](int stepNo) {
+        if(finalGap && (stepNo==420 || stepNo==434))return stepNo==434;
         if(shiftedSplit && stepNo==shiftedSplit)return false;
         if(shiftedSplit && stepNo==shiftedSplit+8)return true;
         return !fixedPool && stepNo>=densifyStart && stepNo<=densifyEnd && ((stepNo-densifyStart)%densifyInterval==0);
@@ -3253,6 +3259,7 @@ void Execute(void *,void *ptr) {
                 n=count;
                 packedWidth=0;
                 finalized=final;
+                if(final && step<=410)finalGap=false;
                 if(final && goal) {
                     std::vector<VisitBudget::Pair> pairs(pairSteps);
                     for(int k=step;k<pairSteps;++k)

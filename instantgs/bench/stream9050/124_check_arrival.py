@@ -20,11 +20,13 @@ void test(int at, int n, int count, bool final, Job j, int expected, int barrier
     constexpr int quarterSteps=300, pairSteps=600, goal=14, cover=16;
     constexpr int densifyStart=60, densifyInterval=24, densifyEnd=450;
     constexpr int structureInterval=120, structureDelay=30, pruneInterval=150;
-    constexpr bool fixedPool=false;
+    constexpr bool fixedPool=false, online=true;
+    constexpr int curve=26;
     int step=at;
-""" + block('    int shiftedSplit=', '    auto notifyStep=') + block(
+""" + block('    bool finalGap=', '    auto notifyStep=') + block(
         '    const bool guardSplit=', '    const int shield=') + block(
-        '                if(!final && n==24 && count==32 && goal', '                if(batch.depths.size()<12)') + r"""
+        '                if(!final && n==24 && count==32 && goal', '                if(batch.depths.size()<12)') + block(
+        '                if(final && step<=410)', '\n') + r"""
     assert(shiftedSplit==expected && poseBarrier(step)==barrier);
     int splits=0, events=0;
     for(int sn=1;sn<=600;++sn) {
@@ -32,6 +34,8 @@ void test(int at, int n, int count, bool final, Job j, int expected, int barrier
         events+=densifyAt(sn) || pruneAt(sn) || resetAt(sn) || structureAt(sn);
     }
     assert(splits==17 && events==26);
+    bool late=j.name.find("_FINALGAP")!=std::string::npos && (!final || step>410);
+    assert(densifyAt(420)==!late && densifyAt(434)==late && densifyAt(444));
     if(expected)assert(!densifyAt(expected) && densifyAt(expected+8));
 }
 int main() {
@@ -41,6 +45,8 @@ int main() {
         test(at,24,32,false,{},0,at);
         test(at,24,40,true,delay,0,at);
         test(at,10,24,false,delay,0,at);
+        test(at,32,40,true,{"_LATESPLIT_FINALGAP"},0,at);
+        test(at,24,32,false,{"_LATESPLIT_FINALGAP"},at>=316 && at<324?324:0,at);
     }
     test(323,24,32,false,{"_SPLITGAP"},0,324);
     test(315,24,32,false,{"_SPLITGAP"},0,315);
