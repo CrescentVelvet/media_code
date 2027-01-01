@@ -47,6 +47,9 @@ def instrument(project):
     if 'cover.publish' in trainer.read_text(encoding="utf-8"):
         patch(trainer, [('<<pruned<<', "<<pruned<<','<<boosted<<','<<protectedRows<<','<<damped<<")])
 
+    if 'IdleLocal local;' in trainer.read_text(encoding="utf-8"):
+        patch(trainer, [('<<damped<<', "<<damped<<','<<(done%80?0:local.protectedCount)<<")])
+
 
 if __name__ == "__main__":
     instrument(Path(sys.argv[1]))

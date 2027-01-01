@@ -54,6 +54,94 @@ int ClampStudioAxes(std::vector<GaussianSplat> &splats,const Cameras &views) {
     return int(std::count(changed.begin(),changed.end(),uint8_t(1)));
 }
 
+// Protect well-fitted neighbourhoods at export. Only the row ID travels
+// through the optimiser. The terminal density pass can compact survivors.
+struct IdleLocal {
+    static constexpr int side=42;
+    struct Patch {
+        std::array<float,side*side> anchor{}, current{};
+        bool ready=false;
+    };
+    struct Anchor { V p; float alpha; };
+    std::array<Patch,8> patches{};
+    std::vector<Anchor> saved;
+    bool enabled=false;
+    unsigned protectedCount=0;
+
+    void observe(const IgsVkTrainer &gpu,unsigned view,bool second,unsigned step) {
+        if(!enabled || view>=40 || view%5!=2)return;
+        auto& patch=patches[view/5];
+        bool ok=gpu.IdlePatchError(view,second,patch.current);
+        if(step<80) {
+            patch.ready=ok;
+            if(ok)patch.anchor=patch.current;
+        } else if(!ok)patch.ready=false;
+    }
+
+    static int project(const IgsVkTrainer::GuardView &c,V point,float &z) {
+        const V p=point-V{c.eye.x,c.eye.y,c.eye.z};
+        auto dot=[&](IgsFloat4 a){return p.x*a.x+p.y*a.y+p.z*a.z;};
+        z=dot(c.z);
+        if(!(z>0))return -1;
+        float u=dot(c.right)*c.right.w/z+c.z.w;
+        float v=dot(c.down)*c.down.w/z+c.eye.w;
+        if(!(u>=0 && v>=0 && u<W && v<W))return -1;
+        return int(v)/8*side+int(u)/8;
+    }
+
+    template<class Coverage>
+    bool settled(const Coverage& cover,V point) const {
+        unsigned seen=0,good=0;
+        for(size_t n=0;n<patches.size();++n) {
+            const auto &s=cover.samples[n];
+            const auto &e=patches[n];
+            if(!e.ready || !s.ready)continue;
+            float z;
+            int k=project(s.camera,point,z);
+            if(k<0)continue;
+            ++seen;
+            // Keep the 8px boundary of a fitted surface with its interior.
+            if(s.trans[k]>.08f)continue;
+            bool fit=false;
+            for(int y=std::max(0,k/side-1);y<=std::min(side-1,k/side+1) && !fit;++y)
+                for(int x=std::max(0,k%side-1);x<=std::min(side-1,k%side+1);++x) {
+                    int j=y*side+x;
+                    if(e.anchor[j]<.001f && e.current[j]>=.65f*e.anchor[j]) { fit=true; break; }
+                }
+            good+=fit;
+        }
+        return good>=3 && 2*good>=seen;
+    }
+
+    template<class Coverage>
+    void publish(Trainer& model,std::vector<IgsGaussGpu>& state,const Coverage& cover,unsigned step) {
+        protectedCount=0;
+        if(!enabled)return;
+        if(step==80) {
+            saved.resize(state.size());
+            TrainFor(int(state.size()),[&](int i,int) {
+                const auto& g=model.gs[i];
+                auto& a=saved[i];
+                state[i].flags[3]=uint32_t(i+1);
+                a={g.p,g.alpha};
+            });
+            return;
+        }
+        std::vector<uint8_t> kept(state.size());
+        TrainFor(int(state.size()),[&](int i,int) {
+            unsigned id=state[i].flags[3];
+            auto& g=model.gs[i];
+            if(!id || id>saved.size() || g.alpha<.04f)return;
+            const auto& a=saved[id-1];
+            if(a.alpha<.04f || !settled(cover,a.p))return;
+            // Dampen drift without rewinding the fitted colour or shape.
+            g.p=g.p*.4f+a.p*.6f;
+            kept[i]=1;
+        });
+        protectedCount=unsigned(std::count(kept.begin(),kept.end(),uint8_t(1)));
+    }
+};
+
 // Every 20 idle steps visit all 40 cameras exactly once. Compare two
 // complete sweeps with the preceding two, never two unrelated camera pairs.
 struct IdleProgress {
@@ -144,6 +232,7 @@ struct IdleCoverage {
 };
 
 struct ViewerTraining {
+    IdleLocal local;
     IdleCoverage cover;
     IdleProgress progress;
     bool adaptive=false;
@@ -189,6 +278,7 @@ struct ViewerTraining {
                 model.extra[i].coeff[k]=V{v.x,v.y,v.z};
             }
         });
+        if(done==80)local.publish(model,state,cover,done);
         if(cover.feedback && done<endStep) {
             // Let the next 80 pairs re-fit colours to the changed opacity.
             // Export-only omissions stay resident for the next density test.
@@ -205,6 +295,7 @@ struct ViewerTraining {
                 error="Cannot restore idle coverage"; return false;
             }
         }
+        if(done>80)local.publish(model,state,cover,done);
         std::vector<GaussianSplat> splats;
         if(!PackStudioSplats(model,false,true,true,splats,nullptr) || splats.empty()) return false;
         ClampStudioAxes(splats,cameras);
@@ -249,6 +340,8 @@ struct ViewerTraining {
         if(cover.enabled && done%80>=60) {
             cover.observe(*gpu,d.viewA,false);
             cover.observe(*gpu,d.viewB,true);
+            local.observe(*gpu,d.viewA,false,done);
+            local.observe(*gpu,d.viewB,true,done);
         }
         ++done;
         gpuMs+=tm.gpuMs;

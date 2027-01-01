@@ -1,0 +1,108 @@
+"""Exercise shipping patch voting, pruned-ID alignment and export on the host."""
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+def main():
+    app = Path(__file__).resolve().parents[2] / "InstantGS-Studio/app_src/vk_igs"
+    native = (app / 'igs_refine.inl').read_text(encoding="utf-8")
+    trainer = (app / 'igs_vk_trainer.h').read_text(encoding="utf-8")
+    code = r"""
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+constexpr int W=336;
+struct V {
+    float x,y,z;
+    V operator+(V a) const {return {x+a.x,y+a.y,z+a.z};}
+    V operator*(float s) const {return {x*s,y*s,z*s};}
+    V operator-(V a) const {return {x-a.x,y-a.y,z-a.z};}
+};
+struct Orientation {float w; V xyz;};
+struct Gaussian {V p,color,sh[3]; float sigma,sigmaY,sigmaZ,alpha;};
+struct IgsFloat4 {float x,y,z,w;};
+struct IgsGaussGpu {uint32_t flags[4];};
+struct Trainer {
+    struct Rotation {Orientation q;};
+    struct Extra {V coeff[12];};
+    std::vector<Gaussian> gs;
+    std::vector<Rotation> rotations;
+    std::vector<Extra> extra;
+    Trainer(int n):gs(n),rotations(n),extra(n){}
+};
+template<class F> void TrainFor(int n,F task){for(int i=0;i<n;++i)task(i,0);}
+struct IgsVkTrainer {
+    struct GuardView {IgsFloat4 right,down,z,eye;};
+    bool ready_=true,dual_=true;
+    unsigned packed_width_=W,high_side_=W,n_views_=2;
+    enum { B_WORK, B_TARGET };
+    struct Buf {const void *mapped;};
+    Buf bufs_[2]{},second_[2]{};
+""" + trainer[trainer.index('    bool IdlePatchError'):trainer.index('    // For validation after a completed segment.')] + r"""
+};
+struct Coverage {
+    struct Sample {IgsVkTrainer::GuardView camera; bool ready; std::array<float,42*42> trans;};
+    std::array<Sample,8> samples{};
+};
+""" + native[native.index('struct IdleLocal'):native.index('// Every 20 idle steps')] + r"""
+int main() {
+    IgsVkTrainer gpu;
+    std::vector<IgsFloat4> target(W*W*2),work(W*W);
+    gpu.bufs_[1].mapped=target.data();
+    gpu.second_[0].mapped=work.data();
+    target[W*W+8]={1,1,1,0};
+    std::array<float,42*42> cells;
+    assert(!gpu.IdlePatchError(2,true,cells));
+    assert(gpu.IdlePatchError(1,true,cells) && cells[1]==1.f/64 && cells[0]==0);
+    target[W*W+8].x=NAN;
+    assert(!gpu.IdlePatchError(1,true,cells));
+    Coverage cover;
+    IdleLocal local;
+    local.enabled=true;
+    for(auto &s:cover.samples) {
+        s.camera={{168,0,0,1},{0,168,0,1},{0,0,1,168},{0,0,0,168}};
+        s.ready=true;
+    }
+    for(auto& e:local.patches) {
+        e.ready=true;
+        e.anchor.fill(.0003f);
+        e.current.fill(.0001f);
+    }
+    assert(!local.settled(cover,{0,0,1}));
+    for(int i=0;i<4;++i)local.patches[i].current.fill(.0004f);
+    assert(local.settled(cover,{0,0,1}));
+    assert(!local.settled(cover,{0,0,-1}) && !local.settled(cover,{1,0,1}));
+    cover.samples[0].trans.fill(.5f);
+    assert(!local.settled(cover,{0,0,1}));
+    cover.samples[0].trans.fill(0);
+    Trainer model(4);
+    std::vector<IgsGaussGpu> rows(4);
+    for(auto &g:model.gs){g.p={0,0,1};g.alpha=.7f;}
+    model.gs[3].p.x=.25f;
+    model.extra[3].coeff[11].x=7;
+    model.rotations[3].q.w=1;
+    local.publish(model,rows,cover,80);
+    rows.resize(3);
+    rows[0].flags[3]=0; rows[1].flags[3]=42; rows[2].flags[3]=4;
+    local.publish(model,rows,cover,160);
+    assert(local.protectedCount==1 && std::abs(model.gs[2].p.x-.15f)<1.e-6f);
+    assert(model.extra[2].coeff[11].x==0 && model.rotations[2].q.w==0);
+    model.gs[2].alpha=0;
+    local.publish(model,rows,cover,240);
+    assert(!local.protectedCount && model.gs[2].alpha==0);
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        binary = Path(tmp)/"check_local"
+        subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-x", "c++", "-", "-o", binary],
+                       input=code, text=True, check=True)
+        subprocess.run([binary], check=True)
+    print("Patch sampling, camera votes and survivor identities passed")
+
+
+if __name__ == "__main__":
+    main()

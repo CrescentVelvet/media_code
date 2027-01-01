@@ -180,7 +180,7 @@ export class CaptureTraining {
     if (!quick && detail) { this.schedule += '_BIG16_HD432' }
     if (refine) {
       this.schedule += quick ? '_VIEWMORE' : '_VIEWMORE_IDLE240'
-      if (!quick && !detail) { this.schedule += '_IDLEADAPT_IDLECOVER_IDLEHOLD_IDLEFIT' }
+      if (!quick && !detail) { this.schedule += '_IDLEADAPT_IDLECOVER_IDLEHOLD_IDLEFIT_LOCALSAFE' }
     }
     this.store = store
     this.work = store.folder(item.id)

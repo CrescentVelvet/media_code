@@ -3907,6 +3907,7 @@ void Execute(void *,void *ptr) {
             session->cover.enabled=true;
             session->cover.steady=j.name.find("_IDLEHOLD")!=std::string::npos;
             session->cover.feedback=session->cover.steady && j.name.find("_IDLEFIT")!=std::string::npos;
+            session->local.enabled=session->cover.feedback && j.name.find("_LOCALSAFE")!=std::string::npos;
             int cells=0;
             for(size_t i=0;i<session->cover.samples.size();++i) {
                 size_t id=5*i+2;
