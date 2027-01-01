@@ -2774,11 +2774,12 @@ void Execute(void *,void *ptr) {
         return fail("GPU02 needs Studio IM02 paired ATOM without external moments");
     const bool ultra=j.name.find("_HD480")!=std::string::npos;
     const bool requestDetail=ultra || j.name.find("_HD432")!=std::string::npos;
-    if(requestDetail && (!largePool || !cacheLevel || !imQuality || !dualGpu || replay || traceVk || timed))
+    if(requestDetail && ((online ? !liveQuality : !largePool) || !cacheLevel || !imQuality || !dualGpu || replay || traceVk || timed))
         return fail("High resolution requires packed fine training");
     std::vector<std::vector<uint8_t>> detail;
     int highSide=W;
-    if(requestDetail && input.rawPaths.size()==size_t(n)) {
+    auto prepareDetail=[&] {
+        if(input.rawPaths.size()!=size_t(n))return;
         detail.resize(n);
         TrainFor(n,[&](int i,int){
             if(ultra)LoadDetail<kTrainUltraSide,10>(input.rawPaths[i],detail[i]);
@@ -2787,7 +2788,12 @@ void Execute(void *,void *ptr) {
         if(std::all_of(detail.begin(),detail.end(),[](const auto& v){return !v.empty();}))
             highSide=ultra?kTrainUltraSide:kTrainDetailSide;
         else detail.clear(); // Legacy clips may no longer have raw frames.
-    }
+    };
+    // Waiting for all final cameras is essential. The initial 10-view
+    // prefix does not describe the 40 targets used by the high phase.
+    if(requestDetail && !online)prepareDetail();
+    const int reservedSide=requestDetail && online ?
+        (ultra?kTrainUltraSide:kTrainDetailSide) : highSide;
     uint32_t dualSteps=0;
     int packedWidth=0, targetUploads=0;
     uint64_t targetBytes=0;
@@ -2914,7 +2920,7 @@ void Execute(void *,void *ptr) {
     if (!forceCpu) {
         const double tv0=MonoNowMs();
 #ifndef IGS_STANDALONE
-        if(!adamReplay && j.name.find("_PRIME")!=std::string::npos && imQuality && dualGpu && !largePool) {
+        if(!adamReplay && j.name.find("_PRIME")!=std::string::npos && imQuality && dualGpu && !largePool && reservedSide==W) {
             std::lock_guard<std::mutex> lock(warmMutex);
             if(warmDevice) {
                 vkTrainer=std::move(warmDevice);
@@ -2941,7 +2947,7 @@ void Execute(void *,void *ptr) {
         vkTrainer->SetAtom(atomVk);
         vkTrainer->SetMoment(momentVk);
         vkTrainer->SetBank(bankVk);
-        vkTrainer->SetFinePool(largePool,highSide,denseFine);
+        vkTrainer->SetFinePool(largePool,reservedSide,denseFine);
         vkTrainer->SetCompactPair(compactPair);
         vkTrainer->SetDual(dualGpu);
         // token is one-based. Match CPU k*100 >= pairSteps*percent.
@@ -3349,6 +3355,10 @@ void Execute(void *,void *ptr) {
             uint32_t ov=0; std::string segErr;
             std::vector<double> vmse;
             bool ok=true;
+            if(online && requestDetail && step==lowSteps) {
+                if(!finalized || n!=fullN)return fail("Detail targets need all final cameras");
+                prepareDetail();
+            }
             const int levelWidth=step>=lowSteps?highSide:step<quarterSteps?W/4:W/2;
             if(cacheLevel) {
                 // Segment boundaries already split at both pyramid transitions.

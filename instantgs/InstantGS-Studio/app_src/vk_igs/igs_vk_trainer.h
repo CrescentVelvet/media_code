@@ -182,7 +182,7 @@ public:
     void SetFinePool(bool on,uint32_t side=336u,bool dense=false) {
         if(ready_)return;
         capacity_=on?(dense?kTrainDenseGauss:kTrainFineGauss):kTrainMaxGauss;
-        high_side_=on && (side==kTrainDetailSide || side==kTrainUltraSide)?side:336u;
+        high_side_=(side==kTrainDetailSide || side==kTrainUltraSide)?side:336u;
     }
     void SetBank(bool on) { bank_=on; }
     // Configure before Init. Regression runs reserve the largest variant
@@ -591,7 +591,7 @@ public:
         if (ready_) return true;
         // All real setters have run. Recheck specialization, descriptor count
         // and shader selection so a changed recipe safely takes the cold path.
-        reused_=prepared_ && dual_ && capacity_==kTrainMaxGauss;
+        reused_=prepared_ && dual_ && capacity_==kTrainMaxGauss && high_side_==336u;
         for(uint32_t i=0;reused_ && i<P_COUNT;++i) reused_=preparedSet_[i]==Needed(i);
         prepared_=false;
         if (!reused_ && !InitPipelines(err)) return false;
@@ -852,7 +852,7 @@ public:
     bool UploadLevelWith(uint32_t count, uint32_t width, Fill fill, std::string& err, Each each) {
         if (!ready_ || count == 0 || count > kPackedMaxViews ||
             VkDeviceSize(count)*width*width*sizeof(IgsFloat4)>bufs_[B_TARGET].size ||
-            (width != high_side_ && width != 168 && width != 84)) {
+            (width != high_side_ && width != 336 && width != 168 && width != 84)) {
             err = "invalid packed scene"; return false;
         }
         auto* views = static_cast<IgsTrainViewGpu*>(bufs_[B_VIEW].mapped);
@@ -1048,7 +1048,10 @@ public:
             for (int vi = 0; vi < (step.solo ? 1 : 2); ++vi) {
                 const uint32_t vid = vids[vi];
                 if (vid >= n_views_) { err = "view index out of range"; vkEndCommandBuffer(cmd_); return false; }
-                const uint32_t width = step.high ? high_side_ : step.quarter ? 84u : 168u;
+                // The allocation and SPIR-V offsets stay at high_side_.
+                // A missing raw target falls back to the packed 336² set.
+                const uint32_t width = step.high ? (packed_width_==336u?336u:high_side_)
+                                                 : step.quarter ? 84u : 168u;
                 if (packed_width_ ? packed_width_ != width : width == 84u) {
                     err="missing target resolution"; vkEndCommandBuffer(cmd_); return false;
                 }
@@ -1975,7 +1978,7 @@ private:
             const uint32_t params[]={capacity_,high_side_};
             const VkSpecializationMapEntry entries[]={{0,0,4},{1,4,4}};
             const VkSpecializationInfo sizes{2,entries,sizeof(params),params};
-            if(capacity_!=kTrainMaxGauss) cpci.stage.pSpecializationInfo=&sizes;
+            if(capacity_!=kTrainMaxGauss || high_side_!=336u) cpci.stage.pSpecializationInfo=&sizes;
             cpci.layout = pl_;
             vr = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipes_[i]);
             vkDestroyShaderModule(device_, sm, nullptr);
