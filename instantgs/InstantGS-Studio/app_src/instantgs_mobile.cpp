@@ -2726,8 +2726,12 @@ void Execute(void *,void *ptr) {
         j.name.find("_GPU33")!=std::string::npos ? IgsVkTrainer::MidFold :
         j.name.find("_GPU32")!=std::string::npos ? IgsVkTrainer::MidMirror :
         IgsVkTrainer::MidRow;
+    // The capture quality experiment reuses the 18-bit point IDs of the
+    // fine pool. Keep the 192k offline path separate.
+    const bool liveQuality=online && !quickLive && pairSteps==600 && fullN==40 &&
+                           lowSteps==480 && !denseFine && !timed && !replay;
     if(midVariant!=IgsVkTrainer::MidRow && (hiVariant!=24u || !dualGpu || !compactPair ||
-       !privateGrad || hiReduce || largePool || (replay && !replay84) || waveUntil!=168u))
+       !privateGrad || hiReduce || (largePool && !liveQuality) || (replay && !replay84) || waveUntil!=168u))
         return fail("168 backward variants require balanced GPU30");
     const auto lowVariant=j.name.find("_GPU38")!=std::string::npos ? IgsVkTrainer::MidVectorFold :
         j.name.find("_GPU37")!=std::string::npos ? IgsVkTrainer::MidFold :
@@ -2904,7 +2908,7 @@ void Execute(void *,void *ptr) {
                      model.liveLimit!=64000 || reserveMid<0 || !weave))
         return fail("Invalid quick capture budget");
     if(online && (!cacheLevel || !gpuDensity || !residentVk || !imQuality || !late || !dualGpu ||
-                  !bankVk || !clip || n>=40 || solo || timed || feedback || pcCloud || largePool ||
+                  !bankVk || !clip || n>=40 || solo || timed || feedback || pcCloud || (largePool && !liveQuality) ||
                   desiredSH!=3 || keyframes || boostFace || imAxes || imFree || (!quickLive && pairSteps<400)))
         return fail("Online mode requires a supported SH3 schedule, 10..39 initial views and 40 final views");
     if (!forceCpu) {
