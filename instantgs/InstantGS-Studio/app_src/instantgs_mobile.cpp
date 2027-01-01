@@ -2749,7 +2749,7 @@ void Execute(void *,void *ptr) {
     const int gate=online?knob("_GATE",60):0;
     const int transGate=online?knob("_TRCUT",60):0;
     if(transGate && (!gate || transGate<3))return fail("TRCUT needs GATE");
-    if(gate && (gate<4 || pairSteps!=600 || !maskLast || hiVariant!=24u ||
+    if(gate && (gate<3 || pairSteps!=600 || !maskLast || hiVariant!=24u ||
                 !dualGpu || fullN!=40 || lowSteps!=480 || timed || replay))
         return fail("GATE needs the 600-step online 336 recipe");
     const bool weave=j.name.find("_GPU80")!=std::string::npos;
@@ -3314,7 +3314,9 @@ void Execute(void *,void *ptr) {
                 }
                 d.high=k>=lowSteps;
                 if(gate && d.high && k<pairSteps-40) {
-                    d.visibility=gate*.001f;
+                    // GATE03 isolates residual transmittance. Keep the
+                    // projection support and per-hit threshold unchanged.
+                    d.visibility=gate==3?.003f:gate*.001f;
                     d.transmittance=(transGate?transGate:gate)*.001f;
                 }
                 if(imQuality && d.high) {
