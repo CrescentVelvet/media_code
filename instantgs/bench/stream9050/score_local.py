@@ -13,7 +13,7 @@ from score_geometry import HERE, analyze, audit, background, depth_maps, studio
 
 
 @torch.no_grad()
-def score(root, tag, cases):
+def score(root, tag, cases, *, opacity=False):
     rows = []
     for case in cases:
         folder = root/case
@@ -30,7 +30,8 @@ def score(root, tag, cases):
         assert [x['frame'] for x in reg] == [x['index'] for x in read(folder/'split.json')['hold']]
         common = mask.copy()
         models = {}
-        for variant in ['raw','wide','local','refine240']:
+        variants = ('raw','scene','plain','refine240') if opacity else ('raw','wide','local','refine240')
+        for variant in variants:
             ply = base/(variant+'.ply')
             dest = base/'controls'/variant
             dest.mkdir(parents=True,exist_ok=True)
@@ -46,8 +47,12 @@ def score(root, tag, cases):
             common &= alpha.cpu().numpy() >= .9
             mse = np.stack([np.load(dest/f'mse_{i+40}.npy') for i in range(5)])
             models[variant] = meta,facescores,geo,cv.cpu().numpy(),mse
-        assert len({models[k][0]['points'] for k in ('raw','wide','local')}) == 1
-        assert models['local'][0]['points']-models['refine240'][0]['points'] == read(base/'refine.json')[1][-1][-2]
+        if opacity:
+            for a,b in (('raw','scene'),('plain','refine240')):
+                assert models[a][0]['points']==models[b][0]['points']
+        else:
+            assert len({models[k][0]['points'] for k in ('raw','wide','local')}) == 1
+            assert models['local'][0]['points']-models['refine240'][0]['points'] == read(base/'refine.json')[1][-1][-2]
         for variant,(meta,roi,geo,cv,mse) in models.items():
             for j,box in enumerate(common):
                 mixed = cv[j][box] > .2
@@ -66,7 +71,7 @@ def score(root, tag, cases):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root',type=Path)
-    parser.add_argument('--tag',choices=['C','D'],default='D')
+    parser.add_argument('--tag',choices=['C','D','L'],default='D')
     parser.add_argument('--cases',nargs='+',choices=['004','034','037'],default=['004','034','037'])
     parser.add_argument('--cached-gsplat',action='store_true')
     args = parser.parse_args()
@@ -75,4 +80,4 @@ if __name__ == '__main__':
     if args.cached_gsplat:
         import gsplat_cuda
         sys.modules['gsplat.csrc'] = gsplat_cuda
-    score(args.root,args.tag,args.cases)
+    score(args.root,args.tag,args.cases,opacity=args.tag=='L')

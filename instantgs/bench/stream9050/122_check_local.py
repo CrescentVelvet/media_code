@@ -121,6 +121,30 @@ int main() {
     cover.samples[2].ready=true;
     depth.publish(layers,cover,1);
     assert(depth.removed==1 && layers.gs[0].alpha==0 && layers.gs[1].alpha==.1f);
+    IdleDepth::Vote gate;
+    gate.observeSurface(hist,47,.2f,21*42+20);
+    gate.observeSurface(hist,0,.2f,0);
+    gate.observeSurface(hist,47,.55f,0);
+    gate.observeSurface(hist,47,.05f,0);
+    assert(!gate.surface);
+    gate.observeSurface(hist,47,.2f,0);
+    assert(gate.surface==1);
+    depth.compensation=.18f;
+    depth.enabled=false;
+    for(auto& s:cover.samples)s.trans.fill(.2f);
+    depth.publish(layers,cover,1);
+    assert(!depth.filled);
+    for(auto& g:layers.gs){g.p.x=.7f*g.p.z;g.color.x=1;g.sh[1].z=.25f;}
+    cover.samples[2].ready=false;
+    depth.publish(layers,cover,1);
+    assert(!depth.filled);
+    cover.samples[2].ready=true;
+    depth.publish(layers,cover,1);
+    assert(depth.filled==8 && !depth.removed && layers.gs[0].alpha==0);
+    for(int i=2;i<10;++i){
+        auto& g=layers.gs[i];
+        assert(g.alpha>.7f && g.alpha<1 && g.color.x<1 && g.sh[1].z==.25f);
+    }
 }
 """
     with tempfile.TemporaryDirectory() as tmp:

@@ -165,26 +165,37 @@ struct IdleDepth {
     };
     struct Vote {
         uint8_t seen=0,front=0,support=0,thin=0;
+        uint8_t surface=0;
+        float gap=0;
         void add(const Histogram& h,int b,float trans) {
             ++seen;
             thin+=trans>.14f;
             front+=h.mode>=b+3;
             support+=h.window(b)>=.3f*h.total;
         }
+        void observeSurface(const Histogram& h,int b,float trans,int cell) {
+            // Exclude the central subject, isolated foreground and empty cells.
+            if(std::abs(cell%side-20.5f)<9.f && std::abs(cell/side-20.5f)<10.f)return;
+            if(h.mode<0 || std::abs(h.mode-b)>1 || h.window(b)<.55f*h.total)return;
+            if(!(trans>=.055f && trans<.55f))return;
+            ++surface;
+            gap+=trans;
+        }
         bool reject(float alpha) const {
             return alpha<.22f && front>=3 && 4*front>=3*seen && support<=1 && 2*thin<seen;
         }
     };
     bool enabled=false;
-    unsigned removed=0;
+    unsigned removed=0,filled=0;
+    float compensation=0;
 
     static int bin(float z) {
         return int(std::clamp(std::floor(std::log2(z)*4.f)+16.f,0.f,float(bins-1)));
     }
     template<class Coverage>
     void publish(Trainer& model,const Coverage& cover,float unit) {
-        removed=0;
-        if(!enabled || !(unit>0 && std::isfinite(unit)))return;
+        removed=filled=0;
+        if((!enabled && compensation<=0) || !(unit>0 && std::isfinite(unit)))return;
         const size_t count=model.gs.size();
         // Keep private per-eye votes. No atomic updates or GPU readbacks.
         std::array<std::vector<Vote>,8> votes;
@@ -212,20 +223,35 @@ struct IdleDepth {
             for(auto& h:grid)h.finish();
             for(size_t i=0;i<count;++i) {
                 int j=index[i];
-                if(j>=0 && model.gs[i].alpha<.22f)out[i].add(grid[j/bins],j%bins,sample.trans[j/bins]);
+                if(j<0 || (compensation<=0 && model.gs[i].alpha>=.22f))continue;
+                int k=j/bins,b=j%bins;
+                float trans=sample.trans[k];
+                out[i].add(grid[k],b,trans);
+                if(compensation>0)out[i].observeSurface(grid[k],b,trans,k);
             }
         });
         for(size_t i=0;i<count;++i) {
             auto& g=model.gs[i];
-            if(g.alpha<.04f || g.alpha>=.22f)continue;
+            if(g.alpha<.04f || (compensation<=0 && g.alpha>=.22f))continue;
             Vote v;
             for(const auto& eye:votes)if(!eye.empty()) {
                 v.seen+=eye[i].seen;
                 v.front+=eye[i].front;
                 v.support+=eye[i].support;
                 v.thin+=eye[i].thin;
+                v.surface+=eye[i].surface;
+                v.gap+=eye[i].gap;
             }
-            if(v.reject(g.alpha)) { g.alpha=0; ++removed; }
+            if(enabled && v.reject(g.alpha)) { g.alpha=0; ++removed; }
+            else if(compensation>0 && v.surface>=3 && 2*v.surface>=v.seen && !v.front) {
+                // DC correction offsets the increase in accumulated light.
+                // Keep the optimiser state and view-dependent SH untouched.
+                const float t=v.gap/v.surface;
+                const float gain=compensation*std::min(1.f,.5f+2.f*t);
+                g.alpha+=gain*g.alpha*(1.f-g.alpha);
+                g.color=g.color*(1.f-.8f*t*gain);
+                ++filled;
+            }
         }
     }
 };

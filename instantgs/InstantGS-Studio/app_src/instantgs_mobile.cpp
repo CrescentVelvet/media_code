@@ -2910,6 +2910,13 @@ void Execute(void *,void *ptr) {
     // for the capture path, whose budget spans several seconds of idle time.
     const bool retain=online && j.name.find("_VIEWMORE")!=std::string::npos &&
         (quickLive || pairSteps==600) && !externalMoments && !traceVk && !replay && !opTimes;
+    const int layerGain=online && pairSteps==600 && highSide==W ? knob("_OPAQUE",30) : 0;
+    if(layerGain<0)return fail("Invalid background gain");
+    std::unique_ptr<IdleCoverage> primary;
+    unsigned primaryCount=0,primaryFilled=0;
+    std::array<bool,40> sampled{};
+    double primaryMs=0;
+    if(layerGain)primary=std::make_unique<IdleCoverage>();
     const int reserveMid=quickLive?knob("_RESV",32,12):0;
     const bool retainLive=quickLive && j.name.find("_RETAIN")!=std::string::npos;
     const bool splitLive=retainLive && j.name.find("_LAYERS")!=std::string::npos;
@@ -3423,6 +3430,24 @@ void Execute(void *,void *ptr) {
             }
 #endif
             if (ok) {
+                // The last unscored dual pair in each completed segment
+                // owns the two work buffers. Never sample serial IM01 draws.
+                if(primary && finalized && n==40 && segEnd>=pairSteps-80 && !seg.empty() &&
+                   seg.back().high && !seg.back().solo && seg.back().scoreA<0 && seg.back().scoreB<0 &&
+                   vkTrainer->DualSteps()>0 && primaryCount<primary->samples.size()) {
+                    const double begin=MonoNowMs();
+                    for(int eye=0;eye<2 && primaryCount<primary->samples.size();++eye) {
+                        auto id=eye?seg.back().viewB:seg.back().viewA;
+                        if(id>=40 || sampled[id])continue;
+                        auto& s=primary->samples[primaryCount];
+                        if(!vkTrainer->IdleTransmittance(eye!=0,s.trans))continue;
+                        int cells=0;
+                        s.camera=GuardCamera(views[id],input,id,cells);
+                        s.ready=sampled[id]=true;
+                        ++primaryCount;
+                    }
+                    primaryMs+=MonoNowMs()-begin;
+                }
                 dualSteps=vkTrainer->DualSteps();
                 auto &a=traces[step>=lowSteps?2:step<quarterSteps?0:1];
                 a.steps+=int(seg.size());
@@ -3689,6 +3714,14 @@ void Execute(void *,void *ptr) {
             ++floatersRemoved;
         }
     };
+    if(primary && primaryCount==primary->samples.size() && vkTrainComplete) {
+        const double begin=MonoNowMs();
+        IdleDepth layers;
+        layers.compensation=.01f*layerGain;
+        layers.publish(model,*primary,model.depthUnit);
+        primaryFilled=layers.filled;
+        primaryMs+=MonoNowMs()-begin;
+    }
     if(filter && !audit) suppress();
     if(filter) floaterMs=MonoNowMs()-exportStart;
     std::vector<GaussianSplat> splats;
@@ -3933,6 +3966,7 @@ void Execute(void *,void *ptr) {
             session->cover.steady=j.name.find("_IDLEHOLD")!=std::string::npos;
             session->cover.feedback=session->cover.steady && j.name.find("_IDLEFIT")!=std::string::npos;
             session->local.enabled=session->cover.feedback && j.name.find("_LOCALSAFE")!=std::string::npos;
+            session->layers.compensation=.01f*layerGain;
             session->layers.enabled=session->local.enabled && j.name.find("_DEPTHVOTE")!=std::string::npos;
             int cells=0;
             for(size_t i=0;i<session->cover.samples.size();++i) {
@@ -3992,6 +4026,8 @@ void Execute(void *,void *ptr) {
         if(requestLock)r<<R"(,"poseLocked":)"<<int(locked)<<R"(,"tailEdits":)"<<(locked?tailEdits:0);
         if(dumpPairs)r<<R"(,"visitPairs":[)"<<visitLog.str()<<']';
     }
+    if(primary)r<<R"(,"primaryViews":)"<<primaryCount<<R"(,"primaryFilled":)"<<primaryFilled
+                <<R"(,"primaryMs":)"<<primaryMs;
     if(online)r<<R"(,"directPly":)"<<int(directPly)<<R"(,"sceneWriteMs":)"<<sceneWriteMs;
     if(online)r<<R"(,"stream":[)"<<streamLog.str()<<R"(],"beforeFinal":)"<<earlySteps
                <<R"(,"firstSubmit":)"<<int64_t(firstSubmit)<<R"(,"beforeGpuMs":)"<<captureGpu
