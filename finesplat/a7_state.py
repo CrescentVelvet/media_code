@@ -1,7 +1,7 @@
 """A7 按完成步数恢复，按即将执行的步数调度。"""
 import math
 import hashlib
-from a7_audit import accumulate, digest, merge
+from a7_audit import accumulate, merge
 import random
 
 import numpy as np
@@ -11,36 +11,6 @@ import torch.distributed as dist
 from a7_model import KEY, ACTIVATION, DIRECTION, DC, GEO, require, packed, activate, split_head
 
 FORMAT = "E6-2-A7-v2"
-
-# Only the explicitly extended SH0 run can cross 40K. Its calibration remains
-# bound to the original 1K identity, including the two pre-extension sources.
-BASE_ID = "129a931e5b8bf55304b0b70db61a56f1d2537381c870175bce5aa057a79ac885"
-BASE_5K = "966ebfae33e27ac069901c248e94aa38835f01ba333a27661baa3c8fb8f96efc"
-BASE_CODE = {
-    "163_train_a7.py": "64931d1aeae5fe6186e31a2bed072f5a4c8be3b6bd87fc8008fdd377d7a1aca3",
-    "a7_state.py": "970fea5b28e1117fa784d2eb8285ee6d77932a16bf6ef1d5f084b9380a0341ae",
-}
-
-
-def original_identity(identity):
-    base = dict(identity)
-    require(base.pop("sh0_long", None) == BASE_ID, "缺 SH0 长周期身份")
-    base["code"] = {**base["code"], **BASE_CODE}
-    require(digest(base) == BASE_ID, "SH0 长周期配方、依赖、数据或模型身份漂移")
-    return base
-
-
-def check_long_chain(ck):
-    s = ck["step"]
-    parents = ck["parents"]
-    require(40000 <= s <= 60000 and not ck["preflight"] and ck["switch"] is None
-            and ck["decision"] is None and parents.get("5000") == BASE_5K
-            and set(parents) == {str(i) for i in range(5000, s, 5000)}
-            and all(isinstance(v, str) and len(v) == 64 for v in parents.values()),
-            "SH0 长周期仅接受正式 5K 链的 40K 及后续完整档")
-    require(ck["calibration"]["sha256"] == "59c416c9b0e09ee3f7f8990155cb53bd23c74b10e6ddbf8724d0c3e957a5b745"
-            and ck["calibration"]["checkpoint"] == "823953ae1634940955b6b8cc28b95a715b1da61c41ffb899604dea9aba446ffe",
-            "1K 或三系数标定不符")
 
 
 def rank_world():
@@ -119,9 +89,6 @@ def check_meta(ck):
     require(s == ck["param_update_step"] == ck["fwdbwd_pass_step"] and 0 < s <= 60000, "step")
     require(bool(ck["calibration"]) == (s>1000), "calibration stage mismatch")
     require(ck["phase"] == ("SH0" if k is None else "SH1"), "phase")
-    if "sh0_long" in ck["config"] or (k is None and s > 40000):
-        original_identity(ck["config"])
-        check_long_chain(ck)
     if k is not None:
         require(15000 <= k <= 40000 and k % 5000 == 0 and k <= s <= k + 20000, "switch")
     require(ck["pending_first"] == (k == s) and ck["direction_age"] == (s-k if k else None)
@@ -131,7 +98,7 @@ def check_meta(ck):
         w = ck[key][KEY].view(16, 23, 1024)
         require(torch.isfinite(w).all() and w[:, DC].any(), "无有效 DC")
         if k is None or k == s:
-            require(not w[:, DIRECTION].any(), f"{key} SH0 方向项异常")
+            require(s <= 40000 and not w[:, DIRECTION].any(), f"{key} SH0 方向项异常")
 
 
 class Run:

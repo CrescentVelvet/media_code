@@ -48,12 +48,12 @@ fi
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
 source "$SCRIPT_DIR/_env.sh" || exit 1
 fs="$REPO_DIR/finesplat"
-export A7_MODE="${1:?data|parity|preflight|protect|calib|sh0|sh0-long|unlock|sh1|eval|eval-dev}"
+export A7_MODE="${1:?data|parity|preflight|protect|calib|sh0|unlock|sh1|eval|eval-dev}"
 export A7_INIT="${A7_INIT:-$E6_2_BASE/formal_A2_8gpu_b1/ckpt_formal/ckpt_0000000000060000.pt}"
 export A7_OUT="${A7_OUT:-$E6_2_BASE/a7_${A7_MODE}_$(date +%Y%m%d_%H%M%S)}"
 case "$A7_MODE" in
     data|parity|calib|eval|eval-dev) export A7_NPROC=1 ;;
-    preflight|protect|sh0|sh0-long|unlock|sh1) export A7_NPROC=8 ;;
+    preflight|protect|sh0|unlock|sh1) export A7_NPROC=8 ;;
     *) die "未知模式 $A7_MODE" ;;
 esac
 [ "${A7_OUT:0:1}" = / ] || die "A7_OUT 必须为绝对路径"
@@ -63,15 +63,6 @@ snapshot_scripts "$snap" "$SCRIPT_DIR/32_e6_2_a7.sh" || die "快照失败"
 git -C "$REPO_DIR" rev-parse HEAD > "$snap/revision.txt" || die "缺版本"
 mkdir -p "$snap/configs/stage1" || exit 1
 cfg=exp768_p8_gpp16_e6_2_a7.yaml
-if [ "$A7_MODE" = sh0-long ]; then
-    : "${A7_LONG_BASE:?指定正式 5K snapshot，保留原始 YAML 及共享依赖}"
-fi
-if [ -n "${A7_LONG_BASE:-}" ]; then
-    case "$A7_MODE" in sh0-long|eval|eval-dev) ;; *) die "A7_LONG_BASE 仅用于长周期及同窗评测" ;; esac
-    fs="$A7_LONG_BASE"
-    [ -z "${A7_CFG:-}" ] && grep -qx '559137fb4386e0215a8fa78e67c56528d57b50a0' "$fs/revision.txt" || die "必须使用原 5K 快照"
-    cp "$fs/revision.txt" "$snap/base_revision.txt" || exit 1
-fi
 cp "${A7_CFG:-$fs/configs/stage1/$cfg}" "$snap/configs/stage1/$cfg" || exit 1
 files=(11_known_camera_two_expert 12_register_known_camera_model 12d_register_depth_supervision_model
        13_exp448_train 13b_build_run_yaml 23g_prepare_blendedmvs 23j_prepare_wildrgbd
@@ -82,11 +73,7 @@ files=(11_known_camera_two_expert 12_register_known_camera_model 12d_register_de
        23_prepare_dl3dv a7_switch a7_evidence a7_audit
        a6_runtime a6_data a6_step_sampler a7_model a7_state a7_probe a7_calibration
        163_train_a7 164_prepare_a7_data 165_eval_a7 166_decide_a7 170_expand_a7_wild)
-for f in "${files[@]}"; do
-    src="$fs"
-    case "$f" in 163_train_a7|a7_state) src="$REPO_DIR/finesplat" ;; esac
-    cp "$src/$f.py" "$snap/" || die "缺快照依赖 $f"
-done
+for f in "${files[@]}"; do cp "$fs/$f.py" "$snap/" || die "缺快照依赖 $f"; done
 if [ "$A7_MODE" = data ]; then
     case "${A7_AVAILABLE_DATA:-1}" in
         1) policy=() ;;
