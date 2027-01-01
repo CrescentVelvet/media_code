@@ -83,13 +83,14 @@ def read_trials(root, trials, recipe_for, partial=False, camera_check=None):
             assert t['pairViews'] and t['viewPasses'] == 2*n and t['shDegree'] == a['sh'] == 3
             assert t['vkSteps'] == t['plannedSteps'] == t['requestedSteps'] == n == int(recipe[1:4])
             assert t['densityControl'] and t['gpuDensity'] and t['initialGaussians'] == 44000
-            assert t['liveLimit'] == (64000 if n == 240 else 120000)
+            assert t['liveLimit'] == (64000 if n == 240 else 160000 if '_BIG16' in flags else 120000)
             assert t['densifyEvents'] == (18 if n == 240 else 17) and t['pruneEvents'] == 4
             assert t['gpuEvents'] == len(t['vkGrowth']) == 26 and t['vkGrowth'][-1]['step'] == n
             split_flag = re.search(r'_Q(60|66|70)(?:_|$)', flags) if n == 600 else None
             first = 6 * int(split_flag[1]) if split_flag else n//2
+            high = 480 if '_HD480' in flags else 432 if '_HD432' in flags else 336
             assert [(p['side'], p['steps']) for p in t['vkPhases']] == [
-                (84,first),(168,4*n//5-first),(336,n//5)]
+                (84,first),(168,4*n//5-first),(high,n//5)]
             assert len(c['writes']) == len(c['arrivals']) == 40
             early = t.get('earlyTicks') or []
             if '_ONLINE' in flags:
@@ -119,9 +120,14 @@ def read_trials(root, trials, recipe_for, partial=False, camera_check=None):
             jobs = []
             if '_VIEWMORE' in flags:
                 start, jobs, marks = read(f/'refine.json')
-                assert [v[2] for v in jobs] == list(range(1,81)) and [m[0] for m in marks] == ([80] if '_ONLY80' in flags else [20,40,80])
+                expected = [80] if '_ONLY80' in flags else [20,40,80]
+                if '_IDLE240' in flags:
+                    assert n == 600
+                    expected = [80,160,240]
+                assert [v[2] for v in jobs] == list(range(1,expected[-1]+1))
+                assert [m[0] for m in marks] == expected
                 assert all(x[1] <= y[0] for x,y in zip(jobs, jobs[1:]))
-                for i in range(0,80,20):
+                for i in range(0,expected[-1],20):
                     assert sorted(v for j in jobs[i:i+20] for v in j[3:5]) == list(range(40))
                 for k, count, gpu, swap, degree, yaw, pitch, y, p, load, generation in marks:
                     assert degree == 3 and jobs[k-1][1] <= swap and generation > 1
@@ -136,7 +142,7 @@ def read_trials(root, trials, recipe_for, partial=False, camera_check=None):
                                        deltaFull=round(cur['full']-base['full'],6),
                                        deltaFace=round(cur['face']-base['face'],6), **cur))
                 updated = read(f/'updated.json')
-                assert updated['refined'] == 80 and updated['refinedSplats'] == marks[-1][1]
+                assert updated['refined'] == expected[-1] and updated['refinedSplats'] == marks[-1][1]
             motion = read(f/'motion.json')
             assert len(motion) == 2
             for i,(start,end,inputs,swaps,s50,s67,s100,sh) in enumerate(motion):

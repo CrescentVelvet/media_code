@@ -1,10 +1,17 @@
 """Add deterministic camera drags and EGL swap counters only in the isolated phone harness."""
+import argparse
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 
-src, dest = (Path(p).resolve() for p in sys.argv[1:])
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("src", type=Path)
+parser.add_argument("dest", type=Path)
+parser.add_argument("--shipping-curve", action="store_true",
+                    help="Measure the viewer without overriding the native refinement schedule")
+args = parser.parse_args()
+src, dest = args.src.resolve(), args.dest.resolve()
 root = Path("entry/src/main")
 cpp = root / "cpp/runtime"
 ets = root / "ets"
@@ -128,6 +135,9 @@ edit(dest / ets / "pages/Index.ets",
     } catch (error) {
       put(folder + '/refine.json', JSON.stringify([(error as Error).message, String(this.samples.length)]))
       if (this.ticket === seq) { this.refineNote"""))
+
+if args.shipping_curve:
+    sys.exit(0)
 
 # The old and new learning-rate curves run in one signed test binary.
 # No experiment switch is added to the shipping trainer.
