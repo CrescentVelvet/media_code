@@ -3089,6 +3089,12 @@ void Execute(void *,void *ptr) {
     double firstSubmit=0, captureGpu=0, peakChunk=0;
     std::ostringstream earlyTimes;
     int earlySteps=0;
+    // Keep ordered pairs and every structural edit. After the full set has
+    // arrived there is no capture traffic to protect while BuildLive runs.
+    const int fenceMode=locked ? knob("_FENCE",2) : 0;
+    bool finalQueued=false;
+    int previewGrouped=0,postGrouped=0;
+    double previewPeakMs=0;
     const auto wall=[](){return std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();};
     while (step<trainEnd) {
@@ -3118,6 +3124,7 @@ void Execute(void *,void *ptr) {
                             locked=LiveLeaf(input.rawPaths[i])==LiveLeaf(next.rawPaths[i]);
                         if(!locked)adjusted.clear();
                     }
+                    finalQueued=final;
                     buildStep=step;
                     // Deferred fallback also handles thread resource pressure.
                     const auto policy=parallelBuild ? std::launch::async | std::launch::deferred
@@ -3201,6 +3208,14 @@ void Execute(void *,void *ptr) {
         if (vkTrainer && vkTrainInitOk) {
             int segEnd=step;
             int limit=finalized?segmentLimit:1;
+            if (fenceMode && locked && !finalized) {
+                // Don't batch across a pose boundary. Under live preview
+                // only group short steps in the 32-view 84² phase.
+                if (finalQueued) limit=segmentLimit;
+                else if (fenceMode==2 && n==32 && step<quarterSteps && lastPairMs>0 && lastPairMs<=14.)
+                    limit=std::min(segmentLimit,2);
+                limit=std::min(limit,QuickPosePlan::limit(n)-step);
+            }
             if (timed) {
                 const double remain=stopMs-(MonoNowMs()-budgetStart);
                 limit=std::clamp(int(remain/std::max(50.,lastPairMs*1.4)),1,segmentLimit);
@@ -3467,8 +3482,12 @@ void Execute(void *,void *ptr) {
                     if (k%notifyEvery==0 || k+1==pairSteps) notifyStep(k+1);
                 }
                 if(!finalized) {
-                    earlyTimes<<(earlySteps?",":"")<<wall();
-                    earlySteps+=int(seg.size());
+                    // A fence establishes completion of the whole segment.
+                    // Credit all its steps only at that instant.
+                    const auto done=wall();
+                    for(size_t i=0;i<seg.size();++i)earlyTimes<<(earlySteps++?",":"")<<done;
+                    if(seg.size()>1)(finalQueued ? postGrouped : previewGrouped)++;
+                    if(!finalQueued)previewPeakMs=std::max(previewPeakMs,MonoNowMs()-tPack);
                     captureGpu+=tm.gpuMs;
                     peakChunk=std::max(peakChunk,MonoNowMs()-tPack);
                 }
@@ -3843,6 +3862,8 @@ void Execute(void *,void *ptr) {
     }
     if(online)r<<R"(,"stream":[)"<<streamLog.str()<<R"(],"beforeFinal":)"<<earlySteps
                <<R"(,"firstSubmit":)"<<int64_t(firstSubmit)<<R"(,"beforeGpuMs":)"<<captureGpu
+               <<R"(,"previewGrouped":)"<<previewGrouped<<R"(,"postGrouped":)"<<postGrouped
+               <<R"(,"previewPeakMs":)"<<previewPeakMs
                <<R"(,"peakChunkMs":)"<<peakChunk<<R"(,"earlyTicks":[)"<<earlyTimes.str()<<']';
     backwardStats.Write(r);
     replayLog.Write(r);
