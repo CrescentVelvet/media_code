@@ -27,7 +27,7 @@ def background(boxes, faces):
 
 
 @torch.no_grad()
-def audit(ply, cameras, mask, out):
+def depth_maps(ply, cameras):
     # Same antialiased rasterization as score_studio, but composite depth
     # moments rather than SH3. These are geometry proxies, not GT depths.
     t = studio.tensor
@@ -44,13 +44,18 @@ def audit(ply, cameras, mask, out):
     assert torch.isfinite(image).all() and (image[..., 2] - alpha[..., 0]).abs().max() < .0001
     mu, second = (image[..., :2]/alpha.clamp_min(1e-6)).unbind(-1)
     spread = (second-mu.square()).clamp_min(0).sqrt()/mu.clamp_min(1e-6)
+    return mu, alpha[..., 0], spread
+
+
+def audit(ply, cameras, mask, out):
+    mu, alpha, spread = depth_maps(ply, cameras)
     # A thin, wrongly near layer may be visible even at high alpha. Only
     # count it when it is also wrong in the held-out RGB. Not depth GT.
     padded = torch.nn.functional.pad(mu[:, None], (3, 3, 3, 3), mode='replicate')
     patches = padded.unfold(2, 7, 1).unfold(3, 7, 1)
     local = patches.flatten(-2).median(-1).values.squeeze(1)
     near = ((mu > 0) & (mu < .8*local)).cpu().numpy()
-    a, cv = alpha[..., 0].cpu().numpy(), spread.cpu().numpy()
+    a, cv = alpha.cpu().numpy(), spread.cpu().numpy()
     rows = []
     for i, box in enumerate(mask):
         mse = np.load(out/f'mse_{i+40}.npy')
