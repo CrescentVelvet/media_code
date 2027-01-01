@@ -2,6 +2,9 @@
 #ifdef K_GRAD_B
 #define K_COMPACT_B
 #endif
+#ifdef K_MASK_AXIS
+#define K_MASK_LAST
+#endif
 #ifdef K_MASK_LAST
 #define K_FORWARD_LIGHT
 #endif
@@ -1289,6 +1292,19 @@ void pair_forward() {
             vec3 Q=proj[id].conic.xyz;
             vec3 col=proj[id].rgbWide.xyz;
             ivec4 b=proj[id].bbox;
+#ifdef K_MASK_AXIS
+            // The two rows share dx. Keep the two y offsets independent
+            // and evaluate the same two quadratic forms component-wise.
+            float dx=float(x)+.5-uv.x;
+            vec2 dy=vec2(float(y)+.5,float(y)+4.5)-uv.y;
+            vec2 qx=Q.x*dx+Q.y*dy, qy=Q.y*dx+Q.z*dy;
+            vec2 d=max(vec2(0.),dx*qx+dy*qy);
+            vec2 a=uv.w*exp2(-0.7213475204444817*d);
+            uint height=uint(b.w-b.z);
+            bool inX=uint(x-b.x)<uint(b.y-b.x);
+            bool m0=inX && uint(y-b.z)<height && a.x>=pc.alphaFloor && d.x<=10.0 && t0>=pc.transCut;
+            bool m1=inX && uint(y+4-b.z)<height && a.y>=pc.alphaFloor && d.y<=10.0 && t1>=pc.transCut;
+#else
             vec2 d0=vec2(x,y)+.5-uv.xy;
             vec2 d1=vec2(d0.x,float(y)+4.5-uv.y);
             vec2 d=max(vec2(0.0),vec2(dot(d0,conic_apply(Q,d0)),dot(d1,conic_apply(Q,d1))));
@@ -1296,6 +1312,7 @@ void pair_forward() {
             bool inX=x>=b.x && x<b.y;
             bool m0=inX && y>=b.z && y<b.w && a.x>=pc.alphaFloor && d.x<=10.0 && t0>=pc.transCut;
             bool m1=inX && y+4>=b.z && y+4<b.w && a.y>=pc.alphaFloor && d.y<=10.0 && t1>=pc.transCut;
+#endif
             uint bit=1u<<(j-base);
             bits0|=m0?bit:0u; bits1|=m1?bit:0u;
 #ifndef K_MASK_LAST
