@@ -3107,7 +3107,21 @@ void Execute(void *,void *ptr) {
     // publication. Keep the normal curve if that window was interrupted.
     const bool paceGrowth=liveBatch && curve==26 && quarterSteps==300 &&
         splitStart==10 && splitEnd==75 && freq==25 && j.name.find("_PACED")!=std::string::npos;
-    double paceBegin=0, paceMs=0;
+    const bool paceBySpan=paceGrowth && j.name.find("_CADENCE")!=std::string::npos;
+    double paceBegin=0, paceMs=0, frameMs=0;
+#ifndef IGS_REPLAY
+    if(paceBySpan && (n==10 || n==12)) {
+        // Only read the immutable, already published prefix. No camera calls.
+        std::vector<ArFrameMetaRecord> frames;
+        if(ReadArFramesMeta(window+"/ar_frames_meta.bin",frames) && frames.size()==size_t(n)) {
+            bool ordered=true;
+            for(int i=1;i<n;++i)
+                ordered=ordered && frames[i].timestampMs>frames[i-1].timestampMs;
+            const double span=frames.back().timestampMs-frames.front().timestampMs;
+            if(ordered && std::isfinite(span))frameMs=span/(n-1);
+        }
+    }
+#endif
     int growthCurve=curve;
     bool finalQueued=false;
     int previewGrouped=0,postGrouped=0;
@@ -3457,7 +3471,16 @@ void Execute(void *,void *ptr) {
                         if(sn==60)paceBegin=MonoNowMs();
                         if(sn==156 && paceBegin>0) {
                             paceMs=(MonoNowMs()-paceBegin)/96.;
-                            if(paceMs>14.5)growthCurve=60;
+                            if(!paceBySpan) {
+                                if(paceMs>14.5)growthCurve=60;
+                            } else if(frameMs>0) {
+                                // Credit only extra time above a 10 s capture,
+                                // spread over the full 600-step budget. A slow
+                                // take can afford more early geometry.
+                                const double credit=std::max(0.,frameMs-10000./39.)*(40-n)/pairSteps;
+                                const double pressure=std::clamp((paceMs-credit-14.)/.5,0.,1.);
+                                growthCurve=curve+int(std::lround((60-curve)*pressure));
+                            }
                         }
                     }
                     if(curve && d) {
@@ -3918,7 +3941,8 @@ void Execute(void *,void *ptr) {
                <<R"(,"previewGrouped":)"<<previewGrouped<<R"(,"postGrouped":)"<<postGrouped
                <<R"(,"previewPeakMs":)"<<previewPeakMs
                <<R"(,"peakChunkMs":)"<<peakChunk<<R"(,"earlyTicks":[)"<<earlyTimes.str()<<']';
-    if(paceGrowth)r<<R"(,"paceMs":)"<<std::setprecision(10)<<paceMs<<std::setprecision(6)
+    if(paceGrowth)r<<R"(,"paceMs":)"<<std::setprecision(10)<<paceMs
+                    <<R"(,"captureIntervalMs":)"<<frameMs<<std::setprecision(6)
                     <<R"(,"growthCurve":)"<<growthCurve;
     backwardStats.Write(r);
     replayLog.Write(r);
