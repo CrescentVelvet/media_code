@@ -381,11 +381,14 @@ public:
         resident_count_=uint32_t(in.size());
         return true;
     }
+    // The dispatcher must finish every chunk before the Vulkan flush.
+    using BankDispatch=void (*)(int,const std::function<void(int,int)>&);
     // Unlike UploadState, retain the SH2/3 parameters and moment planes.
-    bool RestoreGeometry(const std::vector<IgsGaussGpu>& state,const std::vector<uint32_t>& replaced) {
+    bool RestoreGeometry(const std::vector<IgsGaussGpu>& state,const std::vector<uint32_t>& replaced,
+                         BankDispatch dispatch=nullptr) {
         if(!ready_ || !bank_ || resident_count_ || state.empty() || state.size()>capacity_)return false;
         CopyBank<true>(static_cast<unsigned char*>(bufs_[B_GAUSS].mapped),
-                       reinterpret_cast<const unsigned char*>(state.data()),state.size());
+                       reinterpret_cast<const unsigned char*>(state.data()),state.size(),dispatch);
         // Only new rows need zero SH2/3 parameters and Adam moments.
         auto* bank=static_cast<IgsFloat4*>(bufs_[B_GAUSS].mapped);
         for(uint32_t plane=0;plane<3u*SHPlanes(higher_);++plane)
@@ -394,12 +397,13 @@ public:
         resident_count_=uint32_t(state.size());
         return true;
     }
-    bool ReadState(std::vector<IgsGaussGpu>& out, std::string& err, bool keep=false) {
+    bool ReadState(std::vector<IgsGaussGpu>& out, std::string& err, bool keep=false,
+                   BankDispatch dispatch=nullptr) {
         if (!ready_ || !resident_count_ || !InvalidateWhole(bufs_[B_GAUSS])) {
             err="No readable resident state"; return false;
         }
         out.resize(resident_count_);
-        DownloadGauss(out);
+        DownloadGauss(out,dispatch);
         if(!keep) resident_count_=0;
         return true;
     }
@@ -1445,7 +1449,18 @@ private:
     // to the CPU during resident training. The last bank may be partial.
     static_assert(kTrainMaxGauss%32u==0u && sizeof(IgsGaussGpu)==22u*16u,"bank layout");
     template<bool upload>
-    void CopyBank(unsigned char* dst,const unsigned char* src,size_t n) const {
+    void CopyBank(unsigned char* dst,const unsigned char* src,size_t n,BankDispatch dispatch=nullptr) const {
+        // Start on a full 32-row block. Only the last worker may see a
+        // partial block. Both layouts occupy 352 bytes per complete row.
+        constexpr size_t chunk=1024;
+        static_assert(chunk%32==0);
+        if(dispatch && bank_ && n>chunk) {
+            dispatch(int((n+chunk-1)/chunk),[&](int i,int) {
+                size_t begin=size_t(i)*chunk,offset=begin*sizeof(IgsGaussGpu);
+                CopyBank<upload>(dst+offset,src+offset,std::min(chunk,n-begin));
+            });
+            return;
+        }
         if (!bank_) { std::memcpy(dst,src,n*sizeof(IgsGaussGpu)); return; }
         for(size_t block=0;block<n;block+=32) {
             size_t count=std::min<size_t>(32,n-block);
@@ -1467,9 +1482,9 @@ private:
             std::memset(static_cast<uint8_t*>(bufs_[B_GAUSS].mapped)+offset,0,in.size()*16);
         }
     }
-    void DownloadGauss(std::vector<IgsGaussGpu>& out) {
+    void DownloadGauss(std::vector<IgsGaussGpu>& out,BankDispatch dispatch=nullptr) {
         CopyBank<false>(reinterpret_cast<unsigned char*>(out.data()),
-                        static_cast<const unsigned char*>(bufs_[B_GAUSS].mapped),out.size());
+                        static_cast<const unsigned char*>(bufs_[B_GAUSS].mapped),out.size(),dispatch);
     }
     uint32_t ViewMseOffset() const {return 9u*PixelCapacity();}
     static constexpr uint32_t kMaxJobs = (kTrainMaxEntries+63u)/64u+kTrainMaxTiles;

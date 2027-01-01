@@ -79,7 +79,7 @@ static LiveBatch BuildLive(Input next,std::vector<std::string> previous,bool inj
 // of a moving camera. Splat order and the higher-order SH planes stay fixed.
 static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& old,
                        const std::vector<View>& now,IgsVkTrainer& gpu,std::ostringstream& report,
-                       LiveBatch& batch,bool inject,bool retain) {
+                       LiveBatch& batch,bool inject,bool retain,bool parallelCopy=false) {
     if(a.rawPaths.size()!=old.size() || b.rawPaths.size()!=now.size())return false;
     struct Match {int src,dst;};
     std::vector<Match> matches;
@@ -126,7 +126,9 @@ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& ol
     }
     std::vector<IgsGaussGpu> states;
     std::string err;
-    if(!gpu.ReadState(states,err))return false;
+    IgsVkTrainer::BankDispatch dispatch=nullptr;
+    if(parallelCopy)dispatch=[](int n,const std::function<void(int,int)>& fn){ TrainFor(n,fn); };
+    if(!gpu.ReadState(states,err,false,dispatch))return false;
     TrainFor(int(states.size()),[&](int i,int){
         auto& g=states[i];
         auto transform=[&](float* arr,float f,V offset){
@@ -188,5 +190,5 @@ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& ol
         }
         report<<R"(,"injected":)"<<replaced.size();
     }
-    return gpu.RestoreGeometry(states,replaced);
+    return gpu.RestoreGeometry(states,replaced,dispatch);
 }
