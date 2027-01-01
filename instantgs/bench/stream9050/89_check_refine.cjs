@@ -55,7 +55,11 @@ async function run(scenario) {
   for (const tag of ['_SH3', '_GPU80', '_DUO', '_GPUD', '_REBASE', '_INJECT', '_NOVEL', '_RETAIN']) assert.ok(quick.includes(tag))
   const original = new CaptureTraining(store, clip).schedule
   assert.ok(!original.includes('_RETAIN'))
-  assert.ok(quick.includes('_RETAIN_LAYERS_SYNCPOSE_SHIELD18_XFER02_FASTKEEP_ENDHD02_SEPARATE15_QUICKLIVE'))
+  assert.ok(quick.includes('_RETAIN_LAYERS_SYNCPOSE_SHIELD18_XFER02_FASTKEEP_ENDHD02_SEPARATE15_POSEMEM_METAMEM_FENCE02_PLYONCE_QUICKLIVE'))
+  for (const tag of ['_POSEMEM','_METAMEM','_FENCE','_PLYONCE','_FIRSTVIEW','_VIEWPACK']) {
+    assert.ok(!original.includes(tag))
+  }
+  assert.ok(!quick.includes('_FIRSTVIEW') && !quick.includes('_VIEWPACK'))
   assert.ok(!original.includes('_SYNCPOSE') && !original.includes('_SHIELD'))
   assert.ok(!quick.includes('_PBANK') && !original.includes('_LAYERS') && !original.includes('_FARB'))
   assert.ok(original.startsWith('QP600_') && original.endsWith('_DEBT14_COVER17'))
