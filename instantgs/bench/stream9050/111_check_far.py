@@ -15,6 +15,8 @@ PROBE = r"""
 constexpr int W=336, Band=14;
 TYPES
 struct Row {
+    uint32_t flags[4]={8};
+    float colorAlpha[4]={.5f,.5f,.5f,.4f};
     float pSigma[4]={0,0,2,.1f},axes[2]={.2f,.3f},m[3]={},intervalGrad[3]={},v[3]={};
 };
 TAIL
@@ -50,6 +52,12 @@ int main() {
     assert(std::abs(g.axes[0]/z-.2f/80)<1.e-6f);
     assert(rows[1].pSigma[2]==-1 && rows[2].pSigma[2]==80);
     assert(rows.back().pSigma[2]==2);
+    rows[3].flags[0]=1;
+    rows[4].colorAlpha[3]=.05f;
+    LimitFarTail(rows,views,0,report,30);
+    assert(rows[0].pSigma[2]==z && rows[0].colorAlpha[3]>.4f);
+    assert(rows[3].colorAlpha[3]==.4f && rows[4].colorAlpha[3]==.05f);
+    assert(rows.back().colorAlpha[3]==.4f);
     std::puts("Depth distribution gate, projected size, direction, inverse-depth bound and exclusions passed");
 }
 """

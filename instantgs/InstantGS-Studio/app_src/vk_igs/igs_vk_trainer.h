@@ -53,7 +53,7 @@ struct alignas(16) IgsGaussGpu {
 static_assert(sizeof(IgsGaussGpu) == 352, "IgsGaussGpu layout");
 
 // A 32-row bank stores each 16-byte field as a separate plane. Scoring
-// needs color/visibility but must never copy them back for surviving rows.
+// reads visibility and can update the opacity lane on the final handoff.
 // The first three v moments straddle the m[16..17]/v[0..1] boundary.
 struct alignas(16) IgsRebaseRow {
     float pSigma[4],colorAlpha[4],intervalGrad[4];
@@ -62,12 +62,12 @@ struct alignas(16) IgsRebaseRow {
 
     static constexpr uint32_t fields[]={0,1,6,7,8,12,13,18,19};
     template<bool store>
-    static void Copy(unsigned char* bank,void* rows,size_t n) {
+    static void Copy(unsigned char* bank,void* rows,size_t n,bool opacity=false) {
         auto* cpu=static_cast<unsigned char*>(rows);
         for(size_t base=0;base<n;base+=32) {
             const size_t count=std::min<size_t>(32,n-base);
             for(size_t k=0;k<9;++k) {
-                if(store && (k==1 || k==3))continue;
+                if(store && (k==3 || (!opacity && k==1)))continue;
                 auto* plane=bank+16*(base*22+fields[k]*32);
                 for(size_t j=0;j<count;++j) {
                     auto* field=cpu+sizeof(IgsRebaseRow)*(base+j)+16*k;
@@ -429,11 +429,11 @@ public:
         return true;
     }
     bool WriteRebase(std::vector<IgsRebaseRow>& rows,const std::vector<uint32_t>& replaced,
-                     const std::vector<IgsGaussGpu>& born) {
+                     const std::vector<IgsGaussGpu>& born,bool opacity) {
         if(!ready_ || !bank_ || resident_count_ || rows.empty() || rows.size()>capacity_ ||
            replaced.size()!=born.size())return false;
         auto* bank=static_cast<unsigned char*>(bufs_[B_GAUSS].mapped);
-        IgsRebaseRow::Copy<true>(bank,rows.data(),rows.size());
+        IgsRebaseRow::Copy<true>(bank,rows.data(),rows.size(),opacity);
         for(size_t i=0;i<replaced.size();++i) {
             if(replaced[i]>=rows.size())return false;
             IgsRebaseRow::Insert(bank,replaced[i],born[i]);

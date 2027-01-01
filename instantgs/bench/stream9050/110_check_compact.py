@@ -17,7 +17,7 @@ LAYOUT
 
 int main() {
     constexpr size_t map[]={0,1,6,7,8,12,13,18,19};
-    for(size_t n:{1,31,32,33,1023,1024,1025,46504,59435,64000}) {
+    for(bool opacity:{true,false})for(size_t n:{1,31,32,33,1023,1024,1025,46504,59435,64000}) {
         const size_t padded=(n+31)/32*32+32;
         std::vector<unsigned char> gpu(padded*352,0x55);
         std::vector<IgsGaussGpu> full(n);
@@ -34,9 +34,9 @@ int main() {
             auto* dst=raw(compact[i])+16*k;
             assert(!std::memcmp(dst,raw(full[i])+16*map[k],16));
             for(int j=0;j<16;++j)dst[j]^=0xa9;
-            if(k!=1 && k!=3)std::memcpy(&expected[at(i,map[k])],dst,16);
+            if((opacity || k!=1) && k!=3)std::memcpy(&expected[at(i,map[k])],dst,16);
         }
-        IgsRebaseRow::Copy<true>(gpu.data(),compact.data(),n);
+        IgsRebaseRow::Copy<true>(gpu.data(),compact.data(),n,opacity);
         assert(gpu==expected);
         for(size_t i=0;i<n;++i)if(i%7==0 || i==n-1){
             auto& src=full[n-1-i];
