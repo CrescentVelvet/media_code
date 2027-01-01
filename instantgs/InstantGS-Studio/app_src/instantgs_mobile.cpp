@@ -3085,6 +3085,16 @@ void Execute(void *,void *ptr) {
         cursor=available.size();
     };
     if(online)resetPairs();
+    // A newly fitted prefix can arrive just before a split. Give the
+    // old rows the rest of that interval, then inject into the new one.
+    // Never hold the final pose or wait for an unpublished camera.
+    const bool guardSplit=goal && cover && pairSteps==600 && quarterSteps==300 &&
+        densifyInterval==24 && j.name.find("_SPLITGAP")!=std::string::npos;
+    auto poseBarrier=[&](int at) {
+        if(!guardSplit || n!=24 || at<quarterSteps || at>=densifyEnd)return at;
+        int next=at+(densifyInterval-(at-densifyStart)%densifyInterval)%densifyInterval;
+        return next-at<=8 && next<=densifyEnd ? next : at;
+    };
     const int shield=quickLive?knob("_SHIELD",50):0;
     LiveFaceGuard faceGuard;
     const int bankMode=(quickLive || (goal && cover))?knob("_XFER",2):0;
@@ -3175,7 +3185,8 @@ void Execute(void *,void *ptr) {
                                         quickLive && j.name.find("_NOVEL")!=std::string::npos,guardHorizon);
                 }
             }
-            if(building.valid() && (!locked || step>=QuickPosePlan::limit(n)) && (step>=lowSteps ||
+            if(building.valid() && (!locked || step>=QuickPosePlan::limit(n)) &&
+               (finalQueued || step>=poseBarrier(step)) && (step>=lowSteps ||
                 building.wait_for(std::chrono::seconds(0))!=std::future_status::timeout)) {
                 const double change=MonoNowMs();
                 auto batch=building.get();
