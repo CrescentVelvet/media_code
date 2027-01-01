@@ -14,7 +14,7 @@ def main():
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-int cap(int growthCurve,int midCurve,int n,int sn,int liveNow) {
+int cap(int growthCurve,int midCurve,int n,int sn,int liveNow,bool splitSafe=false,int shiftedSplit=0) {
     constexpr int splitEvents=17,densifyStart=60,densifyInterval=24,curve=26,initialGaussians=44000;
     struct {int liveLimit=120000;} model;
     struct {uint32_t capacity=0;} cfg;
@@ -33,6 +33,9 @@ int main() {
                 if(k==16)assert(next==cap(growth,target,32,434,old));
                 if(k==12)assert(next==cap(growth,target,32,332,old));
                 assert(cap(growth,target,24,sn,old)==cap(growth,0,24,sn,old));
+                assert(cap(growth,target,32,sn,old,true,324)==cap(growth,0,32,sn,old));
+                assert(cap(growth,target,32,sn,old,true,0)==next);
+                assert(cap(growth,target,32,sn,old,false,324)==next);
                 old=next;
             }
             assert(old==120000);

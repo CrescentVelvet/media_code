@@ -3168,6 +3168,9 @@ void Execute(void *,void *ptr) {
         curve==26 && densifyStart==60 && densifyInterval==24 && densifyEnd==450
         ? knob("_MIDCV",60) : 0;
     if(midCurve<0 || (midCurve && midCurve<26))return fail("Invalid mid-stage curve");
+    // A shifted split has just introduced a fresh batch of Gaussians.
+    // Avoid a second population change while they are still settling.
+    const bool splitSafe=midCurve && j.name.find("_SPLITSAFE")!=std::string::npos;
     int growthCurve=curve;
     bool finalQueued=false;
     int previewGrouped=0,postGrouped=0;
@@ -3574,7 +3577,7 @@ void Execute(void *,void *ptr) {
                         // pad the model or to split an unobserved parent.
                         int k=1+(sn-densifyStart)/densifyInterval;
                         float u=std::pow(float(k)/splitEvents,growthCurve*.1f);
-                        if(midCurve && k>=13 && k<splitEvents && n>=32) {
+                        if(midCurve && !(splitSafe && shiftedSplit) && k>=13 && k<splitEvents && n>=32) {
                             const float target=std::pow(float(k)/splitEvents,midCurve*.1f);
                             u+=(target-u)*std::min(1.f,(k-12)/3.f);
                         }
