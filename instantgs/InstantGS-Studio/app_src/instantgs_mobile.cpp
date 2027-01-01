@@ -3650,7 +3650,8 @@ void Execute(void *,void *ptr) {
             auto& data=*static_cast<Rows*>(ctx);
             return data.source->fillHigher(out,data.cursor);
         };
-        if(!WriteGaussianPly(ply,splats,&meta.plyBytes,err,&rows,append))return fail(err);
+        const bool handoff=j.name.find("_FIRSTVIEW")!=std::string::npos;
+        if(!WriteGaussianPly(ply,splats,&meta.plyBytes,err,&rows,append,handoff))return fail(err);
     } else {
         if (!WriteGaussianPly(ply,splats,&meta.plyBytes,err)) return fail(err);
         if (model.degree>1 && !model.writeHigher(ply,splats.size())) return fail("SH export failed");

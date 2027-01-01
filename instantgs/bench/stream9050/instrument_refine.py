@@ -27,6 +27,17 @@ def edit(file, *changes):
     file.write_text(source, encoding="utf8", newline="\n")
 
 
+# Record the actual first-view source independently of the recipe.
+if "ConsumeStudioView(" in renderer.read_text(encoding="utf8"):
+    edit(dest / ets / "services/StudioStore.ets",
+         ("  loadMs: number = 0", "  directView: boolean = false\n  loadMs: number = 0"))
+    edit(dest / ets / "services/StudioEngine.ets",
+         ("export interface ViewReply extends Reply {",
+          "export interface ViewReply extends Reply {\n  directView?: boolean"))
+    edit(dest / ets / "pages/Index.ets",
+         ("      this.loadTimeMs = result.loadMs || Date.now() - start",
+          "      this.scene.directView = result.directView ?? false\n      this.loadTimeMs = result.loadMs || Date.now() - start"))
+
 edit(renderer,
      ("    std::string studioSceneDir;", """    std::atomic<int> probe{0}, swaps{0}, slow50{0}, slow67{0}, slow100{0};
     std::string studioSceneDir;"""),

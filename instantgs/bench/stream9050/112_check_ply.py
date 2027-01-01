@@ -53,6 +53,20 @@ int main() {
         assert(sa==sb && sa>n*248 && bytes("old.ply")==bytes("new.ply"));
         assert(!WriteGaussianPly("bad.ply",splats,&sb,err,&m,append));
         m.cursor=0;
+        assert(WriteGaussianPly("handoff.ply",splats,&sb,err,&m,append,true));
+        std::vector<GaussianSplat> disk,ram;
+        std::vector<uint16_t> diskSh,ramSh;
+        assert(LoadGaussianPly("handoff.ply",disk,0,err,&diskSh));
+        assert(!ConsumeStudioView("old.ply",ram,ramSh));
+        assert(ConsumeStudioView("handoff.ply",ram,ramSh));
+        assert(disk.size()==n && ram.size()==n && ramSh.size()==n*48 && ramSh==diskSh);
+        assert(!std::memcmp(ram.data(),disk.data(),n*sizeof(GaussianSplat)));
+        assert(!ConsumeStudioView("handoff.ply",ram,ramSh));
+        m.cursor=0;
+        assert(WriteGaussianPly("replaced.ply",splats,&sb,err,&m,append,true));
+        std::ofstream("replaced.ply",std::ios::app) << "!";
+        assert(!ConsumeStudioView("replaced.ply",ram,ramSh));
+        m.cursor=0;
         m.extra.back().coeff[11].y=std::nanf("");
         assert(!WriteGaussianPly("bad.ply",splats,&sb,err,&m,append));
     }
@@ -71,4 +85,4 @@ if __name__ == "__main__":
                         "-o", str(binary)], input=CODE.replace("METHODS",trainer[start:end]),
                        text=True, check=True)
         subprocess.run([binary], check=True, cwd=tmp)
-    print("SH3 PLY matches for 1, 8191, 8192, 8193 and 64000 rows. Invalid rows rejected.")
+    print("SH3 PLY matches for 1, 8191, 8192, 8193 and 64000 rows. First-view data matches disk. Invalid, stale and repeated requests rejected.")

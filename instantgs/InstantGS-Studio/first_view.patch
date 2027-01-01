@@ -1,0 +1,247 @@
+--- a/entry/src/main/cpp/gs_ply.cpp
++++ b/entry/src/main/cpp/gs_ply.cpp
+@@ -7,6 +7,8 @@
+ #include <cstring>
+ #include <limits>
+ #include <numeric>
++#include <mutex>
++#include <sys/stat.h>
+ #include <sstream>
+ #include <unordered_map>
+ 
+@@ -407,10 +409,96 @@
+     return out;
+ }
+ 
++namespace {
++struct FirstStudioView {
++    std::string path;
++    struct stat stamp{};
++    std::vector<GaussianSplat> splats;
++    std::vector<uint16_t> sh;
++};
++std::mutex firstViewMutex;
++FirstStudioView firstView;
++
++// Use exactly the file reader's normalization, finite-row filter and SH order.
++inline void DecodeStudioRow(const float *v,std::vector<GaussianSplat>& outSplats,
++                            std::vector<uint16_t>* studioSh) {
++    GaussianSplat g;
++    g.x = v[0];
++    g.y = v[1];
++    g.z = v[2];
++    g.f_dc[0] = v[6];
++    g.f_dc[1] = v[7];
++    g.f_dc[2] = v[8];
++    g.f_rest[0] = v[9];
++    g.f_rest[1] = v[10];
++    g.f_rest[2] = v[11];
++    g.f_rest[3] = v[24];
++    g.f_rest[4] = v[25];
++    g.f_rest[5] = v[26];
++    g.f_rest[6] = v[39];
++    g.f_rest[7] = v[40];
++    g.f_rest[8] = v[41];
++    g.opacity_logit = v[54];
++    g.log_scale[0] = v[55];
++    g.log_scale[1] = v[56];
++    g.log_scale[2] = v[57];
++    g.rot[0] = v[58];
++    g.rot[1] = v[59];
++    g.rot[2] = v[60];
++    g.rot[3] = v[61];
++    float n = std::sqrt(g.rot[0] * g.rot[0] + g.rot[1] * g.rot[1] +
++                        g.rot[2] * g.rot[2] + g.rot[3] * g.rot[3]);
++    if (std::isfinite(n) && n > 1e-12f) {
++        float inv = 1.0f / n;
++        for (int k = 0; k < 4; ++k) g.rot[k] *= inv;
++    } else {
++        g.rot[0] = 1.0f; g.rot[1] = g.rot[2] = g.rot[3] = 0.0f;
++    }
++    if (SplatIsFinite(g)) {
++        outSplats.push_back(g);
++        if (studioSh) {
++            // Store next to the matching finite row. Do not index
++            // this vector by the original, unfiltered PLY index.
++            __fp16 packed[48];
++            for (int c = 0; c < 3; ++c) {
++                packed[c * 16] = static_cast<__fp16>(v[6+c]);
++                for (int k = 0; k < 15; ++k) {
++                    float f = v[9 + 15*c + k];
++                    packed[c*16 + 1+k] = static_cast<__fp16>(
++                        std::isfinite(f) ? std::clamp(f, -65504.f, 65504.f) : 0.f);
++                }
++            }
++            size_t off = studioSh->size();
++            studioSh->resize(off + 48u);
++            std::memcpy(studioSh->data() + off, packed, sizeof(packed));
++        }
++    }
++}
++} // namespace
++
++bool ConsumeStudioView(const std::string& path, std::vector<GaussianSplat>& splats,
++                       std::vector<uint16_t>& sh) {
++    FirstStudioView ready;
++    {
++        std::lock_guard<std::mutex> guard(firstViewMutex);
++        if(firstView.path.empty() || firstView.path!=path)return false;
++        ready=std::move(firstView);
++        firstView={};
++    }
++    struct stat now{};
++    const auto& old=ready.stamp;
++    if(::stat(path.c_str(),&now) || now.st_dev!=old.st_dev || now.st_ino!=old.st_ino ||
++       now.st_size!=old.st_size || now.st_mtim.tv_sec!=old.st_mtim.tv_sec ||
++       now.st_mtim.tv_nsec!=old.st_mtim.tv_nsec)return false;
++    splats.swap(ready.splats);
++    sh.swap(ready.sh);
++    return true;
++}
++
+ bool WriteGaussianPly(const std::string &path,
+                       const std::vector<GaussianSplat> &splats,
+                       uint64_t *outBytes,
+-                      std::string &err, void *context, bool (*higher)(void *,float *)) {
++                      std::string &err, void *context, bool (*higher)(void *,float *), bool publish) {
+     FILE *fp = std::fopen(path.c_str(), "wb");
+     if (!fp) {
+         err = "Failed to open PLY for write: " + path;
+@@ -451,6 +539,12 @@
+     }
+ 
+     constexpr size_t kChunk = 8192;
++    FirstStudioView next;
++    publish=publish && higher && !splats.empty() && splats.size()<=64000;
++    if (publish) {
++        next.splats.reserve(splats.size());
++        next.sh.reserve(splats.size()*48u);
++    }
+     std::vector<VertexRow62> batch(std::min(kChunk, std::max<size_t>(1, splats.size())), VertexRow62{});
+     size_t idx = 0;
+     bool writeOk = true;
+@@ -488,6 +582,7 @@
+                 err = "Invalid SH export row";
+                 return false;
+             }
++            if(publish) DecodeStudioRow(d,next.splats,&next.sh);
+         }
+         if (std::fwrite(batch.data(), sizeof(VertexRow62), cnt, fp) != cnt) {
+             writeOk = false;
+@@ -504,6 +599,14 @@
+     if (std::fclose(fp) != 0) {
+         err = "Failed flushing/closing PLY file";
+         return false;
++    }
++    // Never publish partial data or bypass durable export. Keep one slot
++    // only, consumed once by the viewer for the exact file just written.
++    if (publish && next.splats.size()==splats.size() && !::stat(path.c_str(),&next.stamp) &&
++        uint64_t(next.stamp.st_size)==hdrStr.size()+sizeof(VertexRow62)*splats.size()) {
++        next.path=path;
++        std::lock_guard<std::mutex> guard(firstViewMutex);
++        firstView=std::move(next);
+     }
+     if (outBytes) {
+         *outBytes = static_cast<uint64_t>(hdrStr.size()) +
+@@ -689,58 +792,7 @@
+                 if (i + 8 < rd) {
+                     __builtin_prefetch(&batch[i + 8], 0, 0);
+                 }
+-                const float *v = batch[i].v;
+-                GaussianSplat g;
+-                g.x = v[0];
+-                g.y = v[1];
+-                g.z = v[2];
+-                g.f_dc[0] = v[6];
+-                g.f_dc[1] = v[7];
+-                g.f_dc[2] = v[8];
+-                g.f_rest[0] = v[9];
+-                g.f_rest[1] = v[10];
+-                g.f_rest[2] = v[11];
+-                g.f_rest[3] = v[24];
+-                g.f_rest[4] = v[25];
+-                g.f_rest[5] = v[26];
+-                g.f_rest[6] = v[39];
+-                g.f_rest[7] = v[40];
+-                g.f_rest[8] = v[41];
+-                g.opacity_logit = v[54];
+-                g.log_scale[0] = v[55];
+-                g.log_scale[1] = v[56];
+-                g.log_scale[2] = v[57];
+-                g.rot[0] = v[58];
+-                g.rot[1] = v[59];
+-                g.rot[2] = v[60];
+-                g.rot[3] = v[61];
+-                float n = std::sqrt(g.rot[0] * g.rot[0] + g.rot[1] * g.rot[1] +
+-                                    g.rot[2] * g.rot[2] + g.rot[3] * g.rot[3]);
+-                if (std::isfinite(n) && n > 1e-12f) {
+-                    float inv = 1.0f / n;
+-                    for (int k = 0; k < 4; ++k) g.rot[k] *= inv;
+-                } else {
+-                    g.rot[0] = 1.0f; g.rot[1] = g.rot[2] = g.rot[3] = 0.0f;
+-                }
+-                if (SplatIsFinite(g)) {
+-                    outSplats.push_back(g);
+-                    if (studioSh) {
+-                        // Store next to the matching finite row. Do not index
+-                        // this vector by the original, unfiltered PLY index.
+-                        __fp16 packed[48];
+-                        for (int c = 0; c < 3; ++c) {
+-                            packed[c * 16] = static_cast<__fp16>(v[6+c]);
+-                            for (int k = 0; k < 15; ++k) {
+-                                float f = v[9 + 15*c + k];
+-                                packed[c*16 + 1+k] = static_cast<__fp16>(
+-                                    std::isfinite(f) ? std::clamp(f, -65504.f, 65504.f) : 0.f);
+-                            }
+-                        }
+-                        size_t off = studioSh->size();
+-                        studioSh->resize(off + 48u);
+-                        std::memcpy(studioSh->data() + off, packed, sizeof(packed));
+-                    }
+-                }
++                DecodeStudioRow(batch[i].v,outSplats,studioSh);
+             }
+             if (rd < cnt) break;
+             rem -= rd;
+--- a/entry/src/main/cpp/gs_ply.h
++++ b/entry/src/main/cpp/gs_ply.h
+@@ -130,7 +130,10 @@
+                       const std::vector<GaussianSplat> &splats,
+                       uint64_t *outBytes,
+                       std::string &err, void *context = nullptr,
+-                      bool (*higher)(void *, float *) = nullptr);
++                      bool (*higher)(void *, float *) = nullptr, bool publish = false);
++
++bool ConsumeStudioView(const std::string& path, std::vector<GaussianSplat>& splats,
++                       std::vector<uint16_t>& sh);
+ 
+ bool LoadGaussianPly(const std::string &path,
+                      std::vector<GaussianSplat> &outSplats,
+--- a/entry/src/main/cpp/gs_renderer.cpp
++++ b/entry/src/main/cpp/gs_renderer.cpp
+@@ -8973,6 +8973,7 @@
+     std::vector<CameraPose> cams;
+     std::shared_ptr<SceneGpuData> scene;
+     Vec3 bMin{}, bMax{}, cent{};
++    bool directView = false;
+     bool cacheHit = (ctx->maxSplats <= 0) && TryLoadSceneGpuCache(ctx->plyPath, scene, bMin, bMax, cent);
+     if (cacheHit) {
+         LoadCamerasJson(ctx->camerasPath, cams);
+@@ -8980,7 +8981,8 @@
+         std::vector<GaussianSplat> splats;
+         std::string err;
+         std::vector<uint16_t> studioSh;
+-        if (!LoadGaussianPly(ctx->plyPath, splats, 0, err, &studioSh)) {
++        directView = ctx->maxSplats > 0 && ConsumeStudioView(ctx->plyPath,splats,studioSh);
++        if (!directView && !LoadGaussianPly(ctx->plyPath, splats, 0, err, &studioSh)) {
+             ctx->resultJson = "{\"ok\":false,\"error\":\"" + JsonEscape(err) + "\"}";
+             return;
+         }
+@@ -9088,6 +9090,7 @@
+        << "\"activeSplats\":" << activeN << ","
+        << "\"numCameras\":" << numCams << ","
+        << "\"loadMs\":" << loadMs << ","
++       << "\"directView\":" << (directView ? "true" : "false") << ","
+        << "\"geometry\":" << sceneId << ","
+        << "\"home\":" << home << ","
+        << "\"boundsMin\":[" << bMin.x << "," << bMin.y << "," << bMin.z << "],"
