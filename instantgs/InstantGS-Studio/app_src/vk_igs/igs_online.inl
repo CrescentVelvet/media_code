@@ -216,7 +216,7 @@ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& ol
                        const std::vector<View>& now,IgsVkTrainer& gpu,std::ostringstream& report,
                        LiveBatch& batch,bool inject,bool retain,bool parallelCopy,bool layers,
                        std::vector<Row>& states,LiveVotes* votes,int farShift,int backGain,int separate,
-                       const LiveFaceGuard& faceGuard,int shield) {
+                       bool protectObserved,const LiveFaceGuard& faceGuard,int shield) {
     constexpr bool compact=std::is_same_v<Row,IgsRebaseRow>;
     report<<R"(,"compact":)"<<int(compact);
     if(a.rawPaths.size()!=old.size() || b.rawPaths.size()!=now.size())return false;
@@ -319,6 +319,16 @@ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& ol
                 const double protectStart=MonoNowMs();
                 if(shield>0)faceGuard.apply(b,now,states,ranks,shield*.01f,report);
                 protectMs=MonoNowMs()-protectStart;
+            }
+            if(protectObserved && ranks.empty()) {
+                // Keep low-opacity surfaces with repeated support. Saturate
+                // the vote so the initial ten cameras cannot monopolise it.
+                ranks.resize(states.size());
+                TrainFor(int(states.size()),[&](int i,int) {
+                    const auto& g=states[i];
+                    const float support=std::min(1.f,float(g.flags[0])*(1.f/16.f));
+                    ranks[i]=g.colorAlpha[3]+.08f*support;
+                });
             }
             const double replaceStart=MonoNowMs();
             std::nth_element(ids.begin(),ids.begin()+count,ids.end(),[&](auto u,auto v) {
