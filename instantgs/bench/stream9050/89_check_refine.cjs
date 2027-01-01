@@ -62,7 +62,7 @@ async function run(scenario) {
   assert.ok(!quick.includes('_FIRSTVIEW') && !quick.includes('_VIEWPACK'))
   assert.ok(!original.includes('_SYNCPOSE') && !original.includes('_SHIELD'))
   assert.ok(!quick.includes('_PBANK') && !original.includes('_LAYERS') && !original.includes('_FARB'))
-  assert.ok(original.startsWith('QP600_') && original.endsWith('_DEBT14_COVER17_POSEMEM_METAMEM_BATCH02'))
+  assert.ok(original.startsWith('QP600_') && original.endsWith('_DEBT14_COVER17_POSEMEM_METAMEM_BATCH02_XFER02'))
   viewer = Object.assign(new Probe(), { store, page: 'viewer', viewReady: true, active: true, scene: {}, ticket: 1 })
   await viewer.refineModel(1, 'item')
   assert.equal(releases, 1)

@@ -3072,7 +3072,7 @@ void Execute(void *,void *ptr) {
     if(online)resetPairs();
     const int shield=quickLive?knob("_SHIELD",50):0;
     LiveFaceGuard faceGuard;
-    const int bankMode=quickLive?knob("_XFER",2):0;
+    const int bankMode=(quickLive || (goal && cover))?knob("_XFER",2):0;
     std::vector<IgsGaussGpu> liveState;
     std::vector<IgsRebaseRow> compactState;
     LiveVotes voteCache;

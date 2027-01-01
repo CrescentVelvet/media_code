@@ -17,7 +17,7 @@ LAYOUT
 
 int main() {
     constexpr size_t map[]={0,1,6,7,8,12,13,18,19};
-    for(bool opacity:{true,false})for(size_t n:{1,31,32,33,1023,1024,1025,46504,59435,64000}) {
+    for(bool opacity:{true,false})for(size_t n:{1,31,32,33,1023,1024,1025,46504,59435,64000,73167,101707,119999,120000}) {
         const size_t padded=(n+31)/32*32+32;
         std::vector<unsigned char> gpu(padded*352,0x55);
         std::vector<IgsGaussGpu> full(n);
@@ -45,7 +45,7 @@ int main() {
         }
         assert(gpu==expected);
     }
-    std::puts("Compact reads, selective stores, replacements and padding match for 1..64000 rows");
+    std::puts("Compact reads, selective stores, replacements and padding match for 1..120000 rows");
 }
 """
 
