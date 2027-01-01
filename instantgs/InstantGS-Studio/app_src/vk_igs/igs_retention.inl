@@ -133,11 +133,11 @@ static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
         ranks[i]=a+(bonus-.10f*penalty);
         // Two independent weak votes saturate the discount. Strong
         // matches in two other cameras override it.
-        ranks[i]-=.14f*std::min(1.f,.5f*weak)*(1.f-second);
+        ranks[i]-=.32f*std::min(1.f,.5f*weak)*(1.f-second);
         matched+=second>.25f;
         seen+=g.flags[0]>0;
     }
-    report<<R"(,"layerMode":)"<<(layers?16:0)<<R"(,"frontObs":)"<<front
+    report<<R"(,"layerMode":)"<<(layers?17:0)<<R"(,"frontObs":)"<<front
           <<R"(,"backObs":)"<<far<<R"(,"hiddenObs":)"<<hidden;
     report<<R"(,"match2":)"<<matched<<R"(,"seen":)"<<seen<<R"(,"retainMs":)"<<MonoNowMs()-tic;
     return ranks;
