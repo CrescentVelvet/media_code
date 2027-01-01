@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import math
 from pathlib import Path
@@ -39,6 +40,15 @@ def rng_digest(device):
     if device.type == "cuda":
         streams.append(torch.cuda.get_rng_state(device).cpu().numpy())
     return hashlib.sha256(pickle.dumps(streams, protocol=4)).hexdigest()
+
+
+def begin_probe(seed_probe, rank, device):
+    # First gsplat render lazily imports rich.style, which draws getrandbits(24)
+    # for its ID counter. Finish that one-time work before seeding either path.
+    if device.type == "cuda":
+        importlib.import_module("gsplat.cuda._backend")
+    seed_probe(201, rank)
+    return {"before": rng_digest(device)}
 
 
 def gradient_stats(online, replay, control):
@@ -198,8 +208,7 @@ def verify_201(train, src, dest, model, opt, ema, spec, dataset, cfg, cal, base,
     check_step(opt, 200, core.LR_PEAK_DEFAULT * core.lr_factor(200, 60000))
 
     def run(control):
-        train._seed_probe(201, rank)
-        trace = {"before": rng_digest(device)}
+        trace = begin_probe(train._seed_probe, rank, device)
         grads = {} if rank == 0 else None
         row = train.train_one_step(model, opt, ema, batch, 201, 60000, cal, cfg, world,
                                    capture_update=not control, probe_grads=grads,

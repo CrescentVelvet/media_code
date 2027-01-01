@@ -1916,9 +1916,8 @@ def run_train_loop(model, dataset: A4WindowDataset, cfg, manifest: dict, manifes
         probe_batch = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in probe_batch.items()}
         starts = _gather_obj(_continuation_start(model, opt, ema, probe_batch))
         grads = {} if rank == 0 else None
-        _seed_probe(201, rank)
         import a4_restart as restart
-        trace = {"before": restart.rng_digest(device)}
+        trace = restart.begin_probe(_seed_probe, rank, device)
         probe = train_one_step(model, opt, ema, probe_batch, 201, schedule_steps, calibration, cfg, world,
                                capture_update=True, probe_grads=grads, probe_trace=trace)
         trace["after"] = restart.rng_digest(device)

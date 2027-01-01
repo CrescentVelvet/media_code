@@ -1,7 +1,9 @@
 """Layered 201 admission: mutations of each independent line of evidence must fail."""
 from copy import deepcopy
 import math
+import random
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -32,6 +34,33 @@ def fixture():
 
 
 class Restart(unittest.TestCase):
+    def test_lazy_renderer_import_before_seed(self):
+        self.addCleanup(random.setstate, random.getstate())
+        device = torch.device("cuda")
+        loaded = False
+
+        def backend(name):
+            nonlocal loaded
+            self.assertEqual(name, "gsplat.cuda._backend")
+            if not loaded:
+                random.getrandbits(24)
+                loaded = True
+
+        def seed(step, rank):
+            random.seed(step * 1000 + rank)
+
+        with patch.object(torch.cuda, "get_rng_state", return_value=torch.zeros(16, dtype=torch.uint8)), \
+                patch.object(restart.importlib, "import_module", backend):
+            seed(201, 1)
+            expected = restart.rng_digest(device)
+            for _ in range(2):
+                trace = restart.begin_probe(seed, 1, device)
+                backend("gsplat.cuda._backend")  # first render
+                self.assertEqual(trace["before"], expected)
+                self.assertEqual(restart.rng_digest(device), expected)
+                random.getrandbits(24)
+                self.assertNotEqual(restart.rng_digest(device), expected)
+
     def test_bad_evidence(self):
         r, exp = fixture()
         restart.validate_report(r, exp, False)
@@ -63,6 +92,10 @@ class Restart(unittest.TestCase):
         del exp["traces"]
         r["legacy"] = True
         restart.validate_report(r, exp, True)
+        drift = deepcopy(r)
+        drift["control_traces"][1]["after"] = "9" * 64
+        with self.assertRaisesRegex(ValueError, "RNG/forward mismatch"):
+            restart.validate_report(drift, exp, True)
         with self.assertRaises(ValueError):
             restart.validate_report(r, exp, False)
         for pair in r["noise"]["pairs"].values():
