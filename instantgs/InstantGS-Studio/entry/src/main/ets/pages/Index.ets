@@ -55,6 +55,7 @@ struct Index {
   @State angularBudget: boolean = false
   @State trainDuringCapture: boolean = false
   @State quickLive: boolean = false
+  @State captureDetail: boolean = false
   @State viewMore: boolean = false
   @State refineNote: string = ''
   private live?: CaptureTraining
@@ -244,6 +245,7 @@ struct Index {
       this.tracking = false
       this.trainDuringCapture = false
       this.viewMore = false
+      this.captureDetail = false
       this.cameraLine = '正在打开相机…'
       this.leaving = false
       this.page = 'camera'
@@ -344,7 +346,7 @@ struct Index {
       const r = JSON.parse(native.arCaptureStartRecording(this.store.folder(id),
         this.trainDuringCapture ? 40 : frameLimit, this.trainDuringCapture ? 240 : 80, 'lanczos4', '', 'high', false)) as Reply
       check(r, '无法开始拍摄')
-      if (this.trainDuringCapture) { this.live = new CaptureTraining(this.store, task, this.quickLive, this.viewMore) }
+      if (this.trainDuringCapture) { this.live = new CaptureTraining(this.store, task, this.quickLive, this.viewMore, this.captureDetail) }
       this.record = true
       this.began = Date.now()
       native.warmBalanced(true)
@@ -1007,15 +1009,22 @@ struct Index {
       Progress({ value: this.frames, total: this.trainDuringCapture ? 40 : frameLimit, type: ProgressType.Linear })
         .color(this.usableFrames >= minFrames ? accent : warn).backgroundColor(border).width('100%')
       this.note()
-      Text(this.trainDuringCapture ? '约 10 秒拍满 40 帧，请匀速环绕。提前结束可手动重建。' : this.usableFrames < minFrames ? '请缓慢绕着主体移动，至少采集 12 帧有效位姿。' :
+      Text(this.trainDuringCapture ? (this.captureDetail ?
+        '高清 432² · 16 万点上限。约 10 秒拍满 40 帧，重建稍慢。' :
+        '约 10 秒拍满 40 帧，请匀速环绕。提前结束可手动重建。') : this.usableFrames < minFrames ? '请缓慢绕着主体移动，至少采集 12 帧有效位姿。' :
         '已采集 ' + this.usableFrames + ' 帧有效位姿。建议采集 40 到 90 帧。')
         .fontSize(14).fontColor(secondary).width('100%').lineHeight(22)
       Row({ space: 6 }) {
         if (this.trainDuringCapture) {
-          Button('快速 · 240 步').layoutWeight(1).height(36).fontSize(13)
-            .backgroundColor(this.quickLive ? '#207960' : '#303741').onClick(() => { this.quickLive = true })
-          Button('均衡 · 600 步').layoutWeight(1).height(36).fontSize(13)
-            .backgroundColor(this.quickLive ? '#303741' : '#207960').onClick(() => { this.quickLive = false })
+          Button('快速 240 步').layoutWeight(1).height(36).fontSize(12).padding({ left: 3, right: 3 })
+            .backgroundColor(this.quickLive ? '#207960' : '#303741')
+            .onClick(() => { this.quickLive = true; this.captureDetail = false })
+          Button('均衡 600 步').layoutWeight(1).height(36).fontSize(12).padding({ left: 3, right: 3 })
+            .backgroundColor(!this.quickLive && !this.captureDetail ? '#207960' : '#303741')
+            .onClick(() => { this.quickLive = false; this.captureDetail = false })
+          Button('均衡高清').id('balancedCaptureHD').layoutWeight(1).height(36).fontSize(12).padding({ left: 3, right: 3 })
+            .backgroundColor(this.captureDetail ? '#207960' : '#303741')
+            .onClick(() => { this.quickLive = false; this.captureDetail = true })
         } else {
           Column({ space: 2 }) {
             Text('边拍边算 · 试验').fontSize(15).fontWeight(FontWeight.Medium).fontColor(primary)

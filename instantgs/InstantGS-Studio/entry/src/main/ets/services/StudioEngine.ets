@@ -169,13 +169,15 @@ export class CaptureTraining {
   schedule: string = recipe(2, 0).replace('QP900', 'QP600').replace('_CV22', '_CV26') +
     '_ONLINE_REBASE_INJECT_VISIT25_ASYNCSEED_HEAD10_LAST40_CLEANBG_GPU80_DEBT14_COVER16_POSEMEM_METAMEM_BATCH02_XFER02_PACED_CADENCE_GATE09_TRCUT02'
 
-  constructor(store: StudioStore, item: StudioItem, quick: boolean = false, refine: boolean = false) {
+  constructor(store: StudioStore, item: StudioItem, quick: boolean = false, refine: boolean = false,
+    detail: boolean = false) {
     if (quick) {
       // Wait for 16 frames and skip the 24-frame replacement. Keep
       // the first geometry until the 32-frame solution is ready.
       this.schedule = recipe(2, 0).replace('QP900', 'QP240').replace('_GROW', '') +
         '_ONLINE_REBASE_INJECT_VISIT25_ASYNCSEED_HEAD16_LAST40_CLEANBG_GPU80_PLUS36_NOVEL_RETAIN_LAYERS_SYNCPOSE_SHIELD18_XFER02_FASTKEEP_ENDHD02_SEPARATE15_POSEMEM_METAMEM_FENCE02_PLYONCE_QUICKLIVE_RESV20'
     }
+    if (!quick && detail) { this.schedule += '_BIG16_HD432' }
     if (refine) { this.schedule += quick ? '_VIEWMORE' : '_VIEWMORE_IDLE240' }
     this.store = store
     this.work = store.folder(item.id)

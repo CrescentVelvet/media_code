@@ -71,6 +71,10 @@ async function run(scenario) {
   }
   const idle = new CaptureTraining(store, clip, false, true).schedule
   assert.equal(idle, original + '_VIEWMORE_IDLE240')
+  const high = new CaptureTraining(store, clip, false, false, true).schedule
+  assert.equal(high, original + '_BIG16_HD432')
+  assert.equal(new CaptureTraining(store, clip, false, true, true).schedule, high + '_VIEWMORE_IDLE240')
+  assert.equal(new CaptureTraining(store, clip, true, true, true).schedule, quick)
   const offline = context.exports.recipe(2, 0)
   assert.ok(offline.startsWith('QP900_') && offline.includes('_CV22_') && quick.includes('_CV22_'))
   for (const tag of ['_BATCH02','_PACED','_CADENCE','_Q60','_Q66','_Q70','_GATE','_TRCUT']) {
