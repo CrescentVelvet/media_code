@@ -94,7 +94,7 @@ struct IdleCoverage {
         bool ready=false;
     };
     std::array<Sample,8> samples{};
-    bool enabled=false;
+    bool enabled=false,steady=false;
 
     void observe(const IgsVkTrainer &gpu,unsigned view,bool second) {
         if(!enabled || view%5!=2 || view>=40)return;
@@ -134,7 +134,7 @@ struct IdleCoverage {
             // Small optical thickness gain. Approximate the corresponding
             // DC compensation, without feeding display changes into Adam.
             const float t=gap/thin;
-            const float boost=std::min(.15f,.055f+.32f*t);
+            const float boost=steady ? std::min(.23f,.105f+.4f*t) : std::min(.15f,.055f+.32f*t);
             g.alpha+=boost*g.alpha*(1.f-g.alpha);
             g.color=g.color*(1.f-.7f*boost*t);
         }
@@ -218,6 +218,9 @@ struct ViewerTraining {
         // Adam clock, halving the terminal rate over eight more sweeps.
         if(done>=80) d.decay=.30f-.15f*float(done+1-80)/160;
         if(adaptive && done>=80)d.rateOverride=progress.rates(d.viewA,d.viewB);
+        // Keep weak, already fitted background support from crossing the
+        // terminal cut on a few difficult training views (base rate 0.016).
+        if(cover.steady)d.rateOverride|=5u<<9;
         IgsVkTrainer::Timings tm;
         uint32_t overflow=0,count=0;
         std::vector<double> mse;

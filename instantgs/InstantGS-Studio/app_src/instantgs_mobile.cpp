@@ -3905,6 +3905,7 @@ void Execute(void *,void *ptr) {
         session->adaptive=session->endStep==240 && j.name.find("_IDLEADAPT")!=std::string::npos;
         if(session->endStep==240 && highSide==W && j.name.find("_IDLECOVER")!=std::string::npos) {
             session->cover.enabled=true;
+            session->cover.steady=j.name.find("_IDLEHOLD")!=std::string::npos;
             int cells=0;
             for(size_t i=0;i<session->cover.samples.size();++i) {
                 size_t id=5*i+2;
