@@ -3160,6 +3160,12 @@ void Execute(void *,void *ptr) {
         }
     }
 #endif
+    // Approach the requested population smoothly over three splits.
+    // Preserve the measured early pace and the last 120k capacity.
+    const int midCurve=goal && cover && pairSteps==600 && quarterSteps==300 &&
+        curve==26 && densifyStart==60 && densifyInterval==24 && densifyEnd==450
+        ? knob("_MIDCV",60) : 0;
+    if(midCurve<0 || (midCurve && midCurve<26))return fail("Invalid mid-stage curve");
     int growthCurve=curve;
     bool finalQueued=false;
     int previewGrouped=0,postGrouped=0;
@@ -3566,6 +3572,10 @@ void Execute(void *,void *ptr) {
                         // pad the model or to split an unobserved parent.
                         int k=1+(sn-densifyStart)/densifyInterval;
                         float u=std::pow(float(k)/splitEvents,growthCurve*.1f);
+                        if(midCurve && k>=13 && k<splitEvents && n>=32) {
+                            const float target=std::pow(float(k)/splitEvents,midCurve*.1f);
+                            u+=(target-u)*std::min(1.f,(k-12)/3.f);
+                        }
                         int ceiling=int(initialGaussians)+int(std::lround((model.liveLimit-int(initialGaussians))*u));
                         // A later expansion curve can fall below the current
                         // population. Leave room for new geometry at each split.

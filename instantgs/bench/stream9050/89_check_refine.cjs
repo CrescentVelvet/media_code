@@ -64,7 +64,7 @@ async function run(scenario) {
   assert.ok(!quick.includes('_FIRSTVIEW') && !quick.includes('_VIEWPACK'))
   assert.ok(!original.includes('_SYNCPOSE') && !original.includes('_SHIELD'))
   assert.ok(!quick.includes('_PBANK') && !original.includes('_LAYERS') && !original.includes('_FARB'))
-  assert.ok(original.startsWith('QP600_') && original.endsWith('_DEBT14_COVER16_POSEMEM_METAMEM_BATCH02_XFER02_PACED_CADENCE_GATE09_TRCUT02_LATESPLIT'))
+  assert.ok(original.startsWith('QP600_') && original.endsWith('_DEBT14_COVER16_POSEMEM_METAMEM_BATCH02_XFER02_PACED_CADENCE_GATE09_TRCUT02_LATESPLIT_MIDCV44'))
   assert.ok(original.includes('_CV26_') && !original.includes('_CV22_'))
   for (const tag of ['_GROW', '_SH3', '_GPU80', '_DUO', '_GPUD', '_REBASE', '_INJECT', '_HEAD10']) {
     assert.ok(original.includes(tag))
