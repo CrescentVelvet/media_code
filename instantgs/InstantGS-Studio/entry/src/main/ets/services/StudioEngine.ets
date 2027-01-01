@@ -162,11 +162,12 @@ export class CaptureTraining {
   // Start at 10 valid poses, prepare incoming views off the GPU thread,
   // then raise the under-visited share from 25% to 40% once all 40 arrive.
   // Top up projected totals below 14 (last 8 views) and 17 (last 16).
-  // Preserve the last two HD sweeps and the original visibility thresholds.
+  // Only cull faint contributions in HD steps 1-80. The last 40
+  // retain both original thresholds for the final sweeps and scoring.
   // The online schedule grows from 44k to 120k splats. Adjust the
   // curve once, at step 156, using capture cadence and measured step time.
   schedule: string = recipe(2, 0).replace('QP900', 'QP600').replace('_CV22', '_CV26') +
-    '_ONLINE_REBASE_INJECT_VISIT25_ASYNCSEED_HEAD10_LAST40_CLEANBG_GPU80_DEBT14_COVER17_POSEMEM_METAMEM_BATCH02_XFER02_PACED_CADENCE'
+    '_ONLINE_REBASE_INJECT_VISIT25_ASYNCSEED_HEAD10_LAST40_CLEANBG_GPU80_DEBT14_COVER17_POSEMEM_METAMEM_BATCH02_XFER02_PACED_CADENCE_GATE09_TRCUT02'
 
   constructor(store: StudioStore, item: StudioItem, quick: boolean = false, refine: boolean = false) {
     if (quick) {
