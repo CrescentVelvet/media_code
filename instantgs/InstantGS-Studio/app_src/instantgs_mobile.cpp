@@ -38,6 +38,7 @@
 #include <mutex>
 #include <numeric>
 #include <random>
+#include <iomanip>
 #include <sstream>
 #include <sys/stat.h>
 #include <vulkan/vulkan.h>
@@ -3102,6 +3103,12 @@ void Execute(void *,void *ptr) {
     // Balanced poses arrive asynchronously (10/12, 24, 32, 40).
     // Only the fixed 600-step plan may coalesce short submissions.
     const bool liveBatch=goal && cover && parallelBuild && j.name.find("_BATCH02")!=std::string::npos;
+    // Measure a fixed window after start-up, before the next pose
+    // publication. Keep the normal curve if that window was interrupted.
+    const bool paceGrowth=liveBatch && curve==26 && quarterSteps==300 &&
+        splitStart==10 && splitEnd==75 && freq==25 && j.name.find("_PACED")!=std::string::npos;
+    double paceBegin=0, paceMs=0;
+    int growthCurve=curve;
     bool finalQueued=false;
     int previewGrouped=0,postGrouped=0;
     double previewPeakMs=0;
@@ -3446,13 +3453,23 @@ void Execute(void *,void *ptr) {
                         cfg.rate=std::clamp(needed+.035f,.045f,.65f);
                         cfg.cap=24000u;
                     }
+                    if(paceGrowth && d && !finalized && n<=12 && !building.valid()) {
+                        if(sn==60)paceBegin=MonoNowMs();
+                        if(sn==156 && paceBegin>0) {
+                            paceMs=(MonoNowMs()-paceBegin)/96.;
+                            if(paceMs>14.5)growthCurve=60;
+                        }
+                    }
                     if(curve && d) {
                         // Use the actual post-prune count on device. The cap
                         // is an upper bound on live splats, never a request to
                         // pad the model or to split an unobserved parent.
                         int k=1+(sn-densifyStart)/densifyInterval;
-                        float u=std::pow(float(k)/splitEvents,curve*.1f);
+                        float u=std::pow(float(k)/splitEvents,growthCurve*.1f);
                         int ceiling=int(initialGaussians)+int(std::lround((model.liveLimit-int(initialGaussians))*u));
+                        // A later expansion curve can fall below the current
+                        // population. Leave room for new geometry at each split.
+                        if(growthCurve!=curve)ceiling=std::max(ceiling,liveNow+128);
                         cfg.capacity=uint32_t(std::clamp(ceiling,liveNow,model.liveLimit));
                         cfg.rate=.65f;
                         cfg.cap=36000u;
@@ -3901,6 +3918,8 @@ void Execute(void *,void *ptr) {
                <<R"(,"previewGrouped":)"<<previewGrouped<<R"(,"postGrouped":)"<<postGrouped
                <<R"(,"previewPeakMs":)"<<previewPeakMs
                <<R"(,"peakChunkMs":)"<<peakChunk<<R"(,"earlyTicks":[)"<<earlyTimes.str()<<']';
+    if(paceGrowth)r<<R"(,"paceMs":)"<<std::setprecision(10)<<paceMs<<std::setprecision(6)
+                    <<R"(,"growthCurve":)"<<growthCurve;
     backwardStats.Write(r);
     replayLog.Write(r);
     adamLog.Write(r);
