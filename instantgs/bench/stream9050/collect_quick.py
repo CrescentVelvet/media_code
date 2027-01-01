@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter
 import hashlib
+import re
 from pathlib import Path
 from statistics import mean
 
@@ -85,7 +86,10 @@ def read_trials(root, trials, recipe_for, partial=False, camera_check=None):
             assert t['liveLimit'] == (64000 if n == 240 else 120000)
             assert t['densifyEvents'] == (18 if n == 240 else 17) and t['pruneEvents'] == 4
             assert t['gpuEvents'] == len(t['vkGrowth']) == 26 and t['vkGrowth'][-1]['step'] == n
-            assert [(p['side'], p['steps']) for p in t['vkPhases']] == [(84,n//2),(168,3*n//10),(336,n//5)]
+            split_flag = re.search(r'_Q(60|66|70)(?:_|$)', flags) if n == 600 else None
+            first = 6 * int(split_flag[1]) if split_flag else n//2
+            assert [(p['side'], p['steps']) for p in t['vkPhases']] == [
+                (84,first),(168,4*n//5-first),(336,n//5)]
             assert len(c['writes']) == len(c['arrivals']) == 40
             early = t.get('earlyTicks') or []
             if '_ONLINE' in flags:

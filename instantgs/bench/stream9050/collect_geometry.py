@@ -33,7 +33,7 @@ def spec(tag, case):
     return 'Q240' + OPTIONS + TRIALS[tag] + '_DUMP_INPUT_CASE' + case
 
 
-def read_geometry(root, trials, recipe_for, *, defects=False, partial=False, camera_check=None):
+def read_geometry(root, trials, recipe_for, *, defects=False, partial=False, camera_check=None, steps=240):
     runs, views, motion, levels = quick.read_trials(root, trials, recipe_for, partial=partial,
                                                   camera_check=camera_check)
     fields = ('background', 'pixels', 'lowAlpha', 'spread', 'medianCV')
@@ -49,11 +49,11 @@ def read_geometry(root, trials, recipe_for, *, defects=False, partial=False, cam
             row.update(stepsAtUpdates=' '.join(str(u['at']) for u in updates),
                        injected=' '.join(str(u['injected']) for u in updates),
                        last8Visits=mean(train['visitCounts'][-8:]) if updates else '')
-            assert train['steps'] == 240
+            assert train['steps'] == steps and steps in (240, 600)
             if updates:
                 start = int(trials[row['run']].split('_HEAD')[1][:2])
                 assert updates[0]['from'] == start and updates[-1]['to'] == 40
-                assert updates[-1]['at'] <= 172
+                assert updates[-1]['at'] <= (172 if steps == 240 else 480)
                 assert all(x['to'] > x['from'] for x in updates)
             row['maxRms'] = max((x['rms'] for x in updates), default='')
         metrics = read((folder / f'step{step}' if step else folder) / 'geometry.json')

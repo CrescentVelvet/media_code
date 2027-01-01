@@ -45,7 +45,7 @@ def recipe(tag, case):
     return f'Q600{OPTIONS}{BASE}{FLAGS[tag]}_DUMP_INPUT_CASE{case}'
 
 
-def check_schedule(t, ref, flags):
+def check_schedule(t, ref, flags, *, quarter=300):
     for field, key in [('visibilityGate','GATE'), ('transGate','TRCUT'),
                        ('debtGoal','DEBT'), ('coverGoal','COVER')]:
         found = re.search('_'+key+r'(\d\d)', flags)
@@ -65,12 +65,12 @@ def check_schedule(t, ref, flags):
         a,b = pairs[2*k:2*k+2]
         n = next((e['from'] for e in t['stream'] if k<e['at']),40)
         assert 0<=a<n and 0<=b<n and a!=b
-        stage = 0 if k<300 else 1 if k<480 else 2
+        stage = 0 if k<quarter else 1 if k<480 else 2
         for i in (a,b):
             hist[stage][i] += 1
         changed = [(x,y) for x,y in zip(baseline[2*k:2*k+2],(a,b)) if x!=y]
         if changed:
-            assert max(start,300)<=k<560 and len(changed)==1
+            assert max(start,quarter)<=k<560 and len(changed)==1
             donor, receiver = changed[0]
             cut = 32 if stage==1 else 24
             assert donor < cut <= receiver
@@ -81,7 +81,7 @@ def check_schedule(t, ref, flags):
     # Recompute the deficits at each resolution boundary. A transfer
     # should never raise a receiver past its target or exhaust the donor.
     for begin, end, cut, reserve, target in [
-            (max(start,300),480,32,1,t.get('debtGoal',0)), (480,560,24,2,t.get('coverGoal',0))]:
+            (max(start,quarter),480,32,1,t.get('debtGoal',0)), (480,560,24,2,t.get('coverGoal',0))]:
         original = Counter(baseline[2*begin:2*end])
         assigned = Counter(pairs[2*begin:2*end])
         for i in range(40):
