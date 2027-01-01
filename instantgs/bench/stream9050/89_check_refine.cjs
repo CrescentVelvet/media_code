@@ -62,7 +62,17 @@ async function run(scenario) {
   assert.ok(!quick.includes('_FIRSTVIEW') && !quick.includes('_VIEWPACK'))
   assert.ok(!original.includes('_SYNCPOSE') && !original.includes('_SHIELD'))
   assert.ok(!quick.includes('_PBANK') && !original.includes('_LAYERS') && !original.includes('_FARB'))
-  assert.ok(original.startsWith('QP600_') && original.endsWith('_DEBT14_COVER17_POSEMEM_METAMEM_BATCH02_XFER02'))
+  assert.ok(original.startsWith('QP600_') && original.endsWith('_DEBT14_COVER17_POSEMEM_METAMEM_BATCH02_XFER02_PACED_CADENCE'))
+  assert.ok(original.includes('_CV26_') && !original.includes('_CV22_'))
+  for (const tag of ['_GROW', '_SH3', '_GPU80', '_DUO', '_GPUD', '_REBASE', '_INJECT', '_HEAD10']) {
+    assert.ok(original.includes(tag))
+  }
+  assert.equal(new CaptureTraining(store, clip, false, true).schedule, original + '_VIEWMORE')
+  const offline = context.exports.recipe(2, 0)
+  assert.ok(offline.startsWith('QP900_') && offline.includes('_CV22_') && quick.includes('_CV22_'))
+  for (const tag of ['_BATCH02','_PACED','_CADENCE','_Q60','_Q66','_Q70']) {
+    assert.ok(!quick.includes(tag) && !offline.includes(tag))
+  }
   viewer = Object.assign(new Probe(), { store, page: 'viewer', viewReady: true, active: true, scene: {}, ticket: 1 })
   await viewer.refineModel(1, 'item')
   assert.equal(releases, 1)
