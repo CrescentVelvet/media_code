@@ -1,16 +1,17 @@
 // Use an opacity-weighted harmonic depth to split each cell. A lone
 // low-opacity outlier should not split a continuous surface.
 struct LiveLayer {
-    float mass=0,depth=0;
+    float mass=0,depth=0,support=0;
 };
 struct LiveCell {
     float inv=0;
     LiveLayer front,back;
-    bool separated=false;
+    bool separated=false,occluded=false;
     LiveLayer& layer(float z,float mass) {return z*inv<mass?front:back;}
     void resolve() {
         separated=front.mass>=.65f && back.mass>=.40f &&
             back.depth*front.mass>1.28f*front.depth*back.mass;
+        occluded=separated && front.mass>=1.6f && front.support>=.65f;
     }
 };
 
@@ -26,7 +27,7 @@ static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
     const int n=int(states.size());
     if(common.size()<2 || !n)return {};
     const int samples=std::min(6,int(common.size()));
-    enum Plane:uint8_t { Shared, Front, Back };
+    enum Plane:uint8_t { Shared, Front, Back, Hidden };
     struct Evidence {float match=0,space=0,z=0,mismatch=0,width=0;uint16_t cell=0;Plane layer=Shared;};
     // Cell zero is reserved for invalid and off-screen projections.
     std::vector<Evidence> obs(n*samples);
@@ -61,6 +62,7 @@ static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
                 float a=states[i].colorAlpha[3];
                 layer.mass+=a;
                 layer.depth+=a*o.z;
+                layer.support+=a*o.match;
             }
             for(auto& c:cells)c.resolve();
         }
@@ -74,14 +76,24 @@ static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
             if(layers && cells[o.cell].separated) {
                 auto& c=cells[o.cell];
                 auto& layer=c.layer(o.z,total);
-                o.space=4.f/(4.f+layer.mass);
-                o.mismatch=layer.mass>2.f && o.z*layer.mass<.75f*layer.depth?1.f-o.match:0.f;
                 o.layer=(&layer==&c.front)?Front:Back;
+                float space=4.f/(4.f+layer.mass);
+                float mismatch=layer.mass>2.f && o.z*layer.mass<.75f*layer.depth?1.f-o.match:0.f;
+                if(o.layer==Back && c.occluded) {
+                    // A hidden projection cannot vote with the foreground's
+                    // color. Other unblocked cameras can still save the point.
+                    o.layer=Hidden;
+                    o.match=space=mismatch=0;
+                }
+                // Neighboring centers need not overlap at pixel scale. Keep
+                // some shared coverage even behind a likely occluder.
+                o.space+=.35f*(space-o.space);
+                o.mismatch=std::min(o.mismatch,mismatch);
             }
         }
     });
     std::vector<float> ranks(n);
-    int matched=0,seen=0,front=0,far=0;
+    int matched=0,seen=0,front=0,far=0,hidden=0;
     for(int i=0;i<n;++i) {
         const auto& g=states[i];
         float best=0,second=0,nearMismatch=0,broad=0;
@@ -90,6 +102,7 @@ static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
             if(!o.cell)continue;
             front+=o.layer==Front;
             far+=o.layer==Back;
+            hidden+=o.layer==Hidden;
             nearMismatch+=o.mismatch;
             broad=std::max(broad,o.width*o.space*(.7f+.3f*o.match));
             if(o.match>best){second=best;best=o.match;}
@@ -107,7 +120,8 @@ static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
         matched+=second>.25f;
         seen+=g.flags[0]>0;
     }
-    report<<R"(,"layerMode":)"<<int(layers)<<R"(,"frontObs":)"<<front<<R"(,"backObs":)"<<far;
+    report<<R"(,"layerMode":)"<<(layers?2:0)<<R"(,"frontObs":)"<<front
+          <<R"(,"backObs":)"<<far<<R"(,"hiddenObs":)"<<hidden;
     report<<R"(,"match2":)"<<matched<<R"(,"seen":)"<<seen<<R"(,"retainMs":)"<<MonoNowMs()-tic;
     return ranks;
 }

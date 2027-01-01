@@ -98,8 +98,20 @@ int main() {
     };
     for(auto& v:views)v.lo[px]=V{.5f,.5f,.5f};
     auto old=score(false), split=score(true);
-    assert(split.back()>old.back() && split.front()>old.front());
-    assert(split.front()>split.back());
+    assert(split.back()>old.back() && split.front()<old.front());
+    assert(split.front()>bg.colorAlpha[3]); // retain some shared coverage
+    // A front layer without color support cannot occlude the back.
+    for(int i=6;i<18;++i)scene[i]=bad;
+    auto clear=score(true);
+    assert(clear.front()>score(false).front());
+    // Restore the occluder in all but one camera, then expose the back
+    // in a second one. A blocked view must not cast a color vote.
+    for(auto& v:views)v.lo[px]=V{.5f,0,.5f};
+    views[0].lo[px]=V{.5f,.5f,.5f};
+    auto once=score(true);
+    assert(once.front()>split.front() && once.front()<clear.front());
+    views[1].lo[px]=V{.5f,.5f,.5f};
+    assert(score(true).front()==clear.front());
     // A minority point does not split a surface. Neither does a small
     // gradient, nor a cell where all depths agree.
     for(auto& g:scene)g=supported;
