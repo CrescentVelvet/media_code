@@ -79,7 +79,7 @@ static LiveBatch BuildLive(Input next,std::vector<std::string> previous,bool inj
 // of a moving camera. Splat order and the higher-order SH planes stay fixed.
 static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& old,
                        const std::vector<View>& now,IgsVkTrainer& gpu,std::ostringstream& report,
-                       LiveBatch& batch,bool inject,bool retain,bool parallelCopy=false) {
+                       LiveBatch& batch,bool inject,bool retain,bool parallelCopy,bool layers) {
     if(a.rawPaths.size()!=old.size() || b.rawPaths.size()!=now.size())return false;
     struct Match {int src,dst;};
     std::vector<Match> matches;
@@ -126,6 +126,7 @@ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& ol
     }
     std::vector<IgsGaussGpu> states;
     std::string err;
+    report<<R"(,"pbank":)"<<int(parallelCopy);
     IgsVkTrainer::BankDispatch dispatch=nullptr;
     if(parallelCopy)dispatch=[](int n,const std::function<void(int,int)>& fn){ TrainFor(n,fn); };
     if(!gpu.ReadState(states,err,false,dispatch))return false;
@@ -166,7 +167,7 @@ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& ol
                 std::vector<int> common;
                 common.reserve(matches.size());
                 for(const auto& m:matches)common.push_back(m.dst);
-                ranks=RetainLive(states,now,common,report);
+                ranks=RetainLive(states,now,common,report,layers);
             }
             std::nth_element(ids.begin(),ids.begin()+count,ids.end(),[&](auto u,auto v) {
                 if(!ranks.empty())return ranks[u]<ranks[v];
