@@ -1041,8 +1041,18 @@ struct Trainer {
         extra.swap(packed);
         rotations.swap(packedRot);
     }
-    // The shared LoopGS writer already emits the standard 62-float INRIA
-    // record. Fill only its zero SH2/3 padding without changing that API.
+    // The same SH2/3 layout and opacity filter are used by both writers.
+    bool fillHigher(float* row,size_t& j) const {
+        while (j<gs.size() && gs[j].alpha<.04f) ++j;
+        if (j==gs.size()) return false;
+        const auto &sh=extra[gs[j++].slot];
+        for (int k=0;k<higherCount();++k) for (int c=0;c<3;++c) {
+            const float value=CompOf(sh.coeff[k],c);
+            if (!std::isfinite(value)) return false;
+            row[12+15*c+k]=value;
+        }
+        return true;
+    }
     bool writeHigher(const std::string &path, size_t count) const {
         const auto closeFile=[](FILE *f) { std::fclose(f); };
         std::unique_ptr<FILE,decltype(closeFile)> fp(std::fopen(path.c_str(),"rb+"),closeFile);
@@ -1062,14 +1072,7 @@ struct Trainer {
             if (std::fseek(fp.get(),off,SEEK_SET) || std::fread(buf.data(),sizeof(float),n*62,fp.get())!=n*62)
                 return false;
             for (size_t i=0;i<n;++i) {
-                while (j<gs.size() && gs[j].alpha<.04f) ++j;
-                if (j==gs.size()) return false;
-                const auto &sh=extra[gs[j++].slot];
-                for (int k=0;k<higherCount();++k) for (int c=0;c<3;++c) {
-                    const float value=CompOf(sh.coeff[k],c);
-                    if (!std::isfinite(value)) return false;
-                    buf[i*62+12+15*c+k]=value;
-                }
+                if (!fillHigher(buf.data()+i*62,j)) return false;
             }
             if (std::fseek(fp.get(),off,SEEK_SET) || std::fwrite(buf.data(),sizeof(float),n*62,fp.get())!=n*62)
                 return false;
@@ -3638,8 +3641,21 @@ void Execute(void *,void *ptr) {
         scaleLimited=ClampStudioAxes(splats,views);
         scaleMs=MonoNowMs()-t;
     }
-    if (!WriteGaussianPly(ply,splats,&meta.plyBytes,err)) return fail(err);
-    if (model.degree>1 && !model.writeHigher(ply,splats.size())) return fail("SH export failed");
+    const bool directPly=quickLive && model.degree==3 && !fixedPool && !audit &&
+                         j.name.find("_PLYONCE")!=std::string::npos;
+    const auto writeStart=MonoNowMs();
+    if (directPly) {
+        struct Rows { const Trainer* source; size_t cursor; } rows{&model,0};
+        auto append=[](void *ctx,float *out) {
+            auto& data=*static_cast<Rows*>(ctx);
+            return data.source->fillHigher(out,data.cursor);
+        };
+        if(!WriteGaussianPly(ply,splats,&meta.plyBytes,err,&rows,append))return fail(err);
+    } else {
+        if (!WriteGaussianPly(ply,splats,&meta.plyBytes,err)) return fail(err);
+        if (model.degree>1 && !model.writeHigher(ply,splats.size())) return fail("SH export failed");
+    }
+    const double sceneWriteMs=MonoNowMs()-writeStart;
     meta.totalMs=MonoNowMs()-start;
     meta.hostMs=init-start; meta.stageCMs=trained-init; meta.plyMs=MonoNowMs()-exportStart;
     if (!WriteSceneJson(j.scene,meta,input.cameras,err)) return fail(err);
@@ -3860,6 +3876,7 @@ void Execute(void *,void *ptr) {
         if(requestLock)r<<R"(,"poseLocked":)"<<int(locked)<<R"(,"tailEdits":)"<<(locked?tailEdits:0);
         if(dumpPairs)r<<R"(,"visitPairs":[)"<<visitLog.str()<<']';
     }
+    if(online)r<<R"(,"directPly":)"<<int(directPly)<<R"(,"sceneWriteMs":)"<<sceneWriteMs;
     if(online)r<<R"(,"stream":[)"<<streamLog.str()<<R"(],"beforeFinal":)"<<earlySteps
                <<R"(,"firstSubmit":)"<<int64_t(firstSubmit)<<R"(,"beforeGpuMs":)"<<captureGpu
                <<R"(,"previewGrouped":)"<<previewGrouped<<R"(,"postGrouped":)"<<postGrouped

@@ -1,0 +1,35 @@
+--- a/entry/src/main/cpp/gs_ply.cpp
++++ b/entry/src/main/cpp/gs_ply.cpp
+@@ -410,7 +410,7 @@
+ bool WriteGaussianPly(const std::string &path,
+                       const std::vector<GaussianSplat> &splats,
+                       uint64_t *outBytes,
+-                      std::string &err) {
++                      std::string &err, void *context, bool (*higher)(void *,float *)) {
+     FILE *fp = std::fopen(path.c_str(), "wb");
+     if (!fp) {
+         err = "Failed to open PLY for write: " + path;
+@@ -483,6 +483,11 @@
+             d[59] = g.rot[1];
+             d[60] = g.rot[2];
+             d[61] = g.rot[3];
++            if (higher && !higher(context,d)) {
++                std::fclose(fp);
++                err = "Invalid SH export row";
++                return false;
++            }
+         }
+         if (std::fwrite(batch.data(), sizeof(VertexRow62), cnt, fp) != cnt) {
+             writeOk = false;
+--- a/entry/src/main/cpp/gs_ply.h
++++ b/entry/src/main/cpp/gs_ply.h
+@@ -129,7 +129,8 @@
+ bool WriteGaussianPly(const std::string &path,
+                       const std::vector<GaussianSplat> &splats,
+                       uint64_t *outBytes,
+-                      std::string &err);
++                      std::string &err, void *context = nullptr,
++                      bool (*higher)(void *, float *) = nullptr);
+ 
+ bool LoadGaussianPly(const std::string &path,
+                      std::vector<GaussianSplat> &outSplats,
