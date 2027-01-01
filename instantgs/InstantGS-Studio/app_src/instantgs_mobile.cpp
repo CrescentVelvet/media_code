@@ -3051,8 +3051,12 @@ void Execute(void *,void *ptr) {
     const int goal=online?knob("_DEBT",30):0;
     const int cover=online?knob("_COVER",30):0;
     if(cover && (!goal || cover<12))return fail("COVER requires DEBT and a valid target");
+    // The balanced ablation changes only the 84/168 boundary. COVER
+    // still forecasts the remaining pairs from the actual pose handoff.
+    const bool testedSplit=quarterPct==50 || (cover && (quarterPct==60 || quarterPct==66 || quarterPct==70));
     if(goal && (goal<12 || highVisitRate || catchUp || pairSteps!=600 || fullN!=40 ||
-                lowSteps!=480 || quarterSteps!=300 || finalRate!=40 || visitRate!=25 ||
+                lowSteps!=480 || !testedSplit ||
+                finalRate!=40 || visitRate!=25 ||
                 adaptiveViews || solo || timed))
         return fail("DEBT needs the fixed online 600 visit plan");
     VisitBudget budget;
