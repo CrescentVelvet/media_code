@@ -104,6 +104,11 @@ int main() {
     for(int i=6;i<18;++i)scene[i]=bad;
     auto clear=score(true);
     assert(clear.front()>score(false).front());
+    assert(clear.back()<score(false).back());
+    // If neither layer agrees, depth alone cannot disqualify the near one.
+    for(int i=0;i<6;++i)scene[i].colorAlpha[1]=0;
+    assert(score(true).back()==score(false).back());
+    for(int i=0;i<6;++i)scene[i]=bg;
     // Restore the occluder in all but one camera, then expose the back
     // in a second one. A blocked view must not cast a color vote.
     for(auto& v:views)v.lo[px]=V{.5f,0,.5f};

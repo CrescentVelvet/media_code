@@ -27,7 +27,7 @@ static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
     const int n=int(states.size());
     if(common.size()<2 || !n)return {};
     const int samples=std::min(6,int(common.size()));
-    enum Plane:uint8_t { Shared, Front, Back, Hidden };
+    enum Plane:uint8_t { Shared, Front, Back, Hidden, WeakFront };
     struct Evidence {float match=0,space=0,z=0,mismatch=0,width=0;uint16_t cell=0;Plane layer=Shared;};
     // Cell zero is reserved for invalid and off-screen projections.
     std::vector<Evidence> obs(n*samples);
@@ -83,12 +83,24 @@ static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
                     // A hidden projection cannot vote with the foreground's
                     // color. Other unblocked cameras can still save the point.
                     o.layer=Hidden;
-                    o.match=space=mismatch=0;
+                    o.match=mismatch=0;
                 }
-                // Neighboring centers need not overlap at pixel scale. Keep
-                // some shared coverage even behind a likely occluder.
-                o.space+=.35f*(space-o.space);
-                o.mismatch=std::min(o.mismatch,mismatch);
+                if(o.layer==Front) {
+                    if(c.occluded) {
+                        // Only let a supported foreground surface claim
+                        // its own coverage. Weak near points keep the
+                        // original whole-cell color and depth test.
+                        o.space+=.35f*(space-o.space);
+                        o.mismatch=std::min(o.mismatch,mismatch);
+                    } else if(c.back.support>=.50f && c.back.mass>=1.2f && o.match<.25f) {
+                        o.layer=WeakFront;
+                    }
+                } else {
+                    // Occlusion removes the color vote. Preserve the shared
+                    // coverage floor until another camera exposes the rear.
+                    if(o.layer==Back)o.space+=o.match*(space-o.space);
+                    o.mismatch=mismatch;
+                }
             }
         }
     });
@@ -96,11 +108,13 @@ static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
     int matched=0,seen=0,front=0,far=0,hidden=0;
     for(int i=0;i<n;++i) {
         const auto& g=states[i];
+        int weak=0;
         float best=0,second=0,nearMismatch=0,broad=0;
         for(int j=0;j<samples;++j) {
             const auto& o=obs[j*n+i];
             if(!o.cell)continue;
-            front+=o.layer==Front;
+            front+=(o.layer==Front || o.layer==WeakFront);
+            weak+=o.layer==WeakFront;
             far+=o.layer==Back;
             hidden+=o.layer==Hidden;
             nearMismatch+=o.mismatch;
@@ -117,10 +131,13 @@ static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
         // A nearer layer is only suspect if it also disagrees in color.
         float penalty=std::min(1.f,nearMismatch*.5f)*(1.f-.7f*second);
         ranks[i]=a+(bonus-.10f*penalty);
+        // Two independent weak votes saturate the discount. Strong
+        // matches in two other cameras override it.
+        ranks[i]-=.14f*std::min(1.f,.5f*weak)*(1.f-second);
         matched+=second>.25f;
         seen+=g.flags[0]>0;
     }
-    report<<R"(,"layerMode":)"<<(layers?2:0)<<R"(,"frontObs":)"<<front
+    report<<R"(,"layerMode":)"<<(layers?16:0)<<R"(,"frontObs":)"<<front
           <<R"(,"backObs":)"<<far<<R"(,"hiddenObs":)"<<hidden;
     report<<R"(,"match2":)"<<matched<<R"(,"seen":)"<<seen<<R"(,"retainMs":)"<<MonoNowMs()-tic;
     return ranks;

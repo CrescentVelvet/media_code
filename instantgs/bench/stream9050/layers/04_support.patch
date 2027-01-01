@@ -1,0 +1,50 @@
+--- a/vk_igs/igs_retention.inl
++++ b/vk_igs/igs_retention.inl
+@@ -85,6 +85,23 @@
+                     o.layer=3;
+                     o.match=o.space=o.mismatch=0;
+                 }
++                if(mode>=15) {
++                    const bool backed=c.back.support>=.50f && c.back.mass>=1.2f;
++                    if(o.layer==1) {
++                        if(c.occluded) {
++                            o.space=oldSpace+.35f*(o.space-oldSpace);
++                            o.mismatch=std::min(oldMismatch,o.mismatch);
++                        } else {
++                            o.space=oldSpace;
++                            o.mismatch=oldMismatch;
++                            if(backed && o.match<.25f)o.layer=4;
++                        }
++                    } else if(o.layer==3) {
++                        o.space=oldSpace;
++                    } else {
++                        o.space=oldSpace+o.match*(o.space-oldSpace);
++                    }
++                }
+                 if(mode==9 || mode==10 || mode==11 || mode==13 || mode==14) {
+                     o.space=oldSpace+.35f*(o.space-oldSpace);
+                     o.mismatch=std::min(oldMismatch,o.mismatch);
+@@ -96,12 +113,13 @@
+     int matched=0,seen=0,front=0,far=0,hidden=0;
+     for(int i=0;i<n;++i) {
+         const auto& g=states[i];
+-        int obstructed=0,outliers=0;
++        int obstructed=0,outliers=0,weak=0;
+         float best=0,second=0,nearMismatch=0,broad=0;
+         for(int j=0;j<samples;++j) {
+             const auto& o=obs[j*n+i];
+             if(!o.cell)continue;
+-            front+=o.layer==1;
++            front+=o.layer==1 || o.layer==4;
++            weak+=o.layer==4;
+             far+=o.layer==2;
+             obstructed+=o.layer==3;
+             outliers+=o.layer==2 && o.match<.20f;
+@@ -122,6 +140,7 @@
+         hidden+=obstructed;
+         if(mode==3 || mode==4)ranks[i]-=.08f*std::min(1.f,(obstructed+outliers)*.5f)*(1.f-second);
+         if(mode==4 || mode==5 || mode==10 || mode==14)ranks[i]+=.10f*vis*second*(1.f-broad);
++        if(mode>=16)ranks[i]-=(mode==16?.14f:.32f)*std::min(1.f,.5f*weak)*(1.f-second);
+         matched+=second>.25f;
+         seen+=g.flags[0]>0;
+     }
