@@ -684,6 +684,71 @@ class Local(unittest.TestCase):
         with self.assertRaises(ValueError):
             train.protection_gate([dict(r,mse=.5) for r in ledger])
 
+    def test_long_sh0_resume(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import a7_state as state
+        cfg = OmegaConf.load(m.CONFIG)
+        for mode, step, switch in [("sh0",40000,None), ("sh0-long",39999,None),
+                                   ("sh0-long",60000,None), ("sh0-long",41000,15000),
+                                   ("unlock",45000,None)]:
+            with self.assertRaises(ValueError):
+                train.plan(mode,step,switch,cfg.a7)
+        old = dict(code=state.BASE_CODE.copy(), a2=next(iter(m.A2_DIGESTS)), manifest="original")
+        base_id = train.audit.digest(old)
+        live = dict(old,code={k:m.sha(m.HERE/k) for k in state.BASE_CODE})
+        model = FullFixture(cfg)
+        m.clear_color(model)
+        m.activate(model)
+        m.split_head(model)
+        run = Run(model,cfg,old)
+        run.ledger = [dict(name=name,step=i,mse=1/(i+1)) for name in ("model","ema") for i in probe.CHECKS]
+        run.step = 1000
+        run.joint(dict(sha256="59c416c9b0e09ee3f7f8990155cb53bd23c74b10e6ddbf8724d0c3e957a5b745",
+                       checkpoint="823953ae1634940955b6b8cc28b95a715b1da61c41ffb899604dea9aba446ffe"))
+        run.parents = {str(i):str(i).zfill(64) for i in range(5000,40000,5000)}
+        run.parents["5000"] = state.BASE_5K
+        x = torch.randn(2,8)
+        run.update(run.model(x).loss_metrics.loss)
+        with tempfile.TemporaryDirectory() as d, patch.object(state,"BASE_ID",base_id), \
+                patch.object(train,"BASE_ID",base_id):
+            # Only fast-forward the counters. Exercise real AdamW, packed EMA,
+            # checkpoint migration, a mid-interval resume and the 60K boundary.
+            for step in (40000,42000,45000,50000,55000,59999):
+                run.step = step
+                for param,entry in run.opt.state.items():
+                    entry["step"].fill_(step if param is run.head.dc else step-1000)
+                for g in run.opt.param_groups:
+                    g["lr"] = rates(cfg.a7,step,None)[g["name"]]
+                args = SimpleNamespace(mode="sh0-long",resume=Path(d)/str(step))
+                run.save(args.resume)
+                before = state.fingerprint(run.state())
+                run,_,_ = train.initialize(args,cfg,None,FullFixture,None,live.copy(),"cpu")
+                self.assertEqual(before,state.fingerprint(run.state()))
+                self.assertEqual(state.original_identity(run.identity),old)
+                self.assertEqual(train.plan(args.mode,step,None,cfg.a7),(step//5000+1)*5000)
+                if step%5000==0:
+                    run.parents[str(step)] = m.sha(args.resume)
+                run.update(run.model(x).loss_metrics.loss)
+                self.assertFalse(run.head.direction.any())
+                self.assertNotIn(run.head.direction,run.opt.state)
+            path = Path(d)/"last"
+            run.save(path)
+            ck = train.load(path)
+            train.check_integrity(ck)
+            self.assertEqual(ck["step"],60000)
+            self.assertEqual(ck["scheduler"],dict(dc=1e-5,shared=1.5e-6))
+            for damage in ("manifest","parent","extended","calibration","direction","step"):
+                c = copy.deepcopy(ck)
+                if damage=="manifest": c["config"]["manifest"]="bad"
+                if damage=="parent": c["parents"].pop("40000")
+                if damage=="extended": c["config"].pop("sh0_long")
+                if damage=="calibration": c["calibration"]["sha256"]="bad"
+                if damage=="direction": c["ema"][m.KEY][4,0]=1.
+                if damage=="step": c["step"]=c["param_update_step"]=c["fwdbwd_pass_step"]=60001
+                with self.assertRaises(ValueError):
+                    state.check_meta(c)
+
     def test_ddp(self):
         with tempfile.TemporaryDirectory() as d:
             torch.multiprocessing.spawn(ddp_worker,args=(Path(d),),nprocs=2)

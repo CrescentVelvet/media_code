@@ -23,9 +23,10 @@ import a7_probe as probe
 from a6_step_sampler import A6StepSampler, fixed_windows
 from a7_model import (CONFIG, HERE, A2_DIGESTS, activate, a2_ema, classes, packed, require,
                       sha, split_head, validate)
-from a7_state import Run, check_integrity, rank_world, restore_rng, rng_state
+from a7_state import (BASE_ID, Run, check_integrity, check_long_chain, original_identity,
+                      rank_world, restore_rng, rng_state)
 
-MODES = ("parity", "preflight", "protect", "calib", "sh0", "unlock", "sh1")
+MODES = ("parity", "preflight", "protect", "calib", "sh0", "sh0-long", "unlock", "sh1")
 
 
 def ckpt_name(step):
@@ -52,8 +53,9 @@ def plan(mode, step, switch, p):
         end = 200 if mode == "preflight" else p.protect
         require(step < end and switch is None, "已完成保护段")
         return end
-    if mode == "sh0":
-        require(p.protect <= step < 40000 and switch is None, "SH0 状态不符")
+    if mode in ("sh0", "sh0-long"):
+        start, stop = (40000, 60000) if mode == "sh0-long" else (p.protect, 40000)
+        require(start <= step < stop and switch is None, "SH0 状态不符")
         return (step//5000 + 1)*5000
     if mode == "unlock":
         require(switch is None and step % 5000 == 0 and 15000 <= step <= 40000, "解锁点不符")
@@ -178,7 +180,17 @@ def initialize(args, cfg, Original, Model, pair, ident, device):
             protection_gate(ck["ledger"])
             ident["a2"] = ck["config"]["a2"]
             require(ident["a2"] in A2_DIGESTS, "A7 起点不符")
-        run = Run.resume(Model(cfg).to(device), cfg, ident, ck, args.mode == "preflight")
+        resume_identity = ident
+        if args.mode == "sh0-long":
+            check_long_chain(ck)
+            ident["sh0_long"] = BASE_ID
+            # Only the 40K boundary consumes a pre-extension archive. Every
+            # subsequent resume must match the new sources byte for byte.
+            base = original_identity(ident)
+            if ck["step"] == 40000:
+                resume_identity = base
+        run = Run.resume(Model(cfg).to(device), cfg, resume_identity, ck, args.mode == "preflight")
+        run.identity = ident
     else:
         require(protect, "必须从 A7 完整断点继续")
         run = Run(fresh, cfg, ident, args.mode == "preflight")
@@ -260,7 +272,8 @@ def execute(a, cfg, device):
         lock = run.lock
         require(sha(lock["initial"])==lock["checkpoint"] and sha(lock["report"])==lock["sha256"],
                 "标定或 1K 文件已变")
-        verified = calibration.verify(lock["report"],sampler,dict(identity=ident,checkpoint=lock["checkpoint"]),
+        bound = original_identity(ident) if a.mode == "sh0-long" else ident
+        verified = calibration.verify(lock["report"],sampler,dict(identity=bound,checkpoint=lock["checkpoint"]),
                                       cfg.training.a6_input_distance_weight)
         require(verified==lock["weights"],"三项标定与断点不一致")
     if run.switch is None and run.step and run.step%5000==0:
@@ -365,7 +378,7 @@ def main():
         p.error("零步和独立预检不接受 --resume")
     if a.mode == "protect" and not a.preflight_dir:
         p.error("需要独立 200 步 --preflight-dir")
-    if a.mode in ("calib","sh0","unlock","sh1") and not a.resume:
+    if a.mode in ("calib","sh0","sh0-long","unlock","sh1") and not a.resume:
         p.error("需要 --resume 指向完整 A7 断点")
     if a.mode == "unlock" and not (a.decision and a.limits):
         p.error("需要 --decision 和 --limits")
