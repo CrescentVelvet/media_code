@@ -174,7 +174,7 @@ struct IdleDepth {
     };
     struct Vote {
         uint8_t seen=0,front=0,support=0,thin=0;
-        uint8_t surface=0;
+        uint8_t surface=0,peripheral=0;
         float gap=0;
         void add(const Histogram& h,int b,float trans) {
             ++seen;
@@ -197,13 +197,15 @@ struct IdleDepth {
     bool enabled=false;
     unsigned removed=0,filled=0;
     float compensation=0;
+    bool soften=false;
+    unsigned softened=0;
 
     static int bin(float z) {
         return int(std::clamp(std::floor(std::log2(z)*4.f)+16.f,0.f,float(bins-1)));
     }
     template<class Coverage>
     void publish(Trainer& model,const Coverage& cover,float unit) {
-        removed=filled=0;
+        removed=filled=softened=0;
         if((!enabled && compensation<=0) || !(unit>0 && std::isfinite(unit)))return;
         const size_t count=model.gs.size();
         // Keep private per-eye votes. No atomic updates or GPU readbacks.
@@ -236,6 +238,8 @@ struct IdleDepth {
                 int k=j/bins,b=j%bins;
                 float trans=sample.trans[k];
                 out[i].add(grid[k],b,trans);
+                if(soften && (std::abs(k%side-20.5f)>=9.f || std::abs(k/side-20.5f)>=10.f))
+                    ++out[i].peripheral;
                 if(compensation>0)out[i].observeSurface(grid[k],b,trans,k);
             }
         });
@@ -249,9 +253,18 @@ struct IdleDepth {
                 v.support+=eye[i].support;
                 v.thin+=eye[i].thin;
                 v.surface+=eye[i].surface;
+                v.peripheral+=eye[i].peripheral;
                 v.gap+=eye[i].gap;
             }
-            if(enabled && v.reject(g.alpha)) { g.alpha=0; ++removed; }
+            if(enabled && v.reject(g.alpha)) {
+                if(!soften) { g.alpha=0; ++removed; }
+                else if(!v.thin && v.peripheral>=3 && 2*v.peripheral>=v.seen && g.alpha>.04f) {
+                    // Preserve thin and central surfaces. Keep the affected
+                    // rows in the file and leave the live GPU bank untouched.
+                    g.alpha=std::max(.04f,.25f*g.alpha);
+                    ++softened;
+                }
+            }
             else if(compensation>0 && v.surface>=3 && 2*v.surface>=v.seen && !v.front) {
                 // DC correction offsets the increase in accumulated light.
                 // Keep the optimiser state and view-dependent SH untouched.

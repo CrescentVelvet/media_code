@@ -2919,10 +2919,12 @@ void Execute(void *,void *ptr) {
     const int layerGain=online && pairSteps==600 && highSide==W ? knob("_OPAQUE",30) : 0;
     if(layerGain<0)return fail("Invalid background gain");
     std::unique_ptr<IdleCoverage> primary;
-    unsigned primaryCount=0,primaryFilled=0;
+    const bool softFront=online && pairSteps==600 && highSide==W &&
+        j.name.find("_SOFTFRONT")!=std::string::npos;
+    unsigned primaryCount=0,primaryFilled=0,primarySoftened=0;
     std::array<bool,40> sampled{};
     double primaryMs=0;
-    if(layerGain)primary=std::make_unique<IdleCoverage>();
+    if(layerGain || softFront)primary=std::make_unique<IdleCoverage>();
     const int reserveMid=quickLive?knob("_RESV",32,12):0;
     const bool retainLive=quickLive && j.name.find("_RETAIN")!=std::string::npos;
     const bool splitLive=retainLive && j.name.find("_LAYERS")!=std::string::npos;
@@ -3737,9 +3739,11 @@ void Execute(void *,void *ptr) {
     if(primary && primaryCount==primary->samples.size() && vkTrainComplete) {
         const double begin=MonoNowMs();
         IdleDepth layers;
+        layers.enabled=layers.soften=softFront;
         layers.compensation=.01f*layerGain;
         layers.publish(model,*primary,model.depthUnit);
         primaryFilled=layers.filled;
+        primarySoftened=layers.softened;
         primaryMs+=MonoNowMs()-begin;
     }
     if(filter && !audit) suppress();
@@ -4051,7 +4055,7 @@ void Execute(void *,void *ptr) {
         if(dumpPairs)r<<R"(,"visitPairs":[)"<<visitLog.str()<<']';
     }
     if(primary)r<<R"(,"primaryViews":)"<<primaryCount<<R"(,"primaryFilled":)"<<primaryFilled
-                <<R"(,"primaryMs":)"<<primaryMs;
+                <<R"(,"primarySoftened":)"<<primarySoftened<<R"(,"primaryMs":)"<<primaryMs;
     if(online)r<<R"(,"directPly":)"<<int(directPly)<<R"(,"sceneWriteMs":)"<<sceneWriteMs;
     if(online)r<<R"(,"stream":[)"<<streamLog.str()<<R"(],"beforeFinal":)"<<earlySteps
                <<R"(,"firstSubmit":)"<<int64_t(firstSubmit)<<R"(,"beforeGpuMs":)"<<captureGpu

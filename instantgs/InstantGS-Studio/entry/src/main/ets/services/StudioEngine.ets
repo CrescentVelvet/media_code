@@ -178,7 +178,7 @@ export class CaptureTraining {
         '_ONLINE_REBASE_INJECT_VISIT25_ASYNCSEED_HEAD16_LAST40_CLEANBG_GPU80_PLUS36_NOVEL_RETAIN_LAYERS_SYNCPOSE_SHIELD18_XFER02_FASTKEEP_ENDHD02_SEPARATE15_POSEMEM_METAMEM_FENCE02_PLYONCE_QUICKLIVE_RESV20'
     }
     if (!quick && detail) { this.schedule += '_BIG16_HD432' }
-    if (!quick && !detail) { this.schedule += '_LATESPLIT_MIDCV44' }
+    if (!quick && !detail) { this.schedule += '_LATESPLIT_MIDCV44_SOFTFRONT' }
     if (refine) {
       this.schedule += quick ? '_VIEWMORE' : '_VIEWMORE_IDLE240'
       if (!quick && !detail) { this.schedule += '_IDLEADAPT_IDLECOVER_IDLEHOLD_IDLEFIT_LOCALSAFE_DEPTHVOTE_IDLEANCHOR' }
