@@ -36,6 +36,17 @@ int main() {
     for(int i=0;i<40;++i)frames.push_back({i,100*i,i*3});
     assert(!p.matches("A",60,frames));
     p.clip="A"; p.fov=60;
+    // The short retry must not supply a pair cache to the <=14-frame
+    // solver. Its cache heuristic would skip some new candidate pairs.
+    for (int n : {10,12,24,32}) {
+        p.features.resize(n);
+        p.meta.assign(frames.begin(), frames.begin()+n);
+        auto next = frames;
+        next.resize(n == 10 ? 12 : n == 12 ? 24 : n == 24 ? 32 : 40);
+        assert(p.matches("A",60,next));
+        ++next[n-1].stamp;
+        assert(!p.matches("A",60,next));
+    }
     p.features.resize(36);
     p.meta.assign(frames.begin(),frames.begin()+36);
     assert(p.matches("A",60,frames));

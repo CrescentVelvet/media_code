@@ -19,7 +19,7 @@
 +    const auto clip = prefixRequest ? cfg.workDir.substr(0,cfg.workDir.size()-8) : cfg.workDir;
 +    bool memo = cfg.instantGS && emitOutputs && !useOverlapCache && !rawOnly && !cfg.refineFocal &&
 +        tr.baSolverUsed == arsfm::kArPriorSchur && Kpose == M && M == cfg.numPoseKfs &&
-+        (prefixRequest ? (M == 16 || M == 32 || M == 36) : (cfg.featureMode == "harris" && M == 40));
++        (prefixRequest ? (M == 10 || M == 12 || M == 16 || M == 24 || M == 32 || M == 36) : (cfg.featureMode == "harris" && M == 40));
 +    // Frame numbers are also used as RANSAC seeds. Never re-index a cached pair.
 +    for (int i=0; memo && i<M; ++i)
 +        memo = hasMeta[i] && srcAr[i].frameIdx == i && kfSrcIdx[i] == i;
@@ -63,7 +63,7 @@
          arsfm::ArSfmResult arRes = arsfm::RunReverseHiSiArSfm(
              arFrames, allKpts704, allDesc64, tr.baSolverUsed,
 -            useOverlapCache ? &cachedArPairs : nullptr, &tr.streamedPairHits, prioPtr,
-+            reuse ? &prior.pairs : (useOverlapCache ? &cachedArPairs : nullptr), &tr.streamedPairHits, prioPtr,
++            reuse && M > 14 ? &prior.pairs : (useOverlapCache ? &cachedArPairs : nullptr), &tr.streamedPairHits, prioPtr,
              enableIcLk ? &rgbPtrsByKf : nullptr, enableIcLk,
              canLgRescue ? &lgRescueCb : nullptr,
 -            cfg.refineFocal ? &focalCfg : nullptr);

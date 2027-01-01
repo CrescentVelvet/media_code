@@ -56,13 +56,13 @@ async function run(scenario) {
   const original = new CaptureTraining(store, clip).schedule
   assert.ok(!original.includes('_RETAIN'))
   assert.ok(quick.includes('_RETAIN_LAYERS_SYNCPOSE_SHIELD18_XFER02_FASTKEEP_ENDHD02_SEPARATE15_POSEMEM_METAMEM_FENCE02_PLYONCE_QUICKLIVE'))
-  for (const tag of ['_POSEMEM','_METAMEM','_FENCE','_PLYONCE','_FIRSTVIEW','_VIEWPACK']) {
+  for (const tag of ['_FENCE','_PLYONCE','_FIRSTVIEW','_VIEWPACK']) {
     assert.ok(!original.includes(tag))
   }
   assert.ok(!quick.includes('_FIRSTVIEW') && !quick.includes('_VIEWPACK'))
   assert.ok(!original.includes('_SYNCPOSE') && !original.includes('_SHIELD'))
   assert.ok(!quick.includes('_PBANK') && !original.includes('_LAYERS') && !original.includes('_FARB'))
-  assert.ok(original.startsWith('QP600_') && original.endsWith('_DEBT14_COVER17'))
+  assert.ok(original.startsWith('QP600_') && original.endsWith('_DEBT14_COVER17_POSEMEM_METAMEM'))
   viewer = Object.assign(new Probe(), { store, page: 'viewer', viewReady: true, active: true, scene: {}, ticket: 1 })
   await viewer.refineModel(1, 'item')
   assert.equal(releases, 1)

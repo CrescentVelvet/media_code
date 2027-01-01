@@ -24,7 +24,7 @@
 +            // Only the disk fallback recomputes directional sharpness and
 +            // thumbnails. Do not override camera-provided frame records.
 +            std::vector<FrameMetaRecord> priorQuality;
-+            if (names.size() == 32 || names.size() == 36 || names.size() == 40) {
++            if (names.size() == 12 || names.size() == 24 || names.size() == 32 || names.size() == 36 || names.size() == 40) {
 +                const bool window = workDir.size()>8 && workDir.compare(workDir.size()-8,8,"/rolling")==0;
 +                const auto clip = window ? workDir.substr(0,workDir.size()-8) : workDir;
 +                std::vector<ArFrameMetaRecord> current;
