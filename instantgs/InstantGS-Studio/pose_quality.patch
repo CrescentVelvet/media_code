@@ -1,0 +1,54 @@
+--- a/entry/src/main/cpp/gs_frontend.cpp
++++ b/entry/src/main/cpp/gs_frontend.cpp
+@@ -5158,7 +5158,7 @@
+         }
+     }
+ 
+-    const bool prefixRequest = cfg.featureMode == "harris_prefix" && cfg.workDir.size() > 8 &&
++    const bool prefixRequest = (cfg.featureMode == "harris_prefix" || cfg.featureMode == "harris_stats") && cfg.workDir.size() > 8 &&
+         cfg.workDir.compare(cfg.workDir.size()-8,8,"/rolling") == 0;
+     const auto clip = prefixRequest ? cfg.workDir.substr(0,cfg.workDir.size()-8) : cfg.workDir;
+     bool memo = cfg.instantGS && emitOutputs && !useOverlapCache && !rawOnly && !cfg.refineFocal &&
+@@ -5528,6 +5528,7 @@
+             IgsPosePrefix saved;
+             saved.clip = clip;
+             saved.meta = srcAr;
++            if (cfg.featureMode == "harris_stats") saved.quality = allRecords;
+             saved.fov = cfg.fovDeg;
+             saved.features = std::move(feats);
+             saved.remember(beforeRefine);
+@@ -5820,12 +5821,34 @@
+             }
+             closedir(dp);
+             std::sort(names.begin(), names.end());
++            // Only the disk fallback recomputes directional sharpness and
++            // thumbnails. Do not override camera-provided frame records.
++            std::vector<FrameMetaRecord> priorQuality;
++            if (names.size() == 32 || names.size() == 36 || names.size() == 40) {
++                const bool window = workDir.size()>8 && workDir.compare(workDir.size()-8,8,"/rolling")==0;
++                const auto clip = window ? workDir.substr(0,workDir.size()-8) : workDir;
++                std::vector<ArFrameMetaRecord> current;
++                if (ReadArFramesMeta(workDir+"/ar_frames_meta.bin",current) && current.size()==names.size()) {
++                    std::lock_guard<std::mutex> guard(igsPrefixMutex);
++                    if (igsLastPrefix.sameFrames(clip,current))
++                        priorQuality = igsLastPrefix.quality;
++                }
++            }
+             std::vector<uint8_t> rgb;
+             for (size_t i = 0; i < names.size(); ++i) {
+                 FrameMetaRecord rec;
+                 rec.index = static_cast<int>(i);
+                 rec.path = rawDir + "/" + names[i];
+                 rec.timestampMs = static_cast<double>(i) * 100.0;
++                if (i < priorQuality.size() && priorQuality[i].index == rec.index &&
++                    priorQuality[i].timestampMs == rec.timestampMs &&
++                    priorQuality[i].path == igsQualityPath(workDir,names[i])) {
++                    rec.thumb16 = priorQuality[i].thumb16;
++                    rec.sharpness = priorQuality[i].sharpness;
++                    rec.dirSharpness = priorQuality[i].dirSharpness;
++                    allRecords.push_back(std::move(rec));
++                    continue;
++                }
+                 int w = 0, h = 0;
+                 if (ReadRawRgbFile(rec.path, rgb, w, h)) {
+                     ComputeFrameQualityFromRgb(rgb.data(), w, rec.thumb16, rec.sharpness, rec.dirSharpness);

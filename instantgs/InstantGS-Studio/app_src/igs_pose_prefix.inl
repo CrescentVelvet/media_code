@@ -6,11 +6,15 @@ struct IgsPosePrefix {
     float fov = 0;
     std::vector<ArFrameMetaRecord> meta;
     std::vector<FrameFeatures> features;
+    std::vector<FrameMetaRecord> quality;
     std::unordered_map<uint64_t, StreamedArPairEntry> pairs;
 
     bool matches(const std::string& path, float degrees,
                  const std::vector<ArFrameMetaRecord>& current) const {
-        return !meta.empty() && clip == path && degrees == fov &&
+        return degrees == fov && sameFrames(path,current);
+    }
+    bool sameFrames(const std::string& path, const std::vector<ArFrameMetaRecord>& current) const {
+        return !meta.empty() && clip == path &&
             features.size() == meta.size() && meta.size() < current.size() &&
             std::memcmp(meta.data(), current.data(), meta.size()*sizeof(meta[0])) == 0;
     }
@@ -33,3 +37,8 @@ struct IgsPosePrefix {
 // including skipped prefixes, reordered frames or a different capture.
 static std::mutex igsPrefixMutex;
 static IgsPosePrefix igsLastPrefix;
+
+static std::string igsQualityPath(const std::string& dir, const std::string& name) {
+    const bool rolling = dir.size()>8 && dir.compare(dir.size()-8,8,"/rolling")==0;
+    return dir + (rolling ? "/raw/" : "/rolling/raw/") + name;
+}

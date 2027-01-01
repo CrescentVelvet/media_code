@@ -60,6 +60,7 @@ def materialize(reference):
         inject(common, 'if (fnPtr && tid < active) {\n                (*fnPtr)(tid);',
                'if (fnPtr) {\n                if (tid < active) (*fnPtr)(tid);')
         patch(tmp, "pose_prefix.patch")
+        patch(tmp, "pose_quality.patch")
         app = ROOT / "app_src"
         shutil.copy2(app / "igs_pose_prefix.inl",target / "igs_pose_prefix.inl")
         shutil.copy2(app / "rolling_capture.inl",target / "rolling_capture.inl")
