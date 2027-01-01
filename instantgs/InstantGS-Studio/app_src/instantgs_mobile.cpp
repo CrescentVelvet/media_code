@@ -3651,7 +3651,10 @@ void Execute(void *,void *ptr) {
             return data.source->fillHigher(out,data.cursor);
         };
         const bool handoff=j.name.find("_FIRSTVIEW")!=std::string::npos;
-        if(!WriteGaussianPly(ply,splats,&meta.plyBytes,err,&rows,append,handoff))return fail(err);
+        Rows parallel{&model,0};
+        const bool overlap=handoff && j.name.find("_VIEWPACK")!=std::string::npos;
+        if(!WriteGaussianPly(ply,splats,&meta.plyBytes,err,&rows,append,handoff,overlap?&parallel:nullptr))
+            return fail(err);
     } else {
         if (!WriteGaussianPly(ply,splats,&meta.plyBytes,err)) return fail(err);
         if (model.degree>1 && !model.writeHigher(ply,splats.size())) return fail("SH export failed");

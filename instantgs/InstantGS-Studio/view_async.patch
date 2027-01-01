@@ -1,0 +1,142 @@
+--- a/entry/src/main/cpp/gs_ply.cpp
++++ b/entry/src/main/cpp/gs_ply.cpp
+@@ -8,6 +8,7 @@
+ #include <limits>
+ #include <numeric>
+ #include <mutex>
++#include <future>
+ #include <sys/stat.h>
+ #include <sstream>
+ #include <unordered_map>
+@@ -418,6 +419,33 @@
+ };
+ std::mutex firstViewMutex;
+ FirstStudioView firstView;
++
++inline void EncodeStudioBase(const GaussianSplat& g,float* d) {
++    d[0] = g.x;
++    d[1] = g.y;
++    d[2] = g.z;
++    d[6] = g.f_dc[0];
++    d[7] = g.f_dc[1];
++    d[8] = g.f_dc[2];
++    // Channel-major INRIA SH-3 slots: R SH-1 [0..2], G SH-1 [15..17], B SH-1 [30..32].
++    d[9] = g.f_rest[0];
++    d[10] = g.f_rest[1];
++    d[11] = g.f_rest[2];
++    d[24] = g.f_rest[3];
++    d[25] = g.f_rest[4];
++    d[26] = g.f_rest[5];
++    d[39] = g.f_rest[6];
++    d[40] = g.f_rest[7];
++    d[41] = g.f_rest[8];
++    d[54] = g.opacity_logit;
++    d[55] = g.log_scale[0];
++    d[56] = g.log_scale[1];
++    d[57] = g.log_scale[2];
++    d[58] = g.rot[0];
++    d[59] = g.rot[1];
++    d[60] = g.rot[2];
++    d[61] = g.rot[3];
++}
+ 
+ // Use exactly the file reader's normalization, finite-row filter and SH order.
+ inline void DecodeStudioRow(const float *v,std::vector<GaussianSplat>& outSplats,
+@@ -498,7 +526,7 @@
+ bool WriteGaussianPly(const std::string &path,
+                       const std::vector<GaussianSplat> &splats,
+                       uint64_t *outBytes,
+-                      std::string &err, void *context, bool (*higher)(void *,float *), bool publish) {
++                      std::string &err, void *context, bool (*higher)(void *,float *), bool publish, void* parallelContext) {
+     FILE *fp = std::fopen(path.c_str(), "wb");
+     if (!fp) {
+         err = "Failed to open PLY for write: " + path;
+@@ -541,10 +569,28 @@
+     constexpr size_t kChunk = 8192;
+     FirstStudioView next;
+     publish=publish && higher && !splats.empty() && splats.size()<=64000;
+-    if (publish) {
++    // A separate read cursor shares immutable parameters with the writer.
++    // Wait before returning even on an I/O failure (future destruction).
++    std::future<FirstStudioView> packing;
++    if (publish && parallelContext && context!=parallelContext) {
++        packing=std::async(std::launch::async | std::launch::deferred,
++            [&splats,parallelContext,higher] {
++                FirstStudioView prepared;
++                prepared.splats.reserve(splats.size());
++                prepared.sh.reserve(splats.size()*48u);
++                VertexRow62 scratch{};
++                for (const auto& g:splats) {
++                    EncodeStudioBase(g,scratch.v);
++                    if(!higher(parallelContext,scratch.v))return FirstStudioView{};
++                    DecodeStudioRow(scratch.v,prepared.splats,&prepared.sh);
++                }
++                return prepared;
++            });
++    } else if (publish) {
+         next.splats.reserve(splats.size());
+         next.sh.reserve(splats.size()*48u);
+     }
++    const bool inlineView=publish && !packing.valid();
+     std::vector<VertexRow62> batch(std::min(kChunk, std::max<size_t>(1, splats.size())), VertexRow62{});
+     size_t idx = 0;
+     bool writeOk = true;
+@@ -553,36 +599,13 @@
+         for (size_t i = 0; i < cnt; ++i) {
+             const GaussianSplat &g = splats[idx + i];
+             float *d = batch[i].v;
+-            d[0] = g.x;
+-            d[1] = g.y;
+-            d[2] = g.z;
+-            d[6] = g.f_dc[0];
+-            d[7] = g.f_dc[1];
+-            d[8] = g.f_dc[2];
+-            // Channel-major INRIA SH-3 slots: R SH-1 [0..2], G SH-1 [15..17], B SH-1 [30..32].
+-            d[9] = g.f_rest[0];
+-            d[10] = g.f_rest[1];
+-            d[11] = g.f_rest[2];
+-            d[24] = g.f_rest[3];
+-            d[25] = g.f_rest[4];
+-            d[26] = g.f_rest[5];
+-            d[39] = g.f_rest[6];
+-            d[40] = g.f_rest[7];
+-            d[41] = g.f_rest[8];
+-            d[54] = g.opacity_logit;
+-            d[55] = g.log_scale[0];
+-            d[56] = g.log_scale[1];
+-            d[57] = g.log_scale[2];
+-            d[58] = g.rot[0];
+-            d[59] = g.rot[1];
+-            d[60] = g.rot[2];
+-            d[61] = g.rot[3];
++            EncodeStudioBase(g,d);
+             if (higher && !higher(context,d)) {
+                 std::fclose(fp);
+                 err = "Invalid SH export row";
+                 return false;
+             }
+-            if(publish) DecodeStudioRow(d,next.splats,&next.sh);
++            if(inlineView) DecodeStudioRow(d,next.splats,&next.sh);
+         }
+         if (std::fwrite(batch.data(), sizeof(VertexRow62), cnt, fp) != cnt) {
+             writeOk = false;
+@@ -600,6 +623,7 @@
+         err = "Failed flushing/closing PLY file";
+         return false;
+     }
++    if(packing.valid())next=packing.get();
+     // Never publish partial data or bypass durable export. Keep one slot
+     // only, consumed once by the viewer for the exact file just written.
+     if (publish && next.splats.size()==splats.size() && !::stat(path.c_str(),&next.stamp) &&
+--- a/entry/src/main/cpp/gs_ply.h
++++ b/entry/src/main/cpp/gs_ply.h
+@@ -130,7 +130,8 @@
+                       const std::vector<GaussianSplat> &splats,
+                       uint64_t *outBytes,
+                       std::string &err, void *context = nullptr,
+-                      bool (*higher)(void *, float *) = nullptr, bool publish = false);
++                      bool (*higher)(void *, float *) = nullptr, bool publish = false,
++                      void* parallelContext = nullptr);
+ 
+ bool ConsumeStudioView(const std::string& path, std::vector<GaussianSplat>& splats,
+                        std::vector<uint16_t>& sh);

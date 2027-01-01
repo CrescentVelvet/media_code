@@ -63,6 +63,13 @@ int main() {
         assert(!std::memcmp(ram.data(),disk.data(),n*sizeof(GaussianSplat)));
         assert(!ConsumeStudioView("handoff.ply",ram,ramSh));
         m.cursor=0;
+        Model parallel=m;
+        assert(WriteGaussianPly("parallel.ply",splats,&sb,err,&m,append,true,&parallel));
+        assert(ConsumeStudioView("parallel.ply",ram,ramSh));
+        assert(diskSh==ramSh && disk.size()==ram.size() && parallel.cursor==m.cursor);
+        assert(!std::memcmp(ram.data(),disk.data(),n*sizeof(GaussianSplat)));
+        assert(bytes("old.ply")==bytes("parallel.ply"));
+        m.cursor=0;
         assert(WriteGaussianPly("replaced.ply",splats,&sb,err,&m,append,true));
         std::ofstream("replaced.ply",std::ios::app) << "!";
         assert(!ConsumeStudioView("replaced.ply",ram,ramSh));
@@ -80,7 +87,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         binary = Path(tmp)/"test"
         subprocess.run(["g++", "-std=c++17", "-D__fp16=_Float16", "-O2",
-                        "-fsanitize=undefined", "-fno-sanitize-recover=all",
+                        "-pthread", "-fsanitize=undefined", "-fno-sanitize-recover=all",
                         "-I", str(RUNTIME), str(RUNTIME/"gs_ply.cpp"), "-x", "c++", "-",
                         "-o", str(binary)], input=CODE.replace("METHODS",trainer[start:end]),
                        text=True, check=True)
