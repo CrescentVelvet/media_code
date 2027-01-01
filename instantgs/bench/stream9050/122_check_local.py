@@ -94,6 +94,33 @@ int main() {
     model.gs[2].alpha=0;
     local.publish(model,rows,cover,240);
     assert(!local.protectedCount && model.gs[2].alpha==0);
+    IdleDepth depth;
+    depth.enabled=true;
+    IdleDepth::Histogram hist;
+    hist.mass[0]=1; hist.mass[47]=4; hist.total=5;
+    hist.finish();
+    assert(hist.window(0)==1 && hist.window(47)==4 && hist.mode>=46);
+    IdleDepth::Vote v;
+    for(int i=0;i<3;++i)v.add(hist,0,0);
+    assert(v.reject(.12f) && !v.reject(.22f));
+    v.thin=2;
+    assert(!v.reject(.1f));
+    v.thin=0;
+    v.add(hist,47,0); v.add(hist,47,0);
+    assert(!v.reject(.12f));
+    Trainer layers(10);
+    for(auto& g:layers.gs) {
+        g.p={0,0,2}; g.alpha=.7f;
+        g.sigma=g.sigmaY=g.sigmaZ=1;
+    }
+    layers.gs[0].p.z=.5f; layers.gs[0].alpha=.1f;
+    layers.gs[1].p.z=8; layers.gs[1].alpha=.1f;
+    for(int i=2;i<8;++i)cover.samples[i].ready=false;
+    depth.publish(layers,cover,1);
+    assert(!depth.removed);
+    cover.samples[2].ready=true;
+    depth.publish(layers,cover,1);
+    assert(depth.removed==1 && layers.gs[0].alpha==0 && layers.gs[1].alpha==.1f);
 }
 """
     with tempfile.TemporaryDirectory() as tmp:

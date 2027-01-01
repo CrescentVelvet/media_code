@@ -142,6 +142,94 @@ struct IdleLocal {
     }
 };
 
+// Look for a translucent obstruction in front of a well-supported surface.
+// Per-camera votes use projected area, not raw splat counts. A far layer
+// behind a nearer occluder is not evidence against that background.
+struct IdleDepth {
+    static constexpr int bins=48, side=IdleLocal::side;
+    struct Histogram {
+        float mass[bins]{};
+        float total=0;
+        int mode=-1;
+        float window(int i) const {
+            return mass[i]+(i?mass[i-1]:0)+(i+1<bins?mass[i+1]:0);
+        }
+        void finish() {
+            if(total<=0)return;
+            float best=.45f*total;
+            for(int i=0;i<bins;++i) {
+                float w=window(i);
+                if(w>best) { mode=i; best=w; }
+            }
+        }
+    };
+    struct Vote {
+        uint8_t seen=0,front=0,support=0,thin=0;
+        void add(const Histogram& h,int b,float trans) {
+            ++seen;
+            thin+=trans>.14f;
+            front+=h.mode>=b+3;
+            support+=h.window(b)>=.3f*h.total;
+        }
+        bool reject(float alpha) const {
+            return alpha<.22f && front>=3 && 4*front>=3*seen && support<=1 && 2*thin<seen;
+        }
+    };
+    bool enabled=false;
+    unsigned removed=0;
+
+    static int bin(float z) {
+        return int(std::clamp(std::floor(std::log2(z)*4.f)+16.f,0.f,float(bins-1)));
+    }
+    template<class Coverage>
+    void publish(Trainer& model,const Coverage& cover,float unit) {
+        removed=0;
+        if(!enabled || !(unit>0 && std::isfinite(unit)))return;
+        const size_t count=model.gs.size();
+        // Keep private per-eye votes. No atomic updates or GPU readbacks.
+        std::array<std::vector<Vote>,8> votes;
+        TrainFor(int(votes.size()),[&](int n,int) {
+            const auto& sample=cover.samples[n];
+            if(!sample.ready)return;
+            const auto& c=sample.camera;
+            auto& out=votes[n];
+            out.resize(count);
+            std::vector<Histogram> grid(side*side);
+            std::vector<int> index(count,-1);
+            for(size_t i=0;i<count;++i) {
+                const auto& g=model.gs[i];
+                if(g.alpha<.04f)continue;
+                float z;
+                int k=IdleLocal::project(c,g.p,z);
+                if(k<0)continue;
+                int b=bin(z/unit);
+                index[i]=k*bins+b;
+                float area=std::max({g.sigma*g.sigmaY,g.sigmaY*g.sigmaZ,g.sigmaZ*g.sigma});
+                float w=std::clamp(c.right.w*c.down.w*g.alpha*area/(z*z),.01f,3.f);
+                grid[k].mass[b]+=w;
+                grid[k].total+=w;
+            }
+            for(auto& h:grid)h.finish();
+            for(size_t i=0;i<count;++i) {
+                int j=index[i];
+                if(j>=0 && model.gs[i].alpha<.22f)out[i].add(grid[j/bins],j%bins,sample.trans[j/bins]);
+            }
+        });
+        for(size_t i=0;i<count;++i) {
+            auto& g=model.gs[i];
+            if(g.alpha<.04f || g.alpha>=.22f)continue;
+            Vote v;
+            for(const auto& eye:votes)if(!eye.empty()) {
+                v.seen+=eye[i].seen;
+                v.front+=eye[i].front;
+                v.support+=eye[i].support;
+                v.thin+=eye[i].thin;
+            }
+            if(v.reject(g.alpha)) { g.alpha=0; ++removed; }
+        }
+    }
+};
+
 // Every 20 idle steps visit all 40 cameras exactly once. Compare two
 // complete sweeps with the preceding two, never two unrelated camera pairs.
 struct IdleProgress {
@@ -232,6 +320,7 @@ struct IdleCoverage {
 };
 
 struct ViewerTraining {
+    IdleDepth layers;
     IdleLocal local;
     IdleCoverage cover;
     IdleProgress progress;
@@ -296,6 +385,7 @@ struct ViewerTraining {
             }
         }
         if(done>80)local.publish(model,state,cover,done);
+        layers.publish(model,cover,depth);
         std::vector<GaussianSplat> splats;
         if(!PackStudioSplats(model,false,true,true,splats,nullptr) || splats.empty()) return false;
         ClampStudioAxes(splats,cameras);

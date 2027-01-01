@@ -50,6 +50,9 @@ def instrument(project):
     if 'IdleLocal local;' in trainer.read_text(encoding="utf-8"):
         patch(trainer, [('<<damped<<', "<<damped<<','<<(done%80?0:local.protectedCount)<<")])
 
+    if 'IdleDepth layers;' in trainer.read_text(encoding="utf-8"):
+        patch(trainer, [('<<damped<<', "<<damped<<','<<(done%80?0:layers.removed)<<")])
+
 
 if __name__ == "__main__":
     instrument(Path(sys.argv[1]))
