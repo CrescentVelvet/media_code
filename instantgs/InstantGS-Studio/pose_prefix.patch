@@ -1,0 +1,105 @@
+--- a/entry/src/main/cpp/gs_frontend.cpp
++++ b/entry/src/main/cpp/gs_frontend.cpp
+@@ -4901,6 +4901,8 @@
+     return (bestErr <= 1.5 && (secondErr - bestErr) >= 1.5) ? bestRot : 0;
+ }
+ 
++#include "igs_pose_prefix.inl"
++
+ FrontendTrackResult RunArSfmTrack(
+     const PoseFrontendConfig &cfg,
+     const std::vector<FrameMetaRecord> &allRecords,
+@@ -5155,6 +5157,25 @@
+             }
+         }
+     }
++
++    const bool prefixRequest = cfg.featureMode == "harris_prefix" && cfg.workDir.size() > 8 &&
++        cfg.workDir.compare(cfg.workDir.size()-8,8,"/rolling") == 0;
++    const auto clip = prefixRequest ? cfg.workDir.substr(0,cfg.workDir.size()-8) : cfg.workDir;
++    bool memo = cfg.instantGS && emitOutputs && !useOverlapCache && !rawOnly && !cfg.refineFocal &&
++        tr.baSolverUsed == arsfm::kArPriorSchur && Kpose == M && M == cfg.numPoseKfs &&
++        (prefixRequest ? (M == 16 || M == 32 || M == 36) : (cfg.featureMode == "harris" && M == 40));
++    // Frame numbers are also used as RANSAC seeds. Never re-index a cached pair.
++    for (int i=0; memo && i<M; ++i)
++        memo = hasMeta[i] && srcAr[i].frameIdx == i && kfSrcIdx[i] == i;
++    IgsPosePrefix prior;
++    if (cfg.instantGS) {
++        std::lock_guard<std::mutex> guard(igsPrefixMutex);
++        if (memo && igsLastPrefix.matches(clip, cfg.fovDeg, srcAr))
++            prior = std::move(igsLastPrefix);
++        igsLastPrefix = {};
++    }
++    const bool reuse = !prior.features.empty();
++    std::vector<arsfm::ArMatchedPair> beforeRefine;
+ 
+     // 2. Feature Extraction (xfeat_raco default for AR-SfM, or xfeat/harris when explicitly requested)
+     std::vector<FrameFeatures> feats;
+@@ -5297,7 +5318,13 @@
+                 }
+             }
+         }
+-        ExtractFeaturesForKfs(cfg.modelsDir, cfg.workDir, reqFeat, useOverlapCache,
++        if (prefixRequest) reqFeat = "harris";
++        if (reuse) {
++            cachedArFeatValid.assign(M,0);
++            std::fill_n(cachedArFeatValid.begin(), prior.features.size(), uint8_t(1));
++            cachedArFeats = std::move(prior.features);
++        }
++        ExtractFeaturesForKfs(cfg.modelsDir, cfg.workDir, reqFeat, useOverlapCache || reuse,
+                               allRecords, kfSrcIdx, cachedArFeats, cachedArFeatValid,
+                               feats, tr.featureModeUsed, tr.usedXfeatNpu, tr.streamedXfeatHits,
+                               tr.xfeatLoadMs, tr.xfeatNpuMs, tr.xfeatMs,
+@@ -5307,6 +5334,7 @@
+         StartEarlyStageAPreload(cfg.modelsDir, "extreme", /*includeBlocks=*/true);
+     }
+ 
++    if (reuse) tr.usedXfeatNpu = false; // CPU Harris hits, not XFeat inference.
+     // Build 704x704 AR inputs (matching 1:1 ReverseHiSiGS coordinates & calibrated K)
+     std::unordered_map<int, IncrementalPoseEntry> incPoses;
+     if (useOverlapCache && !rawOnly) {
+@@ -5492,10 +5520,20 @@
+         focalCfg.maxScale = static_cast<double>(cfg.focalMaxScale);
+         arsfm::ArSfmResult arRes = arsfm::RunReverseHiSiArSfm(
+             arFrames, allKpts704, allDesc64, tr.baSolverUsed,
+-            useOverlapCache ? &cachedArPairs : nullptr, &tr.streamedPairHits, prioPtr,
++            reuse ? &prior.pairs : (useOverlapCache ? &cachedArPairs : nullptr), &tr.streamedPairHits, prioPtr,
+             enableIcLk ? &rgbPtrsByKf : nullptr, enableIcLk,
+             canLgRescue ? &lgRescueCb : nullptr,
+-            cfg.refineFocal ? &focalCfg : nullptr);
++            cfg.refineFocal ? &focalCfg : nullptr, memo && prefixRequest ? &beforeRefine : nullptr);
++        if (memo && prefixRequest && tr.featureModeUsed == "harris") {
++            IgsPosePrefix saved;
++            saved.clip = clip;
++            saved.meta = srcAr;
++            saved.fov = cfg.fovDeg;
++            saved.features = std::move(feats);
++            saved.remember(beforeRefine);
++            std::lock_guard<std::mutex> guard(igsPrefixMutex);
++            igsLastPrefix = std::move(saved);
++        }
+         rgbPtrsByKf.clear();
+         rgbOwnedByKf.clear();
+         rgbSharedByKf.clear();
+--- a/entry/src/main/cpp/gs_frontend_ar_sfm.inc.h
++++ b/entry/src/main/cpp/gs_frontend_ar_sfm.inc.h
+@@ -5187,7 +5187,8 @@
+     const std::vector<const uint8_t *> *rgb1008ByKf = nullptr,
+     bool enableIcLk = false,
+     const LighterGlueRescueFn *lgRescueFn = nullptr,
+-    const ArFocalRefineConfig *focalCfg = nullptr) {
++    const ArFocalRefineConfig *focalCfg = nullptr,
++    std::vector<ArMatchedPair> *beforeRefine = nullptr) {
+ 
+     const double tStart = MonoNowMs();
+     const int N = static_cast<int>(frames.size());
+@@ -5348,6 +5349,9 @@
+         if (verifiedMask[static_cast<size_t>(pi)]) verifiedPairs.push_back(std::move(verifiedRaw[static_cast<size_t>(pi)]));
+     }
+     double matchingMs = MonoNowMs() - tMatch0;
++    // The short-prefix solver can refine observations. Cache the original
++    // calibrated matches only and run the complete solver for every prefix.
++    if (beforeRefine) *beforeRefine = verifiedPairs;
+ 
+     if (usePriors) {
+         const double start = MonoNowMs();

@@ -137,9 +137,9 @@ export function forgetPreview(): void {
   native.forgetPreview()
 }
 
-async function estimate(work: string, count: number): Promise<Front> {
+async function estimate(work: string, count: number, memo: boolean = false): Promise<Front> {
   return JSON.parse(await native.runPoseFrontend('', work, Math.min(40, count), 10, 60,
-    'harris', false, 'ar_sfm', 'ar_prior_schur', false, 'none', false, false, true, 2)) as Front
+    memo ? 'harris_prefix' : 'harris', false, 'ar_sfm', 'ar_prior_schur', false, 'none', false, false, true, 2)) as Front
 }
 
 // One clip, one optimizer. Never wait for the GPU in the camera callback.
@@ -216,7 +216,7 @@ export class CaptureTraining {
   }
 
   private async publish(count: number): Promise<void> {
-    const poses = await estimate(this.work + '/rolling', count)
+    const poses = await estimate(this.work + '/rolling', count, this.schedule.includes('_POSEMEM'))
     if (this.stopping || this.disabled || !poses.ok || (poses.igsFrames?.length ?? 0) < 10) { return }
     if (!this.job) {
       if (!this.model) { this.model = this.store.create(true) }
