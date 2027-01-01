@@ -46,6 +46,9 @@
 #ifdef K_BACKWARD_QUADS
 #define K_BACKWARD_VEC2
 #endif
+#ifdef K_BACKWARD_AXIS
+#define K_BACKWARD_WEAVE
+#endif
 #ifdef K_BACKWARD_WEAVE
 #define K_BACKWARD_FOLD
 #endif

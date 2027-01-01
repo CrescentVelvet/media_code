@@ -33,11 +33,19 @@
     if(hit0||hit1)
 #endif
     {
+#ifdef K_BACKWARD_AXIS
+        // Pair the same coordinate across pixels. Preserve the mask,
+        // adjoint recurrence, reduction tree and private write ownership.
+        vec2 dy=vec2(float(py0)+.5,float(py1)+.5)-uv.y;
+        vec2 qx=p.conic.x*dx+p.conic.y*dy, qy=p.conic.y*dx+p.conic.z*dy;
+        vec2 d2=max(vec2(0.),dx*qx+dy*qy);
+#else
         vec2 d0=vec2(dx,float(py0)+0.5-uv.y);
         vec2 d1=vec2(dx,float(py1)+0.5-uv.y);
         vec2 q0=conic_apply(p.conic.xyz,d0);
         vec2 q1=conic_apply(p.conic.xyz,d1);
         vec2 d2=max(vec2(0.0),vec2(dot(d0,q0),dot(d1,q1)));
+#endif
         vec2 kernel=exp2(-0.7213475204444817*d2);
         kernel=vec2(hit0?kernel.x:0.0,hit1?kernel.y:0.0);
         vec2 a=alphaScale*kernel, tr=vec2(tpre0,tpre1);
@@ -52,9 +60,15 @@
         tr*=1.0-a;
         tpre0=tr.x;tpre1=tr.y;
         ga=dot(adj,kernel);
+#ifdef K_BACKWARD_AXIS
+        vec2 mx=(adj*a)*qx,my=(adj*a)*qy;
+        gu=mx.x+mx.y; gv=my.x+my.y;
+        gs=dot(mx,qx); gxyyy=vec2(dot(mx,qy),dot(my,qy));
+#else
         vec2 m0=(adj.x*a.x)*q0,m1=(adj.y*a.y)*q1;
         gu=m0.x+m1.x;gv=m0.y+m1.y;
         gs=m0.x*q0.x+m1.x*q1.x;
         gxyyy=m0*q0.y+m1*q1.y;
+#endif
     }
 }
