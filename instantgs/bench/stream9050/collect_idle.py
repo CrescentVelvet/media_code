@@ -26,7 +26,11 @@ def spec(tag, case):
 
 def check_trace(folder, flags, key, actions):
     """Check all rates against the previous complete sweeps. Trace MSE has six significant digits."""
-    _, jobs, marks = read(folder / 'refine.json')
+    if '_COMPUTE' in flags:
+        _, jobs, counts = read(folder/'compute.json')
+        marks = list(zip((80,160,240), counts, strict=True))
+    else:
+        _, jobs, marks = read(folder / 'refine.json')
     assert len(jobs) == 240
     errors = [[0.] * 40 for _ in range(4)]
     confidence = [0.] * 40

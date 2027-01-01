@@ -12,7 +12,7 @@ from score_geometry import HERE, background, depth_maps
 
 
 @torch.no_grad()
-def score(root, groups):
+def score(root, groups, *, first=False):
     faces = read(HERE.parent/'face9050/face_boxes.json')
     rows = []
     for case, rects in read(HERE/'background_boxes.json').items():
@@ -22,10 +22,16 @@ def score(root, groups):
             cameras = data['c2w'], data['K']
         frames = [r['index'] for r in read(folder/'split.json')['hold']]
         for group in groups:
+            if first:
+                # The controls can differ by scene (e.g. the default curve
+                # is already one of the tested endpoints).
+                group = ''.join(k for k in group if (folder/k/'ok').is_file())
+                if len(group)<2:
+                    continue
             samples = []
             common = boxes.copy()
             for tag in group:
-                for step in (0, 80, 160, 240):
+                for step in ((0,) if first else (0, 80, 160, 240)):
                     base = folder/tag
                     ply = base/(f'refine{step}.ply' if step else 'scene.ply')
                     scores = base/f'step{step}' if step else base
@@ -42,7 +48,9 @@ def score(root, groups):
                     rows.append(dict(case=case, group=group, run=tag, extra=step, frame=frames[j],
                                      pixels=int(mask.sum()), mixed=round(100*mixed.mean(),6),
                                      mixedWrong=round(100*(mixed & wrong).mean(),6)))
-    save(root/'common.csv', rows)
+    if not rows:
+        raise ValueError('No matching trials')
+    save(root/('common_first.csv' if first else 'common.csv'), rows)
     print(len(rows), 'fixed-support comparisons')
 
 
@@ -50,9 +58,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
     parser.add_argument('--groups', nargs='+', default=['ABCDE','PQ'])
+    parser.add_argument('--first', action='store_true', help='Compare first displays on identical pixels')
     parser.add_argument('--cached-gsplat', action='store_true')
     args = parser.parse_args()
     if args.cached_gsplat:
         import gsplat_cuda
         sys.modules['gsplat.csrc'] = gsplat_cuda
-    score(args.root, args.groups)
+    score(args.root, args.groups, first=args.first)

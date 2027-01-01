@@ -13,13 +13,19 @@ from score_geometry import HERE, analyze, audit, background, depth_maps, studio
 
 
 @torch.no_grad()
-def score(root, tag, cases, *, opacity=False):
+def score(root, tag, cases, *, opacity=False, hold=False, surface=False):
     rows = []
     for case in cases:
         folder = root/case
         base = folder/tag
         assert (base/'ok').is_file()
-        assert '_FIX02' in read(base/'record.json')['recipe']
+        recipe = read(base/'record.json')['recipe']
+        if surface:
+            assert '_FIX' in recipe and '_SOFTFRONT' in recipe
+        elif hold:
+            assert tag in ('M','Y') and '_FIX' in recipe and '_COMPARE' in recipe
+        else:
+            assert '_FIX02' in recipe
         faces = read(HERE.parent/'face9050/face_boxes.json')[case]
         mask = background(read(HERE/'background_boxes.json')[case], faces)
         c2w, k, rgb = studio.read_input(folder/'input.bin')
@@ -31,6 +37,8 @@ def score(root, tag, cases, *, opacity=False):
         common = mask.copy()
         models = {}
         variants = ('raw','scene','plain','refine240') if opacity else ('raw','wide','local','refine240')
+        if surface:
+            variants = ('raw','scene')
         for variant in variants:
             ply = base/(variant+'.ply')
             dest = base/'controls'/variant
@@ -47,7 +55,12 @@ def score(root, tag, cases, *, opacity=False):
             common &= alpha.cpu().numpy() >= .9
             mse = np.stack([np.load(dest/f'mse_{i+40}.npy') for i in range(5)])
             models[variant] = meta,facescores,geo,cv.cpu().numpy(),mse
-        if opacity:
+        if surface:
+            assert models['raw'][0]['points']==models['scene'][0]['points']
+        elif hold:
+            # Different positions can also change the existing depth vote.
+            assert all(value[0]['points'] > 0 for value in models.values())
+        elif opacity:
             for a,b in (('raw','scene'),('plain','refine240')):
                 assert models[a][0]['points']==models[b][0]['points']
         else:
@@ -71,7 +84,8 @@ def score(root, tag, cases, *, opacity=False):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root',type=Path)
-    parser.add_argument('--tag',choices=['C','D','L'],default='D')
+    parser.add_argument('--tag',choices=['C','D','L','M','Y','W','X','G','H','J'],default='D')
+    parser.add_argument('--hold',action='store_true',help='Score matched convergence controls')
     parser.add_argument('--cases',nargs='+',choices=['004','034','037'],default=['004','034','037'])
     parser.add_argument('--cached-gsplat',action='store_true')
     args = parser.parse_args()
@@ -80,4 +94,7 @@ if __name__ == '__main__':
     if args.cached_gsplat:
         import gsplat_cuda
         sys.modules['gsplat.csrc'] = gsplat_cuda
-    score(args.root,args.tag,args.cases,opacity=args.tag=='L')
+    if args.tag in ('M','Y') and not args.hold:
+        parser.error('M and Y require --hold')
+    score(args.root,args.tag,args.cases,opacity=args.tag=='L' and not args.hold,
+          hold=args.hold,surface=args.tag in ('W','X','G','H','J'))

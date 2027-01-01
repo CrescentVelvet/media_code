@@ -111,10 +111,31 @@ def read_trials(root, trials, recipe_for, partial=False, camera_check=None):
             fps = round(counters[0]*1000/(c['finish']-c['start']), 3) if counters else ''
             key = dict(case=case, run=tag)
             base = quality(f, f/'scene.ply', frames, t['numSplats'], dict(**key, extra=0), views)
-            runs.append(dict(**key, steps=n, captureMs=c['stop']-c['start'], firstMs=a['firstFrameMs']+a['reviewMs'],
+            compute = '_COMPUTE' in flags
+            first_ms = '' if compute else a['firstFrameMs']+a['reviewMs']
+            runs.append(dict(**key, steps=n, captureMs=c['stop']-c['start'], firstMs=first_ms,
                              beforeFinal=len(early), byStop=sum(x <= c['stop'] for x in early), fps=fps,
                              **dict(zip(('rendered','over50','over67','over100'), counters or ['']*4)),
                              gpuMs=t['vkTrainSegGpuMs'], **base, **drift))
+            if compute:
+                assert not counters and '_MOTION' not in flags and '_FIX' in flags
+                ready, jobs, counts = read(f/'compute.json')
+                assert ready > c['stop'] and not a.get('firstFrameMs')
+                if '_VIEWMORE' in flags:
+                    assert [j[2] for j in jobs] == list(range(1,241))
+                    assert all(x[1] <= y[0] for x,y in zip(jobs,jobs[1:]))
+                    for i in range(0,240,20):
+                        assert sorted(v for j in jobs[i:i+20] for v in j[3:5]) == list(range(40))
+                    for k,count in zip((80,160,240),counts,strict=True):
+                        cur = quality(f/f'step{k}', f/f'refine{k}.ply', frames, count, dict(**key,extra=k), views)
+                        levels.append(dict(**key, extra=k, afterFirstMs='', afterStartMs=jobs[k-1][1]-ready,
+                                           workMs=sum(j[1]-j[0] for j in jobs[:k]), gpuMs=jobs[k-1][5],
+                                           loadMs='', degree=3, yawChange='', pitchChange='',
+                                           deltaFull=round(cur['full']-base['full'],6),
+                                           deltaFace=round(cur['face']-base['face'],6), **cur))
+                else:
+                    assert not jobs and not counts
+                continue
             if '_MOTION' not in flags:
                 continue
             jobs = []
