@@ -143,7 +143,7 @@ template<class Row>
 static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& old,
                        const std::vector<View>& now,IgsVkTrainer& gpu,std::ostringstream& report,
                        LiveBatch& batch,bool inject,bool retain,bool parallelCopy,bool layers,
-                       std::vector<Row>& states,const LiveFaceGuard& faceGuard,int shield) {
+                       std::vector<Row>& states,LiveVotes* votes,const LiveFaceGuard& faceGuard,int shield) {
     constexpr bool compact=std::is_same_v<Row,IgsRebaseRow>;
     report<<R"(,"compact":)"<<int(compact);
     if(a.rawPaths.size()!=old.size() || b.rawPaths.size()!=now.size())return false;
@@ -241,7 +241,7 @@ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& ol
                 std::vector<int> common;
                 common.reserve(matches.size());
                 for(const auto& m:matches)common.push_back(m.dst);
-                ranks=RetainLive(states,now,common,report,layers);
+                ranks=RetainLive(states,now,common,report,layers,votes);
                 const double protectStart=MonoNowMs();
                 if(shield>0)faceGuard.apply(b,now,states,ranks,shield*.01f,report);
                 protectMs=MonoNowMs()-protectStart;

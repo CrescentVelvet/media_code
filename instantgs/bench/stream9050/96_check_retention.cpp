@@ -126,5 +126,26 @@ int main() {
     assert(score(true)==score(false));
     for(auto& g:scene)g=supported;
     assert(score(true)==score(false));
+    // Deliberately reuse stale cells across changes of size, projection,
+    // layer and opacity. Check each score as well as all camera totals.
+    LiveVotes cache;
+    for(int count:{46504,59435,64000,1025,64000}) {
+        scene.resize(count);
+        for(int i=0;i<count;++i) {
+            auto& g=scene[i];
+            g=i%5?bg:supported;
+            g.pSigma[0]=float((i*71)%660-330);
+            g.pSigma[1]=float((i*53)%660-330);
+            if(i%11==0)g.pSigma[2]=-1;
+            if(i%7==0)g.colorAlpha[1]=0;
+            g.flags[0]=i%30;
+        }
+        for(bool layered:{true,false,true}) {
+            std::ostringstream a,b;
+            auto serial=RetainLive(scene,views,shared,a,layered);
+            auto cached=RetainLive(scene,views,shared,b,layered,&cache);
+            assert(serial==cached && a.str()==b.str());
+        }
+    }
     std::puts("retention: projection bounds, visibility, color and coverage OK");
 }

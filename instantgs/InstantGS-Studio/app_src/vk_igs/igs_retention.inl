@@ -15,12 +15,19 @@ struct LiveCell {
     }
 };
 
+struct LiveVotes {
+    enum Plane:uint8_t { Shared, Front, Back, Hidden, WeakFront };
+    struct Evidence {float match=0,space=0,z=0,mismatch=0,width=0;uint16_t cell=0;Plane layer=Shared;};
+    std::vector<Evidence> obs;
+    struct Counts {int matched=0,seen=0,front=0,far=0,hidden=0;};
+};
+
 // Reuse visibility accumulated by the trainer. Use the current pose
 // solution for all projections, even for the common cameras.
 template<class Row=IgsGaussGpu>
 static std::vector<float> RetainLive(const std::vector<Row>& states,
         const std::vector<View>& now,const std::vector<int>& common,
-        std::ostringstream& report,bool layers=false) {
+        std::ostringstream& report,bool layers=false,LiveVotes* scratch=nullptr) {
     const double tic=MonoNowMs();
     // One disjoint row per view. RebaseLive already checked for >= 4 matches.
     constexpr int grid=6,side=W/grid;
@@ -28,10 +35,13 @@ static std::vector<float> RetainLive(const std::vector<Row>& states,
     const int n=int(states.size());
     if(common.size()<2 || !n)return {};
     const int samples=std::min(6,int(common.size()));
-    enum Plane:uint8_t { Shared, Front, Back, Hidden, WeakFront };
-    struct Evidence {float match=0,space=0,z=0,mismatch=0,width=0;uint16_t cell=0;Plane layer=Shared;};
-    // Cell zero is reserved for invalid and off-screen projections.
-    std::vector<Evidence> obs(n*samples);
+    constexpr auto Shared=LiveVotes::Shared,Front=LiveVotes::Front,Back=LiveVotes::Back;
+    constexpr auto WeakFront=LiveVotes::WeakFront,Hidden=LiveVotes::Hidden;
+    // A zero cell invalidates every other field in the row.
+    LiveVotes temp;
+    auto& obs=(scratch?*scratch:temp).obs;
+    if(scratch && obs.empty())obs.reserve(64000*6);
+    obs.resize(n*samples);
     TrainFor(samples,[&](int k,int){
         const auto& view=now[common[k*(common.size()-1)/(samples-1)]];
         std::vector<float> mass(side*side+1),depth(side*side+1);
@@ -39,6 +49,8 @@ static std::vector<float> RetainLive(const std::vector<Row>& states,
         auto* row=obs.data()+k*n;
         for(int i=0;i<n;++i) {
             const auto& g=states[i];
+            row[i].cell=0;
+            row[i].layer=Shared;
             V p=view.camera({g.pSigma[0],g.pSigma[1],g.pSigma[2]});
             if(p.z<=.01f)continue;
             float x=view.fx*p.x/p.z+view.cx,y=view.fy*p.y/p.z+view.cy;
@@ -106,18 +118,19 @@ static std::vector<float> RetainLive(const std::vector<Row>& states,
         }
     });
     std::vector<float> ranks(n);
-    int matched=0,seen=0,front=0,far=0,hidden=0;
-    for(int i=0;i<n;++i) {
+    // Reduce in contiguous point ranges. The six camera contributions
+    // are still accumulated in exactly the original order for each row.
+    auto score=[&](int i,LiveVotes::Counts& stats) {
         const auto& g=states[i];
         int weak=0;
         float best=0,second=0,nearMismatch=0,broad=0;
         for(int j=0;j<samples;++j) {
             const auto& o=obs[j*n+i];
             if(!o.cell)continue;
-            front+=(o.layer==Front || o.layer==WeakFront);
+            stats.front+=(o.layer==Front || o.layer==WeakFront);
             weak+=o.layer==WeakFront;
-            far+=o.layer==Back;
-            hidden+=o.layer==Hidden;
+            stats.far+=o.layer==Back;
+            stats.hidden+=o.layer==Hidden;
             nearMismatch+=o.mismatch;
             broad=std::max(broad,o.width*o.space*(.7f+.3f*o.match));
             if(o.match>best){second=best;best=o.match;}
@@ -135,9 +148,24 @@ static std::vector<float> RetainLive(const std::vector<Row>& states,
         // Two independent weak votes saturate the discount. Strong
         // matches in two other cameras override it.
         ranks[i]-=.32f*std::min(1.f,.5f*weak)*(1.f-second);
-        matched+=second>.25f;
-        seen+=g.flags[0]>0;
-    }
+        stats.matched+=second>.25f;
+        stats.seen+=g.flags[0]>0;
+    };
+    LiveVotes::Counts total;
+    if(scratch) {
+        constexpr int chunk=512;
+        std::vector<LiveVotes::Counts> parts((n+chunk-1)/chunk);
+        TrainFor(int(parts.size()),[&](int k,int){
+            LiveVotes::Counts local;
+            for(int i=k*chunk;i<std::min(n,(k+1)*chunk);++i)score(i,local);
+            parts[k]=local;
+        });
+        for(const auto& part:parts) {
+            total.front+=part.front; total.far+=part.far; total.hidden+=part.hidden;
+            total.matched+=part.matched; total.seen+=part.seen;
+        }
+    } else for(int i=0;i<n;++i)score(i,total);
+    const auto& [matched,seen,front,far,hidden]=total;
     report<<R"(,"layerMode":)"<<(layers?17:0)<<R"(,"frontObs":)"<<front
           <<R"(,"backObs":)"<<far<<R"(,"hiddenObs":)"<<hidden;
     report<<R"(,"match2":)"<<matched<<R"(,"seen":)"<<seen<<R"(,"retainMs":)"<<MonoNowMs()-tic;

@@ -3072,6 +3072,8 @@ void Execute(void *,void *ptr) {
     const int bankMode=quickLive?knob("_XFER",2):0;
     std::vector<IgsGaussGpu> liveState;
     std::vector<IgsRebaseRow> compactState;
+    LiveVotes voteCache;
+    const bool reuseVotes=quickLive && j.name.find("_FASTKEEP")!=std::string::npos;
     if(bankMode==1)liveState.reserve(model.liveLimit);
     if(bankMode==2)compactState.reserve(model.liveLimit);
     const bool requestLock=quickLive && j.name.find("_SYNCPOSE")!=std::string::npos;
@@ -3139,13 +3141,16 @@ void Execute(void *,void *ptr) {
                 if(j.name.find("_REBASE")!=std::string::npos && step) {
                     auto rebase=[&](auto& rows) {
                         return RebaseLive(input,next,views,updated,*vkTrainer,streamLog,batch,injectLive,
-                                          retainLive,parallelCopy,splitLive,rows,faceGuard,locked?shield:0);
+                                          retainLive,parallelCopy,splitLive,rows,reuseVotes?&voteCache:nullptr,faceGuard,locked?shield:0);
                     };
                     if(!(bankMode==2?rebase(compactState):rebase(liveState)))
                         return fail("Unstable online pose registration");
                 }
                 if(final || !bankMode)std::vector<IgsGaussGpu>().swap(liveState);
-                if(final)std::vector<IgsRebaseRow>().swap(compactState);
+                if(final) {
+                    std::vector<IgsRebaseRow>().swap(compactState);
+                    voteCache=LiveVotes{};
+                }
                 if(final) {
                     std::vector<IgsFloat4> centers;
                     for(const auto& v:updated)centers.push_back({v.eye.x,v.eye.y,v.eye.z,0.f});
