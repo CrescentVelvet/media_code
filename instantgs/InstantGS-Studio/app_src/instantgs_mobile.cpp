@@ -3067,6 +3067,8 @@ void Execute(void *,void *ptr) {
         cursor=available.size();
     };
     if(online)resetPairs();
+    const int shield=quickLive?knob("_SHIELD",50):0;
+    LiveFaceGuard faceGuard;
     const bool requestLock=quickLive && j.name.find("_SYNCPOSE")!=std::string::npos;
     bool locked=requestLock && plus36 && n==16 && pairSteps==QuickPosePlan::steps &&
                 visitRate==25 && finalRate==40 && !catchUp && !highVisitRate;
@@ -3128,8 +3130,10 @@ void Execute(void *,void *ptr) {
                 streamLog<<(streamLog.tellp()>0?",":"")<<R"({"at":)"<<step<<R"(,"from":)"<<n
                          <<R"(,"to":)"<<count<<R"(,"final":)"<<int(final)
                          <<R"(,"built":)"<<buildStep<<R"(,"buildMs":)"<<batch.buildMs;
+                if(locked && shield>0)faceGuard.read(window);
                 if(j.name.find("_REBASE")!=std::string::npos && step &&
-                   !RebaseLive(input,next,views,updated,*vkTrainer,streamLog,batch,injectLive,retainLive,parallelCopy,splitLive))
+                   !RebaseLive(input,next,views,updated,*vkTrainer,streamLog,batch,injectLive,retainLive,parallelCopy,splitLive,
+                               faceGuard,locked?shield:0))
                     return fail("Unstable online pose registration");
                 if(final) {
                     std::vector<IgsFloat4> centers;

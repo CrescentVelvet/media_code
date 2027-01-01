@@ -147,6 +147,7 @@ export class CaptureTraining {
   private work: string
   private store: StudioStore
   private next: number = 0
+  private detecting?: Promise<void>
   private publishing: boolean = false
   private stopping: boolean = false
   private releasing?: Promise<void>
@@ -195,6 +196,12 @@ export class CaptureTraining {
     if (!this.next) {
       this.next = this.schedule.includes('_HEAD16') ? 16 : this.schedule.includes('_HEAD10') ? 10 : 12
     }
+    // Sample nine already closed RGB files. Do not await detection in poll,
+    // pose publication, or the final pose handoff.
+    if (!this.detecting && this.job && saved >= 25 && saved < 32 && this.schedule.includes('_SHIELD')) {
+      this.detecting = prepareFaceWeights(this.work, this.work + '/rolling',
+        [0, 3, 6, 9, 12, 15, 18, 21, 24], () => this.stopping || this.disabled)
+    }
     if (this.publishing || saved < this.next || this.next > 36) { return }
     const count = this.next
     // Retry at 12 if the first 10 frames do not yield 10 valid poses.
@@ -219,6 +226,7 @@ export class CaptureTraining {
   }
 
   private async releaseLinks(): Promise<void> {
+    if (this.detecting) { await this.detecting }
     const tmp = this.work + '/rolling'
     try {
       if (fs.accessSync(tmp)) { await fs.rmdir(tmp) }

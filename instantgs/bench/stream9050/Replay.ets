@@ -100,6 +100,10 @@ export async function playCapture(store: StudioStore, item: StudioItem, spec: st
       const begin = Date.now()
       await fs.copyFile(dir + name, tmp + name)
       writes.push(Date.now() - begin)
+      // Scheduled pose publications alone miss the detector's frame-25 window.
+      if (controller && spec.includes('_SHIELD') && i + 1 === 25) {
+        controller.poll(25, frames.length)
+      }
       if (live && planned.includes(i + 1)) {
         if (worker) { await worker }
         worker = push(i + 1)

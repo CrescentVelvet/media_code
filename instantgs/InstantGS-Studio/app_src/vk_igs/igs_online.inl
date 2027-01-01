@@ -75,12 +75,73 @@ static LiveBatch BuildLive(Input next,std::vector<std::string> previous,bool inj
 
 #include "igs_retention.inl"
 
+// Optional sparse training-frame detections. No wait on the training path:
+// the detector atomically publishes a complete file or we skip this update.
+struct LiveFaceGuard {
+    struct Box {float x=0,y=0,w=0,h=0;};
+    Box boxes[9]{};
+    bool loaded=false;
+    int elapsed=0,errors=0;
+    void read(const std::string& window) {
+        if(loaded)return;
+        FILE* file=std::fopen((window+"/face_weights.txt").c_str(),"r");
+        if(!file)return;
+        int n=0;
+        bool ok=std::fscanf(file,"%d%d%d",&n,&elapsed,&errors)==3 && n==9;
+        for(auto& b:boxes) {
+            if(!ok || std::fscanf(file,"%f%f%f%f",&b.x,&b.y,&b.w,&b.h)!=4 ||
+               !(b.x>=0 && b.y>=0 && b.w>=0 && b.h>=0 && b.x+b.w<=1.001f && b.y+b.h<=1.001f)) {
+                ok=false;break;
+            }
+        }
+        std::fclose(file);
+        loaded=ok;
+    }
+
+    void apply(const Input& next,const std::vector<View>& views,
+               const std::vector<IgsGaussGpu>& states,std::vector<float>& ranks,
+               float boost,std::ostringstream& report) const {
+        int ids[9]{},count=0;
+        if(loaded && ranks.size()==states.size())for(int k=0;k<9;++k) {
+            char name[32];
+            std::snprintf(name,sizeof(name),"raw_%04d.rgb",3*k);
+            if(3*k>=int(views.size()) || LiveLeaf(next.rawPaths[3*k])!=name) {
+                count=0;break;
+            }
+            if(boxes[k].w>0 && boxes[k].h>0)ids[count++]=k;
+        }
+        std::array<int,Threads> tally{};
+        if(count>=3)TrainFor(int(states.size()),[&](int i,int tid) {
+            const auto& g=states[i];
+            if(g.flags[0]<2)return;
+            int votes=0;
+            for(int j=0;j<count;++j) {
+                int k=ids[j];
+                const auto& b=boxes[k];
+                const auto& v=views[3*k];
+                V p=v.camera({g.pSigma[0],g.pSigma[1],g.pSigma[2]});
+                if(p.z<=.01f)continue;
+                float x=(v.fx*p.x/p.z+v.cx)/W,y=(v.fy*p.y/p.z+v.cy)/W;
+                if(x>=b.x && x<b.x+b.w && y>=b.y && y<b.y+b.h && ++votes==3) {
+                    ranks[i]+=boost;
+                    ++tally[tid];
+                    break;
+                }
+            }
+        });
+        report<<R"(,"shieldBoxes":)"<<count<<R"(,"shieldMs":)"<<elapsed
+              <<R"(,"shielded":)"<<std::accumulate(tally.begin(),tally.end(),0);
+    }
+};
+
+
 // Register the two pose solutions using shared camera identities. Geometry
 // lives in the solver frame, so never infer scale from the depth histogram
 // of a moving camera. Splat order and the higher-order SH planes stay fixed.
 static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& old,
                        const std::vector<View>& now,IgsVkTrainer& gpu,std::ostringstream& report,
-                       LiveBatch& batch,bool inject,bool retain,bool parallelCopy,bool layers) {
+                       LiveBatch& batch,bool inject,bool retain,bool parallelCopy,bool layers,
+                       const LiveFaceGuard& faceGuard,int shield) {
     if(a.rawPaths.size()!=old.size() || b.rawPaths.size()!=now.size())return false;
     struct Match {int src,dst;};
     std::vector<Match> matches;
@@ -169,6 +230,7 @@ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& ol
                 common.reserve(matches.size());
                 for(const auto& m:matches)common.push_back(m.dst);
                 ranks=RetainLive(states,now,common,report,layers);
+                if(shield>0)faceGuard.apply(b,now,states,ranks,shield*.01f,report);
             }
             std::nth_element(ids.begin(),ids.begin()+count,ids.end(),[&](auto u,auto v) {
                 if(!ranks.empty())return ranks[u]<ranks[v];
