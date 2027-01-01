@@ -64,7 +64,7 @@ async function run(scenario) {
   assert.ok(!quick.includes('_FIRSTVIEW') && !quick.includes('_VIEWPACK'))
   assert.ok(!original.includes('_SYNCPOSE') && !original.includes('_SHIELD'))
   assert.ok(!quick.includes('_PBANK') && !original.includes('_LAYERS') && !original.includes('_FARB'))
-  assert.ok(original.startsWith('QP600_') && original.endsWith('_DEBT14_COVER16_POSEMEM_METAMEM_BATCH02_XFER02_PACED_CADENCE_GATE09_TRCUT02'))
+  assert.ok(original.startsWith('QP600_') && original.endsWith('_DEBT14_COVER16_POSEMEM_METAMEM_BATCH02_XFER02_PACED_CADENCE_GATE09_TRCUT02_LATESPLIT'))
   assert.ok(original.includes('_CV26_') && !original.includes('_CV22_'))
   for (const tag of ['_GROW', '_SH3', '_GPU80', '_DUO', '_GPUD', '_REBASE', '_INJECT', '_HEAD10']) {
     assert.ok(original.includes(tag))
@@ -72,7 +72,7 @@ async function run(scenario) {
   const idle = new CaptureTraining(store, clip, false, true).schedule
   assert.equal(idle, original + '_VIEWMORE_IDLE240_IDLEADAPT_IDLECOVER_IDLEHOLD_IDLEFIT_LOCALSAFE_DEPTHVOTE')
   const high = new CaptureTraining(store, clip, false, false, true).schedule
-  assert.equal(high, original + '_BIG16_HD432')
+  assert.equal(high, original.split('_LATESPLIT')[0] + '_BIG16_HD432')
   assert.equal(new CaptureTraining(store, clip, false, true, true).schedule, high + '_VIEWMORE_IDLE240')
   assert.equal(new CaptureTraining(store, clip, true, true, true).schedule, quick)
   const offline = context.exports.recipe(2, 0)

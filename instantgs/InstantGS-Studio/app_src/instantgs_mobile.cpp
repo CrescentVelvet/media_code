@@ -2581,7 +2581,12 @@ void Execute(void *,void *ptr) {
         trainEnd=sn+fullN;
         lastVisit.swap(last);
     };
+    // Optional control: keep the pose arrival and every pair unchanged.
+    // Move one split within its interval so new rows see at least 8 pairs.
+    int shiftedSplit=0;
     auto densifyAt=[&](int stepNo) {
+        if(shiftedSplit && stepNo==shiftedSplit)return false;
+        if(shiftedSplit && stepNo==shiftedSplit+8)return true;
         return !fixedPool && stepNo>=densifyStart && stepNo<=densifyEnd && ((stepNo-densifyStart)%densifyInterval==0);
     };
     auto structureAt=[&](int stepNo) {
@@ -3194,6 +3199,13 @@ void Execute(void *,void *ptr) {
                 auto& updated=batch.views;
                 const bool final=next.directory==j.work;
                 const int count=int(updated.size());
+                if(!final && n==24 && count==32 && goal && cover && pairSteps==600 && quarterSteps==300 &&
+                   densifyStart==60 && densifyInterval==24 && densifyEnd==450 &&
+                   step>=quarterSteps && j.name.find("_LATESPLIT")!=std::string::npos) {
+                    const int next=step+24-(step-densifyStart)%24;
+                    if(next-step<=8 && next+8<=densifyEnd && !structureAt(next+8) &&
+                       !pruneAt(next+8) && !resetAt(next+8))shiftedSplit=next;
+                }
                 if(batch.depths.size()<12)return fail("Missing online scale");
                 streamLog<<(streamLog.tellp()>0?",":"")<<R"({"at":)"<<step<<R"(,"from":)"<<n
                          <<R"(,"to":)"<<count<<R"(,"final":)"<<int(final)
