@@ -2748,7 +2748,7 @@ void Execute(void *,void *ptr) {
     // and all per-camera IM01 scores at the original visibility thresholds.
     const int gate=online?knob("_GATE",60):0;
     const int transGate=online?knob("_TRCUT",60):0;
-    if(transGate && (!gate || transGate<3))return fail("TRCUT needs GATE");
+    if(transGate && (!gate || transGate<2))return fail("TRCUT needs GATE");
     if(gate && (gate<3 || pairSteps!=600 || !maskLast || hiVariant!=24u ||
                 !dualGpu || fullN!=40 || lowSteps!=480 || timed || replay))
         return fail("GATE needs the 600-step online 336 recipe");
@@ -3317,7 +3317,8 @@ void Execute(void *,void *ptr) {
                     // GATE03 isolates residual transmittance. Keep the
                     // projection support and per-hit threshold unchanged.
                     d.visibility=gate==3?.003f:gate*.001f;
-                    d.transmittance=(transGate?transGate:gate)*.001f;
+                    // TRCUT02 keeps the default termination test bit-for-bit.
+                    d.transmittance=transGate==2?.002f:(transGate?transGate:gate)*.001f;
                 }
                 if(imQuality && d.high) {
                     if(timed || lastVisit[plan[k].ia]==k)d.scoreA=plan[k].ia;
