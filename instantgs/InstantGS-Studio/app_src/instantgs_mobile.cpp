@@ -3079,8 +3079,10 @@ void Execute(void *,void *ptr) {
     const bool requestLock=quickLive && j.name.find("_SYNCPOSE")!=std::string::npos;
     bool locked=requestLock && plus36 && n==16 && pairSteps==QuickPosePlan::steps &&
                 visitRate==25 && finalRate==40 && !catchUp && !highVisitRate;
+    int tailEdits=0;
     if(locked) {
         adjusted=QuickPosePlan::build(plan);
+        tailEdits=QuickPosePlan::reinforceEnd(adjusted,knob("_ENDHD",4));
         if(adjusted.empty())return fail("Invalid fixed quick pairs");
     }
     std::ostringstream streamLog;
@@ -3833,7 +3835,7 @@ void Execute(void *,void *ptr) {
         r<<R"(,"debtGoal":)"<<goal<<R"(,"midTransfers":)"<<midTransfers
          <<R"(,"coverGoal":)"<<cover<<R"(,"highTransfers":)"<<highTransfers;
         if(goal && dumpPairs)r<<R"(,"forecast":[)"<<forecastLog.str()<<']';
-        if(requestLock)r<<R"(,"poseLocked":)"<<int(locked);
+        if(requestLock)r<<R"(,"poseLocked":)"<<int(locked)<<R"(,"tailEdits":)"<<(locked?tailEdits:0);
         if(dumpPairs)r<<R"(,"visitPairs":[)"<<visitLog.str()<<']';
     }
     if(online)r<<R"(,"stream":[)"<<streamLog.str()<<R"(],"beforeFinal":)"<<earlySteps

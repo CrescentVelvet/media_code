@@ -166,6 +166,45 @@ struct QuickPosePlan {
     static int limit(int n) {return n==16?first:n==32?second:last;}
     static int next(int n) {return n==16?32:n==32?36:40;}
 
+    // Only the eight HD steps before the last two complete sweeps can
+    // donate visits. Never change an IM01 final read or exhaust a donor.
+    static int reinforceEnd(std::vector<VisitBudget::Pair>& plan,int count) {
+        if(plan.size()!=steps || count<=0)return 0;
+        std::array<int,40> visits{},hd{};
+        for(int k=0;k<steps;++k)for(auto i:plan[k]) {
+            if(i>=40)return 0;
+            ++visits[i];
+            if(k>=192)++hd[i];
+        }
+        bool used[8]{};
+        int changed=0;
+        for(int pass=0;pass<std::min(4,count);++pass) {
+            uint32_t target=39-pass%2;
+            int at=-1,side=0,best=0;
+            for(int k=192;k<200;++k) {
+                if(used[k-192])continue;
+                bool nearby=false;
+                for(int p=k-1;p<=k+1;++p)
+                    nearby|=plan[p][0]==target || plan[p][1]==target;
+                if(nearby)continue;
+                for(int j=0;j<2;++j) {
+                    const auto old=plan[k][j];
+                    if(old<32 && hd[old]>2 && visits[old]>visits[target]+1 && visits[old]>best) {
+                        at=k; side=j; best=visits[old];
+                    }
+                }
+            }
+            if(at<0)continue;
+            auto& current=plan[at][side];
+            --hd[current]; --visits[current];
+            current=target;
+            ++hd[current]; ++visits[current];
+            used[at-192]=true;
+            ++changed;
+        }
+        return changed;
+    }
+
     // Build the whole two-view sequence before the first submit. The same
     // shuffled sweeps and visit credits as the adaptive path now advance
     // only at fixed step boundaries. Preserve the final IM01 reads.

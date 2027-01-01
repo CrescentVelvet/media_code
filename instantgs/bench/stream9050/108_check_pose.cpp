@@ -52,6 +52,20 @@ int main() {
         if(k>=192)assert(int(a)==full[k].ia && int(b)==full[k].ib);
     }
     for(int i=0;i<40;++i)assert(reference.visits(i)>0);
+    for(int count:{1,2,4}) {
+        auto adjusted=fixed;
+        int edits=QuickPosePlan::reinforceEnd(adjusted,count), diff=0;
+        assert(edits>0 && edits<=count);
+        for(int k=0;k<240;++k)for(int j=0;j<2;++j) {
+            uint32_t target=adjusted[k][j];
+            if(target==fixed[k][j])continue;
+            assert(k>=192 && k<200 && target>=38 && target<40);
+            assert(adjusted[k][1-j]!=target);
+            for(int p:{k-1,k+1})assert(adjusted[p][0]!=target && adjusted[p][1]!=target);
+            ++diff;
+        }
+        assert(diff==edits);
+    }
     full.pop_back();
     assert(QuickPosePlan::build(full).empty());
     std::puts("Fixed 80/120/168, 240 pairs and final 48 intact");
