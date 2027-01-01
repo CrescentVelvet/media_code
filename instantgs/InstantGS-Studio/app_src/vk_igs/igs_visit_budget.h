@@ -160,4 +160,47 @@ public:
     int visits(int i) const { return count[id[i]]; }
 };
 
+
+struct QuickPosePlan {
+    static constexpr int steps=240, first=80, second=120, last=168;
+    static int limit(int n) {return n==16?first:n==32?second:last;}
+    static int next(int n) {return n==16?32:n==32?36:40;}
+
+    // Build the whole two-view sequence before the first submit. The same
+    // shuffled sweeps and visit credits as the adaptive path now advance
+    // only at fixed step boundaries. Preserve the final IM01 reads.
+    template<class Plan>
+    static std::vector<VisitBudget::Pair> build(const Plan& base) {
+        if(base.size()!=steps)return {};
+        std::vector<VisitBudget::Pair> result(steps);
+        std::vector<std::string> ids;
+        VisitBudget budget;
+        std::mt19937 rng(6060);
+        std::vector<uint32_t> pool;
+        size_t cursor=0;
+        for(int k=0;k<steps;++k) {
+            int n=k<first?16:k<second?32:k<last?36:40;
+            if(int(ids.size())!=n) {
+                while(int(ids.size())<n)ids.push_back(std::to_string(ids.size()));
+                if(!budget.bind(ids,n))return {};
+                pool.resize(n);
+                for(int i=0;i<n;++i)pool[i]=uint32_t(i);
+                cursor=pool.size();
+            }
+            auto& p=result[k];
+            if(k<last) {
+                if(cursor+2>pool.size()) {
+                    std::shuffle(pool.begin(),pool.end(),rng);
+                    cursor=0;
+                }
+                p={pool[cursor],pool[cursor+1]};
+                cursor+=2;
+            } else p={uint32_t(base[k].ia),uint32_t(base[k].ib)};
+            budget.assign(p[0],p[1],k<last?25:k<192?40:0);
+            if(p[0]>=uint32_t(n) || p[1]>=uint32_t(n) || p[0]==p[1])return {};
+        }
+        return result;
+    }
+};
+
 } // namespace loopgs::igs

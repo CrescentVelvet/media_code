@@ -3067,6 +3067,13 @@ void Execute(void *,void *ptr) {
         cursor=available.size();
     };
     if(online)resetPairs();
+    const bool requestLock=quickLive && j.name.find("_SYNCPOSE")!=std::string::npos;
+    bool locked=requestLock && plus36 && n==16 && pairSteps==QuickPosePlan::steps &&
+                visitRate==25 && finalRate==40 && !catchUp && !highVisitRate;
+    if(locked) {
+        adjusted=QuickPosePlan::build(plan);
+        if(adjusted.empty())return fail("Invalid fixed quick pairs");
+    }
     std::ostringstream streamLog;
     double firstSubmit=0, captureGpu=0, peakChunk=0;
     std::ostringstream earlyTimes;
@@ -3092,6 +3099,14 @@ void Execute(void *,void *ptr) {
                     if(count<10 || count>40 || next.rgb.size()!=count || next.rawPaths.size()!=count ||
                        next.landmarks.size()<24 || (final && count!=40))
                         return fail("Incomplete online pose update");
+                    // Never wait for a skipped prefix or apply its sequence
+                    // to reordered cameras. Continue with the live budget.
+                    if(locked) {
+                        locked=int(count)==QuickPosePlan::next(n) && final==(count==40);
+                        for(int i=0;locked && i<n;++i)
+                            locked=LiveLeaf(input.rawPaths[i])==LiveLeaf(next.rawPaths[i]);
+                        if(!locked)adjusted.clear();
+                    }
                     buildStep=step;
                     // Deferred fallback also handles thread resource pressure.
                     const auto policy=parallelBuild ? std::launch::async | std::launch::deferred
@@ -3101,7 +3116,7 @@ void Execute(void *,void *ptr) {
                                         quickLive && j.name.find("_NOVEL")!=std::string::npos,guardHorizon);
                 }
             }
-            if(building.valid() && (step>=lowSteps ||
+            if(building.valid() && (!locked || step>=QuickPosePlan::limit(n)) && (step>=lowSteps ||
                 building.wait_for(std::chrono::seconds(0))!=std::future_status::timeout)) {
                 const double change=MonoNowMs();
                 auto batch=building.get();
@@ -3148,7 +3163,7 @@ void Execute(void *,void *ptr) {
             }
             // Pace by actual registered cameras. Save mid-resolution
             // slots for late surfaces and every HD step for the final poses.
-            const int prefixEnd=!quickLive?lowSteps:
+            const int prefixEnd=locked?QuickPosePlan::limit(n):!quickLive?lowSteps:
                 (n<16?60:n<24?80:n<32?128:plus36 && n<36?150:lowSteps-reserveMid);
             if(!finalized && step>=prefixEnd) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(4));
@@ -3186,7 +3201,7 @@ void Execute(void *,void *ptr) {
                 if(adaptiveViews && k>=quarterSteps && k<pairSteps-n && k<lastVisit[plan[k].ia] && k<lastVisit[plan[k].ib])
                     progress.assign(plan[k].ia,plan[k].ib,k);
                 d.viewA=uint32_t(plan[k].ia); d.viewB=uint32_t(plan[k].ib);
-                if(!finalized) {
+                if(!finalized && !locked) {
                     if(cursor+2>available.size()) {
                         std::shuffle(available.begin(),available.end(),liveRng);
                         cursor=0;
@@ -3798,6 +3813,7 @@ void Execute(void *,void *ptr) {
         r<<R"(,"debtGoal":)"<<goal<<R"(,"midTransfers":)"<<midTransfers
          <<R"(,"coverGoal":)"<<cover<<R"(,"highTransfers":)"<<highTransfers;
         if(goal && dumpPairs)r<<R"(,"forecast":[)"<<forecastLog.str()<<']';
+        if(requestLock)r<<R"(,"poseLocked":)"<<int(locked);
         if(dumpPairs)r<<R"(,"visitPairs":[)"<<visitLog.str()<<']';
     }
     if(online)r<<R"(,"stream":[)"<<streamLog.str()<<R"(],"beforeFinal":)"<<earlySteps
