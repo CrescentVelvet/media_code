@@ -3069,9 +3069,11 @@ void Execute(void *,void *ptr) {
     if(online)resetPairs();
     const int shield=quickLive?knob("_SHIELD",50):0;
     LiveFaceGuard faceGuard;
-    const int bankMode=quickLive?knob("_XFER",1):0;
+    const int bankMode=quickLive?knob("_XFER",2):0;
     std::vector<IgsGaussGpu> liveState;
-    if(bankMode)liveState.reserve(model.liveLimit);
+    std::vector<IgsRebaseRow> compactState;
+    if(bankMode==1)liveState.reserve(model.liveLimit);
+    if(bankMode==2)compactState.reserve(model.liveLimit);
     const bool requestLock=quickLive && j.name.find("_SYNCPOSE")!=std::string::npos;
     bool locked=requestLock && plus36 && n==16 && pairSteps==QuickPosePlan::steps &&
                 visitRate==25 && finalRate==40 && !catchUp && !highVisitRate;
@@ -3134,11 +3136,16 @@ void Execute(void *,void *ptr) {
                          <<R"(,"to":)"<<count<<R"(,"final":)"<<int(final)
                          <<R"(,"built":)"<<buildStep<<R"(,"buildMs":)"<<batch.buildMs;
                 if(locked && shield>0)faceGuard.read(window);
-                if(j.name.find("_REBASE")!=std::string::npos && step &&
-                   !RebaseLive(input,next,views,updated,*vkTrainer,streamLog,batch,injectLive,retainLive,parallelCopy,splitLive,
-                               liveState,faceGuard,locked?shield:0))
-                    return fail("Unstable online pose registration");
+                if(j.name.find("_REBASE")!=std::string::npos && step) {
+                    auto rebase=[&](auto& rows) {
+                        return RebaseLive(input,next,views,updated,*vkTrainer,streamLog,batch,injectLive,
+                                          retainLive,parallelCopy,splitLive,rows,faceGuard,locked?shield:0);
+                    };
+                    if(!(bankMode==2?rebase(compactState):rebase(liveState)))
+                        return fail("Unstable online pose registration");
+                }
                 if(final || !bankMode)std::vector<IgsGaussGpu>().swap(liveState);
+                if(final)std::vector<IgsRebaseRow>().swap(compactState);
                 if(final) {
                     std::vector<IgsFloat4> centers;
                     for(const auto& v:updated)centers.push_back({v.eye.x,v.eye.y,v.eye.z,0.f});

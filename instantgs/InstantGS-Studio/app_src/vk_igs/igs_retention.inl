@@ -17,7 +17,8 @@ struct LiveCell {
 
 // Reuse visibility accumulated by the trainer. Use the current pose
 // solution for all projections, even for the common cameras.
-static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
+template<class Row=IgsGaussGpu>
+static std::vector<float> RetainLive(const std::vector<Row>& states,
         const std::vector<View>& now,const std::vector<int>& common,
         std::ostringstream& report,bool layers=false) {
     const double tic=MonoNowMs();

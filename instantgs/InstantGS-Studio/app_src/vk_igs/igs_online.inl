@@ -98,8 +98,9 @@ struct LiveFaceGuard {
         loaded=ok;
     }
 
+    template<class Row>
     void apply(const Input& next,const std::vector<View>& views,
-               const std::vector<IgsGaussGpu>& states,std::vector<float>& ranks,
+               const std::vector<Row>& states,std::vector<float>& ranks,
                float boost,std::ostringstream& report) const {
         int ids[9]{},count=0;
         if(loaded && ranks.size()==states.size())for(int k=0;k<9;++k) {
@@ -138,10 +139,13 @@ struct LiveFaceGuard {
 // Register the two pose solutions using shared camera identities. Geometry
 // lives in the solver frame, so never infer scale from the depth histogram
 // of a moving camera. Splat order and the higher-order SH planes stay fixed.
+template<class Row>
 static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& old,
                        const std::vector<View>& now,IgsVkTrainer& gpu,std::ostringstream& report,
                        LiveBatch& batch,bool inject,bool retain,bool parallelCopy,bool layers,
-                       std::vector<IgsGaussGpu>& states,const LiveFaceGuard& faceGuard,int shield) {
+                       std::vector<Row>& states,const LiveFaceGuard& faceGuard,int shield) {
+    constexpr bool compact=std::is_same_v<Row,IgsRebaseRow>;
+    report<<R"(,"compact":)"<<int(compact);
     if(a.rawPaths.size()!=old.size() || b.rawPaths.size()!=now.size())return false;
     struct Match {int src,dst;};
     std::vector<Match> matches;
@@ -191,7 +195,9 @@ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& ol
     IgsVkTrainer::BankDispatch dispatch=nullptr;
     if(parallelCopy)dispatch=[](int n,const std::function<void(int,int)>& fn){ TrainFor(n,fn); };
     const double readStart=MonoNowMs();
-    if(!gpu.ReadState(states,err,false,dispatch))return false;
+    if constexpr(compact) {
+        if(!gpu.ReadRebase(states))return false;
+    } else if(!gpu.ReadState(states,err,false,dispatch))return false;
     const double movedStart=MonoNowMs();
     TrainFor(int(states.size()),[&](int i,int){
         auto& g=states[i];
@@ -217,6 +223,7 @@ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& ol
     // Change which slots are replaced, without enlarging the pool or
     // skipping any scheduled density event.
     std::vector<uint32_t> replaced;
+    std::vector<IgsGaussGpu> born;
     double selectMs=0, replaceMs=0, protectMs=0;
     if(inject) {
         auto& candidates=batch.candidates;
@@ -246,9 +253,13 @@ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& ol
             });
             replaced.assign(ids.begin(),ids.begin()+count);
             std::sort(replaced.begin(),replaced.end());
+            if constexpr(compact)born.resize(count);
             for(size_t i=0;i<count;++i) {
                 const auto& g=candidates[i];
-                auto& row=states[replaced[i]];
+                auto& row=[&]() -> IgsGaussGpu& {
+                    if constexpr(compact)return born[i];
+                    else return states[replaced[i]];
+                }();
                 row=ToGpu(g);
                 row.axes[0]=g.sigma;
                 row.axes[1]=g.sigma*.42f;
@@ -264,7 +275,9 @@ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& ol
         report<<R"(,"injected":)"<<replaced.size();
     }
     const double writeStart=MonoNowMs();
-    if(!gpu.RestoreGeometry(states,replaced,dispatch))return false;
+    if constexpr(compact) {
+        if(!gpu.WriteRebase(states,replaced,born))return false;
+    } else if(!gpu.RestoreGeometry(states,replaced,dispatch))return false;
     const double done=MonoNowMs();
     report<<R"(,"readMs":)"<<movedStart-readStart<<R"(,"transformMs":)"<<scoreStart-movedStart
           <<R"(,"selectMs":)"<<selectMs<<R"(,"protectMs":)"<<protectMs

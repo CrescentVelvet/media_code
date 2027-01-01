@@ -3,6 +3,8 @@
 #include <vulkan/vulkan.h>
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
+#include <type_traits>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
@@ -49,6 +51,40 @@ struct alignas(16) IgsGaussGpu {
     float quat[4], quatM[4], quatV[4]; // wxyz
 };
 static_assert(sizeof(IgsGaussGpu) == 352, "IgsGaussGpu layout");
+
+// A 32-row bank stores each 16-byte field as a separate plane. Scoring
+// needs color/visibility but must never copy them back for surviving rows.
+// The first three v moments straddle the m[16..17]/v[0..1] boundary.
+struct alignas(16) IgsRebaseRow {
+    float pSigma[4],colorAlpha[4],intervalGrad[4];
+    uint32_t flags[4];
+    float m[4],endM[2],v[6],axes[4],quat[4];
+
+    static constexpr uint32_t fields[]={0,1,6,7,8,12,13,18,19};
+    template<bool store>
+    static void Copy(unsigned char* bank,void* rows,size_t n) {
+        auto* cpu=static_cast<unsigned char*>(rows);
+        for(size_t base=0;base<n;base+=32) {
+            const size_t count=std::min<size_t>(32,n-base);
+            for(size_t k=0;k<9;++k) {
+                if(store && (k==1 || k==3))continue;
+                auto* plane=bank+16*(base*22+fields[k]*32);
+                for(size_t j=0;j<count;++j) {
+                    auto* field=cpu+sizeof(IgsRebaseRow)*(base+j)+16*k;
+                    if constexpr(store)std::memcpy(plane+16*j,field,16);
+                    else std::memcpy(field,plane+16*j,16);
+                }
+            }
+        }
+    }
+    static void Insert(unsigned char* bank,uint32_t index,const IgsGaussGpu& row) {
+        auto* src=reinterpret_cast<const unsigned char*>(&row);
+        auto* lane=bank+16*((index&~31u)*22+(index&31u));
+        for(size_t k=0;k<22;++k)std::memcpy(lane+16*32*k,src+16*k,16);
+    }
+};
+static_assert(sizeof(IgsRebaseRow)==144 && offsetof(IgsGaussGpu,v)==200 &&
+              offsetof(IgsGaussGpu,quat)==304 && offsetof(IgsRebaseRow,v)==88);
 
 // Allocation size and optional legacy shader layout only. Current shaders
 // use a 64-byte raster record and separate 16-byte geometry and SH arrays.
@@ -384,19 +420,44 @@ public:
     // The dispatcher must finish every chunk before the Vulkan flush.
     using BankDispatch=void (*)(int,const std::function<void(int,int)>&);
     // Unlike UploadState, retain the SH2/3 parameters and moment planes.
+    bool ReadRebase(std::vector<IgsRebaseRow>& rows) {
+        if(!ready_ || !bank_ || !resident_count_ || !InvalidateWhole(bufs_[B_GAUSS]))return false;
+        rows.resize(resident_count_);
+        IgsRebaseRow::Copy<false>(static_cast<unsigned char*>(bufs_[B_GAUSS].mapped),
+                                   rows.data(),rows.size());
+        resident_count_=0;
+        return true;
+    }
+    bool WriteRebase(std::vector<IgsRebaseRow>& rows,const std::vector<uint32_t>& replaced,
+                     const std::vector<IgsGaussGpu>& born) {
+        if(!ready_ || !bank_ || resident_count_ || rows.empty() || rows.size()>capacity_ ||
+           replaced.size()!=born.size())return false;
+        auto* bank=static_cast<unsigned char*>(bufs_[B_GAUSS].mapped);
+        IgsRebaseRow::Copy<true>(bank,rows.data(),rows.size());
+        for(size_t i=0;i<replaced.size();++i) {
+            if(replaced[i]>=rows.size())return false;
+            IgsRebaseRow::Insert(bank,replaced[i],born[i]);
+        }
+        return FinishGeometry(rows.size(),replaced);
+    }
     bool RestoreGeometry(const std::vector<IgsGaussGpu>& state,const std::vector<uint32_t>& replaced,
                          BankDispatch dispatch=nullptr) {
         if(!ready_ || !bank_ || resident_count_ || state.empty() || state.size()>capacity_)return false;
         CopyBank<true>(static_cast<unsigned char*>(bufs_[B_GAUSS].mapped),
                        reinterpret_cast<const unsigned char*>(state.data()),state.size(),dispatch);
+        return FinishGeometry(state.size(),replaced);
+    }
+private:
+    bool FinishGeometry(size_t count,const std::vector<uint32_t>& replaced) {
         // Only new rows need zero SH2/3 parameters and Adam moments.
         auto* bank=static_cast<IgsFloat4*>(bufs_[B_GAUSS].mapped);
         for(uint32_t plane=0;plane<3u*SHPlanes(higher_);++plane)
             for(auto i:replaced)bank[(22u+plane)*capacity_+i]={};
         if(!FlushWhole(bufs_[B_GAUSS]))return false;
-        resident_count_=uint32_t(state.size());
+        resident_count_=uint32_t(count);
         return true;
     }
+public:
     bool ReadState(std::vector<IgsGaussGpu>& out, std::string& err, bool keep=false,
                    BankDispatch dispatch=nullptr) {
         if (!ready_ || !resident_count_ || !InvalidateWhole(bufs_[B_GAUSS])) {

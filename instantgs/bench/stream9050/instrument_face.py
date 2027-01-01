@@ -117,7 +117,7 @@ patch('instantgs_mobile.cpp', [
     ('    std::ostringstream streamLog;', '''    const int fixture=faceSet(j.name);
     std::ostringstream faceHistory;
     std::ostringstream streamLog;'''),
-    (call + '))', call + ',fixture))'),
+    (call + ')', call + ',fixture)'),
     ('                    model.densityAdded+=int(moved.added);', r'''
                     if(fixture>=0) {
                         if(!locked)return fail("ROI needs locked prefixes");
