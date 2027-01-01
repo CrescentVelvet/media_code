@@ -19,6 +19,7 @@ from omegaconf import OmegaConf
 
 import a8_calibration as C
 import a8_data as D
+import a8_evidence as E
 import a8_model as M
 import a8_state as S
 from a7_state import fingerprint, restore_rng, rng_state, tensors_finite
@@ -253,15 +254,15 @@ def survey(net, ds, windows, p, doc):
     return counts
 
 
-def shadow(run, net, xy, k, vectors):
+def shadow(run, net, xy, k, vectors, probe=False):
     replica = copy.copy(net)
 
     def render(other):
-        with torch.autocast("cuda", dtype=torch.bfloat16):
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=next(net.parameters()).is_cuda):
             torch.func.functional_call(replica, other, xy)
         return replica.log
 
-    return S.shadow(run, net, render, vectors.get("full", {}))
+    return S.shadow(run, net, render, vectors.get("full", {}), probe=probe)
 
 
 def state(net, cfg, ident, preflight):
@@ -271,11 +272,6 @@ def state(net, cfg, ident, preflight):
     opt = create_optimizer(net, t.weight_decay, t.lr, (t.beta1, t.beta2))[0]
     sched = create_lr_scheduler(opt, t.train_steps, t.warmup, t.scheduler_type)
     return S.State(net, opt, sched, ident, preflight, t.grad_clip_norm)
-
-
-def mass(log, key):
-    support = sum(v["ms"] for v in log["views"])
-    return sum(v[key] * v["ms"] for v in log["views"]) / support if support else None
 
 
 def search_mass(evaluate, drop, doc):
@@ -297,6 +293,18 @@ def search_mass(evaluate, drop, doc):
     return None, value, "unresolved"
 
 
+def record_intervention(net, w, spec, kind):
+    row, vectors = C.gradients(net)
+    del vectors
+    if kind in ("guard", "direction"):
+        # A restoring gradient has a positive dot product with the applied error.
+        derivative = torch.autograd.grad(net.terms[kind], net.head, retain_graph=True)[0]
+        row["response"] = float((derivative.float() * net.intervention.delta).sum())
+    row.update(window=D.digest(w), kind=kind, model="A5", intervention=spec)
+    row["binding"] = E.binding(row)
+    return row
+
+
 def experiments(net, xy, w, doc, run, means):
     seed = rng_state()
     net.intervention = None
@@ -305,14 +313,15 @@ def experiments(net, xy, w, doc, run, means):
     means.add(w["source"], vectors)
     require(net.log["source"] == w["source"], "source drift")
     base.update(window=D.digest(w), kind="A", model="A5")
-    base["shadow"] = shadow(run, net, xy, 3000, vectors)
+    base["shadow"] = shadow(run, net, xy, 3000, vectors, probe=True)
+    C.shadow_gate(base, doc, False)
     del vectors
     yield base
     raw = net.head.detach()
     if w["source"] in ("hypersim", "ue"):
         eligible = net.opacity_ok
         for key in ("surface_A", "surface_m"):
-            initial = mass(base["log"], key)
+            initial = E.mass(base["log"], key)
             for drop in (0.01, 0.03, 0.05):
 
                 def evaluate(x, initial=initial, key=key):
@@ -320,7 +329,7 @@ def experiments(net, xy, w, doc, run, means):
                     _, net.intervention = C.intervention(net, "logit", -x, eligible=eligible)
                     restore_rng(seed)
                     forward(net, xy, 3000)
-                    return initial - mass(net.log, key)
+                    return initial - E.mass(net.log, key)
 
                 if initial is None or not eligible.any():
                     x, value, status = None, None, "empty"
@@ -341,12 +350,10 @@ def experiments(net, xy, w, doc, run, means):
                 spec, net.intervention = C.intervention(net, "logit", -x, eligible=eligible)
                 restore_rng(seed)
                 forward(net, xy, 3000)
-                actual = initial - mass(net.log, key)
+                actual = initial - E.mass(net.log, key)
                 require(abs(actual - drop) <= doc["search_tol"], "invalid alpha or mass endpoint")
                 spec.update(mass=key, drop=drop, achieved=actual)
-                row, vectors = C.gradients(net)
-                del vectors
-                yield dict(row, kind="guard", window=D.digest(w), model="A5", intervention=spec)
+                yield record_intervention(net, w, spec, "guard")
     for name, amounts in C.PROBES.items():
         if w["source"] == "dl3dv" and not name.startswith("sh"):
             continue
@@ -358,18 +365,11 @@ def experiments(net, xy, w, doc, run, means):
                 )
                 restore_rng(seed)
                 forward(net, xy, 3000)
-                row, vectors = C.gradients(net)
-                del vectors
+                row = record_intervention(net, w, spec, "direction" if name == "offset" else "B")
                 require(
                     row["log"]["bg_rgb"] == base["log"]["bg_rgb"]
                     and row["log"]["selection"] == base["log"]["selection"],
                     "controlled background changed",
-                )
-                row.update(
-                    window=D.digest(w),
-                    kind={"offset": "direction"}.get(name, "B"),
-                    model="A5",
-                    intervention=spec,
                 )
                 yield row
     net.intervention = None
@@ -380,9 +380,17 @@ def summarize(rows, doc):
     a = [r for r in rows if r["kind"] == "A"]
     C.active(a, doc)
     C.check_limits(a, doc["limits"])
+    E.verify(rows, doc)
+    C.edge_gate(a, doc)
+    for r in a:
+        C.shadow_gate(r, doc, False)
     trials = C.budget(a, doc)
     for k in ("guard", "direction"):
-        b = [r for r in rows if r["kind"] == k and r["intervention"]["eligible"] > 0]
+        b = [
+            r
+            for r in rows
+            if r["kind"] == k and r["intervention"]["eligible"] > 0 and r["response"] > doc["min_norm"]
+        ]
         require(
             b
             and all(
@@ -416,7 +424,34 @@ def calibrate(a, cfg, ds, m, net, ident, doc, p):
         par["identity"] == ident and par["status"] == "parity" and len(par["rows"]) == 32, "parity incomplete"
     )
     approved = review(
-        a.review, ident, "data", D.sha(a.parity), ["T20", "T43", "HS_wall", "HS_floor", "B_physical"]
+        a.review,
+        ident,
+        "data",
+        D.sha(a.parity),
+        [
+            "T20",
+            "T43",
+            "HS_wall",
+            "HS_floor",
+            "B_physical",
+            "tile_parity",
+            "material_masks",
+            "rgb_exclusions",
+        ],
+    )
+    tile = D.read(a.review.parent / D.read(a.review)["checks"]["tile_parity"]["file"])
+    hs = next(w for w in m["windows32"] if w["source"] == "hypersim")
+    require(
+        tile["identity"] == ident
+        and tile["status"] == "tile"
+        and tile["window"] == D.digest(hs)
+        and tile["oracle"]["backend"] == "gsplat"
+        and tile["oracle"]["used"] > 0
+        and tile["oracle"]["contributions"] > 0
+        and tile["oracle"]["caps"] == [2048, 32768]
+        and tile["peak"] > 0
+        and tile["elapsed"] > 0,
+        "invalid tile parity",
     )
     physical_result = a.review.parent / D.read(a.review)["checks"]["B_physical"]["file"]
     physical_log = physical_result.parent / "physical.jsonl"
@@ -424,13 +459,7 @@ def calibrate(a, cfg, ds, m, net, ident, doc, p):
         D.read(physical_result) == dict(status="physical", identity=ident, log=D.sha(physical_log)),
         "wrong physical experiment",
     )
-    observed = D.Counter(
-        r["window"] for r in map(json.loads, physical_log.read_text().splitlines()) if r["kind"] == "physical"
-    )
-    require(
-        observed == {D.digest(w): 2 if w["source"] == "dl3dv" else 19 for w in m["windows32"]},
-        "incomplete B-physical",
-    )
+    E.physical(map(json.loads, physical_log.read_text().splitlines()), m["windows32"], doc)
     counts = survey(net, ds, m["windows32"], p, doc)
     net.diagnostics = True
     run = state(net, cfg, ident, True)
@@ -509,6 +538,14 @@ def consume(candidate, doc, ident, m):
     require(r["options"] == dict(opts, q25=r["options"]["q25"]), "changed coefficients")
     rows = [json.loads(line) for line in log.read_text().splitlines()]
     targets = [D.digest(w) for w in m["windows32"]]
+    bound = {D.digest(w): w["source"] for w in m["windows32"] + m["extended46"]}
+    require(
+        all(
+            v["window"] in bound and ("log" not in v or v["log"]["source"] == bound[v["window"]])
+            for v in rows
+        ),
+        "mislabelled calibration window",
+    )
     for label, kind, keys in (
         ("A5", "A", targets),
         ("A5", "wild", [D.digest(w) for w in m["extended46"]]),
@@ -526,9 +563,27 @@ def consume(candidate, doc, ident, m):
 def monitor(net, xy, k, run, doc):
     before = rng_state()
     try:
-        forward(net, xy, k)
-        row, vectors = C.gradients(net, k)
+
+        def measure():
+            loss = forward(net, xy, k).loss_metrics.loss
+            row, vectors = C.gradients(net, k)
+            row.update(k=k, source=net.log["source"], weighted={})
+            if row["source"] != "dl3dv":
+                terms = [net.terms[n] for n in ("pg", "gp")]
+                # Check the coefficients in the actual combined loss graph.
+                weights = torch.autograd.grad(loss, terms, retain_graph=True)
+                for key, w in zip(("pg", "gp"), weights):
+                    require(
+                        float(w) == float(w.new_tensor(C.weights(net.options, k)["ch"] / 2)),
+                        "Chamfer schedule",
+                    )
+                    row["weighted"][key] = {g: n * float(w) for g, n in row["groups"][key].items()}
+            return row, vectors
+
+        row, vectors = S.collective(measure, xy[0]["image"].device, "probe")
         row["shadow"] = shadow(run, net, xy, k, vectors)
+        if run.step:
+            S.collective(lambda: C.shadow_gate(row, doc, True), xy[0]["image"].device, "actual displacement")
         del vectors
         return row
     finally:
@@ -566,7 +621,16 @@ def train(a, cfg, m, ds, net, ident, doc):
         D.sha(a.candidate),
         [f"T{i}" for i in range(1, 44)]
         + list(C.RISKS)
-        + ["B_physical", "B_parameter", "A5_A6", "tile_parity"],
+        + [
+            "B_physical",
+            "B_parameter",
+            "A5_A6",
+            "tile_parity",
+            "anchor_coverage",
+            "thin_edges",
+            "SH_response",
+            "shadow_regression",
+        ],
     )
     pre = a.mode == "preflight"
     identity = dict(ident, calibration=D.sha(a.candidate), approval=approval)
@@ -591,35 +655,54 @@ def train(a, cfg, m, ds, net, ident, doc):
         )
         proof = a.release.parent / D.read(a.release)["checks"]["restart"]["file"]
         replay = D.read(proof)
+        for file, report in ((a.preflight, pf), (proof, replay)):
+            require(
+                D.sha(file.parent / f"ckpt_{200:016d}.pt") == report["checkpoints"]["200"],
+                "200-step checkpoint drift",
+            )
         require(
             replay["status"] == "restart"
             and replay["continuous"] == D.sha(a.preflight)
             and replay["identity"] == pf["identity"]
-            and len(replay["comparison"]) == 8,
+            and len(replay["comparison"]) == 8
+            and replay["state_comparison"]
+            == S.compare_states(
+                S.load(a.preflight.parent / f"ckpt_{200:016d}.pt"),
+                S.load(proof.parent / f"ckpt_{200:016d}.pt"),
+                doc["state_atol"],
+            ),
             "restart did not reproduce reviewed preflight",
         )
         for i in range(8):
             require(D.sha(proof.parent / f"rank{i}.jsonl") == replay["logs"][i], "restart log drift")
     run = state(net, cfg, identity, pre)
+    device = next(net.parameters()).device
     if a.checkpoint:
-        run.restore(a.checkpoint)
+        S.collective(lambda: run.restore(a.checkpoint), device, "restore")
+        require(len(set(S.gather(fingerprint(run.state())))) == 1, "rank restore mismatch")
         if pre:
             require(
                 a.preflight
                 and a.preflight.parent != a.out
-                and D.sha(a.checkpoint) == D.sha(a.preflight.parent / f"ckpt_{100:016d}.pt"),
+                and D.sha(a.checkpoint)
+                == D.sha(a.preflight.parent / f"ckpt_{100:016d}.pt")
+                == D.read(a.preflight)["checkpoints"]["100"],
                 "need the original run for 100-step restart",
             )
         require(
-            (pre and run.step == 100) or (not pre and a.mode == "resume" and run.step in (2000, 4000, 5000)),
+            (pre and run.step == 100)
+            or (not pre and a.mode == "resume" and run.step in (2000, 4000, 5000, *range(6000, 20000, 2000))),
             "wrong restart milestone",
         )
     else:
         require(a.mode != "resume", "resume requires full A8 checkpoint")
     stop = 200 if pre else 5000
-    if run.step == 5000:
+    if run.step >= 5000:
         require(a.extend, "5K review required")
-        review(a.extend, identity, "continue", D.sha(a.checkpoint), ["2K", "5K", "all_domains"])
+        if run.step == 5000:
+            run.extension = dict(origin=D.sha(a.checkpoint), approval=D.sha(a.extend))
+        require(run.extension and run.extension["approval"] == D.sha(a.extend), "continuation approval drift")
+        review(a.extend, identity, "continue", run.extension["origin"], ["2K", "5K", "all_domains"])
         stop = 20000
     rank = dist.get_rank()
     sampler = D.Sampler(m, ds.data_path, rank, run.step, stop)
@@ -634,25 +717,43 @@ def train(a, cfg, m, ds, net, ident, doc):
     planned = (r for r in sampler.iter_records() if r["rank"] == rank)
     known = [json.loads(r) for r in (a.manifest.parent / "cpu1600.jsonl").read_text().splitlines()]
     log = a.out / f"rank{rank}.jsonl"
+    probe_steps = {0, 99, 100, 199}
+    for source in D.RECIPE:
+        probe_steps.add(next(i // 8 for i, w in enumerate(known) if w["source"] == source))
+    iterator = iter(loader)
+
+    def read_batch(record, step):
+        batch = next(iterator)
+        require(step == record["global_step"], "sampling cursor")
+        item = (record["scene_idx"], 0, record["sample_seed"])
+        sample = {k: val[0] for k, val in batch.items()}
+        window = D.window(sample, record["source"], item)
+        require(
+            window["scene"] == ds.data_path[item[0]]
+            and D.SOURCE_NAMES[int(sample["source_id"])] == record["source"],
+            "sample substitution",
+        )
+        if step < 200:
+            require(window == known[step * 8 + rank], "CPU/GPU loader mismatch")
+        return window, pair(batch)
+
+    def measured(xy, step):
+        loss = forward(net, xy, step).loss_metrics.loss
+        risks = C.risk(net.log)
+        require(all(v is None or v <= doc["limits"][k] for k, v in risks.items()), "diagnostic exceeded")
+        return loss, risks
+
+    checkpoints = {}
     start = time.monotonic()
     with log.open("x") as f:
-        for batch, record in zip(loader, planned, strict=True):
+        for record in planned:
             step = run.step
             net.diagnostics = pre or step % 20 == 0
-            require(step == record["global_step"], "sampling cursor")
-            item = (record["scene_idx"], 0, record["sample_seed"])
-            sample = {k: val[0] for k, val in batch.items()}
-            window = D.window(sample, record["source"], item)
-            require(
-                window["scene"] == ds.data_path[item[0]]
-                and D.SOURCE_NAMES[int(sample["source_id"])] == record["source"],
-                "sample substitution",
+            window, xy = S.collective(
+                lambda record=record, step=step: read_batch(record, step), device, "loader"
             )
-            if step < 200:
-                require(window == known[step * 8 + rank], "CPU/GPU loader mismatch")
-            xy = pair(batch)
             probes = {}
-            if pre and step in (0, 99, 100, 199):
+            if pre and step in probe_steps:
                 for k in (1000, 3000):
                     probes[str(k)] = monitor(net, xy, k, run, doc)
                 ok = all(
@@ -661,12 +762,7 @@ def train(a, cfg, m, ds, net, ident, doc):
                     for name, v in item["risk"].items()
                 )
                 require(S.agree(ok, xy[0]["image"].device), "side probe exceeded policy")
-            loss = forward(net, xy, step).loss_metrics.loss
-            risks = C.risk(net.log)
-            require(
-                S.agree(all(v is None or v <= doc["limits"][k] for k, v in risks.items()), loss.device),
-                "preflight diagnostic exceeded",
-            )
+            loss, risks = S.collective(lambda xy=xy, step=step: measured(xy, step), device, "forward")
             lr = run.opt.param_groups[0]["lr"]
             norm = run.update(loss)
             row = dict(
@@ -684,13 +780,18 @@ def train(a, cfg, m, ds, net, ident, doc):
             )
             print(json.dumps(row, allow_nan=False), file=f, flush=True)
             if (pre and run.step in (100, 200)) or (not pre and (run.step % 2000 == 0 or run.step == stop)):
-                run.save(a.out / f"ckpt_{run.step:016d}.pt")
+                path = a.out / f"ckpt_{run.step:016d}.pt"
+                run.save(path)
+                if rank == 0:
+                    checkpoints[str(run.step)] = D.sha(path)
+        require(next(iterator, None) is None, "extra batch")
     require(run.step == stop, "incomplete schedule")
     hashes = S.gather(D.sha(log))
     if rank == 0:
         rows = [json.loads(x) for i in range(8) for x in (a.out / f"rank{i}.jsonl").read_text().splitlines()]
         counts = D.Counter(r["log"]["source"] for r in rows)
         comparison = []
+        state_comparison = None
         if pre and a.checkpoint:
             base = D.read(a.preflight)
             require(base["identity"] == identity and base["status"] == "preflight", "restart parent")
@@ -699,19 +800,17 @@ def train(a, cfg, m, ds, net, ident, doc):
                 require(D.sha(old) == base["logs"][i], "edited parent log")
                 first = [json.loads(line) for line in old.read_text().splitlines()]
                 comparison.append(compare_restart(first, rows[100 * i : 100 * i + 100], doc["restart_atol"]))
+            parent = a.preflight.parent / f"ckpt_{200:016d}.pt"
+            require(D.sha(parent) == base["checkpoints"]["200"], "parent checkpoint drift")
+            state_comparison = S.compare_states(
+                S.load(parent), S.load(a.out / f"ckpt_{200:016d}.pt"), doc["state_atol"]
+            )
         if pre and not a.checkpoint:
             require(counts == {s: int(1600 * p) for s, p in D.RECIPE.items()}, "source counts")
             C.check_limits(rows, doc["limits"], C.RISKS[:-1])
             probes = [probe for row in rows for probe in row["probes"].values()]
             C.check_limits(probes, doc["limits"])
-            require(
-                any(
-                    r["groups"]["pg"]["head"] > doc["min_norm"]
-                    and r["groups"]["gp"]["head"] > doc["min_norm"]
-                    for r in probes
-                ),
-                "no bidirectional Chamfer",
-            )
+            C.require_chamfer(probes, doc["min_norm"])
         D.write(
             a.out / "result.json",
             dict(
@@ -722,6 +821,8 @@ def train(a, cfg, m, ds, net, ident, doc):
                 logs=hashes,
                 continuous=D.sha(a.preflight) if pre and a.checkpoint else None,
                 comparison=comparison,
+                state_comparison=state_comparison,
+                checkpoints=checkpoints,
             ),
         )
 
@@ -818,7 +919,9 @@ def physical(net, xy, w):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("parity", "physical", "calibrate", "preflight", "short", "resume"))
+    parser.add_argument(
+        "mode", choices=("parity", "tile", "physical", "calibrate", "preflight", "short", "resume")
+    )
     for name in (
         "repo",
         "out",
@@ -862,6 +965,33 @@ def main():
         if a.mode == "parity":
             rows = [dict(window=D.digest(w), diff=parity(net, fixed(ds, w), doc)) for w in m["windows32"]]
             D.write(a.out / "parity.json", dict(status="parity", identity=ident, rows=rows))
+        elif a.mode == "tile":
+            import a8_parity
+
+            oracle = a8_parity.oracle("cuda", p, doc["grad_atol"])
+            hs = next(w for w in m["windows32"] if w["source"] == "hypersim")
+            xy = fixed(ds, hs)
+            # Profile a real window before Q25 exists. Never use these gradients as budgets.
+            net.options = dict(p, q25={g: dict(wall=0.0, floor=0.0, person=0.0) for g in ("C", "N")})
+            net.diagnostics = True
+            torch.cuda.reset_peak_memory_stats()
+            torch.cuda.synchronize()
+            start = time.monotonic()
+            forward(net, xy, 3000)
+            row, _ = C.gradients(net)
+            torch.cuda.synchronize()
+            D.write(
+                a.out / "result.json",
+                dict(
+                    status="tile",
+                    identity=ident,
+                    oracle=oracle,
+                    window=D.digest(hs),
+                    peak=torch.cuda.max_memory_allocated(),
+                    elapsed=time.monotonic() - start,
+                    profile=row,
+                ),
+            )
         elif a.mode == "physical":
             with (a.out / "physical.jsonl").open("x") as f:
                 for w in m["windows32"]:

@@ -35,6 +35,16 @@ PROBES = {
 
 def policy(doc):
     p = doc["options"]
+    for tol in (
+        doc["endpoint_atol"],
+        doc["sh_novel_gap"],
+        *(doc["shadow_limits"][k] for k in ("B", "gap", "A", "m", "S", "raw_error", "leak")),
+        *(doc["state_atol"][k] for k in ("model", "ema", "exp_avg", "exp_avg_sq")),
+    ):
+        require(
+            type(tol) in (float, int) and math.isfinite(tol) and tol >= 0, "missing verification tolerance"
+        )
+    require(0 < doc["edge_min"] <= 1 and 0 <= doc["edge_suppressed_max"] < 1, "edge limits")
     for k in (
         *TERMS,
         "total",
@@ -79,7 +89,9 @@ def policy(doc):
         and isinstance(p["grid_shift"], int)
         and 0 < p["grid_shift"] < 32
         and isinstance(p["tile_entries"], int)
-        and p["leak_tol"] >= 0,
+        and math.isfinite(p["leak_tol"])
+        and p["leak_tol"] >= 0
+        and p["margin"] < 1,
         "invalid intervention policy",
     )
     require(
@@ -131,7 +143,33 @@ def vector(loss, params, raw):
         for u, v in zip(grad[:-1], params.values(), strict=True)
     ]
     direct = row_groups(grad[-1].float().reshape(-1, 23), 1) if grad[-1] is not None else {}
-    return groups(params, cpu), {k: float(u.norm()) for k, u in direct.items()}
+    return groups(params, cpu), {k: float(u.norm()) for k, u in direct.items()}, grad[-1]
+
+
+def decoder_activity(net, active):
+    """Direct raw-output response, after all views, vetoes and branch cancellation.
+    Each input pixel inherits the measured response of its 2x2 decoder cell.
+    """
+    bits = net._a6_region_bits[0, :10]
+    ext = net.extra[:10]
+    inactive = ~(active["surface"] | active["ray"] | active["source"])
+    masks = dict(none=inactive & ~active["edge"], edge_only=inactive & active["edge"], **active)
+    regions = dict(
+        all=torch.ones_like(bits, dtype=torch.bool),
+        wall=(ext & 1) != 0,
+        floor=(ext & 2) != 0,
+        hand=(bits & 4) != 0,
+        frame=(ext & 16) != 0,
+        gap=(ext & 32) != 0,
+        reflection=(ext & 64) != 0,
+        excluded=((bits & 128) != 0) | ((ext & (4 | 8 | 64)) != 0),
+    )
+    return {
+        key: dict(
+            area=int(region.sum()), **{name: int((region & mask).sum()) for name, mask in masks.items()}
+        )
+        for key, region in regions.items()
+    }
 
 
 def compare(a, b):
@@ -144,7 +182,7 @@ def edge_report(net, gradients):
     reports = {}
     for group, idx in (("C", range(10)), ("N", range(10, 15))):
         for s in (1, 2, 4):
-            for region in ("core", "ring", "all"):
+            for region in ("core", "ring", "all", "thin_hand", "thin_frame", "thin_gap", "thin_reflect"):
                 rows = [net.edge_info[j][s, region] for j in idx if (s, region) in net.edge_info[j]]
                 if not rows:
                     continue
@@ -179,9 +217,8 @@ def risk(log, direction=None):
             row = view[key]
             if row["mg"]:
                 samples["bg_leak"].append(row["alarm"] / row["mg"])
-            for b in ("0", "0.5", "0.8", "0.95"):
-                if row[b]["n"] and row["mixed"]:
-                    samples["mixed_bias"].append(row[b]["oracle"])
+            if row["mixed"]:
+                samples["mixed_bias"].append(row["mixed_error"]["maximum"])
         if "grid" in view:
             first, other = view["grid"].values()
             for group in ("plane", "other"):
@@ -190,6 +227,8 @@ def risk(log, direction=None):
                         samples["grid_reverse"].append(g["reverse"] / g["n"])
                     if g["dense"]:
                         samples["grid_ratio"].append(g["sparse"] / g["dense"])
+                    elif g["sparse"]:
+                        raise ValueError("unbounded sparse/dense gradient ratio")
                 a, b = first[group]["sparse"], other[group]["sparse"]
                 if a + b:
                     samples["grid_shift"].append(abs(a - b) / (a + b))
@@ -222,11 +261,21 @@ def weights(p, k):
 
 
 def gradients(net, k=3000, edge=False):
+    from a8_model import unfold
+
     params = {n: t for n, t in net.named_parameters() if t.requires_grad}
     p = net.options
     vectors, direct = {}, {}
+    active = {}
     for key, term in dict(net.terms, **net.opacity_paths).items():
-        vectors[key], direct[key] = vector(term, params, net.head)
+        vectors[key], direct[key], raw_grad = vector(term, params, net.head)
+        if key in ("surface", "ray", "source", "edge"):
+            h, w = net.extra.shape[-2:]
+            cells = unfold(raw_grad if raw_grad is not None else torch.zeros_like(net.head), h, w)
+            mask = cells.ne(0).any(-1).reshape(10, h // 2, w // 2)
+            active[key] = mask.repeat_interleave(2, 1).repeat_interleave(2, 2)
+        del raw_grad
+    net.log["decoder_activity"] = decoder_activity(net, active)
     for k0, allowed in dict(
         edge={"sh0", "sh1"},
         surface={"depth", "offset", "opacity"},
@@ -271,6 +320,72 @@ def gradients(net, k=3000, edge=False):
     return stats, vectors
 
 
+def shadow_gate(row, doc, history):
+    limits = doc["shadow_limits"]
+    base = row["log"]
+    trials = row["shadow"]
+    require(set(trials) == {"joint", "surface", "without"}, "missing shadow branch")
+    for name, r in trials.items():
+        require(
+            r["history"] == history
+            and r["lr"] > 0
+            and math.isfinite(r["lr"])
+            and math.isfinite(r["delta"])
+            and (name != "joint" or r["delta"] > 0),
+            "no actual displacement",
+        )
+        require(all(math.isfinite(b) and b <= limits["B"] for b in r["B"].values()), "adverse B")
+        moved = r["log"]
+        require(all(base[k] == moved[k] for k in ("source", "bg_rgb", "selection")), "shadow window")
+        for ref in [base, trials["without"]["log"]] if name == "joint" else [base]:
+            for a, b in zip(ref.get("views", []), moved.get("views", []), strict=True):
+                require(
+                    b["surface"] + b["protection"] - a["surface"] - a["protection"] <= limits["gap"],
+                    "surface gap worsened",
+                )
+                for region in ("all", "wall", "floor", "person"):
+                    if region not in a:
+                        continue
+                    u, v = a[region], b[region]
+                    require(u["mg"] == v["mg"], "shadow mask drift")
+                    for key in ("S", "A", "m", "raw_error", "leak"):
+                        sign = -1 if key in ("S", "A", "m") else 1
+                        require(sign * (v[key] - u[key]) <= limits[key], "shadow regression " + key)
+
+
+def edge_gate(rows, doc):
+    for src in RECIPE:
+        cases = [r["edge"] for r in rows if r["log"]["source"] == src]
+        for group in ("C", "N"):
+            for scale in (1, 2, 4):
+                prefix = f"{group}.{scale}."
+                key = prefix + "core"
+                require(any(key in r and r[key]["n"] for r in cases), "missing core " + src + " " + key)
+                for label, r in [
+                    (k, v)
+                    for case in cases
+                    for k, v in case.items()
+                    if (k == key or k.startswith(prefix + "thin_")) and v["n"]
+                ]:
+                    require(
+                        all(x > 0 for x in r["unit"])
+                        and all(
+                            v is not None
+                            and math.isfinite(v)
+                            and v >= doc["edge_min"]
+                            and math.isclose(v, w / u, rel_tol=1e-6)
+                            for v, w, u in zip(r["R"], r["weighted"], r["unit"], strict=True)
+                        )
+                        and len(r["R"]) == 2,
+                        "no SH response " + label,
+                    )
+                    if r["clear"]:
+                        require(
+                            r["suppressed"] / r["clear"] <= doc["edge_suppressed_max"],
+                            "suppressed core " + key,
+                        )
+
+
 def budget(rows, policy, kind="A"):
     """Zero windows count. Restrict B to common reachable support only."""
     natural = kind == "A"
@@ -309,6 +424,23 @@ def budget(rows, policy, kind="A"):
     return summary
 
 
+def require_chamfer(probes, floor):
+    for s in set(RECIPE) - {"dl3dv"}:
+        require(
+            any(
+                r["k"] == 3000
+                and r["source"] == s
+                and all(
+                    math.isfinite(r["weighted"][k][g]) and r["weighted"][k][g] > floor
+                    for k in ("pg", "gp")
+                    for g in GROUPS
+                )
+                for r in probes
+            ),
+            "missing weighted bidirectional 3K Chamfer " + s,
+        )
+
+
 def active(rows, doc):
     for s in RECIPE:
         v = [r for r in rows if r["log"]["source"] == s]
@@ -344,18 +476,25 @@ def intervention(net, name, amount, axis=0, eligible=None):
         change = ((x - 2) * 0.28209479177387814 + amount).sigmoid() - (
             (x - 2) * 0.28209479177387814
         ).sigmoid()
+        observed = ((x + delta[..., 22] - 2) * 0.28209479177387814).sigmoid() - (
+            (x - 2) * 0.28209479177387814
+        ).sigmoid()
     elif name in ("sh0", "sh1"):
+        ok = torch.ones_like(ok)
         rows = ROWS[name]
         delta[..., rows] = (
             amount * torch.where(torch.arange(16, device=src.device) % 2 == 0, 1.0, -1.0)[:, None]
         )
         change = delta[..., rows[0]]
+        observed = (raw[..., rows[0]] + change) - raw[..., rows[0]]
     else:
         idx = {"distance": 0, "offset": 1 + axis, "scale": 15 + axis, "opacity": 22}[name]
         x = raw[..., idx]
         if name == "scale":
             delta[..., idx][ok] = amount - x[ok]
             change = (x + delta[..., idx] - 6.9).clamp_max(-1.2).exp() - (x - 6.9).clamp_max(-1.2).exp()
+            observed = change
+            change = (x.new_tensor(amount) - 6.9).clamp_max(-1.2).exp() - (x - 6.9).clamp_max(-1.2).exp()
         else:
             y = {
                 "distance": lambda: x.sigmoid() * 500,
@@ -367,6 +506,12 @@ def intervention(net, name, amount, axis=0, eligible=None):
             ok = ok & (target > low) & (target < high)
             delta[..., idx][ok] = L.shifts(x[ok], target[ok], name)
             change = target - y
+            y1 = x + delta[..., idx]
+            observed = {
+                "distance": lambda: y1.sigmoid() * 500,
+                "offset": y1.tanh,
+                "opacity": lambda: ((y1 - 2) * 0.28209479177387814).sigmoid(),
+            }[name]() - y
     desc = dict(
         layer="raw_pre_activation",
         name=name,
@@ -374,7 +519,8 @@ def intervention(net, name, amount, axis=0, eligible=None):
         requested=amount,
         eligible=int(ok.sum()),
         skipped=int((~ok).sum()),
-        actual=float(change[ok].mean()) if ok.any() else None,
+        actual=float(observed[ok].mean()) if ok.any() else None,
+        endpoint_error=float((observed - change)[ok].abs().max()) if ok.any() else None,
         indices=fingerprint(ok),
         delta=fingerprint(delta),
         rows=digest(ROWS),
@@ -384,6 +530,7 @@ def intervention(net, name, amount, axis=0, eligible=None):
         require(torch.equal(src, head), "decoder RNG or reference drift")
         return head + delta.flatten(-2)
 
+    hook.delta = delta.flatten(-2)
     return desc, hook
 
 

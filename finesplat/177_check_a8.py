@@ -701,6 +701,7 @@ class Gates(unittest.TestCase):
                     step=torch.tensor(100.0), exp_avg=torch.zeros_like(p), exp_avg_sq=torch.zeros_like(p)
                 )
             run.step = run.schedule.last_epoch = 100
+            run.schedule._step_count = 101
             run.save(a)
             b.parent.mkdir()
             shutil.copyfile(a, b)
@@ -777,6 +778,12 @@ class Gates(unittest.TestCase):
             search_steps=20,
             search_tol=0.0001,
             grad_atol=0.00001,
+            endpoint_atol=1e-5,
+            state_atol=dict.fromkeys(base["state_atol"], 1e-6),
+            edge_min=0.1,
+            edge_suppressed_max=0.3,
+            sh_novel_gap=0.1,
+            shadow_limits=dict.fromkeys(base["shadow_limits"], 0.01),
             q_min=1,
             sh_delta=0.1,
             restart_atol=dict.fromkeys(base["restart_atol"], 1.0e-6),
@@ -791,35 +798,64 @@ class Gates(unittest.TestCase):
                     window=len(records),
                     kind="A",
                     model="A5",
-                    log=dict(source=s),
+                    log=dict(
+                        source=s,
+                        bg_rgb=[0.0],
+                        selection=[False],
+                        views=[
+                            dict(
+                                ms=1,
+                                surface_A=0.98,
+                                surface_m=0.9,
+                                surface=0.1,
+                                protection=0.1,
+                                all=dict(mg=6, S=0.9, A=0.99, m=0.95, raw_error=0.01, leak=0.01),
+                            )
+                        ],
+                    ),
                     groups={
                         k: dict.fromkeys(C.GROUPS, 0.3)
                         for k in ("rgb", "pg", "gp", "guard", "radial", "direction", *C.TERMS)
                     },
                     risk=dict.fromkeys(C.RISKS, 0.01),
                 )
-                records.append(row)
-        for name, factors, values in (
-            ("guard", ("surface_A", "surface_m"), (0.01, 0.03, 0.05)),
-            ("direction", (0, 1), C.PROBES["offset"]),
-        ):
-            for which in factors:
-                for v in values:
-                    records.append(
-                        dict(
-                            records[0],
-                            kind=name,
-                            intervention=dict(
-                                mass=which,
-                                drop=v,
-                                axis=which,
-                                requested=v,
-                                eligible=5,
-                                rows=D.digest(C.ROWS),
-                                layer="raw_pre_activation",
-                            ),
-                        )
+                row["edge"] = {
+                    f"{g}.{k}.core": dict(
+                        n=20, clear=10, suppressed=0, R=[0.7, 0.8], unit=[1.0, 1.0], weighted=[0.7, 0.8]
                     )
+                    for k in (1, 2, 4)
+                    for g in ("C", "N")
+                }
+                row["shadow"] = {
+                    k: dict(
+                        lr=0.001, delta=0.003, history=False, B={"head": 0.0}, log=copy.deepcopy(row["log"])
+                    )
+                    for k in ("joint", "surface", "without")
+                }
+                records.append(row)
+        for natural in records.copy():
+            for name, axis, v in worker.E.plan(natural["log"]["source"], doc):
+                kind = {"guard": "guard", "offset": "direction"}.get(name, "B")
+                spec = dict(
+                    name=name,
+                    axis=axis,
+                    requested=v,
+                    eligible=5,
+                    skipped=10 * 384**2 - 5,
+                    rows=D.digest(C.ROWS),
+                    layer="raw_pre_activation",
+                    actual=v,
+                    delta=D.digest(v),
+                    indices=D.digest(axis),
+                    endpoint_error=0.0,
+                )
+                if kind == "guard":
+                    spec.update(name="logit", axis=0, mass=axis, drop=v, achieved=v, requested=-v, actual=-v)
+                item = dict(copy.deepcopy(natural), kind=kind, intervention=spec, response=1.0)
+                if kind == "guard":
+                    item["log"]["views"][0][axis] -= v
+                item["binding"] = worker.E.binding(item)
+                records.append(item)
         trials = worker.summarize(records, doc)
         self.assertEqual(len(trials["guard"]), 6)
         records[-1]["intervention"]["layer"] = "physical"
@@ -958,6 +994,10 @@ class Gates(unittest.TestCase):
             _, loss = net(inp, tgt)
             self.assertTrue(torch.isfinite(loss.loss))
             row, vec = C.gradients(net, edge=True)
+            direct = row["log"]["decoder_activity"]["all"]
+            self.assertEqual(direct["area"], 10 * 16 * 16)
+            self.assertGreater(direct["edge"], 0)
+            self.assertGreater(direct["ray"], 0)
             self.assertGreater(row["groups"]["rgb"]["shared"], 0)
             self.assertGreater(row["groups"]["pg"]["head"], 0)
             self.assertGreater(row["direct"]["edge"]["sh1"], 0)
@@ -974,10 +1014,23 @@ class Gates(unittest.TestCase):
             self.assertTrue(all(b == 0 for q in trial.values() for b in q["B"].values()))
             self.assertEqual(State.fingerprint(run.state()), proof)
             self.assertEqual(State.fingerprint(net.state_dict()), before)
+            worker = importlib.import_module("176_train_a8")
+            copy_opt = torch.optim.AdamW(net.parameters(), lr=1e-6)
+            copy_sched = torch.optim.lr_scheduler.LambdaLR(copy_opt, lambda _: 0.0)
+            run = State.State(net, copy_opt, copy_sched, {}, True)
+            proof = State.fingerprint(run.state())
+            actual = worker.shadow(run, net, (inp, tgt), 3000, vec, probe=True)
+            self.assertGreater(actual["joint"]["delta"], 0)
+            self.assertEqual(len(actual["joint"]["log"]["views"]), 15)
+            self.assertEqual(State.fingerprint(run.state()), proof)
+            self.assertEqual(State.fingerprint(net.state_dict()), before)
+            self.assertTrue(all("reach" in record for record in net.log["views"]))
             spec, net.intervention = C.intervention(net, "offset", 0.25, 1)
             self.assertGreater(spec["eligible"], 0)
             net(inp, tgt)
             self.assertGreater(net.terms["direction"].detach(), 0)
+            response = worker.record_intervention(net, {"source": "hypersim"}, spec, "direction")
+            self.assertGreater(response["response"], 0)
             net.intervention = None
             inp["a8_bg"].fill_(True)
             with self.assertRaisesRegex(ValueError, "background"):

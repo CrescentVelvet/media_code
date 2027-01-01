@@ -82,6 +82,12 @@
     "negative_D": null
   },
   "grad_atol": null,
+  "endpoint_atol": null,
+  "edge_min": null,
+  "edge_suppressed_max": null,
+  "sh_novel_gap": null,
+  "shadow_limits": {"B":null,"gap":null,"A":null,"m":null,"S":null,"raw_error":null,"leak":null},
+  "state_atol": {"model": null, "ema": null, "exp_avg": null, "exp_avg_sq": null},
   "restart_atol": {
     "total": null, "grad": null, "rgb": null, "rgb_c": null, "rgb_n": null,
     "input": null, "surface": null, "coverage": null, "guard": null, "source": null,

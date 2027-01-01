@@ -1,0 +1,197 @@
+"""Small independent dense oracle for A8. Never allocate a full-resolution pixel x Gaussian array."""
+
+import torch
+from types import SimpleNamespace
+import torch.nn.functional as F
+
+import a8_geometry as G
+import a8_stream as S
+from a8_data import require
+
+
+def compare_chain(meta, h, w, ids, pixels, tol):
+    # Native identities come from gsplat's index kernel, not the replay.
+    order = pixels.argsort(stable=True)
+    ids, pixels = ids[order].long(), pixels[order].long()
+    require(len(ids) > 0, "empty native trace")
+    pos = meta["means2d"].reshape(-1, 2)[ids]
+    dx, dy = (pos - torch.stack([pixels % w, pixels // w], -1) - 0.5).unbind(-1)
+    a, b, c = meta["conics"].reshape(-1, 3)[ids].unbind(-1)
+    opacity = meta["opacities"].flatten()[ids]
+    alpha = (opacity * (-(a * dx * dx + 2 * b * dx * dy + c * dy * dy) / 2).exp()).clamp_max(0.999)
+    counts = pixels.bincount(minlength=h * w)
+    lane = torch.arange(len(ids), device=ids.device) - (counts.cumsum(0) - counts)[pixels]
+    dense = alpha.new_zeros(h * w, int(counts.max()))
+    dense[pixels, lane] = alpha
+    prefix = F.pad((1 - dense).cumprod(1)[:, :-1], (1, 0), value=1)[pixels, lane]
+    for cap in (2048, 32768):
+        tiles = list(S.tiles(meta, h, w, cap))
+        require(tiles, "empty replay")
+        p, i, u, v = [torch.cat([getattr(t, k) for t in tiles]) for k in ("pixel", "id", "a", "weight")]
+        perm = p.argsort(stable=True)
+        require(
+            torch.equal(p[perm], pixels) and torch.equal(i[perm], ids), "Gaussian identity/order mismatch"
+        )
+        for actual, ref in [(u, alpha), (v / u, prefix), (v, prefix * alpha)]:
+            torch.testing.assert_close(actual[perm], ref, rtol=0, atol=tol)
+    return len(ids)
+
+
+def oracle(device, opts, grad_tol, native=True):
+    """Three foreground points, one unanchored background, two target images.
+    The analytic plane through z=3 has known membership and Jacobian.
+    """
+    import a8_model as M
+
+    h = w = 16
+    k = torch.tensor([60.0, 60.0, 8.0, 8.0], device=device)
+    R = torch.eye(3, device=device)
+    pose = torch.eye(4, device=device)
+    v = G.xyzray(G.coordinates(h, w, k), k, R)
+    d = 3 / v[..., 2]
+    ok = torch.ones_like(d, dtype=torch.bool)
+    t = G.view(d, ok, k, pose, 0.01, 0.005, ~ok, ok)
+    G.verify_views([t, t], 2)
+    x = k.new_tensor([[0, 0, 3.0], [0, 0, 3.011], [0, 0, 3.03], [0, 0, 4.0]]).requires_grad_()
+    z = k.new_tensor([0.3, -0.4, 0.15, -0.2]).requires_grad_()
+    anchor = x.detach().clone()
+    anchor[:3, 2] = 3
+    a = SimpleNamespace(x=anchor, uv=G.project(anchor, R, t.o, k)[0], good=ok[0, :4].clone())
+    a.good[-1] = False
+    assignment = S.layer(t, [t], [a], anchor[None])
+    if native:
+        from gsplat.cuda._wrapper import rasterize_to_indices_in_range
+
+        f = SimpleNamespace(
+            xyz=x[None],
+            rotation=k.new_tensor([1.0, 0, 0, 0]).expand(1, 4, 4).contiguous(),
+            scale=torch.full_like(x[None], -6.9),
+            opacity=(z / 0.28209479177387814).view(1, 4, 1, 1),
+        )
+        ed, A, metas = M.base.A4.rasterize_depth_or_z(
+            f, pose[None], k[None], h, w, 0.01, 1e6, 0, mode="ray", return_meta=True
+        )
+        meta = {key: v.detach() if torch.is_tensor(v) else v for key, v in metas[0].items()}
+        ids, pixels, _ = rasterize_to_indices_in_range(
+            0,
+            1,
+            torch.ones_like(A),
+            meta["means2d"],
+            meta["conics"],
+            meta["opacities"],
+            w,
+            h,
+            meta["tile_size"],
+            meta["isect_offsets"],
+            meta["flatten_ids"],
+        )
+    else:
+        meta = dict(
+            means2d=k[2:].repeat(4, 1),
+            conics=k.new_tensor([3.0, 0.0, 3.0]).repeat(4, 1),
+            opacities=z.detach().sigmoid(),
+            radii=torch.ones(4, 2),
+            flatten_ids=torch.arange(4),
+            isect_offsets=torch.tensor([0]),
+        )
+    delta = meta["means2d"].reshape(-1, 2) - t.uv[:, :, None, :]
+    u, vv = delta.unbind(-1)
+    a0, b0, c0 = meta["conics"].reshape(-1, 3).unbind(-1)
+    raw = z.sigmoid() * (-(a0 * u * u + 2 * b0 * u * vv + c0 * vv * vv) / 2).exp()
+    alpha = raw.masked_fill(raw < 1 / 255, 0)
+    if not native:
+        pixels, ids = torch.where(alpha.reshape(-1, 4) > 0)
+    count = compare_chain(meta, h, w, ids, pixels, opts["atol"])
+    # Full dense graph, independent of S.tiles, S.sensitive and S.vjp.
+    wgt = alpha * F.pad((1 - alpha).cumprod(-1)[..., :-1], (1, 0), value=1)
+    expected = alpha.new_tensor([1.0, 1.0, 1.0, 0.0])
+    mass = (wgt * expected).sum(-1)
+    total = wgt.sum(-1)
+    r = (x[:, 2] - 3).abs() / t.tau[..., None]
+    u = (2 * r - 1).clamp(0, 1)
+    score = (1 - u).square() * (1 + 2 * u) * expected
+    s = (wgt * score).sum(-1)
+    depth = d[..., None] + (x[:, 2] - 3) / t.v[..., 2, None]
+    ed_gt = (wgt.detach() * expected * depth).sum(-1) / mass.detach().clamp_min(1e-8)
+    ray = (wgt.detach() * expected * F.huber_loss((r - 1).relu(), torch.zeros_like(r), reduction="none")).sum(
+        -1
+    )
+    ray = ray / total.detach().clamp_min(opts["floor"])
+
+    def grad(y, x):
+        return torch.autograd.grad(y.sum(), x, retain_graph=True)[0]
+
+    m, bad = S.reduce_view(t, assignment, x.detach(), meta, opts)
+    if native:
+        S.check_replay(m, ed[0], A[0], opts)
+    for name, value in dict(S=s, A=total, m=mass, ED=ed_gt, ray=ray, plane=mass).items():
+        torch.testing.assert_close(m[name], value.detach(), atol=opts["atol"], rtol=0)
+    for tile in S.tiles(meta, h, w, opts["tile_entries"]):
+        c = S.contributions(t, assignment, tile, x)
+        require(torch.equal(c.G, tile.id < 3) and torch.equal(c.G, c.K), "G/K identity")
+    # Independent reference with positive hinges, including the protection branch.
+    ref = {name: torch.ones_like(d) for name in ("A", "m", "S")}
+    q = torch.ones_like(d)
+    denom = t.ms.sum()
+    cover = (1 - s).relu() * t.ms / denom
+    protect = (
+        opts["gamma_a"]
+        * torch.maximum(
+            (torch.maximum(1 - q * opts["da"], q * 0.99) - total).relu(), (1 - opts["dm"] - mass).relu()
+        )
+        * t.ms
+        / denom
+    )
+    full = grad(cover + protect, z)
+    eligible = (r < 1) & expected.bool()
+    cov = grad(cover, alpha) * eligible
+    da, dm = [grad(protect, key)[..., None] for key in (total, mass)]
+    slope = grad(s, alpha)
+    Dm = grad(mass, alpha)
+    partial = cov + eligible * (slope >= 0) * (da * grad(total, alpha) + dm * (Dm >= 0) * Dm)
+    allow = grad(alpha * partial.detach(), z)
+    require(bool(full.abs().sum() > 0 and allow.abs().sum() > 0), "vacuous parity")
+    paths = dict(
+        full=full,
+        allow=allow,
+        surface=grad(cover, x),
+        ray=grad(ray * t.mg / t.mg.sum(), x),
+        ed=grad(ed_gt * (mass.detach() > 0.05), x),
+    )
+    keep = (allow * full > 0) & (allow.abs() > opts["noise"]) & (full.abs() > opts["noise"])
+    for cap in (2048, 32768):
+        coeff = {
+            n: torch.zeros_like(x if n in ("ed", "surface", "ray") else z)
+            for n in (*paths, "guard", "eligible")
+        }
+        scales = dict(surface=1.0, ray=t.mg / t.mg.sum(), ed=(mass.detach() > 0.05).float())
+        with torch.no_grad():
+            S.vjp(
+                t,
+                assignment,
+                x.detach(),
+                z.detach(),
+                meta,
+                bad,
+                m,
+                ref,
+                dict(opts, tile_entries=cap),
+                q,
+                scales,
+                coeff,
+            )
+        for key, value in paths.items():
+            torch.testing.assert_close(coeff[key], value, atol=grad_tol, rtol=0)
+        kept = S.L.veto(coeff["allow"], coeff["full"], opts["noise"])
+        torch.testing.assert_close(coeff["allow"] * kept, allow * keep, atol=grad_tol, rtol=0)
+        require(
+            all(not coeff[key][-1].any() for key in ("surface", "ray", "ed", "allow")),
+            "background derivative",
+        )
+    return dict(
+        contributions=count,
+        backend="gsplat" if native else "CPU",
+        caps=[2048, 32768],
+        norms={k: float(v.norm()) for k, v in paths.items()},
+        used=float((allow * keep).norm()),
+    )

@@ -197,23 +197,30 @@ def make(repo):
             self.features = g.feature
             views = []
             for j in range(15):
+                ext = self.extra[j]
+                fine = {
+                    "hand": (bits[j] & 4) != 0,
+                    "frame": (ext & 16) != 0,
+                    "gap": (ext & 32) != 0,
+                    "reflect": (ext & 64) != 0,
+                }
                 edge, info = L.edge(
                     edge_rgb[0, j],
                     gt[0, j],
-                    torch.isfinite(gt[0, j]).all(0),
+                    torch.isfinite(gt[0, j]).all(0) & ((self.extra[j] & 8) == 0),
                     weights[j],
                     dl,
                     p["edge_noise"],
                     p["gb"],
                     p["gf"],
                     clear_mask=None if dl or j < 10 else visibility["code"][0, j - 10] == 0,
+                    regions=fine if self.diagnostics else None,
                 )
                 edge_parts.append(edge)
                 self.edge_info[j] = info
                 if dl:
                     continue
-                ext = self.extra[j]
-                material = ((bits[j] & 128) != 0) | ((ext & 4) != 0)
+                material = ((bits[j] & 128) != 0) | ((ext & (4 | 64 | 8)) != 0)
                 regions = {}
                 if src == "hypersim":
                     regions = {"wall": (ext & 1) != 0, "floor": (ext & 2) != 0}
@@ -222,6 +229,16 @@ def make(repo):
                 opaque = sum(regions.values(), torch.zeros_like(v[j], dtype=torch.int32)) > 0
                 t = geo.view(d[j], v[j], K[0, j], poses[0, j], ta * scale, tr, material, opaque, p["eps"])
                 t.regions = regions
+                t.audit_regions = dict(
+                    material=material,
+                    excluded=~t.ok,
+                    hand=(bits[j] & 4) != 0,
+                    thin_frame=(ext & 16) != 0,
+                    finger_gap=(ext & 32) != 0,
+                    reflection=(ext & 64) != 0,
+                    rgb_invalid=(ext & 8) != 0,
+                    **regions,
+                )
                 views.append(t)
             terms["edge"] = (
                 0.6 * torch.stack(edge_parts[:10]).mean() + 0.4 * torch.stack(edge_parts[10:]).mean()
@@ -243,7 +260,15 @@ def make(repo):
                 self.anchor_tol = torch.stack([t.tau[1::2, 1::2].flatten() for t in views[:10]])
                 self.anchor_ok = torch.stack([a.good for a in aa])
                 self.log["anchor_n"] = int(self.anchor_ok.sum())
-                inp, source, rv, num = geo.source_terms(views, aa, distance, rays, p["margin"], p["gamma_v"])
+                audit = [] if self.diagnostics else None
+                if self.diagnostics:
+                    edge_grad = torch.autograd.grad(terms["edge"], edge_rgb, retain_graph=True)[0].detach()
+                    for j, t in enumerate(views):
+                        t.edge_active = edge_grad[0, j].abs().sum(0) > 0
+                inp, source, rv, num = geo.source_terms(
+                    views, aa, distance, rays, p["margin"], p["gamma_v"], audit
+                )
+                self.log["anchors"] = audit
                 terms.update(input=inp, source=source, radial=rv[0], direction=rv[1])
 
                 def render(j, is_ref):

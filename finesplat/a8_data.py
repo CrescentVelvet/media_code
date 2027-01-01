@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from a6_data import align
+from a6_data import align, mask_file
 from a6_step_sampler import SOURCE_NAMES, A6StepSampler, fixed_windows, stable_seed
 
 COUNTS = dict(zip(SOURCE_NAMES, (605, 372, 10321, 186, 21676, 851, 10339)))
@@ -175,6 +175,22 @@ def hs_annotations(scene, raw, out):
     return dict(camera=sha(scene), entries=entries)
 
 
+def extra_masks(extra, scene, indices):
+    frames = read(scene)["frames"]
+    for j, i in enumerate(indices):
+        for field, bit in (
+            ("material_exclude_path", 4),
+            ("rgb_exclude_path", 8),
+            ("thin_frame_path", 16),
+            ("finger_gap_path", 32),
+            ("reflection_path", 64),
+        ):
+            path = frames[i].get(field)
+            if path:
+                mask = mask_file(Path(scene).parent / path, tuple(extra.shape[-2:]), 0)
+                extra[j] |= torch.from_numpy(mask.copy()) * bit
+
+
 def annotate(batch, entry, root):
     bits = batch["region_bits"]
     sid = SOURCE_NAMES[int(batch["source_id"])]
@@ -214,6 +230,7 @@ def annotate(batch, entry, root):
                 require(img.size == (fr["w"], fr["h"]), "HS original size")
                 arr = align(np.array(img), tuple(bits.shape[-2:]))
                 extra[t] = torch.from_numpy(arr.copy())
+    extra_masks(extra, batch["scene_path"], idx)
     require(extra.data_ptr() != bits.data_ptr(), "aliased A8 label")
     batch["a8_regions"] = extra
     return batch

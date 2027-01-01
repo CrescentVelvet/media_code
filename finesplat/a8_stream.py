@@ -92,8 +92,16 @@ def layer(t, views, aa, ref):
     rows = []
     for src, a, x0 in zip(views, aa, ref):
         uv, _, id0, ok0, _, _ = geo.compare(t, x0)
-        _, _, idx, ok, occ = geo.pair(src, t, a)
-        rows.append((torch.stack([idx, id0, ok.long(), occ.long(), ok0.long()], -1), uv, a.x))
+        q, z, idx, ok, occ = geo.pair(src, t, a)
+        depth, valid = geo.sample(t, q)
+        front = a.good & valid & (z > 0.01) & ((a.x - t.o).norm(dim=-1) < depth - t.tau.flatten()[idx])
+        rows.append(
+            (
+                torch.stack([idx, id0, ok.long(), occ.long(), ok0.long(), a.good.long(), front.long()], -1),
+                uv,
+                a.x,
+            )
+        )
     return tuple(torch.cat(r) for r in zip(*rows))
 
 
@@ -114,10 +122,36 @@ def support(t, source, p):
     return same
 
 
+def cross_layer(t, source, p, eligible):
+    """Only call a spill confirmed if a valid GT path crosses a depth break."""
+    lab = t.labels.flatten()
+    ids = torch.where(eligible & (lab[source] > 0) & (lab[p] > 0) & (lab[p] != lab[source]))[0]
+    cross = torch.zeros_like(eligible)
+    if not len(ids):
+        return cross
+    a, b = [t.uv.view(-1, 2)[u[ids]] for u in (source, p)]
+    steps = (a - b).abs().amax(-1).long()
+    valid = (t.valid & ~t.excluded).flatten()
+    depth, tol = t.d.flatten(), t.tau.flatten()
+    ok = torch.ones_like(ids, dtype=torch.bool)
+    jump = ~ok
+    for k in range(0, int(steps.max()), 8):
+        frac = (torch.arange(k, k + 9, device=p.device)[None] / steps[:, None]).clamp_max(1)
+        path = torch.lerp(a[:, None], b[:, None], frac[..., None]).long()
+        pix = path[..., 1] * t.d.shape[1] + path[..., 0]
+        ok &= valid[pix].all(1)
+        # A hole, an exclusion, or a gap in witness coverage alone proves nothing.
+        jump |= (
+            (depth[pix[:, :-1]] - depth[pix[:, 1:]]) > torch.maximum(tol[pix[:, :-1]], tol[pix[:, 1:]])
+        ).any(1)
+    cross[ids] = ok & jump
+    return cross
+
+
 def contributions(t, assignment, tile, x, *, differentiate=False):
     p, i = tile.pixel, tile.id
     ids, uv0, x0 = assignment
-    orig, ref, cert, occ, seen = ids[i].unbind(-1)
+    orig, ref, cert, occ, seen, anchor_ok, front = ids[i].unbind(-1)
     G = cert.bool() & support(t, orig, p)
     plane = t.plane.flatten()[p] & G & seen.bool() & support(t, ref, p)
 
@@ -129,6 +163,11 @@ def contributions(t, assignment, tile, x, *, differentiate=False):
     pt = x[i].detach().requires_grad_(differentiate)
     dist = (pt - t.o).norm(dim=-1)
     anchor = x0[i]
+    # Occlusion at the projected centre is local to that foreground layer.
+    # A visible centre on the far side of a step can also spill onto foreground.
+    behind = ((anchor - t.o) @ t.R[:, 2]) > ((D + tau) * (v @ t.R[:, 2]))
+    direct = occ.bool() & behind & support(t, orig, p)
+    spill = cross_layer(t, orig, p, cert.bool() & ~G & behind) if not differentiate else torch.zeros_like(G)
     uv = take(t.uv)
     extent = take(t.extent)[:, None, None] if hasattr(t, "extent") else 2.0
     plane &= (uv0[i] - uv).abs().amax(-1) <= torch.as_tensor(extent).reshape(-1)
@@ -147,7 +186,12 @@ def contributions(t, assignment, tile, x, *, differentiate=False):
         d=depth,
         oracle=oracle,
         alternate=torch.where(K, depth, D + dist - oracle),
-        occ=occ.bool(),
+        occ=direct | spill,
+        direct=direct,
+        spill=spill,
+        no_anchor=~anchor_ok.bool(),
+        contradiction=front.bool(),
+        unknown=anchor_ok.bool() & ~(front.bool() | G | direct | spill),
         pt=pt,
         center=dist,
     )
@@ -172,6 +216,11 @@ MAPS = (
     "alternate",
     "mg_points",
     "gt_points",
+    "direct",
+    "spill",
+    "unknown",
+    "no_anchor",
+    "contradiction",
 )
 
 
@@ -205,6 +254,11 @@ def reduce_view(t, assignment, x, meta, opts):
             c.alternate * c.G,
             c.G / w,
             1 / w,
+            c.direct,
+            c.spill,
+            c.unknown,
+            c.no_anchor,
+            c.contradiction,
         )
         for dst, src in zip(m.values(), values):
             dst.index_add_(0, p, w * src)
@@ -215,7 +269,7 @@ def reduce_view(t, assignment, x, meta, opts):
     return {k: v.view_as(t.d) for k, v in m.items()}, crossing
 
 
-def depth_terms(t, m, native, shift=0):
+def depth_terms(t, m, native, shift=0, *, diagnostic_ed=None):
     if (
         not torch.isfinite(native).all()
         or not torch.isfinite(m["ED"]).all()
@@ -223,7 +277,7 @@ def depth_terms(t, m, native, shift=0):
     ):
         raise ValueError("invalid rendered depth")
     hit = torch.where(t.mg, m["m"], m["A"]) > 0.05
-    ed = torch.where(t.mg, m["ED"], native)
+    ed = torch.where(t.mg, m["ED"], native) if diagnostic_ed is None else diagnostic_ed
     terms = {"ed": L.depth_loss(ed, t.d, t.valid, hit)}
     ids = L.grid_indices(*t.d.shape, t.d.device, shift=shift)
     graph = L.grid_graph(t.valid, t.plane, labels=t.labels, shift=shift)
@@ -271,6 +325,8 @@ def vjp(t, assignment, x, z, meta, crossing, m, m0, opts, q25, scales, coeff):
             for key, val in obj.items():
                 gx = torch.autograd.grad(val.sum(), c.pt, retain_graph=True)[0]
                 coeff[key].index_add_(0, i, gx)
+                if "activity" in scales and key in ("ray", "surface"):
+                    scales["activity"][key][p[gx.abs().sum(-1) > 0]] = True
         with torch.no_grad():
             D = sensitive(tile, c.s)
             M = sensitive(tile, c.G.to(w))
@@ -279,6 +335,9 @@ def vjp(t, assignment, x, z, meta, crossing, m, m0, opts, q25, scales, coeff):
             jac = tile.a * (1 - z[i].sigmoid()) * (tile.raw < 0.999)
             coeff["full"].index_add_(0, i, jac * (ds[p] * D + da[p] * A + dm[p] * M))
             protect = jac * j * (D >= 0) * (da[p] * A + (M >= 0) * dm[p] * M)
+            if "activity" in scales:
+                scales["activity"]["opacity_local"][p[(jac * j * ds[p] * D + protect) != 0]] = True
+                scales["activity"]["cross_veto"][p[crossing[i]]] = True
             coeff["allow"].index_add_(0, i, jac * j * ds[p] * D + protect)
             coeff["guard"].index_add_(0, i, protect)
             coeff["eligible"][i[j & t.ms.flatten()[p]]] = 1
@@ -340,6 +399,9 @@ def replay(views, aa, x, z, ref, render, opts, diagnose=False):
         stats = {}
         if diagnose:
             stats["all"] = diagnostics(t, m, m0, t.valid, opts)
+            if j >= c:
+                stats["grid"] = grid_report(t, m, native, opts, scales)
+                stats["history"] = historical(t, m, native)
         for name, region in t.regions.items():
             mask = region & t.ms
             if mask.any():
@@ -347,8 +409,6 @@ def replay(views, aa, x, z, ref, render, opts, diagnose=False):
                     opts["collect"].setdefault((group, name), []).append(m0["S"][mask].cpu())
                 q25[mask] = opts["q25"][group][name]
             if diagnose:
-                stats["grid"] = grid_report(t, m, native, opts, scales)
-                stats["history"] = historical(t, m, native)
                 stats[name] = diagnostics(t, m, m0, region, opts)
         cov, h = L.surface(
             m["S"], m["A"], m["m"], m0["S"], m0["A"], m0["m"], q25, opts["da"], opts["dm"], opts["gamma_a"]
@@ -357,6 +417,10 @@ def replay(views, aa, x, z, ref, render, opts, diagnose=False):
         values["guard"] += L.mean(h, t.ms) * scales["surface"]
         values["ray"] += L.mean(m["ray"], t.mg) * scales["ray"]
         adj = dict(surface=scales["surface"], ray=t.mg * scales["ray"] / t.mg.sum().clamp_min(1))
+        if diagnose:
+            adj["activity"] = {
+                k: torch.zeros_like(t.mg).flatten() for k in ("ray", "surface", "opacity_local", "cross_veto")
+            }
         m["ED"].requires_grad_()
         if j >= c:
             terms = depth_terms(t, m, native)
@@ -373,6 +437,25 @@ def replay(views, aa, x, z, ref, render, opts, diagnose=False):
                 stats["grid_ratio"] = L.grid_ratio(int(t.valid.sum()), n, opts["ed"], opts["ch"])
         with torch.no_grad():
             vjp(t, assignment, x.detach(), z.detach(), meta, block | bad, m, m0, opts, q25, adj, coeff)
+            if diagnose and hasattr(t, "audit_regions"):
+                activity = {k: v.view_as(t.mg) for k, v in adj["activity"].items()}
+                paired = getattr(t, "paired", torch.zeros_like(t.mg))
+                no_geo = ~(paired | activity["ray"] | activity["surface"] | activity["opacity_local"])
+                activity.update(
+                    paired_cell=paired,
+                    edge=t.edge_active,
+                    no_local=no_geo & ~t.edge_active,
+                    edge_only=no_geo & t.edge_active,
+                    valid=t.valid,
+                    mg=t.mg,
+                    ms=t.ms,
+                )
+                stats["reach"] = {
+                    name: dict(
+                        area=int(region.sum()), **{k: int((region & v).sum()) for k, v in activity.items()}
+                    )
+                    for name, region in dict(all=torch.ones_like(t.valid), **t.audit_regions).items()
+                }
             stats.update(
                 mg=int(t.mg.sum()),
                 ms=int(t.ms.sum()),
@@ -406,12 +489,38 @@ def diagnostics(t, m, m0, region, opts):
         miss=int((mask & ~hit).sum()),
     )
     stats["critical"] = int((mask & (m0["A"] >= 0.99) & (m0["A"] < 0.995)).sum())
-    stats["mixed"] = int((hit & (ratio > 0.00001) & (ratio < 0.99999)).sum())
+    mixed = hit & (ratio > 0.00001) & (ratio < 0.99999)
+    stats["mixed"] = int(mixed.sum())
+    errors = (m["oracle"] - t.d).abs()[mixed]
+    stats["mixed_error"] = dict(
+        area=stats["mixed"] / max(1, int(hit.sum())),
+        mean=float(errors.mean()) if errors.numel() else None,
+        p95=float(errors.quantile(0.95)) if errors.numel() else None,
+        maximum=float(errors.max()) if errors.numel() else None,
+    )
     stats["nonpositive"] = int((hit & (m["ED"] <= 0)).sum())
+    stats["raw_error"] = float(L.mean((m["raw"] - t.d).abs(), mask))
     for level in (0.9, 0.99):
         stats[f"down{level}"] = int((region & (m0["A"] >= level) & (m["A"] < level)).sum())
         stats[f"up{level}"] = int((region & (m0["A"] < level) & (m["A"] >= level)).sum())
-    for name in ("m", "leak", "A", "S", "tail", "large", "abs", "front", "back", "mg_points", "gt_points"):
+    for name in (
+        "m",
+        "leak",
+        "direct",
+        "spill",
+        "unknown",
+        "no_anchor",
+        "contradiction",
+        "A",
+        "S",
+        "tail",
+        "large",
+        "abs",
+        "front",
+        "back",
+        "mg_points",
+        "gt_points",
+    ):
         stats[name] = float(L.mean(m[name], mask))
         stats[name + "0"] = float(L.mean(m0[name], mask))
     for lo, hi in ((0, 0.5), (0.5, 0.8), (0.8, 0.95), (0.95, 1.001)):
@@ -471,7 +580,7 @@ def grid_report(t, m, native, opts, scales):
     out = {}
     ed = torch.where(t.mg, m["ED"], native).detach().requires_grad_()
     for shift in (0, opts["grid_shift"]):
-        costs = depth_terms(t, dict(m, ED=ed), ed, shift)
+        costs = depth_terms(t, m, native, shift, diagnostic_ed=ed)
         gs = {
             k: torch.autograd.grad(v, ed, retain_graph=True)[0].detach() * scales[k] for k, v in costs.items()
         }
@@ -485,6 +594,7 @@ def grid_report(t, m, native, opts, scales):
             norm = dense.norm() * sparse.norm()
             groups[name] = dict(
                 n=int(region.sum()),
+                hit=int((region & (torch.where(t.mg, m["m"], m["A"]) > 0.05)).sum()),
                 dense=float(dense.norm()),
                 sparse=float(sparse.norm()),
                 cos=float(dense @ sparse / norm) if norm > 0 else None,

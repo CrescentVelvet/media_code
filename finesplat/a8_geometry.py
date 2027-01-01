@@ -82,6 +82,7 @@ def view(depth, valid, k, c2w, ta, tr, exclusion, opaque, eps=0.15, margin=2):
         R=R,
         o=o,
         valid=valid,
+        excluded=exclusion,
         n=n,
         y=y,
         tau=tau,
@@ -203,17 +204,20 @@ def pair(s, t, a):
     return q, z, idx, ok, occ & a.good
 
 
-def source_terms(views, aa, distance, rays, margin, gamma):
+def source_terms(views, aa, distance, rays, margin, gamma, audit=None):
     c = len(aa)
     inp, groups = [], [[], []]
     count = 0
     for i, (s, a) in enumerate(zip(views, aa)):
         dynamic = a.plane.clone()
+        paired = torch.zeros_like(dynamic)
+        details = []
         with torch.no_grad():
             for j, t in enumerate(views):
                 if i == j:
                     continue
                 q, z, idx, ok, _ = pair(s, t, a)
+                paired |= ok
                 for uv, x in a.corners:
                     _, _, k, match, _ = witness(s, uv, x, t)
                     labels = t.labels.flatten()
@@ -233,6 +237,23 @@ def source_terms(views, aa, distance, rays, margin, gamma):
                 q, z, idx, ok, _ = pair(s, t, a)
                 if not ok.any():
                     continue
+                if audit is not None:
+                    pred = s.o + d[ok, None] * rays[i, ok]
+                    uv, zp = project(pred, t.R, t.o, t.k)
+                    positive = zp > 0.01
+                    drift = (uv - q[ok]).norm(dim=-1)[positive]
+                    outside = ((uv < 0) | (uv >= uv.new_tensor([t.d.shape[1], t.d.shape[0]]))).any(-1)
+                    details.append(
+                        dict(
+                            target=j,
+                            n=int(ok.sum()),
+                            behind=int((~positive).sum()),
+                            outside=int((positive & outside).sum()),
+                            baseline=float((s.o - t.o).norm()),
+                            pixel_mae=float(drift.mean()) if drift.numel() else None,
+                            pixel_p95=float(drift.quantile(0.95)) if drift.numel() else None,
+                        )
+                    )
                 target = s.o + D[:, None] * bar
                 td, zt = project(target[ok], t.R, t.o, t.k)
                 if not (zt > 0.01).all() or not compare(t, target[ok])[3].all():
@@ -242,6 +263,24 @@ def source_terms(views, aa, distance, rays, margin, gamma):
             radial = position(s.o + d[ok, None] * bar[ok], td, *args)
             angular = position(s.o + a.d[ok, None] * rays[i, ok], q[ok], *args, margin)
             local[int(j >= c)].append(torch.stack([radial.mean(), angular.mean()]))
+        if audit is not None:
+            s.paired = paired.reshape(s.d.shape[0] // 2, -1).repeat_interleave(2, 0).repeat_interleave(2, 1)
+            grid = s.d[1::2, 1::2].flatten()
+            audit.append(
+                dict(
+                    valid=int(a.valid.sum()),
+                    grid=int((a.valid & ~a.good).sum()),
+                    fixed=int((a.good & ~dynamic).sum()),
+                    dynamic=int(dynamic.sum()),
+                    paired=int(paired.sum()),
+                    local_only=int((a.good & ~paired).sum()),
+                    pairs=details,
+                    old_grid_mae=float(mean((d.detach() - grid).abs(), a.valid)),
+                    anchor_mae=float(mean((d.detach() - D).abs(), a.valid)),
+                    intersection_shift=float(mean((D - a.d).abs(), dynamic)),
+                    offset=float(mean((a.uv - a.centers).norm(dim=-1), a.good)),
+                )
+            )
         for g, bucket in zip(groups, local):
             if bucket:
                 g.append(torch.stack(bucket).mean(0))

@@ -1,6 +1,6 @@
 # E6-2-A8 · 真实表面可见贡献与跨视角联合精修
 
-**2027-01-01 · 第四轮方案首版实现，交独立代码审查。** [新增 2 项 P0、4 项 P1 及掩码隔离验收](#a8-review4)，保留第二、三轮清单。[本地实现和验证范围](#a8-code)已记录。真实 HS 训练标签、独立清单、GPU 对拍与标定待验，未启动训练。按[七源配方](#a8-data)从 A5 60K EMA 独立起步，Hypersim 20%、DL3DV 30%、WildRGB-D 5% 覆盖全部 46 类。保持网络和部署流程，单组 20K 余弦周期，2K 查趋势，5K 停下评测。文中 A6 数字均指原 5K 曲线，A6 独立 60K 曲线与 A7 各自推进。
+**2027-01-01 · 第四轮方案保持不变，[第一轮代码审查修复与本地证据](#a8-fix1)已回填，交独立复审。** [新增 2 项 P0、4 项 P1 及掩码隔离验收](#a8-review4)，保留第二、三轮清单。[本地实现和验证范围](#a8-code)已记录。真实 HS 训练标签、独立清单、GPU 对拍与标定待验，未启动训练。按[七源配方](#a8-data)从 A5 60K EMA 独立起步，Hypersim 20%、DL3DV 30%、WildRGB-D 5% 覆盖全部 46 类。保持网络和部署流程，单组 20K 余弦周期，2K 查趋势，5K 停下评测。文中 A6 数字均指原 5K 曲线，A6 独立 60K 曲线与 A7 各自推进。
 
 [四项损失](#a8-loss) · [同层 ED 与局部 Chamfer](#a8-ed) · [标定](#a8-calib) · [T1–T43](#a8-tests) · [验收](#a8-gates) · [首轮证据](#a8-evidence) · [第二轮 PLY](#a8-ply) · [第三轮实测与反例](#a8-evidence3) · [第四轮 HS 复算与反例](#a8-evidence4) · [代码、回归与未验项](#a8-code)
 
@@ -1046,3 +1046,50 @@ bash -n ../dubai_h100/37_e6_2_a8.sh
 4. 实机证据逐条复审后，`preflight --candidate "$CANDIDATE" --review "$CAL_REVIEW"` 才允许独立 200 步。核对七源 320 / 320 / 160 / 80 / 80 / 160 / 480 窗、等效 1K 和 3K 旁路。另建目录，加 `--checkpoint "$PF100" --preflight "$PF_RESULT"` 复查 100→200 的真实续接及逐项噪声，复审权重、优化器、EMA、调度器和 RNG。
 5. 审核文件按 [176 的 review](176_train_a8.py) 绑定 identity、stage、evidence 文件摘要、reviewer、reason、accepted 和每项 checks 的 pass、denominator、file、sha。calibration 审核须覆盖 T1–T43、三项风险及分项上限、分块对拍和两类干预。候选和人工审核相互独立。脚本能核验身份与证据文件，证据内容和结论仍须独立复审。当前没有放行文件。
 6. 本轮停在代码审查。后续须先另获授权。short 从原 A5 独立起步，需连续预检结果和含 restart 对照的 short 审核。2K、4K、5K 保存完整断点，到 5K 停。eval 要求 A8 独立清单和原验证清单、固定 UE 窗与 HS/海思标注。2K、5K 均须完成 §7，5K 后 resume 需额外 continue 决策。
+
+<a id="a8-fix1"></a>
+## 13. 第一轮代码审查修复与本地复验（2027-01-01）
+
+基线为 `2e85fe62`，设计沿用第四轮 `5aff350a`。下表编号指**代码审查**，与 §9–11 的方案审查分开。§12 保存首版记录。本轮没有修改网络、部署、四项损失公式、七源配方、20K 周期和 5K 停评安排。所有代码改动交独立复审。没有向 GPU 提交任务，没有标定系数、实机放行或训练结果。
+
+### 13.1 每项修复与证据
+
+[原套件](177_check_a8.py)保留全部 27 个测试方法，正例补上完整调度器和逐窗证据。新增 [177b](177b_check_a8_review.py) 18 个方法。以下测试名均省略 test_ 前缀。反例来自 CPU 合成数据、故障注入或指定接口的缺失检查，数值不能当作真实 A5 模型评测。
+
+| 编号 | 复现及修复位置 | 本地回归及未验项 |
+|---|---|---|
+| P0-A | [depth_terms、grid_report](a8_stream.py) 分离原始 ED 合法性与可求导代理。旧实现开启诊断时把 m=0、代理 −0.01 都报为 invalid rendered depth。 | missing_and_signed_proxy 中撤销中央锚点后 ED 为 0.23425779，开关诊断损失及梯度一致。m=0、0.049 与有限负代理通过，物理零深度及 NaN 被拒。待验真实空洞率。 |
+| P0-B | [layer、cross_layer、contributions](a8_stream.py) 用固定来源 GT 与目标相机 Z 判前后。中心遮挡只归对应前景层，另计跨深度断层足迹。缺测、材料排除或无锚不凭 A−m 推断。 | leakage 的 2 m / 4 m 台阶，背景 0.10→0.98，总 A 0.93908→0.97004，m 约 0.93556，原 ED 2.00756→2.07115。旧统计全零，现检出 0.00352→0.03448，报警 1。反向和撤锚均不误报。待抽检斜面、宽核和真实轮廓。 |
+| P0-C | [干预账本](a8_evidence.py)和 [summarize、consume](176_train_a8.py) 在生成和消费端按来源、窗口、参数行、轴、档位、实际端点、背景和风险复核。保护量用同窗日志重算，激活偏移与梯度点积须表明恢复方向。物理账本逐项核对。 | incomplete_B、consumption、activation_endpoints、physical。旧汇总接受缺普通 B、只剩一窗、达到量 0、索引缺失和 0.99 超过 0.1。现连同重复、错源、漏 SH1、反方向、重新计算文件摘要的坏日志一起拒绝。真实端点与不可达比例待验。 |
+| P0-D | [State.validate、restore](a8_state.py) 先验模型、EMA、参数顺序、完整 AdamW、每参数步数、二阶矩、调度器与 RNG，再安装状态。 | commit_validity 原能接受第 100 步少一个参数状态、一个 step=0 或 EMA NaN。现全部拒绝，另拒负二阶矩、错形状及学习率漂移。正常跨目录回读保留。待实机全尺寸断点。 |
+| P0-E | 保留 A6 旧路径 parity，新增 [独立小图对拍](a8_parity.py)。读原生索引核，逐射线核身份、顺序、alpha、前缀和权重，对照已知平面身份和独立稠密反传，核 G/K、S/m/A、ED、位置以及 full/allow/used。 | order 中 A=0.92、ED=2 不变，贡献 [0.80,0.12]→[0.32,0.60]，旧总量检查放过，新检查拒绝。CPU 对照 48 条贡献、2048/32768 两档分块，注入零敏感度失败。CUDA 索引与真实窗口待验。 |
+| P1-A | [diagnostics](a8_stream.py) 中混合资格独立计分母、均值、P95、最大值和面积，mixed_bias 取最大绝对误差。 | mixed_729 的 1/729 异常从被稀释的 0.000137174 恢复为 0.1。实机须按各源尺度复核上限。 |
+| P1-B | [grid_report](a8_stream.py) 移出语义区域循环，对六个深度源每个 N 执行。保留有效 GT 及命中数。 | grid_without_regions 验证空区域仍出双网格和历史对照。稠密梯度为零而稀疏非零会阻断。待实测各源和格点平移。 |
+| P1-C | [shadow](a8_state.py) 与 [shadow_gate](a8_calibration.py) 区分初始非零基准学习率副本、预检真实学习率及已有动量副本。逐组检查 B，按全图及区域核缺口、A、m、S、原 ED 误差和泄漏，另比去表面项副本。 | shadow、shadow_gate 及原 T15。零学习率对照保留，非零副本走完整替身前向，15 视角有记录，学生指纹不变。模拟历史动量、反号、无位移与退化超限。待真实共享参数和 NCCL。 |
+| P1-D | [monitor](176_train_a8.py) 从组合 loss 图直接求两个方向的倍率，1K 与 3K 分开。固定前 1600 窗补齐各源第一次出现的全卡旁路步。 | 3k 拒绝仅 1K、缺源、反向梯度为零。六深度源均需在同窗等效 3K 的共享、DPT 与整头两向加权梯度过线。待实机。 |
+| P1-E | [collective、State.update、compare_states](a8_state.py) 在加载、前后向和副本阶段同步失败，更新事务异常全卡回滚。跨目录续接比日志和 200 步最终模型、EMA、动量及 RNG，5K 后断点携带原继续决策。 | gloo_rollback、restart_moments 与原 Gloo、跨目录、恢复轨迹测试。单进程局部异常和一张卡更新后非有限均阻断两进程。注入状态漂移和 RNG 差异被拒。NCCL、硬件中断、快照显存与真实恢复噪声待验。 |
+| P1-F | [source_terms](a8_geometry.py) 记录原格点、固定锚、动态交点、无他视角对、目标画外和正深度重投影误差。reach 记录目标像素局部路径，decoder_activity 按 2×2 来源子格统计最终四项直接梯度、仅边缘及全静默面积。 | anchor_audit 与原 T15 核对分母、未改目标与响应。局部 opacity 统计在跨视角否决前，来源子格统计在合并后。真实窄结构和参考偏移待验。 |
+| P1-G | [额外标注](a8_data.py)、[边缘旁路](a8_loss.py)及 [edge_gate](a8_calibration.py) 分别检查核心与有标注的手部、细框、指缝、反光细边。物理表比较关闭 SH1 前后 C/N 收益差。 | region_edge、edge、physical。区域旁路不改边缘损失，拒绝无响应、过度抑制、SH1 仅本机位获益超限。真实材质排除、盲评和留出闪烁仍需复审。 |
+
+### 13.2 本地验证命令与边界
+
+在 WSL 的 finesplat 环境及已有隔离依赖下，于仓根执行。只读使用同级 2Xplat，测试数据和运行仓在临时目录。首批 6 项修复前 9 个失败断言、2 个错误，退出码 1。标定与恢复注入也在修复前退出 1。原 27 项与新增 18 项联合运行 45/45 通过，退出码 0。Gloo 故障测试替换优化器 step 会产生 PyTorch 调度器警告。
+
+```bash
+cd finesplat
+export CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=2 PYTHONDONTWRITEBYTECODE=1
+python -m unittest -v 177_check_a8 177b_check_a8_review
+python -m py_compile a8_*.py 175_prepare_a8_data.py 176_train_a8.py 177*check_a8*.py 178_eval_a8.py
+ruff check --no-cache --select E9,F,B023,PLE a8_*.py 176_train_a8.py 177*check_a8*.py
+python -m json.tool configs/stage1/a8_review_policy.example.json >/dev/null
+bash -n ../dubai_h100/37_e6_2_a8.sh
+```
+
+编译、指定规则、JSON 与 Shell 语法检查均退出 0。以上证据不能替代 T1–T43 的实机部分。
+
+### 13.3 复审后执行差异
+
+1. 延续 §12.4 的独立新目录、SHA 和审批要求。补全[预登记模板](configs/stage1/a8_review_policy.example.json)中的 endpoint_atol、state_atol、shadow_limits、edge_min、edge_suppressed_max、sh_novel_gap。未定值保持空白，旧标定、旧审批及旧断点不能跨版本混用。
+2. 训练帧可显式提供 material_exclude_path、rgb_exclude_path、thin_frame_path、finger_gap_path、reflection_path。只进入 A8 新字段。反光和材质排除几何，已知 RGB 错配另排除边缘，手部沿用原位图。缺标是未知，不能把空集记为已通过。data 复核新增 material_masks、rgb_exclusions。不得修改原始数据或借用留出标签。
+3. 后续获授权后，在原 parity 外以独立 A8_OUT 运行 [37 入口](../dubai_h100/37_e6_2_a8.sh) 的 `tile` 模式。原生 CUDA 小图对拍成功后才在第一个固定 HS 窗做无更新前后向，报告耗时与显存。该窗临时 Q25=0 仅用于标定前性能检查，不参与预算。data 审核的 tile_parity 须指向该阶段 result.json。等深身份反例与 CUDA 小图检查各自独立。
+4. calibration 复核增加 anchor_coverage、thin_edges、SH_response、shadow_regression，原 T1–T43 和其它检查全部保留。初始非零副本使用已配置调度器 base_lrs，不推进训练。200 步连续与续接路径均需保留最终完整断点。若真实窗口碰到不可达、过度抑制、梯度异常或显存不足，停下复核，不放宽条件。

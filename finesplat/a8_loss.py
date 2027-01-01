@@ -131,7 +131,7 @@ def reliability(weight, mask, scale, continuous):
     return -F.max_pool2d(-w, 3, 1), ok
 
 
-def edge(rgb, gt, mask, weight, continuous, noise, gb, gf, unit=False, clear_mask=None):
+def edge(rgb, gt, mask, weight, continuous, noise, gb, gf, unit=False, clear_mask=None, regions=None):
     """One view [3,H,W], mask and weight [H,W]. Caller replays detached geometry."""
     x, y = rgb, gt.detach()
     k = x.new_tensor([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]]) / 8
@@ -162,9 +162,14 @@ def edge(rgb, gt, mask, weight, continuous, noise, gb, gf, unit=False, clear_mas
         )
         old = reliability(weight[None], mask[None], s, True)[0][0]
         parts = []
-        for label, u, factor in (("core", core, 1), ("ring", ring, gb), ("all", ok, gf)):
+        bands = [("core", core, 1), ("ring", ring, gb), ("all", ok, gf)]
+        for label, region in (regions or {}).items():
+            inside = F.max_pool2d(region[None].float(), s, s)[0, 1:-1, 1:-1] > 0
+            bands.append(("thin_" + label, core & inside, None))
+        for label, u, factor in bands:
             part = mean(err * (1 if unit else v), u)
-            parts.append(part * factor)
+            if factor is not None:
+                parts.append(part * factor)
             info[s, label] = dict(
                 n=u.sum(),
                 clear=(u & clear).sum(),
