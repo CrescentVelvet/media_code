@@ -33,8 +33,8 @@ def spec(tag, case):
     return 'Q240' + OPTIONS + TRIALS[tag] + '_DUMP_INPUT_CASE' + case
 
 
-def read_geometry(root, trials, recipe_for, *, defects=False):
-    runs, views, motion, levels = quick.read_trials(root, trials, recipe_for)
+def read_geometry(root, trials, recipe_for, *, defects=False, partial=False):
+    runs, views, motion, levels = quick.read_trials(root, trials, recipe_for, partial=partial)
     fields = ('background', 'pixels', 'lowAlpha', 'spread', 'medianCV')
     if defects:
         fields += ('low70', 'nearError', 'mixedError')
