@@ -75,6 +75,59 @@ static LiveBatch BuildLive(Input next,std::vector<std::string> previous,bool inj
 
 #include "igs_retention.inl"
 
+// Correct only very broad depth distributions, once, in final coordinates.
+// A central training camera anchors directions. The inverse-depth change
+// is bounded by an estimated parallax budget, not an absolute depth in metres.
+template<class Row>
+static void LimitFarTail(std::vector<Row>& states,const std::vector<View>& cameras,
+                         int shift,std::ostringstream& report) {
+    if(shift<=0 || cameras.size()!=40 || states.empty())return;
+    const auto& ref=cameras[cameras.size()/2];
+    auto inFrame=[&](const Row& g) {
+        const V p=ref.camera({g.pSigma[0],g.pSigma[1],g.pSigma[2]});
+        if(!(p.z>.01f) || !std::isfinite(p.z))return 0.f;
+        float x=ref.fx*p.x/p.z+ref.cx,y=ref.fy*p.y/p.z+ref.cy;
+        return x>=0 && x<W && y>=0 && y<W?p.z:0.f;
+    };
+    std::vector<float> sample;
+    sample.reserve(states.size()/13+1);
+    for(size_t i=0;i<states.size();i+=13) {
+        float z=inFrame(states[i]);
+        if(z>0)sample.push_back(z);
+    }
+    if(sample.size()<128)return;
+    const float mid=Med(sample);
+    const int far=int(std::count_if(sample.begin(),sample.end(),[&](float z){return z>4.f*mid;}));
+    const float fraction=float(far)/sample.size();
+    float span=0;
+    for(const auto& v:cameras) {
+        const V delta=v.eye-ref.eye;
+        span=std::max(span,std::sqrt(delta.dot(delta))*std::max(v.fx,v.fy));
+    }
+    int moved=0;
+    if(fraction>=.10f && span>.01f) {
+        const float h=2.5f*mid, allowance=float(shift)/span;
+        for(auto& g:states) {
+            const float z=inFrame(g);
+            if(z<=h)continue;
+            const float target=std::max(h*(2.f-h/z),z/(1.f+z*allowance));
+            const float scale=target/z;
+            if(!(scale>0 && scale<1))continue;
+            const V p{g.pSigma[0],g.pSigma[1],g.pSigma[2]};
+            const V q=ref.eye+(p-ref.eye)*scale;
+            g.pSigma[0]=q.x; g.pSigma[1]=q.y; g.pSigma[2]=q.z;
+            g.pSigma[3]*=scale;
+            g.axes[0]*=scale; g.axes[1]*=scale;
+            for(int j=0;j<3;++j) {
+                g.m[j]/=scale; g.intervalGrad[j]/=scale; g.v[j]/=(scale*scale);
+            }
+            ++moved;
+        }
+    }
+    report<<R"(,"tailFraction":)"<<fraction<<R"(,"tailMoved":)"<<moved
+          <<R"(,"tailMedian":)"<<mid<<R"(,"tailSpan":)"<<span;
+}
+
 // Optional sparse training-frame detections. No wait on the training path:
 // the detector atomically publishes a complete file or we skip this update.
 struct LiveFaceGuard {
@@ -143,7 +196,8 @@ template<class Row>
 static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& old,
                        const std::vector<View>& now,IgsVkTrainer& gpu,std::ostringstream& report,
                        LiveBatch& batch,bool inject,bool retain,bool parallelCopy,bool layers,
-                       std::vector<Row>& states,LiveVotes* votes,const LiveFaceGuard& faceGuard,int shield) {
+                       std::vector<Row>& states,LiveVotes* votes,int farShift,
+                       const LiveFaceGuard& faceGuard,int shield) {
     constexpr bool compact=std::is_same_v<Row,IgsRebaseRow>;
     report<<R"(,"compact":)"<<int(compact);
     if(a.rawPaths.size()!=old.size() || b.rawPaths.size()!=now.size())return false;
@@ -216,6 +270,7 @@ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& ol
         g.quat[0]=w*g.quat[0]-q.dot(h);
         g.quat[1]=v.x; g.quat[2]=v.y; g.quat[3]=v.z;
     });
+    LimitFarTail(states,now,farShift,report);
     const double scoreStart=MonoNowMs();
     report<<R"(,"common":)"<<matches.size()<<R"(,"scale":)"<<scale
           <<R"(,"angle":)"<<2.f*std::asin(len(q))*57.29578f<<R"(,"translation":)"<<len(t)
