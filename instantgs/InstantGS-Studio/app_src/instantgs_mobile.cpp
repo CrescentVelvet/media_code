@@ -3986,6 +3986,10 @@ void Execute(void *,void *ptr) {
             session->cover.steady=j.name.find("_IDLEHOLD")!=std::string::npos;
             session->cover.feedback=session->cover.steady && j.name.find("_IDLEFIT")!=std::string::npos;
             session->local.enabled=session->cover.feedback && j.name.find("_LOCALSAFE")!=std::string::npos;
+            if(session->local.enabled) {
+                if(j.name.find("_IDLEANCHOR")!=std::string::npos)session->local.trust=2;
+                else if(j.name.find("_IDLELOCK")!=std::string::npos)session->local.trust=1;
+            }
             session->layers.compensation=.01f*layerGain;
             session->layers.enabled=session->local.enabled && j.name.find("_DEPTHVOTE")!=std::string::npos;
             int cells=0;

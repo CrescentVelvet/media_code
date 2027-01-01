@@ -67,6 +67,7 @@ struct IdleLocal {
     std::vector<Anchor> saved;
     bool enabled=false;
     unsigned protectedCount=0;
+    int trust=0;
 
     void observe(const IgsVkTrainer &gpu,unsigned view,bool second,unsigned step) {
         if(!enabled || view>=40 || view%5!=2)return;
@@ -90,8 +91,8 @@ struct IdleLocal {
     }
 
     template<class Coverage>
-    bool settled(const Coverage& cover,V point) const {
-        unsigned seen=0,good=0;
+    bool settled(const Coverage& cover,V point,float* weight=nullptr) const {
+        unsigned seen=0,good=0,stalled=0;
         for(size_t n=0;n<patches.size();++n) {
             const auto &s=cover.samples[n];
             const auto &e=patches[n];
@@ -109,7 +110,14 @@ struct IdleLocal {
                     if(e.anchor[j]<.001f && e.current[j]>=.65f*e.anchor[j]) { fit=true; break; }
                 }
             good+=fit;
+            if(trust==1 && fit) {
+                // A fitted neighbour is not enough to freeze this surface.
+                // Require a low residual and little gain on this very patch.
+                float ref=e.anchor[k], now=e.current[k];
+                if(ref<.0025f && now>=.75f*ref)++stalled;
+            }
         }
+        if(weight && (trust==2 || (stalled>=3 && 2*stalled>=seen)))*weight=1.f;
         return good>=3 && 2*good>=seen;
     }
 
@@ -133,9 +141,10 @@ struct IdleLocal {
             auto& g=model.gs[i];
             if(!id || id>saved.size() || g.alpha<.04f)return;
             const auto& a=saved[id-1];
-            if(a.alpha<.04f || !settled(cover,a.p))return;
+            float weight=.6f;
+            if(a.alpha<.04f || !settled(cover,a.p,&weight))return;
             // Dampen drift without rewinding the fitted colour or shape.
-            g.p=g.p*.4f+a.p*.6f;
+            g.p=weight==1.f?a.p:g.p*.4f+a.p*.6f;
             kept[i]=1;
         });
         protectedCount=unsigned(std::count(kept.begin(),kept.end(),uint8_t(1)));

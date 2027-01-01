@@ -94,6 +94,21 @@ int main() {
     model.gs[2].alpha=0;
     local.publish(model,rows,cover,240);
     assert(!local.protectedCount && model.gs[2].alpha==0);
+    local.trust=1;
+    model.gs[2].alpha=.7f;
+    model.gs[2].p.x=0;
+    local.publish(model,rows,cover,240);
+    assert(local.protectedCount==1 && model.gs[2].p.x==.25f);
+    // A neighbouring plateau alone should retain the softer baseline.
+    for(auto& patch:local.patches)patch.current[21*42+26]=.00001f;
+    model.gs[2].p.x=0;
+    local.publish(model,rows,cover,240);
+    assert(std::abs(model.gs[2].p.x-.15f)<1.e-6f);
+    assert(model.extra[2].coeff[11].x==0 && model.rotations[2].q.w==0);
+    local.trust=2;
+    model.gs[2].p.x=0;
+    local.publish(model,rows,cover,240);
+    assert(local.protectedCount==1 && model.gs[2].p.x==.25f);
     IdleDepth depth;
     depth.enabled=true;
     IdleDepth::Histogram hist;
