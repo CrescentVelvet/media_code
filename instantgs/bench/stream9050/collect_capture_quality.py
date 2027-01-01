@@ -24,9 +24,9 @@ def spec(tag, case):
     return 'Q600' + OPTIONS.replace('_CV22', curve) + TRIALS[tag] + '_DUMP_INPUT_CASE' + case
 
 
-def collect(root, tags, only336=False):
-    groups = {k:TRIALS[k] for k in tags}
-    data = read_geometry(root, groups, spec, steps=600)
+def collect(root, tags, only336=False, *, trials=TRIALS, recipe=spec, defects=False):
+    groups = {k:trials[k] for k in tags}
+    data = read_geometry(root, groups, recipe, steps=600, defects=defects)
     runs, views, motion, levels = data
     assert len(runs) == len(groups)*len(CASES)
     assert len(levels) == 3*len(CASES)*sum('_VIEWMORE' in v for v in groups.values())
@@ -75,6 +75,7 @@ def collect(root, tags, only336=False):
                 row[field] = round(mean(x[field] for x in items),6)
     save_geometry(root, *data)
     print(f'{len(runs)} first frames, {len(levels)} updates, {len(views)} holdouts, {len(motion)} drags')
+    return data
 
 
 if __name__ == '__main__':
