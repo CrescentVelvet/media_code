@@ -70,7 +70,7 @@ async function run(scenario) {
     assert.ok(original.includes(tag))
   }
   const idle = new CaptureTraining(store, clip, false, true).schedule
-  assert.equal(idle, original + '_VIEWMORE_IDLE240')
+  assert.equal(idle, original + '_VIEWMORE_IDLE240_IDLEADAPT')
   const high = new CaptureTraining(store, clip, false, false, true).schedule
   assert.equal(high, original + '_BIG16_HD432')
   assert.equal(new CaptureTraining(store, clip, false, true, true).schedule, high + '_VIEWMORE_IDLE240')

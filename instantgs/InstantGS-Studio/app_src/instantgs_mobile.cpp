@@ -3902,6 +3902,7 @@ void Execute(void *,void *ptr) {
         session->base=pairSteps;
         if(!quickLive && pairSteps==600 && j.name.find("_IDLE240")!=std::string::npos)
             session->endStep=240;
+        session->adaptive=session->endStep==240 && j.name.find("_IDLEADAPT")!=std::string::npos;
         session->limit=model.liveLimit;
         session->depth=model.depthUnit;
         for(size_t i=0;i<40;++i) session->cameras[i].eye=views[i].eye;

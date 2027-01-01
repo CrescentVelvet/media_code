@@ -52,7 +52,41 @@ int ClampStudioAxes(std::vector<GaussianSplat> &splats,const Cameras &views) {
     return int(std::count(changed.begin(),changed.end(),uint8_t(1)));
 }
 
+// Every 20 idle steps visit all 40 cameras exactly once. Compare two
+// complete sweeps with the preceding two, never two unrelated camera pairs.
+struct IdleProgress {
+    float errors[4][40]{};
+    float confidence[40]{};
+
+    void observe(uint32_t step,uint32_t a,uint32_t b,const std::vector<double>& mse) {
+        const unsigned row=(step/20)%4;
+        if(mse.size()!=2) return;
+        errors[row][a]=float(mse[0]);
+        errors[row][b]=float(mse[1]);
+        if(step<79 || step%20!=19)return;
+        for(unsigned v=0;v<40;++v) {
+            const float old=errors[(row+1)%4][v]+errors[(row+2)%4][v];
+            const float x=errors[(row+3)%4][v],y=errors[row][v];
+            // Discounts apparent progress if consecutive visits disagree.
+            const float gain=(old-x-y-.5f*std::abs(y-x))/std::max(old,1.e-9f);
+            const float score=std::isfinite(gain)?std::clamp(gain*12.5f,0.f,1.f):0.f;
+            confidence[v]=step==79?score:.5f*(confidence[v]+score);
+        }
+    }
+
+    uint32_t rates(uint32_t a,uint32_t b) const {
+        // Shared Adam step: the more settled eye limits positional drift.
+        // Leave the colour and SH rates unchanged. Units follow igs_train.comp.
+        const float k=std::min(confidence[a],confidence[b]);
+        const uint32_t xyz=3+uint32_t(16*k), size=11+uint32_t(15*k);
+        const uint32_t rotation=8+uint32_t(12*k);
+        return (xyz<<14)|(size<<3)|(rotation<<26);
+    }
+};
+
 struct ViewerTraining {
+    IdleProgress progress;
+    bool adaptive=false;
     std::string scene;
     std::unique_ptr<IgsVkTrainer> gpu;
     struct Camera { V eye; };
@@ -123,12 +157,14 @@ struct ViewerTraining {
         // Keep the first published 80 steps identical. Continue the same
         // Adam clock, halving the terminal rate over eight more sweeps.
         if(done>=80) d.decay=.30f-.15f*float(done+1-80)/160;
+        if(adaptive && done>=80)d.rateOverride=progress.rates(d.viewA,d.viewB);
         IgsVkTrainer::Timings tm;
         uint32_t overflow=0,count=0;
         std::vector<double> mse;
         std::vector<IgsGaussGpu> unused;
         if(gpu->HigherTerms(d.token)!=12 ||
            !gpu->RunSegment({}, {d},depth,tm,overflow,mse,unused,error,true,true) || overflow) return false;
+        if(adaptive)progress.observe(done,d.viewA,d.viewB,mse);
         ++done;
         gpuMs+=tm.gpuMs;
         if((done==20 || done==40 || done%80==0) && !snapshot(count,error)) return false;
