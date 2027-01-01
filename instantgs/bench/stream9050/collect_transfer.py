@@ -58,8 +58,13 @@ def verify_pairs(t, flags, reference):
 
 def collect(root, tags=TRIALS):
     trials = {tag: TRIALS[tag] for tag in tags}
-    runs, views, motion, levels = read_geometry(root, trials, spec, defects=True, partial=True)
-    expected = {(c,k) for k in trials for c in CASES if c == '037' or k not in ONLY_037}
+    collect_handoffs(root, trials, spec, ONLY_037)
+
+
+def collect_handoffs(root, trials, recipe_for, only_037=(), annotate=None, camera_check=None):
+    runs, views, motion, levels = read_geometry(root, trials, recipe_for, defects=True, partial=True,
+                                                camera_check=camera_check)
+    expected = {(c,k) for k in trials for c in CASES if c == '037' or k not in only_037}
     assert {(r['case'], r['run']) for r in runs} == expected
     sequence = Path(__file__).with_name('face_schedule')/'sequence.csv'
     with sequence.open(encoding='utf8') as f:
@@ -115,6 +120,9 @@ def collect(root, tags=TRIALS):
             assert (row['tailMoved']>0) == (active and '_FARSHIFT' in flags)
             assert (row['tailBoost']>0) == (active and ('_BACKGAIN' in flags or '_SEPARATE' in flags))
             assert (row['tailFaint']>0) == (active and '_SEPARATE' in flags)
+    if annotate:
+        for row in runs:
+            annotate(row, root / row['case'] / row['run'], trials[row['run']])
     save_geometry(root, runs, views, motion, levels)
     save(root/'switches.csv', switches)
     save(root/'edits.csv', [dict(quota=q,step=i//2+1,side=i%2,old=reference[i],new=k)

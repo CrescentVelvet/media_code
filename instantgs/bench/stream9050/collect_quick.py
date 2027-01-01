@@ -53,7 +53,7 @@ def quality(folder, ply, frames, points, tag, views):
                 points=points, sha256=scores['sha256'])
 
 
-def read_trials(root, trials, recipe_for, partial=False):
+def read_trials(root, trials, recipe_for, partial=False, camera_check=None):
     if not __debug__:
         raise RuntimeError("Run without -O to validate results")
     runs, views, drags, levels, ids = [], [], [], [], set()
@@ -121,7 +121,10 @@ def read_trials(root, trials, recipe_for, partial=False):
                     assert sorted(v for j in jobs[i:i+20] for v in j[3:5]) == list(range(40))
                 for k, count, gpu, swap, degree, yaw, pitch, y, p, load, generation in marks:
                     assert degree == 3 and jobs[k-1][1] <= swap and generation > 1
-                    assert (yaw, pitch) == (y, p), (key, k, 'camera changed')
+                    if camera_check is None:
+                        assert (yaw, pitch) == (y, p), (key, k, 'camera changed')
+                    else:
+                        camera_check(f, swap, y-yaw, p-pitch)
                     cur = quality(f/f'step{k}', f/f'refine{k}.ply', frames, count, dict(**key, extra=k), views)
                     levels.append(dict(**key, extra=k, afterFirstMs=swap-c['stop']-runs[-1]['firstMs'],
                                        afterStartMs=swap-start, workMs=sum(j[1]-j[0] for j in jobs[:k]),
