@@ -58,6 +58,10 @@ int main() {
     assert(rows[0].pSigma[2]==z && rows[0].colorAlpha[3]>.4f);
     assert(rows[3].colorAlpha[3]==.4f && rows[4].colorAlpha[3]==.05f);
     assert(rows.back().colorAlpha[3]==.4f);
+    rows.back().pSigma[2]=.5f;
+    LimitFarTail(rows,views,0,report,0,50);
+    assert(rows.back().colorAlpha[3]==.4f && rows[4].colorAlpha[3]<.05f);
+    assert(rows[3].colorAlpha[3]==.4f && rows[5].colorAlpha[3]>.4f);
     std::puts("Depth distribution gate, projected size, direction, inverse-depth bound and exclusions passed");
 }
 """

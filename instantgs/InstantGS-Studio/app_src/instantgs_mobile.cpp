@@ -3145,7 +3145,8 @@ void Execute(void *,void *ptr) {
                         return RebaseLive(input,next,views,updated,*vkTrainer,streamLog,batch,injectLive,
                                           retainLive,parallelCopy,splitLive,rows,reuseVotes?&voteCache:nullptr,
                                           locked && final?knob("_FARSHIFT",8):0,
-                                          locked && final?knob("_BACKGAIN",50):0,faceGuard,locked?shield:0);
+                                          locked && final?knob("_BACKGAIN",50):0,
+                                          locked && final?knob("_SEPARATE",65):0,faceGuard,locked?shield:0);
                     };
                     if(!(bankMode==2?rebase(compactState):rebase(liveState)))
                         return fail("Unstable online pose registration");

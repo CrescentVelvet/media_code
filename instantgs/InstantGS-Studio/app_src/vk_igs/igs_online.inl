@@ -80,8 +80,8 @@ static LiveBatch BuildLive(Input next,std::vector<std::string> previous,bool inj
 // is bounded by an estimated parallax budget, not an absolute depth in metres.
 template<class Row>
 static void LimitFarTail(std::vector<Row>& states,const std::vector<View>& cameras,
-                         int shift,std::ostringstream& report,int gain=0) {
-    if((shift<=0 && gain<=0) || cameras.size()!=40 || states.empty())return;
+                         int shift,std::ostringstream& report,int gain=0,int separate=0) {
+    if((shift<=0 && gain<=0 && separate<=0) || cameras.size()!=40 || states.empty())return;
     const auto& ref=cameras[cameras.size()/2];
     auto inFrame=[&](const Row& g) {
         const V p=ref.camera({g.pSigma[0],g.pSigma[1],g.pSigma[2]});
@@ -104,7 +104,7 @@ static void LimitFarTail(std::vector<Row>& states,const std::vector<View>& camer
         const V delta=v.eye-ref.eye;
         span=std::max(span,std::sqrt(delta.dot(delta))*std::max(v.fx,v.fy));
     }
-    int moved=0,boosted=0;
+    int moved=0,boosted=0,attenuated=0;
     if(fraction>=.10f && span>.01f) {
         const float h=2.5f*mid, allowance=float(shift)/span;
         for(auto& g:states) {
@@ -117,6 +117,16 @@ static void LimitFarTail(std::vector<Row>& states,const std::vector<View>& camer
                 const float strength=.02f*gain*taper*std::min(1.f,(alpha-.08f)*5.f);
                 alpha=std::min(.98f,alpha+strength*alpha*(1.f-alpha));
                 ++boosted;
+            }
+            // Prefer a distinct surface to several weak translucent layers.
+            // Keep the near field and never combine two opacity policies.
+            if(separate>0 && gain==0 && z>.65f*mid && g.flags[0]>=3) {
+                const float taper=std::min(1.f,(z/mid-.65f)*2.f);
+                float& alpha=g.colorAlpha[3];
+                float old=alpha;
+                alpha=std::clamp(old+.04f*separate*taper*old*(1.f-old)*(old-.36f),.005f,.98f);
+                boosted+=alpha>old;
+                attenuated+=alpha<old;
             }
             if(shift<=0 || z<=h)continue;
             const float target=std::max(h*(2.f-h/z),z/(1.f+z*allowance));
@@ -134,7 +144,7 @@ static void LimitFarTail(std::vector<Row>& states,const std::vector<View>& camer
         }
     }
     report<<R"(,"tailFraction":)"<<fraction<<R"(,"tailMoved":)"<<moved
-          <<R"(,"tailMedian":)"<<mid<<R"(,"tailSpan":)"<<span<<R"(,"tailBoost":)"<<boosted;
+          <<R"(,"tailMedian":)"<<mid<<R"(,"tailSpan":)"<<span<<R"(,"tailBoost":)"<<boosted<<R"(,"tailFaint":)"<<attenuated;
 }
 
 // Optional sparse training-frame detections. No wait on the training path:
@@ -205,7 +215,7 @@ template<class Row>
 static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& old,
                        const std::vector<View>& now,IgsVkTrainer& gpu,std::ostringstream& report,
                        LiveBatch& batch,bool inject,bool retain,bool parallelCopy,bool layers,
-                       std::vector<Row>& states,LiveVotes* votes,int farShift,int backGain,
+                       std::vector<Row>& states,LiveVotes* votes,int farShift,int backGain,int separate,
                        const LiveFaceGuard& faceGuard,int shield) {
     constexpr bool compact=std::is_same_v<Row,IgsRebaseRow>;
     report<<R"(,"compact":)"<<int(compact);
@@ -279,7 +289,7 @@ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& ol
         g.quat[0]=w*g.quat[0]-q.dot(h);
         g.quat[1]=v.x; g.quat[2]=v.y; g.quat[3]=v.z;
     });
-    LimitFarTail(states,now,farShift,report,backGain);
+    LimitFarTail(states,now,farShift,report,backGain,separate);
     const double scoreStart=MonoNowMs();
     report<<R"(,"common":)"<<matches.size()<<R"(,"scale":)"<<scale
           <<R"(,"angle":)"<<2.f*std::asin(len(q))*57.29578f<<R"(,"translation":)"<<len(t)
@@ -340,7 +350,7 @@ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& ol
     }
     const double writeStart=MonoNowMs();
     if constexpr(compact) {
-        if(!gpu.WriteRebase(states,replaced,born,backGain>0))return false;
+        if(!gpu.WriteRebase(states,replaced,born,backGain>0 || separate>0))return false;
     } else if(!gpu.RestoreGeometry(states,replaced,dispatch))return false;
     const double done=MonoNowMs();
     report<<R"(,"readMs":)"<<movedStart-readStart<<R"(,"transformMs":)"<<scoreStart-movedStart
