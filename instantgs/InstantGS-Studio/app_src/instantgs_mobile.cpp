@@ -531,7 +531,8 @@ void SeedTracks(const std::vector<View>& views,const std::vector<V>& points,
 // inverse-depth search with two neighboring cameras. All views train.
 void Seed(const std::vector<View> &views, const std::vector<V> &points,
           int index, std::vector<Gaussian> &out, bool spatial=false, bool wide=false, float seedBudget=72000.f,
-          bool stereo=false,bool thin=false,bool faint=false,bool broad=false,bool rankSeeds=false) {
+          bool stereo=false,bool thin=false,bool faint=false,bool broad=false,bool rankSeeds=false,
+          bool guardHorizon=false) {
     const View &ref=views[index];
     std::vector<V> samples;
     std::vector<float> depths;
@@ -564,6 +565,13 @@ void Seed(const std::vector<View> &views, const std::vector<V> &points,
     // For a large camera trajectory, spread the same order of seed budget
     // across all training images. Jitter the grid phase deterministically.
     const int stride=wide ? std::max(4,int(std::ceil(W*std::sqrt(n/seedBudget)))) : 4;
+    // Use the second neighbor's baseline as a parallax proxy. Keep the
+    // tail intact while the estimate is above two pixels.
+    float horizon=0;
+    if(guardHorizon && spatial && stereo) {
+        V delta=views[right].eye-ref.eye;
+        horizon=std::max(8.f*median,.5f*ref.fx*std::sqrt(delta.dot(delta)));
+    }
     const int xStart=wide ? 1+(index*37+3)%stride : 2;
     const int yStart=wide ? 1+(index*53+7)%stride : 2;
     out.reserve(W*W/(stride*stride));
@@ -614,6 +622,12 @@ void Seed(const std::vector<View> &views, const std::vector<V> &points,
             bool confident=cost<.55f && support;
             float radius=std::min(thin?1.85f:broad?5.25f:3.5f,.48f*stride);
             float opacity=faint?(confident?.16f:.06f):(confident?.55f:.22f);
+            // Match on the original rays first. Map the far tail smoothly
+            // into [horizon, 2*horizon) and preserve its angular radius.
+            if(horizon>0 && chosen>horizon) {
+                chosen=horizon*(2.f-horizon/chosen);
+                world=ref.eye+ray*chosen;
+            }
             out.push_back({world,ref.hi[at],chosen*radius/ref.fx,opacity});
             out.back().slot=index;
             if(rankSeeds) {
@@ -2003,6 +2017,8 @@ void Execute(void *,void *ptr) {
     viewerTraining.reset();
     double start=MonoNowMs();
     const bool online=j.name.find("_ONLINE")!=std::string::npos;
+    const bool quickLive=online && j.name.find("_QUICKLIVE")!=std::string::npos;
+    const bool guardHorizon=quickLive && j.name.find("_FARB08")!=std::string::npos;
     const auto window=j.work+"/rolling";
     Input input;
     {
@@ -2301,7 +2317,7 @@ void Execute(void *,void *ptr) {
     if(pcCloud && (keep!=44 || largePool || !stereo || !gpuDensity || timed || solo))
         return fail("DPSEED needs balanced 44k STEREO training");
     if(!tracks && (!pcCloud || pcMix)) TrainFor(anchors,[&](int a,int) {
-        Seed(views,points,a*(n-1)/(anchors-1),seeds[a],spatial,wide,float(seedBudget),stereo,thin,faint,broad,keep>0);
+        Seed(views,points,a*(n-1)/(anchors-1),seeds[a],spatial,wide,float(seedBudget),stereo,thin,faint,broad,keep>0,guardHorizon);
     });
     for (auto &v:seeds) model.gs.insert(model.gs.end(),v.begin(),v.end());
     const size_t pcCount=pcMix?22000u:pcSeeds.size();
@@ -2873,7 +2889,6 @@ void Execute(void *,void *ptr) {
     };
     // A LIMIT timer starts when the first prefix arrives. Never use it
     // for the capture path, whose budget spans several seconds of idle time.
-    const bool quickLive=online && j.name.find("_QUICKLIVE")!=std::string::npos;
     const bool retain=online && j.name.find("_VIEWMORE")!=std::string::npos &&
         (quickLive || pairSteps==600) && !externalMoments && !traceVk && !replay && !opTimes;
     const int reserveMid=quickLive?knob("_RESV",32,12):0;
@@ -3083,7 +3098,7 @@ void Execute(void *,void *ptr) {
                                                     : std::launch::deferred;
                     building=std::async(policy,BuildLive,std::move(next),input.rawPaths,
                                         injectLive,final && dumpPairs,rankLive,
-                                        quickLive && j.name.find("_NOVEL")!=std::string::npos);
+                                        quickLive && j.name.find("_NOVEL")!=std::string::npos,guardHorizon);
                 }
             }
             if(building.valid() && (step>=lowSteps ||

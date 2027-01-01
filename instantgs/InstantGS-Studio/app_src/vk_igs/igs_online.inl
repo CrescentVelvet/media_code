@@ -15,7 +15,8 @@ static std::string LiveLeaf(const std::string& path) {
     return path.substr(path.find_last_of('/')+1);
 }
 
-static LiveBatch BuildLive(Input next,std::vector<std::string> previous,bool inject,bool dump,bool preRank,bool novel) {
+static LiveBatch BuildLive(Input next,std::vector<std::string> previous,bool inject,bool dump,bool preRank,bool novel,
+                           bool guardHorizon) {
     const double start=MonoNowMs();
     LiveBatch b;
     if(dump)DumpInput(next,next.directory);
@@ -45,7 +46,7 @@ static LiveBatch BuildLive(Input next,std::vector<std::string> previous,bool inj
         b.fresh=fresh.size();
         std::vector<std::vector<Gaussian>> sets(fresh.size());
         TrainFor(int(fresh.size()),[&](int i,int){
-            Seed(b.views,b.points,fresh[i],sets[i],true,true,84000.f,true,false,false,false,true);
+            Seed(b.views,b.points,fresh[i],sets[i],true,true,84000.f,true,false,false,false,true,guardHorizon);
             if(!novel)return;
             // All cameras must be in the new pose solution. Count interior
             // projections as a coverage proxy, not a test of occlusion.
