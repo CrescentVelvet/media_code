@@ -164,7 +164,7 @@ export class CaptureTraining {
   // Top up projected totals below 14 (last 8 views) and 17 (last 16).
   // Preserve the last two HD sweeps and the original visibility thresholds.
   schedule: string = recipe(2, 0).replace('QP900', 'QP600') +
-    '_ONLINE_REBASE_INJECT_VISIT25_ASYNCSEED_HEAD10_LAST40_CLEANBG_GPU80_DEBT14_COVER17_POSEMEM_METAMEM'
+    '_ONLINE_REBASE_INJECT_VISIT25_ASYNCSEED_HEAD10_LAST40_CLEANBG_GPU80_DEBT14_COVER17_POSEMEM_METAMEM_BATCH02'
 
   constructor(store: StudioStore, item: StudioItem, quick: boolean = false, refine: boolean = false) {
     if (quick) {

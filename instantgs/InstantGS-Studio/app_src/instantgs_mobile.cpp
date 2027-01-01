@@ -3095,6 +3095,9 @@ void Execute(void *,void *ptr) {
     // Keep ordered pairs and every structural edit. After the full set has
     // arrived there is no capture traffic to protect while BuildLive runs.
     const int fenceMode=locked ? knob("_FENCE",2) : 0;
+    // Balanced poses arrive asynchronously (10/12, 24, 32, 40).
+    // Only the fixed 600-step plan may coalesce short submissions.
+    const bool liveBatch=goal && cover && parallelBuild && j.name.find("_BATCH02")!=std::string::npos;
     bool finalQueued=false;
     int previewGrouped=0,postGrouped=0;
     double previewPeakMs=0;
@@ -3218,6 +3221,14 @@ void Execute(void *,void *ptr) {
                 else if (fenceMode==2 && n==32 && step<quarterSteps && lastPairMs>0 && lastPairMs<=14.)
                     limit=std::min(segmentLimit,2);
                 limit=std::min(limit,QuickPosePlan::limit(n)-step);
+            }
+            if (liveBatch && !finalized) {
+                // Yield promptly to a ready camera update. Never consume a
+                // 336² pair before the final handoff, even on a long take.
+                if (finalQueued) limit=segmentLimit;
+                else if (step<quarterSteps && lastPairMs>0 && lastPairMs<=14. && !building.valid())
+                    limit=std::min(segmentLimit,2);
+                limit=std::min(limit,lowSteps-step);
             }
             if (timed) {
                 const double remain=stopMs-(MonoNowMs()-budgetStart);
