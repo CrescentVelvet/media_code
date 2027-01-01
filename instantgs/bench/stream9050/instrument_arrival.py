@@ -10,6 +10,8 @@ def instrument(scratch):
         raise ValueError('Expected isolated replay')
     cpp = main/'cpp/runtime'
     patch(cpp/'instantgs_mobile.cpp', [
+        # Reproduce Stream124's all-window candidate with the original tags.
+        ('const bool first=next==quarterSteps+densifyInterval;', 'const bool first=true;'),
         ('if(n==10)return fixed==1 || fixed==3?230:244;', '''if(n==10)return fixed==1 || fixed==3?220:224;'''),
         ('if(n==24)return fixed==1 || fixed==4?320:341;', 'if(n==24)return poseBarrier(fixed==1 || fixed==4?325:323);'),
         ('return fixed==1 || fixed==5?389:420;', 'return 404;'),

@@ -3210,7 +3210,10 @@ void Execute(void *,void *ptr) {
                    densifyStart==60 && densifyInterval==24 && densifyEnd==450 &&
                    step>=quarterSteps && j.name.find("_LATESPLIT")!=std::string::npos) {
                     const int next=step+24-(step-densifyStart)%24;
-                    if(next-step<=8 && next+8<=densifyEnd && !structureAt(next+8) &&
+                    // Only the first split after the 84 -> 168 transition
+                    // has replicated gains. Later windows remain replay-only.
+                    const bool first=next==quarterSteps+densifyInterval;
+                    if(first && next-step<=8 && next+8<=densifyEnd && !structureAt(next+8) &&
                        !pruneAt(next+8) && !resetAt(next+8))shiftedSplit=next;
                 }
                 if(batch.depths.size()<12)return fail("Missing online scale");

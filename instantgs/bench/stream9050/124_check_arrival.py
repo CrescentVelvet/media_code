@@ -37,9 +37,7 @@ void test(int at, int n, int count, bool final, Job j, int expected, int barrier
 int main() {
     Job delay{"_LATESPLIT"};
     for(int at=0;at<600;++at) {
-        int next=0;
-        for(int s:{324,348,372,396,420})if(s>at && s<=at+8)next=s;
-        test(at,24,32,false,delay,next,at);
+        test(at,24,32,false,delay,at>=316 && at<324?324:0,at);
         test(at,24,32,false,{},0,at);
         test(at,24,40,true,delay,0,at);
         test(at,10,24,false,delay,0,at);
