@@ -191,7 +191,9 @@ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& ol
     report<<R"(,"pbank":)"<<int(parallelCopy);
     IgsVkTrainer::BankDispatch dispatch=nullptr;
     if(parallelCopy)dispatch=[](int n,const std::function<void(int,int)>& fn){ TrainFor(n,fn); };
+    const double readStart=MonoNowMs();
     if(!gpu.ReadState(states,err,false,dispatch))return false;
+    const double movedStart=MonoNowMs();
     TrainFor(int(states.size()),[&](int i,int){
         auto& g=states[i];
         auto transform=[&](float* arr,float f,V offset){
@@ -209,29 +211,36 @@ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& ol
         g.quat[0]=w*g.quat[0]-q.dot(h);
         g.quat[1]=v.x; g.quat[2]=v.y; g.quat[3]=v.z;
     });
+    const double scoreStart=MonoNowMs();
     report<<R"(,"common":)"<<matches.size()<<R"(,"scale":)"<<scale
           <<R"(,"angle":)"<<2.f*std::asin(len(q))*57.29578f<<R"(,"translation":)"<<len(t)
           <<R"(,"rms":)"<<std::sqrt(rms/matches.size())<<R"(,"corrected":)"<<states.size();
     // Change which slots are replaced, without enlarging the pool or
     // skipping any scheduled density event.
     std::vector<uint32_t> replaced;
+    double selectMs=0, replaceMs=0, protectMs=0;
     if(inject) {
         auto& candidates=batch.candidates;
         const size_t quota=std::min(states.size()/3,44000*batch.fresh/now.size());
         if(quota && !candidates.empty()) {
+            double selectStart=MonoNowMs();
             if(batch.order.empty())OrderByPosition(candidates,quota,true);
             else KeepRanked(candidates,quota,std::move(batch.order));
             std::vector<uint32_t> ids(states.size());
             std::iota(ids.begin(),ids.end(),0u);
             const size_t count=std::min(candidates.size(),quota);
             std::vector<float> ranks;
+            selectMs=MonoNowMs()-selectStart;
             if(retain) {
                 std::vector<int> common;
                 common.reserve(matches.size());
                 for(const auto& m:matches)common.push_back(m.dst);
                 ranks=RetainLive(states,now,common,report,layers);
+                const double protectStart=MonoNowMs();
                 if(shield>0)faceGuard.apply(b,now,states,ranks,shield*.01f,report);
+                protectMs=MonoNowMs()-protectStart;
             }
+            const double replaceStart=MonoNowMs();
             std::nth_element(ids.begin(),ids.begin()+count,ids.end(),[&](auto u,auto v) {
                 if(!ranks.empty())return ranks[u]<ranks[v];
                 return states[u].colorAlpha[3]<states[v].colorAlpha[3];
@@ -251,8 +260,15 @@ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& ol
                 row.quat[1]=-axis.y*f;
                 row.quat[2]=axis.x*f;
             }
+            replaceMs=MonoNowMs()-replaceStart;
         }
         report<<R"(,"injected":)"<<replaced.size();
     }
-    return gpu.RestoreGeometry(states,replaced,dispatch);
+    const double writeStart=MonoNowMs();
+    if(!gpu.RestoreGeometry(states,replaced,dispatch))return false;
+    const double done=MonoNowMs();
+    report<<R"(,"readMs":)"<<movedStart-readStart<<R"(,"transformMs":)"<<scoreStart-movedStart
+          <<R"(,"selectMs":)"<<selectMs<<R"(,"protectMs":)"<<protectMs
+          <<R"(,"replaceMs":)"<<replaceMs<<R"(,"writeMs":)"<<done-writeStart;
+    return true;
 }
