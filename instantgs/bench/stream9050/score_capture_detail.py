@@ -14,7 +14,7 @@ from score_detail import references
 
 
 @torch.no_grad()
-def score(root, originals):
+def score(root, originals, *, controls=False):
     from gsplat import rasterization
     boxes = json.loads((HERE/'background_boxes.json').read_bytes())
 
@@ -35,8 +35,14 @@ def score(root, originals):
         gt = np.stack([t[3] for t in targets])/255.
         for marker in sorted((root/case).glob('*/ok')):
             base = marker.parent
-            for path in [base/'scene.ply', *sorted(base.glob('refine*.ply'))]:
-                dest = base if path.stem=='scene' else base/path.stem.replace('refine','step')
+            paths = [base/'scene.ply', *sorted(base.glob('refine*.ply'))]
+            if controls:
+                paths = [base/(p.parent.name+'.ply') for p in sorted((base/'controls').glob('*/scores.json'))]
+            for path in paths:
+                if controls:
+                    dest = base/'controls'/path.stem
+                else:
+                    dest = base if path.stem=='scene' else base/path.stem.replace('refine','step')
                 if not (dest/'scores.json').exists():
                     raise ValueError(f'Run score_geometry.py first for {path}')
                 raw = path.read_bytes()
@@ -65,8 +71,9 @@ if __name__ == '__main__':
     parser.add_argument('root', type=Path)
     parser.add_argument('originals', type=Path)
     parser.add_argument('--cached-gsplat', action='store_true')
+    parser.add_argument('--controls', action='store_true', help='Only score matched score_local.py exports')
     args = parser.parse_args()
     if args.cached_gsplat:
         import gsplat_cuda
         sys.modules['gsplat.csrc'] = gsplat_cuda
-    score(args.root, args.originals)
+    score(args.root, args.originals, controls=args.controls)
