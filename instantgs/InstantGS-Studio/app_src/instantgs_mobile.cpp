@@ -4302,10 +4302,12 @@ void Complete(napi_env env,napi_status status,void *ptr) {
     napi_value value;
     if (status!=napi_ok || j->result.empty()) j->result=R"({"ok":false,"error":"优化任务中断"})";
     napi_create_string_utf8(env,j->result.c_str(),NAPI_AUTO_LENGTH,&value);
+    // Resolving can synchronously resume the ArkTS continuation. Release
+    // this finished job first and never clear a successor's busy flag.
+    busy=false;
     napi_resolve_deferred(env,j->deferred,value);
     napi_delete_async_work(env,j->handle);
     delete j;
-    busy=false;
 }
 #endif
 } // namespace
