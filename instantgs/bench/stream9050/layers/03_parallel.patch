@@ -1,0 +1,193 @@
+--- a/instantgs_mobile.cpp
++++ b/instantgs_mobile.cpp
+@@ -531,7 +531,7 @@
+ // inverse-depth search with two neighboring cameras. All views train.
+ void Seed(const std::vector<View> &views, const std::vector<V> &points,
+           int index, std::vector<Gaussian> &out, bool spatial=false, bool wide=false, float seedBudget=72000.f,
+-          bool stereo=false,bool thin=false,bool faint=false,bool broad=false,bool rankSeeds=false,float tail=0) {
++          bool stereo=false,bool thin=false,bool faint=false,bool broad=false,bool rankSeeds=false,float tail=0,float edgeBoost=0,int farBand=0) {
+     const View &ref=views[index];
+     std::vector<V> samples;
+     std::vector<float> depths;
+@@ -564,6 +564,11 @@
+     // For a large camera trajectory, spread the same order of seed budget
+     // across all training images. Jitter the grid phase deterministically.
+     const int stride=wide ? std::max(4,int(std::ceil(W*std::sqrt(n/seedBudget)))) : 4;
++    float horizon=0;
++    if(farBand && spatial && stereo) {
++        V delta=views[right].eye-ref.eye;
++        horizon=std::max(float(farBand)*median,.5f*ref.fx*std::sqrt(delta.dot(delta)));
++    }
+     const int xStart=wide ? 1+(index*37+3)%stride : 2;
+     const int yStart=wide ? 1+(index*53+7)%stride : 2;
+     out.reserve(W*W/(stride*stride));
+@@ -614,11 +619,19 @@
+             bool confident=cost<.55f && support;
+             float radius=std::min(thin?1.85f:broad?5.25f:3.5f,.48f*stride);
+             float opacity=faint?(confident?.16f:.06f):(confident?.55f:.22f);
++            if(horizon>0 && chosen>horizon) {
++                chosen=horizon*(2.f-horizon/chosen);
++                world=ref.eye+ray*chosen;
++            }
+             out.push_back({world,ref.hi[at],chosen*radius/ref.fx,opacity});
+             out.back().slot=index;
+             if(rankSeeds) {
+                 float edge=Sad(ref.hi[at-W],ref.hi[at+W])+Sad(ref.hi[at-1],ref.hi[at+1]);
+                 out.back().score=.55f/(1.f+cost*2.f)+.1f*support+.25f*std::min(1.f,edge);
++                if(edgeBoost && confident && support==2 && chosen>=.5f*median) {
++                    const float near=std::clamp(2.f-chosen/median,0.f,1.f);
++                    out.back().score+=edgeBoost*near*std::min(1.f,edge);
++                }
+             }
+         } else {
+             if (support==0 || (cost>1.f && support<2)) continue;
+@@ -2298,13 +2311,15 @@
+     if(broad && (thin||!wide)) return fail("BROAD requires WIDE without THIN");
+     if((stereo||thin||faint) && !wide) return fail("STEREO, THIN and FAINT require WIDE");
+     const int depthMode=knob("_LAYER",99);
++    float edgeBoost=.01f*knob("_EDGE",99);
++    int farBand=knob("_FARB",99);
+     float tail=depthMode==6?.6f:depthMode==7?1.8f:depthMode==8?4.f:
+                depthMode==9||depthMode==10?.6f:depthMode==12||depthMode==13||depthMode==14?1.8f:0;
+     std::vector<std::vector<Gaussian>> seeds(tracks?0:anchors);
+     if(pcCloud && (keep!=44 || largePool || !stereo || !gpuDensity || timed || solo))
+         return fail("DPSEED needs balanced 44k STEREO training");
+     if(!tracks && (!pcCloud || pcMix)) TrainFor(anchors,[&](int a,int) {
+-        Seed(views,points,a*(n-1)/(anchors-1),seeds[a],spatial,wide,float(seedBudget),stereo,thin,faint,broad,keep>0,tail);
++        Seed(views,points,a*(n-1)/(anchors-1),seeds[a],spatial,wide,float(seedBudget),stereo,thin,faint,broad,keep>0,tail,edgeBoost,farBand);
+     });
+     for (auto &v:seeds) model.gs.insert(model.gs.end(),v.begin(),v.end());
+     const size_t pcCount=pcMix?22000u:pcSeeds.size();
+@@ -3084,7 +3099,7 @@
+                                                     : std::launch::deferred;
+                     building=std::async(policy,BuildLive,std::move(next),input.rawPaths,
+                                         injectLive,final && dumpPairs,rankLive,
+-                                        quickLive && j.name.find("_NOVEL")!=std::string::npos,tail);
++                                        quickLive && j.name.find("_NOVEL")!=std::string::npos,tail,edgeBoost,farBand);
+                 }
+             }
+             if(building.valid() && (step>=lowSteps ||
+@@ -3100,7 +3115,7 @@
+                          <<R"(,"to":)"<<count<<R"(,"final":)"<<int(final)
+                          <<R"(,"built":)"<<buildStep<<R"(,"buildMs":)"<<batch.buildMs;
+                 if(j.name.find("_REBASE")!=std::string::npos && step &&
+-                   !RebaseLive(input,next,views,updated,*vkTrainer,streamLog,batch,injectLive,retainLive))
++                   !RebaseLive(input,next,views,updated,*vkTrainer,streamLog,batch,injectLive,retainLive,j.name.find("_PBANK")!=std::string::npos))
+                     return fail("Unstable online pose registration");
+                 if(final) {
+                     std::vector<IgsFloat4> centers;
+--- a/vk_igs/igs_online.inl
++++ b/vk_igs/igs_online.inl
+@@ -15,7 +15,7 @@
+     return path.substr(path.find_last_of('/')+1);
+ }
+
+-static LiveBatch BuildLive(Input next,std::vector<std::string> previous,bool inject,bool dump,bool preRank,bool novel,float tail) {
++static LiveBatch BuildLive(Input next,std::vector<std::string> previous,bool inject,bool dump,bool preRank,bool novel,float tail,float edgeBoost,int farBand) {
+     const double start=MonoNowMs();
+     LiveBatch b;
+     if(dump)DumpInput(next,next.directory);
+@@ -45,7 +45,7 @@
+         b.fresh=fresh.size();
+         std::vector<std::vector<Gaussian>> sets(fresh.size());
+         TrainFor(int(fresh.size()),[&](int i,int){
+-            Seed(b.views,b.points,fresh[i],sets[i],true,true,84000.f,true,false,false,false,true,tail);
++            Seed(b.views,b.points,fresh[i],sets[i],true,true,84000.f,true,false,false,false,true,tail,edgeBoost,farBand);
+             if(!novel)return;
+             // All cameras must be in the new pose solution. Count interior
+             // projections as a coverage proxy, not a test of occlusion.
+@@ -79,7 +79,7 @@
+ // of a moving camera. Splat order and the higher-order SH planes stay fixed.
+ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& old,
+                        const std::vector<View>& now,IgsVkTrainer& gpu,std::ostringstream& report,
+-                       LiveBatch& batch,bool inject,int retain) {
++                       LiveBatch& batch,bool inject,int retain,bool parallelCopy) {
+     if(a.rawPaths.size()!=old.size() || b.rawPaths.size()!=now.size())return false;
+     struct Match {int src,dst;};
+     std::vector<Match> matches;
+@@ -126,7 +126,10 @@
+     }
+     std::vector<IgsGaussGpu> states;
+     std::string err;
+-    if(!gpu.ReadState(states,err))return false;
++    IgsVkTrainer::BankDispatch dispatch=nullptr;
++    if(parallelCopy)dispatch=[](int n,const std::function<void(int,int)>& fn){ TrainFor(n,fn); };
++    report<<R"(,"pbank":)"<<int(parallelCopy);
++    if(!gpu.ReadState(states,err,false,dispatch))return false;
+     TrainFor(int(states.size()),[&](int i,int){
+         auto& g=states[i];
+         auto transform=[&](float* arr,float f,V offset){
+@@ -188,5 +191,5 @@
+         }
+         report<<R"(,"injected":)"<<replaced.size();
+     }
+-    return gpu.RestoreGeometry(states,replaced);
++    return gpu.RestoreGeometry(states,replaced,dispatch);
+ }
+--- a/vk_igs/igs_vk_trainer.h
++++ b/vk_igs/igs_vk_trainer.h
+@@ -381,11 +381,14 @@
+         resident_count_=uint32_t(in.size());
+         return true;
+     }
++    // The dispatcher must finish every chunk before the Vulkan flush.
++    using BankDispatch=void (*)(int,const std::function<void(int,int)>&);
+     // Unlike UploadState, retain the SH2/3 parameters and moment planes.
+-    bool RestoreGeometry(const std::vector<IgsGaussGpu>& state,const std::vector<uint32_t>& replaced) {
++    bool RestoreGeometry(const std::vector<IgsGaussGpu>& state,const std::vector<uint32_t>& replaced,
++                         BankDispatch dispatch=nullptr) {
+         if(!ready_ || !bank_ || resident_count_ || state.empty() || state.size()>capacity_)return false;
+         CopyBank<true>(static_cast<unsigned char*>(bufs_[B_GAUSS].mapped),
+-                       reinterpret_cast<const unsigned char*>(state.data()),state.size());
++                       reinterpret_cast<const unsigned char*>(state.data()),state.size(),dispatch);
+         // Only new rows need zero SH2/3 parameters and Adam moments.
+         auto* bank=static_cast<IgsFloat4*>(bufs_[B_GAUSS].mapped);
+         for(uint32_t plane=0;plane<3u*SHPlanes(higher_);++plane)
+@@ -394,12 +397,13 @@
+         resident_count_=uint32_t(state.size());
+         return true;
+     }
+-    bool ReadState(std::vector<IgsGaussGpu>& out, std::string& err, bool keep=false) {
++    bool ReadState(std::vector<IgsGaussGpu>& out, std::string& err, bool keep=false,
++                   BankDispatch dispatch=nullptr) {
+         if (!ready_ || !resident_count_ || !InvalidateWhole(bufs_[B_GAUSS])) {
+             err="No readable resident state"; return false;
+         }
+         out.resize(resident_count_);
+-        DownloadGauss(out);
++        DownloadGauss(out,dispatch);
+         if(!keep) resident_count_=0;
+         return true;
+     }
+@@ -1445,7 +1449,18 @@
+     // to the CPU during resident training. The last bank may be partial.
+     static_assert(kTrainMaxGauss%32u==0u && sizeof(IgsGaussGpu)==22u*16u,"bank layout");
+     template<bool upload>
+-    void CopyBank(unsigned char* dst,const unsigned char* src,size_t n) const {
++    void CopyBank(unsigned char* dst,const unsigned char* src,size_t n,BankDispatch dispatch=nullptr) const {
++        // Start on a full 32-row block. Only the last worker may see a
++        // partial block. Both layouts occupy 352 bytes per complete row.
++        constexpr size_t chunk=1024;
++        static_assert(chunk%32==0);
++        if(dispatch && bank_ && n>chunk) {
++            dispatch(int((n+chunk-1)/chunk),[&](int i,int) {
++                size_t begin=size_t(i)*chunk,offset=begin*sizeof(IgsGaussGpu);
++                CopyBank<upload>(dst+offset,src+offset,std::min(chunk,n-begin));
++            });
++            return;
++        }
+         if (!bank_) { std::memcpy(dst,src,n*sizeof(IgsGaussGpu)); return; }
+         for(size_t block=0;block<n;block+=32) {
+             size_t count=std::min<size_t>(32,n-block);
+@@ -1467,9 +1482,9 @@
+             std::memset(static_cast<uint8_t*>(bufs_[B_GAUSS].mapped)+offset,0,in.size()*16);
+         }
+     }
+-    void DownloadGauss(std::vector<IgsGaussGpu>& out) {
++    void DownloadGauss(std::vector<IgsGaussGpu>& out,BankDispatch dispatch=nullptr) {
+         CopyBank<false>(reinterpret_cast<unsigned char*>(out.data()),
+-                        static_cast<const unsigned char*>(bufs_[B_GAUSS].mapped),out.size());
++                        static_cast<const unsigned char*>(bufs_[B_GAUSS].mapped),out.size(),dispatch);
+     }
+     uint32_t ViewMseOffset() const {return 9u*PixelCapacity();}
+     static constexpr uint32_t kMaxJobs = (kTrainMaxEntries+63u)/64u+kTrainMaxTiles;

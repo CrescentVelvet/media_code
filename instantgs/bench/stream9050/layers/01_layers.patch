@@ -1,0 +1,151 @@
+--- a/instantgs_mobile.cpp
++++ b/instantgs_mobile.cpp
+@@ -2877,7 +2877,7 @@
+     const bool retain=online && j.name.find("_VIEWMORE")!=std::string::npos &&
+         (quickLive || pairSteps==600) && !externalMoments && !traceVk && !replay && !opTimes;
+     const int reserveMid=quickLive?knob("_RESV",32,12):0;
+-    const bool retainLive=quickLive && j.name.find("_RETAIN")!=std::string::npos;
++    const int retainLive=quickLive?knob("_LAYER",99,0)+1:0;
+     const bool plus36=quickLive && j.name.find("_PLUS36")!=std::string::npos;
+     if(quickLive && (pairSteps!=240 || quarterSteps!=120 || lowSteps!=192 ||
+                      model.liveLimit!=64000 || reserveMid<0 || !weave))
+--- a/vk_igs/igs_online.inl
++++ b/vk_igs/igs_online.inl
+@@ -79,7 +79,7 @@
+ // of a moving camera. Splat order and the higher-order SH planes stay fixed.
+ static bool RebaseLive(const Input& a,const Input& b,const std::vector<View>& old,
+                        const std::vector<View>& now,IgsVkTrainer& gpu,std::ostringstream& report,
+-                       LiveBatch& batch,bool inject,bool retain) {
++                       LiveBatch& batch,bool inject,int retain) {
+     if(a.rawPaths.size()!=old.size() || b.rawPaths.size()!=now.size())return false;
+     struct Match {int src,dst;};
+     std::vector<Match> matches;
+@@ -164,7 +164,7 @@
+                 std::vector<int> common;
+                 common.reserve(matches.size());
+                 for(const auto& m:matches)common.push_back(m.dst);
+-                ranks=RetainLive(states,now,common,report);
++                ranks=RetainLive(states,now,common,report,retain-1);
+             }
+             std::nth_element(ids.begin(),ids.begin()+count,ids.end(),[&](auto u,auto v) {
+                 if(!ranks.empty())return ranks[u]<ranks[v];
+--- a/vk_igs/igs_retention.inl
++++ b/vk_igs/igs_retention.inl
+@@ -1,8 +1,25 @@
++// Use an opacity-weighted harmonic depth to split each cell. A lone
++// outlier should not turn a continuous surface into an occlusion.
++struct LiveLayer {
++    float mass=0,depth=0,support=0;
++};
++struct LiveCell {
++    float inv=0;
++    LiveLayer front,back;
++    bool separated=false,occluded=false;
++    LiveLayer& layer(float z,float mass) {return z*inv<mass?front:back;}
++    void resolve() {
++        separated=front.mass>=.65f && back.mass>=.40f &&
++            back.depth*front.mass>1.28f*front.depth*back.mass;
++        occluded=separated && front.mass>=1.6f && front.support>=.65f;
++    }
++};
++
+ // Reuse visibility accumulated by the trainer. Use the current pose
+ // solution for all projections, even for the common cameras.
+ static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
+         const std::vector<View>& now,const std::vector<int>& common,
+-        std::ostringstream& report) {
++        std::ostringstream& report,int mode=0) {
+     const double tic=MonoNowMs();
+     // One disjoint row per view. RebaseLive already checked for >= 4 matches.
+     constexpr int grid=6,side=W/grid;
+@@ -10,12 +27,13 @@
+     const int n=int(states.size());
+     if(common.size()<2 || !n)return {};
+     const int samples=std::min(6,int(common.size()));
+-    struct Evidence {float match=0,space=0,z=0,mismatch=0,width=0;uint16_t cell=0;};
++    struct Evidence {float match=0,space=0,z=0,mismatch=0,width=0;uint16_t cell=0;uint8_t layer=0;};
+     // Cell zero is reserved for invalid and off-screen projections.
+     std::vector<Evidence> obs(n*samples);
+     TrainFor(samples,[&](int k,int){
+         const auto& view=now[common[k*(common.size()-1)/(samples-1)]];
+         std::vector<float> mass(side*side+1),depth(side*side+1);
++        std::vector<LiveCell> cells(mode?mass.size():0);
+         auto* row=obs.data()+k*n;
+         for(int i=0;i<n;++i) {
+             const auto& g=states[i];
+@@ -27,6 +45,7 @@
+             row[i].cell=bin;
+             mass[bin]+=g.colorAlpha[3];
+             depth[bin]+=p.z*g.colorAlpha[3];
++            if(mode)cells[bin].inv+=g.colorAlpha[3]/p.z;
+             row[i].z=p.z;
+             float radius=std::max(g.pSigma[3],std::max(g.axes[0],g.axes[1]))*view.fx/p.z;
+             row[i].width=std::min(1.f,radius*.25f);
+@@ -35,6 +54,17 @@
+             float e=Sad(rgb,{g.colorAlpha[0],g.colorAlpha[1],g.colorAlpha[2]});
+             row[i].match=std::max(0.f,1.f-e*3.f);
+         }
++        if(mode) {
++            for(int i=0;i<n;++i)if(row[i].cell) {
++                auto& o=row[i];
++                auto& layer=cells[o.cell].layer(o.z,mass[o.cell]);
++                float a=states[i].colorAlpha[3];
++                layer.mass+=a;
++                layer.depth+=a*o.z;
++                layer.support+=a*o.match;
++            }
++            for(auto& c:cells)c.resolve();
++        }
+         for(int i=0;i<n;++i)if(row[i].cell) {
+             auto& o=row[i];
+             float total=mass[o.cell];
+@@ -42,16 +72,34 @@
+             // Compare against the local opacity-weighted depth only when
+             // there is more mass than two opaque points in this cell.
+             o.mismatch=total>2.f && o.z*total<.75f*depth[o.cell]?1.f-o.match:0.f;
++            if(mode && cells[o.cell].separated) {
++                auto& c=cells[o.cell];
++                auto& layer=c.layer(o.z,total);
++                o.space=4.f/(4.f+layer.mass);
++                o.mismatch=layer.mass>2.f && o.z*layer.mass<.75f*layer.depth?1.f-o.match:0.f;
++                o.layer=&layer==&c.front?1:2;
++                if(mode>=2 && o.layer==2 && c.occluded) {
++                    // A hidden projection contributes neither a positive
++                    // color vote nor a contradiction.
++                    o.layer=3;
++                    o.match=o.space=o.mismatch=0;
++                }
++            }
+         }
+     });
+     std::vector<float> ranks(n);
+-    int matched=0,seen=0;
++    int matched=0,seen=0,front=0,far=0,hidden=0;
+     for(int i=0;i<n;++i) {
+         const auto& g=states[i];
++        int obstructed=0,outliers=0;
+         float best=0,second=0,nearMismatch=0,broad=0;
+         for(int j=0;j<samples;++j) {
+             const auto& o=obs[j*n+i];
+             if(!o.cell)continue;
++            front+=o.layer==1;
++            far+=o.layer==2;
++            obstructed+=o.layer==3;
++            outliers+=o.layer==2 && o.match<.20f;
+             nearMismatch+=o.mismatch;
+             broad=std::max(broad,o.width*o.space*(.7f+.3f*o.match));
+             if(o.match>best){second=best;best=o.match;}
+@@ -66,9 +114,13 @@
+         // A nearer layer is only suspect if it also disagrees in color.
+         float penalty=std::min(1.f,nearMismatch*.5f)*(1.f-.7f*second);
+         ranks[i]=a+(bonus-.10f*penalty);
++        hidden+=obstructed;
++        if(mode==3 || mode==4)ranks[i]-=.08f*std::min(1.f,(obstructed+outliers)*.5f)*(1.f-second);
++        if(mode==4 || mode==5)ranks[i]+=.10f*vis*second*(1.f-broad);
+         matched+=second>.25f;
+         seen+=g.flags[0]>0;
+     }
++    report<<R"(,"layerMode":)"<<mode<<R"(,"frontObs":)"<<front<<R"(,"backObs":)"<<far<<R"(,"hiddenObs":)"<<hidden;
+     report<<R"(,"match2":)"<<matched<<R"(,"seen":)"<<seen<<R"(,"retainMs":)"<<MonoNowMs()-tic;
+     return ranks;
+ }

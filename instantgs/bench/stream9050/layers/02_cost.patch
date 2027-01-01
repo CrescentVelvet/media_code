@@ -1,0 +1,115 @@
+--- a/instantgs_mobile.cpp
++++ b/instantgs_mobile.cpp
+@@ -383,7 +383,7 @@
+     }
+     static float depth(const View &ref,int x,int y,V ray,float prior,
+                        const std::vector<View>& views,const std::vector<int>& nearby,
+-                       float& finalCost) {
++                       float& finalCost,float tail) {
+         std::array<Target,5> cameras{};
+         size_t r=0;
+         V nearOffset=views[nearby[1]].eye-ref.eye;
+@@ -427,7 +427,7 @@
+                 largest=std::max(largest,cost);
+             }
+             // Trim one occluded camera, downweight the next worst.
+-            return sum-largest-.75f*next+.065f*std::abs(inv-1.f);
++            return sum-largest-.75f*next+.065f*std::abs(inv-1.f)+tail*std::max(0.f,.25f-inv);
+         };
+         float score[49];
+         float spacing=disparity<32?.04f:.03f;
+@@ -531,7 +531,7 @@
+ // inverse-depth search with two neighboring cameras. All views train.
+ void Seed(const std::vector<View> &views, const std::vector<V> &points,
+           int index, std::vector<Gaussian> &out, bool spatial=false, bool wide=false, float seedBudget=72000.f,
+-          bool stereo=false,bool thin=false,bool faint=false,bool broad=false,bool rankSeeds=false) {
++          bool stereo=false,bool thin=false,bool faint=false,bool broad=false,bool rankSeeds=false,float tail=0) {
+     const View &ref=views[index];
+     std::vector<V> samples;
+     std::vector<float> depths;
+@@ -577,7 +577,7 @@
+         float cost=1e9f, chosen=depth;
+         const int at=y*W+x;
+         if(stereo && neighbors.size()>=5) {
+-            chosen=StereoSeed::depth(ref,x,y,ray,depth,views,neighbors,cost);
++            chosen=StereoSeed::depth(ref,x,y,ray,depth,views,neighbors,cost,tail);
+         } else for (int t=-9; t<=12; ++t) {
+             float z=depth/(1+t*.06f);
+             V world=ref.eye+ray*z;
+@@ -2297,11 +2297,14 @@
+         !morton || tracks || mixed || hull || dense)))return fail("KEEP needs a WIDE MORTON grid within the live limit");
+     if(broad && (thin||!wide)) return fail("BROAD requires WIDE without THIN");
+     if((stereo||thin||faint) && !wide) return fail("STEREO, THIN and FAINT require WIDE");
++    const int depthMode=knob("_LAYER",99);
++    float tail=depthMode==6?.6f:depthMode==7?1.8f:depthMode==8?4.f:
++               depthMode==9||depthMode==10?.6f:depthMode==12||depthMode==13||depthMode==14?1.8f:0;
+     std::vector<std::vector<Gaussian>> seeds(tracks?0:anchors);
+     if(pcCloud && (keep!=44 || largePool || !stereo || !gpuDensity || timed || solo))
+         return fail("DPSEED needs balanced 44k STEREO training");
+     if(!tracks && (!pcCloud || pcMix)) TrainFor(anchors,[&](int a,int) {
+-        Seed(views,points,a*(n-1)/(anchors-1),seeds[a],spatial,wide,float(seedBudget),stereo,thin,faint,broad,keep>0);
++        Seed(views,points,a*(n-1)/(anchors-1),seeds[a],spatial,wide,float(seedBudget),stereo,thin,faint,broad,keep>0,tail);
+     });
+     for (auto &v:seeds) model.gs.insert(model.gs.end(),v.begin(),v.end());
+     const size_t pcCount=pcMix?22000u:pcSeeds.size();
+@@ -3081,7 +3084,7 @@
+                                                     : std::launch::deferred;
+                     building=std::async(policy,BuildLive,std::move(next),input.rawPaths,
+                                         injectLive,final && dumpPairs,rankLive,
+-                                        quickLive && j.name.find("_NOVEL")!=std::string::npos);
++                                        quickLive && j.name.find("_NOVEL")!=std::string::npos,tail);
+                 }
+             }
+             if(building.valid() && (step>=lowSteps ||
+--- a/vk_igs/igs_online.inl
++++ b/vk_igs/igs_online.inl
+@@ -15,7 +15,7 @@
+     return path.substr(path.find_last_of('/')+1);
+ }
+
+-static LiveBatch BuildLive(Input next,std::vector<std::string> previous,bool inject,bool dump,bool preRank,bool novel) {
++static LiveBatch BuildLive(Input next,std::vector<std::string> previous,bool inject,bool dump,bool preRank,bool novel,float tail) {
+     const double start=MonoNowMs();
+     LiveBatch b;
+     if(dump)DumpInput(next,next.directory);
+@@ -45,7 +45,7 @@
+         b.fresh=fresh.size();
+         std::vector<std::vector<Gaussian>> sets(fresh.size());
+         TrainFor(int(fresh.size()),[&](int i,int){
+-            Seed(b.views,b.points,fresh[i],sets[i],true,true,84000.f,true,false,false,false,true);
++            Seed(b.views,b.points,fresh[i],sets[i],true,true,84000.f,true,false,false,false,true,tail);
+             if(!novel)return;
+             // All cameras must be in the new pose solution. Count interior
+             // projections as a coverage proxy, not a test of occlusion.
+--- a/vk_igs/igs_retention.inl
++++ b/vk_igs/igs_retention.inl
+@@ -72,7 +72,8 @@
+             // Compare against the local opacity-weighted depth only when
+             // there is more mass than two opaque points in this cell.
+             o.mismatch=total>2.f && o.z*total<.75f*depth[o.cell]?1.f-o.match:0.f;
+-            if(mode && cells[o.cell].separated) {
++            if(mode && mode!=12 && cells[o.cell].separated) {
++                float oldSpace=o.space,oldMismatch=o.mismatch;
+                 auto& c=cells[o.cell];
+                 auto& layer=c.layer(o.z,total);
+                 o.space=4.f/(4.f+layer.mass);
+@@ -83,6 +84,10 @@
+                     // color vote nor a contradiction.
+                     o.layer=3;
+                     o.match=o.space=o.mismatch=0;
++                }
++                if(mode==9 || mode==10 || mode==11 || mode==13 || mode==14) {
++                    o.space=oldSpace+.35f*(o.space-oldSpace);
++                    o.mismatch=std::min(oldMismatch,o.mismatch);
+                 }
+             }
+         }
+@@ -116,7 +121,7 @@
+         ranks[i]=a+(bonus-.10f*penalty);
+         hidden+=obstructed;
+         if(mode==3 || mode==4)ranks[i]-=.08f*std::min(1.f,(obstructed+outliers)*.5f)*(1.f-second);
+-        if(mode==4 || mode==5)ranks[i]+=.10f*vis*second*(1.f-broad);
++        if(mode==4 || mode==5 || mode==10 || mode==14)ranks[i]+=.10f*vis*second*(1.f-broad);
+         matched+=second>.25f;
+         seen+=g.flags[0]>0;
+     }
