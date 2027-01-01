@@ -29,6 +29,8 @@ A～F 的 18 次用于估计基线波动。其余每组每场景各一次。字�
 
 ## 复算
 
+重跑本节历史消融时，请使用 `667ba1c1` 的源文件和测试脚本。后续前后景分层调整了保留评分接口。
+
 先按[上轮流程](../geometry/EXPERIMENTS.md)在隔离副本依次运行 instrument_replay.py、instrument_stop.py、instrument_refine.py 和 `instrument_geometry.py "$scratch" --selected-only`。确认 runtime 中的 igs_online.inl、igs_retention.inl、instantgs_mobile.cpp 和控制器来自同一版本。每个阶段使用新副本，P / Q 到此即可编译，其余阶段编译前还需运行下列命令，stage 分别取表中四个英文名称。
 
 ```bash

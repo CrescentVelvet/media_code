@@ -87,5 +87,27 @@ int main() {
     views[3].lo[px]=V{.5f,.5f,.5f};
     assert(rank({supported})>one);
     assert(rank({supported})==stable);
+    // Equal color/width points at two well-separated depths.
+    IgsGaussGpu bg=supported;
+    bg.pSigma[2]=3;
+    bg.pSigma[3]=12;
+    std::vector<IgsGaussGpu> scene(6,bg);
+    scene.insert(scene.end(),12,supported);
+    auto score=[&](bool layered) {
+        return RetainLive(scene,views,shared,log,layered);
+    };
+    for(auto& v:views)v.lo[px]=V{.5f,.5f,.5f};
+    auto old=score(false), split=score(true);
+    assert(split.back()>old.back() && split.front()>old.front());
+    assert(split.front()>split.back());
+    // A minority point does not split a surface. Neither does a small
+    // gradient, nor a cell where all depths agree.
+    for(auto& g:scene)g=supported;
+    scene.front()=bg;
+    assert(score(true)==score(false));
+    for(int i=0;i<6;++i)scene[i].pSigma[2]=1.10f;
+    assert(score(true)==score(false));
+    for(auto& g:scene)g=supported;
+    assert(score(true)==score(false));
     std::puts("retention: projection bounds, visibility, color and coverage OK");
 }

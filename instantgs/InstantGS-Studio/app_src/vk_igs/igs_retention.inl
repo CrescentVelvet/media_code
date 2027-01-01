@@ -1,8 +1,24 @@
+// Use an opacity-weighted harmonic depth to split each cell. A lone
+// low-opacity outlier should not split a continuous surface.
+struct LiveLayer {
+    float mass=0,depth=0;
+};
+struct LiveCell {
+    float inv=0;
+    LiveLayer front,back;
+    bool separated=false;
+    LiveLayer& layer(float z,float mass) {return z*inv<mass?front:back;}
+    void resolve() {
+        separated=front.mass>=.65f && back.mass>=.40f &&
+            back.depth*front.mass>1.28f*front.depth*back.mass;
+    }
+};
+
 // Reuse visibility accumulated by the trainer. Use the current pose
 // solution for all projections, even for the common cameras.
 static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
         const std::vector<View>& now,const std::vector<int>& common,
-        std::ostringstream& report) {
+        std::ostringstream& report,bool layers=false) {
     const double tic=MonoNowMs();
     // One disjoint row per view. RebaseLive already checked for >= 4 matches.
     constexpr int grid=6,side=W/grid;
@@ -10,12 +26,14 @@ static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
     const int n=int(states.size());
     if(common.size()<2 || !n)return {};
     const int samples=std::min(6,int(common.size()));
-    struct Evidence {float match=0,space=0,z=0,mismatch=0,width=0;uint16_t cell=0;};
+    enum Plane:uint8_t { Shared, Front, Back };
+    struct Evidence {float match=0,space=0,z=0,mismatch=0,width=0;uint16_t cell=0;Plane layer=Shared;};
     // Cell zero is reserved for invalid and off-screen projections.
     std::vector<Evidence> obs(n*samples);
     TrainFor(samples,[&](int k,int){
         const auto& view=now[common[k*(common.size()-1)/(samples-1)]];
         std::vector<float> mass(side*side+1),depth(side*side+1);
+        std::vector<LiveCell> cells(layers?mass.size():0);
         auto* row=obs.data()+k*n;
         for(int i=0;i<n;++i) {
             const auto& g=states[i];
@@ -27,6 +45,7 @@ static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
             row[i].cell=bin;
             mass[bin]+=g.colorAlpha[3];
             depth[bin]+=p.z*g.colorAlpha[3];
+            if(layers)cells[bin].inv+=g.colorAlpha[3]/p.z;
             row[i].z=p.z;
             float radius=std::max(g.pSigma[3],std::max(g.axes[0],g.axes[1]))*view.fx/p.z;
             row[i].width=std::min(1.f,radius*.25f);
@@ -35,6 +54,16 @@ static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
             float e=Sad(rgb,{g.colorAlpha[0],g.colorAlpha[1],g.colorAlpha[2]});
             row[i].match=std::max(0.f,1.f-e*3.f);
         }
+        if(layers) {
+            for(int i=0;i<n;++i)if(row[i].cell) {
+                auto& o=row[i];
+                auto& layer=cells[o.cell].layer(o.z,mass[o.cell]);
+                float a=states[i].colorAlpha[3];
+                layer.mass+=a;
+                layer.depth+=a*o.z;
+            }
+            for(auto& c:cells)c.resolve();
+        }
         for(int i=0;i<n;++i)if(row[i].cell) {
             auto& o=row[i];
             float total=mass[o.cell];
@@ -42,16 +71,25 @@ static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
             // Compare against the local opacity-weighted depth only when
             // there is more mass than two opaque points in this cell.
             o.mismatch=total>2.f && o.z*total<.75f*depth[o.cell]?1.f-o.match:0.f;
+            if(layers && cells[o.cell].separated) {
+                auto& c=cells[o.cell];
+                auto& layer=c.layer(o.z,total);
+                o.space=4.f/(4.f+layer.mass);
+                o.mismatch=layer.mass>2.f && o.z*layer.mass<.75f*layer.depth?1.f-o.match:0.f;
+                o.layer=(&layer==&c.front)?Front:Back;
+            }
         }
     });
     std::vector<float> ranks(n);
-    int matched=0,seen=0;
+    int matched=0,seen=0,front=0,far=0;
     for(int i=0;i<n;++i) {
         const auto& g=states[i];
         float best=0,second=0,nearMismatch=0,broad=0;
         for(int j=0;j<samples;++j) {
             const auto& o=obs[j*n+i];
             if(!o.cell)continue;
+            front+=o.layer==Front;
+            far+=o.layer==Back;
             nearMismatch+=o.mismatch;
             broad=std::max(broad,o.width*o.space*(.7f+.3f*o.match));
             if(o.match>best){second=best;best=o.match;}
@@ -69,6 +107,7 @@ static std::vector<float> RetainLive(const std::vector<IgsGaussGpu>& states,
         matched+=second>.25f;
         seen+=g.flags[0]>0;
     }
+    report<<R"(,"layerMode":)"<<int(layers)<<R"(,"frontObs":)"<<front<<R"(,"backObs":)"<<far;
     report<<R"(,"match2":)"<<matched<<R"(,"seen":)"<<seen<<R"(,"retainMs":)"<<MonoNowMs()-tic;
     return ranks;
 }
