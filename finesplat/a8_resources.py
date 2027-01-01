@@ -1,5 +1,6 @@
 """No-update resource probes and gsplat intersection limits, independent of calibration."""
 
+import copy
 import importlib
 import math
 import time
@@ -27,7 +28,19 @@ def limits(doc):
 
 
 def precheck(means, radii, size, w, h, cap):
-    require(means.shape == radii.shape and means.shape[-1] == 2 and size > 0, "unexpected gsplat radii")
+    require(
+        means.ndim >= 2
+        and means.shape[-1] == 2
+        and min(size, w, h) > 0
+        and radii.dtype in (torch.int32, torch.int64),
+        "unexpected gsplat radii",
+    )
+    # gsplat 1.4 has one circular radius, 1.5 has separate pixel bounds.
+    if radii.shape == means.shape[:-1]:
+        radii = radii.unsqueeze(-1).expand_as(means)
+    require(means.shape == radii.shape, "unexpected gsplat radii")
+    active = (radii > 0).all(-1)
+    require((~active | torch.isfinite(means).all(-1)).all(), "invalid projected center")
     center = means.detach() / size
     r = radii.float() / size
     maximum = center.new_tensor([w, h])
@@ -81,7 +94,26 @@ def snapshot_probe(run):
     sizes["moments"] = sum(
         x.numel() * x.element_size() for rec in before["optimizer"]["state"].values() for x in rec.values()
     )
-    return dict(bytes=sum(sizes.values()), parts=sizes)
+    # The unchanged student is the live rollback image. Use only its private
+    # snapshot as the provisional state to avoid charging for a third copy.
+    other = {k: torch.nn.Parameter(before["model"][k]) for k in run.params}
+    memo = {id(p): other[k] for k, p in run.params.items()}
+    for group, names in zip(before["optimizer"]["param_groups"], before["param_order"], strict=True):
+        for pid, k in zip(group["params"], names, strict=True):
+            memo[id(run.opt.state[run.params[k]])] = before["optimizer"]["state"][pid]
+    opt, schedule = copy.deepcopy((run.opt, run.schedule), memo)
+    require(schedule.optimizer is opt and set(other.values()) == set(opt.state), "provisional parameter map")
+    for p in other.values():
+        p.grad = torch.ones_like(p)
+    torch.nn.utils.clip_grad_norm_(list(other.values()), run.clip, error_if_nonfinite=True)
+    opt.step()
+    schedule.step()
+    with torch.no_grad():
+        for k, p in other.items():
+            before["ema"][k].mul_(0.999).add_(p, alpha=0.001)
+    before.update(step=run.step + 1, optimizer=opt.state_dict(), scheduler=schedule.state_dict())
+    run.validate(before)
+    return dict(bytes=sum(sizes.values()), parts=sizes, tensors=len(params), commit=before["step"])
 
 
 def synthetic_moments(run):
@@ -112,7 +144,36 @@ def stamp():
 def verify(rows, policy, window):
     require(len(rows) == 8 and {r["rank"] for r in rows} == set(range(8)), "resource ranks")
     require(sum(r["host"] for r in rows) <= policy["host_total"], "host peak budget")
+    baseline = None
     for r in rows:
+        snap = r["snapshot"]
+        parts = snap["parts"]
+        require(
+            set(parts) == {"model", "ema", "moments"}
+            and all(type(x) is int and x > 0 for x in parts.values())
+            and parts["model"] == parts["ema"]
+            and type(snap.get("tensors")) is int
+            and snap["tensors"] > 0
+            and parts["moments"] == 2 * parts["model"] + 4 * snap["tensors"]
+            and snap["bytes"] == sum(parts.values()) <= r["gpu_allocated"]
+            and r.get("commit") == snap.get("commit") == 101,
+            "invalid snapshot or provisional update",
+        )
+        require(baseline is None or baseline == snap, "different rank snapshots")
+        baseline = snap
+        sequence = [(axis, v) for axis in range(3) for v in C.PROBES["scale"]]
+        require(
+            [(b["axis"], b["request"]) for b in r["scales"]] == sequence[r["rank"] :: 8], "scale ownership"
+        )
+        for b in [r, *r["scales"]]:
+            require(
+                all(
+                    type(b.get(k)) is int and 0 < b[k] <= r[k]
+                    for k in ("gpu_allocated", "gpu_reserved", "host")
+                )
+                and b["gpu_allocated"] <= b["gpu_reserved"],
+                "inconsistent peak",
+            )
         require(
             r["window"] == window
             and r["unchanged"] is True
@@ -133,7 +194,10 @@ def verify(rows, policy, window):
     )
     for b in probes:
         require(
-            b["calls"] > 0
+            all(type(b[k]) is int for k in ("calls", "chain", "intersections", "eligible", "skipped", "axis"))
+            and b["calls"] > 0
+            and b["skipped"] >= 0
+            and b["chain"] <= b["intersections"]
             and 0 < b["intersections"] <= policy["intersections"]
             and 0 < b["chain"] <= policy["chain"]
             and b["eligible"] > 0
@@ -147,19 +211,21 @@ def verify(rows, policy, window):
 def probe(net, run, xy, w, policy, forward, shadow, rank):
     # No call to State.update. AdamW counterfactuals operate only on cloned parameters.
     device = next(net.parameters()).device
-    seed = S.rng_state()
+    seed = S.collective(S.rng_state, device, "resource RNG")
 
     def prepare():
         torch.cuda.reset_peak_memory_stats()
         synthetic_moments(run)
         proof = S.fingerprint(run.state())
-        forward(net, xy, 3000)
-        raw = net.head.detach()
-        _, vectors = C.gradients(net)
+        with trace_bins(policy):
+            forward(net, xy, 3000)
+            raw = net.head.detach()
+            _, vectors = C.gradients(net)
         return proof, raw, vectors
 
     proof, raw, vectors = S.collective(prepare, device, "resource forward")
-    replicas = shadow(run, net, xy, 3000, vectors)
+    with trace_bins(policy):
+        replicas = shadow(run, net, xy, 3000, vectors)
     del vectors
 
     def pressure():
@@ -173,11 +239,11 @@ def probe(net, run, xy, w, policy, forward, shadow, rank):
             torch.cuda.synchronize()
             start = time.monotonic()
             with trace_bins(policy) as bins:
-                forward(net, xy, 3000)
+                loss = forward(net, xy, 3000).loss_metrics.loss
                 params = list(run.params.values())
-                grads = torch.autograd.grad(net.terms["rgb"], params, allow_unused=True, retain_graph=True)
+                grads = torch.autograd.grad(loss, params, allow_unused=True)
                 require(S.tensors_finite(grads), "scale gradient")
-                del grads
+                del grads, loss
             peak = stamp()
             result.append(
                 dict(
@@ -197,18 +263,13 @@ def probe(net, run, xy, w, policy, forward, shadow, rank):
 
     def finish():
         S.restore_rng(seed)
-        # Reproduce the live-gradient lifetime at the transaction boundary.
-        for p in run.params.values():
-            p.grad = torch.zeros_like(p)
-        try:
-            snapshot = snapshot_probe(run)
-            peak = stamp()
-        finally:
-            run.opt.zero_grad(set_to_none=True)
+        snapshot = snapshot_probe(run)
+        peak = stamp()
         return dict(
             rank=rank,
             window=digest(w),
             snapshot=snapshot,
+            commit=snapshot["commit"],
             shadow=sorted(replicas),
             scales=scales,
             clamp=C.scale_boundary(device),

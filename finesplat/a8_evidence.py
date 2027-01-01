@@ -23,6 +23,40 @@ def plan(source, doc):
                 yield name, axis, amount * doc["sh_delta"] if name.startswith("sh") else amount
 
 
+def check_change(row, origin, doc):
+    name = row["name"]
+    effect = row.get("effect", {})
+    variable = {"sh0": "feature", "opacity": "opacity", "base": None}.get(name, "xyz")
+    fields = ("feature", "opacity", "xyz")
+    current = effect.get("hashes", {})
+    require(
+        set(current) == set(fields) and all(is_sha(h) for h in current.values()), "missing physical variables"
+    )
+    require(all((current[k] != origin[k]) == (k == variable) for k in fields), "wrong physical edit")
+    n = effect["changed"]
+    require(type(n) is int and (n == 0 if name == "base" else 0 < n <= row["n"]), "empty physical edit")
+    require(
+        math.isfinite(effect["error"]) and 0 <= effect["error"] <= doc.get("endpoint_atol", 0.0),
+        "physical endpoint",
+    )
+    lo, hi = effect["units"]
+    require(math.isfinite(lo) and math.isfinite(hi) and lo <= hi, "physical units")
+    if name in ("base", "sh0"):
+        require(lo == hi == 0 and (effect["sh1"] == 0 if name == "sh0" else effect["sh1"] > 0), "SH removal")
+    else:
+        target = row["requested"]
+        divisor = effect["tau_min"] if name == "distance" else 1.0
+        require(
+            n == row["n"]
+            and math.isfinite(divisor)
+            and divisor > 0
+            and lo * target > 0
+            and hi * target > 0
+            and max(abs(lo - target), abs(hi - target)) * divisor <= doc.get("endpoint_atol", 0.0),
+            "physical units or sign",
+        )
+
+
 def physical(rows, windows, doc):
     expected = Counter()
     for w in windows:
@@ -38,6 +72,7 @@ def physical(rows, windows, doc):
     actual = Counter()
     errors = {}
     references = {}
+    origins = {}
     for r in rows:
         require(
             r["kind"] == "physical"
@@ -61,6 +96,10 @@ def physical(rows, windows, doc):
             "physical evidence",
         )
         key = r["window"]
+        if r["name"] == "base":
+            origins[key] = r.get("effect", {}).get("hashes", {})
+        require(key in origins, "missing physical base")
+        check_change(r, origins[key], doc)
         require(
             key in sources
             and (r["valid"] == 0) == (sources[key] == "dl3dv")
@@ -105,7 +144,18 @@ def binding(row):
     return digest(
         {
             k: row.get(k)
-            for k in ("window", "model", "log", "intervention", "groups", "direct", "risk", "response", "D")
+            for k in (
+                "window",
+                "model",
+                "log",
+                "intervention",
+                "groups",
+                "direct",
+                "risk",
+                "response",
+                "excitation",
+                "D",
+            )
         }
     )
 
@@ -113,6 +163,42 @@ def binding(row):
 def mass(log, key):
     support = sum(v["ms"] for v in log["views"])
     return sum(v[key] * v["ms"] for v in log["views"]) / support if support else None
+
+
+def response_axis(spec):
+    name = spec["name"]
+    term = {"logit": "guard", "offset": "direction", "distance": "input"}.get(name, "rgb")
+    return term, {"distance": "depth", "logit": "opacity"}.get(name, name)
+
+
+def check_excitation(row, doc):
+    spec = row["intervention"]
+    term, axis = response_axis(spec)
+    obs = row.get("excitation", {})
+    require(obs.get("term") == term and obs.get("row") == axis, "missing excited row")
+    norm, grad, slope = obs["delta_norm"], obs["grad_norm"], row["response"]
+    require(
+        all(math.isfinite(x) for x in (norm, grad, slope)) and norm >= 0 and grad >= 0,
+        "invalid response norm",
+    )
+    require(
+        (norm > 0) == (spec["eligible"] > 0)
+        and grad <= row["direct"][term][axis] * (1 + 1e-5)
+        and abs(slope) <= grad * norm * (1 + 1e-5),
+        "impossible directional derivative",
+    )
+    if spec["name"] in ("sh0", "sh1", "logit"):
+        multiplier = 1 / 0.28209479177387814 if spec["name"] == "logit" else 1.0
+        expected = abs(spec["requested"]) * multiplier * math.sqrt(spec["eligible"] * len(C.ROWS[axis]))
+        require(math.isclose(norm, expected, rel_tol=1e-6), "inconsistent excitation norm")
+    if spec["name"] == "scale" and spec["eligible"] and spec["clamp"]["nonzero"] == 0:
+        require(grad == 0 and slope == 0, "saturated scale response")
+    if row["kind"] == "B" and spec["eligible"]:
+        # Even if the selected scale axis is clamped, the RGB graph must be alive.
+        require(all(row["groups"]["rgb"][g] > doc["min_norm"] for g in C.GROUPS), "dead B gradient")
+    return grad > doc["min_norm"] and all(
+        row["groups"][term][g] > doc["min_norm"] for g in (*C.GROUPS, "row_" + axis)
+    )
 
 
 def verify(rows, doc):
@@ -178,6 +264,7 @@ def verify(rows, doc):
             else:
                 require(spec["actual"] is None and kind != "guard", "empty B")
             endpoint(spec, doc)
+            live = check_excitation(r, doc)
             if kind == "guard":
                 before, after = [mass(log, spec["mass"]) for log in (base, r["log"])]
                 require(
@@ -195,12 +282,16 @@ def verify(rows, doc):
                 key = (win, name, spec["axis"], spec["requested"])
             if spec["eligible"]:
                 reached[key[1:]].add(source)
+            if kind == "B" and live and spec["eligible"]:
+                active[key[1:]].add(source)
             if kind in ("guard", "direction"):
                 slope = r["response"]
                 require(math.isfinite(slope) and slope >= -doc["grad_atol"], "reverse recovery gradient")
                 if spec["eligible"]:
-                    if slope > doc["min_norm"] and all(
-                        r["groups"][kind][g] > doc["min_norm"] for g in C.GROUPS
+                    if (
+                        live
+                        and slope > doc["min_norm"]
+                        and all(r["groups"][kind][g] > doc["min_norm"] for g in C.GROUPS)
                     ):
                         active[key[1:]].add(source)
         require(pending[key] > 0, "duplicate or wrong B intervention")
@@ -208,7 +299,7 @@ def verify(rows, doc):
     require(not any(pending.values()), "missing reachable B evidence")
     for key, sources in expected.items():
         require(reached[key] == sources, "missing reachable source " + str(key))
-        if key[0] in ("guard", "offset"):
+        if not (key[0] == "scale" and key[2] > 5.7):
             require(active[key] == sources, "missing restoring gradient " + str(key))
 
 
@@ -246,7 +337,7 @@ def response(row):
         require(
             math.isfinite(v["dot"])
             and (
-                math.isclose(v["cos"], v["dot"] / den, abs_tol=1e-6)
+                abs(v["cos"]) <= 1 + 1e-5 and math.isclose(v["cos"], v["dot"] / den, abs_tol=1e-6)
                 if den
                 else v["cos"] is None and v["dot"] == 0
             ),

@@ -2,6 +2,11 @@
 # Run only inside a user-authorized allocation. No submission and no phase chaining.
 set -o pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/_env.sh" || exit 1
+if [[ "$E6_2_PY" != /* || ! -x "$E6_2_PY" ]]; then
+    echo "❌ invalid E6_2_PY: $E6_2_PY" >&2
+    exit 2
+fi
 mode="$1"
 shift || exit 2
 case "$mode" in
@@ -30,19 +35,19 @@ export PYTHONPATH="$snapshot:$repo${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1
 vgg=()
 if [[ -n "$A8_VGG_SOURCE" ]]; then vgg=(--vgg-source "$A8_VGG_SOURCE"); fi
-python "$snapshot/158_patch_a6_repo.py" --prepare-copy "$A8_UPSTREAM" "$repo" --require-vgg "${vgg[@]}" || exit 1
-python "$snapshot/158_patch_a6_repo.py" --repo "$repo" || exit 1
+"$E6_2_PY" "$snapshot/158_patch_a6_repo.py" --prepare-copy "$A8_UPSTREAM" "$repo" --require-vgg "${vgg[@]}" || exit 1
+"$E6_2_PY" "$snapshot/158_patch_a6_repo.py" --repo "$repo" || exit 1
 cd "$repo" || exit 1
 args=(--repo "$repo" --out "$A8_OUT/$mode")
 case "$mode" in
-    data) exec python "$snapshot/175_prepare_a8_data.py" "${args[@]}" "$@" ;;
-    eval) exec python "$snapshot/178_eval_a8.py" "${args[@]}" "$@" ;;
+    data) exec "$E6_2_PY" "$snapshot/175_prepare_a8_data.py" "${args[@]}" "$@" ;;
+    eval) exec "$E6_2_PY" "$snapshot/178_eval_a8.py" "${args[@]}" "$@" ;;
 esac
 : "${A8_INIT:?original A5 full checkpoint}"
 : "${A8_MANIFEST:?A8 manifest.json}"
 : "${A8_POLICY:?pre-registered A8 policy}"
 args+=(--init "$A8_INIT" --manifest "$A8_MANIFEST" --policy "$A8_POLICY")
 if [[ "$workers" == 8 ]]; then
-    exec torchrun --standalone --nproc-per-node=8 "$snapshot/176_train_a8.py" "$mode" "${args[@]}" "$@"
+    exec "$E6_2_PY" -m torch.distributed.run --standalone --nproc-per-node=8 "$snapshot/176_train_a8.py" "$mode" "${args[@]}" "$@"
 fi
-exec python "$snapshot/176_train_a8.py" "$mode" "${args[@]}" "$@"
+exec "$E6_2_PY" "$snapshot/176_train_a8.py" "$mode" "${args[@]}" "$@"

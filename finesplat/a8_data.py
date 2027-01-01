@@ -175,6 +175,160 @@ def hs_annotations(scene, raw, out):
     return dict(camera=sha(scene), entries=entries)
 
 
+# Additional hand annotations are diagnostics only. Never write into A6's
+# trust bits, background mask, or UE opaque-person eligibility.
+LABELS = dict(material=4, rgb=8, frame=16, gap=32, reflect=64, hand=128)
+
+
+def frame_inventory(sample, source):
+    scene = sample["scene_path"]
+    require(
+        scene == sample["planned_path"] and SOURCE_NAMES[int(sample["source_id"])] == source,
+        "annotation source",
+    )
+    path = Path(scene)
+    obj = read(path)
+    camera = sha(path)
+    result = []
+    for j, i in enumerate(sample["target_indices"].flatten().tolist()):
+        fr = obj["frames"][i]
+        rgb = path.parent / fr["file_path"]
+        with Image.open(rgb) as im:
+            size = list(im.size)
+        require(size == [fr.get("w", size[0]), fr.get("h", size[1])], "annotation RGB dimensions")
+        owner = dict(
+            scene=scene,
+            source=source,
+            camera=camera,
+            index=i,
+            frame=digest(fr),
+            rgb=sha(rgb),
+            file=str(rgb),
+            size=size,
+        )
+        result.append(dict(owner, id=digest(owner), group="C" if j < 10 else "N"))
+    return result
+
+
+def inventory(ds, sampler):
+    from a6_data import fetch
+
+    targets = []
+    for source, item in fixed_windows(sampler):
+        sample = fetch(ds.ds, item, attempts=2)
+        require(sample["scene_path"] == ds.data_path[item[0]], "non-training annotation target")
+        targets.extend(frame_inventory(sample, source))
+    require(len(targets) == len({r["id"] for r in targets}) == 480, "invalid fixed annotation set")
+    return targets
+
+
+def read_binary(path, owner, checksum):
+    require(path.is_file() and not path.is_symlink() and sha(path) == checksum, "annotation mask drift")
+    with Image.open(path) as im:
+        require(
+            im.format == "PNG" and im.mode == "L" and list(im.size) == owner["size"], "annotation mask format"
+        )
+        arr = np.array(im)
+    require(np.isin(arr, [0, 255]).all() and (arr == 0).any(), "expected binary non-full mask")
+    return (arr > 0).astype(np.uint8)
+
+
+def import_labels(source, targets, out):
+    import shutil
+
+    doc = read(source)
+    require(
+        doc["schema"] == "A8-overlay-v1"
+        and doc["inventory"] == digest(targets)
+        and isinstance(doc["origin"], str)
+        and doc["origin"].strip()
+        and doc["labels"],
+        "annotation provenance",
+    )
+    allowed = {v["id"]: v for v in targets}
+    entries = {}
+    root = out / "annotations"
+    root.mkdir(parents=True)
+    for label in doc["labels"]:
+        key, name = label["id"], label["name"]
+        require(key in allowed and name in LABELS, "unknown annotation or non-training frame")
+        target = allowed[key]
+        owner = entries.setdefault(target["scene"], {}).setdefault(
+            str(target["index"]), dict(target, masks={})
+        )
+        require(name not in owner["masks"], "duplicate annotation")
+        filename = key + "." + name + ".png"
+        src = source.parent / filename
+        read_binary(src, target, label["sha"])
+        shutil.copyfile(src, root / filename)
+        require(sha(root / filename) == label["sha"], "annotation copy changed")
+        owner["masks"][name] = label["sha"]
+    return entries
+
+
+def apply_labels(batch, extra, present, root, entries):
+    source = SOURCE_NAMES[int(batch["source_id"])]
+    for j, target in enumerate(frame_inventory(batch, source)):
+        owner = entries.get(str(target["index"]))
+        if owner is None:
+            continue
+        # A frame may occur in another role when sampled for training.
+        require(all(owner[k] == v for k, v in target.items() if k != "group"), "annotation frame/RGB drift")
+        for name, checksum in owner["masks"].items():
+            mask = read_binary(root / (target["id"] + "." + name + ".png"), target, checksum)
+            aligned = align(mask, tuple(extra.shape[-2:]))
+            extra[j] |= torch.from_numpy(aligned.copy()) * LABELS[name]
+            present[j] |= LABELS[name]
+
+
+def require_labels(windows):
+    require(len(windows) == 32, "expected 32 annotation windows")
+    missing = []
+    for group in ("C", "N"):
+        for name in ("hand", "frame", "gap", "reflect"):
+            rows = [w["labels"][group][name] for w in windows]
+            if not any(r["frames"] > 0 and r["pixels"] > 0 for r in rows):
+                missing.append(group + "." + name)
+    require(not missing, "missing thin annotation support " + str(missing))
+
+
+def hand(bits, extra):
+    return ((bits & 4) != 0) | ((extra & LABELS["hand"]) != 0)
+
+
+def edge_support(sample, noise):
+    """The GT core uses the same Sobel threshold regardless of visibility weights."""
+    import a8_loss as L
+
+    counts = Counter()
+    for j, image in enumerate(sample["target_image"]):
+        extra = sample["a8_regions"][j]
+        regions = {name: (extra & LABELS[name]) != 0 for name in ("frame", "gap", "reflect")}
+        regions["hand"] = hand(sample["region_bits"][j], extra)
+        if not any(mask.any() for mask in regions.values()):
+            continue
+        valid = torch.isfinite(image).all(0) & ((extra & 8) == 0)
+        _, info = L.edge(
+            image, image, valid, torch.ones_like(image[0]), False, noise, 0.0, 0.0, regions=regions
+        )
+        for (s, key), row in info.items():
+            if key.startswith("thin_"):
+                group = "C" if j < 10 else "N"
+                counts[f"{group}.{s}.{key[5:]}"] += int(row["n"])
+    return counts
+
+
+def check_core(counts):
+    missing = [
+        f"{g}.{s}.{label}"
+        for g in ("C", "N")
+        for s in (1, 2, 4)
+        for label in ("hand", "frame", "gap", "reflect")
+        if not counts.get(f"{g}.{s}.{label}", 0)
+    ]
+    require(not missing, "no thin GT core " + str(missing))
+
+
 def extra_masks(extra, scene, indices):
     frames = read(scene)["frames"]
     present = torch.zeros(len(indices), dtype=torch.long)
@@ -194,7 +348,7 @@ def extra_masks(extra, scene, indices):
     return present
 
 
-def annotate(batch, entry, root):
+def annotate(batch, entry, root, entries=None):
     bits = batch["region_bits"]
     sid = SOURCE_NAMES[int(batch["source_id"])]
     idx = batch["target_indices"].flatten().tolist()
@@ -234,12 +388,16 @@ def annotate(batch, entry, root):
                 arr = align(np.array(img), tuple(bits.shape[-2:]))
                 extra[t] = torch.from_numpy(arr.copy())
     batch["a8_present"] = extra_masks(extra, batch["scene_path"], idx)
+    if entries:
+        apply_labels(batch, extra, batch["a8_present"], root.parent / "annotations", entries)
     require(extra.data_ptr() != bits.data_ptr(), "aliased A8 label")
     batch["a8_regions"] = extra
     return batch
 
 
 class Dataset(torch.utils.data.Dataset):
+    annotations = None
+
     def __init__(self, cfg, manifest, listing):
         from src.datasets.dynamic_dataset import DynamicInputDataset
 
@@ -250,6 +408,7 @@ class Dataset(torch.utils.data.Dataset):
         self.data_path = list(map(str, self.ds.data_path))
         validate(m, self.data_path)
         self.hs = m["hs_train"]
+        self.annotations = m.get("annotations", {})
         self.root = Path(manifest).parent / "hs_train"
 
     def __len__(self):
@@ -259,7 +418,8 @@ class Dataset(torch.utils.data.Dataset):
         from a6_data import fetch
 
         sample = fetch(self.ds, item, attempts=2)
-        return annotate(sample, self.hs.get(sample["scene_path"]), self.root)
+        path = sample["scene_path"]
+        return annotate(sample, self.hs.get(path), self.root, (self.annotations or {}).get(path))
 
 
 def label_support(sample):
@@ -268,6 +428,9 @@ def label_support(sample):
         flags, bits = ("region_present", "region_bits") if key == "hand" else ("a8_present", "a8_regions")
         declared = (sample[flags].flatten() & bit) != 0
         area = ((sample[bits] & bit) != 0).reshape(15, -1).sum(1)
+        if key == "hand":
+            declared |= (sample["a8_present"].flatten() & 128) != 0
+            area = hand(sample["region_bits"], sample["a8_regions"]).reshape(15, -1).sum(1)
         require(len(declared) == 15 and not area[~declared].any(), "pixels without annotation " + key)
         for group, idx in (("C", slice(0, 10)), ("N", slice(10, 15))):
             groups[group][key] = dict(frames=int(declared[idx].sum()), pixels=int(area[idx].sum()))
@@ -304,7 +467,7 @@ def window(sample, src, item):
     )
 
 
-def prepare(parent, raw, out, repo):
+def prepare(parent, raw, out, repo, labels=None, targets_only=False):
     import sys
 
     from omegaconf import OmegaConf
@@ -335,13 +498,28 @@ def prepare(parent, raw, out, repo):
     out.mkdir(parents=True, exist_ok=False)
     root = out / "hs_train"
     root.mkdir()
-    for path in m["source_scene_lists"]["hypersim"]:
-        m["hs_train"][path] = hs_annotations(path, raw, root)
     listing = out / "train.txt"
     listing.write_text("\n".join(ordered) + "\n")
     draft = out / "pending.json"
     write(draft, m)
     ds = Dataset(OmegaConf.load(CONFIG), draft, listing)
+    targets = inventory(ds, sampler)
+    write(out / "annotation_targets.json", targets)
+    m["inventory"] = digest(targets)
+    print("A8 annotation inventory", m["inventory"], flush=True)
+    if targets_only:
+        return
+    require(labels and raw, "need independent --labels and --hs-raw")
+    m["annotations"] = import_labels(labels, targets, out)
+    doc = read(labels)
+    write(out / "annotations" / "labels.json", doc)
+    m["annotation_source"] = dict(sha=sha(out / "annotations" / "labels.json"), origin=doc["origin"])
+    ds.annotations = m["annotations"]
+    for path in m["source_scene_lists"]["hypersim"]:
+        m["hs_train"][path] = hs_annotations(path, raw, root)
+    ds.hs = m["hs_train"]
+    m["windows32"] = [window(ds[item], s, item) for s, item in fixed_windows(sampler)]
+    require_labels(m["windows32"])
     # Reopen every scene through A8, including HS semantic alignment and exclusions.
     counts = Counter()
     with (out / "loader.jsonl").open("x") as log:
@@ -356,7 +534,6 @@ def prepare(parent, raw, out, repo):
             print(json.dumps(row), file=log)
     require(counts == COUNTS, "loader audit")
     m["loader_sha"] = sha(out / "loader.jsonl")
-    m["windows32"] = [window(ds[item], s, item) for s, item in fixed_windows(sampler)]
     m["extended46"] = [window(ds[item], s, item) for s, item in sampler.probes()]
     # Export side-by-side witnesses from exactly the tensors seen by training.
     overlays = out / "overlays"

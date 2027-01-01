@@ -387,6 +387,31 @@ class Loader(unittest.TestCase):
                 if i[0] == 2:
                     self.assertTrue(s["a8_bg"].any())
             w = D.window(ds[indices[0]], "hypersim", indices[0])
+            # Exercise the external overlay through the patched, two-worker loader.
+            base = ds[indices[1]]
+            targets = D.frame_inventory(base, "ue")
+            sidecar = root / "sidecar"
+            sidecar.mkdir()
+            labels = []
+            for target in (targets[0], targets[10]):
+                file = sidecar / (target["id"] + ".frame.png")
+                img = Image.new("L", tuple(target["size"]))
+                img.paste(255, (28, 28, 36, 36))
+                img.save(file)
+                labels.append(dict(id=target["id"], name="frame", sha=D.sha(file)))
+            D.write(
+                sidecar / "manifest.json",
+                dict(schema="A8-overlay-v1", inventory=D.digest(targets), origin="fixture", labels=labels),
+            )
+            # The HS fixture uses root itself as the HS folder.
+            ds.root = root / "hs_train"
+            ds.annotations = D.import_labels(sidecar / "manifest.json", targets, root)
+            extra = next(iter(torch.utils.data.DataLoader(ds, sampler=[indices[1]], num_workers=2)))
+            self.assertTrue(torch.equal(extra["a8_bg"][0], base["a8_bg"]))
+            self.assertTrue(torch.equal(extra["region_bits"][0], base["region_bits"]))
+            for j in (0, 10):
+                self.assertEqual(int(extra["a8_regions"][0, j, 384, 384]) & 16, 16)
+            ds.root = root
             key = f"frame.{w['targets'][0]:04d}"
             entry["entries"][key]["index"] += 1
             with self.assertRaisesRegex(ValueError, "frame binding"):
@@ -920,6 +945,19 @@ class Gates(unittest.TestCase):
                         before=[5, 0, 0], after=[n, 0, 5 - n], saturated=5 - n, nonzero=n, returned=0
                     )
                 item = dict(copy.deepcopy(natural), kind=kind, intervention=spec, response=1.0)
+                term, axis_name = worker.E.response_axis(spec)
+                saturated = name == "scale" and v > 5.7
+                item["direct"][term][axis_name] = 0.0 if saturated else 1.0
+                item["excitation"] = dict(
+                    term=term, row=axis_name, delta_norm=2.0, grad_norm=0.0 if saturated else 1.0
+                )
+                if kind == "guard" or name.startswith("sh"):
+                    norm = abs(v) * (len(C.ROWS[axis_name]) * 5) ** 0.5
+                    norm = norm / 0.28209479177387814 if kind == "guard" else norm
+                    item["excitation"]["delta_norm"] = norm
+                    item["response"] = norm / 2
+                if saturated:
+                    item["response"] = 0.0
                 item.pop("edge")
                 item.pop("shadow")
                 if kind == "guard":

@@ -30,18 +30,13 @@ from a8_data import require
 HERE = Path(__file__).resolve().parent
 
 
-def setup(a):
+def setup_local(a):
     import a6_runtime as rt
 
     repo = a.repo.resolve()
     require(D.read(repo / ".a6-isolated")["magic"] == "E6-2-A6-isolated-v1", "isolated copy required")
-    require(torch.cuda.is_available(), "A8 actual GPU required")
     sys.path.insert(0, str(repo))
     os.chdir(repo)
-    torch.cuda.set_device(int(os.getenv("LOCAL_RANK", "0")))
-    if a.mode in ("resources", "preflight", "short", "resume"):
-        dist.init_process_group("nccl")
-        require(S.world() == 8, "requires 8 ranks")
     require(D.sha(a.init) == M.A5_SHA, "expected original A5 60K")
     random.seed(777)
     np.random.seed(777)
@@ -66,6 +61,25 @@ def setup(a):
     ds = D.Dataset(cfg, a.manifest, listing)
     sampler = D.Sampler(m, ds.data_path)
     require(m["plan"] == D.audit_plan(sampler), "A8 schedule drift")
+    D.require_labels(m["windows32"])
+    require(
+        m["annotations"]
+        and m["annotation_source"]["origin"]
+        and m["annotation_source"]["sha"] == D.sha(root / "annotations" / "labels.json")
+        and m["inventory"]
+        == D.digest(D.read(root / "annotation_targets.json"))
+        == D.digest(D.inventory(ds, sampler)),
+        "training annotation inventory drift",
+    )
+    counts = D.Counter()
+    noise = C.policy(D.read(a.policy))["edge_noise"]
+    for w in m["windows32"]:
+        sample = ds[tuple(w["planned"])]
+        require(D.window(sample, w["source"], w["planned"]) == w, "annotation replay drift")
+        counts.update(D.edge_support(sample, noise))
+    D.check_core(counts)
+    if int(os.environ.get("RANK", "0")) == 0:
+        D.write(a.out / "annotation_support.json", dict(inventory=m["inventory"], noise=noise, core=counts))
     require(
         len(m["windows32"]) == len(D.fixed_windows(sampler)) == 32
         and [r["planned"] for r in m["extended46"]] == [list(item) for _, item in sampler.probes()],
@@ -99,8 +113,30 @@ def setup(a):
         policy=D.sha(a.policy),
         legacy_cfg=importlib.import_module("173_a6_60k").PINS["a6_run.yaml"],
     )
-    require(len({D.digest(i) for i in S.gather(ident)}) == 1, "rank identity divergence")
     return cfg, m, ds, ident
+
+
+def initialize(a, device):
+    cfg, m, ds, ident = S.collective(lambda: setup_local(a), device, "data audit")
+    require(len({D.digest(i) for i in S.gather(ident)}) == 1, "rank identity divergence")
+
+    def build(cfg):
+        doc = D.read(a.policy)
+        p = C.policy(doc)
+        R.limits(doc)
+        if a.mode == "parity":
+            require(
+                a.legacy_config and D.sha(a.legacy_config) == ident["legacy_cfg"],
+                "actual A6 run YAML required",
+            )
+            cfg = OmegaConf.load(a.legacy_config)
+            torch.backends.cuda.matmul.allow_tf32 = bool(cfg.training.use_tf32)
+            cfg.model.mvp_weights_path = ""
+        net = instantiate(cfg, a.repo, get_ema(a.init, 60000), a.mode == "parity")
+        return cfg, doc, p, net
+
+    cfg, doc, p, net = S.collective(lambda: build(cfg), device, "model initialization")
+    return cfg, m, ds, ident, doc, p, net
 
 
 def get_ema(path, step):
@@ -257,7 +293,7 @@ def survey(net, ds, windows, p, doc):
 
 
 def shadow(run, net, xy, k, vectors, probe=False):
-    replica = copy.copy(net)
+    replica = S.collective(lambda: copy.copy(net), next(net.parameters()).device, "shadow module")
 
     def render(other):
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=next(net.parameters()).is_cuda):
@@ -296,12 +332,17 @@ def search_mass(evaluate, drop, doc):
 
 
 def record_intervention(net, w, spec, kind):
-    row, vectors = C.gradients(net)
+    term, axis = E.response_axis(spec)
+    delta = net.intervention.delta
+    raw = delta.unflatten(-1, (16, 23))
+    require(fingerprint(raw) == spec["delta"], "applied perturbation drift")
+    indices = C.ROWS[axis]
+    if spec["name"] in ("scale", "offset"):
+        indices = [indices[spec["axis"]]]
+    used = raw.reshape(-1, 23).ne(0).any(0)
+    require(set(torch.where(used)[0].tolist()) <= set(indices), "wrong excitation row")
+    row, vectors = C.gradients(net, excitation=(term, axis, delta))
     del vectors
-    if kind in ("guard", "direction"):
-        # A restoring gradient has a positive dot product with the applied error.
-        derivative = torch.autograd.grad(net.terms[kind], net.head, retain_graph=True)[0]
-        row["response"] = float((derivative.float() * net.intervention.delta).sum())
     row.update(window=D.digest(w), kind=kind, model="A5", intervention=spec)
     row["binding"] = E.binding(row)
     return row
@@ -623,7 +664,7 @@ def consume(candidate, doc, ident, m):
 
 
 def monitor(net, xy, k, run, doc):
-    before = rng_state()
+    before = S.collective(rng_state, xy[0]["image"].device, "probe RNG")
     try:
 
         def measure():
@@ -650,7 +691,7 @@ def monitor(net, xy, k, run, doc):
         del vectors
         return row
     finally:
-        restore_rng(before)
+        S.collective(lambda: restore_rng(before), xy[0]["image"].device, "probe RNG rollback")
 
 
 def compare_restart(before, after, tolerance):
@@ -781,21 +822,31 @@ def train(a, cfg, m, ds, net, ident, doc):
         run.restore(a.checkpoint, authorize)
     stop = 200 if pre else 20000 if run.step >= 5000 else 5000
     rank = dist.get_rank()
-    sampler = D.Sampler(m, ds.data_path, rank, run.step, stop)
-    loader = torch.utils.data.DataLoader(
-        ds,
-        batch_sampler=sampler,
-        num_workers=cfg.training.num_workers,
-        prefetch_factor=2,
-        pin_memory=True,
-        generator=torch.Generator().manual_seed(777 + rank),
+
+    def loader_plan():
+        sampler = D.Sampler(m, ds.data_path, rank, run.step, stop)
+        loader = torch.utils.data.DataLoader(
+            ds,
+            batch_sampler=sampler,
+            num_workers=cfg.training.num_workers,
+            prefetch_factor=2,
+            pin_memory=True,
+            generator=torch.Generator().manual_seed(777 + rank),
+        )
+        planned = [r for r in sampler.iter_records() if r["rank"] == rank]
+        require(len(planned) == stop - run.step, "sampler length")
+        known = [json.loads(r) for r in (a.manifest.parent / "cpu1600.jsonl").read_text().splitlines()]
+        log = a.out / f"rank{rank}.jsonl"
+        probe_steps = {0, 99, 100, 199}
+        for source in D.RECIPE:
+            probe_steps.add(next(i // 8 for i, w in enumerate(known) if w["source"] == source))
+        require(len(known) == 1600, "incomplete CPU plan")
+        return loader, planned, known, log, probe_steps
+
+    loader, planned, known, log, probe_steps = S.collective(loader_plan, device, "loader plan")
+    require(
+        len(set(S.gather((run.step, stop, tuple(sorted(probe_steps)))))) == 1, "rank loader schedule mismatch"
     )
-    planned = (r for r in sampler.iter_records() if r["rank"] == rank)
-    known = [json.loads(r) for r in (a.manifest.parent / "cpu1600.jsonl").read_text().splitlines()]
-    log = a.out / f"rank{rank}.jsonl"
-    probe_steps = {0, 99, 100, 199}
-    for source in D.RECIPE:
-        probe_steps.add(next(i // 8 for i, w in enumerate(known) if w["source"] == source))
     iterator = S.collective(lambda: iter(loader), device, "loader start")
 
     def read_batch(record, step):
@@ -922,8 +973,6 @@ def physical(net, xy, w):
     """Intervene on realized physical variables and re-render. Never used as parameter gradients."""
     from types import SimpleNamespace
 
-    import a8_geometry as geometry
-
     inp, tgt = xy
     cams = net._gt_cameras(inp, tgt)
     captured = []
@@ -935,7 +984,7 @@ def physical(net, xy, w):
         field = M.predict(net, inp, tgt)
     h, width = tgt["image"].shape[-2:]
     raw = M.unfold(captured[0], h, width)
-    d, rays, x = M.decode(raw, cams, h, width)
+    d, _, x = M.decode(raw, cams, h, width)
     src = w["source"]
     o = cams.pred_i_c2w[0, :, :3, 3][:, None]
     c2w, intr = cams.pred_t_c2w, cams.pred_t_fxfycxcy
@@ -943,6 +992,75 @@ def physical(net, xy, w):
         k: getattr(field, k) for k in ("xyz", "scale", "rotation", "feature", "opacity", "opacity_precompute")
     }
     opacity = field.opacity_precompute[:, 0].sigmoid()
+
+    require(torch.allclose(field.xyz.reshape_as(x), x, rtol=2e-5, atol=2e-5), "physical decode drift")
+    xyz = field.xyz.reshape_as(x)
+    world = xyz.double() - o.double()
+    length = world.norm(dim=-1)
+    rot = cams.pred_i_c2w[0, :, :3, :3].double()
+    inv = rot.inverse().transpose(-1, -2)
+    focal = cams.pred_i_fxfycxcy[0, :, None, :2].double()
+
+    def project(v):
+        local = v @ inv
+        require((local[..., 2] > 0).all(), "invalid source projection")
+        return local[..., :2] * focal / local[..., 2:]
+
+    uv0 = project(world)
+
+    def evidence(name, amount, g, ok):
+        mask = ok.reshape_as(d)
+        require(mask.any(), "empty physical selection")
+        selected = {"xyz": g.xyz, "feature": g.feature, "opacity": g.opacity}
+        hashes = {k: fingerprint(t) for k, t in selected.items()}
+        logits = g.opacity.flatten() * 0.28209479177387814
+        require(
+            torch.allclose(
+                g.opacity_precompute,
+                logits.view(1, 1, -1, 1)
+                .reshape_as(g.opacity_precompute[:, :1])
+                .expand_as(g.opacity_precompute),
+                atol=1e-5,
+                rtol=0,
+            ),
+            "opacity branches differ",
+        )
+        effect = dict(
+            hashes=hashes, changed=0, units=[0.0, 0.0], error=0.0, sh1=float(g.feature[:, :, 1:].norm())
+        )
+        if name == "base":
+            return effect
+        if name == "sh0":
+            require(torch.equal(g.feature[:, :, 0], field.feature[:, :, 0]), "SH0 drift")
+            effect["changed"] = int(field.feature[:, :, 1:].ne(0).any((-1, -2)).sum())
+            return effect
+        unit = torch.ones_like(length)
+        if name == "opacity":
+            change = (g.opacity_precompute[:, 0].sigmoid() - opacity).reshape_as(d).double()
+            require((change[~mask] == 0).all(), "opacity outside mask")
+            collateral = 0.0
+        else:
+            realized = g.xyz.reshape_as(x)
+            require(torch.equal(realized[~mask], xyz[~mask]), "xyz outside mask")
+            moved = realized.double() - o.double()
+            radial = moved.norm(dim=-1) - length
+            uv = project(moved) - uv0
+            if name == "distance":
+                unit = tol.double()
+                change = radial
+                collateral = float(uv[mask].abs().max())
+            else:
+                axis = int(name[-1])
+                change = uv[..., axis]
+                collateral = max(float(uv[..., 1 - axis][mask].abs().max()), float(radial[mask].abs().max()))
+        values = change[mask] / unit[mask]
+        effect.update(
+            changed=int(values.ne(0).sum()),
+            units=[float(u) for u in torch.aminmax(values)],
+            tau_min=float(unit[mask].min()),
+            error=max(collateral, float((change[mask] - amount * unit[mask]).abs().max())),
+        )
+        return effect
 
     def measure(name, amount, ok, **kw):
         g = SimpleNamespace(**dict(base, **kw))
@@ -957,6 +1075,7 @@ def physical(net, xy, w):
         gt = tgt["depth"][0, 10:, 0]
         return dict(
             kind="physical",
+            effect=evidence(name, amount, g, ok),
             window=D.digest(w),
             name=name,
             requested=amount,
@@ -985,16 +1104,30 @@ def physical(net, xy, w):
         q = d + delta * tol
         ok = mask & (q > 0) & (q < 500)
         yield measure(
-            "distance", delta, ok, xyz=(o + rays * torch.where(ok, q, d)[..., None]).reshape_as(field.xyz)
+            "distance",
+            delta,
+            ok,
+            xyz=torch.where(
+                ok[..., None],
+                (xyz.double() + world / length[..., None] * (delta * tol.double())[..., None]).to(xyz),
+                xyz,
+            ).reshape_as(field.xyz),
         )
     for axis in (0, 1):
         for delta in C.PROBES["offset"]:
             offset = raw[..., 1:3].tanh()
             ok = mask & ((offset[..., axis] + delta).abs() < 1)
-            offset[..., axis] += ok * delta
-            uv = geometry.coordinates(h, width, d, 2).reshape(-1, 2) + offset
-            v = torch.stack([geometry.xyzray(uv[i], intr[0, i], c2w[0, i, :3, :3]) for i in range(10)])
-            yield measure("offset" + str(axis), delta, ok, xyz=(o + d[..., None] * v).reshape_as(field.xyz))
+            uv = uv0.clone()
+            uv[..., axis] += delta
+            local = torch.cat((uv / focal, torch.ones_like(uv[..., :1])), -1)
+            direction = torch.nn.functional.normalize(local @ rot.transpose(-1, -2), dim=-1)
+            shifted = (o.double() + length[..., None] * direction).to(xyz)
+            yield measure(
+                "offset" + str(axis),
+                delta,
+                ok,
+                xyz=torch.where(ok[..., None], shifted, xyz).reshape_as(field.xyz),
+            )
     for delta in C.PROBES["opacity"]:
         ok = (opacity + delta > 0) & mask.reshape_as(opacity)
         logit = torch.where(ok, (opacity + delta).logit(), field.opacity_precompute[:, 0])
@@ -1037,23 +1170,20 @@ def main():
         )
     a = parser.parse_args()
     rank = int(os.environ.get("RANK", "0"))
-    if rank == 0:
-        a.out.mkdir(parents=True, exist_ok=False)
     ident = {}
     try:
-        cfg, m, ds, ident = setup(a)
-        doc = D.read(a.policy)
-        p = C.policy(doc)
-        R.limits(doc)
-        if a.mode == "parity":
-            require(
-                a.legacy_config and D.sha(a.legacy_config) == ident["legacy_cfg"],
-                "actual A6 run YAML required",
-            )
-            cfg = OmegaConf.load(a.legacy_config)
-            torch.backends.cuda.matmul.allow_tf32 = bool(cfg.training.use_tf32)
-            cfg.model.mvp_weights_path = ""
-        net = instantiate(cfg, a.repo, get_ema(a.init, 60000), a.mode == "parity")
+        require(torch.cuda.is_available(), "A8 actual GPU required")
+        torch.cuda.set_device(int(os.getenv("LOCAL_RANK", "0")))
+        if a.mode in ("resources", "preflight", "short", "resume"):
+            dist.init_process_group("nccl")
+            require(S.world() == 8, "requires 8 ranks")
+        device = torch.device("cuda", torch.cuda.current_device())
+        S.collective(
+            lambda: a.out.mkdir(parents=True, exist_ok=False) if rank == 0 else None,
+            device,
+            "output directory",
+        )
+        cfg, m, ds, ident, doc, p, net = initialize(a, device)
         if a.mode == "parity":
             rows = [dict(window=D.digest(w), diff=parity(net, fixed(ds, w), doc)) for w in m["windows32"]]
             D.write(a.out / "parity.json", dict(status="parity", identity=ident, rows=rows))
@@ -1093,13 +1223,23 @@ def main():
                 lambda: (state(net, cfg, ident, True), fixed(ds, hs)), device, "resource window"
             )
             rows = R.probe(net, run, xy, hs, R.limits(doc), forward, shadow, rank)
-            if rank == 0:
-                D.write(a.out / "result.json", dict(status="resources", identity=ident, ranks=rows))
+            S.collective(
+                lambda: (
+                    D.write(a.out / "result.json", dict(status="resources", identity=ident, ranks=rows))
+                    if rank == 0
+                    else None
+                ),
+                device,
+                "resource report",
+            )
         elif a.mode == "physical":
             with (a.out / "physical.jsonl").open("x") as f:
                 for w in m["windows32"]:
                     for row in physical(net, fixed(ds, w), w):
                         print(json.dumps(row, allow_nan=False), file=f, flush=True)
+            E.physical(
+                map(json.loads, (a.out / "physical.jsonl").read_text().splitlines()), m["windows32"], doc
+            )
             D.write(
                 a.out / "result.json",
                 dict(status="physical", identity=ident, log=D.sha(a.out / "physical.jsonl")),

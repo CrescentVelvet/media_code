@@ -44,7 +44,7 @@ def tiles(meta, h, w, cap):
                 active = (ar < length[:, None])[:, None] & (sigma >= 0) & (raw >= 1 / 255)
                 active &= ((x < w) & (y < h))[..., None]
                 a = raw.clamp_max(0.999).masked_fill(~active, 0.0)
-                ww = L.weights(a)
+                ww, prefix = L.weights(a, return_prefix=True)
                 block, p, k = torch.where(ww > 0)
                 if len(k):
                     loc = (block, p, k)
@@ -52,6 +52,7 @@ def tiles(meta, h, w, cap):
                         pixel=(y * w + x)[block, p],
                         id=gid[block, k],
                         weight=ww[loc],
+                        trans_alpha=1 - prefix[loc],
                         a=a[loc],
                         raw=raw[loc],
                         shape=a.shape,
@@ -141,9 +142,24 @@ def cross_layer(t, source, p, eligible):
         pix = path[..., 1] * t.d.shape[1] + path[..., 0]
         ok &= valid[pix].all(1)
         # A hole, an exclusion, or a gap in witness coverage alone proves nothing.
-        jump |= (
-            (depth[pix[:, :-1]] - depth[pix[:, 1:]]) > torch.maximum(tol[pix[:, :-1]], tol[pix[:, 1:]])
-        ).any(1)
+        u, v = pix[:, :-1], pix[:, 1:]
+        breaks = depth[u] - depth[v] > torch.maximum(tol[u], tol[v])
+        # A steep, continuous surface can exceed tau every pixel. Only
+        # discount a break when BOTH local GT planes predict the opposite ray.
+        pairs = torch.where(breaks & t.plane.flatten()[u] & t.plane.flatten()[v])
+        if len(pairs[0]):
+            left, right = u[pairs], v[pairs]
+
+            def predicts(i, j):
+                normal = t.n.reshape(-1, 3)[i]
+                ray = t.v.reshape(-1, 3)[j]
+                pred = geo.intersection(normal, t.y.reshape(-1, 3)[i], t.o, ray)
+                return (
+                    ((normal * ray).sum(-1).abs() >= t.eps) & (pred > 0) & ((pred - depth[j]).abs() <= tol[j])
+                )
+
+            breaks[pairs] &= ~(predicts(left, right) & predicts(right, left))
+        jump |= breaks.any(1)
     cross[ids] = ok & jump
     return cross
 
@@ -232,9 +248,13 @@ MAPS = (
 @torch.no_grad()
 def reduce_view(t, assignment, x, meta, opts):
     m = {k: torch.zeros_like(t.d).flatten() for k in MAPS}
+    trans_alpha = torch.zeros_like(m["A"])
     crossing = torch.zeros(len(x), dtype=torch.bool, device=x.device)
     for tile in tiles(meta, *t.d.shape, opts["tile_entries"]):
         p, i, w = tile.pixel, tile.id, tile.weight
+        # Last accepted prefix per pixel, excluding the native early-stop sample.
+        # Each pixel's complete chain belongs to a single tile block.
+        trans_alpha.scatter_reduce_(0, p, tile.trans_alpha, reduce="amax")
         c = contributions(t, assignment, tile, x)
         delta = c.center - t.d.flatten()[p]
         # Include every rendered point, even when it fails source certification.
@@ -269,7 +289,10 @@ def reduce_view(t, assignment, x, meta, opts):
             dst.index_add_(0, p, w * src)
     for name in ("ED", "ctr", "oracle", "alternate"):
         m[name] /= m["m"].clamp_min(1e-8)
-    m["raw"] /= m["A"].clamp_min(1e-6)
+    # Native ED divides by 1 - T. Keep sum(w) independent for training and audit.
+    m["trans_alpha"] = trans_alpha
+    m["numerator"] = m["raw"]
+    m["raw"] = m["numerator"] / trans_alpha.clamp_min(1e-6)
     m["ray"] /= m["A"].clamp_min(opts["floor"])
     return {k: v.view_as(t.d) for k, v in m.items()}, crossing
 
@@ -544,8 +567,25 @@ def diagnostics(t, m, m0, region, opts):
 
 
 def check_replay(m, ed, A, opts):
-    if not torch.allclose(m["A"], A.detach(), rtol=0, atol=opts["atol"]) or not torch.allclose(
-        m["raw"], ed.detach(), rtol=opts["atol"], atol=opts["atol"]
+    a, e = A.detach(), ed.detach()
+    tol = opts["atol"]
+    t = m["trans_alpha"]
+    num = m["numerator"]
+    # Preserve ED tolerance at every pixel. Scale the numerator's absolute
+    # allowance by its own denominator, so low-alpha errors cannot hide.
+    den = a.clamp_min(1e-6)
+    # CUDA __expf and a separately computed prefix may round T to
+    # adjacent FP32 values. Charge only the observed denominator error
+    # (at most one ULP near T=1), never a blanket increase in ED tolerance.
+    diff = (t - a).abs()
+    low = (torch.maximum(t, a) <= 0.05) & (diff <= torch.finfo(torch.float32).eps / 2)
+    rounding = torch.where(low, e.abs() * diff / t.clamp_min(1e-6), 0.0)
+    if not (
+        torch.allclose(m["A"], a, rtol=0, atol=tol)
+        and torch.allclose(t, a, rtol=0, atol=tol)
+        and torch.allclose(m["raw"], num / t.clamp_min(1e-6), rtol=tol, atol=tol)
+        and torch.allclose(num / den, e, rtol=tol, atol=tol)
+        and ((m["raw"] - e).abs() <= tol * (1 + e.abs()) + rounding).all()
     ):
         raise ValueError("tile replay differs from native alpha or ED")
 

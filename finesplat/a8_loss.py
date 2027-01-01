@@ -18,9 +18,10 @@ def mean(x, mask):
     return x.masked_fill(~mask, 0).sum() / mask.sum().clamp_min(1)
 
 
-def weights(a):
+def weights(a, *, return_prefix=False):
     t = (1 - a).cumprod(-1)
-    return a * torch.cat([torch.ones_like(t[..., :1]), t[..., :-1]], -1) * (t > 1e-4)
+    result = a * torch.cat([torch.ones_like(t[..., :1]), t[..., :-1]], -1) * (t > 1e-4)
+    return (result, t) if return_prefix else result
 
 
 def protect(A, m, A0, m0, da, dm):

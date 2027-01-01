@@ -175,7 +175,7 @@ class State:
         )
 
     def save(self, path):
-        payload = self.state()
+        payload = collective(self.state, next(iter(self.params.values())).device, "checkpoint capture")
         device = next(iter(self.params.values())).device
         proof = gather(collective(lambda: fingerprint(payload), device, "state digest"))
         rng = gather(collective(rng_state, device, "RNG capture"))
@@ -267,6 +267,9 @@ class State:
     def restore(self, path, authorize=None):
         device = next(iter(self.params.values())).device
         ck = collective(lambda: self.checked(path), device, "checkpoint validation")
+        # Include every rank's RNG vector before authorization can add a 5K extension.
+        proof = collective(lambda: fingerprint(ck), device, "checkpoint digest")
+        require(len(set(gather(proof))) == 1, "rank restore mismatch before install")
         if authorize is not None:
             collective(lambda: authorize(ck), device, "checkpoint milestone")
         before, initial = collective(
@@ -275,15 +278,22 @@ class State:
 
         def install():
             self.install(ck)
-            restore_rng(ck["rng"][dist.get_rank() if dist.is_initialized() else 0])
+            expected = ck["rng"][dist.get_rank() if dist.is_initialized() else 0]
+            restore_rng(expected)
+            require(fingerprint(rng_state()) == fingerprint(expected), "installed RNG mismatch")
 
         try:
             collective(install, device, "checkpoint installation")
             proof = collective(lambda: fingerprint(self.state()), device, "restored digest")
             require(len(set(gather(proof))) == 1, "rank restore mismatch")
         except Exception:
-            self.install(before)
-            restore_rng(initial)
+
+            def rollback():
+                self.install(before)
+                restore_rng(initial)
+                require(fingerprint(rng_state()) == fingerprint(initial), "failed RNG rollback")
+
+            collective(rollback, device, "restore rollback")
             raise
 
     def checked(self, path):
@@ -328,11 +338,15 @@ def load(path):
 def shadow(run, net, render, full, *, probe=False):
     """Clone AdamW and its moments for each counterfactual. Never install full gradients."""
     params = list(run.params.values())
-    signal = net.terms["surface"] * C.weights(net.options, net._a6_step)["surface"]
-    total = net.terms
-    w = C.weights(net.options, net._a6_step)
-    joint = sum(total[t] * w[t] for t in w)
-    initial = rng_state()
+    device = params[0].device
+
+    def objectives():
+        w = C.weights(net.options, net._a6_step)
+        signal = net.terms["surface"] * w["surface"]
+        joint = sum(net.terms[t] * w[t] for t in w)
+        return (("surface", signal), ("joint", joint), ("without", joint - signal)), rng_state()
+
+    tasks, initial = collective(objectives, device, "shadow terms")
     output = {}
 
     def trial(gs):
@@ -362,8 +376,8 @@ def shadow(run, net, render, full, *, probe=False):
         )
 
     try:
-        for name, obj in (("surface", signal), ("joint", joint), ("without", joint - signal)):
-            restore_rng(initial)
+        for name, obj in tasks:
+            collective(lambda: restore_rng(initial), device, "shadow RNG")
             grad = collective(
                 lambda obj=obj: torch.autograd.grad(obj, params, allow_unused=True, retain_graph=True),
                 params[0].device,
@@ -372,5 +386,5 @@ def shadow(run, net, render, full, *, probe=False):
             gs = reduce_grads(params, grad)
             output[name] = collective(lambda gs=gs: trial(gs), params[0].device, "shadow render")
     finally:
-        restore_rng(initial)
+        collective(lambda: restore_rng(initial), device, "shadow RNG rollback")
     return output

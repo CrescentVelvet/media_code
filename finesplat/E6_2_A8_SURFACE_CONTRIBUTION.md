@@ -1,6 +1,6 @@
 # E6-2-A8 · 真实表面可见贡献与跨视角联合精修
 
-**2027-01-01 · 第四轮方案保持不变，[第一轮](#a8-fix1)和[第二轮代码修复](#a8-fix2)已回填，本地 59 项通过，交独立复审。** [新增 2 项 P0、4 项 P1 及掩码隔离验收](#a8-review4)，保留第二、三轮清单。[本地实现和验证范围](#a8-code)已记录。真实 HS 训练标签、独立清单、GPU 对拍与标定待验，未启动训练。按[七源配方](#a8-data)从 A5 60K EMA 独立起步，Hypersim 20%、DL3DV 30%、WildRGB-D 5% 覆盖全部 46 类。保持网络和部署流程，单组 20K 余弦周期，2K 查趋势，5K 停下评测。文中 A6 数字均指原 5K 曲线，A6 独立 60K 曲线与 A7 各自推进。
+**2027-01-01 · 第四轮方案保持不变，[第一轮](#a8-fix1)、[第二轮](#a8-fix2)与[第三轮代码修复](#a8-fix3)已回填。CPU 73 项、本机 3090 原生 CUDA 5 项通过，交独立复审。** [新增 2 项 P0、4 项 P1 及掩码隔离验收](#a8-review4)，保留第二、三轮清单。[本地实现和验证范围](#a8-code)已记录。真实训练标注、独立清单、H100 同权对拍与标定待验，未启动训练。按[七源配方](#a8-data)从 A5 60K EMA 独立起步，Hypersim 20%、DL3DV 30%、WildRGB-D 5% 覆盖全部 46 类。保持网络和部署流程，单组 20K 余弦周期，2K 查趋势，5K 停下评测。文中 A6 数字均指原 5K 曲线，A6 独立 60K 曲线与 A7 各自推进。
 
 [四项损失](#a8-loss) · [同层 ED 与局部 Chamfer](#a8-ed) · [标定](#a8-calib) · [T1–T43](#a8-tests) · [验收](#a8-gates) · [首轮证据](#a8-evidence) · [第二轮 PLY](#a8-ply) · [第三轮实测与反例](#a8-evidence3) · [第四轮 HS 复算与反例](#a8-evidence4) · [代码、回归与未验项](#a8-code)
 
@@ -1040,7 +1040,7 @@ bash -n ../dubai_h100/37_e6_2_a8.sh
 
 [37 入口](../dubai_h100/37_e6_2_a8.sh) 一次只执行一个阶段，不含提交作业命令。每次新建独立绝对目录 A8_OUT，从 A8_UPSTREAM 复制隔离仓并校验 VGG。固定版本的工作脚本由快照运行，A8_INIT 由外部指定原 A5 完整文件。参考[独立 YAML](configs/stage1/exp768_p8_gpp16_e6_2_a8.yaml) 和[未填值的策略模板](configs/stage1/a8_review_policy.example.json)。空模板会失败，不可拿历史系数补空。
 
-1. `data --parent "$A7_MANIFEST" --hs-raw "$HS_RAW"` 生成独立数据目录。先核对清单、60 张叠图和逐源排除记录。此后 A8_MANIFEST 指向该目录的 manifest.json，A8_POLICY 指向预登记文件。预先登记每组试算预算、容差、实际干预幅度、恢复噪声上限与 A6 两个真实对照权重摘要。试算值或内部比例变化必须重跑相应阶段。
+1. 先按 [§15.2](#a8-fix3) 导出固定目标并打包独立标注。`data --parent "$A7_MANIFEST" --hs-raw "$HS_RAW" --labels "$A8_LABEL_DIR/labels.json"` 生成独立数据目录。先核对清单、60 张叠图和逐源排除记录。此后 A8_MANIFEST 指向该目录的 manifest.json，A8_POLICY 指向预登记文件。预先登记每组试算预算、容差、实际干预幅度、恢复噪声上限与 A6 两个真实对照权重摘要。试算值或内部比例变化必须重跑相应阶段。
 2. `parity --legacy-config "$A6_RUN_YAML"` 绑定 173 已核定的原 5K 运行配置。另用 `physical` 输出独立的 B 物理检查。两者不更新模型。data 审核记录以 parity.json 为证据，B_physical 指向物理检查的 result.json，另附 T20、T43 和墙地两类人工核验。
 3. `calibrate --parity "$PARITY" --review "$DATA_REVIEW" --a6-2k "$A6_2K" --a6-5k "$A6_5K"` 生成逐窗日志、来源分布、均值向量统计与候选。B 参数从真实原始行施加固定偏移。共享 opacity 在固定点集重渲染搜索 A 和 m 各三档，按实际达到值记账。需另查干预索引、方向一致性、参数与物理量雅可比、分源尾部和否决率。失败记录不可训练。
 4. 实机证据逐条复审后，`preflight --candidate "$CANDIDATE" --review "$CAL_REVIEW"` 才允许独立 200 步。核对七源 320 / 320 / 160 / 80 / 80 / 160 / 480 窗、等效 1K 和 3K 旁路。另建目录，加 `--checkpoint "$PF100" --preflight "$PF_RESULT"` 复查 100→200 的真实续接及逐项噪声，复审权重、优化器、EMA、调度器和 RNG。
@@ -1140,3 +1140,59 @@ bash -n ../dubai_h100/37_e6_2_a8.sh
 ```
 
 联合回归 59/59 通过，复跑 51.181 秒，退出码 0。编译、指定静态规则、JSON 和 Shell 检查均退出 0。实机资源、CUDA 光栅、NCCL、真实标签和标定仍待复审后验证。
+
+<a id="a8-fix3"></a>
+## 15. 第三轮代码审查修复与本地 CUDA 复验（2027-01-01）
+
+审查基线为 `2e4bffd6`。以下编号沿用代码审查，独立于方案审查。保留第四轮方案和 §13、§14 的原始记录。七源比例、Wild 46 类、A5 60K EMA、10+5、四项损失、网络与部署路径、单组 20K 和 5K 停评均未改。**交独立代码复审。缺少真实训练标注及 H100 实测，未获 GPU 预检放行。**
+
+### 15.1 逐项回归证据
+
+[177d CPU 和 Gloo](177d_check_a8_review.py) 与 [177e 原生 CUDA](177e_check_a8_cuda.py) 中的方法名省略 test_。表中修复后测试均退出 0。真实设备只测了本机 RTX 3090，H100 仅只读核对文件。
+
+| 项目 | 修复前复现 | 本轮修复、复跑结果和未验范围 |
+|---|---|---|
+| P0-G 解释器 | H100 环境中 torchrun 的 shebang 指向已不存在的旧账号解释器。入口依赖 PATH | [37](../dubai_h100/37_e6_2_a8.sh) 统一使用 _env.sh 的绝对 E6_2_PY，八卡用 `-m torch.distributed.run`。launcher 将失效 python、torchrun 放在 PATH 前端，实际执行 data、eval、tile、resources 的包装脚本，替身记录到补丁和 worker 三次均使用指定解释器。未启动 H100 进程。 |
+| P0-H 原生半径与溢出 | H100 torch 2.8.0+cu126、gsplat 1.4.0 提供单半径。中心 (8,8)、(20,20)，半径 4、12 原报 unexpected gsplat radii。本机 1.5.3 用双轴 | [precheck](a8_resources.py) 兼容密集与 packed 单半径及双轴布局。scalar_radius、int32、原 native_bins 核实相交数 5、限额 4 拒绝，投影异常与越界在分配前阻断。3090 已查真实相交表，H100 1.4.0 CUDA 仍待测。 |
+| P0-I 训练标注 | 只读核对 A7 默认 44,350 场景清单。32 个固定场景的 480 个目标及其全部 11,707 帧均未声明镜框、指缝、反光、材质排除、RGB 排除五类路径。480 张 RGB 尺寸与元数据一致。未据此推断旧手部标注缺失 | [175](175_prepare_a8_data.py)、[175b](175b_pack_a8_labels.py)、[数据加载](a8_data.py)、[模型](a8_model.py)、[标定](a8_calibration.py) 和 [176](176_train_a8.py) 接入独立覆盖层。missing_480、packed_annotations、overlay、core_support 以及原 T20/T43 双 worker 用例验证资格与隔离。合成标注通过，真实标注待制作、抽验和验收。 |
+| P0-J 平面分解 | 3090 上 Z=2，64² 焦距 60、768² 焦距 700 和 500 三组有效平面触发 FP32 eigh 不收敛。焦距 700 的 (y=132,x=325) 对应分块内索引 3397，协方差特征值约 1.31e−14、4.08163e−4、4.08166e−4 | [fit](a8_geometry.py) 只对有限 FP32 样本的 LinAlgError 从原点集用 FP64 重算中心和协方差，重复失败或非有限继续报错。原特征值、残差、保护带判据不变。fit_retry、planes 校验法向、失败传播及实际内区 3,600、583,696、583,696 像素。真实场景耗时未测。 |
+| P0-C 两类 B 表 | 614 条普通 B 分组梯度全零、216 条方向响应改成 1e12、方向直接梯度为零却报正响应、523 条物理记录复制各窗基线并重签均能通过 | [证据](a8_evidence.py) 与 [记录](176_train_a8.py) 从同一次反传记录实际激发行、扰动和梯度范数、有符号点积，核验柯西界、来源与轴、截断零导数、SH 和 logit 扰动范数。物理表从实际字段复算距离、源相机像素移动、旁轴漂移、opacity 和 SH1 清零，核对变量摘要、变动数、方向与端点。candidate 通过真实 consume 拒绝上述重签，T15 验前向与参数响应。physical 用合成解码结果实际渲染 19 行、380 次 CUDA 调用，最大端点误差 4.35e−7 以内。完整 32 窗及人工原始证据仍待验。 |
+| P1-L 陡斜面误报 | Z−4X=2，焦距 700，另一视角缺第 31–32 列。18 个可靠平面点仅 11 个有见证。A=0.961428523 不变，leak 从 0 到 0.01158844，误报警 1 | [cross_layer](a8_stream.py) 沿 GT 路径要求两侧局部平面互相预测对方射线，双向成立才排除伪台阶。slope_hole 的泄漏和报警均为 0，原 connected 的真台阶泄漏约 0.011585、报警 1。未扩大同层资格。 |
+| P1-M 低 alpha 对拍 | 3090，种子 341，64²、2,048 点、log-scale −4.5。原 66 像素超差，均在 A≤0.05，最大 ED 差 2.38419e−5。像素 3753 的 A 为 0.0039895773 和 0.0039896020，ED 为 3.78864336 和 3.78861952 | [权重](a8_loss.py) 和 [check_replay](a8_stream.py) 保留训练 sum(w)，旁路重建原生 1−T 及加权分子。ed_roundoff、replay 对每个像素以原容差核对两种 alpha、归一化分子和 ED 自洽性。低支持区仍有 7 个原始 ED 差超过名义容差，逐像素确认是 T 相差一个 FP32 间隔。超出一格、分子污染、高覆盖异常及错误 ED 均拒绝，详见下文。 |
+| P1-N 八卡资源 | 九档全给 rank 0，快照 1 字节却含 2 字节动量，分档峰值 10¹⁰ 却报总峰值 1 均可通过，原快照未覆盖提交期 | [probe、verify](a8_resources.py) 核对 i%8 归属、分项和总峰值、各卡快照分解、梯度与副本提交。压力使用联合损失反传。snapshot_lifetime、pressure_pipeline、candidate、disposable_snapshot 检查独立 AdamW、调度器、EMA、状态指纹与逐项异常。3090 只测提交期，八卡峰值、吞吐和真实压力未知。 |
+| P1-O 断点混装 | 两份合法 2K 断点仅 RNG 集合不同，可混出 1234、1335 | [State.restore](a8_state.py) 安装前跨卡比较包含全部 RNG 的断点摘要，安装后逐卡读回并复核，失败回滚。mixed_rng 用双进程 Gloo 和两个真实临时文件拒绝混装，注入单卡安装后 RNG 错误，两卡原状态及 RNG 指纹均不变。同一份内容恢复到 2K，种子 1234、1235。原迟发安装失败用例也保留。 |
+| P1-P 分布式启动 | 审计、加载 EMA、实例化或创建 loader 时单卡异常可令其他卡进入下一次集合通信 | [initialize、train](176_train_a8.py) 在进程组建立后分段汇合本地错误，核对采样日程，副本目标和 RNG 准备也同步。startup 双进程逐项注入单卡审计、EMA、模型、采样器、DataLoader、CPU 计划读入错误，两端均退出该阶段并成功再次同步。进程被杀、NCCL 损坏、设备初始化失败不在进程内恢复承诺内。 |
+
+**数值与资源边界**
+
+- `replay` 保留独立的权重和、累计透射率及未归一化距离和 U。先以预登记容差检查 U / max(A_native, 1e−6) 与原生 ED，另外核对从 U 和 A_replay 自行计算的 ED。只在两种 A 均 ≤0.05 且实测差不超过 2⁻²⁴ 时，独立 ED 的误差界增加 |ED_native| × |A_replay − A_native| / max(A_replay, 1e−6)。该项仅解释已测分母舍入。其余像素沿用原界，未跳过低 alpha。−4.5 和单轴 −1.2 两档分别测得相交数 1,832 / 5,364，最长链 176 / 429。原生 oracle 比对 2 个机位、8 个块、48 项贡献，冲突否决 1、保留 1，full=0.007434603，allow=used=0.007013721。
+- `int32` 的 768² 合成压力用 1,474,560 点、焦距 700、半径 ceil(3 × 700 × exp(−1.2) / Z)。Z=1、1.5、2、3 时半径 633、422、317、211，计数 3,211,264,000 / 2,208,790,440 / 1,506,019,840 / 806,404,000。仅 12 字节键与 ID 约 35.89 / 24.69 / 16.83 / 9.01 GiB。前两档超过有符号 32 位，必须拒绝。后两档仍受预登记资源上限约束。这里是合成计数，未实际分配这些表。
+- `disposable_snapshot` 使用 A8 配置与同级 2Xplat，跳过 VGG 权重读取，未载入 A5，未运行学生前向。保持原实例不变，用独立快照作临时工作副本，合成第 100 步动量和梯度，执行副本的第 101 步并丢弃。162 个参数张量，快照 3,833,127,560 字节。3090 单进程该阶段观测峰值 allocated 10,815,017,984、reserved 10,838,081,536 字节。不能据此推断带冻结参考、激活、分组梯度和光栅排序工作区的八卡需求。
+
+### 15.2 独立训练标注和后续入口
+
+原 A7 清单 SHA256 为 `2b9d051bba8746866dbb06d547d03360d126a672936a28ddc05dd4cba81e1c89`。仅复用经校验的训练划分。以下是复审后的操作顺序，本轮未生成真实 A8 数据清单。沿用 §12.4 的独立目录、模型来源、VGG 和审批要求。
+
+1. 运行 `A8_OUT="$A8_TARGET_RUN" bash dubai_h100/37_e6_2_a8.sh data --parent "$A7_MANIFEST" --targets-only`，只导出 32 窗的 `data/annotation_targets.json` 等准备文件，无可放行的 manifest。每个 id 绑定来源、训练场景、相机 JSON、帧号、帧内容、原图文件及 SHA256、原始宽高，清单顺序另绑定 C/N。
+2. 依据原图独立标注。新建仅含 `<id>.<name>.png` 的目录，使用原尺寸 8 位灰度 PNG，像素只能取 0 和 255。name 可为 hand、frame、gap、reflect、material、rgb。后两项分别标材质与 RGB 排除区。禁止借用验证标签、从模型预测代填或用整图占位。`"$E6_2_PY" finesplat/175b_pack_a8_labels.py --targets "$A8_TARGET_RUN/data/annotation_targets.json" --folder "$A8_LABEL_DIR" --origin "$LABEL_VERSION"` 生成 labels.json，记录来源版本、清单摘要、逐帧掩码摘要。打包仅检查绑定和格式，语义、遮挡及漏标须人工抽查。
+3. 使用另一个空目录 `A8_OUT="$A8_DATA_RUN" bash dubai_h100/37_e6_2_a8.sh data --parent "$A7_MANIFEST" --hs-raw "$HS_RAW" --labels "$A8_LABEL_DIR/labels.json"`。同一取窗重算清单，将独立掩码复制到 `data/annotations`。训练读取时再次核对原图、相机和掩码，按最近邻及同一中心裁切对齐。新增手标只并入诊断，不加入原 region_bits、UE 不透明资格或背景增强。HS 原训练语义、60 张叠图和逐场景 loader 记录仍需验收。
+4. 缺声明、声明但空、存在像素分别记录。固定窗 C/N 四类缺有效像素即不发布正式清单。176 加载权重前用预登记噪声阈值及同一 GT Sobel 核复核 2×3×4 项支持，写 `annotation_support.json`。仍须经过遮挡、梯度及两阶 SH 响应实测。独立复审和真实数据审核后才可另行申请 H100 parity、tile、physical、resources、全量标定和 200 步及 100→200 跨目录恢复验证。旧清单、标定、资源文件和审批不可混用。
+
+### 15.3 可复跑命令与结果
+
+WSL finesplat 环境，沿用本机已安装的隔离依赖。原 27+18+14 项全部保留，增加 14 项 CPU 和 5 项原生 CUDA。修复前 177d 的 Platform 有 3 失败、3 错误，Records 有 12 个失败断言、2 错误，Overlay 两批分别缺少 2 个接口或模块。177e 初始三项中 oracle 通过，三组平面和随机场景共 4 个错误。上述负测均退出 1，含缺少新接口的测试。
+
+```bash
+cd finesplat
+export OMP_NUM_THREADS=2 PYTHONDONTWRITEBYTECODE=1
+CUDA_VISIBLE_DEVICES="" python -m unittest -v 177_check_a8 177b_check_a8_review 177c_check_a8_review 177d_check_a8_review
+python -m py_compile a8_*.py 17[5-8]*a8*.py
+ruff check --no-cache --select E9,F,B023,PLE a8_*.py 17[5-8]*a8*.py
+python -m json.tool configs/stage1/a8_review_policy.example.json >/dev/null
+bash -n ../dubai_h100/37_e6_2_a8.sh
+# 本机 WSL 复用已编译的真实扩展，避免 JIT 重建。另需同级 2Xplat。
+PYTHONPATH="../../2Xplat:$HOME/.cache/torch_extensions/py311_cu128/gsplat_cuda:$PYTHONPATH" \
+python -c 'import gsplat,gsplat_cuda,unittest; gsplat.csrc=gsplat_cuda; unittest.main(module=__import__("177e_check_a8_cuda"),verbosity=2)'
+```
+
+CPU 73/73，67.905 秒。3090、PyTorch 2.8.0+cu128、gsplat 1.5.3 原生 CUDA 5/5，21.159 秒。两套及编译、Ruff 指定规则、JSON、Shell 语法均退出 0。复跑日志在本机 WSL `/tmp/a8_r3_cpu.log`、`/tmp/a8_r3_cuda.log`，临时文件不入库。未发起训练、未提交队列、未确定四项系数。

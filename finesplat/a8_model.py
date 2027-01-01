@@ -8,7 +8,7 @@ import torch
 import a8_geometry as geo
 import a8_loss as L
 import a8_stream as stream
-from a8_data import SOURCE_NAMES, legacy_bg, require
+from a8_data import SOURCE_NAMES, legacy_bg, require, hand
 
 base = importlib.import_module("156_register_a6_model")
 A5_SHA = "f7798377b23063b59f8b758edc30731080582ca37a8982479b8d8ab176606f48"
@@ -199,7 +199,7 @@ def make(repo):
             for j in range(15):
                 ext = self.extra[j]
                 fine = {
-                    "hand": (bits[j] & 4) != 0,
+                    "hand": hand(bits[j], ext),
                     "frame": (ext & 16) != 0,
                     "gap": (ext & 32) != 0,
                     "reflect": (ext & 64) != 0,
@@ -232,7 +232,7 @@ def make(repo):
                 t.audit_regions = dict(
                     material=material,
                     excluded=~t.ok,
-                    hand=(bits[j] & 4) != 0,
+                    hand=hand(bits[j], ext),
                     thin_frame=(ext & 16) != 0,
                     finger_gap=(ext & 32) != 0,
                     reflection=(ext & 64) != 0,

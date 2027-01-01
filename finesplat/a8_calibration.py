@@ -8,7 +8,7 @@ import torch
 
 import a8_loss as L
 from a7_state import fingerprint, tensors_finite
-from a8_data import RECIPE, digest, require
+from a8_data import RECIPE, digest, require, hand
 
 ROWS = dict(
     depth=[0],
@@ -167,7 +167,7 @@ def decoder_activity(net, active):
         all=torch.ones_like(bits, dtype=torch.bool),
         wall=(ext & 1) != 0,
         floor=(ext & 2) != 0,
-        hand=(bits & 4) != 0,
+        hand=hand(bits, ext),
         frame=(ext & 16) != 0,
         gap=(ext & 32) != 0,
         reflection=(ext & 64) != 0,
@@ -273,15 +273,31 @@ def weights(p, k):
     )
 
 
-def gradients(net, k=3000, edge=False):
+def gradients(net, k=3000, edge=False, excitation=None):
     from a8_model import unfold
 
     params = {n: t for n, t in net.named_parameters() if t.requires_grad}
     p = net.options
     vectors, direct = {}, {}
+    response = {}
     active = {}
     for key, term in dict(net.terms, **net.opacity_paths).items():
         vectors[key], direct[key], raw_grad = vector(term, params, net.head)
+        if excitation is not None and key == excitation[0]:
+            # Use the same backward as the direct row and group norms.
+            _, axis, delta = excitation
+            require(raw_grad is not None and raw_grad.shape == delta.shape, "missing excitation derivative")
+            derivative = raw_grad.float()
+            response = dict(
+                response=float((derivative * delta).sum()),
+                excitation=dict(
+                    term=key,
+                    row=axis,
+                    delta_norm=float(delta.norm(dtype=torch.float64)),
+                    grad_norm=float(derivative.masked_fill(delta == 0, 0).norm()),
+                ),
+            )
+            del derivative
         if key in ("surface", "ray", "source", "edge"):
             h, w = net.extra.shape[-2:]
             cells = unfold(raw_grad if raw_grad is not None else torch.zeros_like(net.head), h, w)
@@ -292,7 +308,9 @@ def gradients(net, k=3000, edge=False):
     bits = net._a6_region_bits[0]
     net.log["thin"] = {
         g: {
-            name: int(((a[idx] & flag) != 0).sum())
+            name: int(hand(bits[idx], net.extra[idx]).sum())
+            if name == "hand"
+            else int(((a[idx] & flag) != 0).sum())
             for name, a, flag in (
                 ("hand", bits, 4),
                 ("frame", net.extra, 16),
@@ -335,6 +353,8 @@ def gradients(net, k=3000, edge=False):
         edge=edge_report(net, edge),
         order=digest([(n, list(v.shape)) for n, v in params.items()]),
     )
+    require(excitation is None or response, "missing excitation loss")
+    stats.update(response)
     return stats, vectors
 
 

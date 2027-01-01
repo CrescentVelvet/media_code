@@ -144,7 +144,12 @@ class Geometry(unittest.TestCase):
             t = next(S.tiles(m, 1, 1, 1024))
             w = torch.zeros(2)
             w[t.id] = t.weight
-            return dict(A=w.sum().view(1, 1), raw=(w * 2).sum().div(w.sum()).view(1, 1)), w
+            return dict(
+                A=w.sum().view(1, 1),
+                trans_alpha=t.trans_alpha.max().view(1, 1),
+                numerator=(w * 2).sum().view(1, 1),
+                raw=(w * 2).sum().div(w.sum()).view(1, 1),
+            ), w
 
         a, x = pixel(meta([0, 1]))
         b, y = pixel(meta([1, 0]))
@@ -166,6 +171,18 @@ class Geometry(unittest.TestCase):
             self.assertRaises(AssertionError),
         ):
             P.oracle("cpu", T.options(), 1e-5, False)
+
+
+def effect(name, amount):
+    key = {"base": None, "sh0": "feature", "opacity": "opacity"}.get(name, "xyz")
+    return dict(
+        hashes={k: D.digest((k, name, amount) if k == key else k) for k in ("xyz", "feature", "opacity")},
+        changed=0 if name == "base" else 1474560,
+        units=[amount, amount],
+        error=0.0,
+        tau_min=1.0,
+        sh1=0.0 if name == "sh0" else 1.0,
+    )
 
 
 def fixture():
@@ -474,6 +491,7 @@ class Calibration(unittest.TestCase):
                             window=D.digest(w),
                             name=name,
                             requested=v,
+                            effect=effect(name, v),
                             n=10 * 384**2,
                             unreachable=0,
                             index=D.digest("base" if name == "sh0" else name),
@@ -601,7 +619,8 @@ class Calibration(unittest.TestCase):
                     host=100,
                     unchanged=True,
                     scales=[],
-                    snapshot=dict(bytes=100, parts=dict(moments=50)),
+                    snapshot=dict(bytes=100, parts=dict(model=24, ema=24, moments=52), tensors=1, commit=101),
+                    commit=101,
                     shadow=["joint", "surface", "without"],
                     clamp=dict(nonzero=[True, True, False]),
                 )
@@ -618,6 +637,9 @@ class Calibration(unittest.TestCase):
                             calls=1,
                             chain=10,
                             intersections=100,
+                            gpu_allocated=95,
+                            gpu_reserved=190,
+                            host=95,
                             seconds=0.1,
                         )
                     )
@@ -643,6 +665,7 @@ class Calibration(unittest.TestCase):
                                         window=D.digest(w),
                                         name=name,
                                         requested=value,
+                                        effect=effect(name, value),
                                         n=1474560,
                                         unreachable=0,
                                         index=D.digest("base" if name == "sh0" else name),

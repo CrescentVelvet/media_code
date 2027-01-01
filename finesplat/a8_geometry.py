@@ -40,12 +40,24 @@ def fit(points, valid, tau):
         diff = (p - p[:, 12:13]) * v[..., None]
         mid = diff.sum(1) / v.sum(1).clamp_min(1)[:, None]
         a = (diff - mid[:, None]) * v[..., None]
-        val, vec = torch.linalg.eigh(a.transpose(1, 2) @ a)
+        try:
+            val, vec = torch.linalg.eigh(a.transpose(1, 2) @ a)
+        except torch.linalg.LinAlgError:
+            # Repeated tangential eigenvalues can defeat FP32 Jacobi on a valid plane.
+            # Recenter from samples, do not regularize eigenvalues or waive any test.
+            if p.dtype != torch.float32 or not torch.isfinite(p).all():
+                raise
+            diff = (p.double() - p[:, 12:13].double()) * v[..., None]
+            mid = diff.sum(1) / v.sum(1).clamp_min(1)[:, None]
+            a = (diff - mid[:, None]) * v[..., None]
+            val, vec = torch.linalg.eigh(a.transpose(1, 2) @ a)
+        if not (torch.isfinite(val).all() and torch.isfinite(vec).all()):
+            raise ValueError("nonfinite plane fit")
         n = vec[:, :, 0]
         errors = (a * n[:, None]).sum(-1).abs()
         ok = (v.sum(1) >= 9) & (val[:, 1] > val[:, 2].clamp_min(1e-12) * 1e-4)
         ok &= (val[:, 0] < 0.1 * val[:, 1]) & (errors.max(1).values <= tau[i : i + 32].flatten())
-        results.append((n, p[:, 12] + mid, ok))
+        results.append((n.to(p), (p[:, 12] + mid).to(p), ok))
     return tuple(torch.cat(t).reshape(h, w, *t[0].shape[1:]) for t in zip(*results))
 
 

@@ -330,7 +330,7 @@ class Recovery(unittest.TestCase):
         policy = dict(
             gpu_allocated=10000, gpu_reserved=10000, host_total=10000, intersections=10000, chain=100
         )
-        limits = dict(gpu_allocated=100, gpu_reserved=200, host=100)
+        limits = dict(gpu_allocated=200, gpu_reserved=300, host=100)
 
         @contextmanager
         def bins(_):
@@ -340,6 +340,7 @@ class Recovery(unittest.TestCase):
             net.head = torch.zeros(1, 40, 368)
             net.log = dict(source="hypersim")
             net.terms = dict(rgb=net.weight.sum())
+            return N(loss_metrics=N(loss=net.terms["rgb"]))
 
         def intervention(net, name, v, axis):
             return dict(eligible=1474560, skipped=0), None
@@ -441,7 +442,7 @@ def faults(rank, d):
         for fault in ("late", "mismatch", "milestone"):
             ck = B.fixture()
             rng = state.fingerprint(state.rng_state())
-            ck["rng"] *= 2
+            ck["rng"] = state.gather(ck["rng"][0])
             ck["model"]["weight"].fill_(9.0 if fault != "mismatch" or rank else 8.0)
             ck["checksum"] = state.fingerprint(ck)
 
