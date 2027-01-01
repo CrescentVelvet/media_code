@@ -33,19 +33,54 @@ def physical(rows, windows, doc):
             for name in ("distance", "offset0", "offset1", "opacity"):
                 for v in C.PROBES[name[:6] if name.startswith("offset") else name]:
                     expected[key, name, v] += 1
+    sources = {digest(w): w["source"] for w in windows}
+    valid = {}
     actual = Counter()
     errors = {}
+    references = {}
     for r in rows:
         require(
             r["kind"] == "physical"
             and is_sha(r["index"])
-            and r["n"] >= 0
+            and type(r.get("valid")) is int
+            and type(r.get("hit")) is int
+            and type(r["n"]) is int
+            and r["n"] > 0
+            and type(r["unreachable"]) is int
+            and all(k in r for k in ("valid", "hit", "mae"))
+            and 0 <= r["hit"] <= r["valid"] <= 5 * 768**2
+            and (math.isfinite(r["mae"]) and r["mae"] >= 0 if r["hit"] else r["mae"] is None)
+            and all(0 <= x <= 1 for x in r["alpha"])
+            and sum(r["alpha"][10:]) * 768**2 >= 0.05 * r["hit"]
+            and sum(r["alpha"]) > 0
+            and all(x >= 0 for x in r["mse"])
             and r["unreachable"] >= 0
             and r["n"] + r["unreachable"] == 10 * 384 * 384
             and len(r["mse"]) == len(r["alpha"]) == 15
             and all(math.isfinite(x) for x in r["mse"] + r["alpha"]),
             "physical evidence",
         )
+        key = r["window"]
+        require(
+            key in sources
+            and (r["valid"] == 0) == (sources[key] == "dl3dv")
+            and valid.setdefault(key, r["valid"]) == r["valid"],
+            "GT support drift",
+        )
+        if r["name"] in ("base", "sh0"):
+            require(r["unreachable"] == 0 and (not r["valid"] or r["hit"] > 0), "empty reference")
+            support = (r["index"], r["alpha"], r["hit"], r["mae"])
+            if key in references:
+                other = references[key]
+                require(
+                    other[0] == support[0]
+                    and other[2:] == support[2:]
+                    and all(
+                        abs(x - y) <= doc.get("endpoint_atol", 0.0) for x, y in zip(other[1], support[1])
+                    ),
+                    "SH changed geometry",
+                )
+            references[key] = support
         actual[r["window"], r["name"], r["requested"]] += 1
         if r["name"] in ("base", "sh0"):
             errors[r["window"], r["name"]] = r["mse"]
@@ -58,11 +93,21 @@ def physical(rows, windows, doc):
 
 
 def is_sha(value):
-    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+    return (
+        isinstance(value, str)
+        and value != "0" * 64
+        and len(value) == 64
+        and all(c in "0123456789abcdef" for c in value)
+    )
 
 
 def binding(row):
-    return digest([row["window"], row["model"], row["log"]["source"], row["intervention"]])
+    return digest(
+        {
+            k: row.get(k)
+            for k in ("window", "model", "log", "intervention", "groups", "direct", "risk", "response", "D")
+        }
+    )
 
 
 def mass(log, key):
@@ -108,6 +153,8 @@ def verify(rows, doc):
             )
             require(kind == {"logit": "guard", "offset": "direction"}.get(name, "B"), "perturbation kind")
             require(all(base[k] == r["log"][k] for k in ("source", "bg_rgb", "selection")), "B context drift")
+            response(r)
+            coverage(r)
             require(set(r["risk"]) == set(C.RISKS), "risk schema")
             for k, v in r["risk"].items():
                 require(v is None or math.isfinite(v) and 0 <= v <= doc["limits"][k], "B exceeded " + k)
@@ -130,6 +177,7 @@ def verify(rows, doc):
                 )
             else:
                 require(spec["actual"] is None and kind != "guard", "empty B")
+            endpoint(spec, doc)
             if kind == "guard":
                 before, after = [mass(log, spec["mass"]) for log in (base, r["log"])]
                 require(
@@ -162,3 +210,161 @@ def verify(rows, doc):
         require(reached[key] == sources, "missing reachable source " + str(key))
         if key[0] in ("guard", "offset"):
             require(active[key] == sources, "missing restoring gradient " + str(key))
+
+
+def response(row):
+    # Recompute risk from per-view counts and signed group comparisons, never from a cached maximum.
+    log = row["log"]
+    groups = row.get("groups", {})
+    axes = set(C.GROUPS) | {"row_" + k for k in C.ROWS}
+    terms = {"rgb", "rgb_c", "rgb_n", "pg", "gp", "guard", "coverage", "radial", "direction", *C.TERMS}
+    if log["source"] != "dl3dv":
+        terms.update(("full", "allow", "used"))
+    for name in terms:
+        values = groups.get(name, {})
+        require(
+            set(values) == axes and all(math.isfinite(x) and x >= 0 for x in values.values()),
+            "missing gradient " + name,
+        )
+    for term in ("rgb", "edge", "surface", "ray", "radial", "direction", "guard", "input"):
+        direct = row.get("direct", {}).get(term, {})
+        require(
+            set(direct) == set(C.ROWS) and all(math.isfinite(x) and x >= 0 for x in direct.values()),
+            "missing direct response " + term,
+        )
+        allowed = C.DIRECT.get(term, set(C.ROWS))
+        require(
+            all(v == 0 for k, v in direct.items() if k not in allowed), "forbidden direct response " + term
+        )
+    dirs = row.get("D")
+    require(
+        isinstance(dirs, dict) and set(dirs) == (axes if "full" in terms else set()),
+        "missing direction evidence",
+    )
+    for g, v in dirs.items():
+        den = groups["full"][g] * groups["used"][g]
+        require(
+            math.isfinite(v["dot"])
+            and (
+                math.isclose(v["cos"], v["dot"] / den, abs_tol=1e-6)
+                if den
+                else v["cos"] is None and v["dot"] == 0
+            ),
+            "direction mismatch",
+        )
+    require(row["risk"] == C.risk(log, dirs), "risk differs from observations")
+
+
+def coverage(row):
+    log = row["log"]
+    activity = log.get("decoder_activity", {})
+    for k in ("all", "wall", "floor", "hand", "frame", "gap", "reflection", "excluded"):
+        a = activity.get(k, {})
+        require(
+            "area" in a
+            and all(
+                type(a.get(n)) is int and 0 <= a[n] <= a["area"]
+                for n in ("edge", "ray", "source", "surface", "none", "edge_only")
+            )
+            and a["none"] + a["edge_only"] <= a["area"],
+            "decoder coverage " + k,
+        )
+    require(activity["all"]["area"] == 10 * 768**2, "input area")
+    for name, key in (("hand", "hand"), ("frame", "frame"), ("gap", "gap"), ("reflect", "reflection")):
+        require(log["thin"]["C"][name] == activity[key]["area"], "region mismatch")
+    if log["source"] == "dl3dv":
+        require(not log.get("anchors") and not log.get("views"), "DL3DV geometry")
+        return
+    anchors = log.get("anchors", [])
+    require(len(anchors) == 10 and len(log.get("views", [])) == 15, "missing anchor audit")
+    for a in anchors:
+        require(
+            0 <= a["valid"] <= 384**2
+            and a["valid"] == a["grid"] + a["fixed"] + a["dynamic"]
+            and a["paired"] + a["local_only"] == a["fixed"] + a["dynamic"]
+            and all(a[k] >= 0 for k in ("grid", "fixed", "dynamic", "paired", "local_only"))
+            and all(
+                math.isfinite(a[k]) and a[k] >= 0
+                for k in ("old_grid_mae", "anchor_mae", "intersection_shift", "offset")
+            ),
+            "anchor partition",
+        )
+        require(a["paired"] <= sum(q["n"] for q in a["pairs"]), "missing witnesses")
+        for q in a["pairs"]:
+            n = q["n"] - q["behind"]
+            require(
+                0 <= q["outside"] <= n <= q["n"]
+                and 0 <= q["target"] < 15
+                and all(
+                    math.isfinite(q[k]) and q[k] >= 0 if n else q[k] is None
+                    for k in ("pixel_mae", "pixel_p95")
+                ),
+                "anchor pairs",
+            )
+    require(log["anchor_n"] == sum(a["fixed"] + a["dynamic"] for a in anchors), "anchor denominator")
+    for j, v in enumerate(log["views"]):
+        require(
+            v.get("reach", {}).get("all", {}).get("area") == 768**2
+            and (j < 10 or len(v.get("grid", {})) == 2),
+            "missing view reach or grid",
+        )
+
+
+def endpoint(spec, doc):
+    n = spec["eligible"]
+    name = spec["name"]
+    if not n:
+        require(
+            all(spec.get(k) is None for k in ("units", "target_mean", "absolute", "endpoint_error")),
+            "empty response",
+        )
+        return
+    tol = doc["endpoint_atol"]
+    request = spec["requested"]
+    actual = spec["actual"]
+    amplitude = spec.get("absolute")
+    require(
+        amplitude is not None
+        and math.isfinite(amplitude)
+        and amplitude >= 0
+        and abs(actual - spec["target_mean"]) <= tol
+        and abs(actual) <= amplitude + tol,
+        "endpoint mean",
+    )
+    lo, hi = spec["units"]
+    require(
+        math.isfinite(lo) and math.isfinite(hi) and lo <= hi and lo * request > 0 and hi * request > 0,
+        "endpoint sign",
+    )
+    # Distance units are tau multiples. Its error bound is in physical length.
+    if name != "distance":
+        require(max(abs(lo - request), abs(hi - request)) <= tol, "wrong achieved units")
+    else:
+        require(
+            spec["tau_min"] > 0 and max(abs(lo - request), abs(hi - request)) <= tol / spec["tau_min"] + 1e-5,
+            "distance units",
+        )
+    if name == "scale":
+        cut = spec.get("clamp")
+        require(
+            cut
+            and all(len(cut[k]) == 3 and sum(cut[k]) == n and min(cut[k]) >= 0 for k in ("before", "after"))
+            and cut["nonzero"] == sum(cut["after"][:2])
+            and cut["saturated"] == cut["after"][2]
+            and 0 <= cut["returned"] <= min(cut["before"][2], cut["after"][0]),
+            "scale side",
+        )
+        require(
+            (request >= 5.7 or cut["nonzero"] == n) and (request <= 5.7 or cut["nonzero"] == 0),
+            "wrong scale Jacobian",
+        )
+    elif name.startswith("sh"):
+        require(
+            abs(amplitude - abs(request)) <= tol and amplitude > 0 and abs(actual) <= tol,
+            "SH signed excitation",
+        )
+    else:
+        require(
+            actual * request > 0 and (name not in ("offset", "opacity") or abs(actual - request) <= tol),
+            "reverse or empty endpoint",
+        )

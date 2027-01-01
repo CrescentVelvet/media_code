@@ -39,7 +39,8 @@ def collective(fn, device, stage):
     except Exception as exc:
         error = exc
     if not agree(error is None, device):
-        raise ValueError(f"{stage} failed on at least one rank: {error!r}") from error
+        errors = gather(repr(error) if error is not None else None)
+        raise ValueError(f"{stage} failed on at least one rank: {errors}") from error
     return result
 
 
@@ -76,18 +77,29 @@ def compare_states(x, y, tol):
     return maxima
 
 
+def prepare_gradient(p, g):
+    return g.detach().clone() if g is not None else torch.zeros_like(p)
+
+
 def reduce_grads(params, grads):
     device = params[0].device
-    require(agree(tensors_finite(grads), device), "nonfinite local gradient")
-    # The loss is already a per-window mean. Absent branches contribute zeros.
-    out = []
-    for p, g in zip(params, grads, strict=True):
-        x = g.detach().clone() if g is not None else torch.zeros_like(p)
-        if world() > 1:
+
+    def prepare():
+        require(tensors_finite(grads), "nonfinite local gradient")
+        return [prepare_gradient(p, g) for p, g in zip(params, grads, strict=True)]
+
+    # No device allocation between per-parameter collectives.
+    out = collective(prepare, device, "prepare gradients")
+    if world() > 1:
+        for x in out:
             dist.all_reduce(x)
-            x.div_(world())
-        out.append(x)
-    require(agree(tensors_finite(out), device), "nonfinite reduced gradient")
+
+    def finish():
+        if world() > 1:
+            torch._foreach_div_(out, world())
+        require(tensors_finite(out), "nonfinite reduced gradient")
+
+    collective(finish, device, "reduced gradients")
     return out
 
 
@@ -100,7 +112,20 @@ class State:
         self.step = 0
         self.extension = None
 
-    def update(self, loss):
+    def snapshot(self):
+        # AdamW, scheduler and EMA only write trainable tensors and metadata.
+        # Full checkpoint installation uses a separate, complete backup.
+        state = self.state()
+        frozen = {id(v): v for key in ("model", "ema") for n, v in state[key].items() if n not in self.params}
+        return copy.deepcopy(state, frozen)
+
+    def update(self, loss, record=None):
+        try:
+            return self._update(loss, record)
+        finally:
+            self.opt.zero_grad(set_to_none=True)
+
+    def _update(self, loss, record):
         params = list(self.params.values())
         device = params[0].device
         require(agree(torch.isfinite(loss), device), "nonfinite loss")
@@ -113,7 +138,7 @@ class State:
         require(agree(torch.isfinite(norm) & (norm > 0), device), "invalid clip norm")
         # Snapshot mutable tensors before the first in-place operation. A rank
         # that succeeded locally must still roll back on another rank's failure.
-        before = collective(lambda: copy.deepcopy(self.state()), device, "snapshot")
+        before = collective(self.snapshot, device, "snapshot")
 
         def commit():
             self.opt.step()
@@ -126,11 +151,11 @@ class State:
 
         try:
             collective(commit, device, "optimizer transaction")
+            if record is not None:
+                collective(lambda: record(float(norm)), device, "step log")
         except Exception:
             self.install(before)
             raise
-        finally:
-            self.opt.zero_grad(set_to_none=True)
         self.step += 1
         return float(norm)
 
@@ -151,8 +176,9 @@ class State:
 
     def save(self, path):
         payload = self.state()
-        proof = gather(fingerprint(payload))
-        rng = gather(rng_state())
+        device = next(iter(self.params.values())).device
+        proof = gather(collective(lambda: fingerprint(payload), device, "state digest"))
+        rng = gather(collective(rng_state, device, "RNG capture"))
         require(len(set(proof)) == 1, "rank state divergence")
 
         def publish():
@@ -178,7 +204,23 @@ class State:
                 v = ck[key][name]
                 require(v.shape == ref.shape and v.dtype == ref.dtype, "checkpoint schema " + name)
             require(tensors_finite(ck[key].values()), "nonfinite " + key)
+        require("extension" in ck, "missing extension")
+        ext = ck["extension"]
+        if ck["step"] <= 5000:
+            require(ext is None, "premature continuation")
+        else:
+            from a8_evidence import is_sha
+
+            require(
+                isinstance(ext, dict) and all(is_sha(ext.get(k)) for k in ("origin", "approval")),
+                "missing continuation",
+            )
         opt, sch = ck["optimizer"], ck["scheduler"]
+        current_schedule = self.schedule.state_dict()
+        require(
+            sch.keys() == current_schedule.keys() and sch["lr_lambdas"] == current_schedule["lr_lambdas"],
+            "scheduler schema",
+        )
         groups = opt["param_groups"]
         require(
             ck["step"] > 0 and sch["last_epoch"] == ck["step"] and ck["param_order"] == self.order(),
@@ -222,7 +264,29 @@ class State:
         )
         require(bool(torch.stack([v.amin() for v in moments[1::2]]).amin() >= 0), "negative second moment")
 
-    def restore(self, path):
+    def restore(self, path, authorize=None):
+        device = next(iter(self.params.values())).device
+        ck = collective(lambda: self.checked(path), device, "checkpoint validation")
+        if authorize is not None:
+            collective(lambda: authorize(ck), device, "checkpoint milestone")
+        before, initial = collective(
+            lambda: (copy.deepcopy(self.state()), rng_state()), device, "restore backup"
+        )
+
+        def install():
+            self.install(ck)
+            restore_rng(ck["rng"][dist.get_rank() if dist.is_initialized() else 0])
+
+        try:
+            collective(install, device, "checkpoint installation")
+            proof = collective(lambda: fingerprint(self.state()), device, "restored digest")
+            require(len(set(gather(proof))) == 1, "rank restore mismatch")
+        except Exception:
+            self.install(before)
+            restore_rng(initial)
+            raise
+
+    def checked(self, path):
         ck = load(path)
         require(
             ck["world"] == world() and ck["identity"] == self.identity and self.preflight == ck["preflight"],
@@ -243,8 +307,7 @@ class State:
                 restore_rng(r)
         finally:
             restore_rng(initial)
-        self.install(ck)
-        restore_rng(ck["rng"][dist.get_rank() if dist.is_initialized() else 0])
+        return ck
 
     def install(self, ck):
         self.model.load_state_dict(ck["model"], strict=True)

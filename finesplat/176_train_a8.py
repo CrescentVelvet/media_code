@@ -5,6 +5,7 @@ import argparse
 import copy
 import importlib
 import json
+import math
 import os
 import random
 import sys
@@ -22,6 +23,7 @@ import a8_data as D
 import a8_evidence as E
 import a8_model as M
 import a8_state as S
+import a8_resources as R
 from a7_state import fingerprint, restore_rng, rng_state, tensors_finite
 from a8_data import require
 
@@ -37,7 +39,7 @@ def setup(a):
     sys.path.insert(0, str(repo))
     os.chdir(repo)
     torch.cuda.set_device(int(os.getenv("LOCAL_RANK", "0")))
-    if a.mode in ("preflight", "short", "resume"):
+    if a.mode in ("resources", "preflight", "short", "resume"):
         dist.init_process_group("nccl")
         require(S.world() == 8, "requires 8 ranks")
     require(D.sha(a.init) == M.A5_SHA, "expected original A5 60K")
@@ -313,6 +315,7 @@ def experiments(net, xy, w, doc, run, means):
     means.add(w["source"], vectors)
     require(net.log["source"] == w["source"], "source drift")
     base.update(window=D.digest(w), kind="A", model="A5")
+    base.update(shadow_step=run.step, shadow_lr=run.schedule.base_lrs[0])
     base["shadow"] = shadow(run, net, xy, 3000, vectors, probe=True)
     C.shadow_gate(base, doc, False)
     del vectors
@@ -364,7 +367,11 @@ def experiments(net, xy, w, doc, run, means):
                     net, name, amount * doc["sh_delta"] if name.startswith("sh") else amount, axis
                 )
                 restore_rng(seed)
-                forward(net, xy, 3000)
+                if name == "scale":
+                    with R.trace_bins(R.limits(doc)):
+                        forward(net, xy, 3000)
+                else:
+                    forward(net, xy, 3000)
                 row = record_intervention(net, w, spec, "direction" if name == "offset" else "B")
                 require(
                     row["log"]["bg_rgb"] == base["log"]["bg_rgb"]
@@ -380,6 +387,9 @@ def summarize(rows, doc):
     a = [r for r in rows if r["kind"] == "A"]
     C.active(a, doc)
     C.check_limits(a, doc["limits"])
+    for r in a:
+        E.response(r)
+        E.coverage(r)
     E.verify(rows, doc)
     C.edge_gate(a, doc)
     for r in a:
@@ -435,6 +445,7 @@ def calibrate(a, cfg, ds, m, net, ident, doc, p):
             "HS_floor",
             "B_physical",
             "tile_parity",
+            "resources",
             "material_masks",
             "rgb_exclusions",
         ],
@@ -447,12 +458,20 @@ def calibrate(a, cfg, ds, m, net, ident, doc, p):
         and tile["window"] == D.digest(hs)
         and tile["oracle"]["backend"] == "gsplat"
         and tile["oracle"]["used"] > 0
+        and tile["oracle"]["conflicts"] > 0
+        and tile["oracle"]["kept"] > 0
+        and tile["oracle"]["blocks"] > 1
+        and tile["oracle"]["cameras"] == 2
         and tile["oracle"]["contributions"] > 0
         and tile["oracle"]["caps"] == [2048, 32768]
         and tile["peak"] > 0
         and tile["elapsed"] > 0,
         "invalid tile parity",
     )
+    resources = D.read(a.review.parent / D.read(a.review)["checks"]["resources"]["file"])
+    require(resources["identity"] == ident and resources["status"] == "resources", "stale profile")
+    R.verify(resources["ranks"], R.limits(doc), D.digest(hs))
+    D.write(a.out / "resources.json", resources)
     physical_result = a.review.parent / D.read(a.review)["checks"]["B_physical"]["file"]
     physical_log = physical_result.parent / "physical.jsonl"
     require(
@@ -460,6 +479,7 @@ def calibrate(a, cfg, ds, m, net, ident, doc, p):
         "wrong physical experiment",
     )
     E.physical(map(json.loads, physical_log.read_text().splitlines()), m["windows32"], doc)
+    (a.out / "physical.jsonl").write_bytes(physical_log.read_bytes())
     counts = survey(net, ds, m["windows32"], p, doc)
     net.diagnostics = True
     run = state(net, cfg, ident, True)
@@ -510,6 +530,8 @@ def calibrate(a, cfg, ds, m, net, ident, doc, p):
             log=D.sha(log),
             baselines=baselines,
             approval=approved,
+            resources=D.sha(a.out / "resources.json"),
+            physical=D.sha(physical_log),
             parity=D.sha(a.parity),
         ),
     )
@@ -527,6 +549,18 @@ def consume(candidate, doc, ident, m):
         and r["baselines"] == doc["baselines"],
         "invalid candidate",
     )
+    profile = candidate.parent / "resources.json"
+    require(r.get("resources") == D.sha(profile), "resource evidence drift")
+    resources = D.read(profile)
+    require(resources["identity"] == ident and resources["status"] == "resources", "profile identity")
+    R.verify(
+        resources["ranks"],
+        R.limits(doc),
+        next(D.digest(w) for w in m["windows32"] if w["source"] == "hypersim"),
+    )
+    physical = candidate.parent / "physical.jsonl"
+    require(r.get("physical") == D.sha(physical), "physical log drift")
+    E.physical(map(json.loads, physical.read_text().splitlines()), m["windows32"], doc)
     opts = C.policy(doc)
     for group in ("C", "N"):
         for region in ("wall", "floor", "person"):
@@ -546,6 +580,13 @@ def consume(candidate, doc, ident, m):
         ),
         "mislabelled calibration window",
     )
+    supports = {
+        D.digest(w): {g: {k: v["pixels"] for k, v in q.items()} for g, q in w["labels"].items()}
+        for w in m["windows32"] + m["extended46"]
+    }
+    require(
+        all(v["log"].get("thin") == supports[v["window"]] for v in rows if "log" in v), "annotation drift"
+    )
     for label, kind, keys in (
         ("A5", "A", targets),
         ("A5", "wild", [D.digest(w) for w in m["extended46"]]),
@@ -557,6 +598,27 @@ def consume(candidate, doc, ident, m):
             "missing " + label,
         )
     require(summarize(rows, doc) == r["trials"], "recomputed budget mismatch")
+    natural = [v for v in rows if v["kind"] == "A"]
+    require(D.read(candidate.parent / "distributions.json") == C.describe(natural), "distribution mismatch")
+    vectors = D.read(candidate.parent / "vectors.json")
+    require(
+        set(vectors.get("norm_mean", {})) == {t + "." + g for t in ("rgb", *C.TERMS) for g in C.GROUPS}
+        and all(math.isfinite(x) and x >= 0 for x in vectors["norm_mean"].values())
+        and set(vectors.get("dl_hs", {}))
+        == {t + "." + g for t in ("ed", "ray", "surface", "source", "ch") for g in C.GROUPS}
+        and all(
+            math.isfinite(v["dot"]) and (v["cos"] is None or abs(v["cos"]) <= 1.00001)
+            for v in vectors["dl_hs"].values()
+        ),
+        "vector evidence",
+    )
+    require(E.is_sha(r.get("approval")) and E.is_sha(r.get("parity")), "missing reviewed origins")
+    for v in rows:
+        if v["kind"] in ("wild", "diagnostic"):
+            E.response(v)
+            E.coverage(v)
+            if v["kind"] == "wild":
+                require(v["groups"]["input"]["head"] > doc["min_norm"], "missing Wild gradient")
     return r["options"]
 
 
@@ -581,6 +643,7 @@ def monitor(net, xy, k, run, doc):
             return row, vectors
 
         row, vectors = S.collective(measure, xy[0]["image"].device, "probe")
+        row.update(shadow_step=run.step, shadow_lr=run.opt.param_groups[0]["lr"])
         row["shadow"] = shadow(run, net, xy, k, vectors)
         if run.step:
             S.collective(lambda: C.shadow_gate(row, doc, True), xy[0]["image"].device, "actual displacement")
@@ -611,7 +674,11 @@ def compare_restart(before, after, tolerance):
     return changes
 
 
-def train(a, cfg, m, ds, net, ident, doc):
+def emit(f, row):
+    print(json.dumps(row, allow_nan=False), file=f, flush=True)
+
+
+def prepare_run(a, cfg, m, net, ident, doc):
     require(a.candidate and a.review, "review and calibration required")
     net.options = consume(a.candidate, doc, ident, m)
     approval = review(
@@ -626,6 +693,7 @@ def train(a, cfg, m, ds, net, ident, doc):
             "B_parameter",
             "A5_A6",
             "tile_parity",
+            "resources",
             "anchor_coverage",
             "thin_edges",
             "SH_response",
@@ -675,11 +743,17 @@ def train(a, cfg, m, ds, net, ident, doc):
         )
         for i in range(8):
             require(D.sha(proof.parent / f"rank{i}.jsonl") == replay["logs"][i], "restart log drift")
-    run = state(net, cfg, identity, pre)
+    require(a.mode != "resume" or a.checkpoint, "resume requires full A8 checkpoint")
+    return state(net, cfg, identity, pre), identity, pre
+
+
+def train(a, cfg, m, ds, net, ident, doc):
     device = next(net.parameters()).device
-    if a.checkpoint:
-        S.collective(lambda: run.restore(a.checkpoint), device, "restore")
-        require(len(set(S.gather(fingerprint(run.state())))) == 1, "rank restore mismatch")
+    run, identity, pre = S.collective(
+        lambda: prepare_run(a, cfg, m, net, ident, doc), device, "run authorization"
+    )
+
+    def authorize(ck):
         if pre:
             require(
                 a.preflight
@@ -690,20 +764,22 @@ def train(a, cfg, m, ds, net, ident, doc):
                 "need the original run for 100-step restart",
             )
         require(
-            (pre and run.step == 100)
-            or (not pre and a.mode == "resume" and run.step in (2000, 4000, 5000, *range(6000, 20000, 2000))),
+            (pre and ck["step"] == 100)
+            or (
+                not pre and a.mode == "resume" and ck["step"] in (2000, 4000, 5000, *range(6000, 20000, 2000))
+            ),
             "wrong restart milestone",
         )
-    else:
-        require(a.mode != "resume", "resume requires full A8 checkpoint")
-    stop = 200 if pre else 5000
-    if run.step >= 5000:
-        require(a.extend, "5K review required")
-        if run.step == 5000:
-            run.extension = dict(origin=D.sha(a.checkpoint), approval=D.sha(a.extend))
-        require(run.extension and run.extension["approval"] == D.sha(a.extend), "continuation approval drift")
-        review(a.extend, identity, "continue", run.extension["origin"], ["2K", "5K", "all_domains"])
-        stop = 20000
+        if ck["step"] >= 5000:
+            require(a.extend, "5K review required")
+            if ck["step"] == 5000:
+                ck["extension"] = dict(origin=D.sha(a.checkpoint), approval=D.sha(a.extend))
+            require(ck["extension"]["approval"] == D.sha(a.extend), "continuation approval drift")
+            review(a.extend, identity, "continue", ck["extension"]["origin"], ["2K", "5K", "all_domains"])
+
+    if a.checkpoint:
+        run.restore(a.checkpoint, authorize)
+    stop = 200 if pre else 20000 if run.step >= 5000 else 5000
     rank = dist.get_rank()
     sampler = D.Sampler(m, ds.data_path, rank, run.step, stop)
     loader = torch.utils.data.DataLoader(
@@ -720,7 +796,7 @@ def train(a, cfg, m, ds, net, ident, doc):
     probe_steps = {0, 99, 100, 199}
     for source in D.RECIPE:
         probe_steps.add(next(i // 8 for i, w in enumerate(known) if w["source"] == source))
-    iterator = iter(loader)
+    iterator = S.collective(lambda: iter(loader), device, "loader start")
 
     def read_batch(record, step):
         batch = next(iterator)
@@ -745,7 +821,7 @@ def train(a, cfg, m, ds, net, ident, doc):
 
     checkpoints = {}
     start = time.monotonic()
-    with log.open("x") as f:
+    with S.collective(lambda: log.open("x"), device, "open log") as f:
         for record in planned:
             step = run.step
             net.diagnostics = pre or step % 20 == 0
@@ -764,29 +840,43 @@ def train(a, cfg, m, ds, net, ident, doc):
                 require(S.agree(ok, xy[0]["image"].device), "side probe exceeded policy")
             loss, risks = S.collective(lambda xy=xy, step=step: measured(xy, step), device, "forward")
             lr = run.opt.param_groups[0]["lr"]
-            norm = run.update(loss)
-            row = dict(
-                k=step,
-                window=window,
-                lr=lr,
-                probes=probes,
-                grad=norm,
-                risk=risks,
-                log=net.log,
-                elapsed=time.monotonic() - start,
-                peak=torch.cuda.max_memory_allocated(),
-                raw={k: float(v.detach()) for k, v in net.terms.items()},
-                total=float(loss.detach()),
-            )
-            print(json.dumps(row, allow_nan=False), file=f, flush=True)
+
+            def record_step(norm, step=step, window=window, lr=lr, probes=probes, risks=risks, loss=loss):
+                emit(
+                    f,
+                    dict(
+                        k=step,
+                        window=window,
+                        lr=lr,
+                        probes=probes,
+                        grad=norm,
+                        risk=risks,
+                        log=net.log,
+                        elapsed=time.monotonic() - start,
+                        peak=torch.cuda.max_memory_allocated(),
+                        raw={k: float(v.detach()) for k, v in net.terms.items()},
+                        total=float(loss.detach()),
+                    ),
+                )
+
+            cursor = S.collective(f.tell, device, "log cursor")
+            try:
+                run.update(loss, record_step)
+            except Exception:
+                f.seek(cursor)
+                f.truncate()
+                raise
             if (pre and run.step in (100, 200)) or (not pre and (run.step % 2000 == 0 or run.step == stop)):
                 path = a.out / f"ckpt_{run.step:016d}.pt"
                 run.save(path)
+                checksum = S.collective(
+                    lambda path=path: D.sha(path) if rank == 0 else None, device, "checkpoint digest"
+                )
                 if rank == 0:
-                    checkpoints[str(run.step)] = D.sha(path)
-        require(next(iterator, None) is None, "extra batch")
-    require(run.step == stop, "incomplete schedule")
-    hashes = S.gather(D.sha(log))
+                    checkpoints[str(run.step)] = checksum
+        S.collective(lambda: require(next(iterator, None) is None, "extra batch"), device, "loader end")
+    require(S.agree(run.step == stop, device), "incomplete schedule")
+    hashes = S.gather(S.collective(lambda: D.sha(log), device, "log digest"))
     if rank == 0:
         rows = [json.loads(x) for i in range(8) for x in (a.out / f"rank{i}.jsonl").read_text().splitlines()]
         counts = D.Counter(r["log"]["source"] for r in rows)
@@ -920,7 +1010,8 @@ def physical(net, xy, w):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "mode", choices=("parity", "tile", "physical", "calibrate", "preflight", "short", "resume")
+        "mode",
+        choices=("parity", "tile", "physical", "resources", "calibrate", "preflight", "short", "resume"),
     )
     for name in (
         "repo",
@@ -953,6 +1044,7 @@ def main():
         cfg, m, ds, ident = setup(a)
         doc = D.read(a.policy)
         p = C.policy(doc)
+        R.limits(doc)
         if a.mode == "parity":
             require(
                 a.legacy_config and D.sha(a.legacy_config) == ident["legacy_cfg"],
@@ -992,6 +1084,17 @@ def main():
                     profile=row,
                 ),
             )
+        elif a.mode == "resources":
+            hs = next(w for w in m["windows32"] if w["source"] == "hypersim")
+            net.options = dict(p, q25={g: dict(wall=0.0, floor=0.0, person=0.0) for g in ("C", "N")})
+            net.diagnostics = True
+            device = next(net.parameters()).device
+            run, xy = S.collective(
+                lambda: (state(net, cfg, ident, True), fixed(ds, hs)), device, "resource window"
+            )
+            rows = R.probe(net, run, xy, hs, R.limits(doc), forward, shadow, rank)
+            if rank == 0:
+                D.write(a.out / "result.json", dict(status="resources", identity=ident, ranks=rows))
         elif a.mode == "physical":
             with (a.out / "physical.jsonl").open("x") as f:
                 for w in m["windows32"]:

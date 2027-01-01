@@ -177,6 +177,7 @@ def hs_annotations(scene, raw, out):
 
 def extra_masks(extra, scene, indices):
     frames = read(scene)["frames"]
+    present = torch.zeros(len(indices), dtype=torch.long)
     for j, i in enumerate(indices):
         for field, bit in (
             ("material_exclude_path", 4),
@@ -189,6 +190,8 @@ def extra_masks(extra, scene, indices):
             if path:
                 mask = mask_file(Path(scene).parent / path, tuple(extra.shape[-2:]), 0)
                 extra[j] |= torch.from_numpy(mask.copy()) * bit
+                present[j] |= bit
+    return present
 
 
 def annotate(batch, entry, root):
@@ -230,7 +233,7 @@ def annotate(batch, entry, root):
                 require(img.size == (fr["w"], fr["h"]), "HS original size")
                 arr = align(np.array(img), tuple(bits.shape[-2:]))
                 extra[t] = torch.from_numpy(arr.copy())
-    extra_masks(extra, batch["scene_path"], idx)
+    batch["a8_present"] = extra_masks(extra, batch["scene_path"], idx)
     require(extra.data_ptr() != bits.data_ptr(), "aliased A8 label")
     batch["a8_regions"] = extra
     return batch
@@ -259,9 +262,22 @@ class Dataset(torch.utils.data.Dataset):
         return annotate(sample, self.hs.get(sample["scene_path"]), self.root)
 
 
+def label_support(sample):
+    groups = {"C": {}, "N": {}}
+    for key, bit in (("hand", 4), ("frame", 16), ("gap", 32), ("reflect", 64)):
+        flags, bits = ("region_present", "region_bits") if key == "hand" else ("a8_present", "a8_regions")
+        declared = (sample[flags].flatten() & bit) != 0
+        area = ((sample[bits] & bit) != 0).reshape(15, -1).sum(1)
+        require(len(declared) == 15 and not area[~declared].any(), "pixels without annotation " + key)
+        for group, idx in (("C", slice(0, 10)), ("N", slice(10, 15))):
+            groups[group][key] = dict(frames=int(declared[idx].sum()), pixels=int(area[idx].sum()))
+    return groups
+
+
 def window(sample, src, item):
     return dict(
         source=src,
+        labels=label_support(sample),
         planned=list(map(int, item)),
         scene=sample["scene_path"],
         sample_seed=int(sample["sample_seed"]),

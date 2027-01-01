@@ -19,6 +19,15 @@ ROWS = dict(
     rotation=[18, 19, 20, 21],
     opacity=[22],
 )
+DIRECT = dict(
+    edge={"sh0", "sh1"},
+    surface={"depth", "offset", "opacity"},
+    ray={"depth", "offset"},
+    radial={"depth"},
+    input={"depth"},
+    direction={"offset"},
+    guard={"opacity"},
+)
 GROUPS = ("shared", "dpt", "head")
 TERMS = ("input", "ed", "ch", "surface", "source", "ray", "edge")
 STEPS = (0, 500, 1000, 2000, 2500, 3000, 5000)
@@ -185,6 +194,10 @@ def edge_report(net, gradients):
             for region in ("core", "ring", "all", "thin_hand", "thin_frame", "thin_gap", "thin_reflect"):
                 rows = [net.edge_info[j][s, region] for j in idx if (s, region) in net.edge_info[j]]
                 if not rows:
+                    if region.startswith("thin_"):
+                        reports[f"{group}.{s}.{region}"] = dict(
+                            n=0, clear=0, suppressed=0, mass=0.0, r=None, mean=None
+                        )
                     continue
                 q = {k: float(sum(r[k].detach() for r in rows)) for k in ("n", "mass", "clear", "suppressed")}
                 q["r"] = q["suppressed"] / q["clear"] if q["clear"] else None
@@ -276,15 +289,20 @@ def gradients(net, k=3000, edge=False):
             active[key] = mask.repeat_interleave(2, 1).repeat_interleave(2, 2)
         del raw_grad
     net.log["decoder_activity"] = decoder_activity(net, active)
-    for k0, allowed in dict(
-        edge={"sh0", "sh1"},
-        surface={"depth", "offset", "opacity"},
-        ray={"depth", "offset"},
-        radial={"depth"},
-        input={"depth"},
-        direction={"offset"},
-        guard={"opacity"},
-    ).items():
+    bits = net._a6_region_bits[0]
+    net.log["thin"] = {
+        g: {
+            name: int(((a[idx] & flag) != 0).sum())
+            for name, a, flag in (
+                ("hand", bits, 4),
+                ("frame", net.extra, 16),
+                ("gap", net.extra, 32),
+                ("reflect", net.extra, 64),
+            )
+        }
+        for g, idx in (("C", slice(0, 10)), ("N", slice(10, 15)))
+    }
+    for k0, allowed in DIRECT.items():
         require(all(v == 0 for n, v in direct[k0].items() if n not in allowed), "gradient leak " + k0)
     dirs = {}
     if net.opacity_paths:
@@ -334,7 +352,20 @@ def shadow_gate(row, doc, history):
             and (name != "joint" or r["delta"] > 0),
             "no actual displacement",
         )
-        require(all(math.isfinite(b) and b <= limits["B"] for b in r["B"].values()), "adverse B")
+        expected = set() if base["source"] == "dl3dv" else set(GROUPS) | {"row_" + k for k in ROWS}
+        require(
+            set(r.get("B", {})) == expected
+            and "B" in r
+            and all(math.isfinite(b) and b <= limits["B"] for b in r["B"].values()),
+            "adverse B",
+        )
+        require(
+            r.get("probe") is (not history)
+            and r.get("step") == row.get("shadow_step")
+            and (r["step"] > 0) == history
+            and r["lr"] == row["shadow_lr"],
+            "shadow step/lr mismatch",
+        )
         moved = r["log"]
         require(all(base[k] == moved[k] for k in ("source", "bg_rgb", "selection")), "shadow window")
         for ref in [base, trials["without"]["log"]] if name == "joint" else [base]:
@@ -354,6 +385,19 @@ def shadow_gate(row, doc, history):
 
 
 def edge_gate(rows, doc):
+    for group in ("C", "N"):
+        for scale in (1, 2, 4):
+            for label in ("hand", "frame", "gap", "reflect"):
+                k = f"{group}.{scale}.thin_{label}"
+                require(all(k in r["edge"] for r in rows), "missing thin evidence " + k)
+                require(sum(r["edge"][k]["n"] for r in rows) > 0, "no thin support " + k)
+                for r in rows:
+                    v = r["edge"][k]
+                    require(
+                        0 <= v["suppressed"] <= v["clear"] <= v["n"]
+                        and v["n"] <= r["log"]["thin"][group][label],
+                        "thin denominator " + k,
+                    )
     for src in RECIPE:
         cases = [r["edge"] for r in rows if r["log"]["source"] == src]
         for group in ("C", "N"):
@@ -457,6 +501,33 @@ def active(rows, doc):
                 )
 
 
+def scale_boundary(device):
+    c = torch.tensor(-1.2, dtype=torch.float32, device=device)
+    x = torch.stack([torch.nextafter(c, c - 1), c, torch.nextafter(c, c + 1)]).requires_grad_()
+    with torch.enable_grad():
+        y = x.clamp_max(-1.2).exp()
+        jac = torch.autograd.grad(y.sum(), x)[0]
+    require(torch.equal(jac, torch.where(x <= c, y, 0.0)), "clamp subgradient")
+    return dict(raw=x.detach().tolist(), scale=y.detach().tolist(), nonzero=(jac > 0).tolist())
+
+
+def clamp_report(before, after):
+    def sides(a):
+        return [int((a < -1.2).sum()), int((a == -1.2).sum()), int((a > -1.2).sum())]
+
+    u, v = before - 6.9, after - 6.9
+    with torch.enable_grad():
+        end = v.detach().requires_grad_()
+        jac = torch.autograd.grad(end.clamp_max(-1.2).exp().sum(), end)[0]
+    return dict(
+        before=sides(u),
+        after=sides(v),
+        nonzero=int((jac != 0).sum()),
+        returned=int(((u > -1.2) & (v < -1.2)).sum()),
+        saturated=int((v > -1.2).sum()),
+    )
+
+
 def intervention(net, name, amount, axis=0, eligible=None):
     """Map an intervention on unfolded cells back to the original decoder order."""
     src = net.head.detach().float()
@@ -512,7 +583,22 @@ def intervention(net, name, amount, axis=0, eligible=None):
                 "offset": y1.tanh,
                 "opacity": lambda: ((y1 - 2) * 0.28209479177387814).sigmoid(),
             }[name]() - y
+    if name in ("sh0", "sh1"):
+        units = observed * torch.where(torch.arange(16, device=src.device) % 2 == 0, 1.0, -1.0)
+    elif name == "distance":
+        units = observed / pack(net.anchor_tol).clamp_min(1e-12)
+    elif name == "scale":
+        units = x + delta[..., idx]
+    elif name == "logit":
+        units = delta[..., 22] * 0.28209479177387814
+    else:
+        units = observed
     desc = dict(
+        tau_min=float(pack(net.anchor_tol)[ok].min()) if name == "distance" and ok.any() else None,
+        target_mean=float(change[ok].mean()) if ok.any() else None,
+        absolute=float(observed[ok].abs().mean()) if ok.any() else None,
+        units=[float(u) for u in torch.aminmax(units[ok])] if ok.any() else None,
+        clamp=clamp_report(x[ok], (x + delta[..., idx])[ok]) if name == "scale" else None,
         layer="raw_pre_activation",
         name=name,
         axis=axis,

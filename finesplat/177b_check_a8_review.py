@@ -389,8 +389,18 @@ class Calibration(unittest.TestCase):
         doc = dict(shadow_limits=dict.fromkeys(("B", "gap", "A", "m", "S", "raw_error", "leak"), 0.02))
         row = dict(
             log=base,
+            shadow_step=1,
+            shadow_lr=0.001,
             shadow={
-                k: dict(lr=0.001, delta=0.003, history=True, B={"head": 0.0}, log=copy.deepcopy(base))
+                k: dict(
+                    lr=0.001,
+                    delta=0.003,
+                    history=True,
+                    step=1,
+                    probe=False,
+                    B=dict.fromkeys((*C.GROUPS, *("row_" + k for k in C.ROWS)), 0.0),
+                    log=copy.deepcopy(base),
+                )
                 for k in ("joint", "surface", "without")
             },
         )
@@ -434,6 +444,11 @@ class Calibration(unittest.TestCase):
             )
             for s in D.RECIPE
         ]
+        for r in rows:
+            r["log"]["thin"] = {g: dict.fromkeys(("hand", "frame", "gap", "reflect"), 20) for g in ("C", "N")}
+            for key in list(r["edge"]):
+                for label in ("frame", "gap", "reflect", "hand"):
+                    r["edge"][key.replace("core", "thin_" + label)] = dict(item)
         C.edge_gate(rows, doc)
         for change in (dict(R=[None, 0.7]), dict(R=[0.49, 0.9]), dict(suppressed=9), dict(unit=[0.0, 1.0])):
             bad = copy.deepcopy(rows)
@@ -461,7 +476,10 @@ class Calibration(unittest.TestCase):
                             requested=v,
                             n=10 * 384**2,
                             unreachable=0,
-                            index=D.digest(name),
+                            index=D.digest("base" if name == "sh0" else name),
+                            valid=0 if w["source"] == "dl3dv" else 10,
+                            hit=0 if w["source"] == "dl3dv" else 8,
+                            mae=None if w["source"] == "dl3dv" else 0.1,
                             alpha=[0.9] * 15,
                             mse=[0.01] * 15,
                         )
@@ -545,23 +563,98 @@ class Calibration(unittest.TestCase):
             T.Gates("test_external_calibration_evidence").test_external_calibration_evidence()
         records, doc, trials = seen[0]
         natural = [r for r in records if r["kind"] == "A"]
-        windows = [dict(source=r["log"]["source"], id=r["window"]) for r in natural]
-        extra = [dict(source="wildrgbd", probe=k) for k in range(46)]
+        labels = {
+            g: {k: dict(frames=1, pixels=20) for k in ("hand", "frame", "gap", "reflect")} for g in ("C", "N")
+        }
+        windows = [dict(source=r["log"]["source"], id=r["window"], labels=labels) for r in natural]
+        extra = [dict(source="wildrgbd", probe=k, labels=labels) for k in range(46)]
         for row in records:
             row["window"] = D.digest(windows[row["window"]])
             if "intervention" in row:
                 row["binding"] = W.E.binding(row)
         for tag in ("A6-2000", "A6-5000"):
             records.extend(dict(r, model=tag, kind="diagnostic") for r in natural)
-        records.extend(
-            dict(window=D.digest(w), log=dict(source=w["source"]), model="A5", kind="wild") for w in extra
-        )
+        wild = next(r for r in natural if r["log"]["source"] == "wildrgbd")
+        records.extend(dict(wild, window=D.digest(w), kind="wild") for w in extra)
         with tempfile.TemporaryDirectory() as tmp:
             import json
 
             root = Path(tmp)
-            for name in ("vectors", "distributions"):
-                D.write(root / (name + ".json"), {})
+            D.write(root / "distributions.json", C.describe(natural))
+            D.write(
+                root / "vectors.json",
+                dict(
+                    norm_mean={t + "." + g: 0.1 for t in ("rgb", *C.TERMS) for g in C.GROUPS},
+                    dl_hs={
+                        t + "." + g: dict(dot=0.1, cos=0.5)
+                        for t in ("ed", "ray", "surface", "source", "ch")
+                        for g in C.GROUPS
+                    },
+                ),
+            )
+            ranks = [
+                dict(
+                    rank=i,
+                    window=D.digest(next(w for w in windows if w["source"] == "hypersim")),
+                    gpu_allocated=100,
+                    gpu_reserved=200,
+                    host=100,
+                    unchanged=True,
+                    scales=[],
+                    snapshot=dict(bytes=100, parts=dict(moments=50)),
+                    shadow=["joint", "surface", "without"],
+                    clamp=dict(nonzero=[True, True, False]),
+                )
+                for i in range(8)
+            ]
+            for a in range(3):
+                for i, x in enumerate(C.PROBES["scale"]):
+                    ranks[(a * 3 + i) % 8]["scales"].append(
+                        dict(
+                            axis=a,
+                            request=x,
+                            eligible=1474560,
+                            skipped=0,
+                            calls=1,
+                            chain=10,
+                            intersections=100,
+                            seconds=0.1,
+                        )
+                    )
+            D.write(root / "resources.json", dict(status="resources", identity={}, ranks=ranks))
+            physical = root / "physical.jsonl"
+            with physical.open("x") as out:
+                for w in windows:
+                    dl = w["source"] == "dl3dv"
+                    for name in (
+                        ("base", "sh0")
+                        if dl
+                        else ("base", "sh0", "distance", "offset0", "offset1", "opacity")
+                    ):
+                        for value in (
+                            [0]
+                            if name in ("base", "sh0")
+                            else C.PROBES["offset" if name.startswith("offset") else name]
+                        ):
+                            print(
+                                json.dumps(
+                                    dict(
+                                        kind="physical",
+                                        window=D.digest(w),
+                                        name=name,
+                                        requested=value,
+                                        n=1474560,
+                                        unreachable=0,
+                                        index=D.digest("base" if name == "sh0" else name),
+                                        alpha=[0.9] * 15,
+                                        mse=[0.01] * 15,
+                                        valid=0 if dl else 10,
+                                        hit=0 if dl else 8,
+                                        mae=None if dl else 0.1,
+                                    )
+                                ),
+                                file=out,
+                            )
 
             def consume(rows, idx):
                 log = root / "calibration.jsonl"
@@ -574,6 +667,10 @@ class Calibration(unittest.TestCase):
                     candidate,
                     dict(
                         status="candidate",
+                        resources=D.sha(root / "resources.json"),
+                        physical=D.sha(physical),
+                        approval=D.digest("review"),
+                        parity=D.digest("parity"),
                         identity={},
                         log=D.sha(log),
                         vectors=D.sha(root / "vectors.json"),

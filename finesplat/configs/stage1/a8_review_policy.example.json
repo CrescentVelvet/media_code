@@ -1,5 +1,6 @@
 {
   "version": "A8-R4",
+  "resource_limits": {"gpu_allocated":null,"gpu_reserved":null,"host_total":null,"intersections":null,"chain":null},
   "reviewer": "",
   "options": {
     "input": null,

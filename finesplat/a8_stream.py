@@ -125,7 +125,7 @@ def support(t, source, p):
 def cross_layer(t, source, p, eligible):
     """Only call a spill confirmed if a valid GT path crosses a depth break."""
     lab = t.labels.flatten()
-    ids = torch.where(eligible & (lab[source] > 0) & (lab[p] > 0) & (lab[p] != lab[source]))[0]
+    ids = torch.where(eligible & (lab[source] > 0) & (lab[p] > 0))[0]
     cross = torch.zeros_like(eligible)
     if not len(ids):
         return cross
@@ -146,6 +146,11 @@ def cross_layer(t, source, p, eligible):
         ).any(1)
     cross[ids] = ok & jump
     return cross
+
+
+def in_extent(radius, extent):
+    # A Python scalar is device-independent. A reshaped CPU scalar tensor is not.
+    return radius <= (extent.reshape(-1) if torch.is_tensor(extent) else extent)
 
 
 def contributions(t, assignment, tile, x, *, differentiate=False):
@@ -170,7 +175,7 @@ def contributions(t, assignment, tile, x, *, differentiate=False):
     spill = cross_layer(t, orig, p, cert.bool() & ~G & behind) if not differentiate else torch.zeros_like(G)
     uv = take(t.uv)
     extent = take(t.extent)[:, None, None] if hasattr(t, "extent") else 2.0
-    plane &= (uv0[i] - uv).abs().amax(-1) <= torch.as_tensor(extent).reshape(-1)
+    plane &= in_extent((uv0[i] - uv).abs().amax(-1), extent)
     finite, safe = finite_distance(pt, n, y, v, t.k, t.R, t.o, uv, anchor, extent)
     K = plane & safe
     if (G & ~K & (dist <= 0)).any():
@@ -372,6 +377,11 @@ def view_scales(views, c):
     ]
 
 
+def finalize(coeff, noise):
+    keep = L.veto(coeff["allow"], coeff["full"], noise)
+    return keep, coeff["allow"] * keep
+
+
 def replay(views, aa, x, z, ref, render, opts, diagnose=False):
     c = len(aa)
     coeff = {k: torch.zeros_like(x) for k in ("surface", "ray", "ed", "pg", "gp")}
@@ -466,8 +476,7 @@ def replay(views, aa, x, z, ref, render, opts, diagnose=False):
                 protection=float(L.mean(h, t.ms)),
             )
         logs.append(stats)
-    keep = L.veto(coeff["allow"], coeff["full"], opts["noise"])
-    used = coeff["allow"] * keep
+    keep, used = finalize(coeff, opts["noise"])
     out = {k: linear(values[k], x, coeff[k]) for k in ("surface", "ray", "ed", "pg", "gp")}
     out["surface"] = linear(out["surface"], z, used)
     out["guard"] = linear(values["guard"], z, coeff["guard"] * keep) / opts["gamma_a"]

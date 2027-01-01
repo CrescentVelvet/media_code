@@ -771,6 +771,9 @@ class Gates(unittest.TestCase):
         doc = dict(
             base,
             reviewer="CPU fixture",
+            resource_limits=dict(
+                gpu_allocated=10000, gpu_reserved=10000, host_total=10000, intersections=10000, chain=100
+            ),
             options=p,
             min_norm=1.0e-7,
             min_active=0.2,
@@ -832,6 +835,61 @@ class Gates(unittest.TestCase):
                     )
                     for k in ("joint", "surface", "without")
                 }
+                axes = (*C.GROUPS, *("row_" + k for k in C.ROWS))
+                for term in ("coverage", "rgb_c", "rgb_n", *row["groups"]):
+                    row["groups"][term] = dict.fromkeys(axes, 0.3)
+                row["direct"] = {k: dict.fromkeys(C.ROWS, 0.0) for k in ("rgb", *C.DIRECT)}
+                row["D"] = {}
+                log = row["log"]
+                log["thin"] = {g: dict.fromkeys(("hand", "frame", "gap", "reflect"), 20) for g in ("C", "N")}
+                log["decoder_activity"] = {
+                    k: dict(
+                        area=10 * 768**2 if k == "all" else 20,
+                        ray=1,
+                        source=1,
+                        surface=1,
+                        edge=1,
+                        none=0,
+                        edge_only=0,
+                    )
+                    for k in ("all", "hand", "frame", "gap", "reflection", "wall", "floor", "excluded")
+                }
+                if s != "dl3dv":
+                    for t in ("full", "allow", "used"):
+                        row["groups"][t] = dict.fromkeys(axes, 0.3)
+                    row["D"] = {g: dict(dot=0.09, cos=1.0) for g in axes}
+                    log["anchor_n"] = 10
+                    log["anchors"] = [
+                        dict(
+                            valid=2,
+                            grid=1,
+                            fixed=1,
+                            dynamic=0,
+                            paired=1,
+                            local_only=0,
+                            pairs=[dict(n=1, target=10, behind=0, outside=0, pixel_mae=0.0, pixel_p95=0.0)],
+                            old_grid_mae=0.1,
+                            anchor_mae=0.1,
+                            intersection_shift=0.0,
+                            offset=0.1,
+                        )
+                    ] * 10
+                    view = log["views"][0]
+                    view["all"].update(alarm=0, mixed=1, mixed_error=dict(maximum=0.01))
+                    view["reach"] = dict(all=dict(area=768**2))
+                    grid = {k: dict(n=1, reverse=0, dense=1.0, sparse=0.01) for k in ("plane", "other")}
+                    log["views"] = [view] * 10 + [dict(view, grid={"0": grid, "1": grid})] * 5
+                else:
+                    log.pop("views")
+                row["risk"] = C.risk(log, row["D"])
+                row.update(shadow_step=0, shadow_lr=0.001)
+                for branch in row["shadow"].values():
+                    branch.update(
+                        log=log, step=0, probe=True, B={} if s == "dl3dv" else dict.fromkeys(axes, 0.0)
+                    )
+                for key, val in list(row["edge"].items()):
+                    for label in ("frame", "gap", "hand", "reflect"):
+                        row["edge"][key.replace("core", "thin_" + label)] = dict(val)
                 records.append(row)
         for natural in records.copy():
             for name, axis, v in worker.E.plan(natural["log"]["source"], doc):
@@ -851,9 +909,22 @@ class Gates(unittest.TestCase):
                 )
                 if kind == "guard":
                     spec.update(name="logit", axis=0, mass=axis, drop=v, achieved=v, requested=-v, actual=-v)
+                spec.update(
+                    target_mean=spec["actual"], absolute=abs(v), units=[spec["requested"]] * 2, tau_min=1.0
+                )
+                if name.startswith("sh"):
+                    spec.update(actual=0.0, target_mean=0.0)
+                if name == "scale":
+                    n = 0 if v == 5.8 else 5
+                    spec["clamp"] = dict(
+                        before=[5, 0, 0], after=[n, 0, 5 - n], saturated=5 - n, nonzero=n, returned=0
+                    )
                 item = dict(copy.deepcopy(natural), kind=kind, intervention=spec, response=1.0)
+                item.pop("edge")
+                item.pop("shadow")
                 if kind == "guard":
-                    item["log"]["views"][0][axis] -= v
+                    for j, view in enumerate(item["log"]["views"]):
+                        item["log"]["views"][j] = dict(view, **{axis: view[axis] - v})
                 item["binding"] = worker.E.binding(item)
                 records.append(item)
         trials = worker.summarize(records, doc)
@@ -1031,6 +1102,8 @@ class Gates(unittest.TestCase):
             self.assertGreater(net.terms["direction"].detach(), 0)
             response = worker.record_intervention(net, {"source": "hypersim"}, spec, "direction")
             self.assertGreater(response["response"], 0)
+            worker.E.response(response)
+            worker.E.endpoint(spec, dict(endpoint_atol=1.0e-5))
             net.intervention = None
             inp["a8_bg"].fill_(True)
             with self.assertRaisesRegex(ValueError, "background"):

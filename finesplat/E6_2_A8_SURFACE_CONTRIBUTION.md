@@ -1,6 +1,6 @@
 # E6-2-A8 · 真实表面可见贡献与跨视角联合精修
 
-**2027-01-01 · 第四轮方案保持不变，[第一轮代码审查修复与本地证据](#a8-fix1)已回填，交独立复审。** [新增 2 项 P0、4 项 P1 及掩码隔离验收](#a8-review4)，保留第二、三轮清单。[本地实现和验证范围](#a8-code)已记录。真实 HS 训练标签、独立清单、GPU 对拍与标定待验，未启动训练。按[七源配方](#a8-data)从 A5 60K EMA 独立起步，Hypersim 20%、DL3DV 30%、WildRGB-D 5% 覆盖全部 46 类。保持网络和部署流程，单组 20K 余弦周期，2K 查趋势，5K 停下评测。文中 A6 数字均指原 5K 曲线，A6 独立 60K 曲线与 A7 各自推进。
+**2027-01-01 · 第四轮方案保持不变，[第一轮](#a8-fix1)和[第二轮代码修复](#a8-fix2)已回填，本地 59 项通过，交独立复审。** [新增 2 项 P0、4 项 P1 及掩码隔离验收](#a8-review4)，保留第二、三轮清单。[本地实现和验证范围](#a8-code)已记录。真实 HS 训练标签、独立清单、GPU 对拍与标定待验，未启动训练。按[七源配方](#a8-data)从 A5 60K EMA 独立起步，Hypersim 20%、DL3DV 30%、WildRGB-D 5% 覆盖全部 46 类。保持网络和部署流程，单组 20K 余弦周期，2K 查趋势，5K 停下评测。文中 A6 数字均指原 5K 曲线，A6 独立 60K 曲线与 A7 各自推进。
 
 [四项损失](#a8-loss) · [同层 ED 与局部 Chamfer](#a8-ed) · [标定](#a8-calib) · [T1–T43](#a8-tests) · [验收](#a8-gates) · [首轮证据](#a8-evidence) · [第二轮 PLY](#a8-ply) · [第三轮实测与反例](#a8-evidence3) · [第四轮 HS 复算与反例](#a8-evidence4) · [代码、回归与未验项](#a8-code)
 
@@ -1093,3 +1093,50 @@ bash -n ../dubai_h100/37_e6_2_a8.sh
 2. 训练帧可显式提供 material_exclude_path、rgb_exclude_path、thin_frame_path、finger_gap_path、reflection_path。只进入 A8 新字段。反光和材质排除几何，已知 RGB 错配另排除边缘，手部沿用原位图。缺标是未知，不能把空集记为已通过。data 复核新增 material_masks、rgb_exclusions。不得修改原始数据或借用留出标签。
 3. 后续获授权后，在原 parity 外以独立 A8_OUT 运行 [37 入口](../dubai_h100/37_e6_2_a8.sh) 的 `tile` 模式。原生 CUDA 小图对拍成功后才在第一个固定 HS 窗做无更新前后向，报告耗时与显存。该窗临时 Q25=0 仅用于标定前性能检查，不参与预算。data 审核的 tile_parity 须指向该阶段 result.json。等深身份反例与 CUDA 小图检查各自独立。
 4. calibration 复核增加 anchor_coverage、thin_edges、SH_response、shadow_regression，原 T1–T43 和其它检查全部保留。初始非零副本使用已配置调度器 base_lrs，不推进训练。200 步连续与续接路径均需保留最终完整断点。若真实窗口碰到不可达、过度抑制、梯度异常或显存不足，停下复核，不放宽条件。
+
+<a id="a8-fix2"></a>
+## 14. 第二轮代码审查修复与本地复验（2027-01-01）
+
+代码审查基线为 `c7e4fd6f`，上轮证据见 [§13](#a8-fix1)。编号沿用代码审查，独立于方案审查。保留第四轮方案、网络、部署、四项损失、原始评测、七源配方、单组 20K 和 5K 停评。未确定系数，未启动训练。以下数字来自本地 CPU、合成场景和故障注入。
+
+### 14.1 逐项回归
+
+原 [177](177_check_a8.py) 27 项和 [177b](177b_check_a8_review.py) 18 项方法均保留。正例补上新的观测和资源证据。新增 [177c](177c_check_a8_review.py) 14 项。下表给出可复跑的方法名，省略 test_。
+
+| 代码审查项 | 修复前的证据 | 本轮实现与本地结果 |
+|---|---|---|
+| P0-F | 小图没有 extent，2.0 变成 CPU [1] 张量，与模拟 CUDA 比较报错 | [in_extent](a8_stream.py) 保留标量或使用同设备的逐点范围。extent_device 走小图回退并用 FakeTensor 检查两种设备路径。CUDA 未实测。 |
+| P0-B | 64² 台阶 2.0006→2.1286 m，容差 0.0106 m。远处平滑相连时，背景贡献 0.011585 被记为 unknown，报警 0 | [cross_layer](a8_stream.py) 按局部有效路径、跳变方向及锚点前后关系判定，去掉不同连通域的必要条件。connected 中两种连通方式的 leak 都从 0.001182 升到 0.011585，A 从 0.951037 升到 0.961440，m 为 0.949854，报警均为 1。缺测、排除区、平滑斜面不报。 |
+| P0-E | 16²×4 只有 1024 个候选，原两档均只产生 1 块。强制全部放行仍能通过 | [conflict_oracle](a8_parity.py) 保留原 48 条贡献和 2048 / 32768 两档，另加上限 16，CPU 实际 8 块。两台相机的解析投影、独立稠密反传与生产 VJP 正反顺序累加对照，1 个否决、1 个放行。multiblock、broken_veto 能检出恒真否决。原 CUDA 索引与解析排序对比待验。 |
+| P0-C | 614 条普通 B 缺梯度、81 条 opacity 实际为零、216 条 offset 反向、614 条风险缺失，重签摘要都能通过。19 条物理记录均无有效点也能通过 | [证据校验](a8_evidence.py) 检查固定窗口、索引、行、轴、单位、符号、绝对幅度、端点误差、直接梯度和各参数组。用逐视图记录和有符号点积重算风险。物理表核对资格、GT、命中、MAE、SH 几何不变性及 C/N 误差。生成与 [consume](176_train_a8.py) 都复核。consumer_faults、signed_units、empty_physical 拒绝上述异常，原 T15 替身还核验了真实输出记录格式。 |
+| P0-C 尺度 | FP32 的 5.7−6.9 为 −1.2000002861，截断值为 −1.2000000477。三档均可报零端点误差 | [clamp_report、scale_boundary](a8_calibration.py) 记录截断前后两侧、等值、饱和、退回和非零雅可比。scale_640 的 5.4 / 5.7 / 5.8 实际尺度约 0.223130 / 0.301194 / 0.301194，非零导数 640 / 640 / 0。对截断算子单独测试 nextafter 左、精确等值、右，结果为非零、非零、零。 |
+| P0-D、P1-I | 删除 extension 或 lr_lambdas 并重算指纹，恢复报错时模型已变为 9，步数分别为 100 / 0 | [State.restore](a8_state.py) 验收结构、阶段、审批和里程碑后安装。保留完整状态及 RNG，任一卡安装失败或安装后指纹不一致都撤销。failed_install、collective_faults 覆盖缺项、迟发错误、跨卡差异和里程碑拒绝。 |
+| P1-C | 96 个副本的 B 清空仍能通过，错步数未拦截 | [shadow_gate](a8_calibration.py) 按来源验 B 的共享、DPT、整头及行组，记录副本来源、步数、历史动量和实际学习率。DL3DV 不生造几何梯度。consumer_faults 拒绝空 B 和错步数。 |
+| P1-E、P1-J | 梯度分配异常时其他卡可能先进入归约，日志在更新后写入 | [reduce_grads、State.update](a8_state.py) 先备齐全组再同步归约。日志写入纳入更新事务，失败回退日志位置。加载、摘要和恢复阶段同步异常。collective_faults 双进程 Gloo 注入单卡分配失败及非有限日志，均未提交坏步。不能保证硬件中断或通信器失效后的进程内恢复。 |
+| P1-F、P1-G、P1-K | 32 个自然窗没有锚点、静默统计和细结构证据仍能通过 | [label_support](a8_data.py) 把 C/N 声明帧数与像素数写入固定窗口。标定核对 10 个来源、15 个目标、锚点分区、逐视图覆盖、静默面积和细结构响应。label_status 区分缺标、已标但空、存在像素。每组每尺度的手、镜框、指缝、反光细边须在固定自然窗集合上有有效响应。真实标注不足会阻断，不借用验证标签。 |
+| P1-H、资源预检 | 每轴扰动覆盖 640/640 合格点。按 1,474,560 点×256 tile×12 字节估算，仅键与 ID 就需 4.21875 GiB/视角 | [resources](a8_resources.py) 对原生相交表分配前计数，复核实际数量和最长链。resource_limits、native_bins、pressure_pipeline 验证合成状态、上限拒绝和 8 个模拟 rank 的 3 轴×3 档调度。未测 H100。 |
+
+原 P0-A 与 P1-A/B/D 继续执行缺失/负代理、1/729 混合异常、无区域网格和六深度源 3K 双向梯度回归。T1–T43 及独立人工复审要求保留。自动校验不能证明原始测量的真实性，仍需抽查扰动索引、原始渲染、分母与日志。
+
+### 14.2 资源与执行边界
+
+- 用实际 YAML 和同级 2Xplat 在 CPU 初始化网络，保留 VGG 结构但跳过权重读取，手工建立第 100 步形状的合成动量。可训练参数 239,570,432。原整份快照估算约 4.70 GiB。逐步快照只复制可更新参数、对应 EMA、AdamW 与元数据，实测张量字节为 958,281,728 + 958,281,728 + 1,916,564,104 = 3,833,127,560（3.57 GiB）。完整断点安装仍用完整备份。上述数字不含激活、分配器与 CUDA 工作区。
+- 分组 CPU 向量按当前 FP32 布局估算，16 组约 14.30 GiB，19 组约 16.98 GiB，八卡深度源并发约 135.87 GiB。单卡标定累计向量还可能增加约 12.5 GiB。主机门禁用八个进程各自峰值 RSS 之和，实际作业还要留出数据进程及系统余量。
+- 本轮结束交独立代码审查。另获授权后按 §12.4 的隔离路径重建 data，核验七源及新掩码，做 parity、tile、physical 和新增的 `bash dubai_h100/37_e6_2_a8.sh resources`。各阶段沿用独立 A8_OUT、A8_UPSTREAM、A8_INIT、A8_MANIFEST、A8_POLICY 和 VGG 来源。resources 需要八卡分配，使用第一固定 HS 窗、临时 Q25=0、合成动量、三个 AdamW 副本及完整回滚快照探针，不更新学生。三个轴的九档压力探针分配给八个进程，记录相交数量、链长、可达数、耗时、设备峰值和主机峰值。该探针不替代全量 B 表、真实 200 步及 100→200 跨目录恢复。
+- [预登记模板](configs/stage1/a8_review_policy.example.json) 的 resource_limits 需要 GPU 分配与保留字节上限、主机总字节上限、单次相交数及最长链上限。未给默认放行值。data 和 calibration 两次审核均需 resources 证据。候选目录同时保留 resources.json、physical.jsonl 及原标定文件，消费时重新读回。旧快照、清单、审批和标定不得混用。没有数据或性能实测结论，没有 GPU 放行。
+
+### 14.3 本地复跑
+
+WSL finesplat 环境及隔离依赖，仓根进入 finesplat 后执行。首批 10 个新增测试在修复前有 18 个失败断言和 3 个错误，退出码 1，含缺少新接口。新增标注状态用例在补接口前也退出 1。回归中对优化器 step 的替身会触发 PyTorch 调度器警告。
+
+```bash
+cd finesplat
+export CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=2 PYTHONDONTWRITEBYTECODE=1
+python -m unittest -v 177_check_a8 177b_check_a8_review 177c_check_a8_review
+python -m py_compile a8_*.py 17[5-8]*a8*.py
+ruff check --no-cache --select E9,F,B023,PLE a8_*.py 17[5-8]*a8*.py
+python -m json.tool configs/stage1/a8_review_policy.example.json >/dev/null
+bash -n ../dubai_h100/37_e6_2_a8.sh
+```
+
+联合回归 59/59 通过，复跑 51.181 秒，退出码 0。编译、指定静态规则、JSON 和 Shell 检查均退出 0。实机资源、CUDA 光栅、NCCL、真实标签和标定仍待复审后验证。

@@ -189,9 +189,139 @@ def oracle(device, opts, grad_tol, native=True):
             "background derivative",
         )
     return dict(
+        **conflict_oracle(device, opts, grad_tol, native),
         contributions=count,
         backend="gsplat" if native else "CPU",
         caps=[2048, 32768],
         norms={k: float(v.norm()) for k, v in paths.items()},
         used=float((allow * keep).norm()),
     )
+
+
+def conflict_oracle(device, opts, grad_tol, native):
+    """Two distinct cameras. The front point helps one view and obscures the other."""
+    from a8_model import base
+
+    h = w = 16
+    x = torch.tensor([[0.0, 0.0, 3.0], [0.0, 0.0, 3.012]], device=device)
+    z = x.new_tensor([0.3, -0.4]).requires_grad_()
+    k = x.new_tensor([60.0, 60.0, 8.0, 8.0])
+    R = torch.eye(3, device=device)
+    uv = G.coordinates(h, w, k)
+    v = G.xyzray(uv, k, R)
+    records = []
+    for offset, depth, weight in [(0.0, 2.9865, 0.6), (0.013, 3.0154, 0.4)]:
+        pose = torch.eye(4, device=device)
+        pose[0, 3] = offset
+        gt = depth / v[..., 2]
+        ok = torch.ones_like(gt, dtype=torch.bool)
+        t = G.view(gt, ok, k, pose, 0.01, 0.005, ~ok, ok)
+        # Each analytic plane has an independent GT witness at its own depth.
+        G.verify_views([t, t], 2)
+        anchor = x.clone()
+        anchor[:, 2] = depth
+        a = SimpleNamespace(x=anchor, uv=G.project(anchor, R, t.o, k)[0], good=ok[0, :2])
+        ass = S.layer(t, [t], [a], anchor[None])
+        rel = x - pose[:3, 3]
+        center = k[:2] * rel[:, :2] / rel[:, 2:] + k[2:]
+        # Analytic pinhole projection of isotropic Gaussians (classic, eps2d=0.3).
+        var = ((k[0] * torch.exp(k.new_tensor(-6.9))) / rel[:, 2]).square()
+        conics = torch.stack(
+            [1 / (0.3 + var * (1 + (offset / rel[:, 2]).square())), var * 0, 1 / (0.3 + var)], 1
+        )
+        if native:
+            from gsplat.cuda._wrapper import rasterize_to_indices_in_range
+
+            f = SimpleNamespace(
+                xyz=x[None],
+                rotation=k.new_tensor([1.0, 0, 0, 0]).expand(1, 2, 4).contiguous(),
+                scale=torch.full_like(x[None], -6.9),
+                opacity=(z.detach() / 0.28209479177387814).view(1, 2, 1, 1),
+            )
+            ed, A, metas = base.A4.rasterize_depth_or_z(
+                f, pose[None], k[None], h, w, 0.01, 1e6, 0, mode="ray", return_meta=True
+            )
+            meta = metas[0]
+            ids, pixels, _ = rasterize_to_indices_in_range(
+                0,
+                1,
+                torch.ones_like(A),
+                meta["means2d"],
+                meta["conics"],
+                meta["opacities"],
+                w,
+                h,
+                meta["tile_size"],
+                meta["isect_offsets"],
+                meta["flatten_ids"],
+            )
+            for name, expected in [("means2d", center), ("conics", conics), ("opacities", z.sigmoid())]:
+                torch.testing.assert_close(
+                    meta[name].reshape_as(expected), expected, rtol=0, atol=opts["atol"]
+                )
+        else:
+            meta = dict(
+                means2d=center,
+                conics=conics,
+                opacities=z.detach().sigmoid(),
+                radii=torch.ones(2, 2, device=device),
+                flatten_ids=torch.arange(2, device=device),
+                isect_offsets=torch.zeros(1, device=device, dtype=torch.long),
+            )
+        dxy = uv[:, :, None] - center
+        alpha = z.sigmoid() * torch.exp(-0.5 * (dxy.square() * conics[:, ::2]).sum(-1))
+        alpha = alpha.masked_fill(alpha < 1 / 255, 0)
+        pix, idx = torch.where(alpha.reshape(-1, 2) > 0)
+        if native:
+            order = pixels.argsort(stable=True)
+            require(torch.equal(pixels[order], pix) and torch.equal(ids[order], idx), "analytic order")
+        compare_chain(meta, h, w, idx, pix, opts["atol"])
+        r = (x[:, 2] - depth).abs() / t.tau[..., None]
+        u = (2 * r - 1).clamp(0, 1)
+        score = (1 - u).square() * (1 + 2 * u)
+        s = alpha[..., 0] * score[..., 0] + (1 - alpha[..., 0]) * alpha[..., 1] * score[..., 1]
+        loss = ((1 - s) * t.ms).sum() * weight / t.ms.sum()
+        full, partial = torch.autograd.grad(loss, (z, alpha), retain_graph=True)
+        allow = torch.autograd.grad(alpha, z, partial * (r < 1))[0]
+        records.append((t, ass, meta, weight, full, allow))
+    full = sum(r[4] for r in records)
+    allow = sum(r[5] for r in records)
+    keep = (allow * full > 0) & (allow.abs() > opts["noise"]) & (full.abs() > opts["noise"])
+    conflict = (full * allow < 0) & (allow.abs() > opts["noise"]) & (full.abs() > opts["noise"])
+    require(
+        conflict.any() and keep.any() and records[0][4][0] * records[1][4][0] < 0, "vacuous cross-view probe"
+    )
+    blocks = 0
+    for cap in (16, 2048, 32768):
+        for order in (records, records[::-1]):
+            coeff = {
+                n: torch.zeros_like(x if n in ("surface", "ray") else z)
+                for n in ("surface", "ray", "allow", "full", "guard", "eligible")
+            }
+            for t, ass, meta, weight, _, _ in order:
+                local = dict(opts, tile_entries=cap)
+                n = sum(1 for _ in S.tiles(meta, h, w, cap))
+                require(n > 1 if cap == 16 else n == 1, "did not exercise chunk boundary")
+                blocks = max(n, blocks)
+                m, bad = S.reduce_view(t, ass, x, meta, local)
+                ref = dict(S=torch.ones_like(t.d), A=torch.zeros_like(t.d), m=torch.zeros_like(t.d))
+                with torch.no_grad():
+                    S.vjp(
+                        t,
+                        ass,
+                        x,
+                        z.detach(),
+                        meta,
+                        bad,
+                        m,
+                        ref,
+                        local,
+                        ref["S"],
+                        dict(surface=weight, ray=t.d * 0),
+                        coeff,
+                    )
+            actual, used = S.finalize(coeff, opts["noise"])
+            require(torch.equal(actual, keep), "cross-view veto mismatch")
+            for a, b in [(coeff["full"], full), (coeff["allow"], allow), (used, allow * keep)]:
+                torch.testing.assert_close(a, b, atol=grad_tol, rtol=0)
+    return dict(blocks=blocks, conflicts=int(conflict.sum()), kept=int(keep.sum()), cameras=2, split_cap=16)

@@ -6,8 +6,8 @@ mode="$1"
 shift || exit 2
 case "$mode" in
     data|parity|tile|physical|calibrate|eval) workers=1 ;;
-    preflight|short|resume) workers=8 ;;
-    *) echo "❌ expected data, parity, tile, physical, calibrate, preflight, short, resume or eval" >&2; exit 2 ;;
+    resources|preflight|short|resume) workers=8 ;;
+    *) echo "❌ expected data, parity, tile, physical, calibrate, resources, preflight, short, resume or eval" >&2; exit 2 ;;
 esac
 : "${A8_OUT:?set A8_OUT to a new absolute directory}"
 : "${A8_UPSTREAM:?set A8_UPSTREAM to the original 2Xplat}"
