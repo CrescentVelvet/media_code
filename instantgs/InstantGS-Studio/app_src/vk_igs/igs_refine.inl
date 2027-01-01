@@ -5,6 +5,8 @@ bool PackStudioSplats(const Trainer &model,bool fixedPool,bool aniso,bool rotate
     for (auto &g:model.gs) {
         if (!fixedPool && g.alpha<.04f) continue;
         if (!std::isfinite(g.p.dot(g.p)+g.color.dot(g.color)+g.sigma+g.alpha+g.sigmaY+g.sigmaZ)) return false;
+        if(!(g.alpha>0.f && g.alpha<1.f && g.sigma>0.f) ||
+           (aniso && !(g.sigmaY>0.f && g.sigmaZ>0.f))) return false;
         GaussianSplat s;
         s.x=g.p.x; s.y=g.p.y; s.z=g.p.z;
         if(axes) { axes[0].push_back(s.x); axes[1].push_back(s.y); axes[2].push_back(s.z); }
@@ -94,7 +96,7 @@ struct IdleCoverage {
         bool ready=false;
     };
     std::array<Sample,8> samples{};
-    bool enabled=false,steady=false;
+    bool enabled=false,steady=false,feedback=false;
 
     void observe(const IgsVkTrainer &gpu,unsigned view,bool second) {
         if(!enabled || view%5!=2 || view>=40)return;
@@ -174,7 +176,7 @@ struct ViewerTraining {
         // experiment, but avoid the transient quality dip on balanced models.
         if(base==600 && done<80) return true;
         std::vector<IgsGaussGpu> state;
-        if(!gpu->ReadState(state,error,true)) return false;
+        if(!gpu->ReadState(state,error,!cover.feedback || done==endStep)) return false;
         Trainer model;
         model.gs.resize(state.size());
         model.enableRotation();
@@ -187,6 +189,22 @@ struct ViewerTraining {
                 model.extra[i].coeff[k]=V{v.x,v.y,v.z};
             }
         });
+        if(cover.feedback && done<endStep) {
+            // Let the next 80 pairs re-fit colours to the changed opacity.
+            // Export-only omissions stay resident for the next density test.
+            for(size_t i=0;i<state.size();++i) {
+                const float a=model.gs[i].alpha;
+                auto &g=state[i];
+                if(a<.04f || a==g.colorAlpha[3])continue;
+                g.colorAlpha[3]=a;
+                // Zero is also the sentinel for uninitialised axis averages.
+                // Activating it without valid axes would collapse unseen points.
+                if(g.corr[2]>0.f)g.corr[2]=a;
+            }
+            if(!gpu->RestoreGeometry(state,{})) {
+                error="Cannot restore idle coverage"; return false;
+            }
+        }
         std::vector<GaussianSplat> splats;
         if(!PackStudioSplats(model,false,true,true,splats,nullptr) || splats.empty()) return false;
         ClampStudioAxes(splats,cameras);
