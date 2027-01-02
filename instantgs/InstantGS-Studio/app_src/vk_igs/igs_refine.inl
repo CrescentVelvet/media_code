@@ -249,7 +249,7 @@ struct IdleDepth {
     bool soften=false;
     unsigned softened=0,extended=0;
     float extent=0;
-    bool needDark=false;
+    bool needDark=false,balance=false;
     // Expand along the two longer local axes, keeping the narrow axis,
     // orientation and centre. Never grow a weak foreground obstruction.
     bool extend(Gaussian& g,const Vote& v) const {
@@ -263,6 +263,9 @@ struct IdleDepth {
         if(*b<*c)std::swap(b,c);
         *a*=factor;
         *b*=factor;
+        // A larger footprint adds light even at fixed opacity. Approximate
+        // the training-view DC correction without changing SH1..3 or Adam.
+        if(balance)g.color=g.color*(1.f-.75f*(factor-1.f));
         return true;
     }
 

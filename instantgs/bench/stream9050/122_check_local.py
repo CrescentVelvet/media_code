@@ -190,6 +190,9 @@ int main() {
     assert(!depth.extend(patch,gate));
     gate.front=0;
     assert(depth.extend(patch,gate) && patch.sigma>2 && patch.sigmaY==1 && patch.sigmaZ>3);
+    depth.balance=true;
+    patch.color={1,1,1};
+    assert(depth.extend(patch,gate) && std::abs(patch.color.x-.925f)<1.e-6f);
     depth.extent=0;
     depth.compensation=.18f;
     depth.enabled=false;

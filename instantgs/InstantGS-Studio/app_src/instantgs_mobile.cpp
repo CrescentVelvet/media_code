@@ -2924,6 +2924,7 @@ void Execute(void *,void *ptr) {
     const int sheet=softFront?knob("_SHEET",16):0;
     if(sheet<0)return fail("Invalid surface expansion");
     const bool litGap=sheet && j.name.find("_LITGAP")!=std::string::npos;
+    const bool areaDC=sheet && j.name.find("_AREADC")!=std::string::npos;
     unsigned primaryCount=0,primaryFilled=0,primarySoftened=0,primaryExtended=0;
     std::array<bool,40> sampled{};
     double primaryMs=0;
@@ -3749,6 +3750,7 @@ void Execute(void *,void *ptr) {
         layers.compensation=.01f*layerGain;
         layers.extent=.01f*sheet;
         layers.needDark=litGap;
+        layers.balance=areaDC;
         layers.publish(model,*primary,model.depthUnit);
         primaryFilled=layers.filled;
         primarySoftened=layers.softened;
@@ -4008,6 +4010,7 @@ void Execute(void *,void *ptr) {
             session->layers.compensation=.01f*layerGain;
             session->layers.extent=.01f*sheet;
             session->layers.needDark=session->cover.measureGap=litGap;
+            session->layers.balance=areaDC;
             session->layers.enabled=session->local.enabled && j.name.find("_DEPTHVOTE")!=std::string::npos;
             int cells=0;
             for(size_t i=0;i<session->cover.samples.size();++i) {
