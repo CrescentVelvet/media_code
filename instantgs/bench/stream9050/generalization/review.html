@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>InstantGS · 六组留出视角对比</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:24px;max-width:1180px;background:#11171c;color:#edf2f7;font:15px/1.6 system-ui,sans-serif}
+h1{font-size:clamp(22px,3vw,32px);margin:0}p{color:#b4c5d2;margin:5px 0 15px}
+section,header,nav,footer{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{justify-content:space-between}nav{margin:14px 0}figure{margin:0;flex:1;min-width:0}select,button{padding:9px 14px;background:#233340;color:inherit;font:inherit;border:1px solid #425365;border-radius:8px;cursor:pointer}
+img{display:block;width:100%;margin-top:8px;aspect-ratio:1;object-fit:contain;background:#080e12}
+figure select{width:100%}#view{flex:1}output{color:#7fe4cf;font-variant-numeric:tabular-nums;display:block;margin:7px 0}footer{margin-top:12px}
+button:hover,select:hover{border-color:#7fe4cf}
+@media(max-width:650px){body{padding:12px}section{gap:7px}output{font-size:12px}button,select{padding:6px}}
+</style>
+<main>
+<header><h1>InstantGS · 留出视角对比</h1><select id="scene" aria-label="场景"></select></header>
+<p>麒麟 9050　·　40 个训练视角　·　首版 600 步　·　SH3　·　电脑渲染手机模型</p>
+<nav><button id="prev">上一帧</button><input id="view" aria-label="留出视角" type="range" min="0" max="4" value="0">
+<button id="next">下一帧</button><span id="status"></span></nav>
+<section>
+<figure><select id="left" aria-label="左侧版本"></select><img id="a" alt="左侧对比图"><output id="ma"></output></figure>
+<figure><select id="right" aria-label="右侧版本"></select><img id="b" alt="右侧对比图"><output id="mb"></output></figure>
+</section>
+<footer><button id="original">原图与最终版</button><button id="refine">查看续训前后</button><button id="axes">只比较尺寸保护</button><button id="swap">左右互换</button></footer>
+<p>PSNR 越高，渲染与留出原图越接近。左右使用同一相机，评分分辨率 336²。尺寸保护对照来自同一训练状态，背景框和主体框只用于评分。等待时间来自关闭取景的素材回放。</p>
+</main>
+<script>
+const data=/*DATA*/[];
+const el=id=>document.getElementById(id);
+const modes={gt:"留出原图",scene:"首版",refine80:"续训 +80",refine160:"续训 +160",raw:"续训 +240 · 关尺寸保护",refine240:"续训 +240 · 开尺寸保护"};
+function show(){
+  const s=data[+el('scene').value],i=+el('view').value,f=s.frames[i];
+  el('status').textContent=(i+1)+'/5　帧 '+f.frame+'　拍后 '+s.seconds.toFixed(3)+' 秒';
+  function draw(side,image){
+    const v=f[el(side).value];
+    el(image).src=v.src;
+    el('m'+image).textContent=v.metrics?['全图',s.kind,'背景'].map((k,j)=>k+' '+v.metrics[j].toFixed(3)).join('　')+' dB':'参考图像';
+  }
+  draw('left','a');draw('right','b');
+}
+function pair(a,b){el('left').value=a;el('right').value=b;show()}
+data.forEach((s,i)=>el('scene').add(new Option(s.name,i)));
+for(const side of ['left','right'])for(const [k,v] of Object.entries(modes))el(side).add(new Option(v,k));
+for(const id of ['left','right','view','scene'])el(id).oninput=show;
+el('prev').onclick=()=>{el('view').value=(+el('view').value+4)%5;show()};
+el('next').onclick=()=>{el('view').value=(+el('view').value+1)%5;show()};
+el('original').onclick=()=>pair('gt','refine240');
+el('refine').onclick=()=>pair('scene','refine240');
+el('axes').onclick=()=>pair('raw','refine240');
+el('swap').onclick=()=>pair(el('right').value,el('left').value);
+if(data.length)pair('gt','refine240');
+</script>
+</html>
