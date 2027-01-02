@@ -74,6 +74,23 @@ def materialize(reference):
         inject(target / "gs_ar_capture.h", decl,
                'bool SnapshotRollingClip(const std::string& path, int count);\n' + decl)
         front = target / "gs_frontend.cpp"
+        # Only the full InstantGS camera set may request the second solve.
+        sfm = target / "gs_frontend_ar_sfm.inc.h"
+        inject(sfm, 'std::vector<ArMatchedPair> *beforeRefine = nullptr) {',
+               'std::vector<ArMatchedPair> *beforeRefine = nullptr, bool orbitRetry = false) {')
+        inject(front, 'memo && prefixRequest ? &beforeRefine : nullptr);',
+               'memo && prefixRequest ? &beforeRefine : nullptr, cfg.instantGS && cfg.igsTrajectory>=2);')
+        inject(sfm, '                               const ArFocalRefineConfig *focalCfg = nullptr) {\n    const int N = static_cast<int>(out.registered.size());',
+               '                               const ArFocalRefineConfig *focalCfg = nullptr, bool orbitRetry = false) {\n    const int N = static_cast<int>(out.registered.size());')
+        inject(sfm, 'const bool refinedOk = RefineArWithPriors(kpts704, verifiedPairs, res, &frames, rgb1008ByKf, enableIcLk, focalCfg);',
+               'const bool refinedOk = RefineArWithPriors(kpts704, verifiedPairs, res, &frames, rgb1008ByKf, enableIcLk, focalCfg, orbitRetry);')
+        inject(sfm, '    auto validateAndPublish = [&](const std::vector<Mat3> &RsVal,',
+               '    bool retrying = false;\n    auto validateAndPublish = [&](const std::vector<Mat3> &RsVal,')
+        inject(sfm, '        if (groups[main] < required) return false;',
+               '        if (groups[main] < required) return false;\n        if (retrying && groups[main] != nc) return false;')
+        shutil.copy2(app / "igs_orbit_refine.inl",target / "igs_orbit_refine.inl")
+        inject(sfm, '    if (focalOptActive || std::abs(alpha) > 1e-9) {\n        return validateAndPublish(',
+               '    #include "igs_orbit_refine.inl"\n    if (focalOptActive || std::abs(alpha) > 1e-9) {\n        return validateAndPublish(')
         entry = 'std::string RunPoseFrontendImpl(const PoseFrontendConfig &cfg) {'
         inject(front, entry, entry + r'''
     const bool rolling = cfg.instantGS && cfg.workDir.size()>8 &&
