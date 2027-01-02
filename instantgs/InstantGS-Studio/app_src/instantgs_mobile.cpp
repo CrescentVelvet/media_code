@@ -3147,14 +3147,18 @@ void Execute(void *,void *ptr) {
     // Balanced poses arrive asynchronously (10/12, 24, 32, 40).
     // Only the fixed 600-step plan may coalesce short submissions.
     const bool liveBatch=goal && cover && parallelBuild && j.name.find("_BATCH02")!=std::string::npos;
-    // Measure a fixed window after start-up, before the next pose
-    // publication. Keep the normal curve if that window was interrupted.
-    const bool paceGrowth=liveBatch && curve==26 && quarterSteps==300 &&
+    // Commit a complete prefix at a step boundary rather than on CPU
+    // completion. The regular grid leaves 9/11/10 steps before split 228,
+    // split 324 and reset 390. Never block the camera publication thread.
+    bool poseGrid=liveBatch && n==10 && quarterSteps==300 && curve==26 &&
+        densifyStart==60 && densifyInterval==24 && densifyEnd==450 && !guardSplit &&
+        j.name.find("_POSEGRID")!=std::string::npos;
+    const bool paceGrowth=liveBatch && !poseGrid && curve==26 && quarterSteps==300 &&
         splitStart==10 && splitEnd==75 && freq==25 && j.name.find("_PACED")!=std::string::npos;
     const bool paceBySpan=paceGrowth && j.name.find("_CADENCE")!=std::string::npos;
     double paceBegin=0, paceMs=0, frameMs=0;
 #ifndef IGS_REPLAY
-    if(paceBySpan && (n==10 || n==12)) {
+    if((paceBySpan || poseGrid) && (n==10 || n==12)) {
         // Only read the immutable, already published prefix. No camera calls.
         std::vector<ArFrameMetaRecord> frames;
         if(ReadArFramesMeta(window+"/ar_frames_meta.bin",frames) && frames.size()==size_t(n)) {
@@ -3166,6 +3170,14 @@ void Execute(void *,void *ptr) {
         }
     }
 #endif
+    // A short arc (estimated 40-frame duration under 7.8 seconds)
+    // needs the complete set earlier. Select once from capture timestamps,
+    // never from CPU/GPU completion times. Both grids preserve all splits.
+    const bool shortGrid=poseGrid && frameMs>0 && frameMs<200.;
+    const auto gridEnd=[&] {
+        if (shortGrid) return n==10 ? 177 : n==24 ? 253 : n==32 ? 313 : lowSteps;
+        return n==10 ? 219 : n==24 ? 313 : n==32 ? 380 : lowSteps;
+    };
     // Approach the requested population smoothly over three splits.
     // Preserve the measured early pace and the last 120k capacity.
     const int midCurve=goal && cover && pairSteps==600 && quarterSteps==300 &&
@@ -3208,6 +3220,10 @@ void Execute(void *,void *ptr) {
                             locked=LiveLeaf(input.rawPaths[i])==LiveLeaf(next.rawPaths[i]);
                         if(!locked)adjusted.clear();
                     }
+                    // A short capture can skip a prefix. Never wait for a
+                    // missing one or apply a boundary to the wrong camera set.
+                    if(poseGrid && (count!=size_t(n==10?24:n==24?32:40) || final!=(count==40)))
+                        poseGrid=false;
                     finalQueued=final;
                     buildStep=step;
                     // Deferred fallback also handles thread resource pressure.
@@ -3219,6 +3235,7 @@ void Execute(void *,void *ptr) {
                 }
             }
             if(building.valid() && (!locked || step>=QuickPosePlan::limit(n)) &&
+               (!poseGrid || step>=gridEnd()) &&
                (finalQueued || step>=poseBarrier(step)) && (step>=lowSteps ||
                 building.wait_for(std::chrono::seconds(0))!=std::future_status::timeout)) {
                 const double change=MonoNowMs();
@@ -3293,7 +3310,7 @@ void Execute(void *,void *ptr) {
             }
             // Pace by actual registered cameras. Save mid-resolution
             // slots for late surfaces and every HD step for the final poses.
-            const int prefixEnd=locked?QuickPosePlan::limit(n):!quickLive?lowSteps:
+            const int prefixEnd=locked?QuickPosePlan::limit(n):poseGrid?gridEnd():!quickLive?lowSteps:
                 (n<16?60:n<24?80:n<32?128:plus36 && n<36?150:lowSteps-reserveMid);
             if(!finalized && step>=prefixEnd) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(4));
@@ -3320,7 +3337,7 @@ void Execute(void *,void *ptr) {
                 if (finalQueued) limit=segmentLimit;
                 else if (step<quarterSteps && lastPairMs>0 && lastPairMs<=14. && !building.valid())
                     limit=std::min(segmentLimit,2);
-                limit=std::min(limit,lowSteps-step);
+                limit=std::min(limit,(poseGrid?gridEnd():lowSteps)-step);
             }
             if (timed) {
                 const double remain=stopMs-(MonoNowMs()-budgetStart);
@@ -4082,6 +4099,8 @@ void Execute(void *,void *ptr) {
                <<R"(,"previewGrouped":)"<<previewGrouped<<R"(,"postGrouped":)"<<postGrouped
                <<R"(,"previewPeakMs":)"<<previewPeakMs
                <<R"(,"peakChunkMs":)"<<peakChunk<<R"(,"earlyTicks":[)"<<earlyTimes.str()<<']';
+    if(poseGrid)r<<R"(,"poseGrid":true,"growthCurve":)"<<growthCurve
+                 <<R"(,"captureIntervalMs":)"<<frameMs;
     if(paceGrowth)r<<R"(,"paceMs":)"<<std::setprecision(10)<<paceMs
                     <<R"(,"captureIntervalMs":)"<<frameMs<<std::setprecision(6)
                     <<R"(,"growthCurve":)"<<growthCurve;
