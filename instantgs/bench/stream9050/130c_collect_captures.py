@@ -41,7 +41,28 @@ def axis_check(run):
                 scaleChanged=int(np.any(delta>0,axis=1).sum()))
 
 
+def switch_phases(key, drags, marks):
+    # Timestamps used for the phase differences are monotonic. The loader
+    # request in motion.json is a wall-clock timestamp on the UI thread.
+    if all(len(m)==11 for m in marks) and all(len(d)==11 for d in drags):
+        return  # Stream130
+    assert all(len(m)==22 for m in marks) and all(len(d)==12 for d in drags)
+    assert len({m[10] for m in marks})==3
+    for m in marks:
+        read_ms,pack,publish,start,upload,sh,sort,wait,ready,draw,total = [x/1000 for x in m[11:]]
+        assert ready in (0,1) and m[4]==3
+        assert 0<read_ms<=read_ms+pack<=publish+.01 and publish<=start
+        assert 0<sh<=upload and 0<draw and sort>0
+        # Sorting overlaps upload. Do not count it twice in the frame total.
+        other = total-start-upload-wait-draw
+        assert other>=-.01
+        yield dict(**key,extra=m[0],readMs=read_ms,packMs=pack,publishMs=publish,
+                   queueMs=round(start-publish,3),uploadMs=upload,shMs=sh,sortMs=sort,
+                   ready=int(ready),waitMs=wait,otherMs=round(other,3),drawSwapMs=draw,totalMs=total)
+
+
 def collect(root):
+    phases = []
     runs,views,levels,registrations,calibration,motion = [],[],[],[],[],[]
     orders = set()
     for c in CASES:
@@ -70,8 +91,9 @@ def collect(root):
         assert [e['to'] for e in t['stream']]==[24,32,40]
         drags = read(f/'motion.json')
         assert len(drags)==2
+        phases.extend(switch_phases(key,drags,marks))
         for obs,m in zip(drags,marks[1:],strict=True):
-            start,end,inputs,swaps,n50,n67,n100,degree,step,requested,first = obs
+            start,end,inputs,swaps,n50,n67,n100,degree,step,requested,first = obs[:11]
             assert degree==m[4]==3 and step==m[0] and requested<=start<=first<=end
             assert requested<=start<m[3]<end and 0<=n100<=n67<=n50<=swaps
             submitted = sum(start<=j[0]<end for j in jobs)
@@ -79,6 +101,12 @@ def collect(root):
                                fps=round(1000*swaps/(end-start),3),over50=n50,over67=n67,over100=n100,
                                touchDelayMs=start-requested,firstSwapObservedMs=first-start,
                                loadMs=m[9],switchMs=m[3]-requested,submitted=submitted))
+            if len(obs)==12:
+                gap = obs[11]/1000
+                assert 0<gap<=end-start and not submitted
+                for threshold,nslow in ((50,n50),(67,n67),(100,n100)):
+                    assert abs(gap-threshold)<.001 or (gap>threshold)==bool(nslow)
+                motion[-1]['maxGapMs'] = gap
         magic,n,seeds,side = struct.unpack_from('<8siii',(f/'input.bin').read_bytes())
         assert (magic,n,side)==(b'IGSINP01',40,336) and seeds>=24
         regs = read(d/'registration.json')
@@ -109,6 +137,9 @@ def collect(root):
         assert len(calib)==7 and all(r['case']==c for r in calib)
         calibration.extend(calib)
     assert len(orders)==1
+    if phases:
+        assert len(phases)==3*len(CASES)
+        save(root/'phases.csv',phases)
     for name,rows in [('runs',runs),('views',views),('levels',levels),('motion',motion),
                       ('calibration',calibration),('registration',registrations)]:
         save(root/(name+'.csv'),rows)
