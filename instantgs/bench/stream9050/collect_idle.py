@@ -40,7 +40,7 @@ def check_trace(folder, flags, key, actions):
     for i, job in enumerate(jobs):
         start, end, step, a, b, _, x, y, decay, rates, pruned, *counts = job
         assert step == i+1 and start <= end and 0 < x < 1 and 0 < y < 1
-        assert len(counts) in (0, 3, 4, 5)
+        assert len(counts) in (0, 3, 4, 5, 8, 10)
         counts = counts[:3]
         assert not pruned or step in (20, 40, 80, 160, 240)
         assert abs(decay - (.45-.15*step/80 if step <= 80 else .3-.15*(step-80)/160)) < 1.e-6

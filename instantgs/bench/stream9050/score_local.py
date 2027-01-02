@@ -13,7 +13,7 @@ from score_geometry import HERE, analyze, audit, background, depth_maps, studio
 
 
 @torch.no_grad()
-def score(root, tag, cases, *, opacity=False, hold=False, surface=False):
+def score(root, tag, cases, *, opacity=False, hold=False, surface=False, sheet=False):
     rows = []
     for case in cases:
         folder = root/case
@@ -38,7 +38,10 @@ def score(root, tag, cases, *, opacity=False, hold=False, surface=False):
         models = {}
         variants = ('raw','scene','plain','refine240') if opacity else ('raw','wide','local','refine240')
         if surface:
-            variants = ('raw','scene')
+            variants = ('raw','wide','scene') if sheet else ('raw','scene')
+        if tag=='T':
+            assert '_PAIRAX' in recipe and not hold
+            variants = ('raw','wide','refine240')
         for variant in variants:
             ply = base/(variant+'.ply')
             dest = base/'controls'/variant
@@ -55,8 +58,10 @@ def score(root, tag, cases, *, opacity=False, hold=False, surface=False):
             common &= alpha.cpu().numpy() >= .9
             mse = np.stack([np.load(dest/f'mse_{i+40}.npy') for i in range(5)])
             models[variant] = meta,facescores,geo,cv.cpu().numpy(),mse
-        if surface:
-            assert models['raw'][0]['points']==models['scene'][0]['points']
+        if tag=='T':
+            assert all(m[0]['points']>0 for m in models.values())
+        elif surface:
+            assert len({models[k][0]['points'] for k in variants})==1
         elif hold:
             # Different positions can also change the existing depth vote.
             assert all(value[0]['points'] > 0 for value in models.values())
@@ -84,7 +89,8 @@ def score(root, tag, cases, *, opacity=False, hold=False, surface=False):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root',type=Path)
-    parser.add_argument('--tag',choices=['C','D','L','M','Y','W','X','G','H','J'],default='D')
+    parser.add_argument('--tag',choices=['C','D','L','M','Y','Z','W','X','G','H','J','T'],default='D')
+    parser.add_argument('--sheet',action='store_true',help='Compare baseline, expansion and brightness-gated expansion')
     parser.add_argument('--hold',action='store_true',help='Score matched convergence controls')
     parser.add_argument('--cases',nargs='+',choices=['004','034','037'],default=['004','034','037'])
     parser.add_argument('--cached-gsplat',action='store_true')
@@ -94,7 +100,9 @@ if __name__ == '__main__':
     if args.cached_gsplat:
         import gsplat_cuda
         sys.modules['gsplat.csrc'] = gsplat_cuda
-    if args.tag in ('M','Y') and not args.hold:
+    if args.sheet and args.tag not in ('W','X','Y','Z'):
+        parser.error('Expected sheet test W, X, Y or Z')
+    if args.tag in ('M','Y') and not (args.hold or args.sheet):
         parser.error('M and Y require --hold')
     score(args.root,args.tag,args.cases,opacity=args.tag=='L' and not args.hold,
-          hold=args.hold,surface=args.tag in ('W','X','G','H','J'))
+          hold=args.hold,surface=args.sheet or args.tag in ('W','X','G','H','J','T'),sheet=args.sheet)

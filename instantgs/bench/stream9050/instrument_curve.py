@@ -4,12 +4,12 @@ import sys
 from instrument_idle import patch
 
 
-def instrument(scratch):
+def instrument(scratch, *, timing_only=False):
     main = scratch.resolve()/'entry/src/main'
     if (scratch/'.git').exists() or 'studio_stream60' not in (main/'ets/services/StudioStore.ets').read_text(encoding='utf8'):
         raise ValueError('Expected isolated replay')
     cpp = main/'cpp/runtime'
-    patch(cpp/'instantgs_mobile.cpp', [
+    timing = [
         ('if(n==10)return fixed==1 || fixed==3?230:244;',
          'if(n==10)return fixed==1?253:fixed==2?240:fixed==3?224:fixed==4?240:252;'),
         ('if(n==24)return fixed==1 || fixed==4?320:341;',
@@ -18,6 +18,11 @@ def instrument(scratch):
          'return fixed==1?408:fixed==2?428:fixed==3?404:fixed==4?409:415;'),
         ('if(curve && d) {', '''if(fixed && d && sn==156)growthCurve=fixed==1 || fixed==5?26:fixed==4?37:60;
                     if(curve && d) {'''),
+    ]
+    patch(cpp/'instantgs_mobile.cpp', timing)
+    if timing_only:
+        return
+    patch(cpp/'instantgs_mobile.cpp', [
         ('if(session->local.enabled) {', '''session->paired=fixed && j.name.find("_COMPARE")!=std::string::npos;
             if(session->local.enabled) {'''),
         ('        layers.enabled=layers.soften=softFront;', '''        if(fixed && softFront) {
