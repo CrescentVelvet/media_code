@@ -4002,6 +4002,7 @@ void Execute(void *,void *ptr) {
             session->cover.feedback=session->cover.steady && j.name.find("_IDLEFIT")!=std::string::npos;
             session->local.enabled=session->cover.feedback && j.name.find("_LOCALSAFE")!=std::string::npos;
             if(session->local.enabled) {
+                session->local.keepScale=j.name.find("_AXISHOLD")!=std::string::npos;
                 session->local.rest=knob("_RESTED",2);
                 if(session->local.rest<0)return fail("Invalid idle stop rule");
                 if(j.name.find("_IDLEANCHOR")!=std::string::npos)session->local.trust=2;

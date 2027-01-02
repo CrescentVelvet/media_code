@@ -93,6 +93,9 @@ int main() {
     model.gs[3].p.x=.25f;
     model.extra[3].coeff[11].x=7;
     model.rotations[3].q.w=1;
+    local.keepScale=true;
+    model.gs[3].sigma=.04f;
+    model.gs[3].sigmaY=.02f;
     local.publish(model,rows,cover,80);
     for(auto& prev:local.previous){prev.ready=true;prev.current.fill(.0003f);}
     local.rest=1;
@@ -118,10 +121,14 @@ int main() {
     local.publish(model,rows,cover,240);
     assert(!local.protectedCount && model.gs[2].alpha==0);
     local.trust=1;
+    model.gs[2].sigma=.01f;
+    model.gs[2].sigmaY=.04f;
     model.gs[2].alpha=.7f;
     model.gs[2].p.x=0;
     local.publish(model,rows,cover,240);
     assert(local.protectedCount==1 && model.gs[2].p.x==.25f);
+    assert(std::abs(model.gs[2].sigma-.02f)<1.e-6f && model.gs[2].sigmaY==.04f);
+    assert(IdleLocal::floorScale(0,.1f)==0);
     // A neighbouring plateau alone should retain the softer baseline.
     for(auto& patch:local.patches)patch.current[21*42+26]=.00001f;
     model.gs[2].p.x=0;

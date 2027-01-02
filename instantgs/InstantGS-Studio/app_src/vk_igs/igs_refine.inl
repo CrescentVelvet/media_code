@@ -65,6 +65,12 @@ struct IdleLocal {
     struct Anchor { V p; float alpha; };
     std::array<Patch,8> patches{};
     std::vector<Anchor> saved;
+    std::vector<V> savedAxes;
+    bool keepScale=false;
+    // Keep half the log-scale shrink. Expansion and colour fitting remain free.
+    static float floorScale(float current,float prior) {
+        return current>0 && prior>current?std::sqrt(current*prior):current;
+    }
     bool enabled=false;
     unsigned protectedCount=0;
     int trust=0;
@@ -178,11 +184,13 @@ struct IdleLocal {
         if(!enabled)return;
         if(step==80) {
             saved.resize(state.size());
+            if(keepScale)savedAxes.resize(state.size());
             TrainFor(int(state.size()),[&](int i,int) {
                 const auto& g=model.gs[i];
                 auto& a=saved[i];
                 state[i].flags[3]=uint32_t(i+1);
                 a={g.p,g.alpha};
+                if(keepScale)savedAxes[i]={g.sigma,g.sigmaY,g.sigmaZ};
             });
             return;
         }
@@ -194,8 +202,14 @@ struct IdleLocal {
             const auto& a=saved[id-1];
             float weight=.6f;
             if(a.alpha<.04f || !settled(cover,a.p,&weight))return;
-            // Dampen drift without rewinding the fitted colour or shape.
+            // Export only. Leave the resident Adam state unchanged.
             g.p=weight==1.f?a.p:g.p*.4f+a.p*.6f;
+            if(keepScale && weight==1.f && id<=savedAxes.size()) {
+                const auto& axes=savedAxes[id-1];
+                g.sigma=floorScale(g.sigma,axes.x);
+                g.sigmaY=floorScale(g.sigmaY,axes.y);
+                g.sigmaZ=floorScale(g.sigmaZ,axes.z);
+            }
             kept[i]=1;
         });
         protectedCount=unsigned(std::count(kept.begin(),kept.end(),uint8_t(1)));
