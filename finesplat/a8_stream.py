@@ -21,6 +21,10 @@ def tiles(meta, h, w, cap):
     means = meta["means2d"].reshape(n, 2)
     conics = meta["conics"].reshape(n, 3)
     opacity = meta["opacities"].reshape(n)
+    if means.is_cuda:
+        import a8_native
+
+        means, conics, opacity = (v.contiguous() for v in (means, conics, opacity))
     ids = meta["flatten_ids"].long().flatten() % n
     offs = meta["isect_offsets"].flatten().long()
     lens = torch.diff(torch.cat([offs, offs.new_tensor([len(ids)])]))
@@ -36,15 +40,18 @@ def tiles(meta, h, w, cap):
             for idx in torch.arange(size * size, device=ids.device).split(max(1, cap // gid.numel())):
                 x = tt[:, None] % width * size + idx % size
                 y = tt[:, None] // width * size + idx // size
-                dx = means[gid, 0][:, None, :] - (x[..., None] + 0.5)
-                dy = means[gid, 1][:, None, :] - (y[..., None] + 0.5)
-                c = conics[gid][:, None]
-                sigma = 0.5 * (c[..., 0] * dx.square() + c[..., 2] * dy.square()) + c[..., 1] * dx * dy
-                raw = opacity[gid][:, None, :] * (-sigma).exp()
-                active = (ar < length[:, None])[:, None] & (sigma >= 0) & (raw >= 1 / 255)
-                active &= ((x < w) & (y < h))[..., None]
-                a = raw.clamp_max(0.999).masked_fill(~active, 0.0)
-                ww, prefix = L.weights(a, return_prefix=True)
+                if means.is_cuda:
+                    raw, a, ww, prefix = a8_native.replay(means, conics, opacity, gid, length, x, y, w, h)
+                else:
+                    dx = means[gid, 0][:, None, :] - (x[..., None] + 0.5)
+                    dy = means[gid, 1][:, None, :] - (y[..., None] + 0.5)
+                    c = conics[gid][:, None]
+                    sigma = 0.5 * (c[..., 0] * dx * dx + c[..., 2] * dy * dy) + c[..., 1] * dx * dy
+                    raw = opacity[gid][:, None, :] * (-sigma).exp()
+                    active = (ar < length[:, None])[:, None] & (sigma >= 0) & (raw >= 1 / 255)
+                    active &= ((x < w) & (y < h))[..., None]
+                    a = raw.clamp_max(0.999).masked_fill(~active, 0.0)
+                    ww, prefix = L.weights(a, return_prefix=True)
                 block, p, k = torch.where(ww > 0)
                 if len(k):
                     loc = (block, p, k)
@@ -437,12 +444,14 @@ def replay(views, aa, x, z, ref, render, opts, diagnose=False):
                 stats["history"] = historical(t, m, native)
         for name, region in t.regions.items():
             mask = region & t.ms
+            if opts.get("collect") is not None:
+                # Preserve empty views and their exact C/N position for re-audit.
+                opts["collect"][j, name] = m0["S"][mask].detach().cpu()
             if mask.any():
-                if opts.get("collect") is not None:
-                    opts["collect"].setdefault((group, name), []).append(m0["S"][mask].cpu())
                 q25[mask] = opts["q25"][group][name]
             if diagnose:
                 stats[name] = diagnostics(t, m, m0, region, opts)
+                stats[name]["S0_ms"] = float(L.mean(m0["S"], mask))
         cov, h = L.surface(
             m["S"], m["A"], m["m"], m0["S"], m0["A"], m0["m"], q25, opts["da"], opts["dm"], opts["gamma_a"]
         )
@@ -574,9 +583,10 @@ def check_replay(m, ed, A, opts):
     # Preserve ED tolerance at every pixel. Scale the numerator's absolute
     # allowance by its own denominator, so low-alpha errors cannot hide.
     den = a.clamp_min(1e-6)
-    # CUDA __expf and a separately computed prefix may round T to
-    # adjacent FP32 values. Charge only the observed denominator error
-    # (at most one ULP near T=1), never a blanket increase in ED tolerance.
+    # Native CUDA must reproduce the serial prefix exactly. Keep the CPU
+    # analytical oracle's original one-ULP bound for its separate cumprod.
+    if a.is_cuda and not torch.equal(t, a):
+        raise ValueError("CUDA replay changed native transmittance")
     diff = (t - a).abs()
     low = (torch.maximum(t, a) <= 0.05) & (diff <= torch.finfo(torch.float32).eps / 2)
     rounding = torch.where(low, e.abs() * diff / t.clamp_min(1e-6), 0.0)

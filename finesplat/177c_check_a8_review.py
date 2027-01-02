@@ -152,7 +152,7 @@ class Evidence(unittest.TestCase):
                 else:
                     broken[0][key] = 10001
                 with self.assertRaises(ValueError):
-                    verify(broken, doc["resource_limits"], profiles[0]["window"])
+                    verify(broken, doc["resource_limits"], profiles[0]["window"], ident["trainable"])
             for mode in [
                 "gradients",
                 "opacity",
@@ -334,7 +334,9 @@ class Recovery(unittest.TestCase):
 
         @contextmanager
         def bins(_):
-            yield dict(calls=1, chain=5, intersections=1024)
+            counter = dict(calls=60, chain=5, intersections=1024)
+            yield counter
+            counter["calls"] += 30
 
         def forward(net, xy, k):
             net.head = torch.zeros(1, 40, 368)
@@ -351,10 +353,10 @@ class Recovery(unittest.TestCase):
 
         verify = R.verify
 
-        def check(snapshot, policy, window):
+        def check(snapshot, policy, window, layout):
             rows.extend(snapshot)
             if len(rows) == 8:
-                verify(rows, policy, window)
+                verify(rows, policy, window, layout)
 
         with (
             patch.object(R, "stamp", return_value=limits),

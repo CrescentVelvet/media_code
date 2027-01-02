@@ -325,3 +325,100 @@ def conflict_oracle(device, opts, grad_tol, native):
             for a, b in [(coeff["full"], full), (coeff["allow"], allow), (used, allow * keep)]:
                 torch.testing.assert_close(a, b, atol=grad_tol, rtol=0)
     return dict(blocks=blocks, conflicts=int(conflict.sum()), kept=int(keep.sum()), cameras=2, split_cap=16)
+
+
+CUTS = [
+    (15, -4.5, False, 64, 2048),
+    (341, -1.2, True, 128, 3500),
+    (1, -4.5, True, 64, 2048),
+    (2, -1.2, True, 64, 2048),
+    (4, -2.0, True, 64, 2048),
+]
+
+
+@torch.no_grad()
+def cutoff_case(opts, seed, scale, rotate, h, n):
+    """Use the installed native index and pixel kernels as independent witnesses."""
+    from gsplat.cuda._wrapper import rasterize_to_indices_in_range, rasterize_to_pixels
+
+    import a8_model as M
+
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    x = torch.randn(1, n, 3, device="cuda", generator=generator)
+    x[..., 2] = x[..., 2].abs() + 1.3
+    k = x.new_tensor([60.0 * h / 64] * 2 + [h / 2] * 2)
+    q = x.new_tensor([1.0, 0.0, 0.0, 0.0]).expand(1, n, 4).contiguous()
+    pose = torch.eye(4, device="cuda")[None]
+    z = torch.rand(1, n, 1, 1, device="cuda", generator=generator) * 4 - 2
+    if rotate:
+        q = torch.nn.functional.normalize(torch.randn(q.shape, device=q.device, generator=generator), dim=-1)
+    f = SimpleNamespace(xyz=x, rotation=q, scale=torch.full_like(x, -4.5), opacity=z / 0.28209479177)
+    f.scale[..., 0] = scale
+    ed, A, metas = M.base.A4.rasterize_depth_or_z(
+        f, pose, k[None], h, h, 0.01, 1e6, 0, mode="ray", return_meta=True
+    )
+    meta = metas[0]
+    opts = dict(opts, atol=min(opts["atol"], 2e-6), tile_entries=32768)
+    rays = G.xyzray(G.coordinates(h, h, k), k, pose[0, :3, :3])
+    d = 3.0 / rays[..., 2]
+    ok = torch.ones_like(d, dtype=torch.bool)
+    t = G.view(d, ok, k, pose[0], 0.01, 0.005, ~ok, ok)
+    G.verify_views([t, t], 2)
+    a = SimpleNamespace(x=x[0], uv=meta["means2d"][0], good=x[0, :, 2] > 0)
+    ass = S.layer(t, [t], [a], x)
+    S.certify_extent(t, ass, meta, opts)
+    m, _ = S.reduce_view(t, ass, x[0], meta, opts)
+    args = (h, h, meta["tile_size"], meta["isect_offsets"], meta["flatten_ids"])
+    xy, c, opacity = (meta[key] for key in ("means2d", "conics", "opacities"))
+    ids, pix, _ = rasterize_to_indices_in_range(
+        0, (n + 255) // 256, torch.ones_like(A), xy, c, opacity, *args
+    )
+    order = pix.argsort(stable=True)
+    pix, ids = pix[order].long(), ids[order].long()
+    require(len(ids) > 0, "empty CUDA stress trace")
+    checks = []
+    for cap in (32768, 262144):
+        blocks = list(S.tiles(meta, h, h, cap))
+        p, i, w = (torch.cat([getattr(b, key) for b in blocks]) for key in ("pixel", "id", "weight"))
+        ix = p.argsort(stable=True)
+        require(torch.equal(p[ix], pix) and torch.equal(i[ix], ids), "identity/order")
+        for g in [int(ids[0]), int(ids[len(ids) // 2])] + ([2832, 390] if h == 128 else []):
+            signal = torch.zeros_like(xy[:, :, :1])
+            signal[:, g] = 1
+            native, _ = rasterize_to_pixels(xy, c, signal, opacity, *args)
+            picked = torch.zeros_like(native).flatten()
+            picked[p[i == g]] = w[i == g]
+            torch.testing.assert_close(picked, native.flatten(), rtol=0, atol=opts["atol"])
+            if (h, g) in ((128, 2832), (128, 390)):
+                pixel = {2832: 16370, 390: 16329}[g]
+                require(picked[pixel] == native.flatten()[pixel], "boundary contribution changed")
+                checks.append(float(picked[pixel]))
+    S.check_replay(m, ed[0], A[0], opts)
+    require(torch.equal(m["trans_alpha"], A[0]), "native transmittance drift")
+    return (
+        dict(
+            case=[seed, scale, rotate, h, n],
+            count=len(ids),
+            boundary=checks,
+            alpha=float((m["A"] - A[0]).abs().max()),
+            trans=float((m["trans_alpha"] - A[0]).abs().max()),
+            ed=float((m["raw"] - ed[0]).abs().max()),
+        ),
+        m,
+        ed,
+        A,
+    )
+
+
+def verify_cutoffs(rows, opts):
+    require([r["case"] for r in rows] == [list(case) for case in CUTS], "missing cutoff stress cases")
+    for row in rows:
+        require(
+            row["count"] > 0
+            and row["trans"] == 0
+            and 0 <= row["alpha"] <= min(opts["atol"], 2e-6)
+            and 0 <= row["ed"] < float("inf")
+            and len(row["boundary"]) == (4 if row["case"][3] == 128 else 0)
+            and all(0 <= v <= 1 for v in row["boundary"]),
+            "invalid cutoff parity",
+        )

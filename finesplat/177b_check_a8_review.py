@@ -180,6 +180,7 @@ def effect(name, amount):
         changed=0 if name == "base" else 1474560,
         units=[amount, amount],
         error=0.0,
+        residuals=dict(radial=0.0, pixel=0.0, opacity=0.0),
         tau_min=1.0,
         sh1=0.0 if name == "sh0" else 1.0,
     )
@@ -588,8 +589,24 @@ class Calibration(unittest.TestCase):
         extra = [dict(source="wildrgbd", probe=k, labels=labels) for k in range(46)]
         for row in records:
             row["window"] = D.digest(windows[row["window"]])
+            row["order"] = D.digest("fixture")
             if "intervention" in row:
                 row["binding"] = W.E.binding(row)
+        ledger = {}
+        for row in natural:
+            src = row["log"]["source"]
+            if src not in ("hypersim", "ue"):
+                continue
+            samples = ledger[row["window"]] = {}
+            for j, view in enumerate(row["log"]["views"]):
+                for key in ("wall", "floor") if src == "hypersim" else ("person",):
+                    val = {"wall": 0.4, "floor": 0.2, "person": 0.3}[key]
+                    samples[j, key] = torch.tensor([val])
+                    view[key] = dict(view["all"], ms=1, S0_ms=val)
+        q25, counts = W.E.quartiles(ledger, windows, doc, natural)
+        layout = dict(model=958281728, tensors=162, order=D.digest("fixture"))
+        ident = dict(trainable=layout)
+        doc["resource_limits"].update(gpu_allocated=5000000000, gpu_reserved=5000000000)
         for tag in ("A6-2000", "A6-5000"):
             records.extend(dict(r, model=tag, kind="diagnostic") for r in natural)
         wild = next(r for r in natural if r["log"]["source"] == "wildrgbd")
@@ -598,13 +615,19 @@ class Calibration(unittest.TestCase):
             import json
 
             root = Path(tmp)
+            torch.save(ledger, root / "reference_s0.pt")
             D.write(root / "distributions.json", C.describe(natural))
             D.write(
                 root / "vectors.json",
                 dict(
                     norm_mean={t + "." + g: 0.1 for t in ("rgb", *C.TERMS) for g in C.GROUPS},
+                    domain_norm={
+                        t + "." + g: 0.2
+                        for t in ("rgb", "ed", "ray", "surface", "source", "ch")
+                        for g in C.GROUPS
+                    },
                     dl_hs={
-                        t + "." + g: dict(dot=0.1, cos=0.5)
+                        t + "." + g: dict(dot=0.02, cos=0.5)
                         for t in ("ed", "ray", "surface", "source", "ch")
                         for g in C.GROUPS
                     },
@@ -614,12 +637,18 @@ class Calibration(unittest.TestCase):
                 dict(
                     rank=i,
                     window=D.digest(next(w for w in windows if w["source"] == "hypersim")),
-                    gpu_allocated=100,
-                    gpu_reserved=200,
+                    gpu_allocated=4000000000,
+                    gpu_reserved=4500000000,
+                    layout=layout,
                     host=100,
                     unchanged=True,
                     scales=[],
-                    snapshot=dict(bytes=100, parts=dict(model=24, ema=24, moments=52), tensors=1, commit=101),
+                    snapshot=dict(
+                        bytes=3833127560,
+                        parts=dict(model=958281728, ema=958281728, moments=1916564104),
+                        tensors=162,
+                        commit=101,
+                    ),
                     commit=101,
                     shadow=["joint", "surface", "without"],
                     clamp=dict(nonzero=[True, True, False]),
@@ -634,16 +663,17 @@ class Calibration(unittest.TestCase):
                             request=x,
                             eligible=1474560,
                             skipped=0,
-                            calls=1,
+                            calls=90,
+                            forward_calls=60,
                             chain=10,
                             intersections=100,
-                            gpu_allocated=95,
-                            gpu_reserved=190,
+                            gpu_allocated=3900000000,
+                            gpu_reserved=4200000000,
                             host=95,
                             seconds=0.1,
                         )
                     )
-            D.write(root / "resources.json", dict(status="resources", identity={}, ranks=ranks))
+            D.write(root / "resources.json", dict(status="resources", identity=ident, ranks=ranks))
             physical = root / "physical.jsonl"
             with physical.open("x") as out:
                 for w in windows:
@@ -683,9 +713,6 @@ class Calibration(unittest.TestCase):
                 log = root / "calibration.jsonl"
                 log.write_text("".join(json.dumps(r) + "\n" for r in rows))
                 candidate = root / f"{idx}.json"
-                q25 = T.options()["q25"]
-                for group in q25.values():
-                    group.update(person=0.3, floor=0.2)
                 D.write(
                     candidate,
                     dict(
@@ -694,17 +721,18 @@ class Calibration(unittest.TestCase):
                         physical=D.sha(physical),
                         approval=D.digest("review"),
                         parity=D.digest("parity"),
-                        identity={},
+                        identity=ident,
+                        survey=D.sha(root / "reference_s0.pt"),
                         log=D.sha(log),
                         vectors=D.sha(root / "vectors.json"),
                         distributions=D.sha(root / "distributions.json"),
                         baselines=doc["baselines"],
                         trials=trials,
                         options=dict(doc["options"], q25=q25),
-                        q_counts={k + "." + m: 5 for k in q25 for m in q25[k]},
+                        q_counts=counts,
                     ),
                 )
-                return W.consume(candidate, doc, {}, dict(windows32=windows, extended46=extra))
+                return W.consume(candidate, doc, ident, dict(windows32=windows, extended46=extra))
 
             self.assertGreater(consume(records, 1)["input"], 0)
             with self.assertRaises(ValueError):

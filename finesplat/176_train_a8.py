@@ -5,7 +5,6 @@ import argparse
 import copy
 import importlib
 import json
-import math
 import os
 import random
 import sys
@@ -72,14 +71,27 @@ def setup_local(a):
         "training annotation inventory drift",
     )
     counts = D.Counter()
+    areas = []
     noise = C.policy(D.read(a.policy))["edge_noise"]
     for w in m["windows32"]:
         sample = ds[tuple(w["planned"])]
         require(D.window(sample, w["source"], w["planned"]) == w, "annotation replay drift")
         counts.update(D.edge_support(sample, noise))
+        areas.append(
+            dict(window=D.digest(w), source=w["source"], scene=w["scene"], regions=D.overlay_stats(sample))
+        )
     D.check_core(counts)
     if int(os.environ.get("RANK", "0")) == 0:
-        D.write(a.out / "annotation_support.json", dict(inventory=m["inventory"], noise=noise, core=counts))
+        D.write(
+            a.out / "annotation_support.json",
+            dict(
+                inventory=m["inventory"],
+                noise=noise,
+                core=counts,
+                areas=areas,
+                summary=D.overlay_summary(areas),
+            ),
+        )
     require(
         len(m["windows32"]) == len(D.fixed_windows(sampler)) == 32
         and [r["planned"] for r in m["extended46"]] == [list(item) for _, item in sampler.probes()],
@@ -136,6 +148,10 @@ def initialize(a, device):
         return cfg, doc, p, net
 
     cfg, doc, p, net = S.collective(lambda: build(cfg), device, "model initialization")
+    ident["trainable"] = S.collective(
+        lambda: R.layout(dict(net.named_parameters())), device, "parameter layout"
+    )
+    require(len({D.digest(i) for i in S.gather(ident)}) == 1, "rank model layout divergence")
     return cfg, m, ds, ident, doc, p, net
 
 
@@ -271,24 +287,19 @@ def review(path, ident, stage, proof, keys):
     return D.sha(path)
 
 
-def survey(net, ds, windows, p, doc):
-    net.collect = {}
+def survey(net, ds, windows, p, doc, path):
+    ledger = {}
     net.options = dict(p, q25={g: dict(wall=0.0, floor=0.0, person=0.0) for g in ("C", "N")})
     for w in windows:
         if w["source"] in ("hypersim", "ue"):
-            forward(net, fixed(ds, w), 3000)
-    counts = {}
-    for g, regions in net.options["q25"].items():
-        for key in regions:
-            x = torch.cat(net.collect[g, key])
-            counts[g + "." + key] = x.numel()
-            # torch.quantile has a 2**24 input limit.
-            y = x.sort().values
-            i = 0.25 * (len(y) - 1)
-            q = float(torch.lerp(y[int(i)], y[min(int(i) + 1, len(y) - 1)], i - int(i)))
-            require(len(y) >= doc["q_min"] and 0 < q <= 1, "S0 quartile support " + g + key)
-            regions[key] = q
-    net.collect = None
+            ledger[D.digest(w)] = net.collect = {}
+            try:
+                forward(net, fixed(ds, w), 3000)
+            finally:
+                net.collect = None
+    net.options["q25"], counts = E.quartiles(ledger, windows, doc)
+    with path.open("xb") as f:
+        torch.save(ledger, f)
     return counts
 
 
@@ -492,6 +503,9 @@ def calibrate(a, cfg, ds, m, net, ident, doc, p):
         ],
     )
     tile = D.read(a.review.parent / D.read(a.review)["checks"]["tile_parity"]["file"])
+    import a8_parity
+
+    a8_parity.verify_cutoffs(tile.get("cutoffs", []), p)
     hs = next(w for w in m["windows32"] if w["source"] == "hypersim")
     require(
         tile["identity"] == ident
@@ -511,7 +525,7 @@ def calibrate(a, cfg, ds, m, net, ident, doc, p):
     )
     resources = D.read(a.review.parent / D.read(a.review)["checks"]["resources"]["file"])
     require(resources["identity"] == ident and resources["status"] == "resources", "stale profile")
-    R.verify(resources["ranks"], R.limits(doc), D.digest(hs))
+    R.verify(resources["ranks"], R.limits(doc), D.digest(hs), ident["trainable"])
     D.write(a.out / "resources.json", resources)
     physical_result = a.review.parent / D.read(a.review)["checks"]["B_physical"]["file"]
     physical_log = physical_result.parent / "physical.jsonl"
@@ -521,7 +535,8 @@ def calibrate(a, cfg, ds, m, net, ident, doc, p):
     )
     E.physical(map(json.loads, physical_log.read_text().splitlines()), m["windows32"], doc)
     (a.out / "physical.jsonl").write_bytes(physical_log.read_bytes())
-    counts = survey(net, ds, m["windows32"], p, doc)
+    s0 = a.out / "reference_s0.pt"
+    counts = survey(net, ds, m["windows32"], p, doc, s0)
     net.diagnostics = True
     run = state(net, cfg, ident, True)
     audit = fingerprint(run.state())
@@ -556,8 +571,12 @@ def calibrate(a, cfg, ds, m, net, ident, doc, p):
                 del v
                 save(dict(r, kind="diagnostic", window=D.digest(w), model=label))
     rows = [json.loads(x) for x in log.read_text().splitlines()]
-    D.write(a.out / "distributions.json", C.describe([r for r in rows if r["kind"] == "A"]))
+    natural = [r for r in rows if r["kind"] == "A"]
+    verify_order(rows, ident)
+    C.verify_means(D.read(a.out / "vectors.json"), natural)
+    D.write(a.out / "distributions.json", C.describe(natural))
     result = summarize(rows, doc)
+    verify_survey(s0, D.sha(s0), m, doc, natural, net.options, counts)
     D.write(
         a.out / "candidate.json",
         dict(
@@ -565,6 +584,7 @@ def calibrate(a, cfg, ds, m, net, ident, doc, p):
             identity=ident,
             options=net.options,
             q_counts=counts,
+            survey=D.sha(s0),
             vectors=D.sha(a.out / "vectors.json"),
             distributions=D.sha(a.out / "distributions.json"),
             trials=result,
@@ -575,6 +595,23 @@ def calibrate(a, cfg, ds, m, net, ident, doc, p):
             physical=D.sha(physical_log),
             parity=D.sha(a.parity),
         ),
+    )
+
+
+def verify_order(rows, ident):
+    require(
+        all(v.get("order") == ident["trainable"]["order"] for v in rows if v["kind"] != "unreachable"),
+        "gradient parameter layout mismatch",
+    )
+
+
+def verify_survey(path, checksum, m, doc, natural, options, counts):
+    require(path.is_file() and D.sha(path) == checksum, "missing or changed S0 evidence")
+    ledger = torch.load(path, weights_only=True, map_location="cpu", mmap=True)
+    q25, sizes = E.quartiles(ledger, m["windows32"], doc, natural)
+    require(
+        sizes == counts and all(type(n) is int for n in counts.values()) and options["q25"] == q25,
+        "S0 quartiles or counts differ",
     )
 
 
@@ -598,6 +635,7 @@ def consume(candidate, doc, ident, m):
         resources["ranks"],
         R.limits(doc),
         next(D.digest(w) for w in m["windows32"] if w["source"] == "hypersim"),
+        ident["trainable"],
     )
     physical = candidate.parent / "physical.jsonl"
     require(r.get("physical") == D.sha(physical), "physical log drift")
@@ -612,6 +650,7 @@ def consume(candidate, doc, ident, m):
             )
     require(r["options"] == dict(opts, q25=r["options"]["q25"]), "changed coefficients")
     rows = [json.loads(line) for line in log.read_text().splitlines()]
+    verify_order(rows, ident)
     targets = [D.digest(w) for w in m["windows32"]]
     bound = {D.digest(w): w["source"] for w in m["windows32"] + m["extended46"]}
     require(
@@ -640,19 +679,12 @@ def consume(candidate, doc, ident, m):
         )
     require(summarize(rows, doc) == r["trials"], "recomputed budget mismatch")
     natural = [v for v in rows if v["kind"] == "A"]
+    verify_survey(
+        candidate.parent / "reference_s0.pt", r.get("survey"), m, doc, natural, r["options"], r["q_counts"]
+    )
     require(D.read(candidate.parent / "distributions.json") == C.describe(natural), "distribution mismatch")
     vectors = D.read(candidate.parent / "vectors.json")
-    require(
-        set(vectors.get("norm_mean", {})) == {t + "." + g for t in ("rgb", *C.TERMS) for g in C.GROUPS}
-        and all(math.isfinite(x) and x >= 0 for x in vectors["norm_mean"].values())
-        and set(vectors.get("dl_hs", {}))
-        == {t + "." + g for t in ("ed", "ray", "surface", "source", "ch") for g in C.GROUPS}
-        and all(
-            math.isfinite(v["dot"]) and (v["cos"] is None or abs(v["cos"]) <= 1.00001)
-            for v in vectors["dl_hs"].values()
-        ),
-        "vector evidence",
-    )
+    C.verify_means(vectors, natural)
     require(E.is_sha(r.get("approval")) and E.is_sha(r.get("parity")), "missing reviewed origins")
     for v in rows:
         if v["kind"] in ("wild", "diagnostic"):
@@ -793,6 +825,14 @@ def train(a, cfg, m, ds, net, ident, doc):
     run, identity, pre = S.collective(
         lambda: prepare_run(a, cfg, m, net, ident, doc), device, "run authorization"
     )
+    # Local approval success does not imply identical calibrated objectives.
+    # Agree before branching into any checkpoint or loader collective.
+    route = S.collective(
+        lambda: D.digest([identity, getattr(net, "options", None), a.mode, pre, bool(a.checkpoint)]),
+        device,
+        "rank authorization",
+    )
+    require(len(set(S.gather(route))) == 1, "rank authorization mismatch")
 
     def authorize(ck):
         if pre:
@@ -1008,6 +1048,26 @@ def physical(net, xy, w):
 
     uv0 = project(world)
 
+    def rounded_xyz(direction, radius, target_uv, mask):
+        # A nearest float per world coordinate can be a poor nearest point in
+        # camera pixels. Compare neighboring FP32 radial samples against the
+        # ORIGINAL target, keeping both radial and pixel residuals in the score.
+        center = o.double() + direction * radius[..., None]
+        best = center.to(xyz)
+
+        def score(point):
+            v = point.double() - o.double()
+            return torch.maximum((project(v) - target_uv).abs().amax(-1), (v.norm(dim=-1) - radius).abs())
+
+        error = score(best)
+        stride = direction * (radius * torch.finfo(xyz.dtype).eps)[..., None]
+        for i in (-1, 1, -2, 2, -4, 4):
+            point = (center + i * stride).to(xyz)
+            residual = score(point)
+            best = torch.where((residual < error)[..., None], point, best)
+            error = error.minimum(residual)
+        return torch.where(mask[..., None], best, xyz).reshape_as(field.xyz)
+
     def evidence(name, amount, g, ok):
         mask = ok.reshape_as(d)
         require(mask.any(), "empty physical selection")
@@ -1026,7 +1086,12 @@ def physical(net, xy, w):
             "opacity branches differ",
         )
         effect = dict(
-            hashes=hashes, changed=0, units=[0.0, 0.0], error=0.0, sh1=float(g.feature[:, :, 1:].norm())
+            hashes=hashes,
+            changed=0,
+            units=[0.0, 0.0],
+            error=0.0,
+            sh1=float(g.feature[:, :, 1:].norm()),
+            residuals=dict(radial=0.0, pixel=0.0, opacity=0.0),
         )
         if name == "base":
             return effect
@@ -1038,7 +1103,7 @@ def physical(net, xy, w):
         if name == "opacity":
             change = (g.opacity_precompute[:, 0].sigmoid() - opacity).reshape_as(d).double()
             require((change[~mask] == 0).all(), "opacity outside mask")
-            collateral = 0.0
+            effect["residuals"]["opacity"] = float((change[mask] - amount).abs().max())
         else:
             realized = g.xyz.reshape_as(x)
             require(torch.equal(realized[~mask], xyz[~mask]), "xyz outside mask")
@@ -1048,17 +1113,21 @@ def physical(net, xy, w):
             if name == "distance":
                 unit = tol.double()
                 change = radial
-                collateral = float(uv[mask].abs().max())
+                radial = radial - amount * unit
             else:
                 axis = int(name[-1])
                 change = uv[..., axis]
-                collateral = max(float(uv[..., 1 - axis][mask].abs().max()), float(radial[mask].abs().max()))
+                uv = uv.clone()
+                uv[..., axis] -= amount
+            effect["residuals"].update(
+                radial=float(radial[mask].abs().max()), pixel=float(uv[mask].abs().max())
+            )
         values = change[mask] / unit[mask]
         effect.update(
             changed=int(values.ne(0).sum()),
             units=[float(u) for u in torch.aminmax(values)],
             tau_min=float(unit[mask].min()),
-            error=max(collateral, float((change[mask] - amount * unit[mask]).abs().max())),
+            error=max(effect["residuals"].values()),
         )
         return effect
 
@@ -1107,11 +1176,9 @@ def physical(net, xy, w):
             "distance",
             delta,
             ok,
-            xyz=torch.where(
-                ok[..., None],
-                (xyz.double() + world / length[..., None] * (delta * tol.double())[..., None]).to(xyz),
-                xyz,
-            ).reshape_as(field.xyz),
+            xyz=rounded_xyz(
+                world / length[..., None], torch.where(ok, length + delta * tol.double(), length), uv0, ok
+            ),
         )
     for axis in (0, 1):
         for delta in C.PROBES["offset"]:
@@ -1121,12 +1188,11 @@ def physical(net, xy, w):
             uv[..., axis] += delta
             local = torch.cat((uv / focal, torch.ones_like(uv[..., :1])), -1)
             direction = torch.nn.functional.normalize(local @ rot.transpose(-1, -2), dim=-1)
-            shifted = (o.double() + length[..., None] * direction).to(xyz)
             yield measure(
                 "offset" + str(axis),
                 delta,
                 ok,
-                xyz=torch.where(ok[..., None], shifted, xyz).reshape_as(field.xyz),
+                xyz=rounded_xyz(direction, length, uv, ok),
             )
     for delta in C.PROBES["opacity"]:
         ok = (opacity + delta > 0) & mask.reshape_as(opacity)
@@ -1191,6 +1257,8 @@ def main():
             import a8_parity
 
             oracle = a8_parity.oracle("cuda", p, doc["grad_atol"])
+            cutoffs = [a8_parity.cutoff_case(p, *case)[0] for case in a8_parity.CUTS]
+            a8_parity.verify_cutoffs(cutoffs, p)
             hs = next(w for w in m["windows32"] if w["source"] == "hypersim")
             xy = fixed(ds, hs)
             # Profile a real window before Q25 exists. Never use these gradients as budgets.
@@ -1208,6 +1276,7 @@ def main():
                     status="tile",
                     identity=ident,
                     oracle=oracle,
+                    cutoffs=cutoffs,
                     window=D.digest(hs),
                     peak=torch.cuda.max_memory_allocated(),
                     elapsed=time.monotonic() - start,

@@ -206,7 +206,7 @@ class Records(unittest.TestCase):
                 else:
                     node["scales"][0]["host" if mode == "host" else "gpu_" + mode] = 10**10
                 with self.subTest(mode=mode), self.assertRaises(ValueError):
-                    R.verify(broken, doc["resource_limits"], node["window"])
+                    R.verify(broken, doc["resource_limits"], node["window"], ident["trainable"])
             log = root / "calibration.jsonl"
             ph = root / "physical.jsonl"
             physical = ph.read_text()
@@ -463,9 +463,13 @@ class Overlay(unittest.TestCase):
             inventory = D.frame_inventory(sample, "ue")
             doc = dict(schema="A8-overlay-v1", inventory=D.digest(inventory), origin="manual/v1", labels=[])
             for frame in [inventory[0], inventory[10]]:
-                for name in ("frame", "gap", "reflect", "hand", "material", "rgb"):
+                for i, name in enumerate(("frame", "gap", "reflect", "hand", "material", "rgb")):
                     mask = np.zeros((8, 12), np.uint8)
                     mask[3:5, 5:7] = 255
+                    # Preserve the shared pixel and four-pixel support, but
+                    # distinguish the six labels after the center crop.
+                    mask[4, 6] = 0
+                    mask[1, 2 + i] = 255
                     path = root / (frame["id"] + "." + name + ".png")
                     Image.fromarray(mask).save(path)
                     doc["labels"].append(dict(id=frame["id"], name=name, sha=D.sha(path)))

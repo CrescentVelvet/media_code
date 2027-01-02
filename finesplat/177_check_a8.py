@@ -901,9 +901,16 @@ class Gates(unittest.TestCase):
                     ] * 10
                     view = log["views"][0]
                     view["all"].update(alarm=0, mixed=1, mixed_error=dict(maximum=0.01))
-                    view["reach"] = dict(all=dict(area=768**2))
+                    region = {
+                        k: dict(area=2, mg=0, ms=0)
+                        for k in ("thin_frame", "finger_gap", "hand", "reflection")
+                    }
+                    view["reach"] = dict(all=dict(area=768**2), **region)
+                    novel = {k: dict(v, area=4) for k, v in region.items()}
                     grid = {k: dict(n=1, reverse=0, dense=1.0, sparse=0.01) for k in ("plane", "other")}
-                    log["views"] = [view] * 10 + [dict(view, grid={"0": grid, "1": grid})] * 5
+                    log["views"] = [view] * 10 + [
+                        dict(view, reach=dict(all=dict(area=768**2), **novel), grid={"0": grid, "1": grid})
+                    ] * 5
                 else:
                     log.pop("views")
                 row["risk"] = C.risk(log, row["D"])
@@ -916,6 +923,15 @@ class Gates(unittest.TestCase):
                     for label in ("frame", "gap", "hand", "reflect"):
                         row["edge"][key.replace("core", "thin_" + label)] = dict(val)
                 records.append(row)
+        # Use the actual nonlinear decoder mapping for the small signed ledger.
+        probe = SimpleNamespace(
+            head=torch.zeros(1, 10, 368),
+            log=dict(source="ue"),
+            anchor_ok=torch.zeros(10, 16, dtype=torch.bool),
+            anchor_tol=torch.ones(10, 16),
+        )
+        probe.anchor_ok[0, :5] = True
+        probe.head[..., ::23] = -4.0
         for natural in records.copy():
             for name, axis, v in worker.E.plan(natural["log"]["source"], doc):
                 kind = {"guard": "guard", "offset": "direction"}.get(name, "B")
@@ -954,6 +970,12 @@ class Gates(unittest.TestCase):
                 if kind == "guard" or name.startswith("sh"):
                     norm = abs(v) * (len(C.ROWS[axis_name]) * 5) ** 0.5
                     norm = norm / 0.28209479177387814 if kind == "guard" else norm
+                    item["excitation"]["delta_norm"] = norm
+                    item["response"] = norm / 2
+                else:
+                    measured, hook = C.intervention(probe, name, v, axis)
+                    spec.update(measured, skipped=10 * 384**2 - 5)
+                    norm = float(hook.delta.double().norm())
                     item["excitation"]["delta_norm"] = norm
                     item["response"] = norm / 2
                 if saturated:

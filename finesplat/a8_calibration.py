@@ -351,7 +351,7 @@ def gradients(net, k=3000, edge=False, excitation=None):
         D=dirs,
         risk=risk(net.log, dirs),
         edge=edge_report(net, edge),
-        order=digest([(n, list(v.shape)) for n, v in params.items()]),
+        order=digest([(n, list(v.shape), str(v.dtype)) for n, v in params.items()]),
     )
     require(excitation is None or response, "missing excitation loss")
     stats.update(response)
@@ -632,6 +632,24 @@ def intervention(net, name, amount, axis=0, eligible=None):
         rows=digest(ROWS),
     )
 
+    if name in ("distance", "offset", "opacity", "scale") and desc["eligible"]:
+        positions = torch.where(ok.flatten())[0]
+        # Spread the witnesses across source views instead of logging the first patch only.
+        take = torch.linspace(0, len(positions) - 1, min(8, len(positions)), device=x.device).long()
+        selected = positions[take]
+        moves = delta[..., idx].flatten()[positions]
+        sample = moves[take]
+        moves[take] = 0
+        desc["sample"] = dict(
+            index=selected.tolist(),
+            before=x.flatten()[selected].tolist(),
+            delta=sample.tolist(),
+            unit=pack(net.anchor_tol).flatten()[selected].tolist()
+            if name == "distance"
+            else [1.0] * len(take),
+            other_squared=float(moves.double().square().sum()),
+        )
+
     def hook(head):
         require(torch.equal(src, head), "decoder RNG or reference drift")
         return head + delta.flatten(-2)
@@ -667,12 +685,86 @@ class Means:
     def report(self):
         return dict(
             norm_mean={k: float(u.norm()) for k, u in self.acc.items()},
+            domain_norm={k: float(u.norm()) for k, u in self.domain.items()},
             dl_hs={
                 t + "." + g: compare(self.domain["rgb." + g], self.domain[t + "." + g])
                 for t in ("ed", "ray", "surface", "source", "ch")
                 for g in GROUPS
             },
         )
+
+
+def verify_means(vectors, natural):
+    norms = vectors.get("norm_mean", {})
+    domain = vectors.get("domain_norm", {})
+    pairs = vectors.get("dl_hs", {})
+    comparisons = {t + "." + g for t in ("ed", "ray", "surface", "source", "ch") for g in GROUPS}
+    require(
+        set(norms) == {t + "." + g for t in ("rgb", *TERMS) for g in GROUPS}
+        and set(pairs) == comparisons
+        and set(domain) == comparisons | {"rgb." + g for g in GROUPS},
+        "vector evidence",
+    )
+    by = {s: [r for r in natural if r["log"]["source"] == s] for s in RECIPE}
+    for k, value in norms.items():
+        term, group = k.split(".")
+        # A norm of a vector mean cannot exceed the mean of the per-window norms.
+        upper = {s: mean(r["groups"][term][group] for r in rows) for s, rows in by.items()}
+        require(
+            math.isfinite(value) and 0 <= value <= sum(RECIPE[s] * v for s, v in upper.items()) * (1 + 1e-5),
+            "inconsistent mean gradient norm",
+        )
+        if k in domain:
+            src = "dl3dv" if term == "rgb" else "hypersim"
+            require(math.isfinite(domain[k]) and 0 <= domain[k] <= upper[src] * (1 + 1e-5), "domain norm")
+    for k, pair in pairs.items():
+        den = domain["rgb." + k.split(".")[1]] * domain[k]
+        dot, cos = pair["dot"], pair["cos"]
+        require(
+            math.isfinite(dot)
+            and abs(dot) <= den * (1 + 1e-5)
+            and (
+                cos is not None and abs(cos) <= 1.00001 and math.isclose(cos, dot / den, abs_tol=1e-6)
+                if den
+                else cos is None and dot == 0
+            ),
+            "invalid domain dot or cosine",
+        )
+
+
+def region_support(rows):
+    """Keep actual GT eligibility separate from the pre-render crop audit."""
+    out = {}
+    for row in rows:
+        log = row["log"]
+        src = log["source"]
+        for g, sl in (("C", slice(10)), ("N", slice(10, 15))):
+            for label, key in (
+                ("frame", "thin_frame"),
+                ("gap", "finger_gap"),
+                ("hand", "hand"),
+                ("reflect", "reflection"),
+            ):
+                total = log["thin"][g][label]
+                bucket = out.setdefault(f"{src}.{g}.{label}", dict(windows=0, pixels=0, mg=0, ms=0))
+                bucket["pixels"] += total
+                bucket["windows"] += int(total > 0)
+                if src == "dl3dv":
+                    continue
+                region = [v["reach"].get(key, {}) for v in log["views"][sl]]
+                require(
+                    all(
+                        0 <= r.get("ms", -1) <= r.get("mg", -1) <= r.get("area", -1) <= 768**2 for r in region
+                    )
+                    and sum(r["area"] for r in region) == total,
+                    "thin GT support mismatch",
+                )
+                for field in ("mg", "ms"):
+                    bucket[field] += sum(r[field] for r in region)
+    for b in out.values():
+        for field in ("mg", "ms"):
+            b[field + "_fraction"] = b[field] / b["pixels"] if b["pixels"] else None
+    return out
 
 
 def describe(rows):
@@ -709,4 +801,5 @@ def describe(rows):
                 weight=den,
                 mean=sum(p * table[s][key]["mean"] for s, p in RECIPE.items() if s in supported) / den,
             )
+    table["thin_support"] = region_support(rows)
     return table

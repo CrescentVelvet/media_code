@@ -277,8 +277,65 @@ def apply_labels(batch, extra, present, root, entries):
         for name, checksum in owner["masks"].items():
             mask = read_binary(root / (target["id"] + "." + name + ".png"), target, checksum)
             aligned = align(mask, tuple(extra.shape[-2:]))
+            require(not aligned.all(), f"full aligned {name} mask {target['id']}")
             extra[j] |= torch.from_numpy(aligned.copy()) * LABELS[name]
             present[j] |= LABELS[name]
+
+
+def check_aligned(bits, extra):
+    # Independent categories may intersect. Identical nonempty masks cannot
+    # serve as independent evidence for multiple kinds of fine detail.
+    for b, e in zip(bits, extra, strict=True):
+        if not (e & 240).any():
+            continue
+        regions = {k: (e & LABELS[k]) != 0 for k in ("frame", "gap", "reflect")}
+        regions["hand"] = hand(b, e)
+        seen = {}
+        for name, mask in regions.items():
+            if mask.any():
+                require(not mask.all(), f"full aligned {name} mask")
+                for other, prev in seen.items():
+                    require(not torch.equal(prev, mask), f"duplicate aligned {name}/{other} masks")
+                seen[name] = mask
+
+
+def overlay_stats(sample):
+    """Audit the final crop. Eligibility here precedes the GT plane and anchor checks."""
+    extra, bits = sample["a8_regions"], sample["region_bits"]
+    valid = sample["target_depth_valid"].reshape_as(bits).bool()
+    usable = valid & ((bits & 128) == 0) & ((extra & (4 | 8 | 64)) == 0)
+    masks = {k: (extra & v) != 0 for k, v in LABELS.items()}
+    masks["hand"] = hand(bits, extra)
+    result = {}
+    for group, sl in (("C", slice(10)), ("N", slice(10, 15))):
+        result[group] = {
+            k: dict(
+                frames=int(m[sl].flatten(1).any(1).sum()),
+                pixels=int(m[sl].sum()),
+                valid_depth=int((m[sl] & valid[sl]).sum()),
+                usable=int((m[sl] & usable[sl]).sum()),
+                overlap={other: int((m[sl] & x[sl]).sum()) for other, x in masks.items() if other != k},
+            )
+            for k, m in masks.items()
+        }
+    return result
+
+
+def overlay_summary(areas):
+    summary = {}
+    for src in SOURCE_NAMES:
+        rows = [r for r in areas if r["source"] == src]
+        for group in ("C", "N"):
+            for name in LABELS:
+                supported = [r for r in rows if r["regions"][group][name]["pixels"]]
+                summary[f"{src}.{group}.{name}"] = dict(
+                    scenes=len({r["scene"] for r in supported}),
+                    **{
+                        k: sum(r["regions"][group][name][k] for r in supported)
+                        for k in ("frames", "pixels", "valid_depth", "usable")
+                    },
+                )
+    return summary
 
 
 def require_labels(windows):
@@ -390,6 +447,7 @@ def annotate(batch, entry, root, entries=None):
     batch["a8_present"] = extra_masks(extra, batch["scene_path"], idx)
     if entries:
         apply_labels(batch, extra, batch["a8_present"], root.parent / "annotations", entries)
+    check_aligned(bits, extra)
     require(extra.data_ptr() != bits.data_ptr(), "aliased A8 label")
     batch["a8_regions"] = extra
     return batch

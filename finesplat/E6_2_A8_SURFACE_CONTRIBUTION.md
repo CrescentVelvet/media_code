@@ -1,6 +1,6 @@
 # E6-2-A8 · 真实表面可见贡献与跨视角联合精修
 
-**2027-01-01 · 第四轮方案保持不变，[第一轮](#a8-fix1)、[第二轮](#a8-fix2)与[第三轮代码修复](#a8-fix3)已回填。CPU 73 项、本机 3090 原生 CUDA 5 项通过，交独立复审。** [新增 2 项 P0、4 项 P1 及掩码隔离验收](#a8-review4)，保留第二、三轮清单。[本地实现和验证范围](#a8-code)已记录。真实训练标注、独立清单、H100 同权对拍与标定待验，未启动训练。按[七源配方](#a8-data)从 A5 60K EMA 独立起步，Hypersim 20%、DL3DV 30%、WildRGB-D 5% 覆盖全部 46 类。保持网络和部署流程，单组 20K 余弦周期，2K 查趋势，5K 停下评测。文中 A6 数字均指原 5K 曲线，A6 独立 60K 曲线与 A7 各自推进。
+**2027-01-02 · 第四轮方案保持不变。[第四轮代码修复](#a8-fix4)回填 4 个 P0、5 个 P1。CPU/Gloo 78 项、本机 3090 原生 CUDA 10 项通过，交独立复审。** [新增 2 项 P0、4 项 P1 及掩码隔离验收](#a8-review4)，保留第二、三轮清单。[本地实现和验证范围](#a8-code)已记录。真实训练标注、独立清单、H100 同权对拍与标定待验，未启动训练。按[七源配方](#a8-data)从 A5 60K EMA 独立起步，Hypersim 20%、DL3DV 30%、WildRGB-D 5% 覆盖全部 46 类。保持网络和部署流程，单组 20K 余弦周期，2K 查趋势，5K 停下评测。文中 A6 数字均指原 5K 曲线，A6 独立 60K 曲线与 A7 各自推进。
 
 [四项损失](#a8-loss) · [同层 ED 与局部 Chamfer](#a8-ed) · [标定](#a8-calib) · [T1–T43](#a8-tests) · [验收](#a8-gates) · [首轮证据](#a8-evidence) · [第二轮 PLY](#a8-ply) · [第三轮实测与反例](#a8-evidence3) · [第四轮 HS 复算与反例](#a8-evidence4) · [代码、回归与未验项](#a8-code)
 
@@ -1196,3 +1196,51 @@ python -c 'import gsplat,gsplat_cuda,unittest; gsplat.csrc=gsplat_cuda; unittest
 ```
 
 CPU 73/73，67.905 秒。3090、PyTorch 2.8.0+cu128、gsplat 1.5.3 原生 CUDA 5/5，21.159 秒。两套及编译、Ruff 指定规则、JSON、Shell 语法均退出 0。复跑日志在本机 WSL `/tmp/a8_r3_cpu.log`、`/tmp/a8_r3_cuda.log`，临时文件不入库。未发起训练、未提交队列、未确定四项系数。
+
+<a id="a8-fix4"></a>
+
+## 16. 第四轮代码审查修复与本地复验（2027-01-02）
+
+基线为 `8ae55bf7`。保留 §15 原始实测与未验边界。§4 的损失、梯度隔离、真实 GT 资格和参考锚点不变。七源比例依次为 20/20/10/5/5/10/30，Wild 46 类，A5 60K EMA 暖启动，单组 20K，5K 停评。未改共享 2Xplat、A6/A7 或部署路径。
+
+### 16.1 九项逐条验证
+
+下表方法名省略 `test_`。CUDA 的数字来自本机合成场景，CPU 的异常数据来自一次性测试目录。重新计算完整性摘要后仍应拒绝矛盾记录。保留人工检查来源、遮挡、语义和漏标的要求。
+
+| 编号 | 复现及影响 | 本轮修复、复验与边界 |
+|---|---|---|
+| P0-1 原生贡献 | 3090，seed 341，128²、3,500 点、随机旋转，单轴 log-scale −1.2。5 个像素 Alpha 超差，2 个高覆盖像素 ED 超差。最大 Alpha 差约 4.71×10⁻⁴，ED 约 5.70×10⁻⁴。像素/高斯 16370/2832、16329/390 原生贡献为零，回放为 0.000683899、0.001293483。 | [CUDA 回放](a8_native.py)沿原生排序逐像素串行计算 FP32 二次型、指数、1/255 截断、0.999 上限和 1e−4 排他早停。[光栅对拍](a8_parity.py)在两个分块上限下对照 gsplat 索引内核与单点着色。[177f](177f_check_a8_native.py) 的 cutoff 核对 653,083 项贡献的身份与顺序，两个点在两档都为零。rotated 另验 3 组。H100 必须在自己的 gsplat 上重跑。 |
+| P0-2 裁切与标注 | 480 个目标只交 8 张相同掩码，48×32 两侧留黑，中央 32×32 全白。裁切后四类均整图，原 C/N 三尺度 24 项全过。 | [数据层](a8_data.py)在实际对齐后拒绝整图占位，合并旧手标后检查同帧非空四类掩码完全重复。[177g](177g_check_a8_review.py) 的 overlay 复现 48×32→32×32 的 480 帧场景，覆盖整图、重复与合法三种情况。原 177d 的重合像素、掩码位和背景隔离断言保留。annotation_support.json 记录分源场景数、帧数、像素、重叠与可用深度，distributions.json 的 thin_support 另按实际 M_g、M_s 核对面积和比例。异常部分重合仍需看原图。 |
+| P0-3 两类 B 表 | 216 条方向记录的扰动范数改为 0.1 并同步减小响应，柯西界仍成立。5 个点各偏移 0.5 像素至少需要 √5/2 ≈ 1.118。另将 378 条距离及两轴偏移改成相同 XYZ 摘要及选点摘要。 | [干预](a8_calibration.py)记录最多 8 个分散选点的原值、扰动、单位和余项平方和。[校验](a8_evidence.py)重建激活端点，检查 tanh、sigmoid 可达下界、全量范数、一致选点、原值及跨干预摘要。物理表要求同窗同字段的不同干预有不同结果。177g 的 candidate、raw_sample 拒绝重签及原值、扰动、索引、余项损坏。抽样不能替代原始张量复核。 |
+| P0-4 参考 Q25 | 可将 C.wall 从 0.4 改成 10⁻¹⁴，计数伪造为 10²⁰。 | [survey 和 consume](176_train_a8.py)按有序固定 HS/UE 窗、15 机位、区域保存 reference_s0.pt，包含空视角。生成与消费各自校验，按 A 表逐视角 M_s 分母及参考均值核对，合并原始像素后线性插值得到六组 Q25。177g 的 survey、candidate 验证 4 个样本的 Q25=0.175，拒绝更改分母、目标、缺视角、交换顺序、NaN、均值或分布漂移。真实分布与主机资源待验。 |
+| P1-1 低 Alpha | seed 15、64²、2,048 点、log-scale −4.5，像素 3894 的透射率原差 2 个 FP32 间隔，ED 差约 9.30×10⁻⁶，名义界 6.35×10⁻⁶。 | [check_replay](a8_stream.py)要求 CUDA 的 1−T 逐位一致，仍单查训练用 sum(w)、加权分子和 ED，保留 CPU 解析对照的一格分母误差测试。177f 的 low 和原 177e 的 replay 均通过，未放宽容差。 |
+| P1-2 端点写回 | 64²、焦距 700、平移间隔 0.1，14 条距离及偏移记录均超测试界 10⁻⁵，最大约 1.32×10⁻⁵。 | [physical](176_train_a8.py)在 FP64 目标附近检查 FP32 可表示的径向邻点，按原目标选最大误差最小者。独立复投后的径向、像素、opacity 残差分开存储，任一超限仍失败。[177e](177e_check_a8_cuda.py) 的两组 physical 各 19 行、380 次真实 CUDA 调用，大焦距最大误差 5.864×10⁻⁶ 以内。真实相机和远近端仍需复测。 |
+| P1-3 资源与向量 | 20 字节回滚、1 个参数张量、每档仅 1 次光栅调用，或全零均值范数与 10²⁰ 点积均能通过。 | [资源](a8_resources.py)绑定实模型参数名、顺序、类型、大小，按模型、EMA、两份动量和步数核算快照。按前向 60 次、含反向共 90 次核对九档。177f 的 joint_render_count 用合成解码结果运行真实 A8.compute、两条 RGB 反传，梯度有限且非零。177e 的独立副本仍为 162 张量、3,833,127,560 字节。分域向量范数、加权上界、点积与余弦互验。177g 的 candidate 拒绝上述注入。未经八卡压力实测。 |
+| P1-4 跨卡授权 | 两卡使用 0.40、0.45 两组不同墙面 Q25，均可走到迭代器。 | [train](176_train_a8.py)在恢复分支和 loader 前汇合最终身份、有效选项、运行模式和恢复标志摘要。177g 的 candidate 用双进程 Gloo 消费两份内部一致的候选，仅替代人工签核和模型状态构造。两卡均在第 0 步拒绝混装。two_ranks 还查单卡恢复分支及同配置正例。 |
+| P1-5 同向恢复偏差 | 两卡 AdamW 安装钩子都把 exp_avg 加 0.125，彼此相等却偏离文件。 | [restore](a8_state.py)在授权后、安装前固定预期摘要，安装后逐卡比对文件预期及全卡状态，单验各自 RNG，失败回滚并验证备份。177g 的 two_ranks 证明同向异常被拒且原状态与 RNG 不变，去掉钩子后正常恢复 2K。原混装、迟发异常测试保留。NCCL 与真实断点待验。 |
+
+### 16.2 复跑与下一步
+
+复跑使用 WSL finesplat、RTX 3090、PyTorch 2.8.0+cu128、gsplat 1.5.3 和本机已编译的 gsplat 扩展。需可加载匹配的 NVRTC。A8 的额外 CUDA 核在当前设备上编译，进程内按设备缓存。依赖 PyTorch 2.8 的内部 CUDA 模块加载接口，无静默 CPU 回退。代码指纹覆盖新增模块。旧资源报告、标定、审批不能混用。
+
+```bash
+cd finesplat
+export OMP_NUM_THREADS=2 PYTHONDONTWRITEBYTECODE=1
+# 本机补充 h5py 和 Ruff 的位置
+export PYTHONPATH="$HOME/.cache/fs_a8_review_0102/deps${PYTHONPATH:+:$PYTHONPATH}"
+CUDA_VISIBLE_DEVICES="" python -m unittest -v 177_check_a8 177b_check_a8_review 177c_check_a8_review 177d_check_a8_review 177g_check_a8_review
+PYTHONPATH="../../2Xplat:$HOME/.cache/torch_extensions/py311_cu128/gsplat_cuda:$PYTHONPATH" \
+python -c 'import gsplat,gsplat_cuda,unittest; gsplat.csrc=gsplat_cuda; unittest.main(module=None,verbosity=2)' 177e_check_a8_cuda 177f_check_a8_native
+python -m py_compile a8_*.py 17[5-8]*a8*.py
+$HOME/miniconda3/envs/flashworld/bin/ruff check --no-cache --select E9,F,B023,PLE a8_*.py 17[5-8]*a8*.py
+python -m json.tool configs/stage1/a8_review_policy.example.json >/dev/null
+bash -n ../dubai_h100/37_e6_2_a8.sh
+```
+
+修复前首批新增 CUDA 反例共 1 处断言失败、5 处错误，CPU 反例共 10 处断言失败、1 处错误，两套均退出 1。原 27+18+14+14+5 项测试方法全部保留。测试中同步更新正常样例的标注、参数布局、参考像素和干预证据，使其符合新的生产检查，未删旧反例。
+
+最终 CPU/Gloo 78/78，95.571 秒。3090 原生 CUDA 10/10，33.467 秒。两套均退出 0，无跳过。Python 编译、Ruff 指定规则、JSON 和 Shell 语法均退出 0。首批失败记录及最终实测日志在本机 WSL `~/.cache/fs_a8_review_0102/` 下的 `before_native.log`、`before_cpu.log`、`final_cuda.log`、`all_cpu_final.log`，不入库。
+
+- 两档分块复验的五组贡献数分别为 653,083（seed 341）、12,976（15）、12,611（1）、137,316（2）、65,928（4）。各组 1−T 最大差均为 0。seed 341 的 sum(w) 对原生 Alpha 最大差 5.3644×10⁻⁷，ED 最大差 8.3447×10⁻⁷。seed 15 的 ED 最大差 4.7684×10⁻⁷。
+- 真实 A8.compute 使用合成解码结果，前反向合计 90 次光栅调用，梯度范数 11.56522。两组物理干预各 380 次，最大残差分别为 3.6260×10⁻⁷、5.8637×10⁻⁶。快照测试用隔离模型副本，未更新训练权重。
+- 下一步先交独立代码复审。真实七源清单与独立训练标注、H100 上 gsplat 1.4 与 NVRTC 对拍、八卡资源和 NCCL 异常恢复、真实固定窗标定、200 步及断点复验均待完成。本轮没有确定四项系数，没有启动训练或提交作业。

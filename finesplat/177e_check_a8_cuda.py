@@ -50,14 +50,19 @@ class Native(unittest.TestCase):
         self.assertEqual(report["backend"], "gsplat")
 
     def test_physical(self):
+        self.physical_case(16, 60, 0.001)
+
+    def test_physical_large_focal(self):
+        self.physical_case(64, 700, 0.1)
+
+    def physical_case(self, h, focal, step):
         # Only the decoder is synthetic. W.physical re-renders 15 RGB and 5 ED cameras per row.
         from unittest.mock import patch
 
         W = importlib.import_module("176_train_a8")
-        h = 16
         pose = torch.eye(4, device="cuda").repeat(1, 15, 1, 1)
-        pose[0, :, 0, 3] = torch.arange(15, device="cuda") * 0.001
-        k = pose.new_tensor([60, 60, 8, 8]).repeat(1, 15, 1)
+        pose[0, :, 0, 3] = torch.arange(15, device="cuda") * step
+        k = pose.new_tensor([focal, focal, h / 2, h / 2]).repeat(1, 15, 1)
         cams = N(pred_i_c2w=pose[:, :10], pred_i_fxfycxcy=k[:, :10], pred_t_c2w=pose, pred_t_fxfycxcy=k)
         net = N(
             gaussian_decoder=torch.nn.Identity(),
@@ -70,12 +75,12 @@ class Native(unittest.TestCase):
         )
 
         def field(*_):
-            head = pose.new_zeros(1, 40, 368)
+            head = pose.new_zeros(1, 10 * (h // 8) ** 2, 368)
             head[..., ::23] = -5.0
             raw = M.unfold(net.gaussian_decoder(head), h, h)
             with torch.autocast("cuda", enabled=False):
                 _, _, x = M.decode(raw, cams, h, h)
-            n = 640
+            n = 10 * (h // 2) ** 2
             op = x.new_full((1, n, 1, 1), -2.0)
             return N(
                 xyz=x.reshape(1, n, 3),

@@ -141,7 +141,14 @@ def stamp():
     )
 
 
-def verify(rows, policy, window):
+def layout(params):
+    shapes = [(name, list(p.shape), str(p.dtype)) for name, p in params.items() if p.requires_grad]
+    size = sum(p.numel() * p.element_size() for p in params.values() if p.requires_grad)
+    require(shapes and size > 0, "missing trainable parameters")
+    return dict(order=digest(shapes), tensors=len(shapes), model=size)
+
+
+def verify(rows, policy, window, expected):
     require(len(rows) == 8 and {r["rank"] for r in rows} == set(range(8)), "resource ranks")
     require(sum(r["host"] for r in rows) <= policy["host_total"], "host peak budget")
     baseline = None
@@ -154,6 +161,9 @@ def verify(rows, policy, window):
             and parts["model"] == parts["ema"]
             and type(snap.get("tensors")) is int
             and snap["tensors"] > 0
+            and expected["tensors"] == snap["tensors"]
+            and expected["model"] == parts["model"]
+            and r["layout"] == expected
             and parts["moments"] == 2 * parts["model"] + 4 * snap["tensors"]
             and snap["bytes"] == sum(parts.values()) <= r["gpu_allocated"]
             and r.get("commit") == snap.get("commit") == 101,
@@ -171,7 +181,7 @@ def verify(rows, policy, window):
                     type(b.get(k)) is int and 0 < b[k] <= r[k]
                     for k in ("gpu_allocated", "gpu_reserved", "host")
                 )
-                and b["gpu_allocated"] <= b["gpu_reserved"],
+                and 4 * expected["model"] <= b["gpu_allocated"] <= b["gpu_reserved"],
                 "inconsistent peak",
             )
         require(
@@ -195,7 +205,10 @@ def verify(rows, policy, window):
     for b in probes:
         require(
             all(type(b[k]) is int for k in ("calls", "chain", "intersections", "eligible", "skipped", "axis"))
-            and b["calls"] > 0
+            # 15 RGB + 15 color-only + 30 reference/student depth renders.
+            # Both RGB branches rerender 15 cameras on the joint backward.
+            and b.get("forward_calls") == 60
+            and b["calls"] == 90
             and b["skipped"] >= 0
             and b["chain"] <= b["intersections"]
             and 0 < b["intersections"] <= policy["intersections"]
@@ -240,6 +253,7 @@ def probe(net, run, xy, w, policy, forward, shadow, rank):
             start = time.monotonic()
             with trace_bins(policy) as bins:
                 loss = forward(net, xy, 3000).loss_metrics.loss
+                before_backward = bins["calls"]
                 params = list(run.params.values())
                 grads = torch.autograd.grad(loss, params, allow_unused=True)
                 require(S.tensors_finite(grads), "scale gradient")
@@ -252,6 +266,7 @@ def probe(net, run, xy, w, policy, forward, shadow, rank):
                     eligible=spec["eligible"],
                     skipped=spec["skipped"],
                     seconds=time.monotonic() - start,
+                    forward_calls=before_backward,
                     **bins,
                     **peak,
                 )
@@ -269,6 +284,7 @@ def probe(net, run, xy, w, policy, forward, shadow, rank):
             rank=rank,
             window=digest(w),
             snapshot=snapshot,
+            layout=layout(run.params),
             commit=snapshot["commit"],
             shadow=sorted(replicas),
             scales=scales,
@@ -278,5 +294,5 @@ def probe(net, run, xy, w, policy, forward, shadow, rank):
         )
 
     rows = S.gather(S.collective(finish, device, "resource snapshot"))
-    verify(rows, policy, digest(w))
+    verify(rows, policy, digest(w), layout(run.params))
     return rows

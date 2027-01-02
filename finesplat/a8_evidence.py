@@ -3,11 +3,63 @@
 import math
 from collections import Counter, defaultdict
 
+import torch
+
 import a8_calibration as C
 from a8_data import digest, require
 
 MASSES = ("surface_A", "surface_m")
 DROPS = (0.01, 0.03, 0.05)
+
+
+def quartiles(ledger, windows, doc, natural=None):
+    """Pool reference pixels, never per-view quartiles. Bind the exact 10+5 order."""
+    expected = {digest(w): w["source"] for w in windows if w["source"] in ("hypersim", "ue")}
+    require(list(ledger) == list(expected), "S0 window order")
+    if natural is not None:
+        logs = {r["window"]: r["log"] for r in natural}
+    pools = defaultdict(list)
+    for key, source in expected.items():
+        names = ("wall", "floor") if source == "hypersim" else ("person",)
+        views = ledger[key]
+        require(set(views) == {(j, n) for j in range(15) for n in names}, "S0 view partition")
+        for (j, name), values in views.items():
+            require(
+                torch.is_tensor(values)
+                and values.device.type == "cpu"
+                and values.dtype == torch.float32
+                and values.ndim == 1
+                and len(values) <= 768**2
+                and torch.isfinite(values).all()
+                and (values >= 0).all()
+                and (values <= 1 + doc["options"]["atol"]).all(),
+                "invalid S0 pixels",
+            )
+            if natural is not None:
+                stats = logs[key]["views"][j].get(name, {})
+                mean = float(values.double().mean()) if len(values) else 0.0
+                require(
+                    stats.get("ms") == len(values)
+                    and abs(stats.get("S0_ms", float("inf")) - mean) <= doc["options"]["atol"],
+                    "S0 natural view mismatch",
+                )
+            pools["C" if j < 10 else "N", name].append(values)
+    q25 = {"C": {}, "N": {}}
+    counts = {}
+    for group in q25:
+        for name in ("wall", "floor", "person"):
+            chunks = pools[group, name]
+            count = sum(map(len, chunks))
+            require(count >= max(1, doc["q_min"]), "S0 quartile support " + group + name)
+            # torch.quantile has a 2**24 element limit.
+            y = torch.cat(chunks).sort().values
+            i = (count - 1) * 0.25
+            q = float(torch.lerp(y[int(i)], y[min(int(i) + 1, count - 1)], i - int(i)))
+            require(0 < q <= 1, "S0 quartile value")
+            q25[group][name] = q
+            counts[group + "." + name] = count
+            del y
+    return q25, counts
 
 
 def plan(source, doc):
@@ -35,6 +87,13 @@ def check_change(row, origin, doc):
     require(all((current[k] != origin[k]) == (k == variable) for k in fields), "wrong physical edit")
     n = effect["changed"]
     require(type(n) is int and (n == 0 if name == "base" else 0 < n <= row["n"]), "empty physical edit")
+    residuals = effect.get("residuals", {})
+    require(
+        set(residuals) == {"radial", "pixel", "opacity"}
+        and all(math.isfinite(x) and x >= 0 for x in residuals.values())
+        and effect["error"] == max(residuals.values()),
+        "physical error components",
+    )
     require(
         math.isfinite(effect["error"]) and 0 <= effect["error"] <= doc.get("endpoint_atol", 0.0),
         "physical endpoint",
@@ -73,6 +132,8 @@ def physical(rows, windows, doc):
     errors = {}
     references = {}
     origins = {}
+    edits = defaultdict(set)
+    selections = {}
     for r in rows:
         require(
             r["kind"] == "physical"
@@ -100,6 +161,13 @@ def physical(rows, windows, doc):
             origins[key] = r.get("effect", {}).get("hashes", {})
         require(key in origins, "missing physical base")
         check_change(r, origins[key], doc)
+        mask_key = key, r["index"]
+        require(selections.setdefault(mask_key, r["n"]) == r["n"], "physical selection changed size")
+        if r["name"] not in ("base", "sh0"):
+            field = "opacity" if r["name"] == "opacity" else "xyz"
+            value = r["effect"]["hashes"][field]
+            require(value not in edits[key, field], "identical physical endpoints across interventions")
+            edits[key, field].add(value)
         require(
             key in sources
             and (r["valid"] == 0) == (sources[key] == "dl3dv")
@@ -147,6 +215,7 @@ def binding(row):
             for k in (
                 "window",
                 "model",
+                "order",
                 "log",
                 "intervention",
                 "groups",
@@ -191,6 +260,8 @@ def check_excitation(row, doc):
         multiplier = 1 / 0.28209479177387814 if spec["name"] == "logit" else 1.0
         expected = abs(spec["requested"]) * multiplier * math.sqrt(spec["eligible"] * len(C.ROWS[axis]))
         require(math.isclose(norm, expected, rel_tol=1e-6), "inconsistent excitation norm")
+    elif spec["eligible"]:
+        check_samples(spec, norm, doc["endpoint_atol"])
     if spec["name"] == "scale" and spec["eligible"] and spec["clamp"]["nonzero"] == 0:
         require(grad == 0 and slope == 0, "saturated scale response")
     if row["kind"] == "B" and spec["eligible"]:
@@ -201,12 +272,64 @@ def check_excitation(row, doc):
     )
 
 
+def check_samples(spec, norm, tol):
+    """Reconstruct sampled pre-activation moves and bound the whole selected vector."""
+    name, count = spec["name"], spec["eligible"]
+    probe = spec.get("sample", {})
+    ids = probe.get("index", [])
+    require(
+        len(ids) == min(count, 8)
+        and ids == sorted(set(ids))
+        and all(type(i) is int and 0 <= i < count + spec["skipped"] for i in ids),
+        "missing or invalid excitation sample",
+    )
+    x, delta, tau = [torch.tensor(probe[k], dtype=torch.float32) for k in ("before", "delta", "unit")]
+    require(
+        all(v.shape == (len(ids),) and torch.isfinite(v).all() for v in (x, delta, tau)) and (tau > 0).all(),
+        "bad excitation sample",
+    )
+    c0 = 0.28209479177387814
+    activation = {
+        "distance": lambda t: 500 * t.sigmoid(),
+        "offset": torch.tanh,
+        "opacity": lambda t: ((t - 2) * c0).sigmoid(),
+    }
+    if name == "scale":
+        moved = x + delta
+    else:
+        fn = activation[name]
+        moved = fn(x + delta) - fn(x)
+    require(
+        (tau.min() >= spec["tau_min"] if name == "distance" else (tau == 1).all())
+        and ((moved - spec["requested"] * tau).abs() <= tol).all(),
+        "raw sample endpoint",
+    )
+    # A tanh offset cannot move faster than its input, nor can a sigmoid
+    # move faster than one quarter of its logit. Use achieved units for all cells.
+    if name != "scale":
+        max_slope = {"distance": 125.0, "offset": 1.0, "opacity": c0 / 4}[name]
+        unit = spec["tau_min"] if name == "distance" else 1.0
+        lower = min(map(abs, spec["units"])) * unit * math.sqrt(count) / max_slope
+        require(norm * (1 + 1e-5) >= lower, "unreachable excitation norm")
+    tail = probe["other_squared"]
+    require(
+        math.isfinite(tail)
+        and tail >= 0
+        and (count > len(ids) or tail == 0)
+        and math.isclose(norm**2, float(delta.double().square().sum()) + tail, rel_tol=1e-6),
+        "sample and total perturbation mismatch",
+    )
+
+
 def verify(rows, doc):
     natural = {r["window"]: r for r in rows if r["kind"] == "A"}
     pending = Counter((k, *p) for k, r in natural.items() for p in plan(r["log"]["source"], doc))
     active = defaultdict(set)
     reached = defaultdict(set)
     expected = defaultdict(set)
+    sample_sets = {}
+    originals = {}
+    movements = set()
     for r in natural.values():
         src = r["log"]["source"]
         for key in plan(src, doc):
@@ -265,6 +388,21 @@ def verify(rows, doc):
                 require(spec["actual"] is None and kind != "guard", "empty B")
             endpoint(spec, doc)
             live = check_excitation(r, doc)
+            if spec["eligible"] and name in ("scale", "opacity", "offset", "distance"):
+                sample = spec["sample"]
+                support = (spec["eligible"], sample["index"])
+                require(
+                    sample_sets.setdefault((win, spec["indices"]), support) == support,
+                    "same selection has different witnesses",
+                )
+                for i, raw in zip(sample["index"], sample["before"], strict=True):
+                    coord = (win, name, spec["axis"], i)
+                    require(
+                        originals.setdefault(coord, raw) == raw,
+                        "different raw reference across interventions",
+                    )
+                require((win, spec["delta"]) not in movements, "duplicate raw move")
+                movements.add((win, spec["delta"]))
             if kind == "guard":
                 before, after = [mass(log, spec["mass"]) for log in (base, r["log"])]
                 require(

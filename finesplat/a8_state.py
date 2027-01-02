@@ -272,9 +272,16 @@ class State:
         require(len(set(gather(proof))) == 1, "rank restore mismatch before install")
         if authorize is not None:
             collective(lambda: authorize(ck), device, "checkpoint milestone")
+        # Optimizer load hooks may mutate tensors by alias. Freeze the expected
+        # digest before installing, including any authorized 5K extension.
+        expected_state = collective(
+            lambda: fingerprint({k: v for k, v in ck.items() if k != "rng"}), device, "expected state"
+        )
+        require(len(set(gather(expected_state))) == 1, "authorization changed checkpoint across ranks")
         before, initial = collective(
             lambda: (copy.deepcopy(self.state()), rng_state()), device, "restore backup"
         )
+        previous = collective(lambda: fingerprint(before), device, "backup digest")
 
         def install():
             self.install(ck)
@@ -286,11 +293,13 @@ class State:
             collective(install, device, "checkpoint installation")
             proof = collective(lambda: fingerprint(self.state()), device, "restored digest")
             require(len(set(gather(proof))) == 1, "rank restore mismatch")
+            require(proof == expected_state, "installed state differs from checkpoint")
         except Exception:
 
             def rollback():
                 self.install(before)
                 restore_rng(initial)
+                require(fingerprint(self.state()) == previous, "failed state rollback")
                 require(fingerprint(rng_state()) == fingerprint(initial), "failed RNG rollback")
 
             collective(rollback, device, "restore rollback")
