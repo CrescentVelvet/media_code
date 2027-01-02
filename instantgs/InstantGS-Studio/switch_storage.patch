@@ -1,0 +1,29 @@
+--- a/entry/src/main/cpp/gs_renderer.cpp
++++ b/entry/src/main/cpp/gs_renderer.cpp
+@@ -4434,5 +4434,5 @@
+     };
+
+-    auto uploadSceneToSsboSrc = [&](const SceneGpuData &sc) -> bool {
++    auto uploadSceneToSsboSrc = [&](const SceneGpuData &sc, bool dragging) -> bool {
+         auto isSsboDisabled = [&]() -> bool {
+             if (g_viewer.forceDisableSsboSrc.load(std::memory_order_relaxed) ||
+@@ -4464,3 +4464,7 @@
+         const GLsizeiptr glBytes = static_cast<GLsizeiptr>(bytes);
+-        const bool needRealloc = (sc.numSplats > ssboSrcCapacitySplats || sc.numSplats * 2 < ssboSrcCapacitySplats);
++        // A draw of the previous SH3 model may still reference all three buffers.
++        // Supply fresh storage for the replacement instead of updating in place.
++        const bool replaceBusy = dragging && activeSrcIsSsbo && texStudioSh && !sc.studioSh.empty();
++        const bool needRealloc = replaceBusy || sc.numSplats > ssboSrcCapacitySplats ||
++                                 sc.numSplats * 2 < ssboSrcCapacitySplats;
+         glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssboSrc[0]);
+@@ -4482,3 +4486,4 @@
+         if (uploadSh1) {
+-            needSh1Realloc = (sc.numSplats > ssboSh1CapacitySplats || sc.numSplats * 2 < ssboSh1CapacitySplats);
++            needSh1Realloc = replaceBusy || sc.numSplats > ssboSh1CapacitySplats ||
++                             sc.numSplats * 2 < ssboSh1CapacitySplats;
+             if (needSh1Realloc) {
+@@ -5353,3 +5358,3 @@
+             const double tUpload0 = NowMs();
+-            if (!uploadSceneToSsboSrc(*curScene)) {
++            if (!uploadSceneToSsboSrc(*curScene, locTouchActive || locSettleGrace)) {
+                 uploadSceneToTexSrc(*curScene);

@@ -64,6 +64,7 @@ def materialize(reference):
         patch(tmp, "first_view.patch")
         patch(tmp, "view_async.patch")
         patch(tmp, "switch_sort.patch")
+        patch(tmp, "switch_storage.patch")
         app = ROOT / "app_src"
         shutil.copy2(app / "igs_pose_prefix.inl",target / "igs_pose_prefix.inl")
         shutil.copy2(app / "rolling_capture.inl",target / "rolling_capture.inl")
