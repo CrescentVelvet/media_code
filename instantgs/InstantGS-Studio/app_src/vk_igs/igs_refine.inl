@@ -113,7 +113,8 @@ struct IdleLocal {
         resumed=unsigned(std::count(changes.begin(),changes.end(),2));
     }
 
-    void observe(const IgsVkTrainer &gpu,unsigned view,bool second,unsigned step) {
+    void observe(const IgsVkTrainer &gpu,unsigned view,bool second,unsigned step,
+                 std::array<float,42*42>* deficit=nullptr) {
         if(!enabled || view>=40 || view%5!=2)return;
         if(step<40 && rest) {
             auto& p=previous[view/5];
@@ -121,7 +122,8 @@ struct IdleLocal {
             return;
         }
         auto& patch=patches[view/5];
-        bool ok=gpu.IdlePatchError(view,second,patch.current);
+        bool ok=gpu.IdlePatchError(view,second,patch.current,deficit);
+        if(!ok && deficit)deficit->fill(0.f);
         if(step<80) {
             patch.ready=ok;
             if(ok)patch.anchor=patch.current;
@@ -557,8 +559,12 @@ struct ViewerTraining {
         if(cover.enabled && done%80>=60) {
             cover.observe(*gpu,d.viewA,false);
             cover.observe(*gpu,d.viewB,true);
-            local.observe(*gpu,d.viewA,false,done);
-            local.observe(*gpu,d.viewB,true,done);
+            auto gap=[&](uint32_t view) {
+                return layers.needDark && !cover.measureGap && view<40 && view%5==2
+                       ? &cover.samples[view/5].deficit : nullptr;
+            };
+            local.observe(*gpu,d.viewA,false,done,gap(d.viewA));
+            local.observe(*gpu,d.viewB,true,done,gap(d.viewB));
         }
         ++done;
         gpuMs+=tm.gpuMs;

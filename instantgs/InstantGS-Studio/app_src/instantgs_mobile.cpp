@@ -4008,9 +4008,12 @@ void Execute(void *,void *ptr) {
                 else if(j.name.find("_IDLELOCK")!=std::string::npos)session->local.trust=1;
             }
             session->layers.compensation=.01f*layerGain;
-            session->layers.extent=.01f*sheet;
-            session->layers.needDark=session->cover.measureGap=litGap;
-            session->layers.balance=areaDC;
+            const int idleSheet=session->local.enabled?knob("_RESTGAP",16):0;
+            if(idleSheet<0 || (idleSheet && sheet))return fail("Invalid idle coverage rule");
+            session->layers.extent=.01f*(idleSheet?idleSheet:sheet);
+            session->cover.measureGap=litGap;
+            session->layers.needDark=litGap || idleSheet;
+            session->layers.balance=areaDC || idleSheet;
             session->layers.enabled=session->local.enabled && j.name.find("_DEPTHVOTE")!=std::string::npos;
             int cells=0;
             for(size_t i=0;i<session->cover.samples.size();++i) {

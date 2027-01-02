@@ -181,7 +181,7 @@ export class CaptureTraining {
     if (!quick && !detail) { this.schedule += '_LATESPLIT_MIDCV44_SPLITSAFE_SOFTFRONT' }
     if (refine) {
       this.schedule += quick ? '_VIEWMORE' : '_VIEWMORE_IDLE240'
-      if (!quick && !detail) { this.schedule += '_IDLEADAPT_IDLECOVER_IDLEHOLD_IDLEFIT_LOCALSAFE_DEPTHVOTE_IDLEANCHOR_RESTED01' }
+      if (!quick && !detail) { this.schedule += '_IDLEADAPT_IDLECOVER_IDLEHOLD_IDLEFIT_LOCALSAFE_DEPTHVOTE_IDLEANCHOR_RESTED01_RESTGAP12' }
     }
     this.store = store
     this.work = store.folder(item.id)

@@ -429,21 +429,25 @@ public:
     }
     // The GPU reduction reuses the per-pixel MSE plane. Read the final
     // colours and the packed training target after RunSegment invalidation.
-    bool IdlePatchError(unsigned view,bool second,std::array<float,42*42>& cells) const {
+    bool IdlePatchError(unsigned view,bool second,std::array<float,42*42>& cells,
+                        std::array<float,42*42>* deficit=nullptr) const {
         if(!ready_ || !dual_ || view>=n_views_ || packed_width_!=336u || high_side_!=336u)return false;
         const auto *pixels=static_cast<const IgsFloat4*>((second?second_:bufs_)[B_WORK].mapped);
         const auto *targets=static_cast<const IgsFloat4*>(bufs_[B_TARGET].mapped);
         if(!pixels || !targets)return false;
         targets+=view*336u*336u;
         for(int y=0;y<42;++y)for(int x=0;x<42;++x) {
-            float sum=0;
+            float sum=0,delta=0;
             for(int j=0;j<8;++j)for(int i=0;i<8;++i) {
                 unsigned k=(y*8+j)*336+x*8+i;
                 const auto &a=pixels[k], &b=targets[k];
                 float r=a.x-b.x,g=a.y-b.y,t=a.z-b.z;
                 sum+=r*r+g*g+t*t;
+                // Same 16 samples as IdleTransmittance, with the RGB data already in registers.
+                if(deficit && (i&1) && (j&1))delta-=r+2.f*g+t;
             }
-            if(!std::isfinite(sum))return false;
+            if(!std::isfinite(sum) || !std::isfinite(delta))return false;
+            if(deficit)(*deficit)[y*42+x]=delta/64.f;
             cells[y*42+x]=sum/192.f;
         }
         return true;

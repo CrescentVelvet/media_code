@@ -63,6 +63,8 @@ int main() {
     std::array<float,42*42> diff;
     assert(gpu.IdleTransmittance(true,cells,1,&diff));
     assert(std::abs(cells[0]-.05f)<1e-6f && std::abs(diff[0]-.025f)<1e-6f);
+    std::array<float,42*42> fused;
+    assert(gpu.IdlePatchError(1,true,cells,&fused) && fused==diff);
     assert(!gpu.IdleTransmittance(true,cells,2,&diff));
     target[W*W+8].x=NAN;
     assert(!gpu.IdlePatchError(1,true,cells));
