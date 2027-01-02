@@ -2733,6 +2733,10 @@ void apply_adam(uint i,PParamGpu pp,float decay) {
     return;
 #endif
     GaussGpu g=load_gauss(i);
+    // Idle-only stop bit travels with the survivor ID through compaction.
+    // Forward, loss and density still see this row. Skip all moment, SH
+    // and parameter writes together so a later resume has a valid clock.
+    if ((g.flags.w & 0x80000000u)!=0u) return;
     // Four padding lanes store the tail average of activated axes and alpha.
     // Only updated splats advance the moving average. A zero opacity in the
     // auxiliary state means "start from the current pre-update parameters".

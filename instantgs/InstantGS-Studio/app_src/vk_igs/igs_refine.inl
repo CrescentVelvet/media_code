@@ -68,9 +68,58 @@ struct IdleLocal {
     bool enabled=false;
     unsigned protectedCount=0;
     int trust=0;
+    static constexpr uint32_t stopBit=0x80000000u;
+    int rest=0;
+    std::array<Patch,8> previous{};
+    unsigned stopped=0,resumed=0;
+
+    // Compare the same camera at two sweeps. Don't stop an occluded,
+    // under-covered or still improving patch on a single good observation.
+    template<class Coverage>
+    bool converged(const Coverage& cover,V point,unsigned step) const {
+        unsigned seen=0,votes=0;
+        for(size_t n=0;n<patches.size();++n) {
+            const auto& s=cover.samples[n];
+            const auto& e=patches[n];
+            if(!s.ready || !e.ready || (step==80 && !previous[n].ready))continue;
+            float z;
+            const int k=project(s.camera,point,z);
+            if(k<0)continue;
+            ++seen;
+            if(s.trans[k]>.06f)continue;
+            float old=step==80?previous[n].current[k]:e.anchor[k], now=e.current[k];
+            const float ceiling=rest==1?.001f:.0025f;
+            if(now<=ceiling && now>=.75f*old && now<=1.35f*old+.0001f)++votes;
+        }
+        return votes>=3 && (rest==1?3*votes>=2*seen:2*votes>=seen);
+    }
+
+    template<class Coverage>
+    void pause(const Trainer& model,std::vector<IgsGaussGpu>& state,const Coverage& cover,unsigned step) {
+        stopped=resumed=0;
+        if(!rest || (step!=80 && step!=160))return;
+        std::vector<uint8_t> changes(state.size());
+        TrainFor(int(state.size()),[&](int i,int) {
+            auto& flag=state[i].flags[3];
+            const bool was=(flag&stopBit)!=0;
+            flag&=~stopBit;
+            const auto& g=model.gs[i];
+            if(flag && flag<=saved.size() && g.alpha>=.10f && converged(cover,g.p,step)) {
+                flag|=stopBit;
+                changes[i]=1;
+            } else if(was)changes[i]=2;
+        });
+        stopped=unsigned(std::count(changes.begin(),changes.end(),1));
+        resumed=unsigned(std::count(changes.begin(),changes.end(),2));
+    }
 
     void observe(const IgsVkTrainer &gpu,unsigned view,bool second,unsigned step) {
         if(!enabled || view>=40 || view%5!=2)return;
+        if(step<40 && rest) {
+            auto& p=previous[view/5];
+            p.ready=gpu.IdlePatchError(view,second,p.current);
+            return;
+        }
         auto& patch=patches[view/5];
         bool ok=gpu.IdlePatchError(view,second,patch.current);
         if(step<80) {
@@ -137,7 +186,7 @@ struct IdleLocal {
         }
         std::vector<uint8_t> kept(state.size());
         TrainFor(int(state.size()),[&](int i,int) {
-            unsigned id=state[i].flags[3];
+            unsigned id=state[i].flags[3]&~stopBit;
             auto& g=model.gs[i];
             if(!id || id>saved.size() || g.alpha<.04f)return;
             const auto& a=saved[id-1];
@@ -417,12 +466,13 @@ struct ViewerTraining {
         });
         if(done==80)local.publish(model,state,cover,done);
         if(cover.feedback && done<endStep) {
+            local.pause(model,state,cover,done);
             // Let the next 80 pairs re-fit colours to the changed opacity.
             // Export-only omissions stay resident for the next density test.
             for(size_t i=0;i<state.size();++i) {
                 const float a=model.gs[i].alpha;
                 auto &g=state[i];
-                if(a<.04f || a==g.colorAlpha[3])continue;
+                if((g.flags[3]&IdleLocal::stopBit) || a<.04f || a==g.colorAlpha[3])continue;
                 g.colorAlpha[3]=a;
                 // Zero is also the sentinel for uninitialised axis averages.
                 // Activating it without valid axes would collapse unseen points.
@@ -475,6 +525,10 @@ struct ViewerTraining {
         if(gpu->HigherTerms(d.token)!=12 ||
            !gpu->RunSegment({}, {d},depth,tm,overflow,mse,unused,error,true,true) || overflow) return false;
         if(adaptive)progress.observe(done,d.viewA,d.viewB,mse);
+        if(local.rest && done>=20 && done<40) {
+            local.observe(*gpu,d.viewA,false,done);
+            local.observe(*gpu,d.viewB,true,done);
+        }
         if(cover.enabled && done%80>=60) {
             cover.observe(*gpu,d.viewA,false);
             cover.observe(*gpu,d.viewB,true);

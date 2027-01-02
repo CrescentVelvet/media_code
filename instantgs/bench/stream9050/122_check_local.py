@@ -86,8 +86,23 @@ int main() {
     model.extra[3].coeff[11].x=7;
     model.rotations[3].q.w=1;
     local.publish(model,rows,cover,80);
+    for(auto& prev:local.previous){prev.ready=true;prev.current.fill(.0003f);}
+    local.rest=1;
+    local.pause(model,rows,cover,80);
+    assert(!local.stopped);
+    local.rest=2;
+    local.pause(model,rows,cover,80);
+    assert(local.stopped==4 && rows[3].flags[3]==(IdleLocal::stopBit|4u));
+    for(auto& patch:local.patches)patch.current.fill(.004f);
+    local.pause(model,rows,cover,160);
+    assert(local.resumed==4 && !local.stopped && rows[3].flags[3]==4u);
+    for(auto& patch:local.patches)patch.current.fill(.0003f);
+    local.rest=1;
+    local.pause(model,rows,cover,160);
+    assert(local.stopped==4);
+    for(int i=4;i<8;++i)local.patches[i].current.fill(.0001f);
     rows.resize(3);
-    rows[0].flags[3]=0; rows[1].flags[3]=42; rows[2].flags[3]=4;
+    rows[0].flags[3]=0; rows[1].flags[3]=42; rows[2].flags[3]=4|IdleLocal::stopBit;
     local.publish(model,rows,cover,160);
     assert(local.protectedCount==1 && std::abs(model.gs[2].p.x-.15f)<1.e-6f);
     assert(model.extra[2].coeff[11].x==0 && model.rotations[2].q.w==0);

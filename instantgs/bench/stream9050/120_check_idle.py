@@ -59,13 +59,16 @@ int main() {
     grid.publish(floating);
     assert(floating.alpha>0 && floating.alpha<.25f);
 
-    struct State {float corr[4]{},colorAlpha[4]{};};
+    struct IdleLocal {enum : unsigned {stopBit=0x80000000u};};
+    struct State {float corr[4]{},colorAlpha[4]{}; unsigned flags[4]{};};
     struct Model {std::vector<Gaussian> gs;} model;
-    std::vector<State> state(3);
+    std::vector<State> state(4);
+    state[3].flags[3]=IdleLocal::stopBit|4u;
     for(auto &g:state)g.colorAlpha[3]=.1f;
     state[1].corr[2]=state[2].corr[2]=.1f;
-    model.gs={point(0,.15f),point(0,.15f),point(0,0)};
+    model.gs={point(0,.15f),point(0,.15f),point(0,0),point(0,.15f)};
 """ + feedback + r"""
+    assert(state[3].colorAlpha[3]==.1f);
     assert(state[0].corr[2]==0 && state[0].colorAlpha[3]==.15f);
     assert(state[1].corr[2]==.15f && state[1].colorAlpha[3]==.15f);
     assert(state[2].corr[2]==.1f && state[2].colorAlpha[3]==.1f);
