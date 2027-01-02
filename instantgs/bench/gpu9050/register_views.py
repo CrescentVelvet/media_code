@@ -16,7 +16,7 @@ def downsample(image):
     return ((sums+4)//9).astype('u1')
 
 
-def pose(raw, frames, target, cams, intr):
+def pose(raw, frames, target, cams, intr, *, dense=False):
     # Use tracks in the nearest registered images bracketing the target.
     b = int(np.searchsorted(frames, target))
     a = b-1
@@ -24,7 +24,11 @@ def pose(raw, frames, target, cams, intr):
         raise ValueError('Expected a held-out interpolation frame')
     image = raw_image(raw, target)
     gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
-    corners = cv2.goodFeaturesToTrack(gray, 2400, .004, 6)
+    # Low-texture objects may need more candidates. Keep the same geometric tests.
+    limits = (8000, .0005, 3) if dense else (2400, .004, 6)
+    corners = cv2.goodFeaturesToTrack(gray, *limits)
+    if corners is None:
+        raise RuntimeError(f'No trackable corners for frame {target}')
     good = np.ones(len(corners), bool)
     coords, projections = [], []
     for i in [a, b]:
@@ -47,7 +51,7 @@ def pose(raw, frames, target, cams, intr):
     ok, r, t, ids = cv2.solvePnPRansac(xyz, obs, k, None, iterationsCount=500,
                                        reprojectionError=.8, confidence=.999)
     if not ok or len(ids) < 50:
-        raise RuntimeError(f'Insufficient inliers for frame {target}')
+        raise RuntimeError(f'Insufficient inliers for frame {target}: {0 if ids is None else len(ids)}/{len(xyz)}')
     ii = ids.ravel()
     r, t = cv2.solvePnPRefineLM(xyz[ii], obs[ii], k, None, r, t)
     residuals = np.linalg.norm(cv2.projectPoints(xyz[ii], r, t, k, None)[0][:, 0]-obs[ii], axis=1)
@@ -55,6 +59,8 @@ def pose(raw, frames, target, cams, intr):
     w2c[:3, :3], w2c[:3, 3] = cv2.Rodrigues(r)[0], t.ravel()
     info = dict(frame=target, left=frames[a], right=frames[b], tracks=len(xyz),
                 inliers=len(ii), medianPx=float(np.median(residuals)))
+    if dense:
+        info['dense'] = True
     print(info)
     return np.linalg.inv(w2c), k, downsample(image), info
 

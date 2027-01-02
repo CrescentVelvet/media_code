@@ -14,6 +14,10 @@ from register_views import downsample, pose, raw_image
 
 def prepare(source, out, name):
     scene, = source.glob(name+'-*')
+    prepare_scene(scene, out, name)
+
+
+def prepare_scene(scene, out, name):
     path = scene/'src_data'
     # Several trajectory rows can share an image timestamp. Visit each file once.
     files = {int(f.stem): f for f in (path/'images').glob('*.jpg')}
@@ -74,14 +78,14 @@ def prepare(source, out, name):
     print(name, clip_id, len(ids), test)
 
 
-def register(out):
-    data = (out/'input.bin').read_bytes()
+def register(out, reference='B1', dense_frames=()):
+    data = ((out if reference=='B1' else out/reference)/'input.bin').read_bytes()
     magic, n, points, side = struct.unpack_from('<8siii', data)
     if (magic, n, side) != (b'IGSINP01', 40, 336) or points < 24:
         raise ValueError('Missing poses or landmarks')
     raw = out/'registration_raw'
     split = json.loads((out/'split.json').read_bytes())
-    order = json.loads((out/'B1/front.json').read_bytes())['igsFrames']
+    order = json.loads((out/reference/'front.json').read_bytes())['igsFrames']
     if sorted(order) != list(range(40)):
         raise ValueError('Expected 40 unique source cameras')
     frames = [split['train'][i]['index'] for i in order]
@@ -95,7 +99,7 @@ def register(out):
     for i, f in enumerate(frames):
         np.testing.assert_array_equal(gt[i], downsample(raw_image(raw, f)))
     cv2.setRNGSeed(9050)
-    values = [pose(raw, frames, i, cams, intr) for i in hold]
+    values = [pose(raw, frames, i, cams, intr, dense=i in dense_frames) for i in hold]
     extr, k, rgb, info = zip(*values)
     np.savez(out/'extra.npz', c2w=extr, K=k, rgb=rgb)
     (out/'registration.json').write_text(json.dumps(info, indent=2)+'\n', encoding='utf8')
