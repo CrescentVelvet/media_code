@@ -2921,7 +2921,10 @@ void Execute(void *,void *ptr) {
     std::unique_ptr<IdleCoverage> primary;
     const bool softFront=online && pairSteps==600 && highSide==W &&
         j.name.find("_SOFTFRONT")!=std::string::npos;
-    unsigned primaryCount=0,primaryFilled=0,primarySoftened=0;
+    const int sheet=softFront?knob("_SHEET",16):0;
+    if(sheet<0)return fail("Invalid surface expansion");
+    const bool litGap=sheet && j.name.find("_LITGAP")!=std::string::npos;
+    unsigned primaryCount=0,primaryFilled=0,primarySoftened=0,primaryExtended=0;
     std::array<bool,40> sampled{};
     double primaryMs=0;
     if(layerGain || softFront)primary=std::make_unique<IdleCoverage>();
@@ -3461,7 +3464,7 @@ void Execute(void *,void *ptr) {
                         auto id=eye?seg.back().viewB:seg.back().viewA;
                         if(id>=40 || sampled[id])continue;
                         auto& s=primary->samples[primaryCount];
-                        if(!vkTrainer->IdleTransmittance(eye!=0,s.trans))continue;
+                        if(!vkTrainer->IdleTransmittance(eye!=0,s.trans,id,litGap?&s.deficit:nullptr))continue;
                         int cells=0;
                         s.camera=GuardCamera(views[id],input,id,cells);
                         s.ready=sampled[id]=true;
@@ -3744,9 +3747,12 @@ void Execute(void *,void *ptr) {
         IdleDepth layers;
         layers.enabled=layers.soften=softFront;
         layers.compensation=.01f*layerGain;
+        layers.extent=.01f*sheet;
+        layers.needDark=litGap;
         layers.publish(model,*primary,model.depthUnit);
         primaryFilled=layers.filled;
         primarySoftened=layers.softened;
+        primaryExtended=layers.extended;
         primaryMs+=MonoNowMs()-begin;
     }
     if(filter && !audit) suppress();
@@ -4000,6 +4006,8 @@ void Execute(void *,void *ptr) {
                 else if(j.name.find("_IDLELOCK")!=std::string::npos)session->local.trust=1;
             }
             session->layers.compensation=.01f*layerGain;
+            session->layers.extent=.01f*sheet;
+            session->layers.needDark=session->cover.measureGap=litGap;
             session->layers.enabled=session->local.enabled && j.name.find("_DEPTHVOTE")!=std::string::npos;
             int cells=0;
             for(size_t i=0;i<session->cover.samples.size();++i) {
@@ -4060,7 +4068,7 @@ void Execute(void *,void *ptr) {
         if(dumpPairs)r<<R"(,"visitPairs":[)"<<visitLog.str()<<']';
     }
     if(primary)r<<R"(,"primaryViews":)"<<primaryCount<<R"(,"primaryFilled":)"<<primaryFilled
-                <<R"(,"primarySoftened":)"<<primarySoftened<<R"(,"primaryMs":)"<<primaryMs;
+                <<R"(,"primaryExtended":)"<<primaryExtended<<R"(,"primarySoftened":)"<<primarySoftened<<R"(,"primaryMs":)"<<primaryMs;
     if(online)r<<R"(,"directPly":)"<<int(directPly)<<R"(,"sceneWriteMs":)"<<sceneWriteMs;
     if(online)r<<R"(,"stream":[)"<<streamLog.str()<<R"(],"beforeFinal":)"<<earlySteps
                <<R"(,"firstSubmit":)"<<int64_t(firstSubmit)<<R"(,"beforeGpuMs":)"<<captureGpu

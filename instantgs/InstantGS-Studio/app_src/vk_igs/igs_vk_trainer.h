@@ -401,14 +401,27 @@ public:
     uint32_t ResidentCount() const { return resident_count_; }
     // Only after a completed, paired 336² segment. RunSegment has already
     // invalidated both mapped work buffers. Average 16 samples per 8x8 cell.
-    bool IdleTransmittance(bool second,std::array<float,42*42>& cells) const {
+    bool IdleTransmittance(bool second,std::array<float,42*42>& cells,
+                           unsigned view=0,std::array<float,42*42>* deficit=nullptr) const {
         if(!ready_ || !dual_ || packed_width_!=336u || high_side_!=336u)return false;
         const auto *pixels=static_cast<const IgsFloat4*>((second?second_:bufs_)[B_WORK].mapped);
-        if(!pixels)return false;
+        if(!pixels || (deficit && (view>=n_views_ || !bufs_[B_TARGET].mapped)))return false;
+        const auto* target=deficit?static_cast<const IgsFloat4*>(bufs_[B_TARGET].mapped)+view*336u*336u:nullptr;
         for(int y=0;y<42;++y)for(int x=0;x<42;++x) {
-            float sum=0;
-            for(int j=1;j<8;j+=2)for(int i=1;i<8;i+=2)
-                sum+=pixels[(y*8+j)*336+x*8+i].w;
+            float sum=0,delta=0;
+            for(int j=1;j<8;j+=2)for(int i=1;i<8;i+=2) {
+                unsigned k=(y*8+j)*336+x*8+i;
+                const auto& a=pixels[k];
+                sum+=a.w;
+                if(target) {
+                    const auto& b=target[k];
+                    delta+=(b.x-a.x)+2.f*(b.y-a.y)+(b.z-a.z);
+                }
+            }
+            if(deficit) {
+                if(!std::isfinite(delta))return false;
+                (*deficit)[y*42+x]=delta/64.f;
+            }
             if(!(sum>=0 && sum<=16.f))return false;
             cells[y*42+x]=sum/16.f;
         }

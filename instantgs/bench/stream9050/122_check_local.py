@@ -42,10 +42,10 @@ struct IgsVkTrainer {
     enum { B_WORK, B_TARGET };
     struct Buf {const void *mapped;};
     Buf bufs_[2]{},second_[2]{};
-""" + trainer[trainer.index('    bool IdlePatchError'):trainer.index('    // For validation after a completed segment.')] + r"""
+""" + trainer[trainer.index('    bool IdleTransmittance'):trainer.index('    // For validation after a completed segment.')] + r"""
 };
 struct Coverage {
-    struct Sample {IgsVkTrainer::GuardView camera; bool ready; std::array<float,42*42> trans;};
+    struct Sample {IgsVkTrainer::GuardView camera; bool ready; std::array<float,42*42> trans,deficit;};
     std::array<Sample,8> samples{};
 };
 """ + native[native.index('struct IdleLocal'):native.index('// Every 20 idle steps')] + r"""
@@ -58,6 +58,12 @@ int main() {
     std::array<float,42*42> cells;
     assert(!gpu.IdlePatchError(2,true,cells));
     assert(gpu.IdlePatchError(1,true,cells) && cells[1]==1.f/64 && cells[0]==0);
+    work[337].w=.8f;
+    target[W*W+337]={.2f,.4f,.6f,0};
+    std::array<float,42*42> diff;
+    assert(gpu.IdleTransmittance(true,cells,1,&diff));
+    assert(std::abs(cells[0]-.05f)<1e-6f && std::abs(diff[0]-.025f)<1e-6f);
+    assert(!gpu.IdleTransmittance(true,cells,2,&diff));
     target[W*W+8].x=NAN;
     assert(!gpu.IdlePatchError(1,true,cells));
     Coverage cover;
@@ -174,6 +180,17 @@ int main() {
     assert(!gate.surface);
     gate.observeSurface(hist,47,.2f,0);
     assert(gate.surface==1);
+    Gaussian patch{};
+    patch.sigma=2;patch.sigmaY=1;patch.sigmaZ=3;patch.alpha=.8f;
+    depth.extent=.1f;
+    depth.needDark=true;
+    gate.seen=gate.surface=3;gate.gap=1;
+    assert(!depth.extend(patch,gate));
+    gate.dark=2;gate.front=1;
+    assert(!depth.extend(patch,gate));
+    gate.front=0;
+    assert(depth.extend(patch,gate) && patch.sigma>2 && patch.sigmaY==1 && patch.sigmaZ>3);
+    depth.extent=0;
     depth.compensation=.18f;
     depth.enabled=false;
     for(auto& s:cover.samples)s.trans.fill(.2f);

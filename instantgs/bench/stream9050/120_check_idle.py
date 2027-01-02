@@ -27,7 +27,7 @@ struct Gaussian {V p,color; float alpha; int vis;};
 struct IgsFloat4 {float x,y,z,w;};
 struct IgsVkTrainer {
     struct GuardView {IgsFloat4 right,down,z,eye; float depth[121]{};};
-    bool IdleTransmittance(bool,std::array<float,42*42>&) const {return false;}
+    bool IdleTransmittance(bool,std::array<float,42*42>&,unsigned,std::array<float,42*42>*) const {return false;}
 };
 """ + policy + r"""
 int main() {

@@ -223,7 +223,7 @@ struct IdleDepth {
     };
     struct Vote {
         uint8_t seen=0,front=0,support=0,thin=0;
-        uint8_t surface=0,peripheral=0;
+        uint8_t surface=0,peripheral=0,dark=0;
         float gap=0;
         void add(const Histogram& h,int b,float trans) {
             ++seen;
@@ -247,14 +247,31 @@ struct IdleDepth {
     unsigned removed=0,filled=0;
     float compensation=0;
     bool soften=false;
-    unsigned softened=0;
+    unsigned softened=0,extended=0;
+    float extent=0;
+    bool needDark=false;
+    // Expand along the two longer local axes, keeping the narrow axis,
+    // orientation and centre. Never grow a weak foreground obstruction.
+    bool extend(Gaussian& g,const Vote& v) const {
+        if(!(extent>0) || v.front || v.surface<3 || 2*v.surface<v.seen ||
+           g.alpha<.16f || (needDark && (v.dark<2 || 2*v.dark<v.surface)))return false;
+        const float factor=1.f+extent*std::clamp(4.f*v.gap/v.surface,.35f,1.f);
+        float* a=&g.sigma;
+        float* b=&g.sigmaY;
+        float* c=&g.sigmaZ;
+        if(*a<*c)std::swap(a,c);
+        if(*b<*c)std::swap(b,c);
+        *a*=factor;
+        *b*=factor;
+        return true;
+    }
 
     static int bin(float z) {
         return int(std::clamp(std::floor(std::log2(z)*4.f)+16.f,0.f,float(bins-1)));
     }
     template<class Coverage>
     void publish(Trainer& model,const Coverage& cover,float unit) {
-        removed=filled=softened=0;
+        removed=filled=softened=extended=0;
         if((!enabled && compensation<=0) || !(unit>0 && std::isfinite(unit)))return;
         const size_t count=model.gs.size();
         // Keep private per-eye votes. No atomic updates or GPU readbacks.
@@ -283,18 +300,21 @@ struct IdleDepth {
             for(auto& h:grid)h.finish();
             for(size_t i=0;i<count;++i) {
                 int j=index[i];
-                if(j<0 || (compensation<=0 && model.gs[i].alpha>=.22f))continue;
+                if(j<0 || (extent<=0 && compensation<=0 && model.gs[i].alpha>=.22f))continue;
                 int k=j/bins,b=j%bins;
                 float trans=sample.trans[k];
                 out[i].add(grid[k],b,trans);
                 if(soften && (std::abs(k%side-20.5f)>=9.f || std::abs(k/side-20.5f)>=10.f))
                     ++out[i].peripheral;
-                if(compensation>0)out[i].observeSurface(grid[k],b,trans,k);
+                if(compensation>0 || extent>0) {
+                    out[i].observeSurface(grid[k],b,trans,k);
+                    if(out[i].surface && sample.deficit[k]>.006f)++out[i].dark;
+                }
             }
         });
         for(size_t i=0;i<count;++i) {
             auto& g=model.gs[i];
-            if(g.alpha<.04f || (compensation<=0 && g.alpha>=.22f))continue;
+            if(g.alpha<.04f || (extent<=0 && compensation<=0 && g.alpha>=.22f))continue;
             Vote v;
             for(const auto& eye:votes)if(!eye.empty()) {
                 v.seen+=eye[i].seen;
@@ -302,9 +322,11 @@ struct IdleDepth {
                 v.support+=eye[i].support;
                 v.thin+=eye[i].thin;
                 v.surface+=eye[i].surface;
+                v.dark+=eye[i].dark;
                 v.peripheral+=eye[i].peripheral;
                 v.gap+=eye[i].gap;
             }
+            if(extend(g,v))++extended;
             if(enabled && v.reject(g.alpha)) {
                 if(!soften) { g.alpha=0; ++removed; }
                 else if(!v.thin && v.peripheral>=3 && 2*v.peripheral>=v.seen && g.alpha>.04f) {
@@ -365,16 +387,16 @@ struct IdleCoverage {
     static constexpr int side=42;
     struct Sample {
         IgsVkTrainer::GuardView camera;
-        std::array<float,side*side> trans{};
+        std::array<float,side*side> trans{},deficit{};
         bool ready=false;
     };
     std::array<Sample,8> samples{};
-    bool enabled=false,steady=false,feedback=false;
+    bool enabled=false,steady=false,feedback=false,measureGap=false;
 
     void observe(const IgsVkTrainer &gpu,unsigned view,bool second) {
         if(!enabled || view%5!=2 || view>=40)return;
         auto& sample=samples[view/5];
-        sample.ready=gpu.IdleTransmittance(second,sample.trans);
+        sample.ready=gpu.IdleTransmittance(second,sample.trans,view,measureGap?&sample.deficit:nullptr);
     }
 
     void publish(Gaussian &g) const {
