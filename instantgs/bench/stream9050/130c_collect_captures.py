@@ -61,15 +61,15 @@ def switch_phases(key, drags, marks):
                    ready=int(ready),waitMs=wait,otherMs=round(other,3),drawSwapMs=draw,totalMs=total)
 
 
-def collect(root):
+def collect(root, *, cases=CASES, recipe=spec):
     phases = []
     runs,views,levels,registrations,calibration,motion = [],[],[],[],[],[]
     orders = set()
-    for c in CASES:
+    for c in cases:
         d = root/c
         f = d/'S'
         key = dict(case=c,kind='face' if c[0]=='0' else 'object')
-        flag = spec(c)
+        flag = recipe(c)
         assert '_SIGHT' not in flag
         t,a,cap,front = [read(f/(n+'.json')) for n in ('training','record','capture','front')]
         assert a['recipe'].endswith(flag[4:]) and a['source']=='t1798649000'+c
@@ -83,7 +83,8 @@ def collect(root):
         assert [(p['side'],p['steps']) for p in t['vkPhases']]==[(84,300),(168,180),(336,120)]
         assert Counter(t['visitPairs']) == Counter(dict(enumerate(t['visitCounts'])))
         assert min(t['visitCounts'])>0 and front['igsFrames']==list(range(40))
-        steps,*_ = curve(t,flag,t['growthCurve'],key,[])
+        pace = t['vkCurve'] if '_FIX' in flag else t['growthCurve']
+        steps,*_ = curve(t,flag,pace,key,[])
         check_schedule(t,t['visitPairs'][:2*t['beforeFinal']]+t['forecast'],flag,growth_steps=steps)
         orders.add(trace_actions(f,flag,key,[]))
         _,jobs,marks = read(f/'refine.json')
@@ -138,7 +139,7 @@ def collect(root):
         calibration.extend(calib)
     assert len(orders)==1
     if phases:
-        assert len(phases)==3*len(CASES)
+        assert len(phases)==3*len(cases)
         save(root/'phases.csv',phases)
     for name,rows in [('runs',runs),('views',views),('levels',levels),('motion',motion),
                       ('calibration',calibration),('registration',registrations)]:
