@@ -1,0 +1,11 @@
+--- a/entry/src/main/cpp/gs_renderer.cpp
++++ b/entry/src/main/cpp/gs_renderer.cpp
+@@ -5486,5 +5486,7 @@
+             const bool sortPending = (uploadedSeq < lastSubmittedSeq) || (vboBudget != targetBudget);
++            // Pre-sort can finish during upload. TryConsumeResult already filled
++            // this generation's VBO, and WaitResult cannot consume it twice.
+             const bool needSyncWait =
+                 (!nonBlockingDrag && sortPending && (doUpload || locIsSettle || vboBudget != targetBudget || doSortReq)) ||
+-                (nonBlockingDrag && (doUpload || vboDrawCount == 0 || vboBudget != targetBudget));
++                (nonBlockingDrag && sortPending && (doUpload || vboDrawCount == 0 || vboBudget != targetBudget));
+             if (needSyncWait) {
